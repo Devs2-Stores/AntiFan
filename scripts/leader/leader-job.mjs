@@ -19,7 +19,15 @@ import { buildBoard, jobProgress, overrideSuffix, overridesOf } from "./board.mj
 import { reportHeadOf } from "./report-head.mjs";
 import { ingestOutcome, listPending } from "./learn.mjs";
 import { wrapUntrusted } from "./untrusted.mjs";
-import { readRegistry } from "./fleet-watch.mjs";
+import { defaultDirs, readRegistry } from "./fleet-watch.mjs";
+import { planReap } from "./reap-workers.mjs";
+import { nudgeEnter } from "./worker-nudge.mjs";
+
+let nudgeImpl = (terminal) => nudgeEnter(terminal);
+/** Test seam: replace the function that presses Enter in an unstarted worker pane. */
+export function setNudgeImpl(fn) {
+  nudgeImpl = fn;
+}
 import { crossCheckRound } from "./evidence-xcheck.mjs";
 import { blockWarning, defaultAuthDb, defaultConfigFile, isIdeSuffixRoute, providerBlock, resolveWorkerModel } from "./worker-model.mjs";
 import { evidenceRecord, evidenceRefusals, loadEvidence, ownerQuoteProblem, scanCliApprovals } from "./qa-gates.mjs";
@@ -30,7 +38,7 @@ const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
 const DEFAULT_DATA_ROOT = "E:/Work/.antifan-data";
 const JOB_SCHEMA = "leader-job/1";
 const HOST = "Taiz";
-const BOOL_FLAGS = new Set(["help", "allow-busy", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model"]);
+const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model"]);
 const VERIFY_KINDS = ["sheet", "dashboard", "storefront", "adhoc"];
 const VERIFY_STATUSES = ["PASS", "WARN", "FAIL", "UNREADABLE"];
 const PROBES = { themeId: "themeId.js", overflow: "overflow.js", "element-rect": "element-rect.js", "dashboard-issue": "dashboard-issue.js", "trello-card": "trello-card.js", "telegram-otp": "telegram-otp.js" };
@@ -1321,7 +1329,9 @@ export function judgeRound(round, run, live = null, now = Date.now(), undelivere
   if (verdict.kind !== "pending") return verdict;
   if (live?.dead) return { kind: "dead", why: live.why };
   // Pending with an idle run: the dispatched turn has not started (settleVerdict already counted runSeq and events).
-  const why = run && !run.unreadable ? undeliveredWhy(run.state, false, round.dispatchedAt, now, undeliveredMs) : null;
+  // After an Enter nudge the wait for the run starts again from the nudge.
+  const since = Math.max(round.dispatchedAt ?? 0, round.enterNudge?.at ?? 0);
+  const why = run && !run.unreadable ? undeliveredWhy(run.state, false, since, now, undeliveredMs) : null;
   return why ? { kind: "undelivered", why } : verdict;
 }
 
@@ -1338,7 +1348,12 @@ async function cmdWait(flags) {
   if (!(undeliveredSec > 0)) throw new CliError(EXIT.USAGE, "--undelivered-sec must be a number above 0");
   const started = Date.now();
   for (;;) {
-    const { job } = loadJob(flags);
+    const { dir: jobDir, job } = loadJob(flags);
+    const parked = new Set(job.rounds.filter((r) => r.deadAt && r.undelivered).map((r) => r.n));
+    if (parked.size) reviveUndelivered(jobDir, job, runsDir);
+    for (const r of job.rounds) {
+      if (parked.has(r.n) && r.revivedFrom && r.settledAt) emit({ cmd: "wait", event: "round-settled", job: job.job, round: r.n, worker: r.worker.terminal, runState: r.settleRun?.state ?? null, runSeq: r.settleRun?.runSeq ?? null, settledAt: r.settledAt, revivedFromUndelivered: true });
+    }
     const open = job.rounds.filter((r) => !r.settledAt && !r.deadAt);
     if (!open.length) {
       const last = job.rounds.at(-1);
@@ -1379,12 +1394,20 @@ async function cmdWait(flags) {
         return EXIT.WORKER_DEAD;
       }
       if (verdict.kind === "undelivered") {
+        if (!r.enterNudge) {
+          // The input may sit unsent in the OMP box (typed "\r" lost to a paste burst): press Enter once, then give the run a fresh window.
+          const res = await nudgeImpl(r.worker.terminal);
+          r.enterNudge = { at: Date.now(), ...res };
+          saveJob(dir, job);
+          emit({ cmd: "wait", event: "worker-nudged", job: job.job, round: r.n, worker: r.worker.terminal, nudge: r.enterNudge, why: verdict.why });
+          if (res.sent) continue;
+        }
         r.deadAt = Date.now();
-        r.deadWhy = `undelivered: ${verdict.why}`;
+        r.deadWhy = `undelivered: ${verdict.why}${r.enterNudge?.sent ? " (Enter sent once, still no run)" : ""}`;
         r.undelivered = true;
         job.state = stateAfterFailure(job, r);
         saveJob(dir, job);
-        emit({ cmd: "wait", event: "worker-undelivered", job: job.job, round: r.n, kind: r.kind, worker: r.worker.terminal, why: verdict.why, runState: run?.state ?? null, runSeq: run?.runSeq ?? null, state: job.state });
+        emit({ cmd: "wait", event: "worker-undelivered", job: job.job, round: r.n, kind: r.kind, worker: r.worker.terminal, why: verdict.why, runState: run?.state ?? null, runSeq: run?.runSeq ?? null, state: job.state, enterNudge: r.enterNudge });
         return EXIT.UNDELIVERED;
       }
       if (verdict.kind === "settled") {
@@ -1429,7 +1452,11 @@ async function cmdWaitAny(flags) {
   if (!leader) throw new CliError(EXIT.USAGE, "pass --leader TERMINAL or set ANTIFAN_TERMINAL_SESSION_ID");
   const dispatchedDirs = () =>
     readLeaderJobs(leader)
-      .filter(({ job }) => job.state === "dispatched")
+      .filter(({ dir, job }) => {
+        // A job parked in worker_dead by an undelivered verdict comes back as soon as its worker's run started late.
+        if (job.state === "worker_dead") reviveUndelivered(dir, job, runsDirOf(flags));
+        return job.state === "dispatched";
+      })
       .map(({ dir }) => dir);
   if (!dispatchedDirs().length) {
     emit({ cmd: "wait-any", event: "nothing-to-wait", leader });
@@ -1490,11 +1517,66 @@ function requiredKindsFor(round, json, job) {
 }
 
 /**
+ * A round marked undelivered whose worker did start the turn after all: the input sat unsent in the OMP box until someone
+ * pressed Enter, so a run began (runSeq > preRunSeq) after the verdict. Put the round back (settled when the run is idle,
+ * open otherwise), adopt a report the worker wrote under the next round's name when the Leader typed the turn by hand, and
+ * move the job out of worker_dead. Returns true when it changed the job.
+ */
+export function reviveUndelivered(dir, job, runsDir, now = Date.now()) {
+  let changed = false;
+  for (const r of [...job.rounds]) {
+    if (!r.deadAt || !r.undelivered || r.settledAt) continue;
+    const run = readRun(runsDir, r.worker.terminal);
+    if (!run || run.unreadable) continue;
+    const need = run.ompSessionId !== r.preOmpSessionId ? 1 : r.preRunSeq + 1;
+    if (!(run.lastEventAt > r.dispatchedAt && run.runSeq >= need)) continue;
+    r.revivedFrom = { deadAt: r.deadAt, why: r.deadWhy ?? null, revivedAt: now };
+    delete r.deadAt;
+    delete r.deadWhy;
+    delete r.undelivered;
+    changed = true;
+    if (run.state === "idle" || run.state === "ended") {
+      r.settledAt = now;
+      r.worker.ompSessionId = run.ompSessionId ?? r.worker.ompSessionId;
+      r.settleRun = { state: run.state, runSeq: run.runSeq, lastEventAt: run.lastEventAt };
+      const next = reportPathFor(dir, job, r.n + 1);
+      let nextMtime = 0;
+      try {
+        nextMtime = fs.statSync(next).mtimeMs;
+      } catch {}
+      if (!fs.existsSync(r.reportPath) && nextMtime > r.dispatchedAt && !job.rounds.some((x) => x.n === r.n + 1)) {
+        job.rounds.push({
+          n: r.n + 1,
+          kind: "followup",
+          mode: "followup",
+          worker: { ...r.worker },
+          preOmpSessionId: r.preOmpSessionId,
+          promptPath: r.promptPath,
+          reportPath: next,
+          dispatchedAt: r.dispatchedAt,
+          preRunSeq: r.preRunSeq,
+          settledAt: now,
+          settleRun: r.settleRun,
+          report: null,
+          verification: {},
+          adoptedFromRound: r.n,
+        });
+        r.supersededBy = r.n + 1;
+      }
+    }
+    if (r.kind !== "review") job.state = job.rounds.some((x) => !x.settledAt && !x.deadAt) ? "dispatched" : settledState(job);
+  }
+  if (changed) saveJob(dir, job);
+  return changed;
+}
+
+/**
  * Settle every dispatched round whose worker already finished, straight from its run file, the way `wait` does.
  * The ledger then never depends on a waiter happening to be running when the worker goes idle.
  * Returns true when it changed the job.
  */
 export function reconcileSettled(dir, job, runsDir, now = Date.now()) {
+  reviveUndelivered(dir, job, runsDir, now);
   if (job.state !== "dispatched") return false;
   let changed = false;
   for (const r of job.rounds) {
@@ -2637,9 +2719,33 @@ function cmdApprovePush(flags) {
   return EXIT.OK;
 }
 
+/**
+ * Close the dead worker panes of this Leader: listed from the Manager registry (only workers registered under this Leader,
+ * never a Leader or a pane of the user), skipped while a job round is still open on them. --list only prints the plan.
+ * Closing runs close-worker.mjs, which proves each pane is gone through terminal.list and reports the host's own
+ * projectRemoval word (SKIPPED means the Manager kept the project because other panes still use it).
+ */
+function cmdReap(flags) {
+  const leader = one(flags, "leader") || process.env.ANTIFAN_TERMINAL_SESSION_ID;
+  if (!leader) throw new CliError(EXIT.USAGE, "pass --leader TERMINAL or set ANTIFAN_TERMINAL_SESSION_ID");
+  const runsDir = runsDirOf(flags);
+  const configDir = one(flags, "config-dir") || defaultDirs().configDir;
+  const jobs = readLeaderJobs(leader);
+  for (const { dir, job } of jobs) reconcileSettled(dir, job, runsDir);
+  const plan = planReap({ registry: readRegistry(configDir), leader, jobs, readRun: (t) => readRun(runsDir, t), pidAlive });
+  let closed = null;
+  if (plan.candidates.length && !flags.has("list")) {
+    const res = spawnSync(/node(\.exe)?$/i.test(process.execPath) ? process.execPath : "node", [path.join(HERE, "close-worker.mjs"), "--leader", leader, "--config-dir", configDir, "--runs-dir", runsDir, ...plan.candidates.map((c) => c.terminal)], { encoding: "utf8", windowsHide: true });
+    closed = { exit: res.status, lines: String(res.stdout ?? "").split(/\r?\n/).filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return l; } }), ...(res.stderr ? { stderr: String(res.stderr).slice(0, 300) } : {}) };
+  }
+  emit({ cmd: "reap", ok: closed ? closed.exit === 0 : true, leader, candidates: plan.candidates, kept: plan.kept, ...(closed ? { closed } : { note: flags.has("list") ? "--list: nothing closed" : "no dead worker pane" }) });
+  return closed && closed.exit ? EXIT.CHECK_FAILED : EXIT.OK;
+}
+
 // ---------------------------------------------------------------- main
 
 const COMMANDS = {
+  reap: cmdReap,
   init: cmdInit,
   "fill-task": cmdFillTask,
   dispatch: cmdDispatch,
