@@ -2471,7 +2471,7 @@ function cmdClose(flags) {
   let lesson;
   try {
     const r = ingestOutcome(job, learnOpts());
-    lesson = { at: Date.now(), ok: r?.ok === true, caseId: r?.caseId ?? null, candidateId: r?.candidateId ?? null, error: r?.error ?? null };
+    lesson = { at: Date.now(), ok: r?.ok === true, caseId: r?.caseId ?? null, candidateId: r?.candidateId ?? null, candidateIds: r?.candidateIds ?? [], error: r?.error ?? null };
   } catch (e) {
     lesson = { at: Date.now(), ok: false, caseId: null, candidateId: null, error: String(e?.message ?? e) };
   }
