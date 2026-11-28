@@ -57,6 +57,7 @@ Bạn là WORKER do Leader giao (job {{JOB}}, vòng {{ROUND}}), chạy không ng
    - Theme bind là `main` (live): `storefront.measurements` phải có MỘT smoke cho MỖI lệnh push trong `pushed` (đếm theo `pushed`), và report phải có `rollback {ran, note}` nói đã chạy rollback hay chưa (ran false nếu mọi smoke sạch). Thiếu một trong hai bị từ chối.
 <!-- endif -->
    - `dashboard.commentsAdded` luôn là 0 trong vòng này (bạn không comment, không xoá comment, không đổi Stage); `commentsRemoved`, `removedTexts`, `commentText` chỉ dùng ở vòng đóng.
+   - Tùy chọn `lessons`: bài học dùng lại được cho job sau, `[{"kind": "RULE|WORKAROUND|FIX_PATTERN|RISK|PRINCIPLE|HIDDEN_REQUIREMENT", "statement": "<một câu tự đủ nghĩa: khi nào, làm gì, vì sao>"}]` (tối đa 5, ≤300 ký tự mỗi câu). Leader ghi mỗi bài thành một candidate Core đúng kind; không có thì chỉ ghi một bản OUTCOME.
    ```json
    {
      "schema": "leader-report/1",

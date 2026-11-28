@@ -6,6 +6,7 @@ import path from "node:path";
 import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { buildOutcome, ingestOutcome, listPending } from "../../scripts/leader/learn.mjs";
+import { validateReportObject } from "../../scripts/leader/report.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const tmps = [];
@@ -127,6 +128,43 @@ describe("ingestOutcome / listPending (real Core on a temp db)", () => {
     assert.equal(p.candidates[0].candidateId, r.candidateId);
     assert.equal(p.candidates[0].status, "PENDING");
     assert.ok(fs.existsSync(path.join(sb.root, "core.db")), "wrote the temp db");
+  });
+
+  it("report lessons become one PENDING candidate each, with their kind; bad kinds are dropped", opts, () => {
+    const s2 = coreSandbox();
+    const job = fixtureJob();
+    const rp = job.rounds[1].reportPath;
+    const rep = { schema: "leader-report/1", status: "DONE", summary: "x", notChecked: [], lessons: [
+      { kind: "RULE", statement: "Haravan header: dùng container-fluid khi mega menu tràn." },
+      { kind: "WORKAROUND", statement: "CDN stale: thêm ?v= vào asset_url khi kiểm sau push." },
+      { kind: "OUTCOME", statement: "không được nhận" },
+      { kind: "RULE", statement: "   " },
+    ] };
+    fs.writeFileSync(rp, `STATUS: DONE\n\n\`\`\`json\n${JSON.stringify(rep)}\n\`\`\`\n`);
+    const r = ingestOutcome(job, { coreScript: s2.coreScript, cwd: s2.root, env: s2.env });
+    assert.equal(r.ok, true, r.error);
+    assert.equal(r.candidateIds.length, 2);
+    const p = listPending({ coreScript: s2.coreScript, cwd: s2.root, env: s2.env });
+    const got = p.candidates.map((c) => [c.kind, c.statement]).sort();
+    assert.deepEqual(got, [
+      ["RULE", "Haravan header: dùng container-fluid khi mega menu tràn."],
+      ["WORKAROUND", "CDN stale: thêm ?v= vào asset_url khi kiểm sau push."],
+    ]);
+  });
+});
+
+describe("report lessons validation", () => {
+  const job = { job: "j", subject: { kind: "adhoc" } };
+  const errs = (lessons) =>
+    validateReportObject({ status: "DONE", json: { schema: "leader-report/1", status: "DONE", job: "j", round: 1, notChecked: [], lessons } }, job, 1)
+      .filter((e) => e.startsWith("lessons"));
+  it("accepts guidance kinds, rejects OUTCOME/unknown kinds, empty or long statements and >5 entries", () => {
+    assert.deepEqual(errs([{ kind: "RULE", statement: "a" }, { kind: "WORKAROUND", statement: "b" }]), []);
+    assert.match(errs([{ kind: "OUTCOME", statement: "a" }])[0], /lessons\[0\]\.kind/);
+    assert.match(errs([{ kind: "RULE", statement: " " }])[0], /lessons\[0\]\.statement/);
+    assert.match(errs([{ kind: "RULE", statement: "x".repeat(301) }])[0], /at most 300/);
+    assert.match(errs(Array(6).fill({ kind: "RISK", statement: "a" }))[0], /at most 5/);
+    assert.match(errs("RULE: x")[0], /must be an array/);
   });
 });
 

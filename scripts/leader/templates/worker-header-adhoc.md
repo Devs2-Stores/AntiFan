@@ -34,6 +34,7 @@ Ghi report vào `{{REPORT_PATH}}` (đúng đường dẫn này; Leader từ ch�
 ```
 Sau khi ghi report thì kết thúc lượt. Leader tự kiểm kết quả rồi mới coi là xong; không tự nhận "đã xác minh" thay Leader.
 Tùy chọn: để Leader chạy lại kiểm chứng của bạn, thêm vào khối json mảng `"verify": [{"cmd": "<lệnh>", "expect": "<chuỗi phải thấy trong stdout>"}]`. Chỉ nhận `rg [-n -i -F -c -l] -e PATTERN PATH...` (pattern CHỈ qua `-e`; PATH tồn tại, dưới `E:/Work/`, bắt buộc có; không cờ gộp, không `--`) và `node --check <file .mjs|.cjs|.js dưới E:/Work/>`; MỘT lệnh thuần, không `;` `&` `|` `>` `<`, backtick, `$(`. Lệnh khác bị REFUSED. Leader chạy `leader-job.mjs verify-adhoc` và tự `record`; mảng này không thay cho bằng chứng của bạn.
+Tùy chọn: bài học dùng lại được cho job sau thì thêm `"lessons": [{"kind": "RULE|WORKAROUND|FIX_PATTERN|RISK|PRINCIPLE|HIDDEN_REQUIREMENT", "statement": "<một câu tự đủ nghĩa: khi nào, làm gì, vì sao>"}]` (tối đa 5, ≤300 ký tự mỗi câu). Leader ghi mỗi bài thành một candidate Core đúng kind đó (chỉ kind này được tiêm vào ngữ cảnh sau khi duyệt); không có `lessons` thì chỉ ghi một bản OUTCOME. Không ghi chuyện riêng của job này.
 
 Cần Leader biết NGAY khi đang chạy (vướng, cần quyền/duyệt, cần user trả lời, bị chặn bởi hook): ghi ngay dòng đầu của `{{REPORT_PATH}}` thành `STATUS: NEEDS_INPUT` (kèm một dòng nêu vướng gì), rồi làm tiếp phần không phụ thuộc hoặc dừng. Leader thấy thay đổi dòng đầu trong ~2 giây. Khi xong thì GHI ĐÈ cả file bằng báo cáo cuối đúng định dạng trên, không để lại dòng NEEDS_INPUT cũ.
 

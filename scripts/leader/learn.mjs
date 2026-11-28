@@ -88,9 +88,25 @@ export function buildOutcome(job, env = process.env) {
   if (platform) result.platform = platform;
   if (packIds.length) result.packIds = packIds;
   if (typeof rep?.summary === "string" && rep.summary.trim()) result.lesson = clip(rep.summary, 300);
+  const lessons = lessonsOf(rep);
+  if (lessons.length) result.lessons = lessons;
   const projectRoot = [job?.projectRoot, job?.cwd].find((v) => typeof v === "string" && v.trim());
   if (projectRoot) result.projectRoot = projectRoot;
   return result;
+}
+
+/** Guidance kinds a report may file a lesson as; the context bridge injects these once promoted, never OUTCOME. */
+export const LESSON_KINDS = ["RULE", "WORKAROUND", "FIX_PATTERN", "RISK", "PRINCIPLE", "HIDDEN_REQUIREMENT"];
+export const MAX_LESSONS = 5;
+export const MAX_LESSON_CHARS = MAX_TEXT;
+
+/** Report `lessons: [{kind, statement}]`, kept only when kind is a guidance kind and statement is non-empty. */
+export function lessonsOf(rep) {
+  if (!Array.isArray(rep?.lessons)) return [];
+  return rep.lessons
+    .filter((l) => LESSON_KINDS.includes(l?.kind) && typeof l?.statement === "string" && l.statement.trim())
+    .slice(0, MAX_LESSONS)
+    .map((l) => ({ kind: l.kind, statement: clip(l.statement, MAX_TEXT) }));
 }
 
 function runCore({ coreScript, cwd, env, timeoutMs, spawn }, args) {
@@ -122,21 +138,29 @@ function runCore({ coreScript, cwd, env, timeoutMs, spawn }, args) {
 }
 
 /**
- * Record the job as one PENDING Core candidate. Never throws; LEADER_LEARN=off returns {ok:false,error:"disabled"} without spawning.
- * @returns {{ok:boolean, caseId?:string|null, candidateId?:string|null, error?:string|null}}
+ * Record the job in Core: one PENDING candidate per report lesson (kind RULE/WORKAROUND/...), or a single
+ * OUTCOME candidate when the report carries no lessons. Never throws; LEADER_LEARN=off returns {ok:false,error:"disabled"} without spawning.
+ * @returns {{ok:boolean, caseId?:string|null, candidateId?:string|null, candidateIds?:string[], error?:string|null}}
  */
 export function ingestOutcome(job, { coreScript, cwd, env, timeoutMs = 15000, spawn } = {}) {
   try {
-    if ((env ?? process.env).LEADER_LEARN === "off") return { ok: false, caseId: null, candidateId: null, error: "disabled" };
-    const payload = JSON.stringify(buildOutcome(job, env ?? process.env));
-    const r = runCore({ coreScript, cwd, env, timeoutMs, spawn }, ["outcome", payload]);
-    if (!r.ok) return { ok: false, caseId: null, candidateId: null, error: r.error };
-    const caseId = r.json?.caseId ?? null;
-    const candidateId = r.json?.candidateId ?? null;
-    if (!candidateId) return { ok: false, caseId, candidateId, error: `core returned no candidateId: ${clip(JSON.stringify(r.json), 200)}` };
-    return { ok: true, caseId, candidateId, error: null };
+    if ((env ?? process.env).LEADER_LEARN === "off") return { ok: false, caseId: null, candidateId: null, candidateIds: [], error: "disabled" };
+    const { lessons = [], ...base } = buildOutcome(job, env ?? process.env);
+    const payloads = lessons.length ? lessons.map((l) => ({ ...base, lesson: l.statement, lessonKind: l.kind })) : [base];
+    const candidateIds = [];
+    let caseId = null;
+    const errors = [];
+    for (const p of payloads) {
+      const r = runCore({ coreScript, cwd, env, timeoutMs, spawn }, ["outcome", JSON.stringify(p)]);
+      if (!r.ok) { errors.push(r.error); continue; }
+      caseId ??= r.json?.caseId ?? null;
+      if (r.json?.candidateId) candidateIds.push(r.json.candidateId);
+      else errors.push(`core returned no candidateId: ${clip(JSON.stringify(r.json), 200)}`);
+    }
+    const error = errors.length ? errors.join("; ") : null;
+    return { ok: candidateIds.length > 0 && !error, caseId, candidateId: candidateIds[0] ?? null, candidateIds, error };
   } catch (e) {
-    return { ok: false, caseId: null, candidateId: null, error: clip(e?.message ?? String(e), 300) };
+    return { ok: false, caseId: null, candidateId: null, candidateIds: [], error: clip(e?.message ?? String(e), 300) };
   }
 }
 

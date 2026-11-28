@@ -10,6 +10,7 @@
 //     "files":["..."], "pushed":["..."], "evidence":["..."],
 //     "sheet":{"cells":[{"keyText":"<task text>","col":"<header>","expect":"<cell text>","occurrence":1}],
 //              "skipped":[{"keyText":"...","reason":"..."}]},
+//     "lessons":[{"kind":"RULE|WORKAROUND|...","statement":"..."}],  // optional, ≤5; filed as Core candidates of that kind
 //     "dashboard":{"commentsAdded":1,"commentsRemoved":0,"removedTexts":["..."],"commentText":"...","stageBefore":"Feedback","stageAfter":"Feedback"},
 //     "storefront":{"measurements":[{"probe","url","viewport","selector","value"}]},      // worker smoke numbers only; the Leader's own QA is what verifies
 //     "handover":{"checks":[{"url":"...?themeid=...","viewport":"375x812","selector":"...","expect":"..."}],"backup":"<path>","risks":["..."]},
@@ -27,6 +28,7 @@
 import fs from "node:fs";
 import { backupManifestProblems, loginSelectProblems, pushedFilesOf } from "./qa-gates.mjs";
 import { normKey } from "./sheet-diff.mjs";
+import { LESSON_KINDS, MAX_LESSON_CHARS, MAX_LESSONS } from "./learn.mjs";
 
 export const REPORT_SCHEMA = "leader-report/1";
 export const STATUSES = ["DONE", "PENDING", "NEEDS_INPUT", "FAILED"];
@@ -204,6 +206,16 @@ export function validateReportObject(parsed, job, round, ctx = {}) {
   if (j.round !== round) errors.push(`round mismatch: report ${JSON.stringify(j.round)} vs round ${round}`);
   if (j.key !== undefined && job.slug && j.key !== job.slug) errors.push(`key mismatch: report ${JSON.stringify(j.key)} vs job ${JSON.stringify(job.slug)}`);
   if (j.summary !== undefined && !isStr(j.summary)) errors.push("summary must be a string");
+  if (j.lessons !== undefined) {
+    if (!Array.isArray(j.lessons)) errors.push("lessons must be an array of {kind, statement}");
+    else {
+      if (j.lessons.length > MAX_LESSONS) errors.push(`lessons has ${j.lessons.length} entries, at most ${MAX_LESSONS}`);
+      j.lessons.forEach((l, i) => {
+        if (!isObj(l) || !LESSON_KINDS.includes(l.kind)) errors.push(`lessons[${i}].kind must be one of ${LESSON_KINDS.join("|")}`);
+        else if (!isNonEmptyStr(l.statement) || l.statement.trim().length > MAX_LESSON_CHARS) errors.push(`lessons[${i}].statement must be a non-empty string of at most ${MAX_LESSON_CHARS} chars`);
+      });
+    }
+  }
 
   const g = j.guard;
   if (job.subject?.kind === "adhoc") {

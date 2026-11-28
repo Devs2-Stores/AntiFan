@@ -241,8 +241,13 @@ export interface OutcomeInput {
   linkKind?: 'session' | 'leader-job' | 'manual';
   /** Distilled lesson; stored as the candidate statement instead of the mechanical `Outcome of ...` text. */
   lesson?: string;
+  /** Candidate kind; default OUTCOME. A guidance kind is what the context bridge injects once promoted. */
+  lessonKind?: LessonKind;
   projectRoot?: string;
 }
+/** Kinds a task outcome may be filed as; OUTCOME is a job record, the rest are reusable guidance. */
+export const LESSON_KINDS = ['OUTCOME', 'RULE', 'WORKAROUND', 'FIX_PATTERN', 'RISK', 'PRINCIPLE', 'HIDDEN_REQUIREMENT'] as const;
+export type LessonKind = (typeof LESSON_KINDS)[number];
 
 // A regression check is a re-executable invariant over live store state.
 // claim-status: claimId must hold `expect` ('LIVE' = not stale/revoked/superseded).
@@ -1144,6 +1149,8 @@ export class Core {
     if (!['session', 'leader-job', 'manual'].includes(linkKind)) throw new Error(`invalid linkKind ${String(linkKind)}`);
     const packIds = [...new Set((Array.isArray(o.packIds) ? o.packIds : []).filter((p): p is string => typeof p === 'string' && p !== ''))];
     const statement = typeof o.lesson === 'string' && o.lesson.trim() !== '' ? o.lesson.trim() : `Outcome of "${o.task}": ${o.outcome}`;
+    const kind = o.lessonKind ?? 'OUTCOME';
+    if (!(LESSON_KINDS as readonly string[]).includes(kind)) throw new Error(`invalid lessonKind ${String(kind)}; must be one of ${LESSON_KINDS.join('|')}`);
     this.db.exec('BEGIN');
     try {
       this.db.prepare('INSERT INTO cases(caseId,task,context,outcome,verificationRef,unitId,platform,createdAt,namespace,projectRoot) VALUES (?,?,?,?,?,?,?,?,?,?)')
@@ -1160,7 +1167,7 @@ export class Core {
         this.writeExperienceEdge(lessonNode, verificationNode, 'SUPPORTED_BY', observationId);
       }
       this.db.prepare('INSERT INTO candidates(candidateId,caseId,statement,kind,evidenceJson,status,createdAt) VALUES (?,?,?,?,?,?,?)')
-        .run(candidateId, caseId, statement, 'OUTCOME', JSON.stringify({
+        .run(candidateId, caseId, statement, kind, JSON.stringify({
           verificationRef: o.verificationRef ?? null,
           caseId,
           unitId: o.unitId ?? null,
