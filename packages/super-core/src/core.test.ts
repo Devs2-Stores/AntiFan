@@ -162,6 +162,30 @@ test('learning lifecycle: outcome -> case -> candidate -> adjudication -> rollba
   core.close();
 });
 
+test('mergeCase folds a duplicate case: candidates, links and edges move, promoted claim keeps provenance', () => {
+  const dir = fixtureReports();
+  const core = openCore(path.join(dir, 'core.db'));
+  const a = core.ingestOutcome({ task: 'job x', outcome: 'done', lesson: 'rule a', lessonKind: 'RULE', packIds: ['pack-a'] });
+  const b = core.ingestOutcome({ task: 'job x', outcome: 'done', lesson: 'workaround b', lessonKind: 'WORKAROUND', packIds: ['pack-b'] });
+  core.adjudicate({ candidateId: b.candidateId, decision: 'PROMOTE', authority: 'test-authority', rationale: 'merge test' });
+  const r = core.mergeCase({ fromCaseId: a.caseId, intoCaseId: b.caseId });
+  assert.equal(r.candidatesMoved, 1);
+  const db = new DatabaseSync(path.join(dir, 'core.db'));
+  assert.equal((db.prepare('SELECT count(*) n FROM cases WHERE caseId=?').get(a.caseId) as { n: number }).n, 0);
+  const cands = db.prepare('SELECT candidateId, evidenceJson FROM candidates WHERE caseId=?').all(b.caseId) as { candidateId: string; evidenceJson: string }[];
+  assert.deepEqual(cands.map((c) => c.candidateId).sort(), [a.candidateId, b.candidateId].sort());
+  assert.ok(cands.every((c) => JSON.parse(c.evidenceJson).caseId === b.caseId));
+  const packs = (db.prepare('SELECT packId FROM outcome_pack_links WHERE caseId=?').all(b.caseId) as { packId: string }[]).map((p) => p.packId).sort();
+  assert.deepEqual(packs, ['pack-a', 'pack-b']);
+  assert.equal((db.prepare("SELECT count(*) n FROM experience_nodes WHERE kind='TASK' AND refId=?").get(a.caseId) as { n: number }).n, 0);
+  const task = (db.prepare("SELECT nodeId FROM experience_nodes WHERE kind='TASK' AND refId=?").get(b.caseId) as { nodeId: string }).nodeId;
+  assert.equal((db.prepare("SELECT count(*) n FROM experience_edges WHERE fromNodeId=? AND kind='PRODUCED'").get(task) as { n: number }).n, 2);
+  assert.equal(core.query({ text: 'workaround b' }).length, 1, 'promoted claim still queryable');
+  assert.throws(() => core.mergeCase({ fromCaseId: a.caseId, intoCaseId: b.caseId }), /case not found/);
+  db.close();
+  core.close();
+});
+
 test('receipt binds evidence revisions', () => {
   const dir = fixtureReports();
   const core = openCore(path.join(dir, 'core.db'));

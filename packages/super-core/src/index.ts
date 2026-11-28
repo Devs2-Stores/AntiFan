@@ -1195,6 +1195,46 @@ export class Core {
     } catch (e) { this.db.exec('ROLLBACK'); throw e; }
   }
 
+  // Fold a duplicate case into another: its candidates, pack links and experience edges move to `intoCaseId`,
+  // then its case row and TASK node go. Observations are an append-only audit log and stay untouched, so a moved
+  // candidate keeps its observationId. Claims point at candidates, never cases, so promoted claims keep provenance.
+  mergeCase(opts: { fromCaseId: string; intoCaseId: string }) {
+    const { fromCaseId, intoCaseId } = opts ?? ({} as { fromCaseId: string; intoCaseId: string });
+    if (typeof fromCaseId !== 'string' || typeof intoCaseId !== 'string' || !fromCaseId || !intoCaseId) throw new Error('mergeCase needs {"fromCaseId","intoCaseId"}');
+    if (fromCaseId === intoCaseId) throw new Error('fromCaseId and intoCaseId are the same case');
+    const has = this.db.prepare('SELECT 1 FROM cases WHERE caseId=?');
+    for (const id of [fromCaseId, intoCaseId]) if (!has.get(id)) throw new Error(`case not found: ${id}`);
+    const taskNodeOf = (id: string) => (this.db.prepare("SELECT nodeId FROM experience_nodes WHERE kind='TASK' AND refId=?").get(id) as { nodeId: string } | undefined)?.nodeId ?? null;
+    const fromNode = taskNodeOf(fromCaseId);
+    const intoNode = taskNodeOf(intoCaseId);
+    this.db.exec('BEGIN');
+    try {
+      const rows = this.db.prepare('SELECT candidateId, evidenceJson FROM candidates WHERE caseId=?').all(fromCaseId) as { candidateId: string; evidenceJson: string | null }[];
+      const upd = this.db.prepare('UPDATE candidates SET caseId=?, evidenceJson=? WHERE candidateId=?');
+      for (const r of rows) {
+        let ev: Record<string, unknown> | null = null;
+        try { ev = r.evidenceJson ? JSON.parse(r.evidenceJson) : null; } catch { ev = null; }
+        if (ev && typeof ev === 'object') { ev.caseId = intoCaseId; if (intoNode) ev.taskNode = intoNode; }
+        upd.run(intoCaseId, ev ? JSON.stringify(ev) : r.evidenceJson, r.candidateId);
+      }
+      this.db.prepare('INSERT OR IGNORE INTO outcome_pack_links(caseId,packId,link) SELECT ?, packId, link FROM outcome_pack_links WHERE caseId=?').run(intoCaseId, fromCaseId);
+      const links = Number(this.db.prepare('DELETE FROM outcome_pack_links WHERE caseId=?').run(fromCaseId).changes);
+      let edges = 0;
+      if (fromNode) {
+        if (intoNode) {
+          edges += Number(this.db.prepare('UPDATE experience_edges SET fromNodeId=? WHERE fromNodeId=?').run(intoNode, fromNode).changes);
+          edges += Number(this.db.prepare('UPDATE experience_edges SET toNodeId=? WHERE toNodeId=?').run(intoNode, fromNode).changes);
+        } else {
+          this.db.prepare('UPDATE experience_nodes SET refId=? WHERE nodeId=?').run(intoCaseId, fromNode);
+        }
+        if (intoNode) this.db.prepare('DELETE FROM experience_nodes WHERE nodeId=?').run(fromNode);
+      }
+      this.db.prepare('DELETE FROM cases WHERE caseId=?').run(fromCaseId);
+      this.db.exec('COMMIT');
+      return { fromCaseId, intoCaseId, candidatesMoved: rows.length, packLinksMoved: links, edgesMoved: edges };
+    } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+  }
+
   // Raw observation producer. `observations` is append-only audit input to the
   // learning loop; ingestOutcome writes one per outcome, other producers use
   // this same path so the table never exists without a writer.

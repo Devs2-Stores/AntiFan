@@ -22,6 +22,7 @@ const COMMANDS = [
   ['recommend', 'pack plus a recommendation or an explicit abstention: {"task"}'],
   ['receipt', 'decision receipt: {"task","recommendation"}; {"packId"} binds it to a pack'],
   ['outcome', 'record a task outcome: case + PENDING lesson + observation'],
+  ['merge-case', 'fold a duplicate case into another: {"fromCaseId","intoCaseId"} (candidates, pack links, edges move; observations kept)'],
   ['inject-ack', 'record the claim ids a pack actually rendered (only writer of lastSeen)'],
   ['reinforce', 'reinforce the claims a verified outcome relied on'],
   ['unknown', 'record an open question: {"domain","question","platform"}'],
@@ -122,6 +123,7 @@ async function main() {
     case 'recommend': out = core.recommend(parse(arg)); break;
     case 'receipt': out = core.receipt(parse(arg)); break;
     case 'outcome': out = core.ingestOutcome(parse(arg)); break;
+    case 'merge-case': out = core.mergeCase(parse(arg)); break;
     // Injection ledger: the bridge reports the claim ids it actually rendered.
     case 'inject-ack': out = core.markInjected(parse(arg)); break;
     case 'reinforce': out = core.reinforce(parse(arg)); break;
