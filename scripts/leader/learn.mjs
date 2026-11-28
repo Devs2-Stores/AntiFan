@@ -145,20 +145,13 @@ function runCore({ coreScript, cwd, env, timeoutMs, spawn }, args) {
 export function ingestOutcome(job, { coreScript, cwd, env, timeoutMs = 15000, spawn } = {}) {
   try {
     if ((env ?? process.env).LEADER_LEARN === "off") return { ok: false, caseId: null, candidateId: null, candidateIds: [], error: "disabled" };
-    const { lessons = [], ...base } = buildOutcome(job, env ?? process.env);
-    const payloads = lessons.length ? lessons.map((l) => ({ ...base, lesson: l.statement, lessonKind: l.kind })) : [base];
-    const candidateIds = [];
-    let caseId = null;
-    const errors = [];
-    for (const p of payloads) {
-      const r = runCore({ coreScript, cwd, env, timeoutMs, spawn }, ["outcome", JSON.stringify(p)]);
-      if (!r.ok) { errors.push(r.error); continue; }
-      caseId ??= r.json?.caseId ?? null;
-      if (r.json?.candidateId) candidateIds.push(r.json.candidateId);
-      else errors.push(`core returned no candidateId: ${clip(JSON.stringify(r.json), 200)}`);
-    }
-    const error = errors.length ? errors.join("; ") : null;
-    return { ok: candidateIds.length > 0 && !error, caseId, candidateId: candidateIds[0] ?? null, candidateIds, error };
+    const r = runCore({ coreScript, cwd, env, timeoutMs, spawn }, ["outcome", JSON.stringify(buildOutcome(job, env ?? process.env))]);
+    if (!r.ok) return { ok: false, caseId: null, candidateId: null, candidateIds: [], error: r.error };
+    const caseId = r.json?.caseId ?? null;
+    const candidateIds = strs(r.json?.candidateIds);
+    if (!candidateIds.length && typeof r.json?.candidateId === "string") candidateIds.push(r.json.candidateId);
+    if (!candidateIds.length) return { ok: false, caseId, candidateId: null, candidateIds, error: `core returned no candidateId: ${clip(JSON.stringify(r.json), 200)}` };
+    return { ok: true, caseId, candidateId: candidateIds[0], candidateIds, error: null };
   } catch (e) {
     return { ok: false, caseId: null, candidateId: null, candidateIds: [], error: clip(e?.message ?? String(e), 300) };
   }

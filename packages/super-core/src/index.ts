@@ -243,6 +243,8 @@ export interface OutcomeInput {
   lesson?: string;
   /** Candidate kind; default OUTCOME. A guidance kind is what the context bridge injects once promoted. */
   lessonKind?: LessonKind;
+  /** Several lessons of one outcome: one case, one PENDING candidate each (overrides lesson/lessonKind). */
+  lessons?: { kind: LessonKind; statement: string }[];
   projectRoot?: string;
 }
 /** Kinds a task outcome may be filed as; OUTCOME is a job record, the rest are reusable guidance. */
@@ -1138,7 +1140,15 @@ export class Core {
   ingestOutcome(input: OutcomeInput) {
     const o = this.clean(input);
     const caseId = `case-${uuid()}`;
-    const candidateId = `cand-${uuid()}`;
+    // Every lesson of one outcome hangs off the same case; without `lessons` the outcome files one candidate.
+    const fallback = typeof o.lesson === 'string' && o.lesson.trim() !== '' ? o.lesson.trim() : `Outcome of "${o.task}": ${o.outcome}`;
+    const items = (Array.isArray(o.lessons) && o.lessons.length ? o.lessons : [{ kind: o.lessonKind ?? 'OUTCOME', statement: fallback }])
+      .map((l) => ({ candidateId: `cand-${uuid()}`, kind: l?.kind, statement: typeof l?.statement === 'string' ? l.statement.trim() : '' }));
+    for (const it of items) {
+      if (!(LESSON_KINDS as readonly string[]).includes(it.kind)) throw new Error(`invalid lessonKind ${String(it.kind)}; must be one of ${LESSON_KINDS.join('|')}`);
+      if (it.statement === '') throw new Error('lesson statement must be a non-empty string');
+    }
+    const candidateIds = items.map((it) => it.candidateId);
     const platform = o.platform ?? this.unitPlatform(o.unitId);
     const caseNs = o.namespace ?? (
       platform ? 'PLATFORM_KNOWLEDGE' :
@@ -1148,26 +1158,24 @@ export class Core {
     const linkKind = o.linkKind ?? 'session';
     if (!['session', 'leader-job', 'manual'].includes(linkKind)) throw new Error(`invalid linkKind ${String(linkKind)}`);
     const packIds = [...new Set((Array.isArray(o.packIds) ? o.packIds : []).filter((p): p is string => typeof p === 'string' && p !== ''))];
-    const statement = typeof o.lesson === 'string' && o.lesson.trim() !== '' ? o.lesson.trim() : `Outcome of "${o.task}": ${o.outcome}`;
-    const kind = o.lessonKind ?? 'OUTCOME';
-    if (!(LESSON_KINDS as readonly string[]).includes(kind)) throw new Error(`invalid lessonKind ${String(kind)}; must be one of ${LESSON_KINDS.join('|')}`);
     this.db.exec('BEGIN');
     try {
       this.db.prepare('INSERT INTO cases(caseId,task,context,outcome,verificationRef,unitId,platform,createdAt,namespace,projectRoot) VALUES (?,?,?,?,?,?,?,?,?,?)')
         .run(caseId, o.task, o.context ?? null, o.outcome, o.verificationRef ?? null, o.unitId ?? null, platform, now(), caseNs, o.projectRoot ?? null);
       const { observationId } = this.writeObservation('ingestOutcome', 'TASK_OUTCOME',
-        { task: o.task, outcome: o.outcome, caseId, candidateId, unitId: o.unitId ?? null, platform, verificationRef: o.verificationRef ?? null, packIds });
+        { task: o.task, outcome: o.outcome, caseId, candidateId: candidateIds[0], candidateIds, unitId: o.unitId ?? null, platform, verificationRef: o.verificationRef ?? null, packIds });
       const taskNode = this.writeExperienceNode('TASK', caseId, o.task, o.context ?? null);
-      const lessonNode = this.writeExperienceNode('LESSON', candidateId, statement, null);
-      this.writeExperienceEdge(taskNode, lessonNode, 'PRODUCED', observationId);
       let verificationNode: string | null = null;
       if (o.verificationRef) {
         verificationNode = this.writeExperienceNode('VERIFICATION', o.verificationRef, `verification ${o.verificationRef}`, null);
         this.writeExperienceEdge(taskNode, verificationNode, 'VERIFIED_BY', observationId);
-        this.writeExperienceEdge(lessonNode, verificationNode, 'SUPPORTED_BY', observationId);
       }
-      this.db.prepare('INSERT INTO candidates(candidateId,caseId,statement,kind,evidenceJson,status,createdAt) VALUES (?,?,?,?,?,?,?)')
-        .run(candidateId, caseId, statement, kind, JSON.stringify({
+      const insert = this.db.prepare('INSERT INTO candidates(candidateId,caseId,statement,kind,evidenceJson,status,createdAt) VALUES (?,?,?,?,?,?,?)');
+      for (const it of items) {
+        const lessonNode = this.writeExperienceNode('LESSON', it.candidateId, it.statement, null);
+        this.writeExperienceEdge(taskNode, lessonNode, 'PRODUCED', observationId);
+        if (verificationNode) this.writeExperienceEdge(lessonNode, verificationNode, 'SUPPORTED_BY', observationId);
+        insert.run(it.candidateId, caseId, it.statement, it.kind, JSON.stringify({
           verificationRef: o.verificationRef ?? null,
           caseId,
           unitId: o.unitId ?? null,
@@ -1177,12 +1185,13 @@ export class Core {
           lessonNode,
           verificationNode,
         }), 'PENDING', now());
+      }
       const link = this.db.prepare('INSERT OR IGNORE INTO outcome_pack_links(caseId,packId,link) VALUES (?,?,?)');
       for (const packId of packIds) link.run(caseId, packId, linkKind);
       // A verified outcome is the success signal that earns reinforcement for the claims its packs injected.
       if (packIds.length && o.verificationRef) this.applyReinforcement(this.injectedClaimsForPacks(packIds), utcDay());
       this.db.exec('COMMIT');
-      return { caseId, candidateId, observationId, status: 'PENDING', packLinks: packIds.length };
+      return { caseId, candidateId: candidateIds[0], candidateIds, observationId, status: 'PENDING', packLinks: packIds.length };
     } catch (e) { this.db.exec('ROLLBACK'); throw e; }
   }
 

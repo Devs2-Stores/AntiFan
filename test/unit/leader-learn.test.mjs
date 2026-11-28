@@ -145,6 +145,7 @@ describe("ingestOutcome / listPending (real Core on a temp db)", () => {
     assert.equal(r.ok, true, r.error);
     assert.equal(r.candidateIds.length, 2);
     const p = listPending({ coreScript: s2.coreScript, cwd: s2.root, env: s2.env });
+    assert.deepEqual([...new Set(p.candidates.map((c) => c.caseId))], [r.caseId], "all lessons of one job share one case");
     const got = p.candidates.map((c) => [c.kind, c.statement]).sort();
     assert.deepEqual(got, [
       ["RULE", "Haravan header: dùng container-fluid khi mega menu tràn."],
