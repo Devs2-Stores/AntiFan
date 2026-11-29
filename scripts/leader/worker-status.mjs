@@ -21,18 +21,25 @@ const SETTLED_STATES = new Set(["idle", "waiting_user", "ended"]);
  */
 export const STARTING_WINDOW_MS = 90_000;
 
+/** One transcript line -> its tool-call event, or null. The single parser for every transcript reader here. */
+function toolEventOf(line) {
+  if (!line.includes(TOOL_EVENT)) return null;
+  let ev;
+  try {
+    ev = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  if (ev.customType !== TOOL_EVENT || !ev.data) return null;
+  return ev;
+}
+
 /** The newest `limit` tool calls in transcript `text`, oldest first. The first line of a tail read may be cut. */
 export function recentToolCalls(text, limit) {
   const calls = [];
   for (const line of text.split("\n")) {
-    if (!line.includes(TOOL_EVENT)) continue;
-    let ev;
-    try {
-      ev = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    if (ev.customType !== TOOL_EVENT || !ev.data) continue;
+    const ev = toolEventOf(line);
+    if (!ev) continue;
     calls.push({
       at: ev.data.startedAt ?? ev.timestamp ?? null,
       tool: ev.data.toolName ?? null,
@@ -40,6 +47,37 @@ export function recentToolCalls(text, limit) {
     });
   }
   return calls.slice(-limit);
+}
+
+/** Tools whose call args carry a file path the worker edited (bash writes are not attributed). */
+export const EDIT_TOOLS = new Set(["edit", "write", "ast_edit"]);
+
+/**
+ * The file paths this transcript shows the worker editing (edit/write/ast_edit calls with a path arg) at or after
+ * `since` (epoch ms). Deduplicated, oldest first; the same single tool-event parser as recentToolCalls.
+ */
+export function transcriptEditPaths(text, since = 0) {
+  const out = [];
+  const seen = new Set();
+  for (const line of text.split("\n")) {
+    const ev = toolEventOf(line);
+    if (!ev) continue;
+    if (!EDIT_TOOLS.has(String(ev.data.toolName ?? "").toLowerCase())) continue;
+    const at = Number(ev.data.startedAt ?? ev.timestamp ?? 0);
+    if (!(at >= since)) continue;
+    const p = ev.data.args?.path ?? ev.data.args?.file ?? null;
+    if (typeof p !== "string" || !p.trim() || seen.has(p)) continue;
+    seen.add(p);
+    out.push(p);
+  }
+  return out;
+}
+
+/** The transcript text of a run's OMP session (null when it has none); shared by status and the file-overlap check. */
+export function workerTranscriptText(run, sessionsDir = defaultSessionsDir(), maxBytes = TAIL_BYTES) {
+  if (!run || run.unreadable) return null;
+  const file = findSessionFile(sessionsDir, run);
+  return file ? readTail(file, maxBytes) : null;
 }
 
 function readTail(file, bytes) {

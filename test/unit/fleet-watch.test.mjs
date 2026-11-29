@@ -440,6 +440,24 @@ describe("empty fleet, short --stale-min, report resolution, close scope", () =>
     assert.equal(after.events.filter((e) => e.kind === "report").length, 1, "plan.report.md is an input, not this worker's report");
   });
 
+  test("an English follow-up names its report with 'Report to X.report.md'; an input report on another line is not taken", async () => {
+    const dir = fs.mkdtempSync(path.join(TEMP, "report-to-"));
+    const prompt = path.join(dir, "followup-restart.md");
+    const report = path.join(dir, "main.report.md").replace(/\\/g, "/");
+    fs.writeFileSync(prompt, `Read ${path.join(dir, "old.report.md")} first.\n5. Keep the service running. Report to ${report}.\n`);
+    fs.writeFileSync(path.join(dir, "old.report.md"), "STATUS: FAILED\n");
+    const f = makeFleet({
+      workers: { "terminal-10": { leaderId: LEADER, title: "w", assignedAt: BASE - 600_000 } },
+      runs: { "terminal-10": runningRun(1, { promptHead: `<file name="${prompt.replace(/\//g, "\\")}"> # Follow-up` }) },
+    });
+    const before = await watchFleet(f.opts({ once: true }));
+    assert.equal(before.rows[0].reportExpected, report, "the named report, not followup-restart.report.md");
+    assert.equal(before.rows[0].report, null, "old.report.md is an input");
+    fs.writeFileSync(report, "STATUS: DONE\n");
+    const after = await watchFleet(f.opts({ once: true }));
+    assert.deepEqual(after.events.filter((e) => e.kind === "report").map((e) => e.status), ["DONE"]);
+  });
+
   test("a worker whose head names no path has an UNKNOWN report, flagged in the output", async () => {
     const f = makeFleet({ workers: { "terminal-10": reg() }, runs: { "terminal-10": runningRun(2, { promptHead: "Đọc tiếp followup" }) } });
     const result = await watchFleet(f.opts({ once: true }));
