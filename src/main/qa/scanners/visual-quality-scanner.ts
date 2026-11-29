@@ -6,6 +6,8 @@
  *                             under AA (4.5:1, or 3:1 for large text). Text painted over images,
  *                             video, canvas or gradients is counted as indeterminate, never as a
  *                             violation, because its real backdrop is not a single colour.
+ *  - contrast-low-hover:      the same grade in the :hover state, from the colour / background the
+ *                             stylesheets declare under :hover (no real pointer is moved).
  *  - tap-target-tiny:         on mobile widths (<= 767px), controls whose hit area (pseudo-element
  *                             included) is under 24x24 CSS px (WCAG 2.2 SC 2.5.8). Inline links
  *                             inside running text are exempt, as WCAG exempts them.
@@ -42,6 +44,7 @@ import { PLATFORM_PREVIEW_CHROME } from '../platform-preview-chrome';
 
 export const VISUAL_QUALITY_RULE_IDS = [
   'contrast-low',
+  'contrast-low-hover',
   'tap-target-tiny',
   'floating-widget-overlap',
   'invisible-click-blocker',
@@ -475,6 +478,132 @@ export class VisualQualityScanner {
         measured: { ratio: rounded, required: need, foreground: hex(effFg), background: hex(backdrop), fontSizePx: Math.round(fs * 10) / 10, fontWeight: fw, large: large },
       }, 'contrast|' + sel + '|' + hex(effFg) + '|' + hex(backdrop) + '|' + need);
     }
+  }
+
+  // ---- contrast in the :hover state ----
+  // Real hover is not available to an in-page scan, so the declared :hover rules are read from the
+  // stylesheets: each selector loses its :hover and is matched against the scope (an ancestor hover such
+  // as .card:hover .btn becomes .card .btn), and the colour / background it declares replaces the
+  // current one on the matched element. Text that inherits the colour, or sits on that background, is graded again.
+  // A gradient or image background, a media backdrop and a cross-origin sheet are indeterminate, never a violation.
+  markMeasured('contrast-low-hover');
+  try {
+    const hoverRules = [];
+    const walkRules = (rules, depth) => {
+      for (const rule of rules) {
+        if (hoverRules.length >= 3000) return;
+        if (rule.type === 1 && rule.selectorText && rule.selectorText.indexOf(':hover') !== -1) hoverRules.push(rule);
+        else if (rule.cssRules && depth < 4) {
+          if (rule.type === 4 && rule.media && !window.matchMedia(rule.media.mediaText).matches) continue;
+          walkRules(rule.cssRules, depth + 1);
+        }
+      }
+    };
+    for (const sheet of Array.from(document.styleSheets)) {
+      try { walkRules(sheet.cssRules, 0); } catch (e) { /* cross-origin sheet */ }
+    }
+    // element -> { color: rgb string | null, bg: rgb string | null, bgUnknown: boolean }
+    const hoverOv = new Map();
+    const resolveColor = (host, value) => {
+      if (!value) return null;
+      const probe = document.createElement('span');
+      probe.style.color = value;
+      if (!probe.style.color) return null;
+      probe.style.position = 'absolute';
+      probe.style.visibility = 'hidden';
+      (document.body || document.documentElement).appendChild(probe);
+      const out = getComputedStyle(probe).color;
+      probe.remove();
+      return out;
+    };
+    for (const rule of hoverRules) {
+      const st = rule.style;
+      const colorDecl = st.getPropertyValue('color');
+      const bgDecl = st.getPropertyValue('background-color') || st.getPropertyValue('background');
+      if (!colorDecl && !bgDecl) continue;
+      for (const sel of rule.selectorText.split(',')) {
+        if (sel.indexOf(':hover') === -1 || sel.indexOf('::') !== -1 || sel.indexOf(':before') !== -1 || sel.indexOf(':after') !== -1) continue;
+        let matched;
+        try { matched = scope.querySelectorAll(sel.split(':hover').join('').trim() || '*'); } catch (e) { continue; }
+        for (let mi = 0; mi < matched.length && mi < 400; mi++) {
+          const h = matched[mi];
+          const ov = hoverOv.get(h) || { color: null, bg: null, bgUnknown: false };
+          if (colorDecl && !h.style.getPropertyValue('color')) ov.color = resolveColor(h, colorDecl.trim()) || ov.color;
+          if (bgDecl && !h.style.getPropertyValue('background-color') && !h.style.getPropertyValue('background')) {
+            const bgv = bgDecl.trim();
+            if (bgv.indexOf('gradient') !== -1 || bgv.indexOf('url(') !== -1) { ov.bgUnknown = true; }
+            else {
+              // "background" shorthand carries the colour as its last token or as the whole value.
+              const tokens = bgv.split(' ');
+              const resolved = resolveColor(h, bgv) || resolveColor(h, tokens[tokens.length - 1]) || resolveColor(h, tokens[0]);
+              if (resolved) { ov.bg = resolved; ov.bgUnknown = false; }
+            }
+          }
+          hoverOv.set(h, ov);
+        }
+      }
+    }
+    if (hoverOv.size) {
+      const backdropHover = (el) => {
+        const layers = [];
+        for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+          const ov = hoverOv.get(cur);
+          const ccs = getComputedStyle(cur);
+          if (ov && ov.bgUnknown) return null;
+          if (!(ov && ov.bg) && ccs.backgroundImage && ccs.backgroundImage !== 'none') return null;
+          const bg = parseColor(ov && ov.bg ? ov.bg : ccs.backgroundColor);
+          if (bg && bg.a > 0) {
+            layers.push(bg);
+            if (bg.a >= 0.999) break;
+          }
+        }
+        let acc = { r: 255, g: 255, b: 255, a: 1 };
+        for (let i = layers.length - 1; i >= 0; i--) acc = blend(layers[i], acc);
+        return acc;
+      };
+      for (const el of seenText) {
+        if (isPreviewChrome(el) || hiddenFromAt(el)) continue;
+        if (el.closest('button[disabled], input[disabled], [aria-disabled="true"], fieldset[disabled]')) continue;
+        let touched = false;
+        for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) if (hoverOv.has(cur)) { touched = true; break; }
+        if (!touched) continue;
+        const r = el.getBoundingClientRect();
+        if (!rendered(el, r) || visuallyHidden(el, r) || offCanvas(r)) continue;
+        const op = ancestorOpacity(el);
+        if (op < 0.05) continue;
+        const cs = getComputedStyle(el);
+        let fgStr = cs.webkitTextFillColor || cs.color;
+        for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+          const ov = hoverOv.get(cur);
+          if (ov && ov.color && (cur === el || getComputedStyle(cur).color === cs.color)) { fgStr = ov.color; break; }
+          if (cur !== el && getComputedStyle(cur).color !== cs.color) break;
+        }
+        const fg = parseColor(fgStr);
+        const backdrop = backdropHover(el);
+        if (!fg || !backdrop || overMedia(el, r) || fg.a < 0.05 || (op < 1 && fading(el))) { stats.contrastIndeterminate++; continue; }
+        const effFg = blend({ r: fg.r, g: fg.g, b: fg.b, a: fg.a * op }, backdrop);
+        const cr = ratio(effFg, backdrop);
+        const fs = parseFloat(cs.fontSize) || 16;
+        const fw = parseInt(cs.fontWeight, 10) || 400;
+        const large = fs >= 24 || (fs >= 18.66 && fw >= 700);
+        const need = large ? L.minContrastLarge : L.minContrastNormal;
+        if (cr + 1e-9 >= need) continue;
+        const sel = selectorOf(el);
+        const rounded = Math.round(cr * 100) / 100;
+        const text = (el.textContent || '').trim().slice(0, 48);
+        push({
+          ruleId: 'contrast-low-hover',
+          severity: 'warning',
+          selector: sel,
+          details: 'Text "' + text + '" in ' + sel + ' has contrast ' + rounded + ':1 on hover (needs ' + need + ':1 for ' + Math.round(fs) + 'px/' + fw + ')',
+          rect: rectOf(r),
+          measured: { ratio: rounded, required: need, foreground: hex(effFg), background: hex(backdrop), fontSizePx: Math.round(fs * 10) / 10, fontWeight: fw, large: large, state: 'hover' },
+        }, 'contrast-hover|' + sel + '|' + hex(effFg) + '|' + hex(backdrop) + '|' + need);
+      }
+    }
+  } catch (e) {
+    stats.contrastIndeterminate++;
+    truncatedReasons.push('hover contrast scan failed: ' + (e && e.message));
   }
 
   // ---- controls: tap targets (mobile widths) and registry control rules ----

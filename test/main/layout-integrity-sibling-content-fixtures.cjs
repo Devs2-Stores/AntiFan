@@ -129,4 +129,25 @@ module.exports = [
       '<div class="desc"><p>Line one of a description. Line two of a description.</p><button class="more" type="button">Xem them</button></div>'
     ),
   },
+  {
+    id: 'escape-kpi-card-number',
+    html: page(
+      '.kpis{display:flex;gap:12px;width:420px}.kpi{box-sizing:border-box;width:140px;height:80px;padding:8px;background:#fef3e2;border:1px solid #eee}.kpi b{font-size:22px;font-weight:600}',
+      '<div class="kpis"><div class="kpi" id="k1"><small>Đầu tư tham khảo</small><br><b style="white-space:nowrap">≈ 93.333.333 đ</b></div><div class="kpi" id="k2"><small>Hoàn vốn</small><br><b>4,6 năm</b></div></div>'
+    ),
+  },
+  {
+    id: 'escape-clean-wrapping-kpi',
+    html: page(
+      '.kpis{display:flex;gap:12px;width:420px}.kpi{box-sizing:border-box;width:140px;height:100px;padding:8px;background:#fef3e2}.kpi b{font-size:22px;overflow-wrap:anywhere}',
+      '<div class="kpis"><div class="kpi"><small>Đầu tư</small><br><b>≈ 93.333.333 đ</b></div><div class="kpi"><small>Hoàn vốn</small><br><b>4,6 năm</b></div></div>'
+    ),
+  },
+  {
+    id: 'escape-ellipsis-or-hidden-or-absolute',
+    html: page(
+      '.c{box-sizing:border-box;width:100px;height:30px;margin:8px 0;background:#eef}.e{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.h{overflow:hidden;white-space:nowrap}.a{position:relative}.a i{position:absolute;left:90px;top:0;white-space:nowrap}',
+      '<div class="c e">Một tiêu đề rất dài bị cắt bằng dấu ba chấm</div><div class="c h">Một tiêu đề rất dài bị ẩn phần thừa</div><div class="c a">Tag<i>Huy hiệu tuyệt đối dài</i></div>'
+    ),
+  },
 ];

@@ -33,6 +33,16 @@ module.exports = [
     expect: { rules: ['contrast-low'] },
   },
   {
+    id: 'contrast-hover-yellow-on-yellow-button',
+    html: page('<main style="padding:24px"><a href="#x" class="cta">Xem quy trình chi tiết</a></main>', '.cta{display:inline-block;padding:12px 24px;background:#1f2328;color:#fff;font-weight:700}.cta:hover{background:#d9a300;color:#e6b000}'),
+    expect: { rules: ['contrast-low-hover'], absent: ['contrast-low'] },
+  },
+  {
+    id: 'contrast-hover-readable-control',
+    html: page('<main style="padding:24px"><a href="#x" class="cta">Xem thêm</a></main>', '.cta{display:inline-block;padding:12px 24px;background:#1f2328;color:#fff}.cta:hover{background:#d9a300;color:#111}'),
+    expect: { control: true },
+  },
+  {
     id: 'contrast-freeship-green-on-pink',
     html: page('<main style="padding:24px"><div style="background:#fde8e8;padding:12px"><strong style="color:#16a34a;font-size:13px;font-weight:700">Chúc mừng bạn! Đơn hàng đã được miễn phí vận chuyển</strong></div></main>'),
     expect: { rules: ['contrast-low'] },

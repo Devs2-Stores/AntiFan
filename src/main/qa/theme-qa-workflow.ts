@@ -1374,6 +1374,7 @@ const WAIVABLE_RULES: Record<string, true> = {
   ...STRICT_REGISTRY_RULES,
   ...STRICT_SPACING_RULES,
   'contrast-low': true,
+  'contrast-low-hover': true,
   'tap-target-tiny': true,
   'invisible-click-blocker': true,
   'floating-widget-overlap': true,
@@ -2785,6 +2786,7 @@ export class ThemeQaWorkflow {
           !waivedRules.has(f.ruleId) &&
           (STRICT_REGISTRY_RULES[f.ruleId] === true ||
             f.ruleId === 'contrast-low' ||
+            f.ruleId === 'contrast-low-hover' ||
             f.ruleId === 'tap-target-tiny' ||
             f.ruleId === 'invisible-click-blocker' ||
             (f.ruleId === 'floating-widget-overlap' && f.measured?.coveredIsControl === true)))

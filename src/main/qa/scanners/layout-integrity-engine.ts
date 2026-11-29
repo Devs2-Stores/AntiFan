@@ -1734,6 +1734,49 @@ const LAYOUT_INTEGRITY_SCAN = String.raw`(() => {
     detectorFailed('overlap', err);
   }
 
+  // ---- 5b2. text running out of the box that holds it (warning) ------------------------------------
+  // A KPI card or price tile with a fixed width and overflow:visible lets a long unbreakable string
+  // ("≈ 93.333.333 đ") hang past its own border and onto the next card. No box pair crosses and
+  // no glyph lands on another glyph, so the sibling-box, text-over-text and label-spill rules all
+  // miss it. Reported once per box when a line leaves the nearest non-inline ancestor by 4px or
+  // more. Controls (rule 5b owns them), absolute/fixed/transformed parts, horizontal scrollers,
+  // clipping owners (overflow other than visible: the clipping rule owns those) and carousels are left alone.
+  try {
+    const escapeReported = new Set();
+    for (let i = 0; i < runs.length; i++) {
+      const run = runs[i];
+      const p = run.p;
+      if (!run.vis || run.vis.right < run.r.right - 1 || run.vis.left > run.r.left + 1) continue;
+      if (unsettled(p) || p.closest('[aria-hidden="true"]') || p.closest(ACTIONABLE) || p.closest(CAROUSEL_SLIDE)) continue;
+      let box = p;
+      while (box && box !== body && (cs(box).display === 'inline' || cs(box).display === 'contents')) box = box.parentElement;
+      if (!box || box === body || box === doc || escapeReported.has(box)) continue;
+      let skip = false;
+      for (let e = p; e && !skip; e = e.parentElement) {
+        const s = cs(e);
+        if (s.position === 'absolute' || s.position === 'fixed' || hasRealTransform(s)) skip = true;
+        else if (e === box || box.contains(e)) {
+          if (s.overflowX !== 'visible') skip = true;
+        } else if (s.overflowX === 'auto' || s.overflowX === 'scroll') skip = true;
+        if (e === body) break;
+      }
+      if (skip) continue;
+      const br = box.getBoundingClientRect();
+      if (br.width < 8 || br.height < 8) continue;
+      const escRight = run.r.right - br.right;
+      const escLeft = br.left - run.r.left;
+      const esc = Math.max(escRight, escLeft);
+      if (esc < 4) continue;
+      escapeReported.add(box);
+      const out = escRight >= escLeft
+        ? { left: Math.max(run.r.left, br.right), right: run.r.right, top: run.r.top, bottom: run.r.bottom }
+        : { left: run.r.left, right: Math.min(run.r.right, br.left), top: run.r.top, bottom: run.r.bottom };
+      push({ kind: 'overlap', ruleId: 'text-escapes-box', severity: 'warning', selector: getSelector(box), details: 'Text "' + snippet(run.n.nodeValue) + '" runs ' + Math.round(esc) + 'px out of its box ' + getSelector(box) + ' (' + Math.round(br.width) + 'px wide)', rect: toRect(out) });
+    }
+  } catch (err) {
+    detectorFailed('overlap', err);
+  }
+
   // ---- 5c. actionable controls stacked inside one fixed/sticky layer -------------------------
   // The flow rule above leaves out every control that sits in a fixed or sticky layer, and the
   // label-spill rule needs a label wider than its own box. A sticky header whose menu, search and
