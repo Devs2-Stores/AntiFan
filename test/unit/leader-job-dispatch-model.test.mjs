@@ -285,11 +285,85 @@ describe("worker-status reads the same model", () => {
   });
 });
 
-test("the dispatch help documents the refusal, the override and the warning", () => {
+describe("dispatch --model starts a fresh pane on another model", () => {
+  test("the printed input launches omp --model and the round records that model, not the config default", () => {
+    const home = ompHome({ defaultModel: "devin/swe-2-1" });
+    const w = world(home.env);
+    const j = initJob(w);
+    const r = dispatch(w, j, "terminal-7", "work", "", ["--model", "aibox/qwen3.8-flash:max"]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.last.input, /^omp --model aibox\/qwen3\.8-flash "@.+\.md"\r$/, "the thinking suffix is stripped from the launched line too");
+    assert.equal(r.last.model, "aibox/qwen3.8-flash");
+    assert.equal(r.last.modelSource, "flag");
+    const round = j.job().rounds[0];
+    assert.equal(round.worker.model, "aibox/qwen3.8-flash");
+    assert.equal(round.worker.modelSource, "flag");
+  });
+
+  test("a default without the flag still launches the bare omp line", () => {
+    const home = ompHome({ defaultModel: "devin/swe-2-1" });
+    const w = world(home.env);
+    const j = initJob(w);
+    const r = dispatch(w, j, "terminal-7", "work");
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.last.input, /^omp "@.+\.md"\r$/);
+    assert.equal(r.last.modelSource, "config");
+  });
+
+  test("an explicit --model on the 9router/cc route is refused, naming the flag as its source", () => {
+    const home = ompHome({ defaultModel: "anthropic/claude-sonnet-5-5" });
+    const w = world(home.env);
+    const j = initJob(w);
+    const r = dispatch(w, j, "terminal-7", "work", "", ["--model", "9router/cc/claude-haiku-5-5"]);
+    assert.equal(r.code, 4, r.stderr);
+    assert.match(r.stderr, /9router\/cc\/claude-haiku-5-5/);
+    assert.match(r.stderr, /from --model on this dispatch/);
+    assert.equal(j.job().rounds.length, 0, "the refusal happens before the round is recorded");
+  });
+
+  test("--model must be a plain id: shell words and empty values are USAGE", () => {
+    const home = ompHome({ defaultModel: "devin/swe-2-1" });
+    const w = world(home.env);
+    const j = initJob(w);
+    const bad = dispatch(w, j, "terminal-7", "work", "", ["--model", "aibox/qwen 3.8; rm"]);
+    assert.equal(bad.code, 2, bad.stderr);
+    assert.match(bad.stderr, /not a plain model id/);
+    assert.equal(j.job().rounds.length, 0);
+  });
+
+  test("--model on a follow-up pane is refused: a running OMP keeps its own model", () => {
+    const home = ompHome({ defaultModel: "anthropic/claude-sonnet-5-5" });
+    const w = world(home.env);
+    writeRun(w, "terminal-7", { ompSessionId: OMP_ID, runSeq: 1 });
+    transcript(home.sessions, [modelChange("anthropic/claude-sonnet-5-5")]);
+    const j = initJob(w);
+    const r = dispatch(w, j, "terminal-7", "work", "", ["--model", "aibox/qwen3.8-flash"]);
+    assert.equal(r.code, 2, r.stderr);
+    assert.match(r.stderr, /only fits a fresh pane/);
+    assert.equal(j.job().rounds.length, 0);
+  });
+
+  test("the credential-block warning judges the --model provider, not the config default", () => {
+    const until = Date.now() + HOUR;
+    const home = ompHome({
+      defaultModel: "anthropic/claude-sonnet-5-5",
+      rows: [{ credentialId: 20, provider: "aibox", providerKey: "aibox:oauth", until }],
+    });
+    const w = world(home.env);
+    const j = initJob(w);
+    const r = dispatch(w, j, "terminal-7", "work", "", ["--model", "aibox/qwen3.8-flash"]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.last.providerBlock.provider, "aibox");
+    assert.match(r.stderr, /aibox is under an active credential block/);
+  });
+});
+
+test("the dispatch help documents the refusal, the override, the warning and --model", () => {
   const w = world(ompHome().env);
   const r = cli(w, ["--help"]);
   assert.equal(r.code, 0);
   assert.match(r.stdout, /--allow-ide-suffix-model/);
   assert.match(r.stdout, /round\.worker\.model/);
   assert.match(r.stdout, /providerBlock/);
+  assert.match(r.stdout, /--model ID/);
 });

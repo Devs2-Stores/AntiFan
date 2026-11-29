@@ -54,6 +54,25 @@ describe("init --kind adhoc", () => {
     assert.equal(cli(w, ["init", "--kind", "bogus", "--slug", "a"]).code, 2);
   });
 
+  test("--leader of another terminal warns on stderr and records leaderMismatch (ids drift after a re-split)", () => {
+    const w = world(); // the helper env sets ANTIFAN_TERMINAL_SESSION_ID=terminal-1
+    const r = cli(w, ["init", "--kind", "adhoc", "--slug", "stale", "--leader", "terminal-9"]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stderr, /warning: --leader terminal-9 is not this terminal \(terminal-1\)/);
+    assert.match(r.last.leaderMismatch, /needs-me, status and wait-workers/);
+    const job = JSON.parse(fs.readFileSync(path.join(r.last.jobDir, "job.json"), "utf8"));
+    assert.equal(job.leader.terminal, "terminal-9", "the flag still wins, the warning only reports");
+    const same = cli(w, ["init", "--kind", "adhoc", "--slug", "same"]);
+    assert.equal(same.code, 0, same.stderr);
+    assert.equal(same.last.leaderMismatch, undefined, "no --leader (falls back to this terminal): no mismatch key");
+    assert.ok(!same.stderr.includes("warning: --leader"));
+    const blind = cli(w, ["init", "--kind", "adhoc", "--slug", "blind", "--leader", "terminal-9"], { ANTIFAN_TERMINAL_SESSION_ID: "" });
+    assert.equal(blind.last.leaderMismatch, undefined, "without an own id there is nothing to compare, no false warning");
+    const fb = cli(w, ["init", "--slug", "fbm", "--issue-id", "10", "--shop", "s.example", "--no-sheet", "--leader", "terminal-9"]);
+    assert.equal(fb.code, 0, fb.stderr);
+    assert.match(fb.last.leaderMismatch, /is not this terminal/, "the feedback init path warns the same way");
+  });
+
   test("a feedback init keeps its output keys and job shape", () => {
     const w = world();
     const r = cli(w, ["init", "--slug", "fb", "--issue-id", "9", "--shop", "s.example", "--no-sheet"]);

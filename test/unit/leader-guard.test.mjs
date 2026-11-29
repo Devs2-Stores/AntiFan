@@ -504,6 +504,32 @@ test("shell writes into a theme folder are refused (best effort), into the ledge
   assert.equal(await hook.call("bash", { command: `type ${hero}` }), undefined);
 });
 
+// 2026-11-29 kaizen (Leader observed live, bash cwd in a theme workspace): the old rule refused a line whenever a
+// write verb appeared anywhere in it - even inside a quoted `--title` - because the cwd alone answered for the target.
+// A verb is now refused only when its own target operand resolves into the theme; quoted words are data.
+test("a shell write verb is attributed to its target operand, not to the cwd or to quoted words", async () => {
+  const hook = makeHook();
+  const hero = path.join(themeRoot, "sections", "hero.liquid").replace(/\\/g, "/");
+  const theme = slash(themeRoot);
+  const scratch = slash(path.join(jobsRoot, "_kaizen-tmp"));
+  // The two false positives, run with the bash cwd inside the theme workspace:
+  assert.equal(await hook.call("bash", { command: `rm -rf ${scratch}`, cwd: themeRoot }), undefined, "absolute target outside the theme");
+  assert.equal(await hook.call("bash", { command: `rm -rf E:/Work/scratch/leader/_kaizen-tmp`, cwd: themeRoot }), undefined, "target under the Leader scratch root");
+  const initLine =
+    `node E:/Work/apps/AntiFan/scripts/leader/leader-job.mjs init --kind adhoc --slug kaizen-leader-guard ` +
+    `--title "Kaizen: leader-guard rm false positive, init leader mismatch, worker model resolve" 2>&1 | cut -c1-200`;
+  assert.equal(await hook.call("bash", { command: initLine, cwd: themeRoot }), undefined, "a quoted --title word is not a write verb");
+  assert.equal(await hook.call("bash", { command: `cp ${hero} ${slash(plainDir)}/backup.json`, cwd: themeRoot }), undefined, "copying a theme file out reads it");
+  // The real writes stay refused from every cwd:
+  assertRefused(await hook.call("bash", { command: "rm -rf sections/hero.liquid", cwd: themeRoot }), "REFUSED_LEADER_THEME_EDIT");
+  assertRefused(await hook.call("bash", { command: "echo x >> notes.txt", cwd: themeRoot }), "REFUSED_LEADER_THEME_EDIT");
+  assertRefused(await hook.call("bash", { command: "git rm sections/hero.liquid", cwd: themeRoot }), "REFUSED_LEADER_THEME_EDIT");
+  assertRefused(await hook.call("bash", { command: `mv ${slash(plainDir)}/a.md ${theme}/sections`, cwd: plainDir }), "REFUSED_LEADER_THEME_EDIT");
+  assertRefused(await hook.call("bash", { command: `bash -c "rm ${hero}"`, cwd: plainDir }), "REFUSED_LEADER_THEME_EDIT");
+  assertRefused(await hook.call("bash", { command: `echo $(rm -rf ${theme}/sections)`, cwd: plainDir }), "REFUSED_LEADER_THEME_EDIT");
+  assertRefused(await hook.call("bash", { command: `cd ${theme} && rm notes.liquid`, cwd: plainDir }), "REFUSED_LEADER_THEME_EDIT");
+});
+
 test("the sheet write tool is refused through the native name, write xd:// and eval", async () => {
   const hook = makeHook();
   const args = { cell: "F12", value: "Done" };

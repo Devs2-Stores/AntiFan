@@ -459,19 +459,186 @@ function fileTargetsOf(input: Record<string, unknown>): string[] {
 const SHELL_WRITE_RE =
   /(?:^|[\s;&|(])(?:\d?>{1,2}(?!>)(?!&|\s*(?:\/dev\/null|nul|\$null)(?![\w./-]))|set-content|add-content|out-file|tee|cp|copy|copy-item|mv|move|move-item|rm|del|erase|remove-item|ren|rename-item|new-item|touch|mkdir|md)(?![\w-])/i;
 
-/** Best-effort: a shell line with a write verb or redirect that names (or runs in) a theme workspace. */
-function shellWritesTheme(command: string, cwd: string, jobsRoot: string, env: Env): string | null {
+/** A null-device redirect target swallows output; it can never be a theme file. */
+const SHELL_NULL_TARGET_RE = /^(?:\/dev\/null|nul|\$null)$/i;
+
+/**
+ * The shell's write verbs and which operand the shell writes to: create, delete and modify verbs take every
+ * operand; `cp` and `copy` only the destination (copying a file out of a theme reads it); moves and renames
+ * take both sides (a move removes its source, which is a write into where it came from).
+ */
+const SHELL_WRITE_TARGETS: Record<string, "all" | "last"> = {
+  rm: "all",
+  del: "all",
+  erase: "all",
+  "remove-item": "all",
+  touch: "all",
+  mkdir: "all",
+  md: "all",
+  "new-item": "all",
+  tee: "all",
+  "set-content": "all",
+  "add-content": "all",
+  "out-file": "all",
+  mv: "all",
+  move: "all",
+  "move-item": "all",
+  ren: "all",
+  "rename-item": "all",
+  cp: "last",
+  copy: "last",
+  "copy-item": "last",
+};
+
+/** The redirect operator leading a word (`> out`, `2>>log`, `<<'EOF'`, `&>both.log`, `2>&1`) and what is glued after it. */
+function splitRedirect(word: string): { kind: "out" | "in" | "dup" | "heredoc" | null; target: string } {
+  if (word.startsWith("&>")) return { kind: "out", target: word.replace(/^&>>?/, "") };
+  const m = /^(\d*)(>>|>|<<|<)(.*)$/.exec(word);
+  if (m === null) return { kind: null, target: "" };
+  const op = m[2] as string;
+  const rest = m[3] as string;
+  if (op === "<<") return { kind: "heredoc", target: rest };
+  if (op === "<") return rest.startsWith("&") ? { kind: "dup", target: "" } : { kind: "in", target: rest };
+  return rest.startsWith("&") ? { kind: "dup", target: "" } : { kind: "out", target: rest };
+}
+
+/**
+ * The unquoted command spans of `line`: `$(...)`, backticks and `(...)` subshells - text the shell runs as a
+ * command line of its own. Quoted text is skipped, nesting is counted, and a span left open runs to the line end.
+ */
+function shellCodeSpans(line: string): string[] {
+  const spans: string[] = [];
+  let quote = "";
+  const skipQuoted = (from: number): number => {
+    const open = line.charAt(from);
+    let j = from + 1;
+    while (j < line.length && line.charAt(j) !== open) j += open === "'" || line.charAt(j) !== "\\" ? 1 : 2;
+    return j;
+  };
+  for (let i = 0; i < line.length && spans.length < 12; i += 1) {
+    const ch = line.charAt(i);
+    if (quote !== "") {
+      if (ch === "\\" && quote !== "'") i += 1;
+      else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "\\") {
+      i += 1;
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === "`") {
+      const end = line.indexOf("`", i + 1);
+      spans.push(line.slice(i + 1, end < 0 ? line.length : end));
+      if (end < 0) break;
+      i = end;
+    } else if ((ch === "$" && line.charAt(i + 1) === "(") || ch === "(") {
+      const content = i + (ch === "$" ? 2 : 1);
+      let depth = 1;
+      let j = content;
+      while (j < line.length && depth > 0) {
+        const c = line.charAt(j);
+        if (c === "'" || c === '"') j = skipQuoted(j) + 1;
+        else if (c === "`") {
+          const e = line.indexOf("`", j + 1);
+          j = e < 0 ? line.length : e + 1;
+        } else if ((c === "$" && line.charAt(j + 1) === "(") || c === "(") {
+          depth += 1;
+          j += c === "$" ? 2 : 1;
+        } else if (c === ")") {
+          depth -= 1;
+          j += 1;
+        } else j += 1;
+      }
+      spans.push(line.slice(content, Math.max(content, j - 1)));
+      i = j - 1;
+    }
+  }
+  return spans;
+}
+
+/**
+ * The theme workspace a shell line writes into, or null. A write verb counts only for its actual target operand:
+ * relative operands resolve against the cwd the line runs in (a leading `cd <theme>` moves it), absolute operands
+ * resolve themselves, and a bare word inside a quoted argument of a plain program (a `--title "..."` string) is
+ * data, never a verb. Code the shell runs itself - `-c` strings of shell interpreters, `$(...)`, backticks and
+ * subshells - is re-read as a command line. Best-effort, like everything here: a script (`node x.js`, `sed -i`)
+ * that writes the file itself is not a shell verb and is not seen.
+ */
+function shellWritesTheme(command: string, cwd: string, jobsRoot: string, env: Env, depth = 0): string | null {
   const line = maskHeredocBodies(command);
-  if (!SHELL_WRITE_RE.test(line)) return null;
-  if (isThemePath(cwd, jobsRoot, env)) return cwd;
-  const tokens = line
-    .replace(/["'`]/g, " ")
-    .split(/\s+/)
-    .map((token) => token.replace(/^\d?>>?/, ""))
-    .filter((token) => token.length > 0 && !token.startsWith("-") && /[\\/.]/.test(token))
-    .slice(0, SHELL_TOKEN_LIMIT);
-  for (const token of tokens) {
-    if (isThemePath(path.resolve(cwd, token), jobsRoot, env)) return token;
+  // The regex is only the cheap gate: it must also fire when a verb sits directly behind a quote (the
+  // `-c "rm ..."` string), which the per-word analysis below then judges by position, not by this text.
+  if (!SHELL_WRITE_RE.test(line) && !SHELL_WRITE_RE.test(line.replace(/["'`]/g, " "))) return null;
+  let eff = cwd;
+  let checks = 0;
+  const writesIntoTheme = (token: string): boolean => {
+    if (checks >= SHELL_TOKEN_LIMIT || token.length === 0 || token.startsWith("&") || SHELL_NULL_TARGET_RE.test(token)) return false;
+    checks += 1;
+    return isThemePath(path.resolve(eff, token), jobsRoot, env);
+  };
+  for (const statement of shellStatements(line)) {
+    const words = statement.words;
+    if (words.length === 0) continue;
+    const cmdIndex = words.length - leadingCommand(words).length;
+    const cmd = verbOf((words[cmdIndex] ?? "") as string);
+    const outs: string[] = [];
+    const operands: string[] = [];
+    let pending: "out" | "skip" | null = null;
+    for (let i = 0; i < words.length; i += 1) {
+      const word = words[i] as string;
+      if (pending !== null) {
+        if (pending === "out") outs.push(word);
+        pending = null;
+        continue;
+      }
+      const redirect = splitRedirect(word);
+      if (redirect.kind !== null) {
+        if (redirect.kind === "out") {
+          if (redirect.target.length > 0) outs.push(redirect.target);
+          else pending = "out";
+        } else if (redirect.kind !== "dup") {
+          pending = "skip"; // `< file` reads a file, `<< TAG` names the here-doc delimiter: neither is a write target
+        }
+        continue;
+      }
+      if (i > cmdIndex && !word.startsWith("-")) operands.push(word);
+    }
+    for (const token of outs) {
+      if (writesIntoTheme(token)) return token;
+    }
+    if (cmd === "cd") {
+      const first = operands[0];
+      if (first !== undefined) eff = path.resolve(eff, first);
+      continue;
+    }
+    const role = SHELL_WRITE_TARGETS[cmd];
+    if (role === "last" && operands.length > 0) {
+      if (writesIntoTheme(operands[operands.length - 1] as string)) return operands[operands.length - 1] as string;
+    } else if (role !== undefined) {
+      for (const token of operands) {
+        if (writesIntoTheme(token)) return token;
+      }
+    } else if (words.some((word, index) => index > cmdIndex && SHELL_WRITE_TARGETS[verbOf(word)] !== undefined)) {
+      // A write verb as an argument of another command (`git rm x.liquid`): the verb runs, and any path the
+      // statement names is a plausible target of it.
+      for (const token of operands) {
+        if (writesIntoTheme(token)) return token;
+      }
+    }
+    if (depth < 2) {
+      if (NESTED_SHELLS[cmd] === true) {
+        for (let i = cmdIndex + 1; i + 1 < words.length; i += 1) {
+          if (!NESTED_SHELL_FLAG_RE.test(words[i] as string)) continue;
+          const nested = shellWritesTheme(words[i + 1] as string, eff, jobsRoot, env, depth + 1);
+          if (nested !== null) return nested;
+          i += 1;
+        }
+      }
+      for (const span of shellCodeSpans(statement.raw)) {
+        const nested = shellWritesTheme(span, eff, jobsRoot, env, depth + 1);
+        if (nested !== null) return nested;
+      }
+    }
   }
   return null;
 }
@@ -875,6 +1042,8 @@ interface ShellStatement {
   words: string[];
   /** The stage filters the previous stage's output (it follows a `|`) instead of reading a file of its own. */
   piped: boolean;
+  /** The statement's source text (quotes included), so command spans inside it can be found. */
+  raw: string;
 }
 
 /** Splits a shell line into statements (`;` `&&` `||` `&` newline) and pipeline stages (`|`) outside quotes. */
@@ -885,15 +1054,17 @@ function shellStatements(line: string): ShellStatement[] {
   let started = false;
   let quote = "";
   let piped = false;
+  let start = 0;
   const endWord = (): void => {
     if (started) words.push(word);
     word = "";
     started = false;
   };
-  const endStatement = (nextPiped: boolean): void => {
+  const endStatement = (nextPiped: boolean, at: number): void => {
     endWord();
-    if (words.length > 0) statements.push({ words, piped });
+    if (words.length > 0) statements.push({ words, piped, raw: line.slice(start, at) });
     words = [];
+    start = at;
     piped = nextPiped;
   };
   for (let i = 0; i < line.length && statements.length < SHELL_TOKEN_LIMIT; i += 1) {
@@ -905,22 +1076,22 @@ function shellStatements(line: string): ShellStatement[] {
       quote = ch;
       started = true;
     } else if (ch === "\n" || ch === "\r" || ch === ";") {
-      endStatement(false);
+      endStatement(false, i + 1);
     } else if (ch === "|") {
       const double = line.charAt(i + 1) === "|";
       if (double) i += 1;
-      endStatement(!double);
+      endStatement(!double, i + 1);
     } else if (ch === "&") {
       const prev = line.charAt(i - 1);
       const next = line.charAt(i + 1);
       if (next === "&") {
         i += 1;
-        endStatement(false);
+        endStatement(false, i + 1);
       } else if (prev === ">" || prev === "<" || next === ">") {
         word += ch;
         started = true;
       } else if (words.length > 0 || started) {
-        endStatement(false);
+        endStatement(false, i + 1);
       }
     } else if (/\s/.test(ch)) {
       endWord();
@@ -929,7 +1100,7 @@ function shellStatements(line: string): ShellStatement[] {
       started = true;
     }
   }
-  endStatement(false);
+  endStatement(false, line.length);
   return statements;
 }
 

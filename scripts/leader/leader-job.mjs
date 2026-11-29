@@ -29,7 +29,7 @@ export function setNudgeImpl(fn) {
   nudgeImpl = fn;
 }
 import { crossCheckRound } from "./evidence-xcheck.mjs";
-import { blockWarning, defaultAuthDb, defaultConfigFile, isIdeSuffixRoute, providerBlock, resolveWorkerModel } from "./worker-model.mjs";
+import { blockWarning, defaultAuthDb, defaultConfigFile, isIdeSuffixRoute, providerBlock, resolveWorkerModel, stripThinkingLevel } from "./worker-model.mjs";
 import { evidenceRecord, evidenceRefusals, loadEvidence, ownerQuoteProblem, scanCliApprovals } from "./qa-gates.mjs";
 import { index as shopFolderIndex } from "./shop-folder-index.mjs";
 
@@ -122,7 +122,7 @@ Commands
        or the marker is gone). --customer-file holds customer-written text (dashboard message, devNote, comments): it
        is fenced by untrusted.mjs and placed before the task text, so the Leader never assembles a prompt by hand.
   dispatch --job DIR --worker TERMINAL [--prompt FILE] [--kind work|followup|close|review]
-       [--mode auto|fresh|followup] [--cwd DIR] [--skip-token-probe --reason "<why>"] [--owner-quote "<owner's words>"]
+       [--mode auto|fresh|followup] [--cwd DIR] [--model ID] [--skip-token-probe --reason "<why>"] [--owner-quote "<owner's words>"]
        [--allow-busy] [--allow-low-memory] [--allow-low-disk] [--allow-no-owner] [--allow-extra-round --reason "<text>"]
        [--allow-ide-suffix-model] [--cap name=NUMBER]... [--forbid "<action>"]...
        Without --prompt a work/followup round uses the round's own prompt file (<slug>.prompt.md that init wrote, later
@@ -131,10 +131,14 @@ Commands
        (typed into a pane that already runs the agent CLI) also prints {message}: pass it as terminal.write {message}, not
        {input}. closeNow lists
        worker terminals of earlier rounds that are still open (a replaced worker): terminal.close each right away.
-       Every round records the worker's model (round.worker.model, modelSource: transcript | config | null): a follow-up
+       Every round records the worker's model (round.worker.model, modelSource: transcript | config | flag | null): a follow-up
        pane answers from the model_change rows of its own OMP transcript, a fresh pane (no OMP session yet) from
        modelRoles.default of the OMP config (OMP_CONFIG_FILE, default ~/.omp/agent/config.yml); "unknown" when neither
-       answers, and the round continues. A work/followup round whose model is on the 9router/cc route is refused (exit 4):
+       answers, and the round continues. --model ID starts a FRESH pane on another model (a credential-blocked default):
+       the printed input becomes omp --model ID "@<prompt>" and the round records that model with modelSource "flag";
+       refused on a follow-up pane (running OMP keeps its own model, switch it with /model in the pane).
+       A work/followup round whose model is on the 9router/cc route is refused (exit 4) - also when that route comes
+       from --model:
        that route names every MCP tool with an _ide suffix the runtime rejects as "Tool not found", so the round would
        spend itself on failing calls. Close that worker and open one on another model;
        --allow-ide-suffix-model overrides for a round that needs no browser tool. A model whose provider has an active
@@ -780,13 +784,28 @@ function loginBlock({ orgId, email, reason, themeId, job }) {
 
 const ADHOC_REFUSED_FLAGS = ["issue-id", "shop", "sheet", "gid", "no-sheet", "snapshot-file", "cols-work", "cols-owner", "cols-note", "cols-done", "keys", "profile"];
 
+/**
+ * The Leader terminal a new job is filed under. AntiFan can give the Leader a new terminal id (a restart, a workspace
+ * re-split), so a --leader copied from a handoff can name a terminal that is no longer this one: the job is then
+ * invisible to needs-me/status/wait-workers run here. That case is warned, never refused (another Leader may own it).
+ */
+function initLeader(flags) {
+  const own = process.env.ANTIFAN_TERMINAL_SESSION_ID?.trim() || null;
+  const leaderArg = one(flags, "leader") || own;
+  if (!leaderArg) throw new CliError(EXIT.USAGE, "missing the Leader terminal: pass --leader or set ANTIFAN_TERMINAL_SESSION_ID");
+  const leaderTerminal = validTerminalId(leaderArg, "leader");
+  const leaderMismatch = own && own !== leaderTerminal
+    ? `--leader ${leaderTerminal} is not this terminal (${own}): needs-me, status and wait-workers run here will not list the job; drop --leader unless that Leader owns it`
+    : null;
+  if (leaderMismatch) process.stderr.write(`warning: ${leaderMismatch}\n`);
+  return { leaderTerminal, leaderMismatch };
+}
+
 /** init --kind adhoc: a job that is not a feedback issue. It has no issue, shop, sheet or snapshot. */
 function cmdInitAdhoc(flags, slug) {
   const wrong = ADHOC_REFUSED_FLAGS.filter((f) => flags.has(f));
   if (wrong.length) throw new CliError(EXIT.USAGE, `--kind adhoc has no issue, shop or sheet: remove ${wrong.map((f) => `--${f}`).join(", ")}`);
-  const leaderArg = one(flags, "leader") || process.env.ANTIFAN_TERMINAL_SESSION_ID;
-  if (!leaderArg) throw new CliError(EXIT.USAGE, "missing the Leader terminal: pass --leader or set ANTIFAN_TERMINAL_SESSION_ID");
-  const leaderTerminal = validTerminalId(leaderArg, "leader");
+  const { leaderTerminal, leaderMismatch } = initLeader(flags);
   const title = (one(flags, "title") ?? "").replace(/\s+/g, " ").trim() || slug;
   const { name, dir } = allocJobDir(slug);
   const leaderRun = readRun(runsDirOf(flags), leaderTerminal);
@@ -807,7 +826,7 @@ function cmdInitAdhoc(flags, slug) {
   const promptPath = promptPathFor(dir, job, 1);
   fs.writeFileSync(promptPath, `${render(readTemplate("worker-header-adhoc.md"), jobVars(job, 1, reportPath, "work", dir))}\n# Việc\n{{TASK}}\n`);
   saveJob(dir, job);
-  emit({ cmd: "init", ok: true, jobDir: fwd(dir), job: name, state: job.state, kind: "adhoc", title, promptPath, nextReportPath: reportPath, note: "replace the {{TASK}} line in the prompt, then run dispatch" });
+  emit({ cmd: "init", ok: true, jobDir: fwd(dir), job: name, state: job.state, kind: "adhoc", title, promptPath, nextReportPath: reportPath, ...(leaderMismatch ? { leaderMismatch } : {}), note: "replace the {{TASK}} line in the prompt, then run dispatch" });
   return EXIT.OK;
 }
 
@@ -825,9 +844,7 @@ async function cmdInit(flags) {
   }
   const sheetId = noSheet ? "" : req(flags, "sheet");
   const gid = noSheet || one(flags, "gid") === undefined || one(flags, "gid") === "" ? null : String(one(flags, "gid"));
-  const leaderArg = one(flags, "leader") || process.env.ANTIFAN_TERMINAL_SESSION_ID;
-  if (!leaderArg) throw new CliError(EXIT.USAGE, "missing the Leader terminal: pass --leader or set ANTIFAN_TERMINAL_SESSION_ID");
-  const leaderTerminal = validTerminalId(leaderArg, "leader");
+  const { leaderTerminal, leaderMismatch } = initLeader(flags);
   const profile = one(flags, "profile") || "haravan";
   if (!["haravan", "sheet-only"].includes(profile)) throw new CliError(EXIT.USAGE, "--profile must be haravan or sheet-only");
 
@@ -900,6 +917,7 @@ async function cmdInit(flags) {
     promptPath,
     nextReportPath: reportPath,
     ...(folders.length ? { shopFolders: folders, ...(multiBind(folders) ? { shopFolderWarning: shopFolderWarning(shop, folders, null) } : {}) } : {}),
+    ...(leaderMismatch ? { leaderMismatch } : {}),
     note: "replace the {{TASK}} line in the prompt, then run dispatch",
   });
   return EXIT.OK;
@@ -1086,22 +1104,35 @@ async function cmdDispatch(flags) {
   // doing the work would fail at every tool.
   const configFile = defaultConfigFile();
   const workerModel = resolveWorkerModel({ run, sessionsDir: one(flags, "sessions-dir") || defaultSessionsDir(), configFile });
-  if (isIdeSuffixRoute(workerModel.model) && (kind === "work" || kind === "followup") && one(flags, "allow-ide-suffix-model") !== true) {
-    const from = workerModel.source === "transcript" ? `its OMP transcript (${path.basename(workerModel.transcript)})` : `the modelRoles.default of ${fwd(configFile)}`;
+  // --model <id>: start the fresh pane on another model (e.g. when the configured default sits under a credential
+  // block). Everything below judges THAT model, so the _ide refusal and the block warning describe what the pane will
+  // actually run, and the round records the same model the printed input launches.
+  const modelFlag = one(flags, "model");
+  const launchModel = modelFlag === undefined ? null : stripThinkingLevel(String(modelFlag));
+  if (modelFlag !== undefined && (!launchModel || launchModel.startsWith("-") || !/^[A-Za-z0-9._/:~-]+$/.test(launchModel))) {
+    throw new CliError(EXIT.USAGE, `--model "${String(modelFlag)}" is not a plain model id: pass one like aibox/qwen3.8-flash (no spaces, quotes or flags around it)`);
+  }
+  const roundModel = launchModel ?? workerModel.model;
+  if (isIdeSuffixRoute(roundModel) && (kind === "work" || kind === "followup") && one(flags, "allow-ide-suffix-model") !== true) {
+    const from = launchModel
+      ? "--model on this dispatch"
+      : workerModel.source === "transcript"
+        ? `its OMP transcript (${path.basename(workerModel.transcript)})`
+        : `the modelRoles.default of ${fwd(configFile)}`;
     throw new CliError(
       EXIT.REFUSED,
-      `worker ${worker} runs ${workerModel.model}, from ${from}: that route names every MCP tool with an _ide suffix the runtime rejects as "Tool not found", so the round would spend itself on failing calls. Close that worker and open a pane on a model outside the 9router/cc route, then dispatch again; --allow-ide-suffix-model only for a round that needs no browser tool`,
+      `worker ${worker} runs ${roundModel}, from ${from}: that route names every MCP tool with an _ide suffix the runtime rejects as "Tool not found", so the round would spend itself on failing calls. Close that worker and open a pane on a model outside the 9router/cc route (on a fresh pane, --model <id> here does it), then dispatch again; --allow-ide-suffix-model only for a round that needs no browser tool`,
       {
-        model: workerModel.model,
-        modelSource: workerModel.source,
+        model: roundModel,
+        modelSource: launchModel ? "flag" : workerModel.source,
         next: `node ${fwd(path.join(HERE, "close-worker.mjs"))} ${worker}   then create a pane on another model and run this dispatch again; --allow-ide-suffix-model only for a round that needs no browser tool`,
       },
     );
   }
-  const workerModelBlock = workerModel.model ? providerBlock(defaultAuthDb(configFile), workerModel.model) : null;
+  const workerModelBlock = roundModel ? providerBlock(defaultAuthDb(configFile), roundModel) : null;
   const block = workerModelBlock ? blockWarning(workerModelBlock) : null;
   if (block) process.stderr.write(`warning: ${block.note}\n`);
-  if (!workerModel.model) process.stderr.write(`note: model: unknown for worker ${worker} (no OMP transcript and no modelRoles.default in ${fwd(configFile)}); the round continues\n`);
+  if (!roundModel) process.stderr.write(`note: model: unknown for worker ${worker} (no OMP transcript and no modelRoles.default in ${fwd(configFile)}); the round continues\n`);
   // The worker's project folder: --cwd on the first dispatch, remembered on the job for later rounds. A folder bound to
   // a Haravan theme gets its hrv session probed first: an expired token fails every theme command a worker would try, so
   // the round gets a LOGIN block (services@f1genz.com + OTP from otp-inbox) instead of a refusal.
@@ -1182,6 +1213,9 @@ async function cmdDispatch(flags) {
   let mode = one(flags, "mode") || "auto";
   if (!["auto", "fresh", "followup"].includes(mode)) throw new CliError(EXIT.USAGE, "--mode must be auto, fresh or followup");
   if (mode === "auto") mode = run && run.ompSessionId && run.state !== "ended" ? "followup" : "fresh";
+  if (launchModel && mode !== "fresh") {
+    throw new CliError(EXIT.USAGE, `--model ${launchModel} only fits a fresh pane: ${worker} already runs inside OMP (mode ${mode}); switch its model with /model in the pane, or close it and dispatch a new one with --model`);
+  }
   // A fresh round starts another omp.exe (hundreds of MB to GBs of private memory). When Windows
   // runs out of commit it ends a process at random, and the terminal host takes every session with it.
   const commit = mode === "fresh" ? readCommitPressure(commitFileOf(flags)) : null;
@@ -1218,13 +1252,13 @@ async function cmdDispatch(flags) {
   if (rendered !== text) fs.writeFileSync(promptPath, rendered);
 
   const followupText = `Đọc ${promptPath} rồi làm theo đúng hướng dẫn trong đó (ghi report vào ${reportPath}).`;
-  const input = mode === "fresh" ? `omp "@${promptPath}"\r` : `${followupText}\r`;
+  const input = mode === "fresh" ? `omp${launchModel ? ` --model ${launchModel}` : ""} "@${promptPath}"\r` : `${followupText}\r`;
   const preOmp = run?.ompSessionId ?? null;
   const round = {
     n,
     kind,
     mode,
-    worker: { terminal: worker, ompSessionId: preOmp, model: workerModel.model, modelSource: workerModel.source },
+    worker: { terminal: worker, ompSessionId: preOmp, model: roundModel, modelSource: launchModel ? "flag" : workerModel.source },
     preOmpSessionId: preOmp,
     promptPath,
     reportPath,
@@ -1269,8 +1303,8 @@ async function cmdDispatch(flags) {
     mode,
     worker,
     ownerCheck,
-    model: workerModel.model ?? "unknown",
-    modelSource: workerModel.source,
+    model: roundModel ?? "unknown",
+    modelSource: launchModel ? "flag" : workerModel.source,
     ...(block ? { providerBlock: block } : {}),
     state: job.state,
     input,
