@@ -80,6 +80,45 @@ export function workerTranscriptText(run, sessionsDir = defaultSessionsDir(), ma
   return file ? readTail(file, maxBytes) : null;
 }
 
+/**
+ * Where the newest turn in transcript `text` stands, read back from its last message entry: the last assistant message
+ * gives `{ turnEnded, stopReason }` (turnEnded false for "toolUse": a tool call or the next model call is under way;
+ * true for "stop" or any other end: the OMP is idle, or parked on a background job), a newer user message gives
+ * `{ turnEnded: false, stopReason: null }` (input arrived, no reply yet). Tool results and custom entries do not
+ * decide. Null when the text shows no message, or its last assistant message carries no stopReason.
+ */
+export function lastTurnState(text) {
+  const lines = text.split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i].includes('"type":"message"')) continue;
+    let ev;
+    try {
+      ev = JSON.parse(lines[i]);
+    } catch {
+      continue;
+    }
+    const role = ev.type === "message" ? ev.message?.role : null;
+    if (role === "user") return { turnEnded: false, stopReason: null };
+    if (role !== "assistant") continue;
+    const stopReason = ev.message.stopReason;
+    return typeof stopReason === "string" ? { turnEnded: stopReason !== "toolUse", stopReason } : null;
+  }
+  return null;
+}
+
+/**
+ * lastTurnState of a run's OMP session transcript tail. Null when the transcript cannot be found, read (it may be rotated
+ * away between lookup and read) or shows no message: the turn fields are an extra and never fail the caller.
+ */
+export function workerTurnState(run, sessionsDir = defaultSessionsDir(), maxBytes = TAIL_BYTES) {
+  try {
+    const text = workerTranscriptText(run, sessionsDir, maxBytes);
+    return text === null ? null : lastTurnState(text);
+  } catch {
+    return null;
+  }
+}
+
 function readTail(file, bytes) {
   const size = fs.statSync(file).size;
   const start = Math.max(0, size - bytes);

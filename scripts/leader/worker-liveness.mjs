@@ -91,6 +91,18 @@ export function sessionActivityAt(sessionsRoot, run) {
 }
 
 /**
+ * Ms since the last sign of life of `run`: its newest run-file event or the hand-over at `since`, whichever is later,
+ * or a newer write to its OMP session transcript or subagent transcripts. `activityAt` returns that newest write (ms
+ * or null, e.g. sessionActivityAt); it scans directories, so it is called only when the run file alone has been quiet
+ * for at least `minMs`.
+ */
+export function quietMs(run, since, now, activityAt, minMs = 0) {
+  const last = Math.max(typeof run?.lastEventAt === "number" ? run.lastEventAt : 0, since ?? 0);
+  if (now - last < minMs || typeof activityAt !== "function") return now - last;
+  return now - Math.max(last, activityAt() ?? 0);
+}
+
+/**
  * Judge a turn that is not finished. `run` is the parsed run file or null when it does not exist, `since`
  * the ms timestamp at which the work was handed over. probe: { now, staleMs, graceMs, pidAlive (true | false
  * | null when unknown), activityAt (function returning the newest session write in ms or null, called only
@@ -121,11 +133,8 @@ export function judgeLiveness(run, since, probe = {}) {
     return { dead: true, why: `omp heartbeat stale for ${Math.round((probe.now - run.updatedAt) / 1000)} s on an idle run with no live pid (process gone)` };
   }
   if (probe.now && probe.staleMs && typeof run.lastEventAt === "number") {
-    const quietSince = (extra) => probe.now - Math.max(run.lastEventAt, since, extra ?? 0);
-    if (quietSince(0) > probe.staleMs) {
-      const quiet = quietSince(typeof probe.activityAt === "function" ? probe.activityAt() : 0);
-      if (quiet > probe.staleMs) return { dead: true, why: `no event or session file write for ${Math.round(quiet / 60_000)} min` };
-    }
+    const quiet = quietMs(run, since, probe.now, probe.activityAt, probe.staleMs);
+    if (quiet > probe.staleMs) return { dead: true, why: `no event or session file write for ${Math.round(quiet / 60_000)} min` };
   }
   return { dead: false, why: null };
 }

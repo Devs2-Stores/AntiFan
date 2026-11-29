@@ -664,6 +664,112 @@ describe("dispatch / wait / validate-report through the CLI", () => {
     assert.equal(j.job().state, "settled");
   });
 
+  /**
+   * The 29/11 incident shape: the worker's OMP is alive and `running` (its turn ended on a background job) but nothing
+   * moved for `silentMs`. Returns the run file's lastEventAt.
+   */
+  function parkRound(w, j, worker, silentMs) {
+    const job = j.job();
+    job.rounds.at(-1).dispatchedAt = Date.now() - silentMs - 10 * 60000;
+    fs.writeFileSync(path.join(j.dir, "job.json"), JSON.stringify(job));
+    const lastEventAt = Date.now() - silentMs;
+    writeRun(w, worker, { ompSessionId: "omp-new", state: "running", runSeq: 1, lastEventAt, lastTool: "bash", pid: process.pid });
+    return lastEventAt;
+  }
+  /** An OMP sessions dir holding the transcript of run "omp-new", last written `agoMs` ago. */
+  function transcript(w, lines, agoMs) {
+    const sessions = fs.mkdtempSync(path.join(w.root, "sessions-"));
+    fs.mkdirSync(path.join(sessions, "--E--Work-x--"));
+    const file = path.join(sessions, "--E--Work-x--", "2026-11-29T16-00-00-000Z_omp-new.jsonl");
+    fs.writeFileSync(file, `${lines.map((l) => JSON.stringify(l)).join("\n")}\n`);
+    const at = (Date.now() - agoMs) / 1000;
+    fs.utimesSync(file, at, at);
+    return sessions;
+  }
+  const message = (role, stopReason) => ({ type: "message", message: { role, content: [], ...(stopReason ? { stopReason } : {}) } });
+
+  test("wait exits 9 with a stalled event when the open round's worker goes silent, and repeats it only after another --stall-min", () => {
+    const w = world();
+    const j = initJob(w, "whenever");
+    assert.equal(dispatch(w, j, "terminal-7").code, 0);
+    const lastEventAt = parkRound(w, j, "terminal-7", 20 * 60000);
+    const sessions = fs.mkdtempSync(path.join(w.root, "sessions-"));
+    const waitArgs = ["wait", "--job", j.dir, "--sessions-dir", sessions, "--poll-ms", "20"];
+    const r = cli(w, [...waitArgs, "--timeout-min", "0.05"]);
+    assert.equal(r.code, 9, r.stdout + r.stderr);
+    assert.deepEqual(
+      { ...r.last, note: undefined },
+      { cmd: "wait", event: "stalled", job: j.job().job, round: 1, worker: "terminal-7", silentMin: 20, lastTool: "bash", lastEventAt, runState: "running", stallMin: 15, note: undefined },
+      "no transcript: no turnEnded field",
+    );
+    assert.match(r.last.note, /worker-status\.mjs --terminal terminal-7/);
+    const job = j.job();
+    assert.equal(job.state, "dispatched", "the round stays open");
+    assert.ok(job.rounds[0].stallNoticeAt > 0 && !job.rounds[0].settledAt && !job.rounds[0].deadAt);
+
+    const rearmed = cli(w, [...waitArgs, "--timeout-min", "0.005"]);
+    assert.equal(rearmed.code, 3, "a wait re-armed right after the notice does not repeat it");
+    assert.equal(rearmed.last.event, "timeout");
+
+    const later = j.job();
+    later.rounds[0].stallNoticeAt = Date.now() - 16 * 60000;
+    fs.writeFileSync(path.join(j.dir, "job.json"), JSON.stringify(later));
+    const again = cli(w, [...waitArgs, "--timeout-min", "0.05"]);
+    assert.equal(again.code, 9, "still silent another --stall-min after the notice");
+    assert.equal(again.last.event, "stalled");
+
+    const done = settle(w, j, "terminal-7");
+    assert.equal(done.code, 0, "the stalled round still settles normally");
+    assert.equal(done.last.event, "all-settled");
+  });
+
+  test("wait's stalled event says the worker ended its turn when its last assistant message stopped", () => {
+    const w = world();
+    const j = initJob(w, "whenever");
+    assert.equal(dispatch(w, j, "terminal-7").code, 0);
+    parkRound(w, j, "terminal-7", 40 * 60000);
+    const lines = [message("user"), message("assistant", "toolUse"), message("toolResult"), message("assistant", "stop"), { type: "custom_message", customType: "async-result" }];
+    const sessions = transcript(w, lines, 36 * 60000);
+    const r = cli(w, ["wait", "--job", j.dir, "--sessions-dir", sessions, "--poll-ms", "20", "--timeout-min", "0.05"]);
+    assert.equal(r.code, 9, r.stdout + r.stderr);
+    assert.equal(r.last.silentMin, 36, "the transcript write is the last sign of life");
+    assert.equal(r.last.turnEnded, true);
+    assert.equal(r.last.stopReason, "stop");
+  });
+
+  test("--stall-min 0 turns the stall event off, a fresh transcript write is a sign of life, a bad value is a usage error", () => {
+    const w = world();
+    const j = initJob(w, "whenever");
+    assert.equal(dispatch(w, j, "terminal-7").code, 0);
+    parkRound(w, j, "terminal-7", 20 * 60000);
+    const quiet = fs.mkdtempSync(path.join(w.root, "sessions-"));
+    const off = cli(w, ["wait", "--job", j.dir, "--sessions-dir", quiet, "--stall-min", "0", "--poll-ms", "20", "--timeout-min", "0.005"]);
+    assert.equal(off.code, 3);
+    assert.equal(off.last.event, "timeout");
+    const busy = transcript(w, [message("assistant", "toolUse")], 0);
+    const writing = cli(w, ["wait", "--job", j.dir, "--sessions-dir", busy, "--poll-ms", "20", "--timeout-min", "0.005"]);
+    assert.equal(writing.code, 3, "the run file is 20 min old but the transcript was just written");
+    const bad = cli(w, ["wait", "--job", j.dir, "--stall-min", "-1"]);
+    assert.equal(bad.code, 2);
+    assert.match(bad.stderr, /--stall-min/);
+    assert.equal(j.job().rounds[0].stallNoticeAt, undefined);
+  });
+
+  test("wait-any passes --stall-min to every job's wait and exits 9 with the stalled job first", () => {
+    const w = world();
+    const j = initJob(w, "whenever");
+    assert.equal(dispatch(w, j, "terminal-7").code, 0);
+    parkRound(w, j, "terminal-7", 6 * 60000);
+    const sessions = fs.mkdtempSync(path.join(w.root, "sessions-"));
+    const r = cli(w, ["wait-any", "--stall-min", "5", "--sessions-dir", sessions, "--poll-ms", "20", "--timeout-min", "0.05"]);
+    assert.equal(r.code, 9, r.stdout + r.stderr);
+    assert.equal(r.lines.find((l) => l.cmd === "wait")?.event, "stalled");
+    assert.equal(r.lines.find((l) => l.cmd === "wait")?.stallMin, 5);
+    const first = r.lines.find((l) => l.cmd === "wait-any");
+    assert.equal(first.event, "first");
+    assert.equal(first.exit, 9);
+  });
+
   test("validate-report rejects a report older than dispatchedAt, then accepts a fresh one", () => {
     const w = world();
     const j = initJob(w, "whenever");

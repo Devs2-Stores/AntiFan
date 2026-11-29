@@ -7,7 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { after, describe, test } from "node:test";
 
-import { status } from "../../scripts/leader/worker-status.mjs";
+import { lastTurnState, status, workerTurnState } from "../../scripts/leader/worker-status.mjs";
 import { pidAlive } from "../../scripts/leader/worker-liveness.mjs";
 
 const TEMP = fs.mkdtempSync(path.join(os.tmpdir(), "worker-status-"));
@@ -245,5 +245,43 @@ describe("status model warnings", () => {
     const { out } = status(opts, NOW);
     assert.equal(out.model, "9router/cc/claude-haiku-5-5");
     assert.equal(out.warnings[0].code, "IDE_TOOL_SUFFIX_MODEL");
+  });
+});
+
+describe("lastTurnState / workerTurnState", () => {
+  const msg = (role, stopReason) => JSON.stringify({ type: "message", timestamp: "2026-11-29T16:49:33.983Z", message: { role, content: [], ...(stopReason ? { stopReason } : {}) } });
+  const user = msg("user");
+  const toolCall = msg("assistant", "toolUse");
+  const toolResult = msg("toolResult");
+  const answer = msg("assistant", "stop");
+  const custom = JSON.stringify({ type: "custom_message", customType: "async-result", content: "bg_7 still running" });
+
+  test("an assistant message that stopped ends the turn, also behind custom entries (29/11: parked on a background job)", () => {
+    assert.deepEqual(lastTurnState([user, toolCall, toolResult, answer, custom, ""].join("\n")), { turnEnded: true, stopReason: "stop" });
+  });
+
+  test("a tool call and its result are mid-turn", () => {
+    assert.deepEqual(lastTurnState([user, toolCall].join("\n")), { turnEnded: false, stopReason: "toolUse" });
+    assert.deepEqual(lastTurnState([user, toolCall, toolResult].join("\n")), { turnEnded: false, stopReason: "toolUse" });
+  });
+
+  test("a user message after the answer is a turn with no reply yet", () => {
+    assert.deepEqual(lastTurnState([answer, user].join("\n")), { turnEnded: false, stopReason: null });
+  });
+
+  test("no message, a line cut by the tail read, or an assistant message without stopReason says nothing", () => {
+    assert.equal(lastTurnState(""), null);
+    assert.equal(lastTurnState([custom, answer.slice(1)].join("\n")), null);
+    assert.equal(lastTurnState(msg("assistant")), null);
+  });
+
+  test("workerTurnState reads the run's own transcript, null without one", () => {
+    const dir = fs.mkdtempSync(path.join(TEMP, "sessions-"));
+    fs.mkdirSync(path.join(dir, "--E--Work-x--"));
+    fs.writeFileSync(path.join(dir, "--E--Work-x--", `2026-11-29T16-00-00-000Z_${OMP_ID}.jsonl`), `${[user, toolCall, toolResult, answer].join("\n")}\n`);
+    assert.deepEqual(workerTurnState({ ompSessionId: OMP_ID }, dir), { turnEnded: true, stopReason: "stop" });
+    assert.equal(workerTurnState({ ompSessionId: "01a1a204-0000-0000-0000-000000000000" }, dir), null);
+    assert.equal(workerTurnState({ ompSessionId: OMP_ID, unreadable: true }, dir), null);
+    assert.equal(workerTurnState({ ompSessionId: OMP_ID }, path.join(TEMP, "missing")), null);
   });
 });

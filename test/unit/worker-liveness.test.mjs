@@ -6,7 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { after, describe, test } from "node:test";
 
-import { effectiveRunState, judgeLiveness, pidAlive, sessionActivityAt, START_GRACE_MS } from "../../scripts/leader/worker-liveness.mjs";
+import { effectiveRunState, judgeLiveness, pidAlive, quietMs, sessionActivityAt, START_GRACE_MS } from "../../scripts/leader/worker-liveness.mjs";
 
 const TEMP = fs.mkdtempSync(path.join(os.tmpdir(), "worker-liveness-"));
 after(() => fs.rmSync(TEMP, { recursive: true, force: true }));
@@ -164,5 +164,24 @@ describe("sessionActivityAt", () => {
     assert.equal(sessionActivityAt(path.join(TEMP, "nope"), run), null);
     assert.equal(sessionActivityAt(TEMP, {}), null);
     assert.equal(sessionActivityAt(TEMP, { ompSessionId: "../x" }), null);
+  });
+});
+
+describe("quietMs", () => {
+  test("counts from the later of the last run event and the hand-over, or a newer transcript write", () => {
+    const run = { state: "running", lastEventAt: SINCE + MIN };
+    assert.equal(quietMs(run, SINCE, SINCE + 20 * MIN), 19 * MIN);
+    assert.equal(quietMs({ ...run, lastEventAt: SINCE - MIN }, SINCE, SINCE + 20 * MIN), 20 * MIN, "a run file older than the hand-over");
+    assert.equal(quietMs(run, SINCE, SINCE + 20 * MIN, () => SINCE + 15 * MIN), 5 * MIN);
+    assert.equal(quietMs(run, SINCE, SINCE + 20 * MIN, () => null), 19 * MIN);
+  });
+
+  test("the transcript is scanned only once the run file alone has been quiet for minMs", () => {
+    let calls = 0;
+    const activityAt = () => (calls++, SINCE + 15 * MIN);
+    assert.equal(quietMs({ lastEventAt: SINCE + MIN }, SINCE, SINCE + 10 * MIN, activityAt, 15 * MIN), 9 * MIN);
+    assert.equal(calls, 0);
+    assert.equal(quietMs({ lastEventAt: SINCE + MIN }, SINCE, SINCE + 20 * MIN, activityAt, 15 * MIN), 5 * MIN);
+    assert.equal(calls, 1);
   });
 });

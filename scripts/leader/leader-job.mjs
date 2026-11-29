@@ -12,7 +12,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseCsv } from "./csv.mjs";
 import { normKey, outstandingDevRows, parseSheet, verifySheet } from "./sheet-diff.mjs";
 import { claimedCells, parseReport, validateReportText } from "./report.mjs";
-import { defaultSessionsDir, judgeLiveness, pidAlive, sessionActivityAt, START_GRACE_MS, UNDELIVERED_AFTER_MS, undeliveredWhy } from "./worker-liveness.mjs";
+import { defaultSessionsDir, judgeLiveness, pidAlive, quietMs, sessionActivityAt, START_GRACE_MS, UNDELIVERED_AFTER_MS, undeliveredWhy } from "./worker-liveness.mjs";
 import { FALLBACK_TICK_MS, nextRunChange } from "./event-wait.mjs";
 import { pendingAskOf } from "./ask-dialog.mjs";
 import { buildBoard, jobProgress, overrideSuffix, overridesOf } from "./board.mjs";
@@ -32,6 +32,7 @@ import { crossCheckRound } from "./evidence-xcheck.mjs";
 import { blockWarning, defaultAuthDb, defaultConfigFile, isIdeSuffixRoute, providerBlock, resolveWorkerModel, stripThinkingLevel } from "./worker-model.mjs";
 import { evidenceRecord, evidenceRefusals, loadEvidence, ownerQuoteProblem, scanCliApprovals } from "./qa-gates.mjs";
 import { index as shopFolderIndex } from "./shop-folder-index.mjs";
+import { workerTurnState } from "./worker-status.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
@@ -44,6 +45,8 @@ const VERIFY_STATUSES = ["PASS", "WARN", "FAIL", "UNREADABLE"];
 const PROBES = { themeId: "themeId.js", overflow: "overflow.js", "element-rect": "element-rect.js", "dashboard-issue": "dashboard-issue.js", "trello-card": "trello-card.js", "telegram-otp": "telegram-otp.js" };
 
 export const EXIT = { OK: 0, CHECK_FAILED: 1, USAGE: 2, TIMEOUT: 3, REFUSED: 4, NEEDS_INPUT: 5, WORKER_DEAD: 6, UNDELIVERED: 7 };
+/** wait: an open round's worker showed no sign of life for --stall-min minutes (event stalled); the round stays open. */
+EXIT.STALLED = 9;
 
 /**
  * Work/followup rounds that are not dead a job may use, and dead rounds it may burn, before dispatch needs --allow-extra-round.
@@ -186,11 +189,11 @@ Commands
        A followup round whose prompt names a CLI command outside E:/Work/AGENTS.md section 8 (hrv select, hrv theme info|fetch|push,
        plus hrv whoiam, hrv refresh-all, hrv login --no-open and hrv theme dev) is refused (exit 4) unless --owner-quote "<the
        owner's own words>" is given; the quote is stored in job.approvals[].
-  wait-any [--leader TERMINAL] [--timeout-min N] [--stale-min 90] [--undelivered-sec 90]
+  wait-any [--leader TERMINAL] [--timeout-min N] [--stale-min 90] [--undelivered-sec 90] [--stall-min 15]
        Watch ALL dispatched jobs of the Leader at once and return when the FIRST one settles, dies or needs the
        user (event "first": job, jobDir, exit). Handle that job now (validate, verify, ask the user, close), then
        run wait-any again. Never hold a finished job back for a slower one.
-  wait --job DIR [--timeout-min N] [--poll-ms 2000] [--stale-min 90] [--undelivered-sec 90] [--sessions-dir DIR]
+  wait --job DIR [--timeout-min N] [--poll-ms 2000] [--stale-min 90] [--undelivered-sec 90] [--stall-min 15] [--sessions-dir DIR]
        Poll worker run files until every round is settled (state=settled), a worker waits for the user, or a
        worker is dead: run file gone (not counted in the first 3 minutes), OMP pid gone, OMP session ended before
        it took the input, an idle run that stopped heartbeating, or neither a run-file event nor a write to its OMP
@@ -200,6 +203,12 @@ Commands
        whose OMP is alive and idle but
        started no run within --undelivered-sec seconds of the dispatch never took the prompt: event worker-undelivered,
        exit 7, round marked like a dead one (state=worker_dead, deadWhy starts "undelivered:"); recycle the worker.
+       A worker that is alive but showed no sign of life (no run-file event, no write to its OMP transcript) for
+       --stall-min minutes (default 15, 0 turns it off) is stalled: event stalled {round, worker, silentMin, lastTool,
+       lastEventAt (its last sign of life, ms), runState, and turnEnded + stopReason of its last assistant message when
+       the transcript shows one: turnEnded true means it ended its turn, e.g. parked on a background job}, exit 9, the
+       round stays open. Check the worker, nudge or recycle it, then run wait again: the same round is reported again
+       only after another --stall-min of silence.
   validate-report --job DIR [--round N]
        Check the round's report file; state=reported (needs_input for a NEEDS_INPUT report). A round the ledger marked
        worker-dead whose report file exists and passes every check is accepted (the worker was alive after all): the round
@@ -283,6 +292,7 @@ Output: one JSON object per line on stdout; human-readable errors on stderr.
 Exit codes: 0 ok | 1 check failed (invalid report, sheet FAIL/UNREADABLE) | 2 usage or I/O error
             3 wait timed out | 4 refused by policy (busy worker, unfilled prompt, no approval...)
             5 worker is waiting for the user (wait) | 6 a worker is dead (wait) | 7 a worker never took the prompt (wait)
+            9 a worker went silent for --stall-min minutes (wait, event stalled; the round stays open)
 `;
 
 class CliError extends Error {
@@ -1380,6 +1390,11 @@ async function cmdWait(flags) {
   if (!(staleMin > 0)) throw new CliError(EXIT.USAGE, "--stale-min must be a number above 0");
   const undeliveredSec = one(flags, "undelivered-sec") === undefined ? UNDELIVERED_AFTER_MS / 1000 : Number(one(flags, "undelivered-sec"));
   if (!(undeliveredSec > 0)) throw new CliError(EXIT.USAGE, "--undelivered-sec must be a number above 0");
+  const stallMin = one(flags, "stall-min") === undefined ? 15 : Number(one(flags, "stall-min"));
+  if (!(stallMin >= 0)) throw new CliError(EXIT.USAGE, "--stall-min must be a number of minutes, 0 turns the stall event off");
+  const stallMs = stallMin * 60000;
+  // Round n -> earliest time its stall can be due: a sign of life only moves it later, so the transcript scan runs once per due time.
+  const stallDueAt = new Map();
   const started = Date.now();
   for (;;) {
     const { dir: jobDir, job } = loadJob(flags);
@@ -1459,6 +1474,35 @@ async function cmdWait(flags) {
         emit({ cmd: "wait", event: "needs-input", job: job.job, round: r.n, worker: r.worker.terminal, lastTool: run?.lastTool ?? null, reason: "report line 1 is STATUS: NEEDS_INPUT (worker still running)", ask: null, early: true });
         return EXIT.NEEDS_INPUT;
       }
+      if (verdict.kind === "pending" && stallMs > 0 && run && !run.unreadable) {
+        // A worker parked silently (29/11: turn ended on a 60-min background job, 36 min without an event) must still
+        // wake the Leader. One notice per stretch of silence: a re-armed wait repeats it only after another stall-min.
+        const now = Date.now();
+        if (now >= Math.max(stallDueAt.get(r.n) ?? 0, (r.stallNoticeAt ?? 0) + stallMs)) {
+          const quiet = quietMs(run, r.dispatchedAt, now, () => sessionActivityAt(sessionsDir, run), stallMs);
+          if (quiet >= stallMs) {
+            r.stallNoticeAt = now;
+            saveJob(dir, job);
+            const silentMin = Math.floor(quiet / 60000);
+            emit({
+              cmd: "wait",
+              event: "stalled",
+              job: job.job,
+              round: r.n,
+              worker: r.worker.terminal,
+              silentMin,
+              lastTool: run.lastTool ?? null,
+              lastEventAt: now - quiet,
+              runState: run.state ?? null,
+              ...workerTurnState(run, sessionsDir),
+              stallMin,
+              note: `no run-file event or transcript write for ${silentMin} min: check it (node ${fwd(path.join(HERE, "worker-status.mjs"))} --terminal ${r.worker.terminal}), nudge or recycle it, then run wait again`,
+            });
+            return EXIT.STALLED;
+          }
+          stallDueAt.set(r.n, now + stallMs - quiet);
+        }
+      }
     }
     if (changed) {
       const allSettled = job.rounds.every((r) => r.settledAt || r.deadAt);
@@ -1496,7 +1540,7 @@ async function cmdWaitAny(flags) {
     emit({ cmd: "wait-any", event: "nothing-to-wait", leader });
     return EXIT.OK;
   }
-  const passthrough = ["timeout-min", "poll-ms", "stale-min", "undelivered-sec", "sessions-dir", "runs-dir"];
+  const passthrough = ["timeout-min", "poll-ms", "stale-min", "undelivered-sec", "stall-min", "sessions-dir", "runs-dir"];
   const watched = new Map();
   const watchNew = () => {
     for (const dir of dispatchedDirs()) {
