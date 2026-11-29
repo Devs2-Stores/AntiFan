@@ -485,8 +485,11 @@ export class VisualQualityScanner {
   // stylesheets: each selector loses its :hover and is matched against the scope (an ancestor hover such
   // as .card:hover .btn becomes .card .btn), and the colour / background it declares replaces the
   // current one on the matched element. Text that inherits the colour, or sits on that background, is graded again.
-  // A gradient or image background, a media backdrop and a cross-origin sheet are indeterminate, never a violation.
+  // A cross-origin sheet (a CDN-served theme) hides cssRules, so it is fetched and parsed into a constructed
+  // sheet; one that cannot be fetched stays unread and the rule is then silent for it. A gradient or image
+  // background and a media backdrop are indeterminate, never a violation.
   markMeasured('contrast-low-hover');
+  const hoverPass = async () => {
   try {
     const hoverRules = [];
     const walkRules = (rules, depth) => {
@@ -499,9 +502,26 @@ export class VisualQualityScanner {
         }
       }
     };
+    const sheets = [];
+    const unreadable = [];
     for (const sheet of Array.from(document.styleSheets)) {
-      try { walkRules(sheet.cssRules, 0); } catch (e) { /* cross-origin sheet */ }
+      try { sheet.cssRules; sheets.push(sheet); } catch (e) { if (sheet.href) unreadable.push(sheet.href); }
     }
+    for (const href of unreadable.slice(0, 12)) {
+      try {
+        const ctl = new AbortController();
+        const timer = setTimeout(() => ctl.abort(), 2500);
+        const res = await fetch(href, { mode: 'cors', signal: ctl.signal });
+        clearTimeout(timer);
+        const css = res.ok ? await res.text() : '';
+        if (css && css.length < 1500000) {
+          const built = new CSSStyleSheet();
+          built.replaceSync(css.replace(/@import[^;]*;/g, ''));
+          sheets.push(built);
+        }
+      } catch (e) { /* not fetchable: this sheet's :hover rules stay unread */ }
+    }
+    for (const sheet of sheets) walkRules(sheet.cssRules, 0);
     // element -> { color: rgb string | null, bg: rgb string | null, bgUnknown: boolean }
     const hoverOv = new Map();
     const resolveColor = (host, value) => {
@@ -605,6 +625,7 @@ export class VisualQualityScanner {
     stats.contrastIndeterminate++;
     truncatedReasons.push('hover contrast scan failed: ' + (e && e.message));
   }
+  };
 
   // ---- controls: tap targets (mobile widths) and registry control rules ----
   function unionRect(rects) {
@@ -1063,7 +1084,7 @@ export class VisualQualityScanner {
   });
   if (!latent.length && !positions.some((y) => y !== window.scrollY)) {
     for (const y of positions) scanFloatingAt(y);
-    return result();
+    return hoverPass().then(result);
   }
   // A scroll reaches the page's IntersectionObserver and scroll handlers only on the following
   // frames, so a widget the page hides when the footer comes into view is still painted in the
@@ -1131,6 +1152,7 @@ export class VisualQualityScanner {
   return (async () => {
     html.style.scrollBehavior = 'auto';
     try {
+      await hoverPass();
       const timedStops = latent.length ? await awaitTimedWidget() : [];
       const stops = [...timedStops, ...positions].filter((y, i, all) => all.indexOf(y) === i);
       for (const y of stops) {
