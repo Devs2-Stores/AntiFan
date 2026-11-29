@@ -5,7 +5,7 @@ import { describe, it } from 'node:test';
 import * as assert from 'node:assert';
 import * as path from 'node:path';
 import { createRequire } from 'node:module';
-import { buildDiscoverScript, failureSeverity, runStateMatrix, StateMatrixResultCache, type StateMatrixDeps } from '../../src/main/qa/state-matrix';
+import { buildDiscoverScript, buildSettleAnimationsScript, failureSeverity, runStateMatrix, StateMatrixResultCache, type StateMatrixDeps } from '../../src/main/qa/state-matrix';
 
 const requireFromHere = createRequire(__filename);
 
@@ -453,6 +453,44 @@ describe('state matrix product-page openers', () => {
   it('refuses an unknown auto-populate mode', async () => {
     const { deps } = fakeDeps(() => ({ ok: true }));
     await assert.rejects(runStateMatrix(deps, { autoPopulate: 'cart' as never }), /autoPopulate must be "pdp"/);
+  });
+});
+
+describe('state matrix settle', () => {
+  // A running finite animation; `finished` ends it, as the page's own timeline would.
+  const animation = (agentOwned: boolean, settles: boolean) => {
+    const a = {
+      playState: 'running',
+      currentTime: 0,
+      playbackRate: 1,
+      effect: {
+        target: { closest: (selector: string) => (agentOwned && selector.includes('__antifan_') ? {} : null) },
+        getComputedTiming: () => ({ endTime: 300 }),
+      },
+      get finished() {
+        if (!settles) return new Promise(() => {});
+        a.playState = 'finished';
+        return Promise.resolve();
+      },
+    };
+    return a;
+  };
+  const settle = (animations: Array<{ playState: string }>, maxMs: number) => {
+    const run = new Function('document', 'requestAnimationFrame', `return ${buildSettleAnimationsScript(maxMs)};`);
+    const document = { getAnimations: () => animations.filter((a) => a.playState === 'running') };
+    return run(document, (cb: () => void) => setTimeout(cb, 0)) as Promise<{ settled: boolean; waited: number }>;
+  };
+
+  it('does not wait on the AntiFan agent cursor or overlay', async () => {
+    const started = Date.now();
+    const res = await settle([animation(true, false)], 1000);
+    assert.deepStrictEqual(res, { settled: true, waited: 0 });
+    assert.ok(Date.now() - started < 900, 'settled without waiting out the bound');
+  });
+
+  it('still waits on the page animation running beside it', async () => {
+    const res = await settle([animation(true, false), animation(false, true)], 1000);
+    assert.deepStrictEqual(res, { settled: true, waited: 1 });
   });
 });
 

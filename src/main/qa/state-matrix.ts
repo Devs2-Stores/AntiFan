@@ -582,7 +582,10 @@ export function buildRestCheckScript(): string {
 /**
  * Wait (bounded) for the finite CSS transitions/animations running after an input to finish, so
  * a drawer is measured where it lands rather than mid-slide. Infinite animations (spinners,
- * marquees) and ones that cannot finish within the bound (slideshow timers) are not waited on.
+ * marquees) and ones that cannot finish within the bound (slideshow timers) are not waited on,
+ * and neither is AntiFan's own agent cursor/overlay (ids `__antifan_*`): it fades in and out and
+ * glides to every input, so waiting on it added its 0.4-0.55s transitions to every settle, several
+ * times that on a frame-starved background tab, without the page moving at all.
  */
 export function buildSettleAnimationsScript(maxMs: number): string {
   return `(async () => {
@@ -590,6 +593,8 @@ export function buildSettleAnimationsScript(maxMs: number): string {
   const finishing = (a) => {
     try {
       if (a.playState !== 'running' || !a.effect || typeof a.effect.getComputedTiming !== 'function') return false;
+      const target = a.effect.target;
+      if (target && typeof target.closest === 'function' && target.closest('[id^="__antifan_"]')) return false;
       const t = a.effect.getComputedTiming();
       if (!Number.isFinite(t.endTime)) return false;
       const remaining = (t.endTime - (Number(a.currentTime) || 0)) / Math.abs(a.playbackRate || 1);
