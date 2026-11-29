@@ -51,7 +51,7 @@ Allowlist categories:
 - Verification choice: re-measure, rerun a test file or the suite, widen the check, or accept a listed fallback when it is not a weaker safety check.
 - Retry versus Pending for a non-destructive step the worker could not finish, when both options are listed.
 - A dev server, watcher or test runner the worker itself started (not the owner's, not a `pm2` service): restart or stop it.
-- The model a worker runs on (never `9router/cc/*`).
+- The model and effort a worker runs on (never `9router/cc/*`; the paid `aibox/qwen3.8-flash` only with `--reason`; SKILL.md "Worker model and effort").
 - Closing a worker whose round is finished and recorded (§5.7).
 - A theme mismatch: answer with the theme bound in the worker's `.haravan-cli_local.json`, never another id.
 - The four §8 command forms (`hrv select <org_id>`, `hrv theme info --json`, `hrv theme fetch <bound_id> --only <files>`, `hrv theme push [--only <files>] --nodelete`) when the worker names the exact line and the answer is yes/no: approve one line, once, narrowly (§5.13).
