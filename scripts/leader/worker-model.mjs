@@ -33,23 +33,28 @@ export function defaultAuthDb(configFile = defaultConfigFile()) {
   return process.env.OMP_AUTH_DB || path.join(path.dirname(configFile), "agent.db");
 }
 
-/** The `model` field of every model row in a transcript block, newest row winning per kind. */
+/** The newest `model` of each model row kind in a transcript block, and the newest `thinking_level_change` level. */
 function scanModels(text) {
   let changed = null;
   let used = null;
+  let thinking = null;
   for (const line of text.split("\n")) {
-    if (!line.includes('"model"')) continue;
+    if (!line.includes('"model"') && !line.includes('"thinkingLevel"')) continue;
     let ev;
     try {
       ev = JSON.parse(line);
     } catch {
       continue;
     }
+    if (ev?.type === "thinking_level_change") {
+      if (typeof ev.thinkingLevel === "string" && ev.thinkingLevel) thinking = ev.thinkingLevel;
+      continue;
+    }
     if (typeof ev?.model !== "string" || !ev.model) continue;
     if (ev.type === "model_change") changed = ev.model;
     else if (ev.type === "model_usage") used = ev.model;
   }
-  return { changed, used };
+  return { changed, used, thinking };
 }
 
 function readRange(file, start, length) {
@@ -66,8 +71,9 @@ function readRange(file, start, length) {
 /**
  * The model a transcript names, from its head plus its tail: a long session switches model far past the head, and the
  * newest `model_change` anywhere wins over the bare `model_usage` names that follow it. `evidence` reports which row
- * kind answered so a caller can tell a full route from a provider-less usage name. Null when neither row kind appears
- * (a file that cannot be read, or a session that recorded no model).
+ * kind answered so a caller can tell a full route from a provider-less usage name; `effort` is the newest
+ * `thinking_level_change` level (OMP writes one right after the opening model_change), or null. Null when neither model
+ * row kind appears (a file that cannot be read, or a session that recorded no model).
  */
 export function transcriptModel(file) {
   let size;
@@ -83,19 +89,29 @@ export function transcriptModel(file) {
       : [readRange(file, 0, HEAD_BYTES), readRange(file, Math.max(0, size - TAIL_BYTES), Math.min(TAIL_BYTES, size))];
   let changed = null;
   let used = null;
+  let thinking = null;
   for (const text of blocks) {
     const scan = scanModels(text);
     if (scan.changed) changed = scan.changed;
     if (scan.used) used = scan.used;
+    if (scan.thinking) thinking = scan.thinking;
   }
-  if (changed) return { model: changed, evidence: "model_change" };
-  if (used) return { model: used, evidence: "model_usage" };
+  if (changed) return { model: changed, evidence: "model_change", effort: thinking };
+  if (used) return { model: used, evidence: "model_usage", effort: thinking };
   return null;
 }
 
+const THINKING_SUFFIX = /:(max|xhigh|high|medium|low|minimal|none|off|auto)$/i;
+
 /** A model value without its `:thinkingLevel` suffix, so config and transcript spell the same route the same way. */
 export function stripThinkingLevel(value) {
-  return String(value ?? "").replace(/:(?:max|xhigh|high|medium|low|minimal|none|off|auto)$/i, "");
+  return String(value ?? "").replace(THINKING_SUFFIX, "");
+}
+
+/** The `:thinkingLevel` suffix of a model value (`high` for `devin/swe-2-1:high`), lowercased; null without one. */
+export function thinkingLevelOf(value) {
+  const m = THINKING_SUFFIX.exec(String(value ?? ""));
+  return m ? m[1].toLowerCase() : null;
 }
 
 /**
@@ -131,14 +147,16 @@ export function readConfiguredDefaultModel(configFile = defaultConfigFile()) {
  * The model of the worker in `run` (the parsed run file, or null when the pane has none yet): the model_change rows of
  * that terminal's OMP transcript when the pane already runs OMP, else the configured default role of a fresh OMP.
  * `source` is "transcript" or "config" so a refusal can say where the verdict came from; null when neither answers.
+ * `effort` is the thinking level the same evidence names (the transcript's newest thinking_level_change, or the
+ * `:level` suffix of the configured role), null when it names none.
  */
 export function resolveWorkerModel({ run = null, sessionsDir, configFile = defaultConfigFile() } = {}) {
   const transcript = run && !run.unreadable ? findSessionFile(sessionsDir, run) : null;
   const found = transcript ? transcriptModel(transcript) : null;
-  if (found) return { model: found.model, source: "transcript", evidence: found.evidence, transcript };
+  if (found) return { model: found.model, effort: found.effort, source: "transcript", evidence: found.evidence, transcript };
   const configured = readConfiguredDefaultModel(configFile);
-  if (configured) return { model: configured.model, source: "config", evidence: "modelRoles.default", transcript };
-  return { model: null, source: null, evidence: null, transcript };
+  if (configured) return { model: configured.model, effort: thinkingLevelOf(configured.configured), source: "config", evidence: "modelRoles.default", transcript };
+  return { model: null, effort: null, source: null, evidence: null, transcript };
 }
 
 /** A model on the `9router/cc/` route names every MCP tool with an `_ide` suffix the runtime answers "Tool not found". */

@@ -1,6 +1,8 @@
-// dispatch reads the worker's model before it spends a round: a 9router/cc route is refused (its tool names carry an
-// _ide suffix the runtime rejects), an active credential block of the model's provider only warns, and an unknown model
-// never blocks the round. worker-status answers from the same resolver, so the two can never disagree.
+// dispatch judges the worker's model before it spends a round: a work round on the 9router/cc route is refused (its
+// tool names carry an _ide suffix the runtime rejects), an active credential block of the model's provider only warns,
+// and a pane whose model nothing names never blocks the round. A fresh pane starts on the model the Leader chose
+// (--tier or --model), never on the configured default; a follow-up pane is judged from the same resolver worker-status
+// uses, so the two can never disagree.
 
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
@@ -10,7 +12,7 @@ import { after, describe, test } from "node:test";
 
 import { providerBlock, readConfiguredDefaultModel, resolveWorkerModel } from "../../scripts/leader/worker-model.mjs";
 import { status } from "../../scripts/leader/worker-status.mjs";
-import { TEMP, cleanup, cli, dispatch, initJob, world, writeRun } from "./leader-job-cli-helpers.mjs";
+import { TEMP, cleanup, dispatch, initJob, world, writeRun } from "./leader-job-cli-helpers.mjs";
 
 after(cleanup);
 
@@ -80,32 +82,30 @@ const modelChange = (model) => ({ type: "model_change", timestamp: "2026-11-20T0
 const modelUsage = (model) => ({ type: "model_usage", timestamp: "2026-11-20T09:00:00.000Z", model });
 
 describe("dispatch refuses a 9router/cc model", () => {
-  test("a fresh pane whose configured default is on that route is refused before a round is recorded", () => {
+  test("a fresh pane starts on the chosen model: a configured default on that route never reaches it", () => {
     const home = ompHome({ defaultModel: "9router/cc/claude-haiku-5-5:max" });
     const w = world(home.env);
     const j = initJob(w);
-    const r = dispatch(w, j, "terminal-7", "work");
-    assert.equal(r.code, 4, r.stderr);
-    assert.match(r.stderr, /9router\/cc\/claude-haiku-5-5/);
-    assert.match(r.stderr, /_ide/);
-    assert.match(r.stderr, /close-worker\.mjs terminal-7/);
-    assert.match(r.last.next, /--allow-ide-suffix-model/);
-    assert.equal(r.last.model, "9router/cc/claude-haiku-5-5");
-    assert.equal(r.last.modelSource, "config");
-    assert.equal(j.job().rounds.length, 0, "no round was recorded");
-    assert.equal(j.job().state, "open");
+    const r = dispatch(w, j, "terminal-7", "work", "", ["--tier", "standard"]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.last.model, "anthropic/claude-sonnet-5-5");
+    assert.equal(r.last.modelSource, "tier");
+    assert.match(r.last.input, /^omp --model anthropic\/claude-sonnet-5-5 --thinking medium "@.+\.md"\r$/);
+    assert.equal(/9router/.test(r.stderr), false);
   });
 
-  test("--allow-ide-suffix-model lets the round through and records the model it ran on", () => {
-    const home = ompHome({ defaultModel: "9router/cc/claude-haiku-5-5" });
+  test("--allow-ide-suffix-model lets a --model on that route through and records the model it ran on", () => {
+    const home = ompHome({ defaultModel: "anthropic/claude-sonnet-5-5" });
     const w = world(home.env);
     const j = initJob(w);
-    const r = dispatch(w, j, "terminal-7", "work", "", ["--allow-ide-suffix-model"]);
+    const r = dispatch(w, j, "terminal-7", "work", "", ["--model", "9router/cc/claude-haiku-5-5", "--effort", "low", "--reason", "vòng chỉ chạy script, không cần browser", "--allow-ide-suffix-model"]);
     assert.equal(r.code, 0, r.stderr);
     assert.equal(r.last.model, "9router/cc/claude-haiku-5-5");
     const round = j.job().rounds[0];
     assert.equal(round.worker.model, "9router/cc/claude-haiku-5-5");
-    assert.equal(round.worker.modelSource, "config");
+    assert.equal(round.worker.modelSource, "flag");
+    assert.equal(round.worker.cost, "unknown");
+    assert.equal(round.worker.reason, "vòng chỉ chạy script, không cần browser");
   });
 
   test("a follow-up pane answers from its own transcript and names where the verdict came from", () => {
@@ -140,7 +140,7 @@ describe("dispatch warns about a blocked provider", () => {
 
   test("an active block warns with provider, reason and the time it lifts, and the round still goes out", () => {
     const until = Date.now() + 2 * HOUR;
-    const home = ompHome({ defaultModel: "anthropic/claude-sonnet-5-5:high", rows: blockRows(until) });
+    const home = ompHome({ rows: blockRows(until) });
     const w = world(home.env);
     const j = initJob(w);
     const r = dispatch(w, j, "terminal-7", "work");
@@ -151,7 +151,10 @@ describe("dispatch warns about a blocked provider", () => {
     assert.equal(r.last.providerBlock.provider, "anthropic");
     assert.equal(r.last.providerBlock.until, new Date(until).toISOString());
     assert.equal(r.last.providerBlock.reason, "OMP recorded no reason");
-    assert.equal(j.job().rounds[0].worker.model, "anthropic/claude-sonnet-5-5", "the thinking level is not part of the model");
+    const worker = j.job().rounds[0].worker;
+    assert.equal(worker.model, "anthropic/claude-sonnet-5-5", "no tier above serves either, so the round stays on its tier's model");
+    assert.deepEqual(worker.unavailable.map((row) => row.model), ["anthropic/claude-sonnet-5-5", "anthropic/claude-opus-5-5"]);
+    assert.match(r.stderr, /A paid model instead: --model aibox\/qwen3\.8-flash/, "the paid model is offered, never taken on its own");
     assert.equal(w.env.OMP_AUTH_DB, undefined, "the DB sits beside the config the test points at");
     assert.equal(JSON.stringify(r.lines).includes(SECRET), false, "credential data is never selected, so never printed");
     assert.equal(r.stderr.includes(SECRET), false);
@@ -159,7 +162,7 @@ describe("dispatch warns about a blocked provider", () => {
 
   test("a disabled credential is the stated reason when OMP recorded one", () => {
     const until = Date.now() + HOUR;
-    const home = ompHome({ defaultModel: "anthropic/claude-sonnet-5-5", rows: [{ ...blockRows(until)[0], disabledCause: "deleted by user" }] });
+    const home = ompHome({ rows: [{ ...blockRows(until)[0], disabledCause: "deleted by user" }] });
     const w = world(home.env);
     const j = initJob(w);
     const r = dispatch(w, j, "terminal-7", "work");
@@ -179,10 +182,10 @@ describe("dispatch warns about a blocked provider", () => {
   });
 
   test("a clean model is silent even when another provider is blocked", () => {
-    const home = ompHome({ defaultModel: "opencode-go/deepseek-v4.1-flash:max", rows: blockRows(Date.now() + HOUR) });
+    const home = ompHome({ rows: blockRows(Date.now() + HOUR) });
     const w = world(home.env);
     const j = initJob(w);
-    const r = dispatch(w, j, "terminal-7", "work");
+    const r = dispatch(w, j, "terminal-7", "work", "", ["--model", "opencode-go/deepseek-v4.1-flash:max", "--reason", "thử model ngoài danh mục"]);
     assert.equal(r.code, 0, r.stderr);
     assert.equal(/credential block/.test(r.stderr), false);
     assert.equal(r.last.providerBlock, undefined);
@@ -201,16 +204,19 @@ describe("dispatch warns about a blocked provider", () => {
   });
 });
 
-describe("dispatch with an unknown model", () => {
-  test("no transcript and no modelRoles.default continues as model unknown", () => {
+describe("a follow-up pane whose model nothing names", () => {
+  test("no transcript and no modelRoles.default continues as model unknown, with the tier warning", () => {
     const home = ompHome();
     const w = world(home.env);
+    writeRun(w, "terminal-7", { ompSessionId: OMP_ID, runSeq: 1 });
     const j = initJob(w);
     const r = dispatch(w, j, "terminal-7", "work");
     assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.last.mode, "followup");
     assert.equal(r.last.model, "unknown");
     assert.equal(r.last.modelSource, null);
     assert.match(r.stderr, /model: unknown/);
+    assert.match(r.stderr, /TIER_MODEL_MISMATCH/);
     assert.equal(j.job().rounds.length, 1);
   });
 });
@@ -286,35 +292,41 @@ describe("worker-status reads the same model", () => {
 });
 
 describe("dispatch --model starts a fresh pane on another model", () => {
-  test("the printed input launches omp --model and the round records that model, not the config default", () => {
+  test("the printed input launches omp --model --thinking and the round records model, effort and the paid reason", () => {
     const home = ompHome({ defaultModel: "devin/swe-2-1" });
     const w = world(home.env);
     const j = initJob(w);
-    const r = dispatch(w, j, "terminal-7", "work", "", ["--model", "aibox/qwen3.8-flash:max"]);
+    const r = dispatch(w, j, "terminal-7", "work", "", ["--model", "aibox/qwen3.8-flash:high", "--reason", "Anthropic đang bị chặn quota"]);
     assert.equal(r.code, 0, r.stderr);
-    assert.match(r.last.input, /^omp --model aibox\/qwen3\.8-flash "@.+\.md"\r$/, "the thinking suffix is stripped from the launched line too");
+    assert.match(r.last.input, /^omp --model aibox\/qwen3\.8-flash --thinking high "@.+\.md"\r$/, "the :level suffix becomes --thinking");
     assert.equal(r.last.model, "aibox/qwen3.8-flash");
     assert.equal(r.last.modelSource, "flag");
     const round = j.job().rounds[0];
-    assert.equal(round.worker.model, "aibox/qwen3.8-flash");
-    assert.equal(round.worker.modelSource, "flag");
+    assert.deepEqual(
+      [round.worker.model, round.worker.modelSource, round.worker.effort, round.worker.effortSource, round.worker.cost, round.worker.reason],
+      ["aibox/qwen3.8-flash", "flag", "high", "model-suffix", "paid", "Anthropic đang bị chặn quota"],
+    );
+    assert.match(r.stderr, /paid per use; the reason is stored on the round/);
   });
 
-  test("a default without the flag still launches the bare omp line", () => {
+  test("a model outside the catalog needs --effort and --reason: nothing is left to the session default", () => {
     const home = ompHome({ defaultModel: "devin/swe-2-1" });
     const w = world(home.env);
     const j = initJob(w);
-    const r = dispatch(w, j, "terminal-7", "work");
-    assert.equal(r.code, 0, r.stderr);
-    assert.match(r.last.input, /^omp "@.+\.md"\r$/);
-    assert.equal(r.last.modelSource, "config");
+    const noEffort = dispatch(w, j, "terminal-7", "work", "", ["--model", "devin/swe-2-1"]);
+    assert.equal(noEffort.code, 2, noEffort.stderr);
+    assert.match(noEffort.stderr, /needs --effort/);
+    const noReason = dispatch(w, j, "terminal-7", "work", "", ["--model", "devin/swe-2-1", "--effort", "high"]);
+    assert.equal(noReason.code, 2, noReason.stderr);
+    assert.match(noReason.stderr, /not in the model catalog/);
+    assert.equal(j.job().rounds.length, 0);
   });
 
   test("an explicit --model on the 9router/cc route is refused, naming the flag as its source", () => {
     const home = ompHome({ defaultModel: "anthropic/claude-sonnet-5-5" });
     const w = world(home.env);
     const j = initJob(w);
-    const r = dispatch(w, j, "terminal-7", "work", "", ["--model", "9router/cc/claude-haiku-5-5"]);
+    const r = dispatch(w, j, "terminal-7", "work", "", ["--model", "9router/cc/claude-haiku-5-5", "--effort", "low", "--reason", "thử route"]);
     assert.equal(r.code, 4, r.stderr);
     assert.match(r.stderr, /9router\/cc\/claude-haiku-5-5/);
     assert.match(r.stderr, /from --model on this dispatch/);
@@ -351,19 +363,9 @@ describe("dispatch --model starts a fresh pane on another model", () => {
     });
     const w = world(home.env);
     const j = initJob(w);
-    const r = dispatch(w, j, "terminal-7", "work", "", ["--model", "aibox/qwen3.8-flash"]);
+    const r = dispatch(w, j, "terminal-7", "work", "", ["--model", "aibox/qwen3.8-flash", "--effort", "low", "--reason", "Anthropic hết quota"]);
     assert.equal(r.code, 0, r.stderr);
     assert.equal(r.last.providerBlock.provider, "aibox");
     assert.match(r.stderr, /aibox is under an active credential block/);
   });
-});
-
-test("the dispatch help documents the refusal, the override, the warning and --model", () => {
-  const w = world(ompHome().env);
-  const r = cli(w, ["--help"]);
-  assert.equal(r.code, 0);
-  assert.match(r.stdout, /--allow-ide-suffix-model/);
-  assert.match(r.stdout, /round\.worker\.model/);
-  assert.match(r.stdout, /providerBlock/);
-  assert.match(r.stdout, /--model ID/);
 });

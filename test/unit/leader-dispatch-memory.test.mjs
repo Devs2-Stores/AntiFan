@@ -9,6 +9,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { tierArgs } from "./leader-tier-args.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const CLI = path.join(REPO, "scripts", "leader", "leader-job.mjs");
@@ -34,7 +35,7 @@ function world() {
 }
 
 function cli(w, args) {
-  const r = spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8", env: w.env });
+  const r = spawnSync(process.execPath, [CLI, ...tierArgs(args)], { encoding: "utf8", env: w.env });
   const lines = r.stdout.split("\n").filter((l) => l.startsWith("{")).map((l) => JSON.parse(l));
   return { code: r.status, last: lines.at(-1), stderr: r.stderr };
 }

@@ -29,7 +29,8 @@ export function setNudgeImpl(fn) {
   nudgeImpl = fn;
 }
 import { crossCheckRound } from "./evidence-xcheck.mjs";
-import { blockWarning, defaultAuthDb, defaultConfigFile, isIdeSuffixRoute, providerBlock, resolveWorkerModel, stripThinkingLevel } from "./worker-model.mjs";
+import { blockWarning, defaultAuthDb, defaultConfigFile, isIdeSuffixRoute, providerBlock, resolveWorkerModel } from "./worker-model.mjs";
+import { catalogEntry, catalogFile, EFFORT_LEVELS, escalateTier, failSuggestion, loadCatalog, paneChoice, resolveChoice, TIER_ORDER } from "./worker-catalog.mjs";
 import { evidenceRecord, evidenceRefusals, loadEvidence, ownerQuoteProblem, scanCliApprovals } from "./qa-gates.mjs";
 import { index as shopFolderIndex } from "./shop-folder-index.mjs";
 import { workerTurnState } from "./worker-status.mjs";
@@ -125,7 +126,8 @@ Commands
        or the marker is gone). --customer-file holds customer-written text (dashboard message, devNote, comments): it
        is fenced by untrusted.mjs and placed before the task text, so the Leader never assembles a prompt by hand.
   dispatch --job DIR --worker TERMINAL [--prompt FILE] [--kind work|followup|close|review]
-       [--mode auto|fresh|followup] [--cwd DIR] [--model ID] [--skip-token-probe --reason "<why>"] [--owner-quote "<owner's words>"]
+       [--tier mechanical|standard|deep] [--model ID] [--effort LEVEL] [--reason "<why>"]
+       [--mode auto|fresh|followup] [--cwd DIR] [--skip-token-probe --reason "<why>"] [--owner-quote "<owner's words>"]
        [--allow-busy] [--allow-low-memory] [--allow-low-disk] [--allow-no-owner] [--allow-extra-round --reason "<text>"]
        [--allow-ide-suffix-model] [--cap name=NUMBER]... [--forbid "<action>"]...
        Without --prompt a work/followup round uses the round's own prompt file (<slug>.prompt.md that init wrote, later
@@ -134,18 +136,31 @@ Commands
        (typed into a pane that already runs the agent CLI) also prints {message}: pass it as terminal.write {message}, not
        {input}. closeNow lists
        worker terminals of earlier rounds that are still open (a replaced worker): terminal.close each right away.
-       Every round records the worker's model (round.worker.model, modelSource: transcript | config | flag | null): a follow-up
-       pane answers from the model_change rows of its own OMP transcript, a fresh pane (no OMP session yet) from
-       modelRoles.default of the OMP config (OMP_CONFIG_FILE, default ~/.omp/agent/config.yml); "unknown" when neither
-       answers, and the round continues. --model ID starts a FRESH pane on another model (a credential-blocked default):
-       the printed input becomes omp --model ID "@<prompt>" and the round records that model with modelSource "flag";
-       refused on a follow-up pane (running OMP keeps its own model, switch it with /model in the pane).
+       The Leader picks the worker's model AND effort for every round (owner Tài, 30/11/2026); the models command lists
+       the catalog (cost included = in the plan, the default; paid = pay per use) and the tiers, which are guidance only:
+         mechanical  Haiku, effort low: push --only, screenshots, run existing gates/e2e scripts, demo data, close rounds
+         standard    Sonnet, effort medium: fix with a known cause, small CSS, settings/locale following a pattern
+         deep        Opus, effort high: redesign or design QA, root-cause-unknown bugs, AntiFan/Core/hook code
+       A work/followup round names --tier (its model and suggested effort) or --model ID (plus --effort LEVEL, a :LEVEL
+       suffix, or --tier for the suggestion); without either it is refused (exit 2): nothing falls back to the session
+       default. --effort LEVEL (off|minimal|low|medium|high|xhigh|max|auto, what omp --thinking takes) overrides any
+       suggestion. A paid model, or one outside the catalog, needs --reason "<why>" (one --reason serves every override of
+       the dispatch and is stored on the round). Close and review rounds default to tier mechanical. A fresh pane launches
+       omp --model ID --thinking LEVEL "@<prompt>"; a pane that already runs OMP keeps its model and effort: --model and
+       --effort are refused there, --tier names what the round needs and dispatch only warns when the pane falls short
+       (TIER_MODEL_MISMATCH, EFFORT_BELOW_SUGGESTION, COST_NO_REASON, on stderr and in warnings).
+       After the Leader records FAIL for the latest work round, the next work/followup dispatch is suggested one tier and
+       one effort level up (afterFail in the output, applied:true when taken) and takes it when it names no --tier/--model.
+       A tier-picked model that cannot serve (9router/cc route on a working round, provider under a credential block)
+       moves up to the next tier on its own (escalatedFrom); it never climbs into a paid model, a named --model is never
+       swapped, and when no tier above serves, the round stays on its model (unavailable) with the warning.
+       Every round records round.worker {model, modelSource: tier | flag | transcript | config | null, tier, tierSource:
+       flag | kind-default | after-fail, effort, effortSource, cost, reason}; model "unknown" when a pane names none.
        A work/followup round whose model is on the 9router/cc route is refused (exit 4) - also when that route comes
-       from --model:
-       that route names every MCP tool with an _ide suffix the runtime rejects as "Tool not found", so the round would
-       spend itself on failing calls. Close that worker and open one on another model;
+       from --model: that route names every MCP tool with an _ide suffix the runtime rejects as "Tool not found", so the
+       round would spend itself on failing calls. Close that worker and open one on another model;
        --allow-ide-suffix-model overrides for a round that needs no browser tool. A model whose provider has an active
-       credential block in the OMP auth DB (OMP_AUTH_DB, default agent.db beside the config) only WARNS, on stderr and as
+       credential block in the OMP auth DB (OMP_AUTH_DB, default agent.db beside the config) WARNS, on stderr and as
        providerBlock in the output: provider, why and the time it lifts, so several panes are not opened into a quota
        wall; nothing is claimed when the DB cannot answer.
        A fresh round (a new omp.exe) is refused (exit 4) while AntiFan reports Windows commit headroom under its
@@ -189,6 +204,11 @@ Commands
        A followup round whose prompt names a CLI command outside E:/Work/AGENTS.md section 8 (hrv select, hrv theme info|fetch|push,
        plus hrv whoiam, hrv refresh-all, hrv login --no-open and hrv theme dev) is refused (exit 4) unless --owner-quote "<the
        owner's own words>" is given; the quote is stored in job.approvals[].
+  models   The worker model catalog in force: every model (id, provider, cost included|paid, thinking levels, strengths),
+       the tiers (recommended model, suggested effort, examples) and the catalog file. Built in: Anthropic Haiku, Sonnet
+       and Opus (included in the plan) and aibox/qwen3.8-flash (paid per use); the machine file
+       <ANTIFAN_CONFIG_DIR or ANTIFAN_DATA_ROOT/config>/leader-worker-models.json adds models (merged by id) or moves
+       tiers (merged by name). A catalog file that cannot be used makes models and dispatch exit 2.
   wait-any [--leader TERMINAL] [--timeout-min N] [--stale-min 90] [--undelivered-sec 90] [--stall-min 15]
        Watch ALL dispatched jobs of the Leader at once and return when the FIRST one settles, dies or needs the
        user (event "first": job, jobDir, exit). Handle that job now (validate, verify, ask the user, close), then
@@ -1012,6 +1032,27 @@ function runTokenProbe(cwd) {
   return { ok: false, fatal: r.status === 1, themeId, orgId, error };
 }
 
+/** The worker model catalog in force (worker-catalog.mjs merged with this machine's file): what the Leader chooses from. */
+function cmdModels() {
+  let catalog;
+  try {
+    catalog = loadCatalog();
+  } catch (e) {
+    throw new CliError(EXIT.USAGE, e.message, { catalog: fwd(catalogFile()) });
+  }
+  emit({
+    cmd: "models",
+    ok: true,
+    catalog: fwd(catalog.file),
+    override: catalog.override,
+    efforts: EFFORT_LEVELS,
+    tiers: TIER_ORDER.map((name) => ({ name, ...catalog.tiers[name], cost: catalogEntry(catalog, catalog.tiers[name].model)?.cost ?? null })),
+    models: catalog.models,
+    note: "the tiers are guidance: pick per round --tier NAME (its model and suggested effort) or --model ID with --effort LEVEL; included models are in the plan and the default, a paid model is pay per use and needs --reason",
+  });
+  return EXIT.OK;
+}
+
 async function cmdDispatch(flags) {
   const { dir, job } = loadJob(flags);
   if (job.state === "closed") throw new CliError(EXIT.REFUSED, "job is closed");
@@ -1107,42 +1148,111 @@ async function cmdDispatch(flags) {
     });
   }
   const ownerCheck = checkWorkerOwner(readLeaderRegistry(), worker, one(flags, "allow-no-owner") === true);
-  // Which model the pane runs decides whether the round can reach the browser tools at all (a 9router/cc model names
-  // every MCP tool with an _ide suffix the runtime rejects) and whether its provider is blocked right now. A fresh pane
-  // has no OMP session yet, so the configured default role is the best evidence there; a follow-up pane answers from
-  // the model_change rows of its own transcript. Close and review rounds may still run on such a model: only a round
-  // doing the work would fail at every tool.
+  // The Leader picks the worker's model and reasoning effort for every round (owner Tài, 30/11/2026: "Tùy leader chọn
+  // model sử dụng"); worker-catalog.mjs holds the models, their cost and the tier guidance. A fresh pane starts on the
+  // chosen model and effort; a pane that already runs OMP keeps its own (its transcript, else the configured default),
+  // so there the round names the tier it needs and the fit is only warned about. Close and review rounds may still run
+  // on a 9router/cc model: only a round doing the work would fail at every tool (that route names every MCP tool with
+  // an _ide suffix the runtime rejects).
+  let mode = one(flags, "mode") || "auto";
+  if (!["auto", "fresh", "followup"].includes(mode)) throw new CliError(EXIT.USAGE, "--mode must be auto, fresh or followup");
+  if (mode === "auto") mode = run && run.ompSessionId && run.state !== "ended" ? "followup" : "fresh";
+  const work = kind === "work" || kind === "followup";
   const configFile = defaultConfigFile();
-  const workerModel = resolveWorkerModel({ run, sessionsDir: one(flags, "sessions-dir") || defaultSessionsDir(), configFile });
-  // --model <id>: start the fresh pane on another model (e.g. when the configured default sits under a credential
-  // block). Everything below judges THAT model, so the _ide refusal and the block warning describe what the pane will
-  // actually run, and the round records the same model the printed input launches.
-  const modelFlag = one(flags, "model");
-  const launchModel = modelFlag === undefined ? null : stripThinkingLevel(String(modelFlag));
-  if (modelFlag !== undefined && (!launchModel || launchModel.startsWith("-") || !/^[A-Za-z0-9._/:~-]+$/.test(launchModel))) {
-    throw new CliError(EXIT.USAGE, `--model "${String(modelFlag)}" is not a plain model id: pass one like aibox/qwen3.8-flash (no spaces, quotes or flags around it)`);
+  const workerModel = mode === "fresh" ? null : resolveWorkerModel({ run, sessionsDir: one(flags, "sessions-dir") || defaultSessionsDir(), configFile });
+  let catalog;
+  try {
+    catalog = loadCatalog();
+  } catch (e) {
+    throw new CliError(EXIT.USAGE, e.message, { catalog: fwd(catalogFile()) });
   }
-  const roundModel = launchModel ?? workerModel.model;
-  if (isIdeSuffixRoute(roundModel) && (kind === "work" || kind === "followup") && one(flags, "allow-ide-suffix-model") !== true) {
-    const from = launchModel
-      ? "--model on this dispatch"
-      : workerModel.source === "transcript"
-        ? `its OMP transcript (${path.basename(workerModel.transcript)})`
-        : `the modelRoles.default of ${fwd(configFile)}`;
+  const afterFail = work ? failSuggestion(catalog, job) : null;
+  const asked = { tier: one(flags, "tier"), model: one(flags, "model"), effort: one(flags, "effort"), reason: one(flags, "reason") };
+  const choiceForm = `node ${fwd(path.join(HERE, "leader-job.mjs"))} dispatch --job ${fwd(dir)} --worker ${worker} --kind ${kind} --tier ${TIER_ORDER.join("|")} [--effort LEVEL] [--reason "<why>"]   (or --model ID --effort LEVEL on a fresh pane; the models command lists the catalog)`;
+  if (mode !== "fresh" && (asked.model !== undefined || asked.effort !== undefined)) {
+    const named = [asked.model !== undefined ? `--model ${String(asked.model)}` : null, asked.effort !== undefined ? `--effort ${String(asked.effort)}` : null].filter(Boolean);
+    throw new CliError(
+      EXIT.USAGE,
+      `${named.join(" and ")} only ${named.length > 1 ? "fit" : "fits"} a fresh pane: ${worker} already runs inside OMP (mode ${mode}) and keeps its model and effort; switch them with /model in the pane, or close it and dispatch a new one with --tier or --model and --effort`,
+      { next: choiceForm },
+    );
+  }
+  const picked =
+    mode === "fresh"
+      ? resolveChoice({ catalog, kind, ...asked, suggestion: afterFail })
+      : paneChoice({ catalog, kind, tier: asked.tier, reason: asked.reason, suggestion: afterFail, pane: workerModel, worker });
+  if (!picked.ok) throw new CliError(EXIT.USAGE, picked.message, { ...picked.extra, ...(afterFail ? { afterFail } : {}), next: choiceForm });
+  const authDb = defaultAuthDb(configFile);
+  const ideRefused = (model) => work && one(flags, "allow-ide-suffix-model") !== true && isIdeSuffixRoute(model);
+  // A tier-picked model that cannot serve moves up a tier on its own; a model the Leader named is never swapped, and
+  // escalation never climbs into a paid model (worker-catalog.mjs escalateTier).
+  const choice =
+    mode === "fresh"
+      ? escalateTier(catalog, picked.choice, (model) => {
+          if (ideRefused(model)) return `${model} is on the 9router/cc route, whose _ide tool names the runtime rejects`;
+          const blocked = providerBlock(authDb, model);
+          return blocked ? blockWarning(blocked).note : null;
+        })
+      : picked.choice;
+  const roundModel = choice.model;
+  if (ideRefused(roundModel)) {
+    const from =
+      choice.modelSource === "flag"
+        ? "--model on this dispatch"
+        : choice.modelSource === "tier"
+          ? `tier ${choice.tier} of the model catalog ${fwd(catalog.file)}, and no tier above it can serve`
+          : choice.modelSource === "transcript"
+            ? `its OMP transcript (${path.basename(workerModel.transcript)})`
+            : `the modelRoles.default of ${fwd(configFile)}`;
     throw new CliError(
       EXIT.REFUSED,
-      `worker ${worker} runs ${roundModel}, from ${from}: that route names every MCP tool with an _ide suffix the runtime rejects as "Tool not found", so the round would spend itself on failing calls. Close that worker and open a pane on a model outside the 9router/cc route (on a fresh pane, --model <id> here does it), then dispatch again; --allow-ide-suffix-model only for a round that needs no browser tool`,
+      `worker ${worker} runs ${roundModel}, from ${from}: that route names every MCP tool with an _ide suffix the runtime rejects as "Tool not found", so the round would spend itself on failing calls. Close that worker and open a pane on a model outside the 9router/cc route (on a fresh pane, --tier or --model here does it), then dispatch again; --allow-ide-suffix-model only for a round that needs no browser tool`,
       {
         model: roundModel,
-        modelSource: launchModel ? "flag" : workerModel.source,
+        modelSource: choice.modelSource,
         next: `node ${fwd(path.join(HERE, "close-worker.mjs"))} ${worker}   then create a pane on another model and run this dispatch again; --allow-ide-suffix-model only for a round that needs no browser tool`,
       },
     );
   }
-  const workerModelBlock = roundModel ? providerBlock(defaultAuthDb(configFile), roundModel) : null;
+  const workerModelBlock = roundModel ? providerBlock(authDb, roundModel) : null;
   const block = workerModelBlock ? blockWarning(workerModelBlock) : null;
   if (block) process.stderr.write(`warning: ${block.note}\n`);
   if (!roundModel) process.stderr.write(`note: model: unknown for worker ${worker} (no OMP transcript and no modelRoles.default in ${fwd(configFile)}); the round continues\n`);
+  for (const row of choice.escalatedFrom ?? []) process.stderr.write(`note: tier ${row.tier} (${row.model}) cannot serve this round: ${row.reason}\n`);
+  if (choice.escalatedFrom?.length) process.stderr.write(`note: the round starts on tier ${choice.tier}: ${choice.model}, effort ${choice.effort}\n`);
+  if (choice.unavailable?.length) {
+    const paid = catalog.models.filter((m) => m.cost === "paid").map((m) => m.id);
+    process.stderr.write(
+      `warning: no tier from ${choice.tier} up can serve this round (${choice.unavailable.map((r) => r.model).join(", ")}); it starts on ${choice.model} anyway${paid.length ? `. A paid model instead: --model ${paid[0]} --effort LEVEL --reason "<why>"` : ""}\n`,
+    );
+  }
+  const afterFailOut = afterFail?.tier
+    ? { fromRound: afterFail.fromRound, failed: afterFail.failed, tier: afterFail.tier, model: afterFail.model, effort: afterFail.effort, applied: choice.tierSource === "after-fail" }
+    : null;
+  if (afterFailOut) {
+    const failedWhat = `round ${afterFailOut.fromRound} FAILed (${afterFailOut.failed.join(", ")})`;
+    process.stderr.write(
+      afterFailOut.applied
+        ? `note: ${failedWhat}: this round takes tier ${choice.tier} (${choice.model ?? "model unknown"}, effort ${choice.effort ?? "unknown"}); pass --tier or --model to choose otherwise\n`
+        : `note: ${failedWhat}: the suggestion was tier ${afterFailOut.tier} (${afterFailOut.model}, effort ${afterFailOut.effort}); this dispatch keeps the choice it names\n`,
+    );
+  }
+  for (const warning of choice.warnings ?? []) process.stderr.write(`warning: ${warning}\n`);
+  if (choice.cost === "paid" && choice.reason) process.stderr.write(`note: ${choice.model} is paid per use; the reason is stored on the round: ${choice.reason}\n`);
+  const workerChoice = {
+    model: roundModel,
+    modelSource: choice.modelSource,
+    tier: choice.tier,
+    tierSource: choice.tierSource,
+    effort: choice.effort,
+    effortSource: choice.effortSource,
+    cost: choice.cost,
+    ...(choice.reason ? { reason: choice.reason } : {}),
+    ...(choice.escalatedFrom?.length ? { escalatedFrom: choice.escalatedFrom } : {}),
+    ...(choice.unavailable?.length ? { unavailable: choice.unavailable } : {}),
+    ...(choice.warnings?.length ? { warnings: choice.warnings } : {}),
+    ...(afterFailOut ? { afterFail: afterFailOut } : {}),
+  };
   // The worker's project folder: --cwd on the first dispatch, remembered on the job for later rounds. A folder bound to
   // a Haravan theme gets its hrv session probed first: an expired token fails every theme command a worker would try, so
   // the round gets a LOGIN block (services@f1genz.com + OTP from otp-inbox) instead of a refusal.
@@ -1220,12 +1330,6 @@ async function cmdDispatch(flags) {
   // --skip-token-probe after a probe that saw the token dead: the round may only read until `hrv theme info --json` reports the bound theme.
   const priorFatal = skipProbe && (kind === "work" || kind === "followup") && job.tokenProbeFatal ? job.tokenProbeFatal : null;
   if (priorFatal && !rendered.includes(READ_ONLY_HEADING)) rendered = `${rendered.replace(/\s*$/, "")}\n${readOnlyBlock(priorFatal)}`;
-  let mode = one(flags, "mode") || "auto";
-  if (!["auto", "fresh", "followup"].includes(mode)) throw new CliError(EXIT.USAGE, "--mode must be auto, fresh or followup");
-  if (mode === "auto") mode = run && run.ompSessionId && run.state !== "ended" ? "followup" : "fresh";
-  if (launchModel && mode !== "fresh") {
-    throw new CliError(EXIT.USAGE, `--model ${launchModel} only fits a fresh pane: ${worker} already runs inside OMP (mode ${mode}); switch its model with /model in the pane, or close it and dispatch a new one with --model`);
-  }
   // A fresh round starts another omp.exe (hundreds of MB to GBs of private memory). When Windows
   // runs out of commit it ends a process at random, and the terminal host takes every session with it.
   const commit = mode === "fresh" ? readCommitPressure(commitFileOf(flags)) : null;
@@ -1262,13 +1366,13 @@ async function cmdDispatch(flags) {
   if (rendered !== text) fs.writeFileSync(promptPath, rendered);
 
   const followupText = `Đọc ${promptPath} rồi làm theo đúng hướng dẫn trong đó (ghi report vào ${reportPath}).`;
-  const input = mode === "fresh" ? `omp${launchModel ? ` --model ${launchModel}` : ""} "@${promptPath}"\r` : `${followupText}\r`;
+  const input = mode === "fresh" ? `omp --model ${choice.model} --thinking ${choice.effort} "@${promptPath}"\r` : `${followupText}\r`;
   const preOmp = run?.ompSessionId ?? null;
   const round = {
     n,
     kind,
     mode,
-    worker: { terminal: worker, ompSessionId: preOmp, model: roundModel, modelSource: launchModel ? "flag" : workerModel.source },
+    worker: { terminal: worker, ompSessionId: preOmp, ...workerChoice },
     preOmpSessionId: preOmp,
     promptPath,
     reportPath,
@@ -1313,8 +1417,8 @@ async function cmdDispatch(flags) {
     mode,
     worker,
     ownerCheck,
+    ...workerChoice,
     model: roundModel ?? "unknown",
-    modelSource: launchModel ? "flag" : workerModel.source,
     ...(block ? { providerBlock: block } : {}),
     state: job.state,
     input,
@@ -2826,6 +2930,7 @@ const COMMANDS = {
   reap: cmdReap,
   init: cmdInit,
   "fill-task": cmdFillTask,
+  models: cmdModels,
   dispatch: cmdDispatch,
   wait: cmdWait,
   "wait-any": cmdWaitAny,

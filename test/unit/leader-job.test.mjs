@@ -19,6 +19,7 @@ import { finishedUnsettled, judgeRound, parseArgv, sheetExportUrl, unsettledRoun
 import { parseReport, validateReportText } from "../../scripts/leader/report.mjs";
 import { analyzeSheet, diffSheets, outstandingDevRows, parseSheet, verifySheet } from "../../scripts/leader/sheet-diff.mjs";
 import { evidenceArgs } from "./leader-evidence-args.mjs";
+import { tierArgs } from "./leader-tier-args.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const CLI = path.join(REPO, "scripts", "leader", "leader-job.mjs");
@@ -55,7 +56,7 @@ function world() {
  * init unless the call passes envOverride `{ KEEP_LEADER_QA: "1" }`. leader-job-handover.test.mjs covers the new model.
  */
 function cli(w, args, envOverride = {}) {
-  const r = spawnSync(process.execPath, [CLI, ...evidenceArgs(w, args)], { encoding: "utf8", env: { ...w.env, ...envOverride } });
+  const r = spawnSync(process.execPath, [CLI, ...tierArgs(evidenceArgs(w, args))], { encoding: "utf8", env: { ...w.env, ...envOverride } });
   const lines = r.stdout.split("\n").filter((l) => l.startsWith("{")).map((l) => JSON.parse(l));
   const last = lines.at(-1);
   if (args[0] === "init" && r.status === 0 && last?.jobDir && !envOverride.KEEP_LEADER_QA) {
@@ -441,7 +442,8 @@ describe("dispatch / wait / validate-report through the CLI", () => {
     assert.equal(round.preOmpSessionId, "omp-old");
     assert.ok(round.dispatchedAt >= before && round.dispatchedAt <= Date.now());
     assert.equal(round.settledAt, null);
-    assert.equal(d.last.input, `omp "@${round.promptPath}"\r`);
+    assert.equal(round.worker.tier, "standard");
+    assert.equal(d.last.input, `omp --model ${round.worker.model} --thinking ${round.worker.effort} "@${round.promptPath}"\r`);
     assert.equal(round.reportPath, path.join(j.dir, "whenever-job.report.md").replace(/\\/g, "/"));
     assert.ok(!fs.readFileSync(round.promptPath, "utf8").includes("{{REPORT_PATH}}"));
   });
