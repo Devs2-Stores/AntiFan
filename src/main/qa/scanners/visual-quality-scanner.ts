@@ -492,15 +492,55 @@ export class VisualQualityScanner {
   const hoverPass = async () => {
   try {
     const hoverRules = [];
+    const plainRules = [];
+    const orderOf = new Map();
     const walkRules = (rules, depth) => {
       for (const rule of rules) {
         if (hoverRules.length >= 3000) return;
-        if (rule.type === 1 && rule.selectorText && rule.selectorText.indexOf(':hover') !== -1) hoverRules.push(rule);
-        else if (rule.cssRules && depth < 4) {
+        if (rule.type === 1 && rule.selectorText) {
+          orderOf.set(rule, orderOf.size);
+          if (rule.selectorText.indexOf(':hover') !== -1) hoverRules.push(rule);
+          else if (plainRules.length < 8000 && /(^|[^-])(color|background)/.test(rule.style.cssText)) plainRules.push(rule);
+        } else if (rule.cssRules && depth < 4) {
           if (rule.type === 4 && rule.media && !window.matchMedia(rule.media.mediaText).matches) continue;
           walkRules(rule.cssRules, depth + 1);
         }
       }
+    };
+    // Specificity of one selector (:hover counts as a pseudo-class), enough to order two rules.
+    const spec = (s) => {
+      s = s.replace(/:where\\([^)]*\\)/g, '');
+      const ids = (s.match(/#[\\w-]+/g) || []).length;
+      const cls = (s.match(/\\.[\\w-]+|\\[[^\\]]*\\]|:(?!:)[\\w-]+/g) || []).length;
+      const typ = (s.replace(/\\[[^\\]]*\\]|[#.:][\\w-]+(\\([^)]*\\))?/g, ' ').match(/(^|[\\s>+~])[a-z][\\w-]*/gi) || []).length;
+      return ids * 10000 + cls * 100 + typ;
+    };
+    // A non-hover rule that matches the element, sets the property and wins the cascade (higher
+    // specificity, or equal and later) keeps its value while hovered: .chip.is-active over .chip:hover.
+    let matchBudget = 60000;
+    const beaten = (h, sel, hoverOrder) => {
+      const out = { color: false, bg: false };
+      const hs = spec(sel);
+      for (const pr of plainRules) {
+        if (matchBudget <= 0) break;
+        const txt = pr.style.cssText;
+        const setsColor = /(^|[;\\s])color\\s*:/.test(txt);
+        const setsBg = /background(-color)?\\s*:/.test(txt);
+        if ((out.color || !setsColor) && (out.bg || !setsBg)) continue;
+        for (const ps of pr.selectorText.split(',')) {
+          matchBudget--;
+          let hit = false;
+          try { hit = h.matches(ps.trim()); } catch (e) { hit = false; }
+          if (!hit) continue;
+          const s2 = spec(ps);
+          if (s2 > hs || (s2 === hs && orderOf.get(pr) > hoverOrder)) {
+            if (setsColor) out.color = true;
+            if (setsBg) out.bg = true;
+            break;
+          }
+        }
+      }
+      return out;
     };
     const sheets = [];
     const unreadable = [];
@@ -548,8 +588,9 @@ export class VisualQualityScanner {
         for (let mi = 0; mi < matched.length && mi < 400; mi++) {
           const h = matched[mi];
           const ov = hoverOv.get(h) || { color: null, bg: null, bgUnknown: false };
-          if (colorDecl && !h.style.getPropertyValue('color')) ov.color = resolveColor(h, colorDecl.trim()) || ov.color;
-          if (bgDecl && !h.style.getPropertyValue('background-color') && !h.style.getPropertyValue('background')) {
+          const lost = beaten(h, sel, orderOf.get(rule));
+          if (colorDecl && !lost.color && !h.style.getPropertyValue('color')) ov.color = resolveColor(h, colorDecl.trim()) || ov.color;
+          if (bgDecl && !lost.bg && !h.style.getPropertyValue('background-color') && !h.style.getPropertyValue('background')) {
             const bgv = bgDecl.trim();
             if (bgv.indexOf('gradient') !== -1 || bgv.indexOf('url(') !== -1) { ov.bgUnknown = true; }
             else {

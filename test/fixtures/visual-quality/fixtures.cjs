@@ -43,6 +43,11 @@ module.exports = [
     expect: { control: true },
   },
   {
+    id: 'contrast-hover-beaten-by-active-state',
+    html: page('<main style="padding:24px"><a href="#x" class="chip is-active">Tất cả</a></main>', '.chip{display:inline-block;padding:8px 16px;background:#fff;color:#111}.chip:hover{background:#d9a300}.chip.is-active{background:#14532d;color:#fff}'),
+    expect: { control: true },
+  },
+  {
     id: 'contrast-freeship-green-on-pink',
     html: page('<main style="padding:24px"><div style="background:#fde8e8;padding:12px"><strong style="color:#16a34a;font-size:13px;font-weight:700">Chúc mừng bạn! Đơn hàng đã được miễn phí vận chuyển</strong></div></main>'),
     expect: { rules: ['contrast-low'] },
