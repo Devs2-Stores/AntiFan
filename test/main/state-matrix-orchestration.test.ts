@@ -5,7 +5,7 @@ import { describe, it } from 'node:test';
 import * as assert from 'node:assert';
 import * as path from 'node:path';
 import { createRequire } from 'node:module';
-import { buildDiscoverScript, failureSeverity, runStateMatrix, type StateMatrixDeps } from '../../src/main/qa/state-matrix';
+import { buildDiscoverScript, failureSeverity, runStateMatrix, StateMatrixResultCache, type StateMatrixDeps } from '../../src/main/qa/state-matrix';
 
 const requireFromHere = createRequire(__filename);
 
@@ -265,6 +265,108 @@ describe('state matrix orchestration', () => {
     const res = await runStateMatrix(deps, { maxTriggers: 999 });
     assert.ok(discoverScript.includes('const MAX = 12;'));
     assert.strictEqual(res.error, 'NO_OVERLAY_TRIGGERS_FOUND');
+  });
+});
+
+describe('state matrix verdict reuse', () => {
+  // A drawer that opens on its trigger and closes by Escape, close control or backdrop: a PASS.
+  function passingDrawer(discovery: { scope?: string; path?: string; width?: number; fp?: string; opens?: boolean }) {
+    let open = false;
+    const harness = fakeDeps((s) => {
+      if (isDiscover(s)) {
+        return {
+          ok: true, viewport: { width: discovery.width ?? 1280, height: 800 }, skipped: [], scope: discovery.scope ?? 'theme-v1', path: discovery.path ?? '/',
+          triggers: [{ index: 0, trigger: 'button.cart', panel: '#cart', kind: 'drawer', label: 'Cart', closeSelector: null, fp: discovery.fp ?? 'cart-markup' }],
+        };
+      }
+      if (isMeasureOpen(s)) { open = discovery.opens !== false; return discovery.opens === false ? notOpened : openDialog; }
+      if (isRestCheck(s)) return { restored: true };
+      if (isPointSafety(s)) return { safe: true, reason: 'OVERLAY', target: 'div.backdrop' };
+      if (isMeasureClosed(s)) return { closed: !open, bodyRestored: true, focusReturned: true };
+      return { ok: true };
+    });
+    const { deps } = harness;
+    const realKey = deps.pressKey;
+    const realClick = deps.click;
+    const realClickAt = deps.clickAt;
+    deps.pressKey = async (key) => { open = false; return realKey(key); };
+    deps.click = async (sel) => { if (sel.includes('sm-close')) open = false; return realClick(sel); };
+    deps.clickAt = async (x, y) => { open = false; return realClickAt(x, y); };
+    return harness;
+  }
+  const touched = (steps: Step[]) => steps.some((st) => st.kind !== 'eval');
+
+  it('reuses an identical overlay verdict on another page and drives nothing', async () => {
+    const cache = new StateMatrixResultCache();
+    const first = passingDrawer({ path: '/' });
+    const measured = await runStateMatrix({ ...first.deps, cache }, { gradeVisualQuality: false, reuseCached: true });
+    assert.strictEqual(measured.triggers[0]!.status, 'PASS');
+    assert.deepStrictEqual(measured.cache, { reused: 0, stored: 1 });
+
+    const second = passingDrawer({ path: '/collections/all' });
+    const reused = await runStateMatrix({ ...second.deps, cache }, { gradeVisualQuality: false, reuseCached: true });
+    assert.deepStrictEqual(reused.cache, { reused: 1, stored: 0 });
+    assert.strictEqual(reused.triggers[0]!.status, 'PASS');
+    assert.strictEqual(reused.triggers[0]!.reusedFrom?.path, '/');
+    assert.strictEqual(reused.measured, true);
+    assert.ok(!touched(second.steps), 'a reused overlay is never opened');
+  });
+
+  it('measures again when the markup, theme assets or viewport differ, or reuse was not asked for', async () => {
+    const cache = new StateMatrixResultCache();
+    await runStateMatrix({ ...passingDrawer({}).deps, cache }, { gradeVisualQuality: false, reuseCached: true });
+    for (const variant of [{ fp: 'cart-markup-2' }, { scope: 'theme-v2' }, { width: 390 }]) {
+      const run = passingDrawer(variant);
+      const res = await runStateMatrix({ ...run.deps, cache }, { gradeVisualQuality: false, reuseCached: true });
+      assert.strictEqual(res.cache?.reused, 0, JSON.stringify(variant));
+      assert.ok(touched(run.steps), `${JSON.stringify(variant)} must be driven`);
+    }
+    const optOut = passingDrawer({});
+    const res = await runStateMatrix({ ...optOut.deps, cache }, { gradeVisualQuality: false });
+    assert.strictEqual(res.cache, undefined);
+    assert.ok(touched(optOut.steps), 'without reuseCached the overlay is driven');
+  });
+
+  it('never reuses a verdict that describes the automation instead of the overlay', async () => {
+    const cache = new StateMatrixResultCache();
+    const failed = await runStateMatrix({ ...passingDrawer({ opens: false }).deps, cache }, { gradeVisualQuality: false, reuseCached: true });
+    assert.ok(failed.triggers[0]!.failures.some((f) => f.code === 'OVERLAY_NOT_OPENED'));
+    assert.strictEqual(failed.cache?.stored, 0);
+    const retry = passingDrawer({});
+    const res = await runStateMatrix({ ...retry.deps, cache }, { gradeVisualQuality: false, reuseCached: true });
+    assert.strictEqual(res.triggers[0]!.status, 'PASS');
+    assert.ok(touched(retry.steps));
+  });
+
+  it('expires verdicts after their time to live', async () => {
+    let clock = 0;
+    const cache = new StateMatrixResultCache(1000, 10, () => clock);
+    await runStateMatrix({ ...passingDrawer({}).deps, cache }, { gradeVisualQuality: false, reuseCached: true });
+    clock = 1001;
+    const late = passingDrawer({});
+    const res = await runStateMatrix({ ...late.deps, cache }, { gradeVisualQuality: false, reuseCached: true });
+    assert.strictEqual(res.cache?.reused, 0);
+    assert.ok(touched(late.steps));
+  });
+
+  it('stops before the next overlay once its signal aborts, and still cleans the page', async () => {
+    const controller = new AbortController();
+    let cleaned = false;
+    const { deps, steps } = fakeDeps((s) => {
+      if (isDiscover(s)) {
+        return { ok: true, viewport: { width: 1280, height: 800 }, skipped: [], triggers: [
+          { index: 0, trigger: 'button.a', panel: null, kind: 'modal', label: 'A', closeSelector: null },
+          { index: 1, trigger: 'button.b', panel: null, kind: 'modal', label: 'B', closeSelector: null },
+        ] };
+      }
+      if (isMeasureOpen(s)) { controller.abort(new Error('document replaced')); return notOpened; }
+      if (isRestCheck(s)) return { restored: true };
+      if (isCleanup(s)) { cleaned = true; return { ok: true }; }
+      return { ok: true };
+    });
+    await assert.rejects(runStateMatrix({ ...deps, signal: controller.signal }, { gradeVisualQuality: false }), /document replaced/);
+    assert.ok(cleaned);
+    assert.ok(!steps.some((st) => st.detail.includes('antifan-sm-trigger="1"')), 'the second overlay is never touched');
   });
 });
 

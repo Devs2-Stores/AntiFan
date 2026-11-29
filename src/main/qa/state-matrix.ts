@@ -82,6 +82,11 @@ export interface StateMatrixOptions {
   gradeVisualQuality?: boolean;
   /** `pdp` also opens size-guide, quick-view, share and review openers that sit inside the product form or card. */
   autoPopulate?: 'pdp';
+  /**
+   * Reuse the verdict of an identical overlay (same markup, same theme assets, same viewport)
+   * measured earlier in this app session instead of driving it again.
+   */
+  reuseCached?: boolean;
 }
 
 export interface StateMatrixOpenMeasurement {
@@ -121,6 +126,8 @@ export interface StateMatrixTriggerResult {
   open?: StateMatrixOpenMeasurement;
   closes: StateMatrixCloseAttempt[];
   visualQuality?: VisualQualityFinding[];
+  /** Set when this verdict was reused from an identical overlay measured on another run. */
+  reusedFrom?: { path: string; measuredAt: number };
 }
 
 export interface StateMatrixResult {
@@ -134,6 +141,8 @@ export interface StateMatrixResult {
   error?: string;
   /** Pages a trigger's own script tried to open (origin + path); the host refused each. */
   blockedNavigations?: string[];
+  /** Overlay verdicts reused from earlier runs vs measured and stored by this one. */
+  cache?: { reused: number; stored: number };
 }
 
 /** Trusted-input and evaluation seams; the port wires them to CDP-backed automation. */
@@ -146,6 +155,52 @@ export interface StateMatrixDeps {
   pressKey(key: string): Promise<{ ok: boolean; error?: string }>;
   wait(ms: number): Promise<void>;
   now?(): number;
+  cache?: StateMatrixResultCache;
+  /** Checked before every overlay: an aborted run stops instead of driving a page that is gone. */
+  signal?: AbortSignal;
+}
+
+/**
+ * Codes that describe the automation (focus, a trigger that moved, a page that stayed locked)
+ * rather than the overlay. Such verdicts are never reused: the next run must measure again.
+ */
+const UNCACHEABLE_CODES: ReadonlySet<StateMatrixFailureCode> = new Set([
+  'TRIGGER_NOT_ACTIONABLE',
+  'OVERLAY_NOT_OPENED',
+  'CLOSE_ESCAPE_UNMEASURED',
+  'CLOSE_ESCAPE_FLAKY',
+  'STATE_STUCK_OPEN',
+]);
+
+/** Bounded, expiring store of per-overlay verdicts keyed by overlay + page fingerprints. */
+export class StateMatrixResultCache {
+  private readonly entries = new Map<string, { result: StateMatrixTriggerResult; path: string; storedAt: number }>();
+
+  constructor(
+    private readonly ttlMs = 30 * 60_000,
+    private readonly maxEntries = 500,
+    private readonly now: () => number = () => Date.now(),
+  ) {}
+
+  get(key: string): { result: StateMatrixTriggerResult; path: string; storedAt: number } | undefined {
+    const entry = this.entries.get(key);
+    if (!entry) return undefined;
+    if (this.now() - entry.storedAt > this.ttlMs) {
+      this.entries.delete(key);
+      return undefined;
+    }
+    return { ...entry, result: structuredClone(entry.result) };
+  }
+
+  set(key: string, result: StateMatrixTriggerResult, path: string): void {
+    this.entries.delete(key);
+    this.entries.set(key, { result: structuredClone(result), path, storedAt: this.now() });
+    while (this.entries.size > this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.entries.delete(oldest);
+    }
+  }
 }
 
 export const STATE_MATRIX_LIMITS = Object.freeze({
@@ -427,6 +482,26 @@ export function buildDiscoverScript(specs: StateMatrixTriggerSpec[], maxTriggers
       if (isTrigger) candidates.push({ el, panel: resolvePanel(el), spec: null, pdp: pdpOpener });
     }
   }
+  // Fingerprints let a later run on another route reuse this run's verdict for the same overlay:
+  // the trigger and panel markup (run markers stripped) and the theme's own stylesheets, scripts
+  // and inline styles. A theme push bumps the asset version query, so it never matches an old entry.
+  const hashText = (s) => {
+    let a = 0x811c9dc5;
+    let b = 0x01000193;
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      a = Math.imul(a ^ c, 0x01000193);
+      b = Math.imul(b ^ c, 0x5bd1e995);
+    }
+    return (a >>> 0).toString(36) + '.' + (b >>> 0).toString(36) + '.' + s.length.toString(36);
+  };
+  const markupOf = (el) => (el && el.outerHTML ? el.outerHTML : '').replace(/\\sdata-antifan-sm-[a-z-]+="[^"]*"/g, '').replace(/\\s+/g, ' ');
+  const THEME_ASSET = /\\/(themes|assets|t\\/\\d+)\\/|\\/\\/theme\\.hstatic\\.net\\//i;
+  const assetUrls = Array.from(document.querySelectorAll('link[rel~="stylesheet"][href], script[src]'))
+    .map((n) => n.getAttribute('href') || n.getAttribute('src') || '')
+    .filter((u) => THEME_ASSET.test(u));
+  const inlineStyles = Array.from(document.querySelectorAll('style')).filter((n) => n.id !== '__antifan_sm_preview_chrome__').map((n) => n.textContent || '');
+  const scope = hashText([location.origin, ...assetUrls, ...inlineStyles].join('|'));
   const out = [];
   const seenPanels = new Set();
   const seenActions = new Set();
@@ -448,9 +523,10 @@ export function buildDiscoverScript(specs: StateMatrixTriggerSpec[], maxTriggers
     if (c.panel) { c.panel.setAttribute('${SM_PANEL}', String(i)); seenPanels.add(c.panel); }
     const kind = (c.spec && c.spec.kind) || classify(c.el, c.panel);
     const label = ((c.el.getAttribute('aria-label') || c.el.innerText || c.el.getAttribute('title') || '') + '').trim().replace(/\\s+/g, ' ').slice(0, 60);
-    out.push({ index: i, trigger: sel, panel: c.panel ? selectorOf(c.panel) : null, kind, label, closeSelector: c.spec && c.spec.closeSelector ? c.spec.closeSelector : null });
+    const fp = hashText([kind, sel, c.panel ? selectorOf(c.panel) : '', label, c.spec && c.spec.closeSelector ? c.spec.closeSelector : '', markupOf(c.el), markupOf(c.panel)].join('|'));
+    out.push({ index: i, trigger: sel, panel: c.panel ? selectorOf(c.panel) : null, kind, label, closeSelector: c.spec && c.spec.closeSelector ? c.spec.closeSelector : null, fp });
   }
-  return { ok: true, viewport: { width: window.innerWidth, height: window.innerHeight }, triggers: out, skipped };
+  return { ok: true, viewport: { width: window.innerWidth, height: window.innerHeight }, triggers: out, skipped, scope, path: location.pathname };
 })()`;
 }
 
@@ -906,6 +982,8 @@ interface DiscoveredTrigger {
   kind: StateMatrixKind;
   label: string;
   closeSelector: string | null;
+  /** Hash of the trigger + panel markup; equal hashes on equal page scopes behave the same. */
+  fp?: string;
 }
 
 function clampInt(value: unknown, min: number, max: number, fallback: number): number {
@@ -958,10 +1036,12 @@ export async function runStateMatrix(deps: StateMatrixDeps, options: StateMatrix
     error,
   });
 
-  let discovered: { ok?: boolean; viewport?: { width: number; height: number }; triggers?: DiscoveredTrigger[]; skipped?: Array<{ selector: string; reason: string }> } | undefined;
+  let discovered: { ok?: boolean; viewport?: { width: number; height: number }; triggers?: DiscoveredTrigger[]; skipped?: Array<{ selector: string; reason: string }>; scope?: string; path?: string } | undefined;
   const results: StateMatrixTriggerResult[] = [];
   let viewport = { width: 0, height: 0 };
   let stuck = false;
+  const cache = options.reuseCached === true ? deps.cache : undefined;
+  const cacheStats = { reused: 0, stored: 0 };
   // After every input: the caller's settle time, then until the transitions it started finish.
   const settle = async (): Promise<void> => {
     await deps.wait(settleMs);
@@ -1007,7 +1087,20 @@ export async function runStateMatrix(deps: StateMatrixDeps, options: StateMatrix
       return empty('DISCOVERY_RETURNED_NO_RESULT');
     }
     viewport = discovered.viewport || viewport;
+    const scope = typeof discovered.scope === 'string' && discovered.scope ? discovered.scope : '';
+    const path = typeof discovered.path === 'string' ? discovered.path : '';
+    const cacheKeyOf = (t: DiscoveredTrigger): string | null => (cache && scope && t.fp
+      ? [scope, `${viewport.width}x${viewport.height}`, closeMethods.join(','), settleMs, gradeVisual ? 'v' : '-', options.autoPopulate || '', t.kind, t.fp].join('|')
+      : null);
     for (const t of discovered.triggers) {
+      deps.signal?.throwIfAborted();
+      const cacheKey = cacheKeyOf(t);
+      const hit = cacheKey && cache ? cache.get(cacheKey) : undefined;
+      if (hit) {
+        results.push({ ...hit.result, index: t.index, trigger: t.trigger, panel: t.panel, label: t.label, reusedFrom: { path: hit.path, measuredAt: hit.storedAt } });
+        cacheStats.reused += 1;
+        continue;
+      }
       const result: StateMatrixTriggerResult = { index: t.index, trigger: t.trigger, panel: t.panel, kind: t.kind, label: t.label, status: 'PASS', failures: [], closes: [] };
       results.push(result);
       if (stuck) {
@@ -1257,6 +1350,10 @@ export async function runStateMatrix(deps: StateMatrixDeps, options: StateMatrix
       }
       const failures = result.failures;
       result.status = failures.some((f) => f.severity === 'critical') ? 'FAIL' : failures.length ? 'WARN' : 'PASS';
+      if (cacheKey && cache && !failures.some((f) => UNCACHEABLE_CODES.has(f.code))) {
+        cache.set(cacheKey, result, path);
+        cacheStats.stored += 1;
+      }
     }
   } finally {
     try {
@@ -1282,6 +1379,7 @@ export async function runStateMatrix(deps: StateMatrixDeps, options: StateMatrix
     summary,
     skippedTriggers: discovered && Array.isArray(discovered.skipped) ? discovered.skipped : [],
     durationMs: now() - started,
+    ...(cache ? { cache: cacheStats } : {}),
     ...(results.length === 0 ? { error: 'NO_OVERLAY_TRIGGERS_FOUND' } : {}),
   };
 }

@@ -93,7 +93,7 @@ import { DEADLINES } from '../../shared/deadline-chain';
 import { injectedScriptStore } from '../browser/scripts/injected-script-store.js';
 import { LayoutIntegrityEngine } from '../qa/scanners/layout-integrity-engine.js';
 import { VisualQualityScanner, visualQualityEvalTimeoutMs, type VisualQualityScanResult } from '../qa/scanners/visual-quality-scanner.js';
-import { runStateMatrix, type StateMatrixOptions, type StateMatrixResult } from '../qa/state-matrix.js';
+import { runStateMatrix, StateMatrixResultCache, type StateMatrixOptions, type StateMatrixResult } from '../qa/state-matrix.js';
 import { normalizeCandidateOptions, runLayoutCandidates, type LayoutCandidatesOptions, type LayoutCandidatesResult } from '../qa/layout-candidates.js';
 import { requestedViewportWidth, viewportWidthMismatch } from '../browser/viewport-request.js';
 import { tabShareGrants, isAllProjectsGrant, sameShareMeasurement } from '../browser/tab-share-grants.js';
@@ -2718,6 +2718,14 @@ export class BrowserControlPort {
   private readonly verifiedTabGeometry = new Map<string, { width: number; height: number; mobile?: boolean }>();
   /** Per tab and pane: when a successful render-surface reading stops standing in for a probe before an evaluation. */
   private readonly evalSurfaceMeasuredUntil = new Map<string, number>();
+  /**
+   * Overlay verdicts reused across state-matrix runs that opt in (reuseCached). One store per
+   * pane: the mobile pane emulates touch and a mobile UA, which can change how an overlay behaves.
+   */
+  private readonly stateMatrixCaches: Record<'desktop' | 'mobile', StateMatrixResultCache> = {
+    desktop: new StateMatrixResultCache(),
+    mobile: new StateMatrixResultCache(),
+  };
   public readonly baselineAuthority: BaselineAuthority;
   constructor(private readonly host: BrowserHostPort, public readonly artifacts?: BrowserArtifactSink) {
     this.baselineAuthority = new BaselineAuthority({ artifactStore: this.artifacts as any });
@@ -10145,6 +10153,8 @@ export class BrowserControlPort {
       hoverAt: (x, y) => act({ type: 'hover', x, y }),
       pressKey: (key) => act({ type: 'pressKey', key }),
       wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      cache: this.stateMatrixCaches[paneId],
+      signal,
     }, params);
     // The page's safe mode stops anchors and submits; a theme script can still assign `location`
     // (an account button that redirects to sign-in), so the host refuses those for the whole run.

@@ -107,9 +107,36 @@ describe('bare theme QA call', () => {
   it('runs the state matrix with the product opt-in on a product page and without it elsewhere', async () => {
     await withThemeRoot(async (root) => {
       const product = await bareValidate({ activeWidth: 375, tabUrl: 'https://store.example.com/products/demo' }, root);
-      assert.deepStrictEqual(product.record.stateMatrixCalls, [{ maxTriggers: 6, autoPopulate: 'pdp' }]);
+      assert.deepStrictEqual(product.record.stateMatrixCalls, [{ maxTriggers: 6, reuseCached: true, autoPopulate: 'pdp' }]);
       const home = await bareValidate({ activeWidth: 375, tabUrl: 'https://store.example.com/' }, root);
-      assert.deepStrictEqual(home.record.stateMatrixCalls, [{ maxTriggers: 6 }]);
+      assert.deepStrictEqual(home.record.stateMatrixCalls, [{ maxTriggers: 6, reuseCached: true }]);
+    });
+  });
+
+  it('stops the state matrix as soon as the page navigates instead of after every overlay', async () => {
+    await withThemeRoot(async (root) => {
+      const record = createCleanQaPorts({ activeWidth: 375 });
+      const browser = record.ports.browser as unknown as Record<string, unknown>;
+      const baseGeneration = browser.getDocumentGeneration as (tabId: string) => number;
+      let navigated = false;
+      browser.getDocumentGeneration = (tabId: string) => baseGeneration(tabId) + (navigated ? 1 : 0);
+      let abortReason: unknown = 'never aborted';
+      browser.stateMatrix = async (_target: BrowserTarget, _params: unknown, signal?: AbortSignal) => {
+        navigated = true;
+        const { promise, resolve } = Promise.withResolvers<void>();
+        signal?.addEventListener('abort', () => { abortReason = signal.reason; resolve(); }, { once: true });
+        // Safety net only: without the watchdog the run would never end. Never waited on when it passes.
+        setTimeout(resolve, 5000).unref();
+        await promise;
+        throw abortReason;
+      };
+      const started = Date.now();
+      await assert.rejects(
+        new ThemeQaWorkflow(record.ports).validate({ runId: 'run-nav', attemptId: 'att-nav', workspaceRoot: root, target: makeCleanTarget() }),
+        (err: { code?: string }) => err.code === 'TARGET_STALE',
+      );
+      assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
+      assert.match(String(abortReason instanceof Error ? abortReason.message : abortReason), /Document generation advanced/);
     });
   });
 

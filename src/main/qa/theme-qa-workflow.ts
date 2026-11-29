@@ -1273,6 +1273,8 @@ function captureEvidenceFailure(error: unknown): ThemeQaEvidenceFailure | undefi
   }
   return undefined;
 }
+/** How often the state matrix phase re-reads the document generation to stop on a navigation. */
+const STATE_MATRIX_STALE_POLL_MS = 250;
 function rethrowTargetLifecycleError(error: unknown): void {
   if (
     error instanceof CapabilityError &&
@@ -2808,10 +2810,22 @@ export class ThemeQaWorkflow {
     const stateMatrixFailures: Array<{ trigger: string; code: string; message: string }> = [];
     if (strictProfile) {
       if (typeof this.ports.browser.stateMatrix === 'function') {
+        // The state matrix is the longest phase; a navigation mid-run used to surface only after
+        // every remaining overlay had been driven on the new document. Watch the document
+        // generation while it runs and abort it the moment the page changes.
+        const staleWatch = new AbortController();
+        const watchdog = setInterval(() => {
+          try {
+            checkAborted();
+          } catch (error) {
+            staleWatch.abort(error);
+          }
+        }, STATE_MATRIX_STALE_POLL_MS);
         try {
           checkAborted();
           const onProduct = /\/products\/[^/?#]+/i.test(activeTargetUrl || contextUrl || targetUrl);
-          const res = await this.ports.browser.stateMatrix(activeTarget, { maxTriggers: 6, ...(onProduct ? { autoPopulate: 'pdp' as const } : {}) }, input.signal);
+          const signal = input.signal ? AbortSignal.any([input.signal, staleWatch.signal]) : staleWatch.signal;
+          const res = await this.ports.browser.stateMatrix(activeTarget, { maxTriggers: 6, reuseCached: true, ...(onProduct ? { autoPopulate: 'pdp' as const } : {}) }, signal);
           checkAborted();
           stateMatrixResult = res;
           if (res.measured || res.error === 'NO_OVERLAY_TRIGGERS_FOUND') {
@@ -2826,7 +2840,10 @@ export class ThemeQaWorkflow {
           }
         } catch (error) {
           rethrowTargetLifecycleError(error);
+          checkAborted();
           evidenceGaps.push(`State matrix failed under build-strict: ${error instanceof Error ? error.message : String(error)}`);
+        } finally {
+          clearInterval(watchdog);
         }
       } else {
         evidenceGaps.push('State matrix unsupported under build-strict: stateMatrix capability missing on browser port');
