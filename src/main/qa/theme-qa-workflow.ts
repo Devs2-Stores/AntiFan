@@ -2324,7 +2324,7 @@ export class ThemeQaWorkflow {
           // Under build-strict the touch widths also run the visual-quality scan, so tap targets are
           // graded from the sweep and the verdict never depends on the tab happening to be mobile-sized.
           const sweepScript = strictProfile
-            ? `(() => { const reading = ${sweepIntegrityScript}; try { if (window.innerWidth <= 767) reading.visualQuality = ${VisualQualityScanner.getBrowserScanScript({ thresholds: effectiveThresholds, skipFloating: true })}; } catch (e) { reading.visualQualityError = String((e && e.message) || e); } return reading; })()`
+            ? `(async () => { const reading = ${sweepIntegrityScript}; try { if (window.innerWidth <= 767) reading.visualQuality = await (${VisualQualityScanner.getBrowserScanScript({ thresholds: effectiveThresholds, skipFloating: true })}); } catch (e) { reading.visualQualityError = String((e && e.message) || e); } return reading; })()`
             : sweepIntegrityScript;
           phaseClock.lap('layoutScans');
           const responsive = await this.ports.browser.responsiveCheck({
