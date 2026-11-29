@@ -277,7 +277,8 @@ function readCapsuleBrief(
   }
 }
 
-function isAskTool(toolName: string): boolean {
+/** A tool whose call waits on the user (the run card's `waiting_user`): `OMP_ASK_TOOLS` plus `ANTIFAN_RUN_ASK_TOOLS`. */
+export function isAskTool(toolName: string): boolean {
   if (!toolName) return false;
   const normalized = toolName.trim().toLowerCase();
   for (const item of OMP_ASK_TOOLS) {

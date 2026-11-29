@@ -80,7 +80,7 @@ function blockingText(job, last) {
     case "worker_dead":
       return `worker ${last?.worker?.terminal ?? "?"} died in round ${last?.n ?? "?"}: dispatch a new round to a fresh worker${job.subject?.kind === "adhoc" ? " (or close --force once the user says the work stops)" : ""}`;
     case "needs_input":
-      return "waiting for the user's answer: answer --job DIR --text \"<the answer>\" [--choice \"<option>\"]";
+      return "worker asks (NEEDS_INPUT): decide it yourself unless it touches a stop condition (leader-discipline.md section 4b: then ask the owner with a stop: <class> line), then answer --job DIR --text \"<the answer>\" [--choice \"<option>\"]";
     case "verified":
       return "verified; waiting for the user's approval";
     case "user-approved":

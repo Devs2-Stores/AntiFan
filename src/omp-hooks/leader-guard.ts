@@ -5,7 +5,7 @@
  * OMP sessions and then monitors and independently verifies it. It never edits a theme,
  * pushes one, writes the customer's sheet, comments on the dashboard or sets a Stage, and it does
  * not look into the work itself (it reads the LIST of work items, a worker reads their content);
- * only a worker does that. Three guards enforce the rule, and all apply to a Leader terminal only:
+ * only a worker does that. Four guards enforce the rule, and all apply to a Leader terminal only:
  *
  * - `session_stop`: blocks the Leader from ending its turn while a job it dispatched is still
  *   open (`state` dispatched | settled | reported in `<jobs root>/<job>/job.json`, written by
@@ -50,6 +50,11 @@
  *   `E:/Work/scratch/leader/`, where the Leader's own scratch files are free to read.
  *   Only a session with a UI is budgeted: a subagent the Leader spawns (no UI, same env) is not,
  *   though the write boundary above still applies to it.
+ * - decide, don't ask (owner Tài, 29/11/2026; the stop conditions of the ak-atoz skill, gate 3): a call of a
+ *   tool that asks the user (`isAskTool` of `./run-state`) is refused with `REFUSED_LEADER_ASK_REVERSIBLE`
+ *   unless its text carries a line `stop: <class>` naming one of `LEADER_STOP_CLASSES`, and `session_stop`
+ *   blocks a turn whose last assistant text ends with a question and names no such class. A turn a stop hook
+ *   already continued (`stop_hook_active`) is let through, so a forced continuation is never refused twice.
  *
  * This is a guardrail for a cooperative Leader, not a sandbox. Known limits: shell writes into a
  * theme folder are recognised by verb/redirect and path only, so a script that writes the files
@@ -69,6 +74,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { DEVICE_PATH_RE, WRITE_TOOLS, extractTargetPaths } from "./edit-guard-policy";
+import { isAskTool } from "./run-state";
 import { isInside, resolveWorkspaceShape } from "./theme-paths";
 import { SUBPROCESS_RE, classifyThemeLine, maskHeredocBodies, mentionsThemeCli, planEvalThemeCode, planThemeCommand, sapoIsReadOnly } from "./theme-push-policy";
 
@@ -77,6 +83,7 @@ export const LEADER_GUARD_CODES = {
   THEME_CLI: "REFUSED_LEADER_THEME_CLI",
   SHEET_WRITE: "REFUSED_LEADER_SHEET_WRITE",
   INVESTIGATE: "REFUSED_LEADER_INVESTIGATE",
+  ASK_REVERSIBLE: "REFUSED_LEADER_ASK_REVERSIBLE",
 } as const;
 
 /** The Manager's Leader registry under the config dir (`src/main/leader/leader-registry.ts`). */
@@ -591,6 +598,99 @@ export function planLeaderToolCall(
     return themeCliRefusal(code, "eval") ?? toolNameInTextRefusal(code);
   }
   return null;
+}
+
+// ---------------------------------------------------------------------------
+// tool_call and session_stop: decide, don't ask
+// ---------------------------------------------------------------------------
+
+/**
+ * The only reasons a Leader stops to ask the owner, the stop conditions of the ak-atoz skill (gate 3); owner
+ * Tài, 29/11/2026: "Bạn là leader mà, tự quyết những gì tốt nhất tới khi hoàn thành mục tiêu của tôi chứ?".
+ */
+export const LEADER_STOP_CLASSES = {
+  destructive: "a destructive or irreversible action the brief did not name",
+  scope: "a change to a Done-means item, or leaving the brief's scope or repository",
+  money: "spending money or sending a message on the owner's behalf",
+  unexplained: "a failure still unexplained after a worker's diagnosis and kongming",
+  prereq: "a prerequisite proved invalid at use (wrong password, revoked grant, a login the # LOGIN block cannot do; a dead hrv token is not one)",
+} as const;
+
+const STOP_LINE_RE = new RegExp(`^stop\\s*:\\s*(?:${Object.keys(LEADER_STOP_CLASSES).join("|")})(?![a-z0-9_-])`, "i");
+
+/** True when a line of `text` declares `stop: <class>`; an HTML tag (an `ask` form) ends a line, a list or quote marker may lead it. */
+export function declaresStopClass(text: string): boolean {
+  return text
+    .replace(/<[^>]*>/g, "\n")
+    .split(/\r?\n/)
+    .some((line) => STOP_LINE_RE.test(line.replace(/^[\s>*`_-]+/, "")));
+}
+
+/** Every string inside a tool input (an `ask` form, a question list, a plain question), depth-bounded. */
+function inputText(value: unknown, depth = 0): string {
+  if (typeof value === "string") return value;
+  if (depth > 6 || !value || typeof value !== "object") return "";
+  return Object.values(value as Record<string, unknown>)
+    .map((item) => inputText(item, depth + 1))
+    .join("\n");
+}
+
+function askRefusal(what: string): LeaderRefusal {
+  const code = LEADER_GUARD_CODES.ASK_REVERSIBLE;
+  const classes = Object.entries(LEADER_STOP_CLASSES)
+    .map(([name, when]) => `${name} (${when})`)
+    .join("; ");
+  return {
+    code,
+    reason: `${code}: ${what}. A Leader decides inside the owner's brief: pick the safest option yourself, state it with a one-line reason, keep going, and list every such decision in the final report. Ask the owner only on one of these stop conditions, named on its own line \`stop: <class>\` in the question: ${classes}.`,
+  };
+}
+
+/** The refusal for a Leader's call of a tool that asks the user and names no stop condition, or null. */
+export function planLeaderAsk(params: { toolName: string; input: Record<string, unknown> }): LeaderRefusal | null {
+  if (!isAskTool(params.toolName) || declaresStopClass(inputText(params.input))) return null;
+  return askRefusal("this asks the owner for a decision the Leader makes itself");
+}
+
+/** The text blocks of an assistant message (`content` is a string or an array of blocks). */
+function assistantText(message: unknown): string {
+  const content = record(message).content;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map(record)
+    .filter((block) => block.type === "text" && typeof block.text === "string")
+    .map((block) => block.text as string)
+    .join("\n");
+}
+
+/** `last_assistant_message` of a `session_stop` event, else the last assistant entry of its `messages`. */
+function lastAssistantMessage(event: Record<string, unknown>): unknown {
+  if (event.last_assistant_message !== undefined) return event.last_assistant_message;
+  const messages = Array.isArray(event.messages) ? event.messages : [];
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (record(messages[index]).role === "assistant") return messages[index];
+  }
+  return undefined;
+}
+
+/** The last line that holds text ends with a question mark; closing emphasis, quotes and brackets are ignored. */
+function endsWithQuestion(text: string): boolean {
+  const lines = text.split(/\r?\n/).filter((line) => line.trim().length > 0);
+  const last = lines[lines.length - 1] ?? "";
+  return /[?？]$/u.test(last.replace(/[\s*_`"'”’)\]]+$/u, ""));
+}
+
+/**
+ * The refusal for a Leader turn that ends with a question to the owner and names no stop condition, or null.
+ * A turn a stop hook already continued (`stop_hook_active`) is let through: a forced continuation is never
+ * refused twice, so this cannot trap the session.
+ */
+export function planLeaderStopQuestion(event: Record<string, unknown>): LeaderRefusal | null {
+  if (event.stop_hook_active === true) return null;
+  const text = assistantText(lastAssistantMessage(event));
+  if (!endsWithQuestion(text) || declaresStopClass(text)) return null;
+  return askRefusal("this turn ends with a question to the owner (nothing left to decide: end the turn without one)");
 }
 
 // ---------------------------------------------------------------------------
@@ -1284,17 +1384,21 @@ export default function leaderGuardHook(pi: GuardPi): void {
   if (!pi || typeof pi.on !== "function") return;
   const budget = createInvestigateBudget();
 
-  pi.on("session_stop", async () => {
+  pi.on("session_stop", async (event) => {
     try {
       const terminalId = process.env.ANTIFAN_TERMINAL_SESSION_ID?.trim();
       if (!terminalId || !(await isLeaderTerminal())) return undefined;
+      const question = planLeaderStopQuestion(record(event));
       const open = findOpenJobs(terminalId);
       const leaked = findLeakedWorkers(terminalId);
-      if (open.length === 0 && leaked.length === 0) return undefined;
-      const reason = [open.length > 0 ? buildStopReason(open) : "", leaked.length > 0 ? buildLeakReason(leaked) : ""]
+      if (question === null && open.length === 0 && leaked.length === 0) return undefined;
+      const reason = [question?.reason ?? "", open.length > 0 ? buildStopReason(open) : "", leaked.length > 0 ? buildLeakReason(leaked) : ""]
         .filter((part) => part.length > 0)
         .join("\n\n");
-      warnSafely(pi, `[leader-guard] session_stop blocked: ${open.length} open job(s), ${leaked.length} leaked worker terminal(s)`);
+      warnSafely(
+        pi,
+        `[leader-guard] session_stop blocked: ${question === null ? "" : "turn ends with a question, "}${open.length} open job(s), ${leaked.length} leaked worker terminal(s)`,
+      );
       return { decision: "block", reason };
     } catch {
       return undefined; // fail open: never trap the session
@@ -1318,6 +1422,7 @@ export default function leaderGuardHook(pi: GuardPi): void {
       // the review itself, so it spends nothing. Any other read keeps its budget.
       const refusal =
         planLeaderToolCall(params) ??
+        planLeaderAsk(params) ??
         (label === null ? null : isHandedOverRead(params) ? null : budget.spend(label, isExactFileRead(params)));
       if (refusal === null) return undefined;
       warnSafely(pi, refusal.reason);

@@ -2227,7 +2227,7 @@ export function nextCommands(job, dir) {
       return out;
     }
     case "needs_input":
-      return [`${cli} answer --job ${D} --text "<the user's answer>" [--choice "<one of needsInput.options>"]`];
+      return [`${cli} answer --job ${D} --text "<your decision, or the owner's answer on a stop condition>" [--choice "<one of needsInput.options>"]`];
     case "worker_dead": {
       const kind = last?.kind === "close" && job.approvedAt ? " --kind close" : "";
       const out = [`${cli} dispatch --job ${D} --worker <fresh TERMINAL>${kind}`];
@@ -2270,7 +2270,7 @@ function blockingText(job) {
       return `worker ${last?.worker.terminal} died in round ${last?.n} (${last?.deadWhy ?? "no reason recorded"}): inspect its repo and dispatch a new round to a fresh worker${adhoc}`;
     }
     case "needs_input":
-      return `waiting for the user's answer: answer --job DIR --text "<the answer>" [--choice "<one of needsInput.options>"]`;
+      return `worker asks (NEEDS_INPUT): decide it yourself unless it touches a stop condition (leader-discipline.md section 4b: then ask the owner with a stop: <class> line), then answer --job DIR --text "<the answer>" [--choice "<one of needsInput.options>"]`;
     case "verified":
       return "verified; waiting for the user's approval";
     case "user-approved": {

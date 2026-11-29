@@ -21,7 +21,7 @@ const CLI = path.join(REPO, "scripts", "leader", "leader-job.mjs");
 
 // The hook imports its siblings by extensionless relative specifier, which Node's ESM
 // resolver rejects: copy the unit into a temp tree as .mts with the specifiers rewritten.
-const UNIT = ["edit-mode", "theme-paths", "edit-guard-policy", "theme-push-policy", "leader-guard"];
+const UNIT = ["edit-mode", "theme-paths", "edit-guard-policy", "theme-push-policy", "run-state", "leader-guard"];
 const TEMP = fs.mkdtempSync(path.join(os.tmpdir(), "leader-guard-"));
 const SPECIFIER_RE = new RegExp(`from "\\./(${UNIT.join("|")})"`, "g");
 for (const name of UNIT) {
@@ -1068,11 +1068,11 @@ test("allow-listed reads and the Leader's own coordination calls never use the b
     "todo",
     "task",
     "wait",
-    "ask",
   ]) {
     free.push([name, { expression: "document.title", sessionId: "terminal-12", cwd: slash(job) }]);
   }
   free.push(
+    ["ask", { html: "<form><p>stop: money</p><p>Buy the domain for 12 USD?</p></form>" }],
     ["write", { path: path.join(job, "dev.prompt.md"), content: "# prompt" }],
     ["edit", { input: `[${slash(path.join(job, "dev.prompt.md"))}#ABCD]\nPUT 1:\n+x` }],
   );
@@ -1274,4 +1274,90 @@ test("a guard failure or a malformed event never blocks, never throws and never 
   ]) {
     assert.equal(await hook.emit("tool_result", event), undefined);
   }
+});
+
+// ---------------------------------------------------------------------------
+// decide, don't ask
+// ---------------------------------------------------------------------------
+
+const ASK = "REFUSED_LEADER_ASK_REVERSIBLE";
+
+/** The refusal tells the Leader to decide, give a one-line reason and go on, and names the five stop conditions. */
+function assertDecideReason(reason) {
+  assert.ok(reason.startsWith(`${ASK}:`), reason);
+  assert.match(reason, /pick the safest option yourself/);
+  assert.match(reason, /one-line reason/);
+  assert.match(reason, /keep going/);
+  assert.match(reason, /`stop: <class>`/);
+  for (const name of ["destructive", "scope", "money", "unexplained", "prereq"]) assert.ok(reason.includes(`${name} (`), `${name} in ${reason}`);
+  assert.doesNotMatch(reason, /hand this to a worker/);
+}
+
+const assistantSaid = (text) => ({ role: "assistant", content: [{ type: "thinking", thinking: "Hỏi owner?" }, { type: "text", text }], stopReason: "stop" });
+const stopAfter = (text, extra = {}) => ({ type: "session_stop", messages: [], turn_id: 4, last_assistant_message: assistantSaid(text), stop_hook_active: false, ...extra });
+
+test("a Leader's ask that names no stop condition is refused with REFUSED_LEADER_ASK_REVERSIBLE", async () => {
+  const hook = makeHook();
+  for (const [tool, input] of [
+    ["ask", { html: '<form><p>Which breakpoint first?</p><label><input type="radio" name="bp" value="375" checked> 375</label></form>' }],
+    ["ask_user_question", { questions: [{ question: "Restart the dev server the worker started?", options: [{ label: "Yes" }, { label: "No" }] }] }],
+    ["ask", { html: "<form><p>stop: someday</p><p>Close the finished worker?</p></form>" }],
+    ["ask", { html: "<form><p>Nothing makes us stop: money is not involved. Rerun the suite?</p></form>" }],
+    ["ask", { html: "<form><p>stop: moneyish</p></form>" }],
+  ]) {
+    const result = await hook.call(tool, input);
+    assert.equal(result?.block, true, `${tool} ${JSON.stringify(input)} must be refused`);
+    assertDecideReason(result.reason);
+  }
+  arm({ terminal: "terminal-3" });
+  assert.equal(await makeHook().call("ask", { html: "<form><p>A or B?</p></form>" }), undefined, "not a Leader: ask is not guarded");
+});
+
+test("a Leader's ask that declares one of the five stop conditions on its own line goes through and spends nothing", async () => {
+  const hook = makeHook();
+  for (const [tool, input] of [
+    ["ask", { html: "<form><p>stop: money</p><p>Buy the domain for 12 USD?</p></form>" }],
+    ["ask", { html: "<form>\n  <p>The LOGIN block failed twice.</p>\n  <p>Stop: prereq - wrong password on the card</p>\n</form>" }],
+    ["ask_user_question", { questions: [{ question: "Delete the old theme copy?\nstop: destructive", options: [{ label: "Yes" }] }] }],
+    ["ask", { question: "- stop: scope\nAlso redesign the header?" }],
+    ["ask", { html: "<p>`stop:unexplained`</p>" }],
+  ]) {
+    assert.equal(await hook.call(tool, input), undefined, `${tool} ${JSON.stringify(input)} must pass`);
+  }
+  await spendBudget(hook);
+  assertInvestigateRefused(await hook.call(...investigations()[4]));
+});
+
+test("a Leader turn that ends with a question to the owner is blocked with REFUSED_LEADER_ASK_REVERSIBLE", async () => {
+  const hook = makeHook();
+  for (const event of [
+    stopAfter("Worker terminal-12 đã xong.\n\nBạn muốn tôi đóng worker đó luôn không?"),
+    stopAfter("| key | STATUS |\n|---|---|\n| a | DONE |\n\n**Chạy lại suite hay dừng ở đây?**  "),
+    stopAfter("Restart the dev server the worker started (port 9292)？"),
+    { type: "session_stop", messages: [{ role: "user", content: "go" }, assistantSaid("Rerun the suite?"), { role: "toolResult", content: [] }], stop_hook_active: false },
+  ]) {
+    const result = await hook.emit("session_stop", event);
+    assert.equal(result?.decision, "block", JSON.stringify(event));
+    assertDecideReason(result.reason);
+  }
+  const dir = writeJob("261129-1700-open", { state: "dispatched" });
+  const both = await hook.emit("session_stop", stopAfter("A hay B?"));
+  assert.ok(both.reason.startsWith(`${ASK}:`), both.reason);
+  assert.ok(both.reason.includes(dir), "the open job keeps its own next step");
+});
+
+test("a Leader turn that names a stop condition, asks nothing, or was already continued by a stop hook may end", async () => {
+  const hook = makeHook();
+  for (const event of [
+    stopAfter("stop: money\nMua domain 12 USD được không?"),
+    stopAfter("Đã đóng worker terminal-12. Xong."),
+    stopAfter("Vì sao lỗi? Do cache CDN.\n\nĐã đo lại: hết lỗi."),
+    stopAfter("```js\nconst a = b ? c : d;\n```"),
+    stopAfter("Bạn muốn tôi đóng worker đó luôn không?", { stop_hook_active: true }),
+    { type: "session_stop", messages: [], stop_hook_active: false },
+  ]) {
+    assert.equal(await hook.emit("session_stop", event), undefined, JSON.stringify(event));
+  }
+  arm({ terminal: "terminal-3" });
+  assert.equal(await makeHook().emit("session_stop", stopAfter("A hay B?")), undefined, "not a Leader: the question is not guarded");
 });

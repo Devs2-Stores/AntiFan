@@ -18,7 +18,7 @@ const SRC = path.join(REPO, "src", "omp-hooks");
 const CORPUS = JSON.parse(fs.readFileSync(path.join(REPO, "test", "fixtures", "theme-policy", "audit-261117-corpus.json"), "utf8"));
 
 // The hooks import their siblings by extensionless specifier: run them from a temp copy as .mts.
-const UNIT = ["edit-mode", "theme-paths", "edit-guard-policy", "theme-push-policy", "leader-guard"];
+const UNIT = ["edit-mode", "theme-paths", "edit-guard-policy", "theme-push-policy", "run-state", "leader-guard"];
 const TEMP = fs.mkdtempSync(path.join(os.tmpdir(), "hook-corpus-"));
 const SPECIFIER_RE = new RegExp(`from "\\./(${UNIT.join("|")})"`, "g");
 for (const name of UNIT) {
