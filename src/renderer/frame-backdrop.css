@@ -1,4 +1,13 @@
 /* AntiFan Browser Desktop — Device Mockup Frame Backdrop Styles */
+/* Unfocused-window quiet mode: main toggles `af-quiet` on <body> when this window
+   loses focus. The studio glow behind a device mockup pulses continuously and costs
+   a full-window repaint each frame of a covered window. */
+body.af-quiet *,
+body.af-quiet *::before,
+body.af-quiet *::after {
+  animation-play-state: paused !important;
+}
+
 
 * {
   margin: 0;

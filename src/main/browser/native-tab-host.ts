@@ -6427,15 +6427,33 @@ export class NativeTabHost extends EventEmitter {
 
   public noteWindowBlurred(): void {
     this.windowBlurredAtMs = Date.now();
+    // Quiet mode: this window's chrome surfaces pause every perpetual animation
+    // (see `af-quiet` in toolbar.css / standalone.css). A window nobody is watching
+    // should cost zero repaint frames — under a saturated GPU process those pulses
+    // are measurable input-latency noise.
+    this.setChromeQuietMode(true);
   }
 
   /** Regaining focus after a long absence re-presents the tab; a quick Alt+Tab does not. */
   public noteWindowFocused(): void {
     const blurredAt = this.windowBlurredAtMs;
     this.windowBlurredAtMs = null;
+    this.setChromeQuietMode(false);
     if (typeof blurredAt !== 'number') return;
     const blurredMs = Date.now() - blurredAt;
     if (blurredMs >= PRESENTED_VIEW_RESURFACE_AFTER_BLUR_MS) this.resurfacePresentedView('focus', blurredMs);
+  }
+
+  /** Pause/resume perpetual CSS animations on the chrome renderers of THIS window only. */
+  private setChromeQuietMode(quiet: boolean): void {
+    const flag = quiet ? 'true' : 'false';
+    for (const view of [this.shell.toolbarView, this.shell.sidebarView, this.shell.frameBackdropView]) {
+      const wc = view?.webContents;
+      if (!wc || wc.isDestroyed()) continue;
+      try {
+        wc.executeJavaScript(`document.body && document.body.classList.toggle('af-quiet', ${flag}); void 0`, true).catch(() => {});
+      } catch {}
+    }
   }
 
   /**

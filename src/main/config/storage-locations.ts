@@ -17,6 +17,20 @@ import { enforceProtectedDirectoryDacl, resolveCurrentUserSid } from '../securit
  */
 export const DISK_CACHE_BYTES = 134_217_728; // 128 MB
 export const MEDIA_CACHE_BYTES = 67_108_864; // 64 MB
+
+/**
+ * Maximum renderer processes Chromium is allowed to spawn. The 4-cap was written for
+ * low-spec hardware in Aug 2026, but on the real dev fleet (8+ cores, 16 GB) it collapsed
+ * every same-site tab (Facebook groups, Haravan storefronts) into one of four renderers:
+ * one hot page monopolized a core, starved its siblings, and backed up the shared GPU
+ * process — visible as whole-app input lag under load. The cap now scales with the host:
+ * low-spec boxes keep the memory-protective 4, wider machines let sites spread out.
+ */
+export function rendererProcessLimit(): number {
+  const cores = Math.max(1, os.cpus().length);
+  if (cores >= 8) return Math.min(cores, 16);
+  return 4;
+}
 export function validateDataRootPath(inputPath: string): string {
   const trimmed = (inputPath || '').trim();
   if (!trimmed) {

@@ -23,7 +23,7 @@ protocol.registerSchemesAsPrivileged([
   },
 ]);
 import { registerPreviewProtocolHandler } from './server/preview-protocol-handler';
-import { StorageLocations, DISK_CACHE_BYTES, MEDIA_CACHE_BYTES } from './config/storage-locations';
+import { StorageLocations, DISK_CACHE_BYTES, MEDIA_CACHE_BYTES, rendererProcessLimit } from './config/storage-locations';
 import { appendBootIdentity, BOOT_IDENTITY_JOURNAL_FILE } from './config/boot-identity-journal';
 import { WorkspaceCapsuleManager, findReusableCapsule, type WorkspaceCapsule } from './project/workspace-capsule';
 import { ProjectRegistry } from './project/project-registry';
@@ -334,7 +334,10 @@ app.commandLine.appendSwitch('enable-accelerated-video-decode');
 app.commandLine.appendSwitch('enable-quic');
 app.commandLine.appendSwitch('enable-fast-unload');
 app.commandLine.appendSwitch('enable-tcp-fast-open');
-app.commandLine.appendSwitch('renderer-process-limit', '4');
+// Host-scaled cap (storage-locations.rendererProcessLimit): low-spec boxes keep the
+// memory-protective 4, wide machines let same-site tabs spread instead of collapsing
+// into one renderer whose hot page starves the rest of the app.
+app.commandLine.appendSwitch('renderer-process-limit', String(rendererProcessLimit()));
 app.commandLine.appendSwitch('process-per-site');
 app.commandLine.appendSwitch('disk-cache-size', String(DISK_CACHE_BYTES)); // 128 MB
 app.commandLine.appendSwitch('media-cache-size', String(MEDIA_CACHE_BYTES));  // 64 MB

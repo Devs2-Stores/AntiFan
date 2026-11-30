@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import * as assert from 'node:assert';
-import { StorageLocations, DISK_CACHE_BYTES, MEDIA_CACHE_BYTES } from '../../src/main/config/storage-locations';
+import { StorageLocations, DISK_CACHE_BYTES, MEDIA_CACHE_BYTES, rendererProcessLimit } from '../../src/main/config/storage-locations';
 import { AsyncThemeQaQueue } from '../../src/main/qa/async-qa-job-queue';
 
 /** Mirrors the stale-work error the QA queue recognises by code. */
@@ -36,6 +36,13 @@ describe('Low-Spec Hardware Optimization', () => {
     assert.strictEqual(DISK_CACHE_BYTES, 134_217_728, 'disk cache must be capped at 128 MB');
     assert.strictEqual(MEDIA_CACHE_BYTES, 67_108_864, 'media cache must be capped at 64 MB');
   });
+  it('scales the renderer process cap with host cores, floor 4', () => {
+    const cores = Math.max(1, require('node:os').cpus().length);
+    const expected = cores >= 8 ? Math.min(cores, 16) : 4;
+    assert.strictEqual(rendererProcessLimit(), expected);
+    assert.ok(rendererProcessLimit() >= 4, 'low-spec floor must never drop below 4');
+  });
+
 
   it('supersedes an in-flight job synchronously and keeps the newer generation active', { timeout: 5000 }, async () => {
     const queue = new AsyncThemeQaQueue();

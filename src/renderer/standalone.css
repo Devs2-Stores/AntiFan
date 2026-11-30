@@ -10,6 +10,16 @@
   outline-offset: 1px !important;
 }
 
+/* Unfocused-window quiet mode: main toggles `af-quiet` on <body> from the shell's
+   focus/blur listener. Perpetual xterm/terminal badges (term-pulse, term-spin,
+   term-ai-bar) repaint at 60 fps per visible element; paused in place they cost
+   nothing, and they resume exactly where they froze once the window regains focus. */
+body.af-quiet *,
+body.af-quiet *::before,
+body.af-quiet *::after {
+  animation-play-state: paused !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, ::before, ::after {
     animation-duration: 0.01ms !important;

@@ -457,6 +457,16 @@ body, html {
   0% { background-position: 0% 50%; }
   100% { background-position: 200% 50%; }
 }
+
+/* Unfocused-window quiet mode: a window the user is not looking at has no reason to
+   repaint perpetual glow/pulse animations. Main toggles `af-quiet` on <body> from the
+   shell's focus/blur listener; every looping animation freezes in place (it resumes
+   exactly where it paused when the window regains focus). */
+body.af-quiet *,
+body.af-quiet *::before,
+body.af-quiet *::after {
+  animation-play-state: paused !important;
+}
 .tab-title {
   flex: 1;
   min-width: 0;
