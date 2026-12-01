@@ -31,6 +31,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { appendEvents, defaultDirs, incarnationOf, ledgerFileOf, readRegistry } from "./fleet-watch.mjs";
+import { isHeadlessRound, stopHeadlessWorker } from "./headless-dispatch.mjs";
 
 const TERMINAL_ID = /^[A-Za-z0-9_-]+$/;
 const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -224,7 +225,7 @@ export class McpStdio {
 
 export function parseArgs(argv, env = process.env) {
   const dirs = defaultDirs(env);
-  const opts = { ids: [], leader: env.ANTIFAN_TERMINAL_SESSION_ID || null, removeMintedProject: true, retries: 3, settleMs: 15_000, configDir: dirs.configDir, runsDir: dirs.runsDir, eventsFile: null };
+  const opts = { ids: [], headless: [], job: null, round: null, leader: env.ANTIFAN_TERMINAL_SESSION_ID || null, removeMintedProject: true, retries: 3, settleMs: 15_000, configDir: dirs.configDir, runsDir: dirs.runsDir, eventsFile: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const value = () => {
@@ -232,6 +233,9 @@ export function parseArgs(argv, env = process.env) {
       return argv[++i];
     };
     if (a === "--leader") opts.leader = value();
+    else if (a === "--headless") opts.headless.push({ runDir: value(), pid: null, terminal: null });
+    else if (a === "--job") opts.job = value();
+    else if (a === "--round") opts.round = Number(value());
     else if (a === "--keep-project") opts.removeMintedProject = false;
     else if (a === "--retries") opts.retries = Number(value());
     else if (a === "--settle-sec") opts.settleMs = Number(value()) * 1000;
@@ -242,11 +246,25 @@ export function parseArgs(argv, env = process.env) {
     else if (TERMINAL_ID.test(a)) opts.ids.push(a);
     else throw new Error(`bad terminal id: ${a}`);
   }
-  if (!opts.ids.length) throw new Error("pass at least one terminal id");
-  if (!opts.leader || !TERMINAL_ID.test(opts.leader)) throw new Error("--leader <terminalId> is required (env ANTIFAN_TERMINAL_SESSION_ID is not set)");
+  if (opts.round !== null && (!Number.isInteger(opts.round) || opts.round < 1)) throw new Error("--round must be an integer >= 1");
+  if (opts.job) {
+    const jobsRoot = env.LEADER_JOBS_ROOT || "E:/Work/scratch/leader";
+    const jobDir = path.isAbsolute(opts.job) ? opts.job : path.join(jobsRoot, opts.job);
+    const job = JSON.parse(fs.readFileSync(path.join(jobDir, "job.json"), "utf8"));
+    const rounds = Array.isArray(job?.rounds) ? job.rounds : [];
+    const targets = opts.round !== null ? rounds.filter((r) => r.n === opts.round) : rounds.filter(isHeadlessRound);
+    if (opts.round !== null && (!targets.length || !isHeadlessRound(targets[0]))) {
+      throw new Error(`round ${opts.round} in ${jobDir} is missing or not a headless round`);
+    }
+    for (const r of targets) {
+      opts.headless.push({ runDir: r.headless.runDir, pid: r.headless.pid ?? null, terminal: r.worker?.terminal ?? `headless-r${r.n}` });
+    }
+  }
+  if (!opts.ids.length && !opts.headless.length && !opts.job) throw new Error("pass at least one terminal id, --headless <runDir>, or --job <dir>");
+  if (opts.ids.length && (!opts.leader || !TERMINAL_ID.test(opts.leader))) throw new Error("--leader <terminalId> is required (env ANTIFAN_TERMINAL_SESSION_ID is not set)");
   if (!Number.isInteger(opts.retries) || opts.retries < 1) throw new Error("--retries must be an integer >= 1");
   if (!(opts.settleMs > 0)) throw new Error("--settle-sec must be > 0");
-  if (!opts.eventsFile) opts.eventsFile = ledgerFileOf(dirs, opts.leader);
+  if (!opts.eventsFile && opts.leader) opts.eventsFile = ledgerFileOf(dirs, opts.leader);
   return opts;
 }
 
@@ -275,65 +293,88 @@ export async function main(argv, env = process.env) {
     process.stderr.write(`${e.message}\n`);
     return 2;
   }
-  const problem = scopeProblem(opts, env, readRegistry(opts.configDir));
-  if (problem) {
-    process.stderr.write(`${problem}\n`);
-    return 2;
+  const headlessResults = [];
+  for (const target of opts.headless) {
+    const res = await stopHeadlessWorker(target.runDir, { pid: target.pid ?? null, settleMs: opts.settleMs, requestedBy: "close-worker" });
+    headlessResults.push({
+      type: "close",
+      headless: true,
+      terminal: target.terminal ?? path.basename(path.resolve(target.runDir)),
+      runDir: res.runDir,
+      pid: res.pid ?? null,
+      state: res.state ?? null,
+      result: res.ok ? res.result : "still-open",
+      attempts: 1,
+      ...(res.note ? { note: res.note } : {}),
+    });
   }
-  const mcp = new McpStdio();
-  try {
-    await mcp.start();
-  } catch (e) {
-    mcp.stop();
-    process.stderr.write(`cannot start the AntiFan MCP proxy: ${e.message}\n`);
-    return 2;
+  let terminalOutcome = { results: [], code: 0 };
+  if (opts.ids.length) {
+    const problem = scopeProblem(opts, env, readRegistry(opts.configDir));
+    if (problem) {
+      process.stderr.write(`${problem}\n`);
+      return 2;
+    }
+    const mcp = new McpStdio();
+    try {
+      await mcp.start();
+    } catch (e) {
+      mcp.stop();
+      process.stderr.write(`cannot start the AntiFan MCP proxy: ${e.message}\n`);
+      return 2;
+    }
+    const registry = () => readRegistry(opts.configDir);
+    const deps = {
+      registry,
+      now: Date.now,
+      sleep: sleepMs,
+      closeCall: (id, extra) => mcp.call("terminal.close", { sessionId: id, ...extra }),
+      // Two witnesses, both must say gone: terminal.list (an empty or out-of-scope list proves nothing) and the registry
+      // (the Manager forgets a closed terminal's worker record as soon as it is closed).
+      isOpen: async (id) => {
+        let listed = false;
+        try {
+          const answer = await mcp.call("terminal.list", { includeBuffer: false });
+          listed = Array.isArray(answer?.sessions) && answer.sessions.some((r) => r && r.id === id);
+        } catch {
+          // the registry alone decides
+        }
+        return listed || Boolean(registry()?.workers?.[id]);
+      },
+      runFileExists: (id) => fs.existsSync(path.join(opts.runsDir, `${id}.json`)),
+      recordGone: (id, incarnation) => {
+        try {
+          appendEvents(opts.eventsFile, [{ key: `gone:${incarnation}`, kind: "worker-gone", terminal: id, incarnation, by: "close-worker" }], Date.now());
+        } catch {
+          // the ledger is a convenience; the close already happened
+        }
+      },
+    };
+    try {
+      terminalOutcome = await closeWorkers(opts.ids, deps, opts);
+    } finally {
+      mcp.stop();
+    }
   }
-  const registry = () => readRegistry(opts.configDir);
-  const deps = {
-    registry,
-    now: Date.now,
-    sleep: sleepMs,
-    closeCall: (id, extra) => mcp.call("terminal.close", { sessionId: id, ...extra }),
-    // Two witnesses, both must say gone: terminal.list (an empty or out-of-scope list proves nothing) and the registry
-    // (the Manager forgets a closed terminal's worker record as soon as it is closed).
-    isOpen: async (id) => {
-      let listed = false;
-      try {
-        const answer = await mcp.call("terminal.list", { includeBuffer: false });
-        listed = Array.isArray(answer?.sessions) && answer.sessions.some((r) => r && r.id === id);
-      } catch {
-        // the registry alone decides
-      }
-      return listed || Boolean(registry()?.workers?.[id]);
-    },
-    runFileExists: (id) => fs.existsSync(path.join(opts.runsDir, `${id}.json`)),
-    recordGone: (id, incarnation) => {
-      try {
-        appendEvents(opts.eventsFile, [{ key: `gone:${incarnation}`, kind: "worker-gone", terminal: id, incarnation, by: "close-worker" }], Date.now());
-      } catch {
-        // the ledger is a convenience; the close already happened
-      }
-    },
-  };
-  let outcome;
-  try {
-    outcome = await closeWorkers(opts.ids, deps, opts);
-  } finally {
-    mcp.stop();
-  }
-  const lines = outcome.results.map((r) => JSON.stringify(r));
+  const allResults = [...headlessResults, ...terminalOutcome.results];
+  const closedResults = new Set(["closed", "already-gone", "stopped", "already-stopped", "process-exited"]);
+  const lingering = allResults.filter((r) => r.result === "run-file-lingering").map((r) => r.terminal);
+  const stillOpen = allResults.filter((r) => r.result === "still-open").map((r) => r.terminal);
+  const refused = allResults.filter((r) => r.result === "refused").map((r) => r.terminal);
+  const code = refused.length ? 4 : stillOpen.length || lingering.length ? 1 : 0;
+  const lines = allResults.map((r) => JSON.stringify(r));
   lines.push(
     JSON.stringify({
       type: "summary",
-      exit: outcome.code,
-      closed: outcome.results.filter((r) => r.result === "closed" || r.result === "already-gone").length,
-      lingering: outcome.results.filter((r) => r.result === "run-file-lingering").map((r) => r.terminal),
-      stillOpen: outcome.results.filter((r) => r.result === "still-open").map((r) => r.terminal),
-      refused: outcome.results.filter((r) => r.result === "refused").map((r) => r.terminal),
+      exit: code,
+      closed: allResults.filter((r) => closedResults.has(r.result)).length,
+      lingering,
+      stillOpen,
+      refused,
     }),
   );
   process.stdout.write(`${lines.join("\n")}\n`);
-  return outcome.code;
+  return code;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

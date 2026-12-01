@@ -5,6 +5,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { pendingAskOf } from "./ask-dialog.mjs";
+import { headlessWorkerStatus, isHeadlessRound } from "./headless-dispatch.mjs";
 import { defaultSessionsDir, effectiveRunState, findSessionFile, judgeLiveness, pidAlive, sessionActivityAt, START_GRACE_MS, UNDELIVERED_AFTER_MS, undeliveredWhy } from "./worker-liveness.mjs";
 import { modelWarnings, resolveWorkerModel } from "./worker-model.mjs";
 
@@ -135,6 +136,13 @@ function readTail(file, bytes) {
 export function parseArgs(argv) {
   const out = {
     terminal: null,
+    runDir: null,
+    report: null,
+    job: null,
+    round: null,
+    pid: null,
+    dispatchedAt: 0,
+    cli: null,
     tools: 5,
     runsDir: process.env.LEADER_RUNS_DIR || DEFAULT_RUNS_DIR,
     sessionsDir: defaultSessionsDir(),
@@ -145,19 +153,50 @@ export function parseArgs(argv) {
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--terminal") out.terminal = argv[++i];
-    else if (a === "--tools") out.tools = Number(argv[++i]);
-    else if (a === "--runs-dir") out.runsDir = argv[++i];
-    else if (a === "--sessions-dir") out.sessionsDir = argv[++i];
-    else if (a === "--config-dir") out.configDir = argv[++i];
-    else if (a === "--since") out.since = Number(argv[++i]);
-    else if (a === "--min-run-seq") out.minRunSeq = Number(argv[++i]);
-    else if (a === "--undelivered-sec") out.undeliveredMs = Number(argv[++i]) * 1000;
+    const nextVal = () => {
+      if (i + 1 >= argv.length) throw new Error(`${a} needs a value`);
+      return argv[++i];
+    };
+    if (a === "--terminal") out.terminal = nextVal();
+    else if (a === "--run-dir") out.runDir = nextVal();
+    else if (a === "--report") out.report = nextVal();
+    else if (a === "--job") out.job = nextVal();
+    else if (a === "--round") out.round = Number(nextVal());
+    else if (a === "--tools") out.tools = Number(nextVal());
+    else if (a === "--runs-dir") out.runsDir = nextVal();
+    else if (a === "--sessions-dir") out.sessionsDir = nextVal();
+    else if (a === "--config-dir") out.configDir = nextVal();
+    else if (a === "--since") out.since = Number(nextVal());
+    else if (a === "--min-run-seq") out.minRunSeq = Number(nextVal());
+    else if (a === "--undelivered-sec") out.undeliveredMs = Number(nextVal()) * 1000;
     else throw new Error(`unknown argument: ${a}`);
+  }
+  if (out.round !== null && (!Number.isInteger(out.round) || out.round < 1)) throw new Error("--round must be an integer >= 1");
+  if (out.job) {
+    const jobsRoot = process.env.LEADER_JOBS_ROOT || "E:/Work/scratch/leader";
+    const jobDir = path.isAbsolute(out.job) ? out.job : path.join(jobsRoot, out.job);
+    const job = JSON.parse(fs.readFileSync(path.join(jobDir, "job.json"), "utf8"));
+    const rounds = Array.isArray(job?.rounds) ? job.rounds : [];
+    const round = out.round !== null ? rounds.find((r) => r.n === out.round) : rounds.at(-1);
+    if (!round) throw new Error(`round ${out.round ?? "latest"} not found in ${jobDir}`);
+    if (isHeadlessRound(round)) {
+      if (!out.runDir) out.runDir = round.headless.runDir;
+      out.pid = round.headless.pid ?? null;
+      if (!out.report) out.report = round.reportPath ?? null;
+      out.dispatchedAt = typeof round.dispatchedAt === "number" ? round.dispatchedAt : 0;
+      out.cli = round.worker?.cli ?? "omp";
+      if (!out.terminal) out.terminal = round.worker?.terminal || path.basename(round.headless.runDir);
+    } else if (!out.terminal) {
+      out.terminal = round.worker?.terminal ?? null;
+    }
   }
   // The run directory sits at <dataRoot>/runtime/runs and the Leader registry at <dataRoot>/config.
   if (!out.configDir) out.configDir = process.env.ANTIFAN_CONFIG_DIR || path.join(path.dirname(path.dirname(path.resolve(out.runsDir))), "config");
-  if (!out.terminal || !/^[A-Za-z0-9_-]+$/.test(out.terminal)) throw new Error("--terminal <id> is required");
+  if (out.runDir) {
+    if (!out.terminal) out.terminal = path.basename(path.resolve(out.runDir));
+  } else if (!out.terminal || !/^[A-Za-z0-9_-]+$/.test(out.terminal)) {
+    throw new Error("--terminal <id> or --run-dir <dir> is required");
+  }
   if (!Number.isInteger(out.tools) || out.tools < 1) throw new Error("--tools must be an integer >= 1");
   if ((out.since === null) !== (out.minRunSeq === null)) throw new Error("--since <writtenAtMs> and --min-run-seq <N> go together");
   if (out.since !== null && !(Number.isFinite(out.since) && out.since > 0)) throw new Error("--since must be the writtenAt epoch ms of the terminal.write");
@@ -244,6 +283,7 @@ export function startingOf(opts, now = Date.now()) {
 }
 
 export function status(opts, now = Date.now()) {
+  if (opts.runDir) return headlessWorkerStatus(opts, now);
   let run;
   try {
     run = JSON.parse(fs.readFileSync(path.join(opts.runsDir, `${opts.terminal}.json`), "utf8"));

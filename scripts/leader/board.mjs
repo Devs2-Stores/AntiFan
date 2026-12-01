@@ -5,6 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { headlessJobProgress, isHeadlessRound, judgeHeadlessRound } from "./headless-dispatch.mjs";
 import { reportHeadOf } from "./report-head.mjs";
 import { formatGateSummary, pendingGatesOf } from "./job-gates.mjs";
 
@@ -52,6 +53,7 @@ export const overrideSuffix = (job) => {
 export function jobProgress(job, runsDir, now = Date.now()) {
   const rounds = Array.isArray(job?.rounds) ? job.rounds : [];
   const last = rounds.at(-1) ?? null;
+  if (isHeadlessRound(last)) return headlessJobProgress(job, last, now);
   const terminal = typeof last?.worker?.terminal === "string" ? last.worker.terminal : null;
   const run = last ? readRun(runsDir, terminal) : null;
   const usable = run !== null && typeof run === "object" && !run.unreadable;
@@ -73,6 +75,7 @@ function blockingText(job, last) {
     case "open":
       return "no round dispatched yet";
     case "dispatched":
+      if (isHeadlessRound(last)) return `worker ${last?.worker?.terminal ?? "?"} (headless ${last?.worker?.cli ?? "omp"}) running round ${last?.n ?? "?"}`;
       return `worker ${last?.worker?.terminal ?? "?"}${last?.worker?.cli === "agy" ? " (agy)" : ""} running round ${last?.n ?? "?"}`;
     case "settled":
       return "worker idle: validate-report";
@@ -100,7 +103,7 @@ function rankOf(row) {
   if (row.state === "needs_input") return 0;
   if (row.pendingGates?.length) return 0;
   if (row.reportStatus === "NEEDS_INPUT") return 1;
-  if (row.state === "worker_dead" || row.finishedUnseen) return 1;
+  if (row.state === "worker_dead" || row.finishedUnseen || row.headlessDead) return 1;
   if (row.state === "verified" || row.state === "user-approved") return 2;
   if (row.stale) return 3;
   return 4;
@@ -133,8 +136,14 @@ export function buildBoard({ jobsRoot, runsDir, leader, now = Date.now(), staleH
     const isAgy = last?.worker?.cli === "agy";
     let finishedUnseen = false;
     let agyDoneStatus = null;
+    let headlessDeadWhy = null;
+    const lastHeadless = isHeadlessRound(last);
     if (state === "dispatched" && last && !last.settledAt && !last.deadAt) {
-      if (isAgy) {
+      if (lastHeadless) {
+        const v = judgeHeadlessRound(last, { now });
+        if (v.kind === "settled") finishedUnseen = true;
+        else if (v.kind === "dead") headlessDeadWhy = v.why;
+      } else if (isAgy) {
         const head = reportHeadOf(last);
         if (head && head.status.toUpperCase() !== "NEEDS_INPUT") agyDoneStatus = head.status;
         finishedUnseen = agyDoneStatus !== null;
@@ -144,17 +153,21 @@ export function buildBoard({ jobsRoot, runsDir, leader, now = Date.now(), staleH
       }
     }
     const deadRound = [...job.rounds].reverse().find((r) => r.deadAt || r.deadWhy);
-    const deadWhy = deadRound?.deadWhy ?? null;
+    const deadWhy = headlessDeadWhy ?? deadRound?.deadWhy ?? null;
     const progress = jobProgress(job, runsDir, now);
     const pendingGates = state === "closed" ? [] : pendingGatesOf(job);
     const baseBlocking =
-      (agyDoneStatus !== null
-        ? `worker ${last.worker?.terminal} (agy) FINISHED round ${last.n} (report STATUS: ${agyDoneStatus}): run validate-report`
-        : finishedUnseen
-          ? `worker ${last.worker?.terminal} FINISHED round ${last.n} (idle): run wait-any`
-          : blockingText(job, last)) + overrideSuffix(job);
+      (finishedUnseen && lastHeadless
+        ? `worker ${last.worker?.terminal} (headless ${progress.cli ?? "omp"}) FINISHED round ${last.n}: run wait or validate-report`
+        : agyDoneStatus !== null
+          ? `worker ${last.worker?.terminal} (agy) FINISHED round ${last.n} (report STATUS: ${agyDoneStatus}): run validate-report`
+          : finishedUnseen
+            ? `worker ${last.worker?.terminal} FINISHED round ${last.n} (idle): run wait-any`
+            : headlessDeadWhy
+              ? `worker ${last.worker?.terminal} (headless ${progress.cli ?? "omp"}) FAILED/DIED in round ${last.n} (${headlessDeadWhy}): inspect and dispatch a new round`
+              : blockingText(job, last)) + overrideSuffix(job);
     const blocking = pendingGates.length ? `${formatGateSummary(pendingGates)} | ${baseBlocking}` : baseBlocking;
-    const needsMe = ["needs_input", "worker_dead", "verified", "user-approved"].includes(state) || finishedUnseen || stale || (state !== "closed" && progress.reportStatus === "NEEDS_INPUT") || pendingGates.length > 0;
+    const needsMe = ["needs_input", "worker_dead", "verified", "user-approved"].includes(state) || finishedUnseen || Boolean(headlessDeadWhy) || stale || (state !== "closed" && progress.reportStatus === "NEEDS_INPUT") || pendingGates.length > 0;
     rows.push({
       job: job.job ?? name,
       ...(leader ? {} : { leader: typeof job.leader?.terminal === "string" ? job.leader.terminal : null }),
@@ -169,11 +182,12 @@ export function buildBoard({ jobsRoot, runsDir, leader, now = Date.now(), staleH
       deadWhy,
       finishedUnseen,
       ...(pendingGates.length ? { pendingGates } : {}),
+      headlessDead: Boolean(headlessDeadWhy),
     });
   }
   rows.sort((a, b) => rankOf(a) - rankOf(b) || b.ageHours - a.ageHours || (a.job < b.job ? -1 : 1));
   const needsMe = rows.filter((r) => r.needsMe).map((r) => r.job);
-  const outRows = rows.map(({ finishedUnseen, ...r }) => r);
+  const outRows = rows.map(({ finishedUnseen, headlessDead, ...r }) => r);
   const pendingGates = outRows.flatMap((r) => (r.pendingGates ?? []).map((g) => ({ job: r.job, id: g.id, title: g.title, blocks: g.blocks, createdAt: g.createdAt })));
 
   const lines = [`Leader board (${rows.length} job${rows.length === 1 ? "" : "s"}, ${needsMe.length} need you)`];

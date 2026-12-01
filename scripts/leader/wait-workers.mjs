@@ -35,6 +35,9 @@ import { pathToFileURL } from "node:url";
 import { defaultSessionsDir, effectiveRunState, judgeLiveness, pidAlive, sessionActivityAt, START_GRACE_MS, UNDELIVERED_AFTER_MS, undeliveredWhy } from "./worker-liveness.mjs";
 import { FALLBACK_TICK_MS, nextRunChange } from "./event-wait.mjs";
 import { pendingAskOf } from "./ask-dialog.mjs";
+import { judgeHeadlessWorker, parseHeadlessSpec, readAcpState, waitPathsChange } from "./headless-dispatch.mjs";
+
+export { judgeHeadlessWorker, parseHeadlessSpec };
 
 const SETTLED_STATES = new Set(["idle", "waiting_user", "ended"]);
 
@@ -112,10 +115,45 @@ function readRow(runsDir, sessionsDir, spec, staleMs, undeliveredMs) {
   return run?.state === "waiting_user" ? { ...row, ask: pendingAskOf(sessionsDir, run) } : row;
 }
 
+function readHeadlessRow(spec, staleMs) {
+  const state = readAcpState(spec.runDir);
+  let first = null;
+  if (spec.report && fs.existsSync(spec.report)) {
+    try {
+      first = fs.readFileSync(spec.report, "utf8").split(/\r?\n/, 1)[0];
+    } catch {
+      // ignore report read errors while worker writes
+    }
+  }
+  const v = judgeHeadlessWorker(state, {
+    runDir: spec.runDir,
+    reportPath: spec.report,
+    dispatchedAt: spec.writtenAt,
+    now: Date.now(),
+    staleMs,
+  });
+  return {
+    headless: true,
+    runDir: spec.runDir,
+    cli: v.cli,
+    state: v.state,
+    rawState: v.rawState,
+    alive: v.alive,
+    ompAlive: v.alive,
+    settled: v.kind === "settled",
+    dead: v.dead,
+    undelivered: false,
+    ...(v.dead ? { why: v.why } : {}),
+    reportFresh: v.reportFresh,
+    status: v.reportFresh ? first : null,
+  };
+}
+
 async function main(argv) {
   // --mine: no fixed list; every worker the Leader registry names, new ones included (fleet-watch.mjs).
   if (argv.includes("--mine")) return (await import("./fleet-watch.mjs")).main(argv);
   const specs = [];
+  const headlessSpecs = [];
   let all = false;
   let timeoutMin = null;
   let staleMin = 90;
@@ -126,6 +164,7 @@ async function main(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--w") specs.push(parseSpec(argv[++i]));
+    else if (a === "--headless") headlessSpecs.push(parseHeadlessSpec(argv[++i]));
     else if (a === "--all") all = true;
     else if (a === "--timeout-min") timeoutMin = Number(argv[++i]);
     else if (a === "--stale-min") staleMin = Number(argv[++i]);
@@ -135,14 +174,17 @@ async function main(argv) {
     else if (a === "--sessions-dir") sessionsDir = argv[++i];
     else throw new Error(`unknown argument: ${a}`);
   }
-  if (!specs.length) throw new Error("pass at least one --w");
+  if (!specs.length && !headlessSpecs.length) throw new Error("pass at least one --w or --headless");
   if (!(staleMin > 0)) throw new Error(`--stale-min must be > 0: ${staleMin}`);
   if (!(undeliveredSec > 0)) throw new Error(`--undelivered-sec must be > 0: ${undeliveredSec}`);
   if (timeoutMin !== null && !(timeoutMin > 0)) throw new Error(`--timeout-min must be > 0: ${timeoutMin}`);
   const names = new Set(specs.map((s) => `${s.terminal}.json`));
   const deadline = timeoutMin === null ? Infinity : Date.now() + timeoutMin * 60_000;
   for (;;) {
-    const rows = specs.map((s) => readRow(runsDir, sessionsDir, s, staleMin * 60_000, undeliveredSec * 1000));
+    const rows = [
+      ...specs.map((s) => readRow(runsDir, sessionsDir, s, staleMin * 60_000, undeliveredSec * 1000)),
+      ...headlessSpecs.map((s) => readHeadlessRow(s, staleMin * 60_000)),
+    ];
     const ended = (r) => r.settled || r.dead || r.undelivered;
     const done = all ? rows.every(ended) : rows.some(ended);
     if (done || Date.now() > deadline) {
@@ -151,7 +193,16 @@ async function main(argv) {
       if (rows.some((r) => r.dead)) return 4;
       return rows.some((r) => r.undelivered) ? 7 : 0;
     }
-    await nextRunChange(runsDir, { fallbackMs: pollMs, names });
+    if (headlessSpecs.length) {
+      const dirs = [
+        ...(specs.length ? [runsDir] : []),
+        ...headlessSpecs.map((s) => s.runDir),
+        ...headlessSpecs.filter((s) => s.report).map((s) => path.dirname(s.report)),
+      ];
+      await waitPathsChange(dirs, pollMs);
+    } else {
+      await nextRunChange(runsDir, { fallbackMs: pollMs, names });
+    }
   }
 }
 

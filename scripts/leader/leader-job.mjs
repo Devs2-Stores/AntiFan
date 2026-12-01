@@ -25,6 +25,7 @@ import { planReap } from "./reap-workers.mjs";
 import { parseFileList, collectOverlaps, groupOverlaps, gitToplevel, roundBase, normFile, DONE_STATES } from "./file-overlap.mjs";
 import { workerTranscriptText } from "./worker-status.mjs";
 import { nudgeEnter } from "./worker-nudge.mjs";
+import { headlessLiveInfo, isHeadlessRound, judgeHeadlessRound, liveHeadlessRounds, roundRunDir, spawnHeadlessWorker, stopHeadlessWorker, unsettledHeadlessError, waitPathsChange } from "./headless-dispatch.mjs";
 
 let nudgeImpl = (terminal) => nudgeEnter(terminal);
 /** Test seam: replace the function that presses Enter in an unstarted worker pane. */
@@ -52,7 +53,7 @@ const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
 const DEFAULT_DATA_ROOT = "E:/Work/.antifan-data";
 const JOB_SCHEMA = "leader-job/1";
 const HOST = "Taiz";
-const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "dry-run", "ignore-deps", "no-snapshot", "idle", "busy", "send", "approve", "reject", "resume"]);
+const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "dry-run", "ignore-deps", "no-snapshot", "idle", "busy", "send", "approve", "reject", "resume", "headless"]);
 const VERIFY_KINDS = ["sheet", "dashboard", "storefront", "adhoc"];
 const VERIFY_STATUSES = ["PASS", "WARN", "FAIL", "UNREADABLE"];
 const PROBES = { themeId: "themeId.js", overflow: "overflow.js", "element-rect": "element-rect.js", "dashboard-issue": "dashboard-issue.js", "trello-card": "trello-card.js", "telegram-otp": "telegram-otp.js" };
@@ -142,14 +143,18 @@ Commands
        Put the task text into the round-1 prompt skeleton (replaces its {{TASK}} marker; refused once a round exists
        or the marker is gone). --customer-file holds customer-written text (dashboard message, devNote, comments): it
        is fenced by untrusted.mjs and placed before the task text, so the Leader never assembles a prompt by hand.
-  dispatch --job DIR --worker TERMINAL [--prompt FILE] [--kind work|followup|close|review] [--cli omp|agy]
-       [--tier mechanical|standard|deep] [--model ID] [--effort LEVEL] [--reason "<why>"]
+  dispatch --job DIR [--worker TERMINAL] [--prompt FILE] [--kind work|followup|close|review] [--cli omp|agy]
+       [--headless] [--tier mechanical|standard|deep] [--model ID] [--effort LEVEL] [--reason "<why>"]
        [--mode auto|fresh|followup] [--resume] [--cwd DIR] [--skip-token-probe --reason "<why>"] [--owner-quote "<owner's words>"]
        [--allow-busy] [--allow-low-memory] [--allow-low-disk] [--allow-no-owner] [--allow-extra-round --reason "<text>"]
        [--ignore-deps --reason "<why>"] [--allow-ide-suffix-model] [--cap name=NUMBER]... [--forbid "<action>"]...
        [--request-id ID] [--files "p1,p2"] [--snapshot-max-mb N] [--no-snapshot --reason "<why>"]
        A work round is refused (exit 4, next: names blocking deps) while any dep is not verified/user-approved/closed,
        unless --ignore-deps --reason "<why>" is passed (stored on the round).
+       With --headless (work/followup rounds only, --cli omp|agy): instead of typing into a terminal pane, spawns detached
+       node scripts/leader/acp-worker.mjs with --run-dir <jobDir>/r<N> and records round.headless {runDir, pid}. --worker is
+       optional (defaults to headless-r<N>). status/next/wait read <runDir>/acp-worker.json; close writes <runDir>/stop and
+       waits for state stopped.
        Without --prompt a work/followup round uses the round's own prompt file (<slug>.prompt.md that init wrote, later
        <slug>.rN.prompt.md) and is refused when that file does not exist; close and review write their template there.
        --resume (--kind followup only) resumes the previous round's OMP session transcript or Agy conversation on a new
@@ -337,6 +342,7 @@ Commands
        List gates for one job or across a Leader's open jobs (pending first; --all includes closed jobs).
   close --job DIR [--without-done] [--force] [--keep-workers] [--request-id ID]  state=closed (needs approval and a verified close round).
        Refused (exit 4) while any worker terminal of the job is still open: terminal.close each first, then close.
+       Active --headless rounds are stopped automatically by writing <runDir>/stop and waiting for state stopped.
        --keep-workers leaves them open on purpose; job.json then records workersKept, so status and the stop hook stop flagging them.
        A worker whose OMP has ended gets --settle-ms (default 5000) for its run file to go away (close-worker.mjs now waits
        for that file too and says run-file-lingering when it stays). --without-done also closes a verified job whose
@@ -562,14 +568,20 @@ function inUseElsewhere(peers, selfJob) {
  */
 function liveWorkers(job, runsDir, inUse = new Set()) {
   const lastTerminal = currentWorkerOf(job);
+  const lastRoundN = job.rounds.at(-1)?.n ?? null;
   const roundsOf = new Map();
+  const live = [];
   for (const r of job.rounds) {
+    if (isHeadlessRound(r)) {
+      const info = headlessLiveInfo(r, { isCurrent: r.n === lastRoundN });
+      if (info) live.push(info);
+      continue;
+    }
     const terminal = r.worker?.terminal;
     if (typeof terminal === "string" && /^[A-Za-z0-9._-]+$/.test(terminal) && !inUse.has(terminal)) {
       roundsOf.set(terminal, [...(roundsOf.get(terminal) ?? []), r.n]);
     }
   }
-  const live = [];
   for (const [terminal, rounds] of roundsOf) {
     const run = readRun(runsDir, terminal);
     if (run) live.push({ terminal, rounds, runState: run.unreadable ? "unreadable" : (run.state ?? null), current: terminal === lastTerminal });
@@ -1302,12 +1314,16 @@ async function cmdDispatch(flags) {
   const reqCtx = beginRequest("dispatch", job, dir, flags);
   if (reqCtx.replayed) return EXIT.OK;
   if (job.state === "closed") throw new CliError(EXIT.REFUSED, "job is closed");
-  const worker = validTerminalId(req(flags, "worker"), "worker");
   const n = job.rounds.length + 1;
   const kind = one(flags, "kind") || (n === 1 ? "work" : "followup");
   if (!["work", "followup", "close", "review"].includes(kind)) throw new CliError(EXIT.USAGE, "--kind must be work, followup, close or review");
   const gateBlocked = gateBlockCheck(job, "dispatch", dir, `node ${fwd(path.join(HERE, "leader-job.mjs"))}`);
   if (gateBlocked) throw new CliError(EXIT.REFUSED, gateBlocked.error, { pendingGates: gateBlocked.pendingGates, next: gateBlocked.next });
+  const headless = one(flags, "headless") === true;
+  if (headless && kind !== "work" && kind !== "followup") {
+    throw new CliError(EXIT.USAGE, `--headless only supports --kind work or followup (got ${kind})`);
+  }
+  const worker = headless && one(flags, "worker") === undefined ? `headless-r${n}` : validTerminalId(req(flags, "worker"), "worker");
   const cli = String(one(flags, "cli") || "omp").toLowerCase();
   if (!WORKER_CLIS.includes(cli)) throw new CliError(EXIT.USAGE, `--cli must be ${WORKER_CLIS.join(" or ")}`);
   const isAgy = cli === "agy";
@@ -1418,7 +1434,7 @@ async function cmdDispatch(flags) {
   }
 
   const runsDir = runsDirOf(flags);
-  const run = readRun(runsDir, worker);
+  const run = headless ? null : readRun(runsDir, worker);
   if (run?.unreadable) throw new CliError(EXIT.USAGE, `run file of ${worker} exists but is unreadable`);
   if (run && (run.state === "running" || run.state === "waiting_user") && !one(flags, "allow-busy")) {
     throw new CliError(EXIT.REFUSED, `worker ${worker} is ${run.state} (runSeq ${run.runSeq}); wait for idle or pass --allow-busy`, {
@@ -1427,7 +1443,7 @@ async function cmdDispatch(flags) {
       next: `wait for worker ${worker} to go idle (node ${fwd(path.join(HERE, "worker-status.mjs"))} --terminal ${worker}), then dispatch again; --allow-busy only if two turns on one pane are intended`,
     });
   }
-  const ownerCheck = checkWorkerOwner(readLeaderRegistry(), worker, one(flags, "allow-no-owner") === true);
+  const ownerCheck = headless ? "headless" : checkWorkerOwner(readLeaderRegistry(), worker, one(flags, "allow-no-owner") === true);
   // The Leader picks the worker's model and reasoning effort for every round (owner Tài, 30/11/2026: "Tùy leader chọn
   // model sử dụng"); worker-catalog.mjs holds the models, their cost and the tier guidance. A fresh pane starts on the
   // chosen model and effort; a pane that already runs OMP keeps its own (its transcript, else the configured default),
@@ -1438,7 +1454,11 @@ async function cmdDispatch(flags) {
   if (explicitMode !== undefined && !["auto", "fresh", "followup"].includes(explicitMode)) {
     throw new CliError(EXIT.USAGE, "--mode must be auto, fresh or followup");
   }
-  const prevAgyOnWorker = isAgy ? [...job.rounds].reverse().find((r) => r.worker?.terminal === worker && r.worker?.cli === "agy" && !r.deadAt) ?? null : null;
+  if (headless && explicitMode === "followup") {
+    throw new CliError(EXIT.USAGE, "--headless spawns a fresh ACP worker per round and cannot use --mode followup");
+  }
+  if (headless && resume) throw new CliError(EXIT.USAGE, "--headless spawns a fresh ACP worker per round and cannot use --resume");
+  const prevAgyOnWorker = !headless && isAgy ? [...job.rounds].reverse().find((r) => r.worker?.terminal === worker && r.worker?.cli === "agy" && !r.deadAt) ?? null : null;
   let resumeTarget = null;
   if (resume) {
     const res = resolveResumeTarget({
@@ -1458,7 +1478,7 @@ async function cmdDispatch(flags) {
     if (!res.ok) throw new CliError(EXIT[res.code] ?? EXIT.REFUSED, res.message, { ...res.extra, ...(res.next ? { next: res.next } : {}) });
     resumeTarget = res;
   }
-  let mode = resumeTarget ? "fresh" : explicitMode || (isAgy ? (kind === "followup" && prevAgyOnWorker ? "followup" : "fresh") : "auto");
+  let mode = headless || resumeTarget ? "fresh" : explicitMode || (isAgy ? (kind === "followup" && prevAgyOnWorker ? "followup" : "fresh") : "auto");
   if (mode === "auto") mode = isAgy ? (prevAgyOnWorker ? "followup" : "fresh") : run && run.ompSessionId && run.state !== "ended" ? "followup" : "fresh";
   const work = kind === "work" || kind === "followup";
   const configFile = defaultConfigFile();
@@ -1723,10 +1743,32 @@ async function cmdDispatch(flags) {
   if (agyTrust && !agyTrust.ok && !agyTrust.skipped) {
     process.stderr.write(`warning: ${agyTrust.error}\n`);
   }
-  if (isAgy) markAgyWorkerInRegistry(worker);
+  if (isAgy && !headless) markAgyWorkerInRegistry(worker);
+  const dispatchedAt = Date.now();
   let launcherPath = null;
   let input;
-  if (mode === "fresh") {
+  let headlessInfo = null;
+  if (headless) {
+    const effectiveCwd = themeCwd || dir;
+    const runDir = roundRunDir(dir, n);
+    const effortArg = isAgy ? (choice.effortSource === "flag" ? choice.effort : null) : choice.effort;
+    try {
+      const spawned = spawnHeadlessWorker({
+        cli,
+        cwd: effectiveCwd,
+        promptFile: promptPath,
+        runDir,
+        model: choice.model,
+        effort: effortArg,
+        worker,
+        jobName: job.job,
+        roundNum: n,
+      });
+      headlessInfo = { runDir: spawned.runDir, pid: spawned.pid };
+    } catch (e) {
+      throw new CliError(EXIT.USAGE, e?.message ?? String(e));
+    }
+  } else if (mode === "fresh") {
     if (isAgy) {
       const psSingle = (s) => `'${String(s).replace(/'/g, "''")}'`;
       launcherPath = fwd(path.join(dir, `launch-r${n}.ps1`));
@@ -1772,13 +1814,14 @@ async function cmdDispatch(flags) {
     preOmpSessionId: preOmp,
     promptPath,
     reportPath,
-    dispatchedAt: Date.now(),
+    dispatchedAt,
     preRunSeq: typeof run?.runSeq === "number" ? run.runSeq : 0,
     settledAt: null,
     report: null,
     verification: {},
   };
   if (resumeTarget) round.resumedFrom = resumeTarget.resumedFrom;
+  if (headlessInfo) round.headless = headlessInfo;
   if (kind === "review") round.stateBefore = job.state;
   if (extraRoundReason) round.extraRoundReason = extraRoundReason;
   if (ignoreDepsInfo) round.ignoreDeps = ignoreDepsInfo;
@@ -1800,11 +1843,20 @@ async function cmdDispatch(flags) {
   if (login) round.login = login;
   if (skipProbe) round.skipTokenProbe = { reason: skipReason, ...(priorFatal ? { afterFatalProbe: true } : {}) };
   const replaced = liveWorkers(job, runsDir, inUseElsewhere(readLeaderJobs(job.leader?.terminal), job)).filter((w) => w.terminal !== worker);
+  const replacedPanes = replaced.filter((w) => !w.headless);
+  const replacedHeadless = replaced.filter((w) => w.headless);
   const liveThemeWarning = round.liveTheme === true ? `theme ${round.tokenProbe?.themeId ?? job.cwd ?? ""} is LIVE (role main): the worker pushes straight to what customers see now (owner decision 03/11/2026, unchanged), so your QA happens AFTER the push. The report must carry a pre-change backup manifest per pushed file, a smoke after EVERY push and a rollback statement.` : null;
   if (liveThemeWarning) process.stderr.write(`warning: liveTheme: ${liveThemeWarning}\n`);
   job.rounds.push(round);
   if (cliApproval) job.approvals = [...(Array.isArray(job.approvals) ? job.approvals : []), { at: round.dispatchedAt, via: "dispatch", round: n, ...cliApproval }];
   job.state = "dispatched";
+  const dispatchNotes = [
+    headlessInfo ? `headless ACP worker spawned (runDir ${headlessInfo.runDir}, pid ${headlessInfo.pid}); monitor with wait --job ${fwd(dir)}` : null,
+    launcherPath ? `Agy launcher written to ${launcherPath}; send input via terminal.write {input} (single-line PowerShell call, no >> stall)` : null,
+    mode === "followup" ? "this worker already runs the agent CLI: pass message (not input) to terminal.write; input is for a shell pane" : null,
+    replacedPanes.length ? "earlier workers of this job are still open and nobody needs them: terminal.close {sessionId, removeMintedProject:true} each one in closeNow now, a replacedStillRunning one once it settles" : null,
+    replacedHeadless.length ? `earlier headless worker(s) still active: stop with close-worker.mjs ${replacedHeadless.map((w) => `--headless ${w.runDir}`).join(" ")}` : null,
+  ].filter(Boolean);
   const out = recordRequest(job, reqCtx, {
     cmd: "dispatch",
     ok: true,
@@ -1818,7 +1870,7 @@ async function cmdDispatch(flags) {
     model: roundModel ?? "unknown",
     ...(block ? { providerBlock: block } : {}),
     state: job.state,
-    input,
+    ...(headlessInfo ? { headless: headlessInfo, cli } : { input }),
     ...(launcherPath ? { launcherPath } : {}),
     ...(resumeTarget ? { resumedFrom: resumeTarget.resumedFrom, resumeTranscript: resumeTarget.transcriptPath } : {}),
     ...(agyTrust?.added?.length ? { trustedWorkspacesAdded: agyTrust.added } : {}),
@@ -1846,16 +1898,8 @@ async function cmdDispatch(flags) {
     ...(round.skipTokenProbe ? { skipTokenProbe: round.skipTokenProbe } : {}),
     ...(folderWarning ? { shopFolders: folderList, shopFolderWarning: folderWarning } : {}),
     ...(cliApproval ? { ownerApproval: cliApproval } : {}),
-    ...(replaced.length || mode === "followup"
-      ? {
-          ...(replaced.length ? { closeNow: replaced.filter((w) => w.runState !== "running").map((w) => w.terminal), replacedStillRunning: replaced.filter((w) => w.runState === "running").map((w) => w.terminal) } : {}),
-          note: [
-            launcherPath ? `Agy launcher written to ${launcherPath}; send input via terminal.write {input} (single-line PowerShell call, no >> stall)` : null,
-            mode === "followup" ? "this worker already runs the agent CLI: pass message (not input) to terminal.write; input is for a shell pane" : null,
-            replaced.length ? "earlier workers of this job are still open and nobody needs them: terminal.close {sessionId, removeMintedProject:true} each one in closeNow now, a replacedStillRunning one once it settles" : null,
-          ].filter(Boolean).join("; "),
-        }
-      : {}),
+    ...(replaced.length ? { closeNow: replaced.filter((w) => w.runState !== "running").map((w) => w.terminal), replacedStillRunning: replaced.filter((w) => w.runState === "running").map((w) => w.terminal) } : {}),
+    ...(dispatchNotes.length ? { note: dispatchNotes.join("; ") } : {}),
   });
   saveJob(dir, job);
   emit(out);
@@ -2060,6 +2104,102 @@ async function cmdWait(flags, opts = {}) {
     const pendingQs = listPendingQuestions(jobDir);
     let changed = false;
     for (const r of open) {
+      if (isHeadlessRound(r)) {
+        const now = Date.now();
+        const verdict = judgeHeadlessRound(r, { now, staleMs: staleMin * 60000 });
+        if (verdict.kind === "settled") {
+          r.settledAt = now;
+          r.settleRun = {
+            state: "done",
+            headless: true,
+            cli: verdict.cli,
+            stopReason: verdict.stopReason,
+            sessionId: verdict.sessionId,
+            lastEventAt: verdict.lastEventAt,
+          };
+          changed = true;
+          emit({
+            cmd: "wait",
+            event: "round-settled",
+            job: job.job,
+            round: r.n,
+            worker: r.worker.terminal,
+            headless: true,
+            cli: verdict.cli,
+            runState: "done",
+            runSeq: null,
+            settledAt: r.settledAt,
+            ...overlapsField(job, flags, runsDir),
+          });
+          continue;
+        }
+        if (verdict.kind === "dead") {
+          r.deadAt = now;
+          r.deadWhy = verdict.why;
+          job.state = stateAfterFailure(job, r);
+          saveJob(dir, job);
+          emit({
+            cmd: "wait",
+            event: "worker-dead",
+            job: job.job,
+            round: r.n,
+            kind: r.kind,
+            worker: r.worker.terminal,
+            headless: true,
+            cli: verdict.cli,
+            why: verdict.why,
+            runState: verdict.state,
+            lastTool: null,
+            state: job.state,
+          });
+          return EXIT.WORKER_DEAD;
+        }
+        const early = r.kind !== "review" ? reportHeadOf(r) : null;
+        if (early && early.status.toUpperCase() === "NEEDS_INPUT" && r.earlyNeedsMtime !== early.mtimeMs) {
+          r.earlyNeedsMtime = early.mtimeMs;
+          saveJob(dir, job);
+          emit({
+            cmd: "wait",
+            event: "needs-input",
+            job: job.job,
+            round: r.n,
+            worker: r.worker.terminal,
+            headless: true,
+            cli: verdict.cli,
+            lastTool: null,
+            reason: "report line 1 is STATUS: NEEDS_INPUT (headless worker still running)",
+            ask: null,
+            early: true,
+          });
+          return EXIT.NEEDS_INPUT;
+        }
+        if (stallMs > 0 && now >= Math.max(stallDueAt.get(r.n) ?? 0, (r.stallNoticeAt ?? 0) + stallMs)) {
+          const quiet = Math.max(0, now - verdict.lastEventAt);
+          if (quiet >= stallMs) {
+            r.stallNoticeAt = now;
+            saveJob(dir, job);
+            const silentMin = Math.floor(quiet / 60000);
+            emit({
+              cmd: "wait",
+              event: "stalled",
+              job: job.job,
+              round: r.n,
+              worker: r.worker.terminal,
+              headless: true,
+              cli: verdict.cli,
+              silentMin,
+              lastTool: null,
+              lastEventAt: verdict.lastEventAt,
+              runState: verdict.state,
+              stallMin,
+              note: `headless worker has no acp-worker.json or transcript update for ${silentMin} min: inspect ${r.headless.runDir} or stop it, then run wait again`,
+            });
+            return EXIT.STALLED;
+          }
+          stallDueAt.set(r.n, now + stallMs - quiet);
+        }
+        continue;
+      }
       if (r.worker?.cli === "agy") {
         const now = Date.now();
         const info = inspectAgyReport(job, r, now);
@@ -2235,11 +2375,13 @@ async function cmdWait(flags, opts = {}) {
       emit({ cmd: "wait", event: "timeout", job: job.job, pending: open.filter((r) => !r.settledAt).map((r) => ({ round: r.n, worker: r.worker.terminal })) });
       return EXIT.TIMEOUT;
     }
-    await nextWaitWake(jobDir, runsDir, {
+    const paneWake = nextWaitWake(jobDir, runsDir, {
       fallbackMs: pollMs,
-      agyOnly: open.every((r) => r.worker?.cli === "agy"),
+      agyOnly: open.every((r) => r.worker?.cli === "agy" || isHeadlessRound(r)),
       names: new Set(open.map((r) => `${r.worker.terminal}.json`)),
     });
+    const headlessDirs = open.filter(isHeadlessRound).map((r) => r.headless.runDir);
+    await (headlessDirs.length ? Promise.race([paneWake, waitPathsChange(headlessDirs, pollMs)]) : paneWake);
     }
   } finally {
     cleanupWaiter();
@@ -2433,8 +2575,30 @@ export function reconcileSettled(dir, job, runsDir, now = Date.now()) {
   reviveUndelivered(dir, job, runsDir, now);
   if (job.state !== "dispatched") return false;
   let changed = false;
+  let deadHit = null;
   for (const r of job.rounds) {
     if (r.settledAt || r.deadAt) continue;
+    if (isHeadlessRound(r)) {
+      const verdict = judgeHeadlessRound(r, { now });
+      if (verdict.kind === "settled") {
+        r.settledAt = now;
+        r.settleRun = {
+          state: "done",
+          headless: true,
+          cli: verdict.cli,
+          stopReason: verdict.stopReason,
+          sessionId: verdict.sessionId,
+          lastEventAt: verdict.lastEventAt,
+        };
+        changed = true;
+      } else if (verdict.kind === "dead") {
+        r.deadAt = now;
+        r.deadWhy = verdict.why;
+        deadHit = r;
+        changed = true;
+      }
+      continue;
+    }
     if (r.worker?.cli === "agy") {
       const info = inspectAgyReport(job, r, now);
       if (!info.complete) continue;
@@ -2452,7 +2616,8 @@ export function reconcileSettled(dir, job, runsDir, now = Date.now()) {
     changed = true;
   }
   if (changed) {
-    if (job.rounds.every((r) => r.settledAt || r.deadAt)) job.state = settledState(job);
+    if (deadHit) job.state = stateAfterFailure(job, deadHit);
+    else if (job.rounds.every((r) => r.settledAt || r.deadAt)) job.state = settledState(job);
     saveJob(dir, job);
   }
   return changed;
@@ -2578,6 +2743,8 @@ function cmdValidateReport(flags) {
       round.settleRun = { state: "recovered-report", runSeq: round.settleRun?.runSeq ?? null, lastEventAt: round.settleRun?.lastEventAt ?? null };
     } else if (round.deadAt) {
       errors.push(`round ${round.n} has no usable report: its worker died (${round.deadWhy ?? "no reason recorded"}) and the report it left does not pass the checks above; inspect its repo and dispatch a new round to a fresh worker`);
+    } else if (isHeadlessRound(round)) {
+      errors.push(unsettledHeadlessError(round, dir));
     } else if (round.worker?.cli === "agy" && text !== null && errors.length === 0) {
       // Agy workers do not write an OMP run-state file: a fresh report that passes every format/schema check settles the round.
       round.settledAt = Date.now();
@@ -2885,6 +3052,12 @@ function cmdAnswer(flags) {
   // The answer is typed into a worker pane: a CLI command in it needs the same owner words as one in a follow-up prompt.
   const cliMentions = scanCliApprovals(text);
   const cliApproval = cliMentions.length ? requireOwnerQuote(flags, cliMentions, "the answer") : null;
+  if (isHeadlessRound(round)) {
+    throw new CliError(
+      EXIT.REFUSED,
+      `headless worker of round ${round.n} runs one-shot ACP and has no interactive pane: dispatch a new --headless --kind followup round with the answer in its prompt`,
+    );
+  }
   const isAgy = round.worker?.cli === "agy";
   // An Agy worker writes no OMP run file: its pane is answered while the terminal is still open (the agy -i session waits
   // there), and the round's freshness gate (dispatchedAt, below) makes wait ignore the old NEEDS_INPUT report.
@@ -3251,7 +3424,9 @@ function blockingText(job) {
     case "open":
       return "no round dispatched yet";
     case "dispatched":
-      return `worker ${last?.worker.terminal} running round ${last?.n} (wait)`;
+      return isHeadlessRound(last)
+        ? `worker ${last?.worker.terminal} (headless ${last?.worker?.cli ?? "omp"}) running round ${last?.n} (wait)`
+        : `worker ${last?.worker.terminal} running round ${last?.n} (wait)`;
     case "settled":
       return "worker idle: validate-report";
     case "reported": {
@@ -3305,7 +3480,7 @@ function cmdNext(flags) {
     next: nextCommands(job, dir),
     ...(ds.blocking.length ? { blockingDeps: ds.blocking } : {}),
     ...(pendingGates.length ? { pendingGates } : {}),
-    ...(last ? { lastRound: { n: last.n, kind: last.kind, worker: last.worker?.terminal ?? null, reportStatus: last.report?.status ?? null, deadWhy: last.deadWhy ?? null } } : {}),
+    ...(last ? { lastRound: { n: last.n, kind: last.kind, worker: last.worker?.terminal ?? null, ...(isHeadlessRound(last) ? { headless: last.headless } : {}), reportStatus: last.report?.status ?? null, deadWhy: last.deadWhy ?? null } } : {}),
     ...(needsInput ? { needsInput } : {}),
   });
   return EXIT.OK;
@@ -3318,6 +3493,12 @@ function cmdNext(flags) {
 export function finishedUnsettled(job, runsDir) {
   const last = job.rounds.at(-1);
   if (job.state !== "dispatched" || !last || last.settledAt || last.deadAt) return null;
+  if (isHeadlessRound(last)) {
+    const verdict = judgeHeadlessRound(last);
+    if (verdict.kind === "settled") return `worker ${last.worker.terminal} (headless ${verdict.cli ?? "omp"}) FINISHED round ${last.n}: run validate-report`;
+    if (verdict.kind === "dead") return `worker ${last.worker.terminal} (headless ${verdict.cli ?? "omp"}) FAILED/DIED in round ${last.n} (${verdict.why}): inspect and dispatch a new round`;
+    return null;
+  }
   if (last.worker?.cli === "agy") {
     const info = inspectAgyReport(job, last);
     if (info.complete) return `worker ${last.worker.terminal} (agy) FINISHED round ${last.n} (report STATUS: ${info.status}): run validate-report`;
@@ -3437,7 +3618,7 @@ function cmdApprove(flags) {
   return EXIT.OK;
 }
 
-function cmdClose(flags) {
+async function cmdClose(flags) {
   const { dir, job } = loadJob(flags);
   const reqCtx = beginRequest("close", job, dir, flags);
   if (reqCtx.replayed) return EXIT.OK;
@@ -3470,6 +3651,25 @@ function cmdClose(flags) {
   const keep = one(flags, "keep-workers") === true;
   const settleMs = Number(one(flags, "settle-ms") ?? 5000);
   if (!Number.isFinite(settleMs) || settleMs < 0) throw new CliError(EXIT.USAGE, "--settle-ms must be a number >= 0");
+  const activeHeadless = liveHeadlessRounds(job);
+  const stoppedHeadless = [];
+  if (!keep && activeHeadless.length) {
+    for (const { round } of activeHeadless) {
+      const res = await stopHeadlessWorker(round.headless.runDir, { pid: round.headless.pid, settleMs, requestedBy: "leader-job-close" });
+      stoppedHeadless.push({ round: round.n, worker: round.worker?.terminal ?? null, ...res });
+    }
+    const failed = stoppedHeadless.filter((r) => !r.ok);
+    if (failed.length) {
+      throw new CliError(
+        EXIT.REFUSED,
+        `headless worker(s) did not reach state stopped within ${settleMs} ms: ${failed.map((f) => `${f.worker ?? f.runDir} (${f.result})`).join(", ")}`,
+        {
+          liveHeadless: failed,
+          next: `node ${fwd(path.join(HERE, "close-worker.mjs"))} ${failed.map((f) => `--headless ${f.runDir}`).join(" ")}`,
+        },
+      );
+    }
+  }
   const readLive = () => liveWorkers(job, runsDirOf(flags), inUseElsewhere(readLeaderJobs(job.leader?.terminal), job));
   let live = readLive();
   for (const until = Date.now() + settleMs; !keep && live.length && live.every((w) => w.runState === "ended") && Date.now() < until; ) {
@@ -3487,7 +3687,7 @@ function cmdClose(flags) {
   job.state = "closed";
   job.closedAt = Date.now();
   const closeAt = job.closedAt;
-  const leftOpen = live.length ? { leftOpen: live.map((w) => w.terminal) } : {};
+  const leftOpen = { ...(stoppedHeadless.length ? { stoppedHeadless } : {}), ...(live.length ? { leftOpen: live.map((w) => w.terminal) } : {}) };
   recordRequest(job, reqCtx, { cmd: "close", ok: true, job: job.job, state: job.state, lesson: null, ...leftOpen }, closeAt);
   saveJob(dir, job);
   // Learning is fail-open: the job is already closed on disk, and nothing below may fail or block the close.
@@ -3959,7 +4159,7 @@ const COMMAND_FORMS = {
   "gate-create": 'gate-create --job DIR --title "<text>" [--blocks dispatch|close]',
   "gate-resolve": 'gate-resolve --job DIR --id g-<n> --approve|--reject --owner-quote "<owner\'s words>"',
   close: "close --job DIR [--without-done] [--keep-workers]",
-  dispatch: "dispatch --job DIR --worker TERMINAL [--kind work|followup|close|review] [--prompt FILE] [--resume] [--cwd DIR] [--files \"p1,p2\"] [--snapshot-max-mb N] [--no-snapshot --reason \"<why>\"] [--skip-token-probe] [--ignore-deps --reason TEXT] [--allow-ide-suffix-model]",
+  dispatch: "dispatch --job DIR [--worker TERMINAL] [--headless] [--cli omp|agy] [--kind work|followup|close|review] [--prompt FILE] [--resume] [--cwd DIR] [--files \"p1,p2\"] [--snapshot-max-mb N] [--no-snapshot --reason \"<why>\"] [--skip-token-probe] [--ignore-deps --reason TEXT] [--allow-ide-suffix-model]",
   "validate-report": "validate-report --job DIR [--round N]",
   "fill-task": "fill-task --job DIR --task-file FILE [--customer-file FILE] [--label TEXT]",
   restore: "restore --job DIR --round N [--dry-run] [--file PATH]...",
