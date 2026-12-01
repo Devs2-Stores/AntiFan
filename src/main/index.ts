@@ -343,9 +343,37 @@ app.commandLine.appendSwitch('disk-cache-size', String(DISK_CACHE_BYTES)); // 12
 app.commandLine.appendSwitch('media-cache-size', String(MEDIA_CACHE_BYTES));  // 64 MB
 app.commandLine.appendSwitch('disable-gpu-memory-buffer-video-frames');
 app.commandLine.appendSwitch('enable-features', 'PasswordManager,Autofill,SmoothScrolling,ParallelDownloading,BackForwardCache,AsyncImageDecoding');
+export function appendChromiumDisableFeatures(
+  commandLine: {
+    appendSwitch(theSwitch: string, value?: string): void;
+    getSwitchValue?(theSwitch: string): string;
+  },
+  required: readonly string[],
+): string {
+  const existing = typeof commandLine.getSwitchValue === 'function'
+    ? commandLine.getSwitchValue('disable-features')
+    : '';
+  const existingFeatures = existing
+    ? existing.split(',').map((feature) => feature.trim()).filter(Boolean)
+    : [];
+  const requiredFeatures = required.map((feature) => feature.trim()).filter(Boolean);
+  const merged = Array.from(new Set([...existingFeatures, ...requiredFeatures])).join(',');
+  commandLine.appendSwitch('disable-features', merged);
+  return merged;
+}
+
 app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
+// Raise Chromium's default ~16 active WebGL context cap so heavy web tabs do not evict
+// xterm WebGL contexts and force terminal panes onto the slower DOM renderer.
+app.commandLine.appendSwitch('max-active-webgl-contexts', '128');
 // Invariant: a covered window must keep producing compositor frames so background capture works.
-app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
+// Merge IntensiveWakeUpThrottling into the same disable-features switch (Chromium honors only one
+// disable-features value; calling appendSwitch twice overwrites the first) so background terminal
+// timers are not intensively throttled.
+appendChromiumDisableFeatures(app.commandLine, [
+  'CalculateNativeWinOcclusion',
+  'IntensiveWakeUpThrottling',
+]);
 app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 const CHROME_USER_AGENT = chromeSessionUserAgent();
 app.userAgentFallback = CHROME_USER_AGENT;
