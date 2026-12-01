@@ -1,0 +1,12 @@
+{
+  "name": "@antifan/orca-theme-guard",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "check:bundle": "node scripts/build.mjs --check",
+    "typecheck": "tsc -p ./ --noEmit",
+    "test": "node --test test/orca-theme-guard.test.mjs"
+  }
+}
