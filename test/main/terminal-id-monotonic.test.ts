@@ -282,6 +282,35 @@ describe('TerminalManager id floor from the Leader registry and run files', () =
     assert.strictEqual(tm.write('y'), true);
   });
 
+  it('records lastInputAt per session only when writeTo or write delivers input', () => {
+    const previousActive = internal.activeSessionId;
+    internal.spawn('terminal-other', 'E:/Work/other');
+    try {
+      assert.strictEqual(tm.getLastInputAt('terminal-does-not-exist'), undefined);
+      assert.strictEqual(tm.writeTo('terminal-does-not-exist', 'x'), false);
+      assert.strictEqual(tm.getLastInputAt('terminal-does-not-exist'), undefined);
+      assert.strictEqual(tm.getLastInputAt('terminal-other'), undefined);
+
+      const writeToStart = Date.now();
+      assert.strictEqual(tm.writeTo('terminal-1', 'a'), true);
+      const writeToEnd = Date.now();
+      const t1Ts = tm.getLastInputAt('terminal-1');
+      assert.ok(t1Ts !== undefined && t1Ts >= writeToStart && t1Ts <= writeToEnd);
+      assert.strictEqual(tm.getLastInputAt('terminal-other'), undefined);
+
+      internal.activeSessionId = 'terminal-other';
+      const activeStart = Date.now();
+      assert.strictEqual(tm.write('b'), true);
+      const activeEnd = Date.now();
+      const otherTs = tm.getLastInputAt('terminal-other');
+      assert.ok(otherTs !== undefined && otherTs >= activeStart && otherTs <= activeEnd);
+      assert.strictEqual(tm.getLastInputAt('terminal-1'), t1Ts);
+    } finally {
+      internal.sessions.delete('terminal-other');
+      internal.activeSessionId = previousActive;
+    }
+  });
+
   it('warns, cleans its temp file and still mints when the counters cannot be saved', async () => {
     // A directory where the sidecar belongs makes the final rename fail.
     fs.rmSync(counterFile, { force: true });

@@ -7,13 +7,14 @@
  * (`seq` aliases `throughSeq`), the envelope `TerminalDataPayload` and the renderer already accept.
  *
  * Latency rules:
- * - A chunk for a session that emitted nothing during the last `flushMs` goes out immediately, so a
- *   keystroke echo never waits on the timer. The rule is time-based rather than size-based on
- *   purpose: a size bypass lets every small chunk of a small-chunk stream (the common PTY shape)
- *   skip the batch, which is no batching at all, while this rule still caps a session at roughly
- *   one frame per `flushMs` and never adds more than `flushMs` of latency.
- * - Otherwise the chunk joins the session's batch, emitted after `flushMs` or as soon as it holds
- *   `maxChars` UTF-16 code units (the unit xterm and the renderer write budget count in).
+ * - A chunk for a session that emitted nothing during the last `flushMs` goes out immediately, so an
+ *   idle keystroke echo never waits on the timer. The idle rule is time-based rather than size-based
+ *   so small-chunk output streams still coalesce within `flushMs`.
+ * - A typing-lane chunk (`< interactiveMaxChars` UTF-16 code units, default 1024) arriving within
+ *   `interactiveWindowMs` (default 100 ms) of that session's last input flushes immediately along
+ *   with any same-generation pending batch ahead of it to preserve byte order and contiguous seq.
+ * - Otherwise the chunk joins the session's batch, emitted after `flushMs` (default 4 ms) or as
+ *   soon as it holds `maxChars` UTF-16 code units (the unit xterm and the renderer write budget count in).
  * - A generation change emits the previous generation's batch first; a batch never spans two.
  */
 import type { TerminalDataPayload } from '../../shared/contracts';
@@ -21,6 +22,9 @@ import type { TerminalDataPayload } from '../../shared/contracts';
 export interface OutputBatcherOptions {
   flushMs?: number;
   maxChars?: number;
+  interactiveMaxChars?: number;
+  interactiveWindowMs?: number;
+  getLastInputAt?: (sessionId: string) => number | undefined;
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
@@ -34,14 +38,16 @@ interface PendingBatch {
   generation?: number;
 }
 
-export const DAEMON_OUTPUT_FLUSH_MS = 8;
+export const DAEMON_OUTPUT_FLUSH_MS = 4;
 export const DAEMON_OUTPUT_MAX_CHARS = 64 * 1024;
+export const DAEMON_INTERACTIVE_MAX_CHARS = 1024;
+export const DAEMON_INTERACTIVE_WINDOW_MS = 100;
 
 /**
  * Chunks arriving inside `flushMs` of the last emit coalesce into one frame; anything
- * past the window emits immediately so echo never waits. A ~16 ms winpty cadence is
- * therefore a stream of single-chunk frames — that is the intended latency contract,
- * not a lost optimization.
+ * past the window or inside the recent-input typing lane emits immediately so echo never waits.
+ * A ~16 ms winpty cadence is therefore a stream of single-chunk frames — that is the intended
+ * latency contract, not a lost optimization.
  */
 
 export class OutputBatcher {
@@ -50,6 +56,9 @@ export class OutputBatcher {
   private timer: unknown = null;
   private readonly flushMs: number;
   private readonly maxChars: number;
+  private readonly interactiveMaxChars: number;
+  private readonly interactiveWindowMs: number;
+  private readonly getLastInputAt?: (sessionId: string) => number | undefined;
   private readonly now: () => number;
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
   private readonly clearTimer: (handle: unknown) => void;
@@ -57,6 +66,9 @@ export class OutputBatcher {
   constructor(private readonly emit: (payload: TerminalDataPayload) => void, options: OutputBatcherOptions = {}) {
     this.flushMs = options.flushMs ?? DAEMON_OUTPUT_FLUSH_MS;
     this.maxChars = options.maxChars ?? DAEMON_OUTPUT_MAX_CHARS;
+    this.interactiveMaxChars = options.interactiveMaxChars ?? DAEMON_INTERACTIVE_MAX_CHARS;
+    this.interactiveWindowMs = options.interactiveWindowMs ?? DAEMON_INTERACTIVE_WINDOW_MS;
+    this.getLastInputAt = options.getLastInputAt;
     this.now = options.now ?? Date.now;
     this.setTimer = options.setTimer ?? ((fn, ms) => {
       const handle = setTimeout(fn, ms);
@@ -72,6 +84,7 @@ export class OutputBatcher {
     const throughSeq = payload.throughSeq ?? payload.seq;
     const fromSeq = payload.fromSeq ?? payload.seq;
     const now = this.now();
+    const interactive = this.shouldFlushForRecentInput(sessionId, payload.data.length, now);
 
     // Coalescing applies only to chunks arriving inside one flush window; the fast
     // path below already emits anything past flushMs immediately (a ~16 ms winpty
@@ -84,7 +97,7 @@ export class OutputBatcher {
     }
     if (!batch) {
       const last = this.lastEmitAt.get(sessionId);
-      if (last === undefined || now - last >= this.flushMs) {
+      if (interactive || last === undefined || now - last >= this.flushMs) {
         this.send({ ...payload, seq: throughSeq, fromSeq, throughSeq });
         return;
       }
@@ -94,7 +107,7 @@ export class OutputBatcher {
     batch.parts.push(payload.data);
     batch.chars += payload.data.length;
     batch.throughSeq = throughSeq;
-    if (batch.chars >= this.maxChars) {
+    if (interactive || batch.chars >= this.maxChars) {
       this.flushSession(sessionId);
       return;
     }
@@ -133,6 +146,14 @@ export class OutputBatcher {
   forget(sessionId: string): void {
     this.flushSession(sessionId);
     this.lastEmitAt.delete(sessionId);
+  }
+
+  private shouldFlushForRecentInput(sessionId: string, chars: number, now: number): boolean {
+    if (chars >= this.interactiveMaxChars) return false;
+    const lastInputAt = this.getLastInputAt?.(sessionId);
+    if (lastInputAt === undefined) return false;
+    const sinceInput = now - lastInputAt;
+    return sinceInput >= 0 && sinceInput <= this.interactiveWindowMs;
   }
 
   private send(payload: TerminalDataPayload): void {

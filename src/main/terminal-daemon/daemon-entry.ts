@@ -158,7 +158,10 @@ function main(): void {
 
   // Output is coalesced per session; every lifecycle event flushes first so a close, restart, or
   // state push can never overtake output the PTY produced before it.
-  const batcher = new OutputBatcher((payload) => broadcast(HOST_EVENT.data, payload));
+  const batcher = new OutputBatcher(
+    (payload) => broadcast(HOST_EVENT.data, payload),
+    { getLastInputAt: (sessionId) => tm.getLastInputAt(sessionId) },
+  );
   const sessionIdOf = (payload: unknown): string | null => {
     if (!payload || typeof payload !== 'object') return null;
     const record = payload as { sessionId?: unknown; id?: unknown };

@@ -343,6 +343,7 @@ export class SessionRecord {
   public win32InputMode?: boolean;
   public win32InputScanTail?: string;
   public inputLineBuffer?: string;
+  public lastInputAt?: number;
   public category?: string;
   public sleptAt?: number;
   /**
@@ -2351,6 +2352,7 @@ export class TerminalManager extends EventEmitter {
     // The keystroke must reach the shell before the detector runs: the detector
     // only observes, it never swallows, reorders, or delays input.
     s.pty.write(input);
+    s.lastInputAt = Date.now();
     this.trackInputLine(s, input);
     return true;
   }
@@ -2359,8 +2361,14 @@ export class TerminalManager extends EventEmitter {
     const s = this.resolveWritableSession(id);
     if (!s || !s.pty) return false;
     s.pty.write(input);
+    s.lastInputAt = Date.now();
     this.trackInputLine(s, input);
     return true;
+  }
+
+  /** Timestamp (epoch ms) of the last input delivered to this session's PTY, if any. */
+  public getLastInputAt(id: string): number | undefined {
+    return this.sessions.get(id)?.lastInputAt;
   }
 
   /**
