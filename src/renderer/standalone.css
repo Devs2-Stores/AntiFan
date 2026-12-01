@@ -274,28 +274,37 @@ button {
 
 .terminal-tab-wrap.is-streaming {
   position: relative;
-  border-color: rgba(168, 85, 247, 0.6);
+  border-color: rgba(168, 85, 247, 0.65);
   background: linear-gradient(180deg, #1e1333 0%, #0e091a 100%);
-  box-shadow: 0 0 12px rgba(168, 85, 247, 0.3), inset 0 1px 0 rgba(192, 132, 252, 0.4);
+  box-shadow: none;
 }
 
+/* Compositor-only streaming bar: a 200%-wide repeating gradient translated by -50%
+   loops seamlessly inside `.terminal-tab-wrap { overflow: hidden }` without repainting
+   `background-position` each frame. */
 .terminal-tab-wrap.is-streaming::before {
   content: '';
   position: absolute;
   top: 0;
   left: 0;
-  right: 0;
+  width: 200%;
   height: 2px;
-  background: linear-gradient(90deg, #a855f7, #38bdf8, #a855f7);
-  background-size: 200% 100%;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    #a855f7 0%,
+    #38bdf8 25%,
+    #a855f7 50%,
+    #38bdf8 75%,
+    #a855f7 100%
+  );
   animation: term-ai-bar 1.4s linear infinite;
-  border-radius: 4px 4px 0 0;
 }
 
 .terminal-tab-wrap.is-completed {
-  border-color: rgba(16, 185, 129, 0.5);
-  box-shadow: 0 0 10px rgba(16, 185, 129, 0.25);
-  transition: all 0.3s ease;
+  border-color: rgba(16, 185, 129, 0.55);
+  box-shadow: none;
+  transition: background-color 0.2s ease, border-color 0.2s ease;
 }
 
 .terminal-tab {
@@ -326,7 +335,7 @@ button {
   align-items: center;
   justify-content: center;
   color: #64748b;
-  transition: all 0.15s ease;
+  transition: color 0.15s ease;
   flex-shrink: 0;
 }
 
@@ -339,8 +348,9 @@ button {
 }
 
 .terminal-tab-wrap.is-waiting {
-  border-color: rgba(245, 158, 11, 0.45) !important;
-  box-shadow: 0 0 8px rgba(245, 158, 11, 0.25) !important;
+  border-color: rgba(245, 158, 11, 0.65) !important;
+  background: linear-gradient(180deg, rgba(245, 158, 11, 0.14) 0%, rgba(245, 158, 11, 0.04) 100%);
+  box-shadow: none !important;
 }
 
 .terminal-tab-wrap.is-waiting .terminal-tab-icon {
@@ -362,23 +372,21 @@ button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: #c084fc;
+  color: #d8b4fe;
   font-size: 11px;
   font-weight: 700;
   animation: term-pulse 0.75s ease-in-out infinite alternate;
-  filter: drop-shadow(0 0 4px #c084fc);
 }
 
 .terminal-tab-waiting-pulse {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: #f59e0b;
+  color: #fbbf24;
   font-size: 13px;
   font-weight: 800;
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   animation: term-pulse 0.6s ease-in-out infinite alternate;
-  filter: drop-shadow(0 0 5px rgba(245, 158, 11, 0.8));
   line-height: 1;
 }
 
@@ -390,43 +398,60 @@ button {
   margin-left: 2px;
   margin-right: 2px;
   flex-shrink: 0;
-  transition: all 0.2s ease;
+  transition: background-color 0.2s ease, opacity 0.2s ease;
   vertical-align: middle;
 }
 
 .terminal-tab-status-beacon.streaming {
   background: #c084fc;
-  box-shadow: 0 0 6px #c084fc, 0 0 10px rgba(168, 85, 247, 0.8);
   animation: term-pulse 0.65s ease-in-out infinite alternate;
 }
 
 .terminal-tab-status-beacon.waiting {
   background: #f59e0b;
-  box-shadow: 0 0 6px #f59e0b, 0 0 10px rgba(245, 158, 11, 0.8);
   animation: term-pulse 0.5s ease-in-out infinite alternate;
 }
 
 .terminal-tab-status-beacon.completed {
   background: #10b981;
-  box-shadow: 0 0 6px #34d399;
 }
 
 .terminal-tab-status-beacon.sleeping {
   background: transparent;
   box-shadow: none;
 }
+
+/* Terminal tab animations are restricted to transform/opacity so Chromium runs them
+   on the compositor without per-frame main-thread paint or filter rasterization. */
 @keyframes term-ai-bar {
-  0% { background-position: 0% 50%; }
-  100% { background-position: 200% 50%; }
+  from { transform: translateX(0); }
+  to { transform: translateX(-50%); }
 }
 
 @keyframes term-spin {
+  from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
 }
 
 @keyframes term-pulse {
-  from { transform: scale(0.85); opacity: 0.7; }
-  to { transform: scale(1.3); opacity: 1; filter: brightness(1.3); }
+  from { transform: scale(0.85); opacity: 0.55; }
+  to { transform: scale(1.15); opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .terminal-tab-wrap.is-streaming::before,
+  .terminal-tab-spinner,
+  .terminal-tab-ai-pulse,
+  .terminal-tab-waiting-pulse,
+  .terminal-tab-status-beacon.streaming,
+  .terminal-tab-status-beacon.waiting,
+  .terminal-run-dot.run-running,
+  .terminal-run-strip-dot.run-running,
+  .terminal-run-dot.run-waiting_user,
+  .terminal-run-strip-dot.run-waiting_user {
+    animation: none !important;
+    transform: none !important;
+  }
 }
 
 .terminal-tab-title {
@@ -2313,14 +2338,12 @@ button {
 .terminal-run-dot.run-running,
 .terminal-run-strip-dot.run-running {
   background: #2dd4bf;
-  box-shadow: 0 0 6px rgba(45, 212, 191, 0.85);
   animation: term-pulse 0.9s ease-in-out infinite alternate;
 }
 
 .terminal-run-dot.run-waiting_user,
 .terminal-run-strip-dot.run-waiting_user {
   background: #f59e0b;
-  box-shadow: 0 0 6px rgba(245, 158, 11, 0.85);
   animation: term-pulse 0.6s ease-in-out infinite alternate;
 }
 
