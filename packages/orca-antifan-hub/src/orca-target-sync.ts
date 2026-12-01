@@ -337,13 +337,51 @@ export function getProjectOrcaTarget(dataRoot: string, projectId: string): strin
   return isValidOrcaTarget(entry.orcaTarget) ? entry.orcaTarget.trim() : null;
 }
 
-function writeJsonAtomic(filePath: string, payload: unknown): void {
+const RENAME_RETRY_DELAYS_MS = [20, 40];
+const MAX_RENAME_ATTEMPTS = 3;
+
+function sleepSync(ms: number): void {
+  if (ms <= 0) return;
+  try {
+    const view = new Int32Array(new SharedArrayBuffer(4));
+    Atomics.wait(view, 0, 0, ms);
+    return;
+  } catch {
+    const until = Date.now() + ms;
+    while (Date.now() < until) {
+      // Fallback wait when SharedArrayBuffer is unavailable.
+    }
+  }
+}
+
+export function writeJsonAtomic(
+  filePath: string,
+  payload: unknown,
+  hooks?: {
+    renameSync?: (oldPath: fs.PathLike, newPath: fs.PathLike) => void;
+    sleepSync?: (ms: number) => void;
+  },
+): void {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  const renameFn = hooks?.renameSync ?? fs.renameSync;
+  const waitFn = hooks?.sleepSync ?? sleepSync;
   try {
     fs.writeFileSync(tmpPath, JSON.stringify(payload), 'utf8');
-    fs.renameSync(tmpPath, filePath);
+    for (let attempt = 0; attempt < MAX_RENAME_ATTEMPTS; attempt += 1) {
+      try {
+        renameFn(tmpPath, filePath);
+        return;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if ((code === 'EPERM' || code === 'EBUSY') && attempt < MAX_RENAME_ATTEMPTS - 1) {
+          waitFn(RENAME_RETRY_DELAYS_MS[attempt] ?? 40);
+          continue;
+        }
+        throw err;
+      }
+    }
   } catch (err) {
     try {
       fs.unlinkSync(tmpPath);

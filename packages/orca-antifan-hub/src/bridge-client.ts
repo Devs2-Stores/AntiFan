@@ -257,7 +257,7 @@ export function validateWebHubUrl(rawUrl: string): { ok: true; url: string } | {
   };
 }
 
-class BridgeRpcError extends Error {
+export class BridgeRpcError extends Error {
   readonly code: string;
   readonly status?: number;
   readonly authorityRevision?: string;
@@ -409,6 +409,10 @@ export class BridgeClient {
   private activeCandidate: InternalBridgeCandidate | null = null;
   private pairingSession: PairingSession | null = null;
   private connectInFlight: Promise<void> | null = null;
+  private connectionEpoch = 0;
+  private disposed = false;
+  private readonly pendingRpcs = new Map<string, (err: Error) => void>();
+  private readonly connectingWs = new Set<WebSocket>();
 
   constructor(options?: BridgeClientOptions) {
     this.dataRoot = options?.dataRoot?.trim() || 'E:/Work/.antifan-data';
@@ -478,35 +482,76 @@ export class BridgeClient {
     };
   }
 
+  private closeSocketSafely(sock: WebSocket): void {
+    const noopError = () => {};
+    try {
+      // Attach an error sink before closing so CONNECTING/late close errors never crash the worker.
+      sock.on('error', noopError);
+      if (sock.readyState === WebSocket.OPEN || sock.readyState === WebSocket.CONNECTING) {
+        sock.once('close', () => {
+          try {
+            sock.removeAllListeners();
+            sock.on('error', noopError);
+          } catch {
+            // Ignore cleanup errors after close.
+          }
+        });
+        sock.close();
+      } else {
+        sock.removeAllListeners();
+        sock.on('error', noopError);
+      }
+    } catch {
+      // Ignore close errors during reset.
+    }
+  }
+
   public resetConnection(): void {
+    this.connectionEpoch += 1;
     const sock = this.ws;
     this.ws = null;
     this.activeCandidate = null;
     this.pairingSession = null;
+
+    const pending = [...this.pendingRpcs.values()];
+    this.pendingRpcs.clear();
+    for (const rejectRpc of pending) {
+      rejectRpc(new BridgeRpcError('WS_CLOSED', 'WS_CLOSED: connection reset'));
+    }
+
     if (sock) {
-      try {
-        sock.removeAllListeners();
-        if (sock.readyState === WebSocket.OPEN || sock.readyState === WebSocket.CONNECTING) {
-          sock.close();
-        }
-      } catch {
-        // Ignore close errors during reset.
+      this.closeSocketSafely(sock);
+    }
+    for (const connecting of this.connectingWs) {
+      if (connecting !== sock) {
+        this.closeSocketSafely(connecting);
       }
     }
+    this.connectingWs.clear();
   }
 
   public dispose(): void {
+    this.disposed = true;
     this.resetConnection();
     this.connectInFlight = null;
   }
 
-  private async performPairing(candidate: InternalBridgeCandidate): Promise<PairingSession> {
+  private async performPairing(
+    candidate: InternalBridgeCandidate,
+    isCancelled?: () => boolean,
+  ): Promise<PairingSession> {
     let lastError: unknown = null;
     const maxAttempts = 3;
 
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (isCancelled?.()) {
+        throw new BridgeRpcError('WS_CLOSED', 'WS_CLOSED: connection reset');
+      }
       if (attempt > 0) {
         await sleep(150 * attempt);
+        if (isCancelled?.()) {
+          throw new BridgeRpcError('WS_CLOSED', 'WS_CLOSED: connection reset');
+        }
       }
       try {
         const challenge = await httpJsonRequest(
@@ -516,6 +561,9 @@ export class BridgeClient {
           '/api/pairing/challenge',
           { body: {}, timeoutMs: this.timeoutMs },
         );
+        if (isCancelled?.()) {
+          throw new BridgeRpcError('WS_CLOSED', 'WS_CLOSED: connection reset');
+        }
         const code = typeof challenge.code === 'string' ? challenge.code.trim() : '';
         if (!challenge.success || !code) {
           throw new BridgeRpcError('PAIRING_CHALLENGE_FAILED', 'Bridge không cấp mã ghép cặp.');
@@ -536,6 +584,9 @@ export class BridgeClient {
             timeoutMs: this.timeoutMs,
           },
         );
+        if (isCancelled?.()) {
+          throw new BridgeRpcError('WS_CLOSED', 'WS_CLOSED: connection reset');
+        }
         const attachmentId = typeof exchange.attachmentId === 'string' ? exchange.attachmentId : '';
         const secret = typeof exchange.secret === 'string' ? exchange.secret : '';
         const authorityRevision =
@@ -550,6 +601,11 @@ export class BridgeClient {
           boundTabId: null,
         };
       } catch (err) {
+        if (isCancelled?.()) {
+          throw err instanceof Error
+            ? err
+            : new BridgeRpcError('WS_CLOSED', 'WS_CLOSED: connection reset');
+        }
         lastError = err;
         const code = err instanceof BridgeRpcError ? err.code : '';
         if (code === 'BRIDGE_UNREACHABLE' || TERMINAL_PAIRING_ERROR_CODES.has(code)) {
@@ -565,13 +621,14 @@ export class BridgeClient {
   private openWebSocket(wsUrl: string, headers: Record<string, string>): Promise<WebSocket> {
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(wsUrl, { headers });
+      ws.on('error', () => {});
+      this.connectingWs.add(ws);
       let settled = false;
       const timer = setTimeout(() => {
         if (!settled) {
           settled = true;
-          try {
-            ws.close();
-          } catch {}
+          this.connectingWs.delete(ws);
+          this.closeSocketSafely(ws);
           reject(new BridgeRpcError('BRIDGE_TIMEOUT', `Kết nối WebSocket quá hạn tới ${wsUrl}`));
         }
       }, this.timeoutMs);
@@ -580,6 +637,7 @@ export class BridgeClient {
         if (!settled) {
           settled = true;
           clearTimeout(timer);
+          this.connectingWs.delete(ws);
           resolve(ws);
         }
       });
@@ -587,6 +645,7 @@ export class BridgeClient {
         if (!settled) {
           settled = true;
           clearTimeout(timer);
+          this.connectingWs.delete(ws);
           const code = (err as NodeJS.ErrnoException)?.code;
           reject(
             new BridgeRpcError(
@@ -600,6 +659,7 @@ export class BridgeClient {
         if (!settled) {
           settled = true;
           clearTimeout(timer);
+          this.connectingWs.delete(ws);
           reject(
             new BridgeRpcError(
               code === 4001 || code === 4003 ? 'WS_AUTH_REFUSED' : 'WS_CLOSED',
@@ -616,6 +676,10 @@ export class BridgeClient {
     candidate: InternalBridgeCandidate;
     session: PairingSession | null;
   }> {
+    if (this.disposed) {
+      throw new BridgeRpcError('WS_CLOSED', 'BridgeClient đã bị dispose.');
+    }
+
     const candidates = readInternalBridgeCandidates(this.dataRoot, {
       pidAliveCheck: this.pidAliveCheck,
     }).filter((c) => c.pidAlive === true && c.health !== 'down');
@@ -644,6 +708,9 @@ export class BridgeClient {
 
     if (this.connectInFlight) {
       await this.connectInFlight;
+      if (this.disposed) {
+        throw new BridgeRpcError('WS_CLOSED', 'BridgeClient đã bị dispose.');
+      }
       if (this.ws && this.ws.readyState === WebSocket.OPEN && this.activeCandidate) {
         return {
           ws: this.ws,
@@ -653,11 +720,21 @@ export class BridgeClient {
       }
     }
 
-    this.connectInFlight = (async () => {
+    const flight = (async () => {
       this.resetConnection();
+      const epoch = this.connectionEpoch;
+      const isStale = () => this.disposed || epoch !== this.connectionEpoch;
+      const assertStillCurrent = (openedWs?: WebSocket) => {
+        if (isStale()) {
+          if (openedWs) this.closeSocketSafely(openedWs);
+          throw new BridgeRpcError('WS_CLOSED', 'WS_CLOSED: connection reset');
+        }
+      };
+
       let lastErr: unknown = null;
 
       for (const candidate of candidates) {
+        assertStillCurrent();
         try {
           const wsUrl = buildWsUrl(candidate.host, candidate.port);
           let session: PairingSession | null = null;
@@ -666,7 +743,8 @@ export class BridgeClient {
           if (candidate.token) {
             headers = { Authorization: `Bearer ${candidate.token}` };
           } else {
-            session = await this.performPairing(candidate);
+            session = await this.performPairing(candidate, isStale);
+            assertStillCurrent();
             headers = {
               Authorization: `Bearer ${session.secret}`,
               'x-antifan-attachment-secret': session.secret,
@@ -674,6 +752,8 @@ export class BridgeClient {
           }
 
           const ws = await this.openWebSocket(wsUrl, headers);
+          assertStillCurrent(ws);
+
           ws.on('close', () => {
             if (this.ws === ws) {
               this.ws = null;
@@ -690,6 +770,7 @@ export class BridgeClient {
           this.pairingSession = session;
           return;
         } catch (err) {
+          if (isStale()) throw err;
           lastErr = err;
         }
       }
@@ -698,13 +779,16 @@ export class BridgeClient {
       throw new BridgeRpcError('BRIDGE_UNREACHABLE', 'Không thể kết nối tới AntiFan Web Hub Bridge.');
     })();
 
+    this.connectInFlight = flight;
     try {
-      await this.connectInFlight;
+      await flight;
     } finally {
-      this.connectInFlight = null;
+      if (this.connectInFlight === flight) {
+        this.connectInFlight = null;
+      }
     }
 
-    if (!this.ws || !this.activeCandidate) {
+    if (this.disposed || !this.ws || !this.activeCandidate) {
       throw new BridgeRpcError('MCP_BRIDGE_OFFLINE', 'Không thể thiết lập phiên WebSocket với Bridge.');
     }
 
@@ -718,21 +802,28 @@ export class BridgeClient {
   private sendWsRpc(ws: WebSocket, method: string, params: Record<string, unknown>): Promise<unknown> {
     return new Promise((resolve, reject) => {
       const id = `wh_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-      const timer = setTimeout(() => {
-        ws.off('message', onMessage);
-        ws.off('close', onClose);
-        reject(new BridgeRpcError('RPC_TIMEOUT', `Hết thời gian chờ RPC '${method}'.`));
-      }, this.timeoutMs);
+      let settled = false;
 
       const cleanup = () => {
         clearTimeout(timer);
+        this.pendingRpcs.delete(id);
         ws.off('message', onMessage);
         ws.off('close', onClose);
       };
 
-      const onClose = () => {
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
         cleanup();
-        reject(new BridgeRpcError('WS_CLOSED', `Kết nối Bridge bị đóng khi đang gọi '${method}'.`));
+        reject(err);
+      };
+
+      const timer = setTimeout(() => {
+        fail(new BridgeRpcError('RPC_TIMEOUT', `Hết thời gian chờ RPC '${method}'.`));
+      }, this.timeoutMs);
+
+      const onClose = () => {
+        fail(new BridgeRpcError('WS_CLOSED', `Kết nối Bridge bị đóng khi đang gọi '${method}'.`));
       };
 
       const onMessage = (raw: WebSocket.RawData) => {
@@ -743,6 +834,8 @@ export class BridgeClient {
           return;
         }
         if (parsed.id !== id) return;
+        if (settled) return;
+        settled = true;
         cleanup();
 
         if (parsed.success === true) {
@@ -761,10 +854,15 @@ export class BridgeClient {
               ? dataObj.message
               : `RPC '${method}' thất bại`;
         const leadingCodeMatch = /^([A-Z][A-Z0-9_]{2,}):/.exec(errText);
-        const code =
+        let code =
           typeof dataObj?.code === 'string' && dataObj.code.trim()
             ? dataObj.code.trim()
-            : leadingCodeMatch?.[1] ?? 'BRIDGE_RPC_FAILED';
+            : leadingCodeMatch?.[1];
+        if (!code) {
+          code = /^Unknown\s+(?:bridge\s+)?method\b/i.test(errText)
+            ? 'UNKNOWN_METHOD'
+            : 'BRIDGE_RPC_FAILED';
+        }
         const nextRev =
           typeof dataObj?.replacementAuthorityRevision === 'string'
             ? dataObj.replacementAuthorityRevision
@@ -775,13 +873,13 @@ export class BridgeClient {
         reject(new BridgeRpcError(code, errText, { authorityRevision: nextRev }));
       };
 
+      this.pendingRpcs.set(id, fail);
       ws.on('message', onMessage);
       ws.on('close', onClose);
       try {
         ws.send(JSON.stringify({ id, method, params }));
       } catch (err) {
-        cleanup();
-        reject(
+        fail(
           new BridgeRpcError(
             'WS_SEND_FAILED',
             err instanceof Error ? err.message : String(err),
@@ -975,10 +1073,122 @@ export class BridgeClient {
     }
 
     await this.ensureTargetTabBound(targetTabId);
-    const resp = (await this.dispatchCapability('browser.reload', { tabId: targetTabId })) as
-      | { reloaded?: boolean }
-      | undefined;
-    return { ok: resp?.reloaded !== false, tabId: targetTabId };
+    try {
+      const resp = (await this.dispatchCapability('browser.reload', { tabId: targetTabId })) as
+        | { reloaded?: boolean }
+        | undefined;
+      return { ok: resp?.reloaded !== false, tabId: targetTabId };
+    } catch (err) {
+      if (
+        err instanceof BridgeRpcError &&
+        (err.code === 'TARGET_REQUIRED' || err.code === 'TARGET_STALE' || err.code === 'CROSS_TAB_TARGET')
+      ) {
+        if (this.pairingSession) this.pairingSession.boundTabId = null;
+        await this.ensureTargetTabBound(targetTabId);
+        const resp = (await this.dispatchCapability('browser.reload', { tabId: targetTabId })) as
+          | { reloaded?: boolean }
+          | undefined;
+        return { ok: resp?.reloaded !== false, tabId: targetTabId };
+      }
+      throw err;
+    }
+  }
+
+  public async setProjectAppearance(
+    input: { projectId: string; orcaTarget: string | null },
+    retried = false,
+  ): Promise<{
+    ok: boolean;
+    projectId: string;
+    orcaTarget?: string;
+    appearance?: Record<string, unknown>;
+  }> {
+    const projectId = typeof input?.projectId === 'string' ? input.projectId.trim() : '';
+    if (!projectId) {
+      throw new BridgeRpcError('INVALID_ARGUMENT', 'Thiếu projectId để cập nhật appearance.');
+    }
+    const orcaTarget =
+      input.orcaTarget === null
+        ? null
+        : typeof input.orcaTarget === 'string'
+          ? input.orcaTarget.trim()
+          : null;
+
+    const conn = await this.ensureConnected();
+    try {
+      const rawResp = await this.sendWsRpc(conn.ws, 'antifan.project.setAppearance', {
+        projectId,
+        orcaTarget,
+      });
+      const rec =
+        rawResp && typeof rawResp === 'object' && !Array.isArray(rawResp)
+          ? (rawResp as Record<string, unknown>)
+          : {};
+      const status = typeof rec.status === 'string' ? rec.status : undefined;
+      const ok = rec.ok !== false && status !== 'FAILED' && status !== 'UNKNOWN_PROJECT';
+      const resolvedProjectId =
+        typeof rec.projectId === 'string' && rec.projectId.trim()
+          ? rec.projectId.trim()
+          : projectId;
+
+      let appearance: Record<string, unknown> | undefined;
+      if (rec.appearance && typeof rec.appearance === 'object' && !Array.isArray(rec.appearance)) {
+        appearance = { ...(rec.appearance as Record<string, unknown>) };
+      } else if (
+        typeof rec.color === 'string' ||
+        typeof rec.starred === 'boolean' ||
+        typeof rec.orcaTarget === 'string'
+      ) {
+        appearance = {
+          ...(typeof rec.color === 'string' ? { color: rec.color } : {}),
+          ...(typeof rec.starred === 'boolean' ? { starred: rec.starred } : {}),
+          ...(typeof rec.orcaTarget === 'string' ? { orcaTarget: rec.orcaTarget } : {}),
+        };
+      }
+
+      const resolvedOrcaTarget =
+        typeof rec.orcaTarget === 'string'
+          ? rec.orcaTarget
+          : typeof appearance?.orcaTarget === 'string'
+            ? appearance.orcaTarget
+            : undefined;
+
+      if (!ok) {
+        const reason =
+          typeof rec.reason === 'string' && rec.reason.trim()
+            ? rec.reason.trim()
+            : typeof rec.error === 'string' && rec.error.trim()
+              ? rec.error.trim()
+              : status === 'UNKNOWN_PROJECT'
+                ? 'UNKNOWN_PROJECT'
+                : 'BRIDGE_RPC_FAILED';
+        throw new BridgeRpcError(reason, `${reason}: Không thể cập nhật orcaTarget trên Bridge.`);
+      }
+
+      return {
+        ok: true,
+        projectId: resolvedProjectId,
+        ...(resolvedOrcaTarget !== undefined ? { orcaTarget: resolvedOrcaTarget } : {}),
+        ...(appearance ? { appearance } : {}),
+      };
+    } catch (err) {
+      if (err instanceof BridgeRpcError) {
+        if (err.authorityRevision && conn.session) {
+          conn.session.authorityRevision = err.authorityRevision;
+        }
+        if (
+          !retried &&
+          (err.code === 'AUTHORITY_STALE' ||
+            err.code === 'ATTACHMENT_INVALID' ||
+            err.code === 'WS_CLOSED' ||
+            err.code === 'WS_SEND_FAILED')
+        ) {
+          this.resetConnection();
+          return this.setProjectAppearance({ projectId, orcaTarget }, true);
+        }
+      }
+      throw err;
+    }
   }
 
   public async toggleInspect(): Promise<{ ok: true; inspecting: boolean }> {

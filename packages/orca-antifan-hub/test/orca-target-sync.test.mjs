@@ -14,6 +14,7 @@ import {
   readProjectPreferencesDocument,
   resolveAntiFanProjectForWorkspace,
   setProjectOrcaTarget,
+  writeJsonAtomic,
 } from '../worker.mjs';
 
 const TEMP_DIRS = [];
@@ -216,4 +217,67 @@ test('setProjectOrcaTarget and clearProjectOrcaTarget atomically update while pr
     .readdirSync(path.join(dataRoot, 'config'))
     .filter((name) => name.includes('.tmp-'));
   assert.deepEqual(leftoverTmp, []);
+});
+
+test('writeJsonAtomic retries transient EPERM/EBUSY renames on Windows and cleans up temp files on exhaustion', () => {
+  const dir = makeTempDataRoot();
+  const targetPath = path.join(dir, 'config', 'retry-test.json');
+  const delays = [];
+  let attempts = 0;
+
+  writeJsonAtomic(
+    targetPath,
+    { ok: true, count: 42 },
+    {
+      renameSync(from, to) {
+        attempts += 1;
+        if (attempts === 1) {
+          const err = new Error('EPERM: locked');
+          err.code = 'EPERM';
+          throw err;
+        }
+        if (attempts === 2) {
+          const err = new Error('EBUSY: busy');
+          err.code = 'EBUSY';
+          throw err;
+        }
+        fs.renameSync(from, to);
+      },
+      sleepSync(ms) {
+        delays.push(ms);
+      },
+    },
+  );
+
+  assert.equal(attempts, 3);
+  assert.deepEqual(delays, [20, 40]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(targetPath, 'utf8')), { ok: true, count: 42 });
+  assert.deepEqual(
+    fs.readdirSync(path.join(dir, 'config')).filter((name) => name.includes('.tmp-')),
+    [],
+  );
+
+  let exhaustedAttempts = 0;
+  assert.throws(
+    () =>
+      writeJsonAtomic(
+        targetPath,
+        { ok: false },
+        {
+          renameSync() {
+            exhaustedAttempts += 1;
+            const err = new Error('EPERM: permanently locked');
+            err.code = 'EPERM';
+            throw err;
+          },
+          sleepSync() {},
+        },
+      ),
+    (err) => err?.code === 'EPERM',
+  );
+  assert.equal(exhaustedAttempts, 3);
+  assert.deepEqual(
+    fs.readdirSync(path.join(dir, 'config')).filter((name) => name.includes('.tmp-')),
+    [],
+  );
 });

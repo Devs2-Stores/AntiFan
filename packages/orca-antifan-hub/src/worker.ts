@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import type { OrcaWorkerApi } from 'orca/worker';
 import {
   BridgeClient,
+  BridgeRpcError,
   discoverBridgeCandidates,
   isBridgeAlive,
   isPidAlive,
@@ -35,6 +36,7 @@ import {
   readWorkspaceCapsules,
   resolveAntiFanProjectForWorkspace,
   setProjectOrcaTarget,
+  writeJsonAtomic,
 } from './orca-target-sync';
 import type {
   BridgeTabInfo,
@@ -46,6 +48,7 @@ import type {
 
 export {
   BridgeClient,
+  BridgeRpcError,
   FALLBACK_ERROR_CODES,
   ORCA_TARGET_PATTERN,
   PROJECT_PREFERENCES_FILE,
@@ -73,6 +76,7 @@ export {
   scopeKeyOf,
   setProjectOrcaTarget,
   validateWebHubUrl,
+  writeJsonAtomic,
 };
 
 const DEFAULT_SETTINGS: WebHubSettings = {
@@ -84,8 +88,10 @@ const DEFAULT_SETTINGS: WebHubSettings = {
 
 const RECENT_URLS_KEY = 'recentUrls';
 const MAX_RECENT_URLS = 8;
+const MAX_UNLOCKED_SESSIONS = 256;
 const WORKSPACE_CACHE_TTL_MS = 10_000;
 const STATUS_POLL_INTERVAL_MS = 15_000;
+const UNSAFE_CMD_METACHAR_RE = /["\r\n&|<>^%]/;
 
 interface CachedWorkspaceEntry {
   id: string;
@@ -102,16 +108,22 @@ interface UnlockedSessionEntry {
   tool: string;
 }
 
+export interface WebHubLaunchSpawnOptions {
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  windowsVerbatimArguments?: boolean;
+}
+
 export type SpawnDetachedLauncher = (
   command: string,
   args: readonly string[],
-  options: { cwd: string; env: NodeJS.ProcessEnv },
+  options: WebHubLaunchSpawnOptions,
 ) => { pid?: number; unref?: () => void };
 
 function defaultSpawnLauncher(
   command: string,
   args: readonly string[],
-  options: { cwd: string; env: NodeJS.ProcessEnv },
+  options: WebHubLaunchSpawnOptions,
 ): ChildProcess {
   const child = spawn(command, [...args], {
     cwd: options.cwd,
@@ -119,6 +131,7 @@ function defaultSpawnLauncher(
     detached: true,
     windowsHide: true,
     stdio: 'ignore',
+    ...(options.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
   });
   child.unref();
   return child;
@@ -130,6 +143,22 @@ export function setLaunchSpawnerForTest(spawner: SpawnDetachedLauncher | null): 
   activeSpawnLauncher = spawner ?? defaultSpawnLauncher;
 }
 
+export type ProjectAppearanceSyncFn = (input: {
+  projectId: string;
+  orcaTarget: string | null;
+}) => Promise<{
+  ok: boolean;
+  projectId: string;
+  orcaTarget?: string;
+  appearance?: Record<string, unknown>;
+}>;
+
+let activeProjectAppearanceSync: ProjectAppearanceSyncFn | null = null;
+
+export function setProjectAppearanceSyncForTest(syncFn: ProjectAppearanceSyncFn | null): void {
+  activeProjectAppearanceSync = syncFn;
+}
+
 let activeOrca: OrcaWorkerApi | null = null;
 let bridgeClient = new BridgeClient({ dataRoot: DEFAULT_SETTINGS.webHubDataRoot });
 let settingsCache: WebHubSettings = { ...DEFAULT_SETTINGS };
@@ -139,6 +168,41 @@ const unlockedSessions = new Map<string, UnlockedSessionEntry>();
 const disposables: Array<{ dispose(): void }> = [];
 let statusTimer: ReturnType<typeof setInterval> | null = null;
 let lastStatusBadgeKey = '';
+
+function markSessionUnlocked(key: string, entry: UnlockedSessionEntry): void {
+  if (unlockedSessions.has(key)) {
+    unlockedSessions.delete(key);
+  }
+  unlockedSessions.set(key, entry);
+  while (unlockedSessions.size > MAX_UNLOCKED_SESSIONS) {
+    const oldestKey = unlockedSessions.keys().next().value;
+    if (oldestKey === undefined) break;
+    unlockedSessions.delete(oldestKey);
+  }
+}
+
+function isSessionUnlocked(key: string): boolean {
+  const existing = unlockedSessions.get(key);
+  if (!existing) return false;
+  unlockedSessions.delete(key);
+  unlockedSessions.set(key, existing);
+  return true;
+}
+
+function clearUnlockedForAgentEvent(event: unknown): void {
+  if (!event || typeof event !== 'object') return;
+  const rec = event as Record<string, unknown>;
+  const state = typeof rec.state === 'string' ? rec.state.trim().toLowerCase() : '';
+  if (state !== 'stopped' && state !== 'closed' && state !== 'exited') return;
+
+  const terminalId = typeof rec.terminalId === 'string' ? rec.terminalId.trim() : '';
+  const sessionId = typeof rec.sessionId === 'string' ? rec.sessionId.trim() : '';
+  const workspaceId = typeof rec.workspaceId === 'string' ? rec.workspaceId.trim() : '';
+
+  if (terminalId) unlockedSessions.delete(terminalId);
+  if (sessionId) unlockedSessions.delete(sessionId);
+  if (!terminalId && workspaceId) unlockedSessions.delete(workspaceId);
+}
 
 function clearRuntimeState(): void {
   if (statusTimer) {
@@ -442,7 +506,15 @@ function safeNotify(orca: OrcaWorkerApi, title: string, body?: string): void {
 export function resolveWebHubLaunchCommand(
   appRoot: string,
   dataRoot: string,
-): { command: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv } | { error: string } {
+):
+  | {
+      command: string;
+      args: string[];
+      cwd: string;
+      env: NodeJS.ProcessEnv;
+      spawnOptions?: { windowsVerbatimArguments?: boolean };
+    }
+  | { error: string } {
   const resolvedAppRoot = path.resolve(appRoot);
   const electronExe = path.join(resolvedAppRoot, 'node_modules', 'electron', 'dist', 'electron.exe');
   const env: NodeJS.ProcessEnv = {
@@ -462,11 +534,17 @@ export function resolveWebHubLaunchCommand(
 
   const cmdWrapper = path.join(resolvedAppRoot, 'scripts', 'antifan-webhub.cmd');
   if (fs.existsSync(cmdWrapper)) {
+    if (UNSAFE_CMD_METACHAR_RE.test(resolvedAppRoot) || UNSAFE_CMD_METACHAR_RE.test(cmdWrapper)) {
+      return {
+        error: `Đường dẫn Web Hub chứa ký tự shell không an toàn khi gọi cmd.exe: '${resolvedAppRoot}'.`,
+      };
+    }
     return {
       command: 'cmd.exe',
-      args: ['/d', '/s', '/c', cmdWrapper],
+      args: ['/d', '/s', '/c', `""${cmdWrapper}""`],
       cwd: resolvedAppRoot,
       env: { ...env, ANTIFAN_APP_ROOT: resolvedAppRoot },
+      spawnOptions: { windowsVerbatimArguments: true },
     };
   }
 
@@ -515,6 +593,7 @@ async function launchWebHub(
     const child = activeSpawnLauncher(spec.command, spec.args, {
       cwd: spec.cwd,
       env: spec.env,
+      ...(spec.spawnOptions?.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     });
     child.unref?.();
     return {
@@ -546,10 +625,151 @@ export function resolveAgentOrcaTarget(agent: {
   return '';
 }
 
+function isUnsupportedAppearanceRpcError(err: unknown): boolean {
+  const code = err instanceof BridgeRpcError ? err.code : '';
+  if (code === 'CAPABILITY_NOT_FOUND' || code === 'UNKNOWN_METHOD') return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    /\b(?:CAPABILITY_NOT_FOUND|UNKNOWN_METHOD)\b/i.test(msg) ||
+    /unknown\s+(?:bridge\s+)?method/i.test(msg) ||
+    /Attachment-authenticated connections may only invoke/i.test(msg)
+  );
+}
+
+function isBridgeOfflineRpcError(err: unknown): boolean {
+  const code = err instanceof BridgeRpcError ? err.code : '';
+  if (code === 'MCP_BRIDGE_OFFLINE' || code === 'BRIDGE_UNREACHABLE' || code === 'PAIRING_UNAVAILABLE') {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\b(?:MCP_BRIDGE_OFFLINE|BRIDGE_UNREACHABLE|PAIRING_UNAVAILABLE)\b/i.test(msg);
+}
+
+type SyncTargetResult =
+  | {
+      ok: true;
+      projectId: string;
+      target: string | null;
+      syncMode: 'bridge' | 'file-offline' | 'file-fallback';
+      message: string;
+    }
+  | {
+      ok: false;
+      projectId: string;
+      error: string;
+      message: string;
+    };
+
+function formatTargetSyncSuccess(
+  target: string | null,
+  syncMode: 'bridge' | 'file-offline' | 'file-fallback',
+  projectLabel?: string,
+): string {
+  const projectSuffix = projectLabel ? ` cho project '${projectLabel}'` : '';
+  const modeNote =
+    syncMode === 'bridge'
+      ? 'Đã đồng bộ qua Bridge'
+      : syncMode === 'file-fallback'
+        ? 'Đã lưu file preferences — Bridge chưa hỗ trợ RPC đồng bộ trực tiếp'
+        : 'Đã lưu file preferences (Bridge offline)';
+  if (target === null) {
+    return `Đã gỡ cấu hình đích Element Picker${projectSuffix} (${modeNote}).`;
+  }
+  return `Đã gắn đích Element Picker '${target}'${projectSuffix} (${modeNote}).`;
+}
+
+async function syncProjectOrcaTarget(
+  dataRoot: string,
+  projectId: string,
+  target: string | null,
+  projectLabel?: string,
+): Promise<SyncTargetResult> {
+  if (!isValidProjectId(projectId)) {
+    const errMsg = `projectId không hợp lệ: '${String(projectId)}'`;
+    return { ok: false, projectId, error: errMsg, message: errMsg };
+  }
+
+  let normalizedTarget: string | null = null;
+  if (target !== null) {
+    if (!isValidOrcaTarget(target)) {
+      const errMsg = `Đích Orca '${String(target)}' không khớp ${ORCA_TARGET_PATTERN.source}`;
+      return { ok: false, projectId, error: errMsg, message: errMsg };
+    }
+    normalizedTarget = target.trim();
+  }
+
+  bridgeClient.setDataRoot(dataRoot);
+  const bridgeOnline = activeProjectAppearanceSync !== null || bridgeClient.isAlive();
+
+  if (bridgeOnline) {
+    try {
+      const syncResp = activeProjectAppearanceSync
+        ? await activeProjectAppearanceSync({ projectId, orcaTarget: normalizedTarget })
+        : await bridgeClient.setProjectAppearance({ projectId, orcaTarget: normalizedTarget });
+      if (syncResp.ok) {
+        const resolvedTarget =
+          normalizedTarget === null
+            ? null
+            : typeof syncResp.orcaTarget === 'string' && syncResp.orcaTarget.trim()
+              ? syncResp.orcaTarget.trim()
+              : normalizedTarget;
+        return {
+          ok: true,
+          projectId,
+          target: resolvedTarget,
+          syncMode: 'bridge',
+          message: formatTargetSyncSuccess(resolvedTarget, 'bridge', projectLabel),
+        };
+      }
+      const errMsg = 'Bridge từ chối cập nhật orcaTarget.';
+      return { ok: false, projectId, error: errMsg, message: errMsg };
+    } catch (err) {
+      if (isUnsupportedAppearanceRpcError(err)) {
+        const fileRes =
+          normalizedTarget === null
+            ? clearProjectOrcaTarget(dataRoot, projectId)
+            : setProjectOrcaTarget(dataRoot, projectId, normalizedTarget);
+        if (!fileRes.ok) {
+          return { ok: false, projectId, error: fileRes.error, message: fileRes.error };
+        }
+        const resolved = fileRes.orcaTarget ?? normalizedTarget;
+        return {
+          ok: true,
+          projectId,
+          target: resolved,
+          syncMode: 'file-fallback',
+          message: formatTargetSyncSuccess(resolved, 'file-fallback', projectLabel),
+        };
+      }
+      if (!isBridgeOfflineRpcError(err)) {
+        const errMsg = redactBridgeSecrets(err instanceof Error ? err.message : String(err));
+        return { ok: false, projectId, error: errMsg, message: errMsg };
+      }
+    }
+  }
+
+  const fileRes =
+    normalizedTarget === null
+      ? clearProjectOrcaTarget(dataRoot, projectId)
+      : setProjectOrcaTarget(dataRoot, projectId, normalizedTarget);
+  if (!fileRes.ok) {
+    return { ok: false, projectId, error: fileRes.error, message: fileRes.error };
+  }
+  const resolved = fileRes.orcaTarget ?? normalizedTarget;
+  return {
+    ok: true,
+    projectId,
+    target: resolved,
+    syncMode: 'file-offline',
+    message: formatTargetSyncSuccess(resolved, 'file-offline', projectLabel),
+  };
+}
+
 async function bindActiveWorkspaceAgent(orca: OrcaWorkerApi): Promise<{
   ok: boolean;
   projectId?: string;
   target?: string;
+  syncMode?: 'bridge' | 'file-offline' | 'file-fallback';
   message: string;
 }> {
   const settings = await ensureSettings(orca);
@@ -582,7 +802,12 @@ async function bindActiveWorkspaceAgent(orca: OrcaWorkerApi): Promise<{
     };
   }
 
-  const updated = setProjectOrcaTarget(settings.webHubDataRoot, match.projectId, candidateTarget);
+  const updated = await syncProjectOrcaTarget(
+    settings.webHubDataRoot,
+    match.projectId,
+    candidateTarget,
+    match.capsuleName,
+  );
   if (!updated.ok) {
     return {
       ok: false,
@@ -594,8 +819,9 @@ async function bindActiveWorkspaceAgent(orca: OrcaWorkerApi): Promise<{
   return {
     ok: true,
     projectId: match.projectId,
-    target: updated.orcaTarget ?? candidateTarget,
-    message: `Đã gắn đích Element Picker '${updated.orcaTarget}' cho project '${match.capsuleName}'.`,
+    target: updated.target ?? candidateTarget,
+    syncMode: updated.syncMode,
+    message: updated.message,
   };
 }
 
@@ -627,7 +853,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   );
 
   disposables.push(
-    orca.events.on('agent.status.changed', () => {
+    orca.events.on('agent.status.changed', (event) => {
+      clearUnlockedForAgentEvent(event);
       void buildStateSnapshot(orca, { refreshTabs: false }).then((snapshot) => {
         broadcastState(orca, snapshot);
       });
@@ -675,7 +902,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         if (!isClaudeCodeAgent(event.agent)) return undefined;
         if (!settingsCache.enforceDefaultBrowser) return undefined;
         const key = scopeKeyOf(event);
-        if (unlockedSessions.has(key)) return undefined;
+        if (isSessionUnlocked(key)) return undefined;
 
         const alive = isBridgeAlive(settingsCache.webHubDataRoot);
         const decision = evaluateToolBefore(event, {
@@ -706,7 +933,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         const code = detectAntiFanFallbackUnlock(event);
         if (!code) return;
         const key = scopeKeyOf(event);
-        unlockedSessions.set(key, { code, at: Date.now(), tool: event.tool });
+        markSessionUnlocked(key, { code, at: Date.now(), tool: event.tool });
         orca.log(`Unlocked fallback for session '${key}' after '${event.tool}' returned ${code}`);
         void buildStateSnapshot(orca, { refreshTabs: false }).then((snapshot) => {
           broadcastState(orca, snapshot);
@@ -870,14 +1097,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const settings = await ensureSettings(orca);
       const projectId = typeof input?.projectId === 'string' ? input.projectId.trim() : '';
       const target = typeof input?.target === 'string' ? input.target.trim() : '';
-      const updated = setProjectOrcaTarget(settings.webHubDataRoot, projectId, target);
+      const updated = await syncProjectOrcaTarget(settings.webHubDataRoot, projectId, target);
       await updateStatusBar(orca);
       const state = await buildStateSnapshot(orca, { refreshTabs: false });
       broadcastState(orca, state);
       if (!updated.ok) {
-        return { ok: false, projectId, error: updated.error, state };
+        return { ok: false, projectId, error: updated.error, message: updated.message, state };
       }
-      return { ok: true, projectId, target: updated.orcaTarget ?? target, state };
+      return {
+        ok: true,
+        projectId,
+        target: updated.target ?? target,
+        syncMode: updated.syncMode,
+        message: updated.message,
+        state,
+      };
     }),
   );
 
@@ -885,14 +1119,20 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     orca.panels.handle('webhub.clearOrcaTarget', async (input) => {
       const settings = await ensureSettings(orca);
       const projectId = typeof input?.projectId === 'string' ? input.projectId.trim() : '';
-      const cleared = clearProjectOrcaTarget(settings.webHubDataRoot, projectId);
+      const cleared = await syncProjectOrcaTarget(settings.webHubDataRoot, projectId, null);
       await updateStatusBar(orca);
       const state = await buildStateSnapshot(orca, { refreshTabs: false });
       broadcastState(orca, state);
       if (!cleared.ok) {
-        return { ok: false, projectId, error: cleared.error, state };
+        return { ok: false, projectId, error: cleared.error, message: cleared.message, state };
       }
-      return { ok: true, projectId, state };
+      return {
+        ok: true,
+        projectId,
+        syncMode: cleared.syncMode,
+        message: cleared.message,
+        state,
+      };
     }),
   );
 

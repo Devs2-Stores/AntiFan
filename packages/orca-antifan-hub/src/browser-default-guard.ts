@@ -6,14 +6,22 @@ export const FALLBACK_ERROR_CODES = [
   'MCP_NOT_CONNECTED',
   'BRIDGE_UNREACHABLE',
   'PAIRING_UNAVAILABLE',
+  'TERMINAL_TAB_CLOSED',
   'TARGET_STALE',
   'TARGET_REQUIRED',
   'CAPABILITY_NOT_FOUND',
+  'NO_RENDER_SURFACE',
 ] as const;
 
 export type FallbackErrorCode = (typeof FALLBACK_ERROR_CODES)[number];
 
-const FALLBACK_ERROR_RE = new RegExp(`\\b(${FALLBACK_ERROR_CODES.join('|')})\\b`);
+const FALLBACK_ERROR_CODES_PATTERN = FALLBACK_ERROR_CODES.join('|');
+const FALLBACK_ERROR_RE = new RegExp(`\\b(${FALLBACK_ERROR_CODES_PATTERN})\\b`);
+const STRUCTURED_ERROR_CODE_RE = new RegExp(`"code"\\s*:\\s*"(${FALLBACK_ERROR_CODES_PATTERN})"`);
+const LEADING_ERROR_LINE_RE = new RegExp(
+  `^(?:Error:\\s*(${FALLBACK_ERROR_CODES_PATTERN})\\b|(${FALLBACK_ERROR_CODES_PATTERN})\\s*:)`,
+  'm',
+);
 
 const ORCA_BROWSER_SINGLE_SUBCOMMANDS = new Set([
   'goto',
@@ -42,6 +50,8 @@ const ORCA_BROWSER_SINGLE_SUBCOMMANDS = new Set([
   'network',
   'back',
   'reload',
+  'inserttext',
+  'mouse',
 ]);
 
 const ORCA_TAB_SUBCOMMANDS = new Set([
@@ -73,7 +83,7 @@ const ORCA_GLOBAL_VALUE_FLAGS = new Set([
 
 const ENV_VAR_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=.*/;
 const ALLOW_BYPASS_TOKEN_RE = /^(?:export\s+|set\s+)?ANTIFAN_ALLOW_ORCA_BROWSER=1$/i;
-const POWERSHELL_BYPASS_RE = /\$env:ANTIFAN_ALLOW_ORCA_BROWSER\s*=\s*['"]?1['"]?/i;
+const POWERSHELL_BYPASS_RE = /^\$env:ANTIFAN_ALLOW_ORCA_BROWSER\s*=\s*['"]?1['"]?$/i;
 
 export function isClaudeCodeAgent(agent: unknown): boolean {
   if (typeof agent !== 'string') return false;
@@ -192,6 +202,16 @@ function tokenizeShell(command: string): ShellToken[] {
       continue;
     }
 
+    if (ch === '#' && !hasToken) {
+      while (i < command.length && command[i] !== '\n') {
+        i += 1;
+      }
+      if (command[i] === '\n') {
+        tokens.push({ value: ';', quoted: false, isSeparator: true });
+      }
+      continue;
+    }
+
     if (ch === ';' || ch === '\n' || ch === '\r') {
       flush();
       tokens.push({ value: ';', quoted: false, isSeparator: true });
@@ -253,11 +273,23 @@ function executableBasename(rawToken: string): string {
 }
 
 function isOrcaExecutable(rawToken: string): boolean {
-  const base = executableBasename(rawToken);
+  const cleaned = rawToken.trim().replace(/^['"]+|['"]+$/g, '');
+  if (!cleaned) return false;
+  if (
+    /^\$(?:\{?ORCA_CLI_COMMAND\}?|env:ORCA_CLI_COMMAND)$/i.test(cleaned) ||
+    /^%ORCA_CLI_COMMAND%$/i.test(cleaned)
+  ) {
+    return true;
+  }
+  const base = executableBasename(cleaned);
   return base === 'orca' || base === 'orca.exe' || base === 'orca.cmd' || base === 'orca.bat';
 }
 
 function hasBypassInTokens(tokens: readonly ShellToken[]): boolean {
+  const joined = tokens.map((t) => t.value).join(' ').trim();
+  if (POWERSHELL_BYPASS_RE.test(joined)) {
+    return true;
+  }
   for (let i = 0; i < tokens.length; i += 1) {
     const val = tokens[i]?.value ?? '';
     if (ALLOW_BYPASS_TOKEN_RE.test(val) || POWERSHELL_BYPASS_RE.test(val)) {
@@ -415,7 +447,7 @@ function detectOrcaBrowserCommandInternal(
       if (
         segCmd === 'export' ||
         segCmd === 'set' ||
-        POWERSHELL_BYPASS_RE.test(seg.map((t) => t.value).join(' '))
+        POWERSHELL_BYPASS_RE.test(seg.map((t) => t.value).join(' ').trim())
       ) {
         sessionBypass = true;
       }
@@ -521,15 +553,65 @@ export function extractOutputText(output: unknown, depth = 0): string {
   return String(output);
 }
 
+function inspectErrorFlag(
+  output: unknown,
+  eventIsError: unknown,
+  eventError: unknown,
+): 'error' | 'explicit_ok' | 'unknown' {
+  if (eventIsError === true) return 'error';
+  if (eventError !== undefined && eventError !== null && eventError !== false && eventError !== '') {
+    return 'error';
+  }
+  if (output && typeof output === 'object' && !Array.isArray(output)) {
+    const rec = output as Record<string, unknown>;
+    if (rec.isError === true || rec.ok === false || rec.success === false) {
+      return 'error';
+    }
+    if (rec.error !== undefined && rec.error !== null && rec.error !== false && rec.error !== '') {
+      return 'error';
+    }
+    if (rec.isError === false || rec.ok === true || rec.success === true) {
+      return 'explicit_ok';
+    }
+  }
+  return 'unknown';
+}
+
 export function detectAntiFanFallbackUnlock(event: {
   agent: string;
   tool: string;
   output?: unknown;
+  isError?: unknown;
+  error?: unknown;
 }): FallbackErrorCode | null {
   if (!isClaudeCodeAgent(event.agent)) return null;
   if (!isAntiFanMcpTool(event.tool)) return null;
+
+  const flag = inspectErrorFlag(event.output, event.isError, event.error);
+  if (flag === 'explicit_ok') return null;
+
   const text = extractOutputText(event.output);
   if (!text) return null;
-  const match = FALLBACK_ERROR_RE.exec(text);
-  return match ? (match[1] as FallbackErrorCode) : null;
+
+  if (flag === 'error') {
+    const match = FALLBACK_ERROR_RE.exec(text);
+    return match ? (match[1] as FallbackErrorCode) : null;
+  }
+
+  if (event.output && typeof event.output === 'object' && !Array.isArray(event.output)) {
+    const rec = event.output as Record<string, unknown>;
+    if (typeof rec.code === 'string') {
+      const codeMatch = FALLBACK_ERROR_RE.exec(rec.code);
+      if (codeMatch?.[1] && rec.code.trim() === codeMatch[1]) {
+        return codeMatch[1] as FallbackErrorCode;
+      }
+    }
+  }
+
+  const structured = STRUCTURED_ERROR_CODE_RE.exec(text);
+  if (structured?.[1]) return structured[1] as FallbackErrorCode;
+
+  const leading = LEADING_ERROR_LINE_RE.exec(text);
+  const code = leading?.[1] ?? leading?.[2];
+  return code ? (code as FallbackErrorCode) : null;
 }

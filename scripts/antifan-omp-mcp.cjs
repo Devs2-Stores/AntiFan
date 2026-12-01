@@ -3658,7 +3658,8 @@ function coreAcceptedFieldsNote(method, row, params) {
 const CAPABILITY_ERROR_HINTS = Object.freeze({
   'anti.agent.file_upload': 'Hint: pass filePaths: string[] (non-empty array of local file paths; aliases: files, paths) and refOrSelector (aliases: ref, selector).',
 });
-async function invoke(method, params = {}, callerRequestId, meta) {
+async function invoke(rawMethod, params = {}, callerRequestId, meta) {
+  const method = resolveCanonicalToolName(rawMethod);
   // terminal.write has no submit flag. Dropping it silently would type the text and send no
   // Enter, so the call is refused before any alias or dispatch, naming the forms that do submit.
   if (method === 'terminal.write' && params && typeof params === 'object' && Object.prototype.hasOwnProperty.call(params, 'submit')) {
@@ -4658,7 +4659,7 @@ let server = null;
 
 function createMcpServer() {
   const mcpServer = new LiteMcpServer({ name: 'antifan-omp', version: '1.0.0' }, { capabilities: { tools: {} } });
-  mcpServer.setRequestHandler('tools/list', listTools);
+  mcpServer.setRequestHandler('tools/list', (req, extra) => listTools(req, extra, mcpServer));
   mcpServer.setRequestHandler('tools/call', callTool);
   return mcpServer;
 }
@@ -4693,7 +4694,8 @@ const ACTION_OUTCOME_FLAG = Object.freeze({
 });
 
 function actionOutcomeFailed(name, data) {
-  const flag = ACTION_OUTCOME_FLAG[CAPABILITY_MAP[name] || name];
+  const canonical = resolveCanonicalToolName(name);
+  const flag = ACTION_OUTCOME_FLAG[CAPABILITY_MAP[canonical] || canonical];
   return Boolean(flag && data && typeof data === 'object' && data[flag] === false);
 }
 
@@ -4755,7 +4757,39 @@ function aliasPropertySpec(kind) {
   if (kind === 'boolean|string') return { anyOf: [{ type: 'boolean' }, { type: 'string' }] };
   return { type: 'string' };
 }
-function publishedTool([name, description, properties, required, forms]) {
+// Some MCP hosts (such as Antigravity / Agy CLI) validate tool names against
+// `^[a-zA-Z0-9_-]{1,64}$` and drop every dotted capability name at session start.
+// Build a collision-free reverse lookup so underscored names can be published to
+// those clients and mapped back to their canonical dotted names on tools/call.
+const SAFE_TOOL_NAME_TO_CANONICAL = (() => {
+  const map = new Map();
+  for (const [name] of definitions) {
+    const safe = name.replace(/\./g, '_');
+    if (safe !== name && !map.has(safe)) map.set(safe, name);
+  }
+  return map;
+})();
+
+const SAFE_TOOL_NAME_CLIENT_RE = /antigravity|jetski|gemini|codeium|windsurf|\bagy\b/i;
+
+function resolveCanonicalToolName(name) {
+  if (typeof name !== 'string') return name;
+  return SAFE_TOOL_NAME_TO_CANONICAL.get(name) || name;
+}
+
+function shouldUseSafeToolNames(targetServer = server) {
+  const mode = String(process.env.ANTIFAN_MCP_TOOL_NAMING || '').trim().toLowerCase();
+  if (mode === 'underscore' || mode === 'safe') return true;
+  if (mode === 'dotted' || mode === 'canonical') return false;
+  if (process.argv.includes('--safe-tool-names')) return true;
+  const activeServer = targetServer || server;
+  const clientName = activeServer && typeof activeServer.getClientVersion === 'function'
+    ? activeServer.getClientVersion()?.name
+    : undefined;
+  return typeof clientName === 'string' && SAFE_TOOL_NAME_CLIENT_RE.test(clientName);
+}
+
+function publishedTool([name, description, properties, required, forms], useSafeNames = false) {
   const aliases = PARAMETER_ALIASES[name] || [];
   const relaxations = PUBLISH_RELAXATIONS[name] || {};
   const published = { ...properties };
@@ -4776,7 +4810,7 @@ function publishedTool([name, description, properties, required, forms]) {
     }).join(', ') + '.';
   const annotations = MCP_ANNOTATIONS[name];
   return {
-    name,
+    name: useSafeNames ? name.replace(/\./g, '_') : name,
     description: description + argumentFormsNote(forms) + requiredNote,
     inputSchema: {
       type: 'object',
@@ -4787,7 +4821,7 @@ function publishedTool([name, description, properties, required, forms]) {
   };
 }
 
-async function listTools() {
+async function listTools(_request, _extra, targetServer) {
   const allowedCaps = resolveAllowedCapabilities();
   const forbiddenCaps = resolveForbiddenCapabilities();
   const includeTerminalTools = hasAntiFanTerminalContext();
@@ -4798,8 +4832,9 @@ async function listTools() {
     }
     return true;
   });
+  const useSafeNames = shouldUseSafeToolNames(targetServer);
   return {
-    tools: filteredDefs.map(publishedTool),
+    tools: filteredDefs.map((def) => publishedTool(def, useSafeNames)),
   };
 }
 
@@ -4816,7 +4851,8 @@ const EVALUATE_ENVELOPE_TOOLS = new Set([
 ]);
 
 function isEvaluateTool(name) {
-  return EVALUATE_ENVELOPE_TOOLS.has(name) || EVALUATE_ENVELOPE_TOOLS.has(CAPABILITY_MAP[name]);
+  const canonical = resolveCanonicalToolName(name);
+  return EVALUATE_ENVELOPE_TOOLS.has(canonical) || EVALUATE_ENVELOPE_TOOLS.has(CAPABILITY_MAP[canonical]);
 }
 
 function evaluateValueType(value) {
@@ -4900,7 +4936,8 @@ async function runCallTool(request, extra, meta) {
     const callerRequestId = extra && (typeof extra.requestId === 'string' || typeof extra.requestId === 'number')
       ? String(extra.requestId)
       : undefined;
-    const data = await invoke(request.params.name, request.params.arguments || {}, callerRequestId, meta);
+    const canonicalName = resolveCanonicalToolName(request.params.name);
+    const data = await invoke(canonicalName, request.params.arguments || {}, callerRequestId, meta);
     if (!bootstrap || !bootstrap.secret) {
       bootstrap = getBootstrap();
     }
@@ -4911,13 +4948,13 @@ async function runCallTool(request, extra, meta) {
       return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
     }
     // For stat tools, directly return raw ArtifactRef metadata without hydration
-    const isStat = request.params.name === 'anti.artifact.stat' ||
-      request.params.name === 'artifact.stat' ||
-      request.params.name === 'artifact_stat';
+    const isStat = canonicalName === 'anti.artifact.stat' ||
+      canonicalName === 'artifact.stat' ||
+      canonicalName === 'artifact_stat';
     if (isStat) {
       return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
     }
-    if (isEvaluateTool(request.params.name)) {
+    if (isEvaluateTool(canonicalName)) {
       return { content: [{ type: 'text', text: JSON.stringify(wrapEvaluateResult(data)) }] };
     }
 
@@ -4927,11 +4964,11 @@ async function runCallTool(request, extra, meta) {
     const ref = data && typeof data === 'object' && data.artifactRef && typeof data.artifactRef === 'object'
       ? data.artifactRef
       : data;
-    const isScreenshotCapability = request.params.name === 'anti.screenshot.viewport' ||
-      request.params.name === 'antifan_screenshot' ||
-      request.params.name === 'anti.screenshot.full_page' ||
-      request.params.name === 'anti.screenshot.fullpage' ||
-      request.params.name === 'antifan_screenshot_full_page';
+    const isScreenshotCapability = canonicalName === 'anti.screenshot.viewport' ||
+      canonicalName === 'antifan_screenshot' ||
+      canonicalName === 'anti.screenshot.full_page' ||
+      canonicalName === 'anti.screenshot.fullpage' ||
+      canonicalName === 'antifan_screenshot_full_page';
 
     // Handle ArtifactRef resolution from ArtifactStore for content-fetching capabilities
     if (ref && typeof ref === 'object' && typeof ref.id === 'string' && ref.id.startsWith('artifact-')) {
@@ -5007,7 +5044,7 @@ async function runCallTool(request, extra, meta) {
     }
 
     return {
-      ...(actionOutcomeFailed(request.params.name, data) ? { isError: true } : {}),
+      ...(actionOutcomeFailed(canonicalName, data) ? { isError: true } : {}),
       content: [{ type: 'text', text: typeof data === 'string' ? data : JSON.stringify(data) }],
     };
   } catch (error) {
@@ -5167,6 +5204,8 @@ module.exports = {
   recordClientFailure,
   bridgeClientFailuresPath,
   listTools,
+  resolveCanonicalToolName,
+  shouldUseSafeToolNames,
   hasAntiFanTerminalContext,
   isTerminalToolName,
   actionOutcomeFailed,
