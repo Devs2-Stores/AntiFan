@@ -35,6 +35,7 @@ import { crossCheckRound } from "./evidence-xcheck.mjs";
 import { blockWarning, defaultAuthDb, defaultConfigFile, isIdeSuffixRoute, providerBlock, resolveWorkerModel } from "./worker-model.mjs";
 import { AGY_DEFAULT_CATALOG, catalogEntry, catalogFile, EFFORT_LEVELS, escalateTier, failSuggestion, loadCatalog, paneChoice, resolveAgyChoice, resolveChoice, TIER_ORDER, WORKER_CLIS } from "./worker-catalog.mjs";
 import { evidenceRecord, evidenceRefusals, loadEvidence, ownerQuoteProblem, scanCliApprovals } from "./qa-gates.mjs";
+import { createGate, formatGateSummary, gateBlockCheck, gateResolveHint, gatesOf, listGatesForJobs, pendingGatesOf, resolveGate } from "./job-gates.mjs";
 import { index as shopFolderIndex } from "./shop-folder-index.mjs";
 import { workerTurnState } from "./worker-status.mjs";
 import { RestoreError, runRestore } from "./round-restore.mjs";
@@ -50,7 +51,7 @@ const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
 const DEFAULT_DATA_ROOT = "E:/Work/.antifan-data";
 const JOB_SCHEMA = "leader-job/1";
 const HOST = "Taiz";
-const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "dry-run", "ignore-deps", "no-snapshot", "idle", "busy", "send"]);
+const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "dry-run", "ignore-deps", "no-snapshot", "idle", "busy", "send", "approve", "reject"]);
 const VERIFY_KINDS = ["sheet", "dashboard", "storefront", "adhoc"];
 const VERIFY_STATUSES = ["PASS", "WARN", "FAIL", "UNREADABLE"];
 const PROBES = { themeId: "themeId.js", overflow: "overflow.js", "element-rect": "element-rect.js", "dashboard-issue": "dashboard-issue.js", "trello-card": "trello-card.js", "telegram-otp": "telegram-otp.js" };
@@ -323,6 +324,13 @@ Commands
        are still not forced).
   lessons  List the PENDING lesson candidates that closing jobs stored in AntiFan Core (LEADER_LEARN=off disables learning).
   approve --job DIR [--allow-outstanding] [--force] [--request-id ID]  User said yes: state=user-approved; mints the one-time close token.
+  gate-create --job DIR --title "<text>" [--blocks dispatch|close]
+       Add a pending approval gate (g-<n>) to job.json.gates. --blocks defaults to dispatch; dispatch (blocks=dispatch)
+       and close (blocks=close) are refused (exit 4) while any matching gate is pending.
+  gate-resolve --job DIR --id g-<n> --approve|--reject --owner-quote "<owner's words>"
+       Resolve a pending gate with the owner's explicit quote (required, 1-500 chars on one line).
+  gates [--job DIR|--leader TERMINAL] [--all]
+       List gates for one job or across a Leader's open jobs (pending first; --all includes closed jobs).
   close --job DIR [--without-done] [--force] [--keep-workers] [--request-id ID]  state=closed (needs approval and a verified close round).
        Refused (exit 4) while any worker terminal of the job is still open: terminal.close each first, then close.
        --keep-workers leaves them open on purpose; job.json then records workersKept, so status and the stop hook stop flagging them.
@@ -1289,6 +1297,8 @@ async function cmdDispatch(flags) {
   const n = job.rounds.length + 1;
   const kind = one(flags, "kind") || (n === 1 ? "work" : "followup");
   if (!["work", "followup", "close", "review"].includes(kind)) throw new CliError(EXIT.USAGE, "--kind must be work, followup, close or review");
+  const gateBlocked = gateBlockCheck(job, "dispatch", dir, `node ${fwd(path.join(HERE, "leader-job.mjs"))}`);
+  if (gateBlocked) throw new CliError(EXIT.REFUSED, gateBlocked.error, { pendingGates: gateBlocked.pendingGates, next: gateBlocked.next });
   const cli = String(one(flags, "cli") || "omp").toLowerCase();
   if (!WORKER_CLIS.includes(cli)) throw new CliError(EXIT.USAGE, `--cli must be ${WORKER_CLIS.join(" or ")}`);
   const isAgy = cli === "agy";
@@ -3126,9 +3136,12 @@ export function nextCommands(job, dir) {
   const last = job.rounds.at(-1);
   const n = last?.n ?? 1;
   const adhoc = job.subject?.kind === "adhoc";
+  const gateHints = (blocks) => pendingGatesOf(job, blocks).map((g) => gateResolveHint(g, dir, cli));
   const record = (round, kinds) => kinds.map((k) => `${cli} record --job ${D} --round ${round} --kind ${k} --status PASS|WARN|FAIL|UNREADABLE${k === "storefront" || k === "dashboard" ? " --evidence <file of your measurement>" : ""}${k === "sheet" ? "   # PASS|WARN only after verify-sheet, or with --override-reason" : ""}`);
   switch (job.state) {
     case "open": {
+      const g = gateHints("dispatch");
+      if (g.length) return g;
       const ds = depState(dir);
       if (!ds.ready) {
         const out = ds.blocking.map((b) =>
@@ -3158,18 +3171,32 @@ export function nextCommands(job, dir) {
     case "needs_input":
       return [`${cli} answer --job ${D} --text "<your decision, or the owner's answer on a stop condition>" [--choice "<one of needsInput.options>"]`];
     case "worker_dead": {
+      const g = gateHints("dispatch");
+      if (g.length) return g;
       const kind = last?.kind === "close" && job.approvedAt ? " --kind close" : "";
       const out = [`${cli} dispatch --job ${D} --worker <fresh TERMINAL>${kind}`];
       out.push(adhoc ? `${cli} close --job ${D} --force   # only once the user says the work stops` : `${cli} status --job ${D}`);
       return out;
     }
-    case "verified":
+    case "verified": {
+      if (adhoc) {
+        const g = gateHints("close");
+        if (g.length) return g;
+      }
       return [`${cli} approve --job ${D}   # only after the user's explicit yes`];
+    }
     case "user-approved": {
-      if (last?.kind === "close" && last.deadAt) return [`${cli} dispatch --job ${D} --worker <fresh TERMINAL> --kind close`];
+      if (last?.kind === "close" && last.deadAt) {
+        const g = gateHints("dispatch");
+        return g.length ? g : [`${cli} dispatch --job ${D} --worker <fresh TERMINAL> --kind close`];
+      }
       if (last?.kind === "close" && last.settledAt && !last.report?.valid) return [`${cli} validate-report --job ${D} --round ${last.n}`];
-      if (job.closeVerifiedAt || adhoc) return [`${cli} close --job ${D}`];
-      return [`${cli} dispatch --job ${D} --worker <TERMINAL> --kind close`];
+      if (job.closeVerifiedAt || adhoc) {
+        const g = gateHints("close");
+        return g.length ? g : [`${cli} close --job ${D}`];
+      }
+      const g = gateHints("dispatch");
+      return g.length ? g : [`${cli} dispatch --job ${D} --worker <TERMINAL> --kind close`];
     }
     default:
       return [`${cli} status --job ${D}`];
@@ -3224,15 +3251,18 @@ function cmdNext(flags) {
   const needsInput = job.state === "needs_input" && last?.report?.needsInput ? last.report.needsInput : null;
   const ds = job.state !== "closed" ? depState(dir) : { ready: true, blocking: [] };
   const blockedOpen = job.state === "open" && !ds.ready ? `blocked by unfinished deps: ${blockingSummary(ds.blocking)}${overrideSuffix(job)}` : null;
+  const pendingGates = job.state === "closed" ? [] : pendingGatesOf(job);
+  const baseBlocking = finishedUnsettled(job, runsDir) ?? blockedOpen ?? `${blockingText(job)}${overrideSuffix(job)}`;
   emit({
     cmd: "next",
     ok: true,
     job: job.job,
     jobDir: fwd(dir),
     state: job.state,
-    blocking: finishedUnsettled(job, runsDir) ?? blockedOpen ?? `${blockingText(job)}${overrideSuffix(job)}`,
+    blocking: pendingGates.length ? `${formatGateSummary(pendingGates)} | ${baseBlocking}` : baseBlocking,
     next: nextCommands(job, dir),
     ...(ds.blocking.length ? { blockingDeps: ds.blocking } : {}),
+    ...(pendingGates.length ? { pendingGates } : {}),
     ...(last ? { lastRound: { n: last.n, kind: last.kind, worker: last.worker?.terminal ?? null, reportStatus: last.report?.status ?? null, deadWhy: last.deadWhy ?? null } } : {}),
     ...(needsInput ? { needsInput } : {}),
   });
@@ -3280,6 +3310,8 @@ function cmdStatus(flags) {
     listed += 1;
     leaked += leaks.length;
     const last = job.rounds.at(-1);
+    const pendingGates = job.state === "closed" ? [] : pendingGatesOf(job);
+    const baseBlocking = job.state === "closed" && leaks.length ? `close the leaked worker terminals: ${leaks.map((w) => w.terminal).join(", ")}` : finishedUnsettled(job, runsDir) ?? `${blockingText(job)}${overrideSuffix(job)}`;
     emit({
       cmd: "status",
       job: job.job,
@@ -3298,7 +3330,8 @@ function cmdStatus(flags) {
       })(),
       lastSettledAt: [...job.rounds].reverse().find((r) => r.settledAt)?.settledAt ?? null,
       lastWorker: last?.worker.terminal ?? null,
-      blocking: job.state === "closed" && leaks.length ? `close the leaked worker terminals: ${leaks.map((w) => w.terminal).join(", ")}` : finishedUnsettled(job, runsDir) ?? `${blockingText(job)}${overrideSuffix(job)}`,
+      blocking: pendingGates.length ? `${formatGateSummary(pendingGates)} | ${baseBlocking}` : baseBlocking,
+      ...(pendingGates.length ? { pendingGates } : {}),
       nextReportPath: reportPathFor(dir, job, job.rounds.length + 1),
       ...(overridesOf(job).length ? { overrides: overridesOf(job) } : {}),
       ...(job.rounds.some((r) => r.skipTokenProbe) ? { tokenProbeSkips: job.rounds.filter((r) => r.skipTokenProbe).map((r) => ({ round: r.n, ...r.skipTokenProbe })) } : {}),
@@ -3368,6 +3401,8 @@ function cmdClose(flags) {
   if (reqCtx.replayed) return EXIT.OK;
   const force = one(flags, "force") === true;
   const cli = `node ${fwd(path.join(HERE, "leader-job.mjs"))}`;
+  const gateBlocked = gateBlockCheck(job, "close", dir, cli);
+  if (gateBlocked) throw new CliError(EXIT.REFUSED, gateBlocked.error, { pendingGates: gateBlocked.pendingGates, next: gateBlocked.next });
   if (!force) {
     if (job.subject.kind === "adhoc") {
       if (job.state === "worker_dead") {
@@ -3430,6 +3465,47 @@ function cmdClose(flags) {
   return EXIT.OK;
 }
 
+function throwGateResult(res) {
+  throw new CliError(res.code === "REFUSED" ? EXIT.REFUSED : EXIT.USAGE, res.error);
+}
+
+function cmdGateCreate(flags) {
+  const { dir, job } = loadJob(flags);
+  const res = createGate(job, { title: one(flags, "title"), blocks: one(flags, "blocks") });
+  if (!res.ok) throwGateResult(res);
+  saveJob(dir, job);
+  emit({ cmd: "gate-create", ok: true, job: job.job, jobDir: fwd(dir), gate: res.gate, pendingGates: res.pendingGates });
+  return EXIT.OK;
+}
+
+function cmdGateResolve(flags) {
+  const { dir, job } = loadJob(flags);
+  const res = resolveGate(job, {
+    id: one(flags, "id"),
+    approve: one(flags, "approve") === true,
+    reject: one(flags, "reject") === true,
+    ownerQuote: one(flags, "owner-quote"),
+  });
+  if (!res.ok) throwGateResult(res);
+  saveJob(dir, job);
+  emit({ cmd: "gate-resolve", ok: true, job: job.job, jobDir: fwd(dir), gate: res.gate, pendingGates: res.pendingGates });
+  return EXIT.OK;
+}
+
+function cmdGates(flags) {
+  if (one(flags, "job") !== undefined) {
+    const { dir, job } = loadJob(flags);
+    const list = gatesOf(job);
+    emit({ cmd: "gates", ok: true, job: job.job, jobDir: fwd(dir), state: job.state, gates: list, pending: pendingGatesOf(job).length, total: list.length });
+    return EXIT.OK;
+  }
+  const leader = one(flags, "leader") || process.env.ANTIFAN_TERMINAL_SESSION_ID;
+  if (!leader) throw new CliError(EXIT.USAGE, "pass --job DIR, --leader TERMINAL or set ANTIFAN_TERMINAL_SESSION_ID");
+  const res = listGatesForJobs(readLeaderJobs(leader), { includeClosed: one(flags, "all") === true });
+  emit({ cmd: "gates", ok: true, leader, ...res });
+  return EXIT.OK;
+}
+
 function cmdNeedsMe(flags) {
   const leader = one(flags, "leader") || process.env.ANTIFAN_TERMINAL_SESSION_ID;
   if (!leader) throw new CliError(EXIT.USAGE, "pass --leader TERMINAL or set ANTIFAN_TERMINAL_SESSION_ID");
@@ -3448,7 +3524,7 @@ function cmdNeedsMe(flags) {
     if (pendingLessons.message) process.stdout.write(`${pendingLessons.message}\n`);
     return EXIT.OK;
   }
-  emit({ cmd: "needs-me", ok: true, rows: enriched.rows, needsMe: enriched.needsMe, groups: enriched.groups, questions: enriched.questions, text: enriched.text, pendingLessons });
+  emit({ cmd: "needs-me", ok: true, rows: enriched.rows, needsMe: enriched.needsMe, groups: enriched.groups, questions: enriched.questions, pendingGates: enriched.pendingGates, text: enriched.text, pendingLessons });
   return EXIT.OK;
 }
 
@@ -3819,6 +3895,9 @@ const COMMANDS = {
   "verify-adhoc": cmdVerifyAdhoc,
   status: cmdStatus,
   approve: cmdApprove,
+  "gate-create": cmdGateCreate,
+  "gate-resolve": cmdGateResolve,
+  gates: cmdGates,
   close: cmdClose,
   "needs-me": cmdNeedsMe,
   ready: cmdReady,
@@ -3829,12 +3908,14 @@ const COMMANDS = {
 };
 
 /** Commands whose state or flag refusals print the exact command that works now (`next:` line and JSON `next` field). */
-const NEXT_HINT_COMMANDS = new Set(["record", "approve", "close", "dispatch", "validate-report", "fill-task", "restore", "deps", "reply"]);
+const NEXT_HINT_COMMANDS = new Set(["record", "approve", "gate-create", "gate-resolve", "close", "dispatch", "validate-report", "fill-task", "restore", "deps", "reply"]);
 
 /** The command shape to retype when a flag was wrong, so the option names never have to be guessed. */
 const COMMAND_FORMS = {
   record: "record --job DIR --round N --kind dashboard|storefront|sheet|adhoc --status PASS|WARN|FAIL|UNREADABLE [--note TEXT] [--evidence FILE]... [--override-reason TEXT]",
   approve: "approve --job DIR [--allow-outstanding]   # only after the user's explicit yes",
+  "gate-create": 'gate-create --job DIR --title "<text>" [--blocks dispatch|close]',
+  "gate-resolve": 'gate-resolve --job DIR --id g-<n> --approve|--reject --owner-quote "<owner\'s words>"',
   close: "close --job DIR [--without-done] [--keep-workers]",
   dispatch: "dispatch --job DIR --worker TERMINAL [--kind work|followup|close|review] [--prompt FILE] [--cwd DIR] [--files \"p1,p2\"] [--snapshot-max-mb N] [--no-snapshot --reason \"<why>\"] [--skip-token-probe] [--ignore-deps --reason TEXT] [--allow-ide-suffix-model]",
   "validate-report": "validate-report --job DIR [--round N]",
