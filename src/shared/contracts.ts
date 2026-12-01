@@ -44,7 +44,7 @@ export interface AntiFanTab {
    */
   popupOf?: string;
   ephemeral?: boolean;
-  /** Set when the user pins this tab so automated worker-tab cleanup never closes it. */
+  /** Set when the user pins this tab: automated worker-tab cleanup never closes it and idle discard skips it. */
   pinned?: boolean;
   /**
    * Set while the tab's WebContentsViews are destroyed to reclaim the renderer.
@@ -52,8 +52,6 @@ export interface AntiFanTab {
    * views on first touch. History back/forward is NOT restored.
    */
   hibernated?: boolean;
-  /** User-pinned tab; excluded from automatic idle discard. */
-  pinned?: boolean;
   /** Wall time the tab last was active or saw user input; 0/absent = never. */
   lastActiveAt?: number;
   splitMode?: boolean;
