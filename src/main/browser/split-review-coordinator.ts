@@ -700,6 +700,9 @@ export function sanitizeTabForPersistence(tab: AntiFanTab): Partial<AntiFanTab> 
   if (isValidCookieJarName(tab.cookieJar)) {
     clean.cookieJar = tab.cookieJar;
   }
+  if (tab.pinned === true) {
+    clean.pinned = true;
+  }
   if (tab.splitMode) {
     clean.splitMode = true;
     clean.splitDesktopPresetId = tab.splitDesktopPresetId || DEFAULT_SPLIT_DESKTOP_PRESET;
@@ -733,6 +736,7 @@ export function migratePersistedTab(raw: Partial<AntiFanTab> | null | undefined)
     userAgentMode: raw.userAgentMode === 'native' ? 'native' : (raw.userAgentMode === 'clean' ? 'clean' : undefined),
     // A row that carries a malformed jar name restores into the shared jar rather than a made-up one.
     cookieJar: isValidCookieJarName(raw.cookieJar) ? raw.cookieJar : undefined,
+    ...(raw.pinned === true ? { pinned: true } : {}),
   };
   if (raw.splitMode === true) {
     result.splitMode = true;

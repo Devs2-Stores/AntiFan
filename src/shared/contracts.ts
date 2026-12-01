@@ -52,6 +52,8 @@ export interface AntiFanTab {
    * views on first touch. History back/forward is NOT restored.
    */
   hibernated?: boolean;
+  /** User-pinned tab; excluded from automatic idle discard. */
+  pinned?: boolean;
   /** Wall time the tab last was active or saw user input; 0/absent = never. */
   lastActiveAt?: number;
   splitMode?: boolean;
