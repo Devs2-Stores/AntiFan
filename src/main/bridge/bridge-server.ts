@@ -36,7 +36,7 @@ import {
 } from './bridge-health';
 import { CapabilityTransportAdapter, describeRelayedFailure } from '../tools/capability-transport';
 import { resolveHomeBaseTerminal, isLiveSplitOf, liveSplitParentOf } from '../tools/terminal-capabilities';
-import { CapabilityRequestContext, CapabilityError, BrowserTarget, RuntimeLease, ArtifactRef, ClientInvocationIntent, makeControlPlaneId, hashSecret, verifySecret } from '../../shared/control-plane-contracts';
+import { CapabilityRequestContext, CapabilityError, CONTROL_PLANE_DEFAULT_PROJECT_ID, BrowserTarget, RuntimeLease, ArtifactRef, ClientInvocationIntent, makeControlPlaneId, hashSecret, verifySecret } from '../../shared/control-plane-contracts';
 import { AttachmentRegistry, type PageCloseAdmission } from '../run/attachment-registry';
 import { SessionCapabilityFilter, isCapabilityNamePermitted } from '../tools/capability-catalogue';
 import { enforceProtectedDirectoryDacl, resolveCurrentUserSid, applyProtectedPathsDacl } from '../security/windows-acl';
@@ -2742,6 +2742,10 @@ export class BridgeServer {
             const terminalGen = typeof p.terminalGeneration === 'string' || typeof p.terminalGeneration === 'number' ? p.terminalGeneration : undefined;
             let tabId = typeof p.tabId === 'string' && p.tabId.trim() ? p.tabId.trim() : undefined;
             const requestProjectId = typeof p.projectId === 'string' && p.projectId.trim() ? p.projectId.trim() : undefined;
+            const requestWorkspaceId = typeof p.workspaceId === 'string' && p.workspaceId.trim() ? p.workspaceId.trim() : undefined;
+            const requestCwd = typeof p.cwd === 'string' && p.cwd.trim() ? p.cwd.trim() : undefined;
+            let effectiveProjectId = requestProjectId;
+            let effectiveWorkspaceId = requestWorkspaceId;
             const wantsVisibleTab = Boolean(p.userFacing ?? p.interactive ?? false);
             // Every mint/lookup below runs on the host that owns the terminal or the
             // attachment's bound tab — never the construction host. The resolved host and
@@ -2841,9 +2845,115 @@ export class BridgeServer {
                   mintTarget = await this.resolveMintTarget({ boundTabId: ownTabId });
                   tabId = ownTabId;
                 } else {
-                  // A fresh provision pins the capsule the caller's project claim resolves
-                  // to — validated by the resolver, so an unknown/ambiguous claim pins nothing.
-                  mintTarget = await this.resolveMintTarget({ projectId: requestProjectId });
+                  const registry = this.attachmentRegistry || this.controlPlaneRuntime?.runs?.attachments;
+                  const boundRecord = boundAttachmentId && registry ? registry.getRecord(boundAttachmentId) : undefined;
+                  if (boundRecord?.projectId && requestProjectId && requestProjectId !== boundRecord.projectId) {
+                    throw new CapabilityError(
+                      'PROJECT_MISMATCH',
+                      `Requested project '${requestProjectId}' conflicts with bound attachment project '${boundRecord.projectId}'`,
+                      { requestedProjectId: requestProjectId, attachmentProjectId: boundRecord.projectId }
+                    );
+                  }
+                  if (boundRecord?.workspaceId && requestWorkspaceId && requestWorkspaceId !== boundRecord.workspaceId) {
+                    throw new CapabilityError(
+                      'WORKSPACE_MISMATCH',
+                      `Requested workspace '${requestWorkspaceId}' conflicts with bound attachment workspace '${boundRecord.workspaceId}'`,
+                      { requestedWorkspaceId: requestWorkspaceId, attachmentWorkspaceId: boundRecord.workspaceId }
+                    );
+                  }
+
+                  let mintProjectId: string | undefined = requestProjectId === CONTROL_PLANE_DEFAULT_PROJECT_ID ? undefined : requestProjectId;
+                  if (typeof this.controlPlaneRuntime.resolveWorkspaceForSession === 'function') {
+                    if (requestCwd) {
+                      const cwdWorkspace = this.controlPlaneRuntime.resolveWorkspaceForSession({ cwd: requestCwd });
+                      if (requestProjectId && requestProjectId !== cwdWorkspace.projectId) {
+                        throw new CapabilityError(
+                          'PROJECT_MISMATCH',
+                          `Requested project '${requestProjectId}' conflicts with cwd project '${cwdWorkspace.projectId}'`,
+                          { requestedProjectId: requestProjectId, cwdProjectId: cwdWorkspace.projectId, cwd: requestCwd }
+                        );
+                      }
+                      if (requestWorkspaceId && requestWorkspaceId !== cwdWorkspace.id) {
+                        throw new CapabilityError(
+                          'WORKSPACE_MISMATCH',
+                          `Requested workspace '${requestWorkspaceId}' conflicts with cwd workspace '${cwdWorkspace.id}'`,
+                          { requestedWorkspaceId: requestWorkspaceId, cwdWorkspaceId: cwdWorkspace.id, cwd: requestCwd }
+                        );
+                      }
+                      if (boundRecord?.projectId && cwdWorkspace.projectId !== boundRecord.projectId) {
+                        throw new CapabilityError(
+                          'PROJECT_MISMATCH',
+                          `Resolved cwd project '${cwdWorkspace.projectId}' conflicts with bound attachment project '${boundRecord.projectId}'`,
+                          { cwdProjectId: cwdWorkspace.projectId, attachmentProjectId: boundRecord.projectId, cwd: requestCwd }
+                        );
+                      }
+                      if (boundRecord?.workspaceId && cwdWorkspace.id !== boundRecord.workspaceId) {
+                        throw new CapabilityError(
+                          'WORKSPACE_MISMATCH',
+                          `Resolved cwd workspace '${cwdWorkspace.id}' conflicts with bound attachment workspace '${boundRecord.workspaceId}'`,
+                          { cwdWorkspaceId: cwdWorkspace.id, attachmentWorkspaceId: boundRecord.workspaceId, cwd: requestCwd }
+                        );
+                      }
+                      effectiveProjectId = cwdWorkspace.projectId;
+                      effectiveWorkspaceId = cwdWorkspace.id;
+                      mintProjectId = cwdWorkspace.projectId === CONTROL_PLANE_DEFAULT_PROJECT_ID ? undefined : cwdWorkspace.projectId;
+                    } else if (requestProjectId && requestWorkspaceId) {
+                      let explicitWs;
+                      try {
+                        explicitWs = this.controlPlaneRuntime.resolveWorkspaceForSession({
+                          projectId: requestProjectId,
+                          workspaceId: requestWorkspaceId,
+                        });
+                      } catch (err: unknown) {
+                        if (err instanceof Error && err.message.includes('Workspace does not belong to Project')) {
+                          throw new CapabilityError('PROJECT_MISMATCH', err.message, {
+                            requestedProjectId: requestProjectId,
+                            requestedWorkspaceId: requestWorkspaceId,
+                          });
+                        }
+                        throw err;
+                      }
+                      effectiveProjectId = explicitWs.projectId;
+                      effectiveWorkspaceId = explicitWs.id;
+                      mintProjectId = explicitWs.projectId === CONTROL_PLANE_DEFAULT_PROJECT_ID ? undefined : explicitWs.projectId;
+                    } else if (boundRecord?.projectId) {
+                      effectiveProjectId = requestProjectId ?? boundRecord.projectId;
+                      effectiveWorkspaceId = requestWorkspaceId ?? boundRecord.workspaceId;
+                      if (effectiveProjectId && effectiveWorkspaceId) {
+                        const boundWs = this.controlPlaneRuntime.resolveWorkspaceForSession({
+                          projectId: effectiveProjectId,
+                          workspaceId: effectiveWorkspaceId,
+                        });
+                        effectiveProjectId = boundWs.projectId;
+                        effectiveWorkspaceId = boundWs.id;
+                      }
+                      mintProjectId = effectiveProjectId === CONTROL_PLANE_DEFAULT_PROJECT_ID ? undefined : effectiveProjectId;
+                    } else if (requestProjectId) {
+                      if (requestProjectId === CONTROL_PLANE_DEFAULT_PROJECT_ID) {
+                        mintProjectId = undefined;
+                      } else {
+                        if (typeof this.controlPlaneRuntime.projects?.listProjects === 'function') {
+                          const openProject = this.controlPlaneRuntime.projects.listProjects().some(
+                            (proj) => proj.id === requestProjectId && proj.state === 'open'
+                          );
+                          if (!openProject) {
+                            throw new CapabilityError(
+                              'PROJECT_MISMATCH',
+                              `Requested project '${requestProjectId}' is not an open registered project`,
+                              { requestedProjectId: requestProjectId }
+                            );
+                          }
+                        }
+                        mintProjectId = requestProjectId;
+                      }
+                    } else {
+                      const defaultWs = this.controlPlaneRuntime.resolveWorkspaceForSession({});
+                      effectiveProjectId = defaultWs.projectId;
+                      effectiveWorkspaceId = defaultWs.id;
+                      mintProjectId = defaultWs.projectId === CONTROL_PLANE_DEFAULT_PROJECT_ID ? undefined : defaultWs.projectId;
+                    }
+                  }
+                  mintTarget = await this.resolveMintTarget({ projectId: mintProjectId });
                   const mintHost = mintTarget?.host ?? this.tabHost;
                   tabId = mintHost.createTab('about:blank', wantsVisibleTab, {
                     plane: wantsVisibleTab ? 'user' : 'agent',
@@ -2887,9 +2997,9 @@ export class BridgeServer {
             let res;
             try {
               res = await this.controlPlaneRuntime.createCliSession({
-                projectId: requestProjectId,
-                workspaceId: typeof p.workspaceId === 'string' ? p.workspaceId : undefined,
-                cwd: typeof p.cwd === 'string' ? p.cwd : undefined,
+                projectId: effectiveProjectId,
+                workspaceId: effectiveWorkspaceId,
+                cwd: requestCwd,
                 backendId: p.backendId || 'cli',
                 grant: p.grant || 'eval',
                 tabId,
@@ -2948,9 +3058,9 @@ export class BridgeServer {
                   throw new Error(`TAB_NOT_FOUND: no live agent tab is available for this session (tabId '${tabId || 'none provisioned'}')`);
                 }
                 res = await this.controlPlaneRuntime.createCliSession({
-                  projectId: requestProjectId,
-                  workspaceId: typeof p.workspaceId === 'string' ? p.workspaceId : undefined,
-                  cwd: typeof p.cwd === 'string' ? p.cwd : undefined,
+                  projectId: effectiveProjectId,
+                  workspaceId: effectiveWorkspaceId,
+                  cwd: requestCwd,
                   backendId: p.backendId || 'cli',
                   grant: p.grant || 'eval',
                   tabId,
@@ -3029,8 +3139,13 @@ export class BridgeServer {
                 }
               } catch {}
             }
-            const errorMsg = err instanceof Error ? err.message : String(err);
-            respond(false, undefined, errorMsg);
+            if (err instanceof CapabilityError) {
+              const errorText = err.message.startsWith(`${err.code}:`) ? err.message : `${err.code}: ${err.message}`;
+              respond(false, { code: err.code, message: err.message, ...(err.details ? { details: err.details } : {}) }, errorText);
+            } else {
+              const errorMsg = err instanceof Error ? err.message : String(err);
+              respond(false, undefined, errorMsg);
+            }
           }
           break;
         }

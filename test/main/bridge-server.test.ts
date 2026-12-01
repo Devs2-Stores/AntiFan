@@ -17,7 +17,7 @@ import { NativeTabHost } from '../../src/main/browser/native-tab-host';
 import { ControlPlaneRuntime } from '../../src/main/control-plane/control-plane-runtime';
 import { AttachmentRegistry, type PageCloseAdmission } from '../../src/main/run/attachment-registry';
 import { BRIDGE_FAILURE_RECENCY_MS, subscribeBridgeHealth } from '../../src/main/bridge/bridge-health';
-import { makeControlPlaneId } from '../../src/shared/control-plane-contracts';
+import { CONTROL_PLANE_DEFAULT_PROJECT_ID, CONTROL_PLANE_DEFAULT_WORKSPACE_ID, makeControlPlaneId } from '../../src/shared/control-plane-contracts';
 import { hasProtectedFileDacl, resolveCurrentUserSid } from '../../src/main/security/windows-acl';
 // Mock NativeTabHost for pure isolated bridge test
 class MockTabHost extends EventEmitter {
@@ -3134,6 +3134,295 @@ describe('Bridge terminal transcript RPC', () => {
       tm.getFullBuffer = originalGetFullBuffer;
       for (const socket of sockets) { try { socket.close(); } catch {} }
       server.dispose();
+    }
+  });
+});
+
+describe('Bridge startSession cwd and project scope validation', () => {
+  class ProjectScopeHost extends EventEmitter {
+    public readonly tabs: Array<{ id: string; url: string; title: string }> = [];
+    public readonly createdTabs: Array<{ id: string; url: string; options?: Record<string, unknown> }> = [];
+    private nextSeq = 1;
+
+    constructor(private readonly tag: string) {
+      super();
+    }
+
+    getTabList() {
+      return this.tabs;
+    }
+
+    getActiveTabId() {
+      return this.tabs[0]?.id ?? null;
+    }
+
+    hasTab(tabId?: string | null): boolean {
+      return Boolean(tabId && this.tabs.some((t) => t.id === tabId));
+    }
+
+    createTab(url = 'about:blank', _activate = false, options?: Record<string, unknown>) {
+      const id = `tab-${this.tag}-${this.nextSeq++}`;
+      this.tabs.push({ id, url, title: this.tag });
+      this.createdTabs.push({ id, url, options });
+      return id;
+    }
+
+    closeTab(tabId: string) {
+      const idx = this.tabs.findIndex((t) => t.id === tabId);
+      if (idx >= 0) this.tabs.splice(idx, 1);
+      return true;
+    }
+  }
+
+  it('resolves project from cwd before minting, rejects mismatched projectId, and keeps ambient fallback for unmapped cwd', async () => {
+    const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-bridge-cwd-root-'));
+    const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-bridge-proj-a-'));
+    const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-bridge-proj-b-'));
+    const nestedB = path.join(dirB, 'packages', 'app');
+    fs.mkdirSync(nestedB, { recursive: true });
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-bridge-outside-'));
+
+    const runtime = new ControlPlaneRuntime({
+      projectId: CONTROL_PLANE_DEFAULT_PROJECT_ID,
+      workspaceId: CONTROL_PLANE_DEFAULT_WORKSPACE_ID,
+      dataRoot,
+    });
+    await runtime.initialize();
+
+    const projectA = makeControlPlaneId('project');
+    const wsA = makeControlPlaneId('workspace');
+    const projectB = makeControlPlaneId('project');
+    const wsB = makeControlPlaneId('workspace');
+
+    runtime.projects.registerProject({
+      id: projectA,
+      name: 'Project A',
+      dataRoot,
+      state: 'open',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    runtime.workspaces.register({
+      id: wsA,
+      projectId: projectA,
+      rootPath: dirA,
+      state: 'attached',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    runtime.projects.registerProject({
+      id: projectB,
+      name: 'Project B',
+      dataRoot,
+      state: 'open',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    runtime.workspaces.register({
+      id: wsB,
+      projectId: projectB,
+      rootPath: dirB,
+      state: 'attached',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+
+    const hostAmbient = new ProjectScopeHost('ambient');
+    const hostA = new ProjectScopeHost('a');
+    const hostB = new ProjectScopeHost('b');
+    const server = new BridgeServer(
+      hostAmbient as unknown as NativeTabHost,
+      0,
+      false,
+      undefined,
+      undefined,
+      runtime.runs.attachments
+    );
+    server.setControlPlane(runtime);
+
+    const mintRequests: Array<{ projectId?: string; terminalSessionId?: string; boundTabId?: string }> = [];
+    server.setMintHostResolver(async (opts) => {
+      mintRequests.push({
+        projectId: opts.projectId,
+        terminalSessionId: opts.terminalSessionId,
+        boundTabId: opts.boundTabId,
+      });
+      if (opts.projectId === projectA) {
+        return { host: hostA as unknown as NativeTabHost, capsuleId: 'capsule-a', projectId: projectA };
+      }
+      if (opts.projectId === projectB) {
+        return { host: hostB as unknown as NativeTabHost, capsuleId: 'capsule-b', projectId: projectB };
+      }
+      return { host: hostAmbient as unknown as NativeTabHost };
+    });
+
+    const sockets: WebSocket[] = [];
+    const openWs = async (headers: Record<string, string>) => {
+      const socket = new WebSocket(`ws://127.0.0.1:${server.getPort()}`, { headers });
+      sockets.push(socket);
+      await new Promise<void>((resolve, reject) => {
+        socket.once('open', resolve);
+        socket.once('error', reject);
+      });
+      return socket;
+    };
+
+    const callRpc = (socket: WebSocket, id: string, method: string, params: Record<string, unknown>) =>
+      new Promise<{ id: string; success: boolean; data?: Record<string, unknown>; error?: string }>((resolve) => {
+        const onMessage = (raw: string | Buffer) => {
+          const parsed = JSON.parse(raw.toString()) as {
+            id?: string;
+            success?: boolean;
+            data?: Record<string, unknown>;
+            error?: string;
+          };
+          if (parsed.id === id) {
+            socket.off('message', onMessage);
+            resolve({
+              id: parsed.id,
+              success: parsed.success === true,
+              data: parsed.data,
+              error: parsed.error,
+            });
+          }
+        };
+        socket.on('message', onMessage);
+        socket.send(JSON.stringify({ id, method, params }));
+      });
+
+    try {
+      const port = await server.start();
+      const master = await openWs({ Authorization: `Bearer ${server.getToken()}` });
+
+      const cwdOnlyRes = await callRpc(master, 'cwd-only-b', 'antifan.cli.startSession', {
+        backendId: 'cli',
+        cwd: nestedB,
+        ownerPid: process.pid,
+      });
+      assert.strictEqual(cwdOnlyRes.success, true, cwdOnlyRes.error);
+      assert.strictEqual(cwdOnlyRes.data?.projectId, projectB);
+      assert.strictEqual(cwdOnlyRes.data?.workspaceId, wsB);
+      assert.strictEqual(mintRequests.at(-1)?.projectId, projectB);
+      assert.strictEqual(hostB.createdTabs.length, 1);
+      assert.strictEqual(hostA.createdTabs.length, 0);
+      assert.strictEqual(hostAmbient.createdTabs.length, 0);
+
+      const matchingRes = await callRpc(master, 'cwd-match-b', 'antifan.cli.startSession', {
+        backendId: 'cli',
+        cwd: dirB,
+        projectId: projectB,
+        workspaceId: wsB,
+        ownerPid: process.pid,
+      });
+      assert.strictEqual(matchingRes.success, true, matchingRes.error);
+      assert.strictEqual(matchingRes.data?.projectId, projectB);
+      assert.strictEqual(matchingRes.data?.workspaceId, wsB);
+      assert.strictEqual(hostB.createdTabs.length, 2);
+
+      const mintCountBeforeSpoof = mintRequests.length;
+      const spoofedRes = await callRpc(master, 'cwd-spoof-a', 'antifan.cli.startSession', {
+        backendId: 'cli',
+        cwd: dirB,
+        projectId: projectA,
+        ownerPid: process.pid,
+      });
+      assert.strictEqual(spoofedRes.success, false);
+      assert.strictEqual(spoofedRes.data?.code, 'PROJECT_MISMATCH');
+      assert.match(spoofedRes.error || '', /PROJECT_MISMATCH/);
+      assert.strictEqual(mintRequests.length, mintCountBeforeSpoof);
+      assert.strictEqual(hostA.createdTabs.length, 0);
+      assert.strictEqual(hostB.createdTabs.length, 2);
+
+      const outsideSpoofRes = await callRpc(master, 'outside-spoof-a', 'antifan.cli.startSession', {
+        backendId: 'cli',
+        cwd: outsideDir,
+        projectId: projectA,
+        ownerPid: process.pid,
+      });
+      assert.strictEqual(outsideSpoofRes.success, false);
+      assert.strictEqual(outsideSpoofRes.data?.code, 'PROJECT_MISMATCH');
+      assert.strictEqual(mintRequests.length, mintCountBeforeSpoof);
+      assert.strictEqual(hostA.createdTabs.length, 0);
+
+      const outsideDefaultRes = await callRpc(master, 'outside-default', 'antifan.cli.startSession', {
+        backendId: 'cli',
+        cwd: outsideDir,
+        ownerPid: process.pid,
+      });
+      assert.strictEqual(outsideDefaultRes.success, true, outsideDefaultRes.error);
+      assert.strictEqual(outsideDefaultRes.data?.projectId, CONTROL_PLANE_DEFAULT_PROJECT_ID);
+      assert.strictEqual(mintRequests.at(-1)?.projectId, undefined);
+      assert.strictEqual(hostAmbient.createdTabs.length, 1);
+
+      const challenge = await server.claimPairingChallenge('mcp');
+      assert.ok(challenge?.code);
+      const exchangeResp = await fetch(`http://127.0.0.1:${port}/api/pairing/exchange`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          code: challenge.code,
+          clientClass: 'mcp',
+          requestedGrant: 'eval',
+          cwd: dirB,
+        }),
+      });
+      assert.strictEqual(exchangeResp.status, 200);
+      const paired = (await exchangeResp.json()) as {
+        success: boolean;
+        attachmentId: string;
+        secret: string;
+        projectId: string;
+        workspaceId: string;
+      };
+      assert.strictEqual(paired.success, true);
+      assert.strictEqual(paired.projectId, projectB);
+      assert.strictEqual(paired.workspaceId, wsB);
+
+      const pairedWs = await openWs({ 'x-antifan-attachment-secret': paired.secret });
+      const mintCountBeforePairedSpoof = mintRequests.length;
+      const pairedEscalate = await callRpc(pairedWs, 'paired-escalate', 'antifan.cli.startSession', {
+        backendId: 'cli',
+        attachmentId: paired.attachmentId,
+        projectId: projectA,
+        ownerPid: process.pid,
+      });
+      assert.strictEqual(pairedEscalate.success, false);
+      assert.strictEqual(pairedEscalate.data?.code, 'PROJECT_MISMATCH');
+      assert.strictEqual(mintRequests.length, mintCountBeforePairedSpoof);
+      assert.strictEqual(hostA.createdTabs.length, 0);
+
+      const pairedCwdMismatch = await callRpc(pairedWs, 'paired-cwd-a', 'antifan.cli.startSession', {
+        backendId: 'cli',
+        attachmentId: paired.attachmentId,
+        cwd: dirA,
+        ownerPid: process.pid,
+      });
+      assert.strictEqual(pairedCwdMismatch.success, false);
+      assert.strictEqual(pairedCwdMismatch.data?.code, 'PROJECT_MISMATCH');
+      assert.strictEqual(mintRequests.length, mintCountBeforePairedSpoof);
+
+      const pairedValid = await callRpc(pairedWs, 'paired-valid-b', 'antifan.cli.startSession', {
+        backendId: 'cli',
+        attachmentId: paired.attachmentId,
+        projectId: paired.projectId,
+        workspaceId: paired.workspaceId,
+        cwd: dirB,
+        ownerPid: process.pid,
+      });
+      assert.strictEqual(pairedValid.success, true, pairedValid.error);
+      assert.strictEqual(pairedValid.data?.projectId, projectB);
+      assert.strictEqual(pairedValid.data?.workspaceId, wsB);
+      assert.strictEqual(mintRequests.at(-1)?.projectId, projectB);
+      assert.strictEqual(hostB.createdTabs.length, 3);
+    } finally {
+      for (const socket of sockets) {
+        try { socket.close(); } catch {}
+      }
+      server.dispose();
+      try { fs.rmSync(dataRoot, { recursive: true, force: true }); } catch {}
+      try { fs.rmSync(dirA, { recursive: true, force: true }); } catch {}
+      try { fs.rmSync(dirB, { recursive: true, force: true }); } catch {}
+      try { fs.rmSync(outsideDir, { recursive: true, force: true }); } catch {}
     }
   });
 });
