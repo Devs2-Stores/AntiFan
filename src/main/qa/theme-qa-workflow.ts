@@ -404,7 +404,8 @@ export interface ThemeQaWorkflowPorts {
    */
   fsQuiescenceMs?: number;
   /**
-   * Optional hook invoked as soon as the resize/capture sweep finishes (and on
+   * Optional hook invoked once all in-tab browser sweeps, Batch 2 DOM audits,
+   * state-matrix interactions, slider resume, and media unfreeze finish (and on
    * early exit) so a caller holding a viewport lock can release it before pure
    * CPU post-processing and attribution run.
    */
@@ -2008,11 +2009,6 @@ export class ThemeQaWorkflow {
 
 
   async validate(input: ThemeQaValidateInput): Promise<ThemeQaReport> {
-    if (input.signal?.aborted) {
-      throw new CapabilityError('TARGET_STALE', 'Theme QA validation was aborted by document navigation', { cause: 'navigated-away' satisfies TargetStaleCause });
-    }
-    this.assertOwnership(input.target);
-    const phaseClock = new QaPhaseClock();
     let viewportLockReleased = false;
     const releaseViewportLockOnce = async (): Promise<void> => {
       if (viewportLockReleased) return;
@@ -2025,6 +2021,11 @@ export class ThemeQaWorkflow {
       } catch {}
     };
     try {
+    if (input.signal?.aborted) {
+      throw new CapabilityError('TARGET_STALE', 'Theme QA validation was aborted by document navigation', { cause: 'navigated-away' satisfies TargetStaleCause });
+    }
+    this.assertOwnership(input.target);
+    const phaseClock = new QaPhaseClock();
     // Greenfield is a declared exception to the baseline requirement, so it is refused unless it
     // names why no baseline exists and the catalogue found none; it also forces the responsive
     // sweep on, because the absolute gates it grades by are measured there.
@@ -2752,8 +2753,6 @@ export class ThemeQaWorkflow {
         }
       }
     }
-    // Release any viewport lock immediately after resize/capture sweep completes.
-    await releaseViewportLockOnce();
 
     const integrityFindings: LayoutIntegrityFinding[] = integrityResult && Array.isArray(integrityResult.findings) ? integrityResult.findings : [];
     const integrityCriticals = integrityFindings.filter((f) => f.severity === 'critical');
@@ -3257,6 +3256,8 @@ export class ThemeQaWorkflow {
       } catch {}
     }
     phaseClock.lap('stateMatrix');
+    // Release any viewport lock once all in-tab audits, stateMatrix, and media unfreeze finish.
+    await releaseViewportLockOnce();
 
     // Which theme the storefront served for this run: the receipt needs it to tell a re-run of the
     // same theme from a run against a different one. Unreadable stays undefined, never a guess.

@@ -33,6 +33,7 @@ export interface AttachmentValidatorDelegate {
   isOwnerProcessAlive?: (pid: number) => boolean;
   getBackendId?: (attemptId: string) => string | undefined;
   getDocumentGeneration?: (tabId?: string) => number;
+  getTabUrl?: (tabId: string) => string | undefined;
   getAutomationTabId?: () => string | null;
   isTabAllowed?: (record: any, tabId: string) => boolean;
   releaseSessionTab?: (sessionId: string, tabId: string) => boolean;
@@ -165,6 +166,7 @@ export class AttachmentRegistry {
   private readonly suspendedAtMs = new Map<string, number>();
   private readonly inFlightRpcCounts = new Map<string, number>();
   private readonly lastTtlWindowMs = new Map<string, number>();
+  private disposed = false;
   public suspendedGraceMs = ATTACHMENT_SUSPENDED_GRACE_MS;
   /**
    * Wall-clock stamp of the last durable frame per attachment. Renewals reset `expiresAt`
@@ -197,6 +199,7 @@ export class AttachmentRegistry {
    * evidence refuses.
    */
   private resolveTabAffiliation?: (tabId: string) => { projectId?: string; workspaceId?: string; capsuleId?: string } | undefined;
+  private tabUrlResolver?: (tabId: string) => string | undefined;
   constructor(
     private readonly delegate?: AttachmentValidatorDelegate,
     private readonly dataRoot?: string,
@@ -228,12 +231,22 @@ export class AttachmentRegistry {
     }
   }
 
+  private triggerDurableRevoke(attachmentId: string): void {
+    void this.runWithMutationLock(async () => {
+      if (this.disposed) return;
+      await this.revokeAttachmentUnlocked(attachmentId);
+    }).catch((err) => {
+      console.warn(`[AttachmentRegistry] Durable revoke failed for ${attachmentId}:`, err);
+    });
+  }
+
   private scheduleSuspendedRevoke(attachmentId: string, now = Date.now()): void {
     this.clearSuspendedTimer(attachmentId, false);
     this.suspendedAtMs.set(attachmentId, now);
     const armTimer = (delayMs: number): void => {
       const timer = setTimeout(() => {
         void this.runWithMutationLock(async () => {
+          if (this.disposed) return;
           this.suspendedTimers.delete(attachmentId);
           const current = this.records.get(attachmentId);
           if (!current || current.state !== 'suspended') {
@@ -244,6 +257,7 @@ export class AttachmentRegistry {
           if (currentNow > current.expiresAt) {
             this.clearSuspendedTimer(attachmentId);
             this.inFlightRpcCounts.delete(attachmentId);
+            this.lastTtlWindowMs.delete(attachmentId);
             current.state = 'expired';
             this.notifyDispose(current);
             return;
@@ -287,7 +301,11 @@ export class AttachmentRegistry {
   authorizeHttpActivity(attachmentId: string, now = Date.now()): ExecutionAttachmentRecord | null {
     if (!attachmentId || typeof attachmentId !== 'string') return null;
     const record = this.records.get(attachmentId);
-    if (!record || now > record.expiresAt) return null;
+    if (!record) return null;
+    if (now > record.expiresAt) {
+      this.lastTtlWindowMs.delete(attachmentId);
+      return null;
+    }
     if (record.state === 'active') {
       this.slideActivityWindow(record, now);
       return record;
@@ -295,9 +313,13 @@ export class AttachmentRegistry {
     if (record.state === 'suspended') {
       if (!this.isWithinSuspendedGrace(attachmentId, now)) {
         this.clearSuspendedTimer(attachmentId);
+        this.inFlightRpcCounts.delete(attachmentId);
+        this.connectionIndex.delete(attachmentId);
+        this.lastTtlWindowMs.delete(attachmentId);
         record.state = 'revoked';
         record.revokedAt = now;
         this.notifyDispose(record);
+        this.triggerDurableRevoke(attachmentId);
         return null;
       }
       // Keep record.state === 'suspended' so passive HTTP reads do not flip
@@ -617,20 +639,28 @@ export class AttachmentRegistry {
       }
       const resolvedDocGen = initialDocGen ?? 1;
 
+      const explicitUrl =
+        typeof options.browserTarget?.url === 'string' && options.browserTarget.url.trim().length > 0
+          ? options.browserTarget.url.trim()
+          : undefined;
+      const resolvedUrl = explicitUrl ?? this.resolveTabUrl(effectiveTabId);
+
       const effectiveBrowserTarget: BrowserTarget | undefined = options.browserTarget
         ? cloneBrowserTarget({
             ...options.browserTarget,
             tabId: effectiveTabId || options.browserTarget.tabId,
             documentGeneration: options.browserTarget.documentGeneration ?? resolvedDocGen,
+            ...(resolvedUrl ? { url: resolvedUrl } : {}),
           })
-        : (effectiveTabId ? {
+        : (effectiveTabId ? cloneBrowserTarget({
             projectId: validProjectId,
             workspaceId: validWorkspaceId,
             runtimeId: options.lease.runtimeId,
             tabId: effectiveTabId,
             browserEpoch: options.browserEpoch ?? 1,
             documentGeneration: resolvedDocGen,
-          } : undefined);
+            ...(resolvedUrl ? { url: resolvedUrl } : {}),
+          }) : undefined);
 
       const candidateRecord: ExecutionAttachmentRecord = {
         id: attachmentId,
@@ -827,6 +857,7 @@ export class AttachmentRegistry {
     if (record.state === 'expired' || Date.now() > record.expiresAt) {
       this.clearSuspendedTimer(attachmentId);
       this.inFlightRpcCounts.delete(attachmentId);
+      this.lastTtlWindowMs.delete(attachmentId);
       record.state = 'expired';
       throw new CapabilityError('AUTHENTICATION_DENIED', `Attachment ${record.id} has expired`);
     }
@@ -834,9 +865,12 @@ export class AttachmentRegistry {
       if (!this.isWithinSuspendedGrace(attachmentId)) {
         this.clearSuspendedTimer(attachmentId);
         this.inFlightRpcCounts.delete(attachmentId);
+        this.connectionIndex.delete(attachmentId);
+        this.lastTtlWindowMs.delete(attachmentId);
         record.state = 'revoked';
         record.revokedAt = Date.now();
         this.notifyDispose(record);
+        this.triggerDurableRevoke(attachmentId);
         throw new CapabilityError('AUTHENTICATION_DENIED', `Attachment ${record.id} suspended grace window expired`);
       }
       this.clearSuspendedTimer(attachmentId);
@@ -947,6 +981,7 @@ export class AttachmentRegistry {
   validateLiveExecution(record: ExecutionAttachmentRecord, revision: string, invocationId?: string): MainResolvedAuthority {
     if (record.state === 'expired' || Date.now() > record.expiresAt) {
       this.clearSuspendedTimer(record.id);
+      this.lastTtlWindowMs.delete(record.id);
       record.state = 'expired';
       this.notifyDispose(record);
       throw new CapabilityError('ATTACHMENT_STALE', `Attachment ${record.id} has expired`);
@@ -954,6 +989,7 @@ export class AttachmentRegistry {
 
     if (record.state === 'revoked') {
       this.clearSuspendedTimer(record.id);
+      this.lastTtlWindowMs.delete(record.id);
       throw new CapabilityError('ATTACHMENT_STALE', `Attachment ${record.id} has been revoked`);
     }
 
@@ -961,9 +997,12 @@ export class AttachmentRegistry {
       if (!this.isWithinSuspendedGrace(record.id)) {
         this.clearSuspendedTimer(record.id);
         this.inFlightRpcCounts.delete(record.id);
+        this.connectionIndex.delete(record.id);
+        this.lastTtlWindowMs.delete(record.id);
         record.state = 'revoked';
         record.revokedAt = Date.now();
         this.notifyDispose(record);
+        this.triggerDurableRevoke(record.id);
         throw new CapabilityError('ATTACHMENT_STALE', `Attachment ${record.id} suspended grace window expired`);
       }
       this.clearSuspendedTimer(record.id);
@@ -1096,6 +1135,7 @@ export class AttachmentRegistry {
 
     if (record.state === 'expired' || Date.now() > record.expiresAt) {
       this.clearSuspendedTimer(record.id);
+      this.lastTtlWindowMs.delete(record.id);
       record.state = 'expired';
       throw new CapabilityError('ATTACHMENT_STALE', `Attachment ${record.id} has expired`);
     }
@@ -1104,9 +1144,12 @@ export class AttachmentRegistry {
       if (!this.isWithinSuspendedGrace(record.id)) {
         this.clearSuspendedTimer(record.id);
         this.inFlightRpcCounts.delete(record.id);
+        this.connectionIndex.delete(record.id);
+        this.lastTtlWindowMs.delete(record.id);
         record.state = 'revoked';
         record.revokedAt = Date.now();
         this.notifyDispose(record);
+        this.triggerDurableRevoke(record.id);
         throw new CapabilityError('ATTACHMENT_STALE', `Attachment ${record.id} suspended grace window expired`);
       }
       this.clearSuspendedTimer(record.id);
@@ -1157,6 +1200,7 @@ export class AttachmentRegistry {
         const currentHostEpoch = this.delegate.getHostEpoch();
         if (record.hostEpoch !== currentHostEpoch) {
           this.clearSuspendedTimer(record.id);
+          this.lastTtlWindowMs.delete(record.id);
           record.state = 'revoked';
           throw new CapabilityError('ATTACHMENT_STALE', `Attachment host epoch ${record.hostEpoch} does not match current host epoch ${currentHostEpoch}`);
         }
@@ -1166,6 +1210,7 @@ export class AttachmentRegistry {
         const attemptState = this.delegate.getAttemptState(record.attemptId);
         if (attemptState === undefined || (attemptState !== 'running' && attemptState !== 'prepared' && attemptState !== 'dispatching')) {
           this.clearSuspendedTimer(record.id);
+          this.lastTtlWindowMs.delete(record.id);
           record.state = 'revoked';
           throw new CapabilityError('ATTEMPT_NOT_ACTIVE', `Attempt ${record.attemptId} is in terminal or inactive state: ${attemptState ?? 'unknown'}`);
         }
@@ -1258,7 +1303,8 @@ export class AttachmentRegistry {
     attachmentId: string,
     tabId: string,
     documentGeneration?: number,
-    casOptions?: { expectedRevision?: string; expectedTabId?: string }
+    casOptions?: { expectedRevision?: string; expectedTabId?: string },
+    url?: string
   ): Promise<AuthorityRevisionHandle | null> {
     const record = this.records.get(attachmentId);
     if (!record) {
@@ -1318,10 +1364,18 @@ export class AttachmentRegistry {
     const resolvedDocGen = typeof docGen === 'number' && Number.isFinite(docGen) && docGen > 0
       ? Math.floor(docGen)
       : record.documentGeneration || record.browserTarget?.documentGeneration || 1;
+    const explicitUrl = typeof url === 'string' && url.trim().length > 0 ? url.trim() : undefined;
+    const sameTab = (record.tabId || record.browserTarget?.tabId) === tabId;
+    const liveUrl = explicitUrl ?? this.resolveTabUrl(tabId);
+    const resolvedUrl = liveUrl ?? (sameTab ? record.browserTarget?.url : undefined);
     const currentTarget: BrowserTarget = record.browserTarget ? {
-      ...record.browserTarget,
+      projectId: record.browserTarget.projectId,
+      workspaceId: record.browserTarget.workspaceId,
+      runtimeId: record.browserTarget.runtimeId,
       tabId,
+      browserEpoch: record.browserTarget.browserEpoch,
       documentGeneration: resolvedDocGen,
+      ...(resolvedUrl ? { url: resolvedUrl } : {}),
     } : {
       projectId: record.projectId,
       workspaceId: record.workspaceId,
@@ -1329,6 +1383,7 @@ export class AttachmentRegistry {
       tabId,
       browserEpoch: record.browserEpoch || record.hostEpoch || 1,
       documentGeneration: resolvedDocGen,
+      ...(resolvedUrl ? { url: resolvedUrl } : {}),
     };
     const previousTabId = record.tabId;
     // Evaluated before the rotation while the record still names the old tab: a
@@ -1434,16 +1489,13 @@ export class AttachmentRegistry {
       if (Date.now() > record.expiresAt) {
         this.clearSuspendedTimer(attachmentId);
         this.inFlightRpcCounts.delete(attachmentId);
+        this.lastTtlWindowMs.delete(attachmentId);
         record.state = 'expired';
         throw new CapabilityError('ATTACHMENT_STALE', `Attachment ${record.id} has expired`);
       }
       if (record.state === 'suspended') {
         if (!this.isWithinSuspendedGrace(attachmentId)) {
-          this.clearSuspendedTimer(attachmentId);
-          this.inFlightRpcCounts.delete(attachmentId);
-          record.state = 'revoked';
-          record.revokedAt = Date.now();
-          this.notifyDispose(record);
+          await this.revokeAttachmentUnlocked(attachmentId);
           throw new CapabilityError('ATTACHMENT_STALE', `Attachment ${record.id} suspended grace window expired`);
         }
         this.clearSuspendedTimer(attachmentId);
@@ -1462,8 +1514,7 @@ export class AttachmentRegistry {
         if (this.delegate.getHostEpoch) {
           const currentHostEpoch = this.delegate.getHostEpoch();
           if (record.hostEpoch !== currentHostEpoch) {
-            this.clearSuspendedTimer(record.id);
-            record.state = 'revoked';
+            await this.revokeAttachmentUnlocked(record.id);
             throw new CapabilityError('ATTACHMENT_STALE', `Attachment host epoch ${record.hostEpoch} does not match current host epoch ${currentHostEpoch}`);
           }
         }
@@ -1478,8 +1529,7 @@ export class AttachmentRegistry {
           // mid-session as `AUTHENTICATION_DENIED: Attachment <id> has been revoked` and forced a
           // fresh pairing exchange on nearly every tool call.
           if (attemptState !== undefined && attemptState !== 'running' && attemptState !== 'prepared' && attemptState !== 'dispatching') {
-            this.clearSuspendedTimer(record.id);
-            record.state = 'revoked';
+            await this.revokeAttachmentUnlocked(record.id);
             throw new CapabilityError('ATTEMPT_NOT_ACTIVE', `Attempt ${record.attemptId} is in terminal or inactive state: ${attemptState}`);
           }
         }
@@ -1578,6 +1628,7 @@ export class AttachmentRegistry {
   private async revokeAttachmentUnlocked(attachmentId: string): Promise<void> {
     this.clearSuspendedTimer(attachmentId);
     this.inFlightRpcCounts.delete(attachmentId);
+    this.lastTtlWindowMs.delete(attachmentId);
     const record = this.records.get(attachmentId);
     if (record) {
       // A terminal record renews nothing, so its renewing connections stop counting it:
@@ -1586,7 +1637,7 @@ export class AttachmentRegistry {
       const candidateRecord: ExecutionAttachmentRecord = {
         ...record,
         state: 'revoked',
-        revokedAt: Date.now(),
+        revokedAt: record.revokedAt ?? Date.now(),
       };
       const existingRevisions = Array.from(this.revisions.values()).filter((r) => r.attachmentId === attachmentId);
       await this.appendPersistenceFrameUnlocked(candidateRecord, existingRevisions);
@@ -1647,6 +1698,7 @@ export class AttachmentRegistry {
   }
 
   dispose(): void {
+    this.disposed = true;
     for (const [attachmentId, timer] of this.suspendedTimers) {
       clearTimeout(timer);
       const record = this.records.get(attachmentId);
@@ -1659,6 +1711,7 @@ export class AttachmentRegistry {
     this.suspendedTimers.clear();
     this.suspendedAtMs.clear();
     this.inFlightRpcCounts.clear();
+    this.lastTtlWindowMs.clear();
   }
 
   /**
@@ -1689,6 +1742,39 @@ export class AttachmentRegistry {
     resolver?: (tabId: string) => { projectId?: string; workspaceId?: string; capsuleId?: string } | undefined
   ): void {
     this.resolveTabAffiliation = resolver;
+  }
+
+  /**
+   * Bind the live tab URL resolver so attachments always capture and refresh
+   * `browserTarget.url` when bound, rebound, opened, or resynced.
+   */
+  setTabUrlResolver(resolver?: (tabId: string) => string | undefined): void {
+    this.tabUrlResolver = typeof resolver === 'function' ? resolver : undefined;
+  }
+
+  hasTabUrlResolver(): boolean {
+    return Boolean(this.tabUrlResolver || this.delegate?.getTabUrl);
+  }
+
+  getTabUrl(tabId?: string): string | undefined {
+    return this.resolveTabUrl(tabId);
+  }
+
+  private resolveTabUrl(tabId?: string): string | undefined {
+    if (!tabId) return undefined;
+    try {
+      const resolved = this.tabUrlResolver?.(tabId);
+      if (typeof resolved === 'string' && resolved.trim().length > 0) {
+        return resolved.trim();
+      }
+    } catch {}
+    try {
+      const delegated = this.delegate?.getTabUrl?.(tabId);
+      if (typeof delegated === 'string' && delegated.trim().length > 0) {
+        return delegated.trim();
+      }
+    } catch {}
+    return undefined;
   }
 
   /**
@@ -1828,6 +1914,7 @@ export class AttachmentRegistry {
         if (typeof record.expiresAt === 'number' && record.expiresAt <= now) {
           this.clearSuspendedTimer(record.id);
           this.inFlightRpcCounts.delete(record.id);
+          this.lastTtlWindowMs.delete(record.id);
           const candidateRecord: ExecutionAttachmentRecord = { ...record, state: 'expired' };
           const existingRevisions = Array.from(this.revisions.values()).filter((r) => r.attachmentId === record.id);
           await this.appendPersistenceFrameUnlocked(candidateRecord, existingRevisions);

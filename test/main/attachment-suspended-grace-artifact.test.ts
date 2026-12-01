@@ -7,6 +7,7 @@ import * as http from 'node:http';
 import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
 import { ControlPlaneRuntime } from '../../src/main/control-plane/control-plane-runtime';
+import { AttachmentRegistry } from '../../src/main/run/attachment-registry';
 import { BridgeServer } from '../../src/main/bridge/bridge-server';
 import { makeControlPlaneId } from '../../src/shared/control-plane-contracts';
 import type { NativeTabHost } from '../../src/main/browser/native-tab-host';
@@ -377,6 +378,84 @@ test('RunService.reapGoneOwnerRuns preserves streaming run during suspended grac
     );
   } finally {
     runtime.runs.attachments.dispose();
+    fs.rmSync(dataRoot, { recursive: true, force: true });
+  }
+});
+
+test('renewAttachment and authorizeHttpActivity persist revoked state durably past suspended grace and clean lastTtlWindowMs', async () => {
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-durable-revoke-ttl-'));
+  const runtime = new ControlPlaneRuntime({
+    projectId: makeControlPlaneId('project'),
+    workspaceId: makeControlPlaneId('workspace'),
+    dataRoot,
+  });
+  const internals = runtime.runs.attachments as unknown as {
+    lastTtlWindowMs: Map<string, number>;
+    connectionIndex: Map<string, Set<string>>;
+    inFlightRpcCounts: Map<string, number>;
+  };
+  runtime.runs.attachments.suspendedGraceMs = 40;
+
+  try {
+    // 1. renewAttachment past suspendedGraceMs must write durable 'revoked' frame and clear lastTtlWindowMs.
+    const s1 = await runtime.createCliSession({ ownerPid: process.pid, ttlMs: 30_000 });
+    await runtime.runs.attachments.renewAttachment(s1.launch.attachmentId, s1.launch.secret, {
+      extensionMs: 25_000,
+      ownerPid: process.pid,
+      connectionId: 'conn-1',
+    });
+    assert.equal(internals.lastTtlWindowMs.get(s1.launch.attachmentId), 25_000);
+    await runtime.runs.attachments.revokeForConnection('conn-1');
+    assert.equal(runtime.runs.attachments.getRecord(s1.launch.attachmentId)?.state, 'suspended');
+
+    await sleep(70);
+    await assert.rejects(
+      () =>
+        runtime.runs.attachments.renewAttachment(s1.launch.attachmentId, s1.launch.secret, {
+          extensionMs: 25_000,
+          ownerPid: process.pid,
+          connectionId: 'conn-1',
+        }),
+      (err: unknown) => Boolean(err && typeof err === 'object' && 'code' in err && (err as { code: string }).code === 'ATTACHMENT_STALE')
+    );
+    assert.equal(internals.lastTtlWindowMs.has(s1.launch.attachmentId), false);
+    assert.equal(internals.connectionIndex.has(s1.launch.attachmentId), false);
+    assert.equal(internals.inFlightRpcCounts.has(s1.launch.attachmentId), false);
+
+    // 2. authorizeHttpActivity past suspendedGraceMs must return null, persist durable 'revoked' frame, and clean maps.
+    const s2 = await runtime.createCliSession({ ownerPid: process.pid, ttlMs: 30_000 });
+    await runtime.runs.attachments.renewAttachment(s2.launch.attachmentId, s2.launch.secret, {
+      extensionMs: 20_000,
+      ownerPid: process.pid,
+      connectionId: 'conn-2',
+    });
+    assert.equal(internals.lastTtlWindowMs.get(s2.launch.attachmentId), 20_000);
+    await runtime.runs.attachments.revokeForConnection('conn-2');
+    assert.equal(runtime.runs.attachments.getRecord(s2.launch.attachmentId)?.state, 'suspended');
+
+    await sleep(70);
+    const authRes = runtime.runs.attachments.authorizeHttpActivity(s2.launch.attachmentId);
+    assert.equal(authRes, null);
+    assert.equal(internals.lastTtlWindowMs.has(s2.launch.attachmentId), false);
+    assert.equal(internals.connectionIndex.has(s2.launch.attachmentId), false);
+    assert.equal(internals.inFlightRpcCounts.has(s2.launch.attachmentId), false);
+    await runtime.runs.attachments.flush();
+
+    // Reload a fresh registry from disk and confirm both revocations survived durably.
+    const reloaded = new AttachmentRegistry(undefined, dataRoot);
+    await reloaded.initialize(runtime.getLease().runtimeId);
+    assert.equal(reloaded.getRecord(s1.launch.attachmentId)?.state, 'revoked');
+    assert.equal(reloaded.getRecord(s2.launch.attachmentId)?.state, 'revoked');
+    reloaded.dispose();
+
+    // 3. Active session tracked in lastTtlWindowMs is cleared on dispose().
+    const s3 = await runtime.createCliSession({ ownerPid: process.pid, ttlMs: 30_000 });
+    assert.equal(internals.lastTtlWindowMs.has(s3.launch.attachmentId), true);
+    runtime.runs.attachments.dispose();
+    assert.equal(internals.lastTtlWindowMs.size, 0);
+  } finally {
+    runtime.runs.attachments.dispose();
+    await sleep(20);
     fs.rmSync(dataRoot, { recursive: true, force: true });
   }
 });

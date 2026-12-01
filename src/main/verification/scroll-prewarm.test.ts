@@ -311,13 +311,15 @@ describe('Full-page scroll pre-warm', () => {
       srcset: attrs['srcset'] ?? '',
       className: '',
       getAttribute: (name: string) => attrs[name] ?? null,
+      getBoundingClientRect: () => ({ bottom: 11_500 }),
       ...extra,
     });
 
-    const cases: Array<{ label: string; images: Array<Record<string, unknown>> }> = [
-      { label: 'no images', images: [] },
+    const cases: Array<{ label: string; height: number; images: Array<Record<string, unknown>> }> = [
+      { label: 'no images on short page', height: 1_400, images: [] },
       {
         label: 'inline SVG data URI + eager loaded images',
+        height: 15_000,
         images: [
           makeLoaded({ src: 'data:image/svg+xml,%3Csvg%3E%3C/svg%3E' }),
           makeLoaded({ src: 'https://cdn.ex.com/hero.jpg' }),
@@ -325,10 +327,12 @@ describe('Full-page scroll pre-warm', () => {
       },
       {
         label: 'loading=lazy already complete with naturalWidth > 0',
+        height: 15_000,
         images: [makeLoaded({ src: 'https://cdn.ex.com/lazy-done.jpg', loading: 'lazy' }, { loading: 'lazy' })],
       },
       {
         label: 'data-src already materialized and loaded',
+        height: 15_000,
         images: [
           makeLoaded({
             src: 'https://cdn.ex.com/swapped.jpg',
@@ -339,7 +343,7 @@ describe('Full-page scroll pre-warm', () => {
     ];
 
     for (const c of cases) {
-      const run = await runPrewarmOnPage({ heightAt: () => 15_000, images: c.images, fontsStatus: 'loaded' });
+      const run = await runPrewarmOnPage({ heightAt: () => c.height, images: c.images, fontsStatus: 'loaded' });
       assert.equal(run.receipt.performed, false, `${c.label}: must skip staircase scroll`);
       assert.equal(run.receipt.steps, 0, `${c.label}: steps must be 0`);
       assert.equal(run.receipt.stoppedReason, 'COMPLETE', `${c.label}: stoppedReason must be COMPLETE`);
@@ -352,6 +356,7 @@ describe('Full-page scroll pre-warm', () => {
   it('still runs staircase scroll when any lazy or unloaded image candidate is present', async () => {
     const candidateCases: Array<{
       label: string;
+      height?: number;
       images: Array<Record<string, unknown>>;
       querySelector?: (sel: string) => unknown;
     }> = [
@@ -412,15 +417,80 @@ describe('Full-page scroll pre-warm', () => {
         }],
       },
       {
+        label: 'img[data-srcset] holding data: placeholder srcset even with naturalWidth > 0',
+        images: [{
+          complete: true,
+          naturalWidth: 1,
+          srcset: 'data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw== 1x',
+          getBoundingClientRect: () => ({ bottom: 2000 }),
+          getAttribute: (name: string) =>
+            name === 'srcset'
+              ? 'data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw== 1x'
+              : name === 'data-srcset'
+              ? 'https://cdn.ex.com/lazy-2x.jpg 2x'
+              : null,
+        }],
+      },
+      {
         label: 'picture > source[data-srcset]:not([srcset])',
-        images: [{ complete: true, naturalWidth: 100, src: 'https://cdn.ex.com/ok.jpg', getAttribute: () => null }],
+        images: [{ complete: true, naturalWidth: 100, src: 'https://cdn.ex.com/ok.jpg', getBoundingClientRect: () => ({ bottom: 2000 }), getAttribute: () => null }],
         querySelector: (sel: string) => (sel.includes('source[data-srcset]') ? {} : null),
+      },
+      {
+        label: 'non-img [data-bg] lazy background',
+        images: [{ complete: true, naturalWidth: 100, src: 'https://cdn.ex.com/ok.jpg', getBoundingClientRect: () => ({ bottom: 2000 }), getAttribute: () => null }],
+        querySelector: (sel: string) => (sel.includes('[data-bg]') ? {} : null),
+      },
+      {
+        label: 'non-img [data-bgset] lazy background',
+        images: [{ complete: true, naturalWidth: 100, src: 'https://cdn.ex.com/ok.jpg', getBoundingClientRect: () => ({ bottom: 2000 }), getAttribute: () => null }],
+        querySelector: (sel: string) => (sel.includes('[data-bgset]') ? {} : null),
+      },
+      {
+        label: 'non-img [data-background] lazy background',
+        images: [{ complete: true, naturalWidth: 100, src: 'https://cdn.ex.com/ok.jpg', getBoundingClientRect: () => ({ bottom: 2000 }), getAttribute: () => null }],
+        querySelector: (sel: string) => (sel.includes('[data-background]') ? {} : null),
+      },
+      {
+        label: '[data-original] lazy image',
+        images: [{ complete: true, naturalWidth: 100, src: 'https://cdn.ex.com/ok.jpg', getBoundingClientRect: () => ({ bottom: 2000 }), getAttribute: () => null }],
+        querySelector: (sel: string) => (sel.includes('[data-original]') ? {} : null),
+      },
+      {
+        label: '[data-lazy-src] lazy image',
+        images: [{ complete: true, naturalWidth: 100, src: 'https://cdn.ex.com/ok.jpg', getBoundingClientRect: () => ({ bottom: 2000 }), getAttribute: () => null }],
+        querySelector: (sel: string) => (sel.includes('[data-lazy-src]') ? {} : null),
+      },
+      {
+        label: 'non-img .lazyload section',
+        images: [{ complete: true, naturalWidth: 100, src: 'https://cdn.ex.com/ok.jpg', getBoundingClientRect: () => ({ bottom: 2000 }), getAttribute: () => null }],
+        querySelector: (sel: string) => (sel.includes('.lazyload') ? {} : null),
+      },
+      {
+        label: 'iframe[loading="lazy"]',
+        images: [{ complete: true, naturalWidth: 100, src: 'https://cdn.ex.com/ok.jpg', getBoundingClientRect: () => ({ bottom: 2000 }), getAttribute: () => null }],
+        querySelector: (sel: string) => (sel.includes('iframe[loading="lazy"]') ? {} : null),
+      },
+      {
+        label: 'scroll-reveal [data-aos] element',
+        images: [{ complete: true, naturalWidth: 100, src: 'https://cdn.ex.com/ok.jpg', getBoundingClientRect: () => ({ bottom: 2000 }), getAttribute: () => null }],
+        querySelector: (sel: string) => (sel.includes('[data-aos]') ? {} : null),
+      },
+      {
+        label: 'tall page (>2 viewports) without any image past 70% height',
+        height: 4_000,
+        images: [{ complete: true, naturalWidth: 100, src: 'https://cdn.ex.com/hero.jpg', getBoundingClientRect: () => ({ bottom: 600 }), getAttribute: () => null }],
+      },
+      {
+        label: 'tall page (>2 viewports) with empty document.images (IntersectionObserver mount)',
+        height: 4_000,
+        images: [],
       },
     ];
 
     for (const c of candidateCases) {
       const run = await runPrewarmOnPage({
-        heightAt: () => 2400,
+        heightAt: () => c.height ?? 2400,
         images: c.images,
         querySelector: c.querySelector,
       });

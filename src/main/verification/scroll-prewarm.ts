@@ -138,8 +138,9 @@ export function buildStaircasePrewarmScript(options?: ScrollPrewarmOptions): str
     let growthStrikes = 0;
 
     // Fast DOM scan: skip the staircase walk immediately when every image is already
-    // loaded and no lazy-loading candidate (loading="lazy", .lazyload, data-src,
-    // data-srcset, picture > source[data-srcset], or !complete) is pending.
+    // loaded, no lazy-loading candidate (loading="lazy", .lazyload, data-src, data-srcset,
+    // data-bg/bgset/background/original/lazy-src, data-aos, iframe[loading="lazy"], or
+    // !complete) is pending, and tall documents already have image content below 70% height.
     const hasPendingLazyCandidates = () => {
       try {
         const imgs = Array.prototype.slice.call(document.images || []);
@@ -167,12 +168,34 @@ export function buildStaircasePrewarmScript(options?: ScrollPrewarmOptions): str
           }
           const dataSrcset = getAttr('data-srcset');
           if (dataSrcset) {
-            const currentSrcset = img.srcset || getAttr('srcset') || '';
-            if (!currentSrcset || !(img.naturalWidth > 0)) return true;
+            const rawSrcset = String(img.srcset || getAttr('srcset') || '').trim();
+            const isDataPlaceholder = rawSrcset.toLowerCase().startsWith('data:');
+            if (!rawSrcset || isDataPlaceholder || !(img.naturalWidth > 0)) return true;
           }
         }
-        if (typeof document.querySelector === 'function' && document.querySelector('picture > source[data-srcset]:not([srcset])')) {
+        if (
+          typeof document.querySelector === 'function' &&
+          document.querySelector(
+            'picture > source[data-srcset]:not([srcset]), .lazyload, [data-bg], [data-bgset], [data-background], [data-original], [data-lazy-src], [data-aos], iframe[loading="lazy"]'
+          )
+        ) {
           return true;
+        }
+        const docScrollHeight = readHeight();
+        if (docScrollHeight > viewportHeight * 2) {
+          const currentScrollY = readScrollY();
+          const thresholdY = docScrollHeight * 0.7;
+          let hasImagePastThreshold = false;
+          for (let i = 0; i < imgs.length; i++) {
+            const img = imgs[i];
+            if (!img || typeof img.getBoundingClientRect !== 'function') continue;
+            const rect = img.getBoundingClientRect();
+            if (rect && typeof rect.bottom === 'number' && Number.isFinite(rect.bottom) && rect.bottom + currentScrollY > thresholdY) {
+              hasImagePastThreshold = true;
+              break;
+            }
+          }
+          if (!hasImagePastThreshold) return true;
         }
         return false;
       } catch {
