@@ -189,6 +189,7 @@ export interface ProjectWindowShellOptions {
   backgroundColor?: string;
   /** Explicit construction-time presentation. Default false: a shell never shows itself. */
   show?: boolean;
+  terminalDisabled?: boolean;
 }
 
 /** Content rectangle available to tab views for a given sidebar/toolbar state. */
@@ -264,6 +265,7 @@ export class ProjectWindowShell {
    */
   private readonly disposedChrome: Array<{ role: string; contents: Electron.WebContents }> = [];
   private readonly native: ShellNativeSeam;
+  private readonly terminalDisabled: boolean;
   private displayInfo: ShellDisplayInfo | undefined;
   private displaySignature = '';
   private readonly displayChangeListeners = new Set<(info: ShellDisplayInfo | undefined) => void>();
@@ -278,9 +280,10 @@ export class ProjectWindowShell {
     this._title = options.title;
     this.pathLabel = options.pathLabel;
     this.native = native;
+    this.terminalDisabled = options.terminalDisabled === true;
     // The Terminal Manager is a terminals-only surface: its sidebar is the whole window and
     // never closes, so it is born open whatever the persisted state said.
-    this.isSidebarOpen = this.isTerminalOnly() || (sidebar?.isOpen ?? false);
+    this.isSidebarOpen = this.terminalDisabled ? false : (this.isTerminalOnly() || (sidebar?.isOpen ?? false));
     this.sidebarWidth = sidebar?.width ?? 380;
 
     this.window = native.createWindow({
@@ -436,21 +439,23 @@ export class ProjectWindowShell {
       this.toolbarView.webContents.loadFile(resolveRendererAsset('toolbar.html'));
     }
 
-    try {
-      this.sidebarView = this.native.createView({
-        webPreferences: {
-          preload: resolvePreloadAsset('standalone-preload.js'),
-          contextIsolation: true,
-          sandbox: false,
-          nodeIntegration: false,
-        },
-      });
-      this.sidebarView.setBackgroundColor('#060a11');
-      this.window.contentView.addChildView(this.sidebarView);
-      this.sidebarView.webContents.loadFile(resolveRendererAsset('standalone.html'));
-    } catch (err) {
-      console.error('[project-window-shell] Failed to initialize sidebarView:', err);
-      this.sidebarView = null;
+    if (!this.terminalDisabled) {
+      try {
+        this.sidebarView = this.native.createView({
+          webPreferences: {
+            preload: resolvePreloadAsset('standalone-preload.js'),
+            contextIsolation: true,
+            sandbox: false,
+            nodeIntegration: false,
+          },
+        });
+        this.sidebarView.setBackgroundColor('#060a11');
+        this.window.contentView.addChildView(this.sidebarView);
+        this.sidebarView.webContents.loadFile(resolveRendererAsset('standalone.html'));
+      } catch (err) {
+        console.error('[project-window-shell] Failed to initialize sidebarView:', err);
+        this.sidebarView = null;
+      }
     }
   }
 
@@ -517,7 +522,7 @@ export class ProjectWindowShell {
    * tab strip, no page area. Browser pages live in the project windows.
    */
   public isTerminalOnly(): boolean {
-    return this.owner.kind === 'unassigned';
+    return !this.terminalDisabled && this.owner.kind === 'unassigned';
   }
 
   /**
