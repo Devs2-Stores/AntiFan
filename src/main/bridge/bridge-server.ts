@@ -1555,6 +1555,14 @@ export class BridgeServer {
       if (pathname === '/status') {
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
         if (isAllowedOrigin) headers['Access-Control-Allow-Origin'] = rawOrigin;
+        if (verifiedAttachmentId && !isBridgeToken && this.attachmentRegistry?.authorizeHttpActivity) {
+          const authorized = this.attachmentRegistry.authorizeHttpActivity(verifiedAttachmentId);
+          if (!authorized) {
+            res.writeHead(401, headers);
+            res.end(JSON.stringify({ error: 'Unauthorized: Inactive or expired attachment record' }));
+            return;
+          }
+        }
         res.writeHead(200, headers);
         // An attachment credential is an agent credential, so /status may not answer it with the
         // foreground tab: it is answered from its own bound target, or refused by name. The master
@@ -1640,8 +1648,14 @@ export class BridgeServer {
           return;
         }
 
-        const record = this.attachmentRegistry.getAttachment(verifiedAttachmentId);
-        if (!record || record.state !== 'active' || Date.now() > record.expiresAt) {
+        const record =
+          typeof this.attachmentRegistry.authorizeHttpActivity === 'function'
+            ? this.attachmentRegistry.authorizeHttpActivity(verifiedAttachmentId)
+            : (() => {
+                const existing = this.attachmentRegistry.getAttachment(verifiedAttachmentId);
+                return existing && existing.state === 'active' && Date.now() <= existing.expiresAt ? existing : null;
+              })();
+        if (!record) {
           this.recordPairingRefusal('ATTACHMENT_RECORD_INACTIVE');
           res.writeHead(401, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'Unauthorized: Inactive or expired attachment record' }));
@@ -1846,7 +1860,19 @@ export class BridgeServer {
                 return;
               }
               const registry = this.attachmentRegistry || this.controlPlaneRuntime?.runs?.attachments;
-              const attachmentRecord = registry?.getRecord(verifiedAttachmentId);
+              const attachmentRecord =
+                typeof registry?.authorizeHttpActivity === 'function'
+                  ? registry.authorizeHttpActivity(verifiedAttachmentId)
+                  : registry?.getRecord(verifiedAttachmentId);
+              if (
+                !attachmentRecord ||
+                (attachmentRecord.state !== 'active' && attachmentRecord.state !== 'suspended') ||
+                Date.now() > attachmentRecord.expiresAt
+              ) {
+                res.writeHead(401, responseHeaders);
+                res.end(JSON.stringify({ success: false, error: 'Unauthorized: Inactive or expired attachment record' }));
+                return;
+              }
               const boundTabId = attachmentRecord?.tabId || attachmentRecord?.browserTarget?.tabId;
               const explicitTabId = typeof data.tabId === 'string' && data.tabId.trim() ? data.tabId.trim() : undefined;
               if (explicitTabId && boundTabId && explicitTabId !== boundTabId) {
@@ -2191,11 +2217,17 @@ export class BridgeServer {
       }
 
       this.clients.add(ws);
+      if (verifiedAttachmentId && !isBridgeToken) {
+        this.attachmentRegistry?.touchWsActivity?.(verifiedAttachmentId);
+      }
 
       const hbClient = ws as HeartbeatWebSocket;
       hbClient.isAlive = true;
       ws.on('pong', () => {
         (ws as HeartbeatWebSocket).isAlive = true;
+        if (verifiedAttachmentId && !isBridgeToken) {
+          this.attachmentRegistry?.touchWsActivity?.(verifiedAttachmentId);
+        }
       });
       this.ensureHeartbeat();
 
@@ -2263,6 +2295,9 @@ export class BridgeServer {
       });
 
       ws.on('message', async (data) => {
+        if (verifiedAttachmentId && !isBridgeToken) {
+          this.attachmentRegistry?.touchWsActivity?.(verifiedAttachmentId);
+        }
         try {
           const size = Buffer.isBuffer(data) ? data.length : Array.isArray(data) ? data.reduce((n, b) => n + b.length, 0) : data.byteLength;
           if (size > WS_MAX_MESSAGE_BYTES) {

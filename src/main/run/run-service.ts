@@ -170,12 +170,12 @@ export class RunService {
         let boundLive = false;
         for (const attachmentId of this.attachments.getActiveRecordIds()) {
           const record = this.attachments.getRecord(attachmentId);
-          if (
+          const unexpired = record && (typeof record.expiresAt !== 'number' || record.expiresAt > now);
+          const liveBinding =
             record &&
-            record.attemptId === attempt.id &&
-            record.state === 'active' &&
-            (typeof record.expiresAt !== 'number' || record.expiresAt > now)
-          ) {
+            unexpired &&
+            (record.state === 'active' || this.attachments.isWithinSuspendedGrace?.(attachmentId, now) === true);
+          if (record && record.attemptId === attempt.id && liveBinding) {
             boundLive = true;
             break;
           }
