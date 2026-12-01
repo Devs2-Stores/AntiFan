@@ -33,7 +33,7 @@ export function world(extraEnv = {}) {
   // ANTIFAN_CONFIG_DIR keeps dispatch off the real Leader registry (the default is the live data root).
   // WORK_ROOT keeps init and dispatch off the real E:/Work folders (shop-folder-index would match a fake shop like s.example on the first letter).
   // AGY_SETTINGS_PATH keeps an Agy dispatch from writing the test cwd into this machine's Antigravity trustedWorkspaces.
-  Object.assign(env, { LEADER_JOBS_ROOT: jobs, LEADER_RUNS_DIR: runs, ANTIFAN_CONFIG_DIR: config, ANTIFAN_TERMINAL_SESSION_ID: "terminal-1", LEADER_LEARN: "off", WORK_ROOT: path.join(root, "work"), AGY_SETTINGS_PATH: path.join(root, "agy", "settings.json"), ...extraEnv });
+  Object.assign(env, { LEADER_JOBS_ROOT: jobs, LEADER_RUNS_DIR: runs, ANTIFAN_CONFIG_DIR: config, ANTIFAN_TERMINAL_SESSION_ID: "terminal-1", ANTIFAN_LEADER_MIN_FREE_MB: "0", ANTIFAN_LEADER_MAX_CPU: "100", LEADER_LEARN: "off", WORK_ROOT: path.join(root, "work"), AGY_SETTINGS_PATH: path.join(root, "agy", "settings.json"), ...extraEnv });
   return { root, jobs, runs, config, env };
 }
 

@@ -47,6 +47,8 @@ function world() {
   env.WORK_ROOT = path.join(root, "work");
   env.LEADER_RUNS_DIR = runs;
   env.ANTIFAN_TERMINAL_SESSION_ID = "terminal-1";
+  env.ANTIFAN_LEADER_MIN_FREE_MB = "0";
+  env.ANTIFAN_LEADER_MAX_CPU = "100";
   return { root, jobs, runs, env };
 }
 

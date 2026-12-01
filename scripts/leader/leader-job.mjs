@@ -26,11 +26,23 @@ import { parseFileList, collectOverlaps, groupOverlaps, gitToplevel, roundBase, 
 import { workerTranscriptText } from "./worker-status.mjs";
 import { nudgeEnter } from "./worker-nudge.mjs";
 import { headlessLiveInfo, isHeadlessRound, judgeHeadlessRound, liveHeadlessRounds, roundRunDir, spawnHeadlessWorker, stopHeadlessWorker, unsettledHeadlessError, waitPathsChange } from "./headless-dispatch.mjs";
+import { checkLoadAdmission } from "./load-gate.mjs";
 
 let nudgeImpl = (terminal) => nudgeEnter(terminal);
 /** Test seam: replace the function that presses Enter in an unstarted worker pane. */
 export function setNudgeImpl(fn) {
   nudgeImpl = fn;
+}
+
+let loadProbeImpl = null;
+/** Test seam: inject a load measurement function or probe hooks ({ freemem, totalmem, cpus, sleep, sampleMs, readCommit }) for dispatch and load. */
+export function setLoadProbeImpl(probe) {
+  loadProbeImpl = probe ?? null;
+}
+function loadProbeOptions() {
+  if (typeof loadProbeImpl === "function") return { measure: loadProbeImpl };
+  if (loadProbeImpl && typeof loadProbeImpl === "object") return loadProbeImpl;
+  return {};
 }
 import { crossCheckRound } from "./evidence-xcheck.mjs";
 import { blockWarning, defaultAuthDb, defaultConfigFile, isIdeSuffixRoute, providerBlock, resolveWorkerModel } from "./worker-model.mjs";
@@ -53,7 +65,7 @@ const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
 const DEFAULT_DATA_ROOT = "E:/Work/.antifan-data";
 const JOB_SCHEMA = "leader-job/1";
 const HOST = "Taiz";
-const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "dry-run", "ignore-deps", "no-snapshot", "idle", "busy", "send", "approve", "reject", "resume", "headless"]);
+const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "force-load", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "dry-run", "ignore-deps", "no-snapshot", "idle", "busy", "send", "approve", "reject", "resume", "headless"]);
 const VERIFY_KINDS = ["sheet", "dashboard", "storefront", "adhoc"];
 const VERIFY_STATUSES = ["PASS", "WARN", "FAIL", "UNREADABLE"];
 const PROBES = { themeId: "themeId.js", overflow: "overflow.js", "element-rect": "element-rect.js", "dashboard-issue": "dashboard-issue.js", "trello-card": "trello-card.js", "telegram-otp": "telegram-otp.js" };
@@ -147,7 +159,7 @@ Commands
        [--headless] [--tier mechanical|standard|deep] [--model ID] [--effort LEVEL] [--reason "<why>"]
        [--mode auto|fresh|followup] [--resume] [--cwd DIR] [--skip-token-probe --reason "<why>"] [--owner-quote "<owner's words>"]
        [--allow-busy] [--allow-low-memory] [--allow-low-disk] [--allow-no-owner] [--allow-extra-round --reason "<text>"]
-       [--ignore-deps --reason "<why>"] [--allow-ide-suffix-model] [--cap name=NUMBER]... [--forbid "<action>"]...
+       [--ignore-deps --reason "<why>"] [--allow-ide-suffix-model] [--force-load --reason "<why>"] [--cap name=NUMBER]... [--forbid "<action>"]...
        [--request-id ID] [--files "p1,p2"] [--snapshot-max-mb N] [--no-snapshot --reason "<why>"]
        A work round is refused (exit 4, next: names blocking deps) while any dep is not verified/user-approved/closed,
        unless --ignore-deps --reason "<why>" is passed (stored on the round).
@@ -195,6 +207,10 @@ Commands
        floor; --allow-low-memory overrides that only on the user's say-so. Any dispatch (fresh or followup) is refused
        (exit 4, "disk is short: ...") while AntiFan's disk-pressure.json reports a volume under its floor; --allow-low-disk
        overrides that only on the user's say-so.
+       A work/followup dispatch (fresh, followup, or headless) also checks host free RAM (ANTIFAN_LEADER_MIN_FREE_MB,
+       default 1536 MB) and 2-sample CPU load 1 s apart (ANTIFAN_LEADER_MAX_CPU, default 90%); under the RAM floor or over
+       the CPU ceiling it refuses with exit 9 (next: suggests waiting or closing idle workers), overridden by
+       --force-load --reason "<why>".
        Refused (exit 4) when the Leader registry records that the worker's terminal was filed under no AntiFan project
        (terminal.create placed it in a folder no open project owns): its OMP cannot reach the browser tools. Close it with
        close-worker.mjs and create it again in a folder that has a project (for example E:/Work/customizes);
@@ -240,6 +256,9 @@ Commands
        and Opus (included in the plan) and aibox/qwen3.8-flash (paid per use); the machine file
        <ANTIFAN_CONFIG_DIR or ANTIFAN_DATA_ROOT/config>/leader-worker-models.json adds models (merged by id) or moves
        tiers (merged by name). A catalog file that cannot be used makes models and dispatch exit 2.
+  load [--runs-dir DIR]
+       Measure host free RAM, cheap commit/pagefile headroom, and 2-sample CPU load (1 s apart), and print the
+       reading with the ANTIFAN_LEADER_MIN_FREE_MB / ANTIFAN_LEADER_MAX_CPU admission thresholds.
   wait-any [--leader TERMINAL] [--timeout-min N] [--stale-min 90] [--undelivered-sec 90] [--stall-min 15]
        Watch ALL dispatched jobs of the Leader at once and return when the FIRST one settles, dies, asks a mid-round
        question or needs the user (event "first": job, jobDir, exit; on exit 10 also firstEvent "question" and question).
@@ -371,7 +390,8 @@ Learning: close stores a PENDING lesson in AntiFan Core (scripts/antifan-core.cj
 LEADER_LEARN=off disables it. Environment: LEADER_JOBS_ROOT (default ${DEFAULT_JOBS_ROOT}), LEADER_RUNS_DIR or ANTIFAN_DATA_ROOT
 (run files <dir>/<terminal>.json, default ${DEFAULT_DATA_ROOT}/runtime/runs), ANTIFAN_TERMINAL_SESSION_ID
 (the Leader's terminal). Flag --runs-dir overrides LEADER_RUNS_DIR. dispatch reads AntiFan's commit reading from
-commit-pressure.json and disk-pressure.json next to the runs dir (default ${DEFAULT_DATA_ROOT}/runtime/). approve-push writes
+commit-pressure.json and disk-pressure.json next to the runs dir (default ${DEFAULT_DATA_ROOT}/runtime/). Load gate
+thresholds: ANTIFAN_LEADER_MIN_FREE_MB (default 1536), ANTIFAN_LEADER_MAX_CPU (default 90). approve-push writes
 <LEADER_APPROVALS_DIR | ANTIFAN_DATA_ROOT/runtime/leader-push-approvals>/<id>.json (flag --approvals-dir) and reads
 the registry <ANTIFAN_CONFIG_DIR | ANTIFAN_DATA_ROOT/config>/leader-terminals.json.
 
@@ -379,7 +399,7 @@ Output: one JSON object per line on stdout; human-readable errors on stderr.
 Exit codes: 0 ok | 1 check failed (invalid report, sheet FAIL/UNREADABLE) | 2 usage or I/O error
             3 wait timed out | 4 refused by policy (busy worker, unfilled prompt, no approval...)
             5 worker is waiting for the user (wait) | 6 a worker is dead (wait) | 7 a worker never took the prompt (wait)
-            9 a worker went silent for --stall-min minutes (wait, event stalled; the round stays open)
+            9 a worker went silent for --stall-min minutes (wait, event stalled; the round stays open), or host overloaded at dispatch (load gate)
             10 a worker posted an unanswered mid-round question (wait/wait-any, event question; reply then wait again)
 `;
 
@@ -1309,6 +1329,27 @@ function cmdModels(flags) {
   return EXIT.OK;
 }
 
+async function cmdLoad(flags) {
+  const verdict = await checkLoadAdmission({
+    commitFile: commitFileOf(flags),
+    alwaysSampleCpu: true,
+    ...loadProbeOptions(),
+  });
+  emit({
+    cmd: "load",
+    ok: true,
+    admit: verdict.ok,
+    reading: verdict.reading,
+    thresholds: verdict.thresholds,
+    breached: {
+      ramLow: verdict.ramLow,
+      cpuHigh: verdict.cpuHigh,
+      reasons: verdict.reasons,
+    },
+  });
+  return EXIT.OK;
+}
+
 async function cmdDispatch(flags) {
   const { dir, job } = loadJob(flags);
   const reqCtx = beginRequest("dispatch", job, dir, flags);
@@ -1632,6 +1673,11 @@ async function cmdDispatch(flags) {
   if (skipProbe && !skipReason) {
     throw new CliError(EXIT.USAGE, '--skip-token-probe needs --reason "<why the hrv token check is skipped>": the reason is stored on the round and printed by status');
   }
+  const forceLoad = one(flags, "force-load") === true;
+  const forceLoadReason = String(one(flags, "reason") ?? "").trim();
+  if (forceLoad && !forceLoadReason) {
+    throw new CliError(EXIT.USAGE, '--force-load needs --reason "<why dispatching under load is justified>"');
+  }
   let tokenProbe = null;
   let login = null;
   if (themeCwd && !skipProbe && fs.existsSync(path.join(themeCwd, ".haravan-cli_local.json"))) {
@@ -1706,6 +1752,29 @@ async function cmdDispatch(flags) {
       `disk is short: ${why}, and a worker writes transcripts, caches and build output there. Free space (delete scratch, empty the Recycle Bin) or let running workers finish, then dispatch again; pass --allow-low-disk only on the user's say-so`,
       { volume: diskShort.path, freeBytes: diskShort.freeBytes, floorBytes: diskShort.floorBytes, alarmed: latched, next: "free space (delete scratch, empty the Recycle Bin), then dispatch again; --allow-low-disk only on the user's say-so" },
     );
+  }
+  // Load admission gate applies to every work/followup dispatch (fresh, followup, and headless modes alike).
+  // Close and review rounds are wrap-up steps and are not blocked.
+  let loadCheck = null;
+  if (work) {
+    if (forceLoad) {
+      process.stderr.write(`note: --force-load bypassed load admission gate: ${forceLoadReason}\n`);
+    } else {
+      loadCheck = await checkLoadAdmission({ commitFile: commitFileOf(flags), ...loadProbeOptions() });
+      if (!loadCheck.ok) {
+        throw new CliError(
+          EXIT.STALLED,
+          `host overloaded: ${loadCheck.reasons.join("; ")}. Wait for running workers to settle or close idle workers before dispatching more work; pass --force-load --reason "<why>" to override`,
+          {
+            event: "load-refused",
+            load: loadCheck.reading,
+            thresholds: loadCheck.thresholds,
+            reasons: loadCheck.reasons,
+            next: `wait for running workers to settle (node ${fwd(path.join(HERE, "leader-job.mjs"))} wait-any) or close idle workers (node ${fwd(path.join(HERE, "leader-job.mjs"))} reap / close-worker.mjs <TERMINAL>), inspect with load, then dispatch again; override with --force-load --reason "<why>"`,
+          },
+        );
+      }
+    }
   }
   if (mode === "fresh" && !resumeTarget && job.subject.kind !== "adhoc") {
     const s = job.subject;
@@ -1842,6 +1911,7 @@ async function cmdDispatch(flags) {
   round.loginBlock = Boolean(login); // flag only: the block text lives in the prompt file, never in job.json
   if (login) round.login = login;
   if (skipProbe) round.skipTokenProbe = { reason: skipReason, ...(priorFatal ? { afterFatalProbe: true } : {}) };
+  if (forceLoad) round.forceLoad = { reason: forceLoadReason };
   const replaced = liveWorkers(job, runsDir, inUseElsewhere(readLeaderJobs(job.leader?.terminal), job)).filter((w) => w.terminal !== worker);
   const replacedPanes = replaced.filter((w) => !w.headless);
   const replacedHeadless = replaced.filter((w) => w.headless);
@@ -1885,6 +1955,8 @@ async function cmdDispatch(flags) {
     ...(caps ? { caps } : {}),
     preRunSeq: round.preRunSeq,
     ...(commit ? { commitHeadroomBytes: commit.headroomBytes, commitFloorBytes: commit.floorBytes } : {}),
+    ...(loadCheck ? { load: { freeMb: loadCheck.reading.freeMb, totalMb: loadCheck.reading.totalMb, cpuPct: loadCheck.reading.cpuPct, ...(loadCheck.reading.commit ? { commit: loadCheck.reading.commit } : {}), thresholds: loadCheck.thresholds } } : {}),
+    ...(forceLoad ? { forceLoad: { reason: forceLoadReason } } : {}),
     ...(job.cwd ? { cwd: job.cwd } : {}),
     ...(snapshotOut ? { snapshot: snapshotOut } : {}),
     ...(tokenProbe ? { tokenProbe } : {}),
@@ -4122,6 +4194,7 @@ const COMMANDS = {
   deps: cmdDeps,
   "fill-task": cmdFillTask,
   models: cmdModels,
+  load: cmdLoad,
   dispatch: cmdDispatch,
   wait: cmdWait,
   "wait-any": cmdWaitAny,
