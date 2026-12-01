@@ -143,6 +143,7 @@ export interface ProjectRecord {
   /** Project-level appearance shared by the picker and the Terminal Manager; absent when never set. */
   color?: string;
   starred?: boolean;
+  orcaTarget?: string;
 }
 
 export interface WorkspaceRecord {
