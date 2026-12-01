@@ -518,6 +518,31 @@ test("never returns deny for non-Claude agents", async () => {
   assert.equal(calls.length, 0);
 });
 
+test("ignores sapo_cli_local fallback when .haravan-cli_local.json is invalid alongside valid .sapo-cli_local.json", async () => {
+  const root = makeBoundThemeWorkspace({ bindHaravan: false, bindSapo: true });
+  fs.writeFileSync(path.join(root, ".haravan-cli_local.json"), "{}\n", "utf8");
+  const { before } = mountGuard({ workspaces: [wsEntry("ws-1", root)] });
+
+  const hrvRes = await before({
+    agent: "claude",
+    workspaceId: "ws-1",
+    terminalId: "term-14",
+    tool: "Bash",
+    input: { command: "hrv theme push --only a.liquid --nodelete" },
+  });
+  assert.ok(hrvRes?.deny.startsWith("REFUSED_THEME_PUSH_UNVERIFIED:"), hrvRes?.deny);
+
+  const editRes = await before({
+    agent: "claude",
+    workspaceId: "ws-1",
+    terminalId: "term-14",
+    tool: "Edit",
+    input: { file_path: "config/settings_data.json", old_string: "a", new_string: "b" },
+  });
+  assert.ok(editRes?.deny.startsWith("REFUSED_SETTINGS_DATA_FETCH_FAILED:"), editRes?.deny);
+  assert.match(editRes?.deny ?? "", /sapo theme fetch 778899/);
+});
+
 test("worker.mjs bundle matches src/worker.ts", () => {
   const run = spawnSync(
     process.execPath,

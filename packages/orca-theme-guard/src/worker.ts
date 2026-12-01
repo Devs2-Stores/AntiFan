@@ -361,8 +361,9 @@ async function handleBashBefore(
   const localCwdExists = cwd !== null && fs.existsSync(cwd);
   const bindingRoot = localCwdExists ? findBindingRoot(cwd) : null;
   const identity = bindingRoot !== null ? resolveShopIdentity(bindingRoot) : null;
-  const boundThemeId = identity?.themeId ?? null;
-  const boundOrgId = identity?.source === "cli_local" ? identity.orgId : null;
+  const haravanIdentity = identity && identity.source !== "sapo_cli_local" ? identity : null;
+  const boundThemeId = haravanIdentity?.themeId ?? null;
+  const boundOrgId = haravanIdentity?.source === "cli_local" ? haravanIdentity.orgId : null;
   const sapoRoot = localCwdExists ? findSapoBindingRoot(cwd) : null;
   const sapoBoundThemeId = sapoRoot !== null ? readSapoBoundThemeId(sapoRoot) : null;
   const scopeKey = scopeKeyOf(event);
@@ -530,7 +531,8 @@ async function handleFileToolBefore(
     }
 
     const bindingRoot = findBindingRoot(rootDir);
-    const shop = bindingRoot !== null ? resolveShopIdentity(bindingRoot) : null;
+    const resolvedShop = bindingRoot !== null ? resolveShopIdentity(bindingRoot) : null;
+    const shop = resolvedShop && resolvedShop.source !== "sapo_cli_local" ? resolvedShop : null;
     const sapoRoot = findSapoBindingRoot(rootDir);
     const sapoThemeId = sapoRoot !== null ? readSapoBoundThemeId(sapoRoot) : null;
     const fetchEntry = settingsFetchState.get(`${scopeKey}::${normalizeFsKey(absTarget)}`);
