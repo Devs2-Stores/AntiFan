@@ -697,6 +697,7 @@ export function loadStandalone(options: {
   popout?: boolean;
   localStorage?: Record<string, string>;
   initialBridgeReport?: unknown;
+  webglAddon?: unknown;
 } = {}): StandaloneHarness {
   const elements = new Map<string, FakeElement>();
   // One focused element per page: a new page starts with none.
@@ -1011,6 +1012,9 @@ export function loadStandalone(options: {
     public dispose(): void {}
   }
   windowStub.WebLinksAddon = { WebLinksAddon: WebLinksAddonGlobal };
+  if (options.webglAddon !== undefined) {
+    windowStub.WebglAddon = options.webglAddon;
+  }
 
   const context = vm.createContext({
     window: windowStub,
@@ -1032,6 +1036,7 @@ export function loadStandalone(options: {
     crypto: { randomUUID: () => `renderer-test-${terminals.length}` },
     Terminal: TerminalGlobal,
     FitAddon: { FitAddon: FitAddonGlobal },
+    ...(options.webglAddon !== undefined ? { WebglAddon: options.webglAddon } : {}),
   });
 
   // The shipped link matcher, so the renderer's link provider runs against the real module.
@@ -1052,6 +1057,14 @@ export function loadStandalone(options: {
     }
     if (windowStub.sessionActivityLevel) {
       (context as unknown as Record<string, unknown>).sessionActivityLevel = windowStub.sessionActivityLevel;
+    }
+  }
+
+  const webglLruPath = path.join(RENDERER_DIR, 'terminal-webgl-lru.js');
+  if (fs.existsSync(webglLruPath)) {
+    vm.runInContext(fs.readFileSync(webglLruPath, 'utf8'), context, { filename: 'terminal-webgl-lru.js' });
+    if (windowStub.TerminalWebglLru) {
+      (context as unknown as Record<string, unknown>).TerminalWebglLru = windowStub.TerminalWebglLru;
     }
   }
 

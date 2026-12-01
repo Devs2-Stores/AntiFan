@@ -1855,7 +1855,7 @@ function releaseTerminalPane(id, item) {
   item.writeTarget = null;
   try { item.fileLinksProvider?.dispose(); } catch {}
   try { item.webLinksAddon?.dispose(); } catch {}
-  try { item.webglAddon?.dispose(); } catch {}
+  releasePaneWebgl(item);
   try { item.term.dispose(); } catch {}
   if (globalResizeObserver) {
     try { globalResizeObserver.unobserve(item.paneEl); } catch {}
@@ -3135,35 +3135,85 @@ async function atomicHydrateSplitPane(pane, providedSnapshot, providedSeq) {
   }
 }
 // A busy TUI redraw costs the DOM renderer a layout + paint pass per frame in this
-// renderer and the GPU process; WebGL draws the same frame from a glyph atlas. A page
-// only gets a few WebGL contexts, and a canvas hidden with its pane can come back with
-// a stale atlas, so only a visible pane owns a context: attached on show, disposed on
-// hide. A lost context disposes the addon and xterm falls back to its DOM renderer.
-function attachWebglAddon(term, onDisposed) {
-  if (typeof WebglAddon === 'undefined' || typeof WebglAddon.WebglAddon !== 'function') return null;
+// renderer and the GPU process; WebGL draws the same frame from a glyph atlas. Keep
+// up to 8 recently used WebGL contexts warm across tab switches (LRU), evicting only
+// the oldest context when the cap is exceeded; on context loss, log once and retry
+// with backoff before keeping the pane on the DOM renderer.
+const TerminalWebglLruCtor =
+  window.TerminalWebglLru
+  || (typeof TerminalWebglLru === 'function' ? TerminalWebglLru : null);
+const terminalWebglLru = typeof TerminalWebglLruCtor === 'function'
+  ? new TerminalWebglLruCtor({ maxContexts: 8, maxRetries: 3, baseBackoffMs: 250 })
+  : null;
+
+function paneWebglKey(item) {
+  if (!item || !item.id) return '';
+  return item.isSplitPane ? `split:${item.id}` : String(item.id);
+}
+
+function attachWebglAddon(term, onContextLoss) {
+  const WebglAddonCtor =
+    (typeof WebglAddon !== 'undefined' && typeof WebglAddon.WebglAddon === 'function' ? WebglAddon.WebglAddon : null)
+    || window.WebglAddon?.WebglAddon
+    || globalThis.WebglAddon?.WebglAddon;
+  if (typeof WebglAddonCtor !== 'function') return null;
   let addon = null;
   try {
-    addon = new WebglAddon.WebglAddon();
+    addon = new WebglAddonCtor();
     addon.onContextLoss(() => {
-      try { addon.dispose(); } catch {}
-      onDisposed(addon);
+      if (typeof onContextLoss === 'function') onContextLoss(addon);
     });
     term.loadAddon(addon);
     return addon;
-  } catch {
+  } catch (err) {
     try { addon?.dispose(); } catch {}
-    return null;
+    throw err;
   }
 }
 
 function setPaneWebgl(item, visible) {
   if (!item || item.released) return;
+  const key = paneWebglKey(item);
+  if (!key) return;
+  if (terminalWebglLru) {
+    if (visible) {
+      terminalWebglLru.acquire(key, {
+        attach: (onContextLoss) => attachWebglAddon(item.term, onContextLoss),
+        onAddonChange: (addon) => {
+          item.webglAddon = addon;
+        },
+        isAlive: () => !item.released,
+      });
+    } else {
+      terminalWebglLru.markHidden(key);
+    }
+    return;
+  }
   if (visible) {
     if (item.webglAddon) return;
-    item.webglAddon = attachWebglAddon(item.term, (lost) => {
-      if (item.webglAddon === lost) item.webglAddon = null;
-    });
+    try {
+      item.webglAddon = attachWebglAddon(item.term, (lost) => {
+        try { lost?.dispose(); } catch {}
+        if (item.webglAddon === lost) item.webglAddon = null;
+        console.warn(`[terminal-webgl] context lost on pane ${key}; falling back to DOM renderer`);
+      });
+    } catch (err) {
+      item.webglAddon = null;
+      console.warn(`[terminal-webgl] attach failed on pane ${key}: ${err && err.message ? err.message : String(err)}`);
+    }
     return;
+  }
+  if (!item.webglAddon) return;
+  const addon = item.webglAddon;
+  item.webglAddon = null;
+  try { addon.dispose(); } catch {}
+}
+
+function releasePaneWebgl(item) {
+  if (!item) return;
+  const key = paneWebglKey(item);
+  if (terminalWebglLru && key) {
+    terminalWebglLru.release(key);
   }
   if (!item.webglAddon) return;
   const addon = item.webglAddon;
@@ -5172,7 +5222,7 @@ function removeSplitPane(pane) {
   pane.writeTarget = null;
   try { pane.webLinksAddon?.dispose(); } catch {}
   try { pane.fileLinksProvider?.dispose(); } catch {}
-  try { pane.webglAddon?.dispose(); } catch {}
+  releasePaneWebgl(pane);
   try { pane.fit?.dispose?.(); } catch {}
   try { pane.term.dispose(); } catch {}
   try { pane.paneEl.remove(); } catch {}
@@ -5246,6 +5296,7 @@ function mountSplit(sessionId, snapshot = undefined, snapshotSeq = undefined, fo
   if (!sessionId) return;
   const existing = splitPanes.get(sessionId);
   if (existing) {
+    setPaneWebgl(existing, true);
     if (typeof snapshotSeq === 'number' && snapshotSeq > existing.lastRenderedSeq) {
       void atomicHydrateSplitPane(existing, snapshot, snapshotSeq);
     }
@@ -5334,9 +5385,7 @@ function mountSplit(sessionId, snapshot = undefined, snapshotSeq = undefined, fo
   splitPaneOrder.push(sessionId);
   layoutSplitRow();
   term.open(hostEl);
-  pane.webglAddon = attachWebglAddon(term, (lost) => {
-    if (pane.webglAddon === lost) pane.webglAddon = null;
-  });
+  setPaneWebgl(pane, true);
   pane.webLinksAddon = attachWebLinksAddon(term, () => sessionId);
   pane.fileLinksProvider = attachFileLinksProvider(term, () => sessionId);
   setupTerminalClipboard(term);

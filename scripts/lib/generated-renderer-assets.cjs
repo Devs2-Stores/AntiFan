@@ -6,6 +6,7 @@
 // and forced a recompile each time.
 module.exports = Object.freeze([
   Object.freeze({ file: 'terminal-write-dispatcher.js', globals: ['TerminalWriteDispatcher', 'globalTerminalWriteDispatcher'] }),
+  Object.freeze({ file: 'terminal-webgl-lru.js', globals: ['TerminalWebglLru'], scoped: true }),
   Object.freeze({ file: 'session-activity.js', globals: ['SessionActivityTracker', 'sessionActivityLevel'] }),
   Object.freeze({ file: 'terminal-file-links.js', globals: ['findTerminalFileLinks', 'findTerminalFileLinkRanges'] }),
   Object.freeze({ file: 'markdown-render.js', globals: ['renderMarkdown', 'resolveMarkdownPath', 'markdownAssetUrl'], scoped: true }),
