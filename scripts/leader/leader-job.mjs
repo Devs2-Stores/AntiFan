@@ -45,13 +45,14 @@ import { BroadcastError, runBroadcast } from "./broadcast.mjs";
 import { checkIdempotentRequest, recordRequest, showRequest } from "./request-ledger.mjs";
 import { buildUnblockedEvent, enrichNeedsMeBoard, findReadyJobs, watchDepUnblock } from "./job-ready.mjs";
 import { applyQuestionsToBoard, collectPendingQuestions, EXIT_QUESTION, formatQuestionEvent, listPendingQuestions, nextWaitWake, readQuestionFile, validateQuestionId, validateReplyChoice, writeAnswerAtomic } from "./worker-questions.mjs";
+import { buildAgyResumeLine, buildOmpResumeInput, defaultAgyDataDir, resolveResumeTarget } from "./worker-resume.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
 const DEFAULT_DATA_ROOT = "E:/Work/.antifan-data";
 const JOB_SCHEMA = "leader-job/1";
 const HOST = "Taiz";
-const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "dry-run", "ignore-deps", "no-snapshot", "idle", "busy", "send", "approve", "reject"]);
+const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "dry-run", "ignore-deps", "no-snapshot", "idle", "busy", "send", "approve", "reject", "resume"]);
 const VERIFY_KINDS = ["sheet", "dashboard", "storefront", "adhoc"];
 const VERIFY_STATUSES = ["PASS", "WARN", "FAIL", "UNREADABLE"];
 const PROBES = { themeId: "themeId.js", overflow: "overflow.js", "element-rect": "element-rect.js", "dashboard-issue": "dashboard-issue.js", "trello-card": "trello-card.js", "telegram-otp": "telegram-otp.js" };
@@ -143,7 +144,7 @@ Commands
        is fenced by untrusted.mjs and placed before the task text, so the Leader never assembles a prompt by hand.
   dispatch --job DIR --worker TERMINAL [--prompt FILE] [--kind work|followup|close|review] [--cli omp|agy]
        [--tier mechanical|standard|deep] [--model ID] [--effort LEVEL] [--reason "<why>"]
-       [--mode auto|fresh|followup] [--cwd DIR] [--skip-token-probe --reason "<why>"] [--owner-quote "<owner's words>"]
+       [--mode auto|fresh|followup] [--resume] [--cwd DIR] [--skip-token-probe --reason "<why>"] [--owner-quote "<owner's words>"]
        [--allow-busy] [--allow-low-memory] [--allow-low-disk] [--allow-no-owner] [--allow-extra-round --reason "<text>"]
        [--ignore-deps --reason "<why>"] [--allow-ide-suffix-model] [--cap name=NUMBER]... [--forbid "<action>"]...
        [--request-id ID] [--files "p1,p2"] [--snapshot-max-mb N] [--no-snapshot --reason "<why>"]
@@ -151,6 +152,9 @@ Commands
        unless --ignore-deps --reason "<why>" is passed (stored on the round).
        Without --prompt a work/followup round uses the round's own prompt file (<slug>.prompt.md that init wrote, later
        <slug>.rN.prompt.md) and is refused when that file does not exist; close and review write their template there.
+       --resume (--kind followup only) resumes the previous round's OMP session transcript or Agy conversation on a new
+       shell pane (omp --resume "<transcript>" ... or agy --resume '<id>' ...) when the old worker pane is closed,
+       recording round.resumedFrom {round, session} (refused if that pane is still open or no session/conversation is found).
        Stamp dispatchedAt/preRunSeq, append a round, state=dispatched, print {input} for terminal.write. A followup round
        (typed into a pane that already runs the agent CLI) also prints {message}: pass it as terminal.write {message}, not
        {input}. closeNow lists
@@ -1302,6 +1306,13 @@ async function cmdDispatch(flags) {
   const cli = String(one(flags, "cli") || "omp").toLowerCase();
   if (!WORKER_CLIS.includes(cli)) throw new CliError(EXIT.USAGE, `--cli must be ${WORKER_CLIS.join(" or ")}`);
   const isAgy = cli === "agy";
+  const resume = one(flags, "resume") === true;
+  if (resume && kind !== "followup") {
+    throw new CliError(EXIT.USAGE, `--resume only applies to --kind followup (got --kind ${kind})`, {
+      kind,
+      next: `node ${fwd(path.join(HERE, "leader-job.mjs"))} dispatch --job ${fwd(dir)} --worker ${worker} --kind followup --resume${isAgy ? " --cli agy" : ""} --tier <TIER>`,
+    });
+  }
   if (job.subject.kind === "adhoc" && (kind === "close" || kind === "review")) {
     throw new CliError(EXIT.REFUSED, `an ad-hoc job has no ${kind} round (no dashboard Stage to close, no issue to review): verify with record --kind adhoc, then close`);
   }
@@ -1418,9 +1429,31 @@ async function cmdDispatch(flags) {
   // so there the round names the tier it needs and the fit is only warned about. Close and review rounds may still run
   // on a 9router/cc model: only a round doing the work would fail at every tool (that route names every MCP tool with
   // an _ide suffix the runtime rejects).
+  const explicitMode = one(flags, "mode");
+  if (explicitMode !== undefined && !["auto", "fresh", "followup"].includes(explicitMode)) {
+    throw new CliError(EXIT.USAGE, "--mode must be auto, fresh or followup");
+  }
   const prevAgyOnWorker = isAgy ? [...job.rounds].reverse().find((r) => r.worker?.terminal === worker && r.worker?.cli === "agy" && !r.deadAt) ?? null : null;
-  let mode = one(flags, "mode") || (isAgy ? (kind === "followup" && prevAgyOnWorker ? "followup" : "fresh") : "auto");
-  if (!["auto", "fresh", "followup"].includes(mode)) throw new CliError(EXIT.USAGE, "--mode must be auto, fresh or followup");
+  let resumeTarget = null;
+  if (resume) {
+    const res = resolveResumeTarget({
+      job,
+      cli,
+      worker,
+      kind,
+      explicitMode,
+      run,
+      runsDir,
+      sessionsDir: one(flags, "sessions-dir") || defaultSessionsDir(),
+      agyDataDir: one(flags, "agy-data-dir") || defaultAgyDataDir(),
+      agyTerminalState: isAgy && prevAgyOnWorker ? agyTerminalRegistryState(worker) : null,
+      jobDir: dir,
+      cliScript: path.join(HERE, "leader-job.mjs"),
+    });
+    if (!res.ok) throw new CliError(EXIT[res.code] ?? EXIT.REFUSED, res.message, { ...res.extra, ...(res.next ? { next: res.next } : {}) });
+    resumeTarget = res;
+  }
+  let mode = resumeTarget ? "fresh" : explicitMode || (isAgy ? (kind === "followup" && prevAgyOnWorker ? "followup" : "fresh") : "auto");
   if (mode === "auto") mode = isAgy ? (prevAgyOnWorker ? "followup" : "fresh") : run && run.ompSessionId && run.state !== "ended" ? "followup" : "fresh";
   const work = kind === "work" || kind === "followup";
   const configFile = defaultConfigFile();
@@ -1649,7 +1682,7 @@ async function cmdDispatch(flags) {
       { volume: diskShort.path, freeBytes: diskShort.freeBytes, floorBytes: diskShort.floorBytes, alarmed: latched, next: "free space (delete scratch, empty the Recycle Bin), then dispatch again; --allow-low-disk only on the user's say-so" },
     );
   }
-  if (mode === "fresh" && job.subject.kind !== "adhoc") {
+  if (mode === "fresh" && !resumeTarget && job.subject.kind !== "adhoc") {
     const s = job.subject;
     const missing = [["issueId", String(s.issueId)], ["host", s.host], ["shop", s.shop], ["sheetId", s.sheetId]].filter(([, v]) => !rendered.includes(v)).map(([k]) => k);
     if (missing.length) throw new CliError(EXIT.REFUSED, `fresh worker prompt lacks the guard values: ${missing.join(", ")}`);
@@ -1712,13 +1745,15 @@ async function cmdDispatch(flags) {
         `    }`,
         `  }`,
         `} catch {}`,
-        `& agy --model ${psSingle(choice.model)} --dangerously-skip-permissions -i ${psSingle(agyPrompt)}`,
+        resumeTarget ? buildAgyResumeLine({ session: resumeTarget.resumedFrom.session, model: choice.model, prompt: agyPrompt, psSingle }) : `& agy --model ${psSingle(choice.model)} --dangerously-skip-permissions -i ${psSingle(agyPrompt)}`,
         ``,
       ].join(`\r\n`);
       fs.writeFileSync(launcherPath, `\uFEFF${psBody}`, "utf8");
       input = `& "${launcherPath}"\r`;
     } else {
-      input = `omp --model ${choice.model} --thinking ${choice.effort} "@${promptPath}"\r`;
+      input = resumeTarget
+        ? buildOmpResumeInput({ transcriptPath: resumeTarget.transcriptPath, model: choice.model, effort: choice.effort, promptPath })
+        : `omp --model ${choice.model} --thinking ${choice.effort} "@${promptPath}"\r`;
     }
   } else {
     input = `${followupText}\r`;
@@ -1738,6 +1773,7 @@ async function cmdDispatch(flags) {
     report: null,
     verification: {},
   };
+  if (resumeTarget) round.resumedFrom = resumeTarget.resumedFrom;
   if (kind === "review") round.stateBefore = job.state;
   if (extraRoundReason) round.extraRoundReason = extraRoundReason;
   if (ignoreDepsInfo) round.ignoreDeps = ignoreDepsInfo;
@@ -1779,6 +1815,7 @@ async function cmdDispatch(flags) {
     state: job.state,
     input,
     ...(launcherPath ? { launcherPath } : {}),
+    ...(resumeTarget ? { resumedFrom: resumeTarget.resumedFrom, resumeTranscript: resumeTarget.transcriptPath } : {}),
     ...(agyTrust?.added?.length ? { trustedWorkspacesAdded: agyTrust.added } : {}),
     ...(mode === "followup" ? { message: followupText } : {}),
     promptPath,
@@ -3917,7 +3954,7 @@ const COMMAND_FORMS = {
   "gate-create": 'gate-create --job DIR --title "<text>" [--blocks dispatch|close]',
   "gate-resolve": 'gate-resolve --job DIR --id g-<n> --approve|--reject --owner-quote "<owner\'s words>"',
   close: "close --job DIR [--without-done] [--keep-workers]",
-  dispatch: "dispatch --job DIR --worker TERMINAL [--kind work|followup|close|review] [--prompt FILE] [--cwd DIR] [--files \"p1,p2\"] [--snapshot-max-mb N] [--no-snapshot --reason \"<why>\"] [--skip-token-probe] [--ignore-deps --reason TEXT] [--allow-ide-suffix-model]",
+  dispatch: "dispatch --job DIR --worker TERMINAL [--kind work|followup|close|review] [--prompt FILE] [--resume] [--cwd DIR] [--files \"p1,p2\"] [--snapshot-max-mb N] [--no-snapshot --reason \"<why>\"] [--skip-token-probe] [--ignore-deps --reason TEXT] [--allow-ide-suffix-model]",
   "validate-report": "validate-report --job DIR [--round N]",
   "fill-task": "fill-task --job DIR --task-file FILE [--customer-file FILE] [--label TEXT]",
   restore: "restore --job DIR --round N [--dry-run] [--file PATH]...",
