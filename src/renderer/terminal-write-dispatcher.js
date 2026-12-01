@@ -5,15 +5,39 @@ var module = { exports: exports };
  * AntiFan Terminal High-Throughput Write Dispatcher
  *
  * Implements:
- * 1. Interactive Fast-Path: 0ms latency for small interactive keystrokes (<= 256 bytes) when idle.
+ * 1. Interactive Fast-Path: 0ms latency for small interactive chunks (<= 256 UTF-16 code units) when idle.
  * 2. In-Flight Backpressure Guard: Guarantees strict FIFO ordering with zero interleaving during async xterm parser ticks.
- * 3. Bounded 64K-unit Dequeue & Frame Yielding: Drains up to 64K UTF-16 code units per frame, splitting large chunks without breaking surrogate pairs.
+ * 3. 16K Bounded Slicing & Frame Budget Yielding: Drains up to 16K UTF-16 code units per xterm.write slice,
+ *    schedules the next slice via MessageChannel.postMessage as soon as xterm's write callback fires, and
+ *    yields to requestAnimationFrame once cumulative work within a frame reaches the frame time budget (8 ms).
+ * 4. Queue Cap & Overflow Callback: Bounds queued characters per terminal (8 MiB by default) and notifies the
+ *    caller to trigger authoritative resync instead of growing unboundedly.
  */
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.globalTerminalWriteDispatcher = exports.TerminalWriteDispatcher = exports.MAX_FRAME_WRITE_BYTES = void 0;
+exports.globalTerminalWriteDispatcher = exports.TerminalWriteDispatcher = exports.FAST_PATH_MAX_CHARS = exports.DEFAULT_MAX_QUEUE_CHARS = exports.DEFAULT_FRAME_BUDGET_MS = exports.MAX_FRAME_WRITE_BYTES = exports.MAX_SLICE_WRITE_CHARS = void 0;
 exports.getUtf8ByteLength = getUtf8ByteLength;
 exports.sliceUtf8Bytes = sliceUtf8Bytes;
-exports.MAX_FRAME_WRITE_BYTES = 65536; // 64K UTF-16 code units per frame render budget
+exports.MAX_SLICE_WRITE_CHARS = 16384; // 16K UTF-16 code units per xterm.write slice
+exports.MAX_FRAME_WRITE_BYTES = exports.MAX_SLICE_WRITE_CHARS; // Back-compat alias
+exports.DEFAULT_FRAME_BUDGET_MS = 8; // Max cumulative write work per frame before yielding to rAF paint
+exports.DEFAULT_MAX_QUEUE_CHARS = 8 * 1024 * 1024; // 8 MiB UTF-16 code units cap per terminal
+exports.FAST_PATH_MAX_CHARS = 256; // 0ms fast-path threshold for small idle interactive chunks
+function setPortRef(channel, active) {
+    if (!channel)
+        return;
+    const ports = [
+        channel.port1,
+        channel.port2,
+    ];
+    for (const port of ports) {
+        if (active) {
+            port.ref?.();
+        }
+        else {
+            port.unref?.();
+        }
+    }
+}
 /**
  * Accurately measures the UTF-8 byte length of a string by iterating code points.
  */
@@ -110,11 +134,29 @@ function sliceUtf8Bytes(str, maxBytes) {
 class TerminalWriteDispatcher {
     requestFrame;
     cancelFrame;
+    scheduleImmediate;
+    cancelImmediate;
+    now;
     activeFrames = new Map();
+    pendingImmediates = new Map();
+    fallbackImmediateTimers = new Map();
+    immediateChannel = undefined;
     nextFrameId = 0;
+    nextImmediateId = 0;
+    frameWindowResetMs;
+    maxSliceChars;
     maxFrameBytes;
+    frameBudgetMs;
+    maxQueueChars;
     constructor(options) {
-        this.maxFrameBytes = options?.maxFrameBytes ?? exports.MAX_FRAME_WRITE_BYTES;
+        this.maxSliceChars = options?.maxSliceChars ?? options?.maxFrameBytes ?? exports.MAX_SLICE_WRITE_CHARS;
+        this.maxFrameBytes = this.maxSliceChars;
+        this.frameBudgetMs = options?.frameBudgetMs ?? exports.DEFAULT_FRAME_BUDGET_MS;
+        this.maxQueueChars = options?.maxQueueChars ?? exports.DEFAULT_MAX_QUEUE_CHARS;
+        this.frameWindowResetMs = Math.max(16, this.frameBudgetMs * 2);
+        this.now =
+            options?.now ??
+                (() => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now()));
         if (options?.requestFrame) {
             this.requestFrame = options.requestFrame;
         }
@@ -174,16 +216,143 @@ class TerminalWriteDispatcher {
         else {
             this.cancelFrame = (id) => clearTimeout(id);
         }
+        if (options?.scheduleImmediate) {
+            this.scheduleImmediate = options.scheduleImmediate;
+            this.cancelImmediate = options.cancelImmediate ?? (() => { });
+        }
+        else {
+            this.scheduleImmediate = (cb) => {
+                const channel = this.ensureImmediateChannel();
+                if (channel) {
+                    const id = ++this.nextImmediateId;
+                    this.pendingImmediates.set(id, cb);
+                    setPortRef(channel, true);
+                    try {
+                        channel.port2.postMessage(id);
+                        return id;
+                    }
+                    catch {
+                        this.pendingImmediates.delete(id);
+                        if (this.pendingImmediates.size === 0) {
+                            setPortRef(channel, false);
+                        }
+                    }
+                }
+                const id = ++this.nextImmediateId;
+                const timerId = setTimeout(() => {
+                    this.fallbackImmediateTimers.delete(id);
+                    cb();
+                }, 0);
+                this.fallbackImmediateTimers.set(id, timerId);
+                return id;
+            };
+            this.cancelImmediate = (id) => {
+                if (this.pendingImmediates.delete(id) && this.pendingImmediates.size === 0) {
+                    setPortRef(this.immediateChannel ?? null, false);
+                }
+                const timerId = this.fallbackImmediateTimers.get(id);
+                if (timerId !== undefined) {
+                    this.fallbackImmediateTimers.delete(id);
+                    clearTimeout(timerId);
+                }
+            };
+        }
     }
-    createTarget(term, onPostWrite) {
+    ensureImmediateChannel() {
+        if (this.immediateChannel !== undefined) {
+            return this.immediateChannel;
+        }
+        if (typeof MessageChannel !== 'function') {
+            this.immediateChannel = null;
+            return null;
+        }
+        try {
+            const channel = new MessageChannel();
+            channel.port1.onmessage = (event) => {
+                const id = typeof event?.data === 'number' ? event.data : -1;
+                const cb = this.pendingImmediates.get(id);
+                if (cb) {
+                    this.pendingImmediates.delete(id);
+                }
+                if (this.pendingImmediates.size === 0) {
+                    setPortRef(channel, false);
+                }
+                if (cb) {
+                    cb();
+                }
+            };
+            setPortRef(channel, false);
+            this.immediateChannel = channel;
+        }
+        catch {
+            this.immediateChannel = null;
+        }
+        return this.immediateChannel;
+    }
+    resetFrameBudgetIfIdle(target, now) {
+        // Only reset after a genuine idle gap since the last slice completed, so a slow
+        // single slice (> 16ms) cannot mistake its own execution time for an idle frame.
+        if (target.lastWorkEndTime !== null && now - target.lastWorkEndTime >= this.frameWindowResetMs) {
+            target.frameWorkMs = 0;
+            target.frameBudgetAnchor = null;
+            target.lastWorkEndTime = null;
+        }
+    }
+    hasExhaustedFrameBudget(target, now) {
+        if (this.frameBudgetMs <= 0) {
+            return target.frameBudgetAnchor !== null;
+        }
+        if (target.frameBudgetAnchor === null) {
+            return false;
+        }
+        const wallElapsed = Math.max(0, now - target.frameBudgetAnchor);
+        return target.frameWorkMs >= this.frameBudgetMs || wallElapsed >= this.frameBudgetMs;
+    }
+    scheduleSliceFlush(target) {
+        const gen = target.writeGeneration;
+        let fired = false;
+        const handle = this.scheduleImmediate(() => {
+            fired = true;
+            target.writeSliceId = null;
+            if (target.writeGeneration !== gen)
+                return;
+            this.flushWrite(target);
+        });
+        if (!fired && target.writeGeneration === gen) {
+            target.writeSliceId = handle;
+        }
+    }
+    scheduleFrameFlush(target) {
+        const gen = target.writeGeneration;
+        let fired = false;
+        const handle = this.requestFrame(() => {
+            fired = true;
+            target.writeRafId = null;
+            if (target.writeGeneration !== gen)
+                return;
+            target.frameWorkMs = 0;
+            target.frameBudgetAnchor = null;
+            target.lastWorkEndTime = null;
+            this.flushWrite(target);
+        });
+        if (!fired && target.writeGeneration === gen) {
+            target.writeRafId = handle;
+        }
+    }
+    createTarget(term, onPostWrite, onOverflow) {
         return {
             term,
             writeQueue: [],
             queueByteLength: 0,
             isWriting: false,
             writeRafId: null,
+            writeSliceId: null,
             writeGeneration: 0,
+            frameWorkMs: 0,
+            frameBudgetAnchor: null,
+            lastWorkEndTime: null,
             onPostWrite,
+            onOverflow,
         };
     }
     queueWrite(target, chunk) {
@@ -191,56 +360,88 @@ class TerminalWriteDispatcher {
             return;
         // Budget in UTF-16 code units (chunk.length): an O(1) measure that tracks
         // parser cost closely enough for frame budgeting without an O(n) UTF-8 scan.
-        const chunkBytes = chunk.length;
+        const chunkChars = chunk.length;
+        if (this.maxQueueChars > 0 && target.queueByteLength + chunkChars > this.maxQueueChars) {
+            const info = {
+                queuedChars: target.queueByteLength,
+                incomingChars: chunkChars,
+                maxQueueChars: this.maxQueueChars,
+            };
+            // Cancel pending/in-flight writes before notifying overflow so stale callbacks
+            // cannot emit out-of-date acks or interleave while the caller resyncs.
+            this.cancel(target);
+            try {
+                target.onOverflow?.(info);
+            }
+            catch { }
+            return;
+        }
         target.writeQueue.push(chunk);
-        target.queueByteLength += chunkBytes;
+        target.queueByteLength += chunkChars;
         // If a write is currently in-flight in xterm, let the in-flight callback drain the queue to maintain strict FIFO
         if (target.isWriting) {
             return;
         }
-        // Fast-path: single small interactive keystroke/chunk (<= 256 bytes) and no pending RAF -> flush immediately (0ms latency)
-        if (target.writeQueue.length === 1 && target.queueByteLength <= 256 && target.writeRafId === null) {
+        // Fast-path: single small interactive keystroke/chunk (<= 256 chars) when idle -> flush immediately (0ms latency)
+        if (target.writeQueue.length === 1 &&
+            target.queueByteLength <= exports.FAST_PATH_MAX_CHARS &&
+            target.writeRafId === null &&
+            target.writeSliceId === null) {
             this.flushWrite(target);
             return;
         }
-        // If accumulated data exceeds frame budget (>= 64KB) and no RAF is running, flush bounded slice immediately
-        if (target.queueByteLength >= this.maxFrameBytes && target.writeRafId === null) {
+        // Preserve any already-scheduled frame yield or pending slice drain
+        if (target.writeRafId !== null || target.writeSliceId !== null) {
+            return;
+        }
+        const now = this.now();
+        this.resetFrameBudgetIfIdle(target, now);
+        if (this.hasExhaustedFrameBudget(target, now)) {
+            this.scheduleFrameFlush(target);
+            return;
+        }
+        // Flush immediately once a full 16K slice is ready; otherwise coalesce via MessageChannel
+        if (target.queueByteLength >= this.maxSliceChars) {
             this.flushWrite(target);
             return;
         }
-        // Schedule RAF batching
-        if (target.writeRafId === null) {
-            target.writeRafId = this.requestFrame(() => {
-                this.flushWrite(target);
-            });
-        }
+        this.scheduleSliceFlush(target);
     }
     flushWrite(target) {
         if (target.writeRafId !== null) {
             this.cancelFrame(target.writeRafId);
             target.writeRafId = null;
         }
+        if (target.writeSliceId !== null) {
+            this.cancelImmediate(target.writeSliceId);
+            target.writeSliceId = null;
+        }
         if (target.writeQueue.length === 0 || target.isWriting) {
             return;
         }
-        // Bounded dequeue: drain at most maxFrameBytes code units via a head-index
+        const sliceStart = this.now();
+        this.resetFrameBudgetIfIdle(target, sliceStart);
+        if (target.frameBudgetAnchor === null) {
+            target.frameBudgetAnchor = sliceStart;
+        }
+        // Bounded dequeue: drain at most maxSliceChars code units via a head-index
         // pointer, then join the batch once — per-element shift() is O(n) per chunk.
         const queue = target.writeQueue;
         const parts = [];
         let accumulatedBytes = 0;
         let drained = 0;
         let remainder = null;
-        while (drained < queue.length && accumulatedBytes < this.maxFrameBytes) {
+        while (drained < queue.length && accumulatedBytes < this.maxSliceChars) {
             const head = queue[drained];
             const headBytes = head.length;
-            const budget = this.maxFrameBytes - accumulatedBytes;
+            const budget = this.maxSliceChars - accumulatedBytes;
             if (headBytes <= budget) {
                 parts.push(head);
                 accumulatedBytes += headBytes;
                 drained++;
             }
             else {
-                // Split the head chunk at the budget without breaking a surrogate pair.
+                // Split the head chunk at the slice budget without breaking a surrogate pair.
                 let sliceEnd = budget;
                 if (sliceEnd > 0 && sliceEnd < headBytes) {
                     const code = head.charCodeAt(sliceEnd - 1);
@@ -249,13 +450,18 @@ class TerminalWriteDispatcher {
                     }
                 }
                 if (sliceEnd <= 0) {
-                    // Budget too small for even one code point: emit the pair whole rather
-                    // than a lone surrogate or an empty write that would stall the queue.
+                    if (accumulatedBytes > 0) {
+                        // Defer the surrogate pair intact to the next slice instead of exceeding maxSliceChars.
+                        break;
+                    }
+                    // Single slice budget < 2 code units: emit the pair whole rather than stalling the queue.
                     sliceEnd = Math.min(2, headBytes);
                 }
                 parts.push(head.slice(0, sliceEnd));
                 accumulatedBytes += sliceEnd;
-                remainder = head.slice(sliceEnd);
+                if (sliceEnd < headBytes) {
+                    remainder = head.slice(sliceEnd);
+                }
                 drained++;
                 break;
             }
@@ -283,11 +489,22 @@ class TerminalWriteDispatcher {
                 target.onPostWrite?.();
             }
             catch { }
-            // If more data remains in queue, schedule next frame slice to keep UI responsive
-            if (target.writeQueue.length > 0 && target.writeRafId === null) {
-                target.writeRafId = this.requestFrame(() => {
-                    this.flushWrite(target);
-                });
+            const sliceEnd = this.now();
+            target.frameWorkMs += Math.max(0, sliceEnd - sliceStart);
+            target.lastWorkEndTime = sliceEnd;
+            // Schedule next slice immediately via MessageChannel while frame budget remains,
+            // or yield to requestAnimationFrame once the frame budget is spent.
+            if (target.writeGeneration === gen &&
+                !target.isWriting &&
+                target.writeQueue.length > 0 &&
+                target.writeRafId === null &&
+                target.writeSliceId === null) {
+                if (this.hasExhaustedFrameBudget(target, sliceEnd)) {
+                    this.scheduleFrameFlush(target);
+                }
+                else {
+                    this.scheduleSliceFlush(target);
+                }
             }
         };
         try {
@@ -303,9 +520,16 @@ class TerminalWriteDispatcher {
             this.cancelFrame(target.writeRafId);
             target.writeRafId = null;
         }
+        if (target.writeSliceId !== null) {
+            this.cancelImmediate(target.writeSliceId);
+            target.writeSliceId = null;
+        }
         target.writeQueue = [];
         target.queueByteLength = 0;
         target.isWriting = false;
+        target.frameWorkMs = 0;
+        target.frameBudgetAnchor = null;
+        target.lastWorkEndTime = null;
     }
 }
 exports.TerminalWriteDispatcher = TerminalWriteDispatcher;

@@ -2681,16 +2681,29 @@ async function processIncomingChunk(viewState, chunk, isSplit) {
   if (batchFrom > 0 && batchThrough >= batchFrom) {
     if (batchFrom <= viewState.lastRenderedSeq + 1 && viewState.lastRenderedSeq + 1 <= batchThrough) {
       // Contiguous (or overlapping) continuation: advance straight to throughSeq.
+      const prevRenderedSeq = viewState.lastRenderedSeq;
+      const prevPendingAckSeq = viewState.pendingWriteAckSeq;
       viewState.lastRenderedSeq = batchThrough;
       viewState.pendingWriteAckSeq = batchThrough;
       writeChunk(viewState, chunkData, isSplit);
+      if (viewState.syncState === 'DEGRADED') {
+        // Dispatcher overflow degraded the pane before accepting this chunk; keep seq at last accepted edge.
+        viewState.lastRenderedSeq = prevRenderedSeq;
+        viewState.pendingWriteAckSeq = prevPendingAckSeq;
+      }
       return;
     }
     // batchFrom > lastRenderedSeq + 1: genuine gap -> recovery below.
   } else if (chunkSeq === viewState.lastRenderedSeq + 1 || (viewState.lastRenderedSeq === 0 && chunkSeq === 1)) {
+    const prevRenderedSeq = viewState.lastRenderedSeq;
+    const prevPendingAckSeq = viewState.pendingWriteAckSeq;
     viewState.lastRenderedSeq = chunkSeq;
     viewState.pendingWriteAckSeq = chunkSeq;
     writeChunk(viewState, chunkData, isSplit);
+    if (viewState.syncState === 'DEGRADED') {
+      viewState.lastRenderedSeq = prevRenderedSeq;
+      viewState.pendingWriteAckSeq = prevPendingAckSeq;
+    }
     return;
   }
 
@@ -4265,6 +4278,14 @@ function writeToTerminalPane(item, chunk) {
   }
 }
 
+function handleWriteQueueOverflow(viewState) {
+  if (!viewState || viewState.released || viewState.syncState === 'DEGRADED' || viewState.activeHydratingEpoch !== null) {
+    return;
+  }
+  viewState.liveQueue = [];
+  degradePane(viewState, viewState.id || activeId);
+}
+
 function getWriteTargetFor(item) {
   if (item.writeTarget) return item.writeTarget;
   const dispatcher = window.globalTerminalWriteDispatcher;
@@ -4278,7 +4299,7 @@ function getWriteTargetFor(item) {
       scheduleCoalescedAck(item.id, item.sessionGeneration || 0, item.pendingWriteAckSeq);
       item.lastAckedSeq = item.pendingWriteAckSeq;
     }
-  });
+  }, () => handleWriteQueueOverflow(item));
   return item.writeTarget;
 }
 
@@ -4297,7 +4318,7 @@ function writeToSplitPane(pane, chunk) {
   const dispatcher = window.globalTerminalWriteDispatcher;
   if (dispatcher) {
     if (!pane.writeTarget || pane.writeTarget.term !== pane.term) {
-      pane.writeTarget = dispatcher.createTarget(pane.term, afterPaint);
+      pane.writeTarget = dispatcher.createTarget(pane.term, afterPaint, () => handleWriteQueueOverflow(pane));
     }
     try {
       __terminalBench?.record('T2', { sessionId: pane.id });

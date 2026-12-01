@@ -5,13 +5,24 @@ import {
   sliceUtf8Bytes,
   getUtf8ByteLength,
   MAX_FRAME_WRITE_BYTES,
+  MAX_SLICE_WRITE_CHARS,
+  DEFAULT_FRAME_BUDGET_MS,
+  DEFAULT_MAX_QUEUE_CHARS,
   type TerminalWritable,
+  type TerminalQueueOverflowInfo,
 } from '../../src/shared/terminal-write-dispatcher';
 import { NativeTabHost, type TabHostCloseAdmission } from '../../src/main/browser/native-tab-host';
 import type { IpcRoute } from '../../src/main/browser/ipc-router';
 import { TerminalManager } from '../../src/main/browser/terminal-manager';
 import { TERMINAL_CHANNELS } from '../../src/shared/contracts';
 import { CapabilityError } from '../../src/shared/control-plane-contracts';
+
+function hasLoneSurrogateEdge(str: string): boolean {
+  if (!str) return false;
+  const first = str.charCodeAt(0);
+  const last = str.charCodeAt(str.length - 1);
+  return (first >= 0xdc00 && first <= 0xdfff) || (last >= 0xd800 && last <= 0xdbff);
+}
 
 describe('TerminalWriteDispatcher (Production Engine Test)', () => {
   it('executes 0ms fast-path write for single interactive chunks when idle', () => {
@@ -34,7 +45,7 @@ describe('TerminalWriteDispatcher (Production Engine Test)', () => {
     assert.strictEqual(target.writeQueue.length, 0);
   });
 
-  it('guarantees strict FIFO ordering and in-flight backpressure when chunks arrive while writing', () => {
+  it('guarantees strict FIFO ordering and schedules next slice via immediate lane while frame budget remains', () => {
     const written: string[] = [];
     let finishInFlightWrite: (() => void) | null = null;
 
@@ -46,12 +57,19 @@ describe('TerminalWriteDispatcher (Production Engine Test)', () => {
     };
 
     const frameCallbacks: (() => void)[] = [];
+    const immediateCallbacks: (() => void)[] = [];
     const dispatcher = new TerminalWriteDispatcher({
+      now: () => 0,
       requestFrame(cb) {
         frameCallbacks.push(cb);
         return frameCallbacks.length;
       },
       cancelFrame() {},
+      scheduleImmediate(cb) {
+        immediateCallbacks.push(cb);
+        return immediateCallbacks.length;
+      },
+      cancelImmediate() {},
     });
     const target = dispatcher.createTarget(mockTerm);
 
@@ -71,14 +89,15 @@ describe('TerminalWriteDispatcher (Production Engine Test)', () => {
     assert.strictEqual(target.writeQueue.length, 3);
     assert.strictEqual(target.isWriting, true);
 
-    // 3. Complete write 1
+    // 3. Complete write 1: remaining queue must schedule immediately (not wait 16ms rAF)
     assert.ok(finishInFlightWrite);
     const cb1 = finishInFlightWrite as () => void;
     finishInFlightWrite = null;
     cb1();
-    // Advance frame for queued chunks
-    assert.strictEqual(frameCallbacks.length, 1);
-    frameCallbacks.shift()!();
+    assert.strictEqual(frameCallbacks.length, 0);
+    assert.strictEqual(immediateCallbacks.length, 1);
+    immediateCallbacks.shift()!();
+
     // Verify write 2 executed with all 3 chunks coalesced in strict FIFO order
     assert.strictEqual(written.length, 2);
     assert.strictEqual(written[1], 'chunk-2chunk-3chunk-4');
@@ -109,87 +128,336 @@ describe('TerminalWriteDispatcher (Production Engine Test)', () => {
     }
   });
 
-  it('bounds large multi-frame writes to 64KB per frame and yields to browser frame schedule', () => {
+  it('bounds writes to 16K code units per slice without splitting surrogate pairs across slices', () => {
+    assert.strictEqual(MAX_SLICE_WRITE_CHARS, 16384);
+    assert.strictEqual(MAX_FRAME_WRITE_BYTES, MAX_SLICE_WRITE_CHARS);
+
     const frameCallbacks: (() => void)[] = [];
+    const immediateCallbacks: (() => void)[] = [];
     const dispatcher = new TerminalWriteDispatcher({
+      now: () => 0,
       requestFrame(cb) {
         frameCallbacks.push(cb);
         return frameCallbacks.length;
       },
       cancelFrame() {},
+      scheduleImmediate(cb) {
+        immediateCallbacks.push(cb);
+        return immediateCallbacks.length;
+      },
+      cancelImmediate() {},
     });
 
     const writtenSlices: string[] = [];
-    let inFlightCb: (() => void) | null = null;
+    const flight: { cb: (() => void) | null } = { cb: null };
 
     const mockTerm: TerminalWritable = {
       write(data: string, cb?: () => void) {
         writtenSlices.push(data);
-        inFlightCb = cb || null;
+        flight.cb = cb || null;
       },
     };
 
     const target = dispatcher.createTarget(mockTerm);
 
-    // Create a 150K-unit payload consisting of mixed Unicode text (the frame
-    // budget is measured in UTF-16 code units, not UTF-8 bytes)
-    const pattern = 'Line [TEST] - Chào mừng đến với AntiFan Browser 🚀\n';
-    let largePayload = '';
-    while (largePayload.length < 150 * 1024) {
-      largePayload += pattern;
-    }
-    const totalExpectedBytes = getUtf8ByteLength(largePayload);
+    // Put a surrogate pair right across the 16384 boundary (indices 16383..16384)
+    const boundaryPayload =
+      'x'.repeat(MAX_SLICE_WRITE_CHARS - 1) +
+      '🚀' +
+      'Line [TEST] - Chào mừng đến với AntiFan Browser 🚀\n'.repeat(500);
+    const totalExpectedBytes = getUtf8ByteLength(boundaryPayload);
 
-    // Queue the 150KB payload
-    dispatcher.queueWrite(target, largePayload);
+    dispatcher.queueWrite(target, boundaryPayload);
 
-    // Slice 1: Must be sent immediately (queue >= 64K units) but capped to <= 64K UTF-16 code units
+    // Slice 1 must back off to 16383 so the surrogate pair stays whole on Slice 2
     assert.strictEqual(writtenSlices.length, 1);
-    assert.ok(writtenSlices[0]!.length <= MAX_FRAME_WRITE_BYTES);
+    assert.strictEqual(writtenSlices[0]!.length, MAX_SLICE_WRITE_CHARS - 1);
+    assert.ok(!hasLoneSurrogateEdge(writtenSlices[0]!));
     assert.strictEqual(target.isWriting, true);
 
-    // Complete Frame 1 write in xterm
-    assert.ok(inFlightCb);
-    const cb1 = inFlightCb as () => void;
-    inFlightCb = null;
-    cb1();
+    while (flight.cb) {
+      const cb = flight.cb;
+      flight.cb = null;
+      cb();
+      assert.strictEqual(frameCallbacks.length, 0);
+      if (immediateCallbacks.length > 0) {
+        immediateCallbacks.shift()!();
+      }
+    }
 
-    // Verify next slice was scheduled via requestFrame
-    assert.strictEqual(frameCallbacks.length, 1);
-    // Execute Frame 2 callback
-    const frameCb1 = frameCallbacks.shift()!;
-    frameCb1();
-
-    // Slice 2: Sent to xterm, capped to <= 64K UTF-16 code units
-    assert.strictEqual(writtenSlices.length, 2);
-    assert.ok(writtenSlices[1]!.length <= MAX_FRAME_WRITE_BYTES);
-
-    // Complete Frame 2 write in xterm
-    assert.ok(inFlightCb);
-    const cb2 = inFlightCb as () => void;
-    inFlightCb = null;
-    cb2();
-
-    // Verify Frame 3 scheduled
-    assert.strictEqual(frameCallbacks.length, 1);
-    const frameCb2 = frameCallbacks.shift()!;
-    frameCb2();
-
-    // Slice 3: Remaining payload sent
-    assert.strictEqual(writtenSlices.length, 3);
-
-    // Complete Frame 3 write
-    assert.ok(inFlightCb);
-    const cb3 = inFlightCb as () => void;
-    inFlightCb = null;
-    cb3();
-
-    // Verify queue is now empty and all data reconstructed with 100% fidelity
+    assert.ok(writtenSlices.length >= 3);
+    for (const slice of writtenSlices) {
+      assert.ok(slice.length <= MAX_SLICE_WRITE_CHARS, `slice length ${slice.length} exceeded 16K`);
+      assert.ok(!hasLoneSurrogateEdge(slice), 'slice edge must never contain a lone surrogate');
+      assert.ok(!slice.includes('\uFFFD'));
+    }
+    assert.strictEqual(writtenSlices[1]!.startsWith('🚀'), true);
     assert.strictEqual(target.isWriting, false);
     assert.strictEqual(target.writeQueue.length, 0);
     const reconstructed = writtenSlices.join('');
-    assert.strictEqual(reconstructed, largePayload);
+    assert.strictEqual(reconstructed, boundaryPayload);
     assert.strictEqual(getUtf8ByteLength(reconstructed), totalExpectedBytes);
+  });
+
+  it('drains multi-slice output in strict FIFO order via real MessageChannel.postMessage without waiting for rAF', async () => {
+    const writtenSlices: string[] = [];
+    const done = Promise.withResolvers<void>();
+
+    let payload = '';
+    for (let i = 0; i < 2500; i++) {
+      payload += `[${String(i).padStart(4, '0')}] Chào AntiFan 🚀 `;
+    }
+    let receivedChars = 0;
+
+    const dispatcher = new TerminalWriteDispatcher({
+      now: () => 0,
+      requestFrame() {
+        throw new Error('requestFrame must not be called while frame budget remains');
+      },
+      cancelFrame() {},
+    });
+
+    const target = dispatcher.createTarget({
+      write(data: string, cb?: () => void) {
+        writtenSlices.push(data);
+        receivedChars += data.length;
+        queueMicrotask(() => {
+          cb?.();
+          if (receivedChars >= payload.length) {
+            done.resolve();
+          }
+        });
+      },
+    });
+
+    dispatcher.queueWrite(target, payload);
+    await done.promise;
+
+    assert.ok(writtenSlices.length >= 3, `expected >= 3 slices, got ${writtenSlices.length}`);
+    for (const slice of writtenSlices) {
+      assert.ok(slice.length <= MAX_SLICE_WRITE_CHARS);
+      assert.ok(!hasLoneSurrogateEdge(slice));
+    }
+    assert.strictEqual(writtenSlices.join(''), payload);
+    assert.strictEqual(target.isWriting, false);
+    assert.strictEqual(target.writeQueue.length, 0);
+  });
+
+  it('enforces 8ms frame budget using performance.now, yields to requestFrame for paint, and survives slow slices', () => {
+    assert.strictEqual(DEFAULT_FRAME_BUDGET_MS, 8);
+
+    let clock = 100;
+    const frameCallbacks: (() => void)[] = [];
+    const immediateCallbacks: (() => void)[] = [];
+    const writtenSlices: string[] = [];
+    let inFlightCb: (() => void) | null = null;
+
+    const dispatcher = new TerminalWriteDispatcher({
+      now: () => clock,
+      frameBudgetMs: 8,
+      requestFrame(cb) {
+        frameCallbacks.push(cb);
+        return frameCallbacks.length;
+      },
+      cancelFrame() {},
+      scheduleImmediate(cb) {
+        immediateCallbacks.push(cb);
+        return immediateCallbacks.length;
+      },
+      cancelImmediate() {},
+    });
+
+    const target = dispatcher.createTarget({
+      write(data: string, cb?: () => void) {
+        writtenSlices.push(data);
+        clock += 3; // Each xterm parse slice consumes 3ms
+        inFlightCb = cb || null;
+      },
+    });
+
+    const bulk = 'A'.repeat(MAX_SLICE_WRITE_CHARS * 5);
+    dispatcher.queueWrite(target, bulk);
+
+    // Slice 1: 3ms used -> immediate
+    assert.strictEqual(writtenSlices.length, 1);
+    inFlightCb!();
+    assert.strictEqual(immediateCallbacks.length, 1);
+    assert.strictEqual(frameCallbacks.length, 0);
+
+    // Slice 2: 6ms used -> immediate
+    immediateCallbacks.shift()!();
+    assert.strictEqual(writtenSlices.length, 2);
+    inFlightCb!();
+    assert.strictEqual(immediateCallbacks.length, 1);
+    assert.strictEqual(frameCallbacks.length, 0);
+
+    // Slice 3: 9ms used (>= 8ms budget) -> must yield to requestFrame
+    immediateCallbacks.shift()!();
+    assert.strictEqual(writtenSlices.length, 3);
+    inFlightCb!();
+    assert.strictEqual(immediateCallbacks.length, 0);
+    assert.strictEqual(frameCallbacks.length, 1);
+
+    // New write arriving while yielded to rAF must queue without breaking frame yield
+    dispatcher.queueWrite(target, 'tail');
+    assert.strictEqual(writtenSlices.length, 3);
+    assert.strictEqual(frameCallbacks.length, 1);
+
+    // Next animation frame resets budget -> drains Slice 4, Slice 5, and tail via MessageChannel
+    frameCallbacks.shift()!();
+    assert.strictEqual(writtenSlices.length, 4);
+    inFlightCb!();
+    assert.strictEqual(immediateCallbacks.length, 1);
+
+    immediateCallbacks.shift()!();
+    assert.strictEqual(writtenSlices.length, 5);
+    inFlightCb!();
+    assert.strictEqual(immediateCallbacks.length, 1);
+
+    immediateCallbacks.shift()!();
+    assert.strictEqual(writtenSlices.length, 6);
+    inFlightCb!();
+    assert.strictEqual(writtenSlices.join(''), bulk + 'tail');
+
+    // A single slow slice (> 16ms) must still yield to requestFrame rather than resetting budget
+    let slowClock = 0;
+    let sliceCostMs = 20;
+    const slowFrames: (() => void)[] = [];
+    const slowImmediates: (() => void)[] = [];
+    const slowFlight: { cb: (() => void) | null } = { cb: null };
+    const slowDispatcher = new TerminalWriteDispatcher({
+      now: () => slowClock,
+      frameBudgetMs: 8,
+      requestFrame(cb) {
+        slowFrames.push(cb);
+        return slowFrames.length;
+      },
+      cancelFrame() {},
+      scheduleImmediate(cb) {
+        slowImmediates.push(cb);
+        return slowImmediates.length;
+      },
+      cancelImmediate() {},
+    });
+    const slowTarget = slowDispatcher.createTarget({
+      write(_data: string, cb?: () => void) {
+        slowClock += sliceCostMs;
+        slowFlight.cb = cb || null;
+      },
+    });
+    slowDispatcher.queueWrite(slowTarget, 'B'.repeat(MAX_SLICE_WRITE_CHARS * 2));
+    slowFlight.cb!();
+    assert.strictEqual(slowFrames.length, 1, 'slow slice >= 16ms must yield via requestFrame');
+    assert.strictEqual(slowImmediates.length, 0);
+
+    // After a genuine >= 16ms idle gap with empty queue, the next burst gets a fresh budget
+    slowFrames.shift()!();
+    slowFlight.cb!();
+    assert.strictEqual(slowTarget.writeQueue.length, 0);
+    sliceCostMs = 2;
+    slowClock += 20;
+    slowDispatcher.queueWrite(slowTarget, 'C'.repeat(MAX_SLICE_WRITE_CHARS + 512));
+    slowFlight.cb!();
+    assert.strictEqual(slowImmediates.length, 1);
+    assert.strictEqual(slowFrames.length, 0);
+  });
+
+  it('coalesces medium idle chunks via scheduleImmediate instead of waiting for rAF', () => {
+    const frameCallbacks: (() => void)[] = [];
+    const immediateCallbacks: (() => void)[] = [];
+    const written: string[] = [];
+
+    const dispatcher = new TerminalWriteDispatcher({
+      now: () => 0,
+      requestFrame(cb) {
+        frameCallbacks.push(cb);
+        return frameCallbacks.length;
+      },
+      cancelFrame() {},
+      scheduleImmediate(cb) {
+        immediateCallbacks.push(cb);
+        return immediateCallbacks.length;
+      },
+      cancelImmediate() {},
+    });
+    const target = dispatcher.createTarget({
+      write(data: string, cb?: () => void) {
+        written.push(data);
+        cb?.();
+      },
+    });
+
+    const first = 'M'.repeat(512);
+    const second = 'N'.repeat(600);
+    dispatcher.queueWrite(target, first);
+    assert.strictEqual(written.length, 0);
+    assert.strictEqual(frameCallbacks.length, 0);
+    assert.strictEqual(immediateCallbacks.length, 1);
+
+    dispatcher.queueWrite(target, second);
+    assert.strictEqual(immediateCallbacks.length, 1);
+    immediateCallbacks.shift()!();
+
+    assert.deepStrictEqual(written, [first + second]);
+    assert.strictEqual(frameCallbacks.length, 0);
+  });
+
+  it('caps queued characters at maxQueueChars, fires onOverflow once, and ignores stale in-flight completions', () => {
+    assert.strictEqual(DEFAULT_MAX_QUEUE_CHARS, 8 * 1024 * 1024);
+
+    const written: string[] = [];
+    let inFlightCb: (() => void) | null = null;
+    let postWriteCalls = 0;
+    const overflowEvents: TerminalQueueOverflowInfo[] = [];
+
+    const dispatcher = new TerminalWriteDispatcher({
+      maxQueueChars: 1024,
+      now: () => 0,
+    });
+    const target = dispatcher.createTarget(
+      {
+        write(data: string, cb?: () => void) {
+          written.push(data);
+          inFlightCb = cb || null;
+        },
+      },
+      () => {
+        postWriteCalls += 1;
+      },
+      (info) => {
+        overflowEvents.push(info);
+      },
+    );
+
+    dispatcher.queueWrite(target, 'A'.repeat(100));
+    assert.strictEqual(target.isWriting, true);
+
+    // Exact cap fits without overflow
+    dispatcher.queueWrite(target, 'B'.repeat(1024));
+    assert.strictEqual(overflowEvents.length, 0);
+    assert.strictEqual(target.queueByteLength, 1024);
+
+    // Exceeding cap triggers cancel + onOverflow
+    dispatcher.queueWrite(target, 'C');
+    assert.strictEqual(overflowEvents.length, 1);
+    assert.deepStrictEqual(overflowEvents[0], {
+      queuedChars: 1024,
+      incomingChars: 1,
+      maxQueueChars: 1024,
+    });
+    assert.strictEqual(target.writeQueue.length, 0);
+    assert.strictEqual(target.queueByteLength, 0);
+    assert.strictEqual(target.isWriting, false);
+
+    // Stale completion from pre-overflow in-flight write must not fire onPostWrite
+    inFlightCb!();
+    assert.strictEqual(postWriteCalls, 0);
+    assert.strictEqual(written.length, 1);
+
+    // Target remains usable after recovery
+    dispatcher.queueWrite(target, 'after-reset');
+    assert.strictEqual(written.length, 2);
+    assert.strictEqual(written[1], 'after-reset');
   });
 
   it('supports isolated multi-target queues (main and split) without interference', () => {
