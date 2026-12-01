@@ -1740,7 +1740,9 @@ export class NativeTabHost extends EventEmitter {
           const manager = TerminalManager.getInstance();
           let sessionId: string;
           try {
-            sessionId = await manager.createSession(realPath, capsule.id, mintOwnerKey);
+            // Leader workers run automated CLIs (omp/agy) on PATH and never depend on interactive $PROFILE;
+            // stamping role 'agent' opts their shell into -NoLogo -NoProfile across mint, wake and restore.
+            sessionId = await manager.createSession(realPath, capsule.id, mintOwnerKey, { role: 'agent' });
           } catch (err) {
             return { ok: false, reason: 'CREATE_FAILED', message: String(err instanceof Error ? err.message : err) };
           }

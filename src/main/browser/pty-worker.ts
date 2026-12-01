@@ -18,7 +18,7 @@ import { absorbConoutRelayErrors } from './pty-conout-relay';
 import { releaseAgentHandles, settleConsoleListOnAgentExit } from './pty-agent-teardown';
 
 export type PtyWorkerRequest =
-  | { op: 'spawn'; token: number; file: string; options: pty.IPtyForkOptions | pty.IWindowsPtyForkOptions; useConpty: boolean; fallbackCwd: string }
+  | { op: 'spawn'; token: number; file: string; args?: string[]; options: pty.IPtyForkOptions | pty.IWindowsPtyForkOptions; useConpty: boolean; fallbackCwd: string }
   | { op: 'write'; token: number; data: string }
   | { op: 'resize'; token: number; cols: number; rows: number }
   | { op: 'pause'; token: number }
@@ -67,31 +67,32 @@ function killTree(pid: number): void {
   } catch {}
 }
 
-function spawnOnce(file: string, options: pty.IPtyForkOptions | pty.IWindowsPtyForkOptions, fallbackCwd: string): pty.IPty {
+function spawnOnce(file: string, args: string[], options: pty.IPtyForkOptions | pty.IWindowsPtyForkOptions, fallbackCwd: string): pty.IPty {
   try {
-    return pty.spawn(file, [], options);
+    return pty.spawn(file, args, options);
   } catch {
-    return pty.spawn(file, [], { ...options, cwd: fallbackCwd });
+    return pty.spawn(file, args, { ...options, cwd: fallbackCwd });
   }
 }
 
 function handleSpawn(req: Extract<PtyWorkerRequest, { op: 'spawn' }>): void {
+  const args = Array.isArray(req.args) ? req.args : [];
   let child: pty.IPty;
   let conptyFailed = false;
   let conptyError: string | undefined;
   try {
     if (req.useConpty) {
       try {
-        child = spawnOnce(req.file, { ...req.options, useConpty: true } as pty.IWindowsPtyForkOptions, req.fallbackCwd);
+        child = spawnOnce(req.file, args, { ...req.options, useConpty: true } as pty.IWindowsPtyForkOptions, req.fallbackCwd);
       } catch (err) {
         conptyFailed = true;
         conptyError = err instanceof Error ? err.message : String(err);
-        child = spawnOnce(req.file, { ...req.options, useConpty: false } as pty.IWindowsPtyForkOptions, req.fallbackCwd);
+        child = spawnOnce(req.file, args, { ...req.options, useConpty: false } as pty.IWindowsPtyForkOptions, req.fallbackCwd);
       }
     } else {
       // Explicit: node-pty treats an absent useConpty as "ConPTY on build 18309+", so leaving it
       // out silently ran every shell on ConPTY and made ANTIFAN_USE_CONPTY=0 a no-op here.
-      child = spawnOnce(req.file, { ...req.options, useConpty: false } as pty.IWindowsPtyForkOptions, req.fallbackCwd);
+      child = spawnOnce(req.file, args, { ...req.options, useConpty: false } as pty.IWindowsPtyForkOptions, req.fallbackCwd);
     }
   } catch (err) {
     post({ type: 'spawnError', token: req.token, message: err instanceof Error ? err.message : String(err) });

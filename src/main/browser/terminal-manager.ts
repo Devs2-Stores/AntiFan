@@ -913,6 +913,29 @@ export function isAgentOwnerKey(key: unknown): key is string {
   return typeof key === 'string' && key.startsWith('agent:');
 }
 
+export interface TerminalShellArgsOptions {
+  shell: string;
+  ownerKey?: string;
+  role?: SpaceTerminalRole | string;
+  platform?: NodeJS.Platform;
+}
+
+const POWERSHELL_BASENAME_RE = /(?:^|[\\/])(?:powershell|pwsh)(?:\.exe)?$/i;
+
+/**
+ * Automated shells (agent panes, Leader workers and sync watchers) run CLIs directly from PATH
+ * and self-register workspace trust when needed; skipping `$PROFILE` and the startup logo avoids
+ * profile load cost without touching user-interactive terminals whose personal aliases live there.
+ */
+export function buildTerminalShellArgs(options: TerminalShellArgsOptions): string[] {
+  if ((options.platform ?? process.platform) !== 'win32') return [];
+  if (!POWERSHELL_BASENAME_RE.test(options.shell.trim())) return [];
+  if (isAgentOwnerKey(options.ownerKey) || options.role === 'agent' || options.role === 'sync') {
+    return ['-NoLogo', '-NoProfile'];
+  }
+  return [];
+}
+
 /**
  * The provenance tag a session created by a project window that has no capsule of its own
  * carries: the project that window verified, and the workspace it attached.
@@ -1842,7 +1865,18 @@ export class TerminalManager extends EventEmitter {
               // its content and exit status, and zero processes.
               this.restoreShellFreeSession(item, 'exited', item.cols, item.rows, MIN_TERMINAL_ROWS);
             } else if (item.id === activeBaseId) {
-              const s = this.spawn(item.id, item.cwd || this.currentCwd, item.restoredTail || item.buffer || '', item.cols, item.rows);
+              const s = this.spawn(
+                item.id,
+                item.cwd || this.currentCwd,
+                item.restoredTail || item.buffer || '',
+                item.cols,
+                item.rows,
+                MIN_TERMINAL_ROWS,
+                undefined,
+                undefined,
+                undefined,
+                { ownerKey: item.ownerKey, role: sanitizeRoleMeta(item).role },
+              );
               s.name = item.name || s.name;
               s.capsuleId = item.capsuleId || this.currentCapsuleId;
               s.ownerKey = item.ownerKey;
@@ -1870,7 +1904,18 @@ export class TerminalManager extends EventEmitter {
             } else if (item.state === 'exited' || item.state === 'closed' || parent?.state === 'exited' || parent?.state === 'closed') {
               this.restoreShellFreeSession(item, 'exited', item.cols, initialRows, MIN_SPLIT_TERMINAL_ROWS, item.splitOf, parent?.sessionGeneration);
             } else if (item.splitOf === activeBaseId) {
-              const s = this.spawn(item.id, item.cwd || this.currentCwd, item.restoredTail || item.buffer || '', item.cols, initialRows, MIN_SPLIT_TERMINAL_ROWS, item.splitOf, parent?.sessionGeneration);
+              const s = this.spawn(
+                item.id,
+                item.cwd || this.currentCwd,
+                item.restoredTail || item.buffer || '',
+                item.cols,
+                initialRows,
+                MIN_SPLIT_TERMINAL_ROWS,
+                item.splitOf,
+                parent?.sessionGeneration,
+                undefined,
+                { ownerKey: item.ownerKey, role: sanitizeRoleMeta(item).role },
+              );
               s.name = item.name || s.name;
               s.splitOf = item.splitOf;
               s.capsuleId = item.capsuleId || this.currentCapsuleId;
@@ -2135,6 +2180,7 @@ export class TerminalManager extends EventEmitter {
         reserved.pendingParentId,
         reserved.pendingParentGeneration,
         reserved.sessionGeneration,
+        { ownerKey: reserved.ownerKey, role: reserved.role },
       );
     } catch {
       return this.sessions.get(id) || reserved;
@@ -2178,7 +2224,7 @@ export class TerminalManager extends EventEmitter {
     return this.ensureSessionPty(id) || this.sessions.get(id);
   }
 
-  private spawn(id: string, cwd: string, restoredBuffer = '', initialCols?: number, initialRows?: number, minimumRows = MIN_TERMINAL_ROWS, parentSessionId?: string, parentGeneration?: number, reservedGeneration?: number): Session {
+  private spawn(id: string, cwd: string, restoredBuffer = '', initialCols?: number, initialRows?: number, minimumRows = MIN_TERMINAL_ROWS, parentSessionId?: string, parentGeneration?: number, reservedGeneration?: number, spawnMeta?: { ownerKey?: string; role?: SpaceTerminalRole }): Session {
     // The only PTY mint in this class. Throwing here — rather than minting a
     // shell no live manager will ever deliver or kill — is what keeps an
     // in-flight materialization from becoming an orphan after dispose().
@@ -2194,6 +2240,8 @@ export class TerminalManager extends EventEmitter {
       validCwd = process.cwd();
     }
     const shell = process.platform === 'win32' ? 'powershell.exe' : (process.env.SHELL || '/bin/bash');
+    const effectiveOwnerKey = spawnMeta?.ownerKey ?? this.effectiveCreationOwnerKey;
+    const shellArgs = buildTerminalShellArgs({ shell, ownerKey: effectiveOwnerKey, role: spawnMeta?.role });
     let child: pty.IPty;
     const cols = Math.max(40, initialCols || this.lastCols || 120);
     const rows = Math.max(minimumRows, initialRows || this.lastRows || 30);
@@ -2226,15 +2274,16 @@ export class TerminalManager extends EventEmitter {
 
     const spawnWithCwd = (options: pty.IPtyForkOptions | pty.IWindowsPtyForkOptions, targetCwd: string): pty.IPty => {
       try {
-        return pty.spawn(shell, [], { ...options, cwd: targetCwd });
+        return pty.spawn(shell, shellArgs, { ...options, cwd: targetCwd });
       } catch {
-        return pty.spawn(shell, [], { ...options, cwd: os.homedir() });
+        return pty.spawn(shell, shellArgs, { ...options, cwd: os.homedir() });
       }
     };
 
     const canUseConpty = this.supportsConpty() && !this.conptyFailed;
     const spawnStart = isBenchmarkEnabled() ? performance.now() : 0;
     const workerChild = this.ptyWorkerHost?.spawn(shell, {
+      args: shellArgs,
       cols,
       rows,
       cwd: validCwd,
@@ -2461,7 +2510,18 @@ export class TerminalManager extends EventEmitter {
             // fresh process: resurrecting it eagerly was pure process churn.
             this.restoreShellFreeSession(item, 'exited', item.cols, item.rows, MIN_TERMINAL_ROWS);
           } else if (item.id === activeBaseId) {
-            const s = this.spawn(item.id, item.cwd || this.currentCwd, item.restoredTail || item.buffer || '', item.cols, item.rows);
+            const s = this.spawn(
+              item.id,
+              item.cwd || this.currentCwd,
+              item.restoredTail || item.buffer || '',
+              item.cols,
+              item.rows,
+              MIN_TERMINAL_ROWS,
+              undefined,
+              undefined,
+              undefined,
+              { ownerKey: item.ownerKey, role: sanitizeRoleMeta(item).role },
+            );
             s.name = item.name || s.name;
             s.capsuleId = item.capsuleId || this.effectiveCreationCapsuleId;
             s.ownerKey = item.ownerKey;
@@ -2485,7 +2545,18 @@ export class TerminalManager extends EventEmitter {
           } else if (item.state === 'exited' || item.state === 'closed' || parent?.state === 'exited' || parent?.state === 'closed') {
             this.restoreShellFreeSession(item, 'exited', item.cols, initialRows, MIN_SPLIT_TERMINAL_ROWS, item.splitOf, parent?.sessionGeneration);
           } else if (item.splitOf === activeBaseId) {
-            const s = this.spawn(item.id, item.cwd || this.currentCwd, item.restoredTail || item.buffer || '', item.cols, initialRows, MIN_SPLIT_TERMINAL_ROWS, item.splitOf, parent?.sessionGeneration);
+            const s = this.spawn(
+              item.id,
+              item.cwd || this.currentCwd,
+              item.restoredTail || item.buffer || '',
+              item.cols,
+              initialRows,
+              MIN_SPLIT_TERMINAL_ROWS,
+              item.splitOf,
+              parent?.sessionGeneration,
+              undefined,
+              { ownerKey: item.ownerKey, role: sanitizeRoleMeta(item).role },
+            );
             s.name = item.name || s.name;
             s.splitOf = item.splitOf;
             s.capsuleId = item.capsuleId || this.effectiveCreationCapsuleId;
@@ -2886,7 +2957,18 @@ export class TerminalManager extends EventEmitter {
       await this.safelyKillSession(targetSession);
       this.sessions.delete(id);
     }
-    const s = this.spawn(id, cwd || this.currentCwd);
+    const s = this.spawn(
+      id,
+      cwd || this.currentCwd,
+      '',
+      undefined,
+      undefined,
+      MIN_TERMINAL_ROWS,
+      undefined,
+      undefined,
+      undefined,
+      { ownerKey: prevOwnerKey, role: prevRole ? sanitizeRoleMeta(prevRole).role : undefined },
+    );
     if (prevName) s.name = prevName;
     if (prevCapsuleId) s.capsuleId = prevCapsuleId;
     if (prevOwnerKey) s.ownerKey = prevOwnerKey;
@@ -2934,10 +3016,21 @@ export class TerminalManager extends EventEmitter {
   private createSessionWithProvenance(cwd?: string, meta?: TerminalRoleMeta): string {
     const id = this.nextTerminalId();
     this.activeSessionId = id;
-    const s = this.spawn(id, cwd || this.currentCwd);
-    if (meta) {
+    const clean = meta ? sanitizeRoleMeta(meta) : undefined;
+    const s = this.spawn(
+      id,
+      cwd || this.currentCwd,
+      '',
+      undefined,
+      undefined,
+      MIN_TERMINAL_ROWS,
+      undefined,
+      undefined,
+      undefined,
+      { ownerKey: this.effectiveCreationOwnerKey, role: clean?.role },
+    );
+    if (clean) {
       // Stamped before the first persist/emit: a watcher is never visible without its guard.
-      const clean = sanitizeRoleMeta(meta);
       s.role = clean.role;
       s.idlePolicy = clean.idlePolicy;
       s.spaceTerminalId = clean.spaceTerminalId;
@@ -2995,10 +3088,22 @@ export class TerminalManager extends EventEmitter {
     const id = this.mintSessionId('split');
     const targetCols = Math.max(40, initialCols || this.lastCols || 120);
     const targetRows = Math.max(MIN_SPLIT_TERMINAL_ROWS, initialRows || this.getInitialSplitRows(parent.pty?.rows));
-    const splitSession = this.spawn(id, cwd || parent.cwd, '', targetCols, targetRows, MIN_SPLIT_TERMINAL_ROWS, parentId, parent.sessionGeneration);
+    const splitOwnerKey = agentOwnerKey ?? (parent.ownerKey || this.effectiveCreationOwnerKey);
+    const splitSession = this.spawn(
+      id,
+      cwd || parent.cwd,
+      '',
+      targetCols,
+      targetRows,
+      MIN_SPLIT_TERMINAL_ROWS,
+      parentId,
+      parent.sessionGeneration,
+      undefined,
+      { ownerKey: splitOwnerKey, role: clean.role },
+    );
     splitSession.splitOf = parentId;
     splitSession.capsuleId = parent.capsuleId || this.currentCapsuleId;
-    splitSession.ownerKey = agentOwnerKey ?? (parent.ownerKey || this.effectiveCreationOwnerKey);
+    splitSession.ownerKey = splitOwnerKey;
     splitSession.category = parent.category;
     splitSession.role = clean.role;
     splitSession.idlePolicy = clean.idlePolicy;

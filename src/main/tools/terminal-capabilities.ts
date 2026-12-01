@@ -35,7 +35,7 @@ import { LINE_MAX_CHARS, MESSAGE_CONTROL_CHARS, MESSAGE_PASSTHROUGH_SIGIL, Worke
 import { APPROVAL_SELF_CODE } from '../../omp-hooks/theme-push-approval';
 import { THEME_PUSH_CODES } from '../../omp-hooks/theme-push-policy';
 import { recordLifecycleEvent } from '../diagnostics/main-lifecycle-log';
-import { snapshotProcessesCached, type ProcessRow } from '../process/theme-watcher-processes';
+import { snapshotProcessPidsCached, type ProcessPidPair } from '../process/process-tree-snapshot';
 
 /**
  * Read-only lifecycle view of a terminal record.
@@ -225,7 +225,7 @@ export const MAX_AGENT_PANES_PER_TAB = 4;
 const PANE_CLAIM_AFTER_CREATE_MS = 30_000;
 /** After a write the command may not have started its process yet; the pane still reads as having no child until it does. */
 const PANE_CLAIM_AFTER_WRITE_MS = 3_000;
-/** One process-table read may take this long (wmic, then PowerShell as fallback) before the pane is simply treated as busy. */
+/** Timeout for the POSIX `ps` fallback when reading `(pid, ppid)` pairs; Windows reads Toolhelp32 in-process without spawning PowerShell or WMIC. */
 const IDLE_PROBE_TIMEOUT_MS = 4_000;
 /** A table read this recent answers the idle check: creates arrive in bursts, and a shell that went busy in the last second is covered by the claim. */
 const IDLE_PROBE_MAX_AGE_MS = 1_500;
@@ -967,7 +967,7 @@ async function findIdleOwnTerminal(
   agentOwnerKey: string,
   requestedCwd: string | undefined,
   claimedUntil: Map<string, number>,
-  readProcesses: () => Promise<readonly ProcessRow[] | null>
+  readProcesses: () => Promise<readonly ProcessPidPair[] | null>
 ): Promise<SessionSummary | undefined> {
   const rows = terminal.listSessions(true);
   const folder = typeof requestedCwd === 'string' && requestedCwd.trim() ? requestedCwd.trim() : rows.find((row) => row.id === scope.homeId)?.cwd;
@@ -1006,8 +1006,8 @@ export interface TerminalCapabilityDeps {
   deliveryWaitMs?: number;
   /** Live panes one agent tab may hold (default {@link MAX_AGENT_PANES_PER_TAB}). */
   maxAgentPanes?: number;
-  /** The process table `terminal.create` reads to tell an idle pane from a busy one (default: a fresh `wmic`/PowerShell read, shared within 1.5 s). */
-  readProcesses?: () => Promise<readonly ProcessRow[] | null>;
+  /** The `(pid, ppid)` table `terminal.create` reads to tell an idle pane from a busy one (default: Toolhelp32 in-process on Windows, `/proc` or `ps` on POSIX, shared within 1.5 s). */
+  readProcesses?: () => Promise<readonly ProcessPidPair[] | null>;
 }
 
 /**
@@ -1026,7 +1026,7 @@ export function registerTerminalCapabilities(
   const workerInputGate = new WorkerTerminalInputGate({ probeTimeoutMs: workerProbeTimeoutMs });
   const daemonStatus = deps.daemonStatus ?? daemonVersionStatus;
   const maxAgentPanes = deps.maxAgentPanes ?? MAX_AGENT_PANES_PER_TAB;
-  const readProcesses = deps.readProcesses ?? (() => snapshotProcessesCached(IDLE_PROBE_MAX_AGE_MS, IDLE_PROBE_TIMEOUT_MS));
+  const readProcesses = deps.readProcesses ?? (() => snapshotProcessPidsCached(IDLE_PROBE_MAX_AGE_MS, IDLE_PROBE_TIMEOUT_MS));
   // Pane id -> epoch ms before which it is not handed out as an idle pane (see the PANE_CLAIM_* constants).
   const claimedUntil = new Map<string, number>();
   catalogue.register<{ sessionId: string; input?: string; message?: string; key?: string; keys?: string[]; force?: boolean; shell?: boolean; deliveryWaitMs?: number }, TerminalWriteResult>({

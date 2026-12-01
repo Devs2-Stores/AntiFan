@@ -33,6 +33,7 @@ type Listener<T> = (value: T) => void;
 type ExitEvent = { exitCode: number; signal?: number };
 
 export interface WorkerPtySpawnOptions {
+  args?: string[];
   cols: number;
   rows: number;
   cwd: string;
@@ -144,6 +145,7 @@ export class PtyWorkerHost {
       op: 'spawn',
       token,
       file,
+      ...(options.args && options.args.length > 0 ? { args: options.args } : {}),
       options: { cols: options.cols, rows: options.rows, cwd: options.cwd, env: options.env },
       useConpty: options.useConpty,
       fallbackCwd: options.fallbackCwd,
