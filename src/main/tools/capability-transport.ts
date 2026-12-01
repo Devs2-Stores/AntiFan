@@ -172,6 +172,11 @@ export interface CapabilityTransportResponse {
     retryAfterMs?: number;
   };
   evidence?: Record<string, unknown>;
+  /** Present on a success that completed after its execution budget fired: the result is final and complete, the warning only explains the latency. */
+  warning?: {
+    code: string;
+    message: string;
+  };
   replacementAuthorityRevision?: string;
   /**
    * Set when this dispatch moved the attachment's bound tab: the call healed onto a failover
@@ -1272,17 +1277,15 @@ export class CapabilityTransportAdapter {
           }
         }
       }
-      // A completion that lands after the execution deadline is still a timeout:
-      // the effect may have landed, so the receipt must be EXECUTION_TIMEOUT with
-      // an indeterminate state rather than a clean completion. Bookkeeping for
-      // effects already performed (tab/authority revision) stays applied above.
-      if (execControl.cancellationSource === 'timeout') {
-        const lateTimeoutErr = new Error(`Execution exceeded its ${executionDeadlineMs}ms execution budget`);
-        (lateTimeoutErr as unknown as { code: string }).code = 'EXECUTION_TIMEOUT';
-        throw lateTimeoutErr;
-      }
+      // A completion that lands after the execution deadline carries the capability's final
+      // result: every phase finished, so the effect state is exactly what the data says, not an
+      // indeterminate one. Reporting it as EXECUTION_TIMEOUT would invite a retry of an effect
+      // that already landed exactly once (a double submit, a duplicated write); the honest
+      // receipt is the completed result with a SLOW_EXECUTION warning that explains the latency.
+      // Bookkeeping for effects already performed (tab/authority revision) stays applied above.
+      const completedAfterDeadline = execControl.cancellationSource === 'timeout';
       // Check if cancellation arrived during execution under abort-immediate
-      if (execControl.signal.aborted && policy?.ownerCancellationBehavior !== 'drain-and-persist') {
+      if (execControl.signal.aborted && !completedAfterDeadline && policy?.ownerCancellationBehavior !== 'drain-and-persist') {
         const isInterrupted = execControl.cancellationAck === 'no-effect' && execControl.effectStage === 'not-started';
         const errObj = {
           code: 'ABORTED',
@@ -1323,6 +1326,14 @@ export class CapabilityTransportAdapter {
         invocationId,
         state: 'completed',
         data,
+        ...(completedAfterDeadline
+          ? {
+              warning: {
+                code: 'SLOW_EXECUTION',
+                message: `Execution completed after its ${executionDeadlineMs}ms budget fired. The result is final and complete: do not retry, the effect has already landed exactly once.`,
+              },
+            }
+          : {}),
         ...(replacementAuthorityRevision ? { replacementAuthorityRevision } : {}),
         ...(bindingTransition.current && bindingTransition.current.newTabId !== authorityTabId
           ? {

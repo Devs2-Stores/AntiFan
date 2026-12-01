@@ -296,13 +296,16 @@ export class AntiFanMcpServer {
           authorityRevision: result.replacementAuthorityRevision,
         };
       }
-      const responseEnvelope = envelope(
-        result.data,
-        {},
-        result.requestId,
-        result.invocationId,
-        result.replacementAuthorityRevision
-      );
+      const responseEnvelope = {
+        ...envelope(
+          result.data,
+          {},
+          result.requestId,
+          result.invocationId,
+          result.replacementAuthorityRevision
+        ),
+        ...(result.warning ? { warning: result.warning } : {}),
+      };
       return { content: [{ type: 'text', text: JSON.stringify(responseEnvelope) }] };
     }
     if (result.replacementAuthorityRevision) {

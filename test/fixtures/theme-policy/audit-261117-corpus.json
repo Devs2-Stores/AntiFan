@@ -1379,6 +1379,70 @@
       "class": "tp",
       "text": "import subprocess\nsubprocess.run(['sh', '-c', 'hrv theme push --only a.liquid'])",
       "expect": "block"
+    },
+    {
+      "id": "fp-gh-search-names-hrv",
+      "audit": "2026-11-26/29-audit2612",
+      "kind": "theme-line",
+      "class": "fp",
+      "text": "gh issue list --limit 30 --state all --search \"hrv login OR otp OR autologin\"",
+      "expect": "none"
+    },
+    {
+      "id": "fp-node-test-name-pattern",
+      "audit": "2026-11-27-audit2612",
+      "kind": "theme-line",
+      "class": "fp",
+      "text": "node --test --test-name-pattern \"hrv theme fetch of another theme id\" test/unit/edit-guard.test.mjs",
+      "expect": "none"
+    },
+    {
+      "id": "fp-mcp-tabs-create-theme-url",
+      "audit": "2026-11-26-audit2612",
+      "kind": "theme-line",
+      "class": "fp",
+      "text": "mcp__antifan_browser_anti_browser_tabs_create -j '{\"url\":\"https://shop.myharavan.com/admin/themes\",\"bind\":false}'",
+      "expect": "none"
+    },
+    {
+      "id": "tp-gh-alias-bang-hrv",
+      "audit": "audit2612-negative",
+      "kind": "theme-line",
+      "class": "tp",
+      "text": "gh alias set x \"!hrv theme push\"",
+      "expect": "block:REFUSED_THEME_COMPLEX"
+    },
+    {
+      "id": "tp-gh-search-command-substitution",
+      "audit": "audit2612-negative",
+      "kind": "theme-line",
+      "class": "tp",
+      "text": "gh issue list --search \"$(hrv theme push)\"",
+      "expect": "block:REFUSED_THEME_COMPLEX"
+    },
+    {
+      "id": "tp-mcp-terminal-write-hrv",
+      "audit": "audit2612-negative",
+      "kind": "theme-line",
+      "class": "tp",
+      "text": "mcp__antifan_browser_terminal_write -j '{\"input\":\"hrv theme push --nodelete\"}'",
+      "expect": "block:REFUSED_THEME_COMPLEX"
+    },
+    {
+      "id": "tp-mcp-sheet-write-hrv",
+      "audit": "audit2612-negative",
+      "kind": "theme-line",
+      "class": "tp",
+      "text": "mcp__antifan_browser_anti_sheet_write_cell -j '{\"value\":\"hrv theme push\"}'",
+      "expect": "block:REFUSED_THEME_COMPLEX"
+    },
+    {
+      "id": "tp-node-script-argv-hrv",
+      "audit": "audit2612-negative",
+      "kind": "theme-line",
+      "class": "tp",
+      "text": "node probe.mjs \"hrv theme push\"",
+      "expect": "block:REFUSED_THEME_COMPLEX"
     }
   ]
 }

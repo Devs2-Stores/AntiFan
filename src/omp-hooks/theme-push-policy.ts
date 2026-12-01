@@ -1966,6 +1966,10 @@ function runsShellOrFile(text: string): boolean {
     if (SCRIPT_RUNNERS[base] === true) {
       const rest = tokens.slice(first + 1).map((token) => token.text);
       if (rest.some((word) => CODE_FLAG_RE.test(word))) continue;
+      // `node --test` hands its strings to the test runner, not to the test files: a name pattern is
+      // data the runner filters on, and the files it runs already exist on disk, so quoting here
+      // cannot smuggle a command the way an arbitrary script's argv could.
+      if (base === "node" && rest.some((word) => word === "--test")) continue;
       const script = rest.find((word) => SCRIPT_OPERAND_RE.test(word.replace(/^["']|["']$/g, "")));
       if (script !== undefined && !LEADER_SCRIPT_RE.test(script.replace(/^["']|["']$/g, ""))) return true;
     }
@@ -2055,7 +2059,38 @@ export function maskHeredocBodies(text: string): string {
 }
 
 /** Words after which a quoted string is text for the program, not a command line. */
-const QUOTED_DATA_HEADS: Record<string, true> = { echo: true, printf: true, sd: true, git: true };
+const QUOTED_DATA_HEADS: Record<string, true> = { echo: true, printf: true, sd: true, git: true, gh: true };
+
+/** Builtin gh subcommands that never execute a program they are given; anything else may be an extension binary. */
+const GH_INERT_SUBCOMMANDS = new Set("issue pr repo release search api gist label project status org workflow run cache auth config browse completion ruleset secret variable".split(" "));
+
+/**
+ * Whether a `gh` call only reads or writes text through the GitHub API: the subcommand (past gh's
+ * global `-R`/`--repo` option) is a builtin one, and no word names an alias, because a `!` alias is
+ * expanded through the shell. gh never evaluates a quoted argument itself, so its text is data.
+ */
+function ghArgsAreInert(words: string[]): boolean {
+  for (const word of words) if (/alias/i.test(word)) return false;
+  let i = 0;
+  while (i < words.length) {
+    const word = words[i] ?? "";
+    if (word === "-R" || word === "--repo") i += 2;
+    else if (word.startsWith("-")) i += 1;
+    else break;
+  }
+  const sub = (words[i] ?? "").replace(/^["']|["']$/g, "");
+  return GH_INERT_SUBCOMMANDS.has(sub);
+}
+
+/**
+ * AntiFan MCP tool commands (`mcp__antifan_browser_*` run through the bash tool) whose arguments are
+ * read-only queries, browser-side inspection or local-state reads: they cannot start a process, type
+ * into a terminal, evaluate page script, or write a file/theme/sheet, so text in their arguments is
+ * data. Typing, evaluating, writing and transacting tools are deliberately absent: a new read-only
+ * tool that is missing here keeps its arguments visible, which is the safe direction.
+ */
+const MCP_INERT_TOOL_RE =
+  /^(?:anti_browser_(?:tabs_(?:list|get|create|activate)|wait|get_viewport|dump_dom|rebind_target)|anti_inspect_\w+|anti_screenshot_\w+|anti_artifact_(?:read|stat)|anti_sheet_(?:extract|find_rows)|anti_qa_\w+|anti_verification_list|anti_perf_\w+|anti_reference_capture|anti_layout_compare_candidates|anti_media_freeze|anti_spec_validate_gate|anti_telemetry_record_fallback|anti_theme_(?:cockpit_(?:list|findings|report|scan)|qa_validate|debug_bundle|resolve_product|resolve_element|settings_check|assert_cart|package_check|await_cdn_sync)|browser_(?:wait|get_viewport|list_device_presets)|theme_(?:qa_validate|debug_bundle|resolve_product|settings_check|assert_cart|package_check|cockpit_(?:list|findings|report))|core_\w+|device_(?:list|status|screenshot)|terminal_(?:list|wait))$/i;
 
 /**
  * `quoted`'s content blanked. A double-quoted string that holds `$(` or a backtick is not blanked at
@@ -2119,13 +2154,19 @@ function maskInertSegment(segment: string, variableHeads: Record<string, string>
   if (headToken === undefined) return segment;
   const variable = /^\$\{?([A-Za-z_]\w*)\}?$/.exec(headToken.text);
   const named = variable === null ? /^([A-Za-z0-9]+)(?:\.exe)?$/i.exec(headToken.text) : null;
+  const mcpTool = variable === null && named === null ? /^mcp__antifan_browser_([a-z0-9_]+)$/i.exec(headToken.text) : null;
   const name = variable === null ? (named?.[1]?.toLowerCase() ?? "") : (variableHeads[variable[1] ?? ""] ?? "");
   const rest = tokens.slice(first + 1);
   let from = -1;
   let keep: (content: string) => boolean = () => false;
-  if (QUOTED_DATA_HEADS[name] === true) {
+  if (mcpTool !== null) {
+    // A whitelisted read-only MCP tool never runs, types or writes what its arguments say: their text is data.
+    if (!MCP_INERT_TOOL_RE.test(mcpTool[1] ?? "")) return segment;
+    from = headToken.start + headToken.text.length;
+  } else if (QUOTED_DATA_HEADS[name] === true) {
     // `git -c alias.x='!cmd' x`, `git rebase -x '...'`, `git bisect run '...'` run what a quoted value says: only a short list of subcommands is data.
     if (name === "git" && (gitMayRunConfiguredCommand(rest.map((token) => token.text)) || !gitSubcommandIsInert(rest.map((token) => token.text)))) return segment;
+    if (name === "gh" && !ghArgsAreInert(rest.map((token) => token.text))) return segment;
     from = headToken.start + headToken.text.length;
   } else if (SCRIPT_RUNNERS[name] === true) {
     const codeAt = rest.findIndex((token) => CODE_FLAG_RE.test(token.text));
@@ -2149,6 +2190,10 @@ function maskInertSegment(segment: string, variableHeads: Record<string, string>
       const script = rest.find((token) => !token.text.startsWith("-"));
       if (script !== undefined && LEADER_SCRIPT_RE.test(script.text.replace(/^["']|["']$/g, ""))) {
         from = script.start + script.text.length;
+      } else if (name === "node" && rest.some((token) => token.text === "--test")) {
+        // `node --test --test-name-pattern "..."`: the runner consumes the pattern as data and the
+        // test files already exist on disk, so a quoted string here cannot hide which command runs.
+        from = headToken.start + headToken.text.length;
       }
     }
   }

@@ -128,6 +128,8 @@ export interface StateMatrixTriggerResult {
   visualQuality?: VisualQualityFinding[];
   /** Set when this verdict was reused from an identical overlay measured on another run. */
   reusedFrom?: { path: string; measuredAt: number };
+  /** Per-trigger wall time split: opening the overlay, measuring it, exercising the close methods. */
+  timing?: { openMs: number; measureOpenMs: number; closesMs: number; totalMs: number };
 }
 
 export interface StateMatrixResult {
@@ -1102,7 +1104,7 @@ export async function runStateMatrix(deps: StateMatrixDeps, options: StateMatrix
       const cacheKey = cacheKeyOf(t);
       const hit = cacheKey && cache ? cache.get(cacheKey) : undefined;
       if (hit) {
-        results.push({ ...hit.result, index: t.index, trigger: t.trigger, panel: t.panel, label: t.label, reusedFrom: { path: hit.path, measuredAt: hit.storedAt } });
+        results.push({ ...hit.result, index: t.index, trigger: t.trigger, panel: t.panel, label: t.label, timing: undefined, reusedFrom: { path: hit.path, measuredAt: hit.storedAt } });
         cacheStats.reused += 1;
         continue;
       }
@@ -1162,6 +1164,8 @@ export async function runStateMatrix(deps: StateMatrixDeps, options: StateMatrix
       const escapeFlaky = (): void => {
         fail('CLOSE_ESCAPE_FLAKY', `Escape closed the ${t.kind} only on the second press; the first press left it open`);
       };
+      const triggerStartedAt = now();
+      const timing = { openMs: 0, measureOpenMs: 0, closesMs: 0, totalMs: 0 };
       const open = async (): Promise<boolean> => {
         await deps.evalJs(buildPrepareScript(t.index, firstOpen));
         firstOpen = false;
@@ -1185,23 +1189,48 @@ export async function runStateMatrix(deps: StateMatrixDeps, options: StateMatrix
       // from the backdrop's transitionend or a timer): poll a few turns before calling it unopened.
       const measureOpen = async (): Promise<StateMatrixOpenMeasurement & { tooSmall?: boolean }> => {
         let measured = (await deps.evalJs(buildMeasureOpenScript(t.index, t.kind, t.closeSelector))) as StateMatrixOpenMeasurement & { tooSmall?: boolean };
+        let polled = false;
+        // Poll for script-driven late openings. The per-turn wait is only the poll interval:
+        // running a full animation settle before every probe burned up to maxAnimationSettleMs
+        // per turn (8 turns, worst case ~14s) on overlays that never open, and the measurement
+        // itself is a state read that tolerates mid-transition panels. When a polled reading
+        // first reports opened, one settle then re-measure pins the final position/opacity.
         for (let turn = 0; turn < STATE_MATRIX_LIMITS.openPollTurns && (!measured || !measured.opened); turn++) {
+          polled = true;
           await deps.wait(STATE_MATRIX_LIMITS.openPollIntervalMs);
+          measured = (await deps.evalJs(buildMeasureOpenScript(t.index, t.kind, t.closeSelector))) as StateMatrixOpenMeasurement & { tooSmall?: boolean };
+        }
+        if (polled && measured && measured.opened) {
           try {
             await deps.evalJs(buildSettleAnimationsScript(STATE_MATRIX_LIMITS.maxAnimationSettleMs));
+            measured = (await deps.evalJs(buildMeasureOpenScript(t.index, t.kind, t.closeSelector))) as StateMatrixOpenMeasurement & { tooSmall?: boolean };
           } catch {
             // Best effort, as in settle().
           }
-          measured = (await deps.evalJs(buildMeasureOpenScript(t.index, t.kind, t.closeSelector))) as StateMatrixOpenMeasurement & { tooSmall?: boolean };
         }
         return measured;
       };
+      const timedOpen = async (): Promise<boolean> => {
+        const s = now();
+        try { return await open(); } finally { timing.openMs += now() - s; }
+      };
+      const timedMeasureOpen = async (): Promise<StateMatrixOpenMeasurement & { tooSmall?: boolean }> => {
+        const s = now();
+        try { return await measureOpen(); } finally { timing.measureOpenMs += now() - s; }
+      };
+      const finalizeTiming = (): void => {
+        timing.totalMs = now() - triggerStartedAt;
+        timing.closesMs = Math.max(0, timing.totalMs - timing.openMs - timing.measureOpenMs);
+        result.timing = timing;
+      };
 
-      if (!(await open())) {
+
+      if (!(await timedOpen())) {
         result.status = 'FAIL';
+        finalizeTiming();
         continue;
       }
-      const m = await measureOpen();
+      const m = await timedMeasureOpen();
       result.open = m;
       if (!result.panel && m && m.panelSelector) result.panel = m.panelSelector;
       if (!m || !m.opened) {
@@ -1220,6 +1249,7 @@ export async function runStateMatrix(deps: StateMatrixDeps, options: StateMatrix
             stuck = true;
           }
         }
+        finalizeTiming();
         continue;
       }
       if (m.tooSmall) fail('OVERLAY_TOO_SMALL', `${t.kind} panel is ${m.rect?.w}x${m.rect?.h}px, under the ${STATE_MATRIX_LIMITS.minPanelPx[t.kind].w}x${STATE_MATRIX_LIMITS.minPanelPx[t.kind].h} minimum`);
@@ -1295,8 +1325,8 @@ export async function runStateMatrix(deps: StateMatrixDeps, options: StateMatrix
       // Dialogs: each close method from a fresh open so one method's success does not hide another's failure.
       for (const method of dialogLike ? closeMethods : []) {
         if (!isOpenNow) {
-          if (!(await open())) break;
-          const reopened = await measureOpen();
+          if (!(await timedOpen())) break;
+          const reopened = await timedMeasureOpen();
           if (!reopened || !reopened.opened) break;
           isOpenNow = true;
         }
@@ -1354,7 +1384,7 @@ export async function runStateMatrix(deps: StateMatrixDeps, options: StateMatrix
         }
       }
       const failures = result.failures;
-      result.status = failures.some((f) => f.severity === 'critical') ? 'FAIL' : failures.length ? 'WARN' : 'PASS';
+      finalizeTiming();
       if (cacheKey && cache && !failures.some((f) => UNCACHEABLE_CODES.has(f.code))) {
         cache.set(cacheKey, result, path);
         cacheStats.stored += 1;

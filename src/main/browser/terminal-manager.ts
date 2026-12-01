@@ -91,6 +91,9 @@ export function buildTerminalEnv(options: TerminalEnvOptions): Record<string, st
   env.PATH = options.envPath;
   env.TERM = 'xterm-256color';
   env.FORCE_COLOR = '1';
+  // FORCE_COLOR wins over an inherited NO_COLOR, and Node warns about the contradiction in every
+  // child it spawns: scrub the loser so terminal output stays free of the noise.
+  delete env.NO_COLOR;
   // From the environment being built, not this process's: the caller's baseEnv is the one the PTY inherits.
   env.ANTIFAN_CONFIG_DIR = options.configDir || base.ANTIFAN_CONFIG_DIR || StorageLocations.getConfigDir();
   env.ANTIFAN_DATA_ROOT = options.dataRoot || base.ANTIFAN_DATA_ROOT || StorageLocations.getDataRoot();

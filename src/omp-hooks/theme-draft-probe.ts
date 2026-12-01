@@ -163,6 +163,28 @@ export function runSapo(cwd: string, args: string, timeoutMs: number): Promise<H
   return runCli(SAPO_COMMAND_ENV, "sapo", cwd, args, timeoutMs);
 }
 
+
+
+/**
+ * One probe attempt, retried once after a short backoff when the CLI could not answer in time at
+ * all: a loaded host makes a correct theme look unverifiable, and the push rules must not read a
+ * slow machine as a wrong binding. A run that produced output (any exit code, any error text) is a
+ * definitive answer and is never retried; a probe that still cannot answer after the retry stays a
+ * refusal, never a pass.
+ */
+async function runProbeWithRetry(runner: (cwd: string, args: string, timeoutMs: number) => Promise<HrvRun>, cwd: string, args: string, timeoutMs: number): Promise<HrvRun> {
+  const first = await runner(cwd, args, timeoutMs);
+  if (first.output !== null || !/timed out/.test(first.failure)) return first;
+  const { promise: backoff, resolve: endBackoff } = Promise.withResolvers<void>();
+  setTimeout(endBackoff, 750);
+  await backoff;
+  const second = await runner(cwd, args, timeoutMs);
+  if (second.output !== null || second.failure === first.failure) {
+    return second.output !== null ? second : { ...second, failure: `${second.failure} (first attempt also timed out, retried once)` };
+  }
+  return second;
+}
+
 /**
  * Environment variables the Shopify CLI reads in place of the flags a worker may not pass to
  * `theme push` (live, publish, create, development, force, legacy upload, environment, token). A
@@ -235,7 +257,7 @@ export async function gateThemeLine(o: {
     const plan = planWorkerThemeCommand(cmd, cmd.cli === "sapo" ? sapoBoundThemeId : boundThemeId, boundOrgId);
     let verdict: { decision: "allow" } | { decision: "block"; code: string; reason: string };
     if (plan.decision === "verify-draft" && bindingRoot !== null) {
-      const run = await runHrv(bindingRoot, "theme info -j", o.timeoutMs);
+      const run = await runProbeWithRetry(runHrv, bindingRoot, "theme info -j", o.timeoutMs);
       const info = run.output === null || run.exitCode !== 0 ? null : parseThemeInfo(run.output);
       const detail =
         run.output === null ? run.failure : run.exitCode !== 0 ? `exit ${run.exitCode ?? "null"}: ${lastOutputLine(run.output)}` : lastOutputLine(run.output);
@@ -244,7 +266,7 @@ export async function gateThemeLine(o: {
     } else if (plan.decision === "verify-draft") {
       verdict = draftVerdict(cmd, plan.themeId, null, "no binding folder");
     } else if (plan.decision === "verify-sapo-bound") {
-      const run = sapoRoot === null ? null : await runSapo(sapoRoot, "theme info --json", o.timeoutMs);
+      const run = sapoRoot === null ? null : await runProbeWithRetry(runSapo, sapoRoot, "theme info --json", o.timeoutMs);
       const info = run === null || run.output === null || run.exitCode !== 0 ? null : parseSapoThemeInfo(run.output);
       const detail =
         run === null
@@ -265,7 +287,7 @@ export async function gateThemeLine(o: {
           reason: `${THEME_PUSH_CODES.PUSH_UNVERIFIED}: ${override} is set in the environment, and the Shopify CLI would apply it to '${cmd.text}' in place of a flag the push rules check. Stop and report STATUS: NEEDS_INPUT to the Leader with the exact command; only the user can approve it.`,
         };
       } else {
-        const run = await runShopify(o.cwd, `theme list --id ${plan.themeId} --store ${plan.store} --json`, o.timeoutMs);
+        const run = await runProbeWithRetry(runShopify, o.cwd, `theme list --id ${plan.themeId} --store ${plan.store} --json`, o.timeoutMs);
         const info = run.output === null || run.exitCode !== 0 ? null : parseShopifyThemeList(run.output);
         const detail =
           run.output === null ? run.failure : run.exitCode !== 0 ? `exit ${run.exitCode ?? "null"}: ${lastOutputLine(run.output)}` : lastOutputLine(run.output);

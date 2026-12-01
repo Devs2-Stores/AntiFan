@@ -1641,6 +1641,56 @@ describe('Capability catalogue', () => {
       const ledgerRecord2 = await ledger.getRecord(noEffectTimeoutRes.invocationId!);
       assert.strictEqual(ledgerRecord2?.state, 'failed', 'Settlement must be classified as failed when timeout occurs before effect-started');
 
+      // (b2) A capability that ignores the abort and resolves with its final data after the
+      // budget fired is a completed success carrying a SLOW_EXECUTION warning, not an
+      // EXECUTION_TIMEOUT error: reporting it as an error invites a retry of an effect that
+      // already landed exactly once.
+      catalogue.register({
+        name: 'test.slow-resolve',
+        description: 'Resolves with final data after its execution budget',
+        risk: 'write',
+        requiresBrowserTarget: false,
+        policy: {
+          effect: 'destructive-mutation',
+          risk: 'write',
+          requiresBrowserTarget: false,
+          schedulerLane: 'unbounded',
+          duplicateMode: 'reject-concurrent',
+          recordedVisibility: 'tenant-scoped',
+          receiptReadPermission: 'write',
+          timeoutMs: 1000,
+          retentionPolicy: 'run-durable',
+          ownerCancellationBehavior: 'abort-immediate',
+          subscriberDisconnectBehavior: 'abort-when-unobserved',
+          cancellationAckTimeoutMs: 800,
+          policyVersion: 1,
+        },
+        inputSchema: { type: 'object', properties: {} },
+        execute: async () => {
+          // Real clock required: the transport's execution-budget deadline must genuinely fire
+          // (at timeoutMs - cancellationAckTimeoutMs = 200ms) before this resolves, and the
+          // resolution must land before the total response budget (1000ms) reclaims the caller,
+          // so deterministic fake time cannot drive the race under test.
+          await new Promise((r) => setTimeout(r, 400));
+          return { payload: 'final-data' };
+        },
+      });
+      const slowResolveIntent = {
+        requestId: 'req-slow-resolve-1',
+        idempotencyKey: 'idem-slow-resolve-1',
+        attachmentId: launch.attachmentId,
+        attachmentSecret: launch.secret,
+        authorityRevision: launch.authorityRevision,
+        name: 'test.slow-resolve',
+        params: {},
+      };
+      const slowResolveRes = await transport.dispatchIntent(slowResolveIntent);
+      assert.strictEqual(slowResolveRes.ok, true, 'a completion after the deadline is a success, not EXECUTION_TIMEOUT');
+      assert.deepStrictEqual(slowResolveRes.data, { payload: 'final-data' });
+      assert.strictEqual(slowResolveRes.warning?.code, 'SLOW_EXECUTION');
+      const ledgerRecordSlow = await ledger.getRecord(slowResolveRes.invocationId!);
+      assert.strictEqual(ledgerRecordSlow?.state, 'completed', 'a completion after the deadline settles completed, not unknown');
+
       // (c) Concurrent transport abort with effect marked (effect-started) without ack -> settles as 'unknown'
       const abortCtrl1 = new AbortController();
       const gateC = createExecutionGate('gate-c');
