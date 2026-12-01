@@ -27,10 +27,6 @@ export const AGENT_BROWSER_SCRIPT = `(() => {
       style = document.createElement('style');
       style.id = STYLE_ID;
       style.textContent = \`
-        @keyframes antifan_cursor_glow {
-          0%, 100% { transform: scale(1); opacity: 0.85; }
-          50% { transform: scale(1.35); opacity: 0.35; }
-        }
         @keyframes antifan_pulse_ring {
           0% { transform: translate(-50%, -50%) scale(1); opacity: 1; }
           100% { transform: translate(-50%, -50%) scale(5.5); opacity: 0; }
@@ -105,6 +101,15 @@ export const AGENT_BROWSER_SCRIPT = `(() => {
           opacity: 0;
           transition: all 0.2s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.35s ease !important;
         }
+        @media (prefers-reduced-motion: reduce) {
+          #__antifan_agent_overlay__,
+          #__antifan_agent_cursor__,
+          #__antifan_agent_banner__,
+          #__antifan_agent_highlight__ {
+            animation: none !important;
+            transition: none !important;
+          }
+        }
       \`;
       (document.head || document.documentElement).appendChild(style);
     }
@@ -132,7 +137,7 @@ export const AGENT_BROWSER_SCRIPT = `(() => {
       cur.id = CURSOR_ID;
       cur.innerHTML = \`
         <div style="position:relative;width:100%;height:100%;pointer-events:none;">
-          <div style="position:absolute;top:2px;left:4px;width:16px;height:16px;border-radius:50%;background:rgba(0,240,255,0.4);box-shadow:0 0 16px rgba(0,240,255,0.9);animation:antifan_cursor_glow 1.6s infinite ease-in-out;"></div>
+          <div style="position:absolute;top:-6px;left:-4px;width:32px;height:32px;border-radius:50%;background:radial-gradient(circle,rgba(0,240,255,0.55) 0%,rgba(0,240,255,0.22) 45%,transparent 72%);pointer-events:none;"></div>
           <svg viewBox="0 0 24 24" width="32" height="32" style="filter: drop-shadow(0 4px 14px rgba(0, 240, 255, 0.95)) drop-shadow(0 0 4px #000);pointer-events:none;">
             <path d="M4 2 L20 12 L12 14 L8 22 Z" fill="#00f0ff" stroke="#ffffff" stroke-width="2" stroke-linejoin="round" />
           </svg>
