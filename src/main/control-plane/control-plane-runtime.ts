@@ -65,6 +65,7 @@ export interface ControlPlaneRuntimeOptions {
   releaseSessionTab?: (sessionId: string, tabId: string) => boolean;
   releaseSessionTabPool?: (sessionId: string) => boolean;
   browserControlPort?: BrowserControlPort;
+  terminalDisabled?: boolean;
   /**
    * Canonical single TerminalManager owned by the composition root (src/main/index.ts).
    * Required in production so the control plane registers terminal capabilities against
@@ -168,6 +169,7 @@ export class ControlPlaneRuntime {
   private readonly resolveTerminalProjectScopeOption?: (terminalSessionId: string) => { projectId: string; workspaceId: string } | undefined;
   private readonly adoptTerminalProjectOption?: (terminalSessionId: string) => Promise<void>;
   private readonly resolveTabAffiliationOption?: (tabId: string) => { projectId?: string; workspaceId?: string; capsuleId?: string } | undefined;
+  private readonly terminalDisabled: boolean;
   // Memoized workspace-root resolution: wether resolving from a workspace record
   // or the fallback chain, the sync fs.existsSync checks only need to run once
   // per (workspaceId, explicitRoot) pair. Invalidation is explicit below.
@@ -261,6 +263,7 @@ export class ControlPlaneRuntime {
     });
     this.transport = new CapabilityTransportAdapter(this.capabilities, this.runs.attachments, this.ledger);
     this.terminal = options.terminal ?? TerminalManager.getInstance();
+    this.terminalDisabled = options.terminalDisabled === true;
     this.resolveTerminalProjectScopeOption = options.resolveTerminalProjectScope;
     this.adoptTerminalProjectOption = options.adoptTerminalProject;
     this.resolveTabAffiliationOption = options.resolveTabAffiliation;
@@ -296,7 +299,7 @@ export class ControlPlaneRuntime {
       terminalOwnership
     );
     registerArtifactCapabilities(this.capabilities, this.artifacts);
-    registerTerminalCapabilities(this.capabilities, this.terminal, terminalOwnership);
+    registerTerminalCapabilities(this.capabilities, this.terminal, terminalOwnership, { disabled: this.terminalDisabled });
     registerCoreCapabilities(this.capabilities, createLazyCorePort());
     this.workflowRegistry = new WorkflowRegistry(path.join(options.dataRoot, 'workflows'));
     this.workflowEngine = new WorkflowEngine({
@@ -675,7 +678,7 @@ export class ControlPlaneRuntime {
     | { kind: 'measured'; projectId: string; workspaceId: string }
     | { kind: 'unattributed' }
     | { kind: 'unmeasurable' } {
-    if (!terminalSessionId) return { kind: 'unattributed' };
+    if (this.terminalDisabled || !terminalSessionId) return { kind: 'unattributed' };
     const measured = this.resolveTerminalProjectScopeOption?.(terminalSessionId);
     if (measured && typeof measured.projectId === 'string' && typeof measured.workspaceId === 'string') {
       return { kind: 'measured', projectId: measured.projectId, workspaceId: measured.workspaceId };
@@ -717,7 +720,7 @@ export class ControlPlaneRuntime {
    * no-op. Rejects with `TERMINAL_SCOPE_UNRESOLVED` when no project can be chosen.
    */
   public async ensureTerminalProject(terminalSessionId: string): Promise<void> {
-    if (!this.adoptTerminalProjectOption || !terminalSessionId) return;
+    if (this.terminalDisabled || !this.adoptTerminalProjectOption || !terminalSessionId) return;
     if (this.resolveTerminalScope(terminalSessionId).kind !== 'unattributed') return;
     await this.adoptTerminalProjectOption(terminalSessionId);
   }
@@ -727,7 +730,7 @@ export class ControlPlaneRuntime {
   }
 
   private isExplicitTerminalCwd(candidateCwd: string): boolean {
-    if (!this.terminal) return false;
+    if (this.terminalDisabled || !this.terminal) return false;
     try {
       const target = path.resolve(candidateCwd);
       const current = this.terminal.getCurrentCwd();

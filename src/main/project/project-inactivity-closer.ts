@@ -45,6 +45,7 @@ export function classifyProjectTerminals(sessions: Iterable<ProjectTerminalFacts
 }
 
 export interface ProjectInactivityDeps {
+  disabled?: boolean;
   /** Projects that currently own a Web window. */
   windowProjectIds(): readonly string[];
   terminalStates(): ProjectTerminalStates;
@@ -72,6 +73,13 @@ export interface ProjectInactivityCloser {
 }
 
 export function createProjectInactivityCloser(deps: ProjectInactivityDeps): ProjectInactivityCloser {
+  if (deps.disabled === true) {
+    return {
+      evaluate(): void {},
+      closeIdleWindows(): void {},
+      windowOpened(_projectId: string): void {},
+    };
+  }
   const wasRunning = new Map<string, boolean>();
   return {
     evaluate(): void {
