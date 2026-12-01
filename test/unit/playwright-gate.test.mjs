@@ -848,3 +848,36 @@ test("non-browser Orca CLI commands, help flags, comments, and quoted mentions a
     fs.rmSync(configDir, { recursive: true, force: true });
   }
 });
+
+test("hyphenated antifan-web-hub MCP tool names unlock gate and overflow PIDs fail open cleanly", () => {
+  // M1: mcp__antifan-web-hub__* failure unlocks both Playwright and Orca built-in browser
+  const configDir = makeBridgeConfig("bridge-dev.json", { port: 19412, pid: process.pid });
+  try {
+    process.env.ANTIFAN_CONFIG_DIR = configDir;
+    const hook = makeHook(EMPTY_CWD);
+    assert.equal(hook.call("mcp__playwright_browser_navigate", { url: "https://x.test" }, "s-hub")?.block, true);
+    assert.equal(hook.call("bash", { command: "orca goto https://x.test" }, "s-hub")?.block, true);
+
+    hook.result("mcp__antifan-web-hub__anti_browser_navigate", {}, '{"code":"MCP_BRIDGE_OFFLINE"}', true, "s-hub");
+    assert.equal(hook.call("mcp__playwright_browser_navigate", { url: "https://x.test" }, "s-hub"), undefined);
+    assert.equal(hook.call("bash", { command: "orca goto https://x.test" }, "s-hub"), undefined);
+  } finally {
+    fs.rmSync(configDir, { recursive: true, force: true });
+  }
+
+  // L1: PID causing ERR_OUT_OF_RANGE / EINVAL (not ESRCH) must not be treated as alive
+  for (const invalidPid of [2147483648, 9007199254740991]) {
+    const overflowDir = makeBridgeConfig("bridge.json", { port: 19412, pid: invalidPid });
+    try {
+      process.env.ANTIFAN_CONFIG_DIR = overflowDir;
+      const hook = makeHook(EMPTY_CWD);
+      assert.equal(
+        hook.call("bash", { command: "orca goto https://x.test" }, "s-overflow"),
+        undefined,
+        `expected fail-open for non-ESRCH invalid PID ${invalidPid}`,
+      );
+    } finally {
+      fs.rmSync(overflowDir, { recursive: true, force: true });
+    }
+  }
+});

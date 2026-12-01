@@ -111,6 +111,8 @@ export interface WebHubBindTargetResult {
   ok: boolean;
   projectId: string;
   target?: string;
+  message?: string;
+  syncMode?: 'bridge' | 'file-offline' | 'file-fallback';
   error?: string;
   state: WebHubStateSnapshot;
 }
@@ -118,6 +120,8 @@ export interface WebHubBindTargetResult {
 export interface WebHubClearTargetResult {
   ok: boolean;
   projectId: string;
+  message?: string;
+  syncMode?: 'bridge' | 'file-offline' | 'file-fallback';
   error?: string;
   state: WebHubStateSnapshot;
 }

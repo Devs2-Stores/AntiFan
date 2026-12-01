@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as os from 'node:os';
@@ -8,12 +8,17 @@ import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import activate, {
+  BridgeRpcError,
   REFUSED_ORCA_BROWSER_ANTIFAN_FIRST,
   REFUSED_PLAYWRIGHT_ANTIFAN_FIRST,
+  clearProjectOrcaTarget,
   deactivate,
   getProjectOrcaTarget,
   resolveAgentOrcaTarget,
+  resolveWebHubLaunchCommand,
   setLaunchSpawnerForTest,
+  setProjectAppearanceSyncForTest,
+  setProjectOrcaTarget,
 } from '../worker.mjs';
 
 const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -28,6 +33,7 @@ function makeTempDir(prefix = 'orca-antifan-worker-') {
 
 after(() => {
   setLaunchSpawnerForTest(null);
+  setProjectAppearanceSyncForTest(null);
   deactivate();
   for (const dir of TEMP_DIRS) {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -175,6 +181,11 @@ function createMockWorkerHost(options = {}) {
       if (!fn) throw new Error(`hook not registered: ${name}`);
       return fn(event, (nextEvent) => ({ __next: true, event: nextEvent ?? event }));
     },
+    emitEvent(name, payload) {
+      const fn = events.get(name);
+      if (!fn) throw new Error(`event not registered: ${name}`);
+      return fn(payload);
+    },
     async callCommand(id, args) {
       const fn = commands.get(id);
       if (!fn) throw new Error(`command not registered: ${id}`);
@@ -191,9 +202,12 @@ function createMockWorkerHost(options = {}) {
   };
 }
 
-async function startLiveMockBridge(dataRoot) {
+async function startLiveMockBridge(dataRoot, options = {}) {
   let inspecting = false;
   let activeTabId = 'tab-1';
+  const appearanceCalls = [];
+  let appearanceErrorMode = options.appearanceErrorMode ?? null;
+  const skipDiskWrite = options.skipDiskWrite === true;
   const tabs = [{ id: 'tab-1', title: 'Storefront', url: 'https://shop.example.com/', active: true }];
   const server = http.createServer((req, res) => {
     const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
@@ -231,6 +245,43 @@ async function startLiveMockBridge(dataRoot) {
   wss.on('connection', (ws) => {
     ws.on('message', (raw) => {
       const msg = JSON.parse(raw.toString());
+      if (msg.method === 'antifan.project.setAppearance') {
+        const p = msg.params || {};
+        appearanceCalls.push(p);
+        if (appearanceErrorMode === 'unknown_method') {
+          ws.send(JSON.stringify({ id: msg.id, success: false, error: 'Unknown bridge method: antifan.project.setAppearance' }));
+          return;
+        }
+        if (appearanceErrorMode === 'capability_not_found') {
+          ws.send(JSON.stringify({ id: msg.id, success: false, data: { code: 'CAPABILITY_NOT_FOUND' }, error: 'CAPABILITY_NOT_FOUND' }));
+          return;
+        }
+        if (appearanceErrorMode === 'invalid_target') {
+          ws.send(JSON.stringify({ id: msg.id, success: false, data: { code: 'INVALID_ORCA_TARGET' }, error: 'INVALID_ORCA_TARGET: bad target' }));
+          return;
+        }
+        const projectId = String(p.projectId || '');
+        const orcaTarget = p.orcaTarget === null ? null : String(p.orcaTarget || '');
+        if (!skipDiskWrite) {
+          if (orcaTarget === null) {
+            clearProjectOrcaTarget(dataRoot, projectId);
+          } else {
+            setProjectOrcaTarget(dataRoot, projectId, orcaTarget);
+          }
+        }
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            success: true,
+            data: {
+              status: 'UPDATED',
+              projectId,
+              ...(orcaTarget ? { orcaTarget } : {}),
+            },
+          }),
+        );
+        return;
+      }
       if (msg.method === 'antifan.capability.dispatch') {
         const cap = msg.params?.name;
         const p = msg.params?.params || {};
@@ -288,6 +339,10 @@ async function startLiveMockBridge(dataRoot) {
 
   return {
     port,
+    appearanceCalls,
+    setAppearanceErrorMode(mode) {
+      appearanceErrorMode = mode;
+    },
     async close() {
       for (const c of wss.clients) {
         try {
@@ -313,7 +368,10 @@ test('worker.mjs passes --check, stays under 1 MiB, forbids electron, and launch
 
   const vbsText = fs.readFileSync(path.join(REPO_ROOT, 'run-antifan-webhub.vbs'), 'utf8');
   assert.match(vbsText, /--allow-eval --no-terminal/);
-  assert.match(vbsText, /electron\.exe/);
+  assert.match(vbsText, /run-electron\.cjs/);
+  assert.match(vbsText, /GetParentFolderName\(WScript\.ScriptFullName\)/);
+  assert.match(vbsText, /ANTIFAN_NO_TERMINAL/);
+  assert.equal(vbsText.includes('E:\\Work\\apps\\AntiFan'), false);
 
   const cmdText = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'antifan-webhub.cmd'), 'utf8');
   assert.match(cmdText, /--allow-eval --no-terminal/);
@@ -551,5 +609,311 @@ test('worker commands and panel handlers drive bridge, recent URLs, launcher, an
     setLaunchSpawnerForTest(null);
     deactivate();
     if (mockBridge) await mockBridge.close();
+  }
+});
+
+test('worker syncs orcaTarget via Bridge RPC when online and falls back on offline or unsupported Bridge', async () => {
+  const dataRoot = makeTempDir('orca-wh-h1-data-');
+  const wsPath = makeTempDir('orca-wh-h1-ws-');
+  const projectId = 'project-00000000-0000-4000-8000-000000000077';
+
+  fs.mkdirSync(path.join(dataRoot, 'config'), { recursive: true });
+  fs.writeFileSync(
+    path.join(dataRoot, 'config', 'workspace-capsules.json'),
+    JSON.stringify([
+      {
+        id: 'cap-77',
+        name: 'H1 Bridge Sync Theme',
+        workspacePath: wsPath,
+        projectId,
+        workspaceId: 'ws-77',
+        updatedAt: 1000,
+      },
+    ]),
+    'utf8',
+  );
+
+  const mockBridge = await startLiveMockBridge(dataRoot, { skipDiskWrite: true });
+  const host = createMockWorkerHost({
+    dataRoot,
+    workspaces: [{ id: 'ws-77', kind: 'worktree', name: 'h1-theme', path: wsPath, branch: 'main', hostId: 'local' }],
+    focusedWorkspace: { workspaceId: 'ws-77', branch: 'main', displayName: 'h1-theme', terminals: [{ id: 'term-77' }] },
+    agents: [
+      {
+        terminalId: 'term-77',
+        title: 'Claude Code',
+        agent: 'claude',
+        state: 'working',
+        stateStartedAt: Date.now(),
+        sessionId: 'orca_session_id:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      },
+    ],
+  });
+
+  await activate(host.orca);
+  try {
+    // 1. Online Bridge -> goes through RPC, does NOT write disk directly
+    const panelBind = await host.requestPanel('webhub.bindOrcaTarget', {
+      projectId,
+      target: 'term_bridge_1',
+    });
+    assert.equal(panelBind.ok, true);
+    assert.equal(panelBind.syncMode, 'bridge');
+    assert.match(panelBind.message, /Đã đồng bộ qua Bridge/);
+    assert.equal(mockBridge.appearanceCalls.length, 1);
+    assert.deepEqual(mockBridge.appearanceCalls[0], { projectId, orcaTarget: 'term_bridge_1' });
+    assert.equal(getProjectOrcaTarget(dataRoot, projectId), null);
+
+    const cmdBindMsg = await host.callCommand('antifan-hub.bindActiveAgent');
+    assert.match(cmdBindMsg, /Đã đồng bộ qua Bridge/);
+    assert.equal(mockBridge.appearanceCalls.length, 2);
+    assert.deepEqual(mockBridge.appearanceCalls[1], {
+      projectId,
+      orcaTarget: 'orca_session_id:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    });
+
+    const panelClear = await host.requestPanel('webhub.clearOrcaTarget', { projectId });
+    assert.equal(panelClear.ok, true);
+    assert.equal(panelClear.syncMode, 'bridge');
+    assert.match(panelClear.message, /Đã đồng bộ qua Bridge/);
+    assert.deepEqual(mockBridge.appearanceCalls[2], { projectId, orcaTarget: null });
+
+    // 2. Old Bridge without RPC support (UNKNOWN_METHOD / CAPABILITY_NOT_FOUND) -> falls back to disk
+    for (const errMode of ['unknown_method', 'capability_not_found']) {
+      mockBridge.setAppearanceErrorMode(errMode);
+      const fallbackBind = await host.requestPanel('webhub.bindOrcaTarget', {
+        projectId,
+        target: `term_${errMode}`,
+      });
+      assert.equal(fallbackBind.ok, true);
+      assert.equal(fallbackBind.syncMode, 'file-fallback');
+      assert.match(fallbackBind.message, /Bridge chưa hỗ trợ RPC/);
+      assert.equal(getProjectOrcaTarget(dataRoot, projectId), `term_${errMode}`);
+    }
+
+    // 3. Live Bridge validation error -> fails clearly without silent disk overwrite
+    mockBridge.setAppearanceErrorMode('invalid_target');
+    const rejected = await host.requestPanel('webhub.bindOrcaTarget', {
+      projectId,
+      target: 'term_should_not_overwrite',
+    });
+    assert.equal(rejected.ok, false);
+    assert.match(rejected.error, /INVALID_ORCA_TARGET/);
+    assert.equal(getProjectOrcaTarget(dataRoot, projectId), 'term_capability_not_found');
+
+    // 4. Bridge offline -> falls back directly to disk with Bridge offline message
+    fs.rmSync(path.join(dataRoot, 'config', 'bridge-dev.json'), { force: true });
+    const offlineBind = await host.requestPanel('webhub.bindOrcaTarget', {
+      projectId,
+      target: 'term_offline_saved',
+    });
+    assert.equal(offlineBind.ok, true);
+    assert.equal(offlineBind.syncMode, 'file-offline');
+    assert.match(offlineBind.message, /Bridge offline/);
+    assert.equal(getProjectOrcaTarget(dataRoot, projectId), 'term_offline_saved');
+
+    const offlineClear = await host.requestPanel('webhub.clearOrcaTarget', { projectId });
+    assert.equal(offlineClear.ok, true);
+    assert.equal(offlineClear.syncMode, 'file-offline');
+    assert.match(offlineClear.message, /Bridge offline/);
+    assert.equal(getProjectOrcaTarget(dataRoot, projectId), null);
+  } finally {
+    setProjectAppearanceSyncForTest(null);
+    deactivate();
+    await mockBridge.close();
+  }
+});
+
+test('launchers handle Windows paths with spaces, trailing backslash, and metachar rejection', async () => {
+  const sandbox = makeTempDir('orca-wh-h4-');
+  const unsafeRoot = path.join(sandbox, 'bad & dir');
+  fs.mkdirSync(path.join(unsafeRoot, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(unsafeRoot, 'scripts', 'antifan-webhub.cmd'), '@echo off\r\n', 'utf8');
+  const unsafeRes = resolveWebHubLaunchCommand(unsafeRoot, sandbox);
+  assert.ok('error' in unsafeRes);
+
+  // 1. Spawn real cmd.exe via worker webhub.launch from a directory containing spaces + trailing backslash
+  const spacedAppRoot = path.join(sandbox, 'dir with spaces');
+  const spacedDataRoot = path.join(sandbox, 'data root');
+  fs.mkdirSync(path.join(spacedAppRoot, 'scripts'), { recursive: true });
+  fs.mkdirSync(spacedDataRoot, { recursive: true });
+  const cmdMarker = path.join(sandbox, 'worker-cmd-marker.txt');
+  fs.writeFileSync(
+    path.join(spacedAppRoot, 'scripts', 'antifan-webhub.cmd'),
+    `@echo off\r\n> "${cmdMarker}" echo %ANTIFAN_NO_TERMINAL%^|%ANTIFAN_APP_ROOT%\r\n`,
+    'utf8',
+  );
+
+  setLaunchSpawnerForTest(null);
+  const host = createMockWorkerHost({
+    dataRoot: spacedDataRoot,
+    appRoot: `${spacedAppRoot}\\`,
+  });
+  await activate(host.orca);
+  try {
+    const launchRes = await host.requestPanel('webhub.launch');
+    assert.equal(launchRes.ok, true);
+    assert.equal(launchRes.launched, true);
+
+    for (let i = 0; i < 60 && !fs.existsSync(cmdMarker); i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.equal(fs.existsSync(cmdMarker), true, 'Expected worker cmd.exe spawn to execute .cmd inside spaced dir');
+    const markerText = fs.readFileSync(cmdMarker, 'utf8').trim();
+    assert.equal(markerText, `1|${spacedAppRoot}`);
+  } finally {
+    deactivate();
+  }
+
+  // 2. Real repo scripts/antifan-webhub.cmd with spaces + trailing backslash on ANTIFAN_APP_ROOT
+  const realCmdRoot = path.join(sandbox, 'real cmd with spaces');
+  const electronDistDir = path.join(realCmdRoot, 'node_modules', 'electron', 'dist');
+  fs.mkdirSync(path.join(realCmdRoot, 'scripts'), { recursive: true });
+  fs.mkdirSync(electronDistDir, { recursive: true });
+  const realCmdMarker = path.join(sandbox, 'real-cmd-marker.json');
+  fs.copyFileSync(process.execPath, path.join(electronDistDir, 'electron.exe'));
+  fs.writeFileSync(
+    path.join(realCmdRoot, 'index.js'),
+    `require('node:fs').writeFileSync(${JSON.stringify(realCmdMarker)}, JSON.stringify({ argv: process.argv.slice(1), cwd: process.cwd(), noTerm: process.env.ANTIFAN_NO_TERMINAL }));`,
+    'utf8',
+  );
+  const copiedCmdPath = path.join(realCmdRoot, 'scripts', 'antifan-webhub.cmd');
+  fs.copyFileSync(path.join(REPO_ROOT, 'scripts', 'antifan-webhub.cmd'), copiedCmdPath);
+
+  const cmdRun = spawnSync('cmd.exe', ['/d', '/s', '/c', `""${copiedCmdPath}""`], {
+    encoding: 'utf8',
+    windowsHide: true,
+    windowsVerbatimArguments: true,
+    env: { ...process.env, ANTIFAN_APP_ROOT: `${realCmdRoot}\\` },
+  });
+  assert.equal(cmdRun.status, 0, cmdRun.stderr || cmdRun.stdout);
+  for (let i = 0; i < 60 && !fs.existsSync(realCmdMarker); i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(fs.existsSync(realCmdMarker), true, 'Expected copied scripts/antifan-webhub.cmd to launch stub electron.exe');
+  const realCmdResult = JSON.parse(fs.readFileSync(realCmdMarker, 'utf8'));
+  assert.equal(realCmdResult.noTerm, '1');
+  assert.deepEqual(realCmdResult.argv, [realCmdRoot, '--allow-eval', '--no-terminal']);
+  assert.equal(realCmdResult.cwd.toLowerCase(), realCmdRoot.toLowerCase());
+
+  // 3. Real repo run-antifan-webhub.vbs copied into spaced folder resolves appRoot dynamically
+  const vbsRoot = path.join(sandbox, 'vbs dir with spaces');
+  fs.mkdirSync(path.join(vbsRoot, 'scripts'), { recursive: true });
+  const vbsMarker = path.join(sandbox, 'vbs-marker.json');
+  fs.writeFileSync(
+    path.join(vbsRoot, 'scripts', 'run-electron.cjs'),
+    `require('node:fs').writeFileSync(${JSON.stringify(vbsMarker)}, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), noTerm: process.env.ANTIFAN_NO_TERMINAL }));`,
+    'utf8',
+  );
+  const copiedVbsPath = path.join(vbsRoot, 'run-antifan-webhub.vbs');
+  fs.copyFileSync(path.join(REPO_ROOT, 'run-antifan-webhub.vbs'), copiedVbsPath);
+
+  const vbsChild = spawn('wscript.exe', ['//nologo', copiedVbsPath], {
+    cwd: sandbox,
+    windowsHide: true,
+    stdio: 'ignore',
+  });
+  await new Promise((resolve, reject) => {
+    vbsChild.once('error', reject);
+    vbsChild.once('exit', (code) => (code === 0 ? resolve() : reject(new Error(`wscript exited ${code}`))));
+  });
+  for (let i = 0; i < 80 && !fs.existsSync(vbsMarker); i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(fs.existsSync(vbsMarker), true, 'Expected run-antifan-webhub.vbs to launch scripts/run-electron.cjs dynamically');
+  const vbsResult = JSON.parse(fs.readFileSync(vbsMarker, 'utf8'));
+  assert.equal(vbsResult.noTerm, '1');
+  assert.deepEqual(vbsResult.argv, ['.', '--allow-eval', '--no-terminal']);
+  assert.equal(vbsResult.cwd.toLowerCase(), vbsRoot.toLowerCase());
+});
+
+test('worker bounds unlockedSessions to 256 LRU entries and clears entries on terminal exit', async () => {
+  const dataRoot = makeTempDir('orca-wh-lru-data-');
+  const wsPath = makeTempDir('orca-wh-lru-ws-');
+  const mockBridge = await startLiveMockBridge(dataRoot);
+  const host = createMockWorkerHost({
+    dataRoot,
+    workspaces: [{ id: 'ws-lru', kind: 'worktree', name: 'lru', path: wsPath, branch: 'main', hostId: 'local' }],
+  });
+
+  await activate(host.orca);
+  try {
+    for (let i = 0; i < 256; i += 1) {
+      await host.fireHook('agent.tool.after', {
+        agent: 'claude',
+        workspaceId: 'ws-lru',
+        terminalId: `term-${i}`,
+        tool: 'mcp__antifan-web-hub__anti_browser_navigate',
+        input: {},
+        output: { isError: true, content: [{ type: 'text', text: 'MCP_BRIDGE_OFFLINE: down' }] },
+      });
+    }
+
+    // Touch term-0 so term-1 becomes the least recently used entry
+    assert.equal(
+      await host.fireHook('agent.tool.before', {
+        agent: 'claude',
+        workspaceId: 'ws-lru',
+        terminalId: 'term-0',
+        tool: 'mcp__playwright_navigate',
+        input: {},
+      }),
+      undefined,
+    );
+
+    // Unlock term-256 -> evicts term-1 while keeping term-0 and cap at 256
+    await host.fireHook('agent.tool.after', {
+      agent: 'claude',
+      workspaceId: 'ws-lru',
+      terminalId: 'term-256',
+      tool: 'mcp__antifan-web-hub__anti_browser_navigate',
+      input: {},
+      output: { isError: true, content: [{ type: 'text', text: 'TARGET_STALE: stale' }] },
+    });
+
+    const stateAfterCap = await host.requestPanel('webhub.getState', { refreshTabs: false });
+    assert.equal(stateAfterCap.unlockedSessionsCount, 256);
+
+    assert.equal(
+      await host.fireHook('agent.tool.before', {
+        agent: 'claude',
+        workspaceId: 'ws-lru',
+        terminalId: 'term-0',
+        tool: 'mcp__playwright_navigate',
+        input: {},
+      }),
+      undefined,
+    );
+    const evictedDenial = await host.fireHook('agent.tool.before', {
+      agent: 'claude',
+      workspaceId: 'ws-lru',
+      terminalId: 'term-1',
+      tool: 'mcp__playwright_navigate',
+      input: {},
+    });
+    assert.ok(evictedDenial?.deny?.startsWith(`${REFUSED_PLAYWRIGHT_ANTIFAN_FIRST}:`));
+
+    // Terminal exit status event clears unlocked entry immediately
+    await host.emitEvent('agent.status.changed', {
+      workspaceId: 'ws-lru',
+      paneKey: 'pane-256',
+      terminalId: 'term-256',
+      state: 'stopped',
+      receivedAt: Date.now(),
+    });
+    const stateAfterExit = await host.requestPanel('webhub.getState', { refreshTabs: false });
+    assert.equal(stateAfterExit.unlockedSessionsCount, 255);
+
+    const relockedDenial = await host.fireHook('agent.tool.before', {
+      agent: 'claude',
+      workspaceId: 'ws-lru',
+      terminalId: 'term-256',
+      tool: 'mcp__playwright_navigate',
+      input: {},
+    });
+    assert.ok(relockedDenial?.deny?.startsWith(`${REFUSED_PLAYWRIGHT_ANTIFAN_FIRST}:`));
+  } finally {
+    deactivate();
+    await mockBridge.close();
   }
 });

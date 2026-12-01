@@ -50,7 +50,7 @@ export const PLAYWRIGHT_GATE_CODES = {
 const MCP_NOT_CONNECTED_RE =
   /MCP server not connected|MCP failure server: antifan|MCP subprocess closed stdout|server ["']?antifan[\w-]*["']? (?:is )?not (?:connected|running|available)|(?:unknown|no such) tool|tool [^\n]{0,80} not found/i;
 const PLAYWRIGHT_RE = /mcp__playwright_/i;
-const ANTIFAN_RE = /mcp__antifan(?:_browser|_)/i;
+const ANTIFAN_RE = /mcp__antifan(?:[-_]|$)/i;
 const ANTIFAN_SERVER_NAME_RE = /^antifan(?:[-_]?browser|[-_]?mcp)?$/i;
 const ANTIFAN_MCP_SCRIPT_RE = /(?:^|[\\/])antifan-(?:omp-mcp|agent|mcp)(?:\.[cm]?js)?$/i;
 const MCP_CONFIG_CACHE_LIMIT = 64;
@@ -472,8 +472,8 @@ function isPidAlive(pid: number): boolean {
     process.kill(pid, 0);
     return true;
   } catch (err: unknown) {
-    if (err && typeof err === "object" && "code" in err && err.code === "ESRCH") return false;
-    return true;
+    const code = err && typeof err === "object" && "code" in err ? (err as NodeJS.ErrnoException).code : undefined;
+    return code === "EPERM";
   }
 }
 

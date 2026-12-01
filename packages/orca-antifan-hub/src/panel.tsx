@@ -229,7 +229,7 @@ function handleBindTarget(): void {
     set(feedbackAtom, {
       tone: res.ok ? 'success' : 'danger',
       text: res.ok
-        ? `Đã gắn đích '${res.target ?? target}' nhận Element Picker.`
+        ? res.message ?? `Đã gắn đích '${res.target ?? target}' nhận Element Picker.`
         : res.error ?? 'Không thể gắn đích Orca.',
     });
   });
@@ -246,7 +246,7 @@ function handleClearTarget(): void {
       set(targetInputAtom, '');
       set(feedbackAtom, {
         tone: 'neutral',
-        text: 'Đã gỡ cấu hình đích Orca của project.',
+        text: res.message ?? 'Đã gỡ cấu hình đích Orca của project.',
       });
     } else {
       set(feedbackAtom, {

@@ -172,6 +172,8 @@ test('detectOrcaBrowserCommand blocks every Orca browser subcommand and form', (
     'network',
     'back',
     'reload',
+    'inserttext',
+    'mouse',
   ];
 
   for (const sub of singleSubcommands) {
@@ -213,6 +215,9 @@ test('detectOrcaBrowserCommand blocks every Orca browser subcommand and form', (
     detectOrcaBrowserCommand('powershell -Command "& orca.exe screenshot"').matched,
     true,
   );
+  assert.equal(detectOrcaBrowserCommand('$ORCA_CLI_COMMAND goto https://a.vn').matched, true);
+  assert.equal(detectOrcaBrowserCommand('& $env:ORCA_CLI_COMMAND snapshot').matched, true);
+  assert.equal(detectOrcaBrowserCommand('%ORCA_CLI_COMMAND% mouse click 10 20').matched, true);
 });
 
 test('detectOrcaBrowserCommand never blocks non-browser Orca commands, strings, or explicit bypasses', () => {
@@ -247,6 +252,10 @@ test('detectOrcaBrowserCommand never blocks non-browser Orca commands, strings, 
     'ANTIFAN_ALLOW_ORCA_BROWSER=1 orca goto https://example.com',
     'export ANTIFAN_ALLOW_ORCA_BROWSER=1 && orca screenshot',
     '$env:ANTIFAN_ALLOW_ORCA_BROWSER="1"; orca.exe tab list',
+    '$env:ANTIFAN_ALLOW_ORCA_BROWSER = "1"; orca goto https://example.com',
+    "$env:ANTIFAN_ALLOW_ORCA_BROWSER = '1'; orca snapshot",
+    'echo ok #; orca goto https://x',
+    '# orca goto; orca snapshot',
     'orca goto --help',
     'orca tab create -h',
   ];
@@ -255,6 +264,23 @@ test('detectOrcaBrowserCommand never blocks non-browser Orca commands, strings, 
     const res = detectOrcaBrowserCommand(cmd);
     assert.equal(res.matched, false, `did not expect block for: ${cmd}`);
   }
+
+  assert.equal(
+    detectOrcaBrowserCommand('$env:ANTIFAN_ALLOW_ORCA_BROWSER = "0"; orca goto https://example.com').matched,
+    true,
+  );
+  assert.equal(
+    detectOrcaBrowserCommand('$env:ANTIFAN_ALLOW_ORCA_BROWSER = "10"; orca goto https://example.com').matched,
+    true,
+  );
+  assert.deepEqual(detectOrcaBrowserCommand('# comment line\norca snapshot'), {
+    matched: true,
+    subcommand: 'snapshot',
+  });
+  assert.deepEqual(detectOrcaBrowserCommand('echo "a # b"; orca goto https://x'), {
+    matched: true,
+    subcommand: 'goto',
+  });
 });
 
 test('evaluateToolBefore returns REFUSED_ORCA_BROWSER_ANTIFAN_FIRST for Bash browser calls', () => {
@@ -271,7 +297,10 @@ test('evaluateToolBefore returns REFUSED_ORCA_BROWSER_ANTIFAN_FIRST for Bash bro
   assert.ok(denied.deny.startsWith(`${REFUSED_ORCA_BROWSER_ANTIFAN_FIRST}:`), denied.deny);
 });
 
-test('detectAntiFanFallbackUnlock detects all 7 fallback error codes on AntiFan MCP tools only', () => {
+test('detectAntiFanFallbackUnlock detects all fallback error codes and ignores successful outputs containing code strings', () => {
+  assert.ok(FALLBACK_ERROR_CODES.includes('TERMINAL_TAB_CLOSED'));
+  assert.ok(FALLBACK_ERROR_CODES.includes('NO_RENDER_SURFACE'));
+
   for (const code of FALLBACK_ERROR_CODES) {
     assert.equal(
       detectAntiFanFallbackUnlock({
@@ -294,8 +323,43 @@ test('detectAntiFanFallbackUnlock detects all 7 fallback error codes on AntiFan 
   assert.equal(
     detectAntiFanFallbackUnlock({
       agent: 'claude',
+      tool: 'anti.inspect.dom',
+      output: { ok: false, message: 'failed with NO_RENDER_SURFACE' },
+    }),
+    'NO_RENDER_SURFACE',
+  );
+  assert.equal(
+    detectAntiFanFallbackUnlock({
+      agent: 'claude',
+      tool: 'anti.browser.evaluate',
+      output: { error: 'TERMINAL_TAB_CLOSED' },
+    }),
+    'TERMINAL_TAB_CLOSED',
+  );
+
+  // Successful tool outputs mentioning error code words must NOT unlock
+  for (const benignOutput of [
+    { isError: false, content: [{ type: 'text', text: '{"code":"TARGET_STALE","note":"from docs"}' }] },
+    { ok: true, value: 'Error: TARGET_STALE: example in page' },
+    { success: true, content: 'MCP_BRIDGE_OFFLINE: documentation text' },
+    'The page mentions TARGET_STALE and MCP_BRIDGE_OFFLINE in prose.',
+    'Heading\nTARGET_STALE\nexplanation paragraph',
+  ]) {
+    assert.equal(
+      detectAntiFanFallbackUnlock({
+        agent: 'claude',
+        tool: 'mcp__antifan-web-hub__anti_inspect_dom',
+        output: benignOutput,
+      }),
+      null,
+    );
+  }
+
+  assert.equal(
+    detectAntiFanFallbackUnlock({
+      agent: 'claude',
       tool: 'Bash',
-      output: 'MCP_BRIDGE_OFFLINE',
+      output: 'Error: MCP_BRIDGE_OFFLINE',
     }),
     null,
   );
@@ -303,7 +367,7 @@ test('detectAntiFanFallbackUnlock detects all 7 fallback error codes on AntiFan 
     detectAntiFanFallbackUnlock({
       agent: 'codex',
       tool: 'mcp__antifan-web-hub__anti_browser_navigate',
-      output: 'MCP_BRIDGE_OFFLINE',
+      output: 'Error: MCP_BRIDGE_OFFLINE',
     }),
     null,
   );

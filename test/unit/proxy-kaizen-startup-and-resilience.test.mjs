@@ -78,9 +78,9 @@ function runNodeEvalAsync(script, env = {}, timeoutMs = 10_000) {
   });
 }
 
-function spawnStdioProxy(extraEnv = {}) {
+function spawnStdioProxy(extraEnv = {}, extraArgs = []) {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-kaizen-proxy-'));
-  const child = spawn(process.execPath, [PROXY], {
+  const child = spawn(process.execPath, [PROXY, ...extraArgs], {
     cwd: ROOT,
     stdio: ['pipe', 'pipe', 'pipe'],
     env: {
@@ -864,6 +864,132 @@ test('prewarm super-core worker on notifications/initialized speeds up core.stat
     const parsed = JSON.parse(statsRes.result.content[0].text);
     assert.equal(typeof parsed, 'object');
     assert.ok(callMs < 200, `Prewarmed core.stats should respond quickly, took ${callMs.toFixed(1)} ms`);
+  } finally {
+    await proc.cleanup();
+    fs.rmSync(tempDbDir, { recursive: true, force: true });
+  }
+});
+
+test('safe tool naming helpers, LiteMcpServer.getClientVersion(), and --safe-tool-names stdio RPC mapping', async () => {
+  const proxy = require(PROXY);
+
+  assert.equal(proxy.resolveCanonicalToolName('anti_browser_navigate'), 'anti.browser.navigate');
+  assert.equal(proxy.resolveCanonicalToolName('core_stats'), 'core.stats');
+  assert.equal(proxy.resolveCanonicalToolName('theme_qa_validate'), 'theme.qa_validate');
+  assert.equal(proxy.resolveCanonicalToolName('anti.browser.navigate'), 'anti.browser.navigate');
+  assert.equal(proxy.isEvaluateTool('anti_browser_evaluate'), true);
+  assert.equal(proxy.actionOutcomeFailed('anti_agent_cursor_click', { clicked: false }), true);
+
+  // LiteMcpServer records clientInfo via initialize and drives client-matched safe tool naming
+  const mcpServer = proxy.createMcpServer();
+  const initRes = await mcpServer._dispatchRequest('initialize', {
+    protocolVersion: '2025-11-25',
+    capabilities: {},
+    clientInfo: { name: 'antigravity', version: '1.0.0' },
+  }, 1);
+  assert.equal(initRes.serverInfo.name, 'antifan-omp');
+  assert.deepEqual(mcpServer.getClientVersion(), { name: 'antigravity', version: '1.0.0' });
+
+  const agyToolsRes = await mcpServer._dispatchRequest('tools/list', {}, 2);
+  assert.ok(agyToolsRes.tools.length >= 100);
+  assert.ok(agyToolsRes.tools.some((t) => t.name === 'anti_browser_navigate'));
+  assert.equal(agyToolsRes.tools.some((t) => t.name.includes('.')), false);
+
+  await mcpServer._dispatchRequest('initialize', {
+    protocolVersion: '2025-11-25',
+    capabilities: {},
+    clientInfo: { name: 'claude-code', version: '2.0.0' },
+  }, 3);
+  assert.deepEqual(mcpServer.getClientVersion(), { name: 'claude-code', version: '2.0.0' });
+  const claudeToolsRes = await mcpServer._dispatchRequest('tools/list', {}, 4);
+  assert.ok(claudeToolsRes.tools.some((t) => t.name === 'anti.browser.navigate'));
+
+  // Spawn stdio proxy with --safe-tool-names and verify tools/list + underscored tools/call
+  const tempDbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-safe-names-db-'));
+  const proc = spawnStdioProxy(
+    { SUPER_CORE_DB: path.join(tempDbDir, 'core.db') },
+    ['--safe-tool-names'],
+  );
+  try {
+    let lineBuf = '';
+    const responses = new Map();
+    const waiters = new Map();
+
+    proc.child.stdout.on('data', (chunk) => {
+      lineBuf += chunk.toString('utf8');
+      let nl;
+      while ((nl = lineBuf.indexOf('\n')) !== -1) {
+        const line = lineBuf.slice(0, nl).trim();
+        lineBuf = lineBuf.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (waiters.has(msg.id)) {
+          waiters.get(msg.id)(msg);
+          waiters.delete(msg.id);
+        } else {
+          responses.set(msg.id, msg);
+        }
+      }
+    });
+
+    const waitId = (id) => {
+      if (responses.has(id)) {
+        const m = responses.get(id);
+        responses.delete(id);
+        return Promise.resolve(m);
+      }
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`Timeout id=${id} stderr=${proc.getStderr()}`)), 8000);
+        waiters.set(id, (m) => {
+          clearTimeout(timer);
+          resolve(m);
+        });
+      });
+    };
+
+    const sendLine = (obj) => proc.child.stdin.write(`${JSON.stringify(obj)}\n`);
+
+    sendLine({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'generic-client', version: '1.0' } },
+    });
+    await waitId(1);
+    sendLine({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} });
+
+    sendLine({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+    const listRes = await waitId(2);
+    const tools = listRes.result?.tools || [];
+    assert.ok(tools.length >= 100);
+    for (const tool of tools) {
+      assert.match(tool.name, /^[a-zA-Z0-9_-]{1,64}$/, `Expected safe tool name, got: ${tool.name}`);
+    }
+    assert.ok(tools.some((t) => t.name === 'anti_agent_file_upload'));
+    assert.ok(tools.some((t) => t.name === 'core_stats'));
+
+    // Underscored tools/call resolves back to canonical name and validates required schema
+    sendLine({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'anti_agent_file_upload', arguments: { refOrSelector: '#up' } },
+    });
+    const uploadErr = await waitId(3);
+    assert.equal(uploadErr.result.isError, true);
+    assert.match(uploadErr.result.content[0].text, /filePaths: string\[\]/);
+
+    // Underscored core_stats executes local super-core successfully
+    sendLine({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: { name: 'core_stats', arguments: {} },
+    });
+    const coreStatsRes = await waitId(4);
+    assert.notEqual(coreStatsRes.result.isError, true, JSON.stringify(coreStatsRes));
+    const statsPayload = JSON.parse(coreStatsRes.result.content[0].text);
+    assert.equal(typeof statsPayload, 'object');
   } finally {
     await proc.cleanup();
     fs.rmSync(tempDbDir, { recursive: true, force: true });

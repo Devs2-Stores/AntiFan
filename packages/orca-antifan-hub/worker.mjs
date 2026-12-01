@@ -4064,6 +4064,10 @@ var BridgeClient = class {
   activeCandidate = null;
   pairingSession = null;
   connectInFlight = null;
+  connectionEpoch = 0;
+  disposed = false;
+  pendingRpcs = /* @__PURE__ */ new Map();
+  connectingWs = /* @__PURE__ */ new Set();
   constructor(options) {
     this.dataRoot = options?.dataRoot?.trim() || "E:/Work/.antifan-data";
     this.cwd = options?.cwd?.trim() || void 0;
@@ -4124,31 +4128,65 @@ var BridgeClient = class {
       error: null
     };
   }
+  closeSocketSafely(sock) {
+    const noopError = () => {
+    };
+    try {
+      sock.on("error", noopError);
+      if (sock.readyState === import_websocket.default.OPEN || sock.readyState === import_websocket.default.CONNECTING) {
+        sock.once("close", () => {
+          try {
+            sock.removeAllListeners();
+            sock.on("error", noopError);
+          } catch {
+          }
+        });
+        sock.close();
+      } else {
+        sock.removeAllListeners();
+        sock.on("error", noopError);
+      }
+    } catch {
+    }
+  }
   resetConnection() {
+    this.connectionEpoch += 1;
     const sock = this.ws;
     this.ws = null;
     this.activeCandidate = null;
     this.pairingSession = null;
+    const pending = [...this.pendingRpcs.values()];
+    this.pendingRpcs.clear();
+    for (const rejectRpc of pending) {
+      rejectRpc(new BridgeRpcError("WS_CLOSED", "WS_CLOSED: connection reset"));
+    }
     if (sock) {
-      try {
-        sock.removeAllListeners();
-        if (sock.readyState === import_websocket.default.OPEN || sock.readyState === import_websocket.default.CONNECTING) {
-          sock.close();
-        }
-      } catch {
+      this.closeSocketSafely(sock);
+    }
+    for (const connecting of this.connectingWs) {
+      if (connecting !== sock) {
+        this.closeSocketSafely(connecting);
       }
     }
+    this.connectingWs.clear();
   }
   dispose() {
+    this.disposed = true;
     this.resetConnection();
     this.connectInFlight = null;
   }
-  async performPairing(candidate) {
+  async performPairing(candidate, isCancelled) {
     let lastError = null;
     const maxAttempts = 3;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (isCancelled?.()) {
+        throw new BridgeRpcError("WS_CLOSED", "WS_CLOSED: connection reset");
+      }
       if (attempt > 0) {
         await sleep(150 * attempt);
+        if (isCancelled?.()) {
+          throw new BridgeRpcError("WS_CLOSED", "WS_CLOSED: connection reset");
+        }
       }
       try {
         const challenge = await httpJsonRequest(
@@ -4158,6 +4196,9 @@ var BridgeClient = class {
           "/api/pairing/challenge",
           { body: {}, timeoutMs: this.timeoutMs }
         );
+        if (isCancelled?.()) {
+          throw new BridgeRpcError("WS_CLOSED", "WS_CLOSED: connection reset");
+        }
         const code = typeof challenge.code === "string" ? challenge.code.trim() : "";
         if (!challenge.success || !code) {
           throw new BridgeRpcError("PAIRING_CHALLENGE_FAILED", "Bridge kh\xF4ng c\u1EA5p m\xE3 gh\xE9p c\u1EB7p.");
@@ -4177,6 +4218,9 @@ var BridgeClient = class {
             timeoutMs: this.timeoutMs
           }
         );
+        if (isCancelled?.()) {
+          throw new BridgeRpcError("WS_CLOSED", "WS_CLOSED: connection reset");
+        }
         const attachmentId = typeof exchange.attachmentId === "string" ? exchange.attachmentId : "";
         const secret = typeof exchange.secret === "string" ? exchange.secret : "";
         const authorityRevision = typeof exchange.authorityRevision === "string" ? exchange.authorityRevision : "";
@@ -4190,6 +4234,9 @@ var BridgeClient = class {
           boundTabId: null
         };
       } catch (err) {
+        if (isCancelled?.()) {
+          throw err instanceof Error ? err : new BridgeRpcError("WS_CLOSED", "WS_CLOSED: connection reset");
+        }
         lastError = err;
         const code = err instanceof BridgeRpcError ? err.code : "";
         if (code === "BRIDGE_UNREACHABLE" || TERMINAL_PAIRING_ERROR_CODES.has(code)) {
@@ -4203,14 +4250,15 @@ var BridgeClient = class {
   openWebSocket(wsUrl, headers) {
     return new Promise((resolve3, reject) => {
       const ws = new import_websocket.default(wsUrl, { headers });
+      ws.on("error", () => {
+      });
+      this.connectingWs.add(ws);
       let settled = false;
       const timer = setTimeout(() => {
         if (!settled) {
           settled = true;
-          try {
-            ws.close();
-          } catch {
-          }
+          this.connectingWs.delete(ws);
+          this.closeSocketSafely(ws);
           reject(new BridgeRpcError("BRIDGE_TIMEOUT", `K\u1EBFt n\u1ED1i WebSocket qu\xE1 h\u1EA1n t\u1EDBi ${wsUrl}`));
         }
       }, this.timeoutMs);
@@ -4218,6 +4266,7 @@ var BridgeClient = class {
         if (!settled) {
           settled = true;
           clearTimeout(timer);
+          this.connectingWs.delete(ws);
           resolve3(ws);
         }
       });
@@ -4225,6 +4274,7 @@ var BridgeClient = class {
         if (!settled) {
           settled = true;
           clearTimeout(timer);
+          this.connectingWs.delete(ws);
           const code = err?.code;
           reject(
             new BridgeRpcError(
@@ -4238,6 +4288,7 @@ var BridgeClient = class {
         if (!settled) {
           settled = true;
           clearTimeout(timer);
+          this.connectingWs.delete(ws);
           reject(
             new BridgeRpcError(
               code === 4001 || code === 4003 ? "WS_AUTH_REFUSED" : "WS_CLOSED",
@@ -4249,6 +4300,9 @@ var BridgeClient = class {
     });
   }
   async ensureConnected() {
+    if (this.disposed) {
+      throw new BridgeRpcError("WS_CLOSED", "BridgeClient \u0111\xE3 b\u1ECB dispose.");
+    }
     const candidates = readInternalBridgeCandidates(this.dataRoot, {
       pidAliveCheck: this.pidAliveCheck
     }).filter((c) => c.pidAlive === true && c.health !== "down");
@@ -4266,6 +4320,9 @@ var BridgeClient = class {
     }
     if (this.connectInFlight) {
       await this.connectInFlight;
+      if (this.disposed) {
+        throw new BridgeRpcError("WS_CLOSED", "BridgeClient \u0111\xE3 b\u1ECB dispose.");
+      }
       if (this.ws && this.ws.readyState === import_websocket.default.OPEN && this.activeCandidate) {
         return {
           ws: this.ws,
@@ -4274,10 +4331,19 @@ var BridgeClient = class {
         };
       }
     }
-    this.connectInFlight = (async () => {
+    const flight = (async () => {
       this.resetConnection();
+      const epoch = this.connectionEpoch;
+      const isStale = () => this.disposed || epoch !== this.connectionEpoch;
+      const assertStillCurrent = (openedWs) => {
+        if (isStale()) {
+          if (openedWs) this.closeSocketSafely(openedWs);
+          throw new BridgeRpcError("WS_CLOSED", "WS_CLOSED: connection reset");
+        }
+      };
       let lastErr = null;
       for (const candidate of candidates) {
+        assertStillCurrent();
         try {
           const wsUrl = buildWsUrl(candidate.host, candidate.port);
           let session = null;
@@ -4285,13 +4351,15 @@ var BridgeClient = class {
           if (candidate.token) {
             headers = { Authorization: `Bearer ${candidate.token}` };
           } else {
-            session = await this.performPairing(candidate);
+            session = await this.performPairing(candidate, isStale);
+            assertStillCurrent();
             headers = {
               Authorization: `Bearer ${session.secret}`,
               "x-antifan-attachment-secret": session.secret
             };
           }
           const ws = await this.openWebSocket(wsUrl, headers);
+          assertStillCurrent(ws);
           ws.on("close", () => {
             if (this.ws === ws) {
               this.ws = null;
@@ -4307,18 +4375,22 @@ var BridgeClient = class {
           this.pairingSession = session;
           return;
         } catch (err) {
+          if (isStale()) throw err;
           lastErr = err;
         }
       }
       if (lastErr instanceof Error) throw lastErr;
       throw new BridgeRpcError("BRIDGE_UNREACHABLE", "Kh\xF4ng th\u1EC3 k\u1EBFt n\u1ED1i t\u1EDBi AntiFan Web Hub Bridge.");
     })();
+    this.connectInFlight = flight;
     try {
-      await this.connectInFlight;
+      await flight;
     } finally {
-      this.connectInFlight = null;
+      if (this.connectInFlight === flight) {
+        this.connectInFlight = null;
+      }
     }
-    if (!this.ws || !this.activeCandidate) {
+    if (this.disposed || !this.ws || !this.activeCandidate) {
       throw new BridgeRpcError("MCP_BRIDGE_OFFLINE", "Kh\xF4ng th\u1EC3 thi\u1EBFt l\u1EADp phi\xEAn WebSocket v\u1EDBi Bridge.");
     }
     return {
@@ -4330,19 +4402,24 @@ var BridgeClient = class {
   sendWsRpc(ws, method, params) {
     return new Promise((resolve3, reject) => {
       const id = `wh_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
-      const timer = setTimeout(() => {
-        ws.off("message", onMessage);
-        ws.off("close", onClose);
-        reject(new BridgeRpcError("RPC_TIMEOUT", `H\u1EBFt th\u1EDDi gian ch\u1EDD RPC '${method}'.`));
-      }, this.timeoutMs);
+      let settled = false;
       const cleanup = () => {
         clearTimeout(timer);
+        this.pendingRpcs.delete(id);
         ws.off("message", onMessage);
         ws.off("close", onClose);
       };
-      const onClose = () => {
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
         cleanup();
-        reject(new BridgeRpcError("WS_CLOSED", `K\u1EBFt n\u1ED1i Bridge b\u1ECB \u0111\xF3ng khi \u0111ang g\u1ECDi '${method}'.`));
+        reject(err);
+      };
+      const timer = setTimeout(() => {
+        fail(new BridgeRpcError("RPC_TIMEOUT", `H\u1EBFt th\u1EDDi gian ch\u1EDD RPC '${method}'.`));
+      }, this.timeoutMs);
+      const onClose = () => {
+        fail(new BridgeRpcError("WS_CLOSED", `K\u1EBFt n\u1ED1i Bridge b\u1ECB \u0111\xF3ng khi \u0111ang g\u1ECDi '${method}'.`));
       };
       const onMessage = (raw) => {
         let parsed;
@@ -4352,6 +4429,8 @@ var BridgeClient = class {
           return;
         }
         if (parsed.id !== id) return;
+        if (settled) return;
+        settled = true;
         cleanup();
         if (parsed.success === true) {
           resolve3(parsed.data);
@@ -4360,17 +4439,20 @@ var BridgeClient = class {
         const dataObj = parsed.data && typeof parsed.data === "object" && !Array.isArray(parsed.data) ? parsed.data : void 0;
         const errText = typeof parsed.error === "string" && parsed.error.trim() ? parsed.error.trim() : typeof dataObj?.message === "string" ? dataObj.message : `RPC '${method}' th\u1EA5t b\u1EA1i`;
         const leadingCodeMatch = /^([A-Z][A-Z0-9_]{2,}):/.exec(errText);
-        const code = typeof dataObj?.code === "string" && dataObj.code.trim() ? dataObj.code.trim() : leadingCodeMatch?.[1] ?? "BRIDGE_RPC_FAILED";
+        let code = typeof dataObj?.code === "string" && dataObj.code.trim() ? dataObj.code.trim() : leadingCodeMatch?.[1];
+        if (!code) {
+          code = /^Unknown\s+(?:bridge\s+)?method\b/i.test(errText) ? "UNKNOWN_METHOD" : "BRIDGE_RPC_FAILED";
+        }
         const nextRev = typeof dataObj?.replacementAuthorityRevision === "string" ? dataObj.replacementAuthorityRevision : typeof dataObj?.authorityRevision === "string" ? dataObj.authorityRevision : void 0;
         reject(new BridgeRpcError(code, errText, { authorityRevision: nextRev }));
       };
+      this.pendingRpcs.set(id, fail);
       ws.on("message", onMessage);
       ws.on("close", onClose);
       try {
         ws.send(JSON.stringify({ id, method, params }));
       } catch (err) {
-        cleanup();
-        reject(
+        fail(
           new BridgeRpcError(
             "WS_SEND_FAILED",
             err instanceof Error ? err.message : String(err)
@@ -4500,12 +4582,12 @@ var BridgeClient = class {
     const trimmed = typeof tabId === "string" && tabId.trim() ? tabId.trim() : void 0;
     const conn = await this.ensureConnected();
     if (!conn.session) {
-      const resp2 = await this.sendWsRpc(
+      const resp = await this.sendWsRpc(
         conn.ws,
         "antifan.reload",
         trimmed ? { tabId: trimmed } : {}
       );
-      return { ok: resp2?.reloaded !== false, tabId: trimmed ?? null };
+      return { ok: resp?.reloaded !== false, tabId: trimmed ?? null };
     }
     let targetTabId = trimmed;
     if (!targetTabId) {
@@ -4516,8 +4598,68 @@ var BridgeClient = class {
       throw new BridgeRpcError("TARGET_REQUIRED", "Kh\xF4ng c\xF3 tab n\xE0o \u0111ang m\u1EDF \u0111\u1EC3 t\u1EA3i l\u1EA1i.");
     }
     await this.ensureTargetTabBound(targetTabId);
-    const resp = await this.dispatchCapability("browser.reload", { tabId: targetTabId });
-    return { ok: resp?.reloaded !== false, tabId: targetTabId };
+    try {
+      const resp = await this.dispatchCapability("browser.reload", { tabId: targetTabId });
+      return { ok: resp?.reloaded !== false, tabId: targetTabId };
+    } catch (err) {
+      if (err instanceof BridgeRpcError && (err.code === "TARGET_REQUIRED" || err.code === "TARGET_STALE" || err.code === "CROSS_TAB_TARGET")) {
+        if (this.pairingSession) this.pairingSession.boundTabId = null;
+        await this.ensureTargetTabBound(targetTabId);
+        const resp = await this.dispatchCapability("browser.reload", { tabId: targetTabId });
+        return { ok: resp?.reloaded !== false, tabId: targetTabId };
+      }
+      throw err;
+    }
+  }
+  async setProjectAppearance(input, retried = false) {
+    const projectId = typeof input?.projectId === "string" ? input.projectId.trim() : "";
+    if (!projectId) {
+      throw new BridgeRpcError("INVALID_ARGUMENT", "Thi\u1EBFu projectId \u0111\u1EC3 c\u1EADp nh\u1EADt appearance.");
+    }
+    const orcaTarget = input.orcaTarget === null ? null : typeof input.orcaTarget === "string" ? input.orcaTarget.trim() : null;
+    const conn = await this.ensureConnected();
+    try {
+      const rawResp = await this.sendWsRpc(conn.ws, "antifan.project.setAppearance", {
+        projectId,
+        orcaTarget
+      });
+      const rec = rawResp && typeof rawResp === "object" && !Array.isArray(rawResp) ? rawResp : {};
+      const status = typeof rec.status === "string" ? rec.status : void 0;
+      const ok = rec.ok !== false && status !== "FAILED" && status !== "UNKNOWN_PROJECT";
+      const resolvedProjectId = typeof rec.projectId === "string" && rec.projectId.trim() ? rec.projectId.trim() : projectId;
+      let appearance;
+      if (rec.appearance && typeof rec.appearance === "object" && !Array.isArray(rec.appearance)) {
+        appearance = { ...rec.appearance };
+      } else if (typeof rec.color === "string" || typeof rec.starred === "boolean" || typeof rec.orcaTarget === "string") {
+        appearance = {
+          ...typeof rec.color === "string" ? { color: rec.color } : {},
+          ...typeof rec.starred === "boolean" ? { starred: rec.starred } : {},
+          ...typeof rec.orcaTarget === "string" ? { orcaTarget: rec.orcaTarget } : {}
+        };
+      }
+      const resolvedOrcaTarget = typeof rec.orcaTarget === "string" ? rec.orcaTarget : typeof appearance?.orcaTarget === "string" ? appearance.orcaTarget : void 0;
+      if (!ok) {
+        const reason = typeof rec.reason === "string" && rec.reason.trim() ? rec.reason.trim() : typeof rec.error === "string" && rec.error.trim() ? rec.error.trim() : status === "UNKNOWN_PROJECT" ? "UNKNOWN_PROJECT" : "BRIDGE_RPC_FAILED";
+        throw new BridgeRpcError(reason, `${reason}: Kh\xF4ng th\u1EC3 c\u1EADp nh\u1EADt orcaTarget tr\xEAn Bridge.`);
+      }
+      return {
+        ok: true,
+        projectId: resolvedProjectId,
+        ...resolvedOrcaTarget !== void 0 ? { orcaTarget: resolvedOrcaTarget } : {},
+        ...appearance ? { appearance } : {}
+      };
+    } catch (err) {
+      if (err instanceof BridgeRpcError) {
+        if (err.authorityRevision && conn.session) {
+          conn.session.authorityRevision = err.authorityRevision;
+        }
+        if (!retried && (err.code === "AUTHORITY_STALE" || err.code === "ATTACHMENT_INVALID" || err.code === "WS_CLOSED" || err.code === "WS_SEND_FAILED")) {
+          this.resetConnection();
+          return this.setProjectAppearance({ projectId, orcaTarget }, true);
+        }
+      }
+      throw err;
+    }
   }
   async toggleInspect() {
     const conn = await this.ensureConnected();
@@ -4578,11 +4720,19 @@ var FALLBACK_ERROR_CODES = [
   "MCP_NOT_CONNECTED",
   "BRIDGE_UNREACHABLE",
   "PAIRING_UNAVAILABLE",
+  "TERMINAL_TAB_CLOSED",
   "TARGET_STALE",
   "TARGET_REQUIRED",
-  "CAPABILITY_NOT_FOUND"
+  "CAPABILITY_NOT_FOUND",
+  "NO_RENDER_SURFACE"
 ];
-var FALLBACK_ERROR_RE = new RegExp(`\\b(${FALLBACK_ERROR_CODES.join("|")})\\b`);
+var FALLBACK_ERROR_CODES_PATTERN = FALLBACK_ERROR_CODES.join("|");
+var FALLBACK_ERROR_RE = new RegExp(`\\b(${FALLBACK_ERROR_CODES_PATTERN})\\b`);
+var STRUCTURED_ERROR_CODE_RE = new RegExp(`"code"\\s*:\\s*"(${FALLBACK_ERROR_CODES_PATTERN})"`);
+var LEADING_ERROR_LINE_RE = new RegExp(
+  `^(?:Error:\\s*(${FALLBACK_ERROR_CODES_PATTERN})\\b|(${FALLBACK_ERROR_CODES_PATTERN})\\s*:)`,
+  "m"
+);
 var ORCA_BROWSER_SINGLE_SUBCOMMANDS = /* @__PURE__ */ new Set([
   "goto",
   "snapshot",
@@ -4609,7 +4759,9 @@ var ORCA_BROWSER_SINGLE_SUBCOMMANDS = /* @__PURE__ */ new Set([
   "console",
   "network",
   "back",
-  "reload"
+  "reload",
+  "inserttext",
+  "mouse"
 ]);
 var ORCA_TAB_SUBCOMMANDS = /* @__PURE__ */ new Set([
   "create",
@@ -4638,7 +4790,7 @@ var ORCA_GLOBAL_VALUE_FLAGS = /* @__PURE__ */ new Set([
 ]);
 var ENV_VAR_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=.*/;
 var ALLOW_BYPASS_TOKEN_RE = /^(?:export\s+|set\s+)?ANTIFAN_ALLOW_ORCA_BROWSER=1$/i;
-var POWERSHELL_BYPASS_RE = /\$env:ANTIFAN_ALLOW_ORCA_BROWSER\s*=\s*['"]?1['"]?/i;
+var POWERSHELL_BYPASS_RE = /^\$env:ANTIFAN_ALLOW_ORCA_BROWSER\s*=\s*['"]?1['"]?$/i;
 function isClaudeCodeAgent(agent) {
   if (typeof agent !== "string") return false;
   const normalized = agent.trim().toLowerCase();
@@ -4718,6 +4870,15 @@ function tokenizeShell(command) {
       i += 1;
       continue;
     }
+    if (ch === "#" && !hasToken) {
+      while (i < command.length && command[i] !== "\n") {
+        i += 1;
+      }
+      if (command[i] === "\n") {
+        tokens.push({ value: ";", quoted: false, isSeparator: true });
+      }
+      continue;
+    }
     if (ch === ";" || ch === "\n" || ch === "\r") {
       flush();
       tokens.push({ value: ";", quoted: false, isSeparator: true });
@@ -4770,10 +4931,19 @@ function executableBasename(rawToken) {
   return (parts[parts.length - 1] ?? "").toLowerCase();
 }
 function isOrcaExecutable(rawToken) {
-  const base = executableBasename(rawToken);
+  const cleaned = rawToken.trim().replace(/^['"]+|['"]+$/g, "");
+  if (!cleaned) return false;
+  if (/^\$(?:\{?ORCA_CLI_COMMAND\}?|env:ORCA_CLI_COMMAND)$/i.test(cleaned) || /^%ORCA_CLI_COMMAND%$/i.test(cleaned)) {
+    return true;
+  }
+  const base = executableBasename(cleaned);
   return base === "orca" || base === "orca.exe" || base === "orca.cmd" || base === "orca.bat";
 }
 function hasBypassInTokens(tokens) {
+  const joined = tokens.map((t) => t.value).join(" ").trim();
+  if (POWERSHELL_BYPASS_RE.test(joined)) {
+    return true;
+  }
   for (let i = 0; i < tokens.length; i += 1) {
     const val = tokens[i]?.value ?? "";
     if (ALLOW_BYPASS_TOKEN_RE.test(val) || POWERSHELL_BYPASS_RE.test(val)) {
@@ -4897,7 +5067,7 @@ function detectOrcaBrowserCommandInternal(command, depth, inheritedBypass) {
   for (const seg of segments) {
     if (hasBypassInTokens(seg)) {
       const segCmd = seg[0]?.value.toLowerCase();
-      if (segCmd === "export" || segCmd === "set" || POWERSHELL_BYPASS_RE.test(seg.map((t) => t.value).join(" "))) {
+      if (segCmd === "export" || segCmd === "set" || POWERSHELL_BYPASS_RE.test(seg.map((t) => t.value).join(" ").trim())) {
         sessionBypass = true;
       }
     }
@@ -4961,13 +5131,50 @@ function extractOutputText(output, depth = 0) {
   }
   return String(output);
 }
+function inspectErrorFlag(output, eventIsError, eventError) {
+  if (eventIsError === true) return "error";
+  if (eventError !== void 0 && eventError !== null && eventError !== false && eventError !== "") {
+    return "error";
+  }
+  if (output && typeof output === "object" && !Array.isArray(output)) {
+    const rec = output;
+    if (rec.isError === true || rec.ok === false || rec.success === false) {
+      return "error";
+    }
+    if (rec.error !== void 0 && rec.error !== null && rec.error !== false && rec.error !== "") {
+      return "error";
+    }
+    if (rec.isError === false || rec.ok === true || rec.success === true) {
+      return "explicit_ok";
+    }
+  }
+  return "unknown";
+}
 function detectAntiFanFallbackUnlock(event) {
   if (!isClaudeCodeAgent(event.agent)) return null;
   if (!isAntiFanMcpTool(event.tool)) return null;
+  const flag = inspectErrorFlag(event.output, event.isError, event.error);
+  if (flag === "explicit_ok") return null;
   const text = extractOutputText(event.output);
   if (!text) return null;
-  const match = FALLBACK_ERROR_RE.exec(text);
-  return match ? match[1] : null;
+  if (flag === "error") {
+    const match = FALLBACK_ERROR_RE.exec(text);
+    return match ? match[1] : null;
+  }
+  if (event.output && typeof event.output === "object" && !Array.isArray(event.output)) {
+    const rec = event.output;
+    if (typeof rec.code === "string") {
+      const codeMatch = FALLBACK_ERROR_RE.exec(rec.code);
+      if (codeMatch?.[1] && rec.code.trim() === codeMatch[1]) {
+        return codeMatch[1];
+      }
+    }
+  }
+  const structured = STRUCTURED_ERROR_CODE_RE.exec(text);
+  if (structured?.[1]) return structured[1];
+  const leading = LEADING_ERROR_LINE_RE.exec(text);
+  const code = leading?.[1] ?? leading?.[2];
+  return code ? code : null;
 }
 
 // packages/orca-antifan-hub/src/orca-target-sync.ts
@@ -5213,13 +5420,41 @@ function getProjectOrcaTarget(dataRoot, projectId) {
   if (!entry || typeof entry !== "object") return null;
   return isValidOrcaTarget(entry.orcaTarget) ? entry.orcaTarget.trim() : null;
 }
-function writeJsonAtomic(filePath, payload) {
+var RENAME_RETRY_DELAYS_MS = [20, 40];
+var MAX_RENAME_ATTEMPTS = 3;
+function sleepSync(ms) {
+  if (ms <= 0) return;
+  try {
+    const view = new Int32Array(new SharedArrayBuffer(4));
+    Atomics.wait(view, 0, 0, ms);
+    return;
+  } catch {
+    const until = Date.now() + ms;
+    while (Date.now() < until) {
+    }
+  }
+}
+function writeJsonAtomic(filePath, payload, hooks) {
   const dir = path2.dirname(filePath);
   fs2.mkdirSync(dir, { recursive: true });
   const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${crypto2.randomBytes(4).toString("hex")}`;
+  const renameFn = hooks?.renameSync ?? fs2.renameSync;
+  const waitFn = hooks?.sleepSync ?? sleepSync;
   try {
     fs2.writeFileSync(tmpPath, JSON.stringify(payload), "utf8");
-    fs2.renameSync(tmpPath, filePath);
+    for (let attempt = 0; attempt < MAX_RENAME_ATTEMPTS; attempt += 1) {
+      try {
+        renameFn(tmpPath, filePath);
+        return;
+      } catch (err) {
+        const code = err?.code;
+        if ((code === "EPERM" || code === "EBUSY") && attempt < MAX_RENAME_ATTEMPTS - 1) {
+          waitFn(RENAME_RETRY_DELAYS_MS[attempt] ?? 40);
+          continue;
+        }
+        throw err;
+      }
+    }
   } catch (err) {
     try {
       fs2.unlinkSync(tmpPath);
@@ -5323,15 +5558,18 @@ var DEFAULT_SETTINGS = {
 };
 var RECENT_URLS_KEY = "recentUrls";
 var MAX_RECENT_URLS = 8;
+var MAX_UNLOCKED_SESSIONS = 256;
 var WORKSPACE_CACHE_TTL_MS = 1e4;
 var STATUS_POLL_INTERVAL_MS = 15e3;
+var UNSAFE_CMD_METACHAR_RE = /["\r\n&|<>^%]/;
 function defaultSpawnLauncher(command, args, options) {
   const child = spawn(command, [...args], {
     cwd: options.cwd,
     env: options.env,
     detached: true,
     windowsHide: true,
-    stdio: "ignore"
+    stdio: "ignore",
+    ...options.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}
   });
   child.unref();
   return child;
@@ -5339,6 +5577,10 @@ function defaultSpawnLauncher(command, args, options) {
 var activeSpawnLauncher = defaultSpawnLauncher;
 function setLaunchSpawnerForTest(spawner) {
   activeSpawnLauncher = spawner ?? defaultSpawnLauncher;
+}
+var activeProjectAppearanceSync = null;
+function setProjectAppearanceSyncForTest(syncFn) {
+  activeProjectAppearanceSync = syncFn;
 }
 var activeOrca = null;
 var bridgeClient = new BridgeClient({ dataRoot: DEFAULT_SETTINGS.webHubDataRoot });
@@ -5349,6 +5591,36 @@ var unlockedSessions = /* @__PURE__ */ new Map();
 var disposables = [];
 var statusTimer = null;
 var lastStatusBadgeKey = "";
+function markSessionUnlocked(key, entry) {
+  if (unlockedSessions.has(key)) {
+    unlockedSessions.delete(key);
+  }
+  unlockedSessions.set(key, entry);
+  while (unlockedSessions.size > MAX_UNLOCKED_SESSIONS) {
+    const oldestKey = unlockedSessions.keys().next().value;
+    if (oldestKey === void 0) break;
+    unlockedSessions.delete(oldestKey);
+  }
+}
+function isSessionUnlocked(key) {
+  const existing = unlockedSessions.get(key);
+  if (!existing) return false;
+  unlockedSessions.delete(key);
+  unlockedSessions.set(key, existing);
+  return true;
+}
+function clearUnlockedForAgentEvent(event) {
+  if (!event || typeof event !== "object") return;
+  const rec = event;
+  const state = typeof rec.state === "string" ? rec.state.trim().toLowerCase() : "";
+  if (state !== "stopped" && state !== "closed" && state !== "exited") return;
+  const terminalId = typeof rec.terminalId === "string" ? rec.terminalId.trim() : "";
+  const sessionId = typeof rec.sessionId === "string" ? rec.sessionId.trim() : "";
+  const workspaceId = typeof rec.workspaceId === "string" ? rec.workspaceId.trim() : "";
+  if (terminalId) unlockedSessions.delete(terminalId);
+  if (sessionId) unlockedSessions.delete(sessionId);
+  if (!terminalId && workspaceId) unlockedSessions.delete(workspaceId);
+}
 function clearRuntimeState() {
   if (statusTimer) {
     clearInterval(statusTimer);
@@ -5600,11 +5872,17 @@ function resolveWebHubLaunchCommand(appRoot, dataRoot) {
   }
   const cmdWrapper = path3.join(resolvedAppRoot, "scripts", "antifan-webhub.cmd");
   if (fs3.existsSync(cmdWrapper)) {
+    if (UNSAFE_CMD_METACHAR_RE.test(resolvedAppRoot) || UNSAFE_CMD_METACHAR_RE.test(cmdWrapper)) {
+      return {
+        error: `\u0110\u01B0\u1EDDng d\u1EABn Web Hub ch\u1EE9a k\xFD t\u1EF1 shell kh\xF4ng an to\xE0n khi g\u1ECDi cmd.exe: '${resolvedAppRoot}'.`
+      };
+    }
     return {
       command: "cmd.exe",
-      args: ["/d", "/s", "/c", cmdWrapper],
+      args: ["/d", "/s", "/c", `""${cmdWrapper}""`],
       cwd: resolvedAppRoot,
-      env: { ...env, ANTIFAN_APP_ROOT: resolvedAppRoot }
+      env: { ...env, ANTIFAN_APP_ROOT: resolvedAppRoot },
+      spawnOptions: { windowsVerbatimArguments: true }
     };
   }
   const vbsWrapper = path3.join(resolvedAppRoot, "run-antifan-webhub.vbs");
@@ -5644,7 +5922,8 @@ async function launchWebHub(orca, force = false) {
   try {
     const child = activeSpawnLauncher(spec.command, spec.args, {
       cwd: spec.cwd,
-      env: spec.env
+      env: spec.env,
+      ...spec.spawnOptions?.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}
     });
     child.unref?.();
     return {
@@ -5670,6 +5949,92 @@ function resolveAgentOrcaTarget(agent) {
   if (terminalId) return terminalId;
   if (sessionId) return sessionId;
   return "";
+}
+function isUnsupportedAppearanceRpcError(err) {
+  const code = err instanceof BridgeRpcError ? err.code : "";
+  if (code === "CAPABILITY_NOT_FOUND" || code === "UNKNOWN_METHOD") return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\b(?:CAPABILITY_NOT_FOUND|UNKNOWN_METHOD)\b/i.test(msg) || /unknown\s+(?:bridge\s+)?method/i.test(msg) || /Attachment-authenticated connections may only invoke/i.test(msg);
+}
+function isBridgeOfflineRpcError(err) {
+  const code = err instanceof BridgeRpcError ? err.code : "";
+  if (code === "MCP_BRIDGE_OFFLINE" || code === "BRIDGE_UNREACHABLE" || code === "PAIRING_UNAVAILABLE") {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\b(?:MCP_BRIDGE_OFFLINE|BRIDGE_UNREACHABLE|PAIRING_UNAVAILABLE)\b/i.test(msg);
+}
+function formatTargetSyncSuccess(target, syncMode, projectLabel) {
+  const projectSuffix = projectLabel ? ` cho project '${projectLabel}'` : "";
+  const modeNote = syncMode === "bridge" ? "\u0110\xE3 \u0111\u1ED3ng b\u1ED9 qua Bridge" : syncMode === "file-fallback" ? "\u0110\xE3 l\u01B0u file preferences \u2014 Bridge ch\u01B0a h\u1ED7 tr\u1EE3 RPC \u0111\u1ED3ng b\u1ED9 tr\u1EF1c ti\u1EBFp" : "\u0110\xE3 l\u01B0u file preferences (Bridge offline)";
+  if (target === null) {
+    return `\u0110\xE3 g\u1EE1 c\u1EA5u h\xECnh \u0111\xEDch Element Picker${projectSuffix} (${modeNote}).`;
+  }
+  return `\u0110\xE3 g\u1EAFn \u0111\xEDch Element Picker '${target}'${projectSuffix} (${modeNote}).`;
+}
+async function syncProjectOrcaTarget(dataRoot, projectId, target, projectLabel) {
+  if (!isValidProjectId(projectId)) {
+    const errMsg = `projectId kh\xF4ng h\u1EE3p l\u1EC7: '${String(projectId)}'`;
+    return { ok: false, projectId, error: errMsg, message: errMsg };
+  }
+  let normalizedTarget = null;
+  if (target !== null) {
+    if (!isValidOrcaTarget(target)) {
+      const errMsg = `\u0110\xEDch Orca '${String(target)}' kh\xF4ng kh\u1EDBp ${ORCA_TARGET_PATTERN.source}`;
+      return { ok: false, projectId, error: errMsg, message: errMsg };
+    }
+    normalizedTarget = target.trim();
+  }
+  bridgeClient.setDataRoot(dataRoot);
+  const bridgeOnline = activeProjectAppearanceSync !== null || bridgeClient.isAlive();
+  if (bridgeOnline) {
+    try {
+      const syncResp = activeProjectAppearanceSync ? await activeProjectAppearanceSync({ projectId, orcaTarget: normalizedTarget }) : await bridgeClient.setProjectAppearance({ projectId, orcaTarget: normalizedTarget });
+      if (syncResp.ok) {
+        const resolvedTarget = normalizedTarget === null ? null : typeof syncResp.orcaTarget === "string" && syncResp.orcaTarget.trim() ? syncResp.orcaTarget.trim() : normalizedTarget;
+        return {
+          ok: true,
+          projectId,
+          target: resolvedTarget,
+          syncMode: "bridge",
+          message: formatTargetSyncSuccess(resolvedTarget, "bridge", projectLabel)
+        };
+      }
+      const errMsg = "Bridge t\u1EEB ch\u1ED1i c\u1EADp nh\u1EADt orcaTarget.";
+      return { ok: false, projectId, error: errMsg, message: errMsg };
+    } catch (err) {
+      if (isUnsupportedAppearanceRpcError(err)) {
+        const fileRes2 = normalizedTarget === null ? clearProjectOrcaTarget(dataRoot, projectId) : setProjectOrcaTarget(dataRoot, projectId, normalizedTarget);
+        if (!fileRes2.ok) {
+          return { ok: false, projectId, error: fileRes2.error, message: fileRes2.error };
+        }
+        const resolved2 = fileRes2.orcaTarget ?? normalizedTarget;
+        return {
+          ok: true,
+          projectId,
+          target: resolved2,
+          syncMode: "file-fallback",
+          message: formatTargetSyncSuccess(resolved2, "file-fallback", projectLabel)
+        };
+      }
+      if (!isBridgeOfflineRpcError(err)) {
+        const errMsg = redactBridgeSecrets(err instanceof Error ? err.message : String(err));
+        return { ok: false, projectId, error: errMsg, message: errMsg };
+      }
+    }
+  }
+  const fileRes = normalizedTarget === null ? clearProjectOrcaTarget(dataRoot, projectId) : setProjectOrcaTarget(dataRoot, projectId, normalizedTarget);
+  if (!fileRes.ok) {
+    return { ok: false, projectId, error: fileRes.error, message: fileRes.error };
+  }
+  const resolved = fileRes.orcaTarget ?? normalizedTarget;
+  return {
+    ok: true,
+    projectId,
+    target: resolved,
+    syncMode: "file-offline",
+    message: formatTargetSyncSuccess(resolved, "file-offline", projectLabel)
+  };
 }
 async function bindActiveWorkspaceAgent(orca) {
   const settings = await ensureSettings(orca);
@@ -5697,7 +6062,12 @@ async function bindActiveWorkspaceAgent(orca) {
       message: "Ch\u01B0a c\xF3 agent/terminal h\u1EE3p l\u1EC7 trong workspace hi\u1EC7n t\u1EA1i \u0111\u1EC3 g\u1EAFn l\xE0m \u0111\xEDch Element Picker."
     };
   }
-  const updated = setProjectOrcaTarget(settings.webHubDataRoot, match.projectId, candidateTarget);
+  const updated = await syncProjectOrcaTarget(
+    settings.webHubDataRoot,
+    match.projectId,
+    candidateTarget,
+    match.capsuleName
+  );
   if (!updated.ok) {
     return {
       ok: false,
@@ -5708,8 +6078,9 @@ async function bindActiveWorkspaceAgent(orca) {
   return {
     ok: true,
     projectId: match.projectId,
-    target: updated.orcaTarget ?? candidateTarget,
-    message: `\u0110\xE3 g\u1EAFn \u0111\xEDch Element Picker '${updated.orcaTarget}' cho project '${match.capsuleName}'.`
+    target: updated.target ?? candidateTarget,
+    syncMode: updated.syncMode,
+    message: updated.message
   };
 }
 async function activate(orca) {
@@ -5736,7 +6107,8 @@ async function activate(orca) {
     })
   );
   disposables.push(
-    orca.events.on("agent.status.changed", () => {
+    orca.events.on("agent.status.changed", (event) => {
+      clearUnlockedForAgentEvent(event);
       void buildStateSnapshot(orca, { refreshTabs: false }).then((snapshot) => {
         broadcastState(orca, snapshot);
       });
@@ -5780,7 +6152,7 @@ async function activate(orca) {
         if (!isClaudeCodeAgent(event.agent)) return void 0;
         if (!settingsCache.enforceDefaultBrowser) return void 0;
         const key = scopeKeyOf(event);
-        if (unlockedSessions.has(key)) return void 0;
+        if (isSessionUnlocked(key)) return void 0;
         const alive = isBridgeAlive(settingsCache.webHubDataRoot);
         const decision = evaluateToolBefore(event, {
           enforceDefaultBrowser: settingsCache.enforceDefaultBrowser,
@@ -5809,7 +6181,7 @@ async function activate(orca) {
         const code = detectAntiFanFallbackUnlock(event);
         if (!code) return;
         const key = scopeKeyOf(event);
-        unlockedSessions.set(key, { code, at: Date.now(), tool: event.tool });
+        markSessionUnlocked(key, { code, at: Date.now(), tool: event.tool });
         orca.log(`Unlocked fallback for session '${key}' after '${event.tool}' returned ${code}`);
         void buildStateSnapshot(orca, { refreshTabs: false }).then((snapshot) => {
           broadcastState(orca, snapshot);
@@ -5958,28 +6330,41 @@ async function activate(orca) {
       const settings = await ensureSettings(orca);
       const projectId = typeof input?.projectId === "string" ? input.projectId.trim() : "";
       const target = typeof input?.target === "string" ? input.target.trim() : "";
-      const updated = setProjectOrcaTarget(settings.webHubDataRoot, projectId, target);
+      const updated = await syncProjectOrcaTarget(settings.webHubDataRoot, projectId, target);
       await updateStatusBar(orca);
       const state = await buildStateSnapshot(orca, { refreshTabs: false });
       broadcastState(orca, state);
       if (!updated.ok) {
-        return { ok: false, projectId, error: updated.error, state };
+        return { ok: false, projectId, error: updated.error, message: updated.message, state };
       }
-      return { ok: true, projectId, target: updated.orcaTarget ?? target, state };
+      return {
+        ok: true,
+        projectId,
+        target: updated.target ?? target,
+        syncMode: updated.syncMode,
+        message: updated.message,
+        state
+      };
     })
   );
   disposables.push(
     orca.panels.handle("webhub.clearOrcaTarget", async (input) => {
       const settings = await ensureSettings(orca);
       const projectId = typeof input?.projectId === "string" ? input.projectId.trim() : "";
-      const cleared = clearProjectOrcaTarget(settings.webHubDataRoot, projectId);
+      const cleared = await syncProjectOrcaTarget(settings.webHubDataRoot, projectId, null);
       await updateStatusBar(orca);
       const state = await buildStateSnapshot(orca, { refreshTabs: false });
       broadcastState(orca, state);
       if (!cleared.ok) {
-        return { ok: false, projectId, error: cleared.error, state };
+        return { ok: false, projectId, error: cleared.error, message: cleared.message, state };
       }
-      return { ok: true, projectId, state };
+      return {
+        ok: true,
+        projectId,
+        syncMode: cleared.syncMode,
+        message: cleared.message,
+        state
+      };
     })
   );
   statusTimer = setInterval(() => {
@@ -5993,6 +6378,7 @@ function deactivate() {
 }
 export {
   BridgeClient,
+  BridgeRpcError,
   FALLBACK_ERROR_CODES,
   ORCA_TARGET_PATTERN,
   PROJECT_PREFERENCES_FILE,
@@ -6023,6 +6409,8 @@ export {
   resolveWebHubLaunchCommand,
   scopeKeyOf,
   setLaunchSpawnerForTest,
+  setProjectAppearanceSyncForTest,
   setProjectOrcaTarget,
-  validateWebHubUrl
+  validateWebHubUrl,
+  writeJsonAtomic
 };
