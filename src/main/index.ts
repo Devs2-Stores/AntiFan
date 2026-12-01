@@ -30,6 +30,7 @@ import { ProjectRegistry } from './project/project-registry';
 import { ProjectPreferences, PROJECT_PREFERENCES_FILE } from './project/project-preferences';
 import { reconcileProjectRecords } from './project/project-reconcile';
 import { isUnderLeaderScratchRoot, registerLeaderProjectRemovalPort, type LeaderMintedCapsuleRemoval, type LeaderMintedProjectRemoval, type LeaderMintOwner } from './leader/leader-runtime';
+import { LeaderRegistry } from './leader/leader-registry';
 import { classifyProjectTerminals, createProjectInactivityCloser, type ProjectTerminalFacts, type ProjectTerminalStates } from './project/project-inactivity-closer';
 import {
   hasValidatedAffiliation,
@@ -136,6 +137,7 @@ import {
   type ProjectTabUnavailableCode,
   type ProjectWindowIdentity,
   type ProjectWindowOwner,
+  type RunCardState,
 } from '../shared/contracts';
 import { assertDeadlineChain } from '../shared/deadline-chain';
 import { preparePersistentProfile, ProfileMigrationError, ProfileOwnership, ProfileOwnershipError, type PersistentProfileResult, type ProfileLease } from './browser/profile-ownership';
@@ -155,6 +157,17 @@ import { intakeCrashReports } from './diagnostics/crash-report-intake';
 import { startCommitPressureWatch, formatGb, commitPressureStateBody, COMMIT_PRESSURE_STATE_FILE, type CommitReading } from './diagnostics/commit-pressure';
 import { startDiskPressureWatch, diskPressureStateBody, boundedDirSize, DISK_ALARM_FREE_BYTES, DISK_PRESSURE_STATE_FILE, type DiskVolumeReading } from './diagnostics/disk-pressure';
 import { rankTerminalHolders, snapshotProcessMemory, type TerminalMemoryHolder } from './diagnostics/memory-holders';
+import {
+  BeatLagWindow,
+  PerfLedger,
+  classifyChromeRendererUrl,
+  computeMachineCpuPct,
+  extractRendererAndGpuPerf,
+  readCpuTotals,
+  type ChromeRendererPids,
+  type CpuTotals,
+  type HotProcessSummary,
+} from './diagnostics/perf-ledger';
 import { IssueRegister } from './session/issue-register';
 
 // Fail-closed boot guard (`AP-DEADLINE-001`): the request deadline chain must strictly
@@ -1112,35 +1125,163 @@ const HOT_PROCESS_INTERVAL_MS = 60_000;
 const HOT_PROCESS_CPU_PCT = 50;
 const HOT_GPU_CPU_PCT = 40;
 const HOT_CPU_CORES = Math.max(1, os.cpus().length);
+const perfBeatLagWindow = new BeatLagWindow();
+let perfLedger: PerfLedger | null = null;
+let latestRunStates: RunCardState[] = [];
 let hotProcessTimer: NodeJS.Timeout | null = null;
+
+function collectChromeRendererPids(allWc: readonly Electron.WebContents[]): ChromeRendererPids {
+  const standalonePids = new Set<number>();
+  const toolbarPids = new Set<number>();
+  const recordPid = (wc: Electron.WebContents | null | undefined, target: Set<number>): void => {
+    if (!wc || wc.isDestroyed()) return;
+    try {
+      const pid = wc.getOSProcessId();
+      if (pid > 0) target.add(pid);
+    } catch {}
+  };
+  try {
+    for (const shell of liveProjectShells()) {
+      recordPid(shell.sidebarView?.webContents, standalonePids);
+      recordPid(shell.toolbarView?.webContents, toolbarPids);
+    }
+  } catch {}
+  for (const wc of allWc) {
+    if (wc.isDestroyed()) continue;
+    try {
+      const kind = classifyChromeRendererUrl(wc.getURL());
+      if (kind === 'standalone') recordPid(wc, standalonePids);
+      else if (kind === 'toolbar') recordPid(wc, toolbarPids);
+    } catch {}
+  }
+  return { standalonePids, toolbarPids };
+}
+
+function sampleTerminalAndWorkerCounts(): {
+  terminalSessions: number | null;
+  terminalSessionsTotal: number | null;
+  leaderWorkers: number | null;
+  activeRuns: number | null;
+} {
+  // Read in-memory RunStateService projection rather than rescanning disk on every minute tick.
+  const activeRuns = runStateService ? latestRunStates.filter((r) => r.state === 'running' && !r.stale).length : null;
+  try {
+    const sessions = TerminalManager.getInstance().listSessions() as SessionSummary[];
+    const terminalSessions = sessions.filter((s) => s && s.state === 'running').length;
+    const terminalSessionsTotal = sessions.filter((s) => s && s.state !== 'closed').length;
+    const leaderRegistry = LeaderRegistry.getInstance();
+    const leaderWorkers = sessions.filter(
+      (s) => s && s.state === 'running' && typeof s.id === 'string' && leaderRegistry.workerOf(s.id) !== undefined,
+    ).length;
+    return { terminalSessions, terminalSessionsTotal, leaderWorkers, activeRuns };
+  } catch {
+    return { terminalSessions: null, terminalSessionsTotal: null, leaderWorkers: null, activeRuns };
+  }
+}
+
 function startHotProcessReporting(): void {
   if (hotProcessTimer) return;
+  if (!perfLedger) perfLedger = new PerfLedger();
+  let prevCpuTotals: CpuTotals | null = null;
+  try {
+    prevCpuTotals = readCpuTotals();
+  } catch {}
   hotProcessTimer = setInterval(() => {
-    let metrics: Electron.ProcessMetric[];
+    const now = Date.now();
+    let metrics: Electron.ProcessMetric[] = [];
     try {
       metrics = app.getAppMetrics();
-    } catch {
-      return;
-    }
+    } catch {}
     const perCore = (metric: Electron.ProcessMetric): number => (metric.cpu?.percentCPUUsage ?? 0) * HOT_CPU_CORES;
     const hot = metrics.filter((m) => {
       const cpu = perCore(m);
       return cpu >= (m.type === 'GPU' ? Math.min(HOT_PROCESS_CPU_PCT, HOT_GPU_CPU_PCT) : HOT_PROCESS_CPU_PCT);
     });
-    if (hot.length === 0) return;
-    const roles = describeLiveWebContentsRoles();
-    for (const metric of hot) {
-      recordLifecycleEvent('perf.hotProcess', {
-        targetPid: metric.pid,
-        type: metric.type,
-        cpuPct: Math.round(perCore(metric) * 10) / 10,
-        privateMB: Math.round((metric.memory?.privateBytes ?? 0) / 1024),
-        role: roles.get(metric.pid)?.role ?? '',
-        url: roles.get(metric.pid)?.url ?? '',
-      });
+    let hotSummary: HotProcessSummary[] = [];
+    if (hot.length > 0) {
+      const roles = describeLiveWebContentsRoles();
+      const summaries: HotProcessSummary[] = [];
+      for (const metric of hot) {
+        const cpuPct = Math.round(perCore(metric) * 10) / 10;
+        const privateMB = Math.round((metric.memory?.privateBytes ?? 0) / 1024);
+        const role = roles.get(metric.pid)?.role ?? '';
+        const url = roles.get(metric.pid)?.url ?? '';
+        recordLifecycleEvent('perf.hotProcess', {
+          targetPid: metric.pid,
+          type: metric.type,
+          cpuPct,
+          privateMB,
+          role,
+          url,
+        });
+        summaries.push({ pid: metric.pid, type: metric.type, cpuPct, privateMB, role });
+      }
+      summaries.sort((a, b) => b.cpuPct - a.cpuPct);
+      hotSummary = summaries.slice(0, 8);
     }
+
+    let webContentsCount: number | null = null;
+    let allWc: Electron.WebContents[] = [];
+    try {
+      allWc = webContents.getAllWebContents();
+      webContentsCount = allWc.filter((wc) => !wc.isDestroyed()).length;
+    } catch {}
+    const chromePids = collectChromeRendererPids(allWc);
+
+    let tabCount: number | null = null;
+    try {
+      tabCount = tabAuthorities.hosts().reduce((acc, h) => acc + h.getTabList().length, 0);
+    } catch {}
+
+    let machineCpuPct: number | null = null;
+    try {
+      const currCpuTotals = readCpuTotals();
+      machineCpuPct = computeMachineCpuPct(prevCpuTotals, currCpuTotals);
+      prevCpuTotals = currCpuTotals;
+    } catch {}
+
+    const freeRamMB = Math.round(os.freemem() / (1024 * 1024));
+    const totalRamMB = Math.round(os.totalmem() / (1024 * 1024));
+    const { terminalSessions, terminalSessionsTotal, leaderWorkers, activeRuns } = sampleTerminalAndWorkerCounts();
+    const { gpuCpuPct, gpuPrivateMB, standaloneCpuPct, toolbarCpuPct, chromeSharedProcess } = extractRendererAndGpuPerf(
+      metrics,
+      HOT_CPU_CORES,
+      chromePids,
+    );
+    const beatLag = perfBeatLagWindow.drain();
+
+    void perfLedger?.append({
+      iso: new Date(now).toISOString(),
+      ts: now,
+      pid: process.pid,
+      machineCpuPct,
+      cpuCores: HOT_CPU_CORES,
+      freeRamMB,
+      totalRamMB,
+      terminalSessions,
+      terminalSessionsTotal,
+      leaderWorkers,
+      activeRuns,
+      webContentsCount,
+      tabCount,
+      gpuCpuPct,
+      gpuPrivateMB,
+      standaloneCpuPct,
+      toolbarCpuPct,
+      chromeSharedProcess,
+      beatLagP95Ms: beatLag.p95Ms,
+      beatLagMaxMs: beatLag.maxMs,
+      beatLagSamples: beatLag.count,
+      ...(hotSummary.length > 0 ? { hot: hotSummary } : {}),
+    });
   }, HOT_PROCESS_INTERVAL_MS);
   hotProcessTimer.unref?.();
+}
+
+function stopHotProcessReporting(): void {
+  if (!hotProcessTimer) return;
+  clearInterval(hotProcessTimer);
+  hotProcessTimer = null;
 }
 
 /** Per-window wiring outcome. `created` distinguishes a new window from a join. */
@@ -4360,6 +4501,11 @@ async function createWindow(): Promise<void> {
     },
   });
   runStateService.start();
+  // Reuse RunStateService's background projection so the 1-minute perf ledger avoids duplicate disk reads.
+  runStateService.setMaxListeners(Math.max(runStateService.getMaxListeners(), 50));
+  runStateService.on('change', (runs: RunCardState[]) => {
+    latestRunStates = Array.isArray(runs) ? runs : [];
+  });
   for (const host of tabAuthorities.hosts()) {
     host.setRunStateService(runStateService);
   }
@@ -5048,8 +5194,12 @@ function startLifecycleHeartbeat(): void {
   let lastBeatAt = 0;
   const beat = (): void => {
     const now = Date.now();
-    const lagMs = lastBeatAt === 0 ? 0 : now - lastBeatAt - LIFECYCLE_HEARTBEAT_MS;
+    const hasPrevBeat = lastBeatAt !== 0;
+    const lagMs = hasPrevBeat ? now - lastBeatAt - LIFECYCLE_HEARTBEAT_MS : 0;
     lastBeatAt = now;
+    if (hasPrevBeat) {
+      perfBeatLagWindow.record(lagMs);
+    }
     let tabCount: number | null = null;
     let webContentsCount: number | null = null;
     try {
@@ -5349,6 +5499,7 @@ app.on('will-quit', () => {
   benchmarkStopEventLoop?.();
   recordBenchmark({ surface: 'startup', name: 'shutdown' });
   stopProcessMetricsSampling();
+  stopHotProcessReporting();
   recordProcessMetrics('atShutdown', true);
 });
 
