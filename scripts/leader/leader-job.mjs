@@ -37,13 +37,14 @@ import { evidenceRecord, evidenceRefusals, loadEvidence, ownerQuoteProblem, scan
 import { index as shopFolderIndex } from "./shop-folder-index.mjs";
 import { workerTurnState } from "./worker-status.mjs";
 import { RestoreError, runRestore } from "./round-restore.mjs";
+import { applyDepsUpdate, blockingSummary, depState, formatDepsNextHint, resolveInitialDeps } from "./job-deps.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
 const DEFAULT_DATA_ROOT = "E:/Work/.antifan-data";
 const JOB_SCHEMA = "leader-job/1";
 const HOST = "Taiz";
-const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "dry-run"]);
+const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "dry-run", "ignore-deps"]);
 const VERIFY_KINDS = ["sheet", "dashboard", "storefront", "adhoc"];
 const VERIFY_STATUSES = ["PASS", "WARN", "FAIL", "UNREADABLE"];
 const PROBES = { themeId: "themeId.js", overflow: "overflow.js", "element-rect": "element-rect.js", "dashboard-issue": "dashboard-issue.js", "trello-card": "trello-card.js", "telegram-otp": "telegram-otp.js" };
@@ -110,20 +111,23 @@ const HELP = `leader-job.mjs - Leader job ledger (feedback jobs for host ${HOST}
 Usage: node scripts/leader/leader-job.mjs <command> [flags]
 
 Commands
-  init --kind adhoc --slug S [--leader TERMINAL] [--title "<text>"]
+  init --kind adhoc --slug S [--leader TERMINAL] [--title "<text>"] [--after <jobDir>]...
        A job that is not a feedback issue (deploy, cleanup, content work): no issue id, shop or sheet, no snapshot; job.json
        carries subject {kind adhoc, title} and the prompt skeleton has no GUARD block. Its report needs no guard object; it
        reaches "verified" only after you record a PASS (record --kind adhoc: you checked the stated outcome yourself).
        verify-sheet is refused and close needs no close round (state verified or user-approved).
   init --slug S --issue-id ID --shop SHOP (--sheet SHEETID [--gid GID] | --no-sheet) [--leader TERMINAL]
        [--cols-work H --cols-owner H --cols-note H --cols-done H] [--keys "a|b"]
-       [--profile haravan|sheet-only] [--snapshot-file CSV]
+       [--profile haravan|sheet-only] [--snapshot-file CSV] [--after <jobDir>]...
        Create the job dir, fetch snapshot-before.csv, write job.json (state open) and <slug>.prompt.md.
+       --after <jobDir> (repeatable) records job.json.deps: jobs that must reach verified, user-approved or closed first.
        Without --gid the sheet's first tab is exported (plain /export?format=csv). --no-sheet is for an
        issue that has no Google Sheet: a header-only stub snapshot is written, verify-sheet reports N/A
        (never PASS) and the sheet is not a required verification.
        A feedback init also lists every theme folder on this machine bound to the shop (shopFolders: path, org, theme id, theme
        name): one shop can have several, one per theme. Pick the folder whose theme id matches the task before dispatch --cwd.
+  deps --job DIR [--add <jobDir>]... [--remove <jobDir>]...
+       List, add or remove job.json.deps. Changing deps requires state open and rejects dependency cycles (exit 2).
   fill-task --job DIR --task-file FILE [--customer-file FILE] [--label TEXT]
        Put the task text into the round-1 prompt skeleton (replaces its {{TASK}} marker; refused once a round exists
        or the marker is gone). --customer-file holds customer-written text (dashboard message, devNote, comments): it
@@ -132,7 +136,9 @@ Commands
        [--tier mechanical|standard|deep] [--model ID] [--effort LEVEL] [--reason "<why>"]
        [--mode auto|fresh|followup] [--cwd DIR] [--skip-token-probe --reason "<why>"] [--owner-quote "<owner's words>"]
        [--allow-busy] [--allow-low-memory] [--allow-low-disk] [--allow-no-owner] [--allow-extra-round --reason "<text>"]
-       [--allow-ide-suffix-model] [--cap name=NUMBER]... [--forbid "<action>"]...
+       [--ignore-deps --reason "<why>"] [--allow-ide-suffix-model] [--cap name=NUMBER]... [--forbid "<action>"]...
+       A work round is refused (exit 4, next: names blocking deps) while any dep is not verified/user-approved/closed,
+       unless --ignore-deps --reason "<why>" is passed (stored on the round).
        Without --prompt a work/followup round uses the round's own prompt file (<slug>.prompt.md that init wrote, later
        <slug>.rN.prompt.md) and is refused when that file does not exist; close and review write their template there.
        Stamp dispatchedAt/preRunSeq, append a round, state=dispatched, print {input} for terminal.write. A followup round
@@ -249,9 +255,9 @@ Commands
        command prints the one-line message to send to the worker pane (terminal.write {message}). --choice must be one of
        the report's needsInput.options, quoted verbatim. The command writes no terminal itself.
        The text is scanned like a followup prompt: naming a CLI command outside AGENTS.md section 8 needs --owner-quote.
-  next --job DIR   One JSON line: job state, what blocks it and the exact command(s) valid now (the same board as
-       status/needs-me). Use it instead of trying commands until one is accepted: every exit 2/4 refusal of record,
-       approve, close, dispatch, validate-report and fill-task also prints a "next:" line with the same hint.
+  next --job DIR   One JSON line: job state, what blocks it (including unfinished deps) and the exact command(s) valid now
+       (the same board as status/needs-me). Use it instead of trying commands until one is accepted: every exit 2/4 refusal of
+       record, approve, close, dispatch, validate-report, fill-task and deps also prints a "next:" line with the same hint.
   verify-sheet --job DIR [--round N] [--current-file CSV]
        Diff the live sheet against snapshot-before.csv, keyed by task text, against the report's claims.
   record --job DIR --round N --kind dashboard|storefront|sheet|adhoc --status PASS|WARN|FAIL|UNREADABLE [--note T]...
@@ -931,6 +937,9 @@ function cmdInitAdhoc(flags, slug) {
   if (wrong.length) throw new CliError(EXIT.USAGE, `--kind adhoc has no issue, shop or sheet: remove ${wrong.map((f) => `--${f}`).join(", ")}`);
   const { leaderTerminal, leaderMismatch } = initLeader(flags);
   const title = (one(flags, "title") ?? "").replace(/\s+/g, " ").trim() || slug;
+  const depRes = resolveInitialDeps(many(flags, "after"), jobsRoot());
+  if (!depRes.ok) throw new CliError(EXIT.USAGE, depRes.error);
+  const deps = depRes.deps;
   const { name, dir } = allocJobDir(slug);
   const leaderRun = readRun(runsDirOf(flags), leaderTerminal);
   const job = {
@@ -944,13 +953,14 @@ function cmdInitAdhoc(flags, slug) {
     snapshotBefore: null,
     profile: "adhoc",
     state: "open",
+    ...(deps.length ? { deps } : {}),
     rounds: [],
   };
   const reportPath = reportPathFor(dir, job, 1);
   const promptPath = promptPathFor(dir, job, 1);
   fs.writeFileSync(promptPath, `${render(readTemplate("worker-header-adhoc.md"), jobVars(job, 1, reportPath, "work", dir))}\n# Việc\n{{TASK}}\n`);
   saveJob(dir, job);
-  emit({ cmd: "init", ok: true, jobDir: fwd(dir), job: name, state: job.state, kind: "adhoc", title, promptPath, nextReportPath: reportPath, ...(leaderMismatch ? { leaderMismatch } : {}), note: "replace the {{TASK}} line in the prompt, then run dispatch" });
+  emit({ cmd: "init", ok: true, jobDir: fwd(dir), job: name, state: job.state, kind: "adhoc", title, ...(deps.length ? { deps } : {}), promptPath, nextReportPath: reportPath, ...(leaderMismatch ? { leaderMismatch } : {}), note: "replace the {{TASK}} line in the prompt, then run dispatch" });
   return EXIT.OK;
 }
 
@@ -971,6 +981,9 @@ async function cmdInit(flags) {
   const { leaderTerminal, leaderMismatch } = initLeader(flags);
   const profile = one(flags, "profile") || "haravan";
   if (!["haravan", "sheet-only"].includes(profile)) throw new CliError(EXIT.USAGE, "--profile must be haravan or sheet-only");
+  const depRes = resolveInitialDeps(many(flags, "after"), jobsRoot());
+  if (!depRes.ok) throw new CliError(EXIT.USAGE, depRes.error);
+  const deps = depRes.deps;
 
   let csv;
   const snapFile = one(flags, "snapshot-file");
@@ -1022,6 +1035,7 @@ async function cmdInit(flags) {
     rounds: [],
   };
   if (folders.length) job.shopFolders = folders;
+  if (deps.length) job.deps = deps;
   const reportPath = reportPathFor(dir, job, 1);
   const promptPath = promptPathFor(dir, job, 1);
   const skeleton = `${render(applyProfile(readTemplate("worker-header.md"), profile, !noSheet), jobVars(job, 1, reportPath, "work", dir))}\n# Việc\n{{TASK}}\n`;
@@ -1038,11 +1052,55 @@ async function cmdInit(flags) {
     noSheet,
     dataRows: analysis.rows.filter((r) => r.data).length,
     outstandingDevRows: outstandingDevRows(analysis).length,
+    ...(deps.length ? { deps } : {}),
     promptPath,
     nextReportPath: reportPath,
     ...(folders.length ? { shopFolders: folders, ...(multiBind(folders) ? { shopFolderWarning: shopFolderWarning(shop, folders, null) } : {}) } : {}),
     ...(leaderMismatch ? { leaderMismatch } : {}),
     note: "replace the {{TASK}} line in the prompt, then run dispatch",
+  });
+  return EXIT.OK;
+}
+
+function cmdDeps(flags) {
+  const { dir, job } = loadJob(flags);
+  const add = many(flags, "add");
+  const remove = many(flags, "remove");
+  if (!add.length && !remove.length) {
+    const ds = depState(dir);
+    emit({
+      cmd: "deps",
+      ok: true,
+      job: job.job,
+      jobDir: fwd(dir),
+      state: job.state,
+      deps: Array.isArray(job.deps) ? job.deps : [],
+      ready: ds.ready,
+      blocking: ds.blocking,
+    });
+    return EXIT.OK;
+  }
+  if (job.state !== "open") {
+    throw new CliError(EXIT.REFUSED, `deps can only be changed while the job is open; state is ${job.state}`);
+  }
+  const res = applyDepsUpdate({ jobDir: dir, currentDeps: job.deps, add, remove, jobsRoot: jobsRoot() });
+  if (!res.ok) {
+    throw new CliError(res.code === "REFUSED" ? EXIT.REFUSED : EXIT.USAGE, res.error, res.extra);
+  }
+  job.deps = res.deps;
+  saveJob(dir, job);
+  const ds = depState(dir);
+  emit({
+    cmd: "deps",
+    ok: true,
+    job: job.job,
+    jobDir: fwd(dir),
+    state: job.state,
+    deps: res.deps,
+    added: res.added,
+    removed: res.removed,
+    ready: ds.ready,
+    blocking: ds.blocking,
   });
   return EXIT.OK;
 }
@@ -1203,6 +1261,28 @@ async function cmdDispatch(flags) {
       }
       extraRoundReason = (one(flags, "reason") ?? "").trim();
       if (!extraRoundReason) throw new CliError(EXIT.USAGE, "--allow-extra-round needs --reason \"<why this extra round is justified>\"");
+    }
+  }
+  let ignoreDepsInfo = null;
+  const ignoreDeps = one(flags, "ignore-deps") === true;
+  const ignoreDepsReason = String(one(flags, "reason") ?? "").trim();
+  if (ignoreDeps && !ignoreDepsReason) {
+    throw new CliError(EXIT.USAGE, '--ignore-deps needs --reason "<why unfinished dependencies are bypassed>"');
+  }
+  if (kind === "work") {
+    const ds = depState(dir);
+    if (!ds.ready) {
+      if (!ignoreDeps) {
+        throw new CliError(
+          EXIT.REFUSED,
+          `job ${job.job} is blocked by unfinished dependencies: ${blockingSummary(ds.blocking)}. Finish them first, or pass --ignore-deps --reason "<why>"`,
+          {
+            blockingDeps: ds.blocking,
+            next: formatDepsNextHint(ds.blocking, dir, `node ${fwd(path.join(HERE, "leader-job.mjs"))}`),
+          },
+        );
+      }
+      ignoreDepsInfo = { reason: ignoreDepsReason, blocking: ds.blocking };
     }
   }
   const reportPath = reportPathFor(dir, job, n);
@@ -1565,6 +1645,7 @@ async function cmdDispatch(flags) {
   };
   if (kind === "review") round.stateBefore = job.state;
   if (extraRoundReason) round.extraRoundReason = extraRoundReason;
+  if (ignoreDepsInfo) round.ignoreDeps = ignoreDepsInfo;
   if (caps) round.caps = caps;
   if (tokenProbe) {
     round.tokenProbe = { ok: tokenProbe.ok, fatal: tokenProbe.fatal, themeId: tokenProbe.themeId, orgId: tokenProbe.orgId, ...(tokenProbe.role ? { role: tokenProbe.role } : {}), ...(tokenProbe.error ? { error: tokenProbe.error } : {}) };
@@ -1612,6 +1693,7 @@ async function cmdDispatch(flags) {
     roundsUsed: liveWorkRounds(job),
     maxRounds: MAX_ROUNDS_PER_JOB,
     ...(extraRoundReason ? { extraRoundReason } : {}),
+    ...(ignoreDepsInfo ? { ignoreDeps: ignoreDepsInfo } : {}),
     ...(caps ? { caps } : {}),
     preRunSeq: round.preRunSeq,
     ...(commit ? { commitHeadroomBytes: commit.headroomBytes, commitFloorBytes: commit.floorBytes } : {}),
@@ -2823,8 +2905,19 @@ export function nextCommands(job, dir) {
   const adhoc = job.subject?.kind === "adhoc";
   const record = (round, kinds) => kinds.map((k) => `${cli} record --job ${D} --round ${round} --kind ${k} --status PASS|WARN|FAIL|UNREADABLE${k === "storefront" || k === "dashboard" ? " --evidence <file of your measurement>" : ""}${k === "sheet" ? "   # PASS|WARN only after verify-sheet, or with --override-reason" : ""}`);
   switch (job.state) {
-    case "open":
+    case "open": {
+      const ds = depState(dir);
+      if (!ds.ready) {
+        const out = ds.blocking.map((b) =>
+          b.state === "missing" || b.state === "unreadable"
+            ? `${cli} deps --job ${D} --remove ${b.jobDir || b.job}   # blocking dep ${b.job} is ${b.state}`
+            : `${cli} next --job ${b.jobDir}   # blocking dep ${b.job} (${b.state})`,
+        );
+        out.push(`${cli} dispatch --job ${D} --worker <TERMINAL> --ignore-deps --reason "<why>"   # only if bypassing blocking deps`);
+        return out;
+      }
       return [`${cli} dispatch --job ${D} --worker <TERMINAL>`];
+    }
     case "dispatched":
       return [`${cli} wait --job ${D}`, `${cli} wait-any`];
     case "settled":
@@ -2906,14 +2999,17 @@ function cmdNext(flags) {
   reconcileSettled(dir, job, runsDir);
   const last = job.rounds.at(-1);
   const needsInput = job.state === "needs_input" && last?.report?.needsInput ? last.report.needsInput : null;
+  const ds = job.state !== "closed" ? depState(dir) : { ready: true, blocking: [] };
+  const blockedOpen = job.state === "open" && !ds.ready ? `blocked by unfinished deps: ${blockingSummary(ds.blocking)}${overrideSuffix(job)}` : null;
   emit({
     cmd: "next",
     ok: true,
     job: job.job,
     jobDir: fwd(dir),
     state: job.state,
-    blocking: finishedUnsettled(job, runsDir) ?? `${blockingText(job)}${overrideSuffix(job)}`,
+    blocking: finishedUnsettled(job, runsDir) ?? blockedOpen ?? `${blockingText(job)}${overrideSuffix(job)}`,
     next: nextCommands(job, dir),
+    ...(ds.blocking.length ? { blockingDeps: ds.blocking } : {}),
     ...(last ? { lastRound: { n: last.n, kind: last.kind, worker: last.worker?.terminal ?? null, reportStatus: last.report?.status ?? null, deadWhy: last.deadWhy ?? null } } : {}),
     ...(needsInput ? { needsInput } : {}),
   });
@@ -3391,6 +3487,7 @@ function cmdRestore(flags) {
 const COMMANDS = {
   reap: cmdReap,
   init: cmdInit,
+  deps: cmdDeps,
   "fill-task": cmdFillTask,
   models: cmdModels,
   dispatch: cmdDispatch,
@@ -3414,17 +3511,18 @@ const COMMANDS = {
 };
 
 /** Commands whose state or flag refusals print the exact command that works now (`next:` line and JSON `next` field). */
-const NEXT_HINT_COMMANDS = new Set(["record", "approve", "close", "dispatch", "validate-report", "fill-task", "restore"]);
+const NEXT_HINT_COMMANDS = new Set(["record", "approve", "close", "dispatch", "validate-report", "fill-task", "restore", "deps"]);
 
 /** The command shape to retype when a flag was wrong, so the option names never have to be guessed. */
 const COMMAND_FORMS = {
   record: "record --job DIR --round N --kind dashboard|storefront|sheet|adhoc --status PASS|WARN|FAIL|UNREADABLE [--note TEXT] [--evidence FILE]... [--override-reason TEXT]",
   approve: "approve --job DIR [--allow-outstanding]   # only after the user's explicit yes",
   close: "close --job DIR [--without-done] [--keep-workers]",
-  dispatch: "dispatch --job DIR --worker TERMINAL [--kind work|followup|close|review] [--prompt FILE] [--cwd DIR] [--skip-token-probe] [--allow-ide-suffix-model]",
+  dispatch: "dispatch --job DIR --worker TERMINAL [--kind work|followup|close|review] [--prompt FILE] [--cwd DIR] [--skip-token-probe] [--ignore-deps --reason TEXT] [--allow-ide-suffix-model]",
   "validate-report": "validate-report --job DIR [--round N]",
   "fill-task": "fill-task --job DIR --task-file FILE [--customer-file FILE] [--label TEXT]",
   restore: "restore --job DIR --round N [--dry-run] [--file PATH]...",
+  deps: "deps --job DIR [--add <jobDir>]... [--remove <jobDir>]...",
 };
 
 /**
