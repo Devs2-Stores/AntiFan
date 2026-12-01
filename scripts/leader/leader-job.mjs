@@ -647,6 +647,11 @@ function readTemplate(name) {
   return fs.readFileSync(path.join(HERE, "templates", name), "utf8");
 }
 
+/** Append the mid-round question channel (`ask-leader.mjs`) to a work-round worker header. */
+function withAskLeader(header) {
+  return `${header.trimEnd()}\n\n${readTemplate("ask-leader.md")}`;
+}
+
 /** Keep the blocks of the active flavours: the profile and `sheet` / `nosheet`. */
 function applyProfile(tpl, profile, hasSheet = true) {
   const active = new Set([profile, hasSheet ? "sheet" : "nosheet"]);
@@ -1032,7 +1037,7 @@ function cmdInitAdhoc(flags, slug) {
   };
   const reportPath = reportPathFor(dir, job, 1);
   const promptPath = promptPathFor(dir, job, 1);
-  fs.writeFileSync(promptPath, `${render(readTemplate("worker-header-adhoc.md"), jobVars(job, 1, reportPath, "work", dir))}\n# Việc\n{{TASK}}\n`);
+  fs.writeFileSync(promptPath, `${render(withAskLeader(readTemplate("worker-header-adhoc.md")), jobVars(job, 1, reportPath, "work", dir))}\n# Việc\n{{TASK}}\n`);
   saveJob(dir, job);
   emit({ cmd: "init", ok: true, jobDir: fwd(dir), job: name, state: job.state, kind: "adhoc", title, ...(deps.length ? { deps } : {}), promptPath, nextReportPath: reportPath, ...(leaderMismatch ? { leaderMismatch } : {}), note: "replace the {{TASK}} line in the prompt, then run dispatch" });
   return EXIT.OK;
@@ -1112,7 +1117,7 @@ async function cmdInit(flags) {
   if (deps.length) job.deps = deps;
   const reportPath = reportPathFor(dir, job, 1);
   const promptPath = promptPathFor(dir, job, 1);
-  const skeleton = `${render(applyProfile(readTemplate("worker-header.md"), profile, !noSheet), jobVars(job, 1, reportPath, "work", dir))}\n# Việc\n{{TASK}}\n`;
+  const skeleton = `${render(withAskLeader(applyProfile(readTemplate("worker-header.md"), profile, !noSheet)), jobVars(job, 1, reportPath, "work", dir))}\n# Việc\n{{TASK}}\n`;
   fs.writeFileSync(promptPath, skeleton);
   saveJob(dir, job);
   emit({

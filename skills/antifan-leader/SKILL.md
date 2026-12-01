@@ -21,6 +21,13 @@ References (read when the condition holds):
 - `references/leader-discipline.md`: REQUIRED before dispatching and before reporting results (Never list, waiting, verification, who sets Done, §4b NEEDS_INPUT allowlist, §6 tooling, §3 other cases: many projects, one big task over worktrees, long jobs).
 - `references/feedback-rules-and-probes.md`: login approval, Trello and Telegram probes, live-theme safety, round ceilings, side-effect caps. Read when a job reaches those topics.
 - `references/git-and-cloudflare-safety.md`: repo deletion, wrangler, deploy and rollback. Read before anything destructive or a deploy.
+- `references/worker-questions.md`: `LJ questions` / `LJ reply`, the `question` wake of `wait-any`. Read when a worker asks mid-round; `references/ask-leader.md` is the worker side (`ask-leader.mjs`, appended to every work-round header).
+- `references/job-deps.md` and `references/job-ready.md`: `LJ init --after <jobDir>`, `LJ deps`, `LJ ready`, the `unblocked` wake. Read before splitting work into dependent jobs.
+- `references/job-gates.md`: `LJ gate-create` / `gate-resolve` / `gates`. Read when a job needs the owner's decision before the next round or the close.
+- `references/round-snapshot.md` and `references/round-restore.md`: `dispatch --files` backups and `LJ restore`. Read before a round touches a project without git, or to roll a round back.
+- `references/worker-resume.md`: `dispatch --kind followup --resume` for a closed pane. Read when the worker pane or its CLI session is gone.
+- `references/broadcast.md`: `LJ broadcast` to every live worker of your open jobs.
+- `references/request-ledger.md`: `--request-id` and `LJ request-show`. Read before retrying a mutating command after a timeout.
 - `references/field-notes.md`: dated incidents. Not required.
 
 ## First command of every session
