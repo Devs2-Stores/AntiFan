@@ -40,6 +40,7 @@ import { RestoreError, runRestore } from "./round-restore.mjs";
 import { applyDepsUpdate, blockingSummary, depState, formatDepsNextHint, resolveInitialDeps } from "./job-deps.mjs";
 import { parseSnapshotMaxMb, splitFilePatterns, takeSnapshot } from "./round-snapshot.mjs";
 import { BroadcastError, runBroadcast } from "./broadcast.mjs";
+import { checkIdempotentRequest, recordRequest, showRequest } from "./request-ledger.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
@@ -142,6 +143,7 @@ Commands
        [--files "p1,p2"] [--snapshot-max-mb N] [--no-snapshot --reason "<why>"]
        A work round is refused (exit 4, next: names blocking deps) while any dep is not verified/user-approved/closed,
        unless --ignore-deps --reason "<why>" is passed (stored on the round).
+       [--allow-ide-suffix-model] [--cap name=NUMBER]... [--forbid "<action>"]... [--request-id ID]
        Without --prompt a work/followup round uses the round's own prompt file (<slug>.prompt.md that init wrote, later
        <slug>.rN.prompt.md) and is refused when that file does not exist; close and review write their template there.
        Stamp dispatchedAt/preRunSeq, append a round, state=dispatched, print {input} for terminal.write. A followup round
@@ -255,7 +257,7 @@ Commands
        (evidence/pushed/review.findings arrays of strings, verify[].expect, needsInput.options), and the handover rules
        when --job names a leaderQa job. Exit 0 valid, 1 every error listed, 2 the file cannot be read. A worker self-checks
        its report with this: validate-report always answers "not settled yet" while the worker still runs.
-  answer --job DIR --text "<answer>" [--choice "<option>"] [--owner-quote "<owner's words>"]
+  answer --job DIR --text "<answer>" [--choice "<option>"] [--owner-quote "<owner's words>"] [--request-id ID]
        Record the user's answer to a NEEDS_INPUT round (state needs_input) and reopen that round: the answer lands in the
        ledger (job.answers, round.answer), state goes back to dispatched so wait watches the worker's next turn, and the
        command prints the one-line message to send to the worker pane (terminal.write {message}). --choice must be one of
@@ -267,7 +269,7 @@ Commands
   verify-sheet --job DIR [--round N] [--current-file CSV]
        Diff the live sheet against snapshot-before.csv, keyed by task text, against the report's claims.
   record --job DIR --round N --kind dashboard|storefront|sheet|adhoc --status PASS|WARN|FAIL|UNREADABLE [--note T]...
-         [--evidence FILE]... [--override-reason "<why>"]
+         [--evidence FILE]... [--override-reason "<why>"] [--request-id ID]
        Store the Leader's own measurement; state=verified once all required kinds pass. Leader-QA model (user, 23/11/2026:
        "Worker chỉ sửa và bàn giao, Leader mới là người review/QA lại"): a feedback job's DONE work/followup report must carry
        handover {checks, backup, risks}; the worker's smoke numbers never verify, so the job reaches verified only after YOU
@@ -301,8 +303,8 @@ Commands
        payloads directly via the AntiFan MCP proxy (same Leader-scope check as close-worker.mjs; deferred panes
        are still not forced).
   lessons  List the PENDING lesson candidates that closing jobs stored in AntiFan Core (LEADER_LEARN=off disables learning).
-  approve --job DIR [--allow-outstanding] [--force]  User said yes: state=user-approved; mints the one-time close token.
-  close --job DIR [--without-done] [--force] [--keep-workers]  state=closed (needs approval and a verified close round).
+  approve --job DIR [--allow-outstanding] [--force] [--request-id ID]  User said yes: state=user-approved; mints the one-time close token.
+  close --job DIR [--without-done] [--force] [--keep-workers] [--request-id ID]  state=closed (needs approval and a verified close round).
        Refused (exit 4) while any worker terminal of the job is still open: terminal.close each first, then close.
        --keep-workers leaves them open on purpose; job.json then records workersKept, so status and the stop hook stop flagging them.
        A worker whose OMP has ended gets --settle-ms (default 5000) for its run file to go away (close-worker.mjs now waits
@@ -316,6 +318,8 @@ Commands
        and deletes existed=false files created by the worker. Saves current files into <job>/snapshots/r<N>/pre-restore-<ts>/
        before overwriting/deleting so the restore itself can be undone, and appends an event to job.rounds[N].restores.
        --dry-run prints planned changes without touching disk; refused (exit 4) while a round is still dispatched.
+  request-show --job DIR --request-id ID
+       Check whether --request-id ID has already been applied to this job (applied: true|false, command, at, receipt).
   approve-push --worker TERMINAL --theme ID --cwd DIR --files "a b c" --quote "<the user's words>" [--ttl-min N] [--job DIR]
   approve-push --worker TERMINAL --theme ID --cwd DIR --files "a b c" --quote-file FILE [--ttl-min N] [--job DIR]
        Legacy: records a one-use approval (30 minutes at most) for a push to a LIVE theme. Since 2026-11-03 no push needs
@@ -565,6 +569,32 @@ function loadJob(flags) {
 function saveJob(dir, job) {
   job.updatedAt = Date.now();
   writeJsonAtomic(path.join(dir, "job.json"), job);
+}
+
+function beginRequest(cmd, job, dir, flags) {
+  const res = checkIdempotentRequest(job, cmd, flags);
+  if (res.mode === "error") throw new CliError(EXIT.USAGE, res.error);
+  if (res.mode === "conflict") {
+    throw new CliError(EXIT.USAGE, res.error, {
+      requestId: res.id,
+      existingCommand: res.existingCommand,
+      next: `node ${fwd(path.join(HERE, "leader-job.mjs"))} request-show --job ${fwd(dir)} --request-id ${res.id}   (inspect the applied request, or retry with a new --request-id)`,
+    });
+  }
+  if (res.mode === "replay") {
+    emit(res.receipt);
+    return { mode: "replay", replayed: true };
+  }
+  return res;
+}
+
+function cmdRequestShow(flags) {
+  const { dir, job } = loadJob(flags);
+  const id = req(flags, "request-id");
+  const res = showRequest(job, id);
+  if (!res.ok) throw new CliError(EXIT.USAGE, res.error);
+  emit({ cmd: "request-show", ok: true, job: job.job, jobDir: fwd(dir), state: job.state, requestId: res.requestId, applied: res.applied, command: res.command, at: res.at, receipt: res.receipt });
+  return EXIT.OK;
 }
 
 function pickRound(job, flags) {
@@ -1232,6 +1262,8 @@ function cmdModels(flags) {
 
 async function cmdDispatch(flags) {
   const { dir, job } = loadJob(flags);
+  const reqCtx = beginRequest("dispatch", job, dir, flags);
+  if (reqCtx.replayed) return EXIT.OK;
   if (job.state === "closed") throw new CliError(EXIT.REFUSED, "job is closed");
   const worker = validTerminalId(req(flags, "worker"), "worker");
   const n = job.rounds.length + 1;
@@ -1702,8 +1734,7 @@ async function cmdDispatch(flags) {
   job.rounds.push(round);
   if (cliApproval) job.approvals = [...(Array.isArray(job.approvals) ? job.approvals : []), { at: round.dispatchedAt, via: "dispatch", round: n, ...cliApproval }];
   job.state = "dispatched";
-  saveJob(dir, job);
-  emit({
+  const out = recordRequest(job, reqCtx, {
     cmd: "dispatch",
     ok: true,
     job: job.job,
@@ -1754,6 +1785,8 @@ async function cmdDispatch(flags) {
         }
       : {}),
   });
+  saveJob(dir, job);
+  emit(out);
   return EXIT.OK;
 }
 
@@ -2640,6 +2673,8 @@ function requireOwnerQuote(flags, mentions, where) {
 
 function cmdRecord(flags) {
   const { dir, job } = loadJob(flags);
+  const reqCtx = beginRequest("record", job, dir, flags);
+  if (reqCtx.replayed) return EXIT.OK;
   reconcileSettled(dir, job, runsDirOf(flags));
   const round = pickRound(job, flags);
   const kind = req(flags, "kind");
@@ -2683,8 +2718,7 @@ function cmdRecord(flags) {
     xcheck = crossCheckRound({ round, run: readRun(runsDirOf(flags), round.worker.terminal), sessionsDir: one(flags, "sessions-dir") || defaultSessionsDir(), jobKind: job.subject?.kind });
     if (xcheck) round.xcheck = xcheck;
   } catch {}
-  saveJob(dir, job);
-  emit({
+  const out = recordRequest(job, reqCtx, {
     cmd: "record",
     ok: passing,
     job: job.job,
@@ -2697,6 +2731,8 @@ function cmdRecord(flags) {
     ...(entry.override ? { override: entry.override } : {}),
     ...(xcheck ? { xcheck: { corroborated: xcheck.corroborated.length, uncorroborated: xcheck.uncorroborated, contradicted: xcheck.contradicted } } : {}),
   });
+  saveJob(dir, job);
+  emit(out);
   return passing ? EXIT.OK : EXIT.CHECK_FAILED;
 }
 
@@ -2707,6 +2743,8 @@ function cmdRecord(flags) {
  */
 function cmdAnswer(flags) {
   const { dir, job } = loadJob(flags);
+  const reqCtx = beginRequest("answer", job, dir, flags);
+  if (reqCtx.replayed) return EXIT.OK;
   const rawText = one(flags, "text");
   if (typeof rawText !== "string" || !rawText.trim()) throw new CliError(EXIT.USAGE, 'answer needs --text "<the answer>" (one line)');
   const text = rawText.replace(/\s+/g, " ").trim();
@@ -2758,10 +2796,9 @@ function cmdAnswer(flags) {
   delete round.settleRun;
   delete round.report;
   job.state = "dispatched";
-  saveJob(dir, job);
   const lead = choice !== null ? `Trả lời của user: ${choice}.${text ? ` ${text}` : ""}` : `Trả lời của user: ${text}`;
   const message = `${lead} Làm tiếp vòng ${round.n} của job ${job.job}, ghi report vào ${round.reportPath}.`;
-  emit({
+  const out = recordRequest(job, reqCtx, {
     cmd: "answer",
     ok: true,
     job: job.job,
@@ -2776,6 +2813,8 @@ function cmdAnswer(flags) {
       : `terminal.write {message} to worker ${round.worker.terminal} now (no trailing control characters), then run wait --job ${fwd(dir)}`,
     ...(round.answer.onlyUser ? { onlyUser: true, reasons: round.answer.reasons } : {}),
   });
+  saveJob(dir, job);
+  emit(out);
   return EXIT.OK;
 }
 
@@ -3137,6 +3176,8 @@ const latestSheet = (job) => [...job.rounds].reverse().find((r) => r.verificatio
 
 function cmdApprove(flags) {
   const { dir, job } = loadJob(flags);
+  const reqCtx = beginRequest("approve", job, dir, flags);
+  if (reqCtx.replayed) return EXIT.OK;
   const force = one(flags, "force") === true;
   const cli = `node ${fwd(path.join(HERE, "leader-job.mjs"))}`;
   if (job.state === "closed") throw new CliError(EXIT.REFUSED, "job is closed: a new close token would be meaningless");
@@ -3165,13 +3206,16 @@ function cmdApprove(flags) {
   job.state = "user-approved";
   job.approvedAt = Date.now();
   job.approval = { at: job.approvedAt, closeToken: crypto.randomBytes(14).toString("base64url"), tokenUsedAt: null };
+  const out = recordRequest(job, reqCtx, { cmd: "approve", ok: true, job: job.job, state: job.state });
   saveJob(dir, job);
-  emit({ cmd: "approve", ok: true, job: job.job, state: job.state });
+  emit(out);
   return EXIT.OK;
 }
 
 function cmdClose(flags) {
   const { dir, job } = loadJob(flags);
+  const reqCtx = beginRequest("close", job, dir, flags);
+  if (reqCtx.replayed) return EXIT.OK;
   const force = one(flags, "force") === true;
   const cli = `node ${fwd(path.join(HERE, "leader-job.mjs"))}`;
   if (!force) {
@@ -3215,6 +3259,9 @@ function cmdClose(flags) {
   if (live.length) job.workersKept = true;
   job.state = "closed";
   job.closedAt = Date.now();
+  const closeAt = job.closedAt;
+  const leftOpen = live.length ? { leftOpen: live.map((w) => w.terminal) } : {};
+  recordRequest(job, reqCtx, { cmd: "close", ok: true, job: job.job, state: job.state, lesson: null, ...leftOpen }, closeAt);
   saveJob(dir, job);
   // Learning is fail-open: the job is already closed on disk, and nothing below may fail or block the close.
   let lesson;
@@ -3225,10 +3272,11 @@ function cmdClose(flags) {
     lesson = { at: Date.now(), ok: false, caseId: null, candidateId: null, error: String(e?.message ?? e) };
   }
   job.lesson = lesson;
+  const out = recordRequest(job, reqCtx, { cmd: "close", ok: true, job: job.job, state: job.state, lesson, ...leftOpen }, closeAt);
   try {
     saveJob(dir, job);
   } catch {}
-  emit({ cmd: "close", ok: true, job: job.job, state: job.state, lesson, ...(live.length ? { leftOpen: live.map((w) => w.terminal) } : {}) });
+  emit(out);
   return EXIT.OK;
 }
 
@@ -3611,6 +3659,7 @@ const COMMANDS = {
   lessons: cmdLessons,
   restore: cmdRestore,
   "approve-push": cmdApprovePush,
+  "request-show": cmdRequestShow,
 };
 
 /** Commands whose state or flag refusals print the exact command that works now (`next:` line and JSON `next` field). */
