@@ -6,9 +6,11 @@ import {
   fullPageMaxCssHeight,
   planTiles,
   prewarmOptionsForDocument,
+  shouldUseTiledFullPageCapture,
   stitchPngTiles,
   type RgbaJpegEncoder,
 } from '../../src/main/verification/full-page-tiles';
+import { FULL_PAGE_SINGLE_RASTER_MAX_DEVICE_PX } from '../../src/main/browser/tab-devtools-host';
 import { decodePng, encodePng, type RgbaImage } from '../../src/main/verification/png-contact-sheet';
 import { CAPTURE_MAX_DIMENSION, CaptureError } from '../../src/main/verification/visual-capture';
 import { createCaptureHarness } from './capture-host-harness';
@@ -102,9 +104,28 @@ describe('full-page tiling', () => {
     assert.equal(within?.format, 'png');
     assert.equal(within?.fallbackReason, undefined);
   });
+
+  it('raises single-raster cap to 16384 device px and only tiles past height or pixel ceilings', () => {
+    assert.equal(FULL_PAGE_SINGLE_RASTER_MAX_DEVICE_PX, 16_384);
+    assert.equal(shouldUseTiledFullPageCapture(1280, 13_500, 1, FULL_PAGE_SINGLE_RASTER_MAX_DEVICE_PX), false);
+    assert.equal(shouldUseTiledFullPageCapture(1280, 16_384, 1, FULL_PAGE_SINGLE_RASTER_MAX_DEVICE_PX), false);
+    assert.equal(shouldUseTiledFullPageCapture(1280, 16_385, 1, FULL_PAGE_SINGLE_RASTER_MAX_DEVICE_PX), true);
+    assert.equal(shouldUseTiledFullPageCapture(1280, 10_000, 2, FULL_PAGE_SINGLE_RASTER_MAX_DEVICE_PX), true);
+    assert.equal(shouldUseTiledFullPageCapture(12_000, 14_000, 1, FULL_PAGE_SINGLE_RASTER_MAX_DEVICE_PX), true);
+  });
 });
 
 describe('captureVerificationScreenshot above the single-raster ceiling', () => {
+  it('captures a 14000 px page as a single raster under the raised 16384 px ceiling', async () => {
+    const { devTools, calls } = createCaptureHarness({ surface: { dpr: 1, vw: 1200, vh: 800 }, documentHeight: 14000 });
+
+    const envelope = await devTools.captureVerificationScreenshot(undefined, 'tab-1', 'desktop', { fullPage: true, skipQuiescence: true });
+
+    const captureCalls = calls.filter((c) => c.method === 'Page.captureScreenshot');
+    assert.equal(captureCalls.length, 1);
+    assert.equal(envelope.tiles, undefined);
+    assert.deepEqual(envelope.rasterSize, { width: 1200, height: 14000 });
+  });
   it('captures a 25292 px page as tiles and returns one image of the full height', async () => {
     const { devTools, calls } = createCaptureHarness({ surface: { dpr: 1, vw: 200, vh: 600 }, documentHeight: 25292 });
 
