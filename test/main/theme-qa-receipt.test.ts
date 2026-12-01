@@ -89,9 +89,6 @@ const createMeasuredPorts = (overrides?: {
           stats: { imagesChecked: 5, imagesPending: 0, durationMs: 2, truncated: false, truncatedReasons: [], measuredRules: [...IMAGE_FRAME_RULE_IDS], unmeasuredRules: [] },
         };
       }
-      if (script === assetScript || script.includes('naturalWidth') || script.includes('img.decode')) {
-        return { hasBrokenAssets: false, brokenAssets: [], totalImagesScanned: 5, totalStylesheetsScanned: 1 };
-      }
       if (script.includes('floating-widget-overlap')) {
         return {
           measured: true,
@@ -100,6 +97,9 @@ const createMeasuredPorts = (overrides?: {
           findings: [],
           stats: { textElementsChecked: 10, contrastIndeterminate: 0, controlsChecked: 4, floatingWidgets: 0, scrollPositions: 1, durationMs: 3, truncated: false, truncatedReasons: [], measuredRules: ['contrast-low', 'tap-target-tiny', 'floating-widget-overlap', 'invisible-click-blocker', 'font-below-min', 'control-height-band', 'wrapped-label', 'icon-stroke-mismatch', 'overlay-fit'], unmeasuredRules: [] },
         };
+      }
+      if (script === assetScript || script.includes('naturalWidth') || script.includes('img.decode')) {
+        return { hasBrokenAssets: false, brokenAssets: [], totalImagesScanned: 5, totalStylesheetsScanned: 1 };
       }
       if (script.includes('HS-') || script.includes('violations') || script.includes('sapo') || script.includes('haravan') || script.includes('evaluateHtml')) {
         return { passed: true, totalViolations: 0, errorsCount: 0, warningsCount: 0, violations: [] };

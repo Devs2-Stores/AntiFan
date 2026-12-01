@@ -639,4 +639,30 @@ describe('Phase 03: Browser Deterministic Wait & Registry Capacity Invariants', 
     assert.ok(SHARE_TAB_GUIDANCE.includes('INSIDE THE PAGE'));
     assert.ok(SHARE_TAB_GUIDANCE.includes(SHARE_TAB_MENU_LABEL));
   });
+
+  it('browser.wait dom-stable resolves immediately when host already reports >= idleWindowMs quiet, and resets on revision bump', async () => {
+    const quietHost = createMockHost(undefined, {
+      getMutationRevision: () => 7,
+      getLastMutationAt: () => Date.now() - 800,
+    });
+    const fastRes = await new BrowserControlPort(quietHost).wait(baseTarget, { condition: 'dom-stable', idleWindowMs: 500 });
+    assert.strictEqual(fastRes.satisfied, true);
+    assert.ok(fastRes.durationMs < 60, `Expected immediate dom-stable resolve when already quiet, got ${fastRes.durationMs}ms`);
+
+    // Recent mutation must still wait out the remainder + reset if another mutation happens mid-wait
+    let rev = 10;
+    let lastMutationAt = Date.now();
+    const activeHost = createMockHost(undefined, {
+      getMutationRevision: () => rev,
+      getLastMutationAt: () => lastMutationAt,
+    });
+    setTimeout(() => {
+      rev = 11;
+      lastMutationAt = Date.now();
+    }, 30);
+    const resAfterBump = await new BrowserControlPort(activeHost).wait(baseTarget, { condition: 'dom-stable', idleWindowMs: 80 });
+    assert.strictEqual(resAfterBump.satisfied, true);
+    assert.strictEqual((resAfterBump.details as { mutationRevision?: number })?.mutationRevision, 11);
+    assert.ok(resAfterBump.durationMs >= 95, `Expected wait to reset on mutation bump (~110ms), got ${resAfterBump.durationMs}ms`);
+  });
 });

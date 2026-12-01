@@ -1,0 +1,180 @@
+import { after, describe, it } from 'node:test';
+import * as assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import * as vm from 'node:vm';
+import { buildQaEvalBatchScript, ThemeQaWorkflow } from '../../src/main/qa/theme-qa-workflow';
+import { LiquidErrorScanner } from '../../src/main/qa/scanners/liquid-error-scanner';
+import { LayoutOverflowEngine } from '../../src/main/qa/scanners/layout-overflow-engine';
+import { LayoutIntegrityEngine } from '../../src/main/qa/scanners/layout-integrity-engine';
+import { BrokenAssetScanner } from '../../src/main/qa/scanners/broken-asset-scanner';
+import { HsGateRules } from '../../src/main/qa/rules/hs-gate-rules';
+import { ServerCrashScanner } from '../../src/main/qa/scanners/server-crash-scanner';
+import { DomSemanticsScanner } from '../../src/main/qa/scanners/dom-semantics-scanner';
+import { ImageFrameScanner } from '../../src/main/qa/scanners/image-frame-scanner';
+import { VisualQualityScanner } from '../../src/main/qa/scanners/visual-quality-scanner';
+import { createCleanQaPorts, makeCleanTarget } from '../support/clean-qa-ports';
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-qa-eval-batch-'));
+after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+describe('ThemeQaWorkflow eval batching, early lock release, and adaptive dense sweep', () => {
+  it('compiles real scanner scripts into valid JS and isolates per-entry errors', async () => {
+    const batch1 = buildQaEvalBatchScript([
+      { key: 'liquid', script: LiquidErrorScanner.getBrowserScanScript() },
+      { key: 'overflow', script: LayoutOverflowEngine.getBrowserScanScript('active') },
+      { key: 'integrity', script: LayoutIntegrityEngine.getBrowserScanScript('active') },
+    ]);
+    assert.doesNotThrow(() => new vm.Script(batch1), 'Batch 1 combined script must be syntactically valid JS');
+
+    const batch2 = buildQaEvalBatchScript([
+      { key: 'assets', script: BrokenAssetScanner.getBrowserScanScript() },
+      { key: 'hs', script: HsGateRules.getBrowserEvaluationScript('haravan') },
+      { key: 'serverCrash', script: ServerCrashScanner.getBrowserScanScript() },
+      { key: 'domSemantics', script: DomSemanticsScanner.getBrowserScanScript() },
+      { key: 'imageFrame', script: ImageFrameScanner.getBrowserScanScript() },
+      { key: 'visualQuality', script: VisualQualityScanner.getBrowserScanScript(), isAsync: true },
+    ]);
+    assert.doesNotThrow(() => new vm.Script(batch2), 'Batch 2 combined script must be syntactically valid JS');
+
+    const isolated = buildQaEvalBatchScript([
+      { key: 'syncOk', script: '(() => ({ count: 3, url: "https://x.y; // z" }))(); // trailing comment' },
+      { key: 'regexOk', script: '(() => ({ matched: /a\\/b";/.test("a/b\\";") }))(); /* end */' },
+      { key: 'throws', script: '(() => { throw new Error("boom"); })()' },
+      { key: 'asyncOk', script: '(async () => ({ delayed: true }))()', isAsync: true },
+    ]);
+    const out = JSON.parse(JSON.stringify(await vm.runInNewContext(isolated, {}))) as {
+      __antifanQaBatch: number;
+      results: Record<string, { ok: boolean; value?: unknown; error?: string }>;
+    };
+    assert.equal(out.__antifanQaBatch, 1);
+    assert.deepEqual(out.results.syncOk, { ok: true, value: { count: 3, url: 'https://x.y; // z' } });
+    assert.deepEqual(out.results.regexOk, { ok: true, value: { matched: true } });
+    assert.equal(out.results.throws?.ok, false);
+    assert.match(out.results.throws?.error ?? '', /boom/);
+    assert.deepEqual(out.results.asyncOk, { ok: true, value: { delayed: true } });
+  });
+
+  it('batches DOM audits into 2 eval calls and releases viewport lock before post-sweep audits and stateMatrix', async () => {
+    const record = createCleanQaPorts({ activeWidth: 375 });
+    const browser = record.ports.browser as unknown as Record<string, unknown>;
+    const baseEval = browser.eval as (target: unknown, script: string) => Promise<unknown>;
+    const baseStateMatrix = browser.stateMatrix as (target: unknown, params: unknown) => Promise<unknown>;
+    const events: string[] = [];
+    const evalScriptsSeen: string[] = [];
+    const denseWidthsSeen: number[][] = [];
+
+    const liquidScript = LiquidErrorScanner.getBrowserScanScript();
+    const overflowScript = LayoutOverflowEngine.getBrowserScanScript('active');
+    const integrityScript = LayoutIntegrityEngine.getBrowserScanScript('active');
+    const assetsScript = BrokenAssetScanner.getBrowserScanScript();
+    const hsScript = HsGateRules.getBrowserEvaluationScript('unknown');
+    const crashScript = ServerCrashScanner.getBrowserScanScript();
+    const domScript = DomSemanticsScanner.getBrowserScanScript();
+    const imageFrameScript = ImageFrameScanner.getBrowserScanScript();
+    const vqScript = VisualQualityScanner.getBrowserScanScript({ thresholds: { minTextPx: 12, minTapHitPx: 24 } });
+
+    const runSubScript = async (target: unknown, key: string): Promise<{ ok: boolean; value?: unknown; error?: string }> => {
+      switch (key) {
+        case 'liquid': return { ok: true, value: await baseEval(target, liquidScript) };
+        case 'overflow': return { ok: true, value: await baseEval(target, overflowScript) };
+        case 'integrity': return { ok: true, value: await baseEval(target, integrityScript) };
+        case 'assets': return { ok: true, value: await baseEval(target, assetsScript) };
+        case 'hs': return { ok: true, value: await baseEval(target, hsScript) };
+        case 'serverCrash': return { ok: true, value: await baseEval(target, crashScript) };
+        case 'domSemantics': return { ok: true, value: await baseEval(target, domScript) };
+        case 'imageFrame': return { ok: true, value: await baseEval(target, imageFrameScript) };
+        case 'visualQuality': return { ok: true, value: await baseEval(target, vqScript) };
+        case 'storefrontTheme': return { ok: true, value: { id: 'theme-99', role: 'unpublished' } };
+        default: return { ok: false, error: `Unknown batch key: ${key}` };
+      }
+    };
+
+    browser.eval = async (target: unknown, script: string) => {
+      evalScriptsSeen.push(script);
+      if (script.includes('__antifanQaBatch')) {
+        const keyMatches = [...script.matchAll(/results\["([^"]+)"\]\s*=/g)].map((m) => m[1]!);
+        const batchLabel = keyMatches.includes('liquid') ? 'eval:batch1' : 'eval:batch2';
+        events.push(batchLabel);
+        const results: Record<string, unknown> = {};
+        for (const key of keyMatches) {
+          results[key] = await runSubScript(target, key);
+        }
+        return { __antifanQaBatch: 1, results };
+      }
+      events.push('eval:single');
+      return baseEval(target, script);
+    };
+
+    const baseSweep = browser.responsiveCheck as (params: { customBreakpoints?: Array<{ width: number }> }) => Promise<Record<string, unknown>>;
+    browser.responsiveCheck = async (params: { customBreakpoints?: Array<{ width: number }> }) => {
+      if (Array.isArray(params?.customBreakpoints)) {
+        denseWidthsSeen.push(params.customBreakpoints.map((b) => b.width));
+        events.push('sweep:dense');
+      } else {
+        events.push('sweep:standard');
+      }
+      return baseSweep(params);
+    };
+
+    browser.stateMatrix = async (target: unknown, params: unknown) => {
+      events.push('stateMatrix');
+      return baseStateMatrix(target, params);
+    };
+
+    const report = await new ThemeQaWorkflow(record.ports).validate({
+      runId: 'run-batch',
+      attemptId: 'att-batch',
+      workspaceRoot: root,
+      target: makeCleanTarget(),
+      releaseViewportLock: () => {
+        events.push('releaseViewportLock');
+      },
+    });
+
+    assert.equal(report.summary.verdict, 'PASS');
+    assert.equal(report.storefrontTheme?.id, 'theme-99');
+    assert.equal(evalScriptsSeen.filter((s) => s.includes('__antifanQaBatch')).length, 2, 'must execute exactly 2 batch evals');
+    assert.equal(evalScriptsSeen.filter((s) => !s.includes('__antifanQaBatch') && !s.includes('__antifanPausedSliders')).length, 0, 'no unbatched individual audit evals when batching succeeds');
+    assert.deepEqual(denseWidthsSeen, [[900, 1200]], 'clean build-strict page runs the 2-width dense probe');
+
+    const releaseIdx = events.indexOf('releaseViewportLock');
+    assert.ok(releaseIdx > events.indexOf('sweep:dense'), 'viewport lock releases after resize sweeps');
+    assert.ok(releaseIdx < events.indexOf('eval:batch2'), 'viewport lock releases before post-sweep audits');
+    assert.ok(releaseIdx < events.indexOf('stateMatrix'), 'viewport lock releases before stateMatrix');
+  });
+
+  it('expands dense header sweep to all 5 HEADER_DENSE_BREAKPOINTS when standard widths show header risk', async () => {
+    const record = createCleanQaPorts({ activeWidth: 1440 });
+    const browser = record.ports.browser as unknown as Record<string, unknown>;
+    const denseWidthsSeen: number[][] = [];
+    const baseSweep = browser.responsiveCheck as (params: { customBreakpoints?: Array<{ width: number }> }) => Promise<{ ok: boolean; breakpoints: Record<string, Record<string, unknown>> }>;
+
+    browser.responsiveCheck = async (params: { customBreakpoints?: Array<{ width: number }> }) => {
+      if (Array.isArray(params?.customBreakpoints)) {
+        denseWidthsSeen.push(params.customBreakpoints.map((b) => b.width));
+        return baseSweep(params);
+      }
+      const res = await baseSweep(params);
+      const bp1024 = res.breakpoints.w1024 as { integrity: { findings: unknown[] } };
+      bp1024.integrity.findings.push({
+        kind: 'spacing',
+        ruleId: 'wrapped-label',
+        severity: 'warning',
+        selector: 'header nav a',
+        details: 'Header nav link wrapped onto two lines',
+      });
+      return res;
+    };
+
+    await new ThemeQaWorkflow(record.ports).validate({
+      runId: 'run-risk',
+      attemptId: 'att-risk',
+      workspaceRoot: root,
+      target: makeCleanTarget(),
+    });
+
+    assert.deepEqual(denseWidthsSeen, [[700, 900, 1100, 1200, 1300]]);
+  });
+});

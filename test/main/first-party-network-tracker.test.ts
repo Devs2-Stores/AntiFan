@@ -286,4 +286,28 @@ describe('FirstPartyNetworkTracker & Settle Gate Invariants', () => {
     assert.strictEqual(docResult.settled, true);
     assert.strictEqual(docResult.timedOut, false);
   });
+
+  it('resolves awaitQuiescence immediately when target has already been idle >= idleWindowMs, and resets on resetInflight', async () => {
+    const tracker = new FirstPartyNetworkTracker();
+    const tabId = 'tab-quiet';
+    const paneId = 'desktop';
+
+    tracker.onRequestStarted(tabId, paneId, 'r1', 'https://mystore.haravan.com/app.js', contextUrl, 'script');
+    tracker.onRequestFinished(tabId, paneId, 'r1');
+
+    // Wait longer than idleWindowMs so tracker already holds >= 60ms of recorded quiet time
+    await new Promise((r) => setTimeout(r, 80));
+
+    const fastResult = await tracker.awaitQuiescence(tabId, paneId, { idleWindowMs: 50, maxCeilingMs: 1000 });
+    assert.equal(fastResult.settled, true);
+    assert.equal(fastResult.timedOut, false);
+    assert.ok(fastResult.durationMs < 35, `Expected near-instant resolve for already-idle target, got ${fastResult.durationMs}ms`);
+
+    // resetInflight marks fresh navigation activity even when inflight was already empty
+    tracker.resetInflight(tabId, paneId);
+    const afterReset = await tracker.awaitQuiescence(tabId, paneId, { idleWindowMs: 60, maxCeilingMs: 1000 });
+    assert.equal(afterReset.settled, true);
+    assert.equal(afterReset.timedOut, false);
+    assert.ok(afterReset.durationMs >= 45, `Expected full quiet window after resetInflight, got ${afterReset.durationMs}ms`);
+  });
 });

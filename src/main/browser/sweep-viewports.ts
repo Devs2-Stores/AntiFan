@@ -42,6 +42,33 @@ export const HEADER_DENSE_BREAKPOINTS: readonly SweepBreakpoint[] = [700, 900, 1
 }));
 
 /**
+ * Representative probe subset of {@link HEADER_DENSE_BREAKPOINTS} used by default under
+ * build-strict when standard widths showed no header risk, covering the 900px and 1200px
+ * header compression points while keeping the full 5-width sweep for explicit or risky cases.
+ */
+export const HEADER_DENSE_PROBE_BREAKPOINTS: readonly SweepBreakpoint[] = HEADER_DENSE_BREAKPOINTS.filter(
+  (b) => b.width === 900 || b.width === 1200
+);
+
+/**
+ * Picks which dense header-band widths to sweep. Explicit caller choice (`denseRequested`)
+ * always wins; otherwise build-strict runs all five widths when standard widths signal header
+ * risk and the two representative probe widths when the page looks clean.
+ */
+export function selectHeaderDenseBreakpoints(options: {
+  denseRequested?: boolean;
+  strict?: boolean;
+  hasHeaderRisk?: boolean;
+}): readonly SweepBreakpoint[] {
+  if (options.denseRequested === false) return [];
+  if (options.denseRequested === true) return HEADER_DENSE_BREAKPOINTS;
+  if (options.strict === true) {
+    return options.hasHeaderRisk === true ? HEADER_DENSE_BREAKPOINTS : HEADER_DENSE_PROBE_BREAKPOINTS;
+  }
+  return [];
+}
+
+/**
  * Short viewports where fixed headers, sticky bars and cookie banners eat most of the screen:
  * a landscape phone, a small laptop, and a phone with the keyboard open. A caller adds them
  * through `viewports`; no sweep includes them unasked.

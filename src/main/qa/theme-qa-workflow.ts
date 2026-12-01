@@ -19,7 +19,7 @@ import { classifyDiagnostics, extractCorrelatableAssetFailures, extractDocumentH
 import { DomSemanticsScanner, type DomSemanticsScanResult } from './scanners/dom-semantics-scanner';
 import { VisualQualityScanner, visualQualityEvalTimeoutMs, type VisualQualityScanResult, type VisualQualityFinding } from './scanners/visual-quality-scanner';
 import { formatInflightNote } from '../browser/first-party-network-tracker';
-import { DEFAULT_SWEEP_BREAKPOINTS, HEADER_DENSE_BREAKPOINTS } from '../browser/sweep-viewports';
+import { DEFAULT_SWEEP_BREAKPOINTS, HEADER_DENSE_BREAKPOINTS, selectHeaderDenseBreakpoints } from '../browser/sweep-viewports';
 import type { BaselineProvenanceKind, BaselineProvenanceRejection } from './baseline-provenance';
 import type { ThemeTransactionRegistry } from './theme-transaction-registry';
 import type { TerminalSyncCursor, SyncSettleResult } from './haravan-sync-barrier';
@@ -403,6 +403,12 @@ export interface ThemeQaWorkflowPorts {
    * macrotask, so an abort raised during it is observed before the reload.
    */
   fsQuiescenceMs?: number;
+  /**
+   * Optional hook invoked as soon as the resize/capture sweep finishes (and on
+   * early exit) so a caller holding a viewport lock can release it before pure
+   * CPU post-processing and attribution run.
+   */
+  releaseViewportLock?: () => void | Promise<void>;
 }
 
 export const DEFAULT_FS_QUIESCENCE_MS = 150;
@@ -1567,6 +1573,243 @@ function readPreviousStorefrontThemeId(workspaceRoot: string): string | undefine
   }
 }
 
+export interface QaEvalBatchEntry {
+  key: string;
+  script: string;
+  isAsync?: boolean;
+}
+
+export interface QaEvalBatchItemResult {
+  ok: boolean;
+  value?: unknown;
+  error?: string;
+}
+
+const QA_EVAL_BATCH_MARKER = '__antifanQaBatch';
+
+const REGEX_PREFIX_KEYWORDS = new Set([
+  'return', 'typeof', 'void', 'delete', 'await', 'yield', 'throw',
+  'case', 'in', 'of', 'instanceof', 'new', 'else', 'do',
+]);
+
+/**
+ * Strips trailing semicolons and EOF comments from a JS expression string
+ * without corrupting string/template/regex literals or inner block semicolons.
+ */
+function stripExpressionTrailingSemicolons(source: string): string {
+  const n = source.length;
+  let i = 0;
+  let lastCodeEnd = 0;
+  let canStartRegex = true;
+  const templateBraceStack: number[] = [];
+
+  const scanTemplateBody = (): void => {
+    while (i < n) {
+      const ch = source[i]!;
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === '`') {
+        i++;
+        lastCodeEnd = i;
+        canStartRegex = false;
+        return;
+      }
+      if (ch === '$' && source[i + 1] === '{') {
+        i += 2;
+        templateBraceStack.push(1);
+        lastCodeEnd = i;
+        canStartRegex = true;
+        return;
+      }
+      i++;
+    }
+    lastCodeEnd = n;
+  };
+
+  while (i < n) {
+    const ch = source[i]!;
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v') {
+      i++;
+      continue;
+    }
+    if (ch === ';') {
+      i++;
+      canStartRegex = true;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '/') {
+      i += 2;
+      while (i < n && source[i] !== '\n' && source[i] !== '\r') i++;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '*') {
+      i += 2;
+      while (i < n && !(source[i] === '*' && source[i + 1] === '/')) i++;
+      i = i < n ? i + 2 : n;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      i++;
+      while (i < n) {
+        const sc = source[i]!;
+        if (sc === '\\') { i += 2; continue; }
+        i++;
+        if (sc === quote) break;
+      }
+      lastCodeEnd = i;
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === '`') {
+      i++;
+      scanTemplateBody();
+      continue;
+    }
+    if (ch === '/' && canStartRegex) {
+      i++;
+      let inClass = false;
+      while (i < n) {
+        const rc = source[i]!;
+        if (rc === '\\') { i += 2; continue; }
+        if (rc === '[') { inClass = true; i++; continue; }
+        if (rc === ']') { inClass = false; i++; continue; }
+        i++;
+        if (rc === '/' && !inClass) break;
+      }
+      while (i < n && /[a-zA-Z]/.test(source[i]!)) i++;
+      lastCodeEnd = i;
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === '}' && templateBraceStack.length > 0) {
+      const top = templateBraceStack[templateBraceStack.length - 1]! - 1;
+      if (top === 0) {
+        templateBraceStack.pop();
+        i++;
+        scanTemplateBody();
+        continue;
+      }
+      templateBraceStack[templateBraceStack.length - 1] = top;
+      i++;
+      lastCodeEnd = i;
+      canStartRegex = true;
+      continue;
+    }
+    if (ch === '{' && templateBraceStack.length > 0) {
+      templateBraceStack[templateBraceStack.length - 1] = templateBraceStack[templateBraceStack.length - 1]! + 1;
+      i++;
+      lastCodeEnd = i;
+      canStartRegex = true;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      const start = i;
+      i++;
+      while (i < n && /[A-Za-z0-9_$]/.test(source[i]!)) i++;
+      const word = source.slice(start, i);
+      lastCodeEnd = i;
+      canStartRegex = REGEX_PREFIX_KEYWORDS.has(word);
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      i++;
+      while (i < n && /[0-9a-zA-Z_.]/.test(source[i]!)) i++;
+      lastCodeEnd = i;
+      canStartRegex = false;
+      continue;
+    }
+    i++;
+    lastCodeEnd = i;
+    canStartRegex = ch !== ')' && ch !== ']';
+  }
+
+  return lastCodeEnd > 0 ? source.slice(0, lastCodeEnd).trimStart() : source.trim();
+}
+
+/**
+ * Combines independent read-only page audit scripts into a single browser eval
+ * round-trip while isolating exceptions per entry and preserving each scanner's
+ * exact return payload.
+ */
+export function buildQaEvalBatchScript(entries: readonly QaEvalBatchEntry[]): string {
+  const hasAsync = entries.some((entry) => entry.isAsync === true);
+  const steps = entries.map((entry) => {
+    const keyLiteral = JSON.stringify(entry.key);
+    const expr = stripExpressionTrailingSemicolons(entry.script);
+    const awaitPrefix = entry.isAsync ? 'await ' : '';
+    return `try { results[${keyLiteral}] = { ok: true, value: ${awaitPrefix}(\n${expr}\n) }; } catch (err) { results[${keyLiteral}] = { ok: false, error: err && err.message ? String(err.message) : String(err) }; }`;
+  });
+  return `(${hasAsync ? 'async ' : ''}() => {
+  const results = {};
+  ${steps.join('\n  ')}
+  return { ${QA_EVAL_BATCH_MARKER}: 1, results };
+})()`;
+}
+
+function extractQaEvalBatchResults(raw: unknown): Record<string, QaEvalBatchItemResult> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  if (rec[QA_EVAL_BATCH_MARKER] !== 1) return null;
+  if (!rec.results || typeof rec.results !== 'object' || Array.isArray(rec.results)) return null;
+  return rec.results as Record<string, QaEvalBatchItemResult>;
+}
+
+function detectHeaderRiskForDenseSweep(
+  overflowResult: ViewportOverflowResult,
+  integrityResult: LayoutIntegrityResult | undefined,
+  responsiveBreakpoints: Record<string, unknown> | undefined
+): boolean {
+  if (overflowResult.hasOverflow) return true;
+  const isHeaderOrWrapFinding = (finding: unknown): boolean => {
+    if (!finding || typeof finding !== 'object') return false;
+    const f = finding as {
+      severity?: unknown;
+      ruleId?: unknown;
+      selector?: unknown;
+      relatedSelector?: unknown;
+      details?: unknown;
+    };
+    if (f.severity === 'critical') return true;
+    const ruleId = typeof f.ruleId === 'string' ? f.ruleId : '';
+    if (
+      ruleId === 'wrapped-label' ||
+      ruleId === 'wrap-quality' ||
+      ruleId === 'same-layer-controls-stacked' ||
+      ruleId === 'edge-control' ||
+      ruleId === 'sibling-gap' ||
+      ruleId === 'min-gap'
+    ) {
+      return true;
+    }
+    const text = `${typeof f.selector === 'string' ? f.selector : ''} ${typeof f.relatedSelector === 'string' ? f.relatedSelector : ''} ${typeof f.details === 'string' ? f.details : ''}`;
+    return /\b(?:header|nav|navbar|menu|topbar|site-bar|search|cart|toolbar)\b/i.test(text);
+  };
+  if (Array.isArray(integrityResult?.findings) && integrityResult.findings.some(isHeaderOrWrapFinding)) {
+    return true;
+  }
+  if (responsiveBreakpoints && typeof responsiveBreakpoints === 'object') {
+    for (const bp of Object.values(responsiveBreakpoints)) {
+      if (!bp || typeof bp !== 'object') continue;
+      const rec = bp as { width?: unknown; hasHorizontalOverflow?: unknown; integrity?: { findings?: unknown[] } };
+      const width = typeof rec.width === 'number' ? rec.width : 0;
+      if (width >= 700 && width <= 1440 && rec.hasHorizontalOverflow === true) {
+        return true;
+      }
+      if (
+        (width === 0 || (width >= 700 && width <= 1440)) &&
+        Array.isArray(rec.integrity?.findings) &&
+        rec.integrity.findings.some(isHeaderOrWrapFinding)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** Everything a caller may hand to `ThemeQaWorkflow.validate`. */
 export interface ThemeQaValidateInput {
   runId: string;
@@ -1630,6 +1873,11 @@ export interface ThemeQaValidateInput {
    * capability layer after it looks for a promoted baseline: `true` refuses the run.
    */
   greenfield?: { reason: string; baselineExists?: boolean };
+  /**
+   * Optional per-call lock releaser invoked immediately after the resize/capture
+   * sweep completes (and on early exit).
+   */
+  releaseViewportLock?: () => void | Promise<void>;
 }
 
 /**
@@ -1765,6 +2013,18 @@ export class ThemeQaWorkflow {
     }
     this.assertOwnership(input.target);
     const phaseClock = new QaPhaseClock();
+    let viewportLockReleased = false;
+    const releaseViewportLockOnce = async (): Promise<void> => {
+      if (viewportLockReleased) return;
+      viewportLockReleased = true;
+      try {
+        await input.releaseViewportLock?.();
+      } catch {}
+      try {
+        await this.ports.releaseViewportLock?.();
+      } catch {}
+    };
+    try {
     // Greenfield is a declared exception to the baseline requirement, so it is refused unless it
     // names why no baseline exists and the catalogue found none; it also forces the responsive
     // sweep on, because the absolute gates it grades by are measured there.
@@ -2194,14 +2454,59 @@ export class ThemeQaWorkflow {
       evidenceGaps.push('DOM inspection returned empty content; cannot certify page structure');
     }
 
-    // 5. Liquid Error Scanning (RT-01 isolated script + fallback)
-    await new Promise((r) => setImmediate(r));
+    // 5. Liquid Error Scanning + 6. Layout Overflow + 6.5 Layout Integrity (Batch 1 with per-scanner fallback)
+    const liquidScript = LiquidErrorScanner.getBrowserScanScript();
+    const overflowScript = LayoutOverflowEngine.getBrowserScanScript('active');
+    const integrityScript = LayoutIntegrityEngine.getBrowserScanScript('active');
+
+    let measuredViewport: { width: number; height: number; requestedWidth?: number | null; observedWidth?: number } | undefined;
+    try {
+      if (typeof this.ports.browser.getViewport === 'function') {
+        const vpInfo = await this.ports.browser.getViewport(activeTarget);
+        if (vpInfo && typeof vpInfo.width === 'number' && vpInfo.width > 0 && typeof vpInfo.height === 'number' && vpInfo.height > 0) {
+          const vpExtra = vpInfo as typeof vpInfo & { requestedWidth?: number | null; observedWidth?: number };
+          measuredViewport = { width: vpInfo.width, height: vpInfo.height };
+          if (typeof vpExtra.requestedWidth === 'number' || vpExtra.requestedWidth === null) measuredViewport.requestedWidth = vpExtra.requestedWidth;
+          if (typeof vpExtra.observedWidth === 'number') measuredViewport.observedWidth = vpExtra.observedWidth;
+          if (typeof vpExtra.requestedWidth === 'number' && typeof vpExtra.observedWidth === 'number' && Math.abs(vpExtra.requestedWidth - vpExtra.observedWidth) > 2) {
+            evidenceGaps.push(`VIEWPORT_MISMATCH requested ${vpExtra.requestedWidth} observed ${vpExtra.observedWidth}: the emulated viewport did not take effect, so width-dependent rules were graded at the wrong width`);
+          }
+        }
+      }
+    } catch {}
+
+    let batch1Results: Record<string, QaEvalBatchItemResult> | null = null;
+    if (typeof this.ports.browser.eval === 'function') {
+      try {
+        checkAborted();
+        const batch1Raw = await this.ports.browser.eval(
+          activeTarget,
+          buildQaEvalBatchScript([
+            { key: 'liquid', script: liquidScript },
+            { key: 'overflow', script: overflowScript },
+            { key: 'integrity', script: integrityScript },
+          ])
+        );
+        checkAborted();
+        batch1Results = extractQaEvalBatchResults(batch1Raw);
+      } catch (error) {
+        rethrowTargetLifecycleError(error);
+      }
+    }
+
     let liquidResult: LiquidScanResult = { hasErrors: false, errors: [], scannedElementsCount: 0 };
     let liquidScanRan = false;
     try {
-      checkAborted();
-      const evalRes = await this.ports.browser.eval(activeTarget, LiquidErrorScanner.getBrowserScanScript());
-      checkAborted();
+      let evalRes: unknown;
+      if (batch1Results && batch1Results.liquid) {
+        if (!batch1Results.liquid.ok) throw new Error(batch1Results.liquid.error || 'Liquid scanner failed');
+        evalRes = batch1Results.liquid.value;
+      } else {
+        await new Promise((r) => setImmediate(r));
+        checkAborted();
+        evalRes = await this.ports.browser.eval(activeTarget, liquidScript);
+        checkAborted();
+      }
       if (evalRes && typeof evalRes === 'object' && 'hasErrors' in evalRes) {
         liquidResult = evalRes as LiquidScanResult;
         liquidScanRan = true;
@@ -2219,6 +2524,7 @@ export class ThemeQaWorkflow {
     if (!liquidScanRan && !rawHtml) {
       evidenceGaps.push('Liquid syntax scanner could not execute: browser eval failed and no HTML source was available; cannot certify liquid clean');
     }
+
     // 6. Layout Overflow Engine (RT-06 sub-pixel deadband & RT-04 container limiting)
     let overflowResult: ViewportOverflowResult = {
       viewport: { name: 'desktop', width: 1440, height: 900 },
@@ -2230,28 +2536,16 @@ export class ThemeQaWorkflow {
       clientWidth: 1440,
       culprits: [],
     };
-    let measuredViewport: { width: number; height: number; requestedWidth?: number | null; observedWidth?: number } | undefined;
-    const settleTick = Promise.withResolvers<void>();
-    setImmediate(settleTick.resolve);
-    await settleTick.promise;
     try {
-      if (typeof this.ports.browser.getViewport === 'function') {
-        const vpInfo = await this.ports.browser.getViewport(activeTarget);
-        if (vpInfo && typeof vpInfo.width === 'number' && vpInfo.width > 0 && typeof vpInfo.height === 'number' && vpInfo.height > 0) {
-          const vpExtra = vpInfo as typeof vpInfo & { requestedWidth?: number | null; observedWidth?: number };
-          measuredViewport = { width: vpInfo.width, height: vpInfo.height };
-          if (typeof vpExtra.requestedWidth === 'number' || vpExtra.requestedWidth === null) measuredViewport.requestedWidth = vpExtra.requestedWidth;
-          if (typeof vpExtra.observedWidth === 'number') measuredViewport.observedWidth = vpExtra.observedWidth;
-          if (typeof vpExtra.requestedWidth === 'number' && typeof vpExtra.observedWidth === 'number' && Math.abs(vpExtra.requestedWidth - vpExtra.observedWidth) > 2) {
-            evidenceGaps.push(`VIEWPORT_MISMATCH requested ${vpExtra.requestedWidth} observed ${vpExtra.observedWidth}: the emulated viewport did not take effect, so width-dependent rules were graded at the wrong width`);
-          }
-        }
+      let evalRes: unknown;
+      if (batch1Results && batch1Results.overflow) {
+        if (!batch1Results.overflow.ok) throw new Error(batch1Results.overflow.error || 'Layout overflow scanner failed');
+        evalRes = batch1Results.overflow.value;
+      } else {
+        checkAborted();
+        evalRes = await this.ports.browser.eval(activeTarget, overflowScript);
+        checkAborted();
       }
-    } catch {}
-    try {
-      checkAborted();
-      const evalRes = await this.ports.browser.eval(activeTarget, LayoutOverflowEngine.getBrowserScanScript('active'));
-      checkAborted();
       if (isValidViewportOverflowResult(evalRes)) {
         overflowResult = evalRes;
         if (!measuredViewport && overflowResult.viewport && overflowResult.viewport.width > 0 && overflowResult.viewport.height > 0) {
@@ -2281,9 +2575,15 @@ export class ThemeQaWorkflow {
     let integrityResult: LayoutIntegrityResult | undefined;
     let integrityRan = false;
     try {
-      checkAborted();
-      const evalRes = await this.ports.browser.eval(activeTarget, LayoutIntegrityEngine.getBrowserScanScript('active'));
-      checkAborted();
+      let evalRes: unknown;
+      if (batch1Results && batch1Results.integrity) {
+        if (!batch1Results.integrity.ok) throw new Error(batch1Results.integrity.error || 'Layout integrity scanner failed');
+        evalRes = batch1Results.integrity.value;
+      } else {
+        checkAborted();
+        evalRes = await this.ports.browser.eval(activeTarget, integrityScript);
+        checkAborted();
+      }
       const rec = evalRes && typeof evalRes === 'object' ? (evalRes as Record<string, unknown>) : undefined;
       if (rec && Array.isArray(rec.findings)) {
         integrityResult = evalRes as LayoutIntegrityResult;
@@ -2321,10 +2621,11 @@ export class ThemeQaWorkflow {
           // Each width also gets the integrity scan, read after the emulated width took effect. The
           // layout-shift witness is left out: a resize records shifts of its own.
           const sweepIntegrityScript = LayoutIntegrityEngine.getBrowserScanScript('sweep', { skipLayoutShift: true });
-          // Under build-strict the touch widths also run the visual-quality scan, so tap targets are
-          // graded from the sweep and the verdict never depends on the tab happening to be mobile-sized.
+          // Under build-strict the primary touch width (375px) also runs the visual-quality scan,
+          // so tap targets are graded from the sweep without duplicating work at 320px and the
+          // verdict never depends on the tab happening to be mobile-sized.
           const sweepScript = strictProfile
-            ? `(async () => { const reading = ${sweepIntegrityScript}; try { if (window.innerWidth <= 767) reading.visualQuality = await (${VisualQualityScanner.getBrowserScanScript({ thresholds: effectiveThresholds, skipFloating: true })}); } catch (e) { reading.visualQualityError = String((e && e.message) || e); } return reading; })()`
+            ? `(async () => { const reading = ${sweepIntegrityScript}; try { if (window.innerWidth >= 360 && window.innerWidth <= 767) reading.visualQuality = await (${VisualQualityScanner.getBrowserScanScript({ thresholds: effectiveThresholds, skipFloating: true })}); } catch (e) { reading.visualQualityError = String((e && e.message) || e); } return reading; })()`
             : sweepIntegrityScript;
           phaseClock.lap('layoutScans');
           const responsive = await this.ports.browser.responsiveCheck({
@@ -2402,18 +2703,24 @@ export class ThemeQaWorkflow {
     }
 
     // The standard widths skip the band between tablet and laptop where a header's navigation,
-    // search and cart controls first collide. Build-strict measures that band with one extra pass;
-    // it grades layout integrity only and never feeds the overflow or per-breakpoint readings above.
-    const runDenseHeaderSweep = input.denseHeaderSweep ?? (strictProfile && runMultiBreakpoint);
+    // search and cart controls first collide. Build-strict probes that band (900 & 1200px) when
+    // clean and runs all five HEADER_DENSE_BREAKPOINTS when standard widths show header risk or
+    // denseHeaderSweep is explicitly requested.
+    const hasHeaderRisk = detectHeaderRiskForDenseSweep(overflowResult, integrityResult, responsiveBreakpoints);
+    const denseBreakpointsToMeasure = selectHeaderDenseBreakpoints({
+      denseRequested: input.denseHeaderSweep,
+      strict: strictProfile && runMultiBreakpoint,
+      hasHeaderRisk,
+    });
     const denseHeaderCriticals = new Map<number, LayoutIntegrityFinding[]>();
     const denseHeaderUnmeasured: number[] = [];
     phaseClock.lap('responsive');
-    if (runDenseHeaderSweep) {
+    if (denseBreakpointsToMeasure.length > 0) {
       if (typeof this.ports.browser.responsiveCheck === 'function') {
         try {
           const dense = await this.ports.browser.responsiveCheck({
             tabId: activeTarget.tabId,
-            customBreakpoints: [...HEADER_DENSE_BREAKPOINTS],
+            customBreakpoints: [...denseBreakpointsToMeasure],
             perWidthScript: LayoutIntegrityEngine.getBrowserScanScript('sweep', { skipLayoutShift: true }),
           });
           const denseBreakpoints = dense && typeof dense === 'object' ? (dense as Record<string, unknown>).breakpoints : undefined;
@@ -2425,7 +2732,7 @@ export class ThemeQaWorkflow {
               }
             }
           }
-          for (const breakpoint of HEADER_DENSE_BREAKPOINTS) {
+          for (const breakpoint of denseBreakpointsToMeasure) {
             const bp = denseByWidth.get(breakpoint.width);
             const criticals = bp && bp.emulationApplied !== false ? criticalsOfSweepIntegrity(bp.integrity) : null;
             if (criticals) denseHeaderCriticals.set(breakpoint.width, criticals);
@@ -2433,18 +2740,20 @@ export class ThemeQaWorkflow {
           }
         } catch (error) {
           rethrowTargetLifecycleError(error);
-          denseHeaderUnmeasured.push(...HEADER_DENSE_BREAKPOINTS.map((b) => b.width));
+          denseHeaderUnmeasured.push(...denseBreakpointsToMeasure.map((b) => b.width));
           if (sweepGaps) {
             evidenceGaps.push(`Dense header sweep failed or unsupported: ${error instanceof Error ? error.message : String(error)}`);
           }
         }
       } else {
-        denseHeaderUnmeasured.push(...HEADER_DENSE_BREAKPOINTS.map((b) => b.width));
+        denseHeaderUnmeasured.push(...denseBreakpointsToMeasure.map((b) => b.width));
         if (sweepGaps) {
           evidenceGaps.push('Dense header sweep unsupported: responsiveCheck capability missing on browser port');
         }
       }
     }
+    // Release any viewport lock immediately after resize/capture sweep completes.
+    await releaseViewportLockOnce();
 
     const integrityFindings: LayoutIntegrityFinding[] = integrityResult && Array.isArray(integrityResult.findings) ? integrityResult.findings : [];
     const integrityCriticals = integrityFindings.filter((f) => f.severity === 'critical');
@@ -2541,7 +2850,7 @@ export class ThemeQaWorkflow {
         ...(criticals.length > 0 ? { findings: criticals } : {}),
       };
     }
-    if (denseHeaderUnmeasured.length > 0 && sweepGaps && denseHeaderCriticals.size < HEADER_DENSE_BREAKPOINTS.length && !evidenceGaps.some((gap) => gap.startsWith('Dense header sweep'))) {
+    if (denseHeaderUnmeasured.length > 0 && sweepGaps && denseHeaderCriticals.size < denseBreakpointsToMeasure.length && !evidenceGaps.some((gap) => gap.startsWith('Dense header sweep'))) {
       evidenceGaps.push(`Dense header sweep did not measure width(s) ${denseHeaderUnmeasured.join(', ')}`);
     }
     if (unmeasuredIntegrityWidths.length > 0 && sweepGaps) {
@@ -2561,6 +2870,42 @@ export class ThemeQaWorkflow {
       }
     }
 
+    // 7–9.7 Post-sweep DOM audits (Batch 2 with per-scanner fallback)
+    phaseClock.lap('responsiveTail');
+    const assetsScript = BrokenAssetScanner.getBrowserScanScript();
+    const hsScript = HsGateRules.getBrowserEvaluationScript(detectedPlatform);
+    const serverCrashScript = ServerCrashScanner.getBrowserScanScript();
+    const domSemanticsScript = DomSemanticsScanner.getBrowserScanScript();
+    const vqOptions = { thresholds: effectiveThresholds };
+    const vqScript = VisualQualityScanner.getBrowserScanScript(vqOptions);
+    const imageFrameScript = ImageFrameScanner.getBrowserScanScript();
+
+    let batch2Results: Record<string, QaEvalBatchItemResult> | null = null;
+    if (typeof this.ports.browser.eval === 'function') {
+      try {
+        checkAborted();
+        const batch2Raw = await this.ports.browser.eval(
+          activeTarget,
+          buildQaEvalBatchScript([
+            { key: 'assets', script: assetsScript },
+            { key: 'hs', script: hsScript },
+            { key: 'serverCrash', script: serverCrashScript },
+            { key: 'domSemantics', script: domSemanticsScript },
+            { key: 'imageFrame', script: imageFrameScript },
+            { key: 'storefrontTheme', script: STOREFRONT_THEME_SCRIPT },
+            { key: 'visualQuality', script: vqScript, isAsync: true },
+          ]),
+          undefined,
+          undefined,
+          { timeoutMs: visualQualityEvalTimeoutMs(vqOptions) }
+        );
+        checkAborted();
+        batch2Results = extractQaEvalBatchResults(batch2Raw);
+      } catch (error) {
+        rethrowTargetLifecycleError(error);
+      }
+    }
+
     // 7. Broken Asset Telemetry (DOM + CDP Network Correlation)
     let assetResult: BrokenAssetScanResult = {
       hasBrokenAssets: false,
@@ -2568,14 +2913,19 @@ export class ThemeQaWorkflow {
       totalImagesScanned: 0,
       totalStylesheetsScanned: 0,
     };
-    phaseClock.lap('responsiveTail');
     let assetScanRan = false;
     let documentStatus: number | undefined;
-    await new Promise((r) => setImmediate(r));
     try {
-      checkAborted();
-      const evalRes = await this.ports.browser.eval(activeTarget, BrokenAssetScanner.getBrowserScanScript());
-      checkAborted();
+      let evalRes: unknown;
+      if (batch2Results && batch2Results.assets) {
+        if (!batch2Results.assets.ok) throw new Error(batch2Results.assets.error || 'Broken asset scanner failed');
+        evalRes = batch2Results.assets.value;
+      } else {
+        await new Promise((r) => setImmediate(r));
+        checkAborted();
+        evalRes = await this.ports.browser.eval(activeTarget, assetsScript);
+        checkAborted();
+      }
       if (evalRes && typeof evalRes === 'object' && 'hasBrokenAssets' in evalRes) {
         assetResult = evalRes as BrokenAssetScanResult;
         assetScanRan = true;
@@ -2647,13 +2997,19 @@ export class ThemeQaWorkflow {
     const preReloadCritical: DiagnosticIssue[] = preReloadDiagResult.criticalIssues;
     const preReloadWarningsList: DiagnosticIssue[] = preReloadDiagResult.warnings;
     // 9. Platform-scoped HS gate evaluation
-    await new Promise((r) => setImmediate(r));
     let hsResult: HsEvaluationResult = { passed: true, totalViolations: 0, errorsCount: 0, warningsCount: 0, violations: [] };
     let hsScanRan = false;
     try {
-      checkAborted();
-      const evalRes = await this.ports.browser.eval(activeTarget, HsGateRules.getBrowserEvaluationScript(detectedPlatform));
-      checkAborted();
+      let evalRes: unknown;
+      if (batch2Results && batch2Results.hs) {
+        if (!batch2Results.hs.ok) throw new Error(batch2Results.hs.error || 'HS gate scanner failed');
+        evalRes = batch2Results.hs.value;
+      } else {
+        await new Promise((r) => setImmediate(r));
+        checkAborted();
+        evalRes = await this.ports.browser.eval(activeTarget, hsScript);
+        checkAborted();
+      }
       if (evalRes && typeof evalRes === 'object' && 'passed' in evalRes) {
         hsResult = evalRes as HsEvaluationResult;
         hsScanRan = true;
@@ -2675,11 +3031,17 @@ export class ThemeQaWorkflow {
     // 9.5 Server Crash Scanner (Haravan 500, Shopify 500, Sapo 500, Cloudflare 5xx)
     let serverCrashResult: ServerCrashScanResult = { hasCrash: false, errorsCount: 0, findings: [] };
     let serverCrashScanRan = false;
-    await new Promise((r) => setImmediate(r));
     try {
-      checkAborted();
-      const evalRes = await this.ports.browser.eval(activeTarget, ServerCrashScanner.getBrowserScanScript());
-      checkAborted();
+      let evalRes: unknown;
+      if (batch2Results && batch2Results.serverCrash) {
+        if (!batch2Results.serverCrash.ok) throw new Error(batch2Results.serverCrash.error || 'Server crash scanner failed');
+        evalRes = batch2Results.serverCrash.value;
+      } else {
+        await new Promise((r) => setImmediate(r));
+        checkAborted();
+        evalRes = await this.ports.browser.eval(activeTarget, serverCrashScript);
+        checkAborted();
+      }
       if (evalRes && typeof evalRes === 'object' && 'hasCrash' in evalRes) {
         serverCrashResult = evalRes as ServerCrashScanResult;
         serverCrashScanRan = true;
@@ -2701,12 +3063,18 @@ export class ThemeQaWorkflow {
     // 9.6 DOM Semantics Scanner (SEO, a11y, heading hierarchy, meta tags, JSON-LD)
     let domSemanticsResult: DomSemanticsScanResult | undefined;
     let domSemanticsRan = false;
-    await new Promise((r) => setImmediate(r));
     if (typeof this.ports.browser.eval === 'function') {
       try {
-        checkAborted();
-        const evalRes = await this.ports.browser.eval(activeTarget, DomSemanticsScanner.getBrowserScanScript());
-        checkAborted();
+        let evalRes: unknown;
+        if (batch2Results && batch2Results.domSemantics) {
+          if (!batch2Results.domSemantics.ok) throw new Error(batch2Results.domSemantics.error || 'DOM semantics scanner failed');
+          evalRes = batch2Results.domSemantics.value;
+        } else {
+          await new Promise((r) => setImmediate(r));
+          checkAborted();
+          evalRes = await this.ports.browser.eval(activeTarget, domSemanticsScript);
+          checkAborted();
+        }
         if (evalRes && typeof evalRes === 'object' && 'summary' in evalRes) {
           domSemanticsResult = evalRes as DomSemanticsScanResult;
           domSemanticsRan = true;
@@ -2730,13 +3098,18 @@ export class ThemeQaWorkflow {
       integrityAmbiguities.push(`[waiver] ignored: ${ignoredWaiver.why}`);
     }
     let visualQualityResult: VisualQualityScanResult | undefined;
-    await new Promise((r) => setImmediate(r));
     if (typeof this.ports.browser.eval === 'function') {
       try {
-        checkAborted();
-        const vqOptions = { thresholds: effectiveThresholds };
-        const evalRes = await this.ports.browser.eval(activeTarget, VisualQualityScanner.getBrowserScanScript(vqOptions), undefined, undefined, { timeoutMs: visualQualityEvalTimeoutMs(vqOptions) });
-        checkAborted();
+        let evalRes: unknown;
+        if (batch2Results && batch2Results.visualQuality) {
+          if (!batch2Results.visualQuality.ok) throw new Error(batch2Results.visualQuality.error || 'Visual quality scanner failed');
+          evalRes = batch2Results.visualQuality.value;
+        } else {
+          await new Promise((r) => setImmediate(r));
+          checkAborted();
+          evalRes = await this.ports.browser.eval(activeTarget, vqScript, undefined, undefined, { timeoutMs: visualQualityEvalTimeoutMs(vqOptions) });
+          checkAborted();
+        }
         visualQualityResult = VisualQualityScanner.normalize(evalRes);
       } catch (error) {
         rethrowTargetLifecycleError(error);
@@ -2767,9 +3140,15 @@ export class ThemeQaWorkflow {
     let imageFrameResult: ImageFrameScanResult | undefined;
     if (typeof this.ports.browser.eval === 'function') {
       try {
-        checkAborted();
-        const evalRes = await this.ports.browser.eval(activeTarget, ImageFrameScanner.getBrowserScanScript());
-        checkAborted();
+        let evalRes: unknown;
+        if (batch2Results && batch2Results.imageFrame) {
+          if (!batch2Results.imageFrame.ok) throw new Error(batch2Results.imageFrame.error || 'Image frame scanner failed');
+          evalRes = batch2Results.imageFrame.value;
+        } else {
+          checkAborted();
+          evalRes = await this.ports.browser.eval(activeTarget, imageFrameScript);
+          checkAborted();
+        }
         imageFrameResult = ImageFrameScanner.normalize(evalRes);
       } catch (error) {
         rethrowTargetLifecycleError(error);
@@ -2882,7 +3261,11 @@ export class ThemeQaWorkflow {
     // Which theme the storefront served for this run: the receipt needs it to tell a re-run of the
     // same theme from a run against a different one. Unreadable stays undefined, never a guess.
     let storefrontTheme: ThemeQaStorefrontTheme | undefined;
-    if (typeof this.ports.browser.eval === 'function') {
+    if (batch2Results && batch2Results.storefrontTheme) {
+      if (batch2Results.storefrontTheme.ok) {
+        storefrontTheme = normalizeStorefrontTheme(batch2Results.storefrontTheme.value);
+      }
+    } else if (typeof this.ports.browser.eval === 'function') {
       try {
         const themeReading = await this.ports.browser.eval(activeTarget, STOREFRONT_THEME_SCRIPT);
         storefrontTheme = normalizeStorefrontTheme(themeReading);
@@ -3760,6 +4143,9 @@ export class ThemeQaWorkflow {
       ...(waiverClassification.ignored.length > 0 ? { ignoredWaivers: waiverClassification.ignored } : {}),
       createdAt: Date.now(),
     };
+    } finally {
+      await releaseViewportLockOnce();
+    }
   }
 
   public static computeQaMatrix(
