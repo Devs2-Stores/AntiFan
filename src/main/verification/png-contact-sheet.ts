@@ -40,8 +40,15 @@ export const CONTACT_SHEET_COLUMN_COLORS: ReadonlyArray<[number, number, number]
 ];
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const EMPTY_BUFFER = Buffer.alloc(0);
 
-const CRC_TABLE: Uint32Array = (() => {
+/** Fast deflate level for large capture tiles and contact sheets; trades minimal size for CPU speed. */
+const PNG_ENCODE_ZLIB_LEVEL = zlib.constants.Z_BEST_SPEED;
+
+/** Pixel budget processed per synchronous chunk in async PNG paths before yielding the event loop. */
+const ASYNC_ROW_CHUNK_PIXELS = 2_000_000;
+
+export const CRC32_TABLE: Uint32Array = (() => {
   const table = new Uint32Array(256);
   for (let n = 0; n < 256; n++) {
     let c = n;
@@ -51,20 +58,16 @@ const CRC_TABLE: Uint32Array = (() => {
   return table;
 })();
 
-function crc32(type: string, data: Buffer): number {
-  let c = 0xffffffff;
-  for (let i = 0; i < 4; i++) c = (CRC_TABLE[(c ^ type.charCodeAt(i)) & 0xff]! ^ (c >>> 8)) >>> 0;
-  for (let i = 0; i < data.length; i++) c = (CRC_TABLE[(c ^ data[i]!) & 0xff]! ^ (c >>> 8)) >>> 0;
-  return (c ^ 0xffffffff) >>> 0;
-}
+const zlibCrc32 = (zlib as unknown as { crc32?: (data: string | NodeJS.ArrayBufferView, value?: number) => number }).crc32;
 
-function paeth(a: number, b: number, c: number): number {
-  const p = a + b - c;
-  const pa = Math.abs(p - a);
-  const pb = Math.abs(p - b);
-  const pc = Math.abs(p - c);
-  if (pa <= pb && pa <= pc) return a;
-  return pb <= pc ? b : c;
+function crc32(type: string, data: Buffer): number {
+  if (typeof zlibCrc32 === 'function') {
+    return zlibCrc32(data, zlibCrc32(type)) >>> 0;
+  }
+  let c = 0xffffffff;
+  for (let i = 0; i < 4; i++) c = CRC32_TABLE[(c ^ type.charCodeAt(i)) & 0xff]! ^ (c >>> 8);
+  for (let i = 0; i < data.length; i++) c = CRC32_TABLE[(c ^ data[i]!) & 0xff]! ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
 }
 
 interface PngChunks {
@@ -74,7 +77,10 @@ interface PngChunks {
   idat: Buffer;
 }
 
-/** Walk the chunk list of a supported PNG (8-bit RGB/RGBA, non-interlaced); null otherwise. */
+/**
+ * Walk the chunk list of a supported PNG (8-bit RGB/RGBA, non-interlaced); null otherwise.
+ * Skips per-chunk CRC verification for trusted internal/CDP tiles to avoid scanning multi-MB IDAT buffers on decode.
+ */
 function readPngChunks(buf: Buffer, headerOnly: boolean): PngChunks | null {
   if (!Buffer.isBuffer(buf) || buf.length < 33 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) return null;
   let offset = 8;
@@ -85,7 +91,7 @@ function readPngChunks(buf: Buffer, headerOnly: boolean): PngChunks | null {
   const idat: Buffer[] = [];
   while (offset + 12 <= buf.length) {
     const len = buf.readUInt32BE(offset);
-    const type = buf.subarray(offset + 4, offset + 8).toString('latin1');
+    const type = buf.toString('latin1', offset + 4, offset + 8);
     const start = offset + 8;
     const end = start + len;
     if (end + 4 > buf.length) return null;
@@ -108,7 +114,12 @@ function readPngChunks(buf: Buffer, headerOnly: boolean): PngChunks | null {
   }
   if (!sawIhdr || width <= 0 || height <= 0) return null;
   if (!headerOnly && idat.length === 0) return null;
-  return { width, height, colorType, idat: headerOnly ? Buffer.alloc(0) : Buffer.concat(idat) };
+  return {
+    width,
+    height,
+    colorType,
+    idat: headerOnly ? EMPTY_BUFFER : (idat.length === 1 ? idat[0]! : Buffer.concat(idat)),
+  };
 }
 
 /** Width and height from the IHDR chunk, without inflating the image data. */
@@ -140,105 +151,349 @@ export async function decodePngAsync(buf: Buffer): Promise<RgbaImage | null> {
   } catch {
     return null;
   }
-  return unfilter(raw, chunks.width, chunks.height, chunks.colorType);
+  return unfilterAsync(raw, chunks.width, chunks.height, chunks.colorType);
+}
+
+interface RgbScratch {
+  prev: Buffer;
+  row: Buffer;
+}
+
+function unfilterRgbaRows(raw: Buffer, out: Buffer, width: number, yStart: number, yEnd: number): void {
+  const stride = width * 4;
+  const rawStride = stride + 1;
+  for (let y = yStart; y < yEnd; y++) {
+    const rawBase = y * rawStride;
+    const filter = raw[rawBase]!;
+    const srcStart = rawBase + 1;
+    const outBase = y * stride;
+    const prevBase = outBase - stride;
+
+    switch (filter) {
+      case 0: {
+        raw.copy(out, outBase, srcStart, srcStart + stride);
+        break;
+      }
+      case 1: {
+        for (let x = 0; x < 4; x++) {
+          out[outBase + x] = raw[srcStart + x]!;
+        }
+        for (let x = 4; x < stride; x++) {
+          out[outBase + x] = (raw[srcStart + x]! + out[outBase + x - 4]!) & 0xff;
+        }
+        break;
+      }
+      case 2: {
+        if (y === 0) {
+          raw.copy(out, outBase, srcStart, srcStart + stride);
+        } else {
+          for (let x = 0; x < stride; x++) {
+            out[outBase + x] = (raw[srcStart + x]! + out[prevBase + x]!) & 0xff;
+          }
+        }
+        break;
+      }
+      case 3: {
+        if (y === 0) {
+          for (let x = 0; x < 4; x++) {
+            out[outBase + x] = raw[srcStart + x]!;
+          }
+          for (let x = 4; x < stride; x++) {
+            out[outBase + x] = (raw[srcStart + x]! + (out[outBase + x - 4]! >>> 1)) & 0xff;
+          }
+        } else {
+          for (let x = 0; x < 4; x++) {
+            out[outBase + x] = (raw[srcStart + x]! + (out[prevBase + x]! >>> 1)) & 0xff;
+          }
+          for (let x = 4; x < stride; x++) {
+            out[outBase + x] = (raw[srcStart + x]! + ((out[outBase + x - 4]! + out[prevBase + x]!) >>> 1)) & 0xff;
+          }
+        }
+        break;
+      }
+      case 4: {
+        if (y === 0) {
+          for (let x = 0; x < 4; x++) {
+            out[outBase + x] = raw[srcStart + x]!;
+          }
+          for (let x = 4; x < stride; x++) {
+            out[outBase + x] = (raw[srcStart + x]! + out[outBase + x - 4]!) & 0xff;
+          }
+        } else {
+          for (let x = 0; x < 4; x++) {
+            out[outBase + x] = (raw[srcStart + x]! + out[prevBase + x]!) & 0xff;
+          }
+          for (let x = 4; x < stride; x++) {
+            const a = out[outBase + x - 4]!;
+            const b = out[prevBase + x]!;
+            const c = out[prevBase + x - 4]!;
+            const p = a + b - c;
+            let pa = p - a;
+            if (pa < 0) pa = -pa;
+            let pb = p - b;
+            if (pb < 0) pb = -pb;
+            let pc = p - c;
+            if (pc < 0) pc = -pc;
+            const pred = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+            out[outBase + x] = (raw[srcStart + x]! + pred) & 0xff;
+          }
+        }
+        break;
+      }
+      default: {
+        raw.copy(out, outBase, srcStart, srcStart + stride);
+        break;
+      }
+    }
+  }
+}
+
+function unfilterRgbRows(raw: Buffer, out: Buffer, width: number, yStart: number, yEnd: number, scratch: RgbScratch): void {
+  const stride = width * 3;
+  const rawStride = stride + 1;
+  let prev = scratch.prev;
+  let row = scratch.row;
+
+  for (let y = yStart; y < yEnd; y++) {
+    const rawBase = y * rawStride;
+    const filter = raw[rawBase]!;
+    const srcStart = rawBase + 1;
+
+    switch (filter) {
+      case 0: {
+        raw.copy(row, 0, srcStart, srcStart + stride);
+        break;
+      }
+      case 1: {
+        row[0] = raw[srcStart]!;
+        row[1] = raw[srcStart + 1]!;
+        row[2] = raw[srcStart + 2]!;
+        for (let x = 3; x < stride; x++) {
+          row[x] = (raw[srcStart + x]! + row[x - 3]!) & 0xff;
+        }
+        break;
+      }
+      case 2: {
+        if (y === 0) {
+          raw.copy(row, 0, srcStart, srcStart + stride);
+        } else {
+          for (let x = 0; x < stride; x++) {
+            row[x] = (raw[srcStart + x]! + prev[x]!) & 0xff;
+          }
+        }
+        break;
+      }
+      case 3: {
+        row[0] = (raw[srcStart]! + (prev[0]! >>> 1)) & 0xff;
+        row[1] = (raw[srcStart + 1]! + (prev[1]! >>> 1)) & 0xff;
+        row[2] = (raw[srcStart + 2]! + (prev[2]! >>> 1)) & 0xff;
+        for (let x = 3; x < stride; x++) {
+          row[x] = (raw[srcStart + x]! + ((row[x - 3]! + prev[x]!) >>> 1)) & 0xff;
+        }
+        break;
+      }
+      case 4: {
+        if (y === 0) {
+          row[0] = raw[srcStart]!;
+          row[1] = raw[srcStart + 1]!;
+          row[2] = raw[srcStart + 2]!;
+          for (let x = 3; x < stride; x++) {
+            row[x] = (raw[srcStart + x]! + row[x - 3]!) & 0xff;
+          }
+        } else {
+          row[0] = (raw[srcStart]! + prev[0]!) & 0xff;
+          row[1] = (raw[srcStart + 1]! + prev[1]!) & 0xff;
+          row[2] = (raw[srcStart + 2]! + prev[2]!) & 0xff;
+          for (let x = 3; x < stride; x++) {
+            const a = row[x - 3]!;
+            const b = prev[x]!;
+            const c = prev[x - 3]!;
+            const p = a + b - c;
+            let pa = p - a;
+            if (pa < 0) pa = -pa;
+            let pb = p - b;
+            if (pb < 0) pb = -pb;
+            let pc = p - c;
+            if (pc < 0) pc = -pc;
+            const pred = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+            row[x] = (raw[srcStart + x]! + pred) & 0xff;
+          }
+        }
+        break;
+      }
+      default: {
+        raw.copy(row, 0, srcStart, srcStart + stride);
+        break;
+      }
+    }
+
+    let o = y * width * 4;
+    for (let s = 0; s < stride; s += 3) {
+      out[o] = row[s]!;
+      out[o + 1] = row[s + 1]!;
+      out[o + 2] = row[s + 2]!;
+      out[o + 3] = 255;
+      o += 4;
+    }
+
+    // Swap preallocated scanline buffers instead of allocating Buffer.from(row) per row.
+    const tmp = prev;
+    prev = row;
+    row = tmp;
+  }
+
+  scratch.prev = prev;
+  scratch.row = row;
 }
 
 function unfilter(raw: Buffer, width: number, height: number, colorType: number): RgbaImage | null {
   const bpp = colorType === 6 ? 4 : 3;
   const stride = width * bpp;
   if (raw.length < height * (stride + 1)) return null;
-  const out = Buffer.alloc(width * height * 4);
-  let prev = Buffer.alloc(stride);
-  const row = Buffer.alloc(stride);
-  for (let y = 0; y < height; y++) {
-    const base = y * (stride + 1);
-    const filter = raw[base]!;
-    for (let x = 0; x < stride; x++) {
-      const v = raw[base + 1 + x]!;
-      const a = x >= bpp ? row[x - bpp]! : 0;
-      const b = prev[x]!;
-      const c = x >= bpp ? prev[x - bpp]! : 0;
-      let r = v;
-      if (filter === 1) r = (v + a) & 0xff;
-      else if (filter === 2) r = (v + b) & 0xff;
-      else if (filter === 3) r = (v + ((a + b) >>> 1)) & 0xff;
-      else if (filter === 4) r = (v + paeth(a, b, c)) & 0xff;
-      row[x] = r;
+  const out = Buffer.allocUnsafe(width * height * 4);
+  if (bpp === 4) {
+    unfilterRgbaRows(raw, out, width, 0, height);
+  } else {
+    const scratch: RgbScratch = { prev: Buffer.alloc(stride), row: Buffer.allocUnsafe(stride) };
+    unfilterRgbRows(raw, out, width, 0, height, scratch);
+  }
+  return { width, height, data: out };
+}
+
+async function unfilterAsync(raw: Buffer, width: number, height: number, colorType: number): Promise<RgbaImage | null> {
+  const bpp = colorType === 6 ? 4 : 3;
+  const stride = width * bpp;
+  if (raw.length < height * (stride + 1)) return null;
+  const out = Buffer.allocUnsafe(width * height * 4);
+  const rowsPerChunk = Math.max(256, Math.floor(ASYNC_ROW_CHUNK_PIXELS / Math.max(1, width)));
+  const scratch: RgbScratch | null = bpp === 3 ? { prev: Buffer.alloc(stride), row: Buffer.allocUnsafe(stride) } : null;
+
+  for (let yStart = 0; yStart < height; yStart += rowsPerChunk) {
+    const yEnd = Math.min(height, yStart + rowsPerChunk);
+    if (bpp === 4) {
+      unfilterRgbaRows(raw, out, width, yStart, yEnd);
+    } else {
+      unfilterRgbRows(raw, out, width, yStart, yEnd, scratch!);
     }
-    for (let px = 0; px < width; px++) {
-      const o = (y * width + px) * 4;
-      const s = px * bpp;
-      out[o] = row[s]!;
-      out[o + 1] = row[s + 1]!;
-      out[o + 2] = row[s + 2]!;
-      out[o + 3] = bpp === 4 ? row[s + 3]! : 255;
+    if (yEnd < height) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
     }
-    prev = Buffer.from(row);
   }
   return { width, height, data: out };
 }
 
 function filterRows(img: RgbaImage): Buffer {
   const stride = img.width * 4;
-  const rows = Buffer.alloc(img.height * (stride + 1));
+  const rowBytes = stride + 1;
+  const rows = Buffer.allocUnsafe(img.height * rowBytes);
+  const src = img.data;
   for (let y = 0; y < img.height; y++) {
-    rows[y * (stride + 1)] = 0;
-    img.data.copy(rows, y * (stride + 1) + 1, y * stride, y * stride + stride);
+    const dstBase = y * rowBytes;
+    const srcStart = y * stride;
+    rows[dstBase] = 0;
+    src.copy(rows, dstBase + 1, srcStart, srcStart + stride);
   }
   return rows;
 }
 
-/** Encode RGBA as an 8-bit RGBA PNG (filter 0 rows, zlib default level). */
-export function encodePng(img: RgbaImage): Buffer {
-  return assemblePng(img, zlib.deflateSync(filterRows(img)));
+async function filterRowsAsync(img: RgbaImage): Promise<Buffer> {
+  const stride = img.width * 4;
+  const rowBytes = stride + 1;
+  const rows = Buffer.allocUnsafe(img.height * rowBytes);
+  const src = img.data;
+  const rowsPerChunk = Math.max(256, Math.floor(ASYNC_ROW_CHUNK_PIXELS / Math.max(1, img.width)));
+  for (let yStart = 0; yStart < img.height; yStart += rowsPerChunk) {
+    const yEnd = Math.min(img.height, yStart + rowsPerChunk);
+    for (let y = yStart; y < yEnd; y++) {
+      const dstBase = y * rowBytes;
+      const srcStart = y * stride;
+      rows[dstBase] = 0;
+      src.copy(rows, dstBase + 1, srcStart, srcStart + stride);
+    }
+    if (yEnd < img.height) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  }
+  return rows;
 }
 
-/** encodePng with the deflate step on the zlib thread pool instead of the calling thread. */
+/** Encode RGBA as an 8-bit RGBA PNG (filter 0 rows, zlib fast speed level). */
+export function encodePng(img: RgbaImage): Buffer {
+  return assemblePng(img, zlib.deflateSync(filterRows(img), { level: PNG_ENCODE_ZLIB_LEVEL }));
+}
+
+/** encodePng with the row prep chunked and the deflate step on the zlib thread pool. */
 export async function encodePngAsync(img: RgbaImage): Promise<Buffer> {
-  const rows = filterRows(img);
-  const deflated = await new Promise<Buffer>((resolve, reject) => zlib.deflate(rows, (err, out) => (err ? reject(err) : resolve(out))));
+  const rows = await filterRowsAsync(img);
+  const deflated = await new Promise<Buffer>((resolve, reject) =>
+    zlib.deflate(rows, { level: PNG_ENCODE_ZLIB_LEVEL }, (err, out) => (err ? reject(err) : resolve(out)))
+  );
   return assemblePng(img, deflated);
 }
 
 function assemblePng(img: RgbaImage, deflated: Buffer): Buffer {
-  const chunk = (type: string, data: Buffer): Buffer => {
-    const out = Buffer.alloc(12 + data.length);
-    out.writeUInt32BE(data.length, 0);
-    out.write(type, 4, 'latin1');
-    data.copy(out, 8);
-    out.writeUInt32BE(crc32(type, data), 8 + data.length);
-    return out;
+  // Total = 8 (sig) + 25 (IHDR) + (12 + deflated.length) (IDAT) + 12 (IEND)
+  const out = Buffer.allocUnsafe(57 + deflated.length);
+  PNG_SIGNATURE.copy(out, 0);
+
+  const writeChunk = (offset: number, type: string, data: Buffer): number => {
+    out.writeUInt32BE(data.length, offset);
+    out.write(type, offset + 4, 'latin1');
+    if (data.length > 0) data.copy(out, offset + 8);
+    out.writeUInt32BE(crc32(type, data), offset + 8 + data.length);
+    return offset + 12 + data.length;
   };
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(img.width, 0);
-  ihdr.writeUInt32BE(img.height, 4);
-  ihdr[8] = 8;
-  ihdr[9] = 6;
-  return Buffer.concat([PNG_SIGNATURE, chunk('IHDR', ihdr), chunk('IDAT', deflated), chunk('IEND', Buffer.alloc(0))]);
+
+  // Write IHDR payload directly into out, then compute its CRC over that slice.
+  out.writeUInt32BE(13, 8);
+  out.write('IHDR', 12, 'latin1');
+  out.writeUInt32BE(img.width, 16);
+  out.writeUInt32BE(img.height, 20);
+  out[24] = 8;
+  out[25] = 6;
+  out[26] = 0;
+  out[27] = 0;
+  out[28] = 0;
+  out.writeUInt32BE(crc32('IHDR', out.subarray(16, 29)), 29);
+
+  const iendOffset = writeChunk(33, 'IDAT', deflated);
+  writeChunk(iendOffset, 'IEND', EMPTY_BUFFER);
+  return out;
 }
 
 /** Box-average downscale by an integer factor (factor 1 returns the input). */
 export function downscale(img: RgbaImage, factor: number): RgbaImage {
   const f = Math.max(1, Math.floor(factor));
   if (f === 1) return img;
-  const w = Math.max(1, Math.floor(img.width / f));
-  const h = Math.max(1, Math.floor(img.height / f));
-  const out = Buffer.alloc(w * h * 4);
+  const sw = img.width;
+  const sh = img.height;
+  const src = img.data;
+  const w = Math.max(1, Math.floor(sw / f));
+  const h = Math.max(1, Math.floor(sh / f));
+  const out = Buffer.allocUnsafe(w * h * 4);
   for (let y = 0; y < h; y++) {
+    const syBase = y * f;
+    const dyMax = Math.min(f, sh - syBase);
     for (let x = 0; x < w; x++) {
-      let r = 0, g = 0, b = 0, a = 0, n = 0;
-      for (let dy = 0; dy < f; dy++) {
-        const sy = y * f + dy;
-        if (sy >= img.height) break;
-        for (let dx = 0; dx < f; dx++) {
-          const sx = x * f + dx;
-          if (sx >= img.width) break;
-          const o = (sy * img.width + sx) * 4;
-          r += img.data[o]!; g += img.data[o + 1]!; b += img.data[o + 2]!; a += img.data[o + 3]!; n++;
+      const sxBase = x * f;
+      const dxMax = Math.min(f, sw - sxBase);
+      let r = 0, g = 0, b = 0, a = 0;
+      const n = dyMax * dxMax;
+      for (let dy = 0; dy < dyMax; dy++) {
+        let o = ((syBase + dy) * sw + sxBase) * 4;
+        for (let dx = 0; dx < dxMax; dx++) {
+          r += src[o]!;
+          g += src[o + 1]!;
+          b += src[o + 2]!;
+          a += src[o + 3]!;
+          o += 4;
         }
       }
       const o = (y * w + x) * 4;
-      out[o] = Math.round(r / n); out[o + 1] = Math.round(g / n); out[o + 2] = Math.round(b / n); out[o + 3] = Math.round(a / n);
+      out[o] = Math.round(r / n);
+      out[o + 1] = Math.round(g / n);
+      out[o + 2] = Math.round(b / n);
+      out[o + 3] = Math.round(a / n);
     }
   }
   return { width: w, height: h, data: out };
@@ -267,11 +522,13 @@ export async function composeContactSheetFromPngs(pngs: Buffer[], options: Conta
   if (sizes.some((s) => !s)) return null;
   const factor = sheetFactor(sizes as Array<{ width: number; height: number }>, options);
   const scaled: RgbaImage[] = [];
-  for (const png of pngs) {
-    const img = await decodePngAsync(png);
+  for (let i = 0; i < pngs.length; i++) {
+    const img = await decodePngAsync(pngs[i]!);
     if (!img) return null;
     scaled.push(downscale(img, factor));
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    if (i + 1 < pngs.length) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
   }
   const image = paintSheet(scaled, options);
   return { png: await encodePngAsync(image), factor };
@@ -295,22 +552,23 @@ function paintSheet(scaled: RgbaImage[], options: ContactSheetOptions): RgbaImag
   const bar = Math.max(0, Math.round(options.headerBarHeight ?? 8));
   const width = scaled.reduce((sum, img) => sum + img.width, 0) + gutter * (scaled.length + 1);
   const height = Math.max(...scaled.map((img) => img.height)) + bar + gutter * 2;
-  const data = Buffer.alloc(width * height * 4);
-  for (let i = 0; i < width * height; i++) {
-    data[i * 4] = bg[0]; data[i * 4 + 1] = bg[1]; data[i * 4 + 2] = bg[2]; data[i * 4 + 3] = 255;
-  }
+  const data = Buffer.allocUnsafe(width * height * 4);
+  data.fill(Buffer.from([bg[0], bg[1], bg[2], 255]));
   let x0 = gutter;
   scaled.forEach((img, col) => {
     const color = CONTACT_SHEET_COLUMN_COLORS[col % CONTACT_SHEET_COLUMN_COLORS.length]!;
-    for (let y = gutter; y < gutter + bar; y++) {
-      for (let x = x0; x < x0 + img.width; x++) {
-        const o = (y * width + x) * 4;
-        data[o] = color[0]; data[o + 1] = color[1]; data[o + 2] = color[2]; data[o + 3] = 255;
+    if (bar > 0 && img.width > 0) {
+      const barPixel = Buffer.from([color[0], color[1], color[2], 255]);
+      const barSpanBytes = img.width * 4;
+      for (let y = gutter; y < gutter + bar; y++) {
+        const rowStart = (y * width + x0) * 4;
+        data.fill(barPixel, rowStart, rowStart + barSpanBytes);
       }
     }
     const top = gutter + bar;
+    const rowBytes = img.width * 4;
     for (let y = 0; y < img.height; y++) {
-      img.data.copy(data, ((top + y) * width + x0) * 4, y * img.width * 4, (y + 1) * img.width * 4);
+      img.data.copy(data, ((top + y) * width + x0) * 4, y * rowBytes, (y + 1) * rowBytes);
     }
     x0 += img.width + gutter;
   });
@@ -325,14 +583,27 @@ function paintSheet(scaled: RgbaImage[], options: ContactSheetOptions): RgbaImag
  */
 export async function stackPngsVertically(slices: Buffer[]): Promise<Buffer | null> {
   if (!slices.length) return null;
-  const decoded: RgbaImage[] = [];
-  for (const slice of slices) {
-    const img = await decodePngAsync(slice);
-    if (!img || (decoded.length > 0 && img.width !== decoded[0]!.width)) return null;
-    decoded.push(img);
-    await new Promise<void>((resolve) => setImmediate(resolve));
+  const sizes: Array<{ width: number; height: number }> = [];
+  let totalHeight = 0;
+  for (let i = 0; i < slices.length; i++) {
+    const size = readPngSize(slices[i]!);
+    if (!size) return null;
+    if (i > 0 && size.width !== sizes[0]!.width) return null;
+    sizes.push(size);
+    totalHeight += size.height;
   }
-  const width = decoded[0]!.width;
-  const height = decoded.reduce((sum, img) => sum + img.height, 0);
-  return encodePngAsync({ width, height, data: Buffer.concat(decoded.map((img) => img.data), width * height * 4) });
+  const width = sizes[0]!.width;
+  const out = Buffer.allocUnsafe(width * totalHeight * 4);
+  const rowBytes = width * 4;
+  let rowOffset = 0;
+  for (let i = 0; i < slices.length; i++) {
+    const img = await decodePngAsync(slices[i]!);
+    if (!img || img.width !== width || img.height !== sizes[i]!.height) return null;
+    img.data.copy(out, rowOffset * rowBytes);
+    rowOffset += img.height;
+    if (i + 1 < slices.length) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  }
+  return encodePngAsync({ width, height: totalHeight, data: out });
 }

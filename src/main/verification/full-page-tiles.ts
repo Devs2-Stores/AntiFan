@@ -7,7 +7,7 @@
  * is pure Node (PNG decode/encode over zlib); the optional JPEG step needs an encoder, which the
  * main process supplies through Electron's nativeImage and which is injectable for tests.
  */
-import { decodePngAsync, encodePngAsync, type RgbaImage } from './png-contact-sheet';
+import { decodePngAsync, encodePngAsync, readPngSize, type RgbaImage } from './png-contact-sheet';
 
 /** Device-pixel ceiling of one composed full-page image (RGBA in memory: 4 bytes per pixel). */
 export const FULL_PAGE_MAX_STITCHED_DEVICE_PIXELS = 150_000_000;
@@ -43,6 +43,24 @@ export function planTiles(totalCssHeight: number, maxTileCssHeight: number): Til
 export function fullPageMaxCssHeight(cssWidth: number, rasterScale: number): number {
   if (!Number.isFinite(cssWidth) || cssWidth < 1 || !Number.isFinite(rasterScale) || rasterScale <= 0) return 0;
   return Math.floor(FULL_PAGE_MAX_STITCHED_DEVICE_PIXELS / (cssWidth * rasterScale * rasterScale));
+}
+
+/**
+ * True when a full-page capture must fall back to vertical tiles instead of a single compositor raster:
+ * either the device height exceeds the single-raster ceiling (e.g. Chromium's 16,384 px GPU texture limit)
+ * or the total pixel count exceeds FULL_PAGE_MAX_STITCHED_DEVICE_PIXELS.
+ */
+export function shouldUseTiledFullPageCapture(
+  cssWidth: number,
+  cssHeight: number,
+  rasterScale: number,
+  maxSingleRasterDevicePx: number
+): boolean {
+  const deviceHeight = cssHeight * rasterScale;
+  const deviceWidth = cssWidth * rasterScale;
+  if (deviceHeight > maxSingleRasterDevicePx) return true;
+  if (deviceWidth * deviceHeight > FULL_PAGE_MAX_STITCHED_DEVICE_PIXELS) return true;
+  return false;
 }
 
 /** Scroll-walk limits derived from the measured document, passed to the pre-capture walk. */
@@ -108,30 +126,33 @@ export const nativeImageJpegEncoder: RgbaJpegEncoder = (image, quality) => {
  */
 export async function stitchPngTiles(tiles: Buffer[]): Promise<RgbaImage | null> {
   if (!tiles.length) return null;
-  const first = await decodePngAsync(tiles[0]!);
-  if (!first) return null;
-  if (tiles.length === 1) return first;
-  const decoded: RgbaImage[] = [first];
-  let height = first.height;
-  // Heights are needed up front to size the buffer; decoding twice would double the CPU, so the
-  // decoded tiles are kept and released as they are copied.
-  for (let i = 1; i < tiles.length; i++) {
+  if (tiles.length === 1) return decodePngAsync(tiles[0]!);
+  // Pre-read IHDR headers to validate widths/budget up front and allocate a single destination buffer,
+  // allowing each decoded tile buffer to be released immediately after copying.
+  const sizes: Array<{ width: number; height: number }> = [];
+  let totalHeight = 0;
+  for (let i = 0; i < tiles.length; i++) {
+    const size = readPngSize(tiles[i]!);
+    if (!size) return null;
+    if (i > 0 && size.width !== sizes[0]!.width) return null;
+    sizes.push(size);
+    totalHeight += size.height;
+  }
+  const width = sizes[0]!.width;
+  if (width * totalHeight > FULL_PAGE_MAX_STITCHED_DEVICE_PIXELS) return null;
+  const data = Buffer.allocUnsafe(width * totalHeight * 4);
+  const rowStrideBytes = width * 4;
+  let rowOffset = 0;
+  for (let i = 0; i < tiles.length; i++) {
     const img = await decodePngAsync(tiles[i]!);
-    if (!img || img.width !== first.width) return null;
-    decoded.push(img);
-    height += img.height;
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    if (!img || img.width !== width || img.height !== sizes[i]!.height) return null;
+    img.data.copy(data, rowOffset * rowStrideBytes);
+    rowOffset += img.height;
+    if (i + 1 < tiles.length) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
   }
-  if (first.width * height > FULL_PAGE_MAX_STITCHED_DEVICE_PIXELS) return null;
-  const data = Buffer.allocUnsafe(first.width * height * 4);
-  let row = 0;
-  for (let i = 0; i < decoded.length; i++) {
-    const img = decoded[i]!;
-    img.data.copy(data, row * first.width * 4);
-    row += img.height;
-    decoded[i] = undefined as unknown as RgbaImage;
-  }
-  return { width: first.width, height, data };
+  return { width, height: totalHeight, data };
 }
 
 export interface FinalizedFullPage {

@@ -327,6 +327,17 @@ describe('Live script execution in simulated DOM sandbox (executable contract)',
     assert.strictEqual(res, true);
   });
 
+  it('runs buildFontSettleScript and resolves immediately when document.fonts.status is loaded', async () => {
+    const script = buildFontSettleScript(500);
+    const hangingPromise = new Promise<void>(() => {});
+    const t0 = Date.now();
+    const res = await runScriptInDom(script, {
+      document: { fonts: { status: 'loaded', ready: hangingPromise } },
+    });
+    assert.strictEqual(res, true);
+    assert.ok(Date.now() - t0 < 200, 'loaded fonts must resolve without waiting for timeout');
+  });
+
   it('runs buildFontSettleScript and times out when fonts do not resolve', async () => {
     const script = buildFontSettleScript(20);
     const hangingPromise = new Promise<void>(() => {});
