@@ -20,10 +20,97 @@ export const EFFORT_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh"
 const EFFORT_RANK = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 export const TIER_ORDER = ["mechanical", "standard", "deep"];
 export const COST_CLASSES = ["included", "paid"];
+export const WORKER_CLIS = ["omp", "agy"];
 const MODEL_ID = /^[A-Za-z0-9._/:~-]+$/;
 const DEFAULT_DATA_ROOT = "E:/Work/.antifan-data";
 
 const ANTHROPIC_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+
+/**
+ * Models `agy --model <id>` resolves directly (`agy models`, probed with `agy -p` on 01/12/2026): the effort is part of
+ * the id, so no --effort/--thinking flag goes with it. An id agy does not know makes `agy -i` fall back to
+ * "Orchestrator (Neon)" (a two-phase Neon XHigh planner + executor), which cost ~9 min per small round.
+ * Hydrogen is the fast family, Carbon the middle one, Neon the deepest.
+ */
+export const AGY_DEFAULT_CATALOG = Object.freeze({
+  models: [
+    {
+      id: "gemini-4-hydrogen-medium",
+      provider: "google",
+      cost: "included",
+      effort: "medium",
+      strengths: "fast Agy worker: mechanical edits, gates, reports, close/review rounds",
+    },
+    {
+      id: "gemini-4-hydrogen-high",
+      provider: "google",
+      cost: "included",
+      effort: "high",
+      strengths: "fast Agy worker that thinks more: scripted checks, sheet/dashboard rounds",
+    },
+    {
+      id: "gemini-4-carbon-medium",
+      provider: "google",
+      cost: "included",
+      effort: "medium",
+      strengths: "balanced Agy worker: small known-cause fixes",
+    },
+    {
+      id: "gemini-4-carbon-high",
+      provider: "google",
+      cost: "included",
+      effort: "high",
+      strengths: "standard Agy worker: targeted fixes, CSS/settings/script changes",
+    },
+    {
+      id: "gemini-4-neon-medium",
+      provider: "google",
+      cost: "included",
+      effort: "medium",
+      strengths: "balanced deep Agy worker: multi-file implementation and diagnosis",
+    },
+    {
+      id: "gemini-4-neon-high",
+      provider: "google",
+      cost: "included",
+      effort: "high",
+      strengths: "deep Agy worker: root-cause-unknown bugs, architecture, Kaizen work",
+    },
+    {
+      id: "gemini-4-neon-xhigh",
+      provider: "google",
+      cost: "included",
+      effort: "xhigh",
+      strengths: "deepest Agy worker: hardest root-cause bugs and architecture",
+    },
+    {
+      id: "gemini-pro-orchestrator-neon",
+      provider: "google",
+      cost: "included",
+      effort: "high",
+      strengths: "Orchestrator Neon: two-phase plan+execute, slowest per round; only for long multi-step work",
+    },
+    {
+      id: "gemini-pro-orchestrator",
+      provider: "google",
+      cost: "included",
+      effort: "high",
+      strengths: "Orchestrator Carbon: multi-step plan+execute work",
+    },
+    {
+      id: "gemini-pro-orchestrator-argon",
+      provider: "google",
+      cost: "included",
+      effort: "high",
+      strengths: "Orchestrator Argon: multi-step plan+execute work",
+    },
+  ],
+  tiers: {
+    mechanical: { model: "gemini-4-hydrogen-medium", effort: "medium", examples: "fast edits, gates, screenshots, close/review rounds" },
+    standard: { model: "gemini-4-carbon-high", effort: "high", examples: "known-cause fixes, targeted script/CSS/settings changes" },
+    deep: { model: "gemini-4-neon-high", effort: "high", examples: "deep diagnosis, multi-module Kaizen, root-cause-unknown bugs" },
+  },
+});
 
 /** Thinking levels per model as `omp models find` lists them on this machine (30/11/2026). */
 export const DEFAULT_CATALOG = Object.freeze({
@@ -268,6 +355,69 @@ export function resolveChoice({ catalog, kind, tier, model, effort, reason, sugg
       choice.cost === "paid"
         ? `${choice.model} is paid per use while the Anthropic models are included in the plan: pick an included one, or pass --reason "<why this round needs the paid model>" (stored on the round)`
         : `${choice.model} is not in the model catalog (${catalog.file}), so its cost is unknown: pass --reason "<why this model>" (stored on the round), or add it to the catalog with its cost`,
+      listing,
+    );
+  }
+  if (why) choice.reason = why;
+  return { ok: true, choice };
+}
+
+/**
+ * Resolve model choice for `--cli agy` without forcing Anthropic models or OMP `--thinking` levels.
+ * Agy encodes reasoning effort in the model id (`*-medium`, `*-high`); `--tier` maps to AGY_DEFAULT_CATALOG.tiers,
+ * and `--model <id>` accepts any Gemini model in AGY_DEFAULT_CATALOG as included (no --reason required).
+ */
+export function resolveAgyChoice({ kind, tier, model, effort, reason }) {
+  const work = kind === "work" || kind === "followup";
+  const listing = {
+    cli: "agy",
+    tiers: TIER_ORDER.map((t) => {
+      const x = AGY_DEFAULT_CATALOG.tiers[t];
+      return `${t}: ${x.model} (included) - ${x.examples}`;
+    }),
+    models: AGY_DEFAULT_CATALOG.models.map((m) => `${m.id} (${m.cost})`),
+  };
+  if (tier !== undefined && !TIER_ORDER.includes(String(tier))) {
+    return fail("USAGE", `--tier must be ${TIER_ORDER.join(", ")}`, listing);
+  }
+  const level = effort === undefined ? undefined : String(effort).toLowerCase();
+  if (level !== undefined && !EFFORT_LEVELS.includes(level)) {
+    return fail("USAGE", `--effort ${String(effort)} is not a known effort level (${EFFORT_LEVELS.join(", ")})`, listing);
+  }
+  const raw = model === undefined ? null : String(model);
+  const modelId = raw === null ? null : stripThinkingLevel(raw);
+  if (raw !== null && (!modelId || modelId.startsWith("-") || !MODEL_ID.test(modelId))) {
+    return fail("USAGE", `--model "${raw}" is not a plain model id: pass one like gemini-4-neon-high (no spaces, quotes or flags around it)`, listing);
+  }
+  const suffixLevel = raw === null ? null : thinkingLevelOf(raw);
+  const suffixEffort = EFFORT_LEVELS.includes(suffixLevel) ? suffixLevel : null;
+  let picked = null;
+  if (tier !== undefined) picked = { tier: String(tier), tierSource: "flag" };
+  else if (!work) picked = { tier: "mechanical", tierSource: "kind-default" };
+  if (!picked && model === undefined) {
+    const included = AGY_DEFAULT_CATALOG.models.map((m) => m.id).join(", ");
+    return fail(
+      "USAGE",
+      `pick the agy worker's model: pass --tier ${TIER_ORDER.join("|")} or --model <id> (included Gemini models: ${included})`,
+      listing,
+    );
+  }
+  const choice = { tier: picked?.tier ?? null, tierSource: picked?.tierSource ?? null };
+  if (model !== undefined) Object.assign(choice, { model: modelId, modelSource: "flag" });
+  else Object.assign(choice, { model: AGY_DEFAULT_CATALOG.tiers[choice.tier].model, modelSource: "tier" });
+  const entry = AGY_DEFAULT_CATALOG.models.find((m) => m.id === choice.model) ?? null;
+  const nameEffort = /(?:^|-)(minimal|low|medium|high|xhigh|max)$/.exec(choice.model)?.[1] ?? null;
+  if (level !== undefined) Object.assign(choice, { effort: level, effortSource: "flag" });
+  else if (suffixEffort) Object.assign(choice, { effort: suffixEffort, effortSource: "model-suffix" });
+  else if (entry?.effort) Object.assign(choice, { effort: entry.effort, effortSource: nameEffort === entry.effort ? "model-name" : "catalog" });
+  else if (nameEffort) Object.assign(choice, { effort: nameEffort, effortSource: "model-name" });
+  else Object.assign(choice, { effort: null, effortSource: null });
+  choice.cost = entry?.cost ?? "unknown";
+  const why = oneLine(reason);
+  if (choice.cost !== "included" && !why) {
+    return fail(
+      "USAGE",
+      `${choice.model} is not in the built-in agy model list (${AGY_DEFAULT_CATALOG.models.map((m) => m.id).join(", ")}), so its cost is unknown: pass --reason "<why this model>" (stored on the round)`,
       listing,
     );
   }

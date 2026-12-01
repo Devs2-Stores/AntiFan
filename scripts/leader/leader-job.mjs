@@ -21,6 +21,8 @@ import { ingestOutcome, listPending } from "./learn.mjs";
 import { wrapUntrusted } from "./untrusted.mjs";
 import { defaultDirs, readRegistry } from "./fleet-watch.mjs";
 import { planReap } from "./reap-workers.mjs";
+import { parseFileList, collectOverlaps, groupOverlaps, gitToplevel, roundBase, normFile, DONE_STATES } from "./file-overlap.mjs";
+import { workerTranscriptText } from "./worker-status.mjs";
 import { nudgeEnter } from "./worker-nudge.mjs";
 
 let nudgeImpl = (terminal) => nudgeEnter(terminal);
@@ -30,7 +32,7 @@ export function setNudgeImpl(fn) {
 }
 import { crossCheckRound } from "./evidence-xcheck.mjs";
 import { blockWarning, defaultAuthDb, defaultConfigFile, isIdeSuffixRoute, providerBlock, resolveWorkerModel } from "./worker-model.mjs";
-import { catalogEntry, catalogFile, EFFORT_LEVELS, escalateTier, failSuggestion, loadCatalog, paneChoice, resolveChoice, TIER_ORDER } from "./worker-catalog.mjs";
+import { AGY_DEFAULT_CATALOG, catalogEntry, catalogFile, EFFORT_LEVELS, escalateTier, failSuggestion, loadCatalog, paneChoice, resolveAgyChoice, resolveChoice, TIER_ORDER, WORKER_CLIS } from "./worker-catalog.mjs";
 import { evidenceRecord, evidenceRefusals, loadEvidence, ownerQuoteProblem, scanCliApprovals } from "./qa-gates.mjs";
 import { index as shopFolderIndex } from "./shop-folder-index.mjs";
 import { workerTurnState } from "./worker-status.mjs";
@@ -125,7 +127,7 @@ Commands
        Put the task text into the round-1 prompt skeleton (replaces its {{TASK}} marker; refused once a round exists
        or the marker is gone). --customer-file holds customer-written text (dashboard message, devNote, comments): it
        is fenced by untrusted.mjs and placed before the task text, so the Leader never assembles a prompt by hand.
-  dispatch --job DIR --worker TERMINAL [--prompt FILE] [--kind work|followup|close|review]
+  dispatch --job DIR --worker TERMINAL [--prompt FILE] [--kind work|followup|close|review] [--cli omp|agy]
        [--tier mechanical|standard|deep] [--model ID] [--effort LEVEL] [--reason "<why>"]
        [--mode auto|fresh|followup] [--cwd DIR] [--skip-token-probe --reason "<why>"] [--owner-quote "<owner's words>"]
        [--allow-busy] [--allow-low-memory] [--allow-low-disk] [--allow-no-owner] [--allow-extra-round --reason "<text>"]
@@ -710,6 +712,92 @@ function shopFolders(shop) {
 const multiBind = (folders) => new Set(folders.map((f) => f.themeId)).size > 1;
 const sameFolder = (a, b) => fwd(path.resolve(a)).toLowerCase().replace(/\/+$/, "") === fwd(path.resolve(b)).toLowerCase().replace(/\/+$/, "");
 
+function normWinTrustPath(p) {
+  const s = path.win32.resolve(String(p));
+  return /^[A-Za-z]:\\$/.test(s) ? s : s.replace(/\\+$/, "");
+}
+
+/**
+ * Ensure `cwd` (and its `realpathSync` target) is present in `trustedWorkspaces` of Agy's settings.json
+ * so a freshly launched `agy` worker never blocks on "Do you trust the contents of this project?".
+ * Supports `AGY_SETTINGS_PATH` for isolated tests; preserves all other fields and writes atomically.
+ */
+export function ensureAgyTrustedWorkspace(cwd, env = process.env) {
+  if (typeof cwd !== "string" || !cwd.trim()) return { ok: false, skipped: true };
+  const settingsPath = env.AGY_SETTINGS_PATH?.trim()
+    ? path.resolve(env.AGY_SETTINGS_PATH.trim())
+    : path.join(os.homedir(), ".gemini", "antigravity-cli", "settings.json");
+
+  const candidates = [];
+  const pushUnique = (val) => {
+    const norm = normWinTrustPath(val);
+    const key = norm.toLowerCase();
+    if (!candidates.some((c) => c.toLowerCase() === key)) candidates.push(norm);
+  };
+  pushUnique(cwd);
+  try {
+    const real = fs.realpathSync.native ? fs.realpathSync.native(cwd) : fs.realpathSync(cwd);
+    pushUnique(real);
+  } catch {
+    // keep resolved cwd only when realpath fails
+  }
+
+  let data = {};
+  try {
+    const rawText = fs.readFileSync(settingsPath, "utf8");
+    const parsed = JSON.parse(rawText);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, error: `trustedWorkspaces: ${fwd(settingsPath)} is not a JSON object` };
+    }
+    data = parsed;
+  } catch (e) {
+    if (e?.code !== "ENOENT") {
+      return { ok: false, error: `trustedWorkspaces: cannot read ${fwd(settingsPath)}: ${e.message}` };
+    }
+  }
+
+  const existing = Array.isArray(data.trustedWorkspaces) ? data.trustedWorkspaces : [];
+  const normKey = (v) => String(v).replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+  const seen = new Set(existing.map(normKey));
+  const added = [];
+  const next = [...existing];
+  for (const c of candidates) {
+    const k = normKey(c);
+    if (!seen.has(k)) {
+      seen.add(k);
+      next.push(c);
+      added.push(c);
+    }
+  }
+  if (added.length > 0) {
+    fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+    data.trustedWorkspaces = next;
+    writeJsonAtomic(settingsPath, data);
+  }
+  return { ok: true, path: fwd(settingsPath), added, trusted: candidates };
+}
+
+/**
+ * Mark `worker` with `cli: "agy"` in leader-terminals.json if it is already registered, so Main's
+ * `terminal_write { message }` recognizes the pane as an Agy worker without requiring an OMP run file.
+ */
+function markAgyWorkerInRegistry(worker, env = process.env) {
+  try {
+    const configDir = env.ANTIFAN_CONFIG_DIR || path.join(env.ANTIFAN_DATA_ROOT || DEFAULT_DATA_ROOT, "config");
+    const file = path.join(configDir, "leader-terminals.json");
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (!parsed || typeof parsed !== "object" || !parsed.workers || typeof parsed.workers !== "object") return false;
+    const rec = parsed.workers[worker];
+    if (!rec || typeof rec !== "object") return false;
+    if (rec.cli === "agy") return true;
+    parsed.workers[worker] = { ...rec, cli: "agy" };
+    writeJsonAtomic(file, parsed);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** One line naming every bound folder of the shop, and which one a round is about to use: Zesta had two, the Leader saw one and told a worker to create a third. */
 function shopFolderWarning(shop, folders, cwd) {
   const list = folders.map((f) => `${f.path} (theme ${f.themeId}${f.themeName ? ` "${f.themeName}"` : ""}, org ${f.orgId ?? "?"})`).join("; ");
@@ -1033,7 +1121,20 @@ function runTokenProbe(cwd) {
 }
 
 /** The worker model catalog in force (worker-catalog.mjs merged with this machine's file): what the Leader chooses from. */
-function cmdModels() {
+function cmdModels(flags) {
+  const cli = String(one(flags, "cli") || "omp").toLowerCase();
+  if (!WORKER_CLIS.includes(cli)) throw new CliError(EXIT.USAGE, `--cli must be ${WORKER_CLIS.join(" or ")}`);
+  if (cli === "agy") {
+    emit({
+      cmd: "models",
+      ok: true,
+      cli: "agy",
+      tiers: TIER_ORDER.map((name) => ({ name, ...AGY_DEFAULT_CATALOG.tiers[name], cost: "included" })),
+      models: AGY_DEFAULT_CATALOG.models,
+      note: "Agy CLI encodes effort in the Gemini model id; dispatch with --cli agy --model <id> (or --tier NAME)",
+    });
+    return EXIT.OK;
+  }
   let catalog;
   try {
     catalog = loadCatalog();
@@ -1060,6 +1161,9 @@ async function cmdDispatch(flags) {
   const n = job.rounds.length + 1;
   const kind = one(flags, "kind") || (n === 1 ? "work" : "followup");
   if (!["work", "followup", "close", "review"].includes(kind)) throw new CliError(EXIT.USAGE, "--kind must be work, followup, close or review");
+  const cli = String(one(flags, "cli") || "omp").toLowerCase();
+  if (!WORKER_CLIS.includes(cli)) throw new CliError(EXIT.USAGE, `--cli must be ${WORKER_CLIS.join(" or ")}`);
+  const isAgy = cli === "agy";
   if (job.subject.kind === "adhoc" && (kind === "close" || kind === "review")) {
     throw new CliError(EXIT.REFUSED, `an ad-hoc job has no ${kind} round (no dashboard Stage to close, no issue to review): verify with record --kind adhoc, then close`);
   }
@@ -1154,22 +1258,27 @@ async function cmdDispatch(flags) {
   // so there the round names the tier it needs and the fit is only warned about. Close and review rounds may still run
   // on a 9router/cc model: only a round doing the work would fail at every tool (that route names every MCP tool with
   // an _ide suffix the runtime rejects).
-  let mode = one(flags, "mode") || "auto";
+  const prevAgyOnWorker = isAgy ? [...job.rounds].reverse().find((r) => r.worker?.terminal === worker && r.worker?.cli === "agy" && !r.deadAt) ?? null : null;
+  let mode = one(flags, "mode") || (isAgy ? (kind === "followup" && prevAgyOnWorker ? "followup" : "fresh") : "auto");
   if (!["auto", "fresh", "followup"].includes(mode)) throw new CliError(EXIT.USAGE, "--mode must be auto, fresh or followup");
-  if (mode === "auto") mode = run && run.ompSessionId && run.state !== "ended" ? "followup" : "fresh";
+  if (mode === "auto") mode = isAgy ? (prevAgyOnWorker ? "followup" : "fresh") : run && run.ompSessionId && run.state !== "ended" ? "followup" : "fresh";
   const work = kind === "work" || kind === "followup";
   const configFile = defaultConfigFile();
-  const workerModel = mode === "fresh" ? null : resolveWorkerModel({ run, sessionsDir: one(flags, "sessions-dir") || defaultSessionsDir(), configFile });
-  let catalog;
-  try {
-    catalog = loadCatalog();
-  } catch (e) {
-    throw new CliError(EXIT.USAGE, e.message, { catalog: fwd(catalogFile()) });
+  const workerModel = isAgy || mode === "fresh" ? null : resolveWorkerModel({ run, sessionsDir: one(flags, "sessions-dir") || defaultSessionsDir(), configFile });
+  let catalog = null;
+  if (!isAgy) {
+    try {
+      catalog = loadCatalog();
+    } catch (e) {
+      throw new CliError(EXIT.USAGE, e.message, { catalog: fwd(catalogFile()) });
+    }
   }
-  const afterFail = work ? failSuggestion(catalog, job) : null;
+  const afterFail = !isAgy && work ? failSuggestion(catalog, job) : null;
   const asked = { tier: one(flags, "tier"), model: one(flags, "model"), effort: one(flags, "effort"), reason: one(flags, "reason") };
-  const choiceForm = `node ${fwd(path.join(HERE, "leader-job.mjs"))} dispatch --job ${fwd(dir)} --worker ${worker} --kind ${kind} --tier ${TIER_ORDER.join("|")} [--effort LEVEL] [--reason "<why>"]   (or --model ID --effort LEVEL on a fresh pane; the models command lists the catalog)`;
-  if (mode !== "fresh" && (asked.model !== undefined || asked.effort !== undefined)) {
+  const choiceForm = isAgy
+    ? `node ${fwd(path.join(HERE, "leader-job.mjs"))} dispatch --job ${fwd(dir)} --worker ${worker} --kind ${kind} --cli agy --model gemini-4-neon-high   (or --tier ${TIER_ORDER.join("|")}; models --cli agy lists Gemini models)`
+    : `node ${fwd(path.join(HERE, "leader-job.mjs"))} dispatch --job ${fwd(dir)} --worker ${worker} --kind ${kind} --tier ${TIER_ORDER.join("|")} [--effort LEVEL] [--reason "<why>"]   (or --model ID --effort LEVEL on a fresh pane; the models command lists the catalog)`;
+  if (!isAgy && mode !== "fresh" && (asked.model !== undefined || asked.effort !== undefined)) {
     const named = [asked.model !== undefined ? `--model ${String(asked.model)}` : null, asked.effort !== undefined ? `--effort ${String(asked.effort)}` : null].filter(Boolean);
     throw new CliError(
       EXIT.USAGE,
@@ -1177,17 +1286,40 @@ async function cmdDispatch(flags) {
       { next: choiceForm },
     );
   }
-  const picked =
-    mode === "fresh"
-      ? resolveChoice({ catalog, kind, ...asked, suggestion: afterFail })
-      : paneChoice({ catalog, kind, tier: asked.tier, reason: asked.reason, suggestion: afterFail, pane: workerModel, worker });
+  let picked;
+  if (isAgy && mode === "followup" && asked.model === undefined && asked.tier === undefined && prevAgyOnWorker?.worker?.model) {
+    const level = asked.effort === undefined ? undefined : String(asked.effort).toLowerCase();
+    if (level !== undefined && !EFFORT_LEVELS.includes(level)) {
+      throw new CliError(EXIT.USAGE, `--effort ${String(asked.effort)} is not a known effort level (${EFFORT_LEVELS.join(", ")})`, { next: choiceForm });
+    }
+    const prev = prevAgyOnWorker.worker;
+    picked = {
+      ok: true,
+      choice: {
+        tier: prev.tier ?? null,
+        tierSource: prev.tierSource ?? null,
+        model: prev.model,
+        modelSource: "pane",
+        effort: level ?? prev.effort ?? null,
+        effortSource: level !== undefined ? "flag" : prev.effortSource ?? null,
+        cost: prev.cost ?? "included",
+        ...(asked.reason ? { reason: String(asked.reason).replace(/\s+/g, " ").trim() } : prev.reason ? { reason: prev.reason } : {}),
+      },
+    };
+  } else {
+    picked = isAgy
+      ? resolveAgyChoice({ kind, ...asked })
+      : mode === "fresh"
+        ? resolveChoice({ catalog, kind, ...asked, suggestion: afterFail })
+        : paneChoice({ catalog, kind, tier: asked.tier, reason: asked.reason, suggestion: afterFail, pane: workerModel, worker });
+  }
   if (!picked.ok) throw new CliError(EXIT.USAGE, picked.message, { ...picked.extra, ...(afterFail ? { afterFail } : {}), next: choiceForm });
-  const authDb = defaultAuthDb(configFile);
-  const ideRefused = (model) => work && one(flags, "allow-ide-suffix-model") !== true && isIdeSuffixRoute(model);
+  const authDb = isAgy ? null : defaultAuthDb(configFile);
+  const ideRefused = (model) => !isAgy && work && one(flags, "allow-ide-suffix-model") !== true && isIdeSuffixRoute(model);
   // A tier-picked model that cannot serve moves up a tier on its own; a model the Leader named is never swapped, and
   // escalation never climbs into a paid model (worker-catalog.mjs escalateTier).
   const choice =
-    mode === "fresh"
+    !isAgy && mode === "fresh"
       ? escalateTier(catalog, picked.choice, (model) => {
           if (ideRefused(model)) return `${model} is on the 9router/cc route, whose _ide tool names the runtime rejects`;
           const blocked = providerBlock(authDb, model);
@@ -1214,7 +1346,7 @@ async function cmdDispatch(flags) {
       },
     );
   }
-  const workerModelBlock = roundModel ? providerBlock(authDb, roundModel) : null;
+  const workerModelBlock = !isAgy && roundModel ? providerBlock(authDb, roundModel) : null;
   const block = workerModelBlock ? blockWarning(workerModelBlock) : null;
   if (block) process.stderr.write(`warning: ${block.note}\n`);
   if (!roundModel) process.stderr.write(`note: model: unknown for worker ${worker} (no OMP transcript and no modelRoles.default in ${fwd(configFile)}); the round continues\n`);
@@ -1240,6 +1372,7 @@ async function cmdDispatch(flags) {
   for (const warning of choice.warnings ?? []) process.stderr.write(`warning: ${warning}\n`);
   if (choice.cost === "paid" && choice.reason) process.stderr.write(`note: ${choice.model} is paid per use; the reason is stored on the round: ${choice.reason}\n`);
   const workerChoice = {
+    ...(isAgy ? { cli: "agy" } : {}),
     model: roundModel,
     modelSource: choice.modelSource,
     tier: choice.tier,
@@ -1366,7 +1499,49 @@ async function cmdDispatch(flags) {
   if (rendered !== text) fs.writeFileSync(promptPath, rendered);
 
   const followupText = `Đọc ${promptPath} rồi làm theo đúng hướng dẫn trong đó (ghi report vào ${reportPath}).`;
-  const input = mode === "fresh" ? `omp --model ${choice.model} --thinking ${choice.effort} "@${promptPath}"\r` : `${followupText}\r`;
+  const agyPrompt = `Đọc và thực hiện toàn bộ yêu cầu trong file ${promptPath}, ghi báo cáo đầy đủ vào ${reportPath} rồi kết thúc.`;
+  const agyTrust = isAgy && themeCwd ? ensureAgyTrustedWorkspace(themeCwd) : null;
+  if (agyTrust && !agyTrust.ok && !agyTrust.skipped) {
+    process.stderr.write(`warning: ${agyTrust.error}\n`);
+  }
+  if (isAgy) markAgyWorkerInRegistry(worker);
+  let launcherPath = null;
+  let input;
+  if (mode === "fresh") {
+    if (isAgy) {
+      const psSingle = (s) => `'${String(s).replace(/'/g, "''")}'`;
+      launcherPath = fwd(path.join(dir, `launch-r${n}.ps1`));
+      const psBody = [
+        `$ErrorActionPreference = 'Stop'`,
+        // Self-trust the pane cwd so agy never blocks on "Do you trust the contents of this project?":
+        // trust entries are exact-path only (no inheritance), so every new workspace must be written
+        // into settings.json trustedWorkspaces before agy starts. Best-effort: a failure here must not
+        // stop the launch (agy then shows the dialog, same as before).
+        `try {`,
+        `  $st = Join-Path $env:USERPROFILE '.gemini\\antigravity-cli\\settings.json'`,
+        `  if (Test-Path $st) {`,
+        `    $j = Get-Content $st -Raw | ConvertFrom-Json`,
+        `    $cw = (Get-Location).Path.TrimEnd('\\')`,
+        `    $lst = @(); if ($j.PSObject.Properties['trustedWorkspaces']) { $lst = @($j.trustedWorkspaces | ForEach-Object { "$_" }) }`,
+        `    $has = $false; foreach ($en in $lst) { if ($en.TrimEnd('\\') -ieq $cw) { $has = $true; break } }`,
+        `    if (-not $has) {`,
+        `      $nxt = @($lst) + $cw`,
+        `      if ($j.PSObject.Properties['trustedWorkspaces']) { $j.trustedWorkspaces = $nxt } else { $j | Add-Member -NotePropertyName trustedWorkspaces -NotePropertyValue $nxt }`,
+        `      [System.IO.File]::WriteAllText($st, ($j | ConvertTo-Json -Depth 30))`,
+        `    }`,
+        `  }`,
+        `} catch {}`,
+        `& agy --model ${psSingle(choice.model)} --dangerously-skip-permissions -i ${psSingle(agyPrompt)}`,
+        ``,
+      ].join(`\r\n`);
+      fs.writeFileSync(launcherPath, `\uFEFF${psBody}`, "utf8");
+      input = `& "${launcherPath}"\r`;
+    } else {
+      input = `omp --model ${choice.model} --thinking ${choice.effort} "@${promptPath}"\r`;
+    }
+  } else {
+    input = `${followupText}\r`;
+  }
   const preOmp = run?.ompSessionId ?? null;
   const round = {
     n,
@@ -1422,6 +1597,8 @@ async function cmdDispatch(flags) {
     ...(block ? { providerBlock: block } : {}),
     state: job.state,
     input,
+    ...(launcherPath ? { launcherPath } : {}),
+    ...(agyTrust?.added?.length ? { trustedWorkspacesAdded: agyTrust.added } : {}),
     ...(mode === "followup" ? { message: followupText } : {}),
     promptPath,
     reportPath,
@@ -1448,6 +1625,7 @@ async function cmdDispatch(flags) {
       ? {
           ...(replaced.length ? { closeNow: replaced.filter((w) => w.runState !== "running").map((w) => w.terminal), replacedStillRunning: replaced.filter((w) => w.runState === "running").map((w) => w.terminal) } : {}),
           note: [
+            launcherPath ? `Agy launcher written to ${launcherPath}; send input via terminal.write {input} (single-line PowerShell call, no >> stall)` : null,
             mode === "followup" ? "this worker already runs the agent CLI: pass message (not input) to terminal.write; input is for a shell pane" : null,
             replaced.length ? "earlier workers of this job are still open and nobody needs them: terminal.close {sessionId, removeMintedProject:true} each one in closeNow now, a replacedStillRunning one once it settles" : null,
           ].filter(Boolean).join("; "),
@@ -1483,8 +1661,139 @@ export function judgeRound(round, run, live = null, now = Date.now(), undelivere
   return why ? { kind: "undelivered", why } : verdict;
 }
 
-async function cmdWait(flags) {
-  const { dir } = loadJob(flags);
+const AGY_REPORT_WRITE_GRACE_MS = 2_000;
+
+/**
+ * Inspect an Agy worker's report file (Agy workers write no OMP run file): checks freshness vs dispatchedAt,
+ * reads line 1 `STATUS: ...`, and parses the `leader-report/1` JSON block to avoid settling on a half-written file.
+ */
+export function inspectAgyReport(job, round, now = Date.now()) {
+  const empty = { exists: false, fresh: false, mtimeMs: null, headStatus: null, status: null, complete: false, writing: false };
+  if (typeof round?.reportPath !== "string" || !round.reportPath) return empty;
+  let st;
+  let text;
+  try {
+    st = fs.statSync(round.reportPath);
+    if (!st.isFile()) return empty;
+    text = fs.readFileSync(round.reportPath, "utf8");
+  } catch {
+    return empty;
+  }
+  const fresh = typeof round.dispatchedAt !== "number" || st.mtimeMs >= round.dispatchedAt;
+  if (!fresh) return { ...empty, exists: true, mtimeMs: st.mtimeMs };
+  const clean = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  const firstLine = clean.split(/\r?\n/, 1)[0] ?? "";
+  const headMatch = /^STATUS:\s*([A-Za-z_]+)/.exec(firstLine);
+  const headStatus = headMatch ? headMatch[1].toUpperCase() : null;
+  const parsed = parseReport(text);
+  const j = parsed.json;
+  const complete =
+    parsed.errors.length === 0 &&
+    parsed.status !== null &&
+    j !== null &&
+    typeof j === "object" &&
+    !Array.isArray(j) &&
+    j.schema === "leader-report/1" &&
+    j.job === job.job &&
+    j.round === round.n &&
+    (j.status === undefined || j.status === parsed.status);
+  const writing = !complete && now - st.mtimeMs < AGY_REPORT_WRITE_GRACE_MS;
+  return { exists: true, fresh: true, mtimeMs: st.mtimeMs, headStatus, status: parsed.status, complete, writing };
+}
+
+/** Latest activity timestamp (ms) of an Agy round: its dispatchedAt, fresh report mtime, or other artifacts in dir (excluding job.json, snapshots, and prompts). */
+function agyLastActivityAt(dir, round, reportInfo) {
+  let latest = typeof round.dispatchedAt === "number" ? round.dispatchedAt : 0;
+  if (reportInfo?.fresh && typeof reportInfo.mtimeMs === "number") latest = Math.max(latest, reportInfo.mtimeMs);
+  const promptName = typeof round.promptPath === "string" ? path.basename(round.promptPath) : null;
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      if (name === "job.json" || name.startsWith("job.json.tmp-") || name === "snapshot-before.csv" || name.endsWith(".prompt.md") || /^launch-r\d+\.ps1$/.test(name) || name === promptName) continue;
+      try {
+        const st = fs.statSync(path.join(dir, name));
+        if (st.isFile() && st.mtimeMs > latest) latest = st.mtimeMs;
+      } catch {}
+    }
+  } catch {}
+  return latest;
+}
+
+/** Registry liveness for an Agy terminal: "alive", "gone", or "unknown" when leader-terminals.json cannot be read. */
+function agyTerminalRegistryState(terminal) {
+  const registry = readLeaderRegistry();
+  if (!registry || typeof registry !== "object") return "unknown";
+  const hasWorkers = registry.workers && typeof registry.workers === "object";
+  const hasTerminals = Array.isArray(registry.terminals);
+  if (!hasWorkers && !hasTerminals) return "unknown";
+  if (hasWorkers && Object.hasOwn(registry.workers, terminal)) return "alive";
+  if (hasTerminals && registry.terminals.includes(terminal)) return "alive";
+  return "gone";
+}
+
+/**
+ * "Two workers, one file" as FACT, not declaration: the union of open jobs' declared `--files` and the edit/write/ast_edit
+ * calls their transcripts show since each round was dispatched (file-overlap.mjs). Used only for output fields
+ * (wait, status, validate-report): a slow or unreadable transcript yields nothing, never a failed command.
+ */
+function leaderOverlaps(leader, flags, runsDir = runsDirOf(flags), extraFiles = null) {
+  if (!leader) return [];
+  try {
+    const sessionsDir = one(flags, "sessions-dir") || defaultSessionsDir();
+    return collectOverlaps({ jobs: readLeaderJobs(leader), readRunFile: (t) => readRun(runsDir, t), transcriptFor: (run) => workerTranscriptText(run, sessionsDir), extraFiles });
+  } catch {
+    return [];
+  }
+}
+
+/** The `overlaps` spread for one job's wait/status row: only groups that name this job. */
+function overlapsField(job, flags, runsDir = runsDirOf(flags)) {
+  const o = leaderOverlaps(job.leader?.terminal, flags, runsDir).filter((g) => g.jobs.includes(job.job));
+  return o.length ? { overlaps: o } : {};
+}
+
+export function leaderWaiterFile(leader, env = process.env) {
+  const dataRoot = path.resolve(env.ANTIFAN_DATA_ROOT?.trim() || DEFAULT_DATA_ROOT);
+  return path.join(dataRoot, "runtime", "leader-waiters", `${validTerminalId(leader, "leader")}.json`);
+}
+
+function registerLeaderWaiter(leader, cmd) {
+  if (typeof leader !== "string" || !/^[A-Za-z0-9._-]+$/.test(leader)) return () => {};
+  const file = leaderWaiterFile(leader);
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    writeJsonAtomic(file, { pid: process.pid, leader, startedAt: Date.now(), cmd });
+  } catch {
+    return () => {};
+  }
+  let cleaned = false;
+  const removeOwnWaiter = () => {
+    try {
+      const cur = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (cur?.pid === process.pid) fs.rmSync(file, { force: true });
+    } catch {}
+  };
+  const onSigInt = () => {
+    cleanup();
+    process.exit(130);
+  };
+  const onSigTerm = () => {
+    cleanup();
+    process.exit(143);
+  };
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    process.off("SIGINT", onSigInt);
+    process.off("SIGTERM", onSigTerm);
+    removeOwnWaiter();
+  };
+  process.on("SIGINT", onSigInt);
+  process.on("SIGTERM", onSigTerm);
+  return cleanup;
+}
+
+async function cmdWait(flags, opts = {}) {
+  const { dir, job: initialJob } = loadJob(flags);
   const runsDir = runsDirOf(flags);
   const sessionsDir = one(flags, "sessions-dir") || defaultSessionsDir();
   const pollMs = Math.max(10, Number(one(flags, "poll-ms") || FALLBACK_TICK_MS));
@@ -1500,7 +1809,10 @@ async function cmdWait(flags) {
   // Round n -> earliest time its stall can be due: a sign of life only moves it later, so the transcript scan runs once per due time.
   const stallDueAt = new Map();
   const started = Date.now();
-  for (;;) {
+  const waiterLeader = !opts.skipWaiter ? (one(flags, "leader") || process.env.ANTIFAN_TERMINAL_SESSION_ID?.trim() || initialJob.leader?.terminal || null) : null;
+  const cleanupWaiter = waiterLeader ? registerLeaderWaiter(waiterLeader, "wait") : () => {};
+  try {
+    for (;;) {
     const { dir: jobDir, job } = loadJob(flags);
     const parked = new Set(job.rounds.filter((r) => r.deadAt && r.undelivered).map((r) => r.n));
     if (parked.size) reviveUndelivered(jobDir, job, runsDir);
@@ -1520,6 +1832,76 @@ async function cmdWait(flags) {
     }
     let changed = false;
     for (const r of open) {
+      if (r.worker?.cli === "agy") {
+        const now = Date.now();
+        const info = inspectAgyReport(job, r, now);
+        if (info.fresh && info.headStatus === "NEEDS_INPUT" && r.kind !== "review" && r.earlyNeedsMtime !== info.mtimeMs) {
+          r.earlyNeedsMtime = info.mtimeMs;
+          saveJob(dir, job);
+          emit({
+            cmd: "wait",
+            event: "needs-input",
+            job: job.job,
+            round: r.n,
+            worker: r.worker.terminal,
+            cli: "agy",
+            lastTool: null,
+            reason: info.complete ? "agy worker report STATUS: NEEDS_INPUT" : "report line 1 is STATUS: NEEDS_INPUT (agy worker running)",
+            ask: null,
+            early: !info.complete,
+          });
+          return EXIT.NEEDS_INPUT;
+        }
+        if (info.complete) {
+          r.settledAt = now;
+          r.settleRun = { state: "agy-report", cli: "agy", runSeq: null, lastEventAt: info.mtimeMs };
+          changed = true;
+          emit({ cmd: "wait", event: "round-settled", job: job.job, round: r.n, worker: r.worker.terminal, cli: "agy", runState: "agy-report", runSeq: null, settledAt: r.settledAt, ...overlapsField(job, flags, runsDir) });
+          continue;
+        }
+        if (info.writing) continue;
+        const lastAt = agyLastActivityAt(dir, r, info);
+        const quiet = Math.max(0, now - lastAt);
+        const termState = agyTerminalRegistryState(r.worker.terminal);
+        let deadWhy = null;
+        if (termState === "gone") {
+          deadWhy = `agy worker ${r.worker.terminal} is no longer in leader-terminals.json (terminal closed without valid report)`;
+        } else if (termState === "unknown" && quiet > staleMin * 60000) {
+          deadWhy = `agy worker ${r.worker.terminal}: no report or progress for ${Math.round(quiet / 60000)} min`;
+        }
+        if (deadWhy) {
+          r.deadAt = now;
+          r.deadWhy = deadWhy;
+          job.state = stateAfterFailure(job, r);
+          saveJob(dir, job);
+          emit({ cmd: "wait", event: "worker-dead", job: job.job, round: r.n, kind: r.kind, worker: r.worker.terminal, cli: "agy", why: deadWhy, runState: null, lastTool: null, state: job.state });
+          return EXIT.WORKER_DEAD;
+        }
+        if (stallMs > 0 && now >= Math.max(stallDueAt.get(r.n) ?? 0, (r.stallNoticeAt ?? 0) + stallMs)) {
+          if (quiet >= stallMs) {
+            r.stallNoticeAt = now;
+            saveJob(dir, job);
+            const silentMin = Math.floor(quiet / 60000);
+            emit({
+              cmd: "wait",
+              event: "stalled",
+              job: job.job,
+              round: r.n,
+              worker: r.worker.terminal,
+              cli: "agy",
+              silentMin,
+              lastTool: null,
+              lastEventAt: lastAt,
+              runState: null,
+              stallMin,
+              note: `agy worker has no report or progress for ${silentMin} min: inspect ${r.reportPath}, nudge or close it, then run wait again`,
+            });
+            return EXIT.STALLED;
+          }
+          stallDueAt.set(r.n, now + stallMs - quiet);
+        }
+        continue;
+      }
       const run = readRun(runsDir, r.worker.terminal);
       const live = run?.unreadable
         ? null
@@ -1621,7 +2003,14 @@ async function cmdWait(flags) {
       emit({ cmd: "wait", event: "timeout", job: job.job, pending: open.filter((r) => !r.settledAt).map((r) => ({ round: r.n, worker: r.worker.terminal })) });
       return EXIT.TIMEOUT;
     }
-    await nextRunChange(runsDir, { fallbackMs: pollMs, names: new Set(open.map((r) => `${r.worker.terminal}.json`)) });
+    if (open.every((r) => r.worker?.cli === "agy")) {
+      await nextRunChange(dir, { fallbackMs: pollMs });
+    } else {
+      await nextRunChange(runsDir, { fallbackMs: pollMs, names: new Set(open.map((r) => `${r.worker.terminal}.json`)) });
+    }
+    }
+  } finally {
+    cleanupWaiter();
   }
 }
 
@@ -1644,42 +2033,47 @@ async function cmdWaitAny(flags) {
     emit({ cmd: "wait-any", event: "nothing-to-wait", leader });
     return EXIT.OK;
   }
-  const passthrough = ["timeout-min", "poll-ms", "stale-min", "undelivered-sec", "stall-min", "sessions-dir", "runs-dir"];
-  const watched = new Map();
-  const watchNew = () => {
-    for (const dir of dispatchedDirs()) {
-      if (watched.has(dir)) continue;
-      const sub = new Map([["job", [dir]]]);
-      for (const name of passthrough) if (flags.has(name)) sub.set(name, flags.get(name));
-      watched.set(dir, cmdWait(sub).then((code) => ({ dir, code })));
+  const cleanupWaiter = registerLeaderWaiter(leader, "wait-any");
+  try {
+    const passthrough = ["timeout-min", "poll-ms", "stale-min", "undelivered-sec", "stall-min", "sessions-dir", "runs-dir"];
+    const watched = new Map();
+    const watchNew = () => {
+      for (const dir of dispatchedDirs()) {
+        if (watched.has(dir)) continue;
+        const sub = new Map([["job", [dir]]]);
+        for (const name of passthrough) if (flags.has(name)) sub.set(name, flags.get(name));
+        watched.set(dir, cmdWait(sub, { skipWaiter: true }).then((code) => ({ dir, code })));
+      }
+    };
+    const rescanMs = Math.max(200, Math.min(5000, Number(one(flags, "poll-ms")) || 5000));
+    let first = null;
+    while (!first) {
+      watchNew();
+      first = await Promise.race([
+        ...watched.values(),
+        new Promise((resolve) => setTimeout(() => resolve(null), rescanMs)),
+      ]);
     }
-  };
-  const rescanMs = Math.max(200, Math.min(5000, Number(one(flags, "poll-ms")) || 5000));
-  let first = null;
-  while (!first) {
-    watchNew();
-    first = await Promise.race([
-      ...watched.values(),
-      new Promise((resolve) => setTimeout(() => resolve(null), rescanMs)),
-    ]);
+    const dirs = [...watched.keys()];
+    const runsDir = runsDirOf(flags);
+    const alsoReady = readLeaderJobs(leader)
+      .filter(({ dir }) => dir !== first.dir && path.resolve(dir) !== path.resolve(first.dir))
+      .filter(({ job }) => finishedUnsettled(job, runsDir) !== null)
+      .map(({ job }) => job.job);
+    emit({
+      cmd: "wait-any",
+      event: "first",
+      job: path.basename(first.dir),
+      jobDir: first.dir.replace(/\\/g, "/"),
+      exit: first.code,
+      stillWatching: dirs.length - 1,
+      alsoReady,
+      note: "handle this job now, then run wait-any again; alsoReady lists jobs whose worker already finished: run wait --job DIR for each",
+    });
+    return first.code;
+  } finally {
+    cleanupWaiter();
   }
-  const dirs = [...watched.keys()];
-  const runsDir = runsDirOf(flags);
-  const alsoReady = readLeaderJobs(leader)
-    .filter(({ dir }) => dir !== first.dir && path.resolve(dir) !== path.resolve(first.dir))
-    .filter(({ job }) => finishedUnsettled(job, runsDir) !== null)
-    .map(({ job }) => job.job);
-  emit({
-    cmd: "wait-any",
-    event: "first",
-    job: path.basename(first.dir),
-    jobDir: first.dir.replace(/\\/g, "/"),
-    exit: first.code,
-    stillWatching: dirs.length - 1,
-    alsoReady,
-    note: "handle this job now, then run wait-any again; alsoReady lists jobs whose worker already finished: run wait --job DIR for each",
-  });
-  return first.code;
 }
 
 function requiredKindsFor(round, json, job) {
@@ -1763,6 +2157,14 @@ export function reconcileSettled(dir, job, runsDir, now = Date.now()) {
   let changed = false;
   for (const r of job.rounds) {
     if (r.settledAt || r.deadAt) continue;
+    if (r.worker?.cli === "agy") {
+      const info = inspectAgyReport(job, r, now);
+      if (!info.complete) continue;
+      r.settledAt = now;
+      r.settleRun = { state: "agy-report", cli: "agy", runSeq: null, lastEventAt: info.mtimeMs };
+      changed = true;
+      continue;
+    }
     const run = readRun(runsDir, r.worker.terminal);
     if (!run || run.unreadable) continue;
     if (judgeRound(r, run, null, now).kind !== "settled") continue;
@@ -1898,6 +2300,12 @@ function cmdValidateReport(flags) {
       round.settleRun = { state: "recovered-report", runSeq: round.settleRun?.runSeq ?? null, lastEventAt: round.settleRun?.lastEventAt ?? null };
     } else if (round.deadAt) {
       errors.push(`round ${round.n} has no usable report: its worker died (${round.deadWhy ?? "no reason recorded"}) and the report it left does not pass the checks above; inspect its repo and dispatch a new round to a fresh worker`);
+    } else if (round.worker?.cli === "agy" && text !== null && errors.length === 0) {
+      // Agy workers do not write an OMP run-state file: a fresh report that passes every format/schema check settles the round.
+      round.settledAt = Date.now();
+      round.settleRun = { state: "agy-report", cli: "agy", runSeq: null, lastEventAt: reportMtimeMs ?? round.settledAt };
+    } else if (round.worker?.cli === "agy") {
+      errors.push(`round ${round.n} (agy worker ${round.worker.terminal}) has no complete valid report yet; wait for it to finish writing ${round.reportPath}`);
     } else {
       errors.push(unsettledRoundError(round, dir, readRun(runsDir, round.worker.terminal)));
     }
@@ -2194,9 +2602,21 @@ function cmdAnswer(flags) {
   // The answer is typed into a worker pane: a CLI command in it needs the same owner words as one in a follow-up prompt.
   const cliMentions = scanCliApprovals(text);
   const cliApproval = cliMentions.length ? requireOwnerQuote(flags, cliMentions, "the answer") : null;
-  const run = readRun(runsDirOf(flags), round.worker.terminal);
-  if (!run || run.unreadable) {
-    throw new CliError(EXIT.REFUSED, `worker ${round.worker.terminal} has no readable run file: start a fresh worker and dispatch --kind followup with the answer as its prompt`);
+  const isAgy = round.worker?.cli === "agy";
+  // An Agy worker writes no OMP run file: its pane is answered while the terminal is still open (the agy -i session waits
+  // there), and the round's freshness gate (dispatchedAt, below) makes wait ignore the old NEEDS_INPUT report.
+  const run = isAgy ? null : readRun(runsDirOf(flags), round.worker.terminal);
+  if (isAgy) {
+    if (agyTerminalRegistryState(round.worker.terminal) === "gone") {
+      throw new CliError(EXIT.REFUSED, `the Agy terminal ${round.worker.terminal} of round ${round.n} is closed: start a fresh worker and dispatch --kind followup with the answer as its prompt`);
+    }
+  } else {
+    if (!run || run.unreadable) {
+      throw new CliError(EXIT.REFUSED, `worker ${round.worker.terminal} has no readable run file: start a fresh worker and dispatch --kind followup with the answer as its prompt`);
+    }
+    if (run.state === "running") throw new CliError(EXIT.REFUSED, `worker ${round.worker.terminal} is still running round ${round.n}: wait for it to settle, then answer`);
+    if (run.state === "waiting_user") throw new CliError(EXIT.REFUSED, `worker ${round.worker.terminal} sits in an ask dialog: answer the dialog first (wait-workers.mjs --mine prints the keys), then answer the round`);
+    if (run.state === "ended") throw new CliError(EXIT.REFUSED, `the OMP of worker ${round.worker.terminal} has ended: start a fresh worker and dispatch --kind followup with the answer as its prompt`);
   }
   if (run.state === "running") throw new CliError(EXIT.REFUSED, `worker ${round.worker.terminal} is still running round ${round.n}: wait for it to settle, then answer`);
   if (run.state === "waiting_user") throw new CliError(EXIT.REFUSED, `worker ${round.worker.terminal} sits in an ask dialog: answer the dialog first (wait-workers.mjs --mine prints the keys), then answer the round`);
@@ -2206,9 +2626,11 @@ function cmdAnswer(flags) {
   round.answer = { at: now, text, choice, question, options, ...(report.needsInput?.onlyUser ? { onlyUser: true, reasons: report.needsInput.reasons ?? [] } : {}) };
   job.answers = [...(Array.isArray(job.answers) ? job.answers : []), { round: round.n, at: now, text, choice }];
   if (cliApproval) job.approvals = [...(Array.isArray(job.approvals) ? job.approvals : []), { at: now, via: "answer", round: round.n, ...cliApproval }];
-  // Reopen the same round: the worker's next turn counts as this round's turn (a new run after the current runSeq).
-  round.preOmpSessionId = run.ompSessionId ?? round.preOmpSessionId;
-  round.preRunSeq = typeof run.runSeq === "number" ? run.runSeq : 0;
+  // Reopen the same round: the worker's next turn counts as this round's turn (a new run after the current runSeq; for Agy a report written after now).
+  if (!isAgy) {
+    round.preOmpSessionId = run.ompSessionId ?? round.preOmpSessionId;
+    round.preRunSeq = typeof run.runSeq === "number" ? run.runSeq : 0;
+  }
   round.dispatchedAt = now;
   delete round.settledAt;
   delete round.settleRun;
@@ -2223,10 +2645,13 @@ function cmdAnswer(flags) {
     job: job.job,
     round: round.n,
     worker: round.worker.terminal,
+    ...(isAgy ? { cli: "agy" } : {}),
     state: job.state,
     choice,
     message,
-    note: `terminal.write {message} to worker ${round.worker.terminal} now (no trailing control characters), then run wait --job ${fwd(dir)}`,
+    note: isAgy
+      ? `terminal.write {message} to Agy worker ${round.worker.terminal} now (its agy session is still open in that pane; no trailing control characters), then run wait --job ${fwd(dir)}: the round settles only on a report written after this answer`
+      : `terminal.write {message} to worker ${round.worker.terminal} now (no trailing control characters), then run wait --job ${fwd(dir)}`,
     ...(round.answer.onlyUser ? { onlyUser: true, reasons: round.answer.reasons } : {}),
   });
   return EXIT.OK;
@@ -2496,6 +2921,12 @@ function cmdNext(flags) {
 export function finishedUnsettled(job, runsDir) {
   const last = job.rounds.at(-1);
   if (job.state !== "dispatched" || !last || last.settledAt || last.deadAt) return null;
+  if (last.worker?.cli === "agy") {
+    const info = inspectAgyReport(job, last);
+    if (info.complete) return `worker ${last.worker.terminal} (agy) FINISHED round ${last.n} (report STATUS: ${info.status}): run validate-report`;
+    if (info.fresh && info.headStatus === "NEEDS_INPUT") return `worker ${last.worker.terminal} (agy) needs input in round ${last.n} (report STATUS: NEEDS_INPUT): inspect report`;
+    return null;
+  }
   const run = readRun(runsDir, last.worker.terminal);
   if (!run || run.unreadable) return null;
   if (judgeRound(last, run, null).kind !== "settled") return null;

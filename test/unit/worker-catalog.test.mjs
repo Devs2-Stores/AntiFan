@@ -7,7 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { after, describe, test } from "node:test";
 
-import { escalateTier, failSuggestion, loadCatalog, paneChoice, resolveChoice } from "../../scripts/leader/worker-catalog.mjs";
+import { AGY_DEFAULT_CATALOG, escalateTier, failSuggestion, loadCatalog, paneChoice, resolveAgyChoice, resolveChoice } from "../../scripts/leader/worker-catalog.mjs";
 
 const TEMP = fs.mkdtempSync(path.join(os.tmpdir(), "worker-catalog-"));
 after(() => fs.rmSync(TEMP, { recursive: true, force: true }));
@@ -267,5 +267,63 @@ describe("paneChoice: a round typed into a pane that already runs OMP", () => {
     const unknown = onPane(pane(null, null, null), { tier: "mechanical" }).choice;
     assert.deepEqual([unknown.model, unknown.modelSource, unknown.effort, unknown.cost], [null, null, null, "unknown"]);
     assert.match(unknown.warnings.join("\n"), /runs a model nothing names/);
+  });
+});
+
+describe("AGY_DEFAULT_CATALOG and resolveAgyChoice", () => {
+  test("lists only ids agy resolves, orchestrators and neon-xhigh included, all included Google models", () => {
+    const ids = AGY_DEFAULT_CATALOG.models.map((m) => m.id);
+    for (const expected of [
+      "gemini-4-hydrogen-medium",
+      "gemini-4-hydrogen-high",
+      "gemini-4-carbon-medium",
+      "gemini-4-carbon-high",
+      "gemini-4-neon-medium",
+      "gemini-4-neon-high",
+      "gemini-4-neon-xhigh",
+      "gemini-pro-orchestrator-neon",
+      "gemini-pro-orchestrator",
+      "gemini-pro-orchestrator-argon",
+    ]) {
+      const entry = AGY_DEFAULT_CATALOG.models.find((m) => m.id === expected);
+      assert.ok(entry, `missing ${expected} in AGY_DEFAULT_CATALOG`);
+      assert.equal(entry.provider, "google");
+      assert.equal(entry.cost, "included");
+    }
+    assert.equal(ids.length, 10);
+    // gemini-3.8-flash-* is unknown to agy: `agy -i` silently ran it as "Orchestrator (Neon)".
+    for (const t of Object.values(AGY_DEFAULT_CATALOG.tiers)) assert.ok(ids.includes(t.model), `tier model ${t.model} not in the list`);
+    assert.ok(!ids.some((id) => id.startsWith("gemini-3.8-flash")));
+  });
+
+  test("resolves effort from entry.effort for orchestrator models and xhigh for gemini-4-neon-xhigh", () => {
+    const orch = resolveAgyChoice({ kind: "work", model: "gemini-pro-orchestrator-neon" });
+    assert.equal(orch.ok, true);
+    assert.deepEqual(orch.choice, {
+      tier: null,
+      tierSource: null,
+      model: "gemini-pro-orchestrator-neon",
+      modelSource: "flag",
+      effort: "high",
+      effortSource: "catalog",
+      cost: "included",
+    });
+
+    const xhigh = resolveAgyChoice({ kind: "work", model: "gemini-4-neon-xhigh" });
+    assert.equal(xhigh.ok, true);
+    assert.equal(xhigh.choice.effort, "xhigh");
+    assert.equal(xhigh.choice.effortSource, "model-name");
+    assert.equal(xhigh.choice.cost, "included");
+
+    const customFlag = resolveAgyChoice({ kind: "work", model: "gemini-pro-orchestrator-argon", effort: "xhigh" });
+    assert.equal(customFlag.ok, true);
+    assert.equal(customFlag.choice.effort, "xhigh");
+    assert.equal(customFlag.choice.effortSource, "flag");
+
+    const unknownNoReason = resolveAgyChoice({ kind: "work", model: "gemini-experimental-custom" });
+    assert.equal(unknownNoReason.ok, false);
+    const unknownReasoned = resolveAgyChoice({ kind: "work", model: "gemini-experimental-custom", reason: "test" });
+    assert.equal(unknownReasoned.ok, true);
+    assert.equal(unknownReasoned.choice.cost, "unknown");
   });
 });
