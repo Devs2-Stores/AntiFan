@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 const require = createRequire(import.meta.url);
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 process.env.SUPER_CORE_DB = ':memory:';
+process.env.ANTIFAN_TERMINAL_SESSION_ID = 'published-schema-terminal';
 const proxy = require(path.join(ROOT, 'scripts', 'antifan-omp-mcp.cjs'));
 const { tools } = await proxy.listTools();
 const published = (name) => {
@@ -307,4 +308,28 @@ test('rows without aliases or relaxations are published exactly as defined', () 
   assert.deepEqual(shape, unrelated);
   const row = proxy.definitions.find(([n]) => n === unrelated.name);
   assert.deepEqual(row, [unrelated.name, unrelated.description, unrelated.inputSchema.properties, ['presetId'], [], 'tabId']);
+});
+
+test('terminal.* tools are omitted from listTools() without AntiFan terminal context', async () => {
+  const keys = [
+    'ANTIFAN_TERMINAL_SESSION_ID',
+    'ANTIFAN_TERMINAL_AFFINITY_SESSION_ID',
+    'ANTIFAN_TERMINAL_PARENT_SESSION_ID',
+    'ANTIFAN_MCP_BOOTSTRAP',
+  ];
+  const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  for (const key of keys) delete process.env[key];
+  try {
+    const { tools: noTerminalTools } = await proxy.listTools();
+    assert.equal(noTerminalTools.some((t) => t.name.startsWith('terminal.') || t.name.startsWith('terminal_')), false);
+    for (const name of ['terminal.write', 'terminal.resize', 'terminal.wait', 'terminal.list', 'terminal.create', 'terminal.close']) {
+      assert.equal(noTerminalTools.some((t) => t.name === name), false, `${name} is hidden`);
+    }
+    assert.equal(tools.length - noTerminalTools.length, 6);
+  } finally {
+    for (const key of keys) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  }
 });

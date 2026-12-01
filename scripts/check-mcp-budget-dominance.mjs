@@ -118,6 +118,7 @@ for (const name of [
 ]) {
   delete process.env[name];
 }
+process.env.ANTIFAN_TERMINAL_SESSION_ID = 'budget-gate';
 const proxy = require(PROXY_PATH);
 const ceiling = proxy.DEFAULT_CLIENT_TIMEOUT_MS;
 if (typeof ceiling !== 'number' || !Number.isFinite(ceiling) || ceiling <= 0) {
