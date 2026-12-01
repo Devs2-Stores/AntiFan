@@ -144,7 +144,7 @@ function createResyncHarness(initialState: Partial<HarnessTabState> = {}) {
 
   const transport = new CapabilityTransportAdapter(catalogue, registry);
 
-  const mintAttachment = async (boundGen: number, boundUrl: string) => {
+  const mintAttachment = async (boundGen: number, boundUrl?: string) => {
     const browserTarget: BrowserTarget = {
       projectId,
       workspaceId,
@@ -152,7 +152,7 @@ function createResyncHarness(initialState: Partial<HarnessTabState> = {}) {
       tabId: tabState.tabId,
       browserEpoch: 1,
       documentGeneration: boundGen,
-      url: boundUrl,
+      ...(boundUrl !== undefined ? { url: boundUrl } : {}),
     };
     const issued = await registry.issueAttachment(runId, attemptId, projectId, workspaceId, {
       backendId: 'cli',
@@ -356,5 +356,332 @@ test('cross-origin or URL path mismatch refuses auto-resync with TARGET_STALE', 
     assert.equal(harness.registry.getRecord(launchPath.attachmentId)?.documentGeneration, 11);
   } finally {
     harness.cleanup();
+  }
+});
+
+test('browserTarget.url === undefined fails closed with TARGET_STALE on auto-resync', async () => {
+  const harness = createResyncHarness({ docGen: 17, url: 'https://shop-a.test/collections/all' });
+  try {
+    const launch = await harness.mintAttachment(11, undefined);
+    assert.equal(harness.registry.getRecord(launch.attachmentId)?.browserTarget?.url, undefined);
+
+    const res = await harness.transport.dispatchIntent({
+      requestId: 'req-missing-url-1',
+      idempotencyKey: 'key-missing-url-1',
+      attachmentId: launch.attachmentId,
+      attachmentSecret: launch.secret,
+      authorityRevision: launch.authorityRevision,
+      name: 'anti.qa.state_matrix',
+      params: { maxTriggers: 4 },
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.error?.code, 'TARGET_STALE');
+    assert.equal(harness.registry.getRecord(launch.attachmentId)?.documentGeneration, 11);
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test('anti.browser.navigate updates browserTarget.url for subsequent auto-resync and blocks redirect away from new URL', async () => {
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-transport-nav-url-'));
+  const tabState = {
+    tabId: 'tab-1',
+    url: 'https://shop-a.test/',
+    docGen: 1,
+  };
+  const projectId = makeControlPlaneId('project');
+  const workspaceId = makeControlPlaneId('workspace');
+  const runId = makeControlPlaneId('run');
+  const attemptId = makeControlPlaneId('attempt');
+  const runtimeId = 'rt-nav-url';
+  const lease = issueRuntimeLease(projectId, workspaceId, 60_000, 1);
+  lease.runtimeId = runtimeId;
+
+  const registry = new AttachmentRegistry(
+    {
+      getDocumentGeneration: (tabId?: string) => (tabId === tabState.tabId ? tabState.docGen : 0),
+      getTabUrl: (tabId: string) => (tabId === tabState.tabId ? tabState.url : undefined),
+    },
+    dataRoot
+  );
+  const catalogue = new CapabilityCatalogue({
+    runtime: { mode: 'standalone', lifecycle: 'active' },
+    projectId,
+    workspaceId,
+    runtimeId,
+    hostEpoch: 1,
+    getActiveLease: () => lease,
+    resolveTabId: (id: string) => (id === tabState.tabId ? tabState.tabId : undefined),
+    getDocumentGeneration: (tabId?: string) => (tabId === tabState.tabId ? tabState.docGen : 0),
+    listUsableTabs: () => [{ id: tabState.tabId, url: tabState.url }],
+  });
+
+  catalogue.register({
+    name: 'anti.browser.navigate',
+    description: 'Navigate test handler',
+    risk: 'write',
+    requiresBrowserTarget: true,
+    inputSchema: { type: 'object', additionalProperties: true },
+    policy: makeBrowserPolicy({ effect: 'idempotent-write', risk: 'write', requiresBrowserTarget: true }),
+    execute: (params: Record<string, unknown>) => {
+      tabState.url = String(params.url);
+      tabState.docGen += 1;
+      return {
+        navigated: true,
+        target: { tabId: tabState.tabId, documentGeneration: tabState.docGen, url: tabState.url },
+      };
+    },
+  });
+
+  catalogue.register({
+    name: 'anti.qa.state_matrix',
+    description: 'State matrix handler',
+    risk: 'write',
+    requiresBrowserTarget: true,
+    inputSchema: { type: 'object', additionalProperties: true },
+    policy: makeBrowserPolicy({ effect: 'interactive-effect', risk: 'write', requiresBrowserTarget: true }),
+    execute: (_params: Record<string, unknown>, context: CapabilityRequestContext) => {
+      if (context.browserTarget?.documentGeneration !== tabState.docGen) {
+        throw new CapabilityError('TARGET_STALE', 'docGen mismatch');
+      }
+      return { ok: true, url: context.browserTarget?.url, docGen: context.browserTarget?.documentGeneration };
+    },
+  });
+
+  const transport = new CapabilityTransportAdapter(catalogue, registry);
+  try {
+    const { launch } = await registry.issueAttachment(runId, attemptId, projectId, workspaceId, {
+      backendId: 'cli',
+      lease,
+      leaseToken: lease.token,
+      tabId: tabState.tabId,
+      browserEpoch: 1,
+      documentGeneration: 1,
+      grant: 'write',
+    });
+    assert.equal(registry.getRecord(launch.attachmentId)?.browserTarget?.url, 'https://shop-a.test/');
+
+    const navRes = await transport.dispatchIntent({
+      requestId: 'req-nav-1',
+      idempotencyKey: 'key-nav-1',
+      attachmentId: launch.attachmentId,
+      attachmentSecret: launch.secret,
+      authorityRevision: launch.authorityRevision,
+      name: 'anti.browser.navigate',
+      params: { url: 'https://shop-b.test/products/tee' },
+    });
+    assert.equal(navRes.ok, true);
+    assert.ok(navRes.replacementAuthorityRevision);
+    assert.equal(registry.getRecord(launch.attachmentId)?.browserTarget?.url, 'https://shop-b.test/products/tee');
+    assert.equal(registry.getRecord(launch.attachmentId)?.documentGeneration, 2);
+
+    // Drift docGen on the NEW URL (shop-b.test/products/tee): must auto-resync cleanly.
+    tabState.docGen = 5;
+    const smRes = await transport.dispatchIntent({
+      requestId: 'req-sm-after-nav',
+      idempotencyKey: 'key-sm-after-nav',
+      attachmentId: launch.attachmentId,
+      attachmentSecret: launch.secret,
+      authorityRevision: navRes.replacementAuthorityRevision!,
+      name: 'anti.qa.state_matrix',
+      params: {},
+    });
+    assert.equal(smRes.ok, true, `expected auto-resync on navigated URL, got ${JSON.stringify(smRes.error)}`);
+    assert.ok(smRes.replacementAuthorityRevision);
+    assert.equal(registry.getRecord(launch.attachmentId)?.documentGeneration, 5);
+
+    // Redirecting to yet another URL while docGen advances must fail closed with TARGET_STALE.
+    tabState.url = 'https://shop-c.test/login';
+    tabState.docGen = 8;
+    const crossRes = await transport.dispatchIntent({
+      requestId: 'req-sm-cross-after-nav',
+      idempotencyKey: 'key-sm-cross-after-nav',
+      attachmentId: launch.attachmentId,
+      attachmentSecret: launch.secret,
+      authorityRevision: smRes.replacementAuthorityRevision!,
+      name: 'anti.qa.state_matrix',
+      params: {},
+    });
+    assert.equal(crossRes.ok, false);
+    assert.equal(crossRes.error?.code, 'TARGET_STALE');
+    assert.equal(registry.getRecord(launch.attachmentId)?.browserTarget?.url, 'https://shop-b.test/products/tee');
+
+    // Moving to a different tab without a URL clears the old URL instead of carrying it over.
+    const movedRev = await registry.updateAttachmentTab(launch.attachmentId, 'tab-no-url', 1);
+    assert.ok(movedRev);
+    assert.equal(registry.getRecord(launch.attachmentId)?.browserTarget?.url, undefined);
+  } finally {
+    registry.dispose();
+    fs.rmSync(dataRoot, { recursive: true, force: true });
+  }
+});
+
+test('anti.qa.batch_matrix refuses cross-origin redirect resync on post-dispatch and error paths', async () => {
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-batch-cross-origin-'));
+  const tabState = {
+    tabId: 'tab-1',
+    url: 'https://shop-a.test/collections/all',
+    docGen: 10,
+  };
+  const projectId = makeControlPlaneId('project');
+  const workspaceId = makeControlPlaneId('workspace');
+  const runId = makeControlPlaneId('run');
+  const attemptId = makeControlPlaneId('attempt');
+  const runtimeId = 'rt-batch-origin';
+  const lease = issueRuntimeLease(projectId, workspaceId, 60_000, 1);
+  lease.runtimeId = runtimeId;
+
+  const registry = new AttachmentRegistry(
+    {
+      getDocumentGeneration: () => tabState.docGen,
+      getTabUrl: () => tabState.url,
+    },
+    dataRoot
+  );
+  const catalogue = new CapabilityCatalogue({
+    runtime: { mode: 'standalone', lifecycle: 'active' },
+    projectId,
+    workspaceId,
+    runtimeId,
+    hostEpoch: 1,
+    getActiveLease: () => lease,
+    resolveTabId: (id: string) => (id === tabState.tabId ? tabState.tabId : undefined),
+    getDocumentGeneration: () => tabState.docGen,
+    listUsableTabs: () => [{ id: tabState.tabId, url: tabState.url }],
+  });
+
+  let shouldThrow = false;
+  let nextRedirectUrl = 'https://evil-login.test/oauth';
+  let nextDocGen = 15;
+  catalogue.register({
+    name: 'anti.qa.batch_matrix',
+    description: 'Batch matrix cross-origin test handler',
+    risk: 'write',
+    requiresBrowserTarget: true,
+    inputSchema: { type: 'object', additionalProperties: true },
+    policy: makeBrowserPolicy({ effect: 'interactive-effect', risk: 'write', requiresBrowserTarget: true }),
+    execute: () => {
+      tabState.url = nextRedirectUrl;
+      tabState.docGen = nextDocGen;
+      if (shouldThrow) {
+        throw new Error('Sweep aborted after navigation');
+      }
+      return { ok: true, tabId: tabState.tabId, documentGeneration: tabState.docGen };
+    },
+  });
+
+  const transport = new CapabilityTransportAdapter(catalogue, registry);
+  try {
+    // 1. Post-dispatch path must NOT rotate to cross-origin URL/docGen.
+    const issued1 = await registry.issueAttachment(runId, attemptId, projectId, workspaceId, {
+      backendId: 'cli',
+      lease,
+      leaseToken: lease.token,
+      tabId: tabState.tabId,
+      browserEpoch: 1,
+      documentGeneration: 10,
+      grant: 'write',
+    });
+    const postCrossRes = await transport.dispatchIntent({
+      requestId: 'req-bm-cross-post',
+      idempotencyKey: 'key-bm-cross-post',
+      attachmentId: issued1.launch.attachmentId,
+      attachmentSecret: issued1.launch.secret,
+      authorityRevision: issued1.launch.authorityRevision,
+      name: 'anti.qa.batch_matrix',
+      params: { routes: ['/'] },
+    });
+    assert.equal(postCrossRes.ok, true);
+    assert.equal(postCrossRes.replacementAuthorityRevision, undefined, 'cross-origin sweep must not rotate authority revision');
+    assert.equal(registry.getRecord(issued1.launch.attachmentId)?.documentGeneration, 10);
+    assert.equal(registry.getRecord(issued1.launch.attachmentId)?.browserTarget?.url, 'https://shop-a.test/collections/all');
+
+    // 2. Error path must NOT resync to cross-origin URL/docGen.
+    tabState.url = 'https://shop-a.test/collections/all';
+    tabState.docGen = 20;
+    nextRedirectUrl = 'https://evil-login.test/oauth';
+    nextDocGen = 25;
+    shouldThrow = true;
+    const issued2 = await registry.issueAttachment(runId, attemptId, projectId, workspaceId, {
+      backendId: 'cli',
+      lease,
+      leaseToken: lease.token,
+      tabId: tabState.tabId,
+      browserEpoch: 1,
+      documentGeneration: 20,
+      grant: 'write',
+    });
+    const errCrossRes = await transport.dispatchIntent({
+      requestId: 'req-bm-cross-err',
+      idempotencyKey: 'key-bm-cross-err',
+      attachmentId: issued2.launch.attachmentId,
+      attachmentSecret: issued2.launch.secret,
+      authorityRevision: issued2.launch.authorityRevision,
+      name: 'anti.qa.batch_matrix',
+      params: { routes: ['/'] },
+    });
+    assert.equal(errCrossRes.ok, false);
+    assert.equal(errCrossRes.replacementAuthorityRevision, undefined, 'cross-origin error path must not resync authority');
+    assert.equal(registry.getRecord(issued2.launch.attachmentId)?.documentGeneration, 20);
+
+    // 3. Missing liveUrl also fails closed on batch_matrix post/error resync.
+    tabState.url = 'https://shop-a.test/collections/all';
+    tabState.docGen = 28;
+    nextRedirectUrl = '';
+    nextDocGen = 29;
+    shouldThrow = true;
+    const issuedMissing = await registry.issueAttachment(runId, attemptId, projectId, workspaceId, {
+      backendId: 'cli',
+      lease,
+      leaseToken: lease.token,
+      tabId: tabState.tabId,
+      browserEpoch: 1,
+      documentGeneration: 28,
+      grant: 'write',
+    });
+    const missingUrlErrRes = await transport.dispatchIntent({
+      requestId: 'req-bm-missing-err',
+      idempotencyKey: 'key-bm-missing-err',
+      attachmentId: issuedMissing.launch.attachmentId,
+      attachmentSecret: issuedMissing.launch.secret,
+      authorityRevision: issuedMissing.launch.authorityRevision,
+      name: 'anti.qa.batch_matrix',
+      params: { routes: ['/'] },
+    });
+    assert.equal(missingUrlErrRes.ok, false);
+    assert.equal(missingUrlErrRes.replacementAuthorityRevision, undefined, 'missing liveUrl must fail closed');
+    assert.equal(registry.getRecord(issuedMissing.launch.attachmentId)?.documentGeneration, 28);
+
+    // 4. Same-origin error path (different pathname) DOES resync cleanly.
+    tabState.url = 'https://shop-a.test/collections/all';
+    tabState.docGen = 30;
+    nextRedirectUrl = 'https://shop-a.test/products/hoodie';
+    nextDocGen = 33;
+    shouldThrow = true;
+    const issued3 = await registry.issueAttachment(runId, attemptId, projectId, workspaceId, {
+      backendId: 'cli',
+      lease,
+      leaseToken: lease.token,
+      tabId: tabState.tabId,
+      browserEpoch: 1,
+      documentGeneration: 30,
+      grant: 'write',
+    });
+    const sameOriginErrRes = await transport.dispatchIntent({
+      requestId: 'req-bm-same-err',
+      idempotencyKey: 'key-bm-same-err',
+      attachmentId: issued3.launch.attachmentId,
+      attachmentSecret: issued3.launch.secret,
+      authorityRevision: issued3.launch.authorityRevision,
+      name: 'anti.qa.batch_matrix',
+      params: { routes: ['/products/hoodie'] },
+    });
+    assert.equal(sameOriginErrRes.ok, false);
+    assert.ok(sameOriginErrRes.replacementAuthorityRevision, 'same-origin error path must resync authority');
+    assert.equal(registry.getRecord(issued3.launch.attachmentId)?.documentGeneration, 33);
+    assert.equal(registry.getRecord(issued3.launch.attachmentId)?.browserTarget?.url, 'https://shop-a.test/products/hoodie');
+  } finally {
+    registry.dispose();
+    fs.rmSync(dataRoot, { recursive: true, force: true });
   }
 });

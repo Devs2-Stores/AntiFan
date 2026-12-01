@@ -4697,6 +4697,10 @@ async function createWindow(): Promise<void> {
   // reserved (a binding that arrived during unload would be destroyed with the page), and
   // the transport refuses dispatch whose admitted operation the gate could not measure.
   controlPlane.runs.attachments.setCloseAdmission(closeReservations);
+  controlPlane.runs.attachments.setTabUrlResolver((tabId) => {
+    const url = hostForTabOrDegrade(tabId, 'attachments.getTabUrl')?.getTabUrl(tabId);
+    return typeof url === 'string' && url.trim().length > 0 ? url.trim() : undefined;
+  });
   controlPlane.transport.setCloseAdmission(closeReservations);
   const browserPortLocal = new BrowserControlPort({
     hasTab: (tabId) => Boolean(tabId && tabAuthorities.hostForTab(tabId) !== undefined),
@@ -5159,6 +5163,7 @@ async function createWindow(): Promise<void> {
     // consults.
     bridgeServer.setTabHostResolver((tabId) => tabAuthorities.hostForTab(tabId));
     bridgeServer.setAgentTerminalHold(agentHoldsTerminal);
+    bridgeServer.setProjectAppearanceSetter(setProjectAppearanceEntry);
     recordBenchmark({ surface: 'startup', name: 'bridgeCtor' });
     const bridgePort = await bridgeServer.start();
     recordBenchmark({ surface: 'startup', name: 'bridgeStarted' });

@@ -56,7 +56,7 @@ describe('ThemeQaWorkflow eval batching, early lock release, and adaptive dense 
     assert.deepEqual(out.results.asyncOk, { ok: true, value: { delayed: true } });
   });
 
-  it('batches DOM audits into 2 eval calls and releases viewport lock before post-sweep audits and stateMatrix', async () => {
+  it('batches DOM audits into 2 eval calls and holds viewport lock until after stateMatrix and freezeMedia unfreeze', async () => {
     const record = createCleanQaPorts({ activeWidth: 375 });
     const browser = record.ports.browser as unknown as Record<string, unknown>;
     const baseEval = browser.eval as (target: unknown, script: string) => Promise<unknown>;
@@ -122,6 +122,9 @@ describe('ThemeQaWorkflow eval batching, early lock release, and adaptive dense 
       events.push('stateMatrix');
       return baseStateMatrix(target, params);
     };
+    browser.freezeMedia = async (_target: unknown, opts: { freeze?: boolean }) => {
+      events.push(opts?.freeze ? 'freezeMedia:freeze' : 'freezeMedia:unfreeze');
+    };
 
     const report = await new ThemeQaWorkflow(record.ports).validate({
       runId: 'run-batch',
@@ -139,10 +142,51 @@ describe('ThemeQaWorkflow eval batching, early lock release, and adaptive dense 
     assert.equal(evalScriptsSeen.filter((s) => !s.includes('__antifanQaBatch') && !s.includes('__antifanPausedSliders')).length, 0, 'no unbatched individual audit evals when batching succeeds');
     assert.deepEqual(denseWidthsSeen, [[900, 1200]], 'clean build-strict page runs the 2-width dense probe');
 
+    const releaseCalls = events.filter((e) => e === 'releaseViewportLock');
+    assert.equal(releaseCalls.length, 1, 'viewport lock must be released exactly once');
     const releaseIdx = events.indexOf('releaseViewportLock');
-    assert.ok(releaseIdx > events.indexOf('sweep:dense'), 'viewport lock releases after resize sweeps');
-    assert.ok(releaseIdx < events.indexOf('eval:batch2'), 'viewport lock releases before post-sweep audits');
-    assert.ok(releaseIdx < events.indexOf('stateMatrix'), 'viewport lock releases before stateMatrix');
+    assert.ok(releaseIdx > events.indexOf('sweep:dense'), 'viewport lock must release after resize sweeps');
+    assert.ok(releaseIdx > events.indexOf('eval:batch2'), 'viewport lock must remain held through post-sweep Batch 2 DOM audits');
+    assert.ok(releaseIdx > events.indexOf('stateMatrix'), 'viewport lock must remain held through stateMatrix');
+    assert.ok(releaseIdx > events.indexOf('freezeMedia:unfreeze'), 'viewport lock must release only after freezeMedia({ freeze: false })');
+  });
+
+  it('releases viewport lock when validate throws early on aborted signal or ownership check', async () => {
+    const record = createCleanQaPorts({ activeWidth: 1440 });
+    let abortReleaseCount = 0;
+    const ac = new AbortController();
+    ac.abort();
+    await assert.rejects(
+      () =>
+        new ThemeQaWorkflow(record.ports).validate({
+          runId: 'run-abort',
+          attemptId: 'att-abort',
+          workspaceRoot: root,
+          target: makeCleanTarget(),
+          signal: ac.signal,
+          releaseViewportLock: () => {
+            abortReleaseCount += 1;
+          },
+        }),
+      (err: unknown) => Boolean(err && typeof err === 'object' && 'code' in err && (err as { code: string }).code === 'TARGET_STALE')
+    );
+    assert.equal(abortReleaseCount, 1, 'aborted validate must still release viewport lock');
+
+    let ownershipReleaseCount = 0;
+    await assert.rejects(
+      () =>
+        new ThemeQaWorkflow(record.ports).validate({
+          runId: 'run-owner',
+          attemptId: 'att-owner',
+          workspaceRoot: root,
+          target: { ...makeCleanTarget(), tabId: '' },
+          releaseViewportLock: () => {
+            ownershipReleaseCount += 1;
+          },
+        }),
+      (err: unknown) => Boolean(err && typeof err === 'object' && 'code' in err && (err as { code: string }).code === 'TARGET_REQUIRED')
+    );
+    assert.equal(ownershipReleaseCount, 1, 'ownership failure at entry must still release viewport lock');
   });
 
   it('expands dense header sweep to all 5 HEADER_DENSE_BREAKPOINTS when standard widths show header risk', async () => {

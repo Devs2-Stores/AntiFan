@@ -282,6 +282,17 @@ export interface BridgeStatusAnswer extends AntiFanBridgeStatus {
   activeTabRefusal?: string;
 }
 
+export interface ProjectAppearanceSetterResult {
+  status: string;
+  projectId: string;
+  color?: string;
+  starred?: boolean;
+  orcaTarget?: string;
+  appearance?: { color?: string; starred?: boolean; orcaTarget?: string };
+  reason?: string;
+  error?: string;
+}
+
 /**
  * What a mint routing decision is made from. `boundTabId` is the tab an operation is
  * attributed to (an attachment's browser target, or the attributed surface for tab
@@ -472,6 +483,7 @@ export class BridgeServer {
     this.attachmentRegistry = attachmentRegistry;
     this.host = host || '127.0.0.1';
     this.controlPlaneRuntime = controlPlaneRuntime;
+    this.wireAttachmentTabUrlResolver();
     this.pairingQueueDir = this.publishesDiscovery
       ? path.join(StorageLocations.getRuntimeDir(), 'pairing-queue')
       : path.join(os.tmpdir(), `antifan-pairing-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 8)}`);
@@ -491,6 +503,7 @@ export class BridgeServer {
   }
   public setControlPlane(controlPlane: ControlPlaneRuntime): void {
     this.controlPlaneRuntime = controlPlane;
+    this.wireAttachmentTabUrlResolver();
   }
   public setTerminalDisabled(disabled: boolean): void {
     this.terminalDisabled = disabled;
@@ -535,6 +548,43 @@ export class BridgeServer {
     if (this.agentTerminalHold) return this.agentTerminalHold(terminalId);
     if (typeof this.tabHost.getTerminalAgentAffinity !== 'function') return false;
     return this.tabHost.getTerminalAgentAffinity(terminalId)?.status === 'alive';
+  }
+
+  private projectAppearanceSetter?: (payload: unknown) => ProjectAppearanceSetterResult;
+  public setProjectAppearanceSetter(fn?: (payload: unknown) => ProjectAppearanceSetterResult): void {
+    this.projectAppearanceSetter = typeof fn === 'function' ? fn : undefined;
+  }
+
+  private getLiveTabUrl(tabId?: string, host?: NativeTabHost): string | undefined {
+    if (!tabId) return undefined;
+    const targetHost = host ?? this.hostForRpcTab(tabId);
+    const withGetTabUrl = targetHost as unknown as { getTabUrl?: (id: string) => unknown };
+    if (typeof withGetTabUrl.getTabUrl === 'function') {
+      try {
+        const direct = withGetTabUrl.getTabUrl(tabId);
+        if (typeof direct === 'string' && direct.trim().length > 0) {
+          return direct.trim();
+        }
+      } catch {}
+    }
+    if (typeof targetHost.getTabList === 'function') {
+      try {
+        const match = targetHost.getTabList().find((t) => t?.id === tabId);
+        if (typeof match?.url === 'string' && match.url.trim().length > 0) {
+          return match.url.trim();
+        }
+      } catch {}
+    }
+    return undefined;
+  }
+
+  private wireAttachmentTabUrlResolver(): void {
+    const resolver = (tabId: string) => this.getLiveTabUrl(tabId);
+    for (const reg of [this.attachmentRegistry, this.controlPlaneRuntime?.runs?.attachments]) {
+      if (reg && typeof reg.setTabUrlResolver === 'function' && !reg.hasTabUrlResolver?.()) {
+        reg.setTabUrlResolver(resolver);
+      }
+    }
   }
 
   /** The owning host for a known tab id, or the construction host when unresolvable/absent. */
@@ -1366,6 +1416,10 @@ export class BridgeServer {
                 binding?.browserTarget?.tabId ||
                 (autoTabId && this.hostTabExists(autoTabId, this.hostForRpcTab(autoTabId)) ? autoTabId : undefined);
 
+              const effectiveHost = effectiveTabId ? this.hostForRpcTab(effectiveTabId) : this.tabHost;
+              const liveTabUrl = effectiveTabId ? this.getLiveTabUrl(effectiveTabId, effectiveHost) : undefined;
+              const resolvedUrl = liveTabUrl ?? binding?.browserTarget?.url;
+
               const browserTarget: BrowserTarget | undefined = effectiveTabId
                 ? {
                     projectId,
@@ -1373,10 +1427,10 @@ export class BridgeServer {
                     runtimeId: lease.runtimeId,
                     tabId: effectiveTabId,
                     browserEpoch: binding?.browserTarget?.browserEpoch ?? lease.hostEpoch ?? 1,
-                    documentGeneration: (typeof this.tabHost.getDocumentGeneration === 'function'
-                      ? this.tabHost.getDocumentGeneration(effectiveTabId)
+                    documentGeneration: (typeof effectiveHost.getDocumentGeneration === 'function'
+                      ? effectiveHost.getDocumentGeneration(effectiveTabId)
                       : undefined) ?? binding?.browserTarget?.documentGeneration ?? 1,
-                    ...(binding?.browserTarget?.url ? { url: binding.browserTarget.url } : {}),
+                    ...(resolvedUrl ? { url: resolvedUrl } : {}),
                   }
                 : undefined;
               // The terminal this proxy runs in, stamped exactly as `createCliSession` stamps it: only when
@@ -3397,6 +3451,31 @@ export class BridgeServer {
                 break;
               }
             }
+            if (p.bind === true) {
+              const effectiveAttachmentId =
+                boundAttachmentId ||
+                (typeof p.attachmentId === 'string' && p.attachmentId.trim() ? p.attachmentId.trim() : undefined);
+              const registry = this.attachmentRegistry || this.controlPlaneRuntime?.runs?.attachments;
+              const record = effectiveAttachmentId && registry ? registry.getRecord(effectiveAttachmentId) : undefined;
+              if (effectiveAttachmentId && registry && record) {
+                const liveDocGen =
+                  typeof mintHost.getDocumentGeneration === 'function'
+                    ? mintHost.getDocumentGeneration(tabId)
+                    : undefined;
+                const liveUrl =
+                  this.getLiveTabUrl(tabId, mintHost) ??
+                  (typeof p.url === 'string' && p.url.trim().length > 0 ? p.url.trim() : undefined);
+                await registry.updateAttachmentTab(
+                  effectiveAttachmentId,
+                  tabId,
+                  typeof liveDocGen === 'number' && Number.isFinite(liveDocGen) && liveDocGen > 0
+                    ? Math.floor(liveDocGen)
+                    : 1,
+                  undefined,
+                  liveUrl
+                );
+              }
+            }
             respond(true, { tabId });
           } finally {
             release();
@@ -3430,8 +3509,37 @@ export class BridgeServer {
           }
           const release = this.admitDirectRpcOperation('antifan.navigate', target.tabId);
           try {
-            const ok = this.hostForRpcTab(target.tabId).navigate(target.tabId, p.url);
-            respond(ok, { navigated: ok });
+            const targetHost = this.hostForRpcTab(target.tabId);
+            const ok = targetHost.navigate(target.tabId, p.url);
+            let authorityRevision: string | undefined;
+            if (ok) {
+              const effectiveAttachmentId =
+                boundAttachmentId ||
+                (typeof p.attachmentId === 'string' && p.attachmentId.trim() ? p.attachmentId.trim() : undefined);
+              const registry = this.attachmentRegistry || this.controlPlaneRuntime?.runs?.attachments;
+              const record = effectiveAttachmentId && registry ? registry.getRecord(effectiveAttachmentId) : undefined;
+              const recordedTabId = record?.tabId || record?.browserTarget?.tabId;
+              if (effectiveAttachmentId && registry && record && (!recordedTabId || recordedTabId === target.tabId)) {
+                const liveDocGen =
+                  typeof targetHost.getDocumentGeneration === 'function'
+                    ? targetHost.getDocumentGeneration(target.tabId)
+                    : undefined;
+                const liveUrl =
+                  this.getLiveTabUrl(target.tabId, targetHost) ??
+                  (typeof p.url === 'string' && p.url.trim().length > 0 ? p.url.trim() : undefined);
+                const nextRev = await registry.updateAttachmentTab(
+                  effectiveAttachmentId,
+                  target.tabId,
+                  typeof liveDocGen === 'number' && Number.isFinite(liveDocGen) && liveDocGen > 0
+                    ? Math.floor(liveDocGen)
+                    : (record.documentGeneration || record.browserTarget?.documentGeneration || 1),
+                  undefined,
+                  liveUrl
+                );
+                if (nextRev) authorityRevision = nextRev;
+              }
+            }
+            respond(ok, { navigated: ok, ...(authorityRevision ? { authorityRevision } : {}) });
           } finally {
             release();
           }
@@ -4037,6 +4145,47 @@ export class BridgeServer {
             paneId: p.paneId,
           });
           respond(ok, { highlighted: ok });
+          break;
+        }
+
+        case 'project.setAppearance':
+        case 'antifan.project.setAppearance': {
+          if (!this.projectAppearanceSetter) {
+            respond(
+              false,
+              { code: 'CAPABILITY_NOT_FOUND', message: 'Project appearance setter is not configured' },
+              'CAPABILITY_NOT_FOUND: Project appearance setter is not configured'
+            );
+            break;
+          }
+          if (!params || typeof params !== 'object' || Array.isArray(params)) {
+            respond(
+              false,
+              { code: 'INVALID_ARGUMENT', message: 'Project appearance payload must be an object' },
+              'INVALID_ARGUMENT: Project appearance payload must be an object'
+            );
+            break;
+          }
+          const result = this.projectAppearanceSetter(p);
+          if (result.status === 'UPDATED' || result.status === 'OK' || result.status === 'saved') {
+            respond(true, result);
+          } else if (result.status === 'UNKNOWN_PROJECT') {
+            const errMsg = result.error || `UNKNOWN_PROJECT: Project not found: ${result.projectId}`;
+            respond(false, { code: 'UNKNOWN_PROJECT', projectId: result.projectId, status: result.status }, errMsg);
+          } else {
+            const code = result.reason || 'APPEARANCE_REFUSED';
+            const errMsg = result.error || `${code}: Project appearance update failed for '${result.projectId}'`;
+            respond(
+              false,
+              {
+                code,
+                projectId: result.projectId,
+                status: result.status,
+                ...(result.reason ? { reason: result.reason } : {}),
+              },
+              errMsg
+            );
+          }
           break;
         }
 
