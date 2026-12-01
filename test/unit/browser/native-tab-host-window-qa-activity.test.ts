@@ -395,26 +395,37 @@ describe('terminal activity throttle', () => {
     assert.equal(stats.coalesced, 99);
   });
 
-  it('keeps a wait marker that sat in a coalesced chunk', () => {
+  it('keeps coalesced mid-chunk content inside the 512-char tail and flushes wait transitions at once', () => {
+    const coalesced = makeHost();
+    coalesced.host.dispatchTerminalData(chunk(1, 'first\n'));
+    coalesced.host.dispatchTerminalData(chunk(2, 'mid-marker\n'));
+    coalesced.host.dispatchTerminalData(chunk(3, 'trailing output\n'));
+    assert.equal(activityFrames(coalesced.sidebar.sent).length, 1);
+    coalesced.host.flushTerminalActivity();
+    const trailing = activityFrames(coalesced.sidebar.sent).at(-1)!;
+    assert.ok(String(trailing['data']).includes('mid-marker'), 'the merged tail still carries the coalesced chunk');
+    assert.equal(trailing['seq'], 3);
+
     const { host, sidebar } = makeHost();
     const marker = '\x1b]777;antifan;wait=1';
-    host.dispatchTerminalData(chunk(1, 'first'));
-    host.dispatchTerminalData(chunk(2, `asking${marker}`));
-    host.dispatchTerminalData(chunk(3, 'trailing output'));
-    host.flushTerminalActivity();
-    const last = activityFrames(sidebar.sent).at(-1)!;
-    assert.ok(String(last['data']).includes(marker), 'the merged tail still carries the marker');
-    assert.equal(last['seq'], 3);
+    host.dispatchTerminalData(chunk(1, 'first\n'));
+    host.dispatchTerminalData(chunk(2, 'working\n'));
+    host.dispatchTerminalData(chunk(3, `asking${marker}`));
+    const frames = activityFrames(sidebar.sent);
+    assert.equal(frames.length, 2, 'entering wait state bypasses the 750ms throttle immediately');
+    assert.ok(String(frames[1]!['data']).includes('working\n'), 'pending coalesced data rides with the immediate transition');
+    assert.ok(String(frames[1]!['data']).includes(marker), 'the immediate frame carries the wait marker');
+    assert.equal(frames[1]!['seq'], 3);
   });
 
   it('bounds the merged tail', () => {
     const { host, sidebar } = makeHost();
     host.dispatchTerminalData(chunk(1, 'x'));
-    host.dispatchTerminalData(chunk(2, 'a'.repeat(3000)));
-    host.dispatchTerminalData(chunk(3, 'b'.repeat(3000)));
+    host.dispatchTerminalData(chunk(2, 'a'.repeat(300)));
+    host.dispatchTerminalData(chunk(3, 'b'.repeat(300)));
     host.flushTerminalActivity();
     const last = activityFrames(sidebar.sent).at(-1)!;
-    assert.ok(String(last['data']).length <= 4096);
+    assert.ok(String(last['data']).length <= 512);
     assert.ok(String(last['data']).endsWith('b'.repeat(100)));
   });
 
@@ -431,18 +442,26 @@ describe('terminal activity throttle', () => {
   it('names only the newest sequence once the merged head was dropped', () => {
     const { host, sidebar } = makeHost();
     host.dispatchTerminalData(chunk(1, 'x'));
-    host.dispatchTerminalData(chunk(2, 'a'.repeat(3000)));
-    host.dispatchTerminalData(chunk(3, 'b'.repeat(3000)));
+    host.dispatchTerminalData(chunk(2, 'a'.repeat(300)));
+    host.dispatchTerminalData(chunk(3, 'b'.repeat(300)));
     host.flushTerminalActivity();
     const last = activityFrames(sidebar.sent).at(-1)!;
     assert.equal(last['fromSeq'], 3, 'a head-truncated tail must not claim the whole range');
     assert.equal(last['throughSeq'], 3);
   });
 
-  it('sends again at once once the window has passed', () => {
+  it('sends again at once once the 750ms window has passed and throttles below 750ms', () => {
+    const throttled = makeHost();
+    throttled.host.dispatchTerminalData(chunk(1, 'a'));
+    throttled.advance(749);
+    throttled.host.dispatchTerminalData(chunk(2, 'b'));
+    assert.equal(activityFrames(throttled.sidebar.sent).length, 1);
+    assert.equal(throttled.host.getTerminalActivityStats().coalesced, 1);
+    throttled.host.flushTerminalActivity();
+
     const { host, sidebar, advance } = makeHost();
     host.dispatchTerminalData(chunk(1, 'a'));
-    advance(150);
+    advance(750);
     host.dispatchTerminalData(chunk(2, 'b'));
     assert.equal(activityFrames(sidebar.sent).length, 2);
     assert.equal(host.getTerminalActivityStats().coalesced, 0);
@@ -460,12 +479,13 @@ describe('terminal activity throttle', () => {
     host.dispatchTerminalData(chunk(1, 'old-1', 1));
     host.dispatchTerminalData(chunk(2, 'old-2', 1));
     host.dispatchTerminalData(chunk(1, 'new-1', 2));
-    host.flushTerminalActivity();
-    const frames = activityFrames(sidebar.sent);
+    const immediateFrames = activityFrames(sidebar.sent);
     assert.deepEqual(
-      frames.map((f) => [f['generation'], f['seq']]),
+      immediateFrames.map((f) => [f['generation'], f['seq']]),
       [[1, 1], [1, 2], [2, 1]]
     );
+    host.flushTerminalActivity();
+    assert.equal(activityFrames(sidebar.sent).length, 3);
   });
 
   it('drops a pending envelope when the surface starts displaying the session', () => {

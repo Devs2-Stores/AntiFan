@@ -94,6 +94,18 @@ import { TabAutomationHost } from './tab-automation-host';
 import { TabDevToolsHost, deviceMetricsOverrideParams, type TabDevToolsStats } from './tab-devtools-host';
 import { describeJsDialog, type JsDialogAnswer, type JsDialogDescription } from './js-dialog-tracker';
 import { TerminalOutputRouter } from './terminal-output-router';
+import {
+  TERMINAL_ACTIVITY_SLOT_IDLE_MS,
+  TERMINAL_ACTIVITY_SLOTS_MAX,
+  TERMINAL_ACTIVITY_STREAM_IDLE_MS,
+  TERMINAL_ACTIVITY_THROTTLE_MS,
+  type TerminalActivitySlot,
+  buildTerminalActivityEnvelope,
+  classifyTerminalActivityChunk,
+  createTerminalActivitySlot,
+  mergeTerminalActivityEnvelopes,
+  resetTerminalActivitySlotState,
+} from './terminal-activity-throttle';
 import { isTrackerBlockedUrl, isTrackerIsolationConsoleNoise } from './tracker-isolation';
 import type { TrackerIsolationReceipt } from './tracker-isolation';
 import {
@@ -213,46 +225,6 @@ const TITLE_BROADCAST_INTERVAL_MS = 200;
 const TERMINAL_DATA_COALESCE_BYPASS_LENGTH = 256;
 // Upper bound on how long a coalesced batch may wait before it is flushed.
 const TERMINAL_DATA_FLUSH_MS = 4;
-// The activity envelope's bounded copy of the batch data. The activity
-// classifier consumes only the tail: its wait/idle OSC markers are emitted
-// trailing, prompt detection is $-anchored, and the cross-chunk tail window
-// is 64 chars — so the head of a big batch buys the non-displaying surface
-// nothing and is not worth the structured clone.
-const TERMINAL_ACTIVITY_DATA_TAIL_CHARS = 4096;
-// Activity envelopes to one non-displaying surface are limited to one per window per session
-// (leading + trailing). A session streaming at the 4 ms batch cadence would otherwise send ~250
-// envelopes/s to every admitted surface for a tab-strip indicator the classifier already
-// throttles to 10 passes/s.
-const TERMINAL_ACTIVITY_THROTTLE_MS = 100;
-const TERMINAL_ACTIVITY_SLOTS_MAX = 256;
-const TERMINAL_ACTIVITY_SLOT_IDLE_MS = 10_000;
-
-interface TerminalActivitySlot {
-  lastSentAt: number;
-  timer: NodeJS.Timeout | null;
-  pending: TerminalDataPayload | null;
-  contents: Electron.WebContents;
-}
-
-/**
- * Newest envelope wins the cursor fields; the data tails join and stay bounded. The merged envelope
- * names the range its data honestly carries: the first envelope's `fromSeq` while nothing was cut
- * (consecutive envelopes are contiguous, so a pane that is current up to that point applies it
- * without a resync), and only the newest sequence once the head of the joined data was dropped.
- */
-function mergeTerminalActivityEnvelopes(prev: TerminalDataPayload, next: TerminalDataPayload): TerminalDataPayload {
-  let data = prev.data + next.data;
-  let headDropped = false;
-  if (data.length > TERMINAL_ACTIVITY_DATA_TAIL_CHARS) {
-    data = data.slice(-TERMINAL_ACTIVITY_DATA_TAIL_CHARS);
-    const first = data.charCodeAt(0);
-    if (first >= 0xdc00 && first <= 0xdfff) data = data.slice(1);
-    headDropped = true;
-  }
-  const end = typeof next.throughSeq === 'number' ? next.throughSeq : next.seq;
-  const start = typeof prev.fromSeq === 'number' && prev.fromSeq > 0 ? prev.fromSeq : prev.seq;
-  return { ...next, data, fromSeq: headDropped ? end : start };
-}
 // Upper bound on persisted collapsed-category names so a corrupt saved-tabs.json
 // cannot smuggle in an unbounded array.
 const TERMINAL_COLLAPSED_CATEGORIES_MAX = 64;
@@ -1459,7 +1431,7 @@ export class NativeTabHost extends EventEmitter {
    */
   private sharedDocumentPrefBaseline: Record<SharedDocumentPrefKey, string> | undefined;
   /** Throttle state per `<surface>|<session>` for activity envelopes (see emitTerminalActivity). */
-  private terminalActivitySlots: Map<string, TerminalActivitySlot> = new Map();
+  private terminalActivitySlots: Map<string, TerminalActivitySlot<Electron.WebContents>> = new Map();
   private terminalActivityStats = { sent: 0, coalesced: 0, bytes: 0 };
   /** Wall clock for the activity throttle; a field so tests can drive it. */
   private terminalActivityClock: () => number = () => Date.now();
@@ -13626,6 +13598,7 @@ export class NativeTabHost extends EventEmitter {
    * suppress full data for sessions a surface only watches in the tab strip.
    */
   private sendTerminalProjections(state: unknown): void {
+    this.reconcileTerminalActivityOnProjection(state);
     const sidebarContents = this.shell.sidebarView?.webContents;
     if (sidebarContents && !sidebarContents.isDestroyed()) {
       const projection = this.terminalStateForWindow(state, undefined, sidebarContents.id);
@@ -13696,13 +13669,61 @@ export class NativeTabHost extends EventEmitter {
   }
 
   /**
+   * Reconciles activity throttle slots against the authoritative session
+   * projection before it is pushed to renderers. Stopped (`exited`/`sleeping`),
+   * restarted (generation jump), or closed sessions flush any pending trailing
+   * frame immediately and reset/drop their slot so lifecycle stop/start edges
+   * never stall for a throttle window.
+   */
+  private reconcileTerminalActivityOnProjection(state: unknown): void {
+    const slots = this.terminalActivitySlots;
+    if (!slots || slots.size === 0) return;
+    if (!state || typeof state !== 'object') return;
+    const rawSessions = (state as { sessions?: unknown }).sessions;
+    if (!Array.isArray(rawSessions)) return;
+
+    const sessionInfo = new Map<string, { state?: string; generation?: number }>();
+    for (const item of rawSessions) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as { id?: unknown; state?: unknown; sessionGeneration?: unknown; generation?: unknown };
+      if (typeof rec.id !== 'string' || !rec.id) continue;
+      const generation = typeof rec.sessionGeneration === 'number'
+        ? rec.sessionGeneration
+        : (typeof rec.generation === 'number' ? rec.generation : undefined);
+      sessionInfo.set(rec.id, {
+        state: typeof rec.state === 'string' ? rec.state : undefined,
+        generation,
+      });
+    }
+
+    for (const [slotKey, slot] of slots) {
+      const info = sessionInfo.get(slot.sessionId);
+      if (!info) {
+        this.flushTerminalActivitySlot(slot);
+        slots.delete(slotKey);
+        continue;
+      }
+      const generationChanged =
+        info.generation !== undefined &&
+        slot.lastGeneration !== undefined &&
+        info.generation !== slot.lastGeneration;
+      const stopped = info.state !== undefined && info.state !== 'running';
+      if (stopped || generationChanged) {
+        this.flushTerminalActivitySlot(slot);
+        resetTerminalActivitySlotState(slot);
+      }
+      if (info.generation !== undefined) {
+        slot.lastGeneration = info.generation;
+      }
+    }
+  }
+
+  /**
    * Sends one activity envelope to a non-displaying surface under a leading+trailing throttle per
-   * (surface, session). The renderer feeds these into a tab-strip classifier that itself keeps
-   * only the latest chunk per 100 ms and acks by `throughSeq`, so intermediate envelopes carry no
-   * information the trailing one does not: the leading send keeps the indicator immediate, the
-   * trailing send carries the newest `throughSeq` (the ack cursor) and the merged data tail, so a
-   * wait marker inside a coalesced chunk still reaches the classifier. A generation boundary
-   * flushes the pending envelope first because the renderer resets on a generation change.
+   * (surface, session). Steady-state chunks coalesce at 750 ms with a 512-char tail; stream
+   * start/stop transitions (idle <-> streaming <-> waiting) bypass the throttle immediately so
+   * tab-strip indicators reflect start, prompt, and wait alerts without delay. A generation
+   * boundary flushes the pending envelope first because the renderer resets on a generation change.
    * Returns 1 when an envelope was handed to the surface now, 0 when it was deferred.
    */
   private emitTerminalActivity(key: string, contents: Electron.WebContents, envelope: TerminalDataPayload): number {
@@ -13715,24 +13736,59 @@ export class NativeTabHost extends EventEmitter {
     let slot = slots.get(slotKey);
     if (!slot) {
       this.pruneTerminalActivitySlots();
-      slot = { lastSentAt: 0, timer: null, pending: null, contents };
+      slot = createTerminalActivitySlot(envelope.sessionId, contents);
       slots.set(slotKey, slot);
     }
     slot.contents = contents;
-    if (slot.pending && slot.pending.generation !== envelope.generation) {
-      this.flushTerminalActivitySlot(slot);
+    const generationChanged =
+      slot.lastGeneration !== undefined &&
+      envelope.generation !== undefined &&
+      slot.lastGeneration !== envelope.generation;
+    if (generationChanged || (slot.pending && slot.pending.generation !== envelope.generation)) {
+      if (slot.pending) this.flushTerminalActivitySlot(slot);
+      resetTerminalActivitySlotState(slot);
+    }
+    if (envelope.generation !== undefined) {
+      slot.lastGeneration = envelope.generation;
+    }
+
+    const now = this.terminalActivityClock();
+    const effectivePrevState =
+      slot.streamState === 'streaming' &&
+      slot.lastStreamAt > 0 &&
+      now - slot.lastStreamAt >= TERMINAL_ACTIVITY_STREAM_IDLE_MS
+        ? 'idle'
+        : slot.streamState;
+    const classified = classifyTerminalActivityChunk(
+      envelope.data,
+      effectivePrevState,
+      slot.controlTail,
+      slot.isAi,
+    );
+    slot.isAi = classified.isAi;
+    slot.controlTail = classified.controlTail;
+    const stateTransition = classified.nextState !== effectivePrevState;
+    slot.streamState = classified.nextState;
+    if (classified.nextState === 'streaming') {
+      slot.lastStreamAt = now;
+    }
+
+    const elapsed = now - slot.lastSentAt;
+    if (stateTransition || elapsed >= TERMINAL_ACTIVITY_THROTTLE_MS) {
+      const toSend = slot.pending ? mergeTerminalActivityEnvelopes(slot.pending, envelope) : envelope;
+      if (slot.timer) {
+        clearTimeout(slot.timer);
+        slot.timer = null;
+      }
+      slot.pending = null;
+      slot.lastSentAt = now;
+      this.sendTerminalActivityNow(slot, toSend);
+      return 1;
     }
     if (slot.timer) {
       slot.pending = slot.pending ? mergeTerminalActivityEnvelopes(slot.pending, envelope) : envelope;
       this.terminalActivityStats.coalesced += 1;
       return 0;
-    }
-    const now = this.terminalActivityClock();
-    const elapsed = now - slot.lastSentAt;
-    if (elapsed >= TERMINAL_ACTIVITY_THROTTLE_MS) {
-      slot.lastSentAt = now;
-      this.sendTerminalActivityNow(slot, envelope);
-      return 1;
     }
     slot.pending = envelope;
     this.terminalActivityStats.coalesced += 1;
@@ -13745,14 +13801,14 @@ export class NativeTabHost extends EventEmitter {
     return 0;
   }
 
-  private sendTerminalActivityNow(slot: TerminalActivitySlot, envelope: TerminalDataPayload): void {
+  private sendTerminalActivityNow(slot: TerminalActivitySlot<Electron.WebContents>, envelope: TerminalDataPayload): void {
     this.terminalActivityStats.sent += 1;
     this.terminalActivityStats.bytes += envelope.data.length;
     safeSendWebContents(slot.contents, TERMINAL_CHANNELS.ACTIVITY, envelope);
   }
 
   /** Sends the pending trailing envelope of one slot (if any) and stops its timer. */
-  private flushTerminalActivitySlot(slot: TerminalActivitySlot): void {
+  private flushTerminalActivitySlot(slot: TerminalActivitySlot<Electron.WebContents>): void {
     if (slot.timer) {
       clearTimeout(slot.timer);
       slot.timer = null;
@@ -13761,7 +13817,11 @@ export class NativeTabHost extends EventEmitter {
     slot.pending = null;
     if (!pending) return;
     if (slot.contents.isDestroyed()) return;
-    slot.lastSentAt = this.terminalActivityClock();
+    const now = this.terminalActivityClock();
+    slot.lastSentAt = now;
+    if (slot.streamState === 'streaming') {
+      slot.lastStreamAt = now;
+    }
     this.sendTerminalActivityNow(slot, pending);
     // A leading send is counted by its dispatch; a trailing one has no dispatch to count it.
     this.terminalFanoutMessages += 1;
@@ -13781,6 +13841,7 @@ export class NativeTabHost extends EventEmitter {
       slot.timer = null;
     }
     slot.pending = null;
+    resetTerminalActivitySlotState(slot);
   }
 
   /** Sends every pending trailing envelope now; used on shutdown paths and by tests. */
@@ -13830,23 +13891,7 @@ export class NativeTabHost extends EventEmitter {
     let activityPayload: TerminalDataPayload | undefined;
     const activityEnvelope = (): TerminalDataPayload => {
       if (activityPayload) return activityPayload;
-      if (payload.data.length <= TERMINAL_ACTIVITY_DATA_TAIL_CHARS) {
-        activityPayload = payload;
-      } else {
-        let tail = payload.data.slice(-TERMINAL_ACTIVITY_DATA_TAIL_CHARS);
-        // The cut point may land inside a UTF-16 surrogate pair; a lone low
-        // surrogate at the head renders as a replacement char in the classifier
-        // and in any pane that ends up writing the frame.
-        const first = tail.charCodeAt(0);
-        if (first >= 0xdc00 && first <= 0xdfff) tail = tail.slice(1);
-        // The retained data covers only the last chunk of the batch, so the
-        // envelope names the range it honestly carries. If a pane goes live
-        // mid-suppression, lastRenderedSeq+1 < throughSeq reads as a seq gap
-        // and recovers through the delta path instead of materializing a
-        // head-truncated batch as the full range.
-        const end = typeof payload.throughSeq === 'number' ? payload.throughSeq : payload.seq;
-        activityPayload = { ...payload, data: tail, fromSeq: end };
-      }
+      activityPayload = buildTerminalActivityEnvelope(payload);
       return activityPayload;
     };
     const sidebarContents = this.shell.isSidebarOpen ? this.shell.sidebarView?.webContents : undefined;
