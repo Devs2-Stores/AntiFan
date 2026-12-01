@@ -285,4 +285,43 @@ module.exports = [
   { id: 'image-distorted-contain-good', scanner: 'image-frame', html: kit('image-crop-good').replace('height:120px;object-fit:cover', 'height:240px;object-fit:contain'), expect: { control: true } },
   { id: 'registry-rules-unmeasured-without-thresholds', html: kit('min-font-size-bad'), expect: { absent: ['font-below-min', 'title-scale', 'input-height-band'], measuredRules: ['contrast-low'], unmeasuredRules: ['font-below-min', 'control-height-band', 'wrapped-label', 'icon-stroke-mismatch', 'overlay-fit', 'title-scale', 'input-height-band'] } },
   { id: 'registry-rules-measured-with-thresholds', thresholds: true, html: kit('page-good'), expect: { control: true, measuredRules: ['contrast-low', 'font-below-min', 'control-height-band', 'wrapped-label', 'icon-stroke-mismatch', 'overlay-fit', 'title-scale', 'input-height-band'] } },
+  {
+    // The cart-drawer subtotal row reported on 01/12/2026: the label cell is squeezed narrower
+    // than the two words it holds while the price cell stays wide.
+    id: 'squeezed-text-cart-subtotal-bad',
+    html: page(
+      '<main style="padding:24px">' +
+        '<div style="width:400px;border:1px solid #ddd;padding:16px">' +
+          '<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px">' +
+            '<span style="display:inline-block;width:46px;flex:none;font-weight:700;font-size:15px">Tạm tính</span>' +
+            '<span style="flex:1;font-size:13px;color:#555">(Giá tạm tính, báo giá thiết kế chính thức sau khảo sát)</span>' +
+            '<strong style="flex:none;font-size:16px">25,000,000₫</strong>' +
+          '</div>' +
+        '</div>' +
+      '</main>',
+    ),
+    expect: { rules: ['squeezed-text'] },
+  },
+  {
+    id: 'squeezed-text-cart-subtotal-good',
+    html: page(
+      '<main style="padding:24px">' +
+        '<div style="width:400px;border:1px solid #ddd;padding:16px">' +
+          '<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px">' +
+            '<span style="display:inline-block;flex:none;font-weight:700;font-size:15px">Tạm tính</span>' +
+            '<span style="flex:1;font-size:13px;color:#555">(Giá tạm tính, báo giá thiết kế chính thức sau khảo sát)</span>' +
+            '<strong style="flex:none;font-size:16px">25,000,000₫</strong>' +
+          '</div>' +
+        '</div>' +
+      '</main>',
+    ),
+    expect: { control: true },
+  },
+  {
+    // Ordinary copy wrapping in a narrow column is not a defect: the natural width of a
+    // paragraph exceeds the short-label cap, so it must never be reported.
+    id: 'squeezed-text-paragraph-control',
+    html: page('<main style="padding:24px"><div style="width:220px"><p style="font-size:14px">Phí vận chuyển và thuế được xác nhận tại bước thanh toán sau khi bạn nhập địa chỉ nhận hàng.</p></div></main>'),
+    expect: { absent: ['squeezed-text'] },
+  },
 ];

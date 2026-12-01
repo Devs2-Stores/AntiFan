@@ -51,6 +51,7 @@ export const VISUAL_QUALITY_RULE_IDS = [
   'font-below-min',
   'control-height-band',
   'wrapped-label',
+  'squeezed-text',
   'icon-stroke-mismatch',
   'overlay-fit',
   'title-scale',
@@ -158,8 +159,11 @@ export const VISUAL_QUALITY_LIMITS = Object.freeze({
   iconStrokeTolerancePx: 0.3,
   heightMismatchTolerancePx: 1,
   viewportFitTolerancePx: 1,
+  /** squeezed-text: a short label is only ever a defect when its one-line width stays under this cap; beyond it wrapping is normal copy. */
+  squeezedMaxNaturalPx: 240,
+  squeezedMaxChars: 60,
+  maxSqueezedCandidates: 1500,
 });
-
 const THRESHOLD_KEYS = ['minTextPx', 'minTapHitPx'] as const;
 
 function normalizeThresholds(value: VisualQualityThresholds | undefined): VisualQualityThresholds | null {
@@ -990,6 +994,74 @@ export class VisualQualityScanner {
           measured: { heightPx: own, tallestPx: Math.round(tallest * 10) / 10, bandPx: bandPx },
         }, 'input-band|' + fsel + '|' + Math.round(f.rect.height) + '|' + Math.round(tallest));
       }
+    }
+  }
+
+  // ---- squeezed-text: a short label forced onto extra lines because its box is narrower ----
+  // than the text itself. Unlike wrapped-label this covers non-interactive text (cart subtotal
+  // rows, price labels, definition terms), and it never fires for long copy: the natural width
+  // of a paragraph exceeds the cap, so ordinary wrapping text is never reported. Runs in every
+  // scan (not threshold-gated) so overlay panel scans see it too.
+  markMeasured('squeezed-text');
+  const squeezeCanvas = document.createElement('canvas');
+  const squeezeCtx = (squeezeCanvas.getContext && squeezeCanvas.getContext('2d')) || null;
+  if (squeezeCtx) {
+    const SQ_SKIP_SELECTOR = 'script, style, noscript, template, svg, pre, code, kbd, samp, textarea, input, select, option, button, [role="button"], [role="tab"], a[class*="btn"], a[class*="button"], a[class*="tab"]';
+    const sqRange = document.createRange();
+    const sqAll = scope.getElementsByTagName('*');
+    let sqChecked = 0;
+    for (let i = 0; i < sqAll.length; i++) {
+      if (sqChecked >= L.maxSqueezedCandidates) { truncatedReasons.push('squeezed-text scan capped at ' + L.maxSqueezedCandidates + ' candidates'); break; }
+      const el = sqAll[i];
+      if (isPreviewChrome(el) || hiddenFromAt(el)) continue;
+      if (el.closest(SQ_SKIP_SELECTOR)) continue;
+      // Text length first: it is the cheapest rejection and most elements never reach the style read.
+      const text = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (text.length < 2 || text.length > L.squeezedMaxChars) continue;
+      const cs = getComputedStyle(el);
+      if (cs.display === 'inline' || cs.display === 'none') continue;
+      const ws = cs.whiteSpace;
+      if (ws === 'nowrap' || ws === 'pre') continue;
+      if (cs.wordBreak === 'break-all') continue;
+      const r = el.getBoundingClientRect();
+      if (!rendered(el, r) || visuallyHidden(el, r) || offCanvas(r)) continue;
+      sqChecked++;
+      // Count the lines the text actually occupies.
+      const tw = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      let lines = 1;
+      let node;
+      while ((node = tw.nextNode())) {
+        if (!/\\S/.test(node.nodeValue)) continue;
+        sqRange.selectNodeContents(node);
+        const tops = [];
+        for (const q of sqRange.getClientRects()) {
+          if (q.height <= 0 || q.width <= 0) continue;
+          if (!tops.some((t) => Math.abs(t - q.top) < q.height / 2)) tops.push(q.top);
+        }
+        lines = Math.max(lines, tops.length);
+      }
+      if (lines < 2) continue;
+      // Natural width: the advance width of the same text on one line, in the element's own font.
+      const font = [cs.fontStyle, cs.fontVariant, cs.fontWeight, cs.fontSize + '/' + cs.lineHeight, cs.fontFamily].join(' ');
+      let natural = 0;
+      try {
+        squeezeCtx.font = font;
+        natural = squeezeCtx.measureText(text).width;
+      } catch (e) { continue; }
+      const spacing = parseFloat(cs.letterSpacing);
+      if (spacing > 0) natural += spacing * text.length;
+      if (!(natural > 0) || natural > L.squeezedMaxNaturalPx) continue;
+      const contentWidth = r.width - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0) - (parseFloat(cs.borderLeftWidth) || 0) - (parseFloat(cs.borderRightWidth) || 0);
+      if (contentWidth >= natural - 2) continue;
+      const sel = selectorOf(el);
+      push({
+        ruleId: 'squeezed-text',
+        severity: 'warning',
+        selector: sel,
+        details: 'Short label "' + text.slice(0, 40) + '" of ' + sel + ' wraps onto ' + lines + ' lines: its box is ' + Math.round(contentWidth) + 'px wide but the text needs ' + Math.round(natural) + 'px on one line',
+        rect: rectOf(r),
+        measured: { lines: lines, widthPx: Math.round(contentWidth), naturalWidthPx: Math.round(natural) },
+      }, 'squeeze|' + sel + '|' + Math.round(contentWidth));
     }
   }
 
