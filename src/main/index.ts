@@ -25,7 +25,7 @@ protocol.registerSchemesAsPrivileged([
 import { registerPreviewProtocolHandler } from './server/preview-protocol-handler';
 import { StorageLocations, DISK_CACHE_BYTES, MEDIA_CACHE_BYTES, rendererProcessLimit } from './config/storage-locations';
 import { appendBootIdentity, BOOT_IDENTITY_JOURNAL_FILE } from './config/boot-identity-journal';
-import { WorkspaceCapsuleManager, findReusableCapsule, type WorkspaceCapsule } from './project/workspace-capsule';
+import { WorkspaceCapsuleManager, canonicalFolderKey, findReusableCapsule, type WorkspaceCapsule } from './project/workspace-capsule';
 import { ProjectRegistry } from './project/project-registry';
 import { ProjectPreferences, PROJECT_PREFERENCES_FILE } from './project/project-preferences';
 import { reconcileProjectRecords } from './project/project-reconcile';
@@ -356,129 +356,319 @@ let capsuleManager: WorkspaceCapsuleManager | null = null;
 
 export { hasValidatedAffiliation, uniqueValidatedClaim, type ValidatedAffiliationCapsule } from './project/project-context';
 
-/**
- * Synchronize explicit capsule project/workspace affiliations into the ProjectRegistry.
- *
- * Capsule store is the durable record and the ProjectRegistry is the runtime projection.
- * Main's synchronizer is the single writer.
- *
- * Rules:
- * 1. For every capsule carrying explicit projectId + workspaceId:
- *    - Registers the project (id = capsule.projectId, name = capsule.name, state = 'open', dataRoot)
- *    - Registers the workspace (id = capsule.workspaceId, projectId, rootPath = capsule.workspacePath, state = 'attached')
- * 2. Idempotent: running twice leaves the registry unchanged.
- * 3. Never overwrites a newer root with an older one (compares updatedAt timestamps).
- * 4. Never invents a project for a capsule that claims none (absent or ambiguous affiliation stays unregistered).
- *    Matching the plan's "ambiguity is Unassigned" rule: multiple capsules claiming the same projectId is ambiguous.
- */
+function mintCapsuleAffiliation(
+  registry: ProjectRegistry,
+  manager: WorkspaceCapsuleManager | null,
+  capsule: WorkspaceCapsule,
+  dataRoot: string,
+  workspacePath: string,
+): { project: ProjectRecord; workspace: WorkspaceRecord } {
+  const name = capsule.name.trim() || path.basename(workspacePath) || 'Project';
+  const project = registry.createProject(name, dataRoot);
+  const workspace = registry.ensureInitialWorkspace(
+    project.id,
+    makeControlPlaneId('workspace'),
+    workspacePath,
+    dataRoot,
+  );
+  if (manager) {
+    manager.setAffiliation(capsule.id, { projectId: project.id, workspaceId: workspace.id });
+  } else {
+    capsule.projectId = project.id;
+    capsule.workspaceId = workspace.id;
+    capsule.migrationMarker = 'explicit';
+  }
+  return { project, workspace };
+}
+
+function registerValidatedCapsule(
+  capsule: ValidatedAffiliationCapsule,
+  registry: ProjectRegistry,
+  resolvedDataRoot: string,
+): { registeredProject: number; registeredWorkspace: number } {
+  const projectId = capsule.projectId;
+  const workspaceId = capsule.workspaceId;
+  const normalizedRoot = capsule.workspacePath && typeof capsule.workspacePath === 'string' && capsule.workspacePath.trim().length > 0
+    ? path.resolve(capsule.workspacePath)
+    : '';
+  const capsuleTimestamp = typeof capsule.updatedAt === 'number' && capsule.updatedAt > 0
+    ? capsule.updatedAt
+    : (typeof capsule.createdAt === 'number' && capsule.createdAt > 0 ? capsule.createdAt : Date.now());
+
+  let existingProject: ProjectRecord | undefined;
+  try {
+    existingProject = registry.getProject(projectId);
+  } catch {
+    existingProject = undefined;
+  }
+
+  let registeredProject = 0;
+  if (!existingProject) {
+    registry.registerProject({
+      id: projectId,
+      name: capsule.name || `Project-${projectId}`,
+      dataRoot: resolvedDataRoot,
+      state: 'open',
+      createdAt: capsule.createdAt || capsuleTimestamp,
+      updatedAt: capsuleTimestamp,
+    });
+    registeredProject = 1;
+  } else {
+    const shouldUpdateProject = existingProject.state !== 'open' ||
+      (capsuleTimestamp > existingProject.updatedAt && Boolean(capsule.name) && capsule.name !== existingProject.name);
+    if (shouldUpdateProject) {
+      registry.registerProject({
+        ...existingProject,
+        name: capsule.name || existingProject.name,
+        state: 'open',
+        updatedAt: Math.max(existingProject.updatedAt, capsuleTimestamp),
+      });
+    }
+  }
+
+  let registeredWorkspace = 0;
+  const existingWs = registry.findWorkspaceById(workspaceId);
+  if (!existingWs) {
+    registry.registerWorkspace({
+      id: workspaceId,
+      projectId,
+      rootPath: normalizedRoot,
+      state: 'attached',
+      createdAt: capsule.createdAt || capsuleTimestamp,
+      updatedAt: capsuleTimestamp,
+    });
+    registeredWorkspace = 1;
+  } else {
+    const rootMatches = process.platform === 'win32'
+      ? existingWs.rootPath.toLowerCase() === normalizedRoot.toLowerCase()
+      : existingWs.rootPath === normalizedRoot;
+
+    if (rootMatches && existingWs.projectId === projectId && existingWs.state === 'attached') {
+      return { registeredProject, registeredWorkspace };
+    }
+
+    if (!rootMatches && existingWs.updatedAt > capsuleTimestamp) {
+      return { registeredProject, registeredWorkspace };
+    }
+
+    registry.registerWorkspace({
+      ...existingWs,
+      projectId,
+      rootPath: normalizedRoot,
+      state: 'attached',
+      updatedAt: Math.max(existingWs.updatedAt, capsuleTimestamp),
+    });
+    registeredWorkspace = 1;
+  }
+
+  return { registeredProject, registeredWorkspace };
+}
+
+function duplicateKeeperRank(
+  capsule: ValidatedAffiliationCapsule,
+  existingRootKeys: ReadonlySet<string>,
+  existingWsIds: ReadonlySet<string>,
+  activeCapsuleId: string,
+): number {
+  const pathKey = typeof capsule.workspacePath === 'string' && capsule.workspacePath.trim().length > 0
+    ? canonicalFolderKey(capsule.workspacePath)
+    : '';
+  const rootMatch = pathKey.length > 0 && existingRootKeys.has(pathKey);
+  const wsIdMatch = existingWsIds.has(capsule.workspaceId);
+  if (rootMatch && wsIdMatch) return 4;
+  if (rootMatch) return 3;
+  if (wsIdMatch) return 2;
+  if (capsule.id === activeCapsuleId) return 1;
+  return 0;
+}
+
+function selectDuplicateProjectKeeper(
+  first: ValidatedAffiliationCapsule,
+  rest: readonly ValidatedAffiliationCapsule[],
+  projectId: string,
+  registry: ProjectRegistry,
+  activeCapsuleId: string,
+): ValidatedAffiliationCapsule {
+  let existingWorkspaces: WorkspaceRecord[] = [];
+  try {
+    existingWorkspaces = registry.listWorkspaces(projectId);
+  } catch {
+    existingWorkspaces = [];
+  }
+  const existingRootKeys = new Set<string>();
+  const existingWsIds = new Set<string>();
+  for (const ws of existingWorkspaces) {
+    existingWsIds.add(ws.id);
+    if (typeof ws.rootPath === 'string' && ws.rootPath.trim().length > 0) {
+      existingRootKeys.add(canonicalFolderKey(ws.rootPath));
+    }
+  }
+
+  let best = first;
+  let bestRank = duplicateKeeperRank(first, existingRootKeys, existingWsIds, activeCapsuleId);
+  for (const candidate of rest) {
+    const rank = duplicateKeeperRank(candidate, existingRootKeys, existingWsIds, activeCapsuleId);
+    if (rank !== bestRank) {
+      if (rank > bestRank) {
+        best = candidate;
+        bestRank = rank;
+      }
+      continue;
+    }
+    if (candidate.updatedAt !== best.updatedAt) {
+      if (candidate.updatedAt > best.updatedAt) {
+        best = candidate;
+      }
+      continue;
+    }
+    if (candidate.createdAt !== best.createdAt) {
+      if (candidate.createdAt < best.createdAt) {
+        best = candidate;
+      }
+      continue;
+    }
+    if (candidate.id.localeCompare(best.id) < 0) {
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+function selectLegacyCapsuleWinner(
+  first: WorkspaceCapsule,
+  rest: readonly WorkspaceCapsule[],
+  activeCapsuleId: string,
+): WorkspaceCapsule {
+  let best = first;
+  for (const candidate of rest) {
+    if (candidate.id === activeCapsuleId && best.id !== activeCapsuleId) {
+      best = candidate;
+      continue;
+    }
+    if (best.id === activeCapsuleId && candidate.id !== activeCapsuleId) {
+      continue;
+    }
+    if (candidate.updatedAt !== best.updatedAt) {
+      if (candidate.updatedAt > best.updatedAt) {
+        best = candidate;
+      }
+      continue;
+    }
+    if (candidate.createdAt !== best.createdAt) {
+      if (candidate.createdAt > best.createdAt) {
+        best = candidate;
+      }
+      continue;
+    }
+    if (candidate.id.localeCompare(best.id) < 0) {
+      best = candidate;
+    }
+  }
+  return best;
+}
+
 export function synchronizeCapsulesWithRegistry(
   capsules: WorkspaceCapsuleManager | WorkspaceCapsule[],
   registry: ProjectRegistry,
   dataRoot: string,
 ): { registeredProjects: number; registeredWorkspaces: number } {
+  const manager = Array.isArray(capsules) ? null : capsules;
   const capsuleList = Array.isArray(capsules) ? capsules : capsules.list();
+  const activeCapsuleId = manager?.getActive()?.id ?? '';
   const resolvedDataRoot = path.resolve(dataRoot);
 
-  const validExplicitCapsules: ValidatedAffiliationCapsule[] = [];
-  const projectClaimCounts = new Map<string, number>();
+  const validatedByProjectId = new Map<string, ValidatedAffiliationCapsule[]>();
+  const unaffiliated: WorkspaceCapsule[] = [];
 
   for (const capsule of capsuleList) {
-    if (!hasValidatedAffiliation(capsule)) continue;
-    validExplicitCapsules.push(capsule);
-    const count = projectClaimCounts.get(capsule.projectId) || 0;
-    projectClaimCounts.set(capsule.projectId, count + 1);
+    if (hasValidatedAffiliation(capsule)) {
+      const group = validatedByProjectId.get(capsule.projectId);
+      if (group) {
+        group.push(capsule);
+      } else {
+        validatedByProjectId.set(capsule.projectId, [capsule]);
+      }
+    } else {
+      unaffiliated.push(capsule);
+    }
+  }
+
+  const openProjectIds = new Set(
+    registry.listProjects()
+      .filter((project) => project.state === 'open' && project.id !== CONTROL_PLANE_DEFAULT_PROJECT_ID)
+      .map((project) => project.id),
+  );
+  const claimedPathKeys = new Set<string>();
+  for (const ws of registry.listAllWorkspaces()) {
+    if (ws.state !== 'attached' || !openProjectIds.has(ws.projectId)) continue;
+    if (typeof ws.rootPath === 'string' && ws.rootPath.trim().length > 0) {
+      claimedPathKeys.add(canonicalFolderKey(ws.rootPath));
+    }
   }
 
   let registeredProjects = 0;
   let registeredWorkspaces = 0;
 
-  for (const capsule of validExplicitCapsules) {
-    const projectId = capsule.projectId;
-    const workspaceId = capsule.workspaceId;
+  for (const [projectId, group] of validatedByProjectId) {
+    const [first, ...rest] = group;
+    if (!first) continue;
 
-    // Ambiguity check: multiple capsules claiming the same project ID is ambiguous -> stays unregistered
-    if ((projectClaimCounts.get(projectId) || 0) > 1) {
+    if (rest.length === 0) {
+      const counts = registerValidatedCapsule(first, registry, resolvedDataRoot);
+      registeredProjects += counts.registeredProject;
+      registeredWorkspaces += counts.registeredWorkspace;
+      if (typeof first.workspacePath === 'string' && first.workspacePath.trim().length > 0) {
+        claimedPathKeys.add(canonicalFolderKey(first.workspacePath));
+      }
       continue;
     }
 
-    const normalizedRoot = capsule.workspacePath && typeof capsule.workspacePath === 'string' && capsule.workspacePath.trim().length > 0
-      ? path.resolve(capsule.workspacePath)
-      : '';
-    const capsuleTimestamp = typeof capsule.updatedAt === 'number' && capsule.updatedAt > 0
-      ? capsule.updatedAt
-      : (typeof capsule.createdAt === 'number' && capsule.createdAt > 0 ? capsule.createdAt : Date.now());
-
-    // 1. Ensure/register project
-    let existingProject: ProjectRecord | undefined;
-    try {
-      existingProject = registry.getProject(projectId);
-    } catch {
-      existingProject = undefined;
+    const keeper = selectDuplicateProjectKeeper(first, rest, projectId, registry, activeCapsuleId);
+    const keeperCounts = registerValidatedCapsule(keeper, registry, resolvedDataRoot);
+    registeredProjects += keeperCounts.registeredProject;
+    registeredWorkspaces += keeperCounts.registeredWorkspace;
+    if (typeof keeper.workspacePath === 'string' && keeper.workspacePath.trim().length > 0) {
+      claimedPathKeys.add(canonicalFolderKey(keeper.workspacePath));
     }
 
-    if (!existingProject) {
-      registry.registerProject({
-        id: projectId,
-        name: capsule.name || `Project-${projectId}`,
-        dataRoot: resolvedDataRoot,
-        state: 'open',
-        createdAt: capsule.createdAt || capsuleTimestamp,
-        updatedAt: capsuleTimestamp,
-      });
+    for (const duplicate of group) {
+      if (duplicate.id === keeper.id) continue;
+      const normalizedRoot = duplicate.workspacePath && typeof duplicate.workspacePath === 'string' && duplicate.workspacePath.trim().length > 0
+        ? path.resolve(duplicate.workspacePath)
+        : '';
+      const reassigned = mintCapsuleAffiliation(registry, manager, duplicate, resolvedDataRoot, normalizedRoot);
       registeredProjects++;
-    } else {
-      // If project exists, keep it open; update if capsule is newer and name changed
-      const shouldUpdateProject = existingProject.state !== 'open' ||
-        (capsuleTimestamp > existingProject.updatedAt && capsule.name && capsule.name !== existingProject.name);
-      if (shouldUpdateProject) {
-        registry.registerProject({
-          ...existingProject,
-          name: capsule.name || existingProject.name,
-          state: 'open',
-          updatedAt: Math.max(existingProject.updatedAt, capsuleTimestamp),
-        });
-      }
-    }
-
-    // 2. Ensure/register workspace
-    const existingWs = registry.findWorkspaceById(workspaceId);
-    if (!existingWs) {
-      registry.registerWorkspace({
-        id: workspaceId,
-        projectId,
-        rootPath: normalizedRoot,
-        state: 'attached',
-        createdAt: capsule.createdAt || capsuleTimestamp,
-        updatedAt: capsuleTimestamp,
-      });
       registeredWorkspaces++;
-    } else {
-      // Workspace already exists.
-      // Idempotency: if root, project, and state match, do nothing.
-      const rootMatches = process.platform === 'win32'
-        ? existingWs.rootPath.toLowerCase() === normalizedRoot.toLowerCase()
-        : existingWs.rootPath === normalizedRoot;
-
-      if (rootMatches && existingWs.projectId === projectId && existingWs.state === 'attached') {
-        continue;
+      if (normalizedRoot) {
+        claimedPathKeys.add(canonicalFolderKey(normalizedRoot));
       }
-
-      // If roots differ: never overwrite a newer root with an older one!
-      if (!rootMatches) {
-        if (existingWs.updatedAt > capsuleTimestamp) {
-          continue;
-        }
-      }
-
-      registry.registerWorkspace({
-        ...existingWs,
-        projectId,
-        rootPath: normalizedRoot,
-        state: 'attached',
-        updatedAt: Math.max(existingWs.updatedAt, capsuleTimestamp),
-      });
-      registeredWorkspaces++;
+      console.warn(`[capsule-sync] duplicate projectId=${projectId}: kept capsule=${keeper.id} (${keeper.workspacePath}), reassigned capsule=${duplicate.id} (${duplicate.workspacePath}) to projectId=${reassigned.project.id} workspaceId=${reassigned.workspace.id}`);
     }
+  }
+
+  const legacyByPath = new Map<string, WorkspaceCapsule[]>();
+  for (const capsule of unaffiliated) {
+    if (capsule.migrationMarker === 'explicit') continue;
+    if (typeof capsule.workspacePath !== 'string' || capsule.workspacePath.trim().length === 0) continue;
+    const pathKey = canonicalFolderKey(capsule.workspacePath);
+    if (claimedPathKeys.has(pathKey)) continue;
+    const group = legacyByPath.get(pathKey);
+    if (group) {
+      group.push(capsule);
+    } else {
+      legacyByPath.set(pathKey, [capsule]);
+    }
+  }
+
+  for (const [pathKey, candidates] of legacyByPath) {
+    const [first, ...rest] = candidates;
+    if (!first) continue;
+    const winner = selectLegacyCapsuleWinner(first, rest, activeCapsuleId);
+    const normalizedRoot = path.resolve(winner.workspacePath);
+    mintCapsuleAffiliation(registry, manager, winner, resolvedDataRoot, normalizedRoot);
+    registeredProjects++;
+    registeredWorkspaces++;
+    claimedPathKeys.add(pathKey);
   }
 
   return { registeredProjects, registeredWorkspaces };
@@ -3631,15 +3821,8 @@ function projectIdForResolvedFolder(
     // is how one directory becomes nine rows that each claim to be its own workspace.
     const reusable = findReusableCapsule(manager.list(), resolved, manager.getActive()?.id ?? '');
     const name = reusable && reusable.name.trim() ? reusable.name.trim() : path.basename(resolved) || 'Project';
-    const project = projectRegistry.createProject(name, dataRoot);
-    const workspace = projectRegistry.ensureInitialWorkspace(
-      project.id,
-      makeControlPlaneId('workspace'),
-      resolved,
-      dataRoot,
-    );
     const capsule = reusable ?? manager.create(name, resolved);
-    manager.setAffiliation(capsule.id, { projectId: project.id, workspaceId: workspace.id });
+    const { project, workspace } = mintCapsuleAffiliation(projectRegistry, manager, capsule, dataRoot, resolved);
     recordLifecycleEvent(reusable ? 'project-open.folder-reused' : 'project-open.folder-created', {
       projectId: project.id,
       workspaceId: workspace.id,

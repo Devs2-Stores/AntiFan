@@ -12,6 +12,13 @@ installElectronStub();
 
 import { ProjectRegistry } from '../../src/main/project/project-registry';
 import { WorkspaceCapsuleManager } from '../../src/main/project/workspace-capsule';
+import { ControlPlaneRuntime } from '../../src/main/control-plane/control-plane-runtime';
+import type { TerminalManager } from '../../src/main/browser/terminal-manager';
+import {
+  CONTROL_PLANE_DEFAULT_PROJECT_ID,
+  CONTROL_PLANE_DEFAULT_WORKSPACE_ID,
+  isControlPlaneId,
+} from '../../src/shared/control-plane-contracts';
 import {
   synchronizeCapsulesWithRegistry,
   isKnownProjectId,
@@ -97,7 +104,7 @@ describe('Capsule store to ProjectRegistry synchronization', () => {
     }
   });
 
-  it('a capsule with no affiliation registers nothing', () => {
+  it('a legacy capsule missing ids gets minted, persisted via capsule store, registered, and stays idempotent on rerun', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-sync-test-2-'));
     try {
       const statePath = path.join(tmpDir, 'workspace-capsules.json');
@@ -110,19 +117,159 @@ describe('Capsule store to ProjectRegistry synchronization', () => {
         affiliationAuthority: { projectRegistry: registry },
       });
 
-      manager.create('Legacy Workspace', wsPath);
+      const created = manager.create('Legacy Workspace', wsPath);
+      assert.strictEqual(created.projectId, undefined);
+      assert.strictEqual(created.workspaceId, undefined);
 
-      // Run synchronization on unaffiliated capsule
       const syncResult = synchronizeCapsulesWithRegistry(manager, registry, tmpDir);
-      assert.strictEqual(syncResult.registeredProjects, 0);
-      assert.strictEqual(syncResult.registeredWorkspaces, 0);
+      assert.strictEqual(syncResult.registeredProjects, 1);
+      assert.strictEqual(syncResult.registeredWorkspaces, 1);
 
-      // Registry remains completely empty
-      assert.strictEqual(registry.listProjects().length, 0);
-      assert.strictEqual(registry.listAllWorkspaces().length, 0);
+      const updated = manager.get(created.id);
+      if (!hasValidatedAffiliation(updated)) {
+        assert.fail('expected backfilled capsule to have validated affiliation');
+      }
+      assert.ok(isControlPlaneId(updated.projectId, 'project'));
+      assert.ok(isControlPlaneId(updated.workspaceId, 'workspace'));
+      assert.strictEqual(updated.migrationMarker, 'explicit');
 
-      // Unknown project is still refused
+      const project = registry.getProject(updated.projectId);
+      assert.strictEqual(project.name, 'Legacy Workspace');
+      assert.strictEqual(project.state, 'open');
+
+      const workspace = registry.getWorkspace(updated.workspaceId, updated.projectId);
+      assert.strictEqual(workspace.rootPath, path.resolve(wsPath));
+      assert.strictEqual(workspace.state, 'attached');
+
+      const diskAfterFirst = fs.readFileSync(statePath, 'utf8');
+
+      const secondResult = synchronizeCapsulesWithRegistry(manager, registry, tmpDir);
+      assert.strictEqual(secondResult.registeredProjects, 0);
+      assert.strictEqual(secondResult.registeredWorkspaces, 0);
+      assert.strictEqual(fs.readFileSync(statePath, 'utf8'), diskAfterFirst);
+      assert.strictEqual(manager.get(created.id).projectId, updated.projectId);
+      assert.strictEqual(manager.get(created.id).workspaceId, updated.workspaceId);
+
+      const reloaded = new WorkspaceCapsuleManager({
+        filePath: statePath,
+        affiliationAuthority: { projectRegistry: registry },
+      });
+      const thirdResult = synchronizeCapsulesWithRegistry(reloaded, registry, tmpDir);
+      assert.strictEqual(thirdResult.registeredProjects, 0);
+      assert.strictEqual(thirdResult.registeredWorkspaces, 0);
+      assert.strictEqual(fs.readFileSync(statePath, 'utf8'), diskAfterFirst);
+
+      const freshRegistry = new ProjectRegistry();
+      const reloadedForFreshRegistry = new WorkspaceCapsuleManager({
+        filePath: statePath,
+        affiliationAuthority: { projectRegistry: freshRegistry },
+      });
+      const freshResult = synchronizeCapsulesWithRegistry(reloadedForFreshRegistry, freshRegistry, tmpDir);
+      assert.strictEqual(freshResult.registeredProjects, 1);
+      assert.strictEqual(freshResult.registeredWorkspaces, 1);
+      assert.strictEqual(freshRegistry.getWorkspace(updated.workspaceId, updated.projectId).rootPath, path.resolve(wsPath));
+      assert.strictEqual(fs.readFileSync(statePath, 'utf8'), diskAfterFirst);
+
       assert.strictEqual(isKnownProjectId('project-00000000-0000-4000-8000-0000000000ff'), false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('duplicate legacy capsules for one path keep existing explicit affiliation intact and mint only one representative', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-sync-test-dup-path-'));
+    try {
+      const statePath = path.join(tmpDir, 'workspace-capsules.json');
+      const explicitDir = path.join(tmpDir, 'explicit-dir');
+      const multiLegacyDir = path.join(tmpDir, 'multi-legacy-dir');
+      fs.mkdirSync(explicitDir, { recursive: true });
+      fs.mkdirSync(multiLegacyDir, { recursive: true });
+
+      const explicitProjectId = 'project-00000000-0000-4000-8000-0000000000f1';
+      const explicitWorkspaceId = 'workspace-00000000-0000-4000-8000-0000000000f1';
+
+      fs.writeFileSync(statePath, JSON.stringify({
+        version: 2,
+        activeCapsuleId: 'capsule-explicit-owner',
+        capsules: [
+          {
+            id: 'capsule-legacy-shadow',
+            name: 'Shadow Legacy',
+            workspacePath: explicitDir,
+            state: {},
+            createdAt: 500,
+            updatedAt: 500,
+            migrationMarker: 'legacy',
+          },
+          {
+            id: 'capsule-explicit-owner',
+            name: 'Explicit Owner',
+            workspacePath: explicitDir,
+            state: {},
+            createdAt: 1000,
+            updatedAt: 1000,
+            projectId: explicitProjectId,
+            workspaceId: explicitWorkspaceId,
+            migrationMarker: 'explicit',
+          },
+          {
+            id: 'capsule-legacy-old',
+            name: 'Legacy Old',
+            workspacePath: multiLegacyDir,
+            state: {},
+            createdAt: 1000,
+            updatedAt: 1000,
+            migrationMarker: 'legacy',
+          },
+          {
+            id: 'capsule-legacy-new',
+            name: 'Legacy New',
+            workspacePath: multiLegacyDir,
+            state: {},
+            createdAt: 1500,
+            updatedAt: 2000,
+            migrationMarker: 'legacy',
+          },
+        ],
+      }, null, 2), 'utf8');
+
+      const registry = new ProjectRegistry();
+      const manager = new WorkspaceCapsuleManager({
+        filePath: statePath,
+        affiliationAuthority: { projectRegistry: registry },
+      });
+
+      const first = synchronizeCapsulesWithRegistry(manager, registry, tmpDir);
+      assert.strictEqual(first.registeredProjects, 2);
+      assert.strictEqual(first.registeredWorkspaces, 2);
+
+      const owner = manager.get('capsule-explicit-owner');
+      assert.strictEqual(owner.projectId, explicitProjectId);
+      assert.strictEqual(owner.workspaceId, explicitWorkspaceId);
+      assert.strictEqual(manager.get('capsule-legacy-shadow').projectId, undefined);
+      assert.strictEqual(manager.get('capsule-legacy-shadow').workspaceId, undefined);
+      assert.deepStrictEqual(
+        registry.findWorkspacesByRoot(explicitDir).map((ws) => ws.projectId),
+        [explicitProjectId],
+      );
+
+      const winner = manager.get('capsule-legacy-new');
+      if (!hasValidatedAffiliation(winner)) {
+        assert.fail('expected winning legacy capsule to have validated affiliation');
+      }
+      assert.strictEqual(winner.migrationMarker, 'explicit');
+      assert.strictEqual(manager.get('capsule-legacy-old').projectId, undefined);
+      assert.strictEqual(manager.get('capsule-legacy-old').workspaceId, undefined);
+      assert.deepStrictEqual(
+        registry.findWorkspacesByRoot(multiLegacyDir).map((ws) => ws.projectId),
+        [winner.projectId],
+      );
+
+      const diskAfterFirst = fs.readFileSync(statePath, 'utf8');
+      const second = synchronizeCapsulesWithRegistry(manager, registry, tmpDir);
+      assert.strictEqual(second.registeredProjects, 0);
+      assert.strictEqual(second.registeredWorkspaces, 0);
+      assert.strictEqual(fs.readFileSync(statePath, 'utf8'), diskAfterFirst);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -182,7 +329,7 @@ describe('Capsule store to ProjectRegistry synchronization', () => {
     }
   });
 
-  it('two capsules claiming one project stay unregistered and unauthorized', () => {
+  it('duplicate projectId capsules keep matching workspacePath, reassign duplicate with one log line, and stay idempotent', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-sync-test-5-'));
     try {
       const statePath = path.join(tmpDir, 'workspace-capsules.json');
@@ -191,11 +338,14 @@ describe('Capsule store to ProjectRegistry synchronization', () => {
       fs.mkdirSync(firstPath, { recursive: true });
       fs.mkdirSync(secondPath, { recursive: true });
 
+      const sharedProjectId = 'project-00000000-0000-4000-8000-0000000000d5';
+      const matchingWorkspaceId = 'workspace-00000000-0000-4000-8000-0000000000d6';
+
       const registry = new ProjectRegistry();
-      const projectId = 'project-00000000-0000-4000-8000-0000000000d5';
+      registry.ensureInitialWorkspace(sharedProjectId, matchingWorkspaceId, secondPath, tmpDir);
 
       fs.writeFileSync(statePath, JSON.stringify({
-        version: 1,
+        version: 2,
         activeCapsuleId: 'capsule-claim-a',
         capsules: [
           {
@@ -204,8 +354,8 @@ describe('Capsule store to ProjectRegistry synchronization', () => {
             workspacePath: firstPath,
             state: {},
             createdAt: 1000,
-            updatedAt: 1000,
-            projectId,
+            updatedAt: 2000,
+            projectId: sharedProjectId,
             workspaceId: 'workspace-00000000-0000-4000-8000-0000000000d5',
             migrationMarker: 'explicit',
           },
@@ -216,8 +366,8 @@ describe('Capsule store to ProjectRegistry synchronization', () => {
             state: {},
             createdAt: 1000,
             updatedAt: 1000,
-            projectId,
-            workspaceId: 'workspace-00000000-0000-4000-8000-0000000000d6',
+            projectId: sharedProjectId,
+            workspaceId: matchingWorkspaceId,
             migrationMarker: 'explicit',
           },
         ],
@@ -228,15 +378,106 @@ describe('Capsule store to ProjectRegistry synchronization', () => {
         affiliationAuthority: { projectRegistry: registry },
       });
 
-      const syncResult = synchronizeCapsulesWithRegistry(manager, registry, tmpDir);
-      assert.strictEqual(syncResult.registeredProjects, 0, 'two claims on one project is ambiguity, not a tiebreak');
-      assert.strictEqual(syncResult.registeredWorkspaces, 0);
-      assert.strictEqual(registry.listAllWorkspaces().length, 0);
-      assert.strictEqual(
-        uniqueValidatedClaim(manager.list(), projectId),
-        undefined,
-        'an ambiguous claim must not authorize an open: the registry holds no workspace for it',
-      );
+      const warnings: string[] = [];
+      const originalWarn = console.warn;
+      console.warn = (...args: unknown[]) => {
+        warnings.push(args.map((arg) => String(arg)).join(' '));
+      };
+      let firstSync: { registeredProjects: number; registeredWorkspaces: number };
+      try {
+        firstSync = synchronizeCapsulesWithRegistry(manager, registry, tmpDir);
+      } finally {
+        console.warn = originalWarn;
+      }
+
+      assert.strictEqual(firstSync.registeredProjects, 1);
+      assert.strictEqual(firstSync.registeredWorkspaces, 1);
+      assert.strictEqual(warnings.length, 1);
+      assert.match(warnings[0] ?? '', new RegExp(sharedProjectId));
+      assert.match(warnings[0] ?? '', /capsule-claim-b/);
+      assert.match(warnings[0] ?? '', /capsule-claim-a/);
+
+      const keeper = manager.get('capsule-claim-b');
+      const reassigned = manager.get('capsule-claim-a');
+      if (!hasValidatedAffiliation(reassigned)) {
+        assert.fail('expected reassigned duplicate capsule to have validated affiliation');
+      }
+      assert.strictEqual(keeper.projectId, sharedProjectId);
+      assert.strictEqual(keeper.workspaceId, matchingWorkspaceId);
+      assert.ok(isControlPlaneId(reassigned.projectId, 'project'));
+      assert.ok(isControlPlaneId(reassigned.workspaceId, 'workspace'));
+      assert.notStrictEqual(reassigned.projectId, sharedProjectId);
+      assert.strictEqual(uniqueValidatedClaim(manager.list(), sharedProjectId)?.id, 'capsule-claim-b');
+      assert.strictEqual(uniqueValidatedClaim(manager.list(), reassigned.projectId)?.id, 'capsule-claim-a');
+      assert.deepStrictEqual(registry.findWorkspacesByRoot(secondPath).map((ws) => ws.projectId), [sharedProjectId]);
+      assert.deepStrictEqual(registry.findWorkspacesByRoot(firstPath).map((ws) => ws.projectId), [reassigned.projectId]);
+
+      const diskAfterFirst = fs.readFileSync(statePath, 'utf8');
+      const warningsSecond: string[] = [];
+      console.warn = (...args: unknown[]) => {
+        warningsSecond.push(args.map((arg) => String(arg)).join(' '));
+      };
+      let secondSync: { registeredProjects: number; registeredWorkspaces: number };
+      try {
+        secondSync = synchronizeCapsulesWithRegistry(manager, registry, tmpDir);
+      } finally {
+        console.warn = originalWarn;
+      }
+      assert.strictEqual(secondSync.registeredProjects, 0);
+      assert.strictEqual(secondSync.registeredWorkspaces, 0);
+      assert.strictEqual(warningsSecond.length, 0);
+      assert.strictEqual(fs.readFileSync(statePath, 'utf8'), diskAfterFirst);
+
+      const coldStatePath = path.join(tmpDir, 'cold-workspace-capsules.json');
+      fs.writeFileSync(coldStatePath, JSON.stringify({
+        version: 2,
+        activeCapsuleId: 'capsule-claim-a',
+        capsules: [
+          {
+            id: 'capsule-claim-a',
+            name: 'Claim A',
+            workspacePath: firstPath,
+            state: {},
+            createdAt: 1000,
+            updatedAt: 1000,
+            projectId: sharedProjectId,
+            workspaceId: 'workspace-00000000-0000-4000-8000-0000000000d5',
+            migrationMarker: 'explicit',
+          },
+          {
+            id: 'capsule-claim-b',
+            name: 'Claim B',
+            workspacePath: secondPath,
+            state: {},
+            createdAt: 1000,
+            updatedAt: 2000,
+            projectId: sharedProjectId,
+            workspaceId: matchingWorkspaceId,
+            migrationMarker: 'explicit',
+          },
+        ],
+      }, null, 2), 'utf8');
+
+      const coldRegistry = new ProjectRegistry();
+      const coldManager = new WorkspaceCapsuleManager({
+        filePath: coldStatePath,
+        affiliationAuthority: { projectRegistry: coldRegistry },
+      });
+      const coldWarnings: string[] = [];
+      console.warn = (...args: unknown[]) => {
+        coldWarnings.push(args.map((arg) => String(arg)).join(' '));
+      };
+      try {
+        const coldFirst = synchronizeCapsulesWithRegistry(coldManager, coldRegistry, tmpDir);
+        assert.strictEqual(coldFirst.registeredProjects, 2);
+        assert.strictEqual(coldFirst.registeredWorkspaces, 2);
+      } finally {
+        console.warn = originalWarn;
+      }
+      assert.strictEqual(coldWarnings.length, 1);
+      assert.strictEqual(coldManager.get('capsule-claim-a').projectId, sharedProjectId);
+      assert.notStrictEqual(coldManager.get('capsule-claim-b').projectId, sharedProjectId);
+      assert.strictEqual(synchronizeCapsulesWithRegistry(coldManager, coldRegistry, tmpDir).registeredProjects, 0);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -369,6 +610,100 @@ describe('Capsule store to ProjectRegistry synchronization', () => {
       assert.strictEqual(record.workspaceId, workspaceId);
       assert.strictEqual(record.projectId, projectId);
       assert.ok(record.workspacePath && record.workspacePath.length > 0);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('cwd inside a backfilled legacy child capsule resolves to itself rather than an enclosing parent capsule', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-sync-test-6-'));
+    try {
+      const statePath = path.join(tmpDir, 'workspace-capsules.json');
+      const cpDataRoot = path.join(tmpDir, 'cp');
+      const appsDir = path.join(tmpDir, 'apps');
+      const pancakeDir = path.join(appsDir, 'Pancake');
+      const pancakeSubDir = path.join(pancakeDir, 'src');
+      fs.mkdirSync(pancakeSubDir, { recursive: true });
+      fs.mkdirSync(cpDataRoot, { recursive: true });
+
+      const parentProjectId = 'project-00000000-0000-4000-8000-0000000000e9';
+      const parentWorkspaceId = 'workspace-00000000-0000-4000-8000-0000000000e9';
+
+      fs.writeFileSync(statePath, JSON.stringify({
+        version: 2,
+        activeCapsuleId: 'capsule-pancake',
+        capsules: [
+          {
+            id: 'capsule-apps',
+            name: 'apps',
+            workspacePath: appsDir,
+            state: {},
+            createdAt: 1000,
+            updatedAt: 1000,
+            projectId: parentProjectId,
+            workspaceId: parentWorkspaceId,
+            migrationMarker: 'explicit',
+          },
+          {
+            id: 'capsule-pancake',
+            name: 'Pancake',
+            workspacePath: pancakeDir,
+            state: {},
+            createdAt: 1200,
+            updatedAt: 1200,
+            migrationMarker: 'legacy',
+          },
+        ],
+      }, null, 2), 'utf8');
+
+      const registry = new ProjectRegistry();
+      const manager = new WorkspaceCapsuleManager({
+        filePath: statePath,
+        affiliationAuthority: { projectRegistry: registry },
+      });
+
+      const syncResult = synchronizeCapsulesWithRegistry(manager, registry, tmpDir);
+      assert.strictEqual(syncResult.registeredProjects, 2);
+      assert.strictEqual(syncResult.registeredWorkspaces, 2);
+
+      const pancake = manager.get('capsule-pancake');
+      if (!hasValidatedAffiliation(pancake)) {
+        assert.fail('expected Pancake legacy capsule to have validated affiliation');
+      }
+      assert.notStrictEqual(pancake.projectId, parentProjectId);
+
+      const terminalStub = {
+        sessionCapsuleId: () => undefined,
+        sessionOwnerKey: () => undefined,
+        getStats: () => ({ sessions: 0 }),
+        getSession: () => undefined,
+        listSessions: () => [],
+        getActiveSessionId: () => undefined,
+        getCurrentCwd: () => undefined,
+      } as unknown as TerminalManager;
+
+      const runtime = new ControlPlaneRuntime({
+        projectId: CONTROL_PLANE_DEFAULT_PROJECT_ID,
+        workspaceId: CONTROL_PLANE_DEFAULT_WORKSPACE_ID,
+        projects: registry,
+        dataRoot: cpDataRoot,
+        terminal: terminalStub,
+      });
+
+      const resolvedPancake = runtime.resolveWorkspaceForSession({ cwd: pancakeDir });
+      assert.strictEqual(resolvedPancake.projectId, pancake.projectId);
+      assert.strictEqual(resolvedPancake.id, pancake.workspaceId);
+      assert.strictEqual(resolvedPancake.rootPath, path.resolve(pancakeDir));
+
+      const resolvedSubdir = runtime.resolveWorkspaceForSession({ cwd: pancakeSubDir });
+      assert.strictEqual(resolvedSubdir.projectId, pancake.projectId);
+      assert.strictEqual(resolvedSubdir.id, pancake.workspaceId);
+      assert.strictEqual(resolvedSubdir.rootPath, path.resolve(pancakeDir));
+
+      const resolvedParent = runtime.resolveWorkspaceForSession({ cwd: appsDir });
+      assert.strictEqual(resolvedParent.projectId, parentProjectId);
+      assert.strictEqual(resolvedParent.id, parentWorkspaceId);
+      assert.strictEqual(resolvedParent.rootPath, path.resolve(appsDir));
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
