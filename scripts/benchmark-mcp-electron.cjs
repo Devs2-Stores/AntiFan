@@ -98,6 +98,8 @@ function browserHostFields(h, affiliation) {
     evalJs: (expression, tabId, paneId, userGesture, timeoutMs) => h.evalJs(expression, tabId, paneId, userGesture, timeoutMs),
     evalJsInFrame: (expression, frameUrl, tabId, paneId, userGesture, timeoutMs) => h.evalJsInFrame(expression, frameUrl, tabId, paneId, userGesture, timeoutMs),
     getNetworkTracker: () => h.getNetworkTracker(),
+    getNetworkLog: (tabId, filters) => h.getNetworkLog(tabId, filters),
+    setControl: (params) => h.setControl(params),
     getDiagnostics: (tabId, level) => h.getDiagnostics(tabId, level),
     runResponsiveCheck: (params) => h.runResponsiveCheck(params),
     agentTrajectory: (params) => h.agentTrajectory(params),
