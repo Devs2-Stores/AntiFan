@@ -141,10 +141,9 @@ Commands
        [--mode auto|fresh|followup] [--cwd DIR] [--skip-token-probe --reason "<why>"] [--owner-quote "<owner's words>"]
        [--allow-busy] [--allow-low-memory] [--allow-low-disk] [--allow-no-owner] [--allow-extra-round --reason "<text>"]
        [--ignore-deps --reason "<why>"] [--allow-ide-suffix-model] [--cap name=NUMBER]... [--forbid "<action>"]...
-       [--files "p1,p2"] [--snapshot-max-mb N] [--no-snapshot --reason "<why>"]
+       [--request-id ID] [--files "p1,p2"] [--snapshot-max-mb N] [--no-snapshot --reason "<why>"]
        A work round is refused (exit 4, next: names blocking deps) while any dep is not verified/user-approved/closed,
        unless --ignore-deps --reason "<why>" is passed (stored on the round).
-       [--allow-ide-suffix-model] [--cap name=NUMBER]... [--forbid "<action>"]... [--request-id ID]
        Without --prompt a work/followup round uses the round's own prompt file (<slug>.prompt.md that init wrote, later
        <slug>.rN.prompt.md) and is refused when that file does not exist; close and review write their template there.
        Stamp dispatchedAt/preRunSeq, append a round, state=dispatched, print {input} for terminal.write. A followup round
@@ -297,17 +296,16 @@ Commands
        worker). A closed job that still has a live worker is listed too: close those terminals.
        Each row shows roundsUsed/maxRounds (work+followup rounds that are not dead) and deadRounds/maxDeadRounds.
   needs-me [--leader T] [--all] [--stale-hours N] [--text]
-       Read-only board of the Leader's jobs: who waits for the user, dead workers, stale jobs. --text prints one screen.
+       Read-only board of the Leader's jobs: who waits for the user, dead workers, stale jobs, plus 'ready'
+       (open jobs whose deps are all done) and 'blocked-by-deps' groups. --text prints one screen.
+  ready [--leader TERMINAL]
+       List open jobs whose job.json.deps are all done (verified, user-approved or closed), with suggested dispatch commands.
   broadcast --text "<one line>" [--all|--idle|--busy] [--job DIR...] [--leader T] [--send]
        Select live workers of the Leader's open jobs (using worker-status/liveness), print a terminal.write
        {sessionId, message} payload for each idle OMP pane (running/waiting_user panes are marked deferred, never
        forced) and append a record to <jobDir>/broadcasts.jsonl for every matched job. --send delivers ready
        payloads directly via the AntiFan MCP proxy (same Leader-scope check as close-worker.mjs; deferred panes
        are still not forced).
-       Read-only board of the Leader's jobs: who waits for the user, dead workers, stale jobs, plus 'ready'
-       (open jobs whose deps are all done) and 'blocked-by-deps' groups. --text prints one screen.
-  ready [--leader TERMINAL]
-       List open jobs whose job.json.deps are all done (verified, user-approved or closed), with suggested dispatch commands.
   lessons  List the PENDING lesson candidates that closing jobs stored in AntiFan Core (LEADER_LEARN=off disables learning).
   approve --job DIR [--allow-outstanding] [--force] [--request-id ID]  User said yes: state=user-approved; mints the one-time close token.
   close --job DIR [--without-done] [--force] [--keep-workers] [--request-id ID]  state=closed (needs approval and a verified close round).
