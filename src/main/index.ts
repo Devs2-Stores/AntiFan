@@ -1343,6 +1343,13 @@ function attachSharedServices(host: NativeTabHost): void {
   // window, so the answer is Main's directory-wide one rather than this host's own tabs.
   host.setAgentTerminalHold(agentHoldsTerminal);
   host.setProjectAssignmentResolver(resolveProjectAssignment);
+  host.setProjectOrcaTargetResolver((projectId) => {
+    try {
+      return projectRegistry.getProject(projectId).orcaTarget;
+    } catch {
+      return undefined;
+    }
+  });
   host.setTerminalLinkOpener(openTerminalLinkInOwner);
   host.setSpaceWindowOpener(openSpaceWindow);
   if (runStateService) {
@@ -3300,12 +3307,13 @@ export function renameProjectEntry(payload: unknown): ProjectRenameResult {
 }
 
 /** Colour/star of a project as the registry holds them, spread into list candidates. */
-function projectAppearanceOf(projectId: string): { color?: string; starred?: boolean } {
+function projectAppearanceOf(projectId: string): { color?: string; starred?: boolean; orcaTarget?: string } {
   try {
     const project = projectRegistry.getProject(projectId);
     return {
       ...(project.color ? { color: project.color } : {}),
       ...(project.starred ? { starred: true } : {}),
+      ...(project.orcaTarget ? { orcaTarget: project.orcaTarget } : {}),
     };
   } catch {
     return {};
@@ -3329,7 +3337,7 @@ export function setProjectAppearanceEntry(payload: unknown): ProjectAppearanceRe
   if (!isListedProjectId(validatedId)) {
     return { status: 'UNKNOWN_PROJECT', projectId: validatedId };
   }
-  const patch: { color?: string | null; starred?: boolean } = {};
+  const patch: { color?: string | null; starred?: boolean; orcaTarget?: string | null } = {};
   if (body.color !== undefined) {
     if (body.color !== null && typeof body.color !== 'string') {
       return { status: 'FAILED', projectId: validatedId, reason: 'APPEARANCE_REFUSED' };
@@ -3342,7 +3350,13 @@ export function setProjectAppearanceEntry(payload: unknown): ProjectAppearanceRe
     }
     patch.starred = body.starred;
   }
-  if (patch.color === undefined && patch.starred === undefined) {
+  if (body.orcaTarget !== undefined) {
+    if (body.orcaTarget !== null && typeof body.orcaTarget !== 'string') {
+      return { status: 'FAILED', projectId: validatedId, reason: 'APPEARANCE_REFUSED' };
+    }
+    patch.orcaTarget = body.orcaTarget;
+  }
+  if (patch.color === undefined && patch.starred === undefined && patch.orcaTarget === undefined) {
     return { status: 'FAILED', projectId: validatedId, reason: 'EMPTY_PATCH' };
   }
   const record = projectRegistry.setProjectAppearance(validatedId, patch);
@@ -3356,6 +3370,7 @@ export function setProjectAppearanceEntry(payload: unknown): ProjectAppearanceRe
     projectId: validatedId,
     ...(record.color ? { color: record.color } : {}),
     ...(record.starred ? { starred: true } : {}),
+    ...(record.orcaTarget ? { orcaTarget: record.orcaTarget } : {}),
   };
 }
 

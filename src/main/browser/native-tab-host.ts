@@ -1873,6 +1873,9 @@ export class NativeTabHost extends EventEmitter {
         visibleTerminalSessions: () => this.visibleTerminalSessions(),
         resolveTargetWorkspace: (targetSessionId, tabUrl) => this.resolveTargetWorkspace(targetSessionId, tabUrl),
         resolveAnnotationWorkspace: (targetSessionId, tabUrl) => this.resolveAnnotationWorkspace(targetSessionId, tabUrl),
+        resolveProjectOrcaTarget: () => this.resolveWindowOrcaTarget(),
+        resolveProjectWorkspace: () => this.resolveWindowWorkspaceRoot(),
+        resolveProjectCapsuleBrief: () => this.resolveWindowCapsuleBrief(),
         windowActiveSessionId: () => this.windowActiveSessionId(),
         getDiagnostics: (tabId, level) => (this.diagnosticsManager && typeof this.diagnosticsManager.getDiagnostics === 'function') ? this.diagnosticsManager.getDiagnostics(tabId, level as any) : null,
         createTab: (url, activate) => this.createTab(url, activate),
@@ -15055,6 +15058,31 @@ export class NativeTabHost extends EventEmitter {
    */
   public setProjectAssignmentResolver(resolver: ((projectId: string) => TerminalProjectAssignment | undefined) | null): void {
     this.projectAssignmentResolver = typeof resolver === 'function' ? resolver : null;
+  }
+
+  private projectOrcaTargetResolver: ((projectId: string) => string | undefined) | null = null;
+
+  public setProjectOrcaTargetResolver(resolver: ((projectId: string) => string | undefined) | null): void {
+    this.projectOrcaTargetResolver = typeof resolver === 'function' ? resolver : null;
+  }
+
+  public resolveWindowOrcaTarget(): string | undefined {
+    const owner = parseOwnerKey(this.windowOwnerKey());
+    if (owner.kind !== 'project' || !this.projectOrcaTargetResolver) return undefined;
+    try {
+      const target = this.projectOrcaTargetResolver(owner.projectId);
+      const trimmed = typeof target === 'string' ? target.trim() : '';
+      return trimmed || undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  public resolveWindowCapsuleBrief(): CapsuleBrief | undefined {
+    const capsuleId = this.windowWorkspaceAffiliation?.capsuleId;
+    if (!capsuleId || !this.capsuleManager) return undefined;
+    const res = this.capsuleManager.getBrief(capsuleId);
+    return res.ok && res.brief ? res.brief : undefined;
   }
 
   /**

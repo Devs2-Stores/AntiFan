@@ -8,7 +8,7 @@ import { EVAL_ELEMENT_HTML_MAX_CHARS, EVAL_MAX_DEPTH_MARKER } from './eval-resul
 import * as fs from 'node:fs';
 import path from 'node:path';
 import { app, net, clipboard, Rectangle, BrowserWindow } from 'electron';
-import { AntiFanTab, SplitPaneId, AntiFanPickedElement } from '../../shared/contracts';
+import { AntiFanTab, SplitPaneId, AntiFanPickedElement, CapsuleBrief } from '../../shared/contracts';
 import { CapabilityError } from '../../shared/control-plane-contracts';
 import { JsDialogTracker, describeJsDialog, dialogOpenError, type JsDialogAnswer, type JsDialogAnswered, type JsDialogDescription, type OpenJsDialog } from './js-dialog-tracker';
 import { hwndOf, listOwnedMessageBoxes, postClose } from './native-dialog-boxes';
@@ -16,7 +16,7 @@ import { FONT_FINDER_SCRIPT, FONT_FINDER_CLEANUP_SCRIPT } from './font-finder';
 import { GPU_LENS_SCRIPT, GPU_LENS_CLEANUP_SCRIPT } from './gpu-lens';
 import { RULER_SCRIPT } from './ruler';
 import { ELEMENT_PICKER_SCRIPT } from './element-picker';
-import { dispatchAnnotationToTerminal, stripDeliveryMode } from './annotation-dispatch';
+import { buildOrcaAnnotationBody, dispatchAnnotation, stripDeliveryMode, type OrcaProcessRunner } from './annotation-dispatch';
 import { recordLifecycleEvent } from '../diagnostics/main-lifecycle-log';
 import { AnnotationManager } from '../bridge/annotation-manager';
 import { TerminalManager, selectAnnotationTargets, selectAnnotationPickerRows } from './terminal-manager';
@@ -253,6 +253,15 @@ export interface TabDevToolsContext {
   windowActiveSessionId?: () => string;
   resolveTargetWorkspace: (targetSessionId?: string, tabUrl?: string) => string;
   resolveAnnotationWorkspace: (targetSessionId?: string, tabUrl?: string) => string;
+  resolveProjectOrcaTarget?: () => string | undefined;
+  resolveProjectWorkspace?: () => string;
+  resolveProjectCapsuleBrief?: () => CapsuleBrief | undefined;
+  orcaDispatchOptions?: {
+    env?: NodeJS.ProcessEnv;
+    fileExists?: (filePath: string) => boolean;
+    runner?: OrcaProcessRunner;
+    tempDir?: string;
+  };
   getDiagnostics?: (tabId: string, level?: string) => { console?: Array<{ message: string; source?: string; line?: number; level?: number }>; failures?: Array<{ validatedURL?: string; errorDescription?: string; errorCode?: number }> } | null;
   createTab: (url?: string, activate?: boolean) => string;
   withTabAgentWorking: <T>(tabId: string, action: () => Promise<T>) => Promise<T>;
@@ -802,12 +811,14 @@ export class TabDevToolsHost {
     // re-point the route a pick here resolves against.
     const activeSessionId = this.ctx.windowActiveSessionId?.() ?? '';
     const tabSessionId = this.ctx.getTabTerminalSession(activeTabId);
+    const orcaTarget = this.ctx.resolveProjectOrcaTarget?.()?.trim() || '';
     const termContextData: Record<string, unknown> = {
       tabId: activeTabId,
       sessions: selectAnnotationPickerRows(this.ctx.visibleTerminalSessions()),
       selectedSessionId: activeSessionId,
       annotationMode: TabDevToolsHost.lastAnnotationMode,
       annotationActionChip: TabDevToolsHost.lastAnnotationActionChip,
+      ...(orcaTarget ? { orcaTarget } : {}),
     };
     if (tabSessionId !== undefined) {
       termContextData.annotationSessionId = tabSessionId;
@@ -1008,7 +1019,10 @@ export class TabDevToolsHost {
         }
       }
 
-      if (dispatchSkip) {
+      const orcaTarget = pickedRefused ? '' : (this.ctx.resolveProjectOrcaTarget?.()?.trim() || '');
+      const willDispatchOrca = !rawResult.copyOnly && !targetSessionId && !pickedRefused && Boolean(orcaTarget);
+
+      if (dispatchSkip && !willDispatchOrca) {
         // A skipped write is still reported — silently dropping the dispatch
         // is indistinguishable from a delivered one. The picker channel carries
         // the same scope it was offered and a cleared selectedSessionId; the
@@ -1039,6 +1053,17 @@ export class TabDevToolsHost {
       if (dispatchSkip) {
         if (urlWorkspace) {
           annotationWorkspace = urlWorkspace;
+        } else if (willDispatchOrca) {
+          const projectWorkspace = this.ctx.resolveProjectWorkspace?.()?.trim() || '';
+          if (projectWorkspace && fs.existsSync(projectWorkspace)) {
+            annotationWorkspace = path.normalize(projectWorkspace);
+          } else {
+            const neutralDir = path.join(StorageLocations.getRuntimeDir(), 'annotations');
+            try {
+              fs.mkdirSync(neutralDir, { recursive: true });
+            } catch {}
+            annotationWorkspace = neutralDir;
+          }
         } else {
           const neutralDir = path.join(StorageLocations.getRuntimeDir(), 'annotations');
           try {
@@ -1089,13 +1114,6 @@ export class TabDevToolsHost {
         tabId: targetTabId,
       };
 
-      if (this.ctx.emitElementPicked) {
-        this.ctx.emitElementPicked(pickedData);
-      }
-      if (this.ctx.sendToolbarElementPicked) {
-        this.ctx.sendToolbarElementPicked(pickedData);
-      }
-
       const formatPath = (p?: string) => {
         if (!p) return '';
         if (targetWorkspace) {
@@ -1127,8 +1145,54 @@ export class TabDevToolsHost {
 
       // Copy Prompt publishes the same artifacts but leaves the terminal untouched:
       // the prompt lands on the clipboard for a manual paste instead.
-      if (!rawResult.copyOnly) {
-        dispatchAnnotationToTerminal(tm, targetSessionId, fullPrompt);
+      if (!rawResult.copyOnly && !pickedRefused) {
+        const orcaBody = buildOrcaAnnotationBody(fullPrompt, {
+          url: tabUrl,
+          selector: pickedData.selector,
+          workspacePath: targetWorkspace,
+          markdownPath: annotationResult.markdownPath,
+          targetImagePath: annotationResult.targetImagePath,
+          viewportImagePath: annotationResult.viewportImagePath,
+          capsuleBrief: this.ctx.resolveProjectCapsuleBrief?.(),
+        });
+        const dispatchResult = await dispatchAnnotation({
+          tm,
+          resolvedSessionId: targetSessionId,
+          orcaTarget,
+          fullPrompt,
+          orcaBody,
+          ...this.ctx.orcaDispatchOptions,
+        });
+        pickedData.dispatchOutcome = {
+          ok: dispatchResult.ok,
+          channel: dispatchResult.channel,
+          ...('target' in dispatchResult && dispatchResult.target ? { target: dispatchResult.target } : {}),
+          ...('code' in dispatchResult && dispatchResult.code ? { code: dispatchResult.code } : {}),
+          ...('error' in dispatchResult && dispatchResult.error ? { error: dispatchResult.error } : {}),
+        };
+        if (dispatchResult.channel === 'orca') {
+          if (dispatchResult.ok) {
+            recordLifecycleEvent('annotation.orcaDispatched', {
+              tabId: targetTabId,
+              target: dispatchResult.target,
+            });
+          } else {
+            console.warn(`[tab-devtools-host] annotation Orca dispatch failed for tab ${targetTabId}: ${dispatchResult.error || dispatchResult.code || 'unknown'}`);
+            recordLifecycleEvent('annotation.orcaDispatchFailed', {
+              tabId: targetTabId,
+              target: dispatchResult.target,
+              code: dispatchResult.code,
+              error: dispatchResult.error,
+            });
+          }
+        }
+      }
+
+      if (this.ctx.emitElementPicked) {
+        this.ctx.emitElementPicked(pickedData);
+      }
+      if (this.ctx.sendToolbarElementPicked) {
+        this.ctx.sendToolbarElementPicked(pickedData);
       }
 
       try {
