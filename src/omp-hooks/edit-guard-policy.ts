@@ -31,6 +31,7 @@ export const REFUSAL_CODES = {
    * The fetch runs in `edit-guard.ts`; this is the code it refuses with on failure.
    */
   SETTINGS_DATA_FETCH_FAILED: "REFUSED_SETTINGS_DATA_FETCH_FAILED",
+  SETTINGS_DATA_FETCH_REQUIRED: "REFUSED_SETTINGS_DATA_FETCH_REQUIRED",
   SETTINGS_DATA_CHANGED_ON_SHOP: "REFUSED_SETTINGS_DATA_CHANGED_ON_SHOP",
   /** The wiring failed before the policy could classify the call. See `edit-guard.ts`. */
   GUARD_ERROR: "REFUSED_GUARD_ERROR",
