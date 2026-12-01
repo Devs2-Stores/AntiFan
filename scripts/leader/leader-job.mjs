@@ -41,6 +41,7 @@ import { applyDepsUpdate, blockingSummary, depState, formatDepsNextHint, resolve
 import { parseSnapshotMaxMb, splitFilePatterns, takeSnapshot } from "./round-snapshot.mjs";
 import { BroadcastError, runBroadcast } from "./broadcast.mjs";
 import { checkIdempotentRequest, recordRequest, showRequest } from "./request-ledger.mjs";
+import { buildUnblockedEvent, enrichNeedsMeBoard, findReadyJobs, watchDepUnblock } from "./job-ready.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
@@ -228,8 +229,9 @@ Commands
        tiers (merged by name). A catalog file that cannot be used makes models and dispatch exit 2.
   wait-any [--leader TERMINAL] [--timeout-min N] [--stale-min 90] [--undelivered-sec 90] [--stall-min 15]
        Watch ALL dispatched jobs of the Leader at once and return when the FIRST one settles, dies or needs the
-       user (event "first": job, jobDir, exit). Handle that job now (validate, verify, ask the user, close), then
-       run wait-any again. Never hold a finished job back for a slower one.
+       user (event "first": job, jobDir, exit). Also watches open jobs with job.json.deps and returns event
+       "unblocked" (exit 0) when all deps reach verified/user-approved/closed. Handle that job now (validate,
+       verify, ask the user, close or dispatch), then run wait-any again. Never hold a finished job back for a slower one.
   wait --job DIR [--timeout-min N] [--poll-ms 2000] [--stale-min 90] [--undelivered-sec 90] [--stall-min 15] [--sessions-dir DIR]
        Poll worker run files until every round is settled (state=settled), a worker waits for the user, or a
        worker is dead: run file gone (not counted in the first 3 minutes), OMP pid gone, OMP session ended before
@@ -302,6 +304,10 @@ Commands
        forced) and append a record to <jobDir>/broadcasts.jsonl for every matched job. --send delivers ready
        payloads directly via the AntiFan MCP proxy (same Leader-scope check as close-worker.mjs; deferred panes
        are still not forced).
+       Read-only board of the Leader's jobs: who waits for the user, dead workers, stale jobs, plus 'ready'
+       (open jobs whose deps are all done) and 'blocked-by-deps' groups. --text prints one screen.
+  ready [--leader TERMINAL]
+       List open jobs whose job.json.deps are all done (verified, user-approved or closed), with suggested dispatch commands.
   lessons  List the PENDING lesson candidates that closing jobs stored in AntiFan Core (LEADER_LEARN=off disables learning).
   approve --job DIR [--allow-outstanding] [--force] [--request-id ID]  User said yes: state=user-approved; mints the one-time close token.
   close --job DIR [--without-done] [--force] [--keep-workers] [--request-id ID]  state=closed (needs approval and a verified close round).
@@ -2176,6 +2182,9 @@ async function cmdWait(flags, opts = {}) {
 async function cmdWaitAny(flags) {
   const leader = one(flags, "leader") || process.env.ANTIFAN_TERMINAL_SESSION_ID;
   if (!leader) throw new CliError(EXIT.USAGE, "pass --leader TERMINAL or set ANTIFAN_TERMINAL_SESSION_ID");
+  const timeoutMs = one(flags, "timeout-min") !== undefined ? Number(one(flags, "timeout-min")) * 60000 : Infinity;
+  if (Number.isNaN(timeoutMs)) throw new CliError(EXIT.USAGE, "--timeout-min must be a number");
+  const cliScript = path.join(HERE, "leader-job.mjs");
   const dispatchedDirs = () =>
     readLeaderJobs(leader)
       .filter(({ dir, job }) => {
@@ -2184,11 +2193,18 @@ async function cmdWaitAny(flags) {
         return job.state === "dispatched";
       })
       .map(({ dir }) => dir);
-  if (!dispatchedDirs().length) {
+  const initialDispatched = dispatchedDirs();
+  const depScan = findReadyJobs({ jobsRoot: jobsRoot(), leader, cliScript });
+  if (depScan.unblocked.length > 0) {
+    emit(buildUnblockedEvent(depScan.unblocked, { stillWatching: initialDispatched.length }));
+    return EXIT.OK;
+  }
+  if (!initialDispatched.length && !depScan.blocked.length) {
     emit({ cmd: "wait-any", event: "nothing-to-wait", leader });
     return EXIT.OK;
   }
   const cleanupWaiter = registerLeaderWaiter(leader, "wait-any");
+  const ac = new AbortController();
   try {
     const passthrough = ["timeout-min", "poll-ms", "stale-min", "undelivered-sec", "stall-min", "sessions-dir", "runs-dir"];
     const watched = new Map();
@@ -2200,14 +2216,47 @@ async function cmdWaitAny(flags) {
         watched.set(dir, cmdWait(sub, { skipWaiter: true }).then((code) => ({ dir, code })));
       }
     };
+    const pollMs = Math.max(10, Number(one(flags, "poll-ms") || FALLBACK_TICK_MS));
     const rescanMs = Math.max(200, Math.min(5000, Number(one(flags, "poll-ms")) || 5000));
+    const started = Date.now();
+    const depPromise = watchDepUnblock({ jobsRoot: jobsRoot(), leader, cliScript, pollMs, signal: ac.signal });
     let first = null;
     while (!first) {
       watchNew();
-      first = await Promise.race([
-        ...watched.values(),
-        new Promise((resolve) => setTimeout(() => resolve(null), rescanMs)),
-      ]);
+      if (watched.size === 0) {
+        const cur = findReadyJobs({ jobsRoot: jobsRoot(), leader, cliScript });
+        if (cur.unblocked.length > 0) {
+          first = { kind: "unblocked", unblocked: cur.unblocked };
+          break;
+        }
+        if (!cur.blocked.length) {
+          emit({ cmd: "wait-any", event: "nothing-to-wait", leader });
+          return EXIT.OK;
+        }
+        if (Date.now() - started >= timeoutMs) {
+          emit({ cmd: "wait-any", event: "timeout", leader, blocked: cur.blocked.map((b) => b.job), exit: EXIT.TIMEOUT });
+          return EXIT.TIMEOUT;
+        }
+      }
+      const tickMs =
+        watched.size === 0 && Number.isFinite(timeoutMs)
+          ? Math.max(10, Math.min(rescanMs, Math.max(0, timeoutMs - (Date.now() - started))))
+          : rescanMs;
+      let tickTimer;
+      const tickPromise = new Promise((resolve) => {
+        tickTimer = setTimeout(() => resolve(null), tickMs);
+      });
+      let raceResult;
+      try {
+        raceResult = await Promise.race([...watched.values(), depPromise, tickPromise]);
+      } finally {
+        clearTimeout(tickTimer);
+      }
+      if (raceResult && raceResult.kind !== "aborted") first = raceResult;
+    }
+    if (first.kind === "unblocked") {
+      emit(buildUnblockedEvent(first.unblocked, { stillWatching: watched.size }));
+      return EXIT.OK;
     }
     const dirs = [...watched.keys()];
     const runsDir = runsDirOf(flags);
@@ -2227,6 +2276,7 @@ async function cmdWaitAny(flags) {
     });
     return first.code;
   } finally {
+    ac.abort();
     cleanupWaiter();
   }
 }
@@ -3286,14 +3336,25 @@ function cmdNeedsMe(flags) {
   const staleRaw = one(flags, "stale-hours");
   const staleHours = staleRaw === undefined ? 24 : Number(staleRaw);
   if (!(staleHours > 0)) throw new CliError(EXIT.USAGE, "--stale-hours must be a number above 0");
-  const board = buildBoard({ jobsRoot: jobsRoot(), runsDir: runsDirOf(flags), leader, now: Date.now(), staleHours, includeClosed: one(flags, "all") === true });
+  const board = enrichNeedsMeBoard(
+    buildBoard({ jobsRoot: jobsRoot(), runsDir: runsDirOf(flags), leader, now: Date.now(), staleHours, includeClosed: one(flags, "all") === true }),
+    { jobsRoot: jobsRoot(), leader, cliScript: path.join(HERE, "leader-job.mjs") },
+  );
   const pendingLessons = pendingLessonsReading();
   if (one(flags, "text") === true) {
     process.stdout.write(`${board.text}\n`);
     if (pendingLessons.message) process.stdout.write(`${pendingLessons.message}\n`);
     return EXIT.OK;
   }
-  emit({ cmd: "needs-me", ok: true, rows: board.rows, needsMe: board.needsMe, text: board.text, pendingLessons });
+  emit({ cmd: "needs-me", ok: true, rows: board.rows, needsMe: board.needsMe, groups: board.groups, text: board.text, pendingLessons });
+  return EXIT.OK;
+}
+
+function cmdReady(flags) {
+  const leader = one(flags, "leader") || process.env.ANTIFAN_TERMINAL_SESSION_ID;
+  if (!leader) throw new CliError(EXIT.USAGE, "pass --leader TERMINAL or set ANTIFAN_TERMINAL_SESSION_ID");
+  const { ready, blocked } = findReadyJobs({ jobsRoot: jobsRoot(), leader, cliScript: path.join(HERE, "leader-job.mjs") });
+  emit({ cmd: "ready", ok: true, leader, count: ready.length, blockedCount: blocked.length, ready, blocked });
   return EXIT.OK;
 }
 
@@ -3656,6 +3717,7 @@ const COMMANDS = {
   approve: cmdApprove,
   close: cmdClose,
   "needs-me": cmdNeedsMe,
+  ready: cmdReady,
   lessons: cmdLessons,
   restore: cmdRestore,
   "approve-push": cmdApprovePush,
