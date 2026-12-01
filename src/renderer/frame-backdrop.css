@@ -8,6 +8,28 @@ body.af-quiet *::after {
   animation-play-state: paused !important;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-name: none !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+
+  .studio-glow.agent-working,
+  .laptop-mockup.agent-working .laptop-lid::after,
+  .phone-mockup.agent-working .phone-body::after {
+    transform: none !important;
+  }
+
+  .laptop-mockup.agent-working .laptop-lid::after,
+  .phone-mockup.agent-working .phone-body::after {
+    opacity: 0.6 !important;
+  }
+}
+
 
 * {
   margin: 0;
@@ -37,38 +59,65 @@ html, body {
   overflow: hidden;
 }
 
-/* Ambient Studio Glow Behind Devices */
-/* Ambient Studio Glow Behind Devices — only shown when Agent is interacting */
+/* Ambient Studio Glow Behind Devices — only shown when Agent is interacting.
+   Renders a soft static radial gradient on a separate ::before layer instead of
+   filter: blur(35-50px), and pulses only transform/opacity on the compositor. */
 .studio-glow {
   position: absolute;
   pointer-events: none;
   border-radius: 50%;
-  filter: blur(50px);
   opacity: 0;
   display: none;
-  transition: all 0.3s ease-out;
+  transition: opacity 0.3s ease-out;
+}
+
+.studio-glow::before {
+  content: '';
+  position: absolute;
+  inset: -44px;
+  border-radius: 50%;
+  pointer-events: none;
+  background: radial-gradient(
+    circle,
+    rgba(0, 240, 255, 0.35) 0%,
+    rgba(56, 189, 248, 0.16) 40%,
+    rgba(56, 189, 248, 0.04) 62%,
+    transparent 76%
+  );
 }
 
 /* Studio Glow Enhancements */
-.studio-glow-left {
-  background: radial-gradient(circle, rgba(0, 240, 255, 0.35) 0%, rgba(56, 189, 248, 0.15) 50%, transparent 75%);
-}
-
-.studio-glow-right {
-  background: radial-gradient(circle, rgba(0, 240, 255, 0.35) 0%, rgba(56, 189, 248, 0.15) 50%, transparent 75%);
+.studio-glow-left::before,
+.studio-glow-right::before {
+  background: radial-gradient(
+    circle,
+    rgba(0, 240, 255, 0.35) 0%,
+    rgba(56, 189, 248, 0.16) 40%,
+    rgba(56, 189, 248, 0.04) 62%,
+    transparent 76%
+  );
 }
 
 .studio-glow.agent-working {
-  display: block !important;
-  opacity: 1 !important;
-  filter: blur(40px) !important;
-  background: radial-gradient(circle, rgba(0, 240, 255, 0.45) 0%, rgba(6, 182, 212, 0.2) 50%, transparent 75%) !important;
-  animation: studio-glow-pulse 1.6s ease-in-out infinite alternate !important;
+  display: block;
+  opacity: 1;
+  will-change: transform, opacity;
+  animation: studio-glow-pulse 1.6s ease-in-out infinite alternate;
+}
+
+.studio-glow.agent-working::before {
+  background: radial-gradient(
+    circle,
+    rgba(0, 240, 255, 0.45) 0%,
+    rgba(6, 182, 212, 0.22) 38%,
+    rgba(6, 182, 212, 0.06) 60%,
+    transparent 75%
+  );
 }
 
 @keyframes studio-glow-pulse {
-  0% { transform: scale(0.95); opacity: 0.7; }
-  100% { transform: scale(1.15); opacity: 1; filter: blur(35px); }
+  0% { transform: scale(0.95); opacity: 0.65; }
+  100% { transform: scale(1.15); opacity: 1; }
 }
 
 /* Base Device Mockup Containers */
@@ -152,7 +201,7 @@ html, body {
   flex-direction: column;
   align-items: center;
   justify-content: space-between;
-  overflow: hidden;
+  overflow: visible;
 }
 
 /* Active focus outline for laptop — clean subtle highlight without cyan */
@@ -163,24 +212,33 @@ html, body {
     inset 0 1px 0 rgba(255, 255, 255, 0.25),
     0 20px 48px rgba(0, 0, 0, 0.9);
 }
-/* Agent Active Glow for laptop */
+/* Agent Active Glow for laptop: static base glow on chassis, pulsing peak glow on a
+   composited ::after layer so box-shadow is rasterized once instead of repainted per frame. */
 .laptop-mockup.agent-working .laptop-lid {
-  border-color: #00f0ff !important;
-  box-shadow: 
-    0 0 0 2px rgba(0, 240, 255, 0.8),
-    0 0 28px rgba(0, 240, 255, 0.55),
-    0 0 56px rgba(0, 240, 255, 0.3),
-    0 20px 48px rgba(0, 0, 0, 0.9) !important;
-  animation: laptop-agent-pulse 1.4s ease-in-out infinite alternate !important;
+  border-color: #00f0ff;
+  box-shadow:
+    0 0 0 2px rgba(0, 240, 255, 0.6),
+    0 0 20px rgba(0, 240, 255, 0.4),
+    0 20px 48px rgba(0, 0, 0, 0.9);
+}
+
+.laptop-mockup.agent-working .laptop-lid::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow:
+    0 0 0 3px rgba(0, 240, 255, 0.95),
+    0 0 38px rgba(0, 240, 255, 0.75),
+    0 0 56px rgba(0, 240, 255, 0.3);
+  will-change: opacity;
+  animation: laptop-agent-pulse 1.4s ease-in-out infinite alternate;
 }
 
 @keyframes laptop-agent-pulse {
-  0% {
-    box-shadow: 0 0 0 2px rgba(0, 240, 255, 0.6), 0 0 20px rgba(0, 240, 255, 0.4), 0 20px 48px rgba(0, 0, 0, 0.9);
-  }
-  100% {
-    box-shadow: 0 0 0 3px rgba(0, 240, 255, 0.95), 0 0 38px rgba(0, 240, 255, 0.75), 0 20px 48px rgba(0, 0, 0, 0.9);
-  }
+  0% { opacity: 0; }
+  100% { opacity: 1; }
 }
 
 /* MacBook Top Bezel & Camera Notch */
@@ -191,6 +249,7 @@ html, body {
   align-items: flex-start;
   justify-content: center;
   background: #000000;
+  border-radius: 12px 12px 0 0;
   position: relative;
   z-index: 4;
 }
@@ -342,7 +401,7 @@ html, body {
   flex-direction: column;
   align-items: center;
   justify-content: space-between;
-  overflow: hidden;
+  overflow: visible;
   padding: 0;
   box-sizing: border-box;
 }
@@ -354,23 +413,32 @@ html, body {
     0 0 0 3.5px rgba(255, 255, 255, 0.2),
     0 24px 54px -8px rgba(0, 0, 0, 0.9);
 }
-/* Agent Active Glow for mobile */
+/* Agent Active Glow for mobile: static base glow on chassis, pulsing peak glow on a
+   composited ::after layer so box-shadow is rasterized once instead of repainted per frame. */
 .phone-mockup.agent-working .phone-body {
-  box-shadow: 
-    0 0 0 3px rgba(0, 240, 255, 0.9),
-    0 0 26px rgba(0, 240, 255, 0.55),
-    0 0 50px rgba(0, 240, 255, 0.3),
-    0 24px 54px -8px rgba(0, 0, 0, 0.9) !important;
-  animation: phone-agent-pulse 1.4s ease-in-out infinite alternate !important;
+  box-shadow:
+    0 0 0 2.5px rgba(0, 240, 255, 0.6),
+    0 0 18px rgba(0, 240, 255, 0.4),
+    0 24px 54px -8px rgba(0, 0, 0, 0.9);
+}
+
+.phone-mockup.agent-working .phone-body::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow:
+    0 0 0 3.5px rgba(0, 240, 255, 0.95),
+    0 0 36px rgba(0, 240, 255, 0.75),
+    0 0 50px rgba(0, 240, 255, 0.3);
+  will-change: opacity;
+  animation: phone-agent-pulse 1.4s ease-in-out infinite alternate;
 }
 
 @keyframes phone-agent-pulse {
-  0% {
-    box-shadow: 0 0 0 2.5px rgba(0, 240, 255, 0.6), 0 0 18px rgba(0, 240, 255, 0.4), 0 24px 54px -8px rgba(0, 0, 0, 0.9);
-  }
-  100% {
-    box-shadow: 0 0 0 3.5px rgba(0, 240, 255, 0.95), 0 0 36px rgba(0, 240, 255, 0.75), 0 24px 54px -8px rgba(0, 0, 0, 0.9);
-  }
+  0% { opacity: 0; }
+  100% { opacity: 1; }
 }
 /* Antenna bands */
 .phone-antenna {
@@ -394,6 +462,7 @@ html, body {
   position: relative;
   z-index: 5;
   border-bottom: 1px solid #e2e8f0;
+  border-radius: 36px 36px 0 0;
   box-sizing: border-box;
   padding: 3px 6px 4px;
   user-select: none;
@@ -598,6 +667,7 @@ html, body {
   align-items: center;
   background: rgba(248, 250, 252, 0.98);
   border-top: 1px solid #e2e8f0;
+  border-radius: 0 0 36px 36px;
   box-sizing: border-box;
   padding: 3px 12px 4px;
   user-select: none;
