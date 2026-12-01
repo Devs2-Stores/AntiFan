@@ -15,10 +15,12 @@
  * record is kept per session id (a subagent has its own), so a parent's outage does not unlock a
  * subagent that has not met one.
  *
- * It only applies inside an AntiFan terminal (every one carries `ANTIFAN_TERMINAL_SESSION_ID`): a
- * session with no AntiFan around has nothing to fall back from. A hook failure never blocks a call.
+ * It applies inside an AntiFan terminal (`ANTIFAN_TERMINAL_SESSION_ID`) or when OMP configures an
+ * AntiFan MCP server: a session with neither has nothing to fall back from. A hook failure never blocks a call.
  */
 
+import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -46,7 +48,11 @@ export const PLAYWRIGHT_GATE_CODES = {
 const MCP_NOT_CONNECTED_RE =
   /MCP server not connected|MCP failure server: antifan|MCP subprocess closed stdout|server ["']?antifan[\w-]*["']? (?:is )?not (?:connected|running|available)|(?:unknown|no such) tool|tool [^\n]{0,80} not found/i;
 const PLAYWRIGHT_RE = /mcp__playwright_/i;
-const ANTIFAN_RE = /mcp__antifan_browser/i;
+const ANTIFAN_RE = /mcp__antifan(?:_browser|_)/i;
+const ANTIFAN_SERVER_NAME_RE = /^antifan(?:[-_]?browser|[-_]?mcp)?$/i;
+const ANTIFAN_MCP_SCRIPT_RE = /(?:^|[\\/])antifan-(?:omp-mcp|agent|mcp)(?:\.[cm]?js)?$/i;
+const MCP_CONFIG_CACHE_LIMIT = 64;
+const mcpConfiguredCache = new Map<string, boolean>();
 
 /** The AntiFan tool that does what a Playwright tool does, named in the refusal. */
 const ANTIFAN_EQUIVALENT: Array<[RegExp, string]> = [
@@ -253,6 +259,146 @@ function playwrightRefusal(surface: string, clause: string): string {
   );
 }
 
+function hasTerminalSession(): boolean {
+  const terminal = process.env.ANTIFAN_TERMINAL_SESSION_ID;
+  return typeof terminal === "string" && terminal.trim().length > 0;
+}
+
+function ompAgentDir(): string {
+  const raw = process.env.PI_CODING_AGENT_DIR;
+  if (typeof raw === "string" && raw.trim().length > 0) return path.resolve(raw.trim());
+  return path.join(os.homedir(), ".omp", "agent");
+}
+
+function cwdOf(ctx: unknown): string {
+  const raw = recordOf(ctx).cwd;
+  if (typeof raw === "string" && raw.trim().length > 0) return path.resolve(raw.trim());
+  return process.cwd();
+}
+
+function readJsonObject(filePath: string): Record<string, unknown> | null {
+  try {
+    const raw = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
+    const parsed: unknown = JSON.parse(raw);
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function stringSet(value: unknown): Set<string> {
+  const out = new Set<string>();
+  if (!Array.isArray(value)) return out;
+  for (const item of value) {
+    if (typeof item === "string" && item.length > 0) out.add(item);
+  }
+  return out;
+}
+
+function entryDisabled(entry: Record<string, unknown>): boolean {
+  if (entry.enabled === false || entry.disabled === true) return true;
+  if (typeof entry.enabled === "string") {
+    const lowered = entry.enabled.trim().toLowerCase();
+    if (lowered === "false" || lowered === "0") return true;
+  }
+  return false;
+}
+
+function entryTargetsAntifanMcp(entry: Record<string, unknown>): boolean {
+  if (typeof entry.command === "string" && ANTIFAN_MCP_SCRIPT_RE.test(entry.command.trim())) {
+    return true;
+  }
+  if (Array.isArray(entry.args)) {
+    for (const arg of entry.args) {
+      if (typeof arg === "string" && ANTIFAN_MCP_SCRIPT_RE.test(arg.trim())) return true;
+    }
+  }
+  return false;
+}
+
+function isAntifanMcpServer(name: string, entry: Record<string, unknown>): boolean {
+  if (ANTIFAN_SERVER_NAME_RE.test(name)) return true;
+  return /^antifan(?:[-_]|$)/i.test(name) && entryTargetsAntifanMcp(entry);
+}
+
+function pathKey(filePath: string): string {
+  const resolved = path.resolve(filePath);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function detectAntifanMcpConfigured(agentDir: string, cwd: string): boolean {
+  const userMcpPath = path.join(agentDir, "mcp.json");
+  const userMcp = readJsonObject(userMcpPath);
+  const disabledServers = stringSet(userMcp?.disabledServers);
+  const enabledServers = stringSet(userMcp?.enabledServers);
+
+  const candidates = [
+    path.join(cwd, ".omp", "mcp.json"),
+    path.join(cwd, ".omp", ".mcp.json"),
+    path.join(cwd, ".claude", "mcp.json"),
+    path.join(cwd, ".claude", ".mcp.json"),
+    path.join(cwd, "mcp.json"),
+    path.join(cwd, ".mcp.json"),
+    userMcpPath,
+    path.join(agentDir, ".mcp.json"),
+  ];
+
+  const seenPaths = new Set<string>();
+  const servers = new Map<string, Record<string, unknown>>();
+  const userMcpKey = pathKey(userMcpPath);
+
+  for (const candidate of candidates) {
+    const resolved = path.resolve(candidate);
+    const key = pathKey(resolved);
+    if (seenPaths.has(key)) continue;
+    seenPaths.add(key);
+
+    const doc = key === userMcpKey ? userMcp : readJsonObject(resolved);
+    if (!doc) continue;
+
+    const rawServers = doc.mcpServers;
+    if (!rawServers || typeof rawServers !== "object" || Array.isArray(rawServers)) continue;
+    const localDisabled = stringSet(doc.disabledServers);
+
+    for (const [name, value] of Object.entries(rawServers as Record<string, unknown>)) {
+      if (servers.has(name)) continue;
+      if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+      const entry = value as Record<string, unknown>;
+      servers.set(name, localDisabled.has(name) ? { ...entry, enabled: false } : entry);
+    }
+  }
+
+  for (const [name, entry] of servers) {
+    if (!isAntifanMcpServer(name, entry)) continue;
+    if (!disabledServers.has(name) && (!entryDisabled(entry) || enabledServers.has(name))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasAntifanMcpConfigured(ctx: unknown): boolean {
+  try {
+    const agentDir = ompAgentDir();
+    const cwd = cwdOf(ctx);
+    const cacheKey = `${pathKey(agentDir)}\0${pathKey(cwd)}`;
+    const cached = mcpConfiguredCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+    const configured = detectAntifanMcpConfigured(agentDir, cwd);
+    if (mcpConfiguredCache.size >= MCP_CONFIG_CACHE_LIMIT) mcpConfiguredCache.clear();
+    mcpConfiguredCache.set(cacheKey, configured);
+    return configured;
+  } catch {
+    return false;
+  }
+}
+
+function isGateActive(ctx: unknown): boolean {
+  return hasTerminalSession() || hasAntifanMcpConfigured(ctx);
+}
+
 export default function playwrightGate(pi: GatePi): void {
   /** Session id -> the code of the first AntiFan failure that unlocked Playwright for it. */
   const unlocked = new Map<string, string>();
@@ -270,10 +416,9 @@ export default function playwrightGate(pi: GatePi): void {
 
   pi.on("tool_call", (event, ctx) => {
     try {
-      const terminal = process.env.ANTIFAN_TERMINAL_SESSION_ID;
-      if (typeof terminal !== "string" || terminal.trim().length === 0) return undefined;
       const surface = callSurface(event);
       if (!PLAYWRIGHT_RE.test(surface) || unlocked.has(sessionIdOf(ctx))) return undefined;
+      if (!isGateActive(ctx)) return undefined;
       return { block: true, reason: playwrightRefusal(surface, targetClause(event)) };
     } catch {
       return undefined;

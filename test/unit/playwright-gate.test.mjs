@@ -10,23 +10,30 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const TEMP = fs.mkdtempSync(path.join(os.tmpdir(), "playwright-gate-"));
+const EMPTY_AGENT_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "playwright-gate-agent-"));
+const EMPTY_CWD = fs.mkdtempSync(path.join(os.tmpdir(), "playwright-gate-cwd-"));
 fs.copyFileSync(path.join(REPO, "src", "omp-hooks", "playwright-gate.ts"), path.join(TEMP, "playwright-gate.mts"));
 const { default: playwrightGate, FALLBACK_CODES } = await import(pathToFileURL(path.join(TEMP, "playwright-gate.mts")).href);
 
 let previousTerminal;
+let previousAgentDir;
 beforeEach(() => {
   previousTerminal = process.env.ANTIFAN_TERMINAL_SESSION_ID;
+  previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   process.env.ANTIFAN_TERMINAL_SESSION_ID = "terminal-7";
+  process.env.PI_CODING_AGENT_DIR = EMPTY_AGENT_DIR;
 });
 afterEach(() => {
   if (previousTerminal === undefined) delete process.env.ANTIFAN_TERMINAL_SESSION_ID;
   else process.env.ANTIFAN_TERMINAL_SESSION_ID = previousTerminal;
+  if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+  else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
 });
 
-function makeHook() {
+function makeHook(cwd = EMPTY_CWD) {
   const handlers = new Map();
   playwrightGate({ on: (event, fn) => handlers.set(event, fn) });
-  const ctx = (sessionId) => ({ sessionManager: { getSessionId: () => sessionId } });
+  const ctx = (sessionId) => ({ cwd, sessionManager: { getSessionId: () => sessionId } });
   return {
     ctx,
     call: (toolName, input, sessionId = "s1") => handlers.get("tool_call")({ toolName, input }, ctx(sessionId)),
@@ -35,6 +42,11 @@ function makeHook() {
       handlers.get("tool_result")({ toolName, input, content: [{ type: "text", text: content }], isError }, ctx(sessionId)),
     shutdown: (sessionId = "s1") => handlers.get("session_shutdown")({}, ctx(sessionId)),
   };
+}
+
+function writeJson(filePath, data) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, JSON.stringify(data), "utf8");
 }
 
 const PLAYWRIGHT_CALLS = [
@@ -343,4 +355,210 @@ test("a refused loopback target names anti.browser.navigate with that URL, and s
   assert.equal(publicPage?.block, true);
   assert.ok(!publicPage.reason.includes("loopback"));
   assert.ok(!publicPage.reason.includes("The target"));
+});
+
+test("user mcp.json with antifan-browser enables gate without terminal env and unlocks after AntiFan error", () => {
+  delete process.env.ANTIFAN_TERMINAL_SESSION_ID;
+  const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pg-user-mcp-"));
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pg-user-cwd-"));
+  try {
+    writeJson(path.join(agentDir, "mcp.json"), {
+      mcpServers: {
+        "antifan-browser": {
+          type: "stdio",
+          command: "node",
+          args: ["E:/Work/apps/AntiFan/scripts/antifan-agent.cjs", "mcp"],
+        },
+        playwright: { type: "stdio", command: "npx", args: ["@playwright/mcp@latest"] },
+      },
+    });
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    const hook = makeHook(cwd);
+
+    for (const [, toolName, input] of PLAYWRIGHT_CALLS) {
+      const refusal = hook.call(toolName, input, "s1");
+      assert.equal(refusal?.block, true);
+      assert.match(refusal.reason, /^REFUSED_PLAYWRIGHT_ANTIFAN_FIRST: /);
+    }
+
+    hook.result(
+      "write",
+      { path: "xd://mcp__antifan_browser_anti_browser_tabs_list", content: "{}" },
+      "MCP failure server: antifan-browser message: MCP server not connected",
+      true,
+      "s1"
+    );
+    assert.equal(hook.call("mcp__playwright_browser_navigate", { url: "https://x.test" }, "s1"), undefined);
+    assert.equal(hook.call("mcp__playwright_browser_navigate", { url: "https://x.test" }, "subagent")?.block, true);
+
+    hook.shutdown("s1");
+    assert.equal(hook.call("mcp__playwright_browser_navigate", { url: "https://x.test" }, "s1")?.block, true);
+
+    hook.result(
+      "mcp__antifan_browser_anti_browser_navigate",
+      { url: "https://x.test" },
+      'Error: {"code":"MCP_BRIDGE_OFFLINE","message":"offline"}',
+      true,
+      "s2"
+    );
+    assert.equal(hook.call("mcp__playwright_browser_navigate", { url: "https://x.test" }, "s2"), undefined);
+  } finally {
+    fs.rmSync(agentDir, { recursive: true, force: true });
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("project-level MCP config enables gate without terminal env and unlocks after matching AntiFan error", () => {
+  delete process.env.ANTIFAN_TERMINAL_SESSION_ID;
+  process.env.PI_CODING_AGENT_DIR = EMPTY_AGENT_DIR;
+
+  const projectOmp = fs.mkdtempSync(path.join(os.tmpdir(), "pg-proj-omp-"));
+  const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pg-proj-root-"));
+  try {
+    writeJson(path.join(projectOmp, ".omp", "mcp.json"), {
+      mcpServers: {
+        "antifan-browser": {
+          type: "stdio",
+          command: "node",
+          args: ["scripts/antifan-omp-mcp.cjs"],
+        },
+      },
+    });
+    const hookOmp = makeHook(projectOmp);
+    const refusalOmp = hookOmp.call("mcp__playwright_browser_snapshot", {});
+    assert.equal(refusalOmp?.block, true);
+    assert.match(refusalOmp.reason, /^REFUSED_PLAYWRIGHT_ANTIFAN_FIRST: /);
+    hookOmp.result("mcp__antifan_browser_anti_inspect_snapshot", {}, "MCP server not connected", true);
+    assert.equal(hookOmp.call("mcp__playwright_browser_snapshot", {}), undefined);
+
+    writeJson(path.join(projectRoot, ".mcp.json"), {
+      mcpServers: {
+        antifan: {
+          command: "node",
+          args: ["E:/Work/apps/AntiFan/scripts/antifan-agent.cjs", "mcp"],
+        },
+      },
+    });
+    const hookRoot = makeHook(projectRoot);
+    const refusalRoot = hookRoot.call("mcp__playwright_browser_navigate", { url: "https://x.test" });
+    assert.equal(refusalRoot?.block, true);
+    assert.match(refusalRoot.reason, /^REFUSED_PLAYWRIGHT_ANTIFAN_FIRST: /);
+    hookRoot.result("mcp__antifan_anti_browser_navigate", {}, "MCP server not connected", true);
+    assert.equal(hookRoot.call("mcp__playwright_browser_navigate", { url: "https://x.test" }), undefined);
+  } finally {
+    fs.rmSync(projectOmp, { recursive: true, force: true });
+    fs.rmSync(projectRoot, { recursive: true, force: true });
+  }
+});
+
+test("no AntiFan MCP configured and no terminal env allows Playwright", () => {
+  delete process.env.ANTIFAN_TERMINAL_SESSION_ID;
+
+  const emptyHook = makeHook(EMPTY_CWD);
+  assert.equal(emptyHook.call("mcp__playwright_browser_navigate", {}), undefined);
+
+  const dirs = [];
+  const makeTemp = (prefix) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+    dirs.push(dir);
+    return dir;
+  };
+  try {
+    const otherAgent = makeTemp("pg-other-");
+    const otherCwd = makeTemp("pg-other-cwd-");
+    writeJson(path.join(otherAgent, "mcp.json"), {
+      mcpServers: {
+        playwright: { type: "stdio", command: "npx", args: ["@playwright/mcp@latest"] },
+        figma: { type: "http", url: "https://mcp.figma.com/mcp" },
+      },
+    });
+    process.env.PI_CODING_AGENT_DIR = otherAgent;
+    assert.equal(makeHook(otherCwd).call("mcp__playwright_browser_navigate", {}), undefined);
+
+    const disabledListAgent = makeTemp("pg-dislist-");
+    const disabledListCwd = makeTemp("pg-dislist-cwd-");
+    writeJson(path.join(disabledListAgent, "mcp.json"), {
+      mcpServers: {
+        "antifan-browser": { type: "stdio", command: "node", args: ["scripts/antifan-omp-mcp.cjs"] },
+      },
+      disabledServers: ["antifan-browser"],
+    });
+    process.env.PI_CODING_AGENT_DIR = disabledListAgent;
+    assert.equal(makeHook(disabledListCwd).call("mcp__playwright_browser_navigate", {}), undefined);
+
+    const disabledFlagAgent = makeTemp("pg-disflag-");
+    const disabledFlagCwd = makeTemp("pg-disflag-cwd-");
+    writeJson(path.join(disabledFlagAgent, "mcp.json"), {
+      mcpServers: {
+        "antifan-browser": { enabled: false, type: "stdio", command: "node", args: ["scripts/antifan-omp-mcp.cjs"] },
+      },
+    });
+    process.env.PI_CODING_AGENT_DIR = disabledFlagAgent;
+    assert.equal(makeHook(disabledFlagCwd).call("mcp__playwright_browser_navigate", {}), undefined);
+
+    const overrideAgent = makeTemp("pg-ovr-agent-");
+    const overrideCwd = makeTemp("pg-ovr-cwd-");
+    writeJson(path.join(overrideAgent, "mcp.json"), {
+      mcpServers: {
+        "antifan-browser": { type: "stdio", command: "node", args: ["scripts/antifan-omp-mcp.cjs"] },
+      },
+    });
+    writeJson(path.join(overrideCwd, ".omp", "mcp.json"), {
+      mcpServers: {
+        "antifan-browser": { enabled: false },
+      },
+    });
+    process.env.PI_CODING_AGENT_DIR = overrideAgent;
+    assert.equal(makeHook(overrideCwd).call("mcp__playwright_browser_navigate", {}), undefined);
+  } finally {
+    for (const dir of dirs) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("unreadable or invalid mcp.json without terminal env allows Playwright without throwing", () => {
+  delete process.env.ANTIFAN_TERMINAL_SESSION_ID;
+  const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pg-badjson-"));
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pg-badjson-cwd-"));
+  try {
+    fs.writeFileSync(path.join(agentDir, "mcp.json"), "{invalid json", "utf8");
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    const hook = makeHook(cwd);
+    assert.equal(hook.call("mcp__playwright_browser_navigate", {}), undefined);
+  } finally {
+    fs.rmSync(agentDir, { recursive: true, force: true });
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("MCP config lookup is cached per agentDir and cwd in process", () => {
+  delete process.env.ANTIFAN_TERMINAL_SESSION_ID;
+  const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pg-cache-"));
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pg-cache-cwd-"));
+  const mcpPath = path.join(agentDir, "mcp.json");
+  try {
+    writeJson(mcpPath, {
+      mcpServers: {
+        "antifan-browser": { type: "stdio", command: "node", args: ["scripts/antifan-omp-mcp.cjs"] },
+      },
+    });
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    const hook = makeHook(cwd);
+    assert.equal(hook.call("mcp__playwright_browser_navigate", {})?.block, true);
+    fs.rmSync(mcpPath, { force: true });
+    assert.equal(hook.call("mcp__playwright_browser_snapshot", {})?.block, true);
+  } finally {
+    fs.rmSync(agentDir, { recursive: true, force: true });
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("terminal env without MCP config keeps existing gate and unlock behavior", () => {
+  process.env.PI_CODING_AGENT_DIR = EMPTY_AGENT_DIR;
+  process.env.ANTIFAN_TERMINAL_SESSION_ID = "terminal-7";
+  const hook = makeHook(EMPTY_CWD);
+  const refusal = hook.call("mcp__playwright_browser_navigate", { url: "https://x.test" });
+  assert.equal(refusal?.block, true);
+  assert.match(refusal.reason, /^REFUSED_PLAYWRIGHT_ANTIFAN_FIRST: /);
+  hook.result("mcp__antifan_browser_anti_browser_navigate", {}, '{"code":"TARGET_STALE"}', true);
+  assert.equal(hook.call("mcp__playwright_browser_navigate", { url: "https://x.test" }), undefined);
 });
