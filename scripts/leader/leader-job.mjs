@@ -38,13 +38,14 @@ import { index as shopFolderIndex } from "./shop-folder-index.mjs";
 import { workerTurnState } from "./worker-status.mjs";
 import { RestoreError, runRestore } from "./round-restore.mjs";
 import { applyDepsUpdate, blockingSummary, depState, formatDepsNextHint, resolveInitialDeps } from "./job-deps.mjs";
+import { parseSnapshotMaxMb, splitFilePatterns, takeSnapshot } from "./round-snapshot.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
 const DEFAULT_DATA_ROOT = "E:/Work/.antifan-data";
 const JOB_SCHEMA = "leader-job/1";
 const HOST = "Taiz";
-const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "dry-run", "ignore-deps"]);
+const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "dry-run", "ignore-deps", "no-snapshot"]);
 const VERIFY_KINDS = ["sheet", "dashboard", "storefront", "adhoc"];
 const VERIFY_STATUSES = ["PASS", "WARN", "FAIL", "UNREADABLE"];
 const PROBES = { themeId: "themeId.js", overflow: "overflow.js", "element-rect": "element-rect.js", "dashboard-issue": "dashboard-issue.js", "trello-card": "trello-card.js", "telegram-otp": "telegram-otp.js" };
@@ -137,6 +138,7 @@ Commands
        [--mode auto|fresh|followup] [--cwd DIR] [--skip-token-probe --reason "<why>"] [--owner-quote "<owner's words>"]
        [--allow-busy] [--allow-low-memory] [--allow-low-disk] [--allow-no-owner] [--allow-extra-round --reason "<text>"]
        [--ignore-deps --reason "<why>"] [--allow-ide-suffix-model] [--cap name=NUMBER]... [--forbid "<action>"]...
+       [--files "p1,p2"] [--snapshot-max-mb N] [--no-snapshot --reason "<why>"]
        A work round is refused (exit 4, next: names blocking deps) while any dep is not verified/user-approved/closed,
        unless --ignore-deps --reason "<why>" is passed (stored on the round).
        Without --prompt a work/followup round uses the round's own prompt file (<slug>.prompt.md that init wrote, later
@@ -213,6 +215,9 @@ Commands
        A followup round whose prompt names a CLI command outside E:/Work/AGENTS.md section 8 (hrv select, hrv theme info|fetch|push,
        plus hrv whoiam, hrv refresh-all, hrv login --no-open and hrv theme dev) is refused (exit 4) unless --owner-quote "<the
        owner's own words>" is given; the quote is stored in job.approvals[].
+       Pre-round snapshot: on work/followup dispatches with --files (paths/globs resolved against --cwd), matching files
+       are copied into <job>/snapshots/r<N>/files/ and manifest.json (missing files get existed:false; node_modules/.git
+       skipped). Exceeding --snapshot-max-mb (default 200) refuses exit 4 unless --no-snapshot --reason; prints snapshot {files, bytes}.
   models   The worker model catalog in force: every model (id, provider, cost included|paid, thinking levels, strengths),
        the tiers (recommended model, suggested effort, examples) and the catalog file. Built in: Anthropic Haiku, Sonnet
        and Opus (included in the plan) and aibox/qwen3.8-flash (paid per use); the machine file
@@ -1580,6 +1585,27 @@ async function cmdDispatch(flags) {
     const missing = [["issueId", String(s.issueId)], ["host", s.host], ["shop", s.shop], ["sheetId", s.sheetId]].filter(([, v]) => !rendered.includes(v)).map(([k]) => k);
     if (missing.length) throw new CliError(EXIT.REFUSED, `fresh worker prompt lacks the guard values: ${missing.join(", ")}`);
   }
+  const filesFlags = many(flags, "files");
+  const noSnapshot = one(flags, "no-snapshot") === true;
+  const snapshotMaxMb = parseSnapshotMaxMb(one(flags, "snapshot-max-mb"));
+  if (!snapshotMaxMb.ok) throw new CliError(EXIT.USAGE, snapshotMaxMb.message);
+  const snapshotReason = String(one(flags, "reason") ?? "").trim();
+  if (noSnapshot && !snapshotReason) {
+    throw new CliError(EXIT.USAGE, '--no-snapshot needs --reason "<why the pre-round snapshot is skipped>"');
+  }
+  let snapshotOut = null;
+  if (work && filesFlags.length) {
+    if (!splitFilePatterns(filesFlags).length) {
+      throw new CliError(EXIT.USAGE, "--files needs at least one file path or glob pattern");
+    }
+    if (noSnapshot) {
+      snapshotOut = { files: 0, bytes: 0, skipped: true, reason: snapshotReason };
+    } else {
+      const snap = takeSnapshot({ jobDir: dir, round: n, cwd: themeCwd, files: filesFlags, maxMb: snapshotMaxMb.maxMb });
+      if (!snap.ok) throw new CliError(snap.code === "REFUSED" ? EXIT.REFUSED : EXIT.USAGE, snap.message, snap.extra);
+      snapshotOut = { files: snap.files, bytes: snap.bytes, ...(snap.missing ? { missing: snap.missing } : {}), manifest: snap.manifestPath };
+    }
+  }
   rendered = stripCapsBlock(rendered);
   if (caps) rendered = `${rendered.replace(/\s*$/, "")}\n${capsPromptBlock(caps, fwd(path.join(dir, `${job.slug}.r${n}.caps.json`)))}`;
   if (rendered !== text) fs.writeFileSync(promptPath, rendered);
@@ -1698,6 +1724,7 @@ async function cmdDispatch(flags) {
     preRunSeq: round.preRunSeq,
     ...(commit ? { commitHeadroomBytes: commit.headroomBytes, commitFloorBytes: commit.floorBytes } : {}),
     ...(job.cwd ? { cwd: job.cwd } : {}),
+    ...(snapshotOut ? { snapshot: snapshotOut } : {}),
     ...(tokenProbe ? { tokenProbe } : {}),
     ...(login
       ? {
@@ -3518,7 +3545,7 @@ const COMMAND_FORMS = {
   record: "record --job DIR --round N --kind dashboard|storefront|sheet|adhoc --status PASS|WARN|FAIL|UNREADABLE [--note TEXT] [--evidence FILE]... [--override-reason TEXT]",
   approve: "approve --job DIR [--allow-outstanding]   # only after the user's explicit yes",
   close: "close --job DIR [--without-done] [--keep-workers]",
-  dispatch: "dispatch --job DIR --worker TERMINAL [--kind work|followup|close|review] [--prompt FILE] [--cwd DIR] [--skip-token-probe] [--ignore-deps --reason TEXT] [--allow-ide-suffix-model]",
+  dispatch: "dispatch --job DIR --worker TERMINAL [--kind work|followup|close|review] [--prompt FILE] [--cwd DIR] [--files \"p1,p2\"] [--snapshot-max-mb N] [--no-snapshot --reason \"<why>\"] [--skip-token-probe] [--ignore-deps --reason TEXT] [--allow-ide-suffix-model]",
   "validate-report": "validate-report --job DIR [--round N]",
   "fill-task": "fill-task --job DIR --task-file FILE [--customer-file FILE] [--label TEXT]",
   restore: "restore --job DIR --round N [--dry-run] [--file PATH]...",
