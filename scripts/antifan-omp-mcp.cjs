@@ -1640,6 +1640,54 @@ function isCapabilityPermitted(name, allowedCaps, forbiddenCaps) {
   return true;
 }
 
+function nonEmptyString(value) {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function resolveTerminalSessionId(env = process.env) {
+  return (
+    nonEmptyString(env.ANTIFAN_TERMINAL_AFFINITY_SESSION_ID) ||
+    nonEmptyString(env.ANTIFAN_TERMINAL_PARENT_SESSION_ID) ||
+    nonEmptyString(env.ANTIFAN_TERMINAL_SESSION_ID)
+  );
+}
+
+function resolveAttachmentHomeTerminal(record) {
+  if (!record || typeof record !== 'object') return undefined;
+  return (
+    nonEmptyString(record.homeTerminalId) ||
+    nonEmptyString(record.originTerminalSessionId) ||
+    nonEmptyString(record.terminalSessionId)
+  );
+}
+
+function hasAntiFanTerminalContext(env = process.env) {
+  if (resolveTerminalSessionId(env)) return true;
+  if (resolveAttachmentHomeTerminal(dynamicBootstrap)) return true;
+  if (bootstrapChannelRead && resolveAttachmentHomeTerminal(bootstrapChannelCache)) return true;
+  const rawBootstrap = env.ANTIFAN_MCP_BOOTSTRAP;
+  if (typeof rawBootstrap === 'string' && rawBootstrap.trim()) {
+    try {
+      const parsed = JSON.parse(rawBootstrap);
+      if (resolveAttachmentHomeTerminal(parsed)) return true;
+    } catch {}
+  }
+  return false;
+}
+
+function isTerminalToolName(name) {
+  if (typeof name !== 'string') return false;
+  const resolved = CAPABILITY_MAP[name] || name;
+  return (
+    name.startsWith('terminal.') ||
+    name.startsWith('terminal_') ||
+    resolved.startsWith('terminal.') ||
+    resolved.startsWith('terminal_')
+  );
+}
+
 // ─── Client Dispatch Ceiling and Failure Classification (contract §2.6) ─────
 // The server owns the per-capability response budget: policy.timeoutMs is one
 // total budget, split by capability-transport.ts into an execution deadline plus
@@ -2112,7 +2160,7 @@ async function performPairingExchange(host, port, options = {}) {
         requestedGrant: resolveSessionGrant(),
         proxyBuild: PROXY_BUILD,
         tabId: process.env.ANTIFAN_BOUND_TAB_ID || undefined,
-        terminalSessionId: process.env.ANTIFAN_TERMINAL_AFFINITY_SESSION_ID || process.env.ANTIFAN_TERMINAL_PARENT_SESSION_ID || process.env.ANTIFAN_TERMINAL_SESSION_ID || undefined,
+        terminalSessionId: resolveTerminalSessionId(),
         projectId: getBootstrap()?.projectId,
         workspaceId: getBootstrap()?.workspaceId,
         cwd: process.cwd(),
@@ -2500,6 +2548,8 @@ async function tryReuseLiveAttachment(candidate) {
     }, 4000);
 
     dynamicBootstrap = { ...existing, token: existing.token || existing.secret };
+    const renewedHomeTerminal = resolveAttachmentHomeTerminal(renewed);
+    if (renewedHomeTerminal) dynamicBootstrap.homeTerminalId = renewedHomeTerminal;
     if (existing.authorityRevision) currentAuthorityRevision = existing.authorityRevision;
     // The held revision can be one the host already rotated past: a set-target, navigate or
     // reload whose reply never reached this process. Restoring it would resend a revision the
@@ -2880,6 +2930,7 @@ async function autohealPass() {
           }
         } catch {}
         if (resolvedTabId) {
+          const pairedHomeTerminalId = resolveAttachmentHomeTerminal(pairedExchange);
           session = {
             attachmentId: pairedExchange.attachmentId,
             secret: pairedExchange.secret,
@@ -2889,6 +2940,7 @@ async function autohealPass() {
             attemptId: pairedExchange.attemptId,
             projectId: pairedExchange.projectId,
             workspaceId: pairedExchange.workspaceId,
+            ...(pairedHomeTerminalId ? { homeTerminalId: pairedHomeTerminalId } : {}),
           };
         }
         // No real tabId resolved (unbound pairing attachment, empty list-tabs):
@@ -2918,7 +2970,7 @@ async function autohealPass() {
             } catch {}
           };
           ws.on('message', onMsg);
-          const rawTerminalId = process.env.ANTIFAN_TERMINAL_AFFINITY_SESSION_ID || process.env.ANTIFAN_TERMINAL_PARENT_SESSION_ID || process.env.ANTIFAN_TERMINAL_SESSION_ID;
+          const rawTerminalId = resolveTerminalSessionId();
           const rawGeneration = process.env.ANTIFAN_TERMINAL_AFFINITY_GENERATION || process.env.ANTIFAN_TERMINAL_GENERATION;
           const targetGrant = resolveSessionGrant();
           const allowedCaps = resolveAllowedCapabilities();
@@ -2930,7 +2982,7 @@ async function autohealPass() {
             attachmentId: pairedExchange?.attachmentId || undefined,
             projectId: pairedExchange?.projectId || undefined,
             workspaceId: pairedExchange?.workspaceId || undefined,
-            terminalSessionId: rawTerminalId ? String(rawTerminalId).trim() : undefined,
+            terminalSessionId: rawTerminalId,
             terminalGeneration: rawGeneration ? String(rawGeneration).trim() : undefined,
           };
           if (allowedCaps && allowedCaps.length > 0) {
@@ -2958,6 +3010,7 @@ async function autohealPass() {
         throw err;
       }
 
+      const homeTerminalId = resolveAttachmentHomeTerminal(session) || resolveAttachmentHomeTerminal(pairedExchange);
       dynamicBootstrap = {
         port: candidate.port,
         host: candidate.host,
@@ -2970,6 +3023,7 @@ async function autohealPass() {
         workspaceId: session.workspaceId,
         tabId: session.tabId,
         token: candidate.token || session.secret,
+        ...(homeTerminalId ? { homeTerminalId } : {}),
         // A pairing-minted session carries no declared owner (startSession answers
         // `runtimePid` — the bridge's own pid, which must never be bound as owner), so
         // resolve here: env declaration first, then the spawning agent client pid.
@@ -4269,9 +4323,14 @@ function publishedTool([name, description, properties, required, forms]) {
 async function listTools() {
   const allowedCaps = resolveAllowedCapabilities();
   const forbiddenCaps = resolveForbiddenCapabilities();
-  const filteredDefs = (allowedCaps || forbiddenCaps)
-    ? definitions.filter(([name]) => isCapabilityPermitted(name, allowedCaps, forbiddenCaps))
-    : definitions;
+  const includeTerminalTools = hasAntiFanTerminalContext();
+  const filteredDefs = definitions.filter(([name]) => {
+    if (!includeTerminalTools && isTerminalToolName(name)) return false;
+    if (allowedCaps || forbiddenCaps) {
+      return isCapabilityPermitted(name, allowedCaps, forbiddenCaps);
+    }
+    return true;
+  });
   return {
     tools: filteredDefs.map(publishedTool),
   };
@@ -4620,6 +4679,8 @@ module.exports = {
   recordClientFailure,
   bridgeClientFailuresPath,
   listTools,
+  hasAntiFanTerminalContext,
+  isTerminalToolName,
   actionOutcomeFailed,
   argumentFormsNote,
 };
