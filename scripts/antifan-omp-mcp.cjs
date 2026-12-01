@@ -2664,6 +2664,43 @@ async function autohealSessionOnce() {
   }
 }
 
+function selectAutohealScopedTab(tabResult, boundEnvTabId) {
+  if (!Array.isArray(tabResult) || tabResult.length === 0) return undefined;
+  const scoped = tabResult.filter(
+    (t) => t && typeof t.id === 'string' && t.id.trim().length > 0 && t.affiliated === true
+  );
+  if (scoped.length === 0) return undefined;
+  const picked =
+    (boundEnvTabId && scoped.find((t) => t.id === boundEnvTabId)) ||
+    scoped.find((t) => t.isPrimaryTab === true) ||
+    scoped.find((t) => t.attached === true) ||
+    scoped[0];
+  return picked && typeof picked.id === 'string' ? picked.id.trim() : undefined;
+}
+
+function parseAutohealRebindReceipt(resp, expectedTabId) {
+  if (!resp || resp.success !== true || !resp.data || typeof resp.data !== 'object') return null;
+  const outer = resp.data;
+  if (outer.code) return null;
+  const payload = outer.data && typeof outer.data === 'object' ? outer.data : outer;
+  if (payload.success === false || payload.ok === false) return null;
+  if (payload.success !== true && payload.ok !== true) return null;
+  const rawTabId =
+    (typeof payload.tabId === 'string' && payload.tabId.trim()) ||
+    (typeof payload.target?.tabId === 'string' && payload.target.tabId.trim()) ||
+    '';
+  if (!rawTabId) return null;
+  if (expectedTabId && rawTabId !== expectedTabId) return null;
+  const authorityRevision =
+    outer.replacementAuthorityRevision ||
+    outer.authorityRevision ||
+    payload.replacementAuthorityRevision ||
+    payload.authorityRevision ||
+    null;
+  if (!authorityRevision) return null;
+  return { tabId: rawTabId, authorityRevision };
+}
+
 async function autohealPass() {
   const candidates = resolveFailoverCandidates();
   lastAutohealFailures = [];
@@ -2764,7 +2801,11 @@ async function autohealPass() {
 
       let session = null;
       if (pairedExchange && pairedExchange.secret && pairedExchange.attachmentId && !pairedExchange.recoveredStaleAnchor) {
-        let resolvedTabId = process.env.ANTIFAN_BOUND_TAB_ID;
+        const boundEnvTabId =
+          typeof process.env.ANTIFAN_BOUND_TAB_ID === 'string' && process.env.ANTIFAN_BOUND_TAB_ID.trim()
+            ? process.env.ANTIFAN_BOUND_TAB_ID.trim()
+            : undefined;
+        let resolvedTabId;
         try {
           const tabListId = 'tabs-' + crypto.randomUUID();
           const tabResult = await new Promise((resolve) => {
@@ -2778,7 +2819,12 @@ async function autohealPass() {
                 if (resp && resp.id === tabListId) {
                   clearTimeout(timer);
                   ws.removeListener('message', onMsg);
-                  resolve(resp.data?.data || resp.data || []);
+                  if (resp.success !== true) {
+                    resolve([]);
+                    return;
+                  }
+                  const list = resp.data?.data ?? resp.data;
+                  resolve(Array.isArray(list) ? list : []);
                 }
               } catch {}
             };
@@ -2791,19 +2837,14 @@ async function autohealPass() {
                 attachmentId: pairedExchange.attachmentId,
                 attachmentSecret: pairedExchange.secret,
                 authorityRevision: pairedExchange.authorityRevision,
-                params: { all: true },
+                params: {},
               },
             }));
           });
-          if (Array.isArray(tabResult) && tabResult.length > 0) {
-            const attached = tabResult.find((t) => t.attached) || tabResult[0];
-            if (attached && attached.id) {
-              resolvedTabId = attached.id;
-            }
-          }
-          if (resolvedTabId) {
+          const candidateTabId = selectAutohealScopedTab(tabResult, boundEnvTabId) || boundEnvTabId;
+          if (candidateTabId) {
             const rebindId = 'rebind-' + crypto.randomUUID();
-            const rebindResult = await new Promise((resolve) => {
+            const rebindResp = await new Promise((resolve) => {
               const timer = setTimeout(() => {
                 ws.removeListener('message', onMsg);
                 resolve(null);
@@ -2814,7 +2855,7 @@ async function autohealPass() {
                   if (resp && resp.id === rebindId) {
                     clearTimeout(timer);
                     ws.removeListener('message', onMsg);
-                    resolve(resp.data || null);
+                    resolve(resp);
                   }
                 } catch {}
               };
@@ -2827,13 +2868,14 @@ async function autohealPass() {
                   attachmentId: pairedExchange.attachmentId,
                   attachmentSecret: pairedExchange.secret,
                   authorityRevision: pairedExchange.authorityRevision,
-                  params: { tabId: resolvedTabId },
+                  params: { tabId: candidateTabId },
                 },
               }));
             });
-            const replacementRev = rebindResult?.replacementAuthorityRevision || rebindResult?.authorityRevision;
-            if (replacementRev) {
-              pairedExchange.authorityRevision = replacementRev;
+            const receipt = parseAutohealRebindReceipt(rebindResp, candidateTabId);
+            if (receipt) {
+              pairedExchange.authorityRevision = receipt.authorityRevision;
+              resolvedTabId = receipt.tabId;
             }
           }
         } catch {}
@@ -2886,6 +2928,8 @@ async function autohealPass() {
             grant: targetGrant,
             cwd: process.cwd(),
             attachmentId: pairedExchange?.attachmentId || undefined,
+            projectId: pairedExchange?.projectId || undefined,
+            workspaceId: pairedExchange?.workspaceId || undefined,
             terminalSessionId: rawTerminalId ? String(rawTerminalId).trim() : undefined,
             terminalGeneration: rawGeneration ? String(rawGeneration).trim() : undefined,
           };
