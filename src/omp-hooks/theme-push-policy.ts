@@ -968,6 +968,80 @@ function pushSendsSettingsUnnamed(text: string): boolean {
   return named.length === 0 || named.some((pattern) => pattern !== SETTINGS_DATA_KEY && globMatch(pattern, SETTINGS_DATA_KEY) !== false);
 }
 
+function parseSettingsFileSelection(
+  text: string,
+  actionWord: "push" | "fetch",
+  cli: "hrv" | "sapo",
+): { named: string[]; ignore: string[] } {
+  const tokens = text.split(/\s+/).filter(Boolean);
+  const actionIdx = tokens.findIndex((word) => word.toLowerCase() === actionWord);
+  if (actionIdx === -1) return { named: [], ignore: [] };
+  const named: string[] = [];
+  const ignore: string[] = [];
+  const clean = (value: string): string =>
+    value.replace(/^["']+|["']+$/g, "").replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+  let into: string[] | null = null;
+  for (const token of tokens.slice(actionIdx + 1)) {
+    if (!token.startsWith("-") || token === "-") {
+      if (into !== null) {
+        into.push(clean(token));
+      } else if (actionWord === "push" && cli === "hrv") {
+        for (const file of token.split(",")) {
+          if (file.length > 0 && !/^\d+$/.test(file)) named.push(clean(file));
+        }
+      }
+      continue;
+    }
+    into = null;
+    const long = /^--(only|ignore)(?:=(.*))?$/i.exec(token);
+    if (long !== null) {
+      const target = long[1]?.toLowerCase() === "only" ? named : ignore;
+      if (long[2] !== undefined) {
+        if (long[2].length > 0) target.push(clean(long[2]));
+      } else {
+        into = target;
+      }
+      continue;
+    }
+    if (token.startsWith("--")) continue;
+    for (let i = 1; i < token.length; i += 1) {
+      const letter = token[i]?.toLowerCase();
+      if (letter !== "o" && letter !== "x" && !(cli === "sapo" && letter === "i")) continue;
+      const target = letter === "o" ? named : ignore;
+      const rest = token.slice(i + 1).replace(/^=/, "");
+      if (rest.length > 0) {
+        target.push(clean(rest));
+      } else {
+        into = target;
+      }
+      break;
+    }
+  }
+  return { named, ignore };
+}
+
+export function pushTargetsSettingsData(cmd: ThemeCommand): boolean {
+  if ((cmd.cli !== "hrv" && cmd.cli !== "sapo") || cmd.action !== "push") return false;
+  if (cmd.flags.some((flag) => flag === "--help" || flag === "-h")) return false;
+  const keys = cmd.cli === "sapo" ? [SETTINGS_DATA_KEY, "configs/settings_data.json"] : [SETTINGS_DATA_KEY];
+  const { named, ignore } = parseSettingsFileSelection(cmd.text, "push", cmd.cli);
+  return keys.some((key) => {
+    if (ignore.some((pattern) => pattern === key || globMatch(pattern, key) === true)) return false;
+    return named.length === 0 || named.some((pattern) => pattern === key || globMatch(pattern, key) !== false);
+  });
+}
+
+export function fetchTargetsSettingsData(cmd: ThemeCommand): boolean {
+  if ((cmd.cli !== "hrv" && cmd.cli !== "sapo") || cmd.action !== "fetch") return false;
+  if (cmd.flags.some((flag) => flag === "--help" || flag === "-h")) return false;
+  if (cmd.cli === "sapo") return true;
+  const key = SETTINGS_DATA_KEY;
+  const { named, ignore } = parseSettingsFileSelection(cmd.text, "fetch", "hrv");
+  if (ignore.some((pattern) => pattern === key || globMatch(pattern, key) === true)) return false;
+  if (named.length === 0) return true;
+  return named.some((pattern) => pattern === key || globMatch(pattern, key) === true);
+}
+
 const CLI_WORD = String.raw`(?:hrv|haravan-cli|haravan|shopify|sapo|bizweb)(?:\.(?:cmd|exe|ps1|bat|js|mjs|cjs))?`;
 /**
  * After a CLI word: not part of a longer name (`hrv.liquid`, `hrv-x`) and not a folder

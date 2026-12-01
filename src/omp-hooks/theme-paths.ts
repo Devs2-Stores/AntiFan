@@ -15,11 +15,13 @@ import * as path from "node:path";
 
 const THEME_SUBDIRS = [
   "layout",
+  "layouts",
   "templates",
   "sections",
   "snippets",
   "assets",
   "config",
+  "configs",
   "locales",
 ];
 
@@ -41,7 +43,7 @@ const MAX_WALK_UP = 12;
 function looksLikeThemeRoot(dir: string): boolean {
   if (isFile(path.join(dir, HRV_MARKER))) return true;
   if (!isDirectory(path.join(dir, "templates"))) return false;
-  return ["layout", "sections", "snippets"].some((sub) => isDirectory(path.join(dir, sub)));
+  return ["layout", "layouts", "sections", "snippets"].some((sub) => isDirectory(path.join(dir, sub)));
 }
 
 export interface EditGuardConfig {
@@ -221,7 +223,8 @@ export interface ShopIdentityTuple {
   orgId: string;
   themeId: string;
   themeName?: string;
-  source: "cli_local" | "workspace_context";
+  source: "cli_local" | "workspace_context" | "sapo_cli_local";
+  platform?: "haravan" | "sapo";
 }
 
 export function resolveShopIdentity(workspaceRoot: string): ShopIdentityTuple | null {
@@ -245,12 +248,40 @@ export function resolveShopIdentity(workspaceRoot: string): ShopIdentityTuple | 
             themeId,
             themeName,
             source: "cli_local",
+            platform: "haravan",
           };
         }
       }
     }
   } catch {
     // Malformed JSON or unreadable file: fall through to fallback
+  }
+
+  const sapoLocalPath = path.join(workspaceRoot, ".sapo-cli_local.json");
+  try {
+    if (fs.existsSync(sapoLocalPath)) {
+      const raw = fs.readFileSync(sapoLocalPath, "utf8");
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const themeId = parsed.theme_id != null ? String(parsed.theme_id).trim() : "";
+        if (themeId.length > 0) {
+          const storePrefix = typeof parsed.store_prefix === "string" ? parsed.store_prefix.trim() : "";
+          const storeDomain = typeof parsed.store_domain === "string" ? parsed.store_domain.trim() : "";
+          const themeName =
+            typeof parsed.theme_name === "string" && parsed.theme_name.trim().length > 0
+              ? parsed.theme_name.trim()
+              : undefined;
+          return {
+            orgId: storePrefix || storeDomain || "sapo",
+            themeId,
+            themeName,
+            source: "sapo_cli_local",
+            platform: "sapo",
+          };
+        }
+      }
+    }
+  } catch {
   }
 
   const candidateContextFiles = [
@@ -290,6 +321,7 @@ export function resolveShopIdentity(workspaceRoot: string): ShopIdentityTuple | 
                 themeId,
                 themeName,
                 source: "workspace_context",
+                platform: "haravan",
               };
             }
           }
