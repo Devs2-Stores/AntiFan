@@ -180,6 +180,7 @@ import {
 } from './split-review-coordinator';
 import { shouldHibernate, shouldCloseIdleBlankTab, isBlankTabUrl, hibernationIdleMsForUrl, HIBERNATE_IDLE_MS, HIBERNATE_SWEEP_INTERVAL_MS, type HibernationContext } from './tab-hibernation';
 import { shouldPauseIdleMedia, MEDIA_FREEZE_CSS, MEDIA_PAUSE_SCRIPT, MEDIA_RESUME_SCRIPT, MEDIA_IDLE_MS } from './tab-media-idle';
+import { FrameUnthrottleTracker, shouldThrottleTabView } from './tab-background-throttling';
 export interface NativeTabHostResourceStats {
   disposed: boolean;
   tabCount: number;
@@ -1349,6 +1350,7 @@ interface CaptureLiftRecord {
   origin: CaptureLiftOrigin;
   liftedAtMs: number;
   lease: CaptureLiftLease;
+  releaseFrameHold?: () => boolean;
 }
 
 /**
@@ -6304,6 +6306,52 @@ export class NativeTabHost extends EventEmitter {
   }
 
   private temporaryViewAttachCounts = new WeakMap<WebContentsView, { count: number; attachedByHelper: boolean; lingerTimer?: ReturnType<typeof setTimeout> }>();
+  private frameUnthrottleTracker?: FrameUnthrottleTracker<WebContentsView>;
+
+  private getFrameUnthrottleTracker(): FrameUnthrottleTracker<WebContentsView> {
+    if (!this.frameUnthrottleTracker) {
+      this.frameUnthrottleTracker = new FrameUnthrottleTracker<WebContentsView>();
+    }
+    return this.frameUnthrottleTracker;
+  }
+
+  private hasFrameUnthrottleHold(view: WebContentsView | null | undefined): boolean {
+    if (!view || !this.frameUnthrottleTracker) return false;
+    return this.frameUnthrottleTracker.hasHold(view);
+  }
+
+  private isActiveTabView(view: WebContentsView | null | undefined): boolean {
+    if (!view || !this.activeTabId || !this.tabs) return false;
+    const activeTab = this.tabs.get(this.activeTabId);
+    return Boolean(activeTab && (activeTab.view === view || activeTab.mobileView === view));
+  }
+
+  private backgroundThrottlingForView(view: WebContentsView | null | undefined): boolean {
+    return shouldThrottleTabView({
+      isActiveTab: this.isActiveTabView(view),
+      hasFrameHold: this.hasFrameUnthrottleHold(view),
+    });
+  }
+
+  private acquireFrameUnthrottleHold(view: WebContentsView): () => boolean {
+    const tracker = this.getFrameUnthrottleTracker();
+    const hadHold = tracker.hasHold(view);
+    const release = tracker.acquire(view);
+    if (!hadHold) {
+      this.setWebContentsThrottling(this.liveViewContents(view), false);
+    }
+    return release;
+  }
+
+  private releaseFrameUnthrottleHold(view: WebContentsView | null | undefined, release: (() => boolean) | undefined): void {
+    if (!release) return;
+    const released = release();
+    if (!released || !view) return;
+    if (this.hasFrameUnthrottleHold(view)) return;
+    // Keep Electron's RenderWidgetHost hidden invariant: never call setBackgroundThrottling on a detached view.
+    if (!this.isTabViewAttached(view)) return;
+    this.setWebContentsThrottling(this.liveViewContents(view), this.backgroundThrottlingForView(view));
+  }
 
   public isTabViewAttached(view: WebContentsView | null | undefined): boolean {
     if (!view) return false;
@@ -6502,6 +6550,7 @@ export class NativeTabHost extends EventEmitter {
     }
     // Deleting even when no timer is armed yet (a hold is still running on the closing tab) means
     // that hold's `finally` sees no entry for `view` and neither arms a linger nor releases again.
+    this.frameUnthrottleTracker?.clear(view);
     this.temporaryViewAttachCounts.delete(view);
     try {
       if (this.isTabViewAttached(view)) this.shell.window.contentView.removeChildView(view);
@@ -6522,7 +6571,7 @@ export class NativeTabHost extends EventEmitter {
         if (!view || view === activeTab?.view || view === activeTab?.mobileView) continue;
         if (this.isTemporarilyAttachedView(view)) continue;
         if (!this.isTabViewAttached(view)) continue;
-        this.setWebContentsThrottling(this.liveViewContents(view), this.backgroundThrottlingFor(id, tab));
+        this.setWebContentsThrottling(this.liveViewContents(view), this.backgroundThrottlingFor(id, tab, view));
         try { this.shell.window.contentView.removeChildView(view); } catch {}
       }
     }
@@ -6582,8 +6631,10 @@ export class NativeTabHost extends EventEmitter {
       state.count++;
     }
     const wc = view.webContents;
-    const wasThrottled = (wc && this.readBackgroundThrottling(wc)) ?? true;
-    this.setWebContentsThrottling(wc, false);
+    // Hold one frame-unthrottle reference for the duration of `action` (reference-counted so
+    // nested capture/layout operations stay unthrottled until the outermost completes, and a
+    // lingering view re-throttles immediately after `action` finishes while still attached).
+    const releaseFrameHold = this.acquireFrameUnthrottleHold(view);
     mark = markSwitchStep(steps, 'throttle', mark);
     if (wc && typeof wc.invalidate === 'function') {
       try { wc.invalidate(); } catch {}
@@ -6593,7 +6644,7 @@ export class NativeTabHost extends EventEmitter {
       return await action();
     } finally {
       mark = markSwitchStep(steps, 'action', mark);
-      this.setWebContentsThrottling(wc, wasThrottled);
+      this.releaseFrameUnthrottleHold(view, releaseFrameHold);
       mark = markSwitchStep(steps, 'restoreThrottle', mark);
       const current = this.temporaryViewAttachCounts.get(view);
       const lingerMs = options.lingerMs;
@@ -6749,6 +6800,9 @@ export class NativeTabHost extends EventEmitter {
    */
   private grantCaptureLift(view: WebContentsView, opts: { inWindow?: boolean; budgetMs?: number }): CaptureLiftLease {
     this.assertCaptureLiftableView(view);
+    // Keep the lifted pane unthrottled (including when parked off-screen via offscreenCaptureOrigin)
+    // across the raster; reference-counted with any outer runWithAttachedTabView scope.
+    const releaseFrameHold = this.acquireFrameUnthrottleHold(view);
     let record!: CaptureLiftRecord;
     let released = false;
     let watchdog: NodeJS.Timeout | null = null;
@@ -6806,7 +6860,7 @@ export class NativeTabHost extends EventEmitter {
         this.lowerCaptureLift(record, reason);
       },
     };
-    record = { token: ++this.captureLiftToken, view, origin: 'capture-host', liftedAtMs: Date.now(), lease };
+    record = { token: ++this.captureLiftToken, view, origin: 'capture-host', liftedAtMs: Date.now(), lease, releaseFrameHold };
     this.captureLift = record;
     try {
       if (!opts?.inWindow && this.raiseViewOnCaptureHost(view)) {
@@ -6829,6 +6883,7 @@ export class NativeTabHost extends EventEmitter {
     } catch (err) {
       if (this.captureLift === record) this.captureLift = null;
       disarm();
+      this.releaseFrameUnthrottleHold(view, releaseFrameHold);
       throw err;
     }
   }
@@ -6896,6 +6951,7 @@ export class NativeTabHost extends EventEmitter {
    */
   private lowerCaptureLift(record: CaptureLiftRecord, reason?: string): void {
     this.buryCaptureLift(reason);
+    this.releaseFrameUnthrottleHold(record.view, record.releaseFrameHold);
     const isCurrent = this.captureLift === record;
     if (isCurrent) this.captureLift = null;
     const tabId = this.tabByWebContents?.get(record.view.webContents)?.tabId;
@@ -9453,13 +9509,12 @@ export class NativeTabHost extends EventEmitter {
             // visible stack from a picture of it that is already stale.
             // Throttle before detaching: the hide then really hides the host, so the page
             // reports hidden and nothing un-hides it from outside the window afterwards.
-            const allowed = this.backgroundThrottlingFor(id, tab);
             if (tab.view && !this.isTemporarilyAttachedView(tab.view) && this.shell.window.contentView.children.includes(tab.view)) {
-              this.setWebContentsThrottling(this.liveViewContents(tab.view), allowed);
+              this.setWebContentsThrottling(this.liveViewContents(tab.view), this.backgroundThrottlingFor(id, tab, tab.view));
               try { this.shell.window.contentView.removeChildView(tab.view); } catch {}
             }
             if (tab.mobileView && !this.isTemporarilyAttachedView(tab.mobileView) && this.shell.window.contentView.children.includes(tab.mobileView)) {
-              this.setWebContentsThrottling(this.liveViewContents(tab.mobileView), allowed);
+              this.setWebContentsThrottling(this.liveViewContents(tab.mobileView), this.backgroundThrottlingFor(id, tab, tab.mobileView));
               try { this.shell.window.contentView.removeChildView(tab.mobileView); } catch {}
             }
           }
@@ -9563,24 +9618,27 @@ export class NativeTabHost extends EventEmitter {
       // Both panes are probed through the tolerant accessor: a view whose native object is gone
       // cannot be throttled, and asking it anyway would throw out of the clear/teardown step
       // that called this pass.
-      const allowed = this.backgroundThrottlingFor(id, tab);
-      this.setWebContentsThrottling(this.liveViewContents(tab.view), allowed);
-      this.setWebContentsThrottling(this.liveViewContents(tab.mobileView), allowed);
+      this.setWebContentsThrottling(this.liveViewContents(tab.view), this.backgroundThrottlingFor(id, tab, tab.view));
+      this.setWebContentsThrottling(this.liveViewContents(tab.mobileView), this.backgroundThrottlingFor(id, tab, tab.mobileView));
     }
   }
 
   /**
-   * Whether Chromium may throttle a tab's panes. Only the presented tab and a tab
-   * an agent is operating on (RT-02 in-flight exemption) run unthrottled; once the agent goes
-   * idle the tab is throttled again to conserve CPU/RAM.
+   * Whether Chromium may throttle a tab's pane. Hidden tabs are always throttled — even when
+   * an agent is working on them — so N concurrent agents do not keep N background renderers
+   * painting at full frame rate. Only the presented tab and panes held by an active
+   * frame-needing operation (`runWithAttachedTabView` / `acquireCaptureLift`, reference-counted
+   * for nested capture/layout work) run unthrottled, preserving background capture on covered
+   * or hidden tabs.
    */
-  private backgroundThrottlingFor(id: string, tab: NativeTabRecord): boolean {
-    const isAgentWorking = tab.state.aiState === 'agent_working' || (this.automationHost?.agentWorkingRefs.get(id) || 0) > 0;
-    // A pane held by runWithAttachedTabView is mid-measurement. This pass runs whenever an
-    // agent action starts or ends, so without the exemption the end of one click inside a held
-    // interaction re-throttled the pane and froze the transition the next read was waiting on.
-    const held = this.isTemporarilyAttachedView(tab.view) || this.isTemporarilyAttachedView(tab.mobileView);
-    return id !== this.activeTabId && !isAgentWorking && !held;
+  private backgroundThrottlingFor(id: string, tab: NativeTabRecord, view?: WebContentsView | null): boolean {
+    const hasFrameHold = view !== undefined
+      ? this.hasFrameUnthrottleHold(view)
+      : (this.hasFrameUnthrottleHold(tab.view) || this.hasFrameUnthrottleHold(tab.mobileView));
+    return shouldThrottleTabView({
+      isActiveTab: id === this.activeTabId,
+      hasFrameHold,
+    });
   }
 
   private readBackgroundThrottling(wc: Electron.WebContents): boolean | undefined {

@@ -495,8 +495,9 @@ describe('Phase 2 Agent-Plane Authority Contract Regressions', () => {
   // 3. BACKGROUND CAPTURE PRESERVATION CONTRACT
   // =========================================================================
   describe('3. Background Capture Preservation', () => {
-    it('NativeTabHost.applyTabThrottling keeps backgroundThrottling disabled for working agent tabs', () => {
+    it('NativeTabHost.applyTabThrottling throttles hidden working agent tabs and unthrottles only during attached frame operations', async () => {
       const host = createMockTabHost();
+      const children: unknown[] = [];
 
       const userFgWc = createMockWebContents();
       const userBgWc = createMockWebContents();
@@ -518,12 +519,45 @@ describe('Phase 2 Agent-Plane Authority Contract Regressions', () => {
         view: { webContents: workingAgentWc },
       };
 
+      children.push(userFgTab.view);
+      const hostAny = host as unknown as {
+        shell: unknown;
+        updateLayout: () => void;
+        getToolbarHeight: () => number;
+        applyTabDeviceEmulation: () => Promise<boolean>;
+        tabByWebContents: WeakMap<object, unknown>;
+        runWithAttachedTabView: <T>(view: unknown, action: () => Promise<T>, isMobile?: boolean) => Promise<T>;
+      };
+      hostAny.shell = {
+        isSidebarOpen: false,
+        sidebarWidth: 360,
+        window: {
+          isDestroyed: () => false,
+          getContentBounds: () => ({ x: 0, y: 0, width: 1280, height: 800 }),
+          contentView: {
+            children,
+            addChildView: (view: unknown, index?: number) => {
+              const at = typeof index === 'number' ? Math.max(0, Math.min(index, children.length)) : children.length;
+              children.splice(at, 0, view);
+            },
+            removeChildView: (view: unknown) => {
+              const at = children.indexOf(view);
+              if (at >= 0) children.splice(at, 1);
+            },
+          },
+        },
+      };
+      hostAny.updateLayout = () => {};
+      hostAny.getToolbarHeight = () => 74;
+      hostAny.applyTabDeviceEmulation = async () => true;
+      hostAny.tabByWebContents = new WeakMap();
+
       host.tabs.set('tab-user-fg', userFgTab);
       host.tabs.set('tab-user-bg', userBgTab);
       host.tabs.set('tab-agent', workingAgentTab);
       host.activeTabId = 'tab-user-fg';
 
-      // Run applyTabThrottling
+      // Outside capture/frame operations: only the foreground tab runs unthrottled.
       host.applyTabThrottling();
 
       // 1. Foreground tab: unthrottled (false)
@@ -532,12 +566,17 @@ describe('Phase 2 Agent-Plane Authority Contract Regressions', () => {
       // 2. Background user tab: throttled (true)
       assert.strictEqual(userBgWc.throttlingHistory[userBgWc.throttlingHistory.length - 1], true, 'Background user tab should have backgroundThrottling: true');
 
-      // 3. Working agent tab: MUST keep backgroundThrottling disabled (false)
-      assert.strictEqual(workingAgentWc.throttlingHistory[workingAgentWc.throttlingHistory.length - 1], false, 'Working agent tab must have backgroundThrottling: false');
-      assert.ok(
-        !workingAgentWc.throttlingHistory.includes(true),
-        'Working agent tab must NEVER have backgroundThrottling set to true'
-      );
+      // 3. Hidden working agent tab: MUST be throttled (true) outside frame operations
+      assert.strictEqual(workingAgentWc.throttlingHistory[workingAgentWc.throttlingHistory.length - 1], true, 'Hidden working agent tab must be throttled outside frame operations');
+
+      // Inside an attached frame operation, the hidden agent tab runs unthrottled and survives applyTabThrottling(), then re-throttles on exit.
+      await hostAny.runWithAttachedTabView(workingAgentTab.view, async () => {
+        assert.strictEqual(workingAgentWc.throttlingHistory[workingAgentWc.throttlingHistory.length - 1], false, 'Working agent tab should unthrottle during frame operation');
+        host.applyTabThrottling();
+        assert.strictEqual(workingAgentWc.throttlingHistory[workingAgentWc.throttlingHistory.length - 1], false, 'Working agent tab stays unthrottled during applyTabThrottling inside frame operation');
+      });
+
+      assert.strictEqual(workingAgentWc.throttlingHistory[workingAgentWc.throttlingHistory.length - 1], true, 'Working agent tab must re-throttle once frame operation finishes');
     });
 
     it('TabDevToolsHost.captureScreenshot for a background agent tab never switches or foregrounds it', async () => {
