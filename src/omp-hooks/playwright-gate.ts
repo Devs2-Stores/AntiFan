@@ -23,6 +23,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { StorageLocations } from "../main/config/storage-locations";
 
 /** Codes AGENTS.md section 3.1 names as a reason to use Playwright, plus NO_RENDER_SURFACE from the 02/11/2026 Reaudit outage. */
 export const FALLBACK_CODES = [
@@ -38,6 +39,7 @@ export const FALLBACK_CODES = [
 
 export const PLAYWRIGHT_GATE_CODES = {
   ANTIFAN_FIRST: "REFUSED_PLAYWRIGHT_ANTIFAN_FIRST",
+  ORCA_BROWSER_ANTIFAN_FIRST: "REFUSED_ORCA_BROWSER_ANTIFAN_FIRST",
 } as const;
 
 /**
@@ -399,6 +401,389 @@ function isGateActive(ctx: unknown): boolean {
   return hasTerminalSession() || hasAntifanMcpConfigured(ctx);
 }
 
+const ORCA_BROWSER_DIRECT_SUBCOMMANDS = new Set([
+  "goto",
+  "back",
+  "reload",
+  "snapshot",
+  "screenshot",
+  "full-screenshot",
+  "pdf",
+  "click",
+  "fill",
+  "type",
+  "select",
+  "check",
+  "scroll",
+  "hover",
+  "focus",
+  "keypress",
+  "upload",
+  "wait",
+  "eval",
+  "exec",
+  "dialog",
+  "viewport",
+  "cookie",
+  "capture",
+  "console",
+  "network",
+  "inserttext",
+  "mouse",
+]);
+
+const ORCA_BROWSER_PAIR_SUBCOMMANDS: Record<string, ReadonlySet<string>> = {
+  set: new Set(["device"]),
+  tab: new Set(["create", "switch", "close", "current", "list", "show", "profile"]),
+};
+
+const ORCA_GLOBAL_VALUE_FLAGS = new Set([
+  "--environment",
+  "--pairing-code",
+  "--worktree",
+  "--profile",
+  "--page",
+  "--ref",
+  "--account",
+  "--index",
+]);
+
+const ORCA_CLI_WRAPPER_WORDS = new Set([
+  "if",
+  "then",
+  "elif",
+  "else",
+  "do",
+  "time",
+  "!",
+  "nohup",
+  "command",
+  "exec",
+  "builtin",
+]);
+
+const ENV_ASSIGNMENT_RE = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/;
+const PS_ALLOW_ASSIGN_RE = /^\$env:ANTIFAN_ALLOW_ORCA_BROWSER=(.*)$/i;
+const ENV_VALUE_FLAGS = new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string"]);
+
+function isPidAlive(pid: number): boolean {
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: unknown) {
+    if (err && typeof err === "object" && "code" in err && err.code === "ESRCH") return false;
+    return true;
+  }
+}
+
+function resolveBridgeConfigDir(): string | null {
+  const envConfigDir = process.env.ANTIFAN_CONFIG_DIR?.trim();
+  if (envConfigDir) return envConfigDir;
+  const envDataRoot = process.env.ANTIFAN_DATA_ROOT?.trim();
+  if (envDataRoot) return path.join(envDataRoot, "config");
+  try {
+    return path.join(StorageLocations.resolveDefaultDataRoot(), "config");
+  } catch {
+    return null;
+  }
+}
+
+function isAntifanBridgeAlive(): boolean {
+  try {
+    const configDir = resolveBridgeConfigDir();
+    if (!configDir) return false;
+    for (const fileName of ["bridge-dev.json", "bridge.json"]) {
+      const record = readJsonObject(path.join(configDir, fileName));
+      if (!record) continue;
+      if (record.health === "down") continue;
+      const port = record.port;
+      const pid = record.pid;
+      if (typeof port === "number" && Number.isFinite(port) && port > 0 && typeof pid === "number" && isPidAlive(pid)) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/** Quote-aware shell splitter that keeps Windows backslashes inside paths intact. */
+function splitShellSegments(command: string): string[][] {
+  const segments: string[][] = [];
+  let tokens: string[] = [];
+  let current = "";
+  let hasToken = false;
+  let inSingle = false;
+  let inDouble = false;
+
+  const pushToken = (): void => {
+    if (!hasToken) return;
+    tokens.push(current);
+    current = "";
+    hasToken = false;
+  };
+
+  const pushSegment = (): void => {
+    pushToken();
+    if (tokens.length > 0) {
+      segments.push(tokens);
+      tokens = [];
+    }
+  };
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i] ?? "";
+    if (inSingle) {
+      if (ch === "'") {
+        inSingle = false;
+      } else {
+        current += ch;
+        hasToken = true;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') {
+        inDouble = false;
+      } else if (ch === "\\") {
+        const next = command[i + 1];
+        if (next === '"' || next === "\\") {
+          current += next;
+          i += 1;
+        } else if (next === "\n") {
+          i += 1;
+        } else if (next === "\r" && command[i + 2] === "\n") {
+          i += 2;
+        } else {
+          current += ch;
+        }
+        hasToken = true;
+      } else {
+        current += ch;
+        hasToken = true;
+      }
+      continue;
+    }
+
+    if (ch === "'") {
+      inSingle = true;
+      hasToken = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "\\") {
+      const next = command[i + 1];
+      if (next === "\n") {
+        i += 1;
+        continue;
+      }
+      if (next === "\r" && command[i + 2] === "\n") {
+        i += 2;
+        continue;
+      }
+      if (next === " " || next === "\t" || next === '"' || next === "'") {
+        current += next;
+        hasToken = true;
+        i += 1;
+        continue;
+      }
+      current += ch;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "#" && !hasToken) {
+      pushSegment();
+      while (i < command.length && command[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "\r" || ch === "\n" || ch === ";") {
+      pushSegment();
+      continue;
+    }
+    if (ch === "|") {
+      if (command[i + 1] === "|") i += 1;
+      pushSegment();
+      continue;
+    }
+    if (ch === "&") {
+      if (command[i + 1] === "&") {
+        i += 1;
+        pushSegment();
+        continue;
+      }
+      const prev = i > 0 ? command[i - 1] : "";
+      if (prev !== ">" && prev !== "<") {
+        pushSegment();
+        continue;
+      }
+      current += ch;
+      hasToken = true;
+      continue;
+    }
+    if (ch === " " || ch === "\t") {
+      pushToken();
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+
+  pushSegment();
+  return segments;
+}
+
+function isOrcaExecutable(token: string): boolean {
+  const clean = token.trim().replace(/^\(+|\)+$/g, "");
+  if (!clean) return false;
+  if (/^\$(?:\{?ORCA_CLI_COMMAND\}?|env:ORCA_CLI_COMMAND)$/i.test(clean) || /^%ORCA_CLI_COMMAND%$/i.test(clean)) {
+    return true;
+  }
+  const base = path.win32.basename(path.posix.basename(clean)).toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, "");
+  return base === "orca";
+}
+
+function parseAllowEnvSegment(tokens: string[]): boolean | undefined {
+  const first = tokens[0];
+  if (!first) return undefined;
+  const lowerFirst = first.toLowerCase();
+  if (lowerFirst === "$env:antifan_allow_orca_browser" && tokens[1] === "=" && tokens[2] !== undefined) {
+    return tokens[2] === "1";
+  }
+  const psInline = PS_ALLOW_ASSIGN_RE.exec(first);
+  if (psInline) {
+    return psInline[1] === "1";
+  }
+  if (lowerFirst === "export" || lowerFirst === "set") {
+    const rest = tokens[1];
+    if (rest) {
+      const m = ENV_ASSIGNMENT_RE.exec(rest);
+      if (m && m[1]?.toUpperCase() === "ANTIFAN_ALLOW_ORCA_BROWSER") {
+        return m[2] === "1";
+      }
+    }
+  }
+  if (tokens.length === 1) {
+    const m = ENV_ASSIGNMENT_RE.exec(first);
+    if (m && m[1] === "ANTIFAN_ALLOW_ORCA_BROWSER") {
+      return m[2] === "1";
+    }
+  }
+  return undefined;
+}
+
+function extractOrcaBrowserSubcommand(rest: string[]): string | null {
+  const positionals: string[] = [];
+  for (let i = 0; i < rest.length; i += 1) {
+    const token = rest[i] ?? "";
+    if (token === "--") break;
+    if (token === "--help" || token === "-h") return null;
+    if (token.startsWith("-")) {
+      if (!token.includes("=") && ORCA_GLOBAL_VALUE_FLAGS.has(token.toLowerCase())) {
+        i += 1;
+      }
+      continue;
+    }
+    if (positionals.length < 2) {
+      positionals.push(token.replace(/\)+$/g, "").toLowerCase());
+    }
+  }
+  const first = positionals[0];
+  if (!first || first === "help") return null;
+  if (ORCA_BROWSER_DIRECT_SUBCOMMANDS.has(first)) return first;
+  const second = positionals[1];
+  if (second && ORCA_BROWSER_PAIR_SUBCOMMANDS[first]?.has(second)) {
+    return `${first} ${second}`;
+  }
+  return null;
+}
+
+function detectOrcaBrowserCommand(command: string): string | null {
+  if (!command || !/orca/i.test(command)) return null;
+  const segments = splitShellSegments(command);
+  let inlineAllowed = false;
+
+  for (const tokens of segments) {
+    const envUpdate = parseAllowEnvSegment(tokens);
+    if (envUpdate !== undefined) {
+      inlineAllowed = envUpdate;
+      continue;
+    }
+
+    let idx = 0;
+    let segmentAllowed: boolean | undefined;
+    while (idx < tokens.length) {
+      const token = tokens[idx] ?? "";
+      const envAssign = ENV_ASSIGNMENT_RE.exec(token);
+      if (envAssign) {
+        if (envAssign[1] === "ANTIFAN_ALLOW_ORCA_BROWSER") {
+          segmentAllowed = envAssign[2] === "1";
+        }
+        idx += 1;
+        continue;
+      }
+      const lower = token.toLowerCase();
+      if (lower === "env") {
+        idx += 1;
+        while (idx < tokens.length) {
+          const envTok = tokens[idx] ?? "";
+          if (envTok === "--") {
+            idx += 1;
+            break;
+          }
+          if (ENV_VALUE_FLAGS.has(envTok)) {
+            idx += 2;
+            continue;
+          }
+          if (envTok.startsWith("-")) {
+            idx += 1;
+            continue;
+          }
+          const innerAssign = ENV_ASSIGNMENT_RE.exec(envTok);
+          if (innerAssign) {
+            if (innerAssign[1] === "ANTIFAN_ALLOW_ORCA_BROWSER") {
+              segmentAllowed = innerAssign[2] === "1";
+            }
+            idx += 1;
+            continue;
+          }
+          break;
+        }
+        continue;
+      }
+      if (ORCA_CLI_WRAPPER_WORDS.has(lower)) {
+        idx += 1;
+        continue;
+      }
+      break;
+    }
+
+    const head = tokens[idx];
+    if (!head || !isOrcaExecutable(head)) continue;
+    if ((segmentAllowed ?? inlineAllowed) === true) continue;
+
+    const detected = extractOrcaBrowserSubcommand(tokens.slice(idx + 1));
+    if (detected !== null) return detected;
+  }
+
+  return null;
+}
+
+function orcaBrowserRefusal(subcommand: string): string {
+  return (
+    `${PLAYWRIGHT_GATE_CODES.ORCA_BROWSER_ANTIFAN_FIRST}: Orca built-in browser (\`orca ${subcommand}\`) is blocked while AntiFan Web Hub bridge is alive, ` +
+    `because AntiFan Web Hub is the default browser for OMP agents in Orca. ` +
+    `Use AntiFan MCP tools instead (anti_browser_navigate, anti_inspect_snapshot, anti_screenshot_viewport, anti_agent_cursor_click, or theme_qa_validate). ` +
+    `It unlocks automatically in this session after an AntiFan MCP call fails with ${FALLBACK_CODES.join(", ")} or MCP_NOT_CONNECTED, ` +
+    `or pass ANTIFAN_ALLOW_ORCA_BROWSER=1 when you genuinely need Orca built-in browser.`
+  );
+}
+
 export default function playwrightGate(pi: GatePi): void {
   /** Session id -> the code of the first AntiFan failure that unlocked Playwright for it. */
   const unlocked = new Map<string, string>();
@@ -416,6 +801,19 @@ export default function playwrightGate(pi: GatePi): void {
 
   pi.on("tool_call", (event, ctx) => {
     try {
+      const tool = String(event.toolName ?? event.name ?? "").trim().toLowerCase();
+      if (tool === "bash") {
+        if (unlocked.has(sessionIdOf(ctx))) return undefined;
+        if (process.env.ANTIFAN_ALLOW_ORCA_BROWSER === "1") return undefined;
+        if (!isGateActive(ctx)) return undefined;
+        const input = recordOf(event.input ?? event.args);
+        const command = typeof input.command === "string" ? input.command : "";
+        const detected = detectOrcaBrowserCommand(command);
+        if (detected === null) return undefined;
+        if (!isAntifanBridgeAlive()) return undefined;
+        return { block: true, reason: orcaBrowserRefusal(detected) };
+      }
+
       const surface = callSurface(event);
       if (!PLAYWRIGHT_RE.test(surface) || unlocked.has(sessionIdOf(ctx))) return undefined;
       if (!isGateActive(ctx)) return undefined;
