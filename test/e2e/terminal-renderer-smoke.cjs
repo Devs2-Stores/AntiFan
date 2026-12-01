@@ -288,7 +288,10 @@ app.whenReady().then(async () => {
     setTimeout(broadcastSessionState, 30);
   });
 
-  const htmlPath = path.resolve(__dirname, '../../.compiled/src/renderer/standalone.html');
+  const compiledRoot = process.env.ANTIFAN_COMPILED_ROOT
+    ? path.resolve(process.env.ANTIFAN_COMPILED_ROOT)
+    : path.resolve(__dirname, '../../.compiled');
+  const htmlPath = path.join(compiledRoot, 'src/renderer/standalone.html');
   await win.loadFile(htmlPath, { query: { mode: 'popout' } });
 
   console.log('[SMOKE] Standalone renderer loaded in Electron.');

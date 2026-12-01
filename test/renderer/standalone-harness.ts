@@ -555,11 +555,17 @@ export class FakeTerminal {
   }
   public customKeyHandler: ((event: KeyEventLike) => boolean) | null = null;
   public readonly addons: unknown[] = [];
+  public refreshCount = 0;
+  public readonly screenEl = new FakeElement('div');
 
-  constructor(public readonly options: Record<string, unknown> = {}) {}
+  constructor(public readonly options: Record<string, unknown> = {}) {
+    this.screenEl.className = 'xterm-screen';
+    this.element.appendChild(this.screenEl);
+  }
 
   public loadAddon(addon: unknown): void {
     this.addons.push(addon);
+    (addon as { activate?: (term: FakeTerminal) => void })?.activate?.(this);
   }
 
   public open(): void {}
@@ -584,7 +590,9 @@ export class FakeTerminal {
   public dispose(): void {}
   public focus(): void {}
   public clear(): void {}
-  public refresh(): void {}
+  public refresh(): void {
+    this.refreshCount += 1;
+  }
   public scrollToBottom(): void {}
   public hasSelection(): boolean { return false; }
   public getSelection(): string { return ''; }
@@ -599,6 +607,78 @@ export class FakeFitAddon {
   public proposeDimensions(): { cols: number; rows: number } { return { cols: 120, rows: 30 }; }
   public dispose(): void {}
   public fit(): void {}
+}
+
+export class FakeWebglCanvas extends FakeElement {
+  public width = 800;
+  public height = 600;
+  public contextLost = false;
+  public loseContextCalled = false;
+
+  constructor() {
+    super('canvas');
+  }
+
+  public getContext(type: string): {
+    isContextLost: () => boolean;
+    getExtension: (name: string) => { loseContext: () => void } | null;
+  } | null {
+    if (type !== 'webgl2' && type !== 'webgl') return null;
+    return {
+      isContextLost: () => this.contextLost,
+      getExtension: (name: string) => {
+        if (name !== 'WEBGL_lose_context') return null;
+        return {
+          loseContext: () => {
+            this.loseContextCalled = true;
+            this.contextLost = true;
+          },
+        };
+      },
+    };
+  }
+}
+
+export class FakeWebglAddon {
+  public disposed = false;
+  public canvas: FakeWebglCanvas | null = null;
+  public linkLayerCanvas: FakeElement | null = null;
+  private readonly lossListeners: Array<() => void> = [];
+
+  public onContextLoss(listener: () => void): { dispose: () => void } {
+    this.lossListeners.push(listener);
+    return {
+      dispose: () => {
+        const idx = this.lossListeners.indexOf(listener);
+        if (idx >= 0) this.lossListeners.splice(idx, 1);
+      },
+    };
+  }
+
+  public activate(term: FakeTerminal): void {
+    const linkCanvas = new FakeElement('canvas') as FakeElement & {
+      getContext?: (type: string) => Record<string, never> | null;
+    };
+    linkCanvas.className = 'xterm-link-layer';
+    linkCanvas.getContext = (type: string) => (type === '2d' ? {} : null);
+    this.linkLayerCanvas = linkCanvas;
+    term.screenEl.appendChild(linkCanvas);
+
+    this.canvas = new FakeWebglCanvas();
+    term.screenEl.appendChild(this.canvas);
+  }
+
+  public dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.linkLayerCanvas?.remove();
+    this.canvas?.remove();
+  }
+
+  public triggerContextLoss(): void {
+    if (this.canvas) this.canvas.contextLost = true;
+    for (const listener of [...this.lossListeners]) listener();
+  }
 }
 
 export interface StandaloneHarness {
@@ -683,6 +763,12 @@ export interface StandaloneHarness {
   /** The Worker board header button (`#btnLeaderBoard`) and dialog (`#leaderBoardDialog`). */
   leaderBoardButton: FakeElement;
   leaderBoardDialog: FakeElement;
+  /** Recorded FakeWebglAddon instances when `options.enableWebgl` is true. */
+  webglAddons: FakeWebglAddon[];
+  /** Toggle `document.hidden` and fire `visibilitychange`. */
+  setDocumentHidden: (hidden: boolean) => void;
+  /** Toggle `af-quiet` on `document.body` and reconcile presentation. */
+  setBodyQuiet: (quiet: boolean) => void;
 }
 
 function computedStyle(): Record<string, string> {
@@ -697,6 +783,8 @@ export function loadStandalone(options: {
   popout?: boolean;
   localStorage?: Record<string, string>;
   initialBridgeReport?: unknown;
+  enableWebgl?: boolean;
+  enableWriteDispatcher?: boolean;
 } = {}): StandaloneHarness {
   const elements = new Map<string, FakeElement>();
   // One focused element per page: a new page starts with none.
@@ -801,6 +889,7 @@ export function loadStandalone(options: {
   const tabLayoutButtonElement = elementById('btnTerminalTabLayout');
 
   const documentKeydownListeners: Array<(event: KeyEventLike) => boolean | void> = [];
+  const documentVisibilityListeners: Array<() => void> = [];
   // What `document.elementFromPoint` resolves to, set per test by `setElementFromPoint`.
   // Every stub element reports the same `getBoundingClientRect`, so coordinates cannot
   // discriminate between rows; declaring the hit instead keeps the renderer's own
@@ -830,11 +919,16 @@ export function loadStandalone(options: {
     elementFromPoint: () => elementFromPointHit,
     addEventListener: (type: string, listener: (event: KeyEventLike) => boolean | void) => {
       if (type === 'keydown') documentKeydownListeners.push(listener);
+      else if (type === 'visibilitychange') documentVisibilityListeners.push(listener as unknown as () => void);
     },
     removeEventListener: (type: string, listener: (event: KeyEventLike) => boolean | void) => {
-      if (type !== 'keydown') return;
-      const index = documentKeydownListeners.indexOf(listener);
-      if (index >= 0) documentKeydownListeners.splice(index, 1);
+      if (type === 'keydown') {
+        const index = documentKeydownListeners.indexOf(listener);
+        if (index >= 0) documentKeydownListeners.splice(index, 1);
+      } else if (type === 'visibilitychange') {
+        const index = documentVisibilityListeners.indexOf(listener as unknown as () => void);
+        if (index >= 0) documentVisibilityListeners.splice(index, 1);
+      }
     },
     get activeElement() {
       const focused = FakeElement.focused;
@@ -1003,6 +1097,13 @@ export function loadStandalone(options: {
     }
   }
   class FitAddonGlobal extends FakeFitAddon {}
+  const webglAddons: FakeWebglAddon[] = [];
+  class WebglAddonGlobal extends FakeWebglAddon {
+    constructor() {
+      super();
+      webglAddons.push(this);
+    }
+  }
   type LinkHandler = (event: unknown, uri: string) => void;
   class WebLinksAddonGlobal {
     constructor(public readonly handler: LinkHandler) {
@@ -1012,7 +1113,7 @@ export function loadStandalone(options: {
   }
   windowStub.WebLinksAddon = { WebLinksAddon: WebLinksAddonGlobal };
 
-  const context = vm.createContext({
+  const contextObj: Record<string, unknown> = {
     window: windowStub,
     document: documentStub,
     console,
@@ -1032,7 +1133,18 @@ export function loadStandalone(options: {
     crypto: { randomUUID: () => `renderer-test-${terminals.length}` },
     Terminal: TerminalGlobal,
     FitAddon: { FitAddon: FitAddonGlobal },
-  });
+  };
+  if (options.enableWebgl) {
+    contextObj.WebglAddon = { WebglAddon: WebglAddonGlobal };
+  }
+  const context = vm.createContext(contextObj);
+
+  if (options.enableWriteDispatcher) {
+    const dispatcherPath = path.join(RENDERER_DIR, 'terminal-write-dispatcher.js');
+    if (fs.existsSync(dispatcherPath)) {
+      vm.runInContext(fs.readFileSync(dispatcherPath, 'utf8'), context, { filename: 'terminal-write-dispatcher.js' });
+    }
+  }
 
   // The shipped link matcher, so the renderer's link provider runs against the real module.
   const fileLinksPath = path.join(RENDERER_DIR, 'terminal-file-links.js');
@@ -1150,6 +1262,15 @@ export function loadStandalone(options: {
     leaderBoardButton: leaderBoardButtonElement,
     leaderBoardDialog: leaderBoardDialogElement,
     localStorage: windowStub.localStorage as StandaloneHarness['localStorage'],
+    webglAddons,
+    setDocumentHidden: (hidden: boolean) => {
+      documentStub.hidden = hidden;
+      for (const listener of [...documentVisibilityListeners]) listener();
+    },
+    setBodyQuiet: (quiet: boolean) => {
+      documentBodyElement.classList.toggle('af-quiet', quiet);
+      read<(reason: string) => void>('reconcileTerminalPresentation')('quiet');
+    },
   };
 }
 

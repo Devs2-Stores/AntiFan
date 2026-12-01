@@ -1852,10 +1852,11 @@ function releaseTerminalPane(id, item) {
       window.globalTerminalWriteDispatcher.cancel(item.writeTarget);
     }
   } catch {}
+  clearPaneWriteBuffers(item);
   item.writeTarget = null;
   try { item.fileLinksProvider?.dispose(); } catch {}
   try { item.webLinksAddon?.dispose(); } catch {}
-  try { item.webglAddon?.dispose(); } catch {}
+  disposeWebglAddon(item);
   try { item.term.dispose(); } catch {}
   if (globalResizeObserver) {
     try { globalResizeObserver.unobserve(item.paneEl); } catch {}
@@ -2467,6 +2468,7 @@ function focusSplitPane(paneId) {
   mainPane.classList.remove('focused-pane');
   document.querySelectorAll('.terminal-session-pane').forEach((p) => p.classList.remove('focused-pane'));
   try { target.term.focus(); } catch {}
+  reconcileTerminalPresentation('focusSplit');
 }
 
 function focusMainPane() {
@@ -2477,6 +2479,7 @@ function focusMainPane() {
   // so the next keystroke is the wake gesture.
   if (sleepPreviewEl && isSessionSleeping(activeId)) {
     try { sleepPreviewEl.focus(); } catch {}
+    reconcileTerminalPresentation('focusMain');
     return;
   }
   const activeItem = terminalPool.get(activeId);
@@ -2484,15 +2487,17 @@ function focusMainPane() {
     activeItem.paneEl.classList.add('focused-pane');
     try { activeItem.term.focus(); } catch {}
   }
+  reconcileTerminalPresentation('focusMain');
 }
 
 const MAX_RECOVERY_QUEUE_BYTES = 1024 * 1024; // 1 MiB hard bound
 const MAX_RECOVERY_QUEUE_CHUNKS = 2048; // 2,048 chunks hard bound
 const coalescedAckMap = new Map();
 
-function scheduleCoalescedAck(sessionId, generation, seq, role) {
+function scheduleCoalescedAck(sessionId, generation, seq, role, flushWindowMs) {
   if (!sessionId || typeof seq !== 'number' || seq <= 0) return;
   const currentRole = role || 'DOCK';
+  const windowMs = (typeof flushWindowMs === 'number' && flushWindowMs > 0) ? flushWindowMs : 50;
   let state = coalescedAckMap.get(sessionId);
   if (!state) {
     state = {
@@ -2535,10 +2540,10 @@ function scheduleCoalescedAck(sessionId, generation, seq, role) {
   };
 
   const now = Date.now();
-  if (state.unackedCount >= 64 || (state.lastFlushTime > 0 && now - state.lastFlushTime >= 50)) {
+  if (state.unackedCount >= 64 || (state.lastFlushTime > 0 && now - state.lastFlushTime >= windowMs)) {
     flush();
   } else if (!state.timer) {
-    state.timer = setTimeout(flush, 50);
+    state.timer = setTimeout(flush, windowMs);
   }
 }
 
@@ -2594,6 +2599,7 @@ async function forceResyncPane(viewState, sessionId) {
         window.globalTerminalWriteDispatcher.cancel(target);
       }
     } catch {}
+    clearPaneWriteBuffers(viewState);
     const term = viewState.term;
     if (term) {
       term.reset();
@@ -2649,6 +2655,7 @@ async function processIncomingChunk(viewState, chunk, isSplit) {
       viewState.lastRenderedSeq = 0;
       viewState.syncState = 'READY';
       viewState.liveQueue = [];
+      clearPaneWriteBuffers(viewState);
       try {
         viewState.term?.reset();
       } catch {}
@@ -2980,6 +2987,7 @@ async function atomicHydratePane(item, sessionId, providedSnapshot, providedSeq)
         window.globalTerminalWriteDispatcher.cancel(item.writeTarget);
       }
     } catch {}
+    clearPaneWriteBuffers(item);
 
     // Ensure terminal is sized to its container before resetting and writing snapshot
     try {
@@ -3073,6 +3081,7 @@ async function atomicHydrateSplitPane(pane, providedSnapshot, providedSeq) {
         window.globalTerminalWriteDispatcher.cancel(pane.writeTarget);
       }
     } catch {}
+    clearPaneWriteBuffers(pane);
 
     // Ensure the pane's terminal is sized to its host before resetting and writing the snapshot
     try {
@@ -3134,11 +3143,138 @@ async function atomicHydrateSplitPane(pane, providedSnapshot, providedSeq) {
     }
   }
 }
+const MAX_LIVE_WEBGL_CONTEXTS = 4;
+const WEBGL_CONTEXT_LOSS_COOLDOWN_MS = 5000;
+const MAX_WEBGL_LOSS_RETRIES = 3;
+const HIDDEN_BUFFER_MAX_CHARS = 262144;
+const UNFOCUSED_SPLIT_COALESCE_MS = 250;
+const HIDDEN_ACK_FLUSH_MS = 200;
+
+const liveWebglOwners = new Set();
+const webglStats = {
+  attachedCount: 0,
+  disposedCount: 0,
+  evictedCount: 0,
+  contextLossCount: 0,
+  maxContexts: MAX_LIVE_WEBGL_CONTEXTS,
+  get liveCount() {
+    pruneLiveWebglOwners();
+    return liveWebglOwners.size;
+  },
+};
+window.__antifanWebglStats = webglStats;
+
+function isDocumentHidden() {
+  return Boolean(typeof document !== 'undefined' && document.hidden);
+}
+
+function isWindowQuiet() {
+  return Boolean(typeof document !== 'undefined' && document.body && document.body.classList && document.body.classList.contains('af-quiet'));
+}
+
+function pruneLiveWebglOwners() {
+  for (const owner of Array.from(liveWebglOwners)) {
+    if (!owner || owner.released || !owner.webglAddon) {
+      liveWebglOwners.delete(owner);
+    }
+  }
+}
+
+function getFocusedPaneOwner() {
+  if (typeof splitRowEl !== 'undefined' && splitRowEl?.classList?.contains('focused-pane') && typeof splitPanes !== 'undefined' && splitPanes.has(splitFocusedId)) {
+    return splitPanes.get(splitFocusedId);
+  }
+  const activeItem = (activeId && !isSessionSleeping(activeId)) ? rawTerminalPool.get(activeId) : null;
+  if (activeItem && !activeItem.released && activeItem.paneEl?.classList?.contains('active')) {
+    return activeItem;
+  }
+  return null;
+}
+
+function syncPaneCursorBlink(owner, shouldBlink) {
+  const term = owner?.term;
+  if (!term || !term.options) return;
+  const next = Boolean(shouldBlink) && !isDocumentHidden() && !isWindowQuiet();
+  if (term.options.cursorBlink !== next) {
+    try {
+      term.options.cursorBlink = next;
+    } catch {}
+  }
+}
+
+function findWebglCanvasAndContext(owner, addon) {
+  let canvas = null;
+  let gl = null;
+  try {
+    const renderer = addon?._renderer;
+    if (renderer) {
+      if (renderer._gl) {
+        gl = renderer._gl;
+        canvas = renderer._canvas || gl.canvas || null;
+        return { canvas, gl };
+      }
+      if (renderer._canvas && typeof renderer._canvas.getContext === 'function') {
+        canvas = renderer._canvas;
+        gl = canvas.getContext('webgl2') || canvas.getContext('webgl') || null;
+        if (gl) return { canvas, gl };
+      }
+    }
+  } catch {}
+
+  try {
+    const el = owner?.term?.element;
+    let candidates = null;
+    if (el && typeof el.querySelectorAll === 'function') {
+      const screenCanvases = el.querySelectorAll('.xterm-screen canvas');
+      candidates = screenCanvases && screenCanvases.length > 0 ? screenCanvases : el.querySelectorAll('canvas');
+    } else if (el && typeof el.querySelector === 'function') {
+      const single = el.querySelector('.xterm-screen canvas') || el.querySelector('canvas');
+      if (single) candidates = [single];
+    }
+    if (candidates && candidates.length > 0) {
+      for (let i = candidates.length - 1; i >= 0; i--) {
+        const candidate = candidates[i];
+        if (!candidate || typeof candidate.getContext !== 'function') continue;
+        if (candidate.classList?.contains('xterm-link-layer')) continue;
+        const candidateGl = candidate.getContext('webgl2') || candidate.getContext('webgl') || null;
+        if (candidateGl) {
+          return { canvas: candidate, gl: candidateGl };
+        }
+      }
+    }
+  } catch {}
+
+  return { canvas: null, gl: null };
+}
+
+function disposeWebglAddon(owner) {
+  if (!owner) return;
+  liveWebglOwners.delete(owner);
+  const addon = owner.webglAddon;
+  if (!addon) return;
+  owner.webglAddon = null;
+  const { canvas, gl } = findWebglCanvasAndContext(owner, addon);
+  try { addon.dispose(); } catch {}
+  if (gl) {
+    try {
+      const lost = typeof gl.isContextLost === 'function' ? gl.isContextLost() : false;
+      if (!lost) gl.getExtension?.('WEBGL_lose_context')?.loseContext?.();
+    } catch {}
+  }
+  if (canvas) {
+    try {
+      canvas.width = 0;
+      canvas.height = 0;
+    } catch {}
+  }
+  webglStats.disposedCount += 1;
+}
+
 // A busy TUI redraw costs the DOM renderer a layout + paint pass per frame in this
 // renderer and the GPU process; WebGL draws the same frame from a glyph atlas. A page
 // only gets a few WebGL contexts, and a canvas hidden with its pane can come back with
-// a stale atlas, so only a visible pane owns a context: attached on show, disposed on
-// hide. A lost context disposes the addon and xterm falls back to its DOM renderer.
+// a stale atlas, so only visible panes hold a context up to MAX_LIVE_WEBGL_CONTEXTS:
+// attached on show, explicitly released with WEBGL_lose_context on hide.
 function attachWebglAddon(term, onDisposed) {
   if (typeof WebglAddon === 'undefined' || typeof WebglAddon.WebglAddon !== 'function') return null;
   let addon = null;
@@ -3156,19 +3292,66 @@ function attachWebglAddon(term, onDisposed) {
   }
 }
 
-function setPaneWebgl(item, visible) {
-  if (!item || item.released) return;
-  if (visible) {
-    if (item.webglAddon) return;
-    item.webglAddon = attachWebglAddon(item.term, (lost) => {
-      if (item.webglAddon === lost) item.webglAddon = null;
-    });
+function setPaneWebgl(item, visible, options) {
+  if (!item || item.released) {
+    disposeWebglAddon(item);
     return;
   }
-  if (!item.webglAddon) return;
-  const addon = item.webglAddon;
-  item.webglAddon = null;
-  try { addon.dispose(); } catch {}
+  if (!visible || isDocumentHidden()) {
+    disposeWebglAddon(item);
+    return;
+  }
+  if (item.webglAddon) {
+    if (options && options.priority === true) {
+      liveWebglOwners.delete(item);
+      liveWebglOwners.add(item);
+    }
+    return;
+  }
+  if ((item.webglContextLossCount || 0) >= MAX_WEBGL_LOSS_RETRIES) return;
+  if (item.webglContextLostAt && (Date.now() - item.webglContextLostAt) < WEBGL_CONTEXT_LOSS_COOLDOWN_MS) return;
+
+  pruneLiveWebglOwners();
+  const focusedOwner = getFocusedPaneOwner();
+  const activeMainItem = (activeId && !isSessionSleeping(activeId)) ? rawTerminalPool.get(activeId) : null;
+  if (liveWebglOwners.size >= MAX_LIVE_WEBGL_CONTEXTS) {
+    if (!options || options.priority !== true) return;
+    let victim = null;
+    for (const candidate of liveWebglOwners) {
+      if (candidate !== item && candidate !== focusedOwner && candidate !== activeMainItem) {
+        victim = candidate;
+        break;
+      }
+    }
+    if (!victim) {
+      for (const candidate of liveWebglOwners) {
+        if (candidate !== item && candidate !== focusedOwner) {
+          victim = candidate;
+          break;
+        }
+      }
+    }
+    if (!victim) return;
+    disposeWebglAddon(victim);
+    webglStats.evictedCount += 1;
+    try { victim.term?.refresh?.(0, Math.max(0, (victim.term?.rows || 1) - 1)); } catch {}
+  }
+
+  const addon = attachWebglAddon(item.term, (lost) => {
+    if (item.webglAddon === lost) {
+      item.webglAddon = null;
+      liveWebglOwners.delete(item);
+      item.webglContextLostAt = Date.now();
+      item.webglContextLossCount = (item.webglContextLossCount || 0) + 1;
+      webglStats.contextLossCount += 1;
+      try { item.term?.refresh?.(0, Math.max(0, (item.term?.rows || 1) - 1)); } catch {}
+    }
+  });
+  if (addon) {
+    item.webglAddon = addon;
+    liveWebglOwners.add(item);
+    webglStats.attachedCount += 1;
+  }
 }
 
 /**
@@ -4183,89 +4366,331 @@ function attachFileLinksProvider(term, currentSessionId) {
   }
 }
 
-function writeToTerminalPane(item, chunk) {
-  if (!item || !chunk) return;
-  const target = getWriteTargetFor(item);
+function clearPaneWriteBuffers(viewState) {
+  if (!viewState) return;
+  if (viewState.bgFlushTimer) {
+    clearTimeout(viewState.bgFlushTimer);
+    viewState.bgFlushTimer = null;
+  }
+  viewState.bgChunks = [];
+  viewState.bgChars = 0;
+  viewState.hiddenChunks = [];
+  viewState.hiddenChars = 0;
+}
+
+function demotePaneBuffersToHidden(viewState) {
+  if (!viewState) return;
+  if (viewState.bgFlushTimer) {
+    clearTimeout(viewState.bgFlushTimer);
+    viewState.bgFlushTimer = null;
+  }
+  if (!viewState.bgChunks || viewState.bgChunks.length === 0) return;
+  const totalChars = (viewState.hiddenChars || 0) + (viewState.bgChars || 0);
+  if (viewState.needsRehydrate || totalChars > HIDDEN_BUFFER_MAX_CHARS) {
+    clearPaneWriteBuffers(viewState);
+    viewState.needsRehydrate = true;
+    return;
+  }
+  if (!viewState.hiddenChunks) viewState.hiddenChunks = [];
+  for (let i = 0; i < viewState.bgChunks.length; i++) {
+    viewState.hiddenChunks.push(viewState.bgChunks[i]);
+  }
+  viewState.hiddenChars = totalChars;
+  viewState.bgChunks = [];
+  viewState.bgChars = 0;
+}
+
+function getPaneWritePolicy(viewState, isSplit) {
+  if (isDocumentHidden()) {
+    return { mode: 'hidden', intervalMs: 0 };
+  }
+  if (!isSplit && rawTerminalPool.get(viewState.id) === viewState && viewState.paneEl && !viewState.paneEl.classList.contains('active')) {
+    return { mode: 'hidden', intervalMs: 0 };
+  }
+  // An unfocused window is often still on screen (the user watches agents from another app):
+  // keep its output live at a low rate instead of freezing it.
+  if (isWindowQuiet()) {
+    return { mode: 'coalesce', intervalMs: UNFOCUSED_SPLIT_COALESCE_MS };
+  }
+  if (splitPanes.size > 0) {
+    const splitFocused = Boolean(splitRowEl?.classList?.contains('focused-pane')) && splitPanes.has(splitFocusedId);
+    const isFocusedPane = isSplit ? (splitFocused && viewState.id === splitFocusedId) : !splitFocused;
+    if (!isFocusedPane) {
+      return { mode: 'coalesce', intervalMs: UNFOCUSED_SPLIT_COALESCE_MS };
+    }
+  }
+  return { mode: 'active', intervalMs: 0 };
+}
+
+function ackPendingWrite(viewState, flushWindowMs) {
+  if (viewState.pendingWriteAckSeq > 0 && viewState.pendingWriteAckSeq > (viewState.lastAckedSeq || 0)) {
+    scheduleCoalescedAck(viewState.id, viewState.sessionGeneration || 0, viewState.pendingWriteAckSeq, undefined, flushWindowMs);
+    viewState.lastAckedSeq = viewState.pendingWriteAckSeq;
+  }
+}
+
+function createPaneWriteTarget(viewState, isSplit) {
+  const dispatcher = window.globalTerminalWriteDispatcher;
+  if (!dispatcher) return null;
+  if (isSplit) {
+    if (!viewState.writeTarget || viewState.writeTarget.term !== viewState.term) {
+      viewState.writeTarget = dispatcher.createTarget(viewState.term, () => {
+        benchRecordPaint(viewState.id);
+        if (!viewState.isUserScrolledUp && viewportAtBottom(viewState.term)) {
+          viewState.term.scrollToBottom();
+        }
+        ackPendingWrite(viewState);
+      });
+    }
+    return viewState.writeTarget;
+  }
+  if (!viewState.writeTarget) {
+    viewState.writeTarget = dispatcher.createTarget(viewState.term, () => {
+      benchRecordPaint(viewState.id);
+      if (!viewState.isUserScrolledUp && viewState.paneEl && viewState.paneEl.classList.contains('active') && viewportAtBottom(viewState.term)) {
+        viewState.term.scrollToBottom();
+      }
+      ackPendingWrite(viewState);
+    });
+  }
+  return viewState.writeTarget;
+}
+
+function deliverChunkToXterm(viewState, chunk, isSplit) {
+  if (!viewState || viewState.released || !viewState.term || !chunk) return;
+  const target = createPaneWriteTarget(viewState, isSplit);
   if (target) {
     try {
-      __terminalBench?.record('T2', { sessionId: item.id });
+      __terminalBench?.record('T2', { sessionId: viewState.id });
       window.globalTerminalWriteDispatcher.queueWrite(target, chunk);
       return;
     } catch {}
   }
+  const afterPaint = () => {
+    benchRecordPaint(viewState.id);
+    if (!viewState.isUserScrolledUp && (isSplit || (viewState.paneEl && viewState.paneEl.classList.contains('active'))) && viewportAtBottom(viewState.term)) {
+      viewState.term.scrollToBottom();
+    }
+    ackPendingWrite(viewState);
+  };
   try {
-    item.term.write(chunk, () => {
-      benchRecordPaint(item.id);
-      if (!item.isUserScrolledUp && item.paneEl && item.paneEl.classList.contains('active') && viewportAtBottom(item.term)) {
-        item.term.scrollToBottom();
-      }
-      if (item.pendingWriteAckSeq > 0) {
-        scheduleCoalescedAck(item.id, item.sessionGeneration || 0, item.pendingWriteAckSeq);
-        item.lastAckedSeq = item.pendingWriteAckSeq;
-      }
-    });
+    viewState.term.write(chunk, afterPaint);
   } catch {
     try {
-      item.term.write(chunk);
-      if (item.pendingWriteAckSeq > 0) {
-        scheduleCoalescedAck(item.id, item.sessionGeneration || 0, item.pendingWriteAckSeq);
-        item.lastAckedSeq = item.pendingWriteAckSeq;
-      }
+      viewState.term.write(chunk);
+      ackPendingWrite(viewState);
     } catch {}
   }
+}
+
+function takeDeferredPayload(viewState) {
+  const parts = [];
+  if (viewState.hiddenChunks && viewState.hiddenChunks.length > 0) {
+    for (let i = 0; i < viewState.hiddenChunks.length; i++) parts.push(viewState.hiddenChunks[i]);
+    viewState.hiddenChunks = [];
+    viewState.hiddenChars = 0;
+  }
+  if (viewState.bgChunks && viewState.bgChunks.length > 0) {
+    for (let i = 0; i < viewState.bgChunks.length; i++) parts.push(viewState.bgChunks[i]);
+    viewState.bgChunks = [];
+    viewState.bgChars = 0;
+  }
+  return parts.length > 0 ? parts.join('') : '';
+}
+
+function flushPaneDeferredBuffers(viewState, isSplit) {
+  if (!viewState || viewState.released) return;
+  if (viewState.bgFlushTimer) {
+    clearTimeout(viewState.bgFlushTimer);
+    viewState.bgFlushTimer = null;
+  }
+  if (viewState.needsRehydrate) {
+    clearPaneWriteBuffers(viewState);
+    viewState.needsRehydrate = false;
+    viewState.syncState = 'READY';
+    hideDegradedBanner(viewState);
+    if (isSplit) {
+      void atomicHydrateSplitPane(viewState);
+    } else {
+      void atomicHydratePane(viewState, viewState.id);
+    }
+    return;
+  }
+  const payload = takeDeferredPayload(viewState);
+  if (payload) {
+    viewState.lastBgFlushAt = Date.now();
+    deliverChunkToXterm(viewState, payload, isSplit);
+  }
+}
+
+function dispatchPaneChunk(viewState, chunk, isSplit) {
+  if (!viewState || viewState.released || !viewState.term || !chunk) return;
+  const policy = getPaneWritePolicy(viewState, isSplit);
+
+  if (policy.mode === 'active') {
+    if (viewState.bgFlushTimer) {
+      clearTimeout(viewState.bgFlushTimer);
+      viewState.bgFlushTimer = null;
+    }
+    if (viewState.needsRehydrate) {
+      flushPaneDeferredBuffers(viewState, isSplit);
+      return;
+    }
+    const prior = takeDeferredPayload(viewState);
+    const payload = prior ? (prior + chunk) : chunk;
+    deliverChunkToXterm(viewState, payload, isSplit);
+    return;
+  }
+
+  if (policy.mode === 'hidden') {
+    ackPendingWrite(viewState, HIDDEN_ACK_FLUSH_MS);
+    if (viewState.bgFlushTimer) {
+      clearTimeout(viewState.bgFlushTimer);
+      viewState.bgFlushTimer = null;
+    }
+    if (viewState.bgChunks && viewState.bgChunks.length > 0) {
+      demotePaneBuffersToHidden(viewState);
+    }
+    if (!viewState.needsRehydrate) {
+      if ((viewState.hiddenChars || 0) + chunk.length > HIDDEN_BUFFER_MAX_CHARS) {
+        clearPaneWriteBuffers(viewState);
+        viewState.needsRehydrate = true;
+      } else {
+        if (!viewState.hiddenChunks) viewState.hiddenChunks = [];
+        viewState.hiddenChunks.push(chunk);
+        viewState.hiddenChars = (viewState.hiddenChars || 0) + chunk.length;
+      }
+    }
+    return;
+  }
+
+  // Coalesce mode for unfocused split panes inside an active visible window
+  if (viewState.needsRehydrate) {
+    ackPendingWrite(viewState, HIDDEN_ACK_FLUSH_MS);
+    return;
+  }
+  const now = Date.now();
+  const hasQueued = Boolean((viewState.hiddenChunks && viewState.hiddenChunks.length > 0) || (viewState.bgChunks && viewState.bgChunks.length > 0));
+  if (!viewState.bgFlushTimer && !hasQueued && (now - (viewState.lastBgFlushAt || 0) >= policy.intervalMs)) {
+    viewState.lastBgFlushAt = now;
+    deliverChunkToXterm(viewState, chunk, isSplit);
+    return;
+  }
+
+  ackPendingWrite(viewState, HIDDEN_ACK_FLUSH_MS);
+  if (!viewState.bgChunks) viewState.bgChunks = [];
+  viewState.bgChunks.push(chunk);
+  viewState.bgChars = (viewState.bgChars || 0) + chunk.length;
+
+  if (!viewState.bgFlushTimer) {
+    const elapsed = Math.max(0, now - (viewState.lastBgFlushAt || 0));
+    const delay = Math.max(16, policy.intervalMs - elapsed);
+    viewState.bgFlushTimer = setTimeout(() => {
+      viewState.bgFlushTimer = null;
+      if (viewState.released || viewState.needsRehydrate) {
+        clearPaneWriteBuffers(viewState);
+        return;
+      }
+      const currentPolicy = getPaneWritePolicy(viewState, isSplit);
+      if (currentPolicy.mode === 'hidden') {
+        demotePaneBuffersToHidden(viewState);
+        return;
+      }
+      const payload = takeDeferredPayload(viewState);
+      if (payload) {
+        viewState.lastBgFlushAt = Date.now();
+        deliverChunkToXterm(viewState, payload, isSplit);
+      }
+    }, delay);
+  }
+}
+
+let lastPresentationHidden = false;
+let lastPresentationQuiet = false;
+
+function reconcileTerminalPresentation(_reason) {
+  const docHidden = isDocumentHidden();
+  const winQuiet = isWindowQuiet();
+  const justEnteredHiddenOrQuiet = (docHidden || winQuiet) && !(lastPresentationHidden || lastPresentationQuiet);
+  const justLeftQuietOrHidden = (!docHidden && !winQuiet) && (lastPresentationHidden || lastPresentationQuiet);
+  lastPresentationHidden = docHidden;
+  lastPresentationQuiet = winQuiet;
+
+  for (const item of rawTerminalPool.values()) {
+    if (!item || item.released) continue;
+    if (!item.paneEl || !item.paneEl.classList.contains('active')) {
+      setPaneWebgl(item, false);
+      syncPaneCursorBlink(item, false);
+      if (globalResizeObserver) {
+        try { globalResizeObserver.unobserve(item.paneEl); } catch {}
+      }
+    }
+  }
+
+  const activeItem = (activeId && !isSessionSleeping(activeId)) ? rawTerminalPool.get(activeId) : null;
+  const activeVisibleItem = (activeItem && !activeItem.released && activeItem.paneEl?.classList?.contains('active')) ? activeItem : null;
+
+  if (justEnteredHiddenOrQuiet && activeVisibleItem) {
+    recordViewportReadPosition(activeVisibleItem, activeVisibleItem.term);
+  }
+
+  if (docHidden) {
+    if (activeVisibleItem) {
+      disposeWebglAddon(activeVisibleItem);
+      syncPaneCursorBlink(activeVisibleItem, false);
+      demotePaneBuffersToHidden(activeVisibleItem);
+    }
+    for (const pane of splitPanes.values()) {
+      if (!pane || pane.released) continue;
+      disposeWebglAddon(pane);
+      syncPaneCursorBlink(pane, false);
+      demotePaneBuffersToHidden(pane);
+    }
+    return;
+  }
+
+  const focusedOwner = getFocusedPaneOwner();
+  const visibleOwners = [];
+  const seenOwners = new Set();
+  const pushOwner = (owner, isSplit, priority) => {
+    if (!owner || owner.released || seenOwners.has(owner)) return;
+    seenOwners.add(owner);
+    visibleOwners.push({ owner, isSplit, priority });
+  };
+
+  if (focusedOwner) {
+    pushOwner(focusedOwner, focusedOwner.isSplitPane === true, true);
+  }
+  if (activeVisibleItem) {
+    pushOwner(activeVisibleItem, false, false);
+  }
+  for (const sid of splitPaneOrder) {
+    const pane = splitPanes.get(sid);
+    if (pane) pushOwner(pane, true, false);
+  }
+
+  for (const entry of visibleOwners) {
+    setPaneWebgl(entry.owner, true, { priority: entry.priority });
+    syncPaneCursorBlink(entry.owner, entry.owner === focusedOwner);
+    const hasHiddenData = Boolean(entry.owner.needsRehydrate || (entry.owner.hiddenChunks && entry.owner.hiddenChunks.length > 0));
+    const shouldFlushBg = Boolean((entry.owner === focusedOwner || justLeftQuietOrHidden) && entry.owner.bgChunks && entry.owner.bgChunks.length > 0);
+    if (hasHiddenData || shouldFlushBg) {
+      flushPaneDeferredBuffers(entry.owner, entry.isSplit);
+    }
+  }
+}
+window.__antifanReconcilePresentation = reconcileTerminalPresentation;
+
+function writeToTerminalPane(item, chunk) {
+  dispatchPaneChunk(item, chunk, false);
 }
 
 function getWriteTargetFor(item) {
-  if (item.writeTarget) return item.writeTarget;
-  const dispatcher = window.globalTerminalWriteDispatcher;
-  if (!dispatcher) return null;
-  item.writeTarget = dispatcher.createTarget(item.term, () => {
-    benchRecordPaint(item.id);
-    if (!item.isUserScrolledUp && item.paneEl && item.paneEl.classList.contains('active') && viewportAtBottom(item.term)) {
-      item.term.scrollToBottom();
-    }
-    if (item.pendingWriteAckSeq > 0) {
-      scheduleCoalescedAck(item.id, item.sessionGeneration || 0, item.pendingWriteAckSeq);
-      item.lastAckedSeq = item.pendingWriteAckSeq;
-    }
-  });
-  return item.writeTarget;
+  return createPaneWriteTarget(item, false);
 }
 
 function writeToSplitPane(pane, chunk) {
-  if (!pane || pane.released || !pane.term || !chunk) return;
-  const afterPaint = () => {
-    benchRecordPaint(pane.id);
-    if (!pane.isUserScrolledUp && viewportAtBottom(pane.term)) {
-      pane.term.scrollToBottom();
-    }
-    if (pane.pendingWriteAckSeq > 0) {
-      scheduleCoalescedAck(pane.id, pane.sessionGeneration || 0, pane.pendingWriteAckSeq);
-      pane.lastAckedSeq = pane.pendingWriteAckSeq;
-    }
-  };
-  const dispatcher = window.globalTerminalWriteDispatcher;
-  if (dispatcher) {
-    if (!pane.writeTarget || pane.writeTarget.term !== pane.term) {
-      pane.writeTarget = dispatcher.createTarget(pane.term, afterPaint);
-    }
-    try {
-      __terminalBench?.record('T2', { sessionId: pane.id });
-      dispatcher.queueWrite(pane.writeTarget, chunk);
-      return;
-    } catch {}
-  }
-  try {
-    pane.term.write(chunk, afterPaint);
-  } catch {
-    try {
-      pane.term.write(chunk);
-      if (pane.pendingWriteAckSeq > 0) {
-        scheduleCoalescedAck(pane.id, pane.sessionGeneration || 0, pane.pendingWriteAckSeq);
-        pane.lastAckedSeq = pane.pendingWriteAckSeq;
-      }
-    } catch {}
-  }
+  dispatchPaneChunk(pane, chunk, true);
 }
 
 /**
@@ -4357,7 +4782,7 @@ function getOrCreateTerminalPane(sessionId, snapshot, snapshotSeq = 0, isAuthori
   const sTerm = new Terminal({
     cols: initialCols,
     rows: initialRows,
-    cursorBlink: true,
+    cursorBlink: Boolean(isActive && !isDocumentHidden() && !isWindowQuiet()),
     convertEol: false,
     fontFamily: 'Cascadia Mono, Consolas, monospace',
     fontSize: 12,
@@ -4375,7 +4800,7 @@ function getOrCreateTerminalPane(sessionId, snapshot, snapshotSeq = 0, isAuthori
   setupTerminalClipboard(sTerm);
 
   mainPane.appendChild(paneEl);
-  if (globalResizeObserver) {
+  if (isActive && globalResizeObserver) {
     try { globalResizeObserver.observe(paneEl); } catch {}
   }
   // Propose and apply initial sizing if DOM container has valid layout
@@ -4419,6 +4844,14 @@ function getOrCreateTerminalPane(sessionId, snapshot, snapshotSeq = 0, isAuthori
     isUserScrolledUp: false,
     isProgrammaticScroll: false,
     needsRehydrate: false,
+    bgChunks: [],
+    bgChars: 0,
+    bgFlushTimer: null,
+    lastBgFlushAt: 0,
+    hiddenChunks: [],
+    hiddenChars: 0,
+    webglContextLostAt: 0,
+    webglContextLossCount: 0,
   };
   paneEl.addEventListener('focusin', () => {
     focusMainPane();
@@ -4442,7 +4875,7 @@ function getOrCreateTerminalPane(sessionId, snapshot, snapshotSeq = 0, isAuthori
   });
 
   rawTerminalPool.set(sessionId, item);
-  if (isActive) setPaneWebgl(item, true);
+  if (isActive) setPaneWebgl(item, true, { priority: !isSplitMounted() });
   // Sync only after the hydrate settles: run concurrently, the sync request carries the
   // pre-hydrate cursor (lastRenderedSeq 0), is answered DELTA_EXPIRED on a long session and
   // would burn the auto-resync budget on every freshly created pane.
@@ -4501,10 +4934,15 @@ function syncTerminalPool(allSessions, currentActiveId, snapshot, snapshotThroug
       recordViewportReadPosition(item, item.term);
       item.paneEl.classList.remove('active');
       setPaneWebgl(item, false);
+      syncPaneCursorBlink(item, false);
+      demotePaneBuffersToHidden(item);
+      if (globalResizeObserver) {
+        try { globalResizeObserver.unobserve(item.paneEl); } catch {}
+      }
     } else if (isNowActive) {
       const justBecameActive = !wasActive;
       item.paneEl.classList.add('active');
-      setPaneWebgl(item, true);
+      setPaneWebgl(item, true, { priority: !isSplitMounted() });
       if (globalResizeObserver) {
         try { globalResizeObserver.observe(item.paneEl); } catch {}
       }
@@ -4588,6 +5026,7 @@ function syncTerminalPool(allSessions, currentActiveId, snapshot, snapshotThroug
     } else {
       item.paneEl.classList.remove('active');
       setPaneWebgl(item, false);
+      syncPaneCursorBlink(item, false);
     }
   }
   // Viewing a sleeping tab, or asking a live one for its transcript, is a read-only
@@ -4604,6 +5043,7 @@ function syncTerminalPool(allSessions, currentActiveId, snapshot, snapshotThroug
   if (previewTarget && previewMode) renderSleepPreview(previewTarget, previewMode);
   else teardownSleepPreview();
   updateEmptyStateDisplay(sessionList.length > 0);
+  reconcileTerminalPresentation('sync');
 }
 
 function updateEmptyStateDisplay(hasSessions) {
@@ -5169,10 +5609,11 @@ function removeSplitPane(pane) {
   try {
     if (pane.writeTarget && window.globalTerminalWriteDispatcher) window.globalTerminalWriteDispatcher.cancel(pane.writeTarget);
   } catch {}
+  clearPaneWriteBuffers(pane);
   pane.writeTarget = null;
   try { pane.webLinksAddon?.dispose(); } catch {}
   try { pane.fileLinksProvider?.dispose(); } catch {}
-  try { pane.webglAddon?.dispose(); } catch {}
+  disposeWebglAddon(pane);
   try { pane.fit?.dispose?.(); } catch {}
   try { pane.term.dispose(); } catch {}
   try { pane.paneEl.remove(); } catch {}
@@ -5219,12 +5660,14 @@ function unmountSplit(sessionId) {
   if (splitPanes.size === 0) tearDownSplitRegion();
   else layoutSplitRegion();
   updateSplitButton();
+  reconcileTerminalPresentation('unmountSplit');
 }
 
 function unmountAllSplits() {
   for (const pane of Array.from(splitPanes.values())) removeSplitPane(pane);
   tearDownSplitRegion();
   updateSplitButton();
+  reconcileTerminalPresentation('unmountAllSplits');
 }
 
 function ensureSplitRegion() {
@@ -5288,7 +5731,7 @@ function mountSplit(sessionId, snapshot = undefined, snapshotSeq = undefined, fo
   const term = new Terminal({
     cols: (mainItem && mainItem.term && mainItem.term.cols) || 120,
     rows: getInitialSplitRows(mainItem?.term),
-    cursorBlink: true,
+    cursorBlink: Boolean(focus && !isDocumentHidden() && !isWindowQuiet()),
     convertEol: false,
     fontFamily: 'Cascadia Mono, Consolas, monospace',
     fontSize: 12,
@@ -5329,14 +5772,20 @@ function mountSplit(sessionId, snapshot = undefined, snapshotSeq = undefined, fo
     gapCount: 0,
     resyncCount: 0,
     degradedCount: 0,
+    needsRehydrate: false,
+    bgChunks: [],
+    bgChars: 0,
+    bgFlushTimer: null,
+    lastBgFlushAt: 0,
+    hiddenChunks: [],
+    hiddenChars: 0,
+    webglContextLostAt: 0,
+    webglContextLossCount: 0,
   };
   splitPanes.set(sessionId, pane);
   splitPaneOrder.push(sessionId);
   layoutSplitRow();
   term.open(hostEl);
-  pane.webglAddon = attachWebglAddon(term, (lost) => {
-    if (pane.webglAddon === lost) pane.webglAddon = null;
-  });
   pane.webLinksAddon = attachWebLinksAddon(term, () => sessionId);
   pane.fileLinksProvider = attachFileLinksProvider(term, () => sessionId);
   setupTerminalClipboard(term);
@@ -5374,6 +5823,8 @@ function mountSplit(sessionId, snapshot = undefined, snapshotSeq = undefined, fo
   refreshSplitPaneHeader(pane);
   if (focus || !splitPanes.has(splitFocusedId)) splitFocusedId = sessionId;
   layoutSplitRegion();
+  if (focus) setPaneWebgl(pane, true, { priority: true });
+  reconcileTerminalPresentation('mountSplit');
   void atomicHydrateSplitPane(pane, snapshot, snapshotSeq);
   updateSplitButton();
   if (focus) requestAnimationFrame(() => focusSplitPane(sessionId));
@@ -7161,12 +7612,27 @@ function updateTabActivityUi(sessionId) {
   if (!wrap) return;
 
   const act = sessionActivity.get(sessionId);
+  const sleeping = isSessionSleeping(sessionId);
+  const stateKey = sleeping
+    ? 'sleeping'
+    : act?.isWaiting
+      ? 'waiting'
+      : act?.isStreaming
+        ? (act.isAi ? 'streaming:ai' : 'streaming:cmd')
+        : act?.isThinking
+          ? 'thinking'
+          : act?.isCompleted
+            ? 'completed'
+            : 'idle';
+  if (wrap.dataset && wrap.dataset.activityUiKey === stateKey) return;
+  if (wrap.dataset) wrap.dataset.activityUiKey = stateKey;
+
   const iconEl = wrap.querySelector('.terminal-tab-icon');
   const beaconEl = wrap.querySelector('.terminal-tab-status-beacon');
 
   // Sleep is the terminal presentation state: a sleeping tab shows 💤 and must
   // not be repainted as streaming by a stale activity timer.
-  if (isSessionSleeping(sessionId)) {
+  if (sleeping) {
     wrap.classList.remove('is-streaming', 'is-completed', 'is-waiting');
     if (iconEl) {
       iconEl.innerHTML = `<span class="terminal-tab-sleep-icon" title="Phiên đang ngủ. Gõ phím để đánh thức" aria-label="Đang ngủ">${iconSvg(ICON_MOON, 11)}</span>`;
@@ -9916,9 +10382,9 @@ function handleIncomingTerminalChunk({ sessionId, data, seq, generation, fromSeq
       pooled.needsRehydrate = true;
       if (chunkGen > 0) pooled.sessionGeneration = chunkGen;
       if (end > pooled.lastRenderedSeq) pooled.lastRenderedSeq = end;
-      scheduleCoalescedAck(sessionId, pooled.sessionGeneration || 0, pooled.lastRenderedSeq);
+      scheduleCoalescedAck(sessionId, pooled.sessionGeneration || 0, pooled.lastRenderedSeq, undefined, HIDDEN_ACK_FLUSH_MS);
     } else if (end > 0) {
-      scheduleCoalescedAck(sessionId, chunkGen, end);
+      scheduleCoalescedAck(sessionId, chunkGen, end, undefined, HIDDEN_ACK_FLUSH_MS);
     }
     return;
   }
@@ -9931,7 +10397,7 @@ function handleIncomingTerminalChunk({ sessionId, data, seq, generation, fromSeq
   const item = rawTerminalPool.get(sessionId);
   if (!item) {
     const end = (typeof throughSeq === 'number' && throughSeq > 0) ? throughSeq : chunkSeq;
-    if (end > 0) scheduleCoalescedAck(sessionId, chunkGen, end);
+    if (end > 0) scheduleCoalescedAck(sessionId, chunkGen, end, undefined, HIDDEN_ACK_FLUSH_MS);
     return;
   }
 
@@ -9949,7 +10415,7 @@ function handleIncomingTerminalChunk({ sessionId, data, seq, generation, fromSeq
     }
     const end = (typeof throughSeq === 'number' && throughSeq > 0) ? throughSeq : chunkSeq;
     if (end > item.lastRenderedSeq) item.lastRenderedSeq = end;
-    scheduleCoalescedAck(sessionId, item.sessionGeneration || 0, item.lastRenderedSeq);
+    scheduleCoalescedAck(sessionId, item.sessionGeneration || 0, item.lastRenderedSeq, undefined, HIDDEN_ACK_FLUSH_MS);
     return;
   }
 
@@ -10079,6 +10545,41 @@ if (window.ResizeObserver) {
   if (mainPane) globalResizeObserver.observe(mainPane);
 }
 
+let quietBodyObserver = null;
+let observedQuietState = isWindowQuiet();
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('visibilitychange', () => {
+    reconcileTerminalPresentation('visibility');
+  });
+}
+if (typeof MutationObserver === 'function' && typeof document !== 'undefined' && document.body) {
+  quietBodyObserver = new MutationObserver(() => {
+    const nextQuiet = isWindowQuiet();
+    if (nextQuiet !== observedQuietState) {
+      observedQuietState = nextQuiet;
+      reconcileTerminalPresentation('quiet');
+    }
+  });
+  try {
+    quietBodyObserver.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+  } catch {}
+}
+
+function disposeAllTerminalRenderersOnUnload() {
+  if (quietBodyObserver) {
+    try { quietBodyObserver.disconnect(); } catch {}
+    quietBodyObserver = null;
+  }
+  for (const item of rawTerminalPool.values()) {
+    clearPaneWriteBuffers(item);
+    disposeWebglAddon(item);
+  }
+  for (const pane of splitPanes.values()) {
+    clearPaneWriteBuffers(pane);
+    disposeWebglAddon(pane);
+  }
+}
+
 window.addEventListener('beforeunload', () => {
   if (bridgePollInterval) {
     clearInterval(bridgePollInterval);
@@ -10094,6 +10595,7 @@ window.addEventListener('beforeunload', () => {
   }
   closeCapsuleBriefDialog();
   closeLeaderBoard();
+  disposeAllTerminalRenderersOnUnload();
   if (globalResizeObserver) {
     try { globalResizeObserver.disconnect(); } catch {}
   }
@@ -10113,6 +10615,7 @@ window.addEventListener('unload', () => {
   }
   closeCapsuleBriefDialog();
   closeLeaderBoard();
+  disposeAllTerminalRenderersOnUnload();
 });
 
 window.addEventListener('resize', () => {
