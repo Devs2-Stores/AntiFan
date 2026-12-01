@@ -13,6 +13,12 @@ import { ownerKey } from './window-owner';
 import { PtyWorkerHost } from './pty-worker-host';
 import { absorbConoutRelayErrors } from './pty-conout-relay';
 import { settleConsoleListOnAgentExit } from './pty-agent-teardown';
+import {
+  INCREMENTAL_PERSIST_THRESHOLD_BYTES,
+  EscapedTailBlock,
+  encodeTailIncremental,
+  buildSessionFragmentParts,
+} from '../../shared/terminal-persist-serializer';
 export function resolveScriptsDir(): string | undefined {
   let dir = __dirname;
   for (let i = 0; i < 6; i++) {
@@ -372,6 +378,7 @@ export class SessionRecord {
 
   public chunks: Buffer[] = [];
   public bufferBytes = 0;
+  public contentVersion = 0;
   private _materialized: string | null = null;
 
   constructor(fields: {
@@ -442,6 +449,7 @@ export class SessionRecord {
     this._materialized = typeof val === 'string' ? val : '';
     this.chunks = [];
     this.bufferBytes = 0;
+    this.contentVersion++;
     if (this._materialized.length > 0) {
       const b = Buffer.from(this._materialized, 'utf8');
       this.chunks.push(b);
@@ -456,12 +464,14 @@ export class SessionRecord {
     if (buf.length > 0) {
       this.chunks.push(buf);
       this.bufferBytes += (dataBytes !== undefined && typeof data === 'string') ? dataBytes : buf.length;
+      this.contentVersion++;
     }
   }
 
   public trimTail(maxBytes: number): void {
     if (this.bufferBytes <= maxBytes) return;
     this._materialized = null;
+    this.contentVersion++;
     let excess = this.bufferBytes - maxBytes;
     // Count the whole chunks to drop and remove them in one splice: `shift()` per chunk
     // copies the array each time once it outgrows V8's in-place left-trim (~16k chunks of
@@ -922,6 +932,48 @@ export function workspaceTerminalProvenance(ownerKey: string, workspacePath: str
  * What a viewer renders for one window: the sessions it may show, which one is
  * active, and that session's transcript.
  */
+interface PersistedFragmentEntry {
+  readonly parts: readonly Buffer[];
+  readonly fragment: Buffer;
+  readonly tailBlocks?: readonly EscapedTailBlock[];
+  readonly lastSeq: number;
+  readonly bufferBytes: number;
+  readonly contentVersion: number;
+  readonly materialized: string;
+  readonly name: string;
+  readonly cwd: string;
+  readonly splitOf?: string;
+  readonly capsuleId?: string;
+  readonly ownerKey?: string;
+  readonly cols: number;
+  readonly rows: number;
+  readonly state: 'running' | 'exited' | 'closed' | 'sleeping';
+  readonly category?: string;
+  readonly role?: SpaceTerminalRole;
+  readonly idlePolicy?: TerminalIdlePolicy;
+  readonly spaceTerminalId?: string;
+  readonly restoredTailSource?: string;
+  readonly exitCode?: number;
+  readonly exitedAt?: number;
+}
+
+function makePersistedFragmentEntry(
+  fields: Omit<PersistedFragmentEntry, 'fragment'> & { fragment?: Buffer },
+): PersistedFragmentEntry {
+  let materializedFragment = fields.fragment;
+  return {
+    ...fields,
+    get fragment(): Buffer {
+      if (!materializedFragment) {
+        materializedFragment = fields.parts.length === 1
+          ? fields.parts[0]!
+          : Buffer.concat(fields.parts);
+      }
+      return materializedFragment;
+    },
+  };
+}
+
 export interface TerminalSessionStateProjection {
   activeSessionId: string;
   sessions: SessionSummary[];
@@ -998,33 +1050,10 @@ export class TerminalManager extends EventEmitter {
   private dirtySessionIds = new Set<string>();
   // Key of the last reported state-write failure; empty while writes succeed.
   private lastPersistFailure = '';
-  private persistedFragments = new Map<string, {
-    // Already UTF-8 encoded. The state file holds up to 1MB per session across
-    // dozens of sessions; caching the JSON as a string still forced fs.writeFile
-    // to re-encode the whole multi-MB payload on the host's only JS thread every
-    // pass (~200ms for a 26MB file), which is the same thread that forwards
-    // keystrokes to the PTYs.
-    fragment: Buffer;
-    lastSeq: number;
-    bufferBytes: number;
-    // The sealed buffer string, or the raw buffer of a record that never grew
-    // chunks. Content has to be part of the key for every record that cannot
-    // advance lastSeq/bufferBytes, or a same-id record can serve a stale row.
-    materialized: string;
-    name: string;
-    cwd: string;
-    splitOf?: string;
-    capsuleId?: string;
-    ownerKey?: string;
-    cols: number;
-    rows: number;
-    state: 'running' | 'exited' | 'closed' | 'sleeping';
-    category?: string;
-    role?: SpaceTerminalRole;
-    idlePolicy?: TerminalIdlePolicy;
-    spaceTerminalId?: string;
-    restoredTailSource?: string;
-  }>();
+  // Key of the last reported per-session serialize failure, deduplicated per session.
+  private lastSessionPersistFailures = new Map<string, string>();
+  private persistedFragments = new Map<string, PersistedFragmentEntry>();
+  private readonly defaultSerializeSessionFragment: (s: Session) => Buffer;
   // True once any session record existed this run. Persisting an empty session
   // list is only meaningful after that point; before it, an empty write would
   // wipe a state file the fresh instance has not restored yet.
@@ -1057,6 +1086,7 @@ export class TerminalManager extends EventEmitter {
   private constructor() {
     super();
     this.setMaxListeners(50);
+    this.defaultSerializeSessionFragment = this.serializeSessionFragment;
     TerminalManager.constructionCount++;
     if (TerminalManager.constructionCount > 1) {
       throw new Error(
@@ -1266,21 +1296,23 @@ export class TerminalManager extends EventEmitter {
    * display-only history and is never persisted — re-writing it would stack
    * one history banner per restart.
    */
-  private serializeSessionFragment(s: Session): Buffer {
+  private serializeSessionFragmentEntry(s: Session): { entry: PersistedFragmentEntry; changed: boolean } {
     const cols = s.pendingCols || s.pty?.cols || this.lastCols || 120;
     const rows = s.pendingRows || s.pty?.rows || this.lastRows || 30;
     const state = s.state;
     const category = s.category;
     const restoredTailSource = s.pty ? undefined : s.restoredTail;
+    const lastSeq = s.lastSeq || 0;
+    const contentVersion = s.contentVersion ?? 0;
     // The sealed string when the accessor holds one (O(1)); for a record with
     // no chunk array it is the raw buffer itself, which is already a string.
     const materialized = s.materializedBuffer ?? (s.chunks && s.chunks.length > 0 ? '' : (s.buffer || ''));
     const cached = this.persistedFragments.get(s.id);
     if (
       cached &&
-      !this.dirtySessionIds.has(s.id) &&
-      cached.lastSeq === (s.lastSeq || 0) &&
+      cached.lastSeq === lastSeq &&
       cached.bufferBytes === s.bufferBytes &&
+      cached.contentVersion === contentVersion &&
       cached.materialized === materialized &&
       cached.name === s.name &&
       cached.cwd === s.cwd &&
@@ -1294,36 +1326,74 @@ export class TerminalManager extends EventEmitter {
       cached.role === s.role &&
       cached.idlePolicy === s.idlePolicy &&
       cached.spaceTerminalId === s.spaceTerminalId &&
-      cached.restoredTailSource === restoredTailSource
+      cached.restoredTailSource === restoredTailSource &&
+      cached.exitCode === s.exitCode &&
+      cached.exitedAt === s.exitedAt
     ) {
-      return cached.fragment;
+      this.lastSessionPersistFailures.delete(s.id);
+      return { entry: cached, changed: false };
     }
-    const fragment = Buffer.from(JSON.stringify({
-      id: s.id,
-      name: s.name,
-      cwd: s.cwd,
-      // Slice the persisted tail straight off the chunk array: the buffer
-      // getter's Buffer.concat materialization is never needed for a value
-      // that is itself a bounded tail.
-      buffer: s.chunks && s.chunks.length > 0 ? safeSliceTail(s.chunks, MAX_PERSISTED_BYTES) : safeSliceTail(s.buffer || '', MAX_PERSISTED_BYTES),
-      splitOf: s.splitOf,
-      capsuleId: s.capsuleId,
-      ownerKey: s.ownerKey,
-      cols,
-      rows,
-      state,
-      category,
-      role: s.role,
-      idlePolicy: s.idlePolicy,
-      spaceTerminalId: s.spaceTerminalId,
-      restoredTail: restoredTailSource ? safeSliceTail(restoredTailSource, MAX_PERSISTED_BYTES) : undefined,
-      exitCode: s.exitCode,
-      exitedAt: s.exitedAt,
-    }), 'utf8');
-    this.persistedFragments.set(s.id, {
-      fragment,
-      lastSeq: s.lastSeq || 0,
+
+    const restoredTail = restoredTailSource ? safeSliceTail(restoredTailSource, MAX_PERSISTED_BYTES) : undefined;
+    const hasChunks = Array.isArray(s.chunks) && s.chunks.length > 0;
+    let parts: readonly Buffer[];
+    let tailBlocks: readonly EscapedTailBlock[] | undefined;
+
+    if (hasChunks && s.bufferBytes >= INCREMENTAL_PERSIST_THRESHOLD_BYTES) {
+      const encoded = encodeTailIncremental(s.chunks, MAX_PERSISTED_BYTES, cached?.tailBlocks);
+      const metaWithoutBuffer: Record<string, unknown> = {
+        id: s.id,
+        name: s.name,
+        cwd: s.cwd,
+        splitOf: s.splitOf,
+        capsuleId: s.capsuleId,
+        ownerKey: s.ownerKey,
+        cols,
+        rows,
+        state,
+        category,
+        role: s.role,
+        idlePolicy: s.idlePolicy,
+        spaceTerminalId: s.spaceTerminalId,
+        restoredTail,
+        exitCode: s.exitCode,
+        exitedAt: s.exitedAt,
+      };
+      parts = buildSessionFragmentParts(metaWithoutBuffer, encoded.escapedParts);
+      tailBlocks = encoded.blocks;
+    } else {
+      const fragment = Buffer.from(JSON.stringify({
+        id: s.id,
+        name: s.name,
+        cwd: s.cwd,
+        // Slice the persisted tail straight off the chunk array: the buffer
+        // getter's Buffer.concat materialization is never needed for a value
+        // that is itself a bounded tail.
+        buffer: hasChunks ? safeSliceTail(s.chunks, MAX_PERSISTED_BYTES) : safeSliceTail(s.buffer || '', MAX_PERSISTED_BYTES),
+        splitOf: s.splitOf,
+        capsuleId: s.capsuleId,
+        ownerKey: s.ownerKey,
+        cols,
+        rows,
+        state,
+        category,
+        role: s.role,
+        idlePolicy: s.idlePolicy,
+        spaceTerminalId: s.spaceTerminalId,
+        restoredTail,
+        exitCode: s.exitCode,
+        exitedAt: s.exitedAt,
+      }), 'utf8');
+      parts = [fragment];
+      tailBlocks = undefined;
+    }
+
+    const entry = makePersistedFragmentEntry({
+      parts,
+      tailBlocks,
+      lastSeq,
       bufferBytes: s.bufferBytes,
+      contentVersion,
       materialized,
       name: s.name,
       cwd: s.cwd,
@@ -1338,8 +1408,16 @@ export class TerminalManager extends EventEmitter {
       idlePolicy: s.idlePolicy,
       spaceTerminalId: s.spaceTerminalId,
       restoredTailSource,
+      exitCode: s.exitCode,
+      exitedAt: s.exitedAt,
     });
-    return fragment;
+    this.persistedFragments.set(s.id, entry);
+    this.lastSessionPersistFailures.delete(s.id);
+    return { entry, changed: true };
+  }
+
+  private serializeSessionFragment(s: Session): Buffer {
+    return this.serializeSessionFragmentEntry(s).entry.fragment;
   }
 
   /**
@@ -1348,10 +1426,22 @@ export class TerminalManager extends EventEmitter {
    * payload. Also drops fragment cache entries for sessions that no longer
    * exist so the map cannot leak across closes.
    */
-  private serializePersistPayload(): Buffer {
-    const fragments: Buffer[] = [];
+  private serializePersistPayload(failedSessionIds?: Set<string>): Buffer {
+    const fragments: Array<Buffer | readonly Buffer[]> = [];
+    const useDefault = this.serializeSessionFragment === this.defaultSerializeSessionFragment;
     for (const s of this.sessions.values()) {
-      fragments.push(this.serializeSessionFragment(s));
+      const previous = this.persistedFragments.get(s.id);
+      try {
+        if (useDefault) {
+          fragments.push(this.serializeSessionFragmentEntry(s).entry.parts);
+        } else {
+          fragments.push(this.serializeSessionFragment(s));
+        }
+      } catch (err) {
+        failedSessionIds?.add(s.id);
+        this.reportSessionPersistFailure('sync', s.id, err);
+        if (previous) fragments.push(previous.parts);
+      }
     }
     return Buffer.concat(this.assemblePersistPayload(fragments));
   }
@@ -1364,17 +1454,57 @@ export class TerminalManager extends EventEmitter {
    * A session closed during a yield is left out, and one opened during it is
    * picked up by the persist it scheduled itself.
    */
-  private async serializePersistPayloadAsync(): Promise<Buffer[]> {
-    const serialized: Array<{ session: Session; fragment: Buffer }> = [];
+  private async serializePersistPayloadAsync(
+    expectedWriteSequence?: number,
+    failedSessionIds?: Set<string>,
+    serializedSnapshots?: Map<string, { lastSeq: number; bufferBytes: number; contentVersion: number }>,
+  ): Promise<Buffer[] | null> {
+    const serialized: Array<{ session: Session; parts: readonly Buffer[] }> = [];
+    const useDefault = this.serializeSessionFragment === this.defaultSerializeSessionFragment;
     for (const s of Array.from(this.sessions.values())) {
+      if (expectedWriteSequence !== undefined && this.writeSequence !== expectedWriteSequence) {
+        return null;
+      }
       if (this.sessions.get(s.id) !== s) continue;
-      const previous = this.persistedFragments.get(s.id)?.fragment;
-      const fragment = this.serializeSessionFragment(s);
-      serialized.push({ session: s, fragment });
-      if (fragment !== previous) await new Promise<void>((resolve) => setImmediate(resolve));
+      const previous = this.persistedFragments.get(s.id);
+      const snapshot = {
+        lastSeq: s.lastSeq || 0,
+        bufferBytes: s.bufferBytes,
+        contentVersion: s.contentVersion ?? 0,
+      };
+      let parts: readonly Buffer[] | null = null;
+      let changed = false;
+      let failed = false;
+      try {
+        if (useDefault) {
+          const result = this.serializeSessionFragmentEntry(s);
+          parts = result.entry.parts;
+          changed = result.changed;
+        } else {
+          const previousFragment = previous?.fragment;
+          const fragment = this.serializeSessionFragment(s);
+          parts = [fragment];
+          changed = fragment !== previousFragment;
+        }
+        serializedSnapshots?.set(s.id, snapshot);
+      } catch (err) {
+        failed = true;
+        failedSessionIds?.add(s.id);
+        this.reportSessionPersistFailure('async', s.id, err);
+        if (previous) parts = previous.parts;
+      }
+      if (parts !== null) {
+        serialized.push({ session: s, parts });
+      }
+      if (changed || failed) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+    }
+    if (expectedWriteSequence !== undefined && this.writeSequence !== expectedWriteSequence) {
+      return null;
     }
     return this.assemblePersistPayload(
-      serialized.filter(({ session }) => this.sessions.get(session.id) === session).map(({ fragment }) => fragment),
+      serialized.filter(({ session }) => this.sessions.get(session.id) === session).map(({ parts }) => parts),
     );
   }
 
@@ -1383,9 +1513,12 @@ export class TerminalManager extends EventEmitter {
    * so it never allocates one copy of the whole file (tens of MB with many busy sessions) only to
    * write it out once; the synchronous shutdown flush concatenates them.
    */
-  private assemblePersistPayload(fragments: Buffer[]): Buffer[] {
+  private assemblePersistPayload(fragments: ReadonlyArray<Buffer | readonly Buffer[]>): Buffer[] {
     for (const id of this.persistedFragments.keys()) {
       if (!this.sessions.has(id)) this.persistedFragments.delete(id);
+    }
+    for (const id of this.lastSessionPersistFailures.keys()) {
+      if (!this.sessions.has(id)) this.lastSessionPersistFailures.delete(id);
     }
     // Compact JSON: the state file is machine-read on restore, and pretty
     // printing a multi-MB buffer string only burns main-thread time.
@@ -1398,7 +1531,13 @@ export class TerminalManager extends EventEmitter {
     const comma = Buffer.from(',', 'utf8');
     fragments.forEach((fragment, index) => {
       if (index > 0) parts.push(comma);
-      parts.push(fragment);
+      if (Buffer.isBuffer(fragment)) {
+        parts.push(fragment);
+      } else {
+        for (const part of fragment) {
+          parts.push(part);
+        }
+      }
     });
     parts.push(Buffer.from(']}', 'utf8'));
     return parts;
@@ -1410,12 +1549,44 @@ export class TerminalManager extends EventEmitter {
    * them; the field comparison in serializeSessionFragment is the backstop for
    * any mutation that never went through the dirty set.
    */
-  private clearDirtySessions(dirtySnapshot: Set<string>): void {
+  private clearDirtySessions(
+    dirtySnapshot: Set<string>,
+    failedSessionIds?: Set<string>,
+    serializedSnapshots?: Map<string, { lastSeq: number; bufferBytes: number; contentVersion: number }>,
+  ): void {
     for (const id of dirtySnapshot) {
+      if (failedSessionIds?.has(id)) continue;
+      const snapshot = serializedSnapshots?.get(id);
+      const live = snapshot ? this.sessions.get(id) : undefined;
+      if (
+        snapshot &&
+        live &&
+        (
+          (live.lastSeq || 0) !== snapshot.lastSeq ||
+          live.bufferBytes !== snapshot.bufferBytes ||
+          (live.contentVersion ?? 0) !== snapshot.contentVersion
+        )
+      ) {
+        // Mutated while yielding or writing to disk: keep dirty for the next pass.
+        this.dirtySessionIds.add(id);
+        continue;
+      }
       this.dirtySessionIds.delete(id);
     }
     // A confirmed write re-arms the failure report: the next failure is news again.
-    this.lastPersistFailure = '';
+    if (!failedSessionIds || failedSessionIds.size === 0) {
+      this.lastPersistFailure = '';
+    }
+  }
+
+  private reportSessionPersistFailure(mode: 'async' | 'sync', sessionId: string, err: unknown): void {
+    const error = err as { code?: unknown; message?: unknown } | null | undefined;
+    const code = typeof error?.code === 'string' ? error.code : '';
+    const message = typeof error?.message === 'string' ? error.message : String(err);
+    const key = `${mode}:${code}:${message}`;
+    if (this.lastSessionPersistFailures.get(sessionId) === key) return;
+    this.lastSessionPersistFailures.set(sessionId, key);
+    console.warn(`[terminal-manager] session ${sessionId} serialize failed (${mode}${code ? `, ${code}` : ''}): ${message}`);
   }
 
   /**
@@ -1450,19 +1621,24 @@ export class TerminalManager extends EventEmitter {
       // Snapshot before serializing: sessions dirtied while the write is in
       // flight must stay dirty so the next pass re-serializes them.
       const dirtySnapshot = new Set(this.dirtySessionIds);
+      const failedSessionIds = new Set<string>();
+      const serializedSnapshots = new Map<string, { lastSeq: number; bufferBytes: number; contentVersion: number }>();
       try {
         await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
-        const serialized = await this.serializePersistPayloadAsync();
+        const serialized = await this.serializePersistPayloadAsync(currentSeq, failedSessionIds, serializedSnapshots);
+        if (!serialized) {
+          return;
+        }
         await fs.promises.writeFile(tempPath, serialized);
         if (this.writeSequence === currentSeq) {
           try {
             await fs.promises.rename(tempPath, filePath);
-            this.clearDirtySessions(dirtySnapshot);
+            this.clearDirtySessions(dirtySnapshot, failedSessionIds, serializedSnapshots);
           } catch {
             // Windows safe fallback: write directly to target file ONLY if sequence is still current
             if (this.writeSequence === currentSeq) {
               await fs.promises.writeFile(filePath, serialized);
-              this.clearDirtySessions(dirtySnapshot);
+              this.clearDirtySessions(dirtySnapshot, failedSessionIds, serializedSnapshots);
             }
             await fs.promises.unlink(tempPath).catch(() => {});
           }
@@ -1512,17 +1688,18 @@ export class TerminalManager extends EventEmitter {
     const filePath = this.statePath();
     const tempPath = `${filePath}.tmp-sync-${currentSeq}-${Date.now()}`;
     const dirtySnapshot = new Set(this.dirtySessionIds);
+    const failedSessionIds = new Set<string>();
     try {
       fs.mkdirSync(path.dirname(filePath), { recursive: true });
-      const serialized = this.serializePersistPayload();
+      const serialized = this.serializePersistPayload(failedSessionIds);
       try {
         fs.writeFileSync(tempPath, serialized);
         fs.renameSync(tempPath, filePath);
-        this.clearDirtySessions(dirtySnapshot);
+        this.clearDirtySessions(dirtySnapshot, failedSessionIds);
       } catch {
         // Windows safe fallback: write directly to target file if rename throws (locked / AV / EPERM)
         fs.writeFileSync(filePath, serialized);
-        this.clearDirtySessions(dirtySnapshot);
+        this.clearDirtySessions(dirtySnapshot, failedSessionIds);
         try {
           if (fs.existsSync(tempPath)) {
             fs.unlinkSync(tempPath);
@@ -3580,6 +3757,7 @@ export class TerminalManager extends EventEmitter {
     this.sessions.clear();
     this.sessionGenerations.clear();
     this.persistedFragments.clear();
+    this.lastSessionPersistFailures.clear();
     this.subscribers.clear();
     this.emitTimeMs.clear();
     this.dirtySessionIds.clear();
