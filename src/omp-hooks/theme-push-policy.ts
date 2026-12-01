@@ -1653,7 +1653,7 @@ const GH_SUBCOMMANDS: Record<string, readonly string[]> = {
   issue: ["create", "comment", "edit", "view", "list", "close"],
   pr: ["create", "comment", "edit", "view", "list"],
 };
-const GH_FLAGS: readonly string[] = ["repo", "title", "body", "body-file", "label", "assignee", "milestone", "json", "limit", "state"];
+const GH_FLAGS: readonly string[] = ["repo", "title", "body", "body-file", "label", "assignee", "milestone", "json", "limit", "state", "search"];
 /** Environment words that may lead a data-only segment: none of them loads a config, a pager or a program. */
 const DATA_ENV_WORD_RE = /^(?:NO_COLOR|FORCE_COLOR|LC_ALL|LANG|TZ|CI)=/;
 /** The only redirections a data-only segment may carry. */
@@ -2059,28 +2059,7 @@ export function maskHeredocBodies(text: string): string {
 }
 
 /** Words after which a quoted string is text for the program, not a command line. */
-const QUOTED_DATA_HEADS: Record<string, true> = { echo: true, printf: true, sd: true, git: true, gh: true };
-
-/** Builtin gh subcommands that never execute a program they are given; anything else may be an extension binary. */
-const GH_INERT_SUBCOMMANDS = new Set("issue pr repo release search api gist label project status org workflow run cache auth config browse completion ruleset secret variable".split(" "));
-
-/**
- * Whether a `gh` call only reads or writes text through the GitHub API: the subcommand (past gh's
- * global `-R`/`--repo` option) is a builtin one, and no word names an alias, because a `!` alias is
- * expanded through the shell. gh never evaluates a quoted argument itself, so its text is data.
- */
-function ghArgsAreInert(words: string[]): boolean {
-  for (const word of words) if (/alias/i.test(word)) return false;
-  let i = 0;
-  while (i < words.length) {
-    const word = words[i] ?? "";
-    if (word === "-R" || word === "--repo") i += 2;
-    else if (word.startsWith("-")) i += 1;
-    else break;
-  }
-  const sub = (words[i] ?? "").replace(/^["']|["']$/g, "");
-  return GH_INERT_SUBCOMMANDS.has(sub);
-}
+const QUOTED_DATA_HEADS: Record<string, true> = { echo: true, printf: true, sd: true, git: true };
 
 /**
  * AntiFan MCP tool commands (`mcp__antifan_browser_*` run through the bash tool) whose arguments are
@@ -2166,7 +2145,6 @@ function maskInertSegment(segment: string, variableHeads: Record<string, string>
   } else if (QUOTED_DATA_HEADS[name] === true) {
     // `git -c alias.x='!cmd' x`, `git rebase -x '...'`, `git bisect run '...'` run what a quoted value says: only a short list of subcommands is data.
     if (name === "git" && (gitMayRunConfiguredCommand(rest.map((token) => token.text)) || !gitSubcommandIsInert(rest.map((token) => token.text)))) return segment;
-    if (name === "gh" && !ghArgsAreInert(rest.map((token) => token.text))) return segment;
     from = headToken.start + headToken.text.length;
   } else if (SCRIPT_RUNNERS[name] === true) {
     const codeAt = rest.findIndex((token) => CODE_FLAG_RE.test(token.text));
