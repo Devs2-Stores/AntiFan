@@ -49,8 +49,9 @@ if (byteLength >= MAX_BUNDLE_BYTES) {
 }
 
 if (checkOnly) {
+  const normalizeEol = (text) => text.replace(/\r\n/g, '\n');
   const existing = fs.existsSync(outFile) ? fs.readFileSync(outFile, 'utf8') : '';
-  if (existing !== bundledText) {
+  if (normalizeEol(existing) !== normalizeEol(bundledText)) {
     console.error('worker.mjs is out of date with src/worker.ts');
     process.exit(1);
   }
