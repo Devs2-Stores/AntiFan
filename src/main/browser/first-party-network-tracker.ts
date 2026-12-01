@@ -53,6 +53,7 @@ export class FirstPartyNetworkTracker {
   private inflightByTarget = new Map<string, Map<number | string, { type: string; url: string; startedAt: number }>>();
   private listenersByTarget = new Map<string, Set<() => void>>();
   private attachedTargets = new Map<string, AttachedTargetState>();
+  private lastActivityAtByTarget = new Map<string, number>();
   private readonly networkLog: NetworkLogManager;
 
   /**
@@ -106,7 +107,9 @@ export class FirstPartyNetworkTracker {
       this.inflightByTarget.set(key, targetMap);
     }
     const normalizedType = resourceType ? resourceType.toLowerCase() : '';
-    targetMap.set(requestId, { type: normalizedType, url, startedAt: Date.now() });
+    const now = Date.now();
+    targetMap.set(requestId, { type: normalizedType, url, startedAt: now });
+    this.lastActivityAtByTarget.set(key, now);
     this.notifyStateChange(key);
     return true;
   }
@@ -115,6 +118,7 @@ export class FirstPartyNetworkTracker {
     const key = this.makeKey(tabId, paneId);
     const targetMap = this.inflightByTarget.get(key);
     if (targetMap && targetMap.delete(requestId)) {
+      this.lastActivityAtByTarget.set(key, Date.now());
       this.notifyStateChange(key);
     }
   }
@@ -136,6 +140,7 @@ export class FirstPartyNetworkTracker {
       }
     }
     if (removed) {
+      this.lastActivityAtByTarget.set(key, Date.now());
       this.notifyStateChange(key);
     }
   }
@@ -153,6 +158,7 @@ export class FirstPartyNetworkTracker {
       }
     }
     if (expired) {
+      this.lastActivityAtByTarget.set(key, now);
       this.notifyStateChange(key);
     }
     return targetMap.size;
@@ -160,6 +166,10 @@ export class FirstPartyNetworkTracker {
 
   public isAttached(tabId: string, paneId: string = 'desktop'): boolean {
     return this.attachedTargets.has(this.makeKey(tabId, paneId));
+  }
+
+  public getLastActivityAt(tabId: string, paneId: string = 'desktop'): number | undefined {
+    return this.lastActivityAtByTarget.get(this.makeKey(tabId, paneId));
   }
 
   /**
@@ -192,6 +202,7 @@ export class FirstPartyNetworkTracker {
       snapshot.push({ type: entry.type, url: entry.url, ageMs });
     }
     if (expired) {
+      this.lastActivityAtByTarget.set(key, now);
       this.notifyStateChange(key);
     }
     return snapshot.sort((a, b) => b.ageMs - a.ageMs);
@@ -215,6 +226,7 @@ export class FirstPartyNetworkTracker {
     this.attachedTargets.clear();
     this.listenersByTarget.clear();
     this.inflightByTarget.clear();
+    this.lastActivityAtByTarget.clear();
   }
 
   /**
@@ -222,6 +234,7 @@ export class FirstPartyNetworkTracker {
    */
   public resetInflight(tabId: string, paneId: string = 'desktop'): void {
     const key = this.makeKey(tabId, paneId);
+    this.lastActivityAtByTarget.set(key, Date.now());
     const targetMap = this.inflightByTarget.get(key);
     if (targetMap && targetMap.size > 0) {
       targetMap.clear();
@@ -237,6 +250,7 @@ export class FirstPartyNetworkTracker {
     const key = this.makeKey(tabId, paneId);
     this.inflightByTarget.delete(key);
     this.listenersByTarget.delete(key);
+    this.lastActivityAtByTarget.delete(key);
 
     const attached = this.attachedTargets.get(key);
     if (attached) {
@@ -317,6 +331,14 @@ export class FirstPartyNetworkTracker {
       reject(new CapabilityError('WAIT_ABORTED', 'Network quiescence wait aborted'));
     };
 
+    const computeRemainingIdleMs = (): number => {
+      if (idleWindowMs <= 0) return 0;
+      const lastActivity = this.lastActivityAtByTarget.get(key);
+      const referenceTime = lastActivity !== undefined ? lastActivity : startTime;
+      const elapsed = Date.now() - referenceTime;
+      return elapsed >= idleWindowMs ? 0 : idleWindowMs - elapsed;
+    };
+
     const resetDebounce = () => {
       if (settled) return;
       if (debounceTimer) {
@@ -324,11 +346,21 @@ export class FirstPartyNetworkTracker {
         debounceTimer = null;
       }
       if (this.getInflightCount(tabId, paneId) === 0) {
+        const remainingMs = computeRemainingIdleMs();
+        if (remainingMs <= 0) {
+          finish(false);
+          return;
+        }
         debounceTimer = setTimeout(() => {
           if (!settled && this.getInflightCount(tabId, paneId) === 0) {
-            finish(false);
+            const left = computeRemainingIdleMs();
+            if (left <= 0) {
+              finish(false);
+            } else {
+              resetDebounce();
+            }
           }
-        }, idleWindowMs);
+        }, remainingMs);
       }
     };
 
@@ -396,6 +428,9 @@ export class FirstPartyNetworkTracker {
         await wc.debugger.sendCommand('Network.enable');
         this.networkLog.ensureTab(tabId, paneId);
         this.networkLog.markAttached(tabId, paneId);
+        if (!this.lastActivityAtByTarget.has(key)) {
+          this.lastActivityAtByTarget.set(key, Date.now());
+        }
       } catch (err) {
         throw new CapabilityError(
           'TARGET_STALE',

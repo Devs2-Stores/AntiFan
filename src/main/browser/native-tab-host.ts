@@ -1493,6 +1493,7 @@ export class NativeTabHost extends EventEmitter {
   private activeWorkflowAbortController: AbortController | null = null;
   private documentGenerations: Map<string, number> = new Map();
   private mutationRevisions: Map<string, number> = new Map();
+  private mutationLastChangedAt: Map<string, number> = new Map();
   /** Last few page-reported mutation sources per tab (`tag#id.class`), newest last. */
   private mutationSamples: Map<string, string[]> = new Map();
   private browserEpoch: number = 1;
@@ -8610,6 +8611,8 @@ export class NativeTabHost extends EventEmitter {
       if (isMainFrame && !isInPlace && authorityPane === paneId) {
         const nextGen = (this.documentGenerations.get(id) || 0) + 1;
         this.documentGenerations.set(id, nextGen);
+        if (!this.mutationLastChangedAt) this.mutationLastChangedAt = new Map<string, number>();
+        this.mutationLastChangedAt.set(id, Date.now());
         const isOwnedReload = this.consumeOwnedReload(id);
         if (isOwnedReload) {
           this.asyncQaQueue?.rebindGeneration(id, nextGen);
@@ -9839,6 +9842,7 @@ export class NativeTabHost extends EventEmitter {
     this.unindexTabWebContents(target);
     this.tabs.delete(tabId);
     this.mutationSamples?.delete(tabId);
+    this.mutationLastChangedAt?.delete(tabId);
     this.recordTabClosedTelemetry(tabId, target, source ?? (authorizedByAttempt ? 'close-attempt' : 'unspecified'));
     this.tabOrder = this.tabOrder.filter((id) => id !== tabId);
     if (this.activeTabId === tabId) {
@@ -12285,16 +12289,24 @@ export class NativeTabHost extends EventEmitter {
    * the event and a second lets handlers that defer to a frame finish. A surface that renders
    * no frames gets the event dispatched by hand after a bounded wait.
    */
-  private async settleAfterViewportChange(wc: Electron.WebContents): Promise<void> {
-    const fallbackMs = 300;
+  private async settleAfterViewportChange(wc: Electron.WebContents, expectedWidth?: number): Promise<void> {
+    const fastFallbackMs = 60;
+    const slowFallbackMs = 120;
+    const targetW = typeof expectedWidth === 'number' && Number.isFinite(expectedWidth) && expectedWidth > 0 ? Math.round(expectedWidth) : 0;
     const expression = `new Promise((resolve) => {
       let done = false;
       const finish = () => { if (!done) { done = true; resolve(true); } };
-      const fallback = setTimeout(() => { try { window.dispatchEvent(new Event('resize')); } catch (e) {} finish(); }, ${fallbackMs});
-      requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(fallback); setTimeout(finish, 0); }));
+      const matchedNow = ${targetW} > 0 && Math.abs((window.innerWidth || 0) - ${targetW}) <= 1;
+      const fallbackMs = matchedNow ? ${fastFallbackMs} : ${slowFallbackMs};
+      const fallback = setTimeout(() => { try { window.dispatchEvent(new Event('resize')); } catch (e) {} finish(); }, fallbackMs);
+      if (matchedNow) {
+        requestAnimationFrame(() => { clearTimeout(fallback); setTimeout(finish, 0); });
+      } else {
+        requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(fallback); setTimeout(finish, 0); }));
+      }
     })`;
     const bound = Promise.withResolvers<void>();
-    const guard = setTimeout(bound.resolve, fallbackMs + 700);
+    const guard = setTimeout(bound.resolve, slowFallbackMs + 500);
     try {
       await Promise.race([
         this.getDevToolsHost().sendCdpCommand(wc, 'Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }).then(() => undefined, () => undefined),
@@ -16591,8 +16603,6 @@ export class NativeTabHost extends EventEmitter {
         };
         await this.applyCdpDeviceEmulationState(wc, sweepPreset, 1);
 
-        await new Promise((resolve) => setTimeout(resolve, 60));
-
         const measureScript = `(() => {
           const docEl = document.documentElement;
           const body = document.body;
@@ -16663,7 +16673,7 @@ export class NativeTabHost extends EventEmitter {
         for (;;) {
           // The document reports the emulated width before the page's own resize handlers have run, and
           // a reading taken in that gap describes script state left over from the previous width.
-          await this.settleAfterViewportChange(wc);
+          await this.settleAfterViewportChange(wc, bp.width);
           const evalPromise = wc.executeJavaScript(measureScript).catch((err: unknown) => ({ error: String(err) }));
           const evalTimeout = Promise.withResolvers<{ timeout: boolean }>();
           const evalTimer = setTimeout(() => evalTimeout.resolve({ timeout: true }), 5000);
@@ -16710,7 +16720,7 @@ export class NativeTabHost extends EventEmitter {
             await this.applyCdpDeviceEmulationState(wc, sweepPreset, 1);
           }
           const pause = Promise.withResolvers<void>();
-          setTimeout(pause.resolve, 100);
+          setTimeout(pause.resolve, 40);
           await pause.promise;
         }
 
@@ -17049,10 +17059,18 @@ export class NativeTabHost extends EventEmitter {
 
   public bumpMutationRevision(tabId?: string): number {
     if (!this.mutationRevisions) this.mutationRevisions = new Map<string, number>();
+    if (!this.mutationLastChangedAt) this.mutationLastChangedAt = new Map<string, number>();
     const id = tabId || this.activeTabId;
     const next = (this.mutationRevisions.get(id) || 1) + 1;
     this.mutationRevisions.set(id, next);
+    this.mutationLastChangedAt.set(id, Date.now());
     return next;
+  }
+
+  public getLastMutationAt(tabId?: string): number | undefined {
+    if (!this.mutationLastChangedAt) return undefined;
+    const id = tabId || this.activeTabId;
+    return this.mutationLastChangedAt.get(id);
   }
 
   /**

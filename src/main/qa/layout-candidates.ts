@@ -25,7 +25,7 @@ export interface LayoutCandidatesOptions {
   candidates: LayoutCandidate[];
   /** CSS widths (default [375, 1440]); at most 3, each 240-3840. */
   breakpoints?: number[];
-  /** Wait after applying each candidate (default 350ms, 100-2000). */
+  /** Wait after applying each candidate (default 80ms, 16-2000). */
   settleMs?: number;
   /** Compare against the page as it is (default true). */
   includeBaseline?: boolean;
@@ -104,6 +104,8 @@ export interface LayoutCandidatesDeps {
   composeSheet?(pngs: Buffer[]): Promise<{ png: Buffer; downscale: number } | null> | { png: Buffer; downscale: number } | null;
   /** Put the tab back as the run found it; false when the host refused part of the restore. */
   restoreViewport(): Promise<boolean | void>;
+  /** Invoked once right after the candidate stylesheet and viewport are restored, before CPU sheet composition. */
+  onViewportReleased?(): Promise<void> | void;
   wait(ms: number): Promise<void>;
   /**
    * Throws when the caller cancelled. Checked before every width and every candidate, outside
@@ -121,20 +123,31 @@ export const LAYOUT_CANDIDATE_LIMITS = Object.freeze({
   maxWidth: 3840,
   maxCssBytes: 64 * 1024,
   maxClipHeight: 2400,
-  defaultSettleMs: 350,
-  viewportSettleMs: 600,
+  defaultSettleMs: 80,
+  viewportSettleMs: 50,
 });
 
 export const LAYOUT_CANDIDATE_SCORING =
   'score = 100 - penalties (floored at 0), averaged over widths. Penalties: contrast below AA 5 each; tap target <24px 6 each (mobile widths); ellipsis-truncated text 1 each; more than 5 distinct font sizes 2 per extra size; more than 4 distinct left edges 2 per extra edge; share of vertical gaps off a 4px grid x 15. Breaks disqualify: page overflows horizontally, content spills out of the section, text clipped by overflow, or text boxes overlapping. Visual taste is not scored: compare the contact sheets.';
 
 const STYLE_ID = '__antifan_candidate_override';
+const ACTIVE_CLASS = '__antifan-candidate-active';
+const ACTIVE_ATTR = 'data-antifan-candidate';
 
-export function buildApplyCandidateScript(css: string | null): string {
+export function buildApplyCandidateScript(css: string | null, candidateId?: string | null): string {
   return `(() => {
   let el = document.getElementById(${JSON.stringify(STYLE_ID)});
   const css = ${JSON.stringify(css)};
-  if (css === null) { if (el) el.remove(); return { applied: false }; }
+  const cid = ${JSON.stringify(candidateId ?? null)};
+  const root = document.documentElement;
+  if (css === null) {
+    if (el) el.remove();
+    if (root) {
+      root.classList.remove(${JSON.stringify(ACTIVE_CLASS)});
+      root.removeAttribute(${JSON.stringify(ACTIVE_ATTR)});
+    }
+    return { applied: false };
+  }
   if (!el) {
     el = document.createElement('style');
     el.id = ${JSON.stringify(STYLE_ID)};
@@ -142,6 +155,11 @@ export function buildApplyCandidateScript(css: string | null): string {
     (document.head || document.documentElement).appendChild(el);
   }
   el.textContent = css;
+  if (root) {
+    root.classList.add(${JSON.stringify(ACTIVE_CLASS)});
+    if (cid) root.setAttribute(${JSON.stringify(ACTIVE_ATTR)}, String(cid));
+    else root.removeAttribute(${JSON.stringify(ACTIVE_ATTR)});
+  }
   return { applied: true, bytes: css.length };
 })()`;
 }
@@ -342,7 +360,7 @@ export function normalizeCandidateOptions(options: LayoutCandidatesOptions): { s
   const bpsRaw = Array.isArray(options.breakpoints) && options.breakpoints.length ? options.breakpoints : [375, 1440];
   if (bpsRaw.length > LAYOUT_CANDIDATE_LIMITS.maxBreakpoints) throw new Error(`at most ${LAYOUT_CANDIDATE_LIMITS.maxBreakpoints} breakpoints`);
   const breakpoints = Array.from(new Set(bpsRaw.map((w) => clampInt(w, LAYOUT_CANDIDATE_LIMITS.minWidth, LAYOUT_CANDIDATE_LIMITS.maxWidth, 1440))));
-  const settleMs = clampInt(options.settleMs, 100, 2000, LAYOUT_CANDIDATE_LIMITS.defaultSettleMs);
+  const settleMs = clampInt(options.settleMs, 16, 2000, LAYOUT_CANDIDATE_LIMITS.defaultSettleMs);
   return { scopeSelector, sets, breakpoints, settleMs };
 }
 
@@ -352,8 +370,11 @@ export async function runLayoutCandidates(deps: LayoutCandidatesDeps, options: L
   const { scopeSelector, sets, breakpoints, settleMs } = normalizeCandidateOptions(options);
   const results: CandidateResult[] = sets.map((s) => ({ id: s.id, label: s.label, isBaseline: s.isBaseline, widths: [], score: 0, disqualified: false, disqualifyReasons: [] }));
   const sheets: LayoutCandidatesResult['contactSheets'] = [];
+  const pendingSheets: Array<{ width: number; pngs: Buffer[]; columns: string[] }> = [];
   let scopeMissingEverywhere = true;
   let viewportRestored: boolean | undefined;
+  let candidateCssActive = false;
+  let completedSweep = false;
 
   try {
     for (const width of breakpoints) {
@@ -368,8 +389,11 @@ export async function runLayoutCandidates(deps: LayoutCandidatesDeps, options: L
         const out: CandidateWidthResult = { width, breaks: [], penalties: [], score: 0 };
         results[i]!.widths.push(out);
         try {
-          await deps.evalJs(buildApplyCandidateScript(set.css));
-          await deps.wait(settleMs);
+          if (set.css !== null || candidateCssActive) {
+            await deps.evalJs(buildApplyCandidateScript(set.css, set.id));
+            candidateCssActive = set.css !== null;
+            await deps.wait(settleMs);
+          }
           const metrics = (await deps.evalJs(buildSectionMetricsScript(scopeSelector, LAYOUT_CANDIDATE_LIMITS.maxClipHeight))) as SectionMetrics;
           if (!metrics || !metrics.found || !metrics.rect) {
             out.error = 'SCOPE_NOT_FOUND';
@@ -377,7 +401,7 @@ export async function runLayoutCandidates(deps: LayoutCandidatesDeps, options: L
           }
           scopeMissingEverywhere = false;
           out.metrics = metrics;
-          const vqRaw: VisualQualityScanResult = VisualQualityScanner.normalize(await deps.evalJs(VisualQualityScanner.getBrowserScanScript({ scopeSelector, skipFloating: true })));
+          const vqRaw: VisualQualityScanResult = VisualQualityScanner.normalize(await deps.evalJs(VisualQualityScanner.getBrowserScanScript({ scopeSelector, skipFloating: true, skipPageEnd: true })));
           const vq = {
             contrastLow: vqRaw.findings.filter((f) => f.ruleId === 'contrast-low').reduce((n, f) => n + (f.occurrences || 1), 0),
             tapTiny: vqRaw.findings.filter((f) => f.ruleId === 'tap-target-tiny').reduce((n, f) => n + (f.occurrences || 1), 0),
@@ -397,22 +421,48 @@ export async function runLayoutCandidates(deps: LayoutCandidatesDeps, options: L
         }
       }
       // Clear between widths so the next viewport change lays out the untouched page.
-      await deps.evalJs(buildApplyCandidateScript(null));
+      if (candidateCssActive) {
+        await deps.evalJs(buildApplyCandidateScript(null));
+        candidateCssActive = false;
+      }
       if (deps.composeSheet && pngs.length > 1) {
-        deps.throwIfCancelled?.();
-        try {
-          const sheet = await deps.composeSheet(pngs);
-          if (sheet) sheets.push({ width, artifact: await deps.stagePng(sheet.png, `contact-sheet@${width}`), columns, downscale: sheet.downscale });
-          else sheets.push({ width, columns, downscale: 1, error: 'COMPOSE_UNSUPPORTED_PNG' });
-        } catch (err) {
-          sheets.push({ width, columns, downscale: 1, error: err instanceof Error ? err.message : String(err) });
-        }
+        pendingSheets.push({ width, pngs, columns });
       }
     }
+    completedSweep = true;
   } finally {
     try { await deps.evalJs(buildApplyCandidateScript(null)); } catch { /* page gone: nothing to clear */ }
     const restored = await deps.restoreViewport();
     if (typeof restored === 'boolean') viewportRestored = restored;
+    await deps.onViewportReleased?.();
+  }
+
+  if (completedSweep && deps.composeSheet && pendingSheets.length > 0) {
+    deps.throwIfCancelled?.();
+    const composed = await Promise.all(
+      pendingSheets.map(async (item) => {
+        try {
+          const sheet = await deps.composeSheet!(item.pngs);
+          if (sheet) {
+            return {
+              width: item.width,
+              artifact: await deps.stagePng(sheet.png, `contact-sheet@${item.width}`),
+              columns: item.columns,
+              downscale: sheet.downscale,
+            };
+          }
+          return { width: item.width, columns: item.columns, downscale: 1, error: 'COMPOSE_UNSUPPORTED_PNG' };
+        } catch (err) {
+          return {
+            width: item.width,
+            columns: item.columns,
+            downscale: 1,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      })
+    );
+    sheets.push(...composed);
   }
 
   const baseline = results.find((r) => r.isBaseline);
