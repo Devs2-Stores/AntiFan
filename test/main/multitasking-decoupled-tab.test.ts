@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import * as assert from 'node:assert';
 import { EventEmitter } from 'node:events';
 import { AntiFanMcpServer } from '../../src/main/mcp/mcp-server';
+import { NativeTabHost } from '../../src/main/browser/native-tab-host';
 import { AttachmentRegistry } from '../../src/main/run/attachment-registry';
 import { CapabilityCatalogue } from '../../src/main/tools/capability-catalogue';
 import { CapabilityTransportAdapter } from '../../src/main/tools/capability-transport';
@@ -233,37 +234,55 @@ describe('Decoupled Dual-Plane Background Automation & TARGET_STALE Elimination 
     assert.strictEqual(abortedCorrectly, true, 'Typing directly on Tab 1 correctly preempted Tab 1 agent');
   });
 
-  it('3. RT-02 Dynamic Throttling Exemption: Tab unthrottles during agent run and re-throttles upon settle', () => {
-    const tabs = new Map<string, { state: { aiState: string }; view?: { webContents: { throttled: boolean } } }>([
-      ['tab-1', { state: { aiState: 'idle' }, view: { webContents: { throttled: true } } }],
-      ['tab-2', { state: { aiState: 'idle' }, view: { webContents: { throttled: false } } }],
-    ]);
-    const activeTabId = 'tab-2';
-    const agentWorkingRefs = new Map<string, number>();
+  it('3. Dynamic Throttling Exemption: Tab unthrottles only during in-flight agent refs and ignores sticky aiState', () => {
+    const makeTab = (id: string, initialThrottled: boolean) => {
+      let throttled = initialThrottled;
+      return {
+        state: { id, aiState: 'idle' },
+        view: {
+          webContents: {
+            isDestroyed: () => false,
+            getBackgroundThrottling: () => throttled,
+            setBackgroundThrottling: (allowed: boolean) => { throttled = allowed; },
+          },
+        },
+        isThrottled: () => throttled,
+      };
+    };
 
-    function applyTabThrottling() {
-      for (const [id, tab] of tabs.entries()) {
-        const isForeground = id === activeTabId;
-        const isAgentWorking = tab.state.aiState === 'agent_working' || (agentWorkingRefs.get(id) || 0) > 0;
-        const shouldThrottle = !isForeground && !isAgentWorking;
-        if (tab.view) tab.view.webContents.throttled = shouldThrottle;
-      }
-    }
+    const tab1 = makeTab('tab-1', true);
+    const tab2 = makeTab('tab-2', false);
+    const host = Object.create(NativeTabHost.prototype) as {
+      isDisposed: boolean;
+      activeTabId: string;
+      tabs: Map<string, unknown>;
+      automationHost: { agentWorkingRefs: Map<string, number> };
+      applyTabThrottling: () => void;
+    };
+    host.isDisposed = false;
+    host.activeTabId = 'tab-2';
+    host.tabs = new Map([['tab-1', tab1], ['tab-2', tab2]]);
+    host.automationHost = { agentWorkingRefs: new Map<string, number>() };
 
     // Initial state: Tab 1 throttled (background), Tab 2 unthrottled (foreground)
-    applyTabThrottling();
-    assert.strictEqual(tabs.get('tab-1')!.view!.webContents.throttled, true, 'Tab 1 initially throttled');
-    assert.strictEqual(tabs.get('tab-2')!.view!.webContents.throttled, false, 'Tab 2 unthrottled');
+    host.applyTabThrottling();
+    assert.strictEqual(tab1.isThrottled(), true, 'Tab 1 initially throttled');
+    assert.strictEqual(tab2.isThrottled(), false, 'Tab 2 unthrottled');
 
-    // Agent starts working on Tab 1
-    tabs.get('tab-1')!.state.aiState = 'agent_working';
-    applyTabThrottling();
-    assert.strictEqual(tabs.get('tab-1')!.view!.webContents.throttled, false, 'Tab 1 dynamically unthrottled during agent run');
+    // Sticky visual aiState alone must NOT unthrottle a background tab
+    tab1.state.aiState = 'agent_working';
+    host.applyTabThrottling();
+    assert.strictEqual(tab1.isThrottled(), true, 'Sticky aiState alone keeps background Tab 1 throttled');
 
-    // Agent finishes working on Tab 1
-    tabs.get('tab-1')!.state.aiState = 'idle';
-    applyTabThrottling();
-    assert.strictEqual(tabs.get('tab-1')!.view!.webContents.throttled, true, 'Tab 1 re-throttled immediately after agent settles');
+    // In-flight ref-counted agent operation starts on Tab 1
+    host.automationHost.agentWorkingRefs.set('tab-1', 1);
+    host.applyTabThrottling();
+    assert.strictEqual(tab1.isThrottled(), false, 'Tab 1 dynamically unthrottled during in-flight agent ref');
+
+    // In-flight ref finishes even while sticky visual aiState stays active
+    host.automationHost.agentWorkingRefs.delete('tab-1');
+    host.applyTabThrottling();
+    assert.strictEqual(tab1.isThrottled(), true, 'Tab 1 re-throttled immediately after in-flight ref clears');
   });
 
   it('4. RT-03 Differential Generation Fencing: Passive reads auto-sync while interactive writes fail-close on HMR', async () => {

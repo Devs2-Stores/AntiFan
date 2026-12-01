@@ -495,12 +495,16 @@ describe('Phase 2 Agent-Plane Authority Contract Regressions', () => {
   // 3. BACKGROUND CAPTURE PRESERVATION CONTRACT
   // =========================================================================
   describe('3. Background Capture Preservation', () => {
-    it('NativeTabHost.applyTabThrottling keeps backgroundThrottling disabled for working agent tabs', () => {
-      const host = createMockTabHost();
+    it('NativeTabHost.applyTabThrottling keeps backgroundThrottling disabled only for foreground and in-flight working agent tabs', () => {
+      const host = createMockTabHost() as TestTabHost & {
+        automationHost?: { agentWorkingRefs: Map<string, number> };
+      };
+      host.automationHost = { agentWorkingRefs: new Map([['tab-agent', 1]]) };
 
       const userFgWc = createMockWebContents();
       const userBgWc = createMockWebContents();
       const workingAgentWc = createMockWebContents();
+      const stickyTailWc = createMockWebContents();
 
       const userFgTab: MockTabRecord = {
         state: { id: 'tab-user-fg', url: 'https://example.com/fg', title: 'Foreground User Tab', isLoading: false, canGoBack: false, canGoForward: false, crashed: false, zoomFactor: 1, devicePresetId: 'responsive' },
@@ -517,10 +521,16 @@ describe('Phase 2 Agent-Plane Authority Contract Regressions', () => {
         focusedPane: 'desktop',
         view: { webContents: workingAgentWc },
       };
+      const stickyTailTab: MockTabRecord = {
+        state: { id: 'tab-sticky', url: 'https://example.com/sticky', title: 'Sticky Tail Tab', isLoading: false, canGoBack: false, canGoForward: false, crashed: false, zoomFactor: 1, devicePresetId: 'responsive', ephemeral: true, aiState: 'agent_working' },
+        focusedPane: 'desktop',
+        view: { webContents: stickyTailWc },
+      };
 
       host.tabs.set('tab-user-fg', userFgTab);
       host.tabs.set('tab-user-bg', userBgTab);
       host.tabs.set('tab-agent', workingAgentTab);
+      host.tabs.set('tab-sticky', stickyTailTab);
       host.activeTabId = 'tab-user-fg';
 
       // Run applyTabThrottling
@@ -532,12 +542,15 @@ describe('Phase 2 Agent-Plane Authority Contract Regressions', () => {
       // 2. Background user tab: throttled (true)
       assert.strictEqual(userBgWc.throttlingHistory[userBgWc.throttlingHistory.length - 1], true, 'Background user tab should have backgroundThrottling: true');
 
-      // 3. Working agent tab: MUST keep backgroundThrottling disabled (false)
-      assert.strictEqual(workingAgentWc.throttlingHistory[workingAgentWc.throttlingHistory.length - 1], false, 'Working agent tab must have backgroundThrottling: false');
+      // 3. In-flight working agent tab (agentWorkingRefs > 0): MUST keep backgroundThrottling disabled (false)
+      assert.strictEqual(workingAgentWc.throttlingHistory[workingAgentWc.throttlingHistory.length - 1], false, 'In-flight working agent tab must have backgroundThrottling: false');
       assert.ok(
         !workingAgentWc.throttlingHistory.includes(true),
-        'Working agent tab must NEVER have backgroundThrottling set to true'
+        'In-flight working agent tab must NEVER have backgroundThrottling set to true'
       );
+
+      // 4. Sticky visual tail only (aiState === 'agent_working' with zero refs): MUST throttle (true)
+      assert.strictEqual(stickyTailWc.throttlingHistory[stickyTailWc.throttlingHistory.length - 1], true, 'Sticky visual aiState tail alone must remain throttled');
     });
 
     it('TabDevToolsHost.captureScreenshot for a background agent tab never switches or foregrounds it', async () => {

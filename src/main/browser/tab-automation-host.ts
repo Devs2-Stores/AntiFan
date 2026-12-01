@@ -413,10 +413,13 @@ export class TabAutomationHost {
   public beginTabAgentWorking(tabId: string): void {
     const target = this.ctx.getTabRecord(tabId);
     if (!target) return;
-    this.agentWorkingRefs.set(tabId, (this.agentWorkingRefs.get(tabId) || 0) + 1);
+    const prevRefs = this.agentWorkingRefs.get(tabId) || 0;
+    this.agentWorkingRefs.set(tabId, prevRefs + 1);
     if (target.state.aiState !== 'agent_working') {
       target.state.aiState = 'agent_working';
       this.ctx.broadcastState();
+    }
+    if (prevRefs === 0) {
       this.ctx.applyTabThrottling?.();
     }
     this.activateAgentVisualGlow(tabId);
@@ -445,10 +448,12 @@ export class TabAutomationHost {
       if (target?.state.aiState === 'agent_working') {
         target.state.aiState = 'idle';
         this.ctx.broadcastState();
-        this.ctx.applyTabThrottling?.();
       }
       this.deactivateAgentVisualGlow(tabId);
     }
+    // Re-evaluate throttling unconditionally once in-flight refs drop to zero so a sticky
+    // visual timer never keeps a hidden renderer unthrottled past the operation itself.
+    this.ctx.applyTabThrottling?.();
   }
 
   public async withTabAgentWorking<T>(tabId: string, action: () => Promise<T>): Promise<T> {
@@ -468,7 +473,6 @@ export class TabAutomationHost {
 
     tab.state.aiState = 'agent_working';
     this.ctx.broadcastState();
-    this.ctx.applyTabThrottling?.();
     this.activateAgentVisualGlow(targetId);
 
     const existingTimer = this.agentWorkingTimers.get(targetId);
@@ -480,7 +484,6 @@ export class TabAutomationHost {
         if (current?.state.aiState === 'agent_working') {
           current.state.aiState = 'idle';
           this.ctx.broadcastState();
-          this.ctx.applyTabThrottling?.();
         }
         this.deactivateAgentVisualGlow(targetId);
       }
@@ -497,7 +500,6 @@ export class TabAutomationHost {
     if (!tab) return;
     tab.state.aiState = aiState;
     this.ctx.broadcastState();
-    this.ctx.applyTabThrottling?.();
   }
   public clearAllAgentWorking(): void {
     for (const [, timer] of this.agentWorkingTimers.entries()) {

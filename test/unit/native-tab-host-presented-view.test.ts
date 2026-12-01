@@ -756,6 +756,151 @@ describe('Background throttling never reaches a view outside the window', () => 
     assert.strictEqual(cThrottled(), true, 'released, it is throttled again');
     assert.deepStrictEqual(log, ['c:false:attached', 'c:true:attached'], 'the pass itself never re-throttled the held pane');
   });
+
+  it('sticky markTabAgentWorking 5s tail and setTabAiState never unthrottle a hidden tab', () => {
+    mock.timers.enable({ apis: ['setTimeout'] });
+    try {
+      const a = createTestTab('a');
+      const bg = createTestTab('bg');
+      const { host, children } = createPresentedHost({ tabs: [a, bg], activeTabId: 'a', attached: [a.tab.view] });
+      delete host.applyTabThrottling;
+      const log: string[] = [];
+      recordThrottling(a, children, log, false);
+      const bgThrottled = recordThrottling(bg, children, log, true);
+
+      host.markTabAgentWorking('bg', 5000);
+      assert.strictEqual(bg.tab.state.aiState, 'agent_working');
+      assert.strictEqual(bgThrottled(), true, 'sticky visual timer must keep hidden tab throttled');
+
+      host.setTabAiState('bg', 'agent_working');
+      assert.strictEqual(bgThrottled(), true, 'setTabAiState must not unthrottle a hidden tab');
+
+      mock.timers.tick(5000);
+      assert.strictEqual(bg.tab.state.aiState, 'idle');
+      assert.strictEqual(bgThrottled(), true, 'hidden tab stays throttled after timer expiry');
+      assert.deepStrictEqual(log, [], 'no throttling calls reach the detached hidden tab');
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it('in-flight ref-counted work unthrottles and re-throttles immediately despite an active sticky 5s tail', async () => {
+    mock.timers.enable({ apis: ['setTimeout'] });
+    try {
+      const a = createTestTab('a');
+      const bg = createTestTab('bg');
+      const { host, children } = createPresentedHost({ tabs: [a, bg], activeTabId: 'a', attached: [a.tab.view] });
+      delete host.applyTabThrottling;
+      const log: string[] = [];
+      recordThrottling(a, children, log, false);
+      const bgThrottled = recordThrottling(bg, children, log, true);
+
+      host.markTabAgentWorking('bg', 5000);
+      assert.strictEqual(bg.tab.state.aiState, 'agent_working');
+      assert.strictEqual(bgThrottled(), true);
+
+      let duringOp: boolean | undefined;
+      await host.withTabAgentWorking('bg', async () => {
+        duringOp = bgThrottled();
+      });
+
+      assert.strictEqual(duringOp, false, 'in-flight work unthrottles even when sticky aiState was already set');
+      assert.strictEqual(bgThrottled(), true, 'endTabAgentWorking re-throttles immediately while sticky timer still runs');
+      assert.strictEqual(bg.tab.state.aiState, 'agent_working', 'visual badge stays active for the sticky timer');
+      assert.deepStrictEqual(log, ['bg:false:detached', 'bg:true:detached']);
+
+      log.length = 0;
+      mock.timers.tick(5000);
+      assert.strictEqual(bg.tab.state.aiState, 'idle');
+      assert.deepStrictEqual(log, [], 'sticky timer expiry makes no throttling call');
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it('lingering read-burst holds re-throttle immediately after action/withTabAgentWorking while still attached', async () => {
+    mock.timers.enable({ apis: ['setTimeout'] });
+    try {
+      const a = createTestTab('a');
+      const bg = createTestTab('bg');
+      const { host, children } = createPresentedHost({ tabs: [a, bg], activeTabId: 'a', attached: [a.tab.view] });
+      delete host.applyTabThrottling;
+      host.layOutDetachedView = () => {};
+      const log: string[] = [];
+      recordThrottling(a, children, log, false);
+      const bgThrottled = recordThrottling(bg, children, log, true);
+
+      // Standalone linger hold: re-throttles as soon as linger is armed, before detach.
+      await host.runWithAttachedTabView(bg.tab.view, async () => {
+        assert.strictEqual(bgThrottled(), false);
+      }, false, { lingerMs: 750 });
+      assert.strictEqual(host.isTabViewAttached(bg.tab.view), true, 'view lingers attached for burst reuse');
+      assert.strictEqual(bgThrottled(), true, 'idle lingering pane is throttled');
+      host.applyTabThrottling();
+      assert.strictEqual(bgThrottled(), true, 'throttling pass keeps idle lingering pane throttled');
+      mock.timers.tick(750);
+      assert.deepStrictEqual(children, [a.tab.view]);
+      assert.deepStrictEqual(log, ['bg:false:attached', 'bg:true:attached']);
+
+      // Wrapped in withTabAgentWorking (evalJs/getDom path): unthrottles once, re-throttles
+      // on endTabAgentWorking while lingering attached, and makes zero detached calls on timer expiry.
+      log.length = 0;
+      await host.withTabAgentWorking('bg', () =>
+        host.runWithAttachedTabView(bg.tab.view, async () => {
+          assert.strictEqual(bgThrottled(), false);
+        }, false, { lingerMs: 750 })
+      );
+      assert.strictEqual(host.isTabViewAttached(bg.tab.view), true);
+      assert.strictEqual(bgThrottled(), true, 're-throttled once withTabAgentWorking settled');
+      mock.timers.tick(750);
+      assert.deepStrictEqual(children, [a.tab.view]);
+      assert.strictEqual(bgThrottled(), true);
+      assert.ok(log.every((entry) => !entry.endsWith(':detached') || entry === 'bg:false:detached'), 'no re-throttle call occurs after linger detaches');
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it('capture-style non-linger hold inside withTabAgentWorking throttles before detaching', async () => {
+    const a = createTestTab('a');
+    const bg = createTestTab('bg');
+    const { host, children } = createPresentedHost({ tabs: [a, bg], activeTabId: 'a', attached: [a.tab.view] });
+    delete host.applyTabThrottling;
+    host.layOutDetachedView = () => {};
+    const log: string[] = [];
+    recordThrottling(a, children, log, false);
+    const bgThrottled = recordThrottling(bg, children, log, true);
+
+    await host.withTabAgentWorking('bg', () =>
+      host.runWithAttachedTabView(bg.tab.view, async () => {
+        assert.strictEqual(bgThrottled(), false);
+      })
+    );
+
+    assert.strictEqual(bgThrottled(), true);
+    assert.deepStrictEqual(children, [a.tab.view]);
+    assert.strictEqual(log[log.length - 1], 'bg:true:attached', 'release throttled the view before removing it from contentView');
+  });
+
+  it('switching away from a held active tab throttles the outgoing view before detaching on release', async () => {
+    const a = createTestTab('a');
+    const b = createTestTab('b');
+    const { host, children } = createPresentedHost({ tabs: [a, b], activeTabId: 'a', attached: [a.tab.view] });
+    delete host.applyTabThrottling;
+    host.layOutDetachedView = () => {};
+    const log: string[] = [];
+    const aThrottled = recordThrottling(a, children, log, false);
+    recordThrottling(b, children, log, true);
+
+    await host.runWithAttachedTabView(a.tab.view, async () => {
+      assert.strictEqual(host.switchTab('b'), true);
+    });
+
+    assert.strictEqual(aThrottled(), true);
+    assert.deepStrictEqual(children, [b.tab.view]);
+    assert.ok(log.includes('a:true:attached'), 'the outgoing tab was throttled before detachment');
+    assert.ok(!log.some((entry) => entry.startsWith('a:') && entry.endsWith(':detached')), 'no throttling call reached the detached view');
+  });
 });
 
 describe('A burst of read-only commands on a background tab shares one attach', () => {

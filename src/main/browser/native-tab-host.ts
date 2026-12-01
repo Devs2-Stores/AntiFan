@@ -6487,6 +6487,18 @@ export class NativeTabHost extends EventEmitter {
   }
 
   /**
+   * True only while a runWithAttachedTabView action is actively executing, not during
+   * an idle read-burst linger. Detach sweeps keep using isTemporarilyAttachedView so
+   * lingering views stay attached across burst reads, while throttling exempts only
+   * active holds.
+   */
+  private isActivelyHeldTabView(view: WebContentsView | null | undefined): boolean {
+    if (!view || !this.temporaryViewAttachCounts) return false;
+    const state = this.temporaryViewAttachCounts.get(view);
+    return Boolean(state && state.count > 0 && state.lingerTimer === undefined);
+  }
+
+  /**
    * Ends the linger a read-only command left on a view, when the tab that owns the view is closed or
    * the host is torn down: the timer would otherwise fire later against a view that is gone, and
    * detach or re-assert a window that has moved on. The view leaves the window here, as it must
@@ -6593,10 +6605,9 @@ export class NativeTabHost extends EventEmitter {
       return await action();
     } finally {
       mark = markSwitchStep(steps, 'action', mark);
-      this.setWebContentsThrottling(wc, wasThrottled);
-      mark = markSwitchStep(steps, 'restoreThrottle', mark);
       const current = this.temporaryViewAttachCounts.get(view);
       const lingerMs = options.lingerMs;
+      const indexed = wc ? this.tabByWebContents?.get(wc) : undefined;
       if (current && current.count === 1 && typeof lingerMs === 'number' && lingerMs > 0 && !this.isDisposed) {
         const timer = setTimeout(() => {
           current.lingerTimer = undefined;
@@ -6604,7 +6615,16 @@ export class NativeTabHost extends EventEmitter {
         }, lingerMs);
         timer.unref?.();
         current.lingerTimer = timer;
+        // Re-evaluate after arming lingerTimer so an idle lingering pane re-throttles
+        // while still attached instead of painting through the linger window.
+        const allowed = indexed ? this.backgroundThrottlingFor(indexed.tabId, indexed.tab) : wasThrottled;
+        this.setWebContentsThrottling(wc, allowed);
+        mark = markSwitchStep(steps, 'restoreThrottle', mark);
       } else if (current) {
+        // When dropping the last hold without a linger, releaseTemporaryAttach throttles
+        // non-active views while still in the window (before removeChildView). Nested
+        // holds stay unthrottled until the outermost hold releases.
+        mark = markSwitchStep(steps, 'restoreThrottle', mark);
         this.releaseTemporaryAttach(view, current, steps);
       }
       if (steps) {
@@ -6632,6 +6652,10 @@ export class NativeTabHost extends EventEmitter {
     // detach a temporarily-held view — and skipping the detach here is what leaves
     // a second full-size pane painted over the tab the user is looking at.
     if (!isActiveView) {
+      // Always throttle a non-active pane before detaching it from the window:
+      // detaching while unthrottled and toggling true afterwards leaves the hidden
+      // renderer reporting visible with unthrottled timers under the occlusion switches.
+      this.setWebContentsThrottling(this.liveViewContents(view), true);
       try {
         if (this.shell.window && (typeof this.shell.window.isDestroyed !== 'function' || !this.shell.window.isDestroyed()) && this.shell.window.contentView && this.isTabViewAttached(view)) {
           this.shell.window.contentView.removeChildView(view);
@@ -9570,17 +9594,15 @@ export class NativeTabHost extends EventEmitter {
   }
 
   /**
-   * Whether Chromium may throttle a tab's panes. Only the presented tab and a tab
-   * an agent is operating on (RT-02 in-flight exemption) run unthrottled; once the agent goes
-   * idle the tab is throttled again to conserve CPU/RAM.
+   * Whether Chromium may throttle a tab's panes. Only the presented tab, a tab with an
+   * in-flight ref-counted agent operation, or a pane actively held by runWithAttachedTabView
+   * runs unthrottled. Sticky visual aiState tails and idle read-burst lingers keep hidden
+   * tabs throttled.
    */
   private backgroundThrottlingFor(id: string, tab: NativeTabRecord): boolean {
-    const isAgentWorking = tab.state.aiState === 'agent_working' || (this.automationHost?.agentWorkingRefs.get(id) || 0) > 0;
-    // A pane held by runWithAttachedTabView is mid-measurement. This pass runs whenever an
-    // agent action starts or ends, so without the exemption the end of one click inside a held
-    // interaction re-throttled the pane and froze the transition the next read was waiting on.
-    const held = this.isTemporarilyAttachedView(tab.view) || this.isTemporarilyAttachedView(tab.mobileView);
-    return id !== this.activeTabId && !isAgentWorking && !held;
+    const hasInFlightWork = (this.automationHost?.agentWorkingRefs.get(id) || 0) > 0;
+    const held = this.isActivelyHeldTabView(tab.view) || this.isActivelyHeldTabView(tab.mobileView);
+    return id !== this.activeTabId && !hasInFlightWork && !held;
   }
 
   private readBackgroundThrottling(wc: Electron.WebContents): boolean | undefined {
