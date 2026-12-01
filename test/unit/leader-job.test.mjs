@@ -49,6 +49,7 @@ function world() {
   env.ANTIFAN_LEADER_MAX_CPU = "100";
   env.LEADER_LEARN = "off";
   env.WORK_ROOT = path.join(root, "work");
+  env.OMP_CONFIG_FILE = path.join(root, "no-omp", "config.yml");
   return { root, jobs, runs, env };
 }
 

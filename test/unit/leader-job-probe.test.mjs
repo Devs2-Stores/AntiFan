@@ -45,6 +45,7 @@ function world() {
   env.LEADER_JOBS_ROOT = jobs;
   env.LEADER_LEARN = "off";
   env.WORK_ROOT = path.join(root, "work");
+  env.OMP_CONFIG_FILE = path.join(root, "no-omp", "config.yml");
   env.LEADER_RUNS_DIR = runs;
   env.ANTIFAN_TERMINAL_SESSION_ID = "terminal-1";
   env.ANTIFAN_LEADER_MIN_FREE_MB = "0";

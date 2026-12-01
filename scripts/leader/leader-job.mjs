@@ -59,6 +59,7 @@ import { checkIdempotentRequest, recordRequest, showRequest } from "./request-le
 import { buildUnblockedEvent, enrichNeedsMeBoard, findReadyJobs, watchDepUnblock } from "./job-ready.mjs";
 import { applyQuestionsToBoard, collectPendingQuestions, EXIT_QUESTION, formatQuestionEvent, listPendingQuestions, nextWaitWake, readQuestionFile, validateQuestionId, validateReplyChoice, writeAnswerAtomic } from "./worker-questions.mjs";
 import { buildAgyResumeLine, buildOmpResumeInput, defaultAgyDataDir, resolveResumeTarget } from "./worker-resume.mjs";
+import { buildOmpLaunchCommand, prepareWorkerMcpOverlay } from "./worker-mcp-diet.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
@@ -1815,6 +1816,7 @@ async function cmdDispatch(flags) {
   if (isAgy && !headless) markAgyWorkerInRegistry(worker);
   const dispatchedAt = Date.now();
   let launcherPath = null;
+  let mcpDiet = null;
   let input;
   let headlessInfo = null;
   if (headless) {
@@ -1867,9 +1869,15 @@ async function cmdDispatch(flags) {
       fs.writeFileSync(launcherPath, `\uFEFF${psBody}`, "utf8");
       input = `& "${launcherPath}"\r`;
     } else {
+      mcpDiet = prepareWorkerMcpOverlay({ dir, round: n, configFile, cwd: themeCwd });
       input = resumeTarget
-        ? buildOmpResumeInput({ transcriptPath: resumeTarget.transcriptPath, model: choice.model, effort: choice.effort, promptPath })
-        : `omp --model ${choice.model} --thinking ${choice.effort} "@${promptPath}"\r`;
+        ? buildOmpResumeInput({ transcriptPath: resumeTarget.transcriptPath, model: choice.model, effort: choice.effort, promptPath, configPath: mcpDiet?.configPath ?? null })
+        : buildOmpLaunchCommand({
+            model: choice.model,
+            effort: choice.effort,
+            promptPath,
+            configPath: mcpDiet?.configPath ?? null,
+          });
     }
   } else {
     input = `${followupText}\r`;
@@ -1943,6 +1951,7 @@ async function cmdDispatch(flags) {
     ...(headlessInfo ? { headless: headlessInfo, cli } : { input }),
     ...(launcherPath ? { launcherPath } : {}),
     ...(resumeTarget ? { resumedFrom: resumeTarget.resumedFrom, resumeTranscript: resumeTarget.transcriptPath } : {}),
+    ...(mcpDiet ? { ompConfigPath: mcpDiet.configPath, disabledMcpServers: mcpDiet.disabledMcpServers } : {}),
     ...(agyTrust?.added?.length ? { trustedWorkspacesAdded: agyTrust.added } : {}),
     ...(mode === "followup" ? { message: followupText } : {}),
     promptPath,
@@ -2051,7 +2060,7 @@ function agyLastActivityAt(dir, round, reportInfo) {
   const promptName = typeof round.promptPath === "string" ? path.basename(round.promptPath) : null;
   try {
     for (const name of fs.readdirSync(dir)) {
-      if (name === "job.json" || name.startsWith("job.json.tmp-") || name === "snapshot-before.csv" || name.endsWith(".prompt.md") || /^launch-r\d+\.ps1$/.test(name) || name === promptName) continue;
+      if (name === "job.json" || name.startsWith("job.json.tmp-") || name === "snapshot-before.csv" || name.endsWith(".prompt.md") || /^launch-r\d+\.ps1$/.test(name) || /^omp-mcp-r\d+\.yml$/.test(name) || name === promptName) continue;
       try {
         const st = fs.statSync(path.join(dir, name));
         if (st.isFile() && st.mtimeMs > latest) latest = st.mtimeMs;

@@ -95,8 +95,9 @@ export function findAgyConversation(agyDataDir, promptPath, { afterMs = 0 } = {}
 }
 
 /** Build the shell command line that resumes an OMP transcript in a fresh pane with a follow-up prompt. */
-export function buildOmpResumeInput({ transcriptPath, model, effort, promptPath }) {
-  return `omp --resume "${fwd(transcriptPath)}" --model ${model} --thinking ${effort} "@${fwd(promptPath)}"\r`;
+export function buildOmpResumeInput({ transcriptPath, model, effort, promptPath, configPath = null }) {
+  const configFlag = configPath ? ` --config "${configPath}"` : "";
+  return `omp --resume "${fwd(transcriptPath)}" --model ${model} --thinking ${effort}${configFlag} "@${fwd(promptPath)}"\r`;
 }
 
 /** Build the PowerShell invocation line that resumes an Agy conversation in a fresh pane. */
