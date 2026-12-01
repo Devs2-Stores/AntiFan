@@ -318,6 +318,33 @@ export interface BridgeMintTargetResolution {
 
 export type BridgeMintHostResolver = (opts: BridgeMintTargetRequest) => Promise<BridgeMintTargetResolution | undefined>;
 
+const LEGACY_TERMINAL_RPC_METHODS = new Set([
+  'toggleSidebar',
+  'antifan.toggleSidebar',
+  'terminalInput',
+  'antifan.terminalInput',
+  'terminalSendKey',
+  'antifan.terminalSendKey',
+  'terminalListSessions',
+  'antifan.terminalListSessions',
+  'getTerminalSessions',
+  'antifan.getTerminalSessions',
+  'terminalGetFullBuffer',
+  'antifan.terminalGetFullBuffer',
+  'terminalSwitchSession',
+  'antifan.terminalSwitchSession',
+  'terminalNewSession',
+  'antifan.terminalNewSession',
+  'terminalCloseSession',
+  'antifan.terminalCloseSession',
+  'terminalRenameSession',
+  'antifan.terminalRenameSession',
+  'terminalRestart',
+  'antifan.terminalRestart',
+  'terminalResize',
+  'antifan.terminalResize',
+]);
+
 export class BridgeServer {
   private static instance: BridgeServer | null = null;
   private wss: WebSocketServer | null = null;
@@ -345,6 +372,7 @@ export class BridgeServer {
   private readonly runtimeBindingProvider?: () => RuntimeBinding;
   private readonly attachmentRegistry?: AttachmentRegistry;
   private controlPlaneRuntime?: ControlPlaneRuntime;
+  private terminalDisabled = false;
   private readonly clientCongestion: WeakMap<WebSocket, BridgeCongestionState> = new WeakMap();
   private drainTimer: NodeJS.Timeout | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
@@ -463,6 +491,9 @@ export class BridgeServer {
   }
   public setControlPlane(controlPlane: ControlPlaneRuntime): void {
     this.controlPlaneRuntime = controlPlane;
+  }
+  public setTerminalDisabled(disabled: boolean): void {
+    this.terminalDisabled = disabled;
   }
   public setCloseAdmission(admission?: PageCloseAdmission): void {
     this.closeAdmission = admission;
@@ -2646,6 +2677,20 @@ export class BridgeServer {
           respond(false, { code: 'TERMINAL_FORBIDDEN', message: 'Access to agent-owned terminal is forbidden' }, 'TERMINAL_FORBIDDEN: Access to agent-owned terminal is forbidden');
           return;
         }
+      }
+
+      if (this.terminalDisabled && LEGACY_TERMINAL_RPC_METHODS.has(method)) {
+        const isToggle = method === 'toggleSidebar' || method === 'antifan.toggleSidebar';
+        respond(
+          false,
+          {
+            code: 'TERMINAL_DISABLED',
+            ...(isToggle ? { isOpen: false } : {}),
+            message: 'Terminal manager is disabled (--no-terminal / ANTIFAN_NO_TERMINAL=1)',
+          },
+          'TERMINAL_DISABLED: Terminal manager is disabled (--no-terminal / ANTIFAN_NO_TERMINAL=1)',
+        );
+        return;
       }
 
       switch (method) {
