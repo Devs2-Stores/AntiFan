@@ -1513,7 +1513,7 @@ test("a worker's scoped shopify push is refused while a flag-equivalent environm
   }
 });
 
-test("the user's own session and a worker's help or list calls need no Shopify probe", async () => {
+test("universal theme CLI gates hold outside a worker session too while help or list calls need no Shopify probe", async () => {
   const root = makeThemeWorkspace();
   const stub = installShopifyStub({ themes: [DEMO("live")] });
   try {
@@ -1522,7 +1522,9 @@ test("the user's own session and a worker's help or list calls need no Shopify p
       assert.equal(await runBash(root, "sess-shopify-list", "shopify theme list --store demo-shop"), null);
     });
     await asTerminal(false, async () => {
-      assert.equal(await runBash(root, "sess-shopify-user", "shopify theme push --live"), null);
+      const refused = await runBash(root, "sess-shopify-user", "shopify theme push --live");
+      assert.equal(refused?.block, true);
+      assert.ok(refused.reason.startsWith("REFUSED_THEME_PUSH_LIVE:"), refused.reason);
     });
     assert.equal(stub.recorded().length, 0);
   } finally {
@@ -1531,7 +1533,7 @@ test("the user's own session and a worker's help or list calls need no Shopify p
   }
 });
 
-test("theme reads in a worker and every theme command outside a worker pass without a probe", async () => {
+test("theme reads pass without a probe and theme push without --nodelete is refused in every session", async () => {
   const root = makeThemeWorkspace();
   bindShop(root);
   const stub = installInfoStub({ role: "main" });
@@ -1554,7 +1556,9 @@ test("theme reads in a worker and every theme command outside a worker pass with
       }
     });
     await asTerminal(false, async () => {
-      assert.equal(await runBash(root, "sess-user", "hrv theme push"), null, "the user's own sessions are not gated");
+      const refused = await runBash(root, "sess-user", "hrv theme push");
+      assert.equal(refused?.block, true);
+      assert.ok(refused.reason.startsWith("REFUSED_THEME_PUSH_NODELETE:"), refused.reason);
     });
     assert.equal(stub.recorded().length, 0);
   } finally {
@@ -1563,7 +1567,7 @@ test("theme reads in a worker and every theme command outside a worker pass with
   }
 });
 
-test("a worker's eval cell that runs the theme CLI is refused; other eval cells and non-workers pass", async () => {
+test("eval cells that run the theme CLI are refused in every session; other eval cells pass", async () => {
   const root = makeThemeWorkspace();
   bindShop(root);
   const stub = installInfoStub({ role: "unpublished" });
@@ -1590,7 +1594,9 @@ test("a worker's eval cell that runs the theme CLI is refused; other eval cells 
     });
     await asTerminal(false, async () => {
       const code = 'import subprocess\nsubprocess.run(["hrv", "theme", "push"])';
-      assert.equal(await runTool(root, "sess-eval-user", "eval", { language: "py", code }), null, "the user's own sessions are not gated");
+      const refused = await runTool(root, "sess-eval-user", "eval", { language: "py", code });
+      assert.equal(refused?.block, true);
+      assert.ok(refused.reason.startsWith("REFUSED_THEME_VIA_EVAL:"), refused.reason);
     });
     assert.equal(stub.recorded().length, 0, "no hrv call reaches the CLI");
   } finally {
@@ -1599,7 +1605,7 @@ test("a worker's eval cell that runs the theme CLI is refused; other eval cells 
   }
 });
 
-test("a benign eval cell by a worker is allowed without reading the Leader registry", async () => {
+test("eval cells are checked without reading the Leader registry", async () => {
   const root = makeThemeWorkspace();
   try {
     await asTerminal(true, async () => {
@@ -1609,8 +1615,8 @@ test("a benign eval cell by a worker is allowed without reading the Leader regis
         assert.equal(verdict, null);
         assert.equal(counter.state.attempts, 0, "a cell that starts no process needs no registry read");
         const refused = await runTool(root, "sess-eval-refused", "eval", { language: "py", code: 'import os\nos.system("hrv theme push")' });
-        assert.equal(refused?.block, true, "a refusal still needs the registry, and still happens");
-        assert.equal(counter.state.attempts, 1);
+        assert.equal(refused?.block, true, "universal eval check refuses without reading registry");
+        assert.equal(counter.state.attempts, 0);
       } finally {
         counter.restore();
       }
@@ -1826,13 +1832,15 @@ for (const [label, prepare] of [
   ["a directory in place of the registry", (dir) => fs.mkdirSync(path.join(dir, "leader-terminals.json"))],
   ["a corrupt registry", (dir) => fs.writeFileSync(path.join(dir, "leader-terminals.json"), "{not json")],
 ]) {
-  test(`${label} names no worker, so the user's own theme commands are not gated`, async () => {
+  test(`${label} still enforces universal theme publish gate without probing the shop`, async () => {
     const root = makeThemeWorkspace();
     bindShop(root);
     const stub = installInfoStub({ role: "main" });
     try {
       await asTerminalWithConfig(prepare, async () => {
-        assert.equal(await runBash(root, `sess-registry-${label.replace(/\W+/g, "-")}`, "hrv theme publish 1"), null);
+        const refused = await runBash(root, `sess-registry-${label.replace(/\W+/g, "-")}`, "hrv theme publish 1");
+        assert.equal(refused?.block, true);
+        assert.ok(refused.reason.startsWith("REFUSED_THEME_REMOTE_OP:"), refused.reason);
       });
       assert.equal(stub.recorded().length, 0);
     } finally {
@@ -1866,20 +1874,22 @@ function failRegistryReads(failures, code) {
 }
 
 for (const code of ["EBUSY", "EPERM", "EACCES", "EMFILE"]) {
-  test(`a registry that stays locked (${code}) after two retries is treated as a worker`, async () => {
+  test(`Leader registry lock (${code}) retries before settling worker approval lookup`, async () => {
     const root = makeThemeWorkspace();
     bindShop(root);
     const stub = installInfoStub({ role: "unpublished" });
     try {
-      await asTerminal(false, async () => {
-        const lock = failRegistryReads(Infinity, code);
-        try {
-          const result = await runBash(root, `sess-locked-${code}`, "hrv theme publish 1");
-          assert.ok(result?.reason.startsWith("REFUSED_THEME_REMOTE_OP:"), result?.reason);
-          assert.equal(lock.state.attempts, 3, "one read and two retries");
-        } finally {
-          lock.restore();
-        }
+      await withDataRoot("lock-retry-", async () => {
+        await asTerminal(false, async () => {
+          const lock = failRegistryReads(Infinity, code);
+          try {
+            const result = await runBash(root, `sess-locked-${code}`, "hrv theme push --only a.liquid --nodelete");
+            assert.equal(result, null);
+            assert.equal(lock.state.attempts, 3, "one read and two retries");
+          } finally {
+            lock.restore();
+          }
+        });
       });
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
@@ -1888,26 +1898,28 @@ for (const code of ["EBUSY", "EPERM", "EACCES", "EMFILE"]) {
   });
 }
 
-test("a registry lock that clears within the retries is decided by the file; other read errors are not retried", async () => {
+test("Leader registry lock that clears within retries succeeds; non-lock read error does not retry", async () => {
   const root = makeThemeWorkspace();
   bindShop(root);
   const stub = installInfoStub({ role: "unpublished" });
   try {
-    await asTerminal(false, async () => {
-      const lock = failRegistryReads(1, "EBUSY");
-      try {
-        assert.equal(await runBash(root, "sess-lock-clears", "hrv theme publish 1"), null, "the file says this is no worker");
-        assert.equal(lock.state.attempts, 2);
-      } finally {
-        lock.restore();
-      }
-      const broken = failRegistryReads(Infinity, "EIO");
-      try {
-        assert.equal(await runBash(root, "sess-lock-eio", "hrv theme publish 1"), null, "EIO is not a lock error");
-        assert.equal(broken.state.attempts, 1);
-      } finally {
-        broken.restore();
-      }
+    await withDataRoot("lock-clear-", async () => {
+      await asTerminal(false, async () => {
+        const lock = failRegistryReads(1, "EBUSY");
+        try {
+          assert.equal(await runBash(root, "sess-lock-clears", "hrv theme push --only a.liquid --nodelete"), null);
+          assert.equal(lock.state.attempts, 2);
+        } finally {
+          lock.restore();
+        }
+        const broken = failRegistryReads(Infinity, "EIO");
+        try {
+          assert.equal(await runBash(root, "sess-lock-eio", "hrv theme push --only a.liquid --nodelete"), null);
+          assert.equal(broken.state.attempts, 1);
+        } finally {
+          broken.restore();
+        }
+      });
     });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -1916,10 +1928,10 @@ test("a registry lock that clears within the retries is decided by the file; oth
 });
 
 // ---------------------------------------------------------------------------
-// A call the guard cannot read, in an AntiFan terminal
+// A call the guard cannot read, in any session
 // ---------------------------------------------------------------------------
 
-test("a call the guard cannot read is refused for a Leader worker that names the theme CLI, and only for a worker", async () => {
+test("a call the guard cannot read is refused when it names the theme CLI or fails input read in any session", async () => {
   const root = makeThemeWorkspace();
   const unreadableContext = {
     cwd: root,
@@ -1958,7 +1970,6 @@ test("a call the guard cannot read is refused for a Leader worker that names the
       const hostile = await hook.emit("tool_call", hostileInput, ctx);
       assert.equal(hostile.length, 1, "an unreadable bash call in a worker is not cleared");
       assert.ok(hostile[0].reason.startsWith("REFUSED_GUARD_ERROR:"), hostile[0].reason);
-      assert.ok(hostile[0].reason.includes("Leader worker"), hostile[0].reason);
       const row = readLog(root, "sess-unreadable-input").at(-1);
       assert.deepEqual([row.decision, row.code, row.tool], ["block", "REFUSED_GUARD_ERROR", "bash"]);
 
@@ -1972,20 +1983,34 @@ test("a call the guard cannot read is refused for a Leader worker that names the
       assert.deepEqual(unrelated, [], "a call that names no theme CLI is not caught by this rule");
     });
 
-    // A terminal that is not a worker's (the user's own OMP, or a Leader) is never held to it.
     await asTerminal(false, async () => {
       const { hook, ctx } = await unscopedHook("sess-unreadable-user");
-      assert.deepEqual(await hook.emit("tool_call", hostileInput, ctx), []);
-      assert.deepEqual(await emitNamed("sess-unreadable-user-ctx"), []);
+      const hostileUser = await hook.emit("tool_call", hostileInput, ctx);
+      assert.equal(hostileUser.length, 1);
+      assert.ok(hostileUser[0].reason.startsWith("REFUSED_GUARD_ERROR:"), hostileUser[0].reason);
+      const namedUser = await emitNamed("sess-unreadable-user-ctx");
+      assert.equal(namedUser.length, 1);
+      assert.ok(namedUser[0].reason.startsWith("REFUSED_GUARD_ERROR:"), namedUser[0].reason);
+      const unrelatedUser = await unscopedHook("sess-unreadable-user-ls").then(({ hook: h }) =>
+        h.emit("tool_call", { toolName: "bash", input: { command: "ls" } }, unreadableContext),
+      );
+      assert.deepEqual(unrelatedUser, []);
     });
 
-    // Outside an AntiFan terminal there is nothing to enforce.
     const ambientTerminal = process.env.ANTIFAN_TERMINAL_SESSION_ID;
     delete process.env.ANTIFAN_TERMINAL_SESSION_ID;
     try {
-      assert.deepEqual(await emitNamed("sess-unreadable-no-terminal"), []);
+      const namedNoTerm = await emitNamed("sess-unreadable-no-terminal");
+      assert.equal(namedNoTerm.length, 1);
+      assert.ok(namedNoTerm[0].reason.startsWith("REFUSED_GUARD_ERROR:"), namedNoTerm[0].reason);
       const { hook: outsideHook, ctx: outsideCtx } = await unscopedHook("sess-unreadable-input-no-terminal");
-      assert.deepEqual(await outsideHook.emit("tool_call", hostileInput, outsideCtx), []);
+      const hostileNoTerm = await outsideHook.emit("tool_call", hostileInput, outsideCtx);
+      assert.equal(hostileNoTerm.length, 1);
+      assert.ok(hostileNoTerm[0].reason.startsWith("REFUSED_GUARD_ERROR:"), hostileNoTerm[0].reason);
+      const unrelatedNoTerm = await unscopedHook("sess-unreadable-ls-no-terminal").then(({ hook: h }) =>
+        h.emit("tool_call", { toolName: "bash", input: { command: "ls" } }, unreadableContext),
+      );
+      assert.deepEqual(unrelatedNoTerm, []);
     } finally {
       if (ambientTerminal !== undefined) process.env.ANTIFAN_TERMINAL_SESSION_ID = ambientTerminal;
     }
@@ -2137,7 +2162,9 @@ test("a worker's eval cell that writes through the raw API or aliases the CLI is
       }
     });
     await asTerminal(false, async () => {
-      assert.equal(await runTool(root, "sess-eval-api-user", "eval", { language: "js", code: "await Bun.$`hrv api put /x.json`" }), null);
+      const refused = await runTool(root, "sess-eval-api-user", "eval", { language: "js", code: "await Bun.$`hrv api put /x.json`" });
+      assert.equal(refused?.block, true);
+      assert.ok(refused.reason.startsWith("REFUSED_THEME_VIA_EVAL:"), refused.reason);
     });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -2420,7 +2447,6 @@ test("a worker's push to its bound theme passes with no approval, live or copy a
     for (const [index, line] of [
       LIVE_PUSH,
       "hrv theme push --nodelete -x config/settings_data.json",
-      "hrv theme push --only config/settings_data.json --nodelete",
       "hrv theme push -n --only a.liquid",
       "hrv theme push --only a.liquid --nodelete",
       "hrv theme push --only a.liquid -jn",
@@ -2429,6 +2455,34 @@ test("a worker's push to its bound theme passes with no approval, live or copy a
       assert.equal(await runBash(root, session, line), null, `${line} passes on the live bound theme`);
       assert.deepEqual(readLog(root, session).map((row) => `${row.decision}:${row.code}`), ["allow:THEME_SYNC_DRAFT_VERIFIED"]);
     }
+    const hook = makeHook();
+    editGuardHook(hook.pi);
+    const ctx = hook.context(root, "sess-live-settings");
+    await hook.emit("session_start", {}, ctx);
+    await hook.emit("before_agent_start", { prompt: "làm việc Leader giao" }, ctx);
+    const beforeFetch = await hook.emit(
+      "tool_call",
+      { toolName: "bash", input: { command: "hrv theme push --only config/settings_data.json --nodelete" } },
+      ctx,
+    );
+    assert.equal(beforeFetch[0]?.block, true);
+    assert.ok(beforeFetch[0]?.reason.startsWith("REFUSED_SETTINGS_DATA_FETCH_REQUIRED:"));
+    await hook.emit("tool_result", {
+      toolName: "bash",
+      input: { command: "hrv theme fetch 1001507144 --only config/settings_data.json" },
+      content: [{ type: "text", text: "✓ Tải về thành công 1 file." }],
+      isError: false,
+    }, ctx);
+    const afterFetch = await hook.emit(
+      "tool_call",
+      { toolName: "bash", input: { command: "hrv theme push --only config/settings_data.json --nodelete" } },
+      ctx,
+    );
+    assert.deepEqual(afterFetch, []);
+    assert.deepEqual(readLog(root, "sess-live-settings").map((row) => `${row.decision}:${row.code}`), [
+      "block:REFUSED_SETTINGS_DATA_FETCH_REQUIRED",
+      "allow:THEME_SYNC_DRAFT_VERIFIED",
+    ]);
     assert.deepEqual(approvalFiles(dataRoot), [`${given.out.id}.json`], "no push needs an approval, so a recorded one is never spent");
   });
 });
@@ -2537,7 +2591,9 @@ test("a worker cannot record, change or delete an approval; a terminal that is n
   const root = makeThemeWorkspace();
   try {
     await asTerminal(false, async () => {
-      assert.equal(await runBash(root, "sess-user-approve", "node scripts/leader/leader-job.mjs approve-push --help"), null);
+      const refused = await runBash(root, "sess-user-approve", "node scripts/leader/leader-job.mjs approve-push --help");
+      assert.equal(refused?.block, true);
+      assert.ok(refused.reason.startsWith("REFUSED_THEME_APPROVAL_SELF:"), refused.reason);
     });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -3064,7 +3120,9 @@ test("a worker's bash and terminal.write paths gate Haravan sign-in with no CLI 
       assert.equal(token?.block, true);
     });
     await asTerminal(false, async () => {
-      assert.equal(await runBash(root, "sess-auth-user", "hrv logout"), null, "a session that is not a worker is not gated");
+      const logout = await runBash(root, "sess-auth-user", "hrv logout");
+      assert.equal(logout?.block, true);
+      assert.ok(logout.reason.startsWith("REFUSED_THEME_REMOTE_OP:"), logout.reason);
     });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -3098,7 +3156,12 @@ test("hrv select <org>: refused at both worker doors for an org other than the o
         }
       });
       await asTerminal(false, async () => {
-        assert.equal(await runBash(root, `sess-select-user-${n}`, entry.text), null, `${entry.id}: a session that is not a worker is not gated`);
+        const refused = await runBash(root, `sess-select-user-${n}`, entry.text);
+        if (entry.expect === "allow") {
+          if (refused !== null) failed.push(`${entry.id}: non-worker refused ${refused.reason.slice(0, 80)}`);
+        } else if (refused?.block !== true || !refused.reason.startsWith(`${entry.expect}:`)) {
+          failed.push(`${entry.id}: non-worker ${refused?.reason?.slice(0, 60) ?? "passed"}, want ${entry.expect}`);
+        }
       });
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
@@ -3416,7 +3479,9 @@ test("a worker's bash call is refused for every assembled form", async () => {
       }
     });
     await asTerminal(false, async () => {
-      assert.equal(await runBash(root, "sess-asm-user", "hrv l$(:)ogout"), null, "a session that is not a worker is not gated");
+      const refused = await runBash(root, "sess-asm-user", "hrv l$(:)ogout");
+      assert.equal(refused?.block, true);
+      assert.ok(refused.reason.startsWith("REFUSED_THEME_COMPLEX:"), refused.reason);
     });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -3794,7 +3859,7 @@ test("secret-exposure corpus at the tool_call door: refused for a Leader worker 
         const last = rows.at(-1);
         if (last?.code !== "REFUSED_SECRET_EXPOSURE" || last.path !== "") failed.push(`${entry.id}: audit row ${JSON.stringify(last)}`);
         const other = await asTerminal(false, () => runTool(root, `sess-secret-other-${n}`, entry.tool, entry.input));
-        if (other?.reason?.startsWith("REFUSED_SECRET_EXPOSURE:")) failed.push(`${entry.id}: a non-worker session was refused`);
+        if (other?.block !== true || !other.reason.startsWith("REFUSED_SECRET_EXPOSURE:")) failed.push(`${entry.id}: a non-worker session was not refused`);
       } else if (asWorker?.reason?.startsWith("REFUSED_SECRET_EXPOSURE:")) {
         failed.push(`${entry.id}: look-alike refused`);
       }
@@ -3803,4 +3868,388 @@ test("secret-exposure corpus at the tool_call door: refused for a Leader worker 
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+const ANTIFAN_IDENTITY_ENV_KEYS = [
+  "ANTIFAN_TERMINAL_SESSION_ID",
+  "ANTIFAN_DATA_ROOT",
+  "ANTIFAN_CONFIG_DIR",
+  "ANTIFAN_PROJECT_ID",
+  "ANTIFAN_BOUND_TAB_ID",
+  "ANTIFAN_ATTACHMENT_SECRET",
+  "ANTIFAN_WORKSPACE_ROOT",
+  "ANTIFAN_EDIT_MODE",
+];
+
+async function withoutAntifanEnv(fn) {
+  const saved = new Map(ANTIFAN_IDENTITY_ENV_KEYS.map((key) => [key, process.env[key]]));
+  for (const key of ANTIFAN_IDENTITY_ENV_KEYS) delete process.env[key];
+  try {
+    return await fn();
+  } finally {
+    for (const [key, value] of saved.entries()) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+function installSapoFetchStub({ mode = "same", fetchedContent, relTarget = "config/settings_data.json", themeId = SAPO_BOUND, role = "unpublished" } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sapo-fetch-stub-"));
+  const calls = path.join(dir, "calls.jsonl");
+  const script = path.join(dir, "sapo.mjs");
+  const lines = [
+    'import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";',
+    'import * as path from "node:path";',
+    `appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd() }) + "\\n");`,
+    "const args = process.argv.slice(2);",
+    'if (args[0] === "theme" && args[1] === "info") {',
+    `  console.log(JSON.stringify({ id: ${Number(themeId)}, name: "Stub", role: ${JSON.stringify(role)} }));`,
+    "  process.exit(0);",
+    "}",
+    'if (args[0] === "theme" && args[1] === "fetch") {',
+  ];
+  if (mode === "fail") {
+    lines.push('  console.log("✗ Đồng bộ tải theme thất bại.");');
+    lines.push("  process.exit(1);");
+  } else {
+    if (typeof fetchedContent === "string") {
+      lines.push(`  const target = path.join(process.cwd(), ${JSON.stringify(relTarget)});`);
+      lines.push("  mkdirSync(path.dirname(target), { recursive: true });");
+      lines.push(`  writeFileSync(target, ${JSON.stringify(fetchedContent)}, "utf8");`);
+    }
+    lines.push('  console.log("✓ Tải theme hoàn tất: 12 file đã được đồng bộ về máy.");');
+    lines.push("  process.exit(0);");
+  }
+  lines.push("}");
+  lines.push('console.error("UNEXPECTED: " + args.join(" "));');
+  lines.push("process.exit(2);");
+  fs.writeFileSync(script, lines.join("\n"));
+  process.env[SAPO_COMMAND_ENV] = `"${process.execPath}" "${script}"`;
+  const recorded = () => (fs.existsSync(calls) ? fs.readFileSync(calls, "utf8").trim().split("\n").map((row) => JSON.parse(row)) : []);
+  return { dir, recorded };
+}
+
+test("EG-01..EG-11c: universal rails enforce theme CLI, settings_data fetch and secret/approval guards without ANTIFAN_* env", async () => {
+  await withoutAntifanEnv(async () => {
+    const hrvRoot = makeThemeWorkspace();
+    bindShop(hrvRoot);
+    fs.writeFileSync(path.join(hrvRoot, "config", "settings_data.json"), '{"current":{"color":"#111111"}}');
+    const sapoRoot = makeSapoWorkspace(true);
+    fs.writeFileSync(path.join(sapoRoot, "config", "settings_data.json"), '{"current":{"color":"#111111"}}');
+    try {
+      const hrvInfoStub = installInfoStub({ role: "unpublished" });
+      const shopifyStub = installShopifyStub({ themes: [DEMO("unpublished")] });
+      const sapoInfoStub = installSapoStub({ role: "unpublished" });
+      try {
+        for (const [id, root, toolName, input, expectedCode] of [
+          ["EG-01", hrvRoot, "bash", { command: "hrv theme push --only a.liquid" }, "REFUSED_THEME_PUSH_NODELETE"],
+          ["EG-02", hrvRoot, "bash", { command: "hrv theme push --nodelete" }, "REFUSED_THEME_PUSH_SETTINGS_DATA"],
+          ["EG-03", hrvRoot, "bash", { command: "hrv theme push --only config/settings_data.json --nodelete" }, "REFUSED_SETTINGS_DATA_FETCH_REQUIRED"],
+          ["EG-04", hrvRoot, "bash", { command: "hrv theme fetch 999999" }, "REFUSED_THEME_PUSH_FOREIGN_THEME"],
+          ["EG-05", hrvRoot, "bash", { command: "hrv theme push 999999 --only a.liquid --nodelete" }, "REFUSED_THEME_PUSH_FOREIGN_THEME"],
+          ["EG-06", hrvRoot, "bash", { command: "hrv theme publish 1001507144" }, "REFUSED_THEME_REMOTE_OP"],
+          ["EG-07", sapoRoot, "bash", { command: "sapo theme push --only x --force" }, "REFUSED_THEME_PUSH_SCOPE"],
+          ["EG-08", hrvRoot, "bash", { command: "shopify theme push" }, "REFUSED_THEME_PUSH_SCOPE"],
+          ["EG-09", hrvRoot, "eval", { language: "py", code: 'import os\nos.system("hrv theme push --only a.liquid")' }, "REFUSED_THEME_VIA_EVAL"],
+          ["EG-11a", hrvRoot, "bash", { command: "printenv" }, "REFUSED_SECRET_EXPOSURE"],
+          ["EG-11b", hrvRoot, "read", { path: "~/.antifan/otp-inbox.env" }, "REFUSED_SECRET_EXPOSURE"],
+          ["EG-11c", hrvRoot, "bash", { command: "cat ~/.antifan/leader-push-approvals/a.json" }, "REFUSED_THEME_APPROVAL_SELF"],
+        ]) {
+          const result = await runTool(root, `sess-noaf-${id}`, toolName, input);
+          assert.equal(result?.block, true, `${id} must block without ANTIFAN_*`);
+          assert.ok(result.reason.startsWith(`${expectedCode}:`), `${id}: got ${result.reason}`);
+          if (id === "EG-03") {
+            assert.match(result.reason, /hrv theme fetch 1001507144 --only config\/settings_data\.json/);
+          }
+        }
+        assert.equal(hrvInfoStub.recorded().length, 0);
+        assert.equal(shopifyStub.recorded().length, 0);
+        assert.equal(sapoInfoStub.recorded().length, 0);
+      } finally {
+        fs.rmSync(hrvInfoStub.dir, { recursive: true, force: true });
+        fs.rmSync(shopifyStub.dir, { recursive: true, force: true });
+        fs.rmSync(sapoInfoStub.dir, { recursive: true, force: true });
+      }
+
+      const hrvChangedStub = installHrvStub({ succeed: true, fetchedContent: '{"current":{"color":"#999999"}}' });
+      try {
+        const eg10a = await runTool(hrvRoot, "sess-noaf-EG-10a", "edit", { path: "config/settings_data.json" });
+        assert.equal(eg10a?.block, true);
+        assert.ok(eg10a.reason.startsWith("REFUSED_SETTINGS_DATA_CHANGED_ON_SHOP:"), eg10a.reason);
+      } finally {
+        fs.rmSync(hrvChangedStub.dir, { recursive: true, force: true });
+      }
+
+      const hrvFailStub = installHrvStub({ succeed: false });
+      try {
+        const eg10b = await runTool(hrvRoot, "sess-noaf-EG-10b", "edit", { path: "config/settings_data.json" });
+        assert.equal(eg10b?.block, true);
+        assert.ok(eg10b.reason.startsWith("REFUSED_SETTINGS_DATA_FETCH_FAILED:"), eg10b.reason);
+      } finally {
+        fs.rmSync(hrvFailStub.dir, { recursive: true, force: true });
+      }
+
+      const hrvSameStub = installHrvStub({ succeed: true });
+      try {
+        const eg10c = await runTool(hrvRoot, "sess-noaf-EG-10c", "edit", { path: "config/settings_data.json" });
+        assert.equal(eg10c, null);
+        assert.equal(hrvSameStub.recorded().length, 1);
+      } finally {
+        fs.rmSync(hrvSameStub.dir, { recursive: true, force: true });
+      }
+
+      const sapoFetchStub = installSapoFetchStub({ mode: "same" });
+      try {
+        const eg10d = await runTool(sapoRoot, "sess-noaf-EG-10d", "edit", { path: "config/settings_data.json" });
+        assert.equal(eg10d, null);
+        assert.deepEqual(sapoFetchStub.recorded().map((c) => c.argv), [["theme", "fetch", SAPO_BOUND]]);
+      } finally {
+        fs.rmSync(sapoFetchStub.dir, { recursive: true, force: true });
+      }
+    } finally {
+      fs.rmSync(hrvRoot, { recursive: true, force: true });
+      fs.rmSync(sapoRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+test("section 8 allowed commands pass without ANTIFAN_* env while mismatched hrv select is refused", async () => {
+  await withoutAntifanEnv(async () => {
+    const hrvRoot = makeThemeWorkspace();
+    bindShop(hrvRoot);
+    const sapoRoot = makeSapoWorkspace(true);
+    const hrvInfoStub = installInfoStub({ role: "unpublished" });
+    try {
+      for (const cmd of [
+        "hrv theme push --only sections/hero.liquid --nodelete",
+        "hrv theme fetch 1001507144 --only sections/hero.liquid",
+        "hrv whoiam",
+        "hrv refresh-all",
+        "hrv login --no-open",
+        "hrv select 200001",
+      ]) {
+        assert.equal(await runBash(hrvRoot, `sess-noaf-allow-${cmd.length}`, cmd), null, cmd);
+      }
+      assert.equal(hrvInfoStub.recorded().length, 1);
+
+      const wrongSelect = await runBash(hrvRoot, "sess-noaf-wrong-select", "hrv select 999999");
+      assert.equal(wrongSelect?.block, true);
+      assert.ok(wrongSelect.reason.startsWith("REFUSED_THEME_REMOTE_OP:"), wrongSelect.reason);
+
+      for (const role of ["main", "unpublished"]) {
+        const sapoStub = installSapoStub({ role });
+        try {
+          assert.equal(await runBash(sapoRoot, `sess-noaf-sapo-${role}`, "sapo theme push --only assets/app.css --yes"), null);
+          assert.equal(sapoStub.recorded().length, 1);
+        } finally {
+          fs.rmSync(sapoStub.dir, { recursive: true, force: true });
+        }
+      }
+    } finally {
+      fs.rmSync(hrvRoot, { recursive: true, force: true });
+      fs.rmSync(sapoRoot, { recursive: true, force: true });
+      fs.rmSync(hrvInfoStub.dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test("EG-03 lifecycle: settings_data push requires a successful same-run fetch (bash tool_result or auto-fetch) for both Haravan and Sapo", async () => {
+  await withoutAntifanEnv(async () => {
+    const hrvRoot = makeThemeWorkspace();
+    bindShop(hrvRoot);
+    fs.writeFileSync(path.join(hrvRoot, "config", "settings_data.json"), '{"current":{"color":"#111111"}}');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hrv-combo-stub-"));
+    const callsFile = path.join(dir, "calls.jsonl");
+    const script = path.join(dir, "hrv.mjs");
+    fs.writeFileSync(
+      script,
+      [
+        'import { appendFileSync } from "node:fs";',
+        `appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd() }) + "\\n");`,
+        "const args = process.argv.slice(2);",
+        'if (args[0] === "theme" && args[1] === "info") {',
+        '  console.log(JSON.stringify({ theme_id: 1001507144, name: "Stub", role: "unpublished", org_id: "200001" }));',
+        "  process.exit(0);",
+        "}",
+        'if (args[0] === "theme" && args[1] === "fetch") {',
+        '  console.log("✓ Tải về thành công 1 file.");',
+        "  process.exit(0);",
+        "}",
+        "process.exit(2);",
+      ].join("\n"),
+    );
+    process.env[HRV_COMMAND_ENV] = `"${process.execPath}" "${script}"`;
+    const recorded = () =>
+      fs.existsSync(callsFile) ? fs.readFileSync(callsFile, "utf8").trim().split("\n").map((row) => JSON.parse(row)) : [];
+    try {
+      const hook = makeHook();
+      editGuardHook(hook.pi);
+      const ctx = hook.context(hrvRoot, "sess-eg03-lifecycle");
+      await hook.emit("session_start", {}, ctx);
+      await hook.emit("before_agent_start", { prompt: "push settings" }, ctx);
+
+      const pushPayload = { toolName: "bash", input: { command: "hrv theme push --only config/settings_data.json --nodelete" } };
+      const initialRefusal = await hook.emit("tool_call", pushPayload, ctx);
+      assert.equal(initialRefusal[0]?.block, true);
+      assert.ok(initialRefusal[0].reason.startsWith("REFUSED_SETTINGS_DATA_FETCH_REQUIRED:"));
+      assert.match(initialRefusal[0].reason, /hrv theme fetch 1001507144 --only config\/settings_data\.json/);
+      assert.equal(recorded().length, 0);
+
+      await hook.emit("tool_result", {
+        toolName: "bash",
+        input: { command: "hrv theme fetch 1001507144 --only sections/hero.liquid" },
+        content: [{ type: "text", text: "✓ Tải về thành công 1 file." }],
+        isError: false,
+      }, ctx);
+      assert.equal((await hook.emit("tool_call", pushPayload, ctx))[0]?.block, true);
+
+      await hook.emit("tool_result", {
+        toolName: "bash",
+        input: { command: "hrv theme fetch 1001507144 --only config/settings_data.json" },
+        content: [{ type: "text", text: "✓ Tải về thành công 1 file." }],
+        isError: true,
+      }, ctx);
+      assert.equal((await hook.emit("tool_call", pushPayload, ctx))[0]?.block, true);
+
+      await hook.emit("tool_result", {
+        toolName: "bash",
+        input: { command: "hrv theme fetch 1001507144 --only config/settings_data.json" },
+        content: [{ type: "text", text: "Fetch thất bại: token hết hạn" }],
+        isError: false,
+      }, ctx);
+      assert.equal((await hook.emit("tool_call", pushPayload, ctx))[0]?.block, true);
+
+      assert.deepEqual(
+        await hook.emit("tool_call", {
+          toolName: "bash",
+          toolCallId: "fetch-call-1",
+          input: { command: "hrv theme fetch 1001507144 --only config/settings_data.json" },
+        }, ctx),
+        [],
+      );
+      await hook.emit("tool_result", {
+        toolName: "bash",
+        toolCallId: "fetch-call-1",
+        content: [{ type: "text", text: "✓ Tải về thành công 1 file." }],
+        isError: false,
+      }, ctx);
+      assert.deepEqual(await hook.emit("tool_call", pushPayload, ctx), []);
+      assert.deepEqual(recorded().map((c) => c.argv), [["theme", "info", "-j"]]);
+
+      await hook.emit("before_agent_start", { prompt: "new run" }, ctx);
+      assert.equal((await hook.emit("tool_call", pushPayload, ctx))[0]?.block, true);
+
+      assert.deepEqual(await hook.emit("tool_call", SETTINGS_WRITE, ctx), []);
+      assert.deepEqual(recorded().map((c) => c.argv), [
+        ["theme", "info", "-j"],
+        ["theme", "fetch", "1001507144", "--only", "config/settings_data.json"],
+      ]);
+      assert.deepEqual(await hook.emit("tool_call", pushPayload, ctx), []);
+      assert.deepEqual(recorded().map((c) => c.argv), [
+        ["theme", "info", "-j"],
+        ["theme", "fetch", "1001507144", "--only", "config/settings_data.json"],
+        ["theme", "info", "-j"],
+      ]);
+    } finally {
+      fs.rmSync(hrvRoot, { recursive: true, force: true });
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+
+    const sapoRoot = makeSapoWorkspace(true);
+    const sapoStub = installSapoFetchStub({ mode: "same" });
+    try {
+      const hook = makeHook();
+      editGuardHook(hook.pi);
+      const ctx = hook.context(sapoRoot, "sess-eg03-sapo");
+      await hook.emit("session_start", {}, ctx);
+      await hook.emit("before_agent_start", { prompt: "push sapo settings" }, ctx);
+      const sapoPush = { toolName: "bash", input: { command: "sapo theme push --only config/settings_data.json --yes" } };
+      const refused = await hook.emit("tool_call", sapoPush, ctx);
+      assert.equal(refused[0]?.block, true);
+      assert.ok(refused[0].reason.startsWith("REFUSED_SETTINGS_DATA_FETCH_REQUIRED:"));
+      assert.match(refused[0].reason, new RegExp(`sapo theme fetch ${SAPO_BOUND}`));
+      await hook.emit("tool_result", {
+        toolName: "bash",
+        input: { command: `sapo theme fetch ${SAPO_BOUND}` },
+        content: [{ type: "text", text: "✓ Tải theme hoàn tất: 5 file đã được đồng bộ về máy." }],
+        isError: false,
+      }, ctx);
+      assert.deepEqual(await hook.emit("tool_call", sapoPush, ctx), []);
+      assert.deepEqual(sapoStub.recorded().map((c) => c.argv), [["theme", "info", "--json"]]);
+    } finally {
+      fs.rmSync(sapoRoot, { recursive: true, force: true });
+      fs.rmSync(sapoStub.dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test("resolveShopIdentity and EG-10d support Sapo schemas, configs/settings_data.json, changed-on-shop and fetch failure", async () => {
+  await withoutAntifanEnv(async () => {
+    const fullSapo = makeThemeWorkspace();
+    fs.mkdirSync(path.join(fullSapo, "layouts"), { recursive: true });
+    fs.mkdirSync(path.join(fullSapo, "configs"), { recursive: true });
+    fs.writeFileSync(
+      path.join(fullSapo, ".sapo-cli_local.json"),
+      JSON.stringify({
+        store_prefix: "demo-store",
+        store_domain: "demo-store.mysapo.net",
+        theme_id: 888123,
+        theme_name: "Demo Sapo",
+        theme_role: "unpublished",
+      }),
+    );
+    fs.writeFileSync(path.join(fullSapo, "configs", "settings_data.json"), '{"current":{"color":"#000000"}}');
+    assert.deepEqual(paths.resolveShopIdentity(fullSapo), {
+      orgId: "demo-store",
+      themeId: "888123",
+      themeName: "Demo Sapo",
+      source: "sapo_cli_local",
+      platform: "sapo",
+    });
+
+    const minSapo = makeThemeWorkspace();
+    fs.writeFileSync(path.join(minSapo, ".sapo-cli_local.json"), JSON.stringify({ theme_id: "888123" }));
+    assert.deepEqual(paths.resolveShopIdentity(minSapo), {
+      orgId: "sapo",
+      themeId: "888123",
+      themeName: undefined,
+      source: "sapo_cli_local",
+      platform: "sapo",
+    });
+
+    const changedStub = installSapoFetchStub({
+      mode: "same",
+      relTarget: "configs/settings_data.json",
+      fetchedContent: '{"current":{"color":"#ffffff"}}',
+      themeId: "888123",
+    });
+    try {
+      const hook = makeHook();
+      editGuardHook(hook.pi);
+      const ctx = hook.context(fullSapo, "sess-sapo-changed");
+      await hook.emit("session_start", {}, ctx);
+      await hook.emit("before_agent_start", { prompt: "edit sapo configs" }, ctx);
+      const first = await hook.emit("tool_call", { toolName: "edit", input: { path: "configs/settings_data.json" } }, ctx);
+      assert.equal(first[0]?.block, true);
+      assert.ok(first[0].reason.startsWith("REFUSED_SETTINGS_DATA_CHANGED_ON_SHOP:"));
+      assert.deepEqual(await hook.emit("tool_call", { toolName: "read", input: { path: "configs/settings_data.json" } }, ctx), []);
+      assert.deepEqual(await hook.emit("tool_call", { toolName: "edit", input: { path: "configs/settings_data.json" } }, ctx), []);
+      assert.equal(changedStub.recorded().length, 1);
+    } finally {
+      fs.rmSync(changedStub.dir, { recursive: true, force: true });
+    }
+
+    const failStub = installSapoFetchStub({ mode: "fail", themeId: "888123" });
+    try {
+      const failed = await runTool(minSapo, "sess-sapo-fail", "edit", { path: "config/settings_data.json" });
+      assert.equal(failed?.block, true);
+      assert.ok(failed.reason.startsWith("REFUSED_SETTINGS_DATA_FETCH_FAILED:"));
+      assert.match(failed.reason, /sapo theme fetch 888123/);
+    } finally {
+      fs.rmSync(failStub.dir, { recursive: true, force: true });
+      fs.rmSync(fullSapo, { recursive: true, force: true });
+      fs.rmSync(minSapo, { recursive: true, force: true });
+    }
+  });
 });

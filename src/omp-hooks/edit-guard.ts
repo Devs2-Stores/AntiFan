@@ -58,22 +58,39 @@ import {
   REFUSAL_CODES,
   WRITE_TOOLS,
 } from "./edit-guard-policy";
-import { resolveShopIdentity, resolveWorkspaceShape, type WorkspaceShape } from "./theme-paths";
-import { describeError, gateThemeLine, lastOutputLine, runHrv } from "./theme-draft-probe";
-import { mentionsThemeCli, planEvalThemeCode } from "./theme-push-policy";
+import {
+  findBindingRoot,
+  findSapoBindingRoot,
+  readSapoBoundThemeId,
+  resolveShopIdentity,
+  resolveWorkspaceShape,
+  type ShopIdentityTuple,
+  type WorkspaceShape,
+} from "./theme-paths";
+import { describeError, gateThemeLine, lastOutputLine, runHrv, runSapo } from "./theme-draft-probe";
+import {
+  classifyThemeLine,
+  fetchTargetsSettingsData,
+  mentionsThemeCli,
+  planEvalThemeCode,
+  planWorkerThemeCommand,
+  pushTargetsSettingsData,
+} from "./theme-push-policy";
 import {
   THEME_PUSH_LIVE_APPROVED,
   APPROVAL_SELF_CODE,
   APPROVAL_SELF_REASON,
   approvalsDirOf,
   namesApprovalStore,
+  normalizeRoot,
+  type PushApprovalContext,
 } from "./theme-push-approval";
 
 export const GUARD_ENTRY_TYPE = "antifan.edit-mode";
 export const LOG_DIR_PARTS = [".antifan", "edit-guard"];
 const MIRROR_DIR_PARTS = ["runtime", "edit-mode"];
 const LOG_ROTATE_BYTES = 2 * 1024 * 1024;
-const SETTINGS_DATA_RE = /(^|[/\\])config[/\\]settings_data\.json$/i;
+const SETTINGS_DATA_RE = /(^|[/\\])configs?[/\\]settings_data\.json$/i;
 
 /**
  * Deadline of every theme CLI probe the guard runs inside a hook call: the one-file
@@ -126,6 +143,9 @@ interface GuardSession {
   mirrorPath: string | null;
   /** The run whose first settings_data write already fetched; -1 = never (run 0 is real). */
   settingsDataFetchedRunSeq: number;
+  settingsDataFetchedRoots: Map<string, number>;
+  settingsDataUnboundRunSeq: number;
+  pendingBashCalls: Map<string, { command: string; cwd: string }>;
   /** Set when a pre-write fetch changed `config/settings_data.json`; cleared once a read tool inspects that path. */
   settingsDataRereadRequired: boolean;
   /** Latest backup path saved when a pre-write fetch overwrote local `config/settings_data.json`, if any. */
@@ -269,6 +289,9 @@ function buildSession(ctx: unknown): GuardSession {
     logPath,
     mirrorPath: mirrorPathFor(sessionId, env),
     settingsDataFetchedRunSeq: -1,
+    settingsDataFetchedRoots: new Map(),
+    settingsDataUnboundRunSeq: -1,
+    pendingBashCalls: new Map(),
     settingsDataRereadRequired: false,
     settingsDataBackupPath: null,
   };
@@ -357,16 +380,51 @@ interface FetchOutcome {
   detail: string;
 }
 
+function hasSettingsDataFetched(session: GuardSession, root: string): boolean {
+  return session.settingsDataFetchedRoots.get(normalizeRoot(root)) === session.runSeq;
+}
+
+function markSettingsDataFetched(session: GuardSession, root: string): void {
+  session.settingsDataFetchedRoots.set(normalizeRoot(root), session.runSeq);
+  session.settingsDataFetchedRunSeq = session.runSeq;
+}
+
+function extractResultText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => (part && typeof part === "object" && "text" in part && typeof part.text === "string" ? part.text : ""))
+    .join("\n");
+}
+
+function isFetchOutputOk(cli: "hrv" | "sapo", output: string): boolean {
+  const clean = output.replace(/\u001b\[[0-9;]*m/g, "");
+  if (cli === "sapo") {
+    return /(?:Tải theme hoàn tất:\s*[1-9]\d*\s+file|Đồng bộ thành công\s+[1-9]\d*)/i.test(clean) && !/thất bại/i.test(clean);
+  }
+  return /Tải về thành công\s+[1-9]\d*\s+file\b/i.test(clean) && !/thất bại/i.test(clean);
+}
+
 /**
  * `hrv theme fetch <themeId> --only config/settings_data.json` in the theme root.
  * The CLI prints its failures and exits 0, so the job message is the only verdict:
  * success is literally "Tải về thành công 1 file." (live-ops-service.ts).
  */
-async function runSettingsDataFetch(themeRoot: string, themeId: string): Promise<FetchOutcome> {
-  if (!/^\d+$/.test(themeId)) {
-    return { ok: false, detail: `theme_id '${themeId}' in .haravan-cli_local.json is not numeric` };
+async function runSettingsDataFetch(themeRoot: string, shop: ShopIdentityTuple): Promise<FetchOutcome> {
+  const isSapo = shop.platform === "sapo" || shop.source === "sapo_cli_local";
+  const bindingFile = isSapo ? ".sapo-cli_local.json" : ".haravan-cli_local.json";
+  if (!/^\d+$/.test(shop.themeId)) {
+    return { ok: false, detail: `theme_id '${shop.themeId}' in ${bindingFile} is not numeric` };
   }
-  const run = await runHrv(themeRoot, `theme fetch ${themeId} --only config/settings_data.json`, themeCliDeadlineMs());
+  if (isSapo) {
+    const run = await runSapo(themeRoot, `theme fetch ${shop.themeId}`, themeCliDeadlineMs());
+    if (run.output === null) return { ok: false, detail: run.failure };
+    if (run.exitCode === 0 && isFetchOutputOk("sapo", run.output)) {
+      return { ok: true, detail: lastOutputLine(run.output) };
+    }
+    return { ok: false, detail: `${lastOutputLine(run.output)} (exit ${run.exitCode ?? "null"})` };
+  }
+  const run = await runHrv(themeRoot, `theme fetch ${shop.themeId} --only config/settings_data.json`, themeCliDeadlineMs());
   if (run.output === null) return { ok: false, detail: run.failure };
   if (/Tải về thành công 1 file\./.test(run.output)) return { ok: true, detail: "Tải về thành công 1 file." };
   return { ok: false, detail: `${lastOutputLine(run.output)} (exit ${run.exitCode ?? "null"})` };
@@ -416,33 +474,58 @@ async function lookupLeaderWorker(env: Record<string, string | undefined> = proc
   }
 }
 
-/** True when the terminal this OMP runs in is a Leader's worker; see `lookupLeaderWorker`. */
-async function isLeaderWorker(env: Record<string, string | undefined> = process.env): Promise<boolean> {
-  return (await lookupLeaderWorker(env)).worker;
-}
-
 /** Longest command text an audit row keeps in its `path` column. */
 const AUDIT_COMMAND_MAX = 200;
 
-/**
- * The refusal for a worker's shell call that would change a theme on the shop, or
- * null when the call may run. Calls that name no theme CLI pass untouched, without
- * touching the registry; so do non-worker sessions, without a probe. A worker may
- * only sync its own bound theme id, as one plain command (see `theme-draft-probe.ts`).
- */
+function checkSettingsDataPushPreFetch(session: GuardSession, text: string, cwd: string): string | null {
+  if (namesApprovalStore(text)) return null;
+  const line = classifyThemeLine(text);
+  if (line.decision !== "commands") return null;
+  const bindingRoot = findBindingRoot(cwd);
+  const identity = bindingRoot === null ? null : resolveShopIdentity(bindingRoot);
+  const boundThemeId = identity && identity.source !== "sapo_cli_local" ? identity.themeId : null;
+  const boundOrgId = identity?.source === "cli_local" ? identity.orgId : null;
+  const sapoRoot = findSapoBindingRoot(cwd);
+  const sapoBoundThemeId = sapoRoot === null ? null : readSapoBoundThemeId(sapoRoot);
+  for (const cmd of line.commands) {
+    const plan = planWorkerThemeCommand(cmd, cmd.cli === "sapo" ? sapoBoundThemeId : boundThemeId, boundOrgId);
+    if (plan.decision === "block") return null;
+    if (!pushTargetsSettingsData(cmd)) continue;
+    const root = cmd.cli === "sapo" ? sapoRoot : bindingRoot;
+    const themeId = cmd.cli === "sapo" ? sapoBoundThemeId : boundThemeId;
+    if (root !== null && !hasSettingsDataFetched(session, root)) {
+      const fetchCmd =
+        cmd.cli === "sapo"
+          ? `sapo theme fetch ${themeId ?? ""}`.trim()
+          : `hrv theme fetch ${themeId ?? ""} --only config/settings_data.json`.replace(/  +/g, " ");
+      const reason = `${REFUSAL_CODES.SETTINGS_DATA_FETCH_REQUIRED}: '${cmd.text}' pushes config/settings_data.json before a successful fetch in this run. Run '${fetchCmd}' first (and review any shop changes), then retry the push.`;
+      appendRows(session, [
+        rowFor(session, "bash", cmd.text.slice(0, AUDIT_COMMAND_MAX), "block", REFUSAL_CODES.SETTINGS_DATA_FETCH_REQUIRED),
+      ]);
+      return reason;
+    }
+  }
+  return null;
+}
+
 async function gateThemeCommand(session: GuardSession, input: Record<string, unknown>): Promise<string | null> {
   const text = typeof input.command === "string" ? input.command : "";
   if (!mentionsThemeCli(text)) return null;
-  const lookup = await lookupLeaderWorker();
-  if (!lookup.worker) return null;
   const cwd =
     typeof input.cwd === "string" && input.cwd.trim().length > 0
       ? path.resolve(session.shape.cwd, input.cwd.trim())
       : session.shape.cwd;
+  const preFetchRefusal = checkSettingsDataPushPreFetch(session, text, cwd);
+  if (preFetchRefusal !== null) return preFetchRefusal;
   const terminalId = process.env.ANTIFAN_TERMINAL_SESSION_ID?.trim();
   const dataRoot = process.env.ANTIFAN_DATA_ROOT?.trim();
-  const approval =
-    terminalId && dataRoot ? { dir: approvalsDirOf(dataRoot), worker: terminalId, leader: lookup.leaderId, via: "hook:bash" } : undefined;
+  let approval: PushApprovalContext | undefined;
+  if (terminalId && dataRoot) {
+    const lookup = await lookupLeaderWorker();
+    if (lookup.worker) {
+      approval = { dir: approvalsDirOf(dataRoot), worker: terminalId, leader: lookup.leaderId, via: "hook:bash" };
+    }
+  }
   const outcome = await gateThemeLine({ text, cwd, timeoutMs: themeCliDeadlineMs(), ...(approval ? { approval } : {}) });
   if (outcome.decision === "pass") return null;
   if (outcome.decision === "block") {
@@ -462,57 +545,36 @@ async function gateThemeCommand(session: GuardSession, input: Record<string, unk
   return null;
 }
 
-/**
- * The refusal for a worker's call that would create, change or delete a live-push approval, or
- * null. Only the Leader records one (`theme-push-approval.ts`); this refuses the plain ways a
- * worker could give itself one: a shell line or eval cell that names the approvals folder or
- * runs `leader-job approve-push`, and a write tool aimed into that folder. It is a rail, not a
- * seal: a worker with a shell can still build the file by hand.
- */
-async function gateApprovalTampering(
+function gateApprovalTampering(
   session: GuardSession,
   tool: string,
   input: Record<string, unknown>,
   targets: string[],
-): Promise<string | null> {
+): string | null {
   const text = tool === "bash" ? input.command : tool === "eval" ? input.code : undefined;
   const named =
     typeof text === "string"
       ? namesApprovalStore(text)
       : WRITE_TOOLS[tool] === true && targets.some((target) => namesApprovalStore(target));
-  if (!named || !(await isLeaderWorker())) return null;
+  if (!named) return null;
   const shown = typeof text === "string" ? text : (targets[0] ?? "");
   appendRows(session, [rowFor(session, tool, shown.slice(0, AUDIT_COMMAND_MAX), "block", APPROVAL_SELF_CODE)]);
   return APPROVAL_SELF_REASON;
 }
 
-/**
- * The refusal for a Leader worker's call that would show it the otp-inbox read key (the key file, an `ANTIFAN_SECRET_*` read, an
- * environment dump; see `planSecretExposure`), or null. A non-worker session is not held to it, and the registry is read only for a
- * call the plan would refuse. The audit row carries no command text: it could hold the very thing being protected.
- */
-async function gateSecretExposure(
+function gateSecretExposure(
   session: GuardSession,
   tool: string,
   input: Record<string, unknown>,
   targets: string[],
-): Promise<string | null> {
+): string | null {
   const plan = planSecretExposure(tool, input, targets);
-  if (plan.decision !== "block" || !(await isLeaderWorker())) return null;
+  if (plan.decision !== "block") return null;
   appendRows(session, [rowFor(session, tool, "", "block", plan.code)]);
   return plan.reason;
 }
 
-/**
- * Whether a `bash` / `eval` call the guard failed to classify names the theme CLI inside an
- * AntiFan terminal (every terminal carries `ANTIFAN_TERMINAL_SESSION_ID`); the caller then
- * refuses it only for a Leader's worker. A failure while reading the call itself counts as a
- * mention: the call is unclassified, and an unclassified call that might change the shop is
- * not cleared.
- */
 function failedCallNamesThemeCli(event: unknown): boolean {
-  const terminal = process.env.ANTIFAN_TERMINAL_SESSION_ID;
-  if (typeof terminal !== "string" || terminal.trim().length === 0) return false;
   try {
     const record = contextRecord(event);
     const tool = String(record.toolName ?? record.name ?? "").trim().toLowerCase();
@@ -641,6 +703,7 @@ export default function editGuardHook(pi: GuardPi): void {
           : { mode: session.mode, trigger: session.trigger, changed: false as const };
       session.runSeq += 1;
       session.runChanged = [];
+      session.pendingBashCalls.clear();
       if (decision.changed) {
         session.mode = decision.mode;
         session.trigger = decision.trigger;
@@ -678,13 +741,13 @@ export default function editGuardHook(pi: GuardPi): void {
         return { block: true, reason: plan.reason };
       }
 
-      const tampering = await gateApprovalTampering(session, normalizedTool, input, targets);
+      const tampering = gateApprovalTampering(session, normalizedTool, input, targets);
       if (tampering !== null) {
         warnSafely(pi, tampering);
         return { block: true, reason: tampering };
       }
 
-      const exposure = await gateSecretExposure(session, normalizedTool, input, targets);
+      const exposure = gateSecretExposure(session, normalizedTool, input, targets);
       if (exposure !== null) {
         warnSafely(pi, exposure);
         return { block: true, reason: exposure };
@@ -696,6 +759,15 @@ export default function editGuardHook(pi: GuardPi): void {
           warnSafely(pi, refusal);
           return { block: true, reason: refusal };
         }
+        const callId = typeof record.toolCallId === "string" ? record.toolCallId.trim() : "";
+        if (callId.length > 0) {
+          const cmdText = typeof input.command === "string" ? input.command : "";
+          const cmdCwd =
+            typeof input.cwd === "string" && input.cwd.trim().length > 0
+              ? path.resolve(session.shape.cwd, input.cwd.trim())
+              : session.shape.cwd;
+          session.pendingBashCalls.set(callId, { command: cmdText, cwd: cmdCwd });
+        }
       } else if (normalizedTool === "eval") {
         // Every session, not only a Leader's worker: a self-spawn opens a child agent with the caller's terminal identity.
         const selfSpawn = planEvalSelfSpawn(input.language, input.code);
@@ -704,9 +776,8 @@ export default function editGuardHook(pi: GuardPi): void {
           warnSafely(pi, selfSpawn.reason);
           return { block: true, reason: selfSpawn.reason };
         }
-        // The plan is pure; the registry read behind isLeaderWorker is only worth paying for a cell it would refuse.
         const evalPlan = planEvalThemeCode(typeof input.code === "string" ? input.code : "");
-        if (evalPlan.decision === "block" && (await isLeaderWorker())) {
+        if (evalPlan.decision === "block") {
           appendRows(session, [rowFor(session, "eval", "", "block", evalPlan.code)]);
           warnSafely(pi, evalPlan.reason);
           return { block: true, reason: evalPlan.reason };
@@ -727,57 +798,73 @@ export default function editGuardHook(pi: GuardPi): void {
           ? targets.find((t) => isSettingsDataPath(t, session.shape.cwd))
           : undefined;
 
-      if (settingsDataTarget !== undefined && session.settingsDataRereadRequired) {
-        const root = session.shape.themeRoot ?? session.shape.workspaceRoot;
-        const shop = resolveShopIdentity(root);
-        const shopLabel = shop ? ` org=${shop.orgId} theme=${shop.themeId}` : "";
-        const backupNote = session.settingsDataBackupPath
-          ? ` Pre-fetch local bytes were saved to ${session.settingsDataBackupPath} so any unpushed edits can be merged.`
-          : "";
-        const reason = `${REFUSAL_CODES.SETTINGS_DATA_CHANGED_ON_SHOP}: config/settings_data.json changed on shop${shopLabel} during pre-write fetch and has not been re-read.${backupNote} Re-read config/settings_data.json to incorporate the merchant's changes, then retry the write.`;
-        appendRows(session, [rowFor(session, tool, settingsDataTarget, "block", REFUSAL_CODES.SETTINGS_DATA_CHANGED_ON_SHOP)]);
-        warnSafely(pi, reason);
-        return { block: true, reason };
-      }
+      if (settingsDataTarget !== undefined) {
+        const settingsCleaned = settingsDataTarget.replace(/:(?:raw(?::[\d,+\-]+)?|[\d,+\-]+(?::raw)?)$/i, "");
+        const settingsAbs = path.resolve(session.shape.cwd, settingsCleaned);
+        const fallbackRoot = session.shape.themeRoot ?? session.shape.workspaceRoot;
+        const probedBinding = findBindingRoot(path.dirname(settingsAbs)) ?? findSapoBindingRoot(path.dirname(settingsAbs));
+        const settingsRoot =
+          probedBinding !== null && (session.shape.themeRoot === null || probedBinding.length >= session.shape.themeRoot.length)
+            ? probedBinding
+            : fallbackRoot;
 
-      if (settingsDataTarget !== undefined && session.settingsDataFetchedRunSeq !== session.runSeq) {
-        // One fetch per run: the agent is the only local writer between its own
-        // calls, and a second fetch inside the run would overwrite an edit the
-        // `hrv theme dev` watcher has not pushed yet.
-        const root = session.shape.themeRoot ?? session.shape.workspaceRoot;
-        const shop = resolveShopIdentity(root);
-        if (shop === null) {
-          warnSafely(pi, `[edit-guard] ${settingsDataTarget}: no .haravan-cli_local.json under ${root}, writing without a remote fetch`);
-          appendRows(session, [rowFor(session, "hrv theme fetch", settingsDataTarget, "allow", "SETTINGS_DATA_UNBOUND")]);
-        } else {
-          const settingsAbs = path.join(root, "config", "settings_data.json");
-          const beforeBytes = fs.existsSync(settingsAbs) ? fs.readFileSync(settingsAbs) : null;
-          const fetched = await runSettingsDataFetch(root, shop.themeId);
-          if (!fetched.ok) {
-            const reason = `${REFUSAL_CODES.SETTINGS_DATA_FETCH_FAILED}: hrv theme fetch ${shop.themeId} --only config/settings_data.json failed in ${root}: ${fetched.detail}. Fix the fetch (login, network, theme id) and retry the write.`;
-            appendRows(session, [rowFor(session, tool, settingsDataTarget, "block", REFUSAL_CODES.SETTINGS_DATA_FETCH_FAILED)]);
-            warnSafely(pi, reason);
-            return { block: true, reason };
-          }
-          appendRows(session, [rowFor(session, "hrv theme fetch", settingsDataTarget, "allow", "SETTINGS_DATA_FETCHED")]);
-          warnSafely(pi, `[edit-guard] settings_data.json refreshed from shop org=${shop.orgId} theme=${shop.themeId} before this run's first write`);
-          session.settingsDataFetchedRunSeq = session.runSeq;
-          const afterBytes = fs.existsSync(settingsAbs) ? fs.readFileSync(settingsAbs) : null;
-          const diskChanged = hasSettingsDataChanged(beforeBytes, afterBytes);
-          if (diskChanged) {
-            const backupPath = beforeBytes !== null ? saveSettingsDataBackup(root, beforeBytes) : null;
-            session.settingsDataRereadRequired = true;
-            session.settingsDataBackupPath = backupPath;
-            const backupNote = backupPath
-              ? ` Pre-fetch local bytes were saved to ${backupPath} so any unpushed edits can be merged.`
-              : "";
-            const reason = `${REFUSAL_CODES.SETTINGS_DATA_CHANGED_ON_SHOP}: config/settings_data.json changed on shop org=${shop.orgId} theme=${shop.themeId} during pre-write fetch.${backupNote} Re-read config/settings_data.json to incorporate the merchant's changes, then retry the write.`;
-            appendRows(session, [rowFor(session, tool, settingsDataTarget, "block", REFUSAL_CODES.SETTINGS_DATA_CHANGED_ON_SHOP)]);
-            warnSafely(pi, reason);
-            return { block: true, reason };
+        if (session.settingsDataRereadRequired) {
+          const shop = resolveShopIdentity(settingsRoot);
+          const shopLabel = shop ? ` org=${shop.orgId} theme=${shop.themeId}` : "";
+          const backupNote = session.settingsDataBackupPath
+            ? ` Pre-fetch local bytes were saved to ${session.settingsDataBackupPath} so any unpushed edits can be merged.`
+            : "";
+          const reason = `${REFUSAL_CODES.SETTINGS_DATA_CHANGED_ON_SHOP}: config/settings_data.json changed on shop${shopLabel} during pre-write fetch and has not been re-read.${backupNote} Re-read config/settings_data.json to incorporate the merchant's changes, then retry the write.`;
+          appendRows(session, [rowFor(session, tool, settingsDataTarget, "block", REFUSAL_CODES.SETTINGS_DATA_CHANGED_ON_SHOP)]);
+          warnSafely(pi, reason);
+          return { block: true, reason };
+        }
+
+        if (!hasSettingsDataFetched(session, settingsRoot) && session.settingsDataUnboundRunSeq !== session.runSeq) {
+          const shop = resolveShopIdentity(settingsRoot);
+          if (shop === null) {
+            warnSafely(
+              pi,
+              `[edit-guard] ${settingsDataTarget}: no .haravan-cli_local.json or .sapo-cli_local.json under ${settingsRoot}, writing without a remote fetch`,
+            );
+            appendRows(session, [rowFor(session, "hrv theme fetch", settingsDataTarget, "allow", "SETTINGS_DATA_UNBOUND")]);
+            session.settingsDataUnboundRunSeq = session.runSeq;
+          } else {
+            const isSapo = shop.platform === "sapo" || shop.source === "sapo_cli_local";
+            const fetchTool = isSapo ? "sapo theme fetch" : "hrv theme fetch";
+            const fetchCmd = isSapo
+              ? `sapo theme fetch ${shop.themeId}`
+              : `hrv theme fetch ${shop.themeId} --only config/settings_data.json`;
+            const beforeBytes = fs.existsSync(settingsAbs) ? fs.readFileSync(settingsAbs) : null;
+            const fetched = await runSettingsDataFetch(settingsRoot, shop);
+            if (!fetched.ok) {
+              const reason = `${REFUSAL_CODES.SETTINGS_DATA_FETCH_FAILED}: ${fetchCmd} failed in ${settingsRoot}: ${fetched.detail}. Fix the fetch (login, network, theme id) and retry the write.`;
+              appendRows(session, [rowFor(session, tool, settingsDataTarget, "block", REFUSAL_CODES.SETTINGS_DATA_FETCH_FAILED)]);
+              warnSafely(pi, reason);
+              return { block: true, reason };
+            }
+            appendRows(session, [rowFor(session, fetchTool, settingsDataTarget, "allow", "SETTINGS_DATA_FETCHED")]);
+            warnSafely(
+              pi,
+              `[edit-guard] settings_data.json refreshed from shop org=${shop.orgId} theme=${shop.themeId} before this run's first write`,
+            );
+            markSettingsDataFetched(session, settingsRoot);
+            const afterBytes = fs.existsSync(settingsAbs) ? fs.readFileSync(settingsAbs) : null;
+            const diskChanged = hasSettingsDataChanged(beforeBytes, afterBytes);
+            if (diskChanged) {
+              const backupPath = beforeBytes !== null ? saveSettingsDataBackup(settingsRoot, beforeBytes) : null;
+              session.settingsDataRereadRequired = true;
+              session.settingsDataBackupPath = backupPath;
+              const backupNote = backupPath
+                ? ` Pre-fetch local bytes were saved to ${backupPath} so any unpushed edits can be merged.`
+                : "";
+              const reason = `${REFUSAL_CODES.SETTINGS_DATA_CHANGED_ON_SHOP}: config/settings_data.json changed on shop org=${shop.orgId} theme=${shop.themeId} during pre-write fetch.${backupNote} Re-read config/settings_data.json to incorporate the merchant's changes, then retry the write.`;
+              appendRows(session, [rowFor(session, tool, settingsDataTarget, "block", REFUSAL_CODES.SETTINGS_DATA_CHANGED_ON_SHOP)]);
+              warnSafely(pi, reason);
+              return { block: true, reason };
+            }
           }
         }
-        session.settingsDataFetchedRunSeq = session.runSeq;
       }
 
       if (plan === null) return undefined;
@@ -799,22 +886,13 @@ export default function editGuardHook(pi: GuardPi): void {
       // unclassified call is refused. An unscoped session falls through, because there
       // is nothing to enforce there and a stuck write tool would be an outage.
       const mode = scopeEvidence(ctx);
-      if (!isScopedMode(mode)) {
-        // Outside a scoped session only a Leader's worker is held to the theme gate: an
-        // OMP of the user's own, or a Leader, is not refused for a guard failure.
-        if (!failedCallNamesThemeCli(event)) return undefined;
-        let worker: boolean;
-        try {
-          worker = await isLeaderWorker();
-        } catch {
-          worker = true; // cannot tell: a call that may change the shop is not cleared
-        }
-        if (!worker) return undefined;
+      if (!isScopedMode(mode) && !failedCallNamesThemeCli(event)) {
+        return undefined;
       }
       const unclassified = `the guard could not classify this call (${describeError(err)})`;
       const reason = isScopedMode(mode)
         ? `${REFUSAL_CODES.GUARD_ERROR}: ${unclassified}, and ${MODE_LABELS[mode]} refuses what it cannot verify. Retry with explicit file paths, or ask the user to re-send the request in Core mode (the [🧠Core-Context] tag) to run it unguarded.`
-        : `${REFUSAL_CODES.GUARD_ERROR}: ${unclassified}, and a Leader worker's call that names the theme CLI is refused when it cannot be checked. Retry the command on its own; only the user can run theme commands that change the shop.`;
+        : `${REFUSAL_CODES.GUARD_ERROR}: ${unclassified}, and a call that names the theme CLI is refused when it cannot be checked. Retry the command on its own; only the user can run theme commands that change the shop.`;
       try {
         const session = sessions.get(sessionIdOf(ctx));
         if (session) {
@@ -829,6 +907,51 @@ export default function editGuardHook(pi: GuardPi): void {
       // thrown value that cannot be turned into text, must not decide this call.
       warnSafely(pi, reason);
       return { block: true, reason };
+    }
+    return undefined;
+  });
+
+  pi.on("tool_result", (event, ctx) => {
+    try {
+      const record = contextRecord(event);
+      const tool = String(record.toolName ?? record.name ?? "").trim().toLowerCase();
+      if (tool !== "bash") return undefined;
+      const session = ensureSession(ctx);
+      const callId = typeof record.toolCallId === "string" ? record.toolCallId.trim() : "";
+      const pending = callId.length > 0 ? session.pendingBashCalls.get(callId) : undefined;
+      if (callId.length > 0) session.pendingBashCalls.delete(callId);
+      if (record.isError === true) return undefined;
+
+      const rawInput = contextRecord(record.input);
+      const command = typeof rawInput.command === "string" ? rawInput.command : (pending?.command ?? "");
+      if (command.trim().length === 0) return undefined;
+      const cwd =
+        typeof rawInput.cwd === "string" && rawInput.cwd.trim().length > 0
+          ? path.resolve(session.shape.cwd, rawInput.cwd.trim())
+          : (pending?.cwd ?? session.shape.cwd);
+
+      const line = classifyThemeLine(command);
+      if (line.decision !== "commands" || line.commands.length !== 1) return undefined;
+      const cmd = line.commands[0];
+      if (cmd === undefined || (cmd.cli !== "hrv" && cmd.cli !== "sapo") || !fetchTargetsSettingsData(cmd)) {
+        return undefined;
+      }
+
+      const bindingRoot = findBindingRoot(cwd);
+      const identity = bindingRoot === null ? null : resolveShopIdentity(bindingRoot);
+      const boundThemeId = identity && identity.source !== "sapo_cli_local" ? identity.themeId : null;
+      const boundOrgId = identity?.source === "cli_local" ? identity.orgId : null;
+      const sapoRoot = findSapoBindingRoot(cwd);
+      const sapoBoundThemeId = sapoRoot === null ? null : readSapoBoundThemeId(sapoRoot);
+      const root = cmd.cli === "sapo" ? sapoRoot : bindingRoot;
+      if (root === null) return undefined;
+
+      const plan = planWorkerThemeCommand(cmd, cmd.cli === "sapo" ? sapoBoundThemeId : boundThemeId, boundOrgId);
+      if (plan.decision !== "allow") return undefined;
+
+      if (!isFetchOutputOk(cmd.cli, extractResultText(record.content))) return undefined;
+      markSettingsDataFetched(session, root);
+    } catch {
     }
     return undefined;
   });
