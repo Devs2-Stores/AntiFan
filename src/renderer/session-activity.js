@@ -83,10 +83,13 @@ class SessionActivityTracker {
     ingest(sessionId, data) {
         if (!sessionId || !data || typeof data !== 'string')
             return;
+        // A wait marker split across chunks starts in the ≤64-char tail, so only the tail and the
+        // first marker-length of this chunk can hold one the `includes` scan of `data` missed;
+        // joining the whole chunk to the tail copied every chunk once more just to look there.
         const tailPreview = this.sessions.get(sessionId)?.tail || '';
         const waitPreview = CONTROL_PREVIEW[0] ?? '';
         if (CONTROL_PREVIEW.some((marker) => data.includes(marker)) ||
-            (tailPreview + data).includes(waitPreview)) {
+            (tailPreview && (tailPreview + data.slice(0, waitPreview.length - 1)).includes(waitPreview))) {
             this.classify(sessionId, data);
             return;
         }
@@ -120,15 +123,22 @@ class SessionActivityTracker {
             return;
         let act = this.sessions.get(sessionId);
         if (!act) {
-            act = { isStreaming: false, isAi: false, isWaiting: false, isCompleted: false, isSleeping: false, isThinking: false, idleTimer: null, doneTimer: null, thinkTimer: null, tail: '' };
+            act = { isStreaming: false, isAi: false, isWaiting: false, isCompleted: false, isSleeping: false, isThinking: false, idleTimer: null, idleAt: 0, doneTimer: null, thinkTimer: null, tail: '' };
             this.sessions.set(sessionId, act);
         }
-        const combined = act.tail + data;
-        act.tail = data.length > TAIL_BYTES ? data.slice(-TAIL_BYTES) : combined.slice(-TAIL_BYTES);
+        const previousTail = act.tail;
+        act.tail = data.length > TAIL_BYTES ? data.slice(-TAIL_BYTES) : (previousTail + data).slice(-TAIL_BYTES);
         // Any real output revokes the presence flag the daemon's liveness set.
         act.isSleeping = false;
-        const waitOnIdx = Math.max(...WAIT_ON_MARKERS.map((m) => combined.lastIndexOf(m)));
-        const waitOffIdx = Math.max(...WAIT_OFF_MARKERS.map((m) => combined.lastIndexOf(m)));
+        // Every marker starts with ESC ']': one lies in tail+data only if this chunk holds that pair,
+        // the old tail does, or the old tail ends on the ESC the chunk's ']' continues.
+        let waitOnIdx = -1;
+        let waitOffIdx = -1;
+        if (data.includes('\x1b]') || previousTail.includes('\x1b]') || previousTail.endsWith('\x1b')) {
+            const combined = previousTail + data;
+            waitOnIdx = Math.max(...WAIT_ON_MARKERS.map((m) => combined.lastIndexOf(m)));
+            waitOffIdx = Math.max(...WAIT_OFF_MARKERS.map((m) => combined.lastIndexOf(m)));
+        }
         if (waitOffIdx !== -1 && waitOffIdx > waitOnIdx) {
             act.tail = '';
             act.isWaiting = false;
@@ -151,7 +161,8 @@ class SessionActivityTracker {
             return;
         if (SHELL_BANNER_RES.some((re) => re.test(clean)))
             return;
-        if (AI_MARKER_RE.test(data))
+        // isAi only ever turns on here, so a session already marked skips the scan of the chunk.
+        if (!act.isAi && AI_MARKER_RE.test(data))
             act.isAi = true;
         const isWaitPrompt = YES_NO_TAIL_RE.test(clean) ||
             (act.isAi &&
@@ -167,15 +178,28 @@ class SessionActivityTracker {
         }
         if (act.isWaiting)
             act.isWaiting = false;
-        this.settleTimers(act);
         const wasStreaming = act.isStreaming;
         act.isStreaming = true;
         act.isThinking = false;
         act.isCompleted = false;
         if (!wasStreaming)
             this.changed(sessionId);
+        // While output streams only the idle timer is live (thinking/done timers start after it
+        // fires), so moving its deadline replaces a clear+set per classify pass for every session.
+        act.idleAt = Date.now() + IDLE_MS;
+        if (act.idleTimer)
+            return;
+        this.settleTimers(act);
+        this.armIdle(sessionId, act, IDLE_MS);
+    }
+    armIdle(sessionId, act, delayMs) {
         act.idleTimer = setTimeout(() => {
             act.idleTimer = null;
+            const remaining = act.idleAt - Date.now();
+            if (remaining > 0) {
+                this.armIdle(sessionId, act, remaining);
+                return;
+            }
             act.isStreaming = false;
             if (act.isAi) {
                 // An agent turn that went quiet is thinking, not done: long tool calls
@@ -205,7 +229,7 @@ class SessionActivityTracker {
                     this.changed(sessionId);
                 }, DONE_HOLD_MS);
             }
-        }, IDLE_MS);
+        }, delayMs);
     }
     /** A settled record holds no live timer; the completed badge arms separately. */
     settleTimers(act) {
@@ -268,7 +292,7 @@ class SessionActivityTracker {
     noteSleeping(sessionId) {
         let act = this.sessions.get(sessionId);
         if (!act) {
-            act = { isStreaming: false, isAi: false, isWaiting: false, isCompleted: false, isSleeping: true, isThinking: false, idleTimer: null, doneTimer: null, thinkTimer: null, tail: '' };
+            act = { isStreaming: false, isAi: false, isWaiting: false, isCompleted: false, isSleeping: true, isThinking: false, idleTimer: null, idleAt: 0, doneTimer: null, thinkTimer: null, tail: '' };
             this.sessions.set(sessionId, act);
             this.changed(sessionId);
             return;
@@ -286,7 +310,7 @@ class SessionActivityTracker {
     noteRunning(sessionId) {
         let act = this.sessions.get(sessionId);
         if (!act) {
-            act = { isStreaming: false, isAi: false, isWaiting: false, isCompleted: false, isSleeping: false, isThinking: false, idleTimer: null, doneTimer: null, thinkTimer: null, tail: '' };
+            act = { isStreaming: false, isAi: false, isWaiting: false, isCompleted: false, isSleeping: false, isThinking: false, idleTimer: null, idleAt: 0, doneTimer: null, thinkTimer: null, tail: '' };
             this.sessions.set(sessionId, act);
             this.changed(sessionId);
             return;
@@ -308,7 +332,7 @@ class SessionActivityTracker {
         let act = this.sessions.get(sessionId);
         if (waiting) {
             if (!act) {
-                act = { isStreaming: false, isAi: true, isWaiting: false, isCompleted: false, isSleeping: false, isThinking: false, idleTimer: null, doneTimer: null, thinkTimer: null, tail: '' };
+                act = { isStreaming: false, isAi: true, isWaiting: false, isCompleted: false, isSleeping: false, isThinking: false, idleTimer: null, idleAt: 0, doneTimer: null, thinkTimer: null, tail: '' };
                 this.sessions.set(sessionId, act);
             }
             if (act.isWaiting)

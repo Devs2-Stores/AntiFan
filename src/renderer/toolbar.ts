@@ -3146,6 +3146,9 @@ function escapeHtml(text: string): string {
 let draggedTabId: string | null = null;
 // One pending "scroll the active tab into view" frame callback; see renderTabs().
 let activeTabScrollRaf = 0;
+// Active tab id, position and strip length at the last scroll: scrollIntoView forces layout,
+// and the strip re-renders on every broadcast, so it runs only when one of these moved.
+let lastActiveTabScrollKey = '';
 let lastTabsSignature = '';
 let lastBookmarksSignature = '';
 let lastChromeProfileName = '';
@@ -3399,14 +3402,13 @@ function renderTabs() {
     if (tabEl.className !== nextTabClassName) tabEl.className = nextTabClassName;
     const nextAriaSelected = isActive ? 'true' : 'false';
     if (tabEl.getAttribute('aria-selected') !== nextAriaSelected) tabEl.setAttribute('aria-selected', nextAriaSelected);
-    if (isActive) {
+    const activeTabScrollKey = isActive ? `${tab.id}:${index}:${currentTabs.length}` : '';
+    if (isActive && activeTabScrollKey !== lastActiveTabScrollKey) {
+      lastActiveTabScrollKey = activeTabScrollKey;
       // Keep the active tab on screen: with a hidden scrollbar an off-screen active tab
       // is invisible, which makes switching to a later tab look like it did nothing.
-      // Coalesced to one pending callback: the strip re-renders on every state broadcast
-      // (a retitling page drives it at up to 5 Hz), and an uncancelled schedule per render
-      // retains that render's closure — this element, the tab payload it captured, and the
-      // per-render Map/Set — for as long as the frame loop is stalled. Cancelling first also
-      // scrolls the element of the latest render rather than a superseded one.
+      // Coalesced to one pending callback: a burst of renders scrolls the element of the
+      // latest render once, and a cancelled schedule releases its closure.
       if (activeTabScrollRaf) cancelAnimationFrame(activeTabScrollRaf);
       activeTabScrollRaf = requestAnimationFrame(() => {
         activeTabScrollRaf = 0;
