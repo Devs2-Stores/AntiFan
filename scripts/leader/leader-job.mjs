@@ -36,13 +36,14 @@ import { AGY_DEFAULT_CATALOG, catalogEntry, catalogFile, EFFORT_LEVELS, escalate
 import { evidenceRecord, evidenceRefusals, loadEvidence, ownerQuoteProblem, scanCliApprovals } from "./qa-gates.mjs";
 import { index as shopFolderIndex } from "./shop-folder-index.mjs";
 import { workerTurnState } from "./worker-status.mjs";
+import { RestoreError, runRestore } from "./round-restore.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
 const DEFAULT_DATA_ROOT = "E:/Work/.antifan-data";
 const JOB_SCHEMA = "leader-job/1";
 const HOST = "Taiz";
-const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model"]);
+const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "dry-run"]);
 const VERIFY_KINDS = ["sheet", "dashboard", "storefront", "adhoc"];
 const VERIFY_STATUSES = ["PASS", "WARN", "FAIL", "UNREADABLE"];
 const PROBES = { themeId: "themeId.js", overflow: "overflow.js", "element-rect": "element-rect.js", "dashboard-issue": "dashboard-issue.js", "trello-card": "trello-card.js", "telegram-otp": "telegram-otp.js" };
@@ -292,6 +293,11 @@ Commands
        An ad-hoc job reaches closed from state verified (record --kind adhoc PASS|WARN first). One left in worker_dead has
        no valid round to check: dispatch a new round to a fresh worker, or, once the user says the work stops,
        close --job DIR --force (explicit, never silently).
+  restore --job DIR --round N [--dry-run] [--file PATH]...
+       Restore files from <job>/snapshots/r<N>/manifest.json: copies existed=true files back (after checking sha256)
+       and deletes existed=false files created by the worker. Saves current files into <job>/snapshots/r<N>/pre-restore-<ts>/
+       before overwriting/deleting so the restore itself can be undone, and appends an event to job.rounds[N].restores.
+       --dry-run prints planned changes without touching disk; refused (exit 4) while a round is still dispatched.
   approve-push --worker TERMINAL --theme ID --cwd DIR --files "a b c" --quote "<the user's words>" [--ttl-min N] [--job DIR]
   approve-push --worker TERMINAL --theme ID --cwd DIR --files "a b c" --quote-file FILE [--ttl-min N] [--job DIR]
        Legacy: records a one-use approval (30 minutes at most) for a push to a LIVE theme. Since 2026-11-03 no push needs
@@ -3355,6 +3361,31 @@ function cmdReap(flags) {
   return closed && closed.exit ? EXIT.CHECK_FAILED : EXIT.OK;
 }
 
+function cmdRestore(flags) {
+  const { dir, job } = loadJob(flags);
+  const rawRound = String(req(flags, "round")).trim();
+  if (!/^\d+$/.test(rawRound)) throw new CliError(EXIT.USAGE, `--round must be a positive integer, got ${JSON.stringify(one(flags, "round"))}`);
+  const n = Number(rawRound);
+  if (!Number.isSafeInteger(n) || n < 1) throw new CliError(EXIT.USAGE, `--round must be a positive integer, got ${JSON.stringify(one(flags, "round"))}`);
+  const round = job.rounds.find((r) => r.n === n);
+  if (!round) throw new CliError(EXIT.USAGE, `round ${n} does not exist (have ${job.rounds.map((r) => r.n).join(",") || "none"})`);
+  const dryRun = one(flags, "dry-run") === true;
+  const filterFiles = many(flags, "file");
+  let out;
+  try {
+    out = runRestore({ jobDir: dir, job, round, filterFiles, dryRun });
+  } catch (e) {
+    if (e instanceof RestoreError) throw new CliError(e.code, e.message, e.extra);
+    throw e;
+  }
+  if (!dryRun) {
+    round.restores = [...(Array.isArray(round.restores) ? round.restores : []), out.event];
+    saveJob(dir, job);
+  }
+  emit({ cmd: "restore", ok: true, ...out.result });
+  return EXIT.OK;
+}
+
 // ---------------------------------------------------------------- main
 
 const COMMANDS = {
@@ -3378,11 +3409,12 @@ const COMMANDS = {
   close: cmdClose,
   "needs-me": cmdNeedsMe,
   lessons: cmdLessons,
+  restore: cmdRestore,
   "approve-push": cmdApprovePush,
 };
 
 /** Commands whose state or flag refusals print the exact command that works now (`next:` line and JSON `next` field). */
-const NEXT_HINT_COMMANDS = new Set(["record", "approve", "close", "dispatch", "validate-report", "fill-task"]);
+const NEXT_HINT_COMMANDS = new Set(["record", "approve", "close", "dispatch", "validate-report", "fill-task", "restore"]);
 
 /** The command shape to retype when a flag was wrong, so the option names never have to be guessed. */
 const COMMAND_FORMS = {
@@ -3392,6 +3424,7 @@ const COMMAND_FORMS = {
   dispatch: "dispatch --job DIR --worker TERMINAL [--kind work|followup|close|review] [--prompt FILE] [--cwd DIR] [--skip-token-probe] [--allow-ide-suffix-model]",
   "validate-report": "validate-report --job DIR [--round N]",
   "fill-task": "fill-task --job DIR --task-file FILE [--customer-file FILE] [--label TEXT]",
+  restore: "restore --job DIR --round N [--dry-run] [--file PATH]...",
 };
 
 /**
