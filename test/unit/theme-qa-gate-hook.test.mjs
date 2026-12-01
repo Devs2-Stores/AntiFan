@@ -25,6 +25,18 @@ const HOOK_SRC_DIR = path.join(REPO, "src", "omp-hooks");
 const HOOK_PATH = process.env.THEME_QA_GATE_HOOK ?? path.join(HOOK_SRC_DIR, "theme-qa-gate.ts");
 /** src/omp-hooks modules the hook imports relatively; staged beside every load. */
 const HOOK_DEPS = ["edit-mode.ts", "theme-paths.ts", "edit-guard-policy.ts"];
+const EXTRA_DEPS = [
+  {
+    rel: path.join("src", "main", "config", "storage-locations.ts"),
+    name: "storage-locations.mts",
+    specifiers: ['from "../main/config/storage-locations"', "from '../main/config/storage-locations'"],
+  },
+  {
+    rel: path.join("src", "main", "security", "windows-acl.ts"),
+    name: "windows-acl.mts",
+    specifiers: ['from "../security/windows-acl"', "from '../security/windows-acl'"],
+  },
+];
 
 // The hook reads ANTIFAN_EDIT_MODE from the real process env: a developer shell
 // that exported it must not change what these tests observe.
@@ -55,6 +67,10 @@ const depSources = HOOK_DEPS.map((dep) => {
   const file = path.join(HOOK_SRC_DIR, dep);
   return { name: dep.replace(/\.ts$/, ".mts"), source: fs.readFileSync(file, "utf8") };
 });
+const extraDepSources = EXTRA_DEPS.map((dep) => ({
+  ...dep,
+  source: fs.readFileSync(path.join(REPO, dep.rel), "utf8"),
+}));
 
 /**
  * Point the staged copy's relative imports at its staged neighbours: Node's ESM
@@ -65,6 +81,11 @@ function stagedSource(source) {
   let out = source;
   for (const dep of depSources) {
     out = out.split(`from "./${dep.name.replace(/\.mts$/, "")}"`).join(`from "./${dep.name}"`);
+  }
+  for (const dep of extraDepSources) {
+    for (const spec of dep.specifiers) {
+      out = out.split(spec).join(`from "./${dep.name}"`);
+    }
   }
   return out;
 }
@@ -106,9 +127,13 @@ function loadHook() {
   for (const dep of depSources) {
     fs.writeFileSync(path.join(dir, dep.name), stagedSource(dep.source), "utf8");
   }
+  for (const dep of extraDepSources) {
+    fs.writeFileSync(path.join(dir, dep.name), stagedSource(dep.source), "utf8");
+  }
   const file = path.join(dir, `hook-${loadSeq++}.mts`);
   fs.writeFileSync(file, stagedSource(hookSource), "utf8");
   const mod = require(file);
+  const storageLocations = require(path.join(dir, "storage-locations.mts")).StorageLocations;
   const factory = mod.default ?? mod;
   assert.equal(typeof factory, "function", "hook module must default-export a factory");
   const handlers = new Map();
@@ -122,7 +147,7 @@ function loadHook() {
   for (const event of ["tool_call", "tool_result", "context", "turn_end", "session_start"]) {
     assert.equal(typeof handlers.get(event), "function", `hook must register a ${event} handler`);
   }
-  return { handlers, sent, entries, mod };
+  return { handlers, sent, entries, mod, storageLocations };
 }
 function makeWorkspace() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "qa-gate-ws-"));
@@ -3063,4 +3088,153 @@ test("CERTIFIED_SCOPED never clears the gate on its own", () => {
     gateStaysArmedAfter({ certification: "CERTIFIED_SCOPED", certificationBasis: "baseline", baselineProvenance: ALL_COMPARE_RECEIPTS, certificationScope: "scoped" }),
     true
   );
+});
+
+test("theme without .antifan/ arms the gate (soft-remind, no block) and writes qa-debt.json on scoped turn_end", () => {
+  const makeRawTheme = (layoutFile, templateRel) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "qa-gate-raw-theme-"));
+    scratchDirs.push(dir);
+    fs.mkdirSync(path.join(dir, "layout"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "config"), { recursive: true });
+    fs.mkdirSync(path.join(dir, path.dirname(templateRel)), { recursive: true });
+    fs.writeFileSync(path.join(dir, "layout", layoutFile), "<html></html>", "utf8");
+    fs.writeFileSync(path.join(dir, "config", "settings_data.json"), "{}", "utf8");
+    fs.writeFileSync(path.join(dir, templateRel), "<div></div>", "utf8");
+    return dir;
+  };
+
+  const hrvTheme = makeRawTheme("theme.liquid", "sections/hero.liquid");
+  const { handlers: hrvHandlers } = loadHook();
+  const hrvCtx = { cwd: hrvTheme };
+  const callRes = writeCall(hrvHandlers, hrvCtx, path.join(hrvTheme, "sections", "hero.liquid"));
+  assert.equal(callRes, undefined);
+  const hrvResText = resText(result(hrvHandlers, hrvCtx, "ok"));
+  assert.equal(count(hrvResText, GATE_REMINDER_SENTINEL), 1);
+
+  const sapoTheme = makeRawTheme("theme.bwt", "templates/index.bwt");
+  const { handlers: sapoHandlers } = loadHook();
+  const sapoCtx = { cwd: sapoTheme };
+  const sapoCallRes = writeCall(sapoHandlers, sapoCtx, path.join(sapoTheme, "templates", "index.bwt"));
+  assert.equal(sapoCallRes, undefined);
+  const sapoResText = resText(result(sapoHandlers, sapoCtx, "ok"));
+  assert.equal(count(sapoResText, GATE_REMINDER_SENTINEL), 1);
+
+  const scopedTheme = makeRawTheme("theme.liquid", "sections/hero.liquid");
+  withEditMode("fast", () => {
+    const { handlers: scopedHandlers } = loadHook();
+    const scopedCtx = sessionCtx(scopedTheme, "01a0raw-theme-debt", [modeEntry("fast")]);
+    scopedHandlers.get("session_start")({}, scopedCtx);
+    writeCall(scopedHandlers, scopedCtx, path.join(scopedTheme, "sections", "hero.liquid"));
+    scopedHandlers.get("turn_end")({ type: "turn_end" }, scopedCtx);
+  });
+
+  const debtFile = path.join(scopedTheme, ".antifan", "qa-debt.json");
+  assert.equal(fs.existsSync(debtFile), true);
+  const debt = JSON.parse(fs.readFileSync(debtFile, "utf8"));
+  assert.equal(
+    debt.root.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase(),
+    scopedTheme.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()
+  );
+  assert.deepEqual(debt.files, ["sections/hero.liquid"]);
+});
+
+test("missing ANTIFAN_DATA_ROOT still suspends gate when bridge.json records a dead PID", () => {
+  const prevDataRoot = process.env.ANTIFAN_DATA_ROOT;
+  const prevConfigDir = process.env.ANTIFAN_CONFIG_DIR;
+
+  const fakeDataRoot = fs.mkdtempSync(path.join(os.tmpdir(), "qa-gate-default-data-"));
+  const defaultConfigDir = path.join(fakeDataRoot, "config");
+  const themeDir = fs.mkdtempSync(path.join(os.tmpdir(), "qa-gate-bridge-theme-"));
+  scratchDirs.push(fakeDataRoot, themeDir);
+
+  fs.mkdirSync(defaultConfigDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(defaultConfigDir, "bridge.json"),
+    JSON.stringify({ pid: 99999999, health: "listening", updatedAt: Date.now(), heartbeatMs: 5000 }),
+    "utf8"
+  );
+  fs.mkdirSync(path.join(themeDir, "layout"), { recursive: true });
+  fs.mkdirSync(path.join(themeDir, "config"), { recursive: true });
+  fs.mkdirSync(path.join(themeDir, "sections"), { recursive: true });
+  fs.writeFileSync(path.join(themeDir, "layout", "theme.liquid"), "<html></html>", "utf8");
+  fs.writeFileSync(path.join(themeDir, "config", "settings_data.json"), "{}", "utf8");
+  fs.writeFileSync(path.join(themeDir, "sections", "hero.liquid"), "<section></section>", "utf8");
+
+  const { handlers, entries, storageLocations } = loadHook();
+  const origResolveDefault = storageLocations.resolveDefaultDataRoot;
+  try {
+    delete process.env.ANTIFAN_DATA_ROOT;
+    delete process.env.ANTIFAN_CONFIG_DIR;
+    storageLocations.resolveDefaultDataRoot = () => fakeDataRoot;
+
+    const ctx = { cwd: themeDir };
+    writeCall(handlers, ctx, path.join(themeDir, "sections", "hero.liquid"));
+    const res = result(handlers, ctx, "edit applied");
+    assert.ok(!resText(res).includes(GATE_REMINDER_SENTINEL));
+    assert.ok(
+      entries.some((e) => e.customType === "antifan-bridge-suspension" && e.data?.code === "HEALTH_PID_DEAD")
+    );
+    const ctxRes = handlers.get("context")({ messages: [] }, ctx);
+    assert.ok(
+      ctxRes && ctxRes.messages.some((m) => m.details?.kind === "bridge-suspended" && m.details?.code === "HEALTH_PID_DEAD")
+    );
+
+    const explicitConfigRoot = fs.mkdtempSync(path.join(os.tmpdir(), "qa-gate-explicit-cfg-"));
+    scratchDirs.push(explicitConfigRoot);
+    fs.writeFileSync(
+      path.join(explicitConfigRoot, "bridge.json"),
+      JSON.stringify({ pid: 99999999, health: "listening", updatedAt: Date.now(), heartbeatMs: 5000 }),
+      "utf8"
+    );
+    process.env.ANTIFAN_CONFIG_DIR = explicitConfigRoot;
+    const { handlers: cfgHandlers, entries: cfgEntries } = loadHook();
+    writeCall(cfgHandlers, ctx, path.join(themeDir, "sections", "hero.liquid"));
+    const cfgRes = result(cfgHandlers, ctx, "edit applied");
+    assert.ok(!resText(cfgRes).includes(GATE_REMINDER_SENTINEL));
+    assert.ok(
+      cfgEntries.some((e) => e.customType === "antifan-bridge-suspension" && e.data?.code === "HEALTH_PID_DEAD")
+    );
+    const cfgCtxRes = cfgHandlers.get("context")({ messages: [] }, ctx);
+    assert.ok(
+      cfgCtxRes && cfgCtxRes.messages.some((m) => m.details?.kind === "bridge-suspended" && m.details?.code === "HEALTH_PID_DEAD")
+    );
+  } finally {
+    storageLocations.resolveDefaultDataRoot = origResolveDefault;
+    if (prevDataRoot !== undefined) process.env.ANTIFAN_DATA_ROOT = prevDataRoot;
+    else delete process.env.ANTIFAN_DATA_ROOT;
+    if (prevConfigDir !== undefined) process.env.ANTIFAN_CONFIG_DIR = prevConfigDir;
+    else delete process.env.ANTIFAN_CONFIG_DIR;
+  }
+});
+
+test("non-theme directory without .antifan/ neither arms the gate nor writes qa-debt.json", () => {
+  const plainConfigOnly = fs.mkdtempSync(path.join(os.tmpdir(), "qa-gate-non-theme-cfg-"));
+  const layoutWithoutConfig = fs.mkdtempSync(path.join(os.tmpdir(), "qa-gate-non-theme-nocfg-"));
+  scratchDirs.push(plainConfigOnly, layoutWithoutConfig);
+
+  fs.mkdirSync(path.join(plainConfigOnly, "config"), { recursive: true });
+  fs.mkdirSync(path.join(plainConfigOnly, "sections"), { recursive: true });
+  fs.writeFileSync(path.join(plainConfigOnly, "config", "app.json"), "{}", "utf8");
+  fs.writeFileSync(path.join(plainConfigOnly, "sections", "hero.liquid"), "<div></div>", "utf8");
+
+  fs.mkdirSync(path.join(layoutWithoutConfig, "layout"), { recursive: true });
+  fs.mkdirSync(path.join(layoutWithoutConfig, "sections"), { recursive: true });
+  fs.writeFileSync(path.join(layoutWithoutConfig, "layout", "theme.liquid"), "<html></html>", "utf8");
+  fs.writeFileSync(path.join(layoutWithoutConfig, "sections", "hero.liquid"), "<div></div>", "utf8");
+
+  for (const dir of [plainConfigOnly, layoutWithoutConfig]) {
+    const { handlers } = loadHook();
+    const ctx = { cwd: dir };
+    writeCall(handlers, ctx, path.join(dir, "sections", "hero.liquid"));
+    assert.equal(fire(handlers, ctx, 2 * REMIND_EVERY).reminders, 0);
+
+    withEditMode("fast", () => {
+      const { handlers: scopedHandlers } = loadHook();
+      const scopedCtx = sessionCtx(dir, "01a0nontheme-debt", [modeEntry("fast")]);
+      scopedHandlers.get("session_start")({}, scopedCtx);
+      writeCall(scopedHandlers, scopedCtx, path.join(dir, "sections", "hero.liquid"));
+      scopedHandlers.get("turn_end")({ type: "turn_end" }, scopedCtx);
+    });
+    assert.equal(fs.existsSync(path.join(dir, ".antifan", "qa-debt.json")), false);
+  }
 });

@@ -64,6 +64,7 @@ import {
 } from "./edit-mode";
 import { resolveWorkspaceShape } from "./theme-paths";
 import { DEVICE_PATH_RE } from "./edit-guard-policy";
+import { StorageLocations } from "../main/config/storage-locations";
 
 interface ExtensionContext {
   cwd?: string;
@@ -376,12 +377,22 @@ export function bridgeOutageEvidence(content?: unknown, now = Date.now(), truste
     }
   }
 
-  const dataRoot = process.env.ANTIFAN_DATA_ROOT;
-  if (!dataRoot) {
-    return { down: false, code: "", key: "" };
+  const envConfigDir = process.env.ANTIFAN_CONFIG_DIR?.trim();
+  let configDir: string;
+  if (envConfigDir) {
+    configDir = envConfigDir;
+  } else {
+    const envDataRoot = process.env.ANTIFAN_DATA_ROOT?.trim();
+    if (envDataRoot) {
+      configDir = path.join(envDataRoot, "config");
+    } else {
+      try {
+        configDir = path.join(StorageLocations.resolveDefaultDataRoot(), "config");
+      } catch {
+        return { down: false, code: "", key: "" };
+      }
+    }
   }
-
-  const configDir = process.env.ANTIFAN_CONFIG_DIR || path.join(dataRoot, "config");
   const devFile = path.join(configDir, "bridge-dev.json");
   const prodFile = path.join(configDir, "bridge.json");
 
@@ -670,11 +681,11 @@ function resolveThemeTarget(
   const absTarget = toAbsolutePath(target, cwd);
   const normTarget = absTarget.replace(/\\/g, "/");
   if (NON_THEME_SEGMENT_RE.test(normTarget)) return null;
-  const root = findAnnotationWorkspace(absTarget, cwd);
+  const concreteThemeRoot = findNearestThemeRoot(absTarget);
+  const root = findAnnotationWorkspace(absTarget, cwd) ?? concreteThemeRoot;
   if (!root || isAntiFanRepo(root)) return null;
   const rel = toRootRelative(root, absTarget);
   if (!rel || !THEME_PATH_RE.test(rel)) return null;
-  const concreteThemeRoot = findNearestThemeRoot(absTarget);
   if (concreteThemeRoot) {
     const themeRelToRoot = toRootRelative(root, concreteThemeRoot);
     if (concreteThemeRoot !== path.normalize(root) && themeRelToRoot === null) {
