@@ -39,13 +39,14 @@ import { workerTurnState } from "./worker-status.mjs";
 import { RestoreError, runRestore } from "./round-restore.mjs";
 import { applyDepsUpdate, blockingSummary, depState, formatDepsNextHint, resolveInitialDeps } from "./job-deps.mjs";
 import { parseSnapshotMaxMb, splitFilePatterns, takeSnapshot } from "./round-snapshot.mjs";
+import { BroadcastError, runBroadcast } from "./broadcast.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
 const DEFAULT_DATA_ROOT = "E:/Work/.antifan-data";
 const JOB_SCHEMA = "leader-job/1";
 const HOST = "Taiz";
-const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "dry-run", "ignore-deps", "no-snapshot"]);
+const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "dry-run", "ignore-deps", "no-snapshot", "idle", "busy", "send"]);
 const VERIFY_KINDS = ["sheet", "dashboard", "storefront", "adhoc"];
 const VERIFY_STATUSES = ["PASS", "WARN", "FAIL", "UNREADABLE"];
 const PROBES = { themeId: "themeId.js", overflow: "overflow.js", "element-rect": "element-rect.js", "dashboard-issue": "dashboard-issue.js", "trello-card": "trello-card.js", "telegram-otp": "telegram-otp.js" };
@@ -293,6 +294,12 @@ Commands
        Each row shows roundsUsed/maxRounds (work+followup rounds that are not dead) and deadRounds/maxDeadRounds.
   needs-me [--leader T] [--all] [--stale-hours N] [--text]
        Read-only board of the Leader's jobs: who waits for the user, dead workers, stale jobs. --text prints one screen.
+  broadcast --text "<one line>" [--all|--idle|--busy] [--job DIR...] [--leader T] [--send]
+       Select live workers of the Leader's open jobs (using worker-status/liveness), print a terminal.write
+       {sessionId, message} payload for each idle OMP pane (running/waiting_user panes are marked deferred, never
+       forced) and append a record to <jobDir>/broadcasts.jsonl for every matched job. --send delivers ready
+       payloads directly via the AntiFan MCP proxy (same Leader-scope check as close-worker.mjs; deferred panes
+       are still not forced).
   lessons  List the PENDING lesson candidates that closing jobs stored in AntiFan Core (LEADER_LEARN=off disables learning).
   approve --job DIR [--allow-outstanding] [--force]  User said yes: state=user-approved; mints the one-time close token.
   close --job DIR [--without-done] [--force] [--keep-workers]  state=closed (needs approval and a verified close round).
@@ -3509,10 +3516,79 @@ function cmdRestore(flags) {
   return EXIT.OK;
 }
 
+async function cmdBroadcast(flags) {
+  const jobArgs = many(flags, "job");
+  const explicitLeader = one(flags, "leader") || null;
+  const leader = explicitLeader || process.env.ANTIFAN_TERMINAL_SESSION_ID || null;
+  const jobs = [];
+  if (jobArgs.length > 0) {
+    const seenDirs = new Set();
+    for (const arg of jobArgs) {
+      const dir = resolveJobDir(arg);
+      const key = normalizeFolder(dir);
+      if (seenDirs.has(key)) continue;
+      seenDirs.add(key);
+      let job;
+      try {
+        job = JSON.parse(fs.readFileSync(path.join(dir, "job.json"), "utf8"));
+      } catch (e) {
+        throw new CliError(EXIT.USAGE, `job.json is not valid JSON: ${e.message}`);
+      }
+      if (job.schema !== JOB_SCHEMA) throw new CliError(EXIT.USAGE, `job.json schema is ${JSON.stringify(job.schema)}, expected ${JOB_SCHEMA}`);
+      jobs.push({ dir, job });
+    }
+  } else {
+    if (!leader) throw new CliError(EXIT.USAGE, "pass --leader TERMINAL or --job DIR (ANTIFAN_TERMINAL_SESSION_ID is not set)");
+    jobs.push(...readLeaderJobs(leader));
+  }
+  let res;
+  try {
+    res = await runBroadcast({
+      text: one(flags, "text"),
+      all: one(flags, "all") === true,
+      idle: one(flags, "idle") === true,
+      busy: one(flags, "busy") === true,
+      send: one(flags, "send") === true,
+      jobs,
+      leader,
+      explicitLeader,
+      runsDir: runsDirOf(flags),
+      sessionsDir: one(flags, "sessions-dir") || defaultSessionsDir(),
+      configDir: one(flags, "config-dir") || defaultDirs().configDir,
+      env: process.env,
+    });
+  } catch (e) {
+    if (e instanceof BroadcastError) throw new CliError(e.code, e.message, e.extra);
+    throw e;
+  }
+  for (const t of res.targets) emit({ cmd: "broadcast", type: "target", id: res.id, at: res.at, ...t });
+  emit({
+    cmd: "broadcast",
+    ok: res.ok,
+    id: res.id,
+    at: res.at,
+    leader: res.leader,
+    filter: res.filter,
+    mode: res.mode,
+    text: res.text,
+    total: res.total,
+    ready: res.ready,
+    sent: res.sent,
+    deferred: res.deferred,
+    failed: res.failed,
+    targets: res.targets,
+    skipped: res.skipped,
+    logFiles: res.logFiles,
+    note: res.note,
+  });
+  return res.exitCode;
+}
+
 // ---------------------------------------------------------------- main
 
 const COMMANDS = {
   reap: cmdReap,
+  broadcast: cmdBroadcast,
   init: cmdInit,
   deps: cmdDeps,
   "fill-task": cmdFillTask,
