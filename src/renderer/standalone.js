@@ -7226,86 +7226,99 @@ function notifySessionActivity(sessionId, data) {
 }
 
 
-function updateTabActivityUi(sessionId) {
-  const wrap = tabsEl?.querySelector(`.terminal-tab-wrap[data-session-id="${sessionId}"]`);
-  if (!wrap) return;
+const TAB_ACTIVITY_UI_SPECS = {
+  sleeping: {
+    iconHtml: `<span class="terminal-tab-sleep-icon" title="Phiên đang ngủ. Gõ phím để đánh thức" aria-label="Đang ngủ">${iconSvg(ICON_MOON, 11)}</span>`,
+    beaconClass: 'sleeping',
+    beaconTitle: '💤 Đang ngủ (PTY đã giải phóng)',
+  },
+  waiting: {
+    iconHtml: `<span class="terminal-tab-waiting-pulse" title="❓ Đang chờ câu trả lời / phê duyệt của bạn...">?</span>`,
+    beaconClass: 'waiting',
+    beaconTitle: '❓ Đang chờ câu trả lời',
+  },
+  'streaming-ai': {
+    iconHtml: `<span class="terminal-tab-ai-pulse" title="⚡ AI Agent đang thực thi / phản hồi...">⚡</span>`,
+    beaconClass: 'streaming',
+    beaconTitle: '⚡ AI đang phản hồi...',
+  },
+  streaming: {
+    iconHtml: `<span class="terminal-tab-spinner" title="Đang thực thi lệnh..."></span>`,
+    beaconClass: 'streaming',
+    beaconTitle: 'Đang xử lý...',
+  },
+  thinking: {
+    iconHtml: `<span style="font-size:11px;" title="Agent đang suy nghĩ…">🤔</span>`,
+    beaconClass: 'thinking',
+    beaconTitle: '⏳ Agent đang suy nghĩ…',
+  },
+  completed: {
+    iconHtml: `<span style="color:#10b981;font-weight:bold;font-size:11px;" title="Thực thi hoàn tất">✓</span>`,
+    beaconClass: 'completed',
+    beaconTitle: '✓ Hoàn tất',
+  },
+  idle: {
+    iconHtml: `<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 5 8 8 4 11"/><line x1="9" y1="11" x2="13" y2="11"/></svg>`,
+    beaconClass: '',
+    beaconTitle: '',
+  },
+};
 
-  const act = sessionActivity.get(sessionId);
-  const iconEl = wrap.querySelector('.terminal-tab-icon');
-  const beaconEl = wrap.querySelector('.terminal-tab-status-beacon');
+const tabActivityWrapCache = new Map();
 
+function resolveTabActivityState(sessionId, act) {
   // Sleep is the terminal presentation state: a sleeping tab shows 💤 and must
   // not be repainted as streaming by a stale activity timer.
-  if (isSessionSleeping(sessionId)) {
-    wrap.classList.remove('is-streaming', 'is-completed', 'is-waiting');
-    if (iconEl) {
-      iconEl.innerHTML = `<span class="terminal-tab-sleep-icon" title="Phiên đang ngủ. Gõ phím để đánh thức" aria-label="Đang ngủ">${iconSvg(ICON_MOON, 11)}</span>`;
-    }
-    if (beaconEl) {
-      beaconEl.className = 'terminal-tab-status-beacon sleeping';
-      beaconEl.title = '💤 Đang ngủ (PTY đã giải phóng)';
-      beaconEl.innerHTML = '';
-    }
+  if (isSessionSleeping(sessionId)) return 'sleeping';
+  if (act?.isWaiting) return 'waiting';
+  if (act?.isStreaming) return act.isAi ? 'streaming-ai' : 'streaming';
+  if (act?.isThinking) return 'thinking';
+  if (act?.isCompleted) return 'completed';
+  return 'idle';
+}
+
+function updateTabActivityUi(sessionId) {
+  let wrap = tabActivityWrapCache.get(sessionId);
+  if (!wrap || wrap.parentNode !== tabsEl) {
+    wrap = tabsEl?.querySelector(`.terminal-tab-wrap[data-session-id="${sessionId}"]`) || null;
+    if (wrap) tabActivityWrapCache.set(sessionId, wrap);
+    else tabActivityWrapCache.delete(sessionId);
+  }
+  if (!wrap) return;
+
+  const nextState = resolveTabActivityState(sessionId, sessionActivity.get(sessionId));
+  if (wrap._activityState === nextState) return;
+
+  const iconEl = wrap._activityIconEl || (wrap._activityIconEl = wrap.querySelector('.terminal-tab-icon'));
+  const beaconEl = wrap._activityBeaconEl || (wrap._activityBeaconEl = wrap.querySelector('.terminal-tab-status-beacon'));
+
+  // Freshly constructed idle wraps already carry the idle icon and empty beacon.
+  if (
+    wrap._activityState === undefined &&
+    nextState === 'idle' &&
+    !wrap.classList.contains('is-waiting') &&
+    !wrap.classList.contains('is-streaming') &&
+    !wrap.classList.contains('is-completed') &&
+    !beaconEl?.classList.contains('sleeping')
+  ) {
+    wrap._activityState = 'idle';
     return;
   }
 
-  if (act?.isWaiting) {
-    wrap.classList.remove('is-streaming', 'is-completed');
-    wrap.classList.add('is-waiting');
-    if (iconEl) {
-      iconEl.innerHTML = `<span class="terminal-tab-waiting-pulse" title="❓ Đang chờ câu trả lời / phê duyệt của bạn...">?</span>`;
-    }
-    if (beaconEl) {
-      beaconEl.className = 'terminal-tab-status-beacon waiting';
-      beaconEl.title = '❓ Đang chờ câu trả lời';
-      beaconEl.innerHTML = '';
-    }
-  } else if (act?.isStreaming) {
-    wrap.classList.remove('is-waiting', 'is-completed');
-    wrap.classList.add('is-streaming');
-    if (iconEl) {
-      if (act.isAi) {
-        iconEl.innerHTML = `<span class="terminal-tab-ai-pulse" title="⚡ AI Agent đang thực thi / phản hồi...">⚡</span>`;
-      } else {
-        iconEl.innerHTML = `<span class="terminal-tab-spinner" title="Đang thực thi lệnh..."></span>`;
-      }
-    }
-    if (beaconEl) {
-      beaconEl.className = 'terminal-tab-status-beacon streaming';
-      beaconEl.title = act.isAi ? '⚡ AI đang phản hồi...' : 'Đang xử lý...';
-      beaconEl.innerHTML = '';
-    }
-  } else if (act?.isThinking) {
-    wrap.classList.remove('is-waiting', 'is-streaming', 'is-completed');
-    if (iconEl) {
-      iconEl.innerHTML = `<span style="font-size:11px;" title="Agent đang suy nghĩ…">🤔</span>`;
-    }
-    if (beaconEl) {
-      beaconEl.className = 'terminal-tab-status-beacon thinking';
-      beaconEl.title = '⏳ Agent đang suy nghĩ…';
-      beaconEl.innerHTML = '';
-    }
-  } else if (act?.isCompleted) {
-    wrap.classList.remove('is-waiting', 'is-streaming');
-    wrap.classList.add('is-completed');
-    if (iconEl) {
-      iconEl.innerHTML = `<span style="color:#10b981;font-weight:bold;font-size:11px;" title="Thực thi hoàn tất">✓</span>`;
-    }
-    if (beaconEl) {
-      beaconEl.className = 'terminal-tab-status-beacon completed';
-      beaconEl.title = '✓ Hoàn tất';
-      beaconEl.innerHTML = '';
-    }
-  } else {
-    wrap.classList.remove('is-waiting', 'is-streaming', 'is-completed');
-    if (iconEl) {
-      iconEl.innerHTML = `<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 5 8 8 4 11"/><line x1="9" y1="11" x2="13" y2="11"/></svg>`;
-    }
-    if (beaconEl) {
-      beaconEl.className = 'terminal-tab-status-beacon';
-      beaconEl.title = '';
-      beaconEl.innerHTML = '';
-    }
+  wrap._activityState = nextState;
+  wrap.classList.toggle('is-waiting', nextState === 'waiting');
+  wrap.classList.toggle('is-streaming', nextState === 'streaming-ai' || nextState === 'streaming');
+  wrap.classList.toggle('is-completed', nextState === 'completed');
+
+  const spec = TAB_ACTIVITY_UI_SPECS[nextState];
+  if (iconEl && iconEl.innerHTML !== spec.iconHtml) {
+    iconEl.innerHTML = spec.iconHtml;
+  }
+  if (beaconEl) {
+    beaconEl.classList.remove('sleeping', 'waiting', 'streaming', 'thinking', 'completed');
+    if (spec.beaconClass) beaconEl.classList.add(spec.beaconClass);
+    if (beaconEl.title !== spec.beaconTitle) beaconEl.title = spec.beaconTitle;
+    if (beaconEl.textContent) beaconEl.textContent = '';
   }
 }
 

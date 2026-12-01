@@ -43,8 +43,12 @@ const CLASSIFY_THROTTLE_MS = 100;
 const IDLE_MS = 5000;
 /** The completed badge holds this long before the session drops to idle. */
 const DONE_HOLD_MS = 2000;
-/** Cross-chunk tail for patterns split across two data events. */
+/** Cross-chunk tail for OSC wait patterns split across two data events. */
 const TAIL_BYTES = 64;
+/** Bounded tail window scanned by regex classifiers so large bursts stay O(1). */
+const CLASSIFY_TAIL_BYTES = 4096;
+/** Maximum prefix of a chunk needed to complete a split OSC wait marker. */
+const CONTROL_BOUNDARY_HEAD = 32;
 /** Explicit agent signals: wait-alert OSC sequences beat every heuristic. */
 const WAIT_ON_MARKERS = ['\x1b]777;antifan;wait=1', '\x1b]1337;antifan_wait=1'];
 const WAIT_OFF_MARKERS = ['\x1b]777;antifan;wait=0', '\x1b]1337;antifan_wait=0'];
@@ -63,7 +67,12 @@ const SHELL_BANNER_RES = [
 const AI_MARKER_RE = /Claude|Codex|OpenCode|DeepSeek|Gemini|Qwen|Kimi|ChatGPT|Thinking\.\.\.|Streaming\.\.\.|⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|\[in_progress\]|\[task\]|Agent|Evaluating|Generating/i;
 const YES_NO_TAIL_RE = /(?:\(y\/n\)|\(Y\/n\)|\(y\/N\)|\(Y\/N\)|\[y\/n\]|\[Y\/n\]|\[y\/N\]|\[Y\/N\])\s*$/i;
 const WAIT_PROMPT_RE = /(?:Do you want to proceed|Waiting for user input|waiting for approval|Press any key|Enter your choice|chờ bạn trả lời|câu trả lời|\bAllow once\b|\bAllow always\b|\bDeny\b)/i;
-const QUESTION_TAIL_RE = /\?\s*$/;
+/**
+ * Every branch in AI_MARKER_RE and WAIT_PROMPT_RE (as well as shell prompts/banners
+ * and y/n tails) contains at least one ASCII letter or Braille spinner glyph.
+ * Chunks without ESC and without any of these characters cannot match markers.
+ */
+const ACTIVITY_TEXT_MARKER_HINT_RE = /[a-zA-Z\u2800-\u28ff]/;
 class SessionActivityTracker {
     onChange;
     /**
@@ -72,149 +81,425 @@ class SessionActivityTracker {
      */
     sessions = new Map();
     throttle = new Map();
+    sweepTimer = null;
+    sweepScheduledAt = 0;
+    inTick = false;
     constructor(onChange) {
         this.onChange = onChange;
     }
     /**
      * Feed one terminal output chunk. Control sequences (wait alerts) bypass the
-     * stream throttle; everything else classifies at most once per 100ms with the
-     * latest pending chunk, so a burst's tail is never skipped.
+     * stream throttle; plain non-marker chunks on active streams only refresh the
+     * idle deadline, and everything else classifies at most once per 100ms.
      */
     ingest(sessionId, data) {
         if (!sessionId || !data || typeof data !== 'string')
             return;
-        const tailPreview = this.sessions.get(sessionId)?.tail || '';
-        const waitPreview = CONTROL_PREVIEW[0] ?? '';
-        if (CONTROL_PREVIEW.some((marker) => data.includes(marker)) ||
-            (tailPreview + data).includes(waitPreview)) {
-            this.classify(sessionId, data);
+        const act = this.sessions.get(sessionId);
+        let slot = this.throttle.get(sessionId);
+        const hasEsc = data.indexOf('\x1b') !== -1;
+        const tailHasEsc = act !== undefined && act.tail.length > 0;
+        const pendingHasEsc = slot !== undefined && slot.pendingHasEsc;
+        if ((hasEsc || tailHasEsc || pendingHasEsc) &&
+            this.hasControlMarker(act, slot, data, hasEsc, tailHasEsc, pendingHasEsc)) {
+            if (slot && slot.pendingData) {
+                const prefix = slot.pendingData.length > TAIL_BYTES
+                    ? slot.pendingData.slice(-TAIL_BYTES)
+                    : slot.pendingData;
+                slot.pendingData = '';
+                slot.pendingHasEsc = false;
+                slot.flushAt = 0;
+                this.classify(sessionId, prefix + data);
+            }
+            else {
+                this.classify(sessionId, data);
+            }
             return;
         }
+        // Fast path: chunk has no ESC, no pending/cross-chunk ESC, and no marker
+        // characters on an already-streaming session — refresh idle deadline only.
+        if (!hasEsc &&
+            !tailHasEsc &&
+            !pendingHasEsc &&
+            act !== undefined &&
+            act.isStreaming &&
+            !act.isWaiting &&
+            !act.isSleeping &&
+            (!slot || slot.flushAt === 0)) {
+            const endIdx = this.lastNonWhitespaceIndex(data);
+            if (endIdx === -1)
+                return; // pure whitespace never extends idle deadline
+            const lastChar = data.charCodeAt(endIdx);
+            if (!this.isTailMarkerChar(lastChar)) {
+                const tailSlice = data.length > CLASSIFY_TAIL_BYTES ? data.slice(-CLASSIFY_TAIL_BYTES) : data;
+                if (!ACTIVITY_TEXT_MARKER_HINT_RE.test(tailSlice)) {
+                    const now = Date.now();
+                    act.lastActivityAt = now;
+                    act.phaseKind = 'idle';
+                    act.phaseDeadlineAt = now + IDLE_MS;
+                    this.ensureTimer(act.phaseDeadlineAt, now);
+                    return;
+                }
+            }
+        }
         const now = Date.now();
-        let slot = this.throttle.get(sessionId);
         if (!slot) {
-            slot = { lastRun: 0, timer: null, pendingData: '' };
+            slot = { lastRun: -CLASSIFY_THROTTLE_MS, flushAt: 0, pendingData: '', pendingHasEsc: false };
             this.throttle.set(sessionId, slot);
         }
-        if (slot.timer) {
-            slot.pendingData = data;
+        if (slot.flushAt > 0) {
+            this.storePendingChunk(slot, data, hasEsc, tailHasEsc);
             return;
         }
         const elapsed = now - slot.lastRun;
         if (elapsed < CLASSIFY_THROTTLE_MS) {
-            slot.pendingData = data;
-            slot.timer = setTimeout(() => {
-                slot.timer = null;
-                const pending = slot.pendingData;
-                slot.pendingData = '';
-                slot.lastRun = Date.now();
-                this.classify(sessionId, pending);
-            }, CLASSIFY_THROTTLE_MS - elapsed);
+            this.storePendingChunk(slot, data, hasEsc, tailHasEsc);
+            slot.flushAt = slot.lastRun + CLASSIFY_THROTTLE_MS;
+            this.ensureTimer(slot.flushAt, now);
             return;
         }
         slot.lastRun = now;
         this.classify(sessionId, data);
+    }
+    storePendingChunk(slot, data, hasEsc, tailHasEsc) {
+        // Preserve short split ESC sequences across rapid chunks inside the throttle window.
+        if ((tailHasEsc || slot.pendingHasEsc) && slot.pendingData && data.length < TAIL_BYTES) {
+            const merged = slot.pendingData + data;
+            slot.pendingData = merged.length > CLASSIFY_TAIL_BYTES ? merged.slice(-CLASSIFY_TAIL_BYTES) : merged;
+            slot.pendingHasEsc = slot.pendingData.indexOf('\x1b') !== -1;
+            return;
+        }
+        slot.pendingData = data;
+        slot.pendingHasEsc = hasEsc;
+    }
+    hasControlMarker(act, slot, data, hasEsc, tailHasEsc, pendingHasEsc) {
+        if (hasEsc && data.indexOf('\x1b]') !== -1) {
+            if (data.indexOf(CONTROL_PREVIEW[0]) !== -1 || data.indexOf(CONTROL_PREVIEW[1]) !== -1) {
+                return true;
+            }
+        }
+        if (tailHasEsc || pendingHasEsc) {
+            const pending = slot?.pendingData ?? '';
+            const prevTail = pending
+                ? (pending.length >= TAIL_BYTES ? pending.slice(-TAIL_BYTES) : ((act?.tail ?? '') + pending).slice(-TAIL_BYTES))
+                : (act?.tail ?? '');
+            if (prevTail) {
+                const head = data.length > CONTROL_BOUNDARY_HEAD ? data.slice(0, CONTROL_BOUNDARY_HEAD) : data;
+                const boundary = prevTail + head;
+                if (boundary.indexOf(CONTROL_PREVIEW[0]) !== -1 || boundary.indexOf(CONTROL_PREVIEW[1]) !== -1) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    lastNonWhitespaceIndex(data) {
+        for (let i = data.length - 1; i >= 0; i--) {
+            const code = data.charCodeAt(i);
+            if (code > 0x20 && code !== 0xa0)
+                return i;
+            if (code !== 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d && code !== 0x0b && code !== 0x0c && code !== 0xa0) {
+                return i;
+            }
+        }
+        return -1;
+    }
+    isTailMarkerChar(code) {
+        return (code === 0x3e || // >
+            code === 0x24 || // $
+            code === 0x23 || // #
+            code === 0x29 || // )
+            code === 0x5d || // ]
+            code === 0x3f // ?
+        );
+    }
+    createActivity(overrides) {
+        return {
+            isStreaming: false,
+            isAi: false,
+            isWaiting: false,
+            isCompleted: false,
+            isSleeping: false,
+            isThinking: false,
+            lastActivityAt: 0,
+            phaseDeadlineAt: 0,
+            phaseKind: null,
+            tail: '',
+            ...overrides,
+        };
     }
     classify(sessionId, data) {
         if (!data || typeof data !== 'string')
             return;
         let act = this.sessions.get(sessionId);
         if (!act) {
-            act = { isStreaming: false, isAi: false, isWaiting: false, isCompleted: false, isSleeping: false, isThinking: false, idleTimer: null, doneTimer: null, thinkTimer: null, tail: '' };
+            act = this.createActivity();
             this.sessions.set(sessionId, act);
         }
-        const combined = act.tail + data;
-        act.tail = data.length > TAIL_BYTES ? data.slice(-TAIL_BYTES) : combined.slice(-TAIL_BYTES);
+        const hasEsc = data.indexOf('\x1b') !== -1;
+        const tailHasEsc = act.tail.length > 0;
         // Any real output revokes the presence flag the daemon's liveness set.
         act.isSleeping = false;
-        const waitOnIdx = Math.max(...WAIT_ON_MARKERS.map((m) => combined.lastIndexOf(m)));
-        const waitOffIdx = Math.max(...WAIT_OFF_MARKERS.map((m) => combined.lastIndexOf(m)));
-        if (waitOffIdx !== -1 && waitOffIdx > waitOnIdx) {
-            act.tail = '';
-            act.isWaiting = false;
-            this.changed(sessionId);
-            return;
+        if (tailHasEsc || (hasEsc && data.indexOf('\x1b]') !== -1)) {
+            const tailLen = act.tail.length;
+            const boundary = tailHasEsc
+                ? act.tail + (data.length > CONTROL_BOUNDARY_HEAD ? data.slice(0, CONTROL_BOUNDARY_HEAD) : data)
+                : '';
+            const scanDataForOsc = hasEsc && data.indexOf('\x1b]') !== -1;
+            let waitOnIdx = -1;
+            for (const m of WAIT_ON_MARKERS) {
+                if (boundary) {
+                    const bIdx = boundary.lastIndexOf(m);
+                    if (bIdx > waitOnIdx)
+                        waitOnIdx = bIdx;
+                }
+                if (scanDataForOsc) {
+                    const dIdx = data.lastIndexOf(m);
+                    if (dIdx !== -1 && tailLen + dIdx > waitOnIdx)
+                        waitOnIdx = tailLen + dIdx;
+                }
+            }
+            let waitOffIdx = -1;
+            for (const m of WAIT_OFF_MARKERS) {
+                if (boundary) {
+                    const bIdx = boundary.lastIndexOf(m);
+                    if (bIdx > waitOffIdx)
+                        waitOffIdx = bIdx;
+                }
+                if (scanDataForOsc) {
+                    const dIdx = data.lastIndexOf(m);
+                    if (dIdx !== -1 && tailLen + dIdx > waitOffIdx)
+                        waitOffIdx = tailLen + dIdx;
+                }
+            }
+            if (waitOffIdx !== -1 && waitOffIdx > waitOnIdx) {
+                act.tail = '';
+                act.isWaiting = false;
+                this.changed(sessionId);
+                return;
+            }
+            if (waitOnIdx !== -1 && waitOnIdx > waitOffIdx) {
+                act.tail = '';
+                this.settlePhase(act);
+                act.isWaiting = true;
+                act.isStreaming = false;
+                act.isCompleted = false;
+                this.clearTimerIfIdle();
+                this.changed(sessionId);
+                return;
+            }
         }
-        if (waitOnIdx !== -1 && waitOnIdx > waitOffIdx) {
-            act.tail = '';
-            this.settleTimers(act);
-            act.isWaiting = true;
-            act.isStreaming = false;
-            act.isCompleted = false;
-            this.changed(sessionId);
-            return;
+        // Keep only an incomplete OSC tail starting at ESC so ordinary ANSI CSI codes
+        // do not prevent future plain-text chunks from taking the fast path.
+        if (hasEsc) {
+            const lastEsc = data.lastIndexOf('\x1b');
+            if (data.length - lastEsc <= TAIL_BYTES) {
+                const candidate = data.slice(lastEsc);
+                act.tail =
+                    candidate.length === 1 || (candidate.charCodeAt(1) === 0x5d && candidate.indexOf('\x07') === -1)
+                        ? candidate
+                        : '';
+            }
+            else {
+                act.tail = '';
+            }
         }
-        const clean = data.replace(ANSI_RE, '').trim();
+        else if (tailHasEsc) {
+            if (data.length < TAIL_BYTES) {
+                const merged = act.tail + data;
+                const lastEsc = merged.lastIndexOf('\x1b');
+                if (lastEsc !== -1 && merged.length - lastEsc <= TAIL_BYTES) {
+                    const candidate = merged.slice(lastEsc);
+                    act.tail =
+                        candidate.length === 1 || (candidate.charCodeAt(1) === 0x5d && candidate.indexOf('\x07') === -1)
+                            ? candidate
+                            : '';
+                }
+                else {
+                    act.tail = '';
+                }
+            }
+            else {
+                act.tail = '';
+            }
+        }
+        // Scan only the bounded tail so large bursts never run regexes over megabytes.
+        const isTruncated = data.length > CLASSIFY_TAIL_BYTES;
+        const tailData = isTruncated ? data.slice(-CLASSIFY_TAIL_BYTES) : data;
+        const tailHasAnsi = hasEsc && tailData.indexOf('\x1b') !== -1;
+        const clean = (tailHasAnsi ? tailData.replace(ANSI_RE, '') : tailData).trim();
         if (!clean)
             return; // pure cursor moves, clears, redraws
-        if (IDLE_PROMPT_RES.some((re) => re.test(clean)))
+        const lastChar = clean.charCodeAt(clean.length - 1);
+        if ((lastChar === 0x3e || lastChar === 0x24 || lastChar === 0x23) &&
+            IDLE_PROMPT_RES.some((re) => re.test(clean))) {
             return;
-        if (SHELL_BANNER_RES.some((re) => re.test(clean)))
+        }
+        const firstChar = clean.charCodeAt(0);
+        if (!isTruncated &&
+            (firstChar === 0x57 ||
+                firstChar === 0x77 ||
+                firstChar === 0x43 ||
+                firstChar === 0x63 ||
+                firstChar === 0x49 ||
+                firstChar === 0x69) &&
+            SHELL_BANNER_RES.some((re) => re.test(clean))) {
             return;
-        if (AI_MARKER_RE.test(data))
+        }
+        if (!act.isAi && ACTIVITY_TEXT_MARKER_HINT_RE.test(tailData) && AI_MARKER_RE.test(tailData)) {
             act.isAi = true;
-        const isWaitPrompt = YES_NO_TAIL_RE.test(clean) ||
-            (act.isAi &&
-                (WAIT_PROMPT_RE.test(clean) ||
-                    (QUESTION_TAIL_RE.test(clean) && clean.length < 240)));
-        if (isWaitPrompt) {
-            this.settleTimers(act);
+        }
+        const isYesNo = (lastChar === 0x29 || lastChar === 0x5d) &&
+            clean.length >= 5 &&
+            clean.charCodeAt(clean.length - 3) === 0x2f &&
+            YES_NO_TAIL_RE.test(clean.slice(-5));
+        const isAiWait = act.isAi &&
+            ((lastChar === 0x3f && clean.length < 240) ||
+                (ACTIVITY_TEXT_MARKER_HINT_RE.test(clean) && WAIT_PROMPT_RE.test(clean)));
+        if (isYesNo || isAiWait) {
+            this.settlePhase(act);
             act.isWaiting = true;
             act.isStreaming = false;
             act.isCompleted = false;
+            this.clearTimerIfIdle();
             this.changed(sessionId);
             return;
         }
         if (act.isWaiting)
             act.isWaiting = false;
-        this.settleTimers(act);
         const wasStreaming = act.isStreaming;
+        const now = Date.now();
         act.isStreaming = true;
         act.isThinking = false;
         act.isCompleted = false;
+        act.lastActivityAt = now;
+        act.phaseKind = 'idle';
+        act.phaseDeadlineAt = now + IDLE_MS;
+        this.ensureTimer(act.phaseDeadlineAt, now);
         if (!wasStreaming)
             this.changed(sessionId);
-        act.idleTimer = setTimeout(() => {
-            act.idleTimer = null;
-            act.isStreaming = false;
-            if (act.isAi) {
-                // An agent turn that went quiet is thinking, not done: long tool calls
-                // and reasoning stretches produce silence without producing an exit.
-                act.isThinking = true;
-                this.changed(sessionId);
-                act.thinkTimer = setTimeout(() => {
-                    act.thinkTimer = null;
+    }
+    /** A settled record holds no pending phase transition; the completed badge arms separately. */
+    settlePhase(act) {
+        act.phaseKind = null;
+        act.phaseDeadlineAt = 0;
+    }
+    /**
+     * Arm or tighten the single deadline timer. Because streaming deadlines only
+     * move forward, keeping an earlier scheduled timer avoids clearTimeout/setTimeout
+     * churn on every chunk.
+     */
+    ensureTimer(targetAt, now) {
+        if (targetAt <= 0 || this.inTick)
+            return;
+        if (this.sweepTimer !== null && this.sweepScheduledAt <= targetAt)
+            return;
+        if (this.sweepTimer !== null)
+            clearTimeout(this.sweepTimer);
+        this.sweepScheduledAt = targetAt;
+        this.sweepTimer = setTimeout(() => this.tick(), Math.max(1, targetAt - now));
+    }
+    scheduleNextTick() {
+        let minDeadline = 0;
+        for (const slot of this.throttle.values()) {
+            if (slot.flushAt > 0 && (minDeadline === 0 || slot.flushAt < minDeadline)) {
+                minDeadline = slot.flushAt;
+            }
+        }
+        for (const act of this.sessions.values()) {
+            if (act.phaseDeadlineAt > 0 && (minDeadline === 0 || act.phaseDeadlineAt < minDeadline)) {
+                minDeadline = act.phaseDeadlineAt;
+            }
+        }
+        if (minDeadline === 0) {
+            if (this.sweepTimer !== null)
+                clearTimeout(this.sweepTimer);
+            this.sweepTimer = null;
+            this.sweepScheduledAt = 0;
+            return;
+        }
+        if (this.sweepTimer !== null && this.sweepScheduledAt === minDeadline)
+            return;
+        if (this.sweepTimer !== null)
+            clearTimeout(this.sweepTimer);
+        this.sweepScheduledAt = minDeadline;
+        this.sweepTimer = setTimeout(() => this.tick(), Math.max(1, minDeadline - Date.now()));
+    }
+    clearTimerIfIdle() {
+        if (this.inTick || this.sweepTimer === null)
+            return;
+        for (const slot of this.throttle.values()) {
+            if (slot.flushAt > 0)
+                return;
+        }
+        for (const act of this.sessions.values()) {
+            if (act.phaseDeadlineAt > 0)
+                return;
+        }
+        clearTimeout(this.sweepTimer);
+        this.sweepTimer = null;
+        this.sweepScheduledAt = 0;
+    }
+    tick() {
+        this.sweepTimer = null;
+        this.sweepScheduledAt = 0;
+        this.inTick = true;
+        try {
+            const now = Date.now();
+            for (const [sessionId, slot] of Array.from(this.throttle.entries())) {
+                if (this.throttle.get(sessionId) !== slot)
+                    continue;
+                if (slot.flushAt > 0 && slot.flushAt <= now) {
+                    const pending = slot.pendingData;
+                    slot.flushAt = 0;
+                    slot.pendingData = '';
+                    slot.pendingHasEsc = false;
+                    slot.lastRun = now;
+                    this.classify(sessionId, pending);
+                }
+            }
+            const phaseNow = Date.now();
+            for (const [sessionId, act] of Array.from(this.sessions.entries())) {
+                if (this.sessions.get(sessionId) !== act)
+                    continue;
+                if (act.phaseDeadlineAt <= 0 || act.phaseDeadlineAt > phaseNow)
+                    continue;
+                if (act.phaseKind === 'idle') {
+                    act.isStreaming = false;
+                    if (act.isAi) {
+                        // An agent turn that went quiet is thinking, not done: long tool calls
+                        // and reasoning stretches produce silence without producing an exit.
+                        act.isThinking = true;
+                        act.phaseKind = 'think';
+                        act.phaseDeadlineAt = phaseNow + THINK_CAP_MS;
+                    }
+                    else {
+                        act.isCompleted = true;
+                        act.phaseKind = 'done';
+                        act.phaseDeadlineAt = phaseNow + DONE_HOLD_MS;
+                    }
+                    this.changed(sessionId);
+                }
+                else if (act.phaseKind === 'think') {
                     act.isThinking = false;
                     act.isCompleted = true;
+                    act.phaseKind = 'done';
+                    act.phaseDeadlineAt = phaseNow + DONE_HOLD_MS;
                     this.changed(sessionId);
-                    act.doneTimer = setTimeout(() => {
-                        act.doneTimer = null;
-                        act.isCompleted = false;
-                        act.isAi = false;
-                        this.changed(sessionId);
-                    }, DONE_HOLD_MS);
-                }, THINK_CAP_MS);
-            }
-            else {
-                act.isCompleted = true;
-                this.changed(sessionId);
-                act.doneTimer = setTimeout(() => {
-                    act.doneTimer = null;
+                }
+                else if (act.phaseKind === 'done') {
                     act.isCompleted = false;
                     act.isAi = false;
+                    act.phaseKind = null;
+                    act.phaseDeadlineAt = 0;
                     this.changed(sessionId);
-                }, DONE_HOLD_MS);
+                }
             }
-        }, IDLE_MS);
-    }
-    /** A settled record holds no live timer; the completed badge arms separately. */
-    settleTimers(act) {
-        clearTimeout(act.idleTimer ?? undefined);
-        clearTimeout(act.doneTimer ?? undefined);
-        clearTimeout(act.thinkTimer ?? undefined);
-        act.idleTimer = null;
-        act.doneTimer = null;
-        act.thinkTimer = null;
+        }
+        finally {
+            this.inTick = false;
+            this.scheduleNextTick();
+        }
     }
     changed(sessionId) {
         try {
@@ -229,36 +514,29 @@ class SessionActivityTracker {
         const act = this.sessions.get(sessionId);
         if (!act)
             return;
-        this.settleTimers(act);
+        this.settlePhase(act);
         const th = this.throttle.get(sessionId);
         if (th) {
-            clearTimeout(th.timer ?? undefined);
-            th.timer = null;
+            th.flushAt = 0;
             th.pendingData = '';
+            th.pendingHasEsc = false;
         }
+        const now = Date.now();
         act.isStreaming = false;
         act.isWaiting = false;
         act.isSleeping = false;
         act.isThinking = false;
         act.isCompleted = true;
+        act.phaseKind = 'done';
+        act.phaseDeadlineAt = now + DONE_HOLD_MS;
+        this.ensureTimer(act.phaseDeadlineAt, now);
         this.changed(sessionId);
-        act.doneTimer = setTimeout(() => {
-            act.doneTimer = null;
-            act.isCompleted = false;
-            act.isAi = false;
-            this.changed(sessionId);
-        }, DONE_HOLD_MS);
     }
     /** Session row is gone: drop every timer and record so nothing leaks or repaints. */
     noteClosed(sessionId) {
-        const act = this.sessions.get(sessionId);
-        if (act)
-            this.settleTimers(act);
         this.sessions.delete(sessionId);
-        const th = this.throttle.get(sessionId);
-        if (th)
-            clearTimeout(th.timer ?? undefined);
         this.throttle.delete(sessionId);
+        this.clearTimerIfIdle();
     }
     /**
      * Session-state hydration: the daemon knows liveness without any output, so a
@@ -268,7 +546,7 @@ class SessionActivityTracker {
     noteSleeping(sessionId) {
         let act = this.sessions.get(sessionId);
         if (!act) {
-            act = { isStreaming: false, isAi: false, isWaiting: false, isCompleted: false, isSleeping: true, isThinking: false, idleTimer: null, doneTimer: null, thinkTimer: null, tail: '' };
+            act = this.createActivity({ isSleeping: true });
             this.sessions.set(sessionId, act);
             this.changed(sessionId);
             return;
@@ -286,7 +564,7 @@ class SessionActivityTracker {
     noteRunning(sessionId) {
         let act = this.sessions.get(sessionId);
         if (!act) {
-            act = { isStreaming: false, isAi: false, isWaiting: false, isCompleted: false, isSleeping: false, isThinking: false, idleTimer: null, doneTimer: null, thinkTimer: null, tail: '' };
+            act = this.createActivity();
             this.sessions.set(sessionId, act);
             this.changed(sessionId);
             return;
@@ -308,16 +586,17 @@ class SessionActivityTracker {
         let act = this.sessions.get(sessionId);
         if (waiting) {
             if (!act) {
-                act = { isStreaming: false, isAi: true, isWaiting: false, isCompleted: false, isSleeping: false, isThinking: false, idleTimer: null, doneTimer: null, thinkTimer: null, tail: '' };
+                act = this.createActivity({ isAi: true });
                 this.sessions.set(sessionId, act);
             }
             if (act.isWaiting)
                 return;
-            this.settleTimers(act);
+            this.settlePhase(act);
             act.isWaiting = true;
             act.isStreaming = false;
             act.isThinking = false;
             act.isCompleted = false;
+            this.clearTimerIfIdle();
             this.changed(sessionId);
             return;
         }
@@ -327,10 +606,12 @@ class SessionActivityTracker {
         }
     }
     dispose() {
-        for (const id of [...this.sessions.keys()])
-            this.noteClosed(id);
-        for (const [, th] of this.throttle)
-            clearTimeout(th.timer ?? undefined);
+        if (this.sweepTimer !== null) {
+            clearTimeout(this.sweepTimer);
+            this.sweepTimer = null;
+        }
+        this.sweepScheduledAt = 0;
+        this.sessions.clear();
         this.throttle.clear();
     }
 }
