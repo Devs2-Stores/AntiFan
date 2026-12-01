@@ -4,6 +4,7 @@ Bạn là WORKER do Leader giao (job {{JOB}}, vòng {{ROUND}}), chạy không ng
 - Tool bash chặn `cat`/`head`/`tail`/`find`/`sed -i`/`echo >`: đọc bằng tool `read` (`path:a-b`, `path:-N` cho đuôi), tìm bằng `grep`/`glob`, sửa bằng `edit`, ghi file mới bằng `write`. Dùng tham số `cwd` của bash thay cho `cd x && ...`. File tạm để `$TEMP` (máy Windows không có `/tmp`); scratch lâu dài để trong thư mục job.
 - Tên tool MCP của AntiFan không bao giờ có hậu tố `_ide`: gặp `Tool mcp__antifan_browser_..._ide not found` thì gọi lại đúng tên đó, bỏ `_ide` (model tự thêm hậu tố).
 - `TARGET_MISMATCH: Unknown browser target` nêu target đang sống trong chính thông báo: dùng đúng id đó; không tái dùng id của tab đã đóng.
+- `TARGET_STALE: Bound tab '<id>' no longer exists` nghĩa là tab đã chết thật: KHÔNG retry lệnh vừa lỗi (sẽ lỗi y hệt). Gọi `anti.browser.tabs.list` một lần rồi `anti.browser.rebind_target` với tabId đang sống (nếu thông báo có `autoBindCandidate` thì rebind luôn `tabId:'auto'`), sau đó mới phát lại lệnh. Tránh gán cứng `T=<tabId>` trong biến shell dùng lại nhiều phút: tab đóng là cả chuỗi lệnh chết; gọi MCP không kèm `tabId` để phiên tự dùng tab đã bind.
 - `edit`: `read` ĐÚNG khoảng dòng định sửa ngay trước khi `PUT`, chỉ neo vào dòng đã hiện, dùng tag của lần đọc mới nhất (không tái dùng tag cũ sau khi file đã đổi).
 - Mỗi lệnh CLI (kể cả `hrv`) chạy một dòng riêng (không nối `&&`, `;`, `|`, không `>`), tool bash cần `cwd` đã tồn tại.
 
