@@ -425,3 +425,315 @@ describe('ControlPlaneRuntime Main Launch Owner & Attachment Authority', () => {
     }
   });
 });
+
+describe('ControlPlaneRuntime resolveWorkspaceForSession git worktree mapping', () => {
+  function registerOpenProject(
+    runtime: ControlPlaneRuntime,
+    projectId: string,
+    workspaceId: string,
+    rootPath: string,
+    dataRoot: string
+  ) {
+    runtime.projects.registerProject({
+      id: projectId,
+      name: projectId,
+      dataRoot,
+      state: 'open',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    runtime.workspaces.register({
+      id: workspaceId,
+      projectId,
+      rootPath,
+      state: 'attached',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+  }
+
+  function createRuntime(dataRoot: string, terminal?: TerminalManager) {
+    const defaultProjectId = makeControlPlaneId('project');
+    const defaultWorkspaceId = makeControlPlaneId('workspace');
+    const runtime = new ControlPlaneRuntime({
+      projectId: defaultProjectId,
+      workspaceId: defaultWorkspaceId,
+      dataRoot,
+      terminal: terminal ?? ({
+        getCurrentCwd: () => undefined,
+        getActiveSessionId: () => undefined,
+        getSession: () => undefined,
+        listSessions: () => [],
+      } as unknown as TerminalManager),
+    });
+    return { runtime, defaultProjectId, defaultWorkspaceId };
+  }
+
+  it('resolves a linked git worktree cwd to the registered main repo workspace', () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-wt-map-'));
+    const dataRoot = path.join(tempRoot, 'data');
+    const repoA = path.join(tempRoot, 'repos', 'repo-a');
+    const repoB = path.join(tempRoot, 'repos', 'repo-b');
+    const wtA = path.join(tempRoot, 'worktrees', 'wt-a');
+    const wtB = path.join(tempRoot, 'worktrees', 'wt-b');
+
+    try {
+      fs.mkdirSync(dataRoot, { recursive: true });
+      fs.mkdirSync(path.join(repoA, '.git', 'worktrees', 'wt-a'), { recursive: true });
+      fs.writeFileSync(path.join(repoA, '.git', 'worktrees', 'wt-a', 'commondir'), '../..\n', 'utf8');
+      fs.mkdirSync(path.join(repoB, '.git', 'worktrees', 'wt-b'), { recursive: true });
+      fs.mkdirSync(wtA, { recursive: true });
+      fs.mkdirSync(wtB, { recursive: true });
+
+      fs.writeFileSync(
+        path.join(wtA, '.git'),
+        `gitdir: ${path.join(repoA, '.git', 'worktrees', 'wt-a').replace(/\\/g, '/')}\n`,
+        'utf8'
+      );
+      const relGitDirB = path.relative(wtB, path.join(repoB, '.git', 'worktrees', 'wt-b')).replace(/\\/g, '/');
+      fs.writeFileSync(path.join(wtB, '.git'), `gitdir: ${relGitDirB}\n`, 'utf8');
+
+      const { runtime } = createRuntime(dataRoot);
+      const projectA = makeControlPlaneId('project');
+      const wsA = makeControlPlaneId('workspace');
+      const projectB = makeControlPlaneId('project');
+      const wsB = makeControlPlaneId('workspace');
+      registerOpenProject(runtime, projectA, wsA, repoA, dataRoot);
+      registerOpenProject(runtime, projectB, wsB, repoB, dataRoot);
+
+      const resolvedA = runtime.resolveWorkspaceForSession({ cwd: wtA });
+      assert.strictEqual(resolvedA.projectId, projectA);
+      assert.strictEqual(resolvedA.id, wsA);
+
+      const resolvedBrowserA = runtime.resolveBrowserSessionWorkspace({ cwd: wtA });
+      assert.strictEqual(resolvedBrowserA.projectId, projectA);
+      assert.strictEqual(resolvedBrowserA.id, wsA);
+
+      const resolvedB = runtime.resolveWorkspaceForSession({ cwd: wtB });
+      assert.strictEqual(resolvedB.projectId, projectB);
+      assert.strictEqual(resolvedB.id, wsB);
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('resolves nested subdirectories inside a worktree and preserves longest-prefix matching', () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-wt-sub-'));
+    const dataRoot = path.join(tempRoot, 'data');
+    const repoMain = path.join(tempRoot, 'repos', 'main');
+    const subPkgRoot = path.join(repoMain, 'packages', 'sub');
+    const wtMain = path.join(tempRoot, 'worktrees', 'wt-main');
+    const wtOtherSub = path.join(wtMain, 'only-in-worktree', 'nested');
+    const wtSubPkg = path.join(wtMain, 'packages', 'sub', 'new-src');
+
+    try {
+      fs.mkdirSync(dataRoot, { recursive: true });
+      fs.mkdirSync(subPkgRoot, { recursive: true });
+      fs.mkdirSync(path.join(repoMain, '.git', 'worktrees', 'wt-main'), { recursive: true });
+      fs.writeFileSync(path.join(repoMain, '.git', 'worktrees', 'wt-main', 'commondir'), '../..\n', 'utf8');
+      fs.mkdirSync(wtOtherSub, { recursive: true });
+      fs.mkdirSync(wtSubPkg, { recursive: true });
+      fs.writeFileSync(
+        path.join(wtMain, '.git'),
+        `gitdir: ${path.join(repoMain, '.git', 'worktrees', 'wt-main').replace(/\\/g, '/')}\n`,
+        'utf8'
+      );
+
+      const { runtime } = createRuntime(dataRoot);
+      const projectMain = makeControlPlaneId('project');
+      const wsMain = makeControlPlaneId('workspace');
+      const projectSub = makeControlPlaneId('project');
+      const wsSub = makeControlPlaneId('workspace');
+      registerOpenProject(runtime, projectMain, wsMain, repoMain, dataRoot);
+      registerOpenProject(runtime, projectSub, wsSub, subPkgRoot, dataRoot);
+
+      const resolvedMainSub = runtime.resolveWorkspaceForSession({ cwd: wtOtherSub });
+      assert.strictEqual(resolvedMainSub.projectId, projectMain);
+      assert.strictEqual(resolvedMainSub.id, wsMain);
+
+      const resolvedNestedPkg = runtime.resolveWorkspaceForSession({ cwd: wtSubPkg });
+      assert.strictEqual(resolvedNestedPkg.projectId, projectSub);
+      assert.strictEqual(resolvedNestedPkg.id, wsSub);
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps default fallback when .git is a regular directory', () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-wt-dir-'));
+    const dataRoot = path.join(tempRoot, 'data');
+    const repoA = path.join(tempRoot, 'repos', 'repo-a');
+    const wtA = path.join(tempRoot, 'worktrees', 'wt-a');
+    const regularRepo = path.join(tempRoot, 'regular-repo');
+    const regularSub = path.join(regularRepo, 'sub');
+    const nestedRegular = path.join(wtA, 'nested-repo');
+    const nestedRegularSub = path.join(nestedRegular, 'src');
+
+    try {
+      fs.mkdirSync(dataRoot, { recursive: true });
+      fs.mkdirSync(path.join(repoA, '.git', 'worktrees', 'wt-a'), { recursive: true });
+      fs.writeFileSync(path.join(repoA, '.git', 'worktrees', 'wt-a', 'commondir'), '../..\n', 'utf8');
+      fs.mkdirSync(wtA, { recursive: true });
+      fs.writeFileSync(
+        path.join(wtA, '.git'),
+        `gitdir: ${path.join(repoA, '.git', 'worktrees', 'wt-a').replace(/\\/g, '/')}\n`,
+        'utf8'
+      );
+      fs.mkdirSync(path.join(regularRepo, '.git'), { recursive: true });
+      fs.mkdirSync(regularSub, { recursive: true });
+      fs.mkdirSync(path.join(nestedRegular, '.git'), { recursive: true });
+      fs.mkdirSync(nestedRegularSub, { recursive: true });
+
+      const { runtime, defaultProjectId, defaultWorkspaceId } = createRuntime(dataRoot);
+      const projectA = makeControlPlaneId('project');
+      const wsA = makeControlPlaneId('workspace');
+      registerOpenProject(runtime, projectA, wsA, repoA, dataRoot);
+
+      for (const cwd of [regularRepo, regularSub, nestedRegular, nestedRegularSub]) {
+        const resolved = runtime.resolveWorkspaceForSession({ cwd });
+        assert.strictEqual(resolved.projectId, defaultProjectId);
+        assert.strictEqual(resolved.id, defaultWorkspaceId);
+      }
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps default fallback when .git points to an unregistered repo, a submodule, or a non-git folder', () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-wt-unreg-'));
+    const dataRoot = path.join(tempRoot, 'data');
+    const repoA = path.join(tempRoot, 'repos', 'repo-a');
+    const unregisteredRepo = path.join(tempRoot, 'repos', 'unregistered');
+    const wtUnreg = path.join(tempRoot, 'worktrees', 'wt-unreg');
+    const plainDir = path.join(tempRoot, 'plain-dir');
+    const submoduleDir = path.join(tempRoot, 'submodule-dir');
+
+    try {
+      fs.mkdirSync(dataRoot, { recursive: true });
+      fs.mkdirSync(path.join(repoA, '.git', 'modules', 'sub'), { recursive: true });
+      fs.mkdirSync(path.join(unregisteredRepo, '.git', 'worktrees', 'wt-unreg'), { recursive: true });
+      fs.writeFileSync(path.join(unregisteredRepo, '.git', 'worktrees', 'wt-unreg', 'commondir'), '../..\n', 'utf8');
+      fs.mkdirSync(wtUnreg, { recursive: true });
+      fs.writeFileSync(
+        path.join(wtUnreg, '.git'),
+        `gitdir: ${path.join(unregisteredRepo, '.git', 'worktrees', 'wt-unreg').replace(/\\/g, '/')}\n`,
+        'utf8'
+      );
+      fs.mkdirSync(plainDir, { recursive: true });
+      fs.mkdirSync(submoduleDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(submoduleDir, '.git'),
+        `gitdir: ${path.join(repoA, '.git', 'modules', 'sub').replace(/\\/g, '/')}\n`,
+        'utf8'
+      );
+
+      const { runtime, defaultProjectId, defaultWorkspaceId } = createRuntime(dataRoot);
+      const projectA = makeControlPlaneId('project');
+      const wsA = makeControlPlaneId('workspace');
+      registerOpenProject(runtime, projectA, wsA, repoA, dataRoot);
+
+      for (const cwd of [wtUnreg, plainDir, submoduleDir]) {
+        const resolved = runtime.resolveWorkspaceForSession({ cwd });
+        assert.strictEqual(resolved.projectId, defaultProjectId);
+        assert.strictEqual(resolved.id, defaultWorkspaceId);
+      }
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('does not throw and keeps default fallback on malformed .git files', () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-wt-bad-'));
+    const dataRoot = path.join(tempRoot, 'data');
+    const repoA = path.join(tempRoot, 'repos', 'repo-a');
+    const bareRepo = path.join(tempRoot, 'repos', 'bare.git');
+
+    try {
+      fs.mkdirSync(dataRoot, { recursive: true });
+      fs.mkdirSync(path.join(repoA, '.git', 'worktrees', 'wt-empty-common'), { recursive: true });
+      fs.writeFileSync(path.join(repoA, '.git', 'worktrees', 'wt-empty-common', 'commondir'), '', 'utf8');
+      fs.mkdirSync(path.join(bareRepo, 'worktrees', 'wt-bare'), { recursive: true });
+      fs.writeFileSync(path.join(bareRepo, 'worktrees', 'wt-bare', 'commondir'), '../..\n', 'utf8');
+
+      const { runtime, defaultProjectId, defaultWorkspaceId } = createRuntime(dataRoot);
+      const projectA = makeControlPlaneId('project');
+      const wsA = makeControlPlaneId('workspace');
+      registerOpenProject(runtime, projectA, wsA, repoA, dataRoot);
+
+      const badCases = [
+        { name: 'empty', content: '' },
+        { name: 'garbage', content: 'invalid-content\n' },
+        { name: 'missing-gitdir', content: 'gitdir:   \n' },
+        { name: 'nul-byte', content: 'gitdir: bad\0path\n' },
+        { name: 'not-worktree', content: `gitdir: ${repoA.replace(/\\/g, '/')}\n` },
+        { name: 'bare-commondir', content: `gitdir: ${path.join(bareRepo, 'worktrees', 'wt-bare').replace(/\\/g, '/')}\n` },
+        { name: 'empty-commondir', content: `gitdir: ${path.join(repoA, '.git', 'worktrees', 'wt-empty-common').replace(/\\/g, '/')}\n` },
+      ];
+
+      for (const item of badCases) {
+        const dir = path.join(tempRoot, 'cases', item.name);
+        const nested = path.join(dir, 'nested');
+        fs.mkdirSync(nested, { recursive: true });
+        fs.writeFileSync(path.join(dir, '.git'), item.content, 'utf8');
+
+        for (const cwd of [dir, nested]) {
+          assert.doesNotThrow(() => {
+            const resolved = runtime.resolveWorkspaceForSession({ cwd });
+            assert.strictEqual(resolved.projectId, defaultProjectId, item.name);
+            assert.strictEqual(resolved.id, defaultWorkspaceId, item.name);
+          });
+        }
+      }
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps existing terminal-scope and open/attached workspace checks intact for worktree cwds', () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-wt-scope-'));
+    const dataRoot = path.join(tempRoot, 'data');
+    const repoA = path.join(tempRoot, 'repos', 'repo-a');
+    const repoB = path.join(tempRoot, 'repos', 'repo-b');
+    const wtA = path.join(tempRoot, 'worktrees', 'wt-a');
+
+    try {
+      fs.mkdirSync(dataRoot, { recursive: true });
+      fs.mkdirSync(path.join(repoA, '.git', 'worktrees', 'wt-a'), { recursive: true });
+      fs.writeFileSync(path.join(repoA, '.git', 'worktrees', 'wt-a', 'commondir'), '../..\n', 'utf8');
+      fs.mkdirSync(repoB, { recursive: true });
+      fs.mkdirSync(wtA, { recursive: true });
+      fs.writeFileSync(
+        path.join(wtA, '.git'),
+        `gitdir: ${path.join(repoA, '.git', 'worktrees', 'wt-a').replace(/\\/g, '/')}\n`,
+        'utf8'
+      );
+
+      const projectA = makeControlPlaneId('project');
+      const wsA = makeControlPlaneId('workspace');
+      const projectB = makeControlPlaneId('project');
+      const wsB = makeControlPlaneId('workspace');
+      const terminal = {
+        sessionOwnerKey: (id: string) => (id === 'term-b' ? `project:${projectB}` : undefined),
+        getCurrentCwd: () => undefined,
+        getActiveSessionId: () => undefined,
+        getSession: () => undefined,
+        listSessions: () => [],
+      } as unknown as TerminalManager;
+
+      const { runtime, defaultProjectId, defaultWorkspaceId } = createRuntime(dataRoot, terminal);
+      registerOpenProject(runtime, projectA, wsA, repoA, dataRoot);
+      registerOpenProject(runtime, projectB, wsB, repoB, dataRoot);
+
+      const terminalScoped = runtime.resolveBrowserSessionWorkspace({ originTerminalSessionId: 'term-b', cwd: wtA });
+      assert.strictEqual(terminalScoped.projectId, projectB);
+      assert.strictEqual(terminalScoped.id, wsB);
+
+      runtime.projects.closeProject(projectA);
+      const closedResolved = runtime.resolveWorkspaceForSession({ cwd: wtA });
+      assert.strictEqual(closedResolved.projectId, defaultProjectId);
+      assert.strictEqual(closedResolved.id, defaultWorkspaceId);
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+});
