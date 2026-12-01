@@ -8971,20 +8971,20 @@ export class NativeTabHost extends EventEmitter {
     });
     (wc as unknown as EventEmitter).on('close', () => {
       clearLoadingTimer();
-      this.playingMediaPanes?.delete(`${id}:${paneId}`);
       // A hibernation-driven destroy keeps the record (the view is rebuilt on
       // wake); only an unexpected destruction tears the whole tab down.
       if (paneId === 'desktop' && !this.isDisposed && this.tabs.has(id) && !this.hibernatingTabIds.has(id)) {
         this.closeTab(id, 'view-close');
       }
+      this.playingMediaPanes?.delete(`${id}:${paneId}`);
     });
 
     wc.on('destroyed', () => {
       clearLoadingTimer();
-      this.playingMediaPanes?.delete(`${id}:${paneId}`);
       if (paneId === 'desktop' && !this.isDisposed && this.tabs.has(id) && !this.hibernatingTabIds.has(id)) {
         this.closeTab(id, 'view-destroyed');
       }
+      this.playingMediaPanes?.delete(`${id}:${paneId}`);
     });
 
     wc.on('found-in-page', (_event, result) => {
