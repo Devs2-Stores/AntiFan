@@ -207,6 +207,12 @@ export interface ShellContentGeometry {
 // existsSync per message showed up as ~0.5s of main-thread time per 30s. A miss is not cached,
 // so an asset that appears later (a compile during dev) is still picked up.
 const compiledRendererAssets = new Map<string, string>();
+// loadsExpectedPage verdicts per (asset, frame URL): the URL parse and two path resolutions ran
+// on every chrome IPC as well. Cached only once the asset resolved to its compiled path, which
+// never changes afterwards; chrome views load a handful of URLs, so the bound is never reached
+// in practice and only guards against an unbounded set of navigated URLs.
+const expectedPageVerdicts = new Map<string, boolean>();
+const MAX_EXPECTED_PAGE_VERDICTS = 64;
 
 /**
  * Resolve a renderer asset that may live beside the compiled output or in the
@@ -647,13 +653,22 @@ export class ProjectWindowShell {
     if (!contents || contents.id !== webContentsId || this.isContentsDestroyed(contents)) return false;
     const frameUrl = contents.mainFrame?.url || contents.getURL();
     if (!frameUrl.startsWith('file:')) return false;
+    const key = `${fileName}\n${frameUrl}`;
+    const cached = expectedPageVerdicts.get(key);
+    if (cached !== undefined) return cached;
+    let verdict = false;
     try {
       const loaded = path.resolve(fileURLToPath(frameUrl));
       const expected = path.resolve(resolveRendererAsset(fileName));
-      return process.platform === 'win32' ? loaded.toLowerCase() === expected.toLowerCase() : loaded === expected;
+      verdict = process.platform === 'win32' ? loaded.toLowerCase() === expected.toLowerCase() : loaded === expected;
     } catch {
-      return false;
+      verdict = false;
     }
+    if (compiledRendererAssets.has(fileName)) {
+      if (expectedPageVerdicts.size >= MAX_EXPECTED_PAGE_VERDICTS) expectedPageVerdicts.clear();
+      expectedPageVerdicts.set(key, verdict);
+    }
+    return verdict;
   }
 
   public ownsChromeWebContents(webContentsId: number): boolean {
