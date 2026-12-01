@@ -115,6 +115,7 @@ import {
   validateActionResponse,
 } from './semantic-ref-executor';
 import type { SemanticElementDescriptor } from './semantic-ref-types';
+import { planWorkerTabClose, type WorkerTabCloseCandidate, type WorkerTabKeepReason } from './worker-tab-reaper';
 import { generateCollectionNonce, validateCollectionEnvelope } from './semantic-ref-types';
 import { CapabilityError, CONTROL_PLANE_DEFAULT_PROJECT_ID, type CapabilityErrorCode } from '../../shared/control-plane-contracts';
 import { PROJECT_WINDOWS_SAVED_TABS_VERSION } from './saved-tabs-migration';
@@ -1040,6 +1041,13 @@ export interface NativeTabRecord {
    * owns, and every new session would add another beside it. Never persisted.
    */
   mintedByAutomation?: boolean;
+  /**
+   * Terminal session that created this tab (primary agent tab, agent-spawned child, or popup
+   * opened from one). Runtime-only and never cleared by `releaseSessionTabPool` or
+   * `clearTerminalAgentAffinity` so terminal close / reap still closes orphaned worker tabs
+   * even when the MCP session ended earlier.
+   */
+  createdByTerminalId?: string;
 }
 
 /**
@@ -1927,6 +1935,13 @@ export class NativeTabHost extends EventEmitter {
   }>();
   private destroyOwnedWebContents(wc: Electron.WebContents | null | undefined): void {
     if (!wc || wc.isDestroyed()) return;
+    // Close detached DevTools before tearing down the target WebContents so worker tabs
+    // never leave an orphaned DevTools WebContents alive after terminal close.
+    try {
+      if (typeof wc.isDevToolsOpened === 'function' && wc.isDevToolsOpened()) {
+        wc.closeDevTools?.();
+      }
+    } catch {}
     // Electron 43 exposes destroy() at runtime but omits it from the WebContents declaration.
     const destroyableWebContents = wc as Electron.WebContents & { destroy?: () => void };
     destroyableWebContents.destroy?.();
@@ -2359,6 +2374,7 @@ export class NativeTabHost extends EventEmitter {
       // Deliver any buffered output for the closing session before the close
       // notification so subscribers never see close precede its final data.
       this.flushTerminalDataBatch(id);
+      this.reapWorkerTabsForClosedTerminal(id);
       this.clearTerminalAgentAffinity(id);
       this.pruneLeaderRegistry(id);
     };
@@ -8954,6 +8970,7 @@ export class NativeTabHost extends EventEmitter {
               // falls back to the mint-time rule.
               const parentTabRecord = this.tabs.get(parentTabId);
               const parentProjectId: string | null | undefined = parentTabRecord ? (parentTabRecord.projectId ?? null) : undefined;
+              const parentCreatedByTerminalId = parentTabRecord?.createdByTerminalId;
               const parentCapsuleId = this.getTabCapsuleId(parentTabId);
               const parentPartition = parentState && typeof parentState.partition === 'string' && parentState.partition ? parentState.partition : undefined;
               const parentUserAgentMode = parentState?.userAgentMode;
@@ -8968,6 +8985,7 @@ export class NativeTabHost extends EventEmitter {
                   ...(parentPartition ? { partition: parentPartition } : {}),
                   ...(parentUserAgentMode ? { userAgentMode: parentUserAgentMode } : {}),
                   ...(parentProjectId !== undefined ? { projectId: parentProjectId } : {}),
+                  ...(parentCreatedByTerminalId ? { createdByTerminalId: parentCreatedByTerminalId } : {}),
                 });
                 // Adoption failure cleans up only the child this call created and never
                 // retargets its parent, so an unowned child is closed instead of orphaned.
@@ -9023,12 +9041,14 @@ export class NativeTabHost extends EventEmitter {
     const opener = this.tabs.get(openerTabId);
     const openerState = opener?.state;
     const capsuleId = opener ? this.getTabCapsuleId(openerTabId) : undefined;
+    const openerCreatedByTerminalId = opener?.createdByTerminalId;
     const tabId = opener && !this.isDisposed
       ? this.createTab(url, false, {
         popup: { view, openerTabId },
         ...(capsuleId ? { capsuleId } : {}),
         ...(openerState?.partition ? { partition: openerState.partition } : {}),
         ...(openerState?.userAgentMode ? { userAgentMode: openerState.userAgentMode } : {}),
+        ...(openerCreatedByTerminalId ? { createdByTerminalId: openerCreatedByTerminalId } : {}),
         // Same project as the opener; a shared opener mints a shared popup (explicit null).
         projectId: opener.projectId ?? null,
       })
@@ -9066,6 +9086,8 @@ export class NativeTabHost extends EventEmitter {
       cookieJar?: string;
       /** Explicit terminal session that should own this tab. Omit for user-opened tabs. */
       terminalSessionId?: string;
+      /** Runtime creator terminal session when minted for a worker or its popup. */
+      createdByTerminalId?: string;
       devicePresetId?: string;
       mobile?: boolean;
       /**
@@ -9212,8 +9234,23 @@ export class NativeTabHost extends EventEmitter {
     this.setupTabWebContentsEvents(id, view, state, 'desktop');
 
     const effectivePreset = initialPreset || (options?.mobile ? findDevicePreset('iphone-15') : undefined);
+    const createdByTerminalId =
+      typeof options?.createdByTerminalId === 'string' && options.createdByTerminalId.trim()
+        ? options.createdByTerminalId.trim()
+        : typeof options?.terminalSessionId === 'string'
+          && options.terminalSessionId.trim()
+          && options.terminalSessionId.trim() !== 'auto'
+          ? options.terminalSessionId.trim()
+          : undefined;
 
-    const tabEntry: NativeTabRecord = { view, state, focusedPane: 'desktop', lastActiveAt: Date.now(), ...(options?.plane !== undefined ? { mintedByAutomation: true } : {}) };
+    const tabEntry: NativeTabRecord = {
+      view,
+      state,
+      focusedPane: 'desktop',
+      lastActiveAt: Date.now(),
+      ...(options?.plane !== undefined ? { mintedByAutomation: true } : {}),
+      ...(createdByTerminalId ? { createdByTerminalId } : {}),
+    };
     // Mint-time stamp, strip tabs only: a `project:<id>` window stamps the project that
     // owns it (the host's owner key is the project's identity). Other shells and
     // ephemeral agent surfaces stamp nothing.
@@ -9743,7 +9780,7 @@ export class NativeTabHost extends EventEmitter {
     this.ownedReloadTokens?.delete(tabId);
     this.admittedLocalFileUrls?.delete(tabId);
     const isAgent = target.state.ephemeral === true;
-    if (!isAgent && target.state.url && target.state.url !== 'about:blank') {
+    if (!isAgent && source !== 'worker-terminal-closed' && target.state.url && target.state.url !== 'about:blank') {
       this.recentlyClosedTabs.push({ url: target.state.url, title: target.state.title || 'Tab', ...(target.state.cookieJar ? { cookieJar: target.state.cookieJar } : {}) });
       if (this.recentlyClosedTabs.length > 20) this.recentlyClosedTabs.shift();
     }
@@ -13010,7 +13047,8 @@ export class NativeTabHost extends EventEmitter {
     const lastUrls = new Map<string, string>(carryLastUrls);
     lastUrls.set(tabId, tab.state.url || '');
     const lineage = new Map(carryLineage);
-    lineage.set(tabId, { tabId, source: 'user_attached', createdAt: Date.now() });
+    const primarySource = tab.createdByTerminalId === terminalId ? 'agent_spawned' : 'user_attached';
+    lineage.set(tabId, { tabId, source: primarySource, createdAt: Date.now() });
     this.terminalAgentAffinity.set(`${terminalId}@${resolvedGen}`, {
       tabId,
       primaryTabId: tabId,
@@ -13224,12 +13262,28 @@ export class NativeTabHost extends EventEmitter {
     if (!entry.lastUrls) entry.lastUrls = new Map();
     entry.lastUrls.set(childTabId, childTab.state.url || '');
     if (!entry.lineage) entry.lineage = new Map();
+    const effectiveParentId = parentTabId || entry.primaryTabId || entry.tabId;
     entry.lineage.set(childTabId, {
       tabId: childTabId,
-      parentTabId: parentTabId || entry.primaryTabId || entry.tabId,
+      parentTabId: effectiveParentId,
       source,
       createdAt: Date.now(),
     });
+    if (!this.tabs.has(resolvedTerminalId) && !childTab.createdByTerminalId) {
+      if (source === 'agent_spawned') {
+        childTab.createdByTerminalId = resolvedTerminalId;
+      } else if (source === 'native_window_open') {
+        const parentRecord = effectiveParentId ? this.tabs.get(effectiveParentId) : undefined;
+        const parentLineage = effectiveParentId ? entry.lineage.get(effectiveParentId) : undefined;
+        if (
+          parentRecord?.createdByTerminalId === resolvedTerminalId
+          || parentLineage?.source === 'agent_spawned'
+          || parentLineage?.source === 'native_window_open'
+        ) {
+          childTab.createdByTerminalId = resolvedTerminalId;
+        }
+      }
+    }
 
     this.claimTabTerminalSession(childTab, resolvedTerminalId);
     this.broadcastState();
@@ -14251,6 +14305,157 @@ export class NativeTabHost extends EventEmitter {
       dropped = this.sessionTabPools.delete(terminalId) || dropped;
     }
     return dropped;
+  }
+
+  /**
+   * Closes orphaned browser tabs created by `terminalId` when that terminal session closes
+   * or is reaped, while preserving user-opened, user-pinned, visible active, user-shared, and
+   * cross-terminal tabs.
+   *
+   * Runs before `clearTerminalAgentAffinity(terminalId)` when `session-closed` fires, and
+   * still handles tabs whose MCP attachment ended earlier (so affinity/pool may already be
+   * gone) via the runtime `createdByTerminalId` stamp on `NativeTabRecord`.
+   */
+  public reapWorkerTabsForClosedTerminal(
+    terminalId: string
+  ): { closed: string[]; kept: Array<{ id: string; reason: WorkerTabKeepReason }> } {
+    if (this.isDisposed || !terminalId || !this.tabs || this.tabs.size === 0) {
+      return { closed: [], kept: [] };
+    }
+
+    const prefix = `${terminalId}@`;
+    const affiliatedTabIds = new Set<string>();
+    const closingLineage = new Map<string, { parentTabId?: string; source: 'agent_spawned' | 'native_window_open' | 'user_attached' }>();
+    const heldByOtherSessionTabIds = new Set<string>();
+
+    if (this.terminalAgentAffinity) {
+      for (const [key, entry] of this.terminalAgentAffinity.entries()) {
+        const sep = key.lastIndexOf('@');
+        const entryTerminalId = sep > 0 ? key.slice(0, sep) : key;
+        if (key === terminalId || key.startsWith(prefix)) {
+          if (entry.primaryTabId) affiliatedTabIds.add(entry.primaryTabId);
+          if (entry.tabId) affiliatedTabIds.add(entry.tabId);
+          if (entry.managedTabIds) {
+            for (const mId of entry.managedTabIds) affiliatedTabIds.add(mId);
+          }
+          if (entry.lineage) {
+            for (const [lId, item] of entry.lineage.entries()) {
+              closingLineage.set(lId, { parentTabId: item.parentTabId, source: item.source });
+            }
+          }
+        } else if (entryTerminalId && !entry.closedAt) {
+          if (entry.primaryTabId) heldByOtherSessionTabIds.add(entry.primaryTabId);
+          if (entry.tabId) heldByOtherSessionTabIds.add(entry.tabId);
+          if (entry.managedTabIds) {
+            for (const mId of entry.managedTabIds) heldByOtherSessionTabIds.add(mId);
+          }
+        }
+      }
+    }
+
+    if (this.sessionTabPools) {
+      const closingPool = this.sessionTabPools.get(terminalId);
+      if (closingPool) {
+        for (const pId of closingPool) affiliatedTabIds.add(pId);
+      }
+      for (const [poolKey, pool] of this.sessionTabPools.entries()) {
+        if (poolKey === terminalId || this.tabs.has(poolKey)) continue;
+        for (const pId of pool) heldByOtherSessionTabIds.add(pId);
+      }
+    }
+
+    let liveSessionLookup: ((id: string) => unknown) | undefined;
+    try {
+      const tm = TerminalManager.getInstance();
+      liveSessionLookup = (id: string) => tm.getSession(id);
+    } catch {}
+
+    const sharedByUserTabIds = new Set<string>();
+    const reservedForCloseTabIds = new Set<string>();
+    for (const [id, tab] of this.tabs.entries()) {
+      const otherSessionId = tab.state.terminalSessionId;
+      if (otherSessionId && otherSessionId !== 'auto' && otherSessionId !== terminalId && liveSessionLookup) {
+        try {
+          if (liveSessionLookup(otherSessionId)) heldByOtherSessionTabIds.add(id);
+        } catch {}
+      }
+      try {
+        if (tabShareGrants.get(id)) sharedByUserTabIds.add(id);
+      } catch {}
+      try {
+        if (typeof this.isPageReservedForClose === 'function' && this.isPageReservedForClose(id)) {
+          reservedForCloseTabIds.add(id);
+        }
+      } catch {}
+    }
+
+    const isLineageParentCreatedByClosing = (tabId: string): boolean => {
+      let currentId: string | undefined = closingLineage.get(tabId)?.parentTabId;
+      let steps = 0;
+      const visited = new Set<string>([tabId]);
+      while (currentId && steps < 8 && !visited.has(currentId)) {
+        visited.add(currentId);
+        steps += 1;
+        if (this.tabs.get(currentId)?.createdByTerminalId === terminalId) return true;
+        const parentItem = closingLineage.get(currentId);
+        if (!parentItem) break;
+        if (parentItem.source === 'agent_spawned') return true;
+        if (parentItem.source === 'user_attached') return false;
+        currentId = parentItem.parentTabId;
+      }
+      return false;
+    };
+
+    const candidates: WorkerTabCloseCandidate[] = [];
+    for (const [id, tab] of this.tabs.entries()) {
+      const lineageItem = closingLineage.get(id);
+      candidates.push({
+        id,
+        state: tab.state,
+        createdByTerminalId: tab.createdByTerminalId,
+        lineageSource: lineageItem?.source,
+        lineageParentCreatedByTerminal: lineageItem?.source === 'native_window_open'
+          ? isLineageParentCreatedByClosing(id)
+          : undefined,
+      });
+    }
+
+    const plan = planWorkerTabClose(candidates, {
+      closingTerminalId: terminalId,
+      activeTabId: this.activeTabId || '',
+      affiliatedTabIds,
+      heldByOtherSessionTabIds,
+      sharedByUserTabIds,
+      reservedForCloseTabIds,
+    });
+
+    const closed: string[] = [];
+    for (const id of plan.closeIds) {
+      if (this.closeTab(id, 'worker-terminal-closed')) {
+        closed.push(id);
+      }
+    }
+
+    for (const item of plan.kept) {
+      const tab = this.tabs.get(item.id);
+      if (tab && tab.createdByTerminalId === terminalId) {
+        tab.createdByTerminalId = undefined;
+      }
+    }
+
+    const keptOwned = plan.kept.filter((item) => item.reason !== 'not-created-by-terminal');
+    if (closed.length > 0 || keptOwned.length > 0) {
+      try {
+        recordLifecycleEvent('tabhost.workerTabsReaped', {
+          terminalId,
+          closedCount: closed.length,
+          keptOwnedCount: keptOwned.length,
+          keptReasons: keptOwned.map((k) => k.reason),
+        });
+      } catch {}
+    }
+
+    return { closed, kept: plan.kept };
   }
 
   public clearTerminalAgentAffinity(terminalId: string): void {

@@ -420,7 +420,7 @@ export interface BrowserHostPort {
    * one: the adapter resolves the host from it, so a child is created in its
    * parent's window instead of whichever window happens to be first.
    */
-  createTab?(url?: string, activate?: boolean, options?: { capsuleId?: string; userAgentMode?: BrowserSessionUserAgentMode; ephemeral?: boolean; cookieJar?: string; devicePresetId?: string; mobile?: boolean; anchorTabId?: string; plane?: 'user' | 'agent'; projectId?: string }): string;
+  createTab?(url?: string, activate?: boolean, options?: { capsuleId?: string; userAgentMode?: BrowserSessionUserAgentMode; ephemeral?: boolean; cookieJar?: string; devicePresetId?: string; mobile?: boolean; anchorTabId?: string; plane?: 'user' | 'agent'; projectId?: string; createdByTerminalId?: string }): string;
   /** The capsule and project/workspace a tab was created in, or undefined when no capsule owns it. */
   resolveTabAffiliation?(tabId: string): { projectId?: string; workspaceId?: string; capsuleId?: string } | undefined;
   /** The live, user-issued share grant of a tab, if any; consulted only by explicit rebind. */
@@ -5524,7 +5524,7 @@ export class BrowserControlPort {
     return { capsuleId: affiliation.capsuleId, projectId: affiliation.projectId };
   }
 
-  openTab(options: OpenTabOptions = {}, context?: { target?: BrowserTarget; authenticatedProjectId?: string }): { tabId: string } {
+  openTab(options: OpenTabOptions = {}, context?: { target?: BrowserTarget; authenticatedProjectId?: string; originTerminalSessionId?: string }): { tabId: string } {
     if (!this.host.createTab) throw new CapabilityError('CAPABILITY_NOT_FOUND', 'createTab is not supported by host');
     const boundTabId = context?.target?.tabId;
     // The projectId selector is validated before any allocation: it may only
@@ -5596,6 +5596,7 @@ export class BrowserControlPort {
           // The capsule's own project, so the host stamps the child under it rather than
           // under whichever project the anchor's window happens to be presenting.
           ...(verified.projectId ? { projectId: verified.projectId } : {}),
+          ...(context?.originTerminalSessionId ? { createdByTerminalId: context.originTerminalSessionId } : {}),
           anchorTabId: boundTabId,
           plane,
         }
@@ -5609,6 +5610,7 @@ export class BrowserControlPort {
           // forward a raw caller-supplied anchor past authority checks.
           plane,
           projectId: context?.authenticatedProjectId,
+          ...(context?.originTerminalSessionId ? { createdByTerminalId: context.originTerminalSessionId } : {}),
         };
     const tabId = this.host.createTab(options.url || 'about:blank', options.activate ?? false, createOptions);
     if (boundTabId && this.host.adoptChildTab) {
@@ -5681,7 +5683,7 @@ export class BrowserControlPort {
    */
   async openTabWithLocalFile(
     options: OpenTabOptions & { url: string },
-    context?: { target?: BrowserTarget; authenticatedProjectId?: string },
+    context?: { target?: BrowserTarget; authenticatedProjectId?: string; originTerminalSessionId?: string },
     localFileRoot?: string
   ): Promise<{ tabId: string; url?: string; navigated: boolean; dialog?: JsDialogDescription }> {
     const opened = this.openTab({ ...options, url: 'about:blank' }, context);

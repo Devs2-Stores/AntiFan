@@ -2817,6 +2817,7 @@ export class BridgeServer {
                   // the terminal's capsule — the ambient capsule is never a substitute.
                   tabId = sessionHost.createTab('about:blank', wantsVisibleTab, {
                     plane: wantsVisibleTab ? 'user' : 'agent',
+                    createdByTerminalId: terminalSessionId,
                     ...(mintTarget?.capsuleId ? { capsuleId: mintTarget.capsuleId } : {}),
                     ...(mintTarget?.projectId ? { projectId: mintTarget.projectId } : {}),
                   });
@@ -2936,6 +2937,7 @@ export class BridgeServer {
                 }
                 tabId = sessionHost.createTab('about:blank', wantsVisibleTab, {
                   plane: wantsVisibleTab ? 'user' : 'agent',
+                  createdByTerminalId: terminalSessionId,
                   ...(mintTarget?.capsuleId ? { capsuleId: mintTarget.capsuleId } : {}),
                 });
                 mintedTabs.push({ id: tabId, host: sessionHost });
@@ -3182,11 +3184,17 @@ export class BridgeServer {
             // The new tab belongs to the window its attributed tab belongs to and carries
             // that tab's capsule — minting on the construction host would land it (and its
             // lifecycle) in whichever window happened to boot first.
+            const openAttachmentId = boundAttachmentId || (typeof p.attachmentId === 'string' && p.attachmentId.trim() ? p.attachmentId.trim() : undefined);
+            const openAttachmentRecord = openAttachmentId
+              ? (this.attachmentRegistry || this.controlPlaneRuntime?.runs?.attachments)?.getRecord?.(openAttachmentId)
+              : undefined;
+            const originTerminalSessionId = openAttachmentRecord?.originTerminalSessionId;
             const mintTarget = await this.resolveMintTarget({ boundTabId: targetTabId });
             const mintHost = mintTarget?.host ?? this.tabHost;
             const tabId = mintHost.createTab(p.url, activate, {
               ephemeral: isEphemeral,
               ...(p.userFacing === true ? { plane: 'user' as const } : isAgentCaller ? { plane: 'agent' as const } : {}),
+              ...(originTerminalSessionId ? { createdByTerminalId: originTerminalSessionId } : {}),
               ...(mintTarget?.capsuleId ? { capsuleId: mintTarget.capsuleId } : {}),
               ...(mintTarget?.projectId ? { projectId: mintTarget.projectId } : {}),
             });

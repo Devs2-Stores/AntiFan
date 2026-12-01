@@ -600,6 +600,8 @@ export interface AuthenticatedCapabilityContext {
   control?: CapabilityExecutionControl;
   progressSink?: { onProgress: (event: unknown) => void };
   authorityRevision?: string;
+  /** Terminal session that minted the attachment, when verified by the control plane. */
+  originTerminalSessionId?: string;
   dispatchChildIntent?: (spec: ChildDispatchSpec) => Promise<InternalChildCapabilityResponse>;
 }
 export type AttachmentState = 'issued' | 'bound' | 'active' | 'revoked' | 'expired' | 'stale' | 'suspended';

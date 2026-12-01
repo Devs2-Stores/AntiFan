@@ -781,6 +781,7 @@ export class CapabilityTransportAdapter {
         control: execControl,
         progressSink: runtimeOptions?.progressSink,
         authorityRevision: liveAuthority.authorityRevision,
+        originTerminalSessionId: record.originTerminalSessionId,
         dispatchChildIntent,
       };
       // Tabs an attachment minted from a terminal are filed under that terminal as well, so the

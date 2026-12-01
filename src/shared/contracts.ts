@@ -44,6 +44,8 @@ export interface AntiFanTab {
    */
   popupOf?: string;
   ephemeral?: boolean;
+  /** Set when the user pins this tab so automated worker-tab cleanup never closes it. */
+  pinned?: boolean;
   /**
    * Set while the tab's WebContentsViews are destroyed to reclaim the renderer.
    * The record (id, url, title, favicon, scroll) survives; wake recreates the

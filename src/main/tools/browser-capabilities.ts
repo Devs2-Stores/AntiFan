@@ -1578,7 +1578,13 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     const cookieJar = parseCookieJarParam(params.cookieJar, params.ephemeral);
     await browser.ensureHostForNewTab({ target: context?.browserTarget, authenticatedProjectId: context?.projectId, url: params.url });
     const { bind: _bind, cookieJar: _cookieJar, ...openParams } = params;
-    const openContext = { target: context?.browserTarget, authenticatedProjectId: context?.projectId, ...(bind === false ? { bind } : {}) };
+    const originTerminalSessionId = (context as Partial<AuthenticatedCapabilityContext>).originTerminalSessionId;
+    const openContext = {
+      target: context?.browserTarget,
+      authenticatedProjectId: context?.projectId,
+      ...(originTerminalSessionId ? { originTerminalSessionId } : {}),
+      ...(bind === false ? { bind } : {}),
+    };
     const requestedUrl = params.url;
     if (isLocalDocumentTarget(requestedUrl)) {
       // A local document is never named to the host's creation path: that path is the capsule
