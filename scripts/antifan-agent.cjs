@@ -6,13 +6,22 @@
  * and cleanly revokes attachment tokens upon process exit.
  */
 
-const spawn = require('cross-spawn');
+let _crossSpawn = null;
+function getCrossSpawn() {
+  if (!_crossSpawn) _crossSpawn = require('cross-spawn');
+  return _crossSpawn;
+}
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { createRequire } = require('node:module');
-const { WebSocket } = require('ws');
+const WS_OPEN = 1;
+let _WebSocketCtor = null;
+function getWebSocket() {
+  if (!_WebSocketCtor) _WebSocketCtor = require('ws').WebSocket;
+  return _WebSocketCtor;
+}
 
 function printUsage() {
   console.log(`
@@ -374,6 +383,7 @@ async function performPairingExchange(host, port, options = {}) {
         // 'write' grant, which then refuses every eval-risk capability (anti.browser.evaluate,
         // anti.inspect.eval) with a POLICY_DENIED that never mentions the grant.
         requestedGrant: resolveSessionGrant(),
+        cwd: process.cwd(),
       });
       if (!exchange?.success || !exchange?.secret) {
         const err = new Error(`PAIRING_EXCHANGE_FAILED: ${exchange?.message || exchange?.error || 'No secret returned'}`);
@@ -421,12 +431,14 @@ const isFixerSession = process.env.ANTIFAN_FIXER_SESSION === 'true' ||
 // A module that does not yield the list refuses the fixer session outright — an unstated surface
 // would silently widen to whatever the bridge grants, which is the failure this filter exists to stop.
 let fixerToolSurface = null;
-try {
-  fixerToolSurface = createRequire(__filename)('../.canary/tools/fix-loop/audits.mjs').DEFAULT_PERMITTED_TOOLS;
-} catch {}
-if (isFixerSession && (!Array.isArray(fixerToolSurface) || fixerToolSurface.length === 0)) {
-  console.error('TOOL_SURFACE_POLICY_UNLOADABLE: .canary/tools/fix-loop/audits.mjs did not yield DEFAULT_PERMITTED_TOOLS; refusing to launch a fixer session whose permitted tool surface is unstated.');
-  process.exit(1);
+if (isFixerSession) {
+  try {
+    fixerToolSurface = createRequire(__filename)('../.canary/tools/fix-loop/audits.mjs').DEFAULT_PERMITTED_TOOLS;
+  } catch {}
+  if (!Array.isArray(fixerToolSurface) || fixerToolSurface.length === 0) {
+    console.error('TOOL_SURFACE_POLICY_UNLOADABLE: .canary/tools/fix-loop/audits.mjs did not yield DEFAULT_PERMITTED_TOOLS; refusing to launch a fixer session whose permitted tool surface is unstated.');
+    process.exit(1);
+  }
 }
 
 function resolveSessionGrant() {
@@ -527,6 +539,7 @@ async function acquireBridgeSession(candidates, boundPid, explicitTabId, project
         grant: targetGrant,
         ownerPid: boundPid,
         ttlMs: 3600000,
+        cwd: process.cwd(),
         tabId: explicitTabId || undefined,
         projectId: !explicitTabId && projectId ? projectId : undefined,
         terminalSessionId: rawTerminalId ? String(rawTerminalId).trim() : undefined,
@@ -636,7 +649,7 @@ async function acquireBridgeSession(candidates, boundPid, explicitTabId, project
 // when it rejects the credential, and that distinction is what tells a caller apart "your authority
 // was rotated" from "nothing is listening". The close reason is therefore preserved, not replaced.
 function connectAuthenticatedSocket(wsUrl, headers, timeoutMs = 15000) {
-  const ws = new WebSocket(wsUrl, { headers });
+  const ws = new (getWebSocket())(wsUrl, { headers });
   return new Promise((resolve, reject) => {
     let settled = false;
     const connectTimer = setTimeout(() => {
@@ -909,7 +922,7 @@ async function main() {
     activeCleanup = null;
     clearInterval(heartbeatInterval);
     try {
-      if (ws.readyState === WebSocket.OPEN) {
+      if (ws.readyState === WS_OPEN) {
         await rpcCall(ws, 'antifan.cli.endSession', {
           runId: session.runId,
           attemptId: session.attemptId,
@@ -1010,7 +1023,7 @@ async function main() {
     heartbeatInterval = setInterval(async () => {
       if (cleanedUp) return;
       try {
-        if (ws.readyState === WebSocket.OPEN) {
+        if (ws.readyState === WS_OPEN) {
           await rpcCall(ws, 'antifan.cli.renewSession', {
             attachmentId: session.attachmentId,
             secret: session.secret,
@@ -1096,7 +1109,7 @@ function spawnAgentChild(command, commandArgs, env, spawnOptions = {}) {
   delete finalEnv.ANTIFAN_BRIDGE_HOST;
 
   const { env: _ignoredEnv, ...restOptions } = spawnOptions;
-  return spawn(command, commandArgs, {
+  return getCrossSpawn()(command, commandArgs, {
     stdio: 'inherit',
     windowsHide: true,
     ...restOptions,

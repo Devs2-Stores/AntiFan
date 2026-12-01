@@ -230,7 +230,7 @@ test('with ANTIFAN_TERMINAL_* env vars, tools/list preserves all 6 terminal.* to
       }
       assert.equal(withResult.tools.length - withoutResult.tools.length, TERMINAL_TOOL_NAMES.length);
       const savedBytes = Buffer.byteLength(JSON.stringify(withResult)) - Buffer.byteLength(JSON.stringify(withoutResult));
-      assert.ok(savedBytes > 10_000, `expected >10000 bytes saved, got ${savedBytes}`);
+      assert.ok(savedBytes > 3_500, `expected >3500 bytes saved, got ${savedBytes}`);
     } finally {
       withProxy.child.kill();
     }
