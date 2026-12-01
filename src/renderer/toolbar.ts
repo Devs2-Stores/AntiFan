@@ -235,6 +235,12 @@ interface AntiFanToolbarApi {
   activateProjectTab?: (tabId: string) => Promise<ProjectTabActivationResult>;
   /** The picker this chrome hosts: Main pushes a requestId, this lists candidates and answers. */
   listProjects?: () => Promise<unknown>;
+  setProjectAppearance?: (request: {
+    projectId: string;
+    color?: string | null;
+    starred?: boolean;
+    orcaTarget?: string | null;
+  }) => Promise<{ status: string; projectId: string; color?: string; starred?: boolean; orcaTarget?: string; reason?: string }>;
   onProjectOpenPicker?: (callback: (payload: { requestId?: unknown }) => void) => unknown;
   answerProjectOpenPicker?: (payload: {
     requestId: string;
@@ -1575,6 +1581,8 @@ function openThemeQaSummary() {
 let currentTabs: AntiFanTab[] = [];
 let currentBookmarks: Array<{ id: string; title: string; url: string }> = [];
 let activeTabId: string = '';
+let currentProjectId: string = '';
+let currentProjectTitle: string = '';
 let isInspecting = false;
 let isFontFinderActive = false;
 let isLensActive = false;
@@ -4578,10 +4586,82 @@ document.getElementById('menuItemFindInPage')?.addEventListener('click', (e) => 
   showFindBar();
 });
 
+function syncProjectWindowIdentity(rawIdentity: unknown): void {
+  if (!isPlainRecord(rawIdentity)) return;
+  const owner = rawIdentity.owner;
+  if (isPlainRecord(owner) && owner.kind === 'project' && typeof owner.projectId === 'string') {
+    currentProjectId = owner.projectId;
+    currentProjectTitle = typeof rawIdentity.title === 'string' ? rawIdentity.title : '';
+  } else if (isPlainRecord(owner) && owner.kind === 'unassigned') {
+    currentProjectId = '';
+    currentProjectTitle = '';
+  }
+}
+
+async function configureOrcaTargetForProject(): Promise<void> {
+  const api = getApi();
+  if (!api?.setProjectAppearance) {
+    showToolbarToast('Không cấu hình được đích Orca: thiếu bridge setProjectAppearance.', 4000);
+    return;
+  }
+  if (!currentProjectId) {
+    showToolbarToast('Cửa sổ này chưa gắn dự án để cấu hình đích Orca.', 4000);
+    return;
+  }
+  let currentTarget = '';
+  try {
+    const listed = await api.listProjects?.();
+    if (isPlainRecord(listed) && Array.isArray(listed.candidates)) {
+      const match = listed.candidates.find((c) => isPlainRecord(c) && c.projectId === currentProjectId);
+      if (isPlainRecord(match) && typeof match.orcaTarget === 'string') {
+        currentTarget = match.orcaTarget;
+      }
+    }
+    if (!currentTarget && isPlainRecord(listed) && Array.isArray(listed.stored)) {
+      const match = listed.stored.find((c) => isPlainRecord(c) && c.projectId === currentProjectId);
+      if (isPlainRecord(match) && typeof match.orcaTarget === 'string') {
+        currentTarget = match.orcaTarget;
+      }
+    }
+  } catch {}
+  const label = currentProjectTitle ? ` "${currentProjectTitle}"` : '';
+  const answer = await showPromptDialog(
+    `Đích Orca cho dự án${label} (orca_session_id:<id> hoặc terminal handle; để trống để xoá):`,
+    currentTarget,
+  );
+  if (answer === null) return;
+  const trimmed = answer.trim();
+  try {
+    const res = await api.setProjectAppearance({
+      projectId: currentProjectId,
+      orcaTarget: trimmed ? trimmed : null,
+    });
+    if (res && res.status === 'UPDATED') {
+      if (typeof res.orcaTarget === 'string' && res.orcaTarget) {
+        showToolbarToast(`Đã lưu đích Orca: ${escapeHtml(res.orcaTarget)}`, 4000);
+      } else {
+        showToolbarToast('Đã xoá đích Orca của dự án.', 3500);
+      }
+      return;
+    }
+    const reason = res && typeof res.reason === 'string' ? res.reason : 'APPEARANCE_REFUSED';
+    showToolbarToast(`Không lưu được đích Orca (${escapeHtml(reason)}). Đích phải không chứa khoảng trắng và không bắt đầu bằng dấu "-".`, 5500);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    showToolbarToast(`Không lưu được đích Orca: ${escapeHtml(detail)}`, 5500);
+  }
+}
+
 document.getElementById('menuItemQuickInspect')?.addEventListener('click', (e) => {
   e.stopPropagation();
   closeAppMenu();
   getApi()?.toggleInspect();
+});
+
+document.getElementById('menuItemOrcaTarget')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  closeAppMenu();
+  void configureOrcaTargetForProject();
 });
 
 document.getElementById('menuItemFontFinder')?.addEventListener('click', (e) => {
@@ -5275,6 +5355,7 @@ async function initToolbar() {
       isBookmarkBarVisible = !!s.isBookmarkBarVisible;
       if (s.themeQa) renderThemeQa(s.themeQa as unknown as ThemeQaState);
       if ('phoneStatus' in s) renderPhoneStatus(s.phoneStatus as ToolbarPhoneStatus);
+      if ('projectWindow' in s) syncProjectWindowIdentity(s.projectWindow);
       const newTabsSig = computeTabsSignature(currentTabs, activeTabId);
       if (newTabsSig !== lastTabsSignature) {
         renderTabs();
@@ -5313,6 +5394,7 @@ async function initToolbar() {
       isBookmarkBarVisible = !!state.isBookmarkBarVisible;
       if (state.themeQa) renderThemeQa(state.themeQa);
       if ('phoneStatus' in state) renderPhoneStatus(state.phoneStatus as ToolbarPhoneStatus);
+      if (state.projectWindow) syncProjectWindowIdentity(state.projectWindow);
       renderTabs();
       renderBookmarks();
       renderChromeProfiles();
@@ -5321,6 +5403,20 @@ async function initToolbar() {
   } catch (err) {
     console.error('[antifan toolbar] Failed to load initial state:', err);
   }
+  api.onElementPicked((picked: unknown) => {
+    if (!isPlainRecord(picked) || picked.copyOnly === true) return;
+    const outcome = picked.dispatchOutcome;
+    if (!isPlainRecord(outcome)) return;
+    if (outcome.ok === true && outcome.channel === 'orca') {
+      const target = typeof outcome.target === 'string' ? outcome.target : '';
+      showToolbarToast(`Đã gửi annotation sang Orca${target ? ` (${escapeHtml(target)})` : ''}.`, 4000);
+      return;
+    }
+    if (outcome.ok === false) {
+      const msg = typeof outcome.error === 'string' && outcome.error ? outcome.error : 'Không gửi được annotation.';
+      showToolbarToast(`Gửi annotation thất bại: ${escapeHtml(msg)}`, 7000);
+    }
+  });
   // THEME_QA_STATE now carries {tabId, state} for every tab, not just the one in
   // front: a cockpit scan bound to another tab must not repaint this badge (F2).
   api.onThemeQaState((frame) => {
