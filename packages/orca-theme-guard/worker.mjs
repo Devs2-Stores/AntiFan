@@ -27,11 +27,13 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 var THEME_SUBDIRS = [
   "layout",
+  "layouts",
   "templates",
   "sections",
   "snippets",
   "assets",
   "config",
+  "configs",
   "locales"
 ];
 var BOOKKEEPING_SUBDIRS = [".antifan", ".qa", "plans", "reports", "docs", "specs", "tmp"];
@@ -41,7 +43,7 @@ var MAX_WALK_UP = 12;
 function looksLikeThemeRoot(dir) {
   if (isFile(path.join(dir, HRV_MARKER))) return true;
   if (!isDirectory(path.join(dir, "templates"))) return false;
-  return ["layout", "sections", "snippets"].some((sub) => isDirectory(path.join(dir, sub)));
+  return ["layout", "layouts", "sections", "snippets"].some((sub) => isDirectory(path.join(dir, sub)));
 }
 function isDirectory(target) {
   try {
@@ -179,7 +181,31 @@ function resolveShopIdentity(workspaceRoot) {
             orgId,
             themeId,
             themeName,
-            source: "cli_local"
+            source: "cli_local",
+            platform: "haravan"
+          };
+        }
+      }
+    }
+  } catch {
+  }
+  const sapoLocalPath = path.join(workspaceRoot, ".sapo-cli_local.json");
+  try {
+    if (fs.existsSync(sapoLocalPath)) {
+      const raw = fs.readFileSync(sapoLocalPath, "utf8");
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const themeId = parsed.theme_id != null ? String(parsed.theme_id).trim() : "";
+        if (themeId.length > 0) {
+          const storePrefix = typeof parsed.store_prefix === "string" ? parsed.store_prefix.trim() : "";
+          const storeDomain = typeof parsed.store_domain === "string" ? parsed.store_domain.trim() : "";
+          const themeName = typeof parsed.theme_name === "string" && parsed.theme_name.trim().length > 0 ? parsed.theme_name.trim() : void 0;
+          return {
+            orgId: storePrefix || storeDomain || "sapo",
+            themeId,
+            themeName,
+            source: "sapo_cli_local",
+            platform: "sapo"
           };
         }
       }
@@ -206,7 +232,8 @@ function resolveShopIdentity(workspaceRoot) {
                 orgId,
                 themeId,
                 themeName,
-                source: "workspace_context"
+                source: "workspace_context",
+                platform: "haravan"
               };
             }
           }
@@ -260,6 +287,7 @@ var REFUSAL_CODES = {
    * The fetch runs in `edit-guard.ts`; this is the code it refuses with on failure.
    */
   SETTINGS_DATA_FETCH_FAILED: "REFUSED_SETTINGS_DATA_FETCH_FAILED",
+  SETTINGS_DATA_FETCH_REQUIRED: "REFUSED_SETTINGS_DATA_FETCH_REQUIRED",
   SETTINGS_DATA_CHANGED_ON_SHOP: "REFUSED_SETTINGS_DATA_CHANGED_ON_SHOP",
   /** The wiring failed before the policy could classify the call. See `edit-guard.ts`. */
   GUARD_ERROR: "REFUSED_GUARD_ERROR",
@@ -1633,7 +1661,7 @@ var GH_SUBCOMMANDS = {
   issue: ["create", "comment", "edit", "view", "list", "close"],
   pr: ["create", "comment", "edit", "view", "list"]
 };
-var GH_FLAGS = ["repo", "title", "body", "body-file", "label", "assignee", "milestone", "json", "limit", "state"];
+var GH_FLAGS = ["repo", "title", "body", "body-file", "label", "assignee", "milestone", "json", "limit", "state", "search"];
 var DATA_ENV_WORD_RE = /^(?:NO_COLOR|FORCE_COLOR|LC_ALL|LANG|TZ|CI)=/;
 var DATA_REDIRECTS = { "2>/dev/null": true, "2>&1": true, ">/dev/null": true };
 function opensExpansion(text, anyDollar) {
@@ -1933,20 +1961,7 @@ function maskHeredocBodies(text) {
   }
   return out !== text && runsShellOrFile(out) ? text : out;
 }
-var QUOTED_DATA_HEADS = { echo: true, printf: true, sd: true, git: true, gh: true };
-var GH_INERT_SUBCOMMANDS = new Set("issue pr repo release search api gist label project status org workflow run cache auth config browse completion ruleset secret variable".split(" "));
-function ghArgsAreInert(words) {
-  for (const word of words) if (/alias/i.test(word)) return false;
-  let i = 0;
-  while (i < words.length) {
-    const word = words[i] ?? "";
-    if (word === "-R" || word === "--repo") i += 2;
-    else if (word.startsWith("-")) i += 1;
-    else break;
-  }
-  const sub = (words[i] ?? "").replace(/^["']|["']$/g, "");
-  return GH_INERT_SUBCOMMANDS.has(sub);
-}
+var QUOTED_DATA_HEADS = { echo: true, printf: true, sd: true, git: true };
 var MCP_INERT_TOOL_RE = /^(?:anti_browser_(?:tabs_(?:list|get|create|activate)|wait|get_viewport|dump_dom|rebind_target)|anti_inspect_\w+|anti_screenshot_\w+|anti_artifact_(?:read|stat)|anti_sheet_(?:extract|find_rows)|anti_qa_\w+|anti_verification_list|anti_perf_\w+|anti_reference_capture|anti_layout_compare_candidates|anti_media_freeze|anti_spec_validate_gate|anti_telemetry_record_fallback|anti_theme_(?:cockpit_(?:list|findings|report|scan)|qa_validate|debug_bundle|resolve_product|resolve_element|settings_check|assert_cart|package_check|await_cdn_sync)|browser_(?:wait|get_viewport|list_device_presets)|theme_(?:qa_validate|debug_bundle|resolve_product|settings_check|assert_cart|package_check|cockpit_(?:list|findings|report))|core_\w+|device_(?:list|status|screenshot)|terminal_(?:list|wait))$/i;
 function blankQuoted(token, keep) {
   const open = token.charAt(0);
@@ -2005,7 +2020,6 @@ function maskInertSegment(segment, variableHeads) {
     from = headToken.start + headToken.text.length;
   } else if (QUOTED_DATA_HEADS[name] === true) {
     if (name === "git" && (gitMayRunConfiguredCommand(rest.map((token) => token.text)) || !gitSubcommandIsInert(rest.map((token) => token.text)))) return segment;
-    if (name === "gh" && !ghArgsAreInert(rest.map((token) => token.text))) return segment;
     from = headToken.start + headToken.text.length;
   } else if (SCRIPT_RUNNERS[name] === true) {
     const codeAt = rest.findIndex((token) => CODE_FLAG_RE.test(token.text));
