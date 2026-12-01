@@ -27,6 +27,25 @@ import type {
   TerminalLeaderSetResult,
 } from '../shared/contracts';
 
+/**
+ * Read the host OS release string (`major.minor.build`) for xterm `windowsPty`.
+ * Prefers `process.getSystemVersion()` (available even under Chromium sandbox),
+ * falling back to `node:os` when `sandbox: false` allows it.
+ */
+function readHostOsRelease(): string {
+  try {
+    if (typeof process.getSystemVersion === 'function') {
+      const version = process.getSystemVersion();
+      if (typeof version === 'string' && /\d+\.\d+\.\d+/.test(version)) return version;
+    }
+  } catch {}
+  try {
+    return (require('node:os') as typeof import('node:os')).release();
+  } catch {
+    return '';
+  }
+}
+
 const api = {
   copyToClipboard: (text: string) => clipboard.writeText(text),
   readFromClipboard: () => clipboard.readText(),
@@ -178,5 +197,9 @@ const api = {
     ipcRenderer.on(TERMINAL_CHANNELS.RUN_STATE, h);
     return () => ipcRenderer.removeListener(TERMINAL_CHANNELS.RUN_STATE, h);
   },
+  hostOs: Object.freeze({
+    platform: process.platform,
+    release: readHostOsRelease(),
+  }),
 };
 contextBridge.exposeInMainWorld('antifanStandalone', api);

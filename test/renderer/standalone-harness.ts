@@ -75,6 +75,7 @@ export interface StandaloneApi {
   capsuleGetBrief?: (capsuleId: string) => Promise<unknown>;
   capsuleSetBrief?: (capsuleId: string, brief: unknown) => Promise<unknown>;
   openInVSCode?: (path?: string) => Promise<unknown>;
+  hostOs?: { platform: string; release: string };
   [key: string]: unknown;
 }
 
@@ -623,6 +624,15 @@ export interface StandaloneHarness {
   setElementFromPoint: (el: FakeElement | null) => void;
   /** Dispatch a window-level pointer event through the renderer's own listeners. */
   dispatchWindowPointer: (type: string, event: Partial<KeyEventLike>) => void;
+  /** Dispatch a window `focus` or `blur` event through the renderer's listeners. */
+  dispatchWindowFocusBlur: (type: 'focus' | 'blur') => void;
+  /** Update `document.hidden` and fire `visibilitychange` listeners. */
+  setDocumentHidden: (hidden: boolean) => void;
+  /** Toggle `body.af-quiet` (matching main's quiet-mode push) and reconcile cursorBlink. */
+  setBodyQuiet: (quiet: boolean) => void;
+  syncTerminalCursorBlink: () => void;
+  focusMainPane: () => void;
+  focusSplitPane: (paneId?: string) => void;
   assign(expression: string): void;
   read<T>(expression: string): T;
   processIncomingChunk: (viewState: unknown, chunk: Chunk, isSplit: boolean) => Promise<void>;
@@ -699,6 +709,7 @@ export function loadStandalone(options: {
   localStorage?: Record<string, string>;
   initialBridgeReport?: unknown;
   webglAddon?: unknown;
+  hostOs?: { platform: string; release: string };
 } = {}): StandaloneHarness {
   const elements = new Map<string, FakeElement>();
   // One focused element per page: a new page starts with none.
@@ -803,6 +814,7 @@ export function loadStandalone(options: {
   const tabLayoutButtonElement = elementById('btnTerminalTabLayout');
 
   const documentKeydownListeners: Array<(event: KeyEventLike) => boolean | void> = [];
+  const documentVisibilityListeners: Array<() => void> = [];
   // What `document.elementFromPoint` resolves to, set per test by `setElementFromPoint`.
   // Every stub element reports the same `getBoundingClientRect`, so coordinates cannot
   // discriminate between rows; declaring the hit instead keeps the renderer's own
@@ -832,11 +844,16 @@ export function loadStandalone(options: {
     elementFromPoint: () => elementFromPointHit,
     addEventListener: (type: string, listener: (event: KeyEventLike) => boolean | void) => {
       if (type === 'keydown') documentKeydownListeners.push(listener);
+      else if (type === 'visibilitychange') documentVisibilityListeners.push(listener as unknown as () => void);
     },
     removeEventListener: (type: string, listener: (event: KeyEventLike) => boolean | void) => {
-      if (type !== 'keydown') return;
-      const index = documentKeydownListeners.indexOf(listener);
-      if (index >= 0) documentKeydownListeners.splice(index, 1);
+      if (type === 'keydown') {
+        const index = documentKeydownListeners.indexOf(listener);
+        if (index >= 0) documentKeydownListeners.splice(index, 1);
+      } else if (type === 'visibilitychange') {
+        const index = documentVisibilityListeners.indexOf(listener as unknown as () => void);
+        if (index >= 0) documentVisibilityListeners.splice(index, 1);
+      }
     },
     get activeElement() {
       const focused = FakeElement.focused;
@@ -858,6 +875,7 @@ export function loadStandalone(options: {
 
   const windowKeydownListeners: Array<(event: KeyEventLike) => boolean | void> = [];
   const windowPointerListeners: Array<{ type: string; listener: (event: KeyEventLike) => boolean | void }> = [];
+  const windowFocusBlurListeners: Array<{ type: 'focus' | 'blur'; listener: () => void }> = [];
   const terminals: FakeTerminal[] = [];
   const webLinksHandlers: Array<(event: unknown, uri: string) => void> = [];
   const confirmMessages: string[] = [];
@@ -878,9 +896,18 @@ export function loadStandalone(options: {
       // be driven from a test at all.
       else if (type === 'pointermove' || type === 'pointerup' || type === 'pointercancel') {
         windowPointerListeners.push({ type, listener });
+      } else if (type === 'focus' || type === 'blur') {
+        windowFocusBlurListeners.push({ type, listener: listener as unknown as () => void });
       }
     },
-    removeEventListener: () => {},
+    removeEventListener: (type: string, listener: (event: KeyEventLike) => boolean | void) => {
+      if (type === 'focus' || type === 'blur') {
+        const index = windowFocusBlurListeners.findIndex(
+          (entry) => entry.type === type && entry.listener === (listener as unknown as () => void),
+        );
+        if (index >= 0) windowFocusBlurListeners.splice(index, 1);
+      }
+    },
     requestAnimationFrame: (callback: (time: number) => void) => setTimeout(() => callback(Date.now()), 0),
     cancelAnimationFrame: () => {},
     setTimeout,
@@ -969,6 +996,7 @@ export function loadStandalone(options: {
     capsuleGetBrief: async () => ({ ok: true, capsuleId: '', brief: null }),
     capsuleSetBrief: async () => ({ ok: true, capsuleId: '', brief: null }),
     openInVSCode: async () => undefined,
+    ...(options.hostOs ? { hostOs: options.hostOs } : {}),
   };
   // The renderer wires its whole preload bridge at load time, so unimplemented members are no-ops.
   // Every invocation is recorded so a test can prove which bridge calls a flow actually made.
@@ -1078,6 +1106,22 @@ export function loadStandalone(options: {
     }
   }
 
+  const terminalOptionsPath = path.join(RENDERER_DIR, 'terminal-options.js');
+  if (fs.existsSync(terminalOptionsPath)) {
+    vm.runInContext(fs.readFileSync(terminalOptionsPath, 'utf8'), context, { filename: 'terminal-options.js' });
+    for (const name of [
+      'DEFAULT_TERMINAL_SCROLLBACK',
+      'parseWindowsBuildNumber',
+      'resolveWindowsPtyOption',
+      'resolveTerminalScrollback',
+      'buildTerminalOptions',
+      'shouldTerminalCursorBlink',
+    ]) {
+      const value = (windowStub as unknown as Record<string, unknown>)[name];
+      if (value !== undefined) (context as unknown as Record<string, unknown>)[name] = value;
+    }
+  }
+
   vm.runInContext(fs.readFileSync(STANDALONE_PATH, 'utf8'), context, { filename: 'standalone.js' });
 
   const read = <T>(expression: string): T => vm.runInContext(expression, context) as T;
@@ -1108,6 +1152,24 @@ export function loadStandalone(options: {
         if (entry.type === type) entry.listener(payload);
       }
     },
+    dispatchWindowFocusBlur: (type: 'focus' | 'blur') => {
+      for (const entry of [...windowFocusBlurListeners]) {
+        if (entry.type === type) entry.listener();
+      }
+    },
+    setDocumentHidden: (hidden: boolean) => {
+      documentStub.hidden = hidden;
+      for (const listener of [...documentVisibilityListeners]) {
+        listener();
+      }
+    },
+    setBodyQuiet: (quiet: boolean) => {
+      documentBodyElement.classList.toggle('af-quiet', quiet);
+      read<() => void>('syncTerminalCursorBlink')();
+    },
+    syncTerminalCursorBlink: read<() => void>('syncTerminalCursorBlink'),
+    focusMainPane: read<() => void>('focusMainPane'),
+    focusSplitPane: read<(paneId?: string) => void>('focusSplitPane'),
     assign: (expression: string) => {
       vm.runInContext(expression, context);
     },

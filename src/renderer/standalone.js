@@ -2469,6 +2469,8 @@ function focusSplitPane(paneId) {
   mainPane.classList.remove('focused-pane');
   document.querySelectorAll('.terminal-session-pane').forEach((p) => p.classList.remove('focused-pane'));
   try { target.term.focus(); } catch {}
+  if (typeof document.hasFocus === 'function' && document.hasFocus()) terminalWindowFocused = true;
+  syncTerminalCursorBlink();
 }
 
 function focusMainPane() {
@@ -2479,6 +2481,7 @@ function focusMainPane() {
   // so the next keystroke is the wake gesture.
   if (sleepPreviewEl && isSessionSleeping(activeId)) {
     try { sleepPreviewEl.focus(); } catch {}
+    syncTerminalCursorBlink();
     return;
   }
   const activeItem = terminalPool.get(activeId);
@@ -2486,6 +2489,115 @@ function focusMainPane() {
     activeItem.paneEl.classList.add('focused-pane');
     try { activeItem.term.focus(); } catch {}
   }
+  if (typeof document.hasFocus === 'function' && document.hasFocus()) terminalWindowFocused = true;
+  syncTerminalCursorBlink();
+}
+
+// Track host window focus alongside `body.af-quiet` and `document.hidden` so only the
+// single focused visible terminal pane blinks its cursor (avoids periodic WebGL/DOM cursor redraws
+// in blurred windows and background/unfocused split panes).
+let terminalWindowFocused = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
+
+function getTerminalHostOs() {
+  const hostOs = api && api.hostOs;
+  return hostOs && typeof hostOs === 'object' ? hostOs : null;
+}
+
+function createTerminalOptions(overrides = {}) {
+  const opts = overrides && typeof overrides === 'object' ? overrides : {};
+  const hostOs = getTerminalHostOs();
+  if (typeof window.buildTerminalOptions === 'function') {
+    return window.buildTerminalOptions({
+      cols: opts.cols,
+      rows: opts.rows,
+      scrollback: opts.scrollback,
+      cursorBlink: opts.cursorBlink === true,
+      hostOs,
+    });
+  }
+  return {
+    cols: opts.cols || 120,
+    rows: opts.rows || 30,
+    cursorBlink: opts.cursorBlink === true,
+    convertEol: false,
+    fontFamily: 'Cascadia Mono, Consolas, monospace',
+    fontSize: 12,
+    scrollback: 5000,
+    scrollOnUserInput: true,
+    smoothScrollDuration: 0,
+    theme: { background: '#070b11', foreground: '#dbe7f5', cursor: '#63b3ff' },
+  };
+}
+
+function applyTermCursorBlink(term, shouldBlink) {
+  if (!term || !term.options) return;
+  const next = Boolean(shouldBlink);
+  if (Boolean(term.options.cursorBlink) !== next) {
+    term.options.cursorBlink = next;
+  }
+}
+
+function syncTerminalCursorBlink() {
+  const isQuiet = Boolean(document.body && document.body.classList && document.body.classList.contains('af-quiet'));
+  const documentHidden = Boolean(document.hidden);
+  const splitHasFocus = Boolean(
+    splitRowEl &&
+    splitRowEl.classList.contains('focused-pane') &&
+    splitFocusedId &&
+    splitPanes.has(splitFocusedId),
+  );
+  const mainHasFocus = Boolean(
+    !splitHasFocus &&
+    mainPane &&
+    mainPane.classList.contains('focused-pane') &&
+    activeId &&
+    !isSessionSleeping(activeId),
+  );
+  const blinkPolicy = typeof window.shouldTerminalCursorBlink === 'function'
+    ? window.shouldTerminalCursorBlink
+    : (state) => Boolean(state.windowFocused && !state.isQuiet && !state.documentHidden && state.paneVisible && state.paneFocused);
+
+  for (const [id, item] of rawTerminalPool.entries()) {
+    if (!item || item.released || !item.term) continue;
+    const paneVisible = Boolean(item.paneEl && item.paneEl.classList.contains('active'));
+    const paneFocused = Boolean(mainHasFocus && id === activeId);
+    applyTermCursorBlink(item.term, blinkPolicy({
+      windowFocused: terminalWindowFocused,
+      isQuiet,
+      documentHidden,
+      paneVisible,
+      paneFocused,
+    }));
+  }
+
+  for (const pane of splitPanes.values()) {
+    if (!pane || pane.released || !pane.term) continue;
+    const paneFocused = Boolean(splitHasFocus && pane.id === splitFocusedId);
+    applyTermCursorBlink(pane.term, blinkPolicy({
+      windowFocused: terminalWindowFocused,
+      isQuiet,
+      documentHidden,
+      paneVisible: true,
+      paneFocused,
+    }));
+  }
+}
+
+window.addEventListener('blur', () => {
+  terminalWindowFocused = false;
+  syncTerminalCursorBlink();
+});
+window.addEventListener('focus', () => {
+  terminalWindowFocused = true;
+  syncTerminalCursorBlink();
+});
+document.addEventListener('visibilitychange', () => {
+  syncTerminalCursorBlink();
+});
+if (typeof MutationObserver === 'function' && document.body) {
+  new MutationObserver(() => {
+    syncTerminalCursorBlink();
+  }).observe(document.body, { attributes: true, attributeFilter: ['class'] });
 }
 
 const MAX_RECOVERY_QUEUE_BYTES = 1024 * 1024; // 1 MiB hard bound
@@ -4462,18 +4574,10 @@ function getOrCreateTerminalPane(sessionId, snapshot, snapshotSeq = 0, isAuthori
   const initialCols = (s && typeof s.cols === 'number' && s.cols >= MIN_TERMINAL_COLS) ? s.cols : 120;
   const initialRows = (s && typeof s.rows === 'number' && s.rows >= MIN_TERMINAL_ROWS) ? s.rows : 30;
 
-  const sTerm = new Terminal({
+  const sTerm = new Terminal(createTerminalOptions({
     cols: initialCols,
     rows: initialRows,
-    cursorBlink: true,
-    convertEol: false,
-    fontFamily: 'Cascadia Mono, Consolas, monospace',
-    fontSize: 12,
-    scrollback: 10000,
-    scrollOnUserInput: true,
-    smoothScrollDuration: 0,
-    theme: { background: '#070b11', foreground: '#dbe7f5', cursor: '#63b3ff' },
-  });
+  }));
   const sFit = new FitAddon.FitAddon();
   sTerm.loadAddon(sFit);
   sTerm.open(paneEl);
@@ -4738,6 +4842,7 @@ function syncTerminalPool(allSessions, currentActiveId, snapshot, snapshotThroug
       setPaneWebgl(item, false);
     }
   }
+  syncTerminalCursorBlink();
   // Viewing a sleeping tab, or asking a live one for its transcript, is a read-only
   // replay: mount the plain-text view instead of an xterm, and drop it the moment the
   // session is awake or the request stops applying to the active tab.
@@ -5367,12 +5472,14 @@ function unmountSplit(sessionId) {
   if (splitPanes.size === 0) tearDownSplitRegion();
   else layoutSplitRegion();
   updateSplitButton();
+  syncTerminalCursorBlink();
 }
 
 function unmountAllSplits() {
   for (const pane of Array.from(splitPanes.values())) removeSplitPane(pane);
   tearDownSplitRegion();
   updateSplitButton();
+  syncTerminalCursorBlink();
 }
 
 function ensureSplitRegion() {
@@ -5434,18 +5541,10 @@ function mountSplit(sessionId, snapshot = undefined, snapshotSeq = undefined, fo
   // The main pane may itself be a sleeping session (its split sibling outlives
   // the parent's sleep). Never materialize a pane for it here.
   const mainItem = isSessionSleeping(activeId) ? null : terminalPool.get(activeId);
-  const term = new Terminal({
+  const term = new Terminal(createTerminalOptions({
     cols: (mainItem && mainItem.term && mainItem.term.cols) || 120,
     rows: getInitialSplitRows(mainItem?.term),
-    cursorBlink: true,
-    convertEol: false,
-    fontFamily: 'Cascadia Mono, Consolas, monospace',
-    fontSize: 12,
-    scrollback: 10000,
-    scrollOnUserInput: true,
-    smoothScrollDuration: 0,
-    theme: { background: '#070b11', foreground: '#dbe7f5', cursor: '#63b3ff' },
-  });
+  }));
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
   const pane = {
