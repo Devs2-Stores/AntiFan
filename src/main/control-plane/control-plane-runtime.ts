@@ -31,7 +31,7 @@ import type { JsDialogDescription } from '../browser/js-dialog-tracker';
 import type { ClosedTabInfo } from '../browser/closed-tab-record';
 import type { UsableTab } from '../tools/usable-tabs';
 import { WorkflowEngine } from '../workflow/workflow-engine';
-import { assertExactBrowserTarget, BrowserTarget, CapabilityError, CapabilityRequestContext, issueRuntimeLease, RuntimeFeatureSwitch, RuntimeLease, WorkspaceRecord } from '../../shared/control-plane-contracts';
+import { assertExactBrowserTarget, BrowserTarget, CapabilityError, CapabilityRequestContext, canonicalizeWorkspaceRoot, issueRuntimeLease, RuntimeFeatureSwitch, RuntimeLease, WorkspaceRecord } from '../../shared/control-plane-contracts';
 import { WorkflowDefinition, WorkflowExecutionResult, WorkflowEventListener } from '../workflow/workflow-schema';
 import { ThemeQaWorkflow, ThemeQaReport } from '../qa/theme-qa-workflow';
 import { ThemeTransactionRegistry } from '../qa/theme-transaction-registry';
@@ -65,6 +65,7 @@ export interface ControlPlaneRuntimeOptions {
   releaseSessionTab?: (sessionId: string, tabId: string) => boolean;
   releaseSessionTabPool?: (sessionId: string) => boolean;
   browserControlPort?: BrowserControlPort;
+  terminalDisabled?: boolean;
   /**
    * Canonical single TerminalManager owned by the composition root (src/main/index.ts).
    * Required in production so the control plane registers terminal capabilities against
@@ -168,6 +169,7 @@ export class ControlPlaneRuntime {
   private readonly resolveTerminalProjectScopeOption?: (terminalSessionId: string) => { projectId: string; workspaceId: string } | undefined;
   private readonly adoptTerminalProjectOption?: (terminalSessionId: string) => Promise<void>;
   private readonly resolveTabAffiliationOption?: (tabId: string) => { projectId?: string; workspaceId?: string; capsuleId?: string } | undefined;
+  private readonly terminalDisabled: boolean;
   // Memoized workspace-root resolution: wether resolving from a workspace record
   // or the fallback chain, the sync fs.existsSync checks only need to run once
   // per (workspaceId, explicitRoot) pair. Invalidation is explicit below.
@@ -261,6 +263,7 @@ export class ControlPlaneRuntime {
     });
     this.transport = new CapabilityTransportAdapter(this.capabilities, this.runs.attachments, this.ledger);
     this.terminal = options.terminal ?? TerminalManager.getInstance();
+    this.terminalDisabled = options.terminalDisabled === true;
     this.resolveTerminalProjectScopeOption = options.resolveTerminalProjectScope;
     this.adoptTerminalProjectOption = options.adoptTerminalProject;
     this.resolveTabAffiliationOption = options.resolveTabAffiliation;
@@ -296,7 +299,7 @@ export class ControlPlaneRuntime {
       terminalOwnership
     );
     registerArtifactCapabilities(this.capabilities, this.artifacts);
-    registerTerminalCapabilities(this.capabilities, this.terminal, terminalOwnership);
+    registerTerminalCapabilities(this.capabilities, this.terminal, terminalOwnership, { disabled: this.terminalDisabled });
     registerCoreCapabilities(this.capabilities, createLazyCorePort());
     this.workflowRegistry = new WorkflowRegistry(path.join(options.dataRoot, 'workflows'));
     this.workflowEngine = new WorkflowEngine({
@@ -513,26 +516,12 @@ export class ControlPlaneRuntime {
     }
 
     if (options?.cwd) {
-      const normalizedCwd = path.resolve(options.cwd);
-      const all = this.projects.listProjects();
-      const candidates: WorkspaceRecord[] = [];
-      for (const proj of all) {
-        if (proj.state !== 'open') continue;
-        const wsList = this.projects.listWorkspaces(proj.id);
-        for (const w of wsList) {
-          if (w.state !== 'attached' || !w.rootPath) continue;
-          const root = path.resolve(w.rootPath);
-          const rel = path.relative(root, normalizedCwd);
-          const isInsideOrEqual = rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-          if (isInsideOrEqual) {
-            candidates.push(w);
-          }
-        }
-      }
-      if (candidates.length > 0) {
-        candidates.sort((a, b) => path.resolve(b.rootPath).length - path.resolve(a.rootPath).length);
-        const best = candidates[0];
-        if (best) return best;
+      const directMatch = this.findWorkspaceByCwd(options.cwd);
+      if (directMatch) return directMatch;
+      const worktreeMainPath = this.resolveGitWorktreeMainPath(options.cwd);
+      if (worktreeMainPath) {
+        const worktreeMatch = this.findWorkspaceByCwd(worktreeMainPath);
+        if (worktreeMatch) return worktreeMatch;
       }
     }
 
@@ -548,6 +537,126 @@ export class ControlPlaneRuntime {
       }
     }
     return defaultWs;
+  }
+
+  private normalizeSessionPath(rawPath: string): string {
+    const resolved = path.resolve(rawPath);
+    const missing: string[] = [];
+    let current = resolved;
+    for (;;) {
+      try {
+        const canonical = canonicalizeWorkspaceRoot(current);
+        const base = /^[a-zA-Z]:$/.test(canonical) ? `${canonical}\\` : (canonical || path.parse(current).root);
+        if (missing.length === 0) return base;
+        const joined = path.join(base, ...missing.reverse());
+        return process.platform === 'win32' ? joined.toLowerCase() : joined;
+      } catch {
+        const parent = path.dirname(current);
+        if (parent === current) {
+          const rootPart = path.parse(resolved).root;
+          const trimmed = resolved.length > rootPart.length ? resolved.replace(/[\\/]+$/, '') : resolved;
+          return process.platform === 'win32' ? trimmed.toLowerCase() : trimmed;
+        }
+        missing.push(path.basename(current));
+        current = parent;
+      }
+    }
+  }
+
+  private findWorkspaceByCwd(cwd: string): WorkspaceRecord | undefined {
+    const normalizedCwd = this.normalizeSessionPath(cwd);
+    const all = this.projects.listProjects();
+    const candidates: Array<{ workspace: WorkspaceRecord; rootLength: number }> = [];
+    for (const proj of all) {
+      if (proj.state !== 'open') continue;
+      const wsList = this.projects.listWorkspaces(proj.id);
+      for (const w of wsList) {
+        if (w.state !== 'attached' || !w.rootPath) continue;
+        const root = this.normalizeSessionPath(w.rootPath);
+        const rel = path.relative(root, normalizedCwd);
+        const isInsideOrEqual = rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+        if (isInsideOrEqual) {
+          candidates.push({ workspace: w, rootLength: root.length });
+        }
+      }
+    }
+    if (candidates.length === 0) return undefined;
+    candidates.sort((a, b) => b.rootLength - a.rootLength);
+    return candidates[0]?.workspace;
+  }
+
+  private resolveGitWorktreeMainPath(cwd: string): string | undefined {
+    const normalizedCwd = path.resolve(cwd);
+    const isWin = process.platform === 'win32';
+    const segmentEquals = (a: string, b: string): boolean => (isWin ? a.toLowerCase() === b : a === b);
+    let current = normalizedCwd;
+    for (;;) {
+      const dotGitPath = path.join(current, '.git');
+      let stat: fs.Stats | undefined;
+      try {
+        stat = fs.statSync(dotGitPath);
+      } catch {
+        stat = undefined;
+      }
+      if (stat) {
+        if (stat.isDirectory()) return undefined;
+        if (!stat.isFile() || stat.size === 0 || stat.size > 65_536) return undefined;
+        let rawContent: string;
+        try {
+          rawContent = fs.readFileSync(dotGitPath, 'utf8');
+        } catch {
+          return undefined;
+        }
+        const firstLine = rawContent.replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0]?.trim() ?? '';
+        const match = /^gitdir:\s*(.+)$/.exec(firstLine);
+        const gitdirRaw = match?.[1]?.trim();
+        if (!gitdirRaw || gitdirRaw.includes('\0')) return undefined;
+        const gitdirPath = path.resolve(current, gitdirRaw);
+        const commonGitDir = this.resolveWorktreeCommonGitDir(gitdirPath, segmentEquals);
+        if (!commonGitDir || !segmentEquals(path.basename(commonGitDir), '.git')) return undefined;
+        const mainRepoRoot = path.dirname(commonGitDir);
+        if (!mainRepoRoot || mainRepoRoot === commonGitDir) return undefined;
+        const relFromWorktree = path.relative(current, normalizedCwd);
+        return relFromWorktree ? path.join(mainRepoRoot, relFromWorktree) : mainRepoRoot;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) return undefined;
+      current = parent;
+    }
+  }
+
+  private resolveWorktreeCommonGitDir(
+    gitdirPath: string,
+    segmentEquals: (a: string, b: string) => boolean
+  ): string | undefined {
+    const commondirPath = path.join(gitdirPath, 'commondir');
+    let commondirStat: fs.Stats | undefined;
+    try {
+      commondirStat = fs.statSync(commondirPath);
+    } catch {
+      commondirStat = undefined;
+    }
+    if (commondirStat) {
+      if (!commondirStat.isFile() || commondirStat.size === 0 || commondirStat.size > 4096) return undefined;
+      try {
+        const rawCommon = fs.readFileSync(commondirPath, 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0]?.trim();
+        if (!rawCommon || rawCommon.includes('\0')) return undefined;
+        return path.resolve(gitdirPath, rawCommon);
+      } catch {
+        return undefined;
+      }
+    }
+    const worktreesDir = path.dirname(gitdirPath);
+    const parentGitDir = path.dirname(worktreesDir);
+    if (
+      worktreesDir !== gitdirPath &&
+      parentGitDir !== worktreesDir &&
+      segmentEquals(path.basename(worktreesDir), 'worktrees') &&
+      segmentEquals(path.basename(parentGitDir), '.git')
+    ) {
+      return parentGitDir;
+    }
+    return undefined;
   }
 
   /**
@@ -569,7 +678,7 @@ export class ControlPlaneRuntime {
     | { kind: 'measured'; projectId: string; workspaceId: string }
     | { kind: 'unattributed' }
     | { kind: 'unmeasurable' } {
-    if (!terminalSessionId) return { kind: 'unattributed' };
+    if (this.terminalDisabled || !terminalSessionId) return { kind: 'unattributed' };
     const measured = this.resolveTerminalProjectScopeOption?.(terminalSessionId);
     if (measured && typeof measured.projectId === 'string' && typeof measured.workspaceId === 'string') {
       return { kind: 'measured', projectId: measured.projectId, workspaceId: measured.workspaceId };
@@ -611,7 +720,7 @@ export class ControlPlaneRuntime {
    * no-op. Rejects with `TERMINAL_SCOPE_UNRESOLVED` when no project can be chosen.
    */
   public async ensureTerminalProject(terminalSessionId: string): Promise<void> {
-    if (!this.adoptTerminalProjectOption || !terminalSessionId) return;
+    if (this.terminalDisabled || !this.adoptTerminalProjectOption || !terminalSessionId) return;
     if (this.resolveTerminalScope(terminalSessionId).kind !== 'unattributed') return;
     await this.adoptTerminalProjectOption(terminalSessionId);
   }
@@ -621,7 +730,7 @@ export class ControlPlaneRuntime {
   }
 
   private isExplicitTerminalCwd(candidateCwd: string): boolean {
-    if (!this.terminal) return false;
+    if (this.terminalDisabled || !this.terminal) return false;
     try {
       const target = path.resolve(candidateCwd);
       const current = this.terminal.getCurrentCwd();

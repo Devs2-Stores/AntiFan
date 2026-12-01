@@ -968,6 +968,80 @@ function pushSendsSettingsUnnamed(text: string): boolean {
   return named.length === 0 || named.some((pattern) => pattern !== SETTINGS_DATA_KEY && globMatch(pattern, SETTINGS_DATA_KEY) !== false);
 }
 
+function parseSettingsFileSelection(
+  text: string,
+  actionWord: "push" | "fetch",
+  cli: "hrv" | "sapo",
+): { named: string[]; ignore: string[] } {
+  const tokens = text.split(/\s+/).filter(Boolean);
+  const actionIdx = tokens.findIndex((word) => word.toLowerCase() === actionWord);
+  if (actionIdx === -1) return { named: [], ignore: [] };
+  const named: string[] = [];
+  const ignore: string[] = [];
+  const clean = (value: string): string =>
+    value.replace(/^["']+|["']+$/g, "").replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+  let into: string[] | null = null;
+  for (const token of tokens.slice(actionIdx + 1)) {
+    if (!token.startsWith("-") || token === "-") {
+      if (into !== null) {
+        into.push(clean(token));
+      } else if (actionWord === "push" && cli === "hrv") {
+        for (const file of token.split(",")) {
+          if (file.length > 0 && !/^\d+$/.test(file)) named.push(clean(file));
+        }
+      }
+      continue;
+    }
+    into = null;
+    const long = /^--(only|ignore)(?:=(.*))?$/i.exec(token);
+    if (long !== null) {
+      const target = long[1]?.toLowerCase() === "only" ? named : ignore;
+      if (long[2] !== undefined) {
+        if (long[2].length > 0) target.push(clean(long[2]));
+      } else {
+        into = target;
+      }
+      continue;
+    }
+    if (token.startsWith("--")) continue;
+    for (let i = 1; i < token.length; i += 1) {
+      const letter = token[i]?.toLowerCase();
+      if (letter !== "o" && letter !== "x" && !(cli === "sapo" && letter === "i")) continue;
+      const target = letter === "o" ? named : ignore;
+      const rest = token.slice(i + 1).replace(/^=/, "");
+      if (rest.length > 0) {
+        target.push(clean(rest));
+      } else {
+        into = target;
+      }
+      break;
+    }
+  }
+  return { named, ignore };
+}
+
+export function pushTargetsSettingsData(cmd: ThemeCommand): boolean {
+  if ((cmd.cli !== "hrv" && cmd.cli !== "sapo") || cmd.action !== "push") return false;
+  if (cmd.flags.some((flag) => flag === "--help" || flag === "-h")) return false;
+  const keys = cmd.cli === "sapo" ? [SETTINGS_DATA_KEY, "configs/settings_data.json"] : [SETTINGS_DATA_KEY];
+  const { named, ignore } = parseSettingsFileSelection(cmd.text, "push", cmd.cli);
+  return keys.some((key) => {
+    if (ignore.some((pattern) => pattern === key || globMatch(pattern, key) === true)) return false;
+    return named.length === 0 || named.some((pattern) => pattern === key || globMatch(pattern, key) !== false);
+  });
+}
+
+export function fetchTargetsSettingsData(cmd: ThemeCommand): boolean {
+  if ((cmd.cli !== "hrv" && cmd.cli !== "sapo") || cmd.action !== "fetch") return false;
+  if (cmd.flags.some((flag) => flag === "--help" || flag === "-h")) return false;
+  if (cmd.cli === "sapo") return true;
+  const key = SETTINGS_DATA_KEY;
+  const { named, ignore } = parseSettingsFileSelection(cmd.text, "fetch", "hrv");
+  if (ignore.some((pattern) => pattern === key || globMatch(pattern, key) === true)) return false;
+  if (named.length === 0) return true;
+  return named.some((pattern) => pattern === key || globMatch(pattern, key) === true);
+}
+
 const CLI_WORD = String.raw`(?:hrv|haravan-cli|haravan|shopify|sapo|bizweb)(?:\.(?:cmd|exe|ps1|bat|js|mjs|cjs))?`;
 /**
  * After a CLI word: not part of a longer name (`hrv.liquid`, `hrv-x`) and not a folder
@@ -1653,7 +1727,7 @@ const GH_SUBCOMMANDS: Record<string, readonly string[]> = {
   issue: ["create", "comment", "edit", "view", "list", "close"],
   pr: ["create", "comment", "edit", "view", "list"],
 };
-const GH_FLAGS: readonly string[] = ["repo", "title", "body", "body-file", "label", "assignee", "milestone", "json", "limit", "state"];
+const GH_FLAGS: readonly string[] = ["repo", "title", "body", "body-file", "label", "assignee", "milestone", "json", "limit", "state", "search"];
 /** Environment words that may lead a data-only segment: none of them loads a config, a pager or a program. */
 const DATA_ENV_WORD_RE = /^(?:NO_COLOR|FORCE_COLOR|LC_ALL|LANG|TZ|CI)=/;
 /** The only redirections a data-only segment may carry. */
@@ -2059,28 +2133,7 @@ export function maskHeredocBodies(text: string): string {
 }
 
 /** Words after which a quoted string is text for the program, not a command line. */
-const QUOTED_DATA_HEADS: Record<string, true> = { echo: true, printf: true, sd: true, git: true, gh: true };
-
-/** Builtin gh subcommands that never execute a program they are given; anything else may be an extension binary. */
-const GH_INERT_SUBCOMMANDS = new Set("issue pr repo release search api gist label project status org workflow run cache auth config browse completion ruleset secret variable".split(" "));
-
-/**
- * Whether a `gh` call only reads or writes text through the GitHub API: the subcommand (past gh's
- * global `-R`/`--repo` option) is a builtin one, and no word names an alias, because a `!` alias is
- * expanded through the shell. gh never evaluates a quoted argument itself, so its text is data.
- */
-function ghArgsAreInert(words: string[]): boolean {
-  for (const word of words) if (/alias/i.test(word)) return false;
-  let i = 0;
-  while (i < words.length) {
-    const word = words[i] ?? "";
-    if (word === "-R" || word === "--repo") i += 2;
-    else if (word.startsWith("-")) i += 1;
-    else break;
-  }
-  const sub = (words[i] ?? "").replace(/^["']|["']$/g, "");
-  return GH_INERT_SUBCOMMANDS.has(sub);
-}
+const QUOTED_DATA_HEADS: Record<string, true> = { echo: true, printf: true, sd: true, git: true };
 
 /**
  * AntiFan MCP tool commands (`mcp__antifan_browser_*` run through the bash tool) whose arguments are
@@ -2166,7 +2219,6 @@ function maskInertSegment(segment: string, variableHeads: Record<string, string>
   } else if (QUOTED_DATA_HEADS[name] === true) {
     // `git -c alias.x='!cmd' x`, `git rebase -x '...'`, `git bisect run '...'` run what a quoted value says: only a short list of subcommands is data.
     if (name === "git" && (gitMayRunConfiguredCommand(rest.map((token) => token.text)) || !gitSubcommandIsInert(rest.map((token) => token.text)))) return segment;
-    if (name === "gh" && !ghArgsAreInert(rest.map((token) => token.text))) return segment;
     from = headToken.start + headToken.text.length;
   } else if (SCRIPT_RUNNERS[name] === true) {
     const codeAt = rest.findIndex((token) => CODE_FLAG_RE.test(token.text));

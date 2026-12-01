@@ -231,6 +231,23 @@
         </div>
       </div>
     </div>
+    <div id="projectOrcaTargetDialog" class="capsule-brief-overlay" style="display:none;">
+      <div class="capsule-brief-modal" role="dialog" aria-modal="true" aria-labelledby="projectOrcaTargetTitle">
+        <div class="capsule-brief-header">
+          <span id="projectOrcaTargetTitle" class="capsule-brief-title">Đích Orca cho dự án</span>
+        </div>
+        <label class="capsule-brief-field">
+          <span class="capsule-brief-label">Đích nhận thư (orca_session_id:&lt;id&gt; hoặc terminal handle)</span>
+          <input type="text" id="projectOrcaTargetInput" class="capsule-brief-input" placeholder="orca_session_id:... hoặc term_..." autocomplete="off" spellcheck="false" />
+        </label>
+        <div id="projectOrcaTargetError" class="capsule-brief-error" role="alert"></div>
+        <div class="capsule-brief-actions">
+          <button type="button" id="projectOrcaTargetSave" class="capsule-brief-btn is-primary">Lưu</button>
+          <button type="button" id="projectOrcaTargetClear" class="capsule-brief-btn">Xoá đích</button>
+          <button type="button" id="projectOrcaTargetCancel" class="capsule-brief-btn">Huỷ</button>
+        </div>
+      </div>
+    </div>
     <!-- WORKER BOARD — one section per Leader terminal, its workers and their OMP run state -->
     <div id="leaderBoardDialog" class="leader-board-overlay" style="display:none;">
       <div class="leader-board-modal" role="dialog" aria-modal="true" aria-labelledby="leaderBoardTitle">

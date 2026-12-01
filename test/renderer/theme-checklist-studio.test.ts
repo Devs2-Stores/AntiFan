@@ -363,6 +363,7 @@ function makeApi(clipboard: ClipboardSpy, calls: string[], tabs: StubTab[], acti
     onFocusOmnibox: () => () => undefined,
     onShowShortcuts: () => () => undefined,
     onFindResult: () => () => undefined,
+    onElementPicked: () => () => undefined,
     onPhoneStatusChanged: () => () => undefined,
     onWorkflowEvent: () => () => undefined,
     getPhoneStatus: () => Promise.resolve({ state: 'unknown' }),

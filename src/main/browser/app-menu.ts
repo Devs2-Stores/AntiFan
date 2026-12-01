@@ -11,6 +11,7 @@ import * as path from 'node:path';
 import { NativeTabHost } from './native-tab-host';
 import { ChromeProfileSyncManager } from './chrome-profile-sync';
 import { TerminalManager } from './terminal-manager';
+import { TERMINAL_DISABLED_NOTICE } from './disabled-terminal-manager';
 import { LocalSessionVault } from './local-session-vault';
 import { LocalCredentialVault } from './local-credential-vault';
 import { StorageLocations } from '../config/storage-locations';
@@ -163,6 +164,37 @@ export function checkForUpdatesAndRestart(window?: BaseWindow | null): void {
   });
 }
 
+export function showTerminalDisabledNotice(window?: BaseWindow | BrowserWindow | null): void {
+  const opts = {
+    type: 'info' as const,
+    title: TERMINAL_DISABLED_NOTICE.title,
+    message: TERMINAL_DISABLED_NOTICE.message,
+    detail: TERMINAL_DISABLED_NOTICE.detail,
+    buttons: [...TERMINAL_DISABLED_NOTICE.buttons],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+  };
+  const targetWindow = window && !window.isDestroyed()
+    ? (window as BrowserWindow)
+    : (typeof BrowserWindow.getFocusedWindow === 'function' ? BrowserWindow.getFocusedWindow() : null);
+  const promise = targetWindow && !targetWindow.isDestroyed()
+    ? dialog.showMessageBox(targetWindow, opts)
+    : dialog.showMessageBox(opts);
+  void promise.catch(() => undefined);
+}
+
+function handleTerminalDisabledAction(
+  window: BrowserWindow | null,
+  options?: ApplicationMenuOptions,
+): void {
+  if (typeof options?.notifyTerminalDisabled === 'function') {
+    options.notifyTerminalDisabled(window);
+    return;
+  }
+  showTerminalDisabledNotice(window);
+}
+
 export interface ApplicationMenuOptions {
   /**
    * Which window's host an application-menu command acts on. A native menu click
@@ -193,6 +225,8 @@ export interface ApplicationMenuOptions {
    * than offering an action that would do nothing.
    */
   openSharedTerminalManager?: (window: BrowserWindow | null) => void;
+  terminalDisabled?: boolean;
+  notifyTerminalDisabled?: (window: BrowserWindow | null) => void;
 }
 
 /**
@@ -372,10 +406,18 @@ export function dispatchApplicationMenuShortcut(input: Electron.Input, ctx: Appl
 
     // Terminal
     case 'Ctrl+Shift+M':
+      if (options?.terminalDisabled) {
+        handleTerminalDisabledAction(window, options);
+        return true;
+      }
       options?.openSharedTerminalManager?.(window);
       return true;
     case 'Ctrl+Alt+B':
     case 'Ctrl+`':
+      if (options?.terminalDisabled) {
+        handleTerminalDisabledAction(window, options);
+        return true;
+      }
       host?.toggleSidebar();
       return true;
 
@@ -584,6 +626,10 @@ export function buildApplicationMenu(mainWindow: BrowserWindow, tabHost?: Native
         {
           label: 'Thoát hoàn toàn (Dừng cả GUI và Terminal Host)',
           click: async () => {
+            if (options?.terminalDisabled) {
+              app.quit();
+              return;
+            }
             if (await shutdownTerminalHostWithConfirmation()) app.quit();
           },
         },
@@ -759,20 +805,40 @@ export function buildApplicationMenu(mainWindow: BrowserWindow, tabHost?: Native
           accelerator: 'CmdOrCtrl+Shift+M',
           // Same honesty as "Mở dự án…": the accelerator stays reserved, and an un-injected
           // opener disables the entry instead of offering a click that would do nothing.
-          enabled: typeof options?.openSharedTerminalManager === 'function',
-          click: (_item, focusedWindow: BaseWindow | undefined) =>
-            options?.openSharedTerminalManager?.((focusedWindow as BrowserWindow | undefined) ?? null),
+          enabled: options?.terminalDisabled === true || typeof options?.openSharedTerminalManager === 'function',
+          click: (_item, focusedWindow: BaseWindow | undefined) => {
+            const win = (focusedWindow as BrowserWindow | undefined) ?? null;
+            if (options?.terminalDisabled) {
+              handleTerminalDisabledAction(win, options);
+              return;
+            }
+            options?.openSharedTerminalManager?.(win);
+          },
         },
         { type: 'separator' },
         {
           label: 'Toggle Sidebar Terminal',
           accelerator: 'CmdOrCtrl+Alt+B',
-          click: (_item, focusedWindow: BaseWindow | undefined) => hostForClick(focusedWindow)?.toggleSidebar(),
+          click: (_item, focusedWindow: BaseWindow | undefined) => {
+            const win = (focusedWindow as BrowserWindow | undefined) ?? null;
+            if (options?.terminalDisabled) {
+              handleTerminalDisabledAction(win, options);
+              return;
+            }
+            hostForClick(focusedWindow)?.toggleSidebar();
+          },
         },
         {
           label: 'Toggle Terminal Workbench',
           accelerator: 'CmdOrCtrl+`',
-          click: (_item, focusedWindow: BaseWindow | undefined) => hostForClick(focusedWindow)?.toggleSidebar(),
+          click: (_item, focusedWindow: BaseWindow | undefined) => {
+            const win = (focusedWindow as BrowserWindow | undefined) ?? null;
+            if (options?.terminalDisabled) {
+              handleTerminalDisabledAction(win, options);
+              return;
+            }
+            hostForClick(focusedWindow)?.toggleSidebar();
+          },
         },
       ],
     },

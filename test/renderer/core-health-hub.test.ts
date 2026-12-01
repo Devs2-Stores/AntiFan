@@ -118,6 +118,7 @@ function makeApi(state: unknown) {
     onFocusOmnibox: noop,
     onShowShortcuts: noop,
     onFindResult: noop,
+    onElementPicked: noop,
     onPhoneStatusChanged: noop,
     onWorkflowEvent: noop,
     getPhoneStatus: () => Promise.resolve({ state: 'unknown' }),

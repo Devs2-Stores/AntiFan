@@ -137,6 +137,7 @@ function makeApi(state: Record<string, unknown>, stub: BridgeStub) {
     onFocusOmnibox: noop,
     onShowShortcuts: noop,
     onFindResult: noop,
+    onElementPicked: noop,
     onPhoneStatusChanged: noop,
     onWorkflowEvent: noop,
     getPhoneStatus: () => Promise.resolve({ state: 'unknown' }),

@@ -246,7 +246,7 @@ export async function gateThemeLine(o: {
   }
   const bindingRoot = findBindingRoot(o.cwd);
   const identity = bindingRoot === null ? null : resolveShopIdentity(bindingRoot);
-  const boundThemeId = identity?.themeId ?? null;
+  const boundThemeId = identity && identity.source !== "sapo_cli_local" ? identity.themeId : null;
   // Only the CLI's own binding file names the org `hrv select` may pick; a workspace-context fallback does not.
   const boundOrgId = identity?.source === "cli_local" ? identity.orgId : null;
   const sapoRoot = findSapoBindingRoot(o.cwd);

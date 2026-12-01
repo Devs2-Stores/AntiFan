@@ -25,7 +25,7 @@ protocol.registerSchemesAsPrivileged([
 import { registerPreviewProtocolHandler } from './server/preview-protocol-handler';
 import { StorageLocations, DISK_CACHE_BYTES, MEDIA_CACHE_BYTES, rendererProcessLimit } from './config/storage-locations';
 import { appendBootIdentity, BOOT_IDENTITY_JOURNAL_FILE } from './config/boot-identity-journal';
-import { WorkspaceCapsuleManager, findReusableCapsule, type WorkspaceCapsule } from './project/workspace-capsule';
+import { WorkspaceCapsuleManager, canonicalFolderKey, findReusableCapsule, type WorkspaceCapsule } from './project/workspace-capsule';
 import { ProjectRegistry } from './project/project-registry';
 import { ProjectPreferences, PROJECT_PREFERENCES_FILE } from './project/project-preferences';
 import { reconcileProjectRecords } from './project/project-reconcile';
@@ -98,11 +98,12 @@ import {
 import { BridgeServer, DEFAULT_EXTENSION_ALLOWED_DOMAINS, type BridgeMintHostResolver } from './bridge/bridge-server';
 import { redactCredentials } from './diagnostics/redact-credentials';
 import { TerminalManager, DEFAULT_TERMINAL_CAPSULE_ID, type SessionSummary } from './browser/terminal-manager';
-import { ensureDaemon } from './terminal-daemon/daemon-spawner';
+import { DisabledTerminalManager } from './browser/disabled-terminal-manager';
+import { ensureDaemon, type DaemonSpawnResult } from './terminal-daemon/daemon-spawner';
 import { DaemonTerminalProxy } from './terminal-daemon/daemon-client';
 import { TerminalOutputRouter } from './browser/terminal-output-router';
 import { EventEmitter } from 'node:events';
-import { buildApplicationMenu, dispatchApplicationMenuShortcut } from './browser/app-menu';
+import { buildApplicationMenu, dispatchApplicationMenuShortcut, showTerminalDisabledNotice } from './browser/app-menu';
 import type { ApplicationMenuOptions } from './browser/app-menu';
 import { WindowStateManager } from './browser/window-state';
 import { HistoryManager } from './browser/history-manager';
@@ -291,6 +292,13 @@ const HAS_EVAL_FLAG = process.argv.includes('--allow-eval') || process.argv.incl
 const HAS_EVAL_ENV = process.env.ANTIFAN_ALLOW_EVAL === 'true' || process.env.ANTIFAN_ALLOW_EVAL === '1';
 // Require explicit opt-in (ANTIFAN_ALLOW_EVAL=true or --allow-eval/--mcp-high-risk); exclude CI; never default eval-on for win32 prod
 const ALLOW_EVAL = !process.env.ANTIFAN_CLOUD_HOSTED && (HAS_EVAL_FLAG || (!IS_CI && HAS_EVAL_ENV));
+export function isTerminalDisabledFromProcess(
+  argv: readonly string[] = process.argv,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return argv.includes('--no-terminal') || env.ANTIFAN_NO_TERMINAL === '1';
+}
+const TERMINAL_DISABLED = isTerminalDisabledFromProcess();
 // Every packaged, shortcut, and development launch owns the same Chromium
 // profile. The environment override remains available for isolated tests and
 // benchmarks, but launch mode never changes a user's browser identity.
@@ -397,129 +405,319 @@ let capsuleManager: WorkspaceCapsuleManager | null = null;
 
 export { hasValidatedAffiliation, uniqueValidatedClaim, type ValidatedAffiliationCapsule } from './project/project-context';
 
-/**
- * Synchronize explicit capsule project/workspace affiliations into the ProjectRegistry.
- *
- * Capsule store is the durable record and the ProjectRegistry is the runtime projection.
- * Main's synchronizer is the single writer.
- *
- * Rules:
- * 1. For every capsule carrying explicit projectId + workspaceId:
- *    - Registers the project (id = capsule.projectId, name = capsule.name, state = 'open', dataRoot)
- *    - Registers the workspace (id = capsule.workspaceId, projectId, rootPath = capsule.workspacePath, state = 'attached')
- * 2. Idempotent: running twice leaves the registry unchanged.
- * 3. Never overwrites a newer root with an older one (compares updatedAt timestamps).
- * 4. Never invents a project for a capsule that claims none (absent or ambiguous affiliation stays unregistered).
- *    Matching the plan's "ambiguity is Unassigned" rule: multiple capsules claiming the same projectId is ambiguous.
- */
+function mintCapsuleAffiliation(
+  registry: ProjectRegistry,
+  manager: WorkspaceCapsuleManager | null,
+  capsule: WorkspaceCapsule,
+  dataRoot: string,
+  workspacePath: string,
+): { project: ProjectRecord; workspace: WorkspaceRecord } {
+  const name = capsule.name.trim() || path.basename(workspacePath) || 'Project';
+  const project = registry.createProject(name, dataRoot);
+  const workspace = registry.ensureInitialWorkspace(
+    project.id,
+    makeControlPlaneId('workspace'),
+    workspacePath,
+    dataRoot,
+  );
+  if (manager) {
+    manager.setAffiliation(capsule.id, { projectId: project.id, workspaceId: workspace.id });
+  } else {
+    capsule.projectId = project.id;
+    capsule.workspaceId = workspace.id;
+    capsule.migrationMarker = 'explicit';
+  }
+  return { project, workspace };
+}
+
+function registerValidatedCapsule(
+  capsule: ValidatedAffiliationCapsule,
+  registry: ProjectRegistry,
+  resolvedDataRoot: string,
+): { registeredProject: number; registeredWorkspace: number } {
+  const projectId = capsule.projectId;
+  const workspaceId = capsule.workspaceId;
+  const normalizedRoot = capsule.workspacePath && typeof capsule.workspacePath === 'string' && capsule.workspacePath.trim().length > 0
+    ? path.resolve(capsule.workspacePath)
+    : '';
+  const capsuleTimestamp = typeof capsule.updatedAt === 'number' && capsule.updatedAt > 0
+    ? capsule.updatedAt
+    : (typeof capsule.createdAt === 'number' && capsule.createdAt > 0 ? capsule.createdAt : Date.now());
+
+  let existingProject: ProjectRecord | undefined;
+  try {
+    existingProject = registry.getProject(projectId);
+  } catch {
+    existingProject = undefined;
+  }
+
+  let registeredProject = 0;
+  if (!existingProject) {
+    registry.registerProject({
+      id: projectId,
+      name: capsule.name || `Project-${projectId}`,
+      dataRoot: resolvedDataRoot,
+      state: 'open',
+      createdAt: capsule.createdAt || capsuleTimestamp,
+      updatedAt: capsuleTimestamp,
+    });
+    registeredProject = 1;
+  } else {
+    const shouldUpdateProject = existingProject.state !== 'open' ||
+      (capsuleTimestamp > existingProject.updatedAt && Boolean(capsule.name) && capsule.name !== existingProject.name);
+    if (shouldUpdateProject) {
+      registry.registerProject({
+        ...existingProject,
+        name: capsule.name || existingProject.name,
+        state: 'open',
+        updatedAt: Math.max(existingProject.updatedAt, capsuleTimestamp),
+      });
+    }
+  }
+
+  let registeredWorkspace = 0;
+  const existingWs = registry.findWorkspaceById(workspaceId);
+  if (!existingWs) {
+    registry.registerWorkspace({
+      id: workspaceId,
+      projectId,
+      rootPath: normalizedRoot,
+      state: 'attached',
+      createdAt: capsule.createdAt || capsuleTimestamp,
+      updatedAt: capsuleTimestamp,
+    });
+    registeredWorkspace = 1;
+  } else {
+    const rootMatches = process.platform === 'win32'
+      ? existingWs.rootPath.toLowerCase() === normalizedRoot.toLowerCase()
+      : existingWs.rootPath === normalizedRoot;
+
+    if (rootMatches && existingWs.projectId === projectId && existingWs.state === 'attached') {
+      return { registeredProject, registeredWorkspace };
+    }
+
+    if (!rootMatches && existingWs.updatedAt > capsuleTimestamp) {
+      return { registeredProject, registeredWorkspace };
+    }
+
+    registry.registerWorkspace({
+      ...existingWs,
+      projectId,
+      rootPath: normalizedRoot,
+      state: 'attached',
+      updatedAt: Math.max(existingWs.updatedAt, capsuleTimestamp),
+    });
+    registeredWorkspace = 1;
+  }
+
+  return { registeredProject, registeredWorkspace };
+}
+
+function duplicateKeeperRank(
+  capsule: ValidatedAffiliationCapsule,
+  existingRootKeys: ReadonlySet<string>,
+  existingWsIds: ReadonlySet<string>,
+  activeCapsuleId: string,
+): number {
+  const pathKey = typeof capsule.workspacePath === 'string' && capsule.workspacePath.trim().length > 0
+    ? canonicalFolderKey(capsule.workspacePath)
+    : '';
+  const rootMatch = pathKey.length > 0 && existingRootKeys.has(pathKey);
+  const wsIdMatch = existingWsIds.has(capsule.workspaceId);
+  if (rootMatch && wsIdMatch) return 4;
+  if (rootMatch) return 3;
+  if (wsIdMatch) return 2;
+  if (capsule.id === activeCapsuleId) return 1;
+  return 0;
+}
+
+function selectDuplicateProjectKeeper(
+  first: ValidatedAffiliationCapsule,
+  rest: readonly ValidatedAffiliationCapsule[],
+  projectId: string,
+  registry: ProjectRegistry,
+  activeCapsuleId: string,
+): ValidatedAffiliationCapsule {
+  let existingWorkspaces: WorkspaceRecord[] = [];
+  try {
+    existingWorkspaces = registry.listWorkspaces(projectId);
+  } catch {
+    existingWorkspaces = [];
+  }
+  const existingRootKeys = new Set<string>();
+  const existingWsIds = new Set<string>();
+  for (const ws of existingWorkspaces) {
+    existingWsIds.add(ws.id);
+    if (typeof ws.rootPath === 'string' && ws.rootPath.trim().length > 0) {
+      existingRootKeys.add(canonicalFolderKey(ws.rootPath));
+    }
+  }
+
+  let best = first;
+  let bestRank = duplicateKeeperRank(first, existingRootKeys, existingWsIds, activeCapsuleId);
+  for (const candidate of rest) {
+    const rank = duplicateKeeperRank(candidate, existingRootKeys, existingWsIds, activeCapsuleId);
+    if (rank !== bestRank) {
+      if (rank > bestRank) {
+        best = candidate;
+        bestRank = rank;
+      }
+      continue;
+    }
+    if (candidate.updatedAt !== best.updatedAt) {
+      if (candidate.updatedAt > best.updatedAt) {
+        best = candidate;
+      }
+      continue;
+    }
+    if (candidate.createdAt !== best.createdAt) {
+      if (candidate.createdAt < best.createdAt) {
+        best = candidate;
+      }
+      continue;
+    }
+    if (candidate.id.localeCompare(best.id) < 0) {
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+function selectLegacyCapsuleWinner(
+  first: WorkspaceCapsule,
+  rest: readonly WorkspaceCapsule[],
+  activeCapsuleId: string,
+): WorkspaceCapsule {
+  let best = first;
+  for (const candidate of rest) {
+    if (candidate.id === activeCapsuleId && best.id !== activeCapsuleId) {
+      best = candidate;
+      continue;
+    }
+    if (best.id === activeCapsuleId && candidate.id !== activeCapsuleId) {
+      continue;
+    }
+    if (candidate.updatedAt !== best.updatedAt) {
+      if (candidate.updatedAt > best.updatedAt) {
+        best = candidate;
+      }
+      continue;
+    }
+    if (candidate.createdAt !== best.createdAt) {
+      if (candidate.createdAt > best.createdAt) {
+        best = candidate;
+      }
+      continue;
+    }
+    if (candidate.id.localeCompare(best.id) < 0) {
+      best = candidate;
+    }
+  }
+  return best;
+}
+
 export function synchronizeCapsulesWithRegistry(
   capsules: WorkspaceCapsuleManager | WorkspaceCapsule[],
   registry: ProjectRegistry,
   dataRoot: string,
 ): { registeredProjects: number; registeredWorkspaces: number } {
+  const manager = Array.isArray(capsules) ? null : capsules;
   const capsuleList = Array.isArray(capsules) ? capsules : capsules.list();
+  const activeCapsuleId = manager?.getActive()?.id ?? '';
   const resolvedDataRoot = path.resolve(dataRoot);
 
-  const validExplicitCapsules: ValidatedAffiliationCapsule[] = [];
-  const projectClaimCounts = new Map<string, number>();
+  const validatedByProjectId = new Map<string, ValidatedAffiliationCapsule[]>();
+  const unaffiliated: WorkspaceCapsule[] = [];
 
   for (const capsule of capsuleList) {
-    if (!hasValidatedAffiliation(capsule)) continue;
-    validExplicitCapsules.push(capsule);
-    const count = projectClaimCounts.get(capsule.projectId) || 0;
-    projectClaimCounts.set(capsule.projectId, count + 1);
+    if (hasValidatedAffiliation(capsule)) {
+      const group = validatedByProjectId.get(capsule.projectId);
+      if (group) {
+        group.push(capsule);
+      } else {
+        validatedByProjectId.set(capsule.projectId, [capsule]);
+      }
+    } else {
+      unaffiliated.push(capsule);
+    }
+  }
+
+  const openProjectIds = new Set(
+    registry.listProjects()
+      .filter((project) => project.state === 'open' && project.id !== CONTROL_PLANE_DEFAULT_PROJECT_ID)
+      .map((project) => project.id),
+  );
+  const claimedPathKeys = new Set<string>();
+  for (const ws of registry.listAllWorkspaces()) {
+    if (ws.state !== 'attached' || !openProjectIds.has(ws.projectId)) continue;
+    if (typeof ws.rootPath === 'string' && ws.rootPath.trim().length > 0) {
+      claimedPathKeys.add(canonicalFolderKey(ws.rootPath));
+    }
   }
 
   let registeredProjects = 0;
   let registeredWorkspaces = 0;
 
-  for (const capsule of validExplicitCapsules) {
-    const projectId = capsule.projectId;
-    const workspaceId = capsule.workspaceId;
+  for (const [projectId, group] of validatedByProjectId) {
+    const [first, ...rest] = group;
+    if (!first) continue;
 
-    // Ambiguity check: multiple capsules claiming the same project ID is ambiguous -> stays unregistered
-    if ((projectClaimCounts.get(projectId) || 0) > 1) {
+    if (rest.length === 0) {
+      const counts = registerValidatedCapsule(first, registry, resolvedDataRoot);
+      registeredProjects += counts.registeredProject;
+      registeredWorkspaces += counts.registeredWorkspace;
+      if (typeof first.workspacePath === 'string' && first.workspacePath.trim().length > 0) {
+        claimedPathKeys.add(canonicalFolderKey(first.workspacePath));
+      }
       continue;
     }
 
-    const normalizedRoot = capsule.workspacePath && typeof capsule.workspacePath === 'string' && capsule.workspacePath.trim().length > 0
-      ? path.resolve(capsule.workspacePath)
-      : '';
-    const capsuleTimestamp = typeof capsule.updatedAt === 'number' && capsule.updatedAt > 0
-      ? capsule.updatedAt
-      : (typeof capsule.createdAt === 'number' && capsule.createdAt > 0 ? capsule.createdAt : Date.now());
-
-    // 1. Ensure/register project
-    let existingProject: ProjectRecord | undefined;
-    try {
-      existingProject = registry.getProject(projectId);
-    } catch {
-      existingProject = undefined;
+    const keeper = selectDuplicateProjectKeeper(first, rest, projectId, registry, activeCapsuleId);
+    const keeperCounts = registerValidatedCapsule(keeper, registry, resolvedDataRoot);
+    registeredProjects += keeperCounts.registeredProject;
+    registeredWorkspaces += keeperCounts.registeredWorkspace;
+    if (typeof keeper.workspacePath === 'string' && keeper.workspacePath.trim().length > 0) {
+      claimedPathKeys.add(canonicalFolderKey(keeper.workspacePath));
     }
 
-    if (!existingProject) {
-      registry.registerProject({
-        id: projectId,
-        name: capsule.name || `Project-${projectId}`,
-        dataRoot: resolvedDataRoot,
-        state: 'open',
-        createdAt: capsule.createdAt || capsuleTimestamp,
-        updatedAt: capsuleTimestamp,
-      });
+    for (const duplicate of group) {
+      if (duplicate.id === keeper.id) continue;
+      const normalizedRoot = duplicate.workspacePath && typeof duplicate.workspacePath === 'string' && duplicate.workspacePath.trim().length > 0
+        ? path.resolve(duplicate.workspacePath)
+        : '';
+      const reassigned = mintCapsuleAffiliation(registry, manager, duplicate, resolvedDataRoot, normalizedRoot);
       registeredProjects++;
-    } else {
-      // If project exists, keep it open; update if capsule is newer and name changed
-      const shouldUpdateProject = existingProject.state !== 'open' ||
-        (capsuleTimestamp > existingProject.updatedAt && capsule.name && capsule.name !== existingProject.name);
-      if (shouldUpdateProject) {
-        registry.registerProject({
-          ...existingProject,
-          name: capsule.name || existingProject.name,
-          state: 'open',
-          updatedAt: Math.max(existingProject.updatedAt, capsuleTimestamp),
-        });
-      }
-    }
-
-    // 2. Ensure/register workspace
-    const existingWs = registry.findWorkspaceById(workspaceId);
-    if (!existingWs) {
-      registry.registerWorkspace({
-        id: workspaceId,
-        projectId,
-        rootPath: normalizedRoot,
-        state: 'attached',
-        createdAt: capsule.createdAt || capsuleTimestamp,
-        updatedAt: capsuleTimestamp,
-      });
       registeredWorkspaces++;
-    } else {
-      // Workspace already exists.
-      // Idempotency: if root, project, and state match, do nothing.
-      const rootMatches = process.platform === 'win32'
-        ? existingWs.rootPath.toLowerCase() === normalizedRoot.toLowerCase()
-        : existingWs.rootPath === normalizedRoot;
-
-      if (rootMatches && existingWs.projectId === projectId && existingWs.state === 'attached') {
-        continue;
+      if (normalizedRoot) {
+        claimedPathKeys.add(canonicalFolderKey(normalizedRoot));
       }
-
-      // If roots differ: never overwrite a newer root with an older one!
-      if (!rootMatches) {
-        if (existingWs.updatedAt > capsuleTimestamp) {
-          continue;
-        }
-      }
-
-      registry.registerWorkspace({
-        ...existingWs,
-        projectId,
-        rootPath: normalizedRoot,
-        state: 'attached',
-        updatedAt: Math.max(existingWs.updatedAt, capsuleTimestamp),
-      });
-      registeredWorkspaces++;
+      console.warn(`[capsule-sync] duplicate projectId=${projectId}: kept capsule=${keeper.id} (${keeper.workspacePath}), reassigned capsule=${duplicate.id} (${duplicate.workspacePath}) to projectId=${reassigned.project.id} workspaceId=${reassigned.workspace.id}`);
     }
+  }
+
+  const legacyByPath = new Map<string, WorkspaceCapsule[]>();
+  for (const capsule of unaffiliated) {
+    if (capsule.migrationMarker === 'explicit') continue;
+    if (typeof capsule.workspacePath !== 'string' || capsule.workspacePath.trim().length === 0) continue;
+    const pathKey = canonicalFolderKey(capsule.workspacePath);
+    if (claimedPathKeys.has(pathKey)) continue;
+    const group = legacyByPath.get(pathKey);
+    if (group) {
+      group.push(capsule);
+    } else {
+      legacyByPath.set(pathKey, [capsule]);
+    }
+  }
+
+  for (const [pathKey, candidates] of legacyByPath) {
+    const [first, ...rest] = candidates;
+    if (!first) continue;
+    const winner = selectLegacyCapsuleWinner(first, rest, activeCapsuleId);
+    const normalizedRoot = path.resolve(winner.workspacePath);
+    mintCapsuleAffiliation(registry, manager, winner, resolvedDataRoot, normalizedRoot);
+    registeredProjects++;
+    registeredWorkspaces++;
+    claimedPathKeys.add(pathKey);
   }
 
   return { registeredProjects, registeredWorkspaces };
@@ -539,6 +737,7 @@ let bootstrapShell: ProjectWindowShell | null = null;
 const tabAuthorities = new TabAuthorityDirectory();
 /** Whether an agent still holds a terminal; see `TabAuthorityDirectory.agentHoldsTerminal`. */
 function agentHoldsTerminal(terminalId: string): boolean {
+  if (TERMINAL_DISABLED) return false;
   return tabAuthorities.agentHoldsTerminal(terminalId, TerminalManager.getInstance().sessionOwnerKey(terminalId));
 }
 /**
@@ -1313,6 +1512,13 @@ function attachSharedServices(host: NativeTabHost): void {
   // window, so the answer is Main's directory-wide one rather than this host's own tabs.
   host.setAgentTerminalHold(agentHoldsTerminal);
   host.setProjectAssignmentResolver(resolveProjectAssignment);
+  host.setProjectOrcaTargetResolver((projectId) => {
+    try {
+      return projectRegistry.getProject(projectId).orcaTarget;
+    } catch {
+      return undefined;
+    }
+  });
   host.setTerminalLinkOpener(openTerminalLinkInOwner);
   host.setSpaceWindowOpener(openSpaceWindow);
   if (runStateService) {
@@ -1598,6 +1804,9 @@ const closeLiveUsePort: CloseLiveUsePort = {
     return affinities;
   },
   terminalState: (): CloseLiveUseTerminalState => {
+    if (TERMINAL_DISABLED) {
+      return { available: true, sessions: [] };
+    }
     if (process.env.ANTIFAN_USE_TERMINAL_DAEMON !== '0' && !terminalDaemonInitialized) {
       return { available: false, detail: 'the terminal host daemon connection has not settled' };
     }
@@ -1912,7 +2121,7 @@ function handleShellClosed(shell: ProjectWindowShell): void {
   if (closeCoordinator.applicationPhase() === 'open' && !isShuttingDown && !osSessionEnding) {
     updateOpenWindowLedger('user-close', (filePath) => markWindowClosed(filePath, ownerKey(shell.owner)));
     journalProjectShellClosedWithLiveTerminals(shell.owner);
-    if (shell.owner.kind === 'unassigned') projectInactivity.closeIdleWindows();
+    if (!TERMINAL_DISABLED && shell.owner.kind === 'unassigned') projectInactivity.closeIdleWindows();
   }
   // Electron fires `closed` before `window-all-closed`, so the keep-alive there never
   // gets its turn: a benchmark run that loses its window — to an incidental close, a
@@ -1946,7 +2155,7 @@ function handleShellClosed(shell: ProjectWindowShell): void {
  * line is what lets a later "no window for this project" refusal be traced to the close.
  */
 function journalProjectShellClosedWithLiveTerminals(owner: WindowOwner): void {
-  if (owner.kind !== 'project') return;
+  if (TERMINAL_DISABLED || owner.kind !== 'project') return;
   try {
     const terminal = TerminalManager.getInstance();
     const key = ownerKey(owner);
@@ -1972,6 +2181,7 @@ function journalProjectShellClosedWithLiveTerminals(owner: WindowOwner): void {
  * an unload veto or live use keeps the window and says why.
  */
 const projectInactivity = createProjectInactivityCloser({
+  disabled: TERMINAL_DISABLED,
   windowProjectIds: () =>
     liveProjectShells().flatMap((shell) => (shell.owner.kind === 'project' && !shell.window.isDestroyed() ? [shell.owner.projectId] : [])),
   terminalStates: () => projectTerminalStates(),
@@ -1995,6 +2205,7 @@ let projectInactivityTimer: NodeJS.Timeout | undefined;
  * the burst has settled and reads the state as it is then.
  */
 function scheduleProjectInactivityCheck(): void {
+  if (TERMINAL_DISABLED) return;
   clearTimeout(projectInactivityTimer);
   projectInactivityTimer = setTimeout(() => {
     projectInactivityTimer = undefined;
@@ -2172,7 +2383,7 @@ async function ensureProjectWindow(
     if (intent === 'agent-visible' && !shellIsOnScreen(shell)) presentShellUnfocused(shell);
     // A person opening a window that is already up (or a restore reaching it) is also "opened":
     // the watcher start is once per window, so a repeat is a no-op.
-    if (intent === 'user' || intent === 'restore') existingHost.armThemeSyncAutostart();
+    if (!TERMINAL_DISABLED && (intent === 'user' || intent === 'restore')) existingHost.armThemeSyncAutostart();
     return { shell, host: existingHost, created: false };
   }
 
@@ -2185,14 +2396,18 @@ async function ensureProjectWindow(
     presentShellOnFirstPaint(shell, options?.onFirstPresented, intent === 'user' ? 'focused' : 'unfocused');
   }
 
-  const host = projectWindowHostFactoryForTesting?.(shell) ?? new NativeTabHost(shell, capsuleManager || undefined);
+  const host = projectWindowHostFactoryForTesting?.(shell)
+    ?? new NativeTabHost(shell, capsuleManager || undefined, {
+      terminalDisabled: TERMINAL_DISABLED,
+      notifyTerminalDisabled: showTerminalDisabledNotice,
+    });
   // A host may be a test double, so the presenter is attached through an optional call.
   host.setUnfocusedWindowPresenter?.(() => presentShellUnfocused(shell));
   // The reservation table, before the host can restore or create a single page: a tab
   // created inside an async close window would otherwise exist for exactly as long as it
   // takes the attempt to destroy its window.
   host.setCloseAdmission(closeReservations);
-  host.setOpenTerminalManagerHandler(() => { void openSharedTerminalManagerWindow(); });
+  host.setOpenTerminalManagerHandler(() => { void openSharedTerminalManagerWindow('user', shell.window); });
   tabAuthorities.register(shell, host);
   recordBenchmark({ surface: 'startup', name: 'tabHostCtor' });
 
@@ -2201,7 +2416,7 @@ async function ensureProjectWindow(
   if (owner.kind === 'project') applyProjectWorkspace(host, owner);
   // Theme watchers belong to windows a person opened or the boot restored; an `agent` or
   // `agent-visible` creation is work nobody asked to push to a remote.
-  if (owner.kind === 'project' && (intent === 'user' || intent === 'restore')) host.armThemeSyncAutostart();
+  if (!TERMINAL_DISABLED && owner.kind === 'project' && (intent === 'user' || intent === 'restore')) host.armThemeSyncAutostart();
 
   windowStateManager?.manage(shell.window, key);
   attachShellLifecycle(shell);
@@ -2227,7 +2442,7 @@ async function ensureProjectWindow(
     bridgeServer?.setTabHost(host);
   }
   recordLifecycleEvent('project-window.created', { owner: key });
-  if (owner.kind === 'project') projectInactivity.windowOpened(owner.projectId);
+  if (!TERMINAL_DISABLED && owner.kind === 'project') projectInactivity.windowOpened(owner.projectId);
   return { shell, host, created: true };
 }
 
@@ -2306,10 +2521,18 @@ export interface BootWindowPlan {
  * restored behind it. With no project to reopen the startup window is the shared Terminal
  * Manager alone — there is no project window to fall back to.
  */
-export function planBootWindows(openAtLastExit: readonly string[], requestedProjectId: string | undefined): BootWindowPlan {
+export function planBootWindows(
+  openAtLastExit: readonly string[],
+  requestedProjectId: string | undefined,
+  options?: { terminalDisabled?: boolean },
+): BootWindowPlan {
   const [first, ...rest] = bootProjectWindowIds(openAtLastExit, requestedProjectId);
-  if (!first) return { bootOwner: { kind: 'unassigned' }, restoreProjectIds: [] };
-  return { bootOwner: { kind: 'project', projectId: first }, restoreProjectIds: rest };
+  if (first) return { bootOwner: { kind: 'project', projectId: first }, restoreProjectIds: rest };
+  if (options?.terminalDisabled) {
+    const fallbackProject = listRegisteredProjects().find((project) => project.state === 'open' && isKnownProjectId(project.id));
+    if (fallbackProject) return { bootOwner: { kind: 'project', projectId: fallbackProject.id }, restoreProjectIds: [] };
+  }
+  return { bootOwner: { kind: 'unassigned' }, restoreProjectIds: [] };
 }
 
 /**
@@ -2354,7 +2577,9 @@ export async function restoreProjectWindows(projectIds: readonly string[]): Prom
 export async function restoreTerminalManagerIfOpenAtLastExit(
   openAtLastExit: ReadonlySet<string> | null,
   open: (intent: 'restore') => Promise<unknown>,
+  options?: { terminalDisabled?: boolean },
 ): Promise<boolean> {
+  if (options?.terminalDisabled) return false;
   if (!openAtLastExit?.has(ownerKey({ kind: 'unassigned' }))) return false;
   await open('restore');
   return true;
@@ -2727,7 +2952,9 @@ function applicationMenuOptions(): ApplicationMenuOptions {
     // validation.
     openProjectPicker: (window) => { void openProjectWindow({}, window); },
     // The manager window has no chrome entry by design, so the menu is its only door.
-    openSharedTerminalManager: () => { void openSharedTerminalManagerWindow(); },
+    openSharedTerminalManager: (window) => { void openSharedTerminalManagerWindow('user', window); },
+    terminalDisabled: TERMINAL_DISABLED,
+    notifyTerminalDisabled: (window) => { showTerminalDisabledNotice(window); },
   };
 }
 
@@ -3125,6 +3352,7 @@ export function projectOpenListFor(sender: Electron.WebContents | undefined): Pr
 function projectTerminalSessions(projectId: string): { live: string[]; open: string[] } {
   const live: string[] = [];
   const open: string[] = [];
+  if (TERMINAL_DISABLED) return { live, open };
   let manager: TerminalManager;
   try {
     manager = TerminalManager.getInstance();
@@ -3152,6 +3380,7 @@ function projectTerminalSessions(projectId: string): { live: string[]; open: str
  * watchers are not counted (see `classifyProjectTerminals`).
  */
 function projectTerminalStates(): ProjectTerminalStates {
+  if (TERMINAL_DISABLED) return new Map();
   let manager: TerminalManager;
   try {
     manager = TerminalManager.getInstance();
@@ -3247,12 +3476,13 @@ export function renameProjectEntry(payload: unknown): ProjectRenameResult {
 }
 
 /** Colour/star of a project as the registry holds them, spread into list candidates. */
-function projectAppearanceOf(projectId: string): { color?: string; starred?: boolean } {
+function projectAppearanceOf(projectId: string): { color?: string; starred?: boolean; orcaTarget?: string } {
   try {
     const project = projectRegistry.getProject(projectId);
     return {
       ...(project.color ? { color: project.color } : {}),
       ...(project.starred ? { starred: true } : {}),
+      ...(project.orcaTarget ? { orcaTarget: project.orcaTarget } : {}),
     };
   } catch {
     return {};
@@ -3276,7 +3506,7 @@ export function setProjectAppearanceEntry(payload: unknown): ProjectAppearanceRe
   if (!isListedProjectId(validatedId)) {
     return { status: 'UNKNOWN_PROJECT', projectId: validatedId };
   }
-  const patch: { color?: string | null; starred?: boolean } = {};
+  const patch: { color?: string | null; starred?: boolean; orcaTarget?: string | null } = {};
   if (body.color !== undefined) {
     if (body.color !== null && typeof body.color !== 'string') {
       return { status: 'FAILED', projectId: validatedId, reason: 'APPEARANCE_REFUSED' };
@@ -3289,7 +3519,13 @@ export function setProjectAppearanceEntry(payload: unknown): ProjectAppearanceRe
     }
     patch.starred = body.starred;
   }
-  if (patch.color === undefined && patch.starred === undefined) {
+  if (body.orcaTarget !== undefined) {
+    if (body.orcaTarget !== null && typeof body.orcaTarget !== 'string') {
+      return { status: 'FAILED', projectId: validatedId, reason: 'APPEARANCE_REFUSED' };
+    }
+    patch.orcaTarget = body.orcaTarget;
+  }
+  if (patch.color === undefined && patch.starred === undefined && patch.orcaTarget === undefined) {
     return { status: 'FAILED', projectId: validatedId, reason: 'EMPTY_PATCH' };
   }
   const record = projectRegistry.setProjectAppearance(validatedId, patch);
@@ -3303,6 +3539,7 @@ export function setProjectAppearanceEntry(payload: unknown): ProjectAppearanceRe
     projectId: validatedId,
     ...(record.color ? { color: record.color } : {}),
     ...(record.starred ? { starred: true } : {}),
+    ...(record.orcaTarget ? { orcaTarget: record.orcaTarget } : {}),
   };
 }
 
@@ -3800,15 +4037,8 @@ function projectIdForResolvedFolder(
     // is how one directory becomes nine rows that each claim to be its own workspace.
     const reusable = findReusableCapsule(manager.list(), resolved, manager.getActive()?.id ?? '');
     const name = reusable && reusable.name.trim() ? reusable.name.trim() : path.basename(resolved) || 'Project';
-    const project = projectRegistry.createProject(name, dataRoot);
-    const workspace = projectRegistry.ensureInitialWorkspace(
-      project.id,
-      makeControlPlaneId('workspace'),
-      resolved,
-      dataRoot,
-    );
     const capsule = reusable ?? manager.create(name, resolved);
-    manager.setAffiliation(capsule.id, { projectId: project.id, workspaceId: workspace.id });
+    const { project, workspace } = mintCapsuleAffiliation(projectRegistry, manager, capsule, dataRoot, resolved);
     recordLifecycleEvent(reusable ? 'project-open.folder-reused' : 'project-open.folder-created', {
       projectId: project.id,
       workspaceId: workspace.id,
@@ -4034,7 +4264,15 @@ async function openSpaceWindow(
  boot passes 'restore' when the window was open at the last exit: presented unfocused, like every
  other boot-restored shell.
  */
-async function openSharedTerminalManagerWindow(intent: 'user' | 'restore' = 'user'): Promise<void> {
+async function openSharedTerminalManagerWindow(intent: 'user' | 'restore' = 'user', parent?: BrowserWindow | null): Promise<void> {
+  if (TERMINAL_DISABLED) {
+    recordLifecycleEvent('terminal-manager-open.disabled', { intent });
+    if (intent === 'user') {
+      const focusedWindow = typeof BrowserWindow.getFocusedWindow === 'function' ? BrowserWindow.getFocusedWindow() : null;
+      showTerminalDisabledNotice(parent ?? focusedWindow);
+    }
+    return;
+  }
   try {
     // New work, treated exactly as `openProjectWindow` treats it: a committed quit has already
     // counted every window it intends to end, so admitting one now would leave it alive outside
@@ -4181,6 +4419,75 @@ function installProjectWindowChromeRoutes(): void {
   }
 }
 
+export interface InitializeTerminalHostOptions {
+  terminalDisabled: boolean;
+  useDaemon?: boolean;
+  ensureDaemonFn?: (opts?: { cwd?: string; onlyIfDead?: boolean }) => Promise<DaemonSpawnResult>;
+  createProxyFn?: (
+    endpoint: { port: number; token: string },
+    options: { respawn: () => Promise<DaemonSpawnResult> },
+  ) => Promise<TerminalManager> | TerminalManager;
+  installInstanceFn?: (instance: TerminalManager) => void;
+  getInstanceFn?: () => TerminalManager;
+  onEvent?: (event: string, fields: Record<string, unknown>) => void;
+  onFailure?: (event: string, err: unknown) => void;
+}
+
+export async function initializeTerminalHost(options: InitializeTerminalHostOptions): Promise<{
+  mode: string;
+  daemonCalled: boolean;
+  terminalManager: TerminalManager;
+}> {
+  const installInstance = options.installInstanceFn ?? ((instance: TerminalManager) => TerminalManager.setInstance(instance));
+  const getInstance = options.getInstanceFn ?? (() => TerminalManager.getInstance());
+  if (options.terminalDisabled) {
+    const disabledManager = new DisabledTerminalManager() as unknown as TerminalManager;
+    installInstance(disabledManager);
+    return { mode: 'disabled', daemonCalled: false, terminalManager: disabledManager };
+  }
+  const useDaemon = options.useDaemon ?? (process.env.ANTIFAN_USE_TERMINAL_DAEMON !== '0');
+  if (!useDaemon) {
+    return { mode: 'in-process', daemonCalled: false, terminalManager: getInstance() };
+  }
+  const runEnsureDaemon = options.ensureDaemonFn ?? ensureDaemon;
+  const createProxy = options.createProxyFn ?? (async (endpoint, proxyOpts) => {
+    const proxy = new DaemonTerminalProxy(endpoint, proxyOpts);
+    await proxy.connect();
+    return proxy as unknown as TerminalManager;
+  });
+  const onEvent = options.onEvent ?? recordLifecycleEvent;
+  const onFailure = options.onFailure ?? recordLifecycleFailure;
+  let daemonCalled = false;
+  try {
+    daemonCalled = true;
+    const spawnResult = await runEnsureDaemon();
+    if (spawnResult.failures?.length) {
+      onEvent('terminal-daemon.fallback', { mode: spawnResult.mode, failures: spawnResult.failures.join(' | ') });
+      console.warn(`[index] Terminal Host Daemon spawn fell back (mode=${spawnResult.mode}): ${spawnResult.failures.join(' | ')}`);
+    }
+    if (spawnResult.handle) {
+      const proxy = await createProxy(
+        {
+          port: spawnResult.handle.port,
+          token: spawnResult.handle.token,
+        },
+        {
+          respawn: () => runEnsureDaemon({ onlyIfDead: true }),
+        },
+      );
+      installInstance(proxy);
+      console.log(`[index] Terminal Host Daemon connected (mode=${spawnResult.mode}, pid=${spawnResult.handle.pid}, port=${spawnResult.handle.port})`);
+      return { mode: spawnResult.mode, daemonCalled, terminalManager: getInstance() };
+    }
+    onEvent('terminal-daemon.fallback', { reason: spawnResult.reason || 'unknown' });
+    console.warn(`[index] Terminal Host Daemon unavailable (${spawnResult.reason || 'unknown'}); falling back to in-process TerminalManager`);
+    return { mode: 'in-process', daemonCalled, terminalManager: getInstance() };
+  } catch (err) {
+    onFailure('terminal-daemon.init-failed', err);
+    return { mode: 'in-process', daemonCalled, terminalManager: getInstance() };
+  }
+}
+
 let powerResurfaceRegistered = false;
 
 async function createWindow(): Promise<void> {
@@ -4223,6 +4530,7 @@ async function createWindow(): Promise<void> {
           // First paint stays the presenter's job (see `presentShellOnFirstPaint`): showing
           // at construction would skip the ready-to-show path and its benchmark marker.
           show: false,
+          terminalDisabled: TERMINAL_DISABLED,
         },
         { isOpen: false, width: 380 },
       );
@@ -4276,57 +4584,19 @@ async function createWindow(): Promise<void> {
   // half that does not include the project-opening and search channels.
   installProjectWindowChromeRoutes();
 
-  // Bring up or re-attach to the detached terminal host daemon so GUI restarts
-  // never kill live agent sessions or shell processes.
-  if (process.env.ANTIFAN_USE_TERMINAL_DAEMON !== '0') {
-    try {
-      const spawnResult = await ensureDaemon();
-      if (spawnResult.failures?.length) {
-        // A host that came up via `detached` on Windows is the GUI's descendant: a tree kill of the
-        // GUI takes every live terminal with it. Say so, with the reason the escape failed.
-        recordLifecycleEvent('terminal-daemon.fallback', { mode: spawnResult.mode, failures: spawnResult.failures.join(' | ') });
-        console.warn(`[index] Terminal Host Daemon spawn fell back (mode=${spawnResult.mode}): ${spawnResult.failures.join(' | ')}`);
-      }
-      if (spawnResult.handle) {
-        const proxy = new DaemonTerminalProxy({
-          port: spawnResult.handle.port,
-          token: spawnResult.handle.token,
-        }, {
-          // Re-attach if the recorded process is still alive; only a dead recorded PID
-          // authorizes ensureDaemon to spawn a replacement from the reconnect path.
-          respawn: () => ensureDaemon({ onlyIfDead: true }),
-        });
-        await proxy.connect();
-        TerminalManager.setInstance(proxy as unknown as TerminalManager);
-        console.log(`[index] Terminal Host Daemon connected (mode=${spawnResult.mode}, pid=${spawnResult.handle.pid}, port=${spawnResult.handle.port})`);
-      } else {
-        recordLifecycleEvent('terminal-daemon.fallback', { reason: spawnResult.reason || 'unknown' });
-        console.warn(`[index] Terminal Host Daemon unavailable (${spawnResult.reason || 'unknown'}); falling back to in-process TerminalManager`);
-      }
-    } catch (err) {
-      recordLifecycleFailure('terminal-daemon.init-failed', err);
-    } finally {
-      terminalDaemonInitialized = true;
-    }
-  } else {
-    terminalDaemonInitialized = true;
+  const { terminalManager } = await initializeTerminalHost({ terminalDisabled: TERMINAL_DISABLED });
+  terminalDaemonInitialized = true;
+
+  let adoptTerminalProject: ((terminalSessionId: string) => Promise<void>) | undefined;
+  if (!TERMINAL_DISABLED) {
+    await releaseRetiredHubTerminals(terminalManager);
+    adoptTerminalProject = createTerminalAdopter(terminalManager);
+
+    TerminalOutputRouter.getInstance().attach(terminalManager as unknown as EventEmitter);
+    terminalManager.on('session', scheduleProjectInactivityCheck);
+    terminalManager.on('session-closed', onTerminalSessionClosed);
+    scheduleProjectInactivityCheck();
   }
-
-  // Canonical single TerminalManager / DaemonTerminalProxy instance shared across
-  // UI IPC, Bridge, NativeTabHost, control-plane capabilities, and theme transactions.
-  const terminalManager = TerminalManager.getInstance();
-  await releaseRetiredHubTerminals(terminalManager);
-  const adoptTerminalProject = createTerminalAdopter(terminalManager);
-
-  // One `data` listener for the whole process: the router owns the
-  // sessionId→host map and hands each chunk to the windows that present it,
-  // replacing the per-host listener+filter fan-out.
-  TerminalOutputRouter.getInstance().attach(terminalManager as unknown as EventEmitter);
-  terminalManager.on('session', scheduleProjectInactivityCheck);
-  terminalManager.on('session-closed', onTerminalSessionClosed);
-  // Seed the baseline from the terminals that exist right now, so a stop that is the first
-  // event this process sees still has a "was running" to compare against.
-  scheduleProjectInactivityCheck();
 
   const workspaceId = validateControlPlaneId(process.env.ANTIFAN_WORKSPACE_ID || CONTROL_PLANE_DEFAULT_WORKSPACE_ID, 'workspace');
   /**
@@ -4345,6 +4615,7 @@ async function createWindow(): Promise<void> {
     workspaceId,
     dataRoot: StorageLocations.getControlPlaneDir(),
     allowEval: ALLOW_EVAL,
+    terminalDisabled: TERMINAL_DISABLED,
     terminal: terminalManager,
     projects: projectRegistry,
     // Terminal scope for attachment-bound calls: an agent reaches only the split panes of the
@@ -4434,6 +4705,7 @@ async function createWindow(): Promise<void> {
     // and its fail-closed TERMINAL_SCOPE_UNRESOLVED stay the reachable paths rather than being
     // short-circuited by a guess.
     resolveTerminalProjectScope: (terminalSessionId: string) => {
+      if (TERMINAL_DISABLED) return undefined;
       const capsuleId = terminalManager.sessionCapsuleId(terminalSessionId);
       if (!capsuleId) return undefined;
       const capsule = capsuleManager?.list().find((c) => c.id === capsuleId);
@@ -4445,7 +4717,7 @@ async function createWindow(): Promise<void> {
     resolveTabAffiliation: measuredTabAffiliation,
     // A terminal with no project is given one once, from the folder its shell runs in, before
     // the control plane measures it; see `adoptTerminalProject`.
-    adoptTerminalProject,
+    ...(adoptTerminalProject ? { adoptTerminalProject } : {}),
   });
 
   // Synchronize capsule affiliations into the shared ProjectRegistry before opening any window
@@ -4454,60 +4726,62 @@ async function createWindow(): Promise<void> {
   }
   // Saved tabs move to their project windows once, before any window restores its own record.
   const openProjectIdsAtBoot = (await runSavedTabsMigrationAtBoot()).openProjectIds;
-  runStateService = new RunStateService({
-    runsDir: path.join(StorageLocations.getRuntimeDir(), 'runs'),
-    lookupSession: (terminalSessionId) => {
-      const session = terminalManager.getSession(terminalSessionId);
-      if (!session) return undefined;
-      const ownerKey = terminalManager.sessionOwnerKey(session.id);
-      return {
-        id: session.id,
-        owner: ownerKey,
-        ownerKey,
-        capsuleId: terminalManager.sessionCapsuleId(session.id),
-        ...(typeof ownerKey === 'string' && ownerKey.startsWith('agent:') ? { agentHeld: agentHoldsTerminal(session.id) } : {}),
-      };
-    },
-    listSessions: () =>
-      terminalManager.listSessions().map((s) => {
-        const ownerKey = terminalManager.sessionOwnerKey(s.id);
+  if (!TERMINAL_DISABLED) {
+    runStateService = new RunStateService({
+      runsDir: path.join(StorageLocations.getRuntimeDir(), 'runs'),
+      lookupSession: (terminalSessionId) => {
+        const session = terminalManager.getSession(terminalSessionId);
+        if (!session) return undefined;
+        const ownerKey = terminalManager.sessionOwnerKey(session.id);
         return {
-          id: s.id,
+          id: session.id,
           owner: ownerKey,
           ownerKey,
-          capsuleId: terminalManager.sessionCapsuleId(s.id),
+          capsuleId: terminalManager.sessionCapsuleId(session.id),
+          ...(typeof ownerKey === 'string' && ownerKey.startsWith('agent:') ? { agentHeld: agentHoldsTerminal(session.id) } : {}),
         };
-      }),
-    lookupCapsule: (terminalSessionId) => terminalManager.sessionCapsuleId(terminalSessionId),
-    lookupCapsuleBrief: (capsuleId) => {
-      const brief = capsuleManager?.getBrief(capsuleId);
-      if (!brief || !brief.ok || !brief.brief) return undefined;
-      return { brief: brief.brief, updatedAt: Date.now() };
-    },
-    lookupAttachment: (terminalSessionId) => {
-      if (!controlPlane) return undefined;
-      const registry = controlPlane.runs.attachments;
-      for (const id of registry.getActiveRecordIds()) {
-        const rec = registry.getRecord(id);
-        if (rec && rec.originTerminalSessionId === terminalSessionId) {
+      },
+      listSessions: () =>
+        terminalManager.listSessions().map((s) => {
+          const ownerKey = terminalManager.sessionOwnerKey(s.id);
           return {
-            runId: rec.runId,
-            attemptId: rec.attemptId,
-            backendId: rec.backendId,
+            id: s.id,
+            owner: ownerKey,
+            ownerKey,
+            capsuleId: terminalManager.sessionCapsuleId(s.id),
           };
+        }),
+      lookupCapsule: (terminalSessionId) => terminalManager.sessionCapsuleId(terminalSessionId),
+      lookupCapsuleBrief: (capsuleId) => {
+        const brief = capsuleManager?.getBrief(capsuleId);
+        if (!brief || !brief.ok || !brief.brief) return undefined;
+        return { brief: brief.brief, updatedAt: Date.now() };
+      },
+      lookupAttachment: (terminalSessionId) => {
+        if (!controlPlane) return undefined;
+        const registry = controlPlane.runs.attachments;
+        for (const id of registry.getActiveRecordIds()) {
+          const rec = registry.getRecord(id);
+          if (rec && rec.originTerminalSessionId === terminalSessionId) {
+            return {
+              runId: rec.runId,
+              attemptId: rec.attemptId,
+              backendId: rec.backendId,
+            };
+          }
         }
-      }
-      return undefined;
-    },
-  });
-  runStateService.start();
-  // Reuse RunStateService's background projection so the 1-minute perf ledger avoids duplicate disk reads.
-  runStateService.setMaxListeners(Math.max(runStateService.getMaxListeners(), 50));
-  runStateService.on('change', (runs: RunCardState[]) => {
-    latestRunStates = Array.isArray(runs) ? runs : [];
-  });
-  for (const host of tabAuthorities.hosts()) {
-    host.setRunStateService(runStateService);
+        return undefined;
+      },
+    });
+    runStateService.start();
+    // Reuse RunStateService's background projection so the 1-minute perf ledger avoids duplicate disk reads.
+    runStateService.setMaxListeners(Math.max(runStateService.getMaxListeners(), 50));
+    runStateService.on('change', (runs: RunCardState[]) => {
+      latestRunStates = Array.isArray(runs) ? runs : [];
+    });
+    for (const host of tabAuthorities.hosts()) {
+      host.setRunStateService(runStateService);
+    }
   }
 
   // Waking from sleep or unlocking the screen can leave a window's presented tab white
@@ -4531,7 +4805,9 @@ async function createWindow(): Promise<void> {
   // the measurement of that moment is armed with the presentation itself, never by a second
   // presenter racing it for the same window. It is the first project window that was open at
   // the last exit, or the Terminal Manager when none was.
-  const { bootOwner, restoreProjectIds } = planBootWindows(openProjectIdsAtBoot, projectId);
+  const { bootOwner, restoreProjectIds } = planBootWindows(openProjectIdsAtBoot, projectId, {
+    terminalDisabled: TERMINAL_DISABLED,
+  });
   const { shell, host: bootstrapHost } = await ensureProjectWindow(bootOwner, 'user', {
     onFirstPresented: () => {
       recordBenchmark({ surface: 'startup', name: 'firstVisible' });
@@ -4579,7 +4855,11 @@ async function createWindow(): Promise<void> {
   // the last process left it also decides whether the Terminal Manager comes back.
   const openAtLastExit = readOpenWindowLedger(openWindowLedgerPath(savedTabsFilePath()));
   await restoreProjectWindows(restoreProjectIds);
-  await restoreTerminalManagerIfOpenAtLastExit(openAtLastExit, (intent) => openSharedTerminalManagerWindow(intent));
+  await restoreTerminalManagerIfOpenAtLastExit(
+    openAtLastExit,
+    (intent) => openSharedTerminalManagerWindow(intent),
+    { terminalDisabled: TERMINAL_DISABLED },
+  );
 
   // A launch URL no project window consumed (the process booted with only the Terminal
   // Manager) follows the same rule as a second launch: the user picks the project it opens in.
@@ -5021,6 +5301,7 @@ async function createWindow(): Promise<void> {
       plane
     );
     bridgeServer.setControlPlane(plane);
+    bridgeServer.setTerminalDisabled(TERMINAL_DISABLED);
     bridgeServer.setCloseAdmission(closeReservations);
     // Mint routing: a terminal's agent anchor must be created on the window that owns
     // the terminal and stamped with the terminal's own capsule — never the bootstrap
@@ -5056,7 +5337,9 @@ async function createWindow(): Promise<void> {
     const bridgePort = await bridgeServer.start();
     recordBenchmark({ surface: 'startup', name: 'bridgeStarted' });
     // Terminals spawned by this instance carry this instance's own endpoint identity.
-    TerminalManager.getInstance().setBridgeEndpoint({ port: bridgePort, host: '127.0.0.1', pid: process.pid });
+    if (!TERMINAL_DISABLED) {
+      TerminalManager.getInstance().setBridgeEndpoint({ port: bridgePort, host: '127.0.0.1', pid: process.pid });
+    }
 
     // Windows Native Messaging Local IPC Server — re-check shutdown: the
     // bridge start above awaited, and a quit may have landed meanwhile.
@@ -5235,6 +5518,7 @@ const COMMIT_ALARM_HOLDERS_DEADLINE_MS = 5_000;
  * agent terminal carries its `omp.exe` and whatever that agent started.
  */
 async function terminalMemoryHolders(): Promise<TerminalMemoryHolder[] | null> {
+  if (TERMINAL_DISABLED) return [];
   const { promise: deadline, resolve: expire } = Promise.withResolvers<null>();
   const timer = setTimeout(() => expire(null), COMMIT_ALARM_HOLDERS_DEADLINE_MS);
   const rows = await Promise.race([snapshotProcessMemory(COMMIT_ALARM_HOLDERS_DEADLINE_MS).catch(() => null), deadline]);
@@ -5406,7 +5690,9 @@ function shutdown(): Promise<void> {
         recordLifecycleEvent('ledger.settleInFlight', { ...settlement });
       }
     });
-    await step('terminal.persistSync', () => TerminalManager.getInstance().persistSync());
+    if (!TERMINAL_DISABLED) {
+      await step('terminal.persistSync', () => TerminalManager.getInstance().persistSync());
+    }
     await step('history.persistSync', () => HistoryManager.getInstance().persistSync());
     await step('tabHost.flushAllSessions', async () => {
       await Promise.all(tabAuthorities.hosts().map((h) => h.flushAllSessions()));
@@ -5420,7 +5706,9 @@ function shutdown(): Promise<void> {
     });
     await step('bridgeServer.dispose', () => bridgeServer?.dispose());
     await step('localIpcServer.close', () => localIpcServer?.close());
-    await step('terminal.dispose', () => TerminalManager.getInstance().dispose());
+    if (!TERMINAL_DISABLED) {
+      await step('terminal.dispose', () => TerminalManager.getInstance().dispose());
+    }
     stopDiskPressureWatch?.();
     stopDiskPressureWatch = null;
     try {

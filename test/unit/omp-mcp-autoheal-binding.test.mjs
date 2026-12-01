@@ -112,8 +112,8 @@ function startMockBridge(record, options = {}) {
             recoveredStaleAnchor: Boolean(options.recoveredStaleAnchor),
             runId: 'run-pair',
             attemptId: 'attempt-pair',
-            projectId: 'project-x',
-            workspaceId: 'workspace-x',
+            projectId: options.exchangeProjectId || 'project-x',
+            workspaceId: options.exchangeWorkspaceId || 'workspace-x',
             grant: payload.requestedGrant || 'write',
           })
         );
@@ -200,19 +200,32 @@ function startMockBridge(record, options = {}) {
         record.push({ method: 'fixture.attachmentReuseRefused', attachmentId: msg.params.attachmentId });
         return fail('unknown attachment');
       }
-      if (msg.method === 'antifan.capability.dispatch' && msg.params?.name === 'browser.list-tabs') return send([]);
+      if (msg.method === 'antifan.capability.dispatch' && msg.params?.name === 'browser.list-tabs') {
+        const tabs = typeof options.listTabs === 'function' ? options.listTabs(msg) : (options.listTabs ?? []);
+        return send(tabs);
+      }
       if (msg.method === 'antifan.cli.startSession') {
+        if (typeof options.onStartSession === 'function') {
+          return send(options.onStartSession(msg));
+        }
         return send({
           runId: 'run-session', attemptId: 'attempt-session', attachmentId: BOUND_ATTACHMENT,
-          secret: 'session-secret', authorityRevision: 2, projectId: 'project-x',
-          workspaceId: 'workspace-x', tabId: BOUND_TAB, expiresAt: Date.now() + 3_600_000,
+          secret: 'session-secret', authorityRevision: 2,
+          projectId: options.exchangeProjectId || 'project-x',
+          workspaceId: options.exchangeWorkspaceId || 'workspace-x',
+          tabId: BOUND_TAB, expiresAt: Date.now() + 3_600_000,
         });
       }
-      if (msg.method === 'antifan.capability.dispatch' && msg.params?.name === 'browser.rebind-target' && options.autoRebindResolvesStale) {
-        if (options.staleTabId && msg.params?.params?.tabId === options.staleTabId) {
-          options.staleTabId = null;
+      if (msg.method === 'antifan.capability.dispatch' && msg.params?.name === 'browser.rebind-target') {
+        if (typeof options.onRebind === 'function' && options.onRebind(msg, ws)) {
+          return;
         }
-        return send({ ok: true, tabId: msg.params?.params?.tabId });
+        if (options.autoRebindResolvesStale) {
+          if (options.staleTabId && msg.params?.params?.tabId === options.staleTabId) {
+            options.staleTabId = null;
+          }
+          return send({ ok: true, tabId: msg.params?.params?.tabId });
+        }
       }
       if (msg.method === 'antifan.capability.dispatch' && options.staleTabId && msg.params?.params?.tabId === options.staleTabId) {
         return ws.send(JSON.stringify({ id: msg.id, success: false, error: 'TARGET_MISMATCH: Requested tab is stale', data: { code: 'TARGET_MISMATCH', message: 'Requested tab is stale', details: { requestedTabId: options.staleTabId, liveTabId: BOUND_TAB } } }));
@@ -792,6 +805,245 @@ test('a definitive refusal is returned at once, never waited on', async () => {
     assert.equal(reply.result?.isError, true);
     assert.match(reply.result.content[0].text, /TERMINAL_SCOPE_UNRESOLVED/);
     assert.ok(Date.now() - startedAt < 15_000, 'a bridge that answered and declined is not a restart: no window is waited');
+  } finally {
+    proxy.child.kill();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('two projects open tabs with foreign tab first: autoheal requests scoped list-tabs, picks affiliated tab B, rebinds with receipt, never keeps tab A', async () => {
+  const record = [];
+  const { server, port } = await startMockBridge(record, {
+    exchangeProjectId: 'project-b',
+    exchangeWorkspaceId: 'workspace-b',
+    listTabs: [
+      { id: 'tab-a', attached: true, isPrimaryTab: true, affiliated: false },
+      { id: 'tab-b', attached: true, affiliated: true },
+    ],
+    onRebind: (msg, ws) => {
+      ws.send(JSON.stringify({
+        id: msg.id,
+        success: true,
+        data: {
+          data: { success: true, tabId: msg.params?.params?.tabId },
+          replacementAuthorityRevision: 'rev-rebound-b',
+          authorityRevision: 'rev-rebound-b',
+        },
+      }));
+      return true;
+    },
+  });
+  const proxy = openProxy(childEnv(port));
+  try {
+    await proxy.initialize();
+    proxy.send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'anti.browser.tabs.get', arguments: {} } });
+    const reply = await proxy.response(2);
+    assert.notEqual(reply.result?.isError, true, JSON.stringify(reply.result));
+
+    const listTabsCalls = record.filter((m) => m.method === 'antifan.capability.dispatch' && m.params?.name === 'browser.list-tabs');
+    assert.equal(listTabsCalls.length, 1);
+    assert.equal(listTabsCalls[0].params.params.all, undefined);
+
+    const rebindCalls = record.filter((m) => m.method === 'antifan.capability.dispatch' && m.params?.name === 'browser.rebind-target');
+    assert.equal(rebindCalls.length, 1);
+    assert.equal(rebindCalls[0].params.params.tabId, 'tab-b');
+
+    assert.equal(record.filter((m) => m.method === 'antifan.cli.startSession').length, 0);
+
+    const getCalls = record.filter((m) => m.method === 'antifan.capability.dispatch' && m.params?.name === 'anti.browser.tabs.get');
+    assert.equal(getCalls.length, 1);
+    assert.equal(getCalls[0].params.params.tabId, 'tab-b');
+    assert.equal(getCalls[0].params.authorityRevision, 'rev-rebound-b');
+    assert.equal(getCalls[0].params.attachmentId, UNBOUND_ATTACHMENT);
+  } finally {
+    proxy.child.kill();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('two projects open tabs: autoheal prefers affiliated isPrimaryTab over affiliated attached tab', async () => {
+  const record = [];
+  const { server, port } = await startMockBridge(record, {
+    exchangeProjectId: 'project-b',
+    exchangeWorkspaceId: 'workspace-b',
+    listTabs: [
+      { id: 'tab-a', attached: true, isPrimaryTab: true, affiliated: false },
+      { id: 'tab-b-attached', attached: true, isPrimaryTab: false, affiliated: true },
+      { id: 'tab-b-primary', attached: false, isPrimaryTab: true, affiliated: true },
+    ],
+    onRebind: (msg, ws) => {
+      ws.send(JSON.stringify({
+        id: msg.id,
+        success: true,
+        data: {
+          data: { success: true, tabId: msg.params?.params?.tabId },
+          replacementAuthorityRevision: 'rev-primary-b',
+          authorityRevision: 'rev-primary-b',
+        },
+      }));
+      return true;
+    },
+  });
+  const proxy = openProxy(childEnv(port));
+  try {
+    await proxy.initialize();
+    proxy.send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'anti.browser.tabs.get', arguments: {} } });
+    const reply = await proxy.response(2);
+    assert.notEqual(reply.result?.isError, true, JSON.stringify(reply.result));
+
+    const rebindCalls = record.filter((m) => m.method === 'antifan.capability.dispatch' && m.params?.name === 'browser.rebind-target');
+    assert.equal(rebindCalls.length, 1);
+    assert.equal(rebindCalls[0].params.params.tabId, 'tab-b-primary');
+
+    const getCalls = record.filter((m) => m.method === 'antifan.capability.dispatch' && m.params?.name === 'anti.browser.tabs.get');
+    assert.equal(getCalls.length, 1);
+    assert.equal(getCalls[0].params.params.tabId, 'tab-b-primary');
+  } finally {
+    proxy.child.kill();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('only foreign project tabs returned: autoheal skips rebind and falls through to startSession with project B ids', async () => {
+  const record = [];
+  const { server, port } = await startMockBridge(record, {
+    exchangeProjectId: 'project-b',
+    exchangeWorkspaceId: 'workspace-b',
+    listTabs: [
+      { id: 'tab-a', attached: true, isPrimaryTab: true, affiliated: false },
+    ],
+  });
+  const proxy = openProxy(childEnv(port));
+  try {
+    await proxy.initialize();
+    proxy.send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'anti.browser.tabs.get', arguments: {} } });
+    const reply = await proxy.response(2);
+    assert.notEqual(reply.result?.isError, true, JSON.stringify(reply.result));
+
+    assert.equal(record.filter((m) => m.method === 'antifan.capability.dispatch' && m.params?.name === 'browser.rebind-target').length, 0);
+
+    const startCalls = record.filter((m) => m.method === 'antifan.cli.startSession');
+    assert.equal(startCalls.length, 1);
+    assert.equal(startCalls[0].params.projectId, 'project-b');
+    assert.equal(startCalls[0].params.workspaceId, 'workspace-b');
+
+    const getCalls = record.filter((m) => m.method === 'antifan.capability.dispatch' && m.params?.name === 'anti.browser.tabs.get');
+    assert.equal(getCalls.length, 1);
+    assert.equal(getCalls[0].params.params.tabId, BOUND_TAB);
+    assert.equal(getCalls[0].params.attachmentId, BOUND_ATTACHMENT);
+  } finally {
+    proxy.child.kill();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('rebind refused during autoheal: discards tabId and falls through to startSession with project B ids', async () => {
+  const record = [];
+  const { server, port } = await startMockBridge(record, {
+    exchangeProjectId: 'project-b',
+    exchangeWorkspaceId: 'workspace-b',
+    listTabs: [
+      { id: 'tab-b', attached: true, affiliated: true },
+    ],
+    onRebind: (msg, ws) => {
+      ws.send(JSON.stringify({
+        id: msg.id,
+        success: false,
+        data: { code: 'POLICY_DENIED', message: 'Rebind refused' },
+        error: 'POLICY_DENIED: Rebind refused',
+      }));
+      return true;
+    },
+  });
+  const proxy = openProxy(childEnv(port));
+  try {
+    await proxy.initialize();
+    proxy.send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'anti.browser.tabs.get', arguments: {} } });
+    const reply = await proxy.response(2);
+    assert.notEqual(reply.result?.isError, true, JSON.stringify(reply.result));
+
+    assert.equal(record.filter((m) => m.method === 'antifan.capability.dispatch' && m.params?.name === 'browser.rebind-target').length, 1);
+    const startCalls = record.filter((m) => m.method === 'antifan.cli.startSession');
+    assert.equal(startCalls.length, 1);
+    assert.equal(startCalls[0].params.projectId, 'project-b');
+    assert.equal(startCalls[0].params.workspaceId, 'workspace-b');
+
+    const getCalls = record.filter((m) => m.method === 'antifan.capability.dispatch' && m.params?.name === 'anti.browser.tabs.get');
+    assert.equal(getCalls.length, 1);
+    assert.equal(getCalls[0].params.params.tabId, BOUND_TAB);
+    assert.equal(getCalls[0].params.attachmentId, BOUND_ATTACHMENT);
+  } finally {
+    proxy.child.kill();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('rebind reply without authorityRevision receipt discards tabId and falls through to startSession', async () => {
+  const record = [];
+  const { server, port } = await startMockBridge(record, {
+    exchangeProjectId: 'project-b',
+    exchangeWorkspaceId: 'workspace-b',
+    listTabs: [
+      { id: 'tab-b', attached: true, affiliated: true },
+    ],
+    onRebind: (msg, ws) => {
+      ws.send(JSON.stringify({
+        id: msg.id,
+        success: true,
+        data: { data: { success: true, tabId: 'tab-b' } },
+      }));
+      return true;
+    },
+  });
+  const proxy = openProxy(childEnv(port));
+  try {
+    await proxy.initialize();
+    proxy.send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'anti.browser.tabs.get', arguments: {} } });
+    const reply = await proxy.response(2);
+    assert.notEqual(reply.result?.isError, true, JSON.stringify(reply.result));
+
+    const startCalls = record.filter((m) => m.method === 'antifan.cli.startSession');
+    assert.equal(startCalls.length, 1);
+    const getCalls = record.filter((m) => m.method === 'antifan.capability.dispatch' && m.params?.name === 'anti.browser.tabs.get');
+    assert.equal(getCalls.length, 1);
+    assert.equal(getCalls[0].params.params.tabId, BOUND_TAB);
+  } finally {
+    proxy.child.kill();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('empty list-tabs without ANTIFAN_* env sends projectId, workspaceId, and cwd in startSession', async () => {
+  const record = [];
+  const { server, port } = await startMockBridge(record, {
+    exchangeProjectId: 'project-b',
+    exchangeWorkspaceId: 'workspace-b',
+    listTabs: [],
+  });
+  const proxy = openProxy(childEnv(port));
+  try {
+    await proxy.initialize();
+    proxy.send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'anti.browser.tabs.get', arguments: {} } });
+    const reply = await proxy.response(2);
+    assert.notEqual(reply.result?.isError, true, JSON.stringify(reply.result));
+
+    assert.equal(record.filter((m) => m.method === 'antifan.capability.dispatch' && m.params?.name === 'browser.rebind-target').length, 0);
+    const startCalls = record.filter((m) => m.method === 'antifan.cli.startSession');
+    assert.equal(startCalls.length, 1);
+    assert.equal(startCalls[0].params.projectId, 'project-b');
+    assert.equal(startCalls[0].params.workspaceId, 'workspace-b');
+    assert.equal(typeof startCalls[0].params.cwd, 'string');
+    assert.ok(startCalls[0].params.cwd.length > 0);
+
+    const getCalls = record.filter((m) => m.method === 'antifan.capability.dispatch' && m.params?.name === 'anti.browser.tabs.get');
+    assert.equal(getCalls.length, 1);
+    assert.equal(getCalls[0].params.params.tabId, BOUND_TAB);
   } finally {
     proxy.child.kill();
     server.closeAllConnections();
