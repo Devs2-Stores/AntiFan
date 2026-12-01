@@ -72,7 +72,7 @@ function blockingText(job, last) {
     case "open":
       return "no round dispatched yet";
     case "dispatched":
-      return `worker ${last?.worker?.terminal ?? "?"} running round ${last?.n ?? "?"}`;
+      return `worker ${last?.worker?.terminal ?? "?"}${last?.worker?.cli === "agy" ? " (agy)" : ""} running round ${last?.n ?? "?"}`;
     case "settled":
       return "worker idle: validate-report";
     case "reported":
@@ -126,11 +126,20 @@ export function buildBoard({ jobsRoot, runsDir, leader, now = Date.now(), staleH
     const touched = [job.updatedAt, job.createdAt].find((v) => typeof v === "number" && Number.isFinite(v)) ?? now;
     const ageHours = Math.max(0, Math.round(((now - touched) / HOUR_MS) * 10) / 10);
     const stale = state !== "closed" && now - touched >= staleHours * HOUR_MS;
-    // A dispatched round whose worker already went idle: nothing has run wait-any since.
+    // A dispatched round whose worker already finished: nothing has run wait-any since. An OMP worker shows it as an idle
+    // run after the dispatch; an Agy worker writes no run file, so its fresh report (STATUS other than NEEDS_INPUT) shows it.
+    const isAgy = last?.worker?.cli === "agy";
     let finishedUnseen = false;
+    let agyDoneStatus = null;
     if (state === "dispatched" && last && !last.settledAt && !last.deadAt) {
-      const run = readRun(runsDir, last.worker?.terminal);
-      finishedUnseen = !!run && (run.state === "idle" || run.state === "ended") && typeof run.runSeq === "number" && run.runSeq > (last.preRunSeq ?? 0);
+      if (isAgy) {
+        const head = reportHeadOf(last);
+        if (head && head.status.toUpperCase() !== "NEEDS_INPUT") agyDoneStatus = head.status;
+        finishedUnseen = agyDoneStatus !== null;
+      } else {
+        const run = readRun(runsDir, last.worker?.terminal);
+        finishedUnseen = !!run && (run.state === "idle" || run.state === "ended") && typeof run.runSeq === "number" && run.runSeq > (last.preRunSeq ?? 0);
+      }
     }
     const deadRound = [...job.rounds].reverse().find((r) => r.deadAt || r.deadWhy);
     const deadWhy = deadRound?.deadWhy ?? null;
@@ -143,7 +152,13 @@ export function buildBoard({ jobsRoot, runsDir, leader, now = Date.now(), staleH
       ageHours,
       rounds: job.rounds.length,
       ...progress,
-      blocking: (finishedUnseen ? `worker ${last.worker?.terminal} FINISHED round ${last.n} (idle): run wait-any` : blockingText(job, last)) + overrideSuffix(job),
+      ...(isAgy ? { cli: "agy" } : {}),
+      blocking:
+        (agyDoneStatus !== null
+          ? `worker ${last.worker?.terminal} (agy) FINISHED round ${last.n} (report STATUS: ${agyDoneStatus}): run validate-report`
+          : finishedUnseen
+            ? `worker ${last.worker?.terminal} FINISHED round ${last.n} (idle): run wait-any`
+            : blockingText(job, last)) + overrideSuffix(job),
       needsMe,
       stale,
       deadWhy,

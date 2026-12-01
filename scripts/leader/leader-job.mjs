@@ -7,6 +7,7 @@
 import fs from "node:fs";
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseCsv } from "./csv.mjs";
@@ -2848,9 +2849,6 @@ function cmdAnswer(flags) {
     if (run.state === "waiting_user") throw new CliError(EXIT.REFUSED, `worker ${round.worker.terminal} sits in an ask dialog: answer the dialog first (wait-workers.mjs --mine prints the keys), then answer the round`);
     if (run.state === "ended") throw new CliError(EXIT.REFUSED, `the OMP of worker ${round.worker.terminal} has ended: start a fresh worker and dispatch --kind followup with the answer as its prompt`);
   }
-  if (run.state === "running") throw new CliError(EXIT.REFUSED, `worker ${round.worker.terminal} is still running round ${round.n}: wait for it to settle, then answer`);
-  if (run.state === "waiting_user") throw new CliError(EXIT.REFUSED, `worker ${round.worker.terminal} sits in an ask dialog: answer the dialog first (wait-workers.mjs --mine prints the keys), then answer the round`);
-  if (run.state === "ended") throw new CliError(EXIT.REFUSED, `the OMP of worker ${round.worker.terminal} has ended: start a fresh worker and dispatch --kind followup with the answer as its prompt`);
   const now = Date.now();
   const question = report.needsInput?.question ?? null;
   round.answer = { at: now, text, choice, question, options, ...(report.needsInput?.onlyUser ? { onlyUser: true, reasons: report.needsInput.reasons ?? [] } : {}) };
