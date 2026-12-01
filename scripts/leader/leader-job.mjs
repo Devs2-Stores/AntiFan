@@ -42,6 +42,7 @@ import { parseSnapshotMaxMb, splitFilePatterns, takeSnapshot } from "./round-sna
 import { BroadcastError, runBroadcast } from "./broadcast.mjs";
 import { checkIdempotentRequest, recordRequest, showRequest } from "./request-ledger.mjs";
 import { buildUnblockedEvent, enrichNeedsMeBoard, findReadyJobs, watchDepUnblock } from "./job-ready.mjs";
+import { applyQuestionsToBoard, collectPendingQuestions, EXIT_QUESTION, formatQuestionEvent, listPendingQuestions, nextWaitWake, readQuestionFile, validateQuestionId, validateReplyChoice, writeAnswerAtomic } from "./worker-questions.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
@@ -56,6 +57,8 @@ const PROBES = { themeId: "themeId.js", overflow: "overflow.js", "element-rect":
 export const EXIT = { OK: 0, CHECK_FAILED: 1, USAGE: 2, TIMEOUT: 3, REFUSED: 4, NEEDS_INPUT: 5, WORKER_DEAD: 6, UNDELIVERED: 7 };
 /** wait: an open round's worker showed no sign of life for --stall-min minutes (event stalled); the round stays open. */
 EXIT.STALLED = 9;
+/** wait/wait-any: a worker posted an unanswered mid-round question in <job>/questions/q-<n>.json (event question); the round stays open. */
+EXIT.QUESTION = EXIT_QUESTION;
 
 /**
  * Work/followup rounds that are not dead a job may use, and dead rounds it may burn, before dispatch needs --allow-extra-round.
@@ -227,13 +230,15 @@ Commands
        <ANTIFAN_CONFIG_DIR or ANTIFAN_DATA_ROOT/config>/leader-worker-models.json adds models (merged by id) or moves
        tiers (merged by name). A catalog file that cannot be used makes models and dispatch exit 2.
   wait-any [--leader TERMINAL] [--timeout-min N] [--stale-min 90] [--undelivered-sec 90] [--stall-min 15]
-       Watch ALL dispatched jobs of the Leader at once and return when the FIRST one settles, dies or needs the
-       user (event "first": job, jobDir, exit). Also watches open jobs with job.json.deps and returns event
-       "unblocked" (exit 0) when all deps reach verified/user-approved/closed. Handle that job now (validate,
-       verify, ask the user, close or dispatch), then run wait-any again. Never hold a finished job back for a slower one.
+       Watch ALL dispatched jobs of the Leader at once and return when the FIRST one settles, dies, asks a mid-round
+       question or needs the user (event "first": job, jobDir, exit; on exit 10 also firstEvent "question" and question).
+       Also watches open jobs with job.json.deps and returns event "unblocked" (exit 0) when all deps reach
+       verified/user-approved/closed. Handle that job now (reply, validate, verify, ask the user, close or dispatch),
+       then run wait-any again. Never hold a finished job back for a slower one.
   wait --job DIR [--timeout-min N] [--poll-ms 2000] [--stale-min 90] [--undelivered-sec 90] [--stall-min 15] [--sessions-dir DIR]
-       Poll worker run files until every round is settled (state=settled), a worker waits for the user, or a
-       worker is dead: run file gone (not counted in the first 3 minutes), OMP pid gone, OMP session ended before
+       Poll worker run files until every round is settled (state=settled), a worker posts an unanswered mid-round
+       question in <job>/questions/q-<n>.json (event "question", exit 10; the round stays open), a worker waits for
+       the user, or a worker is dead: run file gone (not counted in the first 3 minutes), OMP pid gone, OMP session ended before
        it took the input, an idle run that stopped heartbeating, or neither a run-file event nor a write to its OMP
        session transcript (OMP_SESSIONS_DIR, default ~/.omp/agent/sessions) for --stale-min minutes. A dead round
        is marked, state=worker_dead; dispatch a new round to a fresh worker. A dead close round returns the job to
@@ -264,9 +269,17 @@ Commands
        command prints the one-line message to send to the worker pane (terminal.write {message}). --choice must be one of
        the report's needsInput.options, quoted verbatim. The command writes no terminal itself.
        The text is scanned like a followup prompt: naming a CLI command outside AGENTS.md section 8 needs --owner-quote.
+  questions [--job DIR | --leader TERMINAL] [--all]
+       List unanswered mid-round worker questions (<job>/questions/q-<n>.json without q-<n>.answer.json), ordered by
+       question number within a job or earliest askedAt across a Leader's jobs (--all includes closed jobs).
+  reply --job DIR --id q-<n> --text "<answer>" [--choice "<option>"] [--owner-quote "<owner's words>"] [--answered-by leader|owner]
+       Atomically write <job>/questions/q-<n>.answer.json for a pending mid-round worker question. --choice must match one
+       of the question's options verbatim (refused if options are absent or mismatched). Refuses (exit 4) if already
+       answered (cannot reply twice). Text naming a CLI command outside AGENTS.md section 8 needs --owner-quote (stored
+       in job.approvals[]; sets default answeredBy to "owner", otherwise "leader").
   next --job DIR   One JSON line: job state, what blocks it (including unfinished deps) and the exact command(s) valid now
        (the same board as status/needs-me). Use it instead of trying commands until one is accepted: every exit 2/4 refusal of
-       record, approve, close, dispatch, validate-report, fill-task and deps also prints a "next:" line with the same hint.
+       record, approve, close, dispatch, validate-report, fill-task, restore, deps and reply also prints a "next:" line with the same hint.
   verify-sheet --job DIR [--round N] [--current-file CSV]
        Diff the live sheet against snapshot-before.csv, keyed by task text, against the report's claims.
   record --job DIR --round N --kind dashboard|storefront|sheet|adhoc --status PASS|WARN|FAIL|UNREADABLE [--note T]...
@@ -296,8 +309,9 @@ Commands
        worker). A closed job that still has a live worker is listed too: close those terminals.
        Each row shows roundsUsed/maxRounds (work+followup rounds that are not dead) and deadRounds/maxDeadRounds.
   needs-me [--leader T] [--all] [--stale-hours N] [--text]
-       Read-only board of the Leader's jobs: who waits for the user, dead workers, stale jobs, plus 'ready'
-       (open jobs whose deps are all done) and 'blocked-by-deps' groups. --text prints one screen.
+       Read-only board of the Leader's jobs: pending mid-round questions (<job>/questions/) appear at the top of the list,
+       followed by who waits for the user, dead workers, stale jobs, plus 'ready' (open jobs whose deps are all done)
+       and 'blocked-by-deps' groups. --text prints one screen.
   ready [--leader TERMINAL]
        List open jobs whose job.json.deps are all done (verified, user-approved or closed), with suggested dispatch commands.
   broadcast --text "<one line>" [--all|--idle|--busy] [--job DIR...] [--leader T] [--send]
@@ -347,6 +361,7 @@ Exit codes: 0 ok | 1 check failed (invalid report, sheet FAIL/UNREADABLE) | 2 us
             3 wait timed out | 4 refused by policy (busy worker, unfilled prompt, no approval...)
             5 worker is waiting for the user (wait) | 6 a worker is dead (wait) | 7 a worker never took the prompt (wait)
             9 a worker went silent for --stall-min minutes (wait, event stalled; the round stays open)
+            10 a worker posted an unanswered mid-round question (wait/wait-any, event question; reply then wait again)
 `;
 
 class CliError extends Error {
@@ -1989,6 +2004,7 @@ async function cmdWait(flags, opts = {}) {
       emit({ cmd: "wait", event: "all-settled", job: job.job, state: job.state });
       return EXIT.OK;
     }
+    const pendingQs = listPendingQuestions(jobDir);
     let changed = false;
     for (const r of open) {
       if (r.worker?.cli === "agy") {
@@ -2036,7 +2052,7 @@ async function cmdWait(flags, opts = {}) {
           emit({ cmd: "wait", event: "worker-dead", job: job.job, round: r.n, kind: r.kind, worker: r.worker.terminal, cli: "agy", why: deadWhy, runState: null, lastTool: null, state: job.state });
           return EXIT.WORKER_DEAD;
         }
-        if (stallMs > 0 && now >= Math.max(stallDueAt.get(r.n) ?? 0, (r.stallNoticeAt ?? 0) + stallMs)) {
+        if (!pendingQs.length && stallMs > 0 && now >= Math.max(stallDueAt.get(r.n) ?? 0, (r.stallNoticeAt ?? 0) + stallMs)) {
           if (quiet >= stallMs) {
             r.stallNoticeAt = now;
             saveJob(dir, job);
@@ -2119,7 +2135,7 @@ async function cmdWait(flags, opts = {}) {
         emit({ cmd: "wait", event: "needs-input", job: job.job, round: r.n, worker: r.worker.terminal, lastTool: run?.lastTool ?? null, reason: "report line 1 is STATUS: NEEDS_INPUT (worker still running)", ask: null, early: true });
         return EXIT.NEEDS_INPUT;
       }
-      if (verdict.kind === "pending" && stallMs > 0 && run && !run.unreadable) {
+      if (!pendingQs.length && verdict.kind === "pending" && stallMs > 0 && run && !run.unreadable) {
         // A worker parked silently (29/11: turn ended on a 60-min background job, 36 min without an event) must still
         // wake the Leader. One notice per stretch of silence: a re-armed wait repeats it only after another stall-min.
         const now = Date.now();
@@ -2158,15 +2174,19 @@ async function cmdWait(flags, opts = {}) {
         return EXIT.OK;
       }
     }
+    if (pendingQs.length) {
+      emit(formatQuestionEvent(job, jobDir, pendingQs, HERE));
+      return EXIT.QUESTION;
+    }
     if (Date.now() - started >= timeoutMs) {
       emit({ cmd: "wait", event: "timeout", job: job.job, pending: open.filter((r) => !r.settledAt).map((r) => ({ round: r.n, worker: r.worker.terminal })) });
       return EXIT.TIMEOUT;
     }
-    if (open.every((r) => r.worker?.cli === "agy")) {
-      await nextRunChange(dir, { fallbackMs: pollMs });
-    } else {
-      await nextRunChange(runsDir, { fallbackMs: pollMs, names: new Set(open.map((r) => `${r.worker.terminal}.json`)) });
-    }
+    await nextWaitWake(jobDir, runsDir, {
+      fallbackMs: pollMs,
+      agyOnly: open.every((r) => r.worker?.cli === "agy"),
+      names: new Set(open.map((r) => `${r.worker.terminal}.json`)),
+    });
     }
   } finally {
     cleanupWaiter();
@@ -2262,12 +2282,14 @@ async function cmdWaitAny(flags) {
       .filter(({ dir }) => dir !== first.dir && path.resolve(dir) !== path.resolve(first.dir))
       .filter(({ job }) => finishedUnsettled(job, runsDir) !== null)
       .map(({ job }) => job.job);
+    const firstQuestion = first.code === EXIT.QUESTION ? listPendingQuestions(first.dir)[0] ?? null : null;
     emit({
       cmd: "wait-any",
       event: "first",
       job: path.basename(first.dir),
       jobDir: first.dir.replace(/\\/g, "/"),
       exit: first.code,
+      ...(first.code === EXIT.QUESTION ? { firstEvent: "question", ...(firstQuestion ? { question: firstQuestion } : {}) } : {}),
       stillWatching: dirs.length - 1,
       alsoReady,
       note: "handle this job now, then run wait-any again; alsoReady lists jobs whose worker already finished: run wait --job DIR for each",
@@ -2866,6 +2888,88 @@ function cmdAnswer(flags) {
   return EXIT.OK;
 }
 
+function cmdQuestions(flags) {
+  let targets = [];
+  let scope = {};
+  if (one(flags, "job") !== undefined) {
+    const { dir, job } = loadJob(flags);
+    targets = [{ dir, job }];
+    scope = { job: job.job, jobDir: fwd(dir) };
+  } else {
+    const leader = one(flags, "leader") || process.env.ANTIFAN_TERMINAL_SESSION_ID;
+    if (!leader) throw new CliError(EXIT.USAGE, "pass --job DIR, --leader TERMINAL, or set ANTIFAN_TERMINAL_SESSION_ID");
+    const includeClosed = one(flags, "all") === true;
+    targets = readLeaderJobs(leader).filter(({ job }) => includeClosed || job.state !== "closed");
+    scope = { leader };
+  }
+  const questions = collectPendingQuestions(targets);
+  emit({ cmd: "questions", ok: true, ...scope, count: questions.length, questions });
+  return EXIT.OK;
+}
+
+function cmdReply(flags) {
+  const { dir, job } = loadJob(flags);
+  if (job.state === "closed") throw new CliError(EXIT.REFUSED, "job is closed: cannot reply to a closed job's question");
+  const rawId = req(flags, "id");
+  const idCheck = validateQuestionId(rawId);
+  if (!idCheck.ok) throw new CliError(EXIT.USAGE, idCheck.error);
+  const rawText = one(flags, "text");
+  if (typeof rawText !== "string" || !rawText.trim()) throw new CliError(EXIT.USAGE, 'reply needs --text "<the answer>"');
+  const text = rawText.trim();
+  const rawAnsweredBy = one(flags, "answered-by");
+  if (rawAnsweredBy !== undefined && !["leader", "owner"].includes(String(rawAnsweredBy))) {
+    throw new CliError(EXIT.USAGE, `--answered-by must be "leader" or "owner", got ${JSON.stringify(rawAnsweredBy)}`);
+  }
+  const loaded = readQuestionFile(dir, idCheck.id);
+  if (!loaded.ok) {
+    throw new CliError(EXIT.USAGE, loaded.error, { next: `node ${fwd(path.join(HERE, "leader-job.mjs"))} questions --job ${fwd(dir)}` });
+  }
+  const choiceCheck = validateReplyChoice(loaded.question, one(flags, "choice"));
+  if (!choiceCheck.ok) throw new CliError(EXIT.REFUSED, choiceCheck.error);
+  const cliMentions = scanCliApprovals(text);
+  const cliApproval = cliMentions.length ? requireOwnerQuote(flags, cliMentions, "the reply") : null;
+  const rawOwnerQuote = one(flags, "owner-quote");
+  if (!cliApproval && rawOwnerQuote !== undefined) {
+    if (rawOwnerQuote === true) throw new CliError(EXIT.USAGE, "--owner-quote needs a value");
+    const problem = ownerQuoteProblem(rawOwnerQuote);
+    if (problem) throw new CliError(EXIT.USAGE, problem);
+  }
+  const hasOwnerQuote = cliApproval !== null || rawOwnerQuote !== undefined;
+  const answeredBy = rawAnsweredBy !== undefined ? String(rawAnsweredBy) : hasOwnerQuote ? "owner" : "leader";
+  const now = Date.now();
+  const answer = {
+    id: idCheck.id,
+    text,
+    ...(choiceCheck.choice !== null ? { choice: choiceCheck.choice } : {}),
+    answeredBy,
+    answeredAt: now,
+  };
+  const written = writeAnswerAtomic(dir, idCheck.id, answer);
+  if (!written.ok && written.alreadyAnswered) {
+    throw new CliError(EXIT.REFUSED, `question ${idCheck.id} is already answered (${fwd(written.answerPath)}): cannot reply twice`, {
+      next: `node ${fwd(path.join(HERE, "leader-job.mjs"))} questions --job ${fwd(dir)}`,
+    });
+  }
+  if (cliApproval) {
+    job.approvals = [...(Array.isArray(job.approvals) ? job.approvals : []), { at: now, via: "reply", questionId: idCheck.id, round: loaded.question.round ?? null, ...cliApproval }];
+    saveJob(dir, job);
+  }
+  emit({
+    cmd: "reply",
+    ok: true,
+    job: job.job,
+    jobDir: fwd(dir),
+    id: idCheck.id,
+    round: loaded.question.round ?? null,
+    worker: loaded.question.worker ?? null,
+    answerPath: fwd(written.answerPath),
+    answer,
+    ...(cliApproval ? { ownerApproval: cliApproval } : {}),
+    note: `answer written atomically to ${fwd(written.answerPath)}; run wait --job ${fwd(dir)} to continue watching`,
+  });
+  return EXIT.OK;
+}
+
 function cmdProbe(flags) {
   const name = req(flags, "name");
   const file = PROBES[name];
@@ -3334,17 +3438,19 @@ function cmdNeedsMe(flags) {
   const staleRaw = one(flags, "stale-hours");
   const staleHours = staleRaw === undefined ? 24 : Number(staleRaw);
   if (!(staleHours > 0)) throw new CliError(EXIT.USAGE, "--stale-hours must be a number above 0");
+  const includeClosed = one(flags, "all") === true;
   const board = enrichNeedsMeBoard(
-    buildBoard({ jobsRoot: jobsRoot(), runsDir: runsDirOf(flags), leader, now: Date.now(), staleHours, includeClosed: one(flags, "all") === true }),
+    buildBoard({ jobsRoot: jobsRoot(), runsDir: runsDirOf(flags), leader, now: Date.now(), staleHours, includeClosed }),
     { jobsRoot: jobsRoot(), leader, cliScript: path.join(HERE, "leader-job.mjs") },
   );
+  const enriched = applyQuestionsToBoard(board, { jobsRoot: jobsRoot(), leader, includeClosed });
   const pendingLessons = pendingLessonsReading();
   if (one(flags, "text") === true) {
-    process.stdout.write(`${board.text}\n`);
+    process.stdout.write(`${enriched.text}\n`);
     if (pendingLessons.message) process.stdout.write(`${pendingLessons.message}\n`);
     return EXIT.OK;
   }
-  emit({ cmd: "needs-me", ok: true, rows: board.rows, needsMe: board.needsMe, groups: board.groups, text: board.text, pendingLessons });
+  emit({ cmd: "needs-me", ok: true, rows: enriched.rows, needsMe: enriched.needsMe, groups: enriched.groups, questions: enriched.questions, text: enriched.text, pendingLessons });
   return EXIT.OK;
 }
 
@@ -3706,6 +3812,8 @@ const COMMANDS = {
   "validate-report": cmdValidateReport,
   "lint-report": cmdLintReport,
   answer: cmdAnswer,
+  questions: cmdQuestions,
+  reply: cmdReply,
   next: cmdNext,
   "verify-sheet": cmdVerifySheet,
   record: cmdRecord,
@@ -3723,7 +3831,7 @@ const COMMANDS = {
 };
 
 /** Commands whose state or flag refusals print the exact command that works now (`next:` line and JSON `next` field). */
-const NEXT_HINT_COMMANDS = new Set(["record", "approve", "close", "dispatch", "validate-report", "fill-task", "restore", "deps"]);
+const NEXT_HINT_COMMANDS = new Set(["record", "approve", "close", "dispatch", "validate-report", "fill-task", "restore", "deps", "reply"]);
 
 /** The command shape to retype when a flag was wrong, so the option names never have to be guessed. */
 const COMMAND_FORMS = {
@@ -3735,6 +3843,7 @@ const COMMAND_FORMS = {
   "fill-task": "fill-task --job DIR --task-file FILE [--customer-file FILE] [--label TEXT]",
   restore: "restore --job DIR --round N [--dry-run] [--file PATH]...",
   deps: "deps --job DIR [--add <jobDir>]... [--remove <jobDir>]...",
+  reply: 'reply --job DIR --id q-<n> --text "<answer>" [--choice "<option>"] [--owner-quote "<owner\'s words>"]',
 };
 
 /**
