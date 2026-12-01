@@ -695,6 +695,7 @@ export function loadStandalone(options: {
   initialState?: unknown;
   contextMenuActions?: string[];
   popout?: boolean;
+  search?: string;
   localStorage?: Record<string, string>;
   initialBridgeReport?: unknown;
   webglAddon?: unknown;
@@ -867,7 +868,7 @@ export function loadStandalone(options: {
       return confirmAnswer;
     },
     document: documentStub,
-    location: { search: options.popout ? '?mode=popout' : '', href: 'file:///standalone.html', origin: 'file://' },
+    location: { search: options.search ?? (options.popout ? '?mode=popout' : ''), href: 'file:///standalone.html', origin: 'file://' },
     innerWidth: 1440,
     innerHeight: 900,
     addEventListener: (type: string, listener: (event: KeyEventLike) => boolean | void) => {
@@ -1065,6 +1066,15 @@ export function loadStandalone(options: {
     vm.runInContext(fs.readFileSync(webglLruPath, 'utf8'), context, { filename: 'terminal-webgl-lru.js' });
     if (windowStub.TerminalWebglLru) {
       (context as unknown as Record<string, unknown>).TerminalWebglLru = windowStub.TerminalWebglLru;
+    }
+  }
+
+  const pendingQueuePath = path.join(RENDERER_DIR, 'terminal-pending-queue.js');
+  if (fs.existsSync(pendingQueuePath)) {
+    vm.runInContext(fs.readFileSync(pendingQueuePath, 'utf8'), context, { filename: 'terminal-pending-queue.js' });
+    for (const name of ['TerminalPendingQueue', 'DEFAULT_MAX_PENDING_CHARS', 'ACTIVITY_TRUNCATION_THRESHOLD_CHARS']) {
+      const value = (windowStub as unknown as Record<string, unknown>)[name];
+      if (value !== undefined) (context as unknown as Record<string, unknown>)[name] = value;
     }
   }
 

@@ -1853,6 +1853,8 @@ function releaseTerminalPane(id, item) {
     }
   } catch {}
   item.writeTarget = null;
+  try { item.pendingQueue?.clear?.(); } catch {}
+  item.onDeltaFlushDone = null;
   try { item.fileLinksProvider?.dispose(); } catch {}
   try { item.webLinksAddon?.dispose(); } catch {}
   releasePaneWebgl(item);
@@ -2970,6 +2972,24 @@ async function resolveHydrationSnapshot(sessionId, providedSnapshot, providedSeq
   return { snapshot: providedSnapshot || '', snapshotSeq: providedSeq || 0, authoritative: false };
 }
 
+const TERMINAL_SWITCH_SLOW_MS = 100;
+const ACTIVITY_TRUNCATION_CHARS =
+  (typeof window.ACTIVITY_TRUNCATION_THRESHOLD_CHARS === 'number' && window.ACTIVITY_TRUNCATION_THRESHOLD_CHARS > 0)
+    ? window.ACTIVITY_TRUNCATION_THRESHOLD_CHARS
+    : 4095;
+
+function createPanePendingQueue() {
+  return typeof window.TerminalPendingQueue === 'function' ? new window.TerminalPendingQueue() : null;
+}
+
+function logTerminalSwitchTiming(sessionId, path, startMs, detail) {
+  const elapsedMs = Math.max(0, performance.now() - startMs);
+  if (!__terminalBench && elapsedMs <= TERMINAL_SWITCH_SLOW_MS) return;
+  const ms = Math.round(elapsedMs * 10) / 10;
+  const suffix = detail ? ` ${detail}` : '';
+  console.debug(`[terminal-switch] session=${sessionId} path=${path} ms=${ms}${suffix}`);
+}
+
 async function atomicHydratePane(item, sessionId, providedSnapshot, providedSeq) {
   if (!item || !item.term || item.released) return;
   item.hydrationEpoch += 1;
@@ -2993,6 +3013,10 @@ async function atomicHydratePane(item, sessionId, providedSnapshot, providedSeq)
         window.globalTerminalWriteDispatcher.cancel(item.writeTarget);
       }
     } catch {}
+    // Clear before awaiting writeTermAsync so chunks arriving while the snapshot
+    // writes still mark pendingQueue invalidated instead of being wiped afterward.
+    try { item.pendingQueue?.clear?.(); } catch {}
+    item.onDeltaFlushDone = null;
 
     // Ensure terminal is sized to its container before resetting and writing snapshot
     try {
@@ -4246,6 +4270,16 @@ function attachFileLinksProvider(term, currentSessionId) {
   }
 }
 
+function notifyDeltaFlushComplete(item) {
+  if (!item || typeof item.onDeltaFlushDone !== 'function') return;
+  if (item.writeTarget && (item.writeTarget.isWriting || item.writeTarget.writeQueue.length > 0)) {
+    return;
+  }
+  const done = item.onDeltaFlushDone;
+  item.onDeltaFlushDone = null;
+  try { done(); } catch {}
+}
+
 function writeToTerminalPane(item, chunk) {
   if (!item || !chunk) return;
   const target = getWriteTargetFor(item);
@@ -4266,6 +4300,7 @@ function writeToTerminalPane(item, chunk) {
         scheduleCoalescedAck(item.id, item.sessionGeneration || 0, item.pendingWriteAckSeq);
         item.lastAckedSeq = item.pendingWriteAckSeq;
       }
+      notifyDeltaFlushComplete(item);
     });
   } catch {
     try {
@@ -4275,6 +4310,7 @@ function writeToTerminalPane(item, chunk) {
         item.lastAckedSeq = item.pendingWriteAckSeq;
       }
     } catch {}
+    notifyDeltaFlushComplete(item);
   }
 }
 
@@ -4299,6 +4335,7 @@ function getWriteTargetFor(item) {
       scheduleCoalescedAck(item.id, item.sessionGeneration || 0, item.pendingWriteAckSeq);
       item.lastAckedSeq = item.pendingWriteAckSeq;
     }
+    notifyDeltaFlushComplete(item);
   }, () => handleWriteQueueOverflow(item));
   return item.writeTarget;
 }
@@ -4490,6 +4527,8 @@ function getOrCreateTerminalPane(sessionId, snapshot, snapshotSeq = 0, isAuthori
     isUserScrolledUp: false,
     isProgrammaticScroll: false,
     needsRehydrate: false,
+    pendingQueue: createPanePendingQueue(),
+    onDeltaFlushDone: null,
   };
   paneEl.addEventListener('focusin', () => {
     focusMainPane();
@@ -4581,13 +4620,51 @@ function syncTerminalPool(allSessions, currentActiveId, snapshot, snapshotThroug
       }
       item.isProgrammaticScroll = true;
       if (item.needsRehydrate) {
-        // Writes were gated while hidden and lastRenderedSeq already advanced
-        // past them, so delta resync would silently drop data — snapshot
-        // re-hydrate is the only correct recovery.
+        // Hidden panes buffer contiguous output in pendingQueue; replay only the
+        // missing delta without term.reset() unless overflow, gap, or truncation
+        // requires falling back to atomicHydratePane.
+        const switchStartMs = performance.now();
         item.needsRehydrate = false;
-        item.syncState = 'READY';
-        hideDegradedBanner(item);
-        atomicHydratePane(item, id);
+        const drained = item.pendingQueue ? item.pendingQueue.drain(item.lastRenderedSeq || 0) : null;
+        const canApplyDelta = Boolean(
+          drained &&
+          drained.ok &&
+          item.hasAuthoritativeState &&
+          item.activeHydratingEpoch === null &&
+          item.syncState === 'READY'
+        );
+        if (canApplyDelta) {
+          hideDegradedBanner(item);
+          if (drained.throughSeq > (item.lastRenderedSeq || 0)) {
+            item.lastRenderedSeq = drained.throughSeq;
+            item.pendingWriteAckSeq = drained.throughSeq;
+          }
+          if (drained.data.length > 0) {
+            item.onDeltaFlushDone = () => {
+              if (!item.released) {
+                logTerminalSwitchTiming(id, 'delta', switchStartMs, `chars=${drained.data.length}`);
+              }
+            };
+            writeToTerminalPane(item, drained.data);
+          } else {
+            if (drained.throughSeq > 0) {
+              scheduleCoalescedAck(id, item.sessionGeneration || 0, drained.throughSeq);
+              if (drained.throughSeq > (item.lastAckedSeq || 0)) {
+                item.lastAckedSeq = drained.throughSeq;
+              }
+            }
+            logTerminalSwitchTiming(id, 'delta', switchStartMs, 'chars=0');
+          }
+        } else {
+          item.syncState = 'READY';
+          hideDegradedBanner(item);
+          const fallbackReason = drained ? drained.reason : 'no-queue';
+          void atomicHydratePane(item, id).finally(() => {
+            if (!item.released) {
+              logTerminalSwitchTiming(id, 'full', switchStartMs, `reason=${fallbackReason}`);
+            }
+          });
+        }
       }
       const doRefit = () => {
         try {
@@ -9970,7 +10047,7 @@ api?.onTerminalSession((state) => {
 // time it is activated. An active pane on an activity chunk still applies it:
 // main suppresses by surface visibility, which can lag a local activation by a
 // projection push, and the live write is always the cheaper recovery.
-function handleIncomingTerminalChunk({ sessionId, data, seq, generation, fromSeq, throughSeq }) {
+function handleIncomingTerminalChunk({ sessionId, data, seq, generation, fromSeq, throughSeq }, isActivity = false) {
   __terminalBench?.record('T1', { sessionId, seq, len: data ? data.length : 0 });
   const chunkSeq = typeof seq === 'number' ? seq : 0;
   const chunkGen = typeof generation === 'number' ? generation : 0;
@@ -9997,6 +10074,7 @@ function handleIncomingTerminalChunk({ sessionId, data, seq, generation, fromSeq
     const end = (typeof throughSeq === 'number' && throughSeq > 0) ? throughSeq : chunkSeq;
     if (pooled) {
       pooled.needsRehydrate = true;
+      try { pooled.pendingQueue?.invalidate?.('invalidated'); } catch {}
       if (chunkGen > 0) pooled.sessionGeneration = chunkGen;
       if (end > pooled.lastRenderedSeq) pooled.lastRenderedSeq = end;
       scheduleCoalescedAck(sessionId, pooled.sessionGeneration || 0, pooled.lastRenderedSeq);
@@ -10019,27 +10097,49 @@ function handleIncomingTerminalChunk({ sessionId, data, seq, generation, fromSeq
   }
 
   if (!item.paneEl.classList.contains('active')) {
-    // Hidden pane: skip the xterm parse/paint entirely. Still advance the
-    // rendered cursor and ACK so the main-process subscriber is not pruned;
-    // the next activation rehydrates from a snapshot via needsRehydrate.
+    // Hidden pane: skip xterm parsing/painting while buffering contiguous chunks
+    // in pendingQueue (capped at 1 MiB chars). Keep lastRenderedSeq at what
+    // xterm actually rendered so activation can replay only the missing delta
+    // without term.reset(), while still advancing lastAckedSeq so daemon
+    // backpressure and subscriber retention stay unchanged.
     item.needsRehydrate = true;
+    let generationChanged = false;
     if (chunkGen > 0) {
       if (item.sessionGeneration > 0 && chunkGen !== item.sessionGeneration) {
+        generationChanged = true;
         item.lastRenderedSeq = 0;
+        item.lastAckedSeq = 0;
         item.liveQueue = [];
+        try { item.pendingQueue?.invalidate?.('generation'); } catch {}
       }
       item.sessionGeneration = chunkGen;
     }
+    if (!generationChanged && item.pendingQueue) {
+      if (item.activeHydratingEpoch !== null || item.syncState !== 'READY' || !item.hasAuthoritativeState) {
+        item.pendingQueue.invalidate('invalidated');
+      } else {
+        const chunkData = typeof data === 'string' ? data : '';
+        const truncated = Boolean(isActivity && chunkData.length >= ACTIVITY_TRUNCATION_CHARS);
+        item.pendingQueue.enqueue({
+          seq: chunkSeq,
+          fromSeq,
+          throughSeq,
+          generation: chunkGen,
+          data: chunkData,
+          truncated,
+        });
+      }
+    }
     const end = (typeof throughSeq === 'number' && throughSeq > 0) ? throughSeq : chunkSeq;
-    if (end > item.lastRenderedSeq) item.lastRenderedSeq = end;
-    scheduleCoalescedAck(sessionId, item.sessionGeneration || 0, item.lastRenderedSeq);
+    if (end > (item.lastAckedSeq || 0)) item.lastAckedSeq = end;
+    scheduleCoalescedAck(sessionId, item.sessionGeneration || 0, Math.max(item.lastAckedSeq || 0, item.lastRenderedSeq || 0));
     return;
   }
 
   processIncomingChunk(item, chunk, false);
 }
-api?.onTerminalData(handleIncomingTerminalChunk);
-api?.onTerminalActivity?.(handleIncomingTerminalChunk);
+api?.onTerminalData((payload) => handleIncomingTerminalChunk(payload, false));
+api?.onTerminalActivity?.((payload) => handleIncomingTerminalChunk(payload, true));
 async function bootstrapTerminalState() {
   let initialCwd = undefined;
   try {

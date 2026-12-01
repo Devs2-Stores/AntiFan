@@ -10,4 +10,5 @@ module.exports = Object.freeze([
   Object.freeze({ file: 'session-activity.js', globals: ['SessionActivityTracker', 'sessionActivityLevel'] }),
   Object.freeze({ file: 'terminal-file-links.js', globals: ['findTerminalFileLinks', 'findTerminalFileLinkRanges'] }),
   Object.freeze({ file: 'markdown-render.js', globals: ['renderMarkdown', 'resolveMarkdownPath', 'markdownAssetUrl'], scoped: true }),
+  Object.freeze({ file: 'terminal-pending-queue.js', globals: ['TerminalPendingQueue', 'DEFAULT_MAX_PENDING_CHARS', 'ACTIVITY_TRUNCATION_THRESHOLD_CHARS'], scoped: true }),
 ]);
