@@ -23,6 +23,7 @@ const NEW_TOOLS = [
   'anti.perf.lighthouse',
   'anti.perf.lighthouse_result',
   'anti.diagnostics.memory',
+  'anti.browser.extract',
 ];
 
 test('every new probe tool is advertised once and maps to its own bridge capability', () => {
@@ -281,4 +282,24 @@ test('terminal rows advertise multi-session wait and scoped project removal', ()
   assert.equal(wait.sessionIds?.type, 'array');
   assert.deepEqual([...row('terminal.wait')[3]], []);
   assert.equal(properties('terminal.close').removeMintedProject?.type, 'boolean');
+});
+
+test('anti.browser.extract is read-safe, uses ambient tabId, and requires one extraction target via anyOf', () => {
+  const found = row('anti.browser.extract');
+  assert.ok(found, 'anti.browser.extract is advertised');
+  assert.equal(proxy.READ_SAFE_CAPABILITIES['anti.browser.extract'], true);
+  assert.equal(proxy.ambientTargetFieldFor('anti.browser.extract'), 'tabId');
+  const props = found[2];
+  for (const key of ['fields', 'list', 'table', 'fetchJson', 'strict', 'maxBytes', 'timeoutMs', 'tabId', 'paneId']) {
+    assert.ok(key in props, `anti.browser.extract advertises ${key}`);
+  }
+  assert.deepEqual(found[3], []);
+  assert.deepEqual(found[4], {
+    anyOf: [
+      { required: ['fields'] },
+      { required: ['list'] },
+      { required: ['table'] },
+      { required: ['fetchJson'] },
+    ],
+  });
 });
