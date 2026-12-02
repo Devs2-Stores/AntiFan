@@ -1,0 +1,44 @@
+export const QUEUE_SCHEMA: string;
+export const EVENT_SCHEMA: string;
+export const INBOX_SCHEMA: string;
+export const DEFAULT_POLL_MS: number;
+export const DEFAULT_TTL_MS: number;
+export const DEFAULT_RAMP_UP_RESERVE_MS: number;
+export const TICKET_ID_RE: RegExp;
+export function isTicketId(value: unknown): value is string;
+export function queueDirOf(options?: Record<string, unknown>): string;
+export function queueFileOf(options?: Record<string, unknown>): string;
+export function eventsFileOf(options?: Record<string, unknown>): string;
+export function leaderInboxFileOf(dataRoot: string, leaderId: string): string | null;
+export function readQueueEvents(options?: Record<string, unknown>): Array<Record<string, unknown>>;
+export function readSpawnQueueSnapshot(options?: Record<string, unknown>): {
+  schema: string;
+  queueFile: string;
+  count: number;
+  totalPending: number;
+  spawningCount: number;
+  inFlightReservedMb: number;
+  pending: Array<Record<string, unknown>>;
+  spawning: Array<Record<string, unknown>>;
+  recent: Array<Record<string, unknown>>;
+};
+export class SpawnQueue {
+  constructor(options?: Record<string, unknown>);
+  readonly queueDir: string;
+  readonly queueFile: string;
+  readonly eventsFile: string;
+  readonly hasActiveTimer: boolean;
+  registerExecutor(source: string, fn: (ticket: Record<string, unknown>, probe: Record<string, unknown>) => unknown): () => void;
+  recoverAndArmIfNeeded(): number;
+  syncTimerState(): void;
+  enqueue(request: Record<string, unknown>): Record<string, unknown>;
+  cancel(ticketId: string, reason?: string): Record<string, unknown>;
+  get(ticketId: string): Record<string, unknown> | null;
+  list(opts?: Record<string, unknown>): Record<string, unknown>;
+  getInFlightReservedMb(): number;
+  recordImmediateSpawn(kind: string, estimatedMb?: number, refId?: string | null): void;
+  kick(): Promise<Record<string, unknown>>;
+  drainOnce(opts?: { maxSpawns?: number }): Promise<Record<string, unknown>>;
+  stop(): void;
+  dispose(): Promise<void>;
+}

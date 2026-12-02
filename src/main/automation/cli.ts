@@ -29,6 +29,7 @@ const VALID_STATUSES: ReadonlySet<AutomationRunStatus> = new Set([
   'skipped_precheck',
   'timeout',
   'missed',
+  'queued',
 ]);
 
 const BOOL_FLAGS = new Set([

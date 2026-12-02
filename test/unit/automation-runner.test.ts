@@ -1,4 +1,4 @@
-import { describe, it } from 'node:test';
+import { after, before, describe, it } from 'node:test';
 import * as assert from 'node:assert/strict';
 import * as cp from 'node:child_process';
 import * as fs from 'node:fs';
@@ -7,6 +7,15 @@ import * as path from 'node:path';
 import { runCli } from '../../src/main/automation/cli';
 import { BoundedTailBuffer, runAutomation } from '../../src/main/automation/runner';
 import { AutomationStore } from '../../src/main/automation/store';
+import { setMachinePressureProbeOverride } from '../../src/main/spawn/machine-pressure-probe';
+
+before(() => {
+  setMachinePressureProbeOverride({ freeMb: 8192, totalMb: 16384, cpuPct: 10, lagMs: 2 });
+});
+
+after(() => {
+  setMachinePressureProbeOverride(null);
+});
 
 function makeTempDataRoot(prefix = 'antifan-automation-test-'): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));

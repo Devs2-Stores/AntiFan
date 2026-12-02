@@ -41,6 +41,7 @@ function gateWorld(extraEnv = {}) {
   // Restore real defaults (unset the test-helper bypass) unless overridden explicitly.
   if (!(ENV_MIN_FREE_MB in extraEnv)) delete w.env[ENV_MIN_FREE_MB];
   if (!(ENV_MAX_CPU in extraEnv)) delete w.env[ENV_MAX_CPU];
+  if (!("ANTIFAN_SPAWN_PROBE_TEST_OVERRIDE" in extraEnv)) delete w.env.ANTIFAN_SPAWN_PROBE_TEST_OVERRIDE;
   return w;
 }
 
@@ -115,10 +116,11 @@ describe("load-gate module", () => {
     );
   });
 
-  test("readLoadThresholds applies defaults, env overrides, boundary values, and rejects invalid inputs", () => {
+  test("readLoadThresholds enforces hard 2048 MB floor, env overrides above floor, and rejects invalid inputs", () => {
     const def = readLoadThresholds({});
     assert.equal(def.minFreeMb, DEFAULT_MIN_FREE_MB);
-    assert.equal(def.minFreeBytes, 1536 * MIB);
+    assert.equal(def.minFreeMb, 2048);
+    assert.equal(def.minFreeBytes, 2048 * MIB);
     assert.equal(def.minFreeSource, "default");
     assert.equal(def.maxCpuPct, DEFAULT_MAX_CPU_PCT);
     assert.equal(def.maxCpuSource, "default");
@@ -127,16 +129,22 @@ describe("load-gate module", () => {
     assert.equal(empty.minFreeMb, DEFAULT_MIN_FREE_MB);
     assert.equal(empty.maxCpuPct, DEFAULT_MAX_CPU_PCT);
 
-    const custom = readLoadThresholds({ [ENV_MIN_FREE_MB]: "2048", [ENV_MAX_CPU]: "85.5" });
-    assert.equal(custom.minFreeMb, 2048);
-    assert.equal(custom.minFreeBytes, 2048 * MIB);
-    assert.equal(custom.minFreeSource, "env");
-    assert.equal(custom.maxCpuPct, 85.5);
-    assert.equal(custom.maxCpuSource, "env");
+    const raised = readLoadThresholds({ [ENV_MIN_FREE_MB]: "3072", [ENV_MAX_CPU]: "85.5" });
+    assert.equal(raised.minFreeMb, 3072);
+    assert.equal(raised.minFreeBytes, 3072 * MIB);
+    assert.ok(raised.minFreeSource === "env" || raised.minFreeSource === "env-legacy");
+    assert.equal(raised.maxCpuPct, 85.5);
+    assert.ok(raised.maxCpuSource === "env" || raised.maxCpuSource === "env-legacy");
 
-    const disabled = readLoadThresholds({ [ENV_MIN_FREE_MB]: "0", [ENV_MAX_CPU]: "100" });
-    assert.equal(disabled.minFreeMb, 0);
-    assert.equal(disabled.maxCpuPct, 100);
+    // Hard 2048 MB reserve floor cannot be lowered via env config.
+    const clamped = readLoadThresholds({ [ENV_MIN_FREE_MB]: "0", [ENV_MAX_CPU]: "100" });
+    assert.equal(clamped.minFreeMb, 2048);
+    assert.equal(clamped.reserveClamped, true);
+    assert.equal(clamped.maxCpuPct, 100);
+
+    // Code-only test override permits below-floor only when explicitly requested.
+    const testOnly = readLoadThresholds({ [ENV_MIN_FREE_MB]: "0", [ENV_MAX_CPU]: "100" }, { allowBelowFloorForTest: true });
+    assert.equal(testOnly.minFreeMb, 0);
 
     for (const bad of [
       { [ENV_MIN_FREE_MB]: "-1" },
@@ -219,7 +227,7 @@ describe("load-gate module", () => {
     assert.equal(readCommitInfo({ commitFile: null, platform: "darwin" }), null);
   });
 
-  test("measureLoad takes two CPU samples spaced by sleep(1000) alongside freemem and commit", async () => {
+  test("measureLoad takes two fast CPU samples alongside freemem and commit", async () => {
     const sleeps = [];
     let cpuCalls = 0;
     const snapshots = [
@@ -242,22 +250,23 @@ describe("load-gate module", () => {
     assert.equal(reading.totalMb, 16384);
     assert.equal(reading.cpuPct, 35);
     assert.equal(reading.cpuCores, 2);
-    assert.equal(reading.cpuSampleMs, 1000);
+    assert.equal(reading.cpuSampleMs, DEFAULT_CPU_SAMPLE_MS);
     assert.deepEqual(reading.commit, { source: "injected", availMb: 8192 });
     assert.equal(reading.sampledAt, 123456);
   });
 
-  test("evaluateLoad and checkLoadAdmission enforce exact RAM and CPU boundaries", async () => {
+  test("evaluateLoad and checkLoadAdmission enforce exact 2048 MB reserve + worker estimate and CPU boundaries", async () => {
     const thresholds = readLoadThresholds({});
-    assert.equal(evaluateLoad({ freeBytes: 1536 * MIB, cpuPct: 90.0 }, thresholds).ok, true);
+    // Default worker estimate (agy = 600 MB) + 2048 MB reserve = 2648 MB required free RAM
+    assert.equal(evaluateLoad({ freeBytes: 2648 * MIB, cpuPct: 90.0 }, thresholds).ok, true);
 
-    const lowRam = evaluateLoad({ freeBytes: 1536 * MIB - 1, cpuPct: 50.0 }, thresholds);
+    const lowRam = evaluateLoad({ freeBytes: 2647 * MIB, cpuPct: 50.0 }, thresholds);
     assert.equal(lowRam.ok, false);
     assert.equal(lowRam.ramLow, true);
     assert.equal(lowRam.cpuHigh, false);
-    assert.match(lowRam.reasons[0], /free RAM .* \(1535 MB\) < .* \(1536 MB\) floor/);
+    assert.match(lowRam.reasons[0], /2048 MB reserve floor/);
 
-    const highCpu = evaluateLoad({ freeBytes: 3000 * MIB, cpuPct: 90.1 }, thresholds);
+    const highCpu = evaluateLoad({ freeBytes: 4096 * MIB, cpuPct: 90.1 }, thresholds);
     assert.equal(highCpu.ok, false);
     assert.equal(highCpu.ramLow, false);
     assert.equal(highCpu.cpuHigh, true);
@@ -309,28 +318,39 @@ describe("leader-job load command and dispatch gate", () => {
     assert.equal(overRes.last.breached.cpuHigh, true);
   });
 
-  test("dispatch refuses work round with exit 9 and next: hint when free RAM < 1.5 GB", async () => {
+  test("dispatch queues work round by default when free RAM is below 2048 MB reserve floor, and --no-queue refuses with exit 9 + canQueue:true", async () => {
     const w = gateWorld();
     const j = initJob(w, "ram-gate");
     const prompt = makePrompt(w, j);
-    const res = await runMain(w, ["dispatch", "--job", j.dir, "--worker", "terminal-7", "--prompt", prompt], {
+    const queued = await runMain(w, ["dispatch", "--job", j.dir, "--worker", "terminal-7", "--prompt", prompt], {
       probe: async () => ({ freeBytes: 1024 * MIB, totalBytes: 16 * GIB, cpuPct: 25.0, commit: { source: "injected", availMb: 4096 } }),
     });
-    assert.equal(res.code, EXIT.STALLED);
-    assert.equal(res.last.code, 9);
-    assert.equal(res.last.event, "load-refused");
-    assert.match(res.stderr, /error: host overloaded: free RAM .* \(1024 MB\) < .* \(1536 MB\) floor/);
-    assert.match(res.stderr, /next: wait for running workers to settle .* or close idle workers .*--force-load --reason/);
+    assert.equal(queued.code, EXIT.OK, queued.stderr);
+    assert.equal(queued.last.queued, true);
+    assert.match(String(queued.last.ticketId), /^sq-/);
+    assert.equal(queued.last.position, 1);
+    assert.ok(Array.isArray(queued.last.reasons) && queued.last.reasons.some((r) => /2048 MB reserve floor/.test(r)));
+    assert.equal(j.job().rounds.length, 0, "queued dispatch must not append a round before spawn");
+
+    // Explicit --no-queue fails fast with exit 9 and advertises canQueue:true
+    const refused = await runMain(w, ["dispatch", "--job", j.dir, "--worker", "terminal-7", "--prompt", prompt, "--no-queue"], {
+      probe: async () => ({ freeBytes: 1024 * MIB, totalBytes: 16 * GIB, cpuPct: 25.0, commit: { source: "injected", availMb: 4096 } }),
+    });
+    assert.equal(refused.code, EXIT.STALLED);
+    assert.equal(refused.last.code, 9);
+    assert.equal(refused.last.event, "load-refused");
+    assert.equal(refused.last.canQueue, true);
+    assert.match(refused.stderr, /2048 MB reserve floor/);
     assert.equal(j.job().rounds.length, 0, "refused dispatch must not append a round");
   });
 
-  test("dispatch refuses work round with exit 9 when 2-sample CPU average > 90%", async () => {
+  test("dispatch queues on CPU > 90% by default and refuses with exit 9 on --no-queue", async () => {
     const w = gateWorld();
     const j = initJob(w, "cpu-gate");
     const prompt = makePrompt(w, j);
     let call = 0;
     const snaps = [cpuSnap([[0, 0, 0]]), cpuSnap([[820, 120, 60]])]; // 94.0%
-    const res = await runMain(w, ["dispatch", "--job", j.dir, "--worker", "terminal-7", "--prompt", prompt], {
+    const res = await runMain(w, ["dispatch", "--job", j.dir, "--worker", "terminal-7", "--prompt", prompt, "--no-queue"], {
       probe: {
         freemem: () => 4 * GIB,
         totalmem: () => 16 * GIB,
@@ -342,20 +362,22 @@ describe("leader-job load command and dispatch gate", () => {
     assert.equal(call, 2);
     assert.equal(res.code, EXIT.STALLED);
     assert.equal(res.last.code, 9);
+    assert.equal(res.last.canQueue, true);
     assert.match(res.stderr, /CPU 94\.0% > 90% ceiling/);
     assert.equal(j.job().rounds.length, 0);
   });
 
-  test("dispatch refuses followup round (even to a live OMP session) when host is overloaded", async () => {
+  test("dispatch queues or refuses followup round (even to a live OMP session) when host is overloaded", async () => {
     const w = gateWorld();
     const j = initJob(w, "followup-gate");
     writeRun(w, "terminal-7", { state: "idle", ompSessionId: "omp-live" });
     const prompt = makePrompt(w, j);
-    const res = await runMain(w, ["dispatch", "--job", j.dir, "--worker", "terminal-7", "--kind", "followup", "--prompt", prompt], {
+    const res = await runMain(w, ["dispatch", "--job", j.dir, "--worker", "terminal-7", "--kind", "followup", "--prompt", prompt, "--no-queue"], {
       probe: async () => ({ freeBytes: 900 * MIB, totalBytes: 16 * GIB, cpuPct: 92.0, commit: null }),
     });
     assert.equal(res.code, EXIT.STALLED);
     assert.equal(res.last.event, "load-refused");
+    assert.equal(res.last.canQueue, true);
     assert.equal(j.job().rounds.length, 0);
   });
 
@@ -416,15 +438,15 @@ describe("leader-job load command and dispatch gate", () => {
     assert.equal(cls.code, EXIT.OK, cls.stderr);
   });
 
-  test("env thresholds customize dispatch admission and invalid env values fail with exit 2", async () => {
+  test("env thresholds customize dispatch admission (clamped at >= 2048 MB) and invalid env values fail with exit 2", async () => {
     const w = gateWorld();
     const j = initJob(w, "env-thresholds");
     const prompt = makePrompt(w, j);
 
-    // 2000 MB free, 80% CPU passes default (1536 MB / 90%), but fails 2500 MB / 75%
-    const refused = await runMain(w, ["dispatch", "--job", j.dir, "--worker", "terminal-7", "--prompt", prompt], {
+    // 3000 MB free, 80% CPU fails raised 2500 MB reserve + 600 MB est = 3100 MB and 75% CPU ceiling
+    const refused = await runMain(w, ["dispatch", "--job", j.dir, "--worker", "terminal-7", "--prompt", prompt, "--no-queue"], {
       envOverride: { [ENV_MIN_FREE_MB]: "2500", [ENV_MAX_CPU]: "75" },
-      probe: async () => ({ freeBytes: 2000 * MIB, totalBytes: 16 * GIB, cpuPct: 80.0, commit: null }),
+      probe: async () => ({ freeBytes: 3000 * MIB, totalBytes: 16 * GIB, cpuPct: 80.0, commit: null }),
     });
     assert.equal(refused.code, EXIT.STALLED);
     assert.equal(refused.last.thresholds.minFreeMb, 2500);
@@ -437,14 +459,15 @@ describe("leader-job load command and dispatch gate", () => {
     assert.equal(badEnv.code, EXIT.USAGE);
     assert.match(badEnv.stderr, /ANTIFAN_LEADER_MAX_CPU/);
 
+    // Attempting to lower reserve below 2048 MB via env is clamped up to 2048 MB.
     const admitted = await runMain(w, ["dispatch", "--job", j.dir, "--worker", "terminal-7", "--prompt", prompt], {
       envOverride: { [ENV_MIN_FREE_MB]: "1800", [ENV_MAX_CPU]: "85" },
-      probe: async () => ({ freeBytes: 2000 * MIB, totalBytes: 16 * GIB, cpuPct: 80.0, commit: { source: "injected", availMb: 5000 } }),
+      probe: async () => ({ freeBytes: 3000 * MIB, totalBytes: 16 * GIB, cpuPct: 80.0, commit: { source: "injected", availMb: 5000 } }),
     });
     assert.equal(admitted.code, EXIT.OK, admitted.stderr);
-    assert.equal(admitted.last.load.freeMb, 2000);
+    assert.equal(admitted.last.load.freeMb, 3000);
     assert.equal(admitted.last.load.cpuPct, 80);
-    assert.equal(admitted.last.load.thresholds.minFreeMb, 1800);
+    assert.equal(admitted.last.load.thresholds.minFreeMb, 2048);
     assert.equal(admitted.last.load.thresholds.maxCpuPct, 85);
   });
 });

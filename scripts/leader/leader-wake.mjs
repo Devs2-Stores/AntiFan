@@ -71,6 +71,9 @@ const EXTRA_WAKE_KINDS = new Set([
   "worker-no-omp",
   "idle-without-report",
   "overlap",
+  "spawned",
+  "spawn_failed",
+  "spawn_expired",
 ]);
 
 const fwd = (p) => String(p).replace(/\\/g, "/");
@@ -294,6 +297,14 @@ function formatEventItem(ev) {
   }
   if (kind === "stalled" || kind === "stale" || kind === "worker-stale") {
     return `${subject} stalled`;
+  }
+  if (kind === "spawned") {
+    const sid = sanitizeInline(ev.terminal || ev.result?.sessionId || ev.ticketId || "");
+    return `${subject} spawned${sid ? ` (${sid})` : ""}`;
+  }
+  if (kind === "spawn_failed" || kind === "spawn_expired") {
+    const tid = sanitizeInline(ev.ticketId || "");
+    return `${subject} ${kind}${tid ? ` (${tid})` : ""}`;
   }
   const extra = ev.status ? ` (${sanitizeInline(ev.status)})` : ev.rawKind && ev.rawKind !== "escalation" && ev.rawKind !== kind ? ` (${sanitizeInline(ev.rawKind)})` : "";
   return `${subject} escalation${extra}`;

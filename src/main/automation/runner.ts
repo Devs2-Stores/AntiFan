@@ -18,6 +18,12 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import { AutomationStore } from './store';
 import {
+  probeMachinePressure,
+  type MachinePressureProbeOptions,
+  type MachinePressureVerdict,
+} from '../spawn/machine-pressure-probe';
+import { getSharedSpawnQueue, type ISpawnQueue } from '../spawn/spawn-queue';
+import {
   DEFAULT_OUTPUT_TAIL_BYTES,
   DEFAULT_PRECHECK_TIMEOUT_SEC,
   type AutomationRunRecord,
@@ -257,6 +263,14 @@ export interface RunAutomationOptions {
   maxTailBytes?: number;
   /** Custom environment variables passed to spawned commands. */
   env?: NodeJS.ProcessEnv;
+  /** Optional pressure probe override (defaults to shared `probeMachinePressure`). */
+  probePressure?: (opts: MachinePressureProbeOptions) => Promise<MachinePressureVerdict>;
+  /** Optional durable spawn queue override (defaults to `getSharedSpawnQueue`). */
+  spawnQueue?: ISpawnQueue;
+  /** Internal/test flag: skip the machine pressure gate (set by the queue executor once admitted). */
+  skipSpawnGate?: boolean;
+  /** When true (default), enqueue into the FIFO spawn queue under host pressure instead of failing. */
+  queueOnPressure?: boolean;
 }
 
 export async function runAutomation(
@@ -276,6 +290,77 @@ export async function runAutomation(
   const runId = crypto.randomUUID();
   const startMs = Date.now();
   const startedAt = new Date(startMs).toISOString();
+
+  if (options.skipSpawnGate !== true) {
+    const queue = options.spawnQueue ?? getSharedSpawnQueue();
+    const probeFn = options.probePressure ?? probeMachinePressure;
+    const probe = await probeFn({
+      workerKind: 'automation',
+      inFlightReservedMb: queue.getInFlightReservedMb(),
+    });
+    if (!probe.ok) {
+      const endMs = Date.now();
+      if (options.queueOnPressure !== false) {
+        const enq = queue.enqueue({
+          source: 'automation',
+          kind: 'automation',
+          dedupeKey: `automation:${automation.id}`,
+          label: automation.name,
+          reasons: probe.reasons,
+          probe,
+          payload: {
+            automationId: automation.id,
+            trigger,
+            skipPrecheck,
+            maxTailBytes,
+          },
+        });
+        const queuedRecord: AutomationRunRecord = {
+          runId,
+          automationId: automation.id,
+          automationName: automation.name,
+          trigger,
+          startedAt,
+          endedAt: new Date(endMs).toISOString(),
+          durationMs: Math.max(0, endMs - startMs),
+          exitCode: null,
+          signal: null,
+          status: 'queued',
+          stdoutTail: '',
+          stderrTail: '',
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          precheckRan: false,
+          ticketId: enq.ticketId,
+          queuePosition: enq.position,
+          error: `Queued (ticket ${enq.ticketId}, position ${enq.position}): ${probe.reasons.join('; ')}`,
+        };
+        store.appendRun(queuedRecord);
+        return queuedRecord;
+      }
+      const blockedRecord: AutomationRunRecord = {
+        runId,
+        automationId: automation.id,
+        automationName: automation.name,
+        trigger,
+        startedAt,
+        endedAt: new Date(endMs).toISOString(),
+        durationMs: Math.max(0, endMs - startMs),
+        exitCode: null,
+        signal: null,
+        status: 'failed',
+        stdoutTail: '',
+        stderrTail: '',
+        stdoutTruncated: false,
+        stderrTruncated: false,
+        precheckRan: false,
+        error: `Blocked by host pressure (pass queueOnPressure:true to enqueue): ${probe.reasons.join('; ')}`,
+      };
+      store.appendRun(blockedRecord);
+      return blockedRecord;
+    }
+    queue.recordImmediateSpawn('automation', probe.estimatedMb, `auto-${runId}`);
+  }
 
   let precheckRan = false;
   let precheckExitCode: number | null | undefined;

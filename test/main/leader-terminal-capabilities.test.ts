@@ -488,7 +488,7 @@ describe('Leader scope of the terminal capabilities', () => {
       }
     });
 
-    it('terminal.create paces Leader worker mints: a burst past the limit and a mint on low memory are refused with a retry time, and a failed placement gives its slot back', async () => {
+    it('terminal.create paces Leader worker mints: queues by default on burst/low RAM, refuses with canQueue:true when queue:false, and a failed placement gives its slot back', async () => {
       LeaderRegistry.getInstance().setLeader('terminal-lead', true);
       let next = 0;
       let fail = false;
@@ -498,28 +498,53 @@ describe('Leader scope of the terminal capabilities', () => {
       });
       let clock = 1_000_000;
       let free = 8 * 1024 ** 3;
+      const tempQueueRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-leader-pace-q-'));
+      const prevDataRoot = process.env.ANTIFAN_DATA_ROOT;
+      process.env.ANTIFAN_DATA_ROOT = tempQueueRoot;
       try {
         const { catalogue } = build(undefined, undefined, {}, { now: () => clock, freeMemoryBytes: () => free });
         let calls = 0;
-        const create = () => catalogue.dispatch('terminal.create', { cwd: 'E:/Work/f1genz', name: `Row ${++calls}` }, ctx());
+        const create = (extra: Record<string, unknown> = {}) =>
+          catalogue.dispatch('terminal.create', { cwd: 'E:/Work/f1genz', name: `Row ${++calls}`, ...extra }, ctx());
         const limited = (reason: string) => (err: unknown): boolean =>
-          err instanceof CapabilityError && err.code === 'TERMINAL_LIMIT' && err.details?.reason === reason && err.details?.retryable === true && typeof err.details?.retryAfterMs === 'number';
+          err instanceof CapabilityError &&
+          err.code === 'TERMINAL_LIMIT' &&
+          err.details?.reason === reason &&
+          err.details?.retryable === true &&
+          err.details?.canQueue === true &&
+          typeof err.details?.retryAfterMs === 'number';
 
         fail = true;
         await assert.rejects(create, (err: unknown) => err instanceof CapabilityError && err.code === 'EXECUTION_ERROR');
         fail = false;
         await Promise.all([create(), create(), create()]);
         assert.strictEqual(next, 3, 'the failed placement used no slot, so three concurrent mints fit the burst');
-        await assert.rejects(create, limited('MINT_BURST'));
+        await assert.rejects(() => create({ queue: false }), limited('MINT_BURST'));
         assert.strictEqual(next, 3, 'a refused mint places no terminal');
 
         clock += 20_000;
         free = 1024 ** 3;
-        await assert.rejects(create, limited('LOW_MEMORY'));
+        // Default behavior queues instead of hard-refusing when RAM < 2048 MB floor.
+        const queued = (await create()) as { queued?: boolean; ticketId?: string; position?: number; reasons?: string[] };
+        assert.strictEqual(queued.queued, true, 'default low-RAM create queues instead of refusing');
+        assert.match(String(queued.ticketId), /^sq-/);
+        assert.strictEqual(queued.position, 1);
+        assert.ok(Array.isArray(queued.reasons) && queued.reasons.length > 0);
+        // Cancel queued ticket via terminal.close so queue returns to idle.
+        const cancelled = (await catalogue.dispatch('terminal.close', { sessionId: queued.ticketId }, ctx())) as { cancelled?: boolean; closed?: boolean };
+        assert.strictEqual(cancelled.cancelled, true);
+
+        // Explicit queue:false fails fast with TERMINAL_LIMIT + canQueue:true.
+        await assert.rejects(() => create({ queue: false }), limited('LOW_MEMORY'));
         free = 8 * 1024 ** 3;
         await create();
         assert.strictEqual(next, 4, 'once the window has passed and memory is back, the next mint goes through');
       } finally {
+        if (prevDataRoot === undefined) delete process.env.ANTIFAN_DATA_ROOT;
+        else process.env.ANTIFAN_DATA_ROOT = prevDataRoot;
+        try {
+          fs.rmSync(tempQueueRoot, { recursive: true, force: true });
+        } catch {}
         release();
       }
     });

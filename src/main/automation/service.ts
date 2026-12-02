@@ -5,6 +5,7 @@
 
 import { AutomationScheduler, type AutomationSchedulerOptions } from './scheduler';
 import { AutomationStore } from './store';
+import { getSharedSpawnQueue } from '../spawn/spawn-queue';
 
 let sharedStore: AutomationStore | null = null;
 let sharedScheduler: AutomationScheduler | null = null;
@@ -20,6 +21,7 @@ export function getAutomationScheduler(options?: Partial<AutomationSchedulerOpti
   if (!sharedScheduler) {
     sharedScheduler = new AutomationScheduler({
       store: getAutomationStore(),
+      spawnQueue: getSharedSpawnQueue(),
       ...options,
     });
   }

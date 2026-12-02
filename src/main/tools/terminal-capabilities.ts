@@ -39,6 +39,23 @@ import { APPROVAL_SELF_CODE } from '../../omp-hooks/theme-push-approval';
 import { THEME_PUSH_CODES } from '../../omp-hooks/theme-push-policy';
 import { recordLifecycleEvent } from '../diagnostics/main-lifecycle-log';
 import { snapshotProcessPidsCached, type ProcessPidPair } from '../process/process-tree-snapshot';
+import {
+  HARD_RESERVE_FLOOR_MB,
+  KNOWN_WORKER_KINDS,
+  probeMachinePressure,
+  type MachinePressureProbeOptions,
+  type MachinePressureVerdict,
+  type SpawnWorkerKind,
+} from '../spawn/machine-pressure-probe';
+import {
+  getSharedSpawnQueue,
+  isTicketId,
+  readSpawnQueueSnapshot,
+  type ISpawnQueue,
+  type SpawnEnqueueResult,
+  type SpawnQueueSnapshot,
+  type SpawnTicket,
+} from '../spawn/spawn-queue';
 
 /**
  * Read-only lifecycle view of a terminal record.
@@ -238,14 +255,15 @@ const IDLE_PROBE_MAX_AGE_MS = 1_500;
 /**
  * Leader worker mints in one burst window. A worker is a shell plus an agent CLI plus that CLI's MCP
  * servers, about 600 MB and several seconds of full CPU while it starts: a Leader that minted 11 at once
- * pinned the machine at 100% CPU with 1 GB of 16 GB free. Mints past the burst are refused with a retry time.
+ * pinned the machine at 100% CPU with 1 GB of 16 GB free. Mints past the burst or under the 2048 MB
+ * reserve floor enter the durable FIFO spawn queue (or refuse with TERMINAL_LIMIT + canQueue:true when queue:false).
  */
 export const LEADER_MINT_BURST = 3;
 export const LEADER_MINT_WINDOW_MS = 20_000;
-/** Below this much free physical memory a Leader may not mint another worker: one more would push the machine into paging. */
-export const LEADER_MINT_MIN_FREE_BYTES = 1536 * 1024 * 1024;
+/** Hard physical RAM reserve floor (2048 MB) untouched after accounting for the new worker's estimated footprint. */
+export const LEADER_MINT_MIN_FREE_BYTES = HARD_RESERVE_FLOOR_MB * 1024 * 1024;
 
-/** The clock and memory a Leader mint is paced against; mint times are the ones still inside the window. */
+/** The clock and burst window a Leader mint is paced against; mint times are the ones still inside the window. */
 interface LeaderMintPacing {
   burst: number;
   windowMs: number;
@@ -255,36 +273,48 @@ interface LeaderMintPacing {
   mintTimes: number[];
 }
 
-/**
- * Claim a mint slot, or refuse with TERMINAL_LIMIT (retryable) when the burst is spent or memory is short.
- * The slot is taken before the placement is awaited, so concurrent creates count against the same burst.
- */
-function claimLeaderMintSlot(pacing: LeaderMintPacing): number {
+/** Check whether the Leader burst window has room without taking a slot yet. */
+function checkLeaderBurstWindow(pacing: LeaderMintPacing): { ok: true; now: number } | { ok: false; retryAfterMs: number; count: number; reason: string } {
   const now = pacing.now();
   const times = pacing.mintTimes.filter((at) => now - at < pacing.windowMs);
   pacing.mintTimes = times;
-  const reuseHint = 'Prefer giving the next task to a worker that has finished (terminal.write), and close workers you no longer need with terminal.close';
   if (times.length >= pacing.burst) {
     const retryAfterMs = Math.max(1_000, pacing.windowMs - (now - (times[0] ?? now)));
-    throw new CapabilityError(
-      'TERMINAL_LIMIT',
-      `TERMINAL_LIMIT: ${times.length} worker terminals were minted in the last ${Math.round(pacing.windowMs / 1000)}s (limit ${pacing.burst}): each one starts an agent CLI and its MCP servers, and minting more at once stalls the machine. Call terminal.create again in ${Math.ceil(retryAfterMs / 1000)}s. ${reuseHint}`,
-      { reason: 'MINT_BURST', limit: pacing.burst, windowMs: pacing.windowMs, retryAfterMs, retryable: true }
-    );
+    return {
+      ok: false,
+      retryAfterMs,
+      count: times.length,
+      reason: `MINT_BURST: ${times.length} worker terminals were minted in the last ${Math.round(pacing.windowMs / 1000)}s (limit ${pacing.burst}); next slot in ${Math.ceil(retryAfterMs / 1000)}s`,
+    };
   }
-  const freeBytes = pacing.freeMemoryBytes();
-  if (freeBytes < pacing.minFreeBytes) {
-    const freeMb = Math.round(freeBytes / (1024 * 1024));
-    const needMb = Math.round(pacing.minFreeBytes / (1024 * 1024));
-    throw new CapabilityError(
-      'TERMINAL_LIMIT',
-      `TERMINAL_LIMIT: only ${freeMb} MB of physical memory is free (a worker needs about 600 MB, and no worker is minted below ${needMb} MB free). ${reuseHint}, then retry`,
-      { reason: 'LOW_MEMORY', freeBytes, minFreeBytes: pacing.minFreeBytes, retryAfterMs: 30_000, retryable: true }
-    );
-  }
+  return { ok: true, now };
+}
+
+function takeLeaderBurstSlot(pacing: LeaderMintPacing): number {
+  const now = pacing.now();
+  const times = pacing.mintTimes.filter((at) => now - at < pacing.windowMs);
+  pacing.mintTimes = times;
   times.push(now);
   return now;
 }
+
+/** Result returned by `terminal.create` when a spawn is queued instead of refused. */
+export interface TerminalCreateQueuedResult {
+  queued: true;
+  ticketId: string;
+  position: number;
+  reasons: string[];
+  expiresAt: number;
+  createdAt: number;
+  workerKind: SpawnWorkerKind;
+  estimatedMb?: number;
+  probe: SpawnEnqueueResult['probe'];
+  message: string;
+}
+
+export type TerminalCreateResult =
+  | { sessionId: string; ownerBound?: boolean; reused?: boolean; cwd?: string; workerOf?: string; ownerKey?: string; capsuleId?: string; minted?: { capsuleId: string }; warning?: string }
+  | TerminalCreateQueuedResult;
 
 /** Execution deadline of `terminal.wait`: the platform aborts the call when it is spent. The policy adds the ack to it. */
 export const TERMINAL_WAIT_BUDGET_MS = 30_000;
@@ -1120,24 +1150,15 @@ export const NO_PROJECT_OWNER_WARNING =
   'NO_PROJECT_OWNER: the folder belongs to no open AntiFan project, so this terminal is filed under "unassigned" and an OMP started in it may not be able to reach the AntiFan browser tools (anti.*, theme.*). Open the folder as an AntiFan project first, or give that worker a task that needs no browser tool';
 
 /**
- * A Leader's base terminal for a project folder: minted through the host's placement port and registered
- * as its worker. The registration is what makes the worker's OMP hook refuse unsafe theme commands, so a
- * terminal that cannot be registered is closed again instead of being handed back ungated.
+ * Core Leader worker placement after admission gates pass (used both for immediate create and queued drain).
  */
-async function placeLeaderWorker(
+async function executeLeaderWorkerPlacement(
   terminal: TerminalManager,
   homeId: string,
-  params: { cwd?: string; name?: string },
+  cwd: string,
+  name: string,
   pacing: LeaderMintPacing
 ): Promise<{ sessionId: string; cwd: string; workerOf: string; ownerKey?: string; capsuleId?: string; minted?: { capsuleId: string }; warning?: string }> {
-  const cwd = typeof params.cwd === 'string' ? params.cwd.trim() : '';
-  if (!cwd) {
-    throw new CapabilityError('INVALID_ARGUMENT', 'cwd is required: a Leader mints a terminal in the project folder it names');
-  }
-  if (!path.isAbsolute(cwd)) {
-    throw new CapabilityError('INVALID_ARGUMENT', `cwd "${cwd}" must be an absolute path: a Leader mints a terminal in the project folder it names, and a relative path names no project`);
-  }
-  const name = typeof params.name === 'string' ? params.name.trim().slice(0, 80) : '';
   const port = getLeaderPlacementPort();
   if (!port) {
     throw new CapabilityError(
@@ -1145,7 +1166,7 @@ async function placeLeaderWorker(
       'No Terminal Manager host is available to place a terminal in a project folder: open the Terminal Manager window, then retry'
     );
   }
-  const slot = claimLeaderMintSlot(pacing);
+  const slot = takeLeaderBurstSlot(pacing);
   // A placement that started no terminal gives its slot back.
   const releaseSlot = (): void => {
     const at = pacing.mintTimes.indexOf(slot);
@@ -1365,10 +1386,14 @@ export interface TerminalCapabilityDeps {
   maxAgentPanes?: number;
   /** The `(pid, ppid)` table `terminal.create` reads to tell an idle pane from a busy one (default: Toolhelp32 in-process on Windows, `/proc` or `ps` on POSIX, shared within 1.5 s). */
   readProcesses?: () => Promise<readonly ProcessPidPair[] | null>;
-  /** Free physical memory a Leader mint is checked against (default `os.freemem()`). */
+  /** Free physical memory a mint is checked against (default `os.freemem()`). */
   freeMemoryBytes?: () => number;
   /** Clock of the Leader mint burst window (default `Date.now`). */
   now?: () => number;
+  /** Full machine pressure probe override (default: shared `probeMachinePressure`). */
+  probePressure?: (opts: MachinePressureProbeOptions) => Promise<MachinePressureVerdict>;
+  /** Durable FIFO spawn queue override (default: lazy process-wide `getSharedSpawnQueue()`). */
+  spawnQueue?: ISpawnQueue;
 }
 
 /**
@@ -1398,6 +1423,98 @@ export function registerTerminalCapabilities(
     freeMemoryBytes: deps.freeMemoryBytes ?? os.freemem,
     mintTimes: [],
   };
+  const runPressureProbe = (opts: MachinePressureProbeOptions): Promise<MachinePressureVerdict> => {
+    if (deps.probePressure) return deps.probePressure(opts);
+    if (deps.freeMemoryBytes) {
+      return probeMachinePressure({
+        ...opts,
+        freemem: deps.freeMemoryBytes,
+        skipCpu: true,
+        skipLag: true,
+        readCommit: () => null,
+        countLiveWorkers: () => 0,
+        now: deps.now ?? Date.now,
+      });
+    }
+    return probeMachinePressure({
+      ...opts,
+      countLiveWorkers: () =>
+        terminal.listSessions(true).filter((r) => r.state !== 'exited' && r.state !== 'closed' && r.state !== 'sleeping').length,
+      now: deps.now ?? Date.now,
+    });
+  };
+  let boundQueue: ISpawnQueue | null = null;
+  const executeQueuedTerminalCreate = async (ticket: SpawnTicket): Promise<Record<string, unknown>> => {
+    const payload = ticket.payload ?? {};
+    const mode = typeof payload.mode === 'string' ? payload.mode : 'leader-worker';
+    if (mode === 'leader-worker') {
+      const burst = checkLeaderBurstWindow(leaderMintPacing);
+      if (!burst.ok) return { requeue: true, reasons: [burst.reason] };
+      const homeId = String(payload.homeId ?? ticket.leaderId ?? '');
+      const cwd = String(payload.cwd ?? '');
+      const name = typeof payload.name === 'string' ? payload.name : '';
+      return await executeLeaderWorkerPlacement(terminal, homeId, cwd, name, leaderMintPacing);
+    }
+    if (mode === 'agent-split') {
+      const homeId = String(payload.homeId ?? '');
+      const tabId = String(payload.tabId ?? '');
+      const agentOwnerKey = String(payload.agentOwnerKey ?? agentTerminalOwnerKey(tabId || undefined));
+      if (ownership && tabId && !ownership.tabAffiliation(tabId).live) {
+        throw new Error(`Target tab "${tabId}" is no longer live`);
+      }
+      const liveHeld = terminal.listSessions(true).filter(
+        (row) =>
+          row.ownerKey === agentOwnerKey &&
+          row.state !== 'exited' &&
+          row.state !== 'closed' &&
+          row.state !== 'sleeping' &&
+          (!ownership || ownership.isHomeSplit(homeId, row.id))
+      );
+      if (liveHeld.length >= maxAgentPanes) {
+        return { requeue: true, reasons: [`tab still holds ${liveHeld.length}/${maxAgentPanes} live panes`] };
+      }
+      const cwd = typeof payload.cwd === 'string' ? payload.cwd : undefined;
+      const initialCols = typeof payload.initialCols === 'number' ? payload.initialCols : undefined;
+      const initialRows = typeof payload.initialRows === 'number' ? payload.initialRows : undefined;
+      const id = await terminal.createSplitSession(homeId, cwd, initialCols, initialRows, { ownerKey: agentOwnerKey });
+      if (typeof id !== 'string' || !id) {
+        throw new Error(`No session id was issued for split under "${homeId}"`);
+      }
+      claimedUntil.set(id, Date.now() + PANE_CLAIM_AFTER_CREATE_MS);
+      const registry = LeaderRegistry.getInstance();
+      if (registry.workerOf(homeId)) {
+        registry.forget(id);
+        clearRunFilesOf(id);
+        if (!registry.inheritWorker(id, homeId)) {
+          await closeUnrecordedTerminal(() => terminal.closeSplitSession(id));
+          throw new Error(`Split "${id}" could not be recorded in Leader registry`);
+        }
+      }
+      return { sessionId: id, ownerBound: true };
+    }
+    const parentId = typeof payload.parentId === 'string' ? payload.parentId : undefined;
+    const cwd = typeof payload.cwd === 'string' ? payload.cwd : undefined;
+    const capsuleId = typeof payload.capsuleId === 'string' ? payload.capsuleId : undefined;
+    const initialCols = typeof payload.initialCols === 'number' ? payload.initialCols : undefined;
+    const initialRows = typeof payload.initialRows === 'number' ? payload.initialRows : undefined;
+    const id = parentId
+      ? await terminal.createSplitSession(parentId, cwd, initialCols, initialRows)
+      : await terminal.createSession(cwd, capsuleId, agentTerminalOwnerKey(undefined));
+    if (typeof id !== 'string' || !id) {
+      throw new Error(parentId ? `No session id issued for parent "${parentId}"` : 'No session id issued');
+    }
+    return { sessionId: id };
+  };
+  const resolveSpawnQueue = (): ISpawnQueue => {
+    if (boundQueue) return boundQueue;
+    const q = deps.spawnQueue ?? getSharedSpawnQueue({ probe: runPressureProbe, now: deps.now });
+    q.registerExecutor('terminal.create', executeQueuedTerminalCreate);
+    boundQueue = q;
+    return q;
+  };
+  if (deps.spawnQueue) {
+    resolveSpawnQueue();
+  }
   catalogue.register<{ sessionId: string; input?: string; message?: string; key?: string; keys?: string[]; force?: boolean; shell?: boolean; deliveryWaitMs?: number; waitIdleMs?: number; purpose?: string }, TerminalWriteResult>({
     name: 'terminal.write',
     description:
@@ -1848,6 +1965,7 @@ export function registerTerminalCapabilities(
       omittedOutOfScopeTerminals?: number;
       daemonOutdated?: { running: string; staged: string; message: string };
       hooksStale?: StaleHook[];
+      spawnQueue?: Pick<SpawnQueueSnapshot, 'count' | 'totalPending' | 'spawningCount' | 'inFlightReservedMb' | 'pending' | 'recent'>;
     }
   >({
     name: 'terminal.list',
@@ -1904,9 +2022,41 @@ export function registerTerminalCapabilities(
           },
         };
       };
+      const queueSummaryFor = (filter: { leaderId?: string; homeId?: string; all?: boolean }): { spawnQueue?: Pick<SpawnQueueSnapshot, 'count' | 'totalPending' | 'spawningCount' | 'inFlightReservedMb' | 'pending' | 'recent'> } => {
+        try {
+          const snap = boundQueue
+            ? boundQueue.list({ recentLimit: 10 })
+            : readSpawnQueueSnapshot({ recentLimit: 10, now: deps.now });
+          const filterTicket = (t: SpawnTicket): boolean => {
+            if (filter.all) return true;
+            if (filter.leaderId && t.leaderId === filter.leaderId) return true;
+            if (filter.homeId && String(t.payload?.homeId ?? '') === filter.homeId) return true;
+            return false;
+          };
+          const pending = snap.pending.filter(filterTicket);
+          const recent = snap.recent.filter(filterTicket);
+          if (pending.length === 0 && recent.length === 0) return {};
+          return {
+            spawnQueue: {
+              count: pending.length,
+              totalPending: snap.totalPending,
+              spawningCount: snap.spawningCount,
+              inFlightReservedMb: snap.inFlightReservedMb,
+              pending,
+              recent,
+            },
+          };
+        } catch {
+          return {};
+        }
+      };
       if (!scope.bound) {
         // A caller with no attachment carries no ownership question: every row is its to drive.
-        return { sessions: sessions.map((session) => withOwned(session, true)), activeSessionId: terminal.getActiveSessionId() };
+        return {
+          sessions: sessions.map((session) => withOwned(session, true)),
+          activeSessionId: terminal.getActiveSessionId(),
+          ...queueSummaryFor({ all: true }),
+        };
       }
       if (scope.leader) {
         // A Leader sees every live terminal of every project except its own home shell, each with the
@@ -1932,6 +2082,7 @@ export function registerTerminalCapabilities(
           ...(sessions.length - rows.length > 0 ? { omittedOutOfScopeTerminals: sessions.length - rows.length } : {}),
           ...outdatedNote(),
           ...(staleHooks.length > 0 ? { hooksStale: staleHooks } : {}),
+          ...queueSummaryFor({ all: true }),
         };
       }
       // An attachment sees the panes of its own terminal and nothing else: listing is how a caller
@@ -1944,6 +2095,7 @@ export function registerTerminalCapabilities(
         sessions: visible.map((session) => withOwned(session, true)),
         activeSessionId: visible.some((session) => session.id === activeId) ? activeId : (visible[0]?.id ?? ''),
         ...(omitted > 0 ? { omittedOutOfScopeTerminals: omitted } : {}),
+        ...queueSummaryFor({ homeId: scope.homeId }),
       };
     },
   });
@@ -1982,17 +2134,20 @@ export function registerTerminalCapabilities(
   catalogue.register<
     {
       cwd?: string;
+      name?: string;
       capsuleId?: string;
       parentId?: string;
       initialCols?: number;
       initialRows?: number;
       reuse?: boolean;
+      workerKind?: SpawnWorkerKind;
+      queue?: boolean;
     },
-    { sessionId: string; ownerBound?: boolean; reused?: boolean; cwd?: string; workerOf?: string; ownerKey?: string; capsuleId?: string; minted?: { capsuleId: string }; warning?: string }
+    TerminalCreateResult
   >({
     name: 'terminal.create',
     description:
-      'Create a new terminal split pane under the terminal you run in (never the user\'s own split). You can only ever drive the panes under your own terminal, so this is the only way to get a shell. Panes are limited per tab (default 4 live shells): when one of yours in the same folder has finished its command (its shell runs no child process) it is handed back instead of a new one, with reused:true, and it keeps its current directory, environment and scrollback; at the limit with no finished pane the call is refused with TERMINAL_LIMIT, so close panes you no longer need with terminal.close. reuse:false always asks for a new pane (still subject to the limit); reuse:true returns any live pane of yours for the folder even when it is still running a command, so use it only when you know that pane is idle. A Leader terminal (marked by the user) that passes cwd without parentId instead mints a BASE terminal in the project that owns that folder, named by `name`, and registers it as its worker; `minted: { capsuleId }` in the result means this call created the folder\'s project capsule (none existed), which terminal.close { removeMintedProject: true } can remove again when the folder is under a Leader scratch folder. Worker mints are paced: at most 3 per 20 s, and none while less than 1.5 GB of memory is free; a mint past either is refused with TERMINAL_LIMIT (retryable:true, details.retryAfterMs), so mint workers a few at a time and give new tasks to finished workers. A split minted under a terminal a Leader drives is registered as that Leader\'s worker too, so the theme-push rules that apply to the worker apply in the split',
+      'Create a new terminal split pane under the terminal you run in (never the user\'s own split). Panes are limited per tab (default 4 live shells): an idle pane of yours for the same folder is handed back with reused:true; at the limit with no idle pane pass queue:true to enqueue into the durable FIFO spawn queue (otherwise refused with TERMINAL_LIMIT + canQueue:true). A Leader terminal passing cwd without parentId mints a BASE worker terminal in that folder. Every new spawn measures host pressure first and always leaves >= 2048 MB physical RAM untouched after the worker\'s estimated footprint (agy/omp 600 MB, headless 450 MB, subagent 300 MB, automation 256 MB, shell 128 MB) plus CPU/lag/commit and burst pacing (3/20s): when the machine is short of room, terminal.create queues a durable FIFO ticket by default and returns {queued:true, ticketId, position, reasons} immediately, auto-spawning and notifying the Leader inbox once resources recover (pass queue:false to get TERMINAL_LIMIT with canQueue:true instead). Inspect queued tickets with terminal.list and cancel one with terminal.close {sessionId: ticketId}.',
     risk: 'write',
     policy: {
       effect: 'management',
@@ -2019,34 +2174,100 @@ export function registerTerminalCapabilities(
         initialCols: { type: 'number' },
         initialRows: { type: 'number' },
         reuse: { type: 'boolean', description: 'Omit: a finished pane of yours for the same folder is handed back (reused:true), otherwise a new one is created. false: always a new pane. true: any live pane of yours for the folder, even a busy one' },
+        workerKind: { type: 'string', enum: [...KNOWN_WORKER_KINDS], description: 'Worker kind for RAM estimate (default agy for Leader mint, shell for split pane)' },
+        queue: { type: 'boolean', description: 'Default true for RAM/pressure/burst limits (returns {queued:true, ticketId, position, reasons}); false refuses with TERMINAL_LIMIT + canQueue:true. For per-tab pane cap, pass true to enqueue' },
       },
     },
     execute: (
-      params: { cwd?: string; name?: string; capsuleId?: string; parentId?: string; initialCols?: number; initialRows?: number; reuse?: boolean },
+      params: { cwd?: string; name?: string; capsuleId?: string; parentId?: string; initialCols?: number; initialRows?: number; reuse?: boolean; workerKind?: SpawnWorkerKind; queue?: boolean },
       context?: CapabilityRequestContext | AuthenticatedCapabilityContext
     ) => serializeCreatePerTab(context, async () => {
+      if (params.queue !== undefined && typeof params.queue !== 'boolean') {
+        throw new CapabilityError('INVALID_ARGUMENT', 'queue must be a boolean');
+      }
+      if (params.workerKind !== undefined && (typeof params.workerKind !== 'string' || !KNOWN_WORKER_KINDS.includes(params.workerKind))) {
+        throw new CapabilityError('INVALID_ARGUMENT', `workerKind must be one of ${KNOWN_WORKER_KINDS.join(', ')}`);
+      }
       // Scope is resolved BEFORE a shell exists: a pane minted for a caller that cannot be attributed
       // to a home terminal would be an ownerless terminal inside the shared namespace.
       const scope = resolveTerminalCallerScope(ownership, context);
+      const enqueueTicket = (req: {
+        kind: SpawnWorkerKind;
+        leaderId?: string | null;
+        label?: string | null;
+        reasons: string[];
+        probe?: MachinePressureVerdict | null;
+        payload: Record<string, unknown>;
+      }): TerminalCreateQueuedResult => {
+        const q = resolveSpawnQueue();
+        const enq = q.enqueue({
+          source: 'terminal.create',
+          kind: req.kind,
+          leaderId: req.leaderId ?? null,
+          label: req.label ?? null,
+          reasons: req.reasons,
+          probe: req.probe ?? null,
+          payload: req.payload,
+        });
+        return {
+          queued: true,
+          ticketId: enq.ticketId,
+          position: enq.position,
+          reasons: enq.reasons,
+          expiresAt: enq.expiresAt,
+          createdAt: enq.createdAt,
+          workerKind: enq.kind,
+          ...(enq.estimatedMb !== undefined ? { estimatedMb: enq.estimatedMb } : {}),
+          probe: enq.probe,
+          message: `Spawn queued (ticket ${enq.ticketId}, position ${enq.position}): ${enq.reasons.join('; ')}. It will auto-spawn once >= ${HARD_RESERVE_FLOOR_MB} MB RAM stays free; inspect via terminal.list or cancel with terminal.close { sessionId: "${enq.ticketId}" }.`,
+        };
+      };
+      const inFlightMb = (): number => {
+        try {
+          return boundQueue ? boundQueue.getInFlightReservedMb() : readSpawnQueueSnapshot({ now: deps.now }).inFlightReservedMb;
+        } catch {
+          return 0;
+        }
+      };
+      const reuseHint = 'Prefer giving the next task to a worker that has finished (terminal.write), close idle workers with terminal.close, or omit queue:false (pass queue:true) to enqueue into the durable FIFO spawn queue';
+
       // ASYNC/SYNC SEAM CONVENTION:
       // TerminalManager declares a synchronous contract (`createSession(cwd?, capsuleId?): string`),
       // but the daemon-backed facade installed as the process singleton (DaemonTerminalProxy)
       // implements `createSession(cwd?, capsuleId?): Promise<string>`.
       // Callers holding a reference to the singleton MUST await `terminal.createSession(...)` (or
-      // `terminal.createSplitSession(...)`). Awaiting is correct for both shapes: it cleanly unwraps
-      // a Promise when running against DaemonTerminalProxy and resolves a bare string when running
-      // against in-process TerminalManager. Reading the return value synchronously yields an unhandled
-      // Promise object in daemon mode, which would cause this tool to respond with `{"sessionId":{}}`
-      // and lose the session identifier.
+      // `terminal.createSplitSession(...)`).
       if (!scope.bound) {
+        const workerKind: SpawnWorkerKind = params.workerKind ?? 'shell';
+        const probe = await runPressureProbe({ workerKind, inFlightReservedMb: inFlightMb() });
+        if (!probe.ok) {
+          if (params.queue !== false) {
+            return enqueueTicket({
+              kind: workerKind,
+              label: params.name ?? params.cwd ?? 'unbound-terminal',
+              reasons: probe.reasons,
+              probe,
+              payload: {
+                mode: 'unbound',
+                parentId: params.parentId,
+                cwd: params.cwd,
+                capsuleId: params.capsuleId,
+                initialCols: params.initialCols,
+                initialRows: params.initialRows,
+              },
+            });
+          }
+          throw new CapabilityError(
+            'TERMINAL_LIMIT',
+            `TERMINAL_LIMIT: ${probe.reasons.join('; ')}. ${reuseHint}`,
+            { reason: probe.ramLow ? 'LOW_MEMORY' : 'HOST_PRESSURE', probe, reasons: probe.reasons, retryAfterMs: 30_000, retryable: true, canQueue: true, queueOption: { queue: true } }
+          );
+        }
         // A lease-bound internal caller carries no attachment and keeps its unscoped reach.
         const id = params.parentId
           ? await terminal.createSplitSession(params.parentId, params.cwd, params.initialCols, params.initialRows)
           : await terminal.createSession(params.cwd, params.capsuleId, agentTerminalOwnerKey(undefined));
         if (typeof id !== 'string' || !id) {
-          // An empty id is a refusal, not a handle: `createSplitSession` reports an
-          // unusable parent (missing, disposed, or itself a split) that way. Fabricating
-          // `{ sessionId: '' }` would hand the caller a target that resolves to nothing.
           throw new CapabilityError(
             'EXECUTION_ERROR',
             params.parentId
@@ -2057,7 +2278,59 @@ export function registerTerminalCapabilities(
         return { sessionId: id };
       }
       if (scope.leader && !(typeof params.parentId === 'string' && params.parentId.trim()) && typeof params.cwd === 'string' && params.cwd.trim()) {
-        return placeLeaderWorker(terminal, scope.homeId, params, leaderMintPacing);
+        const cwd = params.cwd.trim();
+        if (!path.isAbsolute(cwd)) {
+          throw new CapabilityError('INVALID_ARGUMENT', `cwd "${cwd}" must be an absolute path: a Leader mints a terminal in the project folder it names, and a relative path names no project`);
+        }
+        const name = typeof params.name === 'string' ? params.name.trim().slice(0, 80) : '';
+        if (!getLeaderPlacementPort()) {
+          throw new CapabilityError(
+            'TERMINAL_SCOPE_UNRESOLVED',
+            'No Terminal Manager host is available to place a terminal in a project folder: open the Terminal Manager window, then retry'
+          );
+        }
+        const workerKind: SpawnWorkerKind = params.workerKind ?? 'agy';
+        const burst = checkLeaderBurstWindow(leaderMintPacing);
+        const probe = await runPressureProbe({ workerKind, inFlightReservedMb: inFlightMb() });
+        const reasons: string[] = [];
+        if (!burst.ok) reasons.push(burst.reason);
+        if (!probe.ok) reasons.push(...probe.reasons);
+        if (reasons.length > 0) {
+          if (params.queue !== false) {
+            return enqueueTicket({
+              kind: workerKind,
+              leaderId: scope.homeId,
+              label: name || path.basename(cwd),
+              reasons,
+              probe,
+              payload: { mode: 'leader-worker', homeId: scope.homeId, cwd, name, workerKind },
+            });
+          }
+          const primaryReason = !burst.ok ? 'MINT_BURST' : probe.ramLow ? 'LOW_MEMORY' : 'HOST_PRESSURE';
+          const retryAfterMs = !burst.ok ? burst.retryAfterMs : 30_000;
+          throw new CapabilityError(
+            'TERMINAL_LIMIT',
+            `TERMINAL_LIMIT: ${reasons.join('; ')}. ${reuseHint}`,
+            {
+              reason: primaryReason,
+              reasons,
+              probe,
+              ...(probe.freeBytes !== null ? { freeBytes: probe.freeBytes } : {}),
+              minFreeBytes: probe.thresholds.requiredFreeBytes,
+              limit: leaderMintPacing.burst,
+              windowMs: leaderMintPacing.windowMs,
+              retryAfterMs,
+              retryable: true,
+              canQueue: true,
+              queueOption: { queue: true },
+            }
+          );
+        }
+        const placed = await executeLeaderWorkerPlacement(terminal, scope.homeId, cwd, name, leaderMintPacing);
+        if (boundQueue) {
+          boundQueue.recordImmediateSpawn(workerKind, probe.estimatedMb, placed.sessionId);
+        }
+        return placed;
       }
       if (typeof params.parentId === 'string' && params.parentId.trim() && params.parentId.trim() !== scope.homeId) {
         throw new CapabilityError(
@@ -2111,13 +2384,66 @@ export function registerTerminalCapabilities(
         }
       }
       const held = liveOwnPanes(terminal, scope, agentOwnerKey);
+      const splitKind: SpawnWorkerKind = params.workerKind ?? 'shell';
       if (held.length >= maxAgentPanes) {
         const heldIds = held.map((row) => row.id);
+        const limitReason = `this tab already holds ${held.length} live panes (limit ${maxAgentPanes}): ${heldIds.join(', ')}`;
+        if (params.queue === true) {
+          return enqueueTicket({
+            kind: splitKind,
+            leaderId: scope.leader ? scope.homeId : null,
+            label: params.name ?? params.cwd ?? `split:${scope.homeId}`,
+            reasons: [limitReason],
+            payload: {
+              mode: 'agent-split',
+              homeId: scope.homeId,
+              tabId: scope.tabId,
+              agentOwnerKey,
+              cwd: params.cwd,
+              initialCols: params.initialCols,
+              initialRows: params.initialRows,
+            },
+          });
+        }
         throw new CapabilityError(
           'TERMINAL_LIMIT',
-          `TERMINAL_LIMIT: this tab already holds ${held.length} live panes (limit ${maxAgentPanes}): ${heldIds.join(', ')}, and none of them could be shown to have finished its command. ` +
-            'Run the next command in one of them with terminal.write once it is done (terminal.wait shows when), or close a pane you no longer need with terminal.close, then call terminal.create again',
-          { limit: maxAgentPanes, held: heldIds, retryable: false }
+          `TERMINAL_LIMIT: ${limitReason}, and none of them could be shown to have finished its command. ` +
+            'Run the next command in one of them with terminal.write once it is done (terminal.wait shows when), close a pane with terminal.close, or pass queue:true to enqueue into the FIFO spawn queue',
+          { limit: maxAgentPanes, held: heldIds, retryable: true, canQueue: true, queueOption: { queue: true } }
+        );
+      }
+      const splitProbe = await runPressureProbe({ workerKind: splitKind, inFlightReservedMb: inFlightMb() });
+      if (!splitProbe.ok) {
+        if (params.queue !== false) {
+          return enqueueTicket({
+            kind: splitKind,
+            leaderId: scope.leader ? scope.homeId : null,
+            label: params.name ?? params.cwd ?? `split:${scope.homeId}`,
+            reasons: splitProbe.reasons,
+            probe: splitProbe,
+            payload: {
+              mode: 'agent-split',
+              homeId: scope.homeId,
+              tabId: scope.tabId,
+              agentOwnerKey,
+              cwd: params.cwd,
+              initialCols: params.initialCols,
+              initialRows: params.initialRows,
+            },
+          });
+        }
+        throw new CapabilityError(
+          'TERMINAL_LIMIT',
+          `TERMINAL_LIMIT: ${splitProbe.reasons.join('; ')}. ${reuseHint}`,
+          {
+            reason: splitProbe.ramLow ? 'LOW_MEMORY' : 'HOST_PRESSURE',
+            reasons: splitProbe.reasons,
+            probe: splitProbe,
+            retryAfterMs: 30_000,
+            retryable: true,
+            canQueue: true,
+            queueOption: { queue: true },
+          }
         );
       }
       const id = await terminal.createSplitSession(scope.homeId, params.cwd, params.initialCols, params.initialRows, { ownerKey: agentOwnerKey });
@@ -2143,10 +2469,13 @@ export function registerTerminalCapabilities(
     }),
   });
 
-  catalogue.register<{ sessionId: string; isSplit?: boolean; removeMintedProject?: boolean }, { closed: boolean; projectRemoval?: TerminalProjectRemoval }>({
+  catalogue.register<
+    { sessionId: string; isSplit?: boolean; removeMintedProject?: boolean },
+    { closed: boolean; projectRemoval?: TerminalProjectRemoval; cancelled?: boolean; cancelledTicket?: boolean; ticketId?: string; status?: string; reason?: string }
+  >({
     name: 'terminal.close',
     description:
-      'Close one of YOUR terminal split panes (a pane under the terminal you run in) and safely terminate its process tree. The terminal you run in and every terminal outside it are refused. A Leader terminal (marked by the user) may close any live terminal of any project except its own, and with removeMintedProject:true also removes the manager project that THIS worker\'s terminal.create minted (the result carries `minted`), but only when the folder is under a Leader scratch folder and no other terminal still lives in that project; a project that existed before the placement is never touched. A capsule that placement minted and no project ever claimed is removed as itself (the folder on disk is untouched) once nothing else uses it, whatever folder it names. The outcome is `projectRemoval` { status: REMOVED | REMOVED_CAPSULE | NO_PROJECT | REFUSED | FAILED | SKIPPED, reason }',
+      'Close one of YOUR terminal split panes (a pane under the terminal you run in) and safely terminate its process tree, or cancel a queued spawn ticket by passing its ticketId (`sq-...`) as sessionId. The terminal you run in and every terminal outside it are refused. A Leader terminal (marked by the user) may close any live terminal of any project except its own, and with removeMintedProject:true also removes the manager project that THIS worker\'s terminal.create minted (the result carries `minted`), but only when the folder is under a Leader scratch folder and no other terminal still lives in that project; a project that existed before the placement is never touched. A capsule that placement minted and no project ever claimed is removed as itself (the folder on disk is untouched) once nothing else uses it, whatever folder it names. The outcome is `projectRemoval` { status: REMOVED | REMOVED_CAPSULE | NO_PROJECT | REFUSED | FAILED | SKIPPED, reason }',
     risk: 'write',
     policy: {
       effect: 'management',
@@ -2166,7 +2495,7 @@ export function registerTerminalCapabilities(
     inputSchema: {
       type: 'object',
       properties: {
-        sessionId: { type: 'string', description: 'Session ID to close' },
+        sessionId: { type: 'string', description: 'Session ID to close, or queued spawn ticketId (`sq-...`) to cancel' },
         isSplit: { type: 'boolean', description: 'Ignored for an agent: a pane is always closed as a split' },
         removeMintedProject: { type: 'boolean', description: 'Leader only: after closing, also remove the manager project this worker\'s terminal.create minted (result `minted`). Refused unless the folder is under a Leader scratch folder; never removes a project that existed before the placement' },
       },
@@ -2183,6 +2512,25 @@ export function registerTerminalCapabilities(
         throw new CapabilityError('INVALID_ARGUMENT', 'removeMintedProject must be a boolean');
       }
       const scope = resolveTerminalCallerScope(ownership, context);
+      if (isTicketId(params.sessionId)) {
+        const q = resolveSpawnQueue();
+        const ticket = q.get(params.sessionId);
+        if (ticket && scope.bound && !scope.leader) {
+          const ticketHome = String(ticket.payload?.homeId ?? ticket.leaderId ?? '');
+          if (ticketHome !== scope.homeId) {
+            throw new CapabilityError('TERMINAL_FORBIDDEN', `Spawn ticket "${params.sessionId}" belongs to another terminal`);
+          }
+        }
+        const cancelRes = q.cancel(params.sessionId, 'cancelled via terminal.close');
+        return {
+          closed: cancelRes.cancelled,
+          cancelled: cancelRes.cancelled,
+          cancelledTicket: cancelRes.cancelled,
+          ticketId: params.sessionId,
+          ...(cancelRes.status ? { status: cancelRes.status } : {}),
+          ...(cancelRes.reason ? { reason: cancelRes.reason } : {}),
+        };
+      }
       assertTerminalOwnership(scope, params.sessionId);
       const removeMinted = params.removeMintedProject === true;
       if (removeMinted && !(scope.bound && scope.leader)) {
@@ -2198,7 +2546,13 @@ export function registerTerminalCapabilities(
       const closed = isSplit
         ? await terminal.closeSplitSession(params.sessionId)
         : await terminal.closeSession(params.sessionId);
-      if (closed !== false) workerInputGate.forget(params.sessionId);
+      if (closed !== false) {
+        workerInputGate.forget(params.sessionId);
+        // Closing a terminal frees memory: kick the spawn queue immediately if anything is queued.
+        if (boundQueue && boundQueue.list().count > 0) {
+          void boundQueue.kick().catch(() => {});
+        }
+      }
       if (!removeMinted) return { closed };
       if (closed === false) {
         return { closed, projectRemoval: { status: 'SKIPPED', reason: 'TERMINAL_NOT_CLOSED: the terminal is still open, so its project was not touched' } };

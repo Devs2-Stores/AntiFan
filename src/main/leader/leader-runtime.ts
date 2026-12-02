@@ -336,7 +336,7 @@ export function leaderHookStatus(terminalId: string, installed: string | undefin
  * The hook ids `scripts/install-omp-hooks.mjs` installs. A test installs into a scratch agent dir and
  * compares this list with the manifest the real installer writes, so the two cannot drift apart.
  */
-export const OMP_HOOK_IDS = ['edit-guard', 'run-state', 'leader-guard', 'playwright-gate', 'theme-qa-gate'] as const;
+export const OMP_HOOK_IDS = ['edit-guard', 'run-state', 'leader-guard', 'playwright-gate', 'spawn-ram-gate', 'theme-qa-gate'] as const;
 
 /** One OMP hook whose installed copy no longer matches what the installer wrote or what the repo source builds. */
 export interface StaleHook {

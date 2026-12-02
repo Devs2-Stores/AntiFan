@@ -215,3 +215,18 @@ export function buildBoard({ jobsRoot, runsDir, leader, now = Date.now(), staleH
   if (!rows.length) lines.push("(no open jobs)");
   return { at: now, rows: outRows, needsMe, pendingGates, text: lines.join("\n") };
 }
+
+/** Format pending durable spawn-queue tickets as concise board lines for `needs-me --text`. */
+export function formatSpawnQueueLines(queueSnap) {
+  const pending = Array.isArray(queueSnap?.pending) ? queueSnap.pending : [];
+  if (!pending.length) return [];
+  const lines = [`Spawn queue (${pending.length} pending, inFlightReserved=${queueSnap.inFlightReservedMb ?? 0}MB):`];
+  for (const t of pending.slice(0, 10)) {
+    const who = t.jobName || t.label || t.source || "spawn";
+    const why = Array.isArray(t.reasons) && t.reasons.length ? t.reasons.join("; ") : "waiting for host RAM";
+    const waited = Number.isFinite(t.waitedSec) ? `${t.waitedSec}s` : "0s";
+    lines.push(`  #${t.position ?? "?"} ${t.ticketId} [${t.kind}/${t.source}] ${who} | waited ${waited} | ${why}`.slice(0, 260));
+  }
+  if (pending.length > 10) lines.push(`  ... ${pending.length - 10} more queued`);
+  return lines;
+}

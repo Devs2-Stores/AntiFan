@@ -9,7 +9,7 @@ import { OMP_HOOK_IDS, installedHooksStale } from '../../src/main/leader/leader-
 // The installer is the source of the manifest the runtime judges, so these cases run the real one
 // into a scratch agent dir instead of hand-writing a manifest that could drift from it.
 const REPO = process.cwd();
-const HOOK_IDS = ['edit-guard', 'leader-guard', 'playwright-gate', 'run-state', 'theme-qa-gate'];
+const HOOK_IDS = ['edit-guard', 'leader-guard', 'playwright-gate', 'run-state', 'spawn-ram-gate', 'theme-qa-gate'];
 
 describe('installedHooksStale', () => {
   let agentDir: string;
