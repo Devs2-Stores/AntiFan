@@ -39,26 +39,26 @@ export function resolveAgyConfigDir({ configDir, env = process.env } = {}) {
   return path.join(path.resolve(home), ".gemini", "config");
 }
 
-function formatHookCommand(runtime, scriptPath) {
+function formatHookCommand(runtime, scriptPath, eventName) {
   const normalized = scriptPath.replace(/\\/g, "/");
   const quoted = /\s/.test(normalized) ? `"${normalized}"` : normalized;
-  return `${runtime} ${quoted}`;
+  return eventName ? `${runtime} ${quoted} --event ${eventName}` : `${runtime} ${quoted}`;
 }
 
 export function buildAgyHooksBlock(scriptPath, runtime = DEFAULT_AGY_HOOK_RUNTIME) {
-  const command = formatHookCommand(runtime, scriptPath);
+  const cmdFor = (eventName) => formatHookCommand(runtime, scriptPath, eventName);
   return {
     PreInvocation: [
       {
         type: "command",
-        command,
+        command: cmdFor("PreInvocation"),
         timeout: 5,
       },
     ],
     PostInvocation: [
       {
         type: "command",
-        command,
+        command: cmdFor("PostInvocation"),
         timeout: 5,
       },
     ],
@@ -68,7 +68,7 @@ export function buildAgyHooksBlock(scriptPath, runtime = DEFAULT_AGY_HOOK_RUNTIM
         hooks: [
           {
             type: "command",
-            command,
+            command: cmdFor("PreToolUse"),
             timeout: 10,
           },
         ],
@@ -80,7 +80,7 @@ export function buildAgyHooksBlock(scriptPath, runtime = DEFAULT_AGY_HOOK_RUNTIM
         hooks: [
           {
             type: "command",
-            command,
+            command: cmdFor("PostToolUse"),
             timeout: 5,
           },
         ],
@@ -89,7 +89,7 @@ export function buildAgyHooksBlock(scriptPath, runtime = DEFAULT_AGY_HOOK_RUNTIM
     Stop: [
       {
         type: "command",
-        command,
+        command: cmdFor("Stop"),
         timeout: 10,
       },
     ],

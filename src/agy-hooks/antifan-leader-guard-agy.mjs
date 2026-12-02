@@ -138,23 +138,48 @@ function parseHookPayload(raw, fallbackEvent = "") {
 
 function emitAndExit(payload) {
   const text = typeof payload === "string" ? payload : JSON.stringify(payload);
+  const buf = Buffer.from(text, "utf8");
+  let offset = 0;
+  let pendingAsyncFlush = false;
   try {
-    writeSync(1, text);
-  } catch (err) {
-    if (err?.code === "EAGAIN" || err?.code === "EWOULDBLOCK") {
-      try {
-        process.stdout.write(text);
-      } catch {
-        // fail open on stdout errors (including EPIPE)
-      }
+    while (offset < buf.length) {
+      const written = writeSync(1, buf, offset, buf.length - offset);
+      if (written <= 0) break;
+      offset += written;
     }
+  } catch (err) {
+    if ((err?.code === "EAGAIN" || err?.code === "EWOULDBLOCK") && offset < buf.length) {
+      pendingAsyncFlush = true;
+      const finish = () => {
+        try {
+          process.stdin.destroy();
+        } catch {
+          // ignore stdin teardown errors
+        }
+        process.exit(0);
+      };
+      const safetyTimer = setTimeout(finish, 200);
+      try {
+        process.stdout.write(buf.subarray(offset), () => {
+          clearTimeout(safetyTimer);
+          finish();
+        });
+      } catch {
+        clearTimeout(safetyTimer);
+        finish();
+      }
+      return;
+    }
+    // fail open on stdout errors (including EPIPE)
   }
-  try {
-    process.stdin.destroy();
-  } catch {
-    // ignore stdin teardown errors
+  if (!pendingAsyncFlush) {
+    try {
+      process.stdin.destroy();
+    } catch {
+      // ignore stdin teardown errors
+    }
+    process.exit(0);
   }
-  process.exit(0);
 }
 
 async function readStdin(timeoutMs = resolveStdinTimeoutMs(), fallbackEvent = "") {
@@ -164,6 +189,10 @@ async function readStdin(timeoutMs = resolveStdinTimeoutMs(), fallbackEvent = ""
     }
   } catch {
     // Non-file or unstatable fd 0 falls through to bounded async reader.
+  }
+
+  if (process.stdin.readableEnded || process.stdin.destroyed) {
+    return parseHookPayload("", fallbackEvent);
   }
 
   return await new Promise((resolveInput) => {
@@ -190,7 +219,6 @@ async function readStdin(timeoutMs = resolveStdinTimeoutMs(), fallbackEvent = ""
       chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
     };
     const timer = setTimeout(done, timeoutMs);
-    timer.unref?.();
     process.stdin.on("data", onData);
     process.stdin.once("end", done);
     process.stdin.once("close", done);
@@ -524,9 +552,11 @@ export function visitLinesFromEnd(file, visit, chunkSize = 256 * 1024, maxBytes 
       if (toRead <= 0) break;
       const start = Math.max(0, end - toRead);
       const chunk = Buffer.alloc(end - start);
-      readSync(fd, chunk, 0, chunk.length, start);
-      bytesRead += chunk.length;
-      const data = carry.length > 0 ? Buffer.concat([chunk, carry]) : chunk;
+      const n = readSync(fd, chunk, 0, chunk.length, start);
+      if (n <= 0) break;
+      const slice = n < chunk.length ? chunk.subarray(0, n) : chunk;
+      bytesRead += n;
+      const data = carry.length > 0 ? Buffer.concat([slice, carry]) : slice;
       let stop = data.length;
       for (let i = data.length - 1; i >= 0; i -= 1) {
         if (data[i] !== 0x0a) continue;

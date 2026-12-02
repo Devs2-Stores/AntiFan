@@ -14,6 +14,7 @@ import {
   registryRulesOutLeader,
   visitLinesFromEnd,
 } from "../../src/agy-hooks/antifan-leader-guard-agy.mjs";
+import { buildAgyHooksBlock } from "../../scripts/install-agy-hooks.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const HOOK_SCRIPT = path.join(REPO, "src", "agy-hooks", "antifan-leader-guard-agy.mjs");
@@ -135,5 +136,23 @@ describe("antifan-leader-guard-agy resilience & bounded I/O", () => {
       512 * 1024,
     );
     assert.ok(visitedBytes < 1024 * 1024, `expected bounded scan (< 1 MB), scanned ${visitedBytes} bytes`);
+  });
+
+  test("install-agy-hooks passes --event <EventName> and empty-stdin --event PreToolUse fails open with decision allow", async () => {
+    const block = buildAgyHooksBlock("C:/fake/antifan-leader-guard-agy.mjs", "node");
+    assert.match(block.PreInvocation[0].command, /--event PreInvocation$/);
+    assert.match(block.PostInvocation[0].command, /--event PostInvocation$/);
+    assert.match(block.PreToolUse[0].hooks[0].command, /--event PreToolUse$/);
+    assert.match(block.PostToolUse[0].hooks[0].command, /--event PostToolUse$/);
+    assert.match(block.Stop[0].command, /--event Stop$/);
+
+    const res = await spawnHookAsync(
+      ["--event", "PreToolUse"],
+      { ...process.env, ANTIFAN_AGY_HOOK_STDIN_TIMEOUT_MS: "250", ANTIFAN_TERMINAL_SESSION_ID: "" },
+      { closeStdin: false, timeoutMs: 2500 },
+    );
+    assert.equal(res.timedOut, false);
+    assert.equal(res.code, 0);
+    assert.deepEqual(JSON.parse(res.stdout.trim()), { decision: "allow" });
   });
 });
