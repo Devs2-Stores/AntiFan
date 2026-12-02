@@ -8635,6 +8635,10 @@ function ensureTerminalTabWrap(s, currentWraps) {
         // parent: selecting any tab mounts that base's whole row, or none.
         reconcileSplitPanes();
         fitCurrentTerminal();
+      } else if (webSelectedProjectId) {
+        // The active terminal sits under the Web tab: clicking it goes back to it.
+        clearWebSelection();
+        fitCurrentTerminal();
       }
       focusMainPane();
     };
@@ -10519,21 +10523,27 @@ function scheduleWebRect() {
   });
 }
 
-if (isSharedManagerShell() && api && api.projectWeb) {
-  new ResizeObserver(scheduleWebRect).observe(container);
+// Runs once the shell scope is known (bootstrapTerminalState): isSharedManagerShell() reads it.
+let webDockWired = false;
+function wireWebDock() {
+  if (webDockWired || !isSharedManagerShell() || !api || !api.projectWeb) return;
+  webDockWired = true;
+  if (typeof ResizeObserver === 'function') new ResizeObserver(scheduleWebRect).observe(container);
   window.addEventListener('resize', scheduleWebRect);
   let overlayFrame = 0;
-  new MutationObserver(() => {
-    if (!webDockedProjectId || overlayFrame) return;
-    overlayFrame = requestAnimationFrame(() => { overlayFrame = 0; syncWebOverlay(); });
-  }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class', 'hidden'] });
+  if (typeof MutationObserver === 'function') {
+    new MutationObserver(() => {
+      if (!webDockedProjectId || overlayFrame) return;
+      overlayFrame = requestAnimationFrame(() => { overlayFrame = 0; syncWebOverlay(); });
+    }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class', 'hidden'] });
+  }
   api.onProjectWebEvent((event) => {
     if (!event) return;
     if (event.kind === 'select' && typeof event.projectId === 'string') selectWebForProject(event.projectId);
     else if (event.kind === 'state') applyWebState(event);
   });
   // Main pushes a state event whenever a project's tabs change: one fetch now, no polling.
-  void api.projectWeb({ op: 'state' }).then(applyWebState).catch(() => {});
+  void Promise.resolve(api.projectWeb({ op: 'state' })).then(applyWebState).catch(() => {});
 }
 
 let initialPushReceived = false;
@@ -10659,6 +10669,7 @@ async function bootstrapTerminalState() {
     // creates is scoped by it rather than by whatever the main process considers
     // globally active.
     applyShellScope(s);
+    wireWebDock();
     initialCwd = shellScope.workspacePath || undefined;
     // Paint the persisted tab-strip layout before the first terminal mounts, so
     // the initial grid geometry is the user's rather than a horizontal-then-reflow
