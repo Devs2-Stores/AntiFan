@@ -163,6 +163,8 @@ describe('Workspace file port', () => {
         'https://example.com/assets/style.css',
         'http://localhost:3000/index.html',
         'file:///E:/Work/theme.css',
+        'local:foo.md',
+        ' local:bar.md',
         'foo\0bar.txt',
       ]) {
         assert.throws(

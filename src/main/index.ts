@@ -2093,7 +2093,7 @@ function requestApplicationQuit(origin: string, options?: { force?: boolean }): 
         ...(report.commitError ? { commitError: report.commitError } : {}),
       });
       if (report.shutdown !== 'committed') {
-        console.warn(`[antifan] ${report.summary}`, report.refusals.map((refusal) => refusal.detail).join(' '));
+        console.warn(`[antifan] ${report.summary}`, redactCredentials(report.refusals.map((refusal) => refusal.detail).join(' ')));
         // Shells the attempt closed before the refusal landed stay closed while the process
         // keeps running, so the next boot must not bring them back either.
         updateOpenWindowLedger('reconcile-refused-quit', (filePath) => {

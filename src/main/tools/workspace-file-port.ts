@@ -27,7 +27,7 @@ export class WorkspaceFilePort {
     const data = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
     if (data.byteLength > this.maxBytes) throw new CapabilityError('ARTIFACT_TOO_LARGE', `File exceeds ${this.maxBytes} byte limit`);
     fs.mkdirSync(path.dirname(target), { recursive: true });
-    await this.writeAtomicWithRetry(target, data);
+    await this.writeAtomicWithRetry(root, target, data);
     return { path: target, byteLength: data.byteLength, sha256: crypto.createHash('sha256').update(data).digest('hex') };
   }
 
@@ -45,7 +45,8 @@ export class WorkspaceFilePort {
     // re-checks right before rename to close any TOCTOU window.
     if (expectedSha256 !== undefined) {
       let currentTargetSha: string | undefined;
-      if (fs.existsSync(target)) {
+      let skipPrecheckDueToTransientLock = false;
+      try {
         const stat = fs.lstatSync(target);
         if (stat.isDirectory()) {
           throw new CapabilityError(
@@ -57,8 +58,20 @@ export class WorkspaceFilePort {
         if (stat.isFile()) {
           currentTargetSha = crypto.createHash('sha256').update(fs.readFileSync(target)).digest('hex');
         }
+      } catch (err: unknown) {
+        if (err instanceof CapabilityError) throw err;
+        const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+        if (code === 'ENOENT') {
+          currentTargetSha = undefined;
+        } else if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') {
+          // Target already exists (parent dir exists) and is transiently locked on Windows;
+          // let writeAtomicWithRetry handle bounded lock retries and FILE_LOCK_TIMEOUT mapping.
+          skipPrecheckDueToTransientLock = true;
+        } else {
+          throw err;
+        }
       }
-      if ((currentTargetSha || '').toLowerCase() !== expectedSha256.toLowerCase()) {
+      if (!skipPrecheckDueToTransientLock && (currentTargetSha || '').toLowerCase() !== expectedSha256.toLowerCase()) {
         throw new CapabilityError(
           'CAS_MISMATCH',
           `Atomic CAS mismatch for "${target}": expected "${expectedSha256}", actual is "${currentTargetSha || 'FILE_NOT_FOUND'}"`,
@@ -67,7 +80,7 @@ export class WorkspaceFilePort {
       }
     }
     fs.mkdirSync(path.dirname(target), { recursive: true });
-    const previousSha256 = await this.writeAtomicWithRetry(target, data, expectedSha256);
+    const previousSha256 = await this.writeAtomicWithRetry(root, target, data, expectedSha256);
     return {
       path: target,
       byteLength: data.byteLength,
@@ -76,14 +89,16 @@ export class WorkspaceFilePort {
     };
   }
 
-  private async writeAtomicWithRetry(target: string, data: Buffer, expectedSha256?: string, maxRetries = 5): Promise<string | undefined> {
+  private async writeAtomicWithRetry(root: string, target: string, data: Buffer, expectedSha256?: string, maxRetries = 5): Promise<string | undefined> {
     const delays = [10, 25, 50, 100, 200];
+    assertNoReparseTraversal(root, target);
     const temp = `${target}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
     fs.writeFileSync(temp, data);
 
     try {
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         try {
+          assertNoReparseTraversal(root, target);
           let currentTargetSha: string | undefined;
           if (fs.existsSync(target)) {
             const stat = fs.lstatSync(target);
@@ -186,7 +201,7 @@ export class WorkspaceFilePort {
     if (relativePath.includes('\0')) {
       throw new CapabilityError('INVALID_ARGUMENT', 'Workspace path must not contain NUL bytes', { path: relativePath });
     }
-    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(relativePath)) {
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(relativePath.trim())) {
       throw new CapabilityError(
         'INVALID_ARGUMENT',
         `Expected a relative workspace file path, not a URI or drive-qualified path: "${relativePath}" (pass a path relative to the workspace root, e.g. "assets/style.css")`,

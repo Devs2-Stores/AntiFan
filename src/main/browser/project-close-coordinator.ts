@@ -723,6 +723,7 @@ export class ProjectCloseCoordinator {
    * native closures succeed enter committed shutdown. Any refusal, veto or unknown
    * outcome keeps services usable and reopens admission.
    */
+  private forceQuitPromise: Promise<QuitReport> | null = null;
   public attemptQuit(options?: { force?: boolean }): Promise<QuitReport> {
     const force = options?.force === true;
     if (this.committedReport) return Promise.resolve(this.committedReport);
@@ -736,13 +737,26 @@ export class ProjectCloseCoordinator {
         }
         return existing.settled;
       }
-      return existing.settled.catch(() => null).then((prior) => {
+      if (this.forceQuitPromise) return this.forceQuitPromise;
+      const queued = existing.settled.catch(() => null).then((prior) => {
         if (this.committedReport) return this.committedReport;
         if (prior && prior.shutdown === 'committed') return prior;
-        return this.attemptQuit({ force: true });
+        return this.startApplicationAttempt(true);
+      }).finally(() => {
+        if (this.forceQuitPromise === queued) this.forceQuitPromise = null;
       });
+      this.forceQuitPromise = queued;
+      return queued;
     }
-    return this.startApplicationAttempt(force);
+    if (force) {
+      if (this.forceQuitPromise) return this.forceQuitPromise;
+      const started = this.startApplicationAttempt(true).finally(() => {
+        if (this.forceQuitPromise === started) this.forceQuitPromise = null;
+      });
+      this.forceQuitPromise = started;
+      return started;
+    }
+    return this.startApplicationAttempt(false);
   }
 
   private startShellAttempt(ownerKey: string, intent: CloseIntent, force = false): Promise<CloseReport> {
@@ -1236,7 +1250,7 @@ export class ProjectCloseCoordinator {
         let report = existing
           ? await this.settleRunningShellAttempt(existing, surface, attemptId)
           : await this.startShellAttempt(surface.key, 'quit', force);
-        if (force && existing && report.disposition !== 'closed' && this.deps.surfaceForOwner(surface.key)) {
+        if (force && existing && !this.pageAttempts.has(surface.key) && report.disposition !== 'closed' && this.deps.surfaceForOwner(surface.key)) {
           report = await this.startShellAttempt(surface.key, 'quit', true);
         }
         shells.push(report);

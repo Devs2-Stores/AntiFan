@@ -2638,7 +2638,11 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
         errorCode: { type: 'string' },
         errorMessage: { type: 'string' },
         fallbackTool: { type: 'string' },
-        fallbackResult: { type: 'string', enum: ['SUCCESS', 'FAILED', 'SKIPPED'] },
+        fallbackResult: {
+          type: 'string',
+          enum: ['SUCCESS', 'FAILED', 'SKIPPED'],
+          description: 'Outcome of the fallback call (case-insensitive: SUCCESS | FAILED | SKIPPED)',
+        },
         durationMs: { type: 'number' },
         notes: { type: 'string' },
       },

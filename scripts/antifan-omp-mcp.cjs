@@ -1976,7 +1976,7 @@ const IDEMPOTENT_REPLAY_CAPABILITIES = Object.freeze({
   'anti.browser.dump_dom': true,
   'browser.dump_dom': true,
   'anti.media.freeze': true,
-  'media.freeze': true,
+  'browser.media-freeze': true,
 });
 
 const READ_SAFE_CANONICAL = new Set(
@@ -1984,12 +1984,13 @@ const READ_SAFE_CANONICAL = new Set(
 );
 
 function isReplaySafeAcrossAttachment(method, mapped) {
-  const canonical = mapped || CAPABILITY_MAP[method] || method;
+  const normalizedMethod = resolveCanonicalToolName(method);
+  const canonical = mapped || CAPABILITY_MAP[normalizedMethod] || normalizedMethod;
   return Boolean(
-    READ_SAFE_CAPABILITIES[method] ||
+    READ_SAFE_CAPABILITIES[normalizedMethod] ||
     READ_SAFE_CAPABILITIES[canonical] ||
     READ_SAFE_CANONICAL.has(canonical) ||
-    IDEMPOTENT_REPLAY_CAPABILITIES[method] ||
+    IDEMPOTENT_REPLAY_CAPABILITIES[normalizedMethod] ||
     IDEMPOTENT_REPLAY_CAPABILITIES[canonical]
   );
 }
@@ -3966,9 +3967,17 @@ async function invokeResolved(method, params = {}, callerRequestId, meta) {
         return unknown.length > 0 ? `Unrecognized field(s): ${unknown.join(', ')}. ` : '';
       })()
       : '';
+    const declaredProps = advertisedDef?.[2] || {};
+    const formattedMissingEarly = missingRequiredEarly.map((field) => {
+      const spec = declaredProps[field];
+      if (spec && Array.isArray(spec.enum) && spec.enum.length > 0) {
+        return `${field} (one of: ${spec.enum.join(', ')})`;
+      }
+      return field;
+    });
     throw new Error(JSON.stringify({
       code: 'INVALID_ARGUMENT',
-      message: `Capability '${method}' requires ${missingRequiredEarly.join(', ')}, and this call supplied no usable value for ${missingRequiredEarly.length === 1 ? 'it' : 'them'}. ` +
+      message: `Capability '${method}' requires ${formattedMissingEarly.join(', ')}, and this call supplied no usable value for ${missingRequiredEarly.length === 1 ? 'it' : 'them'}. ` +
         'The field is refused rather than defaulted, because a default would act on a target the caller never named. ' +
         coreAcceptedFieldsNote(method, advertisedDef, params) +
         unrecognizedNote +
