@@ -258,7 +258,7 @@ const definitions = [
   ['core.receipt_v2', 'Issue enriched Decision Receipt.', { task: { type: 'string' }, packId: { type: 'string' }, recommendation: { type: 'string' }, abstained: { type: 'boolean' }, platform: { type: 'string' } }, ['task', 'recommendation']],
   // Terminal PTY sessions: registered under their own names, so dispatch is
   // unchanged and no routing row is needed.
-  ['terminal.write', 'Write to a child terminal pane (never your own). Returns written, writtenAt; refused theme CLI returns POLICY_DENIED with REFUSED_THEME_*. Leader may pass key/keys/message/force/shell/deliveryWaitMs.', { sessionId: { type: 'string' }, input: { type: 'string', description: 'Plain text (newline submits)' }, key: { type: 'string', enum: ['enter', 'esc', 'ctrl-c', 'tab', 'up', 'down', 'right', 'left'], description: 'Leader only' }, keys: { type: 'array', items: { type: 'string', enum: ['enter', 'esc', 'ctrl-c', 'tab', 'up', 'down', 'right', 'left'] }, maxItems: 16, description: 'Leader only; esc last' }, message: { type: 'string', description: 'Leader only chat message' }, force: { type: 'boolean', description: 'Leader only' }, shell: { type: 'boolean', description: 'Leader only' }, deliveryWaitMs: { type: 'number', description: 'Leader only (0..7000, default 5000)' } }, ['sessionId'], [{ required: ['input'] }, { required: ['key'] }, { required: ['keys'] }, { required: ['message'] }]],
+  ['terminal.write', 'Write to a child terminal pane (never your own). Returns written, writtenAt; refused theme CLI returns POLICY_DENIED with REFUSED_THEME_*. Leader may pass key/keys/message/force/shell/deliveryWaitMs/waitIdleMs.', { sessionId: { type: 'string' }, input: { type: 'string', description: 'Plain text (newline submits)' }, key: { type: 'string', enum: ['enter', 'esc', 'ctrl-c', 'tab', 'up', 'down', 'right', 'left'], description: 'Leader only' }, keys: { type: 'array', items: { type: 'string', enum: ['enter', 'esc', 'ctrl-c', 'tab', 'up', 'down', 'right', 'left'] }, maxItems: 16, description: 'Leader only; esc last' }, message: { type: 'string', description: 'Leader only chat message' }, force: { type: 'boolean', description: 'Leader only' }, shell: { type: 'boolean', description: 'Leader only' }, deliveryWaitMs: { type: 'number', description: 'Leader only (0..7000, default 5000)' }, waitIdleMs: { type: 'number', description: 'Leader only: wait for run-idle (0..30000, default 0)' } }, ['sessionId'], [{ required: ['input'] }, { required: ['key'] }, { required: ['keys'] }, { required: ['message'] }]],
   ['terminal.resize', 'Resize a child terminal split pane.', { sessionId: { type: 'string' }, cols: { type: 'number' }, rows: { type: 'number' } }, ['sessionId', 'cols', 'rows']],
   ['terminal.wait', 'Wait for output-match, exit, silence, or run-idle on child panes. Sleeping returns SESSION_SLEEPING; unmet deadline returns timedOut:true, lastSeq; clamped:true when capped at maxTimeoutMs.', { sessionId: { type: 'string' }, sessionIds: { type: 'array', items: { type: 'string' }, description: 'run-idle across up to 16 terminals' }, condition: { type: 'string', enum: ['output-match', 'exit', 'silence', 'run-idle'], description: 'Inferred from pattern/silenceMs/sessionIds/minRunSeq/afterEventAt' }, pattern: { type: 'string' }, sessionGeneration: { type: 'number' }, afterSeq: { type: 'number' }, silenceMs: { type: 'number' }, minRunSeq: { type: 'number' }, afterEventAt: { type: 'number', description: 'writtenAt from terminal.write' }, timeoutMs: { type: 'number', description: 'Wait deadline up to maxTimeoutMs' } }, []],
   ['terminal.list', 'List drivable terminal split panes (Leader lists all project terminals + run state, hooksStale, daemonOutdated). includeBuffer:false omits output tails.', { paged: { type: 'boolean' }, includeBuffer: { type: 'boolean', description: 'Default true; false drops buffer' } }],
@@ -3452,13 +3452,68 @@ function aliasSourceOfKind(value, kind) {
 // value still reaches the capability, which refuses it. Each applied change is reported in
 // aliasApplied as { from: 'field=value', to: 'field=value' }.
 const TERMINAL_KEY_SPELLINGS = Object.freeze({
-  enter: 'enter', return: 'enter', esc: 'esc', escape: 'esc', tab: 'tab', up: 'up', down: 'down', left: 'left', right: 'right',
-  'ctrl-c': 'ctrl-c', 'ctrl+c': 'ctrl-c',
+  enter: 'enter', return: 'enter', cr: 'enter',
+  esc: 'esc', escape: 'esc', tab: 'tab',
+  up: 'up', arrowup: 'up', 'arrow-up': 'up', arrow_up: 'up',
+  down: 'down', arrowdown: 'down', 'arrow-down': 'down', arrow_down: 'down',
+  left: 'left', arrowleft: 'left', 'arrow-left': 'left', arrow_left: 'left',
+  right: 'right', arrowright: 'right', 'arrow-right': 'right', arrow_right: 'right',
+  'ctrl-c': 'ctrl-c', 'ctrl+c': 'ctrl-c', ctrl_c: 'ctrl-c', '^c': 'ctrl-c',
 });
+const TERMINAL_EXTRA_SESSION_ALIASES = ['session_id', 'terminal_id', 'paneId', 'pane_id', 'pane'];
+const TERMINAL_EXTRA_INPUT_ALIASES = ['command', 'cmd', 'data'];
 function canonicalTerminalKey(value) {
   return typeof value === 'string' ? TERMINAL_KEY_SPELLINGS[value.trim().toLowerCase()] : undefined;
 }
 function normalizeTerminalKeys(next, applied) {
+  if (!usableAliasValue(next.sessionId)) {
+    for (const from of TERMINAL_EXTRA_SESSION_ALIASES) {
+      if (typeof next[from] === 'string' && next[from].trim() !== '') {
+        next.sessionId = next[from].trim();
+        delete next[from];
+        applied.push({ from, to: 'sessionId' });
+        break;
+      }
+    }
+  } else if (typeof next.sessionId === 'string' && next.sessionId !== next.sessionId.trim()) {
+    const trimmed = next.sessionId.trim();
+    applied.push({ from: 'sessionId=' + next.sessionId, to: 'sessionId=' + trimmed });
+    next.sessionId = trimmed;
+  }
+  const hasAnyWriteForm =
+    usableAliasValue(next.input) ||
+    usableAliasValue(next.message) ||
+    usableAliasValue(next.key) ||
+    usableAliasValue(next.keys);
+  if (!hasAnyWriteForm) {
+    const presentExtra = TERMINAL_EXTRA_INPUT_ALIASES.filter((from) => typeof next[from] === 'string' && next[from].trim() !== '');
+    if (presentExtra.length === 1) {
+      const from = presentExtra[0];
+      next.input = next[from];
+      delete next[from];
+      applied.push({ from, to: 'input' });
+    }
+  }
+  if (typeof next.message === 'string' && /(?:\r\n|\r|\n)+$/.test(next.message)) {
+    const stripped = next.message.replace(/(?:\r\n|\r|\n)+$/, '');
+    if (stripped.trim() !== '') {
+      next.message = stripped;
+      applied.push({ from: 'message(trailing newline)', to: 'message' });
+    }
+  }
+  const exclusiveOfKey =
+    !usableAliasValue(next.input) &&
+    !usableAliasValue(next.message) &&
+    !usableAliasValue(next.text) &&
+    !TERMINAL_EXTRA_INPUT_ALIASES.some((from) => usableAliasValue(next[from]));
+  if (exclusiveOfKey && Array.isArray(next.key) && next.key.length > 0 && next.keys === undefined) {
+    next.keys = next.key;
+    delete next.key;
+    applied.push({ from: 'key', to: 'keys' });
+  } else if (exclusiveOfKey && typeof next.keys === 'string' && next.keys.trim() !== '' && next.key === undefined) {
+    next.keys = [next.keys];
+    applied.push({ from: 'keys(string)', to: 'keys(array)' });
+  }
   const single = canonicalTerminalKey(next.key);
   if (single && single !== next.key) {
     applied.push({ from: 'key=' + next.key, to: 'key=' + single });
@@ -3657,6 +3712,11 @@ function coreAcceptedFieldsNote(method, row, params) {
 }
 const CAPABILITY_ERROR_HINTS = Object.freeze({
   'anti.agent.file_upload': 'Hint: pass filePaths: string[] (non-empty array of local file paths; aliases: files, paths) and refOrSelector (aliases: ref, selector).',
+  'terminal.write':
+    'Hint: pass sessionId (aliases: id, terminal, terminalId, session, session_id, terminal_id, paneId) and one of: ' +
+    'message for an OMP pane ({"sessionId":"<id>","message":"your instruction"}), ' +
+    'input ending in "\\r" for a shell ({"sessionId":"<id>","input":"echo ok\\r"}), ' +
+    'or keys for an ask dialog ({"sessionId":"<id>","keys":["down","enter"]}).',
 });
 async function invoke(rawMethod, params = {}, callerRequestId, meta) {
   const method = resolveCanonicalToolName(rawMethod);
@@ -3745,11 +3805,22 @@ async function invokeResolved(method, params = {}, callerRequestId, meta) {
         .map((group) => (group && Array.isArray(group.required) ? group.required.join(' + ') : ''))
         .filter((form) => form.length > 0);
       const example = exampleCallFor(advertisedDef);
+      const blankFieldNote =
+        method === 'terminal.write'
+          ? (typeof params.input === 'string' && params.input.trim() === ''
+              ? 'Field "input" was empty or whitespace-only (to press bare Enter as a Leader, pass key: "enter"). '
+              : typeof params.message === 'string' && params.message.trim() === ''
+                ? 'Field "message" was empty or whitespace-only. '
+                : '')
+          : '';
+      const hint = CAPABILITY_ERROR_HINTS[method] ? `${CAPABILITY_ERROR_HINTS[method]} ` : '';
       throw new Error(JSON.stringify({
         code: 'INVALID_ARGUMENT',
         message: `Capability '${method}' requires one of: ${forms.join(' | ')}. ` +
-          'None of the advertised argument forms was fully supplied, so the call is refused rather than dispatched with an ambiguous payload.' +
-          (example ? ` Example: ${example}` : ''),
+          blankFieldNote +
+          'None of the advertised argument forms was fully supplied, so the call is refused rather than dispatched with an ambiguous payload. ' +
+          hint +
+          (example ? `Example: ${example}` : ''),
         details: { capability: method, oneOf: forms, ...(example ? { example } : {}) },
       }));
     }

@@ -200,6 +200,8 @@ export interface TerminalWriteResult {
   delivery?: 'started' | 'pending' | 'not_running';
   /** The run the terminal showed when `delivery` was decided. */
   deliveryRun?: TerminalRunSnapshot;
+  /** Milliseconds spent waiting for a running OMP turn to reach run-idle when `waitIdleMs` was passed and the target was busy. */
+  waitedIdleMs?: number;
 }
 
 const SESSION_SLEEPING_CODE = 'SESSION_SLEEPING' as const;
@@ -506,18 +508,23 @@ function assertLeaderTargetNotBusy(sessionId: string): void {
   throw new CapabilityError(
     'TERMINAL_BUSY',
     `Terminal "${sessionId}" is running an OMP turn (run ${run.runSeq}); input typed now would land inside that prompt. ` +
-      `Wait with terminal.wait { "sessionId": "${sessionId}", "condition": "run-idle" } and write again, or pass force:true to write anyway`,
-    { sessionId, run, recovery: 'terminal.wait condition run-idle, then terminal.write; force:true overrides' }
+      `Wait with terminal.wait { "sessionId": "${sessionId}", "condition": "run-idle" } and write again, pass waitIdleMs (up to ${TERMINAL_WRITE_WAIT_IDLE_MAX_MS}ms) to wait for run-idle before writing, or pass force:true to write anyway`,
+    { sessionId, run, recovery: 'terminal.wait condition run-idle, then terminal.write (or waitIdleMs <= 30000); force:true overrides' }
   );
 }
 
-/** Longest time one `terminal.write` waits for an idle OMP to start a run (the handler is aborted at 10 s: policy 15 s minus the 5 s cancellation ack). */
+/** Longest time one `terminal.write` waits for a running OMP turn to reach run-idle when the caller opts into `waitIdleMs`. */
+export const TERMINAL_WRITE_WAIT_IDLE_MAX_MS = 30_000;
+const TERMINAL_WRITE_WAIT_IDLE_POLL_MS = 100;
+/** Base execution budget for the write + theme-gate probe + delivery check phase (10 s). */
+const TERMINAL_WRITE_BASE_BUDGET_MS = 10_000;
+/** Longest time one `terminal.write` waits for an idle OMP to start a run (inside the 10 s write phase budget). */
 export const TERMINAL_WRITE_DELIVERY_MAX_MS = 7_000;
 export const TERMINAL_WRITE_DELIVERY_DEFAULT_MS = 5_000;
 const TERMINAL_WRITE_DELIVERY_POLL_MS = 100;
 /** Seconds without a new run after which worker-status / wait-workers call a prompt undelivered (their `--undelivered-sec` default). */
 const TERMINAL_WRITE_UNDELIVERED_AFTER_S = 90;
-/** The delivery wait ends 1.5 s ahead of the 10 s execution deadline, counted from the start of the call, so a slow write or wake only shortens it. */
+/** The delivery wait ends 1.5 s ahead of the 10 s write-phase deadline, counted from the start of the write phase, so a slow write or wake only shortens it. */
 const TERMINAL_WRITE_BUDGET_MS = 8_500;
 /** `omp ...` typed on purpose: a Leader starting (or resuming) OMP in a terminal whose OMP has ended. */
 const OMP_LAUNCH_RE = /^\s*(?:&\s*)?omp(?:\.exe)?(?:\s|$)/i;
@@ -569,8 +576,8 @@ function assertMessageTargetLive(terminal: TerminalManager, sessionId: string, f
   if (run.state === 'waiting_user') {
     throw new CapabilityError(
       'TERMINAL_BUSY',
-      `Terminal "${sessionId}" is waiting on an ask dialog: a message would be typed into it. Answer the dialog with keys first (worker-status lists ask.questions[].answerKeys), then send the message`,
-      { sessionId, run, recovery: 'terminal.write keys with answerKeys, then message' }
+      `Terminal "${sessionId}" is waiting on an ask dialog: a message would be typed into it. Answer the dialog with keys first (worker-status lists ask.questions[].answerKeys, e.g. keys: ["down", "enter"]), or wait with terminal.wait { "sessionId": "${sessionId}", "condition": "run-idle" }, then send the message`,
+      { sessionId, run, recovery: 'terminal.write keys with answerKeys (or terminal.wait condition run-idle), then message' }
     );
   }
   if (!force) assertLeaderTargetNotBusy(sessionId);
@@ -590,57 +597,248 @@ const TERMINAL_WRITE_KEY_SEQUENCES = {
 } as const;
 export const TERMINAL_WRITE_KEYS = Object.keys(TERMINAL_WRITE_KEY_SEQUENCES) as ReadonlyArray<keyof typeof TERMINAL_WRITE_KEY_SEQUENCES>;
 
+/** Unambiguous spellings accepted for `key` / `keys` (trimmed, case-insensitive). */
+const TERMINAL_WRITE_KEY_ALIASES: Readonly<Record<string, keyof typeof TERMINAL_WRITE_KEY_SEQUENCES>> = {
+  enter: 'enter',
+  return: 'enter',
+  cr: 'enter',
+  esc: 'esc',
+  escape: 'esc',
+  'ctrl-c': 'ctrl-c',
+  'ctrl+c': 'ctrl-c',
+  ctrl_c: 'ctrl-c',
+  '^c': 'ctrl-c',
+  tab: 'tab',
+  up: 'up',
+  arrowup: 'up',
+  'arrow-up': 'up',
+  arrow_up: 'up',
+  down: 'down',
+  arrowdown: 'down',
+  'arrow-down': 'down',
+  arrow_down: 'down',
+  right: 'right',
+  arrowright: 'right',
+  'arrow-right': 'right',
+  arrow_right: 'right',
+  left: 'left',
+  arrowleft: 'left',
+  'arrow-left': 'left',
+  arrow_left: 'left',
+};
+
+const TERMINAL_WRITE_SESSION_ALIASES = ['id', 'terminal', 'terminalId', 'session', 'session_id', 'terminal_id', 'paneId', 'pane_id', 'pane'] as const;
+const TERMINAL_WRITE_INPUT_ALIASES = ['text', 'command', 'cmd', 'data'] as const;
+
+const TERMINAL_WRITE_EXAMPLES =
+  'Examples — OMP pane chat (Leader): {"sessionId":"<id>","message":"your instruction"}; ' +
+  'shell command: {"sessionId":"<id>","input":"echo ok\\r"}; ' +
+  'ask dialog (Leader): {"sessionId":"<id>","keys":["down","enter"]}.';
+
+function canonicalTerminalWriteKey(raw: unknown): keyof typeof TERMINAL_WRITE_KEY_SEQUENCES | undefined {
+  if (typeof raw !== 'string') return undefined;
+  return TERMINAL_WRITE_KEY_ALIASES[raw.trim().toLowerCase()];
+}
+
+function resolveTerminalWriteSessionId(raw: Record<string, unknown>): string {
+  if (typeof raw.sessionId === 'string' && raw.sessionId.trim().length > 0) return raw.sessionId.trim();
+  if (raw.sessionId === undefined || raw.sessionId === null) {
+    for (const alias of TERMINAL_WRITE_SESSION_ALIASES) {
+      const value = raw[alias];
+      if (typeof value === 'string' && value.trim().length > 0) return value.trim();
+    }
+  }
+  throw new CapabilityError(
+    'INVALID_ARGUMENT',
+    `Field "sessionId" is required and must be a non-empty string (aliases: ${TERMINAL_WRITE_SESSION_ALIASES.join(', ')}). ${TERMINAL_WRITE_EXAMPLES}`,
+    { invalidFields: ['sessionId'] }
+  );
+}
+
+function describeMessageControlChar(text: string): string {
+  if (/[\r\n\u0085\u2028\u2029]/.test(text)) return 'contains an embedded line break';
+  if (text.includes('\t')) return 'contains a tab character';
+  const match = MESSAGE_CONTROL_CHARS.exec(text);
+  const codePoint = match ? match[0].codePointAt(0) : undefined;
+  const hex = codePoint !== undefined ? `U+${codePoint.toString(16).toUpperCase().padStart(4, '0')}` : 'unknown';
+  return `contains a disallowed control or invisible format character (${hex})`;
+}
+
 /** Most keys one `terminal.write { keys }` call sends (an ask dialog needs a handful of arrows plus Enter). */
 const TERMINAL_WRITE_KEYS_MAX = 16;
 
 /**
- * The text a `terminal.write` call types: `input`, or the sequence of `key` / `keys` (Leader only; exactly one form).
- * Whitespace-only `input` never reaches here: the argument layer refuses it as no usable value, so a bare Enter is `key: "enter"`.
+ * The text a `terminal.write` call types: `input`, `message`, or the sequence of `key` / `keys` (Leader only; exactly one form).
+ * Whitespace-only `input` is refused as no usable value, so a bare Enter is `key: "enter"`.
  */
-function resolveWriteInput(params: { input?: string; message?: string; key?: string; keys?: string[] }, isLeader: boolean): string {
-  if (params.message !== undefined) {
-    if (!isLeader) throw new CapabilityError('INVALID_ARGUMENT', 'message is only available to a Leader terminal; type plain text with input');
-    if (params.input !== undefined || params.key !== undefined || params.keys !== undefined) {
-      throw new CapabilityError('INVALID_ARGUMENT', 'pass exactly one of input, message, key or keys');
+function resolveWriteInput(
+  params: { input?: unknown; message?: unknown; key?: unknown; keys?: unknown } & Record<string, unknown>,
+  isLeader: boolean
+): string {
+  const presentPrimary: string[] = [];
+  for (const field of ['input', 'message', 'key', 'keys'] as const) {
+    if (params[field] !== undefined) presentPrimary.push(field);
+  }
+  const presentAliases: string[] = [];
+  for (const alias of TERMINAL_WRITE_INPUT_ALIASES) {
+    if (params[alias] !== undefined) presentAliases.push(alias);
+  }
+  // Resolve unambiguous input alias only when no primary input form and only one alias is present.
+  let resolvedInput: unknown = params.input;
+  let inputFieldName = 'input';
+  if (presentPrimary.length === 0 && presentAliases.length === 1) {
+    inputFieldName = presentAliases[0]!;
+    resolvedInput = params[inputFieldName];
+    presentPrimary.push('input');
+  } else if (presentAliases.length > 0) {
+    const conflicting = [...presentPrimary, ...presentAliases];
+    throw new CapabilityError(
+      'INVALID_ARGUMENT',
+      `Conflicting fields (${conflicting.join(', ')}): pass exactly one of input, message, key, or keys without duplicate aliases. ${TERMINAL_WRITE_EXAMPLES}`,
+      { invalidFields: conflicting, conflictingFields: conflicting }
+    );
+  }
+  if (presentPrimary.length > 1) {
+    const hasKeyForm = presentPrimary.includes('key') || presentPrimary.includes('keys');
+    let hint = '';
+    if (presentPrimary.includes('input') && hasKeyForm) {
+      hint = ' Do not combine input with key/keys: to submit a shell command, end input with "\\r" instead.';
+    } else if (presentPrimary.includes('message') && hasKeyForm) {
+      hint = ' Do not combine message with key/keys: message already appends Enter automatically.';
+    } else if (presentPrimary.includes('input') && presentPrimary.includes('message')) {
+      hint = ' Do not combine input and message: use message for a live OMP pane or input (ending in "\\r") for a shell pane.';
+    } else if (presentPrimary.includes('key') && presentPrimary.includes('keys')) {
+      hint = ' Do not combine key and keys: pass either one key or a keys array.';
     }
-    const message = params.message;
-    if (typeof message !== 'string' || message.trim().length === 0 || message.length > LINE_MAX_CHARS || MESSAGE_CONTROL_CHARS.test(message)) {
+    throw new CapabilityError(
+      'INVALID_ARGUMENT',
+      `Conflicting fields (${presentPrimary.join(', ')}): pass exactly one of input, message, key, or keys.${hint} ${TERMINAL_WRITE_EXAMPLES}`,
+      { invalidFields: presentPrimary, conflictingFields: presentPrimary }
+    );
+  }
+  if (params.message !== undefined) {
+    if (!isLeader) {
       throw new CapabilityError(
         'INVALID_ARGUMENT',
-        `message must be one non-empty line of plain text of at most ${LINE_MAX_CHARS} characters, with no line breaks, tabs or other control characters. Put long or multi-line instructions in a file and send a message that references its path`
+        `Field "message" is only available to a Leader terminal; type plain text with "input" (ending in "\\r" to submit). ${TERMINAL_WRITE_EXAMPLES}`,
+        { invalidFields: ['message'] }
+      );
+    }
+    if (typeof params.message !== 'string') {
+      throw new CapabilityError(
+        'INVALID_ARGUMENT',
+        `Field "message" must be a non-empty single-line string, got ${typeof params.message}. ${TERMINAL_WRITE_EXAMPLES}`,
+        { invalidFields: ['message'] }
+      );
+    }
+    // Strip trailing line breaks agents add out of habit from `input`; `message` appends Enter itself.
+    // Embedded line breaks, tabs, and all other control/format characters are still strictly refused below.
+    const message = params.message.replace(/(?:\r\n|\r|\n)+$/, '');
+    if (message.trim().length === 0) {
+      throw new CapabilityError(
+        'INVALID_ARGUMENT',
+        `Field "message" must be a non-empty single line of plain text (received empty or whitespace-only text). ${TERMINAL_WRITE_EXAMPLES}`,
+        { invalidFields: ['message'] }
+      );
+    }
+    if (message.length > LINE_MAX_CHARS) {
+      throw new CapabilityError(
+        'INVALID_ARGUMENT',
+        `Field "message" is ${message.length} characters, exceeding the ${LINE_MAX_CHARS}-character limit. Put long or multi-line instructions in a file and send a message that references its path. ${TERMINAL_WRITE_EXAMPLES}`,
+        { invalidFields: ['message'] }
+      );
+    }
+    if (MESSAGE_CONTROL_CHARS.test(message)) {
+      throw new CapabilityError(
+        'INVALID_ARGUMENT',
+        `Field "message" ${describeMessageControlChar(message)}: message must be one non-empty line of plain text of at most ${LINE_MAX_CHARS} characters, with no line breaks, tabs or other control characters. Put long or multi-line instructions in a file and send a message that references its path. ${TERMINAL_WRITE_EXAMPLES}`,
+        { invalidFields: ['message'] }
       );
     }
     if (MESSAGE_PASSTHROUGH_SIGIL.test(message)) {
       throw new CapabilityError(
         'INVALID_ARGUMENT',
-        'message cannot start with a shell/code passthrough sigil (! $ & >) or a slash (/): the agent CLI would run it as a shell or code command, or as a slash command (/exit, /new, ...), outside every gate. To run a command in the worker\'s shell use input (judged as a shell line), or ask the worker in words'
+        `Field "message" cannot start with a shell/code passthrough sigil (! $ & >) or a slash (/): the agent CLI would run it as a shell or code command, or as a slash command (/exit, /new, ...), outside every gate. To run a command in the worker's shell use "input" (judged as a shell line), or ask the worker in words. ${TERMINAL_WRITE_EXAMPLES}`,
+        { invalidFields: ['message'] }
       );
     }
     return message;
   }
   if (params.key !== undefined || params.keys !== undefined) {
-    if (!isLeader) throw new CapabilityError('INVALID_ARGUMENT', 'key / keys are only available to a Leader terminal; type plain text with input');
-    if (params.input !== undefined || (params.key !== undefined && params.keys !== undefined)) {
-      throw new CapabilityError('INVALID_ARGUMENT', 'pass exactly one of input, key or keys');
+    const fieldName = params.key !== undefined ? 'key' : 'keys';
+    if (!isLeader) {
+      throw new CapabilityError(
+        'INVALID_ARGUMENT',
+        `Field "${fieldName}" is only available to a Leader terminal; type plain text with "input" (ending in "\\r" to submit). ${TERMINAL_WRITE_EXAMPLES}`,
+        { invalidFields: [fieldName] }
+      );
     }
-    const names = params.key !== undefined ? [params.key] : params.keys;
-    if (!Array.isArray(names) || names.length === 0 || names.length > TERMINAL_WRITE_KEYS_MAX) {
-      throw new CapabilityError('INVALID_ARGUMENT', `keys must be a list of 1..${TERMINAL_WRITE_KEYS_MAX} key names`);
+    let names: unknown[];
+    if (params.key !== undefined) {
+      if (Array.isArray(params.key)) names = params.key;
+      else if (typeof params.key === 'string') names = [params.key];
+      else {
+        throw new CapabilityError(
+          'INVALID_ARGUMENT',
+          `Field "key" must be a key name (${TERMINAL_WRITE_KEYS.join(', ')}), got ${typeof params.key}. ${TERMINAL_WRITE_EXAMPLES}`,
+          { invalidFields: ['key'] }
+        );
+      }
+    } else if (Array.isArray(params.keys)) {
+      names = params.keys;
+    } else if (typeof params.keys === 'string') {
+      names = params.keys.trim().length > 0 ? [params.keys] : [];
+    } else {
+      throw new CapabilityError(
+        'INVALID_ARGUMENT',
+        `Field "keys" must be a list of 1..${TERMINAL_WRITE_KEYS_MAX} key names (${TERMINAL_WRITE_KEYS.join(', ')}), got ${typeof params.keys}. ${TERMINAL_WRITE_EXAMPLES}`,
+        { invalidFields: ['keys'] }
+      );
+    }
+    if (names.length === 0 || names.length > TERMINAL_WRITE_KEYS_MAX) {
+      throw new CapabilityError(
+        'INVALID_ARGUMENT',
+        `Field "${fieldName}" must be a list of 1..${TERMINAL_WRITE_KEYS_MAX} key names (${TERMINAL_WRITE_KEYS.join(', ')}), got ${names.length}. ${TERMINAL_WRITE_EXAMPLES}`,
+        { invalidFields: [fieldName] }
+      );
+    }
+    const canonicalNames: Array<keyof typeof TERMINAL_WRITE_KEY_SEQUENCES> = [];
+    for (let i = 0; i < names.length; i += 1) {
+      const canonical = canonicalTerminalWriteKey(names[i]);
+      if (canonical === undefined) {
+        throw new CapabilityError(
+          'INVALID_ARGUMENT',
+          `Field "${fieldName}" has invalid key ${JSON.stringify(names[i])}${names.length > 1 ? ` at index ${i}` : ''}: key must be one of ${TERMINAL_WRITE_KEYS.join(', ')}. ${TERMINAL_WRITE_EXAMPLES}`,
+          { invalidFields: [fieldName] }
+        );
+      }
+      canonicalNames.push(canonical);
     }
     // An Esc followed by another key in the same write is read by the terminal input parser as Alt+that key.
-    if (names.slice(0, -1).includes('esc')) {
-      throw new CapabilityError('INVALID_ARGUMENT', 'esc must be the last key of a write (an Esc followed by another key in the same write reads as Alt+key): send it in its own call');
+    if (canonicalNames.slice(0, -1).includes('esc')) {
+      throw new CapabilityError(
+        'INVALID_ARGUMENT',
+        `Field "${fieldName}": esc must be the last key of a write (an Esc followed by another key in the same write reads as Alt+key): send it in its own call. ${TERMINAL_WRITE_EXAMPLES}`,
+        { invalidFields: [fieldName] }
+      );
     }
-    return names
-      .map((name) => {
-        const sequence = typeof name === 'string' ? (TERMINAL_WRITE_KEY_SEQUENCES as Record<string, string | undefined>)[name] : undefined;
-        if (sequence === undefined) throw new CapabilityError('INVALID_ARGUMENT', `key must be one of ${TERMINAL_WRITE_KEYS.join(', ')}`);
-        return sequence;
-      })
-      .join('');
+    return canonicalNames.map((name) => TERMINAL_WRITE_KEY_SEQUENCES[name]).join('');
   }
-  if (typeof params.input !== 'string') throw new CapabilityError('INVALID_ARGUMENT', 'input string (or, for a Leader, key / keys) is required');
-  return params.input;
+  if (typeof resolvedInput !== 'string') {
+    throw new CapabilityError(
+      'INVALID_ARGUMENT',
+      `Field "${inputFieldName}" must be a non-empty string (or, for a Leader, pass "message", "key", or "keys"). ${TERMINAL_WRITE_EXAMPLES}`,
+      { invalidFields: [inputFieldName] }
+    );
+  }
+  if (resolvedInput.trim().length === 0) {
+    throw new CapabilityError(
+      'INVALID_ARGUMENT',
+      `Field "${inputFieldName}" cannot be empty or whitespace-only (to press bare Enter as a Leader, pass key: "enter"). ${TERMINAL_WRITE_EXAMPLES}`,
+      { invalidFields: [inputFieldName] }
+    );
+  }
+  return resolvedInput;
 }
 
 /**
@@ -1035,10 +1233,10 @@ export function registerTerminalCapabilities(
   const readProcesses = deps.readProcesses ?? (() => snapshotProcessPidsCached(IDLE_PROBE_MAX_AGE_MS, IDLE_PROBE_TIMEOUT_MS));
   // Pane id -> epoch ms before which it is not handed out as an idle pane (see the PANE_CLAIM_* constants).
   const claimedUntil = new Map<string, number>();
-  catalogue.register<{ sessionId: string; input?: string; message?: string; key?: string; keys?: string[]; force?: boolean; shell?: boolean; deliveryWaitMs?: number }, TerminalWriteResult>({
+  catalogue.register<{ sessionId: string; input?: string; message?: string; key?: string; keys?: string[]; force?: boolean; shell?: boolean; deliveryWaitMs?: number; waitIdleMs?: number }, TerminalWriteResult>({
     name: 'terminal.write',
     description:
-      'Write raw input text to one of your terminal split panes (the panes under the terminal you run in; never the terminal you run in itself). Writing to a SLEEPING pane wakes it (a fresh shell in the same cwd) and then delivers the input; the result reports woke=true. The result also carries writtenAt (epoch ms taken just before the write) and, when the terminal has an OMP run file, its run state from before the write: pass writtenAt to terminal.wait run-idle as afterEventAt to wait for the answer to THIS input. written:false means no live shell was confirmed to take the input (a dead terminal, a failed wake or a failed daemon call; a daemon call that timed out may still have delivered it): check the terminal with terminal.list before writing again, or re-create it. A Leader terminal (marked by the user) may write to any live terminal of any project except its own: a terminal whose OMP run is `running` is refused with TERMINAL_BUSY unless force:true. A terminal whose OMP has ended (it exited, crashed or stopped heartbeating) is refused with OMP_NOT_RUNNING, because the input would go to the shell and nothing would answer it: start a new OMP with an input that begins with `omp `, recycle the worker (terminal.close, terminal.create, a continuation prompt), or pass shell:true to type into the shell on purpose. After a prompt (input ending in Enter) typed into an idle OMP the result carries delivery: `started` (a run began: runSeq grew or the state left idle) or `pending` (alive but still idle after deliveryWaitMs, default 5000, maximum 7000, shortened to the call budget; 0 skips the check) or `not_running` (its OMP ended: the line went to the shell): pending is NOT a failure, a worker often needs 15 to 55 s to finish its old turn and start the run, so check `worker-status --since <writtenAt> --min-run-seq <pre-write runSeq + 1>` and treat the prompt as not received only after 90 s without a new run; not_running means recycle the worker. A Leader sends Enter, Esc, Ctrl-C, Tab and the arrow keys with `key` or `keys` instead of `input` (whitespace-only input is refused as no usable value), and a one-line chat message to a worker\'s OMP with `message` instead of `input` (live OMP run only, not while it waits on an ask dialog; Enter added; no leading ! $ & > or /; a line that starts with a theme command is still judged as one); `keys` answers the ask dialog of a worker with the ask.questions[].answerKeys[option] list that worker-status / wait-workers print, and Esc, left and right sent into a terminal with a live OMP never count as shell-line editing for the theme gate, while up/down count as such (they recall an unjudged history line, so the next Enter or message there is refused until ctrl-c) unless the run is waiting_user (an ask dialog is open). A terminal a Leader drives (a worker) has the theme-CLI lines it types here checked like its bash tool: each completed line that names hrv/haravan/shopify theme is judged by the same rules (read actions pass; `hrv theme push [--only <files>] --nodelete` passes against the theme id the folder is bound to, live or copy alike, once `hrv theme info -j` there succeeds and reports that same id (no `--nodelete`: REFUSED_THEME_PUSH_NODELETE; a push without `--only` must add `--ignore config/settings_data.json`: REFUSED_THEME_PUSH_SETTINGS_DATA); `hrv theme dev` additionally needs a non-live theme; `--force`, `--prune`, another theme id, publish/delete and every Shopify/Sapo write are refused) and anything refused comes back as POLICY_DENIED with a REFUSED_THEME_* refusalCode: report NEEDS_INPUT to your Leader with the exact command instead of retrying. A worker may type only plain text, Enter, Backspace, Tab, Esc and Ctrl-C: any other control key, a line that ends in a continuation (a trailing backtick, backslash, caret, pipe, ampersand or comma, or an open quote or bracket) and a line that cannot be read back (after Esc or Tab, or over 8 KiB) are refused too, so write a multi-line script to a file instead',
+      'Write raw input text to one of your terminal split panes (the panes under the terminal you run in; never the terminal you run in itself). Writing to a SLEEPING pane wakes it (a fresh shell in the same cwd) and then delivers the input; the result reports woke=true. The result also carries writtenAt (epoch ms taken just before the write) and, when the terminal has an OMP run file, its run state from before the write: pass writtenAt to terminal.wait run-idle as afterEventAt to wait for the answer to THIS input. written:false means no live shell was confirmed to take the input (a dead terminal, a failed wake or a failed daemon call; a daemon call that timed out may still have delivered it): check the terminal with terminal.list before writing again, or re-create it. A Leader terminal (marked by the user) may write to any live terminal of any project except its own: a terminal whose OMP run is `running` is refused with TERMINAL_BUSY unless force:true (or pass waitIdleMs up to 30000 to wait for run-idle before writing; default 0 fails immediately). A terminal whose OMP has ended (it exited, crashed or stopped heartbeating) is refused with OMP_NOT_RUNNING, because the input would go to the shell and nothing would answer it: start a new OMP with an input that begins with `omp `, recycle the worker (terminal.close, terminal.create, a continuation prompt), or pass shell:true to type into the shell on purpose. After a prompt (input ending in Enter) typed into an idle OMP the result carries delivery: `started` (a run began: runSeq grew or the state left idle) or `pending` (alive but still idle after deliveryWaitMs, default 5000, maximum 7000, shortened to the call budget; 0 skips the check) or `not_running` (its OMP ended: the line went to the shell): pending is NOT a failure, a worker often needs 15 to 55 s to finish its old turn and start the run, so check `worker-status --since <writtenAt> --min-run-seq <pre-write runSeq + 1>` and treat the prompt as not received only after 90 s without a new run; not_running means recycle the worker. A Leader sends Enter, Esc, Ctrl-C, Tab and the arrow keys with `key` or `keys` instead of `input` (whitespace-only input is refused as no usable value), and a one-line chat message to a worker\'s OMP with `message` instead of `input` (live OMP run only, not while it waits on an ask dialog; Enter added; no leading ! $ & > or /; a line that starts with a theme command is still judged as one); `keys` answers the ask dialog of a worker with the ask.questions[].answerKeys[option] list that worker-status / wait-workers print, and Esc, left and right sent into a terminal with a live OMP never count as shell-line editing for the theme gate, while up/down count as such (they recall an unjudged history line, so the next Enter or message there is refused until ctrl-c) unless the run is waiting_user (an ask dialog is open). A terminal a Leader drives (a worker) has the theme-CLI lines it types here checked like its bash tool: each completed line that names hrv/haravan/shopify theme is judged by the same rules (read actions pass; `hrv theme push [--only <files>] --nodelete` passes against the theme id the folder is bound to, live or copy alike, once `hrv theme info -j` there succeeds and reports that same id (no `--nodelete`: REFUSED_THEME_PUSH_NODELETE; a push without `--only` must add `--ignore config/settings_data.json`: REFUSED_THEME_PUSH_SETTINGS_DATA); `hrv theme dev` additionally needs a non-live theme; `--force`, `--prune`, another theme id, publish/delete and every Shopify/Sapo write are refused) and anything refused comes back as POLICY_DENIED with a REFUSED_THEME_* refusalCode: report NEEDS_INPUT to your Leader with the exact command instead of retrying. A worker may type only plain text, Enter, Backspace, Tab, Esc and Ctrl-C: any other control key, a line that ends in a continuation (a trailing backtick, backslash, caret, pipe, ampersand or comma, or an open quote or bracket) and a line that cannot be read back (after Esc or Tab, or over 8 KiB) are refused too, so write a multi-line script to a file instead',
     risk: 'write',
     policy: {
       effect: 'interactive-effect',
@@ -1048,7 +1246,7 @@ export function registerTerminalCapabilities(
       duplicateMode: 'reject-concurrent',
       recordedVisibility: 'tenant-scoped',
       receiptReadPermission: 'write',
-      timeoutMs: 15_000,
+      timeoutMs: TERMINAL_WRITE_WAIT_IDLE_MAX_MS + TERMINAL_WRITE_BASE_BUDGET_MS + TERMINAL_CANCELLATION_ACK_MS,
       retentionPolicy: 'run-durable',
       ownerCancellationBehavior: 'abort-immediate',
       subscriberDisconnectBehavior: 'abort-when-unobserved',
@@ -1066,30 +1264,89 @@ export function registerTerminalCapabilities(
         force: { type: 'boolean', description: 'Leader only: write even while the target OMP run is running (the input lands inside the running prompt)' },
         shell: { type: 'boolean', description: 'Leader only: type into the terminal shell on purpose even though its OMP has ended (otherwise OMP_NOT_RUNNING; an input that begins with "omp " is always allowed)' },
         deliveryWaitMs: { type: 'number', description: `Leader only: how long to wait, after a prompt typed into an idle OMP, for a run to start (default ${TERMINAL_WRITE_DELIVERY_DEFAULT_MS}, maximum ${TERMINAL_WRITE_DELIVERY_MAX_MS}; 0 skips the check). The result then carries delivery "started", "pending" (not a failure) or "not_running"` },
+        waitIdleMs: { type: 'number', description: `Leader only: wait up to ${TERMINAL_WRITE_WAIT_IDLE_MAX_MS}ms for a running OMP turn to reach run-idle before writing, instead of failing immediately with TERMINAL_BUSY (default 0: fail immediately)` },
       },
       required: ['sessionId'],
       oneOf: [{ required: ['input'] }, { required: ['message'] }, { required: ['key'] }, { required: ['keys'] }],
     },
     execute: async (
-      rawParams: { sessionId: string; input?: string; message?: string; key?: string; keys?: string[]; force?: boolean; shell?: boolean; deliveryWaitMs?: number },
+      rawParams: { sessionId: string; input?: string; message?: string; key?: string; keys?: string[]; force?: boolean; shell?: boolean; deliveryWaitMs?: number; waitIdleMs?: number },
       context?: CapabilityRequestContext | AuthenticatedCapabilityContext
     ) => {
-      if (!rawParams.sessionId || typeof rawParams.sessionId !== 'string') {
-        throw new CapabilityError('INVALID_ARGUMENT', 'sessionId is required');
-      }
-      const startedAt = Date.now();
+      const sessionId = resolveTerminalWriteSessionId(rawParams as Record<string, unknown>);
       const signal = (context && 'signal' in context ? context.signal : undefined) ?? (context && 'control' in context ? context.control?.signal : undefined);
       const scope = resolveTerminalCallerScope(ownership, context);
-      assertTerminalOwnership(scope, rawParams.sessionId);
+      assertTerminalOwnership(scope, sessionId);
       const isMessage = rawParams.message !== undefined;
-      const params = { ...rawParams, input: resolveWriteInput(rawParams, scope.bound && scope.leader) };
+      if (rawParams.force !== undefined && typeof rawParams.force !== 'boolean') {
+        throw new CapabilityError('INVALID_ARGUMENT', `Field "force" must be a boolean, got ${typeof rawParams.force}.`, { invalidFields: ['force'] });
+      }
+      if (rawParams.shell !== undefined && typeof rawParams.shell !== 'boolean') {
+        throw new CapabilityError('INVALID_ARGUMENT', `Field "shell" must be a boolean, got ${typeof rawParams.shell}.`, { invalidFields: ['shell'] });
+      }
+      const params = { ...rawParams, sessionId, input: resolveWriteInput(rawParams as Record<string, unknown>, scope.bound && scope.leader) };
       if (params.deliveryWaitMs !== undefined && (typeof params.deliveryWaitMs !== 'number' || !Number.isFinite(params.deliveryWaitMs) || params.deliveryWaitMs < 0)) {
-        throw new CapabilityError('INVALID_ARGUMENT', 'deliveryWaitMs must be a finite number of milliseconds, 0 or more');
+        throw new CapabilityError(
+          'INVALID_ARGUMENT',
+          `Field "deliveryWaitMs" must be a finite number of milliseconds, 0 or more (maximum ${TERMINAL_WRITE_DELIVERY_MAX_MS}).`,
+          { invalidFields: ['deliveryWaitMs'] }
+        );
+      }
+      if (params.waitIdleMs !== undefined && (typeof params.waitIdleMs !== 'number' || !Number.isFinite(params.waitIdleMs) || params.waitIdleMs < 0)) {
+        throw new CapabilityError(
+          'INVALID_ARGUMENT',
+          `Field "waitIdleMs" must be a finite number of milliseconds, 0 or more (maximum ${TERMINAL_WRITE_WAIT_IDLE_MAX_MS}).`,
+          { invalidFields: ['waitIdleMs'] }
+        );
       }
       const deliveryWaitMs = Math.min(params.deliveryWaitMs ?? deps.deliveryWaitMs ?? TERMINAL_WRITE_DELIVERY_DEFAULT_MS, TERMINAL_WRITE_DELIVERY_MAX_MS);
-      if (scope.bound && scope.leader && params.force !== true) assertLeaderTargetNotBusy(params.sessionId);
+      const waitIdleMs = params.waitIdleMs === undefined ? 0 : Math.min(params.waitIdleMs, TERMINAL_WRITE_WAIT_IDLE_MAX_MS);
+      const abortedError = (): Error =>
+        Object.assign(new Error('terminal.write was aborted before the input was written; nothing was typed'), { code: 'ABORTED', name: 'AbortError' });
+      let waitedIdleMs: number | undefined;
+      if (scope.bound && scope.leader && params.force !== true) {
+        const initialRun = leaderRunSnapshot(params.sessionId);
+        if (initialRun?.state === 'running') {
+          if (waitIdleMs <= 0) {
+            assertLeaderTargetNotBusy(params.sessionId);
+          } else {
+            const waitStartedAt = Date.now();
+            try {
+              await waitForRunSettled(params.sessionId, {
+                timeoutMs: waitIdleMs,
+                signal,
+                pollMs: TERMINAL_WRITE_WAIT_IDLE_POLL_MS,
+              });
+            } catch (err) {
+              if (err instanceof CapabilityError && err.code === 'WAIT_ABORTED') throw abortedError();
+              if (err instanceof CapabilityError && err.code === 'WAIT_TIMEOUT') {
+                const latestRun = leaderRunSnapshot(params.sessionId) ?? initialRun;
+                const elapsed = Date.now() - waitStartedAt;
+                throw new CapabilityError(
+                  'TERMINAL_BUSY',
+                  `Terminal "${params.sessionId}" is still running an OMP turn (run ${latestRun.runSeq}) after waiting ${elapsed}ms (waitIdleMs=${waitIdleMs}); input typed now would land inside that prompt. ` +
+                    `Wait with terminal.wait { "sessionId": "${params.sessionId}", "condition": "run-idle" } and write again, or pass force:true to write anyway`,
+                  {
+                    sessionId: params.sessionId,
+                    run: latestRun,
+                    waitIdleMs,
+                    waitedIdleMs: elapsed,
+                    recovery: 'terminal.wait condition run-idle, then terminal.write; force:true overrides',
+                  }
+                );
+              }
+              throw err;
+            }
+            if (signal?.aborted) throw abortedError();
+            waitedIdleMs = Date.now() - waitStartedAt;
+            assertTerminalOwnership(scope, params.sessionId);
+            assertLeaderTargetNotBusy(params.sessionId);
+          }
+        }
+      }
       if (scope.bound && scope.leader && !isMessage && params.shell !== true) assertLeaderTargetRunsOmp(terminal, params.sessionId, params.input);
       if (isMessage) assertMessageTargetLive(terminal, params.sessionId, params.force === true);
+      const writePhaseStartedAt = Date.now();
       const registry = LeaderRegistry.getInstance();
       const deliver = async (): Promise<TerminalWriteResult> => {
         const before = probeTerminalLifecycle(terminal, params.sessionId);
@@ -1150,6 +1407,7 @@ export function registerTerminalCapabilities(
           sessionGeneration: after?.sessionGeneration,
           writtenAt,
           ...(run ? { run } : {}),
+          ...(waitedIdleMs !== undefined ? { waitedIdleMs } : {}),
         };
         if (wasSleeping && !woke) {
           result.message =
@@ -1168,7 +1426,7 @@ export function registerTerminalCapabilities(
         // A Leader's prompt into an idle OMP: say whether a run started, so nobody has to guess from a silent worker.
         // lastEventAt is no evidence (the previous turn closing moves it); the run counter or the state is.
         if (scope.bound && scope.leader && run?.state === 'idle' && delivered !== false && !wasSleeping && (isMessage || /[\r\n]$/.test(params.input)) && deliveryWaitMs > 0) {
-          const left = Math.max(0, startedAt + TERMINAL_WRITE_BUDGET_MS - Date.now());
+          const left = Math.max(0, writePhaseStartedAt + TERMINAL_WRITE_BUDGET_MS - Date.now());
           const confirmed = await confirmRunStarted(params.sessionId, run, Math.min(deliveryWaitMs, left), signal);
           if (confirmed) {
             result.delivery = confirmed.delivery;
@@ -1190,16 +1448,17 @@ export function registerTerminalCapabilities(
       // exception: with no worker there is no approval to spend, so a live push there is refused.
       const workerId = scope.bound && !scope.leader ? scope.homeId : params.sessionId;
       const worker = registry.workerOf(workerId);
-      const abortedError = (): Error =>
-        Object.assign(new Error('terminal.write was aborted before the input was written; nothing was typed'), { code: 'ABORTED', name: 'AbortError' });
       return workerInputGate.run(params.sessionId, async () => {
         // A call the platform already gave up on (its budget ran out while it queued behind another write)
         // must not type anything: the worker is told it failed and would retry, so it would run twice.
         if (signal?.aborted) throw abortedError();
+        if (scope.bound && scope.leader && !isMessage && params.force !== true) {
+          assertLeaderTargetNotBusy(params.sessionId);
+        }
         const cwd = terminal.listSessions(true).find((row) => row.id === params.sessionId)?.cwd;
         const approval = worker === undefined ? undefined : { dir: leaderPushApprovalsDir(), worker: workerId, leader: worker.leaderId, via: 'manager:terminal.write' };
         const ompRun = leaderRunSnapshot(params.sessionId);
-        const gateOptions = { deadlineAt: startedAt + workerProbeTimeoutMs, ...(approval === undefined ? {} : { approval }) };
+        const gateOptions = { deadlineAt: writePhaseStartedAt + workerProbeTimeoutMs, ...(approval === undefined ? {} : { approval }) };
         // A message is only ever typed into a live agent: the queue may have delayed this call, so look again now.
         const messageRun = isMessage ? assertMessageTargetLive(terminal, params.sessionId, params.force === true) : undefined;
         const verdict = isMessage

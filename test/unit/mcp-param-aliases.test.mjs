@@ -96,3 +96,30 @@ test('aliasApplied is attached to an object result and never invented for other 
   assert.equal(attachAliasApplied('plain', applied), 'plain');
   assert.deepEqual(attachAliasApplied([1, 2], applied), [1, 2]);
 });
+
+test('terminal.write normalises extra sessionId/input aliases, key/keys shapes and trailing newline on message without promoting mixed forms', () => {
+  for (const [given, expected] of [
+    [{ session_id: 't-1', command: 'ls\r' }, { sessionId: 't-1', input: 'ls\r' }],
+    [{ terminal_id: 't-2', cmd: 'pwd\r' }, { sessionId: 't-2', input: 'pwd\r' }],
+    [{ paneId: 't-3', data: 'echo hi\r' }, { sessionId: 't-3', input: 'echo hi\r' }],
+    [{ sessionId: '  t-4  ', message: 'chạy test\r\n' }, { sessionId: 't-4', message: 'chạy test' }],
+    [{ sessionId: 't-5', keys: 'Return' }, { sessionId: 't-5', keys: ['enter'] }],
+    [{ sessionId: 't-6', key: ['ArrowDown', 'Enter'] }, { sessionId: 't-6', keys: ['down', 'enter'] }],
+  ]) {
+    const { params, aliasApplied } = normalizeParameterAliases('terminal.write', given);
+    assert.deepEqual(params, expected, JSON.stringify(given));
+    assert.ok(aliasApplied.length > 0, JSON.stringify(given));
+  }
+
+  // Mixed input forms or blank-only message newline are left untouched so gates refuse them.
+  for (const mixed of [
+    { sessionId: 's', command: 'ls', key: 'enter' },
+    { sessionId: 's', text: 'ls', key: ['down', 'enter'] },
+    { sessionId: 's', key: 'esc', keys: 'enter' },
+    { sessionId: 's', message: '\r\n' },
+  ]) {
+    const { params, aliasApplied } = normalizeParameterAliases('terminal.write', mixed);
+    assert.deepEqual(params, mixed, JSON.stringify(mixed));
+    assert.deepEqual(aliasApplied, [], JSON.stringify(mixed));
+  }
+});

@@ -924,6 +924,196 @@ describe('A Leader worker typing through terminal.write', () => {
         (err: unknown) => refusedWith('REFUSED_THEME_COMPLEX')(err) && !/`message`/.test((err as Error).message)
       );
     });
+
+    it('normalises unambiguous argument shapes (trailing newline on message, key spellings, single-string keys, array key, trimmed sessionId) without weakening safety gates', async () => {
+      writeRun('split-w', 'idle');
+      const { send, calls } = setup();
+
+      const msgCr = await send('split-w', { message: 'đọc file prompt rồi làm đi\r\n' });
+      assert.strictEqual(msgCr.written, true);
+      assert.deepStrictEqual(calls.writes, [
+        { sessionId: 'split-w', input: 'đọc file prompt rồi làm đi' },
+        { sessionId: 'split-w', input: '\r' },
+      ]);
+      calls.writes.splice(0);
+
+      // Safety gates still refuse trailing-newline variants of sigils, embedded newlines, or theme CLI commands.
+      await assert.rejects(() => send('split-w', { message: '!ls\r' }), invalidArgument);
+      await assert.rejects(() => send('split-w', { message: '/exit\n' }), invalidArgument);
+      await assert.rejects(() => send('split-w', { message: 'line 1\nline 2\r' }), invalidArgument);
+      await assert.rejects(() => send('split-w', { message: 'hrv theme publish 1\r' }), refusedWith('REFUSED_THEME_REMOTE_OP'));
+      assert.strictEqual(calls.writes.length, 0);
+
+      // Unambiguous key/keys spellings and shapes are accepted and normalised.
+      writeRun('split-w', 'waiting_user');
+      await send('split-w', { key: 'Return' });
+      await send('split-w', { keys: 'Escape' });
+      await send('split-w', { key: ['ArrowDown', 'Enter'] });
+      await send('  split-w  ', { keys: ['ArrowRight', 'ctrl+c'] });
+      assert.deepStrictEqual(calls.writes.map((w) => w.input), ['\r', '\x1b', '\x1b[B\r', '\x1b[C\x03']);
+      assert.ok(calls.writes.every((w) => w.sessionId === 'split-w'));
+    });
+
+    it('reports the exact offending field and all three usage examples (OMP message, shell input+\\r, ask dialog keys) on INVALID_ARGUMENT', async () => {
+      writeRun('split-w', 'idle');
+      const { send, calls } = setup();
+      const hasAllExamples = (msg: string): boolean =>
+        /"message":/.test(msg) && /"input":"echo ok\\r"/.test(msg) && /"keys":\["down","enter"\]/.test(msg);
+
+      // Conflicting fields name the mixed fields and explain why.
+      await assert.rejects(
+        () => send('split-w', { input: 'echo hi', key: 'enter' }),
+        (err: unknown) =>
+          invalidArgument(err) &&
+          /input, key/.test((err as Error).message) &&
+          /\\r/.test((err as Error).message) &&
+          hasAllExamples((err as Error).message)
+      );
+      await assert.rejects(
+        () => send('split-w', { message: 'hello', key: 'enter' }),
+        (err: unknown) =>
+          invalidArgument(err) &&
+          /message, key/.test((err as Error).message) &&
+          /appends Enter/.test((err as Error).message) &&
+          hasAllExamples((err as Error).message)
+      );
+      await assert.rejects(
+        () => send('split-w', { input: 'real', text: 'other' }),
+        (err: unknown) =>
+          invalidArgument(err) &&
+          /input, text/.test((err as Error).message) &&
+          hasAllExamples((err as Error).message)
+      );
+      await assert.rejects(
+        () => send('split-w', { message: 'a\nb' }),
+        (err: unknown) =>
+          invalidArgument(err) &&
+          /Field "message"/.test((err as Error).message) &&
+          /embedded line break/.test((err as Error).message) &&
+          hasAllExamples((err as Error).message)
+      );
+      await assert.rejects(
+        () => send('split-w', { key: 'f13' }),
+        (err: unknown) =>
+          invalidArgument(err) &&
+          /Field "key"/.test((err as Error).message) &&
+          /f13/.test((err as Error).message) &&
+          hasAllExamples((err as Error).message)
+      );
+      await assert.rejects(
+        () => send('split-w', { input: 'echo ok\r', waitIdleMs: -5 }),
+        (err: unknown) => invalidArgument(err) && /Field "waitIdleMs"/.test((err as Error).message)
+      );
+      await assert.rejects(
+        () => send('split-w', { input: 'echo ok\r', force: 'yes' }),
+        (err: unknown) => invalidArgument(err) && /Field "force"/.test((err as Error).message)
+      );
+      assert.deepStrictEqual(calls.writes, []);
+    });
+
+    it('waitIdleMs defaults to immediate TERMINAL_BUSY with run-idle guidance, and when opted in waits for run-idle before writing', async () => {
+      const { built, calls } = (() => {
+        const b = build({ deliveryWaitMs: 0 });
+        return { built: b, calls: b.calls };
+      })();
+      const dispatch = (args: Record<string, unknown>, signal?: AbortSignal) =>
+        built.catalogue.dispatch('terminal.write', { sessionId: 'split-w', ...args }, { ...attachmentContext('att-lead'), ...(signal ? { signal } : {}) }) as Promise<{
+          written: boolean;
+          waitedIdleMs?: number;
+          message?: string;
+        }>;
+
+      // Default (no waitIdleMs): fails immediately with TERMINAL_BUSY and suggests terminal.wait run-idle.
+      writeRun('split-w', 'running');
+      const t0 = Date.now();
+      await assert.rejects(
+        () => dispatch({ message: 'next step' }),
+        (err: unknown) =>
+          err instanceof CapabilityError &&
+          err.code === 'TERMINAL_BUSY' &&
+          /terminal\.wait/.test(err.message) &&
+          /run-idle/.test(err.message) &&
+          /waitIdleMs/.test(err.message)
+      );
+      assert.ok(Date.now() - t0 < 500, 'default behaviour fails immediately without waiting');
+      assert.strictEqual(calls.writes.length, 0);
+
+      // Opt-in waitIdleMs: waits until the running turn settles to idle, then writes and reports waitedIdleMs.
+      const flip = setTimeout(() => writeRun('split-w', 'idle'), 150);
+      const written = await dispatch({ message: 'next step', waitIdleMs: 5_000 });
+      clearTimeout(flip);
+      assert.strictEqual(written.written, true);
+      assert.ok(typeof written.waitedIdleMs === 'number' && written.waitedIdleMs >= 100, `expected waitedIdleMs >= 100, got ${written.waitedIdleMs}`);
+      assert.deepStrictEqual(calls.writes.map((w) => w.input), ['next step', '\r']);
+      calls.writes.splice(0);
+
+      // Already idle with waitIdleMs set: writes immediately with no waitedIdleMs.
+      const immediate = await dispatch({ message: 'already idle', waitIdleMs: 5_000 });
+      assert.strictEqual(immediate.written, true);
+      assert.strictEqual(immediate.waitedIdleMs, undefined);
+      calls.writes.splice(0);
+
+      // Still running past waitIdleMs: fails with TERMINAL_BUSY suggesting terminal.wait run-idle and writes nothing.
+      writeRun('split-w', 'running');
+      await assert.rejects(
+        () => dispatch({ message: 'timed out', waitIdleMs: 250 }),
+        (err: unknown) =>
+          err instanceof CapabilityError &&
+          err.code === 'TERMINAL_BUSY' &&
+          /terminal\.wait/.test(err.message) &&
+          /run-idle/.test(err.message)
+      );
+      assert.strictEqual(calls.writes.length, 0);
+
+      // Run transitions to ended during waitIdleMs: refuses with OMP_NOT_RUNNING (never types into bare shell).
+      writeRun('split-w', 'running');
+      const endTimer = setTimeout(() => writeRun('split-w', 'ended'), 120);
+      await assert.rejects(
+        () => dispatch({ input: 'follow up\r', waitIdleMs: 5_000 }),
+        (err: unknown) => err instanceof CapabilityError && err.code === 'OMP_NOT_RUNNING'
+      );
+      clearTimeout(endTimer);
+      assert.strictEqual(calls.writes.length, 0);
+
+      // Run transitions to waiting_user during waitIdleMs: message is still refused (ask dialog), keys succeed.
+      writeRun('split-w', 'running');
+      const askTimer = setTimeout(() => writeRun('split-w', 'waiting_user'), 120);
+      await assert.rejects(
+        () => dispatch({ message: 'chat while ask open', waitIdleMs: 5_000 }),
+        (err: unknown) => err instanceof CapabilityError && err.code === 'TERMINAL_BUSY' && /ask dialog/.test(err.message) && /run-idle/.test(err.message)
+      );
+      clearTimeout(askTimer);
+      assert.strictEqual(calls.writes.length, 0);
+
+      writeRun('split-w', 'running');
+      const askTimer2 = setTimeout(() => writeRun('split-w', 'waiting_user'), 120);
+      const answered = await dispatch({ keys: ['down', 'enter'], waitIdleMs: 5_000 });
+      clearTimeout(askTimer2);
+      assert.strictEqual(answered.written, true);
+      assert.deepStrictEqual(calls.writes.map((w) => w.input), ['\x1b[B\r']);
+      calls.writes.splice(0);
+
+      // Aborted while waiting for idle: rejects with AbortError and writes nothing.
+      writeRun('split-w', 'running');
+      const controller = new AbortController();
+      const abortTimer = setTimeout(() => controller.abort(), 100);
+      await assert.rejects(
+        () => dispatch({ message: 'cancelled', waitIdleMs: 5_000 }, controller.signal),
+        (err: unknown) => err instanceof Error && (err as { code?: string }).code === 'ABORTED'
+      );
+      clearTimeout(abortTimer);
+      assert.strictEqual(calls.writes.length, 0);
+
+      // Theme push safety policy is never relaxed by waitIdleMs (and values > 30000 are clamped, not INVALID_ARGUMENT).
+      writeRun('split-w', 'running');
+      const idleTimer = setTimeout(() => writeRun('split-w', 'idle'), 120);
+      await assert.rejects(
+        () => dispatch({ input: 'hrv theme publish 1\r', waitIdleMs: 60_000 }),
+        refusedWith('REFUSED_THEME_REMOTE_OP')
+      );
+      clearTimeout(idleTimer);
+      assert.strictEqual(calls.writes.length, 0);
+    });
   });
 });
 
