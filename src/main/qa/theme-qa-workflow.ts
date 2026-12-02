@@ -9,6 +9,7 @@ import { ArtifactStore } from '../tools/artifact-store';
 import { PlatformDetector, PlatformDetectionResult, EcommercePlatform } from './scanners/platform-detector';
 import { LiquidErrorScanner, LiquidScanResult, LiquidErrorFinding } from './scanners/liquid-error-scanner';
 import { ServerCrashScanner, ServerCrashScanResult, ServerCrashFinding } from './scanners/server-crash-scanner';
+import { DoubleEscapeScanner, DoubleEscapeScanResult } from './scanners/double-escape-scanner';
 import { BrokenAssetScanner, BrokenAssetScanResult, BrokenAssetFinding } from './scanners/broken-asset-scanner';
 import { LayoutOverflowEngine, ViewportOverflowResult } from './scanners/layout-overflow-engine';
 import { LayoutIntegrityEngine, type LayoutIntegrityResult, type LayoutIntegrityFinding } from './scanners/layout-integrity-engine';
@@ -44,7 +45,7 @@ export interface ThemeQaChecklist {
 }
 
 export interface ThemeQaIssueItem {
-  category: 'diagnostics' | 'liquid' | 'overflow' | 'broken_asset' | 'hs_rule' | 'layout_integrity' | 'visual_quality' | 'state_matrix';
+  category: 'diagnostics' | 'liquid' | 'overflow' | 'broken_asset' | 'hs_rule' | 'layout_integrity' | 'visual_quality' | 'state_matrix' | 'double_escape';
   signature: string;
   severity: 'critical' | 'warning';
   message: string;
@@ -93,6 +94,7 @@ export interface ThemeQaDetailedFindings {
   assets: BrokenAssetScanResult;
   hsRules: HsEvaluationResult;
   serverCrash?: ServerCrashScanResult;
+  doubleEscape?: DoubleEscapeScanResult;
   diagnosticIssues: DiagnosticIssue[];
   /** Diagnostics third-party chỉ cảnh báo — không fail gate. */
   diagnosticWarnings: DiagnosticIssue[];
@@ -580,6 +582,18 @@ export function collectReceiptFindings(
           selector: null,
           rect: null,
           message: truncateReceiptMessage(s.message),
+        });
+      }
+    }
+    if (Array.isArray(findings.doubleEscape?.findings)) {
+      for (const e of findings.doubleEscape.findings) {
+        if (!e) continue;
+        criticals.push({
+          rule: `double_escape:${e.type}`,
+          severity: 'critical',
+          selector: e.selector || null,
+          rect: null,
+          message: truncateReceiptMessage(e.message),
         });
       }
     }
@@ -1099,6 +1113,14 @@ export function computeScopedCriticalCount(
     if (Array.isArray(findings.serverCrash?.findings)) {
       for (const s of findings.serverCrash.findings) {
         if (s) count++;
+      }
+    }
+    if (Array.isArray(findings.doubleEscape?.findings)) {
+      for (const e of findings.doubleEscape.findings) {
+        if (e && inScopeOrPageLevel(e.selector)) {
+          count++;
+          countedSignatures.add(`double_escape:${e.type}:${e.selector || ''}:${e.message}`);
+        }
       }
     }
     if (Array.isArray(findings.liquid?.errors)) {
@@ -2221,6 +2243,34 @@ export class ThemeQaWorkflow {
     if (!liquidScanRan && !rawHtml) {
       evidenceGaps.push('Liquid syntax scanner could not execute: browser eval failed and no HTML source was available; cannot certify liquid clean');
     }
+
+    // 5.5. Double-Escape Scanning (over-escaped merchant-visible text; same eval+source fallback)
+    const escapeTick = Promise.withResolvers<void>();
+    setImmediate(escapeTick.resolve);
+    await escapeTick.promise;
+    let escapeResult: DoubleEscapeScanResult = { hasGarbledText: false, findings: [], scannedElementsCount: 0 };
+    let escapeScanRan = false;
+    try {
+      checkAborted();
+      const evalRes = await this.ports.browser.eval(activeTarget, DoubleEscapeScanner.getBrowserScanScript());
+      checkAborted();
+      if (evalRes && typeof evalRes === 'object' && 'hasGarbledText' in evalRes) {
+        escapeResult = evalRes as DoubleEscapeScanResult;
+        escapeScanRan = true;
+      } else if (rawHtml) {
+        escapeResult = DoubleEscapeScanner.scanHtmlString(rawHtml);
+        escapeScanRan = true;
+      }
+    } catch (error) {
+      rethrowTargetLifecycleError(error);
+      if (rawHtml) {
+        escapeResult = DoubleEscapeScanner.scanHtmlString(rawHtml);
+        escapeScanRan = true;
+      }
+    }
+    if (!escapeScanRan && !rawHtml) {
+      evidenceGaps.push('Double-escape scanner could not execute: browser eval failed and no HTML source was available; cannot certify text escapes clean');
+    }
     // 6. Layout Overflow Engine (RT-06 sub-pixel deadband & RT-04 container limiting)
     let overflowResult: ViewportOverflowResult = {
       viewport: { name: 'desktop', width: 1440, height: 900 },
@@ -2962,6 +3012,17 @@ export class ThemeQaWorkflow {
             }))
           );
         }
+        if (bf.doubleEscape?.findings) {
+          preItems.push(
+            ...bf.doubleEscape.findings.map((e): ThemeQaIssueItem => ({
+              category: 'double_escape',
+              signature: `double_escape:${e.type}:${e.selector || ''}:${e.message}`,
+              severity: 'critical',
+              message: e.message,
+              details: { type: e.type, selector: e.selector, snippet: e.snippet },
+            }))
+          );
+        }
         if (bf.hsRules?.violations) {
           preItems.push(
             ...bf.hsRules.violations
@@ -3047,6 +3108,13 @@ export class ThemeQaWorkflow {
         severity: 'critical',
         message: e.message,
         details: { type: e.type, location: e.location, selector: e.selector },
+      })),
+      ...escapeResult.findings.map((e): ThemeQaIssueItem => ({
+        category: 'double_escape',
+        signature: `double_escape:${e.type}:${e.selector || ''}:${e.message}`,
+        severity: 'critical',
+        message: e.message,
+        details: { type: e.type, selector: e.selector, snippet: e.snippet },
       })),
       ...(overflowResult.culprits.length > 0
         ? overflowResult.culprits.map((c): ThemeQaIssueItem => ({
@@ -3177,7 +3245,7 @@ export class ThemeQaWorkflow {
       layout: !overflowResult.hasOverflow && integrityCriticals.length === 0 && sweepIntegrityCriticals.length === 0,
       responsive: responsiveChecklistStatus,
       overflow: !overflowResult.hasOverflow,
-      diagnostics: !liquidResult.hasErrors && !assetResult.hasBrokenAssets && !serverCrashResult.hasCrash && diagnosticIssues.length === 0,
+      diagnostics: !liquidResult.hasErrors && !assetResult.hasBrokenAssets && !serverCrashResult.hasCrash && !escapeResult.hasGarbledText && diagnosticIssues.length === 0,
       liquidClean: !liquidResult.hasErrors,
       assetsValid: !assetResult.hasBrokenAssets,
       hsCompliant: hsResult.passed,
@@ -3225,6 +3293,7 @@ export class ThemeQaWorkflow {
     const overflowIssueCount = overflowResult.culprits.length > 0 ? overflowResult.culprits.length : (overflowResult.hasOverflow ? 1 : 0);
     const totalIssues =
       liquidResult.errors.length +
+      escapeResult.findings.length +
       overflowIssueCount +
       assetResult.brokenAssets.length +
       hsResult.totalViolations +
@@ -3264,6 +3333,9 @@ export class ThemeQaWorkflow {
     }
     const hasObservedFailure =
       (checkParticipates('liquidClean') && liquidResult.hasErrors) ||
+      // Over-escaped merchant-visible text is a content defect like a server crash page:
+      // it fails the verdict on its own, independent of viewport or capture state.
+      escapeResult.hasGarbledText ||
       ((checkParticipates('layout') || checkParticipates('responsive') || checkParticipates('overflow')) && overflowResult.hasOverflow) ||
       (checkParticipates('responsive') && hasResponsiveOverflow) ||
       (checkParticipates('assetsValid') && assetResult.hasBrokenAssets) ||
@@ -3311,6 +3383,7 @@ export class ThemeQaWorkflow {
         (checkParticipates('diagnostics') && checklist.diagnostics === false) ||
         (checkParticipates('interactions') && checklist.interactions === false) ||
         serverCrashResult.hasCrash ||
+        escapeResult.hasGarbledText ||
         diagnosticIssues.length > 0;
       if (!nonRenderFailure) {
         summaryVerdict = 'INCONCLUSIVE';
@@ -3332,6 +3405,7 @@ export class ThemeQaWorkflow {
     const pageCriticalCount =
       hsResult.errorsCount +
       liquidResult.errors.length +
+      escapeResult.findings.length +
       serverCrashResult.errorsCount +
       diagnosticIssues.length +
       overflowIssueCount +
@@ -3377,6 +3451,7 @@ export class ThemeQaWorkflow {
     const scopeFindings: ThemeQaDetailedFindings = {
       platform: platformResult,
       liquid: liquidResult,
+      doubleEscape: escapeResult,
       overflow: overflowResult,
       assets: assetResult,
       hsRules: hsResult,
@@ -3493,6 +3568,7 @@ export class ThemeQaWorkflow {
     const findings: ThemeQaDetailedFindings = {
       platform: platformResult,
       liquid: liquidResult,
+      doubleEscape: escapeResult,
       overflow: overflowResult,
       assets: assetResult,
       hsRules: hsResult,
@@ -3528,7 +3604,7 @@ export class ThemeQaWorkflow {
     // that width; a width nothing measured stays null and can never certify.
     let greenfieldMatrixInput: { absoluteViewports: Record<GreenfieldViewportName, boolean | null> } | undefined;
     if (greenfieldReason !== undefined) {
-      const pageGatesClean = !assetResult.hasBrokenAssets && !serverCrashResult.hasCrash && diagnosticIssues.length === 0;
+      const pageGatesClean = !assetResult.hasBrokenAssets && !serverCrashResult.hasCrash && !escapeResult.hasGarbledText && diagnosticIssues.length === 0;
       const absoluteViewports: Record<GreenfieldViewportName, boolean | null> = { desktop: null, tablet: null, mobile: null };
       for (const name of GREENFIELD_VIEWPORT_NAMES) {
         const entry = responsiveMap[String(GREENFIELD_VIEWPORT_WIDTHS[name])];
