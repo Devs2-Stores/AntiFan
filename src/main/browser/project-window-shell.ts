@@ -283,6 +283,12 @@ export class ProjectWindowShell {
   /** The shell whose window currently holds `root`, or null while it sits in this shell's own window. */
   private dockHost: ProjectWindowShell | null = null;
   private dockRect: ShellDockRect | null = null;
+  /** Last slot the manager gave this root; a capture lend reuses it so the page is measured at its docked size. */
+  private lastDockRect: ShellDockRect | null = null;
+  /** Answers which window shows this shell when it is dock-preferred (the manager), or undefined for a shell with its own window. */
+  private dockLender: (() => ProjectWindowShell | undefined) | null = null;
+  /** The root temporarily composited in the manager beneath its own views while a capture runs. */
+  private lend: { host: ProjectWindowShell; refs: number; rect: ShellDockRect } | null = null;
   /** Shells docked into this one's window; released before this window can go away. */
   private readonly guests = new Set<ProjectWindowShell>();
   private dockForwarders: Array<[SurfaceEvent, () => void]> = [];
@@ -773,20 +779,115 @@ export class ProjectWindowShell {
    * the shell's own window otherwise. Visibility, focus, dialogs and menus belong to it.
    */
   public get presentingWindow(): BrowserWindow {
-    const host = this.dockHost;
+    const host = this.dockHost ?? this.lend?.host ?? null;
     return host && !host.isWindowGone() ? host.window : this.window;
+  }
+
+  /** Declares which shell is the dock host for this one when the person prefers it docked; null for a shell with its own window. */
+  public setDockLender(lender: (() => ProjectWindowShell | undefined) | null): void {
+    this.dockLender = lender;
+  }
+
+  /** The live manager shell this dock-preferred shell is shown in, or null. Never this shell's own window. */
+  private lenderHost(): ProjectWindowShell | null {
+    const host = this.dockLender?.();
+    return host && host !== this && !host.isWindowGone() ? host : null;
+  }
+
+  /**
+   * The window whose visibility decides whether this shell's pages can be rasterized. A
+   * dock-preferred shell is presented by the manager (a capture lends it the root on demand),
+   * never by its own hidden window; every other shell answers with `presentingWindow`.
+   */
+  public get capturePresentingWindow(): BrowserWindow {
+    if (this.dockHost || this.lend) return this.presentingWindow;
+    return this.lenderHost()?.window ?? this.window;
+  }
+
+  /**
+   * Keep this shell's root composited for a capture while the manager shows something else. A
+   * docked shell is already composited; a parked dock-preferred shell is attached beneath every
+   * manager view (invisible, sized to the last dock slot) until the last holder releases.
+   * Returns null when no visible manager can present it, so the caller keeps its old behaviour.
+   * Refcounted; a user docking the shell meanwhile wins and the release becomes a no-op.
+   */
+  public holdForCapture(): (() => void) | null {
+    if (!this.root || this.chromeDisposed || this.isWindowGone()) return null;
+    if (this.dockHost) return () => {};
+    if (this.lend) {
+      const lend = this.lend;
+      lend.refs++;
+      return this.lendReleaser(lend);
+    }
+    const host = this.lenderHost();
+    if (!host || !host.window.isVisible() || host.window.isMinimized()) return null;
+    const size = host.window.getContentBounds();
+    const rect = normalizeDockRect(this.lastDockRect ?? { x: 0, y: 0, width: size.width, height: size.height }, size)
+      ?? { x: 0, y: 0, width: Math.max(1, size.width), height: Math.max(1, size.height) };
+    try {
+      this.window.contentView.removeChildView(this.root);
+      host.window.contentView.addChildView(this.root, 0);
+    } catch (err) {
+      console.error('[project-window-shell] capture lend failed:', err);
+      try { this.window.contentView.addChildView(this.root); } catch {}
+      this.syncRootToWindow();
+      return null;
+    }
+    const lend = { host, refs: 1, rect };
+    this.lend = lend;
+    host.guests.add(this);
+    this.root.setBounds(rect);
+    this.emitSurfaceEvent('resize');
+    this.emitSurfaceEvent('show');
+    return this.lendReleaser(lend);
+  }
+
+  /** Whether a capture lend is currently keeping this root in the manager. */
+  public get lentForCapture(): boolean {
+    return this.lend !== null;
+  }
+
+  private lendReleaser(lend: { refs: number }): () => void {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      // A lend that already ended (the shell was docked, or the manager went away) owns nothing.
+      if (this.lend !== lend) return;
+      if (--lend.refs <= 0) this.endLend(true);
+    };
+  }
+
+  /** Put a lent root back in the own window. `notify` is false when the caller is about to move it again. */
+  private endLend(notify: boolean): void {
+    const lend = this.lend;
+    if (!lend) return;
+    this.lend = null;
+    lend.host.guests.delete(this);
+    if (!lend.host.isWindowGone() && this.root) {
+      try { lend.host.window.contentView.removeChildView(this.root); } catch {}
+    }
+    if (!this.isWindowGone() && this.root) {
+      try { this.window.contentView.addChildView(this.root); } catch (err) { console.error('[project-window-shell] lend return failed:', err); }
+      this.syncRootToWindow();
+    }
+    if (notify) {
+      this.emitSurfaceEvent('resize');
+      this.emitSurfaceEvent('show');
+    }
   }
 
   /** Size the page area is laid out against: the dock slot while docked, else the window's content box. */
   public getSurfaceSize(): { width: number; height: number } {
-    if (this.dockRect) return { width: this.dockRect.width, height: this.dockRect.height };
+    const slot = this.dockRect ?? this.lend?.rect;
+    if (slot) return { width: slot.width, height: slot.height };
     const { width, height } = this.window.getContentBounds();
     return { width, height };
   }
 
   /** Keep the root filling the own window; a docked or minimized (zero-sized) window is left alone. */
   private syncRootToWindow(): void {
-    if (!this.root || this.dockHost || this.isWindowGone()) return;
+    if (!this.root || this.dockHost || this.lend || this.isWindowGone()) return;
     const { width, height } = this.window.getContentBounds();
     if (width > 0 && height > 0) this.root.setBounds({ x: 0, y: 0, width, height });
   }
@@ -801,6 +902,8 @@ export class ProjectWindowShell {
     const hostSize = host.window.getContentBounds();
     const bounds = normalizeDockRect(rect, { width: hostSize.width, height: hostSize.height });
     if (!bounds) return false;
+    // A dock the person asked for beats a capture lend: the root returns to its own window first, so the move below starts from a known parent.
+    this.endLend(false);
     const moved = this.dockHost !== host;
     if (moved) {
       this.undock();
@@ -823,6 +926,7 @@ export class ProjectWindowShell {
       }
     }
     this.dockRect = bounds;
+    this.lastDockRect = bounds;
     this.root.setBounds(bounds);
     this.emitSurfaceEvent('resize');
     // A view reparented into another window may not be composited yet: present it again.
@@ -864,6 +968,7 @@ export class ProjectWindowShell {
     this.releasedGuests = [];
     for (const guest of [...this.guests]) {
       if (guest.dockRect) this.releasedGuests.push([guest, guest.dockRect]);
+      guest.endLend(true);
       guest.undock();
     }
   }

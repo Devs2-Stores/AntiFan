@@ -1621,11 +1621,29 @@ export class NativeTabHost extends EventEmitter {
   public getHostWindowPresentation(tabId?: string): HostWindowPresentation | undefined {
     const id = tabId ? (this.resolveTargetTabId(tabId) || tabId) : this.activeTabId;
     if (!id || !this.tabs.has(id)) return undefined;
-    const win = this.shell.presentingWindow;
+    const win = this.shell.capturePresentingWindow;
     const alive = !win.isDestroyed();
     const visible = alive && win.isVisible();
     const minimized = alive && win.isMinimized();
     return { visible, minimized, maximized: alive && win.isMaximized(), hostWindowHidden: !alive || !visible || minimized };
+  }
+
+  /**
+   * Keep this host's pages composited for one capture. A dock-preferred project parked while the
+   * manager shows a terminal is lent to the manager window beneath its views (invisible); the
+   * returned release gives it back. A shell with no visible manager to lend to is left as is.
+   */
+  public async holdCapturePresence(): Promise<() => void> {
+    const wasLent = this.shell.lentForCapture;
+    const release = this.shell.holdForCapture();
+    if (!release) return () => {};
+    // A freshly reparented view needs a couple of frames before its compositor produces output.
+    if (!wasLent && this.shell.lentForCapture) {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 120);
+      await promise;
+    }
+    return release;
   }
 
   /**
@@ -1635,14 +1653,16 @@ export class NativeTabHost extends EventEmitter {
    */
   public restoreHostWindowUnfocused(tabId?: string): { restored: boolean; presentation?: HostWindowPresentation } {
     const before = this.getHostWindowPresentation(tabId);
-    if (!before || !before.hostWindowHidden || this.shell.presentingWindow.isDestroyed()) return { restored: false, ...(before ? { presentation: before } : {}) };
+    if (!before || !before.hostWindowHidden || this.shell.capturePresentingWindow.isDestroyed()) return { restored: false, ...(before ? { presentation: before } : {}) };
     if (this.unfocusedWindowPresenter) {
       this.unfocusedWindowPresenter();
     } else {
       // showInactive un-minimizes without activation; restore() activates the window on Windows,
       // so it is only the fallback for a window showInactive left minimized.
-      this.shell.presentingWindow.showInactive();
-      if (this.shell.presentingWindow.isMinimized()) this.shell.presentingWindow.restore();
+      // The fallback never shows a dock-preferred project's own window: capturePresentingWindow is the manager then.
+      const win = this.shell.capturePresentingWindow;
+      win.showInactive();
+      if (win.isMinimized()) win.restore();
     }
     const after = this.getHostWindowPresentation(tabId);
     return { restored: after?.hostWindowHidden === false, ...(after ? { presentation: after } : {}) };
@@ -1898,12 +1918,16 @@ export class NativeTabHost extends EventEmitter {
         reassertPresentedView: () => this.reassertPresentedView(),
         acquireCaptureLift: (view, opts) => this.acquireCaptureLift(view, opts),
         captureLiftState: () => this.captureLiftState(),
-        isWindowRenderable: () => !this.shell.presentingWindow.isDestroyed() && this.shell.presentingWindow.isVisible() && !this.shell.presentingWindow.isMinimized(),
-        getWindowPresentationState: () => ({
-          visible: !this.shell.presentingWindow.isDestroyed() && this.shell.presentingWindow.isVisible(),
-          minimized: !this.shell.presentingWindow.isDestroyed() && this.shell.presentingWindow.isMinimized(),
-          maximized: !this.shell.presentingWindow.isDestroyed() && this.shell.presentingWindow.isMaximized(),
-        }),
+        isWindowRenderable: () => {
+          const win = this.shell.capturePresentingWindow;
+          return !win.isDestroyed() && win.isVisible() && !win.isMinimized();
+        },
+        holdCapturePresence: () => this.holdCapturePresence(),
+        getWindowPresentationState: () => {
+          const win = this.shell.capturePresentingWindow;
+          const alive = !win.isDestroyed();
+          return { visible: alive && win.isVisible(), minimized: alive && win.isMinimized(), maximized: alive && win.isMaximized() };
+        },
       });
     }
     return this.devToolsHost;

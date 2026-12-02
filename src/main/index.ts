@@ -1137,9 +1137,7 @@ if (!gotTheLock) {
     const urlArg = launchUrlArgument(commandLine);
     const urlTarget = urlArg ? projectShellForExternalUrl() : undefined;
     const target = urlTarget ?? shellForBrowserWindow(BrowserWindow.getFocusedWindow()) ?? shells[0]!;
-    if (target.window.isMinimized()) target.window.restore();
-    target.window.show();
-    target.window.focus();
+    focusShellWindow(target);
 
     if (!urlArg) return;
     if (urlTarget) {
@@ -2394,6 +2392,8 @@ async function ensureProjectWindow(
   const host = projectWindowHostFactoryForTesting?.(shell) ?? new NativeTabHost(shell, capsuleManager || undefined);
   // A host may be a test double, so the presenter is attached through an optional call.
   host.setUnfocusedWindowPresenter?.(() => presentShellUnfocused(shell));
+  // A dock-preferred project is shown by the manager only: captures lend it the manager window, never its own.
+  shell.setDockLender(() => (isDockPreferred(shell) ? managerShell() : undefined));
   host.setStateFlushListener?.(schedulePushProjectWebState);
   // The reservation table, before the host can restore or create a single page: a tab
   // created inside an async close window would otherwise exist for exactly as long as it
@@ -4273,7 +4273,9 @@ function managerShell(): ProjectWindowShell | undefined {
 
 /** Whether the person chose to see this project's Web Hub in the Terminal Manager. */
 function isDockPreferred(shell: ProjectWindowShell): boolean {
-  return shell.owner.kind === 'project' && dockStore().isDocked(shell.owner.projectId);
+  if (shell.owner.kind !== 'project') return false;
+  // The Web tab in use counts even before the preference is persisted: a docked shell, or one being docked right now.
+  return shell.docked || dockIntent.isWanted(shell.owner.projectId) || dockStore().isDocked(shell.owner.projectId);
 }
 
 /** Consumes the one-shot `select`: it is delivered with the state that carries it, never replayed. */
@@ -4355,6 +4357,8 @@ async function handleProjectWeb(event: unknown, request: unknown): Promise<Proje
       if (!projectId || !isKnownProjectId(projectId) || !rect) return projectWebState();
       const owner = { kind: 'project', projectId } as const;
       assertApplicationAdmitsWork(closeReservations, 'Dock project web hub');
+      // Recorded before the window is created: any agent action racing the creation must already see this project as docked, not surface its own window.
+      if (dockStore().set(projectId, true)) recordLifecycleEvent('project-web.docked', { projectId });
       await dockWithIntent(dockIntent, projectId, () => ensureProjectWindow(owner, 'agent'), ({ shell }) => {
         if (manager.window.isDestroyed()) return;
         // One Web Hub is shown at a time: the previous one goes back to its own (hidden) window.
@@ -4362,7 +4366,6 @@ async function handleProjectWeb(event: unknown, request: unknown): Promise<Proje
         if (!shell.docked && shell.window.isVisible()) shell.window.hide();
         if (!shell.dockInto(manager, rect)) return;
         if (pendingWebSelect === projectId) pendingWebSelect = undefined;
-        if (dockStore().set(projectId, true)) recordLifecycleEvent('project-web.docked', { projectId });
         updateOpenWindowLedger('open', (filePath) => markWindowOpen(filePath, ownerKey(owner)));
         // The person just chose this tab: keys go to its page, not to the terminal that had focus.
         if (manager.window.isFocused()) tabAuthorities.hostForShell(shell)?.getTabWebContents()?.focus();
@@ -4579,6 +4582,8 @@ async function createWindow(): Promise<void> {
     },
     presentShell: (shell) => {
       if (shell.window.isDestroyed()) return;
+      // A project whose Web tab lives in the manager is presented there; its own window stays hidden.
+      if (isDockPreferred(shell)) { void revealDockedProject(shell, true); return; }
       // Position is per owner: presenting a project restores THAT project's saved
       // maximized/positioned state, never the state of the window created first.
       const placement = windowStateManager?.getValidBounds(ownerKey(shell.owner));

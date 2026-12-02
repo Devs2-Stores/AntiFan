@@ -65,7 +65,7 @@ describe('host window presentation', () => {
     const host = Object.create(NativeTabHost.prototype);
     host.tabs = new Map([['tab-1', { state: { id: 'tab-1' } }]]);
     host.activeTabId = 'tab-1';
-    host.shell = { window: win };
+    host.shell = { window: win, presentingWindow: win, capturePresentingWindow: win };
     host.unfocusedWindowPresenter = null;
     return host;
   }

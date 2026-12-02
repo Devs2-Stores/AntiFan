@@ -57,6 +57,9 @@ export interface ShellDouble {
   surface: ShellDoubleWindow['contentView'];
   docked: boolean;
   presentingWindow: ShellDoubleWindow;
+  capturePresentingWindow: ShellDoubleWindow;
+  lentForCapture: boolean;
+  holdForCapture(): (() => void) | null;
   getSurfaceSize(): { width: number; height: number };
   toolbarView: ShellDoubleView | null;
   frameBackdropView: ShellDoubleView | null;
@@ -136,6 +139,9 @@ export function createShellDouble(options: ShellDoubleOptions = {}): ProjectWind
     get surface() { return shell.window.contentView; },
     docked: false,
     get presentingWindow() { return shell.window; },
+    get capturePresentingWindow() { return shell.window; },
+    lentForCapture: false,
+    holdForCapture: () => null,
     getSurfaceSize: () => {
       const { width, height } = shell.window.getContentBounds();
       return { width, height };

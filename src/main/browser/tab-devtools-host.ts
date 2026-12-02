@@ -279,6 +279,12 @@ export interface TabDevToolsContext {
   /** True while the host window is on screen (visible, not minimized, not destroyed). */
   isWindowRenderable?: () => boolean;
   /**
+   * Keep the tab's pages composited for the duration of one capture when its own window is not
+   * the one presenting them (a dock-preferred project parked behind a manager terminal). The
+   * returned release must run in the caller's finally; it is a no-op when nothing was needed.
+   */
+  holdCapturePresence?: () => Promise<() => void>;
+  /**
    * Re-asserts the invariant that the presented tab's view sits inside the
    * window's contentView. A capture calls this instead of waiting on a surface
    * that a view outside the window can never produce.
@@ -2427,6 +2433,15 @@ export class TabDevToolsHost {
    * as full-page evidence.
    */
   public async captureScreenshot(rect?: Rectangle, tabId?: string, paneId?: SplitPaneId, options?: { format?: 'png' | 'jpeg'; quality?: number; fullPage?: boolean; maskSelectors?: string[] }): Promise<string> {
+    const release = this.ctx.holdCapturePresence ? await this.ctx.holdCapturePresence() : undefined;
+    try {
+      return await this.captureScreenshotHeld(rect, tabId, paneId, options);
+    } finally {
+      release?.();
+    }
+  }
+
+  private async captureScreenshotHeld(rect?: Rectangle, tabId?: string, paneId?: SplitPaneId, options?: { format?: 'png' | 'jpeg'; quality?: number; fullPage?: boolean; maskSelectors?: string[] }): Promise<string> {
     if (options?.fullPage) {
       const envelope = await this.captureVerificationScreenshot(rect, tabId, paneId, {
         format: options.format,
@@ -2927,6 +2942,27 @@ export class TabDevToolsHost {
       timeoutMs?: number;
       skipQuiescence?: boolean;
       /** Per-artifact byte ceiling of the caller; a full-page PNG above it is delivered as JPEG with a fallbackReason. */
+      maxBytes?: number;
+    }
+  ): Promise<VerificationCaptureEnvelope> {
+    const release = this.ctx.holdCapturePresence ? await this.ctx.holdCapturePresence() : undefined;
+    try {
+      return await this.captureVerificationScreenshotHeld(rect, tabId, paneId, options);
+    } finally {
+      release?.();
+    }
+  }
+
+  private async captureVerificationScreenshotHeld(
+    rect?: Rectangle,
+    tabId?: string,
+    paneId?: SplitPaneId,
+    options?: {
+      format?: 'png' | 'jpeg';
+      quality?: number;
+      fullPage?: boolean;
+      timeoutMs?: number;
+      skipQuiescence?: boolean;
       maxBytes?: number;
     }
   ): Promise<VerificationCaptureEnvelope> {
