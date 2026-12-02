@@ -30,7 +30,6 @@ import { ProjectRegistry } from './project/project-registry';
 import { ProjectPreferences, PROJECT_PREFERENCES_FILE } from './project/project-preferences';
 import { reconcileProjectRecords } from './project/project-reconcile';
 import { isUnderLeaderScratchRoot, registerLeaderProjectRemovalPort, registerLeaderPlacementAdoptPort, type LeaderMintedCapsuleRemoval, type LeaderMintedProjectRemoval, type LeaderMintOwner } from './leader/leader-runtime';
-import { LeaderRegistry } from './leader/leader-registry';
 import { classifyProjectTerminals, createProjectInactivityCloser, type ProjectTerminalFacts, type ProjectTerminalStates } from './project/project-inactivity-closer';
 import {
   hasValidatedAffiliation,

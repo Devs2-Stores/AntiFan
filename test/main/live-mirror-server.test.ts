@@ -97,7 +97,7 @@ describe('live mirror server', () => {
   it('admits the viewer only through the token, and trades it for a cookie', async () => {
     const { server, port, writes } = await startServer(fakeHost());
     try {
-      const record = JSON.parse(writes[0]) as { url: string; token: string };
+      const record = JSON.parse(writes[0]!) as { url: string; token: string };
       assert.equal(record.url, `http://127.0.0.1:${port}/live?t=${record.token}`);
 
       assert.equal((await get(port, '/live')).statusCode, 401);
@@ -107,7 +107,7 @@ describe('live mirror server', () => {
       const exchange = await get(port, `/live?t=${record.token}`);
       assert.equal(exchange.statusCode, 302);
       assert.equal(exchange.headers.location, '/live');
-      const cookie = String(exchange.headers['set-cookie']?.[0] ?? '').split(';')[0];
+      const cookie = String(exchange.headers['set-cookie']?.[0] ?? '').split(';')[0] ?? '';
       assert.match(String(exchange.headers['set-cookie']?.[0]), /HttpOnly; SameSite=Strict/);
       assert.equal((await get(port, '/live', { cookie })).statusCode, 200);
 
@@ -123,7 +123,7 @@ describe('live mirror server', () => {
   it('streams the active tab and maps viewer input onto its viewport', async () => {
     const host = fakeHost();
     const { server, port, writes } = await startServer(host);
-    const token = (JSON.parse(writes[0]) as { token: string }).token;
+    const token = (JSON.parse(writes[0]!) as { token: string }).token;
     const viewer = await connectViewer(port, `afm_live=${token}`);
     try {
       await until(() => host.cdpCalls.some((c) => c.method === 'Page.startScreencast' && c.wcId === 1), 'screencast start');
