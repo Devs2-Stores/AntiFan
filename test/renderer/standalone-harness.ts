@@ -597,7 +597,9 @@ export class FakeTerminal {
   }
   public reset(): void {}
   public dispose(): void {}
-  public focus(): void {}
+  /** How many times the renderer asked this terminal to take keyboard focus. */
+  public focusCount = 0;
+  public focus(): void { this.focusCount += 1; }
   public clear(): void {}
   public refresh(): void {}
   public scrollToBottom(): void {}
