@@ -213,7 +213,9 @@ describe('Capability catalogue', () => {
     // echoed `browserTarget.url` verbatim, so a navigation that had already committed still
     // reported the pre-navigation URL.
     const navResult = await catalogue.dispatch('browser.navigate', { url: 'https://apshop.vn', tabId: 'tab-2' }, { lease, leaseToken: lease.token, projectId, workspaceId, grant: 'write', browserTarget: boundTarget });
-    assert.deepStrictEqual(navResult, { navigated: true, target: { ...boundTarget, tabId: 'tab-2', url: 'https://apshop.vn' }, loadState: 'loaded', committedUrl: 'https://apshop.vn' });
+    const { effects: navEffects, ...navFields } = navResult as { effects?: { urlChanged?: boolean; settled?: boolean } };
+    assert.deepStrictEqual(navFields, { navigated: true, target: { ...boundTarget, tabId: 'tab-2', url: 'https://apshop.vn' }, loadState: 'loaded', committedUrl: 'https://apshop.vn' });
+    assert.strictEqual(navEffects?.urlChanged, true, 'navigate reports its effects next to the old fields');
     assert.strictEqual(switchedTabId, 'tab-2');
     assert.strictEqual(navigatedTabId, 'tab-2');
     assert.strictEqual(navigatedUrl, 'https://apshop.vn');
