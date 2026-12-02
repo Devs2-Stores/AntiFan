@@ -232,6 +232,84 @@ test('leader-job health detects bridge health=down/lastFailure, falls back acros
     assert.equal(recoveredBody.bridge.ok, true);
     assert.equal(recoveredBody.bridge.health, 'listening');
     assert.equal(recoveredBody.bridge.error, undefined);
+
+    // 4. Omitted health field + recent lastFailure (< 120s) -> degraded, --strict exits 1
+    fs.rmSync(path.join(fx.configDir, 'bridge.json'), { force: true });
+    fs.writeFileSync(
+      path.join(fx.configDir, 'bridge-dev.json'),
+      JSON.stringify({
+        port: 49996,
+        pid: process.pid,
+        isDev: true,
+        lastFailure: { code: 'CLIENT_SOCKET_ERROR', message: 'recent failure', at: Date.now() - 10_000 },
+        heartbeatMs: 5000,
+        updatedAt: Date.now(),
+      }),
+      'utf8'
+    );
+    const recentFailRes = runHealth(['--strict'], {
+      ANTIFAN_DATA_ROOT: fx.dataRoot,
+      ANTIFAN_CONFIG_DIR: fx.configDir,
+      LEADER_JOBS_ROOT: fx.jobsRoot,
+      LEADER_RUNS_DIR: fx.runsDir,
+      ANTIFAN_SPAWN_PROBE_TEST_OVERRIDE: JSON.stringify({ freeMb: 8192, commitFreeMb: 8192, cpuPct: 10, lagMs: 5 }),
+    });
+    assert.equal(recentFailRes.status, 1, 'omitted health with recent lastFailure must fail --strict');
+    const recentFailBody = JSON.parse(recentFailRes.stdout.trim());
+    assert.equal(recentFailBody.bridge.ok, false);
+    assert.equal(recentFailBody.bridge.health, undefined);
+    assert.match(String(recentFailBody.bridge.error), /recent lastFailure/);
+
+    // 5. Omitted health field + stale lastFailure (> 120s) -> healthy, --strict exits 0
+    fs.writeFileSync(
+      path.join(fx.configDir, 'bridge-dev.json'),
+      JSON.stringify({
+        port: 49996,
+        pid: process.pid,
+        isDev: true,
+        lastFailure: { code: 'CLIENT_SOCKET_ERROR', message: 'old failure', at: Date.now() - 300_000 },
+        heartbeatMs: 5000,
+        updatedAt: Date.now(),
+      }),
+      'utf8'
+    );
+    const oldFailRes = runHealth(['--strict'], {
+      ANTIFAN_DATA_ROOT: fx.dataRoot,
+      ANTIFAN_CONFIG_DIR: fx.configDir,
+      LEADER_JOBS_ROOT: fx.jobsRoot,
+      LEADER_RUNS_DIR: fx.runsDir,
+      ANTIFAN_SPAWN_PROBE_TEST_OVERRIDE: JSON.stringify({ freeMb: 8192, commitFreeMb: 8192, cpuPct: 10, lagMs: 5 }),
+    });
+    assert.equal(oldFailRes.status, 0, 'omitted health with old lastFailure (>120s) must pass --strict');
+    const oldFailBody = JSON.parse(oldFailRes.stdout.trim());
+    assert.equal(oldFailBody.bridge.ok, true);
+    assert.equal(oldFailBody.bridge.error, undefined);
+
+    // 6. Stale heartbeat (updatedAt far older than heartbeatMs) -> ok: false, stale: true
+    fs.writeFileSync(
+      path.join(fx.configDir, 'bridge-dev.json'),
+      JSON.stringify({
+        port: 49995,
+        pid: process.pid,
+        isDev: true,
+        health: 'listening',
+        lastFailure: null,
+        heartbeatMs: 5000,
+        updatedAt: Date.now() - 120_000,
+      }),
+      'utf8'
+    );
+    const staleHbRes = runHealth(['--strict'], {
+      ANTIFAN_DATA_ROOT: fx.dataRoot,
+      ANTIFAN_CONFIG_DIR: fx.configDir,
+      LEADER_JOBS_ROOT: fx.jobsRoot,
+      LEADER_RUNS_DIR: fx.runsDir,
+      ANTIFAN_SPAWN_PROBE_TEST_OVERRIDE: JSON.stringify({ freeMb: 8192, commitFreeMb: 8192, cpuPct: 10, lagMs: 5 }),
+    });
+    assert.equal(staleHbRes.status, 1, 'stale bridge heartbeat must fail --strict');
+    const staleHbBody = JSON.parse(staleHbRes.stdout.trim());
+    assert.equal(staleHbBody.bridge.ok, false);
+    assert.equal(staleHbBody.bridge.stale, true);
   } finally {
     fs.rmSync(fx.base, { recursive: true, force: true });
   }

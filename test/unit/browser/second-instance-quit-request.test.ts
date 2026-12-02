@@ -24,6 +24,7 @@ describe('isQuitRequestArgv', () => {
 
   it('rejects look-alikes and ordinary launches', () => {
     assert.equal(isQuitRequestArgv(['electron.exe', '--antifan-quit-request=1']), false);
+    assert.equal(isQuitRequestArgv([FORCE_QUIT_REQUEST_ARGUMENT]), false);
     assert.equal(isQuitRequestArgv(['electron.exe', '--antifan-quit']), false);
     assert.equal(isQuitRequestArgv(['electron.exe', 'https://example.com/--antifan-quit-request']), false);
     assert.equal(isQuitRequestArgv(['electron.exe', 'E:\\Work\\apps\\AntiFan', '--allow-eval']), false);
@@ -56,6 +57,7 @@ describe('second-instance quit request wiring', () => {
     assert.ok(earlyReturn > 0, 'the no-shell early return must still exist');
     assert.ok(forceCheck < earlyReturn, 'the force-quit flag has to be handled before the early return');
     assert.ok(quitCheck < earlyReturn, 'the quit flag has to be handled before the early return');
+    assert.ok(forceCheck < quitCheck, 'the force-quit flag must take precedence over graceful quit when both flags are supplied');
   });
 
   it('quits through the shared quit path with its own origin', () => {
@@ -64,8 +66,8 @@ describe('second-instance quit request wiring', () => {
   });
 
   it('logs structured refusal details in window-close.incomplete and quit.outcome', () => {
-    assert.match(index, /recordLifecycleEvent\('window-close\.incomplete'[\s\S]*?refusalDetails:/);
-    assert.match(index, /recordLifecycleEvent\('quit\.outcome'[\s\S]*?refusals:/);
+    assert.match(index, /recordLifecycleEvent\('window-close\.incomplete',[\s\S]{0,600}?refusalDetails:/);
+    assert.match(index, /recordLifecycleEvent\('quit\.outcome',[\s\S]{0,600}?refusals:/);
   });
 });
 

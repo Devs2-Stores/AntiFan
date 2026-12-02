@@ -2634,26 +2634,56 @@ function composeAutohealCause() {
 function wsRequest(ws, method, params, timeoutMs) {
   return new Promise((resolve, reject) => {
     const id = `probe-${crypto.randomUUID()}`;
-    const timer = setTimeout(() => {
+    let settled = false;
+    function cleanup() {
+      clearTimeout(timer);
       ws.removeListener('message', onMessage);
-      reject(new Error(`Probe timeout waiting for ${method}`));
+      ws.removeListener('close', onClose);
+      ws.removeListener('error', onError);
+    }
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const timeoutErr = new Error(`Probe timeout waiting for ${method}`);
+      timeoutErr.transientTimeout = true;
+      reject(timeoutErr);
     }, timeoutMs);
+    function onClose(code, reason) {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const closeErr = new Error(`WebSocket closed (${code}) waiting for ${method}: ${reason || ''}`);
+      closeErr.closeCode = code;
+      reject(closeErr);
+    }
+    function onError(err) {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err instanceof Error ? err : new Error(String(err)));
+    }
     function onMessage(raw) {
       let resp;
       try { resp = JSON.parse(raw.toString()); } catch { return; }
       if (!resp || resp.id !== id) return;
-      clearTimeout(timer);
-      ws.removeListener('message', onMessage);
+      if (settled) return;
+      settled = true;
+      cleanup();
       if (resp.success) resolve(resp.data);
       else reject(new Error(resp.error || `${method} refused`));
     }
     ws.on('message', onMessage);
+    ws.once('close', onClose);
+    ws.once('error', onError);
     try {
       ws.send(JSON.stringify({ id, method, params }));
     } catch (err) {
-      clearTimeout(timer);
-      ws.removeListener('message', onMessage);
-      reject(err);
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(err);
+      }
     }
   });
 }
@@ -5602,6 +5632,9 @@ module.exports = {
   LiteStdioTransport,
   isHeavyRpcName,
   hasHeavyInFlightRpc,
+  isDispatchSocketStaleHalfOpen,
+  wireDispatchSocket,
+  stopDispatchPing,
   shouldPrewarmCoreWorker,
   schedulePrewarmCoreWorker,
 };

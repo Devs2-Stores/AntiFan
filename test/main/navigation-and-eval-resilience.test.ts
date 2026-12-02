@@ -1,4 +1,4 @@
-import { describe, it } from 'node:test';
+import { describe, it, mock } from 'node:test';
 import * as assert from 'node:assert/strict';
 import { BrowserControlPort } from '../../src/main/tools/browser-control-port';
 import { CapabilityError } from '../../src/shared/control-plane-contracts';
@@ -8,6 +8,7 @@ function makeSoftNavHost(opts: {
   urlBefore: string;
   docState: { url: string; readyState: string; errorPage: boolean };
   probeDelayMs?: number;
+  failureCause?: string;
 }) {
   let currentUrl = opts.urlBefore;
   const host = {
@@ -22,7 +23,7 @@ function makeSoftNavHost(opts: {
       return false;
     },
     getLastNavigationFailure: () => ({
-      cause: 'NAVIGATION_TIMEOUT',
+      cause: opts.failureCause ?? 'NAVIGATION_TIMEOUT',
       message: 'Navigation timed out waiting for load',
       timedOut: true,
     }),
@@ -53,15 +54,79 @@ describe('softNavigationOutcome resilience on redirect and slow document probes'
   });
 
   it('waits past 1500ms for readDocumentState on a busy tab before refusing', async () => {
-    const port = makeSoftNavHost({
-      urlBefore: 'https://shop.test/home',
-      docState: { url: 'https://shop.test/collections/all', readyState: 'interactive', errorPage: false },
-      probeDelayMs: 1800,
-    });
-    const out = await port.navigate(target, 'https://shop.test/collections/all', 'tab-1', { softTimeout: true });
-    assert.equal(out.navigated, true);
-    assert.equal(out.timedOut, true);
-    assert.equal(out.committedUrl, 'https://shop.test/collections/all');
+    mock.timers.enable({ apis: ['setTimeout'] });
+    try {
+      const port = makeSoftNavHost({
+        urlBefore: 'https://shop.test/home',
+        docState: { url: 'https://shop.test/collections/all', readyState: 'interactive', errorPage: false },
+        probeDelayMs: 1800,
+      });
+      const pending = port.navigate(target, 'https://shop.test/collections/all', 'tab-1', { softTimeout: true });
+      for (let i = 0; i < 20; i += 1) {
+        await new Promise((r) => setImmediate(r));
+        mock.timers.tick(200);
+      }
+      const out = await pending;
+      assert.equal(out.navigated, true);
+      assert.equal(out.timedOut, true);
+      assert.equal(out.committedUrl, 'https://shop.test/collections/all');
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it('refuses soft recovery on NAVIGATION_START_TIMEOUT, errorPage, chrome-error, about:blank, and loading readyState', async () => {
+    const cases: Array<{ label: string; opts: Parameters<typeof makeSoftNavHost>[0]; targetUrl: string }> = [
+      {
+        label: 'NAVIGATION_START_TIMEOUT blocks leftPreviousDocument fallback',
+        opts: {
+          urlBefore: 'https://shop.test/home',
+          docState: { url: 'https://shop.test/other', readyState: 'complete', errorPage: false },
+          failureCause: 'NAVIGATION_START_TIMEOUT',
+        },
+        targetUrl: 'https://shop.test/collections/all',
+      },
+      {
+        label: 'errorPage: true',
+        opts: {
+          urlBefore: 'https://shop.test/home',
+          docState: { url: 'https://shop.test/collections/all', readyState: 'complete', errorPage: true },
+        },
+        targetUrl: 'https://shop.test/collections/all',
+      },
+      {
+        label: 'chrome-error:// URL',
+        opts: {
+          urlBefore: 'https://shop.test/home',
+          docState: { url: 'chrome-error://chromewebdata/', readyState: 'complete', errorPage: false },
+        },
+        targetUrl: 'https://shop.test/collections/all',
+      },
+      {
+        label: 'about:blank URL',
+        opts: {
+          urlBefore: 'https://shop.test/home',
+          docState: { url: 'about:blank', readyState: 'complete', errorPage: false },
+        },
+        targetUrl: 'https://shop.test/collections/all',
+      },
+      {
+        label: 'readyState still loading',
+        opts: {
+          urlBefore: 'https://shop.test/home',
+          docState: { url: 'https://shop.test/collections/all', readyState: 'loading', errorPage: false },
+        },
+        targetUrl: 'https://shop.test/collections/all',
+      },
+    ];
+    for (const c of cases) {
+      const port = makeSoftNavHost(c.opts);
+      await assert.rejects(
+        () => port.navigate(target, c.targetUrl, 'tab-1', { softTimeout: true }),
+        (err: unknown) => err instanceof CapabilityError,
+        `expected soft navigation refusal for ${c.label}`
+      );
+    }
   });
 
   it('still throws NAVIGATION_TIMEOUT when the tab never left urlBefore', async () => {
@@ -159,5 +224,12 @@ describe('evalJs and evalJsInFrame safe attached-view unthrottling', () => {
     const res = await devTools.evalJs('1 + 1', 'tab-1', 'desktop');
     assert.equal(res, 'page-ok');
     assert.equal(getAttachedRuns(), 1, 'evalJs on a non-renderable active window must use runWithAttachedTabView');
+  });
+
+  it('skips runWithAttachedTabView for an active tab on a renderable window', async () => {
+    const { devTools, getAttachedRuns } = makeEvalDevTools({ activeTabId: 'tab-1', windowRenderable: true });
+    const res = await devTools.evalJs('1 + 1', 'tab-1', 'desktop');
+    assert.equal(res, 'page-ok');
+    assert.equal(getAttachedRuns(), 0, 'evalJs on a visible active tab should execute directly without temporary attach');
   });
 });

@@ -903,6 +903,112 @@ describe('A burst of read-only commands on a background tab shares one attach', 
     await settle();
     assert.strictEqual(spy.releases(), 0, 'the finishing hold of a closed tab must not arm a linger or release again');
   });
+
+  it('releaseTemporaryAttach avoids throttling detached views or views with an active frame unthrottle hold', async () => {
+    const t = setup();
+    const bgView = t.background.tab.view!;
+    const throttleCalls: boolean[] = [];
+    bgView.webContents.setBackgroundThrottling = (enabled: boolean) => {
+      throttleCalls.push(enabled);
+    };
+
+    // 1. View detached before releaseTemporaryAttach -> never calls setBackgroundThrottling(true)
+    const entryDetached = { count: 1, attachedByHelper: true };
+    t.host.temporaryViewAttachCounts.set(bgView, entryDetached);
+    t.host.releaseTemporaryAttach(bgView, entryDetached, null);
+    assert.deepStrictEqual(throttleCalls, [], 'must not throttle a view that is already detached');
+
+    // 2. View attached AND has an active frame unthrottle hold -> detaches without calling setBackgroundThrottling(true)
+    t.children.push(bgView);
+    const releaseHold = t.host.acquireFrameUnthrottleHold(bgView);
+    throttleCalls.length = 0;
+    const entryHeld = { count: 1, attachedByHelper: true };
+    t.host.temporaryViewAttachCounts.set(bgView, entryHeld);
+    t.host.releaseTemporaryAttach(bgView, entryHeld, null);
+    assert.deepStrictEqual(throttleCalls, [], 'must not throttle while an outer frame unthrottle hold is active');
+    assert.strictEqual(t.children.includes(bgView), false, 'non-active view must still be detached');
+    t.host.releaseFrameUnthrottleHold(bgView, releaseHold);
+  });
+
+  it('closePaintingHost preserves outer unthrottle hold and re-attaches view when an outer temporary attach is held', () => {
+    const t = setup();
+    const bgView = t.background.tab.view!;
+    const throttleCalls: boolean[] = [];
+    bgView.webContents.setBackgroundThrottling = (enabled: boolean) => {
+      throttleCalls.push(enabled);
+    };
+    t.host.paintingHosts = new Map();
+    t.host.layOutDetachedView = () => {};
+    t.host.reassertPresentedView = () => {};
+
+    let destroyed = false;
+    const hostChildren: unknown[] = [bgView];
+    const fakePaintingWin = {
+      isDestroyed: () => destroyed,
+      destroy: () => { destroyed = true; },
+      contentView: {
+        children: hostChildren,
+        removeChildView: (v: unknown) => {
+          const idx = hostChildren.indexOf(v);
+          if (idx >= 0) hostChildren.splice(idx, 1);
+        },
+      },
+    };
+    const entry = { window: fakePaintingWin, count: 0 };
+    t.host.paintingHosts.set(bgView, entry);
+    t.host.temporaryViewAttachCounts.set(bgView, { count: 1, attachedByHelper: true });
+    const releaseHold = t.host.acquireFrameUnthrottleHold(bgView);
+    throttleCalls.length = 0;
+
+    t.host.closePaintingHost(bgView, entry, 'tab-bg');
+    assert.strictEqual(destroyed, true);
+    assert.strictEqual(hostChildren.length, 0);
+    assert.deepStrictEqual(throttleCalls, [], 'closePaintingHost must not re-throttle when outerUnthrottleHeld is true');
+    assert.strictEqual(t.children.includes(bgView), true, 'closePaintingHost must re-attach view when outerAttachHeld is true');
+    t.host.releaseFrameUnthrottleHold(bgView, releaseHold);
+  });
+
+  it('navigateAndWait wraps background tab navigations and same-URL reloads in runWithAttachedTabView', async () => {
+    const t = setup();
+    const bgView = t.background.tab.view!;
+    let attachedCalls = 0;
+    const origRun = t.host.runWithAttachedTabView.bind(t.host);
+    t.host.runWithAttachedTabView = async (view: unknown, fn: () => Promise<unknown>, ...rest: unknown[]) => {
+      attachedCalls += 1;
+      return origRun(view, fn, ...rest);
+    };
+    let navigateCalls = 0;
+    let reloadAndWaitCalls = 0;
+    t.host.lastNavigationFailures = new Map();
+    t.host.admittedLocalFileUrlFor = () => undefined;
+    t.host.reassertEmulationOnCommit = async () => {};
+    t.host.createNavigationLifecycleWaiter = () => ({
+      promise: Promise.resolve(true),
+      cancel: () => {},
+    });
+    t.host.navigate = (_tabId: string, url: string) => {
+      navigateCalls += 1;
+      t.background.tab.state.url = url;
+      return true;
+    };
+    t.host.reloadAndWait = async () => {
+      reloadAndWaitCalls += 1;
+      return true;
+    };
+
+    // 1. Background tab navigation to a new URL
+    const okNew = await t.host.navigateAndWait('tab-bg', 'https://store.example.com/products', { timeoutMs: 2000, waitUntil: 'load' });
+    assert.strictEqual(okNew, true);
+    assert.strictEqual(navigateCalls, 1);
+    assert.strictEqual(attachedCalls, 1, 'background navigateAndWait must run inside runWithAttachedTabView');
+    assert.strictEqual(t.children.includes(bgView), false, 'temporary attach must release cleanly after background navigation');
+
+    // 2. Background tab same-URL reload with waitUntil === 'load'
+    const okSame = await t.host.navigateAndWait('tab-bg', 'https://store.example.com/products', { timeoutMs: 2000, waitUntil: 'load' });
+    assert.strictEqual(okSame, true);
+    assert.strictEqual(reloadAndWaitCalls, 1);
+    assert.strictEqual(attachedCalls, 2, 'background same-URL reload must also run inside runWithAttachedTabView');
+  });
 });
 
 after(async () => {

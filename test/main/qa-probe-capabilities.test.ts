@@ -301,8 +301,9 @@ describe('theme.package_check', () => {
     const { catalogue } = makeFixture();
     const def = catalogue.get('anti.qa.pick_product');
     assert.ok(def);
-    const strategyProp = (def.inputSchema?.properties as Record<string, { description?: string }> | undefined)?.strategy;
+    const strategyProp = (def.inputSchema?.properties as Record<string, { description?: string; enum?: string[] }> | undefined)?.strategy;
     assert.ok(strategyProp?.description && strategyProp.description.includes('max-variants'));
+    assert.deepEqual(strategyProp?.enum, ['max-variants', 'long-title', 'sold-out', 'no-image']);
 
     const refusal = checkRequiredArgs('anti.qa.pick_product', def.inputSchema, {});
     assert.ok(refusal);

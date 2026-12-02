@@ -71,6 +71,12 @@ describe('AttachmentRegistry compaction serialization, retry backoff, and memory
         .split('\n')
         .filter(Boolean);
       assert.equal(lines.length, 2, 'only non-pruned records should remain on disk');
+
+      // Evicted record's secret must be retired to the persisted ledger so it can never be reused.
+      const retiredPath = path.join(dir, 'retired-attachment-secrets-v1.json');
+      assert.equal(fs.existsSync(retiredPath), true, 'eviction must persist retired-attachment-secrets-v1.json');
+      const retiredJson = fs.readFileSync(retiredPath, 'utf8');
+      assert.ok(retiredJson.includes(oldActive.record.secretHash), 'evicted record secretHash must be recorded in retired-attachment-secrets-v1.json');
     } finally {
       registry.dispose();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -178,7 +184,8 @@ describe('AttachmentRegistry compaction serialization, retry backoff, and memory
       const lease = issueRuntimeLease(projectId, workspaceId);
 
       // 1. Trigger auto-compaction on issueAttachment (500th frame)
-      (registry as unknown as { uncompactedFramesCount: number }).uncompactedFramesCount = 499;
+      const internal = registry as unknown as { uncompactedFramesCount: number };
+      internal.uncompactedFramesCount = 499;
       const issued = await registry.issueAttachment(
         makeControlPlaneId('run'),
         makeControlPlaneId('attempt'),
@@ -186,10 +193,12 @@ describe('AttachmentRegistry compaction serialization, retry backoff, and memory
         workspaceId,
         { backendId: 'mcp', grant: 'write', lease, leaseToken: lease.token }
       );
+      assert.equal(internal.uncompactedFramesCount, 0, '500th-frame issueAttachment must actually run auto-compaction');
 
       // 2. Trigger auto-compaction on rotateAuthorityRevision (500th frame)
-      (registry as unknown as { uncompactedFramesCount: number }).uncompactedFramesCount = 499;
+      internal.uncompactedFramesCount = 499;
       const rotatedRev = await registry.rotateAuthorityRevision(issued.record.id, { documentGeneration: 2 });
+      assert.equal(internal.uncompactedFramesCount, 0, '500th-frame rotateAuthorityRevision must actually run auto-compaction');
 
       // 3. Issue a second attachment and trigger auto-compaction on revokeAttachment (500th frame)
       const toRevoke = await registry.issueAttachment(
@@ -199,14 +208,23 @@ describe('AttachmentRegistry compaction serialization, retry backoff, and memory
         workspaceId,
         { backendId: 'mcp', grant: 'write', lease, leaseToken: lease.token }
       );
-      (registry as unknown as { uncompactedFramesCount: number }).uncompactedFramesCount = 499;
+      internal.uncompactedFramesCount = 499;
       await registry.revokeAttachment(toRevoke.record.id);
+      assert.equal(internal.uncompactedFramesCount, 0, '500th-frame revokeAttachment must actually run auto-compaction');
+
+      const compactedLines = fs
+        .readFileSync(path.join(dir, 'attachments-v1.jsonl'), 'utf8')
+        .trim()
+        .split('\n')
+        .filter(Boolean);
+      assert.equal(compactedLines.length, 2, 'compacted JSONL on disk must contain exactly 2 snapshots (not raw WAL frames)');
 
       // Replay from disk into a fresh registry to prove none of the 500th frames were lost or reverted
       await replayed.initialize();
       const reloadedIssued = replayed.getRecord(issued.record.id);
       assert.ok(reloadedIssued, '500th-frame issueAttachment must survive auto-compaction on disk');
       assert.equal(reloadedIssued.authorityRevision, rotatedRev, '500th-frame revision rotation must survive auto-compaction');
+      assert.equal(reloadedIssued.documentGeneration, 2, 'rotated documentGeneration must survive auto-compaction');
 
       const reloadedRevoked = replayed.getRecord(toRevoke.record.id);
       assert.ok(reloadedRevoked);

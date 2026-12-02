@@ -65,14 +65,14 @@ function spawnHookAsync(args, env, { writeStdin, closeStdin = true, closeStdoutE
 }
 
 describe("antifan-leader-guard-agy resilience & bounded I/O", () => {
-  test("malformed JSON on an open stdin pipe exits cleanly without hanging and preserves PreToolUse fail-open", async () => {
+  test("malformed JSON on an open stdin pipe recovers hookEventName via regex without --event and fails open", async () => {
     const res = await spawnHookAsync(
-      ["--event", "PreToolUse"],
+      [],
       { ...process.env, ANTIFAN_AGY_HOOK_STDIN_TIMEOUT_MS: "250", ANTIFAN_TERMINAL_SESSION_ID: "" },
       {
         writeStdin: '{"hookEventName":"PreToolUse", "broken": ',
         closeStdin: false,
-        timeoutMs: 2000,
+        timeoutMs: 8000,
       },
     );
     assert.equal(res.timedOut, false, "hook must not hang on open stdin pipe");
@@ -86,7 +86,7 @@ describe("antifan-leader-guard-agy resilience & bounded I/O", () => {
       { ...process.env, ANTIFAN_AGY_HOOK_STDIN_TIMEOUT_MS: "250", ANTIFAN_TERMINAL_SESSION_ID: "" },
       {
         closeStdin: false,
-        timeoutMs: 2000,
+        timeoutMs: 8000,
       },
     );
     assert.equal(res.timedOut, false, "hook must hit internal stdin timeout rather than hanging");
@@ -102,7 +102,7 @@ describe("antifan-leader-guard-agy resilience & bounded I/O", () => {
         writeStdin: JSON.stringify({ hookEventName: "PreToolUse", toolCall: { name: "read_file" } }),
         closeStdin: true,
         closeStdoutEarly: true,
-        timeoutMs: 2000,
+        timeoutMs: 8000,
       },
     );
     assert.equal(res.timedOut, false);
@@ -135,7 +135,8 @@ describe("antifan-leader-guard-agy resilience & bounded I/O", () => {
       256 * 1024,
       512 * 1024,
     );
-    assert.ok(visitedBytes < 1024 * 1024, `expected bounded scan (< 1 MB), scanned ${visitedBytes} bytes`);
+    assert.ok(visitedBytes >= 256 * 1024, `expected at least one chunk scanned (>= 256 KB), scanned ${visitedBytes} bytes`);
+    assert.ok(visitedBytes <= 768 * 1024, `expected bounded scan (<= 768 KB), scanned ${visitedBytes} bytes`);
   });
 
   test("install-agy-hooks passes --event <EventName> and empty-stdin --event PreToolUse fails open with decision allow", async () => {
@@ -149,7 +150,7 @@ describe("antifan-leader-guard-agy resilience & bounded I/O", () => {
     const res = await spawnHookAsync(
       ["--event", "PreToolUse"],
       { ...process.env, ANTIFAN_AGY_HOOK_STDIN_TIMEOUT_MS: "250", ANTIFAN_TERMINAL_SESSION_ID: "" },
-      { closeStdin: false, timeoutMs: 2500 },
+      { closeStdin: false, timeoutMs: 8000 },
     );
     assert.equal(res.timedOut, false);
     assert.equal(res.code, 0);

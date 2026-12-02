@@ -76,6 +76,7 @@ describe('AutomationScheduler', () => {
 
       const scheduler = new AutomationScheduler({
         store,
+        disableSpawnGate: true,
         now: () => new Date(clock.getTime()),
         persistState: false,
         initialLastTickAt: new Date(clock.getTime()),
@@ -86,22 +87,23 @@ describe('AutomationScheduler', () => {
           return rec;
         },
       });
+      try {
+        // Tick at 10:04:50 -> not due yet
+        clock = new Date(2026, 11, 2, 10, 4, 50, 0);
+        const t1 = scheduler.tick();
+        assert.deepEqual(t1.dueIds, []);
+        assert.deepEqual(t1.launchedIds, []);
+        assert.deepEqual(t1.missedIds, []);
 
-      // Tick at 10:04:50 -> not due yet
-      clock = new Date(2026, 11, 2, 10, 4, 50, 0);
-      const t1 = scheduler.tick();
-      assert.deepEqual(t1.dueIds, []);
-      assert.deepEqual(t1.launchedIds, []);
-      assert.deepEqual(t1.missedIds, []);
-
-      // Tick at 10:05:10 -> due on time (within grace window, not missed)
-      clock = new Date(2026, 11, 2, 10, 5, 10, 0);
-      const t2 = scheduler.tick();
-      assert.deepEqual(t2.dueIds, [a1.id]);
-      assert.deepEqual(t2.launchedIds, [a1.id]);
-      assert.deepEqual(t2.missedIds, []);
-
-      await scheduler.dispose();
+        // Tick at 10:05:10 -> due on time (within grace window, not missed)
+        clock = new Date(2026, 11, 2, 10, 5, 10, 0);
+        const t2 = scheduler.tick();
+        assert.deepEqual(t2.dueIds, [a1.id]);
+        assert.deepEqual(t2.launchedIds, [a1.id]);
+        assert.deepEqual(t2.missedIds, []);
+      } finally {
+        await scheduler.dispose();
+      }
       assert.deepEqual(launched, [`${a1.id}:scheduled`]);
       const runs = store.listRuns({ automationId: a1.id });
       assert.equal(runs.length, 1);
@@ -126,6 +128,7 @@ describe('AutomationScheduler', () => {
 
       const scheduler = new AutomationScheduler({
         store,
+        disableSpawnGate: true,
         now: () => new Date(clock.getTime()),
         persistState: false,
         initialLastTickAt: new Date(clock.getTime()),
@@ -137,31 +140,31 @@ describe('AutomationScheduler', () => {
           return rec;
         },
       });
+      try {
+        // 10:01:05 -> launches run #1
+        clock = new Date(2026, 11, 2, 10, 1, 5, 0);
+        const t1 = scheduler.tick();
+        assert.deepEqual(t1.launchedIds, [a1.id]);
+        assert.equal(scheduler.isAutomationInFlight(a1.id), true);
 
-      // 10:01:05 -> launches run #1
-      clock = new Date(2026, 11, 2, 10, 1, 5, 0);
-      const t1 = scheduler.tick();
-      assert.deepEqual(t1.launchedIds, [a1.id]);
-      assert.equal(scheduler.isAutomationInFlight(a1.id), true);
+        // 10:02:05 -> due again while run #1 is still in-flight -> must NOT overlap
+        clock = new Date(2026, 11, 2, 10, 2, 5, 0);
+        const t2 = scheduler.tick();
+        assert.deepEqual(t2.dueIds, [a1.id]);
+        assert.deepEqual(t2.launchedIds, []);
+        assert.deepEqual(t2.skippedInFlightIds, [a1.id]);
 
-      // 10:02:05 -> due again while run #1 is still in-flight -> must NOT overlap
-      clock = new Date(2026, 11, 2, 10, 2, 5, 0);
-      const t2 = scheduler.tick();
-      assert.deepEqual(t2.dueIds, [a1.id]);
-      assert.deepEqual(t2.launchedIds, []);
-      assert.deepEqual(t2.skippedInFlightIds, [a1.id]);
+        // Manual runNow while in-flight -> rejects with AutomationAlreadyRunningError
+        await assert.rejects(
+          () => scheduler.runNow(a1.id),
+          (err: unknown) => err instanceof AutomationAlreadyRunningError && err.code === 'ALREADY_RUNNING',
+        );
 
-      // Manual runNow while in-flight -> rejects with AutomationAlreadyRunningError
-      await assert.rejects(
-        () => scheduler.runNow(a1.id),
-        (err: unknown) => err instanceof AutomationAlreadyRunningError && err.code === 'ALREADY_RUNNING',
-      );
-
-      assert.equal(runnerCalls, 1);
-
-      // Finish run #1 -> inFlight lock releases cleanly
-      releaseFirst();
-      await scheduler.dispose();
+        assert.equal(runnerCalls, 1);
+      } finally {
+        releaseFirst();
+        await scheduler.dispose();
+      }
       assert.equal(scheduler.isAutomationInFlight(a1.id), false);
       assert.equal(runnerCalls, 1);
     } finally {
@@ -181,6 +184,7 @@ describe('AutomationScheduler', () => {
 
       const scheduler = new AutomationScheduler({
         store,
+        disableSpawnGate: true,
         now: () => new Date(clock.getTime()),
         persistState: true,
         initialLastTickAt: new Date(clock.getTime()),
@@ -191,14 +195,15 @@ describe('AutomationScheduler', () => {
           return rec;
         },
       });
-
-      clock = new Date(2026, 11, 2, 10, 35, 10, 0);
-      const summary = scheduler.tick();
-      assert.deepEqual(summary.dueIds, [a1.id]);
-      assert.deepEqual(summary.missedIds, [a1.id]);
-      assert.deepEqual(summary.launchedIds, [a1.id]);
-
-      await scheduler.dispose();
+      try {
+        clock = new Date(2026, 11, 2, 10, 35, 10, 0);
+        const summary = scheduler.tick();
+        assert.deepEqual(summary.dueIds, [a1.id]);
+        assert.deepEqual(summary.missedIds, [a1.id]);
+        assert.deepEqual(summary.launchedIds, [a1.id]);
+      } finally {
+        await scheduler.dispose();
+      }
 
       assert.equal(executions, 1, 'must execute at most once instead of bursting 7 catch-up runs');
       const runs = store.listRuns({ automationId: a1.id });
@@ -221,17 +226,22 @@ describe('AutomationScheduler', () => {
       const s1Clock = new Date(2026, 11, 2, 5, 0, 0, 0);
       const s1 = new AutomationScheduler({
         store,
+        disableSpawnGate: true,
         now: () => new Date(s1Clock.getTime()),
         persistState: true,
       });
-      s1.start();
-      s1.stop();
+      try {
+        s1.start();
+      } finally {
+        await s1.dispose();
+      }
 
       // Session 2: app reopens at 09:00 (missed 05:30 by 3.5 hours)
       const s2Clock = new Date(2026, 11, 2, 9, 0, 0, 0);
       let executions = 0;
       const s2 = new AutomationScheduler({
         store,
+        disableSpawnGate: true,
         now: () => new Date(s2Clock.getTime()),
         persistState: true,
         runner: async (s, id) => {
@@ -241,8 +251,11 @@ describe('AutomationScheduler', () => {
           return rec;
         },
       });
-      s2.start();
-      await s2.dispose();
+      try {
+        s2.start();
+      } finally {
+        await s2.dispose();
+      }
 
       assert.equal(executions, 1);
       const runs = store.listRuns({ automationId: daily.id });
@@ -263,6 +276,7 @@ describe('AutomationScheduler', () => {
       let calls = 0;
       const scheduler = new AutomationScheduler({
         store,
+        disableSpawnGate: true,
         tickIntervalMs: 30_000,
         now: () => new Date(clock.getTime()),
         persistState: false,
@@ -273,17 +287,20 @@ describe('AutomationScheduler', () => {
           return rec;
         },
       });
+      try {
+        scheduler.start();
+        assert.equal(scheduler.isRunning(), true);
+        scheduler.stop();
+        assert.equal(scheduler.isRunning(), false);
 
-      scheduler.start();
-      assert.equal(scheduler.isRunning(), true);
-      scheduler.stop();
-      assert.equal(scheduler.isRunning(), false);
-
-      // Advance clock past due minute; stopped scheduler must not launch anything
-      clock = new Date(2026, 11, 2, 10, 5, 0, 0);
-      const afterStop = scheduler.tick();
-      assert.deepEqual(afterStop.launchedIds, []);
-      assert.equal(calls, 0);
+        // Advance clock past due minute; stopped scheduler must not launch anything
+        clock = new Date(2026, 11, 2, 10, 5, 0, 0);
+        const afterStop = scheduler.tick();
+        assert.deepEqual(afterStop.launchedIds, []);
+        assert.equal(calls, 0);
+      } finally {
+        await scheduler.dispose();
+      }
     } finally {
       cleanupDir(root);
     }
@@ -313,6 +330,7 @@ describe('AutomationScheduler', () => {
       let clock = new Date(2026, 11, 2, 10, 0, 0, 0);
       const scheduler = new AutomationScheduler({
         store,
+        disableSpawnGate: true,
         tickIntervalMs: 30_000,
         now: () => new Date(clock.getTime()),
         persistState: true,

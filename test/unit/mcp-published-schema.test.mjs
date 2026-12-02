@@ -120,6 +120,8 @@ test('closed enums and the locator anyOf are relaxed in the published schema onl
   assert.equal(props('anti.telemetry.record_fallback').fallbackResult.enum, undefined);
   assert.match(props('anti.telemetry.record_fallback').fallbackResult.description, /SUCCESS, FAILED, SKIPPED/);
   assert.match(props('anti.qa.pick_product').strategy.description, /max-variants/);
+  assert.deepEqual(props('anti.qa.pick_product').strategy.enum, ['max-variants', 'long-title', 'sold-out', 'no-image']);
+  assert.deepEqual(proxy.definitions.find(([n]) => n === 'anti.qa.pick_product')[2].strategy.enum, ['max-variants', 'long-title', 'sold-out', 'no-image']);
   assert.deepEqual(proxy.definitions.find(([n]) => n === 'anti.telemetry.record_fallback')[2].fallbackResult.enum, ['SUCCESS', 'FAILED', 'SKIPPED']);
   assert.match(props('anti.browser.wait').condition.description, /document_loaded/);
   assert.deepEqual(props('anti.inspect.console').level.type, ['number', 'string']);
@@ -151,6 +153,8 @@ test('a call that lacks the field under every name is still refused by the proxy
   await refused('anti.agent.file_upload', { filePaths: ['a.txt'] }, /requires refOrSelector/);
   await refused('anti.agent.set_control', { selector: '#c' }, /requires state/);
   await refused('terminal.write', { sessionId: 't-1' }, /requires one of: input \| key \| keys \| message/);
+  await refused('anti.telemetry.record_fallback', { primaryTool: 'anti.browser.navigate', fallbackTool: 'playwright' }, /fallbackResult \(one of: SUCCESS, FAILED, SKIPPED\)/);
+  await refused('anti.qa.pick_product', {}, /strategy \(one of: max-variants, long-title, sold-out, no-image\)/);
 });
 
 test('a refusal names one legal call, and a core tool names every field it accepts', async () => {

@@ -86,6 +86,79 @@ describe('terminal.create and pairing recovery when browser anchor tab is dead',
       () => catalogue.dispatch('terminal.create', { cwd: 'E:/Work/proj', reuse: false }, ctx),
       (err: unknown) => err instanceof CapabilityError && err.code === 'TARGET_STALE'
     );
+    assert.equal(splitCreates.length, 1, 'refused terminal.create must not spawn an extra split');
+  });
+
+  it('unifies reuse and maxAgentPanes quota across agent:<tabId> and agent:home:<homeId> panes', async () => {
+    const splitCreates: Array<{ parentId: string; ownerKey?: unknown }> = [];
+    let nextId = 1;
+    const rows: SessionSummary[] = [
+      { id: 'terminal-home', name: 'home', cwd: 'E:/Work/proj', state: 'running', ownerKey: 'project:p1' } as SessionSummary,
+      // Existing live pane minted earlier while tab-dead was still alive
+      { id: 'split-legacy', name: 'legacy', cwd: 'E:/Work/proj', state: 'running', splitOf: 'terminal-home', ownerKey: 'agent:tab-dead' } as SessionSummary,
+    ];
+    const facade = {
+      listSessions: () => rows,
+      getSession: (id: string) => rows.find((r) => r.id === id),
+      createSplitSession: async (parentId: string, cwd?: string, _cols?: number, _rows?: number, opts?: { ownerKey?: unknown }) => {
+        splitCreates.push({ parentId, ownerKey: opts?.ownerKey });
+        const id = `split-new-${nextId++}`;
+        rows.push({ id, name: id, cwd: cwd || 'E:/Work/proj', state: 'running', splitOf: parentId, ownerKey: typeof opts?.ownerKey === 'string' ? opts.ownerKey : undefined } as SessionSummary);
+        return id;
+      },
+      closeSplitSession: async () => true,
+    } as unknown as TerminalManager;
+    const ownership: TerminalOwnershipPort = {
+      ownerTabId: () => 'tab-dead',
+      homeTerminalId: () => 'terminal-home',
+      isHomeSplit: (homeId: string, id: string) => rows.some((r) => r.id === id && r.splitOf === homeId),
+      tabAffiliation: () => ({ live: false }),
+    };
+    const p1 = makeControlPlaneId('project');
+    const w1 = makeControlPlaneId('workspace');
+    const lease = issueRuntimeLease(p1, w1);
+    const catalogue = new CapabilityCatalogue({
+      runtime: { mode: 'standalone', lifecycle: 'active' },
+      projectId: p1,
+      workspaceId: w1,
+      runtimeId: lease.runtimeId,
+      hostEpoch: 1,
+      getActiveLease: () => lease,
+    });
+    registerTerminalCapabilities(catalogue, facade, ownership, {
+      maxAgentPanes: 1,
+      probePressure: async () => ({
+        ok: true,
+        freeBytes: 8 * 1024 * 1024 * 1024,
+        freeMb: 8192,
+        ramLow: false,
+        estimatedMb: 64,
+        reasons: [],
+        thresholds: { requiredFreeBytes: 2048 * 1024 * 1024, hardReserveFloorMb: 2048 },
+      } as never),
+    });
+    const ctx = {
+      projectId: p1,
+      workspaceId: w1,
+      lease,
+      leaseToken: lease.token,
+      grant: 'write' as const,
+      attachmentId: 'att-1',
+      browserTarget: { tabId: 'tab-dead', frameId: 'main', browserEpoch: 1, documentGeneration: 1, projectId: p1, workspaceId: w1, runtimeId: lease.runtimeId },
+    } as never;
+
+    // 1. reuse: true reuses the existing agent:tab-dead pane even after tab-dead closed
+    const reused = (await catalogue.dispatch('terminal.create', { cwd: 'E:/Work/proj', reuse: true }, ctx)) as { sessionId: string; reused?: boolean };
+    assert.equal(reused.sessionId, 'split-legacy');
+    assert.equal(reused.reused, true);
+    assert.equal(splitCreates.length, 0);
+
+    // 2. reuse: false counts the existing agent:tab-dead pane against maxAgentPanes: 1
+    await assert.rejects(
+      () => catalogue.dispatch('terminal.create', { cwd: 'E:/Work/proj', reuse: false }, ctx),
+      (err: unknown) => err instanceof CapabilityError && /TERMINAL_LIMIT/.test(err.message)
+    );
+    assert.equal(splitCreates.length, 0);
   });
 
   it('allows pairing exchange with stale anchor tab when terminalSessionId resolves a measured project scope without client-supplied projectId/workspaceId', async () => {
@@ -208,6 +281,11 @@ describe('terminal.create and pairing recovery when browser anchor tab is dead',
       dir.agentHoldsTerminal('split-1', 'agent:home:terminal-home'),
       true,
       'without an explicit liveness probe, home-anchored agent splits fail closed as held'
+    );
+    assert.equal(
+      dir.agentHoldsTerminal('split-1', 'agent:home:', (id) => live.has(id)),
+      false,
+      'malformed agent:home: with empty homeId must not hold a terminal'
     );
   });
 });

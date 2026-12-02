@@ -1204,7 +1204,7 @@ describe('ProjectCloseCoordinator — explicit force close', () => {
       surfaces: [shell, aux],
       liveUse: () => ({
         state: 'busy',
-        reasons: [{ category: 'attachment-authority', detail: 'Active agent attachment', controls: [] }],
+        reasons: [{ category: 'attachment-authority', detail: 'Active agent attachment' }],
       }),
     });
 
@@ -1225,6 +1225,52 @@ describe('ProjectCloseCoordinator — explicit force close', () => {
     assert.equal(shell.forcedCloseSelfCalls, 1);
     assert.equal(aux.forcedCloseSelfCalls, 1);
     assert.equal(harness.forcedPageCloseCalls.length, 1);
+    assert.equal(harness.commitCount(), 1);
+  });
+
+  it('queues attemptQuit({ force: true }) behind an in-flight graceful quit, coalesces concurrent callers, and retries retained shells with force', async () => {
+    const shell = new FakeSurface('project:A', 'browser', ['t1']);
+    let releaseProbe!: () => void;
+    const probeGate = new Promise<void>((resolve) => {
+      releaseProbe = resolve;
+    });
+    let probeCalls = 0;
+    const harness = buildHarness({
+      surfaces: [shell],
+      pageOutcomes: { t1: 'vetoed' },
+      liveUse: async () => {
+        probeCalls += 1;
+        if (probeCalls === 1) await probeGate;
+        return { state: 'idle', reasons: [] };
+      },
+    });
+
+    // 1. Start graceful quit (blocks on probeGate, then would hit unload veto)
+    const gracefulPromise = harness.coordinator.attemptQuit();
+    await settle();
+
+    // 2. While graceful quit is in flight, issue two concurrent force quits + one graceful quit:
+    // all three must coalesce onto the queued force-quit run and commit shutdown once graceful settles.
+    const force1 = harness.coordinator.attemptQuit({ force: true });
+    const force2 = harness.coordinator.attemptQuit({ force: true });
+    const trailingGraceful = harness.coordinator.attemptQuit();
+    assert.strictEqual(force1, force2, 'concurrent force quits must coalesce to a single queued attempt');
+    assert.strictEqual(trailingGraceful, force1, 'subsequent graceful quit while force quit is queued must join the force quit');
+
+    releaseProbe();
+    const [gracefulRes, forceRes1, forceRes2, trailingRes] = await Promise.all([
+      gracefulPromise,
+      force1,
+      force2,
+      trailingGraceful,
+    ]);
+    assert.equal(gracefulRes.shutdown, 'not-committed');
+    assert.equal(gracefulRes.haltedBy, 'unload-veto');
+    assert.equal(forceRes1.shutdown, 'committed');
+    assert.equal(forceRes2.shutdown, 'committed');
+    assert.equal(trailingRes.shutdown, 'committed');
+    assert.equal(shell.gone, true);
+    assert.equal(shell.forcedCloseSelfCalls, 1);
     assert.equal(harness.commitCount(), 1);
   });
 });
