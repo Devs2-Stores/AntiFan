@@ -289,6 +289,8 @@ export class ProjectWindowShell {
   private dockLender: (() => ProjectWindowShell | undefined) | null = null;
   /** The root temporarily composited in the manager beneath its own views while a capture runs. */
   private lend: { host: ProjectWindowShell; refs: number; rect: ShellDockRect } | null = null;
+  /** The lend an agent working in this parked shell keeps alive between its commands; see `holdForAgent`. */
+  private agentPresence: { release: () => void; lend: object; timer: NodeJS.Timeout | undefined } | null = null;
   /** Shells docked into this one's window; released before this window can go away. */
   private readonly guests = new Set<ProjectWindowShell>();
   private dockForwarders: Array<[SurfaceEvent, () => void]> = [];
@@ -847,6 +849,42 @@ export class ProjectWindowShell {
     return this.lend !== null;
   }
 
+  /**
+   * Keep a parked dock-preferred shell composited while an agent works in it. Without it the page
+   * sits in its own hidden window between captures: the document reports itself hidden, animation
+   * frames and CSS transitions stall, and QA reads a frozen page. Every call renews the hold; it is
+   * released `lingerMs` after the last one. A docked shell needs nothing; a dock or a closing
+   * manager that ends the lend is noticed on the next call, which lends again when it can.
+   * Returns whether the shell is composited for the agent.
+   */
+  public holdForAgent(lingerMs: number): boolean {
+    if (this.dockHost) {
+      this.dropAgentPresence();
+      return true;
+    }
+    if (this.agentPresence && this.agentPresence.lend !== this.lend) this.dropAgentPresence();
+    if (!this.agentPresence) {
+      const release = this.holdForCapture();
+      if (!release || !this.lend) return false;
+      this.agentPresence = { release, lend: this.lend, timer: undefined };
+    }
+    const presence = this.agentPresence;
+    clearTimeout(presence.timer);
+    presence.timer = setTimeout(() => {
+      if (this.agentPresence === presence) this.dropAgentPresence();
+    }, lingerMs);
+    presence.timer.unref?.();
+    return true;
+  }
+
+  private dropAgentPresence(): void {
+    const presence = this.agentPresence;
+    if (!presence) return;
+    this.agentPresence = null;
+    clearTimeout(presence.timer);
+    presence.release();
+  }
+
   private lendReleaser(lend: { refs: number }): () => void {
     let released = false;
     return () => {
@@ -1366,6 +1404,8 @@ export class ProjectWindowShell {
    */
   public dispose(): void {
     this.releaseGuests();
+    this.dropAgentPresence();
+    this.endLend(false);
     if (this.dockHost) this.leaveDockHost(this.dockHost);
     this.disposeChrome();
     this.displayChangeListeners.clear();

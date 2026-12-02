@@ -176,4 +176,50 @@ describe('project window shell — capture lend for a docked-preferred project',
     assert.deepEqual(project.shell.getSurfaceSize(), { width: 900, height: 700 });
     release();
   });
+
+  it('keeps a parked project composited for an agent between its commands and lets it go after the linger', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const project = createShell('project-agent-1');
+    const manager = createShell('manager', 'unassigned');
+    manager.window.visible = true;
+    project.shell.setDockLender(() => manager.shell);
+    assert.equal(project.shell.holdForAgent(1_000), true);
+    assert.equal(manager.window.children[0], project.root, 'the agent hold lends the root beneath the manager views');
+    t.mock.timers.tick(600);
+    assert.equal(project.shell.holdForAgent(1_000), true, 'a later command renews the same hold');
+    t.mock.timers.tick(600);
+    assert.equal(project.shell.lentForCapture, true, 'the renewal moved the deadline');
+    t.mock.timers.tick(400);
+    assert.equal(project.shell.lentForCapture, false, 'the root goes home once the agent goes quiet');
+    assert.equal(project.window.children.includes(project.root), true);
+  });
+
+  it('steps aside for a dock and lends again on the next agent command after the undock', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const project = createShell('project-agent-2');
+    const manager = createShell('manager', 'unassigned');
+    manager.window.visible = true;
+    project.shell.setDockLender(() => manager.shell);
+    assert.equal(project.shell.holdForAgent(60_000), true);
+    assert.equal(project.shell.dockInto(manager.shell, { x: 0, y: 0, width: 800, height: 600 }), true);
+    assert.equal(project.shell.holdForAgent(60_000), true, 'a docked shell is already composited');
+    assert.equal(project.shell.lentForCapture, false);
+    project.shell.undock();
+    assert.equal(project.window.children.includes(project.root), true, 'the user moved it away: it parks first');
+    assert.equal(project.shell.holdForAgent(60_000), true);
+    assert.equal(project.shell.lentForCapture, true, 'the agent keeps working on a composited page');
+    project.shell.dispose();
+    assert.equal(manager.window.children.includes(project.root), false, 'disposing the shell takes its root out of the manager');
+  });
+
+  it('cannot hold a project whose manager is hidden, nor one that keeps its own window', () => {
+    const project = createShell('project-agent-3');
+    const manager = createShell('manager', 'unassigned');
+    project.shell.setDockLender(() => manager.shell);
+    assert.equal(project.shell.holdForAgent(60_000), false, 'hidden manager');
+    project.shell.setDockLender(() => undefined);
+    manager.window.visible = true;
+    assert.equal(project.shell.holdForAgent(60_000), false, 'a detached project is presented by its own window');
+    assert.equal(project.shell.lentForCapture, false);
+  });
 });

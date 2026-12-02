@@ -234,6 +234,8 @@ const MUTATION_SAMPLE_MAX_CHARS = 120;
 export const TOOLBAR_HEIGHT_WITH_BOOKMARKS = 102;
 export const TOOLBAR_HEIGHT_COMPACT = 74;
 const TITLE_BROADCAST_INTERVAL_MS = 200;
+/** How long a parked dock-preferred project stays composited after an agent's last command on it. */
+const AGENT_PRESENCE_LINGER_MS = 60_000;
 // Chunks at or below this size with no pending batch bypass coalescing so
 // keystroke echo latency never regresses; `data.length` counts UTF-16 code
 // units, which is what the renderer consumes.
@@ -10740,12 +10742,16 @@ export class NativeTabHost extends EventEmitter {
    * Stamp agent activity on `tabId`. Called by the three target-resolution
    * funnels (control-port resolveTargetTab, automation-host
    * resolveAutomationTargetId, bridge resolveDirectRpcTargetTab); surfaced in
-   * `tabhost.tabClosed` telemetry.
+   * `tabhost.tabClosed` telemetry. It also keeps a parked dock-preferred
+   * project composited in the Terminal Manager (beneath its views) while the
+   * agent works, so the page is not frozen in a hidden window between captures.
    */
   public noteAgentTabActivity(tabId?: string): void {
     if (!tabId) return;
     const tab = this.tabs.get(tabId);
-    if (tab) tab.agentActivityAt = Date.now();
+    if (!tab) return;
+    tab.agentActivityAt = Date.now();
+    this.shell.holdForAgent(AGENT_PRESENCE_LINGER_MS);
   }
 
 
