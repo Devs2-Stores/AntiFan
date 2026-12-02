@@ -64,6 +64,11 @@ function judge(fixture, byViewport) {
     if (Array.isArray(expect.rules) && scoped.includes(vp.name)) {
       for (const rule of expect.rules) if (!rules.has(rule)) failures.push(`${vp.name}: missing ${rule}`);
     }
+    if (Array.isArray(expect.critical) && scoped.includes(vp.name)) {
+      for (const rule of expect.critical) {
+        if (!res.findings.some((f) => f.ruleId === rule && f.severity === 'critical')) failures.push(`${vp.name}: ${rule} not reported as critical (${res.findings.filter((f) => f.ruleId === rule).map((f) => f.severity).join(',') || 'absent'})`);
+      }
+    }
     for (const rule of expect.absent || []) {
       if (rules.has(rule)) failures.push(`${vp.name}: unexpected ${rule}: ${res.findings.filter((f) => f.ruleId === rule).map((f) => f.details).join(' | ')}`);
     }

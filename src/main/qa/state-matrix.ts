@@ -25,6 +25,7 @@
  * (remaining triggers are reported NOT_RUN) instead of forcing classes back.
  */
 import { VisualQualityScanner, type VisualQualityFinding } from './scanners/visual-quality-scanner';
+import { ImageFrameScanner, type ImageFrameFinding } from './scanners/image-frame-scanner';
 import { PLATFORM_PREVIEW_CHROME } from './platform-preview-chrome';
 
 export type StateMatrixKind = 'drawer' | 'modal' | 'dropdown' | 'megamenu';
@@ -53,7 +54,9 @@ export type StateMatrixFailureCode =
   | 'CLOSE_BACKDROP_FAILED'
   | 'BODY_NOT_RESTORED'
   | 'FOCUS_NOT_RETURNED'
-  | 'STATE_STUCK_OPEN';
+  | 'STATE_STUCK_OPEN'
+  /** A product/content image in the open panel is drawn far past its file resolution (image-low-res critical). */
+  | 'IMAGE_LOW_RES';
 
 export interface StateMatrixFailure {
   code: StateMatrixFailureCode;
@@ -126,6 +129,8 @@ export interface StateMatrixTriggerResult {
   open?: StateMatrixOpenMeasurement;
   closes: StateMatrixCloseAttempt[];
   visualQuality?: VisualQualityFinding[];
+  /** Crop, distortion and low-resolution findings for the images inside the open panel. */
+  imageFrame?: ImageFrameFinding[];
   /** Set when this verdict was reused from an identical overlay measured on another run. */
   reusedFrom?: { path: string; measuredAt: number };
   /** Per-trigger wall time split: opening the overlay, measuring it, exercising the close methods. */
@@ -222,6 +227,8 @@ export const STATE_MATRIX_LIMITS = Object.freeze({
    * never closes must not eat the workflow deadline, so once spent each read is a single sample.
    */
   closePollBudgetMs: 8000,
+  /** Wait for images inside a just-opened panel to finish loading before grading their resolution. */
+  panelImageSettleMs: 1500,
   minPanelPx: { modal: { w: 200, h: 120 }, drawer: { w: 200, h: 120 }, dropdown: { w: 120, h: 40 }, megamenu: { w: 200, h: 80 } },
 });
 
@@ -241,6 +248,7 @@ const CRITICAL_CODES: ReadonlySet<StateMatrixFailureCode> = new Set([
   'CLOSE_BUTTON_FAILED',
   'BODY_NOT_RESTORED',
   'STATE_STUCK_OPEN',
+  'IMAGE_LOW_RES',
 ]);
 
 /** Escape and a close control are hard requirements only for dialogs; menus degrade to warnings. */
@@ -1279,6 +1287,21 @@ export async function runStateMatrix(deps: StateMatrixDeps, options: StateMatrix
         } catch {
           // Visual grading is advisory; a failed scan never masks lifecycle evidence.
         }
+        try {
+          // A panel's product grid (search results, quick view, cart upsell) is hidden from the page
+          // scan until it opens, so its images are graded here.
+          const frame = ImageFrameScanner.normalize(await deps.evalJs(ImageFrameScanner.getBrowserScanScript({ scopeSelector: smPanelSelector(t.index), awaitImagesMs: STATE_MATRIX_LIMITS.panelImageSettleMs })));
+          if (frame.measured) {
+            result.imageFrame = frame.findings;
+            const blurry = frame.findings.filter((f) => f.ruleId === 'image-low-res' && f.severity === 'critical');
+            if (blurry.length > 0) {
+              const count = blurry.reduce((n, f) => n + (f.occurrences || 1), 0);
+              fail('IMAGE_LOW_RES', `${count} image(s) in the open ${t.kind} are drawn past their file resolution: ${blurry.slice(0, 3).map((f) => f.details).join('; ')}`);
+            }
+          }
+        } catch {
+          // Image grading reads the panel only; a failed scan never masks lifecycle evidence.
+        }
       }
 
       let isOpenNow = true;
@@ -1384,6 +1407,7 @@ export async function runStateMatrix(deps: StateMatrixDeps, options: StateMatrix
         }
       }
       const failures = result.failures;
+      result.status = failures.some((f) => f.severity === 'critical') ? 'FAIL' : failures.length ? 'WARN' : 'PASS';
       finalizeTiming();
       if (cacheKey && cache && !failures.some((f) => UNCACHEABLE_CODES.has(f.code))) {
         cache.set(cacheKey, result, path);

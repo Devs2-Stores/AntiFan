@@ -93,6 +93,7 @@ import { DEADLINES } from '../../shared/deadline-chain';
 import { injectedScriptStore } from '../browser/scripts/injected-script-store.js';
 import { LayoutIntegrityEngine } from '../qa/scanners/layout-integrity-engine.js';
 import { VisualQualityScanner, visualQualityEvalTimeoutMs, type VisualQualityScanResult } from '../qa/scanners/visual-quality-scanner.js';
+import { ImageFrameScanner, type ImageFrameScanResult } from '../qa/scanners/image-frame-scanner.js';
 import { runStateMatrix, StateMatrixResultCache, type StateMatrixOptions, type StateMatrixResult } from '../qa/state-matrix.js';
 import { normalizeCandidateOptions, runLayoutCandidates, type LayoutCandidatesOptions, type LayoutCandidatesResult } from '../qa/layout-candidates.js';
 import { requestedViewportWidth, viewportWidthMismatch } from '../browser/viewport-request.js';
@@ -10090,14 +10091,15 @@ export class BrowserControlPort {
     });
   }
   /**
-   * Contrast (WCAG AA), mobile tap-target and floating-widget measurements for the live page.
-   * Read-only toward the document: the scan scrolls to the page end for the floating-widget
-   * pass and restores the original scroll position before it returns.
+   * Contrast (WCAG AA), mobile tap-target and floating-widget measurements for the live page, plus
+   * the image-frame scan (crop, distortion, low resolution against box x devicePixelRatio) in
+   * `imageFrame`. Read-only toward the document: the scan scrolls to the page end for the
+   * floating-widget pass and restores the original scroll position before it returns.
    */
   async visualQuality(
     target: BrowserTarget,
     params: { tabId?: string; paneId?: 'desktop' | 'mobile'; mobile?: boolean; skipPageEnd?: boolean; scopeSelector?: string; timedWidgetWaitMs?: number; allowDegradedSurface?: boolean } = {}
-  ): Promise<VisualQualityScanResult> {
+  ): Promise<VisualQualityScanResult & { imageFrame: ImageFrameScanResult }> {
     const tabId = this.resolveTargetTab(target, params.tabId);
     const effectivePane = params.paneId || 'desktop';
     // Same gate as page_inventory: an unrendered surface reads every rect as 0, which would
@@ -10116,7 +10118,17 @@ export class BrowserControlPort {
       throw new CapabilityError('INVALID_ARGUMENT', error instanceof Error ? error.message : String(error));
     }
     const timeoutMs = visualQualityEvalTimeoutMs(scanOptions);
-    return this.passivePool.execute(tabId, async () => VisualQualityScanner.normalize(await this.host.evalJs(script, tabId, effectivePane, false, timeoutMs)));
+    const frameScript = ImageFrameScanner.getBrowserScanScript({ scopeSelector: params.scopeSelector });
+    return this.passivePool.execute(tabId, async () => {
+      const quality = VisualQualityScanner.normalize(await this.host.evalJs(script, tabId, effectivePane, false, timeoutMs));
+      let imageFrame: ImageFrameScanResult;
+      try {
+        imageFrame = ImageFrameScanner.normalize(await this.host.evalJs(frameScript, tabId, effectivePane, false));
+      } catch (error) {
+        imageFrame = ImageFrameScanner.normalize({ error: `IMAGE_FRAME_EVAL_FAILED: ${error instanceof Error ? error.message : String(error)}` });
+      }
+      return { ...quality, imageFrame };
+    });
   }
 
   /**

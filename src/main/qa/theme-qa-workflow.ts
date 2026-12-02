@@ -131,6 +131,8 @@ export interface ThemeQaDetailedFindings {
   domSemantics?: DomSemanticsScanResult;
   /** Contrast, tap-target and floating-widget measurements (see visual-quality-scanner.ts). */
   visualQuality?: VisualQualityScanResult;
+  /** Crop, distortion and upscale (low-resolution) measurements of loaded images (see image-frame-scanner.ts). */
+  imageFrame?: ImageFrameScanResult;
   /** Build-strict failures that count toward criticalCount but belong to no other family above: visual-quality, edge-spacing and overlay-state findings. */
   strictFailures?: ThemeQaStrictFailure[];
 }
@@ -1364,9 +1366,8 @@ const STRICT_SPACING_RULES: Record<string, true> = {
   'content-drift': true,
 };
 
-/** Visual-quality and image-frame rules that never fail a run, whatever the profile: a waiver for one changes nothing. */
+/** Visual-quality rules that never fail a run, whatever the profile: a waiver for one changes nothing. */
 const NON_VERDICT_RULES: Record<string, true> = {
-  'image-low-res': true,
   'fixed-chrome-ratio': true,
   'wrap-quality': true,
 };
@@ -1380,6 +1381,7 @@ const WAIVABLE_RULES: Record<string, true> = {
   'tap-target-tiny': true,
   'invisible-click-blocker': true,
   'floating-widget-overlap': true,
+  'image-low-res': true,
 };
 
 const LAYOUT_INTEGRITY_KIND_RE = /^layout_integrity(?:@\d+)?:(?:clipping|offscreen|overlap|occlusion|zero-size|layout-shift|sticky-obstruction|timed-popup-occluder)\b/;
@@ -2791,6 +2793,7 @@ export class ThemeQaWorkflow {
             f.ruleId === 'contrast-low-hover' ||
             f.ruleId === 'tap-target-tiny' ||
             f.ruleId === 'invisible-click-blocker' ||
+            (f.ruleId === 'image-low-res' && f.severity === 'critical') ||
             (f.ruleId === 'floating-widget-overlap' && f.measured?.coveredIsControl === true)))
       : [];
     const isStrictSpacing = (f: LayoutIntegrityFinding): boolean =>
@@ -3500,6 +3503,7 @@ export class ThemeQaWorkflow {
       ...(documentStatus !== undefined ? { documentStatus } : {}),
       ...(domSemanticsResult ? { domSemantics: domSemanticsResult } : {}),
       ...(visualQualityResult ? { visualQuality: visualQualityResult } : {}),
+      ...(imageFrameResult ? { imageFrame: imageFrameResult } : {}),
       ...(preReloadDiagnosticsObj ? { preReloadDiagnostics: preReloadDiagnosticsObj } : {}),
       ...(differential ? { differential } : {}),
       ...(evidenceGaps.length > 0 ? { evidenceGaps } : {}),
