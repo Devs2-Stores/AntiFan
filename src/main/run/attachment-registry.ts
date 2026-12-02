@@ -19,6 +19,15 @@ import {
   validateControlPlaneId,
   verifySecret,
 } from '../../shared/control-plane-contracts';
+/**
+ * Re-measures where a terminal lives. `minted` is the scope the attachment was minted under, so
+ * the resolver can answer it when the terminal is still filed there though a later measure differs.
+ */
+export type TerminalProjectScopeResolver = (
+  terminalSessionId: string,
+  minted?: { projectId: string; workspaceId: string },
+) => { projectId: string; workspaceId: string } | undefined;
+
 export interface AttachmentValidatorDelegate {
   getAttemptState?: (attemptId: string) => AttemptState | undefined;
   getHostEpoch?: () => number;
@@ -205,7 +214,7 @@ export class AttachmentRegistry {
    * against where that terminal lives NOW. Absent → the check cannot verify and
    * refuses (terminal-origin authority is never trusted unmeasured).
    */
-  private resolveTerminalProjectScope?: (terminalSessionId: string) => { projectId: string; workspaceId: string } | undefined;
+  private resolveTerminalProjectScope?: TerminalProjectScopeResolver;
   /**
    * Measured capsule affiliation of a tab. Used to refuse a terminal-origin
    * attachment whose bound tab provably belongs to a different project than the
@@ -970,7 +979,7 @@ export class AttachmentRegistry {
    */
   private assertTerminalOriginScope(record: ExecutionAttachmentRecord, tabId: string | undefined): void {
     if (!record.originTerminalSessionId) return;
-    const scope = this.resolveTerminalProjectScope?.(record.originTerminalSessionId);
+    const scope = this.resolveTerminalProjectScope?.(record.originTerminalSessionId, { projectId: record.projectId, workspaceId: record.workspaceId });
     if (!scope || scope.projectId !== record.projectId || scope.workspaceId !== record.workspaceId) {
       throw new CapabilityError(
         'PROJECT_MISMATCH',
@@ -1818,9 +1827,7 @@ export class AttachmentRegistry {
    * this registry inside its own constructor, before the runtime's resolver exists,
    * so the seam arrives here instead of through AttachmentValidatorDelegate.
    */
-  setTerminalProjectScopeResolver(
-    resolver?: (terminalSessionId: string) => { projectId: string; workspaceId: string } | undefined
-  ): void {
+  setTerminalProjectScopeResolver(resolver?: TerminalProjectScopeResolver): void {
     this.resolveTerminalProjectScope = resolver;
   }
 

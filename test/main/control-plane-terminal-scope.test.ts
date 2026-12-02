@@ -455,6 +455,50 @@ describe('ControlPlaneRuntime terminal-origin project scope', () => {
     }
   });
 
+  it('keeps authority when only the terminal capsule gains its own project, and revokes it once the terminal moves', async () => {
+    const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-cp-termscope-'));
+    const rootA = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-projA-'));
+    const rootB = fs.mkdtempSync(path.join(rootA, 'worker-'));
+    const projA = makeControlPlaneId('project');
+    const wsA = makeControlPlaneId('workspace');
+    const projB = makeControlPlaneId('project');
+    const wsB = makeControlPlaneId('workspace');
+    try {
+      // A Leader's worker in a subfolder of the Leader's project: filed under that project, its
+      // capsule created with no project of its own.
+      const owners = new Map<string, string>([['worker', `project:${projA}`]]);
+      let capsuleScope: { projectId: string; workspaceId: string } | undefined;
+      const runtime = new ControlPlaneRuntime({
+        projectId: projA,
+        workspaceId: wsA,
+        dataRoot,
+        workspaceRoot: rootA,
+        terminal: makeTerminalStub(owners),
+        resolveTerminalProjectScope: () => capsuleScope,
+      });
+      await runtime.initialize();
+      register(runtime, projA, wsA, rootA, dataRoot);
+      register(runtime, projB, wsB, rootB, dataRoot);
+
+      const { launch } = await runtime.createCliSession({ originTerminalSessionId: 'worker' });
+      assert.strictEqual(runtime.runs.attachments.validateAttachment(claimsFor(launch, 'inv-1')).projectId, projA);
+
+      // The subfolder is opened as a project of its own: the capsule now measures there.
+      capsuleScope = { projectId: projB, workspaceId: wsB };
+      assert.strictEqual(runtime.runs.attachments.validateAttachment(claimsFor(launch, 'inv-2')).projectId, projA);
+
+      // The terminal itself is re-filed under that project: now it has moved.
+      owners.set('worker', `project:${projB}`);
+      assert.throws(
+        () => runtime.runs.attachments.validateAttachment(claimsFor(launch, 'inv-3')),
+        (err: unknown) => err instanceof CapabilityError && err.code === 'PROJECT_MISMATCH'
+      );
+    } finally {
+      fs.rmSync(dataRoot, { recursive: true, force: true });
+      fs.rmSync(rootA, { recursive: true, force: true });
+    }
+  });
+
   it('does not throw when the bound tab is dead: affiliation and document-generation degrade', async () => {
     const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-cp-termscope-'));
     const rootA = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-projA-'));
