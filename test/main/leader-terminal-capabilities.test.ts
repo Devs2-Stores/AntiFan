@@ -1450,5 +1450,128 @@ describe('Leader scope of the terminal capabilities', () => {
         });
       });
     });
+
+    describe('Leader self-wake narrow exception (purpose: "leader-wake")', () => {
+      it('allows a Leader to wake its own idle OMP pane with a single-line [fleet] message and purpose:"leader-wake"', async () => {
+        LeaderRegistry.getInstance().setLeader('terminal-lead', true);
+        writeRun('terminal-lead', 'idle', 2);
+        const { catalogue, calls } = build(rowsOf(), undefined, undefined, { deliveryWaitMs: 0 });
+        const msg = '[fleet] 1 sự kiện: job-a settled; chạy: node scripts/leader/leader-wake.mjs inbox --leader terminal-lead';
+        const res = (await catalogue.dispatch(
+          'terminal.write',
+          { sessionId: 'terminal-lead', message: msg, purpose: 'leader-wake' },
+          attachmentContext('att-lead')
+        )) as { written: boolean };
+        assert.strictEqual(res.written, true);
+        assert.deepStrictEqual(calls.writes, [
+          { sessionId: 'terminal-lead', input: msg },
+          { sessionId: 'terminal-lead', input: '\r' },
+        ]);
+        assert.strictEqual(LeaderRegistry.getInstance().workerOf('terminal-lead'), undefined, 'self-wake must never register Leader as its own worker');
+      });
+
+      it('allows a Leader to wake its own idle Agy pane (via .agy.json) with a single-line [fleet] message and purpose:"leader-wake"', async () => {
+        LeaderRegistry.getInstance().setLeader('terminal-lead', true);
+        fs.writeFileSync(
+          path.join(RUNS_DIR, 'terminal-lead.agy.json'),
+          JSON.stringify({
+            schema: 'antifan-agy-activity/1',
+            terminalId: 'terminal-lead',
+            pid: process.pid,
+            lastEvent: 'PostInvocation',
+            lastEventAt: new Date().toISOString(),
+            state: 'idle',
+            counts: { events: 2, tools: 1 },
+          }),
+          'utf8'
+        );
+        const { catalogue, calls } = build(rowsOf(), undefined, undefined, { deliveryWaitMs: 0 });
+        const msg = '[fleet] 1 sự kiện: job-b question q-1; chạy: node scripts/leader/leader-wake.mjs inbox';
+        const res = (await catalogue.dispatch(
+          'terminal.write',
+          { sessionId: 'terminal-lead', message: msg, purpose: 'leader-wake' },
+          attachmentContext('att-lead')
+        )) as { written: boolean };
+        assert.strictEqual(res.written, true);
+        assert.deepStrictEqual(calls.writes, [
+          { sessionId: 'terminal-lead', input: msg },
+          { sessionId: 'terminal-lead', input: '\r' },
+        ]);
+      });
+
+      it('blocks self-write when purpose, [fleet] prefix, single-line message, idle state, or Leader role is missing/violated', async () => {
+        LeaderRegistry.getInstance().setLeader('terminal-lead', true);
+        writeRun('terminal-lead', 'idle', 2);
+        const { catalogue, calls } = build(rowsOf(), undefined, undefined, { deliveryWaitMs: 0 });
+        const leadCtx = attachmentContext('att-lead');
+
+        // 1. Missing purpose
+        await assert.rejects(
+          () => catalogue.dispatch('terminal.write', { sessionId: 'terminal-lead', message: '[fleet] hi' }, leadCtx),
+          code('TERMINAL_FORBIDDEN')
+        );
+        // 2. Wrong purpose
+        await assert.rejects(
+          () => catalogue.dispatch('terminal.write', { sessionId: 'terminal-lead', message: '[fleet] hi', purpose: 'other' }, leadCtx),
+          code('INVALID_ARGUMENT')
+        );
+        // 3. Missing [fleet] prefix
+        await assert.rejects(
+          () => catalogue.dispatch('terminal.write', { sessionId: 'terminal-lead', message: 'hello leader', purpose: 'leader-wake' }, leadCtx),
+          code('TERMINAL_FORBIDDEN')
+        );
+        // 4. Multi-line message
+        await assert.rejects(
+          () => catalogue.dispatch('terminal.write', { sessionId: 'terminal-lead', message: '[fleet] line1\nline2', purpose: 'leader-wake' }, leadCtx),
+          code('TERMINAL_FORBIDDEN')
+        );
+        // 5. Using input or key instead of message
+        await assert.rejects(
+          () => catalogue.dispatch('terminal.write', { sessionId: 'terminal-lead', input: '[fleet] hi\r', purpose: 'leader-wake' }, leadCtx),
+          code('TERMINAL_FORBIDDEN')
+        );
+        await assert.rejects(
+          () => catalogue.dispatch('terminal.write', { sessionId: 'terminal-lead', key: 'enter', purpose: 'leader-wake' }, leadCtx),
+          code('TERMINAL_FORBIDDEN')
+        );
+        // 6. force:true is never allowed on self-wake
+        await assert.rejects(
+          () => catalogue.dispatch('terminal.write', { sessionId: 'terminal-lead', message: '[fleet] hi', purpose: 'leader-wake', force: true }, leadCtx),
+          code('TERMINAL_FORBIDDEN')
+        );
+        // 7. Non-Leader trying to self-wake its own home pane
+        writeRun('terminal-plain', 'idle', 1);
+        await assert.rejects(
+          () => catalogue.dispatch('terminal.write', { sessionId: 'terminal-plain', message: '[fleet] hi', purpose: 'leader-wake' }, attachmentContext('att-plain')),
+          code('TERMINAL_FORBIDDEN')
+        );
+        // 8. Leader pane is running (busy) -> TERMINAL_BUSY
+        writeRun('terminal-lead', 'running', 3);
+        await assert.rejects(
+          () => catalogue.dispatch('terminal.write', { sessionId: 'terminal-lead', message: '[fleet] hi', purpose: 'leader-wake' }, leadCtx),
+          code('TERMINAL_BUSY')
+        );
+        // 9. Leader pane is waiting_user -> TERMINAL_BUSY
+        writeRun('terminal-lead', 'waiting_user', 3);
+        await assert.rejects(
+          () => catalogue.dispatch('terminal.write', { sessionId: 'terminal-lead', message: '[fleet] hi', purpose: 'leader-wake' }, leadCtx),
+          code('TERMINAL_BUSY')
+        );
+        // 10. Leader pane is ended -> TERMINAL_FORBIDDEN
+        writeRun('terminal-lead', 'ended', 3);
+        await assert.rejects(
+          () => catalogue.dispatch('terminal.write', { sessionId: 'terminal-lead', message: '[fleet] hi', purpose: 'leader-wake' }, leadCtx),
+          code('TERMINAL_FORBIDDEN')
+        );
+        // 11. No run/activity file -> TERMINAL_FORBIDDEN
+        fs.rmSync(path.join(RUNS_DIR, 'terminal-lead.json'), { force: true });
+        await assert.rejects(
+          () => catalogue.dispatch('terminal.write', { sessionId: 'terminal-lead', message: '[fleet] hi', purpose: 'leader-wake' }, leadCtx),
+          code('TERMINAL_FORBIDDEN')
+        );
+
+        assert.deepStrictEqual(calls.writes, [], 'no blocked self-wake path may write to the PTY');
+      });
+    });
   });
 });

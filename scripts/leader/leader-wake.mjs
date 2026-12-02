@@ -24,6 +24,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { classifyAgyActivity, readAgyActivity } from "./agy-activity.mjs";
 import { MESSAGE_CONTROL_CHARS, validateBroadcastText } from "./broadcast.mjs";
 import { McpStdio } from "./close-worker.mjs";
 import {
@@ -202,6 +203,16 @@ export function isWakeEvent(ev) {
 export function inspectLeaderPane(leader, opts = {}, now = Date.now()) {
   const run = readRunFile(opts.runsDir, leader);
   if (!run) {
+    const agy = readAgyActivity(leader, { runsDir: opts.runsDir });
+    if (agy) {
+      const agyState = classifyAgyActivity(agy, now);
+      if (agyState === "idle_prompt" || agyState === "stopped") {
+        return { ready: true, reason: "idle", state: "idle", cli: "agy", agyState, runSeq: null, ompAlive: null, userInputCheck: "unmeasurable" };
+      }
+      if (agyState === "working" || agyState === "waiting_tool") {
+        return { ready: false, reason: "leader-busy", state: agyState, cli: "agy", runSeq: null, ompAlive: null, userInputCheck: "unavailable" };
+      }
+    }
     return { ready: false, reason: "no-run-file", state: null, runSeq: null, ompAlive: false, userInputCheck: "unavailable" };
   }
   if (run.unreadable) {
@@ -484,7 +495,7 @@ export async function runWakeOnce(opts, deps = {}) {
   }
 
   const message = formatWakeMessage(pendingWake, { leader: opts.leader, scriptPath: opts.scriptPath ?? SCRIPT_PATH });
-  const payload = { sessionId: opts.leader, message };
+  const payload = { sessionId: opts.leader, message, purpose: "leader-wake" };
   const maxSeq = pendingWake.reduce((m, e) => Math.max(m, e.seq), wakeFloor);
 
   if (opts.peek || opts.dryRun) {

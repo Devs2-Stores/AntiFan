@@ -415,7 +415,7 @@ describe("leader-job dispatch --kind followup --resume", () => {
     writeRegistry(w, {});
     const crossOmp = cliRaw(w, [
       "dispatch", "--job", j.dir, "--worker", "terminal-9", "--prompt", makeShortFollowupPrompt(w, "cross2.md"),
-      "--kind", "followup", "--cli", "omp", "--resume", "--tier", "standard",
+      "--kind", "followup", "--cli", "omp", "--reason", "test cross-cli refusal", "--resume", "--tier", "standard",
     ]);
     assert.equal(crossOmp.code, 4);
     assert.match(crossOmp.stderr, /round 1 ran on agy/);

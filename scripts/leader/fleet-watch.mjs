@@ -102,7 +102,7 @@ export function ledgerFileOf(dirs, leader) {
 }
 
 export const INBOX_SCHEMA = "leader-inbox/1";
-export const WAKE_INBOX_KINDS = new Set(["settled", "question", "escalation", "dead", "stalled", "needs_input"]);
+export const WAKE_INBOX_KINDS = new Set(["settled", "worker_done", "question", "escalation", "dead", "stalled", "needs_input"]);
 export const NON_WAKE_INBOX_KINDS = new Set(["note", "progress", "status", "info", "log", "alive", "task-note", "task_update", "new-worker"]);
 
 /** Per-leader mailbox directory: `<ledgerDir>/<leader>`. */
@@ -303,7 +303,10 @@ export function normalizeInboxEvent(ev, ctx = {}) {
       kind = "note";
       wake = false;
     }
-  } else if (lower === "settled" || lower === "worker_done" || lower === "done" || lower === "worker-idle") {
+  } else if (lower === "worker_done") {
+    kind = "worker_done";
+    wake = true;
+  } else if (lower === "settled" || lower === "done" || lower === "worker-idle") {
     kind = "settled";
     wake = true;
   } else if (lower === "worker-dead" || lower === "dead") {
@@ -355,6 +358,8 @@ export function normalizeInboxEvent(ev, ctx = {}) {
     job,
     jobDir: jobDir ? String(jobDir).replace(/\\/g, "/") : null,
     ...(questionId ? { questionId } : {}),
+    ...(typeof ev.round === "number" ? { round: ev.round } : {}),
+    ...(typeof ev.outcome === "string" && ev.outcome ? { outcome: ev.outcome } : {}),
     ...(ev.status ? { status: ev.status } : {}),
     ...(ev.report ? { report: String(ev.report).replace(/\\/g, "/") } : {}),
     ...(detail ? { detail } : {}),

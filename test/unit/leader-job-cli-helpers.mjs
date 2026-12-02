@@ -42,7 +42,14 @@ export function world(extraEnv = {}) {
  * no evidence file is added to a record call (leader-qa-gaps.test.mjs tests the gate with it).
  */
 export function cliRaw(w, args, envOverride = {}) {
-  const r = spawnSync(process.execPath, [CLI, ...tierArgs(args)], { encoding: "utf8", env: { ...w.env, ...envOverride } });
+  const finalArgs = tierArgs(args);
+  const env = { ...w.env, ...envOverride };
+  // Legacy leader-job-*.test.mjs suites omit --cli and drive OMP run files (writeRun/settle):
+  // simulate agy unavailable when --cli is omitted so dispatch exercises OMP fallback without injecting --reason.
+  if (finalArgs[0] === "dispatch" && !finalArgs.includes("--cli") && !Object.hasOwn(envOverride, "LEADER_AGY_BIN") && !Object.hasOwn(w.env, "LEADER_AGY_BIN")) {
+    env.LEADER_AGY_BIN = "";
+  }
+  const r = spawnSync(process.execPath, [CLI, ...finalArgs], { encoding: "utf8", env });
   const lines = r.stdout.split("\n").filter((l) => l.startsWith("{")).map((l) => JSON.parse(l));
   return { code: r.status, lines, last: lines.at(-1), stderr: r.stderr, stdout: r.stdout };
 }
