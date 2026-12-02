@@ -1744,8 +1744,12 @@ body.is-strip-empty:not(.is-web-shown) #terminal {
   position: relative;
 }
 
-body.is-strip-empty:not(.is-web-shown) #terminal > * {
+/* The active session pane sets visibility: visible itself, so hiding #terminal's children alone
+   leaves it painted; it is named here to win over that rule. */
+body.is-strip-empty:not(.is-web-shown) #terminal > *,
+body.is-strip-empty:not(.is-web-shown) #terminal .terminal-session-pane {
   visibility: hidden;
+  pointer-events: none;
 }
 
 body.is-strip-empty:not(.is-web-shown) #terminal::before {
