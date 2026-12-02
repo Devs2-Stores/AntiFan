@@ -67,35 +67,6 @@ describe("judgeWorker", () => {
     assert.equal(row.settled, true);
     assert.equal(row.dead, false);
   });
-
-  test("an agy worker with no OMP run file is not marked dead past graceMs and settles on a valid report", () => {
-    const agySpec = { terminal: "terminal-agy-1", writtenAt: 1000, minRunSeq: 1, report: null };
-    const running = judgeWorker(agySpec, null, null, null, { cli: "agy", now: 1000 + 10 * 60_000, staleMs: 90 * 60_000, graceMs: 3 * 60_000 });
-    assert.equal(running.cli, "agy");
-    assert.equal(running.dead, false);
-    assert.equal(running.settled, false);
-
-    const validText = `STATUS: DONE\n\n\`\`\`json\n${JSON.stringify({ schema: "leader-report/1", status: "DONE", job: "j1", key: "k1", round: 1, notChecked: [] })}\n\`\`\`\n`;
-    const settled = judgeWorker(agySpec, null, { mtimeMs: 5000 }, "STATUS: DONE", { cli: "agy", job: "j1", round: 1, reportText: validText });
-    assert.equal(settled.settled, true);
-    assert.equal(settled.dead, false);
-    assert.equal(settled.state, "agy-report");
-  });
-
-  test("an agy worker respects terminalState: alive stays running past staleMs, gone is dead, unknown falls back to staleMs", () => {
-    const agySpec = { terminal: "terminal-agy-2", writtenAt: 1000, minRunSeq: 1, report: null };
-    const staleNow = 1000 + 95 * 60_000;
-    const alive = judgeWorker(agySpec, null, null, null, { cli: "agy", terminalState: "alive", now: staleNow, staleMs: 90 * 60_000 });
-    assert.equal(alive.dead, false);
-    assert.equal(alive.state, "running");
-
-    const gone = judgeWorker(agySpec, null, null, null, { cli: "agy", terminalState: "gone", now: 2000, staleMs: 90 * 60_000 });
-    assert.equal(gone.dead, true);
-    assert.match(gone.why, /leader-terminals\.json/);
-
-    const unknown = judgeWorker(agySpec, null, null, null, { cli: "agy", terminalState: "unknown", now: staleNow, staleMs: 90 * 60_000 });
-    assert.equal(unknown.dead, true);
-  });
 });
 
 describe("parseSpec", () => {

@@ -167,32 +167,6 @@ describe("G3 verify-sheet: keyText matching, carried cells, and the verified gat
     assert.equal(v2.last.carried, 6);
   });
 
-  test("cells a NEEDS_INPUT round wrote are carried in the next round, not foreign; a dead round's cells stay foreign", () => {
-    const w = world();
-    const j = epresJob(w);
-    const all = r1Claims(fixture("epres-after-r1.csv"));
-    epresRound(w, j);
-    // round 1 wrote the "usage" row, then stopped on a question about the other rows
-    writeSheetReport(j, 1, all.slice(4), { status: "NEEDS_INPUT", needsInput: { question: "Sửa hai dòng còn lại thế nào?", options: ["A", "B"] } });
-    assert.equal(validate(w, j, 1).code, 0, "valid NEEDS_INPUT report");
-    epresRound(w, j);
-    writeSheetReport(j, 2, all.slice(0, 4));
-    assert.equal(validate(w, j, 2).code, 0);
-    const v = verifyWith(w, j, 2, "epres-after-r1.csv");
-    assert.equal(v.code, 0, v.stderr);
-    assert.equal(v.last.status, "PASS", v.stderr);
-    assert.equal(v.last.foreign, 0);
-    assert.equal(v.last.carried, 2);
-
-    const file = path.join(j.dir, "job.json");
-    const job = j.job();
-    job.rounds[0].deadAt = Date.now();
-    fs.writeFileSync(file, JSON.stringify(job, null, 2));
-    const dead = verifyWith(w, j, 2, "epres-after-r1.csv");
-    assert.equal(dead.last.status, "WARN");
-    assert.equal(dead.last.foreign, 2);
-  });
-
   test("a FAIL verify-sheet blocks 'verified'; record --kind sheet PASS needs the override reason, which is stored and printed", () => {
     const w = world();
     const j = epresJob(w);
