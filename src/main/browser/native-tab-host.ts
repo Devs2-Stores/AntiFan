@@ -1960,6 +1960,7 @@ export class NativeTabHost extends EventEmitter {
           return !win.isDestroyed() && win.isVisible() && !win.isMinimized();
         },
         holdCapturePresence: () => this.holdCapturePresence(),
+        withPaintingSurface: (tabId, paneId, action) => this.withPaintingSurface(tabId, paneId, action),
         getWindowPresentationState: () => {
           const win = this.shell.capturePresentingWindow;
           const alive = !win.isDestroyed();

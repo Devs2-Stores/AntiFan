@@ -58,7 +58,7 @@ import {
   type FrameRef,
   type IframeElementFacts,
 } from './child-frame-resolution';
-import { buildDrainRefusalDetails, drainIsExpired } from './cdp-drain-admission';
+import { CDP_DRAIN_SELF_CLEAN_MS, buildDrainRefusalDetails, drainIsExpired } from './cdp-drain-admission';
 import { interceptFileChooser, type FileChooserOpened } from './file-chooser-intercept';
 import { buildScreenshotGuardInstallSnippet } from './screenshot-guard-css';
 
@@ -303,10 +303,20 @@ export interface TabDevToolsContext {
   /** The live lift for diagnostics, or null when no capture is borrowing a pane. */
   captureLiftState?: () => { view: unknown; origin: string; liftedAtMs: number } | null;
   /**
+   * Run an action with the tab's pane on a painting surface when its host window
+   * is hidden, minimized, or covered by other windows (zero idle GPU cost: host
+   * is torn down in finally once the action ends).
+   */
+  withPaintingSurface?: <T>(tabId: string | undefined, paneId: SplitPaneId | undefined, action: () => Promise<T>) => Promise<T>;
+  /**
    * Overrides `EVAL_JS_DEFAULT_TIMEOUT_MS` for the bounded eval sites so a test can
    * prove the refusal without waiting the production budget; production leaves it unset.
    */
   evalSoftBudgetMs?: number;
+  /** Test override for native viewport raster poison TTL (defaults to 15_000 ms). */
+  nativeRasterPoisonTtlMs?: number;
+  /** Test override for proactive CDP drain cleanup delay (defaults to CDP_DRAIN_SELF_CLEAN_MS). */
+  cdpDrainSelfCleanMs?: number;
 }
 export interface TabDevToolsStats {
   attachedWebContentsCount: number;
@@ -561,6 +571,7 @@ export class TabDevToolsHost {
   public inspectedTabId: string | null = null;
   private cdpQueues = new Map<number, Promise<unknown>>();
   private cdpDrainingTargets = new Map<number, { method: string; token: symbol; startedAt?: number }>();
+  private cdpDrainTimers = new Map<number, NodeJS.Timeout>();
   /** Tab that was visible before a starvation repair activated the capture target; put back when the capture ends. */
   private starvationActivationRestore = new Map<string, string>();
   private cdpAttachedWebContents = new Set<number>();
@@ -576,11 +587,11 @@ export class TabDevToolsHost {
    */
   private nativeRasterInFlight = new Map<number, Promise<Electron.NativeImage | null>>();
   /**
-   * WebContents whose in-flight capturePage already outlived a caller bound.
-   * Waiting on that promise again just burns the next budget; Chromium will not
-   * settle it. Skip native until the original raster completes and clears this.
+   * WebContents whose in-flight capturePage already outlived a caller bound,
+   * mapped to the timestamp when poison started. Expires after TTL or on
+   * navigation so a transient compositor stall does not wedge forever.
    */
-  private nativeRasterPoisoned = new Set<number>();
+  private nativeRasterPoisoned = new Map<number, number>();
   /**
    * Per-target tracker-isolation state, keyed by WebContents id. Presence means
    * the target may still have a pre-document stub script registered and/or a
@@ -1203,7 +1214,10 @@ export class TabDevToolsHost {
     const draining = this.cdpDrainingTargets.get(wcId);
     if (draining) {
       const admittedAt = Date.now();
-      if (drainIsExpired(draining, admittedAt)) {
+      const drainTtl = this.ctx.cdpDrainSelfCleanMs ?? CDP_DRAIN_SELF_CLEAN_MS;
+      const expired = drainIsExpired(draining, admittedAt) || (draining.startedAt !== undefined && admittedAt - draining.startedAt >= drainTtl);
+      if (expired) {
+        this.clearCdpDrainTimer(wcId);
         try { if (wc.debugger.isAttached()) wc.debugger.detach(); } catch {}
         this.cdpDrainingTargets.delete(wcId);
         this.cdpQueues.delete(wcId);
@@ -1243,6 +1257,8 @@ export class TabDevToolsHost {
         if (!wc || wc.isDestroyed()) return;
         this.isolatedContextIds.delete(wcId);
         this.stylesheetUrls.delete(wcId);
+        this.nativeRasterPoisoned.delete(wcId);
+        this.nativeRasterInFlight.delete(wcId);
       };
 
       const onMessage = (_event: Electron.Event, method: string, params: Record<string, unknown>) => {
@@ -1278,7 +1294,7 @@ export class TabDevToolsHost {
     const timer = setTimeout(() => {
       isCallerTimedOut = true;
       if (isCommandDispatched && !isCommandSettled) {
-        this.cdpDrainingTargets.set(wcId, { method, token: commandToken, startedAt: Date.now() });
+        this.markCdpDraining(wc, wcId, method, commandToken);
       }
       rejectTimeout(new Error(`CDP command ${method} timed out after ${boundedTimeoutMs}ms`));
     }, boundedTimeoutMs);
@@ -1298,7 +1314,7 @@ export class TabDevToolsHost {
         if (!closed) return;
         setTimeout(() => {
           if (!isCommandSettled && !wc.isDestroyed() && !this.cdpDrainingTargets.has(wcId)) {
-            this.cdpDrainingTargets.set(wcId, { method, token: commandToken, startedAt: Date.now() });
+            this.markCdpDraining(wc, wcId, method, commandToken);
           }
         }, FROZEN_COMMAND_SETTLE_GRACE_MS).unref?.();
       });
@@ -1334,6 +1350,7 @@ export class TabDevToolsHost {
       command.finally(() => {
         isCommandSettled = true;
         if (this.cdpDrainingTargets.get(wcId)?.token === commandToken) {
+          this.clearCdpDrainTimer(wcId);
           this.cdpDrainingTargets.delete(wcId);
         }
         resolveQueueDrain();
@@ -1357,8 +1374,38 @@ export class TabDevToolsHost {
    * debugger/did-navigate listeners. Idempotent; the next sendCdpCommand
    * re-attaches lazily.
    */
+  private clearCdpDrainTimer(wcId: number): void {
+    const existing = this.cdpDrainTimers.get(wcId);
+    if (existing) {
+      clearTimeout(existing);
+      this.cdpDrainTimers.delete(wcId);
+    }
+  }
+
+  private markCdpDraining(wc: Electron.WebContents, wcId: number, method: string, token: symbol): void {
+    this.clearCdpDrainTimer(wcId);
+    this.cdpDrainingTargets.set(wcId, { method, token, startedAt: Date.now() });
+    const delayMs = Math.max(10, (this.ctx.cdpDrainSelfCleanMs ?? CDP_DRAIN_SELF_CLEAN_MS) + 10);
+    const cleanupTimer = setTimeout(() => {
+      if (this.cdpDrainTimers.get(wcId) === cleanupTimer) {
+        this.cdpDrainTimers.delete(wcId);
+      }
+      if (this.cdpDrainingTargets.get(wcId)?.token !== token) return;
+      try {
+        if (wc && !wc.isDestroyed() && wc.debugger.isAttached()) {
+          wc.debugger.detach();
+        }
+      } catch {}
+      this.cdpDrainingTargets.delete(wcId);
+      this.cdpQueues.delete(wcId);
+    }, delayMs);
+    cleanupTimer.unref?.();
+    this.cdpDrainTimers.set(wcId, cleanupTimer);
+  }
+
   private cleanupCdpTarget(wcId: number): void {
     const wc = this.cdpWebContentsRefs.get(wcId);
+    this.clearCdpDrainTimer(wcId);
     this.cdpAttachedWebContents.delete(wcId);
     this.cdpAttachedByHost.delete(wcId);
     this.cdpWebContentsRefs.delete(wcId);
@@ -1366,6 +1413,8 @@ export class TabDevToolsHost {
     this.cdpDrainingTargets.delete(wcId);
     this.stylesheetUrls.delete(wcId);
     this.isolatedContextIds.delete(wcId);
+    this.nativeRasterPoisoned.delete(wcId);
+    this.nativeRasterInFlight.delete(wcId);
     // The stub registration and URL blocklist live in the CDP session, so a
     // detached target loses them with the session; keeping the bookkeeping would
     // make a later isolation look active while nothing is applied.
@@ -2542,6 +2591,7 @@ export class TabDevToolsHost {
           // in WindowSnapshotReachedScreen -> GrabNativeWindowSnapshot) when no native
           // window exists.
           try {
+            liftLease = await this.ensureFramesForRaster(wc, targetId, effectivePane, rect ? 'clip' : 'viewport', liftLease, 4_000);
             await this.sendCdpCommand(wc, 'Page.enable', {}, 4_000);
             const cdpRes = await this.sendCdpCommand<{ data?: string }>(wc, 'Page.captureScreenshot', {
               format,
@@ -2556,12 +2606,20 @@ export class TabDevToolsHost {
               return cdpRes.data;
             }
           } catch (err) {
+            if (err instanceof CaptureError && err.code === 'CAPTURE_FRAME_STARVATION' && !rect) {
+              const raster = await this.captureNativeViewportRaster(wc, format, quality);
+              if (raster.bytes && raster.bytes.length > 0 && raster.uniform !== true) {
+                return raster.bytes.toString('base64');
+              }
+            }
             if (!liftLease) {
               try { this.ctx.reassertPresentedView?.(); } catch {}
             }
             throw this.toCaptureError(err, `Page.captureScreenshot (viewport) on tab '${targetId}'`);
           } finally {
-            liftLease?.release('raster-finished');
+            if (liftLease && !liftLease.released) {
+              liftLease.release('raster-finished');
+            }
             if (liftLease) {
               try { this.ctx.reassertPresentedView?.(); } catch {}
             }
@@ -2719,7 +2777,7 @@ export class TabDevToolsHost {
     liftLease: CaptureLiftLease | null,
     rasterBoundMs?: number,
   ): Promise<CaptureLiftLease | null> {
-    const liftTelemetry = { liftedMs: liftLease ? Date.now() - liftLease.liftedAtMs : undefined, lowered: liftLease?.released ?? false };
+    const readLiftTelemetry = () => ({ liftedMs: liftLease ? Date.now() - liftLease.liftedAtMs : undefined, lowered: liftLease?.released ?? false });
     const initial = await this.probeFrameLiveness(targetId, effectivePane);
     if (initial !== false) return liftLease;
 
@@ -2732,13 +2790,13 @@ export class TabDevToolsHost {
       }
     } catch {}
     if ((await this.probeFrameLiveness(targetId, effectivePane)) === true) {
-      recordLifecycleEvent('capture.frameGate', { tabId: targetId, paneId: effectivePane, mode, probe: initial, recovered: 'invalidate', window: windowState, ...liftTelemetry });
+      recordLifecycleEvent('capture.frameGate', { tabId: targetId, paneId: effectivePane, mode, probe: initial, recovered: 'invalidate', window: windowState, ...readLiftTelemetry() });
       return liftLease;
     }
     if (!liftLease) {
       try { this.ctx.reassertPresentedView?.(); steps.push('reassert'); } catch {}
       if ((await this.probeFrameLiveness(targetId, effectivePane)) === true) {
-        recordLifecycleEvent('capture.frameGate', { tabId: targetId, paneId: effectivePane, mode, probe: initial, recovered: 'reassert', window: windowState, ...liftTelemetry });
+        recordLifecycleEvent('capture.frameGate', { tabId: targetId, paneId: effectivePane, mode, probe: initial, recovered: 'reassert', window: windowState, ...readLiftTelemetry() });
         return liftLease;
       }
     } else {
@@ -2751,7 +2809,7 @@ export class TabDevToolsHost {
       // in-window hard cap.
       try { if (liftLease.upgradeToInWindow({ budgetMs: rasterBoundMs })) steps.push('in-window-lift'); } catch {}
       if ((await this.probeFrameLiveness(targetId, effectivePane)) === true) {
-        recordLifecycleEvent('capture.frameGate', { tabId: targetId, paneId: effectivePane, mode, probe: initial, recovered: 'in-window-lift', window: windowState, ...liftTelemetry });
+        recordLifecycleEvent('capture.frameGate', { tabId: targetId, paneId: effectivePane, mode, probe: initial, recovered: 'in-window-lift', window: windowState, ...readLiftTelemetry() });
         return liftLease;
       }
     }
@@ -2771,6 +2829,7 @@ export class TabDevToolsHost {
     if (liftLease) {
       const liftedView = liftLease.view;
       try { liftLease.release('compositor-kick'); } catch {}
+      liftLease = null;
       try {
         if (liftedView && this.ctx.acquireCaptureLift) {
           liftLease = await this.ctx.acquireCaptureLift(liftedView, { inWindow: true, budgetMs: rasterBoundMs });
@@ -2788,7 +2847,7 @@ export class TabDevToolsHost {
       } catch {}
     }
     if ((await this.probeFrameLiveness(targetId, effectivePane)) === true) {
-      recordLifecycleEvent('capture.frameGate', { tabId: targetId, paneId: effectivePane, mode, probe: initial, recovered: 'compositor-kick', steps, window: windowState, ...liftTelemetry });
+      recordLifecycleEvent('capture.frameGate', { tabId: targetId, paneId: effectivePane, mode, probe: initial, recovered: 'compositor-kick', steps, window: windowState, ...readLiftTelemetry() });
       return liftLease;
     }
 
@@ -2800,12 +2859,12 @@ export class TabDevToolsHost {
     const activationSteps = await this.activateTargetForRaster(wc, targetId, effectivePane);
     steps.push(...activationSteps);
     if ((await this.probeFrameLiveness(targetId, effectivePane)) === true) {
-      recordLifecycleEvent('capture.frameGate', { tabId: targetId, paneId: effectivePane, mode, probe: initial, recovered: 'activate', steps, window: windowState, ...liftTelemetry });
+      recordLifecycleEvent('capture.frameGate', { tabId: targetId, paneId: effectivePane, mode, probe: initial, recovered: 'activate', steps, window: windowState, ...readLiftTelemetry() });
       return liftLease;
     }
     this.restoreAfterStarvationActivation(targetId);
 
-    recordLifecycleEvent('capture.frameGate', { tabId: targetId, paneId: effectivePane, mode, probe: initial, steps, window: windowState, ...liftTelemetry });
+    recordLifecycleEvent('capture.frameGate', { tabId: targetId, paneId: effectivePane, mode, probe: initial, steps, window: windowState, ...readLiftTelemetry() });
     const window = windowState
       ? `window is ${windowState.minimized ? 'minimized' : windowState.maximized ? 'maximized' : 'restored'} and ${windowState.visible ? 'visible' : 'not visible'}`
       : 'window presentation unknown';
@@ -2873,8 +2932,15 @@ export class TabDevToolsHost {
     if (!wc || (typeof wc.isDestroyed === 'function' && wc.isDestroyed())) return { bytes: null, timedOut: false };
     if (typeof wc.capturePage !== 'function') return { bytes: null, timedOut: false };
     const wcId = typeof wc.id === 'number' ? wc.id : undefined;
-    if (wcId !== undefined && this.nativeRasterPoisoned.has(wcId)) {
-      return { bytes: null, timedOut: true };
+    const poisonTtlMs = this.ctx.nativeRasterPoisonTtlMs ?? 15_000;
+    if (wcId !== undefined) {
+      const poisonedAt = this.nativeRasterPoisoned.get(wcId);
+      if (poisonedAt !== undefined) {
+        if (Date.now() - poisonedAt < poisonTtlMs) {
+          return { bytes: null, timedOut: true };
+        }
+        this.nativeRasterPoisoned.delete(wcId);
+      }
     }
     let pending = wcId !== undefined ? this.nativeRasterInFlight.get(wcId) : undefined;
     if (!pending) {
@@ -2901,7 +2967,7 @@ export class TabDevToolsHost {
       });
       const image = await Promise.race([pending, bound]);
       if (!image) {
-        if (timedOut && wcId !== undefined) this.nativeRasterPoisoned.add(wcId);
+        if (timedOut && wcId !== undefined) this.nativeRasterPoisoned.set(wcId, Date.now());
         return { bytes: null, timedOut };
       }
       if (typeof image.isEmpty === 'function' && image.isEmpty()) return { bytes: null, timedOut: false };
@@ -3339,12 +3405,7 @@ export class TabDevToolsHost {
           // every later command waits out the drain window (both measured).
           const rasterStartedAt = Date.now();
           let rasterDispatchedAt: number | undefined;
-          try {
-            try {
-              liftLease = await this.ensureFramesForRaster(wc, targetId, effectivePane, mode, liftLease, cdpBoundMs);
-            } finally {
-              phase.activationMs = Date.now() - activationStartedAt;
-            }
+          const dispatchVerificationRaster = async (): Promise<{ res?: { data?: string }; slices?: Buffer[] }> => {
             rasterDispatchedAt = Date.now();
             const rasterScale = dpr * zoom;
             if (mode === 'full-page' && clip && shouldUseTiledFullPageCapture(cssCaptureSize.width, cssCaptureSize.height, rasterScale, FULL_PAGE_SINGLE_RASTER_MAX_DEVICE_PX)) {
@@ -3379,105 +3440,134 @@ export class TabDevToolsHost {
                 }
                 slices.push(Buffer.from(sliceRes.data, 'base64'));
               }
-              fullPageSlices = slices;
-            } else {
-              captureRes = await this.sendCdpCommand<{ data?: string }>(
-                wc,
-                'Page.captureScreenshot',
-                {
-                  format: imageFormat,
-                  quality: imageFormat === 'jpeg' ? Math.max(1, Math.min(100, Math.round(options?.quality ?? 85))) : undefined,
-                  fromSurface: true,
-                  captureBeyondViewport: mode !== 'viewport',
-                  clip,
-                },
-                cdpBoundMs
-              );
+              return { slices };
             }
+            const res = await this.sendCdpCommand<{ data?: string }>(
+              wc,
+              'Page.captureScreenshot',
+              {
+                format: imageFormat,
+                quality: imageFormat === 'jpeg' ? Math.max(1, Math.min(100, Math.round(options?.quality ?? 85))) : undefined,
+                fromSurface: true,
+                captureBeyondViewport: mode !== 'viewport',
+                clip,
+              },
+              cdpBoundMs
+            );
+            return { res };
+          };
+
+          try {
+            try {
+              liftLease = await this.ensureFramesForRaster(wc, targetId, effectivePane, mode, liftLease, cdpBoundMs);
+            } finally {
+              phase.activationMs = Date.now() - activationStartedAt;
+            }
+            const rasterOut = await dispatchVerificationRaster();
+            captureRes = rasterOut.res;
+            fullPageSlices = rasterOut.slices ?? null;
           } catch (err) {
             // Frame refusal occurs before dispatch: do not classify it as a
-            // raster timeout or probe again. One bounded tier still runs first:
-            // Page.captureScreenshot waits on a BeginFrame this presenter never
-            // issues, but capturePage snapshots the view's already-committed
-            // surface — it can answer even while the compositor produces no new
-            // frame. It shares the in-flight native raster and pays
-            // NATIVE_VIEWPORT_RASTER_BOUND_MS at most. Viewport only: the
-            // surface holds nothing beyond the visible region, so clip and
-            // full-page keep the starvation refusal rather than returning a
-            // viewport raster under their geometry. A zero-byte answer or one
-            // solid color is the blank canvas of a wedged presenter, not
-            // evidence — the starvation refusal stands when the tier produces
-            // nothing usable.
+            // raster timeout or probe again. First, if the host provides a scoped
+            // painting surface (e.g., an off-screen painting host for an occluded
+            // or docked window, torn down immediately in finally so idle GPU stays
+            // unchanged), retry once on that surface. Otherwise fall through to the
+            // bounded native viewport raster tier.
             if (err instanceof CaptureError && err.code === 'CAPTURE_FRAME_STARVATION') {
-              if (mode === 'viewport') {
-                const native = await this.captureNativeViewportRaster(wc, imageFormat, options?.quality);
-                recordLifecycleEvent('capture.raster', {
-                  tabId: targetId,
-                  paneId: effectivePane,
-                  mode,
-                  engine: 'native-fallback',
-                  outcome: native.timedOut ? 'timeout' : !native.bytes ? 'empty' : native.uniform === true ? 'blank-canvas' : 'fallback-pixels',
-                  uniform: native.uniform,
-                  window: this.ctx.getWindowPresentationState?.(),
-                });
-                if (native.bytes && native.uniform !== true) {
-                  const fallbackImage = imageFormat === 'jpeg' ? validateJpegBuffer(native.bytes) : validatePngBuffer(native.bytes);
-                  const fallbackRaster = { width: fallbackImage.width, height: fallbackImage.height };
-                  const fallbackCss = fallbackImage.ok ? provenViewportCssSize(fallbackRaster, surface, dpr, zoom) : null;
-                  if (fallbackCss) {
-                    cssViewport = fallbackCss;
-                    cssCaptureSize = fallbackCss;
-                    return {
-                      data: native.bytes.toString('base64'),
-                      backend: 'native-fallback',
-                      dpr,
-                      zoom,
-                      cssViewport,
-                      cssCaptureSize,
-                      rasterSize: fallbackRaster,
-                      captureMode: mode,
-                      timestamp: Date.now(),
-                      prewarm: lastPrewarmReceipt,
-                      prewarmError: prewarmFailure,
-                      settle: lastQuiescence?.warnings,
-                    };
+              let recoveredViaPaintingHost = false;
+              if (this.ctx.withPaintingSurface) {
+                if (liftLease && !liftLease.released) {
+                  try { liftLease.release('painting-surface-retry'); } catch {}
+                }
+                liftLease = null;
+                try {
+                  const painted = await this.ctx.withPaintingSurface(targetId, effectivePane, async () => {
+                    if ((await this.probeFrameLiveness(targetId, effectivePane)) === true) {
+                      return await dispatchVerificationRaster();
+                    }
+                    return null;
+                  });
+                  if (painted) {
+                    captureRes = painted.res;
+                    fullPageSlices = painted.slices ?? null;
+                    recoveredViaPaintingHost = true;
+                  }
+                } catch {}
+              }
+              if (!recoveredViaPaintingHost) {
+                if (mode === 'viewport') {
+                  const native = await this.captureNativeViewportRaster(wc, imageFormat, options?.quality);
+                  recordLifecycleEvent('capture.raster', {
+                    tabId: targetId,
+                    paneId: effectivePane,
+                    mode,
+                    engine: 'native-fallback',
+                    outcome: native.timedOut ? 'timeout' : !native.bytes ? 'empty' : native.uniform === true ? 'blank-canvas' : 'fallback-pixels',
+                    uniform: native.uniform,
+                    window: this.ctx.getWindowPresentationState?.(),
+                  });
+                  if (native.bytes && native.uniform !== true) {
+                    const fallbackImage = imageFormat === 'jpeg' ? validateJpegBuffer(native.bytes) : validatePngBuffer(native.bytes);
+                    const fallbackRaster = { width: fallbackImage.width, height: fallbackImage.height };
+                    const fallbackCss = fallbackImage.ok ? provenViewportCssSize(fallbackRaster, surface, dpr, zoom) : null;
+                    if (fallbackCss) {
+                      cssViewport = fallbackCss;
+                      cssCaptureSize = fallbackCss;
+                      return {
+                        data: native.bytes.toString('base64'),
+                        backend: 'native-fallback',
+                        dpr,
+                        zoom,
+                        cssViewport,
+                        cssCaptureSize,
+                        rasterSize: fallbackRaster,
+                        captureMode: mode,
+                        timestamp: Date.now(),
+                        prewarm: lastPrewarmReceipt,
+                        prewarmError: prewarmFailure,
+                        settle: lastQuiescence?.warnings,
+                      };
+                    }
                   }
                 }
+                throw err;
               }
-              throw err;
+            } else {
+              // A timed-out raster can leave the presented pane blank even though the
+              // view is still attached: the compositor stopped committing frames.
+              // Re-assert restores z-order and invalidates so the user sees the page
+              // again instead of a white content box (measured: dienmaycholan.com).
+              if (!liftLease) {
+                this.ctx.reassertPresentedView?.();
+              }
+              // Instrumentation and best-effort revive: the raster burned its whole
+              // bound, so record whether frames were already dead at that point (the
+              // gate may have been bypassed by a probe that
+              // could not run) and nudge the compositor once before the typed error
+              // propagates. Background targets are skipped: probing them here pays
+              // another attach cycle inside this capture's own attach scope.
+              const postTimeoutProbe =
+                isForeground ? await this.probeFrameLiveness(targetId, effectivePane) : 'skipped-background';
+              recordLifecycleEvent('capture.raster', {
+                tabId: targetId,
+                paneId: effectivePane,
+                mode,
+                engine: 'surface',
+                boundMs: cdpBoundMs,
+                outcome: 'timeout',
+                postTimeoutProbe,
+                window: this.ctx.getWindowPresentationState?.(),
+              });
+              try {
+                if (typeof wc.invalidate === 'function' && !(typeof wc.isDestroyed === 'function' && wc.isDestroyed())) wc.invalidate();
+              } catch {}
+              throw this.toCaptureError(err, `Page.captureScreenshot (${mode}) on tab '${targetId}'`);
             }
-            // A timed-out raster can leave the presented pane blank even though the
-            // view is still attached: the compositor stopped committing frames.
-            // Re-assert restores z-order and invalidates so the user sees the page
-            // again instead of a white content box (measured: dienmaycholan.com).
-            if (!liftLease) {
-              this.ctx.reassertPresentedView?.();
-            }
-            // Instrumentation and best-effort revive: the raster burned its whole
-            // bound, so record whether frames were already dead at that point (the
-            // gate may have been bypassed by a probe that
-            // could not run) and nudge the compositor once before the typed error
-            // propagates. Background targets are skipped: probing them here pays
-            // another attach cycle inside this capture's own attach scope.
-            const postTimeoutProbe =
-              isForeground ? await this.probeFrameLiveness(targetId, effectivePane) : 'skipped-background';
-            recordLifecycleEvent('capture.raster', {
-              tabId: targetId,
-              paneId: effectivePane,
-              mode,
-              engine: 'surface',
-              boundMs: cdpBoundMs,
-              outcome: 'timeout',
-              postTimeoutProbe,
-              window: this.ctx.getWindowPresentationState?.(),
-            });
-            try {
-              if (typeof wc.invalidate === 'function' && !(typeof wc.isDestroyed === 'function' && wc.isDestroyed())) wc.invalidate();
-            } catch {}
-            throw this.toCaptureError(err, `Page.captureScreenshot (${mode}) on tab '${targetId}'`);
           } finally {
             if (rasterDispatchedAt !== undefined) phase.rasterMs = Date.now() - rasterDispatchedAt;
-            liftLease?.release('raster-finished');
+            if (liftLease && !liftLease.released) {
+              liftLease.release('raster-finished');
+            }
             if (liftLease) {
               try { this.ctx.reassertPresentedView?.(); } catch {}
             }
