@@ -38,19 +38,24 @@ function world() {
   const root = path.join(TEMP, `w${++counter}`);
   const jobs = path.join(root, "jobs");
   const runs = path.join(root, "runs");
+  const config = path.join(root, "config");
   fs.mkdirSync(jobs, { recursive: true });
   fs.mkdirSync(runs, { recursive: true });
+  fs.mkdirSync(config, { recursive: true });
   const env = {};
-  for (const [k, v] of Object.entries(process.env)) if (!k.startsWith("ANTIFAN_") && k !== "ELECTRON_RUN_AS_NODE") env[k] = v;
+  for (const [k, v] of Object.entries(process.env)) if (!k.startsWith("ANTIFAN_") && k !== "ELECTRON_RUN_AS_NODE" && k !== "SUPER_CORE_DB") env[k] = v;
+  delete env.OMP_AUTH_DB;
   env.LEADER_JOBS_ROOT = jobs;
   env.LEADER_RUNS_DIR = runs;
+  env.ANTIFAN_CONFIG_DIR = config;
   env.ANTIFAN_TERMINAL_SESSION_ID = "terminal-1";
   env.ANTIFAN_LEADER_MIN_FREE_MB = "0";
   env.ANTIFAN_LEADER_MAX_CPU = "100";
   env.LEADER_LEARN = "off";
   env.WORK_ROOT = path.join(root, "work");
   env.OMP_CONFIG_FILE = path.join(root, "no-omp", "config.yml");
-  return { root, jobs, runs, env };
+  env.AGY_SETTINGS_PATH = path.join(root, "agy", "settings.json");
+  return { root, jobs, runs, config, env };
 }
 
 /**
@@ -59,7 +64,14 @@ function world() {
  * init unless the call passes envOverride `{ KEEP_LEADER_QA: "1" }`. leader-job-handover.test.mjs covers the new model.
  */
 function cli(w, args, envOverride = {}) {
-  const r = spawnSync(process.execPath, [CLI, ...tierArgs(evidenceArgs(w, args))], { encoding: "utf8", env: { ...w.env, ...envOverride } });
+  const finalArgs = tierArgs(evidenceArgs(w, args));
+  const env = { ...w.env, ...envOverride };
+  // Legacy leader-job suites omit --cli and drive OMP run files (writeRun/settle):
+  // simulate agy unavailable when --cli is omitted so dispatch exercises OMP fallback without injecting --reason.
+  if (finalArgs[0] === "dispatch" && !finalArgs.includes("--cli") && !Object.hasOwn(envOverride, "LEADER_AGY_BIN") && !Object.hasOwn(w.env, "LEADER_AGY_BIN")) {
+    env.LEADER_AGY_BIN = "";
+  }
+  const r = spawnSync(process.execPath, [CLI, ...finalArgs], { encoding: "utf8", env });
   const lines = r.stdout.split("\n").filter((l) => l.startsWith("{")).map((l) => JSON.parse(l));
   const last = lines.at(-1);
   if (args[0] === "init" && r.status === 0 && last?.jobDir && !envOverride.KEEP_LEADER_QA) {
