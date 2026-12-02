@@ -173,8 +173,13 @@ import {
   type HotProcessSummary,
 } from './diagnostics/perf-ledger';
 import { IssueRegister } from './session/issue-register';
-import { getAutomationScheduler, stopAutomationScheduler } from './automation/service';
+import { getAutomationScheduler, getAutomationStore, stopAutomationScheduler } from './automation/service';
 import { shouldDisableAutomationScheduler } from './automation/scheduler';
+import { readLeaderJobsBoard } from './leader/leader-jobs-board';
+import { getDesktopNotifier, disposeDesktopNotifier } from './notifications/service';
+import { NotificationEventBridge } from './notifications/wiring';
+import type { DesktopNotificationTarget } from './notifications/desktop-notifier';
+import { NOTIFICATION_CHANNELS } from '../shared/contracts';
 
 // Fail-closed boot guard (`AP-DEADLINE-001`): the request deadline chain must strictly
 // increase from the innermost callee bound to the outermost caller bound. A flattened or
@@ -4459,6 +4464,166 @@ function activateProjectTab(payload: unknown): ProjectTabActivationResult {
   return { status: 'ACTIVATED', tabId };
 }
 
+// --- Desktop Notifications (#5) ---------------------------------------------------------------
+let notificationBridge: NotificationEventBridge | null = null;
+let leaderNotificationTimer: NodeJS.Timeout | null = null;
+let leaderNotificationPollInFlight = false;
+
+function isNotificationTargetFocused(target?: DesktopNotificationTarget): boolean {
+  const focusedWin = BrowserWindow.getFocusedWindow();
+  if (!focusedWin || focusedWin.isDestroyed() || focusedWin.isMinimized() || !focusedWin.isVisible()) {
+    return false;
+  }
+  const focusedShell = shellForBrowserWindow(focusedWin);
+  if (!focusedShell) return false;
+  const focusedHost = tabAuthorities.hostForShell(focusedShell);
+  if (!target) return true;
+
+  if (target.kind === 'tab' && target.tabId) {
+    return Boolean(focusedHost && focusedHost.hasTab(target.tabId) && focusedHost.getActiveTabId() === target.tabId);
+  }
+  if (target.kind === 'project' && target.projectId) {
+    return focusedShell.owner.kind === 'project' && focusedShell.owner.projectId === target.projectId;
+  }
+  if (target.kind === 'terminal' && target.terminalSessionId) {
+    const activeId = focusedHost?.windowActiveSessionId() || TerminalManager.getInstance().getActiveSessionId();
+    if (activeId === target.terminalSessionId) return true;
+    const session = TerminalManager.getInstance().getSession(target.terminalSessionId);
+    if (session?.splitOf && activeId === session.splitOf) return true;
+    return false;
+  }
+  // Automations panel is normally behind a tab in Terminal Manager: do not suppress unless explicitly visible.
+  return false;
+}
+
+function sendNotificationFocusToShell(shell: ProjectWindowShell, target: DesktopNotificationTarget): void {
+  const contents = shell.sidebarView?.webContents;
+  if (contents && !contents.isDestroyed()) {
+    safeSendWebContents(contents, NOTIFICATION_CHANNELS.FOCUS_TARGET, target);
+  }
+}
+
+function focusNotificationTarget(target?: DesktopNotificationTarget): void {
+  if (!target) {
+    const fallback = managerShell() ?? liveProjectShells()[0];
+    if (fallback && !fallback.window.isDestroyed()) focusShellWindow(fallback);
+    return;
+  }
+  if (target.kind === 'tab' && target.tabId) {
+    activateProjectTab({ tabId: target.tabId });
+    return;
+  }
+  if (target.kind === 'project' && target.projectId) {
+    const shell = liveShellFor(ownerKey({ kind: 'project', projectId: target.projectId }));
+    if (shell && !shell.window.isDestroyed()) {
+      focusShellWindow(shell);
+      return;
+    }
+  }
+  if (target.kind === 'automations') {
+    const manager = managerShell();
+    if (manager && !manager.window.isDestroyed()) {
+      focusShellWindow(manager);
+      sendNotificationFocusToShell(manager, target);
+    } else {
+      void openSharedTerminalManagerWindow('user').then(() => {
+        const opened = managerShell();
+        if (opened && !opened.window.isDestroyed()) sendNotificationFocusToShell(opened, target);
+      });
+    }
+    return;
+  }
+  if (target.kind === 'terminal' && target.terminalSessionId) {
+    const tm = TerminalManager.getInstance();
+    const session = tm.getSession(target.terminalSessionId);
+    const owner = session ? tm.sessionOwnerKey(session.id) : undefined;
+    const parsed = owner ? parseOwnerKey(owner) : undefined;
+    const owningProjectId = target.projectId || (parsed?.kind === 'project' ? parsed.projectId : undefined);
+    const manager = managerShell();
+    const targetShell =
+      (manager && !manager.window.isDestroyed() ? manager : undefined) ??
+      (owningProjectId ? liveShellFor(ownerKey({ kind: 'project', projectId: owningProjectId })) : undefined) ??
+      liveProjectShells()[0];
+    if (targetShell && !targetShell.window.isDestroyed()) {
+      focusShellWindow(targetShell);
+      try { tm.switchSession(target.terminalSessionId); } catch {}
+      sendNotificationFocusToShell(targetShell, target);
+      return;
+    }
+    void openSharedTerminalManagerWindow('user').then(() => {
+      const opened = managerShell();
+      if (opened && !opened.window.isDestroyed()) {
+        try { tm.switchSession(target.terminalSessionId!); } catch {}
+        sendNotificationFocusToShell(opened, target);
+      }
+    });
+  }
+}
+
+function initDesktopNotifications(): void {
+  const notifier = getDesktopNotifier({
+    isTargetFocused: isNotificationTargetFocused,
+    onNotificationClick: (target) => focusNotificationTarget(target),
+  });
+  notifier.setFocusResolver(isNotificationTargetFocused);
+  notifier.setClickHandler((target) => focusNotificationTarget(target));
+
+  const tm = TerminalManager.getInstance();
+  notificationBridge = new NotificationEventBridge({
+    notifier,
+    resolveSessionMeta: (terminalSessionId) => {
+      const session = tm.getSession(terminalSessionId);
+      const owner = tm.sessionOwnerKey(terminalSessionId);
+      const parsed = owner ? parseOwnerKey(owner) : undefined;
+      return {
+        name: session?.name || terminalSessionId,
+        projectId: parsed?.kind === 'project' ? parsed.projectId : undefined,
+      };
+    },
+    resolveAutomationName: (automationId) => {
+      try {
+        return getAutomationStore().get(automationId)?.name;
+      } catch {
+        return undefined;
+      }
+    },
+  });
+
+  if (latestRunStates.length > 0) {
+    notificationBridge.handleRunCards(latestRunStates);
+  }
+
+  const pollLeaderBoard = () => {
+    if (leaderNotificationPollInFlight || !notificationBridge) return;
+    const leaders = LeaderRegistry.getInstance().leaders();
+    if (leaders.length === 0) return;
+    leaderNotificationPollInFlight = true;
+    void readLeaderJobsBoard({ leaders })
+      .then((board) => {
+        notificationBridge?.handleLeaderJobsBoard(board);
+      })
+      .catch(() => {})
+      .finally(() => {
+        leaderNotificationPollInFlight = false;
+      });
+  };
+
+  pollLeaderBoard();
+  if (!leaderNotificationTimer) {
+    leaderNotificationTimer = setInterval(pollLeaderBoard, 10_000);
+    leaderNotificationTimer.unref?.();
+  }
+}
+
+function stopDesktopNotifications(): void {
+  if (leaderNotificationTimer) {
+    clearInterval(leaderNotificationTimer);
+    leaderNotificationTimer = null;
+  }
+  notificationBridge = null;
+  disposeDesktopNotifier();
+}
+
 /**
  * The cross-window chrome entrypoints: they resolve their target per message — the
  * sender is authorized as a live chrome surface, then the window directory is asked
@@ -4881,6 +5046,7 @@ async function createWindow(): Promise<void> {
   runStateService.setMaxListeners(Math.max(runStateService.getMaxListeners(), 50));
   runStateService.on('change', (runs: RunCardState[]) => {
     latestRunStates = Array.isArray(runs) ? runs : [];
+    notificationBridge?.handleRunCards(latestRunStates);
   });
   for (const host of tabAuthorities.hosts()) {
     host.setRunStateService(runStateService);
@@ -4944,6 +5110,7 @@ async function createWindow(): Promise<void> {
   startHotProcessReporting();
   startCommitPressureAlarm();
   startDiskPressureAlarm();
+  initDesktopNotifications();
   if (!shouldDisableAutomationScheduler()) {
     getAutomationScheduler({
       onRunRecorded: (record) => {
@@ -4953,6 +5120,7 @@ async function createWindow(): Promise<void> {
           trigger: record.trigger,
           durationMs: record.durationMs,
         });
+        notificationBridge?.handleAutomationRun(record);
       },
       onError: (message, err) => {
         console.warn(`[automation-scheduler] ${message}`, err);
@@ -5817,6 +5985,7 @@ function shutdown(): Promise<void> {
     await step('localIpcServer.close', () => localIpcServer?.close());
     await step('terminal.dispose', () => TerminalManager.getInstance().dispose());
     await step('automationScheduler.stop', () => stopAutomationScheduler());
+    await step('desktopNotifications.dispose', () => stopDesktopNotifications());
     stopDiskPressureWatch?.();
     stopDiskPressureWatch = null;
     try {
@@ -5888,6 +6057,7 @@ app.on('will-quit', () => {
   // without an orderly teardown (an OS-initiated quit).
   bridgeServer?.dispose();
   stopAutomationScheduler();
+  stopDesktopNotifications();
   for (const h of tabAuthorities.hosts()) {
     h.dispose();
   }
