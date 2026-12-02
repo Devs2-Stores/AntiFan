@@ -634,9 +634,48 @@ function isLeaderCaller(own, env = process.env) {
   }
 }
 
+const defaultPaneMcpFactory = () => new McpStdio();
+/** Live pane-probe proxies, one per factory. Each proxy start pairs a fresh bridge attachment and retires its secret when it
+ * exits, so a `wait` that re-probes a busy worker every minute must reuse one proxy instead of pairing once per probe. */
+const paneMcpByFactory = new WeakMap();
+
+function sharedPaneMcp(factory, timeoutMs) {
+  const cached = paneMcpByFactory.get(factory);
+  if (cached) return cached;
+  const mcp = factory();
+  const stopOnExit = () => mcp.stop();
+  let ready = null;
+  const forget = () => {
+    if (paneMcpByFactory.get(factory) === ready) paneMcpByFactory.delete(factory);
+    process.off("exit", stopOnExit);
+    mcp.stop();
+  };
+  ready = (async () => {
+    try {
+      await Promise.race([mcp.start(), new Promise((_, reject) => setTimeout(() => reject(new Error("mcp start timeout")), timeoutMs))]);
+    } catch (e) {
+      forget();
+      throw e;
+    }
+    // The idle proxy must not keep the caller's process alive, and must go when it ends.
+    mcp.child?.once?.("exit", forget);
+    mcp.child?.unref?.();
+    mcp.child?.stdin?.unref?.();
+    mcp.child?.stdout?.unref?.();
+    process.once("exit", stopOnExit);
+    return { mcp, forget };
+  })();
+  ready.catch(() => {
+    if (paneMcpByFactory.get(factory) === ready) paneMcpByFactory.delete(factory);
+  });
+  paneMcpByFactory.set(factory, ready);
+  return ready;
+}
+
 /**
  * Probe live pane state via AntiFan `terminal.list({ includeBuffer: true })` (or injected `readPane` /
- * `AGY_PANE_SNAPSHOT_FILE`). Fail-open and fast (< 1 ms when no bridge or Leader scope is present).
+ * `AGY_PANE_SNAPSHOT_FILE`). Fail-open and fast (< 1 ms when no bridge or Leader scope is present). The MCP proxy is
+ * started once per process (`mcpFactory`, default a stdio `antifan-agent.cjs mcp` client) and dropped when a call fails.
  */
 export async function probeAgyPane(terminal, opts = {}) {
   const env = opts.env ?? process.env;
@@ -673,12 +712,10 @@ export async function probeAgyPane(terminal, opts = {}) {
   }
 
   const timeoutMs = Number.isFinite(opts.timeoutMs) ? opts.timeoutMs : DEFAULT_PANE_TIMEOUT_MS;
-  const mcp = new McpStdio();
+  let shared = null;
   try {
-    await Promise.race([
-      mcp.start(),
-      new Promise((_, reject) => setTimeout(() => reject(new Error("mcp start timeout")), timeoutMs)),
-    ]);
+    shared = await sharedPaneMcp(opts.mcpFactory ?? defaultPaneMcpFactory, timeoutMs);
+    const mcp = shared.mcp;
     const answer = await Promise.race([
       mcp.call("terminal.list", { includeBuffer: true }),
       new Promise((_, reject) => setTimeout(() => reject(new Error("terminal.list timeout")), timeoutMs)),
@@ -713,9 +750,8 @@ export async function probeAgyPane(terminal, opts = {}) {
       cwd: typeof row.cwd === "string" && row.cwd.trim() ? row.cwd.trim() : null,
     };
   } catch (e) {
+    shared?.forget();
     return { checked: true, available: false, state: null, active: false, backgroundTasks: 0, indicator: null, sessionState: null, cwd: null, reason: String(e?.message ?? e).slice(0, 120) };
-  } finally {
-    mcp.stop();
   }
 }
 

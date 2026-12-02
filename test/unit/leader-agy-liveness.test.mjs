@@ -14,6 +14,7 @@ import {
   extractWorktreePathsFromPrompt,
   inspectAgyLiveness,
   parseAgyPaneBuffer,
+  probeAgyPane,
   probeAgyTranscript,
   progressLogPathFor,
   readAgyProgressLog,
@@ -288,6 +289,48 @@ describe("requirement 2: worker-status.mjs --terminal for Agy workers", () => {
     assert.equal(ended.code, 0);
     assert.equal(ended.out.cli, "agy");
     assert.equal(ended.out.state, "ended");
+  });
+});
+
+describe("pane probe MCP proxy", () => {
+  test("one proxy (one bridge pairing) serves every probe in a process; a failed call drops it for a fresh one", async () => {
+    const configDir = fs.mkdtempSync(path.join(TEMP, "pane-mcp-"));
+    fs.writeFileSync(path.join(configDir, "leader-terminals.json"), JSON.stringify({ schema: 1, leaders: ["terminal-L"], workers: {} }));
+    const env = { ANTIFAN_TERMINAL_SESSION_ID: "terminal-L", ANTIFAN_BRIDGE_PORT: "1", ANTIFAN_CONFIG_DIR: configDir };
+    let starts = 0;
+    let stops = 0;
+    let failNext = false;
+    const mcpFactory = () => ({
+      async start() {
+        starts++;
+      },
+      async call(name) {
+        assert.equal(name, "terminal.list");
+        if (failNext) {
+          failNext = false;
+          throw new Error("MCP proxy exited");
+        }
+        return { sessions: [{ id: "terminal-W", state: "running", buffer: "? for shortcuts · Gemini 4 Neon · high" }] };
+      },
+      stop() {
+        stops++;
+      },
+    });
+
+    const first = await probeAgyPane("terminal-W", { env, mcpFactory });
+    const second = await probeAgyPane("terminal-W", { env, mcpFactory });
+    assert.equal(first.present, true);
+    assert.equal(second.present, true);
+    assert.equal(starts, 1);
+    assert.equal(stops, 0);
+
+    failNext = true;
+    const failed = await probeAgyPane("terminal-W", { env, mcpFactory });
+    assert.equal(failed.available, false);
+    assert.equal(stops, 1);
+    const recovered = await probeAgyPane("terminal-W", { env, mcpFactory });
+    assert.equal(recovered.present, true);
+    assert.equal(starts, 2);
   });
 });
 
