@@ -2285,11 +2285,21 @@ function sameDocumentUrl(left: string, right: string): boolean {
   return normalize(left) === normalize(right);
 }
 
-function sameDocumentOriginPath(left: string, right: string): boolean {
+const TRACKING_QUERY_PARAM_RE = /^(?:utm_[a-z0-9_]+|fbclid|gclid|dclid|msclkid|mc_cid|mc_eid|igshid|si|srsltid|_ga|_gl)$/i;
+
+function sameDocumentIgnoringTrackingQuery(left: string, right: string): boolean {
   try {
     const a = new URL(left);
     const b = new URL(right);
-    return a.protocol === b.protocol && a.host === b.host && a.pathname.replace(/\/$/, '') === b.pathname.replace(/\/$/, '');
+    if (a.protocol !== b.protocol || a.host !== b.host) return false;
+    if (a.pathname.replace(/\/$/, '') !== b.pathname.replace(/\/$/, '')) return false;
+    const stripTracking = (u: URL): string => {
+      const entries = Array.from(u.searchParams.entries())
+        .filter(([k]) => !TRACKING_QUERY_PARAM_RE.test(k))
+        .sort(([ak, av], [bk, bv]) => (ak === bk ? av.localeCompare(bv) : ak.localeCompare(bk)));
+      return entries.map(([k, v]) => `${k}=${v}`).join('&');
+    };
+    return stripTracking(a) === stripTracking(b);
   } catch {
     return false;
   }
@@ -3502,7 +3512,7 @@ export class BrowserControlPort {
       // navigation: agent-facing callers get the state the tab reached so a usable page is not
       // thrown away, while internal callers (no `softTimeout`) keep the typed refusal.
       if (options?.softTimeout && (failureCause === 'NAVIGATION_TIMEOUT' || failureCause === 'NAVIGATION_START_TIMEOUT')) {
-        const soft = await this.softNavigationOutcome(tabId, resolvedNavigationUrl, urlBefore, 1);
+        const soft = await this.softNavigationOutcome(tabId, resolvedNavigationUrl, urlBefore, 1, failureCause);
         if (soft) return soft;
       }
       const details = failureCause === 'TARGET_STALE'
@@ -3600,26 +3610,39 @@ export class BrowserControlPort {
     tabId: string,
     requestedUrl: string,
     urlBefore: string | undefined,
-    fallbackDocumentGeneration: number
+    fallbackDocumentGeneration: number,
+    failureCause?: string
   ): Promise<NavigationTabOutcome | undefined> {
     const state = await this.readDocumentState(tabId);
     if (!state || state.errorPage) return undefined;
     if (state.readyState !== 'interactive' && state.readyState !== 'complete') return undefined;
-    if (/^(?:about:blank|chrome-error:)/i.test(state.url)) return undefined;
+    if (/^chrome-error:/i.test(state.url)) return undefined;
+    if (/^about:blank$/i.test(state.url) && !/^about:blank$/i.test(requestedUrl.trim())) return undefined;
+    // If the tab never left the previous document while a different URL was requested,
+    // never report a timed-out navigation as succeeded.
+    if (urlBefore && sameDocumentUrl(state.url, urlBefore) && !sameDocumentUrl(requestedUrl, urlBefore)) {
+      return undefined;
+    }
     const chain = this.getTabRedirectChain(tabId);
     const tail = chain.length > 0 ? chain[chain.length - 1] : '';
     const tailMatchesNewTarget = Boolean(
       tail &&
       (!urlBefore || !sameDocumentUrl(tail, urlBefore) || sameDocumentUrl(requestedUrl, urlBefore)) &&
-      (sameDocumentUrl(state.url, tail) || sameDocumentOriginPath(state.url, tail))
+      (sameDocumentUrl(state.url, tail) || sameDocumentIgnoringTrackingQuery(state.url, tail))
     );
     const matchesTarget =
       sameDocumentUrl(state.url, requestedUrl) ||
-      sameDocumentOriginPath(state.url, requestedUrl) ||
+      sameDocumentIgnoringTrackingQuery(state.url, requestedUrl) ||
       tailMatchesNewTarget;
-    const leftPreviousDocument = Boolean(urlBefore && !sameDocumentUrl(state.url, urlBefore) && /^https?:/i.test(state.url));
+    const leftPreviousDocument = Boolean(
+      failureCause !== 'NAVIGATION_START_TIMEOUT' &&
+      urlBefore &&
+      !sameDocumentUrl(state.url, urlBefore) &&
+      /^https?:/i.test(state.url)
+    );
     if (!matchesTarget && !leftPreviousDocument) return undefined;
-    if (urlBefore && sameDocumentUrl(state.url, urlBefore) && !matchesTarget) return undefined;
+    const challenge = this.refuseAntiBot(state.url, tabId, requestedUrl);
+    if (challenge) throw challenge;
     const docGen = typeof this.host.getSemanticDocumentGeneration === 'function'
       ? this.host.getSemanticDocumentGeneration(tabId)
       : (this.host.getDocumentGeneration ? this.host.getDocumentGeneration(tabId) : fallbackDocumentGeneration);

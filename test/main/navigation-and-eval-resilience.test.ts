@@ -74,6 +74,28 @@ describe('softNavigationOutcome resilience on redirect and slow document probes'
       (err: unknown) => err instanceof CapabilityError && String(err.code) === 'NAVIGATION_TIMEOUT'
     );
   });
+
+  it('refuses false-positive soft recovery when a query-changing navigation stays stuck on urlBefore, while accepting tracking-param redirects', async () => {
+    // Stuck on ?page=1 while requesting ?page=2 -> MUST throw NAVIGATION_TIMEOUT
+    const stuckOnPage1 = makeSoftNavHost({
+      urlBefore: 'https://shop.test/collections/all?page=1',
+      docState: { url: 'https://shop.test/collections/all?page=1', readyState: 'complete', errorPage: false },
+    });
+    await assert.rejects(
+      () => stuckOnPage1.navigate(target, 'https://shop.test/collections/all?page=2', 'tab-1', { softTimeout: true }),
+      (err: unknown) => err instanceof CapabilityError && String(err.code) === 'NAVIGATION_TIMEOUT'
+    );
+
+    // Arrived at requested page with added tracking param -> recovers cleanly
+    const withTracking = makeSoftNavHost({
+      urlBefore: 'https://shop.test/home',
+      docState: { url: 'https://shop.test/collections/all?page=2&fbclid=xyz&utm_source=ig', readyState: 'interactive', errorPage: false },
+    });
+    const out = await withTracking.navigate(target, 'https://shop.test/collections/all?page=2', 'tab-1', { softTimeout: true });
+    assert.equal(out.navigated, true);
+    assert.equal(out.timedOut, true);
+    assert.equal(out.committedUrl, 'https://shop.test/collections/all?page=2&fbclid=xyz&utm_source=ig');
+  });
 });
 
 describe('evalJs and evalJsInFrame safe attached-view unthrottling', () => {

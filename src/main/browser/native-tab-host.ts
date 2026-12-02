@@ -11532,6 +11532,14 @@ export class NativeTabHost extends EventEmitter {
     const targetUrl = cleanUrl.replace(/\/$/, '');
     const sameUrl = Boolean(currentUrl) && targetUrl === currentUrl;
     if (sameUrl && waitUntil === 'load') {
+      const isBg = tabId !== this.activeTabId;
+      const reloadPane = tab.state.splitMode && tab.mobileView && !tab.mobileView.webContents.isDestroyed()
+        ? (tab.focusedPane || tab.state.splitFocusedPane || 'desktop')
+        : 'desktop';
+      const reloadView = reloadPane === 'mobile' && tab.mobileView ? tab.mobileView : tab.view;
+      if (isBg && reloadView && !reloadView.webContents.isDestroyed() && typeof this.runWithAttachedTabView === 'function') {
+        return await this.runWithAttachedTabView(reloadView, () => this.reloadAndWait(tabId, timeoutMs), reloadPane === 'mobile');
+      }
       return this.reloadAndWait(tabId, timeoutMs);
     }
     // Materialize a hibernated view before resolving the authority view — the
