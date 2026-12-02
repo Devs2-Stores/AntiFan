@@ -1,5 +1,7 @@
 import { describe, it } from 'node:test';
 import * as assert from 'node:assert/strict';
+import * as os from 'node:os';
+import { applyShellPriority } from '../../src/main/browser/shell-priority';
 import {
   buildTerminalEnv,
   PTY_SCRUBBED_ENV_VARS,
@@ -87,5 +89,27 @@ describe('TerminalManager PTY Environment Sanitization', () => {
     assert.equal(env.ANTIFAN_TERMINAL_PARENT_SESSION_ID, 'term-parent-1');
     assert.equal(env.ANTIFAN_CONFIG_DIR, 'E:\\tmp\\config');
     assert.equal(env.ANTIFAN_DATA_ROOT, 'E:\\tmp\\data');
+  });
+});
+
+describe('applyShellPriority', () => {
+  const BN = os.constants.priority.PRIORITY_BELOW_NORMAL;
+  it('win32 default sets BelowNormal', () => {
+    const calls: Array<[number, number]> = [];
+    assert.equal(applyShellPriority(42, 'win32', {}, (p, v) => { calls.push([p, v]); }), true);
+    assert.deepEqual(calls, [[42, BN]]);
+  });
+  it('normal skips', () => {
+    let n = 0;
+    assert.equal(applyShellPriority(42, 'win32', { ANTIFAN_SHELL_PRIORITY: 'normal' }, () => { n++; }), false);
+    assert.equal(n, 0);
+  });
+  it('non-win32 skips', () => {
+    let n = 0;
+    assert.equal(applyShellPriority(42, 'linux', {}, () => { n++; }), false);
+    assert.equal(n, 0);
+  });
+  it('setPriority throwing does not throw', () => {
+    assert.equal(applyShellPriority(42, 'win32', {}, () => { throw new Error('EPERM'); }), false);
   });
 });

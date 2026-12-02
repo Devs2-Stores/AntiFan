@@ -12,6 +12,7 @@ import { TerminalDeltaResult, TerminalJournalEntry, TerminalAckPayload, Terminal
 import { ownerKey } from './window-owner';
 import { PtyWorkerHost } from './pty-worker-host';
 import { absorbConoutRelayErrors } from './pty-conout-relay';
+import { applyShellPriority } from './shell-priority';
 import { settleConsoleListOnAgentExit } from './pty-agent-teardown';
 import {
   INCREMENTAL_PERSIST_THRESHOLD_BYTES,
@@ -2341,6 +2342,7 @@ export class TerminalManager extends EventEmitter {
       };
       child = spawnWithCwd(legacyOptions, validCwd);
     }
+    applyShellPriority(child.pid);
     // The worker-hosted proxy carries no agent, so this only arms PTYs spawned on this thread.
     absorbConoutRelayErrors(child);
     settleConsoleListOnAgentExit(child);

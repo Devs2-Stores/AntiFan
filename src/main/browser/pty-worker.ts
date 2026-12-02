@@ -16,6 +16,7 @@ import { spawn as spawnProcess } from 'node:child_process';
 import * as pty from 'node-pty';
 import { absorbConoutRelayErrors } from './pty-conout-relay';
 import { releaseAgentHandles, settleConsoleListOnAgentExit } from './pty-agent-teardown';
+import { applyShellPriority } from './shell-priority';
 import { createConptyDllDa1Filter } from './conpty-dll-da1';
 
 export type PtyWorkerRequest =
@@ -112,6 +113,7 @@ function handleSpawn(req: Extract<PtyWorkerRequest, { op: 'spawn' }>): void {
   absorbConoutRelayErrors(child);
   // Otherwise each ConPTY kill holds this thread open 5 s, and shutdown waits for the thread.
   settleConsoleListOnAgentExit(child);
+  applyShellPriority(child.pid);
   ptys.set(token, child);
   post({ type: 'spawned', token, pid: child.pid, conptyFailed, ...(conptyError ? { conptyError } : {}) });
   child.onData((rawData) => {
