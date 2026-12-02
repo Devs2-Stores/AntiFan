@@ -106,7 +106,7 @@ const drawnHeaders = (harness: StandaloneHarness): string[] =>
       : el.getAttribute('data-category') || '');
 
 const wrapOf = (harness: StandaloneHarness, sessionId: string): FakeElement | null =>
-  harness.tabsRoot.querySelector(`.terminal-tab-wrap[data-session-id="${sessionId}"]`);
+  harness.queryWrap(sessionId);
 
 describe('hub parent-folder blocks', () => {
   it('draws one labelled block per direct parent folder, in a stable order', async () => {
@@ -177,7 +177,7 @@ describe('hub parent-folder blocks', () => {
   it('files rows that name no project in their fallback section under the trailing KHÁC block', async () => {
     const harness = await loadManager();
     const loose = { id: 'l', name: 'l', state: 'exited', ownerKey: 'agent:tab-9', folderKey: 'e:\\work\\loose', folderLabel: 'loose', folderPath: 'E:\\Work\\loose' };
-    seed(harness, [row('a', 'p1'), loose], 'a');
+    seed(harness, [row('a', 'p1'), loose], 'l');
 
     const folder = harness.tabsRoot.querySelector('.terminal-tab-category-header[data-group-kind="folder"]');
     assert.ok(folder, 'the fallback folder section is still drawn');
@@ -228,7 +228,7 @@ describe('hub parent-folder blocks', () => {
       assert.strictEqual(apps.getAttribute('aria-expanded'), 'false');
       assert.strictEqual(projectHeader(harness, 'p1').classList.contains('is-parent-collapsed'), true);
       assert.strictEqual(projectHeader(harness, 'p2').classList.contains('is-parent-collapsed'), true);
-      assert.strictEqual(wrapOf(harness, 'a')?.classList.contains('is-category-collapsed'), true, 'its rows fold');
+      assert.strictEqual(wrapOf(harness, 'a'), null, 'the strip shows the active project, not the folded block\'s tabs');
       assert.strictEqual(projectHeader(harness, 'p3').classList.contains('is-parent-collapsed'), false, 'another block is untouched');
       assert.strictEqual(wrapOf(harness, 'c')?.classList.contains('is-category-collapsed'), false);
       const prefs = lastArgs(harness, 'setTerminalTabPrefs')?.[0] as { collapsedCategories?: string[] } | undefined;
@@ -237,7 +237,7 @@ describe('hub parent-folder blocks', () => {
       apps.dispatch('click');
       await flush();
       assert.strictEqual(apps.getAttribute('aria-expanded'), 'true');
-      assert.strictEqual(wrapOf(harness, 'a')?.classList.contains('is-category-collapsed'), false);
+      assert.strictEqual(wrapOf(harness, 'a'), null, 'unfolding the block does not move the strip');
       const restored = lastArgs(harness, 'setTerminalTabPrefs')?.[0] as { collapsedCategories?: string[] } | undefined;
       assert.deepStrictEqual(plain(restored?.collapsedCategories), []);
     });
@@ -249,7 +249,7 @@ describe('hub parent-folder blocks', () => {
       seed(harness, [row('a', 'p1'), row('c', 'p3')], 'a');
       const themes = parentHeaders(harness).find((h) => h.getAttribute('data-parent-key') === THEMES)!;
       assert.strictEqual(themes.getAttribute('aria-expanded'), 'false');
-      assert.strictEqual(wrapOf(harness, 'c')?.classList.contains('is-category-collapsed'), true);
+      assert.strictEqual(wrapOf(harness, 'c'), null, 'the folded block\'s project has no tab in the strip of the active one');
       assert.strictEqual(wrapOf(harness, 'a')?.classList.contains('is-category-collapsed'), false);
     });
 

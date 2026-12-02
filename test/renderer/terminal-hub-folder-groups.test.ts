@@ -96,7 +96,7 @@ describe('hub folder grouping', () => {
     ], 't-1');
     harness.renderTabs();
 
-    const wrapOf = (id: string) => harness.tabsRoot.querySelector(`.terminal-tab-wrap[data-session-id="${id}"]`);
+    const wrapOf = (id: string) => harness.queryWrap(id);
     assert.strictEqual(wrapOf('t-1')?.querySelector('.terminal-tab-title')?.textContent, 'x · 1', 'the minted row wears the folder badge');
     assert.strictEqual(wrapOf('t-2')?.querySelector('.terminal-tab-title')?.textContent, 'mine', 'a user-set name is never replaced by a badge');
 
@@ -237,7 +237,7 @@ describe('hub idle project sections', () => {
     folderKey: `e:\\work\\${folder}`, folderLabel: folder, folderPath: `E:\\Work\\${folder}`,
   });
   const wrapOf = (harness: StandaloneHarness, id: string) =>
-    harness.tabsRoot.querySelector(`.terminal-tab-wrap[data-session-id="${id}"]`);
+    harness.queryWrap(id);
   const headerFor = (harness: StandaloneHarness, id: string) =>
     folderHeaders(harness).find((h) => (h.querySelector('.terminal-tab-category-label')?.textContent) === id);
 
@@ -255,19 +255,21 @@ describe('hub idle project sections', () => {
     assert.ok(idle, 'the idle project keeps its own section');
     assert.strictEqual(idle.classList.contains('is-group-idle'), true, 'an all-sleeping project is marked idle');
     assert.match(idle.querySelector('.terminal-tab-category-run-counts')?.textContent ?? '', /☾ 2/);
-    assert.strictEqual(wrapOf(harness, 'nap-1')?.classList.contains('is-category-collapsed'), true);
+    assert.strictEqual(wrapOf(harness, 'nap-1'), null, 'the strip shows only the active project, so the parked row has no tab yet');
     assert.strictEqual(headerFor(harness, 'x')?.classList.contains('is-group-idle'), false, 'a live project is not idle');
 
-    // Opening it is session state only: nothing derived leaks into the persisted folds.
+    // Picking it opens its tab in the strip: session state only, nothing derived leaks into the persisted folds.
     idle.dispatch('click');
     await flush();
+    assert.strictEqual(harness.getActiveId(), 'nap-1', 'the click opens the project\'s first tab');
     assert.strictEqual(headerFor(harness, 'y')?.classList.contains('is-group-idle'), false, 'the shown project is never idle');
-    assert.strictEqual(wrapOf(harness, 'nap-1')?.classList.contains('is-category-collapsed'), false);
+    assert.ok(wrapOf(harness, 'nap-1'), 'the parked row is now a tab of the shown project');
     const persisted = lastArgs(harness, 'setTerminalTabPrefs')?.[0] as { collapsedCategories?: string[] } | undefined;
     assert.ok(!persisted?.collapsedCategories?.length, 'a derived fold is never written to prefs');
 
     // Once a terminal wakes the section is live; when it sleeps again it is idle again.
     harness.setSessions([row('live', 'running', 'x', 'p1'), row('nap-1', 'running', 'y', 'p2'), row('nap-2', 'sleeping', 'y', 'p2')]);
+    harness.setActiveId('live');
     harness.renderTabs();
     assert.strictEqual(headerFor(harness, 'y')?.classList.contains('is-group-idle'), false);
     harness.setSessions([row('live', 'running', 'x', 'p1'), row('nap-1', 'sleeping', 'y', 'p2'), row('nap-2', 'sleeping', 'y', 'p2')]);
@@ -403,7 +405,7 @@ describe('hub run-state surfaces', () => {
     ]);
     await flush();
 
-    const wrapOf = (id: string) => harness.tabsRoot.querySelector(`.terminal-tab-wrap[data-session-id="${id}"]`);
+    const wrapOf = (id: string) => harness.queryWrap(id);
     assert.strictEqual(wrapOf('t-1')?.querySelector('.terminal-tab-run-badge'), null, 'a running row is told by its icon, not a word');
     assert.strictEqual(wrapOf('t-2')?.querySelector('.terminal-tab-run-badge')?.textContent, 'chờ bạn');
     assert.match(

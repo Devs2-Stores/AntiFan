@@ -227,16 +227,16 @@ describe('Leader and worker badges', () => {
     const harness = await load();
     seed(harness, fleet(), 'S9');
 
-    const crown = harness.tabsRoot.querySelector('.terminal-tab-wrap[data-session-id="L1"] .terminal-tab-leader-badge');
+    const crown = harness.queryWrap('L1')?.querySelector('.terminal-tab-leader-badge');
     assert.ok(crown, 'the Leader row carries a crown');
     assert.strictEqual(crown.textContent, '👑');
     assert.strictEqual(crown.title, 'Leader');
 
-    const worker = harness.tabsRoot.querySelector('.terminal-tab-wrap[data-session-id="W1"] .terminal-tab-worker-badge');
+    const worker = harness.queryWrap('W1')?.querySelector('.terminal-tab-worker-badge');
     assert.ok(worker, 'a worker row carries the worker badge');
     assert.strictEqual(worker.title, '⇠ Leader: Leader F1');
 
-    const plain = harness.tabsRoot.querySelector('.terminal-tab-wrap[data-session-id="S9"]');
+    const plain = harness.queryWrap('S9');
     assert.ok(plain);
     assert.strictEqual(plain.querySelector('.terminal-tab-leader-badge'), null);
     assert.strictEqual(plain.querySelector('.terminal-tab-worker-badge'), null);
@@ -250,7 +250,7 @@ describe('Leader and worker badges', () => {
       (entry as { id: string }).id === 'L1' ? row({ id: 'L1', name: 'Leader mới', leader: true }) : entry
     ));
     harness.emitSession({ sessions: renamed, activeSessionId: 'S9' });
-    const worker = harness.tabsRoot.querySelector('.terminal-tab-wrap[data-session-id="W1"] .terminal-tab-worker-badge');
+    const worker = harness.queryWrap('W1')?.querySelector('.terminal-tab-worker-badge');
     assert.strictEqual(worker?.title, '⇠ Leader: Leader mới');
 
     harness.emitSession({
@@ -258,7 +258,7 @@ describe('Leader and worker badges', () => {
       activeSessionId: 'S9',
     });
     assert.strictEqual(
-      harness.tabsRoot.querySelector('.terminal-tab-wrap[data-session-id="L1"] .terminal-tab-leader-badge'),
+      harness.queryWrap('L1')?.querySelector('.terminal-tab-leader-badge'),
       null,
     );
   });
@@ -505,7 +505,7 @@ describe('Worker board orphans', () => {
       (entry as { id: string }).id === 'L1' ? row({ id: 'L1', name: 'Leader F1' }) : entry
     ));
     harness.emitSession({ sessions: unmarked, activeSessionId: 'S9' });
-    const worker = harness.tabsRoot.querySelector('.terminal-tab-wrap[data-session-id="W1"] .terminal-tab-worker-badge');
+    const worker = harness.queryWrap('W1')?.querySelector('.terminal-tab-worker-badge');
     assert.strictEqual(worker?.title, '⇠ Worker mồ côi (Leader cũ: Leader F1)');
   });
 
@@ -516,7 +516,7 @@ describe('Worker board orphans', () => {
       sessions: fleet().filter((entry) => (entry as { id: string }).id !== 'L1'),
       activeSessionId: 'S9',
     });
-    const worker = harness.tabsRoot.querySelector('.terminal-tab-wrap[data-session-id="W1"] .terminal-tab-worker-badge');
+    const worker = harness.queryWrap('W1')?.querySelector('.terminal-tab-worker-badge');
     assert.strictEqual(worker?.title, '⇠ Worker mồ côi (Leader không có trong cửa sổ này: L1)');
   });
 

@@ -194,7 +194,7 @@ describe('Renderer terminal tab-strip layout', () => {
     harness.setActiveId('');
     harness.renderTabs();
     const placeWrap = (id: string, left: number): void => {
-      const wrap = harness.tabsRoot.querySelector(`.terminal-tab-wrap[data-session-id="${id}"]`) as unknown as { getBoundingClientRect: () => unknown };
+      const wrap = harness.queryWrap(id) as unknown as { getBoundingClientRect: () => unknown };
       assert.ok(wrap, `wrap ${id}`);
       wrap.getBoundingClientRect = () => ({ width: 200, height: 30, top: 0, bottom: 30, left, right: left + 200 });
     };

@@ -618,6 +618,10 @@ export interface StandaloneHarness {
   tabLayoutButton: FakeElement;
   tabSidebarResizer: FakeElement;
   tabsRoot: FakeElement;
+  /** The sidebar layout's tab strip (#terminalTabStrip): the selected project's tabs. */
+  tabStrip: FakeElement;
+  /** The wrap of one session wherever it lives: a sidebar row or a strip tab. */
+  queryWrap: (sessionId: string) => FakeElement | null;
   windowKeydownListeners: Array<(event: KeyEventLike) => boolean | void>;
   documentKeydownListeners: Array<(event: KeyEventLike) => boolean | void>;
   /** Declare what `document.elementFromPoint` resolves to for the next pointer event. */
@@ -744,6 +748,8 @@ export function loadStandalone(options: {
   controlsElement.appendChild(tabsRootElement);
   const tabSidebarResizerElement = elementById('tabsSidebarResizer');
   standaloneElement.appendChild(tabSidebarResizerElement);
+  const tabStripElement = elementById('terminalTabStrip');
+  standaloneElement.appendChild(tabStripElement);
   standaloneElement.appendChild(elementById('terminal'));
   standaloneElement.appendChild(elementById('terminal-main'));
 
@@ -1141,6 +1147,11 @@ export function loadStandalone(options: {
     tabLayoutButton: tabLayoutButtonElement,
     tabSidebarResizer: tabSidebarResizerElement,
     tabsRoot: tabsRootElement,
+    tabStrip: tabStripElement,
+    queryWrap: (sessionId: string) => {
+      const selector = `.terminal-tab-wrap[data-session-id="${sessionId}"]`;
+      return tabsRootElement.querySelector(selector) ?? tabStripElement.querySelector(selector);
+    },
     windowKeydownListeners,
     documentKeydownListeners,
     setElementFromPoint: (el: FakeElement | null) => {

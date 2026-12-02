@@ -127,19 +127,23 @@ describe('hub project appearance', () => {
     assert.strictEqual(header.classList.contains('is-project-starred'), false);
   });
 
-  it('collapses on a header click; the inline open-window button and the menu both open the project without collapsing', async () => {
+  it('selects the project in the strip on a header click; the inline open-window button and the menu both open the project without changing the selection', async () => {
     const harness = await loadManagerWithProjects();
     seed(harness, [
       { id: 't-1', name: 'Terminal 1', state: 'running', ownerKey: 'project:p1', folderKey: 'e:\\work\\x', folderLabel: 'x', folderPath: 'E:\\Work\\x' },
-    ], 't-1');
+      { id: 't-2', name: 'Terminal 2', state: 'running', ownerKey: 'project:p2', folderKey: 'e:\\work\\y', folderLabel: 'y', folderPath: 'E:\\Work\\y' },
+    ], 't-2');
     harness.renderTabs();
 
-    const header = harness.tabsRoot.querySelector('.terminal-tab-category-header[data-group-kind="project"]');
+    const header = harness.tabsRoot.querySelector('.terminal-tab-category-header[data-category="project:p1"]');
     assert.ok(header);
+    assert.strictEqual(header.classList.contains('is-strip-selected'), false, 'the active tab is in the other project');
     header.dispatch('click');
     await flush();
     assert.strictEqual(lastArgs(harness, 'openProject'), undefined, 'a header click is not a project switch');
-    assert.strictEqual(header.getAttribute('aria-expanded'), 'false', 'a header click collapses the section');
+    assert.strictEqual(harness.getActiveId(), 't-1', 'a header click opens the project\'s tab in the strip');
+    assert.strictEqual(header.classList.contains('is-strip-selected'), true);
+    assert.strictEqual(header.getAttribute('aria-current'), 'true', 'the picked project reports the selection');
 
     assert.strictEqual(header.querySelectorAll('[data-role="project-open"]').length, 1, 'the header carries exactly one open-project-window button');
     const openBtn = header.querySelector('[data-role="project-open"]');
@@ -148,12 +152,12 @@ describe('hub project appearance', () => {
     openBtn.dispatch('click');
     await flush();
     assert.deepStrictEqual(JSON.parse(JSON.stringify(lastArgs(harness, 'openProject'))), ['p1'], 'the inline button switches to the project');
-    assert.strictEqual(header.getAttribute('aria-expanded'), 'false', 'the inline button does not also toggle the section');
+    assert.strictEqual(header.getAttribute('aria-current'), 'true', 'the inline button does not change the selection');
 
     pickHeaderMenuItem(harness, header, 'Mở dự án này');
     await flush();
     assert.strictEqual(harness.apiCallArgs.filter((entry) => entry.name === 'openProject').length, 2, 'the menu entry switches too');
-    assert.strictEqual(header.getAttribute('aria-expanded'), 'false', 'the menu entry does not also toggle the section');
+    assert.strictEqual(header.getAttribute('aria-current'), 'true', 'the menu entry does not change the selection');
   });
 
   it('reorders project sections with Alt+Arrow and persists the order through Main', async () => {
@@ -215,7 +219,7 @@ describe('hub project appearance', () => {
       null,
       'the catch-all is the last stop, not a section with controls',
     );
-    const agentRow = harness.tabsRoot.querySelector('.terminal-tab-wrap[data-session-id="t-1"]');
+    const agentRow = harness.queryWrap('t-1');
     assert.ok(agentRow, 'the agent row still renders as a plain wrap');
 
     // A derived section whose rows own no project keeps the controls created but hidden.

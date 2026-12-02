@@ -170,13 +170,15 @@ describe('hub legacy category removal', () => {
   it('keeps an agent-owned orphan in the catch-all group, out of triage', async () => {
     const harness = await loadManager([]);
     harness.setSessions([ROW, { id: 't-9', name: 'Agent work', state: 'running', ownerKey: 'agent:codex' }]);
+    // The strip shows the group holding the active tab, so make the orphan's group the shown one.
+    harness.setActiveId('t-9');
     harness.renderTabs();
     assert.strictEqual(
       harness.tabsRoot.querySelector('.terminal-triage-row[data-session-id="t-9"]'),
       null,
       'agent rows are never triage rows',
     );
-    const wrap = harness.tabsRoot.querySelector('.terminal-tab-wrap[data-session-id="t-9"]');
+    const wrap = harness.queryWrap('t-9');
     assert.ok(wrap, 'an unattributable agent row is still listed — the catch-all paints no header anymore');
     assert.strictEqual(
       harness.tabsRoot.querySelector('.terminal-tab-category-header[data-group-kind="category"]'),
@@ -216,7 +218,12 @@ describe('hub search by section name', () => {
   it('keeps the header of a name-matched project with zero terminals while sibling sections with terminals drop out', async () => {
     const harness = await loadManager([MNB]);
     harness.renderTabs();
-    assert.deepStrictEqual(rowIds(harness), ['t-1'], 'the other project has a terminal');
+    assert.deepStrictEqual(rowIds(harness), [], 'with no search, sidebar rows give way to the strip');
+    assert.deepStrictEqual(
+      Array.from(harness.tabStrip.querySelectorAll('.terminal-tab-wrap'), (w) => w.getAttribute('data-session-id')),
+      ['t-1'],
+      'the other project has a terminal, shown in the strip',
+    );
 
     search(harness, 'Mnbakery');
     assert.deepStrictEqual(projectIds(harness), ['mnb'], 'the zero-terminal project keeps its section header');

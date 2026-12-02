@@ -49,13 +49,24 @@ const sessionIds = (harness: StandaloneHarness): string[] =>
 const plain = <T>(values: ArrayLike<T> | undefined): T[] => Array.from(values ?? []);
 
 const wrapFor = (harness: StandaloneHarness, sessionId: string): FakeElement => {
-  const wrap = harness.tabsRoot.querySelector(`.terminal-tab-wrap[data-session-id="${sessionId}"]`);
+  // A wrap is a sidebar row while a search runs, and a strip tab otherwise.
+  const wrap = harness.queryWrap(sessionId);
   assert.ok(wrap, `expected a tab wrap for ${sessionId}`);
   return wrap;
 };
 
+/**
+ * Group headers of the sidebar. The projects sidebar captions the flat (uncategorised) group
+ * with a synthetic `shell` header while the strip is on; it is chrome of the strip layout, not a
+ * group, so it is left out here and asserted on its own.
+ */
 const headers = (harness: StandaloneHarness): FakeElement[] =>
-  harness.tabsRoot.querySelectorAll('.terminal-tab-category-header');
+  harness.tabsRoot.querySelectorAll('.terminal-tab-category-header')
+    .filter((el) => el.getAttribute('data-group-kind') !== 'shell');
+
+/** Wrap ids of the strip, in drawn order. */
+const stripIds = (harness: StandaloneHarness): string[] =>
+  harness.tabStrip.querySelectorAll('.terminal-tab-wrap').map((el) => el.getAttribute('data-session-id') ?? '');
 
 /**
  * The strip drags with POINTER events, not HTML5 drag & drop. `f4d90277` replaced the
@@ -132,6 +143,17 @@ function dataTransfer(sourceId: string): {
   };
 }
 
+/**
+ * Seed the sidebar in ROW mode. With the sidebar layout the tabs live in the strip and the
+ * sidebar lists only headers; rows (and their collapse / reorder / sleep-bucket behaviour) are
+ * back in the sidebar while a search query is active. Every session carries the query text in
+ * its cwd so the filter keeps all of them and the rows stay the whole list.
+ */
+function seedRows(harness: StandaloneHarness, list: unknown[], active: string): void {
+  seed(harness, list.map((s) => ({ cwd: 'E:\\rows', ...(s as object) })), active);
+  harness.assign("setTabSearchQuery('rows')");
+}
+
 /** Replace the renderer's live session list the way a `session` broadcast does. */
 function seed(harness: StandaloneHarness, list: unknown[], active: string): void {
   harness.setSessions(list);
@@ -150,7 +172,7 @@ describe('Renderer terminal tab categories', () => {
       { id: 's3', name: 'Three', category: 'Build', state: 'running' },
       { id: 's4', name: 'Four', category: 'Deploy', state: 'running' },
     ];
-    seed(harness, list, 's1');
+    seedRows(harness, list, 's1');
     harness.assign("applyCategories(['Build', 'Deploy'])");
     harness.renderTabs();
 
@@ -187,10 +209,10 @@ describe('Renderer terminal tab categories', () => {
     );
   });
 
-  it('ignores persisted collapsed categories, so a stale collapse can never hide rows', async () => {
+  it('ignores persisted collapsed categories, and a header click picks the group instead of folding it', async () => {
     const harness = loadStandalone({
       // A prefs payload from before the retirement may still carry names — including
-      // the catch-all key itself. None of them may collapse the flat list.
+      // the catch-all key itself. None of them may hide a tab of the strip.
       initialState: { terminalTabPrefs: { layout: 'sidebar', sidebarWidth: 240, collapsedCategories: ['Build', '__uncategorized__'] } },
     });
     await flush();
@@ -206,7 +228,8 @@ describe('Renderer terminal tab categories', () => {
       ['__sleeping__'],
       'the only remaining bucket header is the sleep state, not a stored name',
     );
-    for (const id of ['s1', 's2', 's3']) {
+    assert.deepStrictEqual(stripIds(harness), ['s1', 's2'], 'the strip holds the awake tabs; the parked one is in its bucket');
+    for (const id of ['s1', 's2']) {
       assert.strictEqual(
         wrapFor(harness, id).classList.contains('is-category-collapsed'),
         false,
@@ -214,10 +237,8 @@ describe('Renderer terminal tab categories', () => {
       );
     }
 
-    // The sleep bucket is still a real bucket: its own collapse gesture works, hides the
-    // parked row only, and persists the set once — the stale names are never elided.
+    // A header click in strip mode picks the section — it never folds or persists anything.
     const sleepingHeader = () => {
-      // The sweep recreates the bucket header every render, so it must be re-queried.
       const found = headers(harness).find((el) => el.getAttribute('data-category') === '__sleeping__');
       assert.ok(found, 'the sleep bucket header renders');
       return found;
@@ -225,19 +246,12 @@ describe('Renderer terminal tab categories', () => {
     sleepingHeader().dispatch('click', {});
     await flush();
 
-    assert.strictEqual(countCalls(harness, 'setTerminalTabPrefs'), 1, 'a collapse must persist exactly once');
-    const payload = lastArgs(harness, 'setTerminalTabPrefs')?.[0] as { collapsedCategories?: string[] } | undefined;
-    assert.deepStrictEqual(plain(payload?.collapsedCategories).sort(), ['Build', '__sleeping__', '__uncategorized__']);
-    assert.strictEqual(wrapFor(harness, 's3').classList.contains('is-category-collapsed'), true, 'the parked row collapses');
-    assert.strictEqual(wrapFor(harness, 's1').classList.contains('is-category-collapsed'), false, 'flat rows never collapse');
-    assert.strictEqual(sleepingHeader().getAttribute('aria-expanded'), 'false');
-
-    // Expanding again restores the row and persists the set with the bucket removed.
-    sleepingHeader().dispatch('click', {});
-    await flush();
-    assert.strictEqual(wrapFor(harness, 's3').classList.contains('is-category-collapsed'), false);
-    const restored = lastArgs(harness, 'setTerminalTabPrefs')?.[0] as { collapsedCategories?: string[] } | undefined;
-    assert.deepStrictEqual(plain(restored?.collapsedCategories).sort(), ['Build', '__uncategorized__']);
+    assert.strictEqual(countCalls(harness, 'setTerminalTabPrefs'), 0, 'picking a section writes no prefs');
+    assert.strictEqual(harness.getActiveId(), 's3', 'the click opens the bucket\'s tab');
+    assert.deepStrictEqual(stripIds(harness), ['s3'], 'the strip now shows the parked tab alone');
+    assert.strictEqual(sleepingHeader().classList.contains('is-strip-selected'), true);
+    assert.strictEqual(sleepingHeader().getAttribute('aria-current'), 'true', 'the picked section reports the selection');
+    assert.strictEqual(sleepingHeader().getAttribute('aria-expanded'), null, 'a strip header has no fold to report');
   });
 
   it('ignores the persisted collapsed categories on boot', async () => {
@@ -290,7 +304,7 @@ describe('Renderer terminal tab categories', () => {
       { id: 's2', name: 'Two', state: 'running' },
       { id: 's3', name: 'Three', state: 'sleeping', buffer: 'zzz' },
     ];
-    seed(harness, list, 's1');
+    seedRows(harness, list, 's1');
     harness.renderTabs();
 
     // The only header left is the sleep bucket. A drop on it is a state write that does
@@ -325,7 +339,7 @@ describe('Renderer terminal tab categories', () => {
     const harness = loadStandalone();
     await flush();
     harness.assign("applyTerminalTabLayout('sidebar')");
-    seed(harness, [
+    seedRows(harness, [
       { id: 's1', name: 'One', category: 'Build', state: 'running' },
       { id: 's2', name: 'Two', state: 'running' },
       { id: 's3', name: 'Asleep', state: 'sleeping', buffer: 'zzz' },
@@ -699,20 +713,25 @@ describe('Renderer group header: reachable and operable from the keyboard', () =
     };
     assert.strictEqual(header().getAttribute('role'), 'button');
     assert.strictEqual(header().tabIndex, 0, 'a role="button" nothing can Tab to is unusable');
+    assert.strictEqual(header().querySelector('.terminal-tab-category-count')?.textContent, '1', 'the header counts its tabs');
 
     header().dispatch('keydown', { key: 'Enter', target: header() });
     await flush();
-    assert.strictEqual(header().getAttribute('aria-expanded'), 'false', 'Enter collapses');
-    assert.strictEqual(wrapFor(harness, 'k2').classList.contains('is-category-collapsed'), true, 'the parked row hides');
-    assert.strictEqual(wrapFor(harness, 'k1').classList.contains('is-category-collapsed'), false, 'the live row stays');
+    assert.strictEqual(harness.getActiveId(), 'k2', 'Enter picks the section and opens its tab');
+    assert.deepStrictEqual(stripIds(harness), ['k2']);
+    assert.strictEqual(header().getAttribute('aria-current'), 'true', 'picking selects, it never folds');
 
-    header().dispatch('keydown', { key: ' ', target: header() });
+    // Space on the other section answers the same way.
+    const liveHeader = headers(harness).find((el) => el.getAttribute('data-category') === '__uncategorized__')
+      ?? harness.tabsRoot.querySelectorAll('.terminal-tab-category-header').find((el) => el.getAttribute('data-group-kind') === 'shell');
+    assert.ok(liveHeader, 'the flat group keeps a caption of its own in the strip layout');
+    liveHeader.dispatch('keydown', { key: ' ', target: liveHeader });
     await flush();
-    assert.strictEqual(header().getAttribute('aria-expanded'), 'true', 'Space expands again');
-    assert.strictEqual(wrapFor(harness, 'k2').classList.contains('is-category-collapsed'), false);
+    assert.strictEqual(harness.getActiveId(), 'k1', 'Space picks the section too');
+    assert.deepStrictEqual(stripIds(harness), ['k1']);
   });
 
-  it('does not collapse when Enter was aimed at a control inside it', async () => {
+  it('does not pick the section when Enter was aimed at a control inside it', async () => {
     // The surviving managed headers are the manager's project sections: they carry
     // inner controls, so the target guard is proven there.
     const harness = loadStandalone({
@@ -723,27 +742,31 @@ describe('Renderer group header: reachable and operable from the keyboard', () =
       },
     });
     await flush();
-    const list = [{ id: 'r1', name: 'X', state: 'running', ownerKey: 'project:p1', folderKey: 'e:\\work\\x', folderLabel: 'x', folderPath: 'E:\\Work\\x' }];
+    const list = [
+      { id: 'r1', name: 'X', state: 'running', ownerKey: 'project:p1', folderKey: 'e:\\work\\x', folderLabel: 'x', folderPath: 'E:\\Work\\x' },
+      { id: 'r2', name: 'Y', state: 'running', ownerKey: 'project:p2', folderKey: 'e:\\work\\y', folderLabel: 'y', folderPath: 'E:\\Work\\y' },
+    ];
     seed(harness, list, 'r1');
     harness.renderTabs();
 
-    const header = headers(harness).find((el) => el.getAttribute('data-group-kind') === 'project');
+    const header = headers(harness).find((el) => el.getAttribute('data-category') === 'project:p2');
     assert.ok(header, 'the project section header must render');
     const star = header.querySelector('[data-role="project-star"]');
     assert.ok(star, 'the header must carry an inner control');
     // The keydown still bubbles to the header, but a bubbled Enter belongs to the control
-    // that has focus, not to the collapse underneath it.
+    // that has focus, not to the section pick underneath it.
     header.dispatch('keydown', { key: 'Enter', target: star });
     await flush();
 
+    assert.strictEqual(harness.getActiveId(), 'r1', 'the section must not be picked');
     assert.strictEqual(header.getAttribute('aria-current'), null, 'the section must stay unselected');
 
-    // The same key aimed at the header itself does collapse — the guard is about the
+    // The same key aimed at the header itself does pick it — the guard is about the
     // target, not the key.
     header.dispatch('keydown', { key: 'Enter', target: header });
     await flush();
-    assert.strictEqual(header.getAttribute('aria-expanded'), 'false', 'Enter on the header collapses the section');
-    assert.strictEqual(wrapFor(harness, 'r1').classList.contains('is-category-collapsed'), true);
+    assert.strictEqual(harness.getActiveId(), 'r2', 'Enter on the header opens the section\'s tab');
+    assert.deepStrictEqual(stripIds(harness), ['r2']);
   });
 });
 
@@ -931,7 +954,7 @@ describe('Renderer group management: create and rename as their own operations',
     // paints nothing: the strip is the session order and nothing else.
     assert.deepStrictEqual(categories(harness), ['Zeta', 'Alpha'], 'the stored order survives as data');
     assert.strictEqual(headers(harness).length, 0, 'no group gets a header, empty or not');
-    assert.deepStrictEqual(buckets(harness)['__top__'], ['s1', 's2'], 'the flat list is the session order');
+    assert.deepStrictEqual(stripIds(harness), ['s1', 's2'], 'the flat list is the session order');
   });
 
   it('paints no group affordance anywhere — no header, no rename, no group menu', async () => {
@@ -985,7 +1008,7 @@ describe('Renderer split panes follow the tab that owns them', () => {
     await flush();
     harness.assign("applyTerminalTabLayout('sidebar')");
     // Main creates a pane with no category of its own; the tab it splits still carries one.
-    seed(harness, [
+    seedRows(harness, [
       { id: 's1', name: 'App', category: 'Build', state: 'running' },
       { id: 's2', name: 'App split-1', splitOf: 's1', state: 'running' },
       { id: 's3', name: 'Loose', state: 'running' },
@@ -1003,7 +1026,7 @@ describe('Renderer split panes follow the tab that owns them', () => {
     const harness = loadStandalone();
     await flush();
     harness.assign("applyTerminalTabLayout('sidebar')");
-    seed(harness, [
+    seedRows(harness, [
       { id: 's1', name: 'App', category: 'Build', state: 'running' },
       { id: 's2', name: 'App split-1', splitOf: 's1', state: 'running' },
       { id: 's3', name: 'Other', state: 'running' },
@@ -1030,7 +1053,7 @@ describe('Renderer split panes follow the tab that owns them', () => {
     const harness = loadStandalone();
     await flush();
     harness.assign("applyTerminalTabLayout('sidebar')");
-    seed(harness, [
+    seedRows(harness, [
       { id: 's1', name: 'App', category: 'Build', state: 'running' },
       { id: 's2', name: 'App split-1', splitOf: 's1', state: 'running' },
       { id: 's3', name: 'Other', category: 'Build', state: 'running' },
@@ -1064,7 +1087,7 @@ describe('Renderer split panes follow the tab that owns them', () => {
     const harness = loadStandalone({ contextMenuActions: ['category'] });
     await flush();
     harness.assign("applyTerminalTabLayout('sidebar')");
-    seed(harness, [
+    seedRows(harness, [
       { id: 's1', name: 'App', category: 'Build', state: 'running' },
       { id: 's2', name: 'App split-1', splitOf: 's1', state: 'running' },
     ], 's1');
@@ -1108,7 +1131,7 @@ describe('Renderer sleeping bucket: parked, and returned to the flat list', () =
     const harness = loadStandalone();
     await flush();
     harness.assign("applyTerminalTabLayout('sidebar')");
-    seed(harness, [
+    seedRows(harness, [
       { id: 's1', name: 'Live', category: 'Build', state: 'running' },
       { id: 's2', name: 'Asleep', category: 'Build', state: 'sleeping' },
     ], 's1');
@@ -1124,7 +1147,7 @@ describe('Renderer sleeping bucket: parked, and returned to the flat list', () =
     const harness = loadStandalone();
     await flush();
     harness.assign("applyTerminalTabLayout('sidebar')");
-    seed(harness, [
+    seedRows(harness, [
       { id: 's1', name: 'Parent', category: 'Build', state: 'running' },
       { id: 's2', name: 'Parent split-1', splitOf: 's1', state: 'sleeping' },
     ], 's1');
@@ -1148,7 +1171,7 @@ describe('Renderer sleeping bucket: parked, and returned to the flat list', () =
     // parent is already parked. The pane inherits its bucket from that parent, so without
     // the park-with-parent rule the row is filed as a live tab and shows up as a terminal
     // the user never opened.
-    seed(harness, [
+    seedRows(harness, [
       { id: 's1', name: 'Hapas', state: 'sleeping' },
       { id: 's2', name: 'Terminal split-2', splitOf: 's1', state: 'running' },
     ], 's1');
@@ -1169,7 +1192,7 @@ describe('Renderer sleeping bucket: parked, and returned to the flat list', () =
     const harness = loadStandalone();
     await flush();
     harness.assign("applyTerminalTabLayout('sidebar')");
-    seed(harness, [
+    seedRows(harness, [
       { id: 's1', name: 'Live', category: 'Build', state: 'running' },
       { id: 's2', name: 'Asher', category: 'Deploy', state: 'sleeping' },
     ], 's1');
@@ -1198,7 +1221,7 @@ describe('Renderer sleeping bucket: parked, and returned to the flat list', () =
     const harness = loadStandalone();
     await flush();
     harness.assign("applyTerminalTabLayout('sidebar')");
-    seed(harness, [
+    seedRows(harness, [
       { id: 's1', name: 'Live', category: 'Build', state: 'running' },
       { id: 's2', name: 'Asleep', state: 'sleeping' },
     ], 's1');
@@ -1321,9 +1344,11 @@ describe('Renderer smart tab search', () => {
   });
 
   it('opens the sleep bucket while a parked row matches, and drops the fold state again once the strip is back', async () => {
-    const harness = loadStandalone();
+    const harness = loadStandalone({
+      // The bucket's fold is persisted state; the sidebar header paints it.
+      initialState: { terminalTabPrefs: { layout: 'sidebar', sidebarWidth: 240, collapsedCategories: ['__sleeping__'] } },
+    });
     await flush();
-    harness.assign("applyTerminalTabLayout('sidebar')");
     seed(harness, [
       { id: 's1', name: 'Live', state: 'running' },
       { id: 's2', name: 'Uncommon sleeper', state: 'sleeping', buffer: 'zzz' },
@@ -1334,10 +1359,8 @@ describe('Renderer smart tab search', () => {
       assert.ok(found);
       return found;
     };
-
-    sleeping().dispatch('click', {});
-    await flush();
     assert.strictEqual(sleeping().getAttribute('aria-expanded'), null, 'a strip header reports no fold');
+    assert.deepStrictEqual(visibleIds(harness), ['s1'], 'the strip shows the live tab; the parked one is not in it');
 
     // Hiding the match inside a collapsed bucket would read as a failed search.
     search(harness, 'uncommon');

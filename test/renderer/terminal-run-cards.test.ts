@@ -84,7 +84,7 @@ function runningCard(overrides: Record<string, unknown> = {}): Record<string, un
 }
 
 function wrapFor(harness: StandaloneHarness, sessionId: string): FakeElement {
-  const wrap = harness.tabsRoot.querySelector(`.terminal-tab-wrap[data-session-id="${sessionId}"]`);
+  const wrap = harness.queryWrap(sessionId);
   assert.ok(wrap, `expected a tab wrap for ${sessionId}`);
   return wrap;
 }
@@ -97,11 +97,13 @@ function cardFor(harness: StandaloneHarness, sessionId: string): FakeElement {
 }
 
 describe('Renderer run cards', () => {
+  // The strip holds one project's tabs, so a card is only reachable while its tab's project is shown:
+  // both sessions below belong to one project.
   it('paints one card per pushed run inside its own tab wrap', async () => {
     const harness = await loadManager();
     seed(harness, [
       { id: 's1', name: 'S1', state: 'running', capsuleId: 'capsule-comnieu', ownerKey: 'project:proj-comnieu' },
-      { id: 's2', name: 'S2', state: 'running', capsuleId: 'capsule-phukien', ownerKey: 'project:proj-phukien' },
+      { id: 's2', name: 'S2', state: 'running', capsuleId: 'capsule-phukien', ownerKey: 'project:proj-comnieu' },
     ], 's1');
     harness.renderTabs();
 
@@ -273,7 +275,7 @@ describe('Renderer run cards', () => {
     const harness = await loadManager();
     seed(harness, [
       { id: 's1', name: 'S1', state: 'running', ownerKey: 'project:proj-comnieu' },
-      { id: 's2', name: 'S2', state: 'running', ownerKey: 'project:proj-phukien' },
+      { id: 's2', name: 'S2', state: 'running', ownerKey: 'project:proj-comnieu' },
     ], 's1');
     harness.renderTabs();
     harness.emitRunCardState({ runs: [runningCard({ terminalSessionId: 's2' })] });
