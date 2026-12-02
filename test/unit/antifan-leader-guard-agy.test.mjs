@@ -80,6 +80,24 @@ describe("antifan-leader-guard-agy resilience & bounded I/O", () => {
     assert.equal(res.stdout.trim(), '{"decision":"allow"}');
   });
 
+  test("stdin split across two chunks beyond the idle timeout is still evaluated", async () => {
+    const payload = JSON.stringify({ hookEventName: "PreToolUse", toolCall: { name: "read_file" } });
+    const cut = Math.floor(payload.length / 2);
+    const env = { ...process.env, ANTIFAN_AGY_HOOK_STDIN_TIMEOUT_MS: "1500", ANTIFAN_TERMINAL_SESSION_ID: "" };
+    const child = spawn(process.execPath, [HOOK_SCRIPT], { env, stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "";
+    child.stdout.on("data", (d) => { stdout += d; });
+    child.stdin.write(payload.slice(0, cut));
+    // Idle gap shorter than the timeout but total elapsed longer than a fixed-from-start timer.
+    await new Promise((r) => setTimeout(r, 1000));
+    child.stdin.write(payload.slice(cut, cut + 3));
+    await new Promise((r) => setTimeout(r, 1000));
+    child.stdin.end(payload.slice(cut + 3));
+    const code = await new Promise((r) => child.on("close", r));
+    assert.equal(code, 0);
+    assert.equal(stdout.trim(), '{"decision":"allow"}');
+  });
+
   test("unclosed silent stdin pipe hits internal deadline and exits 0 promptly", async () => {
     const res = await spawnHookAsync(
       [],

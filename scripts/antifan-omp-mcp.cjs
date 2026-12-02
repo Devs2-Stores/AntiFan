@@ -2000,10 +2000,20 @@ let dispatchWs = null;
 let dispatchConnecting = null;
 const pendingDispatchCalls = new Map(); // id -> { ws, transmitted, signedAttachmentId, requestId, idempotencyKey, resolve, reject, timer }
 
+function dispatchSocketHasPendingCall(ws) {
+  for (const entry of pendingDispatchCalls.values()) {
+    if (entry && entry.ws === ws) return true;
+  }
+  return false;
+}
+
+// Half-open only counts while the socket is idle: a main process blocked on heavy work cannot
+// answer a ping, yet a request in flight on that socket has its own deadline.
 function isDispatchSocketStaleHalfOpen(ws) {
   if (!ws || !ws._pingSentAt) return false;
-  const pongTimeoutMs = Math.max(Number(process.env.ANTIFAN_DISPATCH_PONG_TIMEOUT_MS) || 10_000, 100);
-  return Date.now() - ws._pingSentAt > pongTimeoutMs;
+  const pongTimeoutMs = Math.max(Number(process.env.ANTIFAN_DISPATCH_PONG_TIMEOUT_MS) || 30_000, 100);
+  if (Date.now() - ws._pingSentAt <= pongTimeoutMs) return false;
+  return !dispatchSocketHasPendingCall(ws);
 }
 
 function stopDispatchPing(ws) {
@@ -5633,6 +5643,7 @@ module.exports = {
   isHeavyRpcName,
   hasHeavyInFlightRpc,
   isDispatchSocketStaleHalfOpen,
+  pendingDispatchCalls,
   wireDispatchSocket,
   stopDispatchPing,
   shouldPrewarmCoreWorker,

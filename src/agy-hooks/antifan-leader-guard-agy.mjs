@@ -18,6 +18,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const DEFAULT_DATA_ROOT = "E:/Work/.antifan-data";
 const LEADER_DISPATCH_MIN_CHARS = 16;
 const DEFAULT_STDIN_TIMEOUT_MS = 1500;
+const HARD_STDIN_CAP_MS = 8000;
 const DEFAULT_TRANSCRIPT_SCAN_MAX_BYTES = 4 * 1024 * 1024;
 
 export const AGY_ACTIVITY_SCHEMA = "antifan-agy-activity/1";
@@ -198,10 +199,12 @@ async function readStdin(timeoutMs = resolveStdinTimeoutMs(), fallbackEvent = ""
   return await new Promise((resolveInput) => {
     const chunks = [];
     let settled = false;
+    let idleTimer = null;
     const done = () => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      clearTimeout(idleTimer);
+      clearTimeout(hardTimer);
       process.stdin.off("data", onData);
       process.stdin.off("end", done);
       process.stdin.off("close", done);
@@ -215,10 +218,16 @@ async function readStdin(timeoutMs = resolveStdinTimeoutMs(), fallbackEvent = ""
       const raw = Buffer.concat(chunks).toString("utf8");
       resolveInput(parseHookPayload(raw, fallbackEvent));
     };
+    const armIdle = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(done, timeoutMs);
+    };
     const onData = (chunk) => {
       chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
+      armIdle();
     };
-    const timer = setTimeout(done, timeoutMs);
+    const hardTimer = setTimeout(done, Math.max(timeoutMs, HARD_STDIN_CAP_MS));
+    armIdle();
     process.stdin.on("data", onData);
     process.stdin.once("end", done);
     process.stdin.once("close", done);

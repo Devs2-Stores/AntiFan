@@ -331,6 +331,25 @@ test('dispatch socket keepalive detects stale half-open sockets and terminates t
   }
 });
 
+test('dispatch socket with a request in flight survives a missed pong, idle one does not', () => {
+  const prev = process.env.ANTIFAN_DISPATCH_PONG_TIMEOUT_MS;
+  process.env.ANTIFAN_DISPATCH_PONG_TIMEOUT_MS = '120';
+  const ws = { readyState: 1, _pingSentAt: Date.now() - 500 };
+  try {
+    assert.equal(proxyMod.isDispatchSocketStaleHalfOpen(ws), true, 'idle socket past pong deadline is half-open');
+    proxyMod.pendingDispatchCalls.set('inflight-test', { ws });
+    assert.equal(proxyMod.isDispatchSocketStaleHalfOpen(ws), false, 'in-flight request keeps the socket alive');
+    proxyMod.pendingDispatchCalls.delete('inflight-test');
+    assert.equal(proxyMod.isDispatchSocketStaleHalfOpen(ws), true);
+    delete process.env.ANTIFAN_DISPATCH_PONG_TIMEOUT_MS;
+    assert.equal(proxyMod.isDispatchSocketStaleHalfOpen({ _pingSentAt: Date.now() - 20_000 }), false, 'default pong timeout is 30s');
+  } finally {
+    proxyMod.pendingDispatchCalls.delete('inflight-test');
+    if (prev === undefined) delete process.env.ANTIFAN_DISPATCH_PONG_TIMEOUT_MS;
+    else process.env.ANTIFAN_DISPATCH_PONG_TIMEOUT_MS = prev;
+  }
+});
+
 test('tryReuseLiveAttachment retries once after a transient renew timeout and falls back immediately on 4001 auth refusal', async () => {
   let renewAttempts = 0;
   let challengeCalls = 0;
