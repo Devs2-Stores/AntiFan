@@ -7,6 +7,8 @@ import { TabAutomationHost } from '../../src/main/browser/tab-automation-host';
 import { SemanticRefRegistry } from '../../src/main/browser/semantic-ref-registry';
 import { CapabilityError } from '../../src/shared/control-plane-contracts';
 import { TabDevToolsHost } from '../../src/main/browser/tab-devtools-host';
+import { normalizeFileUploadParams } from '../../src/main/tools/browser-capabilities';
+import { validateAuthorizedWorkspaceRoot } from '../../src/main/browser/workspace-resolver';
 
 describe('TabAutomationHost: Upload & Drag-Drop Automation Security & CDP Parity', () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-upload-drop-'));
@@ -78,6 +80,9 @@ describe('TabAutomationHost: Upload & Drag-Drop Automation Security & CDP Parity
               },
             },
           };
+        }
+        if (method === 'Runtime.evaluate' && String(params?.expression || '').includes('#missing-input')) {
+          return { result: {} };
         }
         if (method === 'Runtime.evaluate') {
           return { result: { objectId: 'obj-file-input-42' } };
@@ -336,5 +341,130 @@ describe('TabAutomationHost: Upload & Drag-Drop Automation Security & CDP Parity
     const callFnCmd = cdpCommandsSent.find((c) => c.method === 'Runtime.callFunctionOn');
     assert.ok(callFnCmd, 'Must invoke Runtime.callFunctionOn on the exact resolved objectId');
     assert.strictEqual((callFnCmd.params as any).objectId, 'obj-file-input-42');
+  });
+
+  it('10. uploadFileInput accepts single-string filePaths, relative paths, Windows slashes and file:// URIs', async () => {
+    const { host, cdpCommandsSent } = createHarness({ workspaceRoot: tmpRoot });
+
+    const singleRes = await host.uploadFileInput({ refOrSelector: 'input[type="file"]', filePaths: testFile1 });
+    assert.strictEqual(singleRes.success, true);
+    assert.strictEqual(singleRes.uploadedCount, 1);
+
+    const relRes = await host.uploadFileInput('input[type="file"]', ['sub/doc.pdf']);
+    assert.strictEqual(relRes.success, true);
+    assert.strictEqual(relRes.uploadedCount, 1);
+    const relCmd = cdpCommandsSent.filter((c) => c.method === 'DOM.setFileInputFiles').at(-1);
+    assert.deepStrictEqual((relCmd?.params as any).files, [fs.realpathSync(testFile2)]);
+
+    const uriPath = `file:///${testFile1.replace(/\\/g, '/').replace(/^\/+/, '')}`;
+    const uriRes = await host.uploadFileInput('input[type="file"]', [uriPath]);
+    assert.strictEqual(uriRes.success, true);
+    const uriCmd = cdpCommandsSent.filter((c) => c.method === 'DOM.setFileInputFiles').at(-1);
+    assert.deepStrictEqual((uriCmd?.params as any).files, [fs.realpathSync(testFile1)]);
+
+    await assert.rejects(
+      async () => host.uploadFileInput('input[type="file"]', ['E:\temp\a.png']),
+      (err: unknown) => err instanceof CapabilityError
+        && err.code === 'INVALID_ARGUMENT'
+        && /control character|backslash/i.test(err.message)
+    );
+  });
+
+  it('11. REF_NOT_FOUND and REF_STALE on uploadFileInput guide caller to re-snapshot or use CSS/viaFileChooser', async () => {
+    const { host, registry } = createHarness({ workspaceRoot: tmpRoot });
+
+    // Missing semantic ref
+    await assert.rejects(
+      async () => host.uploadFileInput('@e999', [testFile1]),
+      (err: unknown) => err instanceof CapabilityError
+        && err.code === 'REF_NOT_FOUND'
+        && /anti\.inspect\.snapshot/.test(err.message)
+        && typeof err.details?.recovery === 'string'
+    );
+
+    // Missing CSS selector element
+    await assert.rejects(
+      async () => host.uploadFileInput('#missing-input', [testFile1]),
+      (err: unknown) => err instanceof CapabilityError
+        && err.code === 'REF_NOT_FOUND'
+        && /anti\.inspect\.snapshot/.test(err.message)
+        && /viaFileChooser/.test(err.message)
+    );
+
+    // Stale ref (snapshot taken on old generation 0, current generation is 1)
+    const collection = registry.beginCollection({
+      tabId: 'tab-1',
+      paneId: 'desktop',
+      browserEpoch: 1,
+      documentGeneration: 0,
+      documentUrl: 'https://example.com/products/test',
+    });
+    registry.publishSnapshot({
+      tabId: 'tab-1',
+      paneId: 'desktop',
+      nonce: collection.nonce,
+      sequence: collection.sequence,
+      browserEpoch: 1,
+      documentGeneration: 0,
+      documentUrl: 'https://example.com/products/test',
+      rawDescriptors: [{
+        id: 'old-input',
+        role: 'textbox',
+        label: 'Old',
+        path: [{ kind: 'dom', index: 0, tag: 'input', id: 'old-input' }],
+        rect: { x: 0, y: 0, width: 10, height: 10, centerX: 5, centerY: 5 },
+        fingerprint: { tag: 'input', id: 'old-input' },
+      }],
+    });
+    await assert.rejects(
+      async () => host.uploadFileInput('@e1', [testFile1]),
+      (err: unknown) => err instanceof CapabilityError
+        && err.code === 'REF_STALE'
+        && /anti\.inspect\.snapshot/.test(err.message)
+    );
+  });
+
+  it('12. Authoritative bound workspaceRoot succeeds outside AUTHORIZED_WORKSPACE_ROOTS; untrusted explicit workspaceRoot explains roots and recovery in message', async () => {
+    const { host } = createHarness({ workspaceRoot: undefined });
+
+    // Authoritative workspaceRoot (resolved from session workspaceRegistry) is trusted without false-positive OUTSIDE_WORKSPACE
+    const authRes = await host.uploadFileInput({
+      refOrSelector: 'input[type="file"]',
+      filePaths: [testFile1],
+      workspaceRoot: tmpRoot,
+      workspaceRootAuthoritative: true,
+    });
+    assert.strictEqual(authRes.success, true);
+    assert.strictEqual(authRes.uploadedCount, 1);
+
+    // Untrusted caller-supplied workspaceRoot outside authorized roots is still refused with clear roots + recovery in message
+    const authorizedDir = path.join(tmpRoot, 'sub');
+    assert.throws(
+      () => validateAuthorizedWorkspaceRoot(os.tmpdir(), [authorizedDir], { filePath: testFile1 }),
+      (err: unknown) => err instanceof CapabilityError
+        && err.code === 'OUTSIDE_WORKSPACE'
+        && err.message.includes(authorizedDir)
+        && /Omit workspaceRoot/.test(err.message)
+        && /copy the file/.test(err.message)
+    );
+  });
+
+  it('13. normalizeFileUploadParams handles aliases, single strings, Windows paths, and actionable INVALID_ARGUMENT errors', () => {
+    assert.deepStrictEqual(
+      normalizeFileUploadParams({ selector: ' #up ', file: 'E:\\Work\\\\img\\a.png', viaFileChooser: true }),
+      { refOrSelector: '#up', filePaths: ['E:/Work/img/a.png'], viaFileChooser: true }
+    );
+    assert.deepStrictEqual(
+      normalizeFileUploadParams({ ref: '@e3', paths: 'file:///E:/Work/my%20pic.png' }),
+      { refOrSelector: '@e3', filePaths: ['E:/Work/my pic.png'] }
+    );
+    assert.throws(
+      () => normalizeFileUploadParams({ refOrSelector: '#up', filePaths: ['E:\temp\a.png'] }),
+      (err: unknown) => err instanceof CapabilityError && err.code === 'INVALID_ARGUMENT' && /backslash|control character/i.test(err.message) && /Example:/.test(err.message)
+    );
+    assert.throws(
+      () => normalizeFileUploadParams({ refOrSelector: '#up', filePaths: ['E:/a.png'], viaFileChooser: 'yes' }),
+      (err: unknown) => err instanceof CapabilityError && err.code === 'INVALID_ARGUMENT' && /viaFileChooser/.test(err.message) && /Example:/.test(err.message)
+    );
   });
 });

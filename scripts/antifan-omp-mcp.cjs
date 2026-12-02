@@ -3426,13 +3426,14 @@ async function probeCatalogueOnce() {
 // one. Every applied alias is reported back as `aliasApplied`.
 const SESSION_ID_ALIASES = [['id', 'sessionId', 'string', []], ['terminal', 'sessionId', 'string', []], ['terminalId', 'sessionId', 'string', []], ['session', 'sessionId', 'string', []]];
 const FILE_TARGET_ALIASES = [['files', 'filePaths', 'string[]', []], ['paths', 'filePaths', 'string[]', []], ['ref', 'refOrSelector', 'string', []], ['selector', 'refOrSelector', 'string', []]];
+const FILE_UPLOAD_ALIASES = [['files', 'filePaths', 'string|string[]', []], ['paths', 'filePaths', 'string|string[]', []], ['ref', 'refOrSelector', 'string', []], ['selector', 'refOrSelector', 'string', []]];
 // submit is deliberately not aliased onto anything: it would change what is typed into the PTY.
 const PARAMETER_ALIASES = Object.freeze({
   'terminal.write': [...SESSION_ID_ALIASES, ['text', 'input', 'string', ['key', 'keys', 'message']]],
   'terminal.close': SESSION_ID_ALIASES,
   'terminal.resize': SESSION_ID_ALIASES,
   'terminal.wait': SESSION_ID_ALIASES.map(([from, to, kind]) => [from, to, kind, ['sessionIds']]),
-  'anti.agent.file_upload': FILE_TARGET_ALIASES,
+  'anti.agent.file_upload': FILE_UPLOAD_ALIASES,
   'anti.agent.drop': FILE_TARGET_ALIASES,
   'anti.agent.set_control': ['checked', 'desired', 'expected', 'value', 'on'].map((from) => [from, 'state', 'boolean|string', []]),
 });
@@ -3446,6 +3447,10 @@ function hasAliasTarget(value, kind) {
   return usableAliasValue(value);
 }
 function aliasSourceOfKind(value, kind) {
+  if (kind === 'string|string[]') {
+    if (typeof value === 'string') return value.trim() !== '';
+    return Array.isArray(value) && value.length > 0 && value.every((item) => typeof item === 'string' && item.trim() !== '');
+  }
   if (kind === 'string[]') return Array.isArray(value) && value.length > 0 && value.every((item) => typeof item === 'string' && item.trim() !== '');
   if (kind === 'boolean|string') return hasAliasTarget(value, kind);
   return typeof value === 'string' && value.trim() !== '';
@@ -3638,9 +3643,71 @@ function normalizeAwaitCdnSyncArgs(next, applied) {
     }
   }
 }
+const FILE_UPLOAD_EXTRA_PATH_ALIASES = ['filePath', 'path', 'file'];
+const FILE_UPLOAD_KNOWN_FIELDS = new Set([
+  'refOrSelector', 'filePaths', 'viaFileChooser', 'workspaceRoot', 'tabId', 'paneId',
+  'files', 'paths', 'filePath', 'path', 'file', 'ref', 'selector',
+  'callerRequestId', 'idempotencyKey', 'requestId',
+]);
+const CONTROL_CHAR_RE = /[\x00-\x1f]/;
+function normalizeUploadPathString(raw) {
+  const trimmed = raw.trim();
+  if (CONTROL_CHAR_RE.test(trimmed)) return trimmed;
+  let value = trimmed;
+  if (/^file:\/\//i.test(value)) {
+    value = value.replace(/^file:\/\//i, '');
+    if (/^localhost\//i.test(value)) value = value.slice('localhost'.length);
+    if (/^\/[a-zA-Z]:[\\/]/.test(value)) value = value.slice(1);
+    try {
+      value = decodeURIComponent(value);
+    } catch {}
+  }
+  const isUnc = /^\\\\|^\/\//.test(value);
+  value = value.replace(/\\/g, '/').replace(/\/+/g, '/');
+  if (isUnc && !value.startsWith('//')) value = '/' + value;
+  return value;
+}
+function normalizeFileUploadArgs(next, applied) {
+  if (!usableAliasValue(next.filePaths)) {
+    for (const field of FILE_UPLOAD_EXTRA_PATH_ALIASES) {
+      const value = next[field];
+      if (aliasSourceOfKind(value, 'string|string[]')) {
+        next.filePaths = typeof value === 'string' ? [value] : [...value];
+        delete next[field];
+        applied.push({ from: field, to: 'filePaths' });
+        break;
+      }
+    }
+  }
+  if (typeof next.refOrSelector === 'string') {
+    const trimmed = next.refOrSelector.trim();
+    if (trimmed !== '' && trimmed !== next.refOrSelector) {
+      next.refOrSelector = trimmed;
+      applied.push({ from: 'refOrSelector(trimmed)', to: 'refOrSelector' });
+    }
+  }
+  if (typeof next.filePaths === 'string' && next.filePaths.trim() !== '') {
+    next.filePaths = [next.filePaths];
+    applied.push({ from: 'filePaths(string)', to: 'filePaths(array)' });
+  }
+  if (Array.isArray(next.filePaths) && next.filePaths.length > 0) {
+    let changed = false;
+    const normalizedList = next.filePaths.map((item, index) => {
+      if (typeof item !== 'string' || item.trim() === '' || CONTROL_CHAR_RE.test(item)) return item;
+      const norm = normalizeUploadPathString(item);
+      if (norm !== item) {
+        changed = true;
+        applied.push({ from: 'filePaths[' + index + ']', to: norm });
+      }
+      return norm;
+    });
+    if (changed) next.filePaths = normalizedList;
+  }
+}
 const VALUE_NORMALIZERS = (() => {
   const table = {
     'terminal.write': [normalizeTerminalKeys],
+    'anti.agent.file_upload': [normalizeFileUploadArgs],
     'anti.browser.navigate': [valueSpellingNormalizer('waitUntil', WAIT_UNTIL_SPELLINGS)],
     'browser.wait': [valueSpellingNormalizer('condition', WAIT_CONDITION_SPELLINGS), valueSpellingNormalizer('type', WAIT_CONDITION_SPELLINGS), normalizeWaitDuration],
     'anti.inspect.responsive_matrix': [normalizeCustomBreakpoints],
@@ -3750,7 +3817,7 @@ function coreAcceptedFieldsNote(method, row, params) {
     (unknown.length > 0 ? 'Not accepted: ' + unknown.join(', ') + '. ' : '');
 }
 const CAPABILITY_ERROR_HINTS = Object.freeze({
-  'anti.agent.file_upload': 'Hint: pass filePaths: string[] (non-empty array of local file paths; aliases: files, paths) and refOrSelector (aliases: ref, selector).',
+  'anti.agent.file_upload': 'Hint: pass filePaths: string[] or a single path string (aliases: files, paths, filePath, path, file) and refOrSelector (aliases: ref, selector). Use forward slashes (E:/...) or doubled backslashes (E:\\\\...) on Windows.',
   'terminal.write':
     'Hint: pass sessionId (aliases: id, terminal, terminalId, session, session_id, terminal_id, paneId) and one of: ' +
     'message for an OMP pane ({"sessionId":"<id>","message":"your instruction"}), ' +
@@ -3799,18 +3866,84 @@ async function invokeResolved(method, params = {}, callerRequestId, meta) {
   if (missingRequiredEarly.length > 0) {
     const example = exampleCallFor(advertisedDef);
     const hint = CAPABILITY_ERROR_HINTS[method] ? `${CAPABILITY_ERROR_HINTS[method]} ` : '';
+    const unrecognizedNote = method === 'anti.agent.file_upload'
+      ? (() => {
+        const unknown = Object.keys(params || {}).filter((field) => !FILE_UPLOAD_KNOWN_FIELDS.has(field) && params[field] !== undefined);
+        return unknown.length > 0 ? `Unrecognized field(s): ${unknown.join(', ')}. ` : '';
+      })()
+      : '';
     throw new Error(JSON.stringify({
       code: 'INVALID_ARGUMENT',
       message: `Capability '${method}' requires ${missingRequiredEarly.join(', ')}, and this call supplied no usable value for ${missingRequiredEarly.length === 1 ? 'it' : 'them'}. ` +
         'The field is refused rather than defaulted, because a default would act on a target the caller never named. ' +
         coreAcceptedFieldsNote(method, advertisedDef, params) +
+        unrecognizedNote +
         hint +
         `Supply ${missingRequiredEarly.length === 1 ? 'the field' : 'the fields'} explicitly and retry.` +
         (example ? ` Example: ${example}` : ''),
       details: { capability: method, missing: missingRequiredEarly },
     }));
   }
-  if ((method === 'anti.agent.file_upload' || method === 'anti.agent.drop') && 'filePaths' in params) {
+  if (method === 'anti.agent.file_upload') {
+    const example = exampleCallFor(advertisedDef);
+    const hint = CAPABILITY_ERROR_HINTS[method] ? `${CAPABILITY_ERROR_HINTS[method]} ` : '';
+    const exampleSuffix = example ? ` Example: ${example}` : '';
+    if (typeof params.refOrSelector !== 'string' || params.refOrSelector.trim() === '') {
+      throw new Error(JSON.stringify({
+        code: 'INVALID_ARGUMENT',
+        message: `Capability '${method}' requires 'refOrSelector' to be a non-empty string (received ${typeof params.refOrSelector}). ${hint.trimEnd()}${exampleSuffix}`,
+        details: { capability: method, invalid: ['refOrSelector'] },
+      }));
+    }
+    const fp = params.filePaths;
+    if (!Array.isArray(fp) || fp.length === 0) {
+      const received = Array.isArray(fp) ? 'empty array' : typeof fp;
+      throw new Error(JSON.stringify({
+        code: 'INVALID_ARGUMENT',
+        message: `Capability '${method}' requires 'filePaths' to be a non-empty path string or string[] (received ${received}). ${hint.trimEnd()}${exampleSuffix}`,
+        details: { capability: method, invalid: ['filePaths'] },
+      }));
+    }
+    for (let i = 0; i < fp.length; i++) {
+      const item = fp[i];
+      if (typeof item !== 'string' || item.trim() === '') {
+        const desc = typeof item === 'string' ? 'empty string' : typeof item;
+        throw new Error(JSON.stringify({
+          code: 'INVALID_ARGUMENT',
+          message: `Capability '${method}' requires every entry in 'filePaths' to be a non-empty string (filePaths[${i}] is ${desc}). ${hint.trimEnd()}${exampleSuffix}`,
+          details: { capability: method, invalid: ['filePaths'] },
+        }));
+      }
+      if (CONTROL_CHAR_RE.test(item)) {
+        throw new Error(JSON.stringify({
+          code: 'INVALID_ARGUMENT',
+          message: `Capability '${method}' rejected 'filePaths[${i}]': path contains a control character (likely an unescaped Windows backslash such as \\t, \\n, \\r, \\b, or \\f). Use forward slashes (E:/...) or doubled backslashes (E:\\\\...).${exampleSuffix}`,
+          details: { capability: method, invalid: ['filePaths'] },
+        }));
+      }
+    }
+    if (params.viaFileChooser !== undefined && typeof params.viaFileChooser !== 'boolean') {
+      throw new Error(JSON.stringify({
+        code: 'INVALID_ARGUMENT',
+        message: `Capability '${method}' requires 'viaFileChooser' to be a boolean (received ${typeof params.viaFileChooser}).${exampleSuffix}`,
+        details: { capability: method, invalid: ['viaFileChooser'] },
+      }));
+    }
+    if (params.workspaceRoot !== undefined && (typeof params.workspaceRoot !== 'string' || params.workspaceRoot.trim() === '')) {
+      throw new Error(JSON.stringify({
+        code: 'INVALID_ARGUMENT',
+        message: `Capability '${method}' requires 'workspaceRoot' to be a non-empty string.${exampleSuffix}`,
+        details: { capability: method, invalid: ['workspaceRoot'] },
+      }));
+    }
+    if (params.paneId !== undefined && params.paneId !== 'desktop' && params.paneId !== 'mobile') {
+      throw new Error(JSON.stringify({
+        code: 'INVALID_ARGUMENT',
+        message: `Capability '${method}' requires 'paneId' to be 'desktop' or 'mobile'.${exampleSuffix}`,
+        details: { capability: method, invalid: ['paneId'] },
+      }));
+    }
+  } else if (method === 'anti.agent.drop' && 'filePaths' in params) {
     const fp = params.filePaths;
     const validFilePaths = Array.isArray(fp) && fp.length > 0 && fp.every((item) => typeof item === 'string' && item.trim().length > 0);
     if (!validFilePaths) {
@@ -4864,6 +4997,12 @@ const PUBLISH_RELAXATIONS = (() => {
     'anti.browser.navigate': { waitUntil: openEnum('networkidle->load, none->commit') },
     'browser.wait': waitFields,
     'anti.browser.wait': waitFields,
+    'anti.agent.file_upload': {
+      filePaths: (spec) => ({
+        anyOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
+        ...(spec.description ? { description: spec.description } : {}),
+      }),
+    },
     'anti.agent.sequence': {
       steps: () => ({ type: 'array', items: { type: 'object' }, description: 'Alias of actions (same step schema)' }),
     },
@@ -4878,6 +5017,7 @@ const PUBLISH_RELAXATIONS = (() => {
   return Object.freeze(table);
 })();
 function aliasPropertySpec(kind) {
+  if (kind === 'string|string[]') return { anyOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] };
   if (kind === 'string[]') return { type: 'array', items: { type: 'string' } };
   if (kind === 'boolean|string') return { anyOf: [{ type: 'boolean' }, { type: 'string' }] };
   return { type: 'string' };
@@ -4892,6 +5032,9 @@ const SAFE_TOOL_NAME_TO_CANONICAL = (() => {
     const safe = name.replace(/\./g, '_');
     if (safe !== name && !map.has(safe)) map.set(safe, name);
   }
+  // Common shortened spellings agents guess for file upload.
+  if (!map.has('anti_file_upload')) map.set('anti_file_upload', 'anti.agent.file_upload');
+  if (!map.has('anti.file_upload')) map.set('anti.file_upload', 'anti.agent.file_upload');
   return map;
 })();
 
