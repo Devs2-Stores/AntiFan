@@ -570,8 +570,12 @@ export class AttachmentRegistry {
     throw lastErr;
   }
 
-  private evictPrunedRecordFromMemory(record: ExecutionAttachmentRecord): void {
+  private evictPrunedRecordFromMemory(record: ExecutionAttachmentRecord, now: number): void {
     const id = record.id;
+    const wasLive = record.state === 'active' || record.state === 'suspended';
+    if (record.secretHash && !this.retiredSecretVerifiers.has(record.secretHash)) {
+      this.retiredSecretVerifiers.set(record.secretHash, now);
+    }
     this.clearSuspendedTimer(id);
     this.inFlightRpcCounts.delete(id);
     this.lastTtlWindowMs.delete(id);
@@ -598,6 +602,9 @@ export class AttachmentRegistry {
       }
     }
     this.records.delete(id);
+    if (wasLive) {
+      this.notifyDispose({ ...record, state: 'expired' });
+    }
   }
 
   private async persistRetiredSecretLedger(ledgerPath: string): Promise<void> {
@@ -689,7 +696,10 @@ export class AttachmentRegistry {
       this.uncompactedFramesCount = 0;
       this.nextCompactionAllowedAt = 0;
       for (const pruned of prunedRecords) {
-        this.evictPrunedRecordFromMemory(pruned);
+        this.evictPrunedRecordFromMemory(pruned, now);
+      }
+      if (prunedRecords.length > 0 && this.dataRoot) {
+        await this.persistRetiredSecretLedger(path.join(this.dataRoot, RETIRED_SECRET_LEDGER_FILE));
       }
       this.lastPersistedAtMs.clear();
       for (const id of persistedIds) {
@@ -728,6 +738,15 @@ export class AttachmentRegistry {
     await fs.promises.appendFile(filePath, line, 'utf8');
     this.lastPersistedAtMs.set(record.id, Date.now());
     this.uncompactedFramesCount++;
+  }
+
+  /**
+   * Runs bounded auto-compaction strictly AFTER the caller has committed the WAL frame
+   * into in-memory maps, while still inside `mutationLock`. Running compaction inside
+   * `appendPersistenceFrameUnlocked` would rebuild the JSONL file from pre-commit maps
+   * and drop or revert the 500th frame on disk.
+   */
+  private async maybeAutoCompactUnlocked(): Promise<void> {
     if (this.uncompactedFramesCount >= 500 && Date.now() >= this.nextCompactionAllowedAt) {
       await this.compactAttachmentsUnlocked();
     }
@@ -860,6 +879,7 @@ export class AttachmentRegistry {
         this.attemptIndex.set(validAttemptId, new Set());
       }
       this.attemptIndex.get(validAttemptId)!.add(attachmentId);
+      await this.maybeAutoCompactUnlocked();
 
       const launch: McpAttachmentLaunch = {
         attachmentId,
@@ -971,6 +991,7 @@ export class AttachmentRegistry {
         }
       }
       this.revisionHistoryByAttachment.set(attachmentId, history);
+      await this.maybeAutoCompactUnlocked();
       return nextRev;
     });
   }
@@ -1795,6 +1816,7 @@ export class AttachmentRegistry {
         }
         conns.add(options.connectionId);
       }
+      await this.maybeAutoCompactUnlocked();
       // The renewal is the holder's one authenticated read of its own attachment, so it also
       // reports the revision currently active for it: a rotation whose reply never reached the
       // holder (a lost socket, or a second process sharing the attachment) otherwise leaves it
@@ -1821,6 +1843,7 @@ export class AttachmentRegistry {
       await this.appendPersistenceFrameUnlocked(candidateRecord, existingRevisions);
       this.records.set(attachmentId, candidateRecord);
       this.notifyDispose(candidateRecord);
+      await this.maybeAutoCompactUnlocked();
     }
   }
 
@@ -2100,6 +2123,7 @@ export class AttachmentRegistry {
           this.connectionIndex.delete(record.id);
           this.notifyDispose(candidateRecord);
           expired.push(record.id);
+          await this.maybeAutoCompactUnlocked();
           continue;
         }
         const boundPid = record.boundPid;

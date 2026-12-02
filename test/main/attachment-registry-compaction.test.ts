@@ -167,4 +167,54 @@ describe('AttachmentRegistry compaction serialization, retry backoff, and memory
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('preserves the 500th frame on disk across issue, revision rotation, and revoke when auto-compaction succeeds', async () => {
+    const dir = makeTempDir('antifan-att-500th-');
+    const registry = new AttachmentRegistry(undefined, dir);
+    const replayed = new AttachmentRegistry(undefined, dir);
+    try {
+      const projectId = makeControlPlaneId('project');
+      const workspaceId = makeControlPlaneId('workspace');
+      const lease = issueRuntimeLease(projectId, workspaceId);
+
+      // 1. Trigger auto-compaction on issueAttachment (500th frame)
+      (registry as unknown as { uncompactedFramesCount: number }).uncompactedFramesCount = 499;
+      const issued = await registry.issueAttachment(
+        makeControlPlaneId('run'),
+        makeControlPlaneId('attempt'),
+        projectId,
+        workspaceId,
+        { backendId: 'mcp', grant: 'write', lease, leaseToken: lease.token }
+      );
+
+      // 2. Trigger auto-compaction on rotateAuthorityRevision (500th frame)
+      (registry as unknown as { uncompactedFramesCount: number }).uncompactedFramesCount = 499;
+      const rotatedRev = await registry.rotateAuthorityRevision(issued.record.id, { documentGeneration: 2 });
+
+      // 3. Issue a second attachment and trigger auto-compaction on revokeAttachment (500th frame)
+      const toRevoke = await registry.issueAttachment(
+        makeControlPlaneId('run'),
+        makeControlPlaneId('attempt'),
+        projectId,
+        workspaceId,
+        { backendId: 'mcp', grant: 'write', lease, leaseToken: lease.token }
+      );
+      (registry as unknown as { uncompactedFramesCount: number }).uncompactedFramesCount = 499;
+      await registry.revokeAttachment(toRevoke.record.id);
+
+      // Replay from disk into a fresh registry to prove none of the 500th frames were lost or reverted
+      await replayed.initialize();
+      const reloadedIssued = replayed.getRecord(issued.record.id);
+      assert.ok(reloadedIssued, '500th-frame issueAttachment must survive auto-compaction on disk');
+      assert.equal(reloadedIssued.authorityRevision, rotatedRev, '500th-frame revision rotation must survive auto-compaction');
+
+      const reloadedRevoked = replayed.getRecord(toRevoke.record.id);
+      assert.ok(reloadedRevoked);
+      assert.equal(reloadedRevoked.state, 'revoked', '500th-frame revocation must not resurrect as active on disk');
+    } finally {
+      replayed.dispose();
+      registry.dispose();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
