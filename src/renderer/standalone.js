@@ -7458,6 +7458,7 @@ function activateTabLocally(targetId) {
   if (!targetId) return;
   const resolvedId = findSession(targetId)?.splitOf || targetId;
   clearWebSelection();
+  closeAutomationsTab(true);
   if (resolvedId === activeId) return;
   activeId = resolvedId;
   forEachTabWrap((el) => {
@@ -9442,6 +9443,8 @@ function refreshManagerHubButtons() {
   if (newMenuBuilt) syncNewMenuToggle();
   const boardBtn = document.getElementById('btnLeaderBoard');
   if (boardBtn) boardBtn.style.display = isSharedManagerShell() ? '' : 'none';
+  const autoTabBtn = document.getElementById('btnAutomationsTab');
+  if (autoTabBtn) autoTabBtn.style.display = typeof api?.automationList === 'function' ? '' : 'none';
   // Every "own window" entry now opens the Terminal Manager; inside it they would only
   // re-focus the window already in front of the user.
   for (const id of ['btnPopoutWindow', 'btnNewTerminalWindow']) {
@@ -10478,6 +10481,7 @@ function selectStripGroup(key) {
     stripSelectedGroupKey = key;
     stripSelectedAtActiveId = activeId;
     clearWebSelection(false, true);
+    closeAutomationsTab(true);
     renderTabs();
     // The focused terminal belongs to another project and is hidden now: keys must not reach it.
     if (document.activeElement && container.contains(document.activeElement)) document.activeElement.blur();
@@ -10485,6 +10489,7 @@ function selectStripGroup(key) {
   }
   stripSelectedGroupKey = '';
   clearWebSelection();
+  closeAutomationsTab(true);
   if (target.id !== activeId) {
     activateTabLocally(target.id);
     reconcileSplitPanes();
@@ -10567,6 +10572,7 @@ function selectWebForProject(projectId) {
   }
   webSelectedProjectId = projectId;
   webSelectedAtActiveId = activeId;
+  closeAutomationsTab(true);
   document.body.classList.add('is-web-shown');
   renderTabs();
   webDockedProjectId = projectId;
@@ -11095,3 +11101,598 @@ window.addEventListener('pointercancel', stopSplitting);
 window.addEventListener('pointermove', moveSplitPaneDrag);
 window.addEventListener('pointerup', endSplitPaneDrag);
 window.addEventListener('pointercancel', endSplitPaneDrag);
+
+// ---------------------------------------------------------------------------
+// AUTOMATIONS TAB (Terminal Manager)
+// ---------------------------------------------------------------------------
+const AUTOMATION_STATUS_LABELS = Object.freeze({
+  ok: 'Thành công',
+  failed: 'Lỗi',
+  timeout: 'Hết giờ',
+  skipped_precheck: 'Bỏ qua precheck',
+  missed: 'Bỏ lỡ',
+});
+
+const AUTOMATION_TRIGGER_LABELS = Object.freeze({
+  manual: 'Thủ công',
+  scheduled: 'Định kỳ',
+});
+
+let automationsTabOpen = false;
+let automationsItems = [];
+let automationsRefreshTimer = null;
+let automationsPendingDeleteId = '';
+let automationsRunningLocalIds = new Set();
+let automationHistoryTargetId = '';
+let automationFormEditId = '';
+
+function formatAutomationDateTime(iso) {
+  if (!iso) return '—';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return '—';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(dt.getDate())}/${pad(dt.getMonth() + 1)} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+}
+
+function formatAutomationFullTime(iso) {
+  if (!iso) return '—';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return '—';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(dt.getDate())}/${pad(dt.getMonth() + 1)}/${dt.getFullYear()} ${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
+}
+
+function formatAutomationDuration(ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '—';
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)} s`;
+  const mins = Math.floor(ms / 60_000);
+  const secs = Math.round((ms % 60_000) / 1000);
+  return `${mins}p ${secs}s`;
+}
+
+function setAutomationsNotice(message, isError = false) {
+  const el = document.getElementById('automationsNotice');
+  if (!el) return;
+  if (!message) {
+    el.hidden = true;
+    el.textContent = '';
+    el.classList.remove('is-error');
+    return;
+  }
+  el.textContent = message;
+  el.classList.toggle('is-error', Boolean(isError));
+  el.hidden = false;
+}
+
+function createAutomationBadge(status, isRunning) {
+  const badge = document.createElement('span');
+  if (isRunning) {
+    badge.className = 'automations-badge status-running';
+    badge.textContent = 'Đang chạy…';
+    return badge;
+  }
+  if (!status) {
+    badge.className = 'automations-badge';
+    badge.textContent = 'Chưa chạy';
+    return badge;
+  }
+  badge.className = `automations-badge status-${status}`;
+  badge.textContent = AUTOMATION_STATUS_LABELS[status] || status;
+  return badge;
+}
+
+function renderAutomationsTable() {
+  const tbody = document.getElementById('automationsTableBody');
+  const emptyEl = document.getElementById('automationsEmpty');
+  const summaryEl = document.getElementById('automationsSummary');
+  if (!tbody) return;
+
+  const total = automationsItems.length;
+  const enabledCount = automationsItems.filter((item) => item.enabled).length;
+  if (summaryEl) {
+    summaryEl.textContent = `${total} tác vụ • ${enabledCount} đang bật`;
+  }
+
+  tbody.textContent = '';
+  if (emptyEl) emptyEl.hidden = total > 0;
+
+  for (const item of automationsItems) {
+    const isRunning = Boolean(item.running) || automationsRunningLocalIds.has(item.id);
+    const tr = document.createElement('tr');
+    tr.className = 'automations-row';
+    tr.setAttribute('data-automation-id', item.id);
+
+    // 1. Tên
+    const tdName = document.createElement('td');
+    tdName.className = 'automations-name-cell';
+    tdName.setAttribute('data-label', 'Tên');
+    const nameMain = document.createElement('div');
+    nameMain.className = 'automations-name-main';
+    nameMain.textContent = item.name;
+    const nameSub = document.createElement('div');
+    nameSub.className = 'automations-name-sub';
+    nameSub.textContent = item.command;
+    nameSub.title = item.cwd ? `${item.command}\ncwd: ${item.cwd}` : item.command;
+    tdName.append(nameMain, nameSub);
+
+    // 2. Lịch
+    const tdSchedule = document.createElement('td');
+    tdSchedule.setAttribute('data-label', 'Lịch');
+    const schedCode = document.createElement('code');
+    schedCode.className = 'automations-schedule-code';
+    schedCode.textContent = item.schedule;
+    tdSchedule.appendChild(schedCode);
+
+    // 3. Lần chạy tới
+    const tdNext = document.createElement('td');
+    tdNext.className = `automations-time-cell${item.enabled ? '' : ' is-muted'}`;
+    tdNext.setAttribute('data-label', 'Lần chạy tới');
+    tdNext.textContent = item.enabled ? formatAutomationDateTime(item.nextRunAt) : 'Đang tắt';
+
+    // 4. Trạng thái lần cuối
+    const tdStatus = document.createElement('td');
+    tdStatus.setAttribute('data-label', 'Trạng thái lần cuối');
+    tdStatus.appendChild(createAutomationBadge(item.lastRun?.status || '', isRunning));
+
+    // 5. Thời lượng
+    const tdDuration = document.createElement('td');
+    tdDuration.className = `automations-time-cell${item.lastRun ? '' : ' is-muted'}`;
+    tdDuration.setAttribute('data-label', 'Thời lượng');
+    tdDuration.textContent = item.lastRun ? formatAutomationDuration(item.lastRun.durationMs) : '—';
+
+    // 6. Công tắc Bật/Tắt
+    const tdToggle = document.createElement('td');
+    tdToggle.setAttribute('data-label', 'Bật/Tắt');
+    const toggleLabel = document.createElement('label');
+    toggleLabel.className = 'automations-switch';
+    toggleLabel.title = item.enabled ? 'Đang bật — bấm để tắt' : 'Đang tắt — bấm để bật';
+    const toggleInput = document.createElement('input');
+    toggleInput.type = 'checkbox';
+    toggleInput.setAttribute('role', 'switch');
+    toggleInput.setAttribute('aria-label', `Bật hoặc tắt tác vụ ${item.name}`);
+    toggleInput.checked = Boolean(item.enabled);
+    toggleInput.addEventListener('change', () => {
+      void handleAutomationToggle(item.id, toggleInput.checked, toggleInput);
+    });
+    const toggleTrack = document.createElement('span');
+    toggleTrack.className = 'automations-switch-track';
+    toggleLabel.append(toggleInput, toggleTrack);
+    tdToggle.appendChild(toggleLabel);
+
+    // 7. Thao tác
+    const tdActions = document.createElement('td');
+    tdActions.className = 'automations-actions-cell';
+    tdActions.setAttribute('data-label', 'Thao tác');
+    const actionsWrap = document.createElement('div');
+    actionsWrap.className = 'automations-row-actions';
+
+    const btnRun = document.createElement('button');
+    btnRun.type = 'button';
+    btnRun.className = 'automations-btn is-sm is-primary';
+    btnRun.textContent = isRunning ? 'Đang chạy…' : 'Chạy ngay';
+    btnRun.disabled = isRunning;
+    btnRun.addEventListener('click', () => {
+      void handleAutomationRunNow(item);
+    });
+
+    const btnHistory = document.createElement('button');
+    btnHistory.type = 'button';
+    btnHistory.className = 'automations-btn is-sm';
+    btnHistory.textContent = 'Lịch sử';
+    btnHistory.addEventListener('click', () => {
+      void openAutomationHistoryDrawer(item);
+    });
+
+    const btnEdit = document.createElement('button');
+    btnEdit.type = 'button';
+    btnEdit.className = 'automations-btn is-sm';
+    btnEdit.textContent = 'Sửa';
+    btnEdit.addEventListener('click', () => {
+      openAutomationFormModal(item);
+    });
+
+    actionsWrap.append(btnRun, btnHistory, btnEdit);
+
+    if (automationsPendingDeleteId === item.id) {
+      const btnConfirmDel = document.createElement('button');
+      btnConfirmDel.type = 'button';
+      btnConfirmDel.className = 'automations-btn is-sm is-danger';
+      btnConfirmDel.textContent = 'Xác nhận xoá';
+      btnConfirmDel.addEventListener('click', () => {
+        void handleAutomationRemove(item.id);
+      });
+      const btnCancelDel = document.createElement('button');
+      btnCancelDel.type = 'button';
+      btnCancelDel.className = 'automations-btn is-sm';
+      btnCancelDel.textContent = 'Huỷ';
+      btnCancelDel.addEventListener('click', () => {
+        automationsPendingDeleteId = '';
+        renderAutomationsTable();
+      });
+      actionsWrap.append(btnConfirmDel, btnCancelDel);
+    } else {
+      const btnDel = document.createElement('button');
+      btnDel.type = 'button';
+      btnDel.className = 'automations-btn is-sm is-danger';
+      btnDel.textContent = 'Xoá';
+      btnDel.addEventListener('click', () => {
+        automationsPendingDeleteId = item.id;
+        renderAutomationsTable();
+      });
+      actionsWrap.appendChild(btnDel);
+    }
+
+    tdActions.appendChild(actionsWrap);
+    tr.append(tdName, tdSchedule, tdNext, tdStatus, tdDuration, tdToggle, tdActions);
+    tbody.appendChild(tr);
+  }
+}
+
+async function refreshAutomationsList(silent = false) {
+  if (typeof api?.automationList !== 'function') return;
+  try {
+    const res = await api.automationList();
+    if (!res || !res.ok) {
+      if (!silent) setAutomationsNotice(res?.error || 'Không thể tải danh sách tác vụ.', true);
+      return;
+    }
+    automationsItems = Array.isArray(res.automations) ? res.automations : [];
+    renderAutomationsTable();
+  } catch (err) {
+    if (!silent) setAutomationsNotice(`Lỗi tải danh sách: ${err?.message || String(err)}`, true);
+  }
+}
+
+async function handleAutomationToggle(id, enabled, inputEl) {
+  if (typeof api?.automationSetEnabled !== 'function') return;
+  inputEl.disabled = true;
+  try {
+    const res = await api.automationSetEnabled(id, enabled);
+    if (!res || !res.ok) {
+      inputEl.checked = !enabled;
+      setAutomationsNotice(res?.error || 'Không thể đổi trạng thái tác vụ.', true);
+    } else {
+      setAutomationsNotice(`Đã ${enabled ? 'bật' : 'tắt'} tác vụ "${res.automation?.name || id}".`);
+      await refreshAutomationsList(true);
+    }
+  } catch (err) {
+    inputEl.checked = !enabled;
+    setAutomationsNotice(`Lỗi cập nhật trạng thái: ${err?.message || String(err)}`, true);
+  } finally {
+    inputEl.disabled = false;
+  }
+}
+
+async function handleAutomationRunNow(item) {
+  if (typeof api?.automationRunNow !== 'function') return;
+  automationsRunningLocalIds.add(item.id);
+  renderAutomationsTable();
+  setAutomationsNotice(`Đang chạy "${item.name}"…`);
+  try {
+    const res = await api.automationRunNow(item.id);
+    if (!res || !res.ok) {
+      setAutomationsNotice(res?.error || `Không thể chạy tác vụ "${item.name}".`, true);
+    } else {
+      const statusLabel = AUTOMATION_STATUS_LABELS[res.run?.status] || res.run?.status || '';
+      const dur = formatAutomationDuration(res.run?.durationMs);
+      const isErr = res.run?.status === 'failed' || res.run?.status === 'timeout';
+      setAutomationsNotice(`Đã chạy xong "${item.name}": ${statusLabel} (${dur}).`, isErr);
+    }
+  } catch (err) {
+    setAutomationsNotice(`Lỗi khi chạy "${item.name}": ${err?.message || String(err)}`, true);
+  } finally {
+    automationsRunningLocalIds.delete(item.id);
+    await refreshAutomationsList(true);
+    if (automationHistoryTargetId === item.id) {
+      await refreshAutomationHistory();
+    }
+  }
+}
+
+async function handleAutomationRemove(id) {
+  if (typeof api?.automationRemove !== 'function') return;
+  try {
+    const res = await api.automationRemove(id);
+    automationsPendingDeleteId = '';
+    if (!res || !res.ok) {
+      setAutomationsNotice(res?.error || 'Không thể xoá tác vụ.', true);
+    } else {
+      setAutomationsNotice(`Đã xoá tác vụ "${id}".`);
+      if (automationHistoryTargetId === id) closeAutomationHistoryDrawer();
+      await refreshAutomationsList(true);
+    }
+  } catch (err) {
+    setAutomationsNotice(`Lỗi xoá tác vụ: ${err?.message || String(err)}`, true);
+  }
+}
+
+async function refreshAutomationHistory() {
+  if (!automationHistoryTargetId || typeof api?.automationRuns !== 'function') return;
+  const body = document.getElementById('automationHistoryBody');
+  const statusSelect = document.getElementById('automationHistoryStatusFilter');
+  if (!body) return;
+
+  const statusVal = statusSelect ? statusSelect.value : '';
+  const query = { automationId: automationHistoryTargetId, limit: 50 };
+  if (statusVal) query.status = statusVal;
+
+  try {
+    const res = await api.automationRuns(query);
+    if (!res || !res.ok) {
+      body.textContent = res?.error || 'Không thể tải lịch sử chạy.';
+      return;
+    }
+    const runs = Array.isArray(res.runs) ? res.runs : [];
+    body.textContent = '';
+    if (runs.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'automations-empty';
+      empty.textContent = 'Chưa có lượt chạy nào phù hợp.';
+      body.appendChild(empty);
+      return;
+    }
+
+    for (const run of runs) {
+      const card = document.createElement('div');
+      card.className = 'automations-run-card';
+
+      const head = document.createElement('div');
+      head.className = 'automations-run-head';
+      head.appendChild(createAutomationBadge(run.status, false));
+      const timeEl = document.createElement('span');
+      timeEl.className = 'automations-time-cell';
+      timeEl.textContent = formatAutomationFullTime(run.startedAt);
+      head.appendChild(timeEl);
+
+      const meta = document.createElement('div');
+      meta.className = 'automations-run-meta';
+      const triggerText = AUTOMATION_TRIGGER_LABELS[run.trigger] || run.trigger || '';
+      const exitText = run.exitCode !== null && run.exitCode !== undefined ? `Mã thoát: ${run.exitCode}` : 'Mã thoát: —';
+      const durText = `Thời lượng: ${formatAutomationDuration(run.durationMs)}`;
+      meta.textContent = `${triggerText} • ${durText} • ${exitText}`;
+
+      card.append(head, meta);
+
+      if (run.error) {
+        const errBox = document.createElement('div');
+        errBox.className = 'automations-run-error';
+        errBox.textContent = run.error;
+        card.appendChild(errBox);
+      }
+
+      if (run.stdoutTail) {
+        const block = document.createElement('div');
+        block.className = 'automations-log-block';
+        const lbl = document.createElement('span');
+        lbl.className = 'automations-log-label';
+        lbl.textContent = run.stdoutTruncated ? 'Đuôi stdout (đã cắt gọn)' : 'Đuôi stdout';
+        const pre = document.createElement('pre');
+        pre.className = 'automations-log-tail';
+        pre.textContent = run.stdoutTail;
+        block.append(lbl, pre);
+        card.appendChild(block);
+      }
+
+      if (run.stderrTail) {
+        const block = document.createElement('div');
+        block.className = 'automations-log-block';
+        const lbl = document.createElement('span');
+        lbl.className = 'automations-log-label';
+        lbl.textContent = run.stderrTruncated ? 'Đuôi stderr (đã cắt gọn)' : 'Đuôi stderr';
+        const pre = document.createElement('pre');
+        pre.className = 'automations-log-tail is-stderr';
+        pre.textContent = run.stderrTail;
+        block.append(lbl, pre);
+        card.appendChild(block);
+      }
+
+      if (!run.stdoutTail && !run.stderrTail && !run.error) {
+        const noOut = document.createElement('div');
+        noOut.className = 'automations-hint';
+        noOut.textContent = 'Không có dữ liệu stdout/stderr.';
+        card.appendChild(noOut);
+      }
+
+      body.appendChild(card);
+    }
+  } catch (err) {
+    body.textContent = `Lỗi tải lịch sử: ${err?.message || String(err)}`;
+  }
+}
+
+async function openAutomationHistoryDrawer(item) {
+  const drawer = document.getElementById('automationHistoryDrawer');
+  const titleEl = document.getElementById('automationHistoryTitle');
+  const metaEl = document.getElementById('automationHistoryMeta');
+  const statusSelect = document.getElementById('automationHistoryStatusFilter');
+  if (!drawer) return;
+
+  automationHistoryTargetId = item.id;
+  if (titleEl) titleEl.textContent = `Lịch sử chạy — ${item.name}`;
+  if (metaEl) metaEl.textContent = `${item.id} • ${item.schedule}`;
+  if (statusSelect) statusSelect.value = '';
+  drawer.hidden = false;
+  await refreshAutomationHistory();
+}
+
+function closeAutomationHistoryDrawer() {
+  const drawer = document.getElementById('automationHistoryDrawer');
+  automationHistoryTargetId = '';
+  if (drawer) drawer.hidden = true;
+}
+
+function openAutomationFormModal(existingItem = null) {
+  const overlay = document.getElementById('automationFormOverlay');
+  const titleEl = document.getElementById('automationFormTitle');
+  const errorEl = document.getElementById('automationFormError');
+  const fName = document.getElementById('automationFieldName');
+  const fSchedule = document.getElementById('automationFieldSchedule');
+  const fCommand = document.getElementById('automationFieldCommand');
+  const fCwd = document.getElementById('automationFieldCwd');
+  const fPrecheck = document.getElementById('automationFieldPrecheck');
+  const fTimeout = document.getElementById('automationFieldTimeout');
+  const fEnabled = document.getElementById('automationFieldEnabled');
+  if (!overlay) return;
+
+  automationFormEditId = existingItem ? existingItem.id : '';
+  if (titleEl) titleEl.textContent = existingItem ? `Chỉnh sửa tác vụ — ${existingItem.name}` : 'Thêm tác vụ tự động';
+  if (errorEl) errorEl.textContent = '';
+
+  if (fName) fName.value = existingItem ? existingItem.name : '';
+  if (fSchedule) fSchedule.value = existingItem ? existingItem.schedule : '';
+  if (fCommand) fCommand.value = existingItem ? existingItem.command : '';
+  if (fCwd) fCwd.value = existingItem?.cwd || '';
+  if (fPrecheck) fPrecheck.value = existingItem?.precheck || '';
+  if (fTimeout) fTimeout.value = String(existingItem?.timeout || 300);
+  if (fEnabled) fEnabled.checked = existingItem ? Boolean(existingItem.enabled) : false;
+
+  overlay.style.display = 'flex';
+  fName?.focus();
+}
+
+function closeAutomationFormModal() {
+  const overlay = document.getElementById('automationFormOverlay');
+  automationFormEditId = '';
+  if (overlay) overlay.style.display = 'none';
+}
+
+async function submitAutomationForm(event) {
+  event.preventDefault();
+  const errorEl = document.getElementById('automationFormError');
+  const saveBtn = document.getElementById('btnAutomationFormSave');
+  const name = (document.getElementById('automationFieldName')?.value || '').trim();
+  const schedule = (document.getElementById('automationFieldSchedule')?.value || '').trim();
+  const command = (document.getElementById('automationFieldCommand')?.value || '').trim();
+  const cwd = (document.getElementById('automationFieldCwd')?.value || '').trim();
+  const precheck = (document.getElementById('automationFieldPrecheck')?.value || '').trim();
+  const timeoutRaw = Number(document.getElementById('automationFieldTimeout')?.value || '300');
+  const enabled = Boolean(document.getElementById('automationFieldEnabled')?.checked);
+
+  if (!name || !schedule || !command) {
+    if (errorEl) errorEl.textContent = 'Vui lòng điền đầy đủ Tên tác vụ, Lịch chạy và Lệnh thực thi.';
+    return;
+  }
+  if (!Number.isFinite(timeoutRaw) || timeoutRaw < 1 || timeoutRaw > 86400) {
+    if (errorEl) errorEl.textContent = 'Giới hạn thời gian phải nằm trong khoảng 1 đến 86400 giây.';
+    return;
+  }
+
+  if (errorEl) errorEl.textContent = '';
+  if (saveBtn) saveBtn.disabled = true;
+  try {
+    let res;
+    if (automationFormEditId) {
+      res = await api?.automationUpdate?.(automationFormEditId, {
+        name,
+        schedule,
+        command,
+        cwd: cwd || null,
+        precheck: precheck || null,
+        timeout: Math.floor(timeoutRaw),
+        enabled,
+      });
+    } else {
+      res = await api?.automationCreate?.({
+        name,
+        schedule,
+        command,
+        ...(cwd ? { cwd } : {}),
+        ...(precheck ? { precheck } : {}),
+        timeout: Math.floor(timeoutRaw),
+        enabled,
+      });
+    }
+
+    if (!res || !res.ok) {
+      if (errorEl) errorEl.textContent = res?.error || 'Không thể lưu tác vụ.';
+      return;
+    }
+
+    const wasEdit = Boolean(automationFormEditId);
+    closeAutomationFormModal();
+    setAutomationsNotice(wasEdit ? `Đã cập nhật tác vụ "${name}".` : `Đã tạo tác vụ "${name}".`);
+    await refreshAutomationsList(true);
+  } catch (err) {
+    if (errorEl) errorEl.textContent = `Lỗi lưu tác vụ: ${err?.message || String(err)}`;
+  } finally {
+    if (saveBtn) saveBtn.disabled = false;
+  }
+}
+
+function openAutomationsTab() {
+  const panel = document.getElementById('automationsPanel');
+  const btn = document.getElementById('btnAutomationsTab');
+  if (!panel) return;
+  clearWebSelection();
+  automationsTabOpen = true;
+  panel.hidden = false;
+  document.body.classList.add('is-automations-shown');
+  if (btn) {
+    btn.classList.add('is-active');
+    btn.setAttribute('aria-selected', 'true');
+  }
+  if (document.activeElement && container.contains(document.activeElement)) {
+    document.activeElement.blur();
+  }
+  void refreshAutomationsList();
+  if (!automationsRefreshTimer) {
+    automationsRefreshTimer = setInterval(() => {
+      if (automationsTabOpen) void refreshAutomationsList(true);
+    }, 30_000);
+  }
+}
+
+function closeAutomationsTab(skipFocus = false) {
+  if (!automationsTabOpen) return;
+  const panel = document.getElementById('automationsPanel');
+  const btn = document.getElementById('btnAutomationsTab');
+  automationsTabOpen = false;
+  closeAutomationFormModal();
+  closeAutomationHistoryDrawer();
+  if (panel) panel.hidden = true;
+  document.body.classList.remove('is-automations-shown');
+  if (btn) {
+    btn.classList.remove('is-active');
+    btn.setAttribute('aria-selected', 'false');
+  }
+  if (automationsRefreshTimer) {
+    clearInterval(automationsRefreshTimer);
+    automationsRefreshTimer = null;
+  }
+  if (!skipFocus) {
+    fitCurrentTerminal();
+    focusMainPane();
+  }
+}
+
+document.getElementById('btnAutomationsTab')?.addEventListener('click', () => {
+  if (automationsTabOpen) closeAutomationsTab();
+  else openAutomationsTab();
+});
+document.getElementById('btnAutomationBack')?.addEventListener('click', () => closeAutomationsTab());
+document.getElementById('btnAutomationRefresh')?.addEventListener('click', () => void refreshAutomationsList());
+document.getElementById('btnAutomationAdd')?.addEventListener('click', () => openAutomationFormModal(null));
+document.getElementById('btnAutomationHistoryClose')?.addEventListener('click', closeAutomationHistoryDrawer);
+document.getElementById('btnAutomationHistoryRefresh')?.addEventListener('click', () => void refreshAutomationHistory());
+document.getElementById('automationHistoryStatusFilter')?.addEventListener('change', () => void refreshAutomationHistory());
+document.getElementById('btnAutomationFormClose')?.addEventListener('click', closeAutomationFormModal);
+document.getElementById('btnAutomationFormCancel')?.addEventListener('click', closeAutomationFormModal);
+document.getElementById('automationForm')?.addEventListener('submit', (e) => void submitAutomationForm(e));
+document.getElementById('automationFormOverlay')?.addEventListener('click', (e) => {
+  if (e.target === e.currentTarget) closeAutomationFormModal();
+});
+window.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || !automationsTabOpen) return;
+  const overlay = document.getElementById('automationFormOverlay');
+  if (overlay && overlay.style.display !== 'none') {
+    e.preventDefault();
+    closeAutomationFormModal();
+    return;
+  }
+  const drawer = document.getElementById('automationHistoryDrawer');
+  if (drawer && !drawer.hidden) {
+    e.preventDefault();
+    closeAutomationHistoryDrawer();
+  }
+});

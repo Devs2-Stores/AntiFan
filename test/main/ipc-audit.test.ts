@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { NativeTabHost } from '../../src/main/browser/native-tab-host';
 import { createChromeRouteHarness } from '../support/chrome-route-harness';
 import {
+  AUTOMATION_CHANNELS,
   TOOLBAR_CHANNELS,
   SIDEBAR_CHANNELS,
   TERMINAL_CHANNELS,
@@ -87,6 +88,24 @@ describe('Webview & Extension IPC Audit Invariants', () => {
     ];
 
     for (const channel of requiredTerminalChannels) {
+      assert.ok(
+        registeredRoutes.has(channel),
+        `Missing IPC handler for ${channel} in Chrome route table`
+      );
+    }
+
+    const requiredAutomationChannels = [
+      AUTOMATION_CHANNELS.LIST,
+      AUTOMATION_CHANNELS.GET,
+      AUTOMATION_CHANNELS.CREATE,
+      AUTOMATION_CHANNELS.UPDATE,
+      AUTOMATION_CHANNELS.REMOVE,
+      AUTOMATION_CHANNELS.SET_ENABLED,
+      AUTOMATION_CHANNELS.RUN_NOW,
+      AUTOMATION_CHANNELS.RUNS,
+    ];
+
+    for (const channel of requiredAutomationChannels) {
       assert.ok(
         registeredRoutes.has(channel),
         `Missing IPC handler for ${channel} in Chrome route table`
@@ -238,6 +257,9 @@ describe('Webview & Extension IPC Audit Invariants', () => {
     // session it was picked for reach setCapsule, for whichever capsule the route adopted.
     assert.ok(registeredRoutes.has('antifan:capsule:pick-folder'), 'antifan:capsule:pick-folder must be registered in route table');
     assert.match(nativeContent, /capsule:pick-folder[^]*setCapsule\([\w$]+\.id, chosenPath, opts\?\.sessionId\)/);
+    for (const method of ['automationList', 'automationGet', 'automationCreate', 'automationUpdate', 'automationRemove', 'automationSetEnabled', 'automationRunNow', 'automationRuns']) {
+      assert.ok(preloadContent.includes(method), `standalone-preload must expose ${method}`);
+    }
   });
 
   it('verifies Find in Page DOM ID parity, IPC contracts, and shortcut prevention', () => {

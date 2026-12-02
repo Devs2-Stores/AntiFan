@@ -150,6 +150,7 @@ const registrationTargets = [
   ['main/tools/file-capabilities.js', 'registerFileCapabilities'],
   ['main/tools/artifact-capabilities.js', 'registerArtifactCapabilities'],
   ['main/tools/diagnostics-capabilities.js', 'registerDiagnosticsCapabilities'],
+  ['main/tools/automation-capabilities.js', 'registerAutomationCapabilities'],
   ['main/tools/terminal-capabilities.js', 'registerTerminalCapabilities'],
   ['main/tools/theme-transaction-capabilities.js', 'registerThemeTransactionCapabilities'],
   ['main/tools/device-capabilities.js', 'registerDeviceCapabilities'],
@@ -203,6 +204,7 @@ if (CapabilityCatalogue && BrowserControlPort && makeControlPlaneId && problems.
     registerFileCapabilities: [{}, getWorkspaceRoot, undefined],
     registerArtifactCapabilities: [{}],
     registerDiagnosticsCapabilities: [{}],
+    registerAutomationCapabilities: [{}],
     registerTerminalCapabilities: [{}],
     registerThemeTransactionCapabilities: [{}, getWorkspaceRoot],
     // The device port is only dereferenced when a device capability executes, never while registering.

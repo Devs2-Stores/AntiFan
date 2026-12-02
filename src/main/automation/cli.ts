@@ -3,6 +3,7 @@
  * Subcommands: list, show, create, edit, remove, enable, disable, run, runs.
  */
 
+import { importSchtasks } from './import-schtasks';
 import { runAutomation } from './runner';
 import { getNextRunTime, getNextRunTimes, parseSchedule } from './schedule';
 import { AutomationStore } from './store';
@@ -27,6 +28,7 @@ const VALID_STATUSES: ReadonlySet<AutomationRunStatus> = new Set([
   'failed',
   'skipped_precheck',
   'timeout',
+  'missed',
 ]);
 
 const BOOL_FLAGS = new Set([
@@ -43,6 +45,7 @@ const BOOL_FLAGS = new Set([
   'with-precheck',
   'skip-precheck',
   'scheduled',
+  'dry-run',
 ]);
 
 const VALUE_FLAGS = new Set([
@@ -58,6 +61,7 @@ const VALUE_FLAGS = new Set([
   'next',
   'limit',
   'status',
+  'filter',
 ]);
 
 const KNOWN_FLAGS = new Set([...BOOL_FLAGS, ...VALUE_FLAGS]);
@@ -176,7 +180,9 @@ export function formatHelpText(): string {
     '  disable  <id> [--json]',
     '  run      <id> [--with-precheck | --skip-precheck] [--scheduled] [--json]',
     '           (manual run-now skips precheck by default; pass --with-precheck to enforce it)',
-    '  runs     [id] [--limit <N=20>] [--status <ok|failed|skipped_precheck|timeout>] [--json]',
+    '  runs     [id] [--limit <N=20>] [--status <ok|failed|skipped_precheck|timeout|missed>] [--json]',
+    '  import-schtasks [--dry-run] [--filter <substring>] [--json]',
+    '           (reads Windows Scheduled Tasks read-only and imports convertible tasks with enabled:false)',
     '',
     'Global options:',
     '  --data-root <dir>   Override AntiFan data root (defaults to ANTIFAN_DATA_ROOT / default data root)',
@@ -444,7 +450,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         if (statusRaw !== undefined) {
           if (!VALID_STATUSES.has(statusRaw as AutomationRunStatus)) {
             throw new UsageError(
-              `Invalid --status "${statusRaw}": expected ok | failed | skipped_precheck | timeout`,
+              `Invalid --status "${statusRaw}": expected ok | failed | skipped_precheck | timeout | missed`,
             );
           }
           status = statusRaw as AutomationRunStatus;
@@ -461,6 +467,32 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
                 ),
               ];
         emit(records, lines);
+        return 0;
+      }
+
+      case 'import-schtasks': {
+        const dryRun = getBoolFlag(parsed.flags, 'dry-run');
+        const filter = getStringFlag(parsed.flags, 'filter');
+        const result = importSchtasks(store, { dryRun, filter });
+
+        const lines: string[] = [
+          `import-schtasks${dryRun ? ' (dry-run)' : ''}${filter ? ` [filter: "${filter}"]` : ''}: ` +
+            `${result.imported.length} ${dryRun ? 'convertible' : 'imported'} (enabled: false), ${result.skipped.length} skipped`,
+        ];
+        if (result.imported.length > 0) {
+          lines.push('', dryRun ? 'Convertible (not written):' : 'Imported (disabled):');
+          for (const item of result.imported) {
+            lines.push(`  + ${item.id}  [${item.schedule}]  ${item.name}${item.cwd ? `  (cwd: ${item.cwd})` : ''}`);
+          }
+        }
+        if (result.skipped.length > 0) {
+          lines.push('', 'Skipped:');
+          for (const item of result.skipped) {
+            lines.push(`  - ${item.taskName}  [${item.scheduleType}]: ${item.reason}`);
+          }
+        }
+
+        emit(result, lines);
         return 0;
       }
 

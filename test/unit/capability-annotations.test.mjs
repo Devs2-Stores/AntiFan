@@ -51,8 +51,14 @@ function listWith(env) {
 test('tool profile qa is a strict, smaller subset; an unknown profile allows nothing', () => {
   const full = listWith({});
   const qa = listWith({ ANTIFAN_TOOL_PROFILE: 'qa' });
+  const leader = listWith({ ANTIFAN_TOOL_PROFILE: 'leader' });
   assert.ok(qa.tools.length > 0 && qa.tools.length < full.tools.length);
-  assert.ok(!qa.tools.some((t) => t.name.startsWith('terminal.') || t.name.startsWith('core.')));
+  assert.ok(!qa.tools.some((t) => t.name.startsWith('terminal.') || t.name.startsWith('core.') || t.name.startsWith('anti.automation.')));
+  for (const name of ['anti.automation.list', 'anti.automation.runs']) {
+    assert.ok(full.tools.some((t) => t.name === name), `full advertises ${name}`);
+    assert.ok(leader.tools.some((t) => t.name === name), `leader advertises ${name}`);
+    assert.ok(!qa.tools.some((t) => t.name === name), `qa omits ${name}`);
+  }
   assert.equal(listWith({ ANTIFAN_TOOL_PROFILE: 'no-such-profile' }).tools.length, 0);
 });
 

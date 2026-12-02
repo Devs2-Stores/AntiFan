@@ -24,6 +24,8 @@ const NEW_TOOLS = [
   'anti.perf.lighthouse_result',
   'anti.diagnostics.memory',
   'anti.browser.extract',
+  'anti.automation.list',
+  'anti.automation.runs',
 ];
 
 test('every new probe tool is advertised once and maps to its own bridge capability', () => {
@@ -36,7 +38,7 @@ test('every new probe tool is advertised once and maps to its own bridge capabil
 });
 
 test('only the probes that never click or navigate are read-safe to replay', () => {
-  for (const name of ['anti.qa.pdp_contract', 'anti.qa.page_structure', 'anti.qa.pick_product', 'theme.package_check', 'anti.diagnostics.memory']) {
+  for (const name of ['anti.qa.pdp_contract', 'anti.qa.page_structure', 'anti.qa.pick_product', 'theme.package_check', 'anti.diagnostics.memory', 'anti.automation.list', 'anti.automation.runs']) {
     assert.equal(proxy.READ_SAFE_CAPABILITIES[name], true, `${name} is replay-safe`);
   }
   for (const name of ['anti.qa.variant_image_probe', 'anti.qa.menu_depth']) {
@@ -51,6 +53,10 @@ test('the probe tools advertise the arguments their capability accepts', () => {
   assert.ok('strategy' in properties('anti.qa.pick_product'));
   assert.ok('zipPath' in properties('theme.package_check'));
   assert.ok('topN' in properties('anti.diagnostics.memory'));
+  assert.ok('enabled' in properties('anti.automation.list'));
+  assert.ok('automationId' in properties('anti.automation.runs'));
+  assert.ok('status' in properties('anti.automation.runs'));
+  assert.ok('limit' in properties('anti.automation.runs'));
 });
 
 test('cockpit_scan forwards the QA run knobs and the product pick strategy', () => {

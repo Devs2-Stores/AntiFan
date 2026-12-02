@@ -334,17 +334,19 @@ test('direct tools/call to hidden terminal.list still dispatches to bridge and r
   }
 });
 
-test('leader tool profile drops 6 terminal.* tools without terminal env and keeps 18 tools with it', async () => {
+test('leader tool profile drops 6 terminal.* tools without terminal env and keeps 20 tools with it', async () => {
   const withoutProxy = openProxy(childEnv(1, { ANTIFAN_TOOL_PROFILE: 'leader' }));
   try {
     await withoutProxy.initialize();
     withoutProxy.send({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
     const tools = (await withoutProxy.response(2)).result.tools;
     const names = new Set(tools.map((t) => t.name));
-    assert.equal(tools.length, 12);
+    assert.equal(tools.length, 14);
     assert.equal(tools.some((t) => t.name.startsWith('terminal.')), false);
     assert.equal(names.has('anti.browser.tabs.list'), true);
     assert.equal(names.has('core.query'), true);
+    assert.equal(names.has('anti.automation.list'), true);
+    assert.equal(names.has('anti.automation.runs'), true);
   } finally {
     withoutProxy.child.kill();
   }
@@ -357,10 +359,12 @@ test('leader tool profile drops 6 terminal.* tools without terminal env and keep
     await withProxy.initialize();
     withProxy.send({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
     const tools = (await withProxy.response(2)).result.tools;
-    assert.equal(tools.length, 18);
+    assert.equal(tools.length, 20);
     for (const termName of TERMINAL_TOOL_NAMES) {
       assert.equal(tools.some((t) => t.name === termName), true);
     }
+    assert.equal(tools.some((t) => t.name === 'anti.automation.list'), true);
+    assert.equal(tools.some((t) => t.name === 'anti.automation.runs'), true);
   } finally {
     withProxy.child.kill();
   }

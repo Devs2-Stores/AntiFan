@@ -1,6 +1,9 @@
 import { contextBridge, ipcRenderer, clipboard } from 'electron';
-import { BRIDGE_CHANNELS, PROJECT_WINDOW_CHANNELS, TERMINAL_CHANNELS } from '../shared/contracts';
+import { AUTOMATION_CHANNELS, BRIDGE_CHANNELS, PROJECT_WINDOW_CHANNELS, TERMINAL_CHANNELS } from '../shared/contracts';
 import type {
+  AutomationCreateIpcRequest,
+  AutomationRunsIpcQuery,
+  AutomationUpdateIpcRequest,
   BridgeHealthReport,
   CapsuleBrief,
   CapsuleBriefResult,
@@ -164,6 +167,23 @@ const api = {
     ipcRenderer.invoke(TERMINAL_CHANNELS.LEADER_SET, { sessionId, leader }),
   // The Worker board's job rows per Leader id (read-only; Main reads the Leader job ledger).
   getLeaderJobs: (): Promise<Record<string, unknown[]>> => ipcRenderer.invoke(TERMINAL_CHANNELS.LEADER_JOBS),
+  // Local Automation Runner IPC surface (Terminal Manager "Automations" tab).
+  automationList: (query?: { enabled?: boolean }) =>
+    ipcRenderer.invoke(AUTOMATION_CHANNELS.LIST, query),
+  automationGet: (id: string) =>
+    ipcRenderer.invoke(AUTOMATION_CHANNELS.GET, { id }),
+  automationCreate: (input: AutomationCreateIpcRequest) =>
+    ipcRenderer.invoke(AUTOMATION_CHANNELS.CREATE, input),
+  automationUpdate: (id: string, patch: AutomationUpdateIpcRequest['patch']) =>
+    ipcRenderer.invoke(AUTOMATION_CHANNELS.UPDATE, { id, patch }),
+  automationRemove: (id: string) =>
+    ipcRenderer.invoke(AUTOMATION_CHANNELS.REMOVE, { id }),
+  automationSetEnabled: (id: string, enabled: boolean) =>
+    ipcRenderer.invoke(AUTOMATION_CHANNELS.SET_ENABLED, { id, enabled }),
+  automationRunNow: (id: string, options?: { withPrecheck?: boolean }) =>
+    ipcRenderer.invoke(AUTOMATION_CHANNELS.RUN_NOW, { id, withPrecheck: options?.withPrecheck === true }),
+  automationRuns: (query?: AutomationRunsIpcQuery) =>
+    ipcRenderer.invoke(AUTOMATION_CHANNELS.RUNS, query ?? {}),
   // A terminal's URL belongs to the project that owns the session, never to whichever window has
   // focus when the link handler runs.
   openTerminalLink: (sessionId: string, url: string) =>
