@@ -102,7 +102,7 @@ export function ledgerFileOf(dirs, leader) {
 }
 
 export const INBOX_SCHEMA = "leader-inbox/1";
-export const WAKE_INBOX_KINDS = new Set(["settled", "worker_done", "question", "escalation", "dead", "stalled", "needs_input"]);
+export const WAKE_INBOX_KINDS = new Set(["settled", "worker_done", "question", "escalation", "dead", "stalled", "needs_input", "spawned", "spawn_failed", "spawn_expired"]);
 export const NON_WAKE_INBOX_KINDS = new Set(["note", "progress", "status", "info", "log", "alive", "task-note", "task_update", "new-worker"]);
 
 /** Per-leader mailbox directory: `<ledgerDir>/<leader>`. */

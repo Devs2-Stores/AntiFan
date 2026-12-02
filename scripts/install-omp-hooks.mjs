@@ -9,7 +9,7 @@
  *
  *   node scripts/install-omp-hooks.mjs --check      # hash comparison, no writes
  *   node scripts/install-omp-hooks.mjs --install    # atomic replace + manifest
- *   --hook <id>                                     # with --check/--install: only that hook (edit-guard, run-state, leader-guard, playwright-gate, theme-qa-gate)
+ *   --hook <id>                                     # with --check/--install: only that hook (edit-guard, run-state, leader-guard, playwright-gate, spawn-ram-gate, theme-qa-gate)
  *   node scripts/install-omp-hooks.mjs --rollback   # restore the previous files
  *
  * Discovery rule (omp://hooks.md): `<agentDir>/hooks/{pre,post}/*.{ts,js}`, where
@@ -88,6 +88,13 @@ const HOOKS = [
     installName: "antifan-playwright-gate",
     phase: "pre",
     source: "src/omp-hooks/playwright-gate.ts",
+    legacyNames: [],
+  },
+  {
+    id: "spawn-ram-gate",
+    installName: "antifan-spawn-ram-gate",
+    phase: "pre",
+    source: "src/omp-hooks/spawn-ram-gate.ts",
     legacyNames: [],
   },
   {

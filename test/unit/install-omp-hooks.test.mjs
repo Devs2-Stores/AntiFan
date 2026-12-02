@@ -80,8 +80,15 @@ test("install bundles each hook, supersedes the legacy .ts, and records a manife
   assert.equal(manifest.schema, 1);
   assert.deepEqual(
     manifest.hooks.map((entry) => entry.id).sort(),
-    ["edit-guard", "leader-guard", "playwright-gate", "run-state", "theme-qa-gate"],
+    ["edit-guard", "leader-guard", "playwright-gate", "run-state", "spawn-ram-gate", "theme-qa-gate"],
   );
+  const spawnGate = hookPath(agentDir, "pre", "antifan-spawn-ram-gate.js");
+  assert.ok(fs.existsSync(spawnGate), "antifan-spawn-ram-gate.js installed");
+  const spawnGateSource = fs.readFileSync(spawnGate, "utf8");
+  assert.ok(spawnGateSource.startsWith("/* AntiFan hook"), "spawn-ram-gate banner present");
+  assert.ok(/export\s*\{[^}]*as default/.test(spawnGateSource), "spawn-ram-gate factory is an ESM default export");
+  assert.ok(!spawnGateSource.includes("module.exports"), "no CJS export shape in spawn-ram-gate");
+  assert.ok(!/^\s*(?:const|var)\s+\w+\s*=\s*require\(/m.test(spawnGateSource), "no top-level require() in spawn-ram-gate");
   for (const entry of manifest.hooks) {
     assert.match(entry.sha256, /^[0-9a-f]{64}$/);
     assert.ok(fs.existsSync(entry.path));

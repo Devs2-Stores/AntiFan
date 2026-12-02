@@ -12,6 +12,8 @@ import {
   type TerminalOwnershipPort,
   type TerminalCapabilityDeps,
 } from '../../src/main/tools/terminal-capabilities';
+import { setMachinePressureProbeOverride } from '../../src/main/spawn/machine-pressure-probe';
+import { disposeSharedSpawnQueue } from '../../src/main/spawn/spawn-queue';
 import type { ProcessRow } from '../../src/main/process/theme-watcher-processes';
 import {
   CapabilityError,
@@ -33,8 +35,11 @@ import {
  */
 const SCRATCH_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-terminal-capabilities-'));
 const PREVIOUS_CONFIG_DIR = process.env.ANTIFAN_CONFIG_DIR;
+const PREVIOUS_DATA_ROOT = process.env.ANTIFAN_DATA_ROOT;
 process.env.ANTIFAN_CONFIG_DIR = path.join(SCRATCH_DIR, 'config');
+process.env.ANTIFAN_DATA_ROOT = path.join(SCRATCH_DIR, 'data');
 fs.mkdirSync(process.env.ANTIFAN_CONFIG_DIR, { recursive: true });
+fs.mkdirSync(process.env.ANTIFAN_DATA_ROOT, { recursive: true });
 
 describe('Terminal Capabilities, Generation Tracking & Wait Lifecycle (Phase 04)', () => {
   let terminalManager: TerminalManager;
@@ -45,6 +50,7 @@ describe('Terminal Capabilities, Generation Tracking & Wait Lifecycle (Phase 04)
   let originalSpawn: any;
 
   before(() => {
+    setMachinePressureProbeOverride({ freeMb: 8192, totalMb: 16384, cpuPct: 10, lagMs: 2 });
     projectId = makeControlPlaneId('project');
     workspaceId = makeControlPlaneId('workspace');
     lease = issueRuntimeLease(projectId, workspaceId, 60_000, 1);
@@ -108,6 +114,8 @@ describe('Terminal Capabilities, Generation Tracking & Wait Lifecycle (Phase 04)
   });
 
   after(async () => {
+    setMachinePressureProbeOverride(null);
+    await disposeSharedSpawnQueue().catch(() => {});
     try {
       await terminalManager.dispose();
       (terminalManager as any).spawn = originalSpawn;
@@ -117,6 +125,8 @@ describe('Terminal Capabilities, Generation Tracking & Wait Lifecycle (Phase 04)
     // leaves no trace in (and takes nothing from) the live user config dir.
     if (PREVIOUS_CONFIG_DIR === undefined) delete process.env.ANTIFAN_CONFIG_DIR;
     else process.env.ANTIFAN_CONFIG_DIR = PREVIOUS_CONFIG_DIR;
+    if (PREVIOUS_DATA_ROOT === undefined) delete process.env.ANTIFAN_DATA_ROOT;
+    else process.env.ANTIFAN_DATA_ROOT = PREVIOUS_DATA_ROOT;
     try {
       fs.rmSync(SCRATCH_DIR, { recursive: true, force: true });
     } catch {}

@@ -38,6 +38,7 @@ import { WorkflowDefinition, WorkflowExecutionResult, WorkflowEventListener } fr
 import { ThemeQaWorkflow, ThemeQaReport } from '../qa/theme-qa-workflow';
 import { ThemeTransactionRegistry } from '../qa/theme-transaction-registry';
 import { registerThemeTransactionCapabilities } from '../tools/theme-transaction-capabilities';
+import { getSharedSpawnQueue, type ISpawnQueue } from '../spawn/spawn-queue';
 
 export interface ControlPlaneRuntimeOptions {
   projectId: string;
@@ -155,6 +156,7 @@ export class ControlPlaneRuntime {
   readonly themeTransactions: ThemeTransactionRegistry;
   readonly workflowEngine: WorkflowEngine;
   readonly workflowRegistry: WorkflowRegistry;
+  readonly spawnQueue: ISpawnQueue;
   private leaseState: RuntimeLease;
   private switchState: RuntimeFeatureSwitch = { mode: 'standalone', lifecycle: 'active' };
   private workspaceRoot: string;
@@ -309,7 +311,8 @@ export class ControlPlaneRuntime {
     registerArtifactCapabilities(this.capabilities, this.artifacts);
     registerDiagnosticsCapabilities(this.capabilities, this.terminal);
     registerAutomationCapabilities(this.capabilities);
-    registerTerminalCapabilities(this.capabilities, this.terminal, terminalOwnership);
+    this.spawnQueue = getSharedSpawnQueue();
+    registerTerminalCapabilities(this.capabilities, this.terminal, terminalOwnership, { spawnQueue: this.spawnQueue });
     registerCoreCapabilities(this.capabilities, createLazyCorePort());
     this.workflowRegistry = new WorkflowRegistry(path.join(options.dataRoot, 'workflows'));
     this.workflowEngine = new WorkflowEngine({
@@ -363,6 +366,7 @@ export class ControlPlaneRuntime {
     // Dead partitions are pruned inside initialize(), before replay, so ledgerMs covers both.
     await this.ledger.initialize(this.runs.attachments.getActiveRecordIds());
     const t2 = performance.now();
+    this.spawnQueue.recoverAndArmIfNeeded();
     recordBenchmark({ surface: 'startup', name: 'cpInitBreakdown', extra: { attachmentsMs: Math.round(t1 - t0), ledgerMs: Math.round(t2 - t1) } });
   }
   public getResourceStats(): ControlPlaneResourceStats {
@@ -425,8 +429,8 @@ export class ControlPlaneRuntime {
     this.cachedWorkspaceKey = '';
   }
 
-  beginDrain(): void { this.switchState = { ...this.switchState, lifecycle: 'draining' }; this.capabilities.beginDrain(); }
-  completeDrain(): void { this.switchState = { ...this.switchState, lifecycle: 'drained' }; this.capabilities.completeDrain(); }
+  beginDrain(): void { this.switchState = { ...this.switchState, lifecycle: 'draining' }; this.spawnQueue.stop(); this.capabilities.beginDrain(); }
+  completeDrain(): void { this.switchState = { ...this.switchState, lifecycle: 'drained' }; this.spawnQueue.stop(); this.capabilities.completeDrain(); }
   rollbackLegacy(): void { this.switchState = { mode: 'legacy', lifecycle: 'legacy' }; this.capabilities.switchToLegacy(); }
   registerBrowser(browser: BrowserControlPort, cockpit?: CockpitPort): void {
     this.themeTransactions.bindBrowserPort(browser);

@@ -16,6 +16,12 @@ import { runAutomation, type RunAutomationOptions } from './runner';
 import { findDueAutomations, getNextRunTime } from './schedule';
 import { AutomationStore } from './store';
 import type { AutomationDefinition, AutomationRunRecord } from './types';
+import {
+  probeMachinePressure,
+  type MachinePressureProbeOptions,
+  type MachinePressureVerdict,
+} from '../spawn/machine-pressure-probe';
+import { getSharedSpawnQueue, type ISpawnQueue, type SpawnTicket } from '../spawn/spawn-queue';
 
 export const DEFAULT_SCHEDULER_TICK_MS = 30_000;
 /**
@@ -44,6 +50,12 @@ export interface AutomationSchedulerOptions {
   onRunRecorded?: (record: AutomationRunRecord) => void;
   /** Optional error logger; defaults to console.warn. */
   onError?: (message: string, err: unknown) => void;
+  /** Optional durable FIFO spawn queue (defaults to shared process queue). */
+  spawnQueue?: ISpawnQueue;
+  /** Optional host pressure probe override (defaults to shared `probeMachinePressure`). */
+  probePressure?: (opts: MachinePressureProbeOptions) => Promise<MachinePressureVerdict>;
+  /** Opt-out flag for hermetic scheduler unit tests that do not test RAM gating. */
+  disableSpawnGate?: boolean;
 }
 
 export interface AutomationTickSummary {
@@ -78,6 +90,11 @@ export class AutomationScheduler {
   private readonly statePath: string;
   private readonly onRunRecorded?: (record: AutomationRunRecord) => void;
   private readonly onError: (message: string, err: unknown) => void;
+  private readonly spawnQueueOption?: ISpawnQueue;
+  private readonly probePressureOption?: (opts: MachinePressureProbeOptions) => Promise<MachinePressureVerdict>;
+  private readonly disableSpawnGate: boolean;
+  private boundSpawnQueue: ISpawnQueue | null = null;
+  private unregisterQueueExecutor: (() => void) | null = null;
 
   private timer: NodeJS.Timeout | null = null;
   private running = false;
@@ -98,12 +115,47 @@ export class AutomationScheduler {
     this.statePath = path.join(this.store.getDir(), 'scheduler-state.json');
     this.onRunRecorded = options.onRunRecorded;
     this.onError = options.onError ?? ((msg, err) => console.warn(`[automation-scheduler] ${msg}`, err));
+    this.spawnQueueOption = options.spawnQueue;
+    this.probePressureOption = options.probePressure;
+    this.disableSpawnGate = options.disableSpawnGate === true;
 
     if (options.initialLastTickAt) {
       this.lastTickAt = new Date(options.initialLastTickAt.getTime());
     } else if (this.persistState) {
       this.lastTickAt = this.readPersistedLastTickAt();
     }
+    if (this.spawnQueueOption && !this.disableSpawnGate) {
+      this.bindSpawnQueue();
+    }
+  }
+
+  private bindSpawnQueue(): ISpawnQueue {
+    if (this.boundSpawnQueue) return this.boundSpawnQueue;
+    const queue = this.spawnQueueOption ?? getSharedSpawnQueue(
+      this.probePressureOption ? { probe: this.probePressureOption } : undefined,
+    );
+    this.boundSpawnQueue = queue;
+    this.unregisterQueueExecutor = queue.registerExecutor('automation', async (ticket: SpawnTicket) => {
+      if (this.stopped) return { requeue: true, reasons: ['automation scheduler stopped'] };
+      const automationId = typeof ticket.payload?.automationId === 'string' ? ticket.payload.automationId : '';
+      if (!automationId) throw new Error('queued automation ticket missing payload.automationId');
+      if (this.inFlight.has(automationId)) {
+        return { requeue: true, reasons: [`automation "${automationId}" is already in flight`] };
+      }
+      const existing = this.store.get(automationId);
+      if (!existing) throw new Error(`Automation "${automationId}" no longer exists`);
+      const trigger = ticket.payload?.trigger === 'manual' ? 'manual' : 'scheduled';
+      const skipPrecheck = typeof ticket.payload?.skipPrecheck === 'boolean' ? ticket.payload.skipPrecheck : undefined;
+      const maxTailBytes = typeof ticket.payload?.maxTailBytes === 'number' ? ticket.payload.maxTailBytes : undefined;
+      const record = await this.launchRun(automationId, {
+        trigger,
+        ...(skipPrecheck !== undefined ? { skipPrecheck } : {}),
+        ...(maxTailBytes !== undefined ? { maxTailBytes } : {}),
+        skipSpawnGate: true,
+      });
+      return { runId: record.runId, automationId: record.automationId, status: record.status, exitCode: record.exitCode };
+    });
+    return queue;
   }
 
   public isRunning(): boolean {
@@ -126,6 +178,9 @@ export class AutomationScheduler {
     if (this.running) return;
     this.stopped = false;
     this.running = true;
+    if (!this.disableSpawnGate) {
+      this.bindSpawnQueue().recoverAndArmIfNeeded();
+    }
 
     const currentNow = this.nowFn();
     if (!this.lastTickAt) {
@@ -149,6 +204,11 @@ export class AutomationScheduler {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+    if (this.unregisterQueueExecutor) {
+      this.unregisterQueueExecutor();
+      this.unregisterQueueExecutor = null;
+      this.boundSpawnQueue = null;
     }
   }
 
@@ -298,7 +358,59 @@ export class AutomationScheduler {
 
   private launchRun(id: string, options: RunAutomationOptions): Promise<AutomationRunRecord> {
     const runPromise = Promise.resolve()
-      .then(() => this.runnerFn(this.store, id, options))
+      .then(async () => {
+        if (!this.disableSpawnGate && options.skipSpawnGate !== true) {
+          const queue = this.bindSpawnQueue();
+          const probeFn = options.probePressure ?? this.probePressureOption ?? probeMachinePressure;
+          const probe = await probeFn({
+            workerKind: 'automation',
+            inFlightReservedMb: queue.getInFlightReservedMb(),
+          });
+          if (!probe.ok) {
+            const automation = this.store.get(id);
+            const trigger = options.trigger ?? 'scheduled';
+            const nowIso = this.nowFn().toISOString();
+            const enq = queue.enqueue({
+              source: 'automation',
+              kind: 'automation',
+              dedupeKey: `automation:${id}`,
+              label: automation?.name ?? id,
+              reasons: probe.reasons,
+              probe,
+              payload: {
+                automationId: id,
+                trigger,
+                ...(options.skipPrecheck !== undefined ? { skipPrecheck: options.skipPrecheck } : {}),
+                ...(options.maxTailBytes !== undefined ? { maxTailBytes: options.maxTailBytes } : {}),
+              },
+            });
+            const queuedRecord: AutomationRunRecord = {
+              runId: crypto.randomUUID(),
+              automationId: id,
+              automationName: automation?.name ?? id,
+              trigger,
+              startedAt: nowIso,
+              endedAt: nowIso,
+              durationMs: 0,
+              exitCode: null,
+              signal: null,
+              status: 'queued',
+              stdoutTail: '',
+              stderrTail: '',
+              stdoutTruncated: false,
+              stderrTruncated: false,
+              precheckRan: false,
+              ticketId: enq.ticketId,
+              queuePosition: enq.position,
+              error: `Queued (ticket ${enq.ticketId}, position ${enq.position}): ${probe.reasons.join('; ')}`,
+            };
+            this.store.appendRun(queuedRecord);
+            return queuedRecord;
+          }
+          queue.recordImmediateSpawn('automation', probe.estimatedMb, `auto-${id}-${Date.now().toString(36)}`);
+        }
+        return await this.runnerFn(this.store, id, { ...options, skipSpawnGate: true });
+      })
       .then((record) => {
         this.onRunRecorded?.(record);
         return record;

@@ -4,7 +4,7 @@
  * can share a single implementation with zero Electron runtime coupling.
  */
 
-export type AutomationRunStatus = 'ok' | 'failed' | 'skipped_precheck' | 'timeout' | 'missed';
+export type AutomationRunStatus = 'ok' | 'failed' | 'skipped_precheck' | 'timeout' | 'missed' | 'queued';
 
 export type AutomationTrigger = 'manual' | 'scheduled';
 
@@ -51,6 +51,10 @@ export interface AutomationRunRecord {
   precheckTimedOut?: boolean;
   precheckStderrTail?: string;
   error?: string;
+  /** Durable spawn-queue ticket id when status === 'queued'. */
+  ticketId?: string;
+  /** 1-based FIFO position at enqueue time when status === 'queued'. */
+  queuePosition?: number;
 }
 
 export interface CreateAutomationInput {

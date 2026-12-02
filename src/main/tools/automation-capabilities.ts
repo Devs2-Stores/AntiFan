@@ -10,6 +10,7 @@ import { getAutomationScheduler, getAutomationStore } from '../automation/servic
 import type { AutomationStore } from '../automation/store';
 import type { AutomationRunStatus } from '../automation/types';
 import type { CapabilityCatalogue } from './capability-catalogue';
+import { readSpawnQueueSnapshot } from '../spawn/spawn-queue';
 
 const VALID_RUN_STATUSES: ReadonlySet<AutomationRunStatus> = new Set([
   'ok',
@@ -17,6 +18,7 @@ const VALID_RUN_STATUSES: ReadonlySet<AutomationRunStatus> = new Set([
   'skipped_precheck',
   'timeout',
   'missed',
+  'queued',
 ]);
 
 const READ_ONLY_AUTOMATION_POLICY = {
@@ -69,6 +71,18 @@ export function registerAutomationCapabilities(
       const runningIds = resolveRunningIds();
       const now = resolveNow();
       const latestRuns = store.getLatestRunsByAutomation();
+      const queuedByAutoId = new Map<string, { ticketId: string; position: number; reasons: string[] }>();
+      try {
+        const snap = readSpawnQueueSnapshot({ source: 'automation', now: () => now.getTime() });
+        for (const t of snap.pending) {
+          const aid = typeof t.payload?.automationId === 'string' ? t.payload.automationId : '';
+          if (aid && !queuedByAutoId.has(aid)) {
+            queuedByAutoId.set(aid, { ticketId: t.ticketId, position: t.position ?? 1, reasons: t.reasons });
+          }
+        }
+      } catch {
+        // Queue snapshot is best-effort for read-only listing
+      }
 
       const automations = store
         .list()
@@ -84,6 +98,7 @@ export function registerAutomationCapabilities(
             }
           }
           const last = latestRuns.get(a.id) ?? null;
+          const queuedInfo = queuedByAutoId.get(a.id) ?? null;
           return {
             ...a,
             nextRunAt,
@@ -91,6 +106,7 @@ export function registerAutomationCapabilities(
             lastStatus: last ? last.status : null,
             lastDurationMs: last ? last.durationMs : null,
             running: runningIds.has(a.id),
+            ...(queuedInfo ? { queued: true, queuedTicket: queuedInfo } : {}),
           };
         });
 
@@ -112,7 +128,7 @@ export function registerAutomationCapabilities(
         automationId: { type: 'string', description: 'Filter by automation id' },
         status: {
           type: 'string',
-          enum: ['ok', 'failed', 'skipped_precheck', 'timeout', 'missed'],
+          enum: ['ok', 'failed', 'skipped_precheck', 'timeout', 'missed', 'queued'],
           description: 'Filter by run status',
         },
         limit: { type: 'number', description: 'Max records (1-200, default 20)' },
@@ -126,7 +142,7 @@ export function registerAutomationCapabilities(
         if (typeof params.status !== 'string' || !VALID_RUN_STATUSES.has(params.status as AutomationRunStatus)) {
           throw new CapabilityError(
             'INVALID_ARGUMENT',
-            'status must be one of ok | failed | skipped_precheck | timeout | missed',
+            'status must be one of ok | failed | skipped_precheck | timeout | missed | queued',
           );
         }
       }

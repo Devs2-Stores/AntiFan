@@ -7,6 +7,7 @@
 import fs from "node:fs";
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -16,7 +17,7 @@ import { claimedCells, parseReport, validateReportText } from "./report.mjs";
 import { defaultSessionsDir, effectiveRunState, judgeLiveness, pidAlive, quietMs, sessionActivityAt, START_GRACE_MS, UNDELIVERED_AFTER_MS, undeliveredWhy } from "./worker-liveness.mjs";
 import { FALLBACK_TICK_MS, nextRunChange } from "./event-wait.mjs";
 import { pendingAskOf } from "./ask-dialog.mjs";
-import { buildBoard, jobProgress, overrideSuffix, overridesOf } from "./board.mjs";
+import { buildBoard, formatSpawnQueueLines, jobProgress, overrideSuffix, overridesOf } from "./board.mjs";
 import { reportHeadOf } from "./report-head.mjs";
 import { ingestOutcome, listPending } from "./learn.mjs";
 import { wrapUntrusted } from "./untrusted.mjs";
@@ -27,6 +28,14 @@ import { workerTranscriptText } from "./worker-status.mjs";
 import { nudgeEnter } from "./worker-nudge.mjs";
 import { headlessLiveInfo, isHeadlessRound, judgeHeadlessRound, liveHeadlessRounds, roundRunDir, spawnHeadlessWorker, stopHeadlessWorker, unsettledHeadlessError, waitPathsChange } from "./headless-dispatch.mjs";
 import { checkLoadAdmission } from "./load-gate.mjs";
+
+const _leaderRequire = createRequire(import.meta.url);
+const {
+  SpawnQueue,
+  eventsFileOf: spawnQueueEventsFileOf,
+  readQueueEvents: readSpawnQueueEvents,
+  readSpawnQueueSnapshot,
+} = _leaderRequire("../lib/spawn-queue.cjs");
 
 let nudgeImpl = (terminal) => nudgeEnter(terminal);
 /** Test seam: replace the function that presses Enter in an unstarted worker pane. */
@@ -130,7 +139,7 @@ const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
 const DEFAULT_DATA_ROOT = "E:/Work/.antifan-data";
 const JOB_SCHEMA = "leader-job/1";
 const HOST = "Taiz";
-const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-busy-host", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "force-load", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "dry-run", "ignore-deps", "no-snapshot", "idle", "busy", "send", "pending", "flush", "approve", "reject", "resume", "headless"]);
+const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-busy-host", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "force-load", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "dry-run", "ignore-deps", "no-snapshot", "idle", "busy", "send", "pending", "flush", "approve", "reject", "resume", "headless", "queue", "no-queue"]);
 const VERIFY_KINDS = ["sheet", "dashboard", "storefront", "adhoc"];
 const VERIFY_STATUSES = ["PASS", "WARN", "FAIL", "UNREADABLE"];
 const PROBES = { themeId: "themeId.js", overflow: "overflow.js", "element-rect": "element-rect.js", "dashboard-issue": "dashboard-issue.js", "trello-card": "trello-card.js", "telegram-otp": "telegram-otp.js" };
@@ -282,10 +291,12 @@ Commands
        floor; --allow-low-memory overrides that only on the user's say-so. Any dispatch (fresh or followup) is refused
        (exit 4, "disk is short: ...") while AntiFan's disk-pressure.json reports a volume under its floor; --allow-low-disk
        overrides that only on the user's say-so.
-       A work/followup dispatch (fresh, followup, or headless) also checks host free RAM (ANTIFAN_LEADER_MIN_FREE_MB,
-       default 1536 MB) and 2-sample CPU load 1 s apart (ANTIFAN_LEADER_MAX_CPU, default 90%); under the RAM floor or over
-       the CPU ceiling it refuses with exit 9 (next: suggests waiting or closing idle workers), overridden by
-       --force-load --reason "<why>".
+       A work/followup dispatch (fresh, followup, or headless) also checks host free RAM (hard floor 2048 MB untouched
+       after estimated worker RAM via ANTIFAN_LEADER_MIN_FREE_MB >= 2048), commit/pagefile headroom, 2-sample CPU load
+       (ANTIFAN_LEADER_MAX_CPU, default 90%) and event-loop lag. When resources are tight, dispatch enqueues a FIFO ticket
+       in runtime/spawn-queue/queue.json and returns {queued:true, ticketId, position, reasons} by default; pass --no-queue
+       to refuse with exit 9 (canQueue:true), --queue to also queue on live-worker capacity cap, or --force-load --reason "<why>"
+       for explicit user-approved override.
        Refused (exit 4) when the Leader registry records that the worker's terminal was filed under no AntiFan project
        (terminal.create placed it in a folder no open project owns): its OMP cannot reach the browser tools. Close it with
        close-worker.mjs and create it again in a folder that has a project (for example E:/Work/customizes);
@@ -331,12 +342,15 @@ Commands
        and Opus (included in the plan) and aibox/qwen3.8-flash (paid per use); the machine file
        <ANTIFAN_CONFIG_DIR or ANTIFAN_DATA_ROOT/config>/leader-worker-models.json adds models (merged by id) or moves
        tiers (merged by name). A catalog file that cannot be used makes models and dispatch exit 2.
-  load [--runs-dir DIR]
-       Measure host free RAM, cheap commit/pagefile headroom, and 2-sample CPU load (1 s apart), and print the
-       reading with the ANTIFAN_LEADER_MIN_FREE_MB / ANTIFAN_LEADER_MAX_CPU admission thresholds.
+  load [--runs-dir DIR] [--kind agy|omp|headless|subagent|automation|shell]
+       Measure host free RAM (hard 2048 MB reserve floor), commit headroom, 2-sample CPU load, event-loop lag, and
+       active spawn-queue backlog (<300 ms).
+  queue [list|cancel <ticketId>|drain] [--leader TERMINAL] [--ticket ID] [--reason "<why>"] [--all]
+       Inspect, cancel, or manually drain pending FIFO spawn-queue tickets in <dataRoot>/runtime/spawn-queue/.
   wait-any [--leader TERMINAL] [--timeout-min N] [--stale-min 90] [--undelivered-sec 90] [--stall-min 15] [--escalation-min 3]
-       Watch ALL dispatched jobs of the Leader at once and return when the FIRST one settles, dies, escalates (exit 11:
-       agy stopped/PostInvocation past --escalation-min without a valid report), asks a mid-round question or needs the user.
+       Watch ALL dispatched jobs AND queued spawn tickets of the Leader at once; returns when the FIRST job settles,
+       dies, escalates (exit 11: agy stopped/PostInvocation past --escalation-min without a valid report), asks a
+       mid-round question, needs the user, or a queued spawn ticket drains (event "spawned"|"spawn-expired"|"spawn-failed").
   wait --job DIR [--timeout-min N] [--poll-ms 2000] [--stale-min 90] [--undelivered-sec 90] [--stall-min 15] [--escalation-min 3] [--sessions-dir DIR]
        For agy workers, reads <runs>/<terminal>.agy.json (hook activity) as priority liveness source (fallback: agy-liveness heuristics),
        reporting liveness live|exited|unverifiable, state working|waiting_tool|idle_prompt|stopped, and next. Silence or timeout never proves exit.
@@ -525,6 +539,10 @@ export function parseArgv(argv) {
       cmd = a;
     } else if (cmd === "worker" && !flags.has("_subcmd")) {
       flags.set("_subcmd", [a]);
+    } else if (cmd === "queue" && !flags.has("_subcmd")) {
+      flags.set("_subcmd", [a]);
+    } else if (cmd === "queue" && !flags.has("_arg")) {
+      flags.set("_arg", [a]);
     } else {
       throw new CliError(EXIT.USAGE, `unexpected argument ${JSON.stringify(a)}`);
     }
@@ -551,6 +569,38 @@ const runsDirOf = (flags) =>
 const COMMIT_READING_MAX_AGE_MS = 60_000;
 /** Main writes its commit reading into the runtime dir that also holds the runs dir. */
 const commitFileOf = (flags) => path.join(path.dirname(path.resolve(runsDirOf(flags))), "commit-pressure.json");
+/** Durable FIFO spawn queue lives beside runs under `<dataRoot>/runtime/spawn-queue` (or isolated test runtime dir). */
+const spawnQueueDirOf = (flags) => path.join(path.dirname(path.resolve(runsDirOf(flags))), "spawn-queue");
+
+function compactQueueTicket(t) {
+  return {
+    ticketId: t.ticketId,
+    ...(Number.isInteger(t.position) ? { position: t.position } : {}),
+    source: t.source,
+    kind: t.kind,
+    status: t.status,
+    ...(t.jobName ? { job: t.jobName } : {}),
+    ...(t.jobDir ? { jobDir: t.jobDir } : {}),
+    ...(t.label ? { label: t.label } : {}),
+    reasons: Array.isArray(t.reasons) ? t.reasons : [],
+    ...(Number.isFinite(t.waitedMs) ? { waitedMs: t.waitedMs, waitedSec: t.waitedSec ?? Math.floor(t.waitedMs / 1000) } : {}),
+    expiresAt: t.expiresAt,
+    ...(Number.isFinite(t.expiresInMs) ? { expiresInMs: t.expiresInMs } : {}),
+    ...(t.result ? { result: t.result } : {}),
+    ...(t.error ? { error: t.error } : {}),
+  };
+}
+
+function readLeaderQueueSummary(flags, leaderFilter = null) {
+  const snap = readSpawnQueueSnapshot({ queueDir: spawnQueueDirOf(flags), leaderId: leaderFilter });
+  return {
+    count: snap.count,
+    totalPending: snap.totalPending,
+    inFlightReservedMb: snap.inFlightReservedMb,
+    pending: snap.pending.map(compactQueueTicket),
+    recent: snap.recent.slice(0, 10).map(compactQueueTicket),
+  };
+}
 
 /**
  * AntiFan Main's latest Windows commit reading (written every 10 s), or null when there is none
@@ -1494,8 +1544,14 @@ function cmdModels(flags) {
 }
 
 async function cmdLoad(flags) {
+  const workerKind = one(flags, "worker-kind") || "agy";
+  const queueDir = spawnQueueDirOf(flags);
+  const queueSnap = readSpawnQueueSnapshot({ queueDir });
   const verdict = await checkLoadAdmission({
     commitFile: commitFileOf(flags),
+    runsDir: runsDirOf(flags),
+    workerKind,
+    inFlightReservedMb: queueSnap.inFlightReservedMb,
     alwaysSampleCpu: true,
     ...loadProbeOptions(),
   });
@@ -1503,18 +1559,147 @@ async function cmdLoad(flags) {
     cmd: "load",
     ok: true,
     admit: verdict.ok,
+    freeMb: verdict.freeMb,
+    reserveMb: verdict.reserveMb,
+    commitFreeMb: verdict.commitFreeMb,
+    cpuPct: verdict.cpuPct,
+    lagMs: verdict.lagMs,
+    liveWorkers: verdict.liveWorkers,
+    workerKind: verdict.workerKind,
+    estimatedMb: verdict.estimatedMb,
+    requiredFreeMb: verdict.requiredFreeMb,
+    projectedFreeMb: verdict.projectedFreeMb,
+    reasons: verdict.reasons,
     reading: verdict.reading,
     thresholds: verdict.thresholds,
     breached: {
       ramLow: verdict.ramLow,
+      commitLow: verdict.commitLow,
       cpuHigh: verdict.cpuHigh,
+      lagHigh: verdict.lagHigh,
       reasons: verdict.reasons,
+    },
+    spawnQueue: {
+      count: queueSnap.count,
+      inFlightReservedMb: queueSnap.inFlightReservedMb,
+      pending: queueSnap.pending.map(compactQueueTicket),
     },
   });
   return EXIT.OK;
 }
 
-async function cmdDispatch(flags) {
+function buildFlagsFromQueuedPayload(payload, baseFlags) {
+  const sub = new Map();
+  const put = (k, v) => {
+    if (v !== undefined && v !== null && v !== false) sub.set(k, Array.isArray(v) ? v : [v]);
+  };
+  put("job", payload.jobDir);
+  put("worker", payload.worker);
+  put("prompt", payload.promptPath);
+  put("kind", payload.kind);
+  if (payload.explicitCli) put("cli", payload.explicitCli);
+  if (payload.headless) put("headless", true);
+  if (payload.explicitMode) put("mode", payload.explicitMode);
+  if (payload.cwd) put("cwd", payload.cwd);
+  if (payload.tier) put("tier", payload.tier);
+  if (payload.model) put("model", payload.model);
+  if (payload.effort) put("effort", payload.effort);
+  if (payload.reason) put("reason", payload.reason);
+  if (payload.resume) put("resume", true);
+  if (payload.allowBusy) put("allow-busy", true);
+  if (payload.allowBusyHost) put("allow-busy-host", true);
+  if (payload.allowLowMemory) put("allow-low-memory", true);
+  if (payload.allowLowDisk) put("allow-low-disk", true);
+  if (payload.allowNoOwner) put("allow-no-owner", true);
+  if (payload.allowExtraRound) put("allow-extra-round", true);
+  if (payload.ignoreDeps) put("ignore-deps", true);
+  if (payload.skipTokenProbe) put("skip-token-probe", true);
+  if (payload.allowIdeSuffixModel) put("allow-ide-suffix-model", true);
+  if (Array.isArray(payload.files) && payload.files.length) put("files", payload.files);
+  if (payload.noSnapshot) put("no-snapshot", true);
+  if (payload.snapshotMaxMb) put("snapshot-max-mb", payload.snapshotMaxMb);
+  if (Array.isArray(payload.caps) && payload.caps.length) put("cap", payload.caps);
+  if (Array.isArray(payload.forbid) && payload.forbid.length) put("forbid", payload.forbid);
+  if (baseFlags?.has("runs-dir")) sub.set("runs-dir", baseFlags.get("runs-dir"));
+  if (baseFlags?.has("sessions-dir")) sub.set("sessions-dir", baseFlags.get("sessions-dir"));
+  if (baseFlags?.has("agy-data-dir")) sub.set("agy-data-dir", baseFlags.get("agy-data-dir"));
+  return sub;
+}
+
+async function drainLeaderDispatchQueue(flags, { silent = false } = {}) {
+  const queueDir = spawnQueueDirOf(flags);
+  const dataRoot = process.env.ANTIFAN_DATA_ROOT || DEFAULT_DATA_ROOT;
+  const q = new SpawnQueue({
+    dataRoot,
+    queueDir,
+    runsDir: runsDirOf(flags),
+    probe: (probeOpts) =>
+      checkLoadAdmission({
+        ...probeOpts,
+        commitFile: commitFileOf(flags),
+        runsDir: runsDirOf(flags),
+        ...loadProbeOptions(),
+      }),
+  });
+  q.registerExecutor("leader-dispatch", async (ticket) => {
+    const subFlags = buildFlagsFromQueuedPayload(ticket.payload || {}, flags);
+    let captured = null;
+    await cmdDispatch(subFlags, {
+      skipLoadGate: true,
+      suppressEmit: silent,
+      onEmit: (obj) => {
+        captured = obj;
+      },
+    });
+    return captured ?? { ok: true, job: ticket.jobName, jobDir: ticket.jobDir };
+  });
+  try {
+    return await q.drainOnce();
+  } finally {
+    q.stop();
+  }
+}
+
+async function cmdQueue(flags) {
+  const action = String(one(flags, "_subcmd") || "list").toLowerCase();
+  const queueDir = spawnQueueDirOf(flags);
+  const dataRoot = process.env.ANTIFAN_DATA_ROOT || DEFAULT_DATA_ROOT;
+  if (action === "list" || action === "status") {
+    const leaderFilter = one(flags, "all") === true ? null : one(flags, "leader") || null;
+    const snap = readSpawnQueueSnapshot({ queueDir, leaderId: leaderFilter });
+    emit({
+      cmd: "queue",
+      action: "list",
+      ok: true,
+      queueFile: snap.queueFile,
+      count: snap.count,
+      totalPending: snap.totalPending,
+      spawningCount: snap.spawningCount,
+      inFlightReservedMb: snap.inFlightReservedMb,
+      pending: snap.pending.map(compactQueueTicket),
+      recent: snap.recent.map(compactQueueTicket),
+    });
+    return EXIT.OK;
+  }
+  if (action === "cancel") {
+    const ticketId = one(flags, "ticket") || one(flags, "_arg");
+    if (!ticketId) throw new CliError(EXIT.USAGE, "queue cancel requires --ticket <ticketId> (or positional <ticketId>)");
+    const reason = one(flags, "reason") || "cancelled via leader-job queue cancel";
+    const q = new SpawnQueue({ dataRoot, queueDir });
+    const res = q.cancel(ticketId, reason);
+    q.stop();
+    emit({ cmd: "queue", action: "cancel", ok: res.cancelled, ...res });
+    return res.cancelled ? EXIT.OK : EXIT.REFUSED;
+  }
+  if (action === "drain") {
+    const res = await drainLeaderDispatchQueue(flags, { silent: true });
+    emit({ cmd: "queue", action: "drain", ok: true, ...res });
+    return EXIT.OK;
+  }
+  throw new CliError(EXIT.USAGE, `queue subcommand must be list, cancel, or drain (got ${JSON.stringify(action)})`);
+}
+
+async function cmdDispatch(flags, internalOpts = {}) {
   const { dir, job } = loadJob(flags);
   const reqCtx = beginRequest("dispatch", job, dir, flags);
   if (reqCtx.replayed) return EXIT.OK;
@@ -1960,25 +2145,102 @@ async function cmdDispatch(flags) {
   if (allowBusyHost && !allowBusyHostReason) {
     throw new CliError(EXIT.USAGE, '--allow-busy-host needs --reason "<why exceeding LEADER_MAX_LIVE_WORKERS is justified>"');
   }
+  const noQueue = one(flags, "no-queue") === true;
+  const queueOnCapacity = one(flags, "queue") === true;
+  const spawnQueueDir = spawnQueueDirOf(flags);
+  const spawnDataRoot = process.env.ANTIFAN_DATA_ROOT || DEFAULT_DATA_ROOT;
+  const dispatchWorkerKind = headless ? "headless" : isAgy ? "agy" : "omp";
+  const dispatchLeaderId = job.leader?.terminal || one(flags, "leader") || process.env.ANTIFAN_TERMINAL_SESSION_ID?.trim() || null;
+  const enqueueCurrentDispatch = (reasons, probe = null) => {
+    const q = new SpawnQueue({ dataRoot: spawnDataRoot, queueDir: spawnQueueDir, runsDir });
+    const enq = q.enqueue({
+      source: "leader-dispatch",
+      kind: dispatchWorkerKind,
+      leaderId: dispatchLeaderId,
+      jobDir: fwd(dir),
+      jobName: job.job,
+      label: `${job.slug} r${n} (${kind}${headless ? "/headless" : ""})`,
+      reasons,
+      probe,
+      payload: {
+        jobDir: fwd(dir),
+        worker,
+        promptPath,
+        kind,
+        explicitCli,
+        cli,
+        headless,
+        explicitMode: explicitMode ?? null,
+        cwd: themeCwd ? fwd(themeCwd) : null,
+        tier: one(flags, "tier") ?? null,
+        model: one(flags, "model") ?? null,
+        effort: one(flags, "effort") ?? null,
+        reason: one(flags, "reason") ?? null,
+        resume,
+        allowBusy: one(flags, "allow-busy") === true,
+        allowBusyHost,
+        allowLowMemory: one(flags, "allow-low-memory") === true,
+        allowLowDisk: one(flags, "allow-low-disk") === true,
+        allowNoOwner: one(flags, "allow-no-owner") === true,
+        allowExtraRound: one(flags, "allow-extra-round") === true,
+        ignoreDeps,
+        skipTokenProbe: skipProbe,
+        allowIdeSuffixModel: one(flags, "allow-ide-suffix-model") === true,
+        files: many(flags, "files"),
+        noSnapshot: one(flags, "no-snapshot") === true,
+        snapshotMaxMb: one(flags, "snapshot-max-mb") ?? null,
+        caps: many(flags, "cap"),
+        forbid: many(flags, "forbid"),
+      },
+    });
+    q.stop();
+    const queuedOut = {
+      cmd: "dispatch",
+      ok: true,
+      queued: true,
+      ticketId: enq.ticketId,
+      position: enq.position,
+      reasons: enq.reasons,
+      probe: enq.probe,
+      expiresAt: enq.expiresAt,
+      job: job.job,
+      jobDir: fwd(dir),
+      round: n,
+      kind,
+      worker,
+      cli,
+      headless,
+      workerKind: dispatchWorkerKind,
+      estimatedMb: enq.estimatedMb,
+      next: `wait for host resources (node ${fwd(path.join(HERE, "leader-job.mjs"))} wait-any receives event "spawned"), inspect with "queue list", or cancel with "queue cancel ${enq.ticketId}"`,
+    };
+    if (typeof internalOpts.onEmit === "function") internalOpts.onEmit(queuedOut);
+    if (!internalOpts.suppressEmit) emit(queuedOut);
+    return EXIT.OK;
+  };
   let capacityOverride = null;
   if (mode === "fresh") {
     const maxLiveWorkers = resolveMaxLiveWorkers(process.env);
-    const leaderIdForCap = job.leader?.terminal || one(flags, "leader") || process.env.ANTIFAN_TERMINAL_SESSION_ID?.trim() || null;
+    const leaderIdForCap = dispatchLeaderId;
     const liveWorkerIds = leaderIdForCap
       ? countLeaderLiveWorkers({ leader: leaderIdForCap, runsDir, jobs: readLeaderJobs(leaderIdForCap), excludeTerminal: worker })
       : [];
     if (liveWorkerIds.length >= maxLiveWorkers) {
       if (!allowBusyHost) {
+        if (queueOnCapacity && !noQueue) {
+          return enqueueCurrentDispatch([`CAPACITY: ${liveWorkerIds.length} live workers for ${leaderIdForCap} >= LEADER_MAX_LIVE_WORKERS (${maxLiveWorkers})`]);
+        }
         throw new CliError(
           EXIT.CAPACITY,
-          `CAPACITY: ${liveWorkerIds.length} live workers for ${leaderIdForCap} >= LEADER_MAX_LIVE_WORKERS (${maxLiveWorkers}): ${liveWorkerIds.join(", ")}. Wait for running workers to finish or close idle workers, or pass --allow-busy-host --reason "<why>"`,
+          `CAPACITY: ${liveWorkerIds.length} live workers for ${leaderIdForCap} >= LEADER_MAX_LIVE_WORKERS (${maxLiveWorkers}): ${liveWorkerIds.join(", ")}. Wait for running workers to finish, close idle workers, pass --queue to enqueue, or pass --allow-busy-host --reason "<why>"`,
           {
             errorCode: "CAPACITY",
             reason: "CAPACITY",
+            canQueue: true,
             liveCount: liveWorkerIds.length,
             maxLiveWorkers,
             liveWorkers: liveWorkerIds,
-            next: `wait for a worker to settle (node ${fwd(path.join(HERE, "leader-job.mjs"))} wait-any) or close idle workers (close-worker.mjs <TERMINAL>), or pass --allow-busy-host --reason "<why>"`,
+            next: `wait for a worker to settle (node ${fwd(path.join(HERE, "leader-job.mjs"))} wait-any), pass --queue to enter the FIFO spawn queue, or close idle workers (close-worker.mjs <TERMINAL>)`,
           },
         );
       }
@@ -1986,24 +2248,39 @@ async function cmdDispatch(flags) {
       process.stderr.write(`note: --allow-busy-host bypassed CAPACITY (${liveWorkerIds.length}/${maxLiveWorkers} live workers): ${allowBusyHostReason}\n`);
     }
   }
-  // Load admission gate applies to every work/followup dispatch (fresh, followup, and headless modes alike).
+  // Machine pressure admission gate applies to every work/followup dispatch (fresh, followup, and headless modes alike).
+  // Under RAM (< 2048 MB reserve after worker estimate), commit, CPU, or lag pressure:
+  //   - Default: enqueue into durable FIFO spawn queue and return `{ queued: true, ticketId, position, reasons }`
+  //   - `--no-queue`: refuse with exit 9 (`event: "load-refused"`, `canQueue: true`)
   // Close and review rounds are wrap-up steps and are not blocked.
   let loadCheck = null;
-  if (work) {
+  if (work && !internalOpts.skipLoadGate) {
     if (forceLoad) {
       process.stderr.write(`note: --force-load bypassed load admission gate: ${forceLoadReason}\n`);
     } else {
-      loadCheck = await checkLoadAdmission({ commitFile: commitFileOf(flags), ...loadProbeOptions() });
+      const queueSnap = readSpawnQueueSnapshot({ queueDir: spawnQueueDir });
+      loadCheck = await checkLoadAdmission({
+        commitFile: commitFileOf(flags),
+        runsDir,
+        workerKind: dispatchWorkerKind,
+        inFlightReservedMb: queueSnap.inFlightReservedMb,
+        ...(one(flags, "allow-low-memory") === true || mode === "followup" ? { minCommitFreeMb: 0, ignoreCommitAlarm: true } : {}),
+        ...loadProbeOptions(),
+      });
       if (!loadCheck.ok) {
+        if (!noQueue) {
+          return enqueueCurrentDispatch(loadCheck.reasons, loadCheck);
+        }
         throw new CliError(
           EXIT.STALLED,
-          `host overloaded: ${loadCheck.reasons.join("; ")}. Wait for running workers to settle or close idle workers before dispatching more work; pass --force-load --reason "<why>" to override`,
+          `host overloaded: ${loadCheck.reasons.join("; ")}. Omit --no-queue to enter the durable FIFO spawn queue, or wait for running workers to settle / close idle workers; pass --force-load --reason "<why>" to override`,
           {
             event: "load-refused",
+            canQueue: true,
             load: loadCheck.reading,
             thresholds: loadCheck.thresholds,
             reasons: loadCheck.reasons,
-            next: `wait for running workers to settle (node ${fwd(path.join(HERE, "leader-job.mjs"))} wait-any) or close idle workers (node ${fwd(path.join(HERE, "leader-job.mjs"))} reap / close-worker.mjs <TERMINAL>), inspect with load, then dispatch again; override with --force-load --reason "<why>"`,
+            next: `omit --no-queue to enqueue into the FIFO spawn queue, wait for running workers to settle (node ${fwd(path.join(HERE, "leader-job.mjs"))} wait-any), or close idle workers (reap / close-worker.mjs <TERMINAL>); override with --force-load --reason "<why>"`,
           },
         );
       }
@@ -2248,7 +2525,17 @@ async function cmdDispatch(flags) {
     ...(dispatchNotes.length ? { note: dispatchNotes.join("; ") } : {}),
   });
   saveJob(dir, job);
-  emit(out);
+  if (work && !internalOpts.skipLoadGate && (mode === "fresh" || headless)) {
+    try {
+      const rq = new SpawnQueue({ dataRoot: spawnDataRoot, queueDir: spawnQueueDir, runsDir });
+      rq.recordImmediateSpawn(dispatchWorkerKind, loadCheck?.estimatedMb, `${job.job}-r${n}`);
+      rq.stop();
+    } catch {
+      // Best-effort ramp-up reservation
+    }
+  }
+  if (typeof internalOpts.onEmit === "function") internalOpts.onEmit(out);
+  if (!internalOpts.suppressEmit) emit(out);
   return EXIT.OK;
 }
 
@@ -2903,18 +3190,40 @@ async function cmdWaitAny(flags) {
         return job.state === "dispatched";
       })
       .map(({ dir }) => dir);
+  const queueDir = spawnQueueDirOf(flags);
+  const waitStartedAt = Date.now() - 1;
+  const pendingQueueTickets = () => readSpawnQueueSnapshot({ queueDir, leaderId: leader }).pending;
+  const readTerminalQueueEvent = () => {
+    const evs = readSpawnQueueEvents({ queueDir, leaderId: leader, sinceAt: waitStartedAt });
+    return evs.find((e) => e && (e.event === "spawned" || e.event === "expired" || e.event === "failed")) ?? null;
+  };
   const initialDispatched = dispatchedDirs();
+  const initialQueued = pendingQueueTickets();
   const depScan = findReadyJobs({ jobsRoot: jobsRoot(), leader, cliScript });
   if (depScan.unblocked.length > 0) {
     emit(buildUnblockedEvent(depScan.unblocked, { stillWatching: initialDispatched.length }));
     return EXIT.OK;
   }
-  if (!initialDispatched.length && !depScan.blocked.length) {
+  if (!initialDispatched.length && !depScan.blocked.length && !initialQueued.length) {
     emit({ cmd: "wait-any", event: "nothing-to-wait", leader });
     return EXIT.OK;
   }
   const cleanupWaiter = registerLeaderWaiter(leader, "wait-any");
   const ac = new AbortController();
+  let queueWatcher = null;
+  let wakeQueue = null;
+  try {
+    if (fs.existsSync(queueDir)) {
+      queueWatcher = fs.watch(queueDir, { persistent: false }, () => {
+        if (wakeQueue) {
+          const fn = wakeQueue;
+          wakeQueue = null;
+          fn();
+        }
+      });
+      queueWatcher.on("error", () => {});
+    }
+  } catch {}
   try {
     const passthrough = ["timeout-min", "poll-ms", "stale-min", "undelivered-sec", "stall-min", "escalation-min", "sessions-dir", "runs-dir", "agy-data-dir"];
     const watched = new Map();
@@ -2933,18 +3242,39 @@ async function cmdWaitAny(flags) {
     let first = null;
     while (!first) {
       watchNew();
+      const queuedNow = pendingQueueTickets();
+      if (queuedNow.some((t) => t.source === "leader-dispatch")) {
+        try {
+          await drainLeaderDispatchQueue(flags, { silent: true });
+        } catch {
+          // Best-effort drain; keep watching even if probe/dispatch threw
+        }
+      }
+      const qEv = readTerminalQueueEvent();
+      if (qEv) {
+        first = { kind: "queue-event", queueEvent: qEv };
+        break;
+      }
+      const queuedAfterDrain = pendingQueueTickets();
       if (watched.size === 0) {
         const cur = findReadyJobs({ jobsRoot: jobsRoot(), leader, cliScript });
         if (cur.unblocked.length > 0) {
           first = { kind: "unblocked", unblocked: cur.unblocked };
           break;
         }
-        if (!cur.blocked.length) {
+        if (!cur.blocked.length && queuedAfterDrain.length === 0) {
           emit({ cmd: "wait-any", event: "nothing-to-wait", leader });
           return EXIT.OK;
         }
         if (Date.now() - started >= timeoutMs) {
-          emit({ cmd: "wait-any", event: "timeout", leader, blocked: cur.blocked.map((b) => b.job), exit: EXIT.TIMEOUT });
+          emit({
+            cmd: "wait-any",
+            event: "timeout",
+            leader,
+            blocked: cur.blocked.map((b) => b.job),
+            ...(queuedAfterDrain.length ? { queuedTickets: queuedAfterDrain.map(compactQueueTicket) } : {}),
+            exit: EXIT.TIMEOUT,
+          });
           return EXIT.TIMEOUT;
         }
       }
@@ -2954,15 +3284,40 @@ async function cmdWaitAny(flags) {
           : rescanMs;
       let tickTimer;
       const tickPromise = new Promise((resolve) => {
-        tickTimer = setTimeout(() => resolve(null), tickMs);
+        wakeQueue = () => resolve(null);
+        tickTimer = setTimeout(() => {
+          wakeQueue = null;
+          resolve(null);
+        }, tickMs);
       });
       let raceResult;
       try {
         raceResult = await Promise.race([...watched.values(), depPromise, tickPromise]);
       } finally {
         clearTimeout(tickTimer);
+        wakeQueue = null;
       }
       if (raceResult && raceResult.kind !== "aborted") first = raceResult;
+    }
+    if (first.kind === "queue-event") {
+      const ev = first.queueEvent;
+      const evName = ev.event === "spawned" ? "spawned" : ev.event === "expired" ? "spawn-expired" : "spawn-failed";
+      emit({
+        cmd: "wait-any",
+        event: evName,
+        leader,
+        ticketId: ev.ticketId,
+        source: ev.source,
+        kind: ev.kind,
+        job: ev.jobName ?? null,
+        jobDir: ev.jobDir ?? null,
+        label: ev.label ?? null,
+        ...(ev.result ? { result: ev.result } : {}),
+        ...(ev.error ? { error: ev.error } : {}),
+        ...(ev.waitedMs !== undefined ? { waitedMs: ev.waitedMs } : {}),
+        stillWatching: watched.size,
+      });
+      return EXIT.OK;
     }
     if (first.kind === "unblocked") {
       emit(buildUnblockedEvent(first.unblocked, { stillWatching: watched.size }));
@@ -2989,6 +3344,9 @@ async function cmdWaitAny(flags) {
     });
     return first.code;
   } finally {
+    try {
+      queueWatcher?.close();
+    } catch {}
     ac.abort();
     cleanupWaiter();
   }
@@ -3605,7 +3963,17 @@ function cmdAnswer(flags) {
     ...(round.answer.onlyUser ? { onlyUser: true, reasons: round.answer.reasons } : {}),
   });
   saveJob(dir, job);
-  emit(out);
+  if (work && !internalOpts.skipLoadGate && (mode === "fresh" || headless)) {
+    try {
+      const rq = new SpawnQueue({ dataRoot: spawnDataRoot, queueDir: spawnQueueDir, runsDir });
+      rq.recordImmediateSpawn(dispatchWorkerKind, loadCheck?.estimatedMb, `${job.job}-r${n}`);
+      rq.stop();
+    } catch {
+      // Best-effort ramp-up reservation
+    }
+  }
+  if (typeof internalOpts.onEmit === "function") internalOpts.onEmit(out);
+  if (!internalOpts.suppressEmit) emit(out);
   return EXIT.OK;
 }
 
@@ -4020,6 +4388,8 @@ function cmdStatus(flags) {
     jobs.push(...readLeaderJobs(leader));
   }
   const runsDir = runsDirOf(flags);
+  const statusLeader = one(flags, "job") ? jobs[0]?.job.leader?.terminal ?? null : (one(flags, "leader") || process.env.ANTIFAN_TERMINAL_SESSION_ID || null);
+  const queueSummary = readLeaderQueueSummary(flags, one(flags, "job") ? null : statusLeader);
   const peers = one(flags, "job") ? readLeaderJobs(jobs[0]?.job.leader?.terminal) : jobs;
   let listed = 0;
   let leaked = 0;
@@ -4033,6 +4403,8 @@ function cmdStatus(flags) {
     const last = job.rounds.at(-1);
     const pendingGates = job.state === "closed" ? [] : pendingGatesOf(job);
     const dc = depChain(dir);
+    const normJobDir = path.resolve(dir).replace(/\\/g, "/").toLowerCase();
+    const jobQueued = queueSummary.pending.filter((t) => typeof t.jobDir === "string" && path.resolve(t.jobDir).replace(/\\/g, "/").toLowerCase() === normJobDir);
     const blockedOpen = job.state === "open" && !dc.ready ? `blocked by unfinished deps: ${blockingSummary(dc.blocking)}${overrideSuffix(job)}` : null;
     const baseBlocking = job.state === "closed" && leaks.length ? `close the leaked worker terminals: ${leaks.map((w) => w.terminal).join(", ")}` : finishedUnsettled(job, runsDir) ?? blockedOpen ?? `${blockingText(job)}${overrideSuffix(job)}`;
     emit({
@@ -4057,6 +4429,7 @@ function cmdStatus(flags) {
       ...(dc.hasDeps ? { deps: dc.deps, depChain: dc.chains } : {}),
       ...(job.state !== "closed" && dc.blocking.length ? { blockingDeps: dc.blocking } : {}),
       ...(pendingGates.length ? { pendingGates } : {}),
+      ...(jobQueued.length ? { queuedTickets: jobQueued } : {}),
       nextReportPath: reportPathFor(dir, job, job.rounds.length + 1),
       ...(overridesOf(job).length ? { overrides: overridesOf(job) } : {}),
       ...(job.rounds.some((r) => r.skipTokenProbe) ? { tokenProbeSkips: job.rounds.filter((r) => r.skipTokenProbe).map((r) => ({ round: r.n, ...r.skipTokenProbe })) } : {}),
@@ -4073,6 +4446,11 @@ function cmdStatus(flags) {
     ok: true,
     jobs: listed,
     leakedWorkers: leaked,
+    spawnQueue: {
+      count: queueSummary.count,
+      inFlightReservedMb: queueSummary.inFlightReservedMb,
+      pending: queueSummary.pending,
+    },
     pendingLessons,
     ...(leaked ? { note: "terminal.close {sessionId} each leaked worker: a job is not finished while its worker terminals are open" } : {}),
   });
@@ -4324,13 +4702,31 @@ function cmdNeedsMe(flags) {
     { jobsRoot: jobsRoot(), leader, cliScript: path.join(HERE, "leader-job.mjs") },
   );
   const enriched = applyQuestionsToBoard(board, { jobsRoot: jobsRoot(), leader, includeClosed });
+  const queueSummary = readLeaderQueueSummary(flags, includeClosed ? null : leader);
+  const queueLines = formatSpawnQueueLines(queueSummary);
+  const fullText = queueLines.length ? `${enriched.text}\n${queueLines.join("\n")}` : enriched.text;
   const pendingLessons = pendingLessonsReading();
   if (one(flags, "text") === true) {
-    process.stdout.write(`${enriched.text}\n`);
+    process.stdout.write(`${fullText}\n`);
     if (pendingLessons.message) process.stdout.write(`${pendingLessons.message}\n`);
     return EXIT.OK;
   }
-  emit({ cmd: "needs-me", ok: true, rows: enriched.rows, needsMe: enriched.needsMe, groups: enriched.groups, questions: enriched.questions, pendingGates: enriched.pendingGates, text: enriched.text, pendingLessons });
+  emit({
+    cmd: "needs-me",
+    ok: true,
+    rows: enriched.rows,
+    needsMe: enriched.needsMe,
+    groups: enriched.groups,
+    questions: enriched.questions,
+    pendingGates: enriched.pendingGates,
+    spawnQueue: {
+      count: queueSummary.count,
+      inFlightReservedMb: queueSummary.inFlightReservedMb,
+      pending: queueSummary.pending,
+    },
+    text: fullText,
+    pendingLessons,
+  });
   return EXIT.OK;
 }
 
@@ -4780,6 +5176,7 @@ const COMMANDS = {
   "fill-task": cmdFillTask,
   models: cmdModels,
   load: cmdLoad,
+  queue: cmdQueue,
   dispatch: cmdDispatch,
   wait: cmdWait,
   "wait-any": cmdWaitAny,
@@ -4819,7 +5216,8 @@ const COMMAND_FORMS = {
   "gate-create": 'gate-create --job DIR --title "<text>" [--blocks dispatch|close]',
   "gate-resolve": 'gate-resolve --job DIR --id g-<n> --approve|--reject --owner-quote "<owner\'s words>"',
   close: "close --job DIR [--without-done] [--keep-workers]",
-  dispatch: "dispatch --job DIR [--worker TERMINAL] [--headless] [--cli agy|omp] [--reason \"<why>\"] [--kind work|followup|close|review] [--prompt FILE] [--resume] [--cwd DIR] [--allow-busy-host --reason \"<why>\"] [--files \"p1,p2\"] [--snapshot-max-mb N] [--no-snapshot --reason \"<why>\"] [--skip-token-probe] [--ignore-deps --reason TEXT] [--allow-ide-suffix-model]",
+  queue: "queue [list|cancel <ticketId>|drain] [--leader TERMINAL] [--ticket ID] [--reason \"<why>\"] [--all]",
+  dispatch: "dispatch --job DIR [--worker TERMINAL] [--headless] [--cli agy|omp] [--reason \"<why>\"] [--kind work|followup|close|review] [--prompt FILE] [--resume] [--cwd DIR] [--queue|--no-queue] [--allow-busy-host --reason \"<why>\"] [--files \"p1,p2\"] [--snapshot-max-mb N] [--no-snapshot --reason \"<why>\"] [--skip-token-probe] [--ignore-deps --reason TEXT] [--allow-ide-suffix-model]",
   worker: 'worker note --job DIR --round N --text "<note <=500 chars>" | worker done --job DIR --round N --outcome succeeded|failed --report FILE',
   read: "read --job DIR [--round N] [--limit 40]",
   "validate-report": "validate-report --job DIR [--round N]",

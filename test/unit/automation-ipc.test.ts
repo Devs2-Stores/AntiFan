@@ -1,4 +1,4 @@
-import { describe, it } from 'node:test';
+import { after, before, describe, it } from 'node:test';
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -15,6 +15,15 @@ import { createAutomationIpcHandlers, createAutomationIpcRoutes } from '../../sr
 import { AutomationScheduler } from '../../src/main/automation/scheduler';
 import { AutomationStore } from '../../src/main/automation/store';
 import type { AutomationRunRecord } from '../../src/main/automation/types';
+import { setMachinePressureProbeOverride } from '../../src/main/spawn/machine-pressure-probe';
+
+before(() => {
+  setMachinePressureProbeOverride({ freeMb: 8192, totalMb: 16384, cpuPct: 10, lagMs: 2 });
+});
+
+after(() => {
+  setMachinePressureProbeOverride(null);
+});
 
 function makeTempRoot(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-auto-ipc-'));

@@ -33,6 +33,7 @@ const VALID_RUN_STATUSES: ReadonlySet<AutomationRunStatus> = new Set([
   'skipped_precheck',
   'timeout',
   'missed',
+  'queued',
 ]);
 
 const MAX_NAME_LEN = 200;
@@ -479,7 +480,7 @@ export function createAutomationIpcHandlers(deps: AutomationIpcDeps): Automation
         }
         if (rawQuery.status !== undefined && rawQuery.status !== '') {
           if (typeof rawQuery.status !== 'string' || !VALID_RUN_STATUSES.has(rawQuery.status as AutomationRunStatus)) {
-            return fail('INVALID_PAYLOAD', 'status must be one of ok | failed | skipped_precheck | timeout | missed');
+            return fail('INVALID_PAYLOAD', 'status must be one of ok | failed | skipped_precheck | timeout | missed | queued');
           }
           status = rawQuery.status as AutomationRunStatus;
         }
