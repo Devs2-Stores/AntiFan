@@ -114,7 +114,7 @@ const definitions = [
   ['device.swipe', 'Swipe gesture on the physical device.', { x1: { type: 'number' }, y1: { type: 'number' }, x2: { type: 'number' }, y2: { type: 'number' }, durationMs: { type: 'number' } }, ['x1', 'y1', 'x2', 'y2']],
   ['device.type', 'Type text via native keyboard into focused device input.', { text: { type: 'string' } }, ['text']],
   ['device.wait', "Wait on real device ('timeout', 'page_loaded', 'stable').", { type: { type: 'string', enum: ['timeout', 'page_loaded', 'stable'] }, value: { type: 'number', description: 'Timeout ms' }, timeoutMs: { type: 'number' } }, ['type']],
-  ['theme.qa_validate', 'Run Theme QA on bound tab/workspace. CERTIFIED needs anti.visual.compare baselineViewports {compareReceiptId}.', QA_VALIDATE_PROPERTIES, [], [], 'tabId'],
+  ['theme.qa_validate', 'Run Theme QA on bound tab/workspace. Check summary.certification (STRUCTURAL PASS is not CERTIFIED; CERTIFIED needs anti.visual.compare baselineViewports {compareReceiptId}).', QA_VALIDATE_PROPERTIES, [], [], 'tabId'],
   ['theme.debug_bundle', 'Return storefront diagnostic bundle (platform, Liquid, overflow, HS).', { tabId: { type: 'string' } }, [], [], 'tabId'],
   ['theme.settings_check', 'Run offline Haravan settings_schema.json / settings.html / Liquid checks.', { workspaceRoot: { type: 'string' }, files: { type: 'array', items: { type: 'string' }, description: 'Relative paths filter' }, changedSince: { type: ['string', 'number'], description: 'ISO time or epoch ms filter' } }],
   ['theme.assert_cart', 'Inspect passive storefront cart telemetry without adding items.', { tabId: { type: 'string' } }, [], [], 'tabId'],
