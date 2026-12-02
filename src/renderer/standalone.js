@@ -7432,8 +7432,10 @@ contextMenu?.querySelectorAll('.context-item').forEach((item) => {
       // `closeSession` owns base sessions; a split is released through the split API,
       // which accepts the split id as its target.
       if (sessions.find((x) => x.id === targetId)?.splitOf) api?.unsplitTerminal?.(targetId);
-      else api?.closeTerminal(targetId);
+      else void closeTerminalTab(targetId);
     } else if (action === 'close-others') {
+      // The kept tab becomes active first, so main never has to pick a successor elsewhere.
+      if (targetId !== activeId && findSession(targetId)) activateTabLocally(targetId);
       const parentId = sessions.find((x) => x.id === targetId)?.splitOf || '';
       for (const s of sessions) {
         // A split cannot outlive its parent, so the parent (and the siblings sharing
@@ -7473,6 +7475,45 @@ function activateTabLocally(targetId) {
   // window's session" resolves to what the user is looking at. Only a selection reports: traffic
   // stays out of this path (a gap recovered by an ack never repoints anything).
   api?.switchTerminal(targetId);
+}
+
+/** Group key whose strip must stay on screen after the last tab of that group closes. */
+let closeKeepGroupKey = '';
+let closeKeepSessionId = '';
+
+/**
+ * Close a terminal tab without leaving the project on screen. Main re-picks the active
+ * session itself when the active one closes, and its pick is the first session of the whole
+ * list, i.e. usually another project, which drags the strip and sidebar there. So the
+ * successor is chosen here, inside the closed tab's own group, and selected BEFORE the close
+ * is sent. A group left with no tab is pinned so the strip shows it empty instead of hopping.
+ */
+async function closeTerminalTab(id) {
+  const target = findSession(id);
+  if (!target || !api) return false;
+  if (target.splitOf) return api.unsplitTerminal?.(id);
+  if (id === activeId) {
+    let group = null;
+    for (const g of stripGroupsByKey.values()) {
+      if (g.items.some((s) => s.id === id)) { group = g; break; }
+    }
+    if (group) {
+      // A worker the closing Leader drives leaves this group with it: no successor.
+      const tabs = group.items.filter((s) => s && !s.splitOf && (s.id === id || s.workerOf !== id));
+      const at = tabs.findIndex((s) => s.id === id);
+      const successor = tabs[at + 1] || tabs[at - 1] || null;
+      if (successor) {
+        activateTabLocally(successor.id);
+      } else {
+        closeKeepGroupKey = group.key;
+        closeKeepSessionId = id;
+      }
+    }
+  }
+  let closed = false;
+  try { closed = await api.closeTerminal(id); } catch { closed = false; }
+  if (!closed) closeKeepGroupKey = '';
+  return closed;
 }
 
 function startInlineRename(sessionId, tabWrapEl, titleSpanEl) {
@@ -8777,7 +8818,7 @@ function ensureTerminalTabWrap(s, currentWraps) {
       // A split is not a base session: closing it goes through the split API, which
       // takes the split id directly.
       if (s.splitOf) api.unsplitTerminal?.(s.id);
-      else api.closeTerminal(s.id);
+      else void closeTerminalTab(s.id);
     };
 
     wrap.append(b, close);
@@ -10687,6 +10728,12 @@ api?.onTerminalSession((state) => {
   initialPushReceived = true;
   sessions = state.sessions || [];
   activeId = state.activeSessionId || activeId;
+  if (closeKeepGroupKey && !sessions.some((s) => s.id === closeKeepSessionId)) {
+    // The project's last tab just closed: main moved the active session elsewhere, the strip stays.
+    stripSelectedGroupKey = closeKeepGroupKey;
+    stripSelectedAtActiveId = activeId;
+    closeKeepGroupKey = '';
+  }
   reconcileSplitPanes();
   renderTabs();
   refreshLeaderBoard();
