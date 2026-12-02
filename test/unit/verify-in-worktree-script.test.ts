@@ -33,7 +33,7 @@ describe('verify-in-worktree.ps1 source contract', () => {
   });
 
   it('runs only the three verification commands and never the full compile', () => {
-    assert.match(script, /node_modules\\typescript\\bin\\tsc/);
+    assert.match(script, /scripts\\tsc-gate\.mjs/);
     assert.match(script, /scripts\\copy-static\.mjs/);
     assert.match(script, /scripts\\check-renderer-assets\.mjs/);
     assert.doesNotMatch(script, /&\s*npm\b/, 'npm run compile also stages the live daemon host');
@@ -43,7 +43,7 @@ describe('verify-in-worktree.ps1 source contract', () => {
   it('copies the gitignored site-clone dist as real files before tsc, never as a junction', () => {
     const copy = script.indexOf('Copy-Item -LiteralPath $realDist');
     const junction = script.indexOf('New-Item -ItemType Junction');
-    const tsc = script.indexOf("'node_modules\\typescript\\bin\\tsc'");
+    const tsc = script.indexOf("'scripts\\tsc-gate.mjs'");
     assert.match(script, /packages\\site-clone\\dist/);
     assert.match(script, /Copy-Item[^\n]*-Recurse/);
     assert.ok(copy > 0 && junction > 0 && tsc > 0, 'copy, node_modules junction and tsc step all exist');

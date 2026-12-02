@@ -391,6 +391,13 @@ fs.writeFileSync(
   }, null, 2),
   'utf8',
 );
+// Projects default to docked in the Terminal Manager unless listed in project-web-detached.json;
+// this suite certifies standalone per-project windows (lifecycle and shared-window migration).
+fs.writeFileSync(
+  path.join(tempRoot, 'config', 'project-web-detached.json'),
+  JSON.stringify(PROJECTS.map(function (entry) { return entry.projectId; }), null, 2),
+  'utf8',
+);
 
 // A profile as the shared-window layout left it: a document at version 2 whose 'web' record
 // held tabs of several projects and named the project it was presenting, a detached project's
