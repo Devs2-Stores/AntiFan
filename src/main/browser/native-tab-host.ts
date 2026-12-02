@@ -1758,6 +1758,21 @@ export class NativeTabHost extends EventEmitter {
   }
 
   /**
+   * Owner whose Web Hub a terminal link opens in. A row stamped `project:<id>` keeps its owner. Any
+   * other row (a Terminal Manager mint) opens in the project its capsule belongs to: the same
+   * affiliation the capsule list answers as `resolvedProjectId`, which is what files the row under
+   * that project in the manager's strip. Without it the link fell to whichever project window was
+   * focused last, a Web Hub the person was not working in.
+   */
+  public linkOwnerKeyForSession(sessionId: string, ownerKeyValue: string): string {
+    if (parseOwnerKey(ownerKeyValue).kind === 'project' || !this.capsuleManager) return ownerKeyValue;
+    const capsuleId = TerminalManager.getInstance().sessionCapsuleId(sessionId);
+    const capsule = capsuleId ? this.capsuleManager.list().find((c) => c.id === capsuleId) : undefined;
+    const projectId = capsule ? this.capsuleAffiliation(capsule)?.projectId : undefined;
+    return projectId ? `project:${projectId}` : ownerKeyValue;
+  }
+
+  /**
    * Owner key for a Leader's worker in `folder`: the folder's own project when one claims it, else
    * the Leader's project when the folder lies inside it, else what the Manager's mint would file.
    */
@@ -5445,12 +5460,13 @@ export class NativeTabHost extends EventEmitter {
       if (!opener) {
         return refused('TARGET_WINDOW_ABSENT', `No project window can own '${ownerKeyValue}'`);
       }
-      const success = (): TerminalProjectLinkResult => ({ ok: true, sessionId, ownerKey: ownerKeyValue });
-      const targetAbsent = (): TerminalProjectLinkResult => refused('TARGET_WINDOW_ABSENT', `No project window can own '${ownerKeyValue}'`);
+      const linkOwnerKey = host.linkOwnerKeyForSession(sessionId, ownerKeyValue);
+      const success = (): TerminalProjectLinkResult => ({ ok: true, sessionId, ownerKey: linkOwnerKey });
+      const targetAbsent = (): TerminalProjectLinkResult => refused('TARGET_WINDOW_ABSENT', `No project window can own '${linkOwnerKey}'`);
       const opened: unknown = host.admitThenRun(
         TERMINAL_CHANNELS.OPEN_LINK,
         { ownerKey: host.shellOwnerKeyForSender(event?.sender?.id) },
-        () => opener(ownerKeyValue, url),
+        () => opener(linkOwnerKey, url),
       );
       const thenable = opened as { then?: unknown } | null | undefined;
       if (thenable && typeof thenable.then === 'function') {

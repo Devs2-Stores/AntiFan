@@ -736,8 +736,8 @@ function readLinkOutcome(value: unknown): OpenLinkSuccess | OpenLinkFailure {
 const openLink = (harness: ChromeRouteHarness, sessionId: string, url: string): Promise<OpenLinkSuccess | OpenLinkFailure> =>
   Promise.resolve(harness.invoke(TERMINAL_CHANNELS.OPEN_LINK, { sessionId, url })).then(readLinkOutcome);
 
-function linkFixture(options: { owner?: WindowOwner; rows?: RecordedRow[]; opener?: ((ownerKey: string, url: string) => Promise<boolean> | boolean) | null } = {}): WindowFixture & { opened: Array<{ ownerKey: string; url: string }> } {
-  const fixture = windowFixture({ owner: options.owner ?? MANAGER, rows: options.rows ?? [OWN_ROW, OTHER_ROW, AGENT_ROW] });
+function linkFixture(options: { owner?: WindowOwner; rows?: RecordedRow[]; capsuleManager?: unknown; opener?: ((ownerKey: string, url: string) => Promise<boolean> | boolean) | null } = {}): WindowFixture & { opened: Array<{ ownerKey: string; url: string }> } {
+  const fixture = windowFixture({ owner: options.owner ?? MANAGER, rows: options.rows ?? [OWN_ROW, OTHER_ROW, AGENT_ROW], capsuleManager: options.capsuleManager });
   const opened: Array<{ ownerKey: string; url: string }> = [];
   fixture.host.setTerminalLinkOpener(options.opener === undefined
     ? async (ownerKey, url) => { opened.push({ ownerKey, url }); return true; }
@@ -753,6 +753,25 @@ describe('Terminal project handover — project-owned link opens', () => {
 
     assert.deepEqual(result, { ok: true, sessionId: OTHER_ROW.id, ownerKey: ownerKey(PROJECT_B) });
     assert.deepEqual(opened, [{ ownerKey: ownerKey(PROJECT_B), url: 'https://example.com/project-b' }], 'a foreign project row never borrows the calling window');
+  });
+
+  it("opens a Terminal Manager row's link in the project its capsule belongs to, not the last focused one", async () => {
+    const managerMint: RecordedRow = { id: 'terminal-manager-mint', name: 'Hestia · 2', cwd: 'E:/Work/phukienmymoc', sessionGeneration: 1, state: 'running', ownerKey: DEFAULT_TERMINAL_OWNER_KEY, capsuleId: PHUKIEN_CAPSULE };
+    const unaffiliated: RecordedRow = { ...managerMint, id: 'terminal-manager-loose', capsuleId: 'capsule-nobody' };
+    const { harness, opened } = linkFixture({
+      rows: [managerMint, unaffiliated],
+      capsuleManager: capsuleRegistry({
+        [PHUKIEN_CAPSULE]: PHUKIEN_CAPSULE_ROW,
+        'capsule-nobody': { id: 'capsule-nobody', name: 'Nobody', workspacePath: 'E:/Work/nobody' },
+      }),
+    });
+
+    const result = await Promise.resolve(openLink(harness, managerMint.id, 'http://localhost:9999/login'));
+    assert.deepEqual(result, { ok: true, sessionId: managerMint.id, ownerKey: PHUKIEN_OWNER_KEY });
+
+    const loose = await Promise.resolve(openLink(harness, unaffiliated.id, 'http://localhost:9999/login'));
+    assert.deepEqual(loose, { ok: true, sessionId: unaffiliated.id, ownerKey: DEFAULT_TERMINAL_OWNER_KEY }, 'a capsule no project claims keeps the manager owner');
+    assert.deepEqual(opened.map((entry) => entry.ownerKey), [PHUKIEN_OWNER_KEY, DEFAULT_TERMINAL_OWNER_KEY]);
   });
 
   it('refuses an unknown session, unaffiliated URL, missing opener and a refused target without external fallback', async () => {
