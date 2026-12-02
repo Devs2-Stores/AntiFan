@@ -22,18 +22,25 @@ const OMP_ID = "01a1a204-61ed-74d8-8cc4-818fcfdc0eaf";
 let n = 0;
 
 /** The CLI exactly as typed: nothing is added to a dispatch. */
-function raw(w, args) {
-  const r = spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8", env: w.env });
+function raw(w, args, envExtra = {}) {
+  const r = spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8", env: { ...w.env, ...envExtra } });
   const lines = r.stdout.split("\n").filter((l) => l.startsWith("{")).map((l) => JSON.parse(l));
-  return { code: r.status, last: lines.at(-1), stdout: r.stdout, stderr: r.stderr };
+  return { code: r.status, lines, last: lines.at(-1), stdout: r.stdout, stderr: r.stderr };
 }
 
-/** One dispatch with a prompt that names the report path and the guard values; `flags` go on as typed. */
-function send(w, j, worker, kind, flags = []) {
+/** One OMP dispatch with a prompt that names the report path and the guard values; `flags` go on as typed. */
+function send(w, j, worker, kind, flags = [], opts = {}) {
   const round = j.job().rounds.length + 1;
   const file = path.join(w.root, `tier-prompt-${path.basename(j.dir)}-${round}.md`);
   fs.writeFileSync(file, `Việc của vòng ${round}. issue ${j.job().subject.issueId} host Taiz shop s.example.\nGhi report vào {{REPORT_PATH}}\n`);
-  return raw(w, ["dispatch", "--job", j.dir, "--worker", worker, "--prompt", file, "--kind", kind, ...flags]);
+  const cliFlags = opts.viaFallback
+    ? []
+    : ["--cli", "omp", ...(flags.includes("--reason") ? [] : ["--reason", "omp-tier-test"])];
+  return raw(
+    w,
+    ["dispatch", "--job", j.dir, "--worker", worker, "--prompt", file, "--kind", kind, ...cliFlags, ...flags],
+    opts.viaFallback ? { LEADER_AGY_BIN: "" } : {},
+  );
 }
 
 const launch = (r, model, effort) => `omp --model ${model} --thinking ${effort} "@${r.last.promptPath}"\r`;
@@ -98,7 +105,7 @@ describe("a work round names the worker's model and effort", () => {
       effort: "high",
       effortSource: "tier",
       cost: "included",
-      reason: undefined,
+      reason: "omp-tier-test",
     });
   });
 
@@ -121,7 +128,7 @@ describe("a work round names the worker's model and effort", () => {
   test("the paid AIBox model needs --reason, which the round keeps on one line", () => {
     const w = world();
     const j = initJob(w);
-    const refused = send(w, j, "terminal-7", "work", ["--model", QWEN, "--effort", "low"]);
+    const refused = send(w, j, "terminal-7", "work", ["--model", QWEN, "--effort", "low"], { viaFallback: true });
     assert.equal(refused.code, 2, refused.stderr);
     assert.match(refused.stderr, /aibox\/qwen3\.8-flash is paid per use while the Anthropic models are included in the plan/);
     assert.equal(j.job().rounds.length, 0);

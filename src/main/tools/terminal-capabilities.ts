@@ -1,3 +1,4 @@
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { canonicalFolderKey } from '../project/workspace-capsule';
@@ -515,6 +516,79 @@ export function resolveTerminalCallerScope(
   return { bound: true, attachmentId, tabId, homeId, ownership, leader: false };
 }
 
+export const TERMINAL_WRITE_LEADER_WAKE_PURPOSE = 'leader-wake';
+export const TERMINAL_WRITE_LEADER_WAKE_PREFIX = '[fleet]';
+
+export interface TerminalOwnershipWriteContext {
+  purpose?: unknown;
+  message?: unknown;
+  input?: unknown;
+  key?: unknown;
+  keys?: unknown;
+  force?: unknown;
+  shell?: unknown;
+}
+
+function readAgyActivityState(sessionId: string): 'idle' | 'busy' | undefined {
+  if (!/^[A-Za-z0-9._-]+$/.test(sessionId)) return undefined;
+  const runsDir =
+    process.env.LEADER_RUNS_DIR?.trim() ||
+    path.join(process.env.ANTIFAN_DATA_ROOT?.trim() || 'E:/Work/.antifan-data', 'runtime', 'runs');
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(runsDir, `${sessionId}.agy.json`), 'utf8')) as Record<string, unknown>;
+    if (!raw || raw.schema !== 'antifan-agy-activity/1') return undefined;
+    if (raw.state === 'idle') return 'idle';
+    if (raw.state === 'thinking' || raw.state === 'tool') return 'busy';
+  } catch {
+    // missing or unreadable
+  }
+  return undefined;
+}
+
+function isNarrowLeaderSelfWakeRequest(writeContext?: TerminalOwnershipWriteContext): boolean {
+  if (!writeContext) return false;
+  if (writeContext.purpose !== TERMINAL_WRITE_LEADER_WAKE_PURPOSE) return false;
+  if (typeof writeContext.message !== 'string') return false;
+  if (!writeContext.message.startsWith(TERMINAL_WRITE_LEADER_WAKE_PREFIX)) return false;
+  if (/[\r\n]/.test(writeContext.message)) return false;
+  if (writeContext.input !== undefined || writeContext.key !== undefined || writeContext.keys !== undefined) return false;
+  if (writeContext.force === true || writeContext.shell === true) return false;
+  return true;
+}
+
+function assertLeaderSelfWakeIdle(terminalId: string): void {
+  const run = leaderRunSnapshot(terminalId);
+  if (run !== undefined) {
+    if (run.state === 'idle' && run.stale !== true) return;
+    if (run.state === 'running' || run.state === 'waiting_user') {
+      throw new CapabilityError(
+        'TERMINAL_BUSY',
+        `Leader self-wake refused: Leader terminal "${terminalId}" is currently ${run.state} (not idle). Wait until it is idle before waking.`,
+        { sessionId: terminalId, run, purpose: TERMINAL_WRITE_LEADER_WAKE_PURPOSE }
+      );
+    }
+    throw new CapabilityError(
+      'TERMINAL_FORBIDDEN',
+      `Leader self-wake refused: Leader terminal "${terminalId}" is not live/idle (state=${run.state}${run.stale ? ', stale' : ''}).`,
+      { sessionId: terminalId, run, purpose: TERMINAL_WRITE_LEADER_WAKE_PURPOSE }
+    );
+  }
+  const agyState = readAgyActivityState(terminalId);
+  if (agyState === 'idle') return;
+  if (agyState === 'busy') {
+    throw new CapabilityError(
+      'TERMINAL_BUSY',
+      `Leader self-wake refused: Leader terminal "${terminalId}" (agy) is currently busy (not idle).`,
+      { sessionId: terminalId, purpose: TERMINAL_WRITE_LEADER_WAKE_PURPOSE }
+    );
+  }
+  throw new CapabilityError(
+    'TERMINAL_FORBIDDEN',
+    `Leader self-wake refused: Leader terminal "${terminalId}" has no live idle run/activity file to prove it is idle.`,
+    { sessionId: terminalId, purpose: TERMINAL_WRITE_LEADER_WAKE_PURPOSE }
+  );
+}
+
 /**
  * Gate one terminal for the resolved caller.
  *
@@ -524,12 +598,24 @@ export function resolveTerminalCallerScope(
  * terminal of another base or project.
  *
  * A Leader (a home terminal the user marked) reaches every live terminal of every project instead,
- * still never its own home shell.
+ * still never its own home shell — with ONE narrow exception for `terminal.write` from `leader-wake.mjs`:
+ * `purpose: "leader-wake"`, single-line `message` starting with `"[fleet]"` (no input/key/keys/force/shell),
+ * and only while the Leader pane is provably `idle`.
  */
-export function assertTerminalOwnership(scope: TerminalCallerScope, terminalId: string): void {
+export function assertTerminalOwnership(scope: TerminalCallerScope, terminalId: string, writeContext?: TerminalOwnershipWriteContext): void {
   if (!scope.bound) return;
   if (scope.leader) {
     if (terminalId === scope.homeId) {
+      if (isNarrowLeaderSelfWakeRequest(writeContext)) {
+        if (scope.ownership.isLiveTerminal?.(terminalId) !== true) {
+          throw new CapabilityError(
+            'TERMINAL_FORBIDDEN',
+            `Terminal "${terminalId}" is not a live terminal: leader-wake cannot write to a closed terminal`
+          );
+        }
+        assertLeaderSelfWakeIdle(terminalId);
+        return;
+      }
       throw new CapabilityError(
         'TERMINAL_FORBIDDEN',
         `Terminal "${terminalId}" is the home terminal of attachment "${scope.attachmentId}" (the shell you run in): even a Leader never drives it through terminal.*. terminal.list shows the other terminals you may drive`
@@ -1312,7 +1398,7 @@ export function registerTerminalCapabilities(
     freeMemoryBytes: deps.freeMemoryBytes ?? os.freemem,
     mintTimes: [],
   };
-  catalogue.register<{ sessionId: string; input?: string; message?: string; key?: string; keys?: string[]; force?: boolean; shell?: boolean; deliveryWaitMs?: number; waitIdleMs?: number }, TerminalWriteResult>({
+  catalogue.register<{ sessionId: string; input?: string; message?: string; key?: string; keys?: string[]; force?: boolean; shell?: boolean; deliveryWaitMs?: number; waitIdleMs?: number; purpose?: string }, TerminalWriteResult>({
     name: 'terminal.write',
     description:
       'Write raw input text to one of your terminal split panes (the panes under the terminal you run in; never the terminal you run in itself). Writing to a SLEEPING pane wakes it (a fresh shell in the same cwd) and then delivers the input; the result reports woke=true. The result also carries writtenAt (epoch ms taken just before the write) and, when the terminal has an OMP run file, its run state from before the write: pass writtenAt to terminal.wait run-idle as afterEventAt to wait for the answer to THIS input. written:false means no live shell was confirmed to take the input (a dead terminal, a failed wake or a failed daemon call; a daemon call that timed out may still have delivered it): check the terminal with terminal.list before writing again, or re-create it. A Leader terminal (marked by the user) may write to any live terminal of any project except its own: a terminal whose OMP run is `running` is refused with TERMINAL_BUSY unless force:true (or pass waitIdleMs up to 30000 to wait for run-idle before writing; default 0 fails immediately). A terminal whose OMP has ended (it exited, crashed or stopped heartbeating) is refused with OMP_NOT_RUNNING, because the input would go to the shell and nothing would answer it: start a new OMP with an input that begins with `omp `, recycle the worker (terminal.close, terminal.create, a continuation prompt), or pass shell:true to type into the shell on purpose. After a prompt (input ending in Enter) typed into an idle OMP the result carries delivery: `started` (a run began: runSeq grew or the state left idle) or `pending` (alive but still idle after deliveryWaitMs, default 5000, maximum 7000, shortened to the call budget; 0 skips the check) or `not_running` (its OMP ended: the line went to the shell): pending is NOT a failure, a worker often needs 15 to 55 s to finish its old turn and start the run, so check `worker-status --since <writtenAt> --min-run-seq <pre-write runSeq + 1>` and treat the prompt as not received only after 90 s without a new run; not_running means recycle the worker. A Leader sends Enter, Esc, Ctrl-C, Tab and the arrow keys with `key` or `keys` instead of `input` (whitespace-only input is refused as no usable value), and a one-line chat message to a worker\'s OMP with `message` instead of `input` (live OMP run only, not while it waits on an ask dialog; Enter added; no leading ! $ & > or /; a line that starts with a theme command is still judged as one); `keys` answers the ask dialog of a worker with the ask.questions[].answerKeys[option] list that worker-status / wait-workers print, and Esc, left and right sent into a terminal with a live OMP never count as shell-line editing for the theme gate, while up/down count as such (they recall an unjudged history line, so the next Enter or message there is refused until ctrl-c) unless the run is waiting_user (an ask dialog is open). A terminal a Leader drives (a worker) has the theme-CLI lines it types here checked like its bash tool: each completed line that names hrv/haravan/shopify theme is judged by the same rules (read actions pass; `hrv theme push [--only <files>] --nodelete` passes against the theme id the folder is bound to, live or copy alike, once `hrv theme info -j` there succeeds and reports that same id (no `--nodelete`: REFUSED_THEME_PUSH_NODELETE; a push without `--only` must add `--ignore config/settings_data.json`: REFUSED_THEME_PUSH_SETTINGS_DATA); `hrv theme dev` additionally needs a non-live theme; `--force`, `--prune`, another theme id, publish/delete and every Shopify/Sapo write are refused) and anything refused comes back as POLICY_DENIED with a REFUSED_THEME_* refusalCode: report NEEDS_INPUT to your Leader with the exact command instead of retrying. A worker may type only plain text, Enter, Backspace, Tab, Esc and Ctrl-C: any other control key, a line that ends in a continuation (a trailing backtick, backslash, caret, pipe, ampersand or comma, or an open quote or bracket) and a line that cannot be read back (after Esc or Tab, or over 8 KiB) are refused too, so write a multi-line script to a file instead',
@@ -1344,18 +1430,23 @@ export function registerTerminalCapabilities(
         shell: { type: 'boolean', description: 'Leader only: type into the terminal shell on purpose even though its OMP has ended (otherwise OMP_NOT_RUNNING; an input that begins with "omp " is always allowed)' },
         deliveryWaitMs: { type: 'number', description: `Leader only: how long to wait, after a prompt typed into an idle OMP, for a run to start (default ${TERMINAL_WRITE_DELIVERY_DEFAULT_MS}, maximum ${TERMINAL_WRITE_DELIVERY_MAX_MS}; 0 skips the check). The result then carries delivery "started", "pending" (not a failure) or "not_running"` },
         waitIdleMs: { type: 'number', description: `Leader only: wait up to ${TERMINAL_WRITE_WAIT_IDLE_MAX_MS}ms for a running OMP turn to reach run-idle before writing, instead of failing immediately with TERMINAL_BUSY (default 0: fail immediately)` },
+        purpose: { type: 'string', enum: [TERMINAL_WRITE_LEADER_WAKE_PURPOSE], description: 'Leader self-wake only (leader-wake.mjs): allows a single-line [fleet] message to the Leader\'s own idle pane' },
       },
       required: ['sessionId'],
       oneOf: [{ required: ['input'] }, { required: ['message'] }, { required: ['key'] }, { required: ['keys'] }],
     },
     execute: async (
-      rawParams: { sessionId: string; input?: string; message?: string; key?: string; keys?: string[]; force?: boolean; shell?: boolean; deliveryWaitMs?: number; waitIdleMs?: number },
+      rawParams: { sessionId: string; input?: string; message?: string; key?: string; keys?: string[]; force?: boolean; shell?: boolean; deliveryWaitMs?: number; waitIdleMs?: number; purpose?: string },
       context?: CapabilityRequestContext | AuthenticatedCapabilityContext
     ) => {
       const sessionId = resolveTerminalWriteSessionId(rawParams as Record<string, unknown>);
       const signal = (context && 'signal' in context ? context.signal : undefined) ?? (context && 'control' in context ? context.control?.signal : undefined);
       const scope = resolveTerminalCallerScope(ownership, context);
-      assertTerminalOwnership(scope, sessionId);
+      if (rawParams.purpose !== undefined && rawParams.purpose !== TERMINAL_WRITE_LEADER_WAKE_PURPOSE) {
+        throw new CapabilityError('INVALID_ARGUMENT', `Field "purpose" must be "${TERMINAL_WRITE_LEADER_WAKE_PURPOSE}", got ${JSON.stringify(rawParams.purpose)}.`, { invalidFields: ['purpose'] });
+      }
+      assertTerminalOwnership(scope, sessionId, rawParams);
+      const isLeaderSelfWake = scope.bound && scope.leader && sessionId === scope.homeId && rawParams.purpose === TERMINAL_WRITE_LEADER_WAKE_PURPOSE;
       const isMessage = rawParams.message !== undefined;
       if (rawParams.force !== undefined && typeof rawParams.force !== 'boolean') {
         throw new CapabilityError('INVALID_ARGUMENT', `Field "force" must be a boolean, got ${typeof rawParams.force}.`, { invalidFields: ['force'] });
@@ -1424,7 +1515,8 @@ export function registerTerminalCapabilities(
         }
       }
       if (scope.bound && scope.leader && !isMessage && params.shell !== true) assertLeaderTargetRunsOmp(terminal, params.sessionId, params.input);
-      if (isMessage) assertMessageTargetLive(terminal, params.sessionId, params.force === true);
+      if (isMessage && !isLeaderSelfWake) assertMessageTargetLive(terminal, params.sessionId, params.force === true);
+      if (isLeaderSelfWake) assertLeaderSelfWakeIdle(params.sessionId);
       const writePhaseStartedAt = Date.now();
       const registry = LeaderRegistry.getInstance();
       const deliver = async (): Promise<TerminalWriteResult> => {
@@ -1448,7 +1540,8 @@ export function registerTerminalCapabilities(
         if (isMessage && delivered !== false) {
           // The text is in the input box; Enter goes only to a pane whose agent is still alive. If it ended in between,
           // the text sits in a shell line: erase it the way a refused line is erased, and report nothing was sent.
-          if (liveAgentRun(params.sessionId) !== undefined) {
+          const agentStillAlive = liveAgentRun(params.sessionId) !== undefined || (isLeaderSelfWake && readAgyActivityState(params.sessionId) === 'idle');
+          if (agentStillAlive) {
             delivered = (await terminal.writeTo(params.sessionId, '\r')) as unknown;
           } else {
             let cleared = true;
@@ -1467,7 +1560,7 @@ export function registerTerminalCapabilities(
         // A Leader's first successful write claims the terminal as one of its workers, so the Worker board
         // shows it. A write that reached no shell claims nothing.
         let registryNote = '';
-        if (delivered !== false && scope.bound && scope.leader && !registry.assignWorker(params.sessionId, scope.homeId)) {
+        if (delivered !== false && scope.bound && scope.leader && !isLeaderSelfWake && !registry.assignWorker(params.sessionId, scope.homeId)) {
           const owner = registry.workerOf(params.sessionId);
           const refusedOnPurpose = registry.isLeader(params.sessionId) || (owner !== undefined && owner.leaderId !== scope.homeId && registry.isLeader(owner.leaderId));
           if (!refusedOnPurpose) registryNote = " Leader registry could not be saved: this terminal's OMP is not gated.";
@@ -1539,7 +1632,13 @@ export function registerTerminalCapabilities(
         const ompRun = leaderRunSnapshot(params.sessionId);
         const gateOptions = { deadlineAt: writePhaseStartedAt + workerProbeTimeoutMs, ...(approval === undefined ? {} : { approval }) };
         // A message is only ever typed into a live agent: the queue may have delayed this call, so look again now.
-        const messageRun = isMessage ? assertMessageTargetLive(terminal, params.sessionId, params.force === true) : undefined;
+        let messageRun: TerminalRunSnapshot | undefined;
+        if (isLeaderSelfWake) {
+          assertLeaderSelfWakeIdle(params.sessionId);
+          messageRun = leaderRunSnapshot(params.sessionId);
+        } else if (isMessage) {
+          messageRun = assertMessageTargetLive(terminal, params.sessionId, params.force === true);
+        }
         const verdict = isMessage
           ? await workerInputGate.inspectMessage(params.sessionId, params.input, cwd, { ...gateOptions, ...(messageRun ? { runState: messageRun.state } : {}) })
           : await workerInputGate.inspect(params.sessionId, params.input, cwd, {

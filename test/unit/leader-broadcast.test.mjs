@@ -61,7 +61,7 @@ describe("broadcast CLI validation and flags", () => {
 
 describe("broadcast target selection, filters, liveness, and logging", () => {
   test("selects live workers of open jobs, defers busy/waiting_user without force, skips dead/closed/other-leader, preserves job.json", () => {
-    const w = world();
+    const w = world({ LEADER_MAX_LIVE_WORKERS: "10" });
     const now = Date.now();
 
     const jIdle = initJob(w, "job-idle", "101");

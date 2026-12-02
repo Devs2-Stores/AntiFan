@@ -21,6 +21,8 @@ const EFFORT_RANK = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 export const TIER_ORDER = ["mechanical", "standard", "deep"];
 export const COST_CLASSES = ["included", "paid"];
 export const WORKER_CLIS = ["omp", "agy"];
+export const DEFAULT_WORKER_CLI = "agy";
+export const DEFAULT_AGY_TIER = "deep";
 const MODEL_ID = /^[A-Za-z0-9._/:~-]+$/;
 const DEFAULT_DATA_ROOT = "E:/Work/.antifan-data";
 
@@ -394,14 +396,7 @@ export function resolveAgyChoice({ kind, tier, model, effort, reason }) {
   let picked = null;
   if (tier !== undefined) picked = { tier: String(tier), tierSource: "flag" };
   else if (!work) picked = { tier: "mechanical", tierSource: "kind-default" };
-  if (!picked && model === undefined) {
-    const included = AGY_DEFAULT_CATALOG.models.map((m) => m.id).join(", ");
-    return fail(
-      "USAGE",
-      `pick the agy worker's model: pass --tier ${TIER_ORDER.join("|")} or --model <id> (included Gemini models: ${included})`,
-      listing,
-    );
-  }
+  else if (model === undefined) picked = { tier: DEFAULT_AGY_TIER, tierSource: "agy-default" };
   const choice = { tier: picked?.tier ?? null, tierSource: picked?.tierSource ?? null };
   if (model !== undefined) Object.assign(choice, { model: modelId, modelSource: "flag" });
   else Object.assign(choice, { model: AGY_DEFAULT_CATALOG.tiers[choice.tier].model, modelSource: "tier" });

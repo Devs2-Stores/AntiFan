@@ -14,6 +14,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { agyActivityPath, classifyAgyActivity, readAgyActivity } from "./agy-activity.mjs";
 import { McpStdio } from "./close-worker.mjs";
 import { defaultAgyDataDir } from "./worker-resume.mjs";
 
@@ -486,7 +487,37 @@ export function probeAgyTranscript({ agyDataDir = null, promptPath = null, sessi
     return { checked: true, sessionId: null, mtimeMs: null, sourcePath: null };
   }
   const st = statAgySessionMtime(dataDir, sid);
-  return { checked: true, sessionId: sid, mtimeMs: st.mtimeMs, sourcePath: st.sourcePath };
+  const tFile = path.join(dataDir, "brain", sid, ".system_generated", "logs", "transcript.jsonl");
+  const transcriptPath = fs.existsSync(tFile) ? fwd(tFile) : null;
+  return { checked: true, sessionId: sid, mtimeMs: st.mtimeMs, sourcePath: st.sourcePath, transcriptPath };
+}
+
+/**
+ * Resolve the Agy transcript.jsonl path for a round/terminal (using hook conversationId, resumed session, or prompt match).
+ * Returns `{ sessionId, transcriptPath, sourcePath }` (null fields when unavailable).
+ */
+export function resolveAgyTranscriptPath({
+  agyDataDir = null,
+  promptPath = null,
+  sessionId = null,
+  terminal = null,
+  runsDir = null,
+  afterMs = 0,
+  env = process.env,
+} = {}) {
+  let sid = typeof sessionId === "string" && ID_RE.test(sessionId) ? sessionId : null;
+  if (!sid && terminal) {
+    const hook = readAgyActivity(terminal, { runsDir, env });
+    if (typeof hook?.conversationId === "string" && ID_RE.test(hook.conversationId)) {
+      sid = hook.conversationId;
+    }
+  }
+  const res = probeAgyTranscript({ agyDataDir, promptPath, sessionId: sid, afterMs, env });
+  return {
+    sessionId: res.sessionId,
+    transcriptPath: res.transcriptPath ?? null,
+    sourcePath: res.sourcePath ?? null,
+  };
 }
 
 // ----------------------------------------------------------------------------------------- pane buffer
@@ -728,9 +759,146 @@ export function findAgyJobForTerminal(terminal, jobsRoot = null, env = process.e
   return best ? { dir: best.dir, job: best.job, round: best.round } : null;
 }
 
+export const DEFAULT_AGY_ESCALATION_MIN = 3;
+
+function parseIsoMs(value) {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
+  if (typeof value !== "string" || !value.trim()) return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
 /**
- * Evaluate all Agy liveness sources synchronously (disk sources + optional pre-fetched `paneInfo` / snapshot).
- * Returns `{ lastActivityAt, source, active, paneState, progressLastLine, sources }`.
+ * Three-valued liveness + state + next action classifier for Agy workers (Orca `worker-list` contract).
+ * Hook activity (`<runs>/<terminal>.agy.json`) is the priority source; heuristics from agy-liveness are fallback.
+ * Invariant: silence or timeout NEVER proves exit (`liveness: "exited"` requires positive proof).
+ */
+export function classifyAgyThreeValuedLiveness({
+  terminal = null,
+  hookState = null,
+  hookRec = null,
+  hookFresh = false,
+  paneState = null,
+  registryState = "unknown",
+  round = null,
+  reportComplete = false,
+  lastActivityAt = null,
+  source = null,
+  now = Date.now(),
+  idleThresholdMs = DEFAULT_AGY_IDLE_MS,
+} = {}) {
+  const toolLabel = typeof hookRec?.tool === "string" && hookRec.tool ? ` (${hookRec.tool})` : "";
+  const termHint = terminal ? ` --terminal ${terminal}` : "";
+
+  // 1. Positive exit proof ONLY: removed from Leader registry, pane explicitly closed/shell-prompt, or round marked dead.
+  if (paneState === "ended" || registryState === "gone" || round?.deadAt) {
+    return {
+      liveness: "exited",
+      state: "ended",
+      source: source ?? (paneState === "ended" ? "pane" : "registry"),
+      next: reportComplete
+        ? "run validate-report to inspect the report"
+        : "worker exited without a valid report: inspect output (leader-job read) and dispatch a fresh round",
+    };
+  }
+
+  // 2. Priority source: fresh hook activity (`<runs>/<terminal>.agy.json`).
+  if (hookFresh && hookState && hookState !== "unknown") {
+    if (hookState === "working") {
+      return {
+        liveness: "live",
+        state: "working",
+        source: "hook",
+        next: "wait: worker is actively thinking/working",
+      };
+    }
+    if (hookState === "waiting_tool") {
+      return {
+        liveness: "live",
+        state: "waiting_tool",
+        source: "hook",
+        next: `wait: worker is running tool${toolLabel} (silence never proves exit)`,
+      };
+    }
+    if (hookState === "stopped") {
+      return {
+        liveness: "live",
+        state: "stopped",
+        source: "hook",
+        next: reportComplete
+          ? "run validate-report to accept the finished report"
+          : "inspect worker output (leader-job read), nudge or recycle: agy emitted Stop without a valid report",
+      };
+    }
+    if (hookState === "idle_prompt") {
+      return {
+        liveness: "live",
+        state: "idle_prompt",
+        source: "hook",
+        next: reportComplete
+          ? "run validate-report to accept the finished report"
+          : "inspect worker output (leader-job read) or send follow-up/nudge: agy is idle at prompt",
+      };
+    }
+  }
+
+  // 3. Fallback heuristic sources (pane buffer, report, disk mtimes).
+  if (paneState === "working") {
+    return {
+      liveness: "live",
+      state: "working",
+      source: source ?? "pane",
+      next: "wait: terminal pane shows active work",
+    };
+  }
+  if (paneState === "waiting_background") {
+    return {
+      liveness: "live",
+      state: "waiting_background",
+      source: "pane",
+      next: "wait: terminal pane has active background task(s)",
+    };
+  }
+  if (paneState === "idle_prompt") {
+    return {
+      liveness: "live",
+      state: "idle_prompt",
+      source: source ?? "pane",
+      next: reportComplete
+        ? "run validate-report to accept the finished report"
+        : "inspect worker output (leader-job read) or send follow-up: pane is idle at prompt",
+    };
+  }
+  if (round?.settledAt || reportComplete) {
+    return {
+      liveness: registryState === "alive" ? "live" : "unverifiable",
+      state: "idle_prompt",
+      source: source ?? "report",
+      next: "run validate-report to check the settled report",
+    };
+  }
+  if (typeof lastActivityAt === "number" && now - lastActivityAt < idleThresholdMs && source && source !== "dispatch" && source !== "registry") {
+    return {
+      liveness: "live",
+      state: "working",
+      source,
+      next: `wait: recent activity from ${source}`,
+    };
+  }
+
+  // 4. Silence / missing hook / no recent heuristic signal: NEVER prove exit -> `unverifiable`.
+  const recentDispatch = typeof lastActivityAt === "number" && now - lastActivityAt < idleThresholdMs;
+  return {
+    liveness: "unverifiable",
+    state: recentDispatch ? "working" : "idle_prompt",
+    source: source ?? "registry",
+    next: `inspect with leader-job read or worker-status${termHint}; silence never proves exit — do not close without verification`,
+  };
+}
+
+/**
+ * Evaluate all Agy liveness sources synchronously (hook activity first, then disk sources + optional pre-fetched `paneInfo` / snapshot).
+ * Returns `{ lastActivityAt, source, active, paneState, hookState, hookActivity, hookEventAt, hookStopAt, hookTool, hookFresh, progressLastLine, sources }`.
  */
 export function inspectAgyLiveness({
   jobDir = null,
@@ -740,11 +908,14 @@ export function inspectAgyLiveness({
   agyDataDir = null,
   paneInfo = null,
   terminal = null,
+  runsDir = null,
+  hookActivity = undefined,
   now = Date.now(),
   worktreeOpts = {},
   env = process.env,
 } = {}) {
-  const resolvedPane = paneInfo ?? readPaneSnapshot(terminal ?? round?.worker?.terminal ?? null, env) ?? {
+  const termId = terminal ?? round?.worker?.terminal ?? null;
+  const resolvedPane = paneInfo ?? readPaneSnapshot(termId, env) ?? {
     checked: false,
     available: false,
     state: null,
@@ -757,6 +928,17 @@ export function inspectAgyLiveness({
 
   const slug = inferSlug(job, round);
   const dispatchedAt = typeof round?.dispatchedAt === "number" ? round.dispatchedAt : 0;
+
+  // Priority source: hook lifecycle activity (`<runs>/<terminal>.agy.json`).
+  const hookRec = hookActivity !== undefined ? hookActivity : termId ? readAgyActivity(termId, { runsDir, env }) : null;
+  const hookState = hookRec ? classifyAgyActivity(hookRec, now) : "unknown";
+  const hookEventAt = parseIsoMs(hookRec?.lastEventAt);
+  const hookStopAt = parseIsoMs(hookRec?.stopAt);
+  const hookTool = typeof hookRec?.tool === "string" && hookRec.tool ? hookRec.tool : null;
+  const hookConvId = typeof hookRec?.conversationId === "string" && hookRec.conversationId ? hookRec.conversationId : null;
+  const hookAvailable = Boolean(hookRec && hookState !== "unknown");
+  const hookFresh = hookAvailable && (!(dispatchedAt > 0) || hookEventAt === null || hookEventAt >= dispatchedAt);
+
   const progressLog = readAgyProgressLog(jobDir, slug, { afterMs: dispatchedAt });
   const jobDirScan = scanAgyJobDirMtime(jobDir, round, progressLog.path);
 
@@ -764,7 +946,7 @@ export function inspectAgyLiveness({
   const hintFiles = Array.isArray(round?.files) ? round.files : [];
   const worktreeScan = scanWorktreeMtime(wtDirs, { ...worktreeOpts, hintFiles });
 
-  const sessionId = round?.resumedFrom?.session ?? null;
+  const sessionId = round?.resumedFrom?.session ?? hookConvId ?? null;
   const transcript = probeAgyTranscript({
     agyDataDir,
     promptPath: round?.promptPath ?? null,
@@ -783,14 +965,23 @@ export function inspectAgyLiveness({
     }
   };
 
+  if (hookFresh && typeof hookEventAt === "number") bump(hookEventAt, "hook");
   if (reportInfo?.fresh && typeof reportInfo.mtimeMs === "number") bump(reportInfo.mtimeMs, "report");
   bump(jobDirScan.mtimeMs, "job_dir");
   if (progressLog.exists && progressLog.fresh) bump(progressLog.mtimeMs, "progress_log");
   bump(worktreeScan.mtimeMs, "worktree");
   bump(transcript.mtimeMs, "transcript");
 
-  const active = resolvedPane?.active === true;
-  if (active) {
+  const hookActive = hookFresh && (hookState === "working" || hookState === "waiting_tool");
+  const paneActive = resolvedPane?.active === true;
+  const active = hookActive || paneActive;
+  if (hookActive) {
+    // Hook proves active thinking/tool execution right now: silence during a long tool never proves exit.
+    if (typeof hookEventAt === "number" && hookEventAt >= lastActivityAt) {
+      lastActivityAt = hookEventAt;
+    }
+    source = "hook";
+  } else if (paneActive) {
     // Active pane spinner / background task proves liveness right now even when disk writes paused.
     if (now > lastActivityAt) {
       lastActivityAt = now;
@@ -803,6 +994,21 @@ export function inspectAgyLiveness({
   const quietMinOf = (ts) => (typeof ts === "number" && Number.isFinite(ts) && ts > 0 ? Math.max(0, Math.floor((now - ts) / 60_000)) : null);
 
   const sources = {
+    hook: {
+      checked: Boolean(termId),
+      available: hookAvailable,
+      fresh: hookFresh,
+      path: termId ? fwd(agyActivityPath(termId, { runsDir, env }) ?? "") || null : null,
+      state: hookAvailable ? hookState : null,
+      rawState: hookRec?.state ?? null,
+      lastEvent: hookRec?.lastEvent ?? null,
+      lastEventAt: hookEventAt,
+      quietMin: quietMinOf(hookEventAt),
+      ...(hookStopAt ? { stopAt: hookStopAt } : {}),
+      ...(hookTool ? { tool: hookTool } : {}),
+      ...(hookConvId ? { conversationId: hookConvId } : {}),
+      ...(hookRec?.counts ? { counts: hookRec.counts } : {}),
+    },
     jobDir: {
       checked: jobDirScan.checked,
       mtimeMs: jobDirScan.mtimeMs,
@@ -830,6 +1036,7 @@ export function inspectAgyLiveness({
     transcript: {
       checked: transcript.checked,
       sessionId: transcript.sessionId,
+      ...(transcript.transcriptPath ? { transcriptPath: transcript.transcriptPath } : {}),
       mtimeMs: transcript.mtimeMs,
       quietMin: quietMinOf(transcript.mtimeMs),
     },
@@ -837,7 +1044,7 @@ export function inspectAgyLiveness({
       checked: Boolean(resolvedPane?.checked),
       available: Boolean(resolvedPane?.available),
       state: resolvedPane?.state ?? null,
-      active,
+      active: paneActive,
       backgroundTasks: resolvedPane?.backgroundTasks ?? 0,
       indicator: resolvedPane?.indicator ?? null,
       sessionState: resolvedPane?.sessionState ?? null,
@@ -849,6 +1056,12 @@ export function inspectAgyLiveness({
     source,
     active,
     paneState: resolvedPane?.state ?? null,
+    hookState: hookFresh ? hookState : null,
+    hookActivity: hookFresh ? hookRec : null,
+    hookEventAt: hookFresh ? hookEventAt : null,
+    hookStopAt: hookFresh ? hookStopAt : null,
+    hookTool: hookFresh ? hookTool : null,
+    hookFresh,
     progressLastLine: progressLog.lastLine,
     sources,
   };
@@ -856,7 +1069,7 @@ export function inspectAgyLiveness({
 
 /**
  * Derive worker-status output for an Agy worker terminal:
- * `{ ok: true, terminal, cli: "agy", state: working|waiting_background|idle_prompt|ended, lastActivityAt, idleSec, source, ... }`.
+ * `{ ok: true, terminal, cli: "agy", liveness: live|exited|unverifiable, state: working|waiting_tool|waiting_background|idle_prompt|stopped|ended, next, lastActivityAt, idleSec, source, ... }`.
  */
 export function buildAgyWorkerStatus({
   terminal,
@@ -865,6 +1078,8 @@ export function buildAgyWorkerStatus({
   jobMatch = null,
   paneInfo = null,
   agyDataDir = null,
+  runsDir = null,
+  hookActivity = undefined,
   now = Date.now(),
   idleThresholdMs = DEFAULT_AGY_IDLE_MS,
   worktreeOpts = {},
@@ -877,6 +1092,8 @@ export function buildAgyWorkerStatus({
     agyDataDir,
     paneInfo,
     terminal,
+    runsDir,
+    hookActivity,
     now,
     worktreeOpts,
     env,
@@ -889,39 +1106,34 @@ export function buildAgyWorkerStatus({
     source = "registry";
   }
 
-  const paneState = live.paneState;
   const round = jobMatch?.round ?? null;
-  let state;
-  if (paneState === "ended" || registryState === "gone" || round?.deadAt) {
-    state = "ended";
-    if (!source) source = paneState === "ended" ? "pane" : "registry";
-  } else if (paneState === "working") {
-    state = "working";
-    if (!source) source = "pane";
-  } else if (paneState === "waiting_background") {
-    state = "waiting_background";
-    source = "pane";
-  } else if (paneState === "idle_prompt") {
-    state = "idle_prompt";
-    if (!source) source = "pane";
-  } else if (round?.settledAt) {
-    state = "idle_prompt";
-    if (!source) source = "report";
-  } else if (typeof lastActivityAt === "number" && now - lastActivityAt < idleThresholdMs) {
-    state = "working";
-  } else {
-    state = "idle_prompt";
-    if (!source) source = "registry";
-  }
+  const classified = classifyAgyThreeValuedLiveness({
+    terminal,
+    hookState: live.hookState,
+    hookRec: live.hookActivity,
+    hookFresh: live.hookFresh,
+    paneState: live.paneState,
+    registryState,
+    round,
+    reportComplete: Boolean(round?.settledAt),
+    lastActivityAt,
+    source,
+    now,
+    idleThresholdMs,
+  });
 
   return {
     ok: true,
     terminal,
     cli: "agy",
-    state,
+    liveness: classified.liveness,
+    state: classified.state,
+    next: classified.next,
     lastActivityAt: lastActivityAt ?? null,
     idleSec: typeof lastActivityAt === "number" ? Math.max(0, Math.round((now - lastActivityAt) / 1000)) : null,
-    source: source ?? "none",
+    source: classified.source ?? source ?? "none",
+    ...(live.hookTool ? { lastTool: live.hookTool } : {}),
+    ...(live.hookActivity?.lastEvent ? { hookEvent: live.hookActivity.lastEvent } : {}),
     ...(jobMatch?.job?.job ? { job: jobMatch.job.job } : {}),
     ...(typeof round?.n === "number" ? { round: round.n } : {}),
     ...(live.progressLastLine ? { progressLastLine: live.progressLastLine } : {}),

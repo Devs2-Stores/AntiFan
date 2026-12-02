@@ -13,7 +13,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseCsv } from "./csv.mjs";
 import { normKey, outstandingDevRows, parseSheet, verifySheet } from "./sheet-diff.mjs";
 import { claimedCells, parseReport, validateReportText } from "./report.mjs";
-import { defaultSessionsDir, judgeLiveness, pidAlive, quietMs, sessionActivityAt, START_GRACE_MS, UNDELIVERED_AFTER_MS, undeliveredWhy } from "./worker-liveness.mjs";
+import { defaultSessionsDir, effectiveRunState, judgeLiveness, pidAlive, quietMs, sessionActivityAt, START_GRACE_MS, UNDELIVERED_AFTER_MS, undeliveredWhy } from "./worker-liveness.mjs";
 import { FALLBACK_TICK_MS, nextRunChange } from "./event-wait.mjs";
 import { pendingAskOf } from "./ask-dialog.mjs";
 import { buildBoard, jobProgress, overrideSuffix, overridesOf } from "./board.mjs";
@@ -46,7 +46,7 @@ function loadProbeOptions() {
 }
 import { crossCheckRound } from "./evidence-xcheck.mjs";
 import { blockWarning, defaultAuthDb, defaultConfigFile, isIdeSuffixRoute, providerBlock, resolveWorkerModel } from "./worker-model.mjs";
-import { AGY_DEFAULT_CATALOG, catalogEntry, catalogFile, EFFORT_LEVELS, escalateTier, failSuggestion, loadCatalog, paneChoice, resolveAgyChoice, resolveChoice, TIER_ORDER, WORKER_CLIS } from "./worker-catalog.mjs";
+import { AGY_DEFAULT_CATALOG, catalogEntry, catalogFile, DEFAULT_AGY_TIER, DEFAULT_WORKER_CLI, EFFORT_LEVELS, escalateTier, failSuggestion, loadCatalog, paneChoice, resolveAgyChoice, resolveChoice, TIER_ORDER, WORKER_CLIS } from "./worker-catalog.mjs";
 import { evidenceRecord, evidenceRefusals, loadEvidence, ownerQuoteProblem, scanCliApprovals } from "./qa-gates.mjs";
 import { createGate, formatGateSummary, gateBlockCheck, gateResolveHint, gatesOf, listGatesForJobs, pendingGatesOf, resolveGate } from "./job-gates.mjs";
 import { index as shopFolderIndex } from "./shop-folder-index.mjs";
@@ -60,14 +60,77 @@ import { buildUnblockedEvent, enrichNeedsMeBoard, findReadyJobs, watchDepUnblock
 import { applyQuestionsToBoard, collectPendingQuestions, EXIT_QUESTION, formatQuestionEvent, listPendingQuestions, nextWaitWake, readQuestionFile, validateQuestionId, validateReplyChoice, writeAnswerAtomic } from "./worker-questions.mjs";
 import { buildAgyResumeLine, buildOmpResumeInput, defaultAgyDataDir, resolveResumeTarget } from "./worker-resume.mjs";
 import { buildOmpLaunchCommand, prepareWorkerMcpOverlay } from "./worker-mcp-diet.mjs";
-import { inspectAgyLiveness, probeAgyPane, progressLogPathFor, readAgyProgressLog, scanAgyJobDirMtime } from "./agy-liveness.mjs";
+import { classifyAgyActivity, readAgyActivity } from "./agy-activity.mjs";
+import { classifyAgyThreeValuedLiveness, DEFAULT_AGY_ESCALATION_MIN, inspectAgyLiveness, probeAgyPane, progressLogPathFor, readAgyProgressLog, scanAgyJobDirMtime } from "./agy-liveness.mjs";
+import { McpStdio } from "./close-worker.mjs";
+import { appendWorkerNote, checkWorkerCloseGuard, DEFAULT_READ_LIMIT, emitWorkerDone, MAX_READ_LIMIT, readWorkerOutput } from "./worker-protocol.mjs";
+
+let agyAvailabilityImpl = null;
+/** Test seam: replace Agy binary availability check (`() => ({ ok, bin?, reason? })`). */
+export function setAgyAvailabilityImpl(fn) {
+  agyAvailabilityImpl = fn ?? null;
+}
+
+/**
+ * Check whether the `agy` CLI executable is available on this host.
+ * Honors `LEADER_AGY_BIN` (explicit path, or `""` / `"none"` / `"0"` to simulate unavailable),
+ * otherwise searches `PATH` using `PATHEXT` (Windows) or bare `agy`.
+ */
+export function checkAgyAvailability(env = process.env) {
+  if (typeof agyAvailabilityImpl === "function") return agyAvailabilityImpl(env);
+  if (Object.hasOwn(env, "LEADER_AGY_BIN")) {
+    const raw = String(env.LEADER_AGY_BIN ?? "").trim();
+    if (!raw || raw.toLowerCase() === "none" || raw === "0") {
+      return { ok: false, reason: "agy command disabled via LEADER_AGY_BIN" };
+    }
+    if (fs.existsSync(raw)) return { ok: true, bin: fwd(raw) };
+    return { ok: false, reason: `agy binary not found at LEADER_AGY_BIN (${raw})` };
+  }
+  const pathVal = env.PATH ?? env.Path ?? "";
+  const dirs = String(pathVal)
+    .split(path.delimiter)
+    .map((d) => d.trim().replace(/^"|"$/g, ""))
+    .filter(Boolean);
+  const exts =
+    process.platform === "win32"
+      ? [
+          "",
+          ...String(env.PATHEXT || ".EXE;.CMD;.BAT;.COM")
+            .split(";")
+            .map((e) => e.trim().toLowerCase())
+            .filter(Boolean),
+        ]
+      : [""];
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const candidate = path.join(dir, `agy${ext}`);
+      try {
+        if (fs.statSync(candidate).isFile()) return { ok: true, bin: fwd(candidate) };
+      } catch {
+        // continue scanning PATH
+      }
+    }
+  }
+  return { ok: false, reason: "agy command not found on PATH" };
+}
+
+export const DEFAULT_MAX_LIVE_WORKERS = 4;
+
+export function resolveMaxLiveWorkers(env = process.env) {
+  const raw = env.LEADER_MAX_LIVE_WORKERS;
+  if (raw !== undefined && String(raw).trim() !== "") {
+    const n = Number(raw);
+    if (Number.isInteger(n) && n >= 1) return n;
+  }
+  return DEFAULT_MAX_LIVE_WORKERS;
+}
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
 const DEFAULT_DATA_ROOT = "E:/Work/.antifan-data";
 const JOB_SCHEMA = "leader-job/1";
 const HOST = "Taiz";
-const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "force-load", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "dry-run", "ignore-deps", "no-snapshot", "idle", "busy", "send", "pending", "flush", "approve", "reject", "resume", "headless"]);
+const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-busy-host", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "force-load", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "dry-run", "ignore-deps", "no-snapshot", "idle", "busy", "send", "pending", "flush", "approve", "reject", "resume", "headless"]);
 const VERIFY_KINDS = ["sheet", "dashboard", "storefront", "adhoc"];
 const VERIFY_STATUSES = ["PASS", "WARN", "FAIL", "UNREADABLE"];
 const PROBES = { themeId: "themeId.js", overflow: "overflow.js", "element-rect": "element-rect.js", "dashboard-issue": "dashboard-issue.js", "trello-card": "trello-card.js", "telegram-otp": "telegram-otp.js" };
@@ -77,6 +140,10 @@ export const EXIT = { OK: 0, CHECK_FAILED: 1, USAGE: 2, TIMEOUT: 3, REFUSED: 4, 
 EXIT.STALLED = 9;
 /** wait/wait-any: a worker posted an unanswered mid-round question in <job>/questions/q-<n>.json (event question); the round stays open. */
 EXIT.QUESTION = EXIT_QUESTION;
+/** wait/wait-any: agy worker emitted Stop/PostInvocation and stayed idle past --escalation-min without a valid report. */
+EXIT.ESCALATION = 11;
+/** dispatch: live workers for this Leader reached LEADER_MAX_LIVE_WORKERS (default 4) without --allow-busy-host --reason. */
+EXIT.CAPACITY = 12;
 
 /**
  * Work/followup rounds that are not dead a job may use, and dead rounds it may burn, before dispatch needs --allow-extra-round.
@@ -157,12 +224,18 @@ Commands
        Put the task text into the round-1 prompt skeleton (replaces its {{TASK}} marker; refused once a round exists
        or the marker is gone). --customer-file holds customer-written text (dashboard message, devNote, comments): it
        is fenced by untrusted.mjs and placed before the task text, so the Leader never assembles a prompt by hand.
-  dispatch --job DIR [--worker TERMINAL] [--prompt FILE] [--kind work|followup|close|review] [--cli omp|agy]
+  dispatch --job DIR [--worker TERMINAL] [--prompt FILE] [--kind work|followup|close|review] [--cli agy|omp]
        [--headless] [--tier mechanical|standard|deep] [--model ID] [--effort LEVEL] [--reason "<why>"]
        [--mode auto|fresh|followup] [--resume] [--cwd DIR] [--skip-token-probe --reason "<why>"] [--owner-quote "<owner's words>"]
-       [--allow-busy] [--allow-low-memory] [--allow-low-disk] [--allow-no-owner] [--allow-extra-round --reason "<text>"]
+       [--allow-busy] [--allow-busy-host --reason "<why>"] [--allow-low-memory] [--allow-low-disk] [--allow-no-owner] [--allow-extra-round --reason "<text>"]
        [--ignore-deps --reason "<why>"] [--allow-ide-suffix-model] [--force-load --reason "<why>"] [--cap name=NUMBER]... [--forbid "<action>"]...
        [--request-id ID] [--files "p1,p2"] [--snapshot-max-mb N] [--no-snapshot --reason "<why>"]
+       Default worker CLI is agy (owner Tài, 02/12/2026: "Mặc định khi gọi Worker thì là Agy, fallback mới qua OMP"); when --tier and --model
+       are omitted on a work/followup agy round it defaults to tier deep (gemini-4-neon-high). Automatic fallback to omp (recorded as
+       round.worker.cliFallback {from:"agy", reason} with a stderr warning) happens only when agy is unavailable (missing agy binary,
+       launch error, or an active OMP pane / OMP resume target). Explicit --cli omp requires --reason "<why>".
+       Capacity cap: dispatching a fresh pane is refused with exit 12 (CAPACITY) when live workers for this Leader >= LEADER_MAX_LIVE_WORKERS
+       (default 4), unless --allow-busy-host --reason "<why>" is passed.
        A work round is refused (exit 4, next: names blocking deps) while any dep is not verified/user-approved/closed,
        unless --ignore-deps --reason "<why>" is passed (stored on the round).
        With --headless (work/followup rounds only, --cli omp|agy): instead of typing into a terminal pane, spawns detached
@@ -261,13 +334,20 @@ Commands
   load [--runs-dir DIR]
        Measure host free RAM, cheap commit/pagefile headroom, and 2-sample CPU load (1 s apart), and print the
        reading with the ANTIFAN_LEADER_MIN_FREE_MB / ANTIFAN_LEADER_MAX_CPU admission thresholds.
-  wait-any [--leader TERMINAL] [--timeout-min N] [--stale-min 90] [--undelivered-sec 90] [--stall-min 15]
-       Watch ALL dispatched jobs of the Leader at once and return when the FIRST one settles, dies, asks a mid-round
-       question or needs the user (event "first": job, jobDir, exit; on exit 10 also firstEvent "question" and question).
-       Also watches open jobs with job.json.deps and returns event "unblocked" (exit 0) when all deps reach
-       verified/user-approved/closed. Handle that job now (reply, validate, verify, ask the user, close or dispatch),
-       then run wait-any again. Never hold a finished job back for a slower one.
-  wait --job DIR [--timeout-min N] [--poll-ms 2000] [--stale-min 90] [--undelivered-sec 90] [--stall-min 15] [--sessions-dir DIR]
+  wait-any [--leader TERMINAL] [--timeout-min N] [--stale-min 90] [--undelivered-sec 90] [--stall-min 15] [--escalation-min 3]
+       Watch ALL dispatched jobs of the Leader at once and return when the FIRST one settles, dies, escalates (exit 11:
+       agy stopped/PostInvocation past --escalation-min without a valid report), asks a mid-round question or needs the user.
+  wait --job DIR [--timeout-min N] [--poll-ms 2000] [--stale-min 90] [--undelivered-sec 90] [--stall-min 15] [--escalation-min 3] [--sessions-dir DIR]
+       For agy workers, reads <runs>/<terminal>.agy.json (hook activity) as priority liveness source (fallback: agy-liveness heuristics),
+       reporting liveness live|exited|unverifiable, state working|waiting_tool|idle_prompt|stopped, and next. Silence or timeout never proves exit.
+       If agy emits Stop or PostInvocation and stays idle past --escalation-min (default 3) without a valid report, emits escalation
+       {reason:"stopped-without-report"} immediately (exit 11) without waiting for --stall-min.
+  worker note --job DIR --round N --text "<note <=500 chars>"
+       Append a short progress note to <jobDir>/<slug>.progress.log without waking the Leader.
+  worker done --job DIR --round N --outcome succeeded|failed --report FILE [--inbox-file FILE]
+       Validate FILE with lint-report rules and append a worker_done wake event to the Leader's inbox.jsonl.
+  read --job DIR [--round N] [--limit 40] [--agy-data-dir DIR]
+       Read bounded safe worker output tail: prefers the agy transcript path found by agy-liveness, else ANSI-stripped pane buffer (secrets redacted).
        Poll worker run files until every round is settled (state=settled), a worker posts an unanswered mid-round
        question in <job>/questions/q-<n>.json (event "question", exit 10; the round stays open), a worker waits for
        the user, or a worker is dead: run file gone (not counted in the first 3 minutes), OMP pid gone, OMP session ended before
@@ -407,6 +487,8 @@ Exit codes: 0 ok | 1 check failed (invalid report, sheet FAIL/UNREADABLE) | 2 us
             5 worker is waiting for the user (wait) | 6 a worker is dead (wait) | 7 a worker never took the prompt (wait)
             9 a worker went silent for --stall-min minutes (wait, event stalled; the round stays open), or host overloaded at dispatch (load gate)
             10 a worker posted an unanswered mid-round question (wait/wait-any, event question; reply then wait again)
+            11 agy worker emitted Stop/PostInvocation and stayed idle past --escalation-min without a valid report (wait/wait-any, event escalation)
+            12 worker capacity reached at dispatch (CAPACITY: live workers >= LEADER_MAX_LIVE_WORKERS without --allow-busy-host --reason)
 `;
 
 class CliError extends Error {
@@ -441,6 +523,8 @@ export function parseArgv(argv) {
       flags.set(name, [...(flags.get(name) ?? []), v]);
     } else if (cmd === null) {
       cmd = a;
+    } else if (cmd === "worker" && !flags.has("_subcmd")) {
+      flags.set("_subcmd", [a]);
     } else {
       throw new CliError(EXIT.USAGE, `unexpected argument ${JSON.stringify(a)}`);
     }
@@ -613,6 +697,76 @@ function liveWorkers(job, runsDir, inUse = new Set()) {
     if (run) live.push({ terminal, rounds, runState: run.unreadable ? "unreadable" : (run.state ?? null), current: terminal === lastTerminal });
   }
   return live;
+}
+
+/**
+ * Count distinct currently-live worker terminals belonging to `leader` (excluding `excludeTerminal`).
+ * Combines open dispatched rounds (non-exited) + active headless rounds + live OMP/Agy run files in `runsDir`
+ * registered under `leader` in `leader-terminals.json`.
+ */
+export function countLeaderLiveWorkers({ leader, runsDir, jobs = [], excludeTerminal = null, now = Date.now(), env = process.env } = {}) {
+  const liveSet = new Set();
+  const registry = readLeaderRegistry();
+  const hasWorkers = Boolean(registry && typeof registry.workers === "object" && registry.workers);
+
+  const isTerminalGone = (term) => {
+    if (!hasWorkers) return false;
+    const hasTerms = Array.isArray(registry.terminals);
+    if (Object.hasOwn(registry.workers, term)) return false;
+    if (hasTerms && registry.terminals.includes(term)) return false;
+    return true;
+  };
+
+  for (const entry of jobs) {
+    const j = entry?.job ?? entry;
+    if (!j || j.state === "closed" || !Array.isArray(j.rounds)) continue;
+    for (const r of j.rounds) {
+      if (r.settledAt || r.deadAt) continue;
+      if (isHeadlessRound(r)) {
+        const hInfo = headlessLiveInfo(r, { now });
+        if (hInfo && hInfo.terminal !== excludeTerminal) liveSet.add(hInfo.terminal);
+        continue;
+      }
+      const term = r.worker?.terminal;
+      if (!term || term === excludeTerminal) continue;
+      if (r.worker?.cli === "agy") {
+        if (!isTerminalGone(term)) liveSet.add(term);
+        continue;
+      }
+      const ompRun = readRun(runsDir, term);
+      if (ompRun && !ompRun.unreadable) {
+        const eff = effectiveRunState(ompRun, { now, pidAlive: pidAlive(ompRun.pid) });
+        if (eff.ompAlive !== false && eff.state !== "ended") liveSet.add(term);
+      } else if (!ompRun && !isTerminalGone(term)) {
+        // Freshly dispatched pane whose OMP run file has not been written yet still occupies a slot.
+        liveSet.add(term);
+      }
+    }
+  }
+
+  if (hasWorkers && leader) {
+    for (const [term, rec] of Object.entries(registry.workers)) {
+      if (!term || term === excludeTerminal) continue;
+      if (rec?.leaderId !== leader) continue;
+      const ompRun = readRun(runsDir, term);
+      if (ompRun && !ompRun.unreadable) {
+        const eff = effectiveRunState(ompRun, { now, pidAlive: pidAlive(ompRun.pid) });
+        if (eff.ompAlive !== false && eff.state !== "ended") {
+          liveSet.add(term);
+          continue;
+        }
+      }
+      const agyRec = readAgyActivity(term, { runsDir, env });
+      if (agyRec) {
+        const agyState = classifyAgyActivity(agyRec, now);
+        if (agyState === "working" || agyState === "waiting_tool" || agyState === "idle_prompt" || agyState === "stopped") {
+          liveSet.add(term);
+        }
+      }
+    }
+  }
+
+  return [...liveSet].sort();
 }
 
 /** Live workers nobody needs any more: every one once the job is closed (unless kept on purpose), else those a later round replaced. */
@@ -1375,10 +1529,45 @@ async function cmdDispatch(flags) {
     throw new CliError(EXIT.USAGE, `--headless only supports --kind work or followup (got ${kind})`);
   }
   const worker = headless && one(flags, "worker") === undefined ? `headless-r${n}` : validTerminalId(req(flags, "worker"), "worker");
-  const cli = String(one(flags, "cli") || "omp").toLowerCase();
-  if (!WORKER_CLIS.includes(cli)) throw new CliError(EXIT.USAGE, `--cli must be ${WORKER_CLIS.join(" or ")}`);
-  const isAgy = cli === "agy";
-  const resume = one(flags, "resume") === true;
+  const rawCliFlag = one(flags, "cli");
+  const explicitCli = rawCliFlag !== undefined ? String(rawCliFlag).toLowerCase() : null;
+  if (explicitCli !== null && !WORKER_CLIS.includes(explicitCli)) throw new CliError(EXIT.USAGE, `--cli must be ${WORKER_CLIS.join(" or ")}`);
+  const dispatchReason = String(one(flags, "reason") ?? "").replace(/\s+/g, " ").trim();
+  if (explicitCli === "omp" && !dispatchReason) {
+    throw new CliError(EXIT.USAGE, '--cli omp requires --reason "<why OMP fallback is needed instead of default agy>"');
+  }
+  const explicitModeEarly = one(flags, "mode");
+  if (explicitModeEarly !== undefined && !["auto", "fresh", "followup"].includes(explicitModeEarly)) {
+    throw new CliError(EXIT.USAGE, "--mode must be auto, fresh or followup");
+  }
+  const runsDirEarly = runsDirOf(flags);
+  const runEarly = headless ? null : readRun(runsDirEarly, worker);
+  const resumeEarly = one(flags, "resume") === true;
+  let cli = explicitCli ?? DEFAULT_WORKER_CLI;
+  let cliFallback = null;
+  if (cli === "agy") {
+    if (explicitCli === null && !headless && explicitModeEarly !== "fresh" && runEarly && !runEarly.unreadable && runEarly.ompSessionId && runEarly.state !== "ended") {
+      cli = "omp";
+      cliFallback = { from: "agy", reason: "pane already runs an active OMP session" };
+    } else if (explicitCli === null && resumeEarly) {
+      const prevResumable = [...job.rounds].reverse().find((r) => r.kind !== "review" && r.kind !== "close");
+      if (prevResumable && prevResumable.worker?.cli !== "agy") {
+        cli = "omp";
+        cliFallback = { from: "agy", reason: "resume target is an OMP session" };
+      }
+    } else {
+      const avail = checkAgyAvailability(process.env);
+      if (!avail.ok) {
+        cli = "omp";
+        cliFallback = { from: "agy", reason: avail.reason };
+      }
+    }
+  }
+  if (cliFallback) {
+    process.stderr.write(`warning: falling back from agy to omp (${cliFallback.reason})\n`);
+  }
+  let isAgy = cli === "agy";
+  const resume = resumeEarly;
   if (resume && kind !== "followup") {
     throw new CliError(EXIT.USAGE, `--resume only applies to --kind followup (got --kind ${kind})`, {
       kind,
@@ -1484,8 +1673,8 @@ async function cmdDispatch(flags) {
     if (mentions.length) cliApproval = requireOwnerQuote(flags, mentions, `the round ${n} prompt ${fwd(promptPath)}`);
   }
 
-  const runsDir = runsDirOf(flags);
-  const run = headless ? null : readRun(runsDir, worker);
+  const runsDir = runsDirEarly;
+  const run = runEarly;
   if (run?.unreadable) throw new CliError(EXIT.USAGE, `run file of ${worker} exists but is unreadable`);
   if (run && (run.state === "running" || run.state === "waiting_user") && !one(flags, "allow-busy")) {
     throw new CliError(EXIT.REFUSED, `worker ${worker} is ${run.state} (runSeq ${run.runSeq}); wait for idle or pass --allow-busy`, {
@@ -1501,10 +1690,7 @@ async function cmdDispatch(flags) {
   // so there the round names the tier it needs and the fit is only warned about. Close and review rounds may still run
   // on a 9router/cc model: only a round doing the work would fail at every tool (that route names every MCP tool with
   // an _ide suffix the runtime rejects).
-  const explicitMode = one(flags, "mode");
-  if (explicitMode !== undefined && !["auto", "fresh", "followup"].includes(explicitMode)) {
-    throw new CliError(EXIT.USAGE, "--mode must be auto, fresh or followup");
-  }
+  const explicitMode = explicitModeEarly;
   if (headless && explicitMode === "followup") {
     throw new CliError(EXIT.USAGE, "--headless spawns a fresh ACP worker per round and cannot use --mode followup");
   }
@@ -1544,11 +1730,15 @@ async function cmdDispatch(flags) {
   }
   const afterFail = !isAgy && work ? failSuggestion(catalog, job) : null;
   const asked = { tier: one(flags, "tier"), model: one(flags, "model"), effort: one(flags, "effort"), reason: one(flags, "reason") };
+  const effectiveAsked =
+    cliFallback && !isAgy && work && asked.tier === undefined && asked.model === undefined
+      ? { ...asked, tier: afterFail?.tier ?? DEFAULT_AGY_TIER }
+      : asked;
   const choiceForm = isAgy
     ? `node ${fwd(path.join(HERE, "leader-job.mjs"))} dispatch --job ${fwd(dir)} --worker ${worker} --kind ${kind} --cli agy --model gemini-4-neon-high   (or --tier ${TIER_ORDER.join("|")}; models --cli agy lists Gemini models)`
-    : `node ${fwd(path.join(HERE, "leader-job.mjs"))} dispatch --job ${fwd(dir)} --worker ${worker} --kind ${kind} --tier ${TIER_ORDER.join("|")} [--effort LEVEL] [--reason "<why>"]   (or --model ID --effort LEVEL on a fresh pane; the models command lists the catalog)`;
-  if (!isAgy && mode !== "fresh" && (asked.model !== undefined || asked.effort !== undefined)) {
-    const named = [asked.model !== undefined ? `--model ${String(asked.model)}` : null, asked.effort !== undefined ? `--effort ${String(asked.effort)}` : null].filter(Boolean);
+    : `node ${fwd(path.join(HERE, "leader-job.mjs"))} dispatch --job ${fwd(dir)} --worker ${worker} --kind ${kind} --cli omp --reason "<why>" --tier ${TIER_ORDER.join("|")} [--effort LEVEL]   (or --model ID --effort LEVEL on a fresh pane; the models command lists the catalog)`;
+  if (!isAgy && mode !== "fresh" && (effectiveAsked.model !== undefined || effectiveAsked.effort !== undefined)) {
+    const named = [effectiveAsked.model !== undefined ? `--model ${String(effectiveAsked.model)}` : null, effectiveAsked.effort !== undefined ? `--effort ${String(effectiveAsked.effort)}` : null].filter(Boolean);
     throw new CliError(
       EXIT.USAGE,
       `${named.join(" and ")} only ${named.length > 1 ? "fit" : "fits"} a fresh pane: ${worker} already runs inside OMP (mode ${mode}) and keeps its model and effort; switch them with /model in the pane, or close it and dispatch a new one with --tier or --model and --effort`,
@@ -1556,10 +1746,10 @@ async function cmdDispatch(flags) {
     );
   }
   let picked;
-  if (isAgy && mode === "followup" && asked.model === undefined && asked.tier === undefined && prevAgyOnWorker?.worker?.model) {
-    const level = asked.effort === undefined ? undefined : String(asked.effort).toLowerCase();
+  if (isAgy && mode === "followup" && effectiveAsked.model === undefined && effectiveAsked.tier === undefined && prevAgyOnWorker?.worker?.model) {
+    const level = effectiveAsked.effort === undefined ? undefined : String(effectiveAsked.effort).toLowerCase();
     if (level !== undefined && !EFFORT_LEVELS.includes(level)) {
-      throw new CliError(EXIT.USAGE, `--effort ${String(asked.effort)} is not a known effort level (${EFFORT_LEVELS.join(", ")})`, { next: choiceForm });
+      throw new CliError(EXIT.USAGE, `--effort ${String(effectiveAsked.effort)} is not a known effort level (${EFFORT_LEVELS.join(", ")})`, { next: choiceForm });
     }
     const prev = prevAgyOnWorker.worker;
     picked = {
@@ -1572,15 +1762,15 @@ async function cmdDispatch(flags) {
         effort: level ?? prev.effort ?? null,
         effortSource: level !== undefined ? "flag" : prev.effortSource ?? null,
         cost: prev.cost ?? "included",
-        ...(asked.reason ? { reason: String(asked.reason).replace(/\s+/g, " ").trim() } : prev.reason ? { reason: prev.reason } : {}),
+        ...(effectiveAsked.reason ? { reason: String(effectiveAsked.reason).replace(/\s+/g, " ").trim() } : prev.reason ? { reason: prev.reason } : {}),
       },
     };
   } else {
     picked = isAgy
-      ? resolveAgyChoice({ kind, ...asked })
+      ? resolveAgyChoice({ kind, ...effectiveAsked })
       : mode === "fresh"
-        ? resolveChoice({ catalog, kind, ...asked, suggestion: afterFail })
-        : paneChoice({ catalog, kind, tier: asked.tier, reason: asked.reason, suggestion: afterFail, pane: workerModel, worker });
+        ? resolveChoice({ catalog, kind, ...effectiveAsked, suggestion: afterFail })
+        : paneChoice({ catalog, kind, tier: effectiveAsked.tier, reason: effectiveAsked.reason, suggestion: afterFail, pane: workerModel, worker });
   }
   if (!picked.ok) throw new CliError(EXIT.USAGE, picked.message, { ...picked.extra, ...(afterFail ? { afterFail } : {}), next: choiceForm });
   const authDb = isAgy ? null : defaultAuthDb(configFile);
@@ -1642,6 +1832,7 @@ async function cmdDispatch(flags) {
   if (choice.cost === "paid" && choice.reason) process.stderr.write(`note: ${choice.model} is paid per use; the reason is stored on the round: ${choice.reason}\n`);
   const workerChoice = {
     ...(isAgy ? { cli: "agy" } : {}),
+    ...(cliFallback ? { cli: "omp", cliFallback } : {}),
     model: roundModel,
     modelSource: choice.modelSource,
     tier: choice.tier,
@@ -1763,6 +1954,38 @@ async function cmdDispatch(flags) {
       { volume: diskShort.path, freeBytes: diskShort.freeBytes, floorBytes: diskShort.floorBytes, alarmed: latched, next: "free space (delete scratch, empty the Recycle Bin), then dispatch again; --allow-low-disk only on the user's say-so" },
     );
   }
+  // Capacity gate: refuse dispatching a new pane when live workers for this Leader >= LEADER_MAX_LIVE_WORKERS (default 4).
+  const allowBusyHost = one(flags, "allow-busy-host") === true;
+  const allowBusyHostReason = String(one(flags, "reason") ?? "").replace(/\s+/g, " ").trim();
+  if (allowBusyHost && !allowBusyHostReason) {
+    throw new CliError(EXIT.USAGE, '--allow-busy-host needs --reason "<why exceeding LEADER_MAX_LIVE_WORKERS is justified>"');
+  }
+  let capacityOverride = null;
+  if (mode === "fresh") {
+    const maxLiveWorkers = resolveMaxLiveWorkers(process.env);
+    const leaderIdForCap = job.leader?.terminal || one(flags, "leader") || process.env.ANTIFAN_TERMINAL_SESSION_ID?.trim() || null;
+    const liveWorkerIds = leaderIdForCap
+      ? countLeaderLiveWorkers({ leader: leaderIdForCap, runsDir, jobs: readLeaderJobs(leaderIdForCap), excludeTerminal: worker })
+      : [];
+    if (liveWorkerIds.length >= maxLiveWorkers) {
+      if (!allowBusyHost) {
+        throw new CliError(
+          EXIT.CAPACITY,
+          `CAPACITY: ${liveWorkerIds.length} live workers for ${leaderIdForCap} >= LEADER_MAX_LIVE_WORKERS (${maxLiveWorkers}): ${liveWorkerIds.join(", ")}. Wait for running workers to finish or close idle workers, or pass --allow-busy-host --reason "<why>"`,
+          {
+            errorCode: "CAPACITY",
+            reason: "CAPACITY",
+            liveCount: liveWorkerIds.length,
+            maxLiveWorkers,
+            liveWorkers: liveWorkerIds,
+            next: `wait for a worker to settle (node ${fwd(path.join(HERE, "leader-job.mjs"))} wait-any) or close idle workers (close-worker.mjs <TERMINAL>), or pass --allow-busy-host --reason "<why>"`,
+          },
+        );
+      }
+      capacityOverride = { reason: allowBusyHostReason, liveCount: liveWorkerIds.length, maxLiveWorkers };
+      process.stderr.write(`note: --allow-busy-host bypassed CAPACITY (${liveWorkerIds.length}/${maxLiveWorkers} live workers): ${allowBusyHostReason}\n`);
+    }
+  }
   // Load admission gate applies to every work/followup dispatch (fresh, followup, and headless modes alike).
   // Close and review rounds are wrap-up steps and are not blocked.
   let loadCheck = null;
@@ -1813,7 +2036,7 @@ async function cmdDispatch(flags) {
     }
   }
   rendered = stripCapsBlock(rendered);
-  if (isAgy) rendered = ensureAgyProgressBlock(rendered, progressLogPathFor(dir, job.slug));
+  if (isAgy) rendered = ensureAgyProgressBlock(rendered, progressLogPathFor(dir, job.slug), { JOB_DIR: fwd(dir), ROUND: String(n), REPORT_PATH: reportPath });
   if (caps) rendered = `${rendered.replace(/\s*$/, "")}\n${capsPromptBlock(caps, fwd(path.join(dir, `${job.slug}.r${n}.caps.json`)))}`;
   if (rendered !== text) fs.writeFileSync(promptPath, rendered);
 
@@ -1876,8 +2099,38 @@ async function cmdDispatch(flags) {
         resumeTarget ? buildAgyResumeLine({ session: resumeTarget.resumedFrom.session, model: choice.model, prompt: agyPrompt, psSingle }) : `& agy --model ${psSingle(choice.model)} --dangerously-skip-permissions -i ${psSingle(agyPrompt)}`,
         ``,
       ].join(`\r\n`);
-      fs.writeFileSync(launcherPath, `\uFEFF${psBody}`, "utf8");
-      input = `& "${launcherPath}"\r`;
+      try {
+        fs.writeFileSync(launcherPath, `\uFEFF${psBody}`, "utf8");
+        input = `& "${launcherPath}"\r`;
+      } catch (agyErr) {
+        if (explicitCli !== null) throw new CliError(EXIT.USAGE, `failed to write agy launcher ${launcherPath}: ${agyErr?.message ?? agyErr}`);
+        // Automatic fallback to OMP when launching agy fails.
+        cli = "omp";
+        isAgy = false;
+        launcherPath = null;
+        cliFallback = { from: "agy", reason: `agy launch failed: ${agyErr?.message ?? agyErr}` };
+        process.stderr.write(`warning: falling back from agy to omp (${cliFallback.reason})\n`);
+        const fbCatalog = loadCatalog();
+        const fbTier = asked.tier ?? (work ? DEFAULT_AGY_TIER : "mechanical");
+        const fbPicked = resolveChoice({ catalog: fbCatalog, kind, tier: fbTier, effort: asked.effort, reason: asked.reason });
+        if (!fbPicked.ok) throw new CliError(EXIT.USAGE, fbPicked.message);
+        workerChoice.cli = "omp";
+        workerChoice.cliFallback = cliFallback;
+        workerChoice.model = fbPicked.choice.model;
+        workerChoice.modelSource = fbPicked.choice.modelSource;
+        workerChoice.tier = fbPicked.choice.tier;
+        workerChoice.tierSource = fbPicked.choice.tierSource;
+        workerChoice.effort = fbPicked.choice.effort;
+        workerChoice.effortSource = fbPicked.choice.effortSource;
+        workerChoice.cost = fbPicked.choice.cost;
+        mcpDiet = prepareWorkerMcpOverlay({ dir, round: n, configFile, cwd: themeCwd });
+        input = buildOmpLaunchCommand({
+          model: fbPicked.choice.model,
+          effort: fbPicked.choice.effort,
+          promptPath,
+          configPath: mcpDiet?.configPath ?? null,
+        });
+      }
     } else {
       mcpDiet = prepareWorkerMcpOverlay({ dir, round: n, configFile, cwd: themeCwd });
       input = resumeTarget
@@ -1930,6 +2183,7 @@ async function cmdDispatch(flags) {
   if (login) round.login = login;
   if (skipProbe) round.skipTokenProbe = { reason: skipReason, ...(priorFatal ? { afterFatalProbe: true } : {}) };
   if (forceLoad) round.forceLoad = { reason: forceLoadReason };
+  if (capacityOverride) round.allowBusyHost = capacityOverride;
   const replaced = liveWorkers(job, runsDir, inUseElsewhere(readLeaderJobs(job.leader?.terminal), job)).filter((w) => w.terminal !== worker);
   const replacedPanes = replaced.filter((w) => !w.headless);
   const replacedHeadless = replaced.filter((w) => w.headless);
@@ -1976,6 +2230,7 @@ async function cmdDispatch(flags) {
     ...(commit ? { commitHeadroomBytes: commit.headroomBytes, commitFloorBytes: commit.floorBytes } : {}),
     ...(loadCheck ? { load: { freeMb: loadCheck.reading.freeMb, totalMb: loadCheck.reading.totalMb, cpuPct: loadCheck.reading.cpuPct, ...(loadCheck.reading.commit ? { commit: loadCheck.reading.commit } : {}), thresholds: loadCheck.thresholds } } : {}),
     ...(forceLoad ? { forceLoad: { reason: forceLoadReason } } : {}),
+    ...(capacityOverride ? { allowBusyHost: capacityOverride } : {}),
     ...(job.cwd ? { cwd: job.cwd } : {}),
     ...(snapshotOut ? { snapshot: snapshotOut } : {}),
     ...(tokenProbe ? { tokenProbe } : {}),
@@ -2063,11 +2318,16 @@ export function inspectAgyReport(job, round, now = Date.now()) {
   return { exists: true, fresh: true, mtimeMs: st.mtimeMs, headStatus, status: parsed.status, complete, writing };
 }
 
-/** Append the Agy progress log rule to an Agy round prompt if not already present. */
-export function ensureAgyProgressBlock(promptText, progressLogPath) {
+/** Append the Agy progress log & worker protocol block to an Agy round prompt if not already present. */
+export function ensureAgyProgressBlock(promptText, progressLogPath, vars = {}) {
   if (typeof promptText !== "string" || !progressLogPath) return promptText;
   if (promptText.includes(progressLogPath) || /\.progress\.log\b/.test(promptText)) return promptText;
-  const block = render(readTemplate("agy-progress.md"), { PROGRESS_LOG_PATH: progressLogPath }).trim();
+  const block = render(readTemplate("agy-progress.md"), {
+    PROGRESS_LOG_PATH: progressLogPath,
+    JOB_DIR: vars.JOB_DIR ?? path.dirname(progressLogPath).replace(/\\/g, "/"),
+    ROUND: vars.ROUND ?? "1",
+    REPORT_PATH: vars.REPORT_PATH ?? "<report-path>",
+  }).trim();
   const taskIdx = promptText.indexOf("\n# Việc");
   if (taskIdx >= 0) {
     return `${promptText.slice(0, taskIdx).trimEnd()}\n\n${block}\n${promptText.slice(taskIdx)}`;
@@ -2075,7 +2335,7 @@ export function ensureAgyProgressBlock(promptText, progressLogPath) {
   return `${promptText.trimEnd()}\n\n${block}\n`;
 }
 
-/** Latest activity timestamp (ms) of an Agy round across jobDir, progress.log, worktree/cwd, transcript and optional pane info. */
+/** Latest activity timestamp (ms) of an Agy round across hook activity, jobDir, progress.log, worktree/cwd, transcript and optional pane info. */
 export function agyLastActivityAt(dir, round, reportInfo, opts = {}) {
   const live = inspectAgyLiveness({
     jobDir: dir,
@@ -2084,6 +2344,7 @@ export function agyLastActivityAt(dir, round, reportInfo, opts = {}) {
     reportInfo,
     agyDataDir: opts.agyDataDir ?? null,
     paneInfo: opts.paneInfo ?? null,
+    runsDir: opts.runsDir ?? null,
     now: opts.now ?? Date.now(),
     worktreeOpts: opts.worktreeOpts ?? {},
     env: opts.env ?? process.env,
@@ -2180,6 +2441,9 @@ async function cmdWait(flags, opts = {}) {
   const stallMin = one(flags, "stall-min") === undefined ? 15 : Number(one(flags, "stall-min"));
   if (!(stallMin >= 0)) throw new CliError(EXIT.USAGE, "--stall-min must be a number of minutes, 0 turns the stall event off");
   const stallMs = stallMin * 60000;
+  const escalationMin = one(flags, "escalation-min") === undefined ? DEFAULT_AGY_ESCALATION_MIN : Number(one(flags, "escalation-min"));
+  if (!(escalationMin >= 0)) throw new CliError(EXIT.USAGE, "--escalation-min must be a number of minutes >= 0 (0 disables escalation)");
+  const escalationMs = escalationMin * 60000;
   // Round n -> earliest time its stall can be due: a sign of life only moves it later, so the transcript scan runs once per due time.
   const stallDueAt = new Map();
   const started = Date.now();
@@ -2206,6 +2470,7 @@ async function cmdWait(flags, opts = {}) {
     }
     const pendingQs = listPendingQuestions(jobDir);
     let changed = false;
+    let nextWakeCapMs = Infinity;
     for (const r of open) {
       if (isHeadlessRound(r)) {
         const now = Date.now();
@@ -2338,14 +2603,77 @@ async function cmdWait(flags, opts = {}) {
           r.deadWhy = deadWhy;
           job.state = stateAfterFailure(job, r);
           saveJob(dir, job);
-          emit({ cmd: "wait", event: "worker-dead", job: job.job, round: r.n, kind: r.kind, worker: r.worker.terminal, cli: "agy", why: deadWhy, runState: null, lastTool: null, state: job.state });
+          emit({
+            cmd: "wait",
+            event: "worker-dead",
+            job: job.job,
+            round: r.n,
+            kind: r.kind,
+            worker: r.worker.terminal,
+            cli: "agy",
+            liveness: "exited",
+            state: "ended",
+            next: `inspect output (node ${fwd(path.join(HERE, "leader-job.mjs"))} read --job ${fwd(dir)} --round ${r.n}) and dispatch a fresh round`,
+            why: deadWhy,
+            runState: null,
+            lastTool: null,
+            jobState: job.state,
+          });
           return EXIT.WORKER_DEAD;
         }
-        // Fast pre-check (jobDir + progress.log + report + dispatch) avoids scanning worktree/transcript/pane on every 2s tick.
+        // Priority source: hook lifecycle activity (`<runs>/<terminal>.agy.json`).
+        const hookRec = readAgyActivity(r.worker.terminal, { runsDir });
+        const hookState = hookRec ? classifyAgyActivity(hookRec, now) : "unknown";
+        const hookEventAt = hookRec?.lastEventAt ? Date.parse(hookRec.lastEventAt) : NaN;
+        const hookStopAt = hookRec?.stopAt ? Date.parse(hookRec.stopAt) : NaN;
+        const hookFresh = Boolean(hookRec && hookState !== "unknown" && (!(r.dispatchedAt > 0) || !Number.isFinite(hookEventAt) || hookEventAt >= r.dispatchedAt));
+
+        // Escalation (Orca P0): agy emitted Stop or PostInvocation and stayed idle > --escalation-min (default 3)
+        // without a valid report -> emit escalation immediately without waiting for --stall-min.
+        if (hookFresh && escalationMs > 0 && (hookRec.lastEvent === "Stop" || hookRec.lastEvent === "PostInvocation" || hookState === "stopped" || hookState === "idle_prompt")) {
+          const stoppedAt = hookRec.lastEvent === "Stop" && Number.isFinite(hookStopAt) ? hookStopAt : hookEventAt;
+          if (Number.isFinite(stoppedAt)) {
+            const idleAfterStop = Math.max(0, now - stoppedAt);
+            if (idleAfterStop >= escalationMs && r.escalationNoticeAt !== stoppedAt) {
+              r.escalationNoticeAt = stoppedAt;
+              saveJob(dir, job);
+              emit({
+                cmd: "wait",
+                event: "escalation",
+                reason: "stopped-without-report",
+                job: job.job,
+                round: r.n,
+                worker: r.worker.terminal,
+                cli: "agy",
+                liveness: "live",
+                state: hookState,
+                lastEvent: hookRec.lastEvent,
+                lastEventAt: stoppedAt,
+                lastTool: hookRec.tool ?? null,
+                idleMin: Math.round((idleAfterStop / 60_000) * 10) / 10,
+                escalationMin,
+                next: `inspect output (node ${fwd(path.join(HERE, "leader-job.mjs"))} read --job ${fwd(dir)} --round ${r.n}), nudge or recycle worker ${r.worker.terminal}`,
+              });
+              return EXIT.ESCALATION;
+            }
+            if (idleAfterStop < escalationMs) {
+              nextWakeCapMs = Math.min(nextWakeCapMs, Math.max(20, escalationMs - idleAfterStop));
+            }
+          }
+        }
+
+        // Hook proves worker is actively thinking or waiting on a long tool: silence NEVER proves exit or stall.
+        if (hookFresh && (hookState === "working" || hookState === "waiting_tool")) {
+          if (stallMs > 0) stallDueAt.set(r.n, now + Math.min(stallMs, 60_000));
+          continue;
+        }
+
+        // Fast pre-check (hook + jobDir + progress.log + report + dispatch) avoids scanning worktree/transcript/pane on every 2s tick.
         const fastProgress = readAgyProgressLog(dir, job.slug, { afterMs: r.dispatchedAt ?? 0 });
         const fastJobDir = scanAgyJobDirMtime(dir, r, fastProgress.path);
         const fastLastAt = Math.max(
           typeof r.dispatchedAt === "number" ? r.dispatchedAt : 0,
+          hookFresh && Number.isFinite(hookEventAt) ? hookEventAt : 0,
           info.fresh && typeof info.mtimeMs === "number" ? info.mtimeMs : 0,
           fastJobDir.mtimeMs ?? 0,
           fastProgress.exists && fastProgress.fresh ? (fastProgress.mtimeMs ?? 0) : 0,
@@ -2357,23 +2685,52 @@ async function cmdWait(flags, opts = {}) {
           if (stallMs > 0 && fastQuiet < stallMs) stallDueAt.set(r.n, now + stallMs - fastQuiet);
           continue;
         }
-        let live = inspectAgyLiveness({ jobDir: dir, job, round: r, reportInfo: info, agyDataDir, now });
+        let live = inspectAgyLiveness({ jobDir: dir, job, round: r, reportInfo: info, agyDataDir, runsDir, hookActivity: hookRec, now });
         let lastAt = live.lastActivityAt ?? fastLastAt;
         let quiet = Math.max(0, now - lastAt);
         const stillNeedsPane = !live.active && ((termState === "unknown" && quiet > staleMin * 60000) || (stallDue && quiet >= stallMs));
         if (stillNeedsPane) {
           const paneInfo = await probeAgyPane(r.worker.terminal);
-          live = inspectAgyLiveness({ jobDir: dir, job, round: r, reportInfo: info, agyDataDir, paneInfo, now });
+          live = inspectAgyLiveness({ jobDir: dir, job, round: r, reportInfo: info, agyDataDir, runsDir, hookActivity: hookRec, paneInfo, now });
           lastAt = live.lastActivityAt ?? lastAt;
           quiet = Math.max(0, now - lastAt);
         }
+        const classified = classifyAgyThreeValuedLiveness({
+          terminal: r.worker.terminal,
+          hookState: live.hookState,
+          hookRec: live.hookActivity,
+          hookFresh: live.hookFresh,
+          paneState: live.paneState,
+          registryState: termState,
+          round: r,
+          reportComplete: false,
+          lastActivityAt: lastAt,
+          source: live.source,
+          now,
+        });
         if (termState === "unknown" && !live.active && quiet > staleMin * 60000) {
           const deadWhy = `agy worker ${r.worker.terminal}: no report or progress for ${Math.round(quiet / 60000)} min`;
           r.deadAt = now;
           r.deadWhy = deadWhy;
           job.state = stateAfterFailure(job, r);
           saveJob(dir, job);
-          emit({ cmd: "wait", event: "worker-dead", job: job.job, round: r.n, kind: r.kind, worker: r.worker.terminal, cli: "agy", why: deadWhy, runState: live.paneState ?? null, lastTool: null, state: job.state, sources: live.sources });
+          emit({
+            cmd: "wait",
+            event: "worker-dead",
+            job: job.job,
+            round: r.n,
+            kind: r.kind,
+            worker: r.worker.terminal,
+            cli: "agy",
+            liveness: classified.liveness,
+            workerState: classified.state,
+            next: classified.next,
+            why: deadWhy,
+            runState: live.paneState ?? null,
+            lastTool: live.hookTool ?? null,
+            state: job.state,
+            sources: live.sources,
+          });
           return EXIT.WORKER_DEAD;
         }
         if (stallDue) {
@@ -2392,14 +2749,17 @@ async function cmdWait(flags, opts = {}) {
               round: r.n,
               worker: r.worker.terminal,
               cli: "agy",
+              liveness: classified.liveness,
+              state: classified.state,
+              next: classified.next,
               silentMin,
-              lastTool: null,
+              lastTool: live.hookTool ?? null,
               lastEventAt: lastAt,
               lastActivitySource: live.source,
               runState: live.paneState ?? null,
               stallMin,
               sources: live.sources,
-              note: `agy worker has no report or progress across jobDir/progressLog/worktree/transcript/pane for ${silentMin} min: inspect ${r.reportPath}, nudge or close it, then run wait again`,
+              note: `agy worker has no report or progress across hook/jobDir/progressLog/worktree/transcript/pane for ${silentMin} min: inspect ${r.reportPath}, nudge or close it, then run wait again`,
             });
             return EXIT.STALLED;
           }
@@ -2513,9 +2873,9 @@ async function cmdWait(flags, opts = {}) {
       return EXIT.TIMEOUT;
     }
     const paneWake = nextWaitWake(jobDir, runsDir, {
-      fallbackMs: pollMs,
+      fallbackMs: Math.min(pollMs, nextWakeCapMs),
       agyOnly: open.every((r) => r.worker?.cli === "agy" || isHeadlessRound(r)),
-      names: new Set(open.map((r) => `${r.worker.terminal}.json`)),
+      names: new Set(open.flatMap((r) => (r.worker?.cli === "agy" ? [`${r.worker.terminal}.agy.json`] : [`${r.worker.terminal}.json`]))),
     });
     const headlessDirs = open.filter(isHeadlessRound).map((r) => r.headless.runDir);
     await (headlessDirs.length ? Promise.race([paneWake, waitPathsChange(headlessDirs, pollMs)]) : paneWake);
@@ -2556,7 +2916,7 @@ async function cmdWaitAny(flags) {
   const cleanupWaiter = registerLeaderWaiter(leader, "wait-any");
   const ac = new AbortController();
   try {
-    const passthrough = ["timeout-min", "poll-ms", "stale-min", "undelivered-sec", "stall-min", "sessions-dir", "runs-dir", "agy-data-dir"];
+    const passthrough = ["timeout-min", "poll-ms", "stale-min", "undelivered-sec", "stall-min", "escalation-min", "sessions-dir", "runs-dir", "agy-data-dir"];
     const watched = new Map();
     const watchNew = () => {
       for (const dir of dispatchedDirs()) {
@@ -2622,6 +2982,7 @@ async function cmdWaitAny(flags) {
       jobDir: first.dir.replace(/\\/g, "/"),
       exit: first.code,
       ...(first.code === EXIT.QUESTION ? { firstEvent: "question", ...(firstQuestion ? { question: firstQuestion } : {}) } : {}),
+      ...(first.code === EXIT.ESCALATION ? { firstEvent: "escalation", reason: "stopped-without-report" } : {}),
       stillWatching: dirs.length - 1,
       alsoReady,
       note: "handle this job now, then run wait-any again; alsoReady lists jobs whose worker already finished: run wait --job DIR for each",
@@ -3790,11 +4151,39 @@ async function cmdClose(flags) {
     }
   }
   const keep = one(flags, "keep-workers") === true;
+  const closeReason = String(one(flags, "reason") ?? "").replace(/\s+/g, " ").trim();
   const settleMs = Number(one(flags, "settle-ms") ?? 5000);
   if (!Number.isFinite(settleMs) || settleMs < 0) throw new CliError(EXIT.USAGE, "--settle-ms must be a number >= 0");
+  const runsDir = runsDirOf(flags);
   const activeHeadless = liveHeadlessRounds(job);
   const stoppedHeadless = [];
+  let closeForceOverride = null;
   if (!keep && activeHeadless.length) {
+    const guarded = [];
+    for (const { round } of activeHeadless) {
+      const g = checkWorkerCloseGuard({
+        terminal: round.worker?.terminal ?? null,
+        runsDir,
+        jobsRoot: jobsRoot(),
+        job,
+        round,
+      });
+      if (g.blocked) guarded.push({ round: round.n, terminal: round.worker?.terminal ?? null, ...g });
+    }
+    if (guarded.length) {
+      if (!force || !closeReason) {
+        throw new CliError(
+          EXIT.REFUSED,
+          `refused closing active worker(s): ${guarded.map((g) => g.reason).join("; ")}. Wait for them to finish or pass --force --reason "<why>"`,
+          {
+            code: guarded[0].code,
+            guardedWorkers: guarded,
+            next: `wait for worker to finish or pass --force --reason "<why>"`,
+          },
+        );
+      }
+      closeForceOverride = { at: Date.now(), reason: closeReason, workers: guarded.map((g) => ({ terminal: g.terminal, round: g.round, code: g.code, reason: g.reason })) };
+    }
     for (const { round } of activeHeadless) {
       const res = await stopHeadlessWorker(round.headless.runDir, { pid: round.headless.pid, settleMs, requestedBy: "leader-job-close" });
       stoppedHeadless.push({ round: round.n, worker: round.worker?.terminal ?? null, ...res });
@@ -3811,7 +4200,7 @@ async function cmdClose(flags) {
       );
     }
   }
-  const readLive = () => liveWorkers(job, runsDirOf(flags), inUseElsewhere(readLeaderJobs(job.leader?.terminal), job));
+  const readLive = () => liveWorkers(job, runsDir, inUseElsewhere(readLeaderJobs(job.leader?.terminal), job));
   let live = readLive();
   for (const until = Date.now() + settleMs; !keep && live.length && live.every((w) => w.runState === "ended") && Date.now() < until; ) {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
@@ -3824,11 +4213,45 @@ async function cmdClose(flags) {
       { liveWorkers: live, next: `close each worker first: node ${fwd(path.join(HERE, "close-worker.mjs"))} ${live.map((w) => w.terminal).join(" ")} ; then: node ${fwd(path.join(HERE, "leader-job.mjs"))} close --job ${fwd(dir)}${one(flags, "without-done") === true ? " --without-done" : ""}` },
     );
   }
+  // Guard also applies when an agy worker of an open round is still live/working or recently edited its worktree.
+  if (!keep) {
+    const guardedAgy = [];
+    for (const r of job.rounds) {
+      if (r.settledAt || r.deadAt || isHeadlessRound(r)) continue;
+      const g = checkWorkerCloseGuard({
+        terminal: r.worker?.terminal ?? null,
+        runsDir,
+        jobsRoot: jobsRoot(),
+        job,
+        round: r,
+      });
+      if (g.blocked) guardedAgy.push({ round: r.n, terminal: r.worker?.terminal ?? null, ...g });
+    }
+    if (guardedAgy.length) {
+      if (!force || !closeReason) {
+        throw new CliError(
+          EXIT.REFUSED,
+          `refused closing job with active worker(s): ${guardedAgy.map((g) => g.reason).join("; ")}. Wait for them to finish or pass --force --reason "<why>"`,
+          {
+            code: guardedAgy[0].code,
+            guardedWorkers: guardedAgy,
+            next: `wait for worker to finish or pass --force --reason "<why>"`,
+          },
+        );
+      }
+      closeForceOverride = {
+        at: Date.now(),
+        reason: closeReason,
+        workers: [...(closeForceOverride?.workers ?? []), ...guardedAgy.map((g) => ({ terminal: g.terminal, round: g.round, code: g.code, reason: g.reason }))],
+      };
+    }
+  }
+  if (closeForceOverride) job.closeForceOverride = closeForceOverride;
   if (live.length) job.workersKept = true;
   job.state = "closed";
   job.closedAt = Date.now();
   const closeAt = job.closedAt;
-  const leftOpen = { ...(stoppedHeadless.length ? { stoppedHeadless } : {}), ...(live.length ? { leftOpen: live.map((w) => w.terminal) } : {}) };
+  const leftOpen = { ...(stoppedHeadless.length ? { stoppedHeadless } : {}), ...(live.length ? { leftOpen: live.map((w) => w.terminal) } : {}), ...(closeForceOverride ? { closeForceOverride } : {}) };
   recordRequest(job, reqCtx, { cmd: "close", ok: true, job: job.job, state: job.state, lesson: null, ...leftOpen }, closeAt);
   saveJob(dir, job);
   // Learning is fail-open: the job is already closed on disk, and nothing below may fail or block the close.
@@ -4277,6 +4700,76 @@ async function cmdBroadcast(flags) {
   return res.exitCode;
 }
 
+function cmdWorker(flags) {
+  const sub = one(flags, "_subcmd");
+  if (sub !== "note" && sub !== "done") {
+    throw new CliError(EXIT.USAGE, 'worker subcommand must be "note" or "done" (example: worker note --job DIR --round N --text "..." | worker done --job DIR --round N --outcome succeeded|failed --report FILE)');
+  }
+  const { dir, job } = loadJob(flags);
+  const round = pickRound(job, flags);
+  if (sub === "note") {
+    const res = appendWorkerNote({
+      jobDir: dir,
+      job,
+      round,
+      text: req(flags, "text"),
+    });
+    if (!res.ok) throw new CliError(EXIT[res.code] ?? EXIT.USAGE, res.message);
+    emit({ cmd: "worker note", ...res });
+    return EXIT.OK;
+  }
+  const outcome = req(flags, "outcome");
+  const reportArg = req(flags, "report");
+  const inboxFile = one(flags, "inbox-file") || null;
+  const leader = one(flags, "leader") || job.leader?.terminal || null;
+  const res = emitWorkerDone({
+    jobDir: dir,
+    job,
+    round,
+    outcome,
+    reportPath: reportArg,
+    inboxFile,
+    leader,
+    lintReportFn: (filePath, { kind, job: j, jobDir: jDir }) => {
+      const text = fs.readFileSync(filePath, "utf8");
+      const v = validateReportText(text, j, round.n, roundReportCtx(j, round, kind, jDir));
+      return { ok: v.errors.length === 0, status: v.status, errors: v.errors, warnings: v.warnings };
+    },
+  });
+  if (!res.ok) {
+    throw new CliError(EXIT[res.code] ?? EXIT.CHECK_FAILED, res.message, {
+      ...(res.errors ? { errors: res.errors } : {}),
+      ...(res.warnings?.length ? { warnings: res.warnings } : {}),
+      ...(res.report ? { report: res.report } : {}),
+    });
+  }
+  emit({ cmd: "worker done", ...res });
+  return EXIT.OK;
+}
+
+async function cmdRead(flags) {
+  const { dir, job } = loadJob(flags);
+  const round = pickRound(job, flags);
+  const limitRaw = one(flags, "limit");
+  const limit = limitRaw === undefined ? DEFAULT_READ_LIMIT : Number(limitRaw);
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_READ_LIMIT) {
+    throw new CliError(EXIT.USAGE, `--limit must be an integer between 1 and ${MAX_READ_LIMIT}`);
+  }
+  const agyDataDir = one(flags, "agy-data-dir") || defaultAgyDataDir();
+  const runsDir = runsDirOf(flags);
+  const res = await readWorkerOutput({
+    jobDir: dir,
+    job,
+    round,
+    limit,
+    agyDataDir,
+    runsDir,
+    mcpFactory: () => new McpStdio(),
+  });
+  emit({ cmd: "read", ...res });
+  return EXIT.OK;
+}
+
 // ---------------------------------------------------------------- main
 
 const COMMANDS = {
@@ -4290,6 +4783,8 @@ const COMMANDS = {
   dispatch: cmdDispatch,
   wait: cmdWait,
   "wait-any": cmdWaitAny,
+  worker: cmdWorker,
+  read: cmdRead,
   "validate-report": cmdValidateReport,
   "lint-report": cmdLintReport,
   answer: cmdAnswer,
@@ -4324,7 +4819,9 @@ const COMMAND_FORMS = {
   "gate-create": 'gate-create --job DIR --title "<text>" [--blocks dispatch|close]',
   "gate-resolve": 'gate-resolve --job DIR --id g-<n> --approve|--reject --owner-quote "<owner\'s words>"',
   close: "close --job DIR [--without-done] [--keep-workers]",
-  dispatch: "dispatch --job DIR [--worker TERMINAL] [--headless] [--cli omp|agy] [--kind work|followup|close|review] [--prompt FILE] [--resume] [--cwd DIR] [--files \"p1,p2\"] [--snapshot-max-mb N] [--no-snapshot --reason \"<why>\"] [--skip-token-probe] [--ignore-deps --reason TEXT] [--allow-ide-suffix-model]",
+  dispatch: "dispatch --job DIR [--worker TERMINAL] [--headless] [--cli agy|omp] [--reason \"<why>\"] [--kind work|followup|close|review] [--prompt FILE] [--resume] [--cwd DIR] [--allow-busy-host --reason \"<why>\"] [--files \"p1,p2\"] [--snapshot-max-mb N] [--no-snapshot --reason \"<why>\"] [--skip-token-probe] [--ignore-deps --reason TEXT] [--allow-ide-suffix-model]",
+  worker: 'worker note --job DIR --round N --text "<note <=500 chars>" | worker done --job DIR --round N --outcome succeeded|failed --report FILE',
+  read: "read --job DIR [--round N] [--limit 40]",
   "validate-report": "validate-report --job DIR [--round N]",
   "fill-task": "fill-task --job DIR --task-file FILE [--customer-file FILE] [--label TEXT]",
   restore: "restore --job DIR --round N [--dry-run] [--file PATH]...",

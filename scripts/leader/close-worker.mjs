@@ -32,6 +32,7 @@ import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { appendEvents, defaultDirs, incarnationOf, ledgerFileOf, readRegistry } from "./fleet-watch.mjs";
 import { isHeadlessRound, stopHeadlessWorker } from "./headless-dispatch.mjs";
+import { checkWorkerCloseGuard } from "./worker-protocol.mjs";
 
 const TERMINAL_ID = /^[A-Za-z0-9_-]+$/;
 const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -84,6 +85,26 @@ export async function closeWorkers(ids, deps, opts) {
       results.push({ type: "close", terminal: id, result: "refused", attempts: 0, note: `registered under ${record.leaderId}, not under ${opts.leader}` });
       continue;
     }
+    const guard = deps.checkGuard ? await deps.checkGuard(id) : { blocked: false };
+    let forcedMeta = null;
+    if (guard?.blocked) {
+      const reason = typeof opts.reason === "string" ? opts.reason.trim() : "";
+      if (!opts.force || !reason) {
+        results.push({
+          type: "close",
+          terminal: id,
+          result: "refused",
+          code: guard.code ?? "WORKER_ACTIVE",
+          liveness: guard.liveness ?? "live",
+          state: guard.state ?? "working",
+          ...(guard.worktreeRecent ? { worktreeRecent: guard.worktreeRecent } : {}),
+          attempts: 0,
+          note: `${guard.reason}; wait for it to finish or pass --force --reason "<why>" to override`,
+        });
+        continue;
+      }
+      forcedMeta = { forced: true, reason, blockedBy: guard.reason };
+    }
     const incarnation = incarnationOf({ terminal: id, assignedAt: typeof record.assignedAt === "number" ? record.assignedAt : 0 });
     let attempts = 0;
     let lastError = null;
@@ -123,13 +144,13 @@ export async function closeWorkers(ids, deps, opts) {
       }
       if (nonRetryable) break;
     }
-    if (gone || lingering) deps.recordGone?.(id, incarnation);
+    if (gone || lingering) deps.recordGone?.(id, incarnation, forcedMeta);
     if (lingering) {
-      results.push({ type: "close", terminal: id, result: "run-file-lingering", attempts, ...(projectRemoval ? { projectRemoval } : {}), note: `terminal.list and the registry no longer show it but its run file is still there after ${Math.round(settleMs / 1000)} s: the Manager has not removed it yet (leader-job status counts the worker as open until then); read status again in a few seconds` });
+      results.push({ type: "close", terminal: id, result: "run-file-lingering", attempts, ...(forcedMeta ? { forced: true, reason: forcedMeta.reason } : {}), ...(projectRemoval ? { projectRemoval } : {}), note: `terminal.list and the registry no longer show it but its run file is still there after ${Math.round(settleMs / 1000)} s: the Manager has not removed it yet (leader-job status counts the worker as open until then); read status again in a few seconds` });
     } else if (gone) {
-      results.push({ type: "close", terminal: id, result: "closed", attempts, ...(projectRemoval ? { projectRemoval } : {}), ...(lastError ? { lastError } : {}) });
+      results.push({ type: "close", terminal: id, result: "closed", attempts, ...(forcedMeta ? { forced: true, reason: forcedMeta.reason } : {}), ...(projectRemoval ? { projectRemoval } : {}), ...(lastError ? { lastError } : {}) });
     } else {
-      results.push({ type: "close", terminal: id, result: "still-open", attempts, ...(lastError ? { error: lastError } : {}), note: "terminal.list still shows it after every attempt: close it again or report it" });
+      results.push({ type: "close", terminal: id, result: "still-open", attempts, ...(forcedMeta ? { forced: true, reason: forcedMeta.reason } : {}), ...(lastError ? { error: lastError } : {}), note: "terminal.list still shows it after every attempt: close it again or report it" });
     }
   }
   const refused = results.filter((r) => r.result === "refused").length;
@@ -225,7 +246,7 @@ export class McpStdio {
 
 export function parseArgs(argv, env = process.env) {
   const dirs = defaultDirs(env);
-  const opts = { ids: [], headless: [], job: null, round: null, leader: env.ANTIFAN_TERMINAL_SESSION_ID || null, removeMintedProject: true, retries: 3, settleMs: 15_000, configDir: dirs.configDir, runsDir: dirs.runsDir, eventsFile: null };
+  const opts = { ids: [], headless: [], job: null, round: null, leader: env.ANTIFAN_TERMINAL_SESSION_ID || null, removeMintedProject: true, retries: 3, settleMs: 15_000, configDir: dirs.configDir, runsDir: dirs.runsDir, jobsRoot: env.LEADER_JOBS_ROOT || "E:/Work/scratch/leader", eventsFile: null, force: false, reason: "" };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const value = () => {
@@ -237,15 +258,20 @@ export function parseArgs(argv, env = process.env) {
     else if (a === "--job") opts.job = value();
     else if (a === "--round") opts.round = Number(value());
     else if (a === "--keep-project") opts.removeMintedProject = false;
+    else if (a === "--force") opts.force = true;
+    else if (a === "--reason") opts.reason = value();
     else if (a === "--retries") opts.retries = Number(value());
     else if (a === "--settle-sec") opts.settleMs = Number(value()) * 1000;
     else if (a === "--config-dir") opts.configDir = value();
     else if (a === "--runs-dir") opts.runsDir = value();
+    else if (a === "--jobs-root") opts.jobsRoot = value();
     else if (a === "--events-file") opts.eventsFile = value();
     else if (a.startsWith("--")) throw new Error(`unknown argument: ${a}`);
     else if (TERMINAL_ID.test(a)) opts.ids.push(a);
     else throw new Error(`bad terminal id: ${a}`);
   }
+  opts.reason = String(opts.reason ?? "").replace(/\s+/g, " ").trim();
+  if (opts.force && !opts.reason) throw new Error('--force requires --reason "<why closing an active worker is justified>"');
   if (opts.round !== null && (!Number.isInteger(opts.round) || opts.round < 1)) throw new Error("--round must be an integer >= 1");
   if (opts.job) {
     const jobsRoot = env.LEADER_JOBS_ROOT || "E:/Work/scratch/leader";
@@ -342,9 +368,23 @@ export async function main(argv, env = process.env) {
         return listed || Boolean(registry()?.workers?.[id]);
       },
       runFileExists: (id) => fs.existsSync(path.join(opts.runsDir, `${id}.json`)),
-      recordGone: (id, incarnation) => {
+      checkGuard: (id) => checkWorkerCloseGuard({ terminal: id, runsDir: opts.runsDir, jobsRoot: opts.jobsRoot, env }),
+      recordGone: (id, incarnation, meta = null) => {
         try {
-          appendEvents(opts.eventsFile, [{ key: `gone:${incarnation}`, kind: "worker-gone", terminal: id, incarnation, by: "close-worker" }], Date.now());
+          appendEvents(
+            opts.eventsFile,
+            [
+              {
+                key: `gone:${incarnation}`,
+                kind: "worker-gone",
+                terminal: id,
+                incarnation,
+                by: "close-worker",
+                ...(meta?.forced ? { forced: true, reason: meta.reason, blockedBy: meta.blockedBy } : {}),
+              },
+            ],
+            Date.now(),
+          );
         } catch {
           // the ledger is a convenience; the close already happened
         }

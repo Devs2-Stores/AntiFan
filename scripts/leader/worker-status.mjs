@@ -4,6 +4,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
+import { readAgyActivity } from "./agy-activity.mjs";
 import { buildAgyWorkerStatus, findAgyJobForTerminal, probeAgyPane } from "./agy-liveness.mjs";
 import { pendingAskOf } from "./ask-dialog.mjs";
 import { headlessWorkerStatus, isHeadlessRound } from "./headless-dispatch.mjs";
@@ -289,9 +290,10 @@ function resolveAgyContext(opts) {
 
   const jobsRoot = opts.jobsRoot ?? env.LEADER_JOBS_ROOT ?? (opts.configDir === null ? null : DEFAULT_JOBS_ROOT);
   const jobMatch = opts.jobMatch ?? (jobsRoot ? findAgyJobForTerminal(opts.terminal, jobsRoot, env) : null);
-  const isAgy = opts.cli === "agy" || record?.cli === "agy" || Boolean(jobMatch);
+  const hookActivity = readAgyActivity(opts.terminal, { runsDir: opts.runsDir, env });
+  const isAgy = opts.cli === "agy" || record?.cli === "agy" || Boolean(jobMatch) || Boolean(hookActivity);
   if (!isAgy) return null;
-  return { registryState, assignedAt, jobMatch };
+  return { registryState, assignedAt, jobMatch, hookActivity };
 }
 
 /**
@@ -307,7 +309,9 @@ export function startingOf(opts, now = Date.now()) {
   return {
     ok: true,
     terminal: opts.terminal,
+    liveness: "live",
     state: "starting",
+    next: "wait a few seconds for the agent to write its activity/run file",
     assignedAt,
     ageSec: Math.round(age / 1000),
     note: "assigned seconds ago and its OMP has not written a run file yet: it is starting, not gone",
@@ -331,6 +335,8 @@ export function status(opts, now = Date.now()) {
           jobMatch: agy.jobMatch,
           paneInfo: opts.paneInfo ?? null,
           agyDataDir: opts.agyDataDir || defaultAgyDataDir(env),
+          runsDir: opts.runsDir,
+          hookActivity: agy.hookActivity,
           now,
           idleThresholdMs: opts.idleThresholdMs,
           worktreeOpts: opts.worktreeOpts ?? {},
@@ -351,11 +357,31 @@ export function status(opts, now = Date.now()) {
   const warnings = modelWarnings(model);
   const effective = effectiveRunState(run, { now, pidAlive: pidAlive(run.pid) });
   const live = liveness(run, effective, opts.sessionsDir, now);
+  const ompLiveness =
+    effective.ompAlive === false || effective.state === "ended"
+      ? "exited"
+      : live.dead
+        ? "unverifiable"
+        : effective.ompAlive === true
+          ? "live"
+          : "unverifiable";
+  const ompNext =
+    ompLiveness === "exited"
+      ? "worker exited: inspect report or recycle pane"
+      : effective.state === "waiting_user"
+        ? "answer the open ask dialog with terminal.write keys"
+        : effective.state === "running"
+          ? live.dead
+            ? "worker silent past stale threshold: inspect output before closing"
+            : "wait: worker is running"
+          : "inspect report or send follow-up/close";
   return {
     code: 0,
     out: {
       terminal: opts.terminal,
+      liveness: ompLiveness,
       state: effective.state ?? null,
+      next: ompNext,
       rawState: run.state ?? null,
       ompAlive: effective.ompAlive,
       dead: live.dead,

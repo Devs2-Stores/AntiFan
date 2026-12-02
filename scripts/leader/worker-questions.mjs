@@ -265,6 +265,9 @@ export function nextWaitWake(jobDir, runsDir, { fallbackMs = 2_000, names = null
 
     if (agyOnly) {
       watchDir(jobDir, null);
+      if (runsDir) {
+        watchDir(runsDir, names ? (f) => names.has(f) : (f) => f.endsWith(".agy.json"));
+      }
     } else {
       watchDir(runsDir, names ? (f) => names.has(f) : null);
     }
