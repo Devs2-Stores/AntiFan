@@ -5313,13 +5313,17 @@ export class NativeTabHost extends EventEmitter {
         return refused('SESSION_NOT_VISIBLE', `Session '${sessionId}' does not belong to this window`);
       }
       const capsuleId = assignment.capsuleId;
-      const success = (): TerminalProjectAssignResult => ({
-        ok: true,
-        sessionId,
-        projectId,
-        ownerKey: ownerKeyValue,
-        ...(capsuleId ? { capsuleId } : {}),
-      });
+      const success = (): TerminalProjectAssignResult => {
+        // A recorded Leader worker follows the manual move so a later dispatch reads the new owner.
+        LeaderRegistry.getInstance().syncWorkerOwnerKey(sessionId, ownerKeyValue);
+        return {
+          ok: true,
+          sessionId,
+          projectId,
+          ownerKey: ownerKeyValue,
+          ...(capsuleId ? { capsuleId } : {}),
+        };
+      };
       // The move re-stamps a live row, so it is admitted like every other mutation: a close attempt
       // that already began measures this work instead of a row changing hands underneath it.
       const settled: unknown = host.admitThenRun(
@@ -12206,6 +12210,15 @@ export class NativeTabHost extends EventEmitter {
 
   public getInputScale(wc: Electron.WebContents): number {
     return this.emulationInputScales?.get(wc) ?? 1;
+  }
+
+  /**
+   * One CDP command through this window's debugger owner: the per-webContents queue, lazy
+   * attach and dialog refusal every other CDP caller gets. For main-process consumers that
+   * stream from a tab (the live mirror) without owning the debugger attachment.
+   */
+  public sendCdpCommand<T = unknown>(wc: Electron.WebContents, method: string, params: Record<string, unknown> = {}, timeoutMs?: number): Promise<T> {
+    return this.getDevToolsHost().sendCdpCommand<T>(wc, method, params, timeoutMs);
   }
 
   /**
