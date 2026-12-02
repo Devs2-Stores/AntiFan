@@ -1296,7 +1296,26 @@ export class BridgeServer {
               if (staleAnchor && (!terminalSessionId || !this.controlPlaneRuntime || !suppliedProjectId || !suppliedWorkspaceId)) {
                 throw new CapabilityError('TARGET_STALE', 'Pairing anchor tab is not live in this bridge');
               }
-              const evidenceTabId = staleAnchor ? undefined : suppliedTabId || binding?.browserTarget?.tabId;
+              // An explicit `tabId` is the caller's claim and stays authoritative: a foreign one still
+              // conflicts below. The runtime binding tab and the automation tab are ambient — they belong
+              // to whichever project window is live — so for a terminal measured under a project they
+              // count as evidence only when they affiliate with that same project. Otherwise a terminal
+              // of project A paired while project B's window held the binding and failed with
+              // 'Requested project conflicts with the measured anchor project'.
+              const pairingTerminalScope = terminalSessionId && typeof this.controlPlaneRuntime?.resolveTerminalScope === 'function'
+                ? this.controlPlaneRuntime.resolveTerminalScope(terminalSessionId)
+                : undefined;
+              const ambientTabFitsTerminal = (tabId: string | undefined): tabId is string => {
+                if (!tabId) return false;
+                if (pairingTerminalScope?.kind !== 'measured') return true;
+                if (typeof this.controlPlaneRuntime?.resolveTabAffiliation !== 'function') return true;
+                const affiliation = this.controlPlaneRuntime.resolveTabAffiliation(tabId);
+                return !affiliation?.projectId || affiliation.projectId === pairingTerminalScope.projectId;
+              };
+              const ambientBindingTabId = ambientTabFitsTerminal(binding?.browserTarget?.tabId)
+                ? binding?.browserTarget?.tabId
+                : undefined;
+              const evidenceTabId = staleAnchor ? undefined : suppliedTabId || ambientBindingTabId;
               let measuredWorkspace;
               try {
                 measuredWorkspace = this.controlPlaneRuntime?.resolveBrowserSessionWorkspace({
@@ -1366,8 +1385,8 @@ export class BridgeServer {
               // and `antifan.cli.startSession` provisions the dedicated agent tab it needs.
               const effectiveTabId = staleAnchor ? undefined :
                 suppliedTabId ||
-                binding?.browserTarget?.tabId ||
-                (autoTabId && this.hostTabExists(autoTabId, this.hostForRpcTab(autoTabId)) ? autoTabId : undefined);
+                ambientBindingTabId ||
+                (autoTabId && ambientTabFitsTerminal(autoTabId) && this.hostTabExists(autoTabId, this.hostForRpcTab(autoTabId)) ? autoTabId : undefined);
 
               const effectiveHost = effectiveTabId ? this.hostForRpcTab(effectiveTabId) : this.tabHost;
               const liveTabUrl = effectiveTabId ? this.getLiveTabUrl(effectiveTabId, effectiveHost) : undefined;
@@ -1390,9 +1409,7 @@ export class BridgeServer {
               // that terminal provably lives in the project the attachment is minted under. Without it a
               // pairing-minted attachment has no origin, so it loses its home terminal whenever its tab names
               // none, and a Leader terminal's agent can never be recognised as the Leader.
-              const originScope = terminalSessionId && typeof this.controlPlaneRuntime?.resolveTerminalScope === 'function'
-                ? this.controlPlaneRuntime.resolveTerminalScope(terminalSessionId)
-                : undefined;
+              const originScope = pairingTerminalScope;
               const originTerminalSessionId = originScope?.kind === 'measured' &&
                 originScope.projectId === projectId && originScope.workspaceId === workspaceId
                 ? terminalSessionId

@@ -1073,6 +1073,58 @@ describe('Fresh pairing evidence exchange (HTTP, ControlPlaneRuntime-scoped)', (
     assert.strictEqual(record?.workspaceId, fixture.anchorWorkspaceId);
   });
 
+  it("ignores another project's ambient binding and automation tab for a measured terminal instead of refusing it", async () => {
+    // Production layout: the terminal lives under the anchor project while another project's
+    // window is the sole live window, so the runtime binding and the automation tab both name
+    // that window's tab. Neither was supplied by the caller, so neither is evidence.
+    class ForeignAutomationTabHost extends ScopedPairingTabHost {
+      getAutomationTabId() { return EVID_TAB_FOREIGN; }
+    }
+    const lease = issueRuntimeLease(fixture.defaultProjectId, fixture.defaultWorkspaceId, 3_600_000, 1);
+    const server = new BridgeServer(
+      new ForeignAutomationTabHost([EVID_TAB_ANCHOR, EVID_TAB_FOREIGN, 'tab-1']) as unknown as NativeTabHost,
+      0,
+      false,
+      undefined,
+      () => ({
+        lease,
+        projectId: fixture.defaultProjectId,
+        workspaceId: fixture.defaultWorkspaceId,
+        browserTarget: {
+          projectId: fixture.defaultProjectId,
+          workspaceId: fixture.defaultWorkspaceId,
+          runtimeId: lease.runtimeId,
+          tabId: EVID_TAB_FOREIGN,
+          browserEpoch: 1,
+          documentGeneration: 1,
+        },
+      }),
+      fixture.registry,
+      '127.0.0.1',
+      fixture.runtime
+    );
+    const port = await server.start();
+    try {
+      const code = server.issuePairingCode({ clientClass: 'mcp' }).code;
+      const { status, body } = await postExchange(port, {
+        code,
+        clientClass: 'mcp',
+        requestedGrant: 'write',
+        terminalSessionId: EVID_TERM_ANCHOR,
+      });
+      assert.strictEqual(status, 200, `a measured terminal must pair despite a foreign ambient tab: ${JSON.stringify(body)}`);
+      assert.strictEqual(body.projectId, fixture.anchorProjectId);
+      assert.strictEqual(body.workspaceId, fixture.anchorWorkspaceId);
+      const record = fixture.registry.getRecord(String(body.attachmentId));
+      assert.ok(record);
+      assert.strictEqual(record?.projectId, fixture.anchorProjectId);
+      assert.notStrictEqual(record?.tabId, EVID_TAB_FOREIGN, "the other project's tab must not be bound to this terminal's attachment");
+      assert.strictEqual(record?.originTerminalSessionId, EVID_TERM_ANCHOR);
+    } finally {
+      server.dispose();
+    }
+  });
+
   it('refuses stale or conflicting evidence fail-closed and keeps each code single-use', async () => {
     const beforeIds = fixture.registry.getActiveRecordIds();
 
