@@ -912,7 +912,12 @@ export class AttachmentRegistry {
     });
   }
 
-  authenticateAttachmentCredentials(attachmentId: string, secret: string, connectionId?: string): ExecutionAttachmentRecord {
+  authenticateAttachmentCredentials(
+    attachmentId: string,
+    secret: string,
+    connectionId?: string,
+    options?: { allowExpired?: boolean }
+  ): ExecutionAttachmentRecord {
     if (this.isQuarantined) {
       throw new CapabilityError('DURABILITY_FAILED', 'Attachment registry is in quarantined failure state');
     }
@@ -932,12 +937,16 @@ export class AttachmentRegistry {
     if (record.state === 'revoked') {
       throw new CapabilityError('AUTHENTICATION_DENIED', `Attachment ${record.id} has been revoked`);
     }
-    if (record.state === 'expired' || Date.now() > record.expiresAt) {
+    const isExpired = record.state === 'expired' || Date.now() > record.expiresAt;
+    if (isExpired) {
       this.clearSuspendedTimer(attachmentId);
       this.inFlightRpcCounts.delete(attachmentId);
       this.lastTtlWindowMs.delete(attachmentId);
       record.state = 'expired';
-      throw new CapabilityError('AUTHENTICATION_DENIED', `Attachment ${record.id} has expired`);
+      if (!options?.allowExpired) {
+        throw new CapabilityError('AUTHENTICATION_DENIED', `Attachment ${record.id} has expired`);
+      }
+      return record;
     }
     if (record.state === 'suspended') {
       if (!this.isWithinSuspendedGrace(attachmentId)) {
@@ -1026,9 +1035,12 @@ export class AttachmentRegistry {
       attemptId?: string;
       authorityRevision?: string;
       connectionId?: string;
+      allowExpired?: boolean;
     }
   ): { record: ExecutionAttachmentRecord; authority: MainResolvedAuthority } {
-    const record = this.authenticateAttachmentCredentials(attachmentId, secret, lineage?.connectionId);
+    const record = this.authenticateAttachmentCredentials(attachmentId, secret, lineage?.connectionId, {
+      allowExpired: lineage?.allowExpired,
+    });
 
     if (lineage?.runId && lineage.runId !== record.runId) {
       throw new CapabilityError('LINEAGE_MISMATCH', `Run ID mismatch: expected ${record.runId}, got ${lineage.runId}`);
@@ -1152,6 +1164,7 @@ export class AttachmentRegistry {
     }
     const { authority } = this.authenticateLineage(intent.attachmentId, intent.attachmentSecret, {
       authorityRevision: intent.authorityRevision,
+      allowExpired: true,
     });
     return authority;
   }
@@ -1180,7 +1193,9 @@ export class AttachmentRegistry {
     requiredPermission?: CapabilityRisk,
     recordedVisibility?: string
   ): { allowed: boolean; record: ExecutionAttachmentRecord; authority: MainResolvedAuthority } {
-    const { record, authority } = this.authenticateLineage(intent.attachmentId, intent.attachmentSecret);
+    const { record, authority } = this.authenticateLineage(intent.attachmentId, intent.attachmentSecret, {
+      allowExpired: true,
+    });
     const allowed = this.canReadReceipt(authority.grant, requiredPermission, recordedVisibility);
     return { allowed, record, authority };
   }
