@@ -5,6 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { inferSlug, readAgyProgressLog } from "./agy-liveness.mjs";
 import { headlessJobProgress, isHeadlessRound, judgeHeadlessRound } from "./headless-dispatch.mjs";
 import { reportHeadOf } from "./report-head.mjs";
 import { formatGateSummary, pendingGatesOf } from "./job-gates.mjs";
@@ -50,13 +51,20 @@ export const overrideSuffix = (job) => {
  * How far along a job is: its latest round, the worker's run file (silence, last tool) and the first line of the
  * round's report. Every field is null when its source is missing or half-written; it never throws.
  */
-export function jobProgress(job, runsDir, now = Date.now()) {
+export function jobProgress(job, runsDir, now = Date.now(), jobDir = null) {
   const rounds = Array.isArray(job?.rounds) ? job.rounds : [];
   const last = rounds.at(-1) ?? null;
   if (isHeadlessRound(last)) return headlessJobProgress(job, last, now);
   const terminal = typeof last?.worker?.terminal === "string" ? last.worker.terminal : null;
   const run = last ? readRun(runsDir, terminal) : null;
   const usable = run !== null && typeof run === "object" && !run.unreadable;
+  const isAgy = last?.worker?.cli === "agy";
+  let agyProgress = null;
+  if (isAgy) {
+    const resolvedDir = jobDir || (typeof last?.reportPath === "string" && last.reportPath ? path.dirname(last.reportPath) : null);
+    const pl = readAgyProgressLog(resolvedDir, inferSlug(job, last));
+    if (pl.lastLine) agyProgress = { progressLastLine: pl.lastLine, progressAt: pl.mtimeMs };
+  }
   return {
     round: typeof last?.n === "number" ? last.n : null,
     kind: typeof last?.kind === "string" ? last.kind : null,
@@ -67,6 +75,7 @@ export function jobProgress(job, runsDir, now = Date.now()) {
     lastTool: usable && typeof run.lastTool === "string" ? run.lastTool : null,
     workerAlive: usable ? run.state !== "ended" : null,
     reportStatus: last ? reportStatusOf(last) : null,
+    ...(agyProgress ?? {}),
   };
 }
 
@@ -154,7 +163,7 @@ export function buildBoard({ jobsRoot, runsDir, leader, now = Date.now(), staleH
     }
     const deadRound = [...job.rounds].reverse().find((r) => r.deadAt || r.deadWhy);
     const deadWhy = headlessDeadWhy ?? deadRound?.deadWhy ?? null;
-    const progress = jobProgress(job, runsDir, now);
+    const progress = jobProgress(job, runsDir, now, path.join(jobsRoot, name));
     const pendingGates = state === "closed" ? [] : pendingGatesOf(job);
     const baseBlocking =
       (finishedUnseen && lastHeadless
@@ -199,7 +208,8 @@ export function buildBoard({ jobsRoot, runsDir, leader, now = Date.now(), staleH
     const where = r.round !== null ? `r${r.round}/${r.kind ?? "?"}` : `r${r.rounds}`;
     const silent = r.silentMin !== null ? ` | silent ${r.silentMin}m` : "";
     const rep = r.reportStatus ? ` | STATUS: ${r.reportStatus}` : "";
-    lines.push(`${flag} ${r.job} | ${r.state}${stale} | ${r.ageHours}h | ${where}${silent}${rep} | ${r.blocking}${dead}`.slice(0, 220));
+    const prog = r.progressLastLine ? ` | progress: ${r.progressLastLine}` : "";
+    lines.push(`${flag} ${r.job} | ${r.state}${stale} | ${r.ageHours}h | ${where}${silent}${rep}${prog} | ${r.blocking}${dead}`.slice(0, 260));
   });
   if (rows.length > room) lines.push(`... ${rows.length - room} more not shown`);
   if (!rows.length) lines.push("(no open jobs)");
