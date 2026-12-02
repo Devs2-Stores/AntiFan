@@ -32,7 +32,24 @@ export const FIELD_READBACK_MAX_CHARS = 500;
  * script. One definition so both paths agree on what "the text is in the field" means. A password
  * input is compared but never echoed.
  */
-const FIELD_READBACK_SOURCE = `function activeEditable() {
+const FIELD_READBACK_SOURCE = `function isContentEditableNode(el) {
+  if (!el) return false;
+  if (el.isContentEditable === true) return true;
+  let cur = el;
+  for (let depth = 0; cur && depth < 12; depth++) {
+    if (typeof cur.getAttribute === 'function') {
+      const ce = cur.getAttribute('contenteditable');
+      if (ce !== null && ce !== undefined) {
+        const norm = String(ce).trim().toLowerCase();
+        if (norm === 'false') return false;
+        if (norm === '' || norm === 'true' || norm === 'plaintext-only') return true;
+      }
+    }
+    cur = cur.parentElement || null;
+  }
+  return false;
+}
+function activeEditable() {
   let active = document.activeElement;
   for (let depth = 0; active && depth < 8; depth++) {
     if (active.shadowRoot && active.shadowRoot.activeElement) { active = active.shadowRoot.activeElement; continue; }
@@ -49,7 +66,7 @@ const FIELD_READBACK_SOURCE = `function activeEditable() {
 function fieldReadBack(el, expected, clear) {
   if (!el) return { verified: null };
   const tag = el.tagName ? el.tagName.toLowerCase() : '';
-  const editable = el.isContentEditable === true;
+  const editable = isContentEditableNode(el);
   let current;
   if (tag === 'input' || tag === 'textarea') current = String(el.value == null ? '' : el.value);
   else if (editable) current = typeof el.innerText === 'string' ? el.innerText : String(el.textContent || '');
@@ -182,18 +199,133 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
         };
       }
 
-      function matchesFingerprint(el, fp) {
+      function implicitRoleForRef(el) {
+        if (!el || typeof el.getAttribute !== 'function') return '';
+        const explicit = String(el.getAttribute('role') || '').trim().toLowerCase().split(/\\s+/)[0];
+        if (explicit) return explicit;
+        const tag = el.tagName ? String(el.tagName).toLowerCase() : '';
+        if (tag === 'a' || tag === 'area') return el.hasAttribute && el.hasAttribute('href') ? 'link' : '';
+        if (tag === 'button' || tag === 'summary') return 'button';
+        if (tag === 'select') return (el.multiple || el.size > 1) ? 'listbox' : 'combobox';
+        if (tag === 'textarea') return 'textbox';
+        if (tag === 'input') {
+          const type = String(el.getAttribute('type') || el.type || 'text').toLowerCase();
+          if (type === 'button' || type === 'submit' || type === 'reset' || type === 'image') return 'button';
+          if (type === 'checkbox') return 'checkbox';
+          if (type === 'radio') return 'radio';
+          if (type === 'range') return 'slider';
+          if (type === 'number') return 'spinbutton';
+          if (type === 'search') return 'searchbox';
+          if (type === 'hidden' || type === 'file' || type === 'color') return '';
+          return 'textbox';
+        }
+        return '';
+      }
+
+      function accessibleLabelForRef(el) {
+        if (!el || typeof el.getAttribute !== 'function') return '';
+        const norm = (s) => String(s == null ? '' : s).replace(/\\s+/g, ' ').trim();
+        const ariaLabel = el.getAttribute('aria-label');
+        if (ariaLabel && norm(ariaLabel)) return norm(ariaLabel);
+        const labelledBy = el.getAttribute('aria-labelledby');
+        if (labelledBy) {
+          const root = typeof el.getRootNode === 'function' ? el.getRootNode() : document;
+          const parts = labelledBy.split(/\\s+/).map((id) => {
+            const node = (root && typeof root.getElementById === 'function' ? root.getElementById(id) : null) || (typeof document.getElementById === 'function' ? document.getElementById(id) : null);
+            return node ? norm(node.textContent) : '';
+          }).filter(Boolean);
+          if (parts.length > 0) return parts.join(' ');
+        }
+        const tag = el.tagName ? String(el.tagName).toLowerCase() : '';
+        if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+          try {
+            if (el.labels && el.labels.length > 0) {
+              const fromLabels = Array.from(el.labels).map((l) => norm(l.innerText || l.textContent)).filter(Boolean).join(' ');
+              if (fromLabels) return fromLabels;
+            }
+          } catch {}
+          if (el.id && typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+            try {
+              const root = typeof el.getRootNode === 'function' ? el.getRootNode() : document;
+              const lbl = (root && typeof root.querySelector === 'function' ? root.querySelector('label[for="' + CSS.escape(el.id) + '"]') : null)
+                || (typeof document.querySelector === 'function' ? document.querySelector('label[for="' + CSS.escape(el.id) + '"]') : null);
+              if (lbl && norm(lbl.innerText || lbl.textContent)) return norm(lbl.innerText || lbl.textContent);
+            } catch {}
+          }
+          const ph = el.getAttribute('placeholder');
+          if (ph && norm(ph)) return norm(ph);
+          if (tag === 'input' && (el.type === 'submit' || el.type === 'button')) {
+            const val = el.getAttribute('value');
+            if (val && norm(val)) return norm(val);
+          }
+        }
+        const title = el.getAttribute('title');
+        if (title && norm(title)) return norm(title);
+        const alt = el.getAttribute('alt');
+        if (alt && norm(alt)) return norm(alt);
+        const txt = norm(el.innerText || el.textContent);
+        return txt ? txt.slice(0, 120) : '';
+      }
+
+      function matchesFingerprint(el, fp, opts) {
         if (!el || !(el instanceof Element) || !fp || typeof fp !== 'object') return false;
         if (fp.tag && el.tagName.toLowerCase() !== String(fp.tag).toLowerCase()) return false;
         if (fp.id && el.id !== fp.id) return false;
-        if (fp.role && el.getAttribute('role') !== fp.role) return false;
-        if (fp.type && el.getAttribute('type') !== fp.type && el.type !== fp.type) return false;
+        if (fp.role) {
+          const wantRole = String(fp.role).trim().toLowerCase();
+          const explicitRole = String((el.getAttribute && el.getAttribute('role')) || '').trim().toLowerCase();
+          if (explicitRole !== wantRole && implicitRoleForRef(el) !== wantRole) return false;
+        }
+        if (fp.type) {
+          const wantType = String(fp.type).trim().toLowerCase();
+          const attrType = String((el.getAttribute && el.getAttribute('type')) || '').trim().toLowerCase();
+          const propType = String(el.type || '').trim().toLowerCase();
+          if (attrType !== wantType && propType !== wantType) return false;
+        }
         if (fp.name && el.getAttribute('name') !== fp.name) return false;
-        if (fp.classHint) {
+        if (fp.classHint && !(opts && opts.ignoreClassHint)) {
           const cls = typeof el.className === 'string' ? el.className : (el.getAttribute('class') || '');
           if (!cls.includes(fp.classHint)) return false;
         }
         return true;
+      }
+
+      function querySelectorAllDeep(selector, root) {
+        const results = [];
+        const seen = new Set();
+        const queue = [root || document];
+        let rootsVisited = 0;
+        while (queue.length > 0 && rootsVisited < 200) {
+          const cur = queue.shift();
+          if (!cur) continue;
+          rootsVisited++;
+          if (typeof cur.querySelectorAll === 'function') {
+            try {
+              const found = cur.querySelectorAll(selector);
+              for (let i = 0; i < found.length; i++) {
+                const hit = found[i];
+                if (hit && !seen.has(hit)) {
+                  seen.add(hit);
+                  results.push(hit);
+                }
+              }
+            } catch {}
+            try {
+              const all = cur.querySelectorAll('*');
+              for (let i = 0; i < all.length; i++) {
+                const el = all[i];
+                if (!el) continue;
+                if (el.shadowRoot) queue.push(el.shadowRoot);
+                if (el.tagName === 'IFRAME') {
+                  try {
+                    if (el.contentDocument) queue.push(el.contentDocument);
+                  } catch {}
+                }
+              }
+            } catch {}
+          }
+        }
+        return results;
       }
 
       // 2. Traversal path resolver strictly confined to boundary chain
@@ -236,24 +368,64 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
         };
       }
 
-      function findCandidatesInBoundary(root, fp) {
-        const start = performance.now();
+      function findCandidatesInBoundary(root, fp, opts) {
+        const start = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
+        const nowMs = () => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now());
         let inspectedCount = 0;
         const matches = [];
-        const queue = [root];
+        const seen = new Set();
         let truncated = false;
+
+        // Fast direct lookup when id is known
+        if (fp && fp.id && root) {
+          let byId = null;
+          try {
+            if (typeof root.getElementById === 'function') byId = root.getElementById(fp.id);
+          } catch {}
+          if (byId && byId.isConnected && matchesFingerprint(byId, fp, opts)) {
+            return { matches: [byId], inspectedCount: 1, durationMs: nowMs() - start, truncated: false };
+          }
+        }
+
+        // Targeted tag query avoids burning the element budget on <head>, <script>, or thousands of spacer <div>s
+        if (fp && fp.tag && root && typeof root.querySelectorAll === 'function') {
+          const tagHits = querySelectorAllDeep(String(fp.tag).toLowerCase(), root);
+          for (let i = 0; i < tagHits.length; i++) {
+            inspectedCount++;
+            if (inspectedCount > 2000 || (nowMs() - start) > 150) {
+              truncated = true;
+              break;
+            }
+            const node = tagHits[i];
+            if (node && !seen.has(node) && matchesFingerprint(node, fp, opts)) {
+              seen.add(node);
+              matches.push(node);
+            }
+          }
+          return {
+            matches,
+            inspectedCount,
+            durationMs: nowMs() - start,
+            truncated,
+          };
+        }
+
+        const SKIP_TAGS = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, META: 1, LINK: 1, HEAD: 1 };
+        const queue = [root];
 
         while (queue.length > 0) {
           const node = queue.shift();
           if (!node) continue;
 
           if (node instanceof Element) {
+            if (SKIP_TAGS[node.tagName]) continue;
             inspectedCount++;
-            if (inspectedCount > 500 || (performance.now() - start) > 50) {
+            if (inspectedCount > 2000 || (nowMs() - start) > 150) {
               truncated = true;
               break;
             }
-            if (matchesFingerprint(node, fp)) {
+            if (!seen.has(node) && matchesFingerprint(node, fp, opts)) {
+              seen.add(node);
               matches.push(node);
             }
             if (node.shadowRoot) {
@@ -275,12 +447,95 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
         return {
           matches,
           inspectedCount,
-          durationMs: performance.now() - start,
+          durationMs: nowMs() - start,
           truncated,
         };
       }
 
-      function resolveCandidate() {
+      // One-time semantic re-resolution when an old @eN path/classHint breaks after in-page DOM changes.
+      // Tries stable fingerprint signals (selector -> id/name -> role/tag + accessible label) and fails closed if ambiguous.
+      function reResolveDescriptorOnce(root, descriptor) {
+        if (!descriptor || typeof descriptor !== 'object') return { element: null, error: null };
+        const fp = descriptor.fingerprint || {};
+        const rootsToTry = root && root !== document ? [root, document] : [document];
+        const snapHint = 'call anti.inspect.snapshot to refresh refs';
+
+        // 1. Explicit selector hint in fingerprint
+        if (typeof fp.selector === 'string' && fp.selector.trim()) {
+          for (let r = 0; r < rootsToTry.length; r++) {
+            const hits = querySelectorAllDeep(fp.selector.trim(), rootsToTry[r]).filter((el) => {
+              if (!el || !el.isConnected) return false;
+              if (fp.tag && el.tagName && el.tagName.toLowerCase() !== String(fp.tag).toLowerCase()) return false;
+              return true;
+            });
+            if (hits.length === 1) {
+              return { element: hits[0], error: null, reResolved: true };
+            }
+            if (hits.length > 1) {
+              return {
+                element: null,
+                error: {
+                  ok: false,
+                  error: 'Semantic ref ' + (req.ref || '') + ' re-resolve by selector "' + fp.selector + '" matched ' + hits.length + ' elements; ' + snapHint,
+                  code: 'REF_AMBIGUOUS',
+                  metadata: { matchCount: hits.length, recovery: 'Call anti.inspect.snapshot to capture fresh @eN refs' },
+                },
+              };
+            }
+          }
+        }
+
+        // 2. Relaxed semantic fingerprint (dropping volatile classHint), refined by accessible label when available
+        const wantLabel = typeof descriptor.label === 'string' ? descriptor.label.replace(/\\s+/g, ' ').trim().toLowerCase() : '';
+        const hasIdentity = Boolean(fp.id || fp.name || wantLabel || fp.role || descriptor.role);
+        if (!hasIdentity) return { element: null, error: null };
+
+        const relaxedFp = {
+          tag: fp.tag,
+          id: fp.id || descriptor.id,
+          name: fp.name,
+          type: fp.type || descriptor.type,
+          role: fp.role || (descriptor.role && descriptor.role !== fp.tag ? descriptor.role : undefined),
+        };
+
+        for (let r = 0; r < rootsToTry.length; r++) {
+          const searchRes = findCandidatesInBoundary(rootsToTry[r], relaxedFp, { ignoreClassHint: true });
+          let candidates = searchRes.matches.filter((el) => el && el.isConnected);
+          if (candidates.length === 0 && relaxedFp.role && relaxedFp.tag) {
+            // Retry without explicit/implicit role constraint if tag + label/name identifies it
+            const byTag = findCandidatesInBoundary(rootsToTry[r], { tag: relaxedFp.tag, id: relaxedFp.id, name: relaxedFp.name, type: relaxedFp.type }, { ignoreClassHint: true });
+            candidates = byTag.matches.filter((el) => el && el.isConnected);
+          }
+          if (wantLabel && candidates.length > 0) {
+            const exactLabel = candidates.filter((el) => accessibleLabelForRef(el).toLowerCase() === wantLabel);
+            if (exactLabel.length > 0) {
+              candidates = exactLabel;
+            } else if (!relaxedFp.id && !relaxedFp.name) {
+              const partialLabel = candidates.filter((el) => accessibleLabelForRef(el).toLowerCase().includes(wantLabel));
+              candidates = partialLabel;
+            }
+          }
+          if (candidates.length === 1) {
+            return { element: candidates[0], error: null, reResolved: true };
+          }
+          if (candidates.length > 1) {
+            return {
+              element: null,
+              error: {
+                ok: false,
+                error: 'Semantic ref ' + (req.ref || '') + ' is ambiguous after re-resolve (' + candidates.length + ' matching elements); ' + snapHint,
+                code: 'REF_AMBIGUOUS',
+                metadata: { matchCount: candidates.length, recovery: 'Call anti.inspect.snapshot to capture fresh @eN refs' },
+              },
+            };
+          }
+        }
+        return { element: null, error: null };
+      }
+
+      let refReResolved = false;
+
+      function resolveCandidate(allowReResolve) {
         if (req.descriptor && Array.isArray(req.descriptor.path)) {
           const fp = req.descriptor.fingerprint;
           const { element, deepestRoot } = resolveTraversalPath(req.descriptor.path);
@@ -294,24 +549,60 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
           // Exact traversal failed or fingerprint mismatch -> enumerate within boundary root
           if (fp) {
             const searchRes = findCandidatesInBoundary(deepestRoot || document, fp);
-            if (searchRes.truncated || searchRes.matches.length > 1) {
+            if (searchRes.matches.length === 1 && searchRes.matches[0].isConnected && !searchRes.truncated) {
+              return { element: searchRes.matches[0], error: null };
+            }
+            if (searchRes.matches.length > 1) {
+              // If strict match is ambiguous, check if label/selector narrows it uniquely once before failing
+              if (allowReResolve !== false) {
+                const reRes = reResolveDescriptorOnce(deepestRoot || document, req.descriptor);
+                if (reRes.element) {
+                  refReResolved = true;
+                  return { element: reRes.element, error: null };
+                }
+              }
               return {
                 element: null,
                 error: {
                   ok: false,
-                  error: 'Semantic ref is ambiguous: ' + (searchRes.truncated ? 'uniqueness search exceeded budget (500 elements or 50ms)' : searchRes.matches.length + ' matching elements found in boundary root'),
+                  error: 'Semantic ref is ambiguous: ' + searchRes.matches.length + ' matching elements found in boundary root; call anti.inspect.snapshot to refresh refs',
                   code: 'REF_AMBIGUOUS',
                   metadata: {
                     matchCount: searchRes.matches.length,
                     inspectedCount: searchRes.inspectedCount,
                     durationMs: searchRes.durationMs,
                     truncated: searchRes.truncated,
+                    recovery: 'Call anti.inspect.snapshot to capture fresh @eN refs',
                   }
                 }
               };
             }
-            if (searchRes.matches.length === 1 && searchRes.matches[0].isConnected) {
-              return { element: searchRes.matches[0], error: null };
+            if (searchRes.truncated && allowReResolve === false) {
+              return {
+                element: null,
+                error: {
+                  ok: false,
+                  error: 'Semantic ref is ambiguous: uniqueness search exceeded budget; call anti.inspect.snapshot to refresh refs',
+                  code: 'REF_AMBIGUOUS',
+                  metadata: {
+                    matchCount: searchRes.matches.length,
+                    inspectedCount: searchRes.inspectedCount,
+                    durationMs: searchRes.durationMs,
+                    truncated: searchRes.truncated,
+                    recovery: 'Call anti.inspect.snapshot to capture fresh @eN refs',
+                  }
+                }
+              };
+            }
+          }
+
+          // Strict lookup missed (e.g. classHint mutated or DOM shifted): re-resolve ONCE via fingerprint before failing
+          if (allowReResolve !== false) {
+            const reRes = reResolveDescriptorOnce(deepestRoot || document, req.descriptor);
+            if (reRes.error) return reRes;
+            if (reRes.element && reRes.element.isConnected) {
+              refReResolved = true;
+              return { element: reRes.element, error: null };
             }
           }
           return { element: null, error: null };
@@ -438,10 +729,67 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
       // click. A non-interactive decorator (svg path, span) inside the target is
       // not an obstruction; an unrelated overlay in front of it is, and that is
       // reported instead of being clicked through.
+      function labelTargetOf(labelNode) {
+        if (!labelNode || labelNode.tagName !== 'LABEL') return null;
+        try {
+          if (labelNode.control) return labelNode.control;
+        } catch {}
+        const htmlFor = labelNode.htmlFor || (typeof labelNode.getAttribute === 'function' ? labelNode.getAttribute('for') : '');
+        if (htmlFor) {
+          const root = typeof labelNode.getRootNode === 'function' ? labelNode.getRootNode() : document;
+          try {
+            if (root && typeof root.getElementById === 'function') {
+              const inRoot = root.getElementById(htmlFor);
+              if (inRoot) return inRoot;
+            }
+          } catch {}
+          try {
+            if (root && typeof root.querySelector === 'function' && typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+              const inRootQ = root.querySelector('#' + CSS.escape(htmlFor));
+              if (inRootQ) return inRootQ;
+            }
+          } catch {}
+          try {
+            if (typeof document.getElementById === 'function') {
+              const inDoc = document.getElementById(htmlFor);
+              if (inDoc) return inDoc;
+            }
+          } catch {}
+        }
+        try {
+          if (typeof labelNode.querySelector === 'function') {
+            return labelNode.querySelector('input, textarea, select, [contenteditable]');
+          }
+        } catch {}
+        return null;
+      }
+
+      function isFieldDecoratorFor(coveringNode, inputNode) {
+        if (!coveringNode || !inputNode || coveringNode.nodeType !== 1) return false;
+        const tag = String(coveringNode.tagName || '').toUpperCase();
+        const role = String((coveringNode.getAttribute && coveringNode.getAttribute('role')) || '').toLowerCase();
+        if (role === 'dialog' || role === 'alertdialog' || (coveringNode.getAttribute && coveringNode.getAttribute('aria-modal') === 'true')) return false;
+        const cls = typeof coveringNode.className === 'string' ? coveringNode.className.toLowerCase() : '';
+        if (/\\b(modal|backdrop|overlay|dialog|popup|drawer|paywall|blocker)\\b/.test(cls)) return false;
+        const labelNode = tag === 'LABEL' ? coveringNode : (coveringNode.closest ? coveringNode.closest('label') : null);
+        if (labelNode && labelTargetOf(labelNode) === inputNode) return true;
+        // Floating placeholder / icon / hint sibling sharing the same immediate field wrapper as the input
+        const parent = inputNode.parentElement;
+        if (parent && parent !== document.body && parent !== document.documentElement && parent.contains(coveringNode)) {
+          if (tag === 'SPAN' || tag === 'I' || tag === 'SVG' || tag === 'PATH' || tag === 'P' || tag === 'LABEL' || /placeholder|label|icon|hint|floating/.test(cls)) {
+            return true;
+          }
+        }
+        return false;
+      }
+
       function resolveInputReceiver(cx, cy) {
         let stack = [];
         try {
-          if (typeof document.elementsFromPoint === 'function') {
+          const targetRoot = targetElement && typeof targetElement.getRootNode === 'function' ? targetElement.getRootNode() : null;
+          if (targetRoot && targetRoot.nodeType === 11 && typeof targetRoot.elementsFromPoint === 'function') {
+            stack = targetRoot.elementsFromPoint(cx, cy) || [];
+          } else if (typeof document.elementsFromPoint === 'function') {
             stack = document.elementsFromPoint(cx, cy) || [];
           } else if (typeof document.elementFromPoint === 'function') {
             const single = document.elementFromPoint(cx, cy);
@@ -450,6 +798,7 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
         } catch {
           return null;
         }
+        const typingMode = req.action === 'type' || (req.action === 'focus' && req.forTyping === true);
         for (let i = 0; i < stack.length; i++) {
           const node = stack[i];
           if (!node || node.nodeType !== 1) continue;
@@ -469,10 +818,7 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
           // are legitimate receivers, not obstructions.
           const labelNode = node.tagName === 'LABEL' ? node : (node.closest ? node.closest('label') : null);
           if (labelNode) {
-            let bound = null;
-            try {
-              bound = labelNode.control || (labelNode.htmlFor ? document.getElementById(labelNode.htmlFor) : null);
-            } catch {}
+            const bound = labelTargetOf(labelNode);
             if (bound === targetElement) return null;
             try {
               if (targetElement.closest && targetElement.closest('label') === labelNode) return null;
@@ -482,6 +828,7 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
               if (swatchContainer && swatchContainer.contains(node)) return null;
             } catch {}
           }
+          if (typingMode && isFieldDecoratorFor(node, targetElement)) return null;
           // Both remaining cases are refusals, but they are different defects:
           // an ancestor receiver means the target itself cannot be hit here
           // (typically pointer-events: none on it), while a foreign node means
@@ -598,50 +945,299 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
 
       ${FIELD_READBACK_SOURCE}
 
-      // A pointer-addressed typing request names no element: the trusted click the caller
-      // dispatched chose the field. Address what that click focused, else the editable
-      // element under the point, so text lands where a person's click would have put it.
-      function editableNodeAtPoint() {
-        const isEditable = (node) => {
-          if (!node || node.nodeType !== 1) return false;
-          const tag = node.tagName ? node.tagName.toLowerCase() : '';
-          if (tag === 'textarea') return node.disabled !== true;
-          if (tag === 'input') {
-            const type = String(node.type || 'text').toLowerCase();
-            if (type === 'file' || type === 'hidden' || type === 'button' || type === 'submit' || type === 'reset' || type === 'checkbox' || type === 'radio' || type === 'image') return false;
-            return node.disabled !== true && node.readOnly !== true;
-          }
-          return node.isContentEditable === true || Boolean(node.getAttribute && node.getAttribute('contenteditable') === 'true');
-        };
-        let active = document.activeElement || null;
-        for (let depth = 0; active && depth < 8; depth++) {
-          if (active.shadowRoot && active.shadowRoot.activeElement) { active = active.shadowRoot.activeElement; continue; }
-          break;
+      function contentEditableRootOf(node) {
+        if (!node || !isContentEditableNode(node)) return null;
+        let cur = node;
+        let top = node;
+        for (let depth = 0; cur && depth < 12; depth++) {
+          if (isContentEditableNode(cur)) top = cur;
+          else break;
+          cur = cur.parentElement || null;
         }
-        if (isEditable(active)) return active;
-        if (typeof req.x !== 'number' || typeof req.y !== 'number' || typeof document.elementFromPoint !== 'function') return null;
-        let node = document.elementFromPoint(req.x, req.y);
-        for (let depth = 0; node && depth < 6; depth++) {
-          if (isEditable(node)) return node;
-          const root = node.getRootNode && node.getRootNode();
-          node = node.parentElement || (root && root.host) || null;
+        return top;
+      }
+
+      function isEditableControl(node) {
+        if (!node) return false;
+        if (node.nodeType !== undefined && node.nodeType !== 1) return false;
+        if (!node.tagName) {
+          return ('value' in node) && node.disabled !== true && node.readOnly !== true;
+        }
+        const tag = String(node.tagName).toLowerCase();
+        const ariaDisabled = typeof node.getAttribute === 'function' && node.getAttribute('aria-disabled') === 'true';
+        const ariaReadOnly = typeof node.getAttribute === 'function' && node.getAttribute('aria-readonly') === 'true';
+        if (tag === 'textarea') return node.disabled !== true && node.readOnly !== true && !ariaDisabled && !ariaReadOnly;
+        if (tag === 'input') {
+          const type = String(node.type || (node.getAttribute && node.getAttribute('type')) || 'text').toLowerCase();
+          if (type === 'file' || type === 'hidden' || type === 'button' || type === 'submit' || type === 'reset' || type === 'checkbox' || type === 'radio' || type === 'image') return false;
+          return node.disabled !== true && node.readOnly !== true && !ariaDisabled && !ariaReadOnly;
+        }
+        if (isContentEditableNode(node)) return !ariaDisabled && !ariaReadOnly;
+        const explicitRole = typeof node.getAttribute === 'function' ? String(node.getAttribute('role') || '').trim().toLowerCase() : '';
+        if (explicitRole === 'textbox' || explicitRole === 'searchbox' || explicitRole === 'combobox') {
+          const ce = typeof node.getAttribute === 'function' ? node.getAttribute('contenteditable') : null;
+          if (ce !== null && String(ce).trim().toLowerCase() === 'false') return false;
+          return !ariaDisabled && !ariaReadOnly;
+        }
+        return false;
+      }
+
+      function isTextInputLike(node) {
+        if (!node || !node.tagName) return false;
+        const tag = String(node.tagName).toLowerCase();
+        if (tag === 'textarea') return true;
+        if (tag === 'input') {
+          const type = String(node.type || (node.getAttribute && node.getAttribute('type')) || 'text').toLowerCase();
+          return type !== 'file' && type !== 'hidden' && type !== 'button' && type !== 'submit' && type !== 'reset' && type !== 'checkbox' && type !== 'radio' && type !== 'image';
+        }
+        return false;
+      }
+
+      function findUniqueEditableInShadow(host) {
+        if (!host || !host.shadowRoot || typeof host.shadowRoot.querySelectorAll !== 'function') return null;
+        const candidates = [];
+        const roots = [host.shadowRoot];
+        for (let r = 0; r < roots.length && r < 16; r++) {
+          const curRoot = roots[r];
+          let all = [];
+          try { all = Array.from(curRoot.querySelectorAll('*')); } catch {}
+          for (let i = 0; i < all.length; i++) {
+            const el = all[i];
+            if (isEditableControl(el)) candidates.push(el);
+            if (el && el.shadowRoot) roots.push(el.shadowRoot);
+          }
+        }
+        return candidates.length === 1 ? candidates[0] : null;
+      }
+
+      function resolveTypingDelegation(el) {
+        if (!el) return el;
+        if (isEditableControl(el)) {
+          if (isContentEditableNode(el)) {
+            const ceRoot = contentEditableRootOf(el);
+            if (ceRoot) return ceRoot;
+          }
+          return el;
+        }
+        if (el.tagName === 'LABEL') {
+          const bound = labelTargetOf(el);
+          if (bound && (isEditableControl(bound) || isTextInputLike(bound))) return bound;
+        }
+        if (el.shadowRoot) {
+          const innerEditable = findUniqueEditableInShadow(el);
+          if (innerEditable) return innerEditable;
+        }
+        return el;
+      }
+
+      function diagnoseNonActionable(el, forTyping) {
+        const targetDesc = describeNode(el);
+        const style = window.getComputedStyle ? window.getComputedStyle(el) : el.style || {};
+        if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') <= 0) {
+          return {
+            reason: 'hidden',
+            error: 'Target ' + targetDesc + ' is hidden (display: "' + style.display + '", visibility: "' + style.visibility + '", opacity: "' + style.opacity + '"); reveal or wait for the element to become visible, or call anti.inspect.snapshot',
+            recovery: 'Wait for or open the container holding ' + targetDesc + ', or call anti.inspect.snapshot',
+          };
+        }
+        if (el.disabled === true || (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true')) {
+          return {
+            reason: 'disabled',
+            error: 'Target ' + targetDesc + ' is disabled; enable the control or complete prerequisite fields first',
+            recovery: 'Enable ' + targetDesc + ' or satisfy prerequisite inputs before typing',
+          };
+        }
+        if (forTyping && !req.force) {
+          if (el.readOnly === true || (typeof el.getAttribute === 'function' && el.getAttribute('aria-readonly') === 'true')) {
+            return {
+              reason: 'readonly',
+              error: 'Target ' + targetDesc + ' is readonly and cannot be edited; target an editable input/textarea/contenteditable element or call anti.inspect.snapshot',
+              recovery: 'Target an editable input instead of readonly ' + targetDesc + ', or call anti.inspect.snapshot',
+            };
+          }
+          if (!isEditableControl(el)) {
+            return {
+              reason: 'not-editable',
+              error: 'Target ' + targetDesc + ' is not-editable; target an input, textarea, or contenteditable element (or call anti.inspect.snapshot to find the real field)',
+              recovery: 'Pass a ref, selector, or locator for an editable input/textarea/contenteditable element, or call anti.inspect.snapshot',
+            };
+          }
         }
         return null;
       }
 
+      function elementsFromPointDeep(cx, cy) {
+        const out = [];
+        const seen = new Set();
+        const collectFromRoot = (root, x, y, depth) => {
+          if (!root || depth > 6) return;
+          let stack = [];
+          try {
+            if (typeof root.elementsFromPoint === 'function') {
+              stack = root.elementsFromPoint(x, y) || [];
+            } else if (typeof root.elementFromPoint === 'function') {
+              const one = root.elementFromPoint(x, y);
+              stack = one ? [one] : [];
+            }
+          } catch {}
+          for (let i = 0; i < stack.length; i++) {
+            const node = stack[i];
+            if (!node || node.nodeType !== 1 || seen.has(node)) continue;
+            seen.add(node);
+            if (node.shadowRoot) {
+              collectFromRoot(node.shadowRoot, x, y, depth + 1);
+            }
+            if (node.tagName === 'IFRAME') {
+              try {
+                if (node.contentDocument) {
+                  const r = node.getBoundingClientRect();
+                  collectFromRoot(node.contentDocument, x - r.left, y - r.top, depth + 1);
+                }
+              } catch {}
+            }
+            out.push(node);
+          }
+        };
+        collectFromRoot(document, cx, cy, 0);
+        return out;
+      }
+
+      // A pointer-addressed typing request names no element: resolve the editable element at
+      // (req.x, req.y) first (piercing open shadow roots, labels, and floating placeholders) so
+      // stale focus on another field cannot steal the input. Fall back to the focused editable
+      // element only when the point hit a custom editor surface (e.g. a canvas/view-line whose
+      // click handler focused a hidden textarea), and diagnose hidden/disabled/readonly/covered-by
+      // specifically when nothing editable can take input.
+      function editableNodeAtPoint() {
+        const active = activeEditable();
+        if (typeof req.x !== 'number' || typeof req.y !== 'number') {
+          if (active) {
+            const delegatedActive = resolveTypingDelegation(active);
+            if (isEditableControl(delegatedActive)) return { element: delegatedActive, failure: null };
+            const activeDiag = diagnoseNonActionable(delegatedActive, true);
+            if (activeDiag && (activeDiag.reason === 'disabled' || activeDiag.reason === 'readonly')) {
+              return { element: null, failure: activeDiag };
+            }
+          }
+          return {
+            element: null,
+            failure: {
+              reason: 'not-editable',
+              error: 'Nothing editable has focus: click an input, textarea or contenteditable element first, or name the field with ref, selector or locator',
+              recovery: 'Click an editable input/textarea/contenteditable element first, or pass ref, selector or locator',
+            },
+          };
+        }
+        const stack = elementsFromPointDeep(req.x, req.y);
+        let topVisibleNode = null;
+        let firstDisabledOrReadonly = null;
+        let blockingForeignNode = null;
+
+        for (let i = 0; i < stack.length; i++) {
+          const node = stack[i];
+          if (!node || node.nodeType !== 1) continue;
+          let style = null;
+          try { style = window.getComputedStyle ? window.getComputedStyle(node) : null; } catch {}
+          if (style && (style.pointerEvents === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') <= 0)) {
+            continue;
+          }
+          if (!topVisibleNode) topVisibleNode = node;
+
+          // Check node itself and ancestor chain (e.g. span inside contenteditable)
+          let candidate = null;
+          let walk = node;
+          for (let d = 0; walk && d < 6; d++) {
+            if (isEditableControl(walk)) {
+              candidate = isContentEditableNode(walk) ? (contentEditableRootOf(walk) || walk) : walk;
+              break;
+            }
+            const labelNode = walk.tagName === 'LABEL' ? walk : null;
+            if (labelNode) {
+              const bound = labelTargetOf(labelNode);
+              if (bound) {
+                if (isEditableControl(bound)) { candidate = bound; break; }
+                if (!firstDisabledOrReadonly && (bound.disabled === true || bound.readOnly === true || (bound.getAttribute && (bound.getAttribute('aria-disabled') === 'true' || bound.getAttribute('aria-readonly') === 'true')))) {
+                  firstDisabledOrReadonly = bound;
+                }
+              }
+            }
+            if (walk.shadowRoot) {
+              const shadowEditable = findUniqueEditableInShadow(walk);
+              if (shadowEditable) { candidate = shadowEditable; break; }
+            }
+            if (!firstDisabledOrReadonly && (isTextInputLike(walk) || isContentEditableNode(walk))) {
+              if (walk.disabled === true || walk.readOnly === true || (walk.getAttribute && (walk.getAttribute('aria-disabled') === 'true' || walk.getAttribute('aria-readonly') === 'true'))) {
+                firstDisabledOrReadonly = walk;
+              }
+            }
+            const root = walk.getRootNode && walk.getRootNode();
+            walk = walk.parentElement || (root && root.host) || null;
+          }
+
+          if (candidate) {
+            // If another visible element sat above this editable target, verify whether it is a harmless field decorator/label or a blocking foreign overlay
+            if (blockingForeignNode && !composedContains(candidate, blockingForeignNode) && !composedContains(blockingForeignNode, candidate) && !isFieldDecoratorFor(blockingForeignNode, candidate)) {
+              const blockerDesc = describeNode(blockingForeignNode);
+              const targetDesc = describeNode(candidate);
+              return {
+                element: null,
+                failure: {
+                  reason: 'covered-by',
+                  obscuredBy: blockerDesc,
+                  target: targetDesc,
+                  error: 'Target ' + targetDesc + ' at (' + req.x + ', ' + req.y + ') is covered-by ' + blockerDesc + '; close or dismiss the covering overlay first, or address the field directly with ref, selector or locator',
+                  recovery: 'Dismiss ' + blockerDesc + ' first, or pass ref/selector/locator for ' + targetDesc,
+                },
+              };
+            }
+            return { element: candidate, failure: null };
+          }
+
+          if (!blockingForeignNode && node !== document.body && node !== document.documentElement) {
+            blockingForeignNode = node;
+          }
+        }
+
+        if (firstDisabledOrReadonly) {
+          const diag = diagnoseNonActionable(firstDisabledOrReadonly, true);
+          if (diag) return { element: null, failure: diag };
+        }
+        // Fallback for custom editors (e.g. Monaco/CodeMirror) where clicking the point focused a hidden input/textarea
+        if (active) {
+          const delegatedActive = resolveTypingDelegation(active);
+          if (isEditableControl(delegatedActive)) return { element: delegatedActive, failure: null };
+          const activeDiag = diagnoseNonActionable(delegatedActive, true);
+          if (activeDiag && (activeDiag.reason === 'disabled' || activeDiag.reason === 'readonly')) {
+            return { element: null, failure: activeDiag };
+          }
+        }
+        const hitDesc = topVisibleNode ? describeNode(topVisibleNode) : '';
+        return {
+          element: null,
+          failure: {
+            reason: 'not-editable',
+            ...(hitDesc ? { target: hitDesc } : {}),
+            error: 'Nothing editable has focus at (' + req.x + ', ' + req.y + ')' + (hitDesc ? ' (hit ' + hitDesc + ', not-editable)' : '') + ': click an input, textarea or contenteditable element first, or name the field with ref, selector or locator',
+            recovery: 'Click an input, textarea, or contenteditable element first, or pass ref, selector or locator',
+          },
+        };
+      }
+
       // 3. Resolve target node with MutationObserver / rAF auto-wait (up to 1500ms for element to become connected AND actionable)
+      const isTypingAction = req.action === 'type' || (req.action === 'focus' && req.forTyping === true);
       const needsTarget = Boolean(req.descriptor || req.selector);
       let targetElement = null;
 
       if (needsTarget) {
-        const initial = resolveCandidate();
+        const initial = resolveCandidate(true);
         if (initial.error) {
           return initial.error;
         }
+        const initialEl = initial.element && isTypingAction ? resolveTypingDelegation(initial.element) : initial.element;
 
         targetElement = await new Promise((resolve) => {
-          if (initial.element && isActionable(initial.element)) {
-            resolve(initial.element);
+          if (initialEl && isActionable(initialEl)) {
+            resolve(initialEl);
             return;
           }
 
@@ -664,16 +1260,17 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
             }
           };
 
-          const check = () => {
-            const res = resolveCandidate();
+          const check = (allowReResolve) => {
+            const res = resolveCandidate(allowReResolve);
             if (res.error) {
               cleanup();
               resolve(res);
               return true;
             }
-            if (res.element && isActionable(res.element)) {
+            const resolvedEl = res.element && isTypingAction ? resolveTypingDelegation(res.element) : res.element;
+            if (resolvedEl && isActionable(resolvedEl)) {
               cleanup();
-              resolve(res.element);
+              resolve(resolvedEl);
               return true;
             }
             return false;
@@ -681,7 +1278,7 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
 
           if (typeof MutationObserver === 'function' && (document.documentElement || document.body)) {
             observer = new MutationObserver(() => {
-              check();
+              check(true);
             });
             try {
               observer.observe(document.documentElement || document.body, {
@@ -694,7 +1291,7 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
           }
 
           const pollRaf = () => {
-            if (!check()) {
+            if (!check(false)) {
               if (typeof requestAnimationFrame === 'function') {
                 rafHandle = requestAnimationFrame(pollRaf);
               }
@@ -706,8 +1303,12 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
 
           timeoutTimer = setTimeout(() => {
             cleanup();
-            const finalRes = resolveCandidate();
-            resolve(finalRes.error ? finalRes : finalRes.element);
+            const finalRes = resolveCandidate(true);
+            if (finalRes.error) {
+              resolve(finalRes);
+            } else {
+              resolve(finalRes.element && isTypingAction ? resolveTypingDelegation(finalRes.element) : finalRes.element);
+            }
           }, 1500);
         });
 
@@ -716,10 +1317,28 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
         }
 
         if (!targetElement) {
+          if (req.ref) {
+            return {
+              ok: false,
+              error: 'Semantic ref "' + req.ref + '" not found (element detached or DOM changed and fingerprint re-resolve matched nothing); call anti.inspect.snapshot to refresh refs',
+              code: 'REF_NOT_FOUND',
+              metadata: {
+                ref: req.ref,
+                reResolveAttempted: true,
+                recovery: 'Call anti.inspect.snapshot to capture fresh @eN refs',
+              },
+            };
+          }
           return {
             ok: false,
-            error: req.selector ? 'Element not found for selector: "' + req.selector + '"' : 'Target element detached or not found along traversal path',
-            code: 'REF_NOT_FOUND'
+            error: req.selector
+              ? 'Element not found for selector: "' + req.selector + '"; verify the selector or call anti.inspect.snapshot to inspect live elements'
+              : 'Target element detached or not found along traversal path; call anti.inspect.snapshot to refresh refs',
+            code: 'REF_NOT_FOUND',
+            metadata: {
+              ...(req.selector ? { selector: req.selector } : {}),
+              recovery: 'Call anti.inspect.snapshot to capture fresh @eN refs or verify the selector',
+            },
           };
         }
       }
@@ -728,15 +1347,31 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
       // resolve through the field the click left focused instead of a selector. Nothing
       // editable under the point means the typed text has no destination, and saying so is
       // the only useful answer: pressing keys into an unknown element only pretends to work.
-      if (!targetElement && (req.action === 'type' || (req.action === 'focus' && req.forTyping === true)) && typeof req.x === 'number' && typeof req.y === 'number') {
-        targetElement = editableNodeAtPoint();
+      if (!targetElement && isTypingAction && typeof req.x === 'number' && typeof req.y === 'number') {
+        const resolvedPoint = editableNodeAtPoint();
+        targetElement = resolvedPoint.element;
         if (!targetElement) {
+          const failure = resolvedPoint.failure || {
+            reason: 'not-editable',
+            error: 'Nothing editable has focus at (' + req.x + ', ' + req.y + '): click an input, textarea or contenteditable element first, or name the field with ref, selector or locator',
+            recovery: 'Click an editable input/textarea/contenteditable element first, or pass ref, selector or locator',
+          };
           return {
             ok: false,
-            error: 'Nothing editable has focus at (' + req.x + ', ' + req.y + '): click an input, textarea or contenteditable element first, or name the field with ref, selector or locator',
-            code: 'ELEMENT_NOT_ACTIONABLE'
+            error: failure.error,
+            code: 'ELEMENT_NOT_ACTIONABLE',
+            metadata: {
+              reason: failure.reason,
+              ...(failure.target ? { target: failure.target } : {}),
+              ...(failure.obscuredBy ? { obscuredBy: failure.obscuredBy } : {}),
+              recovery: failure.recovery,
+            },
           };
         }
+      }
+
+      if (targetElement && isTypingAction) {
+        targetElement = resolveTypingDelegation(targetElement);
       }
 
       // 4. Re-check URL immediately before irreversible event dispatch
@@ -768,19 +1403,47 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
 
         const style = window.getComputedStyle ? window.getComputedStyle(targetElement) : targetElement.style || {};
         if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') <= 0) {
+          const targetDesc = describeNode(targetElement);
           return {
             ok: false,
-            error: 'Element is not visible (display: "' + style.display + '", visibility: "' + style.visibility + '", opacity: "' + style.opacity + '")',
-            code: 'ELEMENT_NOT_VISIBLE'
+            error: 'Element ' + targetDesc + ' is hidden / not visible (display: "' + style.display + '", visibility: "' + style.visibility + '", opacity: "' + style.opacity + '"); reveal or wait for it, or call anti.inspect.snapshot',
+            code: 'ELEMENT_NOT_VISIBLE',
+            metadata: {
+              reason: 'hidden',
+              target: targetDesc,
+              recovery: 'Reveal or open the container holding ' + targetDesc + ', or call anti.inspect.snapshot',
+            },
           };
         }
 
-        if (targetElement.disabled === true || targetElement.getAttribute('aria-disabled') === 'true') {
+        if (targetElement.disabled === true || (typeof targetElement.getAttribute === 'function' && targetElement.getAttribute('aria-disabled') === 'true')) {
+          const targetDesc = describeNode(targetElement);
           return {
             ok: false,
-            error: 'Element is disabled',
-            code: 'ELEMENT_DISABLED'
+            error: 'Element ' + targetDesc + ' is disabled; enable the control or complete prerequisite fields first',
+            code: 'ELEMENT_DISABLED',
+            metadata: {
+              reason: 'disabled',
+              target: targetDesc,
+              recovery: 'Enable ' + targetDesc + ' or satisfy prerequisite inputs before interacting',
+            },
           };
+        }
+
+        if (isTypingAction && !req.force) {
+          const typingDiag = diagnoseNonActionable(targetElement, true);
+          if (typingDiag && (typingDiag.reason === 'readonly' || typingDiag.reason === 'not-editable')) {
+            return {
+              ok: false,
+              error: typingDiag.error,
+              code: 'ELEMENT_NOT_ACTIONABLE',
+              metadata: {
+                reason: typingDiag.reason,
+                target: describeNode(targetElement),
+                recovery: typingDiag.recovery,
+              },
+            };
+          }
         }
 
         // Wait for motion to settle before computing the click anchor. Drift is
@@ -859,10 +1522,20 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
         }
 
         if (!isActionable(targetElement)) {
+          const diag = diagnoseNonActionable(targetElement, isTypingAction) || {
+            reason: 'non-actionable',
+            error: 'Target ' + describeNode(targetElement) + ' became non-actionable during animation stabilization wait; wait for the UI to settle or call anti.inspect.snapshot',
+            recovery: 'Wait for the UI to settle and retry, or call anti.inspect.snapshot',
+          };
           return {
             ok: false,
-            error: 'Target element became non-actionable during animation stabilization wait',
-            code: 'ELEMENT_NOT_ACTIONABLE'
+            error: diag.error,
+            code: 'ELEMENT_NOT_ACTIONABLE',
+            metadata: {
+              reason: diag.reason,
+              target: describeNode(targetElement),
+              recovery: diag.recovery,
+            },
           };
         }
 
@@ -926,9 +1599,23 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
         // stolen by a covering element. highlight/scroll/probe are observations
         // and must never be refused because a newsletter modal sits on top.
         const inputBearing = req.action === 'focus' || req.action === 'click' || req.action === 'type' || req.action === 'hover' || req.action === 'move';
-        // A synthetic gesture on an empty box is not covered by anything a hit-test could find.
-        if (inputBearing && !req.force && !(emptyBox && syntheticDispatch)) {
+        // A synthetic gesture or typing on an empty box needs focus, not a pointer hit-test.
+        if (inputBearing && !req.force && !(emptyBox && (syntheticDispatch || isTypingAction))) {
           const deliveredAt = { x: computedRect.centerX, y: computedRect.centerY };
+          if (samplePoints(computedRect).length === 0 && isTypingAction && req.scrollIntoView !== false && typeof targetElement.scrollIntoView === 'function') {
+            targetElement.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+            const rescrolled = targetElement.getBoundingClientRect();
+            computedRect = {
+              x: rescrolled.x,
+              y: rescrolled.y,
+              width: rescrolled.width,
+              height: rescrolled.height,
+              centerX: rescrolled.x + rescrolled.width / 2,
+              centerY: rescrolled.y + rescrolled.height / 2,
+            };
+            deliveredAt.x = computedRect.centerX;
+            deliveredAt.y = computedRect.centerY;
+          }
           if (samplePoints(computedRect).length === 0) {
             return {
               ok: false,
@@ -1021,8 +1708,7 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
                     const isEditableFocused = activeEl && (
                       activeEl.tagName === 'INPUT' ||
                       activeEl.tagName === 'TEXTAREA' ||
-                      activeEl.isContentEditable ||
-                      (activeEl.getAttribute && activeEl.getAttribute('contenteditable') === 'true')
+                      isContentEditableNode(activeEl)
                     );
                     if (!isEditableFocused) {
                       try {
@@ -1078,9 +1764,9 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
 
           if (obstruction) {
             // 3. Deep-piercing dispatch for type + non-dismissible:
-            // focus() + native value setter + beforeinput/input/change
+            // focus() + native value setter + beforeinput/input/change (or CDP Input.insertText after focus)
             // Programmatic typing never required pointer traversal.
-            if (req.action === 'type') {
+            if (req.action === 'type' || (req.action === 'focus' && req.forTyping === true)) {
               deliveredAt.x = computedRect.centerX;
               deliveredAt.y = computedRect.centerY;
               obstruction = null;
@@ -1300,10 +1986,7 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
           targetElement.focus();
         }
 
-        const isContentEditable = Boolean(
-          targetElement.isContentEditable ||
-          (targetElement.getAttribute && targetElement.getAttribute('contenteditable') === 'true')
-        );
+        const isContentEditable = isContentEditableNode(targetElement);
 
         function setNativeValue(element, val) {
           let proto = Object.getPrototypeOf(element);
@@ -1478,7 +2161,7 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
         if (req.clear) {
           if (typeof targetElement.select === 'function') {
             targetElement.select();
-          } else if (targetElement.isContentEditable || (targetElement.getAttribute && targetElement.getAttribute('contenteditable') === 'true')) {
+          } else if (isContentEditableNode(targetElement)) {
             const range = document.createRange ? document.createRange() : null;
             if (range) {
               range.selectNodeContents(targetElement);
@@ -1944,6 +2627,9 @@ export function buildIsolatedCollectorScript(nonce: string, expectedUrl: string,
           const hasAttr = (name) => typeof child.hasAttribute === 'function' ? child.hasAttribute(name) : false;
 
           const role = getAttr('role') || '';
+          const ceAttr = getAttr('contenteditable');
+          const ceNorm = ceAttr !== null && ceAttr !== undefined ? String(ceAttr).trim().toLowerCase() : null;
+          const isChildContentEditable = child.isContentEditable === true || ceNorm === '' || ceNorm === 'true' || ceNorm === 'plaintext-only';
           const isInteractive = (
             tag === 'button' ||
             (tag === 'a' && hasAttr('href')) ||
@@ -1957,6 +2643,10 @@ export function buildIsolatedCollectorScript(nonce: string, expectedUrl: string,
             role === 'radio' ||
             role === 'tab' ||
             role === 'menuitem' ||
+            role === 'textbox' ||
+            role === 'searchbox' ||
+            role === 'combobox' ||
+            isChildContentEditable ||
             hasAttr('onclick') ||
             (hasAttr('tabindex') && getAttr('tabindex') !== '-1')
           );
@@ -1986,6 +2676,34 @@ export function buildIsolatedCollectorScript(nonce: string, expectedUrl: string,
               const label = getCleanLabel(child);
               const metadata = getStorefrontMetadata(child);
               const classHint = typeof child.className === 'string' && child.className.trim() ? child.className.trim().slice(0, 50) : undefined;
+              let stableSelector = undefined;
+              try {
+                const scope = typeof child.getRootNode === 'function' && child.getRootNode() && child.getRootNode().nodeType === 11 ? child.getRootNode() : document;
+                const esc = (v) => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') ? CSS.escape(String(v)) : String(v).replace(/[^a-zA-Z0-9_-]/g, '\\\\$&');
+                const isUniqueSel = (sel) => {
+                  try {
+                    const hits = scope.querySelectorAll ? scope.querySelectorAll(sel) : [];
+                    return hits.length === 1 && hits[0] === child;
+                  } catch { return false; }
+                };
+                if (child.id) {
+                  const byId = '#' + esc(child.id);
+                  if (byId.length <= 200 && isUniqueSel(byId)) stableSelector = byId;
+                }
+                if (!stableSelector) {
+                  const hintAttrs = ['data-testid', 'data-test', 'data-qa', 'name', 'aria-label'];
+                  for (let h = 0; h < hintAttrs.length; h++) {
+                    const val = getAttr(hintAttrs[h]);
+                    if (val && val.length < 120) {
+                      const sel = tag + '[' + hintAttrs[h] + '="' + val.replace(/["\\\\]/g, '\\\\$&') + '"]';
+                      if (sel.length <= 200 && isUniqueSel(sel)) {
+                        stableSelector = sel;
+                        break;
+                      }
+                    }
+                  }
+                }
+              } catch {}
 
               descriptors.push({
                 path: stepPath,
@@ -1995,11 +2713,12 @@ export function buildIsolatedCollectorScript(nonce: string, expectedUrl: string,
                   id: child.id || undefined,
                   name: getAttr('name') || undefined,
                   type: getAttr('type') || undefined,
-                  classHint
+                  classHint,
+                  selector: stableSelector
                 },
                 rect: globalRect,
                 label,
-                role: role || tag,
+                role: role || (isChildContentEditable ? 'textbox' : tag),
                 type: getAttr('type') || undefined,
                 id: child.id || undefined,
                 metadata

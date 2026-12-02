@@ -331,7 +331,8 @@ export class SemanticRefRegistry {
       }
       throw new CapabilityError(
         'REF_NOT_FOUND',
-        `Semantic ref "${ref}" not found: never allocated on target "${targetKey}"`
+        `Semantic ref "${ref}" not found: never allocated on target "${targetKey}"; call anti.inspect.snapshot to refresh refs`,
+        { ref, targetKey, recovery: 'Call anti.inspect.snapshot to capture fresh @eN refs' }
       );
     }
 
@@ -349,7 +350,8 @@ export class SemanticRefRegistry {
         }
         throw new CapabilityError(
           'REF_NOT_FOUND',
-          `Semantic ref "${ref}" not found in generation ${target.documentGeneration} for target "${targetKey}"`
+          `Semantic ref "${ref}" not found in generation ${target.documentGeneration} for target "${targetKey}"; call anti.inspect.snapshot to refresh refs`,
+          { ref, targetKey, documentGeneration: target.documentGeneration, recovery: 'Call anti.inspect.snapshot to capture fresh @eN refs' }
         );
       }
     } else {
@@ -367,7 +369,8 @@ export class SemanticRefRegistry {
       }
       throw new CapabilityError(
         'REF_NOT_FOUND',
-        `Semantic ref "${ref}" not found in active snapshot for target "${targetKey}"`
+        `Semantic ref "${ref}" not found in active snapshot for target "${targetKey}"; call anti.inspect.snapshot to refresh refs`,
+        { ref, targetKey, recovery: 'Call anti.inspect.snapshot to capture fresh @eN refs' }
       );
     }
 
@@ -413,7 +416,8 @@ export class SemanticRefRegistry {
       }
       throw new CapabilityError(
         'REF_NOT_FOUND',
-        `Semantic ref "${ref}" not found in active snapshot for target "${targetKey}"`
+        `Semantic ref "${ref}" not found in active snapshot for target "${targetKey}"; call anti.inspect.snapshot to refresh refs`,
+        { ref, targetKey, recovery: 'Call anti.inspect.snapshot to capture fresh @eN refs' }
       );
     }
 

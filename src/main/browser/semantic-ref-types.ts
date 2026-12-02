@@ -28,6 +28,7 @@ export interface ElementFingerprint {
   id?: string;
   name?: string;
   classHint?: string;
+  selector?: string;
 }
 
 export interface ElementGlobalRect {
@@ -291,6 +292,7 @@ export function validateRawDescriptor(raw: unknown, index: number): RawElementDe
       id: item.fingerprint.id ? String(item.fingerprint.id).trim() : undefined,
       name: item.fingerprint.name ? String(item.fingerprint.name).trim() : undefined,
       classHint: item.fingerprint.classHint ? String(item.fingerprint.classHint).slice(0, 100) : undefined,
+      selector: item.fingerprint.selector ? String(item.fingerprint.selector).trim().slice(0, 300) : undefined,
     },
     rect: {
       x: Number(item.rect.x),
