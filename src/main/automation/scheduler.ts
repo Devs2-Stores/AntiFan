@@ -448,34 +448,41 @@ export class AutomationScheduler {
 
   private writePersistedLastTickAt(date: Date): void {
     if (!this.persistState) return;
+    const tmp = `${this.statePath}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
     try {
       fs.mkdirSync(path.dirname(this.statePath), { recursive: true });
       const payload: PersistedSchedulerState = {
         schemaVersion: 1,
         lastTickAt: date.toISOString(),
       };
-      const tmp = `${this.statePath}.tmp-${process.pid}`;
       fs.writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
       fs.renameSync(tmp, this.statePath);
     } catch {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        // Best-effort cleanup
+      }
       // Best-effort persistence; never crash the scheduler loop
     }
   }
+}
+
+export function automationSchedulerDisableReason(
+  argv: readonly string[] = process.argv,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  if (argv.includes('--no-automation')) return 'argv:--no-automation';
+  if (argv.includes('--benchmark')) return 'argv:--benchmark';
+  if (env.ANTIFAN_NO_AUTOMATION === '1') return 'env:ANTIFAN_NO_AUTOMATION=1';
+  if (env.ANTIFAN_DISABLE_AUTOMATION === '1') return 'env:ANTIFAN_DISABLE_AUTOMATION=1';
+  if (env.ANTIFAN_BENCHMARK === '1') return 'env:ANTIFAN_BENCHMARK=1';
+  return null;
 }
 
 export function shouldDisableAutomationScheduler(
   argv: readonly string[] = process.argv,
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
-  if (argv.includes('--no-terminal') || argv.includes('--no-automation') || argv.includes('--benchmark')) {
-    return true;
-  }
-  if (
-    env.ANTIFAN_NO_AUTOMATION === '1' ||
-    env.ANTIFAN_DISABLE_AUTOMATION === '1' ||
-    env.ANTIFAN_BENCHMARK === '1'
-  ) {
-    return true;
-  }
-  return false;
+  return automationSchedulerDisableReason(argv, env) !== null;
 }

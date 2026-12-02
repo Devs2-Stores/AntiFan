@@ -177,7 +177,7 @@ import {
 } from './diagnostics/perf-ledger';
 import { IssueRegister } from './session/issue-register';
 import { getAutomationScheduler, getAutomationStore, stopAutomationScheduler } from './automation/service';
-import { shouldDisableAutomationScheduler } from './automation/scheduler';
+import { automationSchedulerDisableReason } from './automation/scheduler';
 import { readLeaderJobsBoard } from './leader/leader-jobs-board';
 import { getDesktopNotifier, disposeDesktopNotifier } from './notifications/service';
 import { NotificationEventBridge } from './notifications/wiring';
@@ -5137,7 +5137,8 @@ async function createWindow(): Promise<void> {
   startCommitPressureAlarm();
   startDiskPressureAlarm();
   initDesktopNotifications();
-  if (!shouldDisableAutomationScheduler()) {
+  const automationDisableReason = automationSchedulerDisableReason();
+  if (!automationDisableReason) {
     getAutomationScheduler({
       onRunRecorded: (record) => {
         recordLifecycleEvent('automation.run', {
@@ -5152,6 +5153,9 @@ async function createWindow(): Promise<void> {
         console.warn(`[automation-scheduler] ${message}`, err);
       },
     }).start();
+  } else {
+    console.log(`[automation-scheduler] Disabled at boot (${automationDisableReason})`);
+    recordLifecycleEvent('automation.scheduler.disabled', { reason: automationDisableReason });
   }
   // The bootstrap host got everything that existed when it was built; the control plane
   // only exists now, so this is where it (and the phone status behind it) reaches the

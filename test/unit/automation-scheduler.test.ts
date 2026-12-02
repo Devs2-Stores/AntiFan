@@ -6,6 +6,7 @@ import * as path from 'node:path';
 import {
   AutomationAlreadyRunningError,
   AutomationScheduler,
+  automationSchedulerDisableReason,
   shouldDisableAutomationScheduler,
 } from '../../src/main/automation/scheduler';
 import { AutomationStore } from '../../src/main/automation/store';
@@ -288,14 +289,55 @@ describe('AutomationScheduler', () => {
     }
   });
 
-  it('honors disable flags (--no-terminal, --no-automation, --benchmark, env vars)', () => {
+  it('keeps scheduler enabled under --no-terminal and reports explicit disable reasons for --no-automation, --benchmark, and env vars', () => {
     assert.equal(shouldDisableAutomationScheduler(['electron'], {}), false);
-    assert.equal(shouldDisableAutomationScheduler(['electron', '--no-terminal'], {}), true);
+    assert.equal(automationSchedulerDisableReason(['electron'], {}), null);
+    assert.equal(shouldDisableAutomationScheduler(['electron', '--no-terminal'], {}), false);
+    assert.equal(automationSchedulerDisableReason(['electron', '--no-terminal'], {}), null);
     assert.equal(shouldDisableAutomationScheduler(['electron', '--no-automation'], {}), true);
+    assert.equal(automationSchedulerDisableReason(['electron', '--no-automation'], {}), 'argv:--no-automation');
     assert.equal(shouldDisableAutomationScheduler(['electron', '--benchmark'], {}), true);
+    assert.equal(automationSchedulerDisableReason(['electron', '--benchmark'], {}), 'argv:--benchmark');
     assert.equal(shouldDisableAutomationScheduler(['electron'], { ANTIFAN_NO_AUTOMATION: '1' }), true);
+    assert.equal(automationSchedulerDisableReason(['electron'], { ANTIFAN_NO_AUTOMATION: '1' }), 'env:ANTIFAN_NO_AUTOMATION=1');
     assert.equal(shouldDisableAutomationScheduler(['electron'], { ANTIFAN_DISABLE_AUTOMATION: '1' }), true);
+    assert.equal(automationSchedulerDisableReason(['electron'], { ANTIFAN_DISABLE_AUTOMATION: '1' }), 'env:ANTIFAN_DISABLE_AUTOMATION=1');
     assert.equal(shouldDisableAutomationScheduler(['electron'], { ANTIFAN_BENCHMARK: '1' }), true);
+    assert.equal(automationSchedulerDisableReason(['electron'], { ANTIFAN_BENCHMARK: '1' }), 'env:ANTIFAN_BENCHMARK=1');
+  });
+
+  it('persists scheduler-state.json cleanly without leaving temporary files behind', () => {
+    const root = makeTempRoot('antifan-sched-state-');
+    try {
+      const store = new AutomationStore(root);
+      let clock = new Date(2026, 11, 2, 10, 0, 0, 0);
+      const scheduler = new AutomationScheduler({
+        store,
+        tickIntervalMs: 30_000,
+        now: () => new Date(clock.getTime()),
+        persistState: true,
+        initialLastTickAt: new Date(2026, 11, 2, 9, 59, 0, 0),
+      });
+      scheduler.tick();
+      clock = new Date(2026, 11, 2, 10, 1, 0, 0);
+      scheduler.tick();
+
+      const files = fs.readdirSync(store.getDir());
+      assert.ok(files.includes('scheduler-state.json'));
+      assert.deepEqual(
+        files.filter((f) => f.includes('.tmp-')),
+        [],
+        'atomic state persistence must not leave stray temp files'
+      );
+      const state = JSON.parse(fs.readFileSync(path.join(store.getDir(), 'scheduler-state.json'), 'utf8')) as {
+        schemaVersion: number;
+        lastTickAt: string;
+      };
+      assert.equal(state.schemaVersion, 1);
+      assert.equal(state.lastTickAt, clock.toISOString());
+    } finally {
+      cleanupDir(root);
+    }
   });
 });
 
