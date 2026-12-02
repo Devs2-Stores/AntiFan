@@ -52,9 +52,9 @@ import { createGate, formatGateSummary, gateBlockCheck, gateResolveHint, gatesOf
 import { index as shopFolderIndex } from "./shop-folder-index.mjs";
 import { workerTurnState } from "./worker-status.mjs";
 import { RestoreError, runRestore } from "./round-restore.mjs";
-import { applyDepsUpdate, blockingSummary, depState, formatDepsNextHint, resolveInitialDeps } from "./job-deps.mjs";
+import { applyDepsUpdate, blockingSummary, depChain, depState, formatDepsNextHint, resolveInitialDeps } from "./job-deps.mjs";
 import { parseSnapshotMaxMb, splitFilePatterns, takeSnapshot } from "./round-snapshot.mjs";
-import { BroadcastError, runBroadcast } from "./broadcast.mjs";
+import { BroadcastError, runBroadcast, runBroadcastFlush, runBroadcastPending } from "./broadcast.mjs";
 import { checkIdempotentRequest, recordRequest, showRequest } from "./request-ledger.mjs";
 import { buildUnblockedEvent, enrichNeedsMeBoard, findReadyJobs, watchDepUnblock } from "./job-ready.mjs";
 import { applyQuestionsToBoard, collectPendingQuestions, EXIT_QUESTION, formatQuestionEvent, listPendingQuestions, nextWaitWake, readQuestionFile, validateQuestionId, validateReplyChoice, writeAnswerAtomic } from "./worker-questions.mjs";
@@ -66,7 +66,7 @@ const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
 const DEFAULT_DATA_ROOT = "E:/Work/.antifan-data";
 const JOB_SCHEMA = "leader-job/1";
 const HOST = "Taiz";
-const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "force-load", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "dry-run", "ignore-deps", "no-snapshot", "idle", "busy", "send", "approve", "reject", "resume", "headless"]);
+const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "force-load", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "dry-run", "ignore-deps", "no-snapshot", "idle", "busy", "send", "pending", "flush", "approve", "reject", "resume", "headless"]);
 const VERIFY_KINDS = ["sheet", "dashboard", "storefront", "adhoc"];
 const VERIFY_STATUSES = ["PASS", "WARN", "FAIL", "UNREADABLE"];
 const PROBES = { themeId: "themeId.js", overflow: "overflow.js", "element-rect": "element-rect.js", "dashboard-issue": "dashboard-issue.js", "trello-card": "trello-card.js", "telegram-otp": "telegram-otp.js" };
@@ -338,7 +338,8 @@ Commands
   status [--leader TERMINAL] [--job DIR] [--all]    List open jobs and what blocks each. liveWorkers = worker terminals still
        open (run file present), leakedWorkers = those nobody needs (every one once the job is closed, else a replaced
        worker). A closed job that still has a live worker is listed too: close those terminals.
-       Each row shows roundsUsed/maxRounds (work+followup rounds that are not dead) and deadRounds/maxDeadRounds.
+       Each row shows roundsUsed/maxRounds (work+followup rounds that are not dead) and deadRounds/maxDeadRounds,
+       plus deps, depChain and blockingDeps when the job declares --after dependencies.
   needs-me [--leader T] [--all] [--stale-hours N] [--text]
        Read-only board of the Leader's jobs: pending mid-round questions (<job>/questions/) appear at the top of the list,
        followed by who waits for the user, dead workers, stale jobs, plus 'ready' (open jobs whose deps are all done)
@@ -346,11 +347,14 @@ Commands
   ready [--leader TERMINAL]
        List open jobs whose job.json.deps are all done (verified, user-approved or closed), with suggested dispatch commands.
   broadcast --text "<one line>" [--all|--idle|--busy] [--job DIR...] [--leader T] [--send]
+  broadcast --pending [--job DIR...] [--leader T]
+  broadcast --flush [--job DIR...] [--leader T] [--send]
        Select live workers of the Leader's open jobs (using worker-status/liveness), print a terminal.write
        {sessionId, message} payload for each idle OMP pane (running/waiting_user panes are marked deferred, never
        forced) and append a record to <jobDir>/broadcasts.jsonl for every matched job. --send delivers ready
-       payloads directly via the AntiFan MCP proxy (same Leader-scope check as close-worker.mjs; deferred panes
-       are still not forced).
+       payloads directly via the AntiFan MCP proxy (same Leader-scope check as close-worker.mjs) and queues
+       deferred/running workers in <jobDir>/broadcast-queue.jsonl. --pending lists queued messages; --flush
+       plans or (--send) delivers queued messages in FIFO order once workers are idle.
   lessons  List the PENDING lesson candidates that closing jobs stored in AntiFan Core (LEADER_LEARN=off disables learning).
   approve --job DIR [--allow-outstanding] [--force] [--request-id ID]  User said yes: state=user-approved; mints the one-time close token.
   gate-create --job DIR --title "<text>" [--blocks dispatch|close]
@@ -3615,7 +3619,9 @@ function cmdStatus(flags) {
     leaked += leaks.length;
     const last = job.rounds.at(-1);
     const pendingGates = job.state === "closed" ? [] : pendingGatesOf(job);
-    const baseBlocking = job.state === "closed" && leaks.length ? `close the leaked worker terminals: ${leaks.map((w) => w.terminal).join(", ")}` : finishedUnsettled(job, runsDir) ?? `${blockingText(job)}${overrideSuffix(job)}`;
+    const dc = depChain(dir);
+    const blockedOpen = job.state === "open" && !dc.ready ? `blocked by unfinished deps: ${blockingSummary(dc.blocking)}${overrideSuffix(job)}` : null;
+    const baseBlocking = job.state === "closed" && leaks.length ? `close the leaked worker terminals: ${leaks.map((w) => w.terminal).join(", ")}` : finishedUnsettled(job, runsDir) ?? blockedOpen ?? `${blockingText(job)}${overrideSuffix(job)}`;
     emit({
       cmd: "status",
       job: job.job,
@@ -3635,6 +3641,8 @@ function cmdStatus(flags) {
       lastSettledAt: [...job.rounds].reverse().find((r) => r.settledAt)?.settledAt ?? null,
       lastWorker: last?.worker.terminal ?? null,
       blocking: pendingGates.length ? `${formatGateSummary(pendingGates)} | ${baseBlocking}` : baseBlocking,
+      ...(dc.hasDeps ? { deps: dc.deps, depChain: dc.chains } : {}),
+      ...(job.state !== "closed" && dc.blocking.length ? { blockingDeps: dc.blocking } : {}),
       ...(pendingGates.length ? { pendingGates } : {}),
       nextReportPath: reportPathFor(dir, job, job.rounds.length + 1),
       ...(overridesOf(job).length ? { overrides: overridesOf(job) } : {}),
@@ -4127,6 +4135,13 @@ function cmdRestore(flags) {
 }
 
 async function cmdBroadcast(flags) {
+  const pendingMode = one(flags, "pending") === true;
+  const flushMode = one(flags, "flush") === true;
+  if (pendingMode && flushMode) throw new CliError(EXIT.USAGE, "pass at most one of --pending or --flush");
+  if (pendingMode && one(flags, "send") === true) throw new CliError(EXIT.USAGE, "--pending is read-only and cannot be combined with --send");
+  if ((pendingMode || flushMode) && one(flags, "text") !== undefined) {
+    throw new CliError(EXIT.USAGE, `${pendingMode ? "--pending" : "--flush"} cannot be combined with --text`);
+  }
   const jobArgs = many(flags, "job");
   const explicitLeader = one(flags, "leader") || null;
   const leader = explicitLeader || process.env.ANTIFAN_TERMINAL_SESSION_ID || null;
@@ -4151,25 +4166,38 @@ async function cmdBroadcast(flags) {
     if (!leader) throw new CliError(EXIT.USAGE, "pass --leader TERMINAL or --job DIR (ANTIFAN_TERMINAL_SESSION_ID is not set)");
     jobs.push(...readLeaderJobs(leader));
   }
+  const sharedOpts = {
+    jobs,
+    leader,
+    explicitLeader,
+    runsDir: runsDirOf(flags),
+    sessionsDir: one(flags, "sessions-dir") || defaultSessionsDir(),
+    configDir: one(flags, "config-dir") || defaultDirs().configDir,
+    env: process.env,
+  };
   let res;
   try {
-    res = await runBroadcast({
-      text: one(flags, "text"),
-      all: one(flags, "all") === true,
-      idle: one(flags, "idle") === true,
-      busy: one(flags, "busy") === true,
-      send: one(flags, "send") === true,
-      jobs,
-      leader,
-      explicitLeader,
-      runsDir: runsDirOf(flags),
-      sessionsDir: one(flags, "sessions-dir") || defaultSessionsDir(),
-      configDir: one(flags, "config-dir") || defaultDirs().configDir,
-      env: process.env,
-    });
+    if (pendingMode) {
+      res = runBroadcastPending(sharedOpts);
+    } else if (flushMode) {
+      res = await runBroadcastFlush({ ...sharedOpts, send: one(flags, "send") === true });
+    } else {
+      res = await runBroadcast({
+        ...sharedOpts,
+        text: one(flags, "text"),
+        all: one(flags, "all") === true,
+        idle: one(flags, "idle") === true,
+        busy: one(flags, "busy") === true,
+        send: one(flags, "send") === true,
+      });
+    }
   } catch (e) {
     if (e instanceof BroadcastError) throw new CliError(e.code, e.message, e.extra);
     throw e;
+  }
+  if (pendingMode) {
+    emit({ cmd: "broadcast", ...res });
+    return res.exitCode;
   }
   for (const t of res.targets) emit({ cmd: "broadcast", type: "target", id: res.id, at: res.at, ...t });
   emit({
@@ -4178,17 +4206,20 @@ async function cmdBroadcast(flags) {
     id: res.id,
     at: res.at,
     leader: res.leader,
-    filter: res.filter,
+    ...(res.filter !== undefined ? { filter: res.filter } : {}),
     mode: res.mode,
-    text: res.text,
+    ...(res.text !== undefined ? { text: res.text } : {}),
     total: res.total,
     ready: res.ready,
     sent: res.sent,
     deferred: res.deferred,
+    ...(res.queued !== undefined ? { queued: res.queued } : {}),
+    ...(res.dropped !== undefined ? { dropped: res.dropped } : {}),
     failed: res.failed,
     targets: res.targets,
-    skipped: res.skipped,
+    ...(res.skipped !== undefined ? { skipped: res.skipped } : {}),
     logFiles: res.logFiles,
+    queueFiles: res.queueFiles,
     note: res.note,
   });
   return res.exitCode;

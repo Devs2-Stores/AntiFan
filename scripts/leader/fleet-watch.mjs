@@ -79,6 +79,7 @@ import { pendingAskOf } from "./ask-dialog.mjs";
 import { FALLBACK_TICK_MS, nextRunChange } from "./event-wait.mjs";
 import { collectOverlaps, DONE_STATES, isGlob } from "./file-overlap.mjs";
 import { defaultSessionsDir, effectiveRunState, pidAlive, sessionActivityAt, START_GRACE_MS } from "./worker-liveness.mjs";
+import { collectPendingQuestions } from "./worker-questions.mjs";
 import { liveness, workerTranscriptText } from "./worker-status.mjs";
 
 const DEFAULT_DATA_ROOT = "E:/Work/.antifan-data";
@@ -533,11 +534,11 @@ export function computeEvents(rows, ledger) {
 
 export const unreported = (events, ledger) => events.filter((e) => !ledger.reported.has(e.key));
 
-/** 4 dead / stale / no OMP, 5 needs input, 7 never started, else 0. */
+/** 4 dead / stale / no OMP, 5 needs input (or mid-round question), 7 never started, else 0. */
 export function exitCodeFor(events) {
   const has = (pred) => events.some(pred);
   if (has((e) => e.kind === "worker-dead" || e.kind === "worker-stale" || e.kind === "worker-no-omp")) return 4;
-  if (has((e) => e.kind === "needs-input" || e.needsInput)) return 5;
+  if (has((e) => e.kind === "needs-input" || e.kind === "question" || e.needsInput)) return 5;
   if (has((e) => e.kind === "worker-undelivered")) return 7;
   return 0;
 }
@@ -604,6 +605,24 @@ export function scanFleet(opts, now = Date.now(), ledger = null) {
     }
   });
   const all = computeEvents(rows, led);
+  if (!opts.serve && typeof opts.jobsRoot === "string" && opts.jobsRoot.length > 0) {
+    for (const q of scanPendingQuestions(opts.jobsRoot, opts.leader)) {
+      all.push({
+        key: questionKey(q),
+        kind: "question",
+        terminal: q.worker ?? null,
+        incarnation: null,
+        title: "",
+        job: q.job,
+        jobDir: q.jobDir,
+        questionId: q.id,
+        round: q.round ?? null,
+        question: q,
+        needsInput: true,
+        message: `${q.job} ${q.id}${q.worker ? ` (${q.worker})` : ""}: ${oneLine(q.text, 140)} -> ${questionReplyAction(q)}`,
+      });
+    }
+  }
   return { rows, ledger: led, events: unreported(all, led), registry };
 }
 
@@ -828,6 +847,41 @@ const changedFile = (before, after) => [...after].find(([f, v]) => before.has(f)
 const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
 const JOB_SCHEMA = "leader-job/1";
 
+const questionKey = (q) => `question:${q.job}:${q.id}`;
+const questionReplyAction = (q) => {
+  const optFlag = Array.isArray(q.options) && q.options.length ? ' [--choice "<option>"]' : "";
+  return `node scripts/leader/leader-job.mjs reply --job ${q.jobDir} --id ${q.id} --text "<answer>"${optFlag}`;
+};
+const questionDetail = (q) => {
+  const opts = Array.isArray(q.options) && q.options.length ? ` | options: ${q.options.map((o) => JSON.stringify(o)).join(", ")}` : "";
+  return `${q.id}: "${oneLine(q.text, 140)}"${opts}`;
+};
+
+/** Read unanswered mid-round questions across open jobs of `leader` under `jobsRoot` (fail-open on missing dir). */
+function scanPendingQuestions(jobsRoot, leader) {
+  let names;
+  try {
+    names = fs.readdirSync(jobsRoot);
+  } catch {
+    return [];
+  }
+  const openJobs = [];
+  for (const name of names) {
+    const dir = path.join(jobsRoot, name);
+    let job;
+    try {
+      job = JSON.parse(fs.readFileSync(path.join(dir, "job.json"), "utf8"));
+    } catch {
+      continue;
+    }
+    if (!job || job.schema !== JOB_SCHEMA) continue;
+    if (leader && job.leader?.terminal !== leader) continue;
+    if (job.state === "closed") continue;
+    openJobs.push({ dir, job });
+  }
+  return collectPendingQuestions(openJobs);
+}
+
 /** job.json of every job dir under jobsRoot, re-read only when its mtime or size changed. */
 export function jobsCache(jobsRoot) {
   const cache = new Map();
@@ -1012,6 +1066,8 @@ export function createServe(opts, io = {}) {
     overlaps: new Map(),
     overlapAt: -Infinity,
     overlapError: null,
+    questions: [],
+    questionWorkers: new Set(),
     jobsAt: -Infinity,
     jobsError: null,
     jobIndex: new Map(),
@@ -1213,6 +1269,7 @@ export function createServe(opts, io = {}) {
     const stale = new Set();
     for (const r of rows) {
       if (r.phase !== "stale") continue;
+      if (st.questionWorkers.has(r.terminal)) continue;
       stale.add(r.terminal);
       let activityAt = null;
       try {
@@ -1277,6 +1334,33 @@ export function createServe(opts, io = {}) {
     `jobs ${p.jobs.join(" + ")}${p.workers.length ? ` (workers ${p.workers.join(", ")})` : ""} share ${p.files.slice(0, 3).join(", ")}${p.files.length > 3 ? ` +${p.files.length - 3} more` : ""}`;
   const overlapEntry = (p) => ({ label: "overlap", tag: `overlap ${p.jobs.join("+")}`, terminal: null, title: "", jobDir: null, report: null, detail: overlapDetail(p), action: action("overlap") });
 
+  const questionEntry = (q) => {
+    const row = q.worker ? rowOf(q.worker) : null;
+    return {
+      label: "question",
+      tag: `question ${q.worker || q.job} ${q.id}`,
+      terminal: q.worker ?? null,
+      title: row?.title ?? "",
+      jobDir: q.jobDir,
+      report: null,
+      detail: questionDetail(q),
+      action: questionReplyAction(q),
+    };
+  };
+
+  function refreshQuestions(t) {
+    if (st.jobsError) return;
+    const openJobs = jobs.of(opts.leader).filter(({ job }) => job.state !== "closed");
+    const pending = collectPendingQuestions(openJobs);
+    st.questions = pending;
+    st.questionWorkers = new Set(pending.map((q) => q.worker).filter(Boolean));
+    for (const q of pending) {
+      const key = questionKey(q);
+      const row = q.worker ? rowOf(q.worker) : null;
+      queue({ key, kind: "question", terminal: q.worker ?? null, title: row?.title ?? "" }, t, questionEntry(q), row?.phase ?? null);
+    }
+  }
+
   function refreshOverlaps(t) {
     if (t - st.overlapAt < overlapMs || st.jobsError) return;
     st.overlapAt = t;
@@ -1319,6 +1403,7 @@ export function createServe(opts, io = {}) {
       else if (r.phase === "stale" && stall?.confirmed) item(stall.key, "worker-stale", stall.why);
       else if (OPEN_PHASES.has(r.phase)) item(`${r.phase}:${r.terminal}:${r.runSeq}`, `open:${r.phase}`, openDetail(r));
     }
+    for (const q of st.questions) items.push({ key: questionKey(q), ...questionEntry(q) });
     for (const p of st.overlaps.values()) items.push({ key: p.key, ...overlapEntry(p) });
     if (st.scanError && t - st.scanErrorSince >= realertMs) {
       items.push({ key: "scan-error", label: "watcher-error", terminal: null, title: "", jobDir: null, report: null, detail: `scan failing for ${Math.round((t - st.scanErrorSince) / 60_000)} min: ${st.scanError}`, action: action("watcher-error") });
@@ -1343,7 +1428,7 @@ export function createServe(opts, io = {}) {
       const nowPhase = p.terminal ? rowOf(p.terminal)?.phase ?? "gone" : null;
       return render({ ...p.entry, note: p.phase && nowPhase && nowPhase !== p.phase ? `now ${nowPhase}` : null });
     });
-    const covered = (it) => (it.terminal && batch.some((p) => p.terminal === it.terminal)) || batch.some((p) => p.ev.key === it.key);
+    const covered = (it) => (it.label !== "question" && it.terminal && batch.some((p) => p.terminal === it.terminal)) || batch.some((p) => p.ev.key === it.key);
     const rest = items.filter((it) => !covered(it));
     const tail = rest.some(due(t)) ? rest : [];
     const head = batch.length + tail.length > 1 ? `[${itemIndex(batch.map((p) => p.entry), tail.length ? INDEX_MAX - 100 : INDEX_MAX)}${tail.length ? ` || unresolved: ${itemIndex(tail, 100)}` : ""}] :: ` : "";
@@ -1465,6 +1550,7 @@ export function createServe(opts, io = {}) {
     }
     refreshJobs(t);
     handleEvents(scan, t);
+    refreshQuestions(t);
     trackStalls(scan.rows, t);
     refreshOverlaps(t);
     for (const r of scan.rows) {

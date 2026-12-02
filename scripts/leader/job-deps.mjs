@@ -132,6 +132,85 @@ export function depState(jobDir) {
   return { ready: blocking.length === 0, blocking };
 }
 
+const MAX_CHAIN_DEPTH = 16;
+const MAX_CHAINS = 32;
+
+/**
+ * Inspect direct dependencies AND transitive dependency chains for `<jobDir>`.
+ * Pure read-only, cycle-safe. Used by `status` and `needs-me` to surface the full chain.
+ */
+export function depChain(jobDir) {
+  const rootDir = canonDir(jobDir);
+  const selfMeta = readJobMeta(rootDir);
+  if (!selfMeta.ok || !Array.isArray(selfMeta.job.deps) || selfMeta.job.deps.length === 0) {
+    return { hasDeps: false, ready: true, deps: [], blocking: [], chains: [] };
+  }
+  const rootName = selfMeta.job.job || path.basename(rootDir) || rootDir;
+  const baseDir = path.dirname(path.resolve(rootDir));
+  const deps = [];
+  const blocking = [];
+  for (const raw of selfMeta.job.deps) {
+    if (typeof raw !== "string" || !raw.trim()) {
+      const entry = { job: String(raw ?? ""), state: "invalid", jobDir: "", done: false };
+      deps.push(entry);
+      blocking.push({ job: entry.job, state: entry.state, jobDir: entry.jobDir });
+      continue;
+    }
+    const depPath = path.isAbsolute(raw) ? canonDir(raw) : canonDir(path.resolve(baseDir, raw));
+    const meta = readJobMeta(depPath);
+    if (meta.ok) {
+      const done = DONE_DEP_STATES.has(meta.job.state);
+      const entry = {
+        job: meta.job.job || path.basename(depPath) || depPath,
+        state: meta.job.state,
+        jobDir: depPath,
+        done,
+      };
+      deps.push(entry);
+      if (!done) blocking.push({ job: entry.job, state: entry.state, jobDir: entry.jobDir });
+    } else {
+      const entry = {
+        job: path.basename(depPath) || depPath,
+        state: meta.state,
+        jobDir: depPath,
+        done: false,
+      };
+      deps.push(entry);
+      blocking.push({ job: entry.job, state: entry.state, jobDir: entry.jobDir });
+    }
+  }
+
+  const chains = [];
+  function walk(curDir, segments, visited, depth) {
+    if (chains.length >= MAX_CHAINS) return;
+    const meta = readJobMeta(curDir);
+    const rawDeps = meta.ok && Array.isArray(meta.job.deps) ? meta.job.deps.filter((d) => typeof d === "string" && d.trim()) : [];
+    if (rawDeps.length === 0 || depth >= MAX_CHAIN_DEPTH) {
+      chains.push(segments.join(" -> "));
+      return;
+    }
+    const curBase = path.dirname(path.resolve(curDir));
+    for (const raw of rawDeps) {
+      if (chains.length >= MAX_CHAINS) return;
+      const nextDir = path.isAbsolute(raw) ? canonDir(raw) : canonDir(path.resolve(curBase, raw));
+      const nextKey = dirKey(nextDir);
+      const nextMeta = readJobMeta(nextDir);
+      const nextName = nextMeta.ok ? nextMeta.job.job || path.basename(nextDir) || nextDir : path.basename(nextDir) || nextDir;
+      const nextState = nextMeta.ok ? nextMeta.job.state : nextMeta.state;
+      if (visited.has(nextKey)) {
+        chains.push([...segments, `${nextName} (cycle)`].join(" -> "));
+        continue;
+      }
+      const nextVisited = new Set(visited);
+      nextVisited.add(nextKey);
+      walk(nextDir, [...segments, `${nextName} (${nextState})`], nextVisited, depth + 1);
+    }
+  }
+  walk(rootDir, [rootName], new Set([dirKey(rootDir)]), 0);
+
+  return { hasDeps: true, ready: blocking.length === 0, deps, blocking, chains };
+}
+
 /**
  * Detect whether adding edge `jobDir -> candidateDepDir` creates a dependency cycle.
  * Returns the cycle path array `[jobDir, ..., jobDir]` if a cycle would form, or `null`.

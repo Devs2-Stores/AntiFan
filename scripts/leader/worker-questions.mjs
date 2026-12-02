@@ -300,10 +300,11 @@ function formatBoardRowLine(r) {
   const flag = r.needsMe ? "!" : " ";
   const dead = r.deadWhy && r.state === "worker_dead" ? ` [${r.deadWhy}]` : "";
   const stale = r.stale ? " STALE" : "";
+  const groupTag = r.depGroup ? ` [${r.depGroup}]` : "";
   const where = r.round !== null ? `r${r.round}/${r.kind ?? "?"}` : `r${r.rounds}`;
   const silent = r.silentMin !== null ? ` | silent ${r.silentMin}m` : "";
   const rep = r.reportStatus ? ` | STATUS: ${r.reportStatus}` : "";
-  return `${flag} ${r.job} | ${r.state}${stale} | ${r.ageHours}h | ${where}${silent}${rep} | ${r.blocking}${dead}`.slice(0, 220);
+  return `${flag} ${r.job} | ${r.state}${groupTag}${stale} | ${r.ageHours}h | ${where}${silent}${rep} | ${r.blocking}${dead}`.slice(0, 220);
 }
 
 /**

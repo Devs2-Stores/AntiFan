@@ -5,6 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { depChain } from "./job-deps.mjs";
 
 export const JOB_SCHEMA = "leader-job/1";
 export const DEP_DONE_STATES = new Set(["verified", "user-approved", "closed"]);
@@ -228,10 +229,12 @@ export function enrichNeedsMeBoard(board, { jobsRoot, leader = null, cliScript =
     const ev = evaluateJobDeps(hit.dir, hit.job, { jobsRoot });
     if (ev.unblocked) {
       hasDepGroup = true;
+      const dc = depChain(hit.dir);
       return {
         ...row,
         depGroup: "ready",
         deps: ev.deps,
+        ...(dc.chains.length ? { depChain: dc.chains } : {}),
         dispatch: suggestedDispatchCommand(hit.dir, hit.job, cliScript),
         needsMe: true,
         blocking: `ready: all ${ev.deps.length} dep${ev.deps.length === 1 ? "" : "s"} done (${ev.deps.map((d) => d.job).join(", ")}): dispatch`,
@@ -239,12 +242,16 @@ export function enrichNeedsMeBoard(board, { jobsRoot, leader = null, cliScript =
     }
     if (ev.blockedByDeps) {
       hasDepGroup = true;
+      const dc = depChain(hit.dir);
+      const deepChains = dc.chains.filter((c) => (c.match(/ -> /g)?.length ?? 0) >= 2);
+      const chainSuffix = deepChains.length ? ` | chain: ${deepChains.slice(0, 2).join("; ")}` : "";
       return {
         ...row,
         depGroup: "blocked-by-deps",
         deps: ev.deps,
         pendingDeps: ev.pending,
-        blocking: `blocked by ${ev.pending.length}/${ev.deps.length} dep${ev.deps.length === 1 ? "" : "s"}: ${ev.pending.map((d) => `${d.job} (${d.state ?? d.status})`).join(", ")}`,
+        ...(dc.chains.length ? { depChain: dc.chains } : {}),
+        blocking: `blocked by ${ev.pending.length}/${ev.deps.length} dep${ev.deps.length === 1 ? "" : "s"}: ${ev.pending.map((d) => `${d.job} (${d.state ?? d.status})`).join(", ")}${chainSuffix}`,
       };
     }
     return { ...row };
