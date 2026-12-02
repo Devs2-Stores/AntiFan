@@ -24,11 +24,21 @@ import { planReap } from "./reap-workers.mjs";
 import { parseFileList, collectOverlaps, groupOverlaps, gitToplevel, roundBase, normFile, DONE_STATES } from "./file-overlap.mjs";
 import { workerTranscriptText } from "./worker-status.mjs";
 import { nudgeEnter } from "./worker-nudge.mjs";
+import { ensureAgyTrustedWorkspace } from "./agy-trust.mjs";
+import { detectAgyDialog, isTrustDialogForRound, readPaneSnapshot } from "./agy-dialog.mjs";
+
+export { ensureAgyTrustedWorkspace };
 
 let nudgeImpl = (terminal) => nudgeEnter(terminal);
 /** Test seam: replace the function that presses Enter in an unstarted worker pane. */
 export function setNudgeImpl(fn) {
   nudgeImpl = fn;
+}
+
+let paneProbeImpl = (terminal) => readPaneSnapshot(terminal);
+/** Test seam: replace the function that reads an Agy worker pane's live buffer + cwd. */
+export function setPaneProbeImpl(fn) {
+  paneProbeImpl = fn;
 }
 import { crossCheckRound } from "./evidence-xcheck.mjs";
 import { blockWarning, defaultAuthDb, defaultConfigFile, isIdeSuffixRoute, providerBlock, resolveWorkerModel } from "./worker-model.mjs";
@@ -711,71 +721,6 @@ function shopFolders(shop) {
 
 const multiBind = (folders) => new Set(folders.map((f) => f.themeId)).size > 1;
 const sameFolder = (a, b) => fwd(path.resolve(a)).toLowerCase().replace(/\/+$/, "") === fwd(path.resolve(b)).toLowerCase().replace(/\/+$/, "");
-
-function normWinTrustPath(p) {
-  const s = path.win32.resolve(String(p));
-  return /^[A-Za-z]:\\$/.test(s) ? s : s.replace(/\\+$/, "");
-}
-
-/**
- * Ensure `cwd` (and its `realpathSync` target) is present in `trustedWorkspaces` of Agy's settings.json
- * so a freshly launched `agy` worker never blocks on "Do you trust the contents of this project?".
- * Supports `AGY_SETTINGS_PATH` for isolated tests; preserves all other fields and writes atomically.
- */
-export function ensureAgyTrustedWorkspace(cwd, env = process.env) {
-  if (typeof cwd !== "string" || !cwd.trim()) return { ok: false, skipped: true };
-  const settingsPath = env.AGY_SETTINGS_PATH?.trim()
-    ? path.resolve(env.AGY_SETTINGS_PATH.trim())
-    : path.join(os.homedir(), ".gemini", "antigravity-cli", "settings.json");
-
-  const candidates = [];
-  const pushUnique = (val) => {
-    const norm = normWinTrustPath(val);
-    const key = norm.toLowerCase();
-    if (!candidates.some((c) => c.toLowerCase() === key)) candidates.push(norm);
-  };
-  pushUnique(cwd);
-  try {
-    const real = fs.realpathSync.native ? fs.realpathSync.native(cwd) : fs.realpathSync(cwd);
-    pushUnique(real);
-  } catch {
-    // keep resolved cwd only when realpath fails
-  }
-
-  let data = {};
-  try {
-    const rawText = fs.readFileSync(settingsPath, "utf8");
-    const parsed = JSON.parse(rawText);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return { ok: false, error: `trustedWorkspaces: ${fwd(settingsPath)} is not a JSON object` };
-    }
-    data = parsed;
-  } catch (e) {
-    if (e?.code !== "ENOENT") {
-      return { ok: false, error: `trustedWorkspaces: cannot read ${fwd(settingsPath)}: ${e.message}` };
-    }
-  }
-
-  const existing = Array.isArray(data.trustedWorkspaces) ? data.trustedWorkspaces : [];
-  const normKey = (v) => String(v).replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
-  const seen = new Set(existing.map(normKey));
-  const added = [];
-  const next = [...existing];
-  for (const c of candidates) {
-    const k = normKey(c);
-    if (!seen.has(k)) {
-      seen.add(k);
-      next.push(c);
-      added.push(c);
-    }
-  }
-  if (added.length > 0) {
-    fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
-    data.trustedWorkspaces = next;
-    writeJsonAtomic(settingsPath, data);
-  }
-  return { ok: true, path: fwd(settingsPath), added, trusted: candidates };
-}
 
 /**
  * Mark `worker` with `cli: "agy"` in leader-terminals.json if it is already registered, so Main's
@@ -1510,26 +1455,14 @@ async function cmdDispatch(flags) {
   if (mode === "fresh") {
     if (isAgy) {
       const psSingle = (s) => `'${String(s).replace(/'/g, "''")}'`;
+      const trustScript = fwd(path.join(HERE, "agy-trust.mjs"));
       launcherPath = fwd(path.join(dir, `launch-r${n}.ps1`));
       const psBody = [
         `$ErrorActionPreference = 'Stop'`,
-        // Self-trust the pane cwd so agy never blocks on "Do you trust the contents of this project?":
-        // trust entries are exact-path only (no inheritance), so every new workspace must be written
-        // into settings.json trustedWorkspaces before agy starts. Best-effort: a failure here must not
-        // stop the launch (agy then shows the dialog, same as before).
+        // Pre-trust the pane cwd via agy-trust.mjs (cross-process lockfile + UTF-8 atomic write + realpath)
+        // so parallel Agy launches never race on settings.json or block on "Do you trust the contents of this project?".
         `try {`,
-        `  $st = Join-Path $env:USERPROFILE '.gemini\\antigravity-cli\\settings.json'`,
-        `  if (Test-Path $st) {`,
-        `    $j = Get-Content $st -Raw | ConvertFrom-Json`,
-        `    $cw = (Get-Location).Path.TrimEnd('\\')`,
-        `    $lst = @(); if ($j.PSObject.Properties['trustedWorkspaces']) { $lst = @($j.trustedWorkspaces | ForEach-Object { "$_" }) }`,
-        `    $has = $false; foreach ($en in $lst) { if ($en.TrimEnd('\\') -ieq $cw) { $has = $true; break } }`,
-        `    if (-not $has) {`,
-        `      $nxt = @($lst) + $cw`,
-        `      if ($j.PSObject.Properties['trustedWorkspaces']) { $j.trustedWorkspaces = $nxt } else { $j | Add-Member -NotePropertyName trustedWorkspaces -NotePropertyValue $nxt }`,
-        `      [System.IO.File]::WriteAllText($st, ($j | ConvertTo-Json -Depth 30))`,
-        `    }`,
-        `  }`,
+        `  & node ${psSingle(trustScript)} --cwd (Get-Location).Path | Out-Null`,
         `} catch {}`,
         `& agy --model ${psSingle(choice.model)} --dangerously-skip-permissions -i ${psSingle(agyPrompt)}`,
         ``,
@@ -1806,8 +1739,12 @@ async function cmdWait(flags, opts = {}) {
   const stallMin = one(flags, "stall-min") === undefined ? 15 : Number(one(flags, "stall-min"));
   if (!(stallMin >= 0)) throw new CliError(EXIT.USAGE, "--stall-min must be a number of minutes, 0 turns the stall event off");
   const stallMs = stallMin * 60000;
-  // Round n -> earliest time its stall can be due: a sign of life only moves it later, so the transcript scan runs once per due time.
+  const dialogCheckSec = one(flags, "dialog-check-sec") === undefined ? 60 : Number(one(flags, "dialog-check-sec"));
+  if (!(dialogCheckSec >= 0)) throw new CliError(EXIT.USAGE, "--dialog-check-sec must be a number of seconds, 0 turns pane dialog detection off");
+  const dialogCheckMs = dialogCheckSec * 1000;
+  // Round n -> earliest time its stall or Agy pane-dialog check is due.
   const stallDueAt = new Map();
+  const dialogDueAt = new Map();
   const started = Date.now();
   const waiterLeader = !opts.skipWaiter ? (one(flags, "leader") || process.env.ANTIFAN_TERMINAL_SESSION_ID?.trim() || initialJob.leader?.terminal || null) : null;
   const cleanupWaiter = waiterLeader ? registerLeaderWaiter(waiterLeader, "wait") : () => {};
@@ -1876,6 +1813,55 @@ async function cmdWait(flags, opts = {}) {
           saveJob(dir, job);
           emit({ cmd: "wait", event: "worker-dead", job: job.job, round: r.n, kind: r.kind, worker: r.worker.terminal, cli: "agy", why: deadWhy, runState: null, lastTool: null, state: job.state });
           return EXIT.WORKER_DEAD;
+        }
+        if (dialogCheckMs > 0 && quiet >= dialogCheckMs && now >= (dialogDueAt.get(r.n) ?? 0)) {
+          const pane = await paneProbeImpl(r.worker.terminal);
+          const dialog = pane?.buffer ? detectAgyDialog(pane.buffer) : null;
+          if (dialog) {
+            const trustMatch = isTrustDialogForRound(dialog, { roundCwd: r.cwd, jobCwd: job.cwd, paneCwd: pane?.cwd ?? null });
+            if (trustMatch.match && !r.trustAutoAccept) {
+              ensureAgyTrustedWorkspace(trustMatch.expectedCwd);
+              const nudge = await nudgeImpl(r.worker.terminal);
+              r.trustAutoAccept = { at: now, workspace: trustMatch.workspace, expectedCwd: trustMatch.expectedCwd, ...nudge };
+              saveJob(dir, job);
+              emit({
+                cmd: "wait",
+                event: "agy-trust-accepted",
+                job: job.job,
+                round: r.n,
+                worker: r.worker.terminal,
+                cli: "agy",
+                workspace: trustMatch.workspace,
+                expectedCwd: trustMatch.expectedCwd,
+                trustAutoAccept: r.trustAutoAccept,
+              });
+              if (nudge?.sent) {
+                dialogDueAt.set(r.n, now + Math.min(dialogCheckMs, 30_000));
+                continue;
+              }
+            }
+            const reason =
+              dialog.kind === "trust_workspace"
+                ? `agy worker is waiting at workspace trust dialog (${dialog.workspace ?? "unknown workspace"})`
+                : `agy worker is waiting at interactive prompt: ${dialog.question}`;
+            emit({
+              cmd: "wait",
+              event: "waiting_user",
+              job: job.job,
+              round: r.n,
+              worker: r.worker.terminal,
+              cli: "agy",
+              state: "waiting_user",
+              dialogKind: dialog.kind,
+              workspace: dialog.workspace ?? null,
+              reason,
+              ask: dialog,
+              answerKeys: dialog.answerKeys,
+              ...(r.trustAutoAccept ? { trustAutoAccept: r.trustAutoAccept } : {}),
+            });
+            return EXIT.NEEDS_INPUT;
+          }
+          dialogDueAt.set(r.n, now + dialogCheckMs);
         }
         if (stallMs > 0 && now >= Math.max(stallDueAt.get(r.n) ?? 0, (r.stallNoticeAt ?? 0) + stallMs)) {
           if (quiet >= stallMs) {
@@ -2035,7 +2021,7 @@ async function cmdWaitAny(flags) {
   }
   const cleanupWaiter = registerLeaderWaiter(leader, "wait-any");
   try {
-    const passthrough = ["timeout-min", "poll-ms", "stale-min", "undelivered-sec", "stall-min", "sessions-dir", "runs-dir"];
+    const passthrough = ["timeout-min", "poll-ms", "stale-min", "undelivered-sec", "stall-min", "dialog-check-sec", "sessions-dir", "runs-dir"];
     const watched = new Map();
     const watchNew = () => {
       for (const dir of dispatchedDirs()) {

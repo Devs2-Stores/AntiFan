@@ -5,6 +5,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { pendingAskOf } from "./ask-dialog.mjs";
+import { detectAgyDialog, readPaneSnapshot } from "./agy-dialog.mjs";
 import { defaultSessionsDir, effectiveRunState, findSessionFile, judgeLiveness, pidAlive, sessionActivityAt, START_GRACE_MS, UNDELIVERED_AFTER_MS, undeliveredWhy } from "./worker-liveness.mjs";
 import { modelWarnings, resolveWorkerModel } from "./worker-model.mjs";
 
@@ -203,7 +204,7 @@ function deliveryOf(run, effective, opts, now) {
  * whose record carries no usable stamp, has no such sign. Null when the registry cannot be read; the read
  * is retried because the Manager rewrites the file and Windows can refuse it for a moment.
  */
-export function assignedAtOf(configDir, terminal) {
+export function workerRecordOf(configDir, terminal) {
   if (!configDir || !terminal) return null;
   const file = path.join(configDir, "leader-terminals.json");
   for (let attempt = 0; ; attempt++) {
@@ -218,9 +219,13 @@ export function assignedAtOf(configDir, terminal) {
       return null;
     }
     const record = registry && typeof registry === "object" && registry.workers ? registry.workers[terminal] : null;
-    const assignedAt = record && typeof record.assignedAt === "number" && record.assignedAt > 0 ? record.assignedAt : null;
-    return assignedAt;
+    return record && typeof record === "object" ? record : null;
   }
+}
+
+export function assignedAtOf(configDir, terminal) {
+  const record = workerRecordOf(configDir, terminal);
+  return record && typeof record.assignedAt === "number" && record.assignedAt > 0 ? record.assignedAt : null;
 }
 
 /**
@@ -243,14 +248,63 @@ export function startingOf(opts, now = Date.now()) {
   };
 }
 
+function agyStatusFromPane(opts, record, pane, now) {
+  const dialog = pane?.buffer ? detectAgyDialog(pane.buffer) : null;
+  const assignedAt = typeof record?.assignedAt === "number" && record.assignedAt > 0 ? record.assignedAt : null;
+  const ageSec = assignedAt !== null ? Math.max(0, Math.round((now - assignedAt) / 1000)) : null;
+  if (dialog) {
+    return {
+      code: 0,
+      out: {
+        ok: true,
+        terminal: opts.terminal,
+        cli: "agy",
+        state: "waiting_user",
+        rawState: "agy-dialog",
+        ompAlive: false,
+        dead: false,
+        why: null,
+        ...(assignedAt !== null ? { assignedAt, ageSec } : {}),
+        ...(pane?.cwd ? { cwd: pane.cwd } : {}),
+        dialogKind: dialog.kind,
+        ...(dialog.workspace ? { workspace: dialog.workspace } : {}),
+        ask: dialog,
+        answerKeys: dialog.answerKeys,
+      },
+    };
+  }
+  if (record?.cli === "agy") {
+    return {
+      code: 0,
+      out: {
+        ok: true,
+        terminal: opts.terminal,
+        cli: "agy",
+        state: "running",
+        rawState: "agy",
+        ompAlive: false,
+        dead: false,
+        why: null,
+        ...(assignedAt !== null ? { assignedAt, ageSec } : {}),
+        ...(pane?.cwd ? { cwd: pane.cwd } : {}),
+      },
+    };
+  }
+  return null;
+}
+
 export function status(opts, now = Date.now()) {
   let run;
   try {
     run = JSON.parse(fs.readFileSync(path.join(opts.runsDir, `${opts.terminal}.json`), "utf8"));
   } catch (e) {
-    // Only an absent file can be "starting": a file that exists but cannot be read is a different fault.
-    const starting = e?.code === "ENOENT" ? startingOf(opts, now) : null;
-    if (starting) return { code: 0, out: starting };
+    if (e?.code === "ENOENT") {
+      const record = workerRecordOf(opts.configDir, opts.terminal);
+      const agyRes = agyStatusFromPane(opts, record, opts.paneSnapshot ?? null, now);
+      if (agyRes) return agyRes;
+      const starting = startingOf(opts, now);
+      if (starting) return { code: 0, out: starting };
+    }
     return { code: 4, out: { ok: false, reason: "NO_RUN_FILE", terminal: opts.terminal } };
   }
   const file = findSessionFile(opts.sessionsDir, run);
@@ -285,6 +339,15 @@ export function status(opts, now = Date.now()) {
   };
 }
 
+export async function statusAsync(opts, now = Date.now(), deps = {}) {
+  const runPath = path.join(opts.runsDir, `${opts.terminal}.json`);
+  if (fs.existsSync(runPath)) return status(opts, now);
+  const record = workerRecordOf(opts.configDir, opts.terminal);
+  const shouldProbePane = Boolean(opts.paneSnapshot) || Boolean(process.env.LEADER_PANE_SNAPSHOT_DIR?.trim()) || Boolean(record);
+  const paneSnapshot = opts.paneSnapshot ?? (shouldProbePane ? await (deps.readPaneSnapshot ?? readPaneSnapshot)(opts.terminal) : null);
+  return status({ ...opts, paneSnapshot }, now);
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   let opts = null;
   try {
@@ -294,8 +357,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     process.exitCode = 2;
   }
   if (opts) {
-    const { code, out } = status(opts);
-    process.stdout.write(`${JSON.stringify(out)}\n`);
-    process.exitCode = code;
+    statusAsync(opts).then(({ code, out }) => {
+      process.stdout.write(`${JSON.stringify(out)}\n`);
+      process.exitCode = code;
+    });
   }
 }
