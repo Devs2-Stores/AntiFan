@@ -1370,7 +1370,11 @@ export class TabAutomationHost {
               err && typeof err === 'object' && 'code' in err && typeof err.code === 'string'
                 ? err.code
                 : undefined;
-            return { success: false, reason, data: code ? { code } : undefined };
+            const metadata =
+              err && typeof err === 'object' && 'details' in err && err.details && typeof err.details === 'object'
+                ? (err.details as Record<string, unknown>)
+                : undefined;
+            return { success: false, reason, data: code ? { code, ...(metadata ? { metadata } : {}) } : undefined };
           }
 
           if (this.ctx.getSemanticDocumentGeneration(targetId, effectivePane) !== curGen || wc.isDestroyed()) {
@@ -1491,7 +1495,11 @@ export class TabAutomationHost {
               err && typeof err === 'object' && 'code' in err && typeof err.code === 'string'
                 ? err.code
                 : undefined;
-            return { success: false, reason, data: code ? { code } : undefined };
+            const metadata =
+              err && typeof err === 'object' && 'details' in err && err.details && typeof err.details === 'object'
+                ? (err.details as Record<string, unknown>)
+                : undefined;
+            return { success: false, reason, data: code ? { code, ...(metadata ? { metadata } : {}) } : undefined };
           }
         });
       });
@@ -1657,7 +1665,11 @@ export class TabAutomationHost {
             err && typeof err === 'object' && 'code' in err && typeof err.code === 'string'
               ? err.code
               : undefined;
-          return { success: false, reason, data: code ? { code } : undefined };
+          const metadata =
+            err && typeof err === 'object' && 'details' in err && err.details && typeof err.details === 'object'
+              ? (err.details as Record<string, unknown>)
+              : undefined;
+          return { success: false, reason, data: code ? { code, ...(metadata ? { metadata } : {}) } : undefined };
         }
       });
     });
