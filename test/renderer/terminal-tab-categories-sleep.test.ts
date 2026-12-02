@@ -736,7 +736,7 @@ describe('Renderer group header: reachable and operable from the keyboard', () =
     header.dispatch('keydown', { key: 'Enter', target: star });
     await flush();
 
-    assert.strictEqual(header.getAttribute('aria-expanded'), 'true', 'the section must stay open');
+    assert.strictEqual(header.getAttribute('aria-current'), null, 'the section must stay unselected');
 
     // The same key aimed at the header itself does collapse — the guard is about the
     // target, not the key.
@@ -1320,7 +1320,7 @@ describe('Renderer smart tab search', () => {
     assert.strictEqual(headers(harness).length, 0, 'and the strip stays headerless either way');
   });
 
-  it('opens the sleep bucket while a parked row matches, then restores its collapsed state', async () => {
+  it('opens the sleep bucket while a parked row matches, and drops the fold state again once the strip is back', async () => {
     const harness = loadStandalone();
     await flush();
     harness.assign("applyTerminalTabLayout('sidebar')");
@@ -1337,7 +1337,7 @@ describe('Renderer smart tab search', () => {
 
     sleeping().dispatch('click', {});
     await flush();
-    assert.strictEqual(sleeping().getAttribute('aria-expanded'), 'false');
+    assert.strictEqual(sleeping().getAttribute('aria-expanded'), null, 'a strip header reports no fold');
 
     // Hiding the match inside a collapsed bucket would read as a failed search.
     search(harness, 'uncommon');
@@ -1345,8 +1345,9 @@ describe('Renderer smart tab search', () => {
     assert.deepStrictEqual(visibleIds(harness), ['s2']);
 
     search(harness, '');
-    assert.strictEqual(sleeping().getAttribute('aria-expanded'), 'false',
-      'clearing the filter restores the user\'s own collapsed state');
+    assert.strictEqual(sleeping().getAttribute('aria-expanded'), null,
+      'clearing the filter returns to the strip, whose headers report no fold');
+    assert.deepStrictEqual(visibleIds(harness), ['s1']);
   });
 
   it('pins the header row first, with search leading and both create actions in it', async () => {

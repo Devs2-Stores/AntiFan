@@ -2,6 +2,35 @@ const api = window.antifanStandalone;
 const container = document.getElementById('terminal');
 const mainPane = document.getElementById('terminal-main');
 const tabsEl = document.getElementById('terminalTabs');
+// Sidebar layout: the sidebar lists projects only and this strip, above the terminal, holds
+// the selected project's terminals as tabs. A tab search falls back to rows in the sidebar.
+const tabStripEl = document.getElementById('terminalTabStrip');
+/** True while renderTabs places tab wraps in the strip instead of the sidebar. */
+let tabStripActive = false;
+/** A project picked in the sidebar that has no terminal to activate; dropped once the active tab moves. */
+let stripSelectedGroupKey = '';
+let stripSelectedAtActiveId = '';
+/** Strip group key -> the tab last active in it, so returning to a project reopens that tab. */
+const stripLastActiveByGroup = new Map();
+/** Groups drawn by the last render, by key, for header clicks. */
+let stripGroupsByKey = new Map();
+/** Key of the group the strip shows, as of the last render (marks its sidebar header). */
+let stripShownGroupKey = '';
+
+/** Visit every live tab wrap, in the sidebar or the strip. */
+function forEachTabWrap(visit) {
+  if (tabsEl) tabsEl.querySelectorAll('.terminal-tab-wrap').forEach(visit);
+  if (tabStripEl) tabStripEl.querySelectorAll('.terminal-tab-wrap').forEach(visit);
+}
+
+function hasAnyTabWrap() {
+  return Boolean(tabsEl?.querySelector('.terminal-tab-wrap') || tabStripEl?.querySelector('.terminal-tab-wrap'));
+}
+
+function queryTabWrap(sessionId) {
+  const selector = `.terminal-tab-wrap[data-session-id="${sessionId}"]`;
+  return tabsEl?.querySelector(selector) || tabStripEl?.querySelector(selector) || null;
+}
 const contextMenu = document.getElementById('tabContextMenu');
 
 // `mode=popout` windows are gone: the Terminal Manager is the one terminal window, so
@@ -1134,7 +1163,10 @@ function categoryKeyOf(session) {
  */
 function groupKeyOf(session, keyBySessionId) {
   const parentId = (session && typeof session.splitOf === 'string') ? session.splitOf : '';
-  const parentKey = parentId ? keyBySessionId.get(parentId) : undefined;
+  // A Leader-minted worker opens as a tab next to its Leader, wherever its own folder is.
+  const leaderId = !parentId && session && typeof session.workerOf === 'string' ? session.workerOf : '';
+  const ownerId = parentId || leaderId;
+  const parentKey = ownerId ? keyBySessionId.get(ownerId) : undefined;
   return parentKey === undefined ? rowGroupKeyOf(session) : parentKey;
 }
 
@@ -7216,7 +7248,7 @@ contextMenu?.querySelectorAll('.context-item').forEach((item) => {
     if (action === 'open-folder') {
       api?.openWorkspace(targetId);
     } else if (action === 'rename') {
-      const wrap = tabsEl.querySelector(`[data-session-id="${targetId}"]`);
+      const wrap = queryTabWrap(targetId);
       const titleSpan = wrap?.querySelector('.terminal-tab-title');
       if (wrap && titleSpan) {
         startInlineRename(targetId, wrap, titleSpan);
@@ -7255,7 +7287,7 @@ contextMenu?.querySelectorAll('.context-item').forEach((item) => {
         wakeSleepingSession(targetId, '');
       }
     } else if (action === 'category') {
-      const wrap = tabsEl.querySelector(`.terminal-tab-wrap[data-session-id="${targetId}"]`);
+      const wrap = queryTabWrap(targetId);
       const anchor = wrap || item;
       // The picker speaks for the tab that owns the pane: that owner's group is the value
       // shown, and picking one moves the parent — with its panes — rather than filing a
@@ -7267,7 +7299,7 @@ contextMenu?.querySelectorAll('.context-item').forEach((item) => {
         showTerminalNotice('Terminal do agent sở hữu chỉ được xem, không chuyển được sang dự án khác');
         return;
       }
-      const wrap = tabsEl.querySelector(`.terminal-tab-wrap[data-session-id="${targetId}"]`);
+      const wrap = queryTabWrap(targetId);
       const anchor = wrap || item;
       // The move belongs to the tab that owns the pane: its session id is the one Main owns,
       // and a pane moved on its own would be a window split across two projects.
@@ -7317,10 +7349,12 @@ function activateTabLocally(targetId) {
   const resolvedId = findSession(targetId)?.splitOf || targetId;
   if (resolvedId === activeId) return;
   activeId = resolvedId;
-  tabsEl.querySelectorAll('.terminal-tab-wrap').forEach((el) => {
+  forEachTabWrap((el) => {
     el.classList.toggle('active', el.getAttribute('data-session-id') === activeId);
   });
   syncTerminalPool(sessions, activeId);
+  // The strip shows the active tab's project, so a switch from another project redraws it.
+  if (tabStripActive) renderTabs();
   // A popout is a second surface on the same window, not a shell of its own: selecting a tab here
   // is this window's selection, and main holds the one active session every surface follows. The
   // report is also what keeps a popout's own binding current, so a route that resolves "this
@@ -7471,8 +7505,8 @@ function resolveTabActivityState(sessionId, act) {
 
 function updateTabActivityUi(sessionId) {
   let wrap = tabActivityWrapCache.get(sessionId);
-  if (!wrap || wrap.parentNode !== tabsEl) {
-    wrap = tabsEl?.querySelector(`.terminal-tab-wrap[data-session-id="${sessionId}"]`) || null;
+  if (!wrap || !wrap.isConnected) {
+    wrap = queryTabWrap(sessionId);
     if (wrap) tabActivityWrapCache.set(sessionId, wrap);
     else tabActivityWrapCache.delete(sessionId);
   }
@@ -7584,10 +7618,10 @@ function applyRunCardStates(payload) {
     }
   }
   if (!tabsEl) return;
-  for (const wrap of tabsEl.querySelectorAll('.terminal-tab-wrap')) {
+  forEachTabWrap((wrap) => {
     const sid = wrap.getAttribute('data-session-id');
     if (sid) applyRunCardToWrap(wrap, sid);
-  }
+  });
   // A run card's state also paints its folder header's tally and the triage row that lists
   // the session; the triage rebuild is the repaint its stale button state needs.
   refreshAllFolderHeaderCounts();
@@ -8504,7 +8538,8 @@ function ensureTerminalTabWrap(s, currentWraps) {
     // group. No setPointerCapture: capturing then removing the row (a session
     // broadcast mid-drag) swallows every later click in this page.
     wrap.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0 || s.splitOf) return;
+      // The strip has no drag: a tab stays where its project puts it.
+      if (e.button !== 0 || s.splitOf || tabStripActive) return;
       if (e.target && e.target.closest && e.target.closest('.terminal-tab-close, .terminal-run-card')) return;
       pointerTabDrag = { sessionId: s.id, pointerId: e.pointerId, startX: e.clientX, startY: e.clientY, active: false, wrap };
     });
@@ -8577,8 +8612,9 @@ function ensureTerminalTabWrap(s, currentWraps) {
     // Attach immediately: in-loop consumers (activity UI, category chip) resolve
     // the wrap through a selector, and `reorderTabChildren` fixes the final group
     // order once every header/wrap exists.
-    if (wrap.parentNode !== tabsEl) {
-      tabsEl.appendChild(wrap);
+    const home = tabStripActive ? tabStripEl : tabsEl;
+    if (wrap.parentNode !== home) {
+      home.appendChild(wrap);
     }
   } else {
     wrap.classList.toggle('active', isActive);
@@ -8686,7 +8722,10 @@ function ensureCategoryHeader(group) {
       if (key) showCategoryMenu(key, menu);
     };
 
-    header.append(toggle, star, label);
+    // Terminal count: drawn while the sidebar lists projects only (the strip holds the tabs).
+    const count = document.createElement('span');
+    count.className = 'terminal-tab-category-count';
+    header.append(toggle, star, label, count);
     if (isDerivedGroup) header.addEventListener('contextmenu', (e) => showProjectHeaderMenu(e, header));
     if (isFolderLikeGroup(group)) {
       // Live run-state counts for the section: a span `renderTabs` fills and the run-card
@@ -8735,7 +8774,8 @@ function ensureCategoryHeader(group) {
       e.stopPropagation();
       // The click that ends a project drag is not a request to collapse the section.
       if (swallowHeaderClick) return;
-      toggleCategoryCollapsed(group.key);
+      if (tabStripActive) selectStripGroup(header.getAttribute('data-category') || '');
+      else toggleCategoryCollapsed(group.key);
     });
     // A project section in the manager is dragged by its header body; its buttons,
     // inputs and the arrow keep their own clicks.
@@ -8766,7 +8806,8 @@ function ensureCategoryHeader(group) {
       }
       if (e.key !== 'Enter' && e.key !== ' ') return;
       e.preventDefault();
-      toggleCategoryCollapsed(group.key);
+      if (tabStripActive) selectStripGroup(header.getAttribute('data-category') || '');
+      else toggleCategoryCollapsed(group.key);
     });
     header.addEventListener('dragstart', (e) => e.preventDefault());
 
@@ -8816,7 +8857,13 @@ function ensureCategoryHeader(group) {
   header.classList.toggle('is-folder-group', isFolderLikeGroup(group));
   header.classList.toggle('is-project-group', group.kind === 'project');
   header.classList.toggle('is-awake-promoted', group.promoted === true);
-  header.setAttribute('data-group-kind', group.kind === 'capsule' || group.kind === 'folder' || group.kind === 'project' ? group.kind : 'category');
+  header.setAttribute('data-group-kind', group.kind === 'capsule' || group.kind === 'folder' || group.kind === 'project' || group.kind === 'shell' ? group.kind : 'category');
+  const countEl = header.querySelector('.terminal-tab-category-count');
+  if (countEl) {
+    const countText = tabStripActive ? String(group.items.filter((s) => s && !s.splitOf).length) : '';
+    if (countEl.textContent !== countText) countEl.textContent = countText;
+  }
+  header.classList.toggle('is-strip-selected', tabStripActive && group.key === stripShownGroupKey);
   // A project section is only ordered among the sections of its own parent block.
   if (group.parentKey) header.setAttribute('data-parent-key', group.parentKey);
   else header.removeAttribute('data-parent-key');
@@ -8874,7 +8921,16 @@ function ensureCategoryHeader(group) {
   // hiding the very match the user just searched for would look like a failed search.
   const isCollapsed = isGroupCollapsed(group.key);
   header.classList.toggle('is-group-idle', idleGroupKeys.has(group.key));
-  header.setAttribute('aria-expanded', isCollapsed ? 'false' : 'true');
+  // In strip mode a header selects its project instead of folding it, so it reports the
+  // selection, not an expanded state it can no longer change.
+  if (tabStripActive) {
+    header.removeAttribute('aria-expanded');
+    if (group.key === stripShownGroupKey) header.setAttribute('aria-current', 'true');
+    else header.removeAttribute('aria-current');
+  } else {
+    header.removeAttribute('aria-current');
+    header.setAttribute('aria-expanded', isCollapsed ? 'false' : 'true');
+  }
   const collapseTitle = isCollapsed ? `Mở nhóm ${group.label}` : `Thu gọn nhóm ${group.label}`;
   // A capsule section names a project, and the name alone is not enough to tell two
   // storefronts with the same title apart — the workspace behind it does that.
@@ -9932,7 +9988,7 @@ let revealedActiveKey = '';
 
 function renderTabs() {
   const currentWraps = new Map();
-  tabsEl.querySelectorAll('.terminal-tab-wrap').forEach((el) => {
+  forEachTabWrap((el) => {
     const sid = el.getAttribute('data-session-id');
     if (sid) currentWraps.set(sid, el);
   });
@@ -9945,6 +10001,10 @@ function renderTabs() {
   // end once the query is cleared. An empty query is a strict no-op.
   const searchTokens = parseSearchTokens(tabSearchQuery);
   tabSearchActive = searchTokens.length > 0;
+  // The strip owns the tabs while the sidebar lists projects; a search lists the matching
+  // rows in the sidebar instead, so it stays a switcher across every project.
+  tabStripActive = isSidebarLayout && !tabSearchActive && Boolean(tabStripEl);
+  if (tabsEl) tabsEl.classList.toggle('is-strip-mode', tabStripActive);
   const allSessions = Array.isArray(sessions) ? sessions : [];
 
   // In a project window sleeping sessions are a state, not a category, so they are
@@ -10025,9 +10085,32 @@ function renderTabs() {
   // Drop the wrap of every session that is gone, plus every tab the filter excludes. A
   // filtered-out wrap left in the DOM is invisible to `ordered`, so it could never be
   // positioned and would strand itself in the middle of the strip.
+  let stripGroup = null;
+  if (tabStripActive) {
+    if (stripSelectedGroupKey && stripSelectedAtActiveId !== activeId) stripSelectedGroupKey = '';
+    // An active id in no drawn group (just closed, not pushed yet, or filtered out) keeps the
+    // project already on screen rather than jumping to the first one.
+    stripGroup = (stripSelectedGroupKey && visibleGroups.find((g) => g.key === stripSelectedGroupKey))
+      || visibleGroups.find((g) => g.items.some((s) => s.id === activeId))
+      || (stripShownGroupKey && visibleGroups.find((g) => g.key === stripShownGroupKey && g.items.length > 0))
+      || visibleGroups.find((g) => g.items.length > 0)
+      || null;
+    if (stripGroup && stripGroup.items.some((s) => s.id === activeId)) stripLastActiveByGroup.set(stripGroup.key, activeId);
+    for (const [key, sid] of stripLastActiveByGroup) {
+      if (!findSession(sid)) stripLastActiveByGroup.delete(key);
+    }
+  }
+  stripShownGroupKey = stripGroup ? stripGroup.key : '';
+  stripGroupsByKey = new Map(visibleGroups.map((g) => [g.key, g]));
+  // In strip mode only the shown project's tabs have a wrap; split panes keep their own
+  // pane header and are never strip tabs.
   const visibleSessionIds = new Set();
   for (const g of visibleGroups) {
-    for (const s of g.items) visibleSessionIds.add(s.id);
+    if (tabStripActive && g !== stripGroup) continue;
+    for (const s of g.items) {
+      if (tabStripActive && s.splitOf) continue;
+      visibleSessionIds.add(s.id);
+    }
   }
   for (const [sid, el] of currentWraps.entries()) {
     if (!visibleSessionIds.has(sid)) {
@@ -10076,12 +10159,15 @@ function renderTabs() {
     lastParentKey = parentKey;
     const parentCollapsed = parentKey ? isGroupCollapsed(parentKey) : false;
     if (isSidebarLayout) {
-      const header = ensureCategoryHeader(group);
+      // The flat list of a project window has no caption of its own; with the tabs in the
+      // strip the sidebar still needs one row to name it.
+      const header = ensureCategoryHeader(tabStripActive && group.kind === 'category' ? stripShellGroupOf(group) : group);
       if (header) {
         header.classList.toggle('is-parent-collapsed', parentCollapsed);
         ordered.push(header);
       }
     }
+    if (tabStripActive) continue;
     const isCollapsed = parentCollapsed || (group.key !== UNCATEGORIZED_CATEGORY && isSidebarLayout && isGroupCollapsed(group.key));
     for (const s of orderGroupItems(group.items)) {
       const wrap = ensureTerminalTabWrap(s, currentWraps);
@@ -10109,6 +10195,7 @@ function renderTabs() {
     tabSearchEmptyEl.remove();
   }
   reorderTabChildren(ordered);
+  renderTabStrip(stripGroup, currentWraps, isSidebarLayout);
 
   // Directly scroll tabs bar if the newly active tab is clipped (no window-level scrolling).
   // The axis follows the tab-strip layout: the horizontal strip scrolls on X, the
@@ -10116,28 +10203,129 @@ function renderTabs() {
   // silent no-op, which would leave the active tab clipped out of view. Computed
   // from rects rather than `scrollIntoView` so a tab activation can never scroll
   // an ancestor outside the strip.
-  const revealKey = activeId ? `${terminalTabLayout}|${activeId}` : '';
+  const revealContainer = tabStripActive ? tabStripEl : tabsEl;
+  const revealKey = activeId ? `${tabStripActive ? 'strip' : terminalTabLayout}|${activeId}` : '';
   if (revealKey && revealKey !== revealedActiveKey) {
-    const activeWrap = tabsEl.querySelector(`.terminal-tab-wrap[data-session-id="${activeId}"]`);
+    const activeWrap = revealContainer.querySelector(`.terminal-tab-wrap[data-session-id="${activeId}"]`);
     const tabRect = activeWrap ? activeWrap.getBoundingClientRect() : null;
     // A wrap with no box (its section is folded) has nothing to reveal yet; the first render
     // that lays it out does.
     if (tabRect && (tabRect.width > 0 || tabRect.height > 0)) {
       revealedActiveKey = revealKey;
-      const containerRect = tabsEl.getBoundingClientRect();
-      if (terminalTabLayout === 'sidebar') {
+      const containerRect = revealContainer.getBoundingClientRect();
+      if (terminalTabLayout === 'sidebar' && !tabStripActive) {
         if (tabRect.top < containerRect.top) {
           tabsEl.scrollTop += (tabRect.top - containerRect.top) - 10;
         } else if (tabRect.bottom > containerRect.bottom) {
           tabsEl.scrollTop += (tabRect.bottom - containerRect.bottom) + 10;
         }
       } else if (tabRect.left < containerRect.left) {
-        tabsEl.scrollLeft += (tabRect.left - containerRect.left) - 10;
+        revealContainer.scrollLeft += (tabRect.left - containerRect.left) - 10;
       } else if (tabRect.right > containerRect.right) {
-        tabsEl.scrollLeft += (tabRect.right - containerRect.right) + 10;
+        revealContainer.scrollLeft += (tabRect.right - containerRect.right) + 10;
       }
     }
   }
+}
+
+/** The caption a flat (uncategorised) group gets in the projects sidebar. */
+function stripShellGroupOf(group) {
+  const label = isSharedManagerShell() ? 'Khác' : ((shellScope.title || '').trim() || 'Terminal');
+  return Object.assign({}, group, { kind: 'shell', label, displayLabel: '' });
+}
+
+let tabStripLabelEl = null;
+let tabStripHintEl = null;
+let tabStripAddBtn = null;
+
+function ensureTabStripChrome() {
+  if (tabStripLabelEl) return;
+  tabStripLabelEl = document.createElement('span');
+  tabStripLabelEl.className = 'terminal-tab-strip-project';
+  tabStripHintEl = document.createElement('span');
+  tabStripHintEl.className = 'terminal-tab-strip-hint';
+  tabStripAddBtn = document.createElement('button');
+  tabStripAddBtn.type = 'button';
+  tabStripAddBtn.className = 'terminal-tab-strip-add';
+  tabStripAddBtn.textContent = '+';
+  tabStripAddBtn.title = 'Terminal mới trong dự án này';
+  tabStripAddBtn.setAttribute('aria-label', 'Terminal mới trong dự án này');
+  tabStripAddBtn.addEventListener('click', () => {
+    const group = stripGroupsByKey.get(stripShownGroupKey);
+    if (group && isFolderLikeGroup(group) && group.folderPath) void createTerminalInFolder(group.folderPath);
+    else void createTerminal();
+  });
+}
+
+/**
+ * Draw the strip: the shown project's name, one tab per terminal (no split panes), and a
+ * "+" that opens a terminal in that project. While a search lists rows in the sidebar the
+ * strip keeps its row (so the terminal does not jump) and only says where the tabs went.
+ */
+function renderTabStrip(group, currentWraps, isSidebarLayout) {
+  if (!tabStripEl) return;
+  ensureTabStripChrome();
+  const shown = group && group.kind === 'category' ? stripShellGroupOf(group) : group;
+  const labelText = shown ? (shown.displayLabel || shown.label || '') : '';
+  if (tabStripLabelEl.textContent !== labelText) tabStripLabelEl.textContent = labelText;
+  tabStripLabelEl.title = (shown && shown.hint) || labelText;
+  const labelColor = (shown && shown.color) || '';
+  if (tabStripLabelEl.style.color !== labelColor) tabStripLabelEl.style.color = labelColor;
+  const ordered = labelText ? [tabStripLabelEl] : [];
+  const tabs = tabStripActive && group ? orderGroupItems(group.items).filter((s) => !s.splitOf) : [];
+  for (const s of tabs) {
+    const wrap = ensureTerminalTabWrap(s, currentWraps);
+    wrap.classList.toggle('is-sleeping', s.state === 'sleeping');
+    wrap.classList.remove('is-split-pane', 'is-category-collapsed');
+    wrap.draggable = false;
+    applyCategoryChip(wrap, group, isSidebarLayout, s);
+    updateTabActivityUi(s.id);
+    applyRunCardToWrap(wrap, s.id);
+    ordered.push(wrap);
+  }
+  const hint = !tabStripActive
+    ? (isSidebarLayout ? 'Đang lọc: chọn terminal ở thanh bên' : '')
+    : (tabs.length === 0 ? 'Chưa có terminal' : '');
+  if (tabStripHintEl.textContent !== hint) tabStripHintEl.textContent = hint;
+  if (hint) ordered.push(tabStripHintEl);
+  // The sleeping bucket is no project, so a terminal opened from it would land elsewhere.
+  if (tabStripActive && !(group && group.kind === 'sleep')) ordered.push(tabStripAddBtn);
+  // Move only what is out of place, so an unchanged strip costs no DOM writes.
+  ordered.forEach((el, i) => {
+    const at = tabStripEl.children[i];
+    if (at !== el) tabStripEl.insertBefore(el, at || null);
+  });
+  while (tabStripEl.children.length > ordered.length) tabStripEl.removeChild(tabStripEl.lastChild);
+}
+
+/**
+ * A project header clicked in the projects sidebar: show that project's strip and open the
+ * tab last used there (else its first awake tab). A project with no terminal is shown with
+ * an empty strip until the active tab moves.
+ */
+function selectStripGroup(key) {
+  const group = stripGroupsByKey.get(key);
+  if (!group) return;
+  const tabs = group.items.filter((s) => s && !s.splitOf);
+  const remembered = stripLastActiveByGroup.get(key);
+  const target = tabs.find((s) => s.id === remembered)
+    || tabs.find((s) => s.state !== 'sleeping')
+    || tabs[0];
+  if (!target) {
+    stripSelectedGroupKey = key;
+    stripSelectedAtActiveId = activeId;
+    renderTabs();
+    return;
+  }
+  stripSelectedGroupKey = '';
+  if (target.id !== activeId) {
+    activateTabLocally(target.id);
+    reconcileSplitPanes();
+    fitCurrentTerminal();
+  } else {
+    renderTabs();
+  }
+  focusMainPane();
 }
 
 let initialPushReceived = false;
@@ -10308,7 +10496,7 @@ async function bootstrapTerminalState() {
       // That must not suppress this corrective paint, or the sidebar stays blank until
       // the next host broadcast. When a push did render the list, the wraps are already
       // in the DOM and this is a no-op.
-      if (!initialPushReceived || tabsEl.querySelectorAll('.terminal-tab-wrap').length === 0) {
+      if (!initialPushReceived || !hasAnyTabWrap()) {
         renderTabs();
         syncTerminalPool(sessions, activeId);
       }

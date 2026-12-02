@@ -1,0 +1,185 @@
+/**
+ * The sidebar layout's terminal tab strip (`#terminalTabStrip`).
+ *
+ * With the sidebar layout the sidebar lists one header per project and the strip above the
+ * terminal holds the tabs of ONE project. These tests drive the real shipped
+ * `src/renderer/standalone.js` in the shared vm harness and pin:
+ *   1. the strip holds only the shown project's non-split tabs;
+ *   2. a header click switches the project and reopens the tab last used there;
+ *   3. "+" in a folder section mints the terminal through the folder path;
+ *   4. an active search puts the rows back in the sidebar;
+ *   5. a worker tab files under its Leader's project.
+ */
+import { describe, it } from 'node:test';
+import * as assert from 'node:assert/strict';
+import { loadStandalone, type FakeElement, type StandaloneHarness } from './standalone-harness';
+
+const flush = async (): Promise<void> => {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  setImmediate(resolve);
+  return promise;
+};
+
+const MANAGER_SIDEBAR_STATE = {
+  projectWindow: { owner: { kind: 'unassigned' }, title: 'Unassigned' },
+  terminalTabPrefs: { layout: 'sidebar', sidebarWidth: 240 },
+};
+
+async function loadManager(): Promise<StandaloneHarness> {
+  const harness = loadStandalone({ initialState: MANAGER_SIDEBAR_STATE });
+  await flush();
+  return harness;
+}
+
+const project = (id: string, folder: string) => ({
+  ownerKey: `project:${id}`,
+  folderKey: `e:\\work\\${folder}`,
+  folderLabel: folder,
+  folderPath: `E:\\Work\\${folder}`,
+});
+
+function seed(harness: StandaloneHarness, list: unknown[], active: string): void {
+  harness.setSessions(list);
+  harness.setActiveId(active);
+  harness.renderTabs();
+}
+
+const stripIds = (harness: StandaloneHarness): string[] =>
+  harness.tabStrip.querySelectorAll('.terminal-tab-wrap').map((el) => el.getAttribute('data-session-id') ?? '');
+
+const rowIds = (harness: StandaloneHarness): string[] =>
+  harness.tabsRoot.querySelectorAll('.terminal-tab-wrap').map((el) => el.getAttribute('data-session-id') ?? '');
+
+const header = (harness: StandaloneHarness, key: string): FakeElement => {
+  const found = harness.tabsRoot.querySelector(`.terminal-tab-category-header[data-category="${key}"]`);
+  assert.ok(found, `expected a header for ${key}`);
+  return found;
+};
+
+describe('Renderer terminal tab strip', () => {
+  it('holds only the shown project\'s non-split tabs, and the sidebar holds no rows', async () => {
+    const harness = await loadManager();
+    seed(harness, [
+      { id: 'a1', name: 'A1', state: 'running', ...project('pa', 'alpha') },
+      { id: 'a2', name: 'A2', state: 'running', ...project('pa', 'alpha') },
+      { id: 'a3', name: 'A2 split', splitOf: 'a2', state: 'running', ...project('pa', 'alpha') },
+      { id: 'b1', name: 'B1', state: 'running', ...project('pb', 'beta') },
+    ], 'a2');
+
+    assert.deepStrictEqual(stripIds(harness), ['a1', 'a2'], 'the active tab\'s project, without its split pane');
+    assert.deepStrictEqual(rowIds(harness), [], 'strip mode leaves no tab row in the sidebar');
+    assert.ok(harness.tabsRoot.classList.contains('is-strip-mode'));
+    assert.ok(harness.tabStrip.querySelector('.terminal-tab-strip-project'), 'the strip names its project');
+    assert.ok(harness.tabStrip.querySelector('.terminal-tab-strip-add'), 'and ends in the "+" button');
+    assert.strictEqual(header(harness, 'project:pa').querySelector('.terminal-tab-category-count')?.textContent, '2', 'the split pane is not counted');
+    assert.strictEqual(header(harness, 'project:pb').querySelector('.terminal-tab-category-count')?.textContent, '1');
+    assert.strictEqual(header(harness, 'project:pa').classList.contains('is-strip-selected'), true);
+    assert.strictEqual(header(harness, 'project:pb').classList.contains('is-strip-selected'), false);
+  });
+
+  it('switches project on a header click and reopens the tab last used there', async () => {
+    const harness = await loadManager();
+    seed(harness, [
+      { id: 'a1', name: 'A1', state: 'running', ...project('pa', 'alpha') },
+      { id: 'a2', name: 'A2', state: 'running', ...project('pa', 'alpha') },
+      { id: 'b1', name: 'B1', state: 'running', ...project('pb', 'beta') },
+    ], 'a2');
+
+    header(harness, 'project:pb').dispatch('click');
+    await flush();
+    assert.strictEqual(harness.getActiveId(), 'b1');
+    assert.deepStrictEqual(stripIds(harness), ['b1']);
+
+    // Back to the first project: its remembered tab (a2), not its first one (a1).
+    header(harness, 'project:pa').dispatch('click');
+    await flush();
+    assert.strictEqual(harness.getActiveId(), 'a2', 'the tab last active in the project comes back');
+    assert.deepStrictEqual(stripIds(harness), ['a1', 'a2']);
+  });
+
+  it('opens a terminal through the folder path when "+" is pressed in a folder section', async () => {
+    const harness = await loadManager();
+    const calls: unknown[][] = [];
+    harness.api.newTerminalInFolder = async (...args: unknown[]) => {
+      calls.push(args);
+      return { ok: true };
+    };
+    const folder = { folderKey: 'e:\\work\\loose', folderLabel: 'loose', folderPath: 'E:\\Work\\loose' };
+    seed(harness, [{ id: 'l1', name: 'Loose', state: 'running', ownerKey: 'agent:tab-9', ...folder }], 'l1');
+
+    const add = harness.tabStrip.querySelector('.terminal-tab-strip-add');
+    assert.ok(add);
+    add.dispatch('click');
+    await flush();
+    assert.deepStrictEqual(calls, [['E:\\Work\\loose']], 'the folder section mints the terminal in its own folder');
+  });
+
+  it('puts the rows back in the sidebar while a search runs, and the strip only points at them', async () => {
+    const harness = await loadManager();
+    seed(harness, [
+      { id: 'a1', name: 'Alpha one', state: 'running', ...project('pa', 'alpha') },
+      { id: 'b1', name: 'Beta one', state: 'running', ...project('pb', 'beta') },
+    ], 'a1');
+    assert.deepStrictEqual(rowIds(harness), []);
+
+    harness.assign("setTabSearchQuery('one')");
+    assert.deepStrictEqual(rowIds(harness).sort(), ['a1', 'b1'], 'matching rows are listed under their headers');
+    assert.deepStrictEqual(stripIds(harness), [], 'no tab is duplicated in the strip');
+    assert.strictEqual(harness.tabsRoot.classList.contains('is-strip-mode'), false);
+    assert.match(harness.tabStrip.querySelector('.terminal-tab-strip-hint')?.textContent ?? '', /Đang lọc/);
+    assert.strictEqual(harness.tabStrip.querySelector('.terminal-tab-strip-add'), null);
+
+    harness.assign("setTabSearchQuery('')");
+    assert.deepStrictEqual(rowIds(harness), [], 'clearing the query returns to the strip');
+    assert.deepStrictEqual(stripIds(harness), ['a1']);
+  });
+
+  it('files a worker tab under its Leader\'s project', async () => {
+    const harness = await loadManager();
+    seed(harness, [
+      { id: 'L1', name: 'Leader', state: 'running', leader: true, ...project('pa', 'alpha') },
+      { id: 'b1', name: 'B1', state: 'running', ...project('pb', 'beta') },
+      // The worker's own folder names another project; Main stamps who drives it.
+      { id: 'W1', name: 'Worker', state: 'running', workerOf: 'L1', ...project('pb', 'beta') },
+    ], 'L1');
+
+    assert.deepStrictEqual(stripIds(harness), ['L1', 'W1'], 'the worker is a tab of its Leader\'s project');
+    assert.strictEqual(header(harness, 'project:pa').querySelector('.terminal-tab-category-count')?.textContent, '2');
+    assert.strictEqual(header(harness, 'project:pb').querySelector('.terminal-tab-category-count')?.textContent, '1');
+  });
+
+  it('keeps the project on screen while the active id belongs to no drawn tab', async () => {
+    const harness = await loadManager();
+    seed(harness, [
+      { id: 'a1', name: 'A1', state: 'running', ...project('pa', 'alpha') },
+      { id: 'b1', name: 'B1', state: 'running', ...project('pb', 'beta') },
+      { id: 'b2', name: 'B2', state: 'running', ...project('pb', 'beta') },
+    ], 'b2');
+    assert.deepStrictEqual(stripIds(harness), ['b1', 'b2']);
+
+    // The active tab closed and Main has not named a successor yet.
+    harness.setSessions([
+      { id: 'a1', name: 'A1', state: 'running', ...project('pa', 'alpha') },
+      { id: 'b1', name: 'B1', state: 'running', ...project('pb', 'beta') },
+    ]);
+    harness.renderTabs();
+    assert.deepStrictEqual(stripIds(harness), ['b1'], 'the strip does not jump to the first project');
+    assert.strictEqual(header(harness, 'project:pb').classList.contains('is-strip-selected'), true);
+  });
+
+  it('marks the shown project as current instead of reporting a fold state it cannot change', async () => {
+    const harness = await loadManager();
+    seed(harness, [
+      { id: 'a1', name: 'Alpha one', state: 'running', ...project('pa', 'alpha') },
+      { id: 'b1', name: 'Beta one', state: 'running', ...project('pb', 'beta') },
+    ], 'a1');
+    assert.strictEqual(header(harness, 'project:pa').getAttribute('aria-current'), 'true');
+    assert.strictEqual(header(harness, 'project:pb').getAttribute('aria-current'), null);
+    assert.strictEqual(header(harness, 'project:pa').getAttribute('aria-expanded'), null);
+
+    // A search lists rows under foldable headers again.
+    harness.assign("setTabSearchQuery('one')");
+    assert.strictEqual(header(harness, 'project:pa').getAttribute('aria-expanded'), 'true');
+    assert.strictEqual(header(harness, 'project:pa').getAttribute('aria-current'), null);
+  });
+});

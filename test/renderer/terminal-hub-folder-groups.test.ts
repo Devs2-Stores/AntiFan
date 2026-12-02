@@ -241,7 +241,7 @@ describe('hub idle project sections', () => {
   const headerFor = (harness: StandaloneHarness, id: string) =>
     folderHeaders(harness).find((h) => (h.querySelector('.terminal-tab-category-label')?.textContent) === id);
 
-  it('keeps a parked row in its project and folds an all-sleeping project to one line', async () => {
+  it('keeps a parked row in its project and marks an all-sleeping project idle', async () => {
     const harness = await loadManagerSidebar();
     seed(harness, [row('live', 'running', 'x', 'p1'), row('nap-1', 'sleeping', 'y', 'p2'), row('nap-2', 'sleeping', 'y', 'p2')], 'live');
     harness.renderTabs();
@@ -253,47 +253,46 @@ describe('hub idle project sections', () => {
     );
     const idle = headerFor(harness, 'y');
     assert.ok(idle, 'the idle project keeps its own section');
-    assert.strictEqual(idle.getAttribute('aria-expanded'), 'false', 'an all-sleeping project starts folded');
+    assert.strictEqual(idle.classList.contains('is-group-idle'), true, 'an all-sleeping project is marked idle');
     assert.match(idle.querySelector('.terminal-tab-category-run-counts')?.textContent ?? '', /☾ 2/);
     assert.strictEqual(wrapOf(harness, 'nap-1')?.classList.contains('is-category-collapsed'), true);
-    assert.strictEqual(headerFor(harness, 'x')?.getAttribute('aria-expanded'), 'true', 'a live project stays open');
+    assert.strictEqual(headerFor(harness, 'x')?.classList.contains('is-group-idle'), false, 'a live project is not idle');
 
     // Opening it is session state only: nothing derived leaks into the persisted folds.
     idle.dispatch('click');
     await flush();
-    assert.strictEqual(headerFor(harness, 'y')?.getAttribute('aria-expanded'), 'true');
+    assert.strictEqual(headerFor(harness, 'y')?.classList.contains('is-group-idle'), false, 'the shown project is never idle');
     assert.strictEqual(wrapOf(harness, 'nap-1')?.classList.contains('is-category-collapsed'), false);
     const persisted = lastArgs(harness, 'setTerminalTabPrefs')?.[0] as { collapsedCategories?: string[] } | undefined;
     assert.ok(!persisted?.collapsedCategories?.length, 'a derived fold is never written to prefs');
 
-    // Once a terminal wakes the section is live; when it sleeps again it folds again.
+    // Once a terminal wakes the section is live; when it sleeps again it is idle again.
     harness.setSessions([row('live', 'running', 'x', 'p1'), row('nap-1', 'running', 'y', 'p2'), row('nap-2', 'sleeping', 'y', 'p2')]);
     harness.renderTabs();
-    assert.strictEqual(headerFor(harness, 'y')?.getAttribute('aria-expanded'), 'true');
+    assert.strictEqual(headerFor(harness, 'y')?.classList.contains('is-group-idle'), false);
     harness.setSessions([row('live', 'running', 'x', 'p1'), row('nap-1', 'sleeping', 'y', 'p2'), row('nap-2', 'sleeping', 'y', 'p2')]);
     harness.renderTabs();
-    assert.strictEqual(headerFor(harness, 'y')?.getAttribute('aria-expanded'), 'false');
+    assert.strictEqual(headerFor(harness, 'y')?.classList.contains('is-group-idle'), true);
   });
 
-  it('never folds the section holding the active tab', async () => {
+  it('never marks idle the section holding the active tab', async () => {
     const harness = await loadManagerSidebar();
     seed(harness, [row('live', 'running', 'x', 'p1'), row('nap-1', 'sleeping', 'y', 'p2')], 'nap-1');
     harness.renderTabs();
-    assert.strictEqual(headerFor(harness, 'y')?.getAttribute('aria-expanded'), 'true');
+    assert.strictEqual(headerFor(harness, 'y')?.classList.contains('is-group-idle'), false);
     assert.strictEqual(wrapOf(harness, 'nap-1')?.classList.contains('is-category-collapsed'), false);
 
-    // A section the user opened by hand, then worked in, folds again once they leave it.
+    // Leaving it makes it idle; picking it again opens its tab and it is live once more.
     harness.setActiveId('live');
     harness.renderTabs();
-    assert.strictEqual(headerFor(harness, 'y')?.getAttribute('aria-expanded'), 'false', 'leaving the active tab folds it');
+    assert.strictEqual(headerFor(harness, 'y')?.classList.contains('is-group-idle'), true, 'leaving the active tab marks it idle');
     headerFor(harness, 'y')!.dispatch('click');
     await flush();
-    assert.strictEqual(headerFor(harness, 'y')?.getAttribute('aria-expanded'), 'true', 'opened by hand');
-    harness.setActiveId('nap-1');
-    harness.renderTabs();
+    assert.strictEqual(harness.getActiveId(), 'nap-1');
+    assert.strictEqual(headerFor(harness, 'y')?.classList.contains('is-group-idle'), false, 'picked again');
     harness.setActiveId('live');
     harness.renderTabs();
-    assert.strictEqual(headerFor(harness, 'y')?.getAttribute('aria-expanded'), 'false', 'no stale hand-open survives the active spell');
+    assert.strictEqual(headerFor(harness, 'y')?.classList.contains('is-group-idle'), true, 'idle again once left');
   });
 });
 

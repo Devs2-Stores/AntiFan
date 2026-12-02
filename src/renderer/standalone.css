@@ -1602,7 +1602,8 @@ button {
      below that splits 45/55 so neither pane vanishes. A 700px view still honors the full 140–400px
      drag range (100% - 205px is 471px there). */
   grid-template-columns: minmax(0, min(var(--term-sidebar-w, 220px), max(45%, calc(100% - 205px)))) 5px minmax(0, 1fr);
-  grid-template-rows: auto minmax(0, 1fr);
+  /* Row 2 is the per-project terminal tab strip over the terminal; the sidebar spans both. */
+  grid-template-rows: auto auto minmax(0, 1fr);
   gap: 8px 0;
 }
 
@@ -1613,7 +1614,7 @@ button {
 
 .standalone.tabs-sidebar > .controls {
   grid-column: 1;
-  grid-row: 2;
+  grid-row: 2 / span 2;
   min-height: 0;
   overflow: hidden;
 }
@@ -1621,13 +1622,102 @@ button {
 .standalone.tabs-sidebar > .tabs-sidebar-resizer {
   display: block;
   grid-column: 2;
-  grid-row: 2;
+  grid-row: 2 / span 2;
 }
 
 .standalone.tabs-sidebar > #terminal {
   grid-column: 3;
-  grid-row: 2;
+  grid-row: 3;
   min-width: 0;
+}
+
+/* The strip only exists beside the projects sidebar; the horizontal layout keeps its tabs
+   in #terminalTabs. One row that scrolls sideways, never wraps, so the terminal below
+   never moves when a tab opens or closes. */
+.terminal-tab-strip {
+  display: none;
+}
+
+.standalone.tabs-sidebar > .terminal-tab-strip {
+  display: flex;
+  grid-column: 3;
+  grid-row: 2;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 5px;
+  min-width: 0;
+  min-height: 28px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
+  padding: 0 4px 2px 8px;
+}
+
+.standalone.tabs-sidebar > .terminal-tab-strip > .terminal-tab-wrap {
+  max-width: 220px;
+}
+
+.terminal-tab-strip-project {
+  flex: 0 1 auto;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .02em;
+  color: #94a3b8;
+  padding-right: 4px;
+}
+
+.terminal-tab-strip-hint {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: #64748b;
+  white-space: nowrap;
+}
+
+.terminal-tab-strip-add {
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.03);
+  color: #94a3b8;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.terminal-tab-strip-add:hover,
+.terminal-tab-strip-add:focus-visible {
+  color: #f0f9ff;
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.12);
+}
+
+/* In strip mode a project header selects the project instead of folding it, so the fold
+   arrow has nothing to say; the count tells how many terminals the strip will show. */
+.standalone.tabs-sidebar #terminalTabs.is-strip-mode .terminal-tab-category-toggle {
+  visibility: hidden;
+}
+
+.terminal-tab-category-count {
+  flex: 0 0 auto;
+  font-size: 10px;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+}
+
+.terminal-tab-category-count:empty {
+  display: none;
+}
+
+.standalone.tabs-sidebar .terminal-tab-category-header.is-strip-selected {
+  background: rgba(56, 189, 248, 0.1);
+  box-shadow: inset 2px 0 0 #38bdf8;
 }
 
 /* Keep popovers as overlays so they never become grid items */
