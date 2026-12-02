@@ -11,7 +11,6 @@
  */
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { availableParallelism } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -395,7 +394,8 @@ export function executePlan(plan, { root, out, jobs, run = defaultRun, log = con
 }
 
 function resolveTsc(root) {
-  return createRequire(join(root, 'package.json')).resolve('typescript/bin/tsc');
+  // The gate (not raw tsc) caps concurrent compiles machine-wide; it resolves typescript itself.
+  return join(root, 'scripts', 'tsc-gate.mjs');
 }
 
 export function parseArgs(argv) {

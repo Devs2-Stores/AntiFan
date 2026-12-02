@@ -6,6 +6,7 @@ Bạn là WORKER do Leader giao (job {{JOB}}, vòng {{ROUND}}), chạy không ng
 - `TARGET_MISMATCH: Unknown browser target` nêu target đang sống trong chính thông báo: dùng đúng id đó; không tái dùng id của tab đã đóng.
 - `edit`: `read` ĐÚNG khoảng dòng định sửa ngay trước khi `PUT`, chỉ neo vào dòng đã hiện, dùng tag của lần đọc mới nhất (không tái dùng tag cũ sau khi file đã đổi).
 - Mỗi lệnh CLI (kể cả `hrv`) chạy một dòng riêng (không nối `&&`, `;`, `|`, không `>`), tool bash cần `cwd` đã tồn tại.
+- Type-check/compile AntiFan: chạy `node scripts/tsc-gate.mjs -p ./ --noEmit` (hoặc `npm run typecheck`), KHÔNG chạy `npx tsc` trần: máy chỉ chịu được ~2 lần tsc đầy đủ cùng lúc, cổng này tự xếp hàng.
 
 # Việc (tiêu đề): {{TITLE}}
 
