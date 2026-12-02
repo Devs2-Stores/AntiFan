@@ -149,6 +149,19 @@ function cloneAuthoritySnapshot(auth: MainResolvedAuthority): MainResolvedAuthor
 // after a restart.
 const RENEWAL_PERSIST_THRESHOLD_MS = 60_000;
 export const ATTACHMENT_SUSPENDED_GRACE_MS = 10_000;
+/**
+ * Verifiers of attachment secrets this installation minted and has since retired, kept next to the
+ * journal across restarts. A restart drops every attachment of the previous runtime (`initialize`)
+ * and a later compaction erases their frames, yet the terminal agents holding those secrets outlive
+ * the restart and present them again on their next call, possibly several restarts later. The bridge
+ * refuses such a secret either way; the ledger only lets it tell that refusal (the designed re-pair
+ * signal) apart from a credential it never issued. It authorizes nothing.
+ */
+const RETIRED_SECRET_LEDGER_FILE = 'retired-attachment-secrets-v1.json';
+/** A surviving agent can stay idle for days between calls; a verifier retired longer ago is forgotten. */
+const RETIRED_SECRET_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+/** Newest retired verifiers kept when restarts retire more than this within the retention window. */
+const RETIRED_SECRET_LIMIT = 4096;
 
 export class AttachmentRegistry {
   private readonly records = new Map<string, ExecutionAttachmentRecord>();
@@ -184,6 +197,8 @@ export class AttachmentRegistry {
    * survives restart; the next live renewal re-stamps it.
    */
   private readonly connectionIndex = new Map<string, Set<string>>();
+  /** Retired secret verifier -> when it was first retired (see `RETIRED_SECRET_LEDGER_FILE`). */
+  private readonly retiredSecretVerifiers = new Map<string, number>();
   /**
    * Project scope the composition root measures for a terminal session, used to
    * re-check an attachment minted from a terminal (`originTerminalSessionId`)
@@ -378,6 +393,9 @@ export class AttachmentRegistry {
   }
   public async initialize(currentRuntimeId?: string): Promise<void> {
     if (!this.dataRoot) return;
+    const now = Date.now();
+    const ledgerPath = path.join(this.dataRoot, RETIRED_SECRET_LEDGER_FILE);
+    await this.loadRetiredSecretLedger(ledgerPath, now);
     const filePath = path.join(this.dataRoot, 'attachments-v1.jsonl');
     try {
       await fs.promises.access(filePath);
@@ -390,6 +408,7 @@ export class AttachmentRegistry {
     let processed = 0;
     let foreignRuntimeRecords = 0;
     const foreignRuntimeIds = new Set<string>();
+    let retiredSecretsAdded = false;
     for (const line of lines) {
       if (++processed % 200 === 0) {
         const { promise, resolve } = Promise.withResolvers<void>();
@@ -426,6 +445,12 @@ export class AttachmentRegistry {
         if (currentRuntimeId && leaseRuntimeId && leaseRuntimeId !== currentRuntimeId) {
           foreignRuntimeRecords++;
           foreignRuntimeIds.add(leaseRuntimeId);
+          // Its owner still holds the secret and presents it once more after the restart; the
+          // ledger is what tells that refusal apart from a stranger's once compaction erases this frame.
+          if (!this.retiredSecretVerifiers.has(rec.secretHash)) {
+            this.retiredSecretVerifiers.set(rec.secretHash, now);
+            retiredSecretsAdded = true;
+          }
           continue;
         }
         if (Array.isArray(frame.revisions)) {
@@ -488,8 +513,52 @@ export class AttachmentRegistry {
           `${currentRuntimeId}. Their owners re-pair through the bridge's 4001 path.`
       );
     }
+    // Persisted before compaction erases the dropped frames: the ledger is then their only trace.
+    if (retiredSecretsAdded) await this.persistRetiredSecretLedger(ledgerPath);
     if (lines.length > Math.max(100, this.records.size * 1.5)) {
       await this.compactAttachmentsUnlocked();
+    }
+  }
+
+  /**
+   * Loads the retired-secret ledger, forgetting verifiers past retention. Absent or unreadable, it
+   * starts empty: it only attributes refusals, so losing it costs one restart's worth of refusals
+   * read as failures, never access.
+   */
+  private async loadRetiredSecretLedger(ledgerPath: string, now: number): Promise<void> {
+    let ledger: { formatVersion?: unknown; retired?: unknown } | null;
+    try {
+      ledger = JSON.parse(await fs.promises.readFile(ledgerPath, 'utf8'));
+    } catch {
+      return;
+    }
+    if (ledger?.formatVersion !== 1 || !ledger.retired || typeof ledger.retired !== 'object') return;
+    for (const [verifier, retiredAt] of Object.entries(ledger.retired)) {
+      if (typeof retiredAt === 'number' && now - retiredAt < RETIRED_SECRET_RETENTION_MS) {
+        this.retiredSecretVerifiers.set(verifier, retiredAt);
+      }
+    }
+  }
+
+  private async persistRetiredSecretLedger(ledgerPath: string): Promise<void> {
+    const excess = this.retiredSecretVerifiers.size - RETIRED_SECRET_LIMIT;
+    if (excess > 0) {
+      const oldestFirst = [...this.retiredSecretVerifiers].sort((a, b) => a[1] - b[1]);
+      for (const [verifier] of oldestFirst.slice(0, excess)) this.retiredSecretVerifiers.delete(verifier);
+    }
+    const tempFile = `${ledgerPath}.tmp-${Date.now()}`;
+    try {
+      await fs.promises.writeFile(
+        tempFile,
+        JSON.stringify({ formatVersion: 1, retired: Object.fromEntries(this.retiredSecretVerifiers) }),
+        'utf8'
+      );
+      await fs.promises.rename(tempFile, ledgerPath);
+    } catch (err) {
+      try {
+        await fs.promises.unlink(tempFile);
+      } catch {}
+      console.warn('[AttachmentRegistry] Retired-secret ledger write failed:', err);
     }
   }
 
@@ -1441,21 +1510,43 @@ export class AttachmentRegistry {
     return this.records.get(attachmentId);
   }
 
+  /** Whether a socket or HTTP request presenting this record's secret is admitted now. */
+  private admitsConnection(record: ExecutionAttachmentRecord, now: number): boolean {
+    const allowedState =
+      record.state === 'active' ||
+      (record.state === 'suspended' && this.isWithinSuspendedGrace(record.id, now));
+    return allowedState && now <= record.expiresAt;
+  }
+
   verifyConnectionToken(token: string): string | null {
     if (!token || typeof token !== 'string') return null;
     const now = Date.now();
     for (const record of this.records.values()) {
-      const allowedState =
-        record.state === 'active' ||
-        (record.state === 'suspended' && this.isWithinSuspendedGrace(record.id, now));
-      if (allowedState && now <= record.expiresAt) {
-        if (verifySecret(token, record.secretHash)) {
-          return record.id;
-        }
+      if (this.admitsConnection(record, now) && verifySecret(token, record.secretHash)) {
+        return record.id;
       }
     }
     return null;
   }
+
+  /**
+   * The verifier of `token` when it is the secret of an attachment this installation minted and no
+   * longer admits: retired with a previous runtime, revoked, expired, or past its suspended grace.
+   * `null` for a secret still admitted or never minted here. Refusing a lapsed secret is the designed
+   * re-pair signal to a client that outlived its authority (a terminal agent surviving an app
+   * restart), not a stranger at the door; the bridge uses this to keep the two apart.
+   */
+  lapsedAttachmentVerifier(token: string): string | null {
+    if (!token) return null;
+    const verifier = hashSecret(token);
+    if (this.retiredSecretVerifiers.has(verifier)) return verifier;
+    const now = Date.now();
+    for (const record of this.records.values()) {
+      if (record.secretHash === verifier) return this.admitsConnection(record, now) ? null : verifier;
+    }
+    return null;
+  }
+
   verifyAttachmentSecret(attachmentId: string, secret: string): boolean {
     if (!attachmentId || typeof attachmentId !== 'string' || !secret || typeof secret !== 'string') return false;
     const now = Date.now();

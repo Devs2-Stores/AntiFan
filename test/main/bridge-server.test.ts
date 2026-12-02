@@ -17,7 +17,7 @@ import { NativeTabHost } from '../../src/main/browser/native-tab-host';
 import { ControlPlaneRuntime } from '../../src/main/control-plane/control-plane-runtime';
 import { AttachmentRegistry, type PageCloseAdmission } from '../../src/main/run/attachment-registry';
 import { BRIDGE_FAILURE_RECENCY_MS, subscribeBridgeHealth } from '../../src/main/bridge/bridge-health';
-import { CONTROL_PLANE_DEFAULT_PROJECT_ID, CONTROL_PLANE_DEFAULT_WORKSPACE_ID, makeControlPlaneId } from '../../src/shared/control-plane-contracts';
+import { CONTROL_PLANE_DEFAULT_PROJECT_ID, CONTROL_PLANE_DEFAULT_WORKSPACE_ID, issueRuntimeLease, makeControlPlaneId } from '../../src/shared/control-plane-contracts';
 import { hasProtectedFileDacl, resolveCurrentUserSid } from '../../src/main/security/windows-acl';
 // Mock NativeTabHost for pure isolated bridge test
 class MockTabHost extends EventEmitter {
@@ -1554,6 +1554,7 @@ describe('Bridge failure ledger, derived health, and record publish', () => {
 
   interface TestBridgeSurface {
     lastFailure: { code: string; message: string; at: number } | null;
+    lapsedSecretFirstRefusedAt: Map<string, number>;
     listening: boolean;
     healthTimer: NodeJS.Timeout | null;
     startedAt: number;
@@ -1848,6 +1849,60 @@ describe('Bridge failure ledger, derived health, and record publish', () => {
         assert.strictEqual(ledger.lastFailure?.code, 'CLIENT_SOCKET_ERROR');
         assert.strictEqual(server.getStatus().clientCount, 0, 'the dead socket leaves the client set');
         ws.close();
+      } finally {
+        server.dispose();
+      }
+    });
+  });
+
+  it('lets an agent that outlived a restart re-pair without reporting the bridge degraded', async () => {
+    await withIsolatedRoots(async ({ dataRoot }) => {
+      const projectId = makeControlPlaneId('project');
+      const workspaceId = makeControlPlaneId('workspace');
+      // The agent paired with the previous process and still holds that secret.
+      const previousProcess = new AttachmentRegistry(undefined, dataRoot);
+      await previousProcess.initialize();
+      const lease = issueRuntimeLease(projectId, workspaceId, 3_600_000, 1);
+      const { launch } = await previousProcess.issueAttachment(
+        makeControlPlaneId('run'),
+        makeControlPlaneId('attempt'),
+        projectId,
+        workspaceId,
+        { backendId: 'cli', lease, leaseToken: lease.token, ttlMs: 3_600_000 }
+      );
+      const restarted = new AttachmentRegistry(undefined, dataRoot);
+      await restarted.initialize(issueRuntimeLease(projectId, workspaceId, 3_600_000, 1).runtimeId);
+
+      const mockHost = new MockTabHost() as unknown as NativeTabHost;
+      const server = new BridgeServer(mockHost, 0, true, undefined, undefined, restarted);
+      try {
+        const port = await server.start();
+        const ledger = surface(server);
+        const heldSecret = { Authorization: `Bearer ${launch.secret}`, 'x-antifan-attachment-secret': launch.secret };
+
+        const refused = await openRefusedSocket(port, { headers: heldSecret });
+        assert.strictEqual(refused.code, 4001, 'the holder is still told to re-pair');
+        const artifact = await fetch(`http://127.0.0.1:${port}/api/artifacts/art-1`, {
+          headers: { 'x-antifan-attachment-secret': launch.secret },
+        });
+        assert.strictEqual(artifact.status, 401);
+        assert.strictEqual(server.getStatus().lastFailure, undefined, 'the re-pair signal is not a bridge failure');
+        assert.strictEqual(server.getStatus().health, 'listening');
+
+        const stranger = await openRefusedSocket(port, { headers: { Authorization: 'Bearer never-minted' } });
+        assert.strictEqual(stranger.code, 4001);
+        assert.strictEqual(server.getStatus().lastFailure?.code, 'WS_AUTH_REFUSED', 'a secret never minted here still counts');
+        ledger.lastFailure = null;
+
+        // Still presenting the same secret five minutes after its first refusal: it never re-paired.
+        for (const [verifier, at] of ledger.lapsedSecretFirstRefusedAt) {
+          ledger.lapsedSecretFirstRefusedAt.set(verifier, at - 5 * 60_000 - 1);
+        }
+        const overstayed = await openRefusedSocket(port, { headers: heldSecret });
+        assert.strictEqual(overstayed.code, 4001);
+        assert.strictEqual(server.getStatus().lastFailure?.code, 'WS_AUTH_REFUSED');
+        assert.strictEqual(server.getStatus().lastFailure?.message, 'retired attachment secret still presented after its re-pair window');
+        assert.strictEqual(server.getStatus().health, 'degraded');
       } finally {
         server.dispose();
       }

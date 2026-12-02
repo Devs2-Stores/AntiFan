@@ -112,6 +112,43 @@ describe('Attachment runtime scoping', () => {
     );
   });
 
+  it('recognises a secret a restart retired, after compaction erased its frame and across later restarts', async () => {
+    const minting = new AttachmentRegistry(undefined, tmpDir);
+    await minting.initialize();
+    const retired = await mint(minting, 'cli');
+    const leaseArgs = [retired.projectId, retired.workspaceId, 3_600_000, 1] as const;
+
+    const restarted = new AttachmentRegistry(undefined, tmpDir);
+    await restarted.initialize(issueRuntimeLease(...leaseArgs).runtimeId);
+    assert.strictEqual(restarted.verifyConnectionToken(retired.launch.secret), null, 'the retired secret is refused');
+    assert.ok(restarted.lapsedAttachmentVerifier(retired.launch.secret), 'its refusal is the re-pair signal');
+    assert.strictEqual(restarted.lapsedAttachmentVerifier('never-minted-secret'), null, 'a secret never minted here is not');
+
+    await restarted.compact();
+    assert.ok(
+      !fs.readFileSync(path.join(tmpDir, 'attachments-v1.jsonl'), 'utf8').includes(retired.launch.attachmentId),
+      'compaction erased the retired frame'
+    );
+    const restartedAgain = new AttachmentRegistry(undefined, tmpDir);
+    await restartedAgain.initialize(issueRuntimeLease(...leaseArgs).runtimeId);
+    assert.ok(
+      restartedAgain.lapsedAttachmentVerifier(retired.launch.secret),
+      'a holder that wakes only after a later restart is still recognised'
+    );
+  });
+
+  it('never reports an admitted secret as lapsed, and does once it is revoked', async () => {
+    const registry = new AttachmentRegistry(undefined, tmpDir);
+    await registry.initialize();
+    const { launch } = await mint(registry, 'cli');
+    assert.strictEqual(registry.verifyConnectionToken(launch.secret), launch.attachmentId);
+    assert.strictEqual(registry.lapsedAttachmentVerifier(launch.secret), null, 'a live secret is admitted, not lapsed');
+
+    await registry.revokeAttachment(launch.attachmentId);
+    assert.strictEqual(registry.verifyConnectionToken(launch.secret), null);
+    assert.ok(registry.lapsedAttachmentVerifier(launch.secret), 'a revoked secret sends its holder to re-pair');
+  });
+
   it('renews a pair-minted attachment whose attempt the registry does not track', async () => {
     // The bridge mints pairing attachments with a run/attempt pair RunService never
     // registers, so the lineage delegate answers `undefined` for them — the same
