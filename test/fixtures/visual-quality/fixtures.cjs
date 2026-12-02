@@ -12,6 +12,7 @@
 // scanOptions:    extra VisualQualityScanOptions for this fixture (for example timedWidgetWaitMs).
 // expect.truncatedMatch: some stats.truncatedReasons entry must match this RegExp on every viewport.
 // expect.noTimedWait: the scan must not wait for a timed popup (stats.timedWidgets absent).
+// expect.critical: these ruleIds must be reported with severity 'critical' on expect.viewports.
 
 const page = (body, head = '') => `<!doctype html><html lang="vi"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -25,6 +26,15 @@ const IMG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kA
 const kit = (name) => require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'visual-qa', 'kit', `${name}.html`), 'utf8');
 // Fixtures flagged `thresholds: true` are scanned with test/fixtures/visual-quality/thresholds.json.
 const OPEN_PANEL = '<script>document.querySelector("[data-action=open-panel]").click()</script>';
+// <img data-paint="WxH"> gets a canvas-painted PNG of exactly W x H file pixels and
+// data-paint-srcset="WxH 2x" the same as a srcset candidate, so no binary sits in the corpus.
+const PAINT = `<script>(() => {
+  const png = (spec) => { const [w, h] = spec.split('x').map(Number); const c = document.createElement('canvas'); c.width = w; c.height = h; const g = c.getContext('2d'); const grad = g.createLinearGradient(0, 0, w, h); grad.addColorStop(0, '#c33'); grad.addColorStop(1, '#36c'); g.fillStyle = grad; g.fillRect(0, 0, w, h); return c.toDataURL('image/png'); };
+  document.querySelectorAll('img[data-paint]').forEach((img) => { img.src = png(img.dataset.paint); });
+  document.querySelectorAll('img[data-paint-srcset]').forEach((img) => { const [size, density] = img.dataset.paintSrcset.split(' '); img.srcset = png(size) + ' ' + density; });
+})()</script>`;
+// A 400px content image: 400x200 at desktop, 327x163.5 at the 375px mobile viewport (DPR 2).
+const paintedImage = (img) => page(`<main><h1>Bộ sưu tập</h1>${img}</main>${PAINT}`, 'main{padding:24px}img{display:block;width:100%;max-width:400px;height:auto}');
 
 module.exports = [
   {
@@ -277,12 +287,27 @@ module.exports = [
   { id: 'input-height-band-bad', thresholds: true, html: kit('input-height-band-bad'), expect: { rules: ['input-height-band'] } },
   { id: 'input-height-band-good', thresholds: true, html: kit('input-height-band-good'), expect: { control: true } },
   { id: 'input-height-band-custom-band-good', thresholds: { inputHeightBandPx: 16 }, html: kit('input-height-band-bad'), expect: { absent: ['input-height-band'] } },
-  { id: 'image-crop-bad', scanner: 'image-frame', html: kit('image-crop-bad'), expect: { rules: ['image-crop'], absent: ['image-low-res'] } },
+  { id: 'image-crop-bad', scanner: 'image-frame', html: kit('image-crop-bad'), expect: { rules: ['image-crop'], absentBy: { desktop: ['image-low-res'] } } },
   { id: 'image-crop-good', scanner: 'image-frame', html: kit('image-crop-good'), expect: { control: true } },
-  { id: 'image-low-res-bad', scanner: 'image-frame', html: kit('image-crop-good').replace('width:240px;height:120px', 'width:320px;height:160px'), expect: { rules: ['image-low-res'], absent: ['image-crop'] } },
-  { id: 'image-distorted-bad', scanner: 'image-frame', html: kit('image-crop-good').replace('height:120px;object-fit:cover', 'height:240px'), expect: { rules: ['image-distorted'], absent: ['image-crop', 'image-low-res'] } },
+  // A 400x200 file in a 320x160 box is sharp at DPR 1 and 1.6x upscaled on a DPR 2 phone.
+  { id: 'image-low-res-bad', scanner: 'image-frame', html: kit('image-crop-good').replace('width:240px;height:120px', 'width:320px;height:160px'), expect: { rules: ['image-low-res'], viewports: ['mobile'], absent: ['image-crop'], absentBy: { desktop: ['image-low-res'] } } },
+  { id: 'image-distorted-bad', scanner: 'image-frame', html: kit('image-crop-good').replace('height:120px;object-fit:cover', 'height:240px'), expect: { rules: ['image-distorted'], absent: ['image-crop'], absentBy: { desktop: ['image-low-res'] } } },
   { id: 'image-distorted-good', scanner: 'image-frame', html: kit('image-crop-good').replace('object-fit:cover', ''), expect: { control: true } },
   { id: 'image-distorted-contain-good', scanner: 'image-frame', html: kit('image-crop-good').replace('height:120px;object-fit:cover', 'height:240px;object-fit:contain'), expect: { control: true } },
+  // A 200px file stretched over a 400px box: 2x at DPR 1, 3.3x on the DPR 2 phone.
+  { id: 'image-low-res-upscaled-bad', scanner: 'image-frame', html: paintedImage('<img data-paint="200x100" alt="Sofa">'), expect: { rules: ['image-low-res'], critical: ['image-low-res'] } },
+  { id: 'image-low-res-sharp-good', scanner: 'image-frame', html: paintedImage('<img data-paint="800x400" alt="Sofa">'), expect: { control: true } },
+  // The S2 Archi Studio search card: a 160x120 `_compact` file covering a 215x286 box (2.38x).
+  { id: 'image-low-res-cover-card-bad', scanner: 'image-frame', html: paintedImage('<img data-paint="160x120" alt="Quán cà phê" style="width:215px;height:286px;object-fit:cover">'), expect: { rules: ['image-low-res', 'image-crop'], critical: ['image-low-res'] } },
+  // naturalWidth of a 2x candidate is half its file: the 400px file fills the 400px box at DPR 1.
+  { id: 'image-low-res-srcset-density', scanner: 'image-frame', html: paintedImage('<img data-paint-srcset="400x200 2x" alt="Sofa">'), expect: { rules: ['image-low-res'], viewports: ['mobile'], absentBy: { desktop: ['image-low-res'] } } },
+  {
+    // A lazy loader's 40x20 stand-in and a native lazy image that never loads are pending, not blurry.
+    id: 'image-low-res-lazy-pending-good',
+    scanner: 'image-frame',
+    html: paintedImage('<img class="lazyload" data-paint="40x20" data-src="https://example.invalid/sofa_2048x2048.jpg" alt="Sofa"><img loading="lazy" src="https://example.invalid/sofa.jpg" alt="Ghế" style="width:400px;height:200px">'),
+    expect: { control: true },
+  },
   { id: 'registry-rules-unmeasured-without-thresholds', html: kit('min-font-size-bad'), expect: { absent: ['font-below-min', 'title-scale', 'input-height-band'], measuredRules: ['contrast-low'], unmeasuredRules: ['font-below-min', 'control-height-band', 'wrapped-label', 'icon-stroke-mismatch', 'overlay-fit', 'title-scale', 'input-height-band'] } },
   { id: 'registry-rules-measured-with-thresholds', thresholds: true, html: kit('page-good'), expect: { control: true, measuredRules: ['contrast-low', 'font-below-min', 'control-height-band', 'wrapped-label', 'icon-stroke-mismatch', 'overlay-fit', 'title-scale', 'input-height-band'] } },
   {
