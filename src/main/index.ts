@@ -843,14 +843,16 @@ const shellsAwaitingFirstPaint = new WeakSet<ProjectWindowShell>();
  * never presented, so a window an agent reopened that way stays off-screen until someone opens it.
  */
 function shellIsOnScreen(shell: ProjectWindowShell): boolean {
-  // A project that shows in the Terminal Manager is on screen exactly when the manager is.
+  const win = shell.window;
+  if (!win.isDestroyed() && (win.isVisible() || win.isMinimized() || shellsAwaitingFirstPaint.has(shell))) {
+    return true;
+  }
+  // A project that shows in the Terminal Manager is on screen when the manager is.
   if (isDockPreferred(shell)) {
     const manager = managerShell();
     return Boolean(manager && !manager.window.isDestroyed() && (manager.window.isVisible() || manager.window.isMinimized()));
   }
-  const win = shell.window;
-  if (win.isDestroyed()) return false;
-  return win.isVisible() || win.isMinimized() || shellsAwaitingFirstPaint.has(shell);
+  return false;
 }
 
 /** The icon this build ships, resolved once for every window. */
@@ -2408,7 +2410,7 @@ async function ensureProjectWindow(
   // A host may be a test double, so the presenter is attached through an optional call.
   host.setUnfocusedWindowPresenter?.(() => presentShellUnfocused(shell));
   // A dock-preferred project is shown by the manager only: captures lend it the manager window, never its own.
-  shell.setDockLender(() => (isDockPreferred(shell) ? managerShell() : undefined));
+  shell.setDockLender?.(() => (isDockPreferred(shell) ? managerShell() : undefined));
   host.setStateFlushListener?.(schedulePushProjectWebState);
   // The reservation table, before the host can restore or create a single page: a tab
   // created inside an async close window would otherwise exist for exactly as long as it

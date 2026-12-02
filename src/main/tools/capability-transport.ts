@@ -494,7 +494,13 @@ export class CapabilityTransportAdapter {
       authResult = this.attachmentRegistry.authenticateLineage(
         intent.attachmentId,
         intent.attachmentSecret,
-        { authorityRevision: intent.authorityRevision }
+        {
+          authorityRevision: intent.authorityRevision,
+          // Historical receipt replay runs before validateLiveExecution, so an expired attachment
+          // must still pass lineage auth when a ledger replay is possible; new un-cached calls
+          // are then refused with ATTACHMENT_STALE by validateLiveExecution.
+          allowExpired: Boolean(this.ledger && intent.idempotencyKey),
+        }
       );
     } catch (err) {
       const typed = err as { code?: string; message?: string; details?: unknown };
@@ -1669,20 +1675,22 @@ export class CapabilityTransportAdapter {
       const boundTabOnError = effectiveBoundTabId;
       const boundGenOnError = effectiveBoundGen;
       const boundUrlOnError = effectiveBoundUrl;
-      const liveUrlOnError = boundTabOnError ? this.resolveLiveTabUrl(boundTabOnError) : undefined;
-      const resyncedRevision =
-        shouldResyncOnError &&
-        !intentCarriesSnapshotRef(intent.params) &&
-        (intent.name === 'anti.qa.batch_matrix'
-          ? isSameDocumentOrigin(boundUrlOnError, liveUrlOnError)
-          : isSameDocumentOriginAndUrl(boundUrlOnError, liveUrlOnError))
-          ? await this.resyncBindingToLiveGeneration(
-              liveAuthority.attachmentId,
-              boundTabOnError,
-              boundGenOnError,
-              { liveUrl: liveUrlOnError }
-            )
-          : undefined;
+      let resyncedRevision: string | undefined;
+      if (shouldResyncOnError && !intentCarriesSnapshotRef(intent.params)) {
+        const liveUrlOnError = boundTabOnError ? this.resolveLiveTabUrl(boundTabOnError) : undefined;
+        const urlMatches =
+          intent.name === 'anti.qa.batch_matrix'
+            ? isSameDocumentOrigin(boundUrlOnError, liveUrlOnError)
+            : isSameDocumentOriginAndUrl(boundUrlOnError, liveUrlOnError);
+        if (urlMatches) {
+          resyncedRevision = await this.resyncBindingToLiveGeneration(
+            liveAuthority.attachmentId,
+            boundTabOnError,
+            boundGenOnError,
+            { liveUrl: liveUrlOnError }
+          );
+        }
+      }
       const finalErrorRevision = resyncedRevision ?? preResyncRevision;
       return {
         ok: false,

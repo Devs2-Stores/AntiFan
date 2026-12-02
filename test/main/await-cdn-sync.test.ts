@@ -232,7 +232,9 @@ describe('the transport at the capability boundary', () => {
       getDocumentGeneration: () => liveGeneration.value,
     });
     if (opts.browserCapabilities !== false) registerBrowserCapabilities(catalogue, new BrowserControlPort(mockHost));
-    const registry = new AttachmentRegistry();
+    const registry = new AttachmentRegistry({
+      getTabUrl: (id: string) => (liveTabs.has(id) ? 'https://shop.example.com/' : undefined),
+    });
     const transport = new CapabilityTransportAdapter(catalogue, registry);
     const { launch } = await registry.issueAttachment(makeControlPlaneId('run'), makeControlPlaneId('attempt'), projectId, workspaceId, {
       lease,
@@ -241,7 +243,15 @@ describe('the transport at the capability boundary', () => {
       grant: 'write',
       tabId: 'tab-1',
       backendId: 'codex',
-      browserTarget: { projectId, workspaceId, runtimeId: lease.runtimeId, tabId: 'tab-1', browserEpoch: 1, documentGeneration: liveGeneration.value },
+      browserTarget: {
+        projectId,
+        workspaceId,
+        runtimeId: lease.runtimeId,
+        tabId: 'tab-1',
+        browserEpoch: 1,
+        documentGeneration: liveGeneration.value,
+        url: 'https://shop.example.com/',
+      },
     });
     const intent = (name: string, params: Record<string, unknown>, authorityRevision = launch.authorityRevision) => ({
       requestId: makeControlPlaneId('request'),

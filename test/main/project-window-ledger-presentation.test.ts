@@ -123,6 +123,21 @@ describe('open-window ledger lists only windows a person could see', () => {
       fs.mkdirSync(workspaceDir, { recursive: true });
       projectRegistry.ensureInitialWorkspace(projectId, projectId.replace('project-', 'workspace-'), workspaceDir, pinnedRoot);
     }
+    fs.mkdirSync(path.join(pinnedRoot, 'config'), { recursive: true });
+    // Standalone window presentation & open-window ledger apply to detached project windows
+    // (projects default to docked in Terminal Manager unless listed in project-web-detached.json).
+    fs.writeFileSync(
+      path.join(pinnedRoot, 'config', 'project-web-detached.json'),
+      JSON.stringify([
+        AGENT_PROJECT,
+        RESTORED_PROJECT,
+        VISIBLE_PROJECT,
+        REVEAL_PROJECT,
+        DEFAULT_PAGE_AGENT_PROJECT,
+        DEFAULT_PAGE_USER_PROJECT,
+      ]),
+      'utf8',
+    );
     setProjectWindowHostFactoryForTesting((shell) => hostDouble(ownerKey(shell.owner)));
     setProjectWindowManagerForTesting(new ProjectWindowManager({
       createShell: (owner: WindowOwner) => {
@@ -131,7 +146,12 @@ describe('open-window ledger lists only windows a person could see', () => {
         return {
           owner,
           window,
+          presentingWindow: window,
+          docked: false,
           title: ownerKey(owner),
+          setDockLender: () => {},
+          onShow: (listener: () => void) => { window.on('show', listener); },
+          onFocus: (listener: () => void) => { window.on('focus', listener); },
           onClosed: () => () => {},
           onCloseRequest: () => {},
           ownsChromeWebContents: () => false,
