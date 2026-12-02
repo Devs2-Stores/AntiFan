@@ -164,7 +164,7 @@ const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
 const DEFAULT_DATA_ROOT = "E:/Work/.antifan-data";
 const JOB_SCHEMA = "leader-job/1";
 const HOST = "Taiz";
-const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-busy-host", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "force-load", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "dry-run", "ignore-deps", "no-snapshot", "idle", "busy", "send", "pending", "flush", "approve", "reject", "resume", "headless", "queue", "no-queue"]);
+const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-busy-host", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "force-load", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "dry-run", "ignore-deps", "no-snapshot", "idle", "busy", "send", "pending", "flush", "approve", "reject", "resume", "headless", "queue", "no-queue", "text", "strict"]);
 const VERIFY_KINDS = ["sheet", "dashboard", "storefront", "adhoc"];
 const VERIFY_STATUSES = ["PASS", "WARN", "FAIL", "UNREADABLE"];
 const PROBES = { themeId: "themeId.js", overflow: "overflow.js", "element-rect": "element-rect.js", "dashboard-issue": "dashboard-issue.js", "trello-card": "trello-card.js", "telegram-otp": "telegram-otp.js" };
@@ -375,6 +375,9 @@ Commands
        active spawn-queue backlog (<300 ms).
   queue [list|cancel <ticketId>|drain] [--leader TERMINAL] [--ticket ID] [--reason "<why>"] [--all]
        Inspect, cancel, or manually drain pending FIFO spawn-queue tickets in <dataRoot>/runtime/spawn-queue/.
+  health [--leader TERMINAL] [--worker-kind agy|omp] [--text] [--strict]
+       Read-only snapshot of host load/RAM gate, bridge discovery liveness, spawn queue, and active jobs.
+       With --text prints a human-readable summary; with --strict exits non-zero when status is degraded.
   wait-any [--leader TERMINAL] [--timeout-min N] [--stale-min 90] [--undelivered-sec 90] [--stall-min 15] [--escalation-min 3]
        Watch ALL dispatched jobs AND queued spawn tickets of the Leader at once; returns when the FIRST job settles,
        dies, escalates (exit 11: agy stopped/PostInvocation past --escalation-min without a valid report), asks a
@@ -1641,6 +1644,185 @@ async function drainLeaderDispatchQueue(flags, { silent = false } = {}) {
   } finally {
     q.stop();
   }
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function readBridgeHealthSnapshot(dataRoot) {
+  const configDir = process.env.ANTIFAN_CONFIG_DIR?.trim() || path.join(dataRoot, "config");
+  const candidates = [
+    path.join(configDir, "bridge-dev.json"),
+    path.join(configDir, "bridge.json"),
+    path.join(configDir, "antifan_bridge_dev.json"),
+    path.join(configDir, "antifan_bridge.json"),
+    path.join(dataRoot, "bridge-dev.json"),
+  ];
+  for (const file of candidates) {
+    if (!fs.existsSync(file)) continue;
+    try {
+      const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+      const port = Number.isInteger(raw?.port) && raw.port > 0 ? raw.port : null;
+      const pid = Number.isInteger(raw?.pid) && raw.pid > 0 ? raw.pid : null;
+      const pidAlive = pid !== null ? isPidAlive(pid) : null;
+      const ok = port !== null && pidAlive !== false;
+      return {
+        ok,
+        exists: true,
+        file: fwd(file),
+        port,
+        pid,
+        pidAlive,
+        stale: pid !== null && pidAlive === false,
+        ...(typeof raw?.mode === "string" ? { mode: raw.mode } : {}),
+        ...(typeof raw?.updatedAt === "string" ? { updatedAt: raw.updatedAt } : {}),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        exists: true,
+        file: fwd(file),
+        port: null,
+        pid: null,
+        pidAlive: false,
+        stale: true,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+  return {
+    ok: false,
+    exists: false,
+    file: fwd(path.join(configDir, "bridge-dev.json")),
+    port: null,
+    pid: null,
+    pidAlive: false,
+    stale: false,
+    error: "bridge discovery file not found",
+  };
+}
+
+function readJobsHealthSnapshot(leaderFilter) {
+  const root = jobsRoot();
+  const counts = { total: 0, open: 0, dispatched: 0, verified: 0, closed: 0, other: 0 };
+  const active = [];
+  let names = [];
+  try {
+    names = fs.readdirSync(root);
+  } catch {}
+  for (const name of names) {
+    const dir = path.join(root, name);
+    try {
+      const job = JSON.parse(fs.readFileSync(path.join(dir, "job.json"), "utf8"));
+      if (job?.schema !== JOB_SCHEMA) continue;
+      if (leaderFilter && job.leader?.terminal !== leaderFilter) continue;
+      counts.total += 1;
+      const state = typeof job.state === "string" ? job.state : "other";
+      if (state === "open") counts.open += 1;
+      else if (state === "dispatched") counts.dispatched += 1;
+      else if (state === "verified") counts.verified += 1;
+      else if (state === "closed") counts.closed += 1;
+      else counts.other += 1;
+      if (state !== "closed" && active.length < 50) {
+        const last = Array.isArray(job.rounds) ? job.rounds.at(-1) : null;
+        active.push({
+          job: job.job,
+          state,
+          leader: job.leader?.terminal ?? null,
+          rounds: Array.isArray(job.rounds) ? job.rounds.length : 0,
+          lastWorker: last?.worker?.terminal ?? null,
+        });
+      }
+    } catch {}
+  }
+  return { root: fwd(root), counts, active };
+}
+
+async function cmdHealth(flags) {
+  const workerKind = one(flags, "worker-kind") || "agy";
+  const leaderFilter = one(flags, "leader") || null;
+  const textMode = one(flags, "text") === true;
+  const strict = one(flags, "strict") === true;
+  const dataRoot = process.env.ANTIFAN_DATA_ROOT || DEFAULT_DATA_ROOT;
+  const queueDir = spawnQueueDirOf(flags);
+  const queueSnap = readSpawnQueueSnapshot({ queueDir, leaderId: leaderFilter });
+  const verdict = await checkLoadAdmission({
+    commitFile: commitFileOf(flags),
+    runsDir: runsDirOf(flags),
+    workerKind,
+    inFlightReservedMb: queueSnap.inFlightReservedMb,
+    alwaysSampleCpu: true,
+    ...loadProbeOptions(),
+  });
+  const bridge = readBridgeHealthSnapshot(dataRoot);
+  const jobs = readJobsHealthSnapshot(leaderFilter);
+  const degradedReasons = [];
+  if (!bridge.ok) {
+    degradedReasons.push(
+      bridge.stale
+        ? `bridge pid ${bridge.pid} is not alive (${bridge.file})`
+        : `bridge unavailable: ${bridge.error || "missing port"}`
+    );
+  }
+  if (!verdict.ok) {
+    for (const reason of verdict.reasons || []) degradedReasons.push(reason);
+  }
+  const healthy = degradedReasons.length === 0;
+  const status = healthy ? "healthy" : "degraded";
+  const payload = {
+    cmd: "health",
+    ok: true,
+    status,
+    healthy,
+    generatedAt: new Date().toISOString(),
+    degradedReasons,
+    host: {
+      admit: verdict.ok,
+      freeMb: verdict.freeMb,
+      reserveMb: verdict.reserveMb,
+      commitFreeMb: verdict.commitFreeMb,
+      cpuPct: verdict.cpuPct,
+      lagMs: verdict.lagMs,
+      liveWorkers: verdict.liveWorkers,
+      workerKind: verdict.workerKind,
+      estimatedMb: verdict.estimatedMb,
+      requiredFreeMb: verdict.requiredFreeMb,
+      projectedFreeMb: verdict.projectedFreeMb,
+      reasons: verdict.reasons,
+    },
+    bridge,
+    spawnQueue: {
+      count: queueSnap.count,
+      totalPending: queueSnap.totalPending,
+      spawningCount: queueSnap.spawningCount,
+      inFlightReservedMb: queueSnap.inFlightReservedMb,
+      pending: queueSnap.pending.map(compactQueueTicket),
+    },
+    jobs,
+  };
+  if (textMode) {
+    const lines = [
+      `AntiFan Leader Health: ${status.toUpperCase()} (${payload.generatedAt})`,
+      `Host: admit=${verdict.ok} freeMb=${verdict.freeMb} commitFreeMb=${verdict.commitFreeMb ?? "n/a"} cpuPct=${verdict.cpuPct ?? "n/a"} liveWorkers=${verdict.liveWorkers}`,
+      `Bridge: ok=${bridge.ok} port=${bridge.port ?? "n/a"} pid=${bridge.pid ?? "n/a"} alive=${bridge.pidAlive} file=${bridge.file}`,
+      `Queue: pending=${queueSnap.totalPending} spawning=${queueSnap.spawningCount} reservedMb=${queueSnap.inFlightReservedMb}`,
+      `Jobs: total=${jobs.counts.total} open=${jobs.counts.open} dispatched=${jobs.counts.dispatched} verified=${jobs.counts.verified} closed=${jobs.counts.closed}`,
+    ];
+    if (degradedReasons.length > 0) {
+      lines.push(`Degraded reasons: ${degradedReasons.join("; ")}`);
+    }
+    process.stdout.write(lines.join("\n") + "\n");
+  } else {
+    emit(payload);
+  }
+  return strict && !healthy ? EXIT.REFUSED : EXIT.OK;
 }
 
 async function cmdQueue(flags) {
@@ -5478,6 +5660,7 @@ const COMMANDS = {
   models: cmdModels,
   load: cmdLoad,
   queue: cmdQueue,
+  health: cmdHealth,
   dispatch: cmdDispatch,
   wait: cmdWait,
   "wait-any": cmdWaitAny,
@@ -5519,6 +5702,7 @@ const COMMAND_FORMS = {
   "gate-resolve": 'gate-resolve --job DIR --id g-<n> --approve|--reject --owner-quote "<owner\'s words>"',
   close: "close --job DIR [--without-done] [--keep-workers] [--force --reason \"<why dirty worktree / active worker is fine>\"]",
   queue: "queue [list|cancel <ticketId>|drain] [--leader TERMINAL] [--ticket ID] [--reason \"<why>\"] [--all]",
+  health: "health [--leader TERMINAL] [--worker-kind agy|omp] [--text] [--strict]",
   dispatch: "dispatch --job DIR [--worker TERMINAL] [--headless] [--cli agy|omp] [--reason \"<why>\"] [--kind work|followup|close|review] [--prompt FILE] [--resume] [--cwd DIR] [--worktree auto [--worktree-base REF] [--worktree-branch NAME]] [--queue|--no-queue] [--allow-busy-host --reason \"<why>\"] [--files \"p1,p2\"] [--snapshot-max-mb N] [--no-snapshot --reason \"<why>\"] [--skip-token-probe] [--ignore-deps --reason TEXT] [--allow-ide-suffix-model]",
   worker: 'worker note --job DIR --round N --text "<note <=500 chars>" | worker done --job DIR --round N --outcome succeeded|failed --report FILE',
   read: "read --job DIR [--round N] [--limit 40]",
@@ -5573,9 +5757,15 @@ export async function main(argv) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  main(process.argv.slice(2)).then((code) => {
-    process.exitCode = code;
-    // wait-any leaves the polling loops of the slower jobs running; end the process once the first result is out.
-    if (process.argv[2] === "wait-any") process.exit(code);
-  });
+  // Keep the event loop alive while async commands await unref'd short probe timers (e.g. load/health).
+  const cliKeepAlive = setInterval(() => {}, 60_000);
+  main(process.argv.slice(2))
+    .then((code) => {
+      process.exitCode = code;
+      // wait-any leaves the polling loops of the slower jobs running; end the process once the first result is out.
+      if (process.argv[2] === "wait-any") process.exit(code);
+    })
+    .finally(() => {
+      clearInterval(cliKeepAlive);
+    });
 }
