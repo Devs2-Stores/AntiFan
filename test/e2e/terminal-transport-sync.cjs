@@ -28,7 +28,10 @@ const { app, BrowserWindow, ipcMain } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const assert = require('node:assert');
-const { TerminalManager, SessionDeliveryJournal } = require('../../.compiled/src/main/browser/terminal-manager.js');
+const compiledRoot = process.env.ANTIFAN_COMPILED_ROOT
+  ? path.resolve(process.env.ANTIFAN_COMPILED_ROOT)
+  : path.resolve(__dirname, '../../.compiled');
+const { TerminalManager, SessionDeliveryJournal } = require(path.join(compiledRoot, 'src/main/browser/terminal-manager.js'));
 
 app.disableHardwareAcceleration();
 app.commandLine.appendSwitch('no-sandbox');
@@ -185,7 +188,7 @@ app.whenReady().then(async () => {
     height: 768,
     show: false,
     webPreferences: {
-      preload: path.join(__dirname, '..', '..', '.compiled', 'src', 'preload', 'standalone-preload.js'),
+      preload: path.join(compiledRoot, 'src', 'preload', 'standalone-preload.js'),
       contextIsolation: true,
       // Production creates every standalone view with sandbox: false
       // (native-tab-host.ts). A sandboxed preload cannot require a relative
@@ -201,7 +204,7 @@ app.whenReady().then(async () => {
     console.log(`[Renderer Console L${level}] ${msg} (${sourceId}:${line})`);
   });
 
-  const htmlPath = path.resolve(__dirname, '../../.compiled/src/renderer/standalone.html');
+  const htmlPath = path.join(compiledRoot, 'src/renderer/standalone.html');
   await win.loadFile(htmlPath, { query: { mode: 'popout' } });
   await new Promise((r) => setTimeout(r, 600));
   broadcastSessionState();

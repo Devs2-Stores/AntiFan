@@ -114,6 +114,10 @@ app.whenReady().then(async () => {
       lastSessionId: getFullBufferLastSessionId,
     }));
 
+    const compiledRoot = process.env.ANTIFAN_COMPILED_ROOT
+      ? path.resolve(process.env.ANTIFAN_COMPILED_ROOT)
+      : path.resolve(__dirname, '../../.compiled');
+
     // Create real test window
     win = new BrowserWindow({
       width: 1024,
@@ -121,7 +125,7 @@ app.whenReady().then(async () => {
       show: true,
       opacity: 0,
       webPreferences: {
-        preload: path.resolve(__dirname, '../../.compiled/src/preload/standalone-preload.js'),
+        preload: path.join(compiledRoot, 'src/preload/standalone-preload.js'),
         contextIsolation: true,
         nodeIntegration: false,
         // The production preload pulls in shared contracts, which a sandboxed preload cannot
@@ -135,7 +139,7 @@ app.whenReady().then(async () => {
       },
     });
 
-    const htmlPath = path.resolve(__dirname, '../../.compiled/src/renderer/standalone.html');
+    const htmlPath = path.join(compiledRoot, 'src/renderer/standalone.html');
     await win.loadFile(htmlPath, { query: { mode: 'popout' } });
 
     // Wait for initial render
