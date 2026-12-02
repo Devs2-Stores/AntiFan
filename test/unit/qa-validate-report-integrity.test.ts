@@ -40,11 +40,17 @@ describe('classifyQaWaivers', () => {
 
   it('names rules that never fail a run and unknown ids', () => {
     const { ignored } = classifyQaWaivers([
-      { rule: 'image-low-res', reason: 'x' },
+      { rule: 'wrap-quality', reason: 'x' },
       { rule: 'no-such-rule', reason: 'x' },
     ]);
     assert.match(ignored[0]!.why, /never fails a run/);
     assert.match(ignored[1]!.why, /not a waivable rule id/);
+  });
+
+  it('accepts a waiver for image-low-res, whose critical upscale fails a build-strict run', () => {
+    const { accepted, ignored } = classifyQaWaivers([{ rule: 'image-low-res', reason: 'supplier only has 600px photos' }]);
+    assert.deepEqual(accepted, [{ rule: 'image-low-res', reason: 'supplier only has 600px photos' }]);
+    assert.deepEqual(ignored, []);
   });
 });
 

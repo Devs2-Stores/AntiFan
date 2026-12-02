@@ -18,15 +18,22 @@ test('image-crop, image-low-res and image-distorted are the rules and their limi
   assert.deepEqual([...IMAGE_FRAME_RULE_IDS], ['image-crop', 'image-low-res', 'image-distorted']);
   assert.equal(IMAGE_FRAME_LIMITS.maxCropShare, 0.08);
   assert.equal(IMAGE_FRAME_LIMITS.maxAspectDistortion, 0.06);
-  assert.equal(IMAGE_FRAME_LIMITS.minSourceToBoxRatio, 1.5);
+  assert.equal(IMAGE_FRAME_LIMITS.lowResWarnUpscale, 1.33);
+  assert.equal(IMAGE_FRAME_LIMITS.lowResCriticalUpscale, 1.75);
+  assert.equal(IMAGE_FRAME_LIMITS.lowResMaxDpr, 2);
+  assert.equal(IMAGE_FRAME_LIMITS.lowResMinBoxPx, 120);
 });
 
 test('the scan script embeds its limits and the scope selector', () => {
   const plain = ImageFrameScanner.getBrowserScanScript();
   assert.ok(plain.includes('"maxCropShare":0.08'));
-  assert.ok(plain.includes('"minSourceToBoxRatio":1.5'));
+  assert.ok(plain.includes('"lowResCriticalUpscale":1.75'));
+  assert.ok(plain.startsWith('(() =>'), 'without awaitImagesMs the scan stays synchronous');
   const scoped = ImageFrameScanner.getBrowserScanScript({ scopeSelector: '.product-card' });
   assert.ok(scoped.includes('"scopeSelector":".product-card"'));
+  const waiting = ImageFrameScanner.getBrowserScanScript({ scopeSelector: '.drawer', awaitImagesMs: 99_999 });
+  assert.ok(waiting.startsWith('(async () =>'));
+  assert.ok(waiting.includes('setTimeout(resolve, 5000)'), 'the image wait is capped at 5 s');
 });
 
 test('normalize turns anything that is not a measured result into an unmeasured one that names every rule', () => {
@@ -58,7 +65,7 @@ test('normalize keeps a measured result and fills the missing rule lists', () =>
   assert.deepEqual(res.stats.unmeasuredRules, []);
 });
 
-test('image frame: a cover-cropped image is flagged, an uncropped one and a sharp one are not (Electron probe)', (t) => {
+test('image frame: crop, distortion and DPR-aware upscale are flagged, sharp, srcset-dense and lazy images are not (Electron probe)', (t) => {
   const run = spawnSync(process.execPath, ['scripts/run-electron.cjs', 'test/e2e/visual-quality-fixtures-probe.cjs', '--only=image-'], {
     cwd: root,
     encoding: 'utf8',
@@ -71,5 +78,5 @@ test('image frame: a cover-cropped image is flagged, an uncropped one and a shar
     return;
   }
   assert.equal(run.status, 0, output.slice(-1500));
-  assert.match(output, /SUMMARY fixtures=6 pass=6 fail=0/);
+  assert.match(output, /SUMMARY fixtures=11 pass=11 fail=0/);
 });

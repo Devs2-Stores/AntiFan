@@ -4,16 +4,21 @@
  * Deterministic in-page measurements of how a loaded <img> sits in its frame:
  *  - image-crop:    object-fit: cover hides more than 8% of the picture (rendered box and source
  *                   aspect ratios disagree), so the shopper sees a cut-off product or face.
- *  - image-low-res: the file the browser picked is narrower than 1.5x the width it is drawn at, so
- *                   it renders soft.
+ *  - image-low-res: the browser draws the image file larger than its own pixels: the object-fit-aware
+ *                   scale from file pixels to the content box, times devicePixelRatio (capped at
+ *                   lowResMaxDpr), is at least lowResWarnUpscale (warning) or lowResCriticalUpscale
+ *                   (critical). File pixels come from a decode of currentSrc, because naturalWidth
+ *                   of a srcset/<picture> candidate is divided by its density descriptor.
  *  - image-distorted: object-fit: fill (the <img> default) draws the picture in a box whose aspect
  *                   ratio differs from the file's by more than 6%, so the picture is stretched or
  *                   squashed (logo squeezed by a flex-shrunk parent, width/height forced separately).
  *
  * Images that have not finished loading are counted in stats.imagesPending and not graded: a
- * missing natural size is a loading state, never a defect of the frame. Parked boxes (closed
- * drawers), visually hidden images and platform preview chrome are skipped. Every rule reports
- * `warning`; whether a warning may fail a run is the QA workflow profile's decision.
+ * missing natural size is a loading state, never a defect of the frame. A lazy placeholder (a tiny
+ * or data: image whose real URL still sits in data-src/data-srcset) is pending too. Parked boxes
+ * (closed drawers), visually hidden images and platform preview chrome are skipped. image-crop and
+ * image-distorted report `warning`; image-low-res reports `critical` past the critical upscale.
+ * Whether a finding may fail a run is the QA workflow profile's decision.
  */
 import { PLATFORM_PREVIEW_CHROME } from '../platform-preview-chrome';
 
@@ -23,7 +28,7 @@ export type ImageFrameRuleId = (typeof IMAGE_FRAME_RULE_IDS)[number];
 
 export interface ImageFrameFinding {
   ruleId: ImageFrameRuleId;
-  severity: 'warning';
+  severity: 'warning' | 'critical';
   selector: string;
   details: string;
   rect?: { x: number; y: number; w: number; h: number };
@@ -52,6 +57,11 @@ export interface ImageFrameScanResult {
 export interface ImageFrameScanOptions {
   /** Restrict the scan to this subtree. */
   scopeSelector?: string;
+  /**
+   * Wait up to this long for in-scope images that are still loading before measuring (an overlay
+   * that just opened starts its lazy images only now). 0 or absent: measure at once, synchronously.
+   */
+  awaitImagesMs?: number;
 }
 
 export const IMAGE_FRAME_LIMITS = Object.freeze({
@@ -59,17 +69,38 @@ export const IMAGE_FRAME_LIMITS = Object.freeze({
   maxFindingsPerRule: 40,
   minBoxPx: 32,
   maxCropShare: 0.08,
-  minSourceToBoxRatio: 1.5,
   maxAspectDistortion: 0.06,
+  /** image-low-res grades only content images whose larger content-box side is at least this wide (icons, avatars and thumbnails below it are out of scope). */
+  lowResMinBoxPx: 120,
+  /** Device pixels per file pixel at which an image reads soft: Lighthouse image-size-responsive fails a file under 75% of the needed size (1 / 0.75). */
+  lowResWarnUpscale: 1.33,
+  /** Each file pixel spread over three or more device pixels (1.75^2): visibly smeared; a 160px file in a 215x286 cover card reads 1.79x. */
+  lowResCriticalUpscale: 1.75,
+  /** Screens denser than this are not expected to get matching files (Lighthouse caps the expected density at 2 as well). */
+  lowResMaxDpr: 2,
+  /** Placeholder files (1x1 gifs, blur stubs) are at most this many pixels on their larger side. */
+  placeholderMaxPx: 16,
 });
 
 export class ImageFrameScanner {
   public static getBrowserScanScript(options: ImageFrameScanOptions = {}): string {
-    const opts = JSON.stringify({
-      scopeSelector: typeof options.scopeSelector === 'string' && options.scopeSelector.trim() ? options.scopeSelector.trim() : null,
-    });
+    const scopeSelector = typeof options.scopeSelector === 'string' && options.scopeSelector.trim() ? options.scopeSelector.trim() : null;
+    const opts = JSON.stringify({ scopeSelector });
     const limits = JSON.stringify(IMAGE_FRAME_LIMITS);
     const allRules = JSON.stringify(IMAGE_FRAME_RULE_IDS);
+    const awaitMs = typeof options.awaitImagesMs === 'number' && Number.isFinite(options.awaitImagesMs) ? Math.max(0, Math.min(5000, Math.round(options.awaitImagesMs))) : 0;
+    const scan = ImageFrameScanner.scanExpression(opts, limits, allRules);
+    if (awaitMs === 0) return scan;
+    return `(async () => {
+  let root = document.body;
+  try { if (${JSON.stringify(scopeSelector)}) root = document.querySelector(${JSON.stringify(scopeSelector)}); } catch (e) { root = null; }
+  const loading = root ? Array.prototype.filter.call(root.querySelectorAll('img'), (img) => !img.complete) : [];
+  if (loading.length) await Promise.race([Promise.all(loading.map((img) => img.decode().catch(() => undefined))), new Promise((resolve) => setTimeout(resolve, ${awaitMs}))]);
+  return ${scan};
+})()`;
+  }
+
+  private static scanExpression(opts: string, limits: string, allRules: string): string {
     return `(() => {
   const OPTS = ${opts};
   const L = ${limits};
@@ -116,6 +147,48 @@ export class ImageFrameScanner {
   }
   function visuallyHidden(r) { return r.width <= 1 || r.height <= 1; }
   function offCanvas(r) { return r.right <= 0 || r.left >= vw || r.bottom + window.scrollY <= 0; }
+  const DPR = window.devicePixelRatio || 1;
+  const GRADE_DPR = Math.min(DPR, L.lowResMaxDpr);
+  // Haravan CDN size suffixes and the larger side each one serves (never past the original file).
+  const CDN_SIZES = [['pico', 16], ['icon', 32], ['thumb', 50], ['small', 100], ['compact', 160], ['medium', 240], ['large', 480], ['grande', 600], ['1024x1024', 1024], ['2048x2048', 2048]];
+  let unsizedResponsive = 0;
+  function absUrl(u) { try { return new URL(u, location.href).href; } catch (e) { return u; } }
+  // A lazy loader's stand-in (1x1 gif, data: stub, blur preview) is a loading state, not the image.
+  function lazyPlaceholder(img, src, nw, nh) {
+    if (Math.max(nw, nh) <= L.placeholderMaxPx) return true;
+    const lazySrc = img.getAttribute('data-src') || img.getAttribute('data-lazy-src') || img.getAttribute('data-original') || img.getAttribute('data-srcset');
+    if (!lazySrc) return false;
+    if (src.startsWith('data:')) return true;
+    const cls = typeof img.className === 'string' ? img.className : '';
+    const first = lazySrc.trim().split(/[\\s,]+/)[0];
+    return /(?:^|\\s)lazy(?:load|loading)?(?:\\s|$)/.test(cls) && !/lazyloaded|is-loaded/.test(cls) && !!first && absUrl(first) !== src;
+  }
+  // naturalWidth of a srcset or <picture> candidate is divided by its density descriptor, so the
+  // file's own pixels are read from a decode of currentSrc (served synchronously from the memory cache).
+  function filePixels(img, src, nw, nh) {
+    const responsive = img.hasAttribute('srcset') || (img.parentElement && img.parentElement.tagName === 'PICTURE');
+    if (!responsive) return { w: nw, h: nh, from: 'natural' };
+    try {
+      const probe = new Image();
+      if (img.crossOrigin) probe.crossOrigin = img.crossOrigin;
+      probe.src = src;
+      if (probe.complete && probe.naturalWidth > 0 && probe.naturalHeight > 0) return { w: probe.naturalWidth, h: probe.naturalHeight, from: 'decoded' };
+    } catch (e) {}
+    return null;
+  }
+  function sizeHint(img, src, fw, fh, needW, needLong) {
+    const m = /_(pico|icon|thumb|small|compact|medium|large|grande|1024x1024|2048x2048|master)\\.(?:jpe?g|png|gif|webp|avif)(?:[?#]|$)/i.exec(src);
+    if (m) {
+      const key = m[1].toLowerCase();
+      const hit = CDN_SIZES.find((s) => s[0] === key);
+      if (!hit || Math.max(fw, fh) < hit[1] * 0.95) return 'the source file itself is only ' + fw + 'x' + fh + 'px (the CDN serves the original when it is smaller than _' + key + '); upload a larger original';
+      const next = CDN_SIZES.find((s) => s[1] >= needLong);
+      return '_' + key + ' (' + hit[1] + 'px) is too small for this box; use ' + (next ? '_' + next[0] : '_2048x2048') + ' or a srcset with a >= ' + needW + 'w candidate';
+    }
+    const asked = /_(\\d{2,4})x\\d*(?:@\\dx)?\\.(?:jpe?g|png|gif|webp|avif)(?:[?#]|$)/i.exec(src) || /[?&]width=(\\d{2,4})(?:&|$)/i.exec(src);
+    if (asked) return 'the URL asks for ' + asked[1] + 'px; ask for >= ' + needW + 'px or add a srcset';
+    return img.hasAttribute('srcset') ? 'no srcset candidate reaches ' + needW + 'px for this box' : 'no srcset; serve a >= ' + needW + 'px wide file or add a srcset';
+  }
   const scope = (() => {
     if (!OPTS.scopeSelector) return document.body || document.documentElement;
     try { return document.querySelector(OPTS.scopeSelector) || null; } catch (e) { return null; }
@@ -138,12 +211,13 @@ export class ImageFrameScanner {
       if (!img.complete || !(nw > 0) || !(nh > 0)) { stats.imagesPending++; continue; }
       const src = String(img.currentSrc || img.src || '');
       if (/\\.svg(?:[?#]|$)/i.test(src) || src.startsWith('data:image/svg')) continue;
+      if (lazyPlaceholder(img, src, nw, nh)) { stats.imagesPending++; continue; }
       stats.imagesChecked++;
       const cs = getComputedStyle(img);
       const sel = selectorOf(img);
+      const cw = r.width - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0) - (parseFloat(cs.borderLeftWidth) || 0) - (parseFloat(cs.borderRightWidth) || 0);
+      const ch = r.height - (parseFloat(cs.paddingTop) || 0) - (parseFloat(cs.paddingBottom) || 0) - (parseFloat(cs.borderTopWidth) || 0) - (parseFloat(cs.borderBottomWidth) || 0);
       if (cs.objectFit === 'fill') {
-        const cw = r.width - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0) - (parseFloat(cs.borderLeftWidth) || 0) - (parseFloat(cs.borderRightWidth) || 0);
-        const ch = r.height - (parseFloat(cs.paddingTop) || 0) - (parseFloat(cs.paddingBottom) || 0) - (parseFloat(cs.borderTopWidth) || 0) - (parseFloat(cs.borderBottomWidth) || 0);
         if (cw >= L.minBoxPx && ch >= L.minBoxPx) {
           const natRatio = nw / nh;
           const boxRatio = cw / ch;
@@ -177,19 +251,38 @@ export class ImageFrameScanner {
           }, 'crop|' + sel + '|' + nw + 'x' + nh + '|' + Math.round(r.width) + 'x' + Math.round(r.height));
         }
       }
-      if (nw < r.width * L.minSourceToBoxRatio) {
-        const ratio = Math.round((nw / r.width) * 100) / 100;
-        push({
-          ruleId: 'image-low-res',
-          severity: 'warning',
-          selector: sel,
-          details: 'Image ' + sel + ' source is ' + nw + 'px wide for a ' + Math.round(r.width) + 'px box (' + ratio + 'x, needs ' + L.minSourceToBoxRatio + 'x)',
-          rect: rectOf(r),
-          measured: { naturalWidth: nw, boxWidth: Math.round(r.width), ratio: ratio, minRatio: L.minSourceToBoxRatio },
-        }, 'lowres|' + sel + '|' + nw + '|' + Math.round(r.width));
+      if (Math.max(cw, ch) >= L.lowResMinBoxPx && cs.imageRendering !== 'pixelated' && cs.imageRendering !== 'crisp-edges' && !/^(?:presentation|none)$/i.test(img.getAttribute('role') || '')) {
+        const file = filePixels(img, src, nw, nh);
+        if (!file) {
+          unsizedResponsive++;
+        } else {
+          const fw = file.w;
+          const fh = file.h;
+          const fit = cs.objectFit;
+          const fillScale = Math.max(cw / fw, ch / fh);
+          const containScale = Math.min(cw / fw, ch / fh);
+          const scale = fit === 'cover' ? fillScale : fit === 'contain' ? containScale : fit === 'none' ? nw / fw : fit === 'scale-down' ? Math.min(nw / fw, containScale) : fillScale;
+          const up = scale * GRADE_DPR;
+          if (up >= L.lowResWarnUpscale) {
+            const upR = Math.round(up * 100) / 100;
+            const needW = Math.ceil(fw * up);
+            const needLong = Math.ceil(Math.max(fw, fh) * up);
+            const hint = sizeHint(img, src, fw, fh, needW, needLong);
+            const shownSrc = src.startsWith('data:') ? src.slice(0, 32) + '...' : src.slice(0, 240);
+            push({
+              ruleId: 'image-low-res',
+              severity: up >= L.lowResCriticalUpscale ? 'critical' : 'warning',
+              selector: sel,
+              details: 'Image ' + sel + ' is drawn ' + upR + 'x larger than its file: ' + fw + 'x' + fh + 'px fills a ' + Math.round(cw) + 'x' + Math.round(ch) + 'px box (object-fit: ' + fit + ') at DPR ' + Math.round(GRADE_DPR * 100) / 100 + ' and needs a >= ' + needW + 'px wide file; ' + hint + ' [' + shownSrc + ']',
+              rect: rectOf(r),
+              measured: { upscale: upR, fileWidth: fw, fileHeight: fh, fileSizeFrom: file.from, boxWidth: Math.round(cw), boxHeight: Math.round(ch), objectFit: fit, dpr: DPR, gradedDpr: GRADE_DPR, neededWidth: needW, warnAt: L.lowResWarnUpscale, criticalAt: L.lowResCriticalUpscale, src: shownSrc, hint: hint },
+            }, 'lowres|' + sel + '|' + fw + 'x' + fh + '|' + Math.round(cw) + 'x' + Math.round(ch));
+          }
+        }
       }
     } catch (e) {}
   }
+  if (unsizedResponsive > 0) truncatedReasons.push('image-low-res: ' + unsizedResponsive + ' responsive image(s) not graded because the file size of currentSrc could not be read');
   return {
     measured: true,
     viewport: { width: vw, height: vh },
