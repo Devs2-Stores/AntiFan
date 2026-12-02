@@ -5,7 +5,7 @@ import { describe, it } from 'node:test';
 import * as assert from 'node:assert';
 import * as path from 'node:path';
 import { createRequire } from 'node:module';
-import { committedValueMatches } from '../../src/main/tools/sheet-capabilities';
+import { classifyNameBoxSelection, committedValueMatches, extractGidFromUrl } from '../../src/main/tools/sheet-capabilities';
 import { makeSheet, refusal, withFakeTime } from './sheet-fixture';
 
 const requireFromHere = createRequire(__filename);
@@ -376,6 +376,145 @@ describe('anti.sheet.write_cell', () => {
     const res = await sheet.write({ cell: 'B2', value: 'new' });
     assert.strictEqual(res.verified, true);
   });
+
+  it('waits out Name Box render lag after Enter before confirming selection', async () => {
+    const sheet = makeSheet({ grid: { B2: 'old' }, nameBoxSettleLagReads: 2 });
+    const res = await withFakeTime(() => sheet.write({ cell: 'B2', value: 'new' }));
+    assert.strictEqual(res.verified, true);
+    assert.strictEqual(sheet.grid.B2, 'new');
+    const nameBoxTypes = sheet.calls.filter((c) => c.kind === 'type' && c.selector === '#t-name-box');
+    assert.strictEqual(nameBoxTypes.length, 2, 'settled on the first attempt for both select and re-select without retrying');
+  });
+
+  it('retries selection conditionally once when Name Box drops focus, and caps retries at one', async () => {
+    const recovers = makeSheet({ grid: { B2: 'old' }, nameBoxFocusFailCount: 1 });
+    const res = await withFakeTime(() => recovers.write({ cell: 'B2', value: 'new' }));
+    assert.strictEqual(res.verified, true);
+    assert.strictEqual(recovers.grid.B2, 'new');
+
+    const stuck = makeSheet({ grid: { B2: 'keep' }, nameBoxFocusFailCount: 5 });
+    const err = await withFakeTime(() => refusal(stuck.write({ cell: 'B2', value: 'new' })));
+    assert.strictEqual(err.code, 'SHEET_SELECTION_UNCONFIRMED');
+    const nameBoxTypes = stuck.calls.filter((c) => c.kind === 'type' && c.selector === '#t-name-box');
+    assert.strictEqual(nameBoxTypes.length, 2, 'initial attempt plus at most one conditional retry');
+    assert.strictEqual(stuck.typedIntoFormulaBar().length, 0);
+    assert.strictEqual(stuck.grid.B2, 'keep');
+  });
+
+  it('recovers via conditional retry when Name Box appends instead of clearing (e.g. A1B2)', async () => {
+    const sheet = makeSheet({ grid: { B2: 'old' }, nameBoxAppendsOnce: true });
+    const res = await withFakeTime(() => sheet.write({ cell: 'B2', value: 'new' }));
+    assert.strictEqual(res.verified, true);
+    assert.strictEqual(sheet.grid.B2, 'new');
+  });
+
+  it('does not confirm selection while Name Box stays focused after a dropped Enter, and recovers on conditional retry', async () => {
+    const sheet = makeSheet({ grid: { B2: 'old' }, nameBoxStaysFocusedOnce: true });
+    const res = await withFakeTime(() => sheet.write({ cell: 'B2', value: 'new' }));
+    assert.strictEqual(res.verified, true);
+    assert.strictEqual(sheet.grid.B2, 'new');
+    const nameBoxTypes = sheet.calls.filter((c) => c.kind === 'type' && c.selector === '#t-name-box');
+    assert.strictEqual(nameBoxTypes.length, 3, 'two attempts to confirm initial selection plus one post-commit re-select');
+  });
+
+  it('dismisses an open inline edit frame before selecting the target cell', async () => {
+    const sheet = makeSheet({ grid: { B2: 'old' }, openEditFrame: true });
+    const res = await withFakeTime(() => sheet.write({ cell: 'B2', value: 'new' }));
+    assert.strictEqual(res.verified, true);
+    assert.strictEqual(sheet.grid.B2, 'new');
+    assert.ok(sheet.keyPresses.some((k) => k.key === 'Escape'), 'Escape dismissed the open inline editor');
+  });
+
+  it('accepts the top-left anchor of a merged range and refuses non-anchor cells without blind retry', async () => {
+    const anchor = makeSheet({ grid: { B2: 'old' }, mergedRanges: ['B2:C2'] });
+    const res = await anchor.write({ cell: 'B2', value: 'new' });
+    assert.strictEqual(res.verified, true);
+    assert.strictEqual(res.mergedRange, 'B2:C2');
+    assert.strictEqual(anchor.grid.B2, 'new');
+
+    const interior = makeSheet({ grid: { B2: 'keep' }, mergedRanges: ['B2:C2'] });
+    const err = await refusal(interior.write({ cell: 'C2', value: 'nope' }));
+    assert.strictEqual(err.code, 'SHEET_SELECTION_UNCONFIRMED');
+    assert.strictEqual(err.details?.reason, 'merged-cell-non-anchor');
+    assert.strictEqual(err.details?.mergedRange, 'B2:C2');
+    assert.strictEqual(err.details?.anchorCell, 'B2');
+    const nameBoxTypes = interior.calls.filter((c) => c.kind === 'type' && c.selector === '#t-name-box');
+    assert.strictEqual(nameBoxTypes.length, 1, 'non-anchor merged cell must not be retried blindly');
+    assert.strictEqual(interior.typedIntoFormulaBar().length, 0);
+  });
+
+  it('prefers hash #gid over stale query ?gid and refuses mid-selection tab switch without blind retry', async () => {
+    const staleQuery = makeSheet({ url: 'https://docs.google.com/spreadsheets/d/1AbCdEfGhIjKlMnOp/edit?gid=111#gid=222' });
+    const wrongTab = await refusal(staleQuery.write({ cell: 'B2', value: 'x', gid: '111' }));
+    assert.strictEqual(wrongTab.code, 'SHEET_NOT_EDITABLE');
+    assert.strictEqual(wrongTab.details?.openGid, '222');
+    assert.deepStrictEqual(staleQuery.calls, []);
+
+    const switched = makeSheet({ grid: { B2: 'keep' }, switchHashGidAfterEnter: '999' });
+    const err = await refusal(switched.write({ cell: 'B2', value: 'x', gid: '0' }));
+    assert.strictEqual(err.code, 'SHEET_SELECTION_UNCONFIRMED');
+    assert.strictEqual(err.details?.reason, 'wrong-sheet-tab');
+    const nameBoxTypes = switched.calls.filter((c) => c.kind === 'type' && c.selector === '#t-name-box');
+    assert.strictEqual(nameBoxTypes.length, 1, 'tab switch must not trigger a blind retry');
+  });
+
+  it('does not blindly retry when Sheets actively moves selection to an unrelated cell', async () => {
+    const sheet = makeSheet({ grid: { B2: 'keep' }, initialSelected: 'B2', nameBoxJumpsToCell: 'C5' });
+    const err = await withFakeTime(() => refusal(sheet.write({ cell: 'Z999', value: 'x' })));
+    assert.strictEqual(err.code, 'SHEET_SELECTION_UNCONFIRMED');
+    assert.strictEqual(err.details?.actualNameBox, 'C5');
+    const nameBoxTypes = sheet.calls.filter((c) => c.kind === 'type' && c.selector === '#t-name-box');
+    assert.strictEqual(nameBoxTypes.length, 1, 'actively moved unrelated selection must not be retried blindly');
+  });
+
+  it('serializes concurrent write_cell calls on the same tab so their Name Box selections do not interleave', async () => {
+    const sheet = makeSheet({ grid: { A3: '', A4: '', A5: '' }, asyncStepDelayMs: 5 });
+    const results = await Promise.all([
+      sheet.write({ cell: 'A3', value: 'Fixed', expectedPrevious: '' }),
+      sheet.write({ cell: 'A4', value: 'Fixed', expectedPrevious: '' }),
+      sheet.write({ cell: 'A5', value: 'Fixed', expectedPrevious: '' }),
+    ]);
+    assert.ok(results.every((r) => r.verified === true), JSON.stringify(results));
+    assert.deepStrictEqual({ A3: sheet.grid.A3, A4: sheet.grid.A4, A5: sheet.grid.A5 }, { A3: 'Fixed', A4: 'Fixed', A5: 'Fixed' });
+  });
+
+  it('reads back multi-line <br> drafts from a contenteditable formula bar without losing line breaks', async () => {
+    const sheet = makeSheet({ grid: { G22: '' }, formulaBarHtmlMultiline: true });
+    const note = 'Em đã fix ạ:\n- Dòng 1\n- Dòng 2';
+    const res = await sheet.write({ cell: 'G22', value: note, expectedPrevious: '' });
+    assert.strictEqual(res.verified, true);
+    assert.strictEqual(sheet.grid.G22, note);
+  });
+
+  it('waits out brief post-commit formula bar lag before concluding SHEET_WRITE_UNVERIFIED', async () => {
+    const sheet = makeSheet({ grid: { B2: 'old' }, formulaBarSettleLagReads: 2 });
+    const res = await withFakeTime(() => sheet.write({ cell: 'B2', value: 'new' }));
+    assert.strictEqual(res.verified, true);
+    assert.strictEqual(sheet.grid.B2, 'new');
+  });
+
+  it('polls GViz past stale/intermediate cached values before concluding SHEET_WRITE_UNVERIFIED', async () => {
+    const sheet = makeSheet({
+      grid: { B2: 'old' },
+      gvizReadSequence: [{ B2: 'old' }, { B2: 'stale-cache' }, { B2: 'new' }],
+    });
+    const res = await withFakeTime(() => sheet.write({ cell: 'B2', value: 'new' }));
+    assert.strictEqual(res.verified, true);
+    assert.strictEqual(res.observed, 'new');
+    assert.strictEqual(res.attempts, 3);
+  });
+
+  it('verifies through GViz if post-commit re-select fails after a changed value actually saved, and still refuses when GViz disagrees', async () => {
+    const saved = makeSheet({ grid: { B2: 'old' }, postCommitReselectFails: true });
+    const res = await withFakeTime(() => saved.write({ cell: 'B2', value: 'new' }));
+    assert.strictEqual(res.verified, true);
+    assert.strictEqual(res.observed, 'new');
+    assert.strictEqual(res.editorReadBackSkipped, true);
+
+    const unsaved = makeSheet({ grid: { B2: 'old' }, draftSticksInFormulaBar: true, postCommitReselectFails: true });
+    const err = await withFakeTime(() => refusal(unsaved.write({ cell: 'B2', value: 'new', confirmTimeoutMs: 100 })));
+    assert.strictEqual(err.code, 'SHEET_WRITE_UNVERIFIED');
+  });
 });
 
 describe('committedValueMatches', () => {
@@ -397,5 +536,28 @@ describe('committedValueMatches', () => {
     assert.strictEqual(committedValueMatches('new', ''), false);
     assert.strictEqual(committedValueMatches('0', ''), false);
     assert.strictEqual(committedValueMatches('12', '13'), false);
+  });
+});
+
+describe('classifyNameBoxSelection', () => {
+  it('recognises exact match, merged anchor, merged interior, concatenated text and mismatch', () => {
+    assert.deepStrictEqual(classifyNameBoxSelection('b2', 'B2'), { kind: 'exact' });
+    assert.deepStrictEqual(classifyNameBoxSelection('B2', 'B2:D2'), { kind: 'merged-anchor', mergedRange: 'B2:D2' });
+    assert.deepStrictEqual(classifyNameBoxSelection('C2', 'B2:D2'), { kind: 'merged-non-anchor', mergedRange: 'B2:D2', anchorCell: 'B2' });
+    assert.deepStrictEqual(classifyNameBoxSelection('B3', 'B2:C4'), { kind: 'merged-non-anchor', mergedRange: 'B2:C4', anchorCell: 'B2' });
+    assert.deepStrictEqual(classifyNameBoxSelection('B2', 'A1B2'), { kind: 'concatenated' });
+    assert.deepStrictEqual(classifyNameBoxSelection('A13', 'Z1000A13'), { kind: 'concatenated' });
+    assert.deepStrictEqual(classifyNameBoxSelection('A394', 'A1'), { kind: 'mismatch' });
+    assert.deepStrictEqual(classifyNameBoxSelection('B2', 'D4:E5'), { kind: 'mismatch' });
+    assert.deepStrictEqual(classifyNameBoxSelection('B2', null), { kind: 'mismatch' });
+  });
+});
+
+describe('extractGidFromUrl', () => {
+  it('prefers hash #gid over stale query ?gid and defaults to 0', () => {
+    assert.strictEqual(extractGidFromUrl('https://docs.google.com/spreadsheets/d/abc/edit?gid=111#gid=222'), '222');
+    assert.strictEqual(extractGidFromUrl('https://docs.google.com/spreadsheets/d/abc/edit#gid=77&range=B2'), '77');
+    assert.strictEqual(extractGidFromUrl('https://docs.google.com/spreadsheets/d/abc/edit?gid=55'), '55');
+    assert.strictEqual(extractGidFromUrl('https://docs.google.com/spreadsheets/d/abc/edit'), '0');
   });
 });
