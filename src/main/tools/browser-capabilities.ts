@@ -30,7 +30,7 @@ import {
 } from '../qa/theme-qa-workflow';
 import { dispositionFor, isRebindableStale, type RefusalDisposition } from '../qa/qa-state';
 import { boundQaReportResponse } from '../qa/qa-response-bounds';
-import { acquireQaRunLock } from '../qa/qa-run-lock';
+import { acquireQaRunLockWithWait, DEFAULT_QA_BUSY_WAIT_MS, MAX_QA_BUSY_WAIT_MS, type QaRunLockHandle } from '../qa/qa-run-lock';
 import { parseBaselineViewportsInput, resolveBaselineViewports, viewportNameForWidth, type BaselineViewportsInput, type ResolvedBaselineViewports } from '../qa/baseline-provenance';
 import { COMPARE_DEFAULT_TOLERANCE_PERCENT, mintCompareReceipt, type CompareReceiptRecord } from '../qa/compare-receipt-store';
 import { ThemeQaRepairCoordinator } from '../qa/theme-qa-repair-coordinator';
@@ -2967,33 +2967,44 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     execute: rebindTargetFromParams,
   });
 
+  const qaValidatePolicy = makeBrowserPolicy({
+    effect: 'read',
+    risk: 'read',
+    requiresBrowserTarget: true,
+    lane: 'short-passive',
+    timeoutMs: DEADLINES.toolPolicyMs,
+  });
+
+  const qaValidateInputSchema = {
+    type: 'object',
+    properties: {
+      tabId: { type: 'string' },
+      workspaceRoot: { type: 'string', description: 'Workspace root path. Must equal or sit inside the bound workspace; an outside root is refused with WORKSPACE_MISMATCH and no receipt is written. Confines the QA receipt directory (.antifan/qa-receipts/) and matches the QA Binding workspaceRoot emitted in the annotation markdown' },
+      annotationId: { type: 'string', description: 'Annotation ID this QA run verifies (from the annotation markdown). Recorded on the workspace receipt so consuming-runtime gates can match evidence to the task' },
+      expectedUrl: { type: 'string', description: 'Expected route URL of the bound tab (annotation Page URL). Fail-closed: mismatch throws the route-gate code (URL_HOST_MISMATCH/URL_THEME_MISMATCH/URL_PATH_MISMATCH) instead of silently QA-ing the wrong page or theme' },
+      multiBreakpoint: { type: 'boolean', description: `Enable multi-breakpoint responsive testing (${SWEEP_WIDTHS_LABEL}). Defaults to true inside workflow; pass false to opt out.` },
+      profile: { type: 'string', enum: ['audit', 'build-strict'], description: 'build-strict (default) fails on contrast below WCAG AA, sub-24px tap targets, invisible click blockers, floating widgets over controls and the contract-threshold registry rules, and treats unmeasured scans as evidence gaps; audit reports visual-quality findings without affecting the verdict' },
+      thresholds: { type: 'object', description: 'Contract thresholds the registry rules grade against (kit registry/thresholds.json shape). Optional: when omitted the workspace contract typeScale, else the built-in defaults (12/24) apply automatically and the receipt records thresholdsSource', properties: { minTextPx: { type: 'number' }, minTapHitPx: { type: 'number' }, titleScale: { type: 'object', description: 'Allowed [min,max] px per heading level at <=768px', properties: { h1: { type: 'array', items: { type: 'number' } }, h2: { type: 'array', items: { type: 'number' } }, h3: { type: 'array', items: { type: 'number' } }, h4: { type: 'array', items: { type: 'number' } } } }, inputHeightBandPx: { type: 'number', description: 'Maximum height spread between inputs of one form (default 4)' } } },
+      coverageFloor: { type: 'number', description: 'Minimum measured/expected scan-family share (0..1). Below it a green run is QA_INCONCLUSIVE. Defaults to 1 under build-strict, 0 under audit' },
+      waivers: { type: 'array', description: 'Accepted visual-quality rule exceptions; each needs a rule id and a reason and is echoed on the report and receipt', items: { type: 'object', properties: { rule: { type: 'string' }, reason: { type: 'string' } }, required: ['rule', 'reason'] } },
+      ignoreSelectors: { type: 'array', items: { type: 'string' }, description: 'Selectors whose subtree mutations are excluded from the DOM-quiet settle predicate (for example a live countdown). Echoed on the receipt so a pass stays auditable' },
+      settle: { type: 'object', description: 'Per-call settle barrier overrides', properties: { scopeSelector: { type: 'string' }, ignoreSelectors: { type: 'array', items: { type: 'string' } }, networkTimeoutMs: { type: 'number' }, fontsTimeoutMs: { type: 'number' }, imagesTimeoutMs: { type: 'number' }, domTimeoutMs: { type: 'number' }, totalTimeoutMs: { type: 'number' } } },
+      expectedStatus: { type: 'number', description: 'HTTP status the contract screen declares for this route (for example 404 on a not-found screen). A document returning exactly that status is not reported as ROUTE_404; echoed on the receipt' },
+      allowNonTheme: { type: 'boolean', description: 'Accept a workspace root without theme markers (layout/theme.liquid, config/settings_schema.json, config/settings.html) for a plain-folder run. Otherwise such a root is refused with WORKSPACE_NOT_THEME and no receipt is written' },
+      greenfield: { type: 'object', description: 'Declare that no visual baseline exists yet for this storefront (a new build). The run records the reason and the observed baseline state on the receipt; it is refused when baselines already exist for the route', properties: { reason: { type: 'string', description: 'Why the run has no baseline to compare against' } }, required: ['reason'] },
+      waitIfBusyMs: { type: 'number', description: `Optional bounded wait in ms (0-${MAX_QA_BUSY_WAIT_MS}, default ${DEFAULT_QA_BUSY_WAIT_MS}) when another QA run is already active on the same tab` },
+      baselineViewports: baselineViewportsSchema(),
+      ...qaScopeProperties(),
+    },
+  };
+
   catalogue.register({
     name: 'theme.qa_validate',
     description: 'Execute the authoritative Theme QA workflow for the bound storefront tab and workspace',
     risk: 'read',
     requiresBrowserTarget: true,
-    policy: makeBrowserPolicy({ effect: 'read', risk: 'read', requiresBrowserTarget: true, lane: 'short-passive', timeoutMs: DEADLINES.toolPolicyMs }),
-    inputSchema: {
-      type: 'object',
-      properties: {
-        tabId: { type: 'string' },
-        workspaceRoot: { type: 'string', description: 'Workspace root path. Must equal or sit inside the bound workspace; an outside root is refused with WORKSPACE_MISMATCH and no receipt is written. Confines the QA receipt directory (.antifan/qa-receipts/) and matches the QA Binding workspaceRoot emitted in the annotation markdown' },
-        annotationId: { type: 'string', description: 'Annotation ID this QA run verifies (from the annotation markdown). Recorded on the workspace receipt so consuming-runtime gates can match evidence to the task' },
-        expectedUrl: { type: 'string', description: 'Expected route URL of the bound tab (annotation Page URL). Fail-closed: mismatch throws the route-gate code (URL_HOST_MISMATCH/URL_THEME_MISMATCH/URL_PATH_MISMATCH) instead of silently QA-ing the wrong page or theme' },
-        multiBreakpoint: { type: 'boolean', description: `Enable multi-breakpoint responsive testing (${SWEEP_WIDTHS_LABEL}). Defaults to true inside workflow; pass false to opt out.` },
-        profile: { type: 'string', enum: ['audit', 'build-strict'], description: 'build-strict (default) fails on contrast below WCAG AA, sub-24px tap targets, invisible click blockers, floating widgets over controls and the contract-threshold registry rules, and treats unmeasured scans as evidence gaps; audit reports visual-quality findings without affecting the verdict' },
-        thresholds: { type: 'object', description: 'Contract thresholds the registry rules grade against (kit registry/thresholds.json shape). Optional: when omitted the workspace contract typeScale, else the built-in defaults (12/24) apply automatically and the receipt records thresholdsSource', properties: { minTextPx: { type: 'number' }, minTapHitPx: { type: 'number' }, titleScale: { type: 'object', description: 'Allowed [min,max] px per heading level at <=768px', properties: { h1: { type: 'array', items: { type: 'number' } }, h2: { type: 'array', items: { type: 'number' } }, h3: { type: 'array', items: { type: 'number' } }, h4: { type: 'array', items: { type: 'number' } } } }, inputHeightBandPx: { type: 'number', description: 'Maximum height spread between inputs of one form (default 4)' } } },
-        coverageFloor: { type: 'number', description: 'Minimum measured/expected scan-family share (0..1). Below it a green run is QA_INCONCLUSIVE. Defaults to 1 under build-strict, 0 under audit' },
-        waivers: { type: 'array', description: 'Accepted visual-quality rule exceptions; each needs a rule id and a reason and is echoed on the report and receipt', items: { type: 'object', properties: { rule: { type: 'string' }, reason: { type: 'string' } }, required: ['rule', 'reason'] } },
-        ignoreSelectors: { type: 'array', items: { type: 'string' }, description: 'Selectors whose subtree mutations are excluded from the DOM-quiet settle predicate (for example a live countdown). Echoed on the receipt so a pass stays auditable' },
-        settle: { type: 'object', description: 'Per-call settle barrier overrides', properties: { scopeSelector: { type: 'string' }, ignoreSelectors: { type: 'array', items: { type: 'string' } }, networkTimeoutMs: { type: 'number' }, fontsTimeoutMs: { type: 'number' }, imagesTimeoutMs: { type: 'number' }, domTimeoutMs: { type: 'number' }, totalTimeoutMs: { type: 'number' } } },
-        expectedStatus: { type: 'number', description: 'HTTP status the contract screen declares for this route (for example 404 on a not-found screen). A document returning exactly that status is not reported as ROUTE_404; echoed on the receipt' },
-        allowNonTheme: { type: 'boolean', description: 'Accept a workspace root without theme markers (layout/theme.liquid, config/settings_schema.json, config/settings.html) for a plain-folder run. Otherwise such a root is refused with WORKSPACE_NOT_THEME and no receipt is written' },
-        greenfield: { type: 'object', description: 'Declare that no visual baseline exists yet for this storefront (a new build). The run records the reason and the observed baseline state on the receipt; it is refused when baselines already exist for the route', properties: { reason: { type: 'string', description: 'Why the run has no baseline to compare against' } }, required: ['reason'] },
-        baselineViewports: baselineViewportsSchema(),
-        ...qaScopeProperties(),
-      },
-    },
+    policy: qaValidatePolicy,
+    inputSchema: qaValidateInputSchema,
     execute: async (
       params: {
         tabId?: string;
@@ -3010,6 +3021,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
         settle?: QaSettleOverrides;
         allowNonTheme?: boolean;
         greenfield?: { reason: string };
+        waitIfBusyMs?: number;
         // Raw caller value: parseQaValidateOptions validates it, resolveBaselineViewports turns receipt ids into numbers.
         baselineViewports?: unknown;
         scope?: unknown;
@@ -3021,6 +3033,11 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
       const runId = context.runId || 'run-unbound';
       const attemptId = context.attemptId || 'attempt-unbound';
       const callId = randomUUID();
+      const lockRunId = `${runId}:${callId.slice(0, 8)}`;
+      const effectiveWaitIfBusyMs =
+        typeof params.waitIfBusyMs === 'number' && Number.isFinite(params.waitIfBusyMs) && params.waitIfBusyMs >= 0
+          ? Math.min(params.waitIfBusyMs, MAX_QA_BUSY_WAIT_MS)
+          : DEFAULT_QA_BUSY_WAIT_MS;
       const qaOptions = parseQaValidateOptions(params as Record<string, unknown>);
       // Refuse a root outside the bound workspace before anything runs: silently
       // substituting the default root would write receipts a caller believes
@@ -3062,11 +3079,183 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
       let errorReason: string | null = null;
       let finalReport: ThemeQaReport | undefined;
       let reportToReturn: ThemeQaReport | undefined;
+      let effectiveTarget: BrowserTarget = target;
+      let rebindLock: QaRunLockHandle | undefined;
+      let autoReboundOnce = false;
+      let preQaUrl = target?.url || '';
       const waiverClassification = classifyQaWaivers(qaOptions.waivers);
       // Set once the promoted baseline store has been consulted for a declared greenfield run.
       let greenfieldInput: { reason: string; baselineExists: boolean } | undefined;
       // Set once caller-supplied baselineViewports were resolved against the host's compare ledger.
       let baselineResolution: ResolvedBaselineViewports | undefined;
+      const normalizeUrlForQa = (raw?: string): string => {
+        if (typeof raw !== 'string') return '';
+        const trimmed = raw.trim();
+        if (!trimmed || trimmed === 'about:blank') return '';
+        try {
+          const parsed = new URL(trimmed);
+          if (parsed.origin === 'null') return '';
+          return `${parsed.origin}${parsed.pathname}${parsed.search}`;
+        } catch {
+          const idx = trimmed.indexOf('#');
+          return idx >= 0 ? trimmed.slice(0, idx) : trimmed;
+        }
+      };
+      const isQaRecoverableStale = (err: unknown): boolean => {
+        if (context.signal?.aborted) return false;
+        const disposition = dispositionFor(err, 'read');
+        if (disposition !== 'AUTO_RECOVER') return false;
+        if (isRebindableStale(err)) return true;
+        if (!(err instanceof CapabilityError) || err.code !== 'TARGET_STALE') return false;
+        const details = err.details as Record<string, unknown> | undefined;
+        if (details?.canRebind === false || details?.cause === 'poisoned' || details?.cause === 'closing') return false;
+        return true;
+      };
+      const enrichQaTargetStale = (err: unknown, currentTarget: BrowserTarget): unknown => {
+        if (!(err instanceof CapabilityError) || err.code !== 'TARGET_STALE' || !currentTarget?.tabId) {
+          return err;
+        }
+        const found = browser.findQaRebindCandidates(currentTarget, {
+          expectedUrl: params.expectedUrl,
+          fallbackUrl: preQaUrl || currentTarget.url,
+        });
+        const liveAlternatives = found.candidates.slice();
+        if (liveAlternatives.length === 0 && browser.isTabAlive(currentTarget.tabId)) {
+          liveAlternatives.push({
+            tabId: currentTarget.tabId,
+            ...(preQaUrl || currentTarget.url ? { url: preQaUrl || currentTarget.url } : {}),
+            matchKind: 'usable',
+          });
+        }
+        const candidateTabIds = liveAlternatives.map((c) => c.tabId);
+        const existingDetails =
+          err.details && typeof err.details === 'object' && !Array.isArray(err.details)
+            ? (err.details as Record<string, unknown>)
+            : {};
+        const enrichedDetails: Record<string, unknown> = {
+          ...existingDetails,
+          tabId: existingDetails.tabId ?? currentTarget.tabId,
+          canRebind: candidateTabIds.length > 0 ? true : (existingDetails.canRebind ?? false),
+          recovery: 'anti.browser.rebind_target',
+          ...(candidateTabIds.length > 0
+            ? {
+                candidateTabIds,
+                suggestedTabId: candidateTabIds[0],
+                usableTabs: liveAlternatives.map((c) => ({ id: c.tabId, ...(c.url ? { url: c.url } : {}) })),
+                nextCall: { tool: 'anti.browser.rebind_target', args: { tabId: candidateTabIds[0] } },
+              }
+            : {}),
+        };
+        let enrichedMessage = err.message;
+        if (candidateTabIds.length > 0 && !enrichedMessage.includes(candidateTabIds[0]!)) {
+          const listing = liveAlternatives
+            .slice(0, 3)
+            .map((c) => (c.url ? `${c.tabId} (${c.url})` : c.tabId))
+            .join(', ');
+          enrichedMessage = `${enrichedMessage}. Valid live tab(s) for anti.browser.rebind_target: ${listing}.`;
+        }
+        return new CapabilityError('TARGET_STALE', enrichedMessage, enrichedDetails);
+      };
+      const tryAutoRebindOnce = async (reason: string, sourceErr?: unknown): Promise<BrowserTarget | null> => {
+        if (autoReboundOnce || context.signal?.aborted || !effectiveTarget?.tabId) return null;
+        // 1. Same-tab refresh when the tab itself is still alive on the same page
+        // (e.g. storefront reload / documentGeneration drift during QA).
+        if (sourceErr !== undefined && browser.isTabAlive(effectiveTarget.tabId)) {
+          const liveUrl = await browser.getLiveTabUrl(effectiveTarget.tabId).catch(() => '');
+          let stillMatchesPage = false;
+          if (typeof params.expectedUrl === 'string' && params.expectedUrl.trim()) {
+            const routeCheck = checkRouteIdentity(params.expectedUrl, liveUrl, browser.getTabRedirectChain(effectiveTarget.tabId));
+            stillMatchesPage = routeCheck.ok;
+          } else {
+            const baselineNorm = normalizeUrlForQa(preQaUrl || effectiveTarget.url);
+            const liveNorm = normalizeUrlForQa(liveUrl);
+            stillMatchesPage = baselineNorm.length > 0
+              ? liveNorm === baselineNorm
+              : liveNorm.length > 0;
+          }
+          if (stillMatchesPage) {
+            autoReboundOnce = true;
+            receiptRecovery.attempted = 1;
+            try {
+              const rebound = browser.rebindTarget({ tabId: effectiveTarget.tabId }, effectiveTarget);
+              if (rebound?.success && rebound.tabId) {
+                const recoveredTarget: BrowserTarget = {
+                  ...effectiveTarget,
+                  tabId: rebound.tabId,
+                  documentGeneration: rebound.documentGeneration,
+                  browserEpoch: rebound.browserEpoch,
+                  url: rebound.url ?? (liveUrl || effectiveTarget.url),
+                };
+                console.info(
+                  `[theme-qa] Auto-rebound stale target '${effectiveTarget.tabId}' -> '${recoveredTarget.tabId}' (same-tab refresh, docGen=${recoveredTarget.documentGeneration}, reason=${reason})`
+                );
+                effectiveTarget = recoveredTarget;
+                receiptRecovery.succeeded = 1;
+                return recoveredTarget;
+              }
+            } catch {
+              // Fall through to alternative live tab search if same-tab rebind refused.
+            }
+          }
+        }
+        // 2. Alternative live tab in the same URL / host failover / same capsule.
+        const found = browser.findQaRebindCandidates(effectiveTarget, {
+          expectedUrl: params.expectedUrl,
+          fallbackUrl: preQaUrl || effectiveTarget.url,
+        });
+        const candidateTabId = found.sameUrlTabId ?? found.failoverTabId ?? found.sameCapsuleTabId;
+        if (!candidateTabId || candidateTabId === effectiveTarget.tabId) {
+          return null;
+        }
+        autoReboundOnce = true;
+        receiptRecovery.attempted = 1;
+        let rebound: ReturnType<BrowserControlPort['rebindTarget']>;
+        try {
+          rebound = browser.rebindTarget({ tabId: candidateTabId }, effectiveTarget);
+        } catch {
+          return null;
+        }
+        if (!rebound?.success || !rebound.tabId) {
+          return null;
+        }
+        const recoveredTarget: BrowserTarget = {
+          ...effectiveTarget,
+          tabId: rebound.tabId,
+          documentGeneration: rebound.documentGeneration,
+          browserEpoch: rebound.browserEpoch,
+          url: rebound.url ?? effectiveTarget.url,
+        };
+        if (typeof params.expectedUrl === 'string' && params.expectedUrl.trim()) {
+          const recoveredUrl = await browser.getLiveTabUrl(recoveredTarget.tabId).catch(() => '');
+          const recoveredRoute = checkRouteIdentity(params.expectedUrl, recoveredUrl, browser.getTabRedirectChain(recoveredTarget.tabId));
+          if (!recoveredRoute.ok) {
+            const landedPath = (() => { try { return new URL(recoveredRoute.observedUrl).pathname; } catch { return recoveredRoute.observedUrl; } })();
+            const authDrift = (recoveredRoute.code === 'URL_THEME_MISMATCH' || recoveredRoute.code === 'URL_PATH_MISMATCH') && AUTH_ROUTE_RE.test(landedPath);
+            if (!authDrift) {
+              return null;
+            }
+          }
+        }
+        if (recoveredTarget.tabId !== target.tabId) {
+          rebindLock = await acquireQaRunLockWithWait(recoveredTarget.tabId, {
+            leaseMs: DEADLINES.toolPolicyMs + QA_RUN_LOCK_GRACE_MS,
+            waitMs: effectiveWaitIfBusyMs,
+            signal: context.signal,
+            runId: lockRunId,
+          });
+        }
+        const matchKind = candidateTabId === found.sameUrlTabId
+          ? 'same-url'
+          : candidateTabId === found.failoverTabId
+            ? 'failover'
+            : 'same-capsule';
+        console.info(
+          `[theme-qa] Auto-rebound stale target '${effectiveTarget.tabId}' -> '${recoveredTarget.tabId}' (${matchKind}, docGen=${recoveredTarget.documentGeneration}, reason=${reason})`
+        );
+        effectiveTarget = recoveredTarget;
+        receiptRecovery.succeeded = 1;
+        return recoveredTarget;
+      };
       const runValidate = async (t: BrowserTarget) => themeQaWorkflow!.validate({
         signal: context.signal,
         runId,
@@ -3092,11 +3281,15 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
       });
       // One QA run per tab: a run reloads, emulates and scrolls the tab, so a second concurrent run would corrupt
       // both. The lock is taken before the try so a busy tab throws QA_BUSY without writing a receipt for a run
-      // that never started. It is released only in the finally below, once the workflow has stopped: an aborted
-      // request stops the workflow through the signal handed to validate, it does not free the tab early. An
-      // expired lease frees a tab whose run hung.
+      // that never started. Bounded wait absorbs brief overlaps; if still busy, QA_BUSY names the active runId
+      // and estimated remaining time. It is released only in the finally below, once the workflow has stopped.
       const runLock = target?.tabId
-        ? acquireQaRunLock(target.tabId, { leaseMs: DEADLINES.toolPolicyMs + QA_RUN_LOCK_GRACE_MS })
+        ? await acquireQaRunLockWithWait(target.tabId, {
+            leaseMs: DEADLINES.toolPolicyMs + QA_RUN_LOCK_GRACE_MS,
+            waitMs: effectiveWaitIfBusyMs,
+            signal: context.signal,
+            runId: lockRunId,
+          })
         : undefined;
       try {
         if (!target?.tabId) {
@@ -3105,16 +3298,34 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
         if (!themeQaWorkflow) {
           throw new CapabilityError('CAPABILITY_NOT_FOUND', 'Theme QA workflow is not available');
         }
+        // Pre-flight liveness check: when the bound tab is already gone (closed / webContents swapped),
+        // auto-rebind once to a live same-URL / failover / same-capsule tab BEFORE preflight URL checks
+        // (which would otherwise read '' from getLiveTabUrl and fail with URL_PATH_MISMATCH).
+        if (!browser.isTabAlive(effectiveTarget.tabId)) {
+          const recovered = await tryAutoRebindOnce('bound-tab-gone');
+          if (!recovered) {
+            throw enrichQaTargetStale(
+              new CapabilityError('TARGET_STALE', `Bound tab '${effectiveTarget.tabId}' is no longer alive`, {
+                cause: 'tab-gone',
+                tabId: effectiveTarget.tabId,
+                canRebind: true,
+                recovery: 'anti.browser.rebind_target',
+              }),
+              effectiveTarget
+            );
+          }
+        }
+        preQaUrl = (await browser.getLiveTabUrl(effectiveTarget.tabId).catch(() => '')) || effectiveTarget.url || '';
         if (qaOptions.baselineViewports) {
-          const baselineUrl = await browser.getLiveTabUrl(target.tabId).catch(() => '');
+          const baselineUrl = preQaUrl || await browser.getLiveTabUrl(effectiveTarget.tabId).catch(() => '');
           baselineResolution = resolveBaselineViewports(qaOptions.baselineViewports, {
-            workspaceId: context.workspaceId ?? target.workspaceId,
+            workspaceId: context.workspaceId ?? effectiveTarget.workspaceId,
             origin: originOfUrl(baselineUrl),
             pathname: pathnameOfUrl(baselineUrl),
           });
         }
         if (qaOptions.greenfield) {
-          const greenfieldOrigin = originOfUrl(await browser.getLiveTabUrl(target.tabId).catch(() => ''));
+          const greenfieldOrigin = originOfUrl(preQaUrl || await browser.getLiveTabUrl(effectiveTarget.tabId).catch(() => ''));
           const existingBaselines = listPromotedBaselineIds(browser, { workspaceId: context?.workspaceId, projectId: context?.projectId, origin: greenfieldOrigin });
           if (existingBaselines.length > 0) {
             const summary = summarizeBaselineIds(existingBaselines);
@@ -3129,8 +3340,8 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
           greenfieldInput = { reason: qaOptions.greenfield.reason, baselineExists: false };
         }
         if (typeof params.expectedUrl === 'string' && params.expectedUrl.trim()) {
-          const observedUrl = await browser.getLiveTabUrl(target.tabId);
-          const routeCheck = checkRouteIdentity(params.expectedUrl, observedUrl, browser.getTabRedirectChain(target.tabId));
+          const observedUrl = preQaUrl || await browser.getLiveTabUrl(effectiveTarget.tabId);
+          const routeCheck = checkRouteIdentity(params.expectedUrl, observedUrl, browser.getTabRedirectChain(effectiveTarget.tabId));
           if (!routeCheck.ok) {
             // Haravan sends an auth-gated route to its hosted sign-in and drops ?themeid=; that landing is the
             // platform's page, so the run is unmeasured (authRedirect) rather than a route-gate error.
@@ -3139,56 +3350,36 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
             if (!authDrift) {
               throw new CapabilityError(
                 routeCheck.status,
-                `Theme QA route gate failed on tab '${target.tabId}': ${routeCheck.reason || routeCheck.status} (observed: ${routeCheck.observedUrl || 'unknown'})`
+                `Theme QA route gate failed on tab '${effectiveTarget.tabId}': ${routeCheck.reason || routeCheck.status} (observed: ${routeCheck.observedUrl || 'unknown'})`
               );
             }
             authLandingNote = `AUTH_REDIRECT: Route '${params.expectedUrl}' landed on authentication page '${routeCheck.observedUrl}' (${routeCheck.code}); the page is not graded`;
           }
         }
-        // Auto-recovery is narrow by design: only a TARGET_STALE (or sibling
-        // transient code) whose error details carry a rebind signal AND whose
-        // host can name a failover tab earns exactly one re-validate on the new
-        // target. Route gate, identity, and policy errors above are preflight
-        // hard blocks and never enter this path. Full validate() is not blindly
-        // retried — the failover target makes the reload/barrier re-run sound.
+        // Auto-recovery is bounded to ONE safe rebind: when TARGET_STALE fires during validate
+        // (same-URL reload/docGen drift, webContents swap, or tab closed with a live same-URL /
+        // failover / same-capsule replacement), rebind once with a log and re-validate cleanly.
+        // Route gate, identity, and policy errors above are preflight hard blocks and never enter
+        // this path. If recovery is impossible, enrich TARGET_STALE with valid live tabIds for
+        // `anti.browser.rebind_target`.
         let report: ThemeQaReport;
         try {
-          report = await runValidate(target);
+          report = await runValidate(effectiveTarget);
         } catch (firstErr) {
           const disposition = dispositionFor(firstErr, 'read');
           receiptDisposition = disposition;
-          if (disposition !== 'AUTO_RECOVER' || !isRebindableStale(firstErr)) {
-            throw firstErr;
+          if (!isQaRecoverableStale(firstErr)) {
+            throw enrichQaTargetStale(firstErr, effectiveTarget);
           }
-          const failoverTabId = browser.resolveFailoverTargetTab(target.tabId);
-          if (!failoverTabId || failoverTabId === target.tabId) {
-            throw firstErr;
+          const recoveredTarget = await tryAutoRebindOnce('validate-stale', firstErr);
+          if (!recoveredTarget) {
+            throw enrichQaTargetStale(firstErr, effectiveTarget);
           }
-          receiptRecovery.attempted = 1;
-          const rebound = browser.rebindTarget({ tabId: failoverTabId }, target);
-          if (!rebound?.success || !rebound.tabId) {
-            throw firstErr;
+          try {
+            report = await runValidate(recoveredTarget);
+          } catch (retryErr) {
+            throw enrichQaTargetStale(retryErr, effectiveTarget);
           }
-          const recoveredTarget: BrowserTarget = {
-            ...target,
-            tabId: rebound.tabId,
-            documentGeneration: rebound.documentGeneration,
-            browserEpoch: rebound.browserEpoch,
-            url: rebound.url ?? target.url,
-          };
-          // A failover tab is a different document — the preflight route gate
-          // must pass on IT before revalidation, or we'd certify the wrong page.
-          if (typeof params.expectedUrl === 'string' && params.expectedUrl.trim()) {
-            const recoveredUrl = await browser.getLiveTabUrl(recoveredTarget.tabId);
-            const recoveredRoute = checkRouteIdentity(params.expectedUrl, recoveredUrl, browser.getTabRedirectChain(recoveredTarget.tabId));
-            if (!recoveredRoute.ok) {
-              throw firstErr; // refuse: failover does not satisfy the route contract
-            }
-          }
-          // Recovery succeeded at the rebind — record it BEFORE revalidation so
-          // the staged report serializes the real counters, not a stale zero.
-          receiptRecovery.succeeded = 1;
-          report = await runValidate(recoveredTarget);
         }
         const summary = report.summary;
         finalReport = report;
@@ -3456,6 +3647,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
         throw err;
       } finally {
         // Nothing below measures the tab any more; free it for the next run before the receipt is written.
+        rebindLock?.release();
         runLock?.release();
         // Workspace-side QA receipt: consuming runtimes (OMP post-hooks) gate fix
         // handoffs on this file, not on agent prose. It is emitted on EVERY terminal
@@ -3464,7 +3656,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
         // `observedUrl` probe) must never change the QA call's own outcome.
         try {
           if (confinedRoot) {
-            const tabId = target?.tabId;
+            const tabId = effectiveTarget?.tabId;
             const observedUrl = tabId ? await browser.getLiveTabUrl(tabId).catch(() => '') : '';
             const settleSource = finalReport?.settleReceipt;
             const summaryExtras = (finalReport?.summary ?? {}) as { certificationReasons?: unknown; thresholdsSource?: unknown; readAs?: unknown; viewport?: { width?: number; requestedWidth?: number | null; observedWidth?: number } };
@@ -3485,8 +3677,8 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
               callId,
               annotationId: params.annotationId || null,
               tabId: tabId || null,
-              documentGeneration: target?.documentGeneration ?? null,
-              browserEpoch: (target as { browserEpoch?: number } | undefined)?.browserEpoch ?? null,
+              documentGeneration: effectiveTarget?.documentGeneration ?? null,
+              browserEpoch: (effectiveTarget as { browserEpoch?: number } | undefined)?.browserEpoch ?? null,
               expectedUrl: params.expectedUrl || null,
               expectedStatus: qaOptions.expectedStatus ?? null,
               observedUrl: observedUrl || null,
@@ -3562,9 +3754,9 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
         }
         // The toolbar row mirrors what this call returns (certification included, so after the receipt step).
         // Publishing is advisory: a host that cannot take it never changes the QA call's outcome.
-        if (finalReport && target?.tabId && cockpit) {
+        if (finalReport && effectiveTarget?.tabId && cockpit) {
           try {
-            cockpit.publishThemeQaState(target.tabId, finalReport);
+            cockpit.publishThemeQaState(effectiveTarget.tabId, finalReport);
           } catch {
             // The row stays as it was.
           }
@@ -3776,18 +3968,8 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     description: 'Alias for theme.qa_validate',
     risk: 'read',
     requiresBrowserTarget: true,
-    policy: makeBrowserPolicy({ effect: 'read', risk: 'read', requiresBrowserTarget: true, lane: 'short-passive', timeoutMs: 60_000 }),
-    inputSchema: {
-      type: 'object',
-      properties: {
-        tabId: { type: 'string' },
-        workspaceRoot: { type: 'string' },
-        greenfield: { type: 'object', description: 'Declare that no visual baseline exists yet for this storefront (a new build)', properties: { reason: { type: 'string' } }, required: ['reason'] },
-        multiBreakpoint: { type: 'boolean' },
-        baselineViewports: baselineViewportsSchema(),
-        ...qaScopeProperties(),
-      },
-    },
+    policy: qaValidatePolicy,
+    inputSchema: qaValidateInputSchema,
     execute: (params: Record<string, unknown>, context) => catalogue.get('theme.qa_validate')!.execute(params, context),
   });
 

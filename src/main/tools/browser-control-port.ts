@@ -3569,7 +3569,11 @@ export class BrowserControlPort {
       throw new CapabilityError(
         'TARGET_STALE',
         'Reload failed or timed out before a load-complete document was available',
-        staleDetails(liveUrl && urlBefore && liveUrl !== urlBefore ? 'navigated-away' : 'tab-gone', { tabId })
+        staleDetails(liveUrl && urlBefore && liveUrl !== urlBefore ? 'navigated-away' : 'tab-gone', {
+          tabId,
+          canRebind: true,
+          recovery: 'anti.browser.rebind_target',
+        })
       );
     }
 
@@ -5820,6 +5824,148 @@ export class BrowserControlPort {
     // capsule, and no fallback path below may soften that.
     this.host.setAutomationTabId(cleanId);
     return { success: true, tabId: cleanId };
+  }
+
+  /** Public liveness check for QA target pre-flight and stale recovery. */
+  public isTabAlive(tabId?: string | null): boolean {
+    return this.isTabLive(tabId);
+  }
+
+  /**
+   * Resolves authorized live alternative tabs for a stale QA target without widening
+   * project/workspace/session isolation. Candidates are drawn strictly from host failover,
+   * auto-bind, usableTabs, and project-affiliated rows, then ordered so a same-URL or
+   * same-capsule replacement can be safely auto-rebound once, or surfaced on refusal for
+   * `anti.browser.rebind_target`.
+   */
+  public findQaRebindCandidates(
+    target: BrowserTarget,
+    options?: { expectedUrl?: string; fallbackUrl?: string }
+  ): {
+    sameUrlTabId?: string;
+    failoverTabId?: string;
+    sameCapsuleTabId?: string;
+    candidates: Array<{ tabId: string; url?: string; matchKind: 'same-url' | 'failover' | 'same-capsule' | 'usable' }>;
+  } {
+    const boundTabId = target?.tabId?.trim() || '';
+    const normalizeUrl = (raw?: string): string | undefined => {
+      if (typeof raw !== 'string') return undefined;
+      const trimmed = raw.trim();
+      if (!trimmed || trimmed === 'about:blank') return undefined;
+      try {
+        const parsed = new URL(trimmed);
+        if (parsed.origin === 'null') return undefined;
+        return `${parsed.origin}${parsed.pathname}${parsed.search}`;
+      } catch {
+        const hashIdx = trimmed.indexOf('#');
+        return hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+      }
+    };
+    const originOf = (raw?: string): string | undefined => {
+      if (typeof raw !== 'string' || !raw.trim()) return undefined;
+      try {
+        const parsed = new URL(raw.trim());
+        return parsed.origin === 'null' ? undefined : parsed.origin;
+      } catch {
+        return undefined;
+      }
+    };
+
+    const targetUrlNorm = normalizeUrl(options?.expectedUrl) ?? normalizeUrl(options?.fallbackUrl) ?? normalizeUrl(target?.url);
+    const targetOrigin = originOf(options?.expectedUrl) ?? originOf(options?.fallbackUrl) ?? originOf(target?.url);
+
+    const failoverRaw = boundTabId ? this.resolveFailoverTargetTab(boundTabId) : undefined;
+    const failoverTabId = failoverRaw && failoverRaw !== boundTabId && this.isTabLive(failoverRaw) ? failoverRaw : undefined;
+
+    let autoBindId: string | undefined;
+    try {
+      const candidate = this.resolveAutoBindCandidate({ target });
+      if (candidate && candidate !== boundTabId && this.isTabLive(candidate)) autoBindId = candidate;
+    } catch {
+      autoBindId = undefined;
+    }
+
+    const byId = new Map<string, { url?: string; affiliated: boolean; storefrontMatch: boolean }>();
+    const addCandidate = (id: string, url?: string, affiliated = false, storefrontMatch = false): void => {
+      const clean = id.trim();
+      if (!clean || clean === boundTabId || !this.isTabLive(clean)) return;
+      const resolvedUrl = (typeof url === 'string' && url.trim().length > 0 ? url.trim() : undefined) ?? this.safeTabUrl(clean);
+      const prev = byId.get(clean);
+      if (!prev) {
+        byId.set(clean, { url: resolvedUrl, affiliated, storefrontMatch });
+      } else {
+        if (!prev.url && resolvedUrl) prev.url = resolvedUrl;
+        if (affiliated) prev.affiliated = true;
+        if (storefrontMatch) prev.storefrontMatch = true;
+      }
+    };
+
+    if (failoverTabId) addCandidate(failoverTabId, undefined, true, false);
+    if (autoBindId) addCandidate(autoBindId, undefined, true, true);
+    if (boundTabId) {
+      try {
+        for (const u of this.usableTabs(boundTabId)) {
+          addCandidate(u.id, u.url, true, false);
+        }
+      } catch {}
+    }
+    try {
+      const rows = this.listTabs({ target, scope: 'project', affiliatedOnly: true });
+      for (const row of rows) {
+        if (!isTabRecord(row)) continue;
+        const rec = row as unknown as Record<string, unknown>;
+        if (rec.affiliated === false) continue;
+        addCandidate(row.id, typeof row.url === 'string' ? row.url : undefined, true, rec.storefrontMatch === true);
+      }
+    } catch {}
+
+    let sameUrlTabId: string | undefined;
+    if (targetUrlNorm) {
+      for (const [id, info] of byId.entries()) {
+        if (normalizeUrl(info.url) === targetUrlNorm) {
+          sameUrlTabId = id;
+          break;
+        }
+      }
+    }
+
+    let sameCapsuleTabId: string | undefined = autoBindId;
+    if (!sameCapsuleTabId) {
+      const affiliatedLive = Array.from(byId.entries()).filter(([, info]) => info.affiliated);
+      if (targetOrigin) {
+        const sameOriginTabs = affiliatedLive.filter(([, info]) => originOf(info.url) === targetOrigin);
+        if (sameOriginTabs.length === 1) {
+          sameCapsuleTabId = sameOriginTabs[0]![0];
+        }
+      } else if (affiliatedLive.length === 1) {
+        sameCapsuleTabId = affiliatedLive[0]![0];
+      }
+    }
+
+    const ordered: Array<{ tabId: string; url?: string; matchKind: 'same-url' | 'failover' | 'same-capsule' | 'usable' }> = [];
+    const emitted = new Set<string>();
+    const pushIfNew = (tabId: string | undefined, matchKind: 'same-url' | 'failover' | 'same-capsule' | 'usable'): void => {
+      if (!tabId || emitted.has(tabId)) return;
+      const info = byId.get(tabId);
+      if (!info) return;
+      emitted.add(tabId);
+      ordered.push({ tabId, ...(info.url ? { url: info.url } : {}), matchKind });
+    };
+
+    pushIfNew(sameUrlTabId, 'same-url');
+    pushIfNew(failoverTabId, 'failover');
+    pushIfNew(sameCapsuleTabId, 'same-capsule');
+    for (const tabId of byId.keys()) {
+      if (ordered.length >= 8) break;
+      pushIfNew(tabId, 'usable');
+    }
+
+    return {
+      ...(sameUrlTabId ? { sameUrlTabId } : {}),
+      ...(failoverTabId ? { failoverTabId } : {}),
+      ...(sameCapsuleTabId ? { sameCapsuleTabId } : {}),
+      candidates: ordered,
+    };
   }
 
   /** Public failover lookup for QA auto-recovery: names a live replacement tab

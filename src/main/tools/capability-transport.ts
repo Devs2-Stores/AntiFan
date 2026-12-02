@@ -134,6 +134,13 @@ type EffectAcknowledgement = 'no-effect' | 'effect-possible' | 'effect-committed
 
 const CANONICAL_TAB_PATTERN = /^(tab-[a-zA-Z0-9_\-]+|[0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?)$/i;
 
+const QA_VALIDATE_CAPABILITIES = new Set<string>([
+  'theme.qa_validate',
+  'anti.theme.qa_validate',
+  'anti.theme.qa.validate',
+  'antifan_theme_qa_validate',
+]);
+
 /**
  * Capabilities allowed to auto-resync an attachment's bound documentGeneration to the
  * live tab generation when dispatched without snapshot refs on the same origin/URL.
@@ -143,8 +150,7 @@ const CANONICAL_TAB_PATTERN = /^(tab-[a-zA-Z0-9_\-]+|[0-9a-f]{8}(?:-[0-9a-f]{4}-
 export const AUTO_RESYNC_GENERATION_CAPABILITIES = new Set<string>([
   'anti.qa.state_matrix',
   'anti.qa.batch_matrix',
-  'theme.qa_validate',
-  'anti.theme.qa_validate',
+  ...QA_VALIDATE_CAPABILITIES,
   'anti.layout.compare_candidates',
   'anti.qa.variant_image_probe',
   'anti.qa.cart_contract',
@@ -1494,7 +1500,35 @@ export class CapabilityTransportAdapter {
           }
         }
       }
+      let qaAutoReboundTabId: string | undefined;
+      if (QA_VALIDATE_CAPABILITIES.has(intent.name) && data && typeof data === 'object' && 'target' in data) {
+        const qaTargetObj = (data as { target?: { tabId?: unknown; documentGeneration?: unknown; url?: unknown } }).target;
+        const qaTargetTabId =
+          qaTargetObj && typeof qaTargetObj.tabId === 'string' && qaTargetObj.tabId.trim().length > 0
+            ? qaTargetObj.tabId.trim()
+            : undefined;
+        if (qaTargetTabId && qaTargetTabId !== boundTabIdForResync && this.catalogue.tabExists(qaTargetTabId) !== false) {
+          const qaTargetDocGen =
+            typeof qaTargetObj?.documentGeneration === 'number' && Number.isFinite(qaTargetObj.documentGeneration) && qaTargetObj.documentGeneration > 0
+              ? Math.floor(qaTargetObj.documentGeneration)
+              : (this.attachmentRegistry.getDocumentGeneration?.(qaTargetTabId) ?? this.catalogue.getDocumentGeneration?.(qaTargetTabId));
+          const qaTargetUrl = this.extractResultUrl(data) ?? this.resolveLiveTabUrl(qaTargetTabId);
+          const rotatedRev = await this.attachmentRegistry.updateAttachmentTab(
+            authority.attachmentId,
+            qaTargetTabId,
+            qaTargetDocGen,
+            undefined,
+            qaTargetUrl
+          );
+          if (rotatedRev) {
+            replacementAuthorityRevision = rotatedRev;
+            qaAutoReboundTabId = qaTargetTabId;
+            noteBindingTransition(qaTargetTabId, 'heal-failover');
+          }
+        }
+      }
       if (
+        !qaAutoReboundTabId &&
         AUTO_RESYNC_GENERATION_CAPABILITIES.has(intent.name) &&
         boundTabIdForResync &&
         !intentCarriesSnapshotRef(intent.params) &&
@@ -1631,8 +1665,7 @@ export class CapabilityTransportAdapter {
       const shouldResyncOnError =
         intent.name === 'anti.qa.batch_matrix' ||
         intent.name === 'anti.qa.state_matrix' ||
-        intent.name === 'theme.qa_validate' ||
-        intent.name === 'anti.theme.qa_validate';
+        QA_VALIDATE_CAPABILITIES.has(intent.name);
       const boundTabOnError = effectiveBoundTabId;
       const boundGenOnError = effectiveBoundGen;
       const boundUrlOnError = effectiveBoundUrl;

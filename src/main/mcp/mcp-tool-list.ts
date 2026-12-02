@@ -50,7 +50,7 @@ export function buildMcpToolList(transport?: CapabilityTransportAdapter, isHighR
     if (item.name === 'antifan_set_device_preset') generated.push({ ...item, name: 'anti.browser.set_device' }, { ...item, name: 'anti.browser.viewport.set_preset' }, { ...item, name: 'anti.browser.set_device_preset' });
     if (item.name === 'antifan_list_device_presets') generated.push({ ...item, name: 'anti.browser.viewport.list_presets' });
     if (item.name === 'antifan_toggle_split_review') generated.push({ ...item, name: 'anti.browser.split_review' }, { ...item, name: 'browser.split_review' });
-    if (item.name === 'antifan_theme_qa_validate') generated.push({ ...item, name: 'anti.theme.qa.validate' }, { ...item, name: 'anti.theme.qa_validate' });
+    if (item.name === 'theme.qa_validate' || item.name === 'antifan_theme_qa_validate') generated.push({ ...item, name: 'anti.theme.qa.validate' }, { ...item, name: 'anti.theme.qa_validate' });
     if (item.name === 'antifan_theme_debug_bundle') generated.push({ ...item, name: 'anti.theme.debug.bundle' }, { ...item, name: 'anti.theme.debug_bundle' });
     if (item.name === 'antifan_theme_qa_repair_begin') generated.push({ ...item, name: 'anti.theme.qa_repair.begin' }, { ...item, name: 'theme.qa_repair.begin' });
     if (item.name === 'antifan_theme_qa_repair_verify') generated.push({ ...item, name: 'anti.theme.qa_repair.verify' }, { ...item, name: 'theme.qa_repair.verify' });
