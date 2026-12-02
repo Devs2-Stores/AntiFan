@@ -154,4 +154,61 @@ describe('Workspace file port', () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('rejects URI schemes, NUL bytes, and Windows colons with INVALID_ARGUMENT before touching disk', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-files-uri-'));
+    try {
+      const port = new WorkspaceFilePort();
+      for (const badPath of [
+        'https://example.com/assets/style.css',
+        'http://localhost:3000/index.html',
+        'file:///E:/Work/theme.css',
+        'foo\0bar.txt',
+      ]) {
+        assert.throws(
+          () => port.read(root, badPath),
+          (error: unknown) => error instanceof CapabilityError && error.code === 'INVALID_ARGUMENT',
+          `read must reject "${badPath}" with INVALID_ARGUMENT`
+        );
+        await assert.rejects(
+          () => port.write(root, badPath, 'x'),
+          (error: unknown) => error instanceof CapabilityError && error.code === 'INVALID_ARGUMENT',
+          `write must reject "${badPath}" with INVALID_ARGUMENT`
+        );
+      }
+      if (process.platform === 'win32') {
+        await assert.rejects(
+          () => port.write(root, 'assets/file.css:stream', 'x'),
+          (error: unknown) => error instanceof CapabilityError && error.code === 'INVALID_ARGUMENT'
+        );
+      }
+      assert.deepStrictEqual(fs.readdirSync(root), [], 'rejected paths must not create any files or directories');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('pre-checks writeCAS expectedSha256 before creating parent directories or temp files', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-files-cas-'));
+    try {
+      const port = new WorkspaceFilePort();
+      await assert.rejects(
+        () => port.writeCAS(root, 'nested/deep/missing.css', 'body{}', 'deadbeef'.repeat(8)),
+        (error: unknown) => error instanceof CapabilityError && error.code === 'CAS_MISMATCH'
+      );
+      assert.strictEqual(
+        fs.existsSync(path.join(root, 'nested')),
+        false,
+        'a mismatched writeCAS must not create empty parent directories'
+      );
+
+      const created = await port.writeCAS(root, 'nested/deep/ok.css', 'body { color: blue; }', '');
+      assert.strictEqual(fs.existsSync(created.path), true);
+      const updated = await port.writeCAS(root, 'nested/deep/ok.css', 'body { color: green; }', created.sha256);
+      assert.strictEqual(updated.previousSha256, created.sha256);
+      assert.strictEqual(fs.readFileSync(updated.path, 'utf8'), 'body { color: green; }');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

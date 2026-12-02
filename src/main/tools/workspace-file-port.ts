@@ -40,6 +40,32 @@ export class WorkspaceFilePort {
     const target = this.resolve(root, relativePath);
     const data = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
     if (data.byteLength > this.maxBytes) throw new CapabilityError('ARTIFACT_TOO_LARGE', `File exceeds ${this.maxBytes} byte limit`);
+    // Pre-check CAS before creating parent directories or temporary files so a failing CAS
+    // never leaves empty directories or temp artifacts behind; writeAtomicWithRetry still
+    // re-checks right before rename to close any TOCTOU window.
+    if (expectedSha256 !== undefined) {
+      let currentTargetSha: string | undefined;
+      if (fs.existsSync(target)) {
+        const stat = fs.lstatSync(target);
+        if (stat.isDirectory()) {
+          throw new CapabilityError(
+            'INVALID_ARGUMENT',
+            `Target path is a directory, cannot overwrite with file: "${target}"`,
+            { target }
+          );
+        }
+        if (stat.isFile()) {
+          currentTargetSha = crypto.createHash('sha256').update(fs.readFileSync(target)).digest('hex');
+        }
+      }
+      if ((currentTargetSha || '').toLowerCase() !== expectedSha256.toLowerCase()) {
+        throw new CapabilityError(
+          'CAS_MISMATCH',
+          `Atomic CAS mismatch for "${target}": expected "${expectedSha256}", actual is "${currentTargetSha || 'FILE_NOT_FOUND'}"`,
+          { target, expectedSha256, actualSha256: currentTargetSha }
+        );
+      }
+    }
     fs.mkdirSync(path.dirname(target), { recursive: true });
     const previousSha256 = await this.writeAtomicWithRetry(target, data, expectedSha256);
     return {
@@ -154,7 +180,26 @@ export class WorkspaceFilePort {
   }
 
   private resolve(root: string, relativePath: string): string {
-    if (!relativePath || path.isAbsolute(relativePath)) throw new CapabilityError('INVALID_ARGUMENT', 'A relative workspace path is required');
+    if (!relativePath || typeof relativePath !== 'string' || path.isAbsolute(relativePath)) {
+      throw new CapabilityError('INVALID_ARGUMENT', 'A relative workspace path is required');
+    }
+    if (relativePath.includes('\0')) {
+      throw new CapabilityError('INVALID_ARGUMENT', 'Workspace path must not contain NUL bytes', { path: relativePath });
+    }
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(relativePath)) {
+      throw new CapabilityError(
+        'INVALID_ARGUMENT',
+        `Expected a relative workspace file path, not a URI or drive-qualified path: "${relativePath}" (pass a path relative to the workspace root, e.g. "assets/style.css")`,
+        { path: relativePath }
+      );
+    }
+    if (process.platform === 'win32' && relativePath.includes(':')) {
+      throw new CapabilityError(
+        'INVALID_ARGUMENT',
+        `Workspace path contains an invalid Windows colon character: "${relativePath}" (pass a relative workspace file path without colons)`,
+        { path: relativePath }
+      );
+    }
     const target = path.resolve(root, relativePath);
     assertNoReparseTraversal(root, target);
     return assertWorkspaceContained(root, target);
