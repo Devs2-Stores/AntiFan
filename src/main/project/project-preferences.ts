@@ -51,19 +51,42 @@ function cleanAppearance(value: unknown): ProjectAppearance | undefined {
   return out.color || out.starred || out.orcaTarget ? out : undefined;
 }
 
+function sleepSyncMs(ms: number): void {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {}
+}
+
 export class ProjectPreferences {
-  private readonly entries = new Map<string, ProjectAppearance>();
+  private entries = new Map<string, ProjectAppearance>();
+  private lastLoadedMtimeMs: number | undefined;
+  private lastLoadedSize: number | undefined;
 
   constructor(private readonly filePath: string) {
     this.load();
   }
 
-  private load(): void {
+  private snapshotEntries(): Record<string, ProjectAppearance> {
+    const out: Record<string, ProjectAppearance> = {};
+    for (const [id, appearance] of this.entries) out[id] = { ...appearance };
+    return out;
+  }
+
+  private loadFromDisk(stat?: fs.Stats): void {
+    let fileStat = stat;
+    if (!fileStat) {
+      try {
+        fileStat = fs.statSync(this.filePath);
+      } catch {
+        return; // First run, or unreadable: start empty, never throw at boot.
+      }
+    }
+    if (!fileStat.isFile()) return;
     let text: string;
     try {
       text = fs.readFileSync(this.filePath, 'utf8');
     } catch {
-      return; // First run, or unreadable: start empty, never throw at boot.
+      return; // Unreadable: keep existing entries safe.
     }
     let parsed: unknown;
     try {
@@ -73,23 +96,48 @@ export class ProjectPreferences {
     }
     const projects = parsed && typeof parsed === 'object' ? (parsed as { projects?: unknown }).projects : undefined;
     if (!projects || typeof projects !== 'object' || Array.isArray(projects)) return;
+    const loaded = new Map<string, ProjectAppearance>();
     for (const [id, value] of Object.entries(projects as Record<string, unknown>)) {
-      if (this.entries.size >= PROJECT_PREFERENCES_MAX) break;
+      if (loaded.size >= PROJECT_PREFERENCES_MAX) break;
       if (!isControlPlaneId(id, 'project')) continue;
       const appearance = cleanAppearance(value);
-      if (appearance) this.entries.set(id, appearance);
+      if (appearance) loaded.set(id, appearance);
+    }
+    this.entries = loaded;
+    this.lastLoadedMtimeMs = fileStat.mtimeMs;
+    this.lastLoadedSize = fileStat.size;
+  }
+
+  private syncFromDiskIfNewer(): void {
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(this.filePath);
+    } catch {
+      return;
+    }
+    if (!stat.isFile()) return;
+    if (
+      this.lastLoadedMtimeMs === undefined ||
+      stat.mtimeMs > this.lastLoadedMtimeMs ||
+      (stat.mtimeMs === this.lastLoadedMtimeMs && stat.size !== this.lastLoadedSize)
+    ) {
+      this.loadFromDisk(stat);
     }
   }
 
+  private load(): void {
+    this.loadFromDisk();
+  }
+
   get(projectId: string): ProjectAppearance {
+    this.syncFromDiskIfNewer();
     const found = this.entries.get(projectId);
     return found ? { ...found } : {};
   }
 
   list(): Record<string, ProjectAppearance> {
-    const out: Record<string, ProjectAppearance> = {};
-    for (const [id, appearance] of this.entries) out[id] = { ...appearance };
-    return out;
+    this.syncFromDiskIfNewer();
+    return this.snapshotEntries();
   }
 
   /**
@@ -98,6 +146,7 @@ export class ProjectPreferences {
    * and nothing changed. Persists before returning so an accepted answer is a durable one.
    */
   set(projectId: string, patch: ProjectAppearancePatch): ProjectAppearance | undefined {
+    this.syncFromDiskIfNewer();
     if (!isControlPlaneId(projectId, 'project')) return undefined;
     if (patch.color !== undefined && patch.color !== null
       && !(typeof patch.color === 'string' && TERMINAL_CATEGORY_COLOR_PATTERN.test(patch.color))) {
@@ -136,6 +185,7 @@ export class ProjectPreferences {
    * durable; memory is rolled back so it never disagrees with disk.
    */
   remove(projectId: string): boolean {
+    this.syncFromDiskIfNewer();
     const previous = this.entries.get(projectId);
     if (!previous) return true;
     this.entries.delete(projectId);
@@ -145,12 +195,31 @@ export class ProjectPreferences {
   }
 
   private persist(): boolean {
-    const body: StoredFile = { version: 1, projects: this.list() };
-    const tmp = `${this.filePath}.tmp-${process.pid}`;
+    const body: StoredFile = { version: 1, projects: this.snapshotEntries() };
+    const tmp = `${this.filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
     try {
       fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
       fs.writeFileSync(tmp, JSON.stringify(body), 'utf8');
-      fs.renameSync(tmp, this.filePath);
+      for (let attempt = 0; attempt <= 3; attempt++) {
+        try {
+          fs.renameSync(tmp, this.filePath);
+          break;
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException | undefined)?.code;
+          if ((code === 'EPERM' || code === 'EBUSY') && attempt < 3) {
+            sleepSyncMs(15);
+            continue;
+          }
+          throw err;
+        }
+      }
+      try {
+        const stat = fs.statSync(this.filePath);
+        if (stat.isFile()) {
+          this.lastLoadedMtimeMs = stat.mtimeMs;
+          this.lastLoadedSize = stat.size;
+        }
+      } catch {}
       return true;
     } catch {
       try { fs.unlinkSync(tmp); } catch {}

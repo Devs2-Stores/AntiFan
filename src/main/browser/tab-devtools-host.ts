@@ -49,7 +49,7 @@ import { evaluatePreCaptureQuiescence, type PreCaptureQuiescenceResult } from '.
 import { buildTrackerStubScript, buildTrackerStubTeardownScript, TRACKER_BLOCK_PATTERNS } from './tracker-isolation';
 import type { TrackerIsolationReceipt } from './tracker-isolation';
 import { withEvalCeiling } from './eval-ceiling';
-import { finalizeFullPageTiles, fullPageMaxCssHeight, planTiles, prewarmOptionsForDocument, type PrewarmWalkOptions } from '../verification/full-page-tiles';
+import { finalizeFullPageTiles, fullPageMaxCssHeight, planTiles, prewarmOptionsForDocument, shouldUseTiledFullPageCapture, type PrewarmWalkOptions } from '../verification/full-page-tiles';
 import {
   buildIframeProbeExpression,
   normalizeFrameRef,
@@ -98,11 +98,11 @@ const NO_SURFACE_CAPTURE_PROBE_BOUND_MS = 8_000;
 
 /**
  * Chromium rasterizes a capture into one GPU texture capped at 16384 device px per edge; a
- * taller full-page capture comes back with its lower part blank. Past this height (device px,
- * with headroom under the cap) the page is captured in slices of FULL_PAGE_SLICE_DEVICE_PX each
- * and stitched.
+ * taller full-page capture comes back with its lower part blank. Past this height (device px)
+ * or past FULL_PAGE_MAX_STITCHED_DEVICE_PIXELS, the page is captured in slices of
+ * FULL_PAGE_SLICE_DEVICE_PX each and stitched.
  */
-export const FULL_PAGE_SINGLE_RASTER_MAX_DEVICE_PX = 12_000;
+export const FULL_PAGE_SINGLE_RASTER_MAX_DEVICE_PX = 16_384;
 
 /**
  * Holds slider motion still for a capture whose images kept changing: stops a running Swiper
@@ -3385,7 +3385,7 @@ export class TabDevToolsHost {
             }
             rasterDispatchedAt = Date.now();
             const rasterScale = dpr * zoom;
-            if (mode === 'full-page' && clip && cssCaptureSize.height * rasterScale > FULL_PAGE_SINGLE_RASTER_MAX_DEVICE_PX) {
+            if (mode === 'full-page' && clip && shouldUseTiledFullPageCapture(cssCaptureSize.width, cssCaptureSize.height, rasterScale, FULL_PAGE_SINGLE_RASTER_MAX_DEVICE_PX)) {
               // Every tile shares the one raster bound the lift lease was granted for.
               const tilePlan = planTiles(cssCaptureSize.height, Math.max(1, Math.floor(FULL_PAGE_SLICE_DEVICE_PX / rasterScale)));
               const rasterDeadline = Date.now() + cdpBoundMs;

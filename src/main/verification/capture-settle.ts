@@ -227,7 +227,8 @@ export class CaptureSettleGate {
  * Builds the in-page font readiness script.
  */
 export function buildFontSettleScript(timeoutMs: number): string {
-  return injectedScriptStore.getScript('settle.fonts', { timeoutMs });
+  const base = injectedScriptStore.getScript('settle.fonts', { timeoutMs }).trim().replace(/;+$/, '');
+  return `(() => { if (typeof document !== 'undefined' && document.fonts && document.fonts.status === 'loaded') return Promise.resolve(true); return (${base}); })()`;
 }
 
 /**
@@ -544,6 +545,8 @@ export interface PreCaptureQuiescenceResult {
     rotatedImages: number;
     /** Predicates satisfied by tolerance rather than by an exact reading. */
     toleratedPredicates: string[];
+    /** Observed document.fonts.status when the final sample ran. */
+    fontsStatus?: string;
     /** True when a fonts-only refusal was re-sampled once after waiting on document.fonts.ready. */
     fontsRetried?: boolean;
     /** Wall time of the fonts retry (document.fonts.ready wait plus the re-sample); present only when the retry ran. */
@@ -789,12 +792,14 @@ export async function evaluatePreCaptureQuiescence(
 ): Promise<PreCaptureQuiescenceResult> {
   const first = await evaluatePreCaptureQuiescenceOnce(evalHost, tabId, paneId, options);
   const p = first.predicates;
-  const onlyFontsFailed =
+  // Only wait out FONTS_RETRY_WAIT_MS when document.fonts.status is actively 'loading'.
+  const onlyFontsLoading =
     !first.ready &&
     first.failingPredicate === 'fontsSettled' &&
+    first.measurements.fontsStatus === 'loading' &&
     p.documentGenerationSettled && p.viewportStable && p.imagesSettled && p.imageIdentityStable && p.layoutStable;
   const retryWaitMs = options.fontsRetryWaitMs ?? FONTS_RETRY_WAIT_MS;
-  if (!onlyFontsFailed || retryWaitMs <= 0 || options.signal?.aborted) return first;
+  if (!onlyFontsLoading || retryWaitMs <= 0 || options.signal?.aborted) return first;
   const retryStartedAt = Date.now();
   try {
     await evalHost.evalJs(buildFontSettleScript(retryWaitMs), tabId, paneId);
@@ -1081,6 +1086,7 @@ async function evaluatePreCaptureQuiescenceOnce(
 
   const measurements = {
     readyState: sample2.readyState,
+    fontsStatus: sample2.fontsStatus,
     docHeight: sample2.docHeight,
     scrollWidth: sample2.scrollWidth,
     imageCount: sample2.imageCount,

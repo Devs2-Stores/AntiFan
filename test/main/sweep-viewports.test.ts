@@ -4,9 +4,12 @@ import { describe, it } from 'node:test';
 import * as assert from 'node:assert/strict';
 import {
   DEFAULT_SWEEP_BREAKPOINTS,
+  HEADER_DENSE_BREAKPOINTS,
+  HEADER_DENSE_PROBE_BREAKPOINTS,
   SHORT_HEIGHT_VIEWPORTS,
   SWEEP_VIEWPORT_MAX_ENTRIES,
   resolveSweepBreakpoints,
+  selectHeaderDenseBreakpoints,
   viewportsToBreakpoints,
 } from '../../src/main/browser/sweep-viewports';
 
@@ -76,5 +79,25 @@ describe('resolveSweepBreakpoints', () => {
 
   it('propagates a bad list as an error before any work', () => {
     assert.throws(() => resolveSweepBreakpoints(undefined, [{ w: 10, h: 10 }]), /viewports\[0\]/);
+  });
+});
+
+describe('selectHeaderDenseBreakpoints', () => {
+  it('uses the 2-width probe under build-strict when clean and expands to all 5 when header risk or explicit dense flag is set', () => {
+    assert.deepEqual(HEADER_DENSE_PROBE_BREAKPOINTS.map((b) => b.width), [900, 1200]);
+    assert.deepEqual(selectHeaderDenseBreakpoints({ denseRequested: false, strict: true, hasHeaderRisk: true }), []);
+    assert.deepEqual(
+      selectHeaderDenseBreakpoints({ denseRequested: true, strict: false }).map((b) => b.width),
+      HEADER_DENSE_BREAKPOINTS.map((b) => b.width)
+    );
+    assert.deepEqual(
+      selectHeaderDenseBreakpoints({ strict: true, hasHeaderRisk: false }).map((b) => b.width),
+      [900, 1200]
+    );
+    assert.deepEqual(
+      selectHeaderDenseBreakpoints({ strict: true, hasHeaderRisk: true }).map((b) => b.width),
+      [700, 900, 1100, 1200, 1300]
+    );
+    assert.deepEqual(selectHeaderDenseBreakpoints({ strict: false, hasHeaderRisk: true }), []);
   });
 });

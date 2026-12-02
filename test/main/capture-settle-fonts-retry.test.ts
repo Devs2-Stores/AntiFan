@@ -94,4 +94,46 @@ describe('pre-capture quiescence: fonts-only retry', () => {
     assert.equal(stats().waited, false, 'an images refusal is not a fonts problem; no font wait may run');
     assert.equal(result.measurements.fontsRetried, undefined);
   });
+
+  it('settles immediately without running font wait when fontsStatus is loaded', async () => {
+    let waitCalls = 0;
+    const waitScript = buildFontSettleScript(RETRY_WAIT_MS);
+    const host = {
+      evalJs: async (script: string): Promise<Sample | unknown> => {
+        if (script === waitScript) {
+          waitCalls += 1;
+          return true;
+        }
+        return sampleOf({ fontsSettled: true, fontsStatus: 'loaded' });
+      },
+    };
+    const result = await evaluatePreCaptureQuiescence(host, 'tab-1', 'desktop', { dwellMs: 0, fontsRetryWaitMs: RETRY_WAIT_MS });
+
+    assert.equal(result.ready, true);
+    assert.equal(result.predicates.fontsSettled, true);
+    assert.equal(result.measurements.fontsStatus, 'loaded');
+    assert.equal(result.measurements.fontsRetried, undefined);
+    assert.equal(waitCalls, 0);
+  });
+
+  it('skips FONTS_RETRY_WAIT_MS when fontsSettled is false but fontsStatus is not loading', async () => {
+    let waitCalls = 0;
+    const waitScript = buildFontSettleScript(RETRY_WAIT_MS);
+    const host = {
+      evalJs: async (script: string): Promise<Sample | unknown> => {
+        if (script === waitScript) {
+          waitCalls += 1;
+          return true;
+        }
+        return sampleOf({ fontsSettled: false, fontsStatus: 'unloaded' });
+      },
+    };
+    const result = await evaluatePreCaptureQuiescence(host, 'tab-1', 'desktop', { dwellMs: 0, fontsRetryWaitMs: RETRY_WAIT_MS });
+
+    assert.equal(result.ready, false);
+    assert.equal(result.failingPredicate, 'fontsSettled');
+    assert.equal(result.measurements.fontsStatus, 'unloaded');
+    assert.equal(result.measurements.fontsRetried, undefined);
+    assert.equal(waitCalls, 0);
+  });
 });

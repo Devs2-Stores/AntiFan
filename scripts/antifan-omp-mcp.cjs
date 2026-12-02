@@ -3,7 +3,12 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const { createRequire } = require('node:module');
 const http = require('node:http');
-const { WebSocket } = require('ws');
+const WS_OPEN = 1;
+let _WebSocketCtor = null;
+function getWebSocket() {
+  if (!_WebSocketCtor) _WebSocketCtor = require('ws').WebSocket;
+  return _WebSocketCtor;
+}
 
 // Hash of this script file, computed once at module load so the digest always
 // describes the bytes this process executes — never the on-disk upgrade that a
@@ -18,40 +23,40 @@ const PROXY_BUILD = (() => {
 
 // One entry of baselineViewports: the compareReceiptId of an anti.visual.compare result (the host reads
 // the numbers from its own comparison ledger) or the legacy caller-asserted numbers.
-const BASELINE_VIEWPORT_ENTRY = { type: 'object', properties: { compareReceiptId: { type: 'string', description: 'compareReceiptId returned by anti.visual.compare for this size' }, mismatchPercent: { type: 'number' }, passed: { type: 'boolean' } } };
+const BASELINE_VIEWPORT_ENTRY = { type: 'object', properties: { compareReceiptId: { type: 'string', description: 'Receipt ID from anti.visual.compare' }, mismatchPercent: { type: 'number' }, passed: { type: 'boolean' } } };
 
 // Semantic element locator shared by the pointer, type, set-control and sequence rows.
-const LOCATOR_PROPERTY = { type: 'object', description: 'Semantic element locator used instead of ref/selector: at least one of role, name or text. Zero matches fails with LOCATOR_NOT_FOUND, several with LOCATOR_AMBIGUOUS (candidates listed; narrow with within or pick one with nth)', properties: { role: { type: 'string', description: 'ARIA role or implicit role of the element (button, link, textbox, checkbox, ...)' }, name: { type: 'string', description: 'Accessible name of the element' }, text: { type: 'string', description: 'Visible text the element contains' }, nth: { type: 'number', description: 'Zero-based index among several matches' }, within: { type: 'string', description: 'CSS selector of the container to search inside' } }, anyOf: [{ required: ['role'] }, { required: ['name'] }, { required: ['text'] }] };
+const LOCATOR_PROPERTY = { type: 'object', description: 'Semantic locator (role, name, text; optional nth, within)', properties: { role: { type: 'string' }, name: { type: 'string' }, text: { type: 'string' }, nth: { type: 'number' }, within: { type: 'string' } }, anyOf: [{ required: ['role'] }, { required: ['name'] }, { required: ['text'] }] };
 
-const EXPECT_NAVIGATION_PROPERTIES = { expectNavigation: { type: 'boolean', description: 'Fail with a reason when the action did not start a navigation within navigationTimeoutMs (default off)' }, navigationTimeoutMs: { type: 'number', description: 'Window to observe a navigation in milliseconds (100-15000, default 3000)' } };
+const EXPECT_NAVIGATION_PROPERTIES = { expectNavigation: { type: 'boolean', description: 'Fail if no navigation starts within navigationTimeoutMs' }, navigationTimeoutMs: { type: 'number', description: 'Navigation wait ms (100-15000, default 3000)' } };
 
 const QA_VALIDATE_PROPERTIES = {
   tabId: { type: 'string' },
   workspaceRoot: { type: 'string' },
-  expectedUrl: { type: 'string', description: 'Expected route URL of the bound tab; a host/theme/path mismatch fails closed instead of QA-ing the wrong page' },
-  annotationId: { type: 'string', description: 'Annotation ID this run verifies; recorded on the workspace receipt' },
-  multiBreakpoint: { type: 'boolean', description: 'Sweep 320/375/768/1024/1440/1920/2560 (default on). true makes unmeasured widths an evidence gap (INCONCLUSIVE); false opts out' },
-  profile: { type: 'string', enum: ['audit', 'build-strict'], description: 'build-strict (default): contrast below WCAG AA, sub-24px tap targets, invisible click blockers, floating widgets over controls and the contract-threshold registry rules FAIL the run, and unmeasured scans are evidence gaps. audit: findings.visualQuality is reported but never fails the run' },
-  thresholds: { type: 'object', description: 'Contract thresholds the registry rules grade against (kit registry/thresholds.json shape). Optional: omitted, the workspace contract typeScale and then the built-in defaults (12/24) apply and the receipt records thresholdsSource', properties: { minTextPx: { type: 'number' }, minTapHitPx: { type: 'number' }, titleScale: { type: 'object', description: 'Allowed [min,max] px per heading level (h1..h4)' }, inputHeightBandPx: { type: 'number', description: 'Maximum height spread between inputs of one form (default 4)' } } },
-  coverageFloor: { type: 'number', description: 'Minimum measured/expected scan-family share (0..1). Below it a green run is QA_INCONCLUSIVE. Defaults to 1 under build-strict, 0 under audit' },
-  waivers: { type: 'array', description: 'Accepted visual-quality rule exceptions; each needs a rule id and a reason and is echoed on the report and receipt', items: { type: 'object', properties: { rule: { type: 'string' }, reason: { type: 'string' } }, required: ['rule', 'reason'] } },
-  ignoreSelectors: { type: 'array', items: { type: 'string' }, description: 'Selectors whose subtree mutations are excluded from the DOM-quiet settle predicate (for example a live countdown). Echoed on the receipt' },
-  settle: { type: 'object', description: 'Per-call settle barrier overrides', properties: { scopeSelector: { type: 'string' }, ignoreSelectors: { type: 'array', items: { type: 'string' } }, networkTimeoutMs: { type: 'number' }, fontsTimeoutMs: { type: 'number' }, imagesTimeoutMs: { type: 'number' }, domTimeoutMs: { type: 'number' }, totalTimeoutMs: { type: 'number' } } },
-  expectedStatus: { type: 'number', description: 'HTTP status the contract screen declares for this route (for example 404 on a not-found screen). A document returning exactly that status is not reported as ROUTE_404; echoed on the receipt' },
-  baselineViewports: { type: 'object', description: 'Visual-compare evidence per standard size (desktop 1100+, tablet 768-1100, mobile below 768). Pass {compareReceiptId} from an anti.visual.compare result: the host reads the numbers from its own comparison ledger, so a receipt-backed run can be CERTIFIED. Legacy {mismatchPercent, passed} is still accepted but is caller-asserted and caps the run at STRUCTURAL. The QA matrix ANDs the numbers with its own verdict, so they can only downgrade. Not the multi-breakpoint sweep (that is multiBreakpoint)', properties: { desktop: BASELINE_VIEWPORT_ENTRY, tablet: BASELINE_VIEWPORT_ENTRY, mobile: BASELINE_VIEWPORT_ENTRY } },
-  allowNonTheme: { type: 'boolean', description: 'Accept a workspaceRoot without theme markers (layout/theme.liquid, config/settings_schema.json, config/settings.html) for a plain-folder run; otherwise such a root is refused with WORKSPACE_NOT_THEME and no receipt is written' },
-  greenfield: { type: 'object', description: 'Declare that no visual baseline exists yet for this storefront (a new build). The run records the reason and the observed baseline state on the receipt; it is refused when baselines already exist for the route', properties: { reason: { type: 'string', description: 'Why the run has no baseline to compare against' } }, required: ['reason'] },
-  scope: { type: 'object', description: 'The part of the page this run is about. selectors are resolved on the live page; when everything inside them is clean the run can earn CERTIFIED_SCOPED while the page verdict stays as measured. files is a label recorded on the receipt, not a selector. Ignored when annotationId decides the scope; a scoped result never unlocks the QA gate', properties: { selectors: { type: 'array', items: { type: 'string' } }, files: { type: 'array', items: { type: 'string' } } } },
-  denseHeaderSweep: { type: 'boolean', description: 'Also sweep the widths between the standard breakpoints (700-1300) for header geometry. Default: on under build-strict, off under audit' },
+  expectedUrl: { type: 'string', description: 'Expected route URL; mismatches fail closed' },
+  annotationId: { type: 'string' },
+  multiBreakpoint: { type: 'boolean', description: 'Sweep standard breakpoints (default true)' },
+  profile: { type: 'string', enum: ['audit', 'build-strict'], description: 'build-strict (default) fails on visualQuality/contract rules; audit only warns' },
+  thresholds: { type: 'object', description: 'Optional contract threshold overrides', properties: { minTextPx: { type: 'number' }, minTapHitPx: { type: 'number' }, titleScale: { type: 'object' }, inputHeightBandPx: { type: 'number' } } },
+  coverageFloor: { type: 'number', description: 'Min scan coverage (0..1; default 1 build-strict, 0 audit)' },
+  waivers: { type: 'array', description: 'Rule waivers ({rule, reason})', items: { type: 'object', properties: { rule: { type: 'string' }, reason: { type: 'string' } }, required: ['rule', 'reason'] } },
+  ignoreSelectors: { type: 'array', items: { type: 'string' }, description: 'Selectors ignored by DOM-quiet settle' },
+  settle: { type: 'object', description: 'Settle barrier overrides', properties: { scopeSelector: { type: 'string' }, ignoreSelectors: { type: 'array', items: { type: 'string' } }, networkTimeoutMs: { type: 'number' }, fontsTimeoutMs: { type: 'number' }, imagesTimeoutMs: { type: 'number' }, domTimeoutMs: { type: 'number' }, totalTimeoutMs: { type: 'number' } } },
+  expectedStatus: { type: 'number', description: 'Expected HTTP status (e.g. 404)' },
+  baselineViewports: { type: 'object', description: '{compareReceiptId} per size (desktop/tablet/mobile) for CERTIFIED; legacy {mismatchPercent,passed} caps at STRUCTURAL', properties: { desktop: BASELINE_VIEWPORT_ENTRY, tablet: BASELINE_VIEWPORT_ENTRY, mobile: BASELINE_VIEWPORT_ENTRY } },
+  allowNonTheme: { type: 'boolean', description: 'Allow non-theme workspaceRoot' },
+  greenfield: { type: 'object', description: 'Declare no baseline exists yet (refused if baselines exist)', properties: { reason: { type: 'string' } }, required: ['reason'] },
+  scope: { type: 'object', description: 'Scoped selectors (may earn CERTIFIED_SCOPED) and receipt file labels', properties: { selectors: { type: 'array', items: { type: 'string' } }, files: { type: 'array', items: { type: 'string' } } } },
+  denseHeaderSweep: { type: 'boolean', description: 'Sweep dense header widths 700-1300 (default on in build-strict)' },
 };
 
-const SWEEP_VIEWPORTS_PROPERTY = { type: 'array', maxItems: 5, description: 'Extra viewport sizes appended to the standard widths, for example landscape phone {w:667,h:375}, laptop {w:1366,h:600}, short phone {w:375,h:350}. At most 5 entries; w and h are integers between 200 and 3000 CSS px', items: { type: 'object', properties: { w: { type: 'number' }, h: { type: 'number' } }, required: ['w', 'h'] } };
+const SWEEP_VIEWPORTS_PROPERTY = { type: 'array', maxItems: 5, description: 'Up to 5 extra {w,h} sizes (200..3000 px)', items: { type: 'object', properties: { w: { type: 'number' }, h: { type: 'number' } }, required: ['w', 'h'] } };
 
 const PROBE_TAB_PROPERTIES = { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } };
 
 // One sequence step shape, shared by the `actions` argument and its `steps` alias.
 const SEQUENCE_STEP_TYPES = ['navigate', 'click', 'type', 'scroll', 'hover', 'pressKey', 'wait', 'screenshot', 'snapshot'];
-const SEQUENCE_STEPS_PROPERTY = { type: 'array', description: 'Ordered array of action steps to execute sequentially', items: { type: 'object', properties: { type: { type: 'string', enum: SEQUENCE_STEP_TYPES }, action: { type: 'string', enum: SEQUENCE_STEP_TYPES, description: 'Alias of type' }, url: { type: 'string' }, ref: { type: 'string' }, selector: { type: 'string' }, locator: LOCATOR_PROPERTY, ...EXPECT_NAVIGATION_PROPERTIES, x: { type: 'number' }, y: { type: 'number' }, text: { type: 'string' }, clear: { type: 'boolean' }, deltaY: { type: 'number' }, key: { type: 'string' }, modifiers: { type: 'array', items: { type: 'string' } }, waitMs: { type: 'number', description: 'Pause length for wait steps (1-10000 ms, default 100)' }, timeoutMs: { type: 'number', description: 'Navigation budget for navigate steps in milliseconds (1000-60000, default 10000)' }, settleMs: { type: 'number' }, format: { type: 'string', enum: ['jpeg', 'png'] }, quality: { type: 'number' } }, anyOf: [{ required: ['type'] }, { required: ['action'] }] } };
+const SEQUENCE_STEPS_PROPERTY = { type: 'array', description: 'Ordered action steps', items: { type: 'object', properties: { type: { type: 'string', enum: SEQUENCE_STEP_TYPES }, action: { type: 'string', enum: SEQUENCE_STEP_TYPES, description: 'Alias of type' }, url: { type: 'string' }, ref: { type: 'string' }, selector: { type: 'string' }, locator: LOCATOR_PROPERTY, ...EXPECT_NAVIGATION_PROPERTIES, x: { type: 'number' }, y: { type: 'number' }, text: { type: 'string' }, clear: { type: 'boolean' }, deltaY: { type: 'number' }, key: { type: 'string' }, modifiers: { type: 'array', items: { type: 'string' } }, waitMs: { type: 'number', description: 'Wait ms (1-10000, default 100)' }, timeoutMs: { type: 'number', description: 'Navigate timeout ms (1000-60000, default 10000)' }, settleMs: { type: 'number' }, format: { type: 'string', enum: ['jpeg', 'png'] }, quality: { type: 'number' } }, anyOf: [{ required: ['type'] }, { required: ['action'] }] } };
 
 // Definition row shape: [name, description, properties, required?, oneOf?,
 // ambientTargetField?]. The fifth element is either a oneOf list of required
@@ -71,208 +76,208 @@ function argumentForms(forms) {
 }
 
 const definitions = [
-  ['anti.browser.tabs.list', 'List tabs affiliated with the authenticated session project by default. Pass all: true for global GUI discovery; affiliated marks same-project entries, not a grant of action authority.', { all: { type: 'boolean', default: false, description: 'Opt in to global GUI discovery.' }, affiliatedOnly: { type: 'boolean', description: 'Restrict discovery to the authenticated project/workspace.' }, projectId: { type: 'string', description: 'Project selector; must match the authenticated session project.' }, fields: { type: 'array', items: { type: 'string' }, description: 'Return only these keys on each tab row (`id` is always kept; `tabId` is accepted as an alias of `id`)' }, limit: { type: 'number', description: 'Return at most this many tab rows' }, urlContains: { type: 'string', description: 'Return only tabs whose URL contains this text' } }],
-  ['anti.browser.tabs.get', 'Read a single tab row in the authenticated session project scope by tabId (same row shape as tabs.list; refused for out-of-scope tabs). Omit tabId to read the bound tab.', { tabId: { type: 'string' }, projectId: { type: 'string', description: 'Project selector; must match the authenticated session project.' } }, [], [], 'tabId'],
-  ['anti.browser.tabs.create', 'Open a tab in the authenticated anchor project/window without stealing focus by default.', { url: { type: 'string' }, activate: { type: 'boolean' }, anchorTabId: { type: 'string', description: 'Live same-project tab selecting the window for creation; obtain it with tabs.list.' }, ephemeral: { type: 'boolean' }, devicePresetId: { type: 'string', description: 'Device preset ID (e.g. iphone-15, xiaomi-14)' }, mobile: { type: 'boolean', description: 'Open directly in mobile mode with mobile User-Agent and viewport' }, projectId: { type: 'string', description: 'Project selector; must match authenticated anchor scope and cannot grant foreign authority.' }, bind: { type: 'boolean', description: 'true (default) makes the new tab this session\'s bound target; false opens it without changing the target of later calls that omit tabId' }, cookieJar: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{1,39}$', description: 'Name of a persistent, isolated cookie jar (partition persist:jar-<name>): tabs opened with the same name share its cookies and stay signed in across restarts, separate from the shared profile jar, so a second account of the same site can stay logged in at once. Not combinable with ephemeral. tabs.list / tabs.get rows report it as cookieJar.' } }],
-  ['anti.browser.tabs.activate', 'Switch the active tab visible to the user in live AntiFan Desktop Browser GUI by tabId. A tab in a minimized or hidden host window stays unrendered unless restoreWindow:true restores that window without taking focus.', { tabId: { type: 'string' }, restoreWindow: { type: 'boolean', description: "Restore the tab's host window when it is minimized or hidden, without taking focus. Without it a hidden window stays hidden and the result reports rendered:false with hostWindowHidden:true" } }, ['tabId']],
-  ['anti.browser.tabs.close', 'Close a tab in live AntiFan Desktop Browser GUI by tabId.', { tabId: { type: 'string' } }, ['tabId']],
-  ['anti.browser.rebind_target', 'Rebind this session attachment to a live tabId after the bound tab detached or died. Use tabs.list to find a live tab, then rebind; subsequent calls target that tab.', { tabId: { type: 'string' } }, ['tabId']],
-  ['anti.browser.set_automation_target', 'Set the primary automation target tab for this session (authority rotation via CAS).', { tabId: { type: 'string' } }, ['tabId']],
-  ['anti.browser.navigate', 'Navigate active or background tab in live AntiFan Desktop Browser GUI.', { url: { type: 'string' }, tabId: { type: 'string' }, timeoutMs: { type: 'number', description: 'Navigation budget in milliseconds (default 20000, capped at 60000)' }, waitUntil: { type: 'string', enum: ['commit', 'domcontentloaded', 'load'], description: 'When navigate returns: commit (the response committed), domcontentloaded, or load (default). Use commit or domcontentloaded for a page whose load event never fires; the result carries loadState and committedUrl' } }, ['url'], [], 'tabId'],
-  ['anti.browser.reload', 'Reload active or background tab in live AntiFan Desktop Browser GUI.', { tabId: { type: 'string' } }, [], [], 'tabId'],
-  ['anti.inspect.dom', 'Read DOM elements and computed attributes from AntiFan Desktop tab (supports desktop and mobile split panes). Operates directly against background tab.', { selector: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
-  ['anti.inspect.console', 'Get tab console messages and failed requests from the bound or specified tab.', { tabId: { type: 'string' }, level: { type: 'number' } }, [], [], 'tabId'],
-  ['anti.inspect.network', "Read the tab's recorded network requests (method, URL, status, timing, failure, redirect chain, allowlisted headers) filtered by URL pattern, method, status class, resource type or sequence. Response and request bodies are never captured. Use sinceSeq with the returned highestSeq to read only new entries.", { ...PROBE_TAB_PROPERTIES, urlPattern: { type: 'string', description: 'Case-insensitive URL substring, or /regex/flags' }, method: { type: 'string', description: 'HTTP method, for example POST' }, status: { description: 'Exact status code (number), "failed" / "error", or a class: "2xx", "3xx", "4xx", "5xx"', anyOf: [{ type: 'number' }, { type: 'string' }] }, resourceType: { type: 'string', description: 'xhr, fetch, document, script, stylesheet, image, font, ...' }, sinceSeq: { type: 'number', description: 'Return only entries recorded after this sequence number' }, limit: { type: 'number', description: 'Entries to return (1-500, default 100)' }, includeHeaders: { type: 'boolean', description: 'Include allowlisted request/response headers (default true); false drops all headers' }, includeBodies: { type: 'boolean', description: 'Bodies are never captured; true is refused' } }, [], [], 'tabId'],
-  ['anti.screenshot.viewport', 'Capture high-fidelity viewport screenshot from live AntiFan Desktop GUI (supports desktop and mobile split panes, format: jpeg/png). Viewport-only: full_page:true is rejected; use anti.screenshot.full_page for entire document height.', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, format: { type: 'string', enum: ['jpeg', 'png'] }, quality: { type: 'number' }, inline: { type: 'boolean', description: 'When false, returns only artifact metadata and file path without base64 image data' }, saveTo: { type: 'string', description: 'Also write the capture to this file path inside the workspace root (parent folders are created); a path outside the root is refused. The result adds savedTo' } }, [], [], 'tabId'],
-  ['anti.screenshot.full_page', 'Capture full-page evidence (entire document scroll height) and stage it under the evidence lease. png (default) is validated as PNG bytes; jpeg stages a smaller file for very tall pages. A page taller than the single-capture limit is captured in tiles and stitched. materializeDataSrc:true swaps lazy data-src/data-srcset into live sources first (for loaders that only swap on user interaction; otherwise such images fail imagesSettled with CAPTURE_NOT_READY).', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, format: { type: 'string', enum: ['png', 'jpeg'] }, quality: { type: 'number', description: 'JPEG quality 1-100 (default 85); ignored for png' }, leaseToken: { type: 'string' }, expectedUrl: { type: 'string' }, materializeDataSrc: { type: 'boolean' }, inline: { type: 'boolean', description: 'When false, returns only artifact metadata and file path without base64 image data' }, saveTo: { type: 'string', description: 'Also write the capture to this file path inside the workspace root (parent folders are created); a path outside the root is refused. The result adds savedTo' } }, [], [], 'tabId'],
-  ['anti.reference.capture', 'Capture a reference from a live page: materialize lazily-mounted content, settle, then stage the settled DOM (and optionally a screenshot) so later measurements describe the page a comparator actually rasterizes.', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, selector: { type: 'string' }, screenshot: { type: 'boolean' }, format: { type: 'string', enum: ['png', 'jpeg'] }, quality: { type: 'number' }, materializeDataSrc: { type: 'boolean', description: 'Also materialize images that carry only lazy data-src/data-srcset attributes (default false: counted as unmaterialized)' } }, [], [], 'tabId'],
-  ['anti.browser.set_viewport', 'Set the bound tab viewport dimensions and device emulation, verified against the size the tab actually measures.', { width: { type: 'number' }, height: { type: 'number' }, mobile: { type: 'boolean' }, deviceScaleFactor: { type: 'number' }, tabId: { type: 'string' }, reload: { type: 'boolean' }, hideScrollbar: { type: 'boolean', description: 'Hide the page scrollbars while the viewport override is applied, so the measured clientWidth equals the requested width (the result reports clientWidth)' } }, ['width', 'height'], [], 'tabId'],
-  ['anti.browser.get_viewport', 'Get the bound tab viewport dimensions, DPR, device preset, and layout surface state without applying overrides. Also reports hostWindowHidden and windowPresentation (visible, minimized, maximized) of the tab host window; a hidden window is restored with anti.browser.tabs.activate { restoreWindow: true }.', { tabId: { type: 'string' } }, [], [], 'tabId'],
-  ['anti.agent.cursor.click', 'Move visual Agent Cursor and click an element in live AntiFan Desktop tab without stealing visual focus. Address the element with ref, selector, locator (role / name / text; never combined with ref or selector) or x/y. A click that starts a navigation succeeds and reports navigated, committedUrl and documentGeneration; expectNavigation:true fails with a reason when none starts. A target with no size is refused with TARGET_ZERO_SIZE. A trusted click whose mouse events never reach the page (no mousedown, mouseup or click observed) fails with CLICK_NOT_DELIVERED: retry with trusted:false or use anti.browser.evaluate.', { selector: { type: 'string' }, ref: { type: 'string' }, locator: LOCATOR_PROPERTY, x: { type: 'number' }, y: { type: 'number' }, label: { type: 'string' }, trusted: { type: 'boolean' }, force: { type: 'boolean', description: 'Skip the occlusion and animation-stability gates for a knowingly covered or endlessly animating target' }, ...EXPECT_NAVIGATION_PROPERTIES, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
-  ['anti.agent.cursor.move', 'Move visible Agent Cursor without clicking in live AntiFan Desktop tab. Address the element with ref, selector, locator (role / name / text) or x/y.', { selector: { type: 'string' }, ref: { type: 'string' }, locator: LOCATOR_PROPERTY, x: { type: 'number' }, y: { type: 'number' }, label: { type: 'string' }, force: { type: 'boolean', description: 'Skip the occlusion and animation-stability gates for a knowingly covered or endlessly animating target' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
-  ['anti.agent.cursor.type', 'Move visual Agent Cursor and type into an input element in live AntiFan Desktop tab without stealing visual focus. Pass fromEnv (an ANTIFAN_SECRET_* variable of the AntiFan process) instead of text to type a password or token without it passing through tool arguments, receipts or logs; secret masks the field in screenshots and snapshots. clear:true empties the field first, and with no text (or text:"") only empties it. Address the field with ref, selector or locator (role / name / text; never combined with ref or selector). The field is read back after typing (verified / readBack); a secret field reports verified:null and never echoes the value. A zero-size field is still typeable; typing that starts a navigation succeeds with navigated, committedUrl and documentGeneration.', { selector: { type: 'string' }, ref: { type: 'string' }, locator: LOCATOR_PROPERTY, ...EXPECT_NAVIGATION_PROPERTIES, text: { type: 'string' }, fromEnv: { type: 'string', description: 'Name of a main-process environment variable (ANTIFAN_SECRET_ prefix only) typed instead of text; implies secret. Mutually exclusive with text' }, secret: { type: 'boolean', description: 'Mark the typed text as sensitive: masked in screenshots and snapshots, kept out of receipts' }, clear: { type: 'boolean', description: 'Select the field content and delete it before typing; with clear:true and no text (or text:"") the field is only emptied' }, trusted: { type: 'boolean' }, force: { type: 'boolean', description: 'Skip the occlusion and animation-stability gates for a knowingly covered or endlessly animating target' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], { anyOf: [{ required: ['text'] }, { required: ['fromEnv'] }, { required: ['clear'] }] }, 'tabId'],
-  ['anti.agent.cursor.scroll', 'Scroll active or background tab using visual Agent Cursor in live AntiFan Desktop tab.', { selector: { type: 'string' }, ref: { type: 'string' }, deltaY: { type: 'number' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
-  ['anti.agent.cursor.hover', 'Move visual Agent Cursor to hover over an element in live AntiFan Desktop tab. Address the element with ref, selector, locator (role / name / text; never combined with ref or selector) or x/y. A hover that starts a navigation succeeds and reports navigated, committedUrl and documentGeneration; expectNavigation:true fails with a reason when none starts.', { selector: { type: 'string' }, ref: { type: 'string' }, locator: LOCATOR_PROPERTY, x: { type: 'number' }, y: { type: 'number' }, label: { type: 'string' }, force: { type: 'boolean', description: 'Skip the occlusion and animation-stability gates for a knowingly covered or endlessly animating target' }, ...EXPECT_NAVIGATION_PROPERTIES, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
-  ['anti.agent.cursor.highlight', 'Highlight a DOM element with visual Agent Cursor overlay in live AntiFan Desktop tab.', { selector: { type: 'string' }, ref: { type: 'string' }, label: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
-  ['anti.agent.cursor.clear', 'Clear all active Agent Cursor overlays in live AntiFan Desktop tab.', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
-  ['anti.agent.set_control', 'Set a checkbox, radio, switch, toggle or aria-checked/pressed control to a desired state and read it back: clicks only when the observed state differs, so repeating the call never flips it twice. Returns applied, changed, desired and the before/observed control state.', { ref: { type: 'string', description: 'Semantic reference token (@e1) of the control' }, selector: { type: 'string', description: 'CSS selector of the control' }, locator: LOCATOR_PROPERTY, state: { description: 'Desired state: true/false or "on"/"off", "true"/"false", "checked"/"unchecked", "yes"/"no", "1"/"0", "selected", "pressed"', anyOf: [{ type: 'boolean' }, { type: 'string' }] }, trusted: { type: 'boolean' }, force: { type: 'boolean', description: 'Skip the occlusion and animation-stability gates for a knowingly covered or endlessly animating target' }, ...PROBE_TAB_PROPERTIES }, ['state'], [{ required: ['ref'] }, { required: ['selector'] }, { required: ['locator'] }], 'tabId'],
-  ['anti.browser.dialog', "Read or answer the JavaScript dialog (alert / confirm / beforeunload) the tab shows. While one is open every other call on the tab is refused with DIALOG_OPEN (click / type / navigate return dialog:{type,message,url} instead of hanging). action 'get' (alias 'read') reads it; 'accept' / 'dismiss' answer it. The native box left on screen is closed only when it is provably this dialog's (result nativeBox says which); a background tab's box is never closed.", { action: { type: 'string', enum: ['get', 'read', 'accept', 'dismiss'], description: "Defaults to 'get' (read the open dialog without answering it)" }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
+  ['anti.browser.tabs.list', 'List project-affiliated tabs (pass all:true for all windows).', { all: { type: 'boolean', default: false }, affiliatedOnly: { type: 'boolean' }, projectId: { type: 'string' }, fields: { type: 'array', items: { type: 'string' }, description: 'Row keys to include (id always kept; tabId accepted)' }, limit: { type: 'number' }, urlContains: { type: 'string' } }],
+  ['anti.browser.tabs.get', 'Read a tab row by tabId (defaults to bound tab).', { tabId: { type: 'string' }, projectId: { type: 'string' } }, [], [], 'tabId'],
+  ['anti.browser.tabs.create', 'Open a tab in the authenticated project without stealing focus by default.', { url: { type: 'string' }, activate: { type: 'boolean' }, anchorTabId: { type: 'string' }, ephemeral: { type: 'boolean' }, devicePresetId: { type: 'string' }, mobile: { type: 'boolean' }, projectId: { type: 'string' }, bind: { type: 'boolean', description: 'true (default) binds new tab; false keeps current bound tab' }, cookieJar: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{1,39}$', description: 'Persistent cookie jar name (incompatible with ephemeral)' } }],
+  ['anti.browser.tabs.activate', 'Activate a tab in AntiFan Desktop GUI by tabId (restoreWindow:true restores hidden windows without focus).', { tabId: { type: 'string' }, restoreWindow: { type: 'boolean' } }, ['tabId']],
+  ['anti.browser.tabs.close', 'Close a tab in AntiFan Desktop GUI by tabId.', { tabId: { type: 'string' } }, ['tabId']],
+  ['anti.browser.rebind_target', 'Rebind session attachment to a live tabId.', { tabId: { type: 'string' } }, ['tabId']],
+  ['anti.browser.set_automation_target', 'Set the primary automation target tab (CAS rotation).', { tabId: { type: 'string' } }, ['tabId']],
+  ['anti.browser.navigate', 'Navigate a tab to url.', { url: { type: 'string' }, tabId: { type: 'string' }, timeoutMs: { type: 'number', description: 'Timeout ms (default 20000, max 60000)' }, waitUntil: { type: 'string', enum: ['commit', 'domcontentloaded', 'load'], description: 'Load event target (default load)' } }, ['url'], [], 'tabId'],
+  ['anti.browser.reload', 'Reload a tab.', { tabId: { type: 'string' } }, [], [], 'tabId'],
+  ['anti.inspect.dom', 'Read DOM elements and attributes from a tab (supports desktop/mobile panes).', { selector: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
+  ['anti.inspect.console', 'Get tab console messages and failed requests.', { tabId: { type: 'string' }, level: { type: 'number' } }, [], [], 'tabId'],
+  ['anti.inspect.network', 'Read recorded network requests (no bodies); use sinceSeq with highestSeq to poll new entries.', { ...PROBE_TAB_PROPERTIES, urlPattern: { type: 'string', description: 'Substring or /regex/flags' }, method: { type: 'string' }, status: { description: 'Status code, "failed"/"error", or "2xx".."5xx"', anyOf: [{ type: 'number' }, { type: 'string' }] }, resourceType: { type: 'string' }, sinceSeq: { type: 'number' }, limit: { type: 'number', description: '1-500, default 100' }, includeHeaders: { type: 'boolean', description: 'Default true' }, includeBodies: { type: 'boolean', description: 'Unsupported (true refused)' } }, [], [], 'tabId'],
+  ['anti.screenshot.viewport', 'Capture viewport screenshot (jpeg/png). For entire page use anti.screenshot.full_page.', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, format: { type: 'string', enum: ['jpeg', 'png'] }, quality: { type: 'number' }, inline: { type: 'boolean', description: 'false returns metadata only' }, saveTo: { type: 'string', description: 'Workspace-relative file path; result adds savedTo' } }, [], [], 'tabId'],
+  ['anti.screenshot.full_page', 'Capture full-page screenshot (png default, jpeg for tall pages). materializeDataSrc:true swaps lazy data-src/data-srcset first.', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, format: { type: 'string', enum: ['png', 'jpeg'] }, quality: { type: 'number', description: 'JPEG 1-100 (default 85)' }, leaseToken: { type: 'string' }, expectedUrl: { type: 'string' }, materializeDataSrc: { type: 'boolean' }, inline: { type: 'boolean', description: 'false returns metadata only' }, saveTo: { type: 'string', description: 'Workspace-relative file path; result adds savedTo' } }, [], [], 'tabId'],
+  ['anti.reference.capture', 'Settle and capture a page reference DOM (and optional screenshot) for comparison.', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, selector: { type: 'string' }, screenshot: { type: 'boolean' }, format: { type: 'string', enum: ['png', 'jpeg'] }, quality: { type: 'number' }, materializeDataSrc: { type: 'boolean' } }, [], [], 'tabId'],
+  ['anti.browser.set_viewport', 'Set bound tab viewport dimensions and device emulation.', { width: { type: 'number' }, height: { type: 'number' }, mobile: { type: 'boolean' }, deviceScaleFactor: { type: 'number' }, tabId: { type: 'string' }, reload: { type: 'boolean' }, hideScrollbar: { type: 'boolean', description: 'Hide scrollbars so clientWidth matches width' } }, ['width', 'height'], [], 'tabId'],
+  ['anti.browser.get_viewport', 'Get bound tab viewport dimensions, DPR, preset, and hostWindowHidden/windowPresentation state.', { tabId: { type: 'string' } }, [], [], 'tabId'],
+  ['anti.agent.cursor.click', 'Click an element by ref, selector, locator (never combined with ref/selector) or x/y without stealing focus. Retry CLICK_NOT_DELIVERED with trusted:false or evaluate.', { selector: { type: 'string' }, ref: { type: 'string' }, locator: LOCATOR_PROPERTY, x: { type: 'number' }, y: { type: 'number' }, label: { type: 'string' }, trusted: { type: 'boolean' }, force: { type: 'boolean', description: 'Skip occlusion/stability gates' }, ...EXPECT_NAVIGATION_PROPERTIES, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
+  ['anti.agent.cursor.move', 'Move Agent Cursor without clicking (ref, selector, locator or x/y).', { selector: { type: 'string' }, ref: { type: 'string' }, locator: LOCATOR_PROPERTY, x: { type: 'number' }, y: { type: 'number' }, label: { type: 'string' }, force: { type: 'boolean', description: 'Skip occlusion/stability gates' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
+  ['anti.agent.cursor.type', 'Type into an input (ref, selector or locator) without stealing focus; supports secret/fromEnv (ANTIFAN_SECRET_*) and clear:true.', { selector: { type: 'string' }, ref: { type: 'string' }, locator: LOCATOR_PROPERTY, ...EXPECT_NAVIGATION_PROPERTIES, text: { type: 'string' }, fromEnv: { type: 'string', description: 'ANTIFAN_SECRET_* env var name (implies secret; excludes text)' }, secret: { type: 'boolean', description: 'Mask typed value from logs/screenshots' }, clear: { type: 'boolean', description: 'Empty field first (alone clears only)' }, trusted: { type: 'boolean' }, force: { type: 'boolean', description: 'Skip occlusion/stability gates' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], { anyOf: [{ required: ['text'] }, { required: ['fromEnv'] }, { required: ['clear'] }] }, 'tabId'],
+  ['anti.agent.cursor.scroll', 'Scroll tab with Agent Cursor.', { selector: { type: 'string' }, ref: { type: 'string' }, deltaY: { type: 'number' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
+  ['anti.agent.cursor.hover', 'Hover an element by ref, selector, locator or x/y.', { selector: { type: 'string' }, ref: { type: 'string' }, locator: LOCATOR_PROPERTY, x: { type: 'number' }, y: { type: 'number' }, label: { type: 'string' }, force: { type: 'boolean', description: 'Skip occlusion/stability gates' }, ...EXPECT_NAVIGATION_PROPERTIES, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
+  ['anti.agent.cursor.highlight', 'Highlight a DOM element with Agent Cursor overlay.', { selector: { type: 'string' }, ref: { type: 'string' }, label: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
+  ['anti.agent.cursor.clear', 'Clear all Agent Cursor overlays.', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
+  ['anti.agent.set_control', 'Idempotently set a checkbox/radio/switch/toggle to state (clicks only when observed state differs).', { ref: { type: 'string' }, selector: { type: 'string' }, locator: LOCATOR_PROPERTY, state: { description: 'true/false or "on"/"off"/"checked"/"unchecked"/"yes"/"no"/"1"/"0"/"selected"/"pressed"', anyOf: [{ type: 'boolean' }, { type: 'string' }] }, trusted: { type: 'boolean' }, force: { type: 'boolean', description: 'Skip occlusion/stability gates' }, ...PROBE_TAB_PROPERTIES }, ['state'], [{ required: ['ref'] }, { required: ['selector'] }, { required: ['locator'] }], 'tabId'],
+  ['anti.browser.dialog', "Read ('get'/'read') or answer ('accept'/'dismiss') an open JS dialog on the tab.", { action: { type: 'string', enum: ['get', 'read', 'accept', 'dismiss'], description: "Default 'get'" }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
   // Tier-2 device surface: the physical phone, driven directly over WebDriverAgent. These rows are
   // advertised under their catalogue names, so dispatch is unchanged and no routing row is needed.
-  ['device.list', 'List iOS devices attached to this host (live enumeration over the USB multiplexer). Tier-2 surface: the real phone, not a Chromium pane.', {}],
-  ['device.status', 'Read physical device readiness gates (attachment, trust, Developer Mode, UI Automation, WebDriverAgent) plus the current device binding. Reports absence honestly instead of failing, so "not set up" is never mistaken for "broken".', { deviceId: { type: 'string', description: 'Device UDID; omit when exactly one device is attached' } }],
-  ['device.open_safari', 'Establish the Safari automation surface on the device (ensure the WebDriverAgent session) and return the bound device target, optionally deep-linking to a url.', { deviceId: { type: 'string', description: 'Device UDID; omit when exactly one device is attached' }, url: { type: 'string', description: 'Optional url to open on the device (deep-link; no load wait)' } }],
-  ['device.navigate', 'Open a url in Safari on the real device. This is a deep-link: it returns immediately and never waits for load, so follow it with device.wait when a settled page matters.', { url: { type: 'string' } }, ['url']],
-  ['device.reload', 'Re-open the last url this surface navigated to. WebDriverAgent exposes no refresh route and no URL readback, so reload is refused when no url is remembered.', {}],
-  ['device.screenshot', 'Capture real-device screenshot evidence (the actual panel pixels a human would see) into the artifact store as a Tier-2 receipt.', {}],
-  ['device.tap', 'Tap a point on the device panel. Coordinates are CSS points (the device viewport space), not raw pixels.', { x: { type: 'number' }, y: { type: 'number' } }, ['x', 'y']],
-  ['device.swipe', 'Swipe on the device panel with a native gesture; momentum scrolling is produced by the device and nothing is emulated.', { x1: { type: 'number' }, y1: { type: 'number' }, x2: { type: 'number' }, y2: { type: 'number' }, durationMs: { type: 'number' } }, ['x1', 'y1', 'x2', 'y2']],
-  ['device.type', 'Type text through the native keyboard into the currently focused field (tap the input first; WebDriverAgent types into the active element).', { text: { type: 'string' } }, ['text']],
-  ['device.wait', "Wait on the real device: 'timeout' sleeps; 'page_loaded'/'stable' sample frames until rendering stops changing. That is a rendering heuristic, not a load or network-idle guarantee.", { type: { type: 'string', enum: ['timeout', 'page_loaded', 'stable'] }, value: { type: 'number', description: "Milliseconds for type 'timeout'" }, timeoutMs: { type: 'number' } }, ['type']],
-  ['theme.qa_validate', 'Run the authoritative Theme QA verification workflow for the bound storefront tab and workspace. summary.verdict is the structural verdict; summary.certification (STRUCTURAL | CERTIFIED | CERTIFIED_SCOPED) and summary.matrixVerdict say whether the 8-dimension QA matrix certified it — a STRUCTURAL PASS has not measured interaction, visual fidelity or CWV. CERTIFIED needs a receipt-backed baseline for desktop, tablet and mobile: pass baselineViewports {compareReceiptId} from anti.visual.compare; hand-typed {mismatchPercent, passed} numbers are caller-asserted and give STRUCTURAL with BASELINE_NO_PROVENANCE. CERTIFIED_SCOPED needs scope.selectors that are clean on the live page and never unlocks the QA gate. When the tab\'s own rendering is starved and every observed failure depends on rendering, the verdict is INCONCLUSIVE with summary.environment instead of FAIL. A second run on a tab that is already being checked is refused with QA_BUSY (retryable).', QA_VALIDATE_PROPERTIES, [], [], 'tabId'],
-  ['theme.debug_bundle', 'Return an atomic storefront diagnostic bundle with platform, Liquid, overflow, and HS findings.', { tabId: { type: 'string' } }, [], [], 'tabId'],
-  ['theme.settings_check', 'Run offline Haravan theme settings, binding, and asset reference checks (settings_schema.json / settings.html against Liquid) without requiring a browser tab.', { workspaceRoot: { type: 'string', description: 'Theme workspace root; defaults to the authoritative workspace' }, files: { type: 'array', items: { type: 'string' }, description: 'Theme files (relative to workspaceRoot) whose findings to keep. Filters the result; it does not shorten the run. A path that escapes workspaceRoot is refused' }, changedSince: { type: ['string', 'number'], description: 'ISO timestamp or epoch milliseconds; keeps only findings for files modified at or after it. Filters the result; it does not shorten the run' } }],
-  ['theme.assert_cart', 'Inspect passive storefront cart contract telemetry without adding synthetic items.', { tabId: { type: 'string' } }, [], [], 'tabId'],
-  ['theme.resolve_product', 'Auto-resolve complete storefront product variant matrix, pricing, SKU, and availability.', { handle: { type: 'string' }, tabId: { type: 'string' } }, [], [], 'tabId'],
-  ['theme.cockpit_list', 'Load the Theme QA checklist scope bound to this tab: items, progress, and per-page counts.', { scope: { type: 'string', description: 'Checklist scope assertion; must re-derive equal to the bound tab scope or the call is refused' }, tabId: { type: 'string' } }, [], [], 'tabId'],
-  ['theme.cockpit_mark', 'Mark one Theme QA checklist item done or undone on the bound tab scope; optional note is capped at 1KB.', { itemId: { type: 'string' }, done: { type: 'boolean' }, note: { type: 'string' }, scope: { type: 'string', description: 'Checklist scope assertion; must re-derive equal to the bound tab scope or the call is refused' }, tabId: { type: 'string' } }, ['itemId', 'done'], [], 'tabId'],
-  ['theme.cockpit_mark_page', 'Mark every checklist item on one page done or undone on the bound tab scope; unknown pages are refused.', { page: { type: 'string', description: 'A PAGE_DEFS key (home, collection, product, cart, blog, account, pages, qa-gate) or a page already present in the loaded scope' }, done: { type: 'boolean' }, scope: { type: 'string', description: 'Checklist scope assertion; must re-derive equal to the bound tab scope or the call is refused' }, tabId: { type: 'string' } }, ['page', 'done'], [], 'tabId'],
-  ['theme.cockpit_add_item', 'Append one checklist item to the bound tab scope; a caller-supplied itemId makes a retried add a no-op.', { itemId: { type: 'string', description: 'Caller-chosen item id; re-adding the same id is a replay no-op' }, code: { type: 'string' }, name: { type: 'string' }, desc: { type: 'string' }, qaPoint: { type: 'string' }, page: { type: 'string', description: "Page key (default 'home'); must match the checklist page pattern" }, pathHint: { type: 'string', description: "Storefront route hint; defaults to the page's declared path" }, scope: { type: 'string', description: 'Checklist scope assertion; must re-derive equal to the bound tab scope or the call is refused' }, tabId: { type: 'string' } }, ['name'], [], 'tabId'],
-  ['theme.cockpit_remove_item', 'Remove one checklist item from the bound tab scope; removing an absent id is a no-op.', { itemId: { type: 'string' }, scope: { type: 'string', description: 'Checklist scope assertion; must re-derive equal to the bound tab scope or the call is refused' }, tabId: { type: 'string' } }, ['itemId'], [], 'tabId'],
-  ['theme.cockpit_scan', 'Navigate the bound tab to a checklist page route, run the authoritative Theme QA scan on it, then run the page probes for that route (home: page_structure + menu_depth; product: variant_image_probe + pdp_contract; cart: cart_contract, passive, it reads the quantity, remove and checkout controls and the checkout target but never clicks or changes the cart, and an empty cart is reported as not exercised; collection: menu_depth) and tick the checklist items those measurements decide; items the user changed during the scan are left alone. profile/thresholds/baselineViewports/multiBreakpoint are forwarded to the QA run; pick chooses the product page (max-variants, long-title, sold-out, no-image) instead of the first product link. The report carries certification: STRUCTURAL unless every baseline viewport is receipt-backed.', { page: { type: 'string', description: 'PAGE_DEFS page key; when omitted the tab is scanned on its current URL' }, url: { type: 'string', description: 'Optional explicit same-origin URL or /products/<handle> path to scan' }, workspaceRoot: { type: 'string', description: 'Workspace root assertion; a root outside the bound tab workspace is refused with WORKSPACE_MISMATCH and a root without theme markers with WORKSPACE_NOT_THEME' }, allowNonTheme: { type: 'boolean', description: 'Accept a workspace root without theme markers' }, tabId: { type: 'string' }, profile: QA_VALIDATE_PROPERTIES.profile, thresholds: QA_VALIDATE_PROPERTIES.thresholds, baselineViewports: { ...QA_VALIDATE_PROPERTIES.baselineViewports, description: 'Visual-compare evidence per size (desktop, tablet, mobile). Pass {compareReceiptId} from an anti.visual.compare result: the host reads the numbers from its own ledger, so a receipt-backed run can be CERTIFIED. Legacy {mismatchPercent, passed} is caller-asserted and caps the run at STRUCTURAL' }, multiBreakpoint: QA_VALIDATE_PROPERTIES.multiBreakpoint, waivers: QA_VALIDATE_PROPERTIES.waivers, pick: { type: 'string', enum: ['max-variants', 'long-title', 'sold-out', 'no-image'], description: 'With page=product and no url: crawl /collections/all and scan the product that best matches this strategy instead of the first product link' }, autoSeed: { type: 'boolean', description: 'For page=cart: when the cart is empty, seed 1 available product variant via /cart/add.js and reload /cart before running QA and cart_contract' } }, [], [], 'tabId'],
-  ['theme.cockpit_findings', 'Read the latest Theme QA state row for the bound tab: status (idle, running, pass, fail, error), issueCount and report. issueCount is a number only when a finished run produced it (pass or fail). An idle, running or errored row returns issueCount: null and a reasonCode (QA_NOT_RUN, QA_RUNNING, or the failure code), so null never means that nothing was found.', { tabId: { type: 'string' } }, [], [], 'tabId'],
-  ['theme.cockpit_report', 'Render the markdown progress report for the bound tab checklist scope (identical to the toolbar export).', { scope: { type: 'string', description: 'Checklist scope assertion; must re-derive equal to the bound tab scope or the call is refused' }, tabId: { type: 'string' } }, [], [], 'tabId'],
-  ['theme.style_override', 'In-memory ephemeral CSS stylesheet override for safe theme testing without writing files to disk (bypasses CLI watchers). "remove" and "revert" are accepted as synonyms of "clear". id is required for apply; clear without id removes every AntiFan override on the tab.', { operation: { type: 'string', enum: ['apply', 'clear', 'remove', 'revert'] }, id: { type: 'string' }, css: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, ['operation'], [], 'tabId'],
-  ['anti.agent.file_upload', 'Upload local files into a file input element in live AntiFan Desktop tab without native file dialogs. When the target is a button, label or dropzone instead of an <input type=file> (or viaFileChooser is true) the target is clicked and the native file chooser it opens is answered with the files.', { refOrSelector: { type: 'string' }, filePaths: { type: 'array', items: { type: 'string' } }, viaFileChooser: { type: 'boolean', description: 'Click the target and answer the native file chooser it opens' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, ['refOrSelector', 'filePaths'], [], 'tabId'],
-  ['anti.agent.drop', 'Dispatch native drag and drop file transfer onto a target drop zone element in live AntiFan Desktop tab.', { refOrSelector: { type: 'string' }, filePaths: { type: 'array', items: { type: 'string' } }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, ['refOrSelector', 'filePaths'], [], 'tabId'],
-  ['anti.agent.drag', 'Drag a control (price slider, range handle, drag-to-reorder row) from one element/coordinate to another with a bounded interpolated pointer gesture. A press-and-release at the destination alone does not move a slider library.', { fromRef: { type: 'string', description: 'Origin semantic ref (@e1) from a snapshot' }, fromSelector: { type: 'string', description: 'Origin CSS selector' }, fromX: { type: 'number' }, fromY: { type: 'number' }, toRef: { type: 'string', description: 'Destination semantic ref (@e1)' }, toSelector: { type: 'string', description: 'Destination CSS selector' }, toX: { type: 'number' }, toY: { type: 'number' }, steps: { type: 'number', description: 'Interpolated pointer-move steps, clamped to 4..20 (default 10)' }, force: { type: 'boolean', description: 'Skip the occlusion and animation-stability gates for a knowingly covered target' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
-  ['anti.inspect.snapshot', 'Capture an accessible semantic snapshot of elements indexed with monotonic @e1..@eN references (supports selector and viewportOnly filtering).', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, selector: { type: 'string' }, viewportOnly: { type: 'boolean' } }, [], [], 'tabId'],
-  ['anti.browser.evaluate', 'Execute JavaScript expression in page context with depth-capped circular protection. Refuses a tab with no laid-out surface (0x0 CSS px) unless allowDegradedSurface is set. A result cut by the serializer carries truncated: true. Note: the invocation deadline is 30 s (in-page cap 29 s; default 15 s via timeoutMs); an expression still running at the deadline returns PENDING_CLEANUP; split into smaller operations or poll again.', { expression: { type: 'string' }, expressionFile: { type: 'string', description: 'Workspace-relative path to a file containing the JavaScript expression; mutually exclusive with expression' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, allowDegradedSurface: { type: 'boolean', description: 'Run even when the tab reports a 0x0 surface (diagnostic escape hatch; the page is not laid out and most measurements will be meaningless)' }, timeoutMs: { type: 'number', description: 'In-page execution budget in milliseconds (default 15000, max 29000; the in-page guard, not the platform deadline, produces the timeout answer)' } }, [], [{ required: ['expression'] }, { required: ['expressionFile'] }], 'tabId'],
-  ['anti.browser.evaluate_frame', 'Execute JavaScript inside a child frame selected by exactly one of frameUrl (URL substring), frameId, frameIndex (0-based among child frames) or frameSelector (CSS selector of the <iframe> element).', { expression: { type: 'string' }, expressionFile: { type: 'string', description: 'Workspace-relative path to a file containing the JavaScript expression; mutually exclusive with expression' }, frameUrl: { type: 'string', minLength: 1 }, frameId: { type: 'number' }, frameIndex: { type: 'number' }, frameSelector: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [{ required: ['expression'] }, { required: ['expressionFile'] }], 'tabId'],
-  ['anti.telemetry.record_fallback', 'Record sanitized fallback telemetry when invoking Playwright after an AntiFan capability failure.', { primaryTool: { type: 'string' }, fallbackTool: { type: 'string' }, fallbackResult: { type: 'string', enum: ['SUCCESS', 'FAILED', 'SKIPPED'] }, sessionId: { type: 'string' }, targetUrl: { type: 'string' }, errorCode: { type: 'string' }, errorMessage: { type: 'string' }, durationMs: { type: 'number' }, notes: { type: 'string' } }, ['primaryTool', 'fallbackTool', 'fallbackResult']],
-  ['anti.inspect.styles', 'Inspect computed CSS styles, box model, typography, layout, and CSS variables for an element (supports @ref or CSS selector).', { selector: { type: 'string' }, ref: { type: 'string' }, properties: { type: 'array', items: { type: 'string' } }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
-  ['anti.inspect.region', 'Inspect spatial region bounds, collecting intersecting visible DOM elements with coordinates and z-index.', { x: { type: 'number' }, y: { type: 'number' }, width: { type: 'number' }, height: { type: 'number' }, selector: { type: 'string' }, ref: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
-  ['anti.trace.interaction', 'Trace an interactive action (click, hover, focus, type, scroll) capturing pre/post DOM changes, style deltas, and layout shifts. beforeStyles carries the inherited CSS custom properties once; afterStyles.cssVariablesDelta lists only the custom properties the action changed.', { action: { type: 'string', enum: ['click', 'hover', 'focus', 'type', 'scroll'] }, selector: { type: 'string' }, ref: { type: 'string' }, text: { type: 'string' }, deltaY: { type: 'number' }, settleMs: { type: 'number' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, ['action'], [], 'tabId'],
-  ['anti.visual.compare', 'Compare current viewport or tab against baseline screenshot with pixel-level diffing, element selection, dynamic masking, and configurable tolerance. A verdict-bearing comparison against a baseline returns compareReceiptId and compareViewport: pass the id as baselineViewports.<desktop|tablet|mobile>.compareReceiptId to theme.qa_validate (a comparison between two live tabs is not baseline evidence).', { baselineScreenshotRef: { type: 'string' }, baselineRef: { type: 'string' }, comparisonTabId: { type: 'string' }, tolerance: { type: 'number' }, selector: { type: 'string' }, clipRect: { type: 'object', properties: { x: { type: 'number' }, y: { type: 'number' }, width: { type: 'number' }, height: { type: 'number' } } }, maskSelectors: { type: 'array', items: { type: 'string' } }, maskOptionalSelectors: { type: 'array', items: { type: 'string' } }, normalizeScroll: { type: 'boolean' }, fullPage: { type: 'boolean', description: 'Capture and compare entire document scroll height' }, useDefaultWidgetMasks: { type: 'boolean' }, leaseToken: { type: 'string' }, trackedSelectors: { type: 'array', items: { type: 'string' } }, heightTolerance: { type: 'number' }, allowHeightDrift: { type: 'boolean' }, maxGeometryDeltaPx: { type: 'number' }, expectedUrl: { type: 'string' }, expectedTargetUrl: { type: 'string' }, expectedBaselineUrl: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
-  ['browser.promote-baseline', 'Canonically capture the current tab (or specified tabId) via CDP, stage screenshot artifact, and promote it to an authoritative visual baseline reference.', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, fullPage: { type: 'boolean', description: 'Capture the entire document as the promoted baseline.' }, clipRect: { type: 'object', properties: { x: { type: 'number' }, y: { type: 'number' }, width: { type: 'number' }, height: { type: 'number' } } }, materializeDataSrc: { type: 'boolean', description: 'Swap data-src/data-srcset into live sources before capture (opt-in; mutates the page)' } }, [], [], 'tabId'],
-  ['anti.visual.promote_baseline', 'Alias for browser.promote-baseline: canonically capture and promote the current tab to an authoritative visual baseline reference.', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, fullPage: { type: 'boolean', description: 'Capture the entire document as the promoted baseline.' }, clipRect: { type: 'object', properties: { x: { type: 'number' }, y: { type: 'number' }, width: { type: 'number' }, height: { type: 'number' } } }, materializeDataSrc: { type: 'boolean', description: 'Swap data-src/data-srcset into live sources before capture (opt-in; mutates the page)' } }, [], [], 'tabId'],
-  ['anti.media.freeze', 'Freeze or unfreeze dynamic media (videos, audios, CSS animations) in tab to enable deterministic visual comparisons. Native requestAnimationFrame scheduling is left untouched, so RAF-driven motion requires the settle barrier instead.', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, freeze: { type: 'boolean', description: 'True to freeze media and pause animations; false to resume' } }, [], [], 'tabId'],
-  ['anti.layout.compare_candidates', 'Compare 1-5 CSS candidates for one section beside the current design at up to 3 widths in one call (sequential, same tab, same data). Returns per-width section captures, one contact sheet per width (columns left-to-right: baseline then candidates in order, colour bar per column), breaks that disqualify (page overflow, section spill, clipped or overlapping text), penalties (contrast, tap targets, type-scale sprawl, misaligned edges, off-grid gaps), ranking and recommendation. Judge taste from the contact sheets; nothing is written to theme files.', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, scopeSelector: { type: 'string' }, candidates: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, label: { type: 'string' }, css: { type: 'string' } }, required: ['id', 'css'] } }, breakpoints: { type: 'array', items: { type: 'number' } }, settleMs: { type: 'number' }, includeBaseline: { type: 'boolean' } }, ['scopeSelector', 'candidates'], [], 'tabId'],
-  ['anti.qa.state_matrix', 'Drive overlays (cart/menu/filter drawers, modals, quickview, dropdowns, mega menus) through OPEN -> MEASURE -> CLOSE with trusted input and report per-overlay failures: OVERLAY_NOT_OPENED, OVERLAY_TOO_SMALL, OVERLAY_OFFSCREEN, OVERLAY_CLIPPED, OVERLAY_TRANSPARENT, OVERLAY_OCCLUDED, CONTENT_OVERFLOWS_PANEL, CLOSE_ESCAPE_FAILED (Escape was delivered and the overlay stayed open), CLOSE_ESCAPE_UNMEASURED (the Escape probe could not be read or the page had no focus: not a failure), CLOSE_CONTROL_MISSING, CLOSE_BUTTON_FAILED, BODY_NOT_RESTORED (critical for drawers/modals) and SCROLL_NOT_LOCKED, FOCUS_NOT_MOVED, FOCUS_NOT_RETURNED, CLOSE_BACKDROP_FAILED (warnings), CLOSE_ESCAPE_FLAKY (warning: the overlay closed only on a repeated Escape), plus contrast/tap findings inside each open panel. Safe mode always on (no navigation, no submits, never add-to-cart/checkout). Omit triggers to auto-discover; autoPopulate:\'pdp\' also opens size-guide / quick-view / share / review openers.', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, triggers: { type: 'array', items: { type: 'object', properties: { selector: { type: 'string' }, panelSelector: { type: 'string' }, closeSelector: { type: 'string' }, kind: { type: 'string', enum: ['drawer', 'modal', 'dropdown', 'megamenu'] } }, required: ['selector'] } }, maxTriggers: { type: 'number' }, settleMs: { type: 'number' }, closeMethods: { type: 'array', items: { type: 'string', enum: ['escape', 'close-button', 'backdrop'] } }, gradeVisualQuality: { type: 'boolean' }, autoPopulate: { type: 'string', enum: ['pdp'], description: 'pdp: also open size-guide / quick-view / share / review openers when auto-discovering' } }, [], [], 'tabId'],
-  ['anti.qa.visual_quality', 'Measure WCAG AA text contrast (text over images/gradients is indeterminate, never a violation), mobile tap targets (<24px WCAG 2.2 minimum, pseudo-element hit area included; inline links exempt) and floating widgets or transparent fixed layers covering text/controls at page top and page end. Use scopeSelector to grade an open drawer or modal. Findings are warnings; theme.qa_validate profile build-strict turns the serious ones into failures.', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, mobile: { type: 'boolean' }, skipPageEnd: { type: 'boolean', description: 'Check floating widgets only at the current scroll position, so the scan never scrolls' }, scopeSelector: { type: 'string' }, allowDegradedSurface: { type: 'boolean', description: 'Run even when the tab reports a 0x0 surface (diagnostic escape hatch)' } }, [], [], 'tabId'],
-  ['anti.qa.variant_image_probe', 'On a product page click each option value (never add-to-cart or checkout) and compare the gallery image after the click with the variant featured_image from /products/<handle>.js. Findings: swatch-no-image-switch and variant-missing-featured-image (critical), option-values-excess (info). Clicks real controls, so the page state changes.', { ...PROBE_TAB_PROPERTIES, maxValues: { type: 'number', description: 'Option values to click (default 12, max 40)' }, productHandle: { type: 'string', description: 'Product handle when it cannot be read from the page URL' } }, [], [], 'tabId'],
-  ['anti.qa.pdp_contract', 'Check that a product page carries its contract elements: size-guide opener (when a size option exists), variant selector, quantity, add-to-cart, buy-now, price, compare-at, SKU, availability, breadcrumb and related products. Reports measured:false on a non-product route.', { ...PROBE_TAB_PROPERTIES }, [], [], 'tabId'],
-  ['anti.qa.cart_contract', 'Check the cart page: the quantity (+ / − / input), remove and checkout controls exist, and the checkout target is usable (checkout-target-invalid for /[object Object], undefined, empty or #). Passive by default: reads /cart.js and the controls and clicks nothing. exerciseCart:true clicks + then − on the first line, watches for the /cart/change|update request and the quantity change (cart-control-no-request when a click sends nothing) and puts the quantity back; allowRemove:true also clicks the remove control and adds the line back. An empty cart returns measured:false with QA_EMPTY_CART_NOT_EXERCISED unless autoSeed:true is set. Reports measured:false on a non-cart route.', { ...PROBE_TAB_PROPERTIES, exerciseCart: { type: 'boolean', description: 'Click + then − on the first cart line and restore the quantity (changes the cart temporarily)' }, allowRemove: { type: 'boolean', description: 'With exerciseCart: also click the remove control of the first line, then add the line back' }, autoSeed: { type: 'boolean', description: 'When the cart is empty, discover an available product variant, add 1 item via /cart/add.js and reload /cart before measuring' } }, [], [], 'tabId'],
-  ['anti.qa.menu_depth', 'Hover or click the header menu (desktop) or open the drawer (mobile) and report how many levels render and are visible. expectedMaxDepth (from the admin navigation tree) above the rendered depth raises menu-level-not-rendered. Hovers real controls, so transient page state changes.', { ...PROBE_TAB_PROPERTIES, expectedMaxDepth: { type: 'number', description: 'Levels the navigation tree defines (1-6)' }, mobile: { type: 'boolean', description: 'Probe the mobile drawer instead of the desktop menu' } }, [], [], 'tabId'],
-  ['anti.qa.page_structure', 'Classify the page sections (hero, category rail, product rail, banner, USP, testimonial, blog, newsletter, brands, footer) and grade the home structure rules: 6-10 sections, hero first, newsletter/brands after the first product rail, at most two consecutive banners, no repeated role back to back, footer last.', { ...PROBE_TAB_PROPERTIES, rules: { type: 'object', description: 'Overrides for the built-in home structure rules (merged over the defaults)' }, viewportHeight: { type: 'number', description: 'Viewport height in px for the page-height and first-product-rail rules (default: measured)' } }, [], [], 'tabId'],
-  ['anti.qa.pick_product', 'Crawl product links from /collections/all and return the handles that best exercise a risky layout: max-variants, long-title, sold-out or no-image. Use the first handle as the product page for the PDP probes.', { ...PROBE_TAB_PROPERTIES, strategy: { type: 'string', enum: ['max-variants', 'long-title', 'sold-out', 'no-image'] }, sampleLimit: { type: 'number', description: 'Products to inspect (default 40, max 200)' } }, ['strategy'], [], 'tabId'],
-  ['anti.perf.lighthouse', 'Run Lighthouse (DevTools engine) on a URL under an AntiFan tab\'s cookies, in a separate headless Chrome (the tab is untouched) - e.g. an unpublished Sapo theme via preview_theme_id. Returns scores, FCP/LCP/TBT/CLS/SI, environment.benchmarkIndex, lighthouseVersion and the JSON report path. May take 30-90 s: otherwise status running + a jobId for anti.perf.lighthouse_result. Cookies are never returned. Writes one new .json in the workspace.', { tabId: { type: 'string', description: 'Tab whose cookies are used (default: the bound tab)' }, url: { type: 'string', description: 'http(s) URL to audit (default: the tab current URL)' }, formFactor: { type: 'string', enum: ['mobile', 'desktop'], description: 'Default mobile' }, categories: { type: 'array', items: { type: 'string', enum: ['performance', 'accessibility', 'best-practices', 'seo'] }, description: 'Default ["performance"]' }, outputPath: { type: 'string', description: 'New .json file, one folder below the workspace root (default perf-reports/lighthouse-<time>-<formFactor>.json); protected names (node_modules, .git, .env*) are refused' }, expectRequestContains: { type: 'string', description: 'Count requests whose URL contains this text (e.g. "themes/1182261/assets") and report them as matchingRequests' }, timeoutMs: { type: 'number', description: 'Hard limit of the run, 30000-300000, default 180000' }, waitMs: { type: 'number', description: 'How long this call waits for the result, 0-25000, default 20000' } }, [], [], 'tabId'],
-  ['anti.perf.lighthouse_result', 'Fetch the state/result of an anti.perf.lighthouse run by jobId, waiting up to waitMs for it to finish.', { jobId: { type: 'string' }, waitMs: { type: 'number', description: '0-25000, default 20000' } }, ['jobId']],
-  ['theme.package_check', 'Offline dry run of a theme package before upload: required entries, residue and forbidden brand words, secret patterns, asset reference existence, settings schema shape and, with formBefore/formAfter, a Partners form diff (price changes, Notes without diacritics). Lists a zip without extracting it. Reads only inside the bound workspace.', { workspaceRoot: { type: 'string', description: 'Theme root; must equal or sit inside the bound workspace' }, zipPath: { type: 'string', description: 'Workspace-relative path of the exported zip to list and scan' }, expectedBrand: { type: 'string', description: 'Brand name the package must carry' }, forbiddenWords: { type: 'array', items: { type: 'string' }, description: 'Words (base-theme brand, client names) that must not appear' }, formBefore: { type: 'object', description: 'Partners form values before the edit (field -> value)' }, formAfter: { type: 'object', description: 'Partners form values after the edit (field -> value)' }, allowNonTheme: { type: 'boolean', description: 'Accept a workspace root without theme markers' } }],
-  ['anti.inspect.page_inventory', 'Scan entire physical page structure from y=0 to scrollHeight, returning list of all sections, coordinates, heights, and layout groups (chống sót header/footer/newsletter).', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
-  ['anti.inspect.style_diff', 'Compare computed CSS styles and box-model metrics between elements on two tabs (or two selectors).', { selector: { type: 'string', description: 'CSS selector of target element on tab 1' }, comparisonSelector: { type: 'string', description: 'CSS selector on tab 2 (defaults to selector)' }, tabId: { type: 'string' }, comparisonTabId: { type: 'string' }, properties: { type: 'array', items: { type: 'string' }, description: 'CSS properties to compare' } }, ['selector'], [], 'tabId'],
-  ['anti.spec.validate_gate', 'Validate HTML Specification against target page to certify HTML_SPEC_READY status before theme compilation.', { specTabId: { type: 'string' }, targetTabId: { type: 'string' }, tolerance: { type: 'number' } }, ['specTabId']],
-  ['anti.agent.sequence', 'Execute an atomic multi-step action sequence (navigate, click, type, scroll, hover, pressKey, wait, screenshot, snapshot) in 1 roundtrip with auto-wait and navigation guards. Supply the steps as `actions` or as its alias `steps`, never both. Each step names its kind with `type` or its alias `action` (never both with different values) and can address an element with ref, selector or locator. Pause with { "type": "wait", "waitMs": 600 } (1-10000 ms); press keys with { "type": "pressKey", "key": "Escape" }.', { actions: SEQUENCE_STEPS_PROPERTY, steps: { ...SEQUENCE_STEPS_PROPERTY, description: 'Alias of actions; mutually exclusive with it' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, stopOnError: { type: 'boolean' } }, [], [{ required: ['actions'] }, { required: ['steps'] }], 'tabId'],
-  ['anti.artifact.read', 'Read an authorized artifact by ID with bounded chunk size (clamped to max 32KB per frame).', { artifactId: { type: 'string' }, offset: { type: 'number' }, limit: { type: 'number' } }, ['artifactId']],
-  ['anti.artifact.stat', 'Retrieve metadata and size information for an authorized artifact.', { artifactId: { type: 'string' } }, ['artifactId']],
-  ['browser.set-viewport', 'Set the bound Chromium tab viewport dimensions and device emulation.', { width: { type: 'number' }, height: { type: 'number' }, mobile: { type: 'boolean' }, deviceScaleFactor: { type: 'number' }, tabId: { type: 'string' }, reload: { type: 'boolean' }, hideScrollbar: { type: 'boolean', description: 'Hide the page scrollbars while the viewport override is applied, so the measured clientWidth equals the requested width (the result reports clientWidth)' } }, ['width', 'height'], [], 'tabId'],
-  ['browser.get-viewport', 'Get the bound Chromium tab viewport dimensions, DPR, device preset, and layout surface state without applying overrides.', { tabId: { type: 'string' } }, [], [], 'tabId'],
-  ['browser.wait', 'Deterministic wait for selector, url, navigation, dom-stable, network, actionability, generation, images-settled, timeout, or legacy condition states. The condition is inferred from selector, ref, urlPattern/url or minGeneration when neither condition nor type is given, and from timeout, ms or a bare timeoutMs (a plain duration in milliseconds) as condition timeout; an explicit condition or type is never overridden. The result reports conditionInferred and aliasApplied (timeout/ms folded onto timeoutMs). A wait whose deadline elapses unmet answers { satisfied: false, timedOut: true, requestedTimeoutMs, maxTimeoutMs } instead of an error; clamped: true appears only when the request exceeded the cap.', { condition: { type: 'string', enum: ['selector', 'url', 'navigation', 'dom-stable', 'network', 'actionability', 'generation', 'ref', 'document_loaded', 'url_match', 'network_idle', 'dom_stable', 'images-settled', 'timeout'], description: 'Wait condition to evaluate: selector | url | navigation | dom-stable | network | actionability | generation | images-settled | timeout (or legacy aliases)' }, type: { type: 'string', enum: ['selector', 'url', 'navigation', 'dom-stable', 'network', 'actionability', 'generation', 'ref', 'document_loaded', 'url_match', 'network_idle', 'dom_stable', 'images-settled', 'timeout'], description: 'Alias for condition' }, selector: { type: 'string', description: 'CSS selector to wait for' }, ref: { type: 'string', description: 'Semantic reference token (@e1) to wait for' }, urlPattern: { type: 'string', description: 'URL pattern or substring to match' }, url: { type: 'string', description: 'Alias for urlPattern' }, minGeneration: { type: 'number', description: 'Minimum document generation to wait for (generation or navigation condition)' }, state: { type: 'string', enum: ['attached', 'visible', 'actionable', 'detached', 'hidden'] }, timeoutMs: { type: 'number', description: 'Timeout in milliseconds (5000 default, 30000 max); with no target or condition it is the duration to sleep (condition timeout)' }, timeout: { type: 'number', description: 'Alias for timeoutMs; sent without a condition it means sleeping that many milliseconds (condition timeout)' }, ms: { type: 'number', description: 'Alias for timeoutMs; sent without a condition it means sleeping that many milliseconds (condition timeout)' }, idleWindowMs: { type: 'number', description: 'Debounce idle window in milliseconds (500 default)' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], { anyOf: [{ required: ['condition'] }, { required: ['type'] }, { required: ['selector'] }, { required: ['ref'] }, { required: ['urlPattern'] }, { required: ['url'] }, { required: ['minGeneration'] }, { required: ['timeout'] }, { required: ['ms'] }, { required: ['timeoutMs'] }] }, 'tabId'],
-  ['file.read', 'Read a file relative to the authoritative workspace root.', { path: { type: 'string' }, maxBytes: { type: 'number' } }, ['path']],
-  ['file.write', 'Write a file relative to the authoritative workspace root with boundary enforcement.', { path: { type: 'string' }, content: { type: 'string' } }, ['path', 'content']],
-  ['anti.theme.resolve_element', 'Map a live DOM element to bounded, correlated local theme source candidates.', { selector: { type: 'string' }, ref: { type: 'string' }, workspaceRoot: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
-  ['anti.inspect.matched_styles', 'Inspect live CDP matched CSS and classify active versus overridden declarations.', { nodeId: { type: 'number' }, selector: { type: 'string' }, ref: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, stylesheetUrlMap: { type: 'object' } }, [], [], 'tabId'],
-  ['anti.inspect.responsive_matrix', 'Probe document and target overflow at the standard responsive widths 320, 375, 768, 1024, 1440, 1920 and 2560 (or customBreakpoints). viewports appends extra {w,h} sizes (landscape phone, short laptop) to the standard widths.', { selector: { type: 'string' }, tabId: { type: 'string' }, customBreakpoints: { type: 'array', items: { type: 'object' } }, viewports: SWEEP_VIEWPORTS_PROPERTY }, [], [], 'tabId'],
-  ['anti.theme.await_cdn_sync', 'Poll the storefront copy of one static asset until its SHA-256 matches the local workspace file, then optionally reload the bound tab. A .liquid file is never served as-is: pass expectContains / expectNotContains and the compiled asset (the name without .liquid) is polled until every expected string is present and every forbidden string is absent. Reads only inside the bound workspace; lastError says why a poll did not match.', { assetPath: { type: 'string', description: 'Workspace-relative or filename asset path (e.g. assets/theme.css or theme.css)' }, asset: { type: 'string', description: 'Alias of assetPath' }, workspaceRoot: { type: 'string' }, allowNonTheme: { type: 'boolean', description: 'Accept a workspace root without theme markers' }, timeoutMs: { type: 'number', description: 'Polling timeout in milliseconds (default 15000, max 25000)' }, pollIntervalMs: { type: 'number' }, reloadOnMatch: { type: 'boolean' }, expectContains: { type: 'array', items: { type: 'string' }, description: 'Strings that must all appear in the served asset; required for .liquid assets, optional hash-match refinement otherwise' }, expectNotContains: { type: 'array', items: { type: 'string' }, description: 'Strings that must all be absent from the served asset' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], { anyOf: [{ required: ['assetPath'] }, { required: ['asset'] }] }, 'tabId'],
-  ['anti.qa.batch_matrix', 'Sequentially navigate and sweep up to 20 routes of the bound storefront (same origin only) across responsive breakpoints in the bound tab, then return the tab to its starting page. A route with an unmeasured width reports passed: null. When routes x widths exceed the per-call budget, whole routes run in order and the result lists the rest in remainingRoutes: call again with exactly those routes.', { routes: { type: 'array', items: { type: 'string' }, description: 'Storefront URLs or paths to scan sequentially in the bound tab' }, breakpoints: { type: 'array', items: { type: 'number' }, description: 'Viewport widths in CSS px (default [320, 375, 768, 1024, 1440, 1920, 2560])' }, viewports: SWEEP_VIEWPORTS_PROPERTY, tabId: { type: 'string' } }, ['routes'], [], 'tabId'],
-  ['anti.verification.record_claim', 'Record a live verification claim as UNVERIFIED with explicit proof obligations.', { claim: { type: 'string' }, category: { type: 'string', enum: ['INTERACTION', 'LAYOUT', 'RESPONSIVE', 'CUSTOM', 'VISUAL'] }, actor: { type: 'string', enum: ['agent', 'user'] }, tabId: { type: 'string' }, selector: { type: 'string' }, expectedHeight: { type: 'number' }, expectedSections: { type: 'number' }, tolerance: { type: 'number' }, proofObligations: { type: 'array', maxItems: 50, items: { type: 'object', properties: { id: { type: 'string' }, metric: { type: 'string', description: 'Obligation metric identifier (required)' }, tolerance: { type: 'number' }, critical: { type: 'boolean' }, expected: {} }, required: ['metric'] } }, linkedIssueId: { type: 'string' } }, ['claim', 'tabId', 'category']],
-  ['anti.verification.verify_claim', 'Evaluate a recorded claim against fresh live browser evidence and persist an authoritative receipt.', { claimId: { type: 'string' }, witnessObservation: { type: 'string' }, semanticFailureObservation: { type: 'string' } }, ['claimId']],
-  ['anti.theme.export_clean', 'Materialize, sanitize (Livewire/SSR blobs and unhydrated modals stripped), and export clean static theme HTML directly to workspace file. materializeDataSrc:true also swaps lazy data-src/data-srcset into live sources during the walk.', { outputPath: { type: 'string' }, selector: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, clean: { type: 'boolean', default: true }, materialize: { type: 'boolean', default: true }, materializeDataSrc: { type: 'boolean' } }, ['outputPath'], [], 'tabId'],
-  ['anti.browser.dump_dom', 'Stream clean or raw page DOM directly to a workspace file with zero MCP transport truncation and Windows-safe atomic writes. materializeDataSrc:true also swaps lazy data-src/data-srcset into live sources during the walk.', { outputPath: { type: 'string' }, selector: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, clean: { type: 'boolean', default: true }, materialize: { type: 'boolean', default: true }, materializeDataSrc: { type: 'boolean' } }, ['outputPath'], [], 'tabId'],
-  ['anti.verification.list', 'List recorded verification claims and their current verdicts.', { verdict: { type: 'string', enum: ['VERIFIED', 'PARTIAL', 'REJECTED', 'INCONCLUSIVE', 'UNVERIFIED'] }, actor: { type: 'string', enum: ['agent', 'user'] }, tabId: { type: 'string' }, stalemateState: { type: 'string', enum: ['ACTIVE', 'STALEMATE', 'EXEMPTION_WAIVED'] }, limit: { type: 'number' } }],
-  ['core.query', 'Query the local Super Core evidence store: anchored claims filtered by text/platform/unit/kind. Platform filter excludes untagged claims unless includeGlobal.', { text: { type: 'string' }, platform: { type: 'string' }, unitId: { type: 'string' }, unitIds: { type: 'array', items: { type: 'string' } }, kind: { type: 'string' }, limit: { type: 'number' }, includeGlobal: { type: 'boolean' } }],
-  ['core.context_pack', 'Build a Context Pack for a task: relevant claims, unresolved conflicts, unknowns, permission scope. Packs dedupe on (task, platform, sessionId, scope). diagnostics=true piggybacks store hygiene (stale claims, knowledge gaps, PENDING adjudication candidates) onto the pack.', { task: { type: 'string' }, platform: { type: 'string' }, unitIds: { type: 'array', items: { type: 'string' } }, limit: { type: 'number' }, sessionId: { type: 'string' }, includeGlobal: { type: 'boolean' }, diagnostics: { type: 'boolean' }, scope: { type: 'string', description: 'Project root (absolute path) whose units rank first. A preference, not a filter: cross-project claims still fill the pack.' } }, ['task']],
-  ['core.recommend', 'Recommend from evidence: Context Pack + recommendation or explicit abstention.', { task: { type: 'string' }, platform: { type: 'string' }, unitIds: { type: 'array', items: { type: 'string' } }, sessionId: { type: 'string' }, includeGlobal: { type: 'boolean' }, scope: { type: 'string', description: 'Project root (absolute path) whose units rank first. A preference, not a filter: cross-project claims still fill the pack.' } }, ['task']],
-  ['core.receipt', 'Issue a Decision Receipt binding task context and evidence revisions. Refused when Core unavailable.', { task: { type: 'string' }, packId: { type: 'string' }, recommendation: { type: 'string' }, abstained: { type: 'boolean' } }, ['task', 'recommendation']],
-  ['core.ingest_outcome', 'Ingest a verified outcome as a case + pending candidate (never auto-promoted). packIds links the case to the packs the task used.', { task: { type: 'string' }, context: { type: 'string' }, outcome: { type: 'string' }, verificationRef: { type: 'string' }, unitId: { type: 'string' }, platform: { type: 'string' }, packIds: { type: 'array', items: { type: 'string' } }, linkKind: { type: 'string', enum: ['session', 'leader-job', 'manual'] }, lesson: { type: 'string' }, projectRoot: { type: 'string' } }, ['task', 'outcome']],
-  ['core.adjudicate', 'Adjudicate a candidate (PROMOTE/REJECT/SUPERSEDE) with explicit authority. Refused when Core unavailable.', { candidateId: { type: 'string' }, decision: { type: 'string', enum: ['PROMOTE', 'REJECT', 'SUPERSEDE'] }, authority: { type: 'string' }, rationale: { type: 'string' }, scope: { type: 'string', enum: ['production', 'acceptance-test'] } }, ['candidateId', 'decision', 'authority']],
-  ['core.stats', 'Return Super Core store counts for verification.', {}],
-  ['core.health', 'Aggregated Core Health: status, reasonCode, stats, audit, decay and phase gates. Read-only.', { staleDays: { type: 'number' } }],
-  ['core.reuse_metric', 'Historical reuse for a task: found + injected + outcome-linked counts, each witnessed by rows. Read-only.', { task: { type: 'string' }, limit: { type: 'number' } }, ['task']],
-  ['core.domain', 'Return a domain view (units, claims, eligible skills, gaps) or insufficient-evidence.', { name: { type: 'string' } }, ['name']],
-  ['core.invalidate', 'Mark claims stale when their source changed or was deleted.', { entryId: { type: 'string' }, path: { type: 'string' } }],
-  ['core.revoke', 'Revoke claims derived from a restricted source (permission propagation).', { entryId: { type: 'string' }, path: { type: 'string' } }],
-  ['core.snapshot', 'Create a release snapshot for regression/rollback.', { note: { type: 'string' } }],
-  ['core.rollback', 'Restore claims/candidates to a release snapshot.', { releaseId: { type: 'string' } }, ['releaseId']],
+  ['device.list', 'List attached iOS devices (Tier-2 physical phone).', {}],
+  ['device.status', 'Read physical iOS device readiness gates and binding.', { deviceId: { type: 'string' } }],
+  ['device.open_safari', 'Start Safari WebDriverAgent session on iOS device, optionally opening url.', { deviceId: { type: 'string' }, url: { type: 'string' } }],
+  ['device.navigate', 'Deep-link url in device Safari (returns immediately; pair with device.wait).', { url: { type: 'string' } }, ['url']],
+  ['device.reload', 'Re-open the last navigated url in device Safari.', {}],
+  ['device.screenshot', 'Capture real-device screenshot into artifact store (Tier-2 receipt).', {}],
+  ['device.tap', 'Tap CSS-point (x, y) on the physical device.', { x: { type: 'number' }, y: { type: 'number' } }, ['x', 'y']],
+  ['device.swipe', 'Swipe gesture on the physical device.', { x1: { type: 'number' }, y1: { type: 'number' }, x2: { type: 'number' }, y2: { type: 'number' }, durationMs: { type: 'number' } }, ['x1', 'y1', 'x2', 'y2']],
+  ['device.type', 'Type text via native keyboard into focused device input.', { text: { type: 'string' } }, ['text']],
+  ['device.wait', "Wait on real device ('timeout', 'page_loaded', 'stable').", { type: { type: 'string', enum: ['timeout', 'page_loaded', 'stable'] }, value: { type: 'number', description: 'Timeout ms' }, timeoutMs: { type: 'number' } }, ['type']],
+  ['theme.qa_validate', 'Run Theme QA verification on bound tab/workspace. summary.certification (STRUCTURAL | CERTIFIED | CERTIFIED_SCOPED) requires receipt-backed baselineViewports {compareReceiptId} from anti.visual.compare for CERTIFIED.', QA_VALIDATE_PROPERTIES, [], [], 'tabId'],
+  ['theme.debug_bundle', 'Return storefront diagnostic bundle (platform, Liquid, overflow, HS).', { tabId: { type: 'string' } }, [], [], 'tabId'],
+  ['theme.settings_check', 'Run offline Haravan settings_schema.json / settings.html / Liquid checks.', { workspaceRoot: { type: 'string' }, files: { type: 'array', items: { type: 'string' }, description: 'Relative paths filter' }, changedSince: { type: ['string', 'number'], description: 'ISO time or epoch ms filter' } }],
+  ['theme.assert_cart', 'Inspect passive storefront cart telemetry without adding items.', { tabId: { type: 'string' } }, [], [], 'tabId'],
+  ['theme.resolve_product', 'Resolve storefront product variant matrix, pricing, SKU, and availability.', { handle: { type: 'string' }, tabId: { type: 'string' } }, [], [], 'tabId'],
+  ['theme.cockpit_list', 'Load Theme QA checklist items, progress, and counts for bound tab.', { scope: { type: 'string' }, tabId: { type: 'string' } }, [], [], 'tabId'],
+  ['theme.cockpit_mark', 'Mark a Theme QA checklist item done/undone (note max 1KB).', { itemId: { type: 'string' }, done: { type: 'boolean' }, note: { type: 'string' }, scope: { type: 'string' }, tabId: { type: 'string' } }, ['itemId', 'done'], [], 'tabId'],
+  ['theme.cockpit_mark_page', 'Mark all checklist items on a page key done/undone.', { page: { type: 'string' }, done: { type: 'boolean' }, scope: { type: 'string' }, tabId: { type: 'string' } }, ['page', 'done'], [], 'tabId'],
+  ['theme.cockpit_add_item', 'Append a checklist item (idempotent on itemId).', { itemId: { type: 'string' }, code: { type: 'string' }, name: { type: 'string' }, desc: { type: 'string' }, qaPoint: { type: 'string' }, page: { type: 'string' }, pathHint: { type: 'string' }, scope: { type: 'string' }, tabId: { type: 'string' } }, ['name'], [], 'tabId'],
+  ['theme.cockpit_remove_item', 'Remove a checklist item from bound tab scope.', { itemId: { type: 'string' }, scope: { type: 'string' }, tabId: { type: 'string' } }, ['itemId'], [], 'tabId'],
+  ['theme.cockpit_scan', 'Navigate to checklist route, run Theme QA + route probes, and tick verified items. Pass receipt-backed baselineViewports for CERTIFIED.', { page: { type: 'string', description: 'PAGE_DEFS key (omit for current URL)' }, url: { type: 'string' }, workspaceRoot: { type: 'string' }, allowNonTheme: { type: 'boolean' }, tabId: { type: 'string' }, profile: QA_VALIDATE_PROPERTIES.profile, thresholds: QA_VALIDATE_PROPERTIES.thresholds, baselineViewports: QA_VALIDATE_PROPERTIES.baselineViewports, multiBreakpoint: QA_VALIDATE_PROPERTIES.multiBreakpoint, waivers: QA_VALIDATE_PROPERTIES.waivers, pick: { type: 'string', enum: ['max-variants', 'long-title', 'sold-out', 'no-image'], description: 'Product pick strategy when page=product' }, autoSeed: { type: 'boolean', description: 'Auto-seed 1 item if cart is empty (page=cart)' } }, [], [], 'tabId'],
+  ['theme.cockpit_findings', 'Read latest Theme QA state (status, issueCount, report, reasonCode) for bound tab.', { tabId: { type: 'string' } }, [], [], 'tabId'],
+  ['theme.cockpit_report', 'Render markdown progress report for bound tab checklist.', { scope: { type: 'string' }, tabId: { type: 'string' } }, [], [], 'tabId'],
+  ['theme.style_override', 'Apply/clear/remove/revert ephemeral in-memory CSS override on tab (no disk writes).', { operation: { type: 'string', enum: ['apply', 'clear', 'remove', 'revert'] }, id: { type: 'string' }, css: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, ['operation'], [], 'tabId'],
+  ['anti.agent.file_upload', 'Upload local files (filePaths: string[]) into file input or viaFileChooser.', { refOrSelector: { type: 'string' }, filePaths: { type: 'array', items: { type: 'string' } }, viaFileChooser: { type: 'boolean' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, ['refOrSelector', 'filePaths'], [], 'tabId'],
+  ['anti.agent.drop', 'Dispatch drag-and-drop file transfer (filePaths: string[]) onto target element.', { refOrSelector: { type: 'string' }, filePaths: { type: 'array', items: { type: 'string' } }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, ['refOrSelector', 'filePaths'], [], 'tabId'],
+  ['anti.agent.drag', 'Interpolated drag gesture (steps 4..20) between origin and destination elements/coords.', { fromRef: { type: 'string' }, fromSelector: { type: 'string' }, fromX: { type: 'number' }, fromY: { type: 'number' }, toRef: { type: 'string' }, toSelector: { type: 'string' }, toX: { type: 'number' }, toY: { type: 'number' }, steps: { type: 'number', description: '4..20, default 10' }, force: { type: 'boolean', description: 'Skip occlusion/stability gates' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
+  ['anti.inspect.snapshot', 'Capture semantic DOM snapshot indexed with @e1..@eN refs.', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, selector: { type: 'string' }, viewportOnly: { type: 'boolean' } }, [], [], 'tabId'],
+  ['anti.browser.evaluate', 'Run JS in page context (30 s deadline, 29 s in-page cap, default 15 s; PENDING_CLEANUP if still running).', { expression: { type: 'string' }, expressionFile: { type: 'string', description: 'Workspace-relative JS file (excludes expression)' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, allowDegradedSurface: { type: 'boolean' }, timeoutMs: { type: 'number', description: 'In-page ms (default 15000, max 29000)' } }, [], [{ required: ['expression'] }, { required: ['expressionFile'] }], 'tabId'],
+  ['anti.browser.evaluate_frame', 'Run JS inside a child iframe selected by frameUrl, frameId, frameIndex, or frameSelector.', { expression: { type: 'string' }, expressionFile: { type: 'string', description: 'Workspace-relative JS file (excludes expression)' }, frameUrl: { type: 'string', minLength: 1 }, frameId: { type: 'number' }, frameIndex: { type: 'number' }, frameSelector: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [{ required: ['expression'] }, { required: ['expressionFile'] }], 'tabId'],
+  ['anti.telemetry.record_fallback', 'Record sanitized Playwright fallback telemetry after an AntiFan capability failure.', { primaryTool: { type: 'string' }, fallbackTool: { type: 'string' }, fallbackResult: { type: 'string', enum: ['SUCCESS', 'FAILED', 'SKIPPED'] }, sessionId: { type: 'string' }, targetUrl: { type: 'string' }, errorCode: { type: 'string' }, errorMessage: { type: 'string' }, durationMs: { type: 'number' }, notes: { type: 'string' } }, ['primaryTool', 'fallbackTool', 'fallbackResult']],
+  ['anti.inspect.styles', 'Inspect computed CSS styles, box model, typography, layout, and CSS vars.', { selector: { type: 'string' }, ref: { type: 'string' }, properties: { type: 'array', items: { type: 'string' } }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
+  ['anti.inspect.region', 'Inspect spatial bounds and intersecting visible elements.', { x: { type: 'number' }, y: { type: 'number' }, width: { type: 'number' }, height: { type: 'number' }, selector: { type: 'string' }, ref: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
+  ['anti.trace.interaction', 'Trace click/hover/focus/type/scroll capturing DOM, style, and layout deltas.', { action: { type: 'string', enum: ['click', 'hover', 'focus', 'type', 'scroll'] }, selector: { type: 'string' }, ref: { type: 'string' }, text: { type: 'string' }, deltaY: { type: 'number' }, settleMs: { type: 'number' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, ['action'], [], 'tabId'],
+  ['anti.visual.compare', 'Compare tab against baseline screenshot (returns compareReceiptId for theme.qa_validate baselineViewports).', { baselineScreenshotRef: { type: 'string' }, baselineRef: { type: 'string' }, comparisonTabId: { type: 'string' }, tolerance: { type: 'number' }, selector: { type: 'string' }, clipRect: { type: 'object', properties: { x: { type: 'number' }, y: { type: 'number' }, width: { type: 'number' }, height: { type: 'number' } } }, maskSelectors: { type: 'array', items: { type: 'string' } }, maskOptionalSelectors: { type: 'array', items: { type: 'string' } }, normalizeScroll: { type: 'boolean' }, fullPage: { type: 'boolean' }, useDefaultWidgetMasks: { type: 'boolean' }, leaseToken: { type: 'string' }, trackedSelectors: { type: 'array', items: { type: 'string' } }, heightTolerance: { type: 'number' }, allowHeightDrift: { type: 'boolean' }, maxGeometryDeltaPx: { type: 'number' }, expectedUrl: { type: 'string' }, expectedTargetUrl: { type: 'string' }, expectedBaselineUrl: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
+  ['browser.promote-baseline', 'Capture current tab via CDP and promote to authoritative visual baseline.', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, fullPage: { type: 'boolean' }, clipRect: { type: 'object', properties: { x: { type: 'number' }, y: { type: 'number' }, width: { type: 'number' }, height: { type: 'number' } } }, materializeDataSrc: { type: 'boolean' } }, [], [], 'tabId'],
+  ['anti.visual.promote_baseline', 'Alias for browser.promote-baseline: capture and promote tab to visual baseline.', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, fullPage: { type: 'boolean' }, clipRect: { type: 'object', properties: { x: { type: 'number' }, y: { type: 'number' }, width: { type: 'number' }, height: { type: 'number' } } }, materializeDataSrc: { type: 'boolean' } }, [], [], 'tabId'],
+  ['anti.media.freeze', 'Freeze/resume media and CSS animations for deterministic visual capture.', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, freeze: { type: 'boolean' } }, [], [], 'tabId'],
+  ['anti.layout.compare_candidates', 'Compare 1-5 CSS candidates for scopeSelector across up to 3 widths and return contact sheets + ranking.', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, scopeSelector: { type: 'string' }, candidates: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, label: { type: 'string' }, css: { type: 'string' } }, required: ['id', 'css'] } }, breakpoints: { type: 'array', items: { type: 'number' } }, settleMs: { type: 'number' }, includeBaseline: { type: 'boolean' } }, ['scopeSelector', 'candidates'], [], 'tabId'],
+  ['anti.qa.state_matrix', 'Test overlays (OPEN->MEASURE->CLOSE; safe mode). Reports OVERLAY_*, BODY_NOT_RESTORED, CLOSE_ESCAPE_FAILED, CLOSE_ESCAPE_UNMEASURED, CLOSE_ESCAPE_FLAKY, CLOSE_BUTTON_FAILED, CLOSE_BACKDROP_FAILED. autoPopulate:\'pdp\' adds PDP openers.', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, triggers: { type: 'array', items: { type: 'object', properties: { selector: { type: 'string' }, panelSelector: { type: 'string' }, closeSelector: { type: 'string' }, kind: { type: 'string', enum: ['drawer', 'modal', 'dropdown', 'megamenu'] } }, required: ['selector'] } }, maxTriggers: { type: 'number' }, settleMs: { type: 'number' }, closeMethods: { type: 'array', items: { type: 'string', enum: ['escape', 'close-button', 'backdrop'] } }, gradeVisualQuality: { type: 'boolean' }, autoPopulate: { type: 'string', enum: ['pdp'] } }, [], [], 'tabId'],
+  ['anti.qa.visual_quality', 'Audit WCAG AA contrast, mobile tap targets (<24px), and floating obstructions (scopeSelector for open panels).', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, mobile: { type: 'boolean' }, skipPageEnd: { type: 'boolean' }, scopeSelector: { type: 'string' }, allowDegradedSurface: { type: 'boolean' } }, [], [], 'tabId'],
+  ['anti.qa.variant_image_probe', 'Click PDP option values and check gallery image against variant featured_image.', { ...PROBE_TAB_PROPERTIES, maxValues: { type: 'number', description: 'Default 12, max 40' }, productHandle: { type: 'string' } }, [], [], 'tabId'],
+  ['anti.qa.pdp_contract', 'Check PDP contract elements (variant selector, quantity, ATC, price, SKU, availability, breadcrumb).', { ...PROBE_TAB_PROPERTIES }, [], [], 'tabId'],
+  ['anti.qa.cart_contract', 'Check cart controls (qty, remove, checkout). Passive by default; exerciseCart:true tests +/- and restores; autoSeed:true adds 1 item if empty.', { ...PROBE_TAB_PROPERTIES, exerciseCart: { type: 'boolean' }, allowRemove: { type: 'boolean' }, autoSeed: { type: 'boolean' } }, [], [], 'tabId'],
+  ['anti.qa.menu_depth', 'Probe desktop header menu or mobile drawer depth against expectedMaxDepth.', { ...PROBE_TAB_PROPERTIES, expectedMaxDepth: { type: 'number', description: '1-6' }, mobile: { type: 'boolean' } }, [], [], 'tabId'],
+  ['anti.qa.page_structure', 'Classify page sections and check home structure rules (6-10 sections, hero first, footer last).', { ...PROBE_TAB_PROPERTIES, rules: { type: 'object' }, viewportHeight: { type: 'number' } }, [], [], 'tabId'],
+  ['anti.qa.pick_product', 'Crawl /collections/all and pick product handles matching strategy (max-variants, long-title, sold-out, no-image).', { ...PROBE_TAB_PROPERTIES, strategy: { type: 'string', enum: ['max-variants', 'long-title', 'sold-out', 'no-image'] }, sampleLimit: { type: 'number', description: 'Default 40, max 200' } }, ['strategy'], [], 'tabId'],
+  ['anti.perf.lighthouse', 'Run Lighthouse on URL with tab cookies in headless Chrome (returns scores, CWV, reportPath, or jobId).', { tabId: { type: 'string' }, url: { type: 'string' }, formFactor: { type: 'string', enum: ['mobile', 'desktop'], description: 'Default mobile' }, categories: { type: 'array', items: { type: 'string', enum: ['performance', 'accessibility', 'best-practices', 'seo'] }, description: 'Default ["performance"]' }, outputPath: { type: 'string', description: 'New .json inside workspace' }, expectRequestContains: { type: 'string' }, timeoutMs: { type: 'number', description: '30000-300000, default 180000' }, waitMs: { type: 'number', description: '0-25000, default 20000' } }, [], [], 'tabId'],
+  ['anti.perf.lighthouse_result', 'Fetch state/result of an anti.perf.lighthouse jobId.', { jobId: { type: 'string' }, waitMs: { type: 'number', description: '0-25000, default 20000' } }, ['jobId']],
+  ['theme.package_check', 'Offline dry-run check of theme folder or zip (entries, brand/forbidden words, secrets, assets, schema, form diff).', { workspaceRoot: { type: 'string' }, zipPath: { type: 'string' }, expectedBrand: { type: 'string' }, forbiddenWords: { type: 'array', items: { type: 'string' } }, formBefore: { type: 'object' }, formAfter: { type: 'object' }, allowNonTheme: { type: 'boolean' } }],
+  ['anti.inspect.page_inventory', 'Scan physical page sections from y=0 to scrollHeight with coordinates and groups.', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
+  ['anti.inspect.style_diff', 'Compare computed CSS styles and box-model metrics across two tabs or selectors.', { selector: { type: 'string' }, comparisonSelector: { type: 'string' }, tabId: { type: 'string' }, comparisonTabId: { type: 'string' }, properties: { type: 'array', items: { type: 'string' } } }, ['selector'], [], 'tabId'],
+  ['anti.spec.validate_gate', 'Validate HTML spec tab against target tab to certify HTML_SPEC_READY.', { specTabId: { type: 'string' }, targetTabId: { type: 'string' }, tolerance: { type: 'number' } }, ['specTabId']],
+  ['anti.agent.sequence', 'Execute ordered action steps atomically (actions or steps; each step has type or action).', { actions: SEQUENCE_STEPS_PROPERTY, steps: { ...SEQUENCE_STEPS_PROPERTY, description: 'Alias of actions' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, stopOnError: { type: 'boolean' } }, [], [{ required: ['actions'] }, { required: ['steps'] }], 'tabId'],
+  ['anti.artifact.read', 'Read artifact chunk by ID (clamped <= 32KB/frame).', { artifactId: { type: 'string' }, offset: { type: 'number' }, limit: { type: 'number' } }, ['artifactId']],
+  ['anti.artifact.stat', 'Get artifact metadata and byte size.', { artifactId: { type: 'string' } }, ['artifactId']],
+  ['browser.set-viewport', 'Set bound tab viewport dimensions and device emulation.', { width: { type: 'number' }, height: { type: 'number' }, mobile: { type: 'boolean' }, deviceScaleFactor: { type: 'number' }, tabId: { type: 'string' }, reload: { type: 'boolean' }, hideScrollbar: { type: 'boolean', description: 'Hide scrollbars so clientWidth matches width' } }, ['width', 'height'], [], 'tabId'],
+  ['browser.get-viewport', 'Get bound tab viewport dimensions, DPR, preset, and surface state.', { tabId: { type: 'string' } }, [], [], 'tabId'],
+  ['browser.wait', 'Wait for condition/target or timeoutMs; unmet deadline returns {satisfied:false, timedOut:true, maxTimeoutMs} (clamped: true when capped).', { condition: { type: 'string', enum: ['selector', 'url', 'navigation', 'dom-stable', 'network', 'actionability', 'generation', 'ref', 'document_loaded', 'url_match', 'network_idle', 'dom_stable', 'images-settled', 'timeout'], description: 'Wait condition' }, type: { type: 'string', enum: ['selector', 'url', 'navigation', 'dom-stable', 'network', 'actionability', 'generation', 'ref', 'document_loaded', 'url_match', 'network_idle', 'dom_stable', 'images-settled', 'timeout'], description: 'Alias of condition' }, selector: { type: 'string' }, ref: { type: 'string' }, urlPattern: { type: 'string' }, url: { type: 'string', description: 'Alias of urlPattern' }, minGeneration: { type: 'number' }, state: { type: 'string', enum: ['attached', 'visible', 'actionable', 'detached', 'hidden'] }, timeoutMs: { type: 'number', description: 'Ms (default 5000, max 30000)' }, timeout: { type: 'number', description: 'Alias of timeoutMs' }, ms: { type: 'number', description: 'Alias of timeoutMs' }, idleWindowMs: { type: 'number', description: 'Idle debounce ms (default 500)' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], { anyOf: [{ required: ['condition'] }, { required: ['type'] }, { required: ['selector'] }, { required: ['ref'] }, { required: ['urlPattern'] }, { required: ['url'] }, { required: ['minGeneration'] }, { required: ['timeout'] }, { required: ['ms'] }, { required: ['timeoutMs'] }] }, 'tabId'],
+  ['file.read', 'Read a workspace-relative file.', { path: { type: 'string' }, maxBytes: { type: 'number' } }, ['path']],
+  ['file.write', 'Write a workspace-relative file.', { path: { type: 'string' }, content: { type: 'string' } }, ['path', 'content']],
+  ['anti.theme.resolve_element', 'Map a live DOM element to local theme source candidates.', { selector: { type: 'string' }, ref: { type: 'string' }, workspaceRoot: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
+  ['anti.inspect.matched_styles', 'Inspect live CDP matched CSS rules (active vs overridden).', { nodeId: { type: 'number' }, selector: { type: 'string' }, ref: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, stylesheetUrlMap: { type: 'object' } }, [], [], 'tabId'],
+  ['anti.inspect.responsive_matrix', 'Probe overflow at 320/375/768/1024/1440/1920/2560 (plus customBreakpoints/viewports).', { selector: { type: 'string' }, tabId: { type: 'string' }, customBreakpoints: { type: 'array', items: { type: 'object' } }, viewports: SWEEP_VIEWPORTS_PROPERTY }, [], [], 'tabId'],
+  ['anti.theme.await_cdn_sync', 'Poll storefront asset until SHA-256 or expectContains/expectNotContains matches local file, optionally reloading tab.', { assetPath: { type: 'string' }, asset: { type: 'string', description: 'Alias of assetPath' }, workspaceRoot: { type: 'string' }, allowNonTheme: { type: 'boolean' }, timeoutMs: { type: 'number', description: 'Default 15000, max 25000' }, pollIntervalMs: { type: 'number' }, reloadOnMatch: { type: 'boolean' }, expectContains: { type: 'array', items: { type: 'string' }, description: 'Required for .liquid assets' }, expectNotContains: { type: 'array', items: { type: 'string' } }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], { anyOf: [{ required: ['assetPath'] }, { required: ['asset'] }] }, 'tabId'],
+  ['anti.qa.batch_matrix', 'Sweep up to 20 same-origin routes across breakpoints (remainingRoutes returned if budgeted).', { routes: { type: 'array', items: { type: 'string' } }, breakpoints: { type: 'array', items: { type: 'number' } }, viewports: SWEEP_VIEWPORTS_PROPERTY, tabId: { type: 'string' } }, ['routes'], [], 'tabId'],
+  ['anti.verification.record_claim', 'Record an UNVERIFIED claim with proofObligations.', { claim: { type: 'string' }, category: { type: 'string', enum: ['INTERACTION', 'LAYOUT', 'RESPONSIVE', 'CUSTOM', 'VISUAL'] }, actor: { type: 'string', enum: ['agent', 'user'] }, tabId: { type: 'string' }, selector: { type: 'string' }, expectedHeight: { type: 'number' }, expectedSections: { type: 'number' }, tolerance: { type: 'number' }, proofObligations: { type: 'array', maxItems: 50, items: { type: 'object', properties: { id: { type: 'string' }, metric: { type: 'string' }, tolerance: { type: 'number' }, critical: { type: 'boolean' }, expected: {} }, required: ['metric'] } }, linkedIssueId: { type: 'string' } }, ['claim', 'tabId', 'category']],
+  ['anti.verification.verify_claim', 'Verify a recorded claim against fresh browser evidence.', { claimId: { type: 'string' }, witnessObservation: { type: 'string' }, semanticFailureObservation: { type: 'string' } }, ['claimId']],
+  ['anti.theme.export_clean', 'Sanitize and export clean static theme HTML to workspace file (materializeDataSrc:true swaps lazy attrs).', { outputPath: { type: 'string' }, selector: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, clean: { type: 'boolean', default: true }, materialize: { type: 'boolean', default: true }, materializeDataSrc: { type: 'boolean' } }, ['outputPath'], [], 'tabId'],
+  ['anti.browser.dump_dom', 'Stream clean/raw DOM directly to workspace file.', { outputPath: { type: 'string' }, selector: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, clean: { type: 'boolean', default: true }, materialize: { type: 'boolean', default: true }, materializeDataSrc: { type: 'boolean' } }, ['outputPath'], [], 'tabId'],
+  ['anti.verification.list', 'List recorded verification claims and verdicts.', { verdict: { type: 'string', enum: ['VERIFIED', 'PARTIAL', 'REJECTED', 'INCONCLUSIVE', 'UNVERIFIED'] }, actor: { type: 'string', enum: ['agent', 'user'] }, tabId: { type: 'string' }, stalemateState: { type: 'string', enum: ['ACTIVE', 'STALEMATE', 'EXEMPTION_WAIVED'] }, limit: { type: 'number' } }],
+  ['core.query', 'Query Super Core claims by text/platform/unit/kind.', { text: { type: 'string' }, platform: { type: 'string' }, unitId: { type: 'string' }, unitIds: { type: 'array', items: { type: 'string' } }, kind: { type: 'string' }, limit: { type: 'number' }, includeGlobal: { type: 'boolean' } }],
+  ['core.context_pack', 'Build Context Pack (claims, conflicts, unknowns; diagnostics=true adds hygiene).', { task: { type: 'string' }, platform: { type: 'string' }, unitIds: { type: 'array', items: { type: 'string' } }, limit: { type: 'number' }, sessionId: { type: 'string' }, includeGlobal: { type: 'boolean' }, diagnostics: { type: 'boolean' }, scope: { type: 'string', description: 'Preferred project root' } }, ['task']],
+  ['core.recommend', 'Context Pack + recommendation or abstention.', { task: { type: 'string' }, platform: { type: 'string' }, unitIds: { type: 'array', items: { type: 'string' } }, sessionId: { type: 'string' }, includeGlobal: { type: 'boolean' }, scope: { type: 'string', description: 'Preferred project root' } }, ['task']],
+  ['core.receipt', 'Issue Decision Receipt (refused if Core unavailable).', { task: { type: 'string' }, packId: { type: 'string' }, recommendation: { type: 'string' }, abstained: { type: 'boolean' } }, ['task', 'recommendation']],
+  ['core.ingest_outcome', 'Ingest verified outcome as case + pending candidate.', { task: { type: 'string' }, context: { type: 'string' }, outcome: { type: 'string' }, verificationRef: { type: 'string' }, unitId: { type: 'string' }, platform: { type: 'string' }, packIds: { type: 'array', items: { type: 'string' } }, linkKind: { type: 'string', enum: ['session', 'leader-job', 'manual'] }, lesson: { type: 'string' }, projectRoot: { type: 'string' } }, ['task', 'outcome']],
+  ['core.adjudicate', 'Adjudicate candidate (PROMOTE/REJECT/SUPERSEDE).', { candidateId: { type: 'string' }, decision: { type: 'string', enum: ['PROMOTE', 'REJECT', 'SUPERSEDE'] }, authority: { type: 'string' }, rationale: { type: 'string' }, scope: { type: 'string', enum: ['production', 'acceptance-test'] } }, ['candidateId', 'decision', 'authority']],
+  ['core.stats', 'Return Super Core store counts.', {}],
+  ['core.health', 'Return Super Core health (status, reasonCode, stats, decay, gates).', { staleDays: { type: 'number' } }],
+  ['core.reuse_metric', 'Return historical reuse counts for a task.', { task: { type: 'string' }, limit: { type: 'number' } }, ['task']],
+  ['core.domain', 'Return domain view (units, claims, skills, gaps).', { name: { type: 'string' } }, ['name']],
+  ['core.invalidate', 'Mark claims stale by entryId or path.', { entryId: { type: 'string' }, path: { type: 'string' } }],
+  ['core.revoke', 'Revoke claims from a restricted source.', { entryId: { type: 'string' }, path: { type: 'string' } }],
+  ['core.snapshot', 'Create release snapshot.', { note: { type: 'string' } }],
+  ['core.rollback', 'Restore claims/candidates to snapshot.', { releaseId: { type: 'string' } }, ['releaseId']],
   // v4: Experience Graph
-  ['core.record_experience_node', 'Record an experience graph node (CLIENT_REQUEST, PROJECT, TASK, CONTEXT, DECISION, IMPLEMENTATION, ARTIFACT, VERIFICATION, PRODUCTION, FEEDBACK, LESSON).', { kind: { type: 'string' }, refId: { type: 'string' }, label: { type: 'string' }, context: { type: 'string' } }, ['kind']],
-  ['core.record_experience_edge', 'Record an experience graph edge between two nodes.', { fromNodeId: { type: 'string' }, toNodeId: { type: 'string' }, kind: { type: 'string' }, evidence: { type: 'string' } }, ['fromNodeId', 'toNodeId', 'kind']],
-  ['core.experience_chain', 'Traverse the experience graph from a node (BFS, depth-bounded).', { fromNodeId: { type: 'string' }, depth: { type: 'number' } }, ['fromNodeId']],
+  ['core.record_experience_node', 'Record experience graph node.', { kind: { type: 'string' }, refId: { type: 'string' }, label: { type: 'string' }, context: { type: 'string' } }, ['kind']],
+  ['core.record_experience_edge', 'Record experience graph edge.', { fromNodeId: { type: 'string' }, toNodeId: { type: 'string' }, kind: { type: 'string' }, evidence: { type: 'string' } }, ['fromNodeId', 'toNodeId', 'kind']],
+  ['core.experience_chain', 'Traverse experience graph from node (BFS).', { fromNodeId: { type: 'string' }, depth: { type: 'number' } }, ['fromNodeId']],
   // v4: Anti-Pattern Library
-  ['core.record_anti_pattern', 'Record an anti-pattern: what not to do, symptoms, evidence, affected platform, replacement.', { name: { type: 'string' }, whatNotToDo: { type: 'string' }, symptoms: { type: 'string' }, evidence: { type: 'string' }, affectedPlatform: { type: 'string' }, replacement: { type: 'string' } }, ['name']],
-  ['core.anti_patterns', 'List anti-patterns, optionally filtered by platform/status. Newest first; pages of limit (default 100, max 1000) from offset.', { platform: { type: 'string' }, status: { type: 'string' }, limit: { type: 'number' }, offset: { type: 'number' } }],
+  ['core.record_anti_pattern', 'Record an anti-pattern.', { name: { type: 'string' }, whatNotToDo: { type: 'string' }, symptoms: { type: 'string' }, evidence: { type: 'string' }, affectedPlatform: { type: 'string' }, replacement: { type: 'string' } }, ['name']],
+  ['core.anti_patterns', 'List anti-patterns (newest first).', { platform: { type: 'string' }, status: { type: 'string' }, limit: { type: 'number' }, offset: { type: 'number' } }],
   // v4: Workaround Library
-  ['core.record_workaround', 'Record a workaround: problem, condition, solution, reason, platform, version, evidence.', { problem: { type: 'string' }, condition: { type: 'string' }, solution: { type: 'string' }, reason: { type: 'string' }, platform: { type: 'string' }, version: { type: 'string' }, evidence: { type: 'string' } }, ['problem']],
-  ['core.workarounds', 'List workarounds, optionally filtered by platform/stillValid. Newest first; pages of limit (default 100, max 1000) from offset.', { platform: { type: 'string' }, stillValid: { type: 'boolean' }, limit: { type: 'number' }, offset: { type: 'number' } }],
+  ['core.record_workaround', 'Record a workaround.', { problem: { type: 'string' }, condition: { type: 'string' }, solution: { type: 'string' }, reason: { type: 'string' }, platform: { type: 'string' }, version: { type: 'string' }, evidence: { type: 'string' } }, ['problem']],
+  ['core.workarounds', 'List workarounds (newest first).', { platform: { type: 'string' }, stillValid: { type: 'boolean' }, limit: { type: 'number' }, offset: { type: 'number' } }],
   // v4: Fix Patterns
-  ['core.record_fix_pattern', 'Record a fix pattern: before, after, why, evidence, lesson.', { before: { type: 'string' }, after: { type: 'string' }, why: { type: 'string' }, evidence: { type: 'string' }, lesson: { type: 'string' } }],
-  ['core.fix_patterns', 'List fix patterns. Newest first; pages of limit (default 50, max 1000) from offset.', { platform: { type: 'string' }, limit: { type: 'number' }, offset: { type: 'number' } }],
+  ['core.record_fix_pattern', 'Record a fix pattern.', { before: { type: 'string' }, after: { type: 'string' }, why: { type: 'string' }, evidence: { type: 'string' }, lesson: { type: 'string' } }],
+  ['core.fix_patterns', 'List fix patterns (newest first).', { platform: { type: 'string' }, limit: { type: 'number' }, offset: { type: 'number' } }],
   // v4: Case-Based Reasoning
-  ['core.find_similar', 'Find similar claims, cases, decisions, anti-patterns, workarounds, fix patterns for a task. Platform filter excludes untagged rows unless includeGlobal.', { task: { type: 'string' }, platform: { type: 'string' }, limit: { type: 'number' }, includeGlobal: { type: 'boolean' } }, ['task']],
+  ['core.find_similar', 'Find similar claims, cases, anti-patterns, workarounds, and fix patterns.', { task: { type: 'string' }, platform: { type: 'string' }, limit: { type: 'number' }, includeGlobal: { type: 'boolean' } }, ['task']],
   // v4: Uncertainty Engine
-  ['core.classify_uncertainty', 'Classify uncertainty level for a claim or task.', { claimId: { type: 'string' }, task: { type: 'string' } }],
+  ['core.classify_uncertainty', 'Classify uncertainty for a claim or task.', { claimId: { type: 'string' }, task: { type: 'string' } }],
   // v4: Knowledge Decay
-  ['core.decay_check', 'Check for stale/aging claims beyond a threshold.', { staleDays: { type: 'number' } }],
-  ['core.corpus_audit', 'Run a corpus completion audit (read-only evaluation).', {}],
-  ['core.candidates', 'List adjudication candidates (default PENDING). triage=true adds age/duplicate/recommendation fields.', { status: { type: 'string' }, limit: { type: 'number' }, triage: { type: 'boolean' } }],
-  ['core.mark_injected', 'Record the claim ids a pack actually rendered into a session (the only writer of claims.lastSeen).', { packId: { type: 'string' }, sessionId: { type: 'string' }, projectRoot: { type: 'string' }, claimIds: { type: 'array', items: { type: 'string' } } }, ['packId', 'claimIds']],
-  ['core.reinforce', 'Reinforce claims that a verified outcome or receipt relied on (idempotent per UTC day).', { claimIds: { type: 'array', items: { type: 'string' } }, reason: { type: 'string', enum: ['outcome', 'receipt', 'manual'] }, day: { type: 'string' } }, ['claimIds', 'reason']],
-  ['core.search_index', 'Index first: compact rows (id, kind, title, score) across claims/candidates. Fetch bodies only for chosen ids with core.get_many.', { text: { type: 'string' }, platform: { type: 'string' }, scope: { type: 'string' }, kinds: { type: 'array', items: { type: 'string' } }, limit: { type: 'number' } }, ['text']],
-  ['core.timeline', 'Rows around an index id, ordered by time.', { anchorId: { type: 'string' }, before: { type: 'number' }, after: { type: 'number' } }, ['anchorId']],
-  ['core.get_many', 'Full bodies and evidence anchors for ids chosen from core.search_index (max 50).', { ids: { type: 'array', items: { type: 'string' } }, maxIds: { type: 'number' } }, ['ids']],
-  ['core.record_unknown', 'Record an open question Core could not verify (deduplicated by normalized question).', { domain: { type: 'string' }, question: { type: 'string' }, scope: { type: 'string' }, platform: { type: 'string' }, severity: { type: 'string', enum: ['low', 'medium', 'high', 'critical'] }, requiredAuthority: { type: 'string' }, requiredConfidence: { type: 'string' }, probes: { type: 'array', items: { type: 'object' } } }, ['domain', 'question']],
-  ['core.update_unknown', 'Compare-and-swap update of an unknown (expectedRevision); resolve with evidence.', { unknownId: { type: 'string' }, expectedRevision: { type: 'number' }, status: { type: 'string', enum: ['open', 'investigating', 'blocked', 'contradicted', 'resolved'] }, severity: { type: 'string', enum: ['low', 'medium', 'high', 'critical'] }, supporting: { type: 'array', items: { type: 'string' } }, contradicting: { type: 'array', items: { type: 'string' } }, resolution: { type: 'object' } }, ['unknownId', 'expectedRevision']],
-  ['core.unknowns', 'List recorded unknowns (open questions). Newest first.', { status: { type: 'string', enum: ['open', 'investigating', 'blocked', 'contradicted', 'resolved'] }, platform: { type: 'string' }, scope: { type: 'string' }, limit: { type: 'number', description: 'Rows per page (default 100; fix_patterns 50; max 1000)' }, offset: { type: 'number', description: 'Rows to skip, newest first' } }],
-  ['core.adjudicate_batch', 'Adjudicate several candidates in one call; authority is mandatory and still human-granted.', { items: { type: 'array', items: { type: 'object' } }, authority: { type: 'string' }, scope: { type: 'string', enum: ['production', 'acceptance-test'] } }, ['items', 'authority']],
-  ['core.upsert_session_summary', 'Store the summary of a session segment (request/investigated/learned/completed/nextSteps/notes).', { sessionId: { type: 'string' }, segment: { type: 'number' }, projectRoot: { type: 'string' }, request: { type: 'string' }, investigated: { type: 'string' }, learned: { type: 'string' }, completed: { type: 'string' }, nextSteps: { type: 'string' }, notes: { type: 'string' } }, ['sessionId']],
-  ['core.last_summary', 'Newest stored session summary for a project root.', { projectRoot: { type: 'string' } }],
-  ['core.knowledge_gaps', 'Classify per-platform knowledge gaps: NO_EVIDENCE (never had claims), STALE (claims exist, none fresh), CONFLICTED (claims + unresolved conflicts), NONE.', { staleDays: { type: 'number' } }],
+  ['core.decay_check', 'Check stale/aging claims.', { staleDays: { type: 'number' } }],
+  ['core.corpus_audit', 'Run read-only corpus audit.', {}],
+  ['core.candidates', 'List adjudication candidates (default PENDING; triage=true adds age/dup fields).', { status: { type: 'string' }, limit: { type: 'number' }, triage: { type: 'boolean' } }],
+  ['core.mark_injected', 'Record rendered claim ids (updates claims.lastSeen).', { packId: { type: 'string' }, sessionId: { type: 'string' }, projectRoot: { type: 'string' }, claimIds: { type: 'array', items: { type: 'string' } } }, ['packId', 'claimIds']],
+  ['core.reinforce', 'Reinforce claims cited by outcome/receipt (idempotent/UTC day).', { claimIds: { type: 'array', items: { type: 'string' } }, reason: { type: 'string', enum: ['outcome', 'receipt', 'manual'] }, day: { type: 'string' } }, ['claimIds', 'reason']],
+  ['core.search_index', 'Search compact index rows (fetch full bodies via core.get_many).', { text: { type: 'string' }, platform: { type: 'string' }, scope: { type: 'string' }, kinds: { type: 'array', items: { type: 'string' } }, limit: { type: 'number' } }, ['text']],
+  ['core.timeline', 'List rows around an index id.', { anchorId: { type: 'string' }, before: { type: 'number' }, after: { type: 'number' } }, ['anchorId']],
+  ['core.get_many', 'Fetch full bodies for search_index ids (max 50).', { ids: { type: 'array', items: { type: 'string' } }, maxIds: { type: 'number' } }, ['ids']],
+  ['core.record_unknown', 'Record an open question (deduped by question).', { domain: { type: 'string' }, question: { type: 'string' }, scope: { type: 'string' }, platform: { type: 'string' }, severity: { type: 'string', enum: ['low', 'medium', 'high', 'critical'] }, requiredAuthority: { type: 'string' }, requiredConfidence: { type: 'string' }, probes: { type: 'array', items: { type: 'object' } } }, ['domain', 'question']],
+  ['core.update_unknown', 'CAS update of an unknown (expectedRevision).', { unknownId: { type: 'string' }, expectedRevision: { type: 'number' }, status: { type: 'string', enum: ['open', 'investigating', 'blocked', 'contradicted', 'resolved'] }, severity: { type: 'string', enum: ['low', 'medium', 'high', 'critical'] }, supporting: { type: 'array', items: { type: 'string' } }, contradicting: { type: 'array', items: { type: 'string' } }, resolution: { type: 'object' } }, ['unknownId', 'expectedRevision']],
+  ['core.unknowns', 'List recorded unknowns (newest first).', { status: { type: 'string', enum: ['open', 'investigating', 'blocked', 'contradicted', 'resolved'] }, platform: { type: 'string' }, scope: { type: 'string' }, limit: { type: 'number' }, offset: { type: 'number' } }],
+  ['core.adjudicate_batch', 'Adjudicate multiple candidates with authority.', { items: { type: 'array', items: { type: 'object' } }, authority: { type: 'string' }, scope: { type: 'string', enum: ['production', 'acceptance-test'] } }, ['items', 'authority']],
+  ['core.upsert_session_summary', 'Store session segment summary.', { sessionId: { type: 'string' }, segment: { type: 'number' }, projectRoot: { type: 'string' }, request: { type: 'string' }, investigated: { type: 'string' }, learned: { type: 'string' }, completed: { type: 'string' }, nextSteps: { type: 'string' }, notes: { type: 'string' } }, ['sessionId']],
+  ['core.last_summary', 'Get newest session summary for projectRoot.', { projectRoot: { type: 'string' } }],
+  ['core.knowledge_gaps', 'Classify per-platform knowledge gaps.', { staleDays: { type: 'number' } }],
   // v4: Phase Gates
-  ['core.check_phase_gate', 'Check a phase gate (coverage, evidence, conflict, temporal, promotion, regression).', { phase: { type: 'string' }, gate: { type: 'string' } }, ['phase', 'gate']],
-  ['core.resolve_conflict', 'Resolve or classify a conflict (GENERAL_RULE, CONTEXTUAL_RULE, LEGACY_RULE, EXCEPTION, CONFLICTED, UNRESOLVED).', { id: { type: 'string' }, classification: { type: 'string', enum: ['GENERAL_RULE', 'CONTEXTUAL_RULE', 'LEGACY_RULE', 'EXCEPTION', 'CONFLICTED', 'UNRESOLVED'] }, note: { type: 'string' }, resolved: { type: 'boolean' } }, ['id', 'classification']],
+  ['core.check_phase_gate', 'Check a phase gate.', { phase: { type: 'string' }, gate: { type: 'string' } }, ['phase', 'gate']],
+  ['core.resolve_conflict', 'Resolve/classify a conflict.', { id: { type: 'string' }, classification: { type: 'string', enum: ['GENERAL_RULE', 'CONTEXTUAL_RULE', 'LEGACY_RULE', 'EXCEPTION', 'CONFLICTED', 'UNRESOLVED'] }, note: { type: 'string' }, resolved: { type: 'boolean' } }, ['id', 'classification']],
   // v4: Core Regression
-  ['core.record_regression', 'Record a core regression definition; core.replay_regression re-executes its checks against live state and writes the result.', { newKnowledge: { type: 'string' }, affectedRules: { type: 'array', items: { type: 'string' } }, affectedCases: { type: 'array', items: { type: 'string' } }, affectedRecommendations: { type: 'array', items: { type: 'string' } }, checks: { type: 'array', items: { type: 'object' } } }],
-  ['core.replay_regression', 'Re-execute a recorded regression\'s checks against live state and write replayResult + replayedAt.', { regressionId: { type: 'string' } }, ['regressionId']],
-  ['core.record_observation', 'Record a raw observation (source, kind, payload) into the learning loop.', { source: { type: 'string' }, kind: { type: 'string' }, payload: {} }, ['source', 'kind']],
+  ['core.record_regression', 'Record a regression check definition.', { newKnowledge: { type: 'string' }, affectedRules: { type: 'array', items: { type: 'string' } }, affectedCases: { type: 'array', items: { type: 'string' } }, affectedRecommendations: { type: 'array', items: { type: 'string' } }, checks: { type: 'array', items: { type: 'object' } } }],
+  ['core.replay_regression', 'Replay regression checks against live state.', { regressionId: { type: 'string' } }, ['regressionId']],
+  ['core.record_observation', 'Record raw learning observation.', { source: { type: 'string' }, kind: { type: 'string' }, payload: {} }, ['source', 'kind']],
   // v4: Principles
-  ['core.record_principle', 'Record a personal engineering principle. Needs source (where the lesson came from, e.g. "leader-session:2026-11-03:user correction about X") or derivedFrom (JSON list of anchors); a principle without either is refused.', { statement: { type: 'string' }, source: { type: 'string' }, derivedFrom: { type: 'string' } }, ['statement']],
-  ['core.principles', 'List principles. Newest first; pages of limit (default 100, max 1000) from offset.', { status: { type: 'string' }, limit: { type: 'number' }, offset: { type: 'number' } }],
+  ['core.record_principle', 'Record engineering principle (requires source or derivedFrom).', { statement: { type: 'string' }, source: { type: 'string' }, derivedFrom: { type: 'string' } }, ['statement']],
+  ['core.principles', 'List principles (newest first).', { status: { type: 'string' }, limit: { type: 'number' }, offset: { type: 'number' } }],
   // v4: Hidden Requirements
-  ['core.record_hidden_requirement', 'Record a hidden requirement inferred from a task.', { task: { type: 'string' }, explicitReq: { type: 'string' }, inferredReq: { type: 'string' }, likelihood: { type: 'string' }, evidence: { type: 'string' } }, ['task']],
-  ['core.hidden_requirements', 'List hidden requirements. Newest first; pages of limit (default 100, max 1000) from offset.', { task: { type: 'string' }, limit: { type: 'number' }, offset: { type: 'number' } }],
+  ['core.record_hidden_requirement', 'Record inferred hidden requirement.', { task: { type: 'string' }, explicitReq: { type: 'string' }, inferredReq: { type: 'string' }, likelihood: { type: 'string' }, evidence: { type: 'string' } }, ['task']],
+  ['core.hidden_requirements', 'List hidden requirements (newest first).', { task: { type: 'string' }, limit: { type: 'number' }, offset: { type: 'number' } }],
   // v4: Commercial Intelligence
-  ['core.record_commercial', 'Record commercial intelligence for a task type.', { taskType: { type: 'string' }, quote: { type: 'number' }, scope: { type: 'string' }, estimate: { type: 'number' }, actual: { type: 'number' }, risk: { type: 'string' }, revisionCount: { type: 'number' } }, ['taskType']],
-  ['core.commercial_intel', 'List commercial intelligence records. Newest first; pages of limit (default 100, max 1000) from offset.', { taskType: { type: 'string' }, limit: { type: 'number' }, offset: { type: 'number' } }],
+  ['core.record_commercial', 'Record commercial intelligence.', { taskType: { type: 'string' }, quote: { type: 'number' }, scope: { type: 'string' }, estimate: { type: 'number' }, actual: { type: 'number' }, risk: { type: 'string' }, revisionCount: { type: 'number' } }, ['taskType']],
+  ['core.commercial_intel', 'List commercial intelligence (newest first).', { taskType: { type: 'string' }, limit: { type: 'number' }, offset: { type: 'number' } }],
   // v4: Tool Intelligence
   ['core.record_tool', 'Record tool intelligence.', { name: { type: 'string' }, problemSolved: { type: 'string' }, workflowStage: { type: 'string' }, inputs: { type: 'string' }, outputs: { type: 'string' }, failureModes: { type: 'string' }, timeSaved: { type: 'number' }, maintenanceCost: { type: 'number' }, roi: { type: 'number' }, usageFrequency: { type: 'string' } }, ['name']],
-  ['core.tool_intel', 'List tool intelligence records. Newest first; pages of limit (default 100, max 1000) from offset.', { status: { type: 'string' }, limit: { type: 'number' }, offset: { type: 'number' } }],
+  ['core.tool_intel', 'List tool intelligence (newest first).', { status: { type: 'string' }, limit: { type: 'number' }, offset: { type: 'number' } }],
   // v4: Archetypes
-  ['core.record_archetype', 'Record a project archetype.', { name: { type: 'string' }, platform: { type: 'string' }, maturityLevel: { type: 'number' }, evidence: { type: 'array', items: { type: 'string' } } }, ['name']],
-  ['core.archetypes', 'List archetypes. Newest first; pages of limit (default 100, max 1000) from offset.', { platform: { type: 'string' }, limit: { type: 'number' }, offset: { type: 'number' } }],
+  ['core.record_archetype', 'Record project archetype.', { name: { type: 'string' }, platform: { type: 'string' }, maturityLevel: { type: 'number' }, evidence: { type: 'array', items: { type: 'string' } } }, ['name']],
+  ['core.archetypes', 'List archetypes (newest first).', { platform: { type: 'string' }, limit: { type: 'number' }, offset: { type: 'number' } }],
   // v4: Platform Semantics
-  ['core.record_platform_semantic', 'Record a platform semantic fact.', { platform: { type: 'string' }, semanticRole: { type: 'string' }, propertyName: { type: 'string' }, cssFact: { type: 'string' }, semanticTruth: { type: 'string' }, evidence: { type: 'string' } }, ['platform', 'semanticRole']],
-  ['core.platform_semantics', 'List platform semantics. Newest first; pages of limit (default 100, max 1000) from offset.', { platform: { type: 'string' }, semanticRole: { type: 'string' }, limit: { type: 'number' }, offset: { type: 'number' } }],
+  ['core.record_platform_semantic', 'Record platform semantic fact.', { platform: { type: 'string' }, semanticRole: { type: 'string' }, propertyName: { type: 'string' }, cssFact: { type: 'string' }, semanticTruth: { type: 'string' }, evidence: { type: 'string' } }, ['platform', 'semanticRole']],
+  ['core.platform_semantics', 'List platform semantics (newest first).', { platform: { type: 'string' }, semanticRole: { type: 'string' }, limit: { type: 'number' }, offset: { type: 'number' } }],
   // v4: Practice Parity
-  ['core.record_practice_parity', 'Record declared vs observed practice parity.', { practice: { type: 'string' }, declared: { type: 'string' }, observed: { type: 'string' }, gap: { type: 'string' }, evidence: { type: 'string' } }, ['practice']],
-  ['core.practice_parity', 'List practice parity records. Newest first; pages of limit (default 100, max 1000) from offset.', { practice: { type: 'string' }, limit: { type: 'number' }, offset: { type: 'number' } }],
+  ['core.record_practice_parity', 'Record practice parity.', { practice: { type: 'string' }, declared: { type: 'string' }, observed: { type: 'string' }, gap: { type: 'string' }, evidence: { type: 'string' } }, ['practice']],
+  ['core.practice_parity', 'List practice parity (newest first).', { practice: { type: 'string' }, limit: { type: 'number' }, offset: { type: 'number' } }],
   // v4: Skill Genealogy
-  ['core.record_skill_version', 'Record a skill version/failure/fix/production event.', { skillId: { type: 'string' }, version: { type: 'string' }, failure: { type: 'string' }, fix: { type: 'string' }, production: { type: 'string' } }, ['skillId']],
+  ['core.record_skill_version', 'Record skill version event.', { skillId: { type: 'string' }, version: { type: 'string' }, failure: { type: 'string' }, fix: { type: 'string' }, production: { type: 'string' } }, ['skillId']],
   ['core.skill_genealogy', 'List skill version history.', { skillId: { type: 'string' } }, ['skillId']],
   // v4: Enriched Context Pack & Receipt
-  ['core.context_pack_v2', 'Build an enriched Context Pack: claims + rules + historical cases + pitfalls + workarounds + recommended pattern + uncertainty + confidence.', { task: { type: 'string' }, platform: { type: 'string' }, unitIds: { type: 'array', items: { type: 'string' } }, limit: { type: 'number' }, sessionId: { type: 'string' }, includeGlobal: { type: 'boolean' }, scope: { type: 'string', description: 'Project root (absolute path) whose units rank first. A preference, not a filter: cross-project claims still fill the pack.' } }, ['task']],
-  ['core.receipt_v2', 'Issue an enriched Decision Receipt: evidence revisions + why + historical cases + risks + alternatives + uncertainty + confidence.', { task: { type: 'string' }, packId: { type: 'string' }, recommendation: { type: 'string' }, abstained: { type: 'boolean' }, platform: { type: 'string' } }, ['task', 'recommendation']],
+  ['core.context_pack_v2', 'Build enriched Context Pack (claims, rules, cases, pitfalls, workarounds, confidence).', { task: { type: 'string' }, platform: { type: 'string' }, unitIds: { type: 'array', items: { type: 'string' } }, limit: { type: 'number' }, sessionId: { type: 'string' }, includeGlobal: { type: 'boolean' }, scope: { type: 'string', description: 'Preferred project root' } }, ['task']],
+  ['core.receipt_v2', 'Issue enriched Decision Receipt.', { task: { type: 'string' }, packId: { type: 'string' }, recommendation: { type: 'string' }, abstained: { type: 'boolean' }, platform: { type: 'string' } }, ['task', 'recommendation']],
   // Terminal PTY sessions: registered under their own names, so dispatch is
   // unchanged and no routing row is needed.
-  ['terminal.write', 'Write to one of your terminal split panes (never your own). Send input (plain text, newline submits); a Leader may instead send key, keys or message (a one-line chat message to a pane running the agent CLI). A sleeping pane is woken first. The result carries written, writtenAt (the afterEventAt for terminal.wait run-idle) and, for a prompt typed into an idle OMP, delivery started | pending | not_running; written:false means no live shell took the input: check terminal.list before retrying. A Leader may write to any live terminal except its own (a busy run needs force:true, an ended OMP shell:true). A worker\'s theme-CLI lines are judged like its bash tool: a refused one returns POLICY_DENIED with a REFUSED_THEME_* refusalCode; report NEEDS_INPUT to your Leader. A worker may type only plain text, Enter, Backspace, Tab, Esc and Ctrl-C; a line ending in a continuation (backtick, backslash, caret, pipe, ampersand, comma, open quote or bracket) or one that cannot be read back is refused: send prose to an agent pane with message, scripts via a file.', { sessionId: { type: 'string', description: 'Target terminal session ID' }, input: { type: 'string', description: 'Data/commands to write into PTY stdin (plain text; for Enter, Esc, Ctrl-C or the arrow keys a Leader passes key or keys instead)' }, key: { type: 'string', enum: ['enter', 'esc', 'ctrl-c', 'tab', 'up', 'down', 'right', 'left'], description: 'Leader only, instead of input: one key sent as the terminal sends it (enter, esc, ctrl-c, tab, up, down, left, right). Use it to close an OMP ask dialog (esc) or submit a prompt already sitting in the input box (enter)' }, keys: { type: 'array', items: { type: 'string', enum: ['enter', 'esc', 'ctrl-c', 'tab', 'up', 'down', 'right', 'left'] }, maxItems: 16, description: 'Leader only, instead of input: several keys in order, sent as one write (esc only as the last key: an Esc followed by another key in the same write reads as Alt+key). worker-status / wait-workers give the list that answers a worker\'s ask dialog as ask.questions[].answerKeys[option], e.g. ["down","down","enter"]' }, message: { type: 'string', description: 'Leader only, instead of input, key and keys: a one-line chat message to a pane whose foreground is the agent CLI' }, force: { type: 'boolean', description: 'Leader only: write even while the target OMP run is running (the input lands inside the running prompt)' }, shell: { type: 'boolean', description: 'Leader only: type into the terminal shell on purpose even though its OMP has ended (otherwise OMP_NOT_RUNNING; an input that begins with "omp " is always allowed)' }, deliveryWaitMs: { type: 'number', description: 'Leader only: how long to wait, after a prompt typed into an idle OMP, for a run to start (default 5000, maximum 7000, shortened to the call budget; 0 skips the check). The result then carries delivery "started", "pending" (not a failure) or "not_running"' } }, ['sessionId'], [{ required: ['input'] }, { required: ['key'] }, { required: ['keys'] }, { required: ['message'] }]],
-  ['terminal.resize', 'Resize terminal rows and columns for one of your terminal split panes (the panes under the terminal you run in)', { sessionId: { type: 'string', description: 'Target terminal session ID' }, cols: { type: 'number', description: 'Terminal columns' }, rows: { type: 'number', description: 'Terminal rows' } }, ['sessionId', 'cols', 'rows']],
-  ['terminal.wait', 'Wait for output-match pattern, process exit, silence, or run-idle on one of your terminal split panes (the panes under the terminal you run in). condition may be left out when pattern (output-match), silenceMs (silence), or sessionIds / minRunSeq / afterEventAt (run-idle) names it. run-idle waits until the OMP run in that terminal is idle, waiting for the user, or ended and returns the run snapshot; minRunSeq is the run counter the run must have reached, afterEventAt (pass the writtenAt of your terminal.write) counts only a run whose lastEventAt is newer than it and that completed at least one turn, so a leftover file or a fresh session that has not taken your prompt yet never satisfies it. run-idle also accepts sessionIds (up to 16 terminals) instead of sessionId and answers with the FIRST terminal whose run settled (sessionId, run, sessionIds); call again with the remaining ids for the next one. A SLEEPING session returns immediately with satisfied=false, sleeping=true and code=SESSION_SLEEPING instead of blocking: it is never woken here, write input to wake it. A wait whose own deadline elapses without the condition answers { satisfied: false, timedOut: true, lastSeq, ... } instead of an error; clamped=true appears only when the request exceeded the per-call maximum, returned as maxTimeoutMs', { sessionId: { type: 'string', description: 'Terminal session ID' }, sessionIds: { type: 'array', items: { type: 'string' }, description: 'run-idle only: wait for the first of up to 16 terminals whose run settles, instead of one sessionId' }, condition: { type: 'string', enum: ['output-match', 'exit', 'silence', 'run-idle'], description: 'Optional when pattern, silenceMs, sessionIds, minRunSeq or afterEventAt implies it' }, pattern: { type: 'string', description: 'Regex pattern for output-match' }, sessionGeneration: { type: 'number', description: 'Expected session incarnation' }, afterSeq: { type: 'number', description: 'Sequence cursor' }, silenceMs: { type: 'number', description: 'Silence duration threshold in milliseconds' }, minRunSeq: { type: 'number', description: 'run-idle only: the run counter the OMP run must have reached (runSeq from terminal.list / the run snapshot) before idle counts' }, afterEventAt: { type: 'number', description: 'run-idle only: epoch ms (the writtenAt of your terminal.write). Idle counts only once the run lastEventAt is newer than this and the run completed at least one turn' }, timeoutMs: { type: 'number', description: 'Wait deadline in milliseconds (default and maximum: the per-call maximum, returned as maxTimeoutMs). When it elapses the call answers timedOut=true with lastSeq to continue from through afterSeq; a longer request is shortened and also carries clamped=true' } }, []],
-  ['terminal.list', 'List the terminal split panes you may drive: the panes under the terminal you run in (the Space panes such as a sync watcher, and panes you created). The terminal you run in, other terminals, and other projects\' terminals are never listed; `omittedOutOfScopeTerminals` counts them. A Leader terminal (marked by the user) instead lists every live terminal of every project except its own, each row adding `workerOf` (when it is one of your workers) and `run` (the OMP run state read from its run file: state, runSeq, ompSessionId, promptHead, lastEventAt, stale), plus `hookSha256` (the run-state hook build that terminal\'s OMP runs) and `hookOutdated` (true when that build differs from the installed one, or reports none: that OMP started before the hooks were reinstalled, so tell the user to restart it; absent when the installed build is unknown). `hooksStale` ([{ id, state, detail }], top level of a Leader result, present only when an OMP hook needs reinstalling) names each hook whose installed copy is MISSING, INSTALLED_CHANGED (differs from what the installer wrote), SOURCE_CHANGED (the source it was built from changed after install), SOURCES_UNREADABLE, or NOT_INSTALLED (the installer knows the hook but the manifest has no row for it): relay it to the user as a reinstall plus new OMP sessions, never run the installer yourself. `daemonOutdated` ({ running, staged, message }) appears for a Leader when the terminal daemon still runs an older bundle than the one staged on disk: relay it to the user as "cần khởi động lại daemon", never restart it yourself (a restart ends every live shell). Rows carry bounded wire summary and incarnation metadata; includeBuffer:false drops the raw output tail (`buffer`) from every row, for polling many terminals', { paged: { type: 'boolean', description: 'Whether to page buffers according to wire budget' }, includeBuffer: { type: 'boolean', description: 'false drops the raw output tail (`buffer`) from every row; default true' } }],
-  ['terminal.create', 'Create a new terminal split pane under the terminal you run in (always a new pane, never the user\'s own split). You can only ever drive the panes under your own terminal, so this is the only way to get a shell. Close panes you no longer need with terminal.close. reuse:true returns your own idle pane for the same folder instead of a new one; use it only when that pane is idle, because a pane still running a command receives the input. A Leader terminal (marked by the user) that passes cwd without parentId instead mints a BASE terminal in the project that owns that folder, named by `name`, and registers it as its worker; `minted: { capsuleId }` in the result means this call created the folder\'s project capsule (none existed), which terminal.close { removeMintedProject: true } can remove again when the folder is under a Leader scratch folder. A split minted under a terminal a Leader drives is registered as that Leader\'s worker too, so the theme-push rules that apply to the worker apply in the split', { cwd: { type: 'string', description: 'Working directory of the new pane (defaults to your terminal\'s). A Leader: the project folder to mint the worker terminal in' }, name: { type: 'string', description: 'Leader only: the worker terminal\'s name, shown in the Worker board' }, capsuleId: { type: 'string', description: 'Ignored for an agent: a pane always inherits the workspace of the terminal it splits' }, parentId: { type: 'string', description: 'Omit. An agent always splits its own terminal; any other value is refused' }, initialCols: { type: 'number' }, initialRows: { type: 'number' }, reuse: { type: 'boolean', description: 'Return your own live pane for the same cwd instead of creating one (only when it is idle)' } }],
-  ['terminal.close', 'Close one of YOUR terminal split panes (a pane under the terminal you run in) and safely terminate its process tree. The terminal you run in and every terminal outside it are refused. A Leader terminal (marked by the user) may close any live terminal of any project except its own, and with removeMintedProject:true also removes the manager project that THIS worker\'s terminal.create minted (the result carries `minted`), but only when the folder is under a Leader scratch folder and no other terminal still lives in that project; a project that existed before the placement is never touched. A capsule that placement minted and no project ever claimed is removed as itself (the folder on disk is untouched) once nothing else uses it, whatever folder it names. The outcome is `projectRemoval` { status: REMOVED | REMOVED_CAPSULE | NO_PROJECT | REFUSED | FAILED | SKIPPED, reason }', { sessionId: { type: 'string', description: 'Session ID to close' }, isSplit: { type: 'boolean', description: 'Ignored for an agent: a pane is always closed as a split' }, removeMintedProject: { type: 'boolean', description: 'Leader only: after closing, also remove the manager project this worker\'s terminal.create minted (result `minted`). Refused unless the folder is under a Leader scratch folder; never removes a project that existed before the placement' } }, ['sessionId']],
-  ['anti.sheet.extract', 'Extract a Google Sheet feedback row or header summary directly via authenticated in-tab GViz CSV instead of running anti.browser.evaluate.', { tabId: { type: 'string' }, row: { type: 'number' }, gid: { type: 'string' } }, [], [], 'tabId'],
-  ['anti.sheet.write_cell', 'Write one cell of a Google Sheet through its authenticated in-tab editor: the cell is selected through the Name Box and the selection is confirmed before typing, the header row is protected unless allowHeader is set, a supplied expectedPrevious must equal the live cell value, and the written value is read back from the spreadsheet itself (GViz CSV, not the editor) and returned with the previous one. A value with line breaks is typed with Alt+Enter and checked in the formula bar before the commit. mode append writes the live value plus value. success and verified are true only when the independent read-back matches (polled up to confirmTimeoutMs); a different value or a failed commit fails with SHEET_WRITE_UNVERIFIED, an edit Sheets refuses because the cell is protected fails with SHEET_PROTECTED_RANGE, a value not yet visible when the window ends returns success:false, verified:false with status SAVED_UNCONFIRMED (re-check with anti.sheet.extract; tabHidden marks a hidden tab whose autosave may not flush), and a formula returns success:true, verified:false with status FORMULA_EDITOR_CONFIRMED and reason formula-not-comparable. Mutating: never replayed after a possible execution.', { tabId: { type: 'string' }, cell: { type: 'string', description: 'A1 notation of the target cell, for example "F12"' }, value: { type: ['string', 'number', 'boolean'], description: 'Value to write' }, expectedPrevious: { type: ['string', 'number', 'boolean'], description: 'Optional precondition: the live cell value the caller last read' }, gid: { type: 'string', description: 'Sheet tab gid' }, allowHeader: { type: 'boolean', description: 'Allow writing to the header row' }, confirmTimeoutMs: { type: 'number', minimum: 0, maximum: 90000, description: 'Milliseconds to wait for the spreadsheet to show the saved value (default 45000, max 90000); a value still not visible then returns success:false, verified:false with status SAVED_UNCONFIRMED instead of an error' }, mode: { type: 'string', enum: ['replace', 'append'], description: 'replace (default) overwrites the cell; append writes the live value followed immediately by value (put any separator, such as a newline, inside value) and is refused when the editor and the saved spreadsheet disagree about the live value' } }, ['cell', 'value'], [], 'tabId'],
-  ['anti.sheet.write_range', 'Write a block of cells (values: rows of values, starting at cell) by running the anti.sheet.write_cell pipeline once per cell, row by row, so every gate of a single write applies to every cell: confirmed selection, header protection, expectedPrevious, editor read-back and the independent GViz read-back. It stops at the first cell that is not confirmed and returns success:false with cells (the status of every cell attempted), failedAt and notAttempted; a formula cell is editor-confirmed (success stays true). Never a bulk paste. At most 100 cells and about 200 s per call: when the budget ends the answer carries stopped:\'budget\' and nextCell to continue from. Mutating: never replayed after a possible execution.', { tabId: { type: 'string' }, cell: { type: 'string', description: 'A1 notation of the top-left cell of the range, for example "F12"' }, values: { type: 'array', minItems: 1, maxItems: 100, items: { type: 'array', minItems: 1, items: { type: ['string', 'number', 'boolean'] } }, description: 'Rows of values, written row by row starting at cell (at most 100 cells per call)' }, expectedPrevious: { type: 'array', items: { type: 'array', items: { type: ['string', 'number', 'boolean'] } }, description: 'Optional precondition per cell, same shape as values: the live values the caller last read' }, gid: { type: 'string', description: 'Sheet tab gid' }, allowHeader: { type: 'boolean', description: 'Allow writing to the header row' }, confirmTimeoutMs: { type: 'number', minimum: 0, maximum: 90000, description: 'Per-cell milliseconds to wait for the spreadsheet to show the saved value (default 45000, max 90000)' }, mode: { type: 'string', enum: ['replace', 'append'], description: 'Applied to every cell; see anti.sheet.write_cell' } }, ['cell', 'values'], [], 'tabId'],
-  ['anti.sheet.find_rows', 'Find the rows of a Google Sheet whose cells contain a query, in one authenticated in-tab GViz read (cache bypassed). Returns each matching row with its sheet row number, its cell values and the matched columns (1-indexed), plus headers, totalRows and matchCount. Restrict to a column letter or a header name with column; exact matches whole cells.', { tabId: { type: 'string' }, query: { type: 'string', description: 'Text to look for in the cells (case-insensitive substring unless exact or caseSensitive is set)' }, column: { type: 'string', description: 'Restrict the search to one column: a column letter such as "C" or the exact text of a header cell in row 1' }, gid: { type: 'string', description: 'Sheet tab gid (defaults to the open sheet tab)' }, exact: { type: 'boolean', description: 'Match a whole cell instead of a substring' }, caseSensitive: { type: 'boolean', description: 'Match case' }, limit: { type: 'number', minimum: 1, maximum: 200, description: 'Maximum rows returned (default 50, max 200); matchCount still counts every match' } }, ['query'], [], 'tabId'],
-  ['anti.inspect.layout', 'Inspect computed bounding boxes, flex/grid layout, and visibility for one or more selectors instead of running anti.browser.evaluate.', { selector: { type: 'string' }, selectors: { type: 'array', items: { type: 'string' } }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
-  ['anti.inspect.font', 'Inspect rendered platform fonts, fallback chains, and Vietnamese glyph coverage via CDP instead of running anti.browser.evaluate.', { selector: { type: 'string' }, ref: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
+  ['terminal.write', 'Write to a child terminal pane (never your own). Returns written, writtenAt; refused theme CLI returns POLICY_DENIED with REFUSED_THEME_*. Leader may pass key/keys/message/force/shell/deliveryWaitMs.', { sessionId: { type: 'string' }, input: { type: 'string', description: 'Plain text (newline submits)' }, key: { type: 'string', enum: ['enter', 'esc', 'ctrl-c', 'tab', 'up', 'down', 'right', 'left'], description: 'Leader only' }, keys: { type: 'array', items: { type: 'string', enum: ['enter', 'esc', 'ctrl-c', 'tab', 'up', 'down', 'right', 'left'] }, maxItems: 16, description: 'Leader only; esc last' }, message: { type: 'string', description: 'Leader only chat message' }, force: { type: 'boolean', description: 'Leader only' }, shell: { type: 'boolean', description: 'Leader only' }, deliveryWaitMs: { type: 'number', description: 'Leader only (0..7000, default 5000)' } }, ['sessionId'], [{ required: ['input'] }, { required: ['key'] }, { required: ['keys'] }, { required: ['message'] }]],
+  ['terminal.resize', 'Resize a child terminal split pane.', { sessionId: { type: 'string' }, cols: { type: 'number' }, rows: { type: 'number' } }, ['sessionId', 'cols', 'rows']],
+  ['terminal.wait', 'Wait for output-match, exit, silence, or run-idle on child panes. Sleeping returns SESSION_SLEEPING; unmet deadline returns timedOut:true, lastSeq; clamped:true when capped at maxTimeoutMs.', { sessionId: { type: 'string' }, sessionIds: { type: 'array', items: { type: 'string' }, description: 'run-idle across up to 16 terminals' }, condition: { type: 'string', enum: ['output-match', 'exit', 'silence', 'run-idle'], description: 'Inferred from pattern/silenceMs/sessionIds/minRunSeq/afterEventAt' }, pattern: { type: 'string' }, sessionGeneration: { type: 'number' }, afterSeq: { type: 'number' }, silenceMs: { type: 'number' }, minRunSeq: { type: 'number' }, afterEventAt: { type: 'number', description: 'writtenAt from terminal.write' }, timeoutMs: { type: 'number', description: 'Wait deadline up to maxTimeoutMs' } }, []],
+  ['terminal.list', 'List drivable terminal split panes (Leader lists all project terminals + run state, hooksStale, daemonOutdated). includeBuffer:false omits output tails.', { paged: { type: 'boolean' }, includeBuffer: { type: 'boolean', description: 'Default true; false drops buffer' } }],
+  ['terminal.create', 'Create a child split pane (reuse:true reuses idle pane for cwd). Leader passing cwd without parentId mints a worker terminal.', { cwd: { type: 'string' }, name: { type: 'string', description: 'Leader only' }, capsuleId: { type: 'string' }, parentId: { type: 'string' }, initialCols: { type: 'number' }, initialRows: { type: 'number' }, reuse: { type: 'boolean' } }],
+  ['terminal.close', 'Close a child split pane (Leader may close any other terminal; removeMintedProject:true removes Leader scratch project).', { sessionId: { type: 'string' }, isSplit: { type: 'boolean' }, removeMintedProject: { type: 'boolean', description: 'Leader only' } }, ['sessionId']],
+  ['anti.sheet.extract', 'Extract Google Sheet row or header summary via authenticated GViz CSV.', { tabId: { type: 'string' }, row: { type: 'number' }, gid: { type: 'string' } }, [], [], 'tabId'],
+  ['anti.sheet.write_cell', 'Write one Google Sheet cell with Name Box selection and GViz read-back verification (status SAVED_UNCONFIRMED / FORMULA_EDITOR_CONFIRMED / SHEET_PROTECTED_RANGE).', { tabId: { type: 'string' }, cell: { type: 'string', description: 'A1 cell (e.g. "F12")' }, value: { type: ['string', 'number', 'boolean'] }, expectedPrevious: { type: ['string', 'number', 'boolean'] }, gid: { type: 'string' }, allowHeader: { type: 'boolean' }, confirmTimeoutMs: { type: 'number', minimum: 0, maximum: 90000, description: 'Default 45000, max 90000' }, mode: { type: 'string', enum: ['replace', 'append'] } }, ['cell', 'value'], [], 'tabId'],
+  ['anti.sheet.write_range', 'Write up to 100 Google Sheet cells row-by-row via write_cell pipeline (stops on first unconfirmed cell).', { tabId: { type: 'string' }, cell: { type: 'string', description: 'Top-left A1 cell' }, values: { type: 'array', minItems: 1, maxItems: 100, items: { type: 'array', minItems: 1, items: { type: ['string', 'number', 'boolean'] } } }, expectedPrevious: { type: 'array', items: { type: 'array', items: { type: ['string', 'number', 'boolean'] } } }, gid: { type: 'string' }, allowHeader: { type: 'boolean' }, confirmTimeoutMs: { type: 'number', minimum: 0, maximum: 90000 }, mode: { type: 'string', enum: ['replace', 'append'] } }, ['cell', 'values'], [], 'tabId'],
+  ['anti.sheet.find_rows', 'Find Google Sheet rows matching query via authenticated GViz CSV.', { tabId: { type: 'string' }, query: { type: 'string' }, column: { type: 'string', description: 'Column letter or row-1 header' }, gid: { type: 'string' }, exact: { type: 'boolean' }, caseSensitive: { type: 'boolean' }, limit: { type: 'number', minimum: 1, maximum: 200, description: 'Default 50, max 200' } }, ['query'], [], 'tabId'],
+  ['anti.inspect.layout', 'Inspect bounding boxes, flex/grid layout, and visibility for selectors.', { selector: { type: 'string' }, selectors: { type: 'array', items: { type: 'string' } }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
+  ['anti.inspect.font', 'Inspect rendered fonts, fallback chains, and Vietnamese glyph coverage via CDP.', { selector: { type: 'string' }, ref: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
   ['browser.set-device-preset', 'Emulate a named responsive device preset (viewport, DPR, mobile UA, and touch) on a tab instead of manual set_viewport calls.', { presetId: { type: 'string' }, tabId: { type: 'string' }, reload: { type: 'boolean' } }, ['presetId'], [], 'tabId'],
-  ['browser.list-device-presets', 'List all available responsive device presets (presetId, resolution, DPR, mobile flag, category) for browser.set-device-preset.', {}],
-  ['theme.transaction.begin', 'Begin an atomic ThemeMutationSession: snapshot R0 and acquire the exclusive workspace transaction lock before CAS writes.', { context: { type: 'object', description: 'Theme workspace context', properties: { storeId: { type: 'string' }, storeDomain: { type: 'string' }, themeId: { type: 'string' }, workspaceRoot: { type: 'string' }, targetTabId: { type: 'string' }, platform: { type: 'string', enum: ['haravan', 'sapo', 'shopify'] } }, required: ['storeId', 'storeDomain', 'themeId', 'workspaceRoot', 'targetTabId', 'platform'] }, policy: { type: 'string', enum: ['HARD_FAIL_ROLLBACK', 'EXPLORATORY_HOLD', 'PERMISSIVE'] }, initialBrowserEpoch: { type: 'number' }, initialDocGen: { type: 'number' } }, ['context']],
-  ['theme.transaction.write_cas', 'Write a theme file atomically via Compare-And-Swap within the active ThemeMutationSession.', { workspaceRoot: { type: 'string' }, relativePath: { type: 'string' }, content: { type: 'string' }, expectedSha256: { type: 'string' }, targetTabId: { type: 'string' } }, ['relativePath', 'content']],
-  ['theme.transaction.await_sync_and_reload', 'Await hrv theme dev terminal upload acknowledgment and reload the bound tab so the transaction reaches state settled (required before settle("VERIFIED")); capture cursor via terminal.list BEFORE write_cas using the watcher session id (sessionId), sessionGeneration, and snapshotThroughSeq (baselineSeq).', { workspaceRoot: { type: 'string' }, cursor: { type: 'object', properties: { sessionId: { type: 'string' }, sessionGeneration: { type: 'number' }, baselineSeq: { type: 'number' } }, required: ['sessionId', 'sessionGeneration', 'baselineSeq'] }, pattern: { type: 'string' }, timeoutMs: { type: 'number' }, tabId: { type: 'string' } }, ['cursor'], [], 'tabId'],
-  ['theme.transaction.settle', 'Settle the active ThemeMutationSession with VERIFIED (after await_sync_and_reload), REJECTED (auto-rolls back under HARD_FAIL_ROLLBACK), or HELD.', { workspaceRoot: { type: 'string' }, verdict: { type: 'string', enum: ['VERIFIED', 'REJECTED', 'HELD'] }, details: { type: 'object' } }, ['verdict']],
-  ['theme.transaction.rollback', 'Roll back the active ThemeMutationSession to its R0 snapshot and release the workspace lock.', { workspaceRoot: { type: 'string' }, reason: { type: 'string' } }],
-  ['theme.transaction.resolve_hold', 'Resolve a HELD quarantine ThemeMutationSession by rolling back to its R0 snapshot.', { workspaceRoot: { type: 'string' }, action: { type: 'string', enum: ['rollback'] }, reason: { type: 'string' } }, ['action']],
+  ['browser.list-device-presets', 'List responsive device presets for browser.set-device-preset.', {}],
+  ['theme.transaction.begin', 'Start atomic ThemeMutationSession (snapshot R0 + lock).', { context: { type: 'object', properties: { storeId: { type: 'string' }, storeDomain: { type: 'string' }, themeId: { type: 'string' }, workspaceRoot: { type: 'string' }, targetTabId: { type: 'string' }, platform: { type: 'string', enum: ['haravan', 'sapo', 'shopify'] } }, required: ['storeId', 'storeDomain', 'themeId', 'workspaceRoot', 'targetTabId', 'platform'] }, policy: { type: 'string', enum: ['HARD_FAIL_ROLLBACK', 'EXPLORATORY_HOLD', 'PERMISSIVE'] }, initialBrowserEpoch: { type: 'number' }, initialDocGen: { type: 'number' } }, ['context']],
+  ['theme.transaction.write_cas', 'CAS file write inside active ThemeMutationSession.', { workspaceRoot: { type: 'string' }, relativePath: { type: 'string' }, content: { type: 'string' }, expectedSha256: { type: 'string' }, targetTabId: { type: 'string' } }, ['relativePath', 'content']],
+  ['theme.transaction.await_sync_and_reload', 'Await hrv theme dev upload and reload tab (capture cursor via terminal.list before write_cas).', { workspaceRoot: { type: 'string' }, cursor: { type: 'object', properties: { sessionId: { type: 'string' }, sessionGeneration: { type: 'number' }, baselineSeq: { type: 'number' } }, required: ['sessionId', 'sessionGeneration', 'baselineSeq'] }, pattern: { type: 'string' }, timeoutMs: { type: 'number' }, tabId: { type: 'string' } }, ['cursor'], [], 'tabId'],
+  ['theme.transaction.settle', 'Settle active ThemeMutationSession (VERIFIED, REJECTED, or HELD).', { workspaceRoot: { type: 'string' }, verdict: { type: 'string', enum: ['VERIFIED', 'REJECTED', 'HELD'] }, details: { type: 'object' } }, ['verdict']],
+  ['theme.transaction.rollback', 'Rollback active ThemeMutationSession to R0 and unlock.', { workspaceRoot: { type: 'string' }, reason: { type: 'string' } }],
+  ['theme.transaction.resolve_hold', 'Rollback a HELD quarantine session to R0.', { workspaceRoot: { type: 'string' }, action: { type: 'string', enum: ['rollback'] }, reason: { type: 'string' } }, ['action']],
 ];
 
 // Catalogue aliases: [alias, base]. An alias row is derived from its base row, so the two can
@@ -460,7 +465,17 @@ function resolveBridgeCandidates() {
 // record never costs a connect timeout. Which instance is discovered is the
 // launcher's rule: a pinned ANTIFAN_DATA_ROOT / ANTIFAN_CONFIG_DIR confines the
 // scan to that instance (harnesses and tests pin a tempdir to fail closed).
-const { resolveBridgeCandidates: discoverLocalCandidates, compareCandidates: compareBridgeCandidates } = require('./antifan-agent.cjs');
+let _agentLauncherMod = null;
+function getAgentLauncher() {
+  if (!_agentLauncherMod) _agentLauncherMod = require('./antifan-agent.cjs');
+  return _agentLauncherMod;
+}
+function discoverLocalCandidates() {
+  return getAgentLauncher().resolveBridgeCandidates();
+}
+function compareBridgeCandidates(a, b) {
+  return getAgentLauncher().compareCandidates(a, b);
+}
 
 function resolveFailoverCandidates() {
   const pinnedCandidates = resolveBridgeCandidates().map((c) => ({ ...c, pinned: true, provenance: 'env' }));
@@ -631,21 +646,47 @@ async function fetchArtifactBinary(bootstrap, artifactId) {
   // run/attempt pair, so a heal performed for some OTHER concurrent invocation must not be
   // preferred here: its authority would 403 against an artifact this call's stager wrote,
   // and a 403 is not an auth failure, so the recovery below would never run.
+  const initialAuth = (bootstrap && bootstrap.secret) ? bootstrap : getBootstrap();
+  if (!initialAuth || !initialAuth.port || !initialAuth.secret) {
+    throw new Error(JSON.stringify({
+      code: 'ARTIFACT_READ_ERROR',
+      message: 'Unauthorized: Missing attachment bootstrap authority for artifact download',
+    }));
+  }
   try {
-    return await downloadAll(bootstrap);
+    return await downloadAll(initialAuth);
   } catch (err) {
     if (!err || !err.authFailure) throw err;
-    process.stderr.write('[AntiFan MCP] Artifact read refused the held attachment secret; re-handshaking...\n');
+    process.stderr.write('[AntiFan MCP] Artifact read refused the held attachment secret; forcing session renewal...\n');
     let refreshed = null;
     try {
-      refreshed = await autohealSession();
+      refreshed = await autohealSession({ forceRenewal: true });
     } catch (healErr) {
       process.stderr.write(`[AntiFan MCP] Artifact autoheal failed: ${healErr.message}\n`);
     }
-    const authority = (refreshed && refreshed.secret) ? refreshed : getBootstrap();
-    // Nothing new to present: surface the original refusal rather than replaying it.
-    if (!authority || !authority.secret || authority.secret === bootstrap.secret) throw err;
-    return await downloadAll(authority);
+    if (refreshed && refreshed.secret) {
+      try {
+        return await downloadAll(refreshed);
+      } catch (retryErr) {
+        if (!retryErr || !retryErr.authFailure || refreshed.secret !== initialAuth.secret) {
+          throw retryErr;
+        }
+        process.stderr.write('[AntiFan MCP] Artifact read still returned 401 after same-secret renewal; forcing fresh pairing...\n');
+        let rePaired = null;
+        try {
+          rePaired = await autohealSession({ skipReuse: true });
+        } catch (repairErr) {
+          process.stderr.write(`[AntiFan MCP] Artifact re-pair failed: ${repairErr.message}\n`);
+        }
+        if (rePaired && rePaired.secret && rePaired.secret !== initialAuth.secret) {
+          return await downloadAll(rePaired);
+        }
+        throw retryErr;
+      }
+    }
+    const latest = getBootstrap();
+    if (!latest || !latest.secret || latest.secret === initialAuth.secret) throw err;
+    return await downloadAll(latest);
   }
 }
 
@@ -740,7 +781,17 @@ function coreWorkerBody() {
       return null;
     }
   };
-  parentPort.on('message', ({ id, storeMethod, args }) => {
+  if (workerData && workerData.prewarm) {
+    setImmediate(() => {
+      open();
+    });
+  }
+  parentPort.on('message', (msg) => {
+    if (!msg || msg.kind === 'prewarm') {
+      open();
+      return;
+    }
+    const { id, storeMethod, args } = msg;
     const store = open();
     if (!store) return parentPort.postMessage({ id, status: 'unavailable' });
     if (typeof store[storeMethod] !== 'function') return parentPort.postMessage({ id, status: 'no-method' });
@@ -759,20 +810,43 @@ function coreWorkerBody() {
 }
 let coreWorker = null;
 let coreCallSeq = 0;
+let corePrewarmScheduled = false;
 const corePending = new Map();
+function coreDistEntryPath() {
+  return require('node:path').join(__dirname, '..', 'packages', 'super-core', 'dist', 'index.js');
+}
+function shouldPrewarmCoreWorker() {
+  if (process.env.ANTIFAN_CORE_INLINE === '1' || process.env.ANTIFAN_DISABLE_CORE_PREWARM === '1') return false;
+  if (!fs.existsSync(coreDistEntryPath())) return false;
+  const explicitDb = typeof process.env.SUPER_CORE_DB === 'string' && process.env.SUPER_CORE_DB.trim();
+  if (explicitDb) return true;
+  return fs.existsSync(coreDbPath());
+}
+function schedulePrewarmCoreWorker() {
+  if (corePrewarmScheduled || coreWorker || !shouldPrewarmCoreWorker()) return;
+  corePrewarmScheduled = true;
+  setImmediate(() => {
+    try {
+      if (!coreWorker && shouldPrewarmCoreWorker()) {
+        ensureCoreWorker({ prewarm: true });
+      }
+    } catch {}
+  });
+}
 function failCorePending(error) {
   const waiting = [...corePending.values()];
   corePending.clear();
   for (const w of waiting) w.reject(error);
 }
-function ensureCoreWorker() {
+function ensureCoreWorker(options = {}) {
   if (coreWorker) return coreWorker;
   const { Worker } = require('node:worker_threads');
   const worker = new Worker(`(${coreWorkerBody.toString()})()`, {
     eval: true,
     workerData: {
       dbPath: coreDbPath(),
-      distEntry: require('node:path').join(__dirname, '..', 'packages', 'super-core', 'dist', 'index.js'),
+      distEntry: coreDistEntryPath(),
+      prewarm: Boolean(options && options.prewarm),
     },
   });
   // Referenced only while a call is in flight, so an idle worker never keeps the process alive.
@@ -1492,12 +1566,14 @@ const isFixerSession = process.env.ANTIFAN_FIXER_SESSION === 'true' ||
 // A module that does not yield the list refuses the fixer session outright — an unstated surface
 // would silently widen to whatever the bridge grants, which is the failure this filter exists to stop.
 let fixerToolSurface = null;
-try {
-  fixerToolSurface = createRequire(__filename)('../.canary/tools/fix-loop/audits.mjs').DEFAULT_PERMITTED_TOOLS;
-} catch {}
-if (isFixerSession && (!Array.isArray(fixerToolSurface) || fixerToolSurface.length === 0)) {
-  console.error('TOOL_SURFACE_POLICY_UNLOADABLE: .canary/tools/fix-loop/audits.mjs did not yield DEFAULT_PERMITTED_TOOLS; refusing to launch a fixer session whose permitted tool surface is unstated.');
-  process.exit(1);
+if (isFixerSession) {
+  try {
+    fixerToolSurface = createRequire(__filename)('../.canary/tools/fix-loop/audits.mjs').DEFAULT_PERMITTED_TOOLS;
+  } catch {}
+  if (!Array.isArray(fixerToolSurface) || fixerToolSurface.length === 0) {
+    console.error('TOOL_SURFACE_POLICY_UNLOADABLE: .canary/tools/fix-loop/audits.mjs did not yield DEFAULT_PERMITTED_TOOLS; refusing to launch a fixer session whose permitted tool surface is unstated.');
+    process.exit(1);
+  }
 }
 
 function resolveSessionGrant() {
@@ -2514,7 +2590,7 @@ async function tryReuseLiveAttachment(candidate) {
   if (Number(existing.port) !== Number(candidate.port)) return null;
   let ws = null;
   try {
-    ws = new WebSocket(`ws://${candidate.host}:${candidate.port}`, {
+    ws = new (getWebSocket())(`ws://${candidate.host}:${candidate.port}`, {
       headers: {
         Authorization: `Bearer ${existing.secret}`,
         'x-antifan-attachment-secret': existing.secret,
@@ -2672,18 +2748,27 @@ function takeAppRestartedAt() {
 }
 
 let healInFlight = null;
-function autohealSession() {
-  if (!healInFlight) {
-    healInFlight = autohealSessionOnce().finally(() => { healInFlight = null; });
+async function autohealSession(options = {}) {
+  const forceRenewal = Boolean(options && options.forceRenewal);
+  const skipReuse = Boolean(options && options.skipReuse);
+  if (healInFlight) {
+    const existing = await healInFlight;
+    if (!skipReuse && (!forceRenewal || (existing && existing.secret))) {
+      return existing;
+    }
   }
-  return healInFlight;
+  const run = autohealSessionOnce({ forceRenewal, skipReuse }).finally(() => {
+    if (healInFlight === run) healInFlight = null;
+  });
+  healInFlight = run;
+  return run;
 }
 // ensureDispatchSocket can invoke this same single flight before invoke's outer
 // healedOnce budget sees it. Sustained flapping is therefore bounded, not one
 // recovery per dispatch frame; a caller can still hit the three-attempt invoke
 // ceiling and a few pairing attempts per recovery.
 
-async function autohealSessionOnce() {
+async function autohealSessionOnce(options = {}) {
   const budgetMs = restartWaitBudgetMs();
   const cooling = lastRestartWait !== null && Date.now() - lastRestartWait.exhaustedAt < AUTOHEAL_RESTART_COOLDOWN_MS;
   // A window that ran out earlier and is no longer cooling must not label this recovery's failure.
@@ -2692,7 +2777,7 @@ async function autohealSessionOnce() {
   let pollMs = AUTOHEAL_RESTART_POLL_MIN_MS;
   captureBridgeStartedAt();
   for (;;) {
-    const session = await autohealPass();
+    const session = await autohealPass(options);
     if (session) {
       autohealDeferred = [];
       lastRestartWait = null;
@@ -2751,7 +2836,8 @@ function parseAutohealRebindReceipt(resp, expectedTabId) {
   return { tabId: rawTabId, authorityRevision };
 }
 
-async function autohealPass() {
+async function autohealPass(options = {}) {
+  const skipReuse = Boolean(options && options.skipReuse);
   const candidates = resolveFailoverCandidates();
   lastAutohealFailures = [];
   autohealRun += 1;
@@ -2770,7 +2856,7 @@ async function autohealPass() {
     try {
       // Reuse first: a client that already holds live authority never needs a pairing code, so a
       // restart only costs a re-pair for the clients whose attachment was actually invalidated.
-      const reused = await tryReuseLiveAttachment(candidate);
+      const reused = skipReuse ? null : await tryReuseLiveAttachment(candidate);
       if (reused) {
         noteBridgeStart(candidate);
         return reused;
@@ -2814,7 +2900,7 @@ async function autohealPass() {
         headers['Authorization'] = `Bearer ${authSecret}`;
         headers['x-antifan-attachment-secret'] = authSecret;
       }
-      const ws = new WebSocket(wsUrl, { headers });
+      const ws = new (getWebSocket())(wsUrl, { headers });
 
       await new Promise((resolve, reject) => {
         let settled = false;
@@ -3095,7 +3181,10 @@ async function autohealPass() {
 }
 
 async function ensureDispatchSocket(bootstrap) {
-  if (dispatchWs && dispatchWs.readyState === WebSocket.OPEN) {
+  if (require.main === module && !backgroundServicesStarted) {
+    startBackgroundServices();
+  }
+  if (dispatchWs && dispatchWs.readyState === WS_OPEN) {
     return dispatchWs;
   }
   if (dispatchConnecting) {
@@ -3115,7 +3204,7 @@ async function ensureDispatchSocket(bootstrap) {
         }
         const url = `ws://127.0.0.1:${bootstrap.port}`;
 
-        const ws = new WebSocket(url, { headers: authHeaders });
+        const ws = new (getWebSocket())(url, { headers: authHeaders });
         await new Promise((resolve, reject) => {
           let settled = false;
           const connectTimer = setTimeout(() => {
@@ -3160,7 +3249,7 @@ async function ensureDispatchSocket(bootstrap) {
     }
 
     const healed = await autohealSession();
-    if (healed && dispatchWs && dispatchWs.readyState === WebSocket.OPEN) {
+    if (healed && dispatchWs && dispatchWs.readyState === WS_OPEN) {
       return dispatchWs;
     }
 
@@ -3566,7 +3655,11 @@ function coreAcceptedFieldsNote(method, row, params) {
   return 'Accepted fields: ' + names.map((field) => (required.has(field) ? field + ' (required)' : field)).join(', ') + '. ' +
     (unknown.length > 0 ? 'Not accepted: ' + unknown.join(', ') + '. ' : '');
 }
-async function invoke(method, params = {}, callerRequestId, meta) {
+const CAPABILITY_ERROR_HINTS = Object.freeze({
+  'anti.agent.file_upload': 'Hint: pass filePaths: string[] (non-empty array of local file paths; aliases: files, paths) and refOrSelector (aliases: ref, selector).',
+});
+async function invoke(rawMethod, params = {}, callerRequestId, meta) {
+  const method = resolveCanonicalToolName(rawMethod);
   // terminal.write has no submit flag. Dropping it silently would type the text and send no
   // Enter, so the call is refused before any alias or dispatch, naming the forms that do submit.
   if (method === 'terminal.write' && params && typeof params === 'object' && Object.prototype.hasOwnProperty.call(params, 'submit')) {
@@ -3605,15 +3698,31 @@ async function invokeResolved(method, params = {}, callerRequestId, meta) {
   });
   if (missingRequiredEarly.length > 0) {
     const example = exampleCallFor(advertisedDef);
+    const hint = CAPABILITY_ERROR_HINTS[method] ? `${CAPABILITY_ERROR_HINTS[method]} ` : '';
     throw new Error(JSON.stringify({
       code: 'INVALID_ARGUMENT',
       message: `Capability '${method}' requires ${missingRequiredEarly.join(', ')}, and this call supplied no usable value for ${missingRequiredEarly.length === 1 ? 'it' : 'them'}. ` +
         'The field is refused rather than defaulted, because a default would act on a target the caller never named. ' +
         coreAcceptedFieldsNote(method, advertisedDef, params) +
+        hint +
         `Supply ${missingRequiredEarly.length === 1 ? 'the field' : 'the fields'} explicitly and retry.` +
         (example ? ` Example: ${example}` : ''),
       details: { capability: method, missing: missingRequiredEarly },
     }));
+  }
+  if ((method === 'anti.agent.file_upload' || method === 'anti.agent.drop') && 'filePaths' in params) {
+    const fp = params.filePaths;
+    const validFilePaths = Array.isArray(fp) && fp.length > 0 && fp.every((item) => typeof item === 'string' && item.trim().length > 0);
+    if (!validFilePaths) {
+      const example = exampleCallFor(advertisedDef);
+      const hint = CAPABILITY_ERROR_HINTS[method] ? `${CAPABILITY_ERROR_HINTS[method]} ` : '';
+      throw new Error(JSON.stringify({
+        code: 'INVALID_ARGUMENT',
+        message: `Capability '${method}' requires filePaths: string[] (non-empty array of file paths). ${hint}` +
+          (example ? `Example: ${example}` : ''),
+        details: { capability: method, invalid: ['filePaths'] },
+      }));
+    }
   }
   // Mutually exclusive argument forms (`oneOf: [{ required: [...] }, ...]`): the
   // flat list above cannot express "one of these shapes", so a definition may
@@ -3801,6 +3910,8 @@ async function invokeResolved(method, params = {}, callerRequestId, meta) {
 
       pendingDispatchCalls.set(id, {
         ws,
+        method,
+        capability: mapped,
         transmitted: false,
         signedAttachmentId: boot.attachmentId,
         requestId: identity.requestId,
@@ -3846,7 +3957,7 @@ async function invokeResolved(method, params = {}, callerRequestId, meta) {
       try {
         // A socket that is no longer open drops the frame without raising: sending would record a
         // transmission that never happened. Refuse here so the frame is known to be unsent.
-        if (ws.readyState !== WebSocket.OPEN) {
+        if (ws.readyState !== WS_OPEN) {
           throw transportError('CONNECTION_ERROR', `Dispatch WebSocket is not open (readyState=${ws.readyState})`, { socketNotOpen: true, socket: ws });
         }
         ws.send(JSON.stringify({
@@ -4083,15 +4194,52 @@ function scheduleHeartbeatReconnect(bootstrap) {
   heartbeatReconnectTimer.unref?.();
 }
 
+function isHeavyRpcName(name) {
+  if (typeof name !== 'string' || !name) return false;
+  return (
+    name.includes('full_page') ||
+    name.includes('fullpage') ||
+    name.includes('qa_validate') ||
+    name.includes('visual.compare') ||
+    name.includes('layout.compare_candidates') ||
+    name.includes('cockpit_scan') ||
+    name.includes('batch_matrix') ||
+    name.includes('perf.lighthouse')
+  );
+}
+
+function hasHeavyInFlightRpc() {
+  for (const entry of pendingDispatchCalls.values()) {
+    if (entry && (isHeavyRpcName(entry.capability) || isHeavyRpcName(entry.method))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function renewBinding(bootstrap, ws) {
   if (!bootstrap || !bootstrap.secret || !bootstrap.attachmentId || !ws) return;
-  if (ws.readyState !== WebSocket.OPEN) return;
+  if (ws.readyState !== WS_OPEN) return;
   heartbeatBusy = true;
   clearHeartbeatPending();
-  heartbeatPendingTimer = setTimeout(() => {
-    try { ws.close(); } catch {}
-  }, 5000);
-  heartbeatPendingTimer.unref?.();
+  const pendingTimeoutMs = Math.max(Number(process.env.ANTIFAN_HEARTBEAT_PENDING_MS) || 5_000, 50);
+  const heavyGraceMs = Math.max(Number(process.env.ANTIFAN_HEARTBEAT_HEAVY_GRACE_MS) || 30_000, 100);
+  const startedAt = Date.now();
+  const armPendingClose = (delayMs) => {
+    clearHeartbeatPending();
+    heartbeatPendingTimer = setTimeout(() => {
+      heartbeatPendingTimer = null;
+      if (!heartbeatBusy || heartbeatWs !== ws) return;
+      const elapsed = Date.now() - startedAt;
+      if (hasHeavyInFlightRpc() && elapsed < heavyGraceMs) {
+        armPendingClose(Math.min(pendingTimeoutMs, heavyGraceMs - elapsed));
+        return;
+      }
+      try { ws.close(); } catch {}
+    }, delayMs);
+    heartbeatPendingTimer.unref?.();
+  };
+  armPendingClose(pendingTimeoutMs);
   try {
     ws.send(JSON.stringify({
       id: 'hb',
@@ -4113,7 +4261,7 @@ function renewBinding(bootstrap, ws) {
 
 function ensureHeartbeatSocket(bootstrap, onOpen) {
   if (heartbeatWs) {
-    if (onOpen && heartbeatWs.readyState === WebSocket.OPEN) onOpen(heartbeatWs);
+    if (onOpen && heartbeatWs.readyState === WS_OPEN) onOpen(heartbeatWs);
     return heartbeatWs;
   }
   if (!bootstrap || !bootstrap.secret || !bootstrap.attachmentId) return null;
@@ -4127,7 +4275,7 @@ function ensureHeartbeatSocket(bootstrap, onOpen) {
   }
   let ws;
   try {
-    ws = new WebSocket(heartbeatUrl(bootstrap), { headers: authHeaders });
+    ws = new (getWebSocket())(heartbeatUrl(bootstrap), { headers: authHeaders });
   } catch {
     return null;
   }
@@ -4187,18 +4335,332 @@ function startHeartbeat(bootstrap) {
   heartbeatTimer.unref?.();
 }
 
-// ─── MCP Server Initialization ───────────────────────────────────────────────
-// The MCP SDK costs ~0.75 s of module loading; only the stdio entry pays it.
-// Importers of this file (adapter tests, budget and health probes) use the
-// exported helpers and never start a server.
+// ─── Lightweight JSON-RPC 2.0 MCP Server (Zero-SDK Critical Path) ──────────
+// The proxy publishes raw JSON Schemas and enforces parameter contracts itself,
+// so loading @modelcontextprotocol/sdk (+ zod/v4-mini + ajv, ~910 ms cold) was
+// pure startup tax. Keep the exact Server / StdioServerTransport contract here.
+const LATEST_PROTOCOL_VERSION = '2025-11-25';
+const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze([
+  LATEST_PROTOCOL_VERSION,
+  '2025-06-18',
+  '2025-03-26',
+  '2024-11-05',
+  '2024-10-07',
+]);
+const STDIO_MAX_BUFFER_SIZE = 10 * 1024 * 1024;
+
+class LiteStdioTransport {
+  constructor(stdin = process.stdin, stdout = process.stdout, options = {}) {
+    this._stdin = stdin;
+    this._stdout = stdout;
+    this._maxBufferSize = options.maxBufferSize ?? STDIO_MAX_BUFFER_SIZE;
+    this._started = false;
+    this._buffer = null;
+    this._framing = null;
+    this.onmessage = null;
+    this.onerror = null;
+    this.onclose = null;
+    this._ondata = (chunk) => {
+      try {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+        const nextSize = (this._buffer ? this._buffer.length : 0) + buf.length;
+        if (nextSize > this._maxBufferSize) {
+          this._buffer = null;
+          throw new Error(`ReadBuffer exceeded maximum size of ${this._maxBufferSize} bytes`);
+        }
+        this._buffer = this._buffer ? Buffer.concat([this._buffer, buf]) : buf;
+        this._drainBuffer();
+      } catch (err) {
+        this.onerror?.(err);
+        void this.close().catch(() => {});
+      }
+    };
+    this._onerror = (err) => {
+      this.onerror?.(err);
+    };
+  }
+
+  async start() {
+    if (this._started) {
+      throw new Error('StdioServerTransport already started!');
+    }
+    this._started = true;
+    this._stdin.on('data', this._ondata);
+    this._stdin.on('error', this._onerror);
+  }
+
+  _drainBuffer() {
+    while (this._buffer && this._buffer.length > 0) {
+      let start = 0;
+      while (
+        start < this._buffer.length &&
+        (this._buffer[start] === 0x0a || this._buffer[start] === 0x0d || this._buffer[start] === 0x20 || this._buffer[start] === 0x09)
+      ) {
+        start += 1;
+      }
+      if (start > 0) {
+        this._buffer = this._buffer.subarray(start);
+        if (this._buffer.length === 0) {
+          this._buffer = null;
+          break;
+        }
+      }
+
+      if (this._buffer[0] !== 0x7b) {
+        const headSample = this._buffer.subarray(0, Math.min(this._buffer.length, 64)).toString('ascii');
+        if (/^(?:content-length|content-type):/i.test(headSample)) {
+          let sepIdx = this._buffer.indexOf('\r\n\r\n');
+          let sepLen = 4;
+          if (sepIdx === -1) {
+            sepIdx = this._buffer.indexOf('\n\n');
+            sepLen = 2;
+          }
+          if (sepIdx === -1) break;
+          const headerText = this._buffer.toString('ascii', 0, sepIdx);
+          const match = /content-length:\s*(\d+)/i.exec(headerText);
+          if (!match) {
+            this._buffer = this._buffer.subarray(sepIdx + sepLen);
+            this.onerror?.(new Error('Invalid Content-Length header'));
+            continue;
+          }
+          const bodyLen = Number.parseInt(match[1], 10);
+          const bodyStart = sepIdx + sepLen;
+          if (this._buffer.length < bodyStart + bodyLen) break;
+          const jsonText = this._buffer.toString('utf8', bodyStart, bodyStart + bodyLen);
+          this._buffer = this._buffer.subarray(bodyStart + bodyLen);
+          if (this._buffer.length === 0) this._buffer = null;
+          this._framing = 'content-length';
+          this._emitRaw(jsonText);
+          continue;
+        }
+      }
+
+      const nl = this._buffer.indexOf(0x0a);
+      if (nl === -1) break;
+      const line = this._buffer.toString('utf8', 0, nl).replace(/\r$/, '');
+      this._buffer = this._buffer.subarray(nl + 1);
+      if (this._buffer.length === 0) this._buffer = null;
+      if (!line.trim()) continue;
+      if (!this._framing) this._framing = 'newline';
+      this._emitRaw(line);
+    }
+  }
+
+  _emitRaw(rawText) {
+    let message;
+    try {
+      message = JSON.parse(rawText);
+    } catch (err) {
+      this.onmessage?.({ __parseError: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+    if (!message || typeof message !== 'object' || Array.isArray(message)) {
+      this.onmessage?.({ __invalidRequest: true });
+      return;
+    }
+    this.onmessage?.(message);
+  }
+
+  async close() {
+    this._stdin.off('data', this._ondata);
+    this._stdin.off('error', this._onerror);
+    if (this._stdin.listenerCount('data') === 0) {
+      this._stdin.pause?.();
+    }
+    this._buffer = null;
+    this.onclose?.();
+  }
+
+  send(message) {
+    return new Promise((resolve) => {
+      const payload = JSON.stringify(message);
+      const wire = this._framing === 'content-length'
+        ? `Content-Length: ${Buffer.byteLength(payload, 'utf8')}\r\n\r\n${payload}`
+        : `${payload}\n`;
+      if (this._stdout.write(wire)) {
+        resolve();
+      } else {
+        this._stdout.once('drain', resolve);
+      }
+    });
+  }
+}
+
+class LiteMcpServer {
+  constructor(serverInfo, options = {}) {
+    this._serverInfo = serverInfo || { name: 'antifan-omp', version: '1.0.0' };
+    this._capabilities = options.capabilities ?? {};
+    this._instructions = options.instructions;
+    this._requestHandlers = new Map();
+    this._notificationHandlers = new Map();
+    this._clientCapabilities = undefined;
+    this._clientVersion = undefined;
+    this.transport = null;
+    this.oninitialized = null;
+    this.onclose = null;
+    this.onerror = null;
+  }
+
+  setRequestHandler(methodOrSchema, handler) {
+    let method = typeof methodOrSchema === 'string' ? methodOrSchema : null;
+    if (!method && methodOrSchema && typeof methodOrSchema === 'object') {
+      const shape = methodOrSchema.shape || methodOrSchema._def?.shape;
+      const resolvedShape = typeof shape === 'function' ? shape() : shape;
+      const lit = resolvedShape?.method;
+      method = lit?.value ?? lit?._def?.value ?? (Array.isArray(lit?._def?.values) ? lit._def.values[0] : null);
+    }
+    if (!method || typeof method !== 'string') {
+      throw new Error('Request handler method must be a non-empty string');
+    }
+    this._requestHandlers.set(method, handler);
+  }
+
+  setNotificationHandler(method, handler) {
+    if (typeof method === 'string' && method) {
+      this._notificationHandlers.set(method, handler);
+    }
+  }
+
+  getCapabilities() {
+    return this._capabilities;
+  }
+
+  getClientCapabilities() {
+    return this._clientCapabilities;
+  }
+
+  getClientVersion() {
+    return this._clientVersion;
+  }
+
+  async connect(transport) {
+    this.transport = transport;
+    transport.onmessage = (message) => {
+      void this._onMessage(message);
+    };
+    transport.onerror = (err) => {
+      this.onerror?.(err);
+    };
+    transport.onclose = () => {
+      this.onclose?.();
+    };
+    await transport.start();
+  }
+
+  async close() {
+    if (this.transport) {
+      const t = this.transport;
+      this.transport = null;
+      await t.close();
+    }
+  }
+
+  async _send(payload) {
+    if (!this.transport) return;
+    try {
+      await this.transport.send(payload);
+    } catch (err) {
+      this.onerror?.(err);
+    }
+  }
+
+  async _onMessage(message) {
+    if (!message || typeof message !== 'object') return;
+    if (message.__parseError) {
+      await this._send({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32700, message: `Parse error: ${message.__parseError}` },
+      });
+      return;
+    }
+    if (message.__invalidRequest || typeof message.method !== 'string') {
+      if (message.id !== undefined && message.id !== null) {
+        await this._send({
+          jsonrpc: '2.0',
+          id: message.id,
+          error: { code: -32600, message: 'Invalid Request' },
+        });
+      }
+      return;
+    }
+
+    const hasId = Object.prototype.hasOwnProperty.call(message, 'id') && message.id !== undefined;
+    if (!hasId) {
+      if (message.method === 'notifications/initialized') {
+        try {
+          await Promise.resolve(this.oninitialized?.());
+        } catch (err) {
+          this.onerror?.(err);
+        }
+        return;
+      }
+      const notifHandler = this._notificationHandlers.get(message.method);
+      if (notifHandler) {
+        try {
+          await Promise.resolve(notifHandler(message));
+        } catch (err) {
+          this.onerror?.(err);
+        }
+      }
+      return;
+    }
+
+    const id = message.id;
+    const params = message.params && typeof message.params === 'object' ? message.params : {};
+    try {
+      const result = await this._dispatchRequest(message.method, params, id);
+      await this._send({ jsonrpc: '2.0', id, result });
+    } catch (err) {
+      const code = typeof err?.rpcCode === 'number' ? err.rpcCode : -32603;
+      const msg = err instanceof Error ? err.message : String(err);
+      await this._send({ jsonrpc: '2.0', id, error: { code, message: msg } });
+    }
+  }
+
+  async _dispatchRequest(method, params, requestId) {
+    if (method === 'initialize') {
+      const requestedVersion = typeof params.protocolVersion === 'string' ? params.protocolVersion : '';
+      this._clientCapabilities = params.capabilities;
+      this._clientVersion = params.clientInfo;
+      const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion)
+        ? requestedVersion
+        : LATEST_PROTOCOL_VERSION;
+      return {
+        protocolVersion,
+        capabilities: this.getCapabilities(),
+        serverInfo: this._serverInfo,
+        ...(this._instructions ? { instructions: this._instructions } : {}),
+      };
+    }
+    if (method === 'ping') return {};
+    if (method === 'resources/list') return { resources: [] };
+    if (method === 'resources/templates/list') return { resourceTemplates: [] };
+    if (method === 'prompts/list') return { prompts: [] };
+
+    const handler = this._requestHandlers.get(method);
+    if (!handler) {
+      const err = new Error(`Method not found: ${method}`);
+      err.rpcCode = -32601;
+      throw err;
+    }
+    if (method === 'tools/call') {
+      if (typeof params.name !== 'string' || !params.name) {
+        const err = new Error('Invalid tools/call request: missing tool name');
+        err.rpcCode = -32602;
+        throw err;
+      }
+    }
+    return await Promise.resolve(handler({ method, params }, { requestId }));
+  }
+}
+
 let server = null;
 
 function createMcpServer() {
-  const { Server } = require('@modelcontextprotocol/sdk/server/index.js');
-  const { CallToolRequestSchema, ListToolsRequestSchema } = require('@modelcontextprotocol/sdk/types.js');
-  const mcpServer = new Server({ name: 'antifan-omp', version: '1.0.0' }, { capabilities: { tools: {} } });
-  mcpServer.setRequestHandler(ListToolsRequestSchema, listTools);
-  mcpServer.setRequestHandler(CallToolRequestSchema, callTool);
+  const mcpServer = new LiteMcpServer({ name: 'antifan-omp', version: '1.0.0' }, { capabilities: { tools: {} } });
+  mcpServer.setRequestHandler('tools/list', (req, extra) => listTools(req, extra, mcpServer));
+  mcpServer.setRequestHandler('tools/call', callTool);
   return mcpServer;
 }
 
@@ -4232,7 +4694,8 @@ const ACTION_OUTCOME_FLAG = Object.freeze({
 });
 
 function actionOutcomeFailed(name, data) {
-  const flag = ACTION_OUTCOME_FLAG[CAPABILITY_MAP[name] || name];
+  const canonical = resolveCanonicalToolName(name);
+  const flag = ACTION_OUTCOME_FLAG[CAPABILITY_MAP[canonical] || canonical];
   return Boolean(flag && data && typeof data === 'object' && data[flag] === false);
 }
 
@@ -4258,24 +4721,30 @@ function relaxLocator(spec) {
   for (const field of ['role', 'name', 'text']) {
     if (properties[field]) properties[field] = { ...properties[field], type: ['string', 'null'] };
   }
-  return { ...rest, properties, description: joinDescription(spec.description, 'Null or blank keys are ignored; a locator holding only selector or placeholder is read as the top-level selector') };
+  return { ...rest, properties, description: joinDescription(spec.description, 'Null/blank ignored; selector/placeholder-only hoists') };
 }
 const PUBLISH_RELAXATIONS = (() => {
   const waitFields = {
-    condition: openEnum('page_loaded is read as document_loaded, url-changed as url_match, network-idle as network_idle'),
-    type: openEnum('page_loaded is read as document_loaded, url-changed as url_match, network-idle as network_idle'),
+    condition: openEnum('page_loaded->document_loaded, url-changed->url_match, network-idle->network_idle'),
+    type: (spec) => {
+      const { enum: _legal, ...rest } = spec;
+      return rest;
+    },
   };
   const table = {
     'terminal.write': {
-      key: openEnum('ctrl+c, escape and return are read as ctrl-c, esc and enter'),
-      keys: (spec) => ({ ...spec, items: { type: 'string' }, description: joinDescription(spec.description, 'Legal keys: ' + spec.items.enum.join(', ')) }),
+      key: openEnum('ctrl+c->ctrl-c, escape->esc, return->enter'),
+      keys: (spec) => ({ ...spec, items: { type: 'string' }, description: joinDescription(spec.description, 'Legal: ' + spec.items.enum.join(', ')) }),
     },
-    'anti.browser.navigate': { waitUntil: openEnum('networkidle spellings are read as load, none as commit') },
+    'anti.browser.navigate': { waitUntil: openEnum('networkidle->load, none->commit') },
     'browser.wait': waitFields,
     'anti.browser.wait': waitFields,
-    'anti.inspect.console': { level: () => ({ type: ['number', 'string'], description: 'Console level filter: a number, or a level name such as "error"' }) },
+    'anti.agent.sequence': {
+      steps: () => ({ type: 'array', items: { type: 'object' }, description: 'Alias of actions (same step schema)' }),
+    },
+    'anti.inspect.console': { level: () => ({ type: ['number', 'string'], description: 'Level number or name (e.g. "error")' }) },
     'anti.inspect.responsive_matrix': {
-      customBreakpoints: (spec) => ({ ...spec, items: { type: ['integer', 'object'] }, description: joinDescription(spec.description, 'Each item is an object { id, name, width, height, mobile, deviceScaleFactor } or a bare integer width') }),
+      customBreakpoints: (spec) => ({ ...spec, items: { type: ['integer', 'object'] }, description: joinDescription(spec.description, '{id,name,width,height,mobile,deviceScaleFactor} or int width') }),
     },
   };
   for (const [name, , properties] of definitions) {
@@ -4288,7 +4757,39 @@ function aliasPropertySpec(kind) {
   if (kind === 'boolean|string') return { anyOf: [{ type: 'boolean' }, { type: 'string' }] };
   return { type: 'string' };
 }
-function publishedTool([name, description, properties, required, forms]) {
+// Some MCP hosts (such as Antigravity / Agy CLI) validate tool names against
+// `^[a-zA-Z0-9_-]{1,64}$` and drop every dotted capability name at session start.
+// Build a collision-free reverse lookup so underscored names can be published to
+// those clients and mapped back to their canonical dotted names on tools/call.
+const SAFE_TOOL_NAME_TO_CANONICAL = (() => {
+  const map = new Map();
+  for (const [name] of definitions) {
+    const safe = name.replace(/\./g, '_');
+    if (safe !== name && !map.has(safe)) map.set(safe, name);
+  }
+  return map;
+})();
+
+const SAFE_TOOL_NAME_CLIENT_RE = /antigravity|jetski|gemini|codeium|windsurf|\bagy\b/i;
+
+function resolveCanonicalToolName(name) {
+  if (typeof name !== 'string') return name;
+  return SAFE_TOOL_NAME_TO_CANONICAL.get(name) || name;
+}
+
+function shouldUseSafeToolNames(targetServer = server) {
+  const mode = String(process.env.ANTIFAN_MCP_TOOL_NAMING || '').trim().toLowerCase();
+  if (mode === 'underscore' || mode === 'safe') return true;
+  if (mode === 'dotted' || mode === 'canonical') return false;
+  if (process.argv.includes('--safe-tool-names')) return true;
+  const activeServer = targetServer || server;
+  const clientName = activeServer && typeof activeServer.getClientVersion === 'function'
+    ? activeServer.getClientVersion()?.name
+    : undefined;
+  return typeof clientName === 'string' && SAFE_TOOL_NAME_CLIENT_RE.test(clientName);
+}
+
+function publishedTool([name, description, properties, required, forms], useSafeNames = false) {
   const aliases = PARAMETER_ALIASES[name] || [];
   const relaxations = PUBLISH_RELAXATIONS[name] || {};
   const published = { ...properties };
@@ -4309,7 +4810,7 @@ function publishedTool([name, description, properties, required, forms]) {
     }).join(', ') + '.';
   const annotations = MCP_ANNOTATIONS[name];
   return {
-    name,
+    name: useSafeNames ? name.replace(/\./g, '_') : name,
     description: description + argumentFormsNote(forms) + requiredNote,
     inputSchema: {
       type: 'object',
@@ -4320,7 +4821,7 @@ function publishedTool([name, description, properties, required, forms]) {
   };
 }
 
-async function listTools() {
+async function listTools(_request, _extra, targetServer) {
   const allowedCaps = resolveAllowedCapabilities();
   const forbiddenCaps = resolveForbiddenCapabilities();
   const includeTerminalTools = hasAntiFanTerminalContext();
@@ -4331,8 +4832,9 @@ async function listTools() {
     }
     return true;
   });
+  const useSafeNames = shouldUseSafeToolNames(targetServer);
   return {
-    tools: filteredDefs.map(publishedTool),
+    tools: filteredDefs.map((def) => publishedTool(def, useSafeNames)),
   };
 }
 
@@ -4349,7 +4851,8 @@ const EVALUATE_ENVELOPE_TOOLS = new Set([
 ]);
 
 function isEvaluateTool(name) {
-  return EVALUATE_ENVELOPE_TOOLS.has(name) || EVALUATE_ENVELOPE_TOOLS.has(CAPABILITY_MAP[name]);
+  const canonical = resolveCanonicalToolName(name);
+  return EVALUATE_ENVELOPE_TOOLS.has(canonical) || EVALUATE_ENVELOPE_TOOLS.has(CAPABILITY_MAP[canonical]);
 }
 
 function evaluateValueType(value) {
@@ -4429,11 +4932,15 @@ async function callTool(request, extra) {
 
 async function runCallTool(request, extra, meta) {
   try {
-    const bootstrap = getBootstrap();
+    let bootstrap = getBootstrap();
     const callerRequestId = extra && (typeof extra.requestId === 'string' || typeof extra.requestId === 'number')
       ? String(extra.requestId)
       : undefined;
-    const data = await invoke(request.params.name, request.params.arguments || {}, callerRequestId, meta);
+    const canonicalName = resolveCanonicalToolName(request.params.name);
+    const data = await invoke(canonicalName, request.params.arguments || {}, callerRequestId, meta);
+    if (!bootstrap || !bootstrap.secret) {
+      bootstrap = getBootstrap();
+    }
     // Nonterminal pending-cleanup: the invocation still owns resources and has no
     // receipt yet. Surface it as a typed non-error result carrying the identity
     // required to join (re-issue with the same idempotencyKey).
@@ -4441,13 +4948,13 @@ async function runCallTool(request, extra, meta) {
       return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
     }
     // For stat tools, directly return raw ArtifactRef metadata without hydration
-    const isStat = request.params.name === 'anti.artifact.stat' ||
-      request.params.name === 'artifact.stat' ||
-      request.params.name === 'artifact_stat';
+    const isStat = canonicalName === 'anti.artifact.stat' ||
+      canonicalName === 'artifact.stat' ||
+      canonicalName === 'artifact_stat';
     if (isStat) {
       return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
     }
-    if (isEvaluateTool(request.params.name)) {
+    if (isEvaluateTool(canonicalName)) {
       return { content: [{ type: 'text', text: JSON.stringify(wrapEvaluateResult(data)) }] };
     }
 
@@ -4457,11 +4964,11 @@ async function runCallTool(request, extra, meta) {
     const ref = data && typeof data === 'object' && data.artifactRef && typeof data.artifactRef === 'object'
       ? data.artifactRef
       : data;
-    const isScreenshotCapability = request.params.name === 'anti.screenshot.viewport' ||
-      request.params.name === 'antifan_screenshot' ||
-      request.params.name === 'anti.screenshot.full_page' ||
-      request.params.name === 'anti.screenshot.fullpage' ||
-      request.params.name === 'antifan_screenshot_full_page';
+    const isScreenshotCapability = canonicalName === 'anti.screenshot.viewport' ||
+      canonicalName === 'antifan_screenshot' ||
+      canonicalName === 'anti.screenshot.full_page' ||
+      canonicalName === 'anti.screenshot.fullpage' ||
+      canonicalName === 'antifan_screenshot_full_page';
 
     // Handle ArtifactRef resolution from ArtifactStore for content-fetching capabilities
     if (ref && typeof ref === 'object' && typeof ref.id === 'string' && ref.id.startsWith('artifact-')) {
@@ -4537,7 +5044,7 @@ async function runCallTool(request, extra, meta) {
     }
 
     return {
-      ...(actionOutcomeFailed(request.params.name, data) ? { isError: true } : {}),
+      ...(actionOutcomeFailed(canonicalName, data) ? { isError: true } : {}),
       content: [{ type: 'text', text: typeof data === 'string' ? data : JSON.stringify(data) }],
     };
   } catch (error) {
@@ -4603,6 +5110,19 @@ function resolveImageArtifactResponse(data, artifactPayload, metadataText) {
   return { content };
 }
 
+let backgroundServicesStarted = false;
+let backgroundFallbackTimer = null;
+function startBackgroundServices() {
+  if (backgroundServicesStarted) return;
+  backgroundServicesStarted = true;
+  if (backgroundFallbackTimer) {
+    clearTimeout(backgroundFallbackTimer);
+    backgroundFallbackTimer = null;
+  }
+  startHeartbeat(getBootstrap());
+  captureBridgeStartedAt();
+}
+
 if (require.main === module) {
   // Reader entry for the core.* proxy attempt store (Phase 5). It is a plain
   // CLI surface on this file — never an advertised MCP tool — so the stdio
@@ -4633,12 +5153,17 @@ if (require.main === module) {
       process.exit(1);
     }
   }
-  const { StdioServerTransport } = require('@modelcontextprotocol/sdk/server/stdio.js');
   server = createMcpServer();
-  server.connect(new StdioServerTransport())
+  server.oninitialized = () => {
+    schedulePrewarmCoreWorker();
+  };
+  server.connect(new LiteStdioTransport())
     .then(() => {
-      startHeartbeat(getBootstrap());
-      captureBridgeStartedAt();
+      backgroundFallbackTimer = setTimeout(() => {
+        backgroundFallbackTimer = null;
+        startBackgroundServices();
+      }, 40);
+      backgroundFallbackTimer.unref?.();
     })
     .catch((error) => {
       stopHeartbeat();
@@ -4679,14 +5204,31 @@ module.exports = {
   recordClientFailure,
   bridgeClientFailuresPath,
   listTools,
+  resolveCanonicalToolName,
+  shouldUseSafeToolNames,
   hasAntiFanTerminalContext,
   isTerminalToolName,
   actionOutcomeFailed,
   argumentFormsNote,
+  createMcpServer,
+  LiteMcpServer,
+  LiteStdioTransport,
+  isHeavyRpcName,
+  hasHeavyInFlightRpc,
+  shouldPrewarmCoreWorker,
+  schedulePrewarmCoreWorker,
 };
 
 function shutdown() {
+  if (backgroundFallbackTimer) {
+    clearTimeout(backgroundFallbackTimer);
+    backgroundFallbackTimer = null;
+  }
   stopHeartbeat();
+  if (coreWorker) {
+    try { void coreWorker.terminate(); } catch {}
+    coreWorker = null;
+  }
   if (dispatchWs) {
     try { dispatchWs.close(); } catch {}
     dispatchWs = null;

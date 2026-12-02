@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import * as assert from 'node:assert';
-import { PassiveExecutionPool } from '../../../src/main/tools/browser-control-port';
-import { CapabilityError } from '../../../src/shared/control-plane-contracts';
+import { BrowserControlPort, PassiveExecutionPool, type BrowserHostPort } from '../../../src/main/tools/browser-control-port';
+import { CapabilityError, type BrowserTarget } from '../../../src/shared/control-plane-contracts';
 
 describe('PassiveExecutionPool Unit Tests (Phase 03)', () => {
   it('allows concurrent executions up to 4 per tab and 16 globally', async () => {
@@ -170,5 +170,84 @@ describe('PassiveExecutionPool Unit Tests (Phase 03)', () => {
     stuck.resolve();
     await Promise.all(blockers);
     assert.strictEqual(pool.getActiveTabCount('tab-1'), 0);
+  });
+
+  it('allows up to 8 concurrent lightweight read-only executions per tab while preserving default cap 4 and global cap 16', async () => {
+    const pool = new PassiveExecutionPool({ queueTimeoutMs: 0 });
+    const deferreds: Array<{ resolve: () => void; promise: Promise<void> }> = [];
+    const mk = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((r) => { resolve = r; });
+      return { resolve, promise };
+    };
+
+    for (let i = 0; i < 8; i++) {
+      const d = mk();
+      deferreds.push(d);
+      void pool.execute('tab-light', () => d.promise, { tier: 'lightweight' });
+    }
+    assert.strictEqual(pool.getActiveTabCount('tab-light'), 8);
+
+    // 9th lightweight call on same tab overflows
+    await assert.rejects(
+      () => pool.execute('tab-light', async () => 'x', { tier: 'lightweight' }),
+      (err: unknown) => err instanceof CapabilityError && err.code === 'CAPABILITY_OVERLOADED'
+    );
+
+    // Default-tier call is still blocked above 4 on that tab
+    await assert.rejects(
+      () => pool.execute('tab-light', async () => 'heavy'),
+      (err: unknown) => err instanceof CapabilityError && err.code === 'CAPABILITY_OVERLOADED'
+    );
+
+    for (const d of deferreds) d.resolve();
+    await new Promise((r) => setImmediate(r));
+    assert.strictEqual(pool.getActiveTabCount('tab-light'), 0);
+  });
+
+  it('coalesces concurrent readRenderSurface probes in getViewport and runs 8 concurrent inspectStyles without queue starvation', async () => {
+    let probeCalls = 0;
+    let styleCalls = 0;
+    const host = {
+      getTabList: () => [{ id: 'tab-1', url: 'https://example.test/' }],
+      getActiveTabId: () => 'tab-1',
+      readRenderSurface: async () => {
+        probeCalls += 1;
+        await new Promise((r) => setTimeout(r, 20));
+        return { vw: 1440, vh: 900, dpr: 1, readyState: 'complete', hidden: false };
+      },
+      inspectStyles: async () => {
+        styleCalls += 1;
+        await new Promise((r) => setTimeout(r, 20));
+        return { display: 'block' };
+      },
+      navigate: async () => true,
+      reload: async () => true,
+      getDom: async () => '<html></html>',
+      captureScreenshot: async () => '',
+      evalJs: async () => null,
+    } as unknown as BrowserHostPort;
+
+    const port = new BrowserControlPort(host);
+    const target: BrowserTarget = {
+      projectId: 'proj-pool',
+      workspaceId: 'ws-pool',
+      runtimeId: 'rt-pool',
+      tabId: 'tab-1',
+      browserEpoch: 1,
+      documentGeneration: 1,
+    };
+
+    const viewports = await Promise.all(Array.from({ length: 8 }, () => port.getViewport({ tabId: 'tab-1' }, target)));
+    assert.strictEqual(probeCalls, 1, '8 concurrent getViewport calls share 1 in-flight surface probe');
+    assert.ok(viewports.every((v) => v.width === 1440 && v.height === 900));
+
+    // Sequential call after completion issues a fresh probe
+    await port.getViewport({ tabId: 'tab-1' }, target);
+    assert.strictEqual(probeCalls, 2);
+
+    const styles = await Promise.all(Array.from({ length: 8 }, () => port.inspectStyles(target, { selector: 'body' })));
+    assert.strictEqual(styleCalls, 8);
+    assert.strictEqual(styles.length, 8);
   });
 });

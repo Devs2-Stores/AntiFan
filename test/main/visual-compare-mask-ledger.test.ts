@@ -1752,4 +1752,39 @@ describe('visualCompare structural height drift & truncation controls', () => {
     assert.ok(successResult);
     assert.strictEqual(quarantineMap.has(qKey), false, 'Quarantine entry must be deleted after successful recovery');
   });
+
+  it('computePixelDiff fast-paths identical buffers (including masks), handles semi-transparent alpha compositing, and leaves input bitmaps unmutated', () => {
+    const W = 800;
+    const H = 600;
+    const same = Buffer.alloc(W * H * 4);
+    bitmapByBuffer.set(same, same);
+    const maskedIdentical = computePixelDiff(same, Buffer.from(same), 5.0, [{ x: 0, y: 0, width: 100, height: 50 }]);
+    assert.strictEqual(maskedIdentical.match, true);
+    assert.strictEqual(maskedIdentical.diffPixels, 0);
+    assert.strictEqual(maskedIdentical.totalPixels, W * H - 5000);
+
+    // Semi-transparent pixels composite over white (alpha=0 -> white 255,255,255; alpha=128 -> ~127)
+    const imgA = Buffer.alloc(W * H * 4);
+    const imgB = Buffer.alloc(W * H * 4);
+    // Transparent (0,0,0,0) vs opaque white (255,255,255,255) should match after white compositing
+    imgB[0] = 255; imgB[1] = 255; imgB[2] = 255; imgB[3] = 255;
+    // Partial alpha red vs solid white at (1,0) must differ (half-alpha red composites to ~(255, 127, 127))
+    imgA[4] = 255; imgA[5] = 0; imgA[6] = 0; imgA[7] = 128;
+    imgB[4] = 255; imgB[5] = 255; imgB[6] = 255; imgB[7] = 255;
+    // Ensure edge pixels around (1,0) don't suppress via antialiasing filter: set a small solid 3x3 block
+    for (let dy = 0; dy < 3; dy++) {
+      for (let dx = 1; dx < 4; dx++) {
+        const idx = (dy * W + dx) * 4;
+        imgA[idx] = 255; imgA[idx + 1] = 0; imgA[idx + 2] = 0; imgA[idx + 3] = 128;
+        imgB[idx] = 255; imgB[idx + 1] = 255; imgB[idx + 2] = 255; imgB[idx + 3] = 255;
+      }
+    }
+    const snapshotA = Buffer.from(imgA);
+    bitmapByBuffer.set(imgA, imgA);
+    bitmapByBuffer.set(imgB, imgB);
+
+    const diff = computePixelDiff(imgA, imgB, 5.0);
+    assert.ok(diff.diffPixels >= 1, `Expected semi-transparent block to count diff pixels, got ${diff.diffPixels}`);
+    assert.strictEqual(Buffer.compare(imgA, snapshotA), 0, 'computePixelDiff must not mutate input bitmap');
+  });
 });

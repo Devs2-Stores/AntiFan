@@ -67,6 +67,7 @@ function storefrontHtml() {
   <header><h1 id="title">Bench Storefront</h1>
     <input id="search" type="search" placeholder="Search products">
     <input id="price" type="range" min="0" max="100" value="20">
+    <label><input id="in-stock" type="checkbox"> In stock</label>
     <input id="upload" type="file">
     <div id="drop-zone">Drop files</div>
     <span id="cart-count">0</span>
@@ -178,14 +179,16 @@ function plan(ctx) {
   // On a user tab (--tab) the synthetic storefront's ids do not exist: inspect
   // elements every storefront has, and never click/type/drop into the user's page.
   const sel = ctx.userTab
-    ? { card: 'img', title: 'a', add: 'a', grid: 'body', search: 'input', price: 'a', cart: 'a', product: 'sau-rieng-1' }
-    : { card: '.card', title: '#title', add: '.card .add', grid: '.grid', search: '#search', price: '#price', cart: '#cart-count', product: 'winter-parka' };
+    ? { card: 'img', title: 'a', add: 'a', grid: 'body', search: 'input', price: 'a', cart: 'a', checkbox: 'input[type="checkbox"]', product: 'sau-rieng-1' }
+    : { card: '.card', title: '#title', add: '.card .add', grid: '.grid', search: '#search', price: '#price', cart: '#cart-count', checkbox: '#in-stock', product: 'winter-parka' };
   const outFile = (name) => path.join(ctx.scratchDir, name);
   const captureIds = (msg) => {
     const text = responseText(msg);
     const baseline = text.match(/"(?:baselineRef|baselineScreenshotRef|baselineId)"\s*:\s*"([^"]+)"/);
     if (baseline) ctx.baselineRef = baseline[1];
-    const artifact = text.match(/"(?:artifactId|screenshotArtifactId|screenshotRef|domArtifactId)"\s*:\s*"([^"]+)"/);
+    const artifact =
+      text.match(/"(?:artifactId|screenshotArtifactId|screenshotRef|domArtifactId)"\s*:\s*"([^"]+)"/) ||
+      text.match(/"id"\s*:\s*"(artifact-[^"]+)"/);
     if (artifact) ctx.artifactId = artifact[1];
     // record_claim answers the register row: its claim id is `id: "CLM-..."`.
     const claim = text.match(/"(?:claimId|id)"\s*:\s*"(CLM-[^"]+)"/);
@@ -207,6 +210,7 @@ function plan(ctx) {
     { name: 'browser.get-viewport', args: t },
     { name: 'anti.browser.navigate', args: () => ({ ...t(), url: ctx.url }), samples: 3 },
     { name: 'anti.browser.reload', args: t, samples: 3 },
+    { name: 'anti.browser.wait', label: 'anti.browser.wait#dom-stable', args: () => ({ ...t(), condition: 'dom-stable', timeoutMs: 5000 }) },
     { name: 'browser.wait', label: 'browser.wait#dom-stable', args: () => ({ ...t(), condition: 'dom-stable', timeoutMs: 5000 }) },
     { name: 'browser.wait', label: 'browser.wait#selector', args: () => ({ ...t(), condition: 'selector', selector: sel.card, timeoutMs: 5000 }) },
     { name: 'browser.wait', label: 'browser.wait#network', args: () => ({ ...t(), condition: 'network', timeoutMs: 5000 }) },
@@ -227,6 +231,7 @@ function plan(ctx) {
     { name: 'anti.inspect.layout', args: () => ({ ...t(), selectors: [sel.card, sel.grid] }) },
     { name: 'anti.inspect.font', args: () => ({ ...t(), selector: sel.title }) },
     { name: 'anti.inspect.console', args: t },
+    { name: 'anti.inspect.network', args: () => ({ ...t(), limit: 20 }) },
     { name: 'anti.theme.resolve_element', args: () => ({ ...t(), selector: sel.title }) },
     { name: 'anti.browser.evaluate', args: () => ({ ...t(), expression: 'document.title' }) },
     { name: 'anti.browser.evaluate', label: 'anti.browser.evaluate#bulk', args: () => ({ ...t(), expression: `[...document.querySelectorAll(${JSON.stringify(sel.card)})].map(c => c.textContent.trim())` }) },
@@ -264,6 +269,7 @@ function plan(ctx) {
     { name: 'anti.agent.cursor.type', args: () => ({ ...t(), selector: sel.search, text: 'parka', clear: true }), mutatesPage: true },
     { name: 'anti.agent.cursor.scroll', args: () => ({ ...t(), deltaY: 400 }) },
     { name: 'anti.agent.drag', args: () => ({ ...t(), fromSelector: sel.price, toSelector: sel.cart, steps: 5 }), mutatesPage: true },
+    { name: 'anti.agent.set_control', args: () => ({ ...t(), selector: sel.checkbox, state: true }), mutatesPage: true },
     // Upload/drop resolve the tab's workspace fail-closed (NativeTabHost.resolveTabStrictWorkspace):
     // only a tab bound to a terminal session or a known-shop URL has one, so live mode only.
     { name: 'anti.agent.file_upload', args: () => ({ ...t(), refOrSelector: '#upload', filePaths: [path.join(ROOT, 'package.json')] }), liveOnly: true, mutatesPage: true },
@@ -285,6 +291,7 @@ function plan(ctx) {
     // QA probes: read-only measurements of the bound page.
     { name: 'anti.qa.page_structure', args: t, samples: 3 },
     { name: 'anti.qa.pdp_contract', args: t, samples: 3 },
+    { name: 'anti.qa.cart_contract', args: t, samples: 3 },
     { name: 'anti.qa.menu_depth', args: t, samples: 3 },
     { name: 'anti.qa.visual_quality', args: t, samples: 3 },
     { name: 'anti.qa.pick_product', args: () => ({ ...t(), strategy: 'max-variants', sampleLimit: 10 }), samples: 2 },
@@ -341,6 +348,11 @@ function plan(ctx) {
     { name: 'core.platform_semantics', args: () => ({}) },
     { name: 'core.practice_parity', args: () => ({}) },
     { name: 'core.skill_genealogy', args: () => ({ skillId: 'bench-missing-skill' }) },
+    { name: 'core.search_index', args: () => ({ text: 'theme', limit: 10 }) },
+    { name: 'core.timeline', args: () => ({ anchorId: 'bench-missing-id', before: 5, after: 5 }) },
+    { name: 'core.get_many', args: () => ({ ids: ['bench-missing-id'] }) },
+    { name: 'core.unknowns', args: () => ({ limit: 10 }) },
+    { name: 'core.last_summary', args: () => ({}) },
   ];
 }
 
@@ -368,6 +380,12 @@ const SKIPPED = {
   'device.wait': 'drives a physical iOS device',
   'anti.theme.await_cdn_sync': 'polls a deployed storefront asset against a workspace file; the synthetic storefront serves no theme assets',
   'anti.sheet.extract': 'needs a tab on an authenticated Google Sheet',
+  'anti.sheet.write_cell': 'mutates a cell on an authenticated Google Sheet',
+  'anti.sheet.write_range': 'mutates a cell range on an authenticated Google Sheet',
+  'anti.sheet.find_rows': 'needs a tab on an authenticated Google Sheet',
+  'anti.perf.lighthouse': 'runs a full external Chromium Lighthouse audit with network and CPU load outside synthetic benchmark scope',
+  'anti.perf.lighthouse_result': 'reads results from an async anti.perf.lighthouse audit run',
+  'anti.browser.dialog': 'awaits or responds to a blocking JavaScript alert/confirm/prompt dialog not safely triggered on the shared benchmark tab',
   'theme.transaction.begin': 'acquires the exclusive workspace transaction lock',
   'theme.transaction.write_cas': 'writes theme files inside a mutation session',
   'theme.transaction.await_sync_and_reload': 'waits on a live hrv theme dev terminal acknowledgment',
@@ -375,7 +393,7 @@ const SKIPPED = {
   'theme.transaction.rollback': 'rolls back a mutation session and releases the workspace lock',
   'theme.transaction.resolve_hold': 'resolves a quarantined mutation session',
 };
-const CORE_WRITE = /^core\.(record_|ingest_outcome|adjudicate|receipt|invalidate|revoke|snapshot|rollback|resolve_conflict|replay_regression)/;
+const CORE_WRITE = /^core\.(record_|ingest_outcome|adjudicate|receipt|invalidate|revoke|snapshot|rollback|resolve_conflict|replay_regression|mark_injected|reinforce|update_unknown|upsert_session_summary)/;
 // Tools that never address a browser tab: they run even when no benchmark tab exists.
 const TAB_FREE = /^(core\.|file\.|terminal\.|device\.|anti\.verification\.list$|anti\.browser\.tabs\.list$|theme\.package_check$|browser\.list-device-presets$)/;
 // Measured separately by the tab-lifecycle probe.

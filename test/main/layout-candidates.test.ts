@@ -256,6 +256,50 @@ describe('candidate orchestration', () => {
     assert.ok(res.error?.startsWith('SCOPE_NOT_FOUND'));
     assert.deepStrictEqual(res.ranking, []);
   });
+
+  it('skips redundant baseline css clear+wait on untouched width and releases viewport before contact sheet composition', async () => {
+    const order: string[] = [];
+    const h = deps(() => cleanMetrics());
+    const baseEval = h.d.evalJs;
+    const baseWait = h.d.wait;
+    const baseRestore = h.d.restoreViewport;
+    const baseCompose = h.d.composeSheet!;
+    const waits: number[] = [];
+    h.d.evalJs = async (script) => {
+      const res = await baseEval(script);
+      if (script.includes('__antifan_candidate_override')) order.push('evalCss');
+      return res;
+    };
+    h.d.wait = async (ms) => {
+      waits.push(ms);
+      return baseWait(ms);
+    };
+    h.d.restoreViewport = async () => {
+      order.push('restoreViewport');
+      return baseRestore();
+    };
+    h.d.onViewportReleased = () => {
+      order.push('onViewportReleased');
+    };
+    h.d.composeSheet = async (pngs) => {
+      order.push('composeSheet');
+      return baseCompose(pngs);
+    };
+
+    const res = await runLayoutCandidates(h.d, {
+      scopeSelector: '.hero',
+      candidates: [{ id: 'a', css: '.hero{gap:12px}' }],
+      breakpoints: [375, 1440],
+      settleMs: 50,
+    });
+    assert.strictEqual(res.contactSheets.length, 2);
+    assert.deepStrictEqual(res.contactSheets.map((s) => s.width), [375, 1440]);
+    // Baseline at each width skips css:clear + candidate wait, leaving only viewportSettleMs (50) + candidate a (50) per width
+    assert.deepStrictEqual(waits, [50, 50, 50, 50]);
+    const releaseIdx = order.indexOf('onViewportReleased');
+    assert.ok(releaseIdx > order.indexOf('restoreViewport'), 'onViewportReleased runs after restoreViewport');
+    assert.ok(releaseIdx < order.indexOf('composeSheet'), 'onViewportReleased runs before composeSheet');
+  });
 });
 
 describe('compare_candidates on the port', () => {

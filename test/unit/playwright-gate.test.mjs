@@ -2,32 +2,97 @@
 // seen AntiFan fail with a code AGENTS.md section 3.1 allows (or report itself not connected).
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, beforeEach, test } from "node:test";
+import { after, afterEach, beforeEach, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const TEMP = fs.mkdtempSync(path.join(os.tmpdir(), "playwright-gate-"));
 const EMPTY_AGENT_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "playwright-gate-agent-"));
 const EMPTY_CWD = fs.mkdtempSync(path.join(os.tmpdir(), "playwright-gate-cwd-"));
-fs.copyFileSync(path.join(REPO, "src", "omp-hooks", "playwright-gate.ts"), path.join(TEMP, "playwright-gate.mts"));
-const { default: playwrightGate, FALLBACK_CODES } = await import(pathToFileURL(path.join(TEMP, "playwright-gate.mts")).href);
+const EMPTY_CONFIG_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "playwright-gate-cfg-"));
+const SCRATCH_DIRS = [TEMP, EMPTY_AGENT_DIR, EMPTY_CWD, EMPTY_CONFIG_DIR];
+
+const EXTRA_DEPS = [
+  {
+    rel: path.join("src", "main", "config", "storage-locations.ts"),
+    name: "storage-locations.mts",
+    specifiers: ['from "../main/config/storage-locations"', "from '../main/config/storage-locations'"],
+  },
+  {
+    rel: path.join("src", "main", "security", "windows-acl.ts"),
+    name: "windows-acl.mts",
+    specifiers: ['from "../security/windows-acl"', "from '../security/windows-acl'"],
+  },
+];
+
+function stageTsSource(source) {
+  let out = source;
+  for (const dep of EXTRA_DEPS) {
+    for (const spec of dep.specifiers) {
+      out = out.split(spec).join(`from "./${dep.name}"`);
+    }
+  }
+  return out;
+}
+
+for (const dep of EXTRA_DEPS) {
+  const src = fs.readFileSync(path.join(REPO, dep.rel), "utf8");
+  fs.writeFileSync(path.join(TEMP, dep.name), stageTsSource(src), "utf8");
+}
+fs.writeFileSync(
+  path.join(TEMP, "playwright-gate.mts"),
+  stageTsSource(fs.readFileSync(path.join(REPO, "src", "omp-hooks", "playwright-gate.ts"), "utf8")),
+  "utf8"
+);
+
+const { default: playwrightGate, FALLBACK_CODES, PLAYWRIGHT_GATE_CODES } = await import(
+  pathToFileURL(path.join(TEMP, "playwright-gate.mts")).href
+);
 
 let previousTerminal;
 let previousAgentDir;
+let previousConfigDir;
+let previousDataRoot;
+let previousAllowOrcaBrowser;
+
 beforeEach(() => {
   previousTerminal = process.env.ANTIFAN_TERMINAL_SESSION_ID;
   previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  previousConfigDir = process.env.ANTIFAN_CONFIG_DIR;
+  previousDataRoot = process.env.ANTIFAN_DATA_ROOT;
+  previousAllowOrcaBrowser = process.env.ANTIFAN_ALLOW_ORCA_BROWSER;
   process.env.ANTIFAN_TERMINAL_SESSION_ID = "terminal-7";
   process.env.PI_CODING_AGENT_DIR = EMPTY_AGENT_DIR;
+  process.env.ANTIFAN_CONFIG_DIR = EMPTY_CONFIG_DIR;
+  delete process.env.ANTIFAN_DATA_ROOT;
+  delete process.env.ANTIFAN_ALLOW_ORCA_BROWSER;
 });
+
 afterEach(() => {
   if (previousTerminal === undefined) delete process.env.ANTIFAN_TERMINAL_SESSION_ID;
   else process.env.ANTIFAN_TERMINAL_SESSION_ID = previousTerminal;
   if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
   else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+  if (previousConfigDir === undefined) delete process.env.ANTIFAN_CONFIG_DIR;
+  else process.env.ANTIFAN_CONFIG_DIR = previousConfigDir;
+  if (previousDataRoot === undefined) delete process.env.ANTIFAN_DATA_ROOT;
+  else process.env.ANTIFAN_DATA_ROOT = previousDataRoot;
+  if (previousAllowOrcaBrowser === undefined) delete process.env.ANTIFAN_ALLOW_ORCA_BROWSER;
+  else process.env.ANTIFAN_ALLOW_ORCA_BROWSER = previousAllowOrcaBrowser;
+});
+
+after(() => {
+  for (const dir of SCRATCH_DIRS) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      /* best effort */
+    }
+  }
 });
 
 function makeHook(cwd = EMPTY_CWD) {
@@ -561,4 +626,258 @@ test("terminal env without MCP config keeps existing gate and unlock behavior", 
   assert.match(refusal.reason, /^REFUSED_PLAYWRIGHT_ANTIFAN_FIRST: /);
   hook.result("mcp__antifan_browser_anti_browser_navigate", {}, '{"code":"TARGET_STALE"}', true);
   assert.equal(hook.call("mcp__playwright_browser_navigate", { url: "https://x.test" }), undefined);
+});
+
+// ---------------------------------------------------------------------------
+// Orca built-in browser gate (AntiFan Web Hub first when bridge is alive)
+// ---------------------------------------------------------------------------
+
+function makeBridgeConfig(fileName, payload) {
+  const configDir = fs.mkdtempSync(path.join(os.tmpdir(), "pg-bridge-"));
+  writeJson(path.join(configDir, fileName), payload);
+  return configDir;
+}
+
+function getDeadPid() {
+  const res = spawnSync(process.execPath, ["-e", ""], { windowsHide: true });
+  const pid = res.pid;
+  if (typeof pid === "number" && pid > 0) {
+    try {
+      process.kill(pid, 0);
+    } catch (err) {
+      if (err && typeof err === "object" && err.code === "ESRCH") return pid;
+    }
+  }
+  for (const candidate of [99999999, 88888888, 77777777]) {
+    try {
+      process.kill(candidate, 0);
+    } catch (err) {
+      if (err && typeof err === "object" && err.code === "ESRCH") return candidate;
+    }
+  }
+  throw new Error("could not locate a dead PID for test");
+}
+
+test("Orca built-in browser commands are blocked when bridge-dev.json has a live PID and valid port", () => {
+  const configDir = makeBridgeConfig("bridge-dev.json", { port: 19412, pid: process.pid });
+  try {
+    process.env.ANTIFAN_CONFIG_DIR = configDir;
+    const hook = makeHook(EMPTY_CWD);
+    assert.equal(PLAYWRIGHT_GATE_CODES.ORCA_BROWSER_ANTIFAN_FIRST, "REFUSED_ORCA_BROWSER_ANTIFAN_FIRST");
+
+    const blockedCommands = [
+      "orca goto https://example.com",
+      "orca snapshot",
+      "orca tab create --url https://example.com",
+      "orca set device --name mobile",
+      '"C:/Users/Admin/AppData/Local/Programs/orca/resources/bin/orca.exe" screenshot',
+      '& "C:\\Users\\Admin\\AppData\\Local\\Programs\\orca\\resources\\bin\\orca.exe" click --element e1',
+      "orca --environment local goto --url https://example.com",
+      "cd /tmp && orca tab switch --index 1",
+      "orca tab profile clone --page p1 --profile work",
+      "orca full-screenshot",
+      'orca eval --expression "document.title"',
+      'orca exec --expression "1+1"',
+      'orca fill --element e1 --value "hi"',
+      "orca tab list --json",
+      "orca tab close --index 0",
+      "orca tab current --json",
+      "orca tab show --page p1",
+    ];
+
+    for (const command of blockedCommands) {
+      const refusal = hook.call("bash", { command });
+      assert.equal(refusal?.block, true, `expected block for: ${command}`);
+      assert.match(refusal.reason, /^REFUSED_ORCA_BROWSER_ANTIFAN_FIRST: /);
+      assert.match(refusal.reason, /anti_browser_/);
+      assert.match(refusal.reason, /theme_qa_validate/);
+      assert.match(refusal.reason, /ANTIFAN_ALLOW_ORCA_BROWSER=1/);
+    }
+  } finally {
+    fs.rmSync(configDir, { recursive: true, force: true });
+  }
+});
+
+test("bridge.json via ANTIFAN_DATA_ROOT and mcp.json activation enforce Orca browser gate; inactive gate allows", () => {
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pg-dataroot-"));
+  const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pg-orca-mcp-"));
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pg-orca-cwd-"));
+  try {
+    writeJson(path.join(dataRoot, "config", "bridge.json"), { port: 19413, pid: process.pid, health: "listening" });
+    delete process.env.ANTIFAN_CONFIG_DIR;
+    process.env.ANTIFAN_DATA_ROOT = dataRoot;
+
+    // Neither terminal env nor MCP config -> gate inactive -> allows Orca browser
+    delete process.env.ANTIFAN_TERMINAL_SESSION_ID;
+    process.env.PI_CODING_AGENT_DIR = EMPTY_AGENT_DIR;
+    assert.equal(makeHook(cwd).call("bash", { command: "orca goto https://example.com" }), undefined);
+
+    // Activate via mcp.json (Orca OMP session without ANTIFAN_TERMINAL_SESSION_ID)
+    writeJson(path.join(agentDir, "mcp.json"), {
+      mcpServers: {
+        "antifan-browser": { type: "stdio", command: "node", args: ["scripts/antifan-omp-mcp.cjs"] },
+      },
+    });
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    const refusal = makeHook(cwd).call("bash", { command: "orca snapshot" });
+    assert.equal(refusal?.block, true);
+    assert.match(refusal.reason, /^REFUSED_ORCA_BROWSER_ANTIFAN_FIRST: /);
+  } finally {
+    fs.rmSync(dataRoot, { recursive: true, force: true });
+    fs.rmSync(agentDir, { recursive: true, force: true });
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("Orca browser gate fails open when bridge file is missing, dead PID, invalid port, corrupt JSON, or down", () => {
+  const hook = makeHook(EMPTY_CWD);
+  // Missing bridge file (EMPTY_CONFIG_DIR)
+  assert.equal(hook.call("bash", { command: "orca goto https://example.com" }), undefined);
+
+  const deadPid = getDeadPid();
+  const deadDir = makeBridgeConfig("bridge.json", { port: 19412, pid: deadPid });
+  const zeroPortDir = makeBridgeConfig("bridge.json", { port: 0, pid: process.pid });
+  const missingPortDir = makeBridgeConfig("bridge.json", { pid: process.pid });
+  const downDir = makeBridgeConfig("bridge.json", { port: 19412, pid: process.pid, health: "down" });
+  const corruptDir = fs.mkdtempSync(path.join(os.tmpdir(), "pg-corrupt-"));
+  fs.writeFileSync(path.join(corruptDir, "bridge-dev.json"), "{broken json", "utf8");
+
+  try {
+    for (const dir of [deadDir, zeroPortDir, missingPortDir, downDir, corruptDir]) {
+      process.env.ANTIFAN_CONFIG_DIR = dir;
+      assert.equal(hook.call("bash", { command: "orca goto https://example.com" }), undefined);
+      assert.equal(hook.call("bash", { command: "orca snapshot" }), undefined);
+    }
+  } finally {
+    for (const dir of [deadDir, zeroPortDir, missingPortDir, downDir, corruptDir]) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("ANTIFAN_ALLOW_ORCA_BROWSER=1 (env or inline) allows Orca browser commands; =0 still blocks", () => {
+  const configDir = makeBridgeConfig("bridge-dev.json", { port: 19412, pid: process.pid });
+  try {
+    process.env.ANTIFAN_CONFIG_DIR = configDir;
+    const hook = makeHook(EMPTY_CWD);
+
+    assert.equal(hook.call("bash", { command: "ANTIFAN_ALLOW_ORCA_BROWSER=1 orca goto https://example.com" }), undefined);
+    assert.equal(hook.call("bash", { command: '$env:ANTIFAN_ALLOW_ORCA_BROWSER="1"; orca snapshot' }), undefined);
+    assert.equal(hook.call("bash", { command: '$env:ANTIFAN_ALLOW_ORCA_BROWSER = "1"; orca click --element e1' }), undefined);
+    assert.equal(hook.call("bash", { command: "export ANTIFAN_ALLOW_ORCA_BROWSER=1 && orca screenshot" }), undefined);
+    assert.equal(hook.call("bash", { command: "ANTIFAN_ALLOW_ORCA_BROWSER=0 orca goto https://example.com" })?.block, true);
+
+    process.env.ANTIFAN_ALLOW_ORCA_BROWSER = "1";
+    assert.equal(hook.call("bash", { command: "orca goto https://example.com" }), undefined);
+  } finally {
+    fs.rmSync(configDir, { recursive: true, force: true });
+  }
+});
+
+test("AntiFan MCP fallback errors unlock Orca browser for the same session only until shutdown", () => {
+  const configDir = makeBridgeConfig("bridge-dev.json", { port: 19412, pid: process.pid });
+  try {
+    process.env.ANTIFAN_CONFIG_DIR = configDir;
+    const hook = makeHook(EMPTY_CWD);
+
+    assert.equal(hook.call("bash", { command: "orca goto https://example.com" }, "s1")?.block, true);
+    hook.result("mcp__antifan_browser_anti_browser_navigate", {}, '{"code":"MCP_BRIDGE_OFFLINE"}', true, "s1");
+
+    assert.equal(hook.call("bash", { command: "orca goto https://example.com" }, "s1"), undefined);
+    assert.equal(hook.call("bash", { command: "orca goto https://example.com" }, "subagent")?.block, true);
+
+    hook.shutdown("s1");
+    assert.equal(hook.call("bash", { command: "orca goto https://example.com" }, "s1")?.block, true);
+
+    hook.result("mcp__antifan_browser_anti_browser_tabs_list", {}, "MCP server not connected", true, "s2");
+    assert.equal(hook.call("bash", { command: "orca snapshot" }, "s2"), undefined);
+  } finally {
+    fs.rmSync(configDir, { recursive: true, force: true });
+  }
+});
+
+test("non-browser Orca CLI commands, help flags, comments, and quoted mentions are never blocked while bridge is alive", () => {
+  const configDir = makeBridgeConfig("bridge-dev.json", { port: 19412, pid: process.pid });
+  try {
+    process.env.ANTIFAN_CONFIG_DIR = configDir;
+    const hook = makeHook(EMPTY_CWD);
+
+    const allowedCommands = [
+      "orca worktree ps --limit 10",
+      'orca worktree set --worktree active --comment "ok"',
+      'orca repo add --path "E:/Work/customizes/Toda" --kind folder --json',
+      'orca orchestration send --to s1 --subject hi --body "orca goto"',
+      "orca plugin validate packages/orca-theme-guard --json",
+      "orca plugin check packages/orca-theme-guard",
+      "orca bot list",
+      "orca sheets read 1AbC --json",
+      "orca drive search --limit 5",
+      "orca docs read doc_123",
+      'orca gmail search "in:anywhere"',
+      "orca terminal list --json",
+      "orca terminal wait --terminal t1 --for exit",
+      'orca search "orca snapshot"',
+      "orca status --json",
+      "orca skills list",
+      "orca automations list",
+      "orca google status --check --json",
+      "orca ports list",
+      "orca reference list",
+      "orca agent launch --agent codex",
+      "orca account list",
+      "orca host list",
+      "orca environment list",
+      "orca vm env doctor",
+      "orca diagnostics memory --json",
+      "orca --help",
+      "orca goto --help",
+      "orca tab create -h",
+      'echo "orca goto https://x.test"',
+      'printf "%s" "orca snapshot"',
+      'rg -n "orca snapshot" src/',
+      'grep -n "orca tab create" README.md',
+      'git commit -m "fix orca snapshot"',
+      'git commit -m "fix: orca goto && orca screenshot"',
+      "# orca goto https://x.test",
+    ];
+
+    for (const command of allowedCommands) {
+      assert.equal(hook.call("bash", { command }), undefined, `false positive block on: ${command}`);
+    }
+  } finally {
+    fs.rmSync(configDir, { recursive: true, force: true });
+  }
+});
+
+test("hyphenated antifan-web-hub MCP tool names unlock gate and overflow PIDs fail open cleanly", () => {
+  // M1: mcp__antifan-web-hub__* failure unlocks both Playwright and Orca built-in browser
+  const configDir = makeBridgeConfig("bridge-dev.json", { port: 19412, pid: process.pid });
+  try {
+    process.env.ANTIFAN_CONFIG_DIR = configDir;
+    const hook = makeHook(EMPTY_CWD);
+    assert.equal(hook.call("mcp__playwright_browser_navigate", { url: "https://x.test" }, "s-hub")?.block, true);
+    assert.equal(hook.call("bash", { command: "orca goto https://x.test" }, "s-hub")?.block, true);
+
+    hook.result("mcp__antifan-web-hub__anti_browser_navigate", {}, '{"code":"MCP_BRIDGE_OFFLINE"}', true, "s-hub");
+    assert.equal(hook.call("mcp__playwright_browser_navigate", { url: "https://x.test" }, "s-hub"), undefined);
+    assert.equal(hook.call("bash", { command: "orca goto https://x.test" }, "s-hub"), undefined);
+  } finally {
+    fs.rmSync(configDir, { recursive: true, force: true });
+  }
+
+  // L1: PID causing ERR_OUT_OF_RANGE / EINVAL (not ESRCH) must not be treated as alive
+  for (const invalidPid of [2147483648, 9007199254740991]) {
+    const overflowDir = makeBridgeConfig("bridge.json", { port: 19412, pid: invalidPid });
+    try {
+      process.env.ANTIFAN_CONFIG_DIR = overflowDir;
+      const hook = makeHook(EMPTY_CWD);
+      assert.equal(
+        hook.call("bash", { command: "orca goto https://x.test" }, "s-overflow"),
+        undefined,
+        `expected fail-open for non-ESRCH invalid PID ${invalidPid}`,
+      );
+    } finally {
+      fs.rmSync(overflowDir, { recursive: true, force: true });
+    }
+  }
 });

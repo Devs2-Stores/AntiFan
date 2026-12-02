@@ -26,6 +26,7 @@ import { onceCloseAdmissionRelease, assertPageAdmitsWork, assertApplicationAdmit
 import { InvocationLedger } from '../session/invocation-ledger';
 import { IssueRegister } from '../session/issue-register';
 import { safeErrorText } from './browser-capabilities';
+import { carriesSemanticRef } from './sequence-fence';
 
 /**
  * Renders a thrown value into a human-readable relay message. Order:
@@ -132,6 +133,100 @@ type EffectMarker = 'not-started' | 'effect-started' | 'effect-committed';
 type EffectAcknowledgement = 'no-effect' | 'effect-possible' | 'effect-committed';
 
 const CANONICAL_TAB_PATTERN = /^(tab-[a-zA-Z0-9_\-]+|[0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?)$/i;
+
+/**
+ * Capabilities allowed to auto-resync an attachment's bound documentGeneration to the
+ * live tab generation when dispatched without snapshot refs on the same origin/URL.
+ * Lifecycle-fenced probes such as `browser.reload_zero_network` stay excluded so
+ * stale-generation safety invariants remain fail-closed.
+ */
+export const AUTO_RESYNC_GENERATION_CAPABILITIES = new Set<string>([
+  'anti.qa.state_matrix',
+  'anti.qa.batch_matrix',
+  'theme.qa_validate',
+  'anti.theme.qa_validate',
+  'anti.layout.compare_candidates',
+  'anti.qa.variant_image_probe',
+  'anti.qa.cart_contract',
+]);
+
+const SNAPSHOT_REF_KEY_SET = new Set(['ref', 'refId', 'fromRef', 'toRef', 'refOrSelector']);
+const SNAPSHOT_SKIP_KEY_SET = new Set([
+  'baselineRef',
+  'baselineScreenshotRef',
+  'baselineId',
+  'screenshotRef',
+  'domRef',
+  'domArtifactId',
+  'screenshotArtifactId',
+  'artifactId',
+]);
+
+export function intentCarriesSnapshotRef(params: unknown): boolean {
+  if (!params || typeof params !== 'object') return false;
+  const seen = new Set<unknown>();
+  const visit = (value: unknown, keyName: string | undefined, depth: number): boolean => {
+    if (depth > 5 || value === null || value === undefined) return false;
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (!trimmed) return false;
+      if (keyName === 'refId') return true;
+      if (keyName === 'ref' && !trimmed.startsWith('artifact-') && !trimmed.startsWith('baseline-')) return true;
+      return /^@e\d+/i.test(trimmed);
+    }
+    if (typeof value !== 'object') return false;
+    if (seen.has(value)) return false;
+    seen.add(value);
+    if (Array.isArray(value)) {
+      return value.some((item) => visit(item, keyName, depth + 1));
+    }
+    const rec = value as Record<string, unknown>;
+    if (carriesSemanticRef(rec)) return true;
+    for (const [k, v] of Object.entries(rec)) {
+      if (SNAPSHOT_SKIP_KEY_SET.has(k)) continue;
+      if (SNAPSHOT_REF_KEY_SET.has(k) && typeof v === 'string' && v.trim().length > 0) {
+        if (k !== 'refOrSelector' || /^@/.test(v.trim())) {
+          return true;
+        }
+      }
+      if (visit(v, k, depth + 1)) return true;
+    }
+    return false;
+  };
+  return visit(params, undefined, 0);
+}
+
+export function isSameDocumentOriginAndUrl(boundUrl: string | undefined, liveUrl: string | undefined): boolean {
+  const trimmedBound = typeof boundUrl === 'string' ? boundUrl.trim() : '';
+  const trimmedLive = typeof liveUrl === 'string' ? liveUrl.trim() : '';
+  if (!trimmedBound || !trimmedLive) return false;
+  try {
+    const bound = new URL(trimmedBound);
+    const live = new URL(trimmedLive);
+    if (bound.origin === 'null' || live.origin === 'null') return false;
+    return bound.origin === live.origin && bound.pathname === live.pathname && bound.search === live.search;
+  } catch {
+    const stripHash = (u: string): string => {
+      const idx = u.indexOf('#');
+      return idx >= 0 ? u.slice(0, idx) : u;
+    };
+    return stripHash(trimmedBound) === stripHash(trimmedLive);
+  }
+}
+
+export function isSameDocumentOrigin(boundUrl: string | undefined, liveUrl: string | undefined): boolean {
+  const trimmedBound = typeof boundUrl === 'string' ? boundUrl.trim() : '';
+  const trimmedLive = typeof liveUrl === 'string' ? liveUrl.trim() : '';
+  if (!trimmedBound || !trimmedLive) return false;
+  try {
+    const bound = new URL(trimmedBound);
+    const live = new URL(trimmedLive);
+    if (bound.origin === 'null' || live.origin === 'null') return false;
+    return bound.origin === live.origin;
+  } catch {
+    return false;
+  }
+}
 
 /** Answered by the transport itself (no catalogue entry): the registered capability names and their digest. */
 const CATALOGUE_DIGEST_INTENT = 'catalogue.digest';
@@ -561,6 +656,14 @@ export class CapabilityTransportAdapter {
       };
     }
 
+    const releaseActiveRpc = this.attachmentRegistry.beginActiveRpc?.(record.id);
+    let rpcReleased = false;
+    const ensureRpcReleased = (): void => {
+      if (rpcReleased) return;
+      rpcReleased = true;
+      releaseActiveRpc?.();
+    };
+
     // Step 4: Claim pre_dispatch in ledger
     if (this.ledger) {
       try {
@@ -572,6 +675,7 @@ export class CapabilityTransportAdapter {
           recordedVisibility
         );
         if (claim.kind === 'replay' && claim.record) {
+          ensureRpcReleased();
           const rec = claim.record;
           const canRead = this.attachmentRegistry.canReadReceipt(authority.grant, policy?.receiptReadPermission, rec.recordedVisibility);
           if (!canRead) {
@@ -597,6 +701,7 @@ export class CapabilityTransportAdapter {
           };
         }
         if (claim.kind === 'join' && claim.promise) {
+          ensureRpcReleased();
           const rec = await claim.promise;
           const canRead = this.attachmentRegistry.canReadReceipt(authority.grant, policy?.receiptReadPermission, rec.recordedVisibility);
           if (!canRead) {
@@ -624,6 +729,7 @@ export class CapabilityTransportAdapter {
         invocationId = claim.invocationId;
         isOwner = true;
       } catch (err) {
+        ensureRpcReleased();
         const typed = err as { code?: string; message?: string; details?: unknown };
         return {
           ok: false,
@@ -640,6 +746,7 @@ export class CapabilityTransportAdapter {
     // Pre-dispatch cancellation check: if caller already aborted before dispatch_started,
     // settle immediately as clean 'interrupted' without executing side effects or advancing to dispatch_started.
     if (runtimeOptions?.signal?.aborted) {
+      ensureRpcReleased();
       const preDispatchErr = {
         code: 'ABORTED',
         message: 'Execution was aborted before dispatch started',
@@ -663,6 +770,7 @@ export class CapabilityTransportAdapter {
       try {
         await this.ledger.advanceStage(invocationId, 'dispatch_started');
       } catch (err) {
+        ensureRpcReleased();
         const typed = err as { code?: string; message?: string; details?: unknown };
         return {
           ok: false,
@@ -762,6 +870,11 @@ export class CapabilityTransportAdapter {
 
     const handlerPromise = (async (): Promise<CapabilityTransportResponse> => {
     let releaseAdmission: (() => void) | undefined;
+    let preResyncRevision: string | undefined;
+    let effectiveBoundTabId: string | undefined = liveAuthority.browserTarget?.tabId || record.tabId;
+    let effectiveBoundGen: number | undefined =
+      liveAuthority.browserTarget?.documentGeneration ?? record.documentGeneration;
+    let effectiveBoundUrl: string | undefined = liveAuthority.browserTarget?.url ?? record.browserTarget?.url;
     try {
       const authContext: AuthenticatedCapabilityContext = {
         attachmentId: liveAuthority.attachmentId,
@@ -910,6 +1023,7 @@ export class CapabilityTransportAdapter {
             }
           );
         }
+        const anchorTabUrl = this.resolveLiveTabUrl(anchorTabId);
         authContext.browserTarget = {
           projectId: authContext.projectId,
           workspaceId: authContext.workspaceId,
@@ -917,6 +1031,7 @@ export class CapabilityTransportAdapter {
           tabId: anchorTabId,
           browserEpoch: liveAuthority.browserTarget?.browserEpoch ?? authContext.hostEpoch,
           documentGeneration: generation,
+          ...(anchorTabUrl ? { url: anchorTabUrl } : {}),
         };
       }
       const staleBoundTabId = authContext.browserTarget?.tabId;
@@ -931,6 +1046,7 @@ export class CapabilityTransportAdapter {
           liveDocGen > 0 &&
           authContext.browserTarget
         ) {
+          const healedTabUrl = this.resolveLiveTabUrl(replacement);
           authContext.browserTarget = {
             projectId: authContext.browserTarget.projectId,
             workspaceId: authContext.browserTarget.workspaceId,
@@ -938,6 +1054,7 @@ export class CapabilityTransportAdapter {
             tabId: replacement,
             browserEpoch: authContext.browserTarget.browserEpoch,
             documentGeneration: liveDocGen,
+            ...(healedTabUrl ? { url: healedTabUrl } : {}),
           };
           healedBoundTabId = replacement;
         } else if (isOpenTab) {
@@ -989,6 +1106,71 @@ export class CapabilityTransportAdapter {
           )
         )
       );
+      const boundTabIdForResync = authContext.browserTarget?.tabId || record.tabId;
+      effectiveBoundTabId = boundTabIdForResync;
+      effectiveBoundGen = authContext.browserTarget?.documentGeneration ?? record.documentGeneration;
+      effectiveBoundUrl = authContext.browserTarget?.url ?? record.browserTarget?.url;
+      const requestedTabRaw = (intent.params as Record<string, unknown> | undefined)?.tabId;
+      const requestedTabResolved =
+        typeof requestedTabRaw === 'string' && requestedTabRaw.trim().length > 0
+          ? (this.catalogue.resolveTabId?.(requestedTabRaw.trim()) ?? requestedTabRaw.trim())
+          : undefined;
+      if (
+        AUTO_RESYNC_GENERATION_CAPABILITIES.has(intent.name) &&
+        boundTabIdForResync &&
+        (!requestedTabResolved || requestedTabResolved === boundTabIdForResync) &&
+        !intentCarriesSnapshotRef(intent.params) &&
+        this.catalogue.tabExists(boundTabIdForResync) !== false
+      ) {
+        const currentBoundGen = authContext.browserTarget?.documentGeneration ?? record.documentGeneration ?? 1;
+        const liveGen =
+          this.attachmentRegistry.getDocumentGeneration?.(boundTabIdForResync) ??
+          this.catalogue.getDocumentGeneration?.(boundTabIdForResync);
+        const boundUrl = authContext.browserTarget?.url ?? record.browserTarget?.url;
+        const liveUrl = this.resolveLiveTabUrl(boundTabIdForResync);
+        if (
+          typeof liveGen === 'number' &&
+          Number.isFinite(liveGen) &&
+          liveGen > currentBoundGen &&
+          isSameDocumentOriginAndUrl(boundUrl, liveUrl)
+        ) {
+          const rotated = await this.resyncBindingToLiveGeneration(
+            liveAuthority.attachmentId,
+            boundTabIdForResync,
+            currentBoundGen,
+            {
+              expectedRevision: liveAuthority.authorityRevision,
+              liveGeneration: liveGen,
+              liveUrl,
+            }
+          );
+          if (rotated) {
+            preResyncRevision = rotated;
+            const syncedGen = Math.floor(liveGen);
+            const updatedTarget = authContext.browserTarget
+              ? { ...authContext.browserTarget, documentGeneration: syncedGen, ...(liveUrl ? { url: liveUrl } : {}) }
+              : {
+                  projectId: authContext.projectId,
+                  workspaceId: authContext.workspaceId,
+                  runtimeId: record.lease?.runtimeId ?? '',
+                  tabId: boundTabIdForResync,
+                  browserEpoch: record.browserEpoch ?? 1,
+                  documentGeneration: syncedGen,
+                  ...(liveUrl ? { url: liveUrl } : {}),
+                };
+            authContext.browserTarget = updatedTarget;
+            authContext.authorityRevision = rotated;
+            liveAuthority = {
+              ...liveAuthority,
+              authorityRevision: rotated,
+              browserTarget: updatedTarget,
+            };
+            effectiveBoundGen = syncedGen;
+            if (liveUrl) effectiveBoundUrl = liveUrl;
+          }
+        }
+      }
+
       const attachedTabIdForInspection = authContext.browserTarget?.tabId || record.tabId;
       const isInspection = this.isFreshInspection(intent.name, policy);
       const preInspectionDocGen = isInspection && attachedTabIdForInspection
@@ -1004,7 +1186,7 @@ export class CapabilityTransportAdapter {
         ? (this.attachmentRegistry.getDocumentGeneration?.(attachedTabIdForInspection) ??
            this.catalogue.getDocumentGeneration?.(attachedTabIdForInspection))
         : undefined;
-      let replacementAuthorityRevision: string | undefined;
+      let replacementAuthorityRevision: string | undefined = preResyncRevision;
       // The binding this dispatch ended on, when it moved. The first reason named for a tab
       // stands, so a heal that a later step confirms is still reported as a heal.
       type BindingReason = NonNullable<CapabilityTransportResponse['bindingChanged']>['reason'];
@@ -1014,7 +1196,13 @@ export class CapabilityTransportAdapter {
         bindingTransition.current = { newTabId, reason, ...(previousTabId ? { previousTabId } : {}) };
       };
       if (healedBoundTabId) {
-        const healedRev = await this.attachmentRegistry.updateAttachmentTab(authority.attachmentId, healedBoundTabId);
+        const healedRev = await this.attachmentRegistry.updateAttachmentTab(
+          authority.attachmentId,
+          healedBoundTabId,
+          undefined,
+          undefined,
+          this.resolveLiveTabUrl(healedBoundTabId)
+        );
         if (healedRev) {
           replacementAuthorityRevision = healedRev;
           noteBindingTransition(healedBoundTabId, 'heal-failover');
@@ -1046,7 +1234,14 @@ export class CapabilityTransportAdapter {
         }
         // `tabs.create {bind:false}` opens the tab without moving this session's binding.
         if (newTabId && !(isOpenTab && p?.bind === false)) {
-          const newRev = await this.attachmentRegistry.updateAttachmentTab(authority.attachmentId, newTabId);
+          const newTabUrl = this.extractResultUrl(data) ?? this.resolveLiveTabUrl(newTabId);
+          const newRev = await this.attachmentRegistry.updateAttachmentTab(
+            authority.attachmentId,
+            newTabId,
+            undefined,
+            undefined,
+            newTabUrl
+          );
           if (newRev) {
             replacementAuthorityRevision = newRev;
             noteBindingTransition(newTabId, isOpenTab ? 'open-tab' : 'rebind');
@@ -1095,7 +1290,14 @@ export class CapabilityTransportAdapter {
                 }
               );
             }
-            const newRev = await this.attachmentRegistry.updateAttachmentTab(authority.attachmentId, switchTarget);
+            const switchTargetUrl = this.extractResultUrl(data) ?? this.resolveLiveTabUrl(switchTarget);
+            const newRev = await this.attachmentRegistry.updateAttachmentTab(
+              authority.attachmentId,
+              switchTarget,
+              undefined,
+              undefined,
+              switchTargetUrl
+            );
             if (newRev) {
               replacementAuthorityRevision = newRev;
               noteBindingTransition(switchTarget, 'rebind');
@@ -1130,33 +1332,42 @@ export class CapabilityTransportAdapter {
           }
         }
         if (targetTabId) {
-          const newRev = await this.attachmentRegistry.updateAttachmentTab(
-            authority.attachmentId,
-            targetTabId,
-            targetDocGen
-          );
-          if (newRev) {
-            replacementAuthorityRevision = newRev;
-            // A call that named another tab by id moves the binding onto it: report that as the
-            // caller's own explicit choice, with the tab it left, rather than as a bare rebind.
-            const namedAnotherTab = typeof requestedTabParam === 'string' && requestedTabParam.trim().length > 0
-              && Boolean(authorityTabId) && targetTabId !== authorityTabId;
-            if (namedAnotherTab) noteBindingTransition(targetTabId, 'explicit-tabId', authorityTabId);
-            else noteBindingTransition(targetTabId, 'rebind');
-          } else {
-            // navigate/reload moved the live target but authority did not rotate:
-            // the underlying mutation committed, but authority transition was uncommitted.
-            throw new CapabilityError(
-              'TARGET_TRANSITION_UNCOMMITTED',
-              `${intent.name} committed mutation at '${targetTabId}' but attachment authority failed to rotate (CAS conflict or missing record). Call browser.rebind-target with tabId '${targetTabId}' to recover authority.`,
-              {
-                mutationCommitted: true,
-                intendedTabId: targetTabId,
-                attachmentId: authority.attachmentId,
-                documentGeneration: targetDocGen,
-                recoveryAction: 'browser.rebind-target',
-              }
+          const targetUrl = this.extractResultUrl(data) ?? this.resolveLiveTabUrl(targetTabId);
+          const blockRouteSweepCrossOrigin =
+            isRouteSweep &&
+            (effectiveBoundUrl !== undefined || targetUrl !== undefined) &&
+            !isSameDocumentOrigin(effectiveBoundUrl, targetUrl);
+          if (!blockRouteSweepCrossOrigin) {
+            const newRev = await this.attachmentRegistry.updateAttachmentTab(
+              authority.attachmentId,
+              targetTabId,
+              targetDocGen,
+              undefined,
+              targetUrl
             );
+            if (newRev) {
+              replacementAuthorityRevision = newRev;
+              // A call that named another tab by id moves the binding onto it: report that as the
+              // caller's own explicit choice, with the tab it left, rather than as a bare rebind.
+              const namedAnotherTab = typeof requestedTabParam === 'string' && requestedTabParam.trim().length > 0
+                && Boolean(authorityTabId) && targetTabId !== authorityTabId;
+              if (namedAnotherTab) noteBindingTransition(targetTabId, 'explicit-tabId', authorityTabId);
+              else noteBindingTransition(targetTabId, 'rebind');
+            } else {
+              // navigate/reload moved the live target but authority did not rotate:
+              // the underlying mutation committed, but authority transition was uncommitted.
+              throw new CapabilityError(
+                'TARGET_TRANSITION_UNCOMMITTED',
+                `${intent.name} committed mutation at '${targetTabId}' but attachment authority failed to rotate (CAS conflict or missing record). Call browser.rebind-target with tabId '${targetTabId}' to recover authority.`,
+                {
+                  mutationCommitted: true,
+                  intendedTabId: targetTabId,
+                  attachmentId: authority.attachmentId,
+                  documentGeneration: targetDocGen,
+                  recoveryAction: 'browser.rebind-target',
+                }
+              );
+            }
           }
         }
       } else if (isRebind) {
@@ -1176,10 +1387,13 @@ export class CapabilityTransportAdapter {
           }
         }
         if (targetTabId) {
+          const targetUrl = this.extractResultUrl(data) ?? this.resolveLiveTabUrl(targetTabId);
           const newRev = await this.attachmentRegistry.updateAttachmentTab(
             authority.attachmentId,
             targetTabId,
-            targetDocGen
+            targetDocGen,
+            undefined,
+            targetUrl
           );
           if (newRev) {
             replacementAuthorityRevision = newRev;
@@ -1229,7 +1443,8 @@ export class CapabilityTransportAdapter {
               typeof failoverDocGen === 'number' && Number.isFinite(failoverDocGen) && failoverDocGen > 0
                 ? failoverDocGen
                 : (authority.browserTarget?.documentGeneration ?? record.documentGeneration ?? 1),
-              { expectedTabId: closedCanonicalId }
+              { expectedTabId: closedCanonicalId },
+              this.resolveLiveTabUrl(failoverCandidate)
             );
             if (newRev) {
               replacementAuthorityRevision = newRev;
@@ -1270,11 +1485,55 @@ export class CapabilityTransportAdapter {
                   {
                     expectedRevision: liveAuthority.authorityRevision,
                     expectedTabId: attachedTabId,
-                  }
+                  },
+                  this.resolveLiveTabUrl(attachedTabId)
                 );
                 if (newRev) replacementAuthorityRevision = newRev;
               }
             }
+          }
+        }
+      }
+      if (
+        AUTO_RESYNC_GENERATION_CAPABILITIES.has(intent.name) &&
+        boundTabIdForResync &&
+        !intentCarriesSnapshotRef(intent.params) &&
+        this.catalogue.tabExists(boundTabIdForResync) !== false
+      ) {
+        const latestRecord = this.attachmentRegistry.getRecord?.(authority.attachmentId);
+        const postBaseGen =
+          latestRecord?.documentGeneration ??
+          authContext.browserTarget?.documentGeneration ??
+          record.documentGeneration ??
+          1;
+        const postLiveGen =
+          this.attachmentRegistry.getDocumentGeneration?.(boundTabIdForResync) ??
+          this.catalogue.getDocumentGeneration?.(boundTabIdForResync);
+        const postLiveUrl = this.resolveLiveTabUrl(boundTabIdForResync);
+        const postBoundUrl =
+          latestRecord?.browserTarget?.url ??
+          authContext.browserTarget?.url ??
+          record.browserTarget?.url;
+        if (
+          typeof postLiveGen === 'number' &&
+          Number.isFinite(postLiveGen) &&
+          postLiveGen > postBaseGen &&
+          (isRouteSweep
+            ? isSameDocumentOrigin(postBoundUrl, postLiveUrl)
+            : isSameDocumentOriginAndUrl(postBoundUrl, postLiveUrl))
+        ) {
+          const postResync = await this.resyncBindingToLiveGeneration(
+            authority.attachmentId,
+            boundTabIdForResync,
+            postBaseGen,
+            {
+              expectedRevision: replacementAuthorityRevision ?? liveAuthority.authorityRevision,
+              liveGeneration: postLiveGen,
+              liveUrl: postLiveUrl,
+            }
+          );
+          if (postResync) {
+            replacementAuthorityRevision = postResync;
           }
         }
       }
@@ -1369,24 +1628,41 @@ export class CapabilityTransportAdapter {
       }
 
       // Step 8: Respond
-      const resyncedRevision = intent.name === 'anti.qa.batch_matrix'
-        ? await this.resyncBindingToLiveGeneration(
-            liveAuthority.attachmentId,
-            liveAuthority.browserTarget?.tabId || record.tabId,
-            liveAuthority.browserTarget?.documentGeneration
-          )
-        : undefined;
+      const shouldResyncOnError =
+        intent.name === 'anti.qa.batch_matrix' ||
+        intent.name === 'anti.qa.state_matrix' ||
+        intent.name === 'theme.qa_validate' ||
+        intent.name === 'anti.theme.qa_validate';
+      const boundTabOnError = effectiveBoundTabId;
+      const boundGenOnError = effectiveBoundGen;
+      const boundUrlOnError = effectiveBoundUrl;
+      const liveUrlOnError = boundTabOnError ? this.resolveLiveTabUrl(boundTabOnError) : undefined;
+      const resyncedRevision =
+        shouldResyncOnError &&
+        !intentCarriesSnapshotRef(intent.params) &&
+        (intent.name === 'anti.qa.batch_matrix'
+          ? isSameDocumentOrigin(boundUrlOnError, liveUrlOnError)
+          : isSameDocumentOriginAndUrl(boundUrlOnError, liveUrlOnError))
+          ? await this.resyncBindingToLiveGeneration(
+              liveAuthority.attachmentId,
+              boundTabOnError,
+              boundGenOnError,
+              { liveUrl: liveUrlOnError }
+            )
+          : undefined;
+      const finalErrorRevision = resyncedRevision ?? preResyncRevision;
       return {
         ok: false,
         requestId: intent.requestId,
         invocationId,
         state: classified.state,
         error: errObj,
-        ...(resyncedRevision ? { replacementAuthorityRevision: resyncedRevision } : {}),
+        ...(finalErrorRevision ? { replacementAuthorityRevision: finalErrorRevision } : {}),
       };
     } finally {
       abortListenerCleanup?.();
       releaseAdmission?.();
+      ensureRpcReleased();
     }
     })();
     // The handler always returns a classified response; observe the same promise
@@ -1426,19 +1702,73 @@ export class CapabilityTransportAdapter {
     };
   }
 
+  private extractResultUrl(data: unknown): string | undefined {
+    if (!data || typeof data !== 'object') return undefined;
+    const record = data as Record<string, unknown>;
+    const targetObj = record.target;
+    if (targetObj && typeof targetObj === 'object') {
+      const targetUrl = (targetObj as Record<string, unknown>).url;
+      if (typeof targetUrl === 'string' && targetUrl.trim().length > 0) {
+        return targetUrl.trim();
+      }
+    }
+    if (typeof record.url === 'string' && record.url.trim().length > 0) {
+      return record.url.trim();
+    }
+    return undefined;
+  }
+
+  private resolveLiveTabUrl(tabId: string): string | undefined {
+    try {
+      const usable = this.catalogue.listUsableTabs?.(tabId);
+      const match = usable?.find((entry) => entry.id === tabId);
+      if (typeof match?.url === 'string' && match.url.trim().length > 0) {
+        return match.url.trim();
+      }
+    } catch {}
+    try {
+      const resolved = this.attachmentRegistry.getTabUrl?.(tabId);
+      if (typeof resolved === 'string' && resolved.trim().length > 0) {
+        return resolved.trim();
+      }
+    } catch {}
+    return undefined;
+  }
+
   /**
    * A route sweep moves the bound tab through every route and back, so a sweep that fails (or is
    * aborted) after the first navigation leaves the attachment on a document generation the tab no
    * longer has. The success path rotates onto the sweep's final generation; the failure path does
    * the same from the live measurement so no later write call is refused as stale.
    */
-  private async resyncBindingToLiveGeneration(attachmentId: string, boundTabId: string | undefined, boundGeneration: number | undefined): Promise<string | undefined> {
-    if (!boundTabId || !this.catalogue.resolveTabId(boundTabId)) return undefined;
-    const liveGeneration = this.catalogue.getDocumentGeneration?.(boundTabId);
+  private async resyncBindingToLiveGeneration(
+    attachmentId: string,
+    boundTabId: string | undefined,
+    boundGeneration: number | undefined,
+    options?: { expectedRevision?: string; liveGeneration?: number; allowSameOrBackward?: boolean; liveUrl?: string }
+  ): Promise<string | undefined> {
+    if (!boundTabId || this.catalogue.tabExists(boundTabId) === false) return undefined;
+    const liveGeneration =
+      options?.liveGeneration ??
+      this.attachmentRegistry.getDocumentGeneration?.(boundTabId) ??
+      this.catalogue.getDocumentGeneration?.(boundTabId);
     if (typeof liveGeneration !== 'number' || !Number.isFinite(liveGeneration) || liveGeneration < 1) return undefined;
-    if (liveGeneration === boundGeneration) return undefined;
+    const normalizedLiveGen = Math.floor(liveGeneration);
+    if (!options?.allowSameOrBackward && typeof boundGeneration === 'number' && normalizedLiveGen <= boundGeneration) {
+      return undefined;
+    }
     try {
-      const rotated = await this.attachmentRegistry.updateAttachmentTab(attachmentId, boundTabId, Math.floor(liveGeneration), { expectedTabId: boundTabId });
+      const liveUrl = options?.liveUrl ?? this.resolveLiveTabUrl(boundTabId);
+      const rotated = await this.attachmentRegistry.updateAttachmentTab(
+        attachmentId,
+        boundTabId,
+        normalizedLiveGen,
+        {
+          expectedTabId: boundTabId,
+          ...(options?.expectedRevision ? { expectedRevision: options.expectedRevision } : {}),
+        },
+        liveUrl
+      );
       return rotated ?? undefined;
     } catch {
       return undefined;

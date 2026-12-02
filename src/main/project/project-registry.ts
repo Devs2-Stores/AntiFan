@@ -109,6 +109,11 @@ export class ProjectRegistry {
   getProject(projectId: string): ProjectRecord {
     const project = this.projects.get(validateControlPlaneId(projectId, 'project'));
     if (!project) throw new Error(`Project not found: ${projectId}`);
+    if (this.appearanceStore) {
+      const hydrated = this.withStoredAppearance(project);
+      this.projects.set(project.id, hydrated);
+      return { ...hydrated };
+    }
     return { ...project };
   }
 
@@ -173,6 +178,15 @@ export class ProjectRegistry {
   }
 
   listProjects(): ProjectRecord[] {
+    if (this.appearanceStore) {
+      const result: ProjectRecord[] = [];
+      for (const [id, project] of this.projects) {
+        const hydrated = this.withStoredAppearance(project);
+        this.projects.set(id, hydrated);
+        result.push({ ...hydrated });
+      }
+      return result;
+    }
     return Array.from(this.projects.values()).map((p) => ({ ...p }));
   }
 

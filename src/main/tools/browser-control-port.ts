@@ -491,6 +491,7 @@ export interface BrowserHostPort {
   getDocumentGeneration?(tabId?: string): number;
   bumpDocumentGeneration?(tabId?: string): number;
   getMutationRevision?(tabId?: string): number;
+  getLastMutationAt?(tabId?: string): number | undefined;
   /** Newest-last short descriptions (`tag#id.class`, at most 8) of the page mutations that moved the tab's mutation revision. */
   getMutationSamples?(tabId?: string): string[];
   bumpMutationRevision?(tabId?: string): number;
@@ -1005,9 +1006,12 @@ export function admitPageOperation(
   return onceCloseAdmissionRelease(admission?.beginAdmittedOperation(tabId));
 }
 
+export type PassiveExecutionTier = 'default' | 'lightweight';
+
 /** A caller parked until a slot frees; `grant` runs with the slot already counted. */
 interface PoolWaiter {
   tabId: string;
+  tier: PassiveExecutionTier;
   grant: () => void;
   refuse: (err: Error) => void;
 }
@@ -1017,12 +1021,17 @@ export interface PassiveExecutionPoolOptions {
   queueTimeoutMs?: number;
   /** Callers parked at once across all tabs; the next one is refused. */
   maxQueued?: number;
+  /** Maximum concurrent default-tier operations per tab (default 4). */
+  maxPerTab?: number;
+  /** Maximum concurrent lightweight read-only operations per tab (default 8). */
+  maxLightweightPerTab?: number;
 }
 
 export class PassiveExecutionPool {
   private tabActiveCounts = new Map<string, number>();
   private globalActiveCount = 0;
-  private readonly MAX_PER_TAB = 4;
+  private readonly MAX_PER_TAB: number;
+  private readonly MAX_LIGHTWEIGHT_PER_TAB: number;
   private readonly MAX_GLOBAL = 16;
   private readonly queueTimeoutMs: number;
   private readonly maxQueued: number;
@@ -1045,6 +1054,8 @@ export class PassiveExecutionPool {
   constructor(options: PassiveExecutionPoolOptions = {}) {
     this.queueTimeoutMs = Math.max(0, options.queueTimeoutMs ?? 5_000);
     this.maxQueued = Math.max(0, options.maxQueued ?? 8);
+    this.MAX_PER_TAB = Math.max(1, options.maxPerTab ?? 4);
+    this.MAX_LIGHTWEIGHT_PER_TAB = Math.max(this.MAX_PER_TAB, options.maxLightweightPerTab ?? 8);
   }
 
   /** Injects the close-admission seam (see `PageCloseAdmission`); absent = previous behaviour. */
@@ -1052,20 +1063,26 @@ export class PassiveExecutionPool {
     this.closeAdmission = admission;
   }
 
-  async execute<T>(tabId: string, action: () => Promise<T>): Promise<T> {
+  async execute<T>(
+    tabId: string,
+    action: () => Promise<T>,
+    options?: { tier?: PassiveExecutionTier }
+  ): Promise<T> {
     // `active` goes false when the holder settles, so work the holder spawned and
     // left running cannot keep riding a slot it no longer owns.
     if (this.heldSlots.getStore()?.get(tabId)?.active === true) {
       return action();
     }
 
+    const tier: PassiveExecutionTier = options?.tier ?? 'default';
+
     // Close admission runs before the counters move, so a refusal (thrown by the gate)
     // leaves both the counters and the action untouched, and an admitted operation is
     // registered before it is counted — a close measuring this pool sees real work
     // rather than a guess.
     assertPageAdmitsWork(this.closeAdmission, tabId, 'Background operation');
-    if (!this.tryTakeSlot(tabId)) {
-      await this.waitForSlot(tabId);
+    if (!this.tryTakeSlot(tabId, tier)) {
+      await this.waitForSlot(tabId, tier);
       // The page may have started closing while this caller was parked.
       try {
         assertPageAdmitsWork(this.closeAdmission, tabId, 'Background operation');
@@ -1088,8 +1105,9 @@ export class PassiveExecutionPool {
     }
   }
 
-  private hasCapacity(tabId: string): boolean {
-    return (this.tabActiveCounts.get(tabId) || 0) < this.MAX_PER_TAB && this.globalActiveCount < this.MAX_GLOBAL;
+  private hasCapacity(tabId: string, tier: PassiveExecutionTier = 'default'): boolean {
+    const perTabCap = tier === 'lightweight' ? this.MAX_LIGHTWEIGHT_PER_TAB : this.MAX_PER_TAB;
+    return (this.tabActiveCounts.get(tabId) || 0) < perTabCap && this.globalActiveCount < this.MAX_GLOBAL;
   }
 
   private countSlot(tabId: string): void {
@@ -1097,9 +1115,12 @@ export class PassiveExecutionPool {
     this.globalActiveCount++;
   }
 
-  /** Takes a slot now unless the cap is reached or an earlier caller is parked for this tab. */
-  private tryTakeSlot(tabId: string): boolean {
-    if (!this.hasCapacity(tabId) || this.waiters.some((w) => w.tabId === tabId)) return false;
+  /** Takes a slot now unless the cap is reached or an earlier compatible waiter is parked for this tab. */
+  private tryTakeSlot(tabId: string, tier: PassiveExecutionTier): boolean {
+    const blockedByWaiter = this.waiters.some(
+      (w) => w.tabId === tabId && (tier === 'default' || w.tier === 'lightweight')
+    );
+    if (!this.hasCapacity(tabId, tier) || blockedByWaiter) return false;
     this.countSlot(tabId);
     return true;
   }
@@ -1108,13 +1129,14 @@ export class PassiveExecutionPool {
     return new CapabilityError('CAPABILITY_OVERLOADED', `Concurrency limit exceeded for background operations on tab ${tabId}`);
   }
 
-  private waitForSlot(tabId: string): Promise<void> {
+  private waitForSlot(tabId: string, tier: PassiveExecutionTier): Promise<void> {
     if (this.queueTimeoutMs === 0 || this.waiters.length >= this.maxQueued) {
       return Promise.reject(this.overloaded(tabId));
     }
     const { promise, resolve, reject } = Promise.withResolvers<void>();
     const waiter: PoolWaiter = {
       tabId,
+      tier,
       grant: () => { clearTimeout(timer); resolve(); },
       refuse: (err) => { clearTimeout(timer); reject(err); },
     };
@@ -1135,8 +1157,11 @@ export class PassiveExecutionPool {
     this.globalActiveCount = Math.max(0, this.globalActiveCount - 1);
     for (let i = 0; i < this.waiters.length && this.globalActiveCount < this.MAX_GLOBAL;) {
       const waiter = this.waiters[i]!;
-      // A tab's earlier waiter still parked keeps its later ones behind it.
-      if (this.hasCapacity(waiter.tabId) && !this.waiters.slice(0, i).some((w) => w.tabId === waiter.tabId)) {
+      // A tab's earlier waiter still parked keeps its later compatible ones behind it.
+      const earlierBlocking = this.waiters.slice(0, i).some(
+        (w) => w.tabId === waiter.tabId && (waiter.tier === 'default' || w.tier === 'lightweight')
+      );
+      if (this.hasCapacity(waiter.tabId, waiter.tier) && !earlierBlocking) {
         this.waiters.splice(i, 1);
         this.countSlot(waiter.tabId);
         waiter.grant();
@@ -2697,6 +2722,8 @@ export class BrowserControlPort {
   private readonly comparePairLock = new MultiKeyLock();
   /** Targets holding a timed-out in-flight CDP command until their recovery receipt lands. */
   private readonly targetQuarantine = new Map<string, TargetQuarantineEntry>();
+  /** Single-flight coalescing map for concurrent in-flight render-surface probes per tab/pane. */
+  private readonly inflightRenderSurfaceProbes = new Map<string, Promise<RenderSurfaceSnapshot>>();
   /**
    * Tabs whose media a capture in flight has frozen, and how many captures hold
    * that freeze. Ownership is counted per tab rather than per call so a nested or
@@ -3658,7 +3685,7 @@ export class BrowserControlPort {
     return this.passivePool.execute(tabId, async () => {
       const html = await this.host.getDom(selector, tabId, paneId);
       return this.artifacts ? await this.stageArtifact({ kind: 'dom', mime: 'text/html', data: html, runId, attemptId, projectId: target.projectId, workspaceId: target.workspaceId, maxBytes: 8 * 1024 * 1024 }) : limit(html, 8 * 1024 * 1024);
-    });
+    }, { tier: 'lightweight' });
   }
   async dumpDom(
     target: BrowserTarget,
@@ -3857,18 +3884,31 @@ export class BrowserControlPort {
   private async readRenderSurfaceRetryingTimeout(tabId: string, paneId: 'desktop' | 'mobile' | undefined, retryOnTimeout = true): Promise<RenderSurfaceSnapshot> {
     const probe = this.host.readRenderSurface;
     if (typeof probe !== 'function') throw new CapabilityError('CAPABILITY_NOT_FOUND', 'readRenderSurface is not supported by host');
-    try {
-      return await probe.call(this.host, tabId, paneId, RENDER_SURFACE_PROBE_BOUND_MS);
-    } catch (err) {
-      if (!retryOnTimeout || !this.isRenderSurfaceTimeout(err)) throw err;
+    const key = `${tabId}:${paneId ?? 'desktop'}:${retryOnTimeout ? 1 : 0}`;
+    const existing = this.inflightRenderSurfaceProbes.get(key);
+    if (existing) return existing;
+    const run = (async (): Promise<RenderSurfaceSnapshot> => {
       try {
-        return await probe.call(this.host, tabId, paneId, RENDER_SURFACE_PROBE_RETRY_BOUND_MS);
-      } catch (retryErr) {
-        // The first probe's own hung Runtime.evaluate still holds the target's queue, so the
-        // retry is refused as draining. That is the same hang, not another command's drain:
-        // report the timeout so the caller sees PROBE_TIMEOUT rather than a busy target.
-        if (retryErr instanceof Error && 'code' in retryErr && retryErr.code === 'TARGET_BUSY_DRAINING') throw err;
-        throw retryErr;
+        return await probe.call(this.host, tabId, paneId, RENDER_SURFACE_PROBE_BOUND_MS);
+      } catch (err) {
+        if (!retryOnTimeout || !this.isRenderSurfaceTimeout(err)) throw err;
+        try {
+          return await probe.call(this.host, tabId, paneId, RENDER_SURFACE_PROBE_RETRY_BOUND_MS);
+        } catch (retryErr) {
+          // The first probe's own hung Runtime.evaluate still holds the target's queue, so the
+          // retry is refused as draining. That is the same hang, not another command's drain:
+          // report the timeout so the caller sees PROBE_TIMEOUT rather than a busy target.
+          if (retryErr instanceof Error && 'code' in retryErr && retryErr.code === 'TARGET_BUSY_DRAINING') throw err;
+          throw retryErr;
+        }
+      }
+    })();
+    this.inflightRenderSurfaceProbes.set(key, run);
+    try {
+      return await run;
+    } finally {
+      if (this.inflightRenderSurfaceProbes.get(key) === run) {
+        this.inflightRenderSurfaceProbes.delete(key);
       }
     }
   }
@@ -4825,7 +4865,7 @@ export class BrowserControlPort {
         ...(surface ? { surface } : {}),
         ...(budget?.clampedTimeout ? { clampedTimeout: budget.clampedTimeout } : {}),
       };
-    });
+    }, { tier: 'lightweight' });
   }
 
   /**
@@ -4858,7 +4898,11 @@ export class BrowserControlPort {
     if (typeof this.host.evalJsInFrame !== 'function') {
       throw new CapabilityError('CAPABILITY_NOT_FOUND', 'Frame-targeted evaluation is not supported by this host');
     }
-    return this.passivePool.execute(tabId, async () => this.host.evalJsInFrame!(expression, childFrame, tabId, paneId));
+    return this.passivePool.execute(
+      tabId,
+      async () => this.host.evalJsInFrame!(expression, childFrame, tabId, paneId),
+      { tier: 'lightweight' }
+    );
   }
 
   async observe(
@@ -5287,21 +5331,43 @@ export class BrowserControlPort {
       if (params.condition === 'dom-stable' || params.condition === 'dom_stable') {
         const idleWindowMs = params.idleWindowMs ?? 500;
         let initialRevision = typeof this.host.getMutationRevision === 'function' ? this.host.getMutationRevision(tabId) : 1;
-        const quiescenceStart = Date.now();
+        const readLastMutationAt = (): number | undefined => {
+          if (typeof this.host.getLastMutationAt !== 'function') return undefined;
+          const ts = this.host.getLastMutationAt(tabId);
+          return typeof ts === 'number' && Number.isFinite(ts) ? ts : undefined;
+        };
+        const initialLastMutationAt = readLastMutationAt();
+        let quietSince = initialLastMutationAt !== undefined ? Math.min(Date.now(), initialLastMutationAt) : Date.now();
+        if (initialLastMutationAt !== undefined && Date.now() - quietSince >= idleWindowMs) {
+          return {
+            satisfied: true,
+            condition: params.condition,
+            durationMs: Date.now() - startTime,
+            details: { mutationRevision: initialRevision, idleWindowMs },
+          };
+        }
         while (!waitSignal.aborted) {
-          await delayWithSignal(Math.min(100, idleWindowMs), waitSignal);
-          const currentRevision = typeof this.host.getMutationRevision === 'function' ? this.host.getMutationRevision(tabId) : 1;
-          if (currentRevision !== initialRevision) {
-            initialRevision = currentRevision;
-            continue;
-          }
-          if (Date.now() - quiescenceStart >= idleWindowMs) {
+          const remaining = Math.max(0, idleWindowMs - (Date.now() - quietSince));
+          if (remaining === 0) {
             return {
               satisfied: true,
               condition: params.condition,
               durationMs: Date.now() - startTime,
-              details: { mutationRevision: currentRevision, idleWindowMs },
+              details: { mutationRevision: initialRevision, idleWindowMs },
             };
+          }
+          await delayWithSignal(Math.min(50, remaining), waitSignal);
+          const currentRevision = typeof this.host.getMutationRevision === 'function' ? this.host.getMutationRevision(tabId) : 1;
+          const currentLastMutationAt = readLastMutationAt();
+          if (currentRevision !== initialRevision) {
+            initialRevision = currentRevision;
+            quietSince = currentLastMutationAt !== undefined
+              ? Math.min(Date.now(), Math.max(quietSince, currentLastMutationAt))
+              : Date.now();
+            continue;
+          }
+          if (currentLastMutationAt !== undefined && currentLastMutationAt > quietSince) {
+            quietSince = Math.min(Date.now(), currentLastMutationAt);
           }
         }
         throw (waitSignal.reason || new CapabilityError('WAIT_ABORTED', 'Wait was aborted'));
@@ -6999,7 +7065,7 @@ export class BrowserControlPort {
 
     return this.passivePool.execute(tabId, async () => {
       return this.host.inspectStyles!({ ...params, tabId, paneId: effectivePane });
-    });
+    }, { tier: 'lightweight' });
   }
 
   async inspectRegion(
@@ -7017,7 +7083,7 @@ export class BrowserControlPort {
 
     return this.passivePool.execute(tabId, async () => {
       return this.host.inspectRegion!({ ...params, tabId, paneId: effectivePane });
-    });
+    }, { tier: 'lightweight' });
   }
 
   async inspectFont(
@@ -7035,7 +7101,7 @@ export class BrowserControlPort {
 
     return this.passivePool.execute(tabId, async () => {
       return this.host.inspectFont!({ ...params, tabId, paneId: effectivePane });
-    });
+    }, { tier: 'lightweight' });
   }
 
   async getLighthouseTabContext(
@@ -7065,7 +7131,7 @@ export class BrowserControlPort {
 
     return this.passivePool.execute(tabId, async () => {
       return this.host.getMatchedStylesForNode!({ ...params, tabId, paneId: effectivePane });
-    });
+    }, { tier: 'lightweight' });
   }
 
   /**
@@ -7212,7 +7278,7 @@ export class BrowserControlPort {
     return this.passivePool.execute(tabId, async () => {
       const res = await this.host.evalJs(script, tabId, effectivePane);
       return res as Record<string, unknown>;
-    });
+    }, { tier: 'lightweight' });
   }
 
   async styleOverride(
@@ -10202,14 +10268,23 @@ export class BrowserControlPort {
       throw new CapabilityError('TARGET_STALE', `compare_candidates cannot read the viewport of tab ${tabId} to restore it afterwards`, staleDetails('tab-gone', { tabId }));
     }
     const freeze = await this.acquireMediaFreeze(target, tabId, paneId);
+    let freezeReleased = false;
+    const releaseFreezeOnce = async (): Promise<void> => {
+      if (freeze && !freezeReleased) {
+        freezeReleased = true;
+        await freeze.release();
+      }
+    };
+    let lastFreezeAt = Date.now();
     try {
       return await runLayoutCandidates({
         evalJs: (script) => this.host.evalJs(script, tabId, paneId),
         setViewportWidth: async (width) => {
           await this.setViewport({ width, height: width <= 767 ? 812 : 900, mobile: width <= 767, tabId }, target);
-          // The injected freeze self-expires after 60s; re-arming it at every width keeps a long
-          // run frozen for every column and also pauses media the new layout just started.
-          if (freeze) {
+          // The injected freeze self-expires after 60s; re-arming only after 30s avoids redundant
+          // freezeMedia round-trips at every width while still keeping long runs frozen.
+          if (freeze && Date.now() - lastFreezeAt > 30_000) {
+            lastFreezeAt = Date.now();
             await raceWithTimeout(
               this.freezeMedia(target, { freeze: true, normalizeSliders: true }, tabId, paneId).then(() => true, () => false),
               MEDIA_FREEZE_BOUND_MS,
@@ -10230,13 +10305,14 @@ export class BrowserControlPort {
           return sheet ? { png: sheet.png, downscale: sheet.factor } : null;
         },
         restoreViewport: () => this.restoreViewportPoint(restorePoint, tabId, target),
+        onViewportReleased: releaseFreezeOnce,
         wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
         throwIfCancelled: () => {
           if (run.signal?.aborted) throw abortError('compare_candidates was cancelled');
         },
       }, params);
     } finally {
-      if (freeze) await freeze.release();
+      await releaseFreezeOnce();
     }
   }
 
@@ -10396,7 +10472,7 @@ export class BrowserControlPort {
         sections: res?.sections || [],
         tabId,
       };
-    });
+    }, { tier: 'lightweight' });
   }
   async styleDiff(
     target: BrowserTarget,
@@ -11241,6 +11317,36 @@ export function computePixelDiff(
   };
   let nativeImageApi: NativeImageApi | undefined;
 
+  const isMasked = (x: number, y: number): boolean => {
+    for (let i = 0; i < maskBoxes.length; i++) {
+      const box = maskBoxes[i];
+      if (box && x >= box.x && x < box.x + box.width && y >= box.y && y < box.y + box.height) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const countMaskedPixels = (w: number, h: number): number => {
+    if (maskBoxes.length === 0) return 0;
+    if (maskBoxes.length === 1) {
+      const box = maskBoxes[0];
+      if (!box) return 0;
+      const x0 = Math.max(0, Math.ceil(box.x));
+      const y0 = Math.max(0, Math.ceil(box.y));
+      const x1 = Math.min(w, Math.ceil(box.x + box.width));
+      const y1 = Math.min(h, Math.ceil(box.y + box.height));
+      return x1 > x0 && y1 > y0 ? (x1 - x0) * (y1 - y0) : 0;
+    }
+    let masked = 0;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (isMasked(x, y)) masked++;
+      }
+    }
+    return masked;
+  };
+
   try {
     const electronModule = require('electron') as { nativeImage?: NativeImageApi };
     const nativeImage = electronModule && electronModule.nativeImage;
@@ -11249,12 +11355,27 @@ export function computePixelDiff(
     }
     nativeImageApi = nativeImage;
     const nImg1 = nativeImage.createFromBuffer(img1Buffer);
-    const nImg2 = nativeImage.createFromBuffer(img2Buffer);
     size1 = nImg1.getSize();
-    size2 = nImg2.getSize();
     if (!nImg1.isEmpty()) bitmap1 = nImg1.getBitmap();
+    if (img1Buffer.length > 0 && img1Buffer.equals(img2Buffer)) {
+      if (!bitmap1 || size1.width <= 0 || size1.height <= 0) {
+        throw new CapabilityError('INVALID_ARGUMENT', 'Failed to decode one or both PNG images into raw pixel bitmaps');
+      }
+      const totalPixels = Math.max(0, size1.width * size1.height - countMaskedPixels(size1.width, size1.height));
+      return {
+        match: true,
+        mismatchPercentage: 0,
+        diffPixels: 0,
+        totalPixels,
+        dimensionsMatch: true,
+        diffBoundingBoxes: [],
+      };
+    }
+    const nImg2 = nativeImage.createFromBuffer(img2Buffer);
+    size2 = nImg2.getSize();
     if (!nImg2.isEmpty()) bitmap2 = nImg2.getBitmap();
   } catch (err: unknown) {
+    if (err instanceof CapabilityError) throw err;
     throw new CapabilityError('CAPABILITY_NOT_FOUND', `Electron nativeImage decoder unavailable for visual diff: ${err instanceof Error ? err.message : String(err)}`);
   }
 
@@ -11270,6 +11391,16 @@ export function computePixelDiff(
   let totalPixels = area1 + area2 - overlapArea;
   let diffPixels = 0;
   const dimensionsMatch = size1.width === size2.width && size1.height === size2.height;
+  if (dimensionsMatch && bitmap1.equals(bitmap2)) {
+    return {
+      match: true,
+      mismatchPercentage: 0,
+      diffPixels: 0,
+      totalPixels: Math.max(0, totalPixels - countMaskedPixels(minW, minH)),
+      dimensionsMatch: true,
+      diffBoundingBoxes: [],
+    };
+  }
   if (!dimensionsMatch) {
     diffPixels += (area1 + area2 - 2 * overlapArea);
   }
@@ -11280,102 +11411,85 @@ export function computePixelDiff(
   const gridH = Math.ceil(minH / blockSize);
   const gridCounts = new Uint32Array(gridW * gridH);
 
-  const isMasked = (x: number, y: number): boolean => {
-    for (let i = 0; i < maskBoxes.length; i++) {
-      const box = maskBoxes[i];
-      if (box && x >= box.x && x < box.x + box.width && y >= box.y && y < box.y + box.height) {
-        return true;
-      }
-    }
-    return false;
-  };
-
   const colorThreshold = Math.max(0.01, Math.min(0.5, tolerancePercent / 100));
+  const thresholdNorm = colorThreshold * 441.67;
+  const thresholdSq = thresholdNorm * thresholdNorm;
+  const aaNorm = Math.max(colorThreshold * 4.2, 0.45) * 441.67;
+  const aaMaxSq = aaNorm * aaNorm;
   const w1 = size1.width;
   const w2 = size2.width;
+  const hasMasks = maskBoxes.length > 0;
+  const EDGE_OFFSETS: ReadonlyArray<readonly [number, number]> = [[0, -1], [0, 1], [-1, 0], [1, 0], [-1, -1], [1, 1], [-1, 1], [1, -1]];
 
-  // Pre-composite both bitmaps onto standard white canvas (RGBA/BGRA layout: channels 0,1,2 blended, alpha 3 = 255)
-  // This eliminates artificial delta spikes caused by offscreen surfaces with alpha = 0 or partial transparency,
-  // bringing the comparison model into exact alignment with real screen pixel rendering.
-  const compBitmap1 = Buffer.from(bitmap1);
-  const compBitmap2 = Buffer.from(bitmap2);
-  for (let i = 0; i < compBitmap1.length; i += 4) {
-    const a = compBitmap1[i + 3]!;
-    if (a === 0) {
-      compBitmap1[i] = 255;
-      compBitmap1[i + 1] = 255;
-      compBitmap1[i + 2] = 255;
-      compBitmap1[i + 3] = 255;
-    } else if (a < 255) {
-      const alpha = a / 255;
-      compBitmap1[i] = Math.round(compBitmap1[i]! * alpha + 255 * (1 - alpha));
-      compBitmap1[i + 1] = Math.round(compBitmap1[i + 1]! * alpha + 255 * (1 - alpha));
-      compBitmap1[i + 2] = Math.round(compBitmap1[i + 2]! * alpha + 255 * (1 - alpha));
-      compBitmap1[i + 3] = 255;
-    }
-  }
+  // Inline white-canvas compositing without cloning either full bitmap buffer.
+  const compCh = (buf: Buffer, idx: number, ch: 0 | 1 | 2): number => {
+    const a = buf[idx + 3]!;
+    if (a === 255) return buf[idx + ch]!;
+    if (a === 0) return 255;
+    const alpha = a / 255;
+    return Math.round(buf[idx + ch]! * alpha + 255 * (1 - alpha));
+  };
 
-  for (let i = 0; i < compBitmap2.length; i += 4) {
-    const a = compBitmap2[i + 3]!;
-    if (a === 0) {
-      compBitmap2[i] = 255;
-      compBitmap2[i + 1] = 255;
-      compBitmap2[i + 2] = 255;
-      compBitmap2[i + 3] = 255;
-    } else if (a < 255) {
-      const alpha = a / 255;
-      compBitmap2[i] = Math.round(compBitmap2[i]! * alpha + 255 * (1 - alpha));
-      compBitmap2[i + 1] = Math.round(compBitmap2[i + 1]! * alpha + 255 * (1 - alpha));
-      compBitmap2[i + 2] = Math.round(compBitmap2[i + 2]! * alpha + 255 * (1 - alpha));
-      compBitmap2[i + 3] = 255;
-    }
-  }
+  const u32_1 = (bitmap1.byteOffset & 3) === 0 && bitmap1.byteLength >= area1 * 4
+    ? new Uint32Array(bitmap1.buffer, bitmap1.byteOffset, area1)
+    : null;
+  const u32_2 = (bitmap2.byteOffset & 3) === 0 && bitmap2.byteLength >= area2 * 4
+    ? new Uint32Array(bitmap2.buffer, bitmap2.byteOffset, area2)
+    : null;
 
   for (let y = 0; y < minH; y++) {
+    const row1 = y * w1;
+    const row2 = y * w2;
     for (let x = 0; x < minW; x++) {
-      if (maskBoxes.length > 0 && isMasked(x, y)) {
+      if (hasMasks && isMasked(x, y)) {
         totalPixels = Math.max(0, totalPixels - 1);
         continue;
       }
-      const idx1 = (y * w1 + x) * 4;
-      const idx2 = (y * w2 + x) * 4;
-      const r1 = compBitmap1[idx1]!;
-      const g1 = compBitmap1[idx1 + 1]!;
-      const b1 = compBitmap1[idx1 + 2]!;
+      const p1 = row1 + x;
+      const p2 = row2 + x;
+      if (u32_1 && u32_2 && u32_1[p1] === u32_2[p2]) {
+        continue;
+      }
+      const idx1 = p1 * 4;
+      const idx2 = p2 * 4;
+      const r1 = compCh(bitmap1, idx1, 0);
+      const g1 = compCh(bitmap1, idx1, 1);
+      const b1 = compCh(bitmap1, idx1, 2);
 
-      const r2 = compBitmap2[idx2]!;
-      const g2 = compBitmap2[idx2 + 1]!;
-      const b2 = compBitmap2[idx2 + 2]!;
+      const r2 = compCh(bitmap2, idx2, 0);
+      const g2 = compCh(bitmap2, idx2, 1);
+      const b2 = compCh(bitmap2, idx2, 2);
 
-      const rDiff = Math.abs(r1 - r2);
-      const gDiff = Math.abs(g1 - g2);
-      const bDiff = Math.abs(b1 - b2);
-      const colorDelta = Math.sqrt(rDiff * rDiff + gDiff * gDiff + bDiff * bDiff) / 441.67;
-      if (colorDelta > colorThreshold) {
+      const rDiff = r1 - r2;
+      const gDiff = g1 - g2;
+      const bDiff = b1 - b2;
+      const colorDeltaSq = rDiff * rDiff + gDiff * gDiff + bDiff * bDiff;
+      if (colorDeltaSq > thresholdSq) {
         // Antialiased edge detection and subpixel font rendering jitter filter
         let isAntialiased = false;
 
         // 1. Check if an adjacent 1px neighbor in image1 matches image2 or vice versa within colorThreshold
-        if (colorDelta <= Math.max(colorThreshold * 4.2, 0.45)) {
+        if (colorDeltaSq <= aaMaxSq) {
           for (let dy = -1; dy <= 1; dy++) {
+            const ny = y + dy;
+            if (ny < 0 || ny >= minH) continue;
             for (let dx = -1; dx <= 1; dx++) {
               if (dx === 0 && dy === 0) continue;
               const nx = x + dx;
-              const ny = y + dy;
-              if (nx >= 0 && nx < minW && ny >= 0 && ny < minH) {
+              if (nx >= 0 && nx < minW) {
                 const nIdx1 = (ny * w1 + nx) * 4;
-                const nr1 = Math.abs(compBitmap1[nIdx1]! - compBitmap2[idx2]!);
-                const ng1 = Math.abs(compBitmap1[nIdx1 + 1]! - compBitmap2[idx2 + 1]!);
-                const nb1 = Math.abs(compBitmap1[nIdx1 + 2]! - compBitmap2[idx2 + 2]!);
+                const nr1 = compCh(bitmap1, nIdx1, 0) - r2;
+                const ng1 = compCh(bitmap1, nIdx1, 1) - g2;
+                const nb1 = compCh(bitmap1, nIdx1, 2) - b2;
 
                 const nIdx2 = (ny * w2 + nx) * 4;
-                const nr2 = Math.abs(compBitmap1[idx1]! - compBitmap2[nIdx2]!);
-                const ng2 = Math.abs(compBitmap1[idx1 + 1]! - compBitmap2[nIdx2 + 1]!);
-                const nb2 = Math.abs(compBitmap1[idx1 + 2]! - compBitmap2[nIdx2 + 2]!);
+                const nr2 = r1 - compCh(bitmap2, nIdx2, 0);
+                const ng2 = g1 - compCh(bitmap2, nIdx2, 1);
+                const nb2 = b1 - compCh(bitmap2, nIdx2, 2);
 
                 if (
-                  Math.sqrt(nr1 * nr1 + ng1 * ng1 + nb1 * nb1) / 441.67 <= colorThreshold ||
-                  Math.sqrt(nr2 * nr2 + ng2 * ng2 + nb2 * nb2) / 441.67 <= colorThreshold
+                  nr1 * nr1 + ng1 * ng1 + nb1 * nb1 <= thresholdSq ||
+                  nr2 * nr2 + ng2 * ng2 + nb2 * nb2 <= thresholdSq
                 ) {
                   isAntialiased = true;
                   break;
@@ -11390,20 +11504,19 @@ export function computePixelDiff(
           }
 
           // 2. Luminance edge contrast filter for font rendering boundaries
-          const l1 = (compBitmap1[idx1]! * 299 + compBitmap1[idx1 + 1]! * 587 + compBitmap1[idx1 + 2]! * 114) / 1000;
-          const l2 = (compBitmap2[idx2]! * 299 + compBitmap2[idx2 + 1]! * 587 + compBitmap2[idx2 + 2]! * 114) / 1000;
+          const l1 = (r1 * 299 + g1 * 587 + b1 * 114) / 1000;
+          const l2 = (r2 * 299 + g2 * 587 + b2 * 114) / 1000;
           let isEdge = false;
 
-          const offsets: Array<[number, number]> = [[0, -1], [0, 1], [-1, 0], [1, 0], [-1, -1], [1, 1], [-1, 1], [1, -1]];
-          for (let i = 0; i < offsets.length; i++) {
-            const [dx, dy] = offsets[i]!;
+          for (let i = 0; i < EDGE_OFFSETS.length; i++) {
+            const [dx, dy] = EDGE_OFFSETS[i]!;
             const nx = x + dx;
             const ny = y + dy;
             if (nx >= 0 && nx < minW && ny >= 0 && ny < minH) {
               const n1 = (ny * w1 + nx) * 4;
               const n2 = (ny * w2 + nx) * 4;
-              const nl1 = (compBitmap1[n1]! * 299 + compBitmap1[n1 + 1]! * 587 + compBitmap1[n1 + 2]! * 114) / 1000;
-              const nl2 = (compBitmap2[n2]! * 299 + compBitmap2[n2 + 1]! * 587 + compBitmap2[n2 + 2]! * 114) / 1000;
+              const nl1 = (compCh(bitmap1, n1, 0) * 299 + compCh(bitmap1, n1, 1) * 587 + compCh(bitmap1, n1, 2) * 114) / 1000;
+              const nl2 = (compCh(bitmap2, n2, 0) * 299 + compCh(bitmap2, n2, 1) * 587 + compCh(bitmap2, n2, 2) * 114) / 1000;
               if (Math.abs(l1 - nl1) > 16 || Math.abs(l2 - nl2) > 16) {
                 isEdge = true;
                 break;
@@ -11453,9 +11566,9 @@ export function computePixelDiff(
       const overlayH = size1.height;
       const overlay = Buffer.alloc(overlayW * overlayH * 4);
       for (let i = 0; i < overlay.length; i += 4) {
-        overlay[i] = Math.round(compBitmap1[i]! * 0.4);
-        overlay[i + 1] = Math.round(compBitmap1[i + 1]! * 0.4);
-        overlay[i + 2] = Math.round(compBitmap1[i + 2]! * 0.4);
+        overlay[i] = Math.round(compCh(bitmap1, i, 0) * 0.4);
+        overlay[i + 1] = Math.round(compCh(bitmap1, i, 1) * 0.4);
+        overlay[i + 2] = Math.round(compCh(bitmap1, i, 2) * 0.4);
         overlay[i + 3] = 255;
       }
       const blendMagenta = (px: number, alpha: number): void => {
