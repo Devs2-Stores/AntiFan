@@ -1621,7 +1621,7 @@ export class NativeTabHost extends EventEmitter {
   public getHostWindowPresentation(tabId?: string): HostWindowPresentation | undefined {
     const id = tabId ? (this.resolveTargetTabId(tabId) || tabId) : this.activeTabId;
     if (!id || !this.tabs.has(id)) return undefined;
-    const win = this.shell.window;
+    const win = this.shell.presentingWindow;
     const alive = !win.isDestroyed();
     const visible = alive && win.isVisible();
     const minimized = alive && win.isMinimized();
@@ -1635,14 +1635,14 @@ export class NativeTabHost extends EventEmitter {
    */
   public restoreHostWindowUnfocused(tabId?: string): { restored: boolean; presentation?: HostWindowPresentation } {
     const before = this.getHostWindowPresentation(tabId);
-    if (!before || !before.hostWindowHidden || this.shell.window.isDestroyed()) return { restored: false, ...(before ? { presentation: before } : {}) };
+    if (!before || !before.hostWindowHidden || this.shell.presentingWindow.isDestroyed()) return { restored: false, ...(before ? { presentation: before } : {}) };
     if (this.unfocusedWindowPresenter) {
       this.unfocusedWindowPresenter();
     } else {
       // showInactive un-minimizes without activation; restore() activates the window on Windows,
       // so it is only the fallback for a window showInactive left minimized.
-      this.shell.window.showInactive();
-      if (this.shell.window.isMinimized()) this.shell.window.restore();
+      this.shell.presentingWindow.showInactive();
+      if (this.shell.presentingWindow.isMinimized()) this.shell.presentingWindow.restore();
     }
     const after = this.getHostWindowPresentation(tabId);
     return { restored: after?.hostWindowHidden === false, ...(after ? { presentation: after } : {}) };
@@ -1898,11 +1898,11 @@ export class NativeTabHost extends EventEmitter {
         reassertPresentedView: () => this.reassertPresentedView(),
         acquireCaptureLift: (view, opts) => this.acquireCaptureLift(view, opts),
         captureLiftState: () => this.captureLiftState(),
-        isWindowRenderable: () => !this.shell.window.isDestroyed() && this.shell.window.isVisible() && !this.shell.window.isMinimized(),
+        isWindowRenderable: () => !this.shell.presentingWindow.isDestroyed() && this.shell.presentingWindow.isVisible() && !this.shell.presentingWindow.isMinimized(),
         getWindowPresentationState: () => ({
-          visible: !this.shell.window.isDestroyed() && this.shell.window.isVisible(),
-          minimized: !this.shell.window.isDestroyed() && this.shell.window.isMinimized(),
-          maximized: !this.shell.window.isDestroyed() && this.shell.window.isMaximized(),
+          visible: !this.shell.presentingWindow.isDestroyed() && this.shell.presentingWindow.isVisible(),
+          minimized: !this.shell.presentingWindow.isDestroyed() && this.shell.presentingWindow.isMinimized(),
+          maximized: !this.shell.presentingWindow.isDestroyed() && this.shell.presentingWindow.isMaximized(),
         }),
       });
     }
@@ -1973,12 +1973,12 @@ export class NativeTabHost extends EventEmitter {
 
   /** Benchmark-mode helper: counts attached desktop+mobile views; no behavior. */
   private countAttachedViews(): number {
-    if (!this.shell.window || this.shell.window.isDestroyed() || !this.shell.window.contentView) return 0;
+    if (!this.shell.window || this.shell.window.isDestroyed() || !this.shell.surface) return 0;
     let count = 0;
     for (const [, tab] of this.tabs.entries()) {
       try {
-        if (tab.view && this.shell.window.contentView.children.includes(tab.view)) count += 1;
-        if (tab.mobileView && this.shell.window.contentView.children.includes(tab.mobileView)) count += 1;
+        if (tab.view && this.shell.surface.children.includes(tab.view)) count += 1;
+        if (tab.mobileView && this.shell.surface.children.includes(tab.mobileView)) count += 1;
       } catch {}
     }
     return count;
@@ -2701,7 +2701,7 @@ export class NativeTabHost extends EventEmitter {
     // The shell creates windows with autoHideMenuBar: Alt should already toggle
     // the strip; this item is the discoverable path when it does not.
     run: ({ host }) => {
-      const win = host.shell.window;
+      const win = host.shell.presentingWindow;
       if (win && !win.isDestroyed()) win.setMenuBarVisibility(true);
     },
   },
@@ -3075,7 +3075,7 @@ export class NativeTabHost extends EventEmitter {
   {
     channel: 'antifan:toolbar:check-updates',
     surface: 'toolbar',
-    run: ({ host }) => checkForUpdatesAndRestart(host.shell.window),
+    run: ({ host }) => checkForUpdatesAndRestart(host.shell.presentingWindow),
   },
   {
     channel: 'antifan:copy-bridge-token',
@@ -4170,7 +4170,7 @@ export class NativeTabHost extends EventEmitter {
     channel: 'antifan:window:toggle-fullscreen',
     surface: ['toolbar', 'sidebar', 'terminalPopout'],
     run: ({ host }, event) => {
-      const callingWin = (event?.sender ? BrowserWindow.fromWebContents(event.sender) : null) || host.shell.window;
+      const callingWin = (event?.sender ? BrowserWindow.fromWebContents(event.sender) : null) || host.shell.presentingWindow;
       if (callingWin && !callingWin.isDestroyed()) {
         const next = !callingWin.isFullScreen();
         callingWin.setFullScreen(next);
@@ -4575,7 +4575,7 @@ export class NativeTabHost extends EventEmitter {
       host.assertApplicationAdmitsHostWork('antifan:capsule:pick-folder');
       const opts = args[0] as { sessionId?: string } | undefined;
       const defaultDir = workspaceDialogDefaultPath();
-      const result = await dialog.showOpenDialog(host.shell.window, {
+      const result = await dialog.showOpenDialog(host.shell.presentingWindow, {
         defaultPath: defaultDir,
         properties: ['openDirectory', 'createDirectory'],
         title: 'Chọn thư mục Workspace (Select Workspace Folder)',
@@ -4704,7 +4704,7 @@ export class NativeTabHost extends EventEmitter {
         // A chooser the user closes cancels the mint; a quit that commits while it hangs is
         // the same refusal, re-checked below, so nothing mints into a closing shell.
         const defaultDir = workspaceDialogDefaultPath();
-        const result = await dialog.showOpenDialog(host.shell.window, {
+        const result = await dialog.showOpenDialog(host.shell.presentingWindow, {
           defaultPath: defaultDir,
           properties: ['openDirectory', 'createDirectory'],
           title: 'Chọn thư mục cho Terminal mới (Select Terminal Folder)',
@@ -5857,7 +5857,7 @@ export class NativeTabHost extends EventEmitter {
         menu.append(
           new MenuItem({
             label: '⚡ Save PNG + Upload Haravan (Copy CDN)',
-            click: () => uploader.uploadImageToHaravan(imageUrl, undefined, this.shell.window),
+            click: () => uploader.uploadImageToHaravan(imageUrl, undefined, this.shell.presentingWindow),
           })
         );
 
@@ -5866,7 +5866,7 @@ export class NativeTabHost extends EventEmitter {
           saveAsSubmenu.append(
             new MenuItem({
               label: `Save as ${format.toUpperCase()}`,
-              click: () => uploader.saveImageAs(imageUrl, format, this.shell.window),
+              click: () => uploader.saveImageAs(imageUrl, format, this.shell.presentingWindow),
             })
           );
         }
@@ -5881,7 +5881,7 @@ export class NativeTabHost extends EventEmitter {
         menu.append(
           new MenuItem({
             label: 'ℹ️ View Image Info & Dimensions',
-            click: () => uploader.showImageInfo(imageUrl, this.shell.window, wc),
+            click: () => uploader.showImageInfo(imageUrl, this.shell.presentingWindow, wc),
           })
         );
         menu.append(
@@ -6045,7 +6045,7 @@ export class NativeTabHost extends EventEmitter {
           );
         }
 
-        menu.popup({ window: this.shell.window });
+        menu.popup({ window: this.shell.presentingWindow });
       } catch {}
     });
   }
@@ -6173,7 +6173,7 @@ export class NativeTabHost extends EventEmitter {
         })
       );
 
-        menu.popup({ window: this.shell.window });
+        menu.popup({ window: this.shell.presentingWindow });
       } catch {}
     });
   }
@@ -6191,7 +6191,7 @@ export class NativeTabHost extends EventEmitter {
               this.bookmarks = bm.map((b) => ({ id: b.url, title: b.title, url: b.url, createdAt: Date.now() }));
               this.broadcastState();
             }
-            dialog.showMessageBox(this.shell.window, {
+            dialog.showMessageBox(this.shell.presentingWindow, {
               type: res.success ? 'info' : 'warning',
               title: 'Chrome Profile Sync',
               message: res.message,
@@ -6204,7 +6204,7 @@ export class NativeTabHost extends EventEmitter {
       {
         label: '🔄 Check for Updates... (Recompile & Restart)',
         accelerator: 'CmdOrCtrl+Shift+U',
-        click: () => checkForUpdatesAndRestart(this.shell.window),
+        click: () => checkForUpdatesAndRestart(this.shell.presentingWindow),
       },
       { type: 'separator' },
       {
@@ -6218,7 +6218,7 @@ export class NativeTabHost extends EventEmitter {
           if (bridge) {
             const token = bridge.getToken();
             clipboard.writeText(token);
-            dialog.showMessageBox(this.shell.window, {
+            dialog.showMessageBox(this.shell.presentingWindow, {
               type: 'info',
               title: 'Bridge Token',
               message: 'Đã sao chép mã Bridge Token vào Clipboard.',
@@ -6233,7 +6233,7 @@ export class NativeTabHost extends EventEmitter {
           if (bridge) {
             const token = await bridge.rotateToken();
             clipboard.writeText(token);
-            dialog.showMessageBox(this.shell.window, {
+            dialog.showMessageBox(this.shell.presentingWindow, {
               type: 'info',
               title: 'Bridge Token Rotated',
               message: 'Đã tạo mới mã Bridge Token và sao chép vào Clipboard.\nCác kết nối cũ đã bị vô hiệu hóa.',
@@ -6296,7 +6296,7 @@ export class NativeTabHost extends EventEmitter {
       },
     ]);
 
-    menu.popup({ window: this.shell.window });
+    menu.popup({ window: this.shell.presentingWindow });
   }
 
   public bookmarkActiveTab(): void {
@@ -6368,7 +6368,7 @@ export class NativeTabHost extends EventEmitter {
 
   public isTabViewAttached(view: WebContentsView | null | undefined): boolean {
     if (!view) return false;
-    if (this.shell.window && (typeof this.shell.window.isDestroyed !== 'function' || !this.shell.window.isDestroyed()) && this.shell.window.contentView && Array.isArray(this.shell.window.contentView.children) && this.shell.window.contentView.children.includes(view)) {
+    if (this.shell.window && (typeof this.shell.window.isDestroyed !== 'function' || !this.shell.window.isDestroyed()) && this.shell.surface && Array.isArray(this.shell.surface.children) && this.shell.surface.children.includes(view)) {
       return true;
     }
     const host = this.captureHostWindow;
@@ -6402,7 +6402,7 @@ export class NativeTabHost extends EventEmitter {
     const recycleMobileLayer = options.recycleMobileLayer !== false;
     this.buryCaptureLift('reassert');
     if (this.isDisposed) return;
-    if (!this.shell.window || (typeof this.shell.window.isDestroyed === 'function' && this.shell.window.isDestroyed()) || !this.shell.window.contentView) return;
+    if (!this.shell.window || (typeof this.shell.window.isDestroyed === 'function' && this.shell.window.isDestroyed()) || !this.shell.surface) return;
     // Guarded by their own fields: several tests build a host without running field
     // initializers, and a re-assert on such a host must be a no-op, not a TypeError.
     const activeTab = this.activeTabId && this.tabs ? this.tabs.get(this.activeTabId) : null;
@@ -6526,10 +6526,10 @@ export class NativeTabHost extends EventEmitter {
    * recycle because an attach-for-capture count leaked.
    */
   private recyclePresentedLayer(view: WebContentsView | null | undefined, isMobile: boolean): void {
-    if (!view || !this.shell.window || !this.shell.window.contentView) return;
+    if (!view || !this.shell.window || !this.shell.surface) return;
     try {
       if (this.isTabViewAttached(view)) {
-        this.shell.window.contentView.removeChildView(view);
+        this.shell.surface.removeChildView(view);
       }
     } catch {}
     this.attachTabView(view, isMobile);
@@ -6566,7 +6566,7 @@ export class NativeTabHost extends EventEmitter {
     this.frameUnthrottleTracker?.clear(view);
     this.temporaryViewAttachCounts.delete(view);
     try {
-      if (this.isTabViewAttached(view)) this.shell.window.contentView.removeChildView(view);
+      if (this.isTabViewAttached(view)) this.shell.surface.removeChildView(view);
     } catch {}
   }
 
@@ -6577,7 +6577,7 @@ export class NativeTabHost extends EventEmitter {
    * A temporarily-held view stays: the capture path owns its lifetime.
    */
   private detachUnpresentedTabViews(): void {
-    if (!this.shell.window || (typeof this.shell.window.isDestroyed === 'function' && this.shell.window.isDestroyed()) || !this.shell.window.contentView || !this.tabs) return;
+    if (!this.shell.window || (typeof this.shell.window.isDestroyed === 'function' && this.shell.window.isDestroyed()) || !this.shell.surface || !this.tabs) return;
     const activeTab = this.activeTabId ? this.tabs.get(this.activeTabId) : null;
     for (const [id, tab] of this.tabs.entries()) {
       for (const view of [tab.view, tab.mobileView]) {
@@ -6585,7 +6585,7 @@ export class NativeTabHost extends EventEmitter {
         if (this.isTemporarilyAttachedView(view)) continue;
         if (!this.isTabViewAttached(view)) continue;
         this.setWebContentsThrottling(this.liveViewContents(view), this.backgroundThrottlingFor(id, tab, view));
-        try { this.shell.window.contentView.removeChildView(view); } catch {}
+        try { this.shell.surface.removeChildView(view); } catch {}
       }
     }
   }
@@ -6605,7 +6605,7 @@ export class NativeTabHost extends EventEmitter {
    * attach, layout, throttling, invalidate, release and re-assert can be read off a live run.
    */
   public async runWithAttachedTabView<T>(view: WebContentsView | null | undefined, action: () => Promise<T>, isMobile = false, options: { lingerMs?: number } = {}): Promise<T> {
-    if (!view || !this.shell.window || (typeof this.shell.window.isDestroyed === 'function' && this.shell.window.isDestroyed()) || !this.shell.window.contentView) {
+    if (!view || !this.shell.window || (typeof this.shell.window.isDestroyed === 'function' && this.shell.window.isDestroyed()) || !this.shell.surface) {
       return action();
     }
     if (!this.temporaryViewAttachCounts) {
@@ -6701,8 +6701,8 @@ export class NativeTabHost extends EventEmitter {
       // renderer reporting visible with unthrottled timers under the occlusion switches.
       this.setWebContentsThrottling(this.liveViewContents(view), true);
       try {
-        if (this.shell.window && (typeof this.shell.window.isDestroyed !== 'function' || !this.shell.window.isDestroyed()) && this.shell.window.contentView && this.isTabViewAttached(view)) {
-          this.shell.window.contentView.removeChildView(view);
+        if (this.shell.window && (typeof this.shell.window.isDestroyed !== 'function' || !this.shell.window.isDestroyed()) && this.shell.surface && this.isTabViewAttached(view)) {
+          this.shell.surface.removeChildView(view);
         }
       } catch {}
     }
@@ -6800,7 +6800,7 @@ export class NativeTabHost extends EventEmitter {
         'A capture lift needs a live pane that is attached to a window: the view is destroyed, was never attached, or is absent.'
       );
     }
-    if (!this.shell.window || (typeof this.shell.window.isDestroyed === 'function' && this.shell.window.isDestroyed()) || !this.shell.window.contentView) {
+    if (!this.shell.window || (typeof this.shell.window.isDestroyed === 'function' && this.shell.window.isDestroyed()) || !this.shell.surface) {
       throw new CapabilityError(
         'NO_RENDER_SURFACE',
         'A capture lift needs the owning window to be alive and able to present a pane.'
@@ -7003,7 +7003,7 @@ export class NativeTabHost extends EventEmitter {
     try {
       host.setBounds({ x: origin.x, y: origin.y, width, height });
       if (!host.isVisible()) host.showInactive();
-      if (this.shell.window.contentView.children.includes(view)) this.shell.window.contentView.removeChildView(view);
+      if (this.shell.surface.children.includes(view)) this.shell.surface.removeChildView(view);
       host.contentView.addChildView(view);
       this.writeCaptureLift(view, 'capture-host');
       if (typeof view.setBounds === 'function') view.setBounds({ x: 0, y: 0, width, height });
@@ -7059,8 +7059,8 @@ export class NativeTabHost extends EventEmitter {
   }
 
   private raiseViewInWindow(view: WebContentsView): boolean {
-    if (!this.shell.window || !this.shell.window.contentView) return false;
-    const contentView = this.shell.window.contentView;
+    if (!this.shell.window || !this.shell.surface) return false;
+    const contentView = this.shell.surface;
     try {
       // A pane parked on the capture host cannot be lifted inside this window:
       // hand it back first so the parent is the window the lift raises it in.
@@ -7104,9 +7104,9 @@ export class NativeTabHost extends EventEmitter {
     if (!this.shell.window || (typeof this.shell.window.isDestroyed === 'function' && this.shell.window.isDestroyed()) || typeof this.shell.window.getContentBounds !== 'function') return;
     const indexed = this.tabByWebContents?.get(view.webContents);
     if (!indexed) return;
-    const { width, height } = this.shell.window.getContentBounds();
+    const { width, height } = this.shell.getSurfaceSize();
     if (!Number.isFinite(width) || !Number.isFinite(height) || width < 1 || height < 1) return;
-    const availableWidth = this.shell.isSidebarOpen ? Math.max(400, width - this.shell.sidebarWidth) : width;
+    const availableWidth = this.shell.isSidebarOpen && !this.shell.docked ? Math.max(400, width - this.shell.sidebarWidth) : width;
     const toolbarHeight = this.getToolbarHeight();
     const availableHeight = Math.max(0, height - toolbarHeight);
     if (availableWidth < 1 || availableHeight < 1) return;
@@ -7122,9 +7122,9 @@ export class NativeTabHost extends EventEmitter {
     if (!this.shell.window || (typeof this.shell.window.isDestroyed === 'function' && this.shell.window.isDestroyed()) || typeof this.shell.window.getContentBounds !== 'function') {
       return undefined;
     }
-    const { width, height } = this.shell.window.getContentBounds();
+    const { width, height } = this.shell.getSurfaceSize();
     if (!Number.isFinite(width) || !Number.isFinite(height) || width < 1 || height < 1) return undefined;
-    const availableWidth = this.shell.isSidebarOpen ? Math.max(400, width - this.shell.sidebarWidth) : width;
+    const availableWidth = this.shell.isSidebarOpen && !this.shell.docked ? Math.max(400, width - this.shell.sidebarWidth) : width;
     const toolbarHeight = this.getToolbarHeight();
     const availableHeight = Math.max(0, height - toolbarHeight);
     if (availableWidth < 1 || availableHeight < 1) return undefined;
@@ -7145,10 +7145,10 @@ export class NativeTabHost extends EventEmitter {
   }
 
   public attachTabView(view: WebContentsView | null | undefined, isMobile = false): void {
-    if (!view || !this.shell.window || (typeof this.shell.window.isDestroyed === 'function' && this.shell.window.isDestroyed()) || !this.shell.window.contentView) return;
+    if (!view || !this.shell.window || (typeof this.shell.window.isDestroyed === 'function' && this.shell.window.isDestroyed()) || !this.shell.surface) return;
     if (view.webContents && typeof view.webContents.isDestroyed === 'function' && view.webContents.isDestroyed()) return;
     try {
-      const children = Array.isArray(this.shell.window.contentView.children) ? this.shell.window.contentView.children : [];
+      const children = Array.isArray(this.shell.surface.children) ? this.shell.surface.children : [];
       // Where the pane belongs is already written down in `enforceZOrder`: above every other
       // child, below the shell chrome. Inserting it at the backdrop instead leaves it beneath
       // the tab views this switch is replacing, and the order check then re-stacks this view,
@@ -7165,7 +7165,7 @@ export class NativeTabHost extends EventEmitter {
       }
       insertIndex = Math.max(0, Math.min(insertIndex, children.length));
       if (!children.includes(view)) {
-        this.shell.window.contentView.addChildView(view, insertIndex);
+        this.shell.surface.addChildView(view, insertIndex);
       }
       this.enforceZOrder();
     } catch (err) {
@@ -7174,8 +7174,8 @@ export class NativeTabHost extends EventEmitter {
   }
 
   public enforceZOrder(): void {
-    if (!this.shell.window || (typeof this.shell.window.isDestroyed === 'function' && this.shell.window.isDestroyed()) || !this.shell.window.contentView) return;
-    const contentView = this.shell.window.contentView;
+    if (!this.shell.window || (typeof this.shell.window.isDestroyed === 'function' && this.shell.window.isDestroyed()) || !this.shell.surface) return;
+    const contentView = this.shell.surface;
     const children = Array.isArray(contentView.children) ? contentView.children : [];
     if (children.length <= 1) return;
 
@@ -9573,7 +9573,7 @@ export class NativeTabHost extends EventEmitter {
       }
 
       // Defensively ensure no other inactive tab views remain attached
-      if (this.shell.window && !this.shell.window.isDestroyed() && this.shell.window.contentView) {
+      if (this.shell.window && !this.shell.window.isDestroyed() && this.shell.surface) {
         for (const [id, tab] of this.tabs.entries()) {
           if (id !== targetId) {
             // A view an in-flight attach-for-capture call is holding stays put: detaching
@@ -9581,13 +9581,13 @@ export class NativeTabHost extends EventEmitter {
             // visible stack from a picture of it that is already stale.
             // Throttle before detaching: the hide then really hides the host, so the page
             // reports hidden and nothing un-hides it from outside the window afterwards.
-            if (tab.view && !this.isTemporarilyAttachedView(tab.view) && this.shell.window.contentView.children.includes(tab.view)) {
+            if (tab.view && !this.isTemporarilyAttachedView(tab.view) && this.shell.surface.children.includes(tab.view)) {
               this.setWebContentsThrottling(this.liveViewContents(tab.view), this.backgroundThrottlingFor(id, tab, tab.view));
-              try { this.shell.window.contentView.removeChildView(tab.view); } catch {}
+              try { this.shell.surface.removeChildView(tab.view); } catch {}
             }
-            if (tab.mobileView && !this.isTemporarilyAttachedView(tab.mobileView) && this.shell.window.contentView.children.includes(tab.mobileView)) {
+            if (tab.mobileView && !this.isTemporarilyAttachedView(tab.mobileView) && this.shell.surface.children.includes(tab.mobileView)) {
               this.setWebContentsThrottling(this.liveViewContents(tab.mobileView), this.backgroundThrottlingFor(id, tab, tab.mobileView));
-              try { this.shell.window.contentView.removeChildView(tab.mobileView); } catch {}
+              try { this.shell.surface.removeChildView(tab.mobileView); } catch {}
             }
           }
         }
@@ -9606,10 +9606,10 @@ export class NativeTabHost extends EventEmitter {
           if (shellView) ownedViews.add(shellView);
         }
         let orphanViewCount = 0;
-        for (const child of Array.from(this.shell.window.contentView.children)) {
+        for (const child of Array.from(this.shell.surface.children)) {
           if (ownedViews.has(child)) continue;
           orphanViewCount += 1;
-          try { this.shell.window.contentView.removeChildView(child); } catch {}
+          try { this.shell.surface.removeChildView(child); } catch {}
         }
         if (orphanViewCount > 0) {
           console.warn(`[native-tab-host] Detached ${orphanViewCount} view(s) that no tab or shell surface owns`);
@@ -9618,7 +9618,7 @@ export class NativeTabHost extends EventEmitter {
 
         // Assert target view is attached after inactive clean-up
         if (target.view && !this.isTabViewAttached(target.view)) {
-          try { this.shell.window.contentView.addChildView(target.view); } catch {}
+          try { this.shell.surface.addChildView(target.view); } catch {}
         }
       }
 
@@ -9903,11 +9903,11 @@ export class NativeTabHost extends EventEmitter {
     }
     if (this.activeTabId === tabId) {
       try {
-        if (target.view) this.shell.window.contentView.removeChildView(target.view);
+        if (target.view) this.shell.surface.removeChildView(target.view);
       } catch {}
       if (target.mobileView) {
         try {
-          this.shell.window.contentView.removeChildView(target.mobileView);
+          this.shell.surface.removeChildView(target.mobileView);
         } catch {}
       }
     }
@@ -10912,8 +10912,8 @@ export class NativeTabHost extends EventEmitter {
           return false;
         }
         try {
-          if (this.shell.window && !this.shell.window.isDestroyed() && this.shell.window.contentView.children.includes(pane)) {
-            this.shell.window.contentView.removeChildView(pane);
+          if (this.shell.window && !this.shell.window.isDestroyed() && this.shell.surface.children.includes(pane)) {
+            this.shell.surface.removeChildView(pane);
           }
         } catch {}
         // Drop the tracker + devtools-session bookkeeping bound to the dead wc.
@@ -10950,8 +10950,8 @@ export class NativeTabHost extends EventEmitter {
     // forever — the detach sweep below walks `this.tabs` and never destroys, so
     // nothing else would ever free this one.
     try {
-      if (target.view && this.shell.window && !this.shell.window.isDestroyed() && this.shell.window.contentView.children.includes(target.view)) {
-        this.shell.window.contentView.removeChildView(target.view);
+      if (target.view && this.shell.window && !this.shell.window.isDestroyed() && this.shell.surface.children.includes(target.view)) {
+        this.shell.surface.removeChildView(target.view);
       }
     } catch {}
     try { this.destroyOwnedWebContents(target.view?.webContents); } catch {}
@@ -10976,8 +10976,8 @@ export class NativeTabHost extends EventEmitter {
   private recreateMobileView(targetId: string, target: NativeTabRecord): WebContentsView | null {
     if (target.state.splitMode !== true) return null;
     try {
-      if (target.mobileView && this.shell.window && !this.shell.window.isDestroyed() && this.shell.window.contentView.children.includes(target.mobileView)) {
-        this.shell.window.contentView.removeChildView(target.mobileView);
+      if (target.mobileView && this.shell.window && !this.shell.window.isDestroyed() && this.shell.surface.children.includes(target.mobileView)) {
+        this.shell.surface.removeChildView(target.mobileView);
       }
     } catch {}
     try { this.destroyOwnedWebContents(target.mobileView?.webContents); } catch {}
@@ -11952,7 +11952,7 @@ export class NativeTabHost extends EventEmitter {
       if (tab.mobileView) {
         if (tabId === this.activeTabId) {
           try {
-            this.shell.window.contentView.removeChildView(tab.mobileView);
+            this.shell.surface.removeChildView(tab.mobileView);
           } catch {}
         }
         try {
@@ -12296,8 +12296,8 @@ export class NativeTabHost extends EventEmitter {
     // request can arrive after that window is gone; the destroyed check is the only honest
     // answer, because the method reference still exists on a destroyed window.
     if (!this.shell.window || (typeof this.shell.window.isDestroyed === 'function' && this.shell.window.isDestroyed()) || typeof this.shell.window.getContentBounds !== 'function') return;
-    const { width, height } = this.shell.window.getContentBounds();
-    const availableWidth = this.shell.isSidebarOpen ? Math.max(400, width - this.shell.sidebarWidth) : width;
+    const { width, height } = this.shell.getSurfaceSize();
+    const availableWidth = this.shell.isSidebarOpen && !this.shell.docked ? Math.max(400, width - this.shell.sidebarWidth) : width;
     const toolbarHeight = this.getToolbarHeight();
     const availableHeight = Math.max(0, height - toolbarHeight);
     this.applyTabDeviceEmulation(tab, availableWidth, availableHeight, toolbarHeight);
@@ -17417,7 +17417,7 @@ export class NativeTabHost extends EventEmitter {
       // minimized window does — has no geometry to lay the emulation out in: refuse the
       // request instead of applying it to an invented 1440x900 or to a 0x0 box.
       const contentBounds = this.shell.window && (typeof this.shell.window.isDestroyed !== 'function' || !this.shell.window.isDestroyed()) && typeof this.shell.window.getContentBounds === 'function'
-        ? this.shell.window.getContentBounds()
+        ? this.shell.getSurfaceSize()
         : undefined;
       const toolbarHeight = typeof this.getToolbarHeight === 'function' ? this.getToolbarHeight() : 40;
       const availableWidth = contentBounds
@@ -17562,7 +17562,7 @@ export class NativeTabHost extends EventEmitter {
   }
 
   public toggleFullScreen(): void {
-    this.shell.window.setFullScreen(!this.shell.window.isFullScreen());
+    this.shell.presentingWindow.setFullScreen(!this.shell.presentingWindow.isFullScreen());
   }
 
   public reloadWindow(): void {
@@ -17878,14 +17878,14 @@ export class NativeTabHost extends EventEmitter {
       this.cancelAttachLinger(tab.view);
       this.cancelAttachLinger(tab.mobileView);
       try {
-        if (tab.view) this.shell.window.contentView.removeChildView(tab.view);
+        if (tab.view) this.shell.surface.removeChildView(tab.view);
       } catch {}
       try {
         this.destroyOwnedWebContents(tab.view?.webContents);
       } catch {}
       if (tab.mobileView) {
         try {
-          this.shell.window.contentView.removeChildView(tab.mobileView);
+          this.shell.surface.removeChildView(tab.mobileView);
         } catch {}
         try {
           this.destroyOwnedWebContents(tab.mobileView.webContents);
