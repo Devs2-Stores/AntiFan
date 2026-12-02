@@ -993,11 +993,16 @@ function resolveProjectAssignment(projectId: string): { capsuleId?: string } | u
   return context.capsuleId ? { capsuleId: context.capsuleId } : {};
 }
 
-/** A terminal click opens in the window that owns that exact session's project, never the focused host. */
+/**
+ * A terminal click opens in the window that owns that exact session's project, never the focused
+ * host. The click is the person's own action, so the page is then brought into view: a project
+ * that lives in the Terminal Manager switches the manager to its Web tab (owner Tài, 02/12/2026:
+ * "Ấn mở nó ko tự mở vô tab Web"), a detached one raises its own window.
+ */
 async function openTerminalLinkInOwner(ownerKeyValue: string, url: string): Promise<boolean> {
   if (!ownerKeyValue || typeof url !== 'string' || !url) return false;
-  let host = hostForOwnerKey(ownerKeyValue);
-  if (!host) {
+  let shell = liveShellFor(ownerKeyValue);
+  if (!shell) {
     const parsedOwner = parseOwnerKey(ownerKeyValue);
     // A session stamped `project:X` opens in that project's own window, reopened when it is
     // closed; 'unassigned' keeps its own Terminal Manager shell. Any other key names no window.
@@ -1009,18 +1014,26 @@ async function openTerminalLinkInOwner(ownerKeyValue: string, url: string): Prom
     if (!shellOwner) return false;
     if (shellOwner.kind === 'project' && !isKnownProjectId(shellOwner.projectId)) return false;
     assertApplicationAdmitsWork(closeReservations, 'Open terminal link owner');
-    host = (await ensureProjectWindow(shellOwner, 'user')).host;
+    shell = (await ensureProjectWindow(shellOwner, 'user')).shell;
   }
+  const host = tabAuthorities.hostForShell(shell);
+  if (!host) return false;
   if (!host.canHostTabs()) {
     // The Terminal Manager has no page area: the link opens in the project window the user
     // was last in, or in the project they pick when none is open.
     const projectShell = projectShellForExternalUrl();
     const projectHost = projectShell ? tabAuthorities.hostForShell(projectShell) : undefined;
-    if (projectHost) return Boolean(projectHost.createTab(url));
+    if (projectShell && projectHost) return openAndPresent(projectShell, projectHost, url);
     void openUrlInPickedProject(url, BrowserWindow.getFocusedWindow());
     return true;
   }
-  return Boolean(host.createTab(url));
+  return openAndPresent(shell, host, url);
+}
+
+function openAndPresent(shell: ProjectWindowShell, host: NativeTabHost, url: string): boolean {
+  if (!host.createTab(url)) return false;
+  focusShellWindow(shell);
+  return true;
 }
 
 /**
@@ -4263,7 +4276,13 @@ let dockStorePruned = false;
 let projectWebPushTimer: NodeJS.Timeout | null = null;
 
 function dockStore(): ProjectDockStore {
-  projectDockStore ??= new ProjectDockStore(path.join(StorageLocations.getConfigDir(), 'project-dock.json'));
+  if (!projectDockStore) {
+    const configDir = StorageLocations.getConfigDir();
+    projectDockStore = new ProjectDockStore(path.join(configDir, 'project-web-detached.json'));
+    // The retired opt-in list: docked is the default now, so the old file says nothing. Best effort:
+    // a locked leftover must never stop a window from being presented.
+    try { fs.rmSync(path.join(configDir, 'project-dock.json'), { force: true }); } catch { /* left for next boot */ }
+  }
   return projectDockStore;
 }
 
@@ -4271,7 +4290,7 @@ function managerShell(): ProjectWindowShell | undefined {
   return liveShellFor(ownerKey({ kind: 'unassigned' }));
 }
 
-/** Whether the person chose to see this project's Web Hub in the Terminal Manager. */
+/** Whether this project's Web Hub lives in the Terminal Manager: every project, unless the person detached it. */
 function isDockPreferred(shell: ProjectWindowShell): boolean {
   if (shell.owner.kind !== 'project') return false;
   // The Web tab in use counts even before the preference is persisted: a docked shell, or one being docked right now.
@@ -4280,7 +4299,7 @@ function isDockPreferred(shell: ProjectWindowShell): boolean {
 
 /** Consumes the one-shot `select`: it is delivered with the state that carries it, never replayed. */
 function projectWebState(): ProjectWebState {
-  const ids = new Set<string>(dockStore().list());
+  const ids = new Set<string>(dockStore().detached());
   for (const shell of liveProjectShells()) if (shell.owner.kind === 'project') ids.add(shell.owner.projectId);
   const projects: ProjectWebState['projects'] = {};
   for (const projectId of ids) {

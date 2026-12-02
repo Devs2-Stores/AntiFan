@@ -693,26 +693,27 @@ describe('Terminal Switching Regression & Viewport Integrity', () => {
 
     const s1 = tm.createSession();
     const s2 = tm.createSession();
-    assert.strictEqual(tm.getActiveSessionId(), s2);
+    // The first mint lands on an empty manager; the second is not a selection and leaves it there.
+    assert.strictEqual(tm.getActiveSessionId(), s1);
 
     let emitCount = 0;
     const listener = () => { emitCount++; };
     tm.on('session', listener);
 
     try {
-      // Switching to s2 (already active) must return true without emitting
-      const res1 = tm.switchSession(s2);
+      // Switching to s1 (already active) must return true without emitting
+      const res1 = tm.switchSession(s1);
       assert.strictEqual(res1, true);
       assert.strictEqual(emitCount, 0, 'No session event should be emitted when target is already active');
 
-      // Switching to s1 (different session) must emit exactly once
-      const res2 = tm.switchSession(s1);
+      // Switching to s2 (different session) must emit exactly once
+      const res2 = tm.switchSession(s2);
       assert.strictEqual(res2, true);
       assert.strictEqual(emitCount, 1, 'Should emit exactly once when switching to a different session');
-      assert.strictEqual(tm.getActiveSessionId(), s1);
+      assert.strictEqual(tm.getActiveSessionId(), s2);
 
-      // Switching to s1 again must not emit
-      const res3 = tm.switchSession(s1);
+      // Switching to s2 again must not emit
+      const res3 = tm.switchSession(s2);
       assert.strictEqual(res3, true);
       assert.strictEqual(emitCount, 1, 'Should not re-emit when switching to current active session again');
     } finally {
@@ -765,6 +766,8 @@ describe('Terminal Switching Regression & Viewport Integrity', () => {
     const p = tm.createSession();
     const sp = tm.createSplitSession(p);
     assert.ok(sp);
+    // A mint is not a selection: kill() acts on the active row, so the row is selected first.
+    assert.strictEqual(tm.switchSession(p), true);
     assert.strictEqual(tm.getActiveSessionId(), p);
     assert.ok(tm.getSession(sp));
 

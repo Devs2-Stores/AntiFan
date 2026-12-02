@@ -716,8 +716,10 @@ export class DaemonTerminalProxy extends EventEmitter {
     return r.woken;
   }
 
-  async setCapsule(capsuleId: string, cwd?: string, sessionId?: string): Promise<void> {
-    await this.client.call(HOST_METHOD.setCapsule, { capsuleId, cwd, sessionId });
+  /** Same answer as the in-process manager: the session the switch made active ('' when none). */
+  async setCapsule(capsuleId: string, cwd?: string, sessionId?: string): Promise<string> {
+    const r = await this.client.call<{ activeSessionId?: unknown }>(HOST_METHOD.setCapsule, { capsuleId, cwd, sessionId });
+    return typeof r?.activeSessionId === 'string' ? r.activeSessionId : '';
   }
 
   /**

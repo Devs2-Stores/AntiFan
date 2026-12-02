@@ -361,5 +361,17 @@ describe('hub parent-folder blocks', () => {
       assert.deepStrictEqual(drawnHeaders(harness), [APPS, 'project:p1', 'project:p2', THEMES, 'project:p3', 'project:p4']);
       assert.strictEqual(parentHeaders(harness).some((h) => h.classList.contains('is-promotion-boundary')), false, 'nothing awake, no rule');
     });
+
+    it('keeps a project asleep when its only running row is a pane whose tab is gone', async () => {
+      const harness = await loadManager();
+      seed(harness, [
+        row('a', 'p1', 'sleeping'), row('b', 'p2', 'sleeping'),
+        row('c', 'p3', 'sleeping'),
+        { ...row('pane', 'p4', 'running'), splitOf: 'closed-base' },
+      ], 'a');
+      assert.deepStrictEqual(drawnHeaders(harness), [APPS, 'project:p1', 'project:p2', THEMES, 'project:p3', 'project:p4'],
+        'a pane without its tab is no terminal to open, so it never lifts the project');
+      assert.strictEqual(projectHeader(harness, 'p4').classList.contains('is-awake-promoted'), false);
+    });
   });
 });

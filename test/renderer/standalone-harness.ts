@@ -268,9 +268,11 @@ export class FakeElement {
   /**
    * Mirrors the DOM: re-appending an existing child MOVES it to the end instead
    * of duplicating it. Without this, a re-render would grow `children` forever
-   * and every `querySelectorAll` would return the same node many times.
+   * and every `querySelectorAll` would return the same node many times. A move is
+   * a removal first, so it blurs whatever focus the moved subtree held.
    */
   public appendChild<T extends FakeElement>(child: T): T {
+    if (child.parent) FakeElement.releaseFocusWithin(child);
     if (child.parent && child.parent !== this) {
       child.parent.removeChild(child);
     } else {
@@ -296,6 +298,7 @@ export class FakeElement {
   /** Mirrors Node.insertBefore, including the `null` reference = append case. */
   public insertBefore<T extends FakeElement>(node: T, reference: FakeElement | null): T {
     if (!reference) return this.appendChild(node);
+    if (node.parent) FakeElement.releaseFocusWithin(node);
     if (node.parent && node.parent !== this) {
       node.parent.removeChild(node);
     } else {
@@ -310,6 +313,7 @@ export class FakeElement {
   }
 
   public removeChild(child: FakeElement): void {
+    FakeElement.releaseFocusWithin(child);
     const index = this.children.indexOf(child);
     if (index >= 0) this.children.splice(index, 1);
     child.parent = null;
@@ -455,6 +459,16 @@ export class FakeElement {
 
   public blur(): void {
     if (FakeElement.focused === this) FakeElement.focused = null;
+  }
+
+  /**
+   * The DOM's focus fixup: a focused node that leaves its place in the tree loses focus to the
+   * body, even when a move puts it straight back (only `moveBefore` preserves it). This is how
+   * re-appending a pane takes the keyboard from the terminal inside it.
+   */
+  private static releaseFocusWithin(node: unknown): void {
+    const focused = FakeElement.focused;
+    if (focused && node instanceof FakeElement && node.contains(focused)) FakeElement.focused = null;
   }
   public click(): void {
     this.dispatch('click');

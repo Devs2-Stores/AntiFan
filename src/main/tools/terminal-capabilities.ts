@@ -1,4 +1,5 @@
 import * as path from 'node:path';
+import * as os from 'node:os';
 import { canonicalFolderKey } from '../project/workspace-capsule';
 import { CapabilityCatalogue } from './capability-catalogue';
 import { TerminalManager, agentTerminalOwnerKey, type SessionSummary } from '../browser/terminal-manager';
@@ -16,6 +17,7 @@ import { LeaderRegistry, type LeaderMintedRecord } from '../leader/leader-regist
 import {
   clearRunFilesOf,
   getLeaderPlacementPort,
+  type LeaderPlacementResult,
   getLeaderProjectRemovalPort,
   installedHooksStale,
   installedRunStateHookSha256,
@@ -229,6 +231,57 @@ const PANE_CLAIM_AFTER_WRITE_MS = 3_000;
 const IDLE_PROBE_TIMEOUT_MS = 4_000;
 /** A table read this recent answers the idle check: creates arrive in bursts, and a shell that went busy in the last second is covered by the claim. */
 const IDLE_PROBE_MAX_AGE_MS = 1_500;
+
+/**
+ * Leader worker mints in one burst window. A worker is a shell plus an agent CLI plus that CLI's MCP
+ * servers, about 600 MB and several seconds of full CPU while it starts: a Leader that minted 11 at once
+ * pinned the machine at 100% CPU with 1 GB of 16 GB free. Mints past the burst are refused with a retry time.
+ */
+export const LEADER_MINT_BURST = 3;
+export const LEADER_MINT_WINDOW_MS = 20_000;
+/** Below this much free physical memory a Leader may not mint another worker: one more would push the machine into paging. */
+export const LEADER_MINT_MIN_FREE_BYTES = 1536 * 1024 * 1024;
+
+/** The clock and memory a Leader mint is paced against; mint times are the ones still inside the window. */
+interface LeaderMintPacing {
+  burst: number;
+  windowMs: number;
+  minFreeBytes: number;
+  now: () => number;
+  freeMemoryBytes: () => number;
+  mintTimes: number[];
+}
+
+/**
+ * Claim a mint slot, or refuse with TERMINAL_LIMIT (retryable) when the burst is spent or memory is short.
+ * The slot is taken before the placement is awaited, so concurrent creates count against the same burst.
+ */
+function claimLeaderMintSlot(pacing: LeaderMintPacing): number {
+  const now = pacing.now();
+  const times = pacing.mintTimes.filter((at) => now - at < pacing.windowMs);
+  pacing.mintTimes = times;
+  const reuseHint = 'Prefer giving the next task to a worker that has finished (terminal.write), and close workers you no longer need with terminal.close';
+  if (times.length >= pacing.burst) {
+    const retryAfterMs = Math.max(1_000, pacing.windowMs - (now - (times[0] ?? now)));
+    throw new CapabilityError(
+      'TERMINAL_LIMIT',
+      `TERMINAL_LIMIT: ${times.length} worker terminals were minted in the last ${Math.round(pacing.windowMs / 1000)}s (limit ${pacing.burst}): each one starts an agent CLI and its MCP servers, and minting more at once stalls the machine. Call terminal.create again in ${Math.ceil(retryAfterMs / 1000)}s. ${reuseHint}`,
+      { reason: 'MINT_BURST', limit: pacing.burst, windowMs: pacing.windowMs, retryAfterMs, retryable: true }
+    );
+  }
+  const freeBytes = pacing.freeMemoryBytes();
+  if (freeBytes < pacing.minFreeBytes) {
+    const freeMb = Math.round(freeBytes / (1024 * 1024));
+    const needMb = Math.round(pacing.minFreeBytes / (1024 * 1024));
+    throw new CapabilityError(
+      'TERMINAL_LIMIT',
+      `TERMINAL_LIMIT: only ${freeMb} MB of physical memory is free (a worker needs about 600 MB, and no worker is minted below ${needMb} MB free). ${reuseHint}, then retry`,
+      { reason: 'LOW_MEMORY', freeBytes, minFreeBytes: pacing.minFreeBytes, retryAfterMs: 30_000, retryable: true }
+    );
+  }
+  times.push(now);
+  return now;
+}
 
 /** Execution deadline of `terminal.wait`: the platform aborts the call when it is spent. The policy adds the ack to it. */
 export const TERMINAL_WAIT_BUDGET_MS = 30_000;
@@ -790,7 +843,8 @@ export const NO_PROJECT_OWNER_WARNING =
 async function placeLeaderWorker(
   terminal: TerminalManager,
   homeId: string,
-  params: { cwd?: string; name?: string }
+  params: { cwd?: string; name?: string },
+  pacing: LeaderMintPacing
 ): Promise<{ sessionId: string; cwd: string; workerOf: string; ownerKey?: string; capsuleId?: string; minted?: { capsuleId: string }; warning?: string }> {
   const cwd = typeof params.cwd === 'string' ? params.cwd.trim() : '';
   if (!cwd) {
@@ -807,14 +861,27 @@ async function placeLeaderWorker(
       'No Terminal Manager host is available to place a terminal in a project folder: open the Terminal Manager window, then retry'
     );
   }
+  const slot = claimLeaderMintSlot(pacing);
+  // A placement that started no terminal gives its slot back.
+  const releaseSlot = (): void => {
+    const at = pacing.mintTimes.indexOf(slot);
+    if (at >= 0) pacing.mintTimes.splice(at, 1);
+  };
   // The Leader's own project keeps a worker it sends into one of its subfolders, so the worker shows as a tab there.
   const leaderOwnerKey = terminal.listSessions(true).find((row) => row.id === homeId)?.ownerKey;
-  const placed = await port.placeTerminal({
-    cwd,
-    ...(name ? { name } : {}),
-    ...(leaderOwnerKey?.startsWith('project:') ? { leaderOwnerKey } : {}),
-  });
+  let placed: LeaderPlacementResult;
+  try {
+    placed = await port.placeTerminal({
+      cwd,
+      ...(name ? { name } : {}),
+      ...(leaderOwnerKey?.startsWith('project:') ? { leaderOwnerKey } : {}),
+    });
+  } catch (err) {
+    releaseSlot();
+    throw err;
+  }
   if (!placed.ok) {
+    releaseSlot();
     throw new CapabilityError('EXECUTION_ERROR', `${placed.reason}: ${placed.message}`, { reason: placed.reason });
   }
   // A freshly minted id has no legitimate history: the Leader flag only comes from the user's own gesture,
@@ -1014,6 +1081,10 @@ export interface TerminalCapabilityDeps {
   maxAgentPanes?: number;
   /** The `(pid, ppid)` table `terminal.create` reads to tell an idle pane from a busy one (default: Toolhelp32 in-process on Windows, `/proc` or `ps` on POSIX, shared within 1.5 s). */
   readProcesses?: () => Promise<readonly ProcessPidPair[] | null>;
+  /** Free physical memory a Leader mint is checked against (default `os.freemem()`). */
+  freeMemoryBytes?: () => number;
+  /** Clock of the Leader mint burst window (default `Date.now`). */
+  now?: () => number;
 }
 
 /**
@@ -1035,6 +1106,14 @@ export function registerTerminalCapabilities(
   const readProcesses = deps.readProcesses ?? (() => snapshotProcessPidsCached(IDLE_PROBE_MAX_AGE_MS, IDLE_PROBE_TIMEOUT_MS));
   // Pane id -> epoch ms before which it is not handed out as an idle pane (see the PANE_CLAIM_* constants).
   const claimedUntil = new Map<string, number>();
+  const leaderMintPacing: LeaderMintPacing = {
+    burst: LEADER_MINT_BURST,
+    windowMs: LEADER_MINT_WINDOW_MS,
+    minFreeBytes: LEADER_MINT_MIN_FREE_BYTES,
+    now: deps.now ?? Date.now,
+    freeMemoryBytes: deps.freeMemoryBytes ?? os.freemem,
+    mintTimes: [],
+  };
   catalogue.register<{ sessionId: string; input?: string; message?: string; key?: string; keys?: string[]; force?: boolean; shell?: boolean; deliveryWaitMs?: number }, TerminalWriteResult>({
     name: 'terminal.write',
     description:
@@ -1555,7 +1634,7 @@ export function registerTerminalCapabilities(
   >({
     name: 'terminal.create',
     description:
-      'Create a new terminal split pane under the terminal you run in (never the user\'s own split). You can only ever drive the panes under your own terminal, so this is the only way to get a shell. Panes are limited per tab (default 4 live shells): when one of yours in the same folder has finished its command (its shell runs no child process) it is handed back instead of a new one, with reused:true, and it keeps its current directory, environment and scrollback; at the limit with no finished pane the call is refused with TERMINAL_LIMIT, so close panes you no longer need with terminal.close. reuse:false always asks for a new pane (still subject to the limit); reuse:true returns any live pane of yours for the folder even when it is still running a command, so use it only when you know that pane is idle. A Leader terminal (marked by the user) that passes cwd without parentId instead mints a BASE terminal in the project that owns that folder, named by `name`, and registers it as its worker; `minted: { capsuleId }` in the result means this call created the folder\'s project capsule (none existed), which terminal.close { removeMintedProject: true } can remove again when the folder is under a Leader scratch folder. A split minted under a terminal a Leader drives is registered as that Leader\'s worker too, so the theme-push rules that apply to the worker apply in the split',
+      'Create a new terminal split pane under the terminal you run in (never the user\'s own split). You can only ever drive the panes under your own terminal, so this is the only way to get a shell. Panes are limited per tab (default 4 live shells): when one of yours in the same folder has finished its command (its shell runs no child process) it is handed back instead of a new one, with reused:true, and it keeps its current directory, environment and scrollback; at the limit with no finished pane the call is refused with TERMINAL_LIMIT, so close panes you no longer need with terminal.close. reuse:false always asks for a new pane (still subject to the limit); reuse:true returns any live pane of yours for the folder even when it is still running a command, so use it only when you know that pane is idle. A Leader terminal (marked by the user) that passes cwd without parentId instead mints a BASE terminal in the project that owns that folder, named by `name`, and registers it as its worker; `minted: { capsuleId }` in the result means this call created the folder\'s project capsule (none existed), which terminal.close { removeMintedProject: true } can remove again when the folder is under a Leader scratch folder. Worker mints are paced: at most 3 per 20 s, and none while less than 1.5 GB of memory is free; a mint past either is refused with TERMINAL_LIMIT (retryable:true, details.retryAfterMs), so mint workers a few at a time and give new tasks to finished workers. A split minted under a terminal a Leader drives is registered as that Leader\'s worker too, so the theme-push rules that apply to the worker apply in the split',
     risk: 'write',
     policy: {
       effect: 'management',
@@ -1620,7 +1699,7 @@ export function registerTerminalCapabilities(
         return { sessionId: id };
       }
       if (scope.leader && !(typeof params.parentId === 'string' && params.parentId.trim()) && typeof params.cwd === 'string' && params.cwd.trim()) {
-        return placeLeaderWorker(terminal, scope.homeId, params);
+        return placeLeaderWorker(terminal, scope.homeId, params, leaderMintPacing);
       }
       if (typeof params.parentId === 'string' && params.parentId.trim() && params.parentId.trim() !== scope.homeId) {
         throw new CapabilityError(

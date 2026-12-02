@@ -235,6 +235,53 @@ describe('Renderer split-pane behaviour', () => {
     assert.strictEqual(label.textContent, 'Chia đôi tab (Split)', 'a base holding only a sync pane still offers a manual split');
   });
 
+  /** Click a terminal link, then pick one row of the AntiFan/Chrome chooser it opens. */
+  const clickLink = (handler: (event: unknown, uri: string) => void, uri: string, choice: 'antifan' | 'chrome' = 'antifan'): void => {
+    handler({ clientX: 40, clientY: 30 }, uri);
+    const chooser = harness.read<FakeElement | null>('terminalLinkChooserEl');
+    assert.ok(chooser, 'a link click opens the chooser');
+    assert.strictEqual(chooser.style.display, 'flex');
+    const row = chooser.children.find((el) => el.getAttribute('data-choice') === choice);
+    assert.ok(row, `the chooser offers ${choice}`);
+    row.dispatch('click');
+  };
+
+  it('offers AntiFan or Chrome for every link, OSC 8 hyperlinks included, and opens nothing before the pick', async () => {
+    const handed: string[] = [];
+    const chrome: string[] = [];
+    harness.api.openTerminalLink = async (sessionId: string, url: string) => {
+      handed.push(`${sessionId} ${url}`);
+      return { ok: true, sessionId, ownerKey: 'project:proj-phukien' };
+    };
+    (harness.api as Record<string, unknown>).openLinkInChrome = async (url: string) => {
+      chrome.push(url);
+      return { ok: true };
+    };
+    const pane = harness.read<(id: string, snapshot?: string, seq?: number, authoritative?: boolean) => unknown>('getOrCreateTerminalPane');
+    pane('link-session', '', 0, false);
+    const term = harness.terminals[harness.terminals.length - 1]!;
+    const osc = term.options.linkHandler as { activate?: (event: unknown, uri: string) => void; allowNonHttpProtocols?: boolean } | undefined;
+    assert.ok(osc && typeof osc.activate === 'function', 'OSC 8 links get our handler, not xterm\'s native confirm dialog');
+    assert.strictEqual(osc.allowNonHttpProtocols, false);
+
+    osc.activate!({ clientX: 5, clientY: 5 }, 'https://docs.google.com/x');
+    await settle();
+    assert.deepStrictEqual(handed, [], 'a click alone opens nothing until the user picks');
+    assert.deepStrictEqual(chrome, []);
+
+    clickLink(osc.activate!, 'https://docs.google.com/x', 'chrome');
+    await settle();
+    assert.deepStrictEqual(chrome, ['https://docs.google.com/x'], 'Chrome receives the URL');
+    assert.deepStrictEqual(handed, [], 'and no AntiFan tab opens');
+    assert.strictEqual(harness.read<FakeElement>('terminalLinkChooserEl').style.display, 'none', 'the pick closes the chooser');
+
+    (harness.api as Record<string, unknown>).openLinkInChrome = async () => ({ ok: false, reason: 'CHROME_NOT_FOUND', message: 'Không tìm thấy Google Chrome trên máy tính.' });
+    clickLink(osc.activate!, 'https://docs.google.com/y', 'chrome');
+    await settle();
+    assert.deepStrictEqual(handed, [], 'a Chrome refusal never falls back to an AntiFan tab');
+    assert.strictEqual(harness.read<string>('terminalNoticeEl ? terminalNoticeEl.textContent : ""'), 'Không tìm thấy Google Chrome trên máy tính.');
+  });
+
   it('opens a clicked terminal link through the owning-window route and states the refusal', async () => {
     const opened: string[] = [];
     const handed: string[] = [];
@@ -259,7 +306,7 @@ describe('Renderer split-pane behaviour', () => {
     const handler = harness.webLinksHandlers[harness.webLinksHandlers.length - 1];
     assert.ok(handler, 'the pane must register a hyperlink handler with the web-links addon');
 
-    handler({}, 'https://example.com/a');
+    clickLink(handler, 'https://example.com/a');
     await settle();
     assert.deepStrictEqual(handed, ['link-session https://example.com/a'],
       'the click is offered to Main with the session that owns it, not to whichever tab surface is local');
@@ -271,7 +318,7 @@ describe('Renderer split-pane behaviour', () => {
       handed.push(`${sessionId} ${url}`);
       return { ok: false, reason: 'TARGET_WINDOW_ABSENT', message: 'Cua so du an dich chua mo' };
     };
-    handler({}, 'https://example.com/b');
+    clickLink(handler, 'https://example.com/b');
     await settle();
     assert.deepStrictEqual(handed, ['link-session https://example.com/b']);
     assert.deepStrictEqual(opened, [], 'a refused link must not fall back to the local tab surface');
@@ -287,7 +334,7 @@ describe('Renderer split-pane behaviour', () => {
       handed.push(`${sessionId} ${url}`);
       return undefined;
     };
-    handler({}, 'https://example.com/c');
+    clickLink(handler, 'https://example.com/c');
     await settle();
     assert.deepStrictEqual(opened, [], 'an answer that is not an explicit success opens nothing locally');
     assert.match(
@@ -301,7 +348,7 @@ describe('Renderer split-pane behaviour', () => {
     harness.api.openTerminalLink = async () => {
       throw new Error('bridge down');
     };
-    handler({}, 'https://example.com/d');
+    clickLink(handler, 'https://example.com/d');
     await settle();
     assert.deepStrictEqual(opened, [], 'a rejected route must not fall back to the local tab surface');
     assert.match(
@@ -313,7 +360,7 @@ describe('Renderer split-pane behaviour', () => {
     // A drifted preload is a build fault, reported like the sibling handover route reports its own
     // missing method — never resolved by opening the tab in this window.
     harness.api.openTerminalLink = undefined;
-    handler({}, 'https://example.com/e');
+    clickLink(handler, 'https://example.com/e');
     await settle();
     assert.deepStrictEqual(opened, [], 'a preload without the route must not open the link locally');
     assert.match(
@@ -332,7 +379,7 @@ describe('Renderer split-pane behaviour', () => {
     assert.ok(unscopedHandler, 'the new pane registers its own handler');
     handed.length = 0;
     opened.length = 0;
-    unscopedHandler({}, 'https://example.com/h');
+    clickLink(unscopedHandler, 'https://example.com/h');
     await settle();
     assert.deepStrictEqual(handed, [], 'a pane with no session id must not ask Main to open anything');
     assert.deepStrictEqual(opened, [], 'and it must not open the link locally either');
@@ -343,9 +390,13 @@ describe('Renderer split-pane behaviour', () => {
     );
 
     opened.length = 0;
+    handed.length = 0;
+    harness.read<FakeElement>('terminalLinkChooserEl').style.display = 'none';
     handler({}, '');
     await settle();
+    assert.strictEqual(harness.read<FakeElement>('terminalLinkChooserEl').style.display, 'none', 'an empty uri opens no chooser');
     assert.deepStrictEqual(opened, [], 'an empty uri must not open anything');
+    assert.deepStrictEqual(handed, []);
   });
 
   it('moves the focus class between panes and clears the split state on unmount', () => {

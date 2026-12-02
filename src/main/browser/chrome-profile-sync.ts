@@ -180,6 +180,11 @@ export function extensionCookieImportSetDetails(
   return details;
 }
 
+/** Outcome of handing one URL to the user's installed Google Chrome. */
+export type ChromeOpenResult =
+  | { ok: true }
+  | { ok: false; reason: 'INVALID_URL' | 'CHROME_NOT_FOUND' | 'LAUNCH_FAILED'; message: string };
+
 export class ChromeProfileSyncManager {
   private static instance: ChromeProfileSyncManager;
   private chromeUserDataPath: string;
@@ -318,6 +323,36 @@ export class ChromeProfileSyncManager {
       if (fs.existsSync(c)) return c;
     }
     return null;
+  }
+
+  /**
+   * Open one http(s) URL in the user's real, installed Google Chrome (its own profile and
+   * session, not AntiFan's). Chrome is spawned detached with the URL as its only argument, so a
+   * running Chrome takes it as a new tab and an idle machine starts Chrome normally.
+   */
+  public openUrlInChrome(url: string): Promise<ChromeOpenResult> {
+    let href = '';
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') href = parsed.href;
+    } catch {}
+    if (!href) {
+      return Promise.resolve({ ok: false, reason: 'INVALID_URL', message: 'Chỉ mở được liên kết http/https bằng Chrome' });
+    }
+    const chromeExe = this.getChromeExecutablePath();
+    if (!chromeExe) {
+      return Promise.resolve({ ok: false, reason: 'CHROME_NOT_FOUND', message: 'Không tìm thấy Google Chrome trên máy tính.' });
+    }
+    const { promise, resolve } = Promise.withResolvers<ChromeOpenResult>();
+    const child = spawn(chromeExe, [href], { detached: true, stdio: 'ignore' });
+    child.once('error', (err) => {
+      resolve({ ok: false, reason: 'LAUNCH_FAILED', message: `Không mở được Chrome: ${err.message}` });
+    });
+    child.once('spawn', () => {
+      child.unref();
+      resolve({ ok: true });
+    });
+    return promise;
   }
 
   /**

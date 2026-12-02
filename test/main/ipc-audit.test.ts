@@ -232,6 +232,8 @@ describe('Webview & Extension IPC Audit Invariants', () => {
     assert.match(preloadContent, /openTerminalLink/);
     assert.match(preloadContent, /invoke\(\s*TERMINAL_CHANNELS\.OPEN_LINK\s*,\s*\{[^}]*sessionId[^}]*url/);
     assert.ok(registeredRoutes.has(TERMINAL_CHANNELS.OPEN_LINK), 'TERMINAL_CHANNELS.OPEN_LINK must be registered in route table');
+    assert.match(preloadContent, /invoke\(\s*TERMINAL_CHANNELS\.OPEN_LINK_IN_CHROME\s*,\s*\{\s*url\s*\}/);
+    assert.ok(registeredRoutes.has(TERMINAL_CHANNELS.OPEN_LINK_IN_CHROME), 'TERMINAL_CHANNELS.OPEN_LINK_IN_CHROME must be registered in route table');
     // The audit pins the contract the picker must keep: the folder the user chose and the
     // session it was picked for reach setCapsule, for whichever capsule the route adopted.
     assert.ok(registeredRoutes.has('antifan:capsule:pick-folder'), 'antifan:capsule:pick-folder must be registered in route table');

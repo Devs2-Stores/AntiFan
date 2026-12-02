@@ -127,7 +127,7 @@ describe('hub project appearance', () => {
     assert.strictEqual(header.classList.contains('is-project-starred'), false);
   });
 
-  it('selects the project in the strip on a header click; the inline open-window button and the menu both open the project without changing the selection', async () => {
+  it('selects the project in the strip on a header click; the right-click menu opens the project without changing the selection and reads out its counts', async () => {
     const harness = await loadManagerWithProjects();
     seed(harness, [
       { id: 't-1', name: 'Terminal 1', state: 'running', ownerKey: 'project:p1', folderKey: 'e:\\work\\x', folderLabel: 'x', folderPath: 'E:\\Work\\x' },
@@ -145,18 +145,12 @@ describe('hub project appearance', () => {
     assert.strictEqual(header.classList.contains('is-strip-selected'), true);
     assert.strictEqual(header.getAttribute('aria-current'), 'true', 'the picked project reports the selection');
 
-    assert.strictEqual(header.querySelectorAll('[data-role="project-open"]').length, 1, 'the header carries exactly one open-project-window button');
-    const openBtn = header.querySelector('[data-role="project-open"]');
-    assert.ok(openBtn);
-    assert.notStrictEqual(openBtn.style.display, 'none', 'the switch is visible on a manager project section');
-    openBtn.dispatch('click');
+    assert.strictEqual(header.querySelector('[data-role="project-open"]'), null, 'the row carries no inline open-window button: opening lives in the menu');
+    const labels = pickHeaderMenuItem(harness, header, 'Mở dự án này');
     await flush();
-    assert.deepStrictEqual(JSON.parse(JSON.stringify(lastArgs(harness, 'openProject'))), ['p1'], 'the inline button switches to the project');
-    assert.strictEqual(header.getAttribute('aria-current'), 'true', 'the inline button does not change the selection');
-
-    pickHeaderMenuItem(harness, header, 'Mở dự án này');
-    await flush();
-    assert.strictEqual(harness.apiCallArgs.filter((entry) => entry.name === 'openProject').length, 2, 'the menu entry switches too');
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(lastArgs(harness, 'openProject'))), ['p1'], 'the menu entry switches to the project');
+    assert.strictEqual(labels[0], '1 terminal', 'the menu opens with the tab count the row no longer draws');
+    assert.strictEqual(harness.apiCallArgs.filter((entry) => entry.name === 'openProject').length, 1, 'the menu entry switches once');
     assert.strictEqual(header.getAttribute('aria-current'), 'true', 'the menu entry does not change the selection');
   });
 

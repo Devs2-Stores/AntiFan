@@ -18,7 +18,7 @@ export const RUN_CHANGES_MAX_FILES = 24;
 // A failed removal of an orphaned control dir is retried at most this often.
 export const RUN_CONTROL_PRUNE_RETRY_MS = 60_000;
 
-type RunChanges = { files: string[]; fileCount: number; blockedCount: number };
+type RunChanges = { files: string[]; fileCount: number };
 
 export interface TerminalRunStateFile {
   schema: 1;
@@ -622,7 +622,6 @@ export class RunStateService extends EventEmitter {
       const content = fs.readFileSync(logPath, 'utf8');
       const lines = content.split(/\r?\n/);
       const allowedFiles = new Set<string>();
-      let blockedCount = 0;
 
       for (const line of lines) {
         if (!line.trim()) continue;
@@ -631,12 +630,8 @@ export class RunStateService extends EventEmitter {
           if (!row || typeof row !== 'object') continue;
           if (row.runSeq !== runSeq) continue;
 
-          if (row.decision === 'allow') {
-            if (typeof row.path === 'string' && row.path.length > 0) {
-              allowedFiles.add(row.path);
-            }
-          } else {
-            blockedCount++;
+          if (row.decision === 'allow' && typeof row.path === 'string' && row.path.length > 0) {
+            allowedFiles.add(row.path);
           }
         } catch {
           // Torn lines tolerated
@@ -647,7 +642,6 @@ export class RunStateService extends EventEmitter {
       const result: RunChanges = {
         files: uniqueFiles.slice(0, RUN_CHANGES_MAX_FILES),
         fileCount: uniqueFiles.length,
-        blockedCount,
       };
       this.changesCache.set(key, { stamp, runSeq, result });
       return result;

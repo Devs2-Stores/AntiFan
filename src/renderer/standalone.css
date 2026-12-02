@@ -1601,7 +1601,7 @@ button {
      to 93px at 420 and 14px at 340. It leaves the terminal 200px while there is room for it, and
      below that splits 45/55 so neither pane vanishes. A 700px view still honors the full 140–400px
      drag range (100% - 205px is 471px there). */
-  grid-template-columns: minmax(0, min(var(--term-sidebar-w, 220px), max(45%, calc(100% - 205px)))) 5px minmax(0, 1fr);
+  grid-template-columns: minmax(0, min(var(--term-sidebar-w, 220px), max(45%, calc(100% - 205px)))) 13px minmax(0, 1fr);
   /* Row 2 is the per-project terminal tab strip over the terminal; the sidebar spans both. */
   grid-template-rows: auto auto minmax(0, 1fr);
   gap: 8px 0;
@@ -1652,6 +1652,67 @@ button {
   scrollbar-width: thin;
   scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
   padding: 0 4px 2px 8px;
+}
+
+/* One chrome row instead of two (owner Tài, 02/12/2026: "dẹp gọn vô, tối ưu vùng làm việc"): the
+   brand sits above the sidebar, the terminal tab strip beside it, and the header's icon cluster at
+   the strip's right end, so the terminal gains the header's ~45px. Narrow views keep the stacked
+   header, where one row could not hold the brand, the strip and the icon cluster together. */
+@media (min-width: 640px) {
+  .standalone.tabs-sidebar {
+    grid-template-columns: minmax(0, min(var(--term-sidebar-w, 220px), max(45%, calc(100% - 205px)))) 13px minmax(0, 1fr) auto;
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .standalone.tabs-sidebar > header {
+    display: contents;
+  }
+
+  .standalone.tabs-sidebar > header > .heading {
+    grid-column: 1;
+    grid-row: 1;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    padding-left: 2px;
+    /* The wordmark is sized against this cell, so it spans the sidebar column at any drag width. */
+    container-type: inline-size;
+  }
+
+  /* Gradient letters only (owner Tài: "màu gradient chữ thôi"): the stacked drop-shadow filter
+     read as a dark slab behind the word at this size. */
+  .standalone.tabs-sidebar > header .brand-wordmark,
+  .standalone.tabs-sidebar > header .brand-wordmark:hover {
+    font-size: clamp(14px, 17cqi, 34px);
+    letter-spacing: 0.16em;
+    filter: none;
+    transform: none;
+  }
+
+  /* The window title already says Terminal; at the default sidebar width the badge was clipped. */
+  .standalone.tabs-sidebar > header .brand-subtext {
+    display: none;
+  }
+
+  .standalone.tabs-sidebar > header > .header-actions {
+    grid-column: 4;
+    grid-row: 1;
+    padding-left: 8px;
+  }
+
+  .standalone.tabs-sidebar > .controls,
+  .standalone.tabs-sidebar > .tabs-sidebar-resizer {
+    grid-row: 2;
+  }
+
+  .standalone.tabs-sidebar > .terminal-tab-strip {
+    grid-row: 1;
+  }
+
+  .standalone.tabs-sidebar > #terminal {
+    grid-column: 3 / -1;
+    grid-row: 2;
+  }
 }
 
 .standalone.tabs-sidebar > .terminal-tab-strip > .terminal-tab-wrap {
@@ -1764,19 +1825,13 @@ body.is-strip-empty:not(.is-web-shown) #terminal::before {
 }
 
 /* In strip mode a project header selects the project instead of folding it, so the fold
-   arrow has nothing to say; the count tells how many terminals the strip will show. */
+   arrow has nothing to say. Its tab and run counts live in the header's right-click menu,
+   which keeps the row to a name and a status dot. */
 .standalone.tabs-sidebar #terminalTabs.is-strip-mode .terminal-tab-category-toggle {
   visibility: hidden;
 }
 
-.terminal-tab-category-count {
-  flex: 0 0 auto;
-  font-size: 10px;
-  color: #64748b;
-  font-variant-numeric: tabular-nums;
-}
-
-.terminal-tab-category-count:empty {
+.standalone.tabs-sidebar #terminalTabs.is-strip-mode .terminal-tab-category-run-counts {
   display: none;
 }
 
@@ -1795,9 +1850,12 @@ body.is-strip-empty:not(.is-web-shown) #terminal::before {
   position: absolute;
 }
 
+/* 13px gutter with the divider line centred: the sidebar sits 6px off the line on each side, the
+   same breathing room as the window's 12px right margin (owner Tài, 02/12/2026: "cách sidebar ra
+   xíu giống lề phải"). The whole gutter is the drag handle. */
 .standalone.tabs-sidebar .tabs-sidebar-resizer {
   position: relative;
-  width: 5px;
+  width: 13px;
   height: 100%;
   cursor: col-resize;
   user-select: none;
@@ -1809,7 +1867,7 @@ body.is-strip-empty:not(.is-web-shown) #terminal::before {
   position: absolute;
   top: 0;
   bottom: 0;
-  left: 2px;
+  left: 6px;
   width: 1px;
   background: rgba(255, 255, 255, 0.08);
   transition: background 0.15s ease;
@@ -3141,6 +3199,11 @@ body.is-strip-empty:not(.is-web-shown) #terminal::before {
 .standalone.tabs-sidebar .terminal-tab-category-header.is-project-group {
   flex-wrap: nowrap;
   gap: 6px;
+  /* Readable at a glance (owner Tài, 02/12/2026: "bị nhỏ quá khó nhìn", then "to quá, cân đối với
+     mấy chữ bên dưới"): one step above the 9.5px parent-folder captions, not a heading. */
+  padding: 5px 8px 4px;
+  font-size: 11px;
+  letter-spacing: 0.5px;
 }
 
 .standalone.tabs-sidebar .terminal-tab-category-header.is-project-group .terminal-tab-category-label {
@@ -3196,35 +3259,6 @@ body.is-strip-empty:not(.is-web-shown) #terminal::before {
 .standalone.tabs-sidebar .terminal-tab-category-header.is-project-group:hover .terminal-tab-project-star,
 .standalone.tabs-sidebar .terminal-tab-category-header.is-project-group:focus-within .terminal-tab-project-star {
   opacity: 1;
-}
-
-/* "Go to this project": always visible in the manager so reaching a project never needs
-   a hover hunt; brighter on hover/focus. */
-.standalone.tabs-sidebar .terminal-tab-project-open {
-  flex: 0 0 auto;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 20px;
-  padding: 0;
-  color: #7dd3fc;
-  background: rgba(56, 189, 248, 0.08);
-  border: 1px solid rgba(56, 189, 248, 0.3);
-  border-radius: 5px;
-  cursor: pointer;
-  transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
-}
-
-.standalone.tabs-sidebar .terminal-tab-project-open:hover {
-  color: #f1f5f9;
-  background: rgba(56, 189, 248, 0.22);
-  border-color: rgba(56, 189, 248, 0.6);
-}
-
-.standalone.tabs-sidebar .terminal-tab-project-open:focus-visible {
-  outline: 2px solid #38bdf8;
-  outline-offset: 1px;
 }
 
 /* Draggable project sections: grab cursor on the header body, a lifted source, and a

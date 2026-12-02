@@ -267,8 +267,22 @@
         'terminal-options.js',
         'standalone.js'
       ];
+      // A script that fails to load leaves the terminal area silently blank (seen when the
+      // shared node_modules lost @xterm/* on disk), so say which file is missing.
+      window.__antifanScriptLoadFailed = function(el) {
+        var bar = document.getElementById('scriptLoadFailure');
+        if (!bar) {
+          bar = document.createElement('div');
+          bar.id = 'scriptLoadFailure';
+          bar.setAttribute('role', 'alert');
+          bar.setAttribute('style', 'position:fixed;left:12px;right:12px;bottom:12px;z-index:2147483647;padding:10px 14px;border-radius:8px;border:1px solid rgba(248,113,113,0.55);background:rgba(69,10,10,0.96);color:#fecaca;font:13px/1.4 system-ui,sans-serif;white-space:pre-line;');
+          bar.textContent = 'Không tải được tệp giao diện terminal (thiếu trên đĩa). Cài lại node_modules (npm install) rồi bấm Ctrl+Alt+R.';
+          (document.body || document.documentElement).appendChild(bar);
+        }
+        bar.textContent += '\n• ' + el.getAttribute('src');
+      };
       scripts.forEach(function(src) {
-        document.write('<script src="' + src + '"><\/script>');
+        document.write('<script src="' + src + '" onerror="window.__antifanScriptLoadFailed(this)"><\/script>');
       });
     })();
   </script>

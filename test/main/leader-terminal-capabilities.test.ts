@@ -191,8 +191,8 @@ describe('Leader scope of the terminal capabilities', () => {
       getActiveLease: () => lease,
     });
     // The default would read this machine's installed hooks (`~/.omp/agent/hooks`), so a case that does not
-    // care about hook drift must not depend on what happens to be installed.
-    registerTerminalCapabilities(catalogue, facade, ownership, { deliveryWaitMs: 150, installedHooksStale: () => [], ...deps });
+    // care about hook drift must not depend on what happens to be installed. Free memory likewise.
+    registerTerminalCapabilities(catalogue, facade, ownership, { deliveryWaitMs: 150, installedHooksStale: () => [], freeMemoryBytes: () => Number.MAX_SAFE_INTEGER, ...deps });
     return { rows, calls, catalogue };
   };
 
@@ -483,6 +483,42 @@ describe('Leader scope of the terminal capabilities', () => {
           (err: unknown) => err instanceof CapabilityError && err.code === 'EXECUTION_ERROR' && /FOLDER_INVALID/.test(err.message)
         );
         assert.strictEqual(LeaderRegistry.getInstance().workerOf('terminal-new'), undefined);
+      } finally {
+        release();
+      }
+    });
+
+    it('terminal.create paces Leader worker mints: a burst past the limit and a mint on low memory are refused with a retry time, and a failed placement gives its slot back', async () => {
+      LeaderRegistry.getInstance().setLeader('terminal-lead', true);
+      let next = 0;
+      let fail = false;
+      const release = registerLeaderPlacementPort({
+        placeTerminal: async (): Promise<LeaderPlacementResult> =>
+          fail ? { ok: false, reason: 'FOLDER_INVALID', message: 'not a directory' } : { ok: true, sessionId: `terminal-w${++next}`, ownerKey: 'project:p9' },
+      });
+      let clock = 1_000_000;
+      let free = 8 * 1024 ** 3;
+      try {
+        const { catalogue } = build(undefined, undefined, {}, { now: () => clock, freeMemoryBytes: () => free });
+        let calls = 0;
+        const create = () => catalogue.dispatch('terminal.create', { cwd: 'E:/Work/f1genz', name: `Row ${++calls}` }, ctx());
+        const limited = (reason: string) => (err: unknown): boolean =>
+          err instanceof CapabilityError && err.code === 'TERMINAL_LIMIT' && err.details?.reason === reason && err.details?.retryable === true && typeof err.details?.retryAfterMs === 'number';
+
+        fail = true;
+        await assert.rejects(create, (err: unknown) => err instanceof CapabilityError && err.code === 'EXECUTION_ERROR');
+        fail = false;
+        await Promise.all([create(), create(), create()]);
+        assert.strictEqual(next, 3, 'the failed placement used no slot, so three concurrent mints fit the burst');
+        await assert.rejects(create, limited('MINT_BURST'));
+        assert.strictEqual(next, 3, 'a refused mint places no terminal');
+
+        clock += 20_000;
+        free = 1024 ** 3;
+        await assert.rejects(create, limited('LOW_MEMORY'));
+        free = 8 * 1024 ** 3;
+        await create();
+        assert.strictEqual(next, 4, 'once the window has passed and memory is back, the next mint goes through');
       } finally {
         release();
       }

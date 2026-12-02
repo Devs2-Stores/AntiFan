@@ -222,12 +222,12 @@ describe('Renderer run cards', () => {
     seed(harness, [{ id: 's1', name: 'S1', state: 'running', ownerKey: 'project:proj-comnieu' }], 's1');
     harness.renderTabs();
     harness.emitRunCardState({ runs: [runningCard({
-      changes: { files: ['sections/header.liquid', 'assets/theme.css'], fileCount: 2, blockedCount: 1 },
+      changes: { files: ['sections/header.liquid', 'assets/theme.css'], fileCount: 2 },
     })] });
 
     const card = cardFor(harness, 's1');
     const summary = card.querySelector('.terminal-run-changes-summary');
-    assert.strictEqual(summary?.textContent, '2 file đã sửa · 1 bị chặn');
+    assert.strictEqual(summary?.textContent, '2 file đã sửa');
     const list = card.querySelector('.terminal-run-changes-list');
     assert.ok(list);
     assert.strictEqual(list.style.display, 'none', 'the file list starts collapsed');
@@ -244,7 +244,7 @@ describe('Renderer run cards', () => {
     const harness = await loadManager();
     seed(harness, [{ id: 's1', name: 'S1', state: 'running', ownerKey: 'project:proj-comnieu' }], 's1');
     harness.renderTabs();
-    harness.emitRunCardState({ runs: [runningCard({ changes: { files: [], fileCount: 0, blockedCount: 0 } })] });
+    harness.emitRunCardState({ runs: [runningCard({ changes: { files: [], fileCount: 0 } })] });
     assert.strictEqual(cardFor(harness, 's1').querySelector('.terminal-run-changes'), null);
   });
 

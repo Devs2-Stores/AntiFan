@@ -58,7 +58,7 @@ interface RunCardLike {
   capsuleId?: string;
   viewOnly: boolean;
   controlPlane?: { runId: string; attemptId?: string; backendId: string };
-  changes?: { files: string[]; fileCount: number; blockedCount: number };
+  changes?: { files: string[]; fileCount: number };
 }
 
 interface RunStateServiceConstructor {
@@ -71,7 +71,7 @@ interface RunStateServiceConstructor {
     removeListener(event: string, listener: () => void): unknown;
     getRunsSync(): RunCardLike[];
     runCardsForWindow(runs: RunCardLike[], senderId?: string | number): RunCardLike[];
-    readChanges(cwd?: string, ompSessionId?: string, runSeq?: number): { files: string[]; fileCount: number; blockedCount: number } | undefined;
+    readChanges(cwd?: string, ompSessionId?: string, runSeq?: number): { files: string[]; fileCount: number } | undefined;
     pruneSync(): void;
     syncBriefsSync(explicitSessions?: unknown[]): void;
   };
@@ -471,7 +471,6 @@ describe('RunStateService Suite', () => {
     assert.ok(changes, 'changes should be present for readable log');
     assert.strictEqual(changes.files.length, 24, 'files list must be capped at 24');
     assert.strictEqual(changes.fileCount, 30, 'fileCount must be total deduped allowed files (30)');
-    assert.strictEqual(changes.blockedCount, 4, 'refused rows must count into blockedCount (4)');
 
     // Ensure refused paths are NOT in files
     assert.strictEqual(changes.files.includes('src/blocked-1.ts'), false);

@@ -71,8 +71,8 @@ describe('Renderer terminal tab strip', () => {
     assert.ok(harness.tabsRoot.classList.contains('is-strip-mode'));
     assert.strictEqual(harness.tabStrip.querySelector('.terminal-tab-strip-project'), null, 'the sidebar header names the project, not the strip');
     assert.ok(harness.tabStrip.querySelector('.terminal-tab-strip-add'), 'and ends in the "+" button');
-    assert.strictEqual(header(harness, 'project:pa').querySelector('.terminal-tab-category-count')?.textContent, '2', 'the split pane is not counted');
-    assert.strictEqual(header(harness, 'project:pb').querySelector('.terminal-tab-category-count')?.textContent, '1');
+    assert.strictEqual(header(harness, 'project:pa').getAttribute('data-tab-count'), '2', 'the split pane is not counted');
+    assert.strictEqual(header(harness, 'project:pb').getAttribute('data-tab-count'), '1');
     assert.strictEqual(header(harness, 'project:pa').classList.contains('is-strip-selected'), true);
     assert.strictEqual(header(harness, 'project:pb').classList.contains('is-strip-selected'), false);
   });
@@ -164,8 +164,8 @@ describe('Renderer terminal tab strip', () => {
     ], 'L1');
 
     assert.deepStrictEqual(stripIds(harness), ['L1', 'W1'], 'the worker is a tab of its Leader\'s project');
-    assert.strictEqual(header(harness, 'project:pa').querySelector('.terminal-tab-category-count')?.textContent, '2');
-    assert.strictEqual(header(harness, 'project:pb').querySelector('.terminal-tab-category-count')?.textContent, '1');
+    assert.strictEqual(header(harness, 'project:pa').getAttribute('data-tab-count'), '2');
+    assert.strictEqual(header(harness, 'project:pb').getAttribute('data-tab-count'), '1');
   });
 
   it('keeps the project on screen while the active id belongs to no drawn tab', async () => {

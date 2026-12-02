@@ -837,12 +837,21 @@ function isSidebarReorderFrozen() {
   return sidebarPointerInside || Boolean(pointerProjectDrag) || Boolean(pointerTabDrag) || Boolean(dragSourceSessionId);
 }
 
+/**
+ * A section is held awake only by a running terminal tab. A split pane is part of the tab it
+ * splits, so a pane on its own (its base already closed, the pane not yet reaped) is no
+ * terminal the user can open: a project left with nothing but such a pane is asleep.
+ */
+function isAwakeTabRow(s) {
+  return Boolean(s && s.state === 'running' && !s.splitOf);
+}
+
 /** Every manager section a row can land in: a project, or the folder/capsule fallback of a
  *  row Main cannot attribute to a project. All of them move with the awake partition. */
 function awakeProjectKeys(groups) {
   const keys = new Set();
   for (const g of groups) {
-    if (isDerivedGroupKey(g.key) && g.items.some((s) => s && s.state === 'running')) keys.add(g.key);
+    if (isDerivedGroupKey(g.key) && g.items.some(isAwakeTabRow)) keys.add(g.key);
   }
   return keys;
 }
@@ -3466,12 +3475,99 @@ function openTerminalLinkFromPane(currentSessionId, uri) {
     });
 }
 
-function attachWebLinksAddon(term, currentSessionId) {
+/**
+ * Open a terminal URL in the user's installed Google Chrome (own profile and logins) through
+ * Main. A refusal (no Chrome on the machine, a non-http URL) is said out loud, never swapped
+ * for an AntiFan tab the user did not choose.
+ */
+function openTerminalLinkInChrome(uri) {
+  if (!uri) return;
+  if (typeof api?.openLinkInChrome !== 'function') {
+    showTerminalNotice('Không mở được liên kết: preload thiếu openLinkInChrome');
+    return;
+  }
+  Promise.resolve()
+    .then(() => api.openLinkInChrome(uri))
+    .then((result) => {
+      if (!result || result.ok !== true) {
+        showTerminalNotice(
+          (result && typeof result.message === 'string' && result.message)
+            || 'Không mở được liên kết bằng Chrome'
+        );
+      }
+    })
+    .catch((err) => {
+      showTerminalNotice(`Không mở được liên kết bằng Chrome: ${bridgeErrorText(err)}`);
+    });
+}
+
+let terminalLinkChooserEl = null;
+
+function hideTerminalLinkChooser() {
+  if (terminalLinkChooserEl) terminalLinkChooserEl.style.display = 'none';
+}
+
+/**
+ * Every link clicked in a terminal asks where to open: an AntiFan tab in the project window
+ * that owns the session, or the user's real Chrome. The menu sits at the click; Escape, a click
+ * elsewhere or leaving the window dismisses it and opens nothing.
+ */
+function showTerminalLinkChooser(event, currentSessionId, uri) {
+  if (!uri) return;
+  if (!terminalLinkChooserEl) {
+    terminalLinkChooserEl = document.createElement('div');
+    terminalLinkChooserEl.id = 'terminalLinkChooser';
+    terminalLinkChooserEl.className = 'tab-context-menu';
+    terminalLinkChooserEl.setAttribute('role', 'menu');
+    document.body.appendChild(terminalLinkChooserEl);
+    document.addEventListener('mousedown', (ev) => {
+      if (terminalLinkChooserEl && !terminalLinkChooserEl.contains(ev.target)) hideTerminalLinkChooser();
+    });
+    document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') hideTerminalLinkChooser(); });
+    window.addEventListener('blur', hideTerminalLinkChooser);
+  }
+  const menu = terminalLinkChooserEl;
+  while (menu.firstChild) menu.removeChild(menu.firstChild);
+  const choices = [
+    { choice: 'antifan', label: 'Mở bằng AntiFan', run: () => openTerminalLinkFromPane(currentSessionId, uri) },
+    { choice: 'chrome', label: 'Mở bằng Chrome', run: () => openTerminalLinkInChrome(uri) },
+  ];
+  for (const item of choices) {
+    const row = document.createElement('div');
+    row.className = 'context-item';
+    row.setAttribute('role', 'menuitem');
+    row.setAttribute('data-choice', item.choice);
+    row.textContent = item.label;
+    row.title = uri;
+    row.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      hideTerminalLinkChooser();
+      item.run();
+    });
+    menu.appendChild(row);
+  }
+  menu.style.display = 'flex';
+  const clientX = event && typeof event.clientX === 'number' ? event.clientX : 10;
+  const clientY = event && typeof event.clientY === 'number' ? event.clientY : 10;
+  const x = Math.min(clientX, window.innerWidth - (menu.offsetWidth || 0) - 10);
+  const y = Math.min(clientY, window.innerHeight - (menu.offsetHeight || 0) - 10);
+  menu.style.left = `${Math.max(10, x)}px`;
+  menu.style.top = `${Math.max(10, y)}px`;
+}
+
+/**
+ * Both kinds of terminal link go through the chooser: plain URLs the web-links addon detects,
+ * and OSC 8 hyperlinks an agent prints. The latter otherwise fall to xterm's built-in handler,
+ * which raises a native "This link could potentially be dangerous" confirm and opens the URL
+ * in whatever window has focus.
+ */
+function attachTerminalLinkHandlers(term, currentSessionId) {
+  const choose = (event, uri) => showTerminalLinkChooser(event, currentSessionId, uri);
+  term.options.linkHandler = { activate: choose, allowNonHttpProtocols: false };
   try {
     const Ctor = window.WebLinksAddon?.WebLinksAddon || globalThis.WebLinksAddon?.WebLinksAddon;
     if (typeof Ctor === 'function') {
-      const linkHandler = (_event, uri) => openTerminalLinkFromPane(currentSessionId, uri);
-      const addon = new Ctor(linkHandler);
+      const addon = new Ctor(choose);
       term.loadAddon(addon);
       return addon;
     }
@@ -4640,7 +4736,7 @@ function getOrCreateTerminalPane(sessionId, snapshot, snapshotSeq = 0, isAuthori
   sTerm.loadAddon(sFit);
   sTerm.open(paneEl);
   // The WebGL renderer is attached once the pool item exists (setPaneWebgl below).
-  const webLinksAddon = attachWebLinksAddon(sTerm, () => sessionId);
+  const webLinksAddon = attachTerminalLinkHandlers(sTerm, () => sessionId);
   const fileLinksProvider = attachFileLinksProvider(sTerm, () => sessionId);
   setupTerminalClipboard(sTerm);
 
@@ -5547,7 +5643,11 @@ function ensureSplitRegion() {
   splitRowEl.id = 'terminal-split';
   splitDividerEl = document.createElement('div');
   splitDividerEl.id = 'terminal-divider';
-  container.append(mainPane, splitDividerEl, splitRowEl);
+  // The main pane is normally already the container's first child and must stay put: appending it
+  // again detaches and re-inserts it, which blurs the xterm the user is typing in (an agent's first
+  // split under the user's tab took the keyboard that way). It is placed only when it is elsewhere.
+  if (mainPane.parentNode !== container) container.prepend(mainPane);
+  container.append(splitDividerEl, splitRowEl);
 }
 
 /**
@@ -5641,7 +5741,7 @@ function mountSplit(sessionId, snapshot = undefined, snapshotSeq = undefined, fo
   layoutSplitRow();
   term.open(hostEl);
   setPaneWebgl(pane, true);
-  pane.webLinksAddon = attachWebLinksAddon(term, () => sessionId);
+  pane.webLinksAddon = attachTerminalLinkHandlers(term, () => sessionId);
   pane.fileLinksProvider = attachFileLinksProvider(term, () => sessionId);
   setupTerminalClipboard(term);
 
@@ -7768,7 +7868,7 @@ function applyRunCardToWrap(wrap, sessionId) {
     card.state, card.stale ? 'stale' : 'fresh', card.mode || 'unset',
     card.lastTool || '', card.promptHead || '', card.capsuleId || '',
     card.viewOnly ? 'view' : 'operate',
-    card.changes ? `${card.changes.fileCount}/${card.changes.blockedCount}/${card.changes.files.join('|')}` : '',
+    card.changes ? `${card.changes.fileCount}/${card.changes.files.join('|')}` : '',
     card.lastEventAt || 0,
   ].join('~');
   if (!cardEl || cardEl.getAttribute('data-run-sig') !== sig) {
@@ -7795,7 +7895,7 @@ function buildRunCard(card, sessionId) {
     card.state, card.stale ? 'stale' : 'fresh', card.mode || 'unset',
     card.lastTool || '', card.promptHead || '', card.capsuleId || '',
     card.viewOnly ? 'view' : 'operate',
-    card.changes ? `${card.changes.fileCount}/${card.changes.blockedCount}/${card.changes.files.join('|')}` : '',
+    card.changes ? `${card.changes.fileCount}/${card.changes.files.join('|')}` : '',
     card.lastEventAt || 0,
   ].join('~'));
   if (typeof card.promptHead === 'string' && card.promptHead) {
@@ -7870,16 +7970,13 @@ function buildRunCard(card, sessionId) {
   }
 
   const changes = card.changes && typeof card.changes === 'object' ? card.changes : null;
-  if (changes && (changes.fileCount > 0 || changes.blockedCount > 0)) {
+  if (changes && changes.fileCount > 0) {
     const footer = document.createElement('div');
     footer.className = 'terminal-run-changes';
     const summary = document.createElement('button');
     summary.type = 'button';
     summary.className = 'terminal-run-changes-summary';
-    const parts = [];
-    if (changes.fileCount > 0) parts.push(`${changes.fileCount} file đã sửa`);
-    if (changes.blockedCount > 0) parts.push(`${changes.blockedCount} bị chặn`);
-    summary.textContent = parts.join(' · ');
+    summary.textContent = `${changes.fileCount} file đã sửa`;
     const list = document.createElement('div');
     list.className = 'terminal-run-changes-list';
     list.style.display = 'none';
@@ -8782,10 +8879,7 @@ function ensureCategoryHeader(group) {
       if (key) showCategoryMenu(key, menu);
     };
 
-    // Terminal count: drawn while the sidebar lists projects only (the strip holds the tabs).
-    const count = document.createElement('span');
-    count.className = 'terminal-tab-category-count';
-    header.append(toggle, star, label, count);
+    header.append(toggle, star, label);
     if (isDerivedGroup) header.addEventListener('contextmenu', (e) => showProjectHeaderMenu(e, header));
     if (isFolderLikeGroup(group)) {
       // Live run-state counts for the section: a span `renderTabs` fills and the run-card
@@ -8801,8 +8895,8 @@ function ensureCategoryHeader(group) {
     }
     if (isDerivedGroup) {
       // Indicators only: star and colour are read-outs of the project's appearance. Writing
-      // them, like every other project action, lives in the header's right-click menu - except
-      // opening the project's own window, the one action used often enough to sit inline.
+      // them, like every other project action (opening its window too), lives in the
+      // header's right-click menu, so the narrow sidebar row is the name and its status dot.
       const projectStar = document.createElement('span');
       projectStar.className = 'terminal-tab-project-star';
       projectStar.setAttribute('data-role', 'project-star');
@@ -8818,21 +8912,7 @@ function ensureCategoryHeader(group) {
         const projectId = header.getAttribute('data-project-id') || '';
         if (projectId) void writeProjectAppearance(projectId, { color: projectColor.value });
       });
-      // Shown only on a manager project section (see the refresh below).
-      const projectOpen = document.createElement('button');
-      projectOpen.type = 'button';
-      projectOpen.className = 'terminal-tab-project-open';
-      projectOpen.setAttribute('data-role', 'project-open');
-      projectOpen.textContent = '↗';
-      projectOpen.title = 'Mở cửa sổ của dự án này';
-      projectOpen.setAttribute('aria-label', 'Mở cửa sổ của dự án này');
-      // `stopPropagation` so the switch never also collapses the section underneath it.
-      projectOpen.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const projectId = header.getAttribute('data-project-id') || '';
-        if (projectId) openProjectWindow(projectId);
-      });
-      header.append(projectColor, projectStar, projectOpen);
+      header.append(projectColor, projectStar);
     }
     if (canManage) header.append(rename, menu);
     header.addEventListener('click', (e) => {
@@ -8923,11 +9003,9 @@ function ensureCategoryHeader(group) {
   header.classList.toggle('is-project-group', group.kind === 'project');
   header.classList.toggle('is-awake-promoted', group.promoted === true);
   header.setAttribute('data-group-kind', group.kind === 'capsule' || group.kind === 'folder' || group.kind === 'project' || group.kind === 'shell' ? group.kind : 'category');
-  const countEl = header.querySelector('.terminal-tab-category-count');
-  if (countEl) {
-    const countText = tabStripActive ? String(group.items.filter((s) => s && !s.splitOf).length) : '';
-    if (countEl.textContent !== countText) countEl.textContent = countText;
-  }
+  // The tab count the strip will show; the right-click menu reads it instead of the row drawing it.
+  if (tabStripActive) header.setAttribute('data-tab-count', String(group.items.filter((s) => s && !s.splitOf).length));
+  else header.removeAttribute('data-tab-count');
   header.classList.toggle('is-strip-selected', tabStripActive && group.key === stripShownGroupKey);
   // A project section is only ordered among the sections of its own parent block.
   if (group.parentKey) header.setAttribute('data-parent-key', group.parentKey);
@@ -8978,11 +9056,8 @@ function ensureCategoryHeader(group) {
     const shown = groupAppearance.color || '#64748b';
     if (projectColorInput.value !== shown) projectColorInput.value = shown;
   }
-  // The shared manager lists every project; the open button is how a user goes to one.
-  // The same manager is the only surface that lets a project section be dragged into place.
+  // Only the shared manager lets a project section be dragged into place.
   const inManagerProject = group.kind === 'project' && Boolean(groupProjectId) && isSharedManagerShell();
-  const projectOpenBtn = header.querySelector('[data-role="project-open"]');
-  if (projectOpenBtn) projectOpenBtn.style.display = inManagerProject && typeof api?.openProject === 'function' ? '' : 'none';
   header.classList.toggle('is-project-draggable', inManagerProject);
 
   // While a filter is applied every surviving group is shown open: a collapsed group
@@ -9246,10 +9321,10 @@ function projectIdsForFolderPath(folderPath) {
 }
 
 /**
- * The project section's action menu (right-click). Everything the header used to carry as
- * inline buttons — new terminal, Space, brief, star, colour, open, remove — lives here so
- * the header stays a name and a count. Targets are read from the header's live attributes:
- * the element is reused across renders while its group object is rebuilt.
+ * The project section's action menu (right-click). Everything the header used to carry inline
+ * (counts, new terminal, Space, brief, star, colour, open, remove) lives here so the header
+ * stays a name and a status dot. Targets are read from the header's live attributes: the
+ * element is reused across renders while its group object is rebuilt.
  */
 function showProjectHeaderMenu(e, header) {
   e.preventDefault();
@@ -9275,6 +9350,11 @@ function showProjectHeaderMenu(e, header) {
   if (!projectId && folderProjectIds.length === 1) projectId = folderProjectIds[0];
   const starred = Boolean(projectId && (projectAppearance.get(projectId) || {}).starred);
   const items = [];
+  // A read-out, not an action: how many tabs the strip shows and what their runs are doing.
+  const tabCount = header.getAttribute('data-tab-count') || '';
+  const runText = (header.querySelector('.terminal-tab-category-run-counts') || {}).textContent || '';
+  const summary = [tabCount ? `${tabCount} terminal` : '', runText].filter(Boolean).join(' · ');
+  if (summary) items.push({ info: true, label: summary }, { divider: true });
   if (folderPath && typeof api?.newTerminalInFolder === 'function') {
     items.push({ label: 'Terminal mới trong thư mục này', run: () => createTerminalInFolder(folderPath) });
   }
@@ -9329,9 +9409,14 @@ function showProjectHeaderMenu(e, header) {
       continue;
     }
     const row = document.createElement('div');
-    row.className = `context-item${item.danger ? ' danger' : ''}`;
+    row.className = `context-item${item.danger ? ' danger' : ''}${item.info ? ' is-disabled context-info' : ''}`;
     row.setAttribute('role', 'menuitem');
     row.textContent = item.label;
+    if (item.info) {
+      row.setAttribute('aria-disabled', 'true');
+      menu.appendChild(row);
+      continue;
+    }
     row.addEventListener('click', (ev) => {
       ev.stopPropagation();
       hideProjectHeaderMenu();
@@ -10114,7 +10199,7 @@ function renderTabs() {
       if (!isDerivedGroupKey(g.key) || !g.items.length) continue;
       // The section holding the tab the user is looking at never folds over it.
       if (g.items.some((s) => s.id === activeId)) continue;
-      if (g.items.every((s) => s.state === 'sleeping')) idleGroupKeys.add(g.key);
+      if (g.items.every((s) => s.state === 'sleeping' || s.splitOf)) idleGroupKeys.add(g.key);
     }
   }
   for (const key of Array.from(expandedIdleGroups)) {

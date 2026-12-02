@@ -93,7 +93,7 @@ describe('Terminal Process Tree Kill & Web Links Addon Contracts', () => {
 
     // The addon is loaded through the document.write script injector (same
     // mechanism as all other xterm entry points), and wired to the terminal by
-    // standalone.js `attachWebLinksAddon`. Assert the loader references it.
+    // standalone.js `attachTerminalLinkHandlers`. Assert the loader references it.
     assert.match(
       htmlContent,
       /@xterm\/addon-web-links\/lib\/addon-web-links\.js/,
@@ -110,7 +110,7 @@ describe('Terminal Process Tree Kill & Web Links Addon Contracts', () => {
     assert.match(preloadContent, /openExternal:\s*\(url\?:\s*string\)\s*=>\s*ipcRenderer\.invoke\('antifan:toolbar:open-external',\s*url\)/);
   });
 
-  // Hyperlink routing (attachWebLinksAddon and its createTab/openExternal precedence) is covered
+  // Hyperlink routing (attachTerminalLinkHandlers and its AntiFan/Chrome chooser) is covered
   // behaviourally in test/renderer/terminal-split-behaviour.test.ts, which drives the shipped
   // handler. Pane disposal is covered by the split lifecycle cases in the same suite.
 });

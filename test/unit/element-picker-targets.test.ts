@@ -9,13 +9,13 @@ const groupedSessions = [
 ];
 
 describe('buildAnnotationTargetMenu', () => {
-  it('puts the auto resolver option first and groups sessions by folderKey', () => {
+  it('offers no auto entry and groups sessions by folderKey', () => {
     const menu = buildAnnotationTargetMenu(groupedSessions, undefined);
-    assert.deepEqual(
-      menu.options.map((o) => o.value),
-      ['auto'],
+    assert.deepEqual(menu.options, [], 'every session here carries a folder, so nothing is flat');
+    assert.ok(
+      [...menu.options, ...menu.groups.flatMap((g) => g.options)].every((o) => o.value !== 'auto'),
+      'the URL-routed auto entry is gone',
     );
-    assert.equal(menu.options[0]!.label, 'Tự động (theo site URL)');
     assert.equal(menu.groups.length, 2);
     assert.deepEqual(
       menu.groups.map((g) => g.label),
@@ -54,25 +54,25 @@ describe('buildAnnotationTargetMenu', () => {
     assert.equal(menu.groups.length, 0, 'no optgroups when folder fields are absent');
     assert.deepEqual(
       menu.options.map((o) => o.value),
-      ['auto', 's-1', 's-2'],
-      'single ungrouped list after auto',
+      ['s-1', 's-2'],
+      'single ungrouped list',
     );
     assert.deepEqual(
-      menu.options.slice(1).map((o) => o.label),
+      menu.options.map((o) => o.label),
       ['Terminal 1', 'Terminal 2'],
       'labels fall back to the persisted name',
     );
-    assert.equal(menu.selectedValue, 'auto');
+    assert.equal(menu.selectedValue, 's-1', 'without a choice or an active terminal, the first running one is selected');
   });
 
-  it('treats a stale or cross-tab choice as auto', () => {
-    for (const requestedId of ['deleted-session', '', undefined, 42, null]) {
-      const menu = buildAnnotationTargetMenu(groupedSessions, requestedId);
-      assert.equal(menu.selectedValue, 'auto');
-      assert.equal(menu.options[0]!.selected, true);
+  it('replaces a stale or absent choice with the window-active terminal, else the first running one', () => {
+    for (const requestedId of ['deleted-session', '', undefined, 42, null, 'auto']) {
+      assert.equal(buildAnnotationTargetMenu(groupedSessions, requestedId, 's-b1').selectedValue, 's-b1');
+      assert.equal(buildAnnotationTargetMenu(groupedSessions, requestedId, 'gone').selectedValue, 's-a1');
     }
-    // 'auto' is itself a valid persisted choice and must round-trip.
-    assert.equal(buildAnnotationTargetMenu(groupedSessions, 'auto').selectedValue, 'auto');
+    assert.equal(buildAnnotationTargetMenu(groupedSessions, 's-a2', 's-b1').selectedValue, 's-a2', "the tab's own choice wins");
+    const parked = groupedSessions.map((s) => ({ ...s, state: 'sleeping' }));
+    assert.equal(buildAnnotationTargetMenu(parked, undefined, 's-a1').selectedValue, '', 'nothing running selects nothing');
   });
 
   it('keeps folder-less sessions flat while grouped ones form optgroups', () => {
@@ -87,9 +87,9 @@ describe('buildAnnotationTargetMenu', () => {
     assert.equal(menu.groups.length, 2);
     assert.deepEqual(
       menu.options.map((o) => o.value),
-      ['auto', 's-lone'],
+      ['s-lone'],
     );
     assert.equal(menu.selectedValue, 's-lone');
-    assert.equal(menu.options[1]!.selected, true);
+    assert.equal(menu.options[0]!.selected, true);
   });
 });

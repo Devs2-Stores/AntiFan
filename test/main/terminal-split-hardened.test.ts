@@ -170,6 +170,8 @@ describe('Terminal Split Hardened 10-Round Verification Suite', () => {
     const p2 = tm.createSession();
     const sp = tm.createSplitSession(p2);
     assert.ok(sp);
+    // A mint is not a selection: kill() acts on the active row, so the row is selected first.
+    assert.strictEqual(tm.switchSession(p2), true);
     assert.strictEqual(tm.getActiveSessionId(), p2);
 
     // Kill active session

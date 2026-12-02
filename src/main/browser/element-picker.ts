@@ -6,9 +6,8 @@
 
 /**
  * One "Gửi tới" option in the annotation target select. `value` is a terminal
- * session id, or the literal 'auto' resolver entry (route by site URL).
- * `disabled` marks a parked (sleeping/exited) terminal: shown for visibility,
- * never a deliverable target.
+ * session id. `disabled` marks a parked (sleeping/exited) terminal: shown for
+ * visibility, never a deliverable target.
  */
 export interface AnnotationTargetOption {
   value: string;
@@ -18,16 +17,16 @@ export interface AnnotationTargetOption {
 }
 
 /**
- * Grouped annotation target menu: 'auto' plus folder-less sessions as flat
- * options (first-seen order), then one optgroup per canonical folder (groups
- * ordered by first appearance of each folder). Sessions whose projection lacks
- * `folderKey` degrade to the flat list, so the select stays a single ungrouped
- * menu when folder fields are absent.
+ * Grouped annotation target menu: folder-less sessions as flat options
+ * (first-seen order), then one optgroup per canonical folder (groups ordered by
+ * first appearance of each folder). Sessions whose projection lacks `folderKey`
+ * degrade to the flat list, so the select stays a single ungrouped menu when
+ * folder fields are absent.
  */
 export interface AnnotationTargetMenu {
-  /** Resolved select value: the tab's own persisted choice, else 'auto'. */
+  /** Resolved select value: the tab's own choice, else the window's active terminal, else the first running one; '' when none runs. */
   selectedValue: string;
-  /** Flat options: 'auto' first, then sessions without a folderKey. */
+  /** Flat options: sessions without a folderKey. */
   options: AnnotationTargetOption[];
   groups: Array<{ label: string; options: AnnotationTargetOption[] }>;
   /** Running, non-split rows — the only values a pick may legitimately dispatch to. */
@@ -39,10 +38,12 @@ export interface AnnotationTargetMenu {
  * self-contained on purpose: the same declaration is unit-tested in Node and
  * injected into the page by interpolating `buildAnnotationTargetMenu.toString()`
  * into ELEMENT_PICKER_SCRIPT, so the body must never reference module scope.
- * `requestedId` is the tab's own persisted choice; a stale or absent value
- * resolves to 'auto' — no other selection memory exists.
+ * `requestedId` is the tab's own persisted choice and `fallbackId` the window's
+ * active terminal. There is no URL-routed "auto" entry: the web tab lives inside
+ * its project, so the rows offered here are already that project's terminals,
+ * and a pick always names one of them.
  */
-export function buildAnnotationTargetMenu(sessions: unknown, requestedId: unknown): AnnotationTargetMenu {
+export function buildAnnotationTargetMenu(sessions: unknown, requestedId: unknown, fallbackId?: unknown): AnnotationTargetMenu {
   interface TargetRow {
     id: string;
     name?: string;
@@ -78,12 +79,11 @@ export function buildAnnotationTargetMenu(sessions: unknown, requestedId: unknow
   // target — a row without a live shell can only respawn a bare prompt, which
   // is exactly where a queued prompt used to vanish.
   const deliverableIds = list.filter((s) => s.state === undefined || s.state === 'running').map((s) => s.id);
-  const selected = typeof requestedId === 'string' && requestedId && (requestedId === 'auto' || deliverableIds.includes(requestedId))
+  const isDeliverable = (id: unknown): id is string => typeof id === 'string' && id !== '' && deliverableIds.includes(id);
+  const selected = isDeliverable(requestedId)
     ? requestedId
-    : 'auto';
-  const options: AnnotationTargetOption[] = [
-    { value: 'auto', label: 'Tự động (theo site URL)', selected: selected === 'auto' },
-  ];
+    : isDeliverable(fallbackId) ? fallbackId : (deliverableIds[0] ?? '');
+  const options: AnnotationTargetOption[] = [];
   const groups: Array<{ label: string; options: AnnotationTargetOption[] }> = [];
   const groupIndex = new Map<string, { label: string; options: AnnotationTargetOption[] }>();
   for (const s of list) {
@@ -1048,7 +1048,7 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
 
     let hasSendTarget = false;
     if (termContext.sessions && termContext.sessions.length > 0) {
-      const targetMenu = buildAnnotationTargetMenu(termContext.sessions, rememberedSessionId);
+      const targetMenu = buildAnnotationTargetMenu(termContext.sessions, rememberedSessionId, termContext.selectedSessionId);
       const preferredSessionId = targetMenu.selectedValue;
       hasSendTarget = targetMenu.deliverableCount > 0;
 
@@ -1070,7 +1070,7 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
       termSelect.value = preferredSessionId;
       termContext.annotationSessionId = preferredSessionId;
       termSelect.addEventListener('change', () => {
-        const selectedSessionId = termSelect.value || 'auto';
+        const selectedSessionId = termSelect.value;
         termContext.annotationSessionId = selectedSessionId;
         window.__antifanTerminalContext = window.__antifanTerminalContext || {};
         window.__antifanTerminalContext.annotationSessionId = selectedSessionId;
@@ -1087,148 +1087,11 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
 
     termRow.appendChild(termLabel);
     termRow.appendChild(termSelect);
-    // Quick Action Chips row for skill routing
-    const chipRow = document.createElement('div');
-    chipRow.id = 'antifanChipRow';
-    chipRow.style.cssText = 'display:flex;align-items:center;gap:6px;padding:1px 0;width:100%;box-sizing:border-box;';
-
-    const VALID_MODES = ['direct', 'fast', 'core'];
-
-    let initialMode = 'direct';
-    if (typeof termContext.annotationMode === 'string' && VALID_MODES.includes(termContext.annotationMode)) {
-      initialMode = termContext.annotationMode;
-    } else {
-      try {
-        const storedMode = localStorage.getItem('antifan_annotation_mode');
-        if (storedMode && VALID_MODES.includes(storedMode)) initialMode = storedMode;
-      } catch {}
-    }
-
-    let activeActionChip = null;
+    // Prompts ship untagged, so the agent runs in its normal mode; the old
+    // Direct/Super-Fast/Core chips are gone (owner Tài, 02/12/2026: "bỏ 3 lựa
+    // chọn luôn đi"). A tag the user types by hand still reaches the agent.
     const QUEUE_PREFIX = '/queue ';
-    const DIRECT_TAG = '[⚡Direct-Edit]';
-    const CORE_TAG = '[🧠Core-Context]';
-    const SUPER_FAST_TAG = '[🚀Super-Fast]';
-
-    const actionChips = [
-      { id: 'direct', mode: 'direct', label: '⚡ Direct Edit', tag: DIRECT_TAG, title: 'Sửa trực tiếp, bỏ qua tra Core context (anti-direct) — mặc định bật' },
-      { id: 'fast', mode: 'fast', label: '🚀 Super-Fast', tag: SUPER_FAST_TAG, title: 'Chỉ sửa file trong theme: không shell, không browser/MCP — chế độ nhanh nhất' },
-      { id: 'core', mode: 'core', label: '🧠 Core Context', tag: CORE_TAG, title: 'Tra Core context (claims + history)' },
-    ];
-
-    // Core input kept for accessibility & test backward compatibility
-    const coreTick = document.createElement('label');
-    coreTick.id = 'antifanCoreTick';
-    coreTick.style.cssText = 'display:none;';
-    const coreTickInput = document.createElement('input');
-    coreTickInput.type = 'checkbox';
-    coreTickInput.id = 'antifanCoreTickInput';
-    coreTickInput.checked = initialMode === 'core';
-    coreTick.appendChild(coreTickInput);
-
-    const chipButtons = {};
-    const MODE_TAGS = { direct: DIRECT_TAG, core: CORE_TAG, fast: SUPER_FAST_TAG };
-    let mode = initialMode;
-    const persistAnnotationPrefs = (nextMode) => {
-      window.__antifanTerminalContext = window.__antifanTerminalContext || {};
-      window.__antifanTerminalContext.annotationMode = nextMode;
-      delete window.__antifanTerminalContext.annotationActionChip;
-      try { localStorage.setItem('antifan_annotation_mode', nextMode); } catch {}
-      try { localStorage.removeItem('antifan_annotation_action_chip'); } catch {}
-    };
-    const setMode = (next) => {
-      mode = next;
-      coreTickInput.checked = next === 'core';
-      persistAnnotationPrefs(mode);
-    };
-    const applyChipState = () => {
-      actionChips.forEach((c) => {
-        const btn = chipButtons[c.id];
-        if (!btn) return;
-        const isOn = mode === c.mode;
-        if (isOn) {
-          if (c.id === 'fast') {
-            btn.style.background = 'rgba(249,115,22,0.18)';
-            btn.style.color = '#fb923c';
-            btn.style.borderColor = 'rgba(249,115,22,0.55)';
-            btn.style.boxShadow = '0 0 10px rgba(249,115,22,0.15)';
-          } else if (c.id === 'core') {
-            btn.style.background = 'rgba(168,85,247,0.18)';
-            btn.style.color = '#c084fc';
-            btn.style.borderColor = 'rgba(168,85,247,0.55)';
-            btn.style.boxShadow = '0 0 10px rgba(168,85,247,0.15)';
-          } else {
-            btn.style.background = 'rgba(14,165,233,0.18)';
-            btn.style.color = '#38bdf8';
-            btn.style.borderColor = 'rgba(56,189,248,0.55)';
-            btn.style.boxShadow = '0 0 10px rgba(56,189,248,0.15)';
-          }
-          btn.style.fontWeight = '600';
-        } else {
-          btn.style.background = 'rgba(15,23,42,0.6)';
-          btn.style.color = '#94a3b8';
-          btn.style.borderColor = 'rgba(255,255,255,0.08)';
-          btn.style.boxShadow = 'none';
-          btn.style.fontWeight = '500';
-        }
-      });
-      coreTickInput.checked = mode === 'core';
-      hardenInline(modal);
-    };
-    const stripManagedTags = () => {
-      let body = textarea.value.replace(/^(\\s*\\/queue\\b\\s*)+/gi, '');
-      actionChips.forEach((c) => {
-        body = body.split(c.tag).join('');
-      });
-      // Also strip legacy action tags if present
-      body = body.split('[🎨Theme-Fix]').join('').split('[🚀PageSpeed]').join('');
-      return body.replace(/\\s+/g, ' ').trim();
-    };
-    const buildUserComment = (bodyOverride) => {
-      const body = bodyOverride === undefined ? stripManagedTags() : String(bodyOverride).trim();
-      const tag = MODE_TAGS[mode] || DIRECT_TAG;
-      return QUEUE_PREFIX + tag + ' ' + body;
-    };
-    const syncPromptTags = () => {
-      textarea.value = buildUserComment();
-      applyChipState();
-    };
-
-    actionChips.forEach((c) => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.id = 'antifanChip-' + c.id;
-      btn.textContent = c.label;
-      btn.title = c.title;
-      btn.style.cssText = 'flex:1;display:inline-flex;align-items:center;justify-content:center;gap:4px;background:rgba(15,23,42,0.6);color:#94a3b8;border:1px solid rgba(255,255,255,0.08);border-radius:7px;padding:5px 8px;font-size:11px;font-weight:500;cursor:pointer;white-space:nowrap;transition:all 0.18s ease;text-align:center;box-sizing:border-box;';
-      chipButtons[c.id] = btn;
-
-      btn.onclick = (e) => {
-        if (e) {
-          e.stopPropagation();
-          e.preventDefault();
-        }
-        if (c.id === 'direct') {
-          // Direct keeps its two-mode toggle so a second click flips to Core and back
-          setMode(mode === 'direct' ? 'core' : 'direct');
-        } else if (c.id === 'core') {
-          setMode(mode === 'core' ? 'direct' : 'core');
-        } else {
-          setMode(c.mode);
-        }
-        syncPromptTags();
-        textarea.focus();
-        textarea.setSelectionRange(textarea.value.length, textarea.value.length);
-      };
-      chipRow.appendChild(btn);
-    });
-    coreTickInput.onchange = () => {
-      setMode(coreTickInput.checked ? 'core' : 'direct');
-      syncPromptTags();
-      textarea.focus();
-      textarea.setSelectionRange(textarea.value.length, textarea.value.length);
-    };
-    chipRow.appendChild(coreTick);
+    const stripQueuePrefix = () => textarea.value.replace(/^(\\s*\\/queue\\b\\s*)+/gi, '').trim();
     const textarea = document.createElement('textarea');
     textarea.placeholder = 'Mô tả / yêu cầu sửa...';
     textarea.style.cssText = 'width:100%;height:62px;min-height:62px;max-height:180px;background:rgba(2,6,23,0.85);border:1px solid rgba(56,189,248,0.22);border-radius:7px;color:#f8fafc;padding:8px 10px;font-size:12px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;outline:none;resize:none;box-sizing:border-box;line-height:1.45;overflow-y:auto;transition:border-color 0.15s ease,box-shadow 0.15s ease;scrollbar-width:thin;';
@@ -1314,7 +1177,6 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
     modal.appendChild(modalStyle);
     modal.appendChild(header);
     modal.appendChild(termRow);
-    modal.appendChild(chipRow);
     modal.appendChild(textarea);
     modal.appendChild(previewContainer);
     modal.appendChild(statusMsg);
@@ -1365,9 +1227,8 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
     if (typeof modal.showModal === 'function') {
       try { modal.showModal(); } catch {}
     }
-    // Default prompt: queued to the agent (/queue) in Direct Edit mode, so the
-    // user only types the actual request and Core stays untraced until ticked.
-    syncPromptTags();
+    // Default prompt: queued to the agent (/queue), so the user only types the request.
+    textarea.value = QUEUE_PREFIX;
     textarea.focus();
     textarea.setSelectionRange(textarea.value.length, textarea.value.length);
     const textareaAutoGrow = () => {
@@ -1541,10 +1402,9 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
       // Copy Prompt stays allowed — it is the documented escape when nothing
       // live can receive the pick.
       if (!copyOnly && !hasSendTarget) return;
-      // The textarea carries the mode tags; re-derive the prompt from chip state
-      // so a cleared textarea (/queue + tags only) is still validated as empty
-      // instead of shipping a body-less tagged comment.
-      let promptBody = stripManagedTags();
+      // A textarea holding only the /queue prefix is validated as empty instead
+      // of shipping a body-less comment.
+      let promptBody = stripQueuePrefix();
       let bodyHasContent = promptBody.length > 0;
       if (!bodyHasContent && attachedImages.length === 0) {
         statusMsg.textContent = 'Vui lòng nhập mô tả hoặc đính kèm ảnh trước khi gửi.';
@@ -1555,7 +1415,7 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
       if (!bodyHasContent && attachedImages.length > 0) {
         promptBody = 'Kiểm tra phần tử này theo ảnh đính kèm.';
       }
-      const userComment = buildUserComment(promptBody);
+      const userComment = QUEUE_PREFIX + promptBody;
       statusMsg.style.display = 'none';
 
       isSubmitting = true;
@@ -1677,8 +1537,6 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
             }
             return chosen;
           })(),
-          mode: mode,
-          actionChip: activeActionChip || undefined,
           copyOnly: copyOnly || undefined,
           attachedImages: attachedImages.slice(0, 6),
           rect: {
@@ -1775,8 +1633,6 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
             targetSessionId: termSelect ? termSelect.value : undefined,
             attachedImages: attachedImages.slice(0, 6),
             timestamp: Date.now(),
-            mode: mode,
-            actionChip: activeActionChip || undefined,
             copyOnly: copyOnly || undefined,
           });
         } catch {}

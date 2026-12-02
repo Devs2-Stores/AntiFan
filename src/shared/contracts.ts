@@ -802,6 +802,8 @@ export const TERMINAL_CHANNELS = {
   /** Open those declared splits under that same base terminal: no new window, no new base shell. */
   SPACE_OPEN_SPLITS: 'antifan:space:open-splits',
   OPEN_LINK: 'antifan:terminal:open-link',
+  /** Open a terminal's http(s) URL in the user's installed Google Chrome instead of an AntiFan tab. */
+  OPEN_LINK_IN_CHROME: 'antifan:terminal:open-link-chrome',
   SET_TAB_PREFS: 'antifan:terminal:set-tab-prefs',
   /** One run-control request (cancel or steer) aimed at a run bound to a terminal session. */
   RUN_CONTROL: 'antifan:run:control',
@@ -1029,7 +1031,7 @@ export interface RunCardState {
   /** True when this window may observe the run but not steer it (an agent-owned row). */
   viewOnly: boolean;
   controlPlane?: { runId: string; attemptId?: string; backendId: string };
-  changes?: { files: string[]; fileCount: number; blockedCount: number };
+  changes?: { files: string[]; fileCount: number };
 }
 
 /**

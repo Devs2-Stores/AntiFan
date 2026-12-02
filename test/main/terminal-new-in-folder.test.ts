@@ -110,6 +110,16 @@ class RecordingTerminalManager {
     this.calls.push('setCapsule');
     throw new Error('new-in-folder must never re-point a live shell');
   }
+
+  /** The route selects the row it minted for the window that asked. */
+  public switchSession(sessionId: string): boolean {
+    this.calls.push(`switchSession:${sessionId}`);
+    return true;
+  }
+
+  public getSessionState(): Record<string, unknown> {
+    return { activeSessionId: '', sessions: [], snapshot: '', snapshotThroughSeq: 0 };
+  }
 }
 
 interface Fixture {
@@ -121,14 +131,15 @@ interface Fixture {
   cleanup: () => void;
 }
 
-function withRecordingManager<T>(manager: RecordingTerminalManager, run: () => T): T {
+/** Keeps the double installed until the route settles: the route reads the manager after its awaits. */
+async function withRecordingManager<T>(manager: RecordingTerminalManager, run: () => Promise<T> | T): Promise<T> {
   const previous = TerminalManagerRuntime.getInstance();
   TerminalManagerRuntime.setInstance(manager as unknown as TerminalManager);
   try {
-    return run();
+    return await run();
   } finally {
     TerminalManagerRuntime.setInstance(previous);
-}
+  }
 }
 
 function buildHost(owner: { kind: string; projectId?: string }, workspaceRoot?: string): {
@@ -147,6 +158,11 @@ function buildHost(owner: { kind: string; projectId?: string }, workspaceRoot?: 
   host.automationTabId = null;
   host.isDisposed = false;
   host.folderFactsCache = new Map();
+  host.windowSelectedSession = new Map();
+  host.terminalAgentAffinity = new Map();
+  host.terminalDataBatches = new Map();
+  host.terminalDataFlushTimer = null;
+  host.terminalDisplayedSessions = new Map();
   host.windowWorkspaceAffiliation = workspaceRoot ? { workspacePath: workspaceRoot } : null;
   return { host: host as unknown as NativeTabHost, shell };
 }
@@ -198,6 +214,7 @@ describe('antifan:terminal:new-in-folder', () => {
       assert.equal(fixture.capsuleManager.created.length, 0, 'no second capsule for one folder');
       assert.equal(fixture.capsuleManager.calls.includes('switchTo'), false, 'the active capsule must not move');
       assert.equal(fixture.manager.calls.includes('setCapsule'), false, 'no live shell may be re-pointed');
+      assert.ok(fixture.manager.calls.includes('switchSession:sess-minted-1'), 'the window that asked is shown the row it minted');
       assert.equal(fixture.manager.boots.length, 1);
       assert.equal(
         canonicalFolderKey(fixture.manager.boots[0]!.cwd),

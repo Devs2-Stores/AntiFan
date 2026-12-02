@@ -168,6 +168,9 @@ const api = {
   // focus when the link handler runs.
   openTerminalLink: (sessionId: string, url: string) =>
     ipcRenderer.invoke(TERMINAL_CHANNELS.OPEN_LINK, { sessionId, url }),
+  // The other choice for a terminal link: the user's installed Google Chrome, not an AntiFan tab.
+  openLinkInChrome: (url: string): Promise<{ ok: true } | { ok: false; reason: string; message: string }> =>
+    ipcRenderer.invoke(TERMINAL_CHANNELS.OPEN_LINK_IN_CHROME, { url }),
   openInVSCode: (path?: string) =>
     ipcRenderer.invoke(TERMINAL_CHANNELS.OPEN_IN_VSCODE, path),
   readFilePreview: (filePath: string, sessionId?: string): Promise<ReadFilePreviewResult> =>

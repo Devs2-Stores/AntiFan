@@ -12,7 +12,6 @@ import {
   extractSourceHintsTS,
 } from '../../src/main/browser/element-picker';
 import { AnnotationManager, type AnnotationPayload } from '../../src/main/bridge/annotation-manager';
-import { SUPER_FAST_TAG_RE } from '../../src/omp-hooks/edit-mode';
 
 interface JsdomLike {
   window: Window & typeof globalThis & { eval: (src: string) => unknown; __antifanPickerCleanup?: () => void };
@@ -299,7 +298,7 @@ function createPickerHarness(JSDOM: JsdomCtor, initialContext?: Record<string, u
   };
 }
 
-describe('Element Picker Comment Modal Mode Tags & Copy Prompt', () => {
+describe('Element Picker Comment Modal Prompt & Copy Prompt', () => {
   const modalTextarea = (h: PickerHarness, modal: Element): HTMLTextAreaElement => {
     const textarea = modal.querySelector('textarea');
     assert.ok(textarea, 'comment modal must carry the prompt textarea');
@@ -308,118 +307,35 @@ describe('Element Picker Comment Modal Mode Tags & Copy Prompt', () => {
 
   const promptOf = (h: PickerHarness, modal: Element): string => modalTextarea(h, modal).value;
 
-  it('defaults to the Direct Edit tag with the caret after it, and the Core tick flips the tag slot', async (t) => {
+  it('opens on the bare /queue prefix with the caret after it and offers no mode chips', async (t) => {
     const { JSDOM } = loadJsdom();
     const h = createPickerHarness(JSDOM);
     const modal = h.openModal();
     assert.ok(modal, 'clicking a target must open the annotation modal');
 
     const textarea = modalTextarea(h, modal);
-    assert.strictEqual(textarea.value, '/queue [⚡Direct-Edit] ', 'Direct Edit is the popup default mode tag');
-    assert.strictEqual(textarea.selectionStart, textarea.value.length, 'caret must land after the default tag');
+    assert.strictEqual(textarea.value, '/queue ', 'the prompt ships untagged: the agent runs in its normal mode');
+    assert.strictEqual(textarea.selectionStart, textarea.value.length, 'caret must land after the prefix');
     assert.strictEqual(textarea.selectionEnd, textarea.value.length);
-
-    const coreTick = modal.querySelector('#antifanCoreTickInput');
-    assert.ok(coreTick instanceof h.win.HTMLInputElement);
-    assert.strictEqual(coreTick.checked, false, 'Core retrieval starts unticked');
+    assert.strictEqual(modal.querySelector('#antifanChipRow, [id^="antifanChip-"], #antifanCoreTickInput'), null, 'no mode chips remain');
     assert.ok(modal.querySelector('#btnModalCopy'), 'the modal offers the Copy Prompt action');
 
-    // Clicking through the chip (not calling the handler directly) also proves the
-    // picker-level click guard leaves modal-internal clicks alone.
-    const directChip = modal.querySelector('#antifanChip-direct');
-    assert.ok(directChip instanceof h.win.HTMLElement);
-    directChip.click();
-    assert.strictEqual(promptOf(h, modal), '/queue [🧠Core-Context] ', 'Direct chip must flip the tag slot to Core');
-    assert.strictEqual(coreTick.checked, true);
-
-    directChip.click();
-    assert.strictEqual(promptOf(h, modal), '/queue [⚡Direct-Edit] ', 'second click must flip the tag slot back to Direct');
-
-    coreTick.click();
-    assert.strictEqual(promptOf(h, modal), '/queue [🧠Core-Context] ', 'the Core tick alone owns the mode tag');
-    assert.strictEqual(directChip.textContent, '⚡ Direct Edit', 'the chip label is not the mode carrier');
-
     h.win.__antifanPickerCleanup?.();
     h.win.close();
   });
 
-  it('resolves the Super-Fast chip over the same single-select mode slot', async (t) => {
+  it('keeps a mode tag the user typed by hand', async (t) => {
     const { JSDOM } = loadJsdom();
     const h = createPickerHarness(JSDOM);
     const modal = h.openModal();
     assert.ok(modal);
-    const textarea = modalTextarea(h, modal);
-    const chip = (id: string): HTMLElement => {
-      const el = modal.querySelector('#antifanChip-' + id);
-      assert.ok(el instanceof h.win.HTMLElement, `chip #antifanChip-${id} must exist`);
-      return el as HTMLElement;
-    };
+    modalTextarea(h, modal).value = '/queue /queue [🚀Super-Fast] đổi màu nút cart';
 
-    assert.strictEqual(textarea.value, '/queue [⚡Direct-Edit] ', 'the popup default stays Direct Edit');
-    const coreTick = modal.querySelector('#antifanCoreTickInput');
-    assert.ok(coreTick instanceof h.win.HTMLInputElement);
-
-    coreTick.click();
-    assert.strictEqual(promptOf(h, modal), '/queue [🧠Core-Context] ');
-
-    chip('fast').click();
-    assert.strictEqual(promptOf(h, modal), '/queue [🚀Super-Fast] ', 'the Super-Fast chip resolves to the Super-Fast tag');
-    assert.ok(SUPER_FAST_TAG_RE.test(promptOf(h, modal)), 'the enforcement-side matcher reads the emitted tag as Super-Fast');
-    assert.strictEqual(coreTick.checked, false, 'Super-Fast clears the Core tick');
-
-    textarea.value = promptOf(h, modal) + 'sửa lề nút cart';
-    chip('direct').click();
-    assert.strictEqual(
-      promptOf(h, modal),
-      '/queue [⚡Direct-Edit] sửa lề nút cart',
-      'Direct Edit replaces Super-Fast, so exactly one mode tag ships',
-    );
-
-    chip('fast').click();
-    assert.strictEqual(promptOf(h, modal), '/queue [🚀Super-Fast] sửa lề nút cart', 'Super-Fast clears Direct Edit the same way');
-    chip('core').click();
-    assert.strictEqual(
-      promptOf(h, modal),
-      '/queue [🧠Core-Context] sửa lề nút cart',
-      'Core chip replaces Super-Fast while keeping typed text',
-    );
-
-    h.win.__antifanPickerCleanup?.();
-    h.win.close();
-  });
-
-  it('keeps the typed request across chip toggles and never duplicates a mode tag', async (t) => {
-    const { JSDOM } = loadJsdom();
-    const h = createPickerHarness(JSDOM);
-    const modal = h.openModal();
-    assert.ok(modal);
-    const textarea = modalTextarea(h, modal);
-
-    textarea.value = '/queue [⚡Direct-Edit] đổi màu nút cart';
-    const fastChip = modal.querySelector('#antifanChip-fast');
-    assert.ok(fastChip instanceof h.win.HTMLElement);
-    fastChip.click();
-    assert.strictEqual(promptOf(h, modal), '/queue [🚀Super-Fast] đổi màu nút cart');
-
-    const coreChip = modal.querySelector('#antifanChip-core');
-    assert.ok(coreChip instanceof h.win.HTMLElement);
-    coreChip.click();
-    assert.strictEqual(
-      promptOf(h, modal),
-      '/queue [🧠Core-Context] đổi màu nút cart',
-      'mode chips are single-select, so the typed request survives while only the active mode tag changes',
-    );
-
-    // A hand-pasted duplicate tag or legacy tag must not duplicate in the published prompt.
-    textarea.value = '/queue [🚀Super-Fast] [🚀Super-Fast] [🚀PageSpeed] xử lý lazy load ảnh hero';
-    const directChip = modal.querySelector('#antifanChip-direct');
-    assert.ok(directChip instanceof h.win.HTMLElement);
-    directChip.click();
-    assert.strictEqual(
-      promptOf(h, modal),
-      '/queue [⚡Direct-Edit] xử lý lazy load ảnh hero',
-      'stale, duplicate, and legacy tags are dropped, never carried',
-    );
+    const pickPromise = h.nextPick();
+    (modal.querySelector('#btnModalCopy') as HTMLElement).click();
+    const pick = await pickPromise;
+    assert.strictEqual(pick.userComment, '/queue [🚀Super-Fast] đổi màu nút cart', 'only the duplicated /queue prefix collapses');
+    assert.strictEqual('mode' in pick, false, 'the pick carries no mode field');
 
     h.win.__antifanPickerCleanup?.();
     h.win.close();
@@ -430,7 +346,7 @@ describe('Element Picker Comment Modal Mode Tags & Copy Prompt', () => {
     const h = createPickerHarness(JSDOM);
     const modal = h.openModal();
     assert.ok(modal);
-    modalTextarea(h, modal).value = '/queue [⚡Direct-Edit] sửa khoảng cách supplier';
+    modalTextarea(h, modal).value = '/queue sửa khoảng cách supplier';
 
     const pickPromise = h.nextPick();
     const copyBtn = modal.querySelector('#btnModalCopy');
@@ -439,8 +355,8 @@ describe('Element Picker Comment Modal Mode Tags & Copy Prompt', () => {
 
     const pick = await pickPromise;
     assert.strictEqual(pick.copyOnly, true, 'copyOnly must reach the host so it skips terminal dispatch');
-    assert.strictEqual(pick.userComment, '/queue [⚡Direct-Edit] sửa khoảng cách supplier');
-    assert.deepStrictEqual(h.clipboardWrites, ['/queue [⚡Direct-Edit] sửa khoảng cách supplier']);
+    assert.strictEqual(pick.userComment, '/queue sửa khoảng cách supplier');
+    assert.deepStrictEqual(h.clipboardWrites, ['/queue sửa khoảng cách supplier']);
     assert.strictEqual(h.doc.getElementById('antifan-comment-modal'), null, 'modal closes after the copy settles');
 
     h.win.__antifanPickerCleanup?.();
@@ -455,7 +371,7 @@ describe('Element Picker Comment Modal Mode Tags & Copy Prompt', () => {
     });
     const modal = h.openModal();
     assert.ok(modal);
-    modalTextarea(h, modal).value = '/queue [⚡Direct-Edit] sửa khoảng cách supplier';
+    modalTextarea(h, modal).value = '/queue sửa khoảng cách supplier';
 
     const pickPromise = h.nextPick();
     const sendBtn = modal.querySelector('#btnModalSend');
@@ -464,7 +380,7 @@ describe('Element Picker Comment Modal Mode Tags & Copy Prompt', () => {
 
     const pick = await pickPromise;
     assert.strictEqual(pick.copyOnly, undefined, 'Send never sets copyOnly');
-    assert.strictEqual(pick.userComment, '/queue [⚡Direct-Edit] sửa khoảng cách supplier');
+    assert.strictEqual(pick.userComment, '/queue sửa khoảng cách supplier');
     assert.deepStrictEqual(h.clipboardWrites, [], 'the page must not pre-write the raw prompt on Send');
     assert.strictEqual(h.doc.getElementById('antifan-comment-modal'), null, 'modal closes after Send');
 
@@ -477,82 +393,18 @@ describe('Element Picker Comment Modal Mode Tags & Copy Prompt', () => {
     const h = createPickerHarness(JSDOM);
     const modal = h.openModal();
     assert.ok(modal);
-    modalTextarea(h, modal).value = '/queue [⚡Direct-Edit] ';
+    modalTextarea(h, modal).value = '/queue ';
 
     const sendBtn = modal.querySelector('#btnModalSend');
     assert.ok(sendBtn instanceof h.win.HTMLElement);
     sendBtn.click();
     await h.drainMicrotasks();
 
-    assert.deepStrictEqual(h.published, [], 'a tag-only prompt must never be published');
+    assert.deepStrictEqual(h.published, [], 'a prefix-only prompt must never be published');
     const status = modal.querySelector('#statusMsg');
     assert.ok(status instanceof h.win.HTMLElement);
     assert.strictEqual(status.style.display, 'block', 'the user gets an explicit error');
     assert.strictEqual(h.doc.getElementById('antifan-comment-modal'), modal, 'modal stays open for the fix');
-
-    h.win.__antifanPickerCleanup?.();
-    h.win.close();
-  });
-
-  it('remembers mode selection across modal reopenings', async (t) => {
-    const { JSDOM } = loadJsdom();
-    const h = createPickerHarness(JSDOM);
-    let modal = h.openModal();
-    assert.ok(modal);
-
-    // Default starts as Direct Edit
-    assert.strictEqual(promptOf(h, modal), '/queue [⚡Direct-Edit] ');
-
-    // Select Super-Fast
-    const fastChip = modal.querySelector('#antifanChip-fast') as HTMLElement;
-    assert.ok(fastChip);
-    fastChip.click();
-    assert.strictEqual(promptOf(h, modal), '/queue [🚀Super-Fast] ');
-    // Close modal via close button
-    const closeBtn = modal.querySelector('#btnModalClose') as HTMLElement;
-    assert.ok(closeBtn);
-    closeBtn.click();
-    await h.drainMicrotasks();
-    // Re-run picker (as host does on every startInspect)
-    h.win.eval(ELEMENT_PICKER_SCRIPT);
-    modal = h.openModal();
-    assert.ok(modal);
-    assert.strictEqual(promptOf(h, modal), '/queue [🚀Super-Fast] ', 'reopened modal remembers selected mode');
-    const coreTick = modal.querySelector('#antifanCoreTickInput') as HTMLInputElement;
-    assert.strictEqual(coreTick.checked, false);
-
-    // Toggle Core on via Core chip
-    const coreChip = modal.querySelector('#antifanChip-core') as HTMLElement;
-    assert.ok(coreChip);
-    coreChip.click();
-    assert.strictEqual(promptOf(h, modal), '/queue [🧠Core-Context] ');
-
-    // Close and reopen again: must remember Core and Sửa Theme!
-    (modal.querySelector('#btnModalClose') as HTMLElement).click();
-    await h.drainMicrotasks();
-    h.win.eval(ELEMENT_PICKER_SCRIPT);
-    modal = h.openModal();
-    assert.ok(modal);
-    assert.strictEqual(promptOf(h, modal), '/queue [🧠Core-Context] ', 'reopened modal remembers Core mode');
-    assert.strictEqual((modal.querySelector('#antifanCoreTickInput') as HTMLInputElement).checked, true);
-
-    h.win.__antifanPickerCleanup?.();
-    h.win.close();
-  });
-
-  it('restores saved mode from window.__antifanTerminalContext and localStorage', async (t) => {
-    const { JSDOM } = loadJsdom();
-    const h = createPickerHarness(JSDOM, {
-      sessions: [{ id: 'term-1', name: 'Comnieusiba', cwd: '/work/Comnieusiba' }],
-      selectedSessionId: 'term-1',
-      annotationMode: 'fast',
-    });
-
-    const modal = h.openModal();
-    assert.ok(modal);
-
-    const textarea = modal.querySelector('textarea') as HTMLTextAreaElement;
-    assert.strictEqual(textarea.value, '/queue [🚀Super-Fast] ', 'modal initializes with mode from terminal context');
 
     h.win.__antifanPickerCleanup?.();
     h.win.close();
@@ -1280,7 +1132,7 @@ describe('Element Picker Send-To Terminal Groups', () => {
 
   const openSelect = (initialContext: Record<string, unknown>) => {
     const { JSDOM } = loadJsdom();
-    const h = createPickerHarness(JSDOM, { sessions: groupedSessions, selectedSessionId: 'auto', ...initialContext });
+    const h = createPickerHarness(JSDOM, { sessions: groupedSessions, selectedSessionId: 's-a2', ...initialContext });
     const modal = h.openModal();
     assert.ok(modal, 'clicking a target must open the annotation modal');
     const select = modal.querySelector('#antifanTerminalSelect') as HTMLSelectElement | null;
@@ -1288,15 +1140,12 @@ describe('Element Picker Send-To Terminal Groups', () => {
     return { h, select };
   };
 
-  it('renders one optgroup per folder with displayLabel options and auto first', () => {
+  it('renders one optgroup per folder with displayLabel options and no auto entry', () => {
     const { h, select } = openSelect({});
     const children = Array.from(select.children);
-    assert.strictEqual(children.length, 3, 'auto option plus two optgroups');
-    const [autoOpt, groupA, groupB] = children as [HTMLOptionElement, HTMLOptGroupElement, HTMLOptGroupElement];
-    assert.strictEqual(autoOpt.tagName, 'OPTION');
-    assert.strictEqual(autoOpt.value, 'auto');
-    assert.strictEqual(autoOpt.textContent, 'Tự động (theo site URL)');
-    assert.strictEqual(select.value, 'auto', 'a tab with no own choice resolves to auto');
+    assert.strictEqual(children.length, 2, 'two optgroups, nothing else');
+    const [groupA, groupB] = children as [HTMLOptGroupElement, HTMLOptGroupElement];
+    assert.strictEqual(select.value, 's-a2', "a tab with no own choice resolves to the window's active terminal");
 
     for (const [group, label] of [[groupA, 'mn-bakery'], [groupB, 'f1genz']] as const) {
       assert.strictEqual(group.tagName, 'OPTGROUP');
@@ -1323,13 +1172,13 @@ describe('Element Picker Send-To Terminal Groups', () => {
 
   it('ignores origin-shared storage so sibling tabs keep independent choices', () => {
     const { JSDOM } = loadJsdom();
-    const h = createPickerHarness(JSDOM, { sessions: groupedSessions, selectedSessionId: 'auto' });
+    const h = createPickerHarness(JSDOM, { sessions: groupedSessions, selectedSessionId: 's-a2' });
     h.win.localStorage.setItem('antifan_annotation_session_id', 's-b1');
     const modal = h.openModal();
     assert.ok(modal);
     const select = modal.querySelector('#antifanTerminalSelect') as HTMLSelectElement | null;
     assert.ok(select);
-    assert.strictEqual(select.value, 'auto', 'a stored cross-tab choice must not retarget this tab');
+    assert.strictEqual(select.value, 's-a2', 'a stored cross-tab choice must not retarget this tab');
     assert.strictEqual(h.win.localStorage.length, 1, 'the picker must not write terminal routing keys');
     h.win.__antifanPickerCleanup?.();
     h.win.close();
@@ -1342,7 +1191,7 @@ describe('Element Picker Send-To Terminal Groups', () => {
         { id: 's-1', name: 'Terminal 1', cwd: 'E:\\Work\\a' },
         { id: 's-2', name: 'Terminal 2', cwd: 'E:\\Work\\b' },
       ],
-      selectedSessionId: 'auto',
+      selectedSessionId: '',
     });
     const modal = h.openModal();
     assert.ok(modal);
@@ -1352,11 +1201,11 @@ describe('Element Picker Send-To Terminal Groups', () => {
     assert.deepStrictEqual(
       Array.from(select.querySelectorAll('option')).map((o) => [o.value, o.textContent]),
       [
-        ['auto', 'Tự động (theo site URL)'],
         ['s-1', 'Terminal 1'],
         ['s-2', 'Terminal 2'],
       ],
     );
+    assert.strictEqual(select.value, 's-1', 'with no choice and no active terminal, the first running one is selected');
     h.win.__antifanPickerCleanup?.();
     h.win.close();
   });

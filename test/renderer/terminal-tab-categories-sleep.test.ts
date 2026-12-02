@@ -713,7 +713,7 @@ describe('Renderer group header: reachable and operable from the keyboard', () =
     };
     assert.strictEqual(header().getAttribute('role'), 'button');
     assert.strictEqual(header().tabIndex, 0, 'a role="button" nothing can Tab to is unusable');
-    assert.strictEqual(header().querySelector('.terminal-tab-category-count')?.textContent, '1', 'the header counts its tabs');
+    assert.strictEqual(header().getAttribute('data-tab-count'), '1', 'the header counts its tabs');
 
     header().dispatch('keydown', { key: 'Enter', target: header() });
     await flush();

@@ -1798,7 +1798,11 @@ export class TerminalManager extends EventEmitter {
   public getCurrentCwd(): string { return this.currentCwd; }
   /** The immutable process-start directory; see {@link initialCwd}. */
   public getDefaultCwd(): string { return this.initialCwd; }
-  public setCapsule(capsuleId: string, cwd?: string, targetSessionId?: string): void {
+  /**
+   * Point the manager at a workspace capsule, adopting `targetSessionId` when it may, and answer
+   * the session this switch made active: the window that asked shows exactly that row next.
+   */
+  public setCapsule(capsuleId: string, cwd?: string, targetSessionId?: string): string {
     this.currentCapsuleId = capsuleId || DEFAULT_TERMINAL_CAPSULE_ID;
     if (cwd) this.currentCwd = cwd;
 
@@ -1962,6 +1966,7 @@ export class TerminalManager extends EventEmitter {
     }
     this.persist();
     this.emitSession();
+    return this.activeSessionId;
   }
 
   /**
@@ -3121,7 +3126,10 @@ export class TerminalManager extends EventEmitter {
 
   private createSessionWithProvenance(cwd?: string, meta?: TerminalRoleMeta): string {
     const id = this.nextTerminalId();
-    this.activeSessionId = id;
+    // A new row is not a selection. Whoever minted it - an agent, a Leader worker, another window -
+    // must not move the terminal the user is on, so only a manager with no live active row lands on
+    // it; a window that asked for the row selects it itself (`NativeTabHost.selectSessionForSender`).
+    if (!this.activeSessionId || !this.sessions.has(this.activeSessionId)) this.activeSessionId = id;
     const clean = meta ? sanitizeRoleMeta(meta) : undefined;
     const s = this.spawn(
       id,

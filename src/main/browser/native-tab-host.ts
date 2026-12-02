@@ -1403,6 +1403,12 @@ export class NativeTabHost extends EventEmitter {
   /** Off-screen window that hosts a background pane for one raster so MCP capture does not paint that pane over the user's tab. */
   private captureHostWindow: BrowserWindow | null = null;
   /**
+   * Shown, off-screen, unfocusable windows that keep a pane painting while a multi-step
+   * interaction runs on a tab whose window cannot composite it; one per pane, reference-counted.
+   * Lazily created: several tests build a host without running field initializers.
+   */
+  private paintingHosts: Map<WebContentsView, { window: BrowserWindow; count: number }> | undefined;
+  /**
    * The window's one capture lift: a bounded, serialized lease over the view
    * stack. `null` whenever no capture is borrowing a pane; the queue holds
    * acquires that arrived while it was held.
@@ -2249,11 +2255,7 @@ export class NativeTabHost extends EventEmitter {
         // of its own shows the sessions no project claimed, never the process-wide list.
         const contents = this.shell.sidebarView?.webContents;
         if (!contents || contents.isDestroyed()) return;
-        const projection = this.terminalStateForWindow(
-          TerminalManager.getInstance().getSessionState(),
-          undefined,
-          contents.id,
-        );
+        const projection = this.projectionForSurface(TerminalManager.getInstance().getSessionState(), contents.id);
         this.terminalDisplayedSessions.set(`c${contents.id}`, this.displayedSessionIdsOf(projection));
         safeSendWebContents(contents, 'antifan:terminal:session', projection);
       });
@@ -3777,7 +3779,12 @@ export class NativeTabHost extends EventEmitter {
           host.bindTerminalAgentAffinity(id, s?.sessionGeneration, senderInfo.tabId);
         }
         // A window opened beside others gets its first terminal here, not from the start route.
-        if (id && !isAgent) host.noteTerminalsStarted();
+        if (id && !isAgent) {
+          host.noteTerminalsStarted();
+          // The window that asked shows the row it asked for. A mint alone is never a selection (an
+          // agent's or another window's new row must not move this one), so it is made here.
+          await host.selectSessionForSender(event?.sender?.id, id);
+        }
         return id;
       } finally {
         release();
@@ -4649,8 +4656,11 @@ export class NativeTabHost extends EventEmitter {
           const target = existing ?? host.capsuleManager.create(folderName, chosenPath);
           if (target.id !== activeId) host.capsuleManager.switchTo(target.id);
           // setCapsule can spawn PTYs and is a daemon round-trip in daemon mode, so the mint
-          // stays inside the held window until that call settles.
-          await TerminalManager.getInstance().setCapsule(target.id, chosenPath, opts?.sessionId);
+          // stays inside the held window until that call settles. The row it adopted or minted is
+          // what this window shows next, named by the switch itself rather than read back from the
+          // manager's active row, which an agent's mint may have moved meanwhile.
+          const activatedId = await TerminalManager.getInstance().setCapsule(target.id, chosenPath, opts?.sessionId);
+          if (activatedId) await host.selectSessionForSender(event?.sender?.id, activatedId);
           return target;
         }
       );
@@ -4703,15 +4713,16 @@ export class NativeTabHost extends EventEmitter {
           return TerminalManager.getInstance().setCapsule(capsuleId, host.capsuleManager.getActive()?.workspacePath, sessionId);
         }
       );
-      // In daemon mode the settled value is a promise the synchronous route cannot await:
-      // the release already rides it, so the only duty left is swallowing its rejection
-      // in-band instead of leaving an unhandled rejection in main.
-      const thenable = settled as { then?: unknown } | null | undefined;
-      if (thenable && typeof thenable.then === 'function') {
-        void Promise.resolve(settled).catch((err: unknown) => {
+      // In daemon mode the settled value is a promise the synchronous route cannot await: the
+      // release already rides it. The rest rides it too: the row the switch made active is what
+      // this window shows next, and a rejection is reported in-band instead of leaving an
+      // unhandled rejection in main.
+      const senderId = event?.sender?.id;
+      void Promise.resolve(settled)
+        .then((activatedId) => (typeof activatedId === 'string' && activatedId ? host.selectSessionForSender(senderId, activatedId) : undefined))
+        .catch((err: unknown) => {
           console.warn(`[native-tab-host] capsule:switch '${capsuleId}' failed during setCapsule:`, err);
         });
-      }
       return true;
     },
   },
@@ -4805,6 +4816,8 @@ export class NativeTabHost extends EventEmitter {
               if (typeof sessionId !== 'string' || !sessionId) {
                 return { ok: false, reason: 'CREATE_FAILED', message: 'Terminal minted no session id' };
               }
+              // The window that asked shows the row it asked for; the mint alone selects nothing.
+              await host.selectSessionForSender(senderId, sessionId);
               return { ok: true, sessionId, capsuleId: capsule.id };
             } catch (err) {
               return { ok: false, reason: 'CREATE_FAILED', message: String(err instanceof Error ? err.message : err) };
@@ -5449,6 +5462,18 @@ export class NativeTabHost extends EventEmitter {
     },
   },
   {
+    // The second choice a terminal link offers: the user's own installed Chrome, with its own
+    // profile and logins, instead of an AntiFan tab. No window of this app is involved, so no
+    // ownership gate applies; only an http(s) URL is ever handed to the Chrome executable.
+    channel: TERMINAL_CHANNELS.OPEN_LINK_IN_CHROME,
+    surface: ['sidebar', 'terminalPopout'],
+    run: (_ctx, _event, args) => {
+      const raw = args[0];
+      const url = raw && typeof raw === 'object' && 'url' in raw && typeof raw.url === 'string' ? raw.url.trim() : '';
+      return ChromeProfileSyncManager.getInstance().openUrlInChrome(url);
+    },
+  },
+  {
     channel: 'antifan:standalone:open-workspace',
     surface: ['sidebar', 'terminalPopout'],
     run: async ({ host }, event, args) => {
@@ -5638,7 +5663,7 @@ export class NativeTabHost extends EventEmitter {
     this.broadcastState();
     if (this.shell.isSidebarOpen && this.shell.sidebarView && !this.shell.sidebarView.webContents.isDestroyed()) {
       const contents = this.shell.sidebarView.webContents;
-      const projection = this.terminalStateForWindow(TerminalManager.getInstance().getSessionState(), undefined, contents.id);
+      const projection = this.projectionForSurface(TerminalManager.getInstance().getSessionState(), contents.id);
       this.terminalDisplayedSessions.set(`c${contents.id}`, this.displayedSessionIdsOf(projection));
       safeSendWebContents(contents, 'antifan:terminal:session', projection);
     }
@@ -6406,8 +6431,14 @@ export class NativeTabHost extends EventEmitter {
     if (this.shell.window && (typeof this.shell.window.isDestroyed !== 'function' || !this.shell.window.isDestroyed()) && this.shell.surface && Array.isArray(this.shell.surface.children) && this.shell.surface.children.includes(view)) {
       return true;
     }
+    if (this.isParkedForPainting(view)) return true;
     const host = this.captureHostWindow;
     return Boolean(host && (typeof host.isDestroyed !== 'function' || !host.isDestroyed()) && Array.isArray(host.contentView?.children) && host.contentView.children.includes(view));
+  }
+
+  /** Whether `view` is parked on a painting host: it stays there, untouched, until its run ends. */
+  private isParkedForPainting(view: WebContentsView | null | undefined): boolean {
+    return Boolean(view && this.paintingHosts?.has(view));
   }
 
   /**
@@ -6562,6 +6593,7 @@ export class NativeTabHost extends EventEmitter {
    */
   private recyclePresentedLayer(view: WebContentsView | null | undefined, isMobile: boolean): void {
     if (!view || !this.shell.window || !this.shell.surface) return;
+    if (this.isParkedForPainting(view)) return;
     try {
       if (this.isTabViewAttached(view)) {
         this.shell.surface.removeChildView(view);
@@ -6617,7 +6649,7 @@ export class NativeTabHost extends EventEmitter {
     for (const [id, tab] of this.tabs.entries()) {
       for (const view of [tab.view, tab.mobileView]) {
         if (!view || view === activeTab?.view || view === activeTab?.mobileView) continue;
-        if (this.isTemporarilyAttachedView(view)) continue;
+        if (this.isTemporarilyAttachedView(view) || this.isParkedForPainting(view)) continue;
         if (!this.isTabViewAttached(view)) continue;
         this.setWebContentsThrottling(this.liveViewContents(view), this.backgroundThrottlingFor(id, tab, view));
         try { this.shell.surface.removeChildView(view); } catch {}
@@ -6774,6 +6806,19 @@ export class NativeTabHost extends EventEmitter {
    */
   public async acquireCaptureLift(view: WebContentsView, opts?: { inWindow?: boolean; budgetMs?: number }): Promise<CaptureLiftLease> {
     if (!this.captureLiftQueue) this.captureLiftQueue = [];
+    // A pane parked on a painting host is already shown and composited off-screen; lifting it
+    // would carry it back into the window that could not paint it. Its capture runs where it is.
+    if (this.isParkedForPainting(view)) {
+      let released = false;
+      return {
+        view,
+        origin: 'capture-host',
+        liftedAtMs: Date.now(),
+        get released() { return released; },
+        upgradeToInWindow: () => false,
+        release: () => { released = true; },
+      };
+    }
     // An invalid view rejects immediately — it is refused even when another
     // pane holds the slot, because it could never be granted when its turn came.
     this.assertCaptureLiftableView(view);
@@ -7182,6 +7227,7 @@ export class NativeTabHost extends EventEmitter {
   public attachTabView(view: WebContentsView | null | undefined, isMobile = false): void {
     if (!view || !this.shell.window || (typeof this.shell.window.isDestroyed === 'function' && this.shell.window.isDestroyed()) || !this.shell.surface) return;
     if (view.webContents && typeof view.webContents.isDestroyed === 'function' && view.webContents.isDestroyed()) return;
+    if (this.isParkedForPainting(view)) return;
     try {
       const children = Array.isArray(this.shell.surface.children) ? this.shell.surface.children : [];
       // Where the pane belongs is already written down in `enforceZOrder`: above every other
@@ -7697,6 +7743,11 @@ export class NativeTabHost extends EventEmitter {
    * view made active, so a window that may not see that session is given an empty one instead of a
    * foreign transcript.
    *
+   * The active row is the window's own: the row it selected or was last shown
+   * (`rememberWindowSession`) outranks the process-wide active row, which every mint, switch and
+   * restart anywhere in the process moves. Following that row is how an agent's new terminal took
+   * the user's tab and keyboard. It only decides for a window holding no visible row of its own.
+   *
    * `senderId` is the WebContents the projection is being built for, so the manager rule is
    * decided by the same funnel that decides the row's visibility (`windowSessionScope`).
    */
@@ -7708,8 +7759,10 @@ export class NativeTabHost extends EventEmitter {
     const rawActive = typeof projection.activeSessionId === 'string' ? projection.activeSessionId : '';
     const wanted = includeSessionId && sessions.some((session) => session.id === includeSessionId) ? includeSessionId : undefined;
     const remembered = senderId !== undefined ? this.windowSelectedSession.get(senderId) : undefined;
-    const ownChoice = remembered && sessions.some((session) => session.id === remembered) ? remembered : undefined;
-    const activeSessionId = wanted ?? (sessions.some((session) => session.id === rawActive) ? rawActive : (ownChoice ?? sessions[0]?.id ?? ''));
+    // A remembered split stands for the base it sits under: the active row is always a base.
+    const rememberedBase = remembered ? (sessions.find((session) => session.id === remembered)?.splitOf || remembered) : undefined;
+    const ownChoice = rememberedBase && sessions.some((session) => session.id === rememberedBase) ? rememberedBase : undefined;
+    const activeSessionId = wanted ?? ownChoice ?? (sessions.some((session) => session.id === rawActive) ? rawActive : (sessions[0]?.id ?? ''));
     const transcriptKept = activeSessionId !== '' && activeSessionId === rawActive;
     const visibleIds = new Set(sessions.map((session) => session.id));
     const splitSessionIds = (Array.isArray(projection.splitSessionIds) ? projection.splitSessionIds : [])
@@ -7723,6 +7776,17 @@ export class NativeTabHost extends EventEmitter {
     };
   }
 
+  /**
+   * The projection a surface is about to be shown, with its active row held as that surface's
+   * own: what a surface shows is what it is on, so a row minted or activated anywhere else never
+   * moves it off that row (see `terminalStateForWindow`).
+   */
+  private projectionForSurface(state: unknown, contentsId: number, includeSessionId?: string): TerminalSessionStateProjection {
+    const projection = this.terminalStateForWindow(state, includeSessionId, contentsId);
+    if (projection.activeSessionId) this.rememberWindowSession(contentsId, projection.activeSessionId);
+    return projection;
+  }
+
   /** Record the session a chrome surface selected; read back by `terminalStateForWindow`. */
   public rememberWindowSession(senderId: number | undefined, sessionId: string): void {
     if (senderId === undefined || !sessionId) return;
@@ -7733,6 +7797,29 @@ export class NativeTabHost extends EventEmitter {
       if (!oldest.done) this.windowSelectedSession.delete(oldest.value);
     }
     this.windowSelectedSession.set(senderId, sessionId);
+  }
+
+  /**
+   * Make `sessionId` the row this window shows, because the window's own gesture minted or
+   * adopted it. A mint alone never selects anything (`terminalStateForWindow` keeps every window
+   * on its own row), so each route answering a window's "new terminal" selects here. The row also
+   * becomes the manager's active one, which window-less consumers (mobile input, the annotation
+   * picker) read as the user's latest choice. A row this window may not see selects nothing.
+   */
+  public async selectSessionForSender(senderId: number | undefined, sessionId: string): Promise<void> {
+    if (senderId === undefined || !sessionId || !this.isSessionVisibleToWindow(sessionId, undefined, senderId)) return;
+    this.rememberWindowSession(senderId, sessionId);
+    const tm = TerminalManager.getInstance();
+    try {
+      await tm.switchSession(sessionId);
+    } catch (err) {
+      // The row exists and this window shows it regardless; only the process-wide pointer lags.
+      console.warn(`[native-tab-host] terminal ${sessionId} selected, but the manager did not make it active:`, err);
+    }
+    // A switch to the row the manager already holds active emits nothing (a terminal host older
+    // than this rule makes every minted row active), so the projection is pushed here.
+    this.flushAllTerminalDataBatches();
+    this.sendTerminalProjections(tm.getSessionState());
   }
 
   /**
@@ -8810,8 +8897,6 @@ export class NativeTabHost extends EventEmitter {
           tabId: id,
           sessions: selectAnnotationPickerRows(this.visibleTerminalSessions()),
           selectedSessionId: tm.getActiveSessionId(),
-          annotationMode: TabDevToolsHost.lastAnnotationMode,
-          annotationActionChip: TabDevToolsHost.lastAnnotationActionChip,
         };
         if (tabSessionId !== undefined) {
           termContextData.annotationSessionId = tabSessionId;
@@ -13050,18 +13135,121 @@ export class NativeTabHost extends EventEmitter {
   }
 
   /**
-   * Run a multi-step interaction with the tab's pane attached and unthrottled for its whole
+   * Run a multi-step interaction with the tab's pane producing full-rate frames for its whole
    * duration. A background agent tab produces almost no frames (measured: 3 rAF per 500ms and a
    * CSS transition held at currentTime 0), so a drawer opened there never slides in and any
    * open/close measurement reads its start state. Captures attach per call; an interaction
    * that spans many input and evaluation round trips needs the surface held across all of them.
+   *
+   * A pane whose window cannot composite it (hidden, minimized, or a dock-preferred project parked
+   * behind the manager, whose own window is never shown) stays `visibilityState: hidden` even
+   * attached and unthrottled (measured on Electron 43: ~10 rAF/s, a 400ms transition at 25ms after
+   * 200ms). That pane is parked on an off-screen painting host for the run instead.
    */
   public async withPaintingSurface<T>(tabId: string | undefined, paneId: SplitPaneId | undefined, action: () => Promise<T>): Promise<T> {
-    const tab = this.tabs.get(tabId || this.activeTabId);
+    const targetId = tabId || this.activeTabId;
+    const tab = this.tabs.get(targetId);
     const isMobile = paneId === 'mobile';
     const view = isMobile ? tab?.mobileView : tab?.view;
     if (!tab || !view) return action();
+    if (this.isParkedForPainting(view) || await this.paneCannotPaint(view)) {
+      const parked = await this.runOnPaintingHost(view, targetId, paneId, action);
+      if (parked.ran) return parked.value as T;
+    }
     return this.runWithAttachedTabView(view, action, isMobile);
+  }
+
+  /**
+   * Whether the window that really holds `view` cannot give it frames: that window is hidden or
+   * minimized, or the pane is in it and its page still reports `hidden` (a window covered by
+   * other apps). A pane not in the window yet is answered by the in-window attach instead.
+   */
+  private async paneCannotPaint(view: WebContentsView): Promise<boolean> {
+    const win = this.shell?.presentingWindow;
+    if (!win || typeof win.isVisible !== 'function') return false;
+    if (win.isDestroyed() || !win.isVisible() || (typeof win.isMinimized === 'function' && win.isMinimized())) return true;
+    const wc = this.liveViewContents(view);
+    if (!wc || !this.isTabViewAttached(view)) return false;
+    const { promise, resolve } = Promise.withResolvers<unknown>();
+    const timer = setTimeout(() => resolve(undefined), 1000);
+    wc.executeJavaScript('document.visibilityState', false).then(resolve, () => resolve(undefined));
+    const state = await promise;
+    clearTimeout(timer);
+    return state === 'hidden';
+  }
+
+  /**
+   * Run `action` with `view` on a shown, off-screen, unfocusable window, where it is `visible` and
+   * gets full-rate frames (measured: 62 rAF per 500ms, transitions complete) without covering
+   * anything or taking focus. The last release throttles the pane before it leaves the host,
+   * destroys the host and re-asserts the presented tab. `ran: false` when no host could be made
+   * or a capture lift holds the pane: the caller falls back to the in-window attach.
+   */
+  private async runOnPaintingHost<T>(view: WebContentsView, tabId: string, paneId: SplitPaneId | undefined, action: () => Promise<T>): Promise<{ ran: boolean; value?: T }> {
+    if (!this.paintingHosts) this.paintingHosts = new Map();
+    let entry = this.paintingHosts.get(view);
+    if (!entry) {
+      if (!this.liveViewContents(view) || this.captureLift?.view === view) return { ran: false };
+      const size = this.getTabContentBounds(tabId, paneId) ?? { width: 1280, height: 800 };
+      const origin = this.offscreenCaptureOrigin(size.width, size.height);
+      let window: BrowserWindow | undefined;
+      try {
+        window = new BrowserWindow({
+          show: false,
+          frame: false,
+          skipTaskbar: true,
+          focusable: false,
+          minimizable: false,
+          resizable: false,
+          x: origin.x,
+          y: origin.y,
+          width: size.width,
+          height: size.height,
+          backgroundColor: '#ffffff',
+        });
+        window.showInactive();
+        if (this.shell.surface?.children?.includes(view)) this.shell.surface.removeChildView(view);
+        window.contentView.addChildView(view);
+        view.setBounds({ x: 0, y: 0, width: size.width, height: size.height });
+      } catch (err) {
+        console.warn('[native-tab-host] painting host unavailable:', err);
+        try { window?.destroy(); } catch {}
+        if (!this.isDisposed) this.reassertPresentedView();
+        return { ran: false };
+      }
+      entry = { window, count: 0 };
+      this.paintingHosts.set(view, entry);
+      recordLifecycleEvent('tabhost.paintingHost', { tabId, phase: 'parked', width: size.width, height: size.height });
+    }
+    entry.count++;
+    const releaseFrameHold = this.acquireFrameUnthrottleHold(view);
+    try {
+      try { view.webContents.invalidate(); } catch {}
+      // A freshly reparented view needs a couple of frames before its compositor produces output.
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 120);
+      await promise;
+      return { ran: true, value: await action() };
+    } finally {
+      this.releaseFrameUnthrottleHold(view, releaseFrameHold);
+      entry.count--;
+      if (entry.count === 0) this.closePaintingHost(view, entry, tabId);
+    }
+  }
+
+  private closePaintingHost(view: WebContentsView, entry: { window: BrowserWindow; count: number }, tabId?: string): void {
+    if (this.paintingHosts?.get(view) !== entry) return;
+    // Throttle a pane before it leaves a window, never after (see releaseTemporaryAttach).
+    this.setWebContentsThrottling(this.liveViewContents(view), true);
+    this.paintingHosts.delete(view);
+    try {
+      if (!entry.window.isDestroyed()) {
+        if (entry.window.contentView.children.includes(view)) entry.window.contentView.removeChildView(view);
+        entry.window.destroy();
+      }
+    } catch {}
+    recordLifecycleEvent('tabhost.paintingHost', { tabId, phase: 'released' });
+    if (!this.isDisposed) this.reassertPresentedView();
   }
 
   /**
@@ -13918,7 +14106,7 @@ export class NativeTabHost extends EventEmitter {
     this.reconcileTerminalActivityOnProjection(state);
     const sidebarContents = this.shell.sidebarView?.webContents;
     if (sidebarContents && !sidebarContents.isDestroyed()) {
-      const projection = this.terminalStateForWindow(state, undefined, sidebarContents.id);
+      const projection = this.projectionForSurface(state, sidebarContents.id);
       this.terminalDisplayedSessions.set(`c${sidebarContents.id}`, this.displayedSessionIdsOf(projection));
       safeSendWebContents(sidebarContents, 'antifan:terminal:session', projection);
     }
@@ -13928,7 +14116,7 @@ export class NativeTabHost extends EventEmitter {
         // outside the window's capsule filter.
         const boundSessionId = this.terminalWindowMeta.get(id)?.sessionId;
         const wcId = win.webContents.id;
-        const projection = this.terminalStateForWindow(state, boundSessionId, wcId);
+        const projection = this.projectionForSurface(state, wcId, boundSessionId);
         this.terminalDisplayedSessions.set(`w${id}`, this.displayedSessionIdsOf(projection));
         safeSendWebContents(win.webContents, 'antifan:terminal:session', projection);
       } else {
@@ -17779,6 +17967,10 @@ export class NativeTabHost extends EventEmitter {
       }
     } catch {}
     this.captureHostWindow = null;
+    for (const entry of this.paintingHosts?.values() ?? []) {
+      try { if (!entry.window.isDestroyed()) entry.window.destroy(); } catch {}
+    }
+    this.paintingHosts?.clear();
     // A held lift is released rather than silently dropped: the lease journals
     // its own lowering, buries the pane, and the raster still in flight ends on
     // the destroyed-contents guards it already has. A lifted view no tab record

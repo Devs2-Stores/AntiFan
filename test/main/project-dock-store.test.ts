@@ -7,28 +7,31 @@ import { ProjectDockStore } from '../../src/main/browser/project-dock-store';
 import { normalizeDockRect } from '../../src/main/browser/project-window-shell';
 
 function tmpFile(): string {
-  return path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'dock-store-')), 'nested', 'docked.json');
+  return path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'dock-store-')), 'nested', 'detached.json');
 }
 
-test('dock preference survives a restart and un-docking is remembered', () => {
+test('every project is docked until detached, and a detach survives a restart', () => {
   const file = tmpFile();
   const first = new ProjectDockStore(file);
-  assert.equal(first.isDocked('p1'), false);
-  assert.equal(first.set('p1', true), true);
+  assert.equal(first.isDocked('p1'), true);
   assert.equal(first.set('p1', true), false);
-  assert.equal(first.set('p2', true), true);
+  assert.equal(first.set('p1', false), true);
+  assert.equal(first.set('p1', false), false);
   assert.equal(first.set('p2', false), true);
+  assert.equal(first.set('p2', true), true);
   const second = new ProjectDockStore(file);
-  assert.deepEqual(second.list(), ['p1']);
+  assert.deepEqual(second.detached(), ['p1']);
+  assert.equal(second.isDocked('p1'), false);
+  assert.equal(second.isDocked('p2'), true);
 });
 
-test('a malformed file is an empty set', () => {
+test('a malformed file detaches nothing', () => {
   const file = tmpFile();
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, '{not json');
-  assert.deepEqual(new ProjectDockStore(file).list(), []);
+  assert.deepEqual(new ProjectDockStore(file).detached(), []);
   fs.writeFileSync(file, JSON.stringify(['a', 3, '', null, 'b']));
-  assert.deepEqual(new ProjectDockStore(file).list(), ['a', 'b']);
+  assert.deepEqual(new ProjectDockStore(file).detached(), ['a', 'b']);
 });
 
 test('dock rect is rounded and rejects non-finite or negative sizes', () => {

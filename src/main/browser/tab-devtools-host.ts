@@ -550,8 +550,6 @@ async function resolveChildFrame(wc: Electron.WebContents, frameRef: FrameRef, t
 }
 
 export class TabDevToolsHost {
-  public static lastAnnotationMode: string = 'direct';
-  public static lastAnnotationActionChip: string | null = null;
   private readonly ctx: TabDevToolsContext;
   private isFontFinderActive: boolean = false;
   private isLensActive: boolean = false;
@@ -812,8 +810,6 @@ export class TabDevToolsHost {
       tabId: activeTabId,
       sessions: selectAnnotationPickerRows(this.ctx.visibleTerminalSessions()),
       selectedSessionId: activeSessionId,
-      annotationMode: TabDevToolsHost.lastAnnotationMode,
-      annotationActionChip: TabDevToolsHost.lastAnnotationActionChip,
     };
     if (tabSessionId !== undefined) {
       termContextData.annotationSessionId = tabSessionId;
@@ -1115,12 +1111,6 @@ export class TabDevToolsHost {
         return p.replace(/\\/g, '/');
       };
 
-      if (typeof rawResult.mode === 'string' && ['direct', 'fast', 'core'].includes(rawResult.mode)) {
-        TabDevToolsHost.lastAnnotationMode = rawResult.mode;
-      }
-      if (typeof rawResult.actionChip === 'string' || rawResult.actionChip === null) {
-        TabDevToolsHost.lastAnnotationActionChip = rawResult.actionChip ?? null;
-      }
       const rawComment = rawResult.userComment?.trim() || 'Inspect the attached browser annotation, report observed evidence, and ask for the intended outcome before editing.';
       const promptText = rawComment.replace(/^(\s*\/queue\b\s*)+/gi, '/queue ');
       let fullPrompt = promptText;
