@@ -255,8 +255,13 @@ describe("leader headless ACP dispatch", () => {
     assert.equal(badMode.code, 2);
     assert.match(badMode.stderr, /cannot use --mode followup/);
 
+    // Explicit --cli omp requires --reason because agy is the default worker CLI
+    const ompNoReason = cli(w, ["dispatch", "--job", j.dir, "--headless", "--cli", "omp", "--tier", "mechanical", "--cwd", cwdDir, "--prompt", prompt1]);
+    assert.equal(ompNoReason.code, 2);
+    assert.match(ompNoReason.stderr, /--cli omp requires --reason/);
+
     // OMP headless dispatch without --worker (defaults to headless-r1)
-    const d1 = cli(w, ["dispatch", "--job", j.dir, "--headless", "--cli", "omp", "--tier", "mechanical", "--cwd", cwdDir, "--prompt", prompt1]);
+    const d1 = cli(w, ["dispatch", "--job", j.dir, "--headless", "--cli", "omp", "--reason", "test headless omp dispatch", "--tier", "mechanical", "--cwd", cwdDir, "--prompt", prompt1]);
     assert.equal(d1.code, 0, d1.stderr);
     assert.equal(d1.last.worker, "headless-r1");
     assert.equal(d1.last.cli, "omp");
@@ -288,7 +293,11 @@ describe("leader headless ACP dispatch", () => {
 
     // Follow-up headless with --cli agy (always fresh mode, no launch-rN.ps1, no registry needed)
     const prompt2 = makePrompt(w, j, "r2");
-    const d2 = cli(w, ["dispatch", "--job", j.dir, "--headless", "--cli", "agy", "--kind", "followup", "--model", "gemini-4-neon-high", "--prompt", prompt2]);
+    const d2 = cli(
+      w,
+      ["dispatch", "--job", j.dir, "--headless", "--cli", "agy", "--kind", "followup", "--model", "gemini-4-neon-high", "--prompt", prompt2],
+      { LEADER_AGY_BIN: FAKE_SCRIPT },
+    );
     assert.equal(d2.code, 0, d2.stderr);
     assert.equal(d2.last.cli, "agy");
     assert.equal(d2.last.mode, "fresh");
