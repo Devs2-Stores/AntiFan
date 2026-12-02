@@ -27,6 +27,7 @@ References (read when the condition holds):
 - `references/round-snapshot.md` and `references/round-restore.md`: `dispatch --files` backups and `LJ restore`. Read before a round touches a project without git, or to roll a round back.
 - `references/worker-resume.md`: `dispatch --kind followup --resume` for a closed pane. Read when the worker pane or its CLI session is gone.
 - `references/broadcast.md`: `LJ broadcast` to every live worker of your open jobs.
+- `references/send-and-worktree.md`: `LJ send` (one command for reply/answer/input/message/queue/followup), `dispatch --worktree auto`, `worktree-clean`, and the auto-close of worker panes in `close`.
 - `references/request-ledger.md`: `--request-id` and `LJ request-show`. Read before retrying a mutating command after a timeout.
 - `references/field-notes.md`: dated incidents. Not required.
 
