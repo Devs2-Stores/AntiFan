@@ -30,7 +30,9 @@ import { detectAgyDialog, detectAgyStopped, isTrustDialogForRound, readPaneSnaps
 
 export { ensureAgyTrustedWorkspace };
 import { headlessLiveInfo, isHeadlessRound, judgeHeadlessRound, liveHeadlessRounds, roundRunDir, spawnHeadlessWorker, stopHeadlessWorker, unsettledHeadlessError, waitPathsChange } from "./headless-dispatch.mjs";
+import { planSendRoute } from "./send-route.mjs";
 import { checkLoadAdmission } from "./load-gate.mjs";
+import { WorktreeError, createJobWorktree, removeJobWorktree, worktreeDirtyEntries } from "./job-worktree.mjs";
 
 let nudgeImpl = (terminal) => nudgeEnter(terminal);
 /** Test seam: replace the function that presses Enter in an unstarted worker pane. */
@@ -77,7 +79,7 @@ import { workerTurnState } from "./worker-status.mjs";
 import { RestoreError, runRestore } from "./round-restore.mjs";
 import { applyDepsUpdate, blockingSummary, depChain, depState, formatDepsNextHint, resolveInitialDeps } from "./job-deps.mjs";
 import { parseSnapshotMaxMb, splitFilePatterns, takeSnapshot } from "./round-snapshot.mjs";
-import { BroadcastError, runBroadcast, runBroadcastFlush, runBroadcastPending } from "./broadcast.mjs";
+import { BroadcastError, checkSendScope, inspectWorkerForBroadcast, runBroadcast, runBroadcastFlush, runBroadcastPending } from "./broadcast.mjs";
 import { checkIdempotentRequest, recordRequest, showRequest } from "./request-ledger.mjs";
 import { buildUnblockedEvent, enrichNeedsMeBoard, findReadyJobs, watchDepUnblock } from "./job-ready.mjs";
 import { applyQuestionsToBoard, collectPendingQuestions, EXIT_QUESTION, formatQuestionEvent, listPendingQuestions, nextWaitWake, readQuestionFile, validateQuestionId, validateReplyChoice, writeAnswerAtomic } from "./worker-questions.mjs";
@@ -253,6 +255,9 @@ Commands
        [--allow-busy] [--allow-busy-host --reason "<why>"] [--allow-low-memory] [--allow-low-disk] [--allow-no-owner] [--allow-extra-round --reason "<text>"]
        [--ignore-deps --reason "<why>"] [--allow-ide-suffix-model] [--force-load --reason "<why>"] [--cap name=NUMBER]... [--forbid "<action>"]...
        [--request-id ID] [--files "p1,p2"] [--snapshot-max-mb N] [--no-snapshot --reason "<why>"]
+       [--worktree auto [--worktree-base REF (default origin/main)] [--worktree-branch NAME (default leader/<slug>)]]
+       --worktree auto (git repos only) creates E:/Work/scratch/wt/<slug> on a new branch, stores {path,branch,base} in job.json as "worktree",
+       and makes it the worker's cwd (node_modules is never linked; run npm ci --ignore-scripts there if needed). Later rounds reuse it.
        Default worker CLI is agy (owner Tài, 02/12/2026: "Mặc định khi gọi Worker thì là Agy, fallback mới qua OMP"); when --tier and --model
        are omitted on a work/followup agy round it defaults to tier deep (gemini-4-neon-high). Automatic fallback to omp (recorded as
        round.worker.cliFallback {from:"agy", reason} with a stderr warning) happens only when agy is unavailable (missing agy binary,
@@ -401,6 +406,14 @@ Commands
        (evidence/pushed/review.findings arrays of strings, verify[].expect, needsInput.options), and the handover rules
        when --job names a leaderQa job. Exit 0 valid, 1 every error listed, 2 the file cannot be read. A worker self-checks
        its report with this: validate-report always answers "not settled yet" while the worker still runs.
+  send --job DIR --text "<text>" [--id q-<n>] [--choice "<option>"] [--owner-quote "<owner's words>"] [--worker TERMINAL] [--dry-run]
+       One command for every worker state (it replaces choosing between answer, reply, broadcast and dispatch --kind followup, which stay).
+       It picks the way itself: a pending mid-round question -> reply; a NEEDS_INPUT round -> answer, then the text goes to the pane;
+       an open Agy round -> typed into its pane as input + Enter; an open OMP round -> terminal.write {message} when idle, queued
+       (broadcast-queue.jsonl, flush later) when running/starting/waiting_user; no open round (worker done or pane gone) -> a followup
+       round whose prompt is the text (--worker TERMINAL for a fresh pane, plus the dispatch flags --tier/--model/--cli/--resume/--reason).
+       --dry-run prints the chosen route and writes nothing. Sending needs the Leader's own terminal and a worker this Leader opened.
+       Output: {cmd:"send", route, delivered:[{ok}], ...}; every send is logged in <job>/sends.jsonl. Exit 0 sent, 1 pane did not take it, 4 refused.
   answer --job DIR --text "<answer>" [--choice "<option>"] [--owner-quote "<owner's words>"] [--request-id ID]
        Record the user's answer to a NEEDS_INPUT round (state needs_input) and reopen that round: the answer lands in the
        ledger (job.answers, round.answer), state goes back to dispatched so wait watches the worker's next turn, and the
@@ -471,8 +484,11 @@ Commands
        Resolve a pending gate with the owner's explicit quote (required, 1-500 chars on one line).
   gates [--job DIR|--leader TERMINAL] [--all]
        List gates for one job or across a Leader's open jobs (pending first; --all includes closed jobs).
-  close --job DIR [--without-done] [--force] [--keep-workers] [--request-id ID]  state=closed (needs approval and a verified close round).
-       Refused (exit 4) while any worker terminal of the job is still open: terminal.close each first, then close.
+  close --job DIR [--without-done] [--force --reason "<why>"] [--keep-workers] [--request-id ID]  state=closed (needs approval and a verified close round).
+       A job dispatched with --worktree auto is refused while its worktree has uncommitted changes (--force --reason overrides, recorded as closeWorktreeOverride).
+       Worker panes this Leader opened for the job are closed automatically (close-worker.mjs); a pane it will not close, or one that
+       is still working, keeps the refusal below. --keep-workers skips the auto-close.
+       Refused (exit 4) while any worker terminal of the job is still open after that: terminal.close each first, then close.
        Active --headless rounds are stopped automatically by writing <runDir>/stop and waiting for state stopped.
        --keep-workers leaves them open on purpose; job.json then records workersKept, so status and the stop hook stop flagging them.
        A worker whose OMP has ended gets --settle-ms (default 5000) for its run file to go away (close-worker.mjs now waits
@@ -481,6 +497,9 @@ Commands
        An ad-hoc job reaches closed from state verified (record --kind adhoc PASS|WARN first). One left in worker_dead has
        no valid round to check: dispatch a new round to a fresh worker, or, once the user says the work stops,
        close --job DIR --force (explicit, never silently).
+  worktree-clean --job DIR
+       Remove the worktree of a closed job: symlinks/junctions inside it are unlinked first without following them, then plain
+       "git worktree remove" (never --force; a dirty tree is refused). The branch is kept; output says how many commits it is ahead of base.
   restore --job DIR --round N [--dry-run] [--file PATH]...
        Restore files from <job>/snapshots/r<N>/manifest.json: copies existed=true files back (after checking sha256)
        and deletes existed=false files created by the worker. Saves current files into <job>/snapshots/r<N>/pre-restore-<ts>/
@@ -625,8 +644,10 @@ function shortDiskVolume(reading) {
 
 const gb = (bytes) => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 
+let emitSink = null;
 function emit(obj) {
-  process.stdout.write(`${JSON.stringify(obj)}\n`);
+  if (emitSink) emitSink.push(obj);
+  else process.stdout.write(`${JSON.stringify(obj)}\n`);
 }
 
 function writeJsonAtomic(file, obj) {
@@ -1811,7 +1832,30 @@ async function cmdDispatch(flags) {
   // The worker's project folder: --cwd on the first dispatch, remembered on the job for later rounds. A folder bound to
   // a Haravan theme gets its hrv session probed first: an expired token fails every theme command a worker would try, so
   // the round gets a LOGIN block (services@f1genz.com + OTP from otp-inbox) instead of a refusal.
-  const cwdFlag = one(flags, "cwd");
+  let cwdFlag = one(flags, "cwd");
+  const worktreeFlag = one(flags, "worktree");
+  if (worktreeFlag !== undefined) {
+    if (worktreeFlag !== "auto") throw new CliError(EXIT.USAGE, '--worktree only accepts "auto"');
+    if (job.worktree?.path && !job.worktree.removedAt) {
+      cwdFlag = job.worktree.path; // later rounds reuse the job's worktree
+    } else {
+      const repoDir = cwdFlag !== undefined ? path.resolve(String(cwdFlag)) : job.cwd ? path.resolve(job.cwd) : process.cwd();
+      try {
+        job.worktree = createJobWorktree({
+          repoDir,
+          slug: job.slug,
+          base: one(flags, "worktree-base") || undefined,
+          branch: one(flags, "worktree-branch") || null,
+          root: process.env.LEADER_WORKTREE_ROOT || undefined,
+        });
+      } catch (e) {
+        if (e instanceof WorktreeError) throw new CliError(EXIT.REFUSED, e.message, e.extra);
+        throw e;
+      }
+      saveJob(dir, job);
+      cwdFlag = job.worktree.path;
+    }
+  }
   let themeCwd = typeof job.cwd === "string" && job.cwd ? path.resolve(job.cwd) : null;
   if (cwdFlag !== undefined) {
     themeCwd = path.resolve(String(cwdFlag));
@@ -4161,6 +4205,37 @@ function cmdApprove(flags) {
   return EXIT.OK;
 }
 
+let workerCloserImpl = null;
+/** Test seam: replace the function that runs close-worker.mjs for `close` (ids, flags) -> { exit, lines, stderr? }. */
+export function setWorkerCloserImpl(fn) {
+  workerCloserImpl = fn ?? null;
+}
+
+/**
+ * `close` auto-closes the job's worker panes through close-worker.mjs, which only closes workers this Leader's registry
+ * names (another Leader's pane or an unregistered split is `refused`) and honours the busy-worker guard. Any failure is
+ * recorded in the result and skipped: the caller re-reads the live workers and keeps its own refusal for what is left.
+ */
+function autoCloseWorkers(ids, flags) {
+  if (!ids.length) return null;
+  try {
+    if (workerCloserImpl) return { requested: ids, ...workerCloserImpl(ids, flags) };
+    const leader = one(flags, "leader") || process.env.ANTIFAN_TERMINAL_SESSION_ID;
+    const args = [path.join(HERE, "close-worker.mjs"), ...(leader ? ["--leader", leader] : []), "--config-dir", one(flags, "config-dir") || defaultDirs().configDir, "--runs-dir", runsDirOf(flags), ...ids];
+    const res = spawnSync(/node(\.exe)?$/i.test(process.execPath) ? process.execPath : "node", args, { encoding: "utf8", windowsHide: true, timeout: 5 * 60_000 });
+    const lines = String(res.stdout ?? "").split(/\r?\n/).filter(Boolean).map((l) => {
+      try {
+        return JSON.parse(l);
+      } catch {
+        return l;
+      }
+    });
+    return { requested: ids, exit: res.status, lines, ...(res.stderr ? { stderr: String(res.stderr).slice(0, 300) } : {}) };
+  } catch (e) {
+    return { requested: ids, exit: null, error: String(e?.message ?? e).slice(0, 300) };
+  }
+}
+
 async function cmdClose(flags) {
   const { dir, job } = loadJob(flags);
   const reqCtx = beginRequest("close", job, dir, flags);
@@ -4193,6 +4268,19 @@ async function cmdClose(flags) {
   }
   const keep = one(flags, "keep-workers") === true;
   const closeReason = String(one(flags, "reason") ?? "").replace(/\s+/g, " ").trim();
+  let worktreeOverride = null;
+  if (job.worktree?.path && !job.worktree.removedAt) {
+    const dirty = worktreeDirtyEntries(job.worktree.path);
+    if (dirty?.length) {
+      if (!force || !closeReason) {
+        throw new CliError(EXIT.REFUSED, `worktree ${job.worktree.path} (branch ${job.worktree.branch}) has ${dirty.length} uncommitted change(s): commit them (or ask the worker to), or pass --force --reason "<why they may be lost>"`, {
+          dirtyWorktree: { path: job.worktree.path, branch: job.worktree.branch, entries: dirty.slice(0, 20), total: dirty.length },
+          next: `git -C ${job.worktree.path} status ; commit, then close again (or close --force --reason "<why>")`,
+        });
+      }
+      worktreeOverride = { at: Date.now(), reason: closeReason, path: job.worktree.path, dirty: dirty.length };
+    }
+  }
   const settleMs = Number(one(flags, "settle-ms") ?? 5000);
   if (!Number.isFinite(settleMs) || settleMs < 0) throw new CliError(EXIT.USAGE, "--settle-ms must be a number >= 0");
   const runsDir = runsDirOf(flags);
@@ -4247,6 +4335,11 @@ async function cmdClose(flags) {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
     live = readLive();
   }
+  let autoClosed = null;
+  if (live.length && !keep) {
+    autoClosed = autoCloseWorkers(live.map((w) => w.terminal), flags);
+    live = readLive();
+  }
   if (live.length && !keep) {
     throw new CliError(
       EXIT.REFUSED,
@@ -4288,11 +4381,12 @@ async function cmdClose(flags) {
     }
   }
   if (closeForceOverride) job.closeForceOverride = closeForceOverride;
+  if (worktreeOverride) job.closeWorktreeOverride = worktreeOverride;
   if (live.length) job.workersKept = true;
   job.state = "closed";
   job.closedAt = Date.now();
   const closeAt = job.closedAt;
-  const leftOpen = { ...(stoppedHeadless.length ? { stoppedHeadless } : {}), ...(live.length ? { leftOpen: live.map((w) => w.terminal) } : {}), ...(closeForceOverride ? { closeForceOverride } : {}) };
+  const leftOpen = { ...(stoppedHeadless.length ? { stoppedHeadless } : {}), ...(live.length ? { leftOpen: live.map((w) => w.terminal) } : {}), ...(closeForceOverride ? { closeForceOverride } : {}), ...(worktreeOverride ? { worktreeOverride } : {}), ...(autoClosed ? { autoClosed } : {}) };
   recordRequest(job, reqCtx, { cmd: "close", ok: true, job: job.job, state: job.state, lesson: null, ...leftOpen }, closeAt);
   saveJob(dir, job);
   // Learning is fail-open: the job is already closed on disk, and nothing below may fail or block the close.
@@ -4311,6 +4405,24 @@ async function cmdClose(flags) {
   emit(out);
   return EXIT.OK;
 }
+/** `worktree-clean`: remove the worktree of a closed job (links unlinked first, never --force). */
+function cmdWorktreeClean(flags) {
+  const { dir, job } = loadJob(flags);
+  if (!job.worktree?.path) throw new CliError(EXIT.USAGE, "job has no worktree (it was not dispatched with --worktree auto)");
+  if (job.state !== "closed") throw new CliError(EXIT.REFUSED, `worktree-clean needs a closed job, state is ${job.state}`);
+  let res;
+  try {
+    res = removeJobWorktree(job.worktree);
+  } catch (e) {
+    if (e instanceof WorktreeError) throw new CliError(EXIT.REFUSED, e.message, e.extra);
+    throw e;
+  }
+  job.worktree = { ...job.worktree, removedAt: Date.now() };
+  saveJob(dir, job);
+  emit({ cmd: "worktree-clean", ok: true, job: job.job, path: job.worktree.path, ...res });
+  return EXIT.OK;
+}
+
 
 function throwGateResult(res) {
   throw new CliError(res.code === "REFUSED" ? EXIT.REFUSED : EXIT.USAGE, res.error);
@@ -4813,7 +4925,165 @@ async function cmdRead(flags) {
 
 // ---------------------------------------------------------------- main
 
+let sendDeliverImpl = null;
+/** Test seam: replace terminal delivery of `send`: (terminal, steps[]) -> Promise<[{ok, ...}]> where each step is a terminal.write payload minus sessionId. */
+export function setSendDeliverImpl(fn) {
+  sendDeliverImpl = fn ?? null;
+}
+
+/** Run a command function while collecting what it emits instead of printing it. */
+async function captured(fn) {
+  const prev = emitSink;
+  const sink = [];
+  emitSink = sink;
+  try {
+    const code = await fn();
+    return { code, out: sink.at(-1) ?? null };
+  } finally {
+    emitSink = prev;
+  }
+}
+
+/** terminal.write steps for a worker pane: an Agy pane gets `input` then Enter, an OMP pane gets `message`. */
+const deliverSteps = (cli, text) => (cli === "agy" ? [{ input: text }, { key: "enter" }] : [{ message: text }]);
+
+async function deliverToPane(terminal, steps, flags) {
+  if (sendDeliverImpl) return sendDeliverImpl(terminal, steps);
+  const leader = one(flags, "leader") || process.env.ANTIFAN_TERMINAL_SESSION_ID || null;
+  const configDir = one(flags, "config-dir") || defaultDirs().configDir;
+  const registry = readRegistry(configDir);
+  try {
+    checkSendScope({ leader, configDir, env: process.env, registry });
+  } catch (e) {
+    if (e instanceof BroadcastError) throw new CliError(e.code, e.message, e.extra);
+    throw e;
+  }
+  if (registry?.workers?.[terminal]?.leaderId !== leader) throw new CliError(EXIT.REFUSED, `${terminal} is not registered as a worker of ${leader}: send only reaches this Leader's own panes`);
+  const mcp = new McpStdio();
+  const results = [];
+  try {
+    await mcp.start();
+    for (const step of steps) {
+      try {
+        const res = await mcp.call("terminal.write", { sessionId: terminal, ...step });
+        results.push(res && res.written === false ? { ok: false, error: String(res.message ?? "written:false").slice(0, 200) } : { ok: true });
+      } catch (e) {
+        results.push({ ok: false, error: `${e.code ?? "ERROR"}: ${String(e.message ?? e).slice(0, 200)}` });
+        break;
+      }
+    }
+  } catch (e) {
+    results.push({ ok: false, error: `cannot start the AntiFan MCP proxy: ${e.message}` });
+  } finally {
+    mcp.stop();
+  }
+  return results;
+}
+
+/**
+ * `send`: one command for every worker state. planSendRoute (send-route.mjs) picks the way: reply to a pending worker
+ * question, answer a NEEDS_INPUT round, type into an Agy pane (input + Enter), message or queue for an OMP pane, or start a
+ * followup round when the worker is done. answer/reply/broadcast/dispatch --kind followup keep working unchanged.
+ */
+async function cmdSend(flags) {
+  const { dir, job } = loadJob(flags);
+  const rawText = one(flags, "text");
+  if (typeof rawText !== "string" || !rawText.trim()) throw new CliError(EXIT.USAGE, 'send needs --text "<what the worker must know or do>"');
+  const text = rawText.replace(/\s+/g, " ").trim();
+  const runsDir = runsDirOf(flags);
+  const sessionsDir = one(flags, "sessions-dir") || defaultSessionsDir();
+  const configDir = one(flags, "config-dir") || defaultDirs().configDir;
+  reconcileSettled(dir, job, runsDir);
+  const pending = listPendingQuestions(dir, { job: job.job, jobDir: dir });
+  const plan = planSendRoute({ job, pendingQuestions: pending, questionId: one(flags, "id") ?? null, inspect: { runsDir, sessionsDir, configDir, registry: readRegistry(configDir) } });
+  if (plan.route === "refuse") throw new CliError(EXIT.REFUSED, plan.why);
+  const base = { cmd: "send", job: job.job, jobDir: fwd(dir), route: plan.route, why: plan.why };
+  if (one(flags, "dry-run") === true) {
+    emit({ ...base, ok: true, dryRun: true, ...(plan.terminal ? { worker: plan.terminal } : {}), ...(plan.questionId ? { id: plan.questionId } : {}) });
+    return EXIT.OK;
+  }
+  const cliMentions = scanCliApprovals(text);
+  if (cliMentions.length && plan.route !== "reply" && plan.route !== "answer") requireOwnerQuote(flags, cliMentions, "the message");
+  const pick = (...names) => names.filter((n) => one(flags, n) !== undefined).map((n) => [n, many(flags, n)]);
+  const log = (extra) => {
+    try {
+      fs.appendFileSync(path.join(dir, "sends.jsonl"), `${JSON.stringify({ at: Date.now(), route: plan.route, text: text.slice(0, 500), ...extra })}\n`);
+    } catch {}
+  };
+  const finish = (extra, ok = true) => {
+    emit({ ...base, ok, ...extra });
+    return ok ? EXIT.OK : EXIT.CHECK_FAILED;
+  };
+  if (plan.route === "reply") {
+    const f = new Map([["job", [dir]], ["id", [plan.questionId]], ["text", [text]], ...pick("choice", "owner-quote", "answered-by")]);
+    const res = await captured(() => cmdReply(f));
+    log({ id: plan.questionId });
+    return finish({ id: plan.questionId, result: res.out });
+  }
+  if (plan.route === "answer") {
+    const f = new Map([["job", [dir]], ["text", [text]], ...pick("choice", "owner-quote", "request-id")]);
+    const res = await captured(() => cmdAnswer(f));
+    const out = res.out;
+    if (!out || out.replayed) return finish({ result: out });
+    const cli = out.cli === "agy" ? "agy" : "omp";
+    const delivered = await deliverToPane(out.worker, deliverSteps(cli, out.message), flags);
+    log({ worker: out.worker, delivered });
+    const ok = delivered.every((d) => d.ok);
+    return finish({ worker: out.worker, cli, delivered, message: out.message, ...(ok ? {} : { note: `the round is reopened but the pane did not take the text: terminal.write ${JSON.stringify(deliverSteps(cli, out.message))} to ${out.worker} yourself` }) }, ok);
+  }
+  if (plan.route === "input") {
+    const delivered = await deliverToPane(plan.terminal, deliverSteps("agy", text), flags);
+    log({ worker: plan.terminal, delivered });
+    return finish({ worker: plan.terminal, cli: "agy", delivered }, delivered.every((d) => d.ok));
+  }
+  if (plan.route === "message" || plan.route === "queue") {
+    const leader = one(flags, "leader") || process.env.ANTIFAN_TERMINAL_SESSION_ID || null;
+    let res;
+    try {
+      res = await runBroadcast({ jobs: [{ dir, job }], leader, explicitLeader: one(flags, "leader") || null, runsDir, sessionsDir, configDir, env: process.env, text, all: true, send: true });
+    } catch (e) {
+      if (e instanceof BroadcastError) throw new CliError(e.code, e.message, e.extra);
+      throw e;
+    }
+    log({ worker: plan.terminal, broadcast: res.id, sent: res.sent, queued: res.queued });
+    return finish({ worker: plan.terminal, cli: "omp", broadcast: res.id, sent: res.sent, deferred: res.deferred, queued: res.queued, failed: res.failed, note: res.note }, res.ok);
+  }
+  // followup: the worker is done (or gone); a new round carries the text.
+  const n = job.rounds.length + 1;
+  const promptPath = promptPathFor(dir, job, n);
+  const last = [...job.rounds].reverse().find((r) => r.worker?.terminal);
+  const headless = plan.headless === true || (last && isHeadlessRound(last) && one(flags, "worker") === undefined);
+  let worker = one(flags, "worker");
+  if (!headless && worker === undefined) {
+    const prev = last?.worker?.terminal ?? null;
+    const info = prev ? inspectWorkerForBroadcast(prev, last.worker?.cli === "agy" ? "agy" : "omp", { runsDir, sessionsDir, configDir, registry: readRegistry(configDir) }) : null;
+    if (!prev || !info?.alive) {
+      throw new CliError(EXIT.USAGE, `the worker pane ${prev ?? ""} of this job is gone: pass --worker TERMINAL (a fresh pane; --resume continues the earlier session)`, {
+        next: `node ${fwd(path.join(HERE, "leader-job.mjs"))} send --job ${fwd(dir)} --text "..." --worker <TERMINAL> [--resume] [--tier standard]`,
+      });
+    }
+    worker = prev;
+  }
+  fs.writeFileSync(promptPath, `Job {{JOB}}, vòng {{ROUND}} (followup). Yêu cầu tiếp theo từ Leader:\n\n${text}\n\nGhi report (leader-report/1) vào {{REPORT_PATH}}. Thư mục job: {{JOB_DIR}}.\n`);
+  const f = new Map(flags);
+  for (const k of ["text", "id", "choice", "dry-run"]) f.delete(k);
+  f.set("kind", ["followup"]);
+  f.set("prompt", [promptPath]);
+  if (headless) f.set("headless", [true]);
+  else f.set("worker", [worker]);
+  const res = await captured(() => cmdDispatch(f));
+  const out = res.out;
+  if (!out || out.replayed || headless) return finish({ round: out?.round ?? n, dispatch: out });
+  const cli = loadJob(f).job.rounds.at(-1)?.worker?.cli === "agy" ? "agy" : "omp";
+  const steps = out.message !== undefined ? deliverSteps(cli, out.message) : [{ input: out.input }];
+  const delivered = await deliverToPane(out.worker, steps, flags);
+  log({ worker: out.worker, round: out.round, delivered });
+  const ok = delivered.every((d) => d.ok);
+  return finish({ round: out.round, worker: out.worker, mode: out.mode, delivered, reportPath: out.reportPath, ...(ok ? {} : { note: `round ${out.round} is dispatched but the pane did not take the text: terminal.write the dispatch input yourself` }) }, ok);
+}
+
 const COMMANDS = {
+  send: cmdSend,
   reap: cmdReap,
   broadcast: cmdBroadcast,
   init: cmdInit,
@@ -4842,6 +5112,7 @@ const COMMANDS = {
   "gate-resolve": cmdGateResolve,
   gates: cmdGates,
   close: cmdClose,
+  "worktree-clean": cmdWorktreeClean,
   "needs-me": cmdNeedsMe,
   ready: cmdReady,
   lessons: cmdLessons,
@@ -4851,7 +5122,7 @@ const COMMANDS = {
 };
 
 /** Commands whose state or flag refusals print the exact command that works now (`next:` line and JSON `next` field). */
-const NEXT_HINT_COMMANDS = new Set(["record", "approve", "gate-create", "gate-resolve", "close", "dispatch", "validate-report", "fill-task", "restore", "deps", "reply"]);
+const NEXT_HINT_COMMANDS = new Set(["record", "approve", "gate-create", "gate-resolve", "close", "dispatch", "validate-report", "fill-task", "restore", "deps", "reply", "send"]);
 
 /** The command shape to retype when a flag was wrong, so the option names never have to be guessed. */
 const COMMAND_FORMS = {
@@ -4859,14 +5130,15 @@ const COMMAND_FORMS = {
   approve: "approve --job DIR [--allow-outstanding]   # only after the user's explicit yes",
   "gate-create": 'gate-create --job DIR --title "<text>" [--blocks dispatch|close]',
   "gate-resolve": 'gate-resolve --job DIR --id g-<n> --approve|--reject --owner-quote "<owner\'s words>"',
-  close: "close --job DIR [--without-done] [--keep-workers]",
-  dispatch: "dispatch --job DIR [--worker TERMINAL] [--headless] [--cli agy|omp] [--reason \"<why>\"] [--kind work|followup|close|review] [--prompt FILE] [--resume] [--cwd DIR] [--allow-busy-host --reason \"<why>\"] [--files \"p1,p2\"] [--snapshot-max-mb N] [--no-snapshot --reason \"<why>\"] [--skip-token-probe] [--ignore-deps --reason TEXT] [--allow-ide-suffix-model]",
+  close: "close --job DIR [--without-done] [--keep-workers] [--force --reason \"<why dirty worktree / active worker is fine>\"]",
+  dispatch: "dispatch --job DIR [--worker TERMINAL] [--headless] [--cli agy|omp] [--reason \"<why>\"] [--kind work|followup|close|review] [--prompt FILE] [--resume] [--cwd DIR] [--worktree auto [--worktree-base REF] [--worktree-branch NAME]] [--allow-busy-host --reason \"<why>\"] [--files \"p1,p2\"] [--snapshot-max-mb N] [--no-snapshot --reason \"<why>\"] [--skip-token-probe] [--ignore-deps --reason TEXT] [--allow-ide-suffix-model]",
   worker: 'worker note --job DIR --round N --text "<note <=500 chars>" | worker done --job DIR --round N --outcome succeeded|failed --report FILE',
   read: "read --job DIR [--round N] [--limit 40]",
   "validate-report": "validate-report --job DIR [--round N]",
   "fill-task": "fill-task --job DIR --task-file FILE [--customer-file FILE] [--label TEXT]",
   restore: "restore --job DIR --round N [--dry-run] [--file PATH]...",
   deps: "deps --job DIR [--add <jobDir>]... [--remove <jobDir>]...",
+  send: 'send --job DIR --text "<text>" [--id q-<n>] [--choice "<option>"] [--owner-quote "<owner\'s words>"] [--worker TERMINAL] [--dry-run]',
   reply: 'reply --job DIR --id q-<n> --text "<answer>" [--choice "<option>"] [--owner-quote "<owner\'s words>"]',
 };
 
