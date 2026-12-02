@@ -68,7 +68,18 @@ function world() {
  * init unless the call passes envOverride `{ KEEP_LEADER_QA: "1" }`. leader-job-handover.test.mjs covers the new model.
  */
 function cli(w, args, envOverride = {}) {
-  const r = spawnSync(process.execPath, [CLI, ...tierArgs(evidenceArgs(w, args))], { encoding: "utf8", env: { ...w.env, ...envOverride } });
+  const finalArgs = [...tierArgs(evidenceArgs(w, args))];
+  const ci = finalArgs.indexOf("--cli");
+  if (finalArgs[0] === "dispatch" && ci >= 0 && String(finalArgs[ci + 1]).toLowerCase() === "omp" && !finalArgs.includes("--reason")) {
+    finalArgs.push("--reason", "test fixture picks omp");
+  }
+  const env = { ...w.env, ...envOverride };
+  // This suite drives OMP run files (writeRun/settle) without passing --cli:
+  // simulate agy unavailable when --cli is omitted so dispatch exercises OMP fallback without injecting --reason.
+  if (finalArgs[0] === "dispatch" && !finalArgs.includes("--cli") && !Object.hasOwn(envOverride, "LEADER_AGY_BIN") && !Object.hasOwn(w.env, "LEADER_AGY_BIN")) {
+    env.LEADER_AGY_BIN = "";
+  }
+  const r = spawnSync(process.execPath, [CLI, ...finalArgs], { encoding: "utf8", env });
   const lines = r.stdout.split("\n").filter((l) => l.startsWith("{")).map((l) => JSON.parse(l));
   const last = lines.at(-1);
   if (args[0] === "init" && r.status === 0 && last?.jobDir && !envOverride.KEEP_LEADER_QA) {
