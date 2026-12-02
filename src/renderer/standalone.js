@@ -2537,6 +2537,18 @@ function applyTermCursorBlink(term, shouldBlink) {
   }
 }
 
+// A pane on screen that the user is not driving (an unfocused split, or any pane while the
+// window is quiet) paints at most once per window instead of once per output chunk, so a row
+// of streaming agents does not keep the GPU painting at frame rate. Hidden panes never reach
+// xterm at all; they buffer in pendingQueue.
+const UNFOCUSED_PANE_PAINT_WINDOW_MS = 250;
+
+function applyPaneWriteCoalesce(owner, coalesce) {
+  const ms = coalesce ? UNFOCUSED_PANE_PAINT_WINDOW_MS : 0;
+  owner.writeCoalesceMs = ms;
+  if (owner.writeTarget) window.globalTerminalWriteDispatcher?.setCoalesce?.(owner.writeTarget, ms);
+}
+
 function syncTerminalCursorBlink() {
   const isQuiet = Boolean(document.body && document.body.classList && document.body.classList.contains('af-quiet'));
   const documentHidden = Boolean(document.hidden);
@@ -2561,6 +2573,7 @@ function syncTerminalCursorBlink() {
     if (!item || item.released || !item.term) continue;
     const paneVisible = Boolean(item.paneEl && item.paneEl.classList.contains('active'));
     const paneFocused = Boolean(mainHasFocus && id === activeId);
+    applyPaneWriteCoalesce(item, paneVisible && (isQuiet || splitHasFocus));
     applyTermCursorBlink(item.term, blinkPolicy({
       windowFocused: terminalWindowFocused,
       isQuiet,
@@ -2573,6 +2586,7 @@ function syncTerminalCursorBlink() {
   for (const pane of splitPanes.values()) {
     if (!pane || pane.released || !pane.term) continue;
     const paneFocused = Boolean(splitHasFocus && pane.id === splitFocusedId);
+    applyPaneWriteCoalesce(pane, isQuiet || !paneFocused);
     applyTermCursorBlink(pane.term, blinkPolicy({
       windowFocused: terminalWindowFocused,
       isQuiet,
@@ -4449,6 +4463,7 @@ function getWriteTargetFor(item) {
     }
     notifyDeltaFlushComplete(item);
   }, () => handleWriteQueueOverflow(item));
+  dispatcher.setCoalesce?.(item.writeTarget, item.writeCoalesceMs || 0);
   return item.writeTarget;
 }
 
@@ -4468,6 +4483,7 @@ function writeToSplitPane(pane, chunk) {
   if (dispatcher) {
     if (!pane.writeTarget || pane.writeTarget.term !== pane.term) {
       pane.writeTarget = dispatcher.createTarget(pane.term, afterPaint, () => handleWriteQueueOverflow(pane));
+      dispatcher.setCoalesce?.(pane.writeTarget, pane.writeCoalesceMs || 0);
     }
     try {
       __terminalBench?.record('T2', { sessionId: pane.id });

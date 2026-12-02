@@ -12,6 +12,8 @@ var module = { exports: exports };
  *    yields to requestAnimationFrame once cumulative work within a frame reaches the frame time budget (8 ms).
  * 4. Queue Cap & Overflow Callback: Bounds queued characters per terminal (8 MiB by default) and notifies the
  *    caller to trigger authoritative resync instead of growing unboundedly.
+ * 5. Paint Coalescing: a target with `coalesceMs > 0` (a visible pane the user is not driving) starts at most
+ *    one drain per window, so N streaming background panes cost N paints per window instead of one per chunk.
  */
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.globalTerminalWriteDispatcher = exports.TerminalWriteDispatcher = exports.FAST_PATH_MAX_CHARS = exports.DEFAULT_MAX_QUEUE_CHARS = exports.DEFAULT_FRAME_BUDGET_MS = exports.MAX_FRAME_WRITE_BYTES = exports.MAX_SLICE_WRITE_CHARS = void 0;
@@ -157,6 +159,8 @@ class TerminalWriteDispatcher {
         this.now =
             options?.now ??
                 (() => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now()));
+        this.scheduleTimeout = options?.scheduleTimeout ?? ((cb, delayMs) => setTimeout(cb, delayMs));
+        this.cancelTimeout = options?.cancelTimeout ?? ((id) => clearTimeout(id));
         if (options?.requestFrame) {
             this.requestFrame = options.requestFrame;
         }
@@ -339,6 +343,35 @@ class TerminalWriteDispatcher {
             target.writeRafId = handle;
         }
     }
+    scheduleCoalescedFlush(target, delayMs) {
+        const gen = target.writeGeneration;
+        target.coalesceTimerId = this.scheduleTimeout(() => {
+            target.coalesceTimerId = null;
+            if (target.writeGeneration !== gen)
+                return;
+            target.lastCoalescedFlushAt = this.now();
+            this.flushWrite(target);
+        }, delayMs);
+    }
+    /**
+     * Sets the paint window for a target; 0 restores immediate delivery. Dropping the window
+     * releases what it was holding right away, so a pane the user returns to is current.
+     */
+    setCoalesce(target, coalesceMs) {
+        if (!target)
+            return;
+        const next = Number.isFinite(coalesceMs) && coalesceMs > 0 ? coalesceMs : 0;
+        if (target.coalesceMs === next)
+            return;
+        target.coalesceMs = next;
+        if (next > 0 || target.coalesceTimerId === null)
+            return;
+        this.cancelTimeout(target.coalesceTimerId);
+        target.coalesceTimerId = null;
+        if (!target.isWriting && target.writeQueue.length > 0 && target.writeRafId === null && target.writeSliceId === null) {
+            this.scheduleSliceFlush(target);
+        }
+    }
     createTarget(term, onPostWrite, onOverflow) {
         return {
             term,
@@ -351,6 +384,9 @@ class TerminalWriteDispatcher {
             frameWorkMs: 0,
             frameBudgetAnchor: null,
             lastWorkEndTime: null,
+            coalesceMs: 0,
+            coalesceTimerId: null,
+            lastCoalescedFlushAt: null,
             onPostWrite,
             onOverflow,
         };
@@ -381,6 +417,20 @@ class TerminalWriteDispatcher {
         // If a write is currently in-flight in xterm, let the in-flight callback drain the queue to maintain strict FIFO
         if (target.isWriting) {
             return;
+        }
+        // A coalescing target starts at most one drain per window: the first chunk after a
+        // quiet window paints at once, later ones wait for the window to reopen and drain together.
+        if (target.coalesceMs > 0) {
+            if (target.coalesceTimerId !== null || target.writeRafId !== null || target.writeSliceId !== null) {
+                return;
+            }
+            const now = this.now();
+            const waitMs = target.lastCoalescedFlushAt === null ? 0 : target.lastCoalescedFlushAt + target.coalesceMs - now;
+            if (waitMs > 0) {
+                this.scheduleCoalescedFlush(target, waitMs);
+                return;
+            }
+            target.lastCoalescedFlushAt = now;
         }
         // Fast-path: single small interactive keystroke/chunk (<= 256 chars) when idle -> flush immediately (0ms latency)
         if (target.writeQueue.length === 1 &&
@@ -523,6 +573,10 @@ class TerminalWriteDispatcher {
         if (target.writeSliceId !== null) {
             this.cancelImmediate(target.writeSliceId);
             target.writeSliceId = null;
+        }
+        if (target.coalesceTimerId !== null) {
+            this.cancelTimeout(target.coalesceTimerId);
+            target.coalesceTimerId = null;
         }
         target.writeQueue = [];
         target.queueByteLength = 0;
