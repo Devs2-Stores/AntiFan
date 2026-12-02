@@ -7638,7 +7638,7 @@ function refreshHeaderActivity(header) {
   const ids = folderHeaderSessionIds.get(header.getAttribute('data-category') || '') || [];
   let best = 'idle';
   for (const id of ids) {
-    const state = headerActivityBySession.get(id) || resolveTabActivityState(id, sessionActivity.get(id));
+    const state = headerActivityBySession.get(id) || headerSessionState(id);
     if ((HEADER_ACTIVITY_RANK[state] || 0) > (HEADER_ACTIVITY_RANK[best] || 0)) best = state;
   }
   if (beacon._activityState === best) return;
@@ -7649,8 +7649,20 @@ function refreshHeaderActivity(header) {
   beacon.title = spec ? spec.title : '';
 }
 
-function noteHeaderActivity(sessionId) {
+/**
+ * A session's state as its project header counts it. An agent that asks the user (OMP `ask`,
+ * a permission prompt) is reported by its run card, not by its output, so that card's
+ * `waiting_user` wins over whatever the output scan last saw.
+ */
+function headerSessionState(sessionId) {
   const state = resolveTabActivityState(sessionId, sessionActivity.get(sessionId));
+  if (state === 'sleeping') return state;
+  const card = runCards.get(sessionId);
+  return card && card.state === 'waiting_user' ? 'waiting' : state;
+}
+
+function noteHeaderActivity(sessionId) {
+  const state = headerSessionState(sessionId);
   if (headerActivityBySession.get(sessionId) === state) return;
   headerActivityBySession.set(sessionId, state);
   const key = headerKeyBySession.get(sessionId);
@@ -7767,12 +7779,15 @@ function runCardListFromPayload(payload) {
 function applyRunCardStates(payload) {
   const list = runCardListFromPayload(payload);
   if (!list) return;
+  const previous = [...runCards.keys()];
   runCards.clear();
   for (const card of list) {
     if (card && typeof card === 'object' && typeof card.terminalSessionId === 'string' && card.terminalSessionId) {
       runCards.set(card.terminalSessionId, card);
     }
   }
+  // The project header's beacon counts a waiting run card: repaint every session it changed.
+  for (const sid of new Set([...previous, ...runCards.keys()])) noteHeaderActivity(sid);
   if (!tabsEl) return;
   forEachTabWrap((wrap) => {
     const sid = wrap.getAttribute('data-session-id');
@@ -10253,8 +10268,8 @@ function renderTabs() {
       if (!findSession(sid)) stripLastActiveByGroup.delete(key);
     }
   }
-  // A Web tab belongs to the project the strip shows: another project on screen drops it.
-  if (webSelectedProjectId && (webProjectIdOfGroup(stripGroup) !== webSelectedProjectId || activeId !== webSelectedAtActiveId)) clearWebSelection(false, true);
+  // A Web tab belongs to the terminal the strip shows: another project or terminal drops it.
+  if (webSelectedProjectId && (webProjectIdForStrip(stripGroup) !== webSelectedProjectId || activeId !== webSelectedAtActiveId)) clearWebSelection(false, true);
   stripShownGroupKey = stripGroup ? stripGroup.key : '';
   stripGroupsByKey = new Map(visibleGroups.map((g) => [g.key, g]));
   for (const sid of headerKeyBySession.keys()) {
@@ -10441,10 +10456,10 @@ function renderTabStrip(group, currentWraps, isSidebarLayout) {
   // The sleeping bucket is no project, so a terminal opened from it would land elsewhere.
   if (tabStripActive && !(group && group.kind === 'sleep')) ordered.push(tabStripAddBtn);
   // Manager only: the project's pinned Web tab sits first.
-  const webProjectId = isSharedManagerShell() && tabStripActive ? webProjectIdOfGroup(group) : '';
+  const webProjectId = isSharedManagerShell() && tabStripActive ? webProjectIdForStrip(group) : '';
   if (webProjectId && api && api.projectWeb) {
     ensureWebTabChrome();
-    updateWebTabLabel(webProjectId);
+    updateWebTabLabel(webProjectId, group);
     const selected = webSelectedProjectId === webProjectId;
     webTabBtn.classList.toggle('is-selected', selected);
     webTabBtn.setAttribute('aria-pressed', selected ? 'true' : 'false');
@@ -10505,6 +10520,21 @@ function webProjectIdOfGroup(group) {
   return group && group.kind === 'project' && typeof group.projectId === 'string' ? group.projectId : '';
 }
 
+/**
+ * The project whose Web Hub the strip's Web tab shows: the one the strip's terminal opens its
+ * pages in. A worker the Leader started is listed in the Leader's project, but its agent tabs and
+ * links land in its capsule's project (Vijas, TrueBeef, ...), so the Web tab follows the active
+ * terminal of the strip, else the terminal last used there, and falls back to the group's project.
+ */
+function webProjectIdForStrip(group) {
+  const groupProjectId = webProjectIdOfGroup(group);
+  if (!groupProjectId) return '';
+  const terminalId = group.items.some((s) => s.id === activeId) ? activeId : stripLastActiveByGroup.get(group.key);
+  const session = terminalId ? group.items.find((s) => s.id === terminalId) : null;
+  const entry = session ? capsuleIndex.get(capsuleIdOf(session)) : null;
+  return entry && typeof entry.projectId === 'string' && entry.projectId ? entry.projectId : groupProjectId;
+}
+
 const webSeenLive = new Set();
 
 function applyWebState(state) {
@@ -10517,15 +10547,23 @@ function applyWebState(state) {
       else if (info && webSeenLive.delete(id) && id === webSelectedProjectId) clearWebSelection(true);
     }
   }
-  if (webTabBtn && stripShownGroupKey) updateWebTabLabel(webProjectIdOfGroup(stripGroupsByKey.get(stripShownGroupKey)));
+  if (webTabBtn && stripShownGroupKey) {
+    const group = stripGroupsByKey.get(stripShownGroupKey);
+    updateWebTabLabel(webProjectIdForStrip(group), group);
+  }
   if (typeof state.select === 'string' && state.select) selectWebForProject(state.select);
 }
 
-function updateWebTabLabel(projectId) {
+/** "🌐 Web 4", naming the project when it is not the strip's own (a worker's project). */
+function updateWebTabLabel(projectId, group) {
   if (!webTabBtn) return;
   const count = webStateByProject[projectId] ? webStateByProject[projectId].tabCount : 0;
-  const text = count > 0 ? `🌐 Web ${count}` : '🌐 Web';
+  const name = (projectAppearance.get(projectId) || {}).name || projectId;
+  const foreign = projectId !== webProjectIdOfGroup(group);
+  const text = `🌐 Web${foreign ? ` · ${name}` : ''}${count > 0 ? ` ${count}` : ''}`;
   if (webTabBtn.textContent !== text) webTabBtn.textContent = text;
+  const title = `Web Hub của dự án ${name}${count > 0 ? ` (${count} tab)` : ' (chưa có tab nào)'}`;
+  if (webTabBtn.title !== title) webTabBtn.title = title;
 }
 
 function ensureWebTabChrome() {
@@ -10533,9 +10571,8 @@ function ensureWebTabChrome() {
   webTabBtn = document.createElement('button');
   webTabBtn.type = 'button';
   webTabBtn.className = 'terminal-tab-strip-web';
-  webTabBtn.title = 'Web Hub của dự án này';
   webTabBtn.addEventListener('click', () => {
-    const projectId = webProjectIdOfGroup(stripGroupsByKey.get(stripShownGroupKey));
+    const projectId = webProjectIdForStrip(stripGroupsByKey.get(stripShownGroupKey));
     if (projectId) selectWebForProject(projectId);
   });
   webDetachBtn = document.createElement('button');
@@ -10558,8 +10595,12 @@ function webSlotRect() {
 
 function selectWebForProject(projectId) {
   if (!api || !api.projectWeb || !tabStripActive) return;
-  // The strip shows one project; bring it to the project whose Web tab was asked for.
-  const key = [...stripGroupsByKey.entries()].find(([, g]) => webProjectIdOfGroup(g) === projectId);
+  // The strip shows one project; bring it to the one whose terminal opens pages in `projectId`,
+  // the strip on screen first (a worker's link selects its own project from the Leader's strip).
+  const shown = stripGroupsByKey.get(stripShownGroupKey);
+  const key = shown && webProjectIdForStrip(shown) === projectId
+    ? [stripShownGroupKey, shown]
+    : [...stripGroupsByKey.entries()].find(([, g]) => webProjectIdForStrip(g) === projectId);
   if (!key) return;
   if (stripShownGroupKey !== key[0]) {
     stripSelectedGroupKey = key[0];
