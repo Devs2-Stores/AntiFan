@@ -768,14 +768,207 @@ function assertSweepViewports(viewports: unknown): void {
 const CDN_EXPECTATION_MAX_ENTRIES = 20;
 const CDN_EXPECTATION_MAX_CHARS = 512;
 
+const NON_ASSET_THEME_ROOTS = new Set([
+  'layout',
+  'layouts',
+  'sections',
+  'snippets',
+  'templates',
+  'config',
+  'configs',
+  'locales',
+]);
+
+function stripAssetQueryAndHash(raw: string): string {
+  const hashIdx = raw.indexOf('#');
+  const noHash = hashIdx >= 0 ? raw.slice(0, hashIdx) : raw;
+  const queryIdx = noHash.indexOf('?');
+  return queryIdx >= 0 ? noHash.slice(0, queryIdx) : noHash;
+}
+
+function isWindowsDriveOrUncPath(value: string): boolean {
+  return /^[a-zA-Z]:[\\/]/.test(value) || /^\\\\[^\\]/.test(value);
+}
+
+function normalizeAbsoluteToRelative(absPath: string, workspaceRoot: string): string | null {
+  const realRoot = path.resolve(workspaceRoot);
+  const resolvedAbs = path.resolve(absPath);
+  const rel = path.relative(realRoot, resolvedAbs);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null;
+  return rel.replace(/\\/g, '/').replace(/^\/+/, '');
+}
+
+export interface NormalizedCdnSyncAsset {
+  relPath: string;
+  relCandidates: string[];
+  isLiquidSource: boolean;
+  fileName: string;
+  fromUrl: boolean;
+}
+
+/**
+ * Normalize unambiguous await_cdn_sync assetPath inputs (theme-relative path, bare filename,
+ * ./assets/..., /assets/..., query/hash-suffixed path, full/protocol-relative CDN URL, or
+ * absolute/file:// path inside workspaceRoot) into a theme-relative POSIX path.
+ * Refuses ambiguous/invalid inputs with actionable examples without leaking workspaceRoot.
+ */
+export function normalizeCdnSyncAssetInput(rawInput: string, workspaceRoot?: string): NormalizedCdnSyncAsset {
+  const trimmed = typeof rawInput === 'string' ? rawInput.trim() : '';
+  if (!trimmed) {
+    throw new CapabilityError(
+      'INVALID_ARGUMENT',
+      'assetPath is required. Pass a theme-relative path (e.g. "assets/theme.css"), filename (e.g. "theme.css"), or CDN asset URL (e.g. "https://cdn.example.com/.../theme.css").'
+    );
+  }
+
+  // 1. Full HTTP(S) or protocol-relative CDN URL
+  if (/^https?:\/\//i.test(trimmed) || /^\/\//.test(trimmed)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed.startsWith('//') ? `https:${trimmed}` : trimmed);
+    } catch {
+      throw new CapabilityError(
+        'INVALID_ARGUMENT',
+        `Invalid asset URL '${rawInput}'. Pass a valid CDN asset URL (e.g. "https://cdn.example.com/.../theme.css") or a theme-relative assetPath (e.g. "assets/theme.css").`
+      );
+    }
+    let decodedPathname = parsed.pathname;
+    try {
+      decodedPathname = decodeURIComponent(parsed.pathname);
+    } catch {}
+    if (!decodedPathname || decodedPathname.endsWith('/')) {
+      throw new CapabilityError(
+        'INVALID_ARGUMENT',
+        `Invalid asset URL '${rawInput}': URL does not end with an asset filename. Pass a URL to a CSS/JS file (e.g. "https://cdn.example.com/.../theme.css") or a theme-relative assetPath (e.g. "assets/theme.css").`
+      );
+    }
+    const assetsMatch = decodedPathname.match(/\/assets\/(.+)$/i);
+    let relPath: string;
+    if (assetsMatch && assetsMatch[1]) {
+      const sub = assetsMatch[1].replace(/^\/+/, '').replace(/\/+$/, '');
+      const normalizedSub = path.posix.normalize(sub);
+      if (!normalizedSub || normalizedSub === '.' || normalizedSub === '..' || normalizedSub.startsWith('../') || !path.posix.basename(normalizedSub).includes('.')) {
+        throw new CapabilityError(
+          'INVALID_ARGUMENT',
+          `Invalid asset URL '${rawInput}': expected a static asset path under /assets/ (e.g. "assets/theme.css").`
+        );
+      }
+      relPath = `assets/${normalizedSub}`;
+    } else {
+      const base = path.posix.basename(decodedPathname);
+      if (!base || base === '.' || base === '..' || !base.includes('.')) {
+        throw new CapabilityError(
+          'INVALID_ARGUMENT',
+          `Invalid asset URL '${rawInput}': expected a URL pointing to a static asset file (e.g. "https://cdn.example.com/.../theme.css") or a theme-relative assetPath (e.g. "assets/theme.css").`
+        );
+      }
+      relPath = `assets/${base}`;
+    }
+    const isLiquidSource = /\.liquid$/i.test(relPath);
+    const fileName = path.posix.basename(isLiquidSource ? relPath.replace(/\.liquid$/i, '') : relPath);
+    return { relPath, relCandidates: [relPath], isLiquidSource, fileName, fromUrl: true };
+  }
+
+  // 2. file:// URL or filesystem absolute path
+  let absCandidate: string | null = null;
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      absCandidate = stripAssetQueryAndHash(fileURLToPath(trimmed));
+    } catch {
+      throw new CapabilityError(
+        'INVALID_ARGUMENT',
+        `Invalid file URL '${rawInput}'. Pass a theme-relative assetPath (e.g. "assets/theme.css" or "theme.css").`
+      );
+    }
+  } else if (isWindowsDriveOrUncPath(trimmed)) {
+    absCandidate = stripAssetQueryAndHash(trimmed);
+  } else if (trimmed.startsWith('/')) {
+    const cleanSlash = stripAssetQueryAndHash(trimmed);
+    const withinWorkspace = workspaceRoot && workspaceRoot.trim()
+      ? normalizeAbsoluteToRelative(cleanSlash, workspaceRoot)
+      : null;
+    if (withinWorkspace !== null) {
+      absCandidate = cleanSlash;
+    } else if (!/^\/assets\//i.test(cleanSlash) && cleanSlash.split('/').filter(Boolean).length > 1) {
+      // Looks like a POSIX absolute path outside the workspace (e.g. /tmp/other/assets/theme.css)
+      absCandidate = cleanSlash;
+    }
+  }
+
+  let relPath: string;
+  if (absCandidate !== null) {
+    if (workspaceRoot && workspaceRoot.trim()) {
+      const rel = normalizeAbsoluteToRelative(absCandidate, workspaceRoot);
+      if (rel === null) {
+        throw new CapabilityError(
+          'INVALID_ARGUMENT',
+          `assetPath '${rawInput}' resolves outside the bound workspace. Pass a path relative to the theme root (e.g. "assets/theme.css" or "theme.css"), or pass workspaceRoot / themeRoot inside the bound workspace.`
+        );
+      }
+      relPath = rel;
+    } else {
+      const posixAbs = absCandidate.replace(/\\/g, '/');
+      if (/\.liquid$/i.test(posixAbs)) {
+        const m = posixAbs.match(/\/assets\/(.+)$/i);
+        const sub = m?.[1] ? path.posix.normalize(m[1]) : '';
+        if (!sub || sub === '.' || sub === '..' || sub.startsWith('../')) {
+          throw new CapabilityError(
+            'INVALID_ARGUMENT',
+            `Absolute path '${rawInput}' cannot be resolved without a workspace root. Pass a theme-relative assetPath (e.g. "assets/theme.css.liquid") or pass workspaceRoot / themeRoot.`
+          );
+        }
+        relPath = `assets/${sub}`;
+      } else {
+        // Defer to WORKSPACE_UNBOUND check in awaitCdnSync when no workspace is bound.
+        relPath = posixAbs.replace(/^\/+/, '');
+      }
+    }
+  } else {
+    const cleaned = stripAssetQueryAndHash(trimmed).replace(/\\/g, '/').replace(/^(?:\.\/|\/)+/, '');
+    const normalized = path.posix.normalize(cleaned);
+    if (!normalized || normalized === '.' || normalized === '..' || normalized.startsWith('../')) {
+      throw new CapabilityError(
+        'INVALID_ARGUMENT',
+        `assetPath '${rawInput}' resolves outside the bound workspace. Pass a theme-relative assetPath (e.g. "assets/theme.css" or "theme.css").`
+      );
+    }
+    relPath = normalized;
+  }
+
+  const firstSeg = (relPath.split('/')[0] || '').toLowerCase();
+  if (NON_ASSET_THEME_ROOTS.has(firstSeg)) {
+    throw new CapabilityError(
+      'INVALID_ARGUMENT',
+      `'${rawInput}' is a theme template/config file under ${firstSeg}/, not a CDN static asset. anti.theme.await_cdn_sync only polls stylesheet/script assets under assets/ (e.g. { assetPath: "assets/theme.css" } or { assetPath: "assets/theme.css.liquid", expectContains: [".my-class"] }).`
+    );
+  }
+
+  const isLiquidSource = /\.liquid$/i.test(relPath);
+  const fileName = path.posix.basename(isLiquidSource ? relPath.replace(/\.liquid$/i, '') : relPath);
+  const relCandidates = relPath.startsWith('assets/') ? [relPath] : [`assets/${relPath}`, relPath];
+  return { relPath, relCandidates, isLiquidSource, fileName, fromUrl: false };
+}
+
 function normalizeCdnExpectations(value: unknown, name: string): string[] {
   if (value === undefined || value === null) return [];
+  if (typeof value === 'string') {
+    throw new CapabilityError(
+      'INVALID_ARGUMENT',
+      `${name} must be an array of strings, got a single string. Wrap it in an array, e.g. ${name}: [${JSON.stringify(value)}]`
+    );
+  }
   if (!Array.isArray(value) || value.length > CDN_EXPECTATION_MAX_ENTRIES) {
-    throw new CapabilityError('INVALID_ARGUMENT', `${name} must be an array of at most ${CDN_EXPECTATION_MAX_ENTRIES} strings`);
+    throw new CapabilityError(
+      'INVALID_ARGUMENT',
+      `${name} must be an array of at most ${CDN_EXPECTATION_MAX_ENTRIES} non-empty strings (e.g. ${name}: [".my-class"])`
+    );
   }
   return value.map((entry, index) => {
     if (typeof entry !== 'string' || entry.length === 0 || entry.length > CDN_EXPECTATION_MAX_CHARS) {
-      throw new CapabilityError('INVALID_ARGUMENT', `${name}[${index}] must be a non-empty string of at most ${CDN_EXPECTATION_MAX_CHARS} characters`);
+      throw new CapabilityError(
+        'INVALID_ARGUMENT',
+        `${name}[${index}] must be a non-empty string of at most ${CDN_EXPECTATION_MAX_CHARS} characters (e.g. ${name}: [".my-class"])`
+      );
     }
     return entry;
   });
@@ -11101,7 +11294,10 @@ export class BrowserControlPort {
     }
   ): Promise<Record<string, unknown>> {
     if (!params || typeof params.assetPath !== 'string' || !params.assetPath.trim()) {
-      throw new CapabilityError('INVALID_ARGUMENT', 'assetPath is required');
+      throw new CapabilityError(
+        'INVALID_ARGUMENT',
+        'assetPath is required. Pass a theme-relative path (e.g. "assets/theme.css"), filename (e.g. "theme.css"), or CDN asset URL (e.g. "https://cdn.example.com/.../theme.css").'
+      );
     }
     const expectContains = normalizeCdnExpectations(params.expectContains, 'expectContains');
     const expectNotContains = normalizeCdnExpectations(params.expectNotContains, 'expectNotContains');
@@ -11113,21 +11309,30 @@ export class BrowserControlPort {
     const fenced = this.rebaseUnlessSemanticRef(target, { tabId: params.tabId });
     const tabId = this.resolveTargetTab(fenced.target, params.tabId, params.reloadOnMatch === false ? 'read' : 'write');
     const paneId = params.paneId || 'desktop';
-    const rawAsset = params.assetPath.trim().replace(/\\/g, '/').replace(/^\/+/, '');
-    const isLiquidSource = /\.liquid$/i.test(rawAsset);
+    const root = (params.workspaceRoot && params.workspaceRoot.trim())
+      || (this.host.resolveTabWorkspace ? this.host.resolveTabWorkspace(tabId) : '');
+    const normalizedAsset = normalizeCdnSyncAssetInput(params.assetPath, root || undefined);
+    let isLiquidSource = normalizedAsset.isLiquidSource;
+    let fileName = normalizedAsset.fileName;
     if (isLiquidSource && expectContains.length === 0 && expectNotContains.length === 0) {
-      throw new CapabilityError('INVALID_ARGUMENT', `${params.assetPath} is a Liquid source: the CDN serves its compiled output, which never matches the source bytes. Pass expectContains / expectNotContains with strings the compiled asset must (or must not) contain, or wait for the whole theme upload with the kit's sync:wait (npm run sync:wait) and run theme.qa_validate after a reload.`);
+      const exampleAsset = normalizedAsset.relPath.startsWith('assets/')
+        ? normalizedAsset.relPath
+        : `assets/${normalizedAsset.relPath}`;
+      throw new CapabilityError(
+        'INVALID_ARGUMENT',
+        `${params.assetPath} is a Liquid source: the CDN serves its compiled output, which never matches the source bytes. Pass expectContains / expectNotContains with strings the compiled asset must (or must not) contain (e.g. { assetPath: "${exampleAsset}", expectContains: [".my-class"] }), or wait for the whole theme upload with the kit's sync:wait (npm run sync:wait) and run theme.qa_validate after a reload.`
+      );
     }
-    const fileName = path.posix.basename(isLiquidSource ? rawAsset.replace(/\.liquid$/i, '') : rawAsset);
     let localSha256: string | undefined;
     let localNorm = '';
-    let resolvedRel = rawAsset;
+    let resolvedRel = normalizedAsset.relPath;
     if (!isLiquidSource) {
-      const relCandidates = rawAsset.startsWith('assets/') ? [rawAsset] : [`assets/${rawAsset}`, rawAsset];
-      const root = (params.workspaceRoot && params.workspaceRoot.trim())
-        || (this.host.resolveTabWorkspace ? this.host.resolveTabWorkspace(tabId) : '');
+      const relCandidates = normalizedAsset.relCandidates;
       if (!root) {
-        throw new CapabilityError('WORKSPACE_UNBOUND', 'await_cdn_sync needs a bound theme workspace to read the local asset from');
+        throw new CapabilityError(
+          'WORKSPACE_UNBOUND',
+          'await_cdn_sync needs a bound theme workspace to read the local asset from. Bind the tab to a theme workspace or pass workspaceRoot / themeRoot / cwd explicitly (e.g. { assetPath: "assets/theme.css", themeRoot: "E:/path/to/theme" }).'
+        );
       }
       const realRoot = path.resolve(root);
       let localBytes: Buffer | undefined;
@@ -11151,10 +11356,45 @@ export class BrowserControlPort {
         }
       }
       if (!localBytes) {
-        throw new CapabilityError('INVALID_ARGUMENT', `Local asset not found in the bound workspace: ${params.assetPath}`);
+        // When a static asset (e.g. assets/theme.css or CDN URL .../theme.css) is actually
+        // compiled from a .liquid source in the workspace (assets/theme.css.liquid):
+        // if expectations were supplied, switch cleanly to Liquid mode; otherwise guide the caller.
+        let liquidFallbackRel: string | undefined;
+        for (const rel of relCandidates) {
+          const candidateLiquid = `${rel}.liquid`;
+          const absLiquid = path.resolve(realRoot, candidateLiquid);
+          const relToRoot = path.relative(realRoot, absLiquid);
+          if (!relToRoot || relToRoot.startsWith('..') || path.isAbsolute(relToRoot)) continue;
+          try {
+            const st = await fs.stat(absLiquid);
+            if (st.isFile()) {
+              liquidFallbackRel = candidateLiquid;
+              break;
+            }
+          } catch {}
+        }
+        if (liquidFallbackRel) {
+          if (expectContains.length > 0 || expectNotContains.length > 0) {
+            isLiquidSource = true;
+            resolvedRel = liquidFallbackRel;
+            fileName = path.posix.basename(liquidFallbackRel.replace(/\.liquid$/i, ''));
+          } else {
+            throw new CapabilityError(
+              'INVALID_ARGUMENT',
+              `Local static asset '${relCandidates[0]}' was not found, but Liquid source '${liquidFallbackRel}' exists in the workspace. Pass assetPath: "${liquidFallbackRel}" with expectContains or expectNotContains (e.g. { assetPath: "${liquidFallbackRel}", expectContains: [".my-class"] }).`
+            );
+          }
+        } else {
+          throw new CapabilityError(
+            'INVALID_ARGUMENT',
+            `Local asset not found in the bound workspace: '${params.assetPath}' (checked ${relCandidates.join(', ')}). Pass a theme-relative path like "assets/theme.css" or "theme.css", or pass workspaceRoot / themeRoot / cwd if the theme sits in a subfolder.`
+          );
+        }
       }
-      localSha256 = crypto.createHash('sha256').update(localBytes).digest('hex');
-      localNorm = localBytes.toString('utf8').replace(/\r\n/g, '\n').trim();
+      if (localBytes) {
+        localSha256 = crypto.createHash('sha256').update(localBytes).digest('hex');
+        localNorm = localBytes.toString('utf8').replace(/\r\n/g, '\n').trim();
+      }
     }
     const maxWaitMs = Math.min(Math.max(params.timeoutMs ?? 15_000, 200), 25_000);
     const pollMs = Math.min(Math.max(params.pollIntervalMs ?? 500, 50), 5_000);
