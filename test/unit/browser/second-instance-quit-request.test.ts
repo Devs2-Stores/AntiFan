@@ -7,7 +7,12 @@ import { describe, it } from 'node:test';
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { QUIT_REQUEST_ARGUMENT, isQuitRequestArgv } from '../../../src/main/browser/single-instance-lock';
+import {
+  FORCE_QUIT_REQUEST_ARGUMENT,
+  QUIT_REQUEST_ARGUMENT,
+  isQuitRequestArgv,
+  quitRequestMode,
+} from '../../../src/main/browser/single-instance-lock';
 
 const root = fs.existsSync(path.join(process.cwd(), 'src')) ? process.cwd() : path.resolve(__dirname, '..', '..', '..');
 
@@ -25,6 +30,15 @@ describe('isQuitRequestArgv', () => {
     assert.equal(isQuitRequestArgv([]), false);
     assert.equal(isQuitRequestArgv(undefined), false);
   });
+
+  it('classifies graceful and force quit request flags via quitRequestMode', () => {
+    assert.equal(quitRequestMode(['electron.exe', QUIT_REQUEST_ARGUMENT]), 'graceful');
+    assert.equal(quitRequestMode(['electron.exe', FORCE_QUIT_REQUEST_ARGUMENT]), 'force');
+    assert.equal(quitRequestMode(['electron.exe', QUIT_REQUEST_ARGUMENT, FORCE_QUIT_REQUEST_ARGUMENT]), 'force');
+    assert.equal(quitRequestMode(['electron.exe', '--antifan-force-quit-request=1']), null);
+    assert.equal(quitRequestMode(['electron.exe', '--allow-eval']), null);
+    assert.equal(quitRequestMode(undefined), null);
+  });
 });
 
 describe('second-instance quit request wiring', () => {
@@ -34,15 +48,24 @@ describe('second-instance quit request wiring', () => {
   const handler = index.slice(handlerStart, handlerStart + 2500);
 
   it('checks the quit flag before the no-live-shell early return', () => {
+    const forceCheck = handler.indexOf("quitRequestMode(commandLine) === 'force'");
     const quitCheck = handler.indexOf('isQuitRequestArgv(commandLine)');
     const earlyReturn = handler.indexOf('if (shells.length === 0) return;');
+    assert.ok(forceCheck > 0, 'the handler must test force quit requests');
     assert.ok(quitCheck > 0, 'the handler must test isQuitRequestArgv(commandLine)');
     assert.ok(earlyReturn > 0, 'the no-shell early return must still exist');
+    assert.ok(forceCheck < earlyReturn, 'the force-quit flag has to be handled before the early return');
     assert.ok(quitCheck < earlyReturn, 'the quit flag has to be handled before the early return');
   });
 
   it('quits through the shared quit path with its own origin', () => {
     assert.match(handler, /requestApplicationQuit\('second-instance-quit'\)/);
+    assert.match(handler, /requestApplicationQuit\('second-instance-force-quit',\s*\{\s*force:\s*true\s*\}\)/);
+  });
+
+  it('logs structured refusal details in window-close.incomplete and quit.outcome', () => {
+    assert.match(index, /recordLifecycleEvent\('window-close\.incomplete'[\s\S]*?refusalDetails:/);
+    assert.match(index, /recordLifecycleEvent\('quit\.outcome'[\s\S]*?refusals:/);
   });
 });
 

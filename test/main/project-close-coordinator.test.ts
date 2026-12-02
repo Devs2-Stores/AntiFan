@@ -1196,4 +1196,35 @@ describe('ProjectCloseCoordinator — explicit force close', () => {
       mock.timers.reset();
     }
   });
+
+  it('keeps default attemptQuit fail-closed on busy live-use while explicit attemptQuit({ force: true }) bypasses live-use and commits shutdown', async () => {
+    const shell = new FakeSurface('project:A', 'browser', ['t1']);
+    const aux = new FakeSurface('aux:terminal', 'auxiliary', []);
+    const harness = buildHarness({
+      surfaces: [shell, aux],
+      liveUse: () => ({
+        state: 'busy',
+        reasons: [{ category: 'attachment-authority', detail: 'Active agent attachment', controls: [] }],
+      }),
+    });
+
+    // Default quit stays fail-closed
+    const graceful = await harness.coordinator.attemptQuit();
+    assert.equal(graceful.shutdown, 'not-committed');
+    assert.equal(graceful.haltedBy, 'busy');
+    assert.equal(shell.gone, false);
+    assert.equal(aux.gone, false);
+    assert.equal(harness.commitCount(), 0);
+
+    // Explicit force quit overrides live-use gate, forces shell/page/aux closure, and commits ordered shutdown
+    const forced = await harness.coordinator.attemptQuit({ force: true });
+    assert.equal(forced.shutdown, 'committed');
+    assert.equal(forced.phase, 'closed');
+    assert.equal(shell.gone, true);
+    assert.equal(aux.gone, true);
+    assert.equal(shell.forcedCloseSelfCalls, 1);
+    assert.equal(aux.forcedCloseSelfCalls, 1);
+    assert.equal(harness.forcedPageCloseCalls.length, 1);
+    assert.equal(harness.commitCount(), 1);
+  });
 });

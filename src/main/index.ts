@@ -52,7 +52,7 @@ import { NativeTabHost, collectTabSearchInventory, type SavedTabsDocument, activ
 import { PROJECT_WINDOWS_SAVED_TABS_VERSION, backupSavedTabsBeforeMigration, migrateSavedTabsToProjectWindows } from './browser/saved-tabs-migration';
 import { createTerminalProjectAdopter, type TerminalAdoptionOutcome } from './project/terminal-project-adopter';
 import { LeaderRegistry } from './leader/leader-registry';
-import { isQuitRequestArgv, singleInstanceLockExitCode } from './browser/single-instance-lock';
+import { isQuitRequestArgv, quitRequestMode, singleInstanceLockExitCode } from './browser/single-instance-lock';
 import { describeChildProcessGone, type LiveTabSummary } from './diagnostics/child-process-gone';
 import { ProcessRegistry } from './process/process-registry';
 import { markWindowClosed, markWindowOpen, openWindowLedgerPath, readOpenWindowLedger, retainOpenWindows } from './browser/open-window-ledger';
@@ -1153,8 +1153,13 @@ if (!gotTheLock) {
     // process with no shell ignores the launch instead of resurrecting a global one.
     // A quit request is not a launch: it must be honoured even with no live shell (a process
     // whose windows are all closed is exactly the one a restart script needs to end cleanly).
+    if (quitRequestMode(commandLine) === 'force') {
+      recordLifecycleEvent('second-instance.quit-request', { mode: 'force', liveShells: liveProjectShells().length });
+      requestApplicationQuit('second-instance-force-quit', { force: true });
+      return;
+    }
     if (isQuitRequestArgv(commandLine)) {
-      recordLifecycleEvent('second-instance.quit-request', { liveShells: liveProjectShells().length });
+      recordLifecycleEvent('second-instance.quit-request', { mode: 'graceful', liveShells: liveProjectShells().length });
       requestApplicationQuit('second-instance-quit');
       return;
     }
@@ -2022,6 +2027,11 @@ function recordCloseReport(report: CloseReport): void {
     skipped: report.skipped.length,
     failed: report.failed.length,
     refusals: report.refusals.map((refusal) => refusal.code).join(','),
+    refusalDetails: report.refusals.map((refusal) => ({
+      code: refusal.code,
+      detail: refusal.detail,
+      ...(refusal.tabId ? { tabId: refusal.tabId } : {}),
+    })),
   });
   console.warn(`[antifan] ${report.summary}`);
   // The shell stayed open, so it is the surface that has to explain itself: the refusal goes
@@ -2050,14 +2060,16 @@ function requestShellClose(shell: ProjectWindowShell): void {
  * after every native closure succeeded; a refusal or a late veto keeps them and releases
  * its reservations, which is what makes a retry work.
  */
-function requestApplicationQuit(origin: string): void {
+function requestApplicationQuit(origin: string, options?: { force?: boolean }): void {
   if (closeCoordinator.hasCommittedShutdown()) return;
-  recordLifecycleEvent('quit.requested', { origin, applicationPhase: closeCoordinator.applicationPhase() });
-  closeCoordinator.attemptQuit().then(
+  const force = options?.force === true;
+  recordLifecycleEvent('quit.requested', { origin, force, applicationPhase: closeCoordinator.applicationPhase() });
+  closeCoordinator.attemptQuit(force ? { force: true } : undefined).then(
     (report) => {
       lastQuitReport = report;
       recordLifecycleEvent('quit.outcome', {
         origin,
+        force,
         shutdown: report.shutdown,
         phase: report.phase,
         haltedBy: report.haltedBy,
@@ -2065,6 +2077,15 @@ function requestApplicationQuit(origin: string): void {
         survivingShells: report.survivingShells.length,
         auxiliaries: report.auxiliaries.length,
         coalescedRequests: report.coalescedRequests,
+        ...(report.refusals.length > 0
+          ? {
+              refusals: report.refusals.map((refusal) => ({
+                code: refusal.code,
+                detail: refusal.detail,
+                ...(refusal.tabId ? { tabId: refusal.tabId } : {}),
+              })),
+            }
+          : {}),
         ...(report.commitError ? { commitError: report.commitError } : {}),
       });
       if (report.shutdown !== 'committed') {

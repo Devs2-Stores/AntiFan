@@ -723,17 +723,26 @@ export class ProjectCloseCoordinator {
    * native closures succeed enter committed shutdown. Any refusal, veto or unknown
    * outcome keeps services usable and reopens admission.
    */
-  public attemptQuit(): Promise<QuitReport> {
+  public attemptQuit(options?: { force?: boolean }): Promise<QuitReport> {
+    const force = options?.force === true;
+    if (this.committedReport) return Promise.resolve(this.committedReport);
     const existing = this.applicationAttempt;
     if (existing) {
-      existing.coalesced += 1;
-      if (existing.report) {
-        existing.report.coalescedRequests = existing.coalesced;
-        existing.report.coalesced = true;
+      if (!force) {
+        existing.coalesced += 1;
+        if (existing.report) {
+          existing.report.coalescedRequests = existing.coalesced;
+          existing.report.coalesced = true;
+        }
+        return existing.settled;
       }
-      return existing.settled;
+      return existing.settled.catch(() => null).then((prior) => {
+        if (this.committedReport) return this.committedReport;
+        if (prior && prior.shutdown === 'committed') return prior;
+        return this.attemptQuit({ force: true });
+      });
     }
-    return this.startApplicationAttempt();
+    return this.startApplicationAttempt(force);
   }
 
   private startShellAttempt(ownerKey: string, intent: CloseIntent, force = false): Promise<CloseReport> {
@@ -764,7 +773,7 @@ export class ProjectCloseCoordinator {
     return handle.settled;
   }
 
-  private startApplicationAttempt(): Promise<QuitReport> {
+  private startApplicationAttempt(force = false): Promise<QuitReport> {
     const deferred = Promise.withResolvers<QuitReport>();
     const handle: AttemptHandle<QuitReport> = {
       id: this.nextAttemptId++,
@@ -774,7 +783,7 @@ export class ProjectCloseCoordinator {
       fail: deferred.reject,
     };
     this.applicationAttempt = handle;
-    void this.runQuit(handle.id).then(
+    void this.runQuit(handle.id, force).then(
       (report) => {
         report.coalescedRequests = handle.coalesced;
         report.coalesced = handle.coalesced > 0;
@@ -1119,7 +1128,7 @@ export class ProjectCloseCoordinator {
     }
   }
 
-  private async runQuit(attemptId: number): Promise<QuitReport> {
+  private async runQuit(attemptId: number, force = false): Promise<QuitReport> {
     const shells: CloseReport[] = [];
     const auxiliaries: SurfaceOutcome[] = [];
     const refusals: CloseRefusal[] = [];
@@ -1195,12 +1204,14 @@ export class ProjectCloseCoordinator {
       const browsers = surfaces.filter((surface) => surface.kind === 'browser');
       const auxiliarySurfaces = surfaces.filter((surface) => surface.kind === 'auxiliary');
       const pageIds = uniqueTabIds(browsers.flatMap((surface) => this.readMembers(surface, [])));
-      const evidence = await this.readLiveUse({
-        scope: 'application',
-        ownerKey: null,
-        pageIds,
-        auxiliaryKeys: auxiliarySurfaces.map((surface) => surface.key),
-      });
+      const evidence = force
+        ? { state: 'idle' as const, reasons: [] }
+        : await this.readLiveUse({
+            scope: 'application',
+            ownerKey: null,
+            pageIds,
+            auxiliaryKeys: auxiliarySurfaces.map((surface) => surface.key),
+          });
       if (evidence.state !== 'idle') {
         haltedBy = evidence.state === 'busy' ? 'busy' : 'unknown-live-use';
         refusals.push(
@@ -1222,9 +1233,12 @@ export class ProjectCloseCoordinator {
       this.applicationState = 'closing-pages';
       for (const surface of browsers) {
         const existing = this.pageAttempts.get(surface.key);
-        const report = existing
+        let report = existing
           ? await this.settleRunningShellAttempt(existing, surface, attemptId)
-          : await this.startShellAttempt(surface.key, 'quit');
+          : await this.startShellAttempt(surface.key, 'quit', force);
+        if (force && existing && report.disposition !== 'closed' && this.deps.surfaceForOwner(surface.key)) {
+          report = await this.startShellAttempt(surface.key, 'quit', true);
+        }
         shells.push(report);
         if (report.disposition !== 'closed') {
           haltedBy = report.haltedBy ?? 'unload-veto';
@@ -1236,7 +1250,7 @@ export class ProjectCloseCoordinator {
 
       if (!haltedBy) {
         for (const surface of auxiliarySurfaces) {
-          const closeResult = await this.closeSurfaceSelf(surface);
+          const closeResult = await this.closeSurfaceSelf(surface, force);
           const outcome = closeResult.outcome;
           auxiliaries.push({ key: surface.key, kind: surface.kind, outcome });
           if (closeResult.timedOut) {

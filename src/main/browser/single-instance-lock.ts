@@ -19,8 +19,26 @@ export function singleInstanceLockExitCode(
  */
 export const QUIT_REQUEST_ARGUMENT = '--antifan-quit-request';
 
-/** True when a second launch's argv carries the quit request flag (exact token match). */
+/**
+ * The explicit force-quit launch flag for restart/operator tooling when a graceful quit
+ * is blocked by stale live-use or unload vetoes and the caller intentionally overrides
+ * those gates while still committing ordered main-process teardown.
+ */
+export const FORCE_QUIT_REQUEST_ARGUMENT = '--antifan-force-quit-request';
+
+/** True when a second launch's argv carries the graceful quit request flag (exact token match). */
 export function isQuitRequestArgv(argv: readonly string[] | undefined): boolean {
   if (!Array.isArray(argv)) return false;
   return argv.some((arg) => arg === QUIT_REQUEST_ARGUMENT);
+}
+
+/**
+ * Resolves the quit request mode carried in a second launch's argv.
+ * Force takes precedence if both flags are present; returns null for ordinary launches.
+ */
+export function quitRequestMode(argv: readonly string[] | undefined): 'graceful' | 'force' | null {
+  if (!Array.isArray(argv)) return null;
+  if (argv.some((arg) => arg === FORCE_QUIT_REQUEST_ARGUMENT)) return 'force';
+  if (argv.some((arg) => arg === QUIT_REQUEST_ARGUMENT)) return 'graceful';
+  return null;
 }
