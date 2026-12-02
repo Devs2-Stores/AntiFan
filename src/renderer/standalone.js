@@ -12028,7 +12028,7 @@ window.addEventListener('keydown', (e) => {
   }
 
   if (toggleBtn && typeof api?.getNotificationConfig === 'function') {
-    void api.getNotificationConfig().then((res) => {
+    void Promise.resolve(api.getNotificationConfig()).then((res) => {
       if (res && res.ok && res.config) renderNotifToggle(res.config.enabled);
     }).catch(() => {});
 
