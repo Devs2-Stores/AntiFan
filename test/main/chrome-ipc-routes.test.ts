@@ -100,7 +100,7 @@ describe('Chrome IPC Routes Table Audit', () => {
       seenChannels.add(route.channel);
     }
 
-    assert.strictEqual(routes.length, 132, 'Route table must contain exactly 132 routes');
+    assert.strictEqual(routes.length, 141, 'Route table must contain exactly 141 routes');
   });
 
   it('2. every route has at least one surface and every surface is in the taxonomy', () => {
@@ -291,6 +291,7 @@ describe('Chrome IPC Routes Table Audit', () => {
       PROJECT_WINDOW_CHANNELS.PROJECT_OPEN_PICKER,
       PROJECT_WINDOW_CHANNELS.CLOSE_REFUSED,
       PROJECT_WINDOW_CHANNELS.PROJECT_INVENTORY_CHANGED,
+      PROJECT_WINDOW_CHANNELS.PROJECT_WEB_EVENT,
       FRAME_BACKDROP_CHANNELS.UPDATE_LAYOUT,
       TERMINAL_CHANNELS.DATA,
       TERMINAL_CHANNELS.RUN_STATE,

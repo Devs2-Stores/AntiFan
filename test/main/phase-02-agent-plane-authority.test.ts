@@ -528,23 +528,25 @@ describe('Phase 2 Agent-Plane Authority Contract Regressions', () => {
         tabByWebContents: WeakMap<object, unknown>;
         runWithAttachedTabView: <T>(view: unknown, action: () => Promise<T>, isMobile?: boolean) => Promise<T>;
       };
+      const contentView = {
+        children,
+        addChildView: (view: unknown, index?: number) => {
+          const at = typeof index === 'number' ? Math.max(0, Math.min(index, children.length)) : children.length;
+          children.splice(at, 0, view);
+        },
+        removeChildView: (view: unknown) => {
+          const at = children.indexOf(view);
+          if (at >= 0) children.splice(at, 1);
+        },
+      };
       hostAny.shell = {
         isSidebarOpen: false,
         sidebarWidth: 360,
+        surface: contentView,
         window: {
           isDestroyed: () => false,
           getContentBounds: () => ({ x: 0, y: 0, width: 1280, height: 800 }),
-          contentView: {
-            children,
-            addChildView: (view: unknown, index?: number) => {
-              const at = typeof index === 'number' ? Math.max(0, Math.min(index, children.length)) : children.length;
-              children.splice(at, 0, view);
-            },
-            removeChildView: (view: unknown) => {
-              const at = children.indexOf(view);
-              if (at >= 0) children.splice(at, 1);
-            },
-          },
+          contentView,
         },
       };
       hostAny.updateLayout = () => {};
