@@ -5,7 +5,7 @@ import { describe, it } from 'node:test';
 import * as assert from 'node:assert';
 import * as path from 'node:path';
 import { createRequire } from 'node:module';
-import { buildDiscoverScript, buildSettleAnimationsScript, failureSeverity, runStateMatrix, StateMatrixResultCache, type StateMatrixDeps } from '../../src/main/qa/state-matrix';
+import { buildAdaptiveSettleScript, buildDiscoverScript, buildSettleAnimationsScript, failureSeverity, runStateMatrix, StateMatrixResultCache, type StateMatrixDeps } from '../../src/main/qa/state-matrix';
 
 const requireFromHere = createRequire(__filename);
 
@@ -491,6 +491,35 @@ describe('state matrix settle', () => {
   it('still waits on the page animation running beside it', async () => {
     const res = await settle([animation(true, false), animation(false, true)], 1000);
     assert.deepStrictEqual(res, { settled: true, waited: 1 });
+  });
+
+  it('adaptive settle exits early when the panel is already open and stable', async () => {
+    const req = createRequire(__filename);
+    const jsdomPath = req.resolve('jsdom', { paths: process.env.ANTIFAN_JSDOM ? [process.env.ANTIFAN_JSDOM, __dirname] : [__dirname] });
+    const { JSDOM } = req(jsdomPath) as { JSDOM: new (html: string, opts: Record<string, unknown>) => { window: any } };
+    const dom = new JSDOM('<!doctype html><html><body style="overflow:hidden"><button data-antifan-sm-trigger="0">Open</button><div data-antifan-sm-panel="0" style="position:fixed;left:10px;top:10px;width:400px;height:300px;opacity:1"><button id="inside">Close</button></div></body></html>', { runScripts: 'outside-only' });
+    const panel = dom.window.document.querySelector('[data-antifan-sm-panel="0"]');
+    panel.getBoundingClientRect = () => ({ left: 10, top: 10, right: 410, bottom: 310, width: 400, height: 300 });
+    dom.window.document.getElementById('inside').focus();
+    dom.window.document.getAnimations = () => [];
+    const started = Date.now();
+    const res = await dom.window.eval(buildAdaptiveSettleScript(600, 1500, { index: 0, kind: 'modal', want: 'open', requireDialogReady: true })) as { settled: boolean; earlyExit: boolean; elapsedMs: number };
+    assert.strictEqual(res.settled, true);
+    assert.strictEqual(res.earlyExit, true);
+    assert.ok(Date.now() - started < 450, `expected early exit well before 600ms, took ${Date.now() - started}ms`);
+  });
+
+  it('adaptive settle waits out settleMs when the expected state never arrives', async () => {
+    const req = createRequire(__filename);
+    const jsdomPath = req.resolve('jsdom', { paths: process.env.ANTIFAN_JSDOM ? [process.env.ANTIFAN_JSDOM, __dirname] : [__dirname] });
+    const { JSDOM } = req(jsdomPath) as { JSDOM: new (html: string, opts: Record<string, unknown>) => { window: any } };
+    const dom = new JSDOM('<!doctype html><html><body><button data-antifan-sm-trigger="0">Open</button><div data-antifan-sm-panel="0" style="display:none"></div></body></html>', { runScripts: 'outside-only' });
+    dom.window.document.getAnimations = () => [];
+    const started = Date.now();
+    const res = await dom.window.eval(buildAdaptiveSettleScript(140, 500, { index: 0, kind: 'modal', want: 'open', requireDialogReady: true })) as { settled: boolean; earlyExit: boolean };
+    assert.strictEqual(res.settled, true);
+    assert.strictEqual(res.earlyExit, false);
+    assert.ok(Date.now() - started >= 120, `expected full settle wait, returned in ${Date.now() - started}ms`);
   });
 });
 

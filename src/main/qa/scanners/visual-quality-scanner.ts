@@ -493,7 +493,7 @@ export class VisualQualityScanner {
   // sheet; one that cannot be fetched stays unread and the rule is then silent for it. A gradient or image
   // background and a media backdrop are indeterminate, never a violation.
   markMeasured('contrast-low-hover');
-  const hoverPass = async () => {
+  const hoverPass = () => {
   try {
     const hoverRules = [];
     const plainRules = [];
@@ -551,7 +551,132 @@ export class VisualQualityScanner {
     for (const sheet of Array.from(document.styleSheets)) {
       try { sheet.cssRules; sheets.push(sheet); } catch (e) { if (sheet.href) unreadable.push(sheet.href); }
     }
-    for (const href of unreadable.slice(0, 12)) {
+    const corsCache = (window.__antifanVqCorsSheets instanceof Map)
+      ? window.__antifanVqCorsSheets
+      : (window.__antifanVqCorsSheets = new Map());
+    const unreadableSlice = unreadable.slice(0, 12);
+    const missingHrefs = unreadableSlice.filter((href) => !corsCache.has(href));
+    const applyHoverRules = () => {
+      for (const href of unreadableSlice) {
+        const built = corsCache.get(href);
+        if (built) sheets.push(built);
+      }
+      for (const sheet of sheets) walkRules(sheet.cssRules, 0);
+      // element -> { color: rgb string | null, bg: rgb string | null, bgUnknown: boolean }
+      const hoverOv = new Map();
+      const colorCache = new Map();
+      let colorProbe = null;
+      const resolveColor = (host, value) => {
+        if (!value) return null;
+        if (colorCache.has(value)) return colorCache.get(value);
+        if (!colorProbe) {
+          colorProbe = document.createElement('span');
+          colorProbe.style.position = 'absolute';
+          colorProbe.style.visibility = 'hidden';
+          (document.body || document.documentElement).appendChild(colorProbe);
+        }
+        colorProbe.style.color = '';
+        colorProbe.style.color = value;
+        const out = colorProbe.style.color ? getComputedStyle(colorProbe).color : null;
+        colorCache.set(value, out);
+        return out;
+      };
+      try {
+        for (const rule of hoverRules) {
+          const st = rule.style;
+          const colorDecl = st.getPropertyValue('color');
+          const bgDecl = st.getPropertyValue('background-color') || st.getPropertyValue('background');
+          if (!colorDecl && !bgDecl) continue;
+          for (const sel of rule.selectorText.split(',')) {
+            if (sel.indexOf(':hover') === -1 || sel.indexOf('::') !== -1 || sel.indexOf(':before') !== -1 || sel.indexOf(':after') !== -1) continue;
+            let matched;
+            try { matched = scope.querySelectorAll(sel.split(':hover').join('').trim() || '*'); } catch (e) { continue; }
+            for (let mi = 0; mi < matched.length && mi < 400; mi++) {
+              const h = matched[mi];
+              const ov = hoverOv.get(h) || { color: null, bg: null, bgUnknown: false };
+              const lost = beaten(h, sel, orderOf.get(rule));
+              if (colorDecl && !lost.color && !h.style.getPropertyValue('color')) ov.color = resolveColor(h, colorDecl.trim()) || ov.color;
+              if (bgDecl && !lost.bg && !h.style.getPropertyValue('background-color') && !h.style.getPropertyValue('background')) {
+                const bgv = bgDecl.trim();
+                if (bgv.indexOf('gradient') !== -1 || bgv.indexOf('url(') !== -1) { ov.bgUnknown = true; }
+                else {
+                  // "background" shorthand carries the colour as its last token or as the whole value.
+                  const tokens = bgv.split(' ');
+                  const resolved = resolveColor(h, bgv) || resolveColor(h, tokens[tokens.length - 1]) || resolveColor(h, tokens[0]);
+                  if (resolved) { ov.bg = resolved; ov.bgUnknown = false; }
+                }
+              }
+              hoverOv.set(h, ov);
+            }
+          }
+        }
+      } finally {
+        if (colorProbe) colorProbe.remove();
+      }
+      if (hoverOv.size) {
+        const backdropHover = (el) => {
+          const layers = [];
+          for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+            const ov = hoverOv.get(cur);
+            const ccs = getComputedStyle(cur);
+            if (ov && ov.bgUnknown) return null;
+            if (!(ov && ov.bg) && ccs.backgroundImage && ccs.backgroundImage !== 'none') return null;
+            const bg = parseColor(ov && ov.bg ? ov.bg : ccs.backgroundColor);
+            if (bg && bg.a > 0) {
+              layers.push(bg);
+              if (bg.a >= 0.999) break;
+            }
+          }
+          let acc = { r: 255, g: 255, b: 255, a: 1 };
+          for (let i = layers.length - 1; i >= 0; i--) acc = blend(layers[i], acc);
+          return acc;
+        };
+        for (const el of seenText) {
+          if (isPreviewChrome(el) || hiddenFromAt(el)) continue;
+          if (el.closest('button[disabled], input[disabled], [aria-disabled="true"], fieldset[disabled]')) continue;
+          let touched = false;
+          for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) if (hoverOv.has(cur)) { touched = true; break; }
+          if (!touched) continue;
+          const r = el.getBoundingClientRect();
+          if (!rendered(el, r) || visuallyHidden(el, r) || offCanvas(r)) continue;
+          const op = ancestorOpacity(el);
+          if (op < 0.05) continue;
+          const cs = getComputedStyle(el);
+          let fgStr = cs.webkitTextFillColor || cs.color;
+          for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+            const ov = hoverOv.get(cur);
+            if (ov && ov.color && (cur === el || getComputedStyle(cur).color === cs.color)) { fgStr = ov.color; break; }
+            if (cur !== el && getComputedStyle(cur).color !== cs.color) break;
+          }
+          const fg = parseColor(fgStr);
+          const backdrop = backdropHover(el);
+          if (!fg || !backdrop || overMedia(el, r) || fg.a < 0.05 || (op < 1 && fading(el))) { stats.contrastIndeterminate++; continue; }
+          const effFg = blend({ r: fg.r, g: fg.g, b: fg.b, a: fg.a * op }, backdrop);
+          const cr = ratio(effFg, backdrop);
+          const fs = parseFloat(cs.fontSize) || 16;
+          const fw = parseInt(cs.fontWeight, 10) || 400;
+          const large = fs >= 24 || (fs >= 18.66 && fw >= 700);
+          const need = large ? L.minContrastLarge : L.minContrastNormal;
+          if (cr + 1e-9 >= need) continue;
+          const sel = selectorOf(el);
+          const rounded = Math.round(cr * 100) / 100;
+          const text = (el.textContent || '').trim().slice(0, 48);
+          push({
+            ruleId: 'contrast-low-hover',
+            severity: 'warning',
+            selector: sel,
+            details: 'Text "' + text + '" in ' + sel + ' has contrast ' + rounded + ':1 on hover (needs ' + need + ':1 for ' + Math.round(fs) + 'px/' + fw + ')',
+            rect: rectOf(r),
+            measured: { ratio: rounded, required: need, foreground: hex(effFg), background: hex(backdrop), fontSizePx: Math.round(fs * 10) / 10, fontWeight: fw, large: large, state: 'hover' },
+          }, 'contrast-hover|' + sel + '|' + hex(effFg) + '|' + hex(backdrop) + '|' + need);
+        }
+      }
+    };
+    if (!missingHrefs.length) {
+      applyHoverRules();
+      return null;
+    }
+    return Promise.all(missingHrefs.map(async (href) => {
       try {
         const ctl = new AbortController();
         const timer = setTimeout(() => ctl.abort(), 2500);
@@ -561,114 +686,23 @@ export class VisualQualityScanner {
         if (css && css.length < 1500000) {
           const built = new CSSStyleSheet();
           built.replaceSync(css.replace(/@import[^;]*;/g, ''));
-          sheets.push(built);
+          corsCache.set(href, built);
+          return;
         }
       } catch (e) { /* not fetchable: this sheet's :hover rules stay unread */ }
-    }
-    for (const sheet of sheets) walkRules(sheet.cssRules, 0);
-    // element -> { color: rgb string | null, bg: rgb string | null, bgUnknown: boolean }
-    const hoverOv = new Map();
-    const resolveColor = (host, value) => {
-      if (!value) return null;
-      const probe = document.createElement('span');
-      probe.style.color = value;
-      if (!probe.style.color) return null;
-      probe.style.position = 'absolute';
-      probe.style.visibility = 'hidden';
-      (document.body || document.documentElement).appendChild(probe);
-      const out = getComputedStyle(probe).color;
-      probe.remove();
-      return out;
-    };
-    for (const rule of hoverRules) {
-      const st = rule.style;
-      const colorDecl = st.getPropertyValue('color');
-      const bgDecl = st.getPropertyValue('background-color') || st.getPropertyValue('background');
-      if (!colorDecl && !bgDecl) continue;
-      for (const sel of rule.selectorText.split(',')) {
-        if (sel.indexOf(':hover') === -1 || sel.indexOf('::') !== -1 || sel.indexOf(':before') !== -1 || sel.indexOf(':after') !== -1) continue;
-        let matched;
-        try { matched = scope.querySelectorAll(sel.split(':hover').join('').trim() || '*'); } catch (e) { continue; }
-        for (let mi = 0; mi < matched.length && mi < 400; mi++) {
-          const h = matched[mi];
-          const ov = hoverOv.get(h) || { color: null, bg: null, bgUnknown: false };
-          const lost = beaten(h, sel, orderOf.get(rule));
-          if (colorDecl && !lost.color && !h.style.getPropertyValue('color')) ov.color = resolveColor(h, colorDecl.trim()) || ov.color;
-          if (bgDecl && !lost.bg && !h.style.getPropertyValue('background-color') && !h.style.getPropertyValue('background')) {
-            const bgv = bgDecl.trim();
-            if (bgv.indexOf('gradient') !== -1 || bgv.indexOf('url(') !== -1) { ov.bgUnknown = true; }
-            else {
-              // "background" shorthand carries the colour as its last token or as the whole value.
-              const tokens = bgv.split(' ');
-              const resolved = resolveColor(h, bgv) || resolveColor(h, tokens[tokens.length - 1]) || resolveColor(h, tokens[0]);
-              if (resolved) { ov.bg = resolved; ov.bgUnknown = false; }
-            }
-          }
-          hoverOv.set(h, ov);
-        }
+      corsCache.set(href, null);
+    })).then(() => {
+      try {
+        applyHoverRules();
+      } catch (e) {
+        stats.contrastIndeterminate++;
+        truncatedReasons.push('hover contrast scan failed: ' + (e && e.message));
       }
-    }
-    if (hoverOv.size) {
-      const backdropHover = (el) => {
-        const layers = [];
-        for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
-          const ov = hoverOv.get(cur);
-          const ccs = getComputedStyle(cur);
-          if (ov && ov.bgUnknown) return null;
-          if (!(ov && ov.bg) && ccs.backgroundImage && ccs.backgroundImage !== 'none') return null;
-          const bg = parseColor(ov && ov.bg ? ov.bg : ccs.backgroundColor);
-          if (bg && bg.a > 0) {
-            layers.push(bg);
-            if (bg.a >= 0.999) break;
-          }
-        }
-        let acc = { r: 255, g: 255, b: 255, a: 1 };
-        for (let i = layers.length - 1; i >= 0; i--) acc = blend(layers[i], acc);
-        return acc;
-      };
-      for (const el of seenText) {
-        if (isPreviewChrome(el) || hiddenFromAt(el)) continue;
-        if (el.closest('button[disabled], input[disabled], [aria-disabled="true"], fieldset[disabled]')) continue;
-        let touched = false;
-        for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) if (hoverOv.has(cur)) { touched = true; break; }
-        if (!touched) continue;
-        const r = el.getBoundingClientRect();
-        if (!rendered(el, r) || visuallyHidden(el, r) || offCanvas(r)) continue;
-        const op = ancestorOpacity(el);
-        if (op < 0.05) continue;
-        const cs = getComputedStyle(el);
-        let fgStr = cs.webkitTextFillColor || cs.color;
-        for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
-          const ov = hoverOv.get(cur);
-          if (ov && ov.color && (cur === el || getComputedStyle(cur).color === cs.color)) { fgStr = ov.color; break; }
-          if (cur !== el && getComputedStyle(cur).color !== cs.color) break;
-        }
-        const fg = parseColor(fgStr);
-        const backdrop = backdropHover(el);
-        if (!fg || !backdrop || overMedia(el, r) || fg.a < 0.05 || (op < 1 && fading(el))) { stats.contrastIndeterminate++; continue; }
-        const effFg = blend({ r: fg.r, g: fg.g, b: fg.b, a: fg.a * op }, backdrop);
-        const cr = ratio(effFg, backdrop);
-        const fs = parseFloat(cs.fontSize) || 16;
-        const fw = parseInt(cs.fontWeight, 10) || 400;
-        const large = fs >= 24 || (fs >= 18.66 && fw >= 700);
-        const need = large ? L.minContrastLarge : L.minContrastNormal;
-        if (cr + 1e-9 >= need) continue;
-        const sel = selectorOf(el);
-        const rounded = Math.round(cr * 100) / 100;
-        const text = (el.textContent || '').trim().slice(0, 48);
-        push({
-          ruleId: 'contrast-low-hover',
-          severity: 'warning',
-          selector: sel,
-          details: 'Text "' + text + '" in ' + sel + ' has contrast ' + rounded + ':1 on hover (needs ' + need + ':1 for ' + Math.round(fs) + 'px/' + fw + ')',
-          rect: rectOf(r),
-          measured: { ratio: rounded, required: need, foreground: hex(effFg), background: hex(backdrop), fontSizePx: Math.round(fs * 10) / 10, fontWeight: fw, large: large, state: 'hover' },
-        }, 'contrast-hover|' + sel + '|' + hex(effFg) + '|' + hex(backdrop) + '|' + need);
-      }
-    }
+    });
   } catch (e) {
     stats.contrastIndeterminate++;
     truncatedReasons.push('hover contrast scan failed: ' + (e && e.message));
+    return null;
   }
   };
 
@@ -1197,7 +1231,8 @@ export class VisualQualityScanner {
   });
   if (!latent.length && !positions.some((y) => y !== window.scrollY)) {
     for (const y of positions) scanFloatingAt(y);
-    return hoverPass().then(result);
+    const pendingHover = hoverPass();
+    return pendingHover && typeof pendingHover.then === 'function' ? pendingHover.then(result) : result();
   }
   // A scroll reaches the page's IntersectionObserver and scroll handlers only on the following
   // frames, so a widget the page hides when the footer comes into view is still painted in the
