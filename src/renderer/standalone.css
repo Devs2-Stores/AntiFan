@@ -18,6 +18,23 @@ body.af-quiet *,
 body.af-quiet *::before,
 body.af-quiet *::after {
   animation-play-state: paused !important;
+  animation-name: none !important;
+}
+
+/* Renderer-detected blur, hidden/minimized/occluded document, or user preference
+   to disable all animations completely. */
+body.af-unfocused *,
+body.af-unfocused *::before,
+body.af-unfocused *::after,
+body.af-hidden *,
+body.af-hidden *::before,
+body.af-hidden *::after,
+body.af-no-animations *,
+body.af-no-animations *::before,
+body.af-no-animations *::after {
+  animation-name: none !important;
+  animation-play-state: paused !important;
+  transition-duration: 0.01ms !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -359,6 +376,12 @@ button {
   border-right-color: #38bdf8;
   border-radius: 50%;
   animation: term-spin 1.5s steps(6, end) infinite;
+}
+
+/* Only the active tab animates its spinner; background streaming tabs stay visually
+   distinct via their static accent bar and purple beacon without staggering GPU composites. */
+.terminal-tab-wrap:not(.active) .terminal-tab-spinner {
+  animation: none !important;
 }
 
 .terminal-tab-ai-pulse {

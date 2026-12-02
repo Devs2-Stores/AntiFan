@@ -139,6 +139,8 @@ class TerminalWriteDispatcher {
     scheduleImmediate;
     cancelImmediate;
     now;
+    scheduleTimeout;
+    cancelTimeout;
     activeFrames = new Map();
     pendingImmediates = new Map();
     fallbackImmediateTimers = new Map();
@@ -173,21 +175,27 @@ class TerminalWriteDispatcher {
                     if (!fired) {
                         fired = true;
                         this.activeFrames.delete(handle);
-                        clearTimeout(timeoutId);
+                        if (timeoutId !== null)
+                            clearTimeout(timeoutId);
                         cb();
                     }
                 });
-                timeoutId = setTimeout(() => {
-                    if (!fired) {
-                        fired = true;
-                        this.activeFrames.delete(handle);
-                        try {
-                            cancelAnimationFrame(rafId);
+                // Skip the 16ms fallback timer when the document is hidden so an occluded/minimized
+                // window never pumps synthetic 60Hz timers in the background.
+                const isDocHidden = typeof document !== 'undefined' && Boolean(document.hidden);
+                if (!isDocHidden) {
+                    timeoutId = setTimeout(() => {
+                        if (!fired) {
+                            fired = true;
+                            this.activeFrames.delete(handle);
+                            try {
+                                cancelAnimationFrame(rafId);
+                            }
+                            catch { }
+                            cb();
                         }
-                        catch { }
-                        cb();
-                    }
-                }, 16);
+                    }, 16);
+                }
                 this.activeFrames.set(handle, { rafId, timeoutId });
                 return handle;
             };
@@ -368,7 +376,38 @@ class TerminalWriteDispatcher {
             return;
         this.cancelTimeout(target.coalesceTimerId);
         target.coalesceTimerId = null;
-        if (!target.isWriting && target.writeQueue.length > 0 && target.writeRafId === null && target.writeSliceId === null) {
+        if (!target.paused && !target.isWriting && target.writeQueue.length > 0 && target.writeRafId === null && target.writeSliceId === null) {
+            this.scheduleSliceFlush(target);
+        }
+    }
+    /**
+     * Pauses or resumes draining writes for a target without discarding buffered chunks.
+     * While paused (e.g. minimized or occluded window), incoming writes stay queued in memory
+     * with zero xterm.write(), rAF, or timer wakeups; unpausing immediately flushes pending output.
+     */
+    setPaused(target, paused) {
+        if (!target)
+            return;
+        const next = Boolean(paused);
+        if (target.paused === next)
+            return;
+        target.paused = next;
+        if (next) {
+            if (target.writeRafId !== null) {
+                this.cancelFrame(target.writeRafId);
+                target.writeRafId = null;
+            }
+            if (target.writeSliceId !== null) {
+                this.cancelImmediate(target.writeSliceId);
+                target.writeSliceId = null;
+            }
+            if (target.coalesceTimerId !== null) {
+                this.cancelTimeout(target.coalesceTimerId);
+                target.coalesceTimerId = null;
+            }
+            return;
+        }
+        if (!target.isWriting && target.writeQueue.length > 0 && target.writeRafId === null && target.writeSliceId === null && target.coalesceTimerId === null) {
             this.scheduleSliceFlush(target);
         }
     }
@@ -387,6 +426,7 @@ class TerminalWriteDispatcher {
             coalesceMs: 0,
             coalesceTimerId: null,
             lastCoalescedFlushAt: null,
+            paused: false,
             onPostWrite,
             onOverflow,
         };
@@ -414,6 +454,10 @@ class TerminalWriteDispatcher {
         }
         target.writeQueue.push(chunk);
         target.queueByteLength += chunkChars;
+        // Hold writes while paused (minimized/occluded) with zero timers or xterm paints.
+        if (target.paused) {
+            return;
+        }
         // If a write is currently in-flight in xterm, let the in-flight callback drain the queue to maintain strict FIFO
         if (target.isWriting) {
             return;
@@ -466,7 +510,7 @@ class TerminalWriteDispatcher {
             this.cancelImmediate(target.writeSliceId);
             target.writeSliceId = null;
         }
-        if (target.writeQueue.length === 0 || target.isWriting) {
+        if (target.paused || target.writeQueue.length === 0 || target.isWriting) {
             return;
         }
         const sliceStart = this.now();
@@ -545,6 +589,7 @@ class TerminalWriteDispatcher {
             // Schedule next slice immediately via MessageChannel while frame budget remains,
             // or yield to requestAnimationFrame once the frame budget is spent.
             if (target.writeGeneration === gen &&
+                !target.paused &&
                 !target.isWriting &&
                 target.writeQueue.length > 0 &&
                 target.writeRafId === null &&

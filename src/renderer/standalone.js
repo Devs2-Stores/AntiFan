@@ -558,9 +558,32 @@ const TERMINAL_SIDEBAR_DEFAULT_WIDTH = 220;
 const standaloneRoot = document.querySelector('.standalone');
 const tabsSidebarResizer = document.getElementById('tabsSidebarResizer');
 const terminalTabLayoutBtn = document.getElementById('btnTerminalTabLayout');
+const toggleAnimationsBtn = document.getElementById('btnToggleAnimations');
 
 let terminalTabLayout = 'horizontal';
 let terminalSidebarWidth = TERMINAL_SIDEBAR_DEFAULT_WIDTH;
+let terminalAnimationsDisabled = false;
+
+function applyTerminalAnimationsDisabled(disabled) {
+  const next = Boolean(disabled);
+  terminalAnimationsDisabled = next;
+  try {
+    document.body?.classList?.toggle('af-no-animations', next);
+  } catch {}
+  if (toggleAnimationsBtn) {
+    toggleAnimationsBtn.setAttribute('aria-pressed', next ? 'true' : 'false');
+    toggleAnimationsBtn.classList.toggle('is-active', next);
+    toggleAnimationsBtn.title = next
+      ? 'Đang tắt toàn bộ hiệu ứng động — bấm để bật lại khi cửa sổ focus'
+      : 'Tắt hoàn toàn hiệu ứng động (mặc định: chỉ tĩnh khi không focus)';
+  }
+}
+
+try {
+  if (typeof localStorage !== 'undefined' && localStorage.getItem('antifan:animationsDisabled') === '1') {
+    applyTerminalAnimationsDisabled(true);
+  }
+} catch {}
 
 function clampTerminalSidebarWidth(width) {
   if (typeof width !== 'number' || !Number.isFinite(width)) return TERMINAL_SIDEBAR_DEFAULT_WIDTH;
@@ -668,6 +691,19 @@ if (terminalTabLayoutBtn) {
     applyTerminalTabLayout(terminalTabLayout === 'sidebar' ? 'horizontal' : 'sidebar');
     persistTerminalTabPrefs();
     requestAnimationFrame(refitAfterLayoutChange);
+  });
+}
+
+if (toggleAnimationsBtn) {
+  toggleAnimationsBtn.addEventListener('click', () => {
+    const next = !terminalAnimationsDisabled;
+    applyTerminalAnimationsDisabled(next);
+    try {
+      if (typeof localStorage !== 'undefined') {
+        if (next) localStorage.setItem('antifan:animationsDisabled', '1');
+        else localStorage.removeItem('antifan:animationsDisabled');
+      }
+    } catch {}
   });
 }
 
@@ -1972,6 +2008,7 @@ function flushDeferredWakeInput() {
 /** Single funnel for pane input so "typing wakes a sleeping session" is total. */
 function sendTerminalInputFor(sessionId, data) {
   if (!sessionId || !data) return;
+  noteTerminalUserInput(sessionId);
   const act = sessionActivity.get(sessionId);
   if (act && act.isWaiting) {
     act.isWaiting = false;
@@ -2588,21 +2625,86 @@ function applyTermCursorBlink(term, shouldBlink) {
   }
 }
 
-// A pane on screen that the user is not driving (an unfocused split, or any pane while the
-// window is quiet) paints at most once per window instead of once per output chunk, so a row
-// of streaming agents does not keep the GPU painting at frame rate. Hidden panes never reach
-// xterm at all; they buffer in pendingQueue.
-const UNFOCUSED_PANE_PAINT_WINDOW_MS = 250;
+// A visible pane the user is not driving (an unfocused split, or any visible pane while
+// the window is blurred/quiet) paints at most once per UNFOCUSED_PANE_PAINT_WINDOW_MS so
+// streaming agents do not keep the GPU compositing while the user is in another window.
+// When the window is hidden/minimized/occluded, writes pause completely with zero paints.
+// A focused pane under continuous non-interactive streaming (e.g. Braille spinner / build logs)
+// is capped to FOCUSED_STREAM_COALESCE_MS (~8 fps), dropping immediately to 0ms while typing.
+const UNFOCUSED_PANE_PAINT_WINDOW_MS = 2000;
+const FOCUSED_STREAM_COALESCE_MS = 125;
+const INTERACTIVE_TYPING_WINDOW_MS = 500;
+const FOCUSED_STREAM_WINDOW_MS = 500;
+const FOCUSED_STREAM_BURST_THRESHOLD = 4;
 
-function applyPaneWriteCoalesce(owner, coalesce) {
-  const ms = coalesce ? UNFOCUSED_PANE_PAINT_WINDOW_MS : 0;
+const lastUserInputAtBySession = new Map();
+const focusedStreamStateBySession = new Map();
+
+function isSessionInteractiveTyping(sessionId) {
+  const lastAt = lastUserInputAtBySession.get(sessionId) || 0;
+  return lastAt > 0 && Date.now() - lastAt < INTERACTIVE_TYPING_WINDOW_MS;
+}
+
+function isSessionFocusedStreaming(sessionId) {
+  if (!sessionId || isSessionInteractiveTyping(sessionId)) return false;
+  const st = focusedStreamStateBySession.get(sessionId);
+  if (!st) return false;
+  const now = Date.now();
+  if (now - st.lastChunkAt > FOCUSED_STREAM_WINDOW_MS) {
+    focusedStreamStateBySession.delete(sessionId);
+    return false;
+  }
+  return st.active === true;
+}
+
+function noteTerminalUserInput(sessionId) {
+  if (!sessionId) return;
+  lastUserInputAtBySession.set(sessionId, Date.now());
+  const st = focusedStreamStateBySession.get(sessionId);
+  if (st) {
+    st.active = false;
+    st.count = 0;
+  }
+  const owner = splitPanes.get(sessionId) || rawTerminalPool.get(sessionId);
+  if (owner && owner.writeCoalesceMs === FOCUSED_STREAM_COALESCE_MS) {
+    applyPaneWriteCoalesce(owner, 0, Boolean(document.hidden));
+  }
+}
+
+function noteFocusedStreamChunk(sessionId, owner) {
+  if (!sessionId || !owner || document.hidden) return;
+  if (isSessionInteractiveTyping(sessionId)) return;
+  const now = Date.now();
+  let st = focusedStreamStateBySession.get(sessionId);
+  if (!st || now - st.windowStart > FOCUSED_STREAM_WINDOW_MS) {
+    st = { windowStart: now, count: 1, lastChunkAt: now, active: Boolean(st && st.active && now - st.lastChunkAt <= FOCUSED_STREAM_WINDOW_MS) };
+    focusedStreamStateBySession.set(sessionId, st);
+  } else {
+    st.count += 1;
+    st.lastChunkAt = now;
+    if (!st.active && st.count >= FOCUSED_STREAM_BURST_THRESHOLD) {
+      st.active = true;
+      // Cap sustained focused streaming without affecting unfocused coalesce windows.
+      if ((owner.writeCoalesceMs || 0) === 0) {
+        applyPaneWriteCoalesce(owner, FOCUSED_STREAM_COALESCE_MS, false);
+      }
+    }
+  }
+}
+
+function applyPaneWriteCoalesce(owner, coalesceMs, paused = false) {
+  const ms = typeof coalesceMs === 'number' && coalesceMs > 0 ? coalesceMs : 0;
   owner.writeCoalesceMs = ms;
-  if (owner.writeTarget) window.globalTerminalWriteDispatcher?.setCoalesce?.(owner.writeTarget, ms);
+  if (owner.writeTarget) {
+    window.globalTerminalWriteDispatcher?.setPaused?.(owner.writeTarget, Boolean(paused));
+    window.globalTerminalWriteDispatcher?.setCoalesce?.(owner.writeTarget, ms);
+  }
 }
 
 function syncTerminalCursorBlink() {
   const isQuiet = Boolean(document.body && document.body.classList && document.body.classList.contains('af-quiet'));
   const documentHidden = Boolean(document.hidden);
+  const isWindowUnfocused = isQuiet || !terminalWindowFocused;
   const splitHasFocus = Boolean(
     splitRowEl &&
     splitRowEl.classList.contains('focused-pane') &&
@@ -2624,7 +2726,12 @@ function syncTerminalCursorBlink() {
     if (!item || item.released || !item.term) continue;
     const paneVisible = Boolean(item.paneEl && item.paneEl.classList.contains('active'));
     const paneFocused = Boolean(mainHasFocus && id === activeId);
-    applyPaneWriteCoalesce(item, paneVisible && (isQuiet || splitHasFocus));
+    const coalesceMs = paneVisible
+      ? (isWindowUnfocused || splitHasFocus
+        ? UNFOCUSED_PANE_PAINT_WINDOW_MS
+        : (isSessionFocusedStreaming(id) ? FOCUSED_STREAM_COALESCE_MS : 0))
+      : 0;
+    applyPaneWriteCoalesce(item, coalesceMs, documentHidden);
     applyTermCursorBlink(item.term, blinkPolicy({
       windowFocused: terminalWindowFocused,
       isQuiet,
@@ -2637,7 +2744,10 @@ function syncTerminalCursorBlink() {
   for (const pane of splitPanes.values()) {
     if (!pane || pane.released || !pane.term) continue;
     const paneFocused = Boolean(splitHasFocus && pane.id === splitFocusedId);
-    applyPaneWriteCoalesce(pane, isQuiet || !paneFocused);
+    const coalesceMs = isWindowUnfocused || !paneFocused
+      ? UNFOCUSED_PANE_PAINT_WINDOW_MS
+      : (isSessionFocusedStreaming(pane.id) ? FOCUSED_STREAM_COALESCE_MS : 0);
+    applyPaneWriteCoalesce(pane, coalesceMs, documentHidden);
     applyTermCursorBlink(pane.term, blinkPolicy({
       windowFocused: terminalWindowFocused,
       isQuiet,
@@ -2648,17 +2758,85 @@ function syncTerminalCursorBlink() {
   }
 }
 
+let wasHiddenSinceLastVisible = Boolean(document.hidden);
+let lastBridgeRefreshAt = 0;
+
+function resumeVisibleTerminalPanes() {
+  if (activeId && !isSessionSleeping(activeId)) {
+    const item = rawTerminalPool.get(activeId);
+    if (item && !item.released && item.paneEl && item.paneEl.classList.contains('active')) {
+      if (item.needsRehydrate) {
+        item.needsRehydrate = false;
+        const drained = item.pendingQueue ? item.pendingQueue.drain(item.lastRenderedSeq || 0) : null;
+        const canApplyDelta = Boolean(
+          drained &&
+          drained.ok &&
+          item.hasAuthoritativeState &&
+          item.activeHydratingEpoch === null &&
+          item.syncState === 'READY',
+        );
+        if (canApplyDelta) {
+          hideDegradedBanner(item);
+          if (drained.throughSeq > (item.lastRenderedSeq || 0)) {
+            item.lastRenderedSeq = drained.throughSeq;
+            item.pendingWriteAckSeq = drained.throughSeq;
+          }
+          if (drained.data.length > 0) {
+            writeToTerminalPane(item, drained.data);
+          }
+        } else if (drained && !drained.ok && drained.reason !== 'empty') {
+          void atomicHydratePane(item, activeId);
+        }
+      }
+      // Pull any deltas Main suppressed while this surface was minimized/occluded.
+      if (item.hasAuthoritativeState && item.activeHydratingEpoch === null) {
+        void syncPaneWithBackend(item, activeId);
+      }
+    }
+  }
+  for (const [id, pane] of splitPanes.entries()) {
+    if (!pane || pane.released) continue;
+    if (pane.hasAuthoritativeState && pane.activeHydratingEpoch === null) {
+      void syncPaneWithBackend(pane, id);
+    }
+  }
+}
+
 window.addEventListener('blur', () => {
   terminalWindowFocused = false;
+  document.body?.classList?.toggle('af-unfocused', true);
   syncTerminalCursorBlink();
 });
 window.addEventListener('focus', () => {
   terminalWindowFocused = true;
+  document.body?.classList?.toggle('af-unfocused', false);
   syncTerminalCursorBlink();
+  if (!document.hidden && Date.now() - lastBridgeRefreshAt >= 10_000) {
+    lastBridgeRefreshAt = Date.now();
+    void refreshBridgeStatus();
+  }
 });
 document.addEventListener('visibilitychange', () => {
+  const hidden = Boolean(document.hidden);
+  document.body?.classList?.toggle('af-hidden', hidden);
+  if (hidden) {
+    wasHiddenSinceLastVisible = true;
+    syncTerminalCursorBlink();
+    try { terminalWebglLru?.evictHidden?.(); } catch {}
+    return;
+  }
   syncTerminalCursorBlink();
+  if (wasHiddenSinceLastVisible) {
+    wasHiddenSinceLastVisible = false;
+    resumeVisibleTerminalPanes();
+    if (Date.now() - lastBridgeRefreshAt >= 10_000) {
+      lastBridgeRefreshAt = Date.now();
+      void refreshBridgeStatus();
+    }
+  }
 });
+document.body?.classList?.toggle('af-hidden', Boolean(document.hidden));
+document.body?.classList?.toggle('af-unfocused', !terminalWindowFocused);
 if (typeof MutationObserver === 'function' && document.body) {
   new MutationObserver(() => {
     syncTerminalCursorBlink();
@@ -8672,7 +8850,7 @@ function openLeaderBoard() {
     document.addEventListener('keydown', onDocumentKeydown);
   }, 10);
   // "5 giây trước" goes stale between pushes, so the ages are re-read while the board is open.
-  tick = setInterval(() => { fetchLeaderJobs(); render(); }, LEADER_BOARD_TICK_MS);
+  tick = setInterval(() => { if (!document.hidden) { fetchLeaderJobs(); render(); } }, LEADER_BOARD_TICK_MS);
   try { if (closeBtn) closeBtn.focus(); } catch {}
 }
 
@@ -10718,7 +10896,8 @@ function handleIncomingTerminalChunk({ sessionId, data, seq, generation, fromSeq
   const splitPane = splitPanes.get(sessionId);
   if (splitPane) {
     // A split pane mounts outside the tab pool and carries no .active class —
-    // it is always visible while mounted, so it must keep receiving writes.
+    // it stays paused while document.hidden and buffers without painting.
+    noteFocusedStreamChunk(sessionId, splitPane);
     processIncomingChunk(splitPane, chunk, true);
     return;
   }
@@ -10753,11 +10932,11 @@ function handleIncomingTerminalChunk({ sessionId, data, seq, generation, fromSeq
     return;
   }
 
-  if (!item.paneEl.classList.contains('active')) {
-    // Hidden pane: skip xterm parsing/painting while buffering contiguous chunks
-    // in pendingQueue (capped at 1 MiB chars). Keep lastRenderedSeq at what
-    // xterm actually rendered so activation can replay only the missing delta
-    // without term.reset(), while still advancing lastAckedSeq so daemon
+  if (!item.paneEl.classList.contains('active') || document.hidden) {
+    // Hidden pane (inactive tab, or minimized/occluded window): skip xterm parsing/painting
+    // while buffering contiguous chunks in pendingQueue (capped at 1 MiB chars). Keep
+    // lastRenderedSeq at what xterm actually rendered so activation/unhide can replay only
+    // the missing delta without term.reset(), while still advancing lastAckedSeq so daemon
     // backpressure and subscriber retention stay unchanged.
     item.needsRehydrate = true;
     let generationChanged = false;
@@ -10793,6 +10972,7 @@ function handleIncomingTerminalChunk({ sessionId, data, seq, generation, fromSeq
     return;
   }
 
+  noteFocusedStreamChunk(sessionId, item);
   processIncomingChunk(item, chunk, false);
 }
 api?.onTerminalData((payload) => handleIncomingTerminalChunk(payload, false));
@@ -10859,9 +11039,14 @@ async function bootstrapTerminalState() {
       await createTerminal();
     }
   } catch {}
+  lastBridgeRefreshAt = Date.now();
   void refreshBridgeStatus();
   if (!bridgePollInterval) {
-    bridgePollInterval = setInterval(() => { void refreshBridgeStatus(); }, 10000);
+    bridgePollInterval = setInterval(() => {
+      if (document.hidden || document.body?.classList?.contains('af-quiet')) return;
+      lastBridgeRefreshAt = Date.now();
+      void refreshBridgeStatus();
+    }, 10000);
     if (bridgePollInterval && typeof bridgePollInterval.unref === 'function') {
       bridgePollInterval.unref();
     }
@@ -11679,7 +11864,7 @@ function openAutomationsTab() {
   void refreshAutomationsList();
   if (!automationsRefreshTimer) {
     automationsRefreshTimer = setInterval(() => {
-      if (automationsTabOpen) void refreshAutomationsList(true);
+      if (automationsTabOpen && !document.hidden) void refreshAutomationsList(true);
     }, 30_000);
   }
 }
