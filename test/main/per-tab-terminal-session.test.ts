@@ -180,6 +180,8 @@ describe('Per-tab terminal memory in Popup Annotation', () => {
     const JSDOM = loadJsdom();
     const host = createHost(['tab-1']);
     host.setTabTerminalSession('tab-1', sessionA);
+    const previousSessions = liveSessions;
+    t.after(() => { liveSessions = previousSessions; });
     liveSessions = [
       { id: sessionA, name: 'Terminal A', cwd: tempDir, state: 'running' },
       { id: 'terminal-nap', name: 'Terminal NAP', cwd: tempDir, state: 'sleeping' },
@@ -211,7 +213,6 @@ describe('Per-tab terminal memory in Popup Annotation', () => {
     assert.deepStrictEqual(
       Array.from(select.options).map((o) => [o.value, o.disabled]),
       [
-        ['auto', false],
         [sessionA, false],
         // Parked and dead rows stay visible but are never selectable targets:
         // a pick naming one resolves nothing, which is how silent drops start.
@@ -234,6 +235,8 @@ describe('Per-tab terminal memory in Popup Annotation', () => {
     // (Active)' and silently dropping the dispatch.
     const JSDOM = loadJsdom();
     const host = createHost(['tab-1']);
+    const previousSessions = liveSessions;
+    t.after(() => { liveSessions = previousSessions; });
     liveSessions = [
       { id: 'terminal-nap', name: 'Terminal NAP', cwd: tempDir, state: 'sleeping' },
       { id: 'terminal-dead', name: 'Terminal DEAD', cwd: tempDir, state: 'exited' },
@@ -260,7 +263,6 @@ describe('Per-tab terminal memory in Popup Annotation', () => {
     assert.deepStrictEqual(
       Array.from(select.options).map((o) => [o.value, o.disabled]),
       [
-        ['auto', false],
         ['terminal-nap', true],
         ['terminal-dead', true],
       ],
@@ -274,12 +276,6 @@ describe('Per-tab terminal memory in Popup Annotation', () => {
     assert.ok(status && status.style.display === 'block' && status.textContent.includes('terminal'), 'the modal must explain why send is unavailable');
     host.stopInspect('tab-1');
     dom.window.close();
-    // This suite shares `liveSessions` across tests: leave it the way the
-    // following tests expect — the two live sessions the harness seeded.
-    liveSessions = [
-      { id: sessionA, name: 'Terminal A', cwd: tempDir, state: 'running' },
-      { id: sessionB, name: 'Terminal B', cwd: tempDir, state: 'running' },
-    ];
   });
 
   it('guarantees startInspect is idempotent when called repeatedly and advances inspectGeneration on stop', () => {

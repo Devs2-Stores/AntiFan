@@ -1152,17 +1152,17 @@ export type TabPageCloseOutcome = 'closed' | 'vetoed' | 'unknown';
 /**
  * How long one page's unload-aware close may stay silent before it is reported `unknown`.
  *
- * Measured on Electron 43: a live content answers `close({ waitForBeforeUnload: true })` with
- * `destroyed` (~11ms) or `will-prevent-unload` (~0ms), and an already-destroyed content makes
- * the call itself throw. A platform that answers a close request with NOTHING is not
- * hypothetical — it was measured on the auxiliary terminal window, where neither `close`, nor
- * `will-prevent-unload`, nor `closed` ever arrived — and the cost of that swallow here is
- * permanent: the pending promise is handed to every later attempt and the tab stays
+ * Measured on Electron 43: a foreground content answers `close({ waitForBeforeUnload: true })`
+ * quickly, whereas a hidden background-throttled or occluded tab under CPU load can take >1.5s
+ * to wake its renderer and run `beforeunload`. A platform that answers a close request with
+ * NOTHING is not hypothetical — it was measured on the auxiliary terminal window, where neither
+ * `close`, nor `will-prevent-unload`, nor `closed` ever arrived — and the cost of that swallow
+ * here is permanent: the pending promise is handed to every later attempt and the tab stays
  * unclosable under this attempt's authorization. The bound decides nothing about the close:
  * `closed` is still reported only from a destroyed instance, and no page is ever destroyed on
  * a timer.
  */
-export const PAGE_CLOSE_OUTCOME_DEADLINE_MS = 1_500;
+export const PAGE_CLOSE_OUTCOME_DEADLINE_MS = 5_000;
 
 /**
  * How long a terminal window gets to finish dying before its survival is called a fact.

@@ -79,7 +79,7 @@ export type SurfaceOutcomeKind = SurfaceCloseOutcome | 'failed';
  * the user can retry instead of a gate that waits forever. A surface that is only slow is
  * still gone on the next attempt, which asks again.
  */
-export const INJECTED_OUTCOME_DEADLINE_MS = 1_500;
+export const INJECTED_OUTCOME_DEADLINE_MS = 5_000;
 
 /**
  * The answer arrived, or the bound expired first. The caller decides what silence means;

@@ -77,9 +77,16 @@ fs.writeFileSync(
       return { id: 'legacy-delta-' + index, name: DELTA.name, workspacePath: DELTA.path,
         state: {}, createdAt: 1, updatedAt: 1 };
     })).concat([{ id: 'legacy-delta-ambiguous', name: 'Ambiguous Delta', workspacePath: DELTA.path,
-      state: {}, createdAt: 1, updatedAt: 1, projectId: DELTA.projectId, workspaceId: DELTA.workspaceId,
+      state: {}, createdAt: 1, updatedAt: 1, projectId: DELTA.projectId,
       migrationMarker: 'explicit' }]),
   }, null, 2),
+  'utf8',
+);
+// Projects default to docked in the Terminal Manager unless explicitly detached; this suite
+// certifies standalone per-project windows and their independent scopes.
+fs.writeFileSync(
+  path.join(tempRoot, 'config', 'project-web-detached.json'),
+  JSON.stringify(PROJECTS.map(function (entry) { return entry.projectId; }), null, 2),
   'utf8',
 );
 
@@ -611,6 +618,10 @@ async function run() {
     observations.closedTarget.unmappedCandidate = unmappedCandidate;
     expect(unmappedCandidate && unmappedCandidate.canAssignTerminal === true, 'a capsule-less known project was not offered as a transfer destination: ' + JSON.stringify(unmappedCandidate));
     const unmappedProject = { projectId: unmappedProjectId, workspaceId: unmappedWorkspaceId, capsuleId: '', name: 'Capsule-less', path: unmappedPath };
+    await managerSidebar.executeJavaScript(
+      'window.antifanStandalone.projectWeb({ op: "detach", projectId: ' + JSON.stringify(unmappedProjectId) + ' })',
+      true,
+    );
     const unmappedOpen = await openProjectWindowAndWait(managerSidebar, unmappedProject);
     expect(unmappedOpen.result && unmappedOpen.result.status === 'OPENED', 'the capsule-less project open returned ' + JSON.stringify(unmappedOpen.result));
     unmappedSidebar = unmappedOpen.sidebar;
