@@ -220,7 +220,11 @@ export function registerQaProbeCapabilities(
       type: 'object',
       properties: {
         ...tabProps,
-        strategy: { type: 'string', enum: [...PICK_PRODUCT_STRATEGIES] },
+        strategy: {
+          type: 'string',
+          enum: [...PICK_PRODUCT_STRATEGIES],
+          description: `Selection strategy (${PICK_PRODUCT_STRATEGIES.join(' | ')})`,
+        },
         sampleLimit: { type: 'number', description: `Products to inspect (default 40, max ${SAMPLE_LIMIT_MAX})` },
       },
       required: ['strategy'],

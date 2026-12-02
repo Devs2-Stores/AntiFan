@@ -74,6 +74,8 @@ const OBSERVED = [
   ['anti.browser.navigate', { url: 'https://x.test', waitUntil: 'networkidle' }, { url: 'https://x.test', waitUntil: 'load' }],
   ['anti.browser.navigate', { url: 'https://x.test', waitUntil: 'network-idle' }, { url: 'https://x.test', waitUntil: 'load' }],
   ['anti.browser.navigate', { url: 'https://x.test', waitUntil: 'none' }, { url: 'https://x.test', waitUntil: 'commit' }],
+  ['anti.telemetry.record_fallback', { primaryTool: 'anti.inspect.dom', fallbackTool: 'playwright', fallbackResult: 'success' }, { primaryTool: 'anti.inspect.dom', fallbackTool: 'playwright', fallbackResult: 'SUCCESS' }],
+  ['anti.telemetry.record_fallback', { primaryTool: 'anti.inspect.dom', fallbackTool: 'playwright', fallbackResult: ' Failed ' }, { primaryTool: 'anti.inspect.dom', fallbackTool: 'playwright', fallbackResult: 'FAILED' }],
   ['browser.wait', { condition: 'page_loaded' }, { condition: 'document_loaded' }],
   ['anti.browser.wait', { condition: 'url-changed' }, { condition: 'url_match' }],
   ['anti.browser.wait', { type: 'network-idle' }, { type: 'network_idle' }],
@@ -115,6 +117,10 @@ test('closed enums and the locator anyOf are relaxed in the published schema onl
   assert.equal(props('anti.browser.navigate').waitUntil.enum, undefined);
   assert.equal(props('browser.wait').condition.enum, undefined);
   assert.equal(props('anti.browser.wait').type.enum, undefined);
+  assert.equal(props('anti.telemetry.record_fallback').fallbackResult.enum, undefined);
+  assert.match(props('anti.telemetry.record_fallback').fallbackResult.description, /SUCCESS, FAILED, SKIPPED/);
+  assert.match(props('anti.qa.pick_product').strategy.description, /max-variants/);
+  assert.deepEqual(proxy.definitions.find(([n]) => n === 'anti.telemetry.record_fallback')[2].fallbackResult.enum, ['SUCCESS', 'FAILED', 'SKIPPED']);
   assert.match(props('anti.browser.wait').condition.description, /document_loaded/);
   assert.deepEqual(props('anti.inspect.console').level.type, ['number', 'string']);
   assert.deepEqual(accepts('anti.inspect.console', { level: 'error' }), []);

@@ -99,6 +99,23 @@ export interface RequiredArgsRefusal {
  * `oneOf` alternatives are independent clauses, and when both are declared both must hold.
  * Returns undefined when the call satisfies everything the schema declares.
  */
+function formatMissingField(
+  inputSchema: Record<string, unknown> | undefined,
+  field: string
+): string {
+  const properties = inputSchema?.properties;
+  if (properties && typeof properties === 'object' && !Array.isArray(properties)) {
+    const spec = (properties as Record<string, unknown>)[field];
+    if (spec && typeof spec === 'object' && !Array.isArray(spec)) {
+      const allowed = (spec as Record<string, unknown>).enum;
+      if (Array.isArray(allowed) && allowed.length > 0) {
+        return `${field} (one of: ${allowed.map((v) => String(v)).join(', ')})`;
+      }
+    }
+  }
+  return field;
+}
+
 export function checkRequiredArgs(
   capabilityName: string,
   inputSchema: Record<string, unknown> | undefined,
@@ -109,8 +126,9 @@ export function checkRequiredArgs(
   if (missing.length === 0 && unsatisfiedAlternatives.length === 0) return undefined;
   const clauses: string[] = [];
   if (missing.length > 0) {
+    const formattedMissing = missing.map((field) => formatMissingField(inputSchema, field));
     clauses.push(
-      `requires ${missing.join(', ')}, and this call supplied no usable value for ${missing.length === 1 ? 'it' : 'them'}`
+      `requires ${formattedMissing.join(', ')}, and this call supplied no usable value for ${missing.length === 1 ? 'it' : 'them'}`
     );
   }
   if (unsatisfiedAlternatives.length > 0) {

@@ -31,7 +31,7 @@ type FallbackResult = (typeof FALLBACK_RESULTS)[number];
  * that cannot be distinguished from measurement is worse than no telemetry.
  */
 export function normalizeFallbackResult(value: unknown): FallbackResult {
-  const candidate = typeof value === 'string' ? value.trim() : '';
+  const candidate = typeof value === 'string' ? value.trim().toUpperCase() : '';
   if (!(FALLBACK_RESULTS as readonly string[]).includes(candidate)) {
     throw new CapabilityError(
       'INVALID_ARGUMENT',
@@ -58,7 +58,7 @@ export function assertRecordableFallbackPayload(payload: FallbackTelemetryPayloa
   if (!sanitizeString(observed?.fallbackTool, 128)) missing.push('fallbackTool');
   // Collected rather than thrown on first sight: a caller that sent nothing needs the
   // whole list in one refusal, not one field per attempt.
-  const result = typeof observed?.fallbackResult === 'string' ? observed.fallbackResult.trim() : '';
+  const result = typeof observed?.fallbackResult === 'string' ? observed.fallbackResult.trim().toUpperCase() : '';
   if (!(FALLBACK_RESULTS as readonly string[]).includes(result)) missing.push('fallbackResult');
   if (missing.length > 0) {
     const detail = missing.includes('fallbackResult')
@@ -131,7 +131,7 @@ export function getTelemetryLogPath(baseDir?: string): string {
 export function recordFallbackTelemetry(
   payload: FallbackTelemetryPayload,
   baseDir?: string
-): { recorded: boolean; path: string; record: SanitizedTelemetryRecord } {
+): { recorded: boolean; path: string; record: SanitizedTelemetryRecord; error?: string } {
   // Refused before any filesystem work: nothing is created, rotated or appended for a
   // payload that does not actually describe a fallback event.
   assertRecordableFallbackPayload(payload);
@@ -160,6 +160,7 @@ export function recordFallbackTelemetry(
     return { recorded: true, path: logPath, record };
   } catch (err: unknown) {
     const record = sanitizeTelemetryPayload(payload);
-    return { recorded: false, path: logPath, record };
+    const error = err instanceof Error ? err.message : String(err);
+    return { recorded: false, path: logPath, record, error };
   }
 }

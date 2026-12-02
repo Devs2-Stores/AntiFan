@@ -5,6 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 
 import { CapabilityCatalogue } from '../../src/main/tools/capability-catalogue';
+import { checkRequiredArgs } from '../../src/main/tools/required-args';
 import type { BrowserControlPort } from '../../src/main/tools/browser-control-port';
 import { registerQaProbeCapabilities } from '../../src/main/tools/qa-probe-capabilities';
 import {
@@ -294,5 +295,26 @@ describe('theme.package_check', () => {
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it('advertises strategy description on anti.qa.pick_product and lists allowed enum values when strategy is omitted', async () => {
+    const { catalogue } = makeFixture();
+    const def = catalogue.get('anti.qa.pick_product');
+    assert.ok(def);
+    const strategyProp = (def.inputSchema?.properties as Record<string, { description?: string }> | undefined)?.strategy;
+    assert.ok(strategyProp?.description && strategyProp.description.includes('max-variants'));
+
+    const refusal = checkRequiredArgs('anti.qa.pick_product', def.inputSchema, {});
+    assert.ok(refusal);
+    assert.deepEqual(refusal.missing, ['strategy']);
+    assert.match(refusal.message, /strategy \(one of: max-variants, long-title, sold-out, no-image\)/);
+
+    await assert.rejects(
+      () => catalogue.dispatch('anti.qa.pick_product', {}, makeBoundContext()),
+      (err: unknown) =>
+        err instanceof CapabilityError &&
+        err.code === 'INVALID_ARGUMENT' &&
+        /max-variants, long-title, sold-out, no-image/.test(err.message)
+    );
   });
 });

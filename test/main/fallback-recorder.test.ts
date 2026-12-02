@@ -197,6 +197,34 @@ describe('fallback telemetry records a complete payload faithfully', () => {
     recordFallbackTelemetry({ primaryTool: 'c', fallbackTool: 'd', fallbackResult: 'FAILED' }, dir);
     assert.deepEqual(readRecords().map((r) => r.primaryTool), ['a', 'c']);
   });
+
+  it('normalizes lowercase and mixed-case fallbackResult values into canonical uppercase', () => {
+    const res1 = recordFallbackTelemetry(
+      { primaryTool: 'anti.inspect.dom', fallbackTool: 'playwright', fallbackResult: 'success' as never },
+      dir
+    );
+    const res2 = recordFallbackTelemetry(
+      { primaryTool: 'anti.inspect.dom', fallbackTool: 'playwright', fallbackResult: ' Failed ' as never },
+      dir
+    );
+    assert.equal(res1.recorded, true);
+    assert.equal(res1.record.fallbackResult, 'SUCCESS');
+    assert.equal(res2.recorded, true);
+    assert.equal(res2.record.fallbackResult, 'FAILED');
+    assert.deepEqual(readRecords().map((r) => r.fallbackResult), ['SUCCESS', 'FAILED']);
+  });
+
+  it('surfaces the filesystem error when appending telemetry fails instead of swallowing it silently', () => {
+    // Place a directory where gaps.jsonl would be written so appendFileSync fails with EISDIR/EPERM
+    fs.mkdirSync(gaps, { recursive: true });
+    const res = recordFallbackTelemetry(
+      { primaryTool: 'anti.inspect.dom', fallbackTool: 'playwright', fallbackResult: 'SUCCESS' },
+      dir
+    );
+    assert.equal(res.recorded, false);
+    assert.equal(typeof res.error, 'string');
+    assert.ok((res.error || '').length > 0, 'failed telemetry write must include error detail');
+  });
 });
 
 describe('fallback telemetry directory routing', () => {

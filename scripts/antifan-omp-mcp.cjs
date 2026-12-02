@@ -137,7 +137,7 @@ const definitions = [
   ['anti.browser.evaluate', 'Run JS in page context (30 s deadline, 29 s in-page cap, default 15 s; PENDING_CLEANUP if still running).', { ...EXPECT_URL_PROPERTY, expression: { type: 'string' }, expressionFile: { type: 'string', description: 'Workspace-relative JS file (excludes expression)' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, allowDegradedSurface: { type: 'boolean' }, timeoutMs: { type: 'number', description: 'In-page ms (default 15000, max 29000)' } }, [], [{ required: ['expression'] }, { required: ['expressionFile'] }], 'tabId'],
   ['anti.browser.evaluate_frame', 'Run JS inside a child iframe selected by frameUrl, frameId, frameIndex, or frameSelector.', { expression: { type: 'string' }, expressionFile: { type: 'string', description: 'Workspace-relative JS file (excludes expression)' }, frameUrl: { type: 'string', minLength: 1 }, frameId: { type: 'number' }, frameIndex: { type: 'number' }, frameSelector: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [{ required: ['expression'] }, { required: ['expressionFile'] }], 'tabId'],
   ['anti.browser.extract', 'Read-only DOM fields/list/table or same-origin GET fetchJson (bounded).', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, fields: { type: 'object', description: 'name->{selector,attr?,all?,within?}' }, list: { type: 'object', description: '{itemSelector,fields,limit?}' }, table: { type: ['string', 'object'] }, fetchJson: { type: 'object' }, strict: { type: 'boolean' }, maxBytes: { type: 'number' }, timeoutMs: { type: 'number' } }, [], { anyOf: [{ required: ['fields'] }, { required: ['list'] }, { required: ['table'] }, { required: ['fetchJson'] }] }, 'tabId'],
-  ['anti.telemetry.record_fallback', 'Record sanitized Playwright fallback telemetry after an AntiFan capability failure.', { primaryTool: { type: 'string' }, fallbackTool: { type: 'string' }, fallbackResult: { type: 'string', enum: ['SUCCESS', 'FAILED', 'SKIPPED'] }, sessionId: { type: 'string' }, targetUrl: { type: 'string' }, errorCode: { type: 'string' }, errorMessage: { type: 'string' }, durationMs: { type: 'number' }, notes: { type: 'string' } }, ['primaryTool', 'fallbackTool', 'fallbackResult']],
+  ['anti.telemetry.record_fallback', 'Record sanitized Playwright fallback telemetry after an AntiFan capability failure.', { primaryTool: { type: 'string' }, fallbackTool: { type: 'string' }, fallbackResult: { type: 'string', enum: ['SUCCESS', 'FAILED', 'SKIPPED'], description: 'Outcome of the fallback call (case-insensitive: SUCCESS | FAILED | SKIPPED)' }, sessionId: { type: 'string' }, targetUrl: { type: 'string' }, errorCode: { type: 'string' }, errorMessage: { type: 'string' }, durationMs: { type: 'number' }, notes: { type: 'string' } }, ['primaryTool', 'fallbackTool', 'fallbackResult']],
   ['anti.inspect.styles', 'Inspect computed CSS styles, box model, typography, layout, and CSS vars.', { selector: { type: 'string' }, ref: { type: 'string' }, properties: { type: 'array', items: { type: 'string' } }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
   ['anti.inspect.region', 'Inspect spatial bounds and intersecting visible elements.', { x: { type: 'number' }, y: { type: 'number' }, width: { type: 'number' }, height: { type: 'number' }, selector: { type: 'string' }, ref: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
   ['anti.trace.interaction', 'Trace click/hover/focus/type/scroll capturing DOM, style, and layout deltas.', { action: { type: 'string', enum: ['click', 'hover', 'focus', 'type', 'scroll'] }, selector: { type: 'string' }, ref: { type: 'string' }, text: { type: 'string' }, deltaY: { type: 'number' }, settleMs: { type: 'number' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, ['action'], [], 'tabId'],
@@ -153,7 +153,7 @@ const definitions = [
   ['anti.qa.cart_contract', 'Check cart controls (qty, remove, checkout). Passive by default; exerciseCart:true tests +/- and restores; autoSeed:true adds 1 item if empty.', { ...PROBE_TAB_PROPERTIES, exerciseCart: { type: 'boolean' }, allowRemove: { type: 'boolean' }, autoSeed: { type: 'boolean' } }, [], [], 'tabId'],
   ['anti.qa.menu_depth', 'Probe desktop header menu or mobile drawer depth against expectedMaxDepth.', { ...PROBE_TAB_PROPERTIES, expectedMaxDepth: { type: 'number', description: '1-6' }, mobile: { type: 'boolean' } }, [], [], 'tabId'],
   ['anti.qa.page_structure', 'Classify page sections and check home structure rules (6-10 sections, hero first, footer last).', { ...PROBE_TAB_PROPERTIES, rules: { type: 'object' }, viewportHeight: { type: 'number' } }, [], [], 'tabId'],
-  ['anti.qa.pick_product', 'Crawl /collections/all and pick product handles matching strategy (max-variants, long-title, sold-out, no-image).', { ...PROBE_TAB_PROPERTIES, strategy: { type: 'string', enum: ['max-variants', 'long-title', 'sold-out', 'no-image'] }, sampleLimit: { type: 'number', description: 'Default 40, max 200' } }, ['strategy'], [], 'tabId'],
+  ['anti.qa.pick_product', 'Crawl /collections/all and pick product handles matching strategy (max-variants, long-title, sold-out, no-image).', { ...PROBE_TAB_PROPERTIES, strategy: { type: 'string', enum: ['max-variants', 'long-title', 'sold-out', 'no-image'], description: 'Selection strategy (max-variants | long-title | sold-out | no-image)' }, sampleLimit: { type: 'number', description: 'Default 40, max 200' } }, ['strategy'], [], 'tabId'],
   ['anti.perf.lighthouse', 'Run Lighthouse on URL with tab cookies in headless Chrome (returns scores, CWV, reportPath, or jobId).', { tabId: { type: 'string' }, url: { type: 'string' }, formFactor: { type: 'string', enum: ['mobile', 'desktop'], description: 'Default mobile' }, categories: { type: 'array', items: { type: 'string', enum: ['performance', 'accessibility', 'best-practices', 'seo'] }, description: 'Default ["performance"]' }, outputPath: { type: 'string', description: 'New .json inside workspace' }, expectRequestContains: { type: 'string' }, timeoutMs: { type: 'number', description: '30000-300000, default 180000' }, waitMs: { type: 'number', description: '0-25000, default 20000' } }, [], [], 'tabId'],
   ['anti.perf.lighthouse_result', 'Fetch state/result of an anti.perf.lighthouse jobId.', { jobId: { type: 'string' }, waitMs: { type: 'number', description: '0-25000, default 20000' } }, ['jobId']],
   ['anti.diagnostics.memory', 'Read-only AntiFan resource snapshot: Electron app metrics, terminal daemon + PTY tree, system RAM/CPU, top N processes.', { topN: { type: 'number', description: 'Top N processes (1-50, default 10)' } }],
@@ -3787,6 +3787,16 @@ function normalizeFileUploadArgs(next, applied) {
     if (changed) next.filePaths = normalizedList;
   }
 }
+const FALLBACK_RESULT_VALUES = new Set(['SUCCESS', 'FAILED', 'SKIPPED']);
+function normalizeFallbackResultValue(next, applied) {
+  if (typeof next.fallbackResult !== 'string') return;
+  const raw = next.fallbackResult;
+  const upper = raw.trim().toUpperCase();
+  if (FALLBACK_RESULT_VALUES.has(upper) && upper !== raw) {
+    next.fallbackResult = upper;
+    applied.push({ from: `fallbackResult=${raw}`, to: `fallbackResult=${upper}` });
+  }
+}
 const VALUE_NORMALIZERS = (() => {
   const table = {
     'terminal.write': [normalizeTerminalKeys],
@@ -3795,6 +3805,7 @@ const VALUE_NORMALIZERS = (() => {
     'browser.wait': [valueSpellingNormalizer('condition', WAIT_CONDITION_SPELLINGS), valueSpellingNormalizer('type', WAIT_CONDITION_SPELLINGS), normalizeWaitDuration],
     'anti.inspect.responsive_matrix': [normalizeCustomBreakpoints],
     'anti.theme.await_cdn_sync': [normalizeAwaitCdnSyncArgs],
+    'anti.telemetry.record_fallback': [normalizeFallbackResultValue],
   };
   table['anti.browser.wait'] = table['browser.wait'];
   for (const [name, , properties] of definitions) {
@@ -5087,6 +5098,9 @@ const PUBLISH_RELAXATIONS = (() => {
     'terminal.write': {
       key: openEnum('ctrl+c->ctrl-c, escape->esc, return->enter'),
       keys: (spec) => ({ ...spec, items: { type: 'string' }, description: joinDescription(spec.description, 'Legal: ' + spec.items.enum.join(', ')) }),
+    },
+    'anti.telemetry.record_fallback': {
+      fallbackResult: openEnum('case-insensitive: success->SUCCESS, failed->FAILED, skipped->SKIPPED'),
     },
     'anti.browser.navigate': { waitUntil: openEnum('networkidle->load, none->commit') },
     'browser.wait': waitFields,
