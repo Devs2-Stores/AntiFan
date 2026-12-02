@@ -69,7 +69,7 @@ describe('Renderer terminal tab strip', () => {
     assert.deepStrictEqual(stripIds(harness), ['a1', 'a2'], 'the active tab\'s project, without its split pane');
     assert.deepStrictEqual(rowIds(harness), [], 'strip mode leaves no tab row in the sidebar');
     assert.ok(harness.tabsRoot.classList.contains('is-strip-mode'));
-    assert.ok(harness.tabStrip.querySelector('.terminal-tab-strip-project'), 'the strip names its project');
+    assert.strictEqual(harness.tabStrip.querySelector('.terminal-tab-strip-project'), null, 'the sidebar header names the project, not the strip');
     assert.ok(harness.tabStrip.querySelector('.terminal-tab-strip-add'), 'and ends in the "+" button');
     assert.strictEqual(header(harness, 'project:pa').querySelector('.terminal-tab-category-count')?.textContent, '2', 'the split pane is not counted');
     assert.strictEqual(header(harness, 'project:pb').querySelector('.terminal-tab-category-count')?.textContent, '1');

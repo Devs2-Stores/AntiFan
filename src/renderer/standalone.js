@@ -10303,14 +10303,11 @@ function stripShellGroupOf(group) {
   return Object.assign({}, group, { kind: 'shell', label, displayLabel: '' });
 }
 
-let tabStripLabelEl = null;
 let tabStripHintEl = null;
 let tabStripAddBtn = null;
 
 function ensureTabStripChrome() {
-  if (tabStripLabelEl) return;
-  tabStripLabelEl = document.createElement('span');
-  tabStripLabelEl.className = 'terminal-tab-strip-project';
+  if (tabStripHintEl) return;
   tabStripHintEl = document.createElement('span');
   tabStripHintEl.className = 'terminal-tab-strip-hint';
   tabStripAddBtn = document.createElement('button');
@@ -10327,20 +10324,15 @@ function ensureTabStripChrome() {
 }
 
 /**
- * Draw the strip: the shown project's name, one tab per terminal (no split panes), and a
- * "+" that opens a terminal in that project. While a search lists rows in the sidebar the
- * strip keeps its row (so the terminal does not jump) and only says where the tabs went.
+ * Draw the strip: one tab per terminal (no split panes) and a "+" that opens a terminal in
+ * that project; the sidebar's highlighted header already names the project. While a search
+ * lists rows in the sidebar the strip keeps its row (so the terminal does not jump) and only
+ * says where the tabs went.
  */
 function renderTabStrip(group, currentWraps, isSidebarLayout) {
   if (!tabStripEl) return;
   ensureTabStripChrome();
-  const shown = group && group.kind === 'category' ? stripShellGroupOf(group) : group;
-  const labelText = shown ? (shown.displayLabel || shown.label || '') : '';
-  if (tabStripLabelEl.textContent !== labelText) tabStripLabelEl.textContent = labelText;
-  tabStripLabelEl.title = (shown && shown.hint) || labelText;
-  const labelColor = (shown && shown.color) || '';
-  if (tabStripLabelEl.style.color !== labelColor) tabStripLabelEl.style.color = labelColor;
-  const ordered = labelText ? [tabStripLabelEl] : [];
+  const ordered = [];
   const tabs = tabStripActive && group ? orderGroupItems(group.items).filter((s) => !s.splitOf) : [];
   for (const s of tabs) {
     const wrap = ensureTerminalTabWrap(s, currentWraps);
@@ -10359,6 +10351,18 @@ function renderTabStrip(group, currentWraps, isSidebarLayout) {
   if (hint) ordered.push(tabStripHintEl);
   // The sleeping bucket is no project, so a terminal opened from it would land elsewhere.
   if (tabStripActive && !(group && group.kind === 'sleep')) ordered.push(tabStripAddBtn);
+  // Manager only: the project's pinned Web tab sits first.
+  const webProjectId = isSharedManagerShell() && tabStripActive ? webProjectIdOfGroup(group) : '';
+  if (webProjectId && api && api.projectWeb) {
+    ensureWebTabChrome();
+    updateWebTabLabel(webProjectId);
+    const selected = webSelectedProjectId === webProjectId;
+    webTabBtn.classList.toggle('is-selected', selected);
+    webTabBtn.setAttribute('aria-pressed', selected ? 'true' : 'false');
+    ordered.unshift(webTabBtn);
+    if (selected) ordered.push(webDetachBtn);
+  }
+  tabStripEl.classList.toggle('is-web-active', Boolean(webProjectId) && webSelectedProjectId === webProjectId);
   // Move only what is out of place, so an unchanged strip costs no DOM writes.
   ordered.forEach((el, i) => {
     const at = tabStripEl.children[i];
