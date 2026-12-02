@@ -205,6 +205,33 @@ test('leader-job health detects bridge health=down/lastFailure, falls back acros
     const fallbackBody = JSON.parse(fallbackRes.stdout.trim());
     assert.equal(fallbackBody.bridge.ok, true);
     assert.equal(fallbackBody.bridge.port, 49998);
+
+    // 3. Bridge recovered to health:'listening' with an old historical lastFailure (>120s ago) must stay healthy
+    fs.writeFileSync(
+      path.join(fx.configDir, 'bridge-dev.json'),
+      JSON.stringify({
+        port: 49997,
+        pid: process.pid,
+        isDev: true,
+        health: 'listening',
+        lastFailure: { code: 'CLIENT_SOCKET_ERROR', message: 'client socket error', at: Date.now() - 300_000 },
+        heartbeatMs: 5000,
+        updatedAt: Date.now(),
+      }),
+      'utf8'
+    );
+    const recoveredRes = runHealth(['--strict'], {
+      ANTIFAN_DATA_ROOT: fx.dataRoot,
+      ANTIFAN_CONFIG_DIR: fx.configDir,
+      LEADER_JOBS_ROOT: fx.jobsRoot,
+      LEADER_RUNS_DIR: fx.runsDir,
+      ANTIFAN_SPAWN_PROBE_TEST_OVERRIDE: JSON.stringify({ freeMb: 8192, commitFreeMb: 8192, cpuPct: 10, lagMs: 5 }),
+    });
+    assert.equal(recoveredRes.status, 0, 'bridge reporting health=listening with an old lastFailure must pass --strict');
+    const recoveredBody = JSON.parse(recoveredRes.stdout.trim());
+    assert.equal(recoveredBody.bridge.ok, true);
+    assert.equal(recoveredBody.bridge.health, 'listening');
+    assert.equal(recoveredBody.bridge.error, undefined);
   } finally {
     fs.rmSync(fx.base, { recursive: true, force: true });
   }

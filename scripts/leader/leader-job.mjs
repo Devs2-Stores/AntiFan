@@ -1688,15 +1688,36 @@ function readBridgeHealthSnapshot(dataRoot) {
           updatedAtMs !== null &&
           now - updatedAtMs > Math.max(heartbeatMs * 4, 60_000)
       );
+      const BRIDGE_FAILURE_RECENCY_MS = 120_000;
+      const lastFailureRecent = Boolean(
+        lastFailure !== null &&
+          (typeof lastFailure?.at !== "number" || !Number.isFinite(lastFailure.at) || now - lastFailure.at < BRIDGE_FAILURE_RECENCY_MS)
+      );
+      const healthUnhealthy =
+        bridgeHealth === "down" ||
+        bridgeHealth === "degraded" ||
+        (bridgeHealth === null && lastFailureRecent);
       const stale = (pid !== null && !pidAlive) || heartbeatStale;
       const ok =
         port !== null &&
         pid !== null &&
         pidAlive &&
-        bridgeHealth !== "down" &&
-        bridgeHealth !== "degraded" &&
-        lastFailure === null &&
+        !healthUnhealthy &&
         !heartbeatStale;
+      const bridgeError =
+        port === null
+          ? "bridge discovery file missing valid port"
+          : pid === null
+            ? "bridge discovery file missing valid pid"
+            : !pidAlive
+              ? `bridge pid ${pid} is not alive`
+              : heartbeatStale
+                ? `bridge heartbeat stale (${Math.round((now - updatedAtMs) / 1000)}s old)`
+                : bridgeHealth === "down" || bridgeHealth === "degraded"
+                  ? `bridge reports health=${bridgeHealth}`
+                  : healthUnhealthy
+                    ? "bridge recorded recent lastFailure"
+                    : undefined;
       const snap = {
         ok,
         exists: true,
@@ -1711,10 +1732,7 @@ function readBridgeHealthSnapshot(dataRoot) {
         ...(lastFailure !== null ? { lastFailure } : {}),
         ...(heartbeatMs !== null ? { heartbeatMs } : {}),
         ...(updatedAtMs !== null ? { updatedAt: new Date(updatedAtMs).toISOString() } : {}),
-        ...(heartbeatStale ? { error: `bridge heartbeat stale (${Math.round((now - updatedAtMs) / 1000)}s old)` } : {}),
-        ...(bridgeHealth === "down" || bridgeHealth === "degraded" ? { error: `bridge reports health=${bridgeHealth}` } : {}),
-        ...(lastFailure !== null ? { error: `bridge recorded lastFailure` } : {}),
-        ...(pid === null ? { error: "bridge discovery file missing valid pid" } : {}),
+        ...(bridgeError ? { error: bridgeError } : {}),
       };
       if (ok) return snap;
       if (!firstUnhealthy) firstUnhealthy = snap;

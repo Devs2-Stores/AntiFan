@@ -6798,8 +6798,12 @@ export class NativeTabHost extends EventEmitter {
       try {
         const winAlive = this.shell.window && (typeof this.shell.window.isDestroyed !== 'function' || !this.shell.window.isDestroyed());
         if (winAlive && this.shell.surface && this.isTabViewAttached(view)) {
-          this.setWebContentsThrottling(this.liveViewContents(view), true);
-          this.shell.surface.removeChildView(view);
+          if (!this.hasFrameUnthrottleHold(view)) {
+            this.setWebContentsThrottling(this.liveViewContents(view), true);
+          }
+          if (this.shell.surface.children?.includes(view)) {
+            this.shell.surface.removeChildView(view);
+          }
         }
       } catch {}
     }

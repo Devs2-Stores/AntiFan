@@ -727,6 +727,7 @@ export class ProjectCloseCoordinator {
   public attemptQuit(options?: { force?: boolean }): Promise<QuitReport> {
     const force = options?.force === true;
     if (this.committedReport) return Promise.resolve(this.committedReport);
+    if (!force && this.forceQuitPromise) return this.forceQuitPromise;
     const existing = this.applicationAttempt;
     if (existing) {
       if (!force) {
@@ -738,9 +739,14 @@ export class ProjectCloseCoordinator {
         return existing.settled;
       }
       if (this.forceQuitPromise) return this.forceQuitPromise;
-      const queued = existing.settled.catch(() => null).then((prior) => {
+      const queued = existing.settled.catch(() => null).then(async (prior) => {
         if (this.committedReport) return this.committedReport;
         if (prior && prior.shutdown === 'committed') return prior;
+        while (this.applicationAttempt) {
+          const settled = await this.applicationAttempt.settled.catch(() => null);
+          if (this.committedReport) return this.committedReport;
+          if (settled && settled.shutdown === 'committed') return settled;
+        }
         return this.startApplicationAttempt(true);
       }).finally(() => {
         if (this.forceQuitPromise === queued) this.forceQuitPromise = null;
