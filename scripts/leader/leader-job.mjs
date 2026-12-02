@@ -24,7 +24,11 @@ import { defaultDirs, readRegistry } from "./fleet-watch.mjs";
 import { planReap } from "./reap-workers.mjs";
 import { parseFileList, collectOverlaps, groupOverlaps, gitToplevel, roundBase, normFile, DONE_STATES } from "./file-overlap.mjs";
 import { workerTranscriptText } from "./worker-status.mjs";
-import { nudgeEnter } from "./worker-nudge.mjs";
+import { nudgeEnter, nudgeText } from "./worker-nudge.mjs";
+import { ensureAgyTrustedWorkspace } from "./agy-trust.mjs";
+import { detectAgyDialog, detectAgyStopped, isTrustDialogForRound, readPaneSnapshot } from "./agy-dialog.mjs";
+
+export { ensureAgyTrustedWorkspace };
 import { headlessLiveInfo, isHeadlessRound, judgeHeadlessRound, liveHeadlessRounds, roundRunDir, spawnHeadlessWorker, stopHeadlessWorker, unsettledHeadlessError, waitPathsChange } from "./headless-dispatch.mjs";
 import { checkLoadAdmission } from "./load-gate.mjs";
 
@@ -32,6 +36,25 @@ let nudgeImpl = (terminal) => nudgeEnter(terminal);
 /** Test seam: replace the function that presses Enter in an unstarted worker pane. */
 export function setNudgeImpl(fn) {
   nudgeImpl = fn;
+}
+
+let nudgeTextImpl = (terminal, text) => nudgeText(terminal, text);
+/** Test seam: replace the function that types one line (plus Enter) into a stopped Agy worker pane. */
+export function setNudgeTextImpl(fn) {
+  nudgeTextImpl = fn;
+}
+
+let paneProbeImpl = (terminal) => readPaneSnapshot(terminal);
+/** Test seam: replace the function that reads an Agy worker pane's live buffer + cwd. */
+export function setPaneProbeImpl(fn) {
+  paneProbeImpl = fn;
+}
+
+/** Nudges `wait` sends an Agy round that stopped on an API error before worker-error (exit 9). */
+export const AGY_MAX_NUDGES = 2;
+
+function agyNudgeMessage(round) {
+  return `Lỗi API vừa rồi là tạm thời. Tiếp tục đúng nhiệm vụ trong ${round.promptPath} từ chỗ đang dở, ghi report vào ${round.reportPath} rồi kết thúc.`;
 }
 
 let loadProbeImpl = null;
@@ -337,7 +360,10 @@ Commands
   wait-any [--leader TERMINAL] [--timeout-min N] [--stale-min 90] [--undelivered-sec 90] [--stall-min 15] [--escalation-min 3]
        Watch ALL dispatched jobs of the Leader at once and return when the FIRST one settles, dies, escalates (exit 11:
        agy stopped/PostInvocation past --escalation-min without a valid report), asks a mid-round question or needs the user.
-  wait --job DIR [--timeout-min N] [--poll-ms 2000] [--stale-min 90] [--undelivered-sec 90] [--stall-min 15] [--escalation-min 3] [--sessions-dir DIR]
+  wait --job DIR [--timeout-min N] [--poll-ms 2000] [--stale-min 90] [--undelivered-sec 90] [--stall-min 15] [--escalation-min 3] [--dialog-check-sec 60] [--sessions-dir DIR]
+       An Agy round quiet for --dialog-check-sec seconds (default 60, 0 = off) has its pane read BEFORE the hook/stall/escalation checks:
+       a trust/permission dialog exits 5 (waiting_user; a trust dialog for the round cwd is pre-trusted and answered once), a pane
+       restored after an app restart is worker-dead (6), an API error line gets up to 2 nudges (agy-nudged) then worker-error (9).
        For agy workers, reads <runs>/<terminal>.agy.json (hook activity) as priority liveness source (fallback: agy-liveness heuristics),
        reporting liveness live|exited|unverifiable, state working|waiting_tool|idle_prompt|stopped, and next. Silence or timeout never proves exit.
        If agy emits Stop or PostInvocation and stays idle past --escalation-min (default 3) without a valid report, emits escalation
@@ -999,70 +1025,6 @@ function shopFolders(shop) {
 const multiBind = (folders) => new Set(folders.map((f) => f.themeId)).size > 1;
 const sameFolder = (a, b) => fwd(path.resolve(a)).toLowerCase().replace(/\/+$/, "") === fwd(path.resolve(b)).toLowerCase().replace(/\/+$/, "");
 
-function normWinTrustPath(p) {
-  const s = path.win32.resolve(String(p));
-  return /^[A-Za-z]:\\$/.test(s) ? s : s.replace(/\\+$/, "");
-}
-
-/**
- * Ensure `cwd` (and its `realpathSync` target) is present in `trustedWorkspaces` of Agy's settings.json
- * so a freshly launched `agy` worker never blocks on "Do you trust the contents of this project?".
- * Supports `AGY_SETTINGS_PATH` for isolated tests; preserves all other fields and writes atomically.
- */
-export function ensureAgyTrustedWorkspace(cwd, env = process.env) {
-  if (typeof cwd !== "string" || !cwd.trim()) return { ok: false, skipped: true };
-  const settingsPath = env.AGY_SETTINGS_PATH?.trim()
-    ? path.resolve(env.AGY_SETTINGS_PATH.trim())
-    : path.join(os.homedir(), ".gemini", "antigravity-cli", "settings.json");
-
-  const candidates = [];
-  const pushUnique = (val) => {
-    const norm = normWinTrustPath(val);
-    const key = norm.toLowerCase();
-    if (!candidates.some((c) => c.toLowerCase() === key)) candidates.push(norm);
-  };
-  pushUnique(cwd);
-  try {
-    const real = fs.realpathSync.native ? fs.realpathSync.native(cwd) : fs.realpathSync(cwd);
-    pushUnique(real);
-  } catch {
-    // keep resolved cwd only when realpath fails
-  }
-
-  let data = {};
-  try {
-    const rawText = fs.readFileSync(settingsPath, "utf8");
-    const parsed = JSON.parse(rawText);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return { ok: false, error: `trustedWorkspaces: ${fwd(settingsPath)} is not a JSON object` };
-    }
-    data = parsed;
-  } catch (e) {
-    if (e?.code !== "ENOENT") {
-      return { ok: false, error: `trustedWorkspaces: cannot read ${fwd(settingsPath)}: ${e.message}` };
-    }
-  }
-
-  const existing = Array.isArray(data.trustedWorkspaces) ? data.trustedWorkspaces : [];
-  const normKey = (v) => String(v).replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
-  const seen = new Set(existing.map(normKey));
-  const added = [];
-  const next = [...existing];
-  for (const c of candidates) {
-    const k = normKey(c);
-    if (!seen.has(k)) {
-      seen.add(k);
-      next.push(c);
-      added.push(c);
-    }
-  }
-  if (added.length > 0) {
-    fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
-    data.trustedWorkspaces = next;
-    writeJsonAtomic(settingsPath, data);
-  }
-  return { ok: true, path: fwd(settingsPath), added, trusted: candidates };
-}
 
 /**
  * Mark `worker` with `cli: "agy"` in leader-terminals.json if it is already registered, so Main's
@@ -2078,23 +2040,11 @@ async function cmdDispatch(flags) {
       launcherPath = fwd(path.join(dir, `launch-r${n}.ps1`));
       const psBody = [
         `$ErrorActionPreference = 'Stop'`,
-        // Self-trust the pane cwd so agy never blocks on "Do you trust the contents of this project?":
-        // trust entries are exact-path only (no inheritance), so every new workspace must be written
-        // into settings.json trustedWorkspaces before agy starts. Best-effort: a failure here must not
-        // stop the launch (agy then shows the dialog, same as before).
+        // Pre-trust the pane cwd via agy-trust.mjs (cross-process lockfile + UTF-8 atomic write + realpath)
+        // so parallel Agy launches never race on settings.json or block on "Do you trust the contents of this project?".
+        // Best-effort: a failure here must not stop the launch (agy then shows the dialog).
         `try {`,
-        `  $st = Join-Path $env:USERPROFILE '.gemini\\antigravity-cli\\settings.json'`,
-        `  if (Test-Path $st) {`,
-        `    $j = Get-Content $st -Raw | ConvertFrom-Json`,
-        `    $cw = (Get-Location).Path.TrimEnd('\\')`,
-        `    $lst = @(); if ($j.PSObject.Properties['trustedWorkspaces']) { $lst = @($j.trustedWorkspaces | ForEach-Object { "$_" }) }`,
-        `    $has = $false; foreach ($en in $lst) { if ($en.TrimEnd('\\') -ieq $cw) { $has = $true; break } }`,
-        `    if (-not $has) {`,
-        `      $nxt = @($lst) + $cw`,
-        `      if ($j.PSObject.Properties['trustedWorkspaces']) { $j.trustedWorkspaces = $nxt } else { $j | Add-Member -NotePropertyName trustedWorkspaces -NotePropertyValue $nxt }`,
-        `      [System.IO.File]::WriteAllText($st, ($j | ConvertTo-Json -Depth 30))`,
-        `    }`,
-        `  }`,
+        `  & node ${psSingle(fwd(path.join(HERE, "agy-trust.mjs")))} --cwd (Get-Location).Path | Out-Null`,
         `} catch {}`,
         resumeTarget ? buildAgyResumeLine({ session: resumeTarget.resumedFrom.session, model: choice.model, prompt: agyPrompt, psSingle }) : `& agy --model ${psSingle(choice.model)} --dangerously-skip-permissions -i ${psSingle(agyPrompt)}`,
         ``,
@@ -2444,8 +2394,12 @@ async function cmdWait(flags, opts = {}) {
   const escalationMin = one(flags, "escalation-min") === undefined ? DEFAULT_AGY_ESCALATION_MIN : Number(one(flags, "escalation-min"));
   if (!(escalationMin >= 0)) throw new CliError(EXIT.USAGE, "--escalation-min must be a number of minutes >= 0 (0 disables escalation)");
   const escalationMs = escalationMin * 60000;
+  const dialogCheckSec = one(flags, "dialog-check-sec") === undefined ? 60 : Number(one(flags, "dialog-check-sec"));
+  if (!(dialogCheckSec >= 0)) throw new CliError(EXIT.USAGE, "--dialog-check-sec must be a number of seconds, 0 turns pane dialog detection off");
+  const dialogCheckMs = dialogCheckSec * 1000;
   // Round n -> earliest time its stall can be due: a sign of life only moves it later, so the transcript scan runs once per due time.
   const stallDueAt = new Map();
+  const dialogDueAt = new Map();
   const started = Date.now();
   const waiterLeader = !opts.skipWaiter ? (one(flags, "leader") || process.env.ANTIFAN_TERMINAL_SESSION_ID?.trim() || initialJob.leader?.terminal || null) : null;
   const cleanupWaiter = waiterLeader ? registerLeaderWaiter(waiterLeader, "wait") : () => {};
@@ -2620,6 +2574,93 @@ async function cmdWait(flags, opts = {}) {
             jobState: job.state,
           });
           return EXIT.WORKER_DEAD;
+        }
+        // Agy pane check BEFORE hook/stall/escalation: a trust or permission dialog needs a person (exit NEEDS_INPUT, never
+        // ESCALATION), and a pane that stopped on an API error or was restored after an app restart is not "working".
+        // Gated on quiet: a worker with a fresh hook event or report write is progressing and needs no pane read.
+        if (dialogCheckMs > 0 && now >= (dialogDueAt.get(r.n) ?? 0)) {
+          const preHook = readAgyActivity(r.worker.terminal, { runsDir });
+          const preHookAt = preHook?.lastEventAt ? Date.parse(preHook.lastEventAt) : NaN;
+          const lastSignOfLife = Math.max(
+            typeof r.dispatchedAt === "number" ? r.dispatchedAt : started,
+            Number.isFinite(preHookAt) ? preHookAt : 0,
+            info.fresh && typeof info.mtimeMs === "number" ? info.mtimeMs : 0,
+          );
+          if (now - lastSignOfLife >= dialogCheckMs) {
+            const pane = await paneProbeImpl(r.worker.terminal);
+            const dialog = pane?.buffer ? detectAgyDialog(pane.buffer) : null;
+            if (dialog) {
+              const trustMatch = isTrustDialogForRound(dialog, { roundCwd: r.cwd, jobCwd: job.cwd, paneCwd: pane?.cwd ?? null });
+              if (trustMatch.match && !r.trustAutoAccept) {
+                ensureAgyTrustedWorkspace(trustMatch.expectedCwd);
+                const nudge = await nudgeImpl(r.worker.terminal);
+                r.trustAutoAccept = { at: now, workspace: trustMatch.workspace, expectedCwd: trustMatch.expectedCwd, ...nudge };
+                saveJob(dir, job);
+                emit({
+                  cmd: "wait",
+                  event: "agy-trust-accepted",
+                  job: job.job,
+                  round: r.n,
+                  worker: r.worker.terminal,
+                  cli: "agy",
+                  workspace: trustMatch.workspace,
+                  expectedCwd: trustMatch.expectedCwd,
+                  trustAutoAccept: r.trustAutoAccept,
+                });
+                if (nudge?.sent) {
+                  dialogDueAt.set(r.n, now + Math.min(dialogCheckMs, 30_000));
+                  continue;
+                }
+              }
+              const reason =
+                dialog.kind === "trust_workspace"
+                  ? `agy worker is waiting at workspace trust dialog (${dialog.workspace ?? "unknown workspace"})`
+                  : `agy worker is waiting at interactive prompt: ${dialog.question}`;
+              emit({
+                cmd: "wait",
+                event: "waiting_user",
+                job: job.job,
+                round: r.n,
+                worker: r.worker.terminal,
+                cli: "agy",
+                state: "waiting_user",
+                dialogKind: dialog.kind,
+                workspace: dialog.workspace ?? null,
+                reason,
+                ask: dialog,
+                answerKeys: dialog.answerKeys,
+                ...(r.trustAutoAccept ? { trustAutoAccept: r.trustAutoAccept } : {}),
+              });
+              return EXIT.NEEDS_INPUT;
+            }
+            const stop = pane?.buffer ? detectAgyStopped(pane.buffer) : null;
+            if (stop?.kind === "restored") {
+              r.deadAt = now;
+              r.deadWhy = `agy worker ${r.worker.terminal}: pane was restored after an AntiFan restart (last line "${stop.line}") and agy is no longer running; no report`;
+              job.state = stateAfterFailure(job, r);
+              saveJob(dir, job);
+              emit({ cmd: "wait", event: "worker-dead", job: job.job, round: r.n, kind: r.kind, worker: r.worker.terminal, cli: "agy", why: r.deadWhy, runState: null, lastTool: null, state: job.state });
+              return EXIT.WORKER_DEAD;
+            }
+            // Only an API error is ported from the stopped detection: the idle input box is already covered by the Stop hook
+            // escalation (--escalation-min), so no idle nudge here.
+            if (stop?.kind === "api_error") {
+              const done = r.agyNudges ?? 0;
+              if (done >= AGY_MAX_NUDGES) {
+                emit({ cmd: "wait", event: "worker-error", job: job.job, round: r.n, worker: r.worker.terminal, cli: "agy", kind: stop.kind, line: stop.line, nudges: done, note: `agy worker is still stopped after ${done} nudges: read the pane, then close or recycle the worker` });
+                return EXIT.STALLED;
+              }
+              const nudge = await nudgeTextImpl(r.worker.terminal, agyNudgeMessage(r));
+              if (!nudge?.sent) {
+                emit({ cmd: "wait", event: "worker-error", job: job.job, round: r.n, worker: r.worker.terminal, cli: "agy", kind: stop.kind, line: stop.line, nudges: done, nudge, note: "agy worker is stopped on an API error and the nudge was not sent: read the pane and recycle the worker" });
+                return EXIT.STALLED;
+              }
+              r.agyNudges = done + 1;
+              saveJob(dir, job);
+              emit({ cmd: "wait", event: "agy-nudged", job: job.job, round: r.n, worker: r.worker.terminal, cli: "agy", kind: stop.kind, line: stop.line, n: r.agyNudges });
+            }
+            dialogDueAt.set(r.n, now + dialogCheckMs);
+          }
         }
         // Priority source: hook lifecycle activity (`<runs>/<terminal>.agy.json`).
         const hookRec = readAgyActivity(r.worker.terminal, { runsDir });
@@ -2916,7 +2957,7 @@ async function cmdWaitAny(flags) {
   const cleanupWaiter = registerLeaderWaiter(leader, "wait-any");
   const ac = new AbortController();
   try {
-    const passthrough = ["timeout-min", "poll-ms", "stale-min", "undelivered-sec", "stall-min", "escalation-min", "sessions-dir", "runs-dir", "agy-data-dir"];
+    const passthrough = ["timeout-min", "poll-ms", "stale-min", "undelivered-sec", "stall-min", "escalation-min", "dialog-check-sec", "sessions-dir", "runs-dir", "agy-data-dir"];
     const watched = new Map();
     const watchNew = () => {
       for (const dir of dispatchedDirs()) {
