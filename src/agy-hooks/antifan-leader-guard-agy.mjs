@@ -9,6 +9,7 @@ import {
   renameSync,
   rmSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -16,6 +17,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const DEFAULT_DATA_ROOT = "E:/Work/.antifan-data";
 const LEADER_DISPATCH_MIN_CHARS = 16;
+const DEFAULT_STDIN_TIMEOUT_MS = 1500;
+const DEFAULT_TRANSCRIPT_SCAN_MAX_BYTES = 4 * 1024 * 1024;
 
 export const AGY_ACTIVITY_SCHEMA = "antifan-agy-activity/1";
 
@@ -95,19 +98,105 @@ const OMP_LEADER_GUARD = join(
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const stateDir = join(scriptDir, ".state", "antifan-leader-guard");
 
-async function readStdin() {
-  try {
-    const raw = readFileSync(0, "utf8").trim();
-    return raw ? JSON.parse(raw) : {};
-  } catch (err) {
-    if (err?.code !== "EAGAIN") {
-      // Fall through to stream reader only when fd 0 cannot be read synchronously.
+function parseEventArg(argv = process.argv) {
+  for (let i = 2; i < argv.length; i += 1) {
+    if (argv[i] === "--event" && typeof argv[i + 1] === "string" && argv[i + 1].trim()) {
+      return argv[i + 1].trim();
+    }
+    if (argv[i].startsWith("--event=")) {
+      const val = argv[i].slice("--event=".length).trim();
+      if (val) return val;
     }
   }
-  const chunks = [];
-  for await (const chunk of process.stdin) chunks.push(chunk);
-  const raw = Buffer.concat(chunks).toString("utf8").trim();
-  return raw ? JSON.parse(raw) : {};
+  return "";
+}
+
+function resolveStdinTimeoutMs(env = process.env) {
+  const parsed = Number(env.ANTIFAN_AGY_HOOK_STDIN_TIMEOUT_MS);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_STDIN_TIMEOUT_MS;
+}
+
+function parseHookPayload(raw, fallbackEvent = "") {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!trimmed) {
+    return fallbackEvent ? { hookEventName: fallbackEvent } : {};
+  }
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed;
+    }
+  } catch {
+    // Recover hookEventName from truncated/malformed JSON so PreToolUse still fails open.
+    const match = trimmed.match(/"hookEventName"\s*:\s*"([A-Za-z]+)"/);
+    if (match?.[1]) {
+      return { hookEventName: match[1] };
+    }
+  }
+  return fallbackEvent ? { hookEventName: fallbackEvent } : {};
+}
+
+function emitAndExit(payload) {
+  const text = typeof payload === "string" ? payload : JSON.stringify(payload);
+  try {
+    writeSync(1, text);
+  } catch (err) {
+    if (err?.code === "EAGAIN" || err?.code === "EWOULDBLOCK") {
+      try {
+        process.stdout.write(text);
+      } catch {
+        // fail open on stdout errors (including EPIPE)
+      }
+    }
+  }
+  try {
+    process.stdin.destroy();
+  } catch {
+    // ignore stdin teardown errors
+  }
+  process.exit(0);
+}
+
+async function readStdin(timeoutMs = resolveStdinTimeoutMs(), fallbackEvent = "") {
+  try {
+    if (fstatSync(0).isFile()) {
+      return parseHookPayload(readFileSync(0, "utf8"), fallbackEvent);
+    }
+  } catch {
+    // Non-file or unstatable fd 0 falls through to bounded async reader.
+  }
+
+  return await new Promise((resolveInput) => {
+    const chunks = [];
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      process.stdin.off("data", onData);
+      process.stdin.off("end", done);
+      process.stdin.off("close", done);
+      process.stdin.off("error", done);
+      try {
+        process.stdin.pause();
+        process.stdin.destroy();
+      } catch {
+        // ignore stream teardown errors
+      }
+      const raw = Buffer.concat(chunks).toString("utf8");
+      resolveInput(parseHookPayload(raw, fallbackEvent));
+    };
+    const onData = (chunk) => {
+      chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
+    };
+    const timer = setTimeout(done, timeoutMs);
+    timer.unref?.();
+    process.stdin.on("data", onData);
+    process.stdin.once("end", done);
+    process.stdin.once("close", done);
+    process.stdin.once("error", done);
+    process.stdin.resume();
+  });
 }
 
 function record(value) {
@@ -257,8 +346,14 @@ export function recordAgyActivity({ terminalId, eventName, input = {}, env = pro
     const prev = readExistingActivity(targetPath);
     const next = buildAgyActivityRecord({ prev, terminalId, eventName, input, now, pid });
     if (!next) return false;
-    mkdirSync(dirname(targetPath), { recursive: true });
-    writeFileSync(tmpPath, `${JSON.stringify(next)}\n`, "utf8");
+    const body = `${JSON.stringify(next)}\n`;
+    try {
+      writeFileSync(tmpPath, body, "utf8");
+    } catch (writeErr) {
+      if (writeErr?.code !== "ENOENT") throw writeErr;
+      mkdirSync(dirname(targetPath), { recursive: true });
+      writeFileSync(tmpPath, body, "utf8");
+    }
     renameSync(tmpPath, targetPath);
     return true;
   } catch {
@@ -417,15 +512,20 @@ function isSubmittedWorkerDispatch(mapped, minChars) {
  * so a multi-MB transcript is not read whole when the wanted line is near the end. Stops when
  * visit returns true. Same lines, same order as `readFileSync(...).trimEnd().split(/\r?\n/)` reversed.
  */
-export function visitLinesFromEnd(file, visit, chunkSize = 256 * 1024) {
+export function visitLinesFromEnd(file, visit, chunkSize = 256 * 1024, maxBytes = Infinity) {
   const fd = openSync(file, "r");
   try {
     let end = fstatSync(fd).size;
     let carry = Buffer.alloc(0);
-    while (end > 0) {
-      const start = Math.max(0, end - chunkSize);
+    let bytesRead = 0;
+    while (end > 0 && bytesRead < maxBytes) {
+      const remaining = Number.isFinite(maxBytes) ? Math.max(0, maxBytes - bytesRead) : chunkSize;
+      const toRead = Math.min(chunkSize, remaining);
+      if (toRead <= 0) break;
+      const start = Math.max(0, end - toRead);
       const chunk = Buffer.alloc(end - start);
       readSync(fd, chunk, 0, chunk.length, start);
+      bytesRead += chunk.length;
       const data = carry.length > 0 ? Buffer.concat([chunk, carry]) : chunk;
       let stop = data.length;
       for (let i = data.length - 1; i >= 0; i -= 1) {
@@ -436,7 +536,7 @@ export function visitLinesFromEnd(file, visit, chunkSize = 256 * 1024) {
       carry = data.subarray(0, stop);
       end = start;
     }
-    return carry.length > 0 ? Boolean(visit(carry.toString("utf8").replace(/\r$/, ""))) : false;
+    return end === 0 && carry.length > 0 ? Boolean(visit(carry.toString("utf8").replace(/\r$/, ""))) : false;
   } finally {
     closeSync(fd);
   }
@@ -446,23 +546,28 @@ function lastAssistantMessageFromTranscript(transcriptPath) {
   if (!transcriptPath || !existsSync(transcriptPath)) return "";
   let found = "";
   try {
-    visitLinesFromEnd(transcriptPath, (line) => {
-      try {
-        const entry = JSON.parse(line);
-        const text =
-          entry?.planner_response?.response ||
-          entry?.assistant_message ||
-          entry?.response ||
-          "";
-        if (typeof text === "string" && text.trim().length > 0) {
-          found = text.trim();
-          return true;
+    visitLinesFromEnd(
+      transcriptPath,
+      (line) => {
+        try {
+          const entry = JSON.parse(line);
+          const text =
+            entry?.planner_response?.response ||
+            entry?.assistant_message ||
+            entry?.response ||
+            "";
+          if (typeof text === "string" && text.trim().length > 0) {
+            found = text.trim();
+            return true;
+          }
+        } catch {
+          // skip malformed line
         }
-      } catch {
-        // skip malformed line
-      }
-      return false;
-    });
+        return false;
+      },
+      256 * 1024,
+      DEFAULT_TRANSCRIPT_SCAN_MAX_BYTES,
+    );
   } catch {
     // fail open
   }
@@ -481,8 +586,8 @@ function checkLeaderRegistry(terminalId, env = process.env) {
     const leaders = JSON.parse(readFileSync(join(configDir, "leader-terminals.json"), "utf8"))?.leaders;
     if (!Array.isArray(leaders)) return "unknown";
     return leaders.includes(terminalId) ? "leader" : "not-leader";
-  } catch {
-    return "unknown";
+  } catch (err) {
+    return err?.code === "ENOENT" ? "not-leader" : "unknown";
   }
 }
 
@@ -498,18 +603,20 @@ export function registryRulesOutLeader(terminalId, env = process.env) {
 const WORKER_DISPATCH_TOOLS = new Set(["terminal.create", "terminal.write"]);
 
 async function main() {
-  const input = await readStdin();
-  const eventName = String(input.hookEventName || "");
+  const fallbackEvent = parseEventArg();
+  if (fallbackEvent) globalThis.__ev = fallbackEvent;
+  const input = await readStdin(resolveStdinTimeoutMs(), fallbackEvent);
+  const eventName = String(input.hookEventName || fallbackEvent || "");
   globalThis.__ev = eventName;
 
   if (!ACTIVITY_EVENTS.has(eventName)) {
-    process.stdout.write("{}");
+    emitAndExit("{}");
     return;
   }
 
   const terminalId = process.env.ANTIFAN_TERMINAL_SESSION_ID?.trim();
   if (!terminalId) {
-    process.stdout.write(eventName === "PreToolUse" ? "{\"decision\":\"allow\"}" : "{}");
+    emitAndExit(eventName === "PreToolUse" ? "{\"decision\":\"allow\"}" : "{}");
     return;
   }
 
@@ -518,7 +625,7 @@ async function main() {
   recordAgyActivity({ terminalId, eventName, input });
 
   if (eventName === "PreInvocation" || eventName === "PostInvocation") {
-    process.stdout.write("{}");
+    emitAndExit("{}");
     return;
   }
 
@@ -526,24 +633,24 @@ async function main() {
   if (eventName === "PreToolUse") {
     preMapped = mapAgyToolCall(input.toolCall);
     if (!isGuardedPreTool(preMapped)) {
-      process.stdout.write("{\"decision\":\"allow\"}");
+      emitAndExit("{\"decision\":\"allow\"}");
       return;
     }
   } else if (eventName === "PostToolUse") {
     if (input.error) {
-      process.stdout.write("{}");
+      emitAndExit("{}");
       return;
     }
     preMapped = mapAgyToolCall(input.toolCall);
     if (!WORKER_DISPATCH_TOOLS.has(preMapped.toolName)) {
-      process.stdout.write("{}");
+      emitAndExit("{}");
       return;
     }
   }
 
   const leaderStatus = checkLeaderRegistry(terminalId);
   if (leaderStatus === "not-leader") {
-    process.stdout.write(eventName === "PreToolUse" ? "{\"decision\":\"allow\"}" : "{}");
+    emitAndExit(eventName === "PreToolUse" ? "{\"decision\":\"allow\"}" : "{}");
     return;
   }
 
@@ -551,18 +658,18 @@ async function main() {
     if (isSubmittedWorkerDispatch(preMapped, LEADER_DISPATCH_MIN_CHARS)) {
       saveBudget(input.conversationId, { used: 0, exactUsed: 0 });
     }
-    process.stdout.write("{}");
+    emitAndExit("{}");
     return;
   }
 
   if (!existsSync(OMP_LEADER_GUARD)) {
-    process.stdout.write(eventName === "PreToolUse" ? "{\"decision\":\"allow\"}" : "{}");
+    emitAndExit(eventName === "PreToolUse" ? "{\"decision\":\"allow\"}" : "{}");
     return;
   }
 
   const guard = await import(pathToFileURL(OMP_LEADER_GUARD).href);
   if (leaderStatus !== "leader" && !(await guard.isLeaderTerminal())) {
-    process.stdout.write(eventName === "PreToolUse" ? "{\"decision\":\"allow\"}" : "{}");
+    emitAndExit(eventName === "PreToolUse" ? "{\"decision\":\"allow\"}" : "{}");
     return;
   }
 
@@ -571,7 +678,7 @@ async function main() {
   if (eventName === "PreToolUse") {
     const mapped = preMapped ?? mapAgyToolCall(input.toolCall);
     if (!mapped.toolName) {
-      process.stdout.write("{\"decision\":\"allow\"}");
+      emitAndExit("{\"decision\":\"allow\"}");
       return;
     }
     const params = { toolName: mapped.toolName, input: mapped.input, cwd };
@@ -598,10 +705,10 @@ async function main() {
     }
 
     if (refusal) {
-      process.stdout.write(JSON.stringify({ decision: "deny", reason: refusal.reason }));
+      emitAndExit(JSON.stringify({ decision: "deny", reason: refusal.reason }));
       return;
     }
-    process.stdout.write("{\"decision\":\"allow\"}");
+    emitAndExit("{\"decision\":\"allow\"}");
     return;
   }
 
@@ -612,7 +719,7 @@ async function main() {
         saveBudget(input.conversationId, { used: 0, exactUsed: 0 });
       }
     }
-    process.stdout.write("{}");
+    emitAndExit("{}");
     return;
   }
 
@@ -631,7 +738,7 @@ async function main() {
       open.every((j) => j.state === "dispatched") &&
       hasLiveLeaderWaiter(terminalId);
     if ((question === null && open.length === 0 && leaked.length === 0) || waitingDispatchedOnly) {
-      process.stdout.write("{}");
+      emitAndExit("{}");
       return;
     }
     const reason = [
@@ -641,16 +748,19 @@ async function main() {
     ]
       .filter((part) => part.length > 0)
       .join("\n\n");
-    process.stdout.write(JSON.stringify({ decision: "continue", reason }));
+    emitAndExit(JSON.stringify({ decision: "continue", reason }));
     return;
   }
 
-  process.stdout.write("{}");
+  emitAndExit("{}");
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  process.stdout.on("error", (err) => {
+    if (err?.code === "EPIPE") process.exit(0);
+  });
   main().catch(() => {
     // fail open: never trap the session
-    process.stdout.write(globalThis.__ev === "PreToolUse" ? "{\"decision\":\"allow\"}" : "{}");
+    emitAndExit(globalThis.__ev === "PreToolUse" ? "{\"decision\":\"allow\"}" : "{}");
   });
 }
