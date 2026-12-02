@@ -169,10 +169,11 @@ const BRIDGE_TERMINAL_FRAME_MID_BYTES = Buffer.byteLength(',"data":', 'utf8');
 const BRIDGE_TERMINAL_FRAME_SEQ_BYTES = Buffer.byteLength(',"seq":', 'utf8');
 const BRIDGE_TERMINAL_FRAME_SUFFIX_BYTES = Buffer.byteLength('}}', 'utf8');
 const BRIDGE_HEARTBEAT_INTERVAL_MS = 30_000; // ping cadence; peers silent for two ticks are terminated
-// A holder whose attachment secret lapsed (a terminal agent outliving an app restart) is refused and
-// re-pairs within seconds, however many of its sockets and parallel calls meet the refusal first. One
-// still presenting the same lapsed secret this long after its first refusal could not re-pair.
-const LAPSED_SECRET_REPAIR_WINDOW_MS = 5 * 60_000;
+// A holder whose attachment secret lapsed (a terminal agent outliving an app restart) presents it
+// on its next contact, however long it idled, and re-pairs on the refusal; each of its sockets and
+// parallel calls may meet that refusal first, so one heal costs a handful of refusals. A holder
+// refused this many times for the same lapsed secret is looping without re-pairing.
+const LAPSED_SECRET_REFUSAL_LIMIT = 20;
 
 /**
  * Escaped byte length of `value` as a JSON string body — i.e. `JSON.stringify(value)` minus the two
@@ -360,12 +361,12 @@ export class BridgeServer {
   private readonly socketBridgeTokens: WeakSet<WebSocket> = new WeakSet();
   private readonly sessionCapabilityFilters: Map<string, SessionCapabilityFilter> = new Map();
   private lanOptIn: boolean = false;
-  // Health bookkeeping: `lastFailure` is the only refusal memory the bridge keeps, besides when each
-  // lapsed attachment secret was first refused (`lapsedSecretFirstRefusedAt`, keyed by verifier);
+  // Health bookkeeping: `lastFailure` is the only refusal memory the bridge keeps, besides how often
+  // each lapsed attachment secret was refused (`lapsedSecretRefusals`, keyed by verifier);
   // `listening` tracks the bound listener; `startedAt` is frozen at construction so the
   // launcher's newer-instance-wins ranking stays deterministic across heartbeat republishes.
   private lastFailure: BridgeFailureRecord | null = null;
-  private readonly lapsedSecretFirstRefusedAt = new Map<string, number>();
+  private readonly lapsedSecretRefusals = new Map<string, number>();
   private listening = false;
   private healthTimer: NodeJS.Timeout | null = null;
   private readonly startedAt = Date.now();
@@ -2394,12 +2395,12 @@ export class BridgeServer {
   }
 
   /**
-   * Records a refused credential unless it is a lapsed attachment secret whose holder is still inside
-   * its re-pair window. Refusing a secret minted here and since retired by a restart, revoked or
-   * expired is the designed signal that sends its holder to re-pair, not a fault: every restart
-   * retires the secrets of the terminal agents that survive it, and recording those refusals kept
-   * the bridge reported degraded after each restart. A holder still presenting one past the window
-   * never re-paired, and that is recorded.
+   * Records a refused credential unless it is a lapsed attachment secret whose holder has not yet
+   * looped on it. Refusing a secret minted here and since retired by a restart, revoked or expired is
+   * the designed signal that sends its holder to re-pair, not a fault: every restart retires the
+   * secrets of the terminal agents that survive it, and an idle agent first presents its secret
+   * whenever its next tool call comes, minutes or hours later. Elapsed time therefore says nothing;
+   * only a holder refused `LAPSED_SECRET_REFUSAL_LIMIT` times for one secret never re-paired.
    */
   private recordCredentialRefusal(token: string | null, code: string, message: string): void {
     const lapsedVerifier = token ? (this.attachmentRegistry?.lapsedAttachmentVerifier(token) ?? null) : null;
@@ -2407,12 +2408,10 @@ export class BridgeServer {
       this.recordBridgeFailure(code, message);
       return;
     }
-    const now = Date.now();
-    const firstRefusedAt = this.lapsedSecretFirstRefusedAt.get(lapsedVerifier);
-    if (firstRefusedAt === undefined) {
-      this.lapsedSecretFirstRefusedAt.set(lapsedVerifier, now);
-    } else if (now - firstRefusedAt > LAPSED_SECRET_REPAIR_WINDOW_MS) {
-      this.recordBridgeFailure(code, 'retired attachment secret still presented after its re-pair window');
+    const refusals = (this.lapsedSecretRefusals.get(lapsedVerifier) ?? 0) + 1;
+    this.lapsedSecretRefusals.set(lapsedVerifier, refusals);
+    if (refusals >= LAPSED_SECRET_REFUSAL_LIMIT) {
+      this.recordBridgeFailure(code, 'retired attachment secret presented repeatedly without re-pairing');
     }
   }
 

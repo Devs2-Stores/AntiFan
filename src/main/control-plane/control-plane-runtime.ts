@@ -270,7 +270,16 @@ export class ControlPlaneRuntime {
     // terminal id, and every later validate re-measures it through these seams. Only a
     // measured scope answers here — an unattributed terminal is never stamped with an
     // origin, so the registry never has to re-measure one.
-    this.runs.attachments.setTerminalProjectScopeResolver((terminalSessionId) => {
+    // A terminal whose owner key still files it under the minted project has not moved: its
+    // capsule can gain a project of its own later (a worker's subfolder opened as a project),
+    // and that affiliation alone must not revoke a session minted from the owner key.
+    this.runs.attachments.setTerminalProjectScopeResolver((terminalSessionId, minted) => {
+      if (minted) {
+        const filed = this.resolveTerminalOwnerScope(terminalSessionId);
+        if (filed.kind === 'measured' && filed.projectId === minted.projectId && filed.workspaceId === minted.workspaceId) {
+          return { projectId: filed.projectId, workspaceId: filed.workspaceId };
+        }
+      }
       const scope = this.resolveTerminalScope(terminalSessionId);
       return scope.kind === 'measured' ? { projectId: scope.projectId, workspaceId: scope.workspaceId } : undefined;
     });
@@ -684,6 +693,14 @@ export class ControlPlaneRuntime {
     if (measured && typeof measured.projectId === 'string' && typeof measured.workspaceId === 'string') {
       return { kind: 'measured', projectId: measured.projectId, workspaceId: measured.workspaceId };
     }
+    return this.resolveTerminalOwnerScope(terminalSessionId);
+  }
+
+  /** The owner-key half of `resolveTerminalScope`: where the terminal is filed, ignoring its capsule. */
+  private resolveTerminalOwnerScope(terminalSessionId: string):
+    | { kind: 'measured'; projectId: string; workspaceId: string }
+    | { kind: 'unattributed' }
+    | { kind: 'unmeasurable' } {
     const owner = typeof this.terminal.sessionOwnerKey === 'function'
       ? this.terminal.sessionOwnerKey(terminalSessionId)
       : undefined;

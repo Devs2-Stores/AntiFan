@@ -219,4 +219,20 @@ describe('Renderer terminal tab strip', () => {
     assert.strictEqual(beacon('project:pb')?.classList.contains('streaming'), true, 'the hidden project reports its running terminal');
     assert.strictEqual(beacon('project:pa')?.classList.contains('streaming'), false, 'and only its own header lights');
   });
+
+  it('marks a project as waiting when its agent asks the user, though its output shows no prompt', async () => {
+    const harness = await loadManager();
+    seed(harness, [
+      { id: 'a1', name: 'A1', state: 'running', ...project('pa', 'alpha') },
+      { id: 'b1', name: 'B1', state: 'running', ...project('pb', 'beta') },
+    ], 'a1');
+    const beacon = (key: string) => header(harness, key).querySelector('[data-role="project-beacon"]');
+
+    harness.assign("applyRunCardStates({ runs: [{ terminalSessionId: 'a1', state: 'waiting_user' }] })");
+    assert.strictEqual(beacon('project:pa')?.classList.contains('waiting'), true, 'the run card\'s wait reaches the header');
+    assert.strictEqual(beacon('project:pb')?.classList.contains('waiting'), false);
+
+    harness.assign("applyRunCardStates({ runs: [{ terminalSessionId: 'a1', state: 'running' }] })");
+    assert.strictEqual(beacon('project:pa')?.classList.contains('waiting'), false, 'an answered ask clears it');
+  });
 });
