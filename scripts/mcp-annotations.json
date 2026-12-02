@@ -239,6 +239,12 @@
  "anti.diagnostics.memory": {
   "readOnlyHint": true
  },
+ "anti.automation.list": {
+  "readOnlyHint": true
+ },
+ "anti.automation.runs": {
+  "readOnlyHint": true
+ },
  "theme.package_check": {
   "readOnlyHint": true
  },

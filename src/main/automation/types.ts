@@ -4,7 +4,7 @@
  * can share a single implementation with zero Electron runtime coupling.
  */
 
-export type AutomationRunStatus = 'ok' | 'failed' | 'skipped_precheck' | 'timeout';
+export type AutomationRunStatus = 'ok' | 'failed' | 'skipped_precheck' | 'timeout' | 'missed';
 
 export type AutomationTrigger = 'manual' | 'scheduled';
 

@@ -25,6 +25,7 @@ import { RunStateService } from '../run/run-state-service';
 import { LeaderRegistry } from '../leader/leader-registry';
 import { registerLeaderPlacementPort, type LeaderPlacementRequest, type LeaderPlacementResult } from '../leader/leader-runtime';
 import { readLeaderJobsBoard } from '../leader/leader-jobs-board';
+import { AUTOMATION_IPC_ROUTES } from '../automation/ipc';
 import type { ExecutionBackend } from '../agent/execution-backend';
 import type { ExecutionAttachmentRecord } from '../../shared/control-plane-contracts';
 import { SESSION_TAB_LIMIT, shareTabMenuText, shareTabAllProjectsMenuText } from '../../shared/tab-sharing';
@@ -4890,6 +4891,7 @@ export class NativeTabHost extends EventEmitter {
       return readLeaderJobsBoard({ leaders });
     },
   },
+  ...AUTOMATION_IPC_ROUTES,
   {
     channel: TERMINAL_CHANNELS.SPACE_OPEN,
     surface: ['sidebar'],

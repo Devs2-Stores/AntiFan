@@ -22,6 +22,7 @@ import { WorkspaceFilePort } from '../tools/workspace-file-port';
 import { registerFileCapabilities } from '../tools/file-capabilities';
 import { registerArtifactCapabilities } from '../tools/artifact-capabilities';
 import { registerDiagnosticsCapabilities } from '../tools/diagnostics-capabilities';
+import { registerAutomationCapabilities } from '../tools/automation-capabilities';
 import { registerTerminalCapabilities, resolveHomeBaseTerminal, isLiveSplitOf, isLiveTerminal, type TerminalHostAuthority, type TerminalOwnershipPort } from '../tools/terminal-capabilities';
 import { LeaderRegistry } from '../leader/leader-registry';
 import { registerCoreCapabilities, createLazyCorePort } from '../tools/core-capabilities';
@@ -298,6 +299,7 @@ export class ControlPlaneRuntime {
     );
     registerArtifactCapabilities(this.capabilities, this.artifacts);
     registerDiagnosticsCapabilities(this.capabilities, this.terminal);
+    registerAutomationCapabilities(this.capabilities);
     registerTerminalCapabilities(this.capabilities, this.terminal, terminalOwnership);
     registerCoreCapabilities(this.capabilities, createLazyCorePort());
     this.workflowRegistry = new WorkflowRegistry(path.join(options.dataRoot, 'workflows'));

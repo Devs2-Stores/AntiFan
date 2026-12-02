@@ -1224,6 +1224,56 @@ export type TerminalDeltaResult =
       finalSeq: number;
     };
 
+export const AUTOMATION_CHANNELS = {
+  LIST: 'antifan:automation:list',
+  GET: 'antifan:automation:get',
+  CREATE: 'antifan:automation:create',
+  UPDATE: 'antifan:automation:update',
+  REMOVE: 'antifan:automation:remove',
+  SET_ENABLED: 'antifan:automation:set-enabled',
+  RUN_NOW: 'antifan:automation:run-now',
+  RUNS: 'antifan:automation:runs',
+} as const;
+
+export type AutomationIpcErrorCode =
+  | 'INVALID_PAYLOAD'
+  | 'NOT_FOUND'
+  | 'ALREADY_RUNNING'
+  | 'CONFLICT'
+  | 'INTERNAL_ERROR';
+
+export interface AutomationCreateIpcRequest {
+  id?: string;
+  name: string;
+  schedule: string;
+  command: string;
+  cwd?: string;
+  precheck?: string;
+  precheckTimeout?: number;
+  timeout?: number;
+  enabled?: boolean;
+}
+
+export interface AutomationUpdateIpcRequest {
+  id: string;
+  patch: {
+    name?: string;
+    schedule?: string;
+    command?: string;
+    cwd?: string | null;
+    precheck?: string | null;
+    precheckTimeout?: number | null;
+    timeout?: number;
+    enabled?: boolean;
+  };
+}
+
+export interface AutomationRunsIpcQuery {
+  automationId?: string;
+  status?: 'ok' | 'failed' | 'skipped_precheck' | 'timeout' | 'missed';
+  limit?: number;
+}
+
 export type {
   ClientInvocationIntent,
   MainResolvedAuthority,

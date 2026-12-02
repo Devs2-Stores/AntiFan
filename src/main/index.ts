@@ -173,6 +173,8 @@ import {
   type HotProcessSummary,
 } from './diagnostics/perf-ledger';
 import { IssueRegister } from './session/issue-register';
+import { getAutomationScheduler, stopAutomationScheduler } from './automation/service';
+import { shouldDisableAutomationScheduler } from './automation/scheduler';
 
 // Fail-closed boot guard (`AP-DEADLINE-001`): the request deadline chain must strictly
 // increase from the innermost callee bound to the outermost caller bound. A flattened or
@@ -4942,6 +4944,21 @@ async function createWindow(): Promise<void> {
   startHotProcessReporting();
   startCommitPressureAlarm();
   startDiskPressureAlarm();
+  if (!shouldDisableAutomationScheduler()) {
+    getAutomationScheduler({
+      onRunRecorded: (record) => {
+        recordLifecycleEvent('automation.run', {
+          automationId: record.automationId,
+          status: record.status,
+          trigger: record.trigger,
+          durationMs: record.durationMs,
+        });
+      },
+      onError: (message, err) => {
+        console.warn(`[automation-scheduler] ${message}`, err);
+      },
+    }).start();
+  }
   // The bootstrap host got everything that existed when it was built; the control plane
   // only exists now, so this is where it (and the phone status behind it) reaches the
   // window. Later windows get both from the same helper (see `attachSharedServices`).
@@ -5799,6 +5816,7 @@ function shutdown(): Promise<void> {
     await step('bridgeServer.dispose', () => bridgeServer?.dispose());
     await step('localIpcServer.close', () => localIpcServer?.close());
     await step('terminal.dispose', () => TerminalManager.getInstance().dispose());
+    await step('automationScheduler.stop', () => stopAutomationScheduler());
     stopDiskPressureWatch?.();
     stopDiskPressureWatch = null;
     try {
@@ -5869,6 +5887,7 @@ app.on('will-quit', () => {
   // await. It stays as the last line of defence for an exit that reached the platform
   // without an orderly teardown (an OS-initiated quit).
   bridgeServer?.dispose();
+  stopAutomationScheduler();
   for (const h of tabAuthorities.hosts()) {
     h.dispose();
   }

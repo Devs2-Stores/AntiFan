@@ -4353,3 +4353,746 @@ body.is-project-dragging .terminal-tab-category-header {
     height: 24px;
   }
 }
+
+/* ---------------------------------------------------------------------------
+   AUTOMATIONS TAB (Terminal Manager)
+   --------------------------------------------------------------------------- */
+.automations-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  color: #cbd5e1;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.automations-tab-btn:hover {
+  background: rgba(56, 189, 248, 0.12);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #f0f9ff;
+}
+
+.automations-tab-btn[aria-selected="true"],
+.automations-tab-btn.is-active {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: rgba(56, 189, 248, 0.7);
+  color: #e0f2fe;
+}
+
+body.is-automations-shown #terminal {
+  display: none !important;
+}
+
+.automations-panel {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  background: #0b111b;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 8px;
+  overflow: hidden;
+  container-type: inline-size;
+}
+
+.automations-panel[hidden] {
+  display: none !important;
+}
+
+.standalone.tabs-sidebar > .automations-panel {
+  grid-column: 1 / -1;
+  grid-row: 2 / span 2;
+  z-index: 20;
+}
+
+@media (min-width: 640px) {
+  .standalone.tabs-sidebar > .automations-panel {
+    grid-column: 3 / -1;
+    grid-row: 2;
+    z-index: 10;
+  }
+}
+
+.automations-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.02);
+  flex-shrink: 0;
+}
+
+.automations-heading {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.automations-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: #f1f5f9;
+}
+
+.automations-summary {
+  font-size: 11.5px;
+  color: #94a3b8;
+}
+
+.automations-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.automations-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.05);
+  color: #e2e8f0;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.automations-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.11);
+  border-color: rgba(255, 255, 255, 0.24);
+}
+
+.automations-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.automations-btn.is-primary {
+  background: rgba(56, 189, 248, 0.2);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #e0f2fe;
+  font-weight: 600;
+}
+
+.automations-btn.is-primary:hover:not(:disabled) {
+  background: rgba(56, 189, 248, 0.3);
+  border-color: #38bdf8;
+}
+
+.automations-btn.is-danger {
+  color: #fca5a5;
+  border-color: rgba(248, 113, 113, 0.3);
+}
+
+.automations-btn.is-danger:hover:not(:disabled) {
+  background: rgba(248, 113, 113, 0.16);
+  border-color: rgba(248, 113, 113, 0.6);
+}
+
+.automations-btn.is-sm {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
+.automations-notice {
+  padding: 7px 14px;
+  font-size: 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(56, 189, 248, 0.1);
+  color: #bae6fd;
+  flex-shrink: 0;
+}
+
+.automations-notice.is-error {
+  background: rgba(248, 113, 113, 0.14);
+  color: #fecaca;
+}
+
+.automations-table-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 8px 12px 16px;
+}
+
+.automations-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.automations-table th {
+  text-align: left;
+  padding: 8px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #94a3b8;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+  white-space: nowrap;
+}
+
+.automations-table td {
+  padding: 9px 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+  vertical-align: middle;
+  color: #dbe7f5;
+}
+
+.automations-row:hover td {
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.automations-name-cell {
+  min-width: 150px;
+  max-width: 280px;
+}
+
+.automations-name-main {
+  font-weight: 600;
+  color: #f8fafc;
+  word-break: break-word;
+}
+
+.automations-name-sub {
+  margin-top: 2px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: #64748b;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 260px;
+}
+
+.automations-schedule-code {
+  display: inline-block;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.06);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  color: #cbd5e1;
+  white-space: nowrap;
+}
+
+.automations-time-cell {
+  font-size: 12px;
+  color: #cbd5e1;
+  white-space: nowrap;
+}
+
+.automations-time-cell.is-muted {
+  color: #64748b;
+}
+
+.automations-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: rgba(148, 163, 184, 0.14);
+  color: #cbd5e1;
+}
+
+.automations-badge.status-ok {
+  background: rgba(34, 197, 94, 0.18);
+  color: #86efac;
+}
+
+.automations-badge.status-failed {
+  background: rgba(248, 113, 113, 0.2);
+  color: #fca5a5;
+}
+
+.automations-badge.status-timeout {
+  background: rgba(251, 146, 60, 0.2);
+  color: #fdba74;
+}
+
+.automations-badge.status-skipped_precheck {
+  background: rgba(148, 163, 184, 0.2);
+  color: #cbd5e1;
+}
+
+.automations-badge.status-missed {
+  background: rgba(250, 204, 21, 0.18);
+  color: #fde047;
+}
+
+.automations-badge.status-running {
+  background: rgba(56, 189, 248, 0.22);
+  color: #7dd3fc;
+}
+
+.automations-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 36px;
+  height: 20px;
+  cursor: pointer;
+}
+
+.automations-switch input {
+  position: absolute;
+  opacity: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  cursor: pointer;
+}
+
+.automations-switch-track {
+  width: 36px;
+  height: 20px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.28);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  position: relative;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.automations-switch-track::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #e2e8f0;
+  transition: transform 0.15s ease;
+}
+
+.automations-switch input:checked + .automations-switch-track {
+  background: rgba(34, 197, 94, 0.45);
+  border-color: rgba(74, 222, 128, 0.7);
+}
+
+.automations-switch input:checked + .automations-switch-track::after {
+  transform: translateX(16px);
+  background: #f0fdf4;
+}
+
+.automations-row-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.automations-empty {
+  padding: 28px 16px;
+  text-align: center;
+  color: #94a3b8;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.automations-empty code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #e2e8f0;
+}
+
+/* Run History Drawer */
+.automations-drawer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(460px, 100%);
+  display: flex;
+  flex-direction: column;
+  background: #0d1420;
+  border-left: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: -8px 0 28px rgba(0, 0, 0, 0.55);
+  z-index: 30;
+}
+
+.automations-drawer[hidden] {
+  display: none !important;
+}
+
+.automations-drawer-header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.02);
+  flex-shrink: 0;
+}
+
+.automations-drawer-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.automations-drawer-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #f8fafc;
+  word-break: break-word;
+}
+
+.automations-drawer-meta {
+  font-size: 11px;
+  color: #94a3b8;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.automations-drawer-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.automations-select {
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #111a2a;
+  color: #e2e8f0;
+  font-size: 11.5px;
+}
+
+.automations-close-btn {
+  margin-left: auto;
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  color: #94a3b8;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.automations-close-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: #f8fafc;
+}
+
+.automations-drawer-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 10px 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.automations-run-card {
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.025);
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.automations-run-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: space-between;
+}
+
+.automations-run-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11.5px;
+  color: #94a3b8;
+}
+
+.automations-run-error {
+  font-size: 11.5px;
+  color: #fca5a5;
+  background: rgba(248, 113, 113, 0.1);
+  border-radius: 4px;
+  padding: 5px 7px;
+  word-break: break-word;
+}
+
+.automations-log-block {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.automations-log-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #94a3b8;
+}
+
+.automations-log-tail {
+  margin: 0;
+  padding: 7px 8px;
+  border-radius: 5px;
+  background: #060a10;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  color: #cbd5e1;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.45;
+  max-height: 160px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.automations-log-tail.is-stderr {
+  color: #fecaca;
+  border-color: rgba(248, 113, 113, 0.2);
+}
+
+/* Add / Edit Modal Form */
+.automations-form-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(3, 7, 15, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  z-index: 1200;
+}
+
+.automations-form-modal {
+  width: min(500px, 100%);
+  max-height: calc(100vh - 24px);
+  display: flex;
+  flex-direction: column;
+  background: #0e1624;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 10px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
+  overflow: hidden;
+}
+
+.automations-form-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.automations-form-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.automations-form-body {
+  padding: 12px 14px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.automations-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.automations-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #cbd5e1;
+}
+
+.automations-req {
+  color: #f87171;
+}
+
+.automations-hint {
+  font-size: 11px;
+  color: #64748b;
+}
+
+.automations-input,
+.automations-textarea {
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #080d16;
+  color: #f1f5f9;
+  font-size: 12.5px;
+  font-family: inherit;
+}
+
+.automations-input:focus,
+.automations-textarea:focus,
+.automations-select:focus {
+  border-color: #38bdf8;
+}
+
+.automations-input.is-mono,
+.automations-textarea.is-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+
+.automations-textarea {
+  resize: vertical;
+  min-height: 64px;
+}
+
+.automations-form-row {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.automations-form-row > .automations-field {
+  flex: 1 1 150px;
+}
+
+.automations-checkbox-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  color: #dbe7f5;
+  padding-bottom: 6px;
+  cursor: pointer;
+}
+
+.automations-form-error {
+  font-size: 12px;
+  color: #fca5a5;
+  min-height: 16px;
+}
+
+.automations-form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 14px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+/* Responsive card layout for narrow viewports (360px - 680px) so no column or button breaks */
+@container (max-width: 680px) {
+  .automations-topbar {
+    padding: 8px 10px;
+  }
+  .automations-table-wrap {
+    padding: 8px;
+  }
+  .automations-table thead {
+    display: none;
+  }
+  .automations-table,
+  .automations-table tbody,
+  .automations-table tr,
+  .automations-table td {
+    display: block;
+    width: 100%;
+  }
+  .automations-table tr.automations-row {
+    margin-bottom: 10px;
+    padding: 8px 10px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.025);
+  }
+  .automations-table td {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4px 0;
+    border-bottom: none;
+    max-width: none;
+    min-width: 0;
+  }
+  .automations-table td::before {
+    content: attr(data-label);
+    font-size: 11px;
+    font-weight: 600;
+    color: #94a3b8;
+    flex-shrink: 0;
+  }
+  .automations-table td.automations-name-cell {
+    display: block;
+    padding-bottom: 6px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    margin-bottom: 4px;
+  }
+  .automations-table td.automations-name-cell::before {
+    display: none;
+  }
+  .automations-name-sub {
+    max-width: 100%;
+  }
+  .automations-table td.automations-actions-cell {
+    display: block;
+    padding-top: 6px;
+    margin-top: 4px;
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
+  }
+  .automations-table td.automations-actions-cell::before {
+    display: none;
+  }
+}
+
+@media (max-width: 420px) {
+  .automations-tab-btn {
+    height: 24px;
+    padding: 0 7px;
+    font-size: 11px;
+  }
+}

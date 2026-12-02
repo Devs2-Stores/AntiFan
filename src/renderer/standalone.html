@@ -25,6 +25,14 @@
         <span class="brand-subtext">TERMINAL</span>
       </div>
       <div class="header-actions">
+        <!-- Automations tab: local scheduled automations table, run history drawer, add/edit form -->
+        <button id="btnAutomationsTab" class="automations-tab-btn" type="button" role="tab" aria-selected="false" aria-controls="automationsPanel" aria-label="Tab Automations: quản lý tác vụ tự động" title="Tác vụ tự động (Automations)">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="8" cy="8" r="6"/>
+            <path d="M8 4.5V8l2.5 1.5"/>
+          </svg>
+          <span class="automations-tab-label">Automations</span>
+        </button>
         <!-- Worker board: Manager-only (refreshManagerHubButtons shows it). Lists each Leader terminal's workers with their OMP run state. -->
         <button id="btnLeaderBoard" class="icon-button" type="button" style="display:none;" aria-label="Bảng Worker: các terminal do Leader điều phối" title="Bảng Worker: các terminal do Leader điều phối">
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
@@ -91,6 +99,109 @@
     <!-- Sidebar layout only: the terminals of the selected project, one tab each (Orca-style). -->
     <div id="terminalTabStrip" class="terminal-tab-strip" role="group" aria-label="Terminal của dự án"></div>
     <div id="terminal"><div id="terminal-main"></div></div>
+    <!-- AUTOMATIONS TAB PANEL -->
+    <section id="automationsPanel" class="automations-panel" role="tabpanel" aria-labelledby="btnAutomationsTab" hidden>
+      <div class="automations-topbar">
+        <div class="automations-heading">
+          <h2 class="automations-title">Automations</h2>
+          <span id="automationsSummary" class="automations-summary">Đang tải…</span>
+        </div>
+        <div class="automations-toolbar">
+          <button type="button" id="btnAutomationAdd" class="automations-btn is-primary">+ Thêm tác vụ</button>
+          <button type="button" id="btnAutomationRefresh" class="automations-btn" title="Tải lại danh sách">Làm mới</button>
+          <button type="button" id="btnAutomationBack" class="automations-btn" title="Quay lại Terminal">← Terminal</button>
+        </div>
+      </div>
+      <div id="automationsNotice" class="automations-notice" role="status" aria-live="polite" hidden></div>
+      <div id="automationsTableWrap" class="automations-table-wrap">
+        <table class="automations-table">
+          <thead>
+            <tr>
+              <th>Tên</th>
+              <th>Lịch</th>
+              <th>Lần chạy tới</th>
+              <th>Trạng thái lần cuối</th>
+              <th>Thời lượng</th>
+              <th>Bật/Tắt</th>
+              <th>Thao tác</th>
+            </tr>
+          </thead>
+          <tbody id="automationsTableBody"></tbody>
+        </table>
+        <div id="automationsEmpty" class="automations-empty" hidden>
+          Chưa có tác vụ tự động nào. Bấm <strong>+ Thêm tác vụ</strong> để tạo mới hoặc dùng CLI <code>import-schtasks</code> để nhập từ Windows Task Scheduler.
+        </div>
+      </div>
+      <!-- RUN HISTORY DRAWER -->
+      <aside id="automationHistoryDrawer" class="automations-drawer" role="dialog" aria-modal="false" aria-labelledby="automationHistoryTitle" hidden>
+        <div class="automations-drawer-header">
+          <div class="automations-drawer-heading">
+            <span id="automationHistoryTitle" class="automations-drawer-title">Lịch sử chạy</span>
+            <span id="automationHistoryMeta" class="automations-drawer-meta"></span>
+          </div>
+          <div class="automations-drawer-actions">
+            <select id="automationHistoryStatusFilter" class="automations-select" aria-label="Lọc trạng thái chạy">
+              <option value="">Tất cả trạng thái</option>
+              <option value="ok">Thành công</option>
+              <option value="failed">Lỗi</option>
+              <option value="timeout">Hết giờ</option>
+              <option value="skipped_precheck">Bỏ qua precheck</option>
+              <option value="missed">Bỏ lỡ</option>
+            </select>
+            <button type="button" id="btnAutomationHistoryRefresh" class="automations-btn is-sm">Làm mới</button>
+            <button type="button" id="btnAutomationHistoryClose" class="automations-close-btn" aria-label="Đóng lịch sử chạy" title="Đóng (Esc)">✕</button>
+          </div>
+        </div>
+        <div id="automationHistoryBody" class="automations-drawer-body"></div>
+      </aside>
+    </section>
+    <!-- AUTOMATION ADD / EDIT FORM MODAL -->
+    <div id="automationFormOverlay" class="automations-form-overlay" style="display:none;">
+      <form id="automationForm" class="automations-form-modal" role="dialog" aria-modal="true" aria-labelledby="automationFormTitle" novalidate>
+        <div class="automations-form-header">
+          <span id="automationFormTitle" class="automations-form-title">Thêm tác vụ tự động</span>
+          <button type="button" id="btnAutomationFormClose" class="automations-close-btn" aria-label="Đóng biểu mẫu" title="Đóng (Esc)">✕</button>
+        </div>
+        <div class="automations-form-body">
+          <label class="automations-field">
+            <span class="automations-label">Tên tác vụ <span class="automations-req">*</span></span>
+            <input type="text" id="automationFieldName" class="automations-input" placeholder="Ví dụ: Gac gen run" maxlength="200" required autocomplete="off" />
+          </label>
+          <label class="automations-field">
+            <span class="automations-label">Lịch chạy (cron hoặc shorthand) <span class="automations-req">*</span></span>
+            <input type="text" id="automationFieldSchedule" class="automations-input is-mono" placeholder="*/5 * * * * hoặc daily@05:30" maxlength="200" required autocomplete="off" spellcheck="false" />
+            <span class="automations-hint">Hỗ trợ cron 5 trường hoặc: hourly, daily@HH:MM, weekdays@HH:MM, weekly@mon:09:00</span>
+          </label>
+          <label class="automations-field">
+            <span class="automations-label">Lệnh thực thi <span class="automations-req">*</span></span>
+            <textarea id="automationFieldCommand" class="automations-textarea is-mono" rows="3" placeholder="python -X utf8 -m gacstudio gen run" maxlength="4096" required spellcheck="false"></textarea>
+          </label>
+          <label class="automations-field">
+            <span class="automations-label">Thư mục làm việc (cwd)</span>
+            <input type="text" id="automationFieldCwd" class="automations-input is-mono" placeholder="E:\Work\apps\Gác Studio\core" maxlength="1024" autocomplete="off" spellcheck="false" />
+          </label>
+          <label class="automations-field">
+            <span class="automations-label">Lệnh kiểm tra trước (precheck)</span>
+            <input type="text" id="automationFieldPrecheck" class="automations-input is-mono" placeholder="Tuỳ chọn — phải thoát mã 0 để chạy lệnh chính" maxlength="4096" autocomplete="off" spellcheck="false" />
+          </label>
+          <div class="automations-form-row">
+            <label class="automations-field">
+              <span class="automations-label">Giới hạn thời gian (giây)</span>
+              <input type="number" id="automationFieldTimeout" class="automations-input" min="1" max="86400" step="1" value="300" />
+            </label>
+            <label class="automations-checkbox-field">
+              <input type="checkbox" id="automationFieldEnabled" />
+              <span>Bật lịch chạy tự động</span>
+            </label>
+          </div>
+          <div id="automationFormError" class="automations-form-error" role="alert"></div>
+        </div>
+        <div class="automations-form-actions">
+          <button type="button" id="btnAutomationFormCancel" class="automations-btn">Huỷ</button>
+          <button type="submit" id="btnAutomationFormSave" class="automations-btn is-primary">Lưu tác vụ</button>
+        </div>
+      </form>
+    </div>
 
     <!-- CUSTOM CONTEXT MENU FOR TABS -->
     <div id="tabContextMenu" class="tab-context-menu" style="display:none;">
