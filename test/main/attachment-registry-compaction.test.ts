@@ -1,0 +1,170 @@
+import { describe, it } from 'node:test';
+import * as assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { AttachmentRegistry } from '../../src/main/run/attachment-registry';
+import { issueRuntimeLease, makeControlPlaneId } from '../../src/shared/control-plane-contracts';
+
+function makeTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+describe('AttachmentRegistry compaction serialization, retry backoff, and memory eviction', () => {
+  it('prunes abandoned expired active records past 24h from both disk and memory while keeping fresh or in-flight ones', async () => {
+    const dir = makeTempDir('antifan-att-evict-');
+    const registry = new AttachmentRegistry(undefined, dir);
+    try {
+      const projectId = makeControlPlaneId('project');
+      const workspaceId = makeControlPlaneId('workspace');
+      const lease = issueRuntimeLease(projectId, workspaceId);
+
+      const oldActive = await registry.issueAttachment(
+        makeControlPlaneId('run'),
+        makeControlPlaneId('attempt'),
+        projectId,
+        workspaceId,
+        { backendId: 'mcp', grant: 'write', lease, leaseToken: lease.token }
+      );
+      const oldInFlight = await registry.issueAttachment(
+        makeControlPlaneId('run'),
+        makeControlPlaneId('attempt'),
+        projectId,
+        workspaceId,
+        { backendId: 'mcp', grant: 'write', lease, leaseToken: lease.token }
+      );
+      const freshActive = await registry.issueAttachment(
+        makeControlPlaneId('run'),
+        makeControlPlaneId('attempt'),
+        projectId,
+        workspaceId,
+        { backendId: 'mcp', grant: 'write', lease, leaseToken: lease.token }
+      );
+
+      const expiredPastRetention = Date.now() - 25 * 60 * 60 * 1000;
+      const oldRec = registry.getAttachment(oldActive.record.id)!;
+      oldRec.expiresAt = expiredPastRetention;
+      const oldInFlightRec = registry.getAttachment(oldInFlight.record.id)!;
+      oldInFlightRec.expiresAt = expiredPastRetention;
+      (registry as unknown as { inFlightRpcCounts: Map<string, number> }).inFlightRpcCounts.set(oldInFlight.record.id, 1);
+
+      await registry.compact();
+
+      assert.equal(registry.getRecord(oldActive.record.id), undefined, 'expired active record past 24h must be evicted from memory');
+      assert.ok(registry.getRecord(oldInFlight.record.id), 'expired record with in-flight RPC must not be evicted mid-call');
+      assert.ok(registry.getRecord(freshActive.record.id), 'fresh active record must survive compaction');
+
+      const internal = registry as unknown as {
+        activeRevisionByAttachment: Map<string, string>;
+        revisionHistoryByAttachment: Map<string, string[]>;
+        attemptIndex: Map<string, Set<string>>;
+        lastPersistedAtMs: Map<string, number>;
+      };
+      assert.equal(internal.activeRevisionByAttachment.has(oldActive.record.id), false);
+      assert.equal(internal.revisionHistoryByAttachment.has(oldActive.record.id), false);
+      assert.equal(internal.attemptIndex.has(oldActive.record.attemptId), false);
+      assert.equal(internal.lastPersistedAtMs.has(oldActive.record.id), false);
+
+      const lines = fs
+        .readFileSync(path.join(dir, 'attachments-v1.jsonl'), 'utf8')
+        .trim()
+        .split('\n')
+        .filter(Boolean);
+      assert.equal(lines.length, 2, 'only non-pruned records should remain on disk');
+    } finally {
+      registry.dispose();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('retries transient Windows EPERM rename errors and succeeds without leaving temp files', async () => {
+    const dir = makeTempDir('antifan-att-retry-');
+    const registry = new AttachmentRegistry(undefined, dir);
+    const origRename = fs.promises.rename;
+    let renameAttempts = 0;
+    try {
+      const projectId = makeControlPlaneId('project');
+      const workspaceId = makeControlPlaneId('workspace');
+      const lease = issueRuntimeLease(projectId, workspaceId);
+      const issued = await registry.issueAttachment(
+        makeControlPlaneId('run'),
+        makeControlPlaneId('attempt'),
+        projectId,
+        workspaceId,
+        { backendId: 'mcp', grant: 'write', lease, leaseToken: lease.token }
+      );
+
+      (fs.promises as unknown as { rename: typeof fs.promises.rename }).rename = (async (from: fs.PathLike, to: fs.PathLike) => {
+        renameAttempts += 1;
+        if (renameAttempts <= 2) {
+          const err = new Error('EPERM: operation not permitted') as NodeJS.ErrnoException;
+          err.code = 'EPERM';
+          throw err;
+        }
+        return origRename(from, to);
+      }) as typeof fs.promises.rename;
+
+      await registry.compact();
+
+      assert.equal(renameAttempts, 3, 'compaction should retry transient EPERM before succeeding');
+      assert.ok(registry.getRecord(issued.record.id));
+      const strayTmp = fs.readdirSync(dir).filter((f) => f.includes('.tmp-'));
+      assert.deepEqual(strayTmp, []);
+    } finally {
+      (fs.promises as unknown as { rename: typeof fs.promises.rename }).rename = origRename;
+      registry.dispose();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('serializes auto-compaction inside mutationLock and applies cooldown backoff after persistent EPERM so appends do not storm', async () => {
+    const dir = makeTempDir('antifan-att-backoff-');
+    const registry = new AttachmentRegistry(undefined, dir);
+    const origRename = fs.promises.rename;
+    let renameAttempts = 0;
+    try {
+      const projectId = makeControlPlaneId('project');
+      const workspaceId = makeControlPlaneId('workspace');
+      const lease = issueRuntimeLease(projectId, workspaceId);
+
+      // Force auto-compaction threshold on the next append
+      (registry as unknown as { uncompactedFramesCount: number }).uncompactedFramesCount = 499;
+
+      (fs.promises as unknown as { rename: typeof fs.promises.rename }).rename = (async () => {
+        renameAttempts += 1;
+        const err = new Error('EPERM: locked') as NodeJS.ErrnoException;
+        err.code = 'EPERM';
+        throw err;
+      }) as typeof fs.promises.rename;
+
+      // First issue crosses 500 -> triggers 1 compaction (1 initial + 3 retries = 4 rename attempts), then enters 30s cooldown.
+      const first = await registry.issueAttachment(
+        makeControlPlaneId('run'),
+        makeControlPlaneId('attempt'),
+        projectId,
+        workspaceId,
+        { backendId: 'mcp', grant: 'write', lease, leaseToken: lease.token }
+      );
+      assert.equal(renameAttempts, 4, 'initial compaction should attempt 1 + 3 retries');
+
+      // Subsequent appends during cooldown must NOT re-trigger compaction storm.
+      for (let i = 0; i < 5; i++) {
+        await registry.issueAttachment(
+          makeControlPlaneId('run'),
+          makeControlPlaneId('attempt'),
+          projectId,
+          workspaceId,
+          { backendId: 'mcp', grant: 'write', lease, leaseToken: lease.token }
+        );
+      }
+      assert.equal(renameAttempts, 4, 'cooldown must suppress repeated compaction storms after failure');
+      assert.ok(registry.getRecord(first.record.id), 'failed compaction must preserve in-memory records');
+      const strayTmp = fs.readdirSync(dir).filter((f) => f.includes('.tmp-'));
+      assert.deepEqual(strayTmp, [], 'failed compaction must clean up temp files');
+    } finally {
+      (fs.promises as unknown as { rename: typeof fs.promises.rename }).rename = origRename;
+      registry.dispose();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

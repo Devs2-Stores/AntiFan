@@ -184,6 +184,7 @@ export class AttachmentRegistry {
   private mutationLock: Promise<void> = Promise.resolve();
   private closeAdmission?: PageCloseAdmission;
   private uncompactedFramesCount = 0;
+  private nextCompactionAllowedAt = 0;
   private readonly suspendedTimers = new Map<string, NodeJS.Timeout>();
   private readonly suspendedAtMs = new Map<string, number>();
   private readonly inFlightRpcCounts = new Map<string, number>();
@@ -549,20 +550,70 @@ export class AttachmentRegistry {
     }
   }
 
+  private async renameWithWindowsRetry(fromPath: string, toPath: string): Promise<void> {
+    const retryDelaysMs = [25, 75, 150];
+    let lastErr: unknown;
+    for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+      try {
+        await fs.promises.rename(fromPath, toPath);
+        return;
+      } catch (err) {
+        lastErr = err;
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        const retryable = code === 'EPERM' || code === 'EBUSY' || code === 'EACCES';
+        if (!retryable || attempt >= retryDelaysMs.length) {
+          throw err;
+        }
+        await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt]));
+      }
+    }
+    throw lastErr;
+  }
+
+  private evictPrunedRecordFromMemory(record: ExecutionAttachmentRecord): void {
+    const id = record.id;
+    this.clearSuspendedTimer(id);
+    this.inFlightRpcCounts.delete(id);
+    this.lastTtlWindowMs.delete(id);
+    this.lastPersistedAtMs.delete(id);
+    this.invocationNonces.delete(id);
+    this.connectionIndex.delete(id);
+    const activeRev = this.activeRevisionByAttachment.get(id);
+    if (activeRev) {
+      this.revisions.delete(activeRev);
+      this.activeRevisionByAttachment.delete(id);
+    }
+    const history = this.revisionHistoryByAttachment.get(id);
+    if (history) {
+      for (const handle of history) {
+        this.revisions.delete(handle);
+      }
+      this.revisionHistoryByAttachment.delete(id);
+    }
+    const attemptSet = this.attemptIndex.get(record.attemptId);
+    if (attemptSet) {
+      attemptSet.delete(id);
+      if (attemptSet.size === 0) {
+        this.attemptIndex.delete(record.attemptId);
+      }
+    }
+    this.records.delete(id);
+  }
+
   private async persistRetiredSecretLedger(ledgerPath: string): Promise<void> {
     const excess = this.retiredSecretVerifiers.size - RETIRED_SECRET_LIMIT;
     if (excess > 0) {
       const oldestFirst = [...this.retiredSecretVerifiers].sort((a, b) => a[1] - b[1]);
       for (const [verifier] of oldestFirst.slice(0, excess)) this.retiredSecretVerifiers.delete(verifier);
     }
-    const tempFile = `${ledgerPath}.tmp-${Date.now()}`;
+    const tempFile = `${ledgerPath}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
     try {
       await fs.promises.writeFile(
         tempFile,
         JSON.stringify({ formatVersion: 1, retired: Object.fromEntries(this.retiredSecretVerifiers) }),
         'utf8'
       );
-      await fs.promises.rename(tempFile, ledgerPath);
+      await this.renameWithWindowsRetry(tempFile, ledgerPath);
     } catch (err) {
       try {
         await fs.promises.unlink(tempFile);
@@ -597,14 +648,21 @@ export class AttachmentRegistry {
   private async compactAttachmentsUnlocked(): Promise<void> {
     if (!this.dataRoot || this.isQuarantined) return;
     const filePath = path.join(this.dataRoot, 'attachments-v1.jsonl');
-    const tempFile = path.join(this.dataRoot, `attachments-v1.jsonl.tmp-${Date.now()}`);
+    const tempFile = path.join(
+      this.dataRoot,
+      `attachments-v1.jsonl.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`
+    );
     const now = Date.now();
     const MAX_EXPIRED_RETENTION_MS = 24 * 60 * 60 * 1000;
+    const COMPACTION_FAILURE_COOLDOWN_MS = 30_000;
 
     const linesToWrite: string[] = [];
     const persistedIds = new Set<string>();
+    const prunedRecords: ExecutionAttachmentRecord[] = [];
     for (const record of this.records.values()) {
-      if (record.state !== 'active' && record.expiresAt && now > record.expiresAt + MAX_EXPIRED_RETENTION_MS) {
+      const inFlight = this.inFlightRpcCounts.get(record.id) ?? 0;
+      if (inFlight === 0 && record.expiresAt && now > record.expiresAt + MAX_EXPIRED_RETENTION_MS) {
+        prunedRecords.push(record);
         continue;
       }
       const revHandles = this.revisionHistoryByAttachment.get(record.id) || [];
@@ -627,13 +685,18 @@ export class AttachmentRegistry {
     try {
       await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
       await fs.promises.writeFile(tempFile, linesToWrite.join(''), 'utf8');
-      await fs.promises.rename(tempFile, filePath);
+      await this.renameWithWindowsRetry(tempFile, filePath);
       this.uncompactedFramesCount = 0;
+      this.nextCompactionAllowedAt = 0;
+      for (const pruned of prunedRecords) {
+        this.evictPrunedRecordFromMemory(pruned);
+      }
       this.lastPersistedAtMs.clear();
       for (const id of persistedIds) {
         this.lastPersistedAtMs.set(id, now);
       }
     } catch (err) {
+      this.nextCompactionAllowedAt = Date.now() + COMPACTION_FAILURE_COOLDOWN_MS;
       try {
         if (fs.existsSync(tempFile)) await fs.promises.unlink(tempFile);
       } catch {}
@@ -665,8 +728,8 @@ export class AttachmentRegistry {
     await fs.promises.appendFile(filePath, line, 'utf8');
     this.lastPersistedAtMs.set(record.id, Date.now());
     this.uncompactedFramesCount++;
-    if (this.uncompactedFramesCount >= 500) {
-      this.compactAttachmentsUnlocked().catch(() => {});
+    if (this.uncompactedFramesCount >= 500 && Date.now() >= this.nextCompactionAllowedAt) {
+      await this.compactAttachmentsUnlocked();
     }
   }
 
