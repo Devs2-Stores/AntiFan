@@ -38,19 +38,28 @@ function world() {
   const root = path.join(TEMP, `w${++counter}`);
   const jobs = path.join(root, "jobs");
   const runs = path.join(root, "runs");
+  const config = path.join(root, "config");
+  const data = path.join(root, "data");
   fs.mkdirSync(jobs, { recursive: true });
   fs.mkdirSync(runs, { recursive: true });
+  fs.mkdirSync(config, { recursive: true });
+  fs.mkdirSync(data, { recursive: true });
   const env = {};
-  for (const [k, v] of Object.entries(process.env)) if (!k.startsWith("ANTIFAN_") && k !== "ELECTRON_RUN_AS_NODE") env[k] = v;
+  for (const [k, v] of Object.entries(process.env)) if (!k.startsWith("ANTIFAN_") && k !== "ELECTRON_RUN_AS_NODE" && k !== "SUPER_CORE_DB") env[k] = v;
+  delete env.OMP_AUTH_DB;
+  delete env.LEADER_AGY_BIN;
   env.LEADER_JOBS_ROOT = jobs;
   env.LEADER_LEARN = "off";
   env.WORK_ROOT = path.join(root, "work");
   env.OMP_CONFIG_FILE = path.join(root, "no-omp", "config.yml");
+  env.AGY_SETTINGS_PATH = path.join(root, "agy", "settings.json");
   env.LEADER_RUNS_DIR = runs;
+  env.ANTIFAN_CONFIG_DIR = config;
+  env.ANTIFAN_DATA_ROOT = data;
   env.ANTIFAN_TERMINAL_SESSION_ID = "terminal-1";
   env.ANTIFAN_LEADER_MIN_FREE_MB = "0";
   env.ANTIFAN_LEADER_MAX_CPU = "100";
-  return { root, jobs, runs, env };
+  return { root, jobs, runs, config, env };
 }
 
 /**
