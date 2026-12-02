@@ -1966,13 +1966,82 @@ const READ_SAFE_CAPABILITIES = Object.freeze({
   'browser.list-device-presets': true,
 });
 
+// Idempotent write capabilities safe to replay if the WebSocket drops and autoheal
+// rotates to a new attachmentId. Kept strictly separate from READ_SAFE_CAPABILITIES
+// so the 1:1 parity check (READ_SAFE_CAPABILITIES === effect:'read' === readOnlyHint)
+// stays invariant.
+const IDEMPOTENT_REPLAY_CAPABILITIES = Object.freeze({
+  'anti.browser.set_viewport': true,
+  'browser.set-viewport': true,
+  'anti.browser.dump_dom': true,
+  'browser.dump_dom': true,
+  'anti.media.freeze': true,
+  'media.freeze': true,
+});
+
+const READ_SAFE_CANONICAL = new Set(
+  Object.keys(READ_SAFE_CAPABILITIES).map((name) => CAPABILITY_MAP[name] || name)
+);
+
+function isReplaySafeAcrossAttachment(method, mapped) {
+  const canonical = mapped || CAPABILITY_MAP[method] || method;
+  return Boolean(
+    READ_SAFE_CAPABILITIES[method] ||
+    READ_SAFE_CAPABILITIES[canonical] ||
+    READ_SAFE_CANONICAL.has(canonical) ||
+    IDEMPOTENT_REPLAY_CAPABILITIES[method] ||
+    IDEMPOTENT_REPLAY_CAPABILITIES[canonical]
+  );
+}
+
 // ─── Multiplexed Persistent Dispatch Socket ──────────────────────────────────
 let dispatchWs = null;
 let dispatchConnecting = null;
 const pendingDispatchCalls = new Map(); // id -> { ws, transmitted, signedAttachmentId, requestId, idempotencyKey, resolve, reject, timer }
 
+function isDispatchSocketStaleHalfOpen(ws) {
+  if (!ws || !ws._pingSentAt) return false;
+  const pongTimeoutMs = Math.max(Number(process.env.ANTIFAN_DISPATCH_PONG_TIMEOUT_MS) || 10_000, 100);
+  return Date.now() - ws._pingSentAt > pongTimeoutMs;
+}
+
+function stopDispatchPing(ws) {
+  if (ws && ws._dispatchPingTimer) {
+    clearInterval(ws._dispatchPingTimer);
+    ws._dispatchPingTimer = null;
+  }
+}
+
 function wireDispatchSocket(ws) {
+  ws._lastActivityAt = Date.now();
+  ws._pingSentAt = 0;
+  const pingIntervalMs = Math.max(Number(process.env.ANTIFAN_DISPATCH_PING_MS) || 15_000, 250);
+  if (typeof ws.ping === 'function') {
+    ws.on('pong', () => {
+      ws._lastActivityAt = Date.now();
+      ws._pingSentAt = 0;
+    });
+    ws._dispatchPingTimer = setInterval(() => {
+      if (ws.readyState !== WS_OPEN) {
+        stopDispatchPing(ws);
+        return;
+      }
+      if (isDispatchSocketStaleHalfOpen(ws)) {
+        stopDispatchPing(ws);
+        try { ws.terminate ? ws.terminate() : ws.close(); } catch {}
+        return;
+      }
+      if (!ws._pingSentAt && Date.now() - ws._lastActivityAt >= pingIntervalMs) {
+        ws._pingSentAt = Date.now();
+        try { ws.ping(); } catch {}
+      }
+    }, Math.min(pingIntervalMs, 5_000));
+    ws._dispatchPingTimer.unref?.();
+  }
+
   ws.on('message', (raw) => {
+    ws._lastActivityAt = Date.now();
+    ws._pingSentAt = 0;
     try {
       const response = JSON.parse(raw.toString());
       if (!response || !response.id) {
@@ -2035,6 +2104,7 @@ function wireDispatchSocket(ws) {
   });
 
   ws.once('error', (err) => {
+    stopDispatchPing(ws);
     if (dispatchWs === ws) dispatchWs = null;
     for (const [id, entry] of pendingDispatchCalls) {
       if (entry.ws !== ws) continue;
@@ -2046,6 +2116,7 @@ function wireDispatchSocket(ws) {
   });
 
   ws.once('close', (code, reason) => {
+    stopDispatchPing(ws);
     if (dispatchWs === ws) dispatchWs = null;
     const reasonText = reason && reason.length ? reason.toString() : '';
     const detail = `Dispatch WebSocket closed while request in flight (code=${code}${reasonText ? `, reason=${reasonText}` : ''})`;
@@ -2598,75 +2669,81 @@ async function tryReuseLiveAttachment(candidate) {
   const existing = getBootstrap();
   if (!existing || !existing.secret || !existing.attachmentId) return null;
   if (Number(existing.port) !== Number(candidate.port)) return null;
-  let ws = null;
-  try {
-    ws = new (getWebSocket())(`ws://${candidate.host}:${candidate.port}`, {
-      headers: {
-        Authorization: `Bearer ${existing.secret}`,
-        'x-antifan-attachment-secret': existing.secret,
-      },
-    });
-    await new Promise((resolve, reject) => {
-      let settled = false;
-      const timer = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          try { ws.close(); } catch {}
-          reject(new Error('Attachment reuse probe timed out'));
-        }
-      }, 3000);
-      ws.once('open', () => { if (!settled) { settled = true; clearTimeout(timer); resolve(); } });
-      ws.once('error', (err) => { if (!settled) { settled = true; clearTimeout(timer); reject(err); } });
-      ws.once('close', (code, reason) => {
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          reject(new Error(`Attachment reuse refused (${code}): ${reason || ''}`));
-        }
+  const connectTimeoutMs = Math.max(Number(process.env.ANTIFAN_REUSE_CONNECT_MS) || 5000, 100);
+  const renewTimeoutMs = Math.max(Number(process.env.ANTIFAN_REUSE_RENEW_MS) || 8000, 100);
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let ws = null;
+    try {
+      ws = new (getWebSocket())(`ws://${candidate.host}:${candidate.port}`, {
+        headers: {
+          Authorization: `Bearer ${existing.secret}`,
+          'x-antifan-attachment-secret': existing.secret,
+        },
       });
-    });
+      await new Promise((resolve, reject) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            try { ws.close(); } catch {}
+            const timeoutErr = new Error('Attachment reuse probe timed out');
+            timeoutErr.transientTimeout = true;
+            reject(timeoutErr);
+          }
+        }, connectTimeoutMs);
+        ws.once('open', () => { if (!settled) { settled = true; clearTimeout(timer); resolve(); } });
+        ws.once('error', (err) => { if (!settled) { settled = true; clearTimeout(timer); reject(err); } });
+        ws.once('close', (code, reason) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            const closeErr = new Error(`Attachment reuse refused (${code}): ${reason || ''}`);
+            closeErr.closeCode = code;
+            reject(closeErr);
+          }
+        });
+      });
 
-    const renewed = await wsRequest(ws, 'antifan.cli.renewSession', {
-      attachmentId: existing.attachmentId,
-      secret: existing.secret,
-      ownerPid: existing.ownerPid,
-      extensionMs: 7_200_000,
-    }, 4000);
+      const renewed = await wsRequest(ws, 'antifan.cli.renewSession', {
+        attachmentId: existing.attachmentId,
+        secret: existing.secret,
+        ownerPid: existing.ownerPid,
+        extensionMs: 7_200_000,
+      }, renewTimeoutMs);
 
-    dynamicBootstrap = { ...existing, token: existing.token || existing.secret };
-    const renewedHomeTerminal = resolveAttachmentHomeTerminal(renewed);
-    if (renewedHomeTerminal) dynamicBootstrap.homeTerminalId = renewedHomeTerminal;
-    if (existing.authorityRevision) currentAuthorityRevision = existing.authorityRevision;
-    // The held revision can be one the host already rotated past: a set-target, navigate or
-    // reload whose reply never reached this process. Restoring it would resend a revision the
-    // host refuses REVISION_STALE again - on this retry and on every later call, since the
-    // attachment stays alive and reuse keeps winning over re-pairing. The renewal answer is the
-    // live revision of this same attachment (the socket is authenticated with its secret and the
-    // bridge refuses a cross-attachment renewal), so adopting it widens nothing.
-    persistAuthorityRevision(renewed && renewed.authorityRevision);
-    if (currentAuthorityRevision) dynamicBootstrap.authorityRevision = currentAuthorityRevision;
-    // Wire the dispatch socket before the heartbeat, exactly as the pairing path does, so no
-    // recovery path can observe an unbound dispatcher while the binding is being restored.
-    const previousDispatch = dispatchWs;
-    dispatchWs = ws;
-    if (previousDispatch && previousDispatch !== ws) { try { previousDispatch.close(); } catch {} }
-    wireDispatchSocket(ws);
-    startHeartbeat(dynamicBootstrap);
-    process.stderr.write(
-      `[AntiFan Autoheal] Reused live attachment ${String(existing.attachmentId).slice(0, 24)}... on ` +
-        `${candidate.host}:${candidate.port}; no pairing code spent.\n`
-    );
-    return dynamicBootstrap;
-  } catch (reuseErr) {
-    if (ws) { try { ws.close(); } catch {} }
-    // Recorded, not merely logged: "the authority I held was rejected" and "the bridge is not
-    // listening" are opposite facts, and only the first one means a restart invalidated us.
-    rememberAutohealFailure(`${candidate.host}:${candidate.port} held authority not reusable (${reuseErr.message})`);
-    process.stderr.write(
-      `[AntiFan Autoheal] Held authority not reusable on ${candidate.host}:${candidate.port}: ${reuseErr.message}\n`
-    );
-    return null;
+      dynamicBootstrap = { ...existing, token: existing.token || existing.secret };
+      const renewedHomeTerminal = resolveAttachmentHomeTerminal(renewed);
+      if (renewedHomeTerminal) dynamicBootstrap.homeTerminalId = renewedHomeTerminal;
+      if (existing.authorityRevision) currentAuthorityRevision = existing.authorityRevision;
+      persistAuthorityRevision(renewed && renewed.authorityRevision);
+      if (currentAuthorityRevision) dynamicBootstrap.authorityRevision = currentAuthorityRevision;
+      const previousDispatch = dispatchWs;
+      dispatchWs = ws;
+      if (previousDispatch && previousDispatch !== ws) { try { previousDispatch.close(); } catch {} }
+      wireDispatchSocket(ws);
+      startHeartbeat(dynamicBootstrap);
+      process.stderr.write(
+        `[AntiFan Autoheal] Reused live attachment ${String(existing.attachmentId).slice(0, 24)}... on ` +
+          `${candidate.host}:${candidate.port}; no pairing code spent.\n`
+      );
+      return dynamicBootstrap;
+    } catch (reuseErr) {
+      if (ws) { try { ws.close(); } catch {} }
+      const msg = String((reuseErr && reuseErr.message) || reuseErr);
+      const isAuthRefused = reuseErr?.closeCode === 4001 || msg.includes('(4001)') || msg.includes('401');
+      const isRetryableTimeout = attempt === 0 && !isAuthRefused && (reuseErr?.transientTimeout || /timed out/i.test(msg));
+      if (isRetryableTimeout) {
+        continue;
+      }
+      rememberAutohealFailure(`${candidate.host}:${candidate.port} held authority not reusable (${msg})`);
+      process.stderr.write(
+        `[AntiFan Autoheal] Held authority not reusable on ${candidate.host}:${candidate.port}: ${msg}\n`
+      );
+      return null;
+    }
   }
+  return null;
 }
 
 // ─── Restart window ──────────────────────────────────────────────────────────
@@ -4147,7 +4224,7 @@ async function invokeResolved(method, params = {}, callerRequestId, meta) {
     // envelope with the live bootstrap or the dispatch carries a dead secret.
     const liveBoot = getBootstrap();
     const boot = liveBoot && liveBoot.secret ? liveBoot : currentBoot;
-    if (everTransmitted && boot.attachmentId !== lastTransmittedAttachmentId && !READ_SAFE_CAPABILITIES[method]) {
+    if (everTransmitted && boot.attachmentId !== lastTransmittedAttachmentId && !isReplaySafeAcrossAttachment(method, mapped)) {
       throw transportError('EXECUTION_UNCERTAIN', JSON.stringify({
         code: 'EXECUTION_UNCERTAIN',
         message: 'The call may have executed before authority changed. Refused to replay under another attachment; inspect the result before deliberately reissuing it.',
@@ -4219,10 +4296,14 @@ async function invokeResolved(method, params = {}, callerRequestId, meta) {
       });
 
       try {
-        // A socket that is no longer open drops the frame without raising: sending would record a
-        // transmission that never happened. Refuse here so the frame is known to be unsent.
-        if (ws.readyState !== WS_OPEN) {
-          throw transportError('CONNECTION_ERROR', `Dispatch WebSocket is not open (readyState=${ws.readyState})`, { socketNotOpen: true, socket: ws });
+        // A socket that is no longer open or missed its pong deadline drops the frame without
+        // raising: sending would record a transmission that never happened. Refuse here so the
+        // frame is known to be unsent.
+        if (ws.readyState !== WS_OPEN || isDispatchSocketStaleHalfOpen(ws)) {
+          stopDispatchPing(ws);
+          if (dispatchWs === ws) dispatchWs = null;
+          try { ws.terminate ? ws.terminate() : ws.close(); } catch {}
+          throw transportError('CONNECTION_ERROR', `Dispatch WebSocket is not live (readyState=${ws.readyState})`, { socketNotOpen: true, socket: ws });
         }
         ws.send(JSON.stringify({
           id,
@@ -4396,7 +4477,7 @@ async function invokeResolved(method, params = {}, callerRequestId, meta) {
             identity = resolveInvocationIdentity(undefined, {});
           }
         }
-      } else if (healed.attachmentId !== err.details?.signedAttachmentId && !READ_SAFE_CAPABILITIES[method]) {
+      } else if (healed.attachmentId !== err.details?.signedAttachmentId && !isReplaySafeAcrossAttachment(method, mapped)) {
         throw transportError('EXECUTION_UNCERTAIN', JSON.stringify({
           code: 'EXECUTION_UNCERTAIN',
           message: 'The call may have executed before the connection died. Refused to replay under a recovered attachment; inspect the result before deliberately reissuing it.',
@@ -4468,7 +4549,14 @@ function isHeavyRpcName(name) {
     name.includes('layout.compare_candidates') ||
     name.includes('cockpit_scan') ||
     name.includes('batch_matrix') ||
-    name.includes('perf.lighthouse')
+    name.includes('perf.lighthouse') ||
+    name === 'terminal.wait' ||
+    name.includes('browser.navigate') ||
+    name.includes('browser.reload') ||
+    name.includes('browser.evaluate') ||
+    name === 'browser.eval' ||
+    name.includes('screenshot.viewport') ||
+    name === 'browser.screenshot'
   );
 }
 
@@ -5474,6 +5562,8 @@ module.exports = {
   definitiveRefusalCode,
   callTool,
   READ_SAFE_CAPABILITIES,
+  IDEMPOTENT_REPLAY_CAPABILITIES,
+  isReplaySafeAcrossAttachment,
   ambientTargetFieldFor,
   recordClientFailure,
   bridgeClientFailuresPath,
