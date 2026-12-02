@@ -19,6 +19,7 @@ import {
   encodeTailIncremental,
   buildSessionFragmentParts,
 } from '../../shared/terminal-persist-serializer';
+import { createConptyDllDa1Filter } from './conpty-dll-da1';
 export function resolveScriptsDir(): string | undefined {
   let dir = __dirname;
   for (let i = 0; i < 6; i++) {
@@ -348,6 +349,7 @@ export class SessionRecord {
   public altScreenScanTail?: string;
   public win32InputMode?: boolean;
   public win32InputScanTail?: string;
+  public useConptyDll?: boolean;
   public inputLineBuffer?: string;
   public lastInputAt?: number;
   public category?: string;
@@ -1099,6 +1101,17 @@ export class TerminalManager extends EventEmitter {
       }
     } catch {}
     return false;
+  }
+
+  /**
+   * ConPTY sessions run on node-pty's bundled OpenConsole 1.23 rather than the inbox conhost.
+   * Measured with 20 live agents: the inbox conhost delivered ~5.5x more, smaller reads (main
+   * thread 24% -> 65% CPU) and crashed the process on exit; OpenConsole coalesces reads, cut
+   * console-host CPU from 141% (winpty) to 1.3%, and echoes a keystroke in p50 0.5 ms vs 32 ms.
+   * ANTIFAN_USE_CONPTY_DLL=0 returns to the inbox conhost.
+   */
+  private supportsConptyDll(): boolean {
+    return process.platform === 'win32' && process.env.ANTIFAN_USE_CONPTY_DLL !== '0';
   }
 
   private subscribers = new Map<string, TerminalSubscriberState>();
@@ -2282,6 +2295,9 @@ export class TerminalManager extends EventEmitter {
 
     const canUseConpty = this.supportsConpty() && !this.conptyFailed;
     const spawnStart = isBenchmarkEnabled() ? performance.now() : 0;
+    const useConptyDll = canUseConpty && this.supportsConptyDll();
+    let usedConptyDll = false;
+    let sessionRef: Session | null = null;
     const workerChild = this.ptyWorkerHost?.spawn(shell, {
       args: shellArgs,
       cols,
@@ -2289,6 +2305,7 @@ export class TerminalManager extends EventEmitter {
       cwd: validCwd,
       env: terminalEnv,
       useConpty: canUseConpty,
+      useConptyDll,
       fallbackCwd: os.homedir(),
       onConptyFailed: (message) => {
         if (!this.conptyFallbackLogged) {
@@ -2296,13 +2313,19 @@ export class TerminalManager extends EventEmitter {
           console.warn('[antifan:terminal] ConPTY spawn failed, falling back to legacy winpty:', message);
         }
         this.conptyFailed = true;
+        if (sessionRef) sessionRef.useConptyDll = false;
       },
     });
     if (workerChild) {
       child = workerChild;
+      usedConptyDll = useConptyDll;
     } else if (canUseConpty) {
       try {
-        child = spawnWithCwd({ ...basePtyOptions, useConpty: true }, validCwd);
+        child = spawnWithCwd(
+          { ...basePtyOptions, useConpty: true, ...(useConptyDll ? { useConptyDll: true } : {}) } as pty.IWindowsPtyForkOptions,
+          validCwd,
+        );
+        usedConptyDll = useConptyDll;
       } catch (err) {
         if (!this.conptyFallbackLogged) {
           this.conptyFallbackLogged = true;
@@ -2325,11 +2348,19 @@ export class TerminalManager extends EventEmitter {
       recordBenchmark({ surface: 'terminal', name: 'ptySpawn', value: performance.now() - spawnStart, extra: { sessionId: id, conpty: canUseConpty && !this.conptyFailed } });
     }
     const s = this.createSessionRecord(id, validCwd, restoredBuffer, cols, rows, minimumRows, parentSessionId, generation, parentGeneration);
+    sessionRef = s;
     // The record must carry its own shell handle: `writeTo`/`resizeTo` route through it, teardown
     // kills it, and `ensureSessionPty` reads it to tell a live session from a restored shell-free one.
     s.pty = child;
-    const dataSub = child.onData(data => {
+    s.useConptyDll = usedConptyDll;
+    // Worker-hosted PTYs answer OpenConsole's boot DA1 query inside pty-worker.
+    const filterDa1 = !workerChild && usedConptyDll
+      ? createConptyDllDa1Filter((reply) => child.write(reply))
+      : null;
+    const dataSub = child.onData(rawData => {
       if (s.disposed) return;
+      const data = filterDa1 ? filterDa1(rawData) : rawData;
+      if (!data) return;
       const dataBytes = Buffer.byteLength(data, 'utf8');
       if (isBenchmarkEnabled()) {
         this.benchmarkChunkSeq += 1;
@@ -2392,7 +2423,7 @@ export class TerminalManager extends EventEmitter {
       const left = win32Scan.lastIndexOf(WIN32_INPUT_MODE_OFF_SEQ);
       if (entered >= 0 || left >= 0) s.win32InputMode = entered > left;
     }
-    if (!s.altScreen && s.win32InputMode === true) {
+    if (!s.altScreen && s.win32InputMode === true && !s.useConptyDll) {
       const leakedKeystrokes = WIN32_INPUT_LEAKED_KEYSTROKE_RE.test(data);
       if (leakedKeystrokes || justLeftAltScreen) {
         try {
@@ -2717,7 +2748,10 @@ export class TerminalManager extends EventEmitter {
    * makes sleep different from close. `safelyKillSession` builds the terminal
    * state on top of this.
    */
-  private async teardownSessionPty(s: Session | undefined): Promise<void> {
+  private async teardownSessionPty(
+    s: Session | undefined,
+    options?: { awaitConptyExitMs?: number; collectTreeKills?: Promise<void>[] },
+  ): Promise<void> {
     if (!s) return;
     const teardownStart = isBenchmarkEnabled() ? performance.now() : 0;
     // Drop per-session bookkeeping that belongs to the dead shell: unacked emit
@@ -2747,6 +2781,7 @@ export class TerminalManager extends EventEmitter {
     s.altScreenScanTail = undefined;
     s.win32InputMode = false;
     s.win32InputScanTail = undefined;
+    s.useConptyDll = false;
     // The sockets below are destroyed while writes can still be queued on them.
     // A queued write whose peer is already gone surfaces later as an async
     // 'error' (EPIPE) on the SOCKET, not on the pty object; under test-lane
@@ -2777,6 +2812,8 @@ export class TerminalManager extends EventEmitter {
     // (verified: write+close in one turn hangs app.exit/app.quit; one macrotask
     // of separation does not). Yield a single loop turn before killing.
     await new Promise<void>((resolve) => setImmediate(resolve));
+    let conptyExitPromise: Promise<void> | null = null;
+    let conoutWorker: { terminate?: () => Promise<number> } | null = null;
     if (ptyInstance) {
       try {
         if (typeof (ptyInstance as any).removeAllListeners === 'function') {
@@ -2811,13 +2848,57 @@ export class TerminalManager extends EventEmitter {
           }
         }
 
+        if (
+          options?.awaitConptyExitMs
+          && agent?._useConpty === true
+          && agent._exitCode === undefined
+          && typeof agent._$onProcessExit === 'function'
+        ) {
+          conptyExitPromise = new Promise<void>((resolve) => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              clearTimeout(timer);
+              resolve();
+            };
+            const timer = setTimeout(finish, options.awaitConptyExitMs);
+            timer.unref?.();
+            const origOnExit = agent._$onProcessExit;
+            agent._$onProcessExit = function wrappedConptyExit(this: unknown, ...exitArgs: unknown[]) {
+              try {
+                return origOnExit.apply(this, exitArgs);
+              } finally {
+                finish();
+              }
+            };
+          });
+        }
+
         // 1. Kill ptyInstance first while pipes are intact
         try { ptyInstance.kill(); } catch {}
 
         // 2. Dispose worker thread and close sockets
         if (agent) {
-          try { agent._conoutSocketWorker?.dispose?.(); } catch {}
-          try { agent._cleanUpProcess?.(); } catch {}
+          if (agent._useConpty === true) {
+            const relay = agent._conoutSocketWorker;
+            if (relay) {
+              relay._isDisposed = true;
+              if (relay._drainTimeout) {
+                clearTimeout(relay._drainTimeout);
+                relay._drainTimeout = undefined;
+              }
+              if (typeof relay._worker?.terminate === 'function') {
+                conoutWorker = relay._worker;
+              }
+            }
+            if (typeof agent._flushDataAndCleanUp === 'function') {
+              agent._flushDataAndCleanUp = () => {};
+            }
+          } else {
+            try { agent._conoutSocketWorker?.dispose?.(); } catch {}
+            try { agent._cleanUpProcess?.(); } catch {}
+          }
           try { agent._inSocket?.destroy?.(); } catch {}
           try { agent._outSocket?.destroy?.(); } catch {}
           try { agent._inSocket?.unref?.(); } catch {}
@@ -2829,7 +2910,7 @@ export class TerminalManager extends EventEmitter {
         if (typeof (ptyInstance as any)._socket?.unref === 'function') {
           try { (ptyInstance as any)._socket.unref(); } catch {}
         }
-        if (typeof (ptyInstance as any).destroy === 'function') {
+        if (!agent?._useConpty && typeof (ptyInstance as any).destroy === 'function') {
           try { (ptyInstance as any).destroy(); } catch {}
         }
         if (typeof (ptyInstance as any).unref === 'function') {
@@ -2847,12 +2928,37 @@ export class TerminalManager extends EventEmitter {
     if (pid && typeof pid === 'number' && pid > 0) {
       pidsToKill.push(pid);
     }
-    await Promise.all(pidsToKill.map((p) => killProcessTree(p)));
+    const treeKill = Promise.all(pidsToKill.map((p) => killProcessTree(p))).then(() => undefined);
+    if (conptyExitPromise) {
+      await conptyExitPromise;
+      if (conoutWorker?.terminate) {
+        await Promise.race([
+          conoutWorker.terminate().catch(() => 0),
+          new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 300);
+            t.unref?.();
+          }),
+        ]);
+      }
+      if (options?.collectTreeKills) {
+        options.collectTreeKills.push(treeKill);
+      } else {
+        await treeKill;
+      }
+    } else {
+      if (conoutWorker?.terminate) {
+        try { void conoutWorker.terminate().catch(() => 0); } catch {}
+      }
+      await treeKill;
+    }
     if (isBenchmarkEnabled()) {
       recordBenchmark({ surface: 'terminal', name: 'ptyTeardown', value: performance.now() - teardownStart, extra: { sessionId: s.id, pids: pidsToKill.length } });
     }
   }
-  private async safelyKillSession(s: Session | undefined): Promise<void> {
+  private async safelyKillSession(
+    s: Session | undefined,
+    teardownOptions?: { awaitConptyExitMs?: number; collectTreeKills?: Promise<void>[] },
+  ): Promise<void> {
     if (!s || s.disposed) return;
     s.disposed = true;
     s.state = 'closed';
@@ -2866,7 +2972,7 @@ export class TerminalManager extends EventEmitter {
     // A closed record will never persist again, so its dirty flag is dropped;
     // the emit stamps belong to the shell and are cleared by the teardown.
     this.dirtySessionIds.delete(s.id);
-    await this.teardownSessionPty(s);
+    await this.teardownSessionPty(s, teardownOptions);
   }
   private pruneSubscribersForSession(sessionId: string): void {
     for (const [key, sub] of this.subscribers.entries()) {
@@ -3203,6 +3309,7 @@ export class TerminalManager extends EventEmitter {
     s.altScreenScanTail = undefined;
     s.win32InputMode = false;
     s.win32InputScanTail = undefined;
+    s.useConptyDll = false;
     s.inputLineBuffer = '';
     s.state = 'sleeping';
     s.sleptAt = Date.now();
@@ -3850,11 +3957,15 @@ export class TerminalManager extends EventEmitter {
     // isDisposed and skip the shutdown write entirely.
     this.writePersistSync();
     this.removeAllListeners();
-    const killPromises: Promise<void>[] = [];
+    const pendingKills: Promise<void>[] = [];
     for (const [, s] of this.sessions.entries()) {
-      killPromises.push(this.safelyKillSession(s));
+      if ((s.pty as any)?._agent?._useConpty === true) {
+        await this.safelyKillSession(s, { awaitConptyExitMs: 500, collectTreeKills: pendingKills });
+      } else {
+        pendingKills.push(this.safelyKillSession(s));
+      }
     }
-    await Promise.allSettled(killPromises);
+    await Promise.allSettled(pendingKills);
     if (this.ptyWorkerHost) {
       await this.ptyWorkerHost.dispose();
       this.ptyWorkerHost = null;
