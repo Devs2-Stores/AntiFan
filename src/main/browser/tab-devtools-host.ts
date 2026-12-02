@@ -4175,7 +4175,8 @@ export class TabDevToolsHost {
         const runner = async (): Promise<unknown> => {
           const paneView = effectivePane === 'mobile' ? (target.mobileView || target.view) : target.view;
           const isActiveTarget = targetId === this.ctx.getActiveTabId();
-          if (!isActiveTarget && paneView && this.ctx.runWithAttachedTabView) {
+          const windowOccluded = this.ctx.isWindowRenderable ? !this.ctx.isWindowRenderable() : false;
+          if ((!isActiveTarget || windowOccluded) && paneView && this.ctx.runWithAttachedTabView) {
             const isMobilePane = effectivePane === 'mobile' && Boolean(target.mobileView);
             return await this.ctx.runWithAttachedTabView(paneView, execute, isMobilePane, { lingerMs: READ_COMMAND_ATTACH_LINGER_MS });
           }
@@ -4268,7 +4269,17 @@ ${expression}
       const { promise: dialogPromise, reject: dialogReject } = Promise.withResolvers<never>();
       const stopDialogWatch = this.jsDialogs.onOpened(wc.id, (dialog) => dialogReject(dialogOpenError(dialog, targetId)));
       try {
-        return await Promise.race([execute(), hardWatchdogPromise, dialogPromise]);
+        const runner = async (): Promise<unknown> => {
+          const paneView = effectivePane === 'mobile' ? (target.mobileView || target.view) : target.view;
+          const isActiveTarget = targetId === this.ctx.getActiveTabId();
+          const windowOccluded = this.ctx.isWindowRenderable ? !this.ctx.isWindowRenderable() : false;
+          if ((!isActiveTarget || windowOccluded) && paneView && this.ctx.runWithAttachedTabView) {
+            const isMobilePane = effectivePane === 'mobile' && Boolean(target.mobileView);
+            return await this.ctx.runWithAttachedTabView(paneView, execute, isMobilePane, { lingerMs: READ_COMMAND_ATTACH_LINGER_MS });
+          }
+          return await execute();
+        };
+        return await Promise.race([runner(), hardWatchdogPromise, dialogPromise]);
       } finally {
         stopDialogWatch();
         clearTimeout(hardTimer);

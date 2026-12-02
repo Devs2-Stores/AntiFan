@@ -2264,7 +2264,7 @@ export interface CheckedEvalResult {
 /** Upper bound a caller may request for a navigation wait, whatever `timeoutMs` it passes. */
 const NAVIGATE_TIMEOUT_CEILING_MS = 60_000;
 /** Bound for the one evaluation that reads a timed-out navigation's live document. */
-const DOCUMENT_STATE_PROBE_BOUND_MS = 1_500;
+const DOCUMENT_STATE_PROBE_BOUND_MS = 4_000;
 /** How long a tab created for a local file may take to leave its own blank document. */
 const LOCAL_FILE_TAB_SETTLE_BOUND_MS = 5_000;
 
@@ -2283,6 +2283,16 @@ function sameDocumentUrl(left: string, right: string): boolean {
     }
   };
   return normalize(left) === normalize(right);
+}
+
+function sameDocumentOriginPath(left: string, right: string): boolean {
+  try {
+    const a = new URL(left);
+    const b = new URL(right);
+    return a.protocol === b.protocol && a.host === b.host && a.pathname.replace(/\/$/, '') === b.pathname.replace(/\/$/, '');
+  } catch {
+    return false;
+  }
 }
 const REVERSIBLE_DOM_TXN_GLOBAL = '__antifan_compare_txn__';
 /**
@@ -3595,10 +3605,21 @@ export class BrowserControlPort {
     const state = await this.readDocumentState(tabId);
     if (!state || state.errorPage) return undefined;
     if (state.readyState !== 'interactive' && state.readyState !== 'complete') return undefined;
+    if (/^(?:about:blank|chrome-error:)/i.test(state.url)) return undefined;
     const chain = this.getTabRedirectChain(tabId);
     const tail = chain.length > 0 ? chain[chain.length - 1] : '';
-    if (!sameDocumentUrl(state.url, requestedUrl) && !(tail && sameDocumentUrl(state.url, tail))) return undefined;
-    if (urlBefore && sameDocumentUrl(state.url, urlBefore) && !sameDocumentUrl(state.url, requestedUrl) && !(tail && sameDocumentUrl(state.url, tail))) return undefined;
+    const tailMatchesNewTarget = Boolean(
+      tail &&
+      (!urlBefore || !sameDocumentUrl(tail, urlBefore) || sameDocumentUrl(requestedUrl, urlBefore)) &&
+      (sameDocumentUrl(state.url, tail) || sameDocumentOriginPath(state.url, tail))
+    );
+    const matchesTarget =
+      sameDocumentUrl(state.url, requestedUrl) ||
+      sameDocumentOriginPath(state.url, requestedUrl) ||
+      tailMatchesNewTarget;
+    const leftPreviousDocument = Boolean(urlBefore && !sameDocumentUrl(state.url, urlBefore) && /^https?:/i.test(state.url));
+    if (!matchesTarget && !leftPreviousDocument) return undefined;
+    if (urlBefore && sameDocumentUrl(state.url, urlBefore) && !matchesTarget) return undefined;
     const docGen = typeof this.host.getSemanticDocumentGeneration === 'function'
       ? this.host.getSemanticDocumentGeneration(tabId)
       : (this.host.getDocumentGeneration ? this.host.getDocumentGeneration(tabId) : fallbackDocumentGeneration);

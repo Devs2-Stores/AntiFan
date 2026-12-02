@@ -11548,22 +11548,30 @@ export class NativeTabHost extends EventEmitter {
     const authorityView = authorityPane === 'mobile' && tab.mobileView ? tab.mobileView : tab.view;
     if (!authorityView || authorityView.webContents.isDestroyed()) return false;
 
-    this.lastNavigationFailures.delete(tabId);
-    const waiter = this.createNavigationLifecycleWaiter(authorityView.webContents, timeoutMs, Math.min(3000, timeoutMs), tabId, cleanUrl, waitUntil);
-    const initiated = sameUrl ? this.reload(tabId) : this.navigate(tabId, inputUrl, admission);
-    if (!initiated) {
-      this.lastNavigationFailures.set(tabId, {
-        cause: 'NAVIGATION_BLOCKED',
-        message: `Navigation to "${cleanUrl}" was blocked or disallowed`,
-        timedOut: false,
-      });
-      waiter.cancel();
-      return false;
+    const runNavigation = async (): Promise<boolean> => {
+      this.lastNavigationFailures.delete(tabId);
+      const waiter = this.createNavigationLifecycleWaiter(authorityView.webContents, timeoutMs, Math.min(3000, timeoutMs), tabId, cleanUrl, waitUntil);
+      const initiated = sameUrl ? this.reload(tabId) : this.navigate(tabId, inputUrl, admission);
+      if (!initiated) {
+        this.lastNavigationFailures.set(tabId, {
+          cause: 'NAVIGATION_BLOCKED',
+          message: `Navigation to "${cleanUrl}" was blocked or disallowed`,
+          timedOut: false,
+        });
+        waiter.cancel();
+        return false;
+      }
+      const loadOk = await waiter.promise;
+      if (!loadOk) return false;
+      await this.reassertEmulationOnCommit(tabId);
+      return true;
+    };
+
+    const isBackgroundTab = tabId !== this.activeTabId;
+    if (isBackgroundTab && typeof this.runWithAttachedTabView === 'function') {
+      return await this.runWithAttachedTabView(authorityView, runNavigation, authorityPane === 'mobile');
     }
-    const loadOk = await waiter.promise;
-    if (!loadOk) return false;
-    await this.reassertEmulationOnCommit(tabId);
-    return true;
+    return await runNavigation();
   }
   public reload(tabId: string, options?: { ownedReloadToken?: string }): boolean {
     const tab = this.tabs.get(tabId);
@@ -11853,7 +11861,10 @@ export class NativeTabHost extends EventEmitter {
         rechecking = true;
         try { wc.once('destroyed', onWcDestroyed); } catch {}
         try {
-          wc.executeJavaScript('document.readyState === "complete" && document.location.protocol !== "chrome-error:"')
+          const readyExpr = waitUntil === 'load'
+            ? 'document.readyState === "complete" && document.location.protocol !== "chrome-error:"'
+            : '(document.readyState === "interactive" || document.readyState === "complete") && document.location.protocol !== "chrome-error:"';
+          wc.executeJavaScript(readyExpr)
             .then((ready: unknown) => {
               if (settled || navFailed) return;
               let live = '';
