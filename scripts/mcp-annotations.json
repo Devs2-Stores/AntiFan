@@ -236,6 +236,9 @@
  "anti.perf.lighthouse_result": {
   "readOnlyHint": true
  },
+ "anti.diagnostics.memory": {
+  "readOnlyHint": true
+ },
  "theme.package_check": {
   "readOnlyHint": true
  },
