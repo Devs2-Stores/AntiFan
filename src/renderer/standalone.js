@@ -10367,6 +10367,7 @@ function renderTabStrip(group, currentWraps, isSidebarLayout) {
     if (selected) ordered.push(webDetachBtn);
   }
   tabStripEl.classList.toggle('is-web-active', Boolean(webProjectId) && webSelectedProjectId === webProjectId);
+  document.body.classList.toggle('is-strip-empty', tabStripActive && Boolean(group) && group.kind !== 'sleep' && tabs.length === 0);
   // Move only what is out of place, so an unchanged strip costs no DOM writes.
   ordered.forEach((el, i) => {
     const at = tabStripEl.children[i];
@@ -10391,7 +10392,10 @@ function selectStripGroup(key) {
   if (!target) {
     stripSelectedGroupKey = key;
     stripSelectedAtActiveId = activeId;
+    clearWebSelection(false, true);
     renderTabs();
+    // The focused terminal belongs to another project and is hidden now: keys must not reach it.
+    if (document.activeElement && container.contains(document.activeElement)) document.activeElement.blur();
     return;
   }
   stripSelectedGroupKey = '';

@@ -97,6 +97,26 @@ describe('Renderer terminal tab strip', () => {
     assert.deepStrictEqual(stripIds(harness), ['a1', 'a2']);
   });
 
+  it('hides the other project\'s terminal while a project with no terminal is shown', async () => {
+    const harness = await loadManager();
+    harness.api.listProjects = async () => ({ candidates: [], stored: [
+      { projectId: 'pe', name: 'EMPTY', workspacePath: 'E:\\Work\\empty', status: 'LIVE' },
+    ] });
+    await harness.read<() => Promise<boolean>>('ensureProjectAppearance')();
+    seed(harness, [{ id: 'a1', name: 'A1', state: 'running', ...project('pa', 'alpha') }], 'a1');
+    const bodyHasEmpty = () => harness.read<boolean>("document.body.classList.contains('is-strip-empty')");
+    assert.strictEqual(bodyHasEmpty(), false, 'a project with terminals shows its terminal');
+
+    header(harness, 'project:pe').dispatch('click');
+    await flush();
+    assert.deepStrictEqual(stripIds(harness), [], 'the empty project\'s strip holds no tab');
+    assert.strictEqual(bodyHasEmpty(), true, 'alpha\'s terminal is not shown under the empty project');
+
+    header(harness, 'project:pa').dispatch('click');
+    await flush();
+    assert.strictEqual(bodyHasEmpty(), false, 'back to a project with terminals');
+  });
+
   it('opens a terminal through the folder path when "+" is pressed in a folder section', async () => {
     const harness = await loadManager();
     const calls: unknown[][] = [];

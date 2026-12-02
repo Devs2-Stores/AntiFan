@@ -1738,6 +1738,27 @@ body.is-web-shown #terminal {
   visibility: hidden;
 }
 
+/* The shown project has no terminal: the active terminal belongs to another project, so it
+   must not sit under this project's strip (typing would land in the wrong project). */
+body.is-strip-empty:not(.is-web-shown) #terminal {
+  position: relative;
+}
+
+body.is-strip-empty:not(.is-web-shown) #terminal > * {
+  visibility: hidden;
+}
+
+body.is-strip-empty:not(.is-web-shown) #terminal::before {
+  content: 'Dự án này chưa có terminal — bấm + để mở terminal, hoặc chọn 🌐 Web.';
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #64748b;
+  font-size: 13px;
+}
+
 /* In strip mode a project header selects the project instead of folding it, so the fold
    arrow has nothing to say; the count tells how many terminals the strip will show. */
 .standalone.tabs-sidebar #terminalTabs.is-strip-mode .terminal-tab-category-toggle {
