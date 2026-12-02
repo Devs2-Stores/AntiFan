@@ -164,7 +164,7 @@ const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
 const DEFAULT_DATA_ROOT = "E:/Work/.antifan-data";
 const JOB_SCHEMA = "leader-job/1";
 const HOST = "Taiz";
-const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-busy-host", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "force-load", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "dry-run", "ignore-deps", "no-snapshot", "idle", "busy", "send", "pending", "flush", "approve", "reject", "resume", "headless", "queue", "no-queue", "text", "strict"]);
+const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-busy-host", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "force-load", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "dry-run", "ignore-deps", "no-snapshot", "idle", "busy", "send", "pending", "flush", "approve", "reject", "resume", "headless", "queue", "no-queue", "strict"]);
 const VERIFY_KINDS = ["sheet", "dashboard", "storefront", "adhoc"];
 const VERIFY_STATUSES = ["PASS", "WARN", "FAIL", "UNREADABLE"];
 const PROBES = { themeId: "themeId.js", overflow: "overflow.js", "element-rect": "element-rect.js", "dashboard-issue": "dashboard-issue.js", "trello-card": "trello-card.js", "telegram-otp": "telegram-otp.js" };
@@ -1665,38 +1665,75 @@ function readBridgeHealthSnapshot(dataRoot) {
     path.join(configDir, "antifan_bridge.json"),
     path.join(dataRoot, "bridge-dev.json"),
   ];
+  let firstUnhealthy = null;
+  const now = Date.now();
   for (const file of candidates) {
     if (!fs.existsSync(file)) continue;
     try {
       const raw = JSON.parse(fs.readFileSync(file, "utf8"));
       const port = Number.isInteger(raw?.port) && raw.port > 0 ? raw.port : null;
       const pid = Number.isInteger(raw?.pid) && raw.pid > 0 ? raw.pid : null;
-      const pidAlive = pid !== null ? isPidAlive(pid) : null;
-      const ok = port !== null && pidAlive !== false;
-      return {
+      const pidAlive = pid !== null ? isPidAlive(pid) : false;
+      const bridgeHealth = typeof raw?.health === "string" ? raw.health : null;
+      const lastFailure = raw?.lastFailure ?? null;
+      const heartbeatMs = Number.isFinite(raw?.heartbeatMs) && raw.heartbeatMs > 0 ? raw.heartbeatMs : null;
+      const updatedAtMs =
+        typeof raw?.updatedAt === "number" && Number.isFinite(raw.updatedAt)
+          ? raw.updatedAt
+          : typeof raw?.updatedAt === "string" && !Number.isNaN(Date.parse(raw.updatedAt))
+            ? Date.parse(raw.updatedAt)
+            : null;
+      const heartbeatStale = Boolean(
+        heartbeatMs !== null &&
+          updatedAtMs !== null &&
+          now - updatedAtMs > Math.max(heartbeatMs * 4, 60_000)
+      );
+      const stale = (pid !== null && !pidAlive) || heartbeatStale;
+      const ok =
+        port !== null &&
+        pid !== null &&
+        pidAlive &&
+        bridgeHealth !== "down" &&
+        bridgeHealth !== "degraded" &&
+        lastFailure === null &&
+        !heartbeatStale;
+      const snap = {
         ok,
         exists: true,
         file: fwd(file),
         port,
         pid,
         pidAlive,
-        stale: pid !== null && pidAlive === false,
+        stale,
+        ...(typeof raw?.isDev === "boolean" ? { isDev: raw.isDev } : {}),
         ...(typeof raw?.mode === "string" ? { mode: raw.mode } : {}),
-        ...(typeof raw?.updatedAt === "string" ? { updatedAt: raw.updatedAt } : {}),
+        ...(bridgeHealth !== null ? { health: bridgeHealth } : {}),
+        ...(lastFailure !== null ? { lastFailure } : {}),
+        ...(heartbeatMs !== null ? { heartbeatMs } : {}),
+        ...(updatedAtMs !== null ? { updatedAt: new Date(updatedAtMs).toISOString() } : {}),
+        ...(heartbeatStale ? { error: `bridge heartbeat stale (${Math.round((now - updatedAtMs) / 1000)}s old)` } : {}),
+        ...(bridgeHealth === "down" || bridgeHealth === "degraded" ? { error: `bridge reports health=${bridgeHealth}` } : {}),
+        ...(lastFailure !== null ? { error: `bridge recorded lastFailure` } : {}),
+        ...(pid === null ? { error: "bridge discovery file missing valid pid" } : {}),
       };
-    } catch (err) {
-      return {
-        ok: false,
-        exists: true,
-        file: fwd(file),
-        port: null,
-        pid: null,
-        pidAlive: false,
-        stale: true,
-        error: err instanceof Error ? err.message : String(err),
-      };
+      if (ok) return snap;
+      if (!firstUnhealthy) firstUnhealthy = snap;
+    } catch {
+      if (!firstUnhealthy) {
+        firstUnhealthy = {
+          ok: false,
+          exists: true,
+          file: fwd(file),
+          port: null,
+          pid: null,
+          pidAlive: false,
+          stale: false,
+          error: "invalid JSON in bridge discovery file",
+        };
+      }
     }
   }
+  if (firstUnhealthy) return firstUnhealthy;
   return {
     ok: false,
     exists: false,
@@ -1711,7 +1748,7 @@ function readBridgeHealthSnapshot(dataRoot) {
 
 function readJobsHealthSnapshot(leaderFilter) {
   const root = jobsRoot();
-  const counts = { total: 0, open: 0, dispatched: 0, verified: 0, closed: 0, other: 0 };
+  const counts = { total: 0, open: 0, dispatched: 0, verified: 0, closed: 0, other: 0, unreadable: 0 };
   const active = [];
   let names = [];
   try {
@@ -1719,8 +1756,10 @@ function readJobsHealthSnapshot(leaderFilter) {
   } catch {}
   for (const name of names) {
     const dir = path.join(root, name);
+    const jobFile = path.join(dir, "job.json");
+    if (!fs.existsSync(jobFile)) continue;
     try {
-      const job = JSON.parse(fs.readFileSync(path.join(dir, "job.json"), "utf8"));
+      const job = JSON.parse(fs.readFileSync(jobFile, "utf8"));
       if (job?.schema !== JOB_SCHEMA) continue;
       if (leaderFilter && job.leader?.terminal !== leaderFilter) continue;
       counts.total += 1;
@@ -1740,7 +1779,9 @@ function readJobsHealthSnapshot(leaderFilter) {
           lastWorker: last?.worker?.terminal ?? null,
         });
       }
-    } catch {}
+    } catch {
+      counts.unreadable += 1;
+    }
   }
   return { root: fwd(root), counts, active };
 }
@@ -1750,7 +1791,7 @@ async function cmdHealth(flags) {
   const leaderFilter = one(flags, "leader") || null;
   const textMode = one(flags, "text") === true;
   const strict = one(flags, "strict") === true;
-  const dataRoot = process.env.ANTIFAN_DATA_ROOT || DEFAULT_DATA_ROOT;
+  const dataRoot = process.env.ANTIFAN_DATA_ROOT?.trim() || DEFAULT_DATA_ROOT;
   const queueDir = spawnQueueDirOf(flags);
   const queueSnap = readSpawnQueueSnapshot({ queueDir, leaderId: leaderFilter });
   const verdict = await checkLoadAdmission({
@@ -1766,7 +1807,7 @@ async function cmdHealth(flags) {
   const degradedReasons = [];
   if (!bridge.ok) {
     degradedReasons.push(
-      bridge.stale
+      bridge.pid !== null && bridge.pidAlive === false
         ? `bridge pid ${bridge.pid} is not alive (${bridge.file})`
         : `bridge unavailable: ${bridge.error || "missing port"}`
     );
@@ -1822,7 +1863,7 @@ async function cmdHealth(flags) {
   } else {
     emit(payload);
   }
-  return strict && !healthy ? EXIT.REFUSED : EXIT.OK;
+  return strict && !healthy ? EXIT.CHECK_FAILED : EXIT.OK;
 }
 
 async function cmdQueue(flags) {

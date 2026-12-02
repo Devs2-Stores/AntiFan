@@ -4,10 +4,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SCRIPT = path.join(ROOT, 'scripts', 'leader', 'leader-job.mjs');
+const { parseArgv } = await import(pathToFileURL(SCRIPT).href);
 
 function makeScratchFixture() {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-leader-health-'));
@@ -60,7 +61,17 @@ test('leader-job health aggregates bridge, host, queue, and jobs read-only witho
     const bridgePath = path.join(fx.configDir, 'bridge-dev.json');
     fs.writeFileSync(
       bridgePath,
-      JSON.stringify({ port: 49999, pid: process.pid, token: 'super-secret-master-token', mode: 'dev' }),
+      JSON.stringify({
+        port: 49999,
+        host: '127.0.0.1',
+        pid: process.pid,
+        isDev: true,
+        health: 'healthy',
+        lastFailure: null,
+        heartbeatMs: 15000,
+        updatedAt: Date.now(),
+        token: 'super-secret-master-token',
+      }),
       'utf8'
     );
     const openJobPath = writeJob(fx.jobsRoot, 'job-open', 'dispatched', 'leader-1');
@@ -109,7 +120,7 @@ test('leader-job health supports --text output and exits non-zero under --strict
       ANTIFAN_SPAWN_PROBE_TEST_OVERRIDE: JSON.stringify({ freeMb: 8192, commitFreeMb: 8192, cpuPct: 10, lagMs: 5 }),
     });
 
-    assert.notEqual(resText.status, 0, '--strict must exit non-zero when bridge discovery file is missing');
+    assert.equal(resText.status, 1, '--strict must exit with CHECK_FAILED (1) when bridge discovery file is missing');
     assert.match(resText.stdout, /AntiFan Leader Health: DEGRADED/);
     assert.match(resText.stdout, /Bridge: ok=false/);
     assert.match(resText.stdout, /Degraded reasons:/);
@@ -126,6 +137,74 @@ test('leader-job health supports --text output and exits non-zero under --strict
     assert.equal(parsed.status, 'degraded');
     assert.equal(parsed.healthy, false);
     assert.equal(parsed.bridge.ok, false);
+  } finally {
+    fs.rmSync(fx.base, { recursive: true, force: true });
+  }
+});
+
+test('leader-job health detects bridge health=down/lastFailure, falls back across stale discovery files, and preserves --text string parsing', () => {
+  // Verify --text continues to work both as a string argument and as a standalone boolean switch
+  const sendParsed = parseArgv(['send', '--job', 'E:/tmp/job', '--text', 'hello worker']);
+  assert.equal(sendParsed.flags.get('text')[0], 'hello worker');
+  const healthParsed = parseArgv(['health', '--text', '--strict']);
+  assert.equal(healthParsed.flags.get('text')[0], true);
+  assert.equal(healthParsed.flags.get('strict')[0], true);
+
+  const fx = makeScratchFixture();
+  try {
+    // 1. Live PID but bridge reports health: 'down' -> degraded + strict exit 1
+    fs.writeFileSync(
+      path.join(fx.configDir, 'bridge-dev.json'),
+      JSON.stringify({
+        port: 49999,
+        pid: process.pid,
+        isDev: true,
+        health: 'down',
+        lastFailure: { reason: 'ws closed' },
+        heartbeatMs: 15000,
+        updatedAt: Date.now(),
+      }),
+      'utf8'
+    );
+    const downRes = runHealth(['--strict'], {
+      ANTIFAN_DATA_ROOT: fx.dataRoot,
+      ANTIFAN_CONFIG_DIR: fx.configDir,
+      LEADER_JOBS_ROOT: fx.jobsRoot,
+      LEADER_RUNS_DIR: fx.runsDir,
+      ANTIFAN_SPAWN_PROBE_TEST_OVERRIDE: JSON.stringify({ freeMb: 8192, commitFreeMb: 8192, cpuPct: 10, lagMs: 5 }),
+    });
+    assert.equal(downRes.status, 1);
+    const downBody = JSON.parse(downRes.stdout.trim());
+    assert.equal(downBody.bridge.ok, false);
+    assert.equal(downBody.bridge.health, 'down');
+
+    // 2. Corrupt bridge-dev.json falls through to a healthy bridge.json
+    fs.writeFileSync(path.join(fx.configDir, 'bridge-dev.json'), '{"token":"secret-cut-off', 'utf8');
+    fs.writeFileSync(
+      path.join(fx.configDir, 'bridge.json'),
+      JSON.stringify({
+        port: 49998,
+        pid: process.pid,
+        isDev: false,
+        health: 'healthy',
+        lastFailure: null,
+        heartbeatMs: 15000,
+        updatedAt: Date.now(),
+      }),
+      'utf8'
+    );
+    const fallbackRes = runHealth(['--strict'], {
+      ANTIFAN_DATA_ROOT: fx.dataRoot,
+      ANTIFAN_CONFIG_DIR: fx.configDir,
+      LEADER_JOBS_ROOT: fx.jobsRoot,
+      LEADER_RUNS_DIR: fx.runsDir,
+      ANTIFAN_SPAWN_PROBE_TEST_OVERRIDE: JSON.stringify({ freeMb: 8192, commitFreeMb: 8192, cpuPct: 10, lagMs: 5 }),
+    });
+    assert.equal(fallbackRes.status, 0);
+    assert.ok(!fallbackRes.stdout.includes('secret-cut-off'));
+    const fallbackBody = JSON.parse(fallbackRes.stdout.trim());
+    assert.equal(fallbackBody.bridge.ok, true);
+    assert.equal(fallbackBody.bridge.port, 49998);
   } finally {
     fs.rmSync(fx.base, { recursive: true, force: true });
   }
