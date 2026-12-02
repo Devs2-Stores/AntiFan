@@ -9059,7 +9059,17 @@ function buildTriageRow(s) {
     e.stopPropagation();
     showCapsulePicker(s.id, assign, { newFromFolder: true });
   };
-  row.append(name, path, state, assign);
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'terminal-triage-close';
+  close.innerHTML = '<svg width="8" height="8" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="2" y1="2" x2="10" y2="10"/><line x1="10" y1="2" x2="2" y2="10"/></svg>';
+  close.title = 'Đóng terminal';
+  close.setAttribute('aria-label', 'Đóng terminal');
+  close.onclick = (e) => {
+    e.stopPropagation();
+    api?.closeTerminal?.(s.id);
+  };
+  row.append(name, path, state, assign, close);
   // The row itself opens the terminal; only the button is its own action.
   row.onclick = () => {
     try { api?.switchTerminal?.(s.id); } catch {}

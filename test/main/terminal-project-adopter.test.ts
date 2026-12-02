@@ -63,6 +63,18 @@ describe('terminal project adopter', () => {
     assert.match(stamps[0]!.ownerKey, /^project:project-/);
   });
 
+  it('reports the adoption outcome: create for a new project, existing for an ancestor, none when already owned', async () => {
+    const fresh = makeAdopter({ cwd: 'E:\\Work\\apps\\Fresh' });
+    assert.deepEqual(await fresh.adopt('term-outcome-create'), {
+      projectId: 'project-00000000-0000-4000-8000-0000000000b2',
+      source: 'create',
+    });
+    const ancestor = makeAdopter({ cwd: 'E:\\Work\\themes\\Lux Shoes\\Haravan' });
+    assert.deepEqual(await ancestor.adopt('term-outcome-existing'), { projectId: LUX.projectId, source: 'existing' });
+    const owned = makeAdopter({ cwd: 'E:\\Work\\apps\\Fresh', ownerKeys: { 'term-outcome-owned': `project:${LUX.projectId}` } });
+    assert.equal(await owned.adopt('term-outcome-owned'), undefined);
+  });
+
   it('never touches a terminal that already names a project', async () => {
     const { adopt, stamps, created } = makeAdopter({
       cwd: 'E:\\Work\\apps\\Fresh',
