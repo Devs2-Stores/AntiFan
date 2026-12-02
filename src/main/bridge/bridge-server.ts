@@ -282,17 +282,6 @@ export interface BridgeStatusAnswer extends AntiFanBridgeStatus {
   activeTabRefusal?: string;
 }
 
-export interface ProjectAppearanceSetterResult {
-  status: string;
-  projectId: string;
-  color?: string;
-  starred?: boolean;
-  orcaTarget?: string;
-  appearance?: { color?: string; starred?: boolean; orcaTarget?: string };
-  reason?: string;
-  error?: string;
-}
-
 /**
  * What a mint routing decision is made from. `boundTabId` is the tab an operation is
  * attributed to (an attachment's browser target, or the attributed surface for tab
@@ -329,33 +318,6 @@ export interface BridgeMintTargetResolution {
 
 export type BridgeMintHostResolver = (opts: BridgeMintTargetRequest) => Promise<BridgeMintTargetResolution | undefined>;
 
-const LEGACY_TERMINAL_RPC_METHODS = new Set([
-  'toggleSidebar',
-  'antifan.toggleSidebar',
-  'terminalInput',
-  'antifan.terminalInput',
-  'terminalSendKey',
-  'antifan.terminalSendKey',
-  'terminalListSessions',
-  'antifan.terminalListSessions',
-  'getTerminalSessions',
-  'antifan.getTerminalSessions',
-  'terminalGetFullBuffer',
-  'antifan.terminalGetFullBuffer',
-  'terminalSwitchSession',
-  'antifan.terminalSwitchSession',
-  'terminalNewSession',
-  'antifan.terminalNewSession',
-  'terminalCloseSession',
-  'antifan.terminalCloseSession',
-  'terminalRenameSession',
-  'antifan.terminalRenameSession',
-  'terminalRestart',
-  'antifan.terminalRestart',
-  'terminalResize',
-  'antifan.terminalResize',
-]);
-
 export class BridgeServer {
   private static instance: BridgeServer | null = null;
   private wss: WebSocketServer | null = null;
@@ -383,7 +345,6 @@ export class BridgeServer {
   private readonly runtimeBindingProvider?: () => RuntimeBinding;
   private readonly attachmentRegistry?: AttachmentRegistry;
   private controlPlaneRuntime?: ControlPlaneRuntime;
-  private terminalDisabled = false;
   private readonly clientCongestion: WeakMap<WebSocket, BridgeCongestionState> = new WeakMap();
   private drainTimer: NodeJS.Timeout | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
@@ -505,9 +466,6 @@ export class BridgeServer {
     this.controlPlaneRuntime = controlPlane;
     this.wireAttachmentTabUrlResolver();
   }
-  public setTerminalDisabled(disabled: boolean): void {
-    this.terminalDisabled = disabled;
-  }
   public setCloseAdmission(admission?: PageCloseAdmission): void {
     this.closeAdmission = admission;
   }
@@ -548,11 +506,6 @@ export class BridgeServer {
     if (this.agentTerminalHold) return this.agentTerminalHold(terminalId);
     if (typeof this.tabHost.getTerminalAgentAffinity !== 'function') return false;
     return this.tabHost.getTerminalAgentAffinity(terminalId)?.status === 'alive';
-  }
-
-  private projectAppearanceSetter?: (payload: unknown) => ProjectAppearanceSetterResult;
-  public setProjectAppearanceSetter(fn?: (payload: unknown) => ProjectAppearanceSetterResult): void {
-    this.projectAppearanceSetter = typeof fn === 'function' ? fn : undefined;
   }
 
   private getLiveTabUrl(tabId?: string, host?: NativeTabHost): string | undefined {
@@ -2768,20 +2721,6 @@ export class BridgeServer {
         }
       }
 
-      if (this.terminalDisabled && LEGACY_TERMINAL_RPC_METHODS.has(method)) {
-        const isToggle = method === 'toggleSidebar' || method === 'antifan.toggleSidebar';
-        respond(
-          false,
-          {
-            code: 'TERMINAL_DISABLED',
-            ...(isToggle ? { isOpen: false } : {}),
-            message: 'Terminal manager is disabled (--no-terminal / ANTIFAN_NO_TERMINAL=1)',
-          },
-          'TERMINAL_DISABLED: Terminal manager is disabled (--no-terminal / ANTIFAN_NO_TERMINAL=1)',
-        );
-        return;
-      }
-
       switch (method) {
         case 'antifan.capability.dispatch': {
           if (!this.capabilityTransport) {
@@ -4153,47 +4092,6 @@ export class BridgeServer {
             paneId: p.paneId,
           });
           respond(ok, { highlighted: ok });
-          break;
-        }
-
-        case 'project.setAppearance':
-        case 'antifan.project.setAppearance': {
-          if (!this.projectAppearanceSetter) {
-            respond(
-              false,
-              { code: 'CAPABILITY_NOT_FOUND', message: 'Project appearance setter is not configured' },
-              'CAPABILITY_NOT_FOUND: Project appearance setter is not configured'
-            );
-            break;
-          }
-          if (!params || typeof params !== 'object' || Array.isArray(params)) {
-            respond(
-              false,
-              { code: 'INVALID_ARGUMENT', message: 'Project appearance payload must be an object' },
-              'INVALID_ARGUMENT: Project appearance payload must be an object'
-            );
-            break;
-          }
-          const result = this.projectAppearanceSetter(p);
-          if (result.status === 'UPDATED' || result.status === 'OK' || result.status === 'saved') {
-            respond(true, result);
-          } else if (result.status === 'UNKNOWN_PROJECT') {
-            const errMsg = result.error || `UNKNOWN_PROJECT: Project not found: ${result.projectId}`;
-            respond(false, { code: 'UNKNOWN_PROJECT', projectId: result.projectId, status: result.status }, errMsg);
-          } else {
-            const code = result.reason || 'APPEARANCE_REFUSED';
-            const errMsg = result.error || `${code}: Project appearance update failed for '${result.projectId}'`;
-            respond(
-              false,
-              {
-                code,
-                projectId: result.projectId,
-                status: result.status,
-                ...(result.reason ? { reason: result.reason } : {}),
-              },
-              errMsg
-            );
-          }
           break;
         }
 

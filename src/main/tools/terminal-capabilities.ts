@@ -994,7 +994,6 @@ async function findIdleOwnTerminal(
 
 /** What a test may substitute for the production wiring of {@link registerTerminalCapabilities}. */
 export interface TerminalCapabilityDeps {
-  disabled?: boolean;
   /** Time a worker's `hrv theme info -j` probe may take inside `terminal.write` (default 7 s, inside the call's 10 s execution budget). */
   probeTimeoutMs?: number;
   /** Staged-versus-running daemon bundle comparison reported by `terminal.list` (default: the spawner's). */
@@ -1017,26 +1016,12 @@ export interface TerminalCapabilityDeps {
  */
 const WORKER_PROBE_TIMEOUT_MS = 7_000;
 
-function assertTerminalEnabled(disabled: boolean, capability: string): void {
-  if (!disabled) return;
-  throw new CapabilityError(
-    'TERMINAL_DISABLED',
-    `TERMINAL_DISABLED: ${capability} is unavailable because AntiFan is running in no-terminal mode (--no-terminal / ANTIFAN_NO_TERMINAL=1).`,
-    {
-      capability,
-      retryable: false,
-      recovery: 'Restart AntiFan without --no-terminal and without ANTIFAN_NO_TERMINAL=1 to re-enable terminal capabilities.',
-    },
-  );
-}
-
 export function registerTerminalCapabilities(
   catalogue: CapabilityCatalogue,
   terminal: TerminalManager,
   ownership?: TerminalOwnershipPort,
   deps: TerminalCapabilityDeps = {}
 ): void {
-  const terminalDisabled = deps.disabled === true;
   const workerProbeTimeoutMs = deps.probeTimeoutMs ?? WORKER_PROBE_TIMEOUT_MS;
   const workerInputGate = new WorkerTerminalInputGate({ probeTimeoutMs: workerProbeTimeoutMs });
   const daemonStatus = deps.daemonStatus ?? daemonVersionStatus;
@@ -1083,7 +1068,6 @@ export function registerTerminalCapabilities(
       rawParams: { sessionId: string; input?: string; message?: string; key?: string; keys?: string[]; force?: boolean; shell?: boolean; deliveryWaitMs?: number },
       context?: CapabilityRequestContext | AuthenticatedCapabilityContext
     ) => {
-      assertTerminalEnabled(terminalDisabled, 'terminal.write');
       if (!rawParams.sessionId || typeof rawParams.sessionId !== 'string') {
         throw new CapabilityError('INVALID_ARGUMENT', 'sessionId is required');
       }
@@ -1317,7 +1301,6 @@ export function registerTerminalCapabilities(
       params: { sessionId: string; cols: number; rows: number },
       context?: CapabilityRequestContext | AuthenticatedCapabilityContext
     ) => {
-      assertTerminalEnabled(terminalDisabled, 'terminal.resize');
       if (!params.sessionId || typeof params.sessionId !== 'string') {
         throw new CapabilityError('INVALID_ARGUMENT', 'sessionId is required');
       }
@@ -1366,7 +1349,6 @@ export function registerTerminalCapabilities(
       params: TerminalWaitParams,
       context?: CapabilityRequestContext | AuthenticatedCapabilityContext
     ) => {
-      assertTerminalEnabled(terminalDisabled, 'terminal.wait');
       const signal = context && 'signal' in context ? context.signal : undefined;
       const scope = resolveTerminalCallerScope(ownership, context);
       const rawIds = params.sessionIds;
@@ -1455,7 +1437,6 @@ export function registerTerminalCapabilities(
       params: { paged?: boolean; includeBuffer?: boolean },
       context?: CapabilityRequestContext | AuthenticatedCapabilityContext
     ) => {
-      assertTerminalEnabled(terminalDisabled, 'terminal.list');
       const sessions = terminal.listSessions(params.paged ?? true);
       const scope = resolveTerminalCallerScope(ownership, context);
       const dropBuffer = params.includeBuffer === false;
@@ -1600,9 +1581,7 @@ export function registerTerminalCapabilities(
     execute: (
       params: { cwd?: string; name?: string; capsuleId?: string; parentId?: string; initialCols?: number; initialRows?: number; reuse?: boolean },
       context?: CapabilityRequestContext | AuthenticatedCapabilityContext
-    ) => {
-      assertTerminalEnabled(terminalDisabled, 'terminal.create');
-      return serializeCreatePerTab(context, async () => {
+    ) => serializeCreatePerTab(context, async () => {
       // Scope is resolved BEFORE a shell exists: a pane minted for a caller that cannot be attributed
       // to a home terminal would be an ownerless terminal inside the shared namespace.
       const scope = resolveTerminalCallerScope(ownership, context);
@@ -1718,8 +1697,7 @@ export function registerTerminalCapabilities(
         }
       }
       return { sessionId: id, ownerBound: true };
-    });
-    },
+    }),
   });
 
   catalogue.register<{ sessionId: string; isSplit?: boolean; removeMintedProject?: boolean }, { closed: boolean; projectRemoval?: TerminalProjectRemoval }>({
@@ -1755,7 +1733,6 @@ export function registerTerminalCapabilities(
       params: { sessionId: string; isSplit?: boolean; removeMintedProject?: boolean },
       context?: CapabilityRequestContext | AuthenticatedCapabilityContext
     ) => {
-      assertTerminalEnabled(terminalDisabled, 'terminal.close');
       if (!params.sessionId || typeof params.sessionId !== 'string') {
         throw new CapabilityError('INVALID_ARGUMENT', 'sessionId is required');
       }

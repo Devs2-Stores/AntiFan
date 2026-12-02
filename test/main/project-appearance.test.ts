@@ -109,28 +109,4 @@ describe('Project appearance', () => {
     assert.strictEqual(retried.status, 'REMOVED');
     assert.deepStrictEqual(new ProjectPreferences(prefsFile).get(PROJECT_FAIL), {});
   });
-
-  it('sets, rejects invalid, and clears orcaTarget through setProjectAppearanceEntry', () => {
-    const projectOrca = 'project-00000000-0000-4000-8000-0000000000e3';
-    const workspaceOrca = 'workspace-00000000-0000-4000-8000-0000000000e3';
-    const orcaDir = path.join(tmpDir, 'ws-orca');
-    fs.mkdirSync(orcaDir, { recursive: true });
-    projectRegistry.ensureInitialWorkspace(projectOrca, workspaceOrca, orcaDir, tmpDir);
-    const saved = setProjectAppearanceEntry({ projectId: projectOrca, orcaTarget: 'orca_session_id:test-session' });
-    assert.deepStrictEqual(saved, {
-      status: 'UPDATED',
-      projectId: projectOrca,
-      orcaTarget: 'orca_session_id:test-session',
-    });
-    assert.strictEqual(projectRegistry.getProject(projectOrca).orcaTarget, 'orca_session_id:test-session');
-
-    assert.strictEqual(setProjectAppearanceEntry({ projectId: projectOrca, orcaTarget: 'has space' }).status, 'FAILED');
-    assert.strictEqual(setProjectAppearanceEntry({ projectId: projectOrca, orcaTarget: '-bad' }).status, 'FAILED');
-    assert.strictEqual(setProjectAppearanceEntry({ projectId: projectOrca, orcaTarget: 99 as unknown as string }).status, 'FAILED');
-    assert.strictEqual(projectRegistry.getProject(projectOrca).orcaTarget, 'orca_session_id:test-session');
-
-    const cleared = setProjectAppearanceEntry({ projectId: projectOrca, orcaTarget: null });
-    assert.deepStrictEqual(cleared, { status: 'UPDATED', projectId: projectOrca });
-    assert.strictEqual(projectRegistry.getProject(projectOrca).orcaTarget, undefined);
-  });
 });

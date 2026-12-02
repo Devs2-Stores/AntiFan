@@ -143,7 +143,6 @@ export interface ProjectRecord {
   /** Project-level appearance shared by the picker and the Terminal Manager; absent when never set. */
   color?: string;
   starred?: boolean;
-  orcaTarget?: string;
 }
 
 export interface WorkspaceRecord {
@@ -780,7 +779,6 @@ export type CapabilityErrorCode =
   | 'TERMINAL_FORBIDDEN'
   | 'TERMINAL_BUSY'
   | 'TERMINAL_LIMIT'
-  | 'TERMINAL_DISABLED'
   | 'OMP_NOT_RUNNING'
   | 'TERMINAL_SCOPE_UNRESOLVED'
   | 'USER_VISIBLE_OPERATION_FORBIDDEN'

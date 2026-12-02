@@ -84,14 +84,6 @@ export interface ElementRect {
   height: number;
 }
 
-export interface AnnotationDispatchOutcome {
-  ok: boolean;
-  channel: 'terminal' | 'orca' | 'none';
-  target?: string;
-  code?: string;
-  error?: string;
-}
-
 export interface AntiFanPickedElement {
   tag: string;
   id?: string;
@@ -122,7 +114,6 @@ export interface AntiFanPickedElement {
    * but the prompt is never typed into the terminal.
    */
   copyOnly?: boolean;
-  dispatchOutcome?: AnnotationDispatchOutcome;
 }
 
 export interface ChatToolCall {
@@ -554,7 +545,6 @@ export interface ProjectOpenListCandidate {
   /** Project-level appearance, from the durable per-project store; absent when never set. */
   color?: string;
   starred?: boolean;
-  orcaTarget?: string;
 }
 
 /** One stored project record reconciled against live state; independent of picker actionability. */
@@ -568,7 +558,6 @@ export interface ProjectStoredStatus {
   /** Saved accent colour, if the user set one. */
   color?: string;
   starred?: boolean;
-  orcaTarget?: string;
 }
 
 /** Answer to `PROJECT_LIST`. */
@@ -623,12 +612,11 @@ export interface ProjectAppearanceRequest {
   projectId: string;
   color?: string | null;
   starred?: boolean;
-  orcaTarget?: string | null;
 }
 
 /** `PROJECT_SET_APPEARANCE` result: the appearance now stored, or a refusal. */
 export type ProjectAppearanceResult =
-  | { status: 'UPDATED'; projectId: string; color?: string; starred?: boolean; orcaTarget?: string }
+  | { status: 'UPDATED'; projectId: string; color?: string; starred?: boolean }
   | { status: 'UNKNOWN_PROJECT'; projectId: string }
   | { status: 'FAILED'; projectId: string; reason: string };
 

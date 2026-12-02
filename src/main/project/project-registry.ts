@@ -82,12 +82,11 @@ export class ProjectRegistry {
 
   private withStoredAppearance(record: ProjectRecord): ProjectRecord {
     if (!this.appearanceStore) return record;
-    const { color, starred, orcaTarget, ...rest } = record;
+    const { color, starred, ...rest } = record;
     const stored = this.appearanceStore.get(record.id);
     const next: ProjectRecord = { ...rest };
     if (stored.color) next.color = stored.color;
     if (stored.starred) next.starred = true;
-    if (stored.orcaTarget) next.orcaTarget = stored.orcaTarget;
     return next;
   }
 

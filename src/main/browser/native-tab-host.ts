@@ -69,7 +69,6 @@ import { LocalCredentialVault, resolveSenderFrameOrigin } from './local-credenti
 import { HaravanUploader } from './haravan-uploader';
 import type { ActionSequenceParams, ActionSequenceResult, NavigationWaitOptions, NavigationWaitUntil } from './tab-automation-host';
 import { TerminalManager, DEFAULT_TERMINAL_CAPSULE_ID, agentTerminalOwnerKey, workspaceTerminalProvenance, selectAnnotationTargets, selectAnnotationPickerRows, type SessionSummary, type TerminalDiagnosticsReport, type TerminalManagerStats, type TerminalSessionStateProjection } from './terminal-manager';
-import { TERMINAL_DISABLED_NOTICE } from './disabled-terminal-manager';
 import { writeFullPageCapture } from './full-page-capture-file';
 import { buildVSCodeFileUrl, buildVSCodeLaunchArgs, isSystemAppDocument, normalizePreviewPath, readFilePreview } from './file-preview-reader';
 import { checkForUpdatesAndRestart } from './app-menu';
@@ -1385,8 +1384,6 @@ export class NativeTabHost extends EventEmitter {
   private windowWorkspaceAffiliation: WindowWorkspaceAffiliation | null = null;
   /** See `setOpenTerminalManagerHandler`. */
   private openTerminalManagerHandler: (() => void) | null = null;
-  private readonly terminalDisabled: boolean;
-  private readonly notifyTerminalDisabled: ((window: BrowserWindow | null) => void) | null;
   /**
    * Canonical folder facts per input path spelling — `folderKey`/`folderLabel` are stamped on
    * every session row of every window's projection, so each realpath the stamping needs is
@@ -1880,9 +1877,6 @@ export class NativeTabHost extends EventEmitter {
         visibleTerminalSessions: () => this.visibleTerminalSessions(),
         resolveTargetWorkspace: (targetSessionId, tabUrl) => this.resolveTargetWorkspace(targetSessionId, tabUrl),
         resolveAnnotationWorkspace: (targetSessionId, tabUrl) => this.resolveAnnotationWorkspace(targetSessionId, tabUrl),
-        resolveProjectOrcaTarget: () => this.resolveWindowOrcaTarget(),
-        resolveProjectWorkspace: () => this.resolveWindowWorkspaceRoot(),
-        resolveProjectCapsuleBrief: () => this.resolveWindowCapsuleBrief(),
         windowActiveSessionId: () => this.windowActiveSessionId(),
         getDiagnostics: (tabId, level) => (this.diagnosticsManager && typeof this.diagnosticsManager.getDiagnostics === 'function') ? this.diagnosticsManager.getDiagnostics(tabId, level as any) : null,
         createTab: (url, activate) => this.createTab(url, activate),
@@ -2162,18 +2156,9 @@ export class NativeTabHost extends EventEmitter {
     } catch {}
     return false;
   }
-  constructor(
-    shell: ProjectWindowShell,
-    capsuleManager?: WorkspaceCapsuleManager,
-    options?: {
-      terminalDisabled?: boolean;
-      notifyTerminalDisabled?: (window: BrowserWindow | null) => void;
-    },
-  ) {
+  constructor(shell: ProjectWindowShell, capsuleManager?: WorkspaceCapsuleManager) {
     super();
     this.shell = shell;
-    this.terminalDisabled = options?.terminalDisabled === true;
-    this.notifyTerminalDisabled = typeof options?.notifyTerminalDisabled === 'function' ? options.notifyTerminalDisabled : null;
     tabShareGrants.setJournal((event, fields) => recordLifecycleEvent(event, fields));
     const stateDir = app ? app.getPath('userData') : StorageLocations.getConfigDir();
     this.terminalWindowStateManager = new WindowStateManager(stateDir, 900, 600, 'terminal-popout-window-state.json');
@@ -2193,7 +2178,7 @@ export class NativeTabHost extends EventEmitter {
         this.restoreMutedSites(data.mutedSites);
         // The Terminal Manager's sidebar is the whole window and never closes (the shell is born
         // open); a persisted "closed" from a project window must not shrink it to 0x0.
-        if (typeof data.isSidebarOpen === 'boolean' && !this.terminalDisabled && !this.shell.isTerminalOnly()) {
+        if (typeof data.isSidebarOpen === 'boolean' && !this.shell.isTerminalOnly()) {
           this.shell.isSidebarOpen = data.isSidebarOpen;
         }
         if (typeof data.sidebarWidth === 'number' && data.sidebarWidth >= 260 && data.sidebarWidth <= 850) {
@@ -2204,7 +2189,7 @@ export class NativeTabHost extends EventEmitter {
       } catch {}
     } else {
       const activeCapsule = this.capsuleManager.getActive();
-      if (typeof activeCapsule?.state?.sidebarOpen === 'boolean' && !this.terminalDisabled && !this.shell.isTerminalOnly()) {
+      if (typeof activeCapsule?.state?.sidebarOpen === 'boolean' && !this.shell.isTerminalOnly()) {
         this.shell.isSidebarOpen = activeCapsule.state.sidebarOpen;
       }
       if (typeof activeCapsule?.state?.sidebarWidth === 'number' && activeCapsule.state.sidebarWidth >= 260 && activeCapsule.state.sidebarWidth <= 850) {
@@ -2263,9 +2248,7 @@ export class NativeTabHost extends EventEmitter {
     // by dispose. The timer is unref'd — it never keeps the process alive.
     this.ensureHibernationSweep();
 
-    if (!this.terminalDisabled) {
-      this.setupTerminalSubscriptions();
-    }
+    this.setupTerminalSubscriptions();
     this.setupVaultIpc();
     installChromeIpcOnce(NativeTabHost.CHROME_ROUTES);
     this.setupGlobalShortcutsOnView(this.shell.toolbarView?.webContents);
@@ -3402,7 +3385,6 @@ export class NativeTabHost extends EventEmitter {
     channel: TERMINAL_CHANNELS.START,
     surface: ['sidebar', 'terminalPopout'],
     run: ({ host }, event, args) => {
-      if (host.isTerminalDisabled()) return false;
       const cwd = typeof args[0] === 'string' ? args[0] : undefined;
       const senderInfo = host.findTabByWebContents(event?.sender);
       const isAgent = senderInfo && (senderInfo.tab.state.ephemeral === true || senderInfo.tabId === host.automationTabId);
@@ -5613,35 +5595,7 @@ export class NativeTabHost extends EventEmitter {
     return !this.isTerminalOnlyWindow();
   }
 
-  public isTerminalDisabled(): boolean {
-    return this.terminalDisabled;
-  }
-
-  public toggleSidebar(options?: { silent?: boolean }): boolean {
-    if (this.terminalDisabled) {
-      this.shell.isSidebarOpen = false;
-      if (!options?.silent) {
-        if (this.notifyTerminalDisabled) {
-          this.notifyTerminalDisabled(this.shell.window);
-        } else {
-          const messageOpts = {
-            type: 'info' as const,
-            title: TERMINAL_DISABLED_NOTICE.title,
-            message: TERMINAL_DISABLED_NOTICE.message,
-            detail: TERMINAL_DISABLED_NOTICE.detail,
-            buttons: [...TERMINAL_DISABLED_NOTICE.buttons],
-            defaultId: 0,
-            cancelId: 0,
-            noLink: true,
-          };
-          const promise = this.shell.window && !this.shell.window.isDestroyed()
-            ? dialog.showMessageBox(this.shell.window, messageOpts)
-            : dialog.showMessageBox(messageOpts);
-          void promise.catch(() => undefined);
-        }
-      }
-      return false;
-    }
+  public toggleSidebar(): boolean {
     // The Terminal Manager's sidebar is the whole window; closing it would leave nothing.
     if (this.isTerminalOnlyWindow()) return true;
     this.shell.isSidebarOpen = !this.shell.isSidebarOpen;
@@ -15592,31 +15546,6 @@ export class NativeTabHost extends EventEmitter {
     this.projectAssignmentResolver = typeof resolver === 'function' ? resolver : null;
   }
 
-  private projectOrcaTargetResolver: ((projectId: string) => string | undefined) | null = null;
-
-  public setProjectOrcaTargetResolver(resolver: ((projectId: string) => string | undefined) | null): void {
-    this.projectOrcaTargetResolver = typeof resolver === 'function' ? resolver : null;
-  }
-
-  public resolveWindowOrcaTarget(): string | undefined {
-    const owner = parseOwnerKey(this.windowOwnerKey());
-    if (owner.kind !== 'project' || !this.projectOrcaTargetResolver) return undefined;
-    try {
-      const target = this.projectOrcaTargetResolver(owner.projectId);
-      const trimmed = typeof target === 'string' ? target.trim() : '';
-      return trimmed || undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
-  public resolveWindowCapsuleBrief(): CapsuleBrief | undefined {
-    const capsuleId = this.windowWorkspaceAffiliation?.capsuleId;
-    if (!capsuleId || !this.capsuleManager) return undefined;
-    const res = this.capsuleManager.getBrief(capsuleId);
-    return res.ok && res.brief ? res.brief : undefined;
-  }
-
   /**
    * Main's resolver for execution backends. Enables control plane runs to resolve
    * their execution backend instance for cancellation.
@@ -15774,7 +15703,7 @@ export class NativeTabHost extends EventEmitter {
   private terminalsStarted = false;
 
   public armThemeSyncAutostart(): void {
-    if (this.terminalDisabled || this.themeSyncAutostart !== 'idle') return;
+    if (this.themeSyncAutostart !== 'idle') return;
     this.themeSyncAutostart = 'armed';
     this.runThemeSyncAutostartWhenReady();
   }
@@ -15785,7 +15714,6 @@ export class NativeTabHost extends EventEmitter {
    * start in the process, so its own first terminal can arrive later, from a new-session.
    */
   public noteTerminalsStarted(): void {
-    if (this.terminalDisabled) return;
     this.terminalsStarted = true;
     this.runThemeSyncAutostartWhenReady();
   }
@@ -16459,7 +16387,7 @@ export class NativeTabHost extends EventEmitter {
       if (typeof document.sidebarWidth === 'number' && document.sidebarWidth >= 260 && document.sidebarWidth <= 850) {
         this.shell.sidebarWidth = document.sidebarWidth;
       }
-      if (typeof document.isSidebarOpen === 'boolean' && !this.terminalDisabled && !this.isTerminalOnlyWindow()) {
+      if (typeof document.isSidebarOpen === 'boolean' && !this.isTerminalOnlyWindow()) {
         this.shell.isSidebarOpen = document.isSidebarOpen;
       }
       if (document.activeChromeProfileId) {
@@ -17627,9 +17555,7 @@ export class NativeTabHost extends EventEmitter {
 
   public reloadWindow(): void {
     this.persistTabs();
-    if (!this.terminalDisabled) {
-      TerminalManager.getInstance().persistSync();
-    }
+    TerminalManager.getInstance().persistSync();
     if (this.shell.toolbarView && !this.shell.toolbarView.webContents.isDestroyed()) {
       this.shell.toolbarView.webContents.reload();
     }

@@ -62,7 +62,7 @@ async function callWsRpc(
   });
 }
 
-describe('ProjectPreferences live sync & Bridge setAppearance RPC', () => {
+describe('ProjectPreferences live sync & Bridge tab URL capture', () => {
   let dir: string;
   let prefsFile: string;
 
@@ -82,41 +82,33 @@ describe('ProjectPreferences live sync & Bridge setAppearance RPC', () => {
     const externalPayload = {
       version: 1,
       projects: {
-        [P1]: { color: '#112233', orcaTarget: 'orca_session_id:external-1' },
-        [P2]: { starred: true, orcaTarget: 'orca_session_id:external-2' },
+        [P1]: { color: '#445566' },
+        [P2]: { starred: true },
       },
     };
     fs.writeFileSync(prefsFile, JSON.stringify(externalPayload), 'utf8');
     const bumpedTime = new Date(Date.now() + 5_000);
     fs.utimesSync(prefsFile, bumpedTime, bumpedTime);
 
-    assert.deepEqual(prefs.get(P1), { color: '#112233', orcaTarget: 'orca_session_id:external-1' });
+    assert.deepEqual(prefs.get(P1), { color: '#445566' });
     assert.deepEqual(prefs.list(), {
-      [P1]: { color: '#112233', orcaTarget: 'orca_session_id:external-1' },
-      [P2]: { starred: true, orcaTarget: 'orca_session_id:external-2' },
+      [P1]: { color: '#445566' },
+      [P2]: { starred: true },
     });
 
-    // Updating another field in RAM must preserve external orcaTarget on disk.
-    assert.deepEqual(prefs.set(P1, { starred: true }), {
-      color: '#112233',
-      starred: true,
-      orcaTarget: 'orca_session_id:external-1',
-    });
+    // Updating another field in RAM must preserve the external color and the other project on disk.
+    assert.deepEqual(prefs.set(P1, { starred: true }), { color: '#445566', starred: true });
     const onDisk = JSON.parse(fs.readFileSync(prefsFile, 'utf8')) as {
-      projects: Record<string, { color?: string; starred?: boolean; orcaTarget?: string }>;
+      projects: Record<string, { color?: string; starred?: boolean }>;
     };
-    assert.equal(onDisk.projects[P1]?.orcaTarget, 'orca_session_id:external-1');
-    assert.equal(onDisk.projects[P2]?.orcaTarget, 'orca_session_id:external-2');
+    assert.equal(onDisk.projects[P1]?.color, '#445566');
+    assert.equal(onDisk.projects[P2]?.starred, true);
 
     // Corrupt external write must not crash or wipe existing valid RAM state.
     fs.writeFileSync(prefsFile, '{corrupt json', 'utf8');
     const bumpedAgain = new Date(Date.now() + 10_000);
     fs.utimesSync(prefsFile, bumpedAgain, bumpedAgain);
-    assert.deepEqual(prefs.get(P1), {
-      color: '#112233',
-      starred: true,
-      orcaTarget: 'orca_session_id:external-1',
-    });
+    assert.deepEqual(prefs.get(P1), { color: '#445566', starred: true });
   });
 
   it('ProjectRegistry.getProject and listProjects reflect external disk updates via attached store', () => {
@@ -127,125 +119,14 @@ describe('ProjectPreferences live sync & Bridge setAppearance RPC', () => {
 
     fs.writeFileSync(
       prefsFile,
-      JSON.stringify({ version: 1, projects: { [project.id]: { orcaTarget: 'orca_session_id:disk-sync' } } }),
+      JSON.stringify({ version: 1, projects: { [project.id]: { color: '#778899' } } }),
       'utf8'
     );
     const bumpedTime = new Date(Date.now() + 5_000);
     fs.utimesSync(prefsFile, bumpedTime, bumpedTime);
 
-    assert.equal(registry.getProject(project.id).orcaTarget, 'orca_session_id:disk-sync');
-    assert.equal(registry.listProjects().find((p) => p.id === project.id)?.orcaTarget, 'orca_session_id:disk-sync');
-  });
-
-  it('BridgeServer exposes authenticated antifan.project.setAppearance RPC and enforces auth and errors', async () => {
-    const prefs = new ProjectPreferences(prefsFile);
-    const registry = new ProjectRegistry();
-    registry.attachAppearanceStore(prefs);
-    const project = registry.createProject('RpcProject', dir);
-    const runtime = new ControlPlaneRuntime({
-      projectId: project.id,
-      workspaceId: makeControlPlaneId('workspace'),
-      dataRoot: dir,
-      projects: registry,
-    });
-
-    const server = new BridgeServer(createStubTabHost(), 0, false, undefined, undefined, runtime.runs.attachments, '127.0.0.1', runtime);
-    const port = await server.start();
-    const ws = new WebSocket(`ws://127.0.0.1:${port}`, {
-      headers: { Authorization: `Bearer ${server.getToken()}` },
-    });
-    await new Promise<void>((resolve, reject) => {
-      ws.once('open', () => resolve());
-      ws.once('error', reject);
-    });
-
-    try {
-      // 1. Unconfigured setter fails with CAPABILITY_NOT_FOUND.
-      const unconfigured = await callWsRpc(ws, 'rpc-unconf', 'antifan.project.setAppearance', {
-        projectId: project.id,
-        orcaTarget: 'orca_session_id:1',
-      });
-      assert.equal(unconfigured.success, false);
-      assert.equal(unconfigured.data?.code, 'CAPABILITY_NOT_FOUND');
-
-      // Wire setter backed by registry + prefs.
-      server.setProjectAppearanceSetter((payload) => {
-        const body = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : {};
-        const targetProjectId = typeof body.projectId === 'string' ? body.projectId.trim() : '';
-        const known = registry.listProjects().some((p) => p.id === targetProjectId);
-        if (!known) return { status: 'UNKNOWN_PROJECT', projectId: targetProjectId };
-        const updated = registry.setProjectAppearance(targetProjectId, {
-          ...(body.color !== undefined ? { color: body.color as string | null } : {}),
-          ...(body.starred !== undefined ? { starred: body.starred as boolean } : {}),
-          ...(body.orcaTarget !== undefined ? { orcaTarget: body.orcaTarget as string | null } : {}),
-        });
-        if (!updated) return { status: 'FAILED', projectId: targetProjectId, reason: 'APPEARANCE_REFUSED' };
-        return {
-          status: 'UPDATED',
-          projectId: targetProjectId,
-          ...(updated.color ? { color: updated.color } : {}),
-          ...(updated.starred ? { starred: true } : {}),
-          ...(updated.orcaTarget ? { orcaTarget: updated.orcaTarget } : {}),
-        };
-      });
-
-      // 2. Valid update succeeds and persists to RAM + disk.
-      const saved = await callWsRpc(ws, 'rpc-save', 'antifan.project.setAppearance', {
-        projectId: project.id,
-        orcaTarget: 'orca_session_id:bridge-live',
-      });
-      assert.equal(saved.success, true);
-      assert.equal(saved.data?.status, 'UPDATED');
-      assert.equal(saved.data?.orcaTarget, 'orca_session_id:bridge-live');
-      assert.equal(registry.getProject(project.id).orcaTarget, 'orca_session_id:bridge-live');
-      assert.equal(new ProjectPreferences(prefsFile).get(project.id).orcaTarget, 'orca_session_id:bridge-live');
-
-      // 3. Alias project.setAppearance clears orcaTarget cleanly.
-      const cleared = await callWsRpc(ws, 'rpc-clear', 'project.setAppearance', {
-        projectId: project.id,
-        orcaTarget: null,
-      });
-      assert.equal(cleared.success, true);
-      assert.equal(registry.getProject(project.id).orcaTarget, undefined);
-
-      // 4. Invalid payload and unknown project return structured errors.
-      const badPayload = await callWsRpc(ws, 'rpc-bad', 'antifan.project.setAppearance', 'not-an-object');
-      assert.equal(badPayload.success, false);
-      assert.equal(badPayload.data?.code, 'INVALID_ARGUMENT');
-
-      const unknownProj = await callWsRpc(ws, 'rpc-unknown', 'antifan.project.setAppearance', {
-        projectId: P2,
-        orcaTarget: 'orca_session_id:nope',
-      });
-      assert.equal(unknownProj.success, false);
-      assert.equal(unknownProj.data?.code, 'UNKNOWN_PROJECT');
-
-      // 5. Attachment-authenticated WS cannot invoke project.setAppearance.
-      const session = await runtime.createCliSession({ ownerPid: process.pid, ttlMs: 30_000 });
-      const attWs = new WebSocket(`ws://127.0.0.1:${port}`, {
-        headers: {
-          Authorization: `Bearer ${session.launch.secret}`,
-          'x-antifan-attachment-secret': session.launch.secret,
-        },
-      });
-      await new Promise<void>((resolve, reject) => {
-        attWs.once('open', () => resolve());
-        attWs.once('error', reject);
-      });
-      try {
-        const forbidden = await callWsRpc(attWs, 'rpc-att-forbidden', 'antifan.project.setAppearance', {
-          projectId: project.id,
-          orcaTarget: 'orca_session_id:hijack',
-        });
-        assert.equal(forbidden.success, false);
-        assert.match(forbidden.error ?? '', /^Forbidden:/);
-      } finally {
-        attWs.close();
-      }
-    } finally {
-      ws.close();
-      server.dispose();
-    }
+    assert.equal(registry.getProject(project.id).color, '#778899');
+    assert.equal(registry.listProjects().find((p) => p.id === project.id)?.color, '#778899');
   });
 
   it('BridgeServer captures live tab URL at pairing exchange and updates browserTarget.url on antifan.navigate', async () => {

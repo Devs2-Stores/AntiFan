@@ -105,31 +105,4 @@ describe('ProjectPreferences', () => {
     assert.equal(a.remove(P1), true);
     assert.deepEqual(new ProjectPreferences(file).get(P1), {});
   });
-
-  it('persists, clears, and validates orcaTarget alongside appearance fields', () => {
-    const a = new ProjectPreferences(file);
-    assert.deepEqual(
-      a.set(P1, { orcaTarget: '  orca_session_id:21449c1e-8c21-4e97-a570-2bccc0db6f95  ' }),
-      { orcaTarget: 'orca_session_id:21449c1e-8c21-4e97-a570-2bccc0db6f95' },
-    );
-    assert.deepEqual(
-      a.set(P2, { orcaTarget: 'term_1234', color: '#112233' }),
-      { orcaTarget: 'term_1234', color: '#112233' },
-    );
-
-    const b = new ProjectPreferences(file);
-    assert.deepEqual(b.get(P1), { orcaTarget: 'orca_session_id:21449c1e-8c21-4e97-a570-2bccc0db6f95' });
-    assert.deepEqual(b.get(P2), { orcaTarget: 'term_1234', color: '#112233' });
-
-    assert.equal(b.set(P1, { orcaTarget: '' }), undefined);
-    assert.equal(b.set(P1, { orcaTarget: '   ' }), undefined);
-    assert.equal(b.set(P1, { orcaTarget: 'bad target' }), undefined);
-    assert.equal(b.set(P1, { orcaTarget: '--flag' }), undefined);
-    assert.equal(b.set(P1, { orcaTarget: 123 as unknown as string }), undefined);
-    assert.deepEqual(b.get(P1), { orcaTarget: 'orca_session_id:21449c1e-8c21-4e97-a570-2bccc0db6f95' });
-
-    assert.deepEqual(b.set(P1, { orcaTarget: null }), {});
-    assert.deepEqual(new ProjectPreferences(file).get(P1), {});
-    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).projects[P1], undefined);
-  });
 });

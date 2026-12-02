@@ -14,21 +14,12 @@ import * as path from 'node:path';
 import { TERMINAL_CATEGORY_COLOR_PATTERN } from '../../shared/contracts';
 import { isControlPlaneId } from '../../shared/control-plane-contracts';
 
-export const ORCA_TARGET_PATTERN = /^[^\s\x00-\x1f\x7f-][^\s\x00-\x1f\x7f]{0,199}$/;
-
-export function isValidOrcaTarget(value: unknown): value is string {
-  if (typeof value !== 'string') return false;
-  const trimmed = value.trim();
-  return trimmed.length > 0 && ORCA_TARGET_PATTERN.test(trimmed);
-}
-
 export interface ProjectAppearance {
   color?: string;
   starred?: boolean;
-  orcaTarget?: string;
 }
 
-export type ProjectAppearancePatch = { color?: string | null; starred?: boolean; orcaTarget?: string | null };
+export type ProjectAppearancePatch = { color?: string | null; starred?: boolean };
 
 /** Hard cap: a store that grows without bound is a leak, not a preference. */
 export const PROJECT_PREFERENCES_MAX = 512;
@@ -47,8 +38,7 @@ function cleanAppearance(value: unknown): ProjectAppearance | undefined {
     out.color = raw.color.toLowerCase();
   }
   if (raw.starred === true) out.starred = true;
-  if (isValidOrcaTarget(raw.orcaTarget)) out.orcaTarget = raw.orcaTarget.trim();
-  return out.color || out.starred || out.orcaTarget ? out : undefined;
+  return out.color || out.starred ? out : undefined;
 }
 
 function sleepSyncMs(ms: number): void {
@@ -153,9 +143,6 @@ export class ProjectPreferences {
       return undefined;
     }
     if (patch.starred !== undefined && typeof patch.starred !== 'boolean') return undefined;
-    if (patch.orcaTarget !== undefined && patch.orcaTarget !== null && !isValidOrcaTarget(patch.orcaTarget)) {
-      return undefined;
-    }
 
     const current = this.entries.get(projectId) ?? {};
     const next: ProjectAppearance = { ...current };
@@ -163,10 +150,8 @@ export class ProjectPreferences {
     else if (typeof patch.color === 'string') next.color = patch.color.toLowerCase();
     if (patch.starred === false) delete next.starred;
     else if (patch.starred === true) next.starred = true;
-    if (patch.orcaTarget === null) delete next.orcaTarget;
-    else if (typeof patch.orcaTarget === 'string') next.orcaTarget = patch.orcaTarget.trim();
 
-    const empty = !next.color && !next.starred && !next.orcaTarget;
+    const empty = !next.color && !next.starred;
     if (!empty && !this.entries.has(projectId) && this.entries.size >= PROJECT_PREFERENCES_MAX) return undefined;
 
     const before = new Map(this.entries);

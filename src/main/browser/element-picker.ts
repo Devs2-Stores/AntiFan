@@ -1046,14 +1046,11 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
     termSelect.id = 'antifanTerminalSelect';
     termSelect.style.cssText = 'flex:1;min-width:0;background:rgba(2,6,23,0.8);color:#38bdf8;border:1px solid rgba(56,189,248,0.25);border-radius:5px;padding:3px 6px;font-size:11px;font-weight:500;outline:none;cursor:pointer;text-overflow:ellipsis;';
 
-    const orcaTarget = typeof termContext.orcaTarget === 'string' ? termContext.orcaTarget.trim() : '';
     let hasSendTarget = false;
-    let hasRunningTerminal = false;
     if (termContext.sessions && termContext.sessions.length > 0) {
       const targetMenu = buildAnnotationTargetMenu(termContext.sessions, rememberedSessionId);
       const preferredSessionId = targetMenu.selectedValue;
-      hasRunningTerminal = targetMenu.deliverableCount > 0;
-      hasSendTarget = hasRunningTerminal || Boolean(orcaTarget);
+      hasSendTarget = targetMenu.deliverableCount > 0;
 
       const appendItem = (host, item) => {
         const opt = document.createElement('option');
@@ -1084,12 +1081,7 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
       // here resolves nothing and would silently drop the pick.
       const opt = document.createElement('option');
       opt.value = '';
-      if (orcaTarget) {
-        opt.textContent = 'Orca: ' + orcaTarget;
-        hasSendTarget = true;
-      } else {
-        opt.textContent = 'Không có terminal — cấu hình đích Orca hoặc mở terminal';
-      }
+      opt.textContent = 'Không có terminal — mở một terminal trước';
       termSelect.appendChild(opt);
     }
 
@@ -1812,11 +1804,9 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
         sendBtn.disabled = true;
         sendBtn.style.opacity = '0.45';
         sendBtn.style.cursor = 'not-allowed';
-        sendBtn.title = 'Không có terminal đang chạy và chưa cấu hình đích Orca — hãy cấu hình đích Orca cho dự án hoặc dùng Copy Prompt';
-        statusMsg.textContent = 'Không có terminal AntiFan đang chạy và dự án chưa cấu hình đích Orca. Hãy cấu hình đích Orca cho dự án hoặc dùng Copy Prompt.';
+        sendBtn.title = 'Không có terminal đang chạy để gửi — đánh thức terminal 💤 hoặc mở terminal mới, rồi thử lại';
+        statusMsg.textContent = 'Không có terminal đang chạy. Đánh thức terminal 💤 (nhấp vào tab) hoặc mở terminal mới — hoặc dùng Copy Prompt.';
         statusMsg.style.display = 'block';
-      } else if (!hasRunningTerminal && orcaTarget) {
-        sendBtn.title = 'Gửi qua Orca tới ' + orcaTarget;
       }
       sendBtn.onclick = (ev) => {
         if (ev) {

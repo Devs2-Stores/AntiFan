@@ -1480,7 +1480,6 @@ function ensureProjectAppearance() {
         next.set(candidate.projectId, {
           color: typeof candidate.color === 'string' ? candidate.color : '',
           starred: candidate.starred === true,
-          orcaTarget: typeof candidate.orcaTarget === 'string' ? candidate.orcaTarget : '',
           name: typeof candidate.name === 'string' && candidate.name.trim()
             ? candidate.name.trim()
             : (typeof candidate.title === 'string' ? candidate.title.trim() : ''),
@@ -1554,7 +1553,6 @@ async function writeProjectAppearance(projectId, patch) {
       projectAppearance.set(projectId, {
         color: typeof result.color === 'string' ? result.color : (patch.color === null ? '' : current.color || ''),
         starred: result.starred === true,
-        orcaTarget: typeof result.orcaTarget === 'string' ? result.orcaTarget : (patch.orcaTarget === null ? '' : current.orcaTarget || ''),
         name: current.name || '',
       });
       if (typeof renderTabs === 'function') renderTabs();
@@ -7963,144 +7961,6 @@ function openCapsuleBriefDialog(capsuleId) {
   })();
 }
 
-let activeProjectOrcaTargetClose = null;
-
-function closeProjectOrcaTargetDialog() {
-  if (typeof activeProjectOrcaTargetClose === 'function') activeProjectOrcaTargetClose();
-}
-
-function openProjectOrcaTargetDialog(projectId) {
-  if (!projectId || typeof api?.setProjectAppearance !== 'function') {
-    showTerminalNotice('Không mở được cấu hình đích Orca: preload thiếu setProjectAppearance');
-    return;
-  }
-  const dialog = document.getElementById('projectOrcaTargetDialog');
-  if (!dialog) return;
-  if (activeProjectOrcaTargetClose) activeProjectOrcaTargetClose();
-
-  const titleEl = document.getElementById('projectOrcaTargetTitle');
-  const inputEl = document.getElementById('projectOrcaTargetInput');
-  const errorEl = document.getElementById('projectOrcaTargetError');
-  const saveBtn = document.getElementById('projectOrcaTargetSave');
-  const clearBtn = document.getElementById('projectOrcaTargetClear');
-  const cancelBtn = document.getElementById('projectOrcaTargetCancel');
-
-  const stored = projectAppearance.get(projectId) || {};
-  const storedInfo = projectStoredInfo.get(projectId) || {};
-  const label = stored.name || storedInfo.name || projectId;
-  if (titleEl) titleEl.textContent = `Đích Orca — ${label}`;
-  if (inputEl) inputEl.value = typeof stored.orcaTarget === 'string' ? stored.orcaTarget : '';
-  const setError = (text) => {
-    if (errorEl) errorEl.textContent = text || '';
-  };
-  setError('');
-  dialog.setAttribute('data-project-id', projectId);
-  dialog.style.display = 'flex';
-
-  let closed = false;
-  let inputDirty = false;
-  const close = () => {
-    if (closed) return;
-    closed = true;
-    dialog.style.display = 'none';
-    document.removeEventListener('keydown', onDocumentKeydown);
-    document.removeEventListener('click', onDocumentClick);
-    if (inputEl) {
-      inputEl.onkeydown = null;
-      inputEl.onclick = null;
-      inputEl.oninput = null;
-    }
-    if (saveBtn) saveBtn.onclick = null;
-    if (clearBtn) clearBtn.onclick = null;
-    if (cancelBtn) cancelBtn.onclick = null;
-    if (activeProjectOrcaTargetClose === close) activeProjectOrcaTargetClose = null;
-  };
-  const onDocumentClick = (e) => {
-    if (!dialog.contains(e.target)) close();
-  };
-  const onDocumentKeydown = (e) => {
-    if (e.key === 'Escape') close();
-  };
-
-  const writeTarget = async (nextTarget) => {
-    try {
-      const result = await api.setProjectAppearance({ projectId, orcaTarget: nextTarget });
-      if (result && result.status === 'UPDATED') {
-        const current = projectAppearance.get(projectId) || {};
-        projectAppearance.set(projectId, {
-          color: typeof result.color === 'string' ? result.color : current.color || '',
-          starred: result.starred === true,
-          orcaTarget: typeof result.orcaTarget === 'string' ? result.orcaTarget : '',
-          name: current.name || '',
-        });
-        close();
-        showTerminalNotice(result.orcaTarget ? `Đã lưu đích Orca: ${result.orcaTarget}` : 'Đã xoá đích Orca của dự án', 'success');
-      } else {
-        const reason = result && typeof result.reason === 'string' ? result.reason : 'APPEARANCE_REFUSED';
-        setError(`Không lưu được đích Orca (${reason}). Đích không được chứa khoảng trắng hoặc bắt đầu bằng dấu "-".`);
-      }
-    } catch (err) {
-      setError(`Không lưu được đích Orca: ${bridgeErrorText(err)}`);
-    }
-  };
-
-  if (saveBtn) {
-    saveBtn.onclick = (e) => {
-      e.stopPropagation();
-      const trimmed = inputEl && typeof inputEl.value === 'string' ? inputEl.value.trim() : '';
-      void writeTarget(trimmed ? trimmed : null);
-    };
-  }
-  if (clearBtn) {
-    clearBtn.onclick = (e) => {
-      e.stopPropagation();
-      void writeTarget(null);
-    };
-  }
-  if (cancelBtn) {
-    cancelBtn.onclick = (e) => {
-      e.stopPropagation();
-      close();
-    };
-  }
-  if (inputEl) {
-    inputEl.oninput = () => {
-      inputDirty = true;
-    };
-    inputEl.onkeydown = (e) => {
-      e.stopPropagation();
-      if (e.key === 'Escape') { e.preventDefault(); close(); }
-      else if (e.key === 'Enter') {
-        e.preventDefault();
-        const trimmed = inputEl.value.trim();
-        void writeTarget(trimmed ? trimmed : null);
-      }
-    };
-    inputEl.onclick = (e) => e.stopPropagation();
-  }
-  setTimeout(() => {
-    if (closed) return;
-    document.addEventListener('click', onDocumentClick);
-    document.addEventListener('keydown', onDocumentKeydown);
-  }, 10);
-  activeProjectOrcaTargetClose = close;
-  try { if (inputEl) inputEl.focus(); } catch {}
-
-  if (typeof api?.listProjects === 'function') {
-    void (async () => {
-      try {
-        const reply = await api.listProjects();
-        if (closed || !reply) return;
-        const rows = [...(reply.candidates || []), ...(reply.stored || [])];
-        const match = rows.find((r) => r && r.projectId === projectId);
-        if (match && inputEl && !inputDirty) {
-          inputEl.value = typeof match.orcaTarget === 'string' ? match.orcaTarget : '';
-        }
-      } catch {}
-    })();
-  }
-}
-
 /** Leader terminal's name as the sidebar and the board show it. */
 function leaderDisplayName(session) {
   return (session && (session.displayLabel || session.name)) || (session && session.id) || '';
@@ -9286,7 +9146,6 @@ function showProjectHeaderMenu(e, header) {
     items.push({ label: 'Ghi chú dự án…', run: () => openCapsuleBriefDialog(capsuleId) });
   }
   if (projectId) {
-    items.push({ label: 'Đích Orca…', run: () => openProjectOrcaTargetDialog(projectId) });
     items.push({ label: starred ? 'Bỏ đánh dấu sao' : 'Đánh dấu sao', run: () => writeProjectAppearance(projectId, { starred: !starred }) });
     const colorInput = header.querySelector('[data-role="project-color"]');
     if (colorInput) items.push({ label: 'Đổi màu dự án…', run: () => colorInput.click() });
@@ -10516,7 +10375,6 @@ window.addEventListener('beforeunload', () => {
     runCardsUnsubscribe = null;
   }
   closeCapsuleBriefDialog();
-  closeProjectOrcaTargetDialog();
   closeLeaderBoard();
   if (globalResizeObserver) {
     try { globalResizeObserver.disconnect(); } catch {}
@@ -10536,7 +10394,6 @@ window.addEventListener('unload', () => {
     runCardsUnsubscribe = null;
   }
   closeCapsuleBriefDialog();
-  closeProjectOrcaTargetDialog();
   closeLeaderBoard();
 });
 
