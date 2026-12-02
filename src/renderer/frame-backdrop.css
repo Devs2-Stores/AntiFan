@@ -6,6 +6,21 @@ body.af-quiet *,
 body.af-quiet *::before,
 body.af-quiet *::after {
   animation-play-state: paused !important;
+  animation-name: none !important;
+}
+
+body.af-unfocused *,
+body.af-unfocused *::before,
+body.af-unfocused *::after,
+body.af-hidden *,
+body.af-hidden *::before,
+body.af-hidden *::after,
+body.af-no-animations *,
+body.af-no-animations *::before,
+body.af-no-animations *::after {
+  animation-name: none !important;
+  animation-play-state: paused !important;
+  transition-duration: 0.01ms !important;
 }
 
 @media (prefers-reduced-motion: reduce) {

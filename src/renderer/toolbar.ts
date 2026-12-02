@@ -3053,6 +3053,7 @@ async function runActiveWorkflow() {
   runStartTime = Date.now();
   clearInterval(runTimerInterval);
   runTimerInterval = setInterval(() => {
+    if (document.hidden || document.body?.classList?.contains('af-quiet')) return;
     const elapsed = ((Date.now() - runStartTime) / 1000).toFixed(1);
     if (runTimerText) runTimerText.textContent = `${elapsed}s`;
   }, 100);
@@ -5566,10 +5567,24 @@ async function initToolbar() {
     }
   }
   void pollPhoneStatus();
-  // A hidden window has nobody to show the badge to, and every poll enumerates the USB bus; the
-  // focus listener below refreshes the moment the window comes back.
-  setInterval(() => { if (!document.hidden) void pollPhoneStatus(); }, 10000);
-  window.addEventListener('focus', () => void pollPhoneStatus());
+  // A hidden or unfocused window has nobody to show the badge to, and every poll enumerates the USB bus;
+  // the focus/visibility listeners below refresh the moment the window comes back.
+  setInterval(() => {
+    if (!document.hidden && !document.body?.classList?.contains('af-quiet')) void pollPhoneStatus();
+  }, 10000);
+  window.addEventListener('focus', () => {
+    document.body?.classList?.remove('af-unfocused');
+    void pollPhoneStatus();
+  });
+  window.addEventListener('blur', () => {
+    document.body?.classList?.add('af-unfocused');
+  });
+  document.addEventListener('visibilitychange', () => {
+    const hidden = Boolean(document.hidden);
+    document.body?.classList?.toggle('af-hidden', hidden);
+    if (!hidden) void pollPhoneStatus();
+  });
+  document.body?.classList?.toggle('af-hidden', Boolean(document.hidden));
 }
 
 // ===========================================================================

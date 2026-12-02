@@ -102,17 +102,40 @@ function initFrameBackdrop() {
   const phoneTopBezel = document.getElementById('phoneTopBezel');
   const phoneBottomBezel = document.getElementById('phoneBottomBezel');
 
-  // Live iOS status bar clock (real-time from local system clock)
+  // Live iOS status bar clock: only tick while split-mode phone mockup is actually visible
+  // and the document is not hidden (avoids a perpetual 1s timer on every window, including
+  // Terminal Manager and minimized/occluded windows).
+  let phoneClockVisible = false;
+  let lastClockText = '';
+  let clockTimer: number | null = null;
   function updateClock() {
-    if (safariStatusTime) {
-      const now = new Date();
-      const hh = String(now.getHours()).padStart(2, '0');
-      const mm = String(now.getMinutes()).padStart(2, '0');
-      safariStatusTime.textContent = `${hh}:${mm}`;
+    if (!safariStatusTime || !phoneClockVisible || document.hidden) return;
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, '0');
+    const mm = String(now.getMinutes()).padStart(2, '0');
+    const next = `${hh}:${mm}`;
+    if (next !== lastClockText) {
+      lastClockText = next;
+      safariStatusTime.textContent = next;
     }
   }
-  setInterval(updateClock, 1000);
-  updateClock();
+  function syncClockTimer() {
+    const shouldRun = phoneClockVisible && !document.hidden;
+    if (shouldRun) {
+      updateClock();
+      if (clockTimer === null) {
+        clockTimer = window.setInterval(updateClock, 15_000);
+      }
+    } else if (clockTimer !== null) {
+      window.clearInterval(clockTimer);
+      clockTimer = null;
+    }
+  }
+  document.addEventListener('visibilitychange', () => {
+    document.body?.classList?.toggle('af-hidden', Boolean(document.hidden));
+    syncClockTimer();
+  });
+  document.body?.classList?.toggle('af-hidden', Boolean(document.hidden));
 
   // Real-time battery indicator if available in Chromium
   async function updateBattery() {
@@ -221,6 +244,8 @@ function initFrameBackdrop() {
       resetAgentWorkingVisuals();
     }
     if (!payload.splitMode) {
+      phoneClockVisible = false;
+      syncClockTimer();
       if (laptopMockup) {
         laptopMockup.style.display = 'none';
         laptopMockup.classList.remove('agent-working');
@@ -310,6 +335,8 @@ function initFrameBackdrop() {
     }
 
     // 2. Update Mobile Mockup
+    phoneClockVisible = Boolean(payload.mobileFrame && phoneMockup);
+    syncClockTimer();
     if (payload.mobileFrame && phoneMockup) {
       const mf = payload.mobileFrame;
       phoneMockup.style.display = 'block';

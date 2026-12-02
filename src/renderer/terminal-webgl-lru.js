@@ -150,6 +150,21 @@ class TerminalWebglLru {
         record.visible = false;
         this.cancelRetry(record);
     }
+    /**
+     * Disposes live WebGL addons on all currently hidden panes while preserving their
+     * records so the next `acquire()` on tab switch reattaches cleanly. Used when the
+     * host window is minimized/occluded to free GPU memory on constrained machines.
+     */
+    evictHidden() {
+        let evicted = 0;
+        for (const record of Array.from(this.liveOrder.values())) {
+            if (!record.visible && record.addon !== null) {
+                this.evictRecord(record);
+                evicted += 1;
+            }
+        }
+        return evicted;
+    }
     handleContextLoss(id, lostAddon) {
         const record = this.records.get(id);
         if (!record || record.addon !== lostAddon) {
