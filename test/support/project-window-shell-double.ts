@@ -54,6 +54,10 @@ export interface ShellDoubleOptions {
 
 export interface ShellDouble {
   window: ShellDoubleWindow;
+  surface: ShellDoubleWindow['contentView'];
+  docked: boolean;
+  presentingWindow: ShellDoubleWindow;
+  getSurfaceSize(): { width: number; height: number };
   toolbarView: ShellDoubleView | null;
   frameBackdropView: ShellDoubleView | null;
   sidebarView: ShellDoubleView | null;
@@ -128,6 +132,14 @@ export function createShellDouble(options: ShellDoubleOptions = {}): ProjectWind
   const sidebarView = options.sidebarView ?? null;
   const shell: ShellDouble = {
     window,
+    // Read through the shell: harnesses replace `shell.window` after construction.
+    get surface() { return shell.window.contentView; },
+    docked: false,
+    get presentingWindow() { return shell.window; },
+    getSurfaceSize: () => {
+      const { width, height } = shell.window.getContentBounds();
+      return { width, height };
+    },
     toolbarView,
     frameBackdropView,
     sidebarView,

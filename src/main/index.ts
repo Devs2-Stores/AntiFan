@@ -139,6 +139,10 @@ import {
   type ProjectWindowOwner,
   type RunCardState,
 } from '../shared/contracts';
+import type { ProjectWebEvent, ProjectWebState } from '../shared/contracts';
+import { dockWithIntent, ProjectDockIntent } from './browser/project-dock-intent';
+import { ProjectDockStore } from './browser/project-dock-store';
+import type { ShellDockRect } from './browser/project-window-shell';
 import { assertDeadlineChain } from '../shared/deadline-chain';
 import { preparePersistentProfile, ProfileMigrationError, ProfileOwnership, ProfileOwnershipError, type PersistentProfileResult, type ProfileLease } from './browser/profile-ownership';
 import { recordBenchmark, startEventLoopDelayMonitor, isBenchmarkEnabled, refusesWindowClose, BENCHMARK_ALLOW_WINDOW_CLOSE_ENV } from './benchmark/telemetry';
@@ -837,6 +841,11 @@ const shellsAwaitingFirstPaint = new WeakSet<ProjectWindowShell>();
  * never presented, so a window an agent reopened that way stays off-screen until someone opens it.
  */
 function shellIsOnScreen(shell: ProjectWindowShell): boolean {
+  // A project that shows in the Terminal Manager is on screen exactly when the manager is.
+  if (isDockPreferred(shell)) {
+    const manager = managerShell();
+    return Boolean(manager && !manager.window.isDestroyed() && (manager.window.isVisible() || manager.window.isMinimized()));
+  }
   const win = shell.window;
   if (win.isDestroyed()) return false;
   return win.isVisible() || win.isMinimized() || shellsAwaitingFirstPaint.has(shell);
@@ -2097,6 +2106,7 @@ function handleShellClosed(shell: ProjectWindowShell): void {
   if (bootstrapShell === shell) bootstrapShell = null;
   repointBridgeAnchor(shell);
   projectWindows?.notifyShellGone(shell.owner);
+  schedulePushProjectWebState();
   // Only a close the user made while the application is running ends the window's place in
   // the next boot. A quit closes every shell with the phase already past 'open' (or the
   // shutdown latch set), and those windows are exactly the ones the next boot restores. A
@@ -2220,12 +2230,16 @@ function attachShellLifecycle(shell: ProjectWindowShell): void {
   // the next boot put that window on screen although nobody had opened it. Every presenter
   // ends in `show`/`showInactive`, both of which emit `show`; construction is always hidden.
   const markOpen = (): void => updateOpenWindowLedger('open', (filePath) => markWindowOpen(filePath, ownerKey(shell.owner)));
-  if (shell.window.isVisible()) markOpen();
-  else shell.window.once('show', markOpen);
+  const presenting = shell.presentingWindow;
+  if (presenting.isVisible()) markOpen();
+  else {
+    let marked = false;
+    shell.onShow(() => { if (!marked) { marked = true; markOpen(); } });
+  }
   // Windows only: the OS is ending the session (logoff, restart, shutdown). The windows it
   // destroys next were open at exit, so their ledger keys must survive.
   shell.window.on('session-end', () => { osSessionEnding = true; });
-  if (shell.owner.kind === 'project') shell.window.on('focus', () => { lastFocusedProjectShell = shell; });
+  if (shell.owner.kind === 'project') shell.onFocus(() => { lastFocusedProjectShell = shell; });
   shell.onCloseRequest(() => {
     // A benchmark run owns its windows (see `refusesWindowClose`): an incidental close
     // would end the measurement and destroy the tabs it was measuring, so the request is
@@ -2380,6 +2394,7 @@ async function ensureProjectWindow(
   const host = projectWindowHostFactoryForTesting?.(shell) ?? new NativeTabHost(shell, capsuleManager || undefined);
   // A host may be a test double, so the presenter is attached through an optional call.
   host.setUnfocusedWindowPresenter?.(() => presentShellUnfocused(shell));
+  host.setStateFlushListener?.(schedulePushProjectWebState);
   // The reservation table, before the host can restore or create a single page: a tab
   // created inside an async close window would otherwise exist for exactly as long as it
   // takes the attempt to destroy its window.
@@ -2448,6 +2463,7 @@ function applyProjectWorkspace(host: NativeTabHost, owner: { kind: 'project'; pr
 
 /** Focus a shell's window, unminimizing it first — the shared "user asked to see this" tail. */
 function focusShellWindow(shell: ProjectWindowShell): void {
+  if (isDockPreferred(shell)) { void revealDockedProject(shell, true); return; }
   if (shell.window.isDestroyed()) return;
   if (shell.window.isMinimized()) shell.window.restore();
   shell.window.show();
@@ -2912,7 +2928,9 @@ function applicationMenuOptions(): ApplicationMenuOptions {
   return {
     resolveHostForWindow: (window) => {
       const shell = shellForBrowserWindow(window);
-      return shell ? tabAuthorities.hostForShell(shell) ?? null : null;
+      // The manager window shows a docked project's Web Hub: menu commands act on that host.
+      const target = (shell && window ? liveProjectShells().find((guest) => guest.docked && guest.presentingWindow === window) : undefined) ?? shell;
+      return target ? tabAuthorities.hostForShell(target) ?? null : null;
     },
     // The menu is the one project entry a project window has: the sidebar chip is the
     // other, and both ask the same Main function, so neither can drift from the other's
@@ -3003,6 +3021,7 @@ function presentShellOnFirstPaint(
   onFirstPaint?: () => void,
   presentation: 'focused' | 'unfocused' = 'focused',
 ): void {
+  if (isDockPreferred(shell)) { void revealDockedProject(shell, presentation === 'focused'); return; }
   const placement = windowStateManager?.getValidBounds(ownerKey(shell.owner));
   let fallbackTimer: NodeJS.Timeout | null = null;
   const present = (): void => {
@@ -3040,6 +3059,7 @@ function presentShellOnFirstPaint(
  * must never move focus off the window the user is already inside.
  */
 function presentShellUnfocused(shell: ProjectWindowShell): void {
+  if (isDockPreferred(shell)) { void revealDockedProject(shell, false); return; }
   if (shell.window.isDestroyed()) return;
   const placement = windowStateManager?.getValidBounds(ownerKey(shell.owner));
   if (placement?.isMaximized) shell.window.maximize();
@@ -4043,7 +4063,7 @@ async function forceCloseWindowForSender(event: unknown): Promise<ForceCloseWind
   const key = ownerKey(shell.owner);
   const confirmed = forceCloseConfirmationForProbe
     ? await forceCloseConfirmationForProbe({ ownerKey: key, title: shell.title })
-    : (await dialog.showMessageBox(shell.window, {
+    : (await dialog.showMessageBox(shell.presentingWindow, {
         type: 'warning',
         title: 'Bắt buộc đóng cửa sổ?',
         message: `Bắt buộc đóng cửa sổ ${shell.title}?`,
@@ -4232,6 +4252,141 @@ async function openSharedTerminalManagerWindow(intent: 'user' | 'restore' = 'use
   }
 }
 
+// --- Web Hub docked into the Terminal Manager (issue AntiFan#8) ---------------------------------
+
+let projectDockStore: ProjectDockStore | null = null;
+/** A project whose Web tab the manager is asked to select once it exists; delivered once, with the next state. */
+let pendingWebSelect: string | undefined;
+/** The project the manager currently wants docked: late completions of earlier requests are dropped. */
+const dockIntent = new ProjectDockIntent();
+let dockStorePruned = false;
+let projectWebPushTimer: NodeJS.Timeout | null = null;
+
+function dockStore(): ProjectDockStore {
+  projectDockStore ??= new ProjectDockStore(path.join(StorageLocations.getConfigDir(), 'project-dock.json'));
+  return projectDockStore;
+}
+
+function managerShell(): ProjectWindowShell | undefined {
+  return liveShellFor(ownerKey({ kind: 'unassigned' }));
+}
+
+/** Whether the person chose to see this project's Web Hub in the Terminal Manager. */
+function isDockPreferred(shell: ProjectWindowShell): boolean {
+  return shell.owner.kind === 'project' && dockStore().isDocked(shell.owner.projectId);
+}
+
+/** Consumes the one-shot `select`: it is delivered with the state that carries it, never replayed. */
+function projectWebState(): ProjectWebState {
+  const ids = new Set<string>(dockStore().list());
+  for (const shell of liveProjectShells()) if (shell.owner.kind === 'project') ids.add(shell.owner.projectId);
+  const projects: ProjectWebState['projects'] = {};
+  for (const projectId of ids) {
+    const shell = liveShellFor(ownerKey({ kind: 'project', projectId }));
+    const host = shell ? tabAuthorities.hostForShell(shell) : undefined;
+    projects[projectId] = { docked: dockStore().isDocked(projectId), tabCount: host ? host.getTabList().length : 0, live: Boolean(shell) };
+  }
+  const select = pendingWebSelect;
+  pendingWebSelect = undefined;
+  return select ? { projects, select } : { projects };
+}
+
+function pushProjectWebEvent(event: ProjectWebEvent): void {
+  const contents = managerShell()?.sidebarView?.webContents;
+  if (contents && !contents.isDestroyed()) safeSendWebContents(contents, PROJECT_WINDOW_CHANNELS.PROJECT_WEB_EVENT, event);
+}
+
+/** Tell the manager the per-project tab counts changed; coalesced to one push per 250 ms. */
+function schedulePushProjectWebState(): void {
+  if (projectWebPushTimer) return;
+  projectWebPushTimer = setTimeout(() => {
+    projectWebPushTimer = null;
+    const contents = managerShell()?.sidebarView?.webContents;
+    if (!contents || contents.isDestroyed()) return;
+    pushProjectWebEvent({ kind: 'state', ...projectWebState() });
+  }, 250);
+  projectWebPushTimer.unref?.();
+}
+
+/**
+ * Show a docked project where it lives: the Terminal Manager. Only an explicit user action
+ * (`focus`) raises the manager and moves its selection to the project's Web tab; every other
+ * path surfaces it inactive so work an agent or a boot restore triggers never steals focus.
+ */
+async function revealDockedProject(shell: ProjectWindowShell, focus: boolean): Promise<void> {
+  if (shell.owner.kind !== 'project') return;
+  const projectId = shell.owner.projectId;
+  const manager = managerShell();
+  if (manager && !manager.window.isDestroyed()) {
+    if (focus) {
+      focusShellWindow(manager);
+      pushProjectWebEvent({ kind: 'select', projectId });
+    } else if (!manager.window.isVisible() || manager.window.isMinimized()) {
+      presentShellUnfocused(manager);
+    }
+    return;
+  }
+  if (focus) pendingWebSelect = projectId;
+  await openSharedTerminalManagerWindow(focus ? 'user' : 'restore');
+}
+
+/**
+ * The manager's one channel for its pinned Web tab. Only the manager's own renderer may drive
+ * it: it moves another shell's views into the manager window.
+ */
+async function handleProjectWeb(event: unknown, request: unknown): Promise<ProjectWebState> {
+  const manager = managerShell();
+  const sender = event && typeof event === 'object' && 'sender' in event ? event.sender : undefined;
+  if (!manager || !sender || sender !== manager.sidebarView?.webContents) return { projects: {} };
+  if (!request || typeof request !== 'object' || !('op' in request)) return projectWebState();
+  const op = request.op;
+  const projectId = 'projectId' in request && typeof request.projectId === 'string' ? request.projectId : '';
+  const rect = 'rect' in request && request.rect && typeof request.rect === 'object' ? request.rect as ShellDockRect : undefined;
+  try {
+    if (op === 'state') {
+      if (!dockStorePruned) { dockStorePruned = true; dockStore().prune(isKnownProjectId); }
+    } else if (op === 'rect') {
+      // Synchronous and cheap (fires while the window is dragged): it only moves a slot that is
+      // already docked and still wanted, and never creates a window.
+      const docked = projectId && dockIntent.isWanted(projectId) ? liveShellFor(ownerKey({ kind: 'project', projectId })) : undefined;
+      if (docked?.docked && rect) docked.dockInto(manager, rect);
+      return { projects: {} };
+    } else if (op === 'dock') {
+      if (!projectId || !isKnownProjectId(projectId) || !rect) return projectWebState();
+      const owner = { kind: 'project', projectId } as const;
+      assertApplicationAdmitsWork(closeReservations, 'Dock project web hub');
+      await dockWithIntent(dockIntent, projectId, () => ensureProjectWindow(owner, 'agent'), ({ shell }) => {
+        if (manager.window.isDestroyed()) return;
+        // One Web Hub is shown at a time: the previous one goes back to its own (hidden) window.
+        for (const other of liveProjectShells()) if (other !== shell && other.docked) other.undock();
+        if (!shell.docked && shell.window.isVisible()) shell.window.hide();
+        if (!shell.dockInto(manager, rect)) return;
+        if (pendingWebSelect === projectId) pendingWebSelect = undefined;
+        if (dockStore().set(projectId, true)) recordLifecycleEvent('project-web.docked', { projectId });
+        updateOpenWindowLedger('open', (filePath) => markWindowOpen(filePath, ownerKey(owner)));
+        // The person just chose this tab: keys go to its page, not to the terminal that had focus.
+        if (manager.window.isFocused()) tabAuthorities.hostForShell(shell)?.getTabWebContents()?.focus();
+      });
+    } else if ((op === 'hide' || op === 'detach') && projectId) {
+      dockIntent.clear(projectId);
+      if (pendingWebSelect === projectId) pendingWebSelect = undefined;
+      const shell = liveShellFor(ownerKey({ kind: 'project', projectId }));
+      const wasDocked = Boolean(shell?.docked);
+      shell?.undock();
+      // The page owned native focus: hand it back so typing reaches the terminal again.
+      if (wasDocked && manager.window.isFocused() && !manager.sidebarView.webContents.isDestroyed()) manager.sidebarView.webContents.focus();
+      if (op === 'detach') {
+        dockStore().set(projectId, false);
+        recordLifecycleEvent('project-web.detached', { projectId });
+        if (shell) focusShellWindow(shell);
+      }
+    }
+  } catch (err) {
+    recordLifecycleEvent('project-web.failed', { op: String(op), detail: redactCredentials(String(err)) });
+  }
+  return projectWebState();
+}
+
 /** The user-visible inventory every window can search. Listing has no side effects at all. */
 function searchProjectTabs(payload: unknown): ProjectTabSearchResult {
   const query = payload && typeof payload === 'object' && 'query' in payload && typeof payload.query === 'string'
@@ -4268,9 +4423,13 @@ function activateProjectTab(payload: unknown): ProjectTabActivationResult {
     ? liveProjectShells().find((shell) => tabAuthorities.hostForShell(shell) === activationHost)
     : undefined;
   if (activationShell && !activationShell.window.isDestroyed()) {
-    if (activationShell.window.isMinimized()) activationShell.window.restore();
-    activationShell.window.show();
-    activationShell.window.focus();
+    if (isDockPreferred(activationShell)) {
+      void revealDockedProject(activationShell, true);
+    } else {
+      if (activationShell.window.isMinimized()) activationShell.window.restore();
+      activationShell.window.show();
+      activationShell.window.focus();
+    }
   }
   recordLifecycleEvent('tab-search.activated', { tabId, ownerKey: activation.ownerKey });
   return { status: 'ACTIVATED', tabId };
@@ -4347,6 +4506,12 @@ export const PROJECT_WINDOW_ROUTES: readonly IpcRoute[] = [
     surface: PROJECT_WINDOW_ROUTE_SURFACES,
     kind: 'handle',
     run: (_target, _event, args) => activateProjectTab(args[0]),
+  },
+  {
+    channel: PROJECT_WINDOW_CHANNELS.PROJECT_WEB,
+    surface: ['sidebar'],
+    kind: 'handle',
+    run: (_target, event, args) => handleProjectWeb(event, args[0]),
   },
 ];
 
@@ -5761,8 +5926,8 @@ function describeShellForProbe(shell: ProjectWindowShell): ProjectWindowProbeEnt
     title: shell.title,
     ...(shell.pathLabel ? { pathLabel: shell.pathLabel } : {}),
     windowId: shell.window.id,
-    visible: shell.window.isVisible(),
-    focused: shell.window.isFocused(),
+    visible: shell.presentingWindow.isVisible(),
+    focused: shell.presentingWindow.isFocused(),
     hostOwnerKey: host?.windowOwnerKey() ?? '',
     hostOwnerLabel: host?.windowOwnerLabel() ?? '',
     tabIds: host?.getTabList().map((tab) => tab.id) ?? [],

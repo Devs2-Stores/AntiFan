@@ -6452,7 +6452,7 @@ export class NativeTabHost extends EventEmitter {
    */
   public resurfacePresentedView(trigger: PresentedViewResurfaceTrigger, blurredMs?: number): boolean {
     if (this.isDisposed) return false;
-    const win = this.shell.window;
+    const win = this.shell.presentingWindow;
     if (!win || (typeof win.isDestroyed === 'function' && win.isDestroyed())) return false;
     if (typeof win.isVisible === 'function' && !win.isVisible()) return false;
     if (typeof win.isMinimized === 'function' && win.isMinimized()) return false;
@@ -16569,6 +16569,13 @@ export class NativeTabHost extends EventEmitter {
     return this.toolbarBroadcastsSkipped;
   }
 
+  private stateFlushListener: (() => void) | null = null;
+
+  /** Told after every flushed state broadcast (tab added, closed or changed): the manager's Web tab count follows it. */
+  public setStateFlushListener(listener: (() => void) | null): void {
+    this.stateFlushListener = listener;
+  }
+
   public flushBroadcastState(): void {
     if (this.isDisposed) return;
     if (this.broadcastTimer) {
@@ -16576,6 +16583,7 @@ export class NativeTabHost extends EventEmitter {
       this.broadcastTimer = undefined;
     }
     this.broadcastStatePending = false;
+    try { this.stateFlushListener?.(); } catch (err) { console.warn('[native-tab-host] state flush listener failed:', err); }
     this.broadcastDeadline = Date.now() + this.BROADCAST_MIN_INTERVAL_MS;
 
     const payload = {
@@ -17413,7 +17421,7 @@ export class NativeTabHost extends EventEmitter {
         : undefined;
       const toolbarHeight = typeof this.getToolbarHeight === 'function' ? this.getToolbarHeight() : 40;
       const availableWidth = contentBounds
-        ? (this.shell.isSidebarOpen ? Math.max(400, contentBounds.width - this.shell.sidebarWidth) : contentBounds.width)
+        ? (this.shell.isSidebarOpen && !this.shell.docked ? Math.max(400, contentBounds.width - this.shell.sidebarWidth) : contentBounds.width)
         : 0;
       const availableHeight = contentBounds ? Math.max(0, contentBounds.height - toolbarHeight) : 0;
       if (!contentBounds || !Number.isFinite(contentBounds.width) || !Number.isFinite(contentBounds.height)

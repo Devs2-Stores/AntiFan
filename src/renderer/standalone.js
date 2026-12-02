@@ -16,6 +16,16 @@ const stripLastActiveByGroup = new Map();
 let stripGroupsByKey = new Map();
 /** Key of the group the strip shows, as of the last render (marks its sidebar header). */
 let stripShownGroupKey = '';
+/** Project whose Web tab is selected ('' = a terminal tab is shown), and the terminal active then. */
+let webSelectedProjectId = '';
+let webSelectedAtActiveId = '';
+/** Project whose Web Hub Main currently has docked over the terminal area. */
+let webDockedProjectId = '';
+/** projectId -> { docked, tabCount } as last reported by Main. */
+let webStateByProject = {};
+let webTabBtn = null;
+let webDetachBtn = null;
+let webRectFrame = 0;
 
 /** Visit every live tab wrap, in the sidebar or the strip. */
 function forEachTabWrap(visit) {
@@ -7347,6 +7357,7 @@ contextMenu?.querySelectorAll('.context-item').forEach((item) => {
 function activateTabLocally(targetId) {
   if (!targetId) return;
   const resolvedId = findSession(targetId)?.splitOf || targetId;
+  clearWebSelection();
   if (resolvedId === activeId) return;
   activeId = resolvedId;
   forEachTabWrap((el) => {
@@ -10153,6 +10164,8 @@ function renderTabs() {
       if (!findSession(sid)) stripLastActiveByGroup.delete(key);
     }
   }
+  // A Web tab belongs to the project the strip shows: another project on screen drops it.
+  if (webSelectedProjectId && (webProjectIdOfGroup(stripGroup) !== webSelectedProjectId || activeId !== webSelectedAtActiveId)) clearWebSelection(false, true);
   stripShownGroupKey = stripGroup ? stripGroup.key : '';
   stripGroupsByKey = new Map(visibleGroups.map((g) => [g.key, g]));
   for (const sid of headerKeyBySession.keys()) {
@@ -10374,6 +10387,7 @@ function selectStripGroup(key) {
     return;
   }
   stripSelectedGroupKey = '';
+  clearWebSelection();
   if (target.id !== activeId) {
     activateTabLocally(target.id);
     reconcileSplitPanes();
@@ -10382,6 +10396,140 @@ function selectStripGroup(key) {
     renderTabs();
   }
   focusMainPane();
+}
+
+// --- Pinned Web tab (issue AntiFan#8) -------------------------------------------------------------
+// The Terminal Manager's strip starts with a "Web" tab per project. Selecting it asks Main to
+// show that project's Web Hub — a native view, not DOM — over the terminal area (`#terminal`):
+// Main docks the view at the rectangle this renderer reports. Selecting a terminal tab hides it
+// again without destroying anything, so pages never reload when switching.
+
+function webProjectIdOfGroup(group) {
+  return group && group.kind === 'project' && typeof group.projectId === 'string' ? group.projectId : '';
+}
+
+const webSeenLive = new Set();
+
+function applyWebState(state) {
+  if (!state || typeof state !== 'object') return;
+  if (state.projects && typeof state.projects === 'object') {
+    webStateByProject = state.projects;
+    // A project window closed while its Web Hub was shown leaves a blank slot: go back to terminals.
+    for (const [id, info] of Object.entries(state.projects)) {
+      if (info && info.live) webSeenLive.add(id);
+      else if (info && webSeenLive.delete(id) && id === webSelectedProjectId) clearWebSelection(true);
+    }
+  }
+  if (webTabBtn && stripShownGroupKey) updateWebTabLabel(webProjectIdOfGroup(stripGroupsByKey.get(stripShownGroupKey)));
+  if (typeof state.select === 'string' && state.select) selectWebForProject(state.select);
+}
+
+function updateWebTabLabel(projectId) {
+  if (!webTabBtn) return;
+  const count = webStateByProject[projectId] ? webStateByProject[projectId].tabCount : 0;
+  const text = count > 0 ? `🌐 Web ${count}` : '🌐 Web';
+  if (webTabBtn.textContent !== text) webTabBtn.textContent = text;
+}
+
+function ensureWebTabChrome() {
+  if (webTabBtn) return;
+  webTabBtn = document.createElement('button');
+  webTabBtn.type = 'button';
+  webTabBtn.className = 'terminal-tab-strip-web';
+  webTabBtn.title = 'Web Hub của dự án này';
+  webTabBtn.addEventListener('click', () => {
+    const projectId = webProjectIdOfGroup(stripGroupsByKey.get(stripShownGroupKey));
+    if (projectId) selectWebForProject(projectId);
+  });
+  webDetachBtn = document.createElement('button');
+  webDetachBtn.type = 'button';
+  webDetachBtn.className = 'terminal-tab-strip-detach';
+  webDetachBtn.textContent = '⇱ Tách cửa sổ';
+  webDetachBtn.title = 'Mở Web Hub của dự án này trong cửa sổ riêng';
+  webDetachBtn.addEventListener('click', () => {
+    const projectId = webSelectedProjectId;
+    if (!projectId) return;
+    clearWebSelection(true);
+    void api.projectWeb({ op: 'detach', projectId }).then(applyWebState).catch(() => {});
+  });
+}
+
+function webSlotRect() {
+  const r = container.getBoundingClientRect();
+  return { x: r.left, y: r.top, width: r.width, height: r.height };
+}
+
+function selectWebForProject(projectId) {
+  if (!api || !api.projectWeb || !tabStripActive) return;
+  // The strip shows one project; bring it to the project whose Web tab was asked for.
+  const key = [...stripGroupsByKey.entries()].find(([, g]) => webProjectIdOfGroup(g) === projectId);
+  if (!key) return;
+  if (stripShownGroupKey !== key[0]) {
+    stripSelectedGroupKey = key[0];
+    stripSelectedAtActiveId = activeId;
+  }
+  webSelectedProjectId = projectId;
+  webSelectedAtActiveId = activeId;
+  document.body.classList.add('is-web-shown');
+  renderTabs();
+  webDockedProjectId = projectId;
+  void api.projectWeb({ op: 'dock', projectId, rect: webSlotRect() }).then(applyWebState).catch(() => {});
+}
+
+/** Back to terminals: the Web Hub leaves the manager window (hidden, never closed). */
+function clearWebSelection(skipHide, skipRender) {
+  if (!webSelectedProjectId && !webDockedProjectId) return;
+  const docked = webDockedProjectId;
+  webSelectedProjectId = '';
+  webDockedProjectId = '';
+  webOverlayHidden = false;
+  document.body.classList.remove('is-web-shown');
+  if (docked && !skipHide && api && api.projectWeb) void api.projectWeb({ op: 'hide', projectId: docked }).then(applyWebState).catch(() => {});
+  if (tabStripActive && !skipRender) renderTabs();
+}
+
+let webOverlayHidden = false;
+const WEB_OVERLAY_SELECTOR = '[role="dialog"], [aria-modal="true"], [role="menu"], .terminal-tab-category-menu, .tab-context-menu';
+
+function managerOverlayOpen() {
+  for (const el of document.querySelectorAll(WEB_OVERLAY_SELECTOR)) if (el.getClientRects().length > 0) return true;
+  return false;
+}
+
+// The native Web Hub paints above this document, so a menu or modal opened meanwhile would be
+// invisible: the Web Hub steps back while one is open and returns when it closes.
+function syncWebOverlay() {
+  if (!webDockedProjectId || !api || !api.projectWeb) return;
+  const open = managerOverlayOpen();
+  if (open === webOverlayHidden) return;
+  webOverlayHidden = open;
+  if (open) void api.projectWeb({ op: 'hide', projectId: webDockedProjectId }).catch(() => {});
+  else void api.projectWeb({ op: 'dock', projectId: webDockedProjectId, rect: webSlotRect() }).catch(() => {});
+}
+
+function scheduleWebRect() {
+  if (!webDockedProjectId || webOverlayHidden || webRectFrame) return;
+  webRectFrame = requestAnimationFrame(() => {
+    webRectFrame = 0;
+    if (webDockedProjectId && !webOverlayHidden) void api.projectWeb({ op: 'rect', projectId: webDockedProjectId, rect: webSlotRect() });
+  });
+}
+
+if (isSharedManagerShell() && api && api.projectWeb) {
+  new ResizeObserver(scheduleWebRect).observe(container);
+  window.addEventListener('resize', scheduleWebRect);
+  let overlayFrame = 0;
+  new MutationObserver(() => {
+    if (!webDockedProjectId || overlayFrame) return;
+    overlayFrame = requestAnimationFrame(() => { overlayFrame = 0; syncWebOverlay(); });
+  }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class', 'hidden'] });
+  api.onProjectWebEvent((event) => {
+    if (!event) return;
+    if (event.kind === 'select' && typeof event.projectId === 'string') selectWebForProject(event.projectId);
+    else if (event.kind === 'state') applyWebState(event);
+  });
+  // Main pushes a state event whenever a project's tabs change: one fetch now, no polling.
+  void api.projectWeb({ op: 'state' }).then(applyWebState).catch(() => {});
 }
 
 let initialPushReceived = false;

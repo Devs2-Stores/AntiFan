@@ -10,6 +10,9 @@ import type {
   ProjectOpenPickerAnswerPayload,
   ProjectOpenPickerPush,
   ProjectOpenResult,
+  ProjectWebEvent,
+  ProjectWebRequest,
+  ProjectWebState,
   ProjectRemoveRequest,
   ProjectRenameResult,
   ProjectRemoveResult,
@@ -73,6 +76,15 @@ const api = {
     const handler = (): void => cb();
     ipcRenderer.on(PROJECT_WINDOW_CHANNELS.PROJECT_INVENTORY_CHANGED, handler);
     return () => ipcRenderer.removeListener(PROJECT_WINDOW_CHANNELS.PROJECT_INVENTORY_CHANGED, handler);
+  },
+  // The manager's pinned Web tab: dock/move/hide/detach a project's Web Hub, and Main's pushes
+  // (state changed, select this project's Web tab).
+  projectWeb: (request: ProjectWebRequest): Promise<ProjectWebState> =>
+    ipcRenderer.invoke(PROJECT_WINDOW_CHANNELS.PROJECT_WEB, request),
+  onProjectWebEvent: (cb: (event: ProjectWebEvent) => void) => {
+    const handler = (_e: unknown, event: ProjectWebEvent): void => cb(event);
+    ipcRenderer.on(PROJECT_WINDOW_CHANNELS.PROJECT_WEB_EVENT, handler);
+    return () => ipcRenderer.removeListener(PROJECT_WINDOW_CHANNELS.PROJECT_WEB_EVENT, handler);
   },
   answerProjectOpenPicker: (payload: ProjectOpenPickerAnswerPayload) =>
     ipcRenderer.invoke(PROJECT_WINDOW_CHANNELS.PROJECT_OPEN_PICKER_ANSWER, payload),

@@ -431,7 +431,28 @@ export const PROJECT_WINDOW_CHANNELS = {
   CLOSE_REFUSED: 'antifan:close:refused',
   FORCE_CLOSE_WINDOW: 'antifan:close:force-window',
   PROJECT_INVENTORY_CHANGED: 'antifan:project:inventory-changed',
+  /** Terminal Manager -> Main: dock, move, hide, detach or read a project's Web Hub tab. */
+  PROJECT_WEB: 'antifan:project:web',
+  /** Main -> Terminal Manager: the dock state changed, or a project's Web tab should be selected. */
+  PROJECT_WEB_EVENT: 'antifan:project:web-event',
 } as const;
+
+/** Request of `PROJECT_WEB`; `rect` is in the manager's content coordinates (DIP). */
+export type ProjectWebRequest =
+  | { op: 'dock' | 'rect'; projectId: string; rect: { x: number; y: number; width: number; height: number } }
+  | { op: 'hide' | 'detach'; projectId: string }
+  | { op: 'state' };
+
+/** Per-project Web Hub dock state: `docked` is the persisted preference, `tabCount` its web tabs. */
+export interface ProjectWebState {
+  projects: Record<string, { docked: boolean; tabCount: number; /** Whether the project's window exists right now. */ live?: boolean }>;
+  /** A project whose Web tab Main wants selected as soon as the manager can show it. */
+  select?: string;
+}
+
+export type ProjectWebEvent =
+  | ({ kind: 'state' } & ProjectWebState)
+  | { kind: 'select'; projectId: string };
 
 /**
  * Wire form of the Main-side window owner: a project and Unassigned are disjoint, so a

@@ -33,7 +33,7 @@
  *    attempt it was minted for and the next native close is checked again.
  */
 import type { SurfaceCloseOutcome } from './project-close-coordinator';
-import { BrowserWindow, WebContentsView, screen } from 'electron';
+import { BrowserWindow, View, WebContentsView, screen } from 'electron';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -144,6 +144,11 @@ export interface ShellDisplayInfo {
 export interface ShellNativeSeam {
   createWindow(options: Electron.BrowserWindowConstructorOptions): BrowserWindow;
   createView(options: Electron.WebContentsViewConstructorOptions): WebContentsView;
+  /**
+   * The container every chrome and tab view of one shell lives in. A seam without it keeps the
+   * window's own content view as the surface, which is a shell that can never be docked.
+   */
+  createRootView?(): View | undefined;
   /** The display a window rectangle occupies; undefined when it cannot be resolved. */
   displayForBounds(bounds: { x: number; y: number; width: number; height: number }): ShellDisplayInfo | undefined;
 }
@@ -151,6 +156,8 @@ export interface ShellNativeSeam {
 export const defaultShellNativeSeam: ShellNativeSeam = {
   createWindow: (options) => new BrowserWindow(options),
   createView: (options) => new WebContentsView(options),
+  // `View` is absent under the test doubles that stand in for electron: no root, no docking.
+  createRootView: () => (typeof View === 'function' ? new View() : undefined),
   displayForBounds: (bounds) => {
     try {
       const display = screen.getDisplayMatching(bounds);
@@ -201,6 +208,29 @@ export interface ShellContentGeometry {
   sidebarActualWidth: number;
 }
 
+/** Rectangle in the docking window's content coordinates (device-independent pixels). */
+export interface ShellDockRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** Window events a shell re-emits from whichever window currently presents it. */
+type SurfaceEvent = 'resize' | 'restore' | 'show' | 'focus' | 'blur';
+
+/** A usable dock rectangle, rounded to whole pixels, or null when any part is not a finite non-negative size. */
+export function normalizeDockRect(rect: ShellDockRect, limit?: { width: number; height: number }): ShellDockRect | null {
+  if (!rect || ![rect.x, rect.y, rect.width, rect.height].every((n) => typeof n === 'number' && Number.isFinite(n))) return null;
+  if (rect.width < 0 || rect.height < 0) return null;
+  const x = Math.max(0, Math.round(rect.x));
+  const y = Math.max(0, Math.round(rect.y));
+  const width = Math.round(rect.width);
+  const height = Math.round(rect.height);
+  if (!limit) return { x, y, width, height };
+  return { x, y, width: Math.max(0, Math.min(width, limit.width - x)), height: Math.max(0, Math.min(height, limit.height - y)) };
+}
+
 // Compiled asset paths already found on disk. Chrome-surface authorization resolves an asset on
 // every renderer IPC — each keystroke typed into a terminal included — and a synchronous
 // existsSync per message showed up as ~0.5s of main-thread time per 30s. A miss is not cached,
@@ -248,6 +278,17 @@ export class ProjectWindowShell {
   public toolbarView: WebContentsView | null = null;
   public frameBackdropView: WebContentsView | null = null;
   public sidebarView: WebContentsView | null = null;
+  /** Container of every chrome and tab view; lives in the own window or, docked, in the manager. */
+  private readonly root: View | null;
+  /** The shell whose window currently holds `root`, or null while it sits in this shell's own window. */
+  private dockHost: ProjectWindowShell | null = null;
+  private dockRect: ShellDockRect | null = null;
+  /** Shells docked into this one's window; released before this window can go away. */
+  private readonly guests = new Set<ProjectWindowShell>();
+  private dockForwarders: Array<[SurfaceEvent, () => void]> = [];
+  private readonly surfaceListeners: Record<SurfaceEvent, Set<() => void>> = {
+    resize: new Set(), restore: new Set(), show: new Set(), focus: new Set(), blur: new Set(),
+  };
 
   /**
    * Sidebar presentation state belongs to the shell: it is what the chrome
@@ -325,11 +366,27 @@ export class ProjectWindowShell {
     // Native closure does not prove child chrome disposal, so the shell tears its own chrome
     // down first and then reports the closure to its listeners.
     this.window.on('closed', () => {
+      // A window that vanishes without a close request (destroy) still hands its guests back.
+      this.releaseGuests();
+      if (this.dockHost) this.leaveDockHost(this.dockHost);
       this.disposeChrome();
       this.notifyClosed();
     });
     this.refreshDisplayInfo();
     this.stripMenuBar();
+
+    // Every chrome and tab view hangs off one root view, so the whole Web Hub can move into the
+    // Terminal Manager's window (and back) without a single page being reloaded.
+    this.root = native.createRootView?.() ?? null;
+    if (this.root) {
+      this.window.contentView.addChildView(this.root);
+      this.syncRootToWindow();
+    }
+    this.window.on('resize', () => { this.syncRootToWindow(); if (!this.dockHost) this.emitSurfaceEvent('resize'); });
+    this.window.on('restore', () => { this.syncRootToWindow(); if (!this.dockHost) this.emitSurfaceEvent('restore'); });
+    this.window.on('show', () => { if (!this.dockHost) this.emitSurfaceEvent('show'); });
+    this.window.on('focus', () => { if (!this.dockHost) this.emitSurfaceEvent('focus'); });
+    this.window.on('blur', () => { if (!this.dockHost) this.emitSurfaceEvent('blur'); });
 
     // Toolbar is never optional: it is the shell's own address surface.
     this.toolbarView = native.createView({
@@ -427,7 +484,7 @@ export class ProjectWindowShell {
         },
       });
       this.frameBackdropView.setBackgroundColor('#060910');
-      this.window.contentView.addChildView(this.frameBackdropView);
+      this.surface.addChildView(this.frameBackdropView);
       this.frameBackdropView.webContents.loadFile(resolveRendererAsset('frame-backdrop.html'));
     } catch (err) {
       console.error('[project-window-shell] Failed to initialize frameBackdropView:', err);
@@ -438,7 +495,7 @@ export class ProjectWindowShell {
   private createToolbarAndSidebar(): void {
     if (this.toolbarView) {
       this.toolbarView.setBackgroundColor('#00000000');
-      this.window.contentView.addChildView(this.toolbarView);
+      this.surface.addChildView(this.toolbarView);
       this.toolbarView.webContents.loadFile(resolveRendererAsset('toolbar.html'));
     }
 
@@ -452,7 +509,7 @@ export class ProjectWindowShell {
         },
       });
       this.sidebarView.setBackgroundColor('#060a11');
-      this.window.contentView.addChildView(this.sidebarView);
+      this.surface.addChildView(this.sidebarView);
       this.sidebarView.webContents.loadFile(resolveRendererAsset('standalone.html'));
     } catch (err) {
       console.error('[project-window-shell] Failed to initialize sidebarView:', err);
@@ -554,11 +611,11 @@ export class ProjectWindowShell {
     if (!contents || this.isContentsDestroyed(contents) || this.isWindowGone()) {
       return { attached: false, laidOut: false };
     }
-    const children = this.window.contentView?.children;
+    const children = this.surface?.children;
     if (!Array.isArray(children) || !children.includes(view)) return { attached: false, laidOut: false };
 
     const viewBounds = typeof view.getBounds === 'function' ? view.getBounds() : undefined;
-    const contentBounds = this.window.getContentBounds();
+    const contentBounds = this.getSurfaceSize();
     return {
       attached: true,
       laidOut: Boolean(viewBounds && viewBounds.width > 0 && viewBounds.height > 0 && contentBounds.width > 0 && contentBounds.height > 0),
@@ -575,11 +632,12 @@ export class ProjectWindowShell {
    */
   public getContentGeometry(toolbarHeight: number): ShellContentGeometry | undefined {
     if (this.isWindowGone()) return undefined;
-    const { width, height } = this.window.getContentBounds();
+    const { width, height } = this.getSurfaceSize();
     if (this.isTerminalOnly()) {
       return { width, height, toolbarHeight: 0, availableWidth: 0, availableHeight: 0, sidebarActualWidth: width };
     }
-    const availableWidth = this.isSidebarOpen ? Math.max(400, width - this.sidebarWidth) : width;
+    // A docked Web Hub has the whole slot: its terminal sidebar is hidden while docked.
+    const availableWidth = this.isSidebarOpen && !this.docked ? Math.max(400, width - this.sidebarWidth) : width;
     return {
       width,
       height,
@@ -671,23 +729,151 @@ export class ProjectWindowShell {
   }
 
   public onResize(listener: () => void): void {
-    this.window.on('resize', listener);
+    this.surfaceListeners.resize.add(listener);
   }
 
   public onRestore(listener: () => void): void {
-    this.window.on('restore', listener);
+    this.surfaceListeners.restore.add(listener);
   }
 
   public onShow(listener: () => void): void {
-    this.window.on('show', listener);
+    this.surfaceListeners.show.add(listener);
   }
 
   public onFocus(listener: () => void): void {
-    this.window.on('focus', listener);
+    this.surfaceListeners.focus.add(listener);
   }
 
   public onBlur(listener: () => void): void {
-    this.window.on('blur', listener);
+    this.surfaceListeners.blur.add(listener);
+  }
+
+  private emitSurfaceEvent(name: SurfaceEvent): void {
+    for (const listener of [...this.surfaceListeners[name]]) {
+      try {
+        listener();
+      } catch (err) {
+        console.error(`[project-window-shell] ${name} listener failed:`, err);
+      }
+    }
+  }
+
+  /** The view every chrome and tab view of this shell is a child of. */
+  public get surface(): View {
+    return this.root ?? this.window.contentView;
+  }
+
+  /** True while the Web Hub is shown inside the Terminal Manager's window. */
+  public get docked(): boolean {
+    return this.dockHost !== null;
+  }
+
+  /**
+   * The window a person sees this shell's pages in: the Terminal Manager while docked in it,
+   * the shell's own window otherwise. Visibility, focus, dialogs and menus belong to it.
+   */
+  public get presentingWindow(): BrowserWindow {
+    const host = this.dockHost;
+    return host && !host.isWindowGone() ? host.window : this.window;
+  }
+
+  /** Size the page area is laid out against: the dock slot while docked, else the window's content box. */
+  public getSurfaceSize(): { width: number; height: number } {
+    if (this.dockRect) return { width: this.dockRect.width, height: this.dockRect.height };
+    const { width, height } = this.window.getContentBounds();
+    return { width, height };
+  }
+
+  /** Keep the root filling the own window; a docked or minimized (zero-sized) window is left alone. */
+  private syncRootToWindow(): void {
+    if (!this.root || this.dockHost || this.isWindowGone()) return;
+    const { width, height } = this.window.getContentBounds();
+    if (width > 0 && height > 0) this.root.setBounds({ x: 0, y: 0, width, height });
+  }
+
+  /**
+   * Show this shell's Web Hub inside `host`'s window at `rect` (host content coordinates).
+   * Moves the root view between windows: no tab view is recreated, so no page reloads.
+   * Calling it again while docked only moves and resizes the slot.
+   */
+  public dockInto(host: ProjectWindowShell, rect: ShellDockRect): boolean {
+    if (!this.root || host === this || this.chromeDisposed || this.isWindowGone() || host.isWindowGone()) return false;
+    const hostSize = host.window.getContentBounds();
+    const bounds = normalizeDockRect(rect, { width: hostSize.width, height: hostSize.height });
+    if (!bounds) return false;
+    const moved = this.dockHost !== host;
+    if (moved) {
+      this.undock();
+      try {
+        this.window.contentView.removeChildView(this.root);
+        host.window.contentView.addChildView(this.root);
+      } catch (err) {
+        console.error('[project-window-shell] dock failed:', err);
+        try { this.window.contentView.addChildView(this.root); } catch {}
+        this.syncRootToWindow();
+        return false;
+      }
+      this.dockHost = host;
+      host.guests.add(this);
+      this.sidebarView?.setVisible(false);
+      for (const name of ['show', 'restore', 'focus', 'blur'] as const) {
+        const forward = (): void => this.emitSurfaceEvent(name);
+        (host.window as NodeJS.EventEmitter).on(name, forward);
+        this.dockForwarders.push([name, forward]);
+      }
+    }
+    this.dockRect = bounds;
+    this.root.setBounds(bounds);
+    this.emitSurfaceEvent('resize');
+    // A view reparented into another window may not be composited yet: present it again.
+    if (moved) this.emitSurfaceEvent('show');
+    return true;
+  }
+
+  /** Return the Web Hub to this shell's own window (hidden or not is the caller's decision). */
+  public undock(): void {
+    const host = this.dockHost;
+    if (!host) return;
+    this.leaveDockHost(host);
+    if (!this.isWindowGone() && this.root) {
+      try { this.window.contentView.addChildView(this.root); } catch (err) { console.error('[project-window-shell] undock failed:', err); }
+      this.syncRootToWindow();
+      this.sidebarView?.setVisible(true);
+    }
+    this.emitSurfaceEvent('resize');
+    this.emitSurfaceEvent('show');
+  }
+
+  /** Forget the dock host and take the root out of its window; the root is left parentless. */
+  private leaveDockHost(host: ProjectWindowShell): void {
+    for (const [name, forward] of this.dockForwarders.splice(0)) {
+      try { (host.window as NodeJS.EventEmitter).removeListener(name, forward); } catch {}
+    }
+    host.guests.delete(this);
+    if (!host.isWindowGone() && this.root) {
+      try { host.window.contentView.removeChildView(this.root); } catch {}
+    }
+    this.dockHost = null;
+    this.dockRect = null;
+  }
+
+  private releasedGuests: Array<[ProjectWindowShell, ShellDockRect]> = [];
+
+  /** Hand every docked guest back to its own window: this window is about to go away. */
+  private releaseGuests(): void {
+    this.releasedGuests = [];
+    for (const guest of [...this.guests]) {
+      if (guest.dockRect) this.releasedGuests.push([guest, guest.dockRect]);
+      guest.undock();
+    }
+  }
+
+  /** A close that did not happen: put the guests released for it back where they were. */
+  private restoreReleasedGuests(): void {
+    const released = this.releasedGuests;
+    this.releasedGuests = [];
+    if (this.window.isDestroyed()) return;
+    for (const [guest, rect] of released) guest.dockInto(this, rect);
   }
 
   /**
@@ -827,6 +1013,7 @@ export class ProjectWindowShell {
     const attempt = this.activeCloseAttempt;
     if (attempt !== null && attempt.isAuthorized()) {
       attempt.consume();
+      this.releaseGuests();
       // Veto detection needs the final state of this dispatch, so it runs after every
       // listener for the close event has had its turn.
       queueMicrotask(() => { this.settleFromCloseDispatch(attempt, event); });
@@ -872,6 +1059,7 @@ export class ProjectWindowShell {
   private completeCloseAttempt(attempt: ActiveCloseAttempt, outcome: SurfaceCloseOutcome): void {
     if (attempt.isSettled()) return;
     if (outcome !== 'closed') {
+      if (outcome === 'vetoed') this.restoreReleasedGuests();
       attempt.settle(outcome);
       return;
     }
@@ -1046,7 +1234,7 @@ export class ProjectWindowShell {
       // views alone could never see a sidebar or a backdrop that outlived its disposal.
       if (contents) this.disposedChrome.push({ role, contents });
       try {
-        if (!this.window.isDestroyed()) this.window.contentView.removeChildView(view);
+        if (!this.window.isDestroyed()) this.surface.removeChildView(view);
       } catch {}
       try {
         if (!contents || (typeof contents.isDestroyed === 'function' && contents.isDestroyed())) return;
@@ -1072,6 +1260,8 @@ export class ProjectWindowShell {
    * disposes a shared service.
    */
   public dispose(): void {
+    this.releaseGuests();
+    if (this.dockHost) this.leaveDockHost(this.dockHost);
     this.disposeChrome();
     this.displayChangeListeners.clear();
     try {
