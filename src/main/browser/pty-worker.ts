@@ -16,9 +16,10 @@ import { spawn as spawnProcess } from 'node:child_process';
 import * as pty from 'node-pty';
 import { absorbConoutRelayErrors } from './pty-conout-relay';
 import { releaseAgentHandles, settleConsoleListOnAgentExit } from './pty-agent-teardown';
+import { createConptyDllDa1Filter } from './conpty-dll-da1';
 
 export type PtyWorkerRequest =
-  | { op: 'spawn'; token: number; file: string; options: pty.IPtyForkOptions | pty.IWindowsPtyForkOptions; useConpty: boolean; fallbackCwd: string }
+  | { op: 'spawn'; token: number; file: string; options: pty.IPtyForkOptions | pty.IWindowsPtyForkOptions; useConpty: boolean; useConptyDll: boolean; fallbackCwd: string }
   | { op: 'write'; token: number; data: string }
   | { op: 'resize'; token: number; cols: number; rows: number }
   | { op: 'pause'; token: number }
@@ -82,7 +83,11 @@ function handleSpawn(req: Extract<PtyWorkerRequest, { op: 'spawn' }>): void {
   try {
     if (req.useConpty) {
       try {
-        child = spawnOnce(req.file, { ...req.options, useConpty: true } as pty.IWindowsPtyForkOptions, req.fallbackCwd);
+        child = spawnOnce(
+          req.file,
+          { ...req.options, useConpty: true, ...(req.useConptyDll ? { useConptyDll: true } : {}) } as pty.IWindowsPtyForkOptions,
+          req.fallbackCwd,
+        );
       } catch (err) {
         conptyFailed = true;
         conptyError = err instanceof Error ? err.message : String(err);
@@ -98,13 +103,18 @@ function handleSpawn(req: Extract<PtyWorkerRequest, { op: 'spawn' }>): void {
     return;
   }
   const token = req.token;
+  const filterDa1 = req.useConpty && req.useConptyDll && !conptyFailed
+    ? createConptyDllDa1Filter((reply) => child.write(reply))
+    : null;
   // Unhandled here, the relay's teardown EPIPE would end this thread and every shell it hosts.
   absorbConoutRelayErrors(child);
   // Otherwise each ConPTY kill holds this thread open 5 s, and shutdown waits for the thread.
   settleConsoleListOnAgentExit(child);
   ptys.set(token, child);
   post({ type: 'spawned', token, pid: child.pid, conptyFailed, ...(conptyError ? { conptyError } : {}) });
-  child.onData((data) => {
+  child.onData((rawData) => {
+    const data = filterDa1 ? filterDa1(rawData) : rawData;
+    if (!data) return;
     const prev = pendingData.get(token);
     pendingData.set(token, prev === undefined ? data : prev + data);
     if (!flushScheduled) {

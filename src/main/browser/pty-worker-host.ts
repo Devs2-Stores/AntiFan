@@ -38,6 +38,8 @@ export interface WorkerPtySpawnOptions {
   cwd: string;
   env: Record<string, string>;
   useConpty: boolean;
+  /** ConPTY through node-pty's bundled OpenConsole instead of the inbox conhost. */
+  useConptyDll: boolean;
   fallbackCwd: string;
   /** ConPTY refused and the worker fell back to winpty for this spawn. */
   onConptyFailed?: (message: string) => void;
@@ -146,6 +148,7 @@ export class PtyWorkerHost {
       file,
       options: { cols: options.cols, rows: options.rows, cwd: options.cwd, env: options.env },
       useConpty: options.useConpty,
+      useConptyDll: options.useConptyDll,
       fallbackCwd: options.fallbackCwd,
     });
     return proxy;
