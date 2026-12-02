@@ -23,6 +23,7 @@ import { AntiFanTab, SplitPaneId, AntiFanPickedElement, TOOLBAR_CHANNELS, SIDEBA
 import { buildBridgeHealthReport, subscribeBridgeHealth } from '../bridge/bridge-health';
 import { RunStateService } from '../run/run-state-service';
 import { LeaderRegistry } from '../leader/leader-registry';
+import { pickCloseSuccessor } from './close-successor';
 import { registerLeaderPlacementPort, type LeaderPlacementRequest, type LeaderPlacementResult } from '../leader/leader-runtime';
 import { readLeaderJobsBoard } from '../leader/leader-jobs-board';
 import { AUTOMATION_IPC_ROUTES } from '../automation/ipc';
@@ -3984,6 +3985,7 @@ export class NativeTabHost extends EventEmitter {
         return false;
       }
       host.clearTerminalAgentAffinity(id);
+      host.retargetSelectionBeforeClose(id);
       return TerminalManager.getInstance().closeSession(id);
     },
   },
@@ -4006,6 +4008,7 @@ export class NativeTabHost extends EventEmitter {
         return false;
       }
       host.clearTerminalAgentAffinity(id);
+      host.retargetSelectionBeforeClose(id);
       return TerminalManager.getInstance().closeSession(id);
     },
   },
@@ -7933,6 +7936,35 @@ export class NativeTabHost extends EventEmitter {
       LeaderRegistry.getInstance().forget(closedId);
     } catch (err) {
       console.warn('[native-tab-host] failed to prune leader registry:', err);
+    }
+  }
+
+  /**
+   * Before a terminal is closed, move every selection that points at it to its neighbour in the
+   * same owner's rows. Each window's own selection (`windowSelectedSession`) and the process-wide
+   * active row would otherwise fall back to a row of ANY project once the closed one is gone,
+   * which moves the manager's strip and sidebar to another project. A selection that points
+   * elsewhere is left alone. Runs in the host so it holds for a terminal daemon that still
+   * runs the older `closeSession`.
+   */
+  private retargetSelectionBeforeClose(closingId: string): void {
+    if (!closingId) return;
+    try {
+      const tm = TerminalManager.getInstance();
+      const registry = LeaderRegistry.getInstance();
+      const successor = pickCloseSuccessor(
+        tm.listSessions() as unknown as Array<{ id: string; splitOf?: string }>,
+        closingId,
+        (sid) => this.sessionOwnerKey(sid),
+        (sid) => registry.workerOf(sid)?.leaderId === closingId,
+      );
+      if (!successor) return;
+      for (const [senderId, selected] of Array.from(this.windowSelectedSession.entries())) {
+        if (selected === closingId) this.rememberWindowSession(senderId, successor);
+      }
+      if (tm.getActiveSessionId() === closingId) void Promise.resolve(tm.switchSession(successor)).catch(() => {});
+    } catch (err) {
+      console.warn('[native-tab-host] failed to retarget selection before close:', err);
     }
   }
 

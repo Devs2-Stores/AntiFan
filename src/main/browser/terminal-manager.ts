@@ -10,6 +10,7 @@ import { StorageLocations } from '../config/storage-locations';
 import { TerminalWaitInput, TerminalWaitResult, CapabilityError, CONTROL_PLANE_DEFAULT_PROJECT_ID } from '../../shared/control-plane-contracts';
 import { TerminalDeltaResult, TerminalJournalEntry, TerminalAckPayload, TerminalSyncViewResult, TerminalSleepResult, TerminalRoleMeta } from '../../shared/contracts';
 import { ownerKey } from './window-owner';
+import { pickCloseSuccessor } from './close-successor';
 import { PtyWorkerHost } from './pty-worker-host';
 import { absorbConoutRelayErrors } from './pty-conout-relay';
 import { applyShellPriority } from './shell-priority';
@@ -3802,6 +3803,9 @@ export class TerminalManager extends EventEmitter {
   public async closeSession(id: string): Promise<boolean> {
     const s = this.sessions.get(id);
     if (!s || s.splitOf) return false;
+    // Chosen while the closing row is still listed: its neighbour in its own owner's rows, not
+    // the first row of every project, which would drag the selection to another project.
+    const successor = pickCloseSuccessor(this.listSessions(), id, (sid) => this.sessionOwnerKey(sid));
     // Every split is its own PTY: closing the parent releases all of them, or a
     // sibling split survives as an orphan with no tab that could ever show or close it.
     const splits = [...this.sessions.values()].filter(x => x.splitOf === id);
@@ -3819,7 +3823,7 @@ export class TerminalManager extends EventEmitter {
     this.dirtySessionIds.delete(id);
     this.pruneSubscribersForSession(id);
     if (this.activeSessionId === id) {
-      this.activeSessionId = this.listSessions()[0]?.id || '';
+      this.activeSessionId = successor;
     }
     this.emit('session-closed', { id, generation: s.sessionGeneration });
     this.persist();
