@@ -23,9 +23,9 @@ import { defaultDirs, readRegistry } from "./fleet-watch.mjs";
 import { planReap } from "./reap-workers.mjs";
 import { parseFileList, collectOverlaps, groupOverlaps, gitToplevel, roundBase, normFile, DONE_STATES } from "./file-overlap.mjs";
 import { workerTranscriptText } from "./worker-status.mjs";
-import { nudgeEnter } from "./worker-nudge.mjs";
+import { nudgeEnter, nudgeText } from "./worker-nudge.mjs";
 import { ensureAgyTrustedWorkspace } from "./agy-trust.mjs";
-import { detectAgyDialog, isTrustDialogForRound, readPaneSnapshot } from "./agy-dialog.mjs";
+import { detectAgyDialog, detectAgyStopped, isTrustDialogForRound, readPaneSnapshot } from "./agy-dialog.mjs";
 
 export { ensureAgyTrustedWorkspace };
 
@@ -39,6 +39,21 @@ let paneProbeImpl = (terminal) => readPaneSnapshot(terminal);
 /** Test seam: replace the function that reads an Agy worker pane's live buffer + cwd. */
 export function setPaneProbeImpl(fn) {
   paneProbeImpl = fn;
+}
+
+let nudgeTextImpl = (terminal, text) => nudgeText(terminal, text);
+/** Test seam: replace the function that types one line (plus Enter) into a stopped Agy worker pane. */
+export function setNudgeTextImpl(fn) {
+  nudgeTextImpl = fn;
+}
+
+/** Nudges `wait` sends one Agy round that stopped on an API error or parked idle without a report, before worker-error. */
+export const AGY_MAX_NUDGES = 2;
+
+function agyNudgeMessage(kind, round) {
+  return kind === "api_error"
+    ? `Lỗi API vừa rồi là tạm thời. Tiếp tục đúng nhiệm vụ trong ${round.promptPath} từ chỗ đang dở, ghi report vào ${round.reportPath} rồi kết thúc.`
+    : `Bạn đã dừng nhưng chưa có report hoàn chỉnh ở ${round.reportPath}. Hoàn tất nhiệm vụ trong ${round.promptPath}, ghi report (STATUS khác PENDING) rồi kết thúc.`;
 }
 import { crossCheckRound } from "./evidence-xcheck.mjs";
 import { blockWarning, defaultAuthDb, defaultConfigFile, isIdeSuffixRoute, providerBlock, resolveWorkerModel } from "./worker-model.mjs";
@@ -241,6 +256,12 @@ Commands
        the transcript shows one: turnEnded true means it ended its turn, e.g. parked on a background job}, exit 9, the
        round stays open. Check the worker, nudge or recycle it, then run wait again: the same round is reported again
        only after another --stall-min of silence.
+       An Agy round (no run file) is read from its pane every --dialog-check-sec seconds (default 60, 0 turns it off)
+       via terminal.wait outputTail: a pane restored after an app restart (last line "── phiên trước ──") is dead
+       (worker-dead, exit 6); an API error line (INVALID_ARGUMENT (code 400) …, Error ID:) after its last activity, or
+       its input box with no spinner and no output between two reads, gets one line telling it to carry on (event
+       agy-nudged {kind: api_error|idle, line, n}, wait goes on), at most 2 per round; still stopped after that, or the
+       nudge could not be sent: event worker-error {kind, line, nudges}, exit 9, the round stays open.
   validate-report --job DIR [--round N]
        Check the round's report file; state=reported (needs_input for a NEEDS_INPUT report). A round the ledger marked
        worker-dead whose report file exists and passes every check is accepted (the worker was alive after all): the round
@@ -1860,6 +1881,47 @@ async function cmdWait(flags, opts = {}) {
               ...(r.trustAutoAccept ? { trustAutoAccept: r.trustAutoAccept } : {}),
             });
             return EXIT.NEEDS_INPUT;
+          }
+          const stop = pane?.buffer ? detectAgyStopped(pane.buffer) : null;
+          if (stop?.kind === "restored") {
+            r.deadAt = now;
+            r.deadWhy = `agy worker ${r.worker.terminal}: pane was restored after an AntiFan restart (last line "${stop.line}") and agy is no longer running; no report`;
+            job.state = stateAfterFailure(job, r);
+            saveJob(dir, job);
+            emit({ cmd: "wait", event: "worker-dead", job: job.job, round: r.n, kind: r.kind, worker: r.worker.terminal, cli: "agy", why: r.deadWhy, runState: null, lastTool: null, state: job.state });
+            return EXIT.WORKER_DEAD;
+          }
+          // One idle sample is not proof (the footer also shows between steps): idle counts only when the pane's output
+          // sequence did not move between two probes at least dialogCheckMs apart. An API error line after the last
+          // activity line is proof on its own.
+          const seqKey = typeof pane?.lastSeq === "number" ? pane.lastSeq : pane?.buffer ? `len:${pane.buffer.length}` : null;
+          let stopped = stop?.kind === "api_error" ? stop : null;
+          if (stop?.kind === "idle") {
+            const prev = r.agyIdleProbe;
+            if (prev && prev.seq === seqKey && now - prev.at >= dialogCheckMs) stopped = stop;
+            else if (!prev || prev.seq !== seqKey) {
+              r.agyIdleProbe = { seq: seqKey, at: now };
+              saveJob(dir, job);
+            }
+          } else if (r.agyIdleProbe) {
+            delete r.agyIdleProbe;
+            saveJob(dir, job);
+          }
+          if (stopped) {
+            const done = r.agyNudges ?? 0;
+            if (done >= AGY_MAX_NUDGES) {
+              emit({ cmd: "wait", event: "worker-error", job: job.job, round: r.n, worker: r.worker.terminal, cli: "agy", kind: stopped.kind, line: stopped.line, nudges: done, note: `agy worker is still stopped after ${done} nudges: read the pane, then close it or dispatch a new round` });
+              return EXIT.STALLED;
+            }
+            const nudge = await nudgeTextImpl(r.worker.terminal, agyNudgeMessage(stopped.kind, r));
+            if (!nudge?.sent) {
+              emit({ cmd: "wait", event: "worker-error", job: job.job, round: r.n, worker: r.worker.terminal, cli: "agy", kind: stopped.kind, line: stopped.line, nudges: done, nudge, note: "agy worker is stopped and the nudge was not sent: read the pane and nudge it by hand" });
+              return EXIT.STALLED;
+            }
+            r.agyNudges = done + 1;
+            delete r.agyIdleProbe;
+            saveJob(dir, job);
+            emit({ cmd: "wait", event: "agy-nudged", job: job.job, round: r.n, worker: r.worker.terminal, cli: "agy", kind: stopped.kind, line: stopped.line, n: r.agyNudges });
           }
           dialogDueAt.set(r.n, now + dialogCheckMs);
         }

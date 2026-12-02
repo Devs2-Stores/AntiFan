@@ -263,7 +263,51 @@ export function isTrustDialogForRound(dialog, { roundCwd = null, jobCwd = null, 
   return { match: true, workspace: dialog.workspace, expectedCwd };
 }
 
-/** Read a test-injected pane snapshot from `LEADER_PANE_SNAPSHOT_DIR` (JSON `{cwd, buffer}` or plain `.txt`). */
+// Agy pane "stopped" detection. The TUI redraws a braille spinner line ("⣯  3/6 steps · Reading file...") many times a
+// second while a turn runs, so a stopped pane is one whose tail shows something AFTER the last activity line.
+const AGY_ACTIVITY_RE = /^(?:[\u2801-\u28ff]|\d+\/\d+\s+steps\s+·|(?:Working|Thinking|Reading|Running|Writing|Editing|Searching|Exploring|Analyzing|Planning)\b.*\.\.\.)/;
+const AGY_API_ERROR_RE = /\b(?:INVALID_ARGUMENT|RESOURCE_EXHAUSTED|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|PERMISSION_DENIED|FAILED_PRECONDITION|UNAUTHENTICATED)\b.*\(code \d{3}\)/;
+const AGY_ERROR_ID_RE = /^Error ID:/;
+const AGY_FOOTER_RE = /\?\s*for shortcuts|Accept-edits mode|^>\s*$/i;
+const AGY_BG_TASKS_RE = /\b[1-9]\d*\s+task\(s\)/;
+const RESTORE_SEPARATOR_RE = /^──\s*phiên trước\s*──$/;
+
+/**
+ * Classify an Agy pane tail (raw ANSI) as stopped, or null while it works or when nothing is recognisable.
+ * - api_error: an API error line (`INVALID_ARGUMENT (code 400)` …) or `Error ID:` sits after the last activity line.
+ * - restored: the pane was restored after an app restart (`── phiên trước ──`) and no Agy output followed it: agy is gone.
+ * - idle: the input box / `? for shortcuts` footer sits after the last activity line and the footer shows no background
+ *   task. One sample is not proof (the footer is redrawn while working too): callers confirm with an unchanged lastSeq.
+ * Returns { kind, line } with `line` clipped to 400 chars.
+ */
+export function detectAgyStopped(rawBuffer) {
+  if (typeof rawBuffer !== "string" || !rawBuffer.trim()) return null;
+  const lines = stripAnsi(rawBuffer)
+    .split("\n")
+    .map((l) => stripBoxChrome(l))
+    .filter((l) => !isBoxBorder(l));
+  if (!lines.length) return null;
+  const isAgyLine = (l) => AGY_ACTIVITY_RE.test(l) || AGY_FOOTER_RE.test(l) || AGY_API_ERROR_RE.test(l) || AGY_ERROR_ID_RE.test(l);
+  const lastIndex = (re) => {
+    for (let i = lines.length - 1; i >= 0; i--) if (re.test(lines[i])) return i;
+    return -1;
+  };
+  const sepIdx = lastIndex(RESTORE_SEPARATOR_RE);
+  if (sepIdx >= 0 && !lines.slice(sepIdx + 1).some(isAgyLine)) return { kind: "restored", line: clip(lines[sepIdx]) };
+
+  const activityIdx = lastIndex(AGY_ACTIVITY_RE);
+  const errLines = [lastIndex(AGY_API_ERROR_RE), lastIndex(AGY_ERROR_ID_RE)].filter((i) => i > activityIdx).sort((a, b) => a - b);
+  if (errLines.length) return { kind: "api_error", line: clip(errLines.map((i) => lines[i]).join(" ")) };
+  const footerIdx = lastIndex(AGY_FOOTER_RE);
+  if (footerIdx > activityIdx) {
+    const statusLine = lines[lastIndex(/\?\s*for shortcuts/i)] ?? "";
+    if (AGY_BG_TASKS_RE.test(statusLine)) return null;
+    return { kind: "idle", line: clip(lines[footerIdx]) };
+  }
+  return null;
+}
+
+/** Read a test-injected pane snapshot from `LEADER_PANE_SNAPSHOT_DIR` (JSON `{cwd, buffer, lastSeq}` or plain `.txt`). */
 export function readSnapshotFromDir(dir, terminal) {
   if (!dir || !terminal) return null;
   const jsonFile = path.join(dir, `${terminal}.json`);
@@ -274,6 +318,7 @@ export function readSnapshotFromDir(dir, terminal) {
         terminal,
         cwd: typeof raw.cwd === "string" ? raw.cwd : null,
         buffer: typeof raw.buffer === "string" ? raw.buffer : "",
+        lastSeq: typeof raw.lastSeq === "number" ? raw.lastSeq : null,
       };
     }
   } catch {}
@@ -283,6 +328,7 @@ export function readSnapshotFromDir(dir, terminal) {
       terminal,
       cwd: null,
       buffer: fs.readFileSync(txtFile, "utf8"),
+      lastSeq: null,
     };
   } catch {}
   return null;
@@ -299,6 +345,7 @@ function extractTerminalRows(answer) {
 
 const BRIDGE_FILES = ["bridge-dev.json", "bridge.json", "antifan_bridge_dev.json", "antifan_bridge.json"];
 const PANE_PROBE_TIMEOUT_MS = 10_000;
+const PANE_TAIL_WAIT_MS = 2_000;
 
 function hasLiveBridgeForConfig(env, configDir) {
   if (env?.ANTIFAN_BRIDGE_PORT) return true;
@@ -307,8 +354,11 @@ function hasLiveBridgeForConfig(env, configDir) {
 }
 
 /**
- * Read a worker pane's live buffer + cwd via AntiFan's `terminal.list { includeBuffer: true }` (or `LEADER_PANE_SNAPSHOT_DIR`
- * in isolated tests). Fail-open: returns null when not run from a marked Leader or when AntiFan MCP is unavailable.
+ * Read a worker pane's live tail + cwd (or `LEADER_PANE_SNAPSHOT_DIR` in isolated tests). The cwd comes from
+ * `terminal.list { includeBuffer: false }`; the buffer from `terminal.wait` output-match on any character, which answers
+ * at once with that pane's last 4096 raw bytes (`outputTail`) and `lastSeq`. `terminal.list { includeBuffer: true }`
+ * is no use here: it splits one byte budget over every session, so a background pane comes back with ~100 bytes.
+ * Fail-open: returns null when not run from a marked Leader or when AntiFan MCP is unavailable.
  */
 export async function readPaneSnapshot(terminal, env = process.env, deps = {}) {
   if (!terminal) return null;
@@ -328,27 +378,28 @@ export async function readPaneSnapshot(terminal, env = process.env, deps = {}) {
   try {
     const query = (async () => {
       if (!deps.mcp) await mcp.start();
-      return mcp.call("terminal.list", { includeBuffer: true });
+      const rows = extractTerminalRows(await mcp.call("terminal.list", { includeBuffer: false }));
+      const hit = rows.find((r) => (r?.id ?? r?.sessionId) === terminal);
+      if (!hit) return null;
+      const tail = await mcp.call("terminal.wait", { sessionId: terminal, condition: "output-match", pattern: "[\\s\\S]", timeoutMs: PANE_TAIL_WAIT_MS });
+      return {
+        terminal,
+        cwd: typeof hit.cwd === "string" ? hit.cwd : null,
+        buffer: typeof tail?.outputTail === "string" ? tail.outputTail : "",
+        lastSeq: typeof tail?.lastSeq === "number" ? tail.lastSeq : null,
+      };
     })();
-    const answer = await Promise.race([
+    return await Promise.race([
       query,
       new Promise((_, reject) => {
         timer = setTimeout(() => reject(new Error("pane probe timed out")), timeoutMs);
         timer.unref?.();
       }),
     ]);
-    const rows = extractTerminalRows(answer);
-    const hit = rows.find((r) => (r?.id ?? r?.sessionId) === terminal);
-    if (!hit) return null;
-    return {
-      terminal,
-      cwd: typeof hit.cwd === "string" ? hit.cwd : null,
-      buffer: typeof hit.buffer === "string" ? hit.buffer : "",
-    };
   } catch {
     return null;
   } finally {
-    if (timer) clearTimeout(timer);
+    clearTimeout(timer);
     if (!deps.mcp) mcp.stop();
   }
 }

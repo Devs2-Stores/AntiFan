@@ -5,7 +5,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { pendingAskOf } from "./ask-dialog.mjs";
-import { detectAgyDialog, readPaneSnapshot } from "./agy-dialog.mjs";
+import { detectAgyDialog, detectAgyStopped, readPaneSnapshot } from "./agy-dialog.mjs";
 import { defaultSessionsDir, effectiveRunState, findSessionFile, judgeLiveness, pidAlive, sessionActivityAt, START_GRACE_MS, UNDELIVERED_AFTER_MS, undeliveredWhy } from "./worker-liveness.mjs";
 import { modelWarnings, resolveWorkerModel } from "./worker-model.mjs";
 
@@ -248,24 +248,34 @@ export function startingOf(opts, now = Date.now()) {
   };
 }
 
+/**
+ * Status of an Agy worker (no run file) from one read of its pane: waiting_user at a dialog; dead when the pane was
+ * restored after an app restart; api_error when an API error sits after its last activity; idle at its input box with
+ * no spinner (one read: `leader-job wait` confirms over two reads before it nudges); unknown when the pane could not be
+ * read; running otherwise.
+ */
 function agyStatusFromPane(opts, record, pane, now) {
   const dialog = pane?.buffer ? detectAgyDialog(pane.buffer) : null;
+  if (!dialog && record?.cli !== "agy") return null;
   const assignedAt = typeof record?.assignedAt === "number" && record.assignedAt > 0 ? record.assignedAt : null;
-  const ageSec = assignedAt !== null ? Math.max(0, Math.round((now - assignedAt) / 1000)) : null;
+  const base = {
+    ok: true,
+    terminal: opts.terminal,
+    cli: "agy",
+    ompAlive: false,
+    ...(assignedAt !== null ? { assignedAt, ageSec: Math.max(0, Math.round((now - assignedAt) / 1000)) } : {}),
+    ...(pane?.cwd ? { cwd: pane.cwd } : {}),
+    ...(typeof pane?.lastSeq === "number" ? { lastSeq: pane.lastSeq } : {}),
+  };
   if (dialog) {
     return {
       code: 0,
       out: {
-        ok: true,
-        terminal: opts.terminal,
-        cli: "agy",
+        ...base,
         state: "waiting_user",
         rawState: "agy-dialog",
-        ompAlive: false,
         dead: false,
         why: null,
-        ...(assignedAt !== null ? { assignedAt, ageSec } : {}),
-        ...(pane?.cwd ? { cwd: pane.cwd } : {}),
         dialogKind: dialog.kind,
         ...(dialog.workspace ? { workspace: dialog.workspace } : {}),
         ask: dialog,
@@ -273,24 +283,20 @@ function agyStatusFromPane(opts, record, pane, now) {
       },
     };
   }
-  if (record?.cli === "agy") {
-    return {
-      code: 0,
-      out: {
-        ok: true,
-        terminal: opts.terminal,
-        cli: "agy",
-        state: "running",
-        rawState: "agy",
-        ompAlive: false,
-        dead: false,
-        why: null,
-        ...(assignedAt !== null ? { assignedAt, ageSec } : {}),
-        ...(pane?.cwd ? { cwd: pane.cwd } : {}),
-      },
-    };
+  if (!pane) {
+    return { code: 0, out: { ...base, state: "unknown", rawState: "agy-no-pane", dead: false, why: "pane not readable: not run from this worker's Leader, or AntiFan MCP unavailable" } };
   }
-  return null;
+  const stop = detectAgyStopped(pane.buffer);
+  if (stop?.kind === "restored") {
+    return { code: 0, out: { ...base, state: "dead", rawState: "agy-restored", dead: true, why: "pane was restored after an AntiFan restart and agy is no longer running", line: stop.line } };
+  }
+  if (stop?.kind === "api_error") {
+    return { code: 0, out: { ...base, state: "api_error", rawState: "agy-api-error", dead: false, why: "agy stopped on an API error and waits at its input box", line: stop.line } };
+  }
+  if (stop?.kind === "idle") {
+    return { code: 0, out: { ...base, state: "idle", rawState: "agy-idle", dead: false, why: "agy shows its input box with no spinner (one read; leader-job wait confirms over two reads)", line: stop.line } };
+  }
+  return { code: 0, out: { ...base, state: "running", rawState: "agy", dead: false, why: null } };
 }
 
 export function status(opts, now = Date.now()) {
