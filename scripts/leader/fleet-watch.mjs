@@ -78,6 +78,7 @@ import { pathToFileURL } from "node:url";
 import { pendingAskOf } from "./ask-dialog.mjs";
 import { FALLBACK_TICK_MS, nextRunChange } from "./event-wait.mjs";
 import { collectOverlaps, DONE_STATES, isGlob } from "./file-overlap.mjs";
+import { parseReport } from "./report.mjs";
 import { defaultSessionsDir, effectiveRunState, pidAlive, sessionActivityAt, START_GRACE_MS } from "./worker-liveness.mjs";
 import { collectPendingQuestions } from "./worker-questions.mjs";
 import { liveness, workerTranscriptText } from "./worker-status.mjs";
@@ -572,14 +573,22 @@ export function inspectWorker(worker, run, ctx) {
     runStartedAt: typeof run?.runStartedAt === "number" ? run.runStartedAt : null,
   };
   const head = promptPathOf(run?.promptHead);
-  const prompts = [...new Set([...(ctx.ledgerPrompts ?? []), ...(head ? [head] : [])])];
+  const jobCtx = ctx.job ?? null;
+  const isAgy = jobCtx?.cli === "agy";
+  if (isAgy) row.cli = "agy";
+  const prompts = [...new Set([...(ctx.ledgerPrompts ?? []), ...(head ? [head] : []), ...(jobCtx?.promptPath ? [jobCtx.promptPath] : [])])];
   row.prompt = head ?? prompts[0] ?? null;
   const cands = ctx.reportOverride ? null : prompts.map((p) => reportCandidates(p));
-  const info = ctx.reportOverride
-    ? { expected: [ctx.reportOverride], found: [ctx.reportOverride] }
-    : { expected: [...new Set(cands.flatMap((c) => c.expected))], found: [...new Set(cands.flatMap((c) => c.found))] };
+  const expectedList = ctx.reportOverride
+    ? [ctx.reportOverride]
+    : [...new Set([...(jobCtx?.reportPath ? [jobCtx.reportPath] : []), ...cands.flatMap((c) => c.expected)])];
+  const foundList = ctx.reportOverride
+    ? [ctx.reportOverride]
+    : [...new Set([...(jobCtx?.reportPath && fs.existsSync(jobCtx.reportPath) ? [jobCtx.reportPath] : []), ...cands.flatMap((c) => c.found)])];
+  const info = { expected: expectedList, found: foundList };
   row.reportExpected = info.expected[0] ?? null;
-  row.report = pickReport(info.found, worker.assignedAt);
+  const reportSince = isAgy && jobCtx?.dispatchedAt > 0 ? jobCtx.dispatchedAt - 1 : worker.assignedAt;
+  row.report = pickReport(info.found, reportSince);
 
   if (run?.unreadable) {
     // Judged again on the next scan; only a file nobody rewrote for UNREADABLE_DEAD_MS means the OMP is gone.
@@ -591,6 +600,49 @@ export function inspectWorker(worker, run, ctx) {
     return row;
   }
   if (!run) {
+    if (isAgy) {
+      let complete = false;
+      if (row.report?.path) {
+        try {
+          const parsed = parseReport(fs.readFileSync(row.report.path, "utf8"));
+          const j = parsed.json;
+          complete =
+            parsed.errors.length === 0 &&
+            parsed.status !== null &&
+            j !== null &&
+            typeof j === "object" &&
+            !Array.isArray(j) &&
+            j.schema === "leader-report/1" &&
+            j.job === jobCtx.id &&
+            j.round === jobCtx.n &&
+            (j.status === undefined || j.status === parsed.status);
+        } catch {}
+      }
+      row.ompAlive = false;
+      row.runSeq = jobCtx.n ?? 1;
+      if (complete) {
+        row.phase = "idle";
+        row.state = "idle";
+        row.lastEventAt = row.report.mtime;
+        row.idleSec = Math.max(0, Math.round((now - row.report.mtime) / 1000));
+      } else if (jobCtx.settledAt || jobCtx.done) {
+        row.phase = "idle";
+        row.state = "idle";
+      } else {
+        const lastAt = Math.max(jobCtx.dispatchedAt || 0, worker.assignedAt || 0, row.report?.mtime || 0);
+        const quiet = lastAt ? Math.max(0, now - lastAt) : 0;
+        if (ctx.staleMs && lastAt && quiet > ctx.staleMs) {
+          row.phase = "stale";
+          row.state = null;
+          row.why = `agy worker: no report or progress for ${Math.round(quiet / 60_000)} min`;
+        } else {
+          row.phase = "running";
+          row.state = "running";
+          row.why = null;
+        }
+      }
+      return row;
+    }
     row.phase = age < ctx.graceMs ? "starting" : "no-omp";
     row.state = null;
     row.ompAlive = false;
@@ -737,6 +789,14 @@ export function scanFleet(opts, now = Date.now(), ledger = null) {
     return { error: `${opts.leader} is not a marked Leader terminal and drives no worker (pass --leader <terminalId> or run from the Leader's own terminal)` };
   }
   const led = ledger ?? loadLedger(opts.eventsFile);
+  let jobIndex = opts.jobIndex ?? null;
+  if (!jobIndex && opts.jobsRoot) {
+    try {
+      const cache = jobsCache(opts.jobsRoot);
+      cache.refresh();
+      jobIndex = jobIndexOf(cache.of(opts.leader));
+    } catch {}
+  }
   const rows = workers.map((w) => {
     try {
       return inspectWorker(w, readRunFile(opts.runsDir, w.terminal), {
@@ -747,6 +807,7 @@ export function scanFleet(opts, now = Date.now(), ledger = null) {
         pidOf: opts.pidOf,
         reportOverride: opts.reports?.get(w.terminal),
         ledgerPrompts: led.prompts.get(w.terminal),
+        job: jobIndex?.get(w.terminal) ?? null,
       });
     } catch (e) {
       // A run file of an unexpected shape must not stop the scan of every other worker: judged again next scan.
@@ -1128,9 +1189,13 @@ export function jobIndexOf(jobs) {
       id: job.job,
       state: job.state,
       n: r.n,
+      cli: typeof r.worker?.cli === "string" ? r.worker.cli : null,
+      promptPath: typeof r.promptPath === "string" ? r.promptPath.replace(/\\/g, "/") : null,
       reportPath: typeof r.reportPath === "string" ? r.reportPath.replace(/\\/g, "/") : null,
       files: Array.isArray(r.files) ? r.files.filter((f) => typeof f === "string") : [],
       dispatchedAt: typeof r.dispatchedAt === "number" ? r.dispatchedAt : 0,
+      settledAt: r.settledAt ?? null,
+      deadAt: r.deadAt ?? null,
       done: DONE_STATES.has(job.state),
     };
     const cur = idx.get(terminal);
@@ -1727,7 +1792,8 @@ export function createServe(opts, io = {}) {
       st.followError = String(e?.code ?? e?.message ?? e);
     }
     flush(t);
-    const scan = scanFleet(opts, t, ledger);
+    refreshJobs(t);
+    const scan = scanFleet({ ...opts, jobIndex: st.jobIndex }, t, ledger);
     if (scan.error) {
       if (!st.started) {
         out(`FLEET! watcher-error ${isoOf(t)} :: ${scan.error} -> fix it and start the service again`);
@@ -1878,6 +1944,7 @@ export function renderJson(result, opts, now = Date.now()) {
     out.push({
       type: "worker",
       terminal: r.terminal,
+      ...(r.cli ? { cli: r.cli } : {}),
       title: r.title,
       phase: r.phase,
       state: r.state,

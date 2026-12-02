@@ -476,4 +476,34 @@ describe("empty fleet, short --stale-min, report resolution, close scope", () =>
     assert.equal(nodeBinary("C:\\Users\\x\\AppData\\Local\\omp\\omp.exe"), "node");
     assert.equal(nodeBinary("C:\\Program Files\\nodejs\\node.exe"), "C:\\Program Files\\nodejs\\node.exe");
   });
+
+  test("an agy worker registered in a job with no OMP run file is not reported worker-no-omp and settles on valid report", async () => {
+    const f = makeFleet({ workers: { "terminal-agy-10": reg(LEADER, "agy task", 600_000) } });
+    const jobDir = path.join(f.jobs, "261201-0001-agy-test");
+    fs.mkdirSync(jobDir, { recursive: true });
+    const reportPath = path.join(jobDir, "agy-test.report.md").replace(/\\/g, "/");
+    fs.writeFileSync(
+      path.join(jobDir, "job.json"),
+      JSON.stringify({
+        schema: "leader-job/1",
+        job: "261201-0001-agy-test",
+        state: "dispatched",
+        leader: { terminal: LEADER },
+        rounds: [{ n: 1, worker: { terminal: "terminal-agy-10", cli: "agy" }, reportPath, dispatchedAt: BASE - 600_000 }],
+      }),
+    );
+
+    const first = await watchFleet(f.opts({ once: true, jobsRoot: f.jobs }));
+    assert.equal(first.rows[0].cli, "agy");
+    assert.equal(first.rows[0].phase, "running");
+    assert.ok(!kinds(first).includes("worker-no-omp:terminal-agy-10"), "must not report worker-no-omp for agy worker");
+
+    fs.writeFileSync(
+      reportPath,
+      `STATUS: DONE\n\nok\n\n\`\`\`json\n${JSON.stringify({ schema: "leader-report/1", status: "DONE", job: "261201-0001-agy-test", key: "agy-test", round: 1, notChecked: [] })}\n\`\`\`\n`,
+    );
+    const after = await watchFleet(f.opts({ once: true, jobsRoot: f.jobs }));
+    assert.equal(after.rows[0].phase, "idle");
+    assert.ok(kinds(after).includes("report:terminal-agy-10"));
+  });
 });

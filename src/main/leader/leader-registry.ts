@@ -15,6 +15,8 @@ export interface LeaderWorkerRecord {
    * placement (a terminal a Leader adopted by writing to it) or before this field existed: owner unknown.
    */
   ownerKey?: string;
+  /** Worker CLI runtime (`omp` or `agy`). Absent for legacy OMP records. */
+  cli?: 'omp' | 'agy';
 }
 
 /**
@@ -31,6 +33,10 @@ export interface LeaderMintedRecord {
   mintedAt: number;
   /** The Leader terminal whose placement created the capsule. Absent on a record written before this field existed. */
   leaderId?: string;
+  /** The project THIS placement minted for the folder (eager adoption's `create` branch), never an
+   *  adopted pre-existing ancestor project. Its presence lets close-worker remove a project born
+   *  outside the scratch allowlist: the Leader created it, so the Leader may remove it. */
+  mintedProjectId?: string;
 }
 
 interface LeaderRegistryFile {
@@ -116,6 +122,7 @@ export class LeaderRegistry extends EventEmitter {
           ...(typeof record.title === 'string' && record.title ? { title: record.title } : {}),
           assignedAt: typeof record.assignedAt === 'number' ? record.assignedAt : 0,
           ...(typeof record.ownerKey === 'string' && record.ownerKey ? { ownerKey: record.ownerKey } : {}),
+          ...(record.cli === 'agy' || record.cli === 'omp' ? { cli: record.cli } : {}),
         });
       }
     }
@@ -209,6 +216,7 @@ export class LeaderRegistry extends EventEmitter {
     const sameLeader = existing?.leaderId === leaderId ? existing : undefined;
     const nextTitle = cleanTitle || existing?.title;
     const nextOwner = cleanOwner || existing?.ownerKey;
+    const nextCli = existing?.cli;
     if (sameLeader && nextTitle === sameLeader.title && nextOwner === sameLeader.ownerKey) return true;
     const previous = existing;
     this.workerRecords.set(workerId, {
@@ -216,11 +224,27 @@ export class LeaderRegistry extends EventEmitter {
       ...(nextTitle ? { title: nextTitle } : {}),
       assignedAt: sameLeader?.assignedAt ?? Date.now(),
       ...(nextOwner ? { ownerKey: nextOwner } : {}),
+      ...(nextCli ? { cli: nextCli } : {}),
     });
     if (this.commit()) return true;
     // The change is not on disk: the hook reads the file, so an unsaved record gates nothing. Keep memory honest.
     if (previous) this.workerRecords.set(workerId, previous);
     else this.workerRecords.delete(workerId);
+    this.emit('change');
+    return false;
+  }
+
+  /**
+   * Follow a live re-attribution (lazy adoption or a manual Gắn vào… move) onto an already-recorded
+   * worker, so a later dispatch measures the owner the terminal actually carries. A session that is
+   * not a recorded worker is left alone; an unchanged or non-project owner key writes nothing.
+   */
+  public syncWorkerOwnerKey(sessionId: string, ownerKey: string): boolean {
+    const record = this.workerRecords.get(sessionId);
+    if (!record || !ownerKey.startsWith('project:') || record.ownerKey === ownerKey) return false;
+    this.workerRecords.set(sessionId, { ...record, ownerKey });
+    if (this.commit()) return true;
+    this.workerRecords.set(sessionId, record);
     this.emit('change');
     return false;
   }
@@ -248,7 +272,7 @@ export class LeaderRegistry extends EventEmitter {
    * on behalf of Leader `leaderId`. Returns whether the record is persisted. A worker's terminal id is
    * placed in at most one capsule.
    */
-  public recordMinted(workerId: string, record: { capsuleId: string; workspacePath: string; leaderId?: string }): boolean {
+  public recordMinted(workerId: string, record: { capsuleId: string; workspacePath: string; leaderId?: string; mintedProjectId?: string }): boolean {
     if (!workerId || !record.capsuleId || !record.workspacePath) return false;
     const previousRecord = this.mintedRecords.get(record.capsuleId);
     const previousPlacement = this.placements.get(workerId);
@@ -257,6 +281,7 @@ export class LeaderRegistry extends EventEmitter {
       workspacePath: record.workspacePath,
       mintedAt: Date.now(),
       ...(record.leaderId ? { leaderId: record.leaderId } : {}),
+      ...(record.mintedProjectId ? { mintedProjectId: record.mintedProjectId } : {}),
     });
     this.placements.set(workerId, record.capsuleId);
     if (this.commit()) return true;
@@ -304,6 +329,24 @@ export class LeaderRegistry extends EventEmitter {
   public workerOf(id: string): LeaderWorkerRecord | undefined {
     const record = this.workerRecords.get(id);
     return record ? { ...record } : undefined;
+  }
+
+  /**
+   * Whether `id` is recorded as an Agy worker (`cli: 'agy'`). Checks in-memory state first, then
+   * falls back to reading `leader-terminals.json` so an external `leader-job.mjs dispatch --cli agy`
+   * mark is visible without restarting Electron.
+   */
+  public isAgyWorker(id: string): boolean {
+    if (!id) return false;
+    const mem = this.workerRecords.get(id);
+    if (mem?.cli === 'agy') return true;
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.filePath(), 'utf8')) as Partial<LeaderRegistryFile>;
+      const rec = raw?.workers && typeof raw.workers === 'object' ? raw.workers[id] : undefined;
+      return rec?.cli === 'agy';
+    } catch {
+      return false;
+    }
   }
 
   /**

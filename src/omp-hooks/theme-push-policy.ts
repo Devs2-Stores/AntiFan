@@ -244,7 +244,7 @@ const ASK =
 
 const HRV_AUTH_WORDS = "login|logout|select|whoiam|refresh-all";
 const HRV_AUTH_SET: Record<string, true> = Object.fromEntries(HRV_AUTH_WORDS.split("|").map((word) => [word, true]));
-const HRV_AUTH_ALLOWED_TEXT = "hrv whoiam, hrv refresh-all (no --force), hrv select <org_id>, hrv login --no-open";
+const HRV_AUTH_ALLOWED_TEXT = "hrv whoiam, hrv refresh-all (no --force), hrv select <org_id>, hrv login --no-open [--org <org_id>]";
 
 /**
  * One Haravan sign-in command of a worker (user rule 09/11/2026): `whoiam`, `refresh-all` without
@@ -290,10 +290,18 @@ function planHrvAuthCommand(cmd: ThemeCommand, boundOrgId: string | null = null)
         );
       }
       return { decision: "allow" };
-    case "login":
-      return args.length === 1 && args[0] === "--no-open"
-        ? { decision: "allow" }
-        : block("must be exactly 'login --no-open'; a bare login opens a browser, and -t/--token, --print-url or any other option is refused.");
+    case "login": {
+      if (args.length === 1 && args[0] === "--no-open") return { decision: "allow" };
+      if (args.length === 3 && args[0] === "--no-open" && args[1] === "--org" && /^\d+$/.test(args[2] ?? "")) {
+        if (boundOrgId !== null && args[2] !== boundOrgId) {
+          return block(
+            `logs in for org ${args[2]}, but the theme folder this line runs in is bound to org ${boundOrgId} (.haravan-cli_local.json org_id). Run 'hrv login --no-open --org ${boundOrgId}' only.`,
+          );
+        }
+        return { decision: "allow" };
+      }
+      return block("must be exactly 'login --no-open' or 'login --no-open --org <org_id>'; a bare login opens a browser, and -t/--token, --print-url or any other option is refused.");
+    }
     default:
       return block(`is '${cmd.action}', which a worker may not run.`);
   }

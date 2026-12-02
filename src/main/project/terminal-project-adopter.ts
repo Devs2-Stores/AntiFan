@@ -117,21 +117,26 @@ function refusal(terminalSessionId: string, reason: string, folder: string, mess
   );
 }
 
+/** What an adoption settled on: the project now owning the terminal, and whether this call minted it
+ *  (`create`) or attached a pre-existing ancestor project (`existing`). An already-owned or refused
+ *  terminal yields no outcome. */
+export type TerminalAdoptionOutcome = { projectId: string; source: 'existing' | 'create' };
+
 /**
  * The adopter the control plane calls for a terminal whose scope is `unattributed`. Resolves
  * once the terminal carries a `project:<id>` owner key (or already did); throws a typed
  * `TERMINAL_SCOPE_UNRESOLVED` when no project can be chosen. Concurrent calls for one terminal
  * share one decision, so a terminal is never adopted into two projects.
  */
-export function createTerminalProjectAdopter(deps: TerminalProjectAdopterDeps): (terminalSessionId: string) => Promise<void> {
-  const inFlight = new Map<string, Promise<void>>();
+export function createTerminalProjectAdopter(deps: TerminalProjectAdopterDeps): (terminalSessionId: string) => Promise<TerminalAdoptionOutcome | undefined> {
+  const inFlight = new Map<string, Promise<TerminalAdoptionOutcome | undefined>>();
 
-  const adopt = async (terminalSessionId: string): Promise<void> => {
+  const adopt = async (terminalSessionId: string): Promise<TerminalAdoptionOutcome | undefined> => {
     const owner = parseOwnerKey(deps.sessionOwnerKey(terminalSessionId));
     // A project claim, even a corrupted one, is not an absence of project: it is measured (or
     // refused as unmeasurable) by the control plane and never restamped here. An agent-held
     // terminal keeps the key that ties it to its agent tab.
-    if (owner.kind === 'project' || owner.kind === 'malformed' || owner.kind === 'agent') return;
+    if (owner.kind === 'project' || owner.kind === 'malformed' || owner.kind === 'agent') return undefined;
 
     const cwd = await deps.sessionCwd(terminalSessionId);
     const decision = decideTerminalProjectAdoption(cwd, deps.knownProjects(), {
@@ -164,9 +169,10 @@ export function createTerminalProjectAdopter(deps: TerminalProjectAdopterDeps): 
         'The terminal could not be assigned to its project (it may have just closed).');
     }
     deps.journal?.('terminal-adoption.adopted', { terminalSessionId, projectId, source: decision.kind });
+    return { projectId, source: decision.kind };
   };
 
-  return (terminalSessionId: string): Promise<void> => {
+  return (terminalSessionId: string): Promise<TerminalAdoptionOutcome | undefined> => {
     const pending = inFlight.get(terminalSessionId);
     if (pending) return pending;
     const run = adopt(terminalSessionId).finally(() => { inFlight.delete(terminalSessionId); });

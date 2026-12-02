@@ -17,6 +17,8 @@ export interface ProcessRow {
 export type WatcherPlatform = 'haravan' | 'sapo' | 'shopify' | 'unknown';
 
 const WATCHER_COMMAND = /\btheme\s+(?:dev|watch)\b/i;
+const AGY_PROCESS_COMMAND = /\bagy(?:\.exe)?(?:["'\s]|$)/i;
+const CAPTURED_PROCESS_COMMAND = /\btheme\s+(?:dev|watch)\b|\bagy(?:\.exe)?(?:["'\s]|$)/i;
 
 /**
  * The platform a process command line runs a watcher for, or null when it is not a watcher. The
@@ -54,7 +56,7 @@ export function parseWmicCsv(output: string): ProcessRow[] {
     const match = /^[^,]*,(.*),(\d+),(\d+)\s*$/.exec(line);
     if (!match) continue;
     const command = (match[1] ?? '').trim();
-    rows.push({ pid: Number(match[3]), ppid: Number(match[2]), command: WATCHER_COMMAND.test(command) ? command : '' });
+    rows.push({ pid: Number(match[3]), ppid: Number(match[2]), command: CAPTURED_PROCESS_COMMAND.test(command) ? command : '' });
   }
   return rows;
 }
@@ -90,11 +92,39 @@ export function watchersUnder(rows: readonly ProcessRow[], rootPid: number): Wat
 }
 
 /**
- * Describes only the processes that could be a watcher: every other row keeps its pid and parent
+ * Whether any live descendant process under `rootPid` is running the `agy` CLI.
+ * Uses the same cycle-safe BFS walk as `watchersUnder`.
+ */
+export function hasAgyProcessUnder(rows: readonly ProcessRow[], rootPid: number): boolean {
+  const children = new Map<number, ProcessRow[]>();
+  for (const row of rows) {
+    const siblings = children.get(row.ppid);
+    if (siblings) siblings.push(row);
+    else children.set(row.ppid, [row]);
+  }
+  const seen = new Set<number>([rootPid]);
+  let frontier = [rootPid];
+  while (frontier.length > 0) {
+    const next: number[] = [];
+    for (const pid of frontier) {
+      for (const child of children.get(pid) ?? []) {
+        if (seen.has(child.pid)) continue;
+        seen.add(child.pid);
+        if (AGY_PROCESS_COMMAND.test(child.command)) return true;
+        next.push(child.pid);
+      }
+    }
+    frontier = next;
+  }
+  return false;
+}
+
+/**
+ * Describes only the processes that could be a watcher or agy CLI: every other row keeps its pid and parent
  * (the walk needs the tree) but no command text, which keeps the output small.
  */
 const WINDOWS_SNAPSHOT_SCRIPT =
-  "Get-CimInstance Win32_Process | ForEach-Object { $c = ''; if ($_.CommandLine -match 'theme\\s+(dev|watch)') { $c = $_.CommandLine -replace '[\\r\\n]+', ' ' }; '{0}|{1}|{2}' -f $_.ProcessId, $_.ParentProcessId, $c }";
+  "Get-CimInstance Win32_Process | ForEach-Object { $c = ''; if ($_.CommandLine -match 'theme\\s+(dev|watch)|\\bagy(\\.exe)?([\"''\\s]|$)') { $c = $_.CommandLine -replace '[\\r\\n]+', ' ' }; '{0}|{1}|{2}' -f $_.ProcessId, $_.ParentProcessId, $c }";
 
 function run(file: string, args: string[], timeoutMs: number): Promise<string | null> {
   return new Promise((resolve) => {

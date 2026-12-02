@@ -3559,6 +3559,27 @@ body.is-project-dragging .terminal-tab-category-header {
   background: rgba(56, 189, 248, 0.18);
 }
 
+.terminal-triage-close {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  color: #94a3b8;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.terminal-triage-close:hover {
+  color: #fecaca;
+  background: rgba(239, 68, 68, 0.2);
+  border-color: rgba(239, 68, 68, 0.45);
+}
+
 /* Project star and colour are read-outs; the header's right-click menu writes them. */
 .standalone.tabs-sidebar .terminal-tab-project-star,
 .standalone.tabs-sidebar .terminal-tab-project-color {

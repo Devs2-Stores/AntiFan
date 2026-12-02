@@ -185,7 +185,9 @@ export function matchClaimRows(rows, claimKey) {
 }
 
 /**
- * @param {{beforeText:string, afterText:string|null, cols:object, claimed:Array<{key:string,col:string,expect:string,occurrence?:number}>, readError?:string}} p
+ * `priorClaimed` are the cells earlier rounds of the same job reported (a NEEDS_INPUT round included): a cell among them
+ * that changed since `before` and still equals its `expect` is that earlier round's edit carried over, not a foreign one.
+ * @param {{beforeText:string, afterText:string|null, cols:object, claimed:Array<{key:string,col:string,expect:string,occurrence?:number}>, priorClaimed?:Array<{key:string,col:string,expect:string,occurrence?:number}>, readError?:string}} p
  */
 export function verifySheet(p) {
   const base = { status: "UNREADABLE", notes: [], changedCells: [], foreign: [], added: [], removed: [], outstandingDevRows: [], claimedCount: 0 };
@@ -254,16 +256,29 @@ export function verifySheet(p) {
     }
   }
 
+  // Earlier rounds' claims only excuse a cell they point at unambiguously and whose value is still the one they expected.
+  const priorIds = new Set();
+  for (const c of p.priorClaimed ?? []) {
+    const { rows: matches } = matchClaimRows(after.rows, c.key);
+    if (new Set(matches.map((r) => r.key)).size !== 1 || (matches.length > 1 && !c.occurrence)) continue;
+    const row = matches[c.occurrence ? c.occurrence - 1 : 0];
+    if (row && c.col in row.cells && row.cells[c.col] === normVal(c.expect)) priorIds.add(`${row.id}\u0000${c.col}`);
+  }
+
   const changedCells = [];
   const foreign = [];
   for (const ch of diff.changed) {
     const id = `${ch.key}\u0000${ch.occ}\u0000${ch.col}`;
     const rec = { key: short(ch.key, 100), occ: ch.occ, col: ch.col, rowBefore: ch.rowBefore, rowAfter: ch.rowAfter, before: short(ch.before, 60), after: short(ch.after, 60) };
     changedCells.push(rec);
-    if (!claimedIds.has(id)) {
-      foreign.push(rec);
-      notes.push(`WARN foreign edit: "${short(ch.key)}" / ${ch.col} (row ${ch.rowAfter}) changed but is not in the report`);
+    if (claimedIds.has(id)) continue;
+    if (priorIds.has(id)) {
+      carried += 1;
+      notes.push(`INFO carried from an earlier round of this job: "${short(ch.key)}" / ${ch.col} (row ${ch.rowAfter})`);
+      continue;
     }
+    foreign.push(rec);
+    notes.push(`WARN foreign edit: "${short(ch.key)}" / ${ch.col} (row ${ch.rowAfter}) changed but is not in the report`);
   }
   const added = diff.added.map((r) => ({ row: r.rowNumber, key: short(r.key, 100) }));
   const removed = diff.removed.map((r) => ({ row: r.rowNumber, key: short(r.key, 100) }));

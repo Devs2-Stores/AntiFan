@@ -29,7 +29,7 @@ import { WorkspaceCapsuleManager, canonicalFolderKey, findReusableCapsule, type 
 import { ProjectRegistry } from './project/project-registry';
 import { ProjectPreferences, PROJECT_PREFERENCES_FILE } from './project/project-preferences';
 import { reconcileProjectRecords } from './project/project-reconcile';
-import { isUnderLeaderScratchRoot, registerLeaderProjectRemovalPort, type LeaderMintedCapsuleRemoval, type LeaderMintedProjectRemoval, type LeaderMintOwner } from './leader/leader-runtime';
+import { isUnderLeaderScratchRoot, registerLeaderProjectRemovalPort, registerLeaderPlacementAdoptPort, type LeaderMintedCapsuleRemoval, type LeaderMintedProjectRemoval, type LeaderMintOwner } from './leader/leader-runtime';
 import { LeaderRegistry } from './leader/leader-registry';
 import { classifyProjectTerminals, createProjectInactivityCloser, type ProjectTerminalFacts, type ProjectTerminalStates } from './project/project-inactivity-closer';
 import {
@@ -51,7 +51,8 @@ import {
 } from './project/project-open-picker';
 import { NativeTabHost, collectTabSearchInventory, type SavedTabsDocument, activateTabSearchResult, isUnhostedTerminalWindow, purgeSavedTabsFileForProject, readSavedTabsDocument, writeSavedTabsDocument, savedTabsFilePath, type TabSearchInventoryRow, type TabSearchActivationFailure } from './browser/native-tab-host';
 import { PROJECT_WINDOWS_SAVED_TABS_VERSION, backupSavedTabsBeforeMigration, migrateSavedTabsToProjectWindows } from './browser/saved-tabs-migration';
-import { createTerminalProjectAdopter } from './project/terminal-project-adopter';
+import { createTerminalProjectAdopter, type TerminalAdoptionOutcome } from './project/terminal-project-adopter';
+import { LeaderRegistry } from './leader/leader-registry';
 import { isQuitRequestArgv, singleInstanceLockExitCode } from './browser/single-instance-lock';
 import { describeChildProcessGone, type LiveTabSummary } from './diagnostics/child-process-gone';
 import { ProcessRegistry } from './process/process-registry';
@@ -96,6 +97,9 @@ import {
   type RoutedSurface,
 } from './browser/ipc-router';
 import { BridgeServer, DEFAULT_EXTENSION_ALLOWED_DOMAINS, type BridgeMintHostResolver } from './bridge/bridge-server';
+import { LiveMirrorServer } from './live-mirror/live-mirror-server';
+import { toMirrorHost } from './live-mirror/native-mirror-host';
+import { atomicWriteWithDacl } from './security/windows-acl';
 import { redactCredentials } from './diagnostics/redact-credentials';
 import { TerminalManager, DEFAULT_TERMINAL_CAPSULE_ID, type SessionSummary } from './browser/terminal-manager';
 import { ensureDaemon } from './terminal-daemon/daemon-spawner';
@@ -1110,6 +1114,7 @@ export function registerExecutionBackend(backend: ExecutionBackend): void {
   executionBackends.set(backend.id, backend);
 }
 let localIpcServer: LocalIpcServer | null = null;
+let liveMirrorServer: LiveMirrorServer | null = null;
 // Identity journal: written BEFORE the lock is requested so a process that loses it still
 // leaves a record of the profile it chose. Never allowed to fail the boot.
 let bootIdentityJournalPath: string | null = null;
@@ -2703,7 +2708,7 @@ const TERMINAL_ADOPTION_WORK_ROOT = 'E:\\Work';
  * `createTerminalProjectAdopter`). A folder inside the work root that no project covers becomes
  * a project of its own, through the same adoption rules the folder chooser uses.
  */
-function createTerminalAdopter(terminal: TerminalManager): (terminalSessionId: string) => Promise<void> {
+function createTerminalAdopter(terminal: TerminalManager): (terminalSessionId: string) => Promise<TerminalAdoptionOutcome | undefined> {
   return createTerminalProjectAdopter({
     sessionCwd: async (terminalSessionId) => {
       const session = await Promise.resolve(terminal.getSession(terminalSessionId));
@@ -2727,7 +2732,11 @@ function createTerminalAdopter(terminal: TerminalManager): (terminalSessionId: s
     },
     capsuleIdForProject: (projectId) => resolveWindowRecord({ kind: 'project', projectId }).capsuleId,
     stampOwner: (terminalSessionId, ownerKeyValue, capsuleId) =>
-      Promise.resolve(terminal.transferSessionOwner(terminalSessionId, ownerKeyValue, capsuleId)),
+      Promise.resolve(terminal.transferSessionOwner(terminalSessionId, ownerKeyValue, capsuleId)).then((moved) => {
+        // A recorded Leader worker follows the re-attribution so a later dispatch reads the new owner.
+        if (moved === true) LeaderRegistry.getInstance().syncWorkerOwnerKey(terminalSessionId, ownerKeyValue);
+        return moved;
+      }),
     workRoot: TERMINAL_ADOPTION_WORK_ROOT,
     homeDir: os.homedir(),
     journal: recordLifecycleEvent,
@@ -3650,7 +3659,7 @@ export async function removeProjectEntry(payload: unknown): Promise<ProjectRemov
  * terminals is refused (`CONFIRM_REQUIRED`), never torn down. Anything the registry or the saved-tabs file
  * cannot answer refuses the removal rather than assuming the project is unused.
  */
-export async function removeLeaderMintedProject(capsuleId: string): Promise<LeaderMintedProjectRemoval> {
+export async function removeLeaderMintedProject(capsuleId: string, mintedProjectId?: string): Promise<LeaderMintedProjectRemoval> {
   if (!capsuleManager) return { status: 'FAILED', reason: 'CAPSULE_STORE_UNAVAILABLE' };
   let capsule: WorkspaceCapsule;
   try {
@@ -3658,7 +3667,10 @@ export async function removeLeaderMintedProject(capsuleId: string): Promise<Lead
   } catch {
     return { status: 'NO_PROJECT', reason: 'UNKNOWN_CAPSULE' };
   }
-  if (!isUnderLeaderScratchRoot(capsule.workspacePath)) return { status: 'REFUSED', reason: 'OUTSIDE_SCRATCH_ALLOWLIST' };
+  // A project this placement itself minted (the minted record names this capsule's project) may be
+  // removed outside the scratch allowlist; an adopted pre-existing project keeps the protection.
+  const placementMinted = Boolean(mintedProjectId) && capsule.projectId === mintedProjectId;
+  if (!placementMinted && !isUnderLeaderScratchRoot(capsule.workspacePath)) return { status: 'REFUSED', reason: 'OUTSIDE_SCRATCH_ALLOWLIST' };
   if (!hasValidatedAffiliation(capsule)) return { status: 'NO_PROJECT', reason: 'CAPSULE_HAS_NO_PROJECT' };
   const projectId = capsule.projectId;
   if (uniqueValidatedClaim(capsuleManager.list(), projectId)?.id !== capsule.id) {
@@ -3672,7 +3684,7 @@ export async function removeLeaderMintedProject(capsuleId: string): Promise<Lead
     return { status: 'REFUSED', reason: 'WORKSPACES_UNREADABLE', projectId };
   }
   for (const workspace of workspaces) {
-    if (workspace.state === 'attached' && workspace.rootPath && !isUnderLeaderScratchRoot(workspace.rootPath)) {
+    if (!placementMinted && workspace.state === 'attached' && workspace.rootPath && !isUnderLeaderScratchRoot(workspace.rootPath)) {
       return { status: 'REFUSED', reason: 'PROJECT_ATTACHES_NON_SCRATCH_FOLDER', projectId };
     }
   }
@@ -3779,7 +3791,7 @@ export async function removeLeaderMintedCapsule(request: { capsuleId: string; mi
 }
 
 registerLeaderProjectRemovalPort({
-  removeMintedProject: ({ capsuleId }) => removeLeaderMintedProject(capsuleId),
+  removeMintedProject: ({ capsuleId, mintedProjectId }) => removeLeaderMintedProject(capsuleId, mintedProjectId),
   removeMintedCapsule: (request) => removeLeaderMintedCapsule(request),
 });
 
@@ -4695,6 +4707,19 @@ async function createWindow(): Promise<void> {
   const terminalManager = TerminalManager.getInstance();
   await releaseRetiredHubTerminals(terminalManager);
   const adoptTerminalProject = createTerminalAdopter(terminalManager);
+  // Eager attribution for a Leader's freshly placed worker (terminal.create): run the same adoption
+  // decision the lazy bridge adopter uses, so the worker is filed under a project immediately and a
+  // later dispatch is not refused for an unassigned owner. A NEW project minted here is recorded so
+  // close-worker can remove exactly it; an adopted ancestor project is never marked removable.
+  registerLeaderPlacementAdoptPort({
+    adoptTerminal: async ({ sessionId }) => {
+      const outcome = await adoptTerminalProject(sessionId);
+      if (!outcome) return {};
+      const ownerKeyValue = `project:${outcome.projectId}`;
+      LeaderRegistry.getInstance().syncWorkerOwnerKey(sessionId, ownerKeyValue);
+      return { ownerKey: ownerKeyValue, ...(outcome.source === 'create' ? { mintedProjectId: outcome.projectId } : {}) };
+    },
+  });
 
   // One `data` listener for the whole process: the router owns the
   // sessionId→host map and hands each chunk to the windows that present it,
@@ -5455,6 +5480,26 @@ async function createWindow(): Promise<void> {
     // Terminals spawned by this instance carry this instance's own endpoint identity.
     TerminalManager.getInstance().setBridgeEndpoint({ port: bridgePort, host: '127.0.0.1', pid: process.pid });
 
+    // Live tab mirror for Orca's browser tab (loopback viewer + screencast). Optional: a
+    // failure here (port taken) is logged and never blocks the bridge or the IPC pipe.
+    if (!isShuttingDown && process.env.ANTIFAN_LIVE_MIRROR !== '0') {
+      const mirror = new LiveMirrorServer({
+        port: Number(process.env.ANTIFAN_LIVE_MIRROR_PORT) || (IS_PROD ? 20134 : 20135),
+        hosts: () => tabAuthorities.hosts().map(toMirrorHost),
+        discoveryPath: path.join(process.env.ANTIFAN_CONFIG_DIR || StorageLocations.getConfigDir(), IS_DEV ? 'live-mirror-dev.json' : 'live-mirror.json'),
+        writeDiscovery: (filePath, content) => atomicWriteWithDacl(filePath, content),
+        log: (message) => console.warn(message),
+      });
+      try {
+        await mirror.start();
+        liveMirrorServer = mirror;
+        if (isShuttingDown) mirror.dispose();
+      } catch (err) {
+        mirror.dispose();
+        console.warn('[live-mirror] not started:', err instanceof Error ? err.message : String(err));
+      }
+    }
+
     // Windows Native Messaging Local IPC Server — re-check shutdown: the
     // bridge start above awaited, and a quit may have landed meanwhile.
     if (process.platform === 'win32' && !isShuttingDown) {
@@ -5809,6 +5854,7 @@ function shutdown(): Promise<void> {
       await Promise.all(tabAuthorities.hosts().map((h) => h.flushAllSessions()));
     });
     await step('cookies.flushStore', () => session.defaultSession.cookies.flushStore());
+    await step('liveMirror.dispose', () => liveMirrorServer?.dispose());
     await step('tabHost.dispose', () => {
       for (const h of tabAuthorities.hosts()) h.dispose();
     });

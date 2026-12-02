@@ -8,6 +8,11 @@ Bạn là WORKER do Leader giao (job {{JOB}}, vòng {{ROUND}}), chạy không ng
 - Mỗi lệnh CLI (kể cả `hrv`) chạy một dòng riêng (không nối `&&`, `;`, `|`, không `>`), tool bash cần `cwd` đã tồn tại.
 - Type-check/compile AntiFan: chạy `node scripts/tsc-gate.mjs -p ./ --noEmit` (hoặc `npm run typecheck`), KHÔNG chạy `npx tsc` trần: máy chỉ chịu được ~2 lần tsc đầy đủ cùng lúc, cổng này tự xếp hàng.
 
+# Kỷ luật tốc độ Worker (agy / chung)
+- Cấm đặt `schedule` timer 10–20 phút để ngủ chờ `run_command` background: dùng `NotificationTimeoutSeconds` / reactive wakeup (nếu bắt buộc dùng timer phải truyền `TimerCondition: "any"`).
+- Gộp các lệnh read-only / lint / verify ngắn (ngoài lệnh `hrv` vốn phải chạy từng dòng riêng) vào 1 `run_command` (nối bằng `;` trong PowerShell) với `WaitMsBeforeAsync: 10000` để tránh tự background ở 5s làm tốn thêm turn LLM.
+- Khi QA storefront Haravan nhanh: dùng `_abv=0`, desktop band `1152x648` (tránh Chromium background clamp), và `multiBreakpoint` chuẩn.
+
 # Việc (tiêu đề): {{TITLE}}
 
 Làm đúng phần "Việc" ở cuối prompt này, không làm thêm. Không chắc hoặc cần quyền/duyệt: ghi report STATUS: NEEDS_INPUT nêu đúng chỗ vướng rồi dừng.
