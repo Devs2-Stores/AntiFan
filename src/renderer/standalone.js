@@ -2524,6 +2524,34 @@ function focusSplitPane(paneId) {
   syncTerminalCursorBlink();
 }
 
+// Keyboard focus belongs to the user. A session-state push can change the active session
+// without any gesture (agent terminal.restart switches and restores it); focus only follows
+// when a trusted pointer press or a modified key landed moments ago.
+const USER_ACTIVATION_INTENT_MS = 1500;
+let lastUserFocusEl = null;
+let lastUserGestureAt = 0;
+function userActivationIntentIsFresh() {
+  return Date.now() - lastUserGestureAt <= USER_ACTIVATION_INTENT_MS;
+}
+/** Put keyboard focus back where the user last had it, when the flip hid it and it is visible again. */
+function restoreUserFocus() {
+  const el = lastUserFocusEl;
+  if (!el || !el.isConnected) return;
+  const idle = !document.activeElement || document.activeElement === document.body;
+  if (!idle || typeof el.focus !== 'function') return;
+  if (el.offsetParent === null && el.getClientRects().length === 0) return;
+  try { el.focus({ preventScroll: true }); } catch {}
+}
+document.addEventListener('focusin', (e) => {
+  if (e.target && e.target !== document.body) lastUserFocusEl = e.target;
+}, true);
+document.addEventListener('pointerdown', (e) => {
+  if (e.isTrusted) lastUserGestureAt = Date.now();
+}, true);
+document.addEventListener('keydown', (e) => {
+  if (e.isTrusted && (e.ctrlKey || e.metaKey || e.altKey)) lastUserGestureAt = Date.now();
+}, true);
+
 function focusMainPane() {
   if (splitRowEl) splitRowEl.classList.remove('focused-pane');
   for (const pane of splitPanes.values()) pane.paneEl.classList.remove('is-focused');
@@ -4989,7 +5017,10 @@ function syncTerminalPool(allSessions, currentActiveId, snapshot, snapshotThroug
         }
       }, 120);
       if (justBecameActive) {
-        focusMainPane();
+        // A push from main (an agent's restart, a mint, another window) may flip the active
+        // session; only the user's own gesture may move keyboard focus with it.
+        if (userActivationIntentIsFresh()) focusMainPane();
+        else restoreUserFocus();
       }
     } else {
       item.paneEl.classList.remove('active');
