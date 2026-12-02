@@ -50,7 +50,7 @@ describe('Chromium GPU and WebGL switches', () => {
     assert.strictEqual(matches[0]?.value, '128');
   });
 
-  it('merges CalculateNativeWinOcclusion and IntensiveWakeUpThrottling in a single disable-features switch without altering occlusion flags', () => {
+  it('disables only IntensiveWakeUpThrottling and leaves native window occlusion enabled so covered windows stop compositing', () => {
     const disableFeatureCalls = recordedSwitches.filter((entry) => entry.name === 'disable-features');
     assert.strictEqual(
       disableFeatureCalls.length,
@@ -60,13 +60,13 @@ describe('Chromium GPU and WebGL switches', () => {
     const rawValue = disableFeatureCalls[0]?.value ?? '';
     const features = rawValue.split(',').filter((feature) => feature.length > 0);
     assert.strictEqual(new Set(features).size, features.length, 'disable-features must not contain duplicates');
-    assert.ok(features.includes('CalculateNativeWinOcclusion'));
     assert.ok(features.includes('IntensiveWakeUpThrottling'));
+    assert.ok(!features.includes('CalculateNativeWinOcclusion'));
 
     const occludedBgCalls = recordedSwitches.filter(
       (entry) => entry.name === 'disable-backgrounding-occluded-windows',
     );
-    assert.strictEqual(occludedBgCalls.length, 1);
+    assert.strictEqual(occludedBgCalls.length, 0);
   });
 
   it('appends required features onto an existing disable-features switch without overwriting or duplicating', () => {

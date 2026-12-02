@@ -379,15 +379,17 @@ app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
 // Raise Chromium's default ~16 active WebGL context cap so heavy web tabs do not evict
 // xterm WebGL contexts and force terminal panes onto the slower DOM renderer.
 app.commandLine.appendSwitch('max-active-webgl-contexts', '128');
-// Invariant: a covered window must keep producing compositor frames so background capture works.
-// Merge IntensiveWakeUpThrottling into the same disable-features switch (Chromium honors only one
-// disable-features value; calling appendSwitch twice overwrites the first) so background terminal
-// timers are not intensively throttled.
+// Native window occlusion stays ENABLED (Chromium default): a window fully covered by another
+// app or project window stops compositing. Measured on an isolated 4-window probe with a fully
+// covered stack, GPU process CPU dropped 15.5% -> 7.7%, and capturePage() of a covered view
+// still returned the full non-blank frame in ~100ms (Electron's capturer count forces a frame),
+// so background capture does not need the occlusion switches.
+// IntensiveWakeUpThrottling is still disabled (Chromium honors only one disable-features value;
+// calling appendSwitch twice overwrites the first) so background terminal timers are not
+// intensively throttled.
 appendChromiumDisableFeatures(app.commandLine, [
-  'CalculateNativeWinOcclusion',
   'IntensiveWakeUpThrottling',
 ]);
-app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 const CHROME_USER_AGENT = chromeSessionUserAgent();
 app.userAgentFallback = CHROME_USER_AGENT;
 
