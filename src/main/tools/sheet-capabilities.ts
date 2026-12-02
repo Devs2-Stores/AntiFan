@@ -62,9 +62,15 @@ const FORMULA_BAR_SELECTORS = ['#t-formula-bar-input', '.cell-input'] as const;
 
 const SHEET_EDIT_URL = /^https:\/\/docs\.google\.com\/spreadsheets\/d\/[A-Za-z0-9_-]+\/edit/;
 const CELL_NOTATION = /^[A-Za-z]{1,3}[1-9][0-9]{0,6}$/;
+const RANGE_NOTATION = /^([A-Z]{1,3}[1-9][0-9]{0,6}):([A-Z]{1,3}[1-9][0-9]{0,6})$/;
 const HEADER_ROW = 1;
 const MAX_COLUMN_INDEX = 26 * 26 * 26 + 26 * 26 + 26;
 const MAX_ROW_INDEX = 9_999_999;
+
+/** Bounded post-Enter Name Box render-lag settle delays (0 ms on fast/settled DOM, <= 300 ms per attempt). */
+const SELECT_SETTLE_POLLS_MS = [50, 100, 150] as const;
+/** Bounded post-commit formula bar settle delays when the bar still shows the pre-commit value. */
+const EDITOR_READBACK_SETTLE_POLLS_MS = [80, 160] as const;
 
 /** Execution budget of one write: several viewport-lock turns, then the read-back window. The policy adds the ack. */
 const SHEET_WRITE_EXECUTION_BUDGET_MS = 120_000;
@@ -130,11 +136,80 @@ interface SheetFindRowsParams {
 
 interface EditorState {
   href: string;
-  nameBox: { selector: string; value: string; disabled: boolean } | null;
+  nameBox: { selector: string; value: string; disabled: boolean; focused: boolean } | null;
   formulaBar: { selector: string; value: string } | null;
+  editingActive: boolean;
 }
 
-/** One synchronous page expression that reports the URL, the Name Box and the formula bar. */
+/**
+ * Extracts the active Google Sheets tab `gid` from a spreadsheet URL.
+ * Google Sheets updates the URL hash (`#gid=...`) when switching sheet tabs while leaving any
+ * initial `?gid=...` query parameter untouched, so the hash always takes precedence over the query.
+ */
+export function extractGidFromUrl(href: string): string {
+  const hashIndex = href.indexOf('#');
+  if (hashIndex >= 0) {
+    const hash = href.slice(hashIndex + 1);
+    const fromHash = /(?:^|&)gid=([0-9]+)/.exec(hash);
+    if (fromHash?.[1]) return fromHash[1];
+  }
+  const beforeHash = hashIndex >= 0 ? href.slice(0, hashIndex) : href;
+  const fromQuery = /[?&]gid=([0-9]+)/.exec(beforeHash);
+  return fromQuery?.[1] || '0';
+}
+
+function parseCellCoords(ref: string): { col: number; row: number } | null {
+  const match = /^([A-Z]{1,3})([1-9][0-9]{0,6})$/.exec(ref);
+  if (!match) return null;
+  return { col: columnIndexOf(match[1] as string), row: Number.parseInt(match[2] as string, 10) };
+}
+
+export type NameBoxSelectionMatch =
+  | { kind: 'exact' }
+  | { kind: 'merged-anchor'; mergedRange: string }
+  | { kind: 'merged-non-anchor'; mergedRange: string; anchorCell: string }
+  | { kind: 'concatenated' }
+  | { kind: 'mismatch' };
+
+/**
+ * Compares the live Name Box value against the requested A1 cell:
+ * - exact match (`B2` === `B2`)
+ * - merged-cell top-left anchor (`B2:C2` when `B2` was requested: Sheets displays the full merged range)
+ * - merged-cell interior (`B2:C2` when `C2` was requested: non-retryable, caller must target anchor `B2`)
+ * - concatenated input (`A1B2` when `B2` was requested: Name Box appended instead of clearing)
+ */
+export function classifyNameBoxSelection(requestedCell: string, actualNameBox: string | null): NameBoxSelectionMatch {
+  const requested = requestedCell.trim().toUpperCase();
+  if (actualNameBox === null) return { kind: 'mismatch' };
+  const actual = actualNameBox.trim().toUpperCase();
+  if (actual === requested) return { kind: 'exact' };
+  if (actual === '') return { kind: 'mismatch' };
+
+  const rangeMatch = RANGE_NOTATION.exec(actual);
+  if (rangeMatch) {
+    const startRef = rangeMatch[1] as string;
+    const endRef = rangeMatch[2] as string;
+    const start = parseCellCoords(startRef);
+    const end = parseCellCoords(endRef);
+    const req = parseCellCoords(requested);
+    if (start && end && req && start.col <= end.col && start.row <= end.row && (start.col < end.col || start.row < end.row)) {
+      if (startRef === requested) {
+        return { kind: 'merged-anchor', mergedRange: `${startRef}:${endRef}` };
+      }
+      if (req.col >= start.col && req.col <= end.col && req.row >= start.row && req.row <= end.row) {
+        return { kind: 'merged-non-anchor', mergedRange: `${startRef}:${endRef}`, anchorCell: startRef };
+      }
+    }
+    return { kind: 'mismatch' };
+  }
+
+  if (actual.endsWith(requested) && actual.length > requested.length && /^[A-Z0-9:]+$/.test(actual)) {
+    return { kind: 'concatenated' };
+  }
+  return { kind: 'mismatch' };
+}
+
+/** One synchronous page expression that reports the URL, Name Box, formula bar, and open editor state. */
 function readEditorStateScript(): string {
   return `(() => {
     const pick = (selectors) => {
@@ -144,9 +219,57 @@ function readEditorStateScript(): string {
       }
       return null;
     };
-    const textOf = (el) => (typeof el.value === 'string' ? el.value : (el.textContent || ''));
+    const walkContentEditable = (node) => {
+      let out = '';
+      const children = node.childNodes;
+      for (let i = 0; i < children.length; i++) {
+        const child = children[i];
+        if (child.nodeType === 3) {
+          out += child.nodeValue || '';
+        } else if (child.nodeType === 1) {
+          const tag = (child.tagName || '').toUpperCase();
+          if (tag === 'BR') {
+            out += '\\n';
+          } else if (tag === 'DIV' || tag === 'P' || tag === 'LI') {
+            if (out.length > 0 && !out.endsWith('\\n')) out += '\\n';
+            out += walkContentEditable(child);
+            if (i < children.length - 1 && !out.endsWith('\\n')) out += '\\n';
+          } else {
+            out += walkContentEditable(child);
+          }
+        }
+      }
+      return out;
+    };
+    const textOf = (el) => {
+      if (typeof el.value === 'string') return el.value;
+      const rawTextContent = (el.textContent || '').replace(/\\ufeff/g, '');
+      if (typeof el.innerText === 'string') {
+        const normalized = el.innerText.replace(/\\ufeff/g, '').replace(/\\r\\n?/g, '\\n');
+        if (rawTextContent === '' && normalized.replace(/\\n/g, '') === '') return '';
+        return normalized;
+      }
+      if (el.querySelector && el.querySelector('br, div, p, li')) {
+        const walked = walkContentEditable(el).replace(/\\ufeff/g, '').replace(/\\r\\n?/g, '\\n');
+        if (rawTextContent === '' && walked.replace(/\\n/g, '') === '') return '';
+        return walked;
+      }
+      return rawTextContent;
+    };
     const box = pick(${JSON.stringify(NAME_BOX_SELECTORS)});
     const bar = pick(${JSON.stringify(FORMULA_BAR_SELECTORS)});
+    const active = document.activeElement;
+    const nameBoxFocused = Boolean(box && active === box.el);
+    const formulaBarFocused = Boolean(bar && active && (active === bar.el || bar.el.contains(active)));
+    const inlineEditor = document.querySelector('#waffle-rich-text-editor');
+    const inlineEditorFocused = Boolean(inlineEditor && active && (active === inlineEditor || inlineEditor.contains(active)));
+    let inlineEditorVisible = false;
+    if (inlineEditor && !inlineEditor.hidden && inlineEditor.getAttribute('aria-hidden') !== 'true') {
+      const style = window.getComputedStyle(inlineEditor);
+      const left = parseFloat(style.left);
+      const offscreen = Number.isFinite(left) && left < -1000;
+      inlineEditorVisible = style.display !== 'none' && style.visibility !== 'hidden' && !offscreen;
+    }
     return {
       href: window.location.href,
       nameBox: box
@@ -154,10 +277,23 @@ function readEditorStateScript(): string {
             selector: box.selector,
             value: textOf(box.el),
             disabled: Boolean(box.el.disabled || box.el.readOnly || box.el.getAttribute('aria-disabled') === 'true'),
+            focused: nameBoxFocused,
           }
         : null,
       formulaBar: bar ? { selector: bar.selector, value: textOf(bar.el) } : null,
+      editingActive: formulaBarFocused || inlineEditorFocused || inlineEditorVisible,
     };
+  })()`;
+}
+
+/** Recovery helper used only before a conditional retry: focuses and selects the Name Box text. */
+function focusAndSelectNameBoxScript(selector: string): string {
+  return `(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) return false;
+    if (typeof el.focus === 'function') el.focus();
+    if (typeof el.select === 'function') el.select();
+    return document.activeElement === el;
   })()`;
 }
 
@@ -175,16 +311,34 @@ function parseEditorState(raw: unknown): EditorState {
     href: value.href,
     nameBox:
       nameBox && typeof nameBox === 'object' && typeof nameBox.selector === 'string'
-        ? { selector: nameBox.selector, value: typeof nameBox.value === 'string' ? nameBox.value : '', disabled: nameBox.disabled === true }
+        ? {
+            selector: nameBox.selector,
+            value: typeof nameBox.value === 'string' ? nameBox.value : '',
+            disabled: nameBox.disabled === true,
+            focused: nameBox.focused === true,
+          }
         : null,
     formulaBar:
       formulaBar && typeof formulaBar === 'object' && typeof formulaBar.selector === 'string'
         ? { selector: formulaBar.selector, value: typeof formulaBar.value === 'string' ? formulaBar.value : '' }
         : null,
+    editingActive: value.editingActive === true,
   };
 }
 
-type SelectOutcome = { ok: true; state: EditorState } | { ok: false; actualNameBox: string | null; step: string };
+type SelectOutcome =
+  | { ok: true; state: EditorState; mergedRange?: string; retried?: boolean }
+  | {
+      ok: false;
+      actualNameBox: string | null;
+      step: string;
+      reason: string;
+      retryable: boolean;
+      retried?: boolean;
+      mergedRange?: string;
+      anchorCell?: string;
+      actualGid?: string;
+    };
 
 function invalid(message: string, label = 'anti.sheet.write_cell'): CapabilityError {
   return new CapabilityError('INVALID_ARGUMENT', `${label}: ${message}`);
@@ -247,6 +401,16 @@ const GVIZ_PAGE_RUNTIME = String.raw`
     for (const ch of letters.toUpperCase()) col = col * 26 + (ch.charCodeAt(0) - 64);
     return col;
   };
+  const extractGidFromHref = (href) => {
+    const hashIndex = href.indexOf('#');
+    if (hashIndex >= 0) {
+      const fromHash = href.slice(hashIndex + 1).match(/(?:^|&)gid=([0-9]+)/);
+      if (fromHash && fromHash[1]) return fromHash[1];
+    }
+    const beforeHash = hashIndex >= 0 ? href.slice(0, hashIndex) : href;
+    const fromQuery = beforeHash.match(/[?&]gid=([0-9]+)/);
+    return (fromQuery && fromQuery[1]) || '0';
+  };
 `;
 
 /**
@@ -263,7 +427,7 @@ function readCellFromGvizScript(sheetId: string, gid: string, cell: string): str
       const cell = ${JSON.stringify(cell)};
       const href = window.location.href;
       const openId = (href.match(/\\/spreadsheets\\/d\\/([A-Za-z0-9_-]+)/) || [])[1];
-      const openGid = (href.match(/[#&?]gid=([0-9]+)/) || [])[1] || '0';
+      const openGid = extractGidFromHref(href);
       if (openId !== sheetId || openGid !== gid) {
         return { ok: false, visibility, error: 'the open sheet tab is no longer ' + sheetId + ' gid ' + gid };
       }
@@ -390,7 +554,7 @@ function findRowsFromGvizScript(sheetId: string, gid: string | undefined, reques
       ${GVIZ_PAGE_RUNTIME}
       const sheetId = ${JSON.stringify(sheetId)};
       const href = window.location.href;
-      const gid = ${JSON.stringify(gid ?? '')} || (href.match(/[#&?]gid=([0-9]+)/) || [])[1] || '0';
+      const gid = ${JSON.stringify(gid ?? '')} || extractGidFromHref(href);
       const query = ${JSON.stringify(request.query)};
       const columnSpec = ${JSON.stringify(request.column ?? '')};
       const exact = ${JSON.stringify(request.exact)};
@@ -436,6 +600,50 @@ function findRowsFromGvizScript(sheetId: string, gid: string | undefined, reques
 type CellOutcome = { cell: string; status: string; verified: boolean; previous?: string; observed?: string | null; reason?: string };
 
 export function registerSheetCapabilities(catalogue: CapabilityCatalogue, browser: BrowserControlPort): void {
+  // Serializes sheet write transactions per tab so concurrent anti.sheet.write_cell calls never
+  // interleave their Name Box selection, formula bar typing, or Enter commit.
+  const tabWriteLocks = new Map<string, Promise<void>>();
+  const withTabWriteLock = async <T>(tabKey: string, signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> => {
+    const prev = tabWriteLocks.get(tabKey) ?? Promise.resolve();
+    const { promise: done, resolve: release } = Promise.withResolvers<void>();
+    const chain = prev.then(() => done, () => done);
+    tabWriteLocks.set(tabKey, chain);
+
+    const waitPrev = (): Promise<void> => {
+      if (!signal) return prev;
+      if (signal.aborted) {
+        return Promise.reject(new CapabilityError('WAIT_ABORTED', 'anti.sheet.write_cell was aborted while waiting for another write on the same tab'));
+      }
+      const { promise, resolve, reject } = Promise.withResolvers<void>();
+      const onAbort = (): void => reject(new CapabilityError('WAIT_ABORTED', 'anti.sheet.write_cell was aborted while waiting for another write on the same tab'));
+      signal.addEventListener('abort', onAbort, { once: true });
+      prev.then(
+        () => {
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        },
+        () => {
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        }
+      );
+      return promise;
+    };
+
+    try {
+      await waitPrev();
+      if (signal?.aborted) {
+        throw new CapabilityError('WAIT_ABORTED', 'anti.sheet.write_cell was aborted while waiting for another write on the same tab');
+      }
+      return await fn();
+    } finally {
+      release();
+      if (tabWriteLocks.get(tabKey) === chain) {
+        tabWriteLocks.delete(tabKey);
+      }
+    }
+  };
+
   /** `budgetEndsAt` is the end of a surrounding range budget; a single call is only bounded by its own budget. */
   const write = async (
     params: SheetWriteParams,
@@ -469,300 +677,511 @@ export function registerSheetCapabilities(catalogue: CapabilityCatalogue, browse
     const confirmTimeoutMs = typeof params.confirmTimeoutMs === 'number' ? params.confirmTimeoutMs : CONFIRM_TIMEOUT_DEFAULT_MS;
     const budgetEndsAtMs = Math.min(startedAt + SHEET_WRITE_EXECUTION_BUDGET_MS, budgetEndsAt ?? Number.POSITIVE_INFINITY);
 
-    const readState = async (): Promise<EditorState> => parseEditorState(await browser.eval(target, readEditorStateScript(), tabId));
+    const lockKey = tabId ?? target.tabId ?? '__default__';
+    return withTabWriteLock(lockKey, signal, async () => {
+      const readState = async (): Promise<EditorState> => parseEditorState(await browser.eval(target, readEditorStateScript(), tabId));
 
-    // 1. Editable gate.
-    const opening = await readState();
-    if (!SHEET_EDIT_URL.test(opening.href)) {
-      throw new CapabilityError('SHEET_NOT_EDITABLE', 'The tab is not an editable Google Sheets document', {
-        cause: 'its URL is not a docs.google.com spreadsheet edit URL',
-        observedUrl: opening.href,
-        recovery: 'bind the tab that has the spreadsheet open in edit mode (anti.browser.tabs.list), then retry',
-      });
-    }
-    const openGid = (/[#&?]gid=([0-9]+)/.exec(opening.href) || [])[1] || '0';
-    if (requestedGid !== undefined && requestedGid !== openGid) {
-      throw new CapabilityError('SHEET_NOT_EDITABLE', `The open sheet tab has gid ${openGid}, not the requested gid ${requestedGid}`, {
-        cause: 'the requested gid is not the sheet tab that is open',
-        requestedGid,
-        openGid,
-        recovery: 'open the requested sheet tab in the spreadsheet, or omit gid to write to the open one',
-      });
-    }
-    if (!opening.nameBox || opening.nameBox.disabled) {
-      throw new CapabilityError('SHEET_NOT_EDITABLE', 'The Google Sheets Name Box is not available for input', {
-        cause: opening.nameBox ? 'the Name Box is disabled (view-only or locked)' : 'no known Name Box element is present on the page',
-        triedSelectors: [...NAME_BOX_SELECTORS],
-        recovery: 'open the spreadsheet in edit mode and retry; if the editor markup changed, this capability must be updated',
-      });
-    }
-    if (!opening.formulaBar) {
-      throw new CapabilityError('SHEET_NOT_EDITABLE', 'The Google Sheets formula bar is not available, so the cell value cannot be read back', {
-        cause: 'no known formula bar element is present on the page',
-        triedSelectors: [...FORMULA_BAR_SELECTORS],
-        recovery: 'open the spreadsheet in edit mode and retry; if the editor markup changed, this capability must be updated',
-      });
-    }
-    const nameBoxSelector = opening.nameBox.selector;
-    const formulaBarSelector = opening.formulaBar.selector;
-
-    // Header protection needs no page interaction, so it refuses before the selection moves.
-    if (row === HEADER_ROW && params.allowHeader !== true) {
-      throw new CapabilityError('SHEET_HEADER_PROTECTED', `Row ${HEADER_ROW} is the header row and is not written without allowHeader`, {
-        cell,
-        recovery: 'pass allowHeader: true to write the header row deliberately',
-      });
-    }
-
-    /** Selects `cell` through the Name Box and reads the Name Box back; `ok:false` carries what it showed. */
-    const selectCell = async (): Promise<SelectOutcome> => {
-      const clicked = await browser.agentClick({ selector: nameBoxSelector, trusted: true, tabId }, target, signal);
-      if (!clicked.clicked) return { ok: false, actualNameBox: null, step: 'click the Name Box' };
-      const typed = await browser.agentType({ selector: nameBoxSelector, text: cell, clear: true, trusted: true, tabId }, target, signal);
-      if (!typed.typed) return { ok: false, actualNameBox: null, step: 'type the cell into the Name Box' };
-      const entered = await browser.keyboardPress({ key: 'Enter', tabId }, target, signal);
-      if (!entered.success) return { ok: false, actualNameBox: null, step: 'confirm the Name Box with Enter' };
-      const state = await readState();
-      if (!state.nameBox || state.nameBox.value.trim().toUpperCase() !== cell) {
-        return { ok: false, actualNameBox: state.nameBox ? state.nameBox.value : null, step: 'read the Name Box back' };
+      // 1. Editable gate.
+      const opening = await readState();
+      if (!SHEET_EDIT_URL.test(opening.href)) {
+        throw new CapabilityError('SHEET_NOT_EDITABLE', 'The tab is not an editable Google Sheets document', {
+          cause: 'its URL is not a docs.google.com spreadsheet edit URL',
+          observedUrl: opening.href,
+          recovery: 'bind the tab that has the spreadsheet open in edit mode (anti.browser.tabs.list), then retry',
+        });
       }
-      if (!state.formulaBar) return { ok: false, actualNameBox: state.nameBox.value, step: 'read the formula bar' };
-      return { ok: true, state };
-    };
-
-    // 2. Select and confirm; nothing is typed into the cell unless the Name Box shows it.
-    const selected = await selectCell();
-    if (!selected.ok) {
-      throw new CapabilityError('SHEET_SELECTION_UNCONFIRMED', `Could not confirm that ${cell} is selected (failed to ${selected.step}); no value was typed`, {
-        requested: cell,
-        actualNameBox: selected.actualNameBox,
-        recovery: 'check the sheet is editable and the cell exists in the open sheet tab, then retry',
-      });
-    }
-
-    // 3. Previous value and precondition.
-    const previous = selected.state.formulaBar!.value;
-    if (expectedPrevious !== undefined && normalizeNewlines(previous) !== normalizeNewlines(expectedPrevious)) {
-      throw new CapabilityError('SHEET_PRECONDITION_FAILED', `${cell} holds a different value than the expected previous value; nothing was written`, {
-        cell,
-        expectedPrevious,
-        actualPrevious: previous,
-        recovery: 'read the cell again (anti.sheet.extract), then retry with its current value',
-      });
-    }
-
-    // The spreadsheet's own view of the cell (GViz), independent of the editor.
-    const sheetId = (/\/spreadsheets\/d\/([A-Za-z0-9_-]+)/.exec(opening.href) || [])[1] as string;
-    const readGviz = async (): Promise<GvizRead> => {
-      try {
-        return parseGvizRead(await browser.eval(target, readCellFromGvizScript(sheetId, openGid, cell), tabId));
-      } catch (err) {
-        if (signal?.aborted) throw err;
-        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      const openGid = extractGidFromUrl(opening.href);
+      if (requestedGid !== undefined && requestedGid !== openGid) {
+        throw new CapabilityError('SHEET_NOT_EDITABLE', `The open sheet tab has gid ${openGid}, not the requested gid ${requestedGid}`, {
+          cause: 'the requested gid is not the sheet tab that is open',
+          requestedGid,
+          openGid,
+          recovery: 'open the requested sheet tab in the spreadsheet, or omit gid to write to the open one',
+        });
       }
-    };
+      if (!opening.nameBox || opening.nameBox.disabled) {
+        throw new CapabilityError('SHEET_NOT_EDITABLE', 'The Google Sheets Name Box is not available for input', {
+          cause: opening.nameBox ? 'the Name Box is disabled (view-only or locked)' : 'no known Name Box element is present on the page',
+          triedSelectors: [...NAME_BOX_SELECTORS],
+          recovery: 'open the spreadsheet in edit mode and retry; if the editor markup changed, this capability must be updated',
+        });
+      }
+      if (!opening.formulaBar) {
+        throw new CapabilityError('SHEET_NOT_EDITABLE', 'The Google Sheets formula bar is not available, so the cell value cannot be read back', {
+          cause: 'no known formula bar element is present on the page',
+          triedSelectors: [...FORMULA_BAR_SELECTORS],
+          recovery: 'open the spreadsheet in edit mode and retry; if the editor markup changed, this capability must be updated',
+        });
+      }
+      const nameBoxSelector = opening.nameBox.selector;
+      const formulaBarSelector = opening.formulaBar.selector;
 
-    // Append is literal concatenation. The formula bar can lose line breaks, so the editor's previous value
-    // must equal the saved one before it is used as a prefix; otherwise the append would corrupt the cell.
-    // The same read doubles as the pre-commit baseline of what GViz shows for the cell.
-    let gvizBefore: GvizRead | undefined;
-    if (mode === 'append') {
-      const saved = await readGviz();
-      if (!saved.ok || normalizeNewlines(saved.observed) !== normalizeNewlines(previous)) {
-        throw new CapabilityError('SHEET_PRECONDITION_FAILED', `${cell}: the editor and the saved spreadsheet do not agree on the current value, so the append was refused; nothing was written`, {
+      // Header protection needs no page interaction, so it refuses before the selection moves.
+      if (row === HEADER_ROW && params.allowHeader !== true) {
+        throw new CapabilityError('SHEET_HEADER_PROTECTED', `Row ${HEADER_ROW} is the header row and is not written without allowHeader`, {
           cell,
-          mode,
-          editorPrevious: previous,
-          savedValue: saved.ok ? saved.observed : null,
-          ...(saved.ok ? {} : { unavailable: saved.error }),
-          recovery: 'read the cell (anti.sheet.extract), then write the full new value with mode "replace"',
+          recovery: 'pass allowHeader: true to write the header row deliberately',
         });
       }
-      gvizBefore = saved;
-    } else {
-      // Best effort: the formula bar holds the raw content (a formula, an unformatted number) while GViz serves
-      // the display value, so only GViz can say what "unchanged" looks like in the read-back below.
-      gvizBefore = await readGviz();
-    }
-    const finalValue = mode === 'append' ? previous + value : value;
 
-    // 4. Write, commit, re-select, read back.
-    const unverified = (message: string, extra: Record<string, unknown>): CapabilityError =>
-      new CapabilityError('SHEET_WRITE_UNVERIFIED', message, {
-        cell,
-        previous,
-        expected: finalValue,
-        recovery: `the cell may or may not hold the new value; read it back with anti.sheet.extract and restore ${JSON.stringify(previous)} if it is wrong`,
-        ...extra,
-      });
-    /** Escape on the formula bar drops an uncommitted draft. Its own signal: the call's may be the one that aborted. */
-    const discardDraft = async (): Promise<void> => {
-      try {
-        await browser.keyboardPress({ key: 'Escape', tabId }, target, AbortSignal.timeout(DRAFT_DISCARD_BOUND_MS));
-      } catch {
-        // Best effort: the original failure is what the caller needs to see.
-      }
-    };
-    /** The text of a visible "protected range" dialog, or null (also when the page cannot be read). */
-    const protectedDialogText = async (): Promise<string | null> => {
-      try {
-        return parseProtectedDialog(await browser.eval(target, readProtectedDialogScript(), tabId));
-      } catch {
-        return null;
-      }
-    };
-    /** Dismisses a protected-range dialog and reports the refusal; returns normally when no such dialog is open. */
-    const throwIfProtected = async (): Promise<void> => {
-      const dialogText = await protectedDialogText();
-      if (dialogText === null) return;
-      await discardDraft();
-      throw new CapabilityError('SHEET_PROTECTED_RANGE', `${cell} is in a protected range; Google Sheets refused the edit`, {
-        cell,
-        previous,
-        dialogText,
-        recovery: `ask the sheet owner for edit access to the range or write an unprotected cell; read ${cell} back with anti.sheet.extract before assuming it changed`,
-      });
-    };
-    const lines = finalValue.split(/\r?\n/);
-    let typingBegan = false;
-    let commitPressed = false;
-    try {
-      const focus = await browser.agentClick({ selector: formulaBarSelector, trusted: true, tabId }, target, signal);
-      if (!focus.clicked) {
-        throw new CapabilityError('SHEET_NOT_EDITABLE', 'The formula bar could not be activated for input; nothing was written', {
-          cause: 'a trusted click on the formula bar was not delivered',
-          recovery: 'open the spreadsheet in edit mode and retry',
+      /** The text of a visible "protected range" dialog, or null (also when the page cannot be read). */
+      const protectedDialogText = async (): Promise<string | null> => {
+        try {
+          return parseProtectedDialog(await browser.eval(target, readProtectedDialogScript(), tabId));
+        } catch {
+          return null;
+        }
+      };
+
+      const attemptSelect = async (isRetry: boolean, beforeSelectNameBox: string | null): Promise<SelectOutcome> => {
+        if (isRetry) {
+          await browser.keyboardPress({ key: 'Escape', tabId }, target, signal).catch(() => undefined);
+          await browser.eval(target, focusAndSelectNameBoxScript(nameBoxSelector), tabId).catch(() => undefined);
+        }
+        const clicked = await browser.agentClick({ selector: nameBoxSelector, trusted: true, tabId }, target, signal);
+        if (!clicked.clicked) {
+          let retryable = true;
+          let reason = 'name-box-click-failed';
+          try {
+            const snap = await readState();
+            if (!SHEET_EDIT_URL.test(snap.href) || extractGidFromUrl(snap.href) !== openGid || !snap.nameBox || snap.nameBox.disabled) {
+              retryable = false;
+              reason = extractGidFromUrl(snap.href) !== openGid ? 'wrong-sheet-tab' : 'name-box-unavailable';
+            }
+          } catch {
+            retryable = false;
+          }
+          return { ok: false, actualNameBox: null, step: 'click the Name Box', reason, retryable, ...(isRetry ? { retried: true } : {}) };
+        }
+        const typed = await browser.agentType({ selector: nameBoxSelector, text: cell, clear: true, trusted: true, tabId }, target, signal);
+        if (!typed.typed) {
+          return {
+            ok: false,
+            actualNameBox: typeof typed.readBack === 'string' ? typed.readBack : null,
+            step: 'type the cell into the Name Box',
+            reason: 'name-box-type-failed',
+            retryable: true,
+            ...(isRetry ? { retried: true } : {}),
+          };
+        }
+        if (typed.verified === false) {
+          // Do not press Enter on a concatenated/reverted Name Box value (e.g. A1B2).
+          return {
+            ok: false,
+            actualNameBox: typeof typed.readBack === 'string' ? typed.readBack : null,
+            step: 'type the cell into the Name Box',
+            reason: 'name-box-type-mismatch',
+            retryable: true,
+            ...(isRetry ? { retried: true } : {}),
+          };
+        }
+        const entered = await browser.keyboardPress({ key: 'Enter', tabId }, target, signal);
+        if (!entered.success) {
+          return {
+            ok: false,
+            actualNameBox: null,
+            step: 'confirm the Name Box with Enter',
+            reason: 'name-box-enter-failed',
+            retryable: false,
+            ...(isRetry ? { retried: true } : {}),
+          };
+        }
+
+        // sendInputEvent('Enter') returns before the renderer finishes navigating the sheet grid.
+        // Poll briefly only if the first immediate read has not yet settled to `cell`.
+        let lastState: EditorState | null = null;
+        let lastMatch: NameBoxSelectionMatch = { kind: 'mismatch' };
+        for (let poll = 0; poll <= SELECT_SETTLE_POLLS_MS.length; poll += 1) {
+          if (poll > 0) {
+            await pause(SELECT_SETTLE_POLLS_MS[poll - 1] as number, signal);
+          }
+          const state = await readState();
+          lastState = state;
+          if (!SHEET_EDIT_URL.test(state.href)) {
+            return { ok: false, actualNameBox: null, step: 'read the Name Box back', reason: 'sheet-not-editable', retryable: false, ...(isRetry ? { retried: true } : {}) };
+          }
+          const currentGid = extractGidFromUrl(state.href);
+          if (currentGid !== openGid) {
+            return {
+              ok: false,
+              actualNameBox: state.nameBox ? state.nameBox.value : null,
+              step: 'read the Name Box back',
+              reason: 'wrong-sheet-tab',
+              actualGid: currentGid,
+              retryable: false,
+              ...(isRetry ? { retried: true } : {}),
+            };
+          }
+          if (!state.nameBox || state.nameBox.disabled) {
+            return { ok: false, actualNameBox: null, step: 'read the Name Box back', reason: 'name-box-unavailable', retryable: false, ...(isRetry ? { retried: true } : {}) };
+          }
+          if (!state.formulaBar) {
+            return { ok: false, actualNameBox: state.nameBox.value, step: 'read the formula bar', reason: 'formula-bar-unavailable', retryable: false, ...(isRetry ? { retried: true } : {}) };
+          }
+
+          const match = classifyNameBoxSelection(cell, state.nameBox.value);
+          lastMatch = match;
+          if (match.kind === 'exact' || match.kind === 'merged-anchor') {
+            if (!state.nameBox.focused) {
+              return {
+                ok: true,
+                state,
+                ...(match.kind === 'merged-anchor' ? { mergedRange: match.mergedRange } : {}),
+                ...(isRetry ? { retried: true } : {}),
+              };
+            }
+          } else if (match.kind === 'merged-non-anchor') {
+            // Non-anchor interior of a merged cell will never become independently selectable on retry.
+            return {
+              ok: false,
+              actualNameBox: state.nameBox.value,
+              step: 'read the Name Box back',
+              reason: 'merged-cell-non-anchor',
+              mergedRange: match.mergedRange,
+              anchorCell: match.anchorCell,
+              retryable: false,
+              ...(isRetry ? { retried: true } : {}),
+            };
+          }
+        }
+
+        const actualNameBox = lastState?.nameBox ? lastState.nameBox.value : null;
+        const normalizedActual = actualNameBox ? actualNameBox.trim().toUpperCase() : null;
+        if (lastState?.editingActive) {
+          return { ok: false, actualNameBox, step: 'read the Name Box back', reason: 'edit-frame-open', retryable: true, ...(isRetry ? { retried: true } : {}) };
+        }
+        if (lastState?.nameBox?.focused) {
+          return { ok: false, actualNameBox, step: 'read the Name Box back', reason: 'name-box-still-focused', retryable: true, ...(isRetry ? { retried: true } : {}) };
+        }
+        if (lastMatch.kind === 'concatenated') {
+          return { ok: false, actualNameBox, step: 'read the Name Box back', reason: 'name-box-concatenated', retryable: true, ...(isRetry ? { retried: true } : {}) };
+        }
+        if (beforeSelectNameBox !== null && normalizedActual === beforeSelectNameBox) {
+          return { ok: false, actualNameBox, step: 'read the Name Box back', reason: 'name-box-unchanged', retryable: true, ...(isRetry ? { retried: true } : {}) };
+        }
+        // Sheets actively moved to a different, unfocused cell with no open edit frame: do not retry blindly.
+        return { ok: false, actualNameBox, step: 'read the Name Box back', reason: 'selection-mismatch', retryable: false, ...(isRetry ? { retried: true } : {}) };
+      };
+
+      /**
+       * Selects `cell` through the Name Box and confirms via Name Box/active state.
+       * Retries at most ONCE, and only when the first failure indicates a recoverable UI condition
+       * (focus drop, open edit frame, concatenated Name Box text, or stuck Name Box focus).
+       */
+      const selectCell = async (initialState?: EditorState): Promise<SelectOutcome> => {
+        if (initialState?.editingActive) {
+          await browser.keyboardPress({ key: 'Escape', tabId }, target, signal).catch(() => undefined);
+        }
+        const beforeValue = initialState?.nameBox ? initialState.nameBox.value.trim().toUpperCase() : null;
+        const first = await attemptSelect(false, beforeValue);
+        if (first.ok || !first.retryable) return first;
+        if ((await protectedDialogText()) !== null) return { ...first, retryable: false };
+        const retryBefore = first.actualNameBox ? first.actualNameBox.trim().toUpperCase() : beforeValue;
+        return attemptSelect(true, retryBefore);
+      };
+
+      // 2. Select and confirm; nothing is typed into the cell unless the Name Box shows it.
+      const selected = await selectCell(opening);
+      if (!selected.ok) {
+        const recovery =
+          selected.reason === 'merged-cell-non-anchor' && selected.anchorCell
+            ? `${cell} is inside merged range ${selected.mergedRange}; write to its top-left anchor cell ${selected.anchorCell} instead`
+            : selected.reason === 'wrong-sheet-tab'
+              ? `the open sheet tab changed to gid ${selected.actualGid ?? 'unknown'}; switch back to gid ${openGid} and retry`
+              : 'check the sheet is editable and the cell exists in the open sheet tab, then retry';
+        throw new CapabilityError('SHEET_SELECTION_UNCONFIRMED', `Could not confirm that ${cell} is selected (failed to ${selected.step}); no value was typed`, {
+          requested: cell,
+          actualNameBox: selected.actualNameBox,
+          reason: selected.reason,
+          ...(selected.retried ? { retried: true } : {}),
+          ...(selected.mergedRange ? { mergedRange: selected.mergedRange } : {}),
+          ...(selected.anchorCell ? { anchorCell: selected.anchorCell } : {}),
+          ...(selected.actualGid ? { actualGid: selected.actualGid, expectedGid: openGid } : {}),
+          recovery,
         });
       }
-      typingBegan = true;
-      for (let index = 0; index < lines.length; index += 1) {
-        if (index > 0) {
-          const broke = await browser.keyboardPress({ key: 'Enter', modifiers: ['Alt'], tabId }, target, signal);
-          if (!broke.success) throw unverified(`A line break could not be inserted into the draft for ${cell}; nothing was committed`, { step: 'insert a line break with Alt+Enter' });
-        }
-        const text = lines[index] as string;
-        if (index > 0 && text === '') continue;
-        const typed = await browser.agentType({ selector: formulaBarSelector, text, clear: index === 0, trusted: true, tabId }, target, signal);
-        if (!typed.typed) throw unverified(`The value for ${cell} could not be typed; the cell was not confirmed`, { step: 'type the value' });
+
+      // 3. Previous value and precondition.
+      const previous = selected.state.formulaBar!.value;
+      if (expectedPrevious !== undefined && normalizeNewlines(previous) !== normalizeNewlines(expectedPrevious)) {
+        throw new CapabilityError('SHEET_PRECONDITION_FAILED', `${cell} holds a different value than the expected previous value; nothing was written`, {
+          cell,
+          expectedPrevious,
+          actualPrevious: previous,
+          recovery: 'read the cell again (anti.sheet.extract), then retry with its current value',
+        });
       }
-      if (lines.length > 1) {
-        // Alt+Enter in the formula bar cannot be proven offline, so the draft is checked before it can be committed.
-        const draft = (await readState()).formulaBar;
-        if (!draft || normalizeNewlines(draft.value) !== normalizeNewlines(finalValue)) {
-          throw unverified(`The multi-line draft for ${cell} does not read back as typed; nothing was committed and the draft is discarded`, {
-            step: 'verify the multi-line draft before the commit',
-            actual: draft ? draft.value : null,
+
+      // The spreadsheet's own view of the cell (GViz), independent of the editor.
+      const sheetId = (/\/spreadsheets\/d\/([A-Za-z0-9_-]+)/.exec(opening.href) || [])[1] as string;
+      const readGviz = async (): Promise<GvizRead> => {
+        try {
+          return parseGvizRead(await browser.eval(target, readCellFromGvizScript(sheetId, openGid, cell), tabId));
+        } catch (err) {
+          if (signal?.aborted) throw err;
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      };
+
+      // Append is literal concatenation. The formula bar can lose line breaks, so the editor's previous value
+      // must equal the saved one before it is used as a prefix; otherwise the append would corrupt the cell.
+      // The same read doubles as the pre-commit baseline of what GViz shows for the cell.
+      let gvizBefore: GvizRead | undefined;
+      if (mode === 'append') {
+        const saved = await readGviz();
+        if (!saved.ok || normalizeNewlines(saved.observed) !== normalizeNewlines(previous)) {
+          throw new CapabilityError('SHEET_PRECONDITION_FAILED', `${cell}: the editor and the saved spreadsheet do not agree on the current value, so the append was refused; nothing was written`, {
+            cell,
+            mode,
+            editorPrevious: previous,
+            savedValue: saved.ok ? saved.observed : null,
+            ...(saved.ok ? {} : { unavailable: saved.error }),
+            recovery: 'read the cell (anti.sheet.extract), then write the full new value with mode "replace"',
           });
         }
+        gvizBefore = saved;
+      } else {
+        // Best effort: the formula bar holds the raw content (a formula, an unformatted number) while GViz serves
+        // the display value, so only GViz can say what "unchanged" looks like in the read-back below.
+        gvizBefore = await readGviz();
       }
-      const committed = await browser.keyboardPress({ key: 'Enter', tabId }, target, signal);
-      if (!committed.success) throw unverified(`The value for ${cell} was typed but not committed`, { step: 'commit with Enter' });
-      commitPressed = true;
-    } catch (err) {
-      if (err instanceof CapabilityError && err.code === 'SHEET_PROTECTED_RANGE') throw err;
-      // A protected cell raises its dialog while the draft is open: look before Escape removes the evidence.
-      if (typingBegan && !commitPressed) await throwIfProtected();
-      if (typingBegan && !commitPressed) await discardDraft();
-      if (err instanceof CapabilityError && (err.code === 'SHEET_NOT_EDITABLE' || err.code === 'SHEET_WRITE_UNVERIFIED')) throw err;
-      throw unverified(`Writing ${cell} was interrupted: ${err instanceof Error ? err.message : String(err)}`, {
-        cause: err instanceof CapabilityError ? err.code : 'UNKNOWN_ERROR',
-      });
-    }
-    await throwIfProtected();
+      const finalValue = mode === 'append' ? previous + value : value;
 
-    let readBack: SelectOutcome;
-    try {
-      readBack = await selectCell();
-    } catch (err) {
+      // 4. Write, commit, re-select, read back.
+      const unverified = (message: string, extra: Record<string, unknown>): CapabilityError =>
+        new CapabilityError('SHEET_WRITE_UNVERIFIED', message, {
+          cell,
+          previous,
+          expected: finalValue,
+          recovery: `the cell may or may not hold the new value; read it back with anti.sheet.extract and restore ${JSON.stringify(previous)} if it is wrong`,
+          ...extra,
+        });
+      /** Escape on the formula bar drops an uncommitted draft. Its own signal: the call's may be the one that aborted. */
+      const discardDraft = async (): Promise<void> => {
+        try {
+          await browser.keyboardPress({ key: 'Escape', tabId }, target, AbortSignal.timeout(DRAFT_DISCARD_BOUND_MS));
+        } catch {
+          // Best effort: the original failure is what the caller needs to see.
+        }
+      };
+      /** Dismisses a protected-range dialog and reports the refusal; returns normally when no such dialog is open. */
+      const throwIfProtected = async (): Promise<void> => {
+        const dialogText = await protectedDialogText();
+        if (dialogText === null) return;
+        await discardDraft();
+        throw new CapabilityError('SHEET_PROTECTED_RANGE', `${cell} is in a protected range; Google Sheets refused the edit`, {
+          cell,
+          previous,
+          dialogText,
+          recovery: `ask the sheet owner for edit access to the range or write an unprotected cell; read ${cell} back with anti.sheet.extract before assuming it changed`,
+        });
+      };
+      const lines = finalValue.split(/\r?\n/);
+      let typingBegan = false;
+      let commitPressed = false;
+      try {
+        const focus = await browser.agentClick({ selector: formulaBarSelector, trusted: true, tabId }, target, signal);
+        if (!focus.clicked) {
+          throw new CapabilityError('SHEET_NOT_EDITABLE', 'The formula bar could not be activated for input; nothing was written', {
+            cause: 'a trusted click on the formula bar was not delivered',
+            recovery: 'open the spreadsheet in edit mode and retry',
+          });
+        }
+        typingBegan = true;
+        for (let index = 0; index < lines.length; index += 1) {
+          if (index > 0) {
+            const broke = await browser.keyboardPress({ key: 'Enter', modifiers: ['Alt'], tabId }, target, signal);
+            if (!broke.success) throw unverified(`A line break could not be inserted into the draft for ${cell}; nothing was committed`, { step: 'insert a line break with Alt+Enter' });
+          }
+          const text = lines[index] as string;
+          if (index > 0 && text === '') continue;
+          const typed = await browser.agentType({ selector: formulaBarSelector, text, clear: index === 0, trusted: true, tabId }, target, signal);
+          if (!typed.typed) throw unverified(`The value for ${cell} could not be typed; the cell was not confirmed`, { step: 'type the value' });
+        }
+        if (lines.length > 1) {
+          // Alt+Enter in the formula bar cannot be proven offline, so the draft is checked before it can be committed.
+          const draft = (await readState()).formulaBar;
+          if (!draft || normalizeNewlines(draft.value) !== normalizeNewlines(finalValue)) {
+            throw unverified(`The multi-line draft for ${cell} does not read back as typed; nothing was committed and the draft is discarded`, {
+              step: 'verify the multi-line draft before the commit',
+              actual: draft ? draft.value : null,
+            });
+          }
+        }
+        const committed = await browser.keyboardPress({ key: 'Enter', tabId }, target, signal);
+        if (!committed.success) throw unverified(`The value for ${cell} was typed but not committed`, { step: 'commit with Enter' });
+        commitPressed = true;
+      } catch (err) {
+        if (err instanceof CapabilityError && err.code === 'SHEET_PROTECTED_RANGE') throw err;
+        // A protected cell raises its dialog while the draft is open: look before Escape removes the evidence.
+        if (typingBegan && !commitPressed) await throwIfProtected();
+        if (typingBegan && !commitPressed) await discardDraft();
+        if (err instanceof CapabilityError && (err.code === 'SHEET_NOT_EDITABLE' || err.code === 'SHEET_WRITE_UNVERIFIED')) throw err;
+        throw unverified(`Writing ${cell} was interrupted: ${err instanceof Error ? err.message : String(err)}`, {
+          cause: err instanceof CapabilityError ? err.code : 'UNKNOWN_ERROR',
+        });
+      }
       await throwIfProtected();
-      throw unverified(`${cell} could not be re-selected to read the value back: ${err instanceof Error ? err.message : String(err)}`, {
-        cause: err instanceof CapabilityError ? err.code : 'UNKNOWN_ERROR',
-      });
-    }
-    if (!readBack.ok) {
-      await throwIfProtected();
-      throw unverified(`${cell} could not be re-selected to read the value back (failed to ${readBack.step})`, { actualNameBox: readBack.actualNameBox });
-    }
-    const actual = readBack.state.formulaBar!.value;
-    if (normalizeNewlines(actual) !== normalizeNewlines(finalValue)) {
-      await throwIfProtected();
-      throw unverified(`${cell} reads back ${JSON.stringify(actual)} after the write, not the value that was written`, { actual });
-    }
 
-    // 5. Independent read-back: the editor echoing the draft proves nothing about the saved cell.
-    const base = {
-      cell,
-      previous,
-      value: finalValue,
-      mode,
-      ...(mode === 'append' ? { appended: value } : {}),
-      gid: openGid,
-      selectionConfirmed: true,
-      committedSource: 'gviz',
-    };
-    if (finalValue.startsWith('=')) {
-      const evaluated = await readGviz();
+      const base = {
+        cell,
+        previous,
+        value: finalValue,
+        mode,
+        ...(mode === 'append' ? { appended: value } : {}),
+        gid: openGid,
+        selectionConfirmed: true,
+        ...(selected.mergedRange ? { mergedRange: selected.mergedRange } : {}),
+        committedSource: 'gviz',
+      };
+
+      const pollGvizForCommit = async (): Promise<{ matched: boolean; lastRead: GvizRead; attempts: number; waitedMs: number }> => {
+        const readbackStartedAt = Date.now();
+        const windowMs = Math.max(0, Math.min(confirmTimeoutMs, budgetEndsAtMs - readbackStartedAt - SHEET_WRITE_READBACK_RESERVE_MS));
+        const windowEndsAt = readbackStartedAt + windowMs;
+        let attempts = 0;
+        let delayMs = GVIZ_POLL_MIN_DELAY_MS;
+        let lastRead: GvizRead = { ok: false, error: 'the spreadsheet was never read back' };
+        for (;;) {
+          attempts += 1;
+          lastRead = await readGviz();
+          if (lastRead.ok && committedValueMatches(finalValue, lastRead.observed)) {
+            return { matched: true, lastRead, attempts, waitedMs: Date.now() - readbackStartedAt };
+          }
+          const remainingMs = windowEndsAt - Date.now();
+          if (remainingMs <= 0) break;
+          await pause(Math.min(delayMs, remainingMs), signal);
+          delayMs = Math.min(GVIZ_POLL_MAX_DELAY_MS, Math.round(delayMs * GVIZ_POLL_BACKOFF));
+        }
+        return { matched: false, lastRead, attempts, waitedMs: Date.now() - readbackStartedAt };
+      };
+
+      let readBack: SelectOutcome;
+      let reselectError: unknown = null;
+      try {
+        readBack = await selectCell();
+      } catch (err) {
+        reselectError = err;
+        readBack = { ok: false, actualNameBox: null, step: 're-select the cell', reason: 'reselect-threw', retryable: false };
+      }
+      if (!readBack.ok) {
+        await throwIfProtected();
+        // Commit Enter was already pressed: if this write actually changes the cell from its pre-commit
+        // GViz baseline (and is not a formula), verify against GViz before reporting SHEET_WRITE_UNVERIFIED.
+        const baselineAlreadyMatches = gvizBefore !== undefined && gvizBefore.ok && committedValueMatches(finalValue, gvizBefore.observed);
+        if (!finalValue.startsWith('=') && !baselineAlreadyMatches && !signal?.aborted) {
+          const gvizCheck = await pollGvizForCommit();
+          if (gvizCheck.matched && gvizCheck.lastRead.ok) {
+            return {
+              ...base,
+              success: true,
+              verified: true,
+              observed: gvizCheck.lastRead.observed,
+              attempts: gvizCheck.attempts,
+              waitedMs: gvizCheck.waitedMs,
+              editorReadBackSkipped: true,
+            };
+          }
+          await throwIfProtected();
+          throw unverified(
+            reselectError
+              ? `${cell} could not be re-selected to read the value back: ${reselectError instanceof Error ? reselectError.message : String(reselectError)}`
+              : `${cell} could not be re-selected to read the value back (failed to ${readBack.step})`,
+            {
+              actualNameBox: readBack.actualNameBox,
+              reason: readBack.reason,
+              gvizObserved: gvizCheck.lastRead.ok ? gvizCheck.lastRead.observed : null,
+              attempts: gvizCheck.attempts,
+              waitedMs: gvizCheck.waitedMs,
+              ...(reselectError ? { cause: reselectError instanceof CapabilityError ? reselectError.code : 'UNKNOWN_ERROR' } : {}),
+            }
+          );
+        }
+        throw unverified(
+          reselectError
+            ? `${cell} could not be re-selected to read the value back: ${reselectError instanceof Error ? reselectError.message : String(reselectError)}`
+            : `${cell} could not be re-selected to read the value back (failed to ${readBack.step})`,
+          {
+            actualNameBox: readBack.actualNameBox,
+            reason: readBack.reason,
+            ...(reselectError ? { cause: reselectError instanceof CapabilityError ? reselectError.code : 'UNKNOWN_ERROR' } : {}),
+          }
+        );
+      }
+
+      let actual = readBack.state.formulaBar!.value;
+      if (
+        normalizeNewlines(actual) !== normalizeNewlines(finalValue) &&
+        (normalizeNewlines(actual) === normalizeNewlines(previous) || actual === '')
+      ) {
+        // Formula bar can lag briefly behind Enter/re-select while Sheets finishes painting the committed value.
+        for (const settleMs of EDITOR_READBACK_SETTLE_POLLS_MS) {
+          await pause(settleMs, signal);
+          const refreshed = await readState();
+          if (!refreshed.formulaBar || !refreshed.nameBox) break;
+          const stillSelected = classifyNameBoxSelection(cell, refreshed.nameBox.value);
+          if (stillSelected.kind !== 'exact' && stillSelected.kind !== 'merged-anchor') break;
+          actual = refreshed.formulaBar.value;
+          if (normalizeNewlines(actual) === normalizeNewlines(finalValue)) break;
+        }
+      }
+      if (normalizeNewlines(actual) !== normalizeNewlines(finalValue)) {
+        await throwIfProtected();
+        throw unverified(`${cell} reads back ${JSON.stringify(actual)} after the write, not the value that was written`, { actual });
+      }
+
+      // 5. Independent read-back: the editor echoing the draft proves nothing about the saved cell.
+      if (finalValue.startsWith('=')) {
+        const evaluated = await readGviz();
+        return {
+          ...base,
+          success: true,
+          verified: false,
+          status: 'FORMULA_EDITOR_CONFIRMED',
+          reason: 'formula-not-comparable',
+          observed: evaluated.ok ? evaluated.observed : null,
+          note: 'the formula text is confirmed in the editor only; the spreadsheet stores its evaluated result, which cannot be compared with the formula',
+        };
+      }
+      // Autosave can lag by tens of seconds: poll until the window closes. The window never reaches into the
+      // execution budget's reserve, so the answer is delivered rather than aborted by the platform.
+      const polled = await pollGvizForCommit();
+      const { lastRead, attempts, waitedMs } = polled;
+      if (polled.matched && lastRead.ok) {
+        return { ...base, success: true, verified: true, observed: lastRead.observed, attempts, waitedMs };
+      }
+      await throwIfProtected();
+      // "Neither the written nor the previous value" is only a conflict when the saved cell moved away from what
+      // GViz showed before the commit. The previous value comes from the formula bar, so a formula or a formatted
+      // number never equals its own GViz display value; a read that still equals the pre-commit GViz value is a
+      // save that has not landed yet.
+      const unchangedFromBaseline = lastRead.ok && gvizBefore !== undefined && gvizBefore.ok && committedValueMatches(gvizBefore.observed, lastRead.observed);
+      if (lastRead.ok && !committedValueMatches(previous, lastRead.observed) && !unchangedFromBaseline) {
+        throw unverified(
+          `${cell} reads ${JSON.stringify(lastRead.observed)} in the saved spreadsheet, which is neither the value that was written nor the previous one`,
+          { observed: lastRead.observed, source: 'gviz', actual, attempts, waitedMs }
+        );
+      }
+      const tabHidden = lastRead.tabHidden === true;
       return {
         ...base,
-        success: true,
+        success: false,
         verified: false,
-        status: 'FORMULA_EDITOR_CONFIRMED',
-        reason: 'formula-not-comparable',
-        observed: evaluated.ok ? evaluated.observed : null,
-        note: 'the formula text is confirmed in the editor only; the spreadsheet stores its evaluated result, which cannot be compared with the formula',
+        status: 'SAVED_UNCONFIRMED',
+        committed: 'unknown',
+        reason: lastRead.ok ? 'gviz-still-previous' : 'gviz-unreadable',
+        observed: lastRead.ok ? lastRead.observed : null,
+        ...(lastRead.ok ? {} : { unavailable: lastRead.error, ...(lastRead.status !== undefined ? { httpStatus: lastRead.status } : {}) }),
+        attempts,
+        waitedMs,
+        ...(lastRead.tabHidden !== undefined ? { tabHidden } : {}),
+        ...(tabHidden
+          ? { recovery: 'the sheet tab is hidden, so Sheets may not have flushed its autosave: bring it forward (anti.browser.tabs.activate, with restoreWindow:true when the window is minimized), then re-read with anti.sheet.extract' }
+          : {}),
+        recheck: 'anti.sheet.extract',
+        note: `the editor accepted the value, but the spreadsheet did not show it within ${waitedMs}ms${tabHidden ? ' (the tab is hidden)' : ''}; it may still be saving. success is false because the write is not confirmed: re-read the cell with anti.sheet.extract before writing it again`,
       };
-    }
-    // Autosave can lag by tens of seconds: poll until the window closes. The window never reaches into the
-    // execution budget's reserve, so the answer is delivered rather than aborted by the platform.
-    const readbackStartedAt = Date.now();
-    const windowMs = Math.max(0, Math.min(confirmTimeoutMs, budgetEndsAtMs - readbackStartedAt - SHEET_WRITE_READBACK_RESERVE_MS));
-    const windowEndsAt = readbackStartedAt + windowMs;
-    let attempts = 0;
-    let delayMs = GVIZ_POLL_MIN_DELAY_MS;
-    let lastRead: GvizRead = { ok: false, error: 'the spreadsheet was never read back' };
-    for (;;) {
-      attempts += 1;
-      lastRead = await readGviz();
-      if (lastRead.ok && committedValueMatches(finalValue, lastRead.observed)) {
-        return { ...base, success: true, verified: true, observed: lastRead.observed, attempts, waitedMs: Date.now() - readbackStartedAt };
-      }
-      const remainingMs = windowEndsAt - Date.now();
-      if (remainingMs <= 0) break;
-      await pause(Math.min(delayMs, remainingMs), signal);
-      delayMs = Math.min(GVIZ_POLL_MAX_DELAY_MS, Math.round(delayMs * GVIZ_POLL_BACKOFF));
-    }
-    const waitedMs = Date.now() - readbackStartedAt;
-    await throwIfProtected();
-    // "Neither the written nor the previous value" is only a conflict when the saved cell moved away from what
-    // GViz showed before the commit. The previous value comes from the formula bar, so a formula or a formatted
-    // number never equals its own GViz display value; a read that still equals the pre-commit GViz value is a
-    // save that has not landed yet.
-    const unchangedFromBaseline = lastRead.ok && gvizBefore !== undefined && gvizBefore.ok && committedValueMatches(gvizBefore.observed, lastRead.observed);
-    if (lastRead.ok && !committedValueMatches(previous, lastRead.observed) && !unchangedFromBaseline) {
-      throw unverified(
-        `${cell} reads ${JSON.stringify(lastRead.observed)} in the saved spreadsheet, which is neither the value that was written nor the previous one`,
-        { observed: lastRead.observed, source: 'gviz', actual, attempts, waitedMs }
-      );
-    }
-    const tabHidden = lastRead.tabHidden === true;
-    return {
-      ...base,
-      success: false,
-      verified: false,
-      status: 'SAVED_UNCONFIRMED',
-      committed: 'unknown',
-      reason: lastRead.ok ? 'gviz-still-previous' : 'gviz-unreadable',
-      observed: lastRead.ok ? lastRead.observed : null,
-      ...(lastRead.ok ? {} : { unavailable: lastRead.error, ...(lastRead.status !== undefined ? { httpStatus: lastRead.status } : {}) }),
-      attempts,
-      waitedMs,
-      ...(lastRead.tabHidden !== undefined ? { tabHidden } : {}),
-      ...(tabHidden
-        ? { recovery: 'the sheet tab is hidden, so Sheets may not have flushed its autosave: bring it forward (anti.browser.tabs.activate, with restoreWindow:true when the window is minimized), then re-read with anti.sheet.extract' }
-        : {}),
-      recheck: 'anti.sheet.extract',
-      note: `the editor accepted the value, but the spreadsheet did not show it within ${waitedMs}ms${tabHidden ? ' (the tab is hidden)' : ''}; it may still be saving. success is false because the write is not confirmed: re-read the cell with anti.sheet.extract before writing it again`,
-    };
+    });
   };
 
   const rangeWrite = async (
