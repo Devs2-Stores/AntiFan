@@ -199,6 +199,8 @@ export interface ThemeQaSummary {
   readAs?: string;
   /** Wall-clock milliseconds per phase of this run (reload, settle, evidence, layoutScans, responsive, ...); `total` bounds their sum. Telemetry only; no verdict reads it. */
   phaseMs?: Record<string, number>;
+  /** In-page milliseconds per scanner of the batched audits (liquid, overflow, integrity, assets, hs, serverCrash, domSemantics, imageFrame, storefrontTheme, visualQuality); nested inside `phaseMs.scanners`/`layoutScans`, never added to it. Telemetry only. */
+  scannerMs?: Record<string, number>;
   /** Where the registry thresholds came from: explicit caller value, the workspace contract, or the built-in defaults. */
   thresholdsSource?: QaThresholdsSource;
   /** What backed a CERTIFIED verdict: a baseline comparison per viewport, or a declared greenfield run. Absent when STRUCTURAL. */
@@ -1741,20 +1743,27 @@ export function buildQaEvalBatchScript(entries: readonly QaEvalBatchEntry[]): st
     const keyLiteral = JSON.stringify(entry.key);
     const expr = stripExpressionTrailingSemicolons(entry.script);
     const awaitPrefix = entry.isAsync ? 'await ' : '';
-    return `try { results[${keyLiteral}] = { ok: true, value: ${awaitPrefix}(\n${expr}\n) }; } catch (err) { results[${keyLiteral}] = { ok: false, error: err && err.message ? String(err.message) : String(err) }; }`;
+    return `{ const t0 = __now(); try { results[${keyLiteral}] = { ok: true, value: ${awaitPrefix}(\n${expr}\n) }; } catch (err) { results[${keyLiteral}] = { ok: false, error: err && err.message ? String(err.message) : String(err) }; } timingsMs[${keyLiteral}] = Math.round(__now() - t0); }`;
   });
   return `(${hasAsync ? 'async ' : ''}() => {
   const results = {};
+  const timingsMs = {};
+  const __now = typeof performance !== 'undefined' ? () => performance.now() : () => Date.now();
   ${steps.join('\n  ')}
-  return { ${QA_EVAL_BATCH_MARKER}: 1, results };
+  return { ${QA_EVAL_BATCH_MARKER}: 1, results, timingsMs };
 })()`;
 }
 
-function extractQaEvalBatchResults(raw: unknown): Record<string, QaEvalBatchItemResult> | null {
+function extractQaEvalBatchResults(raw: unknown, timingsSink?: Record<string, number>): Record<string, QaEvalBatchItemResult> | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const rec = raw as Record<string, unknown>;
   if (rec[QA_EVAL_BATCH_MARKER] !== 1) return null;
   if (!rec.results || typeof rec.results !== 'object' || Array.isArray(rec.results)) return null;
+  if (timingsSink && rec.timingsMs && typeof rec.timingsMs === 'object' && !Array.isArray(rec.timingsMs)) {
+    for (const [key, ms] of Object.entries(rec.timingsMs as Record<string, unknown>)) {
+      if (typeof ms === 'number' && Number.isFinite(ms)) timingsSink[key] = ms;
+    }
+  }
   return rec.results as Record<string, QaEvalBatchItemResult>;
 }
 
@@ -2026,6 +2035,7 @@ export class ThemeQaWorkflow {
     }
     this.assertOwnership(input.target);
     const phaseClock = new QaPhaseClock();
+    const scannerMs: Record<string, number> = {};
     // Greenfield is a declared exception to the baseline requirement, so it is refused unless it
     // names why no baseline exists and the catalogue found none; it also forces the responsive
     // sweep on, because the absolute gates it grades by are measured there.
@@ -2525,7 +2535,7 @@ export class ThemeQaWorkflow {
           ])
         );
         checkAborted();
-        batch1Results = extractQaEvalBatchResults(batch1Raw);
+        batch1Results = extractQaEvalBatchResults(batch1Raw, scannerMs);
       } catch (error) {
         rethrowTargetLifecycleError(error);
       }
@@ -2935,7 +2945,7 @@ export class ThemeQaWorkflow {
           { timeoutMs: visualQualityEvalTimeoutMs(vqOptions) }
         );
         checkAborted();
-        batch2Results = extractQaEvalBatchResults(batch2Raw);
+        batch2Results = extractQaEvalBatchResults(batch2Raw, scannerMs);
       } catch (error) {
         rethrowTargetLifecycleError(error);
       }
@@ -3833,6 +3843,7 @@ export class ThemeQaWorkflow {
     const phaseMs = phaseClock.finish('finalize');
     const summary: ThemeQaSummary = {
       phaseMs,
+      scannerMs,
       passed: summaryVerdict === 'PASS',
       verdict: summaryVerdict,
       totalIssues,
