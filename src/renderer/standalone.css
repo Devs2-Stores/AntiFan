@@ -3126,7 +3126,7 @@ body.is-web-shown #terminal {
 }
 
 .standalone.tabs-sidebar .terminal-tab-category-header.is-project-group .terminal-tab-project-color {
-  order: -1;
+  order: -2;
   width: 10px;
   height: 10px;
   border-radius: 50%;
@@ -3137,13 +3137,26 @@ body.is-web-shown #terminal {
   border-radius: 50%;
 }
 
-/* The project's terminal status sits right after its colour dot, in a fixed slot so the
-   name never shifts when a run starts or stops; an idle project leaves the slot empty. */
+/* The project's terminal status is drawn ON its colour dot (one dot, not two): the beacon
+   follows the dot in flex order and pulls back over it by the dot's width plus the gap, so the
+   name never shifts; idle leaves the dot showing the project colour. Clicks fall through to
+   the colour picker underneath. */
 .standalone.tabs-sidebar .terminal-tab-category-header .terminal-tab-project-beacon {
   order: -1;
   width: 7px;
   height: 7px;
   margin: 0;
+}
+
+.standalone.tabs-sidebar .terminal-tab-category-header.is-project-group .terminal-tab-project-beacon {
+  width: 10px;
+  height: 10px;
+  margin: 0 0 0 -16px;
+  pointer-events: none;
+}
+
+.standalone.tabs-sidebar .terminal-tab-category-header.is-project-group .terminal-tab-project-beacon:not(.waiting):not(.streaming):not(.completed) {
+  display: none;
 }
 
 .standalone.tabs-sidebar .terminal-tab-category-header.is-project-group:not(:hover):not(:focus-within) .terminal-tab-category-mint {
