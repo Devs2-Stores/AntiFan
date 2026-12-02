@@ -127,15 +127,26 @@ export function buildBoard({ jobsRoot, runsDir, leader, now = Date.now(), staleH
     const ageHours = Math.max(0, Math.round(((now - touched) / HOUR_MS) * 10) / 10);
     const stale = state !== "closed" && now - touched >= staleHours * HOUR_MS;
     // A dispatched round whose worker already went idle: nothing has run wait-any since.
+    // An Agy worker writes no OMP run file; once its report carries a fresh STATUS line, treat it as finished-unseen.
     let finishedUnseen = false;
+    const isAgy = last?.worker?.cli === "agy";
+    const progress = jobProgress(job, runsDir, now);
     if (state === "dispatched" && last && !last.settledAt && !last.deadAt) {
-      const run = readRun(runsDir, last.worker?.terminal);
-      finishedUnseen = !!run && (run.state === "idle" || run.state === "ended") && typeof run.runSeq === "number" && run.runSeq > (last.preRunSeq ?? 0);
+      if (isAgy) {
+        finishedUnseen = Boolean(progress.reportStatus);
+      } else {
+        const run = readRun(runsDir, last.worker?.terminal);
+        finishedUnseen = !!run && (run.state === "idle" || run.state === "ended") && typeof run.runSeq === "number" && run.runSeq > (last.preRunSeq ?? 0);
+      }
     }
     const deadRound = [...job.rounds].reverse().find((r) => r.deadAt || r.deadWhy);
     const deadWhy = deadRound?.deadWhy ?? null;
-    const progress = jobProgress(job, runsDir, now);
     const needsMe = ["needs_input", "worker_dead", "verified", "user-approved"].includes(state) || finishedUnseen || stale || (state !== "closed" && progress.reportStatus === "NEEDS_INPUT");
+    const agyBlocking = isAgy && state === "dispatched"
+      ? (finishedUnseen
+        ? `worker ${last.worker?.terminal} (agy) FINISHED round ${last.n} (report STATUS: ${progress.reportStatus}): run validate-report`
+        : `worker ${last.worker?.terminal ?? "?"} (agy) running round ${last?.n ?? "?"}`)
+      : null;
     rows.push({
       job: job.job ?? name,
       ...(leader ? {} : { leader: typeof job.leader?.terminal === "string" ? job.leader.terminal : null }),
@@ -143,7 +154,8 @@ export function buildBoard({ jobsRoot, runsDir, leader, now = Date.now(), staleH
       ageHours,
       rounds: job.rounds.length,
       ...progress,
-      blocking: (finishedUnseen ? `worker ${last.worker?.terminal} FINISHED round ${last.n} (idle): run wait-any` : blockingText(job, last)) + overrideSuffix(job),
+      ...(isAgy ? { cli: "agy" } : {}),
+      blocking: (agyBlocking ?? (finishedUnseen ? `worker ${last.worker?.terminal} FINISHED round ${last.n} (idle): run wait-any` : blockingText(job, last))) + overrideSuffix(job),
       needsMe,
       stale,
       deadWhy,

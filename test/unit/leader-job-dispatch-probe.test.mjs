@@ -241,7 +241,10 @@ describe("hrv token preflight", () => {
     assert.equal(v.code, 0, v.stderr);
   });
 
-  test("the close round (the one that pushes to live) also gets the LOGIN block on a dead token; status lists the login round", () => {
+  test("close and review rounds never run hrv: no token probe, no LOGIN block, even with a dead token in the bound folder", () => {
+    const marker = path.join(TEMP, `probe-ran-${++n}.txt`);
+    const spy = path.join(TEMP, `probe-spy-${n}.mjs`);
+    fs.writeFileSync(spy, `import { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(marker)}, "ran\\n");\nprocess.stdout.write(${JSON.stringify(JSON.stringify({ ok: false, themeId: "5", orgId: "9", error: "Token hết hạn" }))});\nprocess.exit(1);\n`);
     const w = world();
     const j = initJob(w);
     const theme = themeFolder(w);
@@ -250,32 +253,32 @@ describe("hrv token preflight", () => {
       job.approvedAt = Date.now();
       job.approval = { at: Date.now(), closeToken: "TOK-1", tokenUsedAt: null };
     });
-    const d = cli(w, ["dispatch", "--job", j.dir, "--worker", "terminal-7", "--kind", "close", "--cwd", theme], { LEADER_TOKEN_PROBE: FAIL() });
+    const d = cli(w, ["dispatch", "--job", j.dir, "--worker", "terminal-7", "--kind", "close", "--cwd", theme], { LEADER_TOKEN_PROBE: spy });
     assert.equal(d.code, 0, d.stderr);
     assert.equal(d.last.kind, "close");
-    assert.equal(d.last.login.orgId, "9");
-    assert.match(d.last.ownerNotice, /services@f1genz\.com/);
-    assert.match(fs.readFileSync(d.last.promptPath, "utf8"), /^# LOGIN/m);
-    assert.equal(j.job().rounds[0].login.orgId, "9");
-    const status = cli(w, ["status", "--job", j.dir]);
-    assert.equal(status.lines[0].loginRounds[0].round, 1);
-    assert.equal(status.lines[0].loginRounds[0].email, "services@f1genz.com");
-  });
-
-  test("a close round whose binding has no org_id only warns (it was never refused for a dead token)", () => {
-    const w = world();
-    const j = initJob(w);
-    const theme = themeFolder(w);
-    fs.writeFileSync(path.join(theme, ".haravan-cli_local.json"), JSON.stringify({ theme_id: 5 }));
-    j.patch((job) => {
-      job.state = "user-approved";
-      job.approvedAt = Date.now();
-      job.approval = { at: Date.now(), closeToken: "TOK-1", tokenUsedAt: null };
-    });
-    const d = cli(w, ["dispatch", "--job", j.dir, "--worker", "terminal-7", "--kind", "close", "--cwd", theme], { LEADER_TOKEN_PROBE: FAIL() });
-    assert.equal(d.code, 0, d.stderr);
     assert.equal(d.last.login, undefined);
+    assert.equal(d.last.tokenProbe, undefined);
     assert.ok(!fs.readFileSync(d.last.promptPath, "utf8").includes("# LOGIN"));
+    assert.equal(j.job().rounds[0].tokenProbe, undefined);
+    assert.equal(j.job().tokenProbeFatal, undefined, "an unprobed round records no dead token");
+    assert.equal(fs.existsSync(marker), false, "the probe script never ran for the close round");
+
+    // a work round in the same folder is still probed, and its dead token still gets the LOGIN block
+    const w2 = world();
+    const j2 = initJob(w2);
+    const theme2 = themeFolder(w2);
+    const work = attempt(w2, j2, "terminal-7", ["--cwd", theme2], { LEADER_TOKEN_PROBE: spy });
+    assert.equal(work.code, 0, work.stderr);
+    assert.equal(fs.readFileSync(marker, "utf8"), "ran\n", "the work round ran the probe exactly once");
+    assert.equal(work.last.login.orgId, "9");
+    settle(w2, j2, "terminal-7", 1);
+    writeReport(j2, 1);
+    assert.equal(cli(w2, ["validate-report", "--job", j2.dir]).code, 0);
+    const review = cli(w2, ["dispatch", "--job", j2.dir, "--worker", "terminal-8", "--kind", "review", "--cwd", theme2], { LEADER_TOKEN_PROBE: spy });
+    assert.equal(review.code, 0, review.stderr);
+    assert.equal(review.last.kind, "review");
+    assert.equal(review.last.tokenProbe, undefined);
+    assert.equal(fs.readFileSync(marker, "utf8"), "ran\n", "the review round did not run the probe");
   });
 
   test("G6: the LOGIN block passes the CLI-approval scan, and a follow-up carrying it needs no owner quote", async () => {

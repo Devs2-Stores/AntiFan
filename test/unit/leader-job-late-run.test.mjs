@@ -179,4 +179,32 @@ describe("reap plan", () => {
     assert.ok(r.last.candidates.some((c) => c.terminal === "terminal-8"));
     assert.equal(r.last.closed, undefined);
   });
+
+  test("a live idle worker is a candidate only when every job that ran on it is done", () => {
+    const reg = {
+      leaders: ["terminal-1"],
+      workers: {
+        "terminal-20": { leaderId: "terminal-1" },
+        "terminal-21": { leaderId: "terminal-1" },
+        "terminal-22": { leaderId: "terminal-1" },
+        "terminal-23": { leaderId: "terminal-2" },
+        "terminal-24": { leaderId: "terminal-1" },
+      },
+    };
+    const rn = () => ({ state: "idle", pid: 1 });
+    const runs = { "terminal-20": rn(), "terminal-21": { state: "running", pid: 1 }, "terminal-22": rn(), "terminal-23": rn(), "terminal-24": rn() };
+    const jobs = [
+      { job: { job: "a", state: "verified", rounds: [{ worker: { terminal: "terminal-20" }, settledAt: 1 }, { worker: { terminal: "terminal-21" }, settledAt: 1 }, { worker: { terminal: "terminal-23" }, settledAt: 1 }] } },
+      { job: { job: "b", state: "dispatched", rounds: [{ worker: { terminal: "terminal-24" }, settledAt: 1 }] } },
+      { job: { job: "c", state: "verified", rounds: [{ worker: { terminal: "terminal-22" } }] } },
+    ];
+    const plan = planReap({ registry: reg, leader: "terminal-1", jobs, readRun: (t) => runs[t] ?? null, pidAlive: () => true });
+    assert.deepEqual(plan.candidates.map((c) => c.terminal), ["terminal-20"]);
+    assert.ok(plan.candidates[0].why.includes("a:verified"));
+    const kept = Object.fromEntries(plan.kept.map((c) => [c.terminal, c.why]));
+    assert.ok(kept["terminal-21"].startsWith("alive (running"), "a running worker is never reapable");
+    assert.ok(kept["terminal-22"].includes("unfinished round"), "an open round keeps the worker");
+    assert.ok(kept["terminal-24"].includes("b (dispatched)"), "a job that is not done keeps the worker");
+    assert.ok(!kept["terminal-23"] && !plan.candidates.some((c) => c.terminal === "terminal-23"), "another Leader's worker appears in neither list");
+  });
 });

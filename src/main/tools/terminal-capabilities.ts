@@ -16,6 +16,7 @@ import { LeaderRegistry, type LeaderMintedRecord } from '../leader/leader-regist
 import {
   clearRunFilesOf,
   getLeaderPlacementPort,
+  getLeaderPlacementAdoptPort,
   getLeaderProjectRemovalPort,
   installedHooksStale,
   installedRunStateHookSha256,
@@ -35,7 +36,7 @@ import { LINE_MAX_CHARS, MESSAGE_CONTROL_CHARS, MESSAGE_PASSTHROUGH_SIGIL, Worke
 import { APPROVAL_SELF_CODE } from '../../omp-hooks/theme-push-approval';
 import { THEME_PUSH_CODES } from '../../omp-hooks/theme-push-policy';
 import { recordLifecycleEvent } from '../diagnostics/main-lifecycle-log';
-import { snapshotProcessesCached, type ProcessRow } from '../process/theme-watcher-processes';
+import { hasAgyProcessUnder, snapshotProcessesCached, type ProcessRow } from '../process/theme-watcher-processes';
 
 /**
  * Read-only lifecycle view of a terminal record.
@@ -519,8 +520,8 @@ const TERMINAL_WRITE_DELIVERY_POLL_MS = 100;
 const TERMINAL_WRITE_UNDELIVERED_AFTER_S = 90;
 /** The delivery wait ends 1.5 s ahead of the 10 s execution deadline, counted from the start of the call, so a slow write or wake only shortens it. */
 const TERMINAL_WRITE_BUDGET_MS = 8_500;
-/** `omp ...` typed on purpose: a Leader starting (or resuming) OMP in a terminal whose OMP has ended. */
-const OMP_LAUNCH_RE = /^\s*(?:&\s*)?omp(?:\.exe)?(?:\s|$)/i;
+/** `omp ...` / `agy ...` / `launch-r<N>.ps1` typed on purpose: a Leader starting (or resuming) an agent CLI in a terminal whose previous run has ended. */
+const OMP_LAUNCH_RE = /^\s*(?:&\s*)?(?:(?:omp|agy)(?:\.exe)?(?:\s|$)|["'][^"']*launch-r\d+\.ps1["'])/i;
 
 /**
  * Refuse a Leader's write into a terminal whose OMP is gone (`ended`: it exited, crashed, or stopped
@@ -552,29 +553,73 @@ function liveAgentRun(sessionId: string): TerminalRunSnapshot | undefined {
   return run !== undefined && run.state !== 'ended' && run.stale !== true ? run : undefined;
 }
 
+type MessageTargetLive = { kind: 'omp'; run: TerminalRunSnapshot } | { kind: 'agy' };
+
+function isTerminalAliveForMessage(terminal: TerminalManager, sessionId: string): boolean {
+  const lifecycle = probeTerminalLifecycle(terminal, sessionId);
+  if (!lifecycle) return true;
+  return lifecycle.disposed !== true && lifecycle.state !== 'sleeping' && lifecycle.state !== 'exited' && lifecycle.state !== 'closed';
+}
+
 /**
- * Refuse a `message` unless the pane holds a live agent run: a chat line typed anywhere else would go to a shell.
- * Unknown (no run file, unreadable, ended, stale, a sleeping pane that a write would wake into a shell) refuses; `running`
+ * Whether `sessionId` is an active Agy worker pane (Agy writes no OMP run file):
+ * checks `leader-terminals.json` (`cli: 'agy'`) first, then falls back to probing the OS process
+ * tree under `shellPid` when no OMP run file exists.
+ */
+async function isLiveAgyMessageTarget(
+  terminal: TerminalManager,
+  sessionId: string,
+  registry: LeaderRegistry,
+  readProcesses: () => Promise<readonly ProcessRow[] | null>
+): Promise<boolean> {
+  if (!isTerminalAliveForMessage(terminal, sessionId)) return false;
+  if (registry.isAgyWorker(sessionId)) return true;
+  if (leaderRunSnapshot(sessionId) !== undefined) return false;
+  const session = terminal.listSessions(true).find((row) => row.id === sessionId);
+  if (typeof session?.shellPid !== 'number') return false;
+  const rows = await readProcesses();
+  return Boolean(rows && hasAgyProcessUnder(rows, session.shellPid));
+}
+
+/**
+ * Refuse a `message` unless the pane holds a live agent run (OMP or Agy): a chat line typed anywhere else would go to a shell.
+ * Unknown (no run file and not an Agy worker, unreadable, ended, stale, a sleeping pane that a write would wake into a shell) refuses; `running`
  * is TERMINAL_BUSY exactly as for `input`, unless the caller passed force:true.
  */
-function assertMessageTargetLive(terminal: TerminalManager, sessionId: string, force: boolean): TerminalRunSnapshot {
-  const run = liveAgentRun(sessionId);
-  if (run === undefined || probeTerminalLifecycle(terminal, sessionId)?.state === 'sleeping') {
+async function assertMessageTargetLive(
+  terminal: TerminalManager,
+  sessionId: string,
+  force: boolean,
+  registry: LeaderRegistry,
+  readProcesses: () => Promise<readonly ProcessRow[] | null>
+): Promise<MessageTargetLive> {
+  if (!isTerminalAliveForMessage(terminal, sessionId)) {
     throw new CapabilityError(
       'OMP_NOT_RUNNING',
       `Terminal "${sessionId}" has no live OMP: message is only for a pane running the agent CLI, and a line typed anywhere else would go to a shell. Use input to type into a shell pane`,
       { sessionId, recovery: 'input for a shell pane; for a worker whose OMP ended, an input starting with "omp " or a new worker terminal' }
     );
   }
-  if (run.state === 'waiting_user') {
-    throw new CapabilityError(
-      'TERMINAL_BUSY',
-      `Terminal "${sessionId}" is waiting on an ask dialog: a message would be typed into it. Answer the dialog with keys first (worker-status lists ask.questions[].answerKeys), then send the message`,
-      { sessionId, run, recovery: 'terminal.write keys with answerKeys, then message' }
-    );
+  const run = liveAgentRun(sessionId);
+  if (run !== undefined) {
+    if (run.state === 'waiting_user') {
+      throw new CapabilityError(
+        'TERMINAL_BUSY',
+        `Terminal "${sessionId}" is waiting on an ask dialog: a message would be typed into it. Answer the dialog with keys first (worker-status lists ask.questions[].answerKeys), then send the message`,
+        { sessionId, run, recovery: 'terminal.write keys with answerKeys, then message' }
+      );
+    }
+    if (!force) assertLeaderTargetNotBusy(sessionId);
+    return { kind: 'omp', run };
   }
-  if (!force) assertLeaderTargetNotBusy(sessionId);
-  return run;
+  if (await isLiveAgyMessageTarget(terminal, sessionId, registry, readProcesses)) {
+    return { kind: 'agy' };
+  }
+  throw new CapabilityError(
+    'OMP_NOT_RUNNING',
+    `Terminal "${sessionId}" has no live OMP: message is only for a pane running the agent CLI, and a line typed anywhere else would go to a shell. Use input to type into a shell pane`,
+    { sessionId, recovery: 'input for a shell pane; for a worker whose OMP ended, an input starting with "omp " or a new worker terminal' }
+  );
 }
 
 /** Keys a Leader may send with `terminal.write { key }`, as the terminal itself sends them. */
@@ -818,7 +863,26 @@ async function placeLeaderWorker(
   const registry = LeaderRegistry.getInstance();
   registry.forget(placed.sessionId);
   clearRunFilesOf(placed.sessionId);
-  const projectOwnerKey = placed.ownerKey && placed.ownerKey.startsWith('project:') ? placed.ownerKey : undefined;
+  let projectOwnerKey = placed.ownerKey && placed.ownerKey.startsWith('project:') ? placed.ownerKey : undefined;
+  // No open project owned the folder at placement. Attribute the worker eagerly with the same decision
+  // the lazy bridge adopter uses (nearest ancestor project, else mint one for the folder), so it is filed
+  // under a project and a later dispatch is not refused for an unassigned owner. A folder that cannot
+  // become a project keeps the unassigned warning; the terminal still runs.
+  let mintedProjectId: string | undefined;
+  if (!projectOwnerKey) {
+    const adoptPort = getLeaderPlacementAdoptPort();
+    if (adoptPort) {
+      try {
+        const adopted = await adoptPort.adoptTerminal({ sessionId: placed.sessionId });
+        if (adopted.ownerKey && adopted.ownerKey.startsWith('project:')) {
+          projectOwnerKey = adopted.ownerKey;
+          mintedProjectId = adopted.mintedProjectId;
+        }
+      } catch {
+        // Adoption refused (work-root/home/grouping) or the project could not be created: leave unassigned.
+      }
+    }
+  }
   // The registry keeps what the warning below is based on, so a later dispatch can refuse a worker whose OMP cannot reach the browser tools.
   if (!registry.assignWorker(placed.sessionId, homeId, name || undefined, projectOwnerKey ?? 'unassigned')) {
     const closed = await closeUnrecordedTerminal(() => terminal.closeSession(placed.sessionId));
@@ -828,7 +892,7 @@ async function placeLeaderWorker(
   // remove exactly it later. A record that cannot be saved only means the capsule is left for the user to remove.
   // A worker placed in a capsule an earlier placement minted is recorded as joined, so its close can finish a
   // removal that the earlier worker's close had to refuse while this one was still open.
-  const minted = placed.minted && registry.recordMinted(placed.sessionId, { capsuleId: placed.minted.capsuleId, workspacePath: path.resolve(cwd), leaderId: homeId })
+  const minted = placed.minted && registry.recordMinted(placed.sessionId, { capsuleId: placed.minted.capsuleId, workspacePath: path.resolve(cwd), leaderId: homeId, ...(mintedProjectId ? { mintedProjectId } : {}) })
     ? { capsuleId: placed.minted.capsuleId }
     : undefined;
   if (!placed.minted && placed.capsuleId) registry.recordJoined(placed.sessionId, placed.capsuleId);
@@ -894,12 +958,15 @@ async function removeMintedProjectOf(
     if (capsuleOutcome.status === 'REMOVED_CAPSULE') registry.clearMinted(minted.capsuleId);
     return capsuleOutcome;
   }
-  if (!isUnderLeaderScratchRoot(minted.workspacePath)) {
+  // A project this placement itself minted may be removed even outside the scratch allowlist: the Leader
+  // created it for the worker, so the Leader may remove it. An adopted pre-existing project (no
+  // mintedProjectId) keeps the scratch protection. Main re-verifies the capsule still names that project.
+  if (!minted.mintedProjectId && !isUnderLeaderScratchRoot(minted.workspacePath)) {
     return { status: 'REFUSED', reason: 'OUTSIDE_SCRATCH_ALLOWLIST: the folder is not under a Leader scratch folder, so its project is left for the user to remove' };
   }
   let outcome: LeaderMintedProjectRemoval;
   try {
-    outcome = await port.removeMintedProject({ capsuleId: minted.capsuleId });
+    outcome = await port.removeMintedProject({ capsuleId: minted.capsuleId, ...(minted.mintedProjectId ? { mintedProjectId: minted.mintedProjectId } : {}) });
   } catch (err) {
     return { status: 'FAILED', reason: String(err instanceof Error ? err.message : err) };
   }
@@ -1054,7 +1121,7 @@ export function registerTerminalCapabilities(
       properties: {
         sessionId: { type: 'string', description: 'Target terminal session ID' },
         input: { type: 'string', description: 'Data/commands to write into PTY stdin (plain text; for Enter, Esc, Ctrl-C or the arrow keys a Leader passes key instead)' },
-        message: { type: 'string', description: 'Leader only, instead of input: one line of chat for the agent CLI (OMP) running in the pane; Enter is added. Only for a pane with a live OMP run (else OMP_NOT_RUNNING; input is for a shell pane); long or multi-line instructions go in a file the message points to' },
+        message: { type: 'string', description: 'Leader only, instead of input: one line of chat for the agent CLI (OMP or Agy) running in the pane; Enter is added. Only for a pane with a live agent CLI (else OMP_NOT_RUNNING; input is for a shell pane); long or multi-line instructions go in a file the message points to' },
         key: { type: 'string', enum: [...TERMINAL_WRITE_KEYS], description: 'Leader only, instead of input: one key sent as the terminal sends it (enter, esc, ctrl-c, tab, up, down, left, right). Use it to close an OMP ask dialog (esc) or submit a prompt already sitting in the input box (enter)' },
         keys: { type: 'array', items: { type: 'string', enum: [...TERMINAL_WRITE_KEYS] }, maxItems: TERMINAL_WRITE_KEYS_MAX, description: 'Leader only, instead of input: several keys in order, sent as one write (esc only as the last key: an Esc followed by another key in the same write reads as Alt+key). worker-status / wait-workers give the list that answers a worker\'s ask dialog as ask.questions[].answerKeys[option], e.g. ["down","down","enter"]' },
         force: { type: 'boolean', description: 'Leader only: write even while the target OMP run is running (the input lands inside the running prompt)' },
@@ -1081,11 +1148,11 @@ export function registerTerminalCapabilities(
         throw new CapabilityError('INVALID_ARGUMENT', 'deliveryWaitMs must be a finite number of milliseconds, 0 or more');
       }
       const deliveryWaitMs = Math.min(params.deliveryWaitMs ?? deps.deliveryWaitMs ?? TERMINAL_WRITE_DELIVERY_DEFAULT_MS, TERMINAL_WRITE_DELIVERY_MAX_MS);
+      const registry = LeaderRegistry.getInstance();
       if (scope.bound && scope.leader && params.force !== true) assertLeaderTargetNotBusy(params.sessionId);
       if (scope.bound && scope.leader && !isMessage && params.shell !== true) assertLeaderTargetRunsOmp(terminal, params.sessionId, params.input);
-      if (isMessage) assertMessageTargetLive(terminal, params.sessionId, params.force === true);
-      const registry = LeaderRegistry.getInstance();
-      const deliver = async (): Promise<TerminalWriteResult> => {
+      if (isMessage) await assertMessageTargetLive(terminal, params.sessionId, params.force === true, registry, readProcesses);
+      const deliver = async (messageTarget?: MessageTargetLive): Promise<TerminalWriteResult> => {
         const before = probeTerminalLifecycle(terminal, params.sessionId);
         const wasSleeping = before !== undefined && before.disposed !== true && before.state === 'sleeping';
         // Writing IS the wake path. `writeTo` runs the manager's own wake transition
@@ -1106,7 +1173,8 @@ export function registerTerminalCapabilities(
         if (isMessage && delivered !== false) {
           // The text is in the input box; Enter goes only to a pane whose agent is still alive. If it ended in between,
           // the text sits in a shell line: erase it the way a refused line is erased, and report nothing was sent.
-          if (liveAgentRun(params.sessionId) !== undefined) {
+          const stillLive = messageTarget?.kind === 'agy' ? isTerminalAliveForMessage(terminal, params.sessionId) : liveAgentRun(params.sessionId) !== undefined;
+          if (stillLive) {
             delivered = (await terminal.writeTo(params.sessionId, '\r')) as unknown;
           } else {
             let cleared = true;
@@ -1195,9 +1263,9 @@ export function registerTerminalCapabilities(
         const ompRun = leaderRunSnapshot(params.sessionId);
         const gateOptions = { deadlineAt: startedAt + workerProbeTimeoutMs, ...(approval === undefined ? {} : { approval }) };
         // A message is only ever typed into a live agent: the queue may have delayed this call, so look again now.
-        const messageRun = isMessage ? assertMessageTargetLive(terminal, params.sessionId, params.force === true) : undefined;
+        const messageTarget = isMessage ? await assertMessageTargetLive(terminal, params.sessionId, params.force === true, registry, readProcesses) : undefined;
         const verdict = isMessage
-          ? await workerInputGate.inspectMessage(params.sessionId, params.input, cwd, { ...gateOptions, ...(messageRun ? { runState: messageRun.state } : {}) })
+          ? await workerInputGate.inspectMessage(params.sessionId, params.input, cwd, { ...gateOptions, ...(messageTarget?.kind === 'omp' ? { runState: messageTarget.run.state } : {}) })
           : await workerInputGate.inspect(params.sessionId, params.input, cwd, {
               ...gateOptions,
               // Left/right and Esc into a terminal with a live OMP act on the agent's screen, not on a shell line; up/down
@@ -1257,7 +1325,7 @@ export function registerTerminalCapabilities(
         }
         let result: TerminalWriteResult;
         try {
-          result = await deliver();
+          result = await deliver(messageTarget);
         } catch (err) {
           verdict.undelivered();
           throw err;

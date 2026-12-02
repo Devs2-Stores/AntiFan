@@ -17,6 +17,7 @@ import {
 import { LeaderRegistry } from '../../src/main/leader/leader-registry';
 import {
   registerLeaderPlacementPort,
+  registerLeaderPlacementAdoptPort,
   type LeaderPlacementRequest,
   type LeaderPlacementResult,
   registerLeaderProjectRemovalPort,
@@ -247,6 +248,19 @@ describe('Leader scope of the terminal capabilities', () => {
       assert.strictEqual(registry.isLeader('terminal-lead'), false);
       assert.strictEqual(registry.workerOf('terminal-w1')?.leaderId, 'terminal-lead');
       assert.strictEqual(registry.workerOf('terminal-w1')?.title, 'Row 7');
+    });
+
+    it('syncWorkerOwnerKey follows a re-attribution onto a recorded worker only', () => {
+      const registry = LeaderRegistry.getInstance();
+      registry.setLeader('terminal-lead', true);
+      registry.assignWorker('terminal-w1', 'terminal-lead', 'Row 7', 'unassigned');
+      assert.strictEqual(registry.syncWorkerOwnerKey('terminal-w1', 'project:p9'), true);
+      assert.strictEqual(registry.workerOf('terminal-w1')?.ownerKey, 'project:p9');
+      assert.strictEqual(registry.syncWorkerOwnerKey('terminal-w1', 'project:p9'), false, 'an unchanged owner writes nothing');
+      assert.strictEqual(registry.syncWorkerOwnerKey('terminal-w1', 'unassigned'), false, 'a non-project owner is not synced');
+      assert.strictEqual(registry.workerOf('terminal-w1')?.ownerKey, 'project:p9');
+      assert.strictEqual(registry.syncWorkerOwnerKey('terminal-ghost', 'project:p9'), false, 'an unrecorded session is left alone');
+      assert.strictEqual(JSON.parse(fs.readFileSync(path.join(CONFIG_DIR, 'leader-terminals.json'), 'utf8')).workers['terminal-w1'].ownerKey, 'project:p9', 'the new owner is persisted for dispatch');
     });
 
     it('forgetting a closed terminal drops its Leader flag and its own record, and leaves the workers it drove and the rest', () => {
@@ -1176,6 +1190,7 @@ describe('Leader scope of the terminal capabilities', () => {
       let previousRoots: string | undefined;
       const removals: string[] = [];
       const capsuleRemovals: Array<{ capsuleId: string; mintedBy: string }> = [];
+      const removalProjectIds: Array<string | undefined> = [];
       let removalOutcome: () => Promise<LeaderMintedProjectRemoval>;
       let capsuleOutcome: () => Promise<LeaderMintedCapsuleRemoval>;
       let unregisterRemoval: () => void;
@@ -1185,11 +1200,13 @@ describe('Leader scope of the terminal capabilities', () => {
         process.env.ANTIFAN_LEADER_SCRATCH_ROOTS = SCRATCH_ROOT;
         removals.length = 0;
         capsuleRemovals.length = 0;
+        removalProjectIds.length = 0;
         removalOutcome = async () => ({ status: 'REMOVED', projectId: 'project-gone' });
         capsuleOutcome = async () => ({ status: 'NOT_ORPHAN' });
         unregisterRemoval = registerLeaderProjectRemovalPort({
-          removeMintedProject: async ({ capsuleId }) => {
+          removeMintedProject: async ({ capsuleId, mintedProjectId }) => {
             removals.push(capsuleId);
+            removalProjectIds.push(mintedProjectId);
             return removalOutcome();
           },
           removeMintedCapsule: async (request) => {
@@ -1368,6 +1385,55 @@ describe('Leader scope of the terminal capabilities', () => {
           assert.strictEqual(result.projectRemoval.status, 'REFUSED');
           assert.match(result.projectRemoval.reason ?? '', /OUTSIDE_SCRATCH_ALLOWLIST/);
           assert.deepStrictEqual(removals, []);
+        });
+      });
+
+      it('terminal.create attributes a worker eagerly through the adopt port and records the minted project', async () => {
+        await withRestore(async () => {
+          LeaderRegistry.getInstance().setLeader('terminal-lead', true);
+          const cwd = path.join(SCRATCH_DIR, 'shopify-nollie');
+          const releasePlace = registerLeaderPlacementPort({
+            placeTerminal: async (): Promise<LeaderPlacementResult> => ({ ok: true, sessionId: 'terminal-new', capsuleId: 'capsule-9', minted: { capsuleId: 'capsule-9' } }),
+          });
+          const releaseAdopt = registerLeaderPlacementAdoptPort({
+            adoptTerminal: async () => ({ ownerKey: 'project:pNew', mintedProjectId: 'pNew' }),
+          });
+          try {
+            const { catalogue } = build([...rowsOf(), { id: 'terminal-new', cwd, state: 'running', ownerKey: 'project:pNew' }]);
+            const created = (await catalogue.dispatch('terminal.create', { cwd }, ctx())) as { ownerKey?: string; warning?: string; minted?: { capsuleId: string } };
+            assert.strictEqual(created.ownerKey, 'project:pNew', 'the worker is filed under the adopted project, not unassigned');
+            assert.strictEqual(created.warning, undefined);
+            assert.strictEqual(LeaderRegistry.getInstance().workerOf('terminal-new')?.ownerKey, 'project:pNew');
+            assert.strictEqual(LeaderRegistry.getInstance().mintedOf('terminal-new')?.mintedProjectId, 'pNew', 'the minted record names the project this placement created');
+          } finally {
+            releaseAdopt();
+            releasePlace();
+          }
+        });
+      });
+
+      it('terminal.close removes a placement-minted project outside the scratch allowlist, passing its id to the host', async () => {
+        await withRestore(async () => {
+          LeaderRegistry.getInstance().setLeader('terminal-lead', true);
+          const cwd = path.join(SCRATCH_DIR, 'shopify-nollie');
+          const releasePlace = registerLeaderPlacementPort({
+            placeTerminal: async (): Promise<LeaderPlacementResult> => ({ ok: true, sessionId: 'terminal-new', capsuleId: 'capsule-9', minted: { capsuleId: 'capsule-9' } }),
+          });
+          const releaseAdopt = registerLeaderPlacementAdoptPort({
+            adoptTerminal: async () => ({ ownerKey: 'project:pNew', mintedProjectId: 'pNew' }),
+          });
+          try {
+            const { catalogue } = build([...rowsOf(), { id: 'terminal-new', cwd, state: 'running', ownerKey: 'project:pNew' }]);
+            await catalogue.dispatch('terminal.create', { cwd }, ctx());
+            const result = (await catalogue.dispatch('terminal.close', { sessionId: 'terminal-new', removeMintedProject: true }, ctx())) as { closed: boolean; projectRemoval: { status: string; reason?: string } };
+            assert.strictEqual(result.closed, true);
+            assert.strictEqual(result.projectRemoval.status, 'REMOVED', 'a project the placement itself minted is removable outside scratch');
+            assert.deepStrictEqual(removals, ['capsule-9']);
+            assert.deepStrictEqual(removalProjectIds, ['pNew'], 'the host receives the minted project id to re-verify provenance');
+          } finally {
+            releaseAdopt();
+            releasePlace();
+          }
         });
       });
 

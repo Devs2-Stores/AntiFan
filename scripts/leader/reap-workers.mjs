@@ -1,8 +1,14 @@
-// reap-workers.mjs - which worker panes of one Leader are dead and unneeded (leader-job.mjs reap).
+// reap-workers.mjs - which worker panes of one Leader are dead or done-with and can be closed (leader-job.mjs reap, record).
 //
-// A worker is reapable when the Manager registry names it under this Leader, its OMP is gone (no run file, run state
-// ended, or the run file's pid no longer exists) and no job of this Leader still has an unfinished round on it.
-// A live worker, a Leader terminal and anything the registry does not give to this Leader are never candidates.
+// A worker is reapable when the Manager registry names it under this Leader, no job of this Leader still has an
+// unfinished round on it, and either its OMP is gone (no run file, run state ended, or the run file's pid no longer
+// exists) or its OMP sits idle while every job of this Leader that used it has reached a done state
+// (verified, closed, user-approved) - owner, 29/11/2026: "Worker nào hết việc thì đóng Terminal luôn".
+// A Leader terminal and anything the registry does not give to this Leader are never candidates; a worker that is
+// running, sits in an ask dialog, or still serves a not-yet-done job is kept.
+
+/** Job states with no further round planned on this Leader's workers; record auto-close and reap share the word. */
+export const DONE_JOB_STATES = new Set(["verified", "closed", "user-approved"]);
 
 /**
  * registry: leader-terminals.json content. jobs: [{ job }] of this Leader. readRun(terminal) -> run|null|{unreadable}.
@@ -31,6 +37,12 @@ export function planReap({ registry, leader, jobs, readRun, pidAlive, now = Date
       candidates.push({ terminal, why: "run state ended" });
     } else if (typeof run.pid === "number" && !pidAlive(run.pid)) {
       candidates.push({ terminal, why: `OMP pid ${run.pid} no longer exists` });
+    } else if (run.state === "idle") {
+      const itsJobs = jobs.filter(({ job }) => job.rounds?.some((r) => r.worker?.terminal === terminal));
+      if (!itsJobs.length) kept.push({ terminal, why: "alive (idle) but no job of this Leader ran on it" });
+      else if (itsJobs.every(({ job }) => DONE_JOB_STATES.has(job.state)))
+        candidates.push({ terminal, why: `idle and every job that ran on it is done (${itsJobs.map(({ job }) => `${job.job}:${job.state}`).join(", ")})` });
+      else kept.push({ terminal, why: `idle but ${itsJobs.filter(({ job }) => !DONE_JOB_STATES.has(job.state)).map(({ job }) => `${job.job} (${job.state ?? "open"})`).join(", ")} still needs it` });
     } else {
       kept.push({ terminal, why: `alive (${run.state ?? "unknown"})` });
     }

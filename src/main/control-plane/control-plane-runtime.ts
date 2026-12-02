@@ -94,7 +94,7 @@ export interface ControlPlaneRuntimeOptions {
    * `TERMINAL_SCOPE_UNRESOLVED` when no project can be chosen. Omitted: an unattributed terminal
    * stays unattributed, as before.
    */
-  adoptTerminalProject?: (terminalSessionId: string) => Promise<void>;
+  adoptTerminalProject?: (terminalSessionId: string) => Promise<unknown>;
   /**
    * Measured capsule affiliation of a tab (same probe the browser port uses for
    * routed tab creation). Terminal-origin sessions refuse a bound/provisioned tab
@@ -166,7 +166,7 @@ export class ControlPlaneRuntime {
   private devicePort: DeviceControlPort | null = null;
   private deviceManager: DeviceRegistryPort | null = null;
   private readonly resolveTerminalProjectScopeOption?: (terminalSessionId: string) => { projectId: string; workspaceId: string } | undefined;
-  private readonly adoptTerminalProjectOption?: (terminalSessionId: string) => Promise<void>;
+  private readonly adoptTerminalProjectOption?: (terminalSessionId: string) => Promise<unknown>;
   private readonly resolveTabAffiliationOption?: (tabId: string) => { projectId?: string; workspaceId?: string; capsuleId?: string } | undefined;
   // Memoized workspace-root resolution: wether resolving from a workspace record
   // or the fallback chain, the sync fs.existsSync checks only need to run once

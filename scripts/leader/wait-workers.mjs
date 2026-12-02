@@ -35,8 +35,83 @@ import { pathToFileURL } from "node:url";
 import { defaultSessionsDir, effectiveRunState, judgeLiveness, pidAlive, sessionActivityAt, START_GRACE_MS, UNDELIVERED_AFTER_MS, undeliveredWhy } from "./worker-liveness.mjs";
 import { FALLBACK_TICK_MS, nextRunChange } from "./event-wait.mjs";
 import { pendingAskOf } from "./ask-dialog.mjs";
+import { defaultDirs, readRegistry } from "./fleet-watch.mjs";
+import { parseReport } from "./report.mjs";
 
 const SETTLED_STATES = new Set(["idle", "waiting_user", "ended"]);
+const JOB_SCHEMA = "leader-job/1";
+
+function agyTerminalRegistryState(terminal) {
+  const registry = readRegistry(defaultDirs().configDir);
+  if (!registry || typeof registry !== "object") return "unknown";
+  const hasWorkers = registry.workers && typeof registry.workers === "object";
+  const hasTerminals = Array.isArray(registry.terminals);
+  if (!hasWorkers && !hasTerminals) return "unknown";
+  if (hasWorkers && Object.hasOwn(registry.workers, terminal)) return "alive";
+  if (hasTerminals && registry.terminals.includes(terminal)) return "alive";
+  return "gone";
+}
+
+function isCompleteAgyReport(text, jobName = null, roundNum = null) {
+  if (typeof text !== "string" || !text) return false;
+  const parsed = parseReport(text);
+  const j = parsed.json;
+  return (
+    parsed.errors.length === 0 &&
+    parsed.status !== null &&
+    j !== null &&
+    typeof j === "object" &&
+    !Array.isArray(j) &&
+    j.schema === "leader-report/1" &&
+    (!jobName || j.job === jobName) &&
+    (!roundNum || j.round === roundNum) &&
+    (j.status === undefined || j.status === parsed.status)
+  );
+}
+
+/** Find an Agy round context from a report file's sibling job.json or by scanning jobsRoot. */
+export function resolveAgyJobContext(spec, jobsRoot = process.env.LEADER_JOBS_ROOT || null) {
+  const tryJobFile = (file) => {
+    try {
+      const job = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (job?.schema !== JOB_SCHEMA || !Array.isArray(job.rounds)) return null;
+      const r = [...job.rounds].reverse().find((x) => x?.worker?.terminal === spec.terminal && x?.worker?.cli === "agy");
+      if (!r) return null;
+      return {
+        cli: "agy",
+        job: job.job,
+        round: r.n,
+        state: job.state,
+        dispatchedAt: typeof r.dispatchedAt === "number" ? r.dispatchedAt : 0,
+        reportPath: spec.report || (typeof r.reportPath === "string" ? r.reportPath : null),
+      };
+    } catch {
+      return null;
+    }
+  };
+  if (spec.report) {
+    const direct = tryJobFile(path.join(path.dirname(spec.report), "job.json"));
+    if (direct) return direct;
+  }
+  if (!jobsRoot) return null;
+  let best = null;
+  let names = [];
+  try {
+    names = fs.readdirSync(jobsRoot);
+  } catch {
+    return null;
+  }
+  for (const name of names) {
+    const cand = tryJobFile(path.join(jobsRoot, name, "job.json"));
+    if (!cand) continue;
+    const candClosed = cand.state === "closed";
+    const bestClosed = best?.state === "closed";
+    if (!best || (bestClosed && !candClosed) || (bestClosed === candClosed && cand.dispatchedAt > best.dispatchedAt)) {
+      best = cand;
+    }
+  }
+  return best;
+}
 
 export function parseSpec(text) {
   const parts = String(text).split(",");
@@ -52,9 +127,51 @@ export function parseSpec(text) {
 
 export function judgeWorker(spec, run, reportStat, reportFirstLine, probe = {}) {
   const row = { terminal: spec.terminal };
-  const reportFresh = Boolean(reportStat && reportStat.mtimeMs > spec.writtenAt);
+  const reportFresh = Boolean(reportStat && reportStat.mtimeMs >= spec.writtenAt);
   const status = reportFresh ? reportFirstLine : null;
   if (!run) {
+    const isAgy = probe.cli === "agy" || spec.cli === "agy";
+    const complete = reportFresh && isCompleteAgyReport(probe.reportText, probe.job ?? spec.job ?? null, probe.round ?? spec.round ?? null);
+    if (isAgy || complete) {
+      if (complete) {
+        return { ...row, cli: "agy", state: "agy-report", effectiveState: "idle", ompAlive: false, settled: true, dead: false, undelivered: false, reportFresh: true, status };
+      }
+      if (isAgy && reportFresh && /^STATUS:\s*NEEDS_INPUT\b/i.test(reportFirstLine ?? "")) {
+        return { ...row, cli: "agy", state: "waiting_user", effectiveState: "waiting_user", ompAlive: false, settled: true, dead: false, undelivered: false, needsInput: true, reportFresh: true, status };
+      }
+      if (probe.terminalState === "gone") {
+        return {
+          ...row,
+          cli: "agy",
+          state: null,
+          effectiveState: null,
+          ompAlive: false,
+          settled: false,
+          dead: true,
+          undelivered: false,
+          why: `agy worker ${spec.terminal} is no longer in leader-terminals.json (terminal closed without valid report)`,
+          reportFresh,
+          status,
+        };
+      }
+      const lastActivity = Math.max(spec.writtenAt, reportFresh ? reportStat.mtimeMs : 0);
+      if (probe.terminalState !== "alive" && probe.now && probe.staleMs && probe.now - lastActivity > probe.staleMs) {
+        return {
+          ...row,
+          cli: "agy",
+          state: null,
+          effectiveState: null,
+          ompAlive: false,
+          settled: false,
+          dead: true,
+          undelivered: false,
+          why: `agy worker: no report or progress for ${Math.round((probe.now - lastActivity) / 60_000)} min`,
+          reportFresh,
+          status,
+        };
+      }
+      return { ...row, cli: "agy", state: "running", effectiveState: "running", ompAlive: false, settled: false, dead: false, undelivered: false, reportFresh, status };
+    }
     const live = judgeLiveness(null, spec.writtenAt, probe);
     return { ...row, settled: false, dead: live.dead, undelivered: false, ompAlive: false, why: live.why, reportFresh, status };
   }
@@ -85,7 +202,7 @@ export function judgeWorker(spec, run, reportStat, reportFirstLine, probe = {}) 
   };
 }
 
-function readRow(runsDir, sessionsDir, spec, staleMs, undeliveredMs) {
+function readRow(runsDir, sessionsDir, spec, staleMs, undeliveredMs, jobsRoot = null) {
   let run = null;
   try {
     run = JSON.parse(fs.readFileSync(path.join(runsDir, `${spec.terminal}.json`), "utf8"));
@@ -93,11 +210,15 @@ function readRow(runsDir, sessionsDir, spec, staleMs, undeliveredMs) {
     if (e.code !== "ENOENT") return { terminal: spec.terminal, settled: false, dead: false, undelivered: false, why: `run file unreadable: ${e.message}` };
     run = null;
   }
+  const agyCtx = !run ? resolveAgyJobContext(spec, jobsRoot) : null;
+  const reportFile = spec.report || agyCtx?.reportPath || null;
   let stat = null;
   let first = null;
-  if (spec.report && fs.existsSync(spec.report)) {
-    stat = fs.statSync(spec.report);
-    first = fs.readFileSync(spec.report, "utf8").split(/\r?\n/, 1)[0];
+  let reportText = null;
+  if (reportFile && fs.existsSync(reportFile)) {
+    stat = fs.statSync(reportFile);
+    reportText = fs.readFileSync(reportFile, "utf8");
+    first = reportText.replace(/^\uFEFF/, "").split(/\r?\n/, 1)[0];
   }
   const row = judgeWorker(spec, run, stat, first, {
     pidAlive: run ? pidAlive(run.pid) : null,
@@ -107,6 +228,8 @@ function readRow(runsDir, sessionsDir, spec, staleMs, undeliveredMs) {
     // A follow-up (minRunSeq > 1) goes to an OMP that already ran: no new OMP is starting, so a dead pid is dead at once.
     graceMs: spec.minRunSeq > 1 ? 0 : START_GRACE_MS,
     activityAt: () => sessionActivityAt(sessionsDir, run),
+    ...(agyCtx ? { cli: agyCtx.cli, job: agyCtx.job, round: agyCtx.round, terminalState: agyTerminalRegistryState(spec.terminal) } : {}),
+    ...(reportText !== null ? { reportText } : {}),
   });
   // A worker waiting for the user: say what it asks, so nobody digs through the transcript.
   return run?.state === "waiting_user" ? { ...row, ask: pendingAskOf(sessionsDir, run) } : row;
@@ -123,6 +246,7 @@ async function main(argv) {
   let pollMs = FALLBACK_TICK_MS;
   let runsDir = process.env.LEADER_RUNS_DIR || "E:/Work/.antifan-data/runtime/runs";
   let sessionsDir = defaultSessionsDir();
+  let jobsRoot = process.env.LEADER_JOBS_ROOT || null;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--w") specs.push(parseSpec(argv[++i]));
@@ -133,6 +257,7 @@ async function main(argv) {
     else if (a === "--poll-ms") pollMs = Number(argv[++i]);
     else if (a === "--runs-dir") runsDir = argv[++i];
     else if (a === "--sessions-dir") sessionsDir = argv[++i];
+    else if (a === "--jobs-root") jobsRoot = argv[++i];
     else throw new Error(`unknown argument: ${a}`);
   }
   if (!specs.length) throw new Error("pass at least one --w");
@@ -142,7 +267,7 @@ async function main(argv) {
   const names = new Set(specs.map((s) => `${s.terminal}.json`));
   const deadline = timeoutMin === null ? Infinity : Date.now() + timeoutMin * 60_000;
   for (;;) {
-    const rows = specs.map((s) => readRow(runsDir, sessionsDir, s, staleMin * 60_000, undeliveredSec * 1000));
+    const rows = specs.map((s) => readRow(runsDir, sessionsDir, s, staleMin * 60_000, undeliveredSec * 1000, jobsRoot));
     const ended = (r) => r.settled || r.dead || r.undelivered;
     const done = all ? rows.every(ended) : rows.some(ended);
     if (done || Date.now() > deadline) {

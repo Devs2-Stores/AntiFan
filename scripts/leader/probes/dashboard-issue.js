@@ -4,29 +4,65 @@
 //     window.__PROBE_ID = "123"
 //   then run this file's expression. The id is the stable `id` of originalFeedback items,
 //   NOT the row number (row numbers shift when other rows move).
-// MEASURES: the originalFeedback item with String(x.id) === ID: host, shop, link, stage,
-//   deadline, tags, rowNumber, comment count and the first 160 chars of the last comment,
+// MEASURES: the row with String(x.id) === ID, read FRESH from the server with
+//   GET /api/getDashboardData?_=<ts> (cache:'no-store', same-origin, the tab's Access session).
+//   dataSource is "api-fresh" when that read succeeded, "page-global" when it failed or returned
+//   no list and the probe fell back to the page's originalFeedback (loaded at page load, stale
+//   after another tab changes a row). No manual page reload is needed to see a worker's
+//   quickUpdate: the api-fresh read reflects the server at probe time. Fields: host, shop, link,
+//   stage, deadline, tags, rowNumber, comment count and the first 160 chars of the last comment,
 //   plus Object.keys(x) so the Leader can see which fields exist.
 // COMMENTS: the dashboard list rows carry no comments array; they are read with the dashboard's own
 //   POST /api/getComments {rowNumber} (apiPost("getComments", ...), the call viewDetail makes; read-only), so
 //   commentsSource is "getComments" and commentCount is the real count. "none-found" means NOTHING was read:
 //   `leader-job.mjs record --kind dashboard` refuses PASS|WARN on such a probe.
-// DOES NOT PROVE: that the comment is visible to the customer, that quickUpdate persisted
-//   server-side (reload the page and run this probe again), or who wrote the comment. A comment
+// DOES NOT PROVE: that the comment is visible to the customer, or who wrote the comment. A comment
 //   shape other than {text, time, author} still shows up in lastCommentHead as JSON.
+// BOUNDS: the fetch is aborted after 6 s and the page-global fallback waits at most 7.5 s, so the
+//   whole probe stays under anti.browser.evaluate's 15 s default cut.
 (async () => {
   const ID = window.__PROBE_ID;
   if (ID === undefined || ID === null || String(ID) === "") {
     return { error: "set window.__PROBE_ID first (separate evaluate call)" };
   }
-  for (let i = 0; i < 40 && !(typeof originalFeedback !== "undefined" && originalFeedback.length); i++) {
-    await new Promise((r) => setTimeout(r, 300));
+  let rows = null;
+  let dataSource = null;
+  let fetchError = null;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    let json = null;
+    try {
+      const response = await fetch("/api/getDashboardData?_=" + Date.now(), { cache: "no-store", signal: controller.signal });
+      if (response.ok) json = await response.json();
+      else fetchError = "HTTP_" + response.status;
+    } finally {
+      clearTimeout(timer);
+    }
+    const list = json && (json.feedback || json.originalFeedback || json.data || json.rows || (Array.isArray(json) ? json : null));
+    if (Array.isArray(list)) {
+      rows = list;
+      dataSource = "api-fresh";
+    } else if (!fetchError) {
+      fetchError = "no list in response";
+    }
+  } catch (e) {
+    fetchError = String((e && e.message) || e);
   }
-  if (typeof originalFeedback === "undefined" || !originalFeedback.length) {
-    return { error: "originalFeedback not loaded (Cloudflare Access login page, or the dashboard changed)" };
+  if (!rows) {
+    for (let i = 0; i < 25 && !(typeof originalFeedback !== "undefined" && originalFeedback.length); i++) {
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    if (typeof originalFeedback !== "undefined" && originalFeedback.length) {
+      rows = originalFeedback;
+      dataSource = "page-global";
+    }
   }
-  const x = originalFeedback.find((r) => String(r.id) === String(ID));
-  if (!x) return { found: false, id: String(ID), total: originalFeedback.length };
+  if (!rows) {
+    return { error: "no dashboard data: api fetch failed (" + fetchError + ") and originalFeedback not loaded (Cloudflare Access login page, or the dashboard changed)" };
+  }
+  const x = rows.find((r) => String(r.id) === String(ID));
+  if (!x) return { found: false, id: String(ID), total: rows.length, dataSource };
   let comments = null;
   let commentsSource = null;
   if (Array.isArray(x.comments)) {
@@ -61,6 +97,7 @@
     commentsSource: commentsSource ?? (countField !== null ? "commentCount" : "none-found"),
     lastCommentHead: lastText,
     lastCommentAuthor: last && typeof last === "object" ? (last.author ?? null) : null,
+    dataSource,
     keys: Object.keys(x),
   };
 })()

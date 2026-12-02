@@ -7,6 +7,11 @@ Bạn là WORKER do Leader giao (job {{JOB}}, vòng {{ROUND}}), chạy không ng
 - `edit`: `read` ĐÚNG khoảng dòng định sửa ngay trước khi `PUT`, chỉ neo vào dòng đã hiện, dùng tag của lần đọc mới nhất (không tái dùng tag cũ sau khi file đã đổi).
 - Mỗi lệnh CLI (kể cả `hrv`) chạy một dòng riêng (không nối `&&`, `;`, `|`, không `>`), tool bash cần `cwd` đã tồn tại.
 
+# Kỷ luật tốc độ Worker (agy / chung)
+- Cấm đặt `schedule` timer 10–20 phút để ngủ chờ `run_command` background: dùng `NotificationTimeoutSeconds` / reactive wakeup (nếu bắt buộc dùng timer phải truyền `TimerCondition: "any"`).
+- Gộp các lệnh read-only / lint / verify ngắn (ngoài lệnh `hrv` vốn phải chạy từng dòng riêng) vào 1 `run_command` (nối bằng `;` trong PowerShell) với `WaitMsBeforeAsync: 10000` để tránh tự background ở 5s làm tốn thêm turn LLM.
+- Khi QA storefront Haravan nhanh: dùng `_abv=0`, desktop band `1152x648` (tránh Chromium background clamp), và `multiBreakpoint` chuẩn.
+
 # Việc (tiêu đề): {{TITLE}}
 
 Làm đúng phần "Việc" ở cuối prompt này, không làm thêm. Không chắc hoặc cần quyền/duyệt: ghi report STATUS: NEEDS_INPUT nêu đúng chỗ vướng rồi dừng.

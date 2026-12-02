@@ -7,6 +7,7 @@
 import fs from "node:fs";
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseCsv } from "./csv.mjs";
@@ -67,12 +68,12 @@ const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
 const DEFAULT_DATA_ROOT = "E:/Work/.antifan-data";
 const JOB_SCHEMA = "leader-job/1";
 const HOST = "Taiz";
-const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model"]);
+const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "keep-worker", "allow-extra-round", "allow-overlap", "skip-token-probe", "allow-ide-suffix-model"]);
 const VERIFY_KINDS = ["sheet", "dashboard", "storefront", "adhoc"];
 const VERIFY_STATUSES = ["PASS", "WARN", "FAIL", "UNREADABLE"];
 const PROBES = { themeId: "themeId.js", overflow: "overflow.js", "element-rect": "element-rect.js", "dashboard-issue": "dashboard-issue.js", "trello-card": "trello-card.js", "telegram-otp": "telegram-otp.js" };
 
-export const EXIT = { OK: 0, CHECK_FAILED: 1, USAGE: 2, TIMEOUT: 3, REFUSED: 4, NEEDS_INPUT: 5, WORKER_DEAD: 6, UNDELIVERED: 7 };
+export const EXIT = { OK: 0, CHECK_FAILED: 1, USAGE: 2, TIMEOUT: 3, REFUSED: 4, NEEDS_INPUT: 5, WORKER_DEAD: 6, UNDELIVERED: 7, OVERLAP: 8 };
 /** wait: an open round's worker showed no sign of life for --stall-min minutes (event stalled); the round stays open. */
 EXIT.STALLED = 9;
 
@@ -156,7 +157,10 @@ Commands
        [--tier mechanical|standard|deep] [--model ID] [--effort LEVEL] [--reason "<why>"]
        [--mode auto|fresh|followup] [--cwd DIR] [--skip-token-probe --reason "<why>"] [--owner-quote "<owner's words>"]
        [--allow-busy] [--allow-low-memory] [--allow-low-disk] [--allow-no-owner] [--allow-extra-round --reason "<text>"]
-       [--allow-ide-suffix-model] [--cap name=NUMBER]... [--forbid "<action>"]...
+       [--allow-ide-suffix-model] [--files "<path|glob,...>"] [--allow-overlap --reason "<text>"] [--cap name=NUMBER]... [--forbid "<action>"]...
+       --files declares what the round may touch (resolved against --cwd): when another OPEN job of this Leader in the
+       same git repo already declares a matching path or glob, dispatch refuses (exit 8, OVERLAP) unless you pass
+       --allow-overlap --reason "<why both may touch it>" (stored on the round). The real check is the overlap command.
        Without --prompt a work/followup round uses the round's own prompt file (<slug>.prompt.md that init wrote, later
        <slug>.rN.prompt.md) and is refused when that file does not exist; close and review write their template there.
        Stamp dispatchedAt/preRunSeq, append a round, state=dispatched, print {input} for terminal.write. A followup round
@@ -210,9 +214,10 @@ Commands
        --kind review starts a read-only reviewer over the earlier rounds' reports (template review-followup.md); its
        report carries review {verdict PASS|CONCERNS|FAIL, findings[]} and never changes the verification of the work round.
        A close round's prompt carries APPROVAL_TOKEN (from approve); the worker must echo it as "closeToken" in its report.
-       --cwd DIR is the worker's project folder; the first dispatch stores it as job.cwd. For a job (feedback or ad-hoc, owner Tài
-       24/11/2026) whose folder holds .haravan-cli_local.json (a bound theme), dispatch runs scripts/leader/hrv-token-probe.mjs there
-       (8 s deadline; an ad-hoc job without --cwd, or with a folder that is not a bound theme, is dispatched as before)
+       --cwd DIR is the worker's project folder; the first dispatch stores it as job.cwd. For a work/followup round of a job (feedback
+       or ad-hoc, owner Tài 24/11/2026) whose folder holds .haravan-cli_local.json (a bound theme), dispatch runs
+       scripts/leader/hrv-token-probe.mjs there (8 s deadline; close and review rounds never run hrv and are not probed; an ad-hoc job
+       without --cwd, or with a folder that is not a bound theme, is dispatched as before)
        BEFORE the round is recorded. An expired/unrefreshable hrv token no longer refuses the dispatch (owner Tài, 24/11/2026):
        the prompt gets a '# LOGIN' block (the worker signs in as services@f1genz.com with the OTP that scripts/leader/otp-fetch.mjs
        reads from the otp-inbox Worker; the org comes from .haravan-cli_local.json org_id), the round records login {orgId, email,
@@ -282,11 +287,17 @@ Commands
   next --job DIR   One JSON line: job state, what blocks it and the exact command(s) valid now (the same board as
        status/needs-me). Use it instead of trying commands until one is accepted: every exit 2/4 refusal of record,
        approve, close, dispatch, validate-report and fill-task also prints a "next:" line with the same hint.
+  overlap [--leader T] [--sessions-dir DIR]   Two open jobs, one file: prints overlaps:[{file, jobs, workers, sides}] found
+       from the rounds' declared --files AND their workers' transcripts (edit/write/ast_edit since dispatchedAt; bash
+       never counts). Exit 1 when found. wait and status carry the same field, validate-report warns from report files[].
   verify-sheet --job DIR [--round N] [--current-file CSV]
        Diff the live sheet against snapshot-before.csv, keyed by task text, against the report's claims.
   record --job DIR --round N --kind dashboard|storefront|sheet|adhoc --status PASS|WARN|FAIL|UNREADABLE [--note T]...
-         [--evidence FILE]... [--override-reason "<why>"]
-       Store the Leader's own measurement; state=verified once all required kinds pass. Leader-QA model (user, 23/11/2026:
+         [--evidence FILE]... [--override-reason "<why>"] [--keep-worker]
+       Store the Leader's own measurement; state=verified once all required kinds pass. The record that moves the job to
+       verified or user-approved closes the job's worker panes that nothing needs any more (idle or dead OMP, no open
+       round): the output carries closedWorkers, and a failed close adds closeError without failing the record.
+       --keep-worker leaves them open when you plan a followup round. Leader-QA model (user, 23/11/2026:
        "Worker chỉ sửa và bàn giao, Leader mới là người review/QA lại"): a feedback job's DONE work/followup report must carry
        handover {checks, backup, risks}; the worker's smoke numbers never verify, so the job reaches verified only after YOU
        measured handover.checks (AntiFan, mobile + desktop) and recorded --kind storefront PASS|WARN. FAIL: followup round with your numbers.
@@ -323,6 +334,9 @@ Commands
        An ad-hoc job reaches closed from state verified (record --kind adhoc PASS|WARN first). One left in worker_dead has
        no valid round to check: dispatch a new round to a fresh worker, or, once the user says the work stops,
        close --job DIR --force (explicit, never silently).
+  reap [--leader T] [--list]  Close this Leader's worker panes nobody needs: OMP gone (dead, ended, no run file), or OMP idle
+       while every job that ran on it is verified, closed or user-approved. --list prints the plan without closing.
+       Same close path as the record auto-close (close-worker.mjs proves each pane is gone).
   approve-push --worker TERMINAL --theme ID --cwd DIR --files "a b c" --quote "<the user's words>" [--ttl-min N] [--job DIR]
   approve-push --worker TERMINAL --theme ID --cwd DIR --files "a b c" --quote-file FILE [--ttl-min N] [--job DIR]
        Legacy: records a one-use approval (30 minutes at most) for a push to a LIVE theme. Since 2026-11-03 no push needs
@@ -345,6 +359,7 @@ Output: one JSON object per line on stdout; human-readable errors on stderr.
 Exit codes: 0 ok | 1 check failed (invalid report, sheet FAIL/UNREADABLE) | 2 usage or I/O error
             3 wait timed out | 4 refused by policy (busy worker, unfilled prompt, no approval...)
             5 worker is waiting for the user (wait) | 6 a worker is dead (wait) | 7 a worker never took the prompt (wait)
+            8 OVERLAP: another open job of this Leader declares the same file (dispatch --files)
             9 a worker went silent for --stall-min minutes (wait, event stalled; the round stays open)
 `;
 
@@ -856,10 +871,10 @@ function loginBlock({ orgId, email, reason, themeId, job }) {
     `1. \`hrv whoiam\` (đọc bảng một lần, không redirect ra file): org ${orgId} có trong danh sách thì làm bước 2, vắng thì nhảy sang bước 3.`,
     `2. \`hrv refresh-all\` (không thêm cờ), rồi \`hrv theme info --json\`: thành công và trả đúng bound_id thì XONG, không login, không OTP; ghi hai kết quả đo vào evidence.`,
     `3. Khoá đăng nhập toàn máy (clipboard, hộp thư services@ và phiên accounts.haravan.com dùng chung, nên mỗi lúc chỉ một job đăng nhập): một dòng bash \`node ${otp} --lock --job ${jobName}\` (\`--job\` bắt buộc ở mọi lệnh khoá và khi đọc OTP; thiếu thì exit 2). Exit 4 kèm {locked:true,holder}: job khác đang đăng nhập, chờ \`sleep 60\` rồi thử lại, tối đa 21 lần (21 phút: dài hơn hạn 20 phút của khoá, nên khoá của job đã chết cũng hết hạn trong lúc chờ); sau 21 lần vẫn bị giữ mới NEEDS_INPUT, KHÔNG đăng nhập khi không có khoá. Exit 3 (lỗi file khoá, ví dụ \`lock file: EPERM\`) hoặc exit 2: NEEDS_INPUT, trích NGUYÊN VĂN dòng JSON nó in; không thử lại, không đi tìm file khoá hay file cấu hình. Khoá hết hạn sau 20 phút: gia hạn bằng \`node ${otp} --renew --job ${jobName}\` ngay trước bước 5 và trước mỗi lần gửi lại OTP (exit 4 = khoá đã mất: quay lại bước 3).`,
-    `4. Login (token vẫn chết hoặc org vắng): mở trước một tab AntiFan mới (anti.browser.tabs.create). Chạy \`hrv login --no-open\` bằng tool bash với async:true (CLI chờ tối đa 300 s; không ghi URL nó in ra vào report), mở \`http://localhost:9999/login\` ở tab đó, ở accounts.haravan.com gõ email \`${email}\`. Nếu Haravan đòi mật khẩu thì ghi NEEDS_INPUT (tài khoản này không có mật khẩu). MỘT mốc t0 duy nhất cho cả khối: NGAY TRƯỚC khi bấm nút gửi (Tiếp tục), chạy một dòng bash \`node ${otp} --now\` và giữ số \`now\` nó in làm t0 (đồng hồ máy này; KHÔNG dùng giờ dispatch, KHÔNG dùng giờ Haravan hiện mã), rồi mới bấm. Trang \`/account/verify-otp\` có sáu ô một ký tự: KHÔNG rời trang đó.`,
+    `4. Login (token vẫn chết hoặc org vắng): mở trước một tab AntiFan mới (anti.browser.tabs.create). Chạy \`hrv login --no-open --org ${orgId}\` bằng tool bash với async:true (cờ --org đặt orgid=${orgId} vào URL authorize nên accounts.haravan.com vào thẳng org đó, và CLI ghi org_id vào .haravan-cli_local.json khi xong; dạng cũ \`hrv login --no-open\` chỉ dùng khi CLI báo không có cờ --org; CLI chờ tối đa 300 s; không ghi URL nó in ra vào report), mở \`http://localhost:9999/login\` ở tab đó. Trang đăng nhập có thể đòi email (có orgid thì trang mang thương hiệu của org đó): gõ email \`${email}\`, tức tài khoản đang đăng nhập trong profile AntiFan, OTP lấy từ hộp thư của chính tài khoản đó (bước 5); KHÔNG gõ email khác. Nếu Haravan đòi mật khẩu thì ghi NEEDS_INPUT (tài khoản này không có mật khẩu). MỘT mốc t0 duy nhất cho cả khối: NGAY TRƯỚC khi bấm nút gửi (Tiếp tục), chạy một dòng bash \`node ${otp} --now\` và giữ số \`now\` nó in làm t0 (đồng hồ máy này; KHÔNG dùng giờ dispatch, KHÔNG dùng giờ Haravan hiện mã), rồi mới bấm. Trang \`/account/verify-otp\` có sáu ô một ký tự: KHÔNG rời trang đó.`,
     `5. Lấy OTP, một dòng bash: \`node ${otp} --since <t0> --wait 120 --job ${jobName}\` (t0 của bước 4; chỉ chạy khi job đang giữ khoá, không thì exit 4). Nó chờ mã từ otp-inbox (poll 5 s), tự quy đổi t0 sang giờ của Worker khi Worker báo serverNow (in thêm \`skewSec\`), đưa mã thẳng vào clipboard và chỉ in \`{found,len,ageSec}\`, không bao giờ in mã. \`found:true\`: dán bằng anti.agent.sequence (Ctrl+V vào ô OTP đầu tiên; dán điền hết sáu ô), rồi NGAY \`node ${otp} --clear\` để ghi đè clipboard bằng chuỗi rỗng (Windows có thể giữ lịch sử clipboard: dán xong là xoá, không để mã nằm lại). Exit 4 (job không còn giữ khoá): \`--renew\` hoặc quay lại bước 3. Exit 3 (Worker từ chối 401, clipboard hỏng, lỗi file khoá) hoặc exit 2 (otp-inbox chưa cấu hình trên máy này): NEEDS_INPUT, trích NGUYÊN VĂN dòng JSON nó in và báo Leader; KHÔNG thử lại, KHÔNG đi tìm file cấu hình hay biến môi trường (hook từ chối).`,
     `6. Dự phòng: \`found:false\` (exit 1) sau 120 s thì đọc OTP bằng Telegram Web đã đăng nhập theo skill haravan-login-via-otp (references/telegram-otp.md: lọc From Haravan, tuổi tối đa 120 s, đường mã trang → clipboard → Ctrl+V → clipboard rỗng). Vẫn không có mã dùng được: gửi lại OTP MỘT lần bằng nút gửi lại của trang; NGAY TRƯỚC khi bấm nút đó chạy \`node ${otp} --renew --job ${jobName}\` rồi lại \`node ${otp} --now\` lấy t0 MỚI, rồi lặp bước 5 với t0 mới. Hết lần gửi lại thì NEEDS_INPUT, không login lần hai.`,
-    `7. Trang OrgSelect: chọn đúng org ${orgId}. Nếu OrgSelect của \`${email}\` KHÔNG có org ${orgId} (org thuộc tài khoản khác; đã đo: Apshop 1000129940 thuộc hangquoctai.157@gmail.com): KHÔNG chọn org khác, KHÔNG \`hrv select\` org khác, KHÔNG bấm đồng ý; dừng, làm bước 8 rồi ghi STATUS: NEEDS_INPUT nêu "org ${orgId} không có trong tài khoản ${email}" cùng tên các shop thấy được (chỉ tên). Có org đó thì bấm đồng ý; CLI in "Đăng nhập thành công." thì \`hrv select ${orgId}\` (đúng orgId này: hook từ chối \`hrv select\` id khác org_id của thư mục project, validate-report từ chối id khác orgId này), rồi \`hrv theme info --json\` phải trả đúng bound_id; sau đó mới làm việc của job.`,
+    `7. Trang OrgSelect (với --org có thể bị bỏ qua: vào thẳng màn đồng ý của org ${orgId}): chọn đúng org ${orgId}. Nếu OrgSelect của \`${email}\` KHÔNG có org ${orgId} (org thuộc tài khoản khác; đã đo: Apshop 1000129940 thuộc hangquoctai.157@gmail.com): KHÔNG chọn org khác, KHÔNG \`hrv select\` org khác, KHÔNG bấm đồng ý; dừng, làm bước 8 rồi ghi STATUS: NEEDS_INPUT nêu "org ${orgId} không có trong tài khoản ${email}" cùng tên các shop thấy được (chỉ tên). Có org đó thì bấm đồng ý; CLI in "Đăng nhập thành công." thì \`hrv select ${orgId}\` (đúng orgId này: hook từ chối \`hrv select\` id khác org_id của thư mục project, validate-report từ chối id khác orgId này; CLI đã ghi org_id sau login --org nên select chỉ là xác nhận, chạy một lần), rồi \`hrv theme info --json\` phải trả đúng bound_id; sau đó mới làm việc của job.`,
     `8. Dọn: clipboard rỗng (\`node ${otp} --clear\`), rồi nhả khoá \`node ${otp} --unlock --job ${jobName}\` (cả khi NEEDS_INPUT hay lỗi), đóng tab đã mở, dừng tiến trình login. Report ghi trong evidence: có login hay không, số lần gửi lại OTP, nguồn mã (otp-inbox hoặc Telegram), kết quả \`hrv theme info --json\`.`,
     `Bí mật: mã OTP không bao giờ xuất hiện trong kết quả tool, report, file, log, lệnh hay \`learn\` (chỉ found/len/ageSec/skewSec và boolean); KHÔNG screenshot, snapshot hay dom trang OTP và Telegram Web; không đọc file cấu hình otp-inbox, nội dung thư mục %USERPROFILE%/.antifan hay in biến môi trường ANTIFAN_SECRET_* và toàn bộ môi trường (hook từ chối); kết quả tool nào cũng được ghi nguyên văn vào session.`,
     "",
@@ -1375,6 +1390,36 @@ async function cmdDispatch(flags) {
       process.stderr.write(`warning: ${folderWarning}\n`);
     }
   }
+  // Two workers, one file (owner, 29/11/2026): the declared --files list is checked against every OPEN job of this
+  // Leader in the same git repo before the round exists. Globs are kept absolute; `--allow-overlap --reason` overrides.
+  const filesFlag = one(flags, "files");
+  const fileBase = themeCwd ? fwd(themeCwd) : job.cwd ? path.resolve(job.cwd) : fwd(process.cwd());
+  let declaredFiles = { abs: [], norm: [] };
+  let overlapOverride = null;
+  if (filesFlag !== undefined) {
+    declaredFiles = parseFileList(filesFlag, fileBase);
+    if (!declaredFiles.abs.length) throw new CliError(EXIT.USAGE, '--files needs a comma-separated list of paths or globs, e.g. --files "layout/theme.liquid,assets/*.css"');
+    const conflict = groupOverlaps([
+      { job: job.job, round: n, worker, norm: declaredFiles.norm, root: gitToplevel(fileBase) },
+      ...readLeaderJobs(job.leader?.terminal)
+        .filter(({ job: peer }) => peer.job !== job.job && !DONE_STATES.has(peer.state))
+        .flatMap(({ job: peer }) => (peer.rounds ?? [])
+          .filter((pr) => pr.files?.length)
+          .map((pr) => ({ job: peer.job, round: pr.n, worker: pr.worker?.terminal ?? null, norm: pr.files.map(normFile), root: gitToplevel(roundBase(pr, peer)) }))),
+    ]);
+    if (conflict.length && one(flags, "allow-overlap") !== true) {
+      throw new CliError(
+        EXIT.OVERLAP,
+        `dispatch refused: OVERLAP - ${conflict.map((g) => `${g.file} (also in ${g.jobs.filter((j) => j !== job.job).map((j) => `job ${j} round ${g.sides[j]?.round ?? "?"} worker ${g.sides[j]?.worker ?? "?"}`).join(", ")})`).join("; ")}: another open job of this Leader in the same repo claims these files, and two workers editing one file collide. Hand the other job different files, finish/verify it first, or pass --allow-overlap --reason "<why both may touch it>"`,
+        { overlap: conflict, next: `node ${fwd(path.join(HERE, "leader-job.mjs"))} dispatch ... --files "<same list>" --allow-overlap --reason "<why>"` },
+      );
+    }
+    if (conflict.length) {
+      const reason = String(one(flags, "reason") ?? "").trim();
+      if (!reason) throw new CliError(EXIT.USAGE, '--allow-overlap needs --reason "<why both jobs may touch these files>"');
+      overlapOverride = { reason, at: Date.now(), groups: conflict };
+    }
+  }
   const skipProbe = one(flags, "skip-token-probe") === true;
   const skipReason = String(one(flags, "reason") ?? "").trim();
   if (skipProbe && !skipReason) {
@@ -1382,44 +1427,41 @@ async function cmdDispatch(flags) {
   }
   let tokenProbe = null;
   let login = null;
-  if (themeCwd && !skipProbe && fs.existsSync(path.join(themeCwd, ".haravan-cli_local.json"))) {
+  // Close and review rounds never run hrv (close: dashboard note + Stage only; review: read-only), so the 5-8 s probe is not spent on them.
+  const roundUsesHrv = kind === "work" || kind === "followup";
+  if (roundUsesHrv && themeCwd && !skipProbe && fs.existsSync(path.join(themeCwd, ".haravan-cli_local.json"))) {
     tokenProbe = runTokenProbe(themeCwd);
-    if (tokenProbe.fatal && kind !== "review") {
+    if (tokenProbe.fatal) {
       // Remembered on the job: a later --skip-token-probe must not hide that this token was seen dead.
       job.tokenProbeFatal = { at: Date.now(), themeId: tokenProbe.themeId, orgId: tokenProbe.orgId, error: tokenProbe.error };
       saveJob(dir, job);
       // A dead token is no longer a refusal (owner Tài, 24/11/2026): the round signs in itself. Only what the login needs is checked here.
-      // A close round without a usable binding org only warns (it was never refused for a dead token); work/followup rounds are refused.
       const orgId = bindingOrgId(themeCwd);
       const tried = job.rounds.find((r) => r.login); // a round whose worker died spent the login too: one login per job
       const where = `hrv token is not usable in ${fwd(themeCwd)} (theme ${tokenProbe.themeId ?? "?"}, org ${tokenProbe.orgId ?? "?"}): ${tokenProbe.error}`;
-      if (!orgId && kind === "close") {
-        process.stderr.write(`warning: ${where}; .haravan-cli_local.json has no numeric org_id, so no LOGIN block was attached: the close round will report NEEDS_INPUT\n`);
-      } else {
-        if (!orgId) {
-          throw new CliError(
-            EXIT.REFUSED,
-            `${where}. The login round cannot name the org: .haravan-cli_local.json in that folder has no numeric org_id. Add the org (node ${fwd(path.join(HERE, "shop-org-resolve.mjs"))} <domain> prints it, hrv-whoiam-find.mjs lists the orgs of the signed-in account), then dispatch again`,
-            { themeId: tokenProbe.themeId, orgId: tokenProbe.orgId, probeError: tokenProbe.error, next: `put org_id into ${fwd(path.join(themeCwd, ".haravan-cli_local.json"))}, then dispatch again` },
-          );
-        }
-        if (tried) {
-          throw new CliError(
-            EXIT.REFUSED,
-            `${where}. Round ${tried.n} of this job already tried a login (one login per job, E:/Work/AGENTS.md section 8) and the token is still dead: stop and read that round's report (next says what to relay to the owner)`,
-            {
-              themeId: tokenProbe.themeId,
-              orgId,
-              probeError: tokenProbe.error,
-              loginRound: tried.n,
-              next: `the job's one login is spent (round ${tried.n}${tried.deadAt ? ", its worker died" : ""}). The owner is never handed a login to do: read that round's report and relay its cause to the owner as a NEEDS_INPUT (org ${orgId} is not in the ${LOGIN_EMAIL} account, the OTP never arrived, Haravan asked for a password). For a read-only round meanwhile: dispatch again with --skip-token-probe --reason "<why>" (its prompt is READ-ONLY and names no login)`,
-            },
-          );
-        }
-        login = { orgId, email: LOGIN_EMAIL, reason: String(tokenProbe.error ?? "không rõ").replace(/\s+/g, " ").slice(0, 200), at: Date.now() };
-        if (!rendered.includes(LOGIN_HEADING)) rendered = `${rendered.replace(/\s*$/, "")}\n${loginBlock({ ...login, themeId: tokenProbe.themeId, job: job.job })}`;
-        process.stderr.write(`warning: ${where}; LOGIN round: the worker signs in as ${LOGIN_EMAIL} (OTP from otp-inbox) - send the owner the ownerNotice line, no answer is awaited\n`);
+      if (!orgId) {
+        throw new CliError(
+          EXIT.REFUSED,
+          `${where}. The login round cannot name the org: .haravan-cli_local.json in that folder has no numeric org_id. Add the org (node ${fwd(path.join(HERE, "shop-org-resolve.mjs"))} <domain> prints it, hrv-whoiam-find.mjs lists the orgs of the signed-in account), then dispatch again`,
+          { themeId: tokenProbe.themeId, orgId: tokenProbe.orgId, probeError: tokenProbe.error, next: `put org_id into ${fwd(path.join(themeCwd, ".haravan-cli_local.json"))}, then dispatch again` },
+        );
       }
+      if (tried) {
+        throw new CliError(
+          EXIT.REFUSED,
+          `${where}. Round ${tried.n} of this job already tried a login (one login per job, E:/Work/AGENTS.md section 8) and the token is still dead: stop and read that round's report (next says what to relay to the owner)`,
+          {
+            themeId: tokenProbe.themeId,
+            orgId,
+            probeError: tokenProbe.error,
+            loginRound: tried.n,
+            next: `the job's one login is spent (round ${tried.n}${tried.deadAt ? ", its worker died" : ""}). The owner is never handed a login to do: read that round's report and relay its cause to the owner as a NEEDS_INPUT (org ${orgId} is not in the ${LOGIN_EMAIL} account, the OTP never arrived, Haravan asked for a password). For a read-only round meanwhile: dispatch again with --skip-token-probe --reason "<why>" (its prompt is READ-ONLY and names no login)`,
+          },
+        );
+      }
+      login = { orgId, email: LOGIN_EMAIL, reason: String(tokenProbe.error ?? "không rõ").replace(/\s+/g, " ").slice(0, 200), at: Date.now() };
+      if (!rendered.includes(LOGIN_HEADING)) rendered = `${rendered.replace(/\s*$/, "")}\n${loginBlock({ ...login, themeId: tokenProbe.themeId, job: job.job })}`;
+      process.stderr.write(`warning: ${where}; LOGIN round: the worker signs in as ${LOGIN_EMAIL} (OTP from otp-inbox) - send the owner the ownerNotice line, no answer is awaited\n`);
     }
     if (tokenProbe.ok === true) delete job.tokenProbeFatal;
     if (tokenProbe.ok === false) {
@@ -1527,6 +1569,8 @@ async function cmdDispatch(flags) {
     if (known) Object.assign(round, { themeRole: known.themeRole, liveTheme: known.liveTheme, roleFromRound: known.n });
   }
   if (themeCwd) round.cwd = fwd(themeCwd);
+  if (declaredFiles.abs.length) round.files = declaredFiles.abs;
+  if (overlapOverride) round.overlapOverride = overlapOverride;
   round.loginBlock = Boolean(login); // flag only: the block text lives in the prompt file, never in job.json
   if (login) round.login = login;
   if (skipProbe) round.skipTokenProbe = { reason: skipReason, ...(priorFatal ? { afterFatalProbe: true } : {}) };
@@ -1564,6 +1608,8 @@ async function cmdDispatch(flags) {
     preRunSeq: round.preRunSeq,
     ...(commit ? { commitHeadroomBytes: commit.headroomBytes, commitFloorBytes: commit.floorBytes } : {}),
     ...(job.cwd ? { cwd: job.cwd } : {}),
+    ...(declaredFiles.abs.length ? { files: declaredFiles.abs } : {}),
+    ...(overlapOverride ? { overlapOverride } : {}),
     ...(tokenProbe ? { tokenProbe } : {}),
     ...(login
       ? {
@@ -1575,7 +1621,7 @@ async function cmdDispatch(flags) {
     ...(round.skipTokenProbe ? { skipTokenProbe: round.skipTokenProbe } : {}),
     ...(folderWarning ? { shopFolders: folderList, shopFolderWarning: folderWarning } : {}),
     ...(cliApproval ? { ownerApproval: cliApproval } : {}),
-    ...(replaced.length || mode === "followup"
+    ...(replaced.length || mode === "followup" || launcherPath
       ? {
           ...(replaced.length ? { closeNow: replaced.filter((w) => w.runState !== "running").map((w) => w.terminal), replacedStillRunning: replaced.filter((w) => w.runState === "running").map((w) => w.terminal) } : {}),
           note: [
@@ -1775,7 +1821,7 @@ async function cmdWait(flags, opts = {}) {
     const parked = new Set(job.rounds.filter((r) => r.deadAt && r.undelivered).map((r) => r.n));
     if (parked.size) reviveUndelivered(jobDir, job, runsDir);
     for (const r of job.rounds) {
-      if (parked.has(r.n) && r.revivedFrom && r.settledAt) emit({ cmd: "wait", event: "round-settled", job: job.job, round: r.n, worker: r.worker.terminal, runState: r.settleRun?.state ?? null, runSeq: r.settleRun?.runSeq ?? null, settledAt: r.settledAt, revivedFromUndelivered: true });
+      if (parked.has(r.n) && r.revivedFrom && r.settledAt) emit({ cmd: "wait", event: "round-settled", job: job.job, round: r.n, worker: r.worker.terminal, runState: r.settleRun?.state ?? null, runSeq: r.settleRun?.runSeq ?? null, settledAt: r.settledAt, revivedFromUndelivered: true, ...overlapsField(job, flags, runsDir) });
     }
     const open = job.rounds.filter((r) => !r.settledAt && !r.deadAt);
     if (!open.length) {
@@ -1785,7 +1831,7 @@ async function cmdWait(flags, opts = {}) {
         emit({ cmd: "wait", event, job: job.job, round: last.n, worker: last.worker.terminal, why: last.deadWhy ?? null, state: job.state });
         return last.undelivered ? EXIT.UNDELIVERED : EXIT.WORKER_DEAD;
       }
-      emit({ cmd: "wait", event: "all-settled", job: job.job, state: job.state });
+      emit({ cmd: "wait", event: "all-settled", job: job.job, state: job.state, ...overlapsField(job, flags, runsDir) });
       return EXIT.OK;
     }
     let changed = false;
@@ -1998,7 +2044,7 @@ async function cmdWait(flags, opts = {}) {
         r.worker.ompSessionId = run.ompSessionId ?? r.worker.ompSessionId;
         r.settleRun = { state: run.state, runSeq: run.runSeq, lastEventAt: run.lastEventAt };
         changed = true;
-        emit({ cmd: "wait", event: "round-settled", job: job.job, round: r.n, worker: r.worker.terminal, runState: run.state, runSeq: run.runSeq, settledAt: r.settledAt });
+        emit({ cmd: "wait", event: "round-settled", job: job.job, round: r.n, worker: r.worker.terminal, runState: run.state, runSeq: run.runSeq, settledAt: r.settledAt, ...overlapsField(job, flags, runsDir) });
       }
       const early = verdict.kind === "pending" && r.kind !== "review" ? reportHeadOf(r) : null;
       if (early && early.status.toUpperCase() === "NEEDS_INPUT" && r.earlyNeedsMtime !== early.mtimeMs) {
@@ -2043,7 +2089,7 @@ async function cmdWait(flags, opts = {}) {
       if (allSettled) job.state = settledState(job);
       saveJob(dir, job);
       if (allSettled) {
-        emit({ cmd: "wait", event: "all-settled", job: job.job, state: job.state });
+        emit({ cmd: "wait", event: "all-settled", job: job.job, state: job.state, ...overlapsField(job, flags, runsDir) });
         return EXIT.OK;
       }
     }
@@ -2310,8 +2356,10 @@ function cmdValidateReport(flags) {
   const round = pickRound(job, flags);
   const errors = [];
   let text = null;
+  let reportMtimeMs = null;
   try {
     const st = fs.statSync(round.reportPath);
+    reportMtimeMs = st.mtimeMs;
     text = fs.readFileSync(round.reportPath, "utf8");
     if (st.mtimeMs < round.dispatchedAt) {
       errors.push(`report mtime ${new Date(st.mtimeMs).toISOString()} is older than dispatchedAt ${new Date(round.dispatchedAt).toISOString()} (stale report from an earlier round?)`);
@@ -2332,6 +2380,17 @@ function cmdValidateReport(flags) {
     warnings.push(...v.warnings);
     if ((job.subject.noSheet || job.subject.kind === "adhoc") && Array.isArray(json?.sheet?.cells) && json.sheet.cells.length) {
       errors.push(job.subject.kind === "adhoc" ? "report claims sheet cells but this job is ad-hoc (no sheet)" : "report claims sheet cells but this job has no sheet (init --no-sheet)");
+    }
+  }
+  // Two workers, one file: the files[] the report itself claims are checked against the OTHER open jobs of this
+  // Leader (their declared --files and transcript edits). A warning only - validate-report never blocks on it.
+  if (Array.isArray(json?.files) && json.files.length) {
+    const repNorm = json.files.map((f) => normFile(f, roundBase(round, job) ?? undefined));
+    const extraFiles = { [`${job.job}#${round.n}`]: repNorm };
+    for (const g of leaderOverlaps(job.leader?.terminal, flags, runsDir, extraFiles).filter((x) => x.jobs.includes(job.job))) {
+      if (!repNorm.some((rf) => g.file === rf || g.file.includes(rf))) continue;
+      const other = g.jobs.filter((j) => j !== job.job).map((j) => `job ${j} round ${g.sides[j]?.round ?? "?"} worker ${g.sides[j]?.worker ?? "?"}`).join(", ");
+      if (other) warnings.push(`file overlap: ${g.file} is also claimed by ${other} - diff the two workers before you verify either`);
     }
   }
   // A round marked worker-dead whose report file exists and passes every check is the worker having been alive after all
@@ -2480,7 +2539,18 @@ async function cmdVerifySheet(flags) {
   }
   if (afterText !== null) fs.writeFileSync(path.join(dir, `sheet-after.r${round.n}.csv`), afterText);
   const originalText = prior ? fs.readFileSync(path.join(dir, job.snapshotBefore), "utf8") : undefined;
-  const v = verifySheet({ beforeText: before, afterText, cols: job.subject.cols, claimed: claimedCells(rep), readError, originalText });
+  // Cells an earlier round of this job reported (a NEEDS_INPUT round included, a dead round's report never) are that
+  // round's edits: verify-sheet calls them carried, not foreign, when this round's report does not restate them.
+  const priorClaimed = job.rounds
+    .filter((r) => r.n < round.n && !r.deadAt && r.kind !== "review" && r.reportPath && fs.existsSync(r.reportPath))
+    .flatMap((r) => {
+      try {
+        return claimedCells(JSON.parse(extractJson(fs.readFileSync(r.reportPath, "utf8"))));
+      } catch {
+        return [];
+      }
+    });
+  const v = verifySheet({ beforeText: before, afterText, cols: job.subject.cols, claimed: claimedCells(rep), priorClaimed, readError, originalText });
   round.verification.sheet = { ...v, at: Date.now(), from: "verify-sheet" };
   const res = applyVerification(job, round);
   saveJob(dir, job);
@@ -2602,6 +2672,7 @@ function cmdRecord(flags) {
     }
   }
   round.verification[kind] = entry;
+  const stateBefore = job.state;
   const res = applyVerification(job, round);
   // Warn-only: what the worker did (transcript) vs what its report claims. Never blocks the record.
   let xcheck = null;
@@ -2610,6 +2681,9 @@ function cmdRecord(flags) {
     if (xcheck) round.xcheck = xcheck;
   } catch {}
   saveJob(dir, job);
+  // "Worker nào hết việc thì đóng Terminal luôn" (owner, 29/11/2026): the record that finishes a job closes its idle
+  // worker panes; a failing close never invalidates the record (it comes back as closeError).
+  const autoclose = autoCloseJobWorkers(job, flags, stateBefore);
   emit({
     cmd: "record",
     ok: passing,
@@ -2622,6 +2696,8 @@ function cmdRecord(flags) {
     ...(entry.evidence ? { evidence: entry.evidence } : {}),
     ...(entry.override ? { override: entry.override } : {}),
     ...(xcheck ? { xcheck: { corroborated: xcheck.corroborated.length, uncorroborated: xcheck.uncorroborated, contradicted: xcheck.contradicted } } : {}),
+    ...(autoclose.closedWorkers ? { closedWorkers: autoclose.closedWorkers } : {}),
+    ...(autoclose.closeError ? { closeError: autoclose.closeError } : {}),
   });
   return passing ? EXIT.OK : EXIT.CHECK_FAILED;
 }
@@ -2666,9 +2742,6 @@ function cmdAnswer(flags) {
     if (run.state === "waiting_user") throw new CliError(EXIT.REFUSED, `worker ${round.worker.terminal} sits in an ask dialog: answer the dialog first (wait-workers.mjs --mine prints the keys), then answer the round`);
     if (run.state === "ended") throw new CliError(EXIT.REFUSED, `the OMP of worker ${round.worker.terminal} has ended: start a fresh worker and dispatch --kind followup with the answer as its prompt`);
   }
-  if (run.state === "running") throw new CliError(EXIT.REFUSED, `worker ${round.worker.terminal} is still running round ${round.n}: wait for it to settle, then answer`);
-  if (run.state === "waiting_user") throw new CliError(EXIT.REFUSED, `worker ${round.worker.terminal} sits in an ask dialog: answer the dialog first (wait-workers.mjs --mine prints the keys), then answer the round`);
-  if (run.state === "ended") throw new CliError(EXIT.REFUSED, `the OMP of worker ${round.worker.terminal} has ended: start a fresh worker and dispatch --kind followup with the answer as its prompt`);
   const now = Date.now();
   const question = report.needsInput?.question ?? null;
   round.answer = { at: now, text, choice, question, options, ...(report.needsInput?.onlyUser ? { onlyUser: true, reasons: report.needsInput.reasons ?? [] } : {}) };
@@ -2993,6 +3066,8 @@ function cmdStatus(flags) {
   }
   const runsDir = runsDirOf(flags);
   const peers = one(flags, "job") ? readLeaderJobs(jobs[0]?.job.leader?.terminal) : jobs;
+  const ovLeader = one(flags, "job") ? jobs[0]?.job.leader?.terminal : one(flags, "leader") || process.env.ANTIFAN_TERMINAL_SESSION_ID;
+  const overlaps = leaderOverlaps(ovLeader, flags, runsDir);
   let listed = 0;
   let leaked = 0;
   for (const { dir, job } of jobs) {
@@ -3039,10 +3114,31 @@ function cmdStatus(flags) {
     jobs: listed,
     leakedWorkers: leaked,
     pendingLessons,
+    ...(overlaps.length ? { overlaps } : {}),
     ...(leaked ? { note: "terminal.close {sessionId} each leaked worker: a job is not finished while its worker terminals are open" } : {}),
   });
   if (pendingLessons.message) process.stderr.write(`${pendingLessons.message}\n`);
   return EXIT.OK;
+}
+
+/**
+ * `overlap`: which of this Leader's OPEN jobs currently touch the same files. Fact-based: every round's declared
+ * `--files` plus the edit/write/ast_edit calls its worker's OMP transcript shows since that round was dispatched
+ * (bash calls never count). Exit 1 when an overlap is found, 0 when clean - `wait`, `status` and `validate-report`
+ * carry the same data in their `overlaps` field / warnings.
+ */
+function cmdOverlap(flags) {
+  const leader = one(flags, "leader") || process.env.ANTIFAN_TERMINAL_SESSION_ID;
+  if (!leader) throw new CliError(EXIT.USAGE, "pass --leader TERMINAL or set ANTIFAN_TERMINAL_SESSION_ID");
+  const overlaps = leaderOverlaps(leader, flags);
+  emit({
+    cmd: "overlap",
+    ok: overlaps.length === 0,
+    leader,
+    overlaps,
+    ...(overlaps.length ? { note: "two open jobs edit the same file: order the rounds, split the files, or finish one job" } : {}),
+  });
+  return overlaps.length ? EXIT.CHECK_FAILED : EXIT.OK;
 }
 
 const latestSheet = (job) => [...job.rounds].reverse().find((r) => r.verification?.sheet)?.verification.sheet;
@@ -3381,8 +3477,56 @@ function cmdApprovePush(flags) {
 }
 
 /**
- * Close the dead worker panes of this Leader: listed from the Manager registry (only workers registered under this Leader,
- * never a Leader or a pane of the user), skipped while a job round is still open on them. --list only prints the plan.
+ * The one close path (reap and the record auto-close): spawn close-worker.mjs, which proves each pane is gone through
+ * terminal.list and reports the host's projectRemoval word. LEADER_CLOSE_WORKER swaps in another script (test seam,
+ * same idea as LEADER_TOKEN_PROBE). Returns { exit, lines, ...} — exit null when the child itself failed.
+ */
+const CLOSE_SPAWN_TIMEOUT_MS = 180_000;
+function spawnCloseWorker({ leader, configDir, runsDir, terminals, timeout = CLOSE_SPAWN_TIMEOUT_MS }) {
+  const script = process.env.LEADER_CLOSE_WORKER || path.join(HERE, "close-worker.mjs");
+  const res = spawnSync(/node(\.exe)?$/i.test(process.execPath) ? process.execPath : "node", [script, "--leader", leader, "--config-dir", configDir, "--runs-dir", runsDir, ...terminals], { encoding: "utf8", windowsHide: true, timeout });
+  return {
+    exit: res.error ? null : res.status,
+    ...(res.error ? { error: String(res.error.message ?? res.error).slice(0, 200) } : {}),
+    lines: String(res.stdout ?? "").split(/\r?\n/).filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return l; } }),
+    ...(res.stderr ? { stderr: String(res.stderr).slice(0, 300) } : {}),
+  };
+}
+
+/** Job states that end a job's claim on worker panes; a close round's record lands on user-approved. */
+const RECORD_DONE_STATES = ["verified", "user-approved"];
+
+/**
+ * Owner (29/11/2026): "Worker nào hết việc thì đóng Terminal luôn." When this record moved the job into a done state,
+ * close the job's worker panes that planReap proves nothing needs any more (idle or gone OMP, no open round, this
+ * Leader's registry, and no still-open job of this Leader using them). --keep-worker leaves them for a planned
+ * followup. A failing close never invalidates the record: it comes back as closeError.
+ */
+function autoCloseJobWorkers(job, flags, stateBefore) {
+  const leader = job.leader?.terminal;
+  if (flags.has("keep-worker") || !leader || !RECORD_DONE_STATES.includes(job.state) || RECORD_DONE_STATES.includes(stateBefore)) return {};
+  const runsDir = runsDirOf(flags);
+  const configDir = one(flags, "config-dir") || defaultDirs().configDir;
+  const mine = new Set(job.rounds.map((r) => r.worker?.terminal).filter(Boolean));
+  let targets = [];
+  try {
+    const plan = planReap({ registry: readRegistry(configDir), leader, jobs: readLeaderJobs(leader), readRun: (t) => readRun(runsDir, t), pidAlive });
+    targets = plan.candidates.filter((c) => mine.has(c.terminal)).map((c) => c.terminal);
+  } catch {
+    return {};
+  }
+  if (!targets.length) return {};
+  const closed = spawnCloseWorker({ leader, configDir, runsDir, terminals: targets });
+  return closed.exit === 0
+    ? { closedWorkers: closed }
+    : { closedWorkers: closed, closeError: `close-worker.mjs exited ${closed.exit ?? `failed (${closed.error ?? "?"})`}: the panes may still be open, run reap or close them by hand` };
+}
+
+/**
+ * Close the worker panes of this Leader nobody needs any more: OMP gone (no run file, ended, dead pid), or OMP idle
+ * while every job that ran on it is verified, closed or user-approved. Listed from the Manager registry (only workers
+ * registered under this Leader, never a Leader or a pane of the user), skipped while a job round is still open on them.
+ * --list only prints the plan.
  * Closing runs close-worker.mjs, which proves each pane is gone through terminal.list and reports the host's own
  * projectRemoval word (SKIPPED means the Manager kept the project because other panes still use it).
  */
@@ -3396,10 +3540,9 @@ function cmdReap(flags) {
   const plan = planReap({ registry: readRegistry(configDir), leader, jobs, readRun: (t) => readRun(runsDir, t), pidAlive });
   let closed = null;
   if (plan.candidates.length && !flags.has("list")) {
-    const res = spawnSync(/node(\.exe)?$/i.test(process.execPath) ? process.execPath : "node", [path.join(HERE, "close-worker.mjs"), "--leader", leader, "--config-dir", configDir, "--runs-dir", runsDir, ...plan.candidates.map((c) => c.terminal)], { encoding: "utf8", windowsHide: true });
-    closed = { exit: res.status, lines: String(res.stdout ?? "").split(/\r?\n/).filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return l; } }), ...(res.stderr ? { stderr: String(res.stderr).slice(0, 300) } : {}) };
+    closed = spawnCloseWorker({ leader, configDir, runsDir, terminals: plan.candidates.map((c) => c.terminal) });
   }
-  emit({ cmd: "reap", ok: closed ? closed.exit === 0 : true, leader, candidates: plan.candidates, kept: plan.kept, ...(closed ? { closed } : { note: flags.has("list") ? "--list: nothing closed" : "no dead worker pane" }) });
+  emit({ cmd: "reap", ok: closed ? closed.exit === 0 : true, leader, candidates: plan.candidates, kept: plan.kept, ...(closed ? { closed } : { note: flags.has("list") ? "--list: nothing closed" : "no worker pane to close" }) });
   return closed && closed.exit ? EXIT.CHECK_FAILED : EXIT.OK;
 }
 
@@ -3417,6 +3560,7 @@ const COMMANDS = {
   "lint-report": cmdLintReport,
   answer: cmdAnswer,
   next: cmdNext,
+  overlap: cmdOverlap,
   "verify-sheet": cmdVerifySheet,
   record: cmdRecord,
   probe: cmdProbe,
@@ -3434,10 +3578,10 @@ const NEXT_HINT_COMMANDS = new Set(["record", "approve", "close", "dispatch", "v
 
 /** The command shape to retype when a flag was wrong, so the option names never have to be guessed. */
 const COMMAND_FORMS = {
-  record: "record --job DIR --round N --kind dashboard|storefront|sheet|adhoc --status PASS|WARN|FAIL|UNREADABLE [--note TEXT] [--evidence FILE]... [--override-reason TEXT]",
+  record: "record --job DIR --round N --kind dashboard|storefront|sheet|adhoc --status PASS|WARN|FAIL|UNREADABLE [--note TEXT] [--evidence FILE]... [--override-reason TEXT] [--keep-worker]",
   approve: "approve --job DIR [--allow-outstanding]   # only after the user's explicit yes",
   close: "close --job DIR [--without-done] [--keep-workers]",
-  dispatch: "dispatch --job DIR --worker TERMINAL [--kind work|followup|close|review] [--prompt FILE] [--cwd DIR] [--skip-token-probe] [--allow-ide-suffix-model]",
+  dispatch: "dispatch --job DIR --worker TERMINAL [--kind work|followup|close|review] [--prompt FILE] [--cwd DIR] [--model ID] [--files \"<path|glob,...>\"] [--allow-overlap --reason TEXT] [--skip-token-probe] [--allow-ide-suffix-model]",
   "validate-report": "validate-report --job DIR [--round N]",
   "fill-task": "fill-task --job DIR --task-file FILE [--customer-file FILE] [--label TEXT]",
 };

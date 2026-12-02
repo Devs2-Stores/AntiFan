@@ -924,6 +924,75 @@ describe('A Leader worker typing through terminal.write', () => {
         (err: unknown) => refusedWith('REFUSED_THEME_COMPLEX')(err) && !/`message`/.test((err as Error).message)
       );
     });
+
+    it('accepts message for a live Agy worker pane marked cli:"agy" in leader-terminals.json or running agy.exe under shellPid, and refuses sleeping/plain panes', async () => {
+      const prevConfig = process.env.ANTIFAN_CONFIG_DIR;
+      const prevData = process.env.ANTIFAN_DATA_ROOT;
+      const prevStorage = process.env.ANTIFAN_STORAGE_ROOT;
+      const agyCfgDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-msg-cfg-'));
+      try {
+        process.env.ANTIFAN_CONFIG_DIR = agyCfgDir;
+        LeaderRegistry.resetInstance();
+        fs.writeFileSync(
+          path.join(agyCfgDir, 'leader-terminals.json'),
+          JSON.stringify({
+            schema: 1,
+            leaders: ['terminal-lead'],
+            workers: {
+              'split-w': { leaderId: 'terminal-lead', assignedAt: Date.now(), cli: 'agy' },
+            },
+          }),
+          'utf8'
+        );
+
+        // 1. Marked cli:"agy" in leader-terminals.json (no OMP run file): message succeeds and still blocks unsafe sigils/theme cmds.
+        const builtMarked = build({ deliveryWaitMs: 0, readProcesses: async () => [] });
+        const sendMarked = (sessionId: string, args: Record<string, unknown>) =>
+          builtMarked.catalogue.dispatch('terminal.write', { sessionId, ...args }, attachmentContext('att-lead')) as Promise<{ written: boolean }>;
+        const okMarked = await sendMarked('split-w', { message: 'Đọc followup-2.md rồi làm tiếp.' });
+        assert.strictEqual(okMarked.written, true);
+        assert.deepStrictEqual(builtMarked.calls.writes.map((w) => w.input), ['Đọc followup-2.md rồi làm tiếp.', '\r']);
+        await assert.rejects(() => sendMarked('split-w', { message: '!ls' }), invalidArgument);
+        await assert.rejects(() => sendMarked('split-w', { message: 'hrv theme publish 1' }), refusedWith('REFUSED_THEME_REMOTE_OP'));
+
+        // 2. Sleeping pane marked cli:"agy" is still refused with OMP_NOT_RUNNING.
+        const sleepRows = rowsOf().map((r) => (r.id === 'split-w' ? { ...r, state: 'sleeping' } : r));
+        const builtSleep = build({ deliveryWaitMs: 0 }, { listSessions: () => sleepRows, getSession: (id: string) => sleepRows.find((r) => r.id === id) });
+        await assert.rejects(
+          () => builtSleep.catalogue.dispatch('terminal.write', { sessionId: 'split-w', message: 'hello' }, attachmentContext('att-lead')),
+          (err: unknown) => err instanceof CapabilityError && err.code === 'OMP_NOT_RUNNING'
+        );
+
+        // 3. Unmarked pane with live agy.exe child under shellPid succeeds via process fallback; plain shell without agy child refuses.
+        const rowsWithPid = rowsOf().map((r) => (r.id === 'split-w2' ? { ...r, shellPid: 4001 } : r.id === 'terminal-plain' ? { ...r, shellPid: 5001 } : r));
+        const builtProc = build(
+          {
+            deliveryWaitMs: 0,
+            readProcesses: async () => [
+              { pid: 4001, ppid: 1, command: '' },
+              { pid: 4002, ppid: 4001, command: '"C:\\Users\\Admin\\AppData\\Local\\agy\\bin\\agy.exe" --dangerously-skip-permissions' },
+              { pid: 5001, ppid: 1, command: '' },
+            ],
+          },
+          { listSessions: () => rowsWithPid, getSession: (id: string) => rowsWithPid.find((r) => r.id === id) }
+        );
+        const okProc = (await builtProc.catalogue.dispatch('terminal.write', { sessionId: 'split-w2', message: 'Tiếp tục vòng 2' }, attachmentContext('att-lead'))) as { written: boolean };
+        assert.strictEqual(okProc.written, true);
+        await assert.rejects(
+          () => builtProc.catalogue.dispatch('terminal.write', { sessionId: 'terminal-plain', message: 'hello' }, attachmentContext('att-lead')),
+          (err: unknown) => err instanceof CapabilityError && err.code === 'OMP_NOT_RUNNING'
+        );
+      } finally {
+        if (prevConfig === undefined) delete process.env.ANTIFAN_CONFIG_DIR;
+        else process.env.ANTIFAN_CONFIG_DIR = prevConfig;
+        if (prevData === undefined) delete process.env.ANTIFAN_DATA_ROOT;
+        else process.env.ANTIFAN_DATA_ROOT = prevData;
+        if (prevStorage === undefined) delete process.env.ANTIFAN_STORAGE_ROOT;
+        else process.env.ANTIFAN_STORAGE_ROOT = prevStorage;
+        LeaderRegistry.resetInstance();
+        fs.rmSync(agyCfgDir, { recursive: true, force: true });
+      }
+    });
   });
 });
 

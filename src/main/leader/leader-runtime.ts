@@ -88,7 +88,7 @@ export type LeaderMintOwner = 'caller' | 'other' | 'unknown';
  * removal drives windows and the project registry that the capability layer never imports.
  */
 export interface LeaderProjectRemovalPort {
-  removeMintedProject(request: { capsuleId: string }): Promise<LeaderMintedProjectRemoval>;
+  removeMintedProject(request: { capsuleId: string; mintedProjectId?: string }): Promise<LeaderMintedProjectRemoval>;
   removeMintedCapsule(request: { capsuleId: string; mintedBy: LeaderMintOwner }): Promise<LeaderMintedCapsuleRemoval>;
 }
 
@@ -104,6 +104,31 @@ export function registerLeaderProjectRemovalPort(port: LeaderProjectRemovalPort)
 
 export function getLeaderProjectRemovalPort(): LeaderProjectRemovalPort | undefined {
   return projectRemovalPort;
+}
+
+/**
+ * Eager attribution for a Leader's freshly placed worker whose folder matched no open project. Main
+ * installs it; it runs the same adoption decision the lazy bridge adopter uses (nearest ancestor
+ * project, else mint one for the folder) and answers the resulting project owner key, plus the project
+ * id when this call minted a NEW project (so close-worker may later remove exactly that project).
+ * Absent (Main not ready) or no decision: the worker keeps the unassigned warning.
+ */
+export interface LeaderPlacementAdoptPort {
+  adoptTerminal(request: { sessionId: string }): Promise<{ ownerKey?: string; mintedProjectId?: string }>;
+}
+
+let placementAdoptPort: LeaderPlacementAdoptPort | undefined;
+
+/** Install Main's eager-adoption port; the returned function removes exactly this registration. */
+export function registerLeaderPlacementAdoptPort(port: LeaderPlacementAdoptPort): () => void {
+  placementAdoptPort = port;
+  return () => {
+    if (placementAdoptPort === port) placementAdoptPort = undefined;
+  };
+}
+
+export function getLeaderPlacementAdoptPort(): LeaderPlacementAdoptPort | undefined {
+  return placementAdoptPort;
 }
 
 /**
