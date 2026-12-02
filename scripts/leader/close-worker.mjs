@@ -192,12 +192,34 @@ export class McpStdio {
         }
       }
     });
-    this.child.on("exit", () => {
-      for (const waiter of this.pending.values()) waiter({ error: { message: "MCP proxy exited" } });
-      this.pending.clear();
-    });
+    // A proxy that died (or is dying) makes the next stdin write fail with EPIPE; that must reject the waiting call, never crash the process.
+    this.child.stdin?.on?.("error", (e) => this.failPending(e));
+    this.child.on("error", (e) => this.failPending(e));
+    this.child.on("exit", () => this.failPending(new Error("MCP proxy exited")));
     await this.rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "close-worker", version: "1" } }, 60_000);
-    this.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+    this.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+  }
+
+  /** Resolve every waiting call with an error answer (the proxy is gone). */
+  failPending(e) {
+    for (const waiter of this.pending.values()) waiter({ error: { message: e?.message ?? "MCP proxy exited", code: e?.code ?? "PROXY_GONE" } });
+    this.pending.clear();
+  }
+
+  /** Write one JSON-RPC frame; a write to a dead proxy is reported through `failPending`, not thrown. */
+  send(frame) {
+    const stdin = this.child?.stdin;
+    if (!stdin || stdin.destroyed || stdin.writableEnded) {
+      this.failPending(new Error("MCP proxy exited"));
+      return;
+    }
+    try {
+      stdin.write(`${JSON.stringify(frame)}\n`, (err) => {
+        if (err) this.failPending(err);
+      });
+    } catch (e) {
+      this.failPending(e);
+    }
   }
 
   rpc(method, params, timeoutMs = CALL_TIMEOUT_MS) {
@@ -211,7 +233,7 @@ export class McpStdio {
         clearTimeout(timer);
         resolve(msg);
       });
-      this.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+      this.send({ jsonrpc: "2.0", id, method, params });
     });
   }
 

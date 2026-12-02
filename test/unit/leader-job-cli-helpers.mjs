@@ -55,6 +55,9 @@ export function world(extraEnv = {}) {
  */
 export function cliRaw(w, args, envOverride = {}) {
   const finalArgs = tierArgs(args);
+  // Explicit --cli omp needs a reason since agy became the default worker; suites that pick omp on purpose do not care why.
+  const ci = finalArgs.indexOf("--cli");
+  if (finalArgs[0] === "dispatch" && ci >= 0 && String(finalArgs[ci + 1]).toLowerCase() === "omp" && !finalArgs.includes("--reason")) finalArgs.push("--reason", "test fixture picks omp");
   const env = { ...w.env, ...envOverride };
   // Legacy leader-job-*.test.mjs suites omit --cli and drive OMP run files (writeRun/settle):
   // simulate agy unavailable when --cli is omitted so dispatch exercises OMP fallback without injecting --reason.
@@ -106,7 +109,15 @@ export function dispatch(w, j, worker, kind, body = "", extra = []) {
 
 /** Make the worker's n-th turn finish, then let `wait` settle the round. */
 export function settle(w, j, worker, runSeq) {
-  writeRun(w, worker, { ompSessionId: "omp-new", state: "idle", runSeq, lastEventAt: Date.now() + 60_000 });
+  let seq = runSeq;
+  if (seq === undefined) {
+    let prev = 0;
+    try {
+      prev = JSON.parse(fs.readFileSync(path.join(w.runs, `${worker}.json`), "utf8")).runSeq ?? 0;
+    } catch {}
+    seq = prev + 1;
+  }
+  writeRun(w, worker, { ompSessionId: "omp-new", state: "idle", runSeq: seq, lastEventAt: Date.now() + 60_000 });
   return cli(w, ["wait", "--job", j.dir, "--poll-ms", "20", "--timeout-min", "0.05"]);
 }
 
