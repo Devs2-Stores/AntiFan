@@ -53,7 +53,7 @@ function world() {
   env.LEADER_RUNS_DIR = runs;
   env.ANTIFAN_CONFIG_DIR = config;
   env.ANTIFAN_TERMINAL_SESSION_ID = "terminal-1";
-  env.ANTIFAN_LEADER_MIN_FREE_MB = "0";
+  env.ANTIFAN_SPAWN_PROBE_TEST_OVERRIDE = JSON.stringify({ freeMb: 8192, totalMb: 16384, cpuPct: 10, lagMs: 2 });
   env.ANTIFAN_LEADER_MAX_CPU = "100";
   return { root, jobs, runs, config, env };
 }

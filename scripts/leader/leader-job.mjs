@@ -4048,17 +4048,7 @@ function cmdAnswer(flags) {
     ...(round.answer.onlyUser ? { onlyUser: true, reasons: round.answer.reasons } : {}),
   });
   saveJob(dir, job);
-  if (work && !internalOpts.skipLoadGate && (mode === "fresh" || headless)) {
-    try {
-      const rq = new SpawnQueue({ dataRoot: spawnDataRoot, queueDir: spawnQueueDir, runsDir });
-      rq.recordImmediateSpawn(dispatchWorkerKind, loadCheck?.estimatedMb, `${job.job}-r${n}`);
-      rq.stop();
-    } catch {
-      // Best-effort ramp-up reservation
-    }
-  }
-  if (typeof internalOpts.onEmit === "function") internalOpts.onEmit(out);
-  if (!internalOpts.suppressEmit) emit(out);
+  emit(out);
   return EXIT.OK;
 }
 
