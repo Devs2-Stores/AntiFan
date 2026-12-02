@@ -408,6 +408,27 @@ export class WorkspaceCapsuleManager {
     }
   }
 
+  /**
+   * Whether `folder` is one of the project's attached workspace roots or lies inside one. A caller
+   * that already holds the project (a Leader filing its worker) asks this to keep a subfolder in that
+   * project; nothing is adopted on the strength of a path no project is named for.
+   */
+  folderWithinProject(folder: string, projectId: string): boolean {
+    const registry = this.options.affiliationAuthority?.projectRegistry;
+    if (!registry || typeof folder !== 'string' || !folder.trim()) return false;
+    let roots: Array<{ rootPath: string }>;
+    try {
+      roots = registry.listWorkspaces(projectId);
+    } catch {
+      return false;
+    }
+    const target = canonicalFolderKey(folder);
+    return roots.some((workspace) => {
+      const root = canonicalFolderKey(workspace.rootPath);
+      return target === root || target.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
+    });
+  }
+
   switchTo(capsuleId: string): WorkspaceCapsule {
     const capsule = this.get(capsuleId);
     this.activeCapsuleId = capsule.id;

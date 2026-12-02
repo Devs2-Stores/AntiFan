@@ -413,7 +413,7 @@ describe('Leader scope of the terminal capabilities', () => {
         const created = (await catalogue.dispatch('terminal.create', { cwd: 'E:/Work/f1genz', name: 'Feedback row 7' }, ctx())) as {
           sessionId: string; cwd: string; workerOf: string; ownerKey?: string; capsuleId?: string;
         };
-        assert.deepStrictEqual(requests, [{ cwd: 'E:/Work/f1genz', name: 'Feedback row 7' }]);
+        assert.deepStrictEqual(requests, [{ cwd: 'E:/Work/f1genz', name: 'Feedback row 7', leaderOwnerKey: 'project:p0' }], 'the Leader project rides along so a subfolder stays in it');
         assert.strictEqual(created.sessionId, 'terminal-new');
         assert.strictEqual(created.workerOf, 'terminal-lead');
         assert.strictEqual(created.ownerKey, 'project:p9');

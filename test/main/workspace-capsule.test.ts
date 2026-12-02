@@ -102,6 +102,27 @@ describe('WorkspaceCapsuleManager', () => {
     assert.strictEqual(loaded.migrationMarker, 'explicit');
   });
 
+  it('folderWithinProject accepts a project root and its subfolders, never a look-alike sibling or another project', () => {
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-within-')));
+    const projects = new ProjectRegistry();
+    const workspaceDir = path.join(root, 'devs2');
+    const subfolder = path.join(workspaceDir, 'S2 Archi Studio', 'Haravan');
+    const sibling = path.join(root, 'devs2-other');
+    fs.mkdirSync(subfolder, { recursive: true });
+    fs.mkdirSync(sibling);
+    const project = projects.createProject('DEVS2', fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-proj-')));
+    projects.attachWorkspace(project.id, workspaceDir);
+    const other = projects.createProject('Other', fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-proj-')));
+    const manager = new WorkspaceCapsuleManager({ filePath: path.join(root, 'capsules.json'), affiliationAuthority: { projectRegistry: projects } });
+
+    assert.equal(manager.folderWithinProject(workspaceDir, project.id), true, 'the root itself');
+    assert.equal(manager.folderWithinProject(subfolder, project.id), true, 'a nested subfolder');
+    assert.equal(manager.folderWithinProject(subfolder.toUpperCase(), project.id), process.platform === 'win32', 'case folds only on Windows');
+    assert.equal(manager.folderWithinProject(sibling, project.id), false, 'a sibling sharing the name prefix');
+    assert.equal(manager.folderWithinProject(subfolder, other.id), false, 'another project');
+    assert.equal(new WorkspaceCapsuleManager({ filePath: path.join(root, 'bare.json') }).folderWithinProject(subfolder, project.id), false, 'no registry, no answer');
+  });
+
   it('a version-1 file loads unchanged and gains no invented affiliation', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-capsules-v1-'));
     const statePath = path.join(root, 'capsules.json');

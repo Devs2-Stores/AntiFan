@@ -12,6 +12,12 @@ import { APPROVAL_DIR_NAME } from '../../omp-hooks/theme-push-approval';
 export interface LeaderPlacementRequest {
   cwd: string;
   name?: string;
+  /**
+   * The Leader terminal's own `project:<id>` owner key. A folder no project claims as its root still
+   * lands in this project when it lies inside one of the project's folders, so the worker shows as a
+   * tab of the Leader's project instead of under "unassigned".
+   */
+  leaderOwnerKey?: string;
 }
 
 export type LeaderPlacementResult =

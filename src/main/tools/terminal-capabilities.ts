@@ -807,7 +807,13 @@ async function placeLeaderWorker(
       'No Terminal Manager host is available to place a terminal in a project folder: open the Terminal Manager window, then retry'
     );
   }
-  const placed = await port.placeTerminal({ cwd, ...(name ? { name } : {}) });
+  // The Leader's own project keeps a worker it sends into one of its subfolders, so the worker shows as a tab there.
+  const leaderOwnerKey = terminal.listSessions(true).find((row) => row.id === homeId)?.ownerKey;
+  const placed = await port.placeTerminal({
+    cwd,
+    ...(name ? { name } : {}),
+    ...(leaderOwnerKey?.startsWith('project:') ? { leaderOwnerKey } : {}),
+  });
   if (!placed.ok) {
     throw new CapabilityError('EXECUTION_ERROR', `${placed.reason}: ${placed.message}`, { reason: placed.reason });
   }

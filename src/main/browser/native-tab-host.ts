@@ -1752,6 +1752,17 @@ export class NativeTabHost extends EventEmitter {
   }
 
   /**
+   * Owner key for a Leader's worker in `folder`: the folder's own project when one claims it, else
+   * the Leader's project when the folder lies inside it, else what the Manager's mint would file.
+   */
+  private leaderWorkerOwnerKey(folder: string, capsule: WorkspaceCapsule | null | undefined, leaderOwnerKey: string | undefined): string | undefined {
+    const own = this.managerFolderMintOwnerKey(folder, capsule, undefined);
+    if (own?.startsWith('project:') || !leaderOwnerKey?.startsWith('project:')) return own;
+    const leaderProjectId = leaderOwnerKey.slice('project:'.length);
+    return this.capsuleManager.folderWithinProject(folder, leaderProjectId) ? leaderOwnerKey : own;
+  }
+
+  /**
    * The host half of a Leader's `terminal.create`: a BASE terminal minted in the project that owns
    * `request.cwd`, filed exactly as the Terminal Manager's "new terminal in folder" files it (the
    * capsule that records the folder, the project owner key of that capsule), so the user can operate
@@ -1774,7 +1785,7 @@ export class NativeTabHost extends EventEmitter {
     let mintOwnerKey: string | undefined;
     try {
       const activeId = this.capsuleManager.getActive()?.id ?? '';
-      mintOwnerKey = this.managerFolderMintOwnerKey(realPath, findCapsuleByRoot(this.capsuleManager.list(), realPath, activeId), undefined);
+      mintOwnerKey = this.leaderWorkerOwnerKey(realPath, findCapsuleByRoot(this.capsuleManager.list(), realPath, activeId), request.leaderOwnerKey);
     } catch (err) {
       return { ok: false, reason: 'CREATE_FAILED', message: String(err instanceof Error ? err.message : err) };
     }
@@ -1787,7 +1798,7 @@ export class NativeTabHost extends EventEmitter {
           const existing = findCapsuleByRoot(this.capsuleManager.list(), realPath, activeId);
           const capsule = existing ?? this.capsuleManager.create(path.basename(realPath) || 'Workspace', realPath);
           // A capsule created just now may change the answer; an existing one cannot.
-          if (!existing) mintOwnerKey = this.managerFolderMintOwnerKey(realPath, capsule, undefined);
+          if (!existing) mintOwnerKey = this.leaderWorkerOwnerKey(realPath, capsule, request.leaderOwnerKey);
           const manager = TerminalManager.getInstance();
           let sessionId: string;
           try {

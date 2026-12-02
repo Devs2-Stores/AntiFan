@@ -111,7 +111,7 @@ interface HostUnderTest {
   shell: ShellDouble & { owner?: WindowOwner };
   capsuleManager: unknown;
   admitsSessionForWindow(sessionId: string, senderId?: number): boolean;
-  placeLeaderTerminal(request: { cwd: string; name?: string }): Promise<{ ok: boolean; sessionId?: string; ownerKey?: string; capsuleId?: string; reason?: string }>;
+  placeLeaderTerminal(request: { cwd: string; name?: string; leaderOwnerKey?: string }): Promise<{ ok: boolean; sessionId?: string; ownerKey?: string; capsuleId?: string; reason?: string }>;
   terminalStateForWindow(state: unknown, includeSessionId?: string, senderId?: number): { sessions: Array<Record<string, unknown>> };
   pruneLeaderRegistry(closedId: string): void;
 }
@@ -163,6 +163,8 @@ function capsuleRegistry(rows: CapsuleRow[], affiliationsByRoot: Record<string, 
       return found;
     },
     uniqueAffiliationByRoot: (root: string) => (root in affiliationsByRoot ? affiliationsByRoot[root] : undefined),
+    folderWithinProject: (folder: string, projectId: string) =>
+      Object.entries(affiliationsByRoot).some(([root, affiliation]) => affiliation.projectId === projectId && folder.startsWith(root + path.sep)),
     create: (name: string, workspacePath: string) => {
       const created = { id: `capsule-created-${rows.length + 1}`, name, workspacePath };
       rows.push(created);
@@ -391,6 +393,26 @@ describe('Leader host: projection, prune and placement', () => {
     assert.equal(placed.ownerKey, 'project:proj-p', 'the terminal lands in the owning project so its user can operate it');
     assert.deepEqual(recording.calls, [`createSession:${real}:capsule-p:project:proj-p`, 'renameSession:terminal-minted-1:Hàng 7']);
     assert.equal(recording.getSession('terminal-minted-1')?.name, 'Hàng 7');
+  });
+
+  it("keeps a Leader's worker in the Leader's project when it is sent into a subfolder no project claims", async () => {
+    const real = fs.realpathSync.native(PROJECT_FOLDER);
+    const sub = path.join(real, 'theme', 'Haravan');
+    fs.mkdirSync(sub, { recursive: true });
+    const capsules = capsuleRegistry(
+      [{ id: 'capsule-p', name: 'project-folder', workspacePath: real, projectId: 'proj-p', workspaceId: 'ws-p' }],
+      { [real]: { projectId: 'proj-p', workspaceId: 'ws-p' } }
+    );
+    const { host } = windowFixture({ owner: MANAGER, rows: [LEAD_ROW], capsuleManager: capsules });
+
+    const inside = await host.placeLeaderTerminal({ cwd: sub, leaderOwnerKey: 'project:proj-p' });
+    assert.equal(inside.ok, true);
+    assert.equal(inside.ownerKey, 'project:proj-p', 'the worker shows as a tab of the Leader project');
+
+    const foreign = await host.placeLeaderTerminal({ cwd: sub, leaderOwnerKey: 'project:proj-other' });
+    assert.notEqual(foreign.ownerKey, 'project:proj-other', 'a Leader of another project does not claim the folder');
+    const outside = await host.placeLeaderTerminal({ cwd: SCRATCH_DIR, leaderOwnerKey: 'project:proj-p' });
+    assert.notEqual(outside.ownerKey, 'project:proj-p', 'a folder outside the project stays unassigned');
   });
 
   it('refuses a folder that is not a directory without minting anything', async () => {
