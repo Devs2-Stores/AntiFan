@@ -651,7 +651,7 @@ describe('Terminal Capabilities, Generation Tracking & Wait Lifecycle (Phase 04)
     assert.strictEqual(named.sessionId, 'split-new-3');
   });
 
-  it('13. An empty id from the manager is a refusal, and a dead bound tab is refused before a pane exists', async () => {
+  it('13. An empty id from the manager is a refusal; a dead bound tab falls back to a live home terminal and refuses when both are dead', async () => {
     const refusing = buildScenario({
       rows: homeRows(),
       tabs: { 'att-mine': 'tab-mine' },
@@ -663,17 +663,31 @@ describe('Terminal Capabilities, Generation Tracking & Wait Lifecycle (Phase 04)
       (err: unknown) => err instanceof CapabilityError && err.code === 'EXECUTION_ERROR'
     );
 
-    const dead = buildScenario({
+    // Dead browser tab + live home terminal: succeeds anchored to home terminal (requiresBrowserTarget: false).
+    const deadTabLiveHome = buildScenario({
       rows: homeRows(),
       tabs: { 'att-dead': 'tab-dead' },
       homes: { 'att-dead': 'terminal-home' },
       liveTabs: [],
     });
+    const fallbackRes = (await deadTabLiveHome.scoped.dispatch('terminal.create', {}, attachmentContext('att-dead'))) as { sessionId: string; ownerBound: boolean };
+    assert.strictEqual(fallbackRes.ownerBound, true);
+    assert.strictEqual(deadTabLiveHome.calls.splitCreates.length, 1);
+    assert.strictEqual(deadTabLiveHome.calls.splitCreates[0]?.parentId, 'terminal-home');
+
+    // Dead browser tab + dead home terminal: still refuses fail-closed before a pane exists.
+    const closedRows = homeRows().map((r) => (r.id === 'terminal-home' ? { ...r, state: 'closed' as const } : r));
+    const bothDead = buildScenario({
+      rows: closedRows,
+      tabs: { 'att-dead': 'tab-dead' },
+      homes: { 'att-dead': 'terminal-home' },
+      liveTabs: [],
+    });
     await assert.rejects(
-      () => dead.scoped.dispatch('terminal.create', {}, attachmentContext('att-dead')),
-      (err: unknown) => err instanceof CapabilityError && err.code === 'TARGET_STALE'
+      () => bothDead.scoped.dispatch('terminal.create', {}, attachmentContext('att-dead')),
+      (err: unknown) => err instanceof CapabilityError && (err.code === 'TARGET_STALE' || err.code === 'TERMINAL_FORBIDDEN')
     );
-    assert.deepStrictEqual(dead.calls.splitCreates, []);
+    assert.deepStrictEqual(bothDead.calls.splitCreates, []);
   });
 
   it('14. reuse:true hands back only the agent\'s own live pane under the home for that folder', async () => {

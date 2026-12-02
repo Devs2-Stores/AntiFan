@@ -1300,18 +1300,17 @@ export class BridgeServer {
               const suppliedProjectId = typeof data.projectId === 'string' ? data.projectId.trim() : undefined;
               const suppliedWorkspaceId = typeof data.workspaceId === 'string' ? data.workspaceId.trim() : undefined;
               const staleAnchor = Boolean(suppliedTabId && !this.hostTabExists(suppliedTabId, this.hostForRpcTab(suppliedTabId)));
-              if (staleAnchor && (!terminalSessionId || !this.controlPlaneRuntime || !suppliedProjectId || !suppliedWorkspaceId)) {
-                throw new CapabilityError('TARGET_STALE', 'Pairing anchor tab is not live in this bridge');
-              }
-              // An explicit `tabId` is the caller's claim and stays authoritative: a foreign one still
-              // conflicts below. The runtime binding tab and the automation tab are ambient — they belong
-              // to whichever project window is live — so for a terminal measured under a project they
-              // count as evidence only when they affiliate with that same project. Otherwise a terminal
-              // of project A paired while project B's window held the binding and failed with
-              // 'Requested project conflicts with the measured anchor project'.
+              const blankScopeSupplied = (typeof data.projectId === 'string' && !suppliedProjectId) || (typeof data.workspaceId === 'string' && !suppliedWorkspaceId);
+              // Resolve the terminal's measured project scope before judging a stale anchor:
+              // a live terminal already anchors the caller's project/workspace when the caller
+              // omitted projectId/workspaceId on re-pair (explicit blank strings stay refused).
               const pairingTerminalScope = terminalSessionId && typeof this.controlPlaneRuntime?.resolveTerminalScope === 'function'
                 ? this.controlPlaneRuntime.resolveTerminalScope(terminalSessionId)
                 : undefined;
+              const hasMeasuredTerminalScope = pairingTerminalScope?.kind === 'measured';
+              if (staleAnchor && (blankScopeSupplied || !terminalSessionId || !this.controlPlaneRuntime || (!hasMeasuredTerminalScope && (!suppliedProjectId || !suppliedWorkspaceId)))) {
+                throw new CapabilityError('TARGET_STALE', 'Pairing anchor tab is not live in this bridge');
+              }
               const ambientTabFitsTerminal = (tabId: string | undefined): tabId is string => {
                 if (!tabId) return false;
                 if (pairingTerminalScope?.kind !== 'measured') return true;
@@ -1323,13 +1322,15 @@ export class BridgeServer {
                 ? binding?.browserTarget?.tabId
                 : undefined;
               const evidenceTabId = staleAnchor ? undefined : suppliedTabId || ambientBindingTabId;
+              const staleRecoveryProjectId = suppliedProjectId || (pairingTerminalScope?.kind === 'measured' ? pairingTerminalScope.projectId : undefined);
+              const staleRecoveryWorkspaceId = suppliedWorkspaceId || (pairingTerminalScope?.kind === 'measured' ? pairingTerminalScope.workspaceId : undefined);
               let measuredWorkspace;
               try {
                 measuredWorkspace = this.controlPlaneRuntime?.resolveBrowserSessionWorkspace({
                   tabId: evidenceTabId,
                   originTerminalSessionId: terminalSessionId,
-                  projectId: staleAnchor ? suppliedProjectId : undefined,
-                  workspaceId: staleAnchor ? suppliedWorkspaceId : undefined,
+                  projectId: staleAnchor ? staleRecoveryProjectId : undefined,
+                  workspaceId: staleAnchor ? staleRecoveryWorkspaceId : undefined,
                   requireMeasuredTerminalScope: staleAnchor,
                   cwd: typeof data.cwd === 'string' ? data.cwd : undefined,
                 });

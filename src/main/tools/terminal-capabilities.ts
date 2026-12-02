@@ -1294,17 +1294,28 @@ async function removeMintedProjectOf(
  * pane's cwd (canonical key, so case and junctions do not matter); with none requested any live
  * pane of the tab fits.
  */
+function matchesOwnOwnerKey(rowOwnerKey: string | undefined, ownerKeys: string | ReadonlySet<string>): boolean {
+  if (!rowOwnerKey) return false;
+  return typeof ownerKeys === 'string' ? rowOwnerKey === ownerKeys : ownerKeys.has(rowOwnerKey);
+}
+
+function ownAgentOwnerKeys(scope: Extract<TerminalCallerScope, { bound: true }>, primaryOwnerKey: string): ReadonlySet<string> {
+  const keys = new Set<string>([primaryOwnerKey, agentTerminalOwnerKey(`home:${scope.homeId}`)]);
+  if (scope.tabId) keys.add(agentTerminalOwnerKey(scope.tabId));
+  return keys;
+}
+
 function findReusableOwnTerminal(
   terminal: TerminalManager,
   scope: Extract<TerminalCallerScope, { bound: true }>,
-  agentOwnerKey: string,
+  agentOwnerKeys: string | ReadonlySet<string>,
   requestedCwd: string | undefined
 ): SessionSummary | undefined {
   const wantedFolder = typeof requestedCwd === 'string' && requestedCwd.trim()
     ? canonicalFolderKey(requestedCwd.trim())
     : undefined;
   for (const row of terminal.listSessions(true)) {
-    if (row.ownerKey !== agentOwnerKey) continue;
+    if (!matchesOwnOwnerKey(row.ownerKey, agentOwnerKeys)) continue;
     if (row.state === 'exited' || row.state === 'closed') continue;
     if (wantedFolder !== undefined && canonicalFolderKey(row.cwd) !== wantedFolder) continue;
     if (!scope.ownership.isHomeSplit(scope.homeId, row.id)) continue;
@@ -1317,11 +1328,11 @@ function findReusableOwnTerminal(
 function liveOwnPanes(
   terminal: TerminalManager,
   scope: Extract<TerminalCallerScope, { bound: true }>,
-  agentOwnerKey: string
+  agentOwnerKeys: string | ReadonlySet<string>
 ): SessionSummary[] {
   return terminal.listSessions(true).filter(
     (row) =>
-      row.ownerKey === agentOwnerKey &&
+      matchesOwnOwnerKey(row.ownerKey, agentOwnerKeys) &&
       row.state !== 'exited' &&
       row.state !== 'closed' &&
       row.state !== 'sleeping' &&
@@ -1342,7 +1353,7 @@ function liveOwnPanes(
 async function findIdleOwnTerminal(
   terminal: TerminalManager,
   scope: Extract<TerminalCallerScope, { bound: true }>,
-  agentOwnerKey: string,
+  agentOwnerKeys: string | ReadonlySet<string>,
   requestedCwd: string | undefined,
   claimedUntil: Map<string, number>,
   readProcesses: () => Promise<readonly ProcessPidPair[] | null>
@@ -1351,7 +1362,7 @@ async function findIdleOwnTerminal(
   const folder = typeof requestedCwd === 'string' && requestedCwd.trim() ? requestedCwd.trim() : rows.find((row) => row.id === scope.homeId)?.cwd;
   const wantedFolder = folder ? canonicalFolderKey(folder) : undefined;
   const now = Date.now();
-  const candidates = liveOwnPanes(terminal, scope, agentOwnerKey).filter((row) => {
+  const candidates = liveOwnPanes(terminal, scope, agentOwnerKeys).filter((row) => {
     const until = claimedUntil.get(row.id);
     if (until !== undefined && until <= now) claimedUntil.delete(row.id);
     else if (until !== undefined) return false;
@@ -1459,8 +1470,10 @@ export function registerTerminalCapabilities(
       const homeId = String(payload.homeId ?? '');
       const tabId = String(payload.tabId ?? '');
       const agentOwnerKey = String(payload.agentOwnerKey ?? agentTerminalOwnerKey(tabId || undefined));
-      if (ownership && tabId && !ownership.tabAffiliation(tabId).live) {
-        throw new Error(`Target tab "${tabId}" is no longer live`);
+      const homeRow = homeId ? terminal.listSessions(true).find((row) => row.id === homeId) : undefined;
+      const homeLive = Boolean(homeRow && homeRow.state !== 'exited' && homeRow.state !== 'closed');
+      if (ownership && tabId && !ownership.tabAffiliation(tabId).live && !homeLive) {
+        throw new Error(`Target tab "${tabId}" and home terminal "${homeId}" are no longer live`);
       }
       const liveHeld = terminal.listSessions(true).filter(
         (row) =>
@@ -2338,13 +2351,17 @@ export function registerTerminalCapabilities(
           `terminal.create always adds a split under your own terminal "${scope.homeId}"; parent "${params.parentId}" is not it. Omit parentId`
         );
       }
-      // A dead bound tab is refused before a pane exists: the pane is held by its tab's agent key,
-      // and a tab that is gone holds nothing, so the PTY would outlive the call as an orphan.
+      // Split panes live under the caller's home terminal (torn down with it).
+      // When the bound browser tab is live, file the pane under its tab owner key;
+      // when the browser tab was closed, anchor to the still-live home terminal so
+      // `requiresBrowserTarget: false` holds without ever minting an orphan PTY.
       const affiliation = scope.ownership.tabAffiliation(scope.tabId);
-      if (!affiliation.live) {
+      const homeRow = terminal.listSessions(true).find((row) => row.id === scope.homeId);
+      const homeLive = Boolean(homeRow && homeRow.state !== 'closed' && homeRow.state !== 'exited');
+      if (!affiliation.live && !homeLive) {
         throw new CapabilityError(
           'TARGET_STALE',
-          `Target tab "${scope.tabId}" is not owned by any live window, so repeating the same call cannot succeed. Call anti.browser.tabs.list, then anti.browser.rebind_target with a live tabId. ${SHARE_TAB_GUIDANCE}`,
+          `Target tab "${scope.tabId}" is not owned by any live window and home terminal "${scope.homeId}" is no longer live. Call anti.browser.tabs.list, then anti.browser.rebind_target with a live tabId. ${SHARE_TAB_GUIDANCE}`,
           {
             tabId: scope.tabId,
             cause: 'unowned' satisfies TargetStaleCause,
@@ -2356,7 +2373,10 @@ export function registerTerminalCapabilities(
         );
       }
       // The pane is filed under the caller's own agent key, never the user's or a project window's.
-      const agentOwnerKey = agentTerminalOwnerKey(scope.tabId);
+      const agentOwnerKey = affiliation.live
+        ? agentTerminalOwnerKey(scope.tabId)
+        : agentTerminalOwnerKey(`home:${scope.homeId}`);
+      const ownKeys = ownAgentOwnerKeys(scope, agentOwnerKey);
       // A pane handed out waits for its holder's first write before it can be handed out again.
       const claim = (paneId: string): void => {
         claimedUntil.set(paneId, Date.now() + PANE_CLAIM_AFTER_CREATE_MS);
@@ -2364,13 +2384,13 @@ export function registerTerminalCapabilities(
       if (params.reuse === true) {
         // Explicit and unverified: the caller vouches that the pane is idle. A different folder or a pane
         // that has exited still mints a fresh one.
-        const reusable = findReusableOwnTerminal(terminal, scope, agentOwnerKey, params.cwd);
+        const reusable = findReusableOwnTerminal(terminal, scope, ownKeys, params.cwd);
         if (reusable) {
           claim(reusable.id);
           return { sessionId: reusable.id, ownerBound: true, reused: true, cwd: reusable.cwd };
         }
       } else if (params.reuse !== false) {
-        const idle = await findIdleOwnTerminal(terminal, scope, agentOwnerKey, params.cwd, claimedUntil, readProcesses);
+        const idle = await findIdleOwnTerminal(terminal, scope, ownKeys, params.cwd, claimedUntil, readProcesses);
         if (idle) {
           claim(idle.id);
           // `cwd` is the folder the pane was minted in: a `cd` typed since then is not in the record.
@@ -2383,7 +2403,7 @@ export function registerTerminalCapabilities(
           };
         }
       }
-      const held = liveOwnPanes(terminal, scope, agentOwnerKey);
+      const held = liveOwnPanes(terminal, scope, ownKeys);
       const splitKind: SpawnWorkerKind = params.workerKind ?? 'shell';
       if (held.length >= maxAgentPanes) {
         const heldIds = held.map((row) => row.id);
