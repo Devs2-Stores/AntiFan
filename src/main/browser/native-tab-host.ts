@@ -7960,7 +7960,7 @@ export class NativeTabHost extends EventEmitter {
         (sid) => registry.workerOf(sid)?.leaderId === closingId,
       );
       if (!successor) return;
-      for (const [senderId, selected] of Array.from(this.windowSelectedSession.entries())) {
+      for (const [senderId, selected] of Array.from(this.windowSelectedSession?.entries() ?? [])) {
         if (selected === closingId) this.rememberWindowSession(senderId, successor);
       }
       if (tm.getActiveSessionId() === closingId) void Promise.resolve(tm.switchSession(successor)).catch(() => {});
