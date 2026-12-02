@@ -76,7 +76,16 @@ async function acquire() {
     for (let i = 0; i < slots; i++) {
       const file = path.join(slotDir, `slot-${i}.lock`);
       if (isStale(file)) {
-        try { fs.unlinkSync(file); reclaimed = true; } catch { /* raced */ }
+        // Rename first so only one waiter wins the reclaim. A waiter that lost the race may have
+        // renamed a slot someone just re-acquired: re-check the moved file and put a live one back.
+        const grave = `${file}.stale-${process.pid}-${Date.now()}`;
+        try { fs.renameSync(file, grave); } catch { continue; }
+        if (isStale(grave)) reclaimed = true;
+        else {
+          try { fs.linkSync(grave, file); } catch { /* slot path re-taken meanwhile */ }
+          busy++;
+        }
+        try { fs.unlinkSync(grave); } catch { /* ignore */ }
       } else busy++;
     }
     if (reclaimed) continue;
