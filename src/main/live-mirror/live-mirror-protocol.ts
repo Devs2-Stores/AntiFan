@@ -269,7 +269,7 @@ export function readCookie(header: string | undefined, name: string): string | n
 /** URL typed into the viewer's address bar: a bare host or search becomes a navigable URL. */
 export function normalizeTypedUrl(input: string): string {
   const s = input.trim();
-  if (/^[a-z][a-z0-9+.-]*:/i.test(s)) return s;
+  if (/^[a-z][a-z0-9+.-]*:(?!\d)/i.test(s)) return s;
   if (/^(localhost|\d{1,3}(\.\d{1,3}){3})(:\d+)?(\/|$)/i.test(s)) return `http://${s}`;
   if (!/\s/.test(s) && /^[^/]+\.[a-z]{2,}(:\d+)?(\/.*)?$/i.test(s)) return `https://${s}`;
   return `https://www.google.com/search?q=${encodeURIComponent(s)}`;

@@ -52,6 +52,7 @@ import { ThemeSourceMapper, isAuthoritativeSourceCandidate } from '../browser/th
 import { CssCascadeAnalyzer } from '../browser/css-cascade-analyzer';
 import { createThemeEvidenceEnvelope } from './theme-evidence-envelope';
 import { checkRouteIdentity, normalizeRoutePath } from '../verification/visual-capture';
+import { installActionGuards } from './action-effects';
 import { ReceiptStore } from '../session/receipt-store';
 import { VerificationCircuitBreaker } from '../verification/circuit-breaker';
 import { DEADLINES } from '../../shared/deadline-chain';
@@ -3872,6 +3873,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
               errorCode,
               errorMessage,
               errorReason,
+              timingsMs: { phaseMs: finalReport?.summary?.phaseMs ?? null, scannerMs: finalReport?.summary?.scannerMs ?? null },
               settle: settleSource
                 ? {
                     settleComplete: settleSource.settleComplete ?? null,
@@ -6703,6 +6705,9 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
       });
     },
   });
+
+  // The expectUrl pre-action guard and the per-action effects summary wrap the write capabilities registered above.
+  installActionGuards(catalogue, browser);
 }
 
 export function legacyContext(target: BrowserTarget, lease: CapabilityRequestContext['lease']): CapabilityRequestContext {

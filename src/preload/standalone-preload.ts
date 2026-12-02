@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, clipboard } from 'electron';
-import { AUTOMATION_CHANNELS, BRIDGE_CHANNELS, PROJECT_WINDOW_CHANNELS, TERMINAL_CHANNELS } from '../shared/contracts';
+import { AUTOMATION_CHANNELS, BRIDGE_CHANNELS, NOTIFICATION_CHANNELS, PROJECT_WINDOW_CHANNELS, TERMINAL_CHANNELS } from '../shared/contracts';
 import type {
   AutomationCreateIpcRequest,
   AutomationRunsIpcQuery,
@@ -7,6 +7,8 @@ import type {
   BridgeHealthReport,
   CapsuleBrief,
   CapsuleBriefResult,
+  DesktopNotificationConfig,
+  NotificationFocusTargetPayload,
   ProjectAppearanceRequest,
   ProjectAppearanceResult,
   ProjectOpenListResult,
@@ -184,6 +186,18 @@ const api = {
     ipcRenderer.invoke(AUTOMATION_CHANNELS.RUN_NOW, { id, withPrecheck: options?.withPrecheck === true }),
   automationRuns: (query?: AutomationRunsIpcQuery) =>
     ipcRenderer.invoke(AUTOMATION_CHANNELS.RUNS, query ?? {}),
+  // Desktop notification config & click-to-focus routing.
+  getNotificationConfig: (): Promise<{ ok: boolean; config?: DesktopNotificationConfig; message?: string }> =>
+    ipcRenderer.invoke(NOTIFICATION_CHANNELS.GET_CONFIG),
+  setNotificationConfig: (
+    patch: Partial<DesktopNotificationConfig>,
+  ): Promise<{ ok: boolean; config?: DesktopNotificationConfig; message?: string }> =>
+    ipcRenderer.invoke(NOTIFICATION_CHANNELS.SET_CONFIG, patch),
+  onNotificationFocusTarget: (cb: (payload: NotificationFocusTargetPayload) => void) => {
+    const handler = (_e: unknown, payload: NotificationFocusTargetPayload) => cb(payload);
+    ipcRenderer.on(NOTIFICATION_CHANNELS.FOCUS_TARGET, handler);
+    return () => ipcRenderer.removeListener(NOTIFICATION_CHANNELS.FOCUS_TARGET, handler);
+  },
   // A terminal's URL belongs to the project that owns the session, never to whichever window has
   // focus when the link handler runs.
   openTerminalLink: (sessionId: string, url: string) =>

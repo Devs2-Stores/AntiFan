@@ -633,6 +633,144 @@ export function buildSettleAnimationsScript(maxMs: number): string {
 })()`;
 }
 
+export interface StateMatrixSettleExpectation {
+  index: number;
+  kind: StateMatrixKind;
+  want: 'open' | 'closed';
+  /** Require dialog scroll-lock and focus-inside before exiting early on an open settle. */
+  requireDialogReady?: boolean;
+  /** Require focus returned to trigger before exiting early on a close settle. */
+  requireFocusReturned?: boolean;
+}
+
+/**
+ * Adaptive in-page settle after a trusted open/close input: awaits running finite CSS
+ * transitions/animations (ignoring AntiFan's own `__antifan_*` cursor/overlay) and exits early
+ * once the expected open/closed state holds with stable geometry/opacity across a paint turn.
+ * If the expected state is not yet reached, keeps polling until `settleMs` elapses (plus any
+ * finite transitions started before then, bounded by `maxAnimationSettleMs`), preserving the
+ * full wait for timer-driven or slow overlays.
+ */
+export function buildAdaptiveSettleScript(
+  settleMs: number,
+  maxAnimationSettleMs: number,
+  expect: StateMatrixSettleExpectation,
+): string {
+  const safeSettle = Math.max(0, Math.round(settleMs));
+  const safeAnim = Math.max(0, Math.round(maxAnimationSettleMs));
+  return `(async () => {
+  ${PAGE_HELPERS}
+  const SETTLE_MS = ${JSON.stringify(safeSettle)};
+  const MAX_ANIM_MS = ${JSON.stringify(safeAnim)};
+  const WANT = ${JSON.stringify(expect.want)};
+  const ALLOW_UNRESOLVED = ${JSON.stringify(expect.kind !== 'megamenu' && expect.kind !== 'dropdown')};
+  const REQUIRE_DIALOG_READY = ${JSON.stringify(expect.requireDialogReady === true)};
+  const REQUIRE_FOCUS_RETURNED = ${JSON.stringify(expect.requireFocusReturned === true)};
+  const MIN_OPACITY = ${JSON.stringify(STATE_MATRIX_LIMITS.minOpacity)};
+  const started = Date.now();
+  const settleUntil = started + SETTLE_MS;
+  const animUntil = settleUntil + MAX_ANIM_MS;
+  const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)));
+  const turn = (postMs) => Promise.race([
+    new Promise((r) => (typeof requestAnimationFrame === 'function' ? requestAnimationFrame(() => r()) : setTimeout(r, 16))),
+    sleep(50),
+  ]).then(() => sleep(postMs));
+  const finishing = (a) => {
+    try {
+      if (a.playState !== 'running' || !a.effect || typeof a.effect.getComputedTiming !== 'function') return false;
+      const target = a.effect.target;
+      if (target && typeof target.closest === 'function' && target.closest('[id^="__antifan_"]')) return false;
+      const t = a.effect.getComputedTiming();
+      if (!Number.isFinite(t.endTime)) return false;
+      const remaining = (t.endTime - (Number(a.currentTime) || 0)) / Math.abs(a.playbackRate || 1);
+      return remaining <= animUntil - Date.now();
+    } catch (e) { return false; }
+  };
+  const runningNow = () => (typeof document.getAnimations === 'function' ? document.getAnimations() : []).filter(finishing);
+  const BACKDROP = /backdrop|overlay|overplay|scrim|mask|shade|dimmer/i;
+  const resolveOpenPanel = () => {
+    let panel = document.querySelector('${smPanelSelector(expect.index)}');
+    if (panel && !isOpen(panel)) {
+      const inner = panel.querySelector('[role="dialog"], [aria-modal="true"], [class*="__panel"], [class*="-panel"], [class*="__content"], [class*="-content"], [class*="__inner"], [class*="drawer"], [class*="modal"]');
+      if (inner && isOpen(inner)) panel = inner;
+    }
+    if (!panel || (!isOpen(panel) && ALLOW_UNRESOLVED)) {
+      const layers = Array.from(document.querySelectorAll(LAYER_SELECTOR))
+        .filter((el) => !el.closest(PREVIEW_CHROME) && !el.closest('[' + PREOPEN + ']') && isOpen(el))
+        .filter((el) => { const cs = getComputedStyle(el); return cs.position === 'fixed' || cs.position === 'absolute' || el.getAttribute('role') === 'dialog' || el.getAttribute('aria-modal') === 'true' || el.tagName === 'DIALOG'; });
+      const scrim = (el) => BACKDROP.test(typeof el.className === 'string' ? el.className : '') && el.getAttribute('role') !== 'dialog' && el.getAttribute('aria-modal') !== 'true' && el.tagName !== 'DIALOG' && !el.querySelector(CLOSE_CONTROL);
+      const candidates = layers.filter((el) => !scrim(el));
+      const outermost = candidates.filter((el) => !candidates.some((other) => other !== el && other.contains(el)));
+      const active = document.activeElement;
+      const score = (el) => {
+        const b = el.getBoundingClientRect();
+        return (active && active !== document.body && el.contains(active) ? 4e8 : 0) + (el.querySelector(CLOSE_CONTROL) ? 2e8 : 0) + b.width * b.height;
+      };
+      outermost.sort((a, b) => score(b) - score(a));
+      if (outermost.length) panel = outermost[0];
+    }
+    return panel && isOpen(panel) ? panel : null;
+  };
+  const readState = () => {
+    if (WANT === 'open') {
+      const panel = resolveOpenPanel();
+      if (!panel) return { ready: false, sig: null };
+      const op = effectiveOpacity(panel);
+      if (op < MIN_OPACITY) return { ready: false, sig: null };
+      if (REQUIRE_DIALOG_READY) {
+        const active = document.activeElement;
+        const focusInside = !!(active && active !== document.body && panel.contains(active));
+        if (!scrollLocked() || !focusInside) return { ready: false, sig: null };
+      }
+      const r = panel.getBoundingClientRect();
+      return {
+        ready: true,
+        sig: Math.round(r.left) + ',' + Math.round(r.top) + ',' + Math.round(r.width) + ',' + Math.round(r.height) + ',' + Math.round(op * 100),
+      };
+    }
+    const panel = document.querySelector('${smPanelSelector(expect.index)}');
+    const trigger = document.querySelector('${smTriggerSelector(expect.index)}');
+    const rest = window.__antifanStateMatrixRest || { scrollLocked: false };
+    const closed = !panel || !isOpen(panel);
+    const bodyRestored = !scrollLocked() || rest.scrollLocked;
+    const active = document.activeElement;
+    const focusReturned = !REQUIRE_FOCUS_RETURNED || !!(trigger && active && (active === trigger || trigger.contains(active)));
+    const ready = closed && bodyRestored && focusReturned;
+    return { ready, sig: ready ? 'closed' : null };
+  };
+
+  await turn(16);
+  let waited = 0;
+  let lastReadySig = null;
+  while (Date.now() < animUntil) {
+    const running = runningNow();
+    if (running.length) {
+      waited += running.length;
+      await Promise.race([Promise.allSettled(running.map((a) => a.finished)), sleep(Math.max(0, animUntil - Date.now()))]);
+      const afterAnim = readState();
+      lastReadySig = afterAnim.ready ? afterAnim.sig : null;
+      await turn(25);
+      continue;
+    }
+    const st = readState();
+    if (st.ready) {
+      if (lastReadySig !== null && lastReadySig === st.sig) {
+        return { settled: true, earlyExit: true, waited, elapsedMs: Date.now() - started };
+      }
+      lastReadySig = st.sig;
+      await turn(25);
+      continue;
+    }
+    lastReadySig = null;
+    if (Date.now() >= settleUntil) {
+      return { settled: true, earlyExit: false, waited, elapsedMs: Date.now() - started };
+    }
+    await sleep(Math.min(35, Math.max(1, settleUntil - Date.now())));
+  }
+  return { settled: false, earlyExit: false, waited, running: runningNow().length, elapsedMs: Date.now() - started };
+})()`;
+}
+
 /** Measure the open state; also resolves (and tags) the panel when discovery could not. */
 export function buildMeasureOpenScript(index: number, kind: StateMatrixKind, closeSelector: string | null): string {
   const minSize = STATE_MATRIX_LIMITS.minPanelPx[kind];
@@ -1057,8 +1195,18 @@ export async function runStateMatrix(deps: StateMatrixDeps, options: StateMatrix
   let stuck = false;
   const cache = options.reuseCached === true ? deps.cache : undefined;
   const cacheStats = { reused: 0, stored: 0 };
-  // After every input: the caller's settle time, then until the transitions it started finish.
-  const settle = async (): Promise<void> => {
+  // After every input: adaptively settle in-page (exiting early once transitions finish and the
+  // expected state is stable across a paint turn), falling back to a fixed wait + animation settle
+  // when no expectation is supplied or the host double does not execute the adaptive script.
+  const settle = async (expect?: StateMatrixSettleExpectation): Promise<void> => {
+    if (expect) {
+      try {
+        const settled = (await deps.evalJs(buildAdaptiveSettleScript(settleMs, STATE_MATRIX_LIMITS.maxAnimationSettleMs, expect))) as { settled?: boolean } | null;
+        if (settled && typeof settled.settled === 'boolean') return;
+      } catch {
+        // Fall back to the plain wait + animation settle below.
+      }
+    }
     await deps.wait(settleMs);
     try {
       await deps.evalJs(buildSettleAnimationsScript(STATE_MATRIX_LIMITS.maxAnimationSettleMs));
@@ -1166,7 +1314,7 @@ export async function runStateMatrix(deps: StateMatrixDeps, options: StateMatrix
       const retryEscape = async (): Promise<{ closed: boolean; bodyRestored: boolean; focusReturned: boolean }> => {
         const retryStartedAt = now();
         await pressEscape();
-        await settle();
+        await settle({ index: t.index, kind: t.kind, want: 'closed', requireFocusReturned: t.kind === 'modal' || t.kind === 'drawer' });
         return measureClosedPolled(t.index, retryStartedAt);
       };
       const escapeFlaky = (): void => {
@@ -1175,12 +1323,13 @@ export async function runStateMatrix(deps: StateMatrixDeps, options: StateMatrix
       const triggerStartedAt = now();
       const timing = { openMs: 0, measureOpenMs: 0, closesMs: 0, totalMs: 0 };
       const open = async (): Promise<boolean> => {
+        const isInitialOpen = firstOpen;
         await deps.evalJs(buildPrepareScript(t.index, firstOpen));
         firstOpen = false;
         const menuLike = t.kind === 'dropdown' || t.kind === 'megamenu';
         if (menuLike) {
           await deps.hover(smTriggerSelector(t.index));
-          await settle();
+          await settle({ index: t.index, kind: t.kind, want: 'open', requireDialogReady: false });
           const probe = (await deps.evalJs(buildMeasureOpenScript(t.index, t.kind, t.closeSelector))) as StateMatrixOpenMeasurement;
           if (probe && probe.opened) return true;
         }
@@ -1189,7 +1338,7 @@ export async function runStateMatrix(deps: StateMatrixDeps, options: StateMatrix
           fail('TRIGGER_NOT_ACTIONABLE', `Trusted click on ${t.trigger} was refused: ${clicked.error || 'not actionable'}`);
           return false;
         }
-        await settle();
+        await settle({ index: t.index, kind: t.kind, want: 'open', requireDialogReady: isInitialOpen && !menuLike });
         return true;
       };
 
@@ -1306,7 +1455,7 @@ export async function runStateMatrix(deps: StateMatrixDeps, options: StateMatrix
 
       let isOpenNow = true;
       const measureClose = async (method: StateMatrixCloseAttemptMethod): Promise<StateMatrixCloseAttempt> => {
-        await settle();
+        await settle({ index: t.index, kind: t.kind, want: 'closed', requireFocusReturned: false });
         let reading = await measureClosedPolled(t.index);
         if (method === 'escape' && !reading.closed) {
           reading = await retryEscape();
@@ -1365,7 +1514,7 @@ export async function runStateMatrix(deps: StateMatrixDeps, options: StateMatrix
           const clicked = await safeClickAt(m.backdropPoint.x, m.backdropPoint.y);
           if (!clicked.ok) { attempt.skipped = clicked.skipped; result.closes.push(attempt); continue; }
         }
-        await settle();
+        await settle({ index: t.index, kind: t.kind, want: 'closed', requireFocusReturned: dialogLike });
         let reading = await measureClosedPolled(t.index);
         if (method === 'escape' && !reading.closed) {
           reading = await retryEscape();
@@ -1397,7 +1546,7 @@ export async function runStateMatrix(deps: StateMatrixDeps, options: StateMatrix
         let recovered = false;
         for (const recover of recoveries) {
           await recover();
-          await settle();
+          await settle({ index: t.index, kind: t.kind, want: 'closed', requireFocusReturned: false });
           const after = await measureClosedPolled(t.index);
           if (after.closed) { recovered = true; break; }
         }

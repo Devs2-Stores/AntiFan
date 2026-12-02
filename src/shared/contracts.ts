@@ -1274,6 +1274,32 @@ export interface AutomationRunsIpcQuery {
   limit?: number;
 }
 
+export const NOTIFICATION_CHANNELS = {
+  GET_CONFIG: 'antifan:notifications:get-config',
+  SET_CONFIG: 'antifan:notifications:set-config',
+  FOCUS_TARGET: 'antifan:notifications:focus-target',
+} as const;
+
+export interface DesktopNotificationConfig {
+  enabled: boolean;
+  onNeedsInput: boolean;
+  onWorkerDone: boolean;
+  onAutomationFailed: boolean;
+  onRamGateQueued: boolean;
+  suppressWhenFocused: boolean;
+  sound: boolean;
+  cooldownMs: number;
+}
+
+export interface NotificationFocusTargetPayload {
+  kind: 'terminal' | 'automations' | 'tab' | 'project';
+  terminalSessionId?: string;
+  projectId?: string;
+  tabId?: string;
+  automationId?: string;
+  jobName?: string;
+}
+
 export type {
   ClientInvocationIntent,
   MainResolvedAuthority,

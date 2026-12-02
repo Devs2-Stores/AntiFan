@@ -65,6 +65,36 @@ test('a scan that never scrolls returns its reading synchronously', () => {
   }
 });
 
+test('hover contrast caches cross-origin stylesheets per document across scoped scans', async () => {
+  const JSDOM = loadJsdom();
+  const dom = new JSDOM('<!doctype html><html lang="vi"><body><div id="p"><a href="/a">Xem</a></div></body></html>', { runScripts: 'outside-only' });
+  const w = dom.window as unknown as Record<string, unknown>;
+  let fetches = 0;
+  w.fetch = async () => {
+    fetches += 1;
+    return { ok: true, text: async () => 'a:hover { color: #111; }' };
+  };
+  w.CSSStyleSheet = class FakeSheet {
+    cssRules: unknown[] = [];
+    replaceSync() { this.cssRules = []; }
+  };
+  Object.defineProperty(dom.window.document, 'styleSheets', {
+    value: [{
+      href: 'https://cdn.example.test/theme.css',
+      get cssRules() { throw new Error('SecurityError'); },
+    }],
+    configurable: true,
+  });
+  const script = VisualQualityScanner.getBrowserScanScript({ scopeSelector: '#p', skipFloating: true });
+  const first = await dom.window.eval(script);
+  assert.equal(VisualQualityScanner.normalize(first).measured, true);
+  assert.equal(fetches, 1, 'first scan fetches the cross-origin stylesheet once');
+  const second = dom.window.eval(script) as { then?: unknown };
+  assert.notEqual(typeof second.then, 'function', 'second scan hits the document sheet cache synchronously');
+  assert.equal(VisualQualityScanner.normalize(second).measured, true);
+  assert.equal(fetches, 1, 'second scan reuses the cached stylesheet without refetching');
+});
+
 // Real browser pass over the kit pages: a 16px swatch whose ::before reaches 24px passes, a 16px
 // target without a hit area does not.
 test('tap target hit area: pseudo-element hit area counts (Electron probe)', (t) => {

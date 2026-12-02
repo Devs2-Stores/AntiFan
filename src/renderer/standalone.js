@@ -12010,3 +12010,49 @@ window.addEventListener('keydown', (e) => {
     closeAutomationHistoryDrawer();
   }
 });
+
+// --- Desktop Notification toggle & click-to-focus routing ---
+(() => {
+  const toggleBtn = document.getElementById('btnNotificationsToggle');
+  let notifEnabled = true;
+
+  function renderNotifToggle(enabled) {
+    notifEnabled = enabled !== false;
+    if (!toggleBtn) return;
+    toggleBtn.setAttribute('aria-pressed', notifEnabled ? 'true' : 'false');
+    toggleBtn.classList.toggle('is-active', notifEnabled);
+    toggleBtn.style.opacity = notifEnabled ? '' : '0.45';
+    toggleBtn.title = notifEnabled
+      ? 'Thông báo Windows: Đang bật (bấm để tắt)'
+      : 'Thông báo Windows: Đang tắt (bấm để bật)';
+  }
+
+  if (toggleBtn && typeof api?.getNotificationConfig === 'function') {
+    void api.getNotificationConfig().then((res) => {
+      if (res && res.ok && res.config) renderNotifToggle(res.config.enabled);
+    }).catch(() => {});
+
+    toggleBtn.addEventListener('click', () => {
+      if (typeof api?.setNotificationConfig !== 'function') return;
+      const next = !notifEnabled;
+      renderNotifToggle(next);
+      void api.setNotificationConfig({ enabled: next }).then((res) => {
+        if (res && res.ok && res.config) renderNotifToggle(res.config.enabled);
+      }).catch(() => {});
+    });
+  }
+
+  if (typeof api?.onNotificationFocusTarget === 'function') {
+    api.onNotificationFocusTarget((payload) => {
+      if (!payload || typeof payload !== 'object') return;
+      if (payload.kind === 'automations') {
+        openAutomationsTab();
+        return;
+      }
+      if (payload.kind === 'terminal' && typeof payload.terminalSessionId === 'string' && payload.terminalSessionId) {
+        if (automationsTabOpen) closeAutomationsTab(true);
+        focusTerminalFromBoard(payload.terminalSessionId);
+      }
+    });
+  }
+})();
