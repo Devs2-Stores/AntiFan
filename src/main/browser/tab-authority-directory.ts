@@ -98,10 +98,20 @@ export class TabAuthorityDirectory {
    * refused to every caller for as long as its shell runs. `agent:unbound` names no tab, so only
    * an affinity can hold it.
    */
-  public agentHoldsTerminal(terminalId: string, ownerKey: string | undefined): boolean {
+  public agentHoldsTerminal(
+    terminalId: string,
+    ownerKey: string | undefined,
+    isLiveTerminal?: (id: string) => boolean
+  ): boolean {
     if (this.terminalHasLiveAgentAffinity(terminalId)) return true;
     const owner = parseOwnerKey(ownerKey ?? '');
-    return owner.kind === 'agent' && owner.tabId !== 'unbound' && this.hostForTab(owner.tabId) !== undefined;
+    if (owner.kind !== 'agent' || owner.tabId === 'unbound') return false;
+    if (owner.tabId.startsWith('home:')) {
+      const homeId = owner.tabId.slice('home:'.length);
+      if (!homeId) return false;
+      return isLiveTerminal ? isLiveTerminal(homeId) : true;
+    }
+    return this.hostForTab(owner.tabId) !== undefined;
   }
 
   /**

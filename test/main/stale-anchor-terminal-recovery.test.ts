@@ -8,6 +8,7 @@ import { registerTerminalCapabilities, type TerminalOwnershipPort } from '../../
 import type { TerminalManager, SessionSummary } from '../../src/main/browser/terminal-manager';
 import { CapabilityError, issueRuntimeLease, makeControlPlaneId } from '../../src/shared/control-plane-contracts';
 import { BridgeServer } from '../../src/main/bridge/bridge-server';
+import { TabAuthorityDirectory } from '../../src/main/browser/tab-authority-directory';
 import type { NativeTabHost } from '../../src/main/browser/native-tab-host';
 import { ControlPlaneRuntime } from '../../src/main/control-plane/control-plane-runtime';
 
@@ -187,5 +188,26 @@ describe('terminal.create and pairing recovery when browser anchor tab is dead',
       runtime?.runs.attachments.dispose();
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  it('recognizes agent:home:<homeId> splits as agent-held while the home terminal is live and releases once closed', () => {
+    const dir = new TabAuthorityDirectory();
+    const live = new Set(['terminal-home']);
+    assert.equal(
+      dir.agentHoldsTerminal('split-1', 'agent:home:terminal-home', (id) => live.has(id)),
+      true,
+      'home-anchored agent split must stay protected while home terminal is live'
+    );
+    live.delete('terminal-home');
+    assert.equal(
+      dir.agentHoldsTerminal('split-1', 'agent:home:terminal-home', (id) => live.has(id)),
+      false,
+      'once home terminal closes, agentHoldsTerminal releases the stale home-anchored split'
+    );
+    assert.equal(
+      dir.agentHoldsTerminal('split-1', 'agent:home:terminal-home'),
+      true,
+      'without an explicit liveness probe, home-anchored agent splits fail closed as held'
+    );
   });
 });

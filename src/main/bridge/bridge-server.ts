@@ -1300,7 +1300,9 @@ export class BridgeServer {
               const suppliedProjectId = typeof data.projectId === 'string' ? data.projectId.trim() : undefined;
               const suppliedWorkspaceId = typeof data.workspaceId === 'string' ? data.workspaceId.trim() : undefined;
               const staleAnchor = Boolean(suppliedTabId && !this.hostTabExists(suppliedTabId, this.hostForRpcTab(suppliedTabId)));
-              const blankScopeSupplied = (typeof data.projectId === 'string' && !suppliedProjectId) || (typeof data.workspaceId === 'string' && !suppliedWorkspaceId);
+              const blankScopeSupplied =
+                (Object.prototype.hasOwnProperty.call(data, 'projectId') && data.projectId !== undefined && !suppliedProjectId) ||
+                (Object.prototype.hasOwnProperty.call(data, 'workspaceId') && data.workspaceId !== undefined && !suppliedWorkspaceId);
               // Resolve the terminal's measured project scope before judging a stale anchor:
               // a live terminal already anchors the caller's project/workspace when the caller
               // omitted projectId/workspaceId on re-pair (explicit blank strings stay refused).
@@ -1350,7 +1352,6 @@ export class BridgeServer {
                 if (!retriable) throw scopeError;
                 measuredWorkspace = this.controlPlaneRuntime?.resolveBrowserSessionWorkspace({
                   originTerminalSessionId: terminalSessionId,
-                  cwd: typeof data.cwd === 'string' ? data.cwd : undefined,
                 });
               }
               const projectId = measuredWorkspace?.projectId || binding?.projectId || 'default-project';

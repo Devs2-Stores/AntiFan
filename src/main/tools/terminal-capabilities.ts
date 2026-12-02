@@ -1472,12 +1472,15 @@ export function registerTerminalCapabilities(
       const agentOwnerKey = String(payload.agentOwnerKey ?? agentTerminalOwnerKey(tabId || undefined));
       const homeRow = homeId ? terminal.listSessions(true).find((row) => row.id === homeId) : undefined;
       const homeLive = Boolean(homeRow && homeRow.state !== 'exited' && homeRow.state !== 'closed');
-      if (ownership && tabId && !ownership.tabAffiliation(tabId).live && !homeLive) {
+      if (ownership && (!tabId || !ownership.tabAffiliation(tabId).live) && !homeLive) {
         throw new Error(`Target tab "${tabId}" and home terminal "${homeId}" are no longer live`);
       }
+      const ownKeys = new Set<string>([agentOwnerKey]);
+      if (homeId) ownKeys.add(agentTerminalOwnerKey(`home:${homeId}`));
+      if (tabId) ownKeys.add(agentTerminalOwnerKey(tabId));
       const liveHeld = terminal.listSessions(true).filter(
         (row) =>
-          row.ownerKey === agentOwnerKey &&
+          matchesOwnOwnerKey(row.ownerKey, ownKeys) &&
           row.state !== 'exited' &&
           row.state !== 'closed' &&
           row.state !== 'sleeping' &&

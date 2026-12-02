@@ -745,7 +745,11 @@ let bootstrapShell: ProjectWindowShell | null = null;
 const tabAuthorities = new TabAuthorityDirectory();
 /** Whether an agent still holds a terminal; see `TabAuthorityDirectory.agentHoldsTerminal`. */
 function agentHoldsTerminal(terminalId: string): boolean {
-  return tabAuthorities.agentHoldsTerminal(terminalId, TerminalManager.getInstance().sessionOwnerKey(terminalId));
+  const tm = TerminalManager.getInstance();
+  return tabAuthorities.agentHoldsTerminal(terminalId, tm.sessionOwnerKey(terminalId), (id) => {
+    const row = tm.getSession(id);
+    return Boolean(row && row.state !== 'closed' && row.state !== 'exited');
+  });
 }
 /**
  * Tab→host routing with the dead-binding degrade contract: an explicit id no live
