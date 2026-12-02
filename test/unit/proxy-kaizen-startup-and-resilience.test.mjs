@@ -497,7 +497,7 @@ test('anti.agent.file_upload rejects empty/non-array filePaths with filePaths: s
 
   for (const badArgs of [
     { refOrSelector: '#input' },
-    { refOrSelector: '#input', filePaths: 'C:/tmp/a.png' },
+    { refOrSelector: '#input', filePaths: 123 },
     { refOrSelector: '#input', filePaths: [] },
     { refOrSelector: '#input', filePaths: [''] },
   ]) {

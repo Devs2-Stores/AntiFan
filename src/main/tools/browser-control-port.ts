@@ -495,7 +495,7 @@ export interface BrowserHostPort {
   /** Newest-last short descriptions (`tag#id.class`, at most 8) of the page mutations that moved the tab's mutation revision. */
   getMutationSamples?(tabId?: string): string[];
   bumpMutationRevision?(tabId?: string): number;
-  uploadFileInput?(params: { refOrSelector: string; filePaths: string[]; workspaceRoot?: string; viaFileChooser?: boolean; tabId?: string; paneId?: 'desktop' | 'mobile' }): Promise<{ success: boolean; uploadedCount: number; reason?: string }>;
+  uploadFileInput?(params: { refOrSelector: string; filePaths: string[]; workspaceRoot?: string; workspaceRootAuthoritative?: boolean; viaFileChooser?: boolean; tabId?: string; paneId?: 'desktop' | 'mobile' }): Promise<{ success: boolean; uploadedCount: number; reason?: string }>;
   dropFiles?(params: { refOrSelector: string; filePaths: string[]; tabId?: string; paneId?: 'desktop' | 'mobile' }): Promise<{ success: boolean; droppedCount: number; reason?: string }>;
   /**
    * Bounded interpolated pointer drag for slider/range controls. A press and
@@ -6927,7 +6927,7 @@ export class BrowserControlPort {
     }
   }
 
-  async uploadFileInput(params: { refOrSelector: string; filePaths: string[]; workspaceRoot?: string; viaFileChooser?: boolean; tabId?: string; paneId?: 'desktop' | 'mobile' }, target?: BrowserTarget, signal?: AbortSignal): Promise<{ success: boolean; uploadedCount: number; reason?: string } & DocumentGenerationRebase> {
+  async uploadFileInput(params: { refOrSelector: string; filePaths: string[]; workspaceRoot?: string; workspaceRootAuthoritative?: boolean; viaFileChooser?: boolean; tabId?: string; paneId?: 'desktop' | 'mobile' }, target?: BrowserTarget, signal?: AbortSignal): Promise<{ success: boolean; uploadedCount: number; reason?: string } & DocumentGenerationRebase> {
     if (!this.host.uploadFileInput) throw new CapabilityError('CAPABILITY_NOT_FOUND', 'uploadFileInput is not supported by host');
     const fenced = this.rebaseUnlessSemanticRef(target, params);
     const effectiveTabId = this.resolveTargetTab(fenced.target, params.tabId, 'write', params as Record<string, unknown>);

@@ -276,15 +276,18 @@ export function validateAuthorizedWorkspaceRoot(
 
   if (!isAuthorized) {
     const rootsText = authorizedRoots.length > 0 ? authorizedRoots.join(', ') : '(none configured)';
+    const recovery =
+      'Omit workspaceRoot to use the tab\'s bound workspace (upload files themselves may live anywhere on disk once a workspace is bound), ' +
+      'pass a workspaceRoot inside one of the authorized roots above, or copy the file into one of those authorized workspace roots.';
     throw new CapabilityError(
       'OUTSIDE_WORKSPACE',
-      `Access denied: workspaceRoot "${candidateRoot}" is not within authorized project roots (${rootsText})`,
+      `Access denied: workspaceRoot "${candidateRoot}" is not within authorized project roots (${rootsText}). ${recovery}`,
       {
         workspaceRoot: candidateRoot,
         authorizedRoots: [...authorizedRoots],
         failedCheck: 'workspaceRoot',
         ...(typeof subject?.filePath === 'string' && subject.filePath ? { filePath: subject.filePath } : {}),
-        recovery: 'pass a workspaceRoot inside one of authorizedRoots, or omit workspaceRoot to use the bound workspace',
+        recovery,
       }
     );
   }

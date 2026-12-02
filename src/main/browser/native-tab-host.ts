@@ -15560,10 +15560,18 @@ export class NativeTabHost extends EventEmitter {
     return this.getDevToolsHost().evalJsInFrame(expression, frame, tabId, paneId, userGesture, timeoutMs);
   }
 
-  public async uploadFileInput(params: { refOrSelector: string; filePaths: string[]; workspaceRoot?: string; tabId?: string; paneId?: SplitPaneId; viaFileChooser?: boolean }): Promise<{ success: boolean; uploadedCount: number; reason?: string }> {
+  public async uploadFileInput(params: { refOrSelector: string; filePaths: string[]; workspaceRoot?: string; workspaceRootAuthoritative?: boolean; tabId?: string; paneId?: SplitPaneId; viaFileChooser?: boolean }): Promise<{ success: boolean; uploadedCount: number; reason?: string }> {
     const release = this.admitAgentAction('uploadFileInput', params.tabId);
     try {
-      return await this.getAutomationHost().uploadFileInput(params.refOrSelector, params.filePaths, params.tabId, params.paneId, params.workspaceRoot, params.viaFileChooser);
+      return await this.getAutomationHost().uploadFileInput({
+        refOrSelector: params.refOrSelector,
+        filePaths: params.filePaths,
+        tabId: params.tabId,
+        paneId: params.paneId,
+        workspaceRoot: params.workspaceRoot,
+        workspaceRootAuthoritative: params.workspaceRootAuthoritative,
+        viaFileChooser: params.viaFileChooser,
+      });
     } finally {
       release();
     }

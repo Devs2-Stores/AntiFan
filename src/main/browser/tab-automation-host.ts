@@ -290,6 +290,8 @@ export interface TabAutomationContext {
   getLastNavigationFailure?: (tabId: string) => { cause: string; message: string; timedOut: boolean } | undefined;
 }
 
+const UPLOAD_CONTROL_CHAR_RE = /[\x00-\x1f]/;
+
 /**
  * Resolves one upload file to its real path. The tab must still be bound to an
  * existing workspace, but the file itself may live anywhere on this machine: the
@@ -298,20 +300,39 @@ export interface TabAutomationContext {
  */
 function resolveUploadFilePath(rawFilePath: string, rawWorkspaceRoot: string): string {
   if (typeof rawFilePath !== 'string' || !rawFilePath.trim()) {
-    throw new CapabilityError('INVALID_ARGUMENT', 'File path must be a non-empty string');
+    throw new CapabilityError('INVALID_ARGUMENT', 'filePaths entry must be a non-empty string');
+  }
+  if (UPLOAD_CONTROL_CHAR_RE.test(rawFilePath)) {
+    throw new CapabilityError(
+      'INVALID_ARGUMENT',
+      'filePaths entry contains a control character (likely an unescaped Windows backslash such as \\t, \\n, \\r, \\b, or \\f). Use forward slashes (E:/...) or doubled backslashes (E:\\\\...).'
+    );
   }
   if (typeof rawWorkspaceRoot !== 'string' || !rawWorkspaceRoot.trim()) {
     throw new CapabilityError('WORKSPACE_UNBOUND', 'No authoritative workspace root bound to target tab');
   }
 
-  const absPath = path.resolve(rawFilePath);
-  const absRoot = path.resolve(rawWorkspaceRoot);
-
-  if (!fs.existsSync(absPath)) {
-    throw new CapabilityError('INVALID_ARGUMENT', `File does not exist on disk: ${rawFilePath}`);
+  let normalizedInput = rawFilePath.trim();
+  if (/^file:\/\//i.test(normalizedInput)) {
+    normalizedInput = normalizedInput.replace(/^file:\/\//i, '');
+    if (/^localhost\//i.test(normalizedInput)) normalizedInput = normalizedInput.slice('localhost'.length);
+    if (/^\/[a-zA-Z]:[\\/]/.test(normalizedInput)) normalizedInput = normalizedInput.slice(1);
+    try {
+      normalizedInput = decodeURIComponent(normalizedInput);
+    } catch {}
   }
+
+  const absRoot = path.resolve(rawWorkspaceRoot);
   if (!fs.existsSync(absRoot)) {
     throw new CapabilityError('WORKSPACE_UNBOUND', `Authoritative workspace root does not exist on disk: ${rawWorkspaceRoot}`);
+  }
+  const absPath = path.isAbsolute(normalizedInput)
+    ? path.resolve(normalizedInput)
+    : path.resolve(absRoot, normalizedInput);
+
+  if (!fs.existsSync(absPath)) {
+    const resolvedNote = absPath !== rawFilePath ? ` (resolved to ${absPath})` : '';
+    throw new CapabilityError('INVALID_ARGUMENT', `File does not exist on disk: ${rawFilePath}${resolvedNote}`);
   }
 
   const stat = fs.statSync(absPath);
@@ -2557,19 +2578,22 @@ export class TabAutomationHost {
   }
 
   public async uploadFileInput(
-    refOrSelectorOrOptions: string | { refOrSelector: string; filePaths: string[]; workspaceRoot?: string; tabId?: string; paneId?: SplitPaneId; viaFileChooser?: boolean },
-    filePathsParam?: string[],
+    refOrSelectorOrOptions: string | { refOrSelector: string; filePaths: string[] | string; workspaceRoot?: string; workspaceRootAuthoritative?: boolean; tabId?: string; paneId?: SplitPaneId; viaFileChooser?: boolean },
+    filePathsParam?: string[] | string,
     tabIdParam?: string,
     paneIdParam?: SplitPaneId,
     workspaceRootParam?: string,
-    viaFileChooserParam?: boolean
+    viaFileChooserParam?: boolean,
+    workspaceRootAuthoritativeParam?: boolean
   ): Promise<{ success: boolean; uploadedCount: number; reason?: string }> {
     const isOptionsObj = typeof refOrSelectorOrOptions === 'object' && refOrSelectorOrOptions !== null;
     const refOrSelector = isOptionsObj ? refOrSelectorOrOptions.refOrSelector : refOrSelectorOrOptions;
-    const filePaths = isOptionsObj ? refOrSelectorOrOptions.filePaths : filePathsParam;
+    const rawFilePaths = isOptionsObj ? refOrSelectorOrOptions.filePaths : filePathsParam;
+    const filePaths = typeof rawFilePaths === 'string' && rawFilePaths.trim() ? [rawFilePaths] : rawFilePaths;
     const tabId = isOptionsObj ? refOrSelectorOrOptions.tabId : tabIdParam;
     const paneId = isOptionsObj ? refOrSelectorOrOptions.paneId : paneIdParam;
     const explicitWorkspaceRoot = isOptionsObj ? refOrSelectorOrOptions.workspaceRoot : workspaceRootParam;
+    const workspaceRootAuthoritative = (isOptionsObj ? refOrSelectorOrOptions.workspaceRootAuthoritative : workspaceRootAuthoritativeParam) === true;
     const viaFileChooser = (isOptionsObj ? refOrSelectorOrOptions.viaFileChooser : viaFileChooserParam) === true;
 
     const targetId = this.resolveAutomationTargetId(tabId, 'uploadFileInput');
@@ -2577,12 +2601,29 @@ export class TabAutomationHost {
     if (!target) return { success: false, uploadedCount: 0, reason: 'Target tab not found' };
 
     if (!Array.isArray(filePaths) || filePaths.length === 0) {
-      return { success: false, uploadedCount: 0, reason: 'filePaths array is required and must not be empty' };
+      throw new CapabilityError(
+        'INVALID_ARGUMENT',
+        'filePaths is required and must be a non-empty path string or string[]. Example: {"refOrSelector":"#main","filePaths":["C:/path/to/file.txt"]}',
+        { invalid: ['filePaths'] }
+      );
     }
 
     let targetWorkspace = '';
     if (explicitWorkspaceRoot && typeof explicitWorkspaceRoot === 'string' && explicitWorkspaceRoot.trim()) {
-      targetWorkspace = validateAuthorizedWorkspaceRoot(explicitWorkspaceRoot.trim(), undefined, { filePath: typeof filePaths[0] === 'string' ? filePaths[0] : undefined });
+      const candidateRoot = explicitWorkspaceRoot.trim();
+      if (workspaceRootAuthoritative) {
+        const resolved = path.resolve(candidateRoot);
+        if (!fs.existsSync(resolved)) {
+          throw new CapabilityError('WORKSPACE_UNBOUND', `Authoritative workspace root does not exist on disk: ${candidateRoot}`);
+        }
+        const realCandidate = fs.realpathSync(resolved);
+        if (!fs.statSync(realCandidate).isDirectory()) {
+          throw new CapabilityError('INVALID_ARGUMENT', `Workspace root is not a directory: ${candidateRoot}`);
+        }
+        targetWorkspace = path.normalize(realCandidate);
+      } else {
+        targetWorkspace = validateAuthorizedWorkspaceRoot(candidateRoot, undefined, { filePath: typeof filePaths[0] === 'string' ? filePaths[0] : undefined });
+      }
     } else {
       const targetSessionId = this.ctx.getTabTerminalSession?.(targetId);
       const curTabUrl = target.state?.url || '';
@@ -2626,18 +2667,35 @@ export class TabAutomationHost {
         const curEpoch = this.ctx.getBrowserEpoch();
         const curGen = this.ctx.getSemanticDocumentGeneration(targetId, effectivePane);
         const curUrl = wc.getURL();
-        const desc = this.ctx.semanticRefRegistry.resolveRef(
-          {
-            tabId: targetId,
-            paneId: effectivePane,
-            browserEpoch: curEpoch,
-            documentGeneration: curGen,
-            documentUrl: curUrl,
-          },
-          normRef
-        );
+        let desc: SemanticElementDescriptor;
+        try {
+          desc = this.ctx.semanticRefRegistry.resolveRef(
+            {
+              tabId: targetId,
+              paneId: effectivePane,
+              browserEpoch: curEpoch,
+              documentGeneration: curGen,
+              documentUrl: curUrl,
+            },
+            normRef
+          );
+        } catch (err: unknown) {
+          if (err instanceof CapabilityError && (err.code === 'REF_NOT_FOUND' || err.code === 'REF_STALE')) {
+            const recovery = 'Call anti.inspect.snapshot to refresh @eN refs on the current page, or pass a CSS selector (e.g. input[type="file"]) or target the visible upload button with viaFileChooser: true.';
+            throw new CapabilityError(err.code, `${err.message}. ${recovery}`, {
+              ...(err.details || {}),
+              refOrSelector: targetRef,
+              recovery,
+            });
+          }
+          throw err;
+        }
         if (!desc) {
-          throw new CapabilityError('REF_NOT_FOUND', `Semantic reference not found: ${refOrSelector}`);
+          const recovery = 'Call anti.inspect.snapshot to refresh @eN refs on the current page, or pass a CSS selector (e.g. input[type="file"]).';
+          throw new CapabilityError('REF_NOT_FOUND', `Semantic reference not found: ${targetRef}. ${recovery}`, {
+            refOrSelector: targetRef,
+            recovery,
+          });
         }
         const evalParams: Record<string, unknown> = {
           expression: `(() => {
@@ -2730,7 +2788,14 @@ export class TabAutomationHost {
         return await this.uploadViaFileChooser(wc, resolvedObjectId, resolvedPaths, targetRef);
       }
       if (!resolvedNodeId || !resolvedObjectId) {
-        throw new CapabilityError('REF_NOT_FOUND', `Could not resolve target file input element: ${refOrSelector}`);
+        const recovery = isRef
+          ? 'Call anti.inspect.snapshot to refresh @eN refs (DOM may have re-rendered), or pass a CSS selector (e.g. input[type="file"]) or target the visible upload button with viaFileChooser: true.'
+          : 'Call anti.inspect.snapshot to inspect available elements/refs, verify the CSS selector, or target the visible upload button with viaFileChooser: true if the <input type="file"> is created on click.';
+        throw new CapabilityError(
+          'REF_NOT_FOUND',
+          `Could not resolve target file upload element '${targetRef}'. ${recovery}`,
+          { refOrSelector: targetRef, recovery }
+        );
       }
       await this.ctx.tabDevToolsHost.sendCdpCommand(wc, 'DOM.setFileInputFiles', {
         files: resolvedPaths,

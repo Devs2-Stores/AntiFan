@@ -850,12 +850,164 @@ function switchTabFromParams(
 
 /** Arguments of the file upload capability and its aliases. */
 interface FileUploadParams {
+  refOrSelector?: unknown;
+  ref?: unknown;
+  selector?: unknown;
+  filePaths?: unknown;
+  files?: unknown;
+  paths?: unknown;
+  filePath?: unknown;
+  path?: unknown;
+  file?: unknown;
+  workspaceRoot?: unknown;
+  viaFileChooser?: unknown;
+  tabId?: string;
+  paneId?: 'desktop' | 'mobile';
+}
+
+interface NormalizedFileUploadParams {
   refOrSelector: string;
   filePaths: string[];
   workspaceRoot?: string;
+  workspaceRootAuthoritative?: boolean;
   viaFileChooser?: boolean;
   tabId?: string;
   paneId?: 'desktop' | 'mobile';
+}
+
+const FILE_UPLOAD_EXAMPLE = '{"refOrSelector":"#main","filePaths":["C:/path/to/file.txt"]}';
+const FILE_UPLOAD_CONTROL_CHAR_RE = /[\x00-\x1f]/;
+
+function normalizeUploadPathEntry(raw: string): string {
+  const trimmed = raw.trim();
+  if (FILE_UPLOAD_CONTROL_CHAR_RE.test(trimmed)) return trimmed;
+  let value = trimmed;
+  if (/^file:\/\//i.test(value)) {
+    value = value.replace(/^file:\/\//i, '');
+    if (/^localhost\//i.test(value)) value = value.slice('localhost'.length);
+    if (/^\/[a-zA-Z]:[\\/]/.test(value)) value = value.slice(1);
+    try {
+      value = decodeURIComponent(value);
+    } catch {}
+  }
+  const isUnc = /^\\\\|^\/\//.test(value);
+  value = value.replace(/\\/g, '/').replace(/\/+/g, '/');
+  if (isUnc && !value.startsWith('//')) value = '/' + value;
+  return value;
+}
+
+function sameWorkspacePath(a: string, b: string): boolean {
+  const norm = (p: string): string => {
+    const resolved = path.resolve(p);
+    let real = resolved;
+    try {
+      real = fs.realpathSync(resolved);
+    } catch {}
+    return process.platform === 'win32' ? real.toLowerCase() : real;
+  };
+  return norm(a) === norm(b);
+}
+
+/**
+ * Accepts canonical fields plus common agent aliases (ref/selector, files/paths/filePath/path/file),
+ * wraps a single file path string into a 1-element array, normalizes Windows slashes and file:// URIs,
+ * and emits actionable INVALID_ARGUMENT errors naming the exact bad parameter + a valid Example.
+ */
+export function normalizeFileUploadParams(raw: FileUploadParams | undefined | null): NormalizedFileUploadParams {
+  const p: FileUploadParams = raw && typeof raw === 'object' ? raw : {};
+  const rawTarget =
+    p.refOrSelector !== undefined ? p.refOrSelector :
+    p.ref !== undefined ? p.ref :
+    p.selector;
+  if (typeof rawTarget !== 'string' || !rawTarget.trim()) {
+    throw new CapabilityError(
+      'INVALID_ARGUMENT',
+      `file_upload requires 'refOrSelector' (or alias 'ref'/'selector') as a non-empty string (received ${rawTarget === undefined ? 'undefined' : typeof rawTarget}). Example: ${FILE_UPLOAD_EXAMPLE}`,
+      { invalid: ['refOrSelector'], example: FILE_UPLOAD_EXAMPLE }
+    );
+  }
+  const refOrSelector = rawTarget.trim();
+
+  const rawFiles =
+    p.filePaths !== undefined ? p.filePaths :
+    p.files !== undefined ? p.files :
+    p.paths !== undefined ? p.paths :
+    p.filePath !== undefined ? p.filePath :
+    p.path !== undefined ? p.path :
+    p.file;
+
+  const list = typeof rawFiles === 'string'
+    ? (rawFiles.trim() ? [rawFiles] : [])
+    : Array.isArray(rawFiles)
+      ? rawFiles
+      : null;
+
+  if (!list || list.length === 0) {
+    const received = rawFiles === undefined ? 'undefined' : Array.isArray(rawFiles) ? 'empty array' : typeof rawFiles === 'string' ? 'empty string' : typeof rawFiles;
+    throw new CapabilityError(
+      'INVALID_ARGUMENT',
+      `file_upload requires 'filePaths' (or alias 'files'/'paths'/'filePath'/'path'/'file') as a non-empty path string or string[] (received ${received}). Example: ${FILE_UPLOAD_EXAMPLE}`,
+      { invalid: ['filePaths'], example: FILE_UPLOAD_EXAMPLE }
+    );
+  }
+
+  const filePaths: string[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const entry = list[i];
+    if (typeof entry !== 'string' || !entry.trim()) {
+      const desc = typeof entry === 'string' ? 'empty string' : typeof entry;
+      throw new CapabilityError(
+        'INVALID_ARGUMENT',
+        `file_upload requires every entry in 'filePaths' to be a non-empty string (filePaths[${i}] is ${desc}). Example: ${FILE_UPLOAD_EXAMPLE}`,
+        { invalid: ['filePaths'], example: FILE_UPLOAD_EXAMPLE }
+      );
+    }
+    if (FILE_UPLOAD_CONTROL_CHAR_RE.test(entry)) {
+      throw new CapabilityError(
+        'INVALID_ARGUMENT',
+        `file_upload rejected 'filePaths[${i}]': path contains a control character (likely an unescaped Windows backslash such as \\t, \\n, \\r, \\b, or \\f). Use forward slashes (E:/...) or doubled backslashes (E:\\\\...). Example: ${FILE_UPLOAD_EXAMPLE}`,
+        { invalid: ['filePaths'], example: FILE_UPLOAD_EXAMPLE }
+      );
+    }
+    filePaths.push(normalizeUploadPathEntry(entry));
+  }
+
+  if (p.viaFileChooser !== undefined && typeof p.viaFileChooser !== 'boolean') {
+    throw new CapabilityError(
+      'INVALID_ARGUMENT',
+      `file_upload requires 'viaFileChooser' to be a boolean (received ${typeof p.viaFileChooser}). Example: ${FILE_UPLOAD_EXAMPLE}`,
+      { invalid: ['viaFileChooser'], example: FILE_UPLOAD_EXAMPLE }
+    );
+  }
+
+  let workspaceRoot: string | undefined;
+  if (p.workspaceRoot !== undefined) {
+    if (typeof p.workspaceRoot !== 'string' || !p.workspaceRoot.trim()) {
+      throw new CapabilityError(
+        'INVALID_ARGUMENT',
+        `file_upload requires 'workspaceRoot' to be a non-empty string. Example: ${FILE_UPLOAD_EXAMPLE}`,
+        { invalid: ['workspaceRoot'], example: FILE_UPLOAD_EXAMPLE }
+      );
+    }
+    workspaceRoot = p.workspaceRoot.trim();
+  }
+
+  if (p.paneId !== undefined && p.paneId !== 'desktop' && p.paneId !== 'mobile') {
+    throw new CapabilityError(
+      'INVALID_ARGUMENT',
+      `file_upload requires 'paneId' to be 'desktop' or 'mobile'. Example: ${FILE_UPLOAD_EXAMPLE}`,
+      { invalid: ['paneId'], example: FILE_UPLOAD_EXAMPLE }
+    );
+  }
+
+  return {
+    refOrSelector,
+    filePaths,
+    ...(workspaceRoot !== undefined ? { workspaceRoot } : {}),
+    ...(p.viaFileChooser !== undefined ? { viaFileChooser: p.viaFileChooser } : {}),
+    ...(p.tabId !== undefined ? { tabId: p.tabId } : {}),
+    ...(p.paneId !== undefined ? { paneId: p.paneId } : {}),
+  };
 }
 
 function fileUploadInputSchema(): Record<string, unknown> {
@@ -2184,6 +2336,24 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
       browser.sequence(normalizeSequenceParams('browser.agent-sequence', params), context.browserTarget, context.signal),
   });
 
+  const executeFileUpload = (params: FileUploadParams, context: CapabilityRequestContext) => {
+    const normalized = normalizeFileUploadParams(params);
+    const authoritativeRoot = authoritativeRootOf(context);
+    const wsRoot = normalized.workspaceRoot || authoritativeRoot;
+    const workspaceRootAuthoritative = Boolean(
+      wsRoot && authoritativeRoot && (!normalized.workspaceRoot || sameWorkspacePath(normalized.workspaceRoot, authoritativeRoot))
+    );
+    return browser.uploadFileInput(
+      {
+        ...normalized,
+        ...(wsRoot ? { workspaceRoot: wsRoot } : {}),
+        ...(workspaceRootAuthoritative ? { workspaceRootAuthoritative: true } : {}),
+      },
+      context.browserTarget,
+      context.signal
+    );
+  };
+
   catalogue.register({
     name: 'browser.upload-file',
     description: 'Upload local files into a file input element in active tab',
@@ -2191,10 +2361,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     requiresBrowserTarget: true,
     policy: makeBrowserPolicy({ effect: 'interactive-effect', risk: 'write', requiresBrowserTarget: true, lane: 'viewport-gate' }),
     inputSchema: fileUploadInputSchema(),
-    execute: (params: FileUploadParams, context) => {
-      const wsRoot = params.workspaceRoot || authoritativeRootOf(context);
-      return browser.uploadFileInput({ ...params, workspaceRoot: wsRoot }, context.browserTarget, context.signal);
-    },
+    execute: (params: FileUploadParams, context) => executeFileUpload(params, context),
   });
 
   catalogue.register({
@@ -2422,10 +2589,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     requiresBrowserTarget: true,
     policy: makeBrowserPolicy({ effect: 'interactive-effect', risk: 'write', requiresBrowserTarget: true, lane: 'viewport-gate' }),
     inputSchema: fileUploadInputSchema(),
-    execute: (params: FileUploadParams, context) => {
-      const wsRoot = params.workspaceRoot || authoritativeRootOf(context);
-      return browser.uploadFileInput({ ...params, workspaceRoot: wsRoot }, context.browserTarget, context.signal);
-    },
+    execute: (params: FileUploadParams, context) => executeFileUpload(params, context),
   });
 
   catalogue.register({
@@ -2445,10 +2609,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     requiresBrowserTarget: true,
     policy: makeBrowserPolicy({ effect: 'interactive-effect', risk: 'write', requiresBrowserTarget: true, lane: 'viewport-gate' }),
     inputSchema: fileUploadInputSchema(),
-    execute: (params: FileUploadParams, context) => {
-      const wsRoot = params.workspaceRoot || authoritativeRootOf(context);
-      return browser.uploadFileInput({ ...params, workspaceRoot: wsRoot }, context.browserTarget, context.signal);
-    },
+    execute: (params: FileUploadParams, context) => executeFileUpload(params, context),
   });
 
   catalogue.register({

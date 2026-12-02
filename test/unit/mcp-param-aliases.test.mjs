@@ -58,8 +58,11 @@ test('text is not promoted when the call already carries another form of the exc
   }
 });
 
-test('files is promoted only as a non-empty array of strings', () => {
-  for (const files of ['a.txt', ['a.txt', 3], [], { 0: 'a.txt' }]) {
+test('files is promoted as a non-empty string or non-empty array of strings; malformed values are not promoted', () => {
+  const single = normalizeParameterAliases('anti.agent.file_upload', { selector: '#f', files: 'a.txt' });
+  assert.deepEqual(single.params, { refOrSelector: '#f', filePaths: ['a.txt'] });
+  assert.ok(single.aliasApplied.length > 0);
+  for (const files of ['', '   ', ['a.txt', 3], [], { 0: 'a.txt' }]) {
     const { params, aliasApplied } = normalizeParameterAliases('anti.agent.file_upload', { selector: '#f', files });
     assert.equal(params.filePaths, undefined, JSON.stringify(files));
     assert.deepEqual(aliasApplied.map((a) => a.from), ['selector'], JSON.stringify(files));
