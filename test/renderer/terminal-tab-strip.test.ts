@@ -182,4 +182,21 @@ describe('Renderer terminal tab strip', () => {
     assert.strictEqual(header(harness, 'project:pa').getAttribute('aria-expanded'), 'true');
     assert.strictEqual(header(harness, 'project:pa').getAttribute('aria-current'), null);
   });
+
+  it('lights the header of a project whose terminals are off screen when one of them runs', async () => {
+    const harness = await loadManager();
+    seed(harness, [
+      { id: 'a1', name: 'A1', state: 'running', ...project('pa', 'alpha') },
+      { id: 'b1', name: 'B1', state: 'running', ...project('pb', 'beta') },
+    ], 'a1');
+    const beacon = (key: string) => header(harness, key).querySelector('[data-role="project-beacon"]');
+    assert.ok(beacon('project:pb'), 'every project header carries a status slot');
+    assert.strictEqual(beacon('project:pb')?.classList.contains('streaming'), false);
+
+    harness.emitData({ sessionId: 'b1', data: 'Claude: Analyzing the code and streaming token response...\n', seq: 1, generation: 1 });
+    await flush();
+
+    assert.strictEqual(beacon('project:pb')?.classList.contains('streaming'), true, 'the hidden project reports its running terminal');
+    assert.strictEqual(beacon('project:pa')?.classList.contains('streaming'), false, 'and only its own header lights');
+  });
 });

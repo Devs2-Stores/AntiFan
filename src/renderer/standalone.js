@@ -7503,7 +7503,52 @@ function resolveTabActivityState(sessionId, act) {
   return 'idle';
 }
 
+/**
+ * Project status read-out on the sidebar header. With the tabs in the per-project strip a
+ * project's terminals are off screen until it is selected, so its header carries the
+ * loudest state among them: waiting for the user, then working, then done.
+ */
+const HEADER_ACTIVITY_RANK = { waiting: 4, 'streaming-ai': 3, streaming: 3, thinking: 3, completed: 2 };
+const HEADER_ACTIVITY_BEACON = {
+  waiting: { cls: 'waiting', title: 'Có terminal đang chờ bạn' },
+  'streaming-ai': { cls: 'streaming', title: 'Có terminal đang chạy' },
+  streaming: { cls: 'streaming', title: 'Có terminal đang chạy' },
+  thinking: { cls: 'streaming', title: 'Có terminal đang chạy' },
+  completed: { cls: 'completed', title: 'Có terminal vừa xong' },
+};
+/** Last resolved activity per session, so a repeat signal never re-walks its project. */
+const headerActivityBySession = new Map();
+/** Which header lists a session: the reverse of `folderHeaderSessionIds`. */
+const headerKeyBySession = new Map();
+
+function refreshHeaderActivity(header) {
+  const beacon = header && header.querySelector ? header.querySelector('[data-role="project-beacon"]') : null;
+  if (!beacon) return;
+  const ids = folderHeaderSessionIds.get(header.getAttribute('data-category') || '') || [];
+  let best = 'idle';
+  for (const id of ids) {
+    const state = headerActivityBySession.get(id) || resolveTabActivityState(id, sessionActivity.get(id));
+    if ((HEADER_ACTIVITY_RANK[state] || 0) > (HEADER_ACTIVITY_RANK[best] || 0)) best = state;
+  }
+  if (beacon._activityState === best) return;
+  beacon._activityState = best;
+  const spec = HEADER_ACTIVITY_BEACON[best];
+  beacon.classList.remove('waiting', 'streaming', 'completed');
+  if (spec) beacon.classList.add(spec.cls);
+  beacon.title = spec ? spec.title : '';
+}
+
+function noteHeaderActivity(sessionId) {
+  const state = resolveTabActivityState(sessionId, sessionActivity.get(sessionId));
+  if (headerActivityBySession.get(sessionId) === state) return;
+  headerActivityBySession.set(sessionId, state);
+  const key = headerKeyBySession.get(sessionId);
+  const header = key ? categoryHeaders.get(key) : null;
+  if (header) refreshHeaderActivity(header);
+}
+
 function updateTabActivityUi(sessionId) {
+  noteHeaderActivity(sessionId);
   let wrap = tabActivityWrapCache.get(sessionId);
   if (!wrap || !wrap.isConnected) {
     wrap = queryTabWrap(sessionId);
@@ -8733,6 +8778,11 @@ function ensureCategoryHeader(group) {
       const counts = document.createElement('span');
       counts.className = 'terminal-tab-category-run-counts';
       header.appendChild(counts);
+      // Status of the project's terminals, drawn beside its colour dot (see refreshHeaderActivity).
+      const beacon = document.createElement('span');
+      beacon.className = 'terminal-tab-status-beacon terminal-tab-project-beacon';
+      beacon.setAttribute('data-role', 'project-beacon');
+      header.appendChild(beacon);
     }
     if (isDerivedGroup) {
       // Indicators only: star and colour are read-outs of the project's appearance. Writing
@@ -8877,8 +8927,11 @@ function ensureCategoryHeader(group) {
     if (briefBtn) briefBtn.style.display = group.capsuleId ? '' : 'none';
     const mintBtn = header.querySelector('[data-role="mint"]');
     if (mintBtn) mintBtn.style.display = group.folderPath ? '' : 'none';
-    folderHeaderSessionIds.set(group.key, group.items.map((item) => (item && typeof item.id === 'string') ? item.id : '').filter(Boolean));
+    const headerIds = group.items.map((item) => (item && typeof item.id === 'string') ? item.id : '').filter(Boolean);
+    folderHeaderSessionIds.set(group.key, headerIds);
+    for (const id of headerIds) headerKeyBySession.set(id, group.key);
     refreshFolderHeaderCounts(header);
+    refreshHeaderActivity(header);
   } else {
     header.removeAttribute('data-folder-path');
     if (group.kind !== 'capsule') header.removeAttribute('data-capsule-id');
@@ -10102,6 +10155,9 @@ function renderTabs() {
   }
   stripShownGroupKey = stripGroup ? stripGroup.key : '';
   stripGroupsByKey = new Map(visibleGroups.map((g) => [g.key, g]));
+  for (const sid of headerKeyBySession.keys()) {
+    if (!findSession(sid)) { headerKeyBySession.delete(sid); headerActivityBySession.delete(sid); }
+  }
   // In strip mode only the shown project's tabs have a wrap; split panes keep their own
   // pane header and are never strip tabs.
   const visibleSessionIds = new Set();

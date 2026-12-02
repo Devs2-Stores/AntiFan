@@ -2231,7 +2231,14 @@ button {
   transition: all 0.15s ease;
 }
 
+/* An overlay under the header's Bridge chip, never a layout item: in the sidebar grid an
+   in-flow banner was auto-placed into the projects column and pushed rows around. */
 #bridgeHealthBanner {
+  position: fixed;
+  top: 44px;
+  right: 12px;
+  z-index: 9000;
+  max-width: min(380px, calc(100vw - 24px));
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2243,7 +2250,7 @@ button {
   border: 1px solid rgba(248, 113, 113, 0.55);
   background: rgba(69, 10, 10, 0.94);
   color: #fecaca;
-  flex-shrink: 0;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
   box-sizing: border-box;
 }
 
@@ -3088,6 +3095,15 @@ button {
 .standalone.tabs-sidebar .terminal-tab-category-header.is-project-group .terminal-tab-project-color::-webkit-color-swatch {
   border: 0;
   border-radius: 50%;
+}
+
+/* The project's terminal status sits right after its colour dot, in a fixed slot so the
+   name never shifts when a run starts or stops; an idle project leaves the slot empty. */
+.standalone.tabs-sidebar .terminal-tab-category-header .terminal-tab-project-beacon {
+  order: -1;
+  width: 7px;
+  height: 7px;
+  margin: 0;
 }
 
 .standalone.tabs-sidebar .terminal-tab-category-header.is-project-group:not(:hover):not(:focus-within) .terminal-tab-category-mint {
