@@ -168,7 +168,7 @@ const definitions = [
   ['anti.theme.resolve_element', 'Map a live DOM element to local theme source candidates.', { selector: { type: 'string' }, ref: { type: 'string' }, workspaceRoot: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
   ['anti.inspect.matched_styles', 'Inspect live CDP matched CSS rules (active vs overridden).', { nodeId: { type: 'number' }, selector: { type: 'string' }, ref: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, stylesheetUrlMap: { type: 'object' } }, [], [], 'tabId'],
   ['anti.inspect.responsive_matrix', 'Probe overflow at 320/375/768/1024/1440/1920/2560 (plus customBreakpoints/viewports).', { selector: { type: 'string' }, tabId: { type: 'string' }, customBreakpoints: { type: 'array', items: { type: 'object' } }, viewports: SWEEP_VIEWPORTS_PROPERTY }, [], [], 'tabId'],
-  ['anti.theme.await_cdn_sync', 'Poll storefront asset until SHA-256 or expectContains/expectNotContains matches local file, optionally reloading tab.', { assetPath: { type: 'string' }, asset: { type: 'string', description: 'Alias of assetPath' }, workspaceRoot: { type: 'string' }, allowNonTheme: { type: 'boolean' }, timeoutMs: { type: 'number', description: 'Default 15000, max 25000' }, pollIntervalMs: { type: 'number' }, reloadOnMatch: { type: 'boolean' }, expectContains: { type: 'array', items: { type: 'string' }, description: 'Required for .liquid assets' }, expectNotContains: { type: 'array', items: { type: 'string' } }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], { anyOf: [{ required: ['assetPath'] }, { required: ['asset'] }] }, 'tabId'],
+  ['anti.theme.await_cdn_sync', 'Poll storefront asset until SHA-256 or expectContains/expectNotContains matches local file, optionally reloading tab.', { assetPath: { type: 'string' }, asset: { type: 'string', description: 'Alias of assetPath' }, workspaceRoot: { type: 'string' }, themeRoot: { type: 'string', description: 'Alias of workspaceRoot' }, cwd: { type: 'string', description: 'Alias of workspaceRoot' }, allowNonTheme: { type: 'boolean' }, timeoutMs: { type: 'number', description: 'Default 15000, max 25000' }, pollIntervalMs: { type: 'number' }, reloadOnMatch: { type: 'boolean' }, expectContains: { type: 'array', items: { type: 'string' }, description: 'Required for .liquid assets' }, expectNotContains: { type: 'array', items: { type: 'string' } }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], { anyOf: [{ required: ['assetPath'] }, { required: ['asset'] }] }, 'tabId'],
   ['anti.qa.batch_matrix', 'Sweep up to 20 same-origin routes across breakpoints (remainingRoutes returned if budgeted).', { routes: { type: 'array', items: { type: 'string' } }, breakpoints: { type: 'array', items: { type: 'number' } }, viewports: SWEEP_VIEWPORTS_PROPERTY, tabId: { type: 'string' } }, ['routes'], [], 'tabId'],
   ['anti.verification.record_claim', 'Record an UNVERIFIED claim with proofObligations.', { claim: { type: 'string' }, category: { type: 'string', enum: ['INTERACTION', 'LAYOUT', 'RESPONSIVE', 'CUSTOM', 'VISUAL'] }, actor: { type: 'string', enum: ['agent', 'user'] }, tabId: { type: 'string' }, selector: { type: 'string' }, expectedHeight: { type: 'number' }, expectedSections: { type: 'number' }, tolerance: { type: 'number' }, proofObligations: { type: 'array', maxItems: 50, items: { type: 'object', properties: { id: { type: 'string' }, metric: { type: 'string' }, tolerance: { type: 'number' }, critical: { type: 'boolean' }, expected: {} }, required: ['metric'] } }, linkedIssueId: { type: 'string' } }, ['claim', 'tabId', 'category']],
   ['anti.verification.verify_claim', 'Verify a recorded claim against fresh browser evidence.', { claimId: { type: 'string' }, witnessObservation: { type: 'string' }, semanticFailureObservation: { type: 'string' } }, ['claimId']],
@@ -3546,12 +3546,46 @@ function normalizeWaitDuration(next, applied) {
   next.timeout = next.timeoutMs;
   applied.push({ from: 'timeoutMs=' + next.timeoutMs, to: 'timeout=' + next.timeoutMs });
 }
+function parseSingleOrMultiAssetList(value) {
+  if (Array.isArray(value)) return value;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) return parsed;
+      } catch {}
+    }
+  }
+  return null;
+}
+function normalizeAwaitCdnSyncArgs(next, applied) {
+  if (usableAliasValue(next.assetPath) || usableAliasValue(next.asset)) return;
+  for (const field of ['file', 'filePath', 'path', 'assetUrl', 'url']) {
+    if (typeof next[field] === 'string' && next[field].trim() !== '') {
+      next.assetPath = next[field].trim();
+      delete next[field];
+      applied.push({ from: field, to: 'assetPath' });
+      return;
+    }
+  }
+  for (const listField of ['paths', 'files', 'assets']) {
+    const list = parseSingleOrMultiAssetList(next[listField]);
+    if (list && list.length === 1 && typeof list[0] === 'string' && list[0].trim() !== '') {
+      next.assetPath = list[0].trim();
+      delete next[listField];
+      applied.push({ from: listField + '[0]', to: 'assetPath' });
+      return;
+    }
+  }
+}
 const VALUE_NORMALIZERS = (() => {
   const table = {
     'terminal.write': [normalizeTerminalKeys],
     'anti.browser.navigate': [valueSpellingNormalizer('waitUntil', WAIT_UNTIL_SPELLINGS)],
     'browser.wait': [valueSpellingNormalizer('condition', WAIT_CONDITION_SPELLINGS), valueSpellingNormalizer('type', WAIT_CONDITION_SPELLINGS), normalizeWaitDuration],
     'anti.inspect.responsive_matrix': [normalizeCustomBreakpoints],
+    'anti.theme.await_cdn_sync': [normalizeAwaitCdnSyncArgs],
   };
   table['anti.browser.wait'] = table['browser.wait'];
   for (const [name, , properties] of definitions) {
@@ -3588,6 +3622,7 @@ function attachAliasApplied(result, aliasApplied) {
 // example. The value table supplies only what a type cannot say: which selector, which path,
 // which step, which line of input.
 const EXAMPLE_FIELD_VALUES = Object.freeze({
+  assetPath: 'assets/theme.css',
   selector: '#main',
   refOrSelector: '#main',
   ref: '@e1',
@@ -3657,6 +3692,7 @@ function coreAcceptedFieldsNote(method, row, params) {
 }
 const CAPABILITY_ERROR_HINTS = Object.freeze({
   'anti.agent.file_upload': 'Hint: pass filePaths: string[] (non-empty array of local file paths; aliases: files, paths) and refOrSelector (aliases: ref, selector).',
+  'anti.theme.await_cdn_sync': 'Hint: pass assetPath (e.g. "assets/theme.css", "theme.css", or a CDN asset URL); optional workspaceRoot/themeRoot/cwd inside the bound workspace; .liquid assets require expectContains or expectNotContains.',
 });
 async function invoke(rawMethod, params = {}, callerRequestId, meta) {
   const method = resolveCanonicalToolName(rawMethod);
@@ -3724,6 +3760,20 @@ async function invokeResolved(method, params = {}, callerRequestId, meta) {
       }));
     }
   }
+  if (method === 'anti.theme.await_cdn_sync' && !usableAliasValue(params.assetPath) && !usableAliasValue(params.asset)) {
+    for (const listField of ['paths', 'files', 'assets']) {
+      const list = parseSingleOrMultiAssetList(params[listField]);
+      if (list && list.length > 1) {
+        const example = exampleCallFor(advertisedDef);
+        throw new Error(JSON.stringify({
+          code: 'INVALID_ARGUMENT',
+          message: `Capability '${method}' polls one asset at a time (received ${list.length} items in '${listField}'). Call once per asset with assetPath.` +
+            (example ? ` Example: ${example}` : ''),
+          details: { capability: method, invalid: [listField], ...(example ? { example } : {}) },
+        }));
+      }
+    }
+  }
   // Mutually exclusive argument forms (`oneOf: [{ required: [...] }, ...]`): the
   // flat list above cannot express "one of these shapes", so a definition may
   // carry the groups as a fifth element. The call is accepted when at least one
@@ -3745,10 +3795,12 @@ async function invokeResolved(method, params = {}, callerRequestId, meta) {
         .map((group) => (group && Array.isArray(group.required) ? group.required.join(' + ') : ''))
         .filter((form) => form.length > 0);
       const example = exampleCallFor(advertisedDef);
+      const hint = CAPABILITY_ERROR_HINTS[method] ? ` ${CAPABILITY_ERROR_HINTS[method]}` : '';
       throw new Error(JSON.stringify({
         code: 'INVALID_ARGUMENT',
         message: `Capability '${method}' requires one of: ${forms.join(' | ')}. ` +
           'None of the advertised argument forms was fully supplied, so the call is refused rather than dispatched with an ambiguous payload.' +
+          hint +
           (example ? ` Example: ${example}` : ''),
         details: { capability: method, oneOf: forms, ...(example ? { example } : {}) },
       }));

@@ -1,6 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { BrowserTarget, CapabilityRequestContext, AuthenticatedCapabilityContext, CapabilityError, CapabilityEffectPolicyInput, CapabilityRisk, ReceiptBinding, digestText, assertNoReparseTraversal, assertWorkspaceContained } from '../../shared/control-plane-contracts';
 import { parseCookieJarParam } from '../browser/cookie-jar';
@@ -38,7 +38,7 @@ import type { CockpitPort } from './cockpit-port';
 import { registerCockpitCapabilities } from './cockpit-capabilities';
 import { confineWorkspaceRoot, confineWorkspaceRootStrict, extraFileRoots, extraRootNameRefusal, isLeaderLedgerFileName, EXTRA_ROOT_NO_OVERWRITE_EXTENSIONS } from '../qa/diagnostics-filter';
 import { DEFAULT_QA_PROFILE } from '../qa/qa-thresholds';
-import { assertThemeWorkspaceRoot } from '../qa/workspace-markers';
+import { assertThemeWorkspaceRoot, assessWorkspaceRoot, describeNonThemeRoot, WORKSPACE_NOT_THEME_CODE } from '../qa/workspace-markers';
 import { registerQaProbeCapabilities } from './qa-probe-capabilities';
 import { registerSheetCapabilities } from './sheet-capabilities';
 import { registerPerfCapabilities } from './perf-capabilities';
@@ -6157,6 +6157,85 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     },
   });
 
+  const resolveExplicitCdnThemeRoot = (params: {
+    workspaceRoot?: string;
+    themeRoot?: string;
+    cwd?: string;
+  }): { requestedRoot?: string; paramName: 'workspaceRoot' | 'themeRoot' | 'cwd' } => {
+    const entries: Array<['workspaceRoot' | 'themeRoot' | 'cwd', string]> = [];
+    for (const key of ['workspaceRoot', 'themeRoot', 'cwd'] as const) {
+      const value = params[key];
+      if (typeof value === 'string' && value.trim()) entries.push([key, value.trim()]);
+    }
+    if (entries.length === 0) return { requestedRoot: undefined, paramName: 'workspaceRoot' };
+    const keyOf = (p: string): string => {
+      const resolved = path.resolve(p);
+      return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    };
+    const [firstName, firstVal] = entries[0]!;
+    const firstKey = keyOf(firstVal);
+    for (const [, value] of entries.slice(1)) {
+      if (keyOf(value) !== firstKey) {
+        throw new CapabilityError(
+          'INVALID_ARGUMENT',
+          "anti.theme.await_cdn_sync: pass only one of 'workspaceRoot', 'themeRoot', or 'cwd' (received conflicting values). Example: { assetPath: \"assets/theme.css\", themeRoot: \"E:/path/to/theme\" }"
+        );
+      }
+    }
+    return { requestedRoot: firstVal, paramName: firstName };
+  };
+
+  const inferNestedThemeRootFromAsset = (rawAsset: string, boundRoot: string): string | undefined => {
+    const trimmed = rawAsset.trim();
+    if (!trimmed || !boundRoot.trim()) return undefined;
+    if (/^https?:\/\//i.test(trimmed) || /^\/\//.test(trimmed)) return undefined;
+    let absPath: string | null = null;
+    if (/^file:\/\//i.test(trimmed)) {
+      try { absPath = fileURLToPath(trimmed); } catch { return undefined; }
+    } else if (/^[a-zA-Z]:[\\/]/.test(trimmed) || /^\\\\[^\\]/.test(trimmed) || path.isAbsolute(trimmed)) {
+      absPath = trimmed;
+    }
+    if (!absPath) return undefined;
+    const hashIdx = absPath.indexOf('#');
+    if (hashIdx >= 0) absPath = absPath.slice(0, hashIdx);
+    const queryIdx = absPath.indexOf('?');
+    if (queryIdx >= 0) absPath = absPath.slice(0, queryIdx);
+    const realBound = path.resolve(boundRoot);
+    const resolvedAbs = path.resolve(absPath);
+    const rel = path.relative(realBound, resolvedAbs);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return undefined;
+    const relPosix = rel.replace(/\\/g, '/');
+    const assetsMatch = relPosix.match(/^(.+?)\/assets\/.+$/i);
+    if (!assetsMatch || !assetsMatch[1]) return undefined;
+    const candidate = path.resolve(realBound, assetsMatch[1]);
+    const confined = confineWorkspaceRootStrict(candidate, boundRoot);
+    if (confined.redirected) return undefined;
+    return assessWorkspaceRoot(confined.root).ok ? confined.root : undefined;
+  };
+
+  const listNestedThemeCandidates = (dir: string, limit = 3): string[] => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    const candidates: string[] = [];
+    let inspected = 0;
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name.startsWith('.') || entry.name === 'node_modules') continue;
+      inspected += 1;
+      if (inspected > 30) break;
+      const child = path.join(dir, entry.name);
+      if (assessWorkspaceRoot(child).ok) {
+        candidates.push(child);
+        if (candidates.length >= limit) break;
+      }
+    }
+    return candidates;
+  };
+
   catalogue.register({
     name: 'anti.theme.await_cdn_sync',
     description: 'Poll the storefront copy of one static asset until its SHA-256 matches the local workspace file, then optionally reload the bound tab. A .liquid file is never served as-is: pass expectContains / expectNotContains and the compiled asset (the name without .liquid) is polled until every expected string is present and every forbidden string is absent. Reads only inside the bound workspace; lastError says why a poll did not match.',
@@ -6168,9 +6247,11 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     inputSchema: {
       type: 'object',
       properties: {
-        assetPath: { type: 'string', description: 'Workspace-relative or filename asset path (e.g. assets/theme.css or theme.css)' },
+        assetPath: { type: 'string', description: 'Workspace-relative path, filename, absolute path inside workspace, or CDN URL (e.g. assets/theme.css or theme.css)' },
         asset: { type: 'string', description: 'Alias of assetPath' },
-        workspaceRoot: { type: 'string' },
+        workspaceRoot: { type: 'string', description: 'Explicit theme root inside the bound workspace' },
+        themeRoot: { type: 'string', description: 'Alias of workspaceRoot (explicit theme directory inside the bound workspace)' },
+        cwd: { type: 'string', description: 'Alias of workspaceRoot (caller working directory when pointing at the theme)' },
         allowNonTheme: { type: 'boolean', description: 'Accept a workspace root without theme markers (layout/theme.liquid, config/settings_schema.json, config/settings.html)' },
         timeoutMs: { type: 'number', description: 'Polling timeout in milliseconds (default 15000, max 25000)' },
         pollIntervalMs: { type: 'number' },
@@ -6182,18 +6263,67 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
       },
       anyOf: [{ required: ['assetPath'] }, { required: ['asset'] }],
     },
-    execute: (params: { assetPath?: string; asset?: string; workspaceRoot?: string; allowNonTheme?: boolean; timeoutMs?: number; pollIntervalMs?: number; reloadOnMatch?: boolean; expectContains?: string[]; expectNotContains?: string[]; tabId?: string; paneId?: 'desktop' | 'mobile' }, context) => {
-      // The host reads only `assetPath`, so the alias is folded in here and never forwarded.
-      const { allowNonTheme, asset, ...rest } = params;
-      if (asset !== undefined && rest.assetPath !== undefined && asset !== rest.assetPath) {
-        throw new CapabilityError('INVALID_ARGUMENT', "anti.theme.await_cdn_sync: pass the asset as 'assetPath' or its alias 'asset', not two different values");
+    execute: (params: { assetPath?: string; asset?: string; workspaceRoot?: string; themeRoot?: string; cwd?: string; allowNonTheme?: boolean; timeoutMs?: number; pollIntervalMs?: number; reloadOnMatch?: boolean; expectContains?: string[]; expectNotContains?: string[]; tabId?: string; paneId?: 'desktop' | 'mobile' }, context) => {
+      // The host reads only `assetPath` and `workspaceRoot`, so aliases are folded in here and never forwarded.
+      const { allowNonTheme, asset, themeRoot, cwd, ...rest } = params;
+      if (
+        asset !== undefined
+        && rest.assetPath !== undefined
+        && asset.trim() !== rest.assetPath.trim()
+      ) {
+        throw new CapabilityError(
+          'INVALID_ARGUMENT',
+          "anti.theme.await_cdn_sync: pass the asset as 'assetPath' or its alias 'asset', not two different values (e.g. { assetPath: \"assets/theme.css\" })"
+        );
       }
-      const syncParams = { ...rest, assetPath: (rest.assetPath ?? asset) as string };
-      const strict = confineWorkspaceRootStrict(params.workspaceRoot, resolveCallerWorkspaceRoot(catalogue, context, getWorkspaceRoot));
+      const rawAssetInput = (rest.assetPath ?? asset) as string;
+      const syncParams = { ...rest, assetPath: rawAssetInput };
+      const { requestedRoot, paramName } = resolveExplicitCdnThemeRoot({
+        workspaceRoot: params.workspaceRoot,
+        themeRoot,
+        cwd,
+      });
+      const boundRoot = resolveCallerWorkspaceRoot(catalogue, context, getWorkspaceRoot);
+      const inferredRoot = !requestedRoot && boundRoot && typeof rawAssetInput === 'string' && !assessWorkspaceRoot(boundRoot).ok
+        ? inferNestedThemeRootFromAsset(rawAssetInput, boundRoot)
+        : undefined;
+      const strict = confineWorkspaceRootStrict(requestedRoot ?? inferredRoot, boundRoot);
       if (strict.redirected) {
-        throw new CapabilityError('WORKSPACE_MISMATCH', `Requested workspaceRoot '${strict.requested}' is outside the bound workspace '${strict.root}'`, { requested: strict.requested, bound: strict.root });
+        throw new CapabilityError(
+          'WORKSPACE_MISMATCH',
+          `Requested ${paramName} '${strict.requested}' is outside the bound workspace '${strict.root}'. ` +
+            `Pass workspaceRoot (or themeRoot / cwd) equal to or inside '${strict.root}', ` +
+            `pass assetPath relative to '${strict.root}' (e.g. "assets/theme.css"), ` +
+            `or rebind the session to the target theme workspace.`,
+          { requested: strict.requested, bound: strict.root, parameter: paramName }
+        );
       }
-      if (allowNonTheme !== true) assertThemeWorkspaceRoot(strict.root, 'anti.theme.await_cdn_sync');
+      const looksLikeLiquid = typeof rawAssetInput === 'string' && /\.liquid(?:[?#].*)?$/i.test(rawAssetInput.trim());
+      const skipThemeCheck = allowNonTheme === true || (looksLikeLiquid && !requestedRoot);
+      if (!skipThemeCheck && strict.root.trim()) {
+        const assessment = assessWorkspaceRoot(strict.root);
+        if (!assessment.ok) {
+          const themeCandidates = assessment.suggestion ? [] : listNestedThemeCandidates(strict.root);
+          const effectiveBound = boundRoot || strict.root;
+          const boundNote = ` Bound workspace is '${effectiveBound}'.`;
+          const candidatesNote = themeCandidates.length > 0
+            ? ` Theme folders found inside it: ${themeCandidates.map((c) => `'${c}'`).join(', ')}.`
+            : '';
+          const howToFix = assessment.suggestion
+            ? ''
+            : ` Pass workspaceRoot (or themeRoot / cwd) pointing to a theme folder inside '${effectiveBound}' (e.g. { assetPath: "assets/theme.css", themeRoot: "${themeCandidates[0] ?? '<path-to-theme>'}" }), rebind the tab, or pass allowNonTheme: true.`;
+          throw new CapabilityError(
+            WORKSPACE_NOT_THEME_CODE,
+            `anti.theme.await_cdn_sync refused workspace root: ${describeNonThemeRoot(assessment)}${boundNote}${candidatesNote}${howToFix}`,
+            {
+              workspaceRoot: strict.root,
+              boundWorkspace: effectiveBound,
+              ...(assessment.suggestion ? { suggestion: assessment.suggestion } : {}),
+              ...(themeCandidates.length > 0 ? { themeCandidates } : {}),
+            }
+          );
+        }
+      }
       return browser.awaitCdnSync(context.browserTarget as BrowserTarget, {
         ...syncParams,
         workspaceRoot: strict.root || undefined,
