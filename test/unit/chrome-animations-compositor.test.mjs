@@ -1,8 +1,9 @@
 /**
- * Chrome animation compositor-only contract tests.
- * Pins GPU-friendly animation invariants for toolbar.css, frame-backdrop.css,
- * and the in-page cursor keyframes in agent-browser.ts so future edits cannot
- * silently reintroduce per-frame blur, box-shadow, filter, or background-position repaints.
+ * Chrome animation GPU-budget contract tests.
+ * Pins static agent activity indicator invariants and compositor-only keyframes
+ * for toolbar.css, frame-backdrop.css, and agent-browser.ts so future edits cannot
+ * silently reintroduce infinite pulse/shimmer repaints, blur/box-shadow animations,
+ * or unnecessary will-change layers.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -141,15 +142,18 @@ function extractRuleBlock(cleanCss, selector) {
   return matches.join('\n');
 }
 
-describe('Chrome Animations — Compositor-Only Contract', () => {
-  it('toolbar.css animates only transform/opacity across all keyframes and moves shimmer bars onto translate3d', () => {
+describe('Chrome Animations — Static Activity & Compositor-Only Contract', () => {
+  it('toolbar.css keeps agent activity indicators static, uses a stepped spinner, and limits all keyframes to transform/opacity', () => {
     const cssPath = path.join(ROOT, 'src/renderer/toolbar.css');
     const cleanCss = stripCssComments(fs.readFileSync(cssPath, 'utf8'));
     assertBalancedBraces(cleanCss, 'toolbar.css');
 
     const keyframes = extractKeyframes(cleanCss);
-    for (const required of ['ag-ai-bar', 'ag-ai-pulse', 'ag-error-pulse', 'antifan-badge-pulse', 'ag-audio-wave']) {
+    for (const required of ['ag-spin', 'ag-ai-done-pop']) {
       assert.ok(keyframes.has(required), `toolbar.css must define @keyframes ${required}`);
+    }
+    for (const removed of ['ag-ai-bar', 'ag-ai-pulse', 'ag-error-pulse', 'antifan-badge-pulse', 'ag-audio-wave', 'ag-pulse', 'hubPulse']) {
+      assert.ok(!keyframes.has(removed), `toolbar.css must not reintroduce infinite pulse/shimmer @keyframes ${removed}`);
     }
     for (const [name, props] of keyframes.entries()) {
       assert.ok(props.length > 0, `@keyframes ${name} must declare animated properties`);
@@ -162,32 +166,45 @@ describe('Chrome Animations — Compositor-Only Contract', () => {
     }
 
     const tabRule = extractRuleBlock(cleanCss, '.tab');
-    assert.match(tabRule, /\boverflow:\s*hidden\s*;/, '.tab must clip double-width shimmer pseudo-element');
+    assert.match(tabRule, /\boverflow:\s*hidden\s*;/, '.tab must keep overflow hidden');
 
     for (const barSel of ['.tab.ai-streaming::before', '.tab.agent-working::before']) {
       const barRule = extractRuleBlock(cleanCss, barSel);
-      assert.match(barRule, /\bwidth:\s*200%\s*;/, `${barSel} must use double-width gradient layer`);
-      assert.match(barRule, /\bright:\s*auto\s*;/, `${barSel} must override .tab.active::before right:0`);
-      assert.match(barRule, /\bwill-change:\s*transform\s*;/, `${barSel} must promote transform layer`);
+      assert.doesNotMatch(barRule, /\banimation\s*:/, `${barSel} must stay static without infinite shimmer animation`);
       assert.doesNotMatch(barRule, /\bbackground-size:\s*200%/, `${barSel} must not rely on background-position panning`);
+      assert.doesNotMatch(barRule, /\bwill-change\s*:/, `${barSel} must not promote static layer with will-change`);
     }
 
     const controlledRule = extractRuleBlock(cleanCss, '.tab.agent-controlled:not(.agent-working)::before');
     assert.match(controlledRule, /\bwidth:\s*auto\s*;/);
     assert.match(controlledRule, /\banimation:\s*none\s*;/);
 
-    for (const dotSel of ['.tab-status-dot.ai-streaming', '.tab-status-dot.agent-working', '.tab-status-dot.theme-error']) {
+    for (const dotSel of [
+      '.tab-status-dot.loading',
+      '.tab-status-dot.ai-streaming',
+      '.tab-status-dot.agent-working',
+      '.tab-status-dot.theme-error',
+      '.tab-agent-badge',
+      '.agent-badge-pulse',
+    ]) {
       const dotRule = extractRuleBlock(cleanCss, dotSel);
       assert.match(dotRule, /\bbox-shadow:/, `${dotSel} keeps static glow`);
-      assert.match(dotRule, /\bwill-change:\s*transform,\s*opacity\s*;/, `${dotSel} declares will-change`);
+      assert.doesNotMatch(dotRule, /\banimation\s*:/, `${dotSel} must stay static without infinite pulse`);
+      assert.doesNotMatch(dotRule, /\bwill-change\s*:/, `${dotSel} must not hold a will-change layer`);
     }
 
-    const badgeRule = extractRuleBlock(cleanCss, '.tab-agent-badge');
-    assert.match(badgeRule, /\bbox-shadow:/);
-    assert.match(badgeRule, /\bwill-change:\s*opacity\s*;/);
-
     const audioSvgRule = extractRuleBlock(cleanCss, '.tab-audio-btn.playing svg');
-    assert.match(audioSvgRule, /\bwill-change:\s*transform,\s*opacity\s*;/);
+    assert.doesNotMatch(audioSvgRule, /\banimation\s*:/, '.tab-audio-btn.playing svg must stay static');
+    assert.doesNotMatch(audioSvgRule, /\bwill-change\s*:/);
+
+    const spinnerRule = extractRuleBlock(cleanCss, '.tab-spinner');
+    assert.match(spinnerRule, /\banimation:\s*ag-spin\s+1\.5s\s+steps\(6,\s*end\)\s+infinite\s*;/, '.tab-spinner must use slow stepped spin');
+    assert.doesNotMatch(spinnerRule, /\bwill-change\s*:/);
+
+    for (const statusSel of ['.pill-running', '.step-status-running']) {
+      const statusRule = extractRuleBlock(cleanCss, statusSel);
+      assert.doesNotMatch(statusRule, /\banimation\s*:/, `${statusSel} must stay static`);
+    }
 
     const reducedMotionMatch = cleanCss.match(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{/);
     assert.ok(reducedMotionMatch, 'toolbar.css must declare @media (prefers-reduced-motion: reduce)');
@@ -197,14 +214,14 @@ describe('Chrome Animations — Compositor-Only Contract', () => {
     assert.ok(cleanCss.includes('body.af-quiet *'), 'toolbar.css must preserve unfocused-window quiet mode');
   });
 
-  it('frame-backdrop.css removes animated blur/box-shadow and composites glow pulses on dedicated pseudo-layers', () => {
+  it('frame-backdrop.css removes animated blur/box-shadow and keeps studio/device agent glows static', () => {
     const cssPath = path.join(ROOT, 'src/renderer/frame-backdrop.css');
     const cleanCss = stripCssComments(fs.readFileSync(cssPath, 'utf8'));
     assertBalancedBraces(cleanCss, 'frame-backdrop.css');
 
     const keyframes = extractKeyframes(cleanCss);
-    for (const required of ['studio-glow-pulse', 'laptop-agent-pulse', 'phone-agent-pulse']) {
-      assert.ok(keyframes.has(required), `frame-backdrop.css must define @keyframes ${required}`);
+    for (const removed of ['studio-glow-pulse', 'laptop-agent-pulse', 'phone-agent-pulse']) {
+      assert.ok(!keyframes.has(removed), `frame-backdrop.css must not reintroduce infinite @keyframes ${removed}`);
     }
     for (const [name, props] of keyframes.entries()) {
       assert.ok(props.length > 0, `@keyframes ${name} must declare animated properties`);
@@ -219,34 +236,28 @@ describe('Chrome Animations — Compositor-Only Contract', () => {
     const studioGlow = extractRuleBlock(cleanCss, '.studio-glow');
     assert.doesNotMatch(studioGlow, /\bfilter\s*:\s*blur/, '.studio-glow must not use filter: blur');
     assert.doesNotMatch(studioGlow, /\btransition\s*:\s*all\b/, '.studio-glow must not use transition: all');
+    assert.doesNotMatch(studioGlow, /\banimation\s*:/, '.studio-glow must stay static');
 
     const studioGlowWorking = extractRuleBlock(cleanCss, '.studio-glow.agent-working');
     assert.doesNotMatch(studioGlowWorking, /\bfilter\s*:\s*blur/, '.studio-glow.agent-working must not use filter: blur');
-    assert.doesNotMatch(studioGlowWorking, /\bopacity\s*:[^;]*!important/, 'opacity must not be pinned with !important during pulse');
-    assert.match(studioGlowWorking, /\bwill-change:\s*transform,\s*opacity\s*;/);
-
-    const studioGlowLayer = extractRuleBlock(cleanCss, '.studio-glow::before');
-    assert.match(studioGlowLayer, /\bradial-gradient\(/, '.studio-glow::before renders soft radial gradient');
+    assert.doesNotMatch(studioGlowWorking, /\bopacity\s*:[^;]*!important/, 'opacity must not be pinned with !important');
+    assert.doesNotMatch(studioGlowWorking, /\banimation\s*:/, '.studio-glow.agent-working must stay static');
+    assert.doesNotMatch(studioGlowWorking, /\bwill-change\s*:/);
+    assert.match(studioGlowWorking, /\bradial-gradient\(/, '.studio-glow.agent-working renders soft static radial gradient');
 
     const laptopLid = extractRuleBlock(cleanCss, '.laptop-lid');
-    assert.match(laptopLid, /\boverflow:\s*visible\s*;/, '.laptop-lid must not clip ::after outer glow');
+    assert.match(laptopLid, /\boverflow:\s*visible\s*;/, '.laptop-lid must not clip outer glow');
     const laptopWorking = extractRuleBlock(cleanCss, '.laptop-mockup.agent-working .laptop-lid');
     assert.match(laptopWorking, /\bbox-shadow:/);
-    assert.doesNotMatch(laptopWorking, /\banimation\s*:/, '.laptop-lid base rule must not run keyframe animation');
-    const laptopWorkingAfter = extractRuleBlock(cleanCss, '.laptop-mockup.agent-working .laptop-lid::after');
-    assert.match(laptopWorkingAfter, /\bbox-shadow:/);
-    assert.match(laptopWorkingAfter, /\bwill-change:\s*opacity\s*;/);
-    assert.match(laptopWorkingAfter, /\banimation:\s*laptop-agent-pulse\b/);
+    assert.doesNotMatch(laptopWorking, /\banimation\s*:/, '.laptop-lid must not run keyframe animation');
+    assert.doesNotMatch(laptopWorking, /\bwill-change\s*:/);
 
     const phoneBody = extractRuleBlock(cleanCss, '.phone-body');
-    assert.match(phoneBody, /\boverflow:\s*visible\s*;/, '.phone-body must not clip ::after outer glow');
+    assert.match(phoneBody, /\boverflow:\s*visible\s*;/, '.phone-body must not clip outer glow');
     const phoneWorking = extractRuleBlock(cleanCss, '.phone-mockup.agent-working .phone-body');
     assert.match(phoneWorking, /\bbox-shadow:/);
-    assert.doesNotMatch(phoneWorking, /\banimation\s*:/, '.phone-body base rule must not run keyframe animation');
-    const phoneWorkingAfter = extractRuleBlock(cleanCss, '.phone-mockup.agent-working .phone-body::after');
-    assert.match(phoneWorkingAfter, /\bbox-shadow:/);
-    assert.match(phoneWorkingAfter, /\bwill-change:\s*opacity\s*;/);
-    assert.match(phoneWorkingAfter, /\banimation:\s*phone-agent-pulse\b/);
+    assert.doesNotMatch(phoneWorking, /\banimation\s*:/, '.phone-body must not run keyframe animation');
+    assert.doesNotMatch(phoneWorking, /\bwill-change\s*:/);
 
     const reducedMotionMatch = cleanCss.match(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{/);
     assert.ok(reducedMotionMatch, 'frame-backdrop.css must declare @media (prefers-reduced-motion: reduce)');
@@ -256,14 +267,14 @@ describe('Chrome Animations — Compositor-Only Contract', () => {
     assert.ok(cleanCss.includes('body.af-quiet *'), 'frame-backdrop.css must preserve unfocused-window quiet mode');
   });
 
-  it('agent-browser.ts keeps antifan_cursor_glow and antifan_pulse_ring compositor-only (transform/opacity)', () => {
+  it('agent-browser.ts uses a static radial-gradient cursor halo and keeps antifan_pulse_ring compositor-only', () => {
     const tsPath = path.join(ROOT, 'src/main/browser/agent-browser.ts');
     const source = fs.readFileSync(tsPath, 'utf8');
     const keyframes = extractKeyframes(stripCssComments(source));
 
-    for (const name of ['antifan_cursor_glow', 'antifan_pulse_ring']) {
-      assert.ok(keyframes.has(name), `agent-browser.ts must define @keyframes ${name}`);
-      const props = keyframes.get(name);
+    assert.ok(!keyframes.has('antifan_cursor_glow'), 'agent-browser.ts must not reintroduce infinite @keyframes antifan_cursor_glow');
+    assert.ok(keyframes.has('antifan_pulse_ring'), 'agent-browser.ts must define @keyframes antifan_pulse_ring');
+    for (const [name, props] of keyframes.entries()) {
       assert.ok(props.length > 0);
       for (const prop of props) {
         assert.ok(
@@ -272,5 +283,9 @@ describe('Chrome Animations — Compositor-Only Contract', () => {
         );
       }
     }
+
+    assert.match(source, /background:radial-gradient\(circle,rgba\(0,240,255,/, 'cursor halo must render as a static radial gradient');
+    assert.doesNotMatch(source, /animation:\s*antifan_cursor_glow\b/, 'cursor halo must not run infinite glow animation');
+    assert.match(source, /@media\s*\(prefers-reduced-motion:\s*reduce\)/, 'agent-browser.ts must honor prefers-reduced-motion');
   });
 });

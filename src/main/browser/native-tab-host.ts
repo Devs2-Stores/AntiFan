@@ -1402,7 +1402,7 @@ export class NativeTabHost extends EventEmitter {
    * is the only record of which of its sessions it presents; without it the projection falls
    * back to the first visible row and the window's typing lands in a session it never chose.
    */
-  private readonly windowSelectedSession = new Map<number, string>();
+  private windowSelectedSession: Map<number, string> | undefined = new Map<number, string>();
   /** Off-screen window that hosts a background pane for one raster so MCP capture does not paint that pane over the user's tab. */
   private captureHostWindow: BrowserWindow | null = null;
   /**
@@ -7778,7 +7778,7 @@ export class NativeTabHost extends EventEmitter {
     );
     const rawActive = typeof projection.activeSessionId === 'string' ? projection.activeSessionId : '';
     const wanted = includeSessionId && sessions.some((session) => session.id === includeSessionId) ? includeSessionId : undefined;
-    const remembered = senderId !== undefined ? this.windowSelectedSession.get(senderId) : undefined;
+    const remembered = senderId !== undefined ? this.windowSelectedSession?.get(senderId) : undefined;
     // A remembered split stands for the base it sits under: the active row is always a base.
     const rememberedBase = remembered ? (sessions.find((session) => session.id === remembered)?.splitOf || remembered) : undefined;
     const ownChoice = rememberedBase && sessions.some((session) => session.id === rememberedBase) ? rememberedBase : undefined;
@@ -7810,6 +7810,7 @@ export class NativeTabHost extends EventEmitter {
   /** Record the session a chrome surface selected; read back by `terminalStateForWindow`. */
   public rememberWindowSession(senderId: number | undefined, sessionId: string): void {
     if (senderId === undefined || !sessionId) return;
+    if (!this.windowSelectedSession) this.windowSelectedSession = new Map();
     this.windowSelectedSession.delete(senderId);
     // Bounded: WebContents ids are never reused, so a closed surface's entry is debris.
     if (this.windowSelectedSession.size >= 64) {
@@ -10753,7 +10754,7 @@ export class NativeTabHost extends EventEmitter {
     const tab = this.tabs.get(tabId);
     if (!tab) return;
     tab.agentActivityAt = Date.now();
-    this.shell.holdForAgent(AGENT_PRESENCE_LINGER_MS);
+    this.shell?.holdForAgent?.(AGENT_PRESENCE_LINGER_MS);
   }
 
 

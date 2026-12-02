@@ -61,6 +61,7 @@ export interface ShellDouble {
   lentForCapture: boolean;
   holdForCapture(): (() => void) | null;
   holdForAgent(lingerMs: number): boolean;
+  setDockLender(lender: (() => ProjectWindowShell | undefined) | null): void;
   getSurfaceSize(): { width: number; height: number };
   toolbarView: ShellDoubleView | null;
   frameBackdropView: ShellDoubleView | null;
@@ -144,6 +145,7 @@ export function createShellDouble(options: ShellDoubleOptions = {}): ProjectWind
     lentForCapture: false,
     holdForCapture: () => null,
     holdForAgent: () => false,
+    setDockLender: () => {},
     getSurfaceSize: () => {
       const { width, height } = shell.window.getContentBounds();
       return { width, height };
