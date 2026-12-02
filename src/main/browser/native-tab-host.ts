@@ -6696,6 +6696,10 @@ export class NativeTabHost extends EventEmitter {
     // detach a temporarily-held view — and skipping the detach here is what leaves
     // a second full-size pane painted over the tab the user is looking at.
     if (!isActiveView) {
+      // Always throttle a non-active pane before detaching it from the window:
+      // detaching while unthrottled and toggling true afterwards leaves the hidden
+      // renderer reporting visible with unthrottled timers under the occlusion switches.
+      this.setWebContentsThrottling(this.liveViewContents(view), true);
       try {
         if (this.shell.window && (typeof this.shell.window.isDestroyed !== 'function' || !this.shell.window.isDestroyed()) && this.shell.window.contentView && this.isTabViewAttached(view)) {
           this.shell.window.contentView.removeChildView(view);

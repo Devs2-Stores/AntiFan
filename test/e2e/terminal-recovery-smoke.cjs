@@ -136,7 +136,10 @@ app.whenReady().then(async () => {
   // INTENTIONAL: No win.webContents.on('did-finish-load') session push!
   // This simulates the exact worst-case race condition where the initial push was dropped or delayed.
 
-  const htmlPath = path.resolve(__dirname, '../../.compiled/src/renderer/standalone.html');
+  const compiledRoot = process.env.ANTIFAN_COMPILED_ROOT
+    ? path.resolve(process.env.ANTIFAN_COMPILED_ROOT)
+    : path.resolve(__dirname, '../../.compiled');
+  const htmlPath = path.join(compiledRoot, 'src/renderer/standalone.html');
   await win.loadFile(htmlPath, { query: { mode: 'popout' } });
 
   console.log('[SMOKE-RECOVERY] Page loaded without initial push. Running assertions...');
