@@ -4,9 +4,11 @@
 // "Accessing workspace: <cwd> / Do you trust the contents of this project? / > Yes, I trust this folder / No, exit").
 // Read-only: reading a pane buffer never writes to any terminal.
 
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { McpStdio } from "./close-worker.mjs";
+import { fileURLToPath } from "node:url";
+import { nodeBinary } from "./close-worker.mjs";
 import { defaultDirs, readRegistry } from "./fleet-watch.mjs";
 import { normWinTrustPath } from "./agy-trust.mjs";
 
@@ -343,9 +345,13 @@ function extractTerminalRows(answer) {
   return [];
 }
 
+const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_AGENT_SCRIPT = path.resolve(SCRIPTS_DIR, "..", "antifan-agent.cjs");
+const REPO_ROOT = path.resolve(SCRIPTS_DIR, "..", "..");
 const BRIDGE_FILES = ["bridge-dev.json", "bridge.json", "antifan_bridge_dev.json", "antifan_bridge.json"];
-const PANE_PROBE_TIMEOUT_MS = 10_000;
+const PANE_PROBE_TIMEOUT_MS = 15_000;
 const PANE_TAIL_WAIT_MS = 2_000;
+const STDERR_CAP = 4096;
 
 function hasLiveBridgeForConfig(env, configDir) {
   if (env?.ANTIFAN_BRIDGE_PORT) return true;
@@ -354,52 +360,309 @@ function hasLiveBridgeForConfig(env, configDir) {
 }
 
 /**
- * Read a worker pane's live tail + cwd (or `LEADER_PANE_SNAPSHOT_DIR` in isolated tests). The cwd comes from
- * `terminal.list { includeBuffer: false }`; the buffer from `terminal.wait` output-match on any character, which answers
- * at once with that pane's last 4096 raw bytes (`outputTail`) and `lastSeq`. `terminal.list { includeBuffer: true }`
- * is no use here: it splits one byte budget over every session, so a background pane comes back with ~100 bytes.
- * Fail-open: returns null when not run from a marked Leader or when AntiFan MCP is unavailable.
+ * When running from a git worktree without its own `node_modules`, resolve the main repo's `node_modules`
+ * via the `.git` file's `gitdir` / `commondir` pointers so `antifan-agent.cjs` and `antifan-omp-mcp.cjs`
+ * can load their runtime dependencies (`cross-spawn`, `ws`, `@modelcontextprotocol/sdk`).
  */
-export async function readPaneSnapshot(terminal, env = process.env, deps = {}) {
-  if (!terminal) return null;
+export function resolveWorktreeNodeModules(repoRoot = REPO_ROOT) {
+  if (!repoRoot) return null;
+  if (fs.existsSync(path.join(repoRoot, "node_modules"))) return null;
+  const dotGit = path.join(repoRoot, ".git");
+  try {
+    if (!fs.statSync(dotGit).isFile()) return null;
+    const m = /^gitdir:\s*(.+)$/mi.exec(fs.readFileSync(dotGit, "utf8"));
+    if (!m) return null;
+    const gitDir = path.resolve(repoRoot, m[1].trim());
+    let commonGitDir = null;
+    const commonFile = path.join(gitDir, "commondir");
+    if (fs.existsSync(commonFile)) {
+      const rel = fs.readFileSync(commonFile, "utf8").trim();
+      if (rel) commonGitDir = path.resolve(gitDir, rel);
+    } else if (path.basename(path.dirname(gitDir)) === "worktrees") {
+      commonGitDir = path.dirname(path.dirname(gitDir));
+    }
+    if (!commonGitDir) return null;
+    const candidate = path.join(path.dirname(commonGitDir), "node_modules");
+    return fs.existsSync(candidate) ? candidate : null;
+  } catch {
+    return null;
+  }
+}
+
+function summarizeProxyExit(stderrText, code, signal) {
+  const cleanLines = stripAnsi(stderrText)
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l && !/^\[antifan-agent\]\s+Attached session\b/i.test(l));
+  const joined = cleanLines.join(" | ");
+  const modMatch = /Cannot find module\s+['"]([^'"]+)['"]/.exec(joined);
+  if (modMatch) {
+    return Object.assign(new Error(`MCP proxy missing module '${modMatch[1]}'`), { code: "MODULE_NOT_FOUND" });
+  }
+  const codeMatch = /\b(MCP_BRIDGE_OFFLINE|BRIDGE_SESSION_REFUSED|BRIDGE_SESSION_TIMEOUT|BOOTSTRAP_INVALID|PAIRING_[A-Z_]+|TERMINAL_[A-Z_]+|MODULE_NOT_FOUND)\b/.exec(joined);
+  const errCode = codeMatch ? codeMatch[1] : "MCP_PROXY_EXITED";
+  const detail = joined ? joined.slice(0, 260) : `MCP proxy exited (code=${code ?? "null"}, signal=${signal ?? "none"})`;
+  return Object.assign(new Error(detail), { code: errCode });
+}
+
+function normalizePaneError(err) {
+  const code = err && typeof err.code === "string" && err.code.trim() ? err.code.trim() : "ERROR";
+  const message = String(err?.message ?? err ?? "unknown error").replace(/\s+/g, " ").trim().slice(0, 300);
+  return { code, message };
+}
+
+/**
+ * Self-contained stdio JSON-RPC client for one pane read: captures proxy stderr, rejects pending calls on early
+ * exit, unrefs every timer, and tears down stdin/stdout/stderr and the child cleanly so short-lived CLIs exit at once.
+ */
+class PaneMcpClient {
+  constructor({ env = process.env, agentScript = null, spawnImpl = spawn } = {}) {
+    this.env = env;
+    this.agentScript = agentScript;
+    this.spawnImpl = spawnImpl;
+    this.child = null;
+    this.buf = "";
+    this.stderrBuf = "";
+    this.pending = new Map();
+    this.nextId = 0;
+    this.exited = false;
+    this.stopped = false;
+    this.exitError = null;
+  }
+
+  #failAll(err) {
+    if (!this.exitError) this.exitError = err;
+    this.exited = true;
+    for (const entry of this.pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    this.pending.clear();
+  }
+
+  async start(timeoutMs) {
+    const customScript = this.agentScript || this.env?.LEADER_MCP_AGENT_SCRIPT?.trim() || null;
+    const script = customScript || DEFAULT_AGENT_SCRIPT;
+    const childEnv = { ...this.env };
+    if (!customScript) {
+      const extraNodeModules = resolveWorktreeNodeModules(path.resolve(path.dirname(script), ".."));
+      if (extraNodeModules) {
+        childEnv.NODE_PATH = childEnv.NODE_PATH ? `${childEnv.NODE_PATH}${path.delimiter}${extraNodeModules}` : extraNodeModules;
+      }
+    }
+    this.child = this.spawnImpl(nodeBinary(), [script, "mcp"], {
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      env: childEnv,
+    });
+    this.child.stdin?.on("error", () => {});
+    this.child.stderr?.on("data", (d) => {
+      if (this.stderrBuf.length < STDERR_CAP) this.stderrBuf += String(d).slice(0, STDERR_CAP - this.stderrBuf.length);
+    });
+    this.child.stdout?.on("data", (d) => {
+      this.buf += String(d);
+      let i;
+      while ((i = this.buf.indexOf("\n")) >= 0) {
+        const line = this.buf.slice(0, i).trim();
+        this.buf = this.buf.slice(i + 1);
+        if (!line) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        const waiter = msg.id != null ? this.pending.get(msg.id) : null;
+        if (waiter) {
+          this.pending.delete(msg.id);
+          clearTimeout(waiter.timer);
+          waiter.resolve(msg);
+        }
+      }
+    });
+    this.child.on("error", (err) => {
+      this.#failAll(Object.assign(new Error(err?.message || String(err)), { code: err?.code || "SPAWN_ERROR" }));
+    });
+    this.child.on("exit", (code, signal) => {
+      this.#failAll(summarizeProxyExit(this.stderrBuf, code, signal));
+    });
+    const initMsg = await this.rpc(
+      "initialize",
+      { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "worker-status", version: "1" } },
+      timeoutMs,
+    );
+    if (initMsg?.error) {
+      throw Object.assign(new Error(initMsg.error.message ?? "MCP initialize failed"), {
+        code: initMsg.error.code ? String(initMsg.error.code) : "MCP_INIT_ERROR",
+      });
+    }
+    try {
+      this.child?.stdin?.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+    } catch {}
+  }
+
+  rpc(method, params, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      if (this.stopped || this.exited || !this.child || !this.child.stdin || this.child.stdin.destroyed) {
+        reject(this.exitError ?? Object.assign(new Error("MCP proxy is not running"), { code: "MCP_PROXY_EXITED" }));
+        return;
+      }
+      const id = ++this.nextId;
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(Object.assign(new Error(`${method} timed out after ${timeoutMs} ms`), { code: "PANE_PROBE_TIMEOUT" }));
+      }, timeoutMs);
+      timer.unref?.();
+      this.pending.set(id, { resolve, reject, timer });
+      try {
+        this.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+      } catch (err) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(Object.assign(new Error(err?.message || String(err)), { code: err?.code || "MCP_WRITE_ERROR" }));
+      }
+    });
+  }
+
+  async call(name, args, timeoutMs) {
+    const msg = await this.rpc("tools/call", { name, arguments: args }, timeoutMs);
+    if (msg.error) {
+      throw Object.assign(new Error(msg.error.message ?? "MCP error"), { code: msg.error.code ? String(msg.error.code) : "MCP_ERROR" });
+    }
+    const text = (msg.result?.content ?? []).map((c) => c.text ?? "").join("\n");
+    let parsed = text;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      // plain text
+    }
+    if (msg.result?.isError) {
+      const code =
+        (typeof parsed === "object" && parsed && (parsed.code || parsed.error?.code)) ||
+        /\b[A-Z][A-Z0-9_]{4,}\b/.exec(text)?.[0] ||
+        "MCP_ERROR";
+      throw Object.assign(new Error(text.slice(0, 300)), { code: String(code) });
+    }
+    return parsed;
+  }
+
+  stop() {
+    this.stopped = true;
+    const stopErr = this.exitError ?? Object.assign(new Error("MCP client stopped"), { code: "MCP_STOPPED" });
+    for (const entry of this.pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(stopErr);
+    }
+    this.pending.clear();
+    const child = this.child;
+    this.child = null;
+    if (!child) return;
+    // Close stdin first so the grandchild `antifan-omp-mcp.cjs` sees stdin close and exits instead of holding pipes open on Windows.
+    try { child.stdin?.end(); } catch {}
+    try { child.stdin?.destroy(); } catch {}
+    try { child.stdout?.removeAllListeners(); child.stdout?.destroy(); } catch {}
+    try { child.stderr?.removeAllListeners(); child.stderr?.destroy(); } catch {}
+    try { child.removeAllListeners(); } catch {}
+    try {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+    } catch {}
+    try { child.unref?.(); } catch {}
+  }
+}
+
+/**
+ * Read a worker pane's live tail + cwd (or `LEADER_PANE_SNAPSHOT_DIR` in isolated tests), returning `{ snapshot, error }`.
+ * Calls `terminal.wait` first so the bridge enforces terminal scope directly (returning e.g. `TERMINAL_FORBIDDEN` for
+ * out-of-scope callers instead of an empty `terminal.list`), then fetches `cwd` best-effort via `terminal.list`.
+ */
+export async function readPaneSnapshotDetailed(terminal, env = process.env, deps = {}) {
+  if (!terminal) return { snapshot: null, error: { code: "INVALID_ARGUMENT", message: "terminal id is required" } };
   const snapDir = env?.LEADER_PANE_SNAPSHOT_DIR?.trim();
-  if (snapDir) return readSnapshotFromDir(snapDir, terminal);
+  if (snapDir) {
+    const snap = readSnapshotFromDir(snapDir, terminal);
+    return snap
+      ? { snapshot: snap, error: null }
+      : { snapshot: null, error: { code: "SNAPSHOT_NOT_FOUND", message: `no snapshot for ${terminal} in LEADER_PANE_SNAPSHOT_DIR` } };
+  }
 
-  const own = env?.ANTIFAN_TERMINAL_SESSION_ID || null;
-  const configDir = defaultDirs(env).configDir;
-  const registry = (deps.readRegistry ?? readRegistry)(configDir);
-  if (!own || !registry || !Array.isArray(registry.leaders) || !registry.leaders.includes(own)) return null;
-  if (registry.workers?.[terminal]?.leaderId !== own) return null;
-  if (!deps.mcp && !hasLiveBridgeForConfig(env, configDir)) return null;
+  const customStubGate = Boolean(env?.LEADER_MCP_AGENT_SCRIPT?.trim());
+  if (!customStubGate) {
+    const own = env?.ANTIFAN_TERMINAL_SESSION_ID || null;
+    const registry = (deps.readRegistry ?? readRegistry)(deps.configDir ?? defaultDirs(env).configDir);
+    if (!own || !registry || !Array.isArray(registry.leaders) || !registry.leaders.includes(own) || registry.workers?.[terminal]?.leaderId !== own) {
+      return { snapshot: null, error: { code: "NOT_LEADER_WORKER", message: "pane read only from the worker's own Leader" } };
+    }
+  }
 
-  const mcp = deps.mcp ?? new McpStdio();
-  const timeoutMs = deps.timeoutMs ?? PANE_PROBE_TIMEOUT_MS;
+  const customStub = Boolean(env?.LEADER_MCP_AGENT_SCRIPT?.trim());
+  if (!deps.mcp && !customStub) {
+    const defaultCfg = defaultDirs(env).configDir;
+    const configDir = deps.configDir ?? defaultCfg;
+    const allowEnvPort = !deps.configDir || path.resolve(deps.configDir) === path.resolve(defaultCfg);
+    if (!hasLiveBridgeForConfig(allowEnvPort ? env : null, configDir)) {
+      return { snapshot: null, error: { code: "MCP_BRIDGE_OFFLINE", message: `no AntiFan bridge config found in ${configDir}` } };
+    }
+    if (!env?.ANTIFAN_TERMINAL_SESSION_ID) {
+      return { snapshot: null, error: { code: "NO_ANTIFAN_SESSION", message: "ANTIFAN_TERMINAL_SESSION_ID is not set (run from an AntiFan terminal)" } };
+    }
+  }
+
+  const envTimeout = Number(env?.LEADER_PANE_PROBE_TIMEOUT_MS);
+  const timeoutMs = deps.timeoutMs ?? (Number.isFinite(envTimeout) && envTimeout > 0 ? envTimeout : PANE_PROBE_TIMEOUT_MS);
+  const mcp = deps.mcp ?? new PaneMcpClient({ env, spawnImpl: deps.spawn });
+  const deadline = Date.now() + timeoutMs;
+  const remainingMs = () => Math.max(100, deadline - Date.now());
   let timer = null;
   try {
     const query = (async () => {
-      if (!deps.mcp) await mcp.start();
-      const rows = extractTerminalRows(await mcp.call("terminal.list", { includeBuffer: false }));
-      const hit = rows.find((r) => (r?.id ?? r?.sessionId) === terminal);
-      if (!hit) return null;
-      const tail = await mcp.call("terminal.wait", { sessionId: terminal, condition: "output-match", pattern: "[\\s\\S]", timeoutMs: PANE_TAIL_WAIT_MS });
+      if (!deps.mcp) await mcp.start(remainingMs());
+      const waitTimeout = Math.min(PANE_TAIL_WAIT_MS, Math.max(200, remainingMs() - 200));
+      const tail = await mcp.call(
+        "terminal.wait",
+        { sessionId: terminal, condition: "output-match", pattern: "[\\s\\S]", timeoutMs: waitTimeout },
+        remainingMs(),
+      );
+      let cwd = null;
+      if (remainingMs() > 300) {
+        try {
+          const rows = extractTerminalRows(await mcp.call("terminal.list", { includeBuffer: false }, Math.min(3_000, remainingMs())));
+          const hit = rows.find((r) => (r?.id ?? r?.sessionId) === terminal);
+          if (typeof hit?.cwd === "string") cwd = hit.cwd;
+        } catch {
+          // cwd is optional metadata; outputTail already succeeded
+        }
+      }
       return {
-        terminal,
-        cwd: typeof hit.cwd === "string" ? hit.cwd : null,
-        buffer: typeof tail?.outputTail === "string" ? tail.outputTail : "",
-        lastSeq: typeof tail?.lastSeq === "number" ? tail.lastSeq : null,
+        snapshot: {
+          terminal,
+          cwd,
+          buffer: typeof tail?.outputTail === "string" ? tail.outputTail : "",
+          lastSeq: typeof tail?.lastSeq === "number" ? tail.lastSeq : null,
+        },
+        error: null,
       };
     })();
+    query.catch(() => {});
     return await Promise.race([
       query,
       new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error("pane probe timed out")), timeoutMs);
+        timer = setTimeout(() => reject(Object.assign(new Error(`pane probe timed out after ${timeoutMs} ms`), { code: "PANE_PROBE_TIMEOUT" })), timeoutMs);
         timer.unref?.();
       }),
     ]);
-  } catch {
-    return null;
+  } catch (err) {
+    return { snapshot: null, error: normalizePaneError(err) };
   } finally {
     clearTimeout(timer);
     if (!deps.mcp) mcp.stop();
   }
+}
+
+/**
+ * Read a worker pane's live tail + cwd (or `LEADER_PANE_SNAPSHOT_DIR` in isolated tests).
+ * Fail-open wrapper around `readPaneSnapshotDetailed` that returns `null` on error for callers like `leader-job wait`.
+ */
+export async function readPaneSnapshot(terminal, env = process.env, deps = {}) {
+  const res = await readPaneSnapshotDetailed(terminal, env, deps);
+  return res.snapshot;
 }
