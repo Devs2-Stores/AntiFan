@@ -1554,7 +1554,6 @@ describe('Bridge failure ledger, derived health, and record publish', () => {
 
   interface TestBridgeSurface {
     lastFailure: { code: string; message: string; at: number } | null;
-    lapsedSecretFirstRefusedAt: Map<string, number>;
     listening: boolean;
     healthTimer: NodeJS.Timeout | null;
     startedAt: number;
@@ -1894,14 +1893,20 @@ describe('Bridge failure ledger, derived health, and record publish', () => {
         assert.strictEqual(server.getStatus().lastFailure?.code, 'WS_AUTH_REFUSED', 'a secret never minted here still counts');
         ledger.lastFailure = null;
 
-        // Still presenting the same secret five minutes after its first refusal: it never re-paired.
-        for (const [verifier, at] of ledger.lapsedSecretFirstRefusedAt) {
-          ledger.lapsedSecretFirstRefusedAt.set(verifier, at - 5 * 60_000 - 1);
+        // The agent idled for hours, then its next tool call presents the same secret: still a re-pair signal.
+        const afterIdle = await openRefusedSocket(port, { headers: heldSecret });
+        assert.strictEqual(afterIdle.code, 4001);
+        assert.strictEqual(server.getStatus().lastFailure, undefined, 'idle time before the next call is not a failure');
+
+        // A holder looping on the lapsed secret never re-pairs: its twentieth refusal is recorded.
+        for (let refusals = 3; refusals < 19; refusals += 1) {
+          await openRefusedSocket(port, { headers: heldSecret });
         }
-        const overstayed = await openRefusedSocket(port, { headers: heldSecret });
-        assert.strictEqual(overstayed.code, 4001);
+        assert.strictEqual(server.getStatus().lastFailure, undefined);
+        const looping = await openRefusedSocket(port, { headers: heldSecret });
+        assert.strictEqual(looping.code, 4001);
         assert.strictEqual(server.getStatus().lastFailure?.code, 'WS_AUTH_REFUSED');
-        assert.strictEqual(server.getStatus().lastFailure?.message, 'retired attachment secret still presented after its re-pair window');
+        assert.strictEqual(server.getStatus().lastFailure?.message, 'retired attachment secret presented repeatedly without re-pairing');
         assert.strictEqual(server.getStatus().health, 'degraded');
       } finally {
         server.dispose();
