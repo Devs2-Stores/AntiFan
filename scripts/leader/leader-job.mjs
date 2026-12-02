@@ -60,6 +60,7 @@ import { buildUnblockedEvent, enrichNeedsMeBoard, findReadyJobs, watchDepUnblock
 import { applyQuestionsToBoard, collectPendingQuestions, EXIT_QUESTION, formatQuestionEvent, listPendingQuestions, nextWaitWake, readQuestionFile, validateQuestionId, validateReplyChoice, writeAnswerAtomic } from "./worker-questions.mjs";
 import { buildAgyResumeLine, buildOmpResumeInput, defaultAgyDataDir, resolveResumeTarget } from "./worker-resume.mjs";
 import { buildOmpLaunchCommand, prepareWorkerMcpOverlay } from "./worker-mcp-diet.mjs";
+import { inspectAgyLiveness, probeAgyPane, progressLogPathFor, readAgyProgressLog, scanAgyJobDirMtime } from "./agy-liveness.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
@@ -700,7 +701,11 @@ const GID_FIRST_TAB = "tab đầu tiên (không chỉ định gid)";
 
 function jobVars(job, n, reportPath, kind = "work", dir = null) {
   const vars = { JOB: job.job, KEY: job.slug, ROUND: n, REPORT_PATH: reportPath, KIND: kind };
-  if (dir !== null) vars.JOB_DIR = fwd(dir);
+  if (dir !== null) {
+    vars.JOB_DIR = fwd(dir);
+    const progPath = progressLogPathFor(dir, job.slug);
+    if (progPath) vars.PROGRESS_LOG_PATH = progPath;
+  }
   if (job.subject.kind === "adhoc") {
     vars.TITLE = job.subject.title;
   } else {
@@ -1808,6 +1813,7 @@ async function cmdDispatch(flags) {
     }
   }
   rendered = stripCapsBlock(rendered);
+  if (isAgy) rendered = ensureAgyProgressBlock(rendered, progressLogPathFor(dir, job.slug));
   if (caps) rendered = `${rendered.replace(/\s*$/, "")}\n${capsPromptBlock(caps, fwd(path.join(dir, `${job.slug}.r${n}.caps.json`)))}`;
   if (rendered !== text) fs.writeFileSync(promptPath, rendered);
 
@@ -2057,21 +2063,32 @@ export function inspectAgyReport(job, round, now = Date.now()) {
   return { exists: true, fresh: true, mtimeMs: st.mtimeMs, headStatus, status: parsed.status, complete, writing };
 }
 
-/** Latest activity timestamp (ms) of an Agy round: its dispatchedAt, fresh report mtime, or other artifacts in dir (excluding job.json, snapshots, and prompts). */
-function agyLastActivityAt(dir, round, reportInfo) {
-  let latest = typeof round.dispatchedAt === "number" ? round.dispatchedAt : 0;
-  if (reportInfo?.fresh && typeof reportInfo.mtimeMs === "number") latest = Math.max(latest, reportInfo.mtimeMs);
-  const promptName = typeof round.promptPath === "string" ? path.basename(round.promptPath) : null;
-  try {
-    for (const name of fs.readdirSync(dir)) {
-      if (name === "job.json" || name.startsWith("job.json.tmp-") || name === "snapshot-before.csv" || name.endsWith(".prompt.md") || /^launch-r\d+\.ps1$/.test(name) || /^omp-mcp-r\d+\.yml$/.test(name) || name === promptName) continue;
-      try {
-        const st = fs.statSync(path.join(dir, name));
-        if (st.isFile() && st.mtimeMs > latest) latest = st.mtimeMs;
-      } catch {}
-    }
-  } catch {}
-  return latest;
+/** Append the Agy progress log rule to an Agy round prompt if not already present. */
+export function ensureAgyProgressBlock(promptText, progressLogPath) {
+  if (typeof promptText !== "string" || !progressLogPath) return promptText;
+  if (promptText.includes(progressLogPath) || /\.progress\.log\b/.test(promptText)) return promptText;
+  const block = render(readTemplate("agy-progress.md"), { PROGRESS_LOG_PATH: progressLogPath }).trim();
+  const taskIdx = promptText.indexOf("\n# Việc");
+  if (taskIdx >= 0) {
+    return `${promptText.slice(0, taskIdx).trimEnd()}\n\n${block}\n${promptText.slice(taskIdx)}`;
+  }
+  return `${promptText.trimEnd()}\n\n${block}\n`;
+}
+
+/** Latest activity timestamp (ms) of an Agy round across jobDir, progress.log, worktree/cwd, transcript and optional pane info. */
+export function agyLastActivityAt(dir, round, reportInfo, opts = {}) {
+  const live = inspectAgyLiveness({
+    jobDir: dir,
+    job: opts.job ?? null,
+    round,
+    reportInfo,
+    agyDataDir: opts.agyDataDir ?? null,
+    paneInfo: opts.paneInfo ?? null,
+    now: opts.now ?? Date.now(),
+    worktreeOpts: opts.worktreeOpts ?? {},
+    env: opts.env ?? process.env,
+  });
+  return live.lastActivityAt ?? (typeof round?.dispatchedAt === "number" ? round.dispatchedAt : 0);
 }
 
 /** Registry liveness for an Agy terminal: "alive", "gone", or "unknown" when leader-terminals.json cannot be read. */
@@ -2152,6 +2169,7 @@ async function cmdWait(flags, opts = {}) {
   const { dir, job: initialJob } = loadJob(flags);
   const runsDir = runsDirOf(flags);
   const sessionsDir = one(flags, "sessions-dir") || defaultSessionsDir();
+  const agyDataDir = one(flags, "agy-data-dir") || defaultAgyDataDir();
   const pollMs = Math.max(10, Number(one(flags, "poll-ms") || FALLBACK_TICK_MS));
   const timeoutMs = one(flags, "timeout-min") !== undefined ? Number(one(flags, "timeout-min")) * 60000 : Infinity;
   if (Number.isNaN(timeoutMs)) throw new CliError(EXIT.USAGE, "--timeout-min must be a number");
@@ -2313,16 +2331,9 @@ async function cmdWait(flags, opts = {}) {
           continue;
         }
         if (info.writing) continue;
-        const lastAt = agyLastActivityAt(dir, r, info);
-        const quiet = Math.max(0, now - lastAt);
         const termState = agyTerminalRegistryState(r.worker.terminal);
-        let deadWhy = null;
         if (termState === "gone") {
-          deadWhy = `agy worker ${r.worker.terminal} is no longer in leader-terminals.json (terminal closed without valid report)`;
-        } else if (termState === "unknown" && quiet > staleMin * 60000) {
-          deadWhy = `agy worker ${r.worker.terminal}: no report or progress for ${Math.round(quiet / 60000)} min`;
-        }
-        if (deadWhy) {
+          const deadWhy = `agy worker ${r.worker.terminal} is no longer in leader-terminals.json (terminal closed without valid report)`;
           r.deadAt = now;
           r.deadWhy = deadWhy;
           job.state = stateAfterFailure(job, r);
@@ -2330,7 +2341,46 @@ async function cmdWait(flags, opts = {}) {
           emit({ cmd: "wait", event: "worker-dead", job: job.job, round: r.n, kind: r.kind, worker: r.worker.terminal, cli: "agy", why: deadWhy, runState: null, lastTool: null, state: job.state });
           return EXIT.WORKER_DEAD;
         }
-        if (!pendingQs.length && stallMs > 0 && now >= Math.max(stallDueAt.get(r.n) ?? 0, (r.stallNoticeAt ?? 0) + stallMs)) {
+        // Fast pre-check (jobDir + progress.log + report + dispatch) avoids scanning worktree/transcript/pane on every 2s tick.
+        const fastProgress = readAgyProgressLog(dir, job.slug, { afterMs: r.dispatchedAt ?? 0 });
+        const fastJobDir = scanAgyJobDirMtime(dir, r, fastProgress.path);
+        const fastLastAt = Math.max(
+          typeof r.dispatchedAt === "number" ? r.dispatchedAt : 0,
+          info.fresh && typeof info.mtimeMs === "number" ? info.mtimeMs : 0,
+          fastJobDir.mtimeMs ?? 0,
+          fastProgress.exists && fastProgress.fresh ? (fastProgress.mtimeMs ?? 0) : 0,
+        );
+        const fastQuiet = Math.max(0, now - fastLastAt);
+        const stallDue = !pendingQs.length && stallMs > 0 && now >= Math.max(stallDueAt.get(r.n) ?? 0, (r.stallNoticeAt ?? 0) + stallMs);
+        const needFullCheck = (termState === "unknown" && fastQuiet > staleMin * 60000) || (stallDue && fastQuiet >= stallMs);
+        if (!needFullCheck) {
+          if (stallMs > 0 && fastQuiet < stallMs) stallDueAt.set(r.n, now + stallMs - fastQuiet);
+          continue;
+        }
+        let live = inspectAgyLiveness({ jobDir: dir, job, round: r, reportInfo: info, agyDataDir, now });
+        let lastAt = live.lastActivityAt ?? fastLastAt;
+        let quiet = Math.max(0, now - lastAt);
+        const stillNeedsPane = !live.active && ((termState === "unknown" && quiet > staleMin * 60000) || (stallDue && quiet >= stallMs));
+        if (stillNeedsPane) {
+          const paneInfo = await probeAgyPane(r.worker.terminal);
+          live = inspectAgyLiveness({ jobDir: dir, job, round: r, reportInfo: info, agyDataDir, paneInfo, now });
+          lastAt = live.lastActivityAt ?? lastAt;
+          quiet = Math.max(0, now - lastAt);
+        }
+        if (termState === "unknown" && !live.active && quiet > staleMin * 60000) {
+          const deadWhy = `agy worker ${r.worker.terminal}: no report or progress for ${Math.round(quiet / 60000)} min`;
+          r.deadAt = now;
+          r.deadWhy = deadWhy;
+          job.state = stateAfterFailure(job, r);
+          saveJob(dir, job);
+          emit({ cmd: "wait", event: "worker-dead", job: job.job, round: r.n, kind: r.kind, worker: r.worker.terminal, cli: "agy", why: deadWhy, runState: live.paneState ?? null, lastTool: null, state: job.state, sources: live.sources });
+          return EXIT.WORKER_DEAD;
+        }
+        if (stallDue) {
+          if (live.active) {
+            stallDueAt.set(r.n, now + Math.min(stallMs, 60_000));
+            continue;
+          }
           if (quiet >= stallMs) {
             r.stallNoticeAt = now;
             saveJob(dir, job);
@@ -2345,9 +2395,11 @@ async function cmdWait(flags, opts = {}) {
               silentMin,
               lastTool: null,
               lastEventAt: lastAt,
-              runState: null,
+              lastActivitySource: live.source,
+              runState: live.paneState ?? null,
               stallMin,
-              note: `agy worker has no report or progress for ${silentMin} min: inspect ${r.reportPath}, nudge or close it, then run wait again`,
+              sources: live.sources,
+              note: `agy worker has no report or progress across jobDir/progressLog/worktree/transcript/pane for ${silentMin} min: inspect ${r.reportPath}, nudge or close it, then run wait again`,
             });
             return EXIT.STALLED;
           }
@@ -2504,7 +2556,7 @@ async function cmdWaitAny(flags) {
   const cleanupWaiter = registerLeaderWaiter(leader, "wait-any");
   const ac = new AbortController();
   try {
-    const passthrough = ["timeout-min", "poll-ms", "stale-min", "undelivered-sec", "stall-min", "sessions-dir", "runs-dir"];
+    const passthrough = ["timeout-min", "poll-ms", "stale-min", "undelivered-sec", "stall-min", "sessions-dir", "runs-dir", "agy-data-dir"];
     const watched = new Map();
     const watchNew = () => {
       for (const dir of dispatchedDirs()) {
@@ -3628,7 +3680,7 @@ function cmdStatus(flags) {
       jobDir: fwd(dir),
       state: job.state,
       ...(job.subject.kind === "adhoc" ? { subject: "adhoc", title: job.subject.title } : { issueId: job.subject.issueId, shop: job.subject.shop }),
-      ...jobProgress(job, runsDir),
+      ...jobProgress(job, runsDir, Date.now(), dir),
       rounds: job.rounds.length,
       roundsUsed: liveWorkRounds(job),
       maxRounds: MAX_ROUNDS_PER_JOB,
