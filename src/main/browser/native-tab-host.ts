@@ -6793,12 +6793,12 @@ export class NativeTabHost extends EventEmitter {
     // detach a temporarily-held view — and skipping the detach here is what leaves
     // a second full-size pane painted over the tab the user is looking at.
     if (!isActiveView) {
-      // Always throttle a non-active pane before detaching it from the window:
-      // detaching while unthrottled and toggling true afterwards leaves the hidden
-      // renderer reporting visible with unthrottled timers under the occlusion switches.
-      this.setWebContentsThrottling(this.liveViewContents(view), true);
+      // Only throttle a non-active pane while it is still attached to the window
+      // (never call setBackgroundThrottling on a detached WebContentsView — electron#52844).
       try {
-        if (this.shell.window && (typeof this.shell.window.isDestroyed !== 'function' || !this.shell.window.isDestroyed()) && this.shell.surface && this.isTabViewAttached(view)) {
+        const winAlive = this.shell.window && (typeof this.shell.window.isDestroyed !== 'function' || !this.shell.window.isDestroyed());
+        if (winAlive && this.shell.surface && this.isTabViewAttached(view)) {
+          this.setWebContentsThrottling(this.liveViewContents(view), true);
           this.shell.surface.removeChildView(view);
         }
       } catch {}
@@ -13274,7 +13274,16 @@ export class NativeTabHost extends EventEmitter {
     let entry = this.paintingHosts.get(view);
     if (!entry) {
       if (!this.liveViewContents(view) || this.captureLift?.view === view) return { ran: false };
-      const size = this.getTabContentBounds(tabId, paneId) ?? { width: 1280, height: 800 };
+      const tab = this.tabs.get(tabId);
+      const customViewport =
+        tab?.customViewport &&
+        Number.isFinite(tab.customViewport.width) &&
+        tab.customViewport.width > 0 &&
+        Number.isFinite(tab.customViewport.height) &&
+        tab.customViewport.height > 0
+          ? { width: Math.round(tab.customViewport.width), height: Math.round(tab.customViewport.height) }
+          : null;
+      const size = customViewport ?? this.getTabContentBounds(tabId, paneId) ?? { width: 1280, height: 800 };
       const origin = this.offscreenCaptureOrigin(size.width, size.height);
       let window: BrowserWindow | undefined;
       try {
@@ -13323,8 +13332,12 @@ export class NativeTabHost extends EventEmitter {
 
   private closePaintingHost(view: WebContentsView, entry: { window: BrowserWindow; count: number }, tabId?: string): void {
     if (this.paintingHosts?.get(view) !== entry) return;
-    // Throttle a pane before it leaves a window, never after (see releaseTemporaryAttach).
-    this.setWebContentsThrottling(this.liveViewContents(view), true);
+    const outerAttachHeld = (this.temporaryViewAttachCounts.get(view)?.count ?? 0) > 0;
+    const outerUnthrottleHeld = this.hasFrameUnthrottleHold(view);
+    // Throttle a pane before it leaves a window unless an outer attach/unthrottle hold still owns it.
+    if (!outerUnthrottleHeld) {
+      this.setWebContentsThrottling(this.liveViewContents(view), true);
+    }
     this.paintingHosts.delete(view);
     try {
       if (!entry.window.isDestroyed()) {
@@ -13333,7 +13346,17 @@ export class NativeTabHost extends EventEmitter {
       }
     } catch {}
     recordLifecycleEvent('tabhost.paintingHost', { tabId, phase: 'released' });
-    if (!this.isDisposed) this.reassertPresentedView();
+    if (!this.isDisposed) {
+      if (outerAttachHeld && this.shell.surface && !this.isTabViewAttached(view)) {
+        try {
+          const tab = tabId ? this.tabs.get(tabId) : undefined;
+          const isMobile = Boolean(tab && tab.mobileView === view);
+          this.attachTabView(view, isMobile);
+          this.layOutDetachedView(view);
+        } catch {}
+      }
+      this.reassertPresentedView();
+    }
   }
 
   /**

@@ -159,29 +159,39 @@ describe('capture frame starvation: activate the target, then dispatch', () => {
     assert.equal(duringTtl.timedOut, true);
     assert.equal(captureAttempts, 1);
 
-    // Once the first promise resolves (or after TTL expires with no in-flight raster), recovery succeeds.
-    releaseFirst();
+    // Do NOT settle firstPending: even if the original capturePage() promise stays wedged forever,
+    // once TTL expires the wedged in-flight entry is evicted and a fresh capturePage() probe succeeds.
     await new Promise((r) => setTimeout(r, 60));
     const recovered = await raw.captureNativeViewportRaster(harness.mockWc, 'png', 85, 200);
     assert.equal(recovered.timedOut, false);
+    assert.equal(captureAttempts, 2, 'after TTL expiry, a fresh capturePage() call must be issued even while the first promise stays wedged');
     assert.ok(recovered.bytes && recovered.bytes.length > 0);
+    // Settling the abandoned first promise later must not poison or disrupt anything.
+    releaseFirst();
   });
 
-  it('proactively clears cdpDrainingTargets via timer after drain expiry without waiting for another call', async () => {
+  it('proactively clears cdpDrainingTargets and attached bookkeeping via timer after drain expiry without waiting for another call', async () => {
     let detached = 0;
+    let attachCalls = 0;
+    let attached = false;
+    let sendCount = 0;
     const wc = {
       id: 77,
       isDestroyed: () => false,
       on: () => {},
       removeListener: () => {},
       debugger: {
-        isAttached: () => true,
-        attach: () => {},
-        detach: () => { detached += 1; },
+        isAttached: () => attached,
+        attach: () => { attachCalls += 1; attached = true; },
+        detach: () => { detached += 1; attached = false; },
         once: () => {},
         on: () => {},
         removeListener: () => {},
-        sendCommand: () => new Promise(() => {}), // never settles
+        sendCommand: () => {
+          sendCount += 1;
+          if (sendCount === 1) return new Promise(() => {}); // never settles
+          return Promise.resolve({ ok: true });
+        },
       },
     };
     const harness = createCaptureHarness();
@@ -192,5 +202,75 @@ describe('capture frame starvation: activate the target, then dispatch', () => {
     await new Promise((r) => setTimeout(r, 120));
     assert.equal(host.getStats().drainingTargetCount, 0, 'draining target must self-clean proactively');
     assert.equal(detached, 1, 'debugger must be detached when drain timer expires');
+    // Subsequent command must re-attach cleanly (proving cleanupCdpTarget cleared cdpAttachedWebContents).
+    const second = await host.sendCdpCommand(wc as never, 'Runtime.evaluate', {}, 200);
+    assert.deepEqual(second, { ok: true });
+    assert.equal(attachCalls, 2, 'next CDP command after drain expiry must re-attach debugger');
+  });
+
+  it('releases reacquired lift lease on starvation abort so withPaintingSurface can run and legacy captureScreenshot restores active tab', async () => {
+    const releasedReasons: string[] = [];
+    const switchedTabs: string[] = [];
+    let leaseCount = 0;
+    let paintingSurfaceRan = false;
+    let frameReady = false;
+    const harness = createCaptureHarness({
+      frameAlive: () => frameReady,
+    });
+    harness.setActiveTab('tab-foreground');
+    harness.ctx.switchTab = (id: string) => {
+      switchedTabs.push(id);
+      harness.setActiveTab(id);
+      return true;
+    };
+    harness.ctx.acquireCaptureLift = async (view: unknown) => {
+      leaseCount += 1;
+      const lease = {
+        view,
+        released: false,
+        release(reason: string) {
+          this.released = true;
+          releasedReasons.push(reason);
+        },
+      };
+      return lease as never;
+    };
+    harness.ctx.withPaintingSurface = async (_tabId, _pane, action) => {
+      paintingSurfaceRan = true;
+      frameReady = true;
+      try {
+        return await action();
+      } finally {
+        frameReady = false;
+      }
+    };
+
+    const envelope = await harness.devTools.captureVerificationScreenshot(undefined, 'tab-2', 'desktop');
+    assert.equal(paintingSurfaceRan, true);
+    assert.equal(envelope.backend, 'cdp');
+    assert.ok(envelope.data.length > 0);
+    assert.ok(
+      releasedReasons.includes('starvation-abort'),
+      `reacquired lift lease must be released before throwing starvation (got: ${releasedReasons.join(', ')})`
+    );
+    assert.ok(leaseCount >= 2);
+    assert.ok(switchedTabs.includes('tab-foreground'), 'foreground tab must be restored after starvation activation');
+
+    // Legacy captureScreenshot activating a background tab via ensureFramesForRaster must also restore the previous active tab.
+    switchedTabs.length = 0;
+    let legacyActivated = false;
+    const legacyHarness = createCaptureHarness({
+      frameAlive: () => legacyActivated,
+    });
+    legacyHarness.setActiveTab('tab-user');
+    legacyHarness.ctx.switchTab = (id: string) => {
+      switchedTabs.push(id);
+      legacyHarness.setActiveTab(id);
+      if (id === 'tab-2') legacyActivated = true;
+      return true;
+    };
+    const legacyB64 = await legacyHarness.devTools.captureScreenshot(undefined, 'tab-2', 'desktop');
+    assert.ok(legacyB64.length > 0);
+    assert.equal(switchedTabs.at(-1), 'tab-user', 'legacy captureScreenshot must restore previously active tab in finally');
   });
 });

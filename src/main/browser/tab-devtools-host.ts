@@ -1217,10 +1217,8 @@ export class TabDevToolsHost {
       const drainTtl = this.ctx.cdpDrainSelfCleanMs ?? CDP_DRAIN_SELF_CLEAN_MS;
       const expired = drainIsExpired(draining, admittedAt) || (draining.startedAt !== undefined && admittedAt - draining.startedAt >= drainTtl);
       if (expired) {
-        this.clearCdpDrainTimer(wcId);
+        this.cleanupCdpTarget(wcId);
         try { if (wc.debugger.isAttached()) wc.debugger.detach(); } catch {}
-        this.cdpDrainingTargets.delete(wcId);
-        this.cdpQueues.delete(wcId);
       } else {
         const details = buildDrainRefusalDetails(draining, admittedAt, { wcId, refusedMethod: method });
         throw new CaptureError(
@@ -1391,13 +1389,12 @@ export class TabDevToolsHost {
         this.cdpDrainTimers.delete(wcId);
       }
       if (this.cdpDrainingTargets.get(wcId)?.token !== token) return;
+      this.cleanupCdpTarget(wcId);
       try {
         if (wc && !wc.isDestroyed() && wc.debugger.isAttached()) {
           wc.debugger.detach();
         }
       } catch {}
-      this.cdpDrainingTargets.delete(wcId);
-      this.cdpQueues.delete(wcId);
     }, delayMs);
     cleanupTimer.unref?.();
     this.cdpDrainTimers.set(wcId, cleanupTimer);
@@ -1423,6 +1420,9 @@ export class TabDevToolsHost {
     if (listeners && wc && !wc.isDestroyed()) {
       if (listeners.onNavigate && typeof wc.removeListener === 'function') {
         try { wc.removeListener('did-navigate', listeners.onNavigate); } catch {}
+      }
+      if (listeners.onDetach && wc.debugger && typeof wc.debugger.removeListener === 'function') {
+        try { wc.debugger.removeListener('detach', listeners.onDetach); } catch {}
       }
       if (listeners.onMessage && wc.debugger && typeof wc.debugger.removeListener === 'function') {
         try { wc.debugger.removeListener('message', listeners.onMessage); } catch {}
@@ -2673,6 +2673,8 @@ export class TabDevToolsHost {
           );
         } catch {}
       }
+      // Restore the previously visible tab if ensureFramesForRaster activated a background tab.
+      this.restoreAfterStarvationActivation(targetId);
       // The capture may have resized the pane (custom viewport, zero-size repair).
       // The verification path restores layout in its own finally; this legacy path
       // must too, or the clobbered bounds stay until the next manual resize.
@@ -2863,6 +2865,12 @@ export class TabDevToolsHost {
       return liftLease;
     }
     this.restoreAfterStarvationActivation(targetId);
+    // Release any newly acquired lift lease before throwing so downstream painting-host
+    // retries see the view unheld and captureLiftQueue is never leaked.
+    if (liftLease && !liftLease.released) {
+      try { liftLease.release('starvation-abort'); } catch {}
+      liftLease = null;
+    }
 
     recordLifecycleEvent('capture.frameGate', { tabId: targetId, paneId: effectivePane, mode, probe: initial, steps, window: windowState, ...readLiftTelemetry() });
     const window = windowState
@@ -2939,7 +2947,9 @@ export class TabDevToolsHost {
         if (Date.now() - poisonedAt < poisonTtlMs) {
           return { bytes: null, timedOut: true };
         }
+        // Evict both poison and the wedged in-flight promise once TTL expires so a fresh capturePage() probe can run.
         this.nativeRasterPoisoned.delete(wcId);
+        this.nativeRasterInFlight.delete(wcId);
       }
     }
     let pending = wcId !== undefined ? this.nativeRasterInFlight.get(wcId) : undefined;
@@ -2951,8 +2961,8 @@ export class TabDevToolsHost {
         tracked.then(() => {
           if (this.nativeRasterInFlight.get(wcId) === tracked) {
             this.nativeRasterInFlight.delete(wcId);
+            this.nativeRasterPoisoned.delete(wcId);
           }
-          this.nativeRasterPoisoned.delete(wcId);
         }).catch(() => {});
       }
     }
@@ -2967,7 +2977,9 @@ export class TabDevToolsHost {
       });
       const image = await Promise.race([pending, bound]);
       if (!image) {
-        if (timedOut && wcId !== undefined) this.nativeRasterPoisoned.set(wcId, Date.now());
+        if (timedOut && wcId !== undefined && this.nativeRasterInFlight.get(wcId) === pending) {
+          this.nativeRasterPoisoned.set(wcId, Date.now());
+        }
         return { bytes: null, timedOut };
       }
       if (typeof image.isEmpty === 'function' && image.isEmpty()) return { bytes: null, timedOut: false };
@@ -3492,7 +3504,14 @@ export class TabDevToolsHost {
                     fullPageSlices = painted.slices ?? null;
                     recoveredViaPaintingHost = true;
                   }
-                } catch {}
+                } catch (paintErr: unknown) {
+                  if (
+                    (paintErr instanceof CaptureError && paintErr.code === 'TARGET_BUSY_DRAINING') ||
+                    (paintErr instanceof Error && 'code' in paintErr && (paintErr as { code?: unknown }).code === 'TARGET_STALE')
+                  ) {
+                    throw paintErr;
+                  }
+                }
               }
               if (!recoveredViaPaintingHost) {
                 if (mode === 'viewport') {
@@ -5254,12 +5273,18 @@ ${expression}
       }
     }
 
+    for (const timer of this.cdpDrainTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.cdpDrainTimers.clear();
     this.cdpAttachedByHost.clear();
     this.cdpAttachedWebContents.clear();
     this.cdpWebContentsRefs.clear();
     this.cdpListeners.clear();
     this.cdpQueues.clear();
     this.cdpDrainingTargets.clear();
+    this.nativeRasterPoisoned.clear();
+    this.nativeRasterInFlight.clear();
     this.stylesheetUrls.clear();
     this.isolatedContextIds.clear();
     this.trackerIsolation.clear();
