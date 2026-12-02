@@ -1957,7 +1957,10 @@ export class NativeTabHost extends EventEmitter {
         captureLiftState: () => this.captureLiftState(),
         isWindowRenderable: () => {
           const win = this.shell.capturePresentingWindow;
-          return !win.isDestroyed() && win.isVisible() && !win.isMinimized();
+          if (!win || (typeof win.isDestroyed === 'function' && win.isDestroyed())) return false;
+          if (typeof win.isVisible === 'function' && !win.isVisible()) return false;
+          if (typeof win.isMinimized === 'function' && win.isMinimized()) return false;
+          return true;
         },
         holdCapturePresence: () => this.holdCapturePresence(),
         withPaintingSurface: (tabId, paneId, action) => this.withPaintingSurface(tabId, paneId, action),

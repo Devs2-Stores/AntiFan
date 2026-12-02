@@ -155,11 +155,12 @@ describe('terminal.wait stays inside its invocation budget', () => {
 });
 
 describe('terminal.create on a dead bound tab', () => {
-  it('names the cause and the way to rebind', async () => {
+  it('names the cause and the way to rebind when both bound tab and home terminal are dead', async () => {
     const facade = facadeWith({
-      getSession: (id: string) => (id === 'terminal-home' ? { id, state: 'running' } : undefined),
+      listSessions: () => [{ id: 'terminal-home', state: 'closed' }] as never,
+      getSession: (id: string) => (id === 'terminal-home' ? { id, state: 'closed' } : undefined),
       createSplitSession: async () => {
-        throw new Error('no pane may be created for a dead tab');
+        throw new Error('no pane may be created when both tab and home terminal are dead');
       },
     });
     const ownership: TerminalOwnershipPort = {
@@ -187,5 +188,33 @@ describe('terminal.create on a dead bound tab', () => {
         return true;
       }
     );
+  });
+
+  it('falls back to the live home terminal anchor when the bound browser tab is dead', async () => {
+    const created: Array<{ parentId: string; ownerKey?: unknown }> = [];
+    const facade = facadeWith({
+      listSessions: () => [{ id: 'terminal-home', state: 'running' }] as never,
+      getSession: (id: string) => (id === 'terminal-home' ? { id, state: 'running' } : undefined),
+      createSplitSession: async (parentId: string, _cwd?: string, _c?: number, _r?: number, opts?: { ownerKey?: unknown }) => {
+        created.push({ parentId, ownerKey: opts?.ownerKey });
+        return 'split-home-1';
+      },
+    });
+    const ownership: TerminalOwnershipPort = {
+      ownerTabId: () => 'tab-dead',
+      homeTerminalId: () => 'terminal-home',
+      isHomeSplit: () => false,
+      tabAffiliation: () => ({ live: false }),
+    };
+    const catalogue = newCatalogue();
+    registerTerminalCapabilities(catalogue, facade, ownership);
+    const capability = catalogue.get('terminal.create');
+    assert.ok(capability);
+    const res = (await capability.execute({}, attachmentContext)) as { sessionId: string; ownerBound: boolean };
+    assert.equal(res.sessionId, 'split-home-1');
+    assert.equal(res.ownerBound, true);
+    assert.equal(created.length, 1);
+    assert.equal(created[0]?.parentId, 'terminal-home');
+    assert.equal(created[0]?.ownerKey, 'agent:home:terminal-home');
   });
 });
