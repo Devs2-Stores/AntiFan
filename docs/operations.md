@@ -28,7 +28,7 @@ Executable checks (build emitted TypeScript first):
 ```sh
 npm run typecheck
 npm run build:site-clone
-npx tsc -p .
+node scripts/tsc-gate.mjs -p .
 node --test --test-force-exit .compiled/test/main/theme-qa-workflow-differential-and-rollback.test.js .compiled/test/unit/sensory-and-spec-gate.test.js .compiled/test/unit/injected-script-store.test.js
 node --test packages/site-clone/dist/generators/theme-compiler.test.js packages/site-clone/dist/qa/dod-validator.test.js
 node scripts/run-electron.cjs scripts/smoke-media-freeze.cjs

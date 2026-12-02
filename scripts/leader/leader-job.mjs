@@ -52,21 +52,22 @@ import { createGate, formatGateSummary, gateBlockCheck, gateResolveHint, gatesOf
 import { index as shopFolderIndex } from "./shop-folder-index.mjs";
 import { workerTurnState } from "./worker-status.mjs";
 import { RestoreError, runRestore } from "./round-restore.mjs";
-import { applyDepsUpdate, blockingSummary, depState, formatDepsNextHint, resolveInitialDeps } from "./job-deps.mjs";
+import { applyDepsUpdate, blockingSummary, depChain, depState, formatDepsNextHint, resolveInitialDeps } from "./job-deps.mjs";
 import { parseSnapshotMaxMb, splitFilePatterns, takeSnapshot } from "./round-snapshot.mjs";
-import { BroadcastError, runBroadcast } from "./broadcast.mjs";
+import { BroadcastError, runBroadcast, runBroadcastFlush, runBroadcastPending } from "./broadcast.mjs";
 import { checkIdempotentRequest, recordRequest, showRequest } from "./request-ledger.mjs";
 import { buildUnblockedEvent, enrichNeedsMeBoard, findReadyJobs, watchDepUnblock } from "./job-ready.mjs";
 import { applyQuestionsToBoard, collectPendingQuestions, EXIT_QUESTION, formatQuestionEvent, listPendingQuestions, nextWaitWake, readQuestionFile, validateQuestionId, validateReplyChoice, writeAnswerAtomic } from "./worker-questions.mjs";
 import { buildAgyResumeLine, buildOmpResumeInput, defaultAgyDataDir, resolveResumeTarget } from "./worker-resume.mjs";
 import { buildOmpLaunchCommand, prepareWorkerMcpOverlay } from "./worker-mcp-diet.mjs";
+import { inspectAgyLiveness, probeAgyPane, progressLogPathFor, readAgyProgressLog, scanAgyJobDirMtime } from "./agy-liveness.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
 const DEFAULT_DATA_ROOT = "E:/Work/.antifan-data";
 const JOB_SCHEMA = "leader-job/1";
 const HOST = "Taiz";
-const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "force-load", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "dry-run", "ignore-deps", "no-snapshot", "idle", "busy", "send", "approve", "reject", "resume", "headless"]);
+const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "force-load", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "dry-run", "ignore-deps", "no-snapshot", "idle", "busy", "send", "pending", "flush", "approve", "reject", "resume", "headless"]);
 const VERIFY_KINDS = ["sheet", "dashboard", "storefront", "adhoc"];
 const VERIFY_STATUSES = ["PASS", "WARN", "FAIL", "UNREADABLE"];
 const PROBES = { themeId: "themeId.js", overflow: "overflow.js", "element-rect": "element-rect.js", "dashboard-issue": "dashboard-issue.js", "trello-card": "trello-card.js", "telegram-otp": "telegram-otp.js" };
@@ -338,7 +339,8 @@ Commands
   status [--leader TERMINAL] [--job DIR] [--all]    List open jobs and what blocks each. liveWorkers = worker terminals still
        open (run file present), leakedWorkers = those nobody needs (every one once the job is closed, else a replaced
        worker). A closed job that still has a live worker is listed too: close those terminals.
-       Each row shows roundsUsed/maxRounds (work+followup rounds that are not dead) and deadRounds/maxDeadRounds.
+       Each row shows roundsUsed/maxRounds (work+followup rounds that are not dead) and deadRounds/maxDeadRounds,
+       plus deps, depChain and blockingDeps when the job declares --after dependencies.
   needs-me [--leader T] [--all] [--stale-hours N] [--text]
        Read-only board of the Leader's jobs: pending mid-round questions (<job>/questions/) appear at the top of the list,
        followed by who waits for the user, dead workers, stale jobs, plus 'ready' (open jobs whose deps are all done)
@@ -346,11 +348,14 @@ Commands
   ready [--leader TERMINAL]
        List open jobs whose job.json.deps are all done (verified, user-approved or closed), with suggested dispatch commands.
   broadcast --text "<one line>" [--all|--idle|--busy] [--job DIR...] [--leader T] [--send]
+  broadcast --pending [--job DIR...] [--leader T]
+  broadcast --flush [--job DIR...] [--leader T] [--send]
        Select live workers of the Leader's open jobs (using worker-status/liveness), print a terminal.write
        {sessionId, message} payload for each idle OMP pane (running/waiting_user panes are marked deferred, never
        forced) and append a record to <jobDir>/broadcasts.jsonl for every matched job. --send delivers ready
-       payloads directly via the AntiFan MCP proxy (same Leader-scope check as close-worker.mjs; deferred panes
-       are still not forced).
+       payloads directly via the AntiFan MCP proxy (same Leader-scope check as close-worker.mjs) and queues
+       deferred/running workers in <jobDir>/broadcast-queue.jsonl. --pending lists queued messages; --flush
+       plans or (--send) delivers queued messages in FIFO order once workers are idle.
   lessons  List the PENDING lesson candidates that closing jobs stored in AntiFan Core (LEADER_LEARN=off disables learning).
   approve --job DIR [--allow-outstanding] [--force] [--request-id ID]  User said yes: state=user-approved; mints the one-time close token.
   gate-create --job DIR --title "<text>" [--blocks dispatch|close]
@@ -696,7 +701,11 @@ const GID_FIRST_TAB = "tab đầu tiên (không chỉ định gid)";
 
 function jobVars(job, n, reportPath, kind = "work", dir = null) {
   const vars = { JOB: job.job, KEY: job.slug, ROUND: n, REPORT_PATH: reportPath, KIND: kind };
-  if (dir !== null) vars.JOB_DIR = fwd(dir);
+  if (dir !== null) {
+    vars.JOB_DIR = fwd(dir);
+    const progPath = progressLogPathFor(dir, job.slug);
+    if (progPath) vars.PROGRESS_LOG_PATH = progPath;
+  }
   if (job.subject.kind === "adhoc") {
     vars.TITLE = job.subject.title;
   } else {
@@ -1804,6 +1813,7 @@ async function cmdDispatch(flags) {
     }
   }
   rendered = stripCapsBlock(rendered);
+  if (isAgy) rendered = ensureAgyProgressBlock(rendered, progressLogPathFor(dir, job.slug));
   if (caps) rendered = `${rendered.replace(/\s*$/, "")}\n${capsPromptBlock(caps, fwd(path.join(dir, `${job.slug}.r${n}.caps.json`)))}`;
   if (rendered !== text) fs.writeFileSync(promptPath, rendered);
 
@@ -2053,21 +2063,32 @@ export function inspectAgyReport(job, round, now = Date.now()) {
   return { exists: true, fresh: true, mtimeMs: st.mtimeMs, headStatus, status: parsed.status, complete, writing };
 }
 
-/** Latest activity timestamp (ms) of an Agy round: its dispatchedAt, fresh report mtime, or other artifacts in dir (excluding job.json, snapshots, and prompts). */
-function agyLastActivityAt(dir, round, reportInfo) {
-  let latest = typeof round.dispatchedAt === "number" ? round.dispatchedAt : 0;
-  if (reportInfo?.fresh && typeof reportInfo.mtimeMs === "number") latest = Math.max(latest, reportInfo.mtimeMs);
-  const promptName = typeof round.promptPath === "string" ? path.basename(round.promptPath) : null;
-  try {
-    for (const name of fs.readdirSync(dir)) {
-      if (name === "job.json" || name.startsWith("job.json.tmp-") || name === "snapshot-before.csv" || name.endsWith(".prompt.md") || /^launch-r\d+\.ps1$/.test(name) || /^omp-mcp-r\d+\.yml$/.test(name) || name === promptName) continue;
-      try {
-        const st = fs.statSync(path.join(dir, name));
-        if (st.isFile() && st.mtimeMs > latest) latest = st.mtimeMs;
-      } catch {}
-    }
-  } catch {}
-  return latest;
+/** Append the Agy progress log rule to an Agy round prompt if not already present. */
+export function ensureAgyProgressBlock(promptText, progressLogPath) {
+  if (typeof promptText !== "string" || !progressLogPath) return promptText;
+  if (promptText.includes(progressLogPath) || /\.progress\.log\b/.test(promptText)) return promptText;
+  const block = render(readTemplate("agy-progress.md"), { PROGRESS_LOG_PATH: progressLogPath }).trim();
+  const taskIdx = promptText.indexOf("\n# Việc");
+  if (taskIdx >= 0) {
+    return `${promptText.slice(0, taskIdx).trimEnd()}\n\n${block}\n${promptText.slice(taskIdx)}`;
+  }
+  return `${promptText.trimEnd()}\n\n${block}\n`;
+}
+
+/** Latest activity timestamp (ms) of an Agy round across jobDir, progress.log, worktree/cwd, transcript and optional pane info. */
+export function agyLastActivityAt(dir, round, reportInfo, opts = {}) {
+  const live = inspectAgyLiveness({
+    jobDir: dir,
+    job: opts.job ?? null,
+    round,
+    reportInfo,
+    agyDataDir: opts.agyDataDir ?? null,
+    paneInfo: opts.paneInfo ?? null,
+    now: opts.now ?? Date.now(),
+    worktreeOpts: opts.worktreeOpts ?? {},
+    env: opts.env ?? process.env,
+  });
+  return live.lastActivityAt ?? (typeof round?.dispatchedAt === "number" ? round.dispatchedAt : 0);
 }
 
 /** Registry liveness for an Agy terminal: "alive", "gone", or "unknown" when leader-terminals.json cannot be read. */
@@ -2148,6 +2169,7 @@ async function cmdWait(flags, opts = {}) {
   const { dir, job: initialJob } = loadJob(flags);
   const runsDir = runsDirOf(flags);
   const sessionsDir = one(flags, "sessions-dir") || defaultSessionsDir();
+  const agyDataDir = one(flags, "agy-data-dir") || defaultAgyDataDir();
   const pollMs = Math.max(10, Number(one(flags, "poll-ms") || FALLBACK_TICK_MS));
   const timeoutMs = one(flags, "timeout-min") !== undefined ? Number(one(flags, "timeout-min")) * 60000 : Infinity;
   if (Number.isNaN(timeoutMs)) throw new CliError(EXIT.USAGE, "--timeout-min must be a number");
@@ -2309,16 +2331,9 @@ async function cmdWait(flags, opts = {}) {
           continue;
         }
         if (info.writing) continue;
-        const lastAt = agyLastActivityAt(dir, r, info);
-        const quiet = Math.max(0, now - lastAt);
         const termState = agyTerminalRegistryState(r.worker.terminal);
-        let deadWhy = null;
         if (termState === "gone") {
-          deadWhy = `agy worker ${r.worker.terminal} is no longer in leader-terminals.json (terminal closed without valid report)`;
-        } else if (termState === "unknown" && quiet > staleMin * 60000) {
-          deadWhy = `agy worker ${r.worker.terminal}: no report or progress for ${Math.round(quiet / 60000)} min`;
-        }
-        if (deadWhy) {
+          const deadWhy = `agy worker ${r.worker.terminal} is no longer in leader-terminals.json (terminal closed without valid report)`;
           r.deadAt = now;
           r.deadWhy = deadWhy;
           job.state = stateAfterFailure(job, r);
@@ -2326,7 +2341,46 @@ async function cmdWait(flags, opts = {}) {
           emit({ cmd: "wait", event: "worker-dead", job: job.job, round: r.n, kind: r.kind, worker: r.worker.terminal, cli: "agy", why: deadWhy, runState: null, lastTool: null, state: job.state });
           return EXIT.WORKER_DEAD;
         }
-        if (!pendingQs.length && stallMs > 0 && now >= Math.max(stallDueAt.get(r.n) ?? 0, (r.stallNoticeAt ?? 0) + stallMs)) {
+        // Fast pre-check (jobDir + progress.log + report + dispatch) avoids scanning worktree/transcript/pane on every 2s tick.
+        const fastProgress = readAgyProgressLog(dir, job.slug, { afterMs: r.dispatchedAt ?? 0 });
+        const fastJobDir = scanAgyJobDirMtime(dir, r, fastProgress.path);
+        const fastLastAt = Math.max(
+          typeof r.dispatchedAt === "number" ? r.dispatchedAt : 0,
+          info.fresh && typeof info.mtimeMs === "number" ? info.mtimeMs : 0,
+          fastJobDir.mtimeMs ?? 0,
+          fastProgress.exists && fastProgress.fresh ? (fastProgress.mtimeMs ?? 0) : 0,
+        );
+        const fastQuiet = Math.max(0, now - fastLastAt);
+        const stallDue = !pendingQs.length && stallMs > 0 && now >= Math.max(stallDueAt.get(r.n) ?? 0, (r.stallNoticeAt ?? 0) + stallMs);
+        const needFullCheck = (termState === "unknown" && fastQuiet > staleMin * 60000) || (stallDue && fastQuiet >= stallMs);
+        if (!needFullCheck) {
+          if (stallMs > 0 && fastQuiet < stallMs) stallDueAt.set(r.n, now + stallMs - fastQuiet);
+          continue;
+        }
+        let live = inspectAgyLiveness({ jobDir: dir, job, round: r, reportInfo: info, agyDataDir, now });
+        let lastAt = live.lastActivityAt ?? fastLastAt;
+        let quiet = Math.max(0, now - lastAt);
+        const stillNeedsPane = !live.active && ((termState === "unknown" && quiet > staleMin * 60000) || (stallDue && quiet >= stallMs));
+        if (stillNeedsPane) {
+          const paneInfo = await probeAgyPane(r.worker.terminal);
+          live = inspectAgyLiveness({ jobDir: dir, job, round: r, reportInfo: info, agyDataDir, paneInfo, now });
+          lastAt = live.lastActivityAt ?? lastAt;
+          quiet = Math.max(0, now - lastAt);
+        }
+        if (termState === "unknown" && !live.active && quiet > staleMin * 60000) {
+          const deadWhy = `agy worker ${r.worker.terminal}: no report or progress for ${Math.round(quiet / 60000)} min`;
+          r.deadAt = now;
+          r.deadWhy = deadWhy;
+          job.state = stateAfterFailure(job, r);
+          saveJob(dir, job);
+          emit({ cmd: "wait", event: "worker-dead", job: job.job, round: r.n, kind: r.kind, worker: r.worker.terminal, cli: "agy", why: deadWhy, runState: live.paneState ?? null, lastTool: null, state: job.state, sources: live.sources });
+          return EXIT.WORKER_DEAD;
+        }
+        if (stallDue) {
+          if (live.active) {
+            stallDueAt.set(r.n, now + Math.min(stallMs, 60_000));
+            continue;
+          }
           if (quiet >= stallMs) {
             r.stallNoticeAt = now;
             saveJob(dir, job);
@@ -2341,9 +2395,11 @@ async function cmdWait(flags, opts = {}) {
               silentMin,
               lastTool: null,
               lastEventAt: lastAt,
-              runState: null,
+              lastActivitySource: live.source,
+              runState: live.paneState ?? null,
               stallMin,
-              note: `agy worker has no report or progress for ${silentMin} min: inspect ${r.reportPath}, nudge or close it, then run wait again`,
+              sources: live.sources,
+              note: `agy worker has no report or progress across jobDir/progressLog/worktree/transcript/pane for ${silentMin} min: inspect ${r.reportPath}, nudge or close it, then run wait again`,
             });
             return EXIT.STALLED;
           }
@@ -2500,7 +2556,7 @@ async function cmdWaitAny(flags) {
   const cleanupWaiter = registerLeaderWaiter(leader, "wait-any");
   const ac = new AbortController();
   try {
-    const passthrough = ["timeout-min", "poll-ms", "stale-min", "undelivered-sec", "stall-min", "sessions-dir", "runs-dir"];
+    const passthrough = ["timeout-min", "poll-ms", "stale-min", "undelivered-sec", "stall-min", "sessions-dir", "runs-dir", "agy-data-dir"];
     const watched = new Map();
     const watchNew = () => {
       for (const dir of dispatchedDirs()) {
@@ -3615,14 +3671,16 @@ function cmdStatus(flags) {
     leaked += leaks.length;
     const last = job.rounds.at(-1);
     const pendingGates = job.state === "closed" ? [] : pendingGatesOf(job);
-    const baseBlocking = job.state === "closed" && leaks.length ? `close the leaked worker terminals: ${leaks.map((w) => w.terminal).join(", ")}` : finishedUnsettled(job, runsDir) ?? `${blockingText(job)}${overrideSuffix(job)}`;
+    const dc = depChain(dir);
+    const blockedOpen = job.state === "open" && !dc.ready ? `blocked by unfinished deps: ${blockingSummary(dc.blocking)}${overrideSuffix(job)}` : null;
+    const baseBlocking = job.state === "closed" && leaks.length ? `close the leaked worker terminals: ${leaks.map((w) => w.terminal).join(", ")}` : finishedUnsettled(job, runsDir) ?? blockedOpen ?? `${blockingText(job)}${overrideSuffix(job)}`;
     emit({
       cmd: "status",
       job: job.job,
       jobDir: fwd(dir),
       state: job.state,
       ...(job.subject.kind === "adhoc" ? { subject: "adhoc", title: job.subject.title } : { issueId: job.subject.issueId, shop: job.subject.shop }),
-      ...jobProgress(job, runsDir),
+      ...jobProgress(job, runsDir, Date.now(), dir),
       rounds: job.rounds.length,
       roundsUsed: liveWorkRounds(job),
       maxRounds: MAX_ROUNDS_PER_JOB,
@@ -3635,6 +3693,8 @@ function cmdStatus(flags) {
       lastSettledAt: [...job.rounds].reverse().find((r) => r.settledAt)?.settledAt ?? null,
       lastWorker: last?.worker.terminal ?? null,
       blocking: pendingGates.length ? `${formatGateSummary(pendingGates)} | ${baseBlocking}` : baseBlocking,
+      ...(dc.hasDeps ? { deps: dc.deps, depChain: dc.chains } : {}),
+      ...(job.state !== "closed" && dc.blocking.length ? { blockingDeps: dc.blocking } : {}),
       ...(pendingGates.length ? { pendingGates } : {}),
       nextReportPath: reportPathFor(dir, job, job.rounds.length + 1),
       ...(overridesOf(job).length ? { overrides: overridesOf(job) } : {}),
@@ -4127,6 +4187,13 @@ function cmdRestore(flags) {
 }
 
 async function cmdBroadcast(flags) {
+  const pendingMode = one(flags, "pending") === true;
+  const flushMode = one(flags, "flush") === true;
+  if (pendingMode && flushMode) throw new CliError(EXIT.USAGE, "pass at most one of --pending or --flush");
+  if (pendingMode && one(flags, "send") === true) throw new CliError(EXIT.USAGE, "--pending is read-only and cannot be combined with --send");
+  if ((pendingMode || flushMode) && one(flags, "text") !== undefined) {
+    throw new CliError(EXIT.USAGE, `${pendingMode ? "--pending" : "--flush"} cannot be combined with --text`);
+  }
   const jobArgs = many(flags, "job");
   const explicitLeader = one(flags, "leader") || null;
   const leader = explicitLeader || process.env.ANTIFAN_TERMINAL_SESSION_ID || null;
@@ -4151,25 +4218,38 @@ async function cmdBroadcast(flags) {
     if (!leader) throw new CliError(EXIT.USAGE, "pass --leader TERMINAL or --job DIR (ANTIFAN_TERMINAL_SESSION_ID is not set)");
     jobs.push(...readLeaderJobs(leader));
   }
+  const sharedOpts = {
+    jobs,
+    leader,
+    explicitLeader,
+    runsDir: runsDirOf(flags),
+    sessionsDir: one(flags, "sessions-dir") || defaultSessionsDir(),
+    configDir: one(flags, "config-dir") || defaultDirs().configDir,
+    env: process.env,
+  };
   let res;
   try {
-    res = await runBroadcast({
-      text: one(flags, "text"),
-      all: one(flags, "all") === true,
-      idle: one(flags, "idle") === true,
-      busy: one(flags, "busy") === true,
-      send: one(flags, "send") === true,
-      jobs,
-      leader,
-      explicitLeader,
-      runsDir: runsDirOf(flags),
-      sessionsDir: one(flags, "sessions-dir") || defaultSessionsDir(),
-      configDir: one(flags, "config-dir") || defaultDirs().configDir,
-      env: process.env,
-    });
+    if (pendingMode) {
+      res = runBroadcastPending(sharedOpts);
+    } else if (flushMode) {
+      res = await runBroadcastFlush({ ...sharedOpts, send: one(flags, "send") === true });
+    } else {
+      res = await runBroadcast({
+        ...sharedOpts,
+        text: one(flags, "text"),
+        all: one(flags, "all") === true,
+        idle: one(flags, "idle") === true,
+        busy: one(flags, "busy") === true,
+        send: one(flags, "send") === true,
+      });
+    }
   } catch (e) {
     if (e instanceof BroadcastError) throw new CliError(e.code, e.message, e.extra);
     throw e;
+  }
+  if (pendingMode) {
+    emit({ cmd: "broadcast", ...res });
+    return res.exitCode;
   }
   for (const t of res.targets) emit({ cmd: "broadcast", type: "target", id: res.id, at: res.at, ...t });
   emit({
@@ -4178,17 +4258,20 @@ async function cmdBroadcast(flags) {
     id: res.id,
     at: res.at,
     leader: res.leader,
-    filter: res.filter,
+    ...(res.filter !== undefined ? { filter: res.filter } : {}),
     mode: res.mode,
-    text: res.text,
+    ...(res.text !== undefined ? { text: res.text } : {}),
     total: res.total,
     ready: res.ready,
     sent: res.sent,
     deferred: res.deferred,
+    ...(res.queued !== undefined ? { queued: res.queued } : {}),
+    ...(res.dropped !== undefined ? { dropped: res.dropped } : {}),
     failed: res.failed,
     targets: res.targets,
-    skipped: res.skipped,
+    ...(res.skipped !== undefined ? { skipped: res.skipped } : {}),
     logFiles: res.logFiles,
+    queueFiles: res.queueFiles,
     note: res.note,
   });
   return res.exitCode;

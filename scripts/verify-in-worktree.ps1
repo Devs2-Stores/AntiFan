@@ -108,7 +108,7 @@ try {
   Push-Location $Path
   try {
     $steps = @(
-      @{ Name = 'tsc'; Args = @('node_modules\typescript\bin\tsc', '-p', './') },
+      @{ Name = 'tsc'; Args = @('scripts\tsc-gate.mjs', '-p', './') },
       @{ Name = 'copy-static'; Args = @('scripts\copy-static.mjs') },
       @{ Name = 'check-renderer-assets'; Args = @('scripts\check-renderer-assets.mjs') }
     )

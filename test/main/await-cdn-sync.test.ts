@@ -7,6 +7,7 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { CapabilityCatalogue } from '../../src/main/tools/capability-catalogue';
 import { registerBrowserCapabilities } from '../../src/main/tools/browser-capabilities';
 import { BrowserControlPort, BrowserHostPort } from '../../src/main/tools/browser-control-port';
@@ -491,6 +492,321 @@ describe('await_cdn_sync on a Liquid source', () => {
         port.awaitCdnSync(makeTarget('tab-1', 1), { assetPath: 'assets/theme.css.liquid', expectContains: expectContains as never, ...poll }),
         (err: unknown) => code(err) === 'INVALID_ARGUMENT'
       );
+    }
+  });
+});
+
+describe('await_cdn_sync assetPath normalization and actionable errors', () => {
+  const poll = { reloadOnMatch: false, timeoutMs: 200, pollIntervalMs: 50 };
+
+  function makeThemeDir(files: Record<string, string> = { 'assets/theme.css': CSS }): string {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-cdn-sync-args-'));
+    fs.mkdirSync(path.join(root, 'layout'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'layout', 'theme.liquid'), '{{ content_for_layout }}', 'utf8');
+    for (const [rel, body] of Object.entries(files)) {
+      const abs = path.join(root, ...rel.split('/'));
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, body, 'utf8');
+    }
+    return root;
+  }
+
+  it('normalizes relative, bare, leading-slash, dot-slash, query-suffixed, absolute, file:// and CDN URL inputs to theme-relative assetPath', async () => {
+    const root = makeThemeDir({
+      'assets/theme.css': CSS,
+      'assets/css/sub.css': 'a{color:blue}',
+    });
+    try {
+      const themeCases = [
+        'assets/theme.css',
+        'theme.css',
+        './assets/theme.css',
+        '/assets/theme.css',
+        'assets\\theme.css',
+        'assets/theme.css?v=741#top',
+        path.join(root, 'assets', 'theme.css'),
+        path.join(root, 'assets', 'theme.css').replace(/\\/g, '/'),
+        pathToFileURL(path.join(root, 'assets', 'theme.css')).href,
+        'https://cdn.hstatic.net/themes/200001131105/1001525362/14/theme.css?v=740',
+        'https://shop.myshopify.com/cdn/shop/t/1/assets/theme.css?v=99',
+        '//theme.hstatic.net/2000001/1000002/14/theme.css?v=5#hash',
+      ];
+      for (const assetPath of themeCases) {
+        const port = new BrowserControlPort(host({
+          evalJs: async () => ({ url: 'https://cdn.hstatic.net/themes/1/2/14/theme.css?v=741', text: CSS }),
+        }));
+        const res = await port.awaitCdnSync(makeTarget('tab-1', 1), { assetPath, workspaceRoot: root, ...poll });
+        assert.strictEqual(res.synced, true, `expected synced for ${assetPath}`);
+        assert.strictEqual(res.assetPath, 'assets/theme.css', `expected normalized assetPath for ${assetPath}`);
+      }
+
+      const nestedCases = [
+        path.join(root, 'assets', 'css', 'sub.css'),
+        'https://shop.example.com/assets/css/sub.css?v=2',
+      ];
+      for (const assetPath of nestedCases) {
+        const port = new BrowserControlPort(host({
+          evalJs: async () => ({ url: 'https://shop.example.com/assets/css/sub.css?v=2', text: 'a{color:blue}' }),
+        }));
+        const res = await port.awaitCdnSync(makeTarget('tab-1', 1), { assetPath, workspaceRoot: root, ...poll });
+        assert.strictEqual(res.synced, true, `expected synced for ${assetPath}`);
+        assert.strictEqual(res.assetPath, 'assets/css/sub.css', `expected normalized nested assetPath for ${assetPath}`);
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('handles absolute paths to .liquid assets inside the workspace and falls back to .liquid when compiled asset has expectations', async () => {
+    const root = makeThemeDir({ 'assets/theme.css.liquid': 'body{color:{{ settings.c }}}' });
+    try {
+      const port = new BrowserControlPort(host({
+        evalJs: async () => ({ url: 'https://cdn.hstatic.net/themes/1/2/14/theme.css?v=9', text: CSS }),
+      }));
+      const absLiquid = await port.awaitCdnSync(makeTarget('tab-1', 1), {
+        assetPath: path.join(root, 'assets', 'theme.css.liquid'),
+        workspaceRoot: root,
+        expectContains: ['color:red'],
+        ...poll,
+      });
+      assert.strictEqual(absLiquid.synced, true);
+      assert.strictEqual(absLiquid.assetPath, 'assets/theme.css.liquid');
+      assert.strictEqual(absLiquid.compiledAsset, 'theme.css');
+
+      const compiledUrlWithExpect = await port.awaitCdnSync(makeTarget('tab-1', 1), {
+        assetPath: 'https://cdn.hstatic.net/themes/1/2/14/theme.css?v=9',
+        workspaceRoot: root,
+        expectContains: ['color:red'],
+        ...poll,
+      });
+      assert.strictEqual(compiledUrlWithExpect.synced, true);
+      assert.strictEqual(compiledUrlWithExpect.assetPath, 'assets/theme.css.liquid');
+      assert.strictEqual(compiledUrlWithExpect.compiledAsset, 'theme.css');
+
+      await assert.rejects(
+        port.awaitCdnSync(makeTarget('tab-1', 1), {
+          assetPath: 'https://cdn.hstatic.net/themes/1/2/14/theme.css?v=9',
+          workspaceRoot: root,
+          ...poll,
+        }),
+        (err: unknown) =>
+          code(err) === 'INVALID_ARGUMENT'
+          && /assets\/theme\.css\.liquid/.test(messageOf(err))
+          && /expectContains/.test(messageOf(err))
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses invalid URLs, template/section files, outside absolute paths and string expectations with concrete examples', async () => {
+    const root = makeThemeDir({ 'assets/theme.css': CSS });
+    const other = makeThemeDir({ 'assets/theme.css': CSS });
+    try {
+      const port = new BrowserControlPort(host({}));
+      await assert.rejects(
+        port.awaitCdnSync(makeTarget('tab-1', 1), { assetPath: '', workspaceRoot: root, ...poll }),
+        (err: unknown) => code(err) === 'INVALID_ARGUMENT' && /assets\/theme\.css/.test(messageOf(err))
+      );
+      await assert.rejects(
+        port.awaitCdnSync(makeTarget('tab-1', 1), { assetPath: 'https://cdn.hstatic.net/', workspaceRoot: root, ...poll }),
+        (err: unknown) => code(err) === 'INVALID_ARGUMENT' && /assets\/theme\.css/.test(messageOf(err))
+      );
+      for (const nonAsset of ['sections/header.liquid', 'layout/theme.liquid', 'templates/index.liquid', 'snippets/card.liquid']) {
+        await assert.rejects(
+          port.awaitCdnSync(makeTarget('tab-1', 1), { assetPath: nonAsset, workspaceRoot: root, expectContains: ['x'], ...poll }),
+          (err: unknown) => code(err) === 'INVALID_ARGUMENT' && /assets\//.test(messageOf(err))
+        );
+      }
+      await assert.rejects(
+        port.awaitCdnSync(makeTarget('tab-1', 1), { assetPath: path.join(other, 'assets', 'theme.css'), workspaceRoot: root, ...poll }),
+        (err: unknown) =>
+          code(err) === 'INVALID_ARGUMENT'
+          && /outside the bound workspace/.test(messageOf(err))
+          && /assets\/theme\.css/.test(messageOf(err))
+          && !messageOf(err).includes(root)
+      );
+      await assert.rejects(
+        port.awaitCdnSync(makeTarget('tab-1', 1), { assetPath: 'assets/theme.css.liquid', workspaceRoot: root, expectContains: 'color:red' as never, ...poll }),
+        (err: unknown) => code(err) === 'INVALID_ARGUMENT' && /\["color:red"\]/.test(messageOf(err))
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+      fs.rmSync(other, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('anti.theme.await_cdn_sync workspace resolution (themeRoot/cwd, inference and clear refusals)', () => {
+  function makeCapabilityHarness(boundWorkspaceRoot: string) {
+    const projectId = makeControlPlaneId('project');
+    const workspaceId = makeControlPlaneId('workspace');
+    const lease = issueRuntimeLease(projectId, workspaceId, 30_000, 1);
+    const catalogue = new CapabilityCatalogue({
+      runtime: { mode: 'standalone', lifecycle: 'active' },
+      projectId,
+      workspaceId,
+      runtimeId: lease.runtimeId,
+      hostEpoch: 1,
+      resolveTabId: (id: string) => (id === 'tab-1' ? id : undefined),
+      isTabAllowed: (bound: string, candidate: string) => bound === candidate,
+      getDocumentGeneration: () => 1,
+    });
+    registerBrowserCapabilities(catalogue, new BrowserControlPort(host({})), undefined, () => boundWorkspaceRoot);
+    const context = {
+      lease,
+      leaseToken: lease.token,
+      projectId,
+      workspaceId,
+      grant: 'write' as const,
+      browserTarget: { projectId, workspaceId, runtimeId: lease.runtimeId, tabId: 'tab-1', browserEpoch: 1, documentGeneration: 1 },
+    };
+    return { catalogue, context };
+  }
+
+  function makeParentWithTheme() {
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-cdn-sync-ws-'));
+    const theme = path.join(parent, 'shop-alpha');
+    fs.mkdirSync(path.join(theme, 'layout'), { recursive: true });
+    fs.mkdirSync(path.join(theme, 'assets'), { recursive: true });
+    fs.writeFileSync(path.join(theme, 'layout', 'theme.liquid'), '{{ content_for_layout }}', 'utf8');
+    fs.writeFileSync(path.join(theme, 'assets', 'theme.css'), CSS, 'utf8');
+    return { parent, theme };
+  }
+
+  it('accepts explicit themeRoot and cwd inside the bound workspace (or when unbound)', async () => {
+    const { parent, theme } = makeParentWithTheme();
+    try {
+      const bound = makeCapabilityHarness(parent);
+      const viaThemeRoot = (await bound.catalogue.dispatch('anti.theme.await_cdn_sync', {
+        assetPath: 'assets/theme.css',
+        themeRoot: theme,
+        reloadOnMatch: false,
+        timeoutMs: 200,
+        pollIntervalMs: 50,
+      }, bound.context)) as Record<string, unknown>;
+      assert.strictEqual(viaThemeRoot.synced, true);
+      assert.strictEqual(viaThemeRoot.assetPath, 'assets/theme.css');
+
+      const viaCwd = (await bound.catalogue.dispatch('anti.theme.await_cdn_sync', {
+        asset: 'theme.css',
+        cwd: theme,
+        reloadOnMatch: false,
+        timeoutMs: 200,
+        pollIntervalMs: 50,
+      }, bound.context)) as Record<string, unknown>;
+      assert.strictEqual(viaCwd.synced, true);
+      assert.strictEqual(viaCwd.assetPath, 'assets/theme.css');
+
+      const unbound = makeCapabilityHarness('');
+      const viaUnboundThemeRoot = (await unbound.catalogue.dispatch('anti.theme.await_cdn_sync', {
+        assetPath: 'assets/theme.css',
+        themeRoot: theme,
+        reloadOnMatch: false,
+        timeoutMs: 200,
+        pollIntervalMs: 50,
+      }, unbound.context)) as Record<string, unknown>;
+      assert.strictEqual(viaUnboundThemeRoot.synced, true);
+    } finally {
+      fs.rmSync(parent, { recursive: true, force: true });
+    }
+  });
+
+  it('infers a nested theme folder inside the bound workspace from an absolute assetPath', async () => {
+    const { parent, theme } = makeParentWithTheme();
+    try {
+      const { catalogue, context } = makeCapabilityHarness(parent);
+      const res = (await catalogue.dispatch('anti.theme.await_cdn_sync', {
+        assetPath: path.join(theme, 'assets', 'theme.css'),
+        reloadOnMatch: false,
+        timeoutMs: 200,
+        pollIntervalMs: 50,
+      }, context)) as Record<string, unknown>;
+      assert.strictEqual(res.synced, true);
+      assert.strictEqual(res.assetPath, 'assets/theme.css');
+    } finally {
+      fs.rmSync(parent, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses conflicting workspaceRoot / themeRoot / cwd values with INVALID_ARGUMENT', async () => {
+    const { parent, theme } = makeParentWithTheme();
+    try {
+      const { catalogue, context } = makeCapabilityHarness(parent);
+      await assert.rejects(
+        () => catalogue.dispatch('anti.theme.await_cdn_sync', {
+          assetPath: 'assets/theme.css',
+          workspaceRoot: parent,
+          themeRoot: theme,
+          reloadOnMatch: false,
+        }, context),
+        (err: unknown) => code(err) === 'INVALID_ARGUMENT' && /workspaceRoot.*themeRoot.*cwd/i.test(messageOf(err))
+      );
+    } finally {
+      fs.rmSync(parent, { recursive: true, force: true });
+    }
+  });
+
+  it('explains the bound workspace and how to point at a theme folder on WORKSPACE_MISMATCH and WORKSPACE_NOT_THEME', async () => {
+    const { parent, theme } = makeParentWithTheme();
+    const foreign = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-cdn-sync-foreign-'));
+    try {
+      const { catalogue, context } = makeCapabilityHarness(parent);
+      await assert.rejects(
+        () => catalogue.dispatch('anti.theme.await_cdn_sync', {
+          assetPath: 'assets/theme.css',
+          themeRoot: foreign,
+          reloadOnMatch: false,
+        }, context),
+        (err: unknown) =>
+          code(err) === 'WORKSPACE_MISMATCH'
+          && messageOf(err).includes(parent)
+          && messageOf(err).includes(foreign)
+          && /themeRoot|workspaceRoot/.test(messageOf(err))
+          && detailsOf(err)?.bound === parent
+          && detailsOf(err)?.requested === foreign
+      );
+
+      await assert.rejects(
+        () => catalogue.dispatch('anti.theme.await_cdn_sync', {
+          assetPath: 'assets/theme.css',
+          reloadOnMatch: false,
+        }, context),
+        (err: unknown) => {
+          if (code(err) !== 'WORKSPACE_NOT_THEME') return false;
+          const msg = messageOf(err);
+          const details = detailsOf(err);
+          return (
+            msg.includes(parent)
+            && /themeRoot|workspaceRoot/.test(msg)
+            && msg.includes('shop-alpha')
+            && details?.boundWorkspace === parent
+            && Array.isArray(details?.themeCandidates)
+            && (details?.themeCandidates as string[]).includes(theme)
+          );
+        }
+      );
+    } finally {
+      fs.rmSync(parent, { recursive: true, force: true });
+      fs.rmSync(foreign, { recursive: true, force: true });
+    }
+  });
+
+  it('allows .liquid sync without allowNonTheme when bound to a non-theme folder because .liquid reads no local files', async () => {
+    const { parent } = makeParentWithTheme();
+    try {
+      const { catalogue, context } = makeCapabilityHarness(parent);
+      const res = (await catalogue.dispatch('anti.theme.await_cdn_sync', {
+        assetPath: 'assets/theme.css.liquid',
+        expectContains: ['color:red'],
+        reloadOnMatch: false,
+        timeoutMs: 200,
+        pollIntervalMs: 50,
+      }, context)) as Record<string, unknown>;
+      assert.strictEqual(res.synced, true);
+      assert.strictEqual(res.compiledAsset, 'theme.css');
+    } finally {
+      fs.rmSync(parent, { recursive: true, force: true });
     }
   });
 });

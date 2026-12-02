@@ -79,6 +79,7 @@ import { pendingAskOf } from "./ask-dialog.mjs";
 import { FALLBACK_TICK_MS, nextRunChange } from "./event-wait.mjs";
 import { collectOverlaps, DONE_STATES, isGlob } from "./file-overlap.mjs";
 import { defaultSessionsDir, effectiveRunState, pidAlive, sessionActivityAt, START_GRACE_MS } from "./worker-liveness.mjs";
+import { collectPendingQuestions } from "./worker-questions.mjs";
 import { liveness, workerTranscriptText } from "./worker-status.mjs";
 
 const DEFAULT_DATA_ROOT = "E:/Work/.antifan-data";
@@ -98,6 +99,27 @@ export function defaultDirs(env = process.env) {
 
 export function ledgerFileOf(dirs, leader) {
   return path.join(dirs.ledgerDir, `${leader}-events.jsonl`);
+}
+
+export const INBOX_SCHEMA = "leader-inbox/1";
+export const WAKE_INBOX_KINDS = new Set(["settled", "question", "escalation", "dead", "stalled", "needs_input"]);
+export const NON_WAKE_INBOX_KINDS = new Set(["note", "progress", "status", "info", "log", "alive", "task-note", "task_update", "new-worker"]);
+
+/** Per-leader mailbox directory: `<ledgerDir>/<leader>`. */
+export function leaderDirOf(dirs, leader) {
+  return path.join(dirs.ledgerDir, leader);
+}
+
+/** Append-only mailbox file `<leaderDir>/inbox.jsonl` (derived from `dirs` + `leader`, or sibling of `eventsFile`). */
+export function inboxFileOf(eventsFileOrDirs, leader = null) {
+  if (typeof eventsFileOrDirs === "string") {
+    const dir = path.dirname(eventsFileOrDirs);
+    const base = path.basename(eventsFileOrDirs);
+    const suffix = "-events.jsonl";
+    const id = leader || (base.endsWith(suffix) ? base.slice(0, -suffix.length) : base.replace(/\.jsonl$/, ""));
+    return path.join(dir, id, "inbox.jsonl");
+  }
+  return path.join(leaderDirOf(eventsFileOrDirs, leader), "inbox.jsonl");
 }
 
 /** The Manager's Leader registry; null when it cannot be read (a lock error is retried twice). */
@@ -246,6 +268,149 @@ export function appendEvents(file, events, now) {
   );
   // A line cut by a crashed writer is closed first, so it costs one damaged line instead of gluing to the next record.
   fs.appendFileSync(file, `${endsMidLine(file) ? "\n" : ""}${lines.join("\n")}\n`);
+}
+
+/** Map a fleet-watch event (or raw mailbox event) into a normalized append-only inbox record (without `seq`). */
+export function normalizeInboxEvent(ev, ctx = {}) {
+  if (!ev || typeof ev !== "object") return null;
+  const rawKind = String(ev.rawKind ?? ev.kind ?? "");
+  const lower = String(ev.kind ?? "").toLowerCase();
+  const jobInfo = ev.terminal && ctx.jobIndex ? ctx.jobIndex.get(ev.terminal) ?? null : null;
+  const job = ev.job ?? jobInfo?.id ?? null;
+  const jobDir = ev.jobDir ?? jobInfo?.dir ?? null;
+  const questionId = ev.questionId ?? ev.question?.id ?? null;
+  let kind = "note";
+  let wake = false;
+
+  if (lower === "question") {
+    kind = "question";
+    wake = true;
+  } else if (lower === "needs-input" || lower === "needs_input") {
+    kind = "needs_input";
+    wake = true;
+  } else if (lower === "report") {
+    const st = typeof ev.status === "string" ? ev.status.toUpperCase() : null;
+    if (st === "NEEDS_INPUT") {
+      kind = "needs_input";
+      wake = true;
+    } else if (st === "DONE" || st === "PENDING") {
+      kind = "settled";
+      wake = true;
+    } else if (st === "FAILED") {
+      kind = "escalation";
+      wake = true;
+    } else {
+      kind = "note";
+      wake = false;
+    }
+  } else if (lower === "settled" || lower === "worker_done" || lower === "done" || lower === "worker-idle") {
+    kind = "settled";
+    wake = true;
+  } else if (lower === "worker-dead" || lower === "dead") {
+    kind = "dead";
+    wake = true;
+  } else if (lower === "worker-stale" || lower === "stalled" || lower === "stale") {
+    kind = "stalled";
+    wake = true;
+  } else if (
+    lower === "escalation" ||
+    lower === "failed" ||
+    lower === "worker-ended" ||
+    lower === "worker-undelivered" ||
+    lower === "worker-no-omp" ||
+    lower === "idle-without-report" ||
+    lower === "overlap"
+  ) {
+    kind = "escalation";
+    wake = true;
+  } else if (lower === "worker-gone") {
+    if (ev.by === "close-worker" || ctx.wakeGone === false) {
+      kind = "note";
+      wake = false;
+    } else {
+      kind = "escalation";
+      wake = true;
+    }
+  } else if (NON_WAKE_INBOX_KINDS.has(lower)) {
+    kind = lower === "progress" ? "progress" : "note";
+    wake = false;
+  } else if (ev.wake === true) {
+    kind = lower || "escalation";
+    wake = true;
+  }
+
+  if (ev.wake === false) wake = false;
+
+  const rawDetail = ev.detail ?? ev.why ?? (typeof ev.question?.text === "string" ? ev.question.text : null) ?? ev.message ?? null;
+  const detail = rawDetail ? String(rawDetail).replace(/\s+/g, " ").trim().slice(0, 240) : null;
+  return {
+    schema: INBOX_SCHEMA,
+    at: typeof ev.at === "number" && Number.isFinite(ev.at) ? ev.at : (ctx.now ?? Date.now()),
+    leader: ctx.leader ?? ev.leader ?? null,
+    ...(typeof ev.key === "string" && ev.key ? { key: ev.key } : {}),
+    kind,
+    rawKind: rawKind || kind,
+    wake,
+    terminal: ev.terminal ?? null,
+    job,
+    jobDir: jobDir ? String(jobDir).replace(/\\/g, "/") : null,
+    ...(questionId ? { questionId } : {}),
+    ...(ev.status ? { status: ev.status } : {}),
+    ...(ev.report ? { report: String(ev.report).replace(/\\/g, "/") } : {}),
+    ...(detail ? { detail } : {}),
+  };
+}
+
+/** Read all valid JSONL records from `<leaderDir>/inbox.jsonl` (missing or damaged lines skipped). */
+export function readInbox(inboxFile) {
+  let text;
+  try {
+    text = fs.readFileSync(inboxFile, "utf8");
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try {
+      const rec = JSON.parse(line);
+      if (rec && typeof rec === "object" && !Array.isArray(rec)) out.push(rec);
+    } catch {
+      // skip damaged line
+    }
+  }
+  return out;
+}
+
+/**
+ * Append normalized fleet events to `<leaderDir>/inbox.jsonl` with monotonic `seq` and `key` dedupe.
+ * Returns the newly appended records (each with its assigned `seq`).
+ */
+export function appendInboxEvents(inboxFile, rawEvents, ctx = {}) {
+  if (!inboxFile || !Array.isArray(rawEvents) || !rawEvents.length) return [];
+  const existing = readInbox(inboxFile);
+  let lastSeq = 0;
+  const seenKeys = new Set();
+  for (const rec of existing) {
+    if (Number.isInteger(rec.seq) && rec.seq > lastSeq) lastSeq = rec.seq;
+    if (typeof rec.key === "string" && rec.key) seenKeys.add(rec.key);
+  }
+  const appended = [];
+  for (const raw of rawEvents) {
+    const norm = normalizeInboxEvent(raw, ctx);
+    if (!norm) continue;
+    if (norm.key) {
+      if (seenKeys.has(norm.key)) continue;
+      seenKeys.add(norm.key);
+    }
+    lastSeq += 1;
+    appended.push({ seq: lastSeq, ...norm });
+  }
+  if (!appended.length) return [];
+  fs.mkdirSync(path.dirname(inboxFile), { recursive: true });
+  const lines = appended.map((r) => JSON.stringify(r));
+  fs.appendFileSync(inboxFile, `${endsMidLine(inboxFile) ? "\n" : ""}${lines.join("\n")}\n`);
+  return appended;
 }
 
 // ----------------------------------------------------------------------------------------- report files
@@ -533,11 +698,11 @@ export function computeEvents(rows, ledger) {
 
 export const unreported = (events, ledger) => events.filter((e) => !ledger.reported.has(e.key));
 
-/** 4 dead / stale / no OMP, 5 needs input, 7 never started, else 0. */
+/** 4 dead / stale / no OMP, 5 needs input (or mid-round question), 7 never started, else 0. */
 export function exitCodeFor(events) {
   const has = (pred) => events.some(pred);
   if (has((e) => e.kind === "worker-dead" || e.kind === "worker-stale" || e.kind === "worker-no-omp")) return 4;
-  if (has((e) => e.kind === "needs-input" || e.needsInput)) return 5;
+  if (has((e) => e.kind === "needs-input" || e.kind === "question" || e.needsInput)) return 5;
   if (has((e) => e.kind === "worker-undelivered")) return 7;
   return 0;
 }
@@ -604,6 +769,24 @@ export function scanFleet(opts, now = Date.now(), ledger = null) {
     }
   });
   const all = computeEvents(rows, led);
+  if (!opts.serve && typeof opts.jobsRoot === "string" && opts.jobsRoot.length > 0) {
+    for (const q of scanPendingQuestions(opts.jobsRoot, opts.leader)) {
+      all.push({
+        key: questionKey(q),
+        kind: "question",
+        terminal: q.worker ?? null,
+        incarnation: null,
+        title: "",
+        job: q.job,
+        jobDir: q.jobDir,
+        questionId: q.id,
+        round: q.round ?? null,
+        question: q,
+        needsInput: true,
+        message: `${q.job} ${q.id}${q.worker ? ` (${q.worker})` : ""}: ${oneLine(q.text, 140)} -> ${questionReplyAction(q)}`,
+      });
+    }
+  }
   return { rows, ledger: led, events: unreported(all, led), registry };
 }
 
@@ -617,7 +800,25 @@ export async function watchFleet(opts) {
     if (scan.events.length) {
       // While a --serve owns the ledger a one-shot call only looks: recording would take the events the serve still owes.
       const servedBy = opts.peek ? null : liveServeHolder(serveLockFileOf(opts.eventsFile), now);
-      if (!opts.peek && !servedBy) appendEvents(opts.eventsFile, scan.events, now);
+      if (!opts.peek && !servedBy) {
+        appendEvents(opts.eventsFile, scan.events, now);
+        const inboxFile = opts.inboxFile || inboxFileOf(opts.eventsFile, opts.leader);
+        let jobIndex = new Map();
+        if (typeof opts.jobsRoot === "string" && opts.jobsRoot.length > 0) {
+          try {
+            const c = jobsCache(opts.jobsRoot);
+            c.refresh();
+            jobIndex = jobIndexOf(c.of(opts.leader));
+          } catch {}
+        }
+        const withStatus = new Set(scan.events.filter((e) => e.kind === "report" && e.status).map((e) => e.terminal));
+        const inboxInput = scan.events.map((e) =>
+          e.kind === "worker-idle" && withStatus.has(e.terminal) ? { ...e, wake: false } : e,
+        );
+        try {
+          appendInboxEvents(inboxFile, inboxInput, { leader: opts.leader, now, jobIndex });
+        } catch {}
+      }
       const note = servedBy ? `peek only: --serve pid ${servedBy.pid} owns ${opts.eventsFile}; it reports these events` : undefined;
       return { code: exitCodeFor(scan.events), rows: scan.rows, events: scan.events, timedOut: false, ...(note ? { note } : {}) };
     }
@@ -828,6 +1029,41 @@ const changedFile = (before, after) => [...after].find(([f, v]) => before.has(f)
 const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
 const JOB_SCHEMA = "leader-job/1";
 
+const questionKey = (q) => `question:${q.job}:${q.id}`;
+const questionReplyAction = (q) => {
+  const optFlag = Array.isArray(q.options) && q.options.length ? ' [--choice "<option>"]' : "";
+  return `node scripts/leader/leader-job.mjs reply --job ${q.jobDir} --id ${q.id} --text "<answer>"${optFlag}`;
+};
+const questionDetail = (q) => {
+  const opts = Array.isArray(q.options) && q.options.length ? ` | options: ${q.options.map((o) => JSON.stringify(o)).join(", ")}` : "";
+  return `${q.id}: "${oneLine(q.text, 140)}"${opts}`;
+};
+
+/** Read unanswered mid-round questions across open jobs of `leader` under `jobsRoot` (fail-open on missing dir). */
+function scanPendingQuestions(jobsRoot, leader) {
+  let names;
+  try {
+    names = fs.readdirSync(jobsRoot);
+  } catch {
+    return [];
+  }
+  const openJobs = [];
+  for (const name of names) {
+    const dir = path.join(jobsRoot, name);
+    let job;
+    try {
+      job = JSON.parse(fs.readFileSync(path.join(dir, "job.json"), "utf8"));
+    } catch {
+      continue;
+    }
+    if (!job || job.schema !== JOB_SCHEMA) continue;
+    if (leader && job.leader?.terminal !== leader) continue;
+    if (job.state === "closed") continue;
+    openJobs.push({ dir, job });
+  }
+  return collectPendingQuestions(openJobs);
+}
+
 /** job.json of every job dir under jobsRoot, re-read only when its mtime or size changed. */
 export function jobsCache(jobsRoot) {
   const cache = new Map();
@@ -1012,6 +1248,8 @@ export function createServe(opts, io = {}) {
     overlaps: new Map(),
     overlapAt: -Infinity,
     overlapError: null,
+    questions: [],
+    questionWorkers: new Set(),
     jobsAt: -Infinity,
     jobsError: null,
     jobIndex: new Map(),
@@ -1213,6 +1451,7 @@ export function createServe(opts, io = {}) {
     const stale = new Set();
     for (const r of rows) {
       if (r.phase !== "stale") continue;
+      if (st.questionWorkers.has(r.terminal)) continue;
       stale.add(r.terminal);
       let activityAt = null;
       try {
@@ -1277,6 +1516,38 @@ export function createServe(opts, io = {}) {
     `jobs ${p.jobs.join(" + ")}${p.workers.length ? ` (workers ${p.workers.join(", ")})` : ""} share ${p.files.slice(0, 3).join(", ")}${p.files.length > 3 ? ` +${p.files.length - 3} more` : ""}`;
   const overlapEntry = (p) => ({ label: "overlap", tag: `overlap ${p.jobs.join("+")}`, terminal: null, title: "", jobDir: null, report: null, detail: overlapDetail(p), action: action("overlap") });
 
+  const questionEntry = (q) => {
+    const row = q.worker ? rowOf(q.worker) : null;
+    return {
+      label: "question",
+      tag: `question ${q.worker || q.job} ${q.id}`,
+      terminal: q.worker ?? null,
+      title: row?.title ?? "",
+      jobDir: q.jobDir,
+      report: null,
+      detail: questionDetail(q),
+      action: questionReplyAction(q),
+    };
+  };
+
+  function refreshQuestions(t) {
+    if (st.jobsError) return;
+    const openJobs = jobs.of(opts.leader).filter(({ job }) => job.state !== "closed");
+    const pending = collectPendingQuestions(openJobs);
+    st.questions = pending;
+    st.questionWorkers = new Set(pending.map((q) => q.worker).filter(Boolean));
+    for (const q of pending) {
+      const key = questionKey(q);
+      const row = q.worker ? rowOf(q.worker) : null;
+      queue(
+        { key, kind: "question", terminal: q.worker ?? null, title: row?.title ?? "", job: q.job, jobDir: q.jobDir, questionId: q.id, question: q },
+        t,
+        questionEntry(q),
+        row?.phase ?? null,
+      );
+    }
+  }
+
   function refreshOverlaps(t) {
     if (t - st.overlapAt < overlapMs || st.jobsError) return;
     st.overlapAt = t;
@@ -1319,6 +1590,7 @@ export function createServe(opts, io = {}) {
       else if (r.phase === "stale" && stall?.confirmed) item(stall.key, "worker-stale", stall.why);
       else if (OPEN_PHASES.has(r.phase)) item(`${r.phase}:${r.terminal}:${r.runSeq}`, `open:${r.phase}`, openDetail(r));
     }
+    for (const q of st.questions) items.push({ key: questionKey(q), ...questionEntry(q) });
     for (const p of st.overlaps.values()) items.push({ key: p.key, ...overlapEntry(p) });
     if (st.scanError && t - st.scanErrorSince >= realertMs) {
       items.push({ key: "scan-error", label: "watcher-error", terminal: null, title: "", jobDir: null, report: null, detail: `scan failing for ${Math.round((t - st.scanErrorSince) / 60_000)} min: ${st.scanError}`, action: action("watcher-error") });
@@ -1343,7 +1615,7 @@ export function createServe(opts, io = {}) {
       const nowPhase = p.terminal ? rowOf(p.terminal)?.phase ?? "gone" : null;
       return render({ ...p.entry, note: p.phase && nowPhase && nowPhase !== p.phase ? `now ${nowPhase}` : null });
     });
-    const covered = (it) => (it.terminal && batch.some((p) => p.terminal === it.terminal)) || batch.some((p) => p.ev.key === it.key);
+    const covered = (it) => (it.label !== "question" && it.terminal && batch.some((p) => p.terminal === it.terminal)) || batch.some((p) => p.ev.key === it.key);
     const rest = items.filter((it) => !covered(it));
     const tail = rest.some(due(t)) ? rest : [];
     const head = batch.length + tail.length > 1 ? `[${itemIndex(batch.map((p) => p.entry), tail.length ? INDEX_MAX - 100 : INDEX_MAX)}${tail.length ? ` || unresolved: ${itemIndex(tail, 100)}` : ""}] :: ` : "";
@@ -1351,6 +1623,18 @@ export function createServe(opts, io = {}) {
     out(`FLEET! ${batch.length} event${batch.length === 1 ? "" : "s"} ${isoOf(t)} :: ${head}${segs.join(" | ")}${more}`);
     st.lastWakeAt = t;
     record(batch.flatMap((p) => [p.ev, ...p.extra]), t);
+    const inboxFile = opts.inboxFile || inboxFileOf(opts.eventsFile, opts.leader);
+    try {
+      const inboxBatch = batch.map((p) => ({
+        ...p.ev,
+        jobDir: p.ev.jobDir ?? p.entry?.jobDir ?? null,
+        report: p.ev.report ?? p.entry?.report ?? null,
+        detail: p.entry?.detail ?? p.ev.why ?? null,
+      }));
+      appendInboxEvents(inboxFile, inboxBatch, { leader: opts.leader, now: t, jobIndex: st.jobIndex });
+    } catch (e) {
+      log(t, `inbox append failed (${e?.code ?? e?.message}): wake line still emitted`);
+    }
     for (const p of batch) st.alerted.set(p.ev.key, t);
     for (const it of items) if (covered(it) || tail.length) st.alerted.set(it.key, t);
   }
@@ -1465,6 +1749,7 @@ export function createServe(opts, io = {}) {
     }
     refreshJobs(t);
     handleEvents(scan, t);
+    refreshQuestions(t);
     trackStalls(scan.rows, t);
     refreshOverlaps(t);
     for (const r of scan.rows) {
@@ -1620,6 +1905,7 @@ export function parseArgs(argv, env = process.env) {
     runsDir: dirs.runsDir,
     sessionsDir: defaultSessionsDir(),
     eventsFile: null,
+    inboxFile: null,
     reports: new Map(),
     once: false,
     peek: false,
@@ -1650,6 +1936,7 @@ export function parseArgs(argv, env = process.env) {
     else if (a === "--runs-dir") opts.runsDir = value();
     else if (a === "--sessions-dir") opts.sessionsDir = value();
     else if (a === "--events-file") opts.eventsFile = value();
+    else if (a === "--inbox-file") opts.inboxFile = value();
     else if (a === "--report") {
       const spec = value();
       const eq = spec.indexOf("=");
@@ -1694,6 +1981,7 @@ export function parseArgs(argv, env = process.env) {
     opts.table = true;
   }
   if (!opts.eventsFile) opts.eventsFile = ledgerFileOf(dirs, opts.leader);
+  if (!opts.inboxFile) opts.inboxFile = inboxFileOf(opts.eventsFile, opts.leader);
   return opts;
 }
 

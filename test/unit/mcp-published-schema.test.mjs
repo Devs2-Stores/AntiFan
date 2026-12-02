@@ -255,11 +255,37 @@ test('descriptions stay short and carry no millisecond cap literal for terminal.
 });
 
 test('terminal.write publishes message as a plain string and requires exactly one input form', () => {
-  const message = published('terminal.write').inputSchema.properties.message;
+  const props = published('terminal.write').inputSchema.properties;
+  const message = props.message;
   assert.equal(message.type, 'string');
   assert.equal(message.enum, undefined);
+  assert.equal(props.waitIdleMs.type, 'number');
   assert.match(published('terminal.write').description, /exactly one of: input \| key \| keys \| message/);
   assert.deepEqual(accepts('terminal.write', { sessionId: 't-1', message: 'hello' }), []);
+  assert.deepEqual(accepts('terminal.write', { sessionId: 't-1', message: 'hello', waitIdleMs: 5000 }), []);
+});
+
+test('terminal.write proxy refusals name the offending field and give OMP message, shell input+\\r and ask-dialog keys examples', async () => {
+  const refuse = async (args) => {
+    const err = await proxy.invoke('terminal.write', args).then(() => null, (e) => e);
+    assert.ok(err, `expected refusal for ${JSON.stringify(args)}`);
+    const body = JSON.parse(String(err.message));
+    assert.equal(body.code, 'INVALID_ARGUMENT');
+    assert.match(body.message, /"message":/);
+    assert.match(body.message, /"input":"echo ok\\r"/);
+    assert.match(body.message, /"keys":\["down","enter"\]/);
+    return body;
+  };
+
+  const blankInput = await refuse({ sessionId: 't-1', input: '\r' });
+  assert.match(blankInput.message, /Field "input" was empty or whitespace-only/);
+  assert.match(blankInput.message, /key: "enter"/);
+
+  const blankMessage = await refuse({ sessionId: 't-1', message: '   ' });
+  assert.match(blankMessage.message, /Field "message" was empty or whitespace-only/);
+
+  const missingSession = await refuse({ input: 'echo hi\r' });
+  assert.match(missingSession.message, /requires sessionId/);
 });
 
 test('a capture with saveTo reports savedTo, as its saveTo description promises', () => {

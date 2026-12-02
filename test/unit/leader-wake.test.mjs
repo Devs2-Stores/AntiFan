@@ -1,0 +1,720 @@
+// leader-wake.test.mjs - unit tests for fleet mailbox (inbox.jsonl) and push-wake Leader coordinator (leader-wake.mjs).
+// All tests run against temporary directories with fake run files and injected writers; no real terminal is touched.
+
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { after, describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  INBOX_SCHEMA,
+  appendInboxEvents,
+  createServe,
+  inboxFileOf,
+  readInbox,
+  watchFleet,
+} from "../../scripts/leader/fleet-watch.mjs";
+import {
+  CURSOR_SCHEMA,
+  cursorFileOf,
+  formatWakeMessage,
+  inspectLeaderPane,
+  isWakeEvent,
+  listOpenJobs,
+  parseArgs,
+  readCursor,
+  readInboxBatch,
+  runWakeOnce,
+  watchLeaderWake,
+} from "../../scripts/leader/leader-wake.mjs";
+
+const WAKE_SCRIPT = fileURLToPath(new URL("../../scripts/leader/leader-wake.mjs", import.meta.url));
+const TEMP = fs.mkdtempSync(path.join(os.tmpdir(), "leader-wake-"));
+after(() => fs.rmSync(TEMP, { recursive: true, force: true }));
+
+const LEADER = "terminal-901";
+const DEAD_PID = 999_991;
+const SEC = 1_000;
+const MIN = 60_000;
+
+function makeWorld() {
+  const root = fs.mkdtempSync(path.join(TEMP, "w-"));
+  const w = {
+    t0: Date.now(),
+    root,
+    configDir: path.join(root, "config"),
+    runsDir: path.join(root, "runs"),
+    sessionsDir: path.join(root, "sessions"),
+    jobsRoot: path.join(root, "jobs"),
+    eventsFile: path.join(root, "leader", `${LEADER}-events.jsonl`),
+    workers: {},
+  };
+  w.inboxFile = inboxFileOf(w.eventsFile, LEADER);
+  w.cursorFile = cursorFileOf(w.inboxFile);
+  for (const d of [w.configDir, w.runsDir, w.sessionsDir, w.jobsRoot]) fs.mkdirSync(d, { recursive: true });
+
+  w.writeRegistry = (workers = w.workers) => {
+    w.workers = workers;
+    fs.writeFileSync(
+      path.join(w.configDir, "leader-terminals.json"),
+      JSON.stringify({ schema: 1, leaders: [LEADER], workers }),
+    );
+  };
+  w.writeRun = (terminal, run) => {
+    fs.writeFileSync(
+      path.join(w.runsDir, `${terminal}.json`),
+      JSON.stringify({
+        schema: 1,
+        terminalSessionId: terminal,
+        ompSessionId: `sess-${terminal}`,
+        pid: process.pid,
+        cwd: root,
+        mode: "core",
+        state: "idle",
+        runSeq: 1,
+        lastEventAt: w.t0 - 10_000,
+        updatedAt: w.t0,
+        ...run,
+      }),
+    );
+  };
+  w.writeJob = (id, { state = "dispatched", worker = "terminal-10", leader = LEADER, reportPath = null } = {}) => {
+    const dir = path.join(w.jobsRoot, id);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, "job.json"),
+      JSON.stringify(
+        {
+          schema: "leader-job/1",
+          job: id,
+          state,
+          leader: { terminal: leader },
+          rounds: [{ n: 1, worker: { terminal: worker }, reportPath, dispatchedAt: w.t0 - 60_000 }],
+        },
+        null,
+        2,
+      ),
+    );
+    return dir;
+  };
+  w.appendInbox = (events, now = w.t0) => appendInboxEvents(w.inboxFile, events, { leader: LEADER, now });
+  w.opts = (extra = {}) => ({
+    leader: LEADER,
+    inboxFile: w.inboxFile,
+    cursorFile: w.cursorFile,
+    eventsFile: w.eventsFile,
+    configDir: w.configDir,
+    runsDir: w.runsDir,
+    sessionsDir: w.sessionsDir,
+    jobsRoot: w.jobsRoot,
+    throttleSec: 60,
+    pollMs: 20,
+    timeoutMin: null,
+    dryRun: false,
+    peek: false,
+    inboxOnly: true,
+    json: false,
+    ...extra,
+  });
+
+  w.writeRegistry({});
+  w.writeRun(LEADER, { state: "idle", runSeq: 3, updatedAt: w.t0 });
+  return w;
+}
+
+describe("fleet-watch mailbox (inbox.jsonl)", () => {
+  test("appendInboxEvents assigns monotonic seq, dedupes by key, and recovers from a partial trailing line", () => {
+    const w = makeWorld();
+    fs.mkdirSync(path.dirname(w.inboxFile), { recursive: true });
+    fs.writeFileSync(w.inboxFile, '{"seq":1,"kind":"settled","key":"k1","wake":true'); // simulated crashed writer (no newline)
+
+    const first = appendInboxEvents(
+      w.inboxFile,
+      [
+        { key: "report:t10:STATUS: DONE", kind: "report", status: "DONE", terminal: "t10", job: "261202-a" },
+        { key: "report:t10:STATUS: DONE", kind: "report", status: "DONE", terminal: "t10", job: "261202-a" },
+        { key: "note:t10:1", kind: "note", terminal: "t10", job: "261202-a", detail: "progress 50%" },
+      ],
+      { leader: LEADER, now: w.t0 },
+    );
+    assert.equal(first.length, 2);
+    assert.equal(first[0].seq, 1);
+    assert.equal(first[0].schema, INBOX_SCHEMA);
+    assert.equal(first[0].kind, "settled");
+    assert.equal(first[0].wake, true);
+    assert.equal(first[1].seq, 2);
+    assert.equal(first[1].kind, "note");
+    assert.equal(first[1].wake, false);
+
+    // Second append skips already-seen key and continues seq monotonically.
+    const second = appendInboxEvents(
+      w.inboxFile,
+      [
+        { key: "report:t10:STATUS: DONE", kind: "report", status: "DONE", terminal: "t10", job: "261202-a" },
+        { key: "question:261202-b:q-3", kind: "question", terminal: "t11", job: "261202-b", questionId: "q-3", detail: "Keep nav?" },
+      ],
+      { leader: LEADER, now: w.t0 + 5_000 },
+    );
+    assert.equal(second.length, 1);
+    assert.equal(second[0].seq, 3);
+    assert.equal(second[0].kind, "question");
+    assert.equal(second[0].questionId, "q-3");
+
+    const all = readInbox(w.inboxFile);
+    assert.deepEqual(
+      all.map((r) => [r.seq, r.kind, r.wake]),
+      [
+        [1, "settled", true],
+        [2, "note", false],
+        [3, "question", true],
+      ],
+    );
+  });
+
+  test("fleet-watch --serve writes wake batch events (including mid-round question) to <leaderDir>/inbox.jsonl", () => {
+    const w = makeWorld();
+    const jobDir = w.writeJob("261202-q-inbox", { worker: "terminal-11", state: "dispatched" });
+    w.writeRegistry({ "terminal-11": { leaderId: LEADER, title: "q-worker", assignedAt: w.t0 - 10 * MIN } });
+    w.writeRun("terminal-11", { state: "running", runSeq: 1, lastEventAt: w.t0 - 5 * SEC, updatedAt: w.t0 });
+    fs.mkdirSync(path.join(jobDir, "questions"), { recursive: true });
+    fs.writeFileSync(
+      path.join(jobDir, "questions", "q-3.json"),
+      JSON.stringify({ id: "q-3", round: 1, worker: "terminal-11", text: "Use strict mode?", askedAt: w.t0 }),
+    );
+
+    let clock = w.t0;
+    const lines = [];
+    const serve = createServe(
+      {
+        leader: LEADER,
+        timeoutMin: null,
+        staleMin: 90,
+        graceSec: 180,
+        pollMs: 50,
+        configDir: w.configDir,
+        runsDir: w.runsDir,
+        sessionsDir: w.sessionsDir,
+        eventsFile: w.eventsFile,
+        inboxFile: w.inboxFile,
+        reports: new Map(),
+        once: false,
+        peek: false,
+        table: false,
+        serve: true,
+        watch: false,
+        intervalSec: 5,
+        coalesceSec: 60,
+        realertMin: 15,
+        aliveMin: 10,
+        staleConfirmMin: 10,
+        overlapSec: 60,
+        jobsRoot: w.jobsRoot,
+        pidOf: () => true,
+      },
+      { now: () => clock, out: (l) => lines.push(l), cpuOf: () => null, isAlive: () => true },
+    );
+    assert.equal(serve.start(), 0);
+    serve.tick();
+    clock += 65 * SEC;
+    serve.tick();
+    serve.stop();
+
+    const inbox = readInbox(w.inboxFile);
+    assert.equal(inbox.length, 1);
+    assert.equal(inbox[0].seq, 1);
+    assert.equal(inbox[0].kind, "question");
+    assert.equal(inbox[0].job, "261202-q-inbox");
+    assert.equal(inbox[0].questionId, "q-3");
+    assert.equal(inbox[0].wake, true);
+  });
+
+  test("watchFleet appends wake events to inbox and --peek writes nothing", async () => {
+    const w = makeWorld();
+    const jobDir = w.writeJob("261202-done", { worker: "terminal-10", state: "dispatched" });
+    const promptPath = path.join(jobDir, "task.prompt.md").replace(/\\/g, "/");
+    const reportPath = path.join(jobDir, "task.report.md").replace(/\\/g, "/");
+    fs.writeFileSync(promptPath, "do task\n");
+    fs.writeFileSync(reportPath, "STATUS: DONE\nall good\n");
+    w.writeRegistry({ "terminal-10": { leaderId: LEADER, title: "w10", assignedAt: w.t0 - 10 * MIN } });
+    w.writeRun("terminal-10", { state: "idle", runSeq: 1, promptHead: `<file name="${promptPath}">`, updatedAt: w.t0 });
+
+    const baseOpts = {
+      leader: LEADER,
+      timeoutMin: null,
+      staleMin: 90,
+      graceSec: 180,
+      pollMs: 20,
+      configDir: w.configDir,
+      runsDir: w.runsDir,
+      sessionsDir: w.sessionsDir,
+      eventsFile: w.eventsFile,
+      inboxFile: w.inboxFile,
+      jobsRoot: w.jobsRoot,
+      reports: new Map(),
+      once: true,
+      peek: true,
+      table: false,
+      serve: false,
+      pidOf: () => true,
+    };
+
+    const peekRes = await watchFleet(baseOpts);
+    assert.ok(peekRes.events.length > 0);
+    assert.equal(fs.existsSync(w.inboxFile), false, "--peek must not write inbox.jsonl");
+
+    const liveRes = await watchFleet({ ...baseOpts, peek: false });
+    assert.ok(liveRes.events.length > 0);
+    const inbox = readInbox(w.inboxFile);
+    const wakeItems = inbox.filter((e) => isWakeEvent(e));
+    // worker-idle is demoted because STATUS: DONE report arrived in the same scan -> exactly 1 wake event.
+    assert.equal(wakeItems.length, 1);
+    assert.equal(wakeItems[0].kind, "settled");
+    assert.equal(wakeItems[0].job, "261202-done");
+  });
+});
+
+describe("leader-wake: wake-once, non-wake filtering, pane readiness, coalescing, throttle, peek & inbox", () => {
+  test("event wakes the idle Leader pane exactly once; Leader inbox still reads it FIFO once", async () => {
+    const w = makeWorld();
+    w.appendInbox([{ key: "k-settled-1", kind: "settled", job: "261202-a", terminal: "terminal-10", status: "DONE" }]);
+    const sent = [];
+    const deps = {
+      now: () => w.t0,
+      pidOf: () => true,
+      writeMessage: async (payload) => {
+        sent.push(payload);
+        return { written: true, delivery: "started", writtenAt: w.t0 };
+      },
+    };
+
+    const r1 = await runWakeOnce(w.opts(), deps);
+    assert.equal(r1.ok, true);
+    assert.equal(r1.action, "woke");
+    assert.equal(r1.wokenCount, 1);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].sessionId, LEADER);
+    assert.match(sent[0].message, /^\[fleet\] 1 sự kiện: 261202-a settled; chạy: node .*leader-wake\.mjs inbox --leader terminal-901$/);
+    assert.equal(r1.cursor.schema, CURSOR_SCHEMA);
+    assert.equal(r1.cursor.wokenSeq, 1);
+    assert.equal(r1.cursor.readSeq, 0, "waking must keep readSeq intact so Leader inbox still receives the event");
+
+    // Second run must NOT wake again for the same event.
+    const r2 = await runWakeOnce(w.opts(), { ...deps, now: () => w.t0 + 120 * SEC });
+    assert.equal(r2.action, "noop");
+    assert.equal(sent.length, 1);
+
+    // Leader now reads inbox FIFO -> receives seq 1 and advances readSeq.
+    const box1 = readInboxBatch(w.opts(), { now: () => w.t0 + 5 * SEC });
+    assert.equal(box1.count, 1);
+    assert.equal(box1.events[0].seq, 1);
+    assert.equal(box1.cursor.readSeq, 1);
+
+    // Second inbox read is empty.
+    const box2 = readInboxBatch(w.opts(), { now: () => w.t0 + 6 * SEC });
+    assert.equal(box2.count, 0);
+  });
+
+  test("note and progress events NEVER wake the Leader and do not consume throttle budget", async () => {
+    const w = makeWorld();
+    w.appendInbox([
+      { key: "n-1", kind: "note", job: "261202-a", detail: "building bundle" },
+      { key: "n-2", kind: "progress", job: "261202-a", detail: "step 2/5" },
+      { key: "n-3", kind: "new-worker", terminal: "terminal-12" },
+      { key: "n-4", kind: "settled", job: "261202-a", wake: false },
+    ]);
+    const sent = [];
+    const deps = {
+      now: () => w.t0,
+      pidOf: () => true,
+      writeMessage: async (payload) => {
+        sent.push(payload);
+        return { written: true };
+      },
+    };
+
+    const r1 = await runWakeOnce(w.opts(), deps);
+    assert.equal(r1.action, "noop");
+    assert.equal(r1.reason, "notes-only");
+    assert.equal(r1.skippedNotesCount, 4);
+    assert.equal(sent.length, 0);
+    assert.equal(readCursor(w.cursorFile).lastWakeAt, 0);
+
+    // A real wake event 2 seconds later wakes immediately (not throttled by earlier notes).
+    w.appendInbox([{ key: "w-1", kind: "needs_input", job: "261202-a", terminal: "terminal-10" }], w.t0 + 2 * SEC);
+    const r2 = await runWakeOnce(w.opts(), { ...deps, now: () => w.t0 + 2 * SEC });
+    assert.equal(r2.action, "woke");
+    assert.equal(r2.wokenCount, 1);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].message, /261202-a needs_input/);
+  });
+
+  test("busy, waiting_user, dead, or user-typing Leader pane is NEVER interrupted; wakes once idle", async () => {
+    const w = makeWorld();
+    w.appendInbox([{ key: "k-1", kind: "settled", job: "261202-busy", terminal: "terminal-10" }]);
+    const sent = [];
+    const writeMessage = async (payload) => {
+      sent.push(payload);
+      return { written: true };
+    };
+
+    // 1. Leader running -> deferred, cursor untouched.
+    w.writeRun(LEADER, { state: "running", runSeq: 4, updatedAt: w.t0 });
+    const busyRes = await runWakeOnce(w.opts(), { now: () => w.t0, pidOf: () => true, writeMessage });
+    assert.equal(busyRes.action, "deferred");
+    assert.equal(busyRes.reason, "leader-busy");
+    assert.equal(sent.length, 0);
+    assert.equal(readCursor(w.cursorFile).wokenSeq, 0);
+
+    // 2. Leader waiting_user -> deferred.
+    w.writeRun(LEADER, { state: "waiting_user", runSeq: 4, updatedAt: w.t0 });
+    const askRes = await runWakeOnce(w.opts(), { now: () => w.t0 + 5 * SEC, pidOf: () => true, writeMessage });
+    assert.equal(askRes.action, "deferred");
+    assert.equal(askRes.reason, "leader-waiting-user");
+    assert.equal(sent.length, 0);
+
+    // 3. Leader OMP dead -> deferred.
+    w.writeRun(LEADER, { state: "idle", runSeq: 4, pid: DEAD_PID, updatedAt: w.t0 });
+    const deadRes = await runWakeOnce(w.opts(), { now: () => w.t0 + 10 * SEC, pidOf: (r) => r.pid !== DEAD_PID, writeMessage });
+    assert.equal(deadRes.action, "deferred");
+    assert.equal(deadRes.reason, "leader-not-alive");
+    assert.equal(sent.length, 0);
+
+    // 4. Leader idle but user typing (via injected hook) -> deferred.
+    w.writeRun(LEADER, { state: "idle", runSeq: 5, pid: process.pid, updatedAt: w.t0 + 15 * SEC });
+    const typingRes = await runWakeOnce(w.opts(), {
+      now: () => w.t0 + 15 * SEC,
+      pidOf: () => true,
+      hasPendingUserInput: () => true,
+      writeMessage,
+    });
+    assert.equal(typingRes.action, "deferred");
+    assert.equal(typingRes.reason, "user-typing");
+    assert.equal(typingRes.pane.userInputCheck, "measured-pending");
+    assert.equal(sent.length, 0);
+
+    // 5. A second event arrives while deferred; once Leader is idle and not typing, BOTH coalesce into ONE wake.
+    w.appendInbox([{ key: "k-2", kind: "question", job: "261202-q", questionId: "q-3", terminal: "terminal-11" }], w.t0 + 18 * SEC);
+    const idleRes = await runWakeOnce(w.opts(), {
+      now: () => w.t0 + 20 * SEC,
+      pidOf: () => true,
+      hasPendingUserInput: () => false,
+      writeMessage,
+    });
+    assert.equal(idleRes.action, "woke");
+    assert.equal(idleRes.wokenCount, 2);
+    assert.equal(idleRes.pane.userInputCheck, "measured-empty");
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].message, /\[fleet\] 2 sự kiện: 261202-busy settled; 261202-q question q-3/);
+  });
+
+  test("anti-storm throttle: at most 1 wake per 60 s, coalescing all events arrived during cooldown", async () => {
+    const w = makeWorld();
+    let clock = w.t0;
+    const sent = [];
+    const deps = {
+      now: () => clock,
+      pidOf: () => true,
+      writeMessage: async (payload) => {
+        sent.push({ at: clock, ...payload });
+        return { written: true };
+      },
+    };
+
+    // t = 0: first event wakes immediately.
+    w.appendInbox([{ key: "e1", kind: "settled", job: "job-1" }], clock);
+    const r1 = await runWakeOnce(w.opts(), deps);
+    assert.equal(r1.action, "woke");
+    assert.equal(sent.length, 1);
+
+    // t = 15s: second event -> throttled (45s left).
+    clock += 15 * SEC;
+    w.writeRun(LEADER, { state: "idle", runSeq: 4, updatedAt: clock });
+    w.appendInbox([{ key: "e2", kind: "dead", job: "job-2" }], clock);
+    const r2 = await runWakeOnce(w.opts(), deps);
+    assert.equal(r2.action, "throttled");
+    assert.equal(r2.retryAfterMs, 45 * SEC);
+    assert.equal(sent.length, 1);
+
+    // t = 40s: third event -> still throttled (20s left).
+    clock += 25 * SEC;
+    w.writeRun(LEADER, { state: "idle", runSeq: 4, updatedAt: clock });
+    w.appendInbox([{ key: "e3", kind: "stalled", job: "job-3" }], clock);
+    const r3 = await runWakeOnce(w.opts(), deps);
+    assert.equal(r3.action, "throttled");
+    assert.equal(r3.retryAfterMs, 20 * SEC);
+    assert.equal(sent.length, 1);
+
+    // t = 60s: cooldown elapsed -> e2 + e3 coalesced into ONE wake message.
+    clock += 20 * SEC;
+    w.writeRun(LEADER, { state: "idle", runSeq: 4, updatedAt: clock });
+    const r4 = await runWakeOnce(w.opts(), deps);
+    assert.equal(r4.action, "woke");
+    assert.equal(r4.wokenCount, 2);
+    assert.equal(sent.length, 2);
+    assert.match(sent[1].message, /\[fleet\] 2 sự kiện: job-2 dead; job-3 stalled/);
+  });
+
+  test("--peek and --dry-run never advance cursor or write to pane; inbox --peek preserves readSeq", async () => {
+    const w = makeWorld();
+    w.appendInbox([
+      { key: "p1", kind: "settled", job: "job-p1" },
+      { key: "p2", kind: "question", job: "job-p2", questionId: "q-2" },
+    ]);
+    const sent = [];
+    const deps = {
+      now: () => w.t0,
+      pidOf: () => true,
+      writeMessage: async (p) => {
+        sent.push(p);
+        return { written: true };
+      },
+    };
+
+    const dry = await runWakeOnce(w.opts({ dryRun: true }), deps);
+    assert.equal(dry.action, "dry-run");
+    assert.equal(dry.pendingCount, 2);
+    assert.equal(sent.length, 0);
+    assert.equal(fs.existsSync(w.cursorFile), false);
+
+    const wakePeek = await runWakeOnce(w.opts({ peek: true }), deps);
+    assert.equal(wakePeek.action, "peek");
+    assert.equal(wakePeek.pendingCount, 2);
+    assert.equal(sent.length, 0);
+    assert.equal(fs.existsSync(w.cursorFile), false);
+
+    // inbox --peek returns FIFO events without advancing cursor.
+    const boxPeek = readInboxBatch(w.opts({ peek: true }), deps);
+    assert.equal(boxPeek.count, 2);
+    assert.deepEqual(boxPeek.events.map((e) => e.seq), [1, 2]);
+    assert.equal(fs.existsSync(w.cursorFile), false);
+
+    // inbox without --peek consumes FIFO and advances both readSeq & wokenSeq (preventing stale wake).
+    const boxConsume = readInboxBatch(w.opts({ peek: false }), deps);
+    assert.equal(boxConsume.count, 2);
+    assert.equal(boxConsume.cursor.readSeq, 2);
+    assert.equal(boxConsume.cursor.wokenSeq, 2);
+
+    const afterConsume = await runWakeOnce(w.opts(), deps);
+    assert.equal(afterConsume.action, "noop");
+    assert.equal(sent.length, 0);
+  });
+
+  test("terminal.write failure (TERMINAL_BUSY / TERMINAL_FORBIDDEN) never advances cursor", async () => {
+    const w = makeWorld();
+    w.appendInbox([{ key: "err-1", kind: "escalation", job: "job-err", status: "FAILED" }]);
+
+    const busy = await runWakeOnce(w.opts(), {
+      now: () => w.t0,
+      pidOf: () => true,
+      writeMessage: async () => {
+        throw Object.assign(new Error("pane busy"), { code: "TERMINAL_BUSY" });
+      },
+    });
+    assert.equal(busy.ok, false);
+    assert.equal(busy.action, "deferred");
+    assert.equal(readCursor(w.cursorFile).wokenSeq, 0);
+
+    const forbidden = await runWakeOnce(w.opts(), {
+      now: () => w.t0,
+      pidOf: () => true,
+      writeMessage: async () => {
+        throw Object.assign(new Error("home terminal forbidden"), { code: "TERMINAL_FORBIDDEN" });
+      },
+    });
+    assert.equal(forbidden.ok, false);
+    assert.equal(forbidden.action, "error");
+    assert.equal(forbidden.error.code, "TERMINAL_FORBIDDEN");
+    assert.equal(readCursor(w.cursorFile).wokenSeq, 0);
+  });
+
+  test("formatWakeMessage sanitizes control characters and caps overflow with +N khác", () => {
+    const many = Array.from({ length: 25 }, (_, i) => ({
+      seq: i + 1,
+      kind: "settled",
+      job: `261202-long-job-name-${String(i + 1).padStart(2, "0")}\n\t`,
+    }));
+    const msg = formatWakeMessage(many, { leader: LEADER, scriptPath: "scripts/leader/leader-wake.mjs" });
+    assert.match(msg, /^\[fleet\] 25 sự kiện: /);
+    assert.match(msg, /\+\d+ khác/);
+    assert.match(msg, /; chạy: node scripts\/leader\/leader-wake\.mjs inbox --leader terminal-901$/);
+    assert.equal(/[\r\n\t]/.test(msg), false);
+    assert.ok(msg.length < 500, `expected concise message, got ${msg.length} chars`);
+  });
+
+  test("inspectLeaderPane reports unmeasurable userInputCheck by default when idle", () => {
+    const w = makeWorld();
+    const pane = inspectLeaderPane(LEADER, { runsDir: w.runsDir, pidOf: () => true }, w.t0);
+    assert.equal(pane.ready, true);
+    assert.equal(pane.state, "idle");
+    assert.equal(pane.userInputCheck, "unmeasurable");
+  });
+
+  test("end-to-end fleet scan (without --inbox-only) previews in --dry-run without writing disk, then syncs, wakes once, and drains FIFO", async () => {
+    const w = makeWorld();
+    const jobDir = w.writeJob("261202-scan-e2e", { worker: "terminal-20", state: "dispatched" });
+    fs.mkdirSync(path.join(jobDir, "questions"), { recursive: true });
+    fs.writeFileSync(
+      path.join(jobDir, "questions", "q-3.json"),
+      JSON.stringify({ id: "q-3", round: 1, worker: "terminal-20", text: "Deploy beta?", askedAt: w.t0 }),
+    );
+    w.writeRegistry({ "terminal-20": { leaderId: LEADER, title: "w20", assignedAt: w.t0 - 10 * MIN } });
+    w.writeRun("terminal-20", { state: "running", runSeq: 1, lastEventAt: w.t0 - 5 * SEC, updatedAt: w.t0 });
+
+    const sent = [];
+    const deps = {
+      now: () => w.t0,
+      pidOf: () => true,
+      writeMessage: async (payload) => {
+        sent.push(payload);
+        return { written: true, delivery: "started", writtenAt: w.t0 };
+      },
+    };
+
+    // Dry-run previews the question wake without creating ledger, inbox, or cursor files.
+    const dry = await runWakeOnce(w.opts({ inboxOnly: false, dryRun: true }), deps);
+    assert.equal(dry.action, "dry-run");
+    assert.equal(dry.pendingCount, 1);
+    assert.match(dry.message, /261202-scan-e2e question q-3/);
+    assert.equal(fs.existsSync(w.eventsFile), false);
+    assert.equal(fs.existsSync(w.inboxFile), false);
+    assert.equal(fs.existsSync(w.cursorFile), false);
+
+    // Live pass scans fleet, appends to inbox, wakes idle Leader once (ignoring new-worker note).
+    const live = await runWakeOnce(w.opts({ inboxOnly: false, dryRun: false }), deps);
+    assert.equal(live.action, "woke");
+    assert.equal(live.wokenCount, 1);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].message, /261202-scan-e2e question q-3/);
+
+    // Subsequent pass sees nothing new to wake.
+    const again = await runWakeOnce(w.opts({ inboxOnly: false, dryRun: false }), { ...deps, now: () => w.t0 + 120 * SEC });
+    assert.equal(again.action, "noop");
+    assert.equal(sent.length, 1);
+
+    // Leader drains inbox with --wake-only and gets q-3 once.
+    const drained = readInboxBatch(w.opts({ wakeOnly: true }), deps);
+    assert.equal(drained.count, 1);
+    assert.equal(drained.events[0].kind, "question");
+    assert.equal(drained.events[0].questionId, "q-3");
+  });
+});
+
+describe("leader-wake --watch and CLI", () => {
+  test("--watch stays alive while open jobs exist, delivers wake once idle, and exits cleanly when all jobs close", async () => {
+    const w = makeWorld();
+    const jobDir = w.writeJob("261202-watch-1", { state: "dispatched", worker: "terminal-10" });
+    w.writeRun(LEADER, { state: "running", runSeq: 1, updatedAt: w.t0 });
+    assert.equal(listOpenJobs(w.jobsRoot, LEADER).length, 1);
+
+    let clock = w.t0;
+    const sent = [];
+    const lines = [];
+    let step = 0;
+
+    const result = await watchLeaderWake(w.opts({ watch: true, json: true }), {
+      now: () => clock,
+      pidOf: () => true,
+      installSignals: false,
+      out: (l) => lines.push(JSON.parse(l)),
+      writeMessage: async (payload) => {
+        sent.push(payload);
+        return { written: true };
+      },
+      waitNext: async () => {
+        step += 1;
+        clock += 5 * SEC;
+        if (step === 1) {
+          // Event arrives while Leader is still running.
+          w.appendInbox([{ key: "watch-ev-1", kind: "settled", job: "261202-watch-1", terminal: "terminal-10" }], clock);
+          w.writeRun(LEADER, { state: "running", runSeq: 1, updatedAt: clock });
+        } else if (step === 2) {
+          // Leader finishes its turn -> becomes idle.
+          w.writeRun(LEADER, { state: "idle", runSeq: 2, updatedAt: clock });
+        } else if (step === 3) {
+          // Leader closes the job -> watch must exit cleanly with code 0.
+          const j = JSON.parse(fs.readFileSync(path.join(jobDir, "job.json"), "utf8"));
+          j.state = "closed";
+          fs.writeFileSync(path.join(jobDir, "job.json"), JSON.stringify(j, null, 2));
+        }
+      },
+    });
+
+    assert.equal(result.code, 0);
+    assert.equal(result.reason, "no-open-jobs");
+    assert.equal(result.wakes, 1);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].message, /261202-watch-1 settled/);
+    assert.equal(lines.at(-1).type, "exit");
+    assert.equal(lines.at(-1).reason, "no-open-jobs");
+  });
+
+  test("CLI supports --once --dry-run, inbox [--peek] [--json], and usage errors", () => {
+    const w = makeWorld();
+    w.appendInbox([
+      { key: "cli-1", kind: "settled", job: "261202-cli-a", terminal: "terminal-10" },
+      { key: "cli-2", kind: "question", job: "261202-cli-b", questionId: "q-1", terminal: "terminal-11", detail: "Approve?" },
+    ]);
+
+    const dry = spawnSync(
+      process.execPath,
+      [
+        WAKE_SCRIPT,
+        "--leader",
+        LEADER,
+        "--once",
+        "--dry-run",
+        "--inbox-only",
+        "--inbox-file",
+        w.inboxFile,
+        "--cursor-file",
+        w.cursorFile,
+        "--runs-dir",
+        w.runsDir,
+        "--config-dir",
+        w.configDir,
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(dry.status, 0, dry.stderr);
+    const dryJson = JSON.parse(dry.stdout.trim());
+    assert.equal(dryJson.action, "dry-run");
+    assert.equal(dryJson.pendingCount, 2);
+    assert.match(dryJson.message, /261202-cli-a settled; 261202-cli-b question q-1/);
+
+    const peek = spawnSync(
+      process.execPath,
+      [WAKE_SCRIPT, "inbox", "--leader", LEADER, "--peek", "--json", "--inbox-file", w.inboxFile, "--cursor-file", w.cursorFile],
+      { encoding: "utf8" },
+    );
+    assert.equal(peek.status, 0, peek.stderr);
+    const peekJson = JSON.parse(peek.stdout.trim());
+    assert.equal(peekJson.count, 2);
+    assert.equal(peekJson.peek, true);
+    assert.equal(peekJson.cursor.readSeq, 0);
+
+    const drain = spawnSync(
+      process.execPath,
+      [WAKE_SCRIPT, "inbox", "--leader", LEADER, "--json", "--inbox-file", w.inboxFile, "--cursor-file", w.cursorFile],
+      { encoding: "utf8" },
+    );
+    assert.equal(drain.status, 0, drain.stderr);
+    const drainJson = JSON.parse(drain.stdout.trim());
+    assert.equal(drainJson.count, 2);
+    assert.equal(drainJson.cursor.readSeq, 2);
+
+    const emptyText = spawnSync(
+      process.execPath,
+      [WAKE_SCRIPT, "inbox", "--leader", LEADER, "--inbox-file", w.inboxFile, "--cursor-file", w.cursorFile],
+      { encoding: "utf8" },
+    );
+    assert.equal(emptyText.status, 0, emptyText.stderr);
+    assert.match(emptyText.stdout, /0 sự kiện mới \(readSeq=2\)/);
+
+    const bad = spawnSync(process.execPath, [WAKE_SCRIPT, "--once", "--watch", "--leader", LEADER], { encoding: "utf8" });
+    assert.equal(bad.status, 2);
+    assert.throws(() => parseArgs(["--unknown-flag"], {}));
+  });
+});

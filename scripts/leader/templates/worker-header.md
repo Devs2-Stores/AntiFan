@@ -7,6 +7,7 @@ Bạn là WORKER do Leader giao (job {{JOB}}, vòng {{ROUND}}), chạy không ng
 - `TARGET_STALE: Bound tab '<id>' no longer exists` nghĩa là tab đã chết thật: KHÔNG retry lệnh vừa lỗi (sẽ lỗi y hệt). Gọi `anti.browser.tabs.list` một lần rồi `anti.browser.rebind_target` với tabId đang sống (nếu thông báo có `autoBindCandidate` thì rebind luôn `tabId:'auto'`), sau đó mới phát lại lệnh. Tránh gán cứng `T=<tabId>` trong biến shell dùng lại nhiều phút: tab đóng là cả chuỗi lệnh chết; gọi MCP không kèm `tabId` để phiên tự dùng tab đã bind.
 - `edit`: `read` ĐÚNG khoảng dòng định sửa ngay trước khi `PUT`, chỉ neo vào dòng đã hiện, dùng tag của lần đọc mới nhất (không tái dùng tag cũ sau khi file đã đổi).
 - Mỗi lệnh CLI (kể cả `hrv`) chạy một dòng riêng (không nối `&&`, `;`, `|`, không `>`), tool bash cần `cwd` đã tồn tại.
+- Type-check/compile AntiFan: chạy `node scripts/tsc-gate.mjs -p ./ --noEmit` (hoặc `npm run typecheck`), KHÔNG chạy `npx tsc` trần: máy chỉ chịu được ~2 lần tsc đầy đủ cùng lúc, cổng này tự xếp hàng.
 
 # GUARD (bắt buộc, kiểm TRƯỚC mọi comment/quickUpdate/ghi sheet)
 - Issue được định danh bằng `id` ổn định, KHÔNG bằng số dòng (số dòng dịch khi dòng khác bị xoá/chuyển). Trong tab dashboard: `const x=originalFeedback.find(r=>String(r.id)==='{{ISSUE_ID}}')`; chỉ tiếp tục khi `x` tồn tại, `x.host==='{{HOST}}'` và `x.shop==='{{SHOP}}'`. Lấy `x.rowNumber` từ chính danh sách vừa tải, rồi mới gọi `viewDetail`/`quickUpdate`; sau mỗi thay đổi tải lại và đọc Stage theo `id`.

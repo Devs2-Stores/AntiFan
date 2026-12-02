@@ -2230,7 +2230,12 @@ export class ThemeQaWorkflow {
         throw new CapabilityError('TARGET_STALE', 'Theme QA validation was aborted by document navigation', { cause: 'navigated-away' satisfies TargetStaleCause });
       }
       if (!reload || !reload.reloaded || !reload.target) {
-        throw new CapabilityError('TARGET_STALE', 'Bound browser tab could not reach a load-complete document', { cause: 'tab-gone' satisfies TargetStaleCause });
+        throw new CapabilityError('TARGET_STALE', 'Bound browser tab could not reach a load-complete document', {
+          cause: 'tab-gone' satisfies TargetStaleCause,
+          tabId: preReloadTarget.tabId,
+          canRebind: true,
+          recovery: 'anti.browser.rebind_target',
+        });
       }
       const postReloadGen = this.ports.browser.getDocumentGeneration?.(reload.target.tabId) ?? reload.target.documentGeneration;
       activeTarget = {
@@ -2359,11 +2364,42 @@ export class ThemeQaWorkflow {
 
     const checkAborted = () => {
       if (input.signal?.aborted) {
-        throw new CapabilityError('TARGET_STALE', 'Theme QA validation was aborted by document navigation', { cause: 'navigated-away' satisfies TargetStaleCause });
+        throw new CapabilityError('TARGET_STALE', 'Theme QA validation was aborted by document navigation', {
+          cause: 'navigated-away' satisfies TargetStaleCause,
+          tabId: activeTarget.tabId,
+        });
       }
       const currentGen = this.ports.browser.getDocumentGeneration?.(activeTarget.tabId);
       if (typeof currentGen === 'number' && activeTarget.documentGeneration && currentGen !== activeTarget.documentGeneration) {
-        throw new CapabilityError('TARGET_STALE', `Document generation advanced from ${activeTarget.documentGeneration} to ${currentGen}`, { cause: 'navigated-away' satisfies TargetStaleCause });
+        let sameUrl = false;
+        const baselineUrl = activeTarget.url || preReloadContextUrl;
+        if (baselineUrl) {
+          try {
+            const tabs = this.ports.browser.listTabs({ target: activeTarget });
+            const liveTab = Array.isArray(tabs)
+              ? tabs.find((t): t is Record<string, unknown> => Boolean(t && typeof t === 'object' && (t as Record<string, unknown>).id === activeTarget.tabId))
+              : undefined;
+            const liveUrl = typeof liveTab?.url === 'string' ? liveTab.url : '';
+            if (liveUrl) {
+              const stripHash = (u: string): string => {
+                const idx = u.indexOf('#');
+                return idx >= 0 ? u.slice(0, idx) : u;
+              };
+              sameUrl = stripHash(liveUrl.trim()) === stripHash(baselineUrl.trim());
+            }
+          } catch {
+            // best-effort URL classification
+          }
+        }
+        const cause: TargetStaleCause = sameUrl ? 'dom-drift' : 'navigated-away';
+        throw new CapabilityError('TARGET_STALE', `Document generation advanced from ${activeTarget.documentGeneration} to ${currentGen}`, {
+          cause,
+          tabId: activeTarget.tabId,
+          targetDocumentGeneration: activeTarget.documentGeneration,
+          liveDocumentGeneration: currentGen,
+          canRebind: true,
+          recovery: 'anti.browser.rebind_target',
+        });
       }
     };
 

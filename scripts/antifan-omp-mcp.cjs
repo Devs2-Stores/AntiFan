@@ -153,6 +153,7 @@ const definitions = [
   ['anti.qa.pick_product', 'Crawl /collections/all and pick product handles matching strategy (max-variants, long-title, sold-out, no-image).', { ...PROBE_TAB_PROPERTIES, strategy: { type: 'string', enum: ['max-variants', 'long-title', 'sold-out', 'no-image'] }, sampleLimit: { type: 'number', description: 'Default 40, max 200' } }, ['strategy'], [], 'tabId'],
   ['anti.perf.lighthouse', 'Run Lighthouse on URL with tab cookies in headless Chrome (returns scores, CWV, reportPath, or jobId).', { tabId: { type: 'string' }, url: { type: 'string' }, formFactor: { type: 'string', enum: ['mobile', 'desktop'], description: 'Default mobile' }, categories: { type: 'array', items: { type: 'string', enum: ['performance', 'accessibility', 'best-practices', 'seo'] }, description: 'Default ["performance"]' }, outputPath: { type: 'string', description: 'New .json inside workspace' }, expectRequestContains: { type: 'string' }, timeoutMs: { type: 'number', description: '30000-300000, default 180000' }, waitMs: { type: 'number', description: '0-25000, default 20000' } }, [], [], 'tabId'],
   ['anti.perf.lighthouse_result', 'Fetch state/result of an anti.perf.lighthouse jobId.', { jobId: { type: 'string' }, waitMs: { type: 'number', description: '0-25000, default 20000' } }, ['jobId']],
+  ['anti.diagnostics.memory', 'Read-only AntiFan resource snapshot: Electron app metrics, terminal daemon + PTY tree, system RAM/CPU, top N processes.', { topN: { type: 'number', description: 'Top N processes (1-50, default 10)' } }],
   ['theme.package_check', 'Offline dry-run check of theme folder or zip (entries, brand/forbidden words, secrets, assets, schema, form diff).', { workspaceRoot: { type: 'string' }, zipPath: { type: 'string' }, expectedBrand: { type: 'string' }, forbiddenWords: { type: 'array', items: { type: 'string' } }, formBefore: { type: 'object' }, formAfter: { type: 'object' }, allowNonTheme: { type: 'boolean' } }],
   ['anti.inspect.page_inventory', 'Scan physical page sections from y=0 to scrollHeight with coordinates and groups.', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
   ['anti.inspect.style_diff', 'Compare computed CSS styles and box-model metrics across two tabs or selectors.', { selector: { type: 'string' }, comparisonSelector: { type: 'string' }, tabId: { type: 'string' }, comparisonTabId: { type: 'string' }, properties: { type: 'array', items: { type: 'string' } } }, ['selector'], [], 'tabId'],
@@ -168,7 +169,7 @@ const definitions = [
   ['anti.theme.resolve_element', 'Map a live DOM element to local theme source candidates.', { selector: { type: 'string' }, ref: { type: 'string' }, workspaceRoot: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
   ['anti.inspect.matched_styles', 'Inspect live CDP matched CSS rules (active vs overridden).', { nodeId: { type: 'number' }, selector: { type: 'string' }, ref: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, stylesheetUrlMap: { type: 'object' } }, [], [], 'tabId'],
   ['anti.inspect.responsive_matrix', 'Probe overflow at 320/375/768/1024/1440/1920/2560 (plus customBreakpoints/viewports).', { selector: { type: 'string' }, tabId: { type: 'string' }, customBreakpoints: { type: 'array', items: { type: 'object' } }, viewports: SWEEP_VIEWPORTS_PROPERTY }, [], [], 'tabId'],
-  ['anti.theme.await_cdn_sync', 'Poll storefront asset until SHA-256 or expectContains/expectNotContains matches local file, optionally reloading tab.', { assetPath: { type: 'string' }, asset: { type: 'string', description: 'Alias of assetPath' }, workspaceRoot: { type: 'string' }, allowNonTheme: { type: 'boolean' }, timeoutMs: { type: 'number', description: 'Default 15000, max 25000' }, pollIntervalMs: { type: 'number' }, reloadOnMatch: { type: 'boolean' }, expectContains: { type: 'array', items: { type: 'string' }, description: 'Required for .liquid assets' }, expectNotContains: { type: 'array', items: { type: 'string' } }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], { anyOf: [{ required: ['assetPath'] }, { required: ['asset'] }] }, 'tabId'],
+  ['anti.theme.await_cdn_sync', 'Poll storefront asset until SHA-256 or expectContains/expectNotContains matches local file, optionally reloading tab.', { assetPath: { type: 'string' }, asset: { type: 'string', description: 'Alias of assetPath' }, workspaceRoot: { type: 'string' }, themeRoot: { type: 'string', description: 'Alias of workspaceRoot' }, cwd: { type: 'string', description: 'Alias of workspaceRoot' }, allowNonTheme: { type: 'boolean' }, timeoutMs: { type: 'number', description: 'Default 15000, max 25000' }, pollIntervalMs: { type: 'number' }, reloadOnMatch: { type: 'boolean' }, expectContains: { type: 'array', items: { type: 'string' }, description: 'Required for .liquid assets' }, expectNotContains: { type: 'array', items: { type: 'string' } }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], { anyOf: [{ required: ['assetPath'] }, { required: ['asset'] }] }, 'tabId'],
   ['anti.qa.batch_matrix', 'Sweep up to 20 same-origin routes across breakpoints (remainingRoutes returned if budgeted).', { routes: { type: 'array', items: { type: 'string' } }, breakpoints: { type: 'array', items: { type: 'number' } }, viewports: SWEEP_VIEWPORTS_PROPERTY, tabId: { type: 'string' } }, ['routes'], [], 'tabId'],
   ['anti.verification.record_claim', 'Record an UNVERIFIED claim with proofObligations.', { claim: { type: 'string' }, category: { type: 'string', enum: ['INTERACTION', 'LAYOUT', 'RESPONSIVE', 'CUSTOM', 'VISUAL'] }, actor: { type: 'string', enum: ['agent', 'user'] }, tabId: { type: 'string' }, selector: { type: 'string' }, expectedHeight: { type: 'number' }, expectedSections: { type: 'number' }, tolerance: { type: 'number' }, proofObligations: { type: 'array', maxItems: 50, items: { type: 'object', properties: { id: { type: 'string' }, metric: { type: 'string' }, tolerance: { type: 'number' }, critical: { type: 'boolean' }, expected: {} }, required: ['metric'] } }, linkedIssueId: { type: 'string' } }, ['claim', 'tabId', 'category']],
   ['anti.verification.verify_claim', 'Verify a recorded claim against fresh browser evidence.', { claimId: { type: 'string' }, witnessObservation: { type: 'string' }, semanticFailureObservation: { type: 'string' } }, ['claimId']],
@@ -258,7 +259,7 @@ const definitions = [
   ['core.receipt_v2', 'Issue enriched Decision Receipt.', { task: { type: 'string' }, packId: { type: 'string' }, recommendation: { type: 'string' }, abstained: { type: 'boolean' }, platform: { type: 'string' } }, ['task', 'recommendation']],
   // Terminal PTY sessions: registered under their own names, so dispatch is
   // unchanged and no routing row is needed.
-  ['terminal.write', 'Write to a child terminal pane (never your own). Returns written, writtenAt; refused theme CLI returns POLICY_DENIED with REFUSED_THEME_*. Leader may pass key/keys/message/force/shell/deliveryWaitMs.', { sessionId: { type: 'string' }, input: { type: 'string', description: 'Plain text (newline submits)' }, key: { type: 'string', enum: ['enter', 'esc', 'ctrl-c', 'tab', 'up', 'down', 'right', 'left'], description: 'Leader only' }, keys: { type: 'array', items: { type: 'string', enum: ['enter', 'esc', 'ctrl-c', 'tab', 'up', 'down', 'right', 'left'] }, maxItems: 16, description: 'Leader only; esc last' }, message: { type: 'string', description: 'Leader only chat message' }, force: { type: 'boolean', description: 'Leader only' }, shell: { type: 'boolean', description: 'Leader only' }, deliveryWaitMs: { type: 'number', description: 'Leader only (0..7000, default 5000)' } }, ['sessionId'], [{ required: ['input'] }, { required: ['key'] }, { required: ['keys'] }, { required: ['message'] }]],
+  ['terminal.write', 'Write to a child terminal pane (never your own). Returns written, writtenAt; refused theme CLI returns POLICY_DENIED with REFUSED_THEME_*. Leader may pass key/keys/message/force/shell/deliveryWaitMs/waitIdleMs.', { sessionId: { type: 'string' }, input: { type: 'string', description: 'Plain text (newline submits)' }, key: { type: 'string', enum: ['enter', 'esc', 'ctrl-c', 'tab', 'up', 'down', 'right', 'left'], description: 'Leader only' }, keys: { type: 'array', items: { type: 'string', enum: ['enter', 'esc', 'ctrl-c', 'tab', 'up', 'down', 'right', 'left'] }, maxItems: 16, description: 'Leader only; esc last' }, message: { type: 'string', description: 'Leader only chat message' }, force: { type: 'boolean', description: 'Leader only' }, shell: { type: 'boolean', description: 'Leader only' }, deliveryWaitMs: { type: 'number', description: 'Leader only (0..7000, default 5000)' }, waitIdleMs: { type: 'number', description: 'Leader only: wait for run-idle (0..30000, default 0)' } }, ['sessionId'], [{ required: ['input'] }, { required: ['key'] }, { required: ['keys'] }, { required: ['message'] }]],
   ['terminal.resize', 'Resize a child terminal split pane.', { sessionId: { type: 'string' }, cols: { type: 'number' }, rows: { type: 'number' } }, ['sessionId', 'cols', 'rows']],
   ['terminal.wait', 'Wait for output-match, exit, silence, or run-idle on child panes. Sleeping returns SESSION_SLEEPING; unmet deadline returns timedOut:true, lastSeq; clamped:true when capped at maxTimeoutMs.', { sessionId: { type: 'string' }, sessionIds: { type: 'array', items: { type: 'string' }, description: 'run-idle across up to 16 terminals' }, condition: { type: 'string', enum: ['output-match', 'exit', 'silence', 'run-idle'], description: 'Inferred from pattern/silenceMs/sessionIds/minRunSeq/afterEventAt' }, pattern: { type: 'string' }, sessionGeneration: { type: 'number' }, afterSeq: { type: 'number' }, silenceMs: { type: 'number' }, minRunSeq: { type: 'number' }, afterEventAt: { type: 'number', description: 'writtenAt from terminal.write' }, timeoutMs: { type: 'number', description: 'Wait deadline up to maxTimeoutMs' } }, []],
   ['terminal.list', 'List drivable terminal split panes (Leader lists all project terminals + run state, hooksStale, daemonOutdated). includeBuffer:false omits output tails.', { paged: { type: 'boolean' }, includeBuffer: { type: 'boolean', description: 'Default true; false drops buffer' } }],
@@ -1900,6 +1901,7 @@ const READ_SAFE_CAPABILITIES = Object.freeze({
   'anti.qa.page_structure': true,
   'anti.qa.pick_product': true,
   'anti.perf.lighthouse_result': true,
+  'anti.diagnostics.memory': true,
   'theme.package_check': true,
   'anti.inspect.page_inventory': true,
   'anti.inspect.style_diff': true,
@@ -3452,13 +3454,68 @@ function aliasSourceOfKind(value, kind) {
 // value still reaches the capability, which refuses it. Each applied change is reported in
 // aliasApplied as { from: 'field=value', to: 'field=value' }.
 const TERMINAL_KEY_SPELLINGS = Object.freeze({
-  enter: 'enter', return: 'enter', esc: 'esc', escape: 'esc', tab: 'tab', up: 'up', down: 'down', left: 'left', right: 'right',
-  'ctrl-c': 'ctrl-c', 'ctrl+c': 'ctrl-c',
+  enter: 'enter', return: 'enter', cr: 'enter',
+  esc: 'esc', escape: 'esc', tab: 'tab',
+  up: 'up', arrowup: 'up', 'arrow-up': 'up', arrow_up: 'up',
+  down: 'down', arrowdown: 'down', 'arrow-down': 'down', arrow_down: 'down',
+  left: 'left', arrowleft: 'left', 'arrow-left': 'left', arrow_left: 'left',
+  right: 'right', arrowright: 'right', 'arrow-right': 'right', arrow_right: 'right',
+  'ctrl-c': 'ctrl-c', 'ctrl+c': 'ctrl-c', ctrl_c: 'ctrl-c', '^c': 'ctrl-c',
 });
+const TERMINAL_EXTRA_SESSION_ALIASES = ['session_id', 'terminal_id', 'paneId', 'pane_id', 'pane'];
+const TERMINAL_EXTRA_INPUT_ALIASES = ['command', 'cmd', 'data'];
 function canonicalTerminalKey(value) {
   return typeof value === 'string' ? TERMINAL_KEY_SPELLINGS[value.trim().toLowerCase()] : undefined;
 }
 function normalizeTerminalKeys(next, applied) {
+  if (!usableAliasValue(next.sessionId)) {
+    for (const from of TERMINAL_EXTRA_SESSION_ALIASES) {
+      if (typeof next[from] === 'string' && next[from].trim() !== '') {
+        next.sessionId = next[from].trim();
+        delete next[from];
+        applied.push({ from, to: 'sessionId' });
+        break;
+      }
+    }
+  } else if (typeof next.sessionId === 'string' && next.sessionId !== next.sessionId.trim()) {
+    const trimmed = next.sessionId.trim();
+    applied.push({ from: 'sessionId=' + next.sessionId, to: 'sessionId=' + trimmed });
+    next.sessionId = trimmed;
+  }
+  const hasAnyWriteForm =
+    usableAliasValue(next.input) ||
+    usableAliasValue(next.message) ||
+    usableAliasValue(next.key) ||
+    usableAliasValue(next.keys);
+  if (!hasAnyWriteForm) {
+    const presentExtra = TERMINAL_EXTRA_INPUT_ALIASES.filter((from) => typeof next[from] === 'string' && next[from].trim() !== '');
+    if (presentExtra.length === 1) {
+      const from = presentExtra[0];
+      next.input = next[from];
+      delete next[from];
+      applied.push({ from, to: 'input' });
+    }
+  }
+  if (typeof next.message === 'string' && /(?:\r\n|\r|\n)+$/.test(next.message)) {
+    const stripped = next.message.replace(/(?:\r\n|\r|\n)+$/, '');
+    if (stripped.trim() !== '') {
+      next.message = stripped;
+      applied.push({ from: 'message(trailing newline)', to: 'message' });
+    }
+  }
+  const exclusiveOfKey =
+    !usableAliasValue(next.input) &&
+    !usableAliasValue(next.message) &&
+    !usableAliasValue(next.text) &&
+    !TERMINAL_EXTRA_INPUT_ALIASES.some((from) => usableAliasValue(next[from]));
+  if (exclusiveOfKey && Array.isArray(next.key) && next.key.length > 0 && next.keys === undefined) {
+    next.keys = next.key;
+    delete next.key;
+    applied.push({ from: 'key', to: 'keys' });
+  } else if (exclusiveOfKey && typeof next.keys === 'string' && next.keys.trim() !== '' && next.key === undefined) {
+    next.keys = [next.keys];
+    applied.push({ from: 'keys(string)', to: 'keys(array)' });
+  }
   const single = canonicalTerminalKey(next.key);
   if (single && single !== next.key) {
     applied.push({ from: 'key=' + next.key, to: 'key=' + single });
@@ -3546,12 +3603,46 @@ function normalizeWaitDuration(next, applied) {
   next.timeout = next.timeoutMs;
   applied.push({ from: 'timeoutMs=' + next.timeoutMs, to: 'timeout=' + next.timeoutMs });
 }
+function parseSingleOrMultiAssetList(value) {
+  if (Array.isArray(value)) return value;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) return parsed;
+      } catch {}
+    }
+  }
+  return null;
+}
+function normalizeAwaitCdnSyncArgs(next, applied) {
+  if (usableAliasValue(next.assetPath) || usableAliasValue(next.asset)) return;
+  for (const field of ['file', 'filePath', 'path', 'assetUrl', 'url']) {
+    if (typeof next[field] === 'string' && next[field].trim() !== '') {
+      next.assetPath = next[field].trim();
+      delete next[field];
+      applied.push({ from: field, to: 'assetPath' });
+      return;
+    }
+  }
+  for (const listField of ['paths', 'files', 'assets']) {
+    const list = parseSingleOrMultiAssetList(next[listField]);
+    if (list && list.length === 1 && typeof list[0] === 'string' && list[0].trim() !== '') {
+      next.assetPath = list[0].trim();
+      delete next[listField];
+      applied.push({ from: listField + '[0]', to: 'assetPath' });
+      return;
+    }
+  }
+}
 const VALUE_NORMALIZERS = (() => {
   const table = {
     'terminal.write': [normalizeTerminalKeys],
     'anti.browser.navigate': [valueSpellingNormalizer('waitUntil', WAIT_UNTIL_SPELLINGS)],
     'browser.wait': [valueSpellingNormalizer('condition', WAIT_CONDITION_SPELLINGS), valueSpellingNormalizer('type', WAIT_CONDITION_SPELLINGS), normalizeWaitDuration],
     'anti.inspect.responsive_matrix': [normalizeCustomBreakpoints],
+    'anti.theme.await_cdn_sync': [normalizeAwaitCdnSyncArgs],
   };
   table['anti.browser.wait'] = table['browser.wait'];
   for (const [name, , properties] of definitions) {
@@ -3588,6 +3679,7 @@ function attachAliasApplied(result, aliasApplied) {
 // example. The value table supplies only what a type cannot say: which selector, which path,
 // which step, which line of input.
 const EXAMPLE_FIELD_VALUES = Object.freeze({
+  assetPath: 'assets/theme.css',
   selector: '#main',
   refOrSelector: '#main',
   ref: '@e1',
@@ -3657,6 +3749,12 @@ function coreAcceptedFieldsNote(method, row, params) {
 }
 const CAPABILITY_ERROR_HINTS = Object.freeze({
   'anti.agent.file_upload': 'Hint: pass filePaths: string[] (non-empty array of local file paths; aliases: files, paths) and refOrSelector (aliases: ref, selector).',
+  'terminal.write':
+    'Hint: pass sessionId (aliases: id, terminal, terminalId, session, session_id, terminal_id, paneId) and one of: ' +
+    'message for an OMP pane ({"sessionId":"<id>","message":"your instruction"}), ' +
+    'input ending in "\\r" for a shell ({"sessionId":"<id>","input":"echo ok\\r"}), ' +
+    'or keys for an ask dialog ({"sessionId":"<id>","keys":["down","enter"]}).',
+  'anti.theme.await_cdn_sync': 'Hint: pass assetPath (e.g. "assets/theme.css", "theme.css", or a CDN asset URL); optional workspaceRoot/themeRoot/cwd inside the bound workspace; .liquid assets require expectContains or expectNotContains.',
 });
 async function invoke(rawMethod, params = {}, callerRequestId, meta) {
   const method = resolveCanonicalToolName(rawMethod);
@@ -3724,6 +3822,20 @@ async function invokeResolved(method, params = {}, callerRequestId, meta) {
       }));
     }
   }
+  if (method === 'anti.theme.await_cdn_sync' && !usableAliasValue(params.assetPath) && !usableAliasValue(params.asset)) {
+    for (const listField of ['paths', 'files', 'assets']) {
+      const list = parseSingleOrMultiAssetList(params[listField]);
+      if (list && list.length > 1) {
+        const example = exampleCallFor(advertisedDef);
+        throw new Error(JSON.stringify({
+          code: 'INVALID_ARGUMENT',
+          message: `Capability '${method}' polls one asset at a time (received ${list.length} items in '${listField}'). Call once per asset with assetPath.` +
+            (example ? ` Example: ${example}` : ''),
+          details: { capability: method, invalid: [listField], ...(example ? { example } : {}) },
+        }));
+      }
+    }
+  }
   // Mutually exclusive argument forms (`oneOf: [{ required: [...] }, ...]`): the
   // flat list above cannot express "one of these shapes", so a definition may
   // carry the groups as a fifth element. The call is accepted when at least one
@@ -3745,10 +3857,21 @@ async function invokeResolved(method, params = {}, callerRequestId, meta) {
         .map((group) => (group && Array.isArray(group.required) ? group.required.join(' + ') : ''))
         .filter((form) => form.length > 0);
       const example = exampleCallFor(advertisedDef);
+      const blankFieldNote =
+        method === 'terminal.write'
+          ? (typeof params.input === 'string' && params.input.trim() === ''
+              ? 'Field "input" was empty or whitespace-only (to press bare Enter as a Leader, pass key: "enter"). '
+              : typeof params.message === 'string' && params.message.trim() === ''
+                ? 'Field "message" was empty or whitespace-only. '
+                : '')
+          : '';
+      const hint = CAPABILITY_ERROR_HINTS[method] ? ` ${CAPABILITY_ERROR_HINTS[method]}` : '';
       throw new Error(JSON.stringify({
         code: 'INVALID_ARGUMENT',
         message: `Capability '${method}' requires one of: ${forms.join(' | ')}. ` +
+          blankFieldNote +
           'None of the advertised argument forms was fully supplied, so the call is refused rather than dispatched with an ambiguous payload.' +
+          hint +
           (example ? ` Example: ${example}` : ''),
         details: { capability: method, oneOf: forms, ...(example ? { example } : {}) },
       }));

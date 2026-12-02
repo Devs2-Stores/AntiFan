@@ -22,6 +22,7 @@ const NEW_TOOLS = [
   'theme.package_check',
   'anti.perf.lighthouse',
   'anti.perf.lighthouse_result',
+  'anti.diagnostics.memory',
 ];
 
 test('every new probe tool is advertised once and maps to its own bridge capability', () => {
@@ -34,7 +35,7 @@ test('every new probe tool is advertised once and maps to its own bridge capabil
 });
 
 test('only the probes that never click or navigate are read-safe to replay', () => {
-  for (const name of ['anti.qa.pdp_contract', 'anti.qa.page_structure', 'anti.qa.pick_product', 'theme.package_check']) {
+  for (const name of ['anti.qa.pdp_contract', 'anti.qa.page_structure', 'anti.qa.pick_product', 'theme.package_check', 'anti.diagnostics.memory']) {
     assert.equal(proxy.READ_SAFE_CAPABILITIES[name], true, `${name} is replay-safe`);
   }
   for (const name of ['anti.qa.variant_image_probe', 'anti.qa.menu_depth']) {
@@ -48,6 +49,7 @@ test('the probe tools advertise the arguments their capability accepts', () => {
   assert.ok('rules' in properties('anti.qa.page_structure'));
   assert.ok('strategy' in properties('anti.qa.pick_product'));
   assert.ok('zipPath' in properties('theme.package_check'));
+  assert.ok('topN' in properties('anti.diagnostics.memory'));
 });
 
 test('cockpit_scan forwards the QA run knobs and the product pick strategy', () => {
@@ -137,6 +139,43 @@ test('await_cdn_sync names its expectContains and expectNotContains arguments', 
   assert.match(description, /expectContains/);
   assert.ok('expectContains' in props);
   assert.ok('expectNotContains' in props);
+  assert.equal(props.themeRoot?.type, 'string');
+  assert.equal(props.cwd?.type, 'string');
+});
+
+test('await_cdn_sync proxy normalizes unambiguous asset field aliases and gives concrete examples on refusal', async () => {
+  for (const [input, expected] of [
+    [{ file: 'assets/theme.css' }, 'assets/theme.css'],
+    [{ filePath: 'theme.css' }, 'theme.css'],
+    [{ path: 'assets/home.css' }, 'assets/home.css'],
+    [{ url: 'https://cdn.hstatic.net/themes/1/2/14/home.css?v=740' }, 'https://cdn.hstatic.net/themes/1/2/14/home.css?v=740'],
+    [{ assetUrl: 'https://cdn.hstatic.net/themes/1/2/14/home.css?v=740' }, 'https://cdn.hstatic.net/themes/1/2/14/home.css?v=740'],
+    [{ paths: ['assets/home.css'] }, 'assets/home.css'],
+    [{ paths: '["assets/home.css"]' }, 'assets/home.css'],
+  ]) {
+    const { params, aliasApplied } = proxy.normalizeParameterAliases('anti.theme.await_cdn_sync', input);
+    assert.equal(params.assetPath, expected, `expected assetPath for ${JSON.stringify(input)}`);
+    assert.ok(aliasApplied.length >= 1, `expected aliasApplied for ${JSON.stringify(input)}`);
+  }
+
+  await assert.rejects(
+    () => proxy.invoke('anti.theme.await_cdn_sync', { paths: ['assets/a.css', 'assets/b.css'] }),
+    (err) => {
+      const parsed = JSON.parse(err.message);
+      return parsed.code === 'INVALID_ARGUMENT'
+        && /one asset/i.test(parsed.message)
+        && /assets\/theme\.css/.test(parsed.message);
+    }
+  );
+
+  await assert.rejects(
+    () => proxy.invoke('anti.theme.await_cdn_sync', {}),
+    (err) => {
+      const parsed = JSON.parse(err.message);
+      return parsed.code === 'INVALID_ARGUMENT'
+        && /"assetPath":"assets\/theme\.css"/.test(parsed.message);
+    }
+  );
 });
 
 test('the stale-app signal fires once, and only for a digest the app does not answer', () => {

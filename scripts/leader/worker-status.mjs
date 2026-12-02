@@ -4,12 +4,15 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
+import { buildAgyWorkerStatus, findAgyJobForTerminal, probeAgyPane } from "./agy-liveness.mjs";
 import { pendingAskOf } from "./ask-dialog.mjs";
 import { headlessWorkerStatus, isHeadlessRound } from "./headless-dispatch.mjs";
 import { defaultSessionsDir, effectiveRunState, findSessionFile, judgeLiveness, pidAlive, sessionActivityAt, START_GRACE_MS, UNDELIVERED_AFTER_MS, undeliveredWhy } from "./worker-liveness.mjs";
 import { modelWarnings, resolveWorkerModel } from "./worker-model.mjs";
+import { defaultAgyDataDir } from "./worker-resume.mjs";
 
 const DEFAULT_RUNS_DIR = "E:/Work/.antifan-data/runtime/runs";
+const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
 const TAIL_BYTES = 1_000_000;
 const TOOL_EVENT = "tool_execution_start";
 // Same stale default as leader-job wait and wait-workers (--stale-min 90).
@@ -147,6 +150,9 @@ export function parseArgs(argv) {
     runsDir: process.env.LEADER_RUNS_DIR || DEFAULT_RUNS_DIR,
     sessionsDir: defaultSessionsDir(),
     configDir: null,
+    jobsRoot: process.env.LEADER_JOBS_ROOT || null,
+    agyDataDir: process.env.AGY_DATA_DIR || null,
+    jobMatch: null,
     since: null,
     minRunSeq: null,
     undeliveredMs: UNDELIVERED_AFTER_MS,
@@ -166,6 +172,8 @@ export function parseArgs(argv) {
     else if (a === "--runs-dir") out.runsDir = nextVal();
     else if (a === "--sessions-dir") out.sessionsDir = nextVal();
     else if (a === "--config-dir") out.configDir = nextVal();
+    else if (a === "--jobs-root") out.jobsRoot = nextVal();
+    else if (a === "--agy-data-dir") out.agyDataDir = nextVal();
     else if (a === "--since") out.since = Number(nextVal());
     else if (a === "--min-run-seq") out.minRunSeq = Number(nextVal());
     else if (a === "--undelivered-sec") out.undeliveredMs = Number(nextVal()) * 1000;
@@ -173,7 +181,7 @@ export function parseArgs(argv) {
   }
   if (out.round !== null && (!Number.isInteger(out.round) || out.round < 1)) throw new Error("--round must be an integer >= 1");
   if (out.job) {
-    const jobsRoot = process.env.LEADER_JOBS_ROOT || "E:/Work/scratch/leader";
+    const jobsRoot = out.jobsRoot || DEFAULT_JOBS_ROOT;
     const jobDir = path.isAbsolute(out.job) ? out.job : path.join(jobsRoot, out.job);
     const job = JSON.parse(fs.readFileSync(path.join(jobDir, "job.json"), "utf8"));
     const rounds = Array.isArray(job?.rounds) ? job.rounds : [];
@@ -186,8 +194,10 @@ export function parseArgs(argv) {
       out.dispatchedAt = typeof round.dispatchedAt === "number" ? round.dispatchedAt : 0;
       out.cli = round.worker?.cli ?? "omp";
       if (!out.terminal) out.terminal = round.worker?.terminal || path.basename(round.headless.runDir);
-    } else if (!out.terminal) {
-      out.terminal = round.worker?.terminal ?? null;
+    } else {
+      if (!out.terminal) out.terminal = round.worker?.terminal ?? null;
+      if (!out.cli && round.worker?.cli) out.cli = round.worker.cli;
+      out.jobMatch = { dir: jobDir.replace(/\\/g, "/"), job, round };
     }
   }
   // The run directory sits at <dataRoot>/runtime/runs and the Leader registry at <dataRoot>/config.
@@ -242,13 +252,13 @@ function deliveryOf(run, effective, opts, now) {
  * whose record carries no usable stamp, has no such sign. Null when the registry cannot be read; the read
  * is retried because the Manager rewrites the file and Windows can refuse it for a moment.
  */
-export function assignedAtOf(configDir, terminal) {
-  if (!configDir || !terminal) return null;
+function readRegistrySafe(configDir) {
+  if (!configDir) return null;
   const file = path.join(configDir, "leader-terminals.json");
   for (let attempt = 0; ; attempt++) {
-    let registry;
     try {
-      registry = JSON.parse(fs.readFileSync(file, "utf8"));
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+      return parsed && typeof parsed === "object" ? parsed : null;
     } catch (e) {
       if (attempt < 2 && ["EBUSY", "EPERM", "EACCES"].includes(e?.code)) {
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
@@ -256,10 +266,32 @@ export function assignedAtOf(configDir, terminal) {
       }
       return null;
     }
-    const record = registry && typeof registry === "object" && registry.workers ? registry.workers[terminal] : null;
-    const assignedAt = record && typeof record.assignedAt === "number" && record.assignedAt > 0 ? record.assignedAt : null;
-    return assignedAt;
   }
+}
+
+export function assignedAtOf(configDir, terminal) {
+  if (!configDir || !terminal) return null;
+  const registry = readRegistrySafe(configDir);
+  const record = registry && typeof registry === "object" && registry.workers ? registry.workers[terminal] : null;
+  return record && typeof record.assignedAt === "number" && record.assignedAt > 0 ? record.assignedAt : null;
+}
+
+/** Resolve Agy worker context (registry record + matching job round) when no OMP run file exists. */
+function resolveAgyContext(opts) {
+  const env = opts.env ?? process.env;
+  const registry = readRegistrySafe(opts.configDir);
+  const hasWorkers = Boolean(registry && typeof registry.workers === "object" && registry.workers);
+  const hasTerminals = Boolean(registry && Array.isArray(registry.terminals));
+  const record = hasWorkers ? registry.workers[opts.terminal] ?? null : null;
+  const inRegistry = Boolean(record) || (hasTerminals && registry.terminals.includes(opts.terminal));
+  const registryState = !hasWorkers && !hasTerminals ? "unknown" : inRegistry ? "alive" : "gone";
+  const assignedAt = record && typeof record.assignedAt === "number" && record.assignedAt > 0 ? record.assignedAt : null;
+
+  const jobsRoot = opts.jobsRoot ?? env.LEADER_JOBS_ROOT ?? (opts.configDir === null ? null : DEFAULT_JOBS_ROOT);
+  const jobMatch = opts.jobMatch ?? (jobsRoot ? findAgyJobForTerminal(opts.terminal, jobsRoot, env) : null);
+  const isAgy = opts.cli === "agy" || record?.cli === "agy" || Boolean(jobMatch);
+  if (!isAgy) return null;
+  return { registryState, assignedAt, jobMatch };
 }
 
 /**
@@ -288,9 +320,28 @@ export function status(opts, now = Date.now()) {
   try {
     run = JSON.parse(fs.readFileSync(path.join(opts.runsDir, `${opts.terminal}.json`), "utf8"));
   } catch (e) {
-    // Only an absent file can be "starting": a file that exists but cannot be read is a different fault.
-    const starting = e?.code === "ENOENT" ? startingOf(opts, now) : null;
-    if (starting) return { code: 0, out: starting };
+    if (e?.code === "ENOENT") {
+      const agy = resolveAgyContext(opts);
+      if (agy) {
+        const env = opts.env ?? process.env;
+        const out = buildAgyWorkerStatus({
+          terminal: opts.terminal,
+          registryState: agy.registryState,
+          assignedAt: agy.assignedAt,
+          jobMatch: agy.jobMatch,
+          paneInfo: opts.paneInfo ?? null,
+          agyDataDir: opts.agyDataDir || defaultAgyDataDir(env),
+          now,
+          idleThresholdMs: opts.idleThresholdMs,
+          worktreeOpts: opts.worktreeOpts ?? {},
+          env,
+        });
+        return { code: 0, out };
+      }
+      // Only an absent file can be "starting": a file that exists but cannot be read is a different fault.
+      const starting = startingOf(opts, now);
+      if (starting) return { code: 0, out: starting };
+    }
     return { code: 4, out: { ok: false, reason: "NO_RUN_FILE", terminal: opts.terminal } };
   }
   const file = findSessionFile(opts.sessionsDir, run);
@@ -325,6 +376,21 @@ export function status(opts, now = Date.now()) {
   };
 }
 
+/** Async variant used by the CLI entrypoint so Agy workers can also probe live pane buffer via terminal.list. */
+export async function statusAsync(opts, now = Date.now()) {
+  if (opts.runDir) return headlessWorkerStatus(opts, now);
+  const runFile = path.join(opts.runsDir, `${opts.terminal}.json`);
+  if (!fs.existsSync(runFile)) {
+    const agy = resolveAgyContext(opts);
+    if (agy) {
+      const env = opts.env ?? process.env;
+      const paneInfo = opts.paneInfo ?? (await probeAgyPane(opts.terminal, { env, readPane: opts.readPane, timeoutMs: opts.paneTimeoutMs }));
+      return status({ ...opts, paneInfo }, now);
+    }
+  }
+  return status(opts, now);
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   let opts = null;
   try {
@@ -334,8 +400,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     process.exitCode = 2;
   }
   if (opts) {
-    const { code, out } = status(opts);
-    process.stdout.write(`${JSON.stringify(out)}\n`);
-    process.exitCode = code;
+    statusAsync(opts).then(
+      ({ code, out }) => {
+        process.stdout.write(`${JSON.stringify(out)}\n`);
+        process.exitCode = code;
+      },
+      (e) => {
+        process.stdout.write(`${JSON.stringify({ ok: false, reason: "ERROR", message: e?.message ?? String(e) })}\n`);
+        process.exitCode = 1;
+      },
+    );
   }
 }
