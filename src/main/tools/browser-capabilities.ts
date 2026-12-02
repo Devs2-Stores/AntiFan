@@ -42,6 +42,7 @@ import { assertThemeWorkspaceRoot, assessWorkspaceRoot, describeNonThemeRoot, WO
 import { registerQaProbeCapabilities } from './qa-probe-capabilities';
 import { registerSheetCapabilities } from './sheet-capabilities';
 import { registerPerfCapabilities } from './perf-capabilities';
+import { registerExtractCapabilities } from './extract-capabilities';
 import { recordFallbackTelemetry, FallbackTelemetryPayload } from '../telemetry/fallback-recorder';
 import { IssueRegister, VerificationVerdict } from '../session/issue-register';
 import { VerificationEvaluator, deriveFailureSignature, resolvePreviousLifecycle } from '../verification/verification-evaluator';
@@ -3883,6 +3884,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
   registerQaProbeCapabilities(catalogue, browser, getWorkspaceRoot);
   registerSheetCapabilities(catalogue, browser);
   registerPerfCapabilities(catalogue, browser, getWorkspaceRoot);
+  registerExtractCapabilities(catalogue, browser);
 
   catalogue.register({
     name: 'theme.assert_cart',
