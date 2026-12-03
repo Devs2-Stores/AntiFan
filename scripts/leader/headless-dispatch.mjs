@@ -1,19 +1,17 @@
-// headless-dispatch.mjs - headless ACP worker dispatch, status, liveness and stop control for Leader.
+// headless-dispatch.mjs - read-only status, liveness and stop control for LEGACY headless ACP rounds (round.headless).
+// Headless workers can no longer be dispatched (removed 03/12/2026: every worker runs in a visible terminal tab).
 // Shared contract with acp-worker.mjs:
 //   node scripts/leader/acp-worker.mjs --cli omp|agy --cwd DIR --prompt-file FILE --run-dir DIR [--model M] [--effort E] [--env K=V]...
 //   <run-dir>/acp-worker.json: { pid, agentPid, cli, state, startedAt, updatedAt, endedAt?, stopReason?, sessionId?, error? }
 //   <run-dir>/transcript.jsonl: one { at, update } line per ACP session/update
 //   <run-dir>/stop: stop signal file written by Leader close/stop
 
-import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 import { FALLBACK_TICK_MS } from "./event-wait.mjs";
 import { reportHeadOf } from "./report-head.mjs";
 import { pidAlive, START_GRACE_MS } from "./worker-liveness.mjs";
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));
 const TAIL_BYTES = 1_000_000;
 const STALE_MS = 90 * 60_000;
 const READ_RETRY_DELAY_MS = 40;
@@ -26,19 +24,6 @@ export const ACP_ACTIVE_STATES = new Set(["starting", "running"]);
 export const ACP_TERMINAL_STATES = new Set(["done", "failed", "stopped"]);
 
 export const fwd = (p) => String(p).replace(/\\/g, "/");
-
-/** Never launch omp.exe as Node when this script is invoked inside OMP's own binary. */
-export function nodeBinary(execPath = process.execPath) {
-  return /^node(\.exe)?$/i.test(path.basename(execPath)) ? execPath : "node";
-}
-
-export function acpWorkerScript(env = process.env) {
-  return env.LEADER_ACP_WORKER_SCRIPT?.trim() || path.join(HERE, "acp-worker.mjs");
-}
-
-export function roundRunDir(jobDir, roundNum) {
-  return fwd(path.join(jobDir, `r${roundNum}`));
-}
 
 export function isHeadlessRound(round) {
   return Boolean(round && typeof round === "object" && round.headless && typeof round.headless.runDir === "string" && round.headless.runDir.length > 0);
@@ -158,96 +143,6 @@ export function acpRecentTools(runDir, limit = 5, maxBytes = TAIL_BYTES) {
     });
   }
   return calls.slice(-limit);
-}
-
-export function buildAcpArgs({ cli, cwd, promptFile, runDir, model, effort, envPairs = [] }) {
-  const args = [
-    "--cli",
-    String(cli),
-    "--cwd",
-    path.resolve(cwd),
-    "--prompt-file",
-    path.resolve(promptFile),
-    "--run-dir",
-    path.resolve(runDir),
-  ];
-  if (model) args.push("--model", String(model));
-  if (effort) args.push("--effort", String(effort));
-  for (const pair of envPairs) {
-    if (typeof pair === "string" && pair.includes("=")) args.push("--env", pair);
-  }
-  return args;
-}
-
-/**
- * Spawn `acp-worker.mjs` detached in the background.
- * Strips ANTIFAN_TERMINAL_SESSION_ID so an ACP child never writes the Leader's own run file or triggers leader-guard.
- */
-export function spawnHeadlessWorker({
-  cli,
-  cwd,
-  promptFile,
-  runDir,
-  model = null,
-  effort = null,
-  worker = null,
-  jobName = null,
-  roundNum = null,
-  envPairs = [],
-  env = process.env,
-  spawnImpl = spawn,
-  scriptPath,
-}) {
-  const script = path.resolve(scriptPath || acpWorkerScript(env));
-  if (!fs.existsSync(script)) {
-    throw new Error(`headless worker runner missing: ${fwd(script)} (set LEADER_ACP_WORKER_SCRIPT or implement scripts/leader/acp-worker.mjs)`);
-  }
-  const resolvedRunDir = path.resolve(runDir);
-  const resolvedCwd = path.resolve(cwd);
-  fs.mkdirSync(resolvedRunDir, { recursive: true });
-
-  const pairs = [];
-  if (worker) pairs.push(`ANTIFAN_HEADLESS_WORKER=${worker}`);
-  if (jobName) pairs.push(`ANTIFAN_HEADLESS_JOB=${jobName}`);
-  if (roundNum != null) pairs.push(`ANTIFAN_HEADLESS_ROUND=${roundNum}`);
-  if (cli === "agy") pairs.push("AGY_CLI_DISABLE_AUTO_UPDATE=true");
-  for (const pair of envPairs) pairs.push(pair);
-
-  const args = buildAcpArgs({ cli, cwd: resolvedCwd, promptFile, runDir: resolvedRunDir, model, effort, envPairs: pairs });
-  const childEnv = { ...env };
-  delete childEnv.ANTIFAN_TERMINAL_SESSION_ID;
-  delete childEnv.ANTIFAN_TERMINAL_AFFINITY_SESSION_ID;
-
-  const stderrLog = path.join(resolvedRunDir, "acp-worker.stderr.log");
-  const stderrFd = fs.openSync(stderrLog, "a");
-  let child;
-  try {
-    child = spawnImpl(nodeBinary(), [script, ...args], {
-      cwd: resolvedCwd,
-      env: childEnv,
-      detached: true,
-      windowsHide: true,
-      stdio: ["ignore", "ignore", stderrFd],
-    });
-  } finally {
-    try {
-      fs.closeSync(stderrFd);
-    } catch {
-      // best-effort fd close
-    }
-  }
-  if (!child || !Number.isInteger(child.pid) || child.pid <= 0) {
-    throw new Error(`failed to spawn detached headless worker (${fwd(script)})`);
-  }
-  if (typeof child.on === "function") child.on("error", () => {});
-  if (typeof child.unref === "function") child.unref();
-
-  return {
-    runDir: fwd(resolvedRunDir),
-    pid: child.pid,
-    script: fwd(script),
-    args,
-  };
 }
 
 export function judgeHeadlessWorker(state, opts = {}) {

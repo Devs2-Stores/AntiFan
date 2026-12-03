@@ -38,7 +38,7 @@ export function planSendRoute({ job, pendingQuestions = [], questionId = null, i
   const openRounds = (job.rounds ?? []).filter((r) => !r.settledAt && !r.deadAt);
   if (job.state === "needs_input") {
     const last = job.rounds?.at(-1);
-    if (last && isHeadlessRound(last)) return { route: "followup", why: "NEEDS_INPUT from a headless worker (no pane): a followup round carries the answer", headless: true };
+    if (last && isHeadlessRound(last)) return { route: "followup", why: "NEEDS_INPUT from a legacy headless worker (no pane): a followup round on a visible pane carries the answer" };
     return { route: "answer", why: "latest round ended NEEDS_INPUT: answer reopens it" };
   }
   const headlessOpen = openRounds.filter((r) => isHeadlessRound(r));

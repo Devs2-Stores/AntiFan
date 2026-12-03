@@ -577,6 +577,9 @@ class SpawnQueue {
     if (!request || typeof request !== 'object') throw new Error('enqueue request object is required');
     const source = typeof request.source === 'string' && request.source.trim() ? request.source.trim() : 'terminal.create';
     const kind = typeof request.kind === 'string' && request.kind.trim() ? request.kind.trim().toLowerCase() : 'agy';
+    if (kind === 'headless') {
+      throw new Error('headless workers were removed; dispatch without --headless');
+    }
     const now = this.nowFn();
     const state = readQueueState(this.queueFile, now);
     const { expiredTickets } = this._expireAndRecover(state, now);
