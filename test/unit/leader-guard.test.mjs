@@ -437,10 +437,24 @@ test("PowerShell null-discards and Out-File option values are not theme writes; 
     "(git status 2>$null)",
     "git status 2>$null);",
     "echo x > nul)",
+    'git commit -m "a>b"',
+    'git commit -m "fix: a -> b > c"',
+    'echo "x>y"',
+    'echo "x > y"',
+    'echo "a > b" | rg a',
+    'node -e "console.log(1>0)"',
+    'python -c "print(1>0)"',
+    'rg "x>=1" src',
+    'git log --format="%h>%s" -5',
+    'gh pr create --title "a>b"',
+    "echo 'a > assets/a.css'",
+    'git commit -m "a>b" 2>&1',
+    "echo x | Tee-Object -FilePath $null",
+    "echo x | Tee-Object -Variable v",
     "echo x > /dev/null);",
     "echo x >> $null;",
   ]) {
-    assert.equal(await hook.call("bash", { command }, themeRoot), undefined, command);
+    assert.equal(await makeHook().call("bash", { command }, themeRoot), undefined, command); // fresh hook: rg/git log spend the investigate budget
   }
   for (const command of [
     "echo x | Out-File -Encoding UTF8 layout/theme.liquid",
@@ -465,6 +479,16 @@ test("PowerShell null-discards and Out-File option values are not theme writes; 
     "echo x>assets/a.css;echo y",
     "Out-File -FilePath:assets/a.css",
     "echo x > $null) assets/a.css",
+    'echo "x>y" > assets/a.css',
+    'node -e "console.log(1>0)" > assets/a.css',
+    'echo "a"> assets/a.css',
+    'bash -c "echo x>assets/a.css"',
+    "Tee-Object -FilePath assets/a.css",
+    "Tee-Object -FilePath:assets/a.css",
+    "Tee-Object -Path:assets/a.css",
+    "Tee-Object assets/a.css",
+    "echo x | Tee-Object layout/theme.liquid -Append",
+    "echo x | tee assets/a.css",
   ]) {
     assert.ok(await hook.call("bash", { command }, themeRoot), command);
   }

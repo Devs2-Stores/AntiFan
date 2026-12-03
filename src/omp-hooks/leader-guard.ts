@@ -457,13 +457,13 @@ function fileTargetsOf(input: Record<string, unknown>): string[] {
 
 // A redirect into `/dev/null`, `NUL` or `$null` (and `2>&1`) discards output: it writes nothing into a theme folder.
 const SHELL_WRITE_RE =
-  /\d?>{1,2}(?!>)(?!&|\s*(?:\/dev\/null|nul|\$null)(?![\w./)-]))|(?:^|[\s;&|()])(?:(?:set-content|add-content|out-file|tee|cp|copy|copy-item|mv|move|move-item|rm|del|erase|remove-item|ren|rename-item|new-item|touch|mkdir|md)(?![\w-]))/i;
+  /\d?>{1,2}(?!>)(?!&|\s*(?:\/dev\/null|nul|\$null)(?![\w./)-]))|(?:^|[\s;&|()])(?:(?:set-content|add-content|out-file|tee-object|tee|cp|copy|copy-item|mv|move|move-item|rm|del|erase|remove-item|ren|rename-item|new-item|touch|mkdir|md)(?![\w-]))/i;
 
 /** A null-device redirect target swallows output; it can never be a theme file. */
 const SHELL_NULL_TARGET_RE = /^(?:\/dev\/null|nul|\$null)$/i;
 
 /** The PowerShell cmdlets that write a file, and their parameters whose value is data or an option, never a path. */
-const POWERSHELL_FILE_WRITERS = new Set(["out-file", "set-content", "add-content"]);
+const POWERSHELL_FILE_WRITERS = new Set(["out-file", "set-content", "add-content", "tee-object"]);
 const POWERSHELL_NON_PATH_PARAMS = new Set(["-encoding", "-width", "-stream", "-inputobject"]);
 const POWERSHELL_PATH_COLON_RE = /^-(?:filepath|path|literalpath|pspath):(.+)$/i;
 
@@ -471,16 +471,22 @@ const POWERSHELL_PATH_COLON_RE = /^-(?:filepath|path|literalpath|pspath):(.+)$/i
  * Words with a redirect that the tokenizer left glued to something else cut apart: `2>$null)>` after a subshell
  * and `x>file` inside one word. A `>` after `-`, `=` or `&` (arrows, `&>`) and one a word starts with stay as they are.
  */
-function splitGluedRedirects(words: string[]): string[] {
+function splitGluedRedirects(words: string[], masks: string[]): string[] {
   const out: string[] = [];
-  for (const word of words) {
-    for (const piece of word.split(/(?<=[);])(?=\d*&?>)/)) {
-      const at = piece.search(/(?<![-=<>&\d])\d*>/);
-      if (at > 0) {
-        out.push(piece.slice(0, at), piece.slice(at));
-      } else out.push(piece);
+  const cut = (word: string, mask: string): void => {
+    for (let k = 1; k < word.length; k += 1) {
+      if (word.charAt(k) !== ">" || mask.charAt(k) !== "0") continue;
+      let j = k;
+      while (j > 0 && /\d/.test(word.charAt(j - 1)) && mask.charAt(j - 1) === "0") j -= 1;
+      if (j > 0 && !"-=<>&".includes(word.charAt(j - 1))) {
+        out.push(word.slice(0, j));
+        cut(word.slice(j), mask.slice(j));
+        return;
+      }
     }
-  }
+    out.push(word);
+  };
+  words.forEach((word, index) => cut(word, masks[index] ?? "0".repeat(word.length)));
   return out;
 }
 
@@ -499,6 +505,7 @@ const SHELL_WRITE_TARGETS: Record<string, "all" | "last"> = {
   md: "all",
   "new-item": "all",
   tee: "all",
+  "tee-object": "all",
   "set-content": "all",
   "add-content": "all",
   "out-file": "all",
@@ -602,7 +609,7 @@ function shellWritesTheme(command: string, cwd: string, jobsRoot: string, env: E
     return isThemePath(path.resolve(eff, token), jobsRoot, env);
   };
   for (const statement of shellStatements(line)) {
-    const words = splitGluedRedirects(statement.words);
+    const words = splitGluedRedirects(statement.words, statement.masks);
     if (words.length === 0) continue;
     const cmdIndex = words.length - leadingCommand(words).length;
     const cmd = verbOf((words[cmdIndex] ?? "") as string);
@@ -610,13 +617,15 @@ function shellWritesTheme(command: string, cwd: string, jobsRoot: string, env: E
     const operands: string[] = [];
     let pending: "out" | "skip" | null = null;
     let skipValue = false;
+    let skipNoTarget = false;
     let afterClosedTarget = false;
     const skipped: string[] = [];
     for (let i = 0; i < words.length; i += 1) {
       const word = words[i] as string;
       if (skipValue) {
         skipValue = false;
-        skipped.push(word);
+        if (skipNoTarget) skipNoTarget = false;
+        else skipped.push(word);
         continue;
       }
       if (afterClosedTarget && i > cmdIndex) {
@@ -647,6 +656,11 @@ function shellWritesTheme(command: string, cwd: string, jobsRoot: string, env: E
       if (i > cmdIndex && POWERSHELL_FILE_WRITERS.has(cmd)) {
         if (POWERSHELL_NON_PATH_PARAMS.has(word.toLowerCase())) {
           skipValue = true; // `-Encoding UTF8`: the value is an option, not a path
+          continue;
+        }
+        if (cmd === "tee-object" && word.toLowerCase() === "-variable") {
+          skipValue = true; // names a variable, never a path
+          skipNoTarget = true;
           continue;
         }
         const colon = POWERSHELL_PATH_COLON_RE.exec(word);
@@ -1105,26 +1119,35 @@ interface ShellStatement {
   piped: boolean;
   /** The statement's source text (quotes included), so command spans inside it can be found. */
   raw: string;
+  /** Per word, one `1` for each character that sat inside quotes and one `0` for each that did not. */
+  masks: string[];
 }
 
 /** Splits a shell line into statements (`;` `&&` `||` `&` newline) and pipeline stages (`|`) outside quotes. */
 function shellStatements(line: string): ShellStatement[] {
   const statements: ShellStatement[] = [];
   let words: string[] = [];
+  let masks: string[] = [];
   let word = "";
+  let mask = "";
   let started = false;
   let quote = "";
   let piped = false;
   let start = 0;
   const endWord = (): void => {
-    if (started) words.push(word);
+    if (started) {
+      words.push(word);
+      masks.push(mask);
+    }
     word = "";
+    mask = "";
     started = false;
   };
   const endStatement = (nextPiped: boolean, at: number): void => {
     endWord();
-    if (words.length > 0) statements.push({ words, piped, raw: line.slice(start, at) });
+    if (words.length > 0) statements.push({ words, piped, raw: line.slice(start, at), masks });
     words = [];
+    masks = [];
     start = at;
     piped = nextPiped;
   };
@@ -1132,7 +1155,10 @@ function shellStatements(line: string): ShellStatement[] {
     const ch = line.charAt(i);
     if (quote.length > 0) {
       if (ch === quote) quote = "";
-      else word += ch;
+      else {
+        word += ch;
+        mask += "1";
+      }
     } else if (ch === '"' || ch === "'") {
       quote = ch;
       started = true;
@@ -1150,6 +1176,7 @@ function shellStatements(line: string): ShellStatement[] {
         endStatement(false, i + 1);
       } else if (prev === ">" || prev === "<" || next === ">") {
         word += ch;
+        mask += "0";
         started = true;
       } else if (words.length > 0 || started) {
         endStatement(false, i + 1);
@@ -1158,6 +1185,7 @@ function shellStatements(line: string): ShellStatement[] {
       endWord();
     } else {
       word += ch;
+      mask += "0";
       started = true;
     }
   }
