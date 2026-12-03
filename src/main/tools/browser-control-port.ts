@@ -6383,7 +6383,15 @@ export class BrowserControlPort {
       }
     }
     const closed = Boolean(this.host.closeTab(targetId, 'mcp-tool'));
-    if (closed) this.verifiedTabGeometry.delete(targetId);
+    if (closed) {
+      this.verifiedTabGeometry.delete(targetId);
+    } else {
+      const stillExists = typeof this.host.hasTab === 'function' ? this.host.hasTab(targetId) : true;
+      if (!stillExists) {
+        this.verifiedTabGeometry.delete(targetId);
+        return { closed: false, tabId: targetId, alreadyGone: true };
+      }
+    }
     let failoverTabId: string | undefined;
     if (closed && rawBoundId && targetId.trim() === rawBoundId.trim() && this.host.getFailoverTargetTab) {
       const candidate = this.host.getFailoverTargetTab(targetId);

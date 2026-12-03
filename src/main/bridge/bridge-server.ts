@@ -3433,16 +3433,27 @@ export class BridgeServer {
                   }
                 }
                 if (!tabId) {
-                  console.warn(`[antifan] startSession: terminal ${terminalSessionId}#${terminalGen} has no affinity in this instance (pid ${process.pid}); provisioning a local agent tab. A foreign attach was likely corrected.`);
-                  // The anchor is minted on the terminal's owning window and stamped with
-                  // the terminal's capsule — the ambient capsule is never a substitute.
-                  tabId = sessionHost.createTab('about:blank', wantsVisibleTab, {
-                    plane: wantsVisibleTab ? 'user' : 'agent',
-                    createdByTerminalId: terminalSessionId,
-                    ...(mintTarget?.capsuleId ? { capsuleId: mintTarget.capsuleId } : {}),
-                    ...(mintTarget?.projectId ? { projectId: mintTarget.projectId } : {}),
-                  });
-                  mintedTabs.push({ id: tabId, host: sessionHost });
+                  const reusableBlankId = typeof sessionHost.findReusableIdleBlankTab === 'function'
+                    ? sessionHost.findReusableIdleBlankTab({
+                        terminalSessionId,
+                        projectId: mintTarget?.projectId,
+                        capsuleId: mintTarget?.capsuleId,
+                      })
+                    : undefined;
+                  if (reusableBlankId) {
+                    tabId = reusableBlankId;
+                  } else {
+                    console.warn(`[antifan] startSession: terminal ${terminalSessionId}#${terminalGen} has no affinity in this instance (pid ${process.pid}); provisioning a local agent tab. A foreign attach was likely corrected.`);
+                    // The anchor is minted on the terminal's owning window and stamped with
+                    // the terminal's capsule — the ambient capsule is never a substitute.
+                    tabId = sessionHost.createTab('about:blank', wantsVisibleTab, {
+                      plane: wantsVisibleTab ? 'user' : 'agent',
+                      createdByTerminalId: terminalSessionId,
+                      ...(mintTarget?.capsuleId ? { capsuleId: mintTarget.capsuleId } : {}),
+                      ...(mintTarget?.projectId ? { projectId: mintTarget.projectId } : {}),
+                    });
+                    mintedTabs.push({ id: tabId, host: sessionHost });
+                  }
                   if (typeof sessionHost.bindTerminalAgentAffinity === 'function') {
                     sessionHost.bindTerminalAgentAffinity(terminalSessionId, terminalGen, tabId);
                     boundAffinityTerminalId = terminalSessionId;
@@ -3602,12 +3613,22 @@ export class BridgeServer {
                   }
                   mintTarget = await this.resolveMintTarget({ projectId: mintProjectId });
                   const mintHost = mintTarget?.host ?? this.tabHost;
-                  tabId = mintHost.createTab('about:blank', wantsVisibleTab, {
-                    plane: wantsVisibleTab ? 'user' : 'agent',
-                    ...(mintTarget?.capsuleId ? { capsuleId: mintTarget.capsuleId } : {}),
-                    ...(mintTarget?.projectId ? { projectId: mintTarget.projectId } : {}),
-                  });
-                  mintedTabs.push({ id: tabId, host: mintHost });
+                  const reusableBlankId = typeof mintHost.findReusableIdleBlankTab === 'function'
+                    ? mintHost.findReusableIdleBlankTab({
+                        projectId: mintTarget?.projectId ?? mintProjectId,
+                        capsuleId: mintTarget?.capsuleId,
+                      })
+                    : undefined;
+                  if (reusableBlankId) {
+                    tabId = reusableBlankId;
+                  } else {
+                    tabId = mintHost.createTab('about:blank', wantsVisibleTab, {
+                      plane: wantsVisibleTab ? 'user' : 'agent',
+                      ...(mintTarget?.capsuleId ? { capsuleId: mintTarget.capsuleId } : {}),
+                      ...(mintTarget?.projectId ? { projectId: mintTarget.projectId } : {}),
+                    });
+                    mintedTabs.push({ id: tabId, host: mintHost });
+                  }
                 }
               }
             }
@@ -3698,12 +3719,24 @@ export class BridgeServer {
                     }
                   } catch {}
                 }
-                tabId = sessionHost.createTab('about:blank', wantsVisibleTab, {
-                  plane: wantsVisibleTab ? 'user' : 'agent',
-                  createdByTerminalId: terminalSessionId,
-                  ...(mintTarget?.capsuleId ? { capsuleId: mintTarget.capsuleId } : {}),
-                });
-                mintedTabs.push({ id: tabId, host: sessionHost });
+                const reusableRetryId = typeof sessionHost.findReusableIdleBlankTab === 'function'
+                  ? sessionHost.findReusableIdleBlankTab({
+                      terminalSessionId,
+                      projectId: mintTarget?.projectId,
+                      capsuleId: mintTarget?.capsuleId,
+                    })
+                  : undefined;
+                if (reusableRetryId) {
+                  tabId = reusableRetryId;
+                } else {
+                  tabId = sessionHost.createTab('about:blank', wantsVisibleTab, {
+                    plane: wantsVisibleTab ? 'user' : 'agent',
+                    createdByTerminalId: terminalSessionId,
+                    ...(mintTarget?.capsuleId ? { capsuleId: mintTarget.capsuleId } : {}),
+                    ...(mintTarget?.projectId ? { projectId: mintTarget.projectId } : {}),
+                  });
+                  mintedTabs.push({ id: tabId, host: sessionHost });
+                }
                 if (typeof sessionHost.bindTerminalAgentAffinity === 'function') {
                   sessionHost.bindTerminalAgentAffinity(terminalSessionId, terminalGen, tabId);
                   boundAffinityTerminalId = terminalSessionId;
@@ -3810,6 +3843,17 @@ export class BridgeServer {
             // scoped to the single freshly-minted attachment for subsequent dispatch.
             if (!this.socketBridgeTokens.has(ws)) {
               this.socketAttachmentIds.set(ws, res.launch.attachmentId);
+            }
+            // Record any tab minted by this session in the attachment's tab ledger so
+            // the session can close its own bootstrap tab even after rebinding elsewhere.
+            if (mintedTabs.length > 0 && typeof this.capabilityTransport?.recordSessionCreatedTab === 'function') {
+              for (const minted of mintedTabs) {
+                this.capabilityTransport.recordSessionCreatedTab(res.launch.attachmentId, minted.id, {
+                  projectId: res.launch.projectId,
+                  workspaceId: res.launch.workspaceId,
+                  originTerminalSessionId: terminalSessionId,
+                });
+              }
             }
             respond(true, {
               runId: res.run.id,
@@ -3918,6 +3962,7 @@ export class BridgeServer {
               respond(false, undefined, 'Lineage mismatch: attachment does not belong to specified run/attempt');
               break;
             }
+            const endingBoundTabId = attachmentRecord.tabId || attachmentRecord.browserTarget?.tabId;
             if (this.tabHost.clearAllAgentWorking) {
               this.tabHost.clearAllAgentWorking();
             }
@@ -3938,6 +3983,14 @@ export class BridgeServer {
             if (p.attemptId) {
               this.sessionCapabilityFilters.delete(p.attemptId);
               this.controlPlaneRuntime?.capabilities?.removeSessionFilter(p.attemptId);
+            }
+            // Clean up an unused automation-minted about:blank anchor tab as soon as the
+            // session ends cleanly and no other live attachment/affinity/focus holds it.
+            if (endingBoundTabId) {
+              try {
+                const ownerHost = this.hostForRpcTab(endingBoundTabId);
+                ownerHost?.reapIdleBlankTabIfOrphan?.(endingBoundTabId);
+              } catch {}
             }
             respond(true, res);
           } catch (err: unknown) {

@@ -3846,6 +3846,11 @@ export async function removeLeaderMintedCapsule(request: { capsuleId: string; mi
     return { status: 'FAILED', reason: redactCredentials(String(err)), capsuleId };
   }
   recordLifecycleEvent('capsule-removed', { capsuleId });
+  for (const host of tabAuthorities.hosts()) {
+    try {
+      host.reapOrphanBlankTabs?.({ deadCapsuleIds: new Set([capsuleId]) });
+    } catch {}
+  }
   broadcastProjectInventoryChanged();
   return { status: 'REMOVED_CAPSULE', capsuleId };
 }

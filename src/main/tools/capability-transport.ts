@@ -502,6 +502,34 @@ export class CapabilityTransportAdapter {
     this.closeAdmission = admission;
   }
 
+  /**
+   * Records a tab provisioned during session bootstrap (e.g. `antifan.cli.startSession`)
+   * in the attachment's tab ledger so the session can close or clean up the tab it
+   * created even after rebinding to another tab.
+   */
+  public recordSessionCreatedTab(
+    attachmentId: string,
+    tabId: string,
+    ownerScope?: { projectId?: string; workspaceId?: string; originTerminalSessionId?: string },
+  ): void {
+    const cleanAttachment = typeof attachmentId === 'string' ? attachmentId.trim() : '';
+    const cleanTab = typeof tabId === 'string' ? tabId.trim() : '';
+    if (!cleanAttachment || !cleanTab) return;
+    const scope = ownerScope?.projectId
+      ? {
+          projectId: ownerScope.projectId,
+          workspaceId: ownerScope.workspaceId || '',
+          originTerminalSessionId: ownerScope.originTerminalSessionId,
+        }
+      : undefined;
+    try {
+      this.catalogue.tabLedger.retainAttachments(this.attachmentRegistry.getActiveRecordIds());
+      this.catalogue.tabLedger.prune((id) => this.catalogue.resolveTabId(id) !== undefined);
+      if (scope) this.catalogue.tabLedger.bindAttachment(cleanAttachment, scope);
+      this.catalogue.tabLedger.record(cleanAttachment, cleanTab, scope);
+    } catch {}
+  }
+
   list(context?: Pick<CapabilityRequestContext, 'grant'>): CapabilityListItem[] {
     return this.catalogue.list(context);
   }

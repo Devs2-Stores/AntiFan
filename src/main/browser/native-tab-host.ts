@@ -9,6 +9,7 @@ import { spawn } from 'node:child_process';
 import * as path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { recordLifecycleEvent } from '../diagnostics/main-lifecycle-log';
+import { readAppBuildInfo } from '../build-info';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
@@ -28,6 +29,7 @@ import { registerLeaderPlacementPort, type LeaderPlacementRequest, type LeaderPl
 import { readLeaderJobsBoard } from '../leader/leader-jobs-board';
 import { AUTOMATION_IPC_ROUTES } from '../automation/ipc';
 import { NOTIFICATION_IPC_ROUTES } from '../notifications/ipc';
+import { CHAT_IPC_ROUTES } from '../chat/ipc';
 import type { ExecutionBackend } from '../agent/execution-backend';
 import type { ExecutionAttachmentRecord } from '../../shared/control-plane-contracts';
 import { SESSION_TAB_LIMIT, shareTabMenuText, shareTabAllProjectsMenuText } from '../../shared/tab-sharing';
@@ -194,7 +196,17 @@ import {
   sanitizeTabForPersistence,
   migratePersistedTab,
 } from './split-review-coordinator';
-import { shouldHibernate, shouldCloseIdleBlankTab, isBlankTabUrl, hibernationIdleMsForUrl, HIBERNATE_IDLE_MS, HIBERNATE_SWEEP_INTERVAL_MS, type HibernationContext } from './tab-hibernation';
+import {
+  shouldHibernate,
+  shouldCloseIdleBlankTab,
+  shouldReapOrphanBlankTab,
+  isBlankTabUrl,
+  hibernationIdleMsForUrl,
+  HIBERNATE_IDLE_MS,
+  HIBERNATE_SWEEP_INTERVAL_MS,
+  AUTOMATION_BLANK_TAB_CLOSE_IDLE_MS,
+  type HibernationContext,
+} from './tab-hibernation';
 import { URGENT_HIDDEN_MS, type UrgentDiscardCandidate } from './memory-pressure-discard';
 import {
   evaluateIdleTabDiscard,
@@ -2039,16 +2051,26 @@ export class NativeTabHost extends EventEmitter {
   }>();
   private destroyOwnedWebContents(wc: Electron.WebContents | null | undefined): void {
     if (!wc || wc.isDestroyed()) return;
-    // Close detached DevTools before tearing down the target WebContents so worker tabs
-    // never leave an orphaned DevTools WebContents alive after terminal close.
+    // Close detached DevTools and detach any CDP debugger before tearing down the target
+    // WebContents so worker/UI tabs never leave orphaned DevTools or stuck debugger sessions.
     try {
       if (typeof wc.isDevToolsOpened === 'function' && wc.isDevToolsOpened()) {
         wc.closeDevTools?.();
       }
     } catch {}
-    // Electron 43 exposes destroy() at runtime but omits it from the WebContents declaration.
+    try {
+      if (wc.debugger && typeof wc.debugger.isAttached === 'function' && wc.debugger.isAttached()) {
+        wc.debugger.detach();
+      }
+    } catch {}
+    // Electron 43 removed WebContents.destroy() on some builds; fall back to an unconditional
+    // close({ waitForBeforeUnload: false }) so renderer teardown never becomes a silent no-op.
     const destroyableWebContents = wc as Electron.WebContents & { destroy?: () => void };
-    destroyableWebContents.destroy?.();
+    if (typeof destroyableWebContents.destroy === 'function') {
+      destroyableWebContents.destroy();
+    } else if (typeof wc.close === 'function') {
+      wc.close({ waitForBeforeUnload: false });
+    }
   }
 
 
@@ -2478,6 +2500,9 @@ export class NativeTabHost extends EventEmitter {
       this.flushTerminalDataBatch(id);
       this.reapWorkerTabsForClosedTerminal(id);
       this.clearTerminalAgentAffinity(id);
+      // Sweep any remaining unattached about:blank tabs still tagged to the closed terminal
+      // (e.g. tabs whose runtime createdByTerminalId was cleared or lost across restore).
+      this.reapOrphanBlankTabs({ deadTerminalIds: new Set([id]) });
       this.pruneLeaderRegistry(id);
     };
     subscribe('session-closed', onTerminalSessionClosed);
@@ -4919,6 +4944,7 @@ export class NativeTabHost extends EventEmitter {
   },
   ...AUTOMATION_IPC_ROUTES,
   ...NOTIFICATION_IPC_ROUTES,
+  ...CHAT_IPC_ROUTES,
   {
     channel: TERMINAL_CHANNELS.SPACE_OPEN,
     surface: ['sidebar'],
@@ -5562,6 +5588,7 @@ export class NativeTabHost extends EventEmitter {
         runCards: host.runCardsForWindow(runs, event?.sender?.id),
         // Boot-time prefs so the renderer can paint the persisted tab layout
         // without a second IPC round-trip.
+        buildInfo: readAppBuildInfo(app.getVersion()),
         terminalTabPrefs: {
           layout: host.terminalTabLayout,
           sidebarWidth: host.terminalSidebarWidth,
@@ -8929,6 +8956,14 @@ export class NativeTabHost extends EventEmitter {
     wc.on('did-finish-load', () => {
       const currentTab = this.tabs.get(id);
       const liveUrl = wc.getURL();
+      // Background about:blank loads on unattached WebContents can fire did-finish-load
+      // without delivering did-stop-loading promptly; settle isLoading immediately so
+      // blank tabs never stay stuck loading and block reaping/hibernation.
+      if (isBlankTabUrl(liveUrl || state.url) && state.isLoading) {
+        clearLoadingTimer();
+        state.isLoading = false;
+        this.broadcastState();
+      }
       if (currentTab?.redirectChain && liveUrl && !currentTab.redirectChain.includes(liveUrl)) {
         currentTab.redirectChain.push(liveUrl);
       }
@@ -9607,11 +9642,22 @@ export class NativeTabHost extends EventEmitter {
       // alike; after loadURL('about:blank') the same call answers, even when it is sent
       // before the load settles). A plane-less blank tab, such as a restore stub whose page
       // loads on first activation, stays lazy and holds no renderer.
-      wc.loadURL('about:blank').catch((err: unknown) => {
-        // The caller's own first navigation aborts this load; that is the expected path.
-        const code = err && typeof err === 'object' && 'code' in err ? String(err.code) : '';
-        if (code !== 'ERR_ABORTED') console.warn(`[native-tab-host] Failed to load about:blank on tab ${id}:`, err);
-      });
+      // Settle `isLoading = false` on both resolution and error/abort so background blank
+      // tabs never remain stuck with `isLoading: true` if did-stop-loading is throttled.
+      const settleBlankLoad = (): void => {
+        if (this.tabs.get(id) === tabEntry && isBlankTabUrl(state.url) && state.isLoading) {
+          state.isLoading = false;
+          this.broadcastState();
+        }
+      };
+      wc.loadURL('about:blank')
+        .then(settleBlankLoad)
+        .catch((err: unknown) => {
+          settleBlankLoad();
+          // The caller's own first navigation aborts this load; that is the expected path.
+          const code = err && typeof err === 'object' && 'code' in err ? String(err.code) : '';
+          if (code !== 'ERR_ABORTED') console.warn(`[native-tab-host] Failed to load about:blank on tab ${id}:`, err);
+        });
     } else {
       state.isLoading = false;
     }
@@ -9995,7 +10041,21 @@ export class NativeTabHost extends EventEmitter {
     if (this.isDisposed) return false;
     const targetId = this.resolveTargetTabId(tabId) || tabId;
     const target = this.tabs.get(targetId);
-    if (!target) return false;
+    if (!target) {
+      // Purge any dangling bookkeeping entries for a tab that is already gone from the registry.
+      const hadOrderEntry = Array.isArray(this.tabOrder) && this.tabOrder.includes(targetId);
+      if (hadOrderEntry) {
+        this.tabOrder = this.tabOrder.filter((id) => id !== targetId);
+      }
+      this.hibernatingTabIds?.delete(targetId);
+      this.unloadVetoedTabIds?.delete(targetId);
+      this.urgentRefusedTabs?.delete(targetId);
+      this.viewportGate?.cleanupTab(targetId);
+      if (hadOrderEntry) {
+        try { this.broadcastState?.(); } catch {}
+      }
+      return false;
+    }
     tabId = targetId;
     // A page inside an authorized close attempt belongs to that attempt: destroying it
     // here would race the attempt's own unload observers and could leave the shell
@@ -10058,10 +10118,13 @@ export class NativeTabHost extends EventEmitter {
       try { unsub(); } catch {}
       this.tabPreviewUnsubscribers.delete(tabId);
     }
-    this.networkTracker?.detachTarget(tabId, 'desktop');
-    this.networkTracker?.detachTarget(tabId, 'mobile');
+    try { this.networkTracker?.detachTarget(tabId, 'desktop'); } catch {}
+    try { this.networkTracker?.detachTarget(tabId, 'mobile'); } catch {}
     this.tabThemeQaStates?.delete(tabId);
     this.documentGenerations?.delete(tabId);
+    this.hibernatingTabIds?.delete(tabId);
+    this.unloadVetoedTabIds?.delete(tabId);
+    this.urgentRefusedTabs?.delete(tabId);
     if (this.automationTabId === tabId) {
       this.automationTabId = null;
     }
@@ -10126,7 +10189,7 @@ export class NativeTabHost extends EventEmitter {
         this.destroyOwnedWebContents(target.mobileView.webContents);
       } catch {}
     }
-    this.splitCoordinator?.cleanupTab(tabId);
+    try { this.splitCoordinator?.cleanupTab(tabId); } catch {}
     this.unindexTabWebContents(target);
     this.tabs.delete(tabId);
     this.mutationSamples?.delete(tabId);
@@ -10141,6 +10204,12 @@ export class NativeTabHost extends EventEmitter {
       // A closed popup hands the window back to the tab that opened it (the sign-in is over);
       // an opener that is gone falls through to the usual pick.
       const openerTabId = target.state.popupOf;
+      const isBackgroundReapSource =
+        source === 'orphan-blank-reaper'
+        || source === 'idle-blank-sweep'
+        || source === 'session-ended-blank'
+        || source === 'worker-terminal-closed'
+        || source === 'agent-mint-rollback';
       if (openerTabId && userTabs.includes(openerTabId)) {
         this.switchTab(openerTabId, { plane: 'user' });
       } else if (userTabs.length > 0) {
@@ -10154,6 +10223,10 @@ export class NativeTabHost extends EventEmitter {
         // rather than as a failure.
         this.activeTabId = '';
         this.broadcastState();
+      } else if (isBackgroundReapSource && !this.sampleHostShown()) {
+        // Reaping a stale/orphan tab in a hidden window must not refill it with a fresh default page.
+        this.activeTabId = '';
+        this.broadcastState();
       } else if (!this.isTerminalOnlyWindow()) {
         this.createTab('https://www.google.com');
       } else {
@@ -10165,7 +10238,7 @@ export class NativeTabHost extends EventEmitter {
     }
     // Closing the presented tab picks a new one (or creates one); if that pick refuses
     // or fails the window would otherwise keep showing nothing at all.
-    this.reassertPresentedView();
+    try { this.reassertPresentedView(); } catch {}
     recordBenchmark({ surface: 'tabs', name: 'closed', extra: { attachedViews: this.countAttachedViews() } });
     return true;
   }
@@ -11056,14 +11129,266 @@ export class NativeTabHost extends EventEmitter {
   }
 
   /**
-   * One 60s sweep. A blank tab (no page) unused for `BLANK_TAB_CLOSE_IDLE_MS` is
-   * closed. Every other tab that passes the pure policy gets the unload-aware
-   * destroy; a beforeunload veto marks the tab and moves on — the sweep never
-   * blocks waiting for a single tab's answer.
+   * Collects tab ids currently held in any live (non-tombstoned) terminal agent affinity entry.
+   */
+  private collectLiveAffinityTabIds(excludeTerminalId?: string): Set<string> {
+    const held = new Set<string>();
+    if (!this.terminalAgentAffinity) return held;
+    for (const [key, entry] of this.terminalAgentAffinity.entries()) {
+      if (entry.closedAt !== undefined) continue;
+      const sep = key.lastIndexOf('@');
+      const termId = sep > 0 ? key.slice(0, sep) : key;
+      if (excludeTerminalId && termId === excludeTerminalId) continue;
+      if (entry.primaryTabId) held.add(entry.primaryTabId);
+      if (entry.tabId) held.add(entry.tabId);
+      if (entry.managedTabIds) {
+        for (const mId of entry.managedTabIds) held.add(mId);
+      }
+    }
+    return held;
+  }
+
+  /**
+   * Finds an existing idle, unattached automation-minted `about:blank` tab on this host
+   * that can be safely reused by `antifan.cli.startSession` instead of minting another
+   * duplicate "New Tab". Never steals user-opened tabs, pinned tabs, bound/attached tabs,
+   * or tabs held by another live terminal's affinity.
+   */
+  public findReusableIdleBlankTab(options?: {
+    terminalSessionId?: string;
+    projectId?: string;
+    capsuleId?: string;
+  }): string | undefined {
+    if (this.isDisposed || !this.tabs || this.tabs.size === 0) return undefined;
+    const bound = this.hibernationBoundTabIds();
+    const cdpBound = this.hibernationCdpBoundTabIds();
+    const wantedTerminal = options?.terminalSessionId?.trim() || undefined;
+    const wantedProject = options?.projectId?.trim() || undefined;
+    const wantedCapsule = options?.capsuleId?.trim() || undefined;
+    const heldByOtherAffinity = this.collectLiveAffinityTabIds(wantedTerminal);
+
+    let liveSessionLookup: ((id: string) => unknown) | undefined;
+    try {
+      const tm = TerminalManager.getInstance() as unknown as { sessionStateReady?: boolean; getSession?: (id: string) => unknown };
+      if (typeof tm?.getSession === 'function') {
+        liveSessionLookup = (id: string) => tm.getSession!(id);
+      }
+    } catch {}
+
+    let bestId: string | undefined;
+    let bestScore = -1;
+    for (const [id, tab] of this.tabs.entries()) {
+      if (!isBlankTabUrl(tab.state.url)) continue;
+      if (tab.state.ephemeral === true) continue;
+      if (tab.state.pinned === true) continue;
+      if (typeof tab.state.popupOf === 'string' && tab.state.popupOf) continue;
+      if (tab.state.isLoading === true) continue;
+      if (this.hibernatingTabIds?.has(id)) continue;
+      if (this.isPageReservedForClose(id)) continue;
+      if (this.automationTabId && this.automationTabId === id) continue;
+      if (bound.has(id) || cdpBound.has(id)) continue;
+      if (tab.state.aiState === 'agent_working') continue;
+      if (this.hasActiveTargetOperation(id)) continue;
+      if (heldByOtherAffinity.has(id)) continue;
+
+      const tabTerm = (tab.createdByTerminalId || (tab.state.terminalSessionId !== 'auto' ? tab.state.terminalSessionId : undefined) || '').trim();
+      const isAutomationBlank = tab.mintedByAutomation === true || Boolean(tab.createdByTerminalId);
+      if (!isAutomationBlank) continue;
+
+      // Never steal a blank tab stamped to a different live terminal.
+      if (tabTerm && tabTerm !== wantedTerminal) {
+        let otherTermAlive = true;
+        if (liveSessionLookup) {
+          try { otherTermAlive = Boolean(liveSessionLookup(tabTerm)); } catch {}
+        }
+        if (otherTermAlive) continue;
+      }
+
+      if (wantedProject && tab.projectId && tab.projectId !== wantedProject) continue;
+      if (wantedCapsule && tab.state.capsuleId && tab.state.capsuleId !== wantedCapsule) continue;
+
+      // Prefer: same terminal > awake (non-hibernated) > matching capsule.
+      let score = 0;
+      if (wantedTerminal && tabTerm === wantedTerminal) score += 100;
+      if (tab.state.hibernated !== true) score += 20;
+      if (wantedCapsule && tab.state.capsuleId === wantedCapsule) score += 10;
+      if (score > bestScore) {
+        bestScore = score;
+        bestId = id;
+      }
+    }
+
+    if (!bestId) return undefined;
+    const chosen = this.tabs.get(bestId);
+    if (!chosen) return undefined;
+    if (chosen.state.hibernated === true || !chosen.view || chosen.view.webContents?.isDestroyed?.() === true) {
+      if (!this.ensureTabAwake(bestId)) return undefined;
+    }
+    const now = Date.now();
+    chosen.lastActiveAt = now;
+    chosen.agentActivityAt = now;
+    chosen.mintedByAutomation = true;
+    if (wantedTerminal) {
+      chosen.createdByTerminalId = wantedTerminal;
+    }
+    return bestId;
+  }
+
+  /**
+   * Deterministic reaper for orphaned junk `about:blank` tabs:
+   * - Immediately closes unattached `about:blank` tabs belonging to dead terminals or removed capsules.
+   * - Closes idle unattached automation-minted `about:blank` tabs past `AUTOMATION_BLANK_TAB_CLOSE_IDLE_MS`.
+   * - Preserves active visible tabs, pinned tabs, bound/attached/CDP/working tabs, and real-URL tabs.
+   */
+  public reapOrphanBlankTabs(options?: {
+    now?: number;
+    orphanBlankIdleMs?: number;
+    deadTerminalIds?: ReadonlySet<string>;
+    deadCapsuleIds?: ReadonlySet<string>;
+  }): { closed: string[]; reasons: Record<string, string> } {
+    if (this.isDisposed || !this.tabs || this.tabs.size === 0) {
+      return { closed: [], reasons: {} };
+    }
+    const bound = this.hibernationBoundTabIds();
+    const cdpBound = this.hibernationCdpBoundTabIds();
+    const liveAffinityTabIds = this.collectLiveAffinityTabIds();
+    const deadTerminalIds = new Set<string>(options?.deadTerminalIds ?? []);
+    const liveTerminalIds = new Set<string>();
+    const activeOperationTabIds = new Set<string>();
+    const reservedForCloseTabIds = new Set<string>();
+
+    // When the daemon session list is authoritative, classify each blank tab's terminal
+    // as live or proven-dead. Never reap a tab belonging to a live terminal or when
+    // liveness cannot be proven.
+    let authoritativeLookup: ((id: string) => unknown) | undefined;
+    try {
+      const tm = TerminalManager.getInstance() as unknown as { sessionStateReady?: boolean; getSession?: (id: string) => unknown };
+      if (tm && tm.sessionStateReady === true && typeof tm.getSession === 'function') {
+        authoritativeLookup = (id: string) => tm.getSession!(id);
+      }
+    } catch {}
+
+    for (const [id, tab] of this.tabs.entries()) {
+      if (this.hasActiveTargetOperation(id)) activeOperationTabIds.add(id);
+      if (this.isPageReservedForClose(id)) reservedForCloseTabIds.add(id);
+      if (authoritativeLookup && isBlankTabUrl(tab.state.url)) {
+        const termId = (tab.createdByTerminalId || (tab.state.terminalSessionId !== 'auto' ? tab.state.terminalSessionId : undefined) || '').trim();
+        if (termId && !deadTerminalIds.has(termId) && !liveTerminalIds.has(termId)) {
+          try {
+            if (authoritativeLookup(termId)) liveTerminalIds.add(termId);
+            else deadTerminalIds.add(termId);
+          } catch {
+            // Lookup error is uncertainty: treat as live (fail closed).
+            liveTerminalIds.add(termId);
+          }
+        }
+      }
+    }
+
+    const hostShown = typeof this.sampleHostShown === 'function' ? this.sampleHostShown(options?.now) : true;
+    const ctx = {
+      activeTabId: this.activeTabId || '',
+      automationTabId: this.automationTabId,
+      boundTabIds: bound,
+      cdpBoundTabIds: cdpBound,
+      unloadVetoedTabIds: this.unloadVetoedTabIds,
+      hostShown,
+      deadTerminalIds,
+      liveTerminalIds,
+      deadCapsuleIds: options?.deadCapsuleIds,
+      reservedForCloseTabIds,
+      activeOperationTabIds,
+      liveAffinityTabIds,
+      now: options?.now ?? Date.now(),
+      orphanBlankIdleMs: options?.orphanBlankIdleMs ?? AUTOMATION_BLANK_TAB_CLOSE_IDLE_MS,
+    };
+
+    const closed: string[] = [];
+    const reasons: Record<string, string> = {};
+    for (const [id, tab] of [...this.tabs.entries()]) {
+      if (this.hibernatingTabIds?.has(id)) continue;
+      const decision = shouldReapOrphanBlankTab(
+        {
+          id,
+          state: tab.state,
+          lastActiveAt: tab.lastActiveAt,
+          agentActivityAt: tab.agentActivityAt,
+          mintedByAutomation: tab.mintedByAutomation,
+          createdByTerminalId: tab.createdByTerminalId,
+        },
+        ctx,
+      );
+      if (!decision.reap) continue;
+      if (this.closeTab(id, 'orphan-blank-reaper')) {
+        closed.push(id);
+        reasons[id] = decision.reason;
+      }
+    }
+
+    if (closed.length > 0) {
+      try {
+        recordLifecycleEvent('tabhost.orphanBlankTabsReaped', {
+          closedCount: closed.length,
+          reasons: Object.values(reasons),
+        });
+      } catch {}
+    }
+    return { closed, reasons };
+  }
+
+  /**
+   * Immediately closes a single automation-minted `about:blank` tab when its owning session
+   * ends cleanly and no other live attachment, affinity, CDP session, or user focus holds it.
+   */
+  public reapIdleBlankTabIfOrphan(tabId: string): boolean {
+    if (this.isDisposed || !tabId || !this.tabs) return false;
+    const tab = this.tabs.get(tabId);
+    if (!tab) return false;
+    if (!isBlankTabUrl(tab.state.url)) return false;
+    if (tab.mintedByAutomation !== true && !tab.createdByTerminalId) return false;
+    const bound = this.hibernationBoundTabIds();
+    const cdpBound = this.hibernationCdpBoundTabIds();
+    const liveAffinityTabIds = this.collectLiveAffinityTabIds();
+    const hostShown = typeof this.sampleHostShown === 'function' ? this.sampleHostShown() : true;
+    // Strip terminal ownership only for this exact check when the ending session's own
+    // attachment has already been disposed and no peer holds affinity/binding on the tab.
+    const decision = shouldReapOrphanBlankTab(
+      {
+        id: tabId,
+        state: { ...tab.state, terminalSessionId: undefined },
+        lastActiveAt: 0,
+        agentActivityAt: 0,
+        mintedByAutomation: true,
+        createdByTerminalId: undefined,
+      },
+      {
+        activeTabId: this.activeTabId || '',
+        automationTabId: this.automationTabId,
+        boundTabIds: bound,
+        cdpBoundTabIds: cdpBound,
+        liveAffinityTabIds,
+        hostShown,
+        reservedForCloseTabIds: this.isPageReservedForClose(tabId) ? new Set([tabId]) : undefined,
+        activeOperationTabIds: this.hasActiveTargetOperation(tabId) ? new Set([tabId]) : undefined,
+        orphanBlankIdleMs: 1,
+        now: 1000,
+      },
+    );
+    if (!decision.reap) return false;
+    return this.closeTab(tabId, 'session-ended-blank');
+  }
+
+  /**
+   * One 60s sweep. Orphaned automation/dead-session blank tabs are reaped first so they
+   * close outright instead of hibernating on the strip. User blank tabs unused for
+   * `BLANK_TAB_CLOSE_IDLE_MS` are closed. Every other tab that passes the pure policy gets
+   * the unload-aware destroy; a beforeunload veto marks the tab and moves on — the sweep
+   * never blocks waiting for a single tab's answer.
    */
   private async runHibernationSweep(): Promise<void> {
     if (this.isDisposed) return;
     await this.sweepIdleMedia();
+    this.reapOrphanBlankTabs();
     const bound = this.hibernationBoundTabIds();
     const cdpBound = this.hibernationCdpBoundTabIds();
     const ctx: HibernationContext = {

@@ -22,6 +22,11 @@ export const GOOGLE_DOCS_HIBERNATE_IDLE_MS = 20 * 60 * 1000;
 export const HIBERNATE_SWEEP_INTERVAL_MS = 60 * 1000;
 /** A blank tab (no page) unused this long is closed by the sweep: 30 minutes. */
 export const BLANK_TAB_CLOSE_IDLE_MS = 30 * 60 * 1000;
+/**
+ * An automation-minted blank tab (`about:blank`) that is no longer attached or
+ * bound to any live session is reaped much sooner than a user-opened New Tab: 2 minutes.
+ */
+export const AUTOMATION_BLANK_TAB_CLOSE_IDLE_MS = 2 * 60 * 1000;
 
 /**
  * True only for the Google Docs and Sheets editor surfaces under
@@ -175,4 +180,111 @@ export function shouldCloseIdleBlankTab(
     typeof tab.agentActivityAt === 'number' ? tab.agentActivityAt : 0,
   );
   return now - lastUsedAt >= idleMs;
+}
+
+export type OrphanBlankReapReason =
+  | 'dead-capsule-blank'
+  | 'dead-terminal-blank'
+  | 'idle-automation-blank';
+
+export type OrphanBlankReapDecision =
+  | { reap: true; reason: OrphanBlankReapReason }
+  | { reap: false };
+
+export interface OrphanBlankReapContext extends HibernationContext {
+  /** Whether this window is currently shown to a person (default true). */
+  hostShown?: boolean;
+  /** Terminal ids known to be closed/dead. */
+  deadTerminalIds?: ReadonlySet<string>;
+  /** Terminal ids known to be alive; tabs belonging to a live terminal are never reaped. */
+  liveTerminalIds?: ReadonlySet<string>;
+  /** Capsule ids known to be closed/removed. */
+  deadCapsuleIds?: ReadonlySet<string>;
+  /** Tabs currently reserved by an in-flight window/app close attempt. */
+  reservedForCloseTabIds?: ReadonlySet<string>;
+  /** Tabs with an active queued/in-flight target operation. */
+  activeOperationTabIds?: ReadonlySet<string>;
+  /** Tabs currently held in a live terminal's agent affinity entry. */
+  liveAffinityTabIds?: ReadonlySet<string>;
+  /**
+   * Idle threshold in ms for unattached automation-minted blank tabs.
+   * Defaults to `AUTOMATION_BLANK_TAB_CLOSE_IDLE_MS`.
+   */
+  orphanBlankIdleMs?: number;
+}
+
+/**
+ * Deterministic policy for reaping orphaned junk `about:blank` tabs.
+ *
+ * Unlike `shouldCloseIdleBlankTab` (which waits 30 minutes for user-opened New Tabs),
+ * this targets `about:blank` tabs that are unattached, not agent-controlled, not pinned,
+ * and either belong to a dead terminal/capsule (closed immediately) or were minted by
+ * automation and sat unused past `AUTOMATION_BLANK_TAB_CLOSE_IDLE_MS`.
+ *
+ * Pure: no I/O, no Electron.
+ */
+export function shouldReapOrphanBlankTab(
+  tab: {
+    id: string;
+    state: AntiFanTab;
+    lastActiveAt?: number;
+    agentActivityAt?: number;
+    mintedByAutomation?: boolean;
+    createdByTerminalId?: string;
+  },
+  ctx: OrphanBlankReapContext
+): OrphanBlankReapDecision {
+  const state = tab.state;
+  if (!isBlankTabUrl(state.url)) return { reap: false };
+  if (state.pinned === true) return { reap: false };
+  if (tab.id === ctx.activeTabId && ctx.hostShown !== false) return { reap: false };
+  if (state.isAudible === true) return { reap: false };
+  if (state.isLoading === true) return { reap: false };
+  if (state.ephemeral === true) return { reap: false };
+  if (typeof state.popupOf === 'string' && state.popupOf) return { reap: false };
+  if (ctx.automationTabId && tab.id === ctx.automationTabId) return { reap: false };
+  if (ctx.boundTabIds?.has(tab.id)) return { reap: false };
+  if (ctx.cdpBoundTabIds?.has(tab.id)) return { reap: false };
+  if (state.aiState === 'agent_working') return { reap: false };
+  if (ctx.activeOperationTabIds?.has(tab.id)) return { reap: false };
+  if (ctx.reservedForCloseTabIds?.has(tab.id)) return { reap: false };
+  if (ctx.liveAffinityTabIds?.has(tab.id)) return { reap: false };
+
+  if (state.capsuleId && ctx.deadCapsuleIds?.has(state.capsuleId)) {
+    return { reap: true, reason: 'dead-capsule-blank' };
+  }
+
+  const terminalId =
+    (typeof tab.createdByTerminalId === 'string' && tab.createdByTerminalId.trim())
+    || (typeof state.terminalSessionId === 'string' && state.terminalSessionId !== 'auto' && state.terminalSessionId.trim())
+    || '';
+  if (terminalId) {
+    // Hard safety invariant: never close a tab owned by a live (or unproven-dead) terminal session.
+    if (ctx.liveTerminalIds?.has(terminalId)) {
+      return { reap: false };
+    }
+    if (ctx.deadTerminalIds?.has(terminalId)) {
+      return { reap: true, reason: 'dead-terminal-blank' };
+    }
+    // Terminal ownership is stamped but not proven dead — refuse to reap.
+    return { reap: false };
+  }
+
+  // Unattributed automation-minted blank tab (no terminal owner, no attachment/affinity/CDP):
+  // reap once idle past `AUTOMATION_BLANK_TAB_CLOSE_IDLE_MS`.
+  if (tab.mintedByAutomation !== true) return { reap: false };
+
+  const now = typeof ctx.now === 'number' ? ctx.now : Date.now();
+  const idleMs = typeof ctx.orphanBlankIdleMs === 'number' && ctx.orphanBlankIdleMs > 0
+    ? ctx.orphanBlankIdleMs
+    : AUTOMATION_BLANK_TAB_CLOSE_IDLE_MS;
+  const lastUsedAt = Math.max(
+    typeof tab.lastActiveAt === 'number' ? tab.lastActiveAt : 0,
+    typeof tab.agentActivityAt === 'number' ? tab.agentActivityAt : 0,
+  );
+  if (now - lastUsedAt >= idleMs) {
+    return { reap: true, reason: 'idle-automation-blank' };
+  }
+
+  return { reap: false };
 }
