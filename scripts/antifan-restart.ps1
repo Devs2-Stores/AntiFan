@@ -131,7 +131,9 @@ if ($newest.LastWriteTimeUtc -gt $builtAt) {
 # path boundary: E:\Work\apps\AntiFan is a string prefix of the sibling checkout E:\Work\apps\AntiFan-WebHub.
 $repoPathRe = [regex]::Escape($repo) + '(?=["\\\s]|$)'
 $all = Get-CimInstance Win32_Process -Filter "Name='electron.exe'"
-$cands = @($all | Where-Object { $_.CommandLine -match $repoPathRe -and $_.CommandLine -notmatch '--type=' -and $_.CommandLine -notmatch 'daemon-entry' -and $_.CommandLine -notmatch 'native-messaging' })
+# Helper children the app itself spawns (leader-fleet watchers, close-worker probes) reuse electron.exe with the repo
+# path on their command line, so they are not app instances either: only the bridge-listener owner is.
+$cands = @($all | Where-Object { $_.CommandLine -match $repoPathRe -and $_.CommandLine -notmatch '--type=' -and $_.CommandLine -notmatch 'daemon-entry' -and $_.CommandLine -notmatch 'native-messaging' -and $_.CommandLine -notmatch 'scripts\\leader\\' })
 $listen = @(Get-NetTCPConnection -LocalPort $BridgePort -State Listen -ErrorAction SilentlyContinue)
 $owner = if ($listen.Count -gt 0) { $listen[0].OwningProcess } else { $null }
 $main = @($cands | Where-Object { $_.ProcessId -eq $owner })
