@@ -11129,6 +11129,51 @@ function handleIncomingTerminalChunk({ sessionId, data, seq, generation, fromSeq
 }
 api?.onTerminalData((payload) => handleIncomingTerminalChunk(payload, false));
 api?.onTerminalActivity?.((payload) => handleIncomingTerminalChunk(payload, true));
+// Which build this window is running: version + compile stamp + commit from the boot state, so a restart can be
+// told apart from a stale process. A missing stamp still shows the version.
+function applyBuildInfo(info) {
+  const el = document.getElementById('brandVersion');
+  if (!el) return;
+  const version = info && typeof info.version === 'string' ? info.version.trim() : '';
+  const commit = info && typeof info.commit === 'string' ? info.commit.trim() : '';
+  const built = info && typeof info.builtAt === 'string' ? new Date(info.builtAt) : null;
+  const builtAt = built && !Number.isNaN(built.getTime()) ? built : null;
+  const builtLabel = builtAt
+    ? `${builtAt.toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit' })} ${builtAt.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}`
+    : '';
+  // Two spans rather than one string: the narrow sidebar stacks the commit under the version so both stay
+  // legible at drag widths where one joined line would only show the version.
+  const core = [version ? `v${version}` : '', builtLabel].filter(Boolean).join(' · ');
+  if (!core && !commit) return;
+  el.replaceChildren();
+  if (core) {
+    const coreEl = document.createElement('span');
+    coreEl.className = 'bv-core';
+    coreEl.textContent = core;
+    el.appendChild(coreEl);
+  }
+  if (core && commit) {
+    const sep = document.createElement('span');
+    sep.className = 'bv-sep';
+    sep.textContent = ' · ';
+    el.appendChild(sep);
+  }
+  if (commit) {
+    const sha = document.createElement('span');
+    sha.className = 'bv-sha';
+    sha.textContent = commit;
+    el.appendChild(sha);
+  }
+  el.title = [
+    version ? `Version ${version}` : '',
+    builtAt ? `Build ${builtAt.toISOString()}` : 'Không có build stamp: chưa compile lại từ lần sửa cuối',
+    commit ? `Commit ${commit}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+  el.hidden = false;
+}
+
 async function bootstrapTerminalState() {
   let initialCwd = undefined;
   try {
@@ -11137,6 +11182,7 @@ async function bootstrapTerminalState() {
     // creates is scoped by it rather than by whatever the main process considers
     // globally active.
     applyShellScope(s);
+    applyBuildInfo(s?.buildInfo);
     wireWebDock();
     initialCwd = shellScope.workspacePath || undefined;
     // Paint the persisted tab-strip layout before the first terminal mounts, so

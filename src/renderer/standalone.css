@@ -179,6 +179,21 @@ button {
   opacity: 0.9;
   text-transform: uppercase;
 }
+
+/* Which build a restart actually loaded: version, compile stamp and short commit, quiet enough to sit in the header. */
+.brand-version {
+  font: 500 10px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: #8b9bb0;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  user-select: text;
+  align-self: flex-end;
+  padding-bottom: 1px;
+}
+
+.brand-version[hidden] {
+  display: none;
+}
 /* CONTROLS & UNIFIED WRAPPING TAB STRIP */
 .controls {
   display: flex;
@@ -1715,6 +1730,39 @@ button {
   /* The window title already says Terminal; at the default sidebar width the badge was clipped. */
   .standalone.tabs-sidebar > header .brand-subtext {
     display: none;
+  }
+
+  /* The sidebar column is too narrow for three chips in one row: the build label gets its own line
+     under the wordmark, so "which build is this restart running" stays readable at any drag width. */
+  .standalone.tabs-sidebar > header > .heading {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-content: center;
+    row-gap: 2px;
+  }
+
+  .standalone.tabs-sidebar > header .brand-version {
+    display: block;
+    min-width: 0;
+    font: 600 10.5px/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: #94a3b8;
+    letter-spacing: 0.02em;
+    padding-bottom: 1px;
+  }
+
+  /* Sidebar shows the commit alone (owner Tài: "để 1 dòng thôi"): the short sha is what tells one restart from
+     the next, fits the column unbroken, and the full version/time/hash stays in the tooltip and the wide header. */
+  .standalone.tabs-sidebar > header .brand-version .bv-core,
+  .standalone.tabs-sidebar > header .brand-version .bv-sep {
+    display: none;
+  }
+
+  .standalone.tabs-sidebar > header .brand-version .bv-sha {
+    display: block;
+    font-size: 11px;
+    font-weight: 600;
+    color: #94a3b8;
+    letter-spacing: 0.04em;
   }
 
   .standalone.tabs-sidebar > header > .header-actions {
