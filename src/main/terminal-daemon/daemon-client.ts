@@ -335,6 +335,17 @@ export class DaemonTerminalProxy extends EventEmitter {
     memoryEstimateBytes: 0,
   };
 
+  /**
+   * True once this facade has seen the daemon's full session list — the connect-time
+   * `getSessionState` warm or any later session event. A startup reconciliation that maps
+   * "terminal absent" to "terminal closed" must never run against a cold cache, where an
+   * empty list means "not yet known", not "no terminals exist". The in-process fallback
+   * manager has no such marker, so the absence of this getter is the refusal there too.
+   */
+  get sessionStateReady(): boolean {
+    return this.cachedSessionState !== null;
+  }
+
   constructor(endpoint: DaemonEndpoint, options: DaemonTerminalProxyOptions = {}) {
     super();
     this.respawnFn = options.respawn;

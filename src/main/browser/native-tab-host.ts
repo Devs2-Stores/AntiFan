@@ -14966,6 +14966,62 @@ export class NativeTabHost extends EventEmitter {
   }
 
   /**
+   * Startup reconciliation for the close events this process never saw: a terminal closed
+   * through the daemon while the app was down emits `session-closed` to no GUI listener,
+   * so the live reaper never runs for it. After a restore, every terminal that minted a tab
+   * in this window is looked up in the daemon's authoritative session list; one that is
+   * absent is treated as closed and reaped by the same planner the live close path uses.
+   *
+   * Refuses to run against a session list that is not known authoritative: the daemon proxy
+   * answers `sessionStateReady` only after its connect-time fetch, and the in-process
+   * fallback manager — which restores its rows lazily, so an absent id there proves
+   * nothing — has no such marker. Absence, not an `exited` state, is the trigger, matching
+   * the live path, where a shell dying on its own does not reap either.
+   */
+  public reconcileWorkerTabsAfterRestore(): { reapedTerminalIds: string[] } {
+    const none = { reapedTerminalIds: [] as string[] };
+    if (this.isDisposed || !this.tabs || this.tabs.size === 0) return none;
+    const terminalIds = new Set<string>();
+    for (const [, tab] of this.tabs.entries()) {
+      if (typeof tab.createdByTerminalId === 'string' && tab.createdByTerminalId) {
+        terminalIds.add(tab.createdByTerminalId);
+      }
+    }
+    if (terminalIds.size === 0) return none;
+
+    let tm: { sessionStateReady?: boolean; getSession?: (id: string) => unknown };
+    try {
+      tm = TerminalManager.getInstance() as unknown as { sessionStateReady?: boolean; getSession?: (id: string) => unknown };
+    } catch {
+      return none;
+    }
+    if (!tm || tm.sessionStateReady !== true || typeof tm.getSession !== 'function') return none;
+
+    const reapedTerminalIds: string[] = [];
+    let closedCount = 0;
+    for (const terminalId of terminalIds) {
+      // A lookup error is uncertainty, and uncertainty never closes a tab: treat it as alive.
+      let present = true;
+      try {
+        present = Boolean(tm.getSession(terminalId));
+      } catch {}
+      if (present) continue;
+      const result = this.reapWorkerTabsForClosedTerminal(terminalId);
+      reapedTerminalIds.push(terminalId);
+      closedCount += result.closed.length;
+    }
+    if (reapedTerminalIds.length > 0) {
+      try {
+        recordLifecycleEvent('tabhost.workerTabsReconciled', {
+          terminalIds: reapedTerminalIds,
+          closedCount,
+        });
+      } catch {}
+    }
+    return { reapedTerminalIds };
+  }
+
+  /**
    * Closes orphaned browser tabs created by `terminalId` when that terminal session closes
    * or is reaped, while preserving user-opened, user-pinned, visible active, user-shared, and
    * cross-terminal tabs.
@@ -16791,6 +16847,7 @@ export class NativeTabHost extends EventEmitter {
           } else if (this.tabOrder.length > 0) {
             this.switchTab(this.tabOrder[0]!, { plane: 'user' });
           }
+          this.reconcileWorkerTabsAfterRestore();
           this.updateLayout();
           return;
         }
