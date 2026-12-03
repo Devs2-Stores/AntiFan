@@ -2134,7 +2134,7 @@ async function cmdDispatch(flags, internalOpts = {}) {
     }
   }
   const afterFail = !isAgy && work ? failSuggestion(catalog, job) : null;
-  const asked = { tier: one(flags, "tier"), model: one(flags, "model"), effort: one(flags, "effort"), reason: one(flags, "reason") };
+  const asked = { tier: one(flags, "tier"), model: one(flags, "model"), effort: one(flags, "effort"), reason: one(flags, "reason"), retryOf: one(flags, "retry-of") };
   const effectiveAsked =
     cliFallback && !isAgy && work && asked.tier === undefined && asked.model === undefined
       ? { ...asked, tier: afterFail?.tier ?? DEFAULT_AGY_TIER }
@@ -3856,6 +3856,27 @@ function cmdValidateReport(flags) {
   const runsDir = runsDirOf(flags);
   reconcileSettled(dir, job, runsDir);
   const round = pickRound(job, flags);
+  // Fence: a round replaced by a retry (or adopted away by the report of round n+1) no longer speaks for the job.
+  // Accepting its late report would settle a job on the result of a round the Leader already gave up on.
+  const superseding = job.rounds.find((r) => r.retryOf === round.n || r.adoptedFromRound === round.n);
+  if (superseding) {
+    const via = superseding.retryOf === round.n ? "retry" : "adopt";
+    const msg = `round ${round.n} is fenced by round ${superseding.n} (${via}): its report cannot settle this job`;
+    const next = `validate-report --job ${fwd(dir)} --round ${superseding.n}`;
+    process.stderr.write(`${msg}\nnext: ${next}\n`);
+    emit({
+      cmd: "validate-report",
+      ok: false,
+      job: job.job,
+      round: round.n,
+      kind: round.kind,
+      fenced: { byRound: superseding.n, via },
+      errors: [msg],
+      state: job.state,
+      next,
+    });
+    return EXIT.REFUSED;
+  }
   const errors = [];
   let text = null;
   try {
@@ -4662,6 +4683,13 @@ export function finishedUnsettled(job, runsDir) {
   if (!run || run.unreadable) return null;
   if (judgeRound(last, run, null).kind !== "settled") return null;
   return `worker ${last.worker.terminal} FINISHED round ${last.n} (idle) but the ledger has not seen it: run wait-any NOW, then handle this job`;
+}
+
+/** Worker routes that changed away from the dispatched CLI (agy -> omp fallback). Reported, never silent. */
+function routeChangesOf(job) {
+  return (job.rounds ?? [])
+    .filter((r) => r.worker?.cliFallback)
+    .map((r) => ({ round: r.n, from: r.worker.cliFallback.from ?? "agy", to: r.worker.cli ?? "omp", reason: r.worker.cliFallback.reason ?? null }));
 }
 
 function cmdStatus(flags) {
