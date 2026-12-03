@@ -125,6 +125,17 @@ describe('reconcileWorkerTabsAfterRestore', () => {
     assert.deepEqual(result.reapedTerminalIds, ['terminal-gone']);
   });
 
+  it('journals a gate refusal so a cold session list is never silent', () => {
+    installManager(fakeTerminalManager([], { ready: false }));
+    const host = createHost([{ id: 'orphan', createdByTerminalId: 'terminal-gone' }]);
+    host.reconcileWorkerTabsAfterRestore();
+    const log = fs.readFileSync(path.join(process.env.ANTIFAN_RUNTIME_DIR!, 'logs', 'main.log'), 'utf8');
+    const line = log.split('\n').filter((row) => row.includes('tabhost.workerTabsReconcileChecked')).pop();
+    const parsed = JSON.parse(line!) as Record<string, unknown>;
+    assert.equal(parsed.skipped, 'session-state-not-ready');
+    assert.equal(parsed.checkedCount, 1);
+  });
+
   it('writes one summary line per pass so "nothing to reap" is visible in main.log', () => {
     installManager(fakeTerminalManager(['terminal-live']));
     const host = createHost([{ id: 'survivor', createdByTerminalId: 'terminal-live' }]);

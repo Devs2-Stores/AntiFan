@@ -14989,13 +14989,31 @@ export class NativeTabHost extends EventEmitter {
     }
     if (terminalIds.size === 0) return none;
 
+    // Every path past "there were stamped tabs" leaves one summary line, gate refusals
+    // included: a cold session list must be visible in main.log, not indistinguishable
+    // from a reconcile that never ran.
+    const journal = (skipped: string | undefined, reapedTerminalIds: string[], closedCount: number): void => {
+      try {
+        recordLifecycleEvent('tabhost.workerTabsReconcileChecked', {
+          checkedCount: terminalIds.size,
+          reapedTerminalIds,
+          closedCount,
+          ...(skipped ? { skipped } : {}),
+        }, { sync: true });
+      } catch {}
+    };
+
     let tm: { sessionStateReady?: boolean; getSession?: (id: string) => unknown };
     try {
       tm = TerminalManager.getInstance() as unknown as { sessionStateReady?: boolean; getSession?: (id: string) => unknown };
     } catch {
+      journal('terminal-manager-unavailable', [], 0);
       return none;
     }
-    if (!tm || tm.sessionStateReady !== true || typeof tm.getSession !== 'function') return none;
+    if (!tm || tm.sessionStateReady !== true || typeof tm.getSession !== 'function') {
+      journal('session-state-not-ready', [], 0);
+      return none;
+    }
 
     const reapedTerminalIds: string[] = [];
     let closedCount = 0;
@@ -15010,15 +15028,7 @@ export class NativeTabHost extends EventEmitter {
       reapedTerminalIds.push(terminalId);
       closedCount += result.closed.length;
     }
-    // One summary line per pass that had anything stamped, so "no reap" and "did not run"
-    // are distinguishable in main.log after a boot.
-    try {
-      recordLifecycleEvent('tabhost.workerTabsReconcileChecked', {
-        checkedCount: terminalIds.size,
-        reapedTerminalIds,
-        closedCount,
-      }, { sync: true });
-    } catch {}
+    journal(undefined, reapedTerminalIds, closedCount);
     return { reapedTerminalIds };
   }
 
