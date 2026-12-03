@@ -453,8 +453,8 @@ function canonicalGuardTool(name) {
     .replace(/^mcp_/, "");
 }
 
-/** Cheap pre-check: a command without any of these words cannot quit, restart, or kill a process. */
-const APP_RESTART_HINT_RE = /antifan-restart|quit-request|kill|spps|stop-process|terminate|delete/;
+/** Cheap pre-check: a command without any of these words cannot quit, restart, kill, or launch the app. */
+const APP_RESTART_HINT_RE = /antifan-restart|quit-request|kill|spps|stop-process|terminate|delete|run-antifan|electron/;
 
 /**
  * App-restart gate for every Agy session, leader or not: the same policy the OMP edit-guard applies

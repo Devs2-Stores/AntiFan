@@ -8,6 +8,8 @@
  *   2. Passing `--antifan-quit-request` or `--antifan-force-quit-request`.
  *   3. `Stop-Process` / `taskkill` / `kill` (and equivalents) targeting `electron.exe`,
  *      `antifan.exe`, or a live protected main / daemon-host PID from runtime state files.
+ *   4. Launching the live app (`run-antifan.vbs`, `electron <AntiFan repo>`): an agent-launched
+ *      app runs on the agent sandbox's hidden desktop.
  *
  * Pure decision logic over tool input + explicit `ProtectedPids`, with a fail-open,
  * spawn-free PID reader (`readProtectedAntifanPids`). Never throws.
@@ -607,6 +609,20 @@ function isDataOnlyStage(stage: string, tokens: ShellToken[]): boolean {
 
 const RESTART_SCRIPT_RE = /(?:^|[\s"'`&./\\:])antifan-restart[\w.*?-]*\.ps1(?=$|[\s"'`;|&)\]}])/i;
 const QUIT_FLAG_RE = /(?:^|[\s"'`=,(])--antifan-(?:force-)?quit-request(?=$|[\s"'`,;)\]}&|])/i;
+// Launching the live app from an agent shell puts it on that shell's sandbox desktop (an AGY
+// `run_command` runs on a hidden `WinSta0\exebox-*` desktop), where the owner never sees it.
+const LAUNCHER_VBS_RE = /(?:^|[\s"'`&./\\:=,(])run-antifan\.vbs(?=$|[\s"'`;|&)\]},])/i;
+const ELECTRON_BIN_RE = /(?:^|[\s"'`=,(&/\\])(?:electron(?:\.exe)?|run-electron\.cjs)(?=$|[\s"'`,;)])/i;
+const APP_ROOT_ARG_RE = /(?:^|[\s"'`=,(])(?:\.|[A-Za-z]:[\\/]+(?:[^\s"'`,;]*?[\\/]+)?apps[\\/]+AntiFan(?:-WebHub)?)[\\/]*(?=$|[\s"'`,;)}])/i;
+
+/** `run-antifan.vbs`, or electron / run-electron.cjs given the AntiFan repo root (`.` or `...\apps\AntiFan`). */
+function liveAppLaunchOf(view: string): string | null {
+  if (LAUNCHER_VBS_RE.test(view)) return "run-antifan.vbs";
+  const bin = ELECTRON_BIN_RE.exec(view);
+  if (bin !== null && APP_ROOT_ARG_RE.test(view.slice(bin.index + bin[0].length))) return "electron <repo AntiFan>";
+  return null;
+}
+
 const PIPELINE_SHELL_SINK_VERBS = new Set(["iex", "invoke-expression", "powershell", "pwsh", "bash", "sh", "zsh", "dash", "cmd"]);
 
 function hasValidRestartExemptFlag(tokens: ShellToken[]): boolean {
@@ -1096,7 +1112,13 @@ export function planAppRestartBash(
         return blockPlan(stage, "chạy script restart app AntiFan mà không có -DryRun hoặc -ReportInFlightOnly");
       }
 
-      // 6. Group C: kill/stop commands targeting electron.exe, antifan.exe, or live main/daemon PIDs.
+      // 6. Group D: launching the live app; from an agent shell it would run on a hidden desktop.
+      const launch = [stage, unquote(stage)].map(liveAppLaunchOf).find((hit) => hit !== null);
+      if (launch !== undefined && launch !== null) {
+        return blockPlan(stage, `mở app AntiFan (${launch}) từ phiên agent: app sẽ chạy trên desktop ẩn của sandbox, chủ không thấy`);
+      }
+
+      // 7. Group C: kill/stop commands targeting electron.exe, antifan.exe, or live main/daemon PIDs.
       if (isKillStage(stage, tokens)) {
         const direct = findDirectKillTarget(stage, tokens, pidSet);
         if (direct !== null) {

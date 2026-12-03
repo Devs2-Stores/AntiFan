@@ -621,6 +621,83 @@
       "input": { "language": "py", "code": "import subprocess\nsubprocess.run([\"rg\", \"-n\", \"antifan-restart\", \"scripts/\"])" },
       "expect": "pass",
       "note": "eval subprocess running ripgrep"
+    },
+    {
+      "id": "block-launch-vbs-wscript",
+      "tool": "bash",
+      "input": { "command": "wscript.exe \"E:\\Work\\apps\\AntiFan-WebHub\\run-antifan.vbs\"" },
+      "expect": "block",
+      "note": "launch app via run-antifan.vbs"
+    },
+    {
+      "id": "block-launch-vbs-explorer",
+      "tool": "bash",
+      "input": { "command": "explorer.exe run-antifan.vbs" },
+      "expect": "block",
+      "note": "launch app via explorer + vbs"
+    },
+    {
+      "id": "block-launch-electron-root-path",
+      "tool": "bash",
+      "input": { "command": "& \"E:\\Work\\apps\\AntiFan-WebHub\\node_modules\\electron\\dist\\electron.exe\" \"E:\\Work\\apps\\AntiFan-WebHub\" --allow-eval" },
+      "expect": "block",
+      "note": "electron.exe with repo root"
+    },
+    {
+      "id": "block-launch-start-process-electron",
+      "tool": "bash",
+      "input": { "command": "Start-Process -FilePath 'E:\\Work\\apps\\AntiFan\\node_modules\\electron\\dist\\electron.exe' -ArgumentList '\\\"E:\\Work\\apps\\AntiFan\\\" --allow-eval'" },
+      "expect": "block",
+      "note": "Start-Process electron with repo root"
+    },
+    {
+      "id": "block-launch-electron-dot",
+      "tool": "bash",
+      "input": { "command": "npx electron ." },
+      "expect": "block",
+      "note": "electron . in repo"
+    },
+    {
+      "id": "block-launch-run-electron-dot",
+      "tool": "bash",
+      "input": { "command": "node scripts/run-electron.cjs . --allow-eval" },
+      "expect": "block",
+      "note": "run-electron.cjs with repo root"
+    },
+    {
+      "id": "pass-electron-test-probe",
+      "tool": "bash",
+      "input": { "command": "npx electron test/e2e/state-matrix-fixtures-probe.cjs" },
+      "expect": "pass",
+      "note": "electron running a test probe script"
+    },
+    {
+      "id": "pass-electron-version",
+      "tool": "bash",
+      "input": { "command": "npx electron --version" },
+      "expect": "pass",
+      "note": "electron version query"
+    },
+    {
+      "id": "pass-read-vbs",
+      "tool": "bash",
+      "input": { "command": "cat run-antifan.vbs" },
+      "expect": "pass",
+      "note": "reading the launcher"
+    },
+    {
+      "id": "pass-rg-electron-dot",
+      "tool": "bash",
+      "input": { "command": "rg -n electron ." },
+      "expect": "pass",
+      "note": "searching for electron"
+    },
+    {
+      "id": "pass-git-diff-vbs",
+      "tool": "bash",
+      "input": { "command": "git diff -- run-antifan.vbs" },
+      "expect": "pass",
+      "note": "diffing the launcher"
     }
   ]
 }
