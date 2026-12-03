@@ -640,6 +640,12 @@ export interface ExecutionAttachmentRecord {
   browserTarget?: BrowserTarget;
   authorityRevision: AuthorityRevisionHandle;
   revisionNumber: number;
+  /** Shop the session declared (`ANTIFAN_SHOP_ID`), verified against the project's binding. */
+  shopId?: string;
+  /** Environment of `shopId`; absent means the shop is unclassified and treated as `production`. */
+  environment?: ShopEnvironment;
+  /** Who drives the session (Orca session/task/dispatch, OMP, Leader worker). Audit only. */
+  actor?: McpAuditEvent['actor'];
 }
 
 export interface CapabilityDefinition<TParams = Record<string, unknown>, TResult = unknown> {
@@ -1128,4 +1134,53 @@ export function createEvent<T>(input: Omit<ControlPlaneEvent<T>, 'formatVersion'
 
 export function digestText(value: string): string {
   return crypto.createHash('sha256').update(value.replace(/\r\n/g, '\n').trim(), 'utf8').digest('hex');
+}
+
+/** How the project/shop identity gate treats a call it would refuse: `warn` only audits it. */
+export type P0IdentityMode = 'warn' | 'enforce';
+
+/** Environment of a shop binding. A shop without an explicit environment is treated as `production`. */
+export type ShopEnvironment = 'dev' | 'staging' | 'production';
+
+/**
+ * One append-only line of the durable MCP audit log
+ * (`<dataRoot>/control-plane-v2/audit/mcp-audit-YYYY-MM-DD.jsonl`). Carries no secrets, cookies,
+ * typed text or raw params: only `paramDigest` and a redacted target.
+ */
+export interface McpAuditEvent {
+  ts: string;
+  kind: 'pairing' | 'invocation' | 'core-write';
+  invocationId?: string;
+  attachmentId?: string;
+  actor: {
+    clientClass?: string;
+    actorId?: string;
+    taskId?: string;
+    dispatchId?: string;
+    role?: string;
+    ownerPid?: number;
+    originTerminalSessionId?: string | null;
+  };
+  identity: {
+    projectId?: string;
+    workspaceId?: string;
+    shopId?: string;
+    environment?: ShopEnvironment;
+  };
+  action: {
+    capability?: string;
+    risk?: string;
+    grant?: string;
+    tabId?: string;
+    targetUrl?: string;
+    targetDomain?: string;
+    paramDigest?: string;
+    redactedTarget?: Record<string, unknown>;
+  };
+  approvalId?: string | null;
+  outcome: 'completed' | 'failed' | 'denied' | 'would-deny' | 'unknown';
+  /** Set when the identity gate ran in `warn` mode and let a call through that `enforce` refuses. */
+  wouldDeny?: boolean;
+  errorCode?: string | null;
+  durationMs?: number;
 }

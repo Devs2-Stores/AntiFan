@@ -122,9 +122,11 @@ if ($newest.LastWriteTimeUtc -gt $builtAt) {
   Write-Output 'BUILD_STALE (continuing: -AllowStale)'
 }
 
-# 1. Locate the main process: the candidate that owns the bridge listener.
+# 1. Locate the main process: the candidate that owns the bridge listener. The repo path must end at a
+# path boundary: E:\Work\apps\AntiFan is a string prefix of the sibling checkout E:\Work\apps\AntiFan-WebHub.
+$repoPathRe = [regex]::Escape($repo) + '(?=["\\\s]|$)'
 $all = Get-CimInstance Win32_Process -Filter "Name='electron.exe'"
-$cands = @($all | Where-Object { $_.CommandLine -match [regex]::Escape($repo) -and $_.CommandLine -notmatch '--type=' -and $_.CommandLine -notmatch 'daemon-entry' -and $_.CommandLine -notmatch 'native-messaging' })
+$cands = @($all | Where-Object { $_.CommandLine -match $repoPathRe -and $_.CommandLine -notmatch '--type=' -and $_.CommandLine -notmatch 'daemon-entry' -and $_.CommandLine -notmatch 'native-messaging' })
 $listen = @(Get-NetTCPConnection -LocalPort $BridgePort -State Listen -ErrorAction SilentlyContinue)
 $owner = if ($listen.Count -gt 0) { $listen[0].OwningProcess } else { $null }
 $main = @($cands | Where-Object { $_.ProcessId -eq $owner })
