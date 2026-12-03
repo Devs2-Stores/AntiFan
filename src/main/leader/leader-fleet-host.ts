@@ -38,6 +38,9 @@ export const RELEASE_GRACE_MS = 2 * 60_000;
 
 const DONE_JOB_STATES: Record<string, true> = { verified: true, closed: true, 'user-approved': true };
 
+/** Reap passes allowed to run at once; each is a child process that can sit on a bridge call for minutes. */
+const MAX_CONCURRENT_REAPS = 2;
+
 /** Job rows the host needs: who leads it and whether it still has work. */
 export interface FleetHostJob {
   job: string;
@@ -221,21 +224,50 @@ export function leaderHasOpenJob(jobsRoot: string, leader: string): boolean {
 
 /** Candidate terminals from one `leader-job.mjs reap --list` run. */
 export function parseReapCandidates(stdout: string): string[] {
-  const candidates = new Set<string>();
+  return parseReapPlan(stdout).map((row) => row.terminal);
+}
+
+export interface ReapCandidate { terminal: string; why: string }
+
+/** Candidate terminals with the script's own reason, so the host can tell a dead OMP from a done job. */
+export function parseReapPlan(stdout: string): ReapCandidate[] {
+  const candidates = new Map<string, string>();
   for (const line of stdout.split(/\r?\n/)) {
     if (!line.trim()) continue;
     try {
       const rec = JSON.parse(line) as { cmd?: string; candidates?: unknown };
       if (rec.cmd !== 'reap' || !Array.isArray(rec.candidates)) continue;
       for (const c of rec.candidates) {
-        const terminal = (c as { terminal?: unknown })?.terminal;
-        if (typeof terminal === 'string' && terminal) candidates.add(terminal);
+        if (!c || typeof c !== 'object' || !('terminal' in c)) continue;
+        const terminal = c.terminal;
+        if (typeof terminal !== 'string' || !terminal) continue;
+        const why = 'why' in c ? c.why : undefined;
+        candidates.set(terminal, typeof why === 'string' ? why : '');
       }
     } catch {
       // Not a receipt line (a warning, a stack): ignore.
     }
   }
-  return [...candidates];
+  return [...candidates.entries()].map(([terminal, why]) => ({ terminal, why }));
+}
+
+/**
+ * Reasons `reap` gives only when the pane's OMP is provably gone: nothing is left to interrupt, so a
+ * release needs no opinion about the Leader's other jobs. The "idle, every job done" reason is *not* here
+ * — that one is a judgement about work, and the host keeps its stricter gate for it.
+ */
+const DEAD_OMP_WHY = /^(no run file|run state ended|OMP pid \d+ no longer exists)/;
+
+/**
+ * Candidates this host may release. A dead OMP never holds live work, so it is released even while other
+ * jobs of the Leader are still open; before 04/12/2026 a single open job held back every worker of that
+ * Leader, and the owner closed each dead pane by hand. The idle branch keeps the old bar (every job of the
+ * Leader done), because there a live process is being closed on a judgement.
+ */
+export function releasableCandidates(candidates: readonly ReapCandidate[], leaderJobsDone: boolean): string[] {
+  return candidates
+    .filter((row) => DEAD_OMP_WHY.test(row.why) || (leaderJobsDone && row.why.startsWith('idle and every job')))
+    .map((row) => row.terminal);
 }
 
 /** `close-worker`'s exit inside a `reap` receipt; null when the receipt did not run a close. */
@@ -454,6 +486,9 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
     // `reap` can sit on a bridge call for minutes; without this guard every 60 s tick started another one
     // (main 19568, 03/12/2026: five `leader-job.mjs reap` for terminal-1232, one per minute, all alive).
     if (releasing.has(leader)) return;
+    // The departed-Leader sweep can name a dozen Leaders at once; each pass is a ~140 MB child, so the
+    // rest wait for a later tick rather than starting together.
+    if (releasing.size >= MAX_CONCURRENT_REAPS) return;
     releasing.add(leader);
     try {
       await releaseOnce(leader, jobs);
@@ -464,15 +499,18 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
 
   const releaseOnce = async (leader: string, jobs: readonly FleetHostJob[]): Promise<void> => {
     if (keepWorkers()) return;
-    // Orca closes a worker when its task is done, never mid-job. `reap` alone would read an agy worker
-    // with no OMP run file as dead even while its job still has rounds ahead, so the host only releases
-    // once every job of this Leader reached a done state; a job knows better than a run file.
-    if (jobs.some((job) => job.leader === leader && !DONE_JOB_STATES[String(job.state ?? '')])) return;
+    // Orca closes a worker when its task is done, never mid-job. Two lanes, both decided by `reap`:
+    // a candidate whose OMP is provably gone is always released (there is no work left inside that pane
+    // to interrupt), and an idle candidate is released only once every job of this Leader reached a done
+    // state — a job knows better than a run file. Gating both lanes on the Leader's jobs left every dead
+    // pane of a Leader with one open job in place until the owner closed it by hand (04/12/2026).
+    const leaderJobsDone = jobs.every((job) => job.leader !== leader || DONE_JOB_STATES[String(job.state ?? '')]);
     const reap = jobScript();
     if (!reap) return;
     const root = reapRootFor(leader);
     const out = await runOnce(reap, ['reap', '--list', '--leader', leader, ...baseArgs()], leader);
-    const matured = maturedCandidates(root, parseReapCandidates(out), now(), graceMs);
+    const wanted = releasableCandidates(parseReapPlan(out), leaderJobsDone);
+    const matured = maturedCandidates(root, wanted, now(), graceMs);
     if (matured.length === 0) return;
     // `reap` itself proves each pane is gone and asks the host to remove a project the placement minted;
     // calling `close-worker.mjs` from here would skip the project half and the ledger write.
@@ -537,9 +575,15 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
     for (const leader of wanted) ensureWatcher(leader);
     reportOrphanJobs(leaders, jobs, paneStateOf);
     reportBacklog(leaders);
-    if (leaders.length === 0) return;
     if (!keepWorkers()) {
-      for (const leader of leaders) void autoRelease(leader, jobs).catch(() => {
+      // A Leader pane that is gone keeps its workers (the registry row is kept on purpose), and nothing
+      // else would ever close those panes: `watchableLeaders` needs a live pane. Reap them too — `reap`
+      // still refuses a Leader terminal, an unregistered pane and any round that is still open.
+      const departed = new Set<string>();
+      for (const job of jobs) {
+        if (job.leader && !leaders.includes(job.leader) && paneStateOf(job.leader) === 'absent') departed.add(job.leader);
+      }
+      for (const leader of [...leaders, ...departed]) void autoRelease(leader, jobs).catch(() => {
         // A failed reap pass is retried on the next tick; the ledger is the authority, not this host.
       });
     }

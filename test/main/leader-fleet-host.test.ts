@@ -17,6 +17,8 @@ import {
   parseReapCandidates,
   readBackloggedLeaders,
   readLeaderBacklog,
+  parseReapPlan,
+  releasableCandidates,
   watchableLeaders,
   type FleetHostJob,
   type LeaderFleetHostOptions,
@@ -125,6 +127,31 @@ describe('parseReapCandidates', () => {
     ].join('\n');
     assert.deepEqual(parseReapCandidates(out), ['terminal-3']);
   });
+
+  it('keeps the reason, and releases a dead OMP whatever the Leader job states say', () => {
+    const plan = parseReapPlan(JSON.stringify({ cmd: 'reap', ok: true, candidates: [
+      { terminal: 'terminal-1', why: 'no run file: its OMP is gone' },
+      { terminal: 'terminal-2', why: 'OMP pid 4242 no longer exists' },
+      { terminal: 'terminal-3', why: 'run state ended' },
+      { terminal: 'terminal-4', why: 'idle and every job that ran on it is done (a:verified)' },
+    ] }));
+    assert.equal(plan.length, 4);
+    assert.deepEqual(
+      releasableCandidates(plan, false),
+      ['terminal-1', 'terminal-2', 'terminal-3'],
+      'a provably dead OMP is released; the idle judgement waits for every job to be done',
+    );
+    assert.deepEqual(releasableCandidates(plan, true), ['terminal-1', 'terminal-2', 'terminal-3', 'terminal-4']);
+  });
+
+  it('leaves a live pane alone: a reason the host cannot prove dead is never released', () => {
+    const plan = parseReapPlan(JSON.stringify({ cmd: 'reap', ok: true, candidates: [
+      { terminal: 'terminal-5', why: 'idle but job x (open) still needs it' },
+      { terminal: 'terminal-6', why: 'alive (busy)' },
+      { terminal: 'terminal-7' },
+    ] }));
+    assert.deepEqual(releasableCandidates(plan, true), []);
+  });
 });
 
 describe('createLeaderFleetHost', () => {
@@ -181,7 +208,7 @@ describe('createLeaderFleetHost', () => {
     writeJob(dir, 'j2', 'verified', 'terminal-1');
     const { calls, spawnFn, spawnWatcher } = fakeSpawner((args) => {
       if (args.includes('reap') && args.includes('--list')) {
-        return JSON.stringify({ cmd: 'reap', ok: true, leader: 'terminal-1', candidates: [{ terminal: 'terminal-8', why: 'idle, job done' }] });
+        return JSON.stringify({ cmd: 'reap', ok: true, leader: 'terminal-1', candidates: [{ terminal: 'terminal-8', why: 'idle and every job that ran on it is done (j2:verified)' }] });
       }
       return '';
     });
@@ -218,12 +245,12 @@ describe('createLeaderFleetHost', () => {
     host.stop();
   });
 
-  it('does not release a pane while a job of that Leader still has rounds ahead', async () => {
+  it('does not release a live pane while a job of that Leader still has rounds ahead', async () => {
     const dir = scratch();
     writeJob(dir, 'j4', 'open', 'terminal-1');
     const { calls, spawnFn, spawnWatcher } = fakeSpawner((args) =>
       args.includes('reap') && args.includes('--list')
-        ? JSON.stringify({ cmd: 'reap', ok: true, candidates: [{ terminal: 'terminal-8' }] })
+        ? JSON.stringify({ cmd: 'reap', ok: true, candidates: [{ terminal: 'terminal-8', why: 'idle and every job that ran on it is done (j4:open)' }] })
         : '',
     );
     let clock = 0;
@@ -242,7 +269,79 @@ describe('createLeaderFleetHost', () => {
     clock = RELEASE_GRACE_MS * 3;
     host.tick();
     await flush();
-    assert.equal(calls.filter((c) => c.args.includes('reap')).length, 0, 'an open job outranks the reap plan');
+    assert.equal(calls.filter((c) => c.args.includes('reap') && !c.args.includes('--list')).length, 0, 'an open job outranks the idle branch of the reap plan');
+    host.stop();
+  });
+
+  it('releases a pane whose OMP is gone even while another job of that Leader is open', async () => {
+    const dir = scratch();
+    writeJob(dir, 'j5', 'open', 'terminal-1');
+    const { calls, spawnFn, spawnWatcher } = fakeSpawner((args) =>
+      args.includes('reap') && args.includes('--list')
+        ? JSON.stringify({ cmd: 'reap', ok: true, candidates: [{ terminal: 'terminal-9', why: 'no run file: its OMP is gone' }] })
+        : '',
+    );
+    let clock = 0;
+    const host = createLeaderFleetHost({
+      leaders: () => ['terminal-1'],
+      jobsRoot: () => dir,
+      configDir: () => 'config',
+      runsDir: () => 'runs',
+      spawnFn,
+      spawnWatcher,
+      now: () => clock,
+      keepWorkers: () => false,
+      log: () => {},
+    });
+    host.tick();
+    await flush();
+    clock = RELEASE_GRACE_MS;
+    host.tick();
+    await flush();
+    // A second pass at the same clock: the first one may still hold the per-Leader in-flight guard.
+    host.tick();
+    await flush();
+    assert.equal(
+      calls.filter((c) => c.args.includes('reap') && !c.args.includes('--list')).length,
+      1,
+      'a dead OMP holds no work to protect, so an open job elsewhere does not keep its pane',
+    );
+    host.stop();
+  });
+
+  it('reaps the workers of a Leader whose pane is gone', async () => {
+    const runs = scratch();
+    const dir = scratch();
+    writeJob(dir, 'j6', 'open', 'terminal-9');
+    const { calls, spawnFn, spawnWatcher } = fakeSpawner((args) =>
+      args.includes('reap') && args.includes('--list')
+        ? JSON.stringify({ cmd: 'reap', ok: true, candidates: [{ terminal: 'terminal-27', why: 'run state ended' }] })
+        : '',
+    );
+    let clock = 0;
+    const host = createLeaderFleetHost({
+      leaders: () => [],
+      jobsRoot: () => dir,
+      configDir: () => 'config',
+      runsDir: () => runs,
+      spawnFn,
+      spawnWatcher,
+      now: () => clock,
+      keepWorkers: () => false,
+      log: () => {},
+    });
+    host.tick();
+    await flush();
+    assert.ok(
+      calls.some((c) => c.args.includes('reap') && c.args.includes('--list') && c.args.includes('terminal-9')),
+      'a departed Leader still owns worker panes, so its plan is asked for',
+    );
+    clock = RELEASE_GRACE_MS * 2;
+    host.tick();
+    await flush();
+    const closed = calls.filter((c) => c.args.includes('reap') && !c.args.includes('--list'));
+    assert.equal(closed.length, 1);
+    assert.equal(closed[0]?.args.includes('terminal-9'), true);
     host.stop();
   });
 
@@ -472,6 +571,30 @@ describe('release reaping', () => {
     host.tick();
     host.tick();
     assert.equal(spawned.filter((argv) => argv[0] === 'reap').length, 1);
+  });
+
+  it('starts at most two reap passes at once, so a departed-Leader sweep cannot storm the host', () => {
+    const dir = scratch();
+    for (const leader of ['terminal-1', 'terminal-2', 'terminal-3']) writeJob(dir, `done-${leader}`, 'verified', leader);
+    const spawned: string[][] = [];
+    const stuckSpawn = ((exec: string, argv: string[]) => {
+      spawned.push(argv.slice(1));
+      return new FakeChild(argv.slice(1)) as unknown as ReturnType<typeof spawnProcess>;
+    }) as unknown as typeof spawnProcess;
+
+    const host = createLeaderFleetHost({
+      leaders: () => ['terminal-1', 'terminal-2', 'terminal-3'],
+      jobsRoot: () => dir,
+      runsDir: () => dir,
+      configDir: () => path.join(dir, 'config'),
+      ledgerDir: () => path.join(dir, 'leader'),
+      spawnFn: stuckSpawn,
+      spawnWatcher: fakeSpawner().spawnWatcher,
+      log: () => {},
+      now: () => 1,
+    });
+    host.tick();
+    assert.equal(spawned.filter((argv) => argv[0] === 'reap').length, 2, 'the third Leader waits for a later tick');
   });
 
   it('kills a one-shot script that never answers, so the next tick starts a clean pass', async () => {
