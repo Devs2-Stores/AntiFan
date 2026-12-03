@@ -112,6 +112,19 @@
     <div id="terminalTabStrip" class="terminal-tab-strip" role="group" aria-label="Terminal của dự án"></div>
     <div id="terminal"><div id="terminal-main"></div></div>
     <!-- AUTOMATIONS TAB PANEL -->
+    <section id="chatPanel" class="chat-panel" role="tabpanel" aria-labelledby="btnChatTab" hidden>
+      <header class="chat-header">
+        <span class="chat-title">Chat</span>
+        <span id="chatStatus" class="chat-status" role="status" aria-live="polite">Chưa mở</span>
+        <button type="button" id="chatCancel" class="automations-btn is-sm" title="Dừng lượt đang chạy" disabled>Dừng</button>
+        <button type="button" id="chatClose" class="automations-close-btn" aria-label="Đóng chat" title="Đóng (Esc)">✕</button>
+      </header>
+      <div id="chatTranscript" class="chat-transcript" role="log" aria-live="polite"></div>
+      <form class="chat-composer-row" id="chatComposerForm">
+        <textarea id="chatComposer" class="chat-composer" rows="3" placeholder="Nhập tin nhắn… Enter để gửi, Shift+Enter xuống dòng" aria-label="Tin nhắn cho agent" spellcheck="false"></textarea>
+        <button type="submit" id="chatSend" class="automations-btn is-primary">Gửi</button>
+      </form>
+    </section>
     <section id="automationsPanel" class="automations-panel" role="tabpanel" aria-labelledby="btnAutomationsTab" hidden>
       <div class="automations-topbar">
         <div class="automations-heading">
@@ -389,6 +402,7 @@
         'terminal-pending-queue.js',
         'terminal-options.js',
         'terminal-pane-parking.js',
+        'typing-latency.js',
         'standalone.js'
       ];
       // A script that fails to load leaves the terminal area silently blank (seen when the
