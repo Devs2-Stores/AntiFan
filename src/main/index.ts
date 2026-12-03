@@ -5226,7 +5226,19 @@ async function createWindow(): Promise<void> {
   // The Leader's watcher used to be an OMP service the Leader had to start by hand; forgetting it is how
   // a pane sat at NEEDS_INPUT unnoticed. Hosted here, it starts with the app and closes done workers
   // after a grace period. Same off-switch as the scheduler: a benchmark boot spawns no children.
-  if (!automationDisableReason) startLeaderFleetHost();
+  if (!automationDisableReason) {
+    startLeaderFleetHost({
+      // A job whose Leader pane is gone cannot be woken and must not be silent (terminal-1852, 03/12/2026):
+      // the ledger row stays in main.log so the owner can re-dispatch or close it.
+      onOrphanJobs: (jobs) => {
+        if (jobs.length === 0) return;
+        recordLifecycleEvent('leader.fleet.orphanJobs', {
+          count: jobs.length,
+          jobs: jobs.slice(0, 20).map((job) => ({ job: job.job, leader: job.leader ?? null, state: job.state ?? 'open' })),
+        });
+      },
+    });
+  }
   // The bootstrap host got everything that existed when it was built; the control plane
   // only exists now, so this is where it (and the phone status behind it) reaches the
   // window. Later windows get both from the same helper (see `attachSharedServices`).

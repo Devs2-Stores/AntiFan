@@ -24,6 +24,8 @@ import { AntiFanTab, SplitPaneId, AntiFanPickedElement, TOOLBAR_CHANNELS, SIDEBA
 import { buildBridgeHealthReport, subscribeBridgeHealth } from '../bridge/bridge-health';
 import { RunStateService } from '../run/run-state-service';
 import { LeaderRegistry } from '../leader/leader-registry';
+import { leaderHasOpenJob } from '../leader/leader-fleet-host';
+import { leaderJobsRoot } from '../leader/leader-jobs-board';
 import { pickCloseSuccessor } from './close-successor';
 import { registerLeaderPlacementPort, type LeaderPlacementRequest, type LeaderPlacementResult } from '../leader/leader-runtime';
 import { readLeaderJobsBoard } from '../leader/leader-jobs-board';
@@ -7993,7 +7995,16 @@ export class NativeTabHost extends EventEmitter {
    */
   private pruneLeaderRegistry(closedId: string): void {
     try {
-      LeaderRegistry.getInstance().forget(closedId);
+      const registry = LeaderRegistry.getInstance();
+      // A Leader pane can close (crash, force quit, a closed window) while its jobs are still open. Forgetting
+      // it silently is how terminal-1821's three jobs lost their watcher on 03/12/2026: the ledger no longer
+      // named the Leader, so nothing could report that the work was stranded. Keep the row while any job is
+      // open; the fleet host stops watching an absent pane and records the orphan instead.
+      if (registry.isLeader(closedId) && leaderHasOpenJob(leaderJobsRoot(process.env), closedId)) {
+        recordLifecycleEvent('leader.registry.keptAfterPaneClosed', { leader: closedId });
+        return;
+      }
+      registry.forget(closedId);
     } catch (err) {
       console.warn('[native-tab-host] failed to prune leader registry:', err);
     }

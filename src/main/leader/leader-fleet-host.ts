@@ -54,6 +54,60 @@ export function leadersNeedingWake(leaders: readonly string[], jobs: readonly Fl
   return wanted;
 }
 
+/** Terminal ids are the only leaders we ever build a path from; anything else is not a pane. */
+const TERMINAL_ID_RE = /^[A-Za-z0-9._-]+$/;
+
+/**
+ * Whether a Leader's pane still exists, judged by its OMP run file: `live` when the file is there,
+ * `absent` when the runs folder is readable but it is not, and `unknown` when the folder itself cannot
+ * be read (a fresh machine, or a test host with no runs dir) — absence of evidence is never absence.
+ */
+export function leaderPaneStateOf(runsDir: string, leader: string): 'live' | 'absent' | 'unknown' {
+  if (!TERMINAL_ID_RE.test(leader)) return 'unknown';
+  try {
+    if (!fs.existsSync(runsDir)) return 'unknown';
+  } catch {
+    return 'unknown';
+  }
+  try {
+    return fs.existsSync(path.join(runsDir, `${leader}.json`)) ? 'live' : 'absent';
+  } catch {
+    return 'unknown';
+  }
+}
+
+/**
+ * The Leaders a watcher may be spawned for: those with open work **and** a pane that still exists.
+ * A closed pane keeps its `leader-wake --watch` alive forever (deferred `no-run-file`), and the wake
+ * can never be delivered, so the host stops that watcher and reports the job instead.
+ */
+export function watchableLeaders(
+  leaders: readonly string[],
+  jobs: readonly FleetHostJob[],
+  paneStateOf: (leader: string) => 'live' | 'absent' | 'unknown',
+): string[] {
+  return leadersNeedingWake(leaders, jobs).filter((leader) => paneStateOf(leader) !== 'absent');
+}
+
+/**
+ * Open jobs nobody can wake: no Leader field, a Leader the registry does not know, or a registered
+ * Leader whose pane is gone. They used to be silent — a job could wait under a dead terminal for a
+ * day (terminal-1852, 03/12/2026) with no process and no log line naming it.
+ */
+export function orphanOpenJobs(
+  leaders: readonly string[],
+  jobs: readonly FleetHostJob[],
+  paneStateOf: (leader: string) => 'live' | 'absent' | 'unknown',
+): FleetHostJob[] {
+  const known = new Set(leaders);
+  return jobs.filter((job) => {
+    if (DONE_JOB_STATES[String(job.state ?? '')]) return false;
+    const leader = job.leader ?? '';
+    if (!leader || !known.has(leader)) return true;
+    return paneStateOf(leader) === 'absent';
+  });
+}
+
 /**
  * The subset of `candidates` that has been a candidate since at least `graceMs` ago. `since` is the
  * host's memory of when each terminal first appeared as a candidate; it is pruned in place to the
@@ -106,6 +160,13 @@ export function readFleetJobs(jobsRoot: string): FleetHostJob[] {
     }
   }
   return rows;
+}
+
+/** Whether one Leader still has a job that is not done; used to keep its registry row after the pane closes. */
+export function leaderHasOpenJob(jobsRoot: string, leader: string): boolean {
+  return readFleetJobs(jobsRoot).some(
+    (job) => job.leader === leader && !DONE_JOB_STATES[String(job.state ?? '')],
+  );
 }
 
 /** Candidate terminals from one `leader-job.mjs reap --list` run. */
@@ -172,6 +233,8 @@ export interface LeaderFleetHostOptions {
   graceMs?: number;
   /** Skip auto-release entirely (owner asked to keep panes). */
   keepWorkers?: () => boolean;
+  /** Open jobs nothing can wake; called only when that set changes (main records it as an event). */
+  onOrphanJobs?: (jobs: FleetHostJob[]) => void;
   log?: (message: string) => void;
 }
 
@@ -200,6 +263,7 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
 
   const watchers = new Map<string, Child>();
   const failedAt = new Map<string, number>();
+  let orphanSignature = '';
   const reapRoot = new Map<string, Map<string, number>>();
   let timer: NodeJS.Timeout | undefined;
   let running = false;
@@ -337,13 +401,38 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
     return map;
   };
 
+  /**
+   * Name the jobs nothing can wake, once per distinct set so a 60 s tick does not repeat the warning.
+   * `terminal-1852` (03/12/2026) is the case this exists for: two open jobs, no pane, and not one line
+   * anywhere saying so — the owner read the silence as "the Leader is idle".
+   */
+  const reportOrphanJobs = (
+    leaders: readonly string[],
+    jobs: readonly FleetHostJob[],
+    paneStateOf: (leader: string) => 'live' | 'absent' | 'unknown',
+  ): void => {
+    const orphans = orphanOpenJobs(leaders, jobs, paneStateOf);
+    const signature = orphans.map((job) => job.job).sort().join(',');
+    if (signature === orphanSignature) return;
+    orphanSignature = signature;
+    if (orphans.length === 0) {
+      options.onOrphanJobs?.(orphans);
+      return;
+    }
+    const detailed = orphans.slice(0, 12).map((job) => `${job.job}@${job.leader ?? '?'}:${job.state ?? 'open'}`);
+    options.onOrphanJobs?.(orphans);
+    log(`orphan open jobs (no live Leader pane): ${detailed.join(', ')}${orphans.length > detailed.length ? ` … +${orphans.length - detailed.length}` : ''}`);
+  };
+
   const tick = (): void => {
     const leaders = leadersOf();
-    if (leaders.length === 0) return;
     const jobs = readFleetJobs(jobsRootOf());
-    const wanted = new Set(leadersNeedingWake(leaders, jobs));
+    const paneStateOf = (leader: string): 'live' | 'absent' | 'unknown' => leaderPaneStateOf(runsDirOf(), leader);
+    const wanted = new Set(watchableLeaders(leaders, jobs, paneStateOf));
     for (const leader of [...watchers.keys()]) if (!wanted.has(leader)) stopWatcher(leader);
     for (const leader of wanted) ensureWatcher(leader);
+    reportOrphanJobs(leaders, jobs, paneStateOf);
+    if (leaders.length === 0) return;
     if (!keepWorkers()) {
       for (const leader of leaders) void autoRelease(leader, jobs).catch(() => {
         // A failed reap pass is retried on the next tick; the ledger is the authority, not this host.

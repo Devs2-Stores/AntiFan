@@ -9,9 +9,13 @@ import * as path from 'node:path';
 import {
   RELEASE_GRACE_MS,
   createLeaderFleetHost,
+  leaderHasOpenJob,
+  leaderPaneStateOf,
   leadersNeedingWake,
   maturedCandidates,
+  orphanOpenJobs,
   parseReapCandidates,
+  watchableLeaders,
   type FleetHostJob,
   type LeaderFleetHostOptions,
 } from '../../src/main/leader/leader-fleet-host';
@@ -265,6 +269,113 @@ describe('createLeaderFleetHost', () => {
     host.tick();
     await flush();
     assert.equal(calls.filter((c) => c.args.includes('reap')).length, 0, 'reap is not even asked');
+    host.stop();
+  });
+});
+
+
+describe('pane liveness and orphan jobs', () => {
+  it('reads a pane as live, absent or unknown without inventing evidence', () => {
+    const dir = scratch();
+    assert.equal(leaderPaneStateOf(path.join(dir, 'missing-runs'), 'terminal-1'), 'unknown');
+    assert.equal(leaderPaneStateOf(dir, 'terminal-1'), 'absent');
+    fs.writeFileSync(path.join(dir, 'terminal-1.json'), '{}', 'utf8');
+    assert.equal(leaderPaneStateOf(dir, 'terminal-1'), 'live');
+    assert.equal(leaderPaneStateOf(dir, '../escape'), 'unknown', 'an id that is not a terminal never builds a path');
+  });
+
+  it('watches open work only while the pane exists, but never guesses from a missing runs folder', () => {
+    const jobs = [job('a', 'open', 'terminal-1'), job('b', 'open', 'terminal-2')];
+    assert.deepEqual(watchableLeaders(['terminal-1', 'terminal-2'], jobs, () => 'absent'), []);
+    assert.deepEqual(watchableLeaders(['terminal-1', 'terminal-2'], jobs, () => 'unknown'), ['terminal-1', 'terminal-2']);
+    const states: Record<string, 'live' | 'absent' | 'unknown'> = { 'terminal-1': 'live', 'terminal-2': 'absent' };
+    assert.deepEqual(watchableLeaders(['terminal-1', 'terminal-2'], jobs, (id) => states[id] ?? 'unknown'), ['terminal-1']);
+  });
+
+  it('names every open job nothing can wake, and only those', () => {
+    const jobs = [
+      job('a', 'open', 'terminal-1'),
+      job('b', 'open', 'terminal-2'),
+      job('c', 'dispatched', 'terminal-9'),
+      job('d', 'verified', 'terminal-9'),
+      job('e', 'open', undefined),
+      job('f', 'closed', 'terminal-2'),
+    ];
+    const orphans = orphanOpenJobs(['terminal-1', 'terminal-2'], jobs, (id) => (id === 'terminal-2' ? 'absent' : 'live'));
+    assert.deepEqual(orphans.map((o) => o.job), ['b', 'c', 'e']);
+    assert.deepEqual(
+      orphanOpenJobs([], [job('a', 'open', 'terminal-1')], () => 'unknown').map((o) => o.job),
+      ['a'],
+      'an unregistered Leader is an orphan even when no runs folder can be read',
+    );
+  });
+
+  it('reads open work from the ledger for a Leader whose pane just closed', () => {
+    const dir = scratch();
+    writeJob(dir, 'j1', 'open', 'terminal-1');
+    writeJob(dir, 'j2', 'verified', 'terminal-1');
+    assert.equal(leaderHasOpenJob(dir, 'terminal-1'), true);
+    writeJob(dir, 'j1', 'closed', 'terminal-1');
+    assert.equal(leaderHasOpenJob(dir, 'terminal-1'), false);
+  });
+});
+
+describe('createLeaderFleetHost pane liveness', () => {
+  it('spawns a watcher only for a live pane and records the jobs it cannot wake', () => {
+    const runs = scratch();
+    const jobsDir = scratch();
+    writeJob(jobsDir, 'j1', 'open', 'terminal-1');
+    writeJob(jobsDir, 'j2', 'open', 'terminal-2');
+    fs.writeFileSync(path.join(runs, 'terminal-1.json'), '{}', 'utf8');
+    const { calls, spawnFn, spawnWatcher } = fakeSpawner();
+    const orphanReports: FleetHostJob[][] = [];
+    const host = createLeaderFleetHost({
+      leaders: () => ['terminal-1', 'terminal-2'],
+      jobsRoot: () => jobsDir,
+      configDir: () => 'config',
+      runsDir: () => runs,
+      spawnFn,
+      spawnWatcher,
+      keepWorkers: () => true,
+      onOrphanJobs: (jobs) => orphanReports.push(jobs),
+      log: () => {},
+    });
+    host.tick();
+    const wakes = calls.filter((c) => c.script.endsWith('leader-wake.mjs'));
+    assert.deepEqual(wakes.map((w) => w.args[2]), ['terminal-1']);
+    assert.deepEqual(orphanReports.map((r) => r.map((j) => j.job)), [['j2']]);
+
+    host.tick();
+    assert.equal(orphanReports.length, 1, 'an unchanged orphan set is not reported twice');
+
+    writeJob(jobsDir, 'j2', 'closed', 'terminal-2');
+    host.tick();
+    assert.deepEqual(orphanReports.map((r) => r.map((j) => j.job)), [['j2'], []], 'clearance is reported too');
+    host.stop();
+  });
+
+  it('stops the watcher when its pane disappears mid-session', () => {
+    const runs = scratch();
+    const jobsDir = scratch();
+    writeJob(jobsDir, 'j1', 'open', 'terminal-1');
+    fs.writeFileSync(path.join(runs, 'terminal-1.json'), '{}', 'utf8');
+    const { calls, spawnFn, spawnWatcher } = fakeSpawner();
+    const host = createLeaderFleetHost({
+      leaders: () => ['terminal-1'],
+      jobsRoot: () => jobsDir,
+      configDir: () => 'config',
+      runsDir: () => runs,
+      spawnFn,
+      spawnWatcher,
+      keepWorkers: () => true,
+      log: () => {},
+    });
+    host.tick();
+    const wake = calls.find((c) => c.script.endsWith('leader-wake.mjs'));
+    assert.ok(wake);
+    fs.rmSync(path.join(runs, 'terminal-1.json'));
+    host.tick();
+    assert.equal(wake.child.killed, true, 'a closed pane leaves no zombie watcher');
     host.stop();
   });
 });
