@@ -137,8 +137,14 @@ function parseHookPayload(raw, fallbackEvent = "") {
   return fallbackEvent ? { hookEventName: fallbackEvent } : {};
 }
 
-function emitAndExit(payload) {
+/** JSON with every non-ASCII character as a \uXXXX escape: any parser restores the text, whatever codepage the pipe is read in. */
+export function asciiJson(payload) {
   const text = typeof payload === "string" ? payload : JSON.stringify(payload);
+  return text.replace(/[\u0080-\uffff]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
+function emitAndExit(payload) {
+  const text = asciiJson(payload);
   const buf = Buffer.from(text, "utf8");
   let offset = 0;
   let pendingAsyncFlush = false;

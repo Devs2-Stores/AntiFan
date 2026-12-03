@@ -636,3 +636,14 @@ describe("install-agy-hooks installer (isolated fake config dir)", () => {
     assert.equal(hookText.includes("Leader đã dùng hết"), true, "clean UTF-8 Vietnamese preserved");
   });
 });
+
+describe("agy hook JSON output encoding", () => {
+  test("asciiJson keeps Vietnamese text intact for any JSON parser and emits ASCII only", async () => {
+    const { asciiJson } = await import("../../src/agy-hooks/antifan-leader-guard-agy.mjs");
+    const reason = "REFUSED_LEADER_INVESTIGATE: Leader đã dùng hết 4 lượt điều tra";
+    const out = asciiJson(JSON.stringify({ decision: "deny", reason }));
+    assert.match(out, /^[\x00-\x7F]+$/);
+    assert.deepEqual(JSON.parse(out), { decision: "deny", reason });
+    assert.equal(asciiJson('{"decision":"allow"}'), '{"decision":"allow"}');
+  });
+});

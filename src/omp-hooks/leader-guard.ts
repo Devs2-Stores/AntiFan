@@ -76,7 +76,7 @@ import * as path from "node:path";
 import { DEVICE_PATH_RE, WRITE_TOOLS, extractTargetPaths } from "./edit-guard-policy";
 import { isAskTool } from "./run-state";
 import { isInside, resolveWorkspaceShape } from "./theme-paths";
-import { SUBPROCESS_RE, classifyThemeLine, maskHeredocBodies, mentionsThemeCli, planEvalThemeCode, planThemeCommand, sapoIsReadOnly } from "./theme-push-policy";
+import { SUBPROCESS_RE, THEME_PUSH_CODES, classifyThemeLine, maskHeredocBodies, mentionsThemeCli, planEvalThemeCode, planThemeCommand, sapoIsReadOnly } from "./theme-push-policy";
 
 export const LEADER_GUARD_CODES = {
   THEME_EDIT: "REFUSED_LEADER_THEME_EDIT",
@@ -457,10 +457,14 @@ function fileTargetsOf(input: Record<string, unknown>): string[] {
 
 // A redirect into `/dev/null`, `NUL` or `$null` (and `2>&1`) discards output: it writes nothing into a theme folder.
 const SHELL_WRITE_RE =
-  /(?:^|[\s;&|(])(?:\d?>{1,2}(?!>)(?!&|\s*(?:\/dev\/null|nul|\$null)(?![\w./-]))|set-content|add-content|out-file|tee|cp|copy|copy-item|mv|move|move-item|rm|del|erase|remove-item|ren|rename-item|new-item|touch|mkdir|md)(?![\w-])/i;
+  /(?:^|[\s;&|(])(?:\d?>{1,2}(?!>)(?!&|\s*(?:\/dev\/null|nul|\$null)(?![\w./-]))|(?:set-content|add-content|out-file|tee|cp|copy|copy-item|mv|move|move-item|rm|del|erase|remove-item|ren|rename-item|new-item|touch|mkdir|md)(?![\w-]))/i;
 
 /** A null-device redirect target swallows output; it can never be a theme file. */
 const SHELL_NULL_TARGET_RE = /^(?:\/dev\/null|nul|\$null)$/i;
+
+/** The PowerShell cmdlets that write a file, and their parameters whose value is data or an option, never a path. */
+const POWERSHELL_FILE_WRITERS = new Set(["out-file", "set-content", "add-content"]);
+const POWERSHELL_NON_PATH_PARAMS = new Set(["-encoding", "-width", "-stream", "-inputobject"]);
 
 /**
  * The shell's write verbs and which operand the shell writes to: create, delete and modify verbs take every
@@ -571,7 +575,9 @@ function shellWritesTheme(command: string, cwd: string, jobsRoot: string, env: E
   if (!SHELL_WRITE_RE.test(line) && !SHELL_WRITE_RE.test(line.replace(/["'`]/g, " "))) return null;
   let eff = cwd;
   let checks = 0;
-  const writesIntoTheme = (token: string): boolean => {
+  const writesIntoTheme = (rawToken: string): boolean => {
+    // A target glued to the `)` of a subshell or a `;` (`(cmd 2>$null)`) is the word before it.
+    const token = rawToken.replace(/[);]+$/, "");
     if (checks >= SHELL_TOKEN_LIMIT || token.length === 0 || token.startsWith("&") || SHELL_NULL_TARGET_RE.test(token)) return false;
     checks += 1;
     return isThemePath(path.resolve(eff, token), jobsRoot, env);
@@ -584,8 +590,13 @@ function shellWritesTheme(command: string, cwd: string, jobsRoot: string, env: E
     const outs: string[] = [];
     const operands: string[] = [];
     let pending: "out" | "skip" | null = null;
+    let skipValue = false;
     for (let i = 0; i < words.length; i += 1) {
       const word = words[i] as string;
+      if (skipValue) {
+        skipValue = false;
+        continue;
+      }
       if (pending !== null) {
         if (pending === "out") outs.push(word);
         pending = null;
@@ -599,6 +610,10 @@ function shellWritesTheme(command: string, cwd: string, jobsRoot: string, env: E
         } else if (redirect.kind !== "dup") {
           pending = "skip"; // `< file` reads a file, `<< TAG` names the here-doc delimiter: neither is a write target
         }
+        continue;
+      }
+      if (i > cmdIndex && POWERSHELL_FILE_WRITERS.has(cmd) && POWERSHELL_NON_PATH_PARAMS.has(word.toLowerCase())) {
+        skipValue = true; // `-Encoding UTF8`: the value is an option, not a path
         continue;
       }
       if (i > cmdIndex && !word.startsWith("-")) operands.push(word);
@@ -702,7 +717,12 @@ function themeCliRefusal(source: string, kind: "bash" | "eval"): LeaderRefusal |
   for (const cmd of plan.commands) {
     const helpOnly = cmd.flags.some((flag) => flag === "--help" || flag === "-h");
     const syncs = (cmd.action === "dev" || cmd.action === "push") && !helpOnly;
-    if (syncs || (cmd.cli === "sapo" && !sapoIsReadOnly(cmd)) || planThemeCommand(cmd, null).decision !== "allow") {
+    const planned = planThemeCommand(cmd, null);
+    if (!syncs && cmd.cli === "sapo" && sapoIsReadOnly(cmd) && planned.decision === "block" && planned.code === THEME_PUSH_CODES.COMPLEX) {
+      // A read-only command that shares its line with another command or a redirect: refused for its shape, not as a write.
+      return refuse(LEADER_GUARD_CODES.THEME_CLI, `'${cmd.text.slice(0, 160)}' is read-only but shares its line with another command or a redirect (${planned.code}). Instead: run it as one plain command per bash call`);
+    }
+    if (syncs || (cmd.cli === "sapo" && !sapoIsReadOnly(cmd)) || planned.decision !== "allow") {
       return refuse(LEADER_GUARD_CODES.THEME_CLI, `'${cmd.text.slice(0, 160)}' changes or syncs a theme. Instead: have a worker run it (terminal.create); a Leader runs only read-only theme commands (list, info, help)`);
     }
   }

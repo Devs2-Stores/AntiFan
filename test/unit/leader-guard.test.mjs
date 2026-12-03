@@ -417,6 +417,38 @@ test("write-class theme CLI commands are refused, read-only ones pass", async ()
   }
 });
 
+test("a read-only sapo command chained on a line is refused for its shape, never as a write; a chained push stays refused", async () => {
+  const hook = makeHook();
+  const chained = await hook.call("bash", { command: "sapo info; echo done" }, themeRoot);
+  assertRefused(chained, "REFUSED_LEADER_THEME_CLI");
+  assert.match(chained.reason, /REFUSED_THEME_COMPLEX/);
+  assert.doesNotMatch(chained.reason, /changes or syncs a theme/);
+  assertRefused(await hook.call("bash", { command: "sapo info; sapo theme push --force" }, themeRoot), "REFUSED_LEADER_THEME_CLI");
+  assertRefused(await hook.call("bash", { command: "sapo theme push" }, themeRoot), "REFUSED_LEADER_THEME_CLI");
+});
+
+test("PowerShell null-discards and Out-File option values are not theme writes; real theme writes stay refused", async () => {
+  const hook = makeHook();
+  for (const command of [
+    "(git status 2>$null)",
+    "git diff | Out-File -Encoding UTF8 E:/Work/scratch/diff.txt",
+    "git diff | Out-File -FilePath $null",
+    "git diff | Out-File -Width 200 E:/Work/scratch/diff.txt",
+  ]) {
+    assert.equal(await hook.call("bash", { command }, themeRoot), undefined, command);
+  }
+  for (const command of [
+    "echo x | Out-File -Encoding UTF8 layout/theme.liquid",
+    "echo x | Out-File -FilePath assets/app.css -Encoding UTF8",
+    "echo x | Out-File -Width 80 -FilePath assets/app.css",
+    "echo x | Set-Content -Encoding UTF8 sections/hero.liquid",
+    "(git status 2>layout/x.liquid)",
+    "echo x | Out-File layout/theme.liquid",
+  ]) {
+    assert.ok(await hook.call("bash", { command }, themeRoot), command);
+  }
+});
+
 test("a Leader keeps running Haravan sign-in commands: the worker rule for them does not reach the Leader", async () => {
   const hook = makeHook();
   for (const command of ["hrv whoiam", "hrv select", "hrv select 1000123", "hrv login", "hrv login --no-open", "hrv logout", "hrv refresh-all --force", "hrv whoiam && hrv theme info -j"]) {
