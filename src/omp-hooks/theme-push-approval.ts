@@ -229,8 +229,10 @@ function mismatch(
 }
 
 /**
- * Spend the approval that covers `command`, if one does. The spend is one rename, so two
- * processes (the OMP hook and the Manager) that race for the same record cannot both win.
+ * Spend the approval that covers `command`, if one does. The spend runs under a lock file the
+ * claimant creates exclusively (`wx`), so two processes (the OMP hook and the Manager) that race
+ * for the same record cannot both win: a bare rename is not exclusive on Windows, where two
+ * processes renaming the same source both succeed.
  * `target.files` must come from `parseApprovedPush` of the same line.
  */
 export function claimPushApproval(ctx: PushApprovalContext, target: PushApprovalTarget, command: string): PushApprovalClaim {
@@ -268,11 +270,24 @@ export function claimPushApproval(ctx: PushApprovalContext, target: PushApproval
       continue;
     }
     const usedPath = path.join(ctx.dir, `${record.id}.used.json`);
+    const lockPath = path.join(ctx.dir, `.${record.id}.lock`);
+    try {
+      fs.closeSync(fs.openSync(lockPath, "wx"));
+    } catch {
+      note("raced");
+      continue;
+    }
     try {
       fs.renameSync(file, usedPath);
     } catch {
       note("raced");
       continue;
+    } finally {
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {
+        /* a lock left behind keeps this record unspendable: the stricter reading */
+      }
     }
     try {
       const spent = { ...record, usedAt: now, usedBy: ctx.worker, usedVia: ctx.via, usedCommand: command };

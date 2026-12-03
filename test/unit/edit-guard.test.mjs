@@ -7,7 +7,7 @@
 // 4. edit-guard.ts   - hook wiring: latch, audit log, mode mirror, fail-closed writes
 
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -2485,6 +2485,59 @@ test("a worker's push to its bound theme passes with no approval, live or copy a
     ]);
     assert.deepEqual(approvalFiles(dataRoot), [`${given.out.id}.json`], "no push needs an approval, so a recorded one is never spent");
   });
+});
+
+test("two processes claiming the same approval at the same moment spend it once", async () => {
+  // A bare rename is not an exclusive claim on Windows: two processes renaming the same source
+  // can both succeed, and one luckless round proves nothing, so several rounds run.
+  const moduleUrl = pathToFileURL(path.join(TEMP, "theme-push-approval.mts")).href;
+  const files = ["assets/a.css"];
+  for (let round = 0; round < 5; round += 1) {
+    const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), "push-approval-race-"));
+    try {
+      const dir = approval.approvalsDirOf(dataRoot);
+      fs.mkdirSync(dir, { recursive: true });
+      const id = `race_${round}_abcdef`;
+      const now = Date.now();
+      fs.writeFileSync(
+        path.join(dir, `${id}.json`),
+        JSON.stringify({
+          schema: approval.APPROVAL_SCHEMA, id, leader: "terminal-lead", worker: "terminal-w", job: null,
+          themeId: "1001507144", cwd: approval.normalizeRoot(dataRoot), files, quote: "ok", approvedAt: now, expiresAt: now + 600_000,
+        }),
+      );
+      const startAt = Date.now() + 1500;
+      const script = `
+        const m = await import(${JSON.stringify(moduleUrl)});
+        while (Date.now() < ${startAt}) {}
+        const claim = m.claimPushApproval(
+          { dir: ${JSON.stringify(dir)}, worker: "terminal-w", leader: "terminal-lead", via: "test" },
+          { themeId: "1001507144", root: ${JSON.stringify(dataRoot)}, files: ${JSON.stringify(files)} },
+          ${JSON.stringify(approval.canonicalPushCommand(files))},
+        );
+        process.stdout.write(JSON.stringify({ status: claim.status, miss: claim.miss ?? null }));`;
+      const runOne = () =>
+        new Promise((resolve, reject) => {
+          const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: ["ignore", "pipe", "pipe"] });
+          let out = "";
+          let err = "";
+          child.stdout.on("data", (chunk) => { out += chunk; });
+          child.stderr.on("data", (chunk) => { err += chunk; });
+          child.on("error", reject);
+          child.on("close", (code) => (code === 0 ? resolve(JSON.parse(out)) : reject(new Error(`exit ${code}: ${err}`))));
+        });
+      const results = await Promise.all([runOne(), runOne(), runOne(), runOne()]);
+      const winners = results.filter((r) => r.status === "claimed");
+      assert.equal(winners.length, 1, `round ${round}: ${JSON.stringify(results)}`);
+      for (const loser of results.filter((r) => r.status !== "claimed")) {
+        // A loser that read the spent record while the winner rewrote its audit note sees no record at all.
+        assert.ok(["raced", "used", "no-approval"].includes(loser.miss), `round ${round}: ${JSON.stringify(loser)}`);
+      }
+      assert.deepEqual(fs.readdirSync(dir).sort(), [`${id}.used.json`], "the lock is gone and the record is spent");
+    } finally {
+      fs.rmSync(dataRoot, { recursive: true, force: true });
+    }
+  }
 });
 
 test("a push to the bound live theme is still refused when it leaves the rule: force, prune, another theme, a chain, dev, publish, other CLIs", async () => {
