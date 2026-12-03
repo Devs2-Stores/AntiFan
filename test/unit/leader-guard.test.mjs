@@ -434,6 +434,11 @@ test("PowerShell null-discards and Out-File option values are not theme writes; 
     "git diff | Out-File -Encoding UTF8 E:/Work/scratch/diff.txt",
     "git diff | Out-File -FilePath $null",
     "git diff | Out-File -Width 200 E:/Work/scratch/diff.txt",
+    "(git status 2>$null)",
+    "git status 2>$null);",
+    "echo x > nul)",
+    "echo x > /dev/null);",
+    "echo x >> $null;",
   ]) {
     assert.equal(await hook.call("bash", { command }, themeRoot), undefined, command);
   }
@@ -444,6 +449,22 @@ test("PowerShell null-discards and Out-File option values are not theme writes; 
     "echo x | Set-Content -Encoding UTF8 sections/hero.liquid",
     "(git status 2>layout/x.liquid)",
     "echo x | Out-File layout/theme.liquid",
+    "Out-File -Encoding layout/theme.liquid",
+    "Out-File -Width layout/theme.liquid",
+    "Set-Content -Stream assets/a.css",
+    "Out-File -InputObject assets/a.css",
+    "Add-Content -Encoding assets/a.css",
+    "Out-File -Encoding assets/a.css -Encoding UTF8",
+    'pwsh -c "Out-File -Encoding layout/theme.liquid"',
+    "$(Out-File -Encoding layout/theme.liquid)",
+    "echo x > )",
+    "echo x > );",
+    "rm )",
+    "cmd 2>$null)> assets/a.css",
+    "(cmd 2>$null)> assets/a.css",
+    "echo x>assets/a.css;echo y",
+    "Out-File -FilePath:assets/a.css",
+    "echo x > $null) assets/a.css",
   ]) {
     assert.ok(await hook.call("bash", { command }, themeRoot), command);
   }

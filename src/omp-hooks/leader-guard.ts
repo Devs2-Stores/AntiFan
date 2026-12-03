@@ -457,7 +457,7 @@ function fileTargetsOf(input: Record<string, unknown>): string[] {
 
 // A redirect into `/dev/null`, `NUL` or `$null` (and `2>&1`) discards output: it writes nothing into a theme folder.
 const SHELL_WRITE_RE =
-  /(?:^|[\s;&|(])(?:\d?>{1,2}(?!>)(?!&|\s*(?:\/dev\/null|nul|\$null)(?![\w./-]))|(?:set-content|add-content|out-file|tee|cp|copy|copy-item|mv|move|move-item|rm|del|erase|remove-item|ren|rename-item|new-item|touch|mkdir|md)(?![\w-]))/i;
+  /\d?>{1,2}(?!>)(?!&|\s*(?:\/dev\/null|nul|\$null)(?![\w./)-]))|(?:^|[\s;&|()])(?:(?:set-content|add-content|out-file|tee|cp|copy|copy-item|mv|move|move-item|rm|del|erase|remove-item|ren|rename-item|new-item|touch|mkdir|md)(?![\w-]))/i;
 
 /** A null-device redirect target swallows output; it can never be a theme file. */
 const SHELL_NULL_TARGET_RE = /^(?:\/dev\/null|nul|\$null)$/i;
@@ -465,6 +465,24 @@ const SHELL_NULL_TARGET_RE = /^(?:\/dev\/null|nul|\$null)$/i;
 /** The PowerShell cmdlets that write a file, and their parameters whose value is data or an option, never a path. */
 const POWERSHELL_FILE_WRITERS = new Set(["out-file", "set-content", "add-content"]);
 const POWERSHELL_NON_PATH_PARAMS = new Set(["-encoding", "-width", "-stream", "-inputobject"]);
+const POWERSHELL_PATH_COLON_RE = /^-(?:filepath|path|literalpath|pspath):(.+)$/i;
+
+/**
+ * Words with a redirect that the tokenizer left glued to something else cut apart: `2>$null)>` after a subshell
+ * and `x>file` inside one word. A `>` after `-`, `=` or `&` (arrows, `&>`) and one a word starts with stay as they are.
+ */
+function splitGluedRedirects(words: string[]): string[] {
+  const out: string[] = [];
+  for (const word of words) {
+    for (const piece of word.split(/(?<=[);])(?=\d*&?>)/)) {
+      const at = piece.search(/(?<![-=<>&\d])\d*>/);
+      if (at > 0) {
+        out.push(piece.slice(0, at), piece.slice(at));
+      } else out.push(piece);
+    }
+  }
+  return out;
+}
 
 /**
  * The shell's write verbs and which operand the shell writes to: create, delete and modify verbs take every
@@ -577,13 +595,14 @@ function shellWritesTheme(command: string, cwd: string, jobsRoot: string, env: E
   let checks = 0;
   const writesIntoTheme = (rawToken: string): boolean => {
     // A target glued to the `)` of a subshell or a `;` (`(cmd 2>$null)`) is the word before it.
-    const token = rawToken.replace(/[);]+$/, "");
+    const stripped = rawToken.replace(/[);]+$/, "");
+    const token = stripped.length > 0 ? stripped : rawToken;
     if (checks >= SHELL_TOKEN_LIMIT || token.length === 0 || token.startsWith("&") || SHELL_NULL_TARGET_RE.test(token)) return false;
     checks += 1;
     return isThemePath(path.resolve(eff, token), jobsRoot, env);
   };
   for (const statement of shellStatements(line)) {
-    const words = statement.words;
+    const words = splitGluedRedirects(statement.words);
     if (words.length === 0) continue;
     const cmdIndex = words.length - leadingCommand(words).length;
     const cmd = verbOf((words[cmdIndex] ?? "") as string);
@@ -591,36 +610,58 @@ function shellWritesTheme(command: string, cwd: string, jobsRoot: string, env: E
     const operands: string[] = [];
     let pending: "out" | "skip" | null = null;
     let skipValue = false;
+    let afterClosedTarget = false;
+    const skipped: string[] = [];
     for (let i = 0; i < words.length; i += 1) {
       const word = words[i] as string;
       if (skipValue) {
         skipValue = false;
+        skipped.push(word);
+        continue;
+      }
+      if (afterClosedTarget && i > cmdIndex) {
+        // `cmd > $null) assets/a.css`: a word after a redirect target that closed its subshell is not read as plain data.
+        outs.push(word);
         continue;
       }
       if (pending !== null) {
-        if (pending === "out") outs.push(word);
+        if (pending === "out") {
+          outs.push(word);
+          if (/[);]$/.test(word)) afterClosedTarget = true;
+        }
         pending = null;
         continue;
       }
       const redirect = splitRedirect(word);
       if (redirect.kind !== null) {
         if (redirect.kind === "out") {
-          if (redirect.target.length > 0) outs.push(redirect.target);
-          else pending = "out";
+          if (redirect.target.length > 0) {
+            outs.push(redirect.target);
+            if (/[);]$/.test(redirect.target)) afterClosedTarget = true;
+          } else pending = "out";
         } else if (redirect.kind !== "dup") {
           pending = "skip"; // `< file` reads a file, `<< TAG` names the here-doc delimiter: neither is a write target
         }
         continue;
       }
-      if (i > cmdIndex && POWERSHELL_FILE_WRITERS.has(cmd) && POWERSHELL_NON_PATH_PARAMS.has(word.toLowerCase())) {
-        skipValue = true; // `-Encoding UTF8`: the value is an option, not a path
-        continue;
+      if (i > cmdIndex && POWERSHELL_FILE_WRITERS.has(cmd)) {
+        if (POWERSHELL_NON_PATH_PARAMS.has(word.toLowerCase())) {
+          skipValue = true; // `-Encoding UTF8`: the value is an option, not a path
+          continue;
+        }
+        const colon = POWERSHELL_PATH_COLON_RE.exec(word);
+        if (colon !== null) {
+          operands.push(colon[1] as string); // `-FilePath:assets/a.css`
+          continue;
+        }
       }
       if (i > cmdIndex && !word.startsWith("-")) operands.push(word);
     }
     for (const token of outs) {
       if (writesIntoTheme(token)) return token;
     }
+    // The only word after an option that was not a path (`Out-File -Encoding layout/theme.liquid`) is still the target.
+    if (operands.length === 0 && outs.length === 0) operands.push(...skipped);
     if (cmd === "cd") {
       const first = operands[0];
       if (first !== undefined) eff = path.resolve(eff, first);
