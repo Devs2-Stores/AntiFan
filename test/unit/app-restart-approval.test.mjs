@@ -125,6 +125,9 @@ describe("approval decisions", () => {
   test("a kill of a pid outside the scope stays refused", () => {
     const { env } = world();
     const approval = policy.resolveAppRestartApproval(env).approval;
+    // The daemon is protected too, and this approval names only the main pid.
+    const guarded = { mainPids: [MAIN_PID], daemonPids: [14644] };
+    const result = policy.planAppRestartBash("Stop-Process -Id 14644 -Force", guarded, 0, approval);
     assert.equal(result.decision, "block");
     assert.equal(policy.resolveAppRestartApproval(env).approval !== null, true, "an unused approval survives");
   });

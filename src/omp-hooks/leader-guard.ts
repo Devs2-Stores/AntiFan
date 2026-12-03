@@ -74,13 +74,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { DEVICE_PATH_RE, WRITE_TOOLS, extractTargetPaths } from "./edit-guard-policy";
-import { planAppRestartBash, planAppRestartEval, readProtectedAntifanPids } from "./app-restart-policy";
+import { planAppRestartBash, planAppRestartEval, readProtectedAntifanPids, resolveAppRestartApproval } from "./app-restart-policy";
 import { isAskTool } from "./run-state";
 import { isInside, resolveWorkspaceShape } from "./theme-paths";
 import { SUBPROCESS_RE, THEME_PUSH_CODES, classifyThemeLine, maskHeredocBodies, mentionsThemeCli, planEvalThemeCode, planThemeCommand, sapoIsReadOnly } from "./theme-push-policy";
 
 // The Agy hook loads this bundle and applies the app-restart gate to every Agy session, leader or not.
-export { planAppRestartToolCall, readProtectedAntifanPids } from "./app-restart-policy";
+export { planAppRestartToolCall, readProtectedAntifanPids, resolveAppRestartApproval } from "./app-restart-policy";
 
 export const LEADER_GUARD_CODES = {
   THEME_EDIT: "REFUSED_LEADER_THEME_EDIT",
