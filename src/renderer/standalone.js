@@ -10947,7 +10947,12 @@ function renderTabStrip(group, currentWraps, isSidebarLayout) {
 function selectStripGroup(key) {
   const group = stripGroupsByKey.get(key);
   if (!group) return;
-  const tabs = group.items.filter((s) => s && !s.splitOf);
+  // A section nested under a Leader holds no rows: its workers are tabs of the Leader's strip.
+  // Clicking it jumps there, to the project's worker tab (else the Leader's own section).
+  const leaderGroup = group.nestedUnder ? stripGroupsByKey.get(group.nestedUnder) : null;
+  const leaderTabs = leaderGroup ? leaderGroup.items.filter((s) => s && !s.splitOf) : [];
+  const workers = leaderTabs.filter((s) => s.workerOf && projectIdOfRow(s) === group.projectId);
+  const tabs = workers.length ? workers : (group.nestedUnder ? leaderTabs : group.items.filter((s) => s && !s.splitOf));
   const remembered = stripLastActiveByGroup.get(key);
   const target = tabs.find((s) => s.id === remembered)
     || tabs.find((s) => s.state !== 'sleeping')

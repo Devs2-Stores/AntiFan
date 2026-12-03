@@ -97,6 +97,20 @@ describe('hub Leader nesting', () => {
     assert.equal(nested(harness, 'p2'), false);
   });
 
+  it('jumps to the worker tab in the Leader strip when the nested header is chosen', async () => {
+    const harness = await loadManager();
+    seed(harness, [
+      row('lead', 'p1', { leader: true }),
+      row('w1', 'p2', { workerOf: 'lead' }),
+      row('w2', 'p3', { workerOf: 'lead' }),
+    ], 'lead');
+    harness.read<(key: string) => void>('selectStripGroup')('project:p3');
+    assert.equal(harness.read<string>('activeId'), 'w2');
+    assert.equal(harness.read<string>('stripShownGroupKey'), 'project:p1');
+    harness.read<(key: string) => void>('selectStripGroup')('project:p2');
+    assert.equal(harness.read<string>('activeId'), 'w1');
+  });
+
   it('does not nest a project that also holds terminals of its own', async () => {
     const harness = await loadManager();
     seed(harness, [
