@@ -126,4 +126,19 @@ try {
 } finally {
   release();
 }
+// Every successful build stamps `.compiled/build-info.json`, not only `npm run compile`: the header reads that
+// stamp once per window, and a `tsc-gate` build that skipped it made the running app claim an older commit and
+// time (03/12/2026: code `b2d194dd34` labelled `11e11edb · 22:03`). A stamp failure must never fail the build.
+if (code === 0) {
+  try {
+    const stamp = path.join(path.dirname(fileURLToPath(import.meta.url)), 'write-build-info.mjs');
+    await new Promise((resolve) => {
+      const child = spawn(process.execPath, [stamp], { stdio: 'inherit', windowsHide: true });
+      child.on('error', () => resolve());
+      child.on('close', () => resolve());
+    });
+  } catch {
+    /* the build is what matters; the label falls back to the previous stamp */
+  }
+}
 process.exit(code);
