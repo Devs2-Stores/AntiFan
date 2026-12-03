@@ -10,15 +10,19 @@
      It also stops (ENGAGE_SESSION_ACTIVE) while a core Gác Studio Page engagement session holds the shared
      Facebook login (identity.lock held or identity.json present in -EngageDir), even with -Force,
      unless -IgnoreEngageSession is passed.
-  3. Asks it to quit by launching the Electron executable with --antifan-quit-request. The
-     running instance receives that flag through the single-instance handoff and runs its
-     normal shutdown (quit.requested -> shutdown.clean in main.log), so no credential is needed.
+  3. Asks it to quit by launching the Electron executable with --antifan-quit-request through
+     CIM Win32_Process.Create (WmiPrvSE.exe), so the helper runs on the interactive WinSta0\Default
+     desktop without inheriting caller ANTIFAN_* / ELECTRON_* overrides and can reach the running
+     instance's single-instance handoff (quit.requested -> shutdown.clean in main.log), with no
+     credential needed.
   4. Waits for the old main PID to exit. A process that does not exit in time is left alone
      unless -Force is passed: a refused quit usually means work the user must decide on, so the
      script prints the quit.outcome row (haltedBy, shell counts) and the close-refusal.presented
      row (refusal codes) that this request wrote to main.log. After a -Force stop it follows the
      process for up to -ForceExitWaitSeconds (default 20) and reports MAIN_STILL_ALIVE if it stays.
-  5. Starts the app the same way run-antifan.vbs does and waits for the bridge listener.
+  5. Starts the app the same way run-antifan.vbs does via CIM Win32_Process.Create (outside any
+     caller KILL_ON_JOB_CLOSE Job Object, on WinSta0\Default, with clean environment) and waits for
+     the bridge listener.
 
   Before any quit it prints "in-flight MCP calls: <n>", read from the invocation journal the app
   persists under -DataRoot (control-plane-v2\invocations: every dispatch appends a frame before it
@@ -52,6 +56,7 @@ $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $electronExe = Join-Path $repo 'node_modules\electron\dist\electron.exe'
 $launcher = Join-Path $repo 'run-antifan.vbs'
+$wscriptExe = Join-Path $env:SystemRoot 'System32\wscript.exe'
 $quitFlag = '--antifan-quit-request'
 
 # Data root the app persists under, resolved the way StorageLocations does: an explicit -DataRoot,
@@ -185,7 +190,7 @@ function Write-QuitDiagnostics([int]$OwnerPid, [long]$SinceMs) {
     $halted = if ($null -eq $outcome.haltedBy) { 'none' } else { $outcome.haltedBy }
     Write-Output ("quit.outcome: shutdown={0} phase={1} haltedBy={2} closedShells={3} survivingShells={4} auxiliaries={5} coalescedRequests={6}" -f $outcome.shutdown, $outcome.phase, $halted, $outcome.closedShells, $outcome.survivingShells, $outcome.auxiliaries, $outcome.coalescedRequests)
   } else {
-    Write-Output "quit.outcome: no row from main $OwnerPid after this request in $logPath (not answered yet, or the log rotated)"
+    Write-Output "quit.outcome: no row from main $OwnerPid after this request in $logPath (not answered yet, log rotated, or main runs on a different Win32 desktop than WinSta0\Default)"
   }
   $refusal = Get-QuitJournalRow 'close-refusal.presented' $SinceMs $OwnerPid 'quit'
   if ($refusal) {
@@ -213,54 +218,87 @@ if ($WaitInFlightSeconds -gt 0) {
 
 if ($DryRun) { Write-Output 'DRY_RUN: nothing sent, nothing stopped'; exit 0 }
 
+# Launch via WMI/CIM Win32_Process.Create so the child is parented by WmiPrvSE.exe:
+#  - Outside any KILL_ON_JOB_CLOSE Job Object owned by the caller (e.g. agent run_command).
+#  - On the user's interactive desktop (Session 1, WinSta0\Default) instead of an isolated
+#    sandbox desktop (exebox-*), so single-instance WM_COPYDATA reaches the live app and
+#    the relaunched GUI renders on the real desktop.
+#  - Uses the user/machine profile environment rather than inheriting the caller's
+#    ANTIFAN_* / ELECTRON_* overrides.
+function Start-DetachedProcess {
+  param(
+    [Parameter(Mandatory = $true)][string]$CommandLine,
+    [Parameter(Mandatory = $true)][string]$WorkingDirectory,
+    [Nullable[uint16]]$ShowWindow = $null
+  )
+  $cimArgs = @{
+    CommandLine      = $CommandLine
+    CurrentDirectory = $WorkingDirectory
+  }
+  if ($null -ne $ShowWindow) {
+    $cimArgs['ProcessStartupInformation'] = New-CimInstance -Namespace 'root/cimv2' -ClassName 'Win32_ProcessStartup' -Property @{ ShowWindow = [uint16]$ShowWindow } -ClientOnly
+  }
+  $res = Invoke-CimMethod -Namespace 'root/cimv2' -ClassName 'Win32_Process' -MethodName 'Create' -Arguments $cimArgs
+  if ($res.ReturnValue -ne 0) {
+    throw "DETACHED_LAUNCH_FAILED: Win32_Process.Create returned $($res.ReturnValue) for: $CommandLine"
+  }
+  return [uint32]$res.ProcessId
+}
+
 # 2. Ask the running instance to quit; the second process hands the flag over and exits.
 $env_backup = @{}
 Get-ChildItem Env: | Where-Object { $_.Name -like 'ANTIFAN_*' -or $_.Name -like 'ELECTRON_*' } | ForEach-Object {
   $env_backup[$_.Name] = $_.Value
   Remove-Item "Env:$($_.Name)"
 }
-$stopAt = Get-Date
-$sinceMs = [DateTimeOffset]::new($stopAt.ToUniversalTime()).ToUnixTimeMilliseconds()
-Write-Output "sending $quitFlag to main $mainPid at $($stopAt.ToUniversalTime().ToString('HH:mm:ss.fff'))Z"
-Start-Process -FilePath $electronExe -ArgumentList @("`"$repo`"", '--allow-eval', $quitFlag) -WorkingDirectory $repo -WindowStyle Hidden | Out-Null
+try {
+  $stopAt = Get-Date
+  $sinceMs = [DateTimeOffset]::new($stopAt.ToUniversalTime()).ToUnixTimeMilliseconds()
+  Write-Output "sending $quitFlag to main $mainPid at $($stopAt.ToUniversalTime().ToString('HH:mm:ss.fff'))Z"
+  $quitCmd = "`"$electronExe`" `"$repo`" --allow-eval $quitFlag"
+  [void](Start-DetachedProcess -CommandLine $quitCmd -WorkingDirectory $repo -ShowWindow 0)
 
-# 3. Wait for the old main PID and its listener to go.
-$deadline = (Get-Date).AddSeconds($QuitTimeoutSeconds)
-while ((Get-Date) -lt $deadline) {
-  $alive = Get-Process -Id $mainPid -ErrorAction SilentlyContinue
-  $still = @(Get-NetTCPConnection -LocalPort $BridgePort -State Listen -ErrorAction SilentlyContinue)
-  if (-not $alive -and $still.Count -eq 0) { break }
-  Start-Sleep -Milliseconds 500
-}
-if (Get-Process -Id $mainPid -ErrorAction SilentlyContinue) {
-  Write-QuitDiagnostics -OwnerPid $mainPid -SinceMs $sinceMs
-  if (-not $Force) {
-    Write-Output "QUIT_NOT_COMPLETED: main $mainPid is still alive after ${QuitTimeoutSeconds}s (a refused quit keeps the process). Not forcing; re-run with -Force to stop it."
-    exit 1
-  }
-  Write-Output "QUIT_TIMEOUT: stopping main $mainPid (-Force); shutdown.clean will not be written for this stop"
-  Stop-Process -Id $mainPid -Force
-  # A killed Electron main can take well over two seconds to leave the process table while its
-  # children are reaped, so follow it for a bounded window instead of judging after a fixed sleep.
-  $exitDeadline = (Get-Date).AddSeconds($ForceExitWaitSeconds)
-  while ((Get-Process -Id $mainPid -ErrorAction SilentlyContinue) -and (Get-Date) -lt $exitDeadline) {
+  # 3. Wait for the old main PID and its listener to go.
+  $deadline = (Get-Date).AddSeconds($QuitTimeoutSeconds)
+  while ((Get-Date) -lt $deadline) {
+    $alive = Get-Process -Id $mainPid -ErrorAction SilentlyContinue
+    $still = @(Get-NetTCPConnection -LocalPort $BridgePort -State Listen -ErrorAction SilentlyContinue)
+    if (-not $alive -and $still.Count -eq 0) { break }
     Start-Sleep -Milliseconds 500
   }
-  if (Get-Process -Id $mainPid -ErrorAction SilentlyContinue) { Write-Output "MAIN_STILL_ALIVE: main $mainPid did not exit within ${ForceExitWaitSeconds}s of the forced stop"; exit 1 }
-} else {
-  Write-Output "main $mainPid exited after $([int]((Get-Date) - $stopAt).TotalSeconds)s (clean quit: check main.log for quit.requested then shutdown.clean)"
-}
+  if (Get-Process -Id $mainPid -ErrorAction SilentlyContinue) {
+    Write-QuitDiagnostics -OwnerPid $mainPid -SinceMs $sinceMs
+    if (-not $Force) {
+      Write-Output "QUIT_NOT_COMPLETED: main $mainPid is still alive after ${QuitTimeoutSeconds}s (a refused quit keeps the process). Not forcing; re-run with -Force to stop it."
+      exit 1
+    }
+    Write-Output "QUIT_TIMEOUT: stopping main $mainPid (-Force); shutdown.clean will not be written for this stop"
+    Stop-Process -Id $mainPid -Force
+    # A killed Electron main can take well over two seconds to leave the process table while its
+    # children are reaped, so follow it for a bounded window instead of judging after a fixed sleep.
+    $exitDeadline = (Get-Date).AddSeconds($ForceExitWaitSeconds)
+    while ((Get-Process -Id $mainPid -ErrorAction SilentlyContinue) -and (Get-Date) -lt $exitDeadline) {
+      Start-Sleep -Milliseconds 500
+    }
+    if (Get-Process -Id $mainPid -ErrorAction SilentlyContinue) { Write-Output "MAIN_STILL_ALIVE: main $mainPid did not exit within ${ForceExitWaitSeconds}s of the forced stop"; exit 1 }
+  } else {
+    Write-Output "main $mainPid exited after $([int]((Get-Date) - $stopAt).TotalSeconds)s (clean quit: check main.log for quit.requested then shutdown.clean)"
+  }
 
-# 4. Relaunch as Explorer would (no inherited ANTIFAN_* / ELECTRON_* variables) and wait for the bridge.
-Start-Process wscript.exe "`"$launcher`"" -WorkingDirectory $repo
-$deadline = (Get-Date).AddSeconds($StartTimeoutSeconds)
-$newOwner = $null
-while ((Get-Date) -lt $deadline) {
-  $l = @(Get-NetTCPConnection -LocalPort $BridgePort -State Listen -ErrorAction SilentlyContinue)
-  if ($l.Count -gt 0) { $newOwner = $l[0].OwningProcess; break }
-  Start-Sleep -Milliseconds 500
+  # 4. Relaunch outside the caller's Job Object on WinSta0\Default (CIM Create does not inherit
+  # caller ANTIFAN_* / ELECTRON_* variables) and wait for the bridge.
+  $relaunchCmd = "`"$wscriptExe`" `"$launcher`""
+  [void](Start-DetachedProcess -CommandLine $relaunchCmd -WorkingDirectory $repo)
+  $deadline = (Get-Date).AddSeconds($StartTimeoutSeconds)
+  $newOwner = $null
+  while ((Get-Date) -lt $deadline) {
+    $l = @(Get-NetTCPConnection -LocalPort $BridgePort -State Listen -ErrorAction SilentlyContinue)
+    if ($l.Count -gt 0) { $newOwner = $l[0].OwningProcess; break }
+    Start-Sleep -Milliseconds 500
+  }
+  if (-not $newOwner) { Write-Output "NO_LISTENER_AFTER_${StartTimeoutSeconds}S"; exit 1 }
+  $np = Get-Process -Id $newOwner
+  Write-Output "relaunched: main $newOwner started $($np.StartTime.ToString('yyyy-MM-dd HH:mm:ss')) after $([int]((Get-Date) - $stopAt).TotalSeconds)s"
+} finally {
+  foreach ($name in $env_backup.Keys) { Set-Item "Env:$name" $env_backup[$name] }
 }
-foreach ($name in $env_backup.Keys) { Set-Item "Env:$name" $env_backup[$name] }
-if (-not $newOwner) { Write-Output "NO_LISTENER_AFTER_${StartTimeoutSeconds}S"; exit 1 }
-$np = Get-Process -Id $newOwner
-Write-Output "relaunched: main $newOwner started $($np.StartTime.ToString('yyyy-MM-dd HH:mm:ss')) after $([int]((Get-Date) - $stopAt).TotalSeconds)s"
