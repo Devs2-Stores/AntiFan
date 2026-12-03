@@ -331,6 +331,16 @@ export class LeaderRegistry extends EventEmitter {
     return record ? { ...record } : undefined;
   }
 
+  /** Terminal ids recorded as workers of `leaderId`, whether or not it is still a Leader. */
+  public workersOf(leaderId: string): string[] {
+    if (!leaderId) return [];
+    const out: string[] = [];
+    for (const [workerId, record] of this.workerRecords) {
+      if (record.leaderId === leaderId) out.push(workerId);
+    }
+    return out;
+  }
+
   /**
    * Whether `id` is recorded as an Agy worker (`cli: 'agy'`). Checks in-memory state first, then
    * falls back to reading `leader-terminals.json` so an external `leader-job.mjs dispatch --cli agy`

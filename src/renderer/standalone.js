@@ -1219,10 +1219,7 @@ function categoryKeyOf(session) {
  */
 function groupKeyOf(session, keyBySessionId) {
   const parentId = (session && typeof session.splitOf === 'string') ? session.splitOf : '';
-  // A Leader-minted worker opens as a tab next to its Leader, wherever its own folder is.
-  const leaderId = !parentId && session && typeof session.workerOf === 'string' ? session.workerOf : '';
-  const ownerId = parentId || leaderId;
-  const parentKey = ownerId ? keyBySessionId.get(ownerId) : undefined;
+  const parentKey = parentId ? keyBySessionId.get(parentId) : undefined;
   return parentKey === undefined ? rowGroupKeyOf(session) : parentKey;
 }
 
@@ -1473,39 +1470,31 @@ function assignParentFolders(groups) {
 
 /**
  * Derive which project sections are drawn indented under a Leader's section. Nothing is stored:
- * the affiliation is the live `workerOf` stamp. A worker row is already filed under its Leader's
- * section (see `groupKeyOf`), wherever its own project is, so the worker's own project section
- * is left holding no rows of its own. That section nests under the Leader's when every
- * worker row naming it sits in ONE Leader's section and the section holds nothing else — a
- * project that also has terminals of its own does not nest. A Leader that is itself nested,
- * or that is no longer marked, anchors nothing: the nesting is one level and dissolves with
- * the mark. `group.nestedUnder` is the Leader section's key, or '' for no nesting.
+ * the affiliation is the live `workerOf` stamp. A worker row stays in its OWN project's section;
+ * that section nests under the Leader's when every row of it (split panes aside) is a worker of
+ * ONE Leader whose row sits in a different section — a project that also holds terminals of its
+ * own, or workers of several Leaders, does not nest. The nesting is one level: a Leader that is
+ * itself nested, or no longer marked, anchors nothing. `group.nestedUnder` is the Leader
+ * section's key, or '' for no nesting.
  */
 function assignLeaderNesting(groups) {
   for (const g of groups) g.nestedUnder = '';
   if (!isSharedManagerShell()) return;
-  const sectionsByProject = new Map();
+  const sectionOfLeader = new Map();
   for (const g of groups) {
-    if (g.kind === 'project' && g.projectId) sectionsByProject.set(g.projectId, g);
-  }
-  const anchorsByProject = new Map();
-  for (const leaderSection of groups) {
-    if (!isDerivedGroupKey(leaderSection.key)) continue;
-    const leaders = new Set(leaderSection.items.filter((s) => s && s.leader === true).map((s) => s.id));
-    for (const s of leaderSection.items) {
-      if (!s || s.splitOf || typeof s.workerOf !== 'string' || !leaders.has(s.workerOf)) continue;
-      const projectId = projectIdOfRow(s);
-      if (!projectId || PROJECT_GROUP_PREFIX + projectId === leaderSection.key) continue;
-      const anchors = anchorsByProject.get(projectId) || new Set();
-      anchors.add(leaderSection.key);
-      anchorsByProject.set(projectId, anchors);
+    for (const s of g.items) {
+      if (s && s.leader === true && !s.splitOf) sectionOfLeader.set(s.id, g.key);
     }
   }
   const candidates = new Map();
-  for (const [projectId, anchors] of anchorsByProject) {
-    const section = sectionsByProject.get(projectId);
-    if (!section || section.items.length > 0 || anchors.size !== 1) continue;
-    candidates.set(section.key, anchors.values().next().value);
+  for (const g of groups) {
+    if (g.kind !== 'project') continue;
+    const rows = g.items.filter((s) => s && !s.splitOf);
+    if (!rows.length || rows.some((s) => typeof s.workerOf !== 'string' || !s.workerOf)) continue;
+    const leaderIds = new Set(rows.map((s) => s.workerOf));
+    if (leaderIds.size !== 1) continue;
+    const anchor = sectionOfLeader.get(leaderIds.values().next().value);
+    if (anchor && anchor !== g.key) candidates.set(g.key, anchor);
   }
   for (const g of groups) {
     const anchor = candidates.get(g.key);
@@ -10359,48 +10348,6 @@ function applyCategoryChip(wrap, group, isSidebarLayout, session) {
   if (chip.textContent !== group.label) chip.textContent = group.label;
 }
 
-/** Display name of a project by id: Main's appearance record, then the stored inventory, then the row's folder label. */
-function projectNameOfId(projectId, row) {
-  const known = projectAppearance.get(projectId);
-  if (known && known.name) return known.name;
-  const stored = projectStoredInfo.get(projectId);
-  if (stored && stored.name) return stored.name;
-  return row && typeof row.folderLabel === 'string' ? row.folderLabel.trim() : '';
-}
-
-/**
- * Name the project of a worker row filed under its Leader's section. The section header names the
- * Leader's project, so a worker whose own project differs would otherwise read as one of the
- * Leader's. The chip is derived from the row's owner key and the section it is drawn in: no row
- * of the section's own project, no split pane and no non-worker ever carries one.
- */
-function applyWorkerProjectChip(wrap, group, session) {
-  const btn = wrap.querySelector('.terminal-tab');
-  if (!btn) return;
-  const existing = wrap.querySelector('.terminal-tab-worker-project');
-  const isWorker = isSharedManagerShell() && !session.splitOf && typeof session.workerOf === 'string' && session.workerOf;
-  const projectId = isWorker ? projectIdOfRow(session) : '';
-  const sectionProjectId = group && group.kind === 'project' ? group.projectId : '';
-  const name = projectId && projectId !== sectionProjectId ? projectNameOfId(projectId, session) : '';
-  if (!name) {
-    if (existing) existing.remove();
-    return;
-  }
-  let chip = existing;
-  if (!chip) {
-    chip = document.createElement('span');
-    chip.className = 'terminal-tab-worker-project';
-    const beacon = btn.querySelector('.terminal-tab-status-beacon');
-    if (beacon) btn.insertBefore(chip, beacon);
-    else btn.appendChild(chip);
-  }
-  const tip = `Dự án của worker: ${name}`;
-  if (chip.title !== tip) chip.title = tip;
-  const color = (projectAppearance.get(projectId) || {}).color || derivedCategoryColorOf(PROJECT_GROUP_PREFIX + projectId);
-  if (chip.style.background !== color) chip.style.background = color;
-  if (chip.textContent !== name) chip.textContent = name;
-}
-
 /** The chip element every grouping label shares, placed before the status beacon. */
 function createCategoryChip(wrap, btn) {
   const chip = document.createElement('span');
@@ -10816,7 +10763,6 @@ function renderTabs() {
       wrap.draggable = false;
       wrap.classList.toggle('is-category-collapsed', isCollapsed);
       applyCategoryChip(wrap, group, isSidebarLayout, s);
-      applyWorkerProjectChip(wrap, group, s);
       updateTabActivityUi(s.id);
       applyRunCardToWrap(wrap, s.id);
       ordered.push(wrap);
@@ -10906,7 +10852,6 @@ function renderTabStrip(group, currentWraps, isSidebarLayout) {
     wrap.classList.remove('is-split-pane', 'is-category-collapsed');
     wrap.draggable = false;
     applyCategoryChip(wrap, group, isSidebarLayout, s);
-    applyWorkerProjectChip(wrap, group, s);
     updateTabActivityUi(s.id);
     applyRunCardToWrap(wrap, s.id);
     ordered.push(wrap);
@@ -10922,7 +10867,7 @@ function renderTabStrip(group, currentWraps, isSidebarLayout) {
   const webProjectId = isSharedManagerShell() && tabStripActive ? webProjectIdForStrip(group) : '';
   if (webProjectId && api && api.projectWeb) {
     ensureWebTabChrome();
-    updateWebTabLabel(webProjectId, group);
+    updateWebTabLabel(webProjectId);
     const selected = webSelectedProjectId === webProjectId;
     webTabBtn.classList.toggle('is-selected', selected);
     webTabBtn.setAttribute('aria-pressed', selected ? 'true' : 'false');
@@ -10947,12 +10892,7 @@ function renderTabStrip(group, currentWraps, isSidebarLayout) {
 function selectStripGroup(key) {
   const group = stripGroupsByKey.get(key);
   if (!group) return;
-  // A section nested under a Leader holds no rows: its workers are tabs of the Leader's strip.
-  // Clicking it jumps there, to the project's worker tab (else the Leader's own section).
-  const leaderGroup = group.nestedUnder ? stripGroupsByKey.get(group.nestedUnder) : null;
-  const leaderTabs = leaderGroup ? leaderGroup.items.filter((s) => s && !s.splitOf) : [];
-  const workers = leaderTabs.filter((s) => s.workerOf && projectIdOfRow(s) === group.projectId);
-  const tabs = workers.length ? workers : (group.nestedUnder ? leaderTabs : group.items.filter((s) => s && !s.splitOf));
+  const tabs = group.items.filter((s) => s && !s.splitOf);
   const remembered = stripLastActiveByGroup.get(key);
   const target = tabs.find((s) => s.id === remembered)
     || tabs.find((s) => s.state !== 'sleeping')
@@ -10991,18 +10931,12 @@ function webProjectIdOfGroup(group) {
 }
 
 /**
- * The project whose Web Hub the strip's Web tab shows: the one the strip's terminal opens its
- * pages in. A worker the Leader started is listed in the Leader's project, but its agent tabs and
- * links land in its capsule's project (Vijas, TrueBeef, ...), so the Web tab follows the active
- * terminal of the strip, else the terminal last used there, and falls back to the group's project.
+ * The project whose Web Hub the strip's Web tab shows: the strip's own project. A worker's terminal
+ * is filed in its own project, so its pages and agent tabs live in that project's Web Hub; the
+ * Leader reaches them through its control authority, not by hosting them.
  */
 function webProjectIdForStrip(group) {
-  const groupProjectId = webProjectIdOfGroup(group);
-  if (!groupProjectId) return '';
-  const terminalId = group.items.some((s) => s.id === activeId) ? activeId : stripLastActiveByGroup.get(group.key);
-  const session = terminalId ? group.items.find((s) => s.id === terminalId) : null;
-  const entry = session ? capsuleIndex.get(capsuleIdOf(session)) : null;
-  return entry && typeof entry.projectId === 'string' && entry.projectId ? entry.projectId : groupProjectId;
+  return webProjectIdOfGroup(group);
 }
 
 const webSeenLive = new Set();
@@ -11019,18 +10953,17 @@ function applyWebState(state) {
   }
   if (webTabBtn && stripShownGroupKey) {
     const group = stripGroupsByKey.get(stripShownGroupKey);
-    updateWebTabLabel(webProjectIdForStrip(group), group);
+    updateWebTabLabel(webProjectIdForStrip(group));
   }
   if (typeof state.select === 'string' && state.select) selectWebForProject(state.select);
 }
 
-/** "🌐 Web 4", naming the project when it is not the strip's own (a worker's project). */
-function updateWebTabLabel(projectId, group) {
+/** "🌐 Web 4": the Web Hub of the strip's project, with its open tab count. */
+function updateWebTabLabel(projectId) {
   if (!webTabBtn) return;
   const count = webStateByProject[projectId] ? webStateByProject[projectId].tabCount : 0;
   const name = (projectAppearance.get(projectId) || {}).name || projectId;
-  const foreign = projectId !== webProjectIdOfGroup(group);
-  const text = `🌐 Web${foreign ? ` · ${name}` : ''}${count > 0 ? ` ${count}` : ''}`;
+  const text = `🌐 Web${count > 0 ? ` ${count}` : ''}`;
   if (webTabBtn.textContent !== text) webTabBtn.textContent = text;
   const title = `Web Hub của dự án ${name}${count > 0 ? ` (${count} tab)` : ' (chưa có tab nào)'}`;
   if (webTabBtn.title !== title) webTabBtn.title = title;
@@ -11066,7 +10999,7 @@ function webSlotRect() {
 function selectWebForProject(projectId) {
   if (!api || !api.projectWeb || !tabStripActive) return;
   // The strip shows one project; bring it to the one whose terminal opens pages in `projectId`,
-  // the strip on screen first (a worker's link selects its own project from the Leader's strip).
+  // the strip on screen first.
   const shown = stripGroupsByKey.get(stripShownGroupKey);
   const key = shown && webProjectIdForStrip(shown) === projectId
     ? [stripShownGroupKey, shown]

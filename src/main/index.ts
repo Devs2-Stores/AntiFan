@@ -52,6 +52,7 @@ import { NativeTabHost, collectTabSearchInventory, type SavedTabsDocument, activ
 import { PROJECT_WINDOWS_SAVED_TABS_VERSION, backupSavedTabsBeforeMigration, migrateSavedTabsToProjectWindows } from './browser/saved-tabs-migration';
 import { createTerminalProjectAdopter, type TerminalAdoptionOutcome } from './project/terminal-project-adopter';
 import { LeaderRegistry } from './leader/leader-registry';
+import { createLeaderTabAuthority } from './leader/leader-tab-authority';
 import { isQuitRequestArgv, quitRequestMode, singleInstanceLockExitCode } from './browser/single-instance-lock';
 import { currentDesktop, hiddenDesktopBootAction, relaunchOnInteractiveDesktop } from './browser/interactive-desktop';
 import { describeChildProcessGone, type LiveTabSummary } from './diagnostics/child-process-gone';
@@ -2857,11 +2858,6 @@ export interface BridgeMintResolverDeps {
    * windows could answer, so a mint never lands in whichever window was created first.
    */
   ambientHost(): NativeTabHost;
-  /**
-   * The Leader terminal a worker terminal is recorded under, or undefined when `terminalSessionId`
-   * is no worker. Read live from the Leader registry — the affiliation is derived, never stored here.
-   */
-  leaderOfWorker(terminalSessionId: string): string | undefined;
 }
 
 type ProjectHostReopen =
@@ -2892,23 +2888,6 @@ function reopenFailureDetails(failure: ProjectHostReopen | undefined): Record<st
 }
 
 /**
- * The window of the Leader a worker terminal is recorded under, or undefined when the terminal
- * is no worker, its Leader owns no project key, or that window is not live. Only the HOST moves:
- * the tab keeps the worker's own capsule, project stamp and `createdByTerminalId`, so every
- * scope check (`TERMINAL_FORBIDDEN`, project/capsule affiliation, worker-tab reaping) still
- * derives from the worker terminal that minted the attachment — the Leader window only
- * displays the tab. A Leader window that is gone falls back to the worker's own window: a
- * mint never reopens a window on the Leader's behalf.
- */
-function leaderWindowHost(deps: BridgeMintResolverDeps, workerId: string): NativeTabHost | undefined {
-  const leaderId = deps.leaderOfWorker(workerId);
-  if (!leaderId) return undefined;
-  const leaderOwnerKey = deps.sessionOwnerKey(leaderId);
-  if (!leaderOwnerKey || parseOwnerKey(leaderOwnerKey).kind !== 'project') return undefined;
-  return deps.hostForOwnerKey(leaderOwnerKey) ?? undefined;
-}
-
-/**
  * Build the bridge's mint-host resolver: where an agent tab mint lands. Routing
  * rules, in order:
  *
@@ -2922,9 +2901,7 @@ function leaderWindowHost(deps: BridgeMintResolverDeps, workerId: string): Nativ
  *   say why). Malformed owner keys and project claims with no owning window refuse
  *   rather than borrowing the ambient window — the incident anchor that landed in
  *   another project's window and died with it. A terminal that names no project
- *   (an agent-held one) answers on the ambient window. A terminal recorded as a
- *   worker of a Leader whose project window is live mints on THAT window instead
- *   (see `leaderWindowHost`): the tab surfaces with the Leader, scope unchanged.
+ *   (an agent-held one) answers on the ambient window.
  * - `projectId` → the validated claim mints on that project's window (reopened once
  *   when closed) and refuses typed when it cannot be reopened.
  * - No claim → the ambient window, which refuses `TARGET_REQUIRED` when it is
@@ -2961,8 +2938,7 @@ export function createBridgeMintHostResolver(deps: BridgeMintResolverDeps): Brid
       }
       // Only a project claim names a window to mint on: the Terminal Manager hosts no
       // browser tabs, and an agent-held terminal's key names no window at all.
-      let host: NativeTabHost | undefined = leaderWindowHost(deps, opts.terminalSessionId)
-        ?? (claimedProjectId && ownerKeyValue ? deps.hostForOwnerKey(ownerKeyValue) ?? undefined : undefined);
+      let host: NativeTabHost | undefined = claimedProjectId && ownerKeyValue ? deps.hostForOwnerKey(ownerKeyValue) ?? undefined : undefined;
       // A project whose window is gone while one of its terminals is alive and asking for a
       // tab: reopen that window (unfocused) once instead of refusing a request the project
       // itself made. Admission lives in the dependency, never here.
@@ -5012,6 +4988,21 @@ async function createWindow(): Promise<void> {
   const measuredTabAffiliation = (tabId: string): { projectId?: string; workspaceId?: string; capsuleId?: string } | undefined =>
     tabAmbient.measuredTabAffiliation(tabId);
 
+  // A Leader has full authority over the web tabs of the projects its workers live in, as it has over
+  // their terminals: a worker-owned tab or any tab measuring into a worker's project is its to drive.
+  const leaderTabAuthority = createLeaderTabAuthority({
+    isLeader: (terminalId) => LeaderRegistry.getInstance().isLeader(terminalId),
+    workersOf: (leaderId) => LeaderRegistry.getInstance().workersOf(leaderId),
+    tabOwnerTerminals: (tabId) => tabAuthorities.hostForTab(tabId)?.getTerminalsOwningTab(tabId) ?? [],
+    tabProjectId: (tabId) => measuredTabAffiliation(tabId)?.projectId,
+    terminalProjectId: (terminalId) => {
+      const ownerKey = terminalManager.sessionOwnerKey(terminalId);
+      if (typeof ownerKey === 'string' && ownerKey.startsWith('project:')) return ownerKey.slice('project:'.length) || undefined;
+      const capsuleId = terminalManager.sessionCapsuleId(terminalId);
+      return capsuleId ? capsuleManager?.list().find((c) => c.id === capsuleId)?.projectId : undefined;
+    },
+  });
+
   controlPlane = new ControlPlaneRuntime({
     projectId,
     workspaceId,
@@ -5046,7 +5037,9 @@ async function createWindow(): Promise<void> {
     },
     getDocumentGeneration: (tabId) => hostForTabOrDegrade(tabId, 'controlPlane.getDocumentGeneration')?.getDocumentGeneration(tabId) ?? 1,
     getOpenJsDialog: (tabId) => hostForTabOrDegrade(tabId, 'controlPlane.getOpenJsDialog')?.getOpenJsDialog(tabId),
-    isTabAllowed: (primaryTabId, requestedTabId) => (hostForTabOrDegrade(primaryTabId, 'controlPlane.isTabAllowed')?.isTabAllowedForPrimary(primaryTabId, requestedTabId) ?? false),
+    isTabAllowed: (primaryTabId, requestedTabId) =>
+      (hostForTabOrDegrade(primaryTabId, 'controlPlane.isTabAllowed')?.isTabAllowedForPrimary(primaryTabId, requestedTabId) ?? false)
+      || leaderTabAuthority.leaderDrivesViaPrimary(primaryTabId, requestedTabId),
     describeTabOwnership: (boundTabId, targetTabId) => hostForTabOrDegrade(boundTabId, 'controlPlane.describeTabOwnership')?.describeTabOwnership(boundTabId, targetTabId),
     listUsableTabs: (boundTabId) => listUsableTabsForSession(boundTabId, {
       sourceForTab: (id) => {
@@ -5055,7 +5048,7 @@ async function createWindow(): Promise<void> {
         return {
           managedTabIds: (bound) => host.getManagedTabIdsForBoundTab(bound),
           isLive: (tabId) => host.hasTab(tabId),
-          isAllowed: (bound, tabId) => host.isTabAllowedForPrimary(bound, tabId),
+          isAllowed: (bound, tabId) => host.isTabAllowedForPrimary(bound, tabId) || leaderTabAuthority.leaderDrivesViaPrimary(bound, tabId),
           urlOf: (tabId) => host.getTabUrl(tabId),
         };
       },
@@ -5115,6 +5108,7 @@ async function createWindow(): Promise<void> {
     // A bound tab that provably belongs to another project than the attachment is refused with
     // POLICY_DENIED, so the runtime gates on the same measured affiliation the browser port uses.
     resolveTabAffiliation: measuredTabAffiliation,
+    leaderDrivesTab: leaderTabAuthority.leaderDrivesTab,
     // A terminal with no project is given one once, from the folder its shell runs in, before
     // the control plane measures it; see `adoptTerminalProject`.
     adoptTerminalProject,
@@ -5344,7 +5338,9 @@ async function createWindow(): Promise<void> {
       if (!tabId) return;
       tabAuthorities.hostForTab(tabId)?.noteAgentTabActivity(tabId);
     },
-    isTabAllowed: (primaryOrBoundTabId, requestedTabId) => (hostForTabOrDegrade(primaryOrBoundTabId, 'port.isTabAllowed')?.isTabAllowedForPrimary(primaryOrBoundTabId, requestedTabId) ?? false),
+    isTabAllowed: (primaryOrBoundTabId, requestedTabId) =>
+      (hostForTabOrDegrade(primaryOrBoundTabId, 'port.isTabAllowed')?.isTabAllowedForPrimary(primaryOrBoundTabId, requestedTabId) ?? false)
+      || leaderTabAuthority.leaderDrivesViaPrimary(primaryOrBoundTabId, requestedTabId),
     describeTabOwnership: (boundTabId, targetTabId) => hostForTabOrDegrade(boundTabId, 'port.describeTabOwnership')?.describeTabOwnership(boundTabId, targetTabId),
     isTabSplit: (tabId) => hostForTabOrDegrade(tabId, 'port.isTabSplit')?.isTabSplit(tabId),
     getTabList: () => tabAuthorities.hosts().flatMap((h) => h.getTabList()),
@@ -5386,6 +5382,7 @@ async function createWindow(): Promise<void> {
       }
     },
     resolveTabAffiliation: measuredTabAffiliation,
+    leaderDrivesTab: leaderTabAuthority.leaderDrivesTab,
     createTab: (url, activate = false, options) => {
       // `anchorTabId` selects the window and `projectId` picks the project a window-less call lands on;
       // an anchored creation also forwards `projectId` so a hub window stamps the capsule's project
@@ -5779,7 +5776,6 @@ async function createWindow(): Promise<void> {
         return host;
       },
       ambientHost: () => ambientHostOrThrow(),
-      leaderOfWorker: (terminalSessionId) => LeaderRegistry.getInstance().workerOf(terminalSessionId)?.leaderId,
     }));
     // Direct-RPC tab ops (switch/close/getDOM/capture/evalJS/navigate/reload/goBack/
     // goForward) act on the window's host that owns the resolved tab — not the

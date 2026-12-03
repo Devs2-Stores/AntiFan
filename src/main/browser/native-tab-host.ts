@@ -14367,6 +14367,28 @@ export class NativeTabHost extends EventEmitter {
     return this.getManagedTabIdsForBoundTab(boundTabIdOrTerminalId);
   }
 
+  /**
+   * Terminals that own a tab: the one that created it, the one it is filed under, and every terminal
+   * whose agent affinity holds it. Ids only; the Leader tab authority reads it to tell a worker's tab.
+   */
+  public getTerminalsOwningTab(tabId: string): string[] {
+    const id = tabId ? this.resolveTargetTabId(tabId) : undefined;
+    if (!id) return [];
+    const owners = new Set<string>();
+    const tab = this.tabs?.get(id);
+    const created = tab?.createdByTerminalId?.trim();
+    if (created) owners.add(created);
+    const filed = tab?.state?.terminalSessionId;
+    if (typeof filed === 'string' && filed.trim() && filed !== 'auto') owners.add(filed.trim());
+    for (const [key, entry] of this.terminalAgentAffinity?.entries() ?? []) {
+      if (entry.closedAt) continue;
+      if (entry.primaryTabId !== id && !entry.managedTabIds?.has(id)) continue;
+      const separator = key.lastIndexOf('@');
+      owners.add(separator > 0 ? key.slice(0, separator) : key);
+    }
+    return Array.from(owners);
+  }
+
   public isTabAllowedForPrimary(primaryTabId: string, requestedTabId: string): boolean {
     if (!primaryTabId || !requestedTabId) return false;
     const pId = this.resolveTargetTabId(primaryTabId);

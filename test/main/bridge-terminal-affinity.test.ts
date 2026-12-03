@@ -56,8 +56,6 @@ function makeResolver(opts: {
   reopenable?: Record<string, NativeTabHost>;
   reopenThrows?: Record<string, string>;
   ambient?: NativeTabHost | CapabilityError;
-  /** worker terminal id -> the Leader terminal it is recorded under. */
-  workers?: Record<string, string>;
 }) {
   const hosts = opts.hosts ?? {};
   const state = { reopens: [] as string[], ambientAsks: 0 };
@@ -83,7 +81,6 @@ function makeResolver(opts: {
       if (ambient instanceof CapabilityError) throw ambient;
       return ambient;
     },
-    leaderOfWorker: (id) => (opts.workers ?? {})[id],
   };
   return { resolve: createBridgeMintHostResolver(deps), hosts, state };
 }
@@ -255,70 +252,6 @@ describe('bridge mint resolver — terminal arm', () => {
     const out = await resolve({ terminalSessionId: 'term-live' });
     assert.equal(out?.host, projectHost);
     assert.deepEqual(state.reopens, []);
-  });
-
-  describe('worker of a Leader', () => {
-    const leaderHost = fakeHost('leader-window');
-
-    it('mints on the Leader window while keeping the worker\'s own capsule and project stamp', async () => {
-      const { resolve, state } = makeResolver({
-        hosts: { 'project:p-leader': leaderHost, 'project:p-work': projectHost },
-        ownerKeys: { 'leader-1': 'project:p-leader', 'worker-1': 'project:p-work' },
-        workers: { 'worker-1': 'leader-1' },
-        projectCapsules: { 'p-work': 'capsule-work' },
-        capsuleProjects: { 'capsule-work': 'p-work' },
-      });
-      const out = await resolve({ terminalSessionId: 'worker-1' });
-      assert.equal(out?.host, leaderHost);
-      assert.equal(out?.capsuleId, 'capsule-work', 'the tab must keep the worker\'s own capsule');
-      assert.equal(out?.projectId, 'p-work', 'the tab must keep the worker\'s own project stamp');
-      assert.deepEqual(state.reopens, []);
-    });
-
-    it('does not need the worker\'s own window to be live', async () => {
-      const { resolve, state } = makeResolver({
-        hosts: { 'project:p-leader': leaderHost },
-        ownerKeys: { 'leader-1': 'project:p-leader', 'worker-1': 'project:p-work' },
-        workers: { 'worker-1': 'leader-1' },
-        projectCapsules: { 'p-work': 'capsule-work' },
-      });
-      const out = await resolve({ terminalSessionId: 'worker-1' });
-      assert.equal(out?.host, leaderHost);
-      assert.deepEqual(state.reopens, [], 'a worker mint reopened its own window although the Leader window was live');
-    });
-
-    it('leaves the Leader\'s own mint on its own window', async () => {
-      const { resolve } = makeResolver({
-        hosts: { 'project:p-leader': leaderHost },
-        ownerKeys: { 'leader-1': 'project:p-leader' },
-        workers: {},
-      });
-      const out = await resolve({ terminalSessionId: 'leader-1' });
-      assert.equal(out?.host, leaderHost);
-    });
-
-    it('falls back to the worker\'s own window when the Leader window is gone, never reopening the Leader\'s', async () => {
-      const { resolve, state } = makeResolver({
-        hosts: { 'project:p-work': projectHost },
-        ownerKeys: { 'leader-1': 'project:p-leader', 'worker-1': 'project:p-work' },
-        workers: { 'worker-1': 'leader-1' },
-        projectCapsules: { 'p-work': 'capsule-work' },
-      });
-      const out = await resolve({ terminalSessionId: 'worker-1' });
-      assert.equal(out?.host, projectHost);
-      assert.deepEqual(state.reopens, []);
-    });
-
-    it('falls back when the Leader carries no project key', async () => {
-      const { resolve } = makeResolver({
-        hosts: { 'project:p-work': projectHost },
-        ownerKeys: { 'leader-1': 'unassigned', 'worker-1': 'project:p-work' },
-        workers: { 'worker-1': 'leader-1' },
-        projectCapsules: { 'p-work': 'capsule-work' },
-      });
-      const out = await resolve({ terminalSessionId: 'worker-1' });
-      assert.equal(out?.host, projectHost);
-    });
   });
 
   it('refuses a malformed owner key instead of minting into the ambient window', async () => {

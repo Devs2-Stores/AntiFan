@@ -212,6 +212,11 @@ export interface CapabilityCatalogueOptions {
    * satisfies a same-project leg.
    */
   resolveTabAffiliation?: (tabId: string) => { projectId?: string; workspaceId?: string; capsuleId?: string } | undefined;
+  /**
+   * A Leader terminal drives the tabs of its workers' projects (web authority matching its terminal
+   * authority over them). Answers whether `terminalSessionId` is a Leader that owns `tabId` that way.
+   */
+  leaderDrivesTab?: (terminalSessionId: string, tabId: string) => boolean;
   resolveTabId?: (tabIdOrIdentifier: string) => string | undefined;
   /**
    * Live user-issued share grant of a tab, consulted only by the explicit-retarget check.
@@ -309,6 +314,16 @@ export class CapabilityCatalogue {
     return false;
   }
 
+  /** True when `terminalSessionId` is a Leader driving `tabId`; false when unwired or on any probe error. */
+  leaderDrivesTabForOrigin(terminalSessionId: string | undefined, tabId: string): boolean {
+    if (!terminalSessionId || !this.options.leaderDrivesTab) return false;
+    try {
+      return this.options.leaderDrivesTab(terminalSessionId, tabId) === true;
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * Explicit-retarget authority check: the requested tab is acceptable when the
    * session owns it OR it measures into the attachment's own project/workspace.
@@ -321,9 +336,10 @@ export class CapabilityCatalogue {
   isTabAllowedForRetarget(
     boundTabId: string,
     requestedTabId: string,
-    authorityScope: { projectId?: string; workspaceId?: string }
+    authorityScope: { projectId?: string; workspaceId?: string; originTerminalSessionId?: string }
   ): boolean {
     if (this.isTabAllowed(boundTabId, requestedTabId)) return true;
+    if (this.leaderDrivesTabForOrigin(authorityScope.originTerminalSessionId, requestedTabId)) return true;
     if (!this.options.resolveTabAffiliation || !authorityScope.projectId || !authorityScope.workspaceId) return false;
     try {
       const requested = this.options.resolveTabAffiliation(requestedTabId);
@@ -938,7 +954,9 @@ export class CapabilityCatalogue {
           // A tab this attachment created stays within its authority after a rebind moved the
           // binding outside the session pool; every other tab still needs the pool relation.
           const callerAttachmentId = (context as Partial<AuthenticatedCapabilityContext>).attachmentId;
-          const createdByCaller = Boolean(callerAttachmentId) && this.tabLedger.owns(callerAttachmentId as string, canonicalId);
+          const callerOrigin = (context as Partial<AuthenticatedCapabilityContext>).originTerminalSessionId;
+          const createdByCaller = (Boolean(callerAttachmentId) && this.tabLedger.owns(callerAttachmentId as string, canonicalId))
+            || this.leaderDrivesTabForOrigin(callerOrigin, canonicalId);
           const isAllowed = createdByCaller || (this.options.isTabAllowed
             ? this.options.isTabAllowed(context.browserTarget.tabId, canonicalId) === true
             : false);
@@ -962,6 +980,7 @@ export class CapabilityCatalogue {
                 this.isTabAllowedForRetarget(context.browserTarget.tabId, canonicalId, {
                   projectId: authoritativeWs.projectId,
                   workspaceId: authoritativeWs.id,
+                  originTerminalSessionId: callerOrigin,
                 });
               if (!readOnlyEscalation) {
                 if (isMobileSibling(reqTabId, boundTabId) || isMobileSibling(canonicalId, boundTabId)) {

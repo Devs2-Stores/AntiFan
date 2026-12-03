@@ -424,6 +424,8 @@ export interface BrowserHostPort {
   createTab?(url?: string, activate?: boolean, options?: { capsuleId?: string; userAgentMode?: BrowserSessionUserAgentMode; ephemeral?: boolean; cookieJar?: string; devicePresetId?: string; mobile?: boolean; anchorTabId?: string; plane?: 'user' | 'agent'; projectId?: string; createdByTerminalId?: string }): string;
   /** The capsule and project/workspace a tab was created in, or undefined when no capsule owns it. */
   resolveTabAffiliation?(tabId: string): { projectId?: string; workspaceId?: string; capsuleId?: string } | undefined;
+  /** A Leader terminal's web authority over its workers' projects: true when `terminalSessionId` is a Leader that owns `tabId` that way. */
+  leaderDrivesTab?(terminalSessionId: string, tabId: string): boolean;
   /** The live, user-issued share grant of a tab, if any; consulted only by explicit rebind. */
   getTabShareGrant?(tabId: string): { projectId: string; expiresAt: number; measured?: { projectId?: string; workspaceId?: string } } | undefined;
   resolveTabWorkspace?(tabId?: string, tabUrl?: string): string;
@@ -3049,7 +3051,7 @@ export class BrowserControlPort {
    * contains the text (case-insensitive), `limit` caps how many come back, and `fields` projects
    * each row to the named columns (`id` is always kept so a row stays addressable).
    */
-  listTabs(context: { target?: BrowserTarget; scope?: 'project' | 'session' | 'global'; affiliatedOnly?: boolean; projectId?: string; authenticatedProjectId?: string; authenticatedWorkspaceId?: string; fields?: string[]; limit?: number; urlContains?: string }): unknown[] {
+  listTabs(context: { target?: BrowserTarget; scope?: 'project' | 'session' | 'global'; affiliatedOnly?: boolean; projectId?: string; authenticatedProjectId?: string; authenticatedWorkspaceId?: string; originTerminalSessionId?: string; fields?: string[]; limit?: number; urlContains?: string }): unknown[] {
     const { fields, limit, urlContains } = context;
     if (fields !== undefined) {
       if (!Array.isArray(fields) || fields.some((f) => typeof f !== 'string' || !f.trim())) {
@@ -3079,7 +3081,7 @@ export class BrowserControlPort {
     return rows;
   }
 
-  private listTabRows(context: { target?: BrowserTarget; scope?: 'project' | 'session' | 'global'; affiliatedOnly?: boolean; projectId?: string; authenticatedProjectId?: string; authenticatedWorkspaceId?: string }): unknown[] {
+  private listTabRows(context: { target?: BrowserTarget; scope?: 'project' | 'session' | 'global'; affiliatedOnly?: boolean; projectId?: string; authenticatedProjectId?: string; authenticatedWorkspaceId?: string; originTerminalSessionId?: string }): unknown[] {
     if (context.target) assertTarget(context.target);
     const boundTabId = context.target?.tabId;
     // The authenticated scope is forwarded on the dispatch context, so a session
@@ -3103,8 +3105,13 @@ export class BrowserControlPort {
     // affiliation), everything else by measured project+workspace. A host without
     // resolveTabAffiliation cannot measure, so unowned rows report false rather
     // than an affiliation nobody verified.
+    const leaderDrives = (tabId: string): boolean => {
+      const origin = context.originTerminalSessionId;
+      if (!origin || !this.host.leaderDrivesTab) return false;
+      try { return this.host.leaderDrivesTab(origin, tabId) === true; } catch { return false; }
+    };
     const affiliatedOf = (tab: { id: string }): boolean => {
-      if (ownedIds.has(tab.id)) return true;
+      if (ownedIds.has(tab.id) || leaderDrives(tab.id)) return true;
       if (!this.host.resolveTabAffiliation || !scopeProjectId || !scopeWorkspaceId) return false;
       const aff = this.host.resolveTabAffiliation(tab.id);
       return aff?.projectId === scopeProjectId && aff?.workspaceId === scopeWorkspaceId;
@@ -3125,7 +3132,7 @@ export class BrowserControlPort {
       // foreign rows (rebind and every other gate still enforce scope).
       const strip = (this.host.getTabList() || []).filter(isTabRecord);
       const inScope = (tab: { id: string }) => {
-        if (ownedIds.has(tab.id)) return true;
+        if (ownedIds.has(tab.id) || leaderDrives(tab.id)) return true;
         if (!this.host.resolveTabAffiliation) return false;
         if (scopeProjectId && scopeWorkspaceId) {
           const aff = this.host.resolveTabAffiliation(tab.id);
@@ -3209,7 +3216,7 @@ export class BrowserControlPort {
   getTab(
     target: BrowserTarget | undefined,
     requestedTabId: string | undefined,
-    context?: { projectId?: string; authenticatedProjectId?: string; authenticatedWorkspaceId?: string }
+    context?: { projectId?: string; authenticatedProjectId?: string; authenticatedWorkspaceId?: string; originTerminalSessionId?: string }
   ): Record<string, unknown> {
     if (target) assertTarget(target);
     this.assertProjectSelectorWithinScope(context?.projectId, target, context?.authenticatedProjectId);
@@ -3225,7 +3232,10 @@ export class BrowserControlPort {
     if (boundTabId) ownedIds.add(boundTabId);
     // Same measure listTabs applies to strip rows: session ownership always
     // qualifies, capsule rows need the authenticated project+workspace.
-    const inScope = ownedIds.has(tabId) || (
+    const leaderDrivesRequested = Boolean(context?.originTerminalSessionId) && Boolean(this.host.leaderDrivesTab) && (() => {
+      try { return this.host.leaderDrivesTab!(context!.originTerminalSessionId as string, tabId) === true; } catch { return false; }
+    })();
+    const inScope = ownedIds.has(tabId) || leaderDrivesRequested || (
       Boolean(this.host.resolveTabAffiliation) &&
       Boolean(scopeProjectId) &&
       Boolean(scopeWorkspaceId) &&

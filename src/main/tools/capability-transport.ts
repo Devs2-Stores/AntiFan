@@ -1218,6 +1218,7 @@ export class CapabilityTransportAdapter {
               ? this.catalogue.isTabAllowedForRetarget(authorityTabId, resolvedRequested, {
                   projectId: authContext.projectId,
                   workspaceId: authContext.workspaceId,
+                  originTerminalSessionId: authContext.originTerminalSessionId,
                 }) === true
               : false);
           if (!allowed) {
@@ -1278,6 +1279,7 @@ export class CapabilityTransportAdapter {
         if (anchorTabId !== authorityTabId && !this.catalogue.isTabAllowedForRetarget(authorityTabId || '', anchorTabId, {
           projectId: authContext.projectId,
           workspaceId: authContext.workspaceId,
+          originTerminalSessionId: authContext.originTerminalSessionId,
         })) {
           const failoverId = authorityTabId ? this.catalogue.resolveFailoverTabId(authorityTabId) : undefined;
           throw new CapabilityError(

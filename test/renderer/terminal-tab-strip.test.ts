@@ -154,18 +154,17 @@ describe('Renderer terminal tab strip', () => {
     assert.deepStrictEqual(stripIds(harness), ['a1']);
   });
 
-  it('files a worker tab under its Leader\'s project', async () => {
+  it('files a worker tab under its own project, not its Leader\'s', async () => {
     const harness = await loadManager();
     seed(harness, [
       { id: 'L1', name: 'Leader', state: 'running', leader: true, ...project('pa', 'alpha') },
       { id: 'b1', name: 'B1', state: 'running', ...project('pb', 'beta') },
-      // The worker's own folder names another project; Main stamps who drives it.
       { id: 'W1', name: 'Worker', state: 'running', workerOf: 'L1', ...project('pb', 'beta') },
     ], 'L1');
 
-    assert.deepStrictEqual(stripIds(harness), ['L1', 'W1'], 'the worker is a tab of its Leader\'s project');
-    assert.strictEqual(header(harness, 'project:pa').getAttribute('data-tab-count'), '2');
-    assert.strictEqual(header(harness, 'project:pb').getAttribute('data-tab-count'), '1');
+    assert.deepStrictEqual(stripIds(harness), ['L1'], 'the Leader\'s strip holds only its own tabs');
+    assert.strictEqual(header(harness, 'project:pa').getAttribute('data-tab-count'), '1');
+    assert.strictEqual(header(harness, 'project:pb').getAttribute('data-tab-count'), '2');
   });
 
   it('keeps the project on screen while the active id belongs to no drawn tab', async () => {

@@ -105,6 +105,12 @@ export interface ControlPlaneRuntimeOptions {
    */
   resolveTabAffiliation?: (tabId: string) => { projectId?: string; workspaceId?: string; capsuleId?: string } | undefined;
   /**
+   * A Leader terminal drives the tabs of its workers' projects: true when `terminalSessionId` is a
+   * Leader that owns `tabId` that way. Lifts the foreign-project refusal for that Leader's own
+   * attachments and gives the catalogue the same authority, matching its terminal authority.
+   */
+  leaderDrivesTab?: (terminalSessionId: string, tabId: string) => boolean;
+  /**
    * Artifact capacity overrides (root is always owned by the runtime). Populated ONLY by explicit
    * canary/benchmark startup configuration; production leaves it undefined so the default limits stand.
    */
@@ -254,6 +260,7 @@ export class ControlPlaneRuntime {
       listUsableTabs: options.listUsableTabs,
       isTabSplit: options.isTabSplit,
       resolveTabAffiliation: options.resolveTabAffiliation,
+      leaderDrivesTab: options.leaderDrivesTab,
       resolveTabId: options.resolveTabId,
       resolveFailoverTabId: options.resolveFailoverTabId,
       describeClosedTab: options.describeClosedTab,
@@ -286,6 +293,7 @@ export class ControlPlaneRuntime {
       return scope.kind === 'measured' ? { projectId: scope.projectId, workspaceId: scope.workspaceId } : undefined;
     });
     this.runs.attachments.setTabAffiliationResolver(this.resolveTabAffiliationOption);
+    this.runs.attachments.setLeaderTabAuthority(options.leaderDrivesTab);
     this.themeTransactions = new ThemeTransactionRegistry(
       { projectId: options.projectId, workspaceId: options.workspaceId, runtimeId: this.leaseState.runtimeId },
       this.files,

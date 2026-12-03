@@ -227,6 +227,8 @@ export class AttachmentRegistry {
    * refuses (terminal-origin authority is never trusted unmeasured).
    */
   private resolveTerminalProjectScope?: TerminalProjectScopeResolver;
+  /** A Leader terminal drives the tabs of its workers' projects: such a tab is never foreign to its attachment. */
+  private leaderDrivesTab?: (terminalSessionId: string, tabId: string) => boolean;
   /**
    * Measured capsule affiliation of a tab. Used to refuse a terminal-origin
    * attachment whose bound tab provably belongs to a different project than the
@@ -1216,7 +1218,7 @@ export class AttachmentRegistry {
         }
       );
     }
-    if (tabId && this.resolveTabAffiliation) {
+    if (tabId && this.resolveTabAffiliation && !this.leaderDrivesTab?.(record.originTerminalSessionId, tabId)) {
       const affiliation = this.resolveTabAffiliation(tabId);
       if (affiliation?.projectId && affiliation.projectId !== record.projectId) {
         throw new CapabilityError(
@@ -1629,7 +1631,8 @@ export class AttachmentRegistry {
       console.warn(`[AttachmentRegistry] updateAttachmentTab: CAS tabId mismatch for ${attachmentId} (expected ${casOptions.expectedTabId}, bound ${record.tabId})`);
       return null;
     }
-    const affiliation = this.resolveTabAffiliation?.(tabId);
+    const leaderDrives = Boolean(record.originTerminalSessionId) && this.leaderDrivesTab?.(record.originTerminalSessionId as string, tabId) === true;
+    const affiliation = leaderDrives ? undefined : this.resolveTabAffiliation?.(tabId);
     if (affiliation?.projectId && affiliation.projectId !== record.projectId) {
       throw new CapabilityError('PROJECT_MISMATCH', 'Rebinding cannot grant authority over a foreign project', {
         attachmentId,
@@ -2071,6 +2074,11 @@ export class AttachmentRegistry {
     resolver?: (tabId: string) => { projectId?: string; workspaceId?: string; capsuleId?: string } | undefined
   ): void {
     this.resolveTabAffiliation = resolver;
+  }
+
+  /** Bind the Leader tab-authority probe; see `createLeaderTabAuthority`. */
+  setLeaderTabAuthority(probe?: (terminalSessionId: string, tabId: string) => boolean): void {
+    this.leaderDrivesTab = probe;
   }
 
   /**

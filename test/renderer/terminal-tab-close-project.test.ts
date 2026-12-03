@@ -34,6 +34,7 @@ async function setup(list: Row[], active: string): Promise<{ harness: Standalone
   await flush();
   harness.api.listProjects = async () => ({ candidates: [], stored: [
     { projectId: 'pa', name: 'ALPHA', workspacePath: 'E:\Work\alpha', status: 'LIVE' },
+    { projectId: 'pb', name: 'BETA', workspacePath: 'E:\Work\beta', status: 'LIVE' },
   ] });
   await harness.read<() => Promise<boolean>>('ensureProjectAppearance')();
   const switched: string[] = [];
@@ -72,36 +73,37 @@ const shownGroup = (h: StandaloneHarness): string => h.read<string>('stripShownG
 const base = (): Row[] => [
   { id: 'z1', name: 'Z1', state: 'running', ...project('pz', 'zeta') },
   { id: 'L1', name: 'Leader', state: 'running', leader: true, ...project('pd', 'devs2') },
-  { id: 'W1', name: 'sf-images', state: 'running', workerOf: 'L1', ...project('pb', 'beta') },
   { id: 'L2', name: 'Other', state: 'running', ...project('pd', 'devs2') },
+  { id: 'W1', name: 'sf-images', state: 'running', workerOf: 'L1', ...project('pb', 'beta') },
 ];
 
 describe('Closing a terminal tab keeps the project', () => {
   it('closing an inactive tab changes neither project nor active tab', async () => {
     const { harness, closed } = await setup(base(), 'L1');
-    await closeTab(harness, 'W1');
-    assert.deepStrictEqual(closed, ['W1']);
+    await closeTab(harness, 'L2');
+    assert.deepStrictEqual(closed, ['L2']);
     assert.strictEqual(harness.getActiveId(), 'L1');
     assert.strictEqual(shownGroup(harness), 'project:pd');
-    assert.deepStrictEqual(stripIds(harness), ['L1', 'L2']);
+    assert.deepStrictEqual(stripIds(harness), ['L1']);
   });
 
   it('closing the active tab selects a neighbour of the same project, not the first session overall', async () => {
     const { harness, switched } = await setup(base(), 'L1');
     await closeTab(harness, 'L1');
-    assert.deepStrictEqual(switched, ['L2'], 'successor is chosen inside the group, skipping the Leader\'s own worker');
+    assert.deepStrictEqual(switched, ['L2'], 'successor is chosen inside the group');
     assert.strictEqual(harness.getActiveId(), 'L2');
     assert.strictEqual(shownGroup(harness), 'project:pd');
     assert.deepStrictEqual(stripIds(harness), ['L2']);
   });
 
-  it('closing a worker whose capsule belongs to another project stays in the Leader\'s project', async () => {
-    const { harness, switched } = await setup(base(), 'W1');
+  it('a worker lives in its own project: closing it stays there, not in the Leader\'s', async () => {
+    const { harness, closed } = await setup(base(), 'W1');
+    assert.strictEqual(shownGroup(harness), 'project:pb');
+    assert.deepStrictEqual(stripIds(harness), ['W1']);
     await closeTab(harness, 'W1');
-    assert.deepStrictEqual(switched, ['L2']);
-    assert.strictEqual(harness.getActiveId(), 'L2');
-    assert.strictEqual(shownGroup(harness), 'project:pd');
-    assert.deepStrictEqual(stripIds(harness), ['L1', 'L2']);
+    assert.deepStrictEqual(closed, ['W1']);
+    assert.strictEqual(shownGroup(harness), 'project:pb', 'the worker project is not abandoned for the Leader\'s');
+    assert.deepStrictEqual(stripIds(harness), []);
   });
 
   it('closing the last tab of a project keeps that project shown, empty', async () => {

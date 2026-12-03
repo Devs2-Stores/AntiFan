@@ -1718,6 +1718,9 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
       // inside the browser target — a bindingless or stale target keeps it.
       authenticatedProjectId: context.projectId,
       authenticatedWorkspaceId: context.workspaceId,
+      ...((context as Partial<AuthenticatedCapabilityContext>).originTerminalSessionId
+        ? { originTerminalSessionId: (context as Partial<AuthenticatedCapabilityContext>).originTerminalSessionId }
+        : {}),
       ...filters,
       fields: knownFields.length > 0 ? knownFields : undefined,
     });
@@ -4319,6 +4322,9 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
       projectId: typeof params?.projectId === 'string' ? params.projectId : undefined,
       authenticatedProjectId: context.projectId,
       authenticatedWorkspaceId: context.workspaceId,
+      ...((context as Partial<AuthenticatedCapabilityContext>).originTerminalSessionId
+        ? { originTerminalSessionId: (context as Partial<AuthenticatedCapabilityContext>).originTerminalSessionId }
+        : {}),
     }),
   });
   catalogue.register({
