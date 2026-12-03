@@ -169,6 +169,9 @@ const api = {
     ipcRenderer.invoke(TERMINAL_CHANNELS.LEADER_SET, { sessionId, leader }),
   // The Worker board's job rows per Leader id (read-only; Main reads the Leader job ledger).
   getLeaderJobs: (): Promise<Record<string, unknown[]>> => ipcRenderer.invoke(TERMINAL_CHANNELS.LEADER_JOBS),
+  // Restart the app in place (force): Main confirms with the owner, relaunches, then force-quits.
+  restartAntiFan: (): Promise<{ ok: boolean; cancelled?: boolean; restarting?: boolean }> =>
+    ipcRenderer.invoke(TERMINAL_CHANNELS.APP_RESTART_FORCE),
   // Local Automation Runner IPC surface (Terminal Manager "Automations" tab).
   automationList: (query?: { enabled?: boolean }) =>
     ipcRenderer.invoke(AUTOMATION_CHANNELS.LIST, query),

@@ -1404,6 +1404,8 @@ export class NativeTabHost extends EventEmitter {
   private windowWorkspaceAffiliation: WindowWorkspaceAffiliation | null = null;
   /** See `setOpenTerminalManagerHandler`. */
   private openTerminalManagerHandler: (() => void) | null = null;
+  /** See `setAppRestartHandler`. */
+  private appRestartHandler: (() => Promise<{ ok: boolean; cancelled?: boolean; restarting?: boolean }>) | null = null;
   /**
    * Canonical folder facts per input path spelling — `folderKey`/`folderLabel` are stamped on
    * every session row of every window's projection, so each realpath the stamping needs is
@@ -4935,6 +4937,12 @@ export class NativeTabHost extends EventEmitter {
     },
   },
   {
+    channel: TERMINAL_CHANNELS.APP_RESTART_FORCE,
+    surface: ['sidebar', 'terminalPopout'],
+    // The owner presses this: Main confirms in a native dialog, then relaunches and force-quits.
+    run: ({ host }) => host.requestAppRestart(),
+  },
+  {
     channel: TERMINAL_CHANNELS.LEADER_JOBS,
     surface: ['sidebar', 'terminalPopout'],
     run: async ({ host }, event) => {
@@ -7607,6 +7615,21 @@ export class NativeTabHost extends EventEmitter {
    */
   public setOpenTerminalManagerHandler(handler: (() => void) | null): void {
     this.openTerminalManagerHandler = typeof handler === 'function' ? handler : null;
+  }
+
+  /**
+   * The owner's own restart path: Main owns the confirmation and the relaunch, so the renderer
+   * only sends the click. Without a handler (tests, a window Main did not wire) the answer is a
+   * refusal rather than a silent no-op.
+   */
+  public setAppRestartHandler(handler: (() => Promise<{ ok: boolean; cancelled?: boolean; restarting?: boolean }>) | null): void {
+    this.appRestartHandler = typeof handler === 'function' ? handler : null;
+  }
+
+  /** See `setAppRestartHandler`. */
+  public requestAppRestart(): Promise<{ ok: boolean; cancelled?: boolean; restarting?: boolean }> {
+    if (!this.appRestartHandler) return Promise.resolve({ ok: false, cancelled: true });
+    return this.appRestartHandler();
   }
 
   /** Ask Main to open (or focus) the Terminal Manager. False when no Main is wired. */

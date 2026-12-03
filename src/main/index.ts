@@ -2483,6 +2483,27 @@ async function ensureProjectWindow(
   // takes the attempt to destroy its window.
   host.setCloseAdmission(closeReservations);
   host.setOpenTerminalManagerHandler(() => { void openSharedTerminalManagerWindow(); });
+  // The header's restart button: the owner's own force restart, confirmed here so one click can
+  // never cut running terminals by accident. `app.relaunch` plus the coordinated force quit is
+  // the in-app twin of the restart script (which refuses to run as a child of the main process,
+  // so the UI cannot reuse it).
+  host.setAppRestartHandler(async () => {
+    const answer = await dialog.showMessageBox(shell.window, {
+      type: 'warning',
+      title: 'Khởi động lại AntiFan',
+      message: 'Khởi động lại AntiFan (--force)?',
+      detail: 'Mọi terminal đang chạy sẽ tắt ngay, không chờ lưu. App tự mở lại với bản build mới nhất trong .compiled.',
+      buttons: ['Restart --force', 'Huỷ'],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true,
+    });
+    if (answer.response !== 0) return { ok: false, cancelled: true };
+    recordLifecycleEvent('app.restart.requested', { surface: 'ui', force: true });
+    app.relaunch();
+    requestApplicationQuit('ui-force-restart', { force: true });
+    return { ok: true, restarting: true };
+  });
   tabAuthorities.register(shell, host);
   recordBenchmark({ surface: 'startup', name: 'tabHostCtor' });
 

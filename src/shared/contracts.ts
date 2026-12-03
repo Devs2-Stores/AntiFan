@@ -819,6 +819,11 @@ export const TERMINAL_CHANNELS = {
    * Worker board. Takes no arguments.
    */
   LEADER_JOBS: 'antifan:terminal:leader-jobs',
+  /**
+   * UI force restart: Main asks the owner in a native dialog, then relaunches the app after a
+   * coordinated `--force` quit. Takes and returns nothing meaningful.
+   */
+  APP_RESTART_FORCE: 'antifan:app:restart-force',
   /** Quick-Look preview of a local file referenced in terminal output. */
   READ_FILE_PREVIEW: 'antifan:terminal:read-file-preview',
   /** Open an Office, PDF or zip file referenced in terminal output with the system's default app. */

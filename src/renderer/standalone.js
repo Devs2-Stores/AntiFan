@@ -11382,6 +11382,19 @@ document.getElementById('btnOpenFolder')?.addEventListener('click', async () => 
   await api?.pickWorkspaceFolder?.(activeId);
 });
 document.getElementById('btnLeaderBoard')?.addEventListener('click', openLeaderBoard);
+// The owner's own force restart. Main confirms in a native dialog; the button stays disabled while
+// Main answers so a double click cannot queue two restarts.
+document.getElementById('btnRestartApp')?.addEventListener('click', async () => {
+  const btn = document.getElementById('btnRestartApp');
+  if (typeof api?.restartAntiFan !== 'function' || btn?.getAttribute('disabled') !== null) return;
+  btn?.setAttribute('disabled', 'disabled');
+  try {
+    const reply = await api.restartAntiFan();
+    if (!reply || reply.ok !== true) btn?.removeAttribute('disabled');
+  } catch {
+    btn?.removeAttribute('disabled');
+  }
+});
 const openNewWin = () => {
   api?.openNewTerminalWindow?.(activeId);
 };
