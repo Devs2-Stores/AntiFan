@@ -124,6 +124,19 @@ describe('reconcileWorkerTabsAfterRestore', () => {
     assert.equal(host.tabs.get('orphan').createdByTerminalId, undefined, 'the dead stamp is cleared so later passes skip it');
     assert.deepEqual(result.reapedTerminalIds, ['terminal-gone']);
   });
+
+  it('writes one summary line per pass so "nothing to reap" is visible in main.log', () => {
+    installManager(fakeTerminalManager(['terminal-live']));
+    const host = createHost([{ id: 'survivor', createdByTerminalId: 'terminal-live' }]);
+    host.reconcileWorkerTabsAfterRestore();
+    const log = fs.readFileSync(path.join(process.env.ANTIFAN_RUNTIME_DIR!, 'logs', 'main.log'), 'utf8');
+    const line = log.split('\n').filter((row) => row.includes('tabhost.workerTabsReconcileChecked')).pop();
+    assert.ok(line, 'a reconcile pass with stamped tabs is recorded');
+    const parsed = JSON.parse(line!) as Record<string, unknown>;
+    assert.equal(parsed.checkedCount, 1);
+    assert.equal(parsed.closedCount, 0);
+    assert.deepEqual(parsed.reapedTerminalIds, []);
+  });
 });
 
 describe('DaemonTerminalProxy.sessionStateReady', () => {

@@ -15010,14 +15010,15 @@ export class NativeTabHost extends EventEmitter {
       reapedTerminalIds.push(terminalId);
       closedCount += result.closed.length;
     }
-    if (reapedTerminalIds.length > 0) {
-      try {
-        recordLifecycleEvent('tabhost.workerTabsReconciled', {
-          terminalIds: reapedTerminalIds,
-          closedCount,
-        });
-      } catch {}
-    }
+    // One summary line per pass that had anything stamped, so "no reap" and "did not run"
+    // are distinguishable in main.log after a boot.
+    try {
+      recordLifecycleEvent('tabhost.workerTabsReconcileChecked', {
+        checkedCount: terminalIds.size,
+        reapedTerminalIds,
+        closedCount,
+      }, { sync: true });
+    } catch {}
     return { reapedTerminalIds };
   }
 
