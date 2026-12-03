@@ -571,58 +571,165 @@ export function getMcpAuditWriteFailures(): number {
   return auditWriteFailures;
 }
 
+interface PreparedAuditWrite {
+  dir: string;
+  filePath: string;
+  line: string;
+}
+
+interface PendingAuditEntry extends PreparedAuditWrite {
+  resolve: () => void;
+}
+
+const pendingAsyncAuditQueue: PendingAuditEntry[] = [];
+let asyncAuditDrainPromise: Promise<void> | null = null;
+
+function prepareMcpAuditWrite(dataRoot: string, event: McpAuditEvent): PreparedAuditWrite | undefined {
+  if (typeof dataRoot !== 'string' || dataRoot.trim().length === 0 || !event || typeof event !== 'object') {
+    return undefined;
+  }
+  const { ts, utcDate } = normalizeAuditTimestamp(event.ts);
+  const sanitizedEvent: McpAuditEvent = {
+    ts,
+    kind: event.kind,
+    ...(typeof event.invocationId === 'string' && event.invocationId.trim()
+      ? { invocationId: event.invocationId.trim() }
+      : {}),
+    ...(typeof event.attachmentId === 'string' && event.attachmentId.trim()
+      ? { attachmentId: event.attachmentId.trim() }
+      : {}),
+    actor: sanitizeActor(event.actor),
+    identity: sanitizeIdentity(event.identity),
+    action: sanitizeAction(event.action),
+    ...(event.approvalId === null
+      ? { approvalId: null }
+      : typeof event.approvalId === 'string' && event.approvalId.trim()
+        ? { approvalId: event.approvalId.trim() }
+        : {}),
+    outcome: event.outcome,
+    ...(event.wouldDeny === true ? { wouldDeny: true } : {}),
+    ...(event.errorCode === null
+      ? { errorCode: null }
+      : typeof event.errorCode === 'string' && event.errorCode.trim()
+        ? { errorCode: sanitizeSafeString(event.errorCode.trim()) }
+        : {}),
+    ...(typeof event.durationMs === 'number' && Number.isFinite(event.durationMs)
+      ? { durationMs: Math.max(0, Math.round(event.durationMs)) }
+      : {}),
+  };
+
+  return {
+    dir: mcpAuditDir(dataRoot),
+    filePath: mcpAuditFilePath(dataRoot, utcDate),
+    line: `${JSON.stringify(sanitizedEvent)}\n`,
+  };
+}
+
+async function ensureAuditDirAsync(dir: string): Promise<void> {
+  if (preparedAuditDirs.has(dir)) return;
+  await fs.promises.mkdir(dir, { recursive: true });
+  if (preparedAuditDirs.size >= MAX_PREPARED_DIR_CACHE) {
+    preparedAuditDirs.clear();
+  }
+  preparedAuditDirs.add(dir);
+}
+
+async function drainAsyncAuditQueue(): Promise<void> {
+  while (pendingAsyncAuditQueue.length > 0) {
+    const first = pendingAsyncAuditQueue[0]!;
+    const batch: PendingAuditEntry[] = [pendingAsyncAuditQueue.shift()!];
+    while (pendingAsyncAuditQueue.length > 0 && pendingAsyncAuditQueue[0]!.filePath === first.filePath) {
+      batch.push(pendingAsyncAuditQueue.shift()!);
+    }
+    const payload = batch.map((entry) => entry.line).join('');
+    try {
+      await ensureAuditDirAsync(first.dir);
+      try {
+        await fs.promises.appendFile(first.filePath, payload, 'utf8');
+      } catch (err: unknown) {
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        if (code === 'ENOENT') {
+          preparedAuditDirs.delete(first.dir);
+          await ensureAuditDirAsync(first.dir);
+          await fs.promises.appendFile(first.filePath, payload, 'utf8');
+        } else {
+          throw err;
+        }
+      }
+    } catch {
+      auditWriteFailures += batch.length;
+    } finally {
+      for (const entry of batch) {
+        entry.resolve();
+      }
+    }
+  }
+}
+
+function scheduleAsyncAuditDrain(): void {
+  if (asyncAuditDrainPromise) return;
+  asyncAuditDrainPromise = Promise.resolve()
+    .then(() => drainAsyncAuditQueue())
+    .finally(() => {
+      asyncAuditDrainPromise = null;
+      if (pendingAsyncAuditQueue.length > 0) {
+        scheduleAsyncAuditDrain();
+      }
+    });
+}
+
+/**
+ * Asynchronously enqueues one sanitized JSONL audit event onto a FIFO ordered batch writer.
+ * Consecutive queued events targeting the same file are coalesced into a single `fs.promises.appendFile`
+ * call without blocking the main/MCP hot path. Never throws or rejects.
+ */
+export function enqueueMcpAuditEvent(dataRoot: string, event: McpAuditEvent): Promise<void> {
+  let prepared: PreparedAuditWrite | undefined;
+  try {
+    prepared = prepareMcpAuditWrite(dataRoot, event);
+  } catch {
+    auditWriteFailures += 1;
+    return Promise.resolve();
+  }
+  if (!prepared) return Promise.resolve();
+
+  return new Promise<void>((resolve) => {
+    pendingAsyncAuditQueue.push({ ...prepared!, resolve });
+    scheduleAsyncAuditDrain();
+  });
+}
+
+/**
+ * Waits until all queued async MCP audit events have been written to disk.
+ */
+export async function flushMcpAuditEvents(): Promise<void> {
+  while (asyncAuditDrainPromise || pendingAsyncAuditQueue.length > 0) {
+    if (asyncAuditDrainPromise) {
+      await asyncAuditDrainPromise;
+    } else {
+      await drainAsyncAuditQueue();
+    }
+  }
+}
+
 /**
  * Synchronously appends one sanitized JSONL line to `<auditDir>/mcp-audit-YYYY-MM-DD.jsonl`
  * using the UTC date of `event.ts`. Never throws; write errors increment the internal failure counter.
  */
 export function appendMcpAuditEvent(dataRoot: string, event: McpAuditEvent): void {
   try {
-    if (typeof dataRoot !== 'string' || dataRoot.trim().length === 0 || !event || typeof event !== 'object') {
-      return;
-    }
-    const { ts, utcDate } = normalizeAuditTimestamp(event.ts);
-    const sanitizedEvent: McpAuditEvent = {
-      ts,
-      kind: event.kind,
-      ...(typeof event.invocationId === 'string' && event.invocationId.trim()
-        ? { invocationId: event.invocationId.trim() }
-        : {}),
-      ...(typeof event.attachmentId === 'string' && event.attachmentId.trim()
-        ? { attachmentId: event.attachmentId.trim() }
-        : {}),
-      actor: sanitizeActor(event.actor),
-      identity: sanitizeIdentity(event.identity),
-      action: sanitizeAction(event.action),
-      ...(event.approvalId === null
-        ? { approvalId: null }
-        : typeof event.approvalId === 'string' && event.approvalId.trim()
-          ? { approvalId: event.approvalId.trim() }
-          : {}),
-      outcome: event.outcome,
-      ...(event.wouldDeny === true ? { wouldDeny: true } : {}),
-      ...(event.errorCode === null
-        ? { errorCode: null }
-        : typeof event.errorCode === 'string' && event.errorCode.trim()
-          ? { errorCode: sanitizeSafeString(event.errorCode.trim()) }
-          : {}),
-      ...(typeof event.durationMs === 'number' && Number.isFinite(event.durationMs)
-        ? { durationMs: Math.max(0, Math.round(event.durationMs)) }
-        : {}),
-    };
+    const prepared = prepareMcpAuditWrite(dataRoot, event);
+    if (!prepared) return;
 
-    const dir = mcpAuditDir(dataRoot);
-    const filePath = mcpAuditFilePath(dataRoot, utcDate);
-    const line = `${JSON.stringify(sanitizedEvent)}\n`;
-
-    ensureAuditDirSync(dir);
+    ensureAuditDirSync(prepared.dir);
     try {
-      fs.appendFileSync(filePath, line, 'utf8');
+      fs.appendFileSync(prepared.filePath, prepared.line, 'utf8');
     } catch (err: unknown) {
       const code = (err as NodeJS.ErrnoException | undefined)?.code;
       if (code === 'ENOENT') {
-        preparedAuditDirs.delete(dir);
-        ensureAuditDirSync(dir);
-        fs.appendFileSync(filePath, line, 'utf8');
+        preparedAuditDirs.delete(prepared.dir);
+        ensureAuditDirSync(prepared.dir);
+        fs.appendFileSync(prepared.filePath, prepared.line, 'utf8');
       } else {
         throw err;
       }

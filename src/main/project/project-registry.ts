@@ -1,9 +1,14 @@
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
   ProjectRecord,
   WorkspaceRecord,
+  ProjectShopBinding,
   CONTROL_PLANE_DEFAULT_PROJECT_ID,
+  isControlPlaneId,
   makeControlPlaneId,
+  parseShopId,
+  sanitizeProjectShopBinding,
   validateControlPlaneId,
 } from '../../shared/control-plane-contracts';
 import type { ProjectAppearance, ProjectAppearancePatch } from './project-preferences';
@@ -15,10 +20,259 @@ export interface ProjectAppearanceStore {
   remove(projectId: string): boolean;
 }
 
+export const PROJECT_SHOP_BINDINGS_FILE = 'project-shop-bindings.json';
+export const PROJECT_SHOP_BINDINGS_MAX_PROJECTS = 512;
+
+export interface ProjectShopBindingStorePort {
+  get(projectId: string): ProjectShopBinding[];
+  set(projectId: string, binding: ProjectShopBinding): ProjectShopBinding | undefined;
+  remove(projectId: string, shopId: string): boolean;
+  listAll(): Record<string, ProjectShopBinding[]>;
+}
+
+interface StoredShopBindingsFile {
+  version: 1;
+  projects: Record<string, ProjectShopBinding[]>;
+  updatedAt?: number;
+}
+
+function sleepSyncMs(ms: number): void {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {}
+}
+
+function cloneShopBinding(binding: ProjectShopBinding): ProjectShopBinding {
+  return JSON.parse(JSON.stringify(binding)) as ProjectShopBinding;
+}
+
+function cleanShopBindingsList(raw: unknown): ProjectShopBinding[] {
+  if (!Array.isArray(raw)) return [];
+  const byShopId = new Map<string, ProjectShopBinding>();
+  for (const entry of raw) {
+    const clean = sanitizeProjectShopBinding(entry);
+    if (!clean) continue;
+    byShopId.set(clean.shopId, clean);
+  }
+  return Array.from(byShopId.values());
+}
+
+/**
+ * Durable per-project shop/environment bindings (`<configDir>/project-shop-bindings.json`).
+ * Follows the same mtime/size-aware reload + atomic rename pattern as `ProjectPreferences`
+ * so bindings updated via `scripts/antifan-project-binding.mjs` take effect without restarting
+ * the running Electron process.
+ */
+export class ProjectShopBindingStore implements ProjectShopBindingStorePort {
+  private static readonly sharedInstances = new Map<string, ProjectShopBindingStore>();
+  private static readonly MAX_SHARED_INSTANCES = 128;
+
+  /**
+   * Returns a single shared `ProjectShopBindingStore` per canonical file path within this process
+   * so multiple holders (e.g. `WorkspaceCapsuleManager` and `BridgeServer`) never race on the
+   * same `project-shop-bindings.json` file.
+   */
+  static forFile(filePath: string): ProjectShopBindingStore {
+    const resolved = path.resolve(filePath);
+    const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    let existing = ProjectShopBindingStore.sharedInstances.get(key);
+    if (!existing) {
+      if (ProjectShopBindingStore.sharedInstances.size >= ProjectShopBindingStore.MAX_SHARED_INSTANCES) {
+        const oldestKey = ProjectShopBindingStore.sharedInstances.keys().next().value;
+        if (oldestKey !== undefined) {
+          ProjectShopBindingStore.sharedInstances.delete(oldestKey);
+        }
+      }
+      existing = new ProjectShopBindingStore(resolved);
+      ProjectShopBindingStore.sharedInstances.set(key, existing);
+    }
+    return existing;
+  }
+
+  private entries = new Map<string, ProjectShopBinding[]>();
+  private lastLoadedMtimeMs: number | undefined;
+  private lastLoadedSize: number | undefined;
+
+  constructor(private readonly filePath: string) {
+    this.loadFromDisk();
+  }
+
+  private snapshotEntries(): Record<string, ProjectShopBinding[]> {
+    const out: Record<string, ProjectShopBinding[]> = {};
+    for (const [projectId, bindings] of this.entries) {
+      if (bindings.length > 0) {
+        out[projectId] = bindings.map(cloneShopBinding);
+      }
+    }
+    return out;
+  }
+
+  private loadFromDisk(stat?: fs.Stats): void {
+    let fileStat = stat;
+    if (!fileStat) {
+      try {
+        fileStat = fs.statSync(this.filePath);
+      } catch {
+        return;
+      }
+    }
+    if (!fileStat.isFile()) return;
+    let text: string;
+    try {
+      text = fs.readFileSync(this.filePath, 'utf8');
+    } catch {
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return;
+    }
+    const projects = parsed && typeof parsed === 'object' ? (parsed as { projects?: unknown }).projects : undefined;
+    if (!projects || typeof projects !== 'object' || Array.isArray(projects)) return;
+    const loaded = new Map<string, ProjectShopBinding[]>();
+    for (const [projectId, value] of Object.entries(projects as Record<string, unknown>)) {
+      if (loaded.size >= PROJECT_SHOP_BINDINGS_MAX_PROJECTS) break;
+      if (!isControlPlaneId(projectId, 'project')) continue;
+      const list = cleanShopBindingsList(value);
+      if (list.length > 0) loaded.set(projectId, list);
+    }
+    this.entries = loaded;
+    this.lastLoadedMtimeMs = fileStat.mtimeMs;
+    this.lastLoadedSize = fileStat.size;
+  }
+
+  private syncFromDiskIfNewer(): void {
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(this.filePath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ENOENT' && this.lastLoadedMtimeMs !== undefined) {
+        this.entries.clear();
+        this.lastLoadedMtimeMs = undefined;
+        this.lastLoadedSize = undefined;
+      }
+      return;
+    }
+    if (!stat.isFile()) return;
+    if (
+      this.lastLoadedMtimeMs === undefined ||
+      stat.mtimeMs > this.lastLoadedMtimeMs ||
+      (stat.mtimeMs === this.lastLoadedMtimeMs && stat.size !== this.lastLoadedSize)
+    ) {
+      this.loadFromDisk(stat);
+    }
+  }
+
+  get(projectId: string): ProjectShopBinding[] {
+    this.syncFromDiskIfNewer();
+    if (!isControlPlaneId(projectId, 'project')) return [];
+    const found = this.entries.get(projectId);
+    return found ? found.map(cloneShopBinding) : [];
+  }
+
+  listAll(): Record<string, ProjectShopBinding[]> {
+    this.syncFromDiskIfNewer();
+    return this.snapshotEntries();
+  }
+
+  set(projectId: string, binding: ProjectShopBinding): ProjectShopBinding | undefined {
+    this.syncFromDiskIfNewer();
+    if (!isControlPlaneId(projectId, 'project')) return undefined;
+    const sanitized = sanitizeProjectShopBinding({
+      ...binding,
+      updatedAt: typeof binding.updatedAt === 'number' ? binding.updatedAt : Date.now(),
+      updatedBy: binding.updatedBy ?? 'owner',
+    });
+    if (!sanitized) return undefined;
+    if (!this.entries.has(projectId) && this.entries.size >= PROJECT_SHOP_BINDINGS_MAX_PROJECTS) {
+      return undefined;
+    }
+
+    const before = new Map<string, ProjectShopBinding[]>(
+      Array.from(this.entries.entries()).map(([k, v]) => [k, v.map(cloneShopBinding)]),
+    );
+    const current = this.entries.get(projectId) ?? [];
+    const next = current.filter((item) => item.shopId !== sanitized.shopId);
+    next.push(sanitized);
+    this.entries.set(projectId, next);
+
+    if (!this.persist()) {
+      this.entries = before;
+      return undefined;
+    }
+    return cloneShopBinding(sanitized);
+  }
+
+  remove(projectId: string, shopId: string): boolean {
+    this.syncFromDiskIfNewer();
+    if (!isControlPlaneId(projectId, 'project')) return false;
+    const parsedShop = parseShopId(shopId);
+    if (!parsedShop) return false;
+    const current = this.entries.get(projectId);
+    if (!current || current.length === 0) return true;
+    const filtered = current.filter((item) => item.shopId !== parsedShop.shopId);
+    if (filtered.length === current.length) return true;
+
+    const before = new Map<string, ProjectShopBinding[]>(
+      Array.from(this.entries.entries()).map(([k, v]) => [k, v.map(cloneShopBinding)]),
+    );
+    if (filtered.length === 0) this.entries.delete(projectId);
+    else this.entries.set(projectId, filtered);
+
+    if (!this.persist()) {
+      this.entries = before;
+      return false;
+    }
+    return true;
+  }
+
+  private persist(): boolean {
+    const body: StoredShopBindingsFile = {
+      version: 1,
+      projects: this.snapshotEntries(),
+      updatedAt: Date.now(),
+    };
+    const tmp = `${this.filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+    try {
+      fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
+      fs.writeFileSync(tmp, JSON.stringify(body, null, 2), 'utf8');
+      for (let attempt = 0; attempt <= 3; attempt++) {
+        try {
+          fs.renameSync(tmp, this.filePath);
+          break;
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException | undefined)?.code;
+          if ((code === 'EPERM' || code === 'EBUSY') && attempt < 3) {
+            sleepSyncMs(15);
+            continue;
+          }
+          throw err;
+        }
+      }
+      try {
+        const stat = fs.statSync(this.filePath);
+        if (stat.isFile()) {
+          this.lastLoadedMtimeMs = stat.mtimeMs;
+          this.lastLoadedSize = stat.size;
+        }
+      } catch {}
+      return true;
+    } catch {
+      try { fs.unlinkSync(tmp); } catch {}
+      return false;
+    }
+  }
+}
+
 export class ProjectRegistry {
   private readonly projects = new Map<string, ProjectRecord>();
   private readonly workspaces = new Map<string, WorkspaceRecord>();
   private appearanceStore: ProjectAppearanceStore | undefined;
+  private shopBindingStore: ProjectShopBindingStorePort | undefined;
+  private readonly inMemoryShopBindings = new Map<string, ProjectShopBinding[]>();
 
   createProject(name: string, dataRoot: string): ProjectRecord {
     if (!name.trim()) throw new Error('Project name is required');
@@ -78,6 +332,77 @@ export class ProjectRegistry {
     const existing = this.projects.get(id);
     if (existing) this.projects.set(id, this.withStoredAppearance(existing));
     return forgotten;
+  }
+
+  /**
+   * Back durable project↔shop bindings with an external store (authoritative across reloads and
+   * out-of-process CLI edits).
+   */
+  attachShopBindingStore(store: ProjectShopBindingStorePort): void {
+    this.shopBindingStore = store;
+  }
+
+  hasShopBindingStore(): boolean {
+    return Boolean(this.shopBindingStore);
+  }
+
+  getShopBindings(projectId: string): ProjectShopBinding[] {
+    const id = validateControlPlaneId(projectId, 'project');
+    if (this.shopBindingStore) {
+      return this.shopBindingStore.get(id);
+    }
+    const existing = this.inMemoryShopBindings.get(id);
+    return existing ? existing.map(cloneShopBinding) : [];
+  }
+
+  findShopBinding(projectId: string, shopId: string): ProjectShopBinding | undefined {
+    const parsed = parseShopId(shopId);
+    if (!parsed) return undefined;
+    return this.getShopBindings(projectId).find((item) => item.shopId === parsed.shopId);
+  }
+
+  setShopBinding(projectId: string, binding: ProjectShopBinding): ProjectShopBinding | undefined {
+    const id = validateControlPlaneId(projectId, 'project');
+    const sanitized = sanitizeProjectShopBinding({
+      ...binding,
+      updatedAt: typeof binding.updatedAt === 'number' ? binding.updatedAt : Date.now(),
+      updatedBy: binding.updatedBy ?? 'owner',
+    });
+    if (!sanitized) return undefined;
+    if (this.shopBindingStore) {
+      return this.shopBindingStore.set(id, sanitized);
+    }
+    const current = this.inMemoryShopBindings.get(id) ?? [];
+    const next = current.filter((item) => item.shopId !== sanitized.shopId);
+    next.push(sanitized);
+    this.inMemoryShopBindings.set(id, next);
+    return cloneShopBinding(sanitized);
+  }
+
+  removeShopBinding(projectId: string, shopId: string): boolean {
+    const id = validateControlPlaneId(projectId, 'project');
+    const parsed = parseShopId(shopId);
+    if (!parsed) return false;
+    if (this.shopBindingStore) {
+      return this.shopBindingStore.remove(id, parsed.shopId);
+    }
+    const current = this.inMemoryShopBindings.get(id);
+    if (!current) return true;
+    const next = current.filter((item) => item.shopId !== parsed.shopId);
+    if (next.length === 0) this.inMemoryShopBindings.delete(id);
+    else this.inMemoryShopBindings.set(id, next);
+    return true;
+  }
+
+  listAllShopBindings(): Record<string, ProjectShopBinding[]> {
+    if (this.shopBindingStore) {
+      return this.shopBindingStore.listAll();
+    }
+    const out: Record<string, ProjectShopBinding[]> = {};
+    for (const [id, list] of this.inMemoryShopBindings) {
+      if (list.length > 0) out[id] = list.map(cloneShopBinding);
+    }
+    return out;
   }
 
   private withStoredAppearance(record: ProjectRecord): ProjectRecord {

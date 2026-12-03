@@ -558,6 +558,54 @@ function getBootstrap() {
   return null;
 }
 
+function peekBootstrapNonBlocking(env = process.env) {
+  const isProcessEnv = env === process.env;
+  if (isProcessEnv) {
+    const snap = dynamicBootstrap;
+    if (snap && snap.secret) {
+      return {
+        ...snap,
+        ...(currentAuthorityRevision ? { authorityRevision: currentAuthorityRevision } : {}),
+        ownerPid: resolveOwnerPid(snap.ownerPid),
+      };
+    }
+  }
+  let cachedChannel = isProcessEnv && bootstrapChannelRead ? bootstrapChannelCache : null;
+  if (!cachedChannel) {
+    const rawEnvBootstrap = env?.ANTIFAN_MCP_BOOTSTRAP;
+    if (typeof rawEnvBootstrap === 'string' && rawEnvBootstrap.trim()) {
+      try {
+        cachedChannel = JSON.parse(rawEnvBootstrap);
+      } catch {
+        cachedChannel = null;
+      }
+    }
+  }
+  if (cachedChannel && typeof cachedChannel === 'object' && !Array.isArray(cachedChannel)) {
+    return {
+      ...cachedChannel,
+      tabId: env?.ANTIFAN_BOUND_TAB_ID || cachedChannel.tabId || undefined,
+      authorityRevision: (isProcessEnv ? currentAuthorityRevision : undefined) || cachedChannel.authorityRevision,
+      ownerPid: resolveOwnerPid(cachedChannel.ownerPid),
+    };
+  }
+  if (env?.ANTIFAN_ATTACHMENT_SECRET) {
+    return {
+      port: parseInt(env.ANTIFAN_MCP_PORT || '20129', 10),
+      secret: env.ANTIFAN_ATTACHMENT_SECRET,
+      attachmentId: env.ANTIFAN_ATTACHMENT_ID,
+      tabId: env.ANTIFAN_BOUND_TAB_ID || undefined,
+      authorityRevision: (isProcessEnv ? currentAuthorityRevision : undefined) || env.ANTIFAN_AUTHORITY_REVISION,
+      runId: env.ANTIFAN_RUN_ID,
+      attemptId: env.ANTIFAN_ATTEMPT_ID,
+      projectId: env.ANTIFAN_PROJECT_ID,
+      workspaceId: env.ANTIFAN_WORKSPACE_ID,
+      ownerPid: resolveOwnerPid(undefined),
+    };
+  }
+  return null;
+}
+
 // A 401 from /api/artifacts/* is an authority problem, never an artifact problem: the attachment
 // secret this process holds was revoked because the host rotated its epoch (restart/autoheal) and
 // the caller's `bootstrap` snapshot predates that rotation. Other statuses are the artifact's own
@@ -1582,15 +1630,40 @@ if (isFixerSession) {
   }
 }
 
-function resolveSessionGrant() {
-  if (process.env.ANTIFAN_SESSION_GRANT) {
-    return process.env.ANTIFAN_SESSION_GRANT;
+const GRANT_RANKS = Object.freeze({ read: 1, write: 2, execute: 3, eval: 4 });
+
+function resolveP0IdentityMode(env = process.env) {
+  const raw = typeof env?.ANTIFAN_P0_IDENTITY_MODE === 'string'
+    ? env.ANTIFAN_P0_IDENTITY_MODE.trim().toLowerCase()
+    : '';
+  return raw === 'enforce' ? 'enforce' : 'warn';
+}
+
+function resolveSessionGrantInfo(env = process.env, argv = process.argv) {
+  const envGrant = nonEmptyString(env?.ANTIFAN_SESSION_GRANT);
+  if (envGrant) {
+    return { grant: envGrant, explicit: true, source: 'env', defaultImplicitGrantWarn: false };
   }
-  const grantArg = process.argv.find((a) => typeof a === 'string' && a.startsWith('--grant='));
-  if (grantArg) {
-    return grantArg.slice('--grant='.length);
+  const grantArg = Array.isArray(argv)
+    ? argv.find((a) => typeof a === 'string' && a.startsWith('--grant='))
+    : undefined;
+  const argGrant = grantArg ? nonEmptyString(grantArg.slice('--grant='.length)) : undefined;
+  if (argGrant) {
+    return { grant: argGrant, explicit: true, source: 'argv', defaultImplicitGrantWarn: false };
   }
-  return 'eval';
+  if (resolveP0IdentityMode(env) === 'enforce') {
+    return { grant: 'read', explicit: false, source: 'default-enforce', defaultImplicitGrantWarn: false };
+  }
+  return {
+    grant: 'eval',
+    explicit: false,
+    source: 'default-warn',
+    defaultImplicitGrantWarn: !hasAntiFanTerminalContext(env),
+  };
+}
+
+function resolveSessionGrant(env = process.env, argv = process.argv) {
+  return resolveSessionGrantInfo(env, argv).grant;
 }
 
 // A capability policy that cannot be read must not widen the surface: an unreadable
@@ -1768,6 +1841,41 @@ function isTerminalToolName(name) {
     resolved.startsWith('terminal.') ||
     resolved.startsWith('terminal_')
   );
+}
+
+function readDeclaredIdentityFromEnv(env = process.env) {
+  const declaredProjectId = nonEmptyString(env?.ANTIFAN_PROJECT_ID);
+  const declaredWorkspaceId = nonEmptyString(env?.ANTIFAN_WORKSPACE_ID);
+  const declaredShopId = nonEmptyString(env?.ANTIFAN_SHOP_ID);
+  const declaredEnvironment = nonEmptyString(env?.ANTIFAN_ENVIRONMENT);
+  const terminalSessionId = resolveTerminalSessionId(env);
+  const orcaSessionId = nonEmptyString(env?.ORCA_SESSION_ID) || nonEmptyString(env?.ORCA_AGENT_SESSION_ID);
+  const actorId = nonEmptyString(env?.ANTIFAN_ACTOR_ID) || orcaSessionId;
+  const taskId = nonEmptyString(env?.ANTIFAN_TASK_ID) || nonEmptyString(env?.ORCA_TASK_ID);
+  const dispatchId = nonEmptyString(env?.ANTIFAN_DISPATCH_ID) || nonEmptyString(env?.ORCA_DISPATCH_ID);
+  const explicitRole = nonEmptyString(env?.ANTIFAN_ACTOR_ROLE);
+  const role = explicitRole || (orcaSessionId ? 'orca-agent' : (terminalSessionId ? 'antifan-terminal' : 'external-mcp'));
+  const rawEnvPid = nonEmptyString(env?.ANTIFAN_OWNER_PID);
+  const parsedEnvPid = rawEnvPid ? parseInt(rawEnvPid, 10) : undefined;
+  const ownerPid = (Number.isInteger(parsedEnvPid) && parsedEnvPid > 0 ? parsedEnvPid : undefined)
+    ?? resolveOwnerPid(undefined)
+    ?? process.pid;
+  const actor = {
+    clientClass: 'mcp',
+    ...(actorId ? { actorId } : {}),
+    ...(taskId ? { taskId } : {}),
+    ...(dispatchId ? { dispatchId } : {}),
+    ...(role ? { role } : {}),
+    ownerPid,
+    originTerminalSessionId: terminalSessionId ?? null,
+  };
+  return {
+    declaredProjectId,
+    declaredWorkspaceId,
+    declaredShopId,
+    declaredEnvironment,
+    actor,
+  };
 }
 
 // ─── Client Dispatch Ceiling and Failure Classification (contract §2.6) ─────
@@ -2200,6 +2308,9 @@ const TERMINAL_PAIRING_ERRORS = new Set([
   'PROJECT_MISMATCH',
   'WORKSPACE_MISMATCH',
   'POLICY_DENIED',
+  'PROJECT_IDENTITY_REQUIRED',
+  'SHOP_IDENTITY_MISMATCH',
+  'ENVIRONMENT_MISMATCH',
 ]);
 
 function pairingFailureParts(err) {
@@ -2319,18 +2430,28 @@ async function performPairingExchange(host, port, options = {}) {
       // Self-hash read once at module load (PROXY_BUILD at file top): the bytes
       // this process actually executes, so a later on-disk upgrade cannot make
       // a stale proxy report a matching build on re-pair.
+      const grantInfo = resolveSessionGrantInfo();
+      const declared = readDeclaredIdentityFromEnv();
+      const boot = peekBootstrapNonBlocking();
       const exchange = await httpJsonPost(host, port, '/api/pairing/exchange', {
         code,
         clientClass: 'mcp',
         // Declare the authority this session needs. Omitting it lets the bridge fall back to a silent
-        // 'write' grant, which then refuses every eval-risk capability (anti.browser.evaluate,
-        // anti.inspect.eval) with a POLICY_DENIED that never mentions the grant.
-        requestedGrant: resolveSessionGrant(),
+        // 'write' grant (warn) or 'read' grant (enforce), which then refuses eval/write capabilities
+        // with a POLICY_DENIED that never mentions the grant.
+        requestedGrant: grantInfo.grant,
+        grantExplicit: grantInfo.explicit,
+        defaultImplicitGrantWarn: grantInfo.defaultImplicitGrantWarn,
         proxyBuild: PROXY_BUILD,
         tabId: process.env.ANTIFAN_BOUND_TAB_ID || undefined,
         terminalSessionId: resolveTerminalSessionId(),
-        projectId: getBootstrap()?.projectId,
-        workspaceId: getBootstrap()?.workspaceId,
+        projectId: declared.declaredProjectId || boot?.projectId,
+        workspaceId: declared.declaredWorkspaceId || boot?.workspaceId,
+        declaredProjectId: declared.declaredProjectId,
+        declaredWorkspaceId: declared.declaredWorkspaceId,
+        declaredShopId: declared.declaredShopId,
+        declaredEnvironment: declared.declaredEnvironment,
+        actor: declared.actor,
         cwd: process.cwd(),
       });
       if (exchange?.proxyStale === true) {
@@ -2364,7 +2485,6 @@ async function performPairingExchange(host, port, options = {}) {
 
 // A silent downgrade is indistinguishable from "the tool is not permitted" once the agent is deep in
 // a run, so surface it at pairing time instead.
-const GRANT_RANKS = { read: 1, write: 2, execute: 3, eval: 4 };
 function assertGrantNotDowngraded(exchange) {
   const requested = resolveSessionGrant();
   const granted = exchange?.grant;
@@ -2405,6 +2525,8 @@ let autohealRun = 0;
 const DEFINITIVE_REFUSAL_RECOVERY = Object.freeze({
   TERMINAL_SCOPE_UNRESOLVED: 'Mở lại cửa sổ project của terminal này (Project Picker) hoặc chạy lại từ terminal đã gán project; chi tiết ở runtime/bridge-client-failures.jsonl',
   TARGET_STALE: 'gọi anti.browser.tabs.list rồi anti.browser.rebind_target',
+  PROJECT_IDENTITY_REQUIRED: 'Đặt ANTIFAN_PROJECT_ID và ANTIFAN_SHOP_ID, đồng thời khai báo binding bằng lệnh: node scripts/antifan-project-binding.mjs set --project <projectId> --shop <haravan|sapo|shopify|non-shop>:<domain>',
+  SHOP_IDENTITY_MISMATCH: 'Kiểm tra ANTIFAN_SHOP_ID khớp với binding đã khai báo bằng lệnh: node scripts/antifan-project-binding.mjs show --project <projectId>',
 });
 
 // BRIDGE_UNREACHABLE and ECONNREFUSED are availability facts (nothing is listening), never a verdict.
@@ -3154,6 +3276,9 @@ async function autohealPass(options = {}) {
             attemptId: pairedExchange.attemptId,
             projectId: pairedExchange.projectId,
             workspaceId: pairedExchange.workspaceId,
+            ...(pairedExchange.shopId ? { shopId: pairedExchange.shopId } : {}),
+            ...(pairedExchange.environment ? { environment: pairedExchange.environment } : {}),
+            ...(pairedExchange.grant ? { grant: pairedExchange.grant } : {}),
             ...(pairedHomeTerminalId ? { homeTerminalId: pairedHomeTerminalId } : {}),
           };
         }
@@ -3186,16 +3311,25 @@ async function autohealPass(options = {}) {
           ws.on('message', onMsg);
           const rawTerminalId = resolveTerminalSessionId();
           const rawGeneration = process.env.ANTIFAN_TERMINAL_AFFINITY_GENERATION || process.env.ANTIFAN_TERMINAL_GENERATION;
-          const targetGrant = resolveSessionGrant();
+          const grantInfo = resolveSessionGrantInfo();
+          const targetGrant = grantInfo.grant;
+          const declared = readDeclaredIdentityFromEnv();
           const allowedCaps = resolveAllowedCapabilities();
           const forbiddenCaps = resolveForbiddenCapabilities();
           const startParams = {
             backendId: 'cli',
             grant: targetGrant,
+            grantExplicit: grantInfo.explicit,
+            defaultImplicitGrantWarn: grantInfo.defaultImplicitGrantWarn,
             cwd: process.cwd(),
             attachmentId: pairedExchange?.attachmentId || undefined,
-            projectId: pairedExchange?.projectId || undefined,
-            workspaceId: pairedExchange?.workspaceId || undefined,
+            projectId: declared.declaredProjectId || pairedExchange?.projectId || undefined,
+            workspaceId: declared.declaredWorkspaceId || pairedExchange?.workspaceId || undefined,
+            declaredProjectId: declared.declaredProjectId,
+            declaredWorkspaceId: declared.declaredWorkspaceId,
+            declaredShopId: declared.declaredShopId || pairedExchange?.shopId || undefined,
+            declaredEnvironment: declared.declaredEnvironment,
+            actor: declared.actor,
             terminalSessionId: rawTerminalId,
             terminalGeneration: rawGeneration ? String(rawGeneration).trim() : undefined,
           };
@@ -3237,6 +3371,9 @@ async function autohealPass(options = {}) {
         workspaceId: session.workspaceId,
         tabId: session.tabId,
         token: candidate.token || session.secret,
+        ...((session.shopId || pairedExchange?.shopId) ? { shopId: session.shopId || pairedExchange?.shopId } : {}),
+        ...((session.environment || pairedExchange?.environment) ? { environment: session.environment || pairedExchange?.environment } : {}),
+        ...((session.grant || pairedExchange?.grant) ? { grant: session.grant || pairedExchange?.grant } : {}),
         ...(homeTerminalId ? { homeTerminalId } : {}),
         // A pairing-minted session carries no declared owner (startSession answers
         // `runtimePid` — the bridge's own pid, which must never be bound as owner), so
@@ -4169,11 +4306,15 @@ async function invokeResolved(method, params = {}, callerRequestId, meta) {
     // append. The raw caller name and the post-CAPABILITY_MAP name are both in
     // scope only here, which is why the emitter is not inside invokeCore.
     const coreAttemptStartedAt = Date.now();
-    const coreAttemptPromise = invokeCore(mappedEarly, params);
+    const coreEntry = CORE_DISPATCH[mappedEarly];
+    const isCoreWrite = Boolean(coreEntry && coreEntry[2]);
+    const coreAttemptPromise = isCoreWrite
+      ? invokeCoreWriteWithP0Gate(mappedEarly, params, coreAttemptStartedAt)
+      : invokeCore(mappedEarly, params);
     const coreAttemptContext = {
       method: mappedEarly,
       requestedAs: typeof method === 'string' ? method : String(method),
-      attemptKind: CORE_DISPATCH[mappedEarly] ? 'dispatched' : 'unknown-capability',
+      attemptKind: coreEntry ? 'dispatched' : 'unknown-capability',
     };
     coreAttemptPromise.then(
       () => emitCoreAttempt({
@@ -5648,7 +5789,298 @@ module.exports = {
   stopDispatchPing,
   shouldPrewarmCoreWorker,
   schedulePrewarmCoreWorker,
+  resolveP0IdentityMode,
+  resolveSessionGrant,
+  resolveSessionGrantInfo,
+  readDeclaredIdentityFromEnv,
+  resolveCoreAuditDataRoot,
+  peekBootstrapNonBlocking,
+  flushCoreWriteAuditEvents,
 };
+
+const coreAuditPath = require('node:path');
+const coreAuditOs = require('node:os');
+
+function normalizeCoreAuditDataRoot(rawRoot) {
+  const resolved = coreAuditPath.resolve(rawRoot);
+  return coreAuditPath.basename(resolved).toLowerCase() === 'control-plane-v2'
+    ? coreAuditPath.dirname(resolved)
+    : resolved;
+}
+
+function resolveCoreAuditDataRoot(env = process.env) {
+  const envDataRoot = nonEmptyString(env?.ANTIFAN_DATA_ROOT);
+  if (envDataRoot) return normalizeCoreAuditDataRoot(envDataRoot);
+  const envConfigDir = nonEmptyString(env?.ANTIFAN_CONFIG_DIR);
+  if (envConfigDir) return coreAuditPath.dirname(coreAuditPath.resolve(envConfigDir));
+
+  const candidateConfigDirs = [
+    coreAuditPath.join('E:', 'Work', '.antifan-data', 'config'),
+    coreAuditPath.join('E:\\', 'Work', '.antifan-data', 'config'),
+    coreAuditPath.join('E:', '.antifan-data', 'config'),
+    coreAuditPath.join('D:', 'Work', '.antifan-data', 'config'),
+    env?.APPDATA ? coreAuditPath.join(env.APPDATA, 'AntiFan', 'data', 'config') : null,
+    env?.APPDATA ? coreAuditPath.join(env.APPDATA, 'antifan-browser-desktop', 'data', 'config') : null,
+    env?.LOCALAPPDATA ? coreAuditPath.join(env.LOCALAPPDATA, 'antifan-data', 'config') : null,
+  ].filter(Boolean);
+  const bridgeNames = ['bridge-dev.json', 'bridge.json', 'antifan_bridge_dev.json', 'antifan_bridge.json'];
+  for (const dir of candidateConfigDirs) {
+    for (const fileName of bridgeNames) {
+      try {
+        if (fs.existsSync(coreAuditPath.join(dir, fileName))) {
+          return coreAuditPath.dirname(coreAuditPath.resolve(dir));
+        }
+      } catch {}
+    }
+  }
+  for (const dir of [
+    coreAuditPath.join('E:', 'Work', '.antifan-data'),
+    coreAuditPath.join('E:\\', 'Work', '.antifan-data'),
+    coreAuditPath.join('E:', '.antifan-data'),
+  ]) {
+    try {
+      if (fs.existsSync(dir)) return coreAuditPath.resolve(dir);
+    } catch {}
+  }
+  const appData = env?.APPDATA || (process.platform === 'win32' ? coreAuditPath.join(coreAuditOs.homedir(), 'AppData', 'Roaming') : coreAuditOs.homedir());
+  return coreAuditPath.join(appData, 'AntiFan', 'data');
+}
+
+function coreWriteCanonicalJson(val) {
+  if (val === null || typeof val !== 'object') return JSON.stringify(val);
+  if (Array.isArray(val)) return `[${val.map((item) => coreWriteCanonicalJson(item)).join(',')}]`;
+  const keys = Object.keys(val).filter((k) => val[k] !== undefined).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${coreWriteCanonicalJson(val[k])}`).join(',')}}`;
+}
+
+function coreWriteParamDigest(params) {
+  try {
+    return `sha256:${crypto.createHash('sha256').update(coreWriteCanonicalJson(params ?? {}), 'utf8').digest('hex')}`;
+  } catch {
+    return undefined;
+  }
+}
+
+const CORE_AUDIT_SAFE_TARGET_KEYS = [
+  'entryId', 'claimId', 'path', 'skillId', 'releaseId', 'regressionId',
+  'kind', 'platform', 'task', 'taskType', 'practice', 'name', 'id',
+  'fromNodeId', 'toNodeId', 'projectId', 'workspaceId', 'scope', 'status', 'version',
+];
+
+function redactCoreWriteTarget(params) {
+  if (!params || typeof params !== 'object' || Array.isArray(params)) return undefined;
+  const out = {};
+  let count = 0;
+  for (const key of CORE_AUDIT_SAFE_TARGET_KEYS) {
+    const val = params[key];
+    if (typeof val === 'string' && val.trim()) {
+      out[key] = val.trim().slice(0, 120);
+      count++;
+    } else if (typeof val === 'number' && Number.isFinite(val)) {
+      out[key] = val;
+      count++;
+    } else if (typeof val === 'boolean') {
+      out[key] = val;
+      count++;
+    }
+  }
+  return count > 0 ? out : undefined;
+}
+
+const preparedCoreAuditDirs = new Set();
+const pendingCoreAuditQueue = [];
+let coreAuditDrainPromise = null;
+
+async function ensureCoreAuditDirAsync(dir) {
+  if (preparedCoreAuditDirs.has(dir)) return;
+  await fs.promises.mkdir(dir, { recursive: true });
+  if (preparedCoreAuditDirs.size >= 128) {
+    preparedCoreAuditDirs.clear();
+  }
+  preparedCoreAuditDirs.add(dir);
+}
+
+async function drainCoreWriteAuditQueue() {
+  while (pendingCoreAuditQueue.length > 0) {
+    const first = pendingCoreAuditQueue[0];
+    const batch = [pendingCoreAuditQueue.shift()];
+    while (pendingCoreAuditQueue.length > 0 && pendingCoreAuditQueue[0].filePath === first.filePath) {
+      batch.push(pendingCoreAuditQueue.shift());
+    }
+    const payload = batch.map((entry) => entry.line).join('');
+    try {
+      await ensureCoreAuditDirAsync(first.auditDir);
+      try {
+        await fs.promises.appendFile(first.filePath, payload, 'utf8');
+      } catch (err) {
+        if (err && err.code === 'ENOENT') {
+          preparedCoreAuditDirs.delete(first.auditDir);
+          await ensureCoreAuditDirAsync(first.auditDir);
+          await fs.promises.appendFile(first.filePath, payload, 'utf8');
+        } else {
+          throw err;
+        }
+      }
+    } catch {
+      // Best-effort audit sink: never throw.
+    } finally {
+      for (const entry of batch) {
+        entry.resolve();
+      }
+    }
+  }
+}
+
+function scheduleCoreAuditDrain() {
+  if (coreAuditDrainPromise) return;
+  coreAuditDrainPromise = Promise.resolve()
+    .then(() => drainCoreWriteAuditQueue())
+    .finally(() => {
+      coreAuditDrainPromise = null;
+      if (pendingCoreAuditQueue.length > 0) {
+        scheduleCoreAuditDrain();
+      }
+    });
+}
+
+function enqueueCoreWriteAuditEvent(event, env = process.env) {
+  let auditDir;
+  let filePath;
+  let line;
+  try {
+    const dataRoot = resolveCoreAuditDataRoot(env);
+    auditDir = coreAuditPath.join(dataRoot, 'control-plane-v2', 'audit');
+    const datePart = typeof event?.ts === 'string' && /^\d{4}-\d{2}-\d{2}/.test(event.ts)
+      ? event.ts.slice(0, 10)
+      : new Date().toISOString().slice(0, 10);
+    filePath = coreAuditPath.join(auditDir, `mcp-audit-${datePart}.jsonl`);
+    line = `${JSON.stringify(event)}\n`;
+  } catch {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    pendingCoreAuditQueue.push({ auditDir, filePath, line, resolve });
+    scheduleCoreAuditDrain();
+  });
+}
+
+async function flushCoreWriteAuditEvents() {
+  while (coreAuditDrainPromise || pendingCoreAuditQueue.length > 0) {
+    if (coreAuditDrainPromise) {
+      await coreAuditDrainPromise;
+    } else {
+      await drainCoreWriteAuditQueue();
+    }
+  }
+}
+
+function effectiveCoreWriteGrant(grantInfo, boot) {
+  const bootGrant = nonEmptyString(boot?.grant);
+  if (bootGrant && (bootGrant in GRANT_RANKS) && (grantInfo.grant in GRANT_RANKS)) {
+    return GRANT_RANKS[bootGrant] < GRANT_RANKS[grantInfo.grant] ? bootGrant : grantInfo.grant;
+  }
+  return grantInfo.grant;
+}
+
+function buildCoreWriteAuditEvent({ method, params, grant, boot, declared, outcome, wouldDeny, errorCode, durationMs }) {
+  const projectId = nonEmptyString(boot?.projectId) || declared.declaredProjectId;
+  const workspaceId = nonEmptyString(boot?.workspaceId) || declared.declaredWorkspaceId;
+  const shopId = nonEmptyString(boot?.shopId) || declared.declaredShopId;
+  const environment = nonEmptyString(boot?.environment) || declared.declaredEnvironment;
+  const safeEnv = environment === 'dev' || environment === 'staging' || environment === 'production'
+    ? environment
+    : undefined;
+  const paramDigest = coreWriteParamDigest(params);
+  const redactedTarget = redactCoreWriteTarget(params);
+  return {
+    ts: new Date().toISOString(),
+    kind: 'core-write',
+    invocationId: `core-${crypto.randomUUID()}`,
+    ...(nonEmptyString(boot?.attachmentId) ? { attachmentId: boot.attachmentId } : {}),
+    actor: declared.actor,
+    identity: {
+      ...(projectId ? { projectId } : {}),
+      ...(workspaceId ? { workspaceId } : {}),
+      ...(shopId ? { shopId } : {}),
+      ...(safeEnv ? { environment: safeEnv } : {}),
+    },
+    action: {
+      capability: method,
+      risk: 'write',
+      grant,
+      ...(paramDigest ? { paramDigest } : {}),
+      ...(redactedTarget ? { redactedTarget } : {}),
+    },
+    approvalId: null,
+    outcome,
+    ...(wouldDeny ? { wouldDeny: true } : {}),
+    errorCode: errorCode ?? null,
+    durationMs,
+  };
+}
+
+async function invokeCoreWriteWithP0Gate(method, params, startedAt) {
+  const mode = resolveP0IdentityMode();
+  const grantInfo = resolveSessionGrantInfo();
+  const boot = peekBootstrapNonBlocking();
+  const declared = readDeclaredIdentityFromEnv();
+  const effectiveGrant = effectiveCoreWriteGrant(grantInfo, boot);
+  const effectiveRank = GRANT_RANKS[effectiveGrant] || 0;
+  const insufficientGrant = effectiveRank < GRANT_RANKS.write;
+  const implicitExternalWarn = mode === 'warn' && grantInfo.defaultImplicitGrantWarn;
+  const wouldBeDenied = insufficientGrant || implicitExternalWarn;
+
+  if (mode === 'enforce' && insufficientGrant) {
+    const message =
+      `POLICY_DENIED: Core write capability '${method}' requires session grant >= 'write' (current grant='${effectiveGrant}'). ` +
+      'Set ANTIFAN_SESSION_GRANT=write (or pass --grant=write) for agents authorized to mutate Super Core.';
+    await enqueueCoreWriteAuditEvent(buildCoreWriteAuditEvent({
+      method,
+      params,
+      grant: effectiveGrant,
+      boot,
+      declared,
+      outcome: 'denied',
+      wouldDeny: false,
+      errorCode: 'POLICY_DENIED',
+      durationMs: Date.now() - startedAt,
+    }));
+    throw new Error(JSON.stringify({
+      code: 'POLICY_DENIED',
+      message,
+      details: { capability: method, capabilityRisk: 'write', sessionGrant: effectiveGrant, mode },
+    }));
+  }
+
+  try {
+    const value = await invokeCore(method, params);
+    await enqueueCoreWriteAuditEvent(buildCoreWriteAuditEvent({
+      method,
+      params,
+      grant: effectiveGrant,
+      boot,
+      declared,
+      outcome: wouldBeDenied ? 'would-deny' : 'completed',
+      wouldDeny: wouldBeDenied,
+      errorCode: wouldBeDenied ? 'POLICY_DENIED' : null,
+      durationMs: Date.now() - startedAt,
+    }));
+    return value;
+  } catch (err) {
+    await enqueueCoreWriteAuditEvent(buildCoreWriteAuditEvent({
+      method,
+      params,
+      grant: effectiveGrant,
+      boot,
+      declared,
+      outcome: 'failed',
+      wouldDeny: wouldBeDenied,
+      errorCode: coreAttemptDeriveErrorCode(err),
+      durationMs: Date.now() - startedAt,
+    }));
+    throw err;
+  }
+}
 
 function shutdown() {
   if (backgroundFallbackTimer) {

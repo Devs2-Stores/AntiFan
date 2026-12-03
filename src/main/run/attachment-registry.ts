@@ -12,13 +12,18 @@ import {
   ExecutionAttachmentRecord,
   MainResolvedAuthority,
   McpAttachmentLaunch,
+  McpAuditEvent,
   RuntimeLease,
+  ShopEnvironment,
   UntrustedCapabilityClaims,
   hashSecret,
   makeControlPlaneId,
+  normalizeAuditDataRoot,
+  resolveP0IdentityMode,
   validateControlPlaneId,
   verifySecret,
 } from '../../shared/control-plane-contracts';
+import { enqueueMcpAuditEvent } from '../session/audit-sink';
 /**
  * Re-measures where a terminal lives. `minted` is the scope the attachment was minted under, so
  * the resolver can answer it when the terminal is still filed there though a later measure differs.
@@ -116,6 +121,9 @@ export interface IssueAttachmentOptions {
    * authority minted under the old one, not retain it silently.
    */
   originTerminalSessionId?: string;
+  shopId?: string;
+  environment?: ShopEnvironment;
+  actor?: McpAuditEvent['actor'];
 }
 
 function cloneBrowserTarget(target?: BrowserTarget): BrowserTarget | undefined {
@@ -148,6 +156,9 @@ function cloneAuthoritySnapshot(auth: MainResolvedAuthority): MainResolvedAuthor
     leaseExpiresAt: auth.leaseExpiresAt,
     browserTarget: cloneBrowserTarget(auth.browserTarget),
     issuedAt: auth.issuedAt,
+    ...(auth.shopId !== undefined ? { shopId: auth.shopId } : {}),
+    ...(auth.environment !== undefined ? { environment: auth.environment } : {}),
+    ...(auth.actor !== undefined ? { actor: { ...auth.actor } } : {}),
   });
 }
 
@@ -844,6 +855,9 @@ export class AttachmentRegistry {
         documentGeneration: resolvedDocGen,
         boundPid: options.boundPid,
         ...(options.originTerminalSessionId ? { originTerminalSessionId: options.originTerminalSessionId } : {}),
+        ...(options.shopId !== undefined ? { shopId: options.shopId } : {}),
+        ...(options.environment !== undefined ? { environment: options.environment } : {}),
+        ...(options.actor !== undefined ? { actor: { ...options.actor } } : {}),
         authorityRevision: initialRevision,
         revisionNumber: 1,
       };
@@ -864,6 +878,9 @@ export class AttachmentRegistry {
         leaseExpiresAt: options.lease.expiresAt,
         browserTarget: effectiveBrowserTarget,
         issuedAt: now,
+        ...(options.shopId !== undefined ? { shopId: options.shopId } : {}),
+        ...(options.environment !== undefined ? { environment: options.environment } : {}),
+        ...(options.actor !== undefined ? { actor: { ...options.actor } } : {}),
       });
 
       // Durably append candidate frame before modifying in-memory state
@@ -970,6 +987,9 @@ export class AttachmentRegistry {
         leaseExpiresAt: candidateRecord.lease?.expiresAt ?? candidateRecord.expiresAt,
         browserTarget: cloneBrowserTarget(candidateRecord.browserTarget),
         issuedAt: Date.now(),
+        ...(candidateRecord.shopId !== undefined ? { shopId: candidateRecord.shopId } : {}),
+        ...(candidateRecord.environment !== undefined ? { environment: candidateRecord.environment } : {}),
+        ...(candidateRecord.actor !== undefined ? { actor: { ...candidateRecord.actor } } : {}),
       });
 
       const existingRevisions = Array.from(this.revisions.values()).filter((r) => r.attachmentId === attachmentId);
@@ -1060,6 +1080,58 @@ export class AttachmentRegistry {
     return record;
   }
 
+  private resolveAuditDataRoot(): string | undefined {
+    if (this.dataRoot && this.dataRoot.trim().length > 0) {
+      return normalizeAuditDataRoot(this.dataRoot);
+    }
+    if (process.env.ANTIFAN_DATA_ROOT && process.env.ANTIFAN_DATA_ROOT.trim().length > 0) {
+      return normalizeAuditDataRoot(process.env.ANTIFAN_DATA_ROOT);
+    }
+    if (process.env.ANTIFAN_CONFIG_DIR && process.env.ANTIFAN_CONFIG_DIR.trim().length > 0) {
+      return path.dirname(path.resolve(process.env.ANTIFAN_CONFIG_DIR));
+    }
+    return undefined;
+  }
+
+  async setAttachmentIdentityMetadata(
+    attachmentId: string,
+    metadata: {
+      shopId?: string;
+      environment?: ShopEnvironment;
+      actor?: McpAuditEvent['actor'];
+    },
+  ): Promise<void> {
+    await this.runWithMutationLock(async () => {
+      const record = this.records.get(attachmentId);
+      if (!record) return;
+      const nextRecord: ExecutionAttachmentRecord = {
+        ...record,
+        ...(metadata.shopId !== undefined ? { shopId: metadata.shopId } : {}),
+        ...(metadata.environment !== undefined ? { environment: metadata.environment } : {}),
+        ...(metadata.actor !== undefined ? { actor: { ...metadata.actor } } : {}),
+      };
+      const activeRev = this.activeRevisionByAttachment.get(attachmentId);
+      const activeSnap = activeRev ? this.revisions.get(activeRev) : undefined;
+      let nextSnap: MainResolvedAuthority | undefined;
+      if (activeSnap) {
+        nextSnap = cloneAuthoritySnapshot({
+          ...activeSnap,
+          ...(nextRecord.shopId !== undefined ? { shopId: nextRecord.shopId } : {}),
+          ...(nextRecord.environment !== undefined ? { environment: nextRecord.environment } : {}),
+          ...(nextRecord.actor !== undefined ? { actor: nextRecord.actor } : {}),
+        });
+      }
+      const existingRevisions = Array.from(this.revisions.values())
+        .filter((r) => r.attachmentId === attachmentId && r.authorityRevision !== activeRev);
+      const candidateRevisions = nextSnap ? [...existingRevisions, nextSnap] : existingRevisions;
+      await this.appendPersistenceFrameUnlocked(nextRecord, candidateRevisions);
+      this.records.set(attachmentId, nextRecord);
+      if (activeRev && nextSnap) {
+        this.revisions.set(activeRev, nextSnap);
+      }
+    });
+  }
+
   /**
    * Terminal-origin attachments stay bound to the project their terminal lives
    * in: re-resolve the minting terminal's scope on every dispatch/validate so a
@@ -1071,7 +1143,61 @@ export class AttachmentRegistry {
    * legitimately carries none).
    */
   private assertTerminalOriginScope(record: ExecutionAttachmentRecord, tabId: string | undefined): void {
-    if (!record.originTerminalSessionId) return;
+    if (!record.originTerminalSessionId) {
+      if (tabId && this.resolveTabAffiliation) {
+        const affiliation = this.resolveTabAffiliation(tabId);
+        if (affiliation?.projectId && affiliation.projectId !== record.projectId) {
+          const mode = resolveP0IdentityMode();
+          const auditRoot = this.resolveAuditDataRoot();
+          if (auditRoot) {
+            void enqueueMcpAuditEvent(auditRoot, {
+              ts: new Date().toISOString(),
+              kind: 'invocation',
+              attachmentId: record.id,
+              actor: record.actor ?? {
+                clientClass: 'mcp',
+                ...(record.boundPid !== undefined ? { ownerPid: record.boundPid } : {}),
+                originTerminalSessionId: null,
+              },
+              identity: {
+                projectId: record.projectId,
+                workspaceId: record.workspaceId,
+                ...(record.shopId ? { shopId: record.shopId } : {}),
+                ...(record.environment ? { environment: record.environment } : {}),
+              },
+              action: {
+                capability: 'attachment.tab_affiliation_check',
+                grant: record.grant,
+                tabId,
+                redactedTarget: {
+                  tabId,
+                  boundProjectId: record.projectId,
+                  measuredTabProjectId: affiliation.projectId,
+                },
+              },
+              outcome: mode === 'enforce' ? 'denied' : 'would-deny',
+              ...(mode === 'warn' ? { wouldDeny: true } : {}),
+              errorCode: 'POLICY_DENIED',
+            });
+          }
+          if (mode === 'enforce') {
+            throw new CapabilityError(
+              'POLICY_DENIED',
+              `Attachment ${record.id} is bound to tab '${tabId}' which measures in project '${affiliation.projectId}', ` +
+                `not the session's project '${record.projectId}'. Rebind to a tab owned by '${record.projectId}'.`,
+              {
+                attachmentId: record.id,
+                boundTabId: tabId,
+                attachmentProjectId: record.projectId,
+                measuredTabProjectId: affiliation.projectId,
+                recovery: 'anti.browser.tabs.list, then anti.browser.rebind_target {tabId} with a tab of the session project, or anti.browser.tabs.create {url} to open one.',
+              }
+            );
+          }
+        }
+      }
+      return;
+    }
     const scope = this.resolveTerminalProjectScope?.(record.originTerminalSessionId, { projectId: record.projectId, workspaceId: record.workspaceId });
     if (!scope || scope.projectId !== record.projectId || scope.workspaceId !== record.workspaceId) {
       throw new CapabilityError(
@@ -1474,6 +1600,10 @@ export class AttachmentRegistry {
       leaseToken: record.leaseToken || '',
       browserTarget: effectiveBrowserTarget,
       grant: record.grant || claims.grant,
+      ...(record.originTerminalSessionId ? { originTerminalSessionId: record.originTerminalSessionId } : {}),
+      ...(record.shopId !== undefined ? { shopId: record.shopId } : {}),
+      ...(record.environment !== undefined ? { environment: record.environment } : {}),
+      ...(record.actor !== undefined ? { actor: { ...record.actor } } : {}),
     };
   }
   async updateAttachmentTab(

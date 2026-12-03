@@ -36,11 +36,31 @@ import {
 } from './bridge-health';
 import { CapabilityTransportAdapter, describeRelayedFailure } from '../tools/capability-transport';
 import { resolveHomeBaseTerminal, isLiveSplitOf, liveSplitParentOf } from '../tools/terminal-capabilities';
-import { CapabilityRequestContext, CapabilityError, CONTROL_PLANE_DEFAULT_PROJECT_ID, BrowserTarget, RuntimeLease, ArtifactRef, ClientInvocationIntent, makeControlPlaneId, hashSecret, verifySecret } from '../../shared/control-plane-contracts';
+import {
+  CapabilityRequestContext,
+  CapabilityError,
+  CONTROL_PLANE_DEFAULT_PROJECT_ID,
+  BrowserTarget,
+  RuntimeLease,
+  ArtifactRef,
+  ClientInvocationIntent,
+  McpAuditEvent,
+  ShopEnvironment,
+  buildProjectIdentityRequiredMessage,
+  effectiveShopEnvironment,
+  makeControlPlaneId,
+  normalizeAuditDataRoot,
+  parseShopId,
+  resolveP0IdentityMode,
+  hashSecret,
+  verifySecret,
+} from '../../shared/control-plane-contracts';
 import { AttachmentRegistry, type PageCloseAdmission } from '../run/attachment-registry';
 import { SessionCapabilityFilter, isCapabilityNamePermitted } from '../tools/capability-catalogue';
 import { enforceProtectedDirectoryDacl, resolveCurrentUserSid, applyProtectedPathsDacl } from '../security/windows-acl';
 import { ControlPlaneRuntime } from '../control-plane/control-plane-runtime';
+import { PROJECT_SHOP_BINDINGS_FILE, ProjectShopBindingStore } from '../project/project-registry';
+import { enqueueMcpAuditEvent } from '../session/audit-sink';
 import { deriveCapsulePartition, isCookieJarSession } from '../browser/browser-session-partition';
 import { extensionCookieImportSetDetails, type ExtensionCookieInput } from '../browser/chrome-profile-sync';
 import { isIdentityCookie } from '../../shared/identity-cookie-patterns';
@@ -346,6 +366,7 @@ export class BridgeServer {
   private host: string = '127.0.0.1';
   private token: string = this.resolveMasterToken();
   private bridgeInfoPath: string;
+  private readonly configDir: string;
   private readonly capabilityTransport?: CapabilityTransportAdapter;
   private readonly runtimeBindingProvider?: () => RuntimeBinding;
   private readonly attachmentRegistry?: AttachmentRegistry;
@@ -439,6 +460,7 @@ export class BridgeServer {
     this.publishesDiscovery = port !== 0;
 
     const configDir = process.env.ANTIFAN_CONFIG_DIR || StorageLocations.getConfigDir();
+    this.configDir = configDir;
     if (!fs.existsSync(configDir)) {
       try {
         fs.mkdirSync(configDir, { recursive: true });
@@ -451,6 +473,7 @@ export class BridgeServer {
     this.attachmentRegistry = attachmentRegistry;
     this.host = host || '127.0.0.1';
     this.controlPlaneRuntime = controlPlaneRuntime;
+    this.ensureProjectShopBindingStore();
     this.wireAttachmentTabUrlResolver();
     this.pairingQueueDir = this.publishesDiscovery
       ? path.join(StorageLocations.getRuntimeDir(), 'pairing-queue')
@@ -471,7 +494,186 @@ export class BridgeServer {
   }
   public setControlPlane(controlPlane: ControlPlaneRuntime): void {
     this.controlPlaneRuntime = controlPlane;
+    this.ensureProjectShopBindingStore();
     this.wireAttachmentTabUrlResolver();
+  }
+
+  private ensureProjectShopBindingStore(): void {
+    if (!this.publishesDiscovery && !process.env.ANTIFAN_CONFIG_DIR) return;
+    const registry = this.controlPlaneRuntime?.projects;
+    if (!registry || registry.hasShopBindingStore()) return;
+    registry.attachShopBindingStore(
+      ProjectShopBindingStore.forFile(path.join(this.configDir, PROJECT_SHOP_BINDINGS_FILE)),
+    );
+  }
+
+  private resolveAuditDataRoot(): string | undefined {
+    if (process.env.ANTIFAN_DATA_ROOT && process.env.ANTIFAN_DATA_ROOT.trim()) {
+      return normalizeAuditDataRoot(process.env.ANTIFAN_DATA_ROOT.trim());
+    }
+    if (process.env.ANTIFAN_CONFIG_DIR && process.env.ANTIFAN_CONFIG_DIR.trim()) {
+      return path.dirname(path.resolve(process.env.ANTIFAN_CONFIG_DIR.trim()));
+    }
+    if (this.controlPlaneRuntime) {
+      return normalizeAuditDataRoot(this.controlPlaneRuntime.getDataRoot());
+    }
+    if (this.publishesDiscovery) {
+      return StorageLocations.getDataRoot();
+    }
+    return undefined;
+  }
+
+  private sanitizeIncomingActor(raw: unknown, fallbackTerminalSessionId?: string): McpAuditEvent['actor'] {
+    const obj = raw && typeof raw === 'object' && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : {};
+    const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+    const ownerPid = typeof obj.ownerPid === 'number' && Number.isFinite(obj.ownerPid) && obj.ownerPid > 0
+      ? obj.ownerPid
+      : undefined;
+    const originTerminalSessionId = obj.originTerminalSessionId === null
+      ? null
+      : (str(obj.originTerminalSessionId) ?? fallbackTerminalSessionId ?? null);
+    return {
+      clientClass: str(obj.clientClass) ?? 'mcp',
+      ...(str(obj.actorId) ? { actorId: str(obj.actorId) } : {}),
+      ...(str(obj.taskId) ? { taskId: str(obj.taskId) } : {}),
+      ...(str(obj.dispatchId) ? { dispatchId: str(obj.dispatchId) } : {}),
+      ...(str(obj.role) ? { role: str(obj.role) } : {}),
+      ...(ownerPid !== undefined ? { ownerPid } : {}),
+      originTerminalSessionId,
+    };
+  }
+
+  private emitPairingAudit(input: {
+    attachmentId?: string;
+    actor?: McpAuditEvent['actor'];
+    projectId?: string;
+    workspaceId?: string;
+    shopId?: string;
+    environment?: ShopEnvironment;
+    capability: string;
+    grant?: string;
+    tabId?: string;
+    redactedTarget?: Record<string, unknown>;
+    outcome: McpAuditEvent['outcome'];
+    wouldDeny?: boolean;
+    errorCode?: string | null;
+  }): void {
+    const dataRoot = this.resolveAuditDataRoot();
+    if (!dataRoot) return;
+    void enqueueMcpAuditEvent(dataRoot, {
+      ts: new Date().toISOString(),
+      kind: 'pairing',
+      ...(input.attachmentId ? { attachmentId: input.attachmentId } : {}),
+      actor: input.actor ?? { clientClass: 'mcp', originTerminalSessionId: null },
+      identity: {
+        ...(input.projectId ? { projectId: input.projectId } : {}),
+        ...(input.workspaceId ? { workspaceId: input.workspaceId } : {}),
+        ...(input.shopId ? { shopId: input.shopId } : {}),
+        ...(input.environment ? { environment: input.environment } : {}),
+      },
+      action: {
+        capability: input.capability,
+        ...(input.grant ? { grant: input.grant } : {}),
+        ...(input.tabId ? { tabId: input.tabId } : {}),
+        ...(input.redactedTarget ? { redactedTarget: input.redactedTarget } : {}),
+      },
+      outcome: input.outcome,
+      ...(input.wouldDeny ? { wouldDeny: true } : {}),
+      errorCode: input.errorCode ?? null,
+    });
+  }
+
+  private validateDeclaredShopAndEnv(
+    projectId: string,
+    workspaceId: string | undefined,
+    declaredShopId: string | undefined,
+    declaredEnvironment: string | undefined,
+    mode: 'warn' | 'enforce',
+  ): { shopId?: string; environment?: ShopEnvironment; wouldDenyCode?: string } {
+    const registry = this.controlPlaneRuntime?.projects;
+    const normalizedDeclaredEnv = declaredEnvironment
+      ? declaredEnvironment.trim().toLowerCase()
+      : undefined;
+    if (declaredShopId) {
+      const parsedShop = parseShopId(declaredShopId);
+      if (!parsedShop) {
+        if (mode !== 'enforce') return { wouldDenyCode: 'SHOP_IDENTITY_MISMATCH' };
+        throw new CapabilityError(
+          'SHOP_IDENTITY_MISMATCH',
+          `Declared shopId '${declaredShopId}' is invalid. Expected '<haravan|sapo|shopify|non-shop>:<domain-or-slug>'.`,
+          { projectId, declaredShopId },
+        );
+      }
+      let binding;
+      if (registry && projectId && projectId !== CONTROL_PLANE_DEFAULT_PROJECT_ID && projectId !== 'default-project') {
+        try {
+          binding = registry.findShopBinding(projectId, parsedShop.shopId);
+        } catch {
+          binding = undefined;
+        }
+      }
+      if (!binding || (binding.workspaceId && workspaceId && binding.workspaceId !== workspaceId)) {
+        // Warn mode never stamps an unbound shop as authority; it only records the would-be denial.
+        if (mode !== 'enforce') return { wouldDenyCode: 'SHOP_IDENTITY_MISMATCH' };
+        throw new CapabilityError(
+          'SHOP_IDENTITY_MISMATCH',
+          `Declared shop '${parsedShop.shopId}' is not bound to project '${projectId}'. ` +
+            `Khai báo binding bằng lệnh: node scripts/antifan-project-binding.mjs set --project ${projectId} --shop ${parsedShop.shopId}`,
+          { projectId, workspaceId, declaredShopId: parsedShop.shopId, boundWorkspaceId: binding?.workspaceId },
+        );
+      }
+      const authoritativeEnv = effectiveShopEnvironment(binding);
+      if (normalizedDeclaredEnv && normalizedDeclaredEnv !== authoritativeEnv) {
+        if (mode === 'enforce') {
+          throw new CapabilityError(
+            'ENVIRONMENT_MISMATCH',
+            `Declared environment '${declaredEnvironment}' conflicts with binding environment '${authoritativeEnv}' for shop '${binding.shopId}'.`,
+            { projectId, shopId: binding.shopId, declaredEnvironment, expectedEnvironment: authoritativeEnv },
+          );
+        }
+        return {
+          shopId: binding.shopId,
+          environment: authoritativeEnv,
+          wouldDenyCode: 'ENVIRONMENT_MISMATCH',
+        };
+      }
+      return {
+        shopId: binding.shopId,
+        environment: authoritativeEnv,
+      };
+    }
+
+    if (registry && projectId && projectId !== CONTROL_PLANE_DEFAULT_PROJECT_ID && projectId !== 'default-project') {
+      try {
+        const bindings = registry.getShopBindings(projectId);
+        if (bindings.length === 1) {
+          const sole = bindings[0]!;
+          const authoritativeEnv = effectiveShopEnvironment(sole);
+          if (normalizedDeclaredEnv && normalizedDeclaredEnv !== authoritativeEnv) {
+            if (mode === 'enforce') {
+              throw new CapabilityError(
+                'ENVIRONMENT_MISMATCH',
+                `Declared environment '${declaredEnvironment}' conflicts with binding environment '${authoritativeEnv}' for shop '${sole.shopId}'.`,
+                { projectId, shopId: sole.shopId, declaredEnvironment, expectedEnvironment: authoritativeEnv },
+              );
+            }
+            return {
+              shopId: sole.shopId,
+              environment: authoritativeEnv,
+              wouldDenyCode: 'ENVIRONMENT_MISMATCH',
+            };
+          }
+          return {
+            shopId: sole.shopId,
+            environment: authoritativeEnv,
+          };
+        }
+      } catch {}
+    }
+
+    return {};
   }
   public setCloseAdmission(admission?: PageCloseAdmission): void {
     this.closeAdmission = admission;
@@ -1163,9 +1365,28 @@ export class BridgeServer {
           const responseHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
           if (isAllowedOrigin) responseHeaders['Access-Control-Allow-Origin'] = rawOrigin;
 
+          let pairingActorForAudit: McpAuditEvent['actor'] | undefined;
+          let pairingProjectIdForAudit: string | undefined;
+          let pairingWorkspaceIdForAudit: string | undefined;
+          let pairingShopIdForAudit: string | undefined;
+          let pairingEnvForAudit: ShopEnvironment | undefined;
+          let pairingGrantForAudit: string | undefined;
+          let pairingTabIdForAudit: string | undefined;
+          let pairingClientClassForAudit: string | undefined;
+
           try {
             const data = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
             const { code, clientClass, clientId, requestedGrant } = data;
+            pairingClientClassForAudit = typeof clientClass === 'string' ? clientClass : undefined;
+            const nonEmptyStr = (v: unknown): string | undefined =>
+              typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined;
+            const auditTerminalSessionId = nonEmptyStr(data.terminalSessionId);
+            pairingActorForAudit = this.sanitizeIncomingActor(data.actor, auditTerminalSessionId);
+            pairingProjectIdForAudit = nonEmptyStr(data.declaredProjectId) ?? nonEmptyStr(data.projectId);
+            pairingWorkspaceIdForAudit = nonEmptyStr(data.declaredWorkspaceId) ?? nonEmptyStr(data.workspaceId);
+            pairingShopIdForAudit = nonEmptyStr(data.declaredShopId) ?? nonEmptyStr(data.shopId);
+            pairingGrantForAudit = typeof requestedGrant === 'string' ? requestedGrant : undefined;
+            pairingTabIdForAudit = nonEmptyStr(data.tabId);
 
             if (!code || typeof code !== 'string' || !clientClass || typeof clientClass !== 'string') {
               res.writeHead(400, responseHeaders);
@@ -1245,6 +1466,19 @@ export class BridgeServer {
             if (requestedGrant !== undefined && (typeof requestedGrant !== 'string' || !(requestedGrant in grantRanks))) {
               record.failedAttempts++;
               this.recordPairingRefusal('PAIRING_GRANT_UNKNOWN');
+              if (clientClass === 'mcp') {
+                this.emitPairingAudit({
+                  actor: pairingActorForAudit,
+                  projectId: pairingProjectIdForAudit,
+                  workspaceId: pairingWorkspaceIdForAudit,
+                  shopId: pairingShopIdForAudit,
+                  capability: '/api/pairing/exchange',
+                  grant: typeof requestedGrant === 'string' ? requestedGrant : String(requestedGrant),
+                  tabId: pairingTabIdForAudit,
+                  outcome: 'denied',
+                  errorCode: 'PAIRING_GRANT_UNKNOWN',
+                });
+              }
               res.writeHead(400, responseHeaders);
               res.end(JSON.stringify({
                 error: 'PAIRING_GRANT_UNKNOWN',
@@ -1258,6 +1492,19 @@ export class BridgeServer {
               if (requestedRank > ceilingRank) {
                 record.failedAttempts++;
                 this.recordPairingRefusal('PAIRING_GRANT_CEILING_EXCEEDED');
+                if (clientClass === 'mcp') {
+                  this.emitPairingAudit({
+                    actor: pairingActorForAudit,
+                    projectId: pairingProjectIdForAudit,
+                    workspaceId: pairingWorkspaceIdForAudit,
+                    shopId: pairingShopIdForAudit,
+                    capability: '/api/pairing/exchange',
+                    grant: requestedGrant,
+                    tabId: pairingTabIdForAudit,
+                    outcome: 'denied',
+                    errorCode: 'PAIRING_GRANT_CEILING_EXCEEDED',
+                  });
+                }
                 res.writeHead(403, responseHeaders);
                 res.end(JSON.stringify({
                   error: 'PAIRING_GRANT_CEILING_EXCEEDED',
@@ -1277,10 +1524,11 @@ export class BridgeServer {
                 return;
               }
 
+              const p0Mode = resolveP0IdentityMode();
               const runId = makeControlPlaneId('run');
               const attemptId = makeControlPlaneId('attempt');
               const binding = this.runtimeBindingProvider ? this.runtimeBindingProvider() : undefined;
-              const suppliedTabId = typeof data.tabId === 'string' && data.tabId.trim() ? data.tabId.trim() : undefined;
+              const suppliedTabId = nonEmptyStr(data.tabId);
               // Stale-proxy detection: a proxy process survives Desktop restarts and
               // keeps running whatever antifan-omp-mcp.cjs was loaded at spawn. The
               // client sends its own script hash; the bridge echoes the hash of the
@@ -1296,10 +1544,17 @@ export class BridgeServer {
                     'the proxy was spawned before this build and will keep old dispatch behavior until its session relaunches.'
                 );
               }
-              const terminalSessionId = typeof data.terminalSessionId === 'string' && data.terminalSessionId.trim() ? data.terminalSessionId.trim() : undefined;
+              const terminalSessionId = nonEmptyStr(data.terminalSessionId);
               const suppliedProjectId = typeof data.projectId === 'string' ? data.projectId.trim() : undefined;
               const suppliedWorkspaceId = typeof data.workspaceId === 'string' ? data.workspaceId.trim() : undefined;
               const staleAnchor = Boolean(suppliedTabId && !this.hostTabExists(suppliedTabId, this.hostForRpcTab(suppliedTabId)));
+              // Only the explicit declaration is identity: a plain projectId/workspaceId is the
+              // proxy echoing its previous binding (often the default project), not a claim.
+              const declaredProjectId = nonEmptyStr(data.declaredProjectId);
+              const declaredWorkspaceId = nonEmptyStr(data.declaredWorkspaceId);
+              const declaredShopId = nonEmptyStr(data.declaredShopId) ?? nonEmptyStr(data.shopId);
+              const declaredEnvironment = nonEmptyStr(data.declaredEnvironment) ?? nonEmptyStr(data.environment);
+              const actor = this.sanitizeIncomingActor(data.actor, terminalSessionId);
               const blankScopeSupplied =
                 (Object.prototype.hasOwnProperty.call(data, 'projectId') && data.projectId !== undefined && !suppliedProjectId) ||
                 (Object.prototype.hasOwnProperty.call(data, 'workspaceId') && data.workspaceId !== undefined && !suppliedWorkspaceId);
@@ -1313,19 +1568,59 @@ export class BridgeServer {
               if (staleAnchor && (blankScopeSupplied || !terminalSessionId || !this.controlPlaneRuntime || (!hasMeasuredTerminalScope && (!suppliedProjectId || !suppliedWorkspaceId)))) {
                 throw new CapabilityError('TARGET_STALE', 'Pairing anchor tab is not live in this bridge');
               }
-              const ambientTabFitsTerminal = (tabId: string | undefined): tabId is string => {
+
+              if (declaredProjectId) {
+                if (declaredProjectId === CONTROL_PLANE_DEFAULT_PROJECT_ID || declaredProjectId === 'default-project') {
+                  throw new CapabilityError(
+                    'PROJECT_IDENTITY_REQUIRED',
+                    buildProjectIdentityRequiredMessage('Default placeholder projectId cannot be used for explicit pairing'),
+                    { declaredProjectId },
+                  );
+                }
+                if (this.controlPlaneRuntime?.projects) {
+                  const openExists = this.controlPlaneRuntime.projects.listProjects().some(
+                    (proj) => proj.id === declaredProjectId && proj.state === 'open',
+                  );
+                  if (!openExists) {
+                    throw new CapabilityError(
+                      'PROJECT_IDENTITY_REQUIRED',
+                      buildProjectIdentityRequiredMessage(`Project '${declaredProjectId}' does not exist in ProjectRegistry or is closed`, { projectId: declaredProjectId }),
+                      { declaredProjectId },
+                    );
+                  }
+                } else if (binding?.projectId && declaredProjectId !== binding.projectId) {
+                  throw new CapabilityError(
+                    'PROJECT_IDENTITY_REQUIRED',
+                    buildProjectIdentityRequiredMessage(`Project '${declaredProjectId}' does not match bridge runtime project`, { projectId: declaredProjectId }),
+                    { declaredProjectId },
+                  );
+                }
+              }
+
+              const ambientTabFitsScope = (tabId: string | undefined): tabId is string => {
                 if (!tabId) return false;
-                if (pairingTerminalScope?.kind !== 'measured') return true;
-                if (typeof this.controlPlaneRuntime?.resolveTabAffiliation !== 'function') return true;
-                const affiliation = this.controlPlaneRuntime.resolveTabAffiliation(tabId);
-                return !affiliation?.projectId || affiliation.projectId === pairingTerminalScope.projectId;
+                if (pairingTerminalScope?.kind === 'measured') {
+                  if (typeof this.controlPlaneRuntime?.resolveTabAffiliation !== 'function') return true;
+                  const affiliation = this.controlPlaneRuntime.resolveTabAffiliation(tabId);
+                  return !affiliation?.projectId || affiliation.projectId === pairingTerminalScope.projectId;
+                }
+                if (declaredProjectId) {
+                  if (typeof this.controlPlaneRuntime?.resolveTabAffiliation !== 'function') return false;
+                  const affiliation = this.controlPlaneRuntime.resolveTabAffiliation(tabId);
+                  return affiliation?.projectId === declaredProjectId;
+                }
+                if (!terminalSessionId && p0Mode === 'enforce') {
+                  return false;
+                }
+                return true;
               };
-              const ambientBindingTabId = ambientTabFitsTerminal(binding?.browserTarget?.tabId)
+              const ambientBindingTabId = ambientTabFitsScope(binding?.browserTarget?.tabId)
                 ? binding?.browserTarget?.tabId
                 : undefined;
               const evidenceTabId = staleAnchor ? undefined : suppliedTabId || ambientBindingTabId;
               const staleRecoveryProjectId = suppliedProjectId || (pairingTerminalScope?.kind === 'measured' ? pairingTerminalScope.projectId : undefined);
               const staleRecoveryWorkspaceId = suppliedWorkspaceId || (pairingTerminalScope?.kind === 'measured' ? pairingTerminalScope.workspaceId : undefined);
+              const allowCwdFallback = !(p0Mode === 'enforce' && !declaredProjectId && !terminalSessionId);
               let measuredWorkspace;
               try {
                 measuredWorkspace = this.controlPlaneRuntime?.resolveBrowserSessionWorkspace({
@@ -1333,8 +1628,11 @@ export class BridgeServer {
                   originTerminalSessionId: terminalSessionId,
                   projectId: staleAnchor ? staleRecoveryProjectId : undefined,
                   workspaceId: staleAnchor ? staleRecoveryWorkspaceId : undefined,
+                  declaredProjectId,
+                  declaredWorkspaceId,
                   requireMeasuredTerminalScope: staleAnchor,
-                  cwd: typeof data.cwd === 'string' ? data.cwd : undefined,
+                  allowCwdFallback,
+                  cwd: allowCwdFallback && typeof data.cwd === 'string' ? data.cwd : undefined,
                 });
               } catch (scopeError: unknown) {
                 // The anchor is dead, so the caller's projectId/workspaceId are
@@ -1354,8 +1652,17 @@ export class BridgeServer {
                   originTerminalSessionId: terminalSessionId,
                 });
               }
-              const projectId = measuredWorkspace?.projectId || binding?.projectId || 'default-project';
-              const workspaceId = measuredWorkspace?.id || binding?.workspaceId || 'default-workspace';
+              const projectId = measuredWorkspace?.projectId || declaredProjectId || binding?.projectId || 'default-project';
+              const workspaceId = measuredWorkspace?.id || declaredWorkspaceId || binding?.workspaceId || 'default-workspace';
+              pairingProjectIdForAudit = projectId;
+              pairingWorkspaceIdForAudit = workspaceId;
+
+              const shopCheck = this.validateDeclaredShopAndEnv(projectId, workspaceId, declaredShopId, declaredEnvironment, p0Mode);
+              const shopId = shopCheck.shopId;
+              const environment = shopCheck.environment;
+              pairingShopIdForAudit = shopId ?? declaredShopId;
+              pairingEnvForAudit = environment;
+
               const lease = binding?.lease ? { ...binding.lease, projectId, workspaceId } : {
                 runtimeId: makeControlPlaneId('runtime'),
                 projectId,
@@ -1371,12 +1678,55 @@ export class BridgeServer {
               // missing `requestedGrant` into an unexplained POLICY_DENIED much later on an eval-risk
               // capability (anti.browser.evaluate / anti.inspect.eval), which reads like an
               // --allow-eval problem and is not one. The default stays fail-closed; it is just loud.
-              const grantSource: 'requested' | 'ceiling' | 'default' = requestedGrant
+              let grantSource: 'requested' | 'ceiling' | 'default' | 'identity-unbound-read-only' = requestedGrant
                 ? 'requested'
                 : record.requestedGrantCeiling
                 ? 'ceiling'
                 : 'default';
-              const grant = (requestedGrant || record.requestedGrantCeiling || 'write') as 'read' | 'write' | 'execute' | 'eval';
+              let grant = (requestedGrant || record.requestedGrantCeiling || 'write') as 'read' | 'write' | 'execute' | 'eval';
+              let wouldDeny = Boolean(shopCheck.wouldDenyCode);
+              let wouldDenyCode: string | null = shopCheck.wouldDenyCode ?? null;
+
+              if (p0Mode === 'warn' && data.defaultImplicitGrantWarn === true && !terminalSessionId) {
+                wouldDeny = true;
+                wouldDenyCode = wouldDenyCode || 'POLICY_DENIED';
+              }
+
+              const hasVerifiedIdentity = Boolean(
+                declaredProjectId ||
+                terminalSessionId ||
+                (pairingTerminalScope?.kind === 'measured'),
+              );
+              const isDefaultOrUnidentified = !hasVerifiedIdentity ||
+                projectId === CONTROL_PLANE_DEFAULT_PROJECT_ID ||
+                projectId === 'default-project';
+
+              if (isDefaultOrUnidentified) {
+                const grantRank = grantRanks[grant] ?? 1;
+                if (p0Mode === 'enforce') {
+                  if (requestedGrant && grantRank > grantRanks.read!) {
+                    throw new CapabilityError(
+                      'PROJECT_IDENTITY_REQUIRED',
+                      buildProjectIdentityRequiredMessage(
+                        `Pairing with grant '${requestedGrant}' requires an explicit verified project identity`,
+                      ),
+                      { requestedGrant, projectId },
+                    );
+                  }
+                  if (!requestedGrant && !record.requestedGrantCeiling) {
+                    grant = 'read';
+                    grantSource = 'identity-unbound-read-only';
+                  } else if (grantRank > grantRanks.read!) {
+                    grant = 'read';
+                    grantSource = 'identity-unbound-read-only';
+                  }
+                } else if (grantRank > grantRanks.read!) {
+                  wouldDeny = true;
+                  wouldDenyCode = wouldDenyCode || 'PROJECT_IDENTITY_REQUIRED';
+                }
+              }
+
+              pairingGrantForAudit = grant;
               if (grantSource === 'default') {
                 console.warn(
                   '[BridgeServer] MCP pairing declared no requestedGrant; minting attachment with grant ' +
@@ -1395,7 +1745,16 @@ export class BridgeServer {
               const effectiveTabId = staleAnchor ? undefined :
                 suppliedTabId ||
                 ambientBindingTabId ||
-                (autoTabId && ambientTabFitsTerminal(autoTabId) && this.hostTabExists(autoTabId, this.hostForRpcTab(autoTabId)) ? autoTabId : undefined);
+                (autoTabId && ambientTabFitsScope(autoTabId) && this.hostTabExists(autoTabId, this.hostForRpcTab(autoTabId)) ? autoTabId : undefined);
+              pairingTabIdForAudit = effectiveTabId;
+
+              if (p0Mode === 'warn' && effectiveTabId && typeof this.controlPlaneRuntime?.resolveTabAffiliation === 'function') {
+                const effectiveAffil = this.controlPlaneRuntime.resolveTabAffiliation(effectiveTabId);
+                if (effectiveAffil?.projectId && effectiveAffil.projectId !== projectId) {
+                  wouldDeny = true;
+                  wouldDenyCode = wouldDenyCode || 'POLICY_DENIED';
+                }
+              }
 
               const effectiveHost = effectiveTabId ? this.hostForRpcTab(effectiveTabId) : this.tabHost;
               const liveTabUrl = effectiveTabId ? this.getLiveTabUrl(effectiveTabId, effectiveHost) : undefined;
@@ -1440,8 +1799,33 @@ export class BridgeServer {
                   documentGeneration: browserTarget?.documentGeneration,
                   ttlMs: 3_600_000,
                   ...(originTerminalSessionId ? { originTerminalSessionId } : {}),
+                  ...(shopId !== undefined ? { shopId } : {}),
+                  ...(environment !== undefined ? { environment } : {}),
+                  actor,
                 }
               );
+
+              this.emitPairingAudit({
+                attachmentId: launch.attachmentId,
+                actor,
+                projectId,
+                workspaceId,
+                shopId,
+                environment,
+                capability: '/api/pairing/exchange',
+                grant,
+                tabId: effectiveTabId,
+                redactedTarget: {
+                  p0Mode,
+                  grantSource,
+                  ...(declaredProjectId ? { declaredProjectId } : {}),
+                  ...(declaredShopId ? { declaredShopId } : {}),
+                  ...(effectiveTabId ? { tabId: effectiveTabId } : {}),
+                },
+                outcome: wouldDeny ? 'would-deny' : 'completed',
+                wouldDeny,
+                errorCode: wouldDeny ? wouldDenyCode : null,
+              });
 
               res.writeHead(200, responseHeaders);
               res.end(JSON.stringify({
@@ -1454,6 +1838,9 @@ export class BridgeServer {
                 attemptId,
                 projectId,
                 workspaceId,
+                ...(shopId !== undefined ? { shopId } : {}),
+                ...(environment !== undefined ? { environment } : {}),
+                p0IdentityMode: p0Mode,
                 host: this.host,
                 port: this.port,
                 expiresAt: launch.expiresAt,
@@ -1500,7 +1887,28 @@ export class BridgeServer {
             }
           } catch (err: unknown) {
             if (err instanceof CapabilityError) {
-              const status = err.code === 'TARGET_STALE' || err.code === 'PROJECT_MISMATCH' || err.code === 'WORKSPACE_MISMATCH' ? 409 : 403;
+              if (!pairingClientClassForAudit || pairingClientClassForAudit === 'mcp') {
+                this.emitPairingAudit({
+                  actor: pairingActorForAudit,
+                  projectId: pairingProjectIdForAudit,
+                  workspaceId: pairingWorkspaceIdForAudit,
+                  shopId: pairingShopIdForAudit,
+                  environment: pairingEnvForAudit,
+                  capability: '/api/pairing/exchange',
+                  grant: pairingGrantForAudit,
+                  tabId: pairingTabIdForAudit,
+                  outcome: 'denied',
+                  errorCode: err.code,
+                });
+              }
+              const status =
+                err.code === 'TARGET_STALE' ||
+                err.code === 'PROJECT_MISMATCH' ||
+                err.code === 'WORKSPACE_MISMATCH' ||
+                err.code === 'SHOP_IDENTITY_MISMATCH' ||
+                err.code === 'ENVIRONMENT_MISMATCH'
+                  ? 409
+                  : 403;
               res.writeHead(status, responseHeaders);
               res.end(JSON.stringify({ error: err.code, message: redactCredentials(err.message), details: err.details }));
               return;
@@ -2854,19 +3262,108 @@ export class BridgeServer {
           const mintedTabs: Array<{ id: string; host: NativeTabHost }> = [];
           let boundAffinityTerminalId: string | undefined;
           let boundAffinityHost: NativeTabHost | undefined;
+          const p0Mode = resolveP0IdentityMode();
+          const nonEmptyStartStr = (v: unknown): string | undefined =>
+            typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined;
+          const startTerminalSessionId = nonEmptyStartStr(p.terminalSessionId);
+          const startActor = this.sanitizeIncomingActor(p.actor, startTerminalSessionId);
+          let startAuditProjectId = nonEmptyStartStr(p.declaredProjectId) ?? nonEmptyStartStr(p.projectId);
+          let startAuditWorkspaceId = nonEmptyStartStr(p.declaredWorkspaceId) ?? nonEmptyStartStr(p.workspaceId);
+          let startAuditShopId = nonEmptyStartStr(p.declaredShopId) ?? nonEmptyStartStr(p.shopId);
+          let startAuditEnv: ShopEnvironment | undefined;
+          let startAuditGrant = nonEmptyStartStr(p.grant);
+          let startAuditTabId = nonEmptyStartStr(p.tabId);
           try {
             // Hoisted: the terminal id both steers tab selection below and stamps the
             // minted attachment's origin so the control plane scopes it to the
             // terminal's own project (and re-checks that scope on every dispatch).
-            const terminalSessionId = typeof p.terminalSessionId === 'string' && p.terminalSessionId.trim() ? p.terminalSessionId.trim() : undefined;
+            const terminalSessionId = startTerminalSessionId;
             const terminalGen = typeof p.terminalGeneration === 'string' || typeof p.terminalGeneration === 'number' ? p.terminalGeneration : undefined;
-            let tabId = typeof p.tabId === 'string' && p.tabId.trim() ? p.tabId.trim() : undefined;
-            const requestProjectId = typeof p.projectId === 'string' && p.projectId.trim() ? p.projectId.trim() : undefined;
-            const requestWorkspaceId = typeof p.workspaceId === 'string' && p.workspaceId.trim() ? p.workspaceId.trim() : undefined;
-            const requestCwd = typeof p.cwd === 'string' && p.cwd.trim() ? p.cwd.trim() : undefined;
-            let effectiveProjectId = requestProjectId;
-            let effectiveWorkspaceId = requestWorkspaceId;
+            let tabId = nonEmptyStartStr(p.tabId);
+            const requestProjectId = nonEmptyStartStr(p.projectId);
+            const requestWorkspaceId = nonEmptyStartStr(p.workspaceId);
+            const declaredProjectId = nonEmptyStartStr(p.declaredProjectId);
+            const declaredWorkspaceId = nonEmptyStartStr(p.declaredWorkspaceId);
+            const declaredShopId = nonEmptyStartStr(p.declaredShopId) ?? nonEmptyStartStr(p.shopId);
+            const declaredEnvironment = nonEmptyStartStr(p.declaredEnvironment) ?? nonEmptyStartStr(p.environment);
+            const requestCwd = nonEmptyStartStr(p.cwd);
+            let effectiveProjectId = declaredProjectId ?? requestProjectId;
+            let effectiveWorkspaceId = declaredWorkspaceId ?? requestWorkspaceId;
             const wantsVisibleTab = Boolean(p.userFacing ?? p.interactive ?? false);
+            let startWouldDeny = p0Mode === 'warn' && p.defaultImplicitGrantWarn === true && !terminalSessionId;
+            let startWouldDenyCode: string | null = startWouldDeny ? 'POLICY_DENIED' : null;
+
+            if (declaredProjectId) {
+              if (declaredProjectId === CONTROL_PLANE_DEFAULT_PROJECT_ID || declaredProjectId === 'default-project') {
+                throw new CapabilityError(
+                  'PROJECT_IDENTITY_REQUIRED',
+                  buildProjectIdentityRequiredMessage('Default placeholder projectId cannot be used for explicit startSession'),
+                  { declaredProjectId },
+                );
+              }
+              if (typeof this.controlPlaneRuntime.projects?.listProjects === 'function') {
+                const openExists = this.controlPlaneRuntime.projects.listProjects().some(
+                  (proj) => proj.id === declaredProjectId && proj.state === 'open',
+                );
+                if (!openExists) {
+                  throw new CapabilityError(
+                    'PROJECT_IDENTITY_REQUIRED',
+                    buildProjectIdentityRequiredMessage(`Project '${declaredProjectId}' does not exist in ProjectRegistry or is closed`, { projectId: declaredProjectId }),
+                    { declaredProjectId },
+                  );
+                }
+              }
+            }
+
+            let resolvedShopCheck: { shopId?: string; environment?: ShopEnvironment; wouldDenyCode?: string } = {};
+            const preCheckProjectId = terminalSessionId
+              ? (this.controlPlaneRuntime.resolveTerminalScope(terminalSessionId).kind === 'measured'
+                  ? (this.controlPlaneRuntime.resolveTerminalScope(terminalSessionId) as { kind: 'measured'; projectId: string }).projectId
+                  : declaredProjectId)
+              : declaredProjectId;
+            if (preCheckProjectId) {
+              resolvedShopCheck = this.validateDeclaredShopAndEnv(
+                preCheckProjectId,
+                declaredWorkspaceId,
+                declaredShopId,
+                declaredEnvironment,
+                p0Mode,
+              );
+              if (resolvedShopCheck.wouldDenyCode) {
+                startWouldDeny = true;
+                startWouldDenyCode = startWouldDenyCode || resolvedShopCheck.wouldDenyCode;
+              }
+              startAuditShopId = resolvedShopCheck.shopId ?? startAuditShopId;
+              startAuditEnv = resolvedShopCheck.environment;
+            }
+
+            const grantRanksStart: Record<string, number> = { read: 1, write: 2, execute: 3, eval: 4 };
+            const requestedStartGrant = nonEmptyStartStr(p.grant);
+            let effectiveStartGrant: 'read' | 'write' | 'execute' | 'eval';
+            const hasStartIdentity = Boolean(declaredProjectId || terminalSessionId);
+            if (!hasStartIdentity) {
+              if (p0Mode === 'enforce') {
+                if (requestedStartGrant && (grantRanksStart[requestedStartGrant] ?? 99) > grantRanksStart.read!) {
+                  throw new CapabilityError(
+                    'PROJECT_IDENTITY_REQUIRED',
+                    buildProjectIdentityRequiredMessage(
+                      `startSession with grant '${requestedStartGrant}' requires explicit project identity (ANTIFAN_PROJECT_ID)`,
+                    ),
+                    { requestedGrant: requestedStartGrant },
+                  );
+                }
+                effectiveStartGrant = 'read';
+              } else {
+                effectiveStartGrant = (requestedStartGrant || 'eval') as 'read' | 'write' | 'execute' | 'eval';
+                if ((grantRanksStart[effectiveStartGrant] ?? 99) > grantRanksStart.read!) {
+                  startWouldDeny = true;
+                  startWouldDenyCode = startWouldDenyCode || 'PROJECT_IDENTITY_REQUIRED';
+                }
+              }
+            } else {
+              effectiveStartGrant = (requestedStartGrant || (p0Mode === 'enforce' && !terminalSessionId ? 'read' : 'eval')) as 'read' | 'write' | 'execute' | 'eval';
+            }
+            startAuditGrant = effectiveStartGrant;
             // Every mint/lookup below runs on the host that owns the terminal or the
             // attachment's bound tab — never the construction host. The resolved host and
             // pinned capsule travel together so tab ownership, affinity, and capsule agree.
@@ -2984,8 +3481,33 @@ export class BridgeServer {
                   }
 
                   let mintProjectId: string | undefined = requestProjectId === CONTROL_PLANE_DEFAULT_PROJECT_ID ? undefined : requestProjectId;
+                  const allowStartCwdFallback = p0Mode !== 'enforce' && !declaredProjectId;
                   if (typeof this.controlPlaneRuntime.resolveWorkspaceForSession === 'function') {
-                    if (requestCwd) {
+                    if (declaredProjectId) {
+                      const declaredWs = this.controlPlaneRuntime.resolveWorkspaceForSession({
+                        projectId: declaredProjectId,
+                        workspaceId: declaredWorkspaceId,
+                        allowCwdFallback: false,
+                        strictProjectResolution: true,
+                      });
+                      if (boundRecord?.projectId && boundRecord.projectId !== CONTROL_PLANE_DEFAULT_PROJECT_ID && declaredWs.projectId !== boundRecord.projectId) {
+                        throw new CapabilityError(
+                          'PROJECT_MISMATCH',
+                          `Declared project '${declaredWs.projectId}' conflicts with bound attachment project '${boundRecord.projectId}'`,
+                          { declaredProjectId: declaredWs.projectId, attachmentProjectId: boundRecord.projectId }
+                        );
+                      }
+                      if (boundRecord?.workspaceId && declaredWorkspaceId && declaredWs.id !== boundRecord.workspaceId) {
+                        throw new CapabilityError(
+                          'WORKSPACE_MISMATCH',
+                          `Declared workspace '${declaredWs.id}' conflicts with bound attachment workspace '${boundRecord.workspaceId}'`,
+                          { declaredWorkspaceId: declaredWs.id, attachmentWorkspaceId: boundRecord.workspaceId }
+                        );
+                      }
+                      effectiveProjectId = declaredWs.projectId;
+                      effectiveWorkspaceId = declaredWs.id;
+                      mintProjectId = declaredWs.projectId === CONTROL_PLANE_DEFAULT_PROJECT_ID ? undefined : declaredWs.projectId;
+                    } else if (allowStartCwdFallback && requestCwd) {
                       const cwdWorkspace = this.controlPlaneRuntime.resolveWorkspaceForSession({ cwd: requestCwd });
                       if (requestProjectId && requestProjectId !== cwdWorkspace.projectId) {
                         throw new CapabilityError(
@@ -3014,6 +3536,10 @@ export class BridgeServer {
                           `Resolved cwd workspace '${cwdWorkspace.id}' conflicts with bound attachment workspace '${boundRecord.workspaceId}'`,
                           { cwdWorkspaceId: cwdWorkspace.id, attachmentWorkspaceId: boundRecord.workspaceId, cwd: requestCwd }
                         );
+                      }
+                      if (cwdWorkspace.projectId !== CONTROL_PLANE_DEFAULT_PROJECT_ID) {
+                        startWouldDeny = true;
+                        startWouldDenyCode = startWouldDenyCode || 'PROJECT_IDENTITY_REQUIRED';
                       }
                       effectiveProjectId = cwdWorkspace.projectId;
                       effectiveWorkspaceId = cwdWorkspace.id;
@@ -3115,19 +3641,26 @@ export class BridgeServer {
             } : undefined;
 
             const ownerPid = typeof p.ownerPid === 'number' && p.ownerPid > 0 ? p.ownerPid : undefined;
+            const allowCliCwdFallback = !(p0Mode === 'enforce' && !declaredProjectId && !terminalSessionId);
             let res;
             try {
               res = await this.controlPlaneRuntime.createCliSession({
                 projectId: effectiveProjectId,
                 workspaceId: effectiveWorkspaceId,
-                cwd: requestCwd,
+                declaredProjectId,
+                declaredWorkspaceId,
+                allowCwdFallback: allowCliCwdFallback,
+                cwd: allowCliCwdFallback ? requestCwd : undefined,
                 backendId: p.backendId || 'cli',
-                grant: p.grant || 'eval',
+                grant: effectiveStartGrant,
                 tabId,
                 browserEpoch: p.browserEpoch,
                 ttlMs: typeof p.ttlMs === 'number' ? Math.min(Math.max(p.ttlMs, 10_000), 86_400_000) : 7_200_000,
                 ownerPid,
                 originTerminalSessionId: terminalSessionId,
+                shopId: resolvedShopCheck.shopId,
+                environment: resolvedShopCheck.environment,
+                actor: startActor,
               });
             } catch (err: unknown) {
               // Recover only from the project-policy refusal of a tab THIS call inferred:
@@ -3182,19 +3715,86 @@ export class BridgeServer {
                 res = await this.controlPlaneRuntime.createCliSession({
                   projectId: effectiveProjectId,
                   workspaceId: effectiveWorkspaceId,
-                  cwd: requestCwd,
+                  declaredProjectId,
+                  declaredWorkspaceId,
+                  allowCwdFallback: allowCliCwdFallback,
+                  cwd: allowCliCwdFallback ? requestCwd : undefined,
                   backendId: p.backendId || 'cli',
-                  grant: p.grant || 'eval',
+                  grant: effectiveStartGrant,
                   tabId,
                   browserEpoch: p.browserEpoch,
                   ttlMs: typeof p.ttlMs === 'number' ? Math.min(Math.max(p.ttlMs, 10_000), 86_400_000) : 7_200_000,
                   ownerPid,
                   originTerminalSessionId: terminalSessionId,
+                  shopId: resolvedShopCheck.shopId,
+                  environment: resolvedShopCheck.environment,
+                  actor: startActor,
                 });
               } else {
                 throw err;
               }
             }
+
+            if (!preCheckProjectId && declaredShopId) {
+              try {
+                resolvedShopCheck = this.validateDeclaredShopAndEnv(
+                  res.launch.projectId,
+                  res.launch.workspaceId,
+                  declaredShopId,
+                  declaredEnvironment,
+                  p0Mode,
+                );
+                if (resolvedShopCheck.wouldDenyCode) {
+                  startWouldDeny = true;
+                  startWouldDenyCode = startWouldDenyCode || resolvedShopCheck.wouldDenyCode;
+                }
+                if (resolvedShopCheck.shopId || resolvedShopCheck.environment) {
+                  await this.controlPlaneRuntime.runs.attachments.setAttachmentIdentityMetadata(res.launch.attachmentId, {
+                    shopId: resolvedShopCheck.shopId,
+                    environment: resolvedShopCheck.environment,
+                    actor: startActor,
+                  });
+                }
+              } catch (shopErr) {
+                await this.controlPlaneRuntime.endCliSession(res.run.id, res.attempt.id, 'cancelled', 'shop_identity_mismatch').catch(() => {});
+                throw shopErr;
+              }
+            }
+
+            startAuditProjectId = res.launch.projectId;
+            startAuditWorkspaceId = res.launch.workspaceId;
+            startAuditShopId = resolvedShopCheck.shopId ?? startAuditShopId;
+            startAuditEnv = resolvedShopCheck.environment;
+            startAuditTabId = res.launch.tabId || tabId;
+
+            if (p0Mode === 'warn' && startAuditTabId && typeof this.controlPlaneRuntime.resolveTabAffiliation === 'function') {
+              const affil = this.controlPlaneRuntime.resolveTabAffiliation(startAuditTabId);
+              if (affil?.projectId && affil.projectId !== res.launch.projectId) {
+                startWouldDeny = true;
+                startWouldDenyCode = startWouldDenyCode || 'POLICY_DENIED';
+              }
+            }
+
+            this.emitPairingAudit({
+              attachmentId: res.launch.attachmentId,
+              actor: startActor,
+              projectId: res.launch.projectId,
+              workspaceId: res.launch.workspaceId,
+              shopId: resolvedShopCheck.shopId,
+              environment: resolvedShopCheck.environment,
+              capability: 'antifan.cli.startSession',
+              grant: effectiveStartGrant,
+              tabId: startAuditTabId,
+              redactedTarget: {
+                p0Mode,
+                ...(declaredProjectId ? { declaredProjectId } : {}),
+                ...(declaredShopId ? { declaredShopId } : {}),
+                ...(startAuditTabId ? { tabId: startAuditTabId } : {}),
+              },
+              outcome: startWouldDeny ? 'would-deny' : 'completed',
+              wouldDeny: startWouldDeny,
+              errorCode: startWouldDeny ? startWouldDenyCode : null,
+            });
             if (sessionFilter) {
               this.sessionCapabilityFilters.set(res.launch.attachmentId, sessionFilter);
               if (res.run?.id) this.sessionCapabilityFilters.set(res.run.id, sessionFilter);
@@ -3218,6 +3818,10 @@ export class BridgeServer {
               secret: res.launch.secret,
               projectId: res.launch.projectId,
               workspaceId: res.launch.workspaceId,
+              ...(resolvedShopCheck.shopId !== undefined ? { shopId: resolvedShopCheck.shopId } : {}),
+              ...(resolvedShopCheck.environment !== undefined ? { environment: resolvedShopCheck.environment } : {}),
+              grant: effectiveStartGrant,
+              p0IdentityMode: p0Mode,
               tabId: res.launch.tabId || tabId,
               authorityRevision: res.launch.authorityRevision,
               host: this.host,
@@ -3262,10 +3866,34 @@ export class BridgeServer {
               } catch {}
             }
             if (err instanceof CapabilityError) {
+              this.emitPairingAudit({
+                actor: startActor,
+                projectId: startAuditProjectId,
+                workspaceId: startAuditWorkspaceId,
+                shopId: startAuditShopId,
+                environment: startAuditEnv,
+                capability: 'antifan.cli.startSession',
+                grant: startAuditGrant,
+                tabId: startAuditTabId,
+                outcome: 'denied',
+                errorCode: err.code,
+              });
               const errorText = err.message.startsWith(`${err.code}:`) ? err.message : `${err.code}: ${err.message}`;
               respond(false, { code: err.code, message: err.message, ...(err.details ? { details: err.details } : {}) }, errorText);
             } else {
               const errorMsg = err instanceof Error ? err.message : String(err);
+              this.emitPairingAudit({
+                actor: startActor,
+                projectId: startAuditProjectId,
+                workspaceId: startAuditWorkspaceId,
+                shopId: startAuditShopId,
+                environment: startAuditEnv,
+                capability: 'antifan.cli.startSession',
+                grant: startAuditGrant,
+                tabId: startAuditTabId,
+                outcome: 'failed',
+                errorCode: 'START_SESSION_FAILED',
+              });
               respond(false, undefined, errorMsg);
             }
           }

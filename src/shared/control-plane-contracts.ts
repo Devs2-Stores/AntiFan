@@ -357,6 +357,12 @@ export interface MainResolvedAuthority {
   leaseExpiresAt: number;
   browserTarget?: BrowserTarget;
   issuedAt: number;
+  /** Shop the session declared, verified against the project's binding. */
+  shopId?: string;
+  /** Effective environment of `shopId`; absent means unclassified (`production`). */
+  environment?: ShopEnvironment;
+  /** Audit actor metadata propagated from the session attachment. */
+  actor?: McpAuditEvent['actor'];
 }
 
 export interface CapabilityEffectPolicy {
@@ -602,6 +608,12 @@ export interface AuthenticatedCapabilityContext {
   authorityRevision?: string;
   /** Terminal session that minted the attachment, when verified by the control plane. */
   originTerminalSessionId?: string;
+  /** Shop the session declared, verified against the project's binding. */
+  shopId?: string;
+  /** Effective environment of `shopId`; absent means unclassified (`production`). */
+  environment?: ShopEnvironment;
+  /** Audit actor metadata propagated from the session attachment. */
+  actor?: McpAuditEvent['actor'];
   dispatchChildIntent?: (spec: ChildDispatchSpec) => Promise<InternalChildCapabilityResponse>;
 }
 export type AttachmentState = 'issued' | 'bound' | 'active' | 'revoked' | 'expired' | 'stale' | 'suspended';
@@ -830,7 +842,9 @@ export type CapabilityErrorCode =
   | 'TAB_HAS_NO_COMMITTED_URL'
   | 'DIALOG_OPEN'
   | 'NO_DIALOG_OPEN'
-  | 'ANTI_BOT_CHALLENGE';
+  | 'ANTI_BOT_CHALLENGE'
+  | 'PROJECT_IDENTITY_REQUIRED'
+  | 'ENVIRONMENT_MISMATCH';
 
 /** Why a `TARGET_STALE` refusal was raised: lets a caller choose between re-inspecting, rebinding and giving up. */
 export type TargetStaleCause = 'dom-drift' | 'tab-gone' | 'poisoned' | 'unowned' | 'closing' | 'navigated-away';
@@ -1183,4 +1197,167 @@ export interface McpAuditEvent {
   wouldDeny?: boolean;
   errorCode?: string | null;
   durationMs?: number;
+}
+
+export type ShopPlatform = 'haravan' | 'sapo' | 'shopify' | 'non-shop';
+export type ShopWritePolicy = 'read-only' | 'dev-write' | 'prod-approval-required';
+
+export interface ProjectShopBinding {
+  shopId: string;
+  platform: ShopPlatform;
+  environment?: ShopEnvironment;
+  workspaceId?: string;
+  storefrontDomains?: string[];
+  adminOrigins?: string[];
+  liveThemeId?: string;
+  draftThemeIds?: string[];
+  allowedSheetIds?: string[];
+  allowedExternalDomains?: string[];
+  writePolicy?: ShopWritePolicy;
+  updatedAt?: number;
+  updatedBy?: 'owner' | 'migration';
+}
+
+const SHOP_ID_PATTERN = /^(haravan|sapo|shopify|non-shop):([a-z0-9][a-z0-9._-]{0,252})$/;
+const BINDING_THEME_ID_PATTERN = /^[0-9A-Za-z_-]{1,64}$/;
+const SHOP_PLATFORMS: ReadonlySet<string> = new Set(['haravan', 'sapo', 'shopify', 'non-shop']);
+const SHOP_ENVIRONMENTS: ReadonlySet<string> = new Set(['dev', 'staging', 'production']);
+const SHOP_WRITE_POLICIES: ReadonlySet<string> = new Set(['read-only', 'dev-write', 'prod-approval-required']);
+
+export function resolveP0IdentityMode(env: Record<string, string | undefined> = process.env): P0IdentityMode {
+  const raw = typeof env?.ANTIFAN_P0_IDENTITY_MODE === 'string'
+    ? env.ANTIFAN_P0_IDENTITY_MODE.trim().toLowerCase()
+    : '';
+  return raw === 'enforce' ? 'enforce' : 'warn';
+}
+
+export function parseShopId(
+  raw: unknown,
+): { shopId: string; platform: ShopPlatform; identifier: string } | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const normalized = raw.trim().toLowerCase();
+  const match = SHOP_ID_PATTERN.exec(normalized);
+  if (!match) return undefined;
+  const platform = match[1] as ShopPlatform;
+  const identifier = match[2]!;
+  return {
+    shopId: `${platform}:${identifier}`,
+    platform,
+    identifier,
+  };
+}
+
+export function effectiveShopEnvironment(
+  binding?: Pick<ProjectShopBinding, 'environment'> | null,
+): ShopEnvironment {
+  if (binding?.environment === 'dev' || binding?.environment === 'staging') {
+    return binding.environment;
+  }
+  return 'production';
+}
+
+function sanitizeStringList(raw: unknown, lowercase = false): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || trimmed.length > 256) continue;
+    const normalized = lowercase ? trimmed.toLowerCase() : trimmed;
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
+    if (out.length >= 64) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+export function sanitizeProjectShopBinding(input: unknown): ProjectShopBinding | undefined {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined;
+  const raw = input as Record<string, unknown>;
+  const parsedShop = parseShopId(raw.shopId);
+  if (!parsedShop) return undefined;
+
+  if (raw.platform !== undefined) {
+    if (typeof raw.platform !== 'string' || !SHOP_PLATFORMS.has(raw.platform)) return undefined;
+    if (raw.platform !== parsedShop.platform) return undefined;
+  }
+
+  let environment: ShopEnvironment | undefined;
+  if (raw.environment !== undefined && raw.environment !== null && raw.environment !== '') {
+    if (typeof raw.environment !== 'string') return undefined;
+    const envNorm = raw.environment.trim().toLowerCase();
+    if (!SHOP_ENVIRONMENTS.has(envNorm)) return undefined;
+    environment = envNorm as ShopEnvironment;
+  }
+
+  let workspaceId: string | undefined;
+  if (raw.workspaceId !== undefined && raw.workspaceId !== null && raw.workspaceId !== '') {
+    if (!isControlPlaneId(raw.workspaceId, 'workspace')) return undefined;
+    workspaceId = raw.workspaceId;
+  }
+
+  let liveThemeId: string | undefined;
+  if (raw.liveThemeId !== undefined && raw.liveThemeId !== null && raw.liveThemeId !== '') {
+    if (typeof raw.liveThemeId !== 'string') return undefined;
+    const trimmed = raw.liveThemeId.trim();
+    if (!BINDING_THEME_ID_PATTERN.test(trimmed)) return undefined;
+    liveThemeId = trimmed;
+  }
+
+  let draftThemeIds: string[] | undefined;
+  if (Array.isArray(raw.draftThemeIds)) {
+    const cleaned = sanitizeStringList(raw.draftThemeIds, false)?.filter((id) => BINDING_THEME_ID_PATTERN.test(id));
+    if (cleaned && cleaned.length > 0) draftThemeIds = cleaned;
+  }
+
+  let writePolicy: ShopWritePolicy | undefined;
+  if (raw.writePolicy !== undefined && raw.writePolicy !== null && raw.writePolicy !== '') {
+    if (typeof raw.writePolicy !== 'string' || !SHOP_WRITE_POLICIES.has(raw.writePolicy)) return undefined;
+    writePolicy = raw.writePolicy as ShopWritePolicy;
+  }
+
+  const storefrontDomains = sanitizeStringList(raw.storefrontDomains, true);
+  const adminOrigins = sanitizeStringList(raw.adminOrigins, false);
+  const allowedSheetIds = sanitizeStringList(raw.allowedSheetIds, false);
+  const allowedExternalDomains = sanitizeStringList(raw.allowedExternalDomains, true);
+
+  const binding: ProjectShopBinding = {
+    shopId: parsedShop.shopId,
+    platform: parsedShop.platform,
+    ...(environment ? { environment } : {}),
+    ...(workspaceId ? { workspaceId } : {}),
+    ...(storefrontDomains ? { storefrontDomains } : {}),
+    ...(adminOrigins ? { adminOrigins } : {}),
+    ...(liveThemeId ? { liveThemeId } : {}),
+    ...(draftThemeIds ? { draftThemeIds } : {}),
+    ...(allowedSheetIds ? { allowedSheetIds } : {}),
+    ...(allowedExternalDomains ? { allowedExternalDomains } : {}),
+    ...(writePolicy ? { writePolicy } : {}),
+    ...(typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? { updatedAt: raw.updatedAt } : {}),
+    ...(raw.updatedBy === 'owner' || raw.updatedBy === 'migration' ? { updatedBy: raw.updatedBy } : {}),
+  };
+
+  return binding;
+}
+
+export function buildProjectIdentityRequiredMessage(
+  reason: string,
+  extra?: { projectId?: string },
+): string {
+  const projectHint = extra?.projectId || '<projectId>';
+  return (
+    `${reason}. ` +
+    'Cách sửa: (1) Đặt biến môi trường ANTIFAN_PROJECT_ID=<projectId> và ANTIFAN_SHOP_ID=<haravan|sapo|shopify|non-shop>:<domain> ' +
+    '(tùy chọn ANTIFAN_WORKSPACE_ID=<workspaceId>, ANTIFAN_SESSION_GRANT=read|write|eval); ' +
+    `(2) Khai báo binding shop cho project bằng lệnh: node scripts/antifan-project-binding.mjs set --project ${projectHint} --shop <haravan|sapo|shopify|non-shop>:<domain> [--env dev|staging|production].`
+  );
+}
+
+export function normalizeAuditDataRoot(rawRoot: string): string {
+  const resolved = path.resolve(rawRoot);
+  return path.basename(resolved).toLowerCase() === 'control-plane-v2'
+    ? path.dirname(resolved)
+    : resolved;
 }

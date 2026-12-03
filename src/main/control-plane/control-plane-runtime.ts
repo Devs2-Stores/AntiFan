@@ -33,7 +33,7 @@ import type { JsDialogDescription } from '../browser/js-dialog-tracker';
 import type { ClosedTabInfo } from '../browser/closed-tab-record';
 import type { UsableTab } from '../tools/usable-tabs';
 import { WorkflowEngine } from '../workflow/workflow-engine';
-import { assertExactBrowserTarget, BrowserTarget, CapabilityError, CapabilityRequestContext, canonicalizeWorkspaceRoot, issueRuntimeLease, RuntimeFeatureSwitch, RuntimeLease, WorkspaceRecord } from '../../shared/control-plane-contracts';
+import { assertExactBrowserTarget, BrowserTarget, buildProjectIdentityRequiredMessage, CapabilityError, CapabilityRequestContext, canonicalizeWorkspaceRoot, CONTROL_PLANE_DEFAULT_PROJECT_ID, issueRuntimeLease, McpAuditEvent, RuntimeFeatureSwitch, RuntimeLease, ShopEnvironment, WorkspaceRecord } from '../../shared/control-plane-contracts';
 import { WorkflowDefinition, WorkflowExecutionResult, WorkflowEventListener } from '../workflow/workflow-schema';
 import { ThemeQaWorkflow, ThemeQaReport } from '../qa/theme-qa-workflow';
 import { ThemeTransactionRegistry } from '../qa/theme-transaction-registry';
@@ -379,6 +379,10 @@ export class ControlPlaneRuntime {
   }
 
 
+  getDataRoot(): string {
+    return this.dataRoot;
+  }
+
   getWorkspaceRoot(): string {
     const workspaceId = this.leaseState.workspaceId || '';
     // Cache hit: same lease workspace and no explicit-root change => reuse the
@@ -494,9 +498,10 @@ export class ControlPlaneRuntime {
     return { ...this.leaseState };
   }
 
-  public resolveWorkspaceForSession(options?: { projectId?: string; workspaceId?: string; cwd?: string }): WorkspaceRecord {
+  public resolveWorkspaceForSession(options?: { projectId?: string; workspaceId?: string; cwd?: string; allowCwdFallback?: boolean; strictProjectResolution?: boolean }): WorkspaceRecord {
     const dataRootResolved = this.dataRoot;
     const dataParentResolved = path.resolve(dataRootResolved, '..');
+    const allowCwdFallback = options?.allowCwdFallback !== false;
 
     // Evidence-aware migration: limited strictly to default workspace known synthesized
     // (options.workspaceRoot was absent at initialization + root matches old fallback).
@@ -516,7 +521,7 @@ export class ControlPlaneRuntime {
     if (options?.workspaceId && options?.projectId) {
       const explicitWs = this.workspaces.get(options.workspaceId, options.projectId);
       const isDefault = explicitWs.projectId === this.leaseState.projectId && explicitWs.id === this.leaseState.workspaceId;
-      if (isDefault && !explicitWs.rootPath && options.cwd) {
+      if (allowCwdFallback && isDefault && !explicitWs.rootPath && options.cwd) {
         const candidateCwd = path.resolve(options.cwd);
         if (candidateCwd !== dataRootResolved && candidateCwd !== dataParentResolved && fs.existsSync(candidateCwd)) {
           if (this.isExplicitTerminalCwd(candidateCwd)) {
@@ -529,7 +534,35 @@ export class ControlPlaneRuntime {
       return explicitWs;
     }
 
-    if (options?.cwd) {
+    if (options?.projectId) {
+      const openProject = this.projects.listProjects().find((p) => p.id === options.projectId && p.state === 'open');
+      if (openProject) {
+        const workspaces = this.projects.listWorkspaces(options.projectId).filter((w) => w.state === 'attached');
+        if (workspaces.length === 1) {
+          return workspaces[0]!;
+        }
+        if (options.strictProjectResolution) {
+          throw new CapabilityError(
+            'PROJECT_IDENTITY_REQUIRED',
+            buildProjectIdentityRequiredMessage(
+              workspaces.length === 0
+                ? `Project '${options.projectId}' has no attached workspace`
+                : `Project '${options.projectId}' has ${workspaces.length} attached workspaces; specify ANTIFAN_WORKSPACE_ID`,
+              { projectId: options.projectId },
+            ),
+            { declaredProjectId: options.projectId, workspaceCount: workspaces.length },
+          );
+        }
+      } else if (options.strictProjectResolution) {
+        throw new CapabilityError(
+          'PROJECT_IDENTITY_REQUIRED',
+          buildProjectIdentityRequiredMessage(`Project '${options.projectId}' is not registered or not open`, { projectId: options.projectId }),
+          { declaredProjectId: options.projectId },
+        );
+      }
+    }
+
+    if (allowCwdFallback && options?.cwd) {
       const directMatch = this.findWorkspaceByCwd(options.cwd);
       if (directMatch) return directMatch;
       const worktreeMainPath = this.resolveGitWorktreeMainPath(options.cwd);
@@ -540,7 +573,7 @@ export class ControlPlaneRuntime {
     }
 
     const defaultWs = this.workspaces.get(this.leaseState.workspaceId || '', this.leaseState.projectId);
-    if (!defaultWs.rootPath && options?.cwd) {
+    if (allowCwdFallback && !defaultWs.rootPath && options?.cwd) {
       const candidateCwd = path.resolve(options.cwd);
       if (candidateCwd !== dataRootResolved && candidateCwd !== dataParentResolved && fs.existsSync(candidateCwd)) {
         if (this.isExplicitTerminalCwd(candidateCwd)) {
@@ -819,7 +852,17 @@ export class ControlPlaneRuntime {
     });
   }
 
-  public resolveBrowserSessionWorkspace(options: { tabId?: string; originTerminalSessionId?: string; projectId?: string; workspaceId?: string; cwd?: string; requireMeasuredTerminalScope?: boolean }): WorkspaceRecord {
+  public resolveBrowserSessionWorkspace(options: {
+    tabId?: string;
+    originTerminalSessionId?: string;
+    projectId?: string;
+    workspaceId?: string;
+    cwd?: string;
+    requireMeasuredTerminalScope?: boolean;
+    declaredProjectId?: string;
+    declaredWorkspaceId?: string;
+    allowCwdFallback?: boolean;
+  }): WorkspaceRecord {
     if (options.originTerminalSessionId) {
       const scope = this.resolveTerminalScope(options.originTerminalSessionId);
       if (options.requireMeasuredTerminalScope && scope.kind !== 'measured') {
@@ -832,16 +875,52 @@ export class ControlPlaneRuntime {
         if (options.projectId && options.projectId !== scope.projectId) {
           throw new CapabilityError('PROJECT_MISMATCH', 'Requested project conflicts with the measured terminal project');
         }
+        if (options.declaredProjectId && options.declaredProjectId !== scope.projectId) {
+          throw new CapabilityError('PROJECT_MISMATCH', 'Declared project conflicts with the measured terminal project');
+        }
         if (options.workspaceId && options.workspaceId !== scope.workspaceId) {
           throw new CapabilityError('WORKSPACE_MISMATCH', 'Requested workspace conflicts with the measured terminal workspace');
         }
+        if (options.declaredWorkspaceId && options.declaredWorkspaceId !== scope.workspaceId) {
+          throw new CapabilityError('WORKSPACE_MISMATCH', 'Declared workspace conflicts with the measured terminal workspace');
+        }
         try {
-          return this.resolveBrowserSessionWorkspace({ ...options, originTerminalSessionId: undefined, projectId: scope.projectId, workspaceId: scope.workspaceId });
+          return this.resolveBrowserSessionWorkspace({ ...options, originTerminalSessionId: undefined, declaredProjectId: undefined, declaredWorkspaceId: undefined, projectId: scope.projectId, workspaceId: scope.workspaceId });
         } catch (error: unknown) {
           if (error instanceof CapabilityError) throw error;
           throw new CapabilityError('TERMINAL_SCOPE_UNRESOLVED', 'Measured terminal workspace cannot be resolved');
         }
       }
+    }
+    if (options.declaredProjectId) {
+      if (options.declaredProjectId === CONTROL_PLANE_DEFAULT_PROJECT_ID || options.declaredProjectId === 'default-project') {
+        throw new CapabilityError(
+          'PROJECT_IDENTITY_REQUIRED',
+          buildProjectIdentityRequiredMessage('Default placeholder projectId cannot be used as explicit project identity'),
+          { declaredProjectId: options.declaredProjectId },
+        );
+      }
+      const openProject = this.projects.listProjects().find((p) => p.id === options.declaredProjectId && p.state === 'open');
+      if (!openProject) {
+        throw new CapabilityError(
+          'PROJECT_IDENTITY_REQUIRED',
+          buildProjectIdentityRequiredMessage(`Declared project '${options.declaredProjectId}' does not exist in ProjectRegistry or is closed`, { projectId: options.declaredProjectId }),
+          { declaredProjectId: options.declaredProjectId },
+        );
+      }
+      const affiliation = options.tabId ? this.resolveTabAffiliationOption?.(options.tabId) : undefined;
+      if (affiliation?.projectId && affiliation.projectId !== options.declaredProjectId) {
+        throw new CapabilityError('PROJECT_MISMATCH', 'Declared project conflicts with the measured anchor project');
+      }
+      if (affiliation?.workspaceId && options.declaredWorkspaceId && options.declaredWorkspaceId !== affiliation.workspaceId) {
+        throw new CapabilityError('WORKSPACE_MISMATCH', 'Declared workspace conflicts with the measured anchor workspace');
+      }
+      return this.resolveWorkspaceForSession({
+        projectId: options.declaredProjectId,
+        workspaceId: options.declaredWorkspaceId ?? options.workspaceId,
+        allowCwdFallback: false,
+        strictProjectResolution: true,
+      });
     }
     const affiliation = options.tabId ? this.resolveTabAffiliationOption?.(options.tabId) : undefined;
     if (affiliation?.projectId && affiliation.workspaceId) {
@@ -876,6 +955,12 @@ export class ControlPlaneRuntime {
        * another project loses this authority on the next validate.
        */
       originTerminalSessionId?: string;
+      declaredProjectId?: string;
+      declaredWorkspaceId?: string;
+      allowCwdFallback?: boolean;
+      shopId?: string;
+      environment?: ShopEnvironment;
+      actor?: McpAuditEvent['actor'];
     } = {}
   ) {
     // A terminal-origin session is scoped by WHERE THE TERMINAL LIVES, not by the
@@ -894,10 +979,22 @@ export class ControlPlaneRuntime {
           `Requested project '${options.projectId}' conflicts with the origin terminal's measured project '${measuredTerminalScope.projectId}'`
         );
       }
+      if (options.declaredProjectId && options.declaredProjectId !== measuredTerminalScope.projectId) {
+        throw new CapabilityError(
+          'PROJECT_MISMATCH',
+          `Declared project '${options.declaredProjectId}' conflicts with the origin terminal's measured project '${measuredTerminalScope.projectId}'`
+        );
+      }
       if (options.workspaceId && options.workspaceId !== measuredTerminalScope.workspaceId) {
         throw new CapabilityError(
           'WORKSPACE_MISMATCH',
           `Requested workspace '${options.workspaceId}' conflicts with the origin terminal's measured workspace '${measuredTerminalScope.workspaceId}'`
+        );
+      }
+      if (options.declaredWorkspaceId && options.declaredWorkspaceId !== measuredTerminalScope.workspaceId) {
+        throw new CapabilityError(
+          'WORKSPACE_MISMATCH',
+          `Declared workspace '${options.declaredWorkspaceId}' conflicts with the origin terminal's measured workspace '${measuredTerminalScope.workspaceId}'`
         );
       }
       // The bound tab must measure inside the same project: a foreign affiliation is
@@ -950,7 +1047,7 @@ export class ControlPlaneRuntime {
     if (this.leaseState.runtimeId) {
       lease.runtimeId = this.leaseState.runtimeId;
     }
-    return await this.runs.createCliSession({
+    const session = await this.runs.createCliSession({
       projectId: targetWs.projectId,
       workspaceId: targetWs.id,
       chatId: options.chatId,
@@ -965,6 +1062,14 @@ export class ControlPlaneRuntime {
       leaseToken: lease.token,
       originTerminalSessionId: measuredTerminalScope ? terminalSessionId : undefined,
     });
+    if (options.shopId !== undefined || options.environment !== undefined || options.actor !== undefined) {
+      await this.runs.attachments.setAttachmentIdentityMetadata(session.launch.attachmentId, {
+        shopId: options.shopId,
+        environment: options.environment,
+        actor: options.actor,
+      });
+    }
+    return session;
   }
 
   async endCliSession(

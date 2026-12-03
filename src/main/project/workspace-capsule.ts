@@ -1,8 +1,9 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { ProjectRegistry } from './project-registry';
+import { ProjectRegistry, ProjectShopBindingStore, PROJECT_SHOP_BINDINGS_FILE } from './project-registry';
 import type { CapsuleBrief, CapsuleBriefReason, CapsuleBriefResult } from '../../shared/contracts.js';
+import { sanitizeProjectShopBinding, type ProjectShopBinding } from '../../shared/control-plane-contracts';
 
 export interface CapsuleBrowserTab {
   id: string;
@@ -50,6 +51,7 @@ export interface WorkspaceCapsule {
   workspaceId?: string;
   migrationMarker?: CapsuleAffiliationMarker;
   brief?: CapsuleBrief;
+  shopBindings?: ProjectShopBinding[];
 }
 
 export interface WorkspaceCapsuleManagerOptions {
@@ -342,6 +344,18 @@ function loadTolerantBrief(raw: unknown): CapsuleBrief | undefined {
   return hasAny ? brief : undefined;
 }
 
+function loadTolerantShopBindings(raw: unknown): ProjectShopBinding[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const byShopId = new Map<string, ProjectShopBinding>();
+  for (const item of raw) {
+    const clean = sanitizeProjectShopBinding(item);
+    if (!clean) continue;
+    byShopId.set(clean.shopId, clean);
+  }
+  const out = Array.from(byShopId.values());
+  return out.length > 0 ? out : undefined;
+}
+
 export class WorkspaceCapsuleManager {
   private readonly now: () => number;
   private readonly idFactory: () => string;
@@ -351,6 +365,12 @@ export class WorkspaceCapsuleManager {
   constructor(private readonly options: WorkspaceCapsuleManagerOptions) {
     this.now = options.now ?? Date.now;
     this.idFactory = options.idFactory ?? (() => randomUUID());
+    const registry = options.affiliationAuthority?.projectRegistry;
+    if (registry && !registry.hasShopBindingStore()) {
+      registry.attachShopBindingStore(
+        ProjectShopBindingStore.forFile(path.join(path.dirname(options.filePath), PROJECT_SHOP_BINDINGS_FILE)),
+      );
+    }
     this.load();
   }
 
@@ -585,6 +605,63 @@ export class WorkspaceCapsuleManager {
 
   }
 
+  getShopBindings(capsuleId: string): ProjectShopBinding[] {
+    const capsule = this.capsules.get(capsuleId);
+    if (!capsule) {
+      throw new Error(`Capsule not found: ${capsuleId}`);
+    }
+    return capsule.shopBindings ? JSON.parse(JSON.stringify(capsule.shopBindings)) : [];
+  }
+
+  setShopBindings(capsuleId: string, bindings: unknown[]): WorkspaceCapsule {
+    const capsule = this.capsules.get(capsuleId);
+    if (!capsule) {
+      throw new Error(`Capsule not found: ${capsuleId}`);
+    }
+    if (!Array.isArray(bindings)) {
+      throw new Error('shopBindings must be an array');
+    }
+    const previousShopIds = new Set((capsule.shopBindings ?? []).map((item) => item.shopId));
+    const byShopId = new Map<string, ProjectShopBinding>();
+    const now = this.now();
+    for (const item of bindings) {
+      const sanitized = sanitizeProjectShopBinding({
+        ...(typeof item === 'object' && item !== null ? (item as Record<string, unknown>) : {}),
+        updatedAt: now,
+        updatedBy: 'owner',
+      });
+      if (!sanitized) {
+        throw new Error('Invalid ProjectShopBinding entry');
+      }
+      if (!sanitized.workspaceId && capsule.workspaceId) {
+        sanitized.workspaceId = capsule.workspaceId;
+      }
+      byShopId.set(sanitized.shopId, sanitized);
+    }
+    const nextBindings = Array.from(byShopId.values());
+    if (nextBindings.length === 0) {
+      delete capsule.shopBindings;
+    } else {
+      capsule.shopBindings = nextBindings;
+    }
+    capsule.updatedAt = now;
+    this.persist();
+
+    const registry = this.options.affiliationAuthority?.projectRegistry;
+    if (registry && capsule.projectId) {
+      for (const oldShopId of previousShopIds) {
+        if (!byShopId.has(oldShopId)) {
+          registry.removeShopBinding(capsule.projectId, oldShopId);
+        }
+      }
+      for (const binding of nextBindings) {
+        registry.setShopBinding(capsule.projectId, binding);
+      }
+    }
+
+    return this.clone(capsule);
+  }
+
   private load(): void {
     try {
       const raw = JSON.parse(fs.readFileSync(this.options.filePath, 'utf8')) as {
@@ -623,6 +700,10 @@ export class WorkspaceCapsuleManager {
         const brief = loadTolerantBrief(item.brief);
         if (brief) {
           capsule.brief = brief;
+        }
+        const shopBindings = loadTolerantShopBindings(item.shopBindings);
+        if (shopBindings) {
+          capsule.shopBindings = shopBindings;
         }
         this.capsules.set(capsule.id, capsule);
       }
