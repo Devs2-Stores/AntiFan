@@ -180,6 +180,7 @@ import {
 import { IssueRegister } from './session/issue-register';
 import { getAutomationScheduler, getAutomationStore, stopAutomationScheduler } from './automation/service';
 import { automationSchedulerDisableReason } from './automation/scheduler';
+import { startLeaderFleetHost, stopLeaderFleetHost } from './leader/leader-fleet-host';
 import { getDesktopNotifier, disposeDesktopNotifier } from './notifications/service';
 import { resolveNotificationSessionMeta, routeTerminalNotificationClick } from './notifications/session-project';
 import { NotificationEventBridge } from './notifications/wiring';
@@ -5222,6 +5223,10 @@ async function createWindow(): Promise<void> {
     console.log(`[automation-scheduler] Disabled at boot (${automationDisableReason})`);
     recordLifecycleEvent('automation.scheduler.disabled', { reason: automationDisableReason });
   }
+  // The Leader's watcher used to be an OMP service the Leader had to start by hand; forgetting it is how
+  // a pane sat at NEEDS_INPUT unnoticed. Hosted here, it starts with the app and closes done workers
+  // after a grace period. Same off-switch as the scheduler: a benchmark boot spawns no children.
+  if (!automationDisableReason) startLeaderFleetHost();
   // The bootstrap host got everything that existed when it was built; the control plane
   // only exists now, so this is where it (and the phone status behind it) reaches the
   // window. Later windows get both from the same helper (see `attachSharedServices`).
@@ -6178,6 +6183,7 @@ app.on('will-quit', () => {
   // without an orderly teardown (an OS-initiated quit).
   bridgeServer?.dispose();
   stopAutomationScheduler();
+  stopLeaderFleetHost();
   stopDesktopNotifications();
   for (const h of tabAuthorities.hosts()) {
     h.dispose();

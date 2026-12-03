@@ -1,0 +1,259 @@
+import { describe, it } from 'node:test';
+import * as assert from 'node:assert/strict';
+import type { spawn as spawnProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+
+import {
+  RELEASE_GRACE_MS,
+  createLeaderFleetHost,
+  leadersNeedingWake,
+  maturedCandidates,
+  parseReapCandidates,
+  type FleetHostJob,
+} from '../../src/main/leader/leader-fleet-host';
+
+/** A ChildProcess stand-in: records the argv, emits stdout lines and closes when the test says so. */
+class FakeChild extends EventEmitter {
+  public readonly stdout = new EventEmitter();
+  public killed = false;
+  constructor(public readonly args: string[]) {
+    super();
+  }
+  kill(): boolean {
+    this.killed = true;
+    this.emit('close', 0);
+    return true;
+  }
+  finish(code = 0): void {
+    this.emit('close', code);
+  }
+}
+
+type Spawned = { script: string; args: string[]; env: NodeJS.ProcessEnv; child: FakeChild };
+
+function fakeSpawner(outputs: (args: string[]) => string = () => '') {
+  const calls: Spawned[] = [];
+  const spawnFn = ((exec: string, argv: string[], opts?: { env?: NodeJS.ProcessEnv }) => {
+    const script = argv[0] ?? '';
+    const args = argv.slice(1);
+    const child = new FakeChild(args);
+    calls.push({ script, args, env: opts?.env ?? {}, child });
+    const text = outputs(args);
+    // One-shot scripts are consumed by runOnce, which needs stdout then close, in that order.
+    if (text) setImmediate(() => child.stdout.emit('data', Buffer.from(text, 'utf8')));
+    setImmediate(() => child.finish(0));
+    return child as unknown as ReturnType<typeof spawnProcess>;
+  }) as unknown as typeof spawnProcess;
+  return { calls, spawnFn };
+}
+
+/** One event-loop turn: lets the injected child's setImmediate emissions run. */
+const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+function job(name: string, state: string, leader?: string): FleetHostJob {
+  return { job: name, state, leader };
+}
+
+function scratch(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leader-fleet-host-'));
+  process.on('exit', () => {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+  });
+  return dir;
+}
+
+function writeJob(dir: string, name: string, state: string, leader: string): void {
+  const folder = path.join(dir, name);
+  fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(
+    path.join(folder, 'job.json'),
+    JSON.stringify({ schema: 'leader-job/1', job: name, state, leader: { terminal: leader } }),
+    'utf8',
+  );
+}
+
+describe('leadersNeedingWake', () => {
+  it('wants a watcher only while the Leader has work that is not done', () => {
+    const jobs = [job('a', 'open', 'terminal-1'), job('b', 'verified', 'terminal-1'), job('c', 'open', 'terminal-2')];
+    assert.deepEqual(leadersNeedingWake(['terminal-1', 'terminal-2', 'terminal-3'], jobs), ['terminal-1', 'terminal-2']);
+  });
+
+  it('ignores a job of another Leader and treats a missing state as open', () => {
+    assert.deepEqual(leadersNeedingWake(['terminal-1'], [job('a', 'open', 'terminal-9')]), []);
+    assert.deepEqual(leadersNeedingWake(['terminal-1'], [job('a', '', 'terminal-1')]), ['terminal-1']);
+  });
+});
+
+describe('maturedCandidates', () => {
+  it('waits the grace period before releasing a pane seen for the first time', () => {
+    const since = new Map<string, number>();
+    assert.deepEqual(maturedCandidates(since, ['terminal-7'], 1_000, RELEASE_GRACE_MS), []);
+    assert.deepEqual(maturedCandidates(since, ['terminal-7'], 1_000 + RELEASE_GRACE_MS - 1, RELEASE_GRACE_MS), []);
+    assert.deepEqual(maturedCandidates(since, ['terminal-7'], 1_000 + RELEASE_GRACE_MS, RELEASE_GRACE_MS), ['terminal-7']);
+  });
+
+  it('restarts the clock when a pane stops being a candidate and comes back', () => {
+    const since = new Map<string, number>();
+    maturedCandidates(since, ['terminal-7'], 0, 60_000);
+    maturedCandidates(since, [], 30_000, 60_000);
+    assert.equal(since.has('terminal-7'), false, 'a vanished candidate is forgotten');
+    assert.deepEqual(maturedCandidates(since, ['terminal-7'], 61_000, 60_000), [], 'the pane is new again');
+  });
+});
+
+describe('parseReapCandidates', () => {
+  it('reads terminal ids from the receipt line and ignores anything else', () => {
+    const out = [
+      'warning: reconcile took 4 ms',
+      JSON.stringify({ cmd: 'reap', ok: true, candidates: [{ terminal: 'terminal-3', why: 'run state ended' }] }),
+      JSON.stringify({ cmd: 'reap', ok: true, candidates: [] }),
+      '{"truncated":',
+    ].join('\n');
+    assert.deepEqual(parseReapCandidates(out), ['terminal-3']);
+  });
+});
+
+describe('createLeaderFleetHost', () => {
+  it('starts one watcher per Leader with open work and stops it when the work is done', () => {
+    const dir = scratch();
+    writeJob(dir, 'j1', 'open', 'terminal-1');
+    const { calls, spawnFn } = fakeSpawner();
+    const host = createLeaderFleetHost({
+      leaders: () => ['terminal-1'],
+      jobsRoot: () => dir,
+      configDir: () => 'config',
+      runsDir: () => 'runs',
+      spawnFn,
+      keepWorkers: () => true,
+      log: () => {},
+    });
+    host.tick();
+    const wakes = calls.filter((c) => c.script.endsWith('leader-wake.mjs'));
+    assert.equal(wakes.length, 1);
+    const wake = wakes[0];
+    assert.ok(wake);
+    assert.deepEqual(wake.args.slice(0, 3), ['--watch', '--leader', 'terminal-1']);
+
+    host.tick();
+    assert.equal(calls.filter((c) => c.script.endsWith('leader-wake.mjs')).length, 1, 'idempotent per tick');
+
+    writeJob(dir, 'j1', 'verified', 'terminal-1');
+    host.tick();
+    assert.equal(wake.child.killed, true, 'the watcher is stopped once no job is open');
+    host.stop();
+  });
+
+  it('spawns nothing when the jobs root has no rows', () => {
+    const { calls, spawnFn } = fakeSpawner();
+    const host = createLeaderFleetHost({
+      leaders: () => ['terminal-1'],
+      jobsRoot: () => path.join(scratch(), 'missing'),
+      configDir: () => 'config',
+      runsDir: () => 'runs',
+      spawnFn,
+      keepWorkers: () => true,
+      log: () => {},
+    });
+    host.tick();
+    assert.equal(calls.length, 0);
+    host.stop();
+  });
+
+  it('releases a done pane only after the grace period, through reap', async () => {
+    const dir = scratch();
+    writeJob(dir, 'j2', 'verified', 'terminal-1');
+    const { calls, spawnFn } = fakeSpawner((args) => {
+      if (args.includes('reap') && args.includes('--list')) {
+        return JSON.stringify({ cmd: 'reap', ok: true, leader: 'terminal-1', candidates: [{ terminal: 'terminal-8', why: 'idle, job done' }] });
+      }
+      return '';
+    });
+    let clock = 0;
+    const host = createLeaderFleetHost({
+      leaders: () => ['terminal-1'],
+      jobsRoot: () => dir,
+      configDir: () => 'config',
+      runsDir: () => 'runs',
+      spawnFn,
+      now: () => clock,
+      keepWorkers: () => false,
+      log: () => {},
+    });
+    host.tick();
+    await flush();
+    assert.equal(calls.filter((c) => c.args.includes('reap') && !c.args.includes('--list')).length, 0, 'first sighting only arms the clock');
+
+    clock = RELEASE_GRACE_MS - 1;
+    host.tick();
+    await flush();
+    assert.equal(calls.filter((c) => c.args.includes('reap') && !c.args.includes('--list')).length, 0, 'still inside the grace period');
+
+    clock = RELEASE_GRACE_MS;
+    host.tick();
+    await flush();
+    const closes = calls.filter((c) => c.args.includes('reap') && !c.args.includes('--list'));
+    assert.equal(closes.length, 1);
+    const close = closes[0];
+    assert.ok(close);
+    assert.equal(close.args[1], '--leader');
+    assert.equal(close.env.ANTIFAN_TERMINAL_SESSION_ID, 'terminal-1', 'reap speaks as the Leader whose worker it is');
+    host.stop();
+  });
+
+  it('does not release a pane while a job of that Leader still has rounds ahead', async () => {
+    const dir = scratch();
+    writeJob(dir, 'j4', 'open', 'terminal-1');
+    const { calls, spawnFn } = fakeSpawner((args) =>
+      args.includes('reap') && args.includes('--list')
+        ? JSON.stringify({ cmd: 'reap', ok: true, candidates: [{ terminal: 'terminal-8' }] })
+        : '',
+    );
+    let clock = 0;
+    const host = createLeaderFleetHost({
+      leaders: () => ['terminal-1'],
+      jobsRoot: () => dir,
+      configDir: () => 'config',
+      runsDir: () => 'runs',
+      spawnFn,
+      now: () => clock,
+      keepWorkers: () => false,
+      log: () => {},
+    });
+    host.tick();
+    clock = RELEASE_GRACE_MS * 3;
+    host.tick();
+    await flush();
+    assert.equal(calls.filter((c) => c.args.includes('reap')).length, 0, 'an open job outranks the reap plan');
+    host.stop();
+  });
+
+  it('never releases a pane when the owner asked to keep workers', async () => {
+    const dir = scratch();
+    writeJob(dir, 'j3', 'verified', 'terminal-1');
+    const { calls, spawnFn } = fakeSpawner((args) =>
+      args.includes('reap') && args.includes('--list')
+        ? JSON.stringify({ cmd: 'reap', ok: true, candidates: [{ terminal: 'terminal-8' }] })
+        : '',
+    );
+    let clock = 0;
+    const host = createLeaderFleetHost({
+      leaders: () => ['terminal-1'],
+      jobsRoot: () => dir,
+      configDir: () => 'config',
+      runsDir: () => 'runs',
+      spawnFn,
+      now: () => clock,
+      keepWorkers: () => true,
+      log: () => {},
+    });
+    host.tick();
+    clock = RELEASE_GRACE_MS * 2;
+    host.tick();
+    await flush();
+    assert.equal(calls.filter((c) => c.args.includes('reap')).length, 0, 'reap is not even asked');
+    host.stop();
+  });
+});

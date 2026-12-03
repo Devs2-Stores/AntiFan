@@ -1,0 +1,363 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+
+import { StorageLocations } from '../config/storage-locations';
+import { leaderJobsRoot } from './leader-jobs-board';
+import { LeaderRegistry } from './leader-registry';
+import { leaderRunsDir } from './leader-runtime';
+
+/**
+ * The wake side of a Leader, hosted by the app instead of by the Leader itself.
+ *
+ * A Leader finds out a worker needs it only when something writes its inbox and then types into its
+ * idle pane. Until this host existed that something was an OMP service the Leader had to start by
+ * hand (`fleet-watch --serve` + `leader-wake --watch`): one forgotten command and a worker sat at
+ * NEEDS_INPUT for 25 minutes (owner report, 29/11/2026). Same failure class Orca solves by waking the
+ * coordinator from the app. So main keeps the watcher alive instead:
+ *
+ * - `leader-wake.mjs --watch --leader <id>` per Leader that has an open job. It scans the fleet itself
+ *   when no `--serve` owns the ledger, so one child covers both halves, and it exits 0 once no open
+ *   job remains; the next tick starts it again when a job appears.
+ * - Auto-release of done workers: Orca closes a worker terminal about two minutes after
+ *   `worker_done`; the owner asked for the same ("Worker nào hết việc thì đóng Terminal luôn"). The
+ *   reopen risk is a Leader dispatching a follow-up round right after a worker finished, so this host
+ *   closes a pane only after `reap --list` named it a candidate for {@link RELEASE_GRACE_MS}.
+ *
+ * Whatever the scripts decide is reaped stays their decision: this file only schedules them.
+ * `ANTIFAN_KEEP_LEADER_WORKERS=1` keeps panes open (same spirit as `close --keep-workers`).
+ */
+
+/** How often the host reconciles watchers and re-reads reap candidates. */
+const TICK_MS = 60_000;
+/** A reap candidate must be seen this long before its pane is closed, so a quick follow-up still lands. */
+export const RELEASE_GRACE_MS = 2 * 60_000;
+
+const DONE_JOB_STATES: Record<string, true> = { verified: true, closed: true, 'user-approved': true };
+
+/** Job rows the host needs: who leads it and whether it still has work. */
+export interface FleetHostJob {
+  job: string;
+  state?: string;
+  leader?: string;
+}
+
+/** Leaders with at least one job that is not done: only they get a watcher. */
+export function leadersNeedingWake(leaders: readonly string[], jobs: readonly FleetHostJob[]): string[] {
+  const wanted: string[] = [];
+  for (const leader of leaders) {
+    if (!leader) continue;
+    const open = jobs.some((job) => job.leader === leader && !DONE_JOB_STATES[String(job.state ?? '')]);
+    if (open) wanted.push(leader);
+  }
+  return wanted;
+}
+
+/**
+ * The subset of `candidates` that has been a candidate since at least `graceMs` ago. `since` is the
+ * host's memory of when each terminal first appeared as a candidate; it is pruned in place to the
+ * candidates still present, so a pane that stops being reapable restarts its clock when it returns.
+ */
+export function maturedCandidates(
+  since: Map<string, number>,
+  candidates: readonly string[],
+  now: number,
+  graceMs: number = RELEASE_GRACE_MS,
+): string[] {
+  const present = new Set(candidates);
+  for (const terminal of [...since.keys()]) if (!present.has(terminal)) since.delete(terminal);
+  const matured: string[] = [];
+  for (const terminal of candidates) {
+    const first = since.get(terminal);
+    if (first === undefined) {
+      since.set(terminal, now);
+      continue;
+    }
+    if (now - first >= graceMs) matured.push(terminal);
+  }
+  return matured;
+}
+
+/** `job.json` rows under the jobs root, skipping whatever cannot be read. Never throws. */
+export function readFleetJobs(jobsRoot: string): FleetHostJob[] {
+  let names: string[];
+  try {
+    names = fs.readdirSync(jobsRoot);
+  } catch {
+    return [];
+  }
+  const rows: FleetHostJob[] = [];
+  for (const name of names) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(path.join(jobsRoot, name, 'job.json'), 'utf8')) as {
+        job?: unknown;
+        state?: unknown;
+        leader?: { terminal?: unknown };
+      };
+      if (typeof raw.job !== 'string') continue;
+      rows.push({
+        job: raw.job,
+        state: typeof raw.state === 'string' ? raw.state : undefined,
+        leader: typeof raw.leader?.terminal === 'string' ? raw.leader.terminal : undefined,
+      });
+    } catch {
+      // A half-written job.json is a job the next tick reads again.
+    }
+  }
+  return rows;
+}
+
+/** Candidate terminals from one `leader-job.mjs reap --list` run. */
+export function parseReapCandidates(stdout: string): string[] {
+  const candidates = new Set<string>();
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try {
+      const rec = JSON.parse(line) as { cmd?: string; candidates?: unknown };
+      if (rec.cmd !== 'reap' || !Array.isArray(rec.candidates)) continue;
+      for (const c of rec.candidates) {
+        const terminal = (c as { terminal?: unknown })?.terminal;
+        if (typeof terminal === 'string' && terminal) candidates.add(terminal);
+      }
+    } catch {
+      // Not a receipt line (a warning, a stack): ignore.
+    }
+  }
+  return [...candidates];
+}
+
+/** `close-worker`'s exit inside a `reap` receipt; null when the receipt did not run a close. */
+export function reapExitOf(stdout: string): number | null {
+  let exit: number | null = null;
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try {
+      const rec = JSON.parse(line) as { cmd?: string; closed?: { exit?: unknown } };
+      if (rec.cmd === 'reap' && typeof rec.closed?.exit === 'number') exit = rec.closed.exit;
+    } catch {
+      // Not a receipt line.
+    }
+  }
+  return exit;
+}
+
+/** Walk up from the compiled module to the repo's `scripts/leader` folder; null when this build has none. */
+export function resolveLeaderScript(name: string): string | null {
+  let dir = __dirname;
+  for (let i = 0; i < 8; i += 1) {
+    const candidate = path.join(dir, 'scripts', 'leader', name);
+    if (fs.existsSync(candidate)) return candidate;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
+interface Child { proc: ChildProcess; startedAt: number; }
+
+export interface LeaderFleetHostOptions {
+  /** Override the registry (tests); defaults to the app's singleton. */
+  leaders?: () => string[];
+  jobsRoot?: () => string;
+  configDir?: () => string;
+  runsDir?: () => string;
+  now?: () => number;
+  spawnFn?: typeof spawn;
+  tickMs?: number;
+  graceMs?: number;
+  /** Skip auto-release entirely (owner asked to keep panes). */
+  keepWorkers?: () => boolean;
+  log?: (message: string) => void;
+}
+
+export interface LeaderFleetHost {
+  start(): void;
+  stop(): void;
+  /** One reconciliation pass; exported so a test can drive the clock instead of waiting. */
+  tick(): void;
+}
+
+/**
+ * Build the host without starting it. Every side effect is injectable so the schedule (start, respawn
+ * floor, grace, stop) is testable without spawning node.
+ */
+export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): LeaderFleetHost {
+  const now = options.now ?? (() => Date.now());
+  const spawnFn = options.spawnFn ?? spawn;
+  const tickMs = options.tickMs ?? TICK_MS;
+  const graceMs = options.graceMs ?? RELEASE_GRACE_MS;
+  const leadersOf = options.leaders ?? (() => LeaderRegistry.getInstance().leaders());
+  const jobsRootOf = options.jobsRoot ?? (() => leaderJobsRoot(process.env));
+  const configDirOf = options.configDir ?? (() => StorageLocations.getConfigDir());
+  const runsDirOf = options.runsDir ?? (() => leaderRunsDir());
+  const keepWorkers = options.keepWorkers ?? (() => process.env.ANTIFAN_KEEP_LEADER_WORKERS === '1');
+  const log = options.log ?? ((message: string) => console.log(`[leader-fleet-host] ${message}`));
+
+  const watchers = new Map<string, Child>();
+  const failedAt = new Map<string, number>();
+  const reapRoot = new Map<string, Map<string, number>>();
+  let timer: NodeJS.Timeout | undefined;
+  let running = false;
+
+  const wakeScript = () => resolveLeaderScript('leader-wake.mjs');
+  const jobScript = () => resolveLeaderScript('leader-job.mjs');
+
+  const baseArgs = (): string[] => [
+    '--config-dir', configDirOf(),
+    '--runs-dir', runsDirOf(),
+    '--jobs-root', jobsRootOf(),
+  ];
+
+  /**
+   * A child runs as node under Electron, and — for anything that closes a pane — as the Leader whose
+   * worker it is: `close-worker.mjs` refuses to act unless `ANTIFAN_TERMINAL_SESSION_ID` is a marked
+   * Leader equal to `--leader`, because the stdio proxy acts as whatever terminal that variable names.
+   * Main is the host that marked the Leader, so it may speak for it; a second env is never invented.
+   */
+  const childEnv = (leader?: string): NodeJS.ProcessEnv => ({
+    ...process.env,
+    ...(leader ? { ANTIFAN_TERMINAL_SESSION_ID: leader } : {}),
+    ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
+  });
+
+  const spawnQuiet = (script: string, args: string[], leader?: string): Child | null => {
+    try {
+      const proc = spawnFn(process.execPath, [script, ...args], {
+        cwd: path.dirname(script),
+        env: childEnv(leader),
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      proc.on?.('error', () => {});
+      return { proc, startedAt: now() };
+    } catch (err) {
+      log(`spawn failed for ${path.basename(script)}: ${String(err)}`);
+      return null;
+    }
+  };
+
+  /** One-shot script whose stdout we need; resolves to its text ('' on any failure). */
+  const runOnce = (script: string, args: string[], leader?: string): Promise<string> =>
+    new Promise((resolve) => {
+      let out = '';
+      try {
+        const proc = spawnFn(process.execPath, [script, ...args], {
+          cwd: path.dirname(script),
+          env: childEnv(leader),
+          windowsHide: true,
+        });
+        proc.stdout?.on('data', (chunk: Buffer | string) => {
+          if (out.length < 256 * 1024) out += String(chunk);
+        });
+        proc.on?.('error', () => resolve(''));
+        proc.on?.('close', () => resolve(out));
+      } catch {
+        resolve('');
+      }
+    });
+
+  const stopWatcher = (leader: string): void => {
+    const child = watchers.get(leader);
+    if (!child) return;
+    watchers.delete(leader);
+    try { child.proc.kill(); } catch {}
+  };
+
+  const ensureWatcher = (leader: string): void => {
+    if (watchers.has(leader)) return;
+    const script = wakeScript();
+    if (!script) return;
+    const retryAt = failedAt.get(leader);
+    if (retryAt !== undefined && now() - retryAt < tickMs) return;
+    const child = spawnQuiet(script, ['--watch', '--leader', leader, ...baseArgs()]);
+    if (!child) {
+      failedAt.set(leader, now());
+      return;
+    }
+    watchers.set(leader, child);
+    child.proc.on?.('close', (code: number | null) => {
+      if (watchers.get(leader)?.proc !== child.proc) return;
+      watchers.delete(leader);
+      // 0 is the script's own "no open job remains"; anything else is worth a retry floor.
+      if (code !== 0) failedAt.set(leader, now());
+    });
+  };
+
+  const autoRelease = async (leader: string, jobs: readonly FleetHostJob[]): Promise<void> => {
+    if (keepWorkers()) return;
+    // Orca closes a worker when its task is done, never mid-job. `reap` alone would read an agy worker
+    // with no OMP run file as dead even while its job still has rounds ahead, so the host only releases
+    // once every job of this Leader reached a done state; a job knows better than a run file.
+    if (jobs.some((job) => job.leader === leader && !DONE_JOB_STATES[String(job.state ?? '')])) return;
+    const reap = jobScript();
+    if (!reap) return;
+    const root = reapRootFor(leader);
+    const out = await runOnce(reap, ['reap', '--list', '--leader', leader, ...baseArgs()], leader);
+    const matured = maturedCandidates(root, parseReapCandidates(out), now(), graceMs);
+    if (matured.length === 0) return;
+    // `reap` itself proves each pane is gone and asks the host to remove a project the placement minted;
+    // calling `close-worker.mjs` from here would skip the project half and the ledger write.
+    const receipt = await runOnce(reap, ['reap', '--leader', leader, ...baseArgs()], leader);
+    const exit = reapExitOf(receipt);
+    log(`released ${matured.join(', ')} (idle, every job that ran there is done, grace ${Math.round(graceMs / 1000)}s)${exit === 0 || exit === null ? '' : ` — close exited ${exit}, the plan is retried next tick`}`);
+  };
+
+  const reapRootFor = (leader: string): Map<string, number> => {
+    let map = reapRoot.get(leader);
+    if (!map) {
+      map = new Map();
+      reapRoot.set(leader, map);
+    }
+    return map;
+  };
+
+  const tick = (): void => {
+    const leaders = leadersOf();
+    if (leaders.length === 0) return;
+    const jobs = readFleetJobs(jobsRootOf());
+    const wanted = new Set(leadersNeedingWake(leaders, jobs));
+    for (const leader of [...watchers.keys()]) if (!wanted.has(leader)) stopWatcher(leader);
+    for (const leader of wanted) ensureWatcher(leader);
+    if (!keepWorkers()) {
+      for (const leader of leaders) void autoRelease(leader, jobs).catch(() => {
+        // A failed reap pass is retried on the next tick; the ledger is the authority, not this host.
+      });
+    }
+  };
+
+  return {
+    start(): void {
+      if (running) return;
+      running = true;
+      tick();
+      timer = setInterval(() => {
+        if (running) tick();
+      }, tickMs);
+      timer.unref?.();
+    },
+    stop(): void {
+      running = false;
+      if (timer) clearInterval(timer);
+      timer = undefined;
+      for (const leader of [...watchers.keys()]) stopWatcher(leader);
+      reapRoot.clear();
+    },
+    tick,
+  };
+}
+
+let host: LeaderFleetHost | undefined;
+
+/** Start the app-hosted Leader watcher and auto-release loop (idempotent). */
+export function startLeaderFleetHost(options: LeaderFleetHostOptions = {}): LeaderFleetHost {
+  host ??= createLeaderFleetHost(options);
+  host.start();
+  return host;
+}
+
+/** Stop the host and every watcher it started (safe when it never started). */
+export function stopLeaderFleetHost(): void {
+  host?.stop();
+  host = undefined;
+}
