@@ -1144,6 +1144,15 @@ export function loadStandalone(options: {
     }
   }
 
+  const paneParkingPath = path.join(RENDERER_DIR, 'terminal-pane-parking.js');
+  if (fs.existsSync(paneParkingPath)) {
+    vm.runInContext(fs.readFileSync(paneParkingPath, 'utf8'), context, { filename: 'terminal-pane-parking.js' });
+    for (const name of ['selectParkedTerminalPanes', 'TERMINAL_PANE_PARK_DELAY_MS']) {
+      const value = (windowStub as unknown as Record<string, unknown>)[name];
+      if (value !== undefined) (context as unknown as Record<string, unknown>)[name] = value;
+    }
+  }
+
   vm.runInContext(fs.readFileSync(STANDALONE_PATH, 'utf8'), context, { filename: 'standalone.js' });
 
   const read = <T>(expression: string): T => vm.runInContext(expression, context) as T;

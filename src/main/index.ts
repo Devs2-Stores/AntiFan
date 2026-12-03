@@ -163,6 +163,7 @@ import {
 import { pruneOldCrashDumps } from './diagnostics/crash-dump-retention';
 import { intakeCrashReports } from './diagnostics/crash-report-intake';
 import { startCommitPressureWatch, formatGb, commitPressureStateBody, COMMIT_PRESSURE_STATE_FILE, type CommitReading } from './diagnostics/commit-pressure';
+import { startUrgentDiscard, readSystemMemoryLevel } from './browser/memory-pressure-discard';
 import { startDiskPressureWatch, diskPressureStateBody, boundedDirSize, DISK_ALARM_FREE_BYTES, DISK_PRESSURE_STATE_FILE, type DiskVolumeReading } from './diagnostics/disk-pressure';
 import { rankTerminalHolders, snapshotProcessMemory, type TerminalMemoryHolder } from './diagnostics/memory-holders';
 import {
@@ -5187,6 +5188,13 @@ async function createWindow(): Promise<void> {
   startLifecycleHeartbeat();
   startHotProcessReporting();
   startCommitPressureAlarm();
+  startUrgentDiscard({
+    now: () => Date.now(),
+    memoryLevel: () => readSystemMemoryLevel(),
+    commitAlarmed: () => commitPressureAlarmed,
+    hosts: () => tabAuthorities.hosts(),
+    record: (event, fields) => recordLifecycleEvent(event, fields),
+  });
   startDiskPressureAlarm();
   initDesktopNotifications();
   const automationDisableReason = automationSchedulerDisableReason();
@@ -5951,10 +5959,15 @@ function startCommitPressureAlarm(): void {
     },
     onClear: (r) => recordLifecycleEvent('commitPressure.clear', detail(r)),
     onUnavailable: (reason) => recordLifecycleEvent('commitPressure.unavailable', { reason }),
-    onSample: publishCommitPressure,
+    onSample: (reading, alarmed) => {
+      commitPressureAlarmed = alarmed;
+      publishCommitPressure(reading, alarmed);
+    },
   });
 }
 
+/** The commit alarm's state at the last reading; memory pressure frees hidden pages while it holds. */
+let commitPressureAlarmed = false;
 let commitPressureWriteInFlight = false;
 /**
  * Leaves the latest reading where processes outside Main can read it (a Leader's dispatch refuses

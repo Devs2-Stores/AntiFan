@@ -777,6 +777,18 @@ export class ProjectWindowShell {
   }
 
   /**
+   * Whether a person can currently see this shell's pages: docked in a manager window that is shown,
+   * lent to one for a capture or an agent, or in its own shown window. A minimized window counts as
+   * shown (the same rule Chromium's discarder uses), so only a hidden or parked shell answers false.
+   */
+  public get shownToUser(): boolean {
+    if (this.isWindowGone()) return false;
+    if (this.lend) return true;
+    const win = this.dockHost && !this.dockHost.isWindowGone() ? this.dockHost.window : this.window;
+    return win.isVisible() || win.isMinimized();
+  }
+
+  /**
    * The window a person sees this shell's pages in: the Terminal Manager while docked in it,
    * the shell's own window otherwise. Visibility, focus, dialogs and menus belong to it.
    */

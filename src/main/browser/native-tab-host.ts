@@ -195,6 +195,7 @@ import {
   migratePersistedTab,
 } from './split-review-coordinator';
 import { shouldHibernate, shouldCloseIdleBlankTab, isBlankTabUrl, hibernationIdleMsForUrl, HIBERNATE_IDLE_MS, HIBERNATE_SWEEP_INTERVAL_MS, type HibernationContext } from './tab-hibernation';
+import { URGENT_HIDDEN_MS, type UrgentDiscardCandidate } from './memory-pressure-discard';
 import {
   evaluateIdleTabDiscard,
   selectIdleTabsToDiscard,
@@ -1534,6 +1535,13 @@ export class NativeTabHost extends EventEmitter {
    * a window nobody is looking at keeps a renderer (and the shared GPU process) busy forever.
    */
   private mediaFrozenTabs = new Map<string, string[]>();
+  /**
+   * When this window's pages went out of sight (its window hidden, or its Web Hub parked), or null
+   * while they are shown. The active tab of a hidden window is idle from this moment on.
+   */
+  private hostHiddenSince: number | null = null;
+  /** Tabs memory pressure failed to free, keyed to the hidden stretch they refused in. */
+  private urgentRefusedTabs = new Map<string, number>();
   /** Window-focus listener that thaws frozen tabs the instant the user comes back; installed once. */
   private mediaFocusHandler: (() => void) | null = null;
   /** In-flight `ensureTabReady` waits, deduped per tab so a burst of MCP calls shares one wake. */
@@ -2303,10 +2311,12 @@ export class NativeTabHost extends EventEmitter {
     // the page keeps running but paints white. `updateLayout` only invalidates an attached
     // view, which does not restart its frames, so these re-present it instead.
     this.shell.onShow(() => {
+      this.wakePresentedTabIfAsleep();
       this.updateLayout();
       this.resurfacePresentedView('show');
     });
     this.shell.onRestore(() => {
+      this.wakePresentedTabIfAsleep();
       this.updateLayout();
       this.resurfacePresentedView('restore');
     });
@@ -10677,15 +10687,46 @@ export class NativeTabHost extends EventEmitter {
     return false;
   }
 
+  /**
+   * Whether this window's pages are in front of a person (`ProjectWindowShell.shownToUser`), noting
+   * when they went out of sight. A shell that cannot answer counts as shown, which keeps its active
+   * tab out of every discard.
+   */
+  private sampleHostShown(now = Date.now()): boolean {
+    const shown = this.shell?.shownToUser !== false;
+    if (shown) this.hostHiddenSince = null;
+    else if (this.hostHiddenSince == null) this.hostHiddenSince = now;
+    return shown;
+  }
+
+  /** The presented tab of a window coming back into sight is rebuilt if a discard took it meanwhile. */
+  private wakePresentedTabIfAsleep(): void {
+    if (this.isDisposed || !this.sampleHostShown()) return;
+    const tabId = this.activeTabId;
+    const tab = tabId ? this.tabs?.get(tabId) : undefined;
+    if (!tabId || !tab) return;
+    if (tab.state.hibernated === true || !tab.view || tab.view.webContents?.isDestroyed?.() === true) {
+      this.ensureTabAwake(tabId);
+    }
+  }
+
   private buildIdleDiscardCandidate(
     tabId: string,
     tab: NativeTabRecord,
     boundTabIds: ReadonlySet<string>,
     cdpBoundTabIds: ReadonlySet<string>,
   ): IdleTabDiscardCandidate {
-    const isVisible = tabId === this.activeTabId
+    const isActive = tabId === this.activeTabId;
+    // Each window keeps its own active tab, so "active" alone would keep one page per hidden
+    // project alive forever: only a window a person can see presents its active tab.
+    const shown = this.sampleHostShown();
+    const isVisible = (isActive && shown)
       || this.isTemporarilyAttachedView(tab.view)
       || this.isTemporarilyAttachedView(tab.mobileView);
+    // The active tab of a hidden window stopped being looked at when the window went out of sight.
+    const lastActiveAt = isActive && !shown
+      ? Math.max(tab.lastActiveAt || 0, this.hostHiddenSince ?? Date.now())
+      : tab.lastActiveAt;
     return {
       id: tabId,
       url: tab.state.url,
@@ -10697,10 +10738,45 @@ export class NativeTabHost extends EventEmitter {
       isPlayingMedia: this.isTabPlayingMedia(tabId, tab),
       hasDirtyForm: this.unloadVetoedTabIds?.has(tabId) === true,
       isAgentLocked: this.isTabAgentLocked(tabId, tab, boundTabIds, cdpBoundTabIds),
-      lastActiveAt: tab.lastActiveAt,
+      lastActiveAt,
       lastAgentActivityAt: tab.agentActivityAt,
       passwordGateEnteredAt: tab.passwordGateEnteredAt,
     };
+  }
+
+  /**
+   * The page memory pressure may free in this window: the one out of sight the longest that the
+   * idle policy would let go once hidden `URGENT_HIDDEN_MS` (per-URL floors still apply). A tab that
+   * refused in its current hidden stretch is not offered again until it is shown and hidden anew.
+   */
+  public urgentDiscardCandidate(now: number): UrgentDiscardCandidate | null {
+    if (this.isDisposed || !this.tabs || this.tabs.size === 0) return null;
+    if (!this.resolveEffectiveIdleDiscardConfig().enabled) return null;
+    const refused = this.urgentRefusedTabs;
+    for (const id of [...(refused?.keys() ?? [])]) if (!this.tabs.has(id)) refused?.delete(id);
+    const bound = this.hibernationBoundTabIds();
+    const cdpBound = this.hibernationCdpBoundTabIds();
+    let best: UrgentDiscardCandidate | null = null;
+    for (const [id, tab] of this.tabs) {
+      if (this.hibernatingTabIds?.has(id) || this.mediaFrozenTabs?.has(id)) continue;
+      const decision = evaluateIdleTabDiscard(
+        this.buildIdleDiscardCandidate(id, tab, bound, cdpBound),
+        { now, idleMs: URGENT_HIDDEN_MS, enabled: true },
+      );
+      if (!decision.discard) continue;
+      const episodeKey = now - decision.idleForMs;
+      if (refused?.get(id) === episodeKey) continue;
+      if (!best || decision.idleForMs > best.hiddenForMs) best = { tabId: id, hiddenForMs: decision.idleForMs, episodeKey };
+    }
+    return best;
+  }
+
+  /** Free `tabId` for memory pressure; a refusal benches it for the rest of its hidden stretch. */
+  public async urgentDiscardTab(tabId: string, episodeKey: number): Promise<boolean> {
+    const freed = await this.hibernateTab(tabId, { idleMs: URGENT_HIDDEN_MS });
+    if (freed) this.urgentRefusedTabs?.delete(tabId);
+    else if (this.tabs?.has(tabId)) this.urgentRefusedTabs?.set(tabId, episodeKey);
+    return freed;
   }
 
   /**
@@ -11029,8 +11105,11 @@ export class NativeTabHost extends EventEmitter {
    * Destroy goes through `wc.close({ waitForBeforeUnload: true })` armed with a
    * `will-prevent-unload` observer — exactly the close-page pattern — so a
    * dirty form vetoes the sleep instead of losing its data.
+   *
+   * `idleMs` replaces the configured idle threshold for this one sleep (memory pressure frees a page
+   * hidden `URGENT_HIDDEN_MS`, sooner than the idle sweep would).
    */
-  private async hibernateTab(tabId: string, options?: { skipIdleCheck?: boolean }): Promise<boolean> {
+  private async hibernateTab(tabId: string, options?: { skipIdleCheck?: boolean; idleMs?: number }): Promise<boolean> {
     const tab = this.tabs.get(tabId);
     if (!tab || tab.state.hibernated === true) return false;
     if (this.hibernatingTabIds.has(tabId)) return false;
@@ -11048,7 +11127,7 @@ export class NativeTabHost extends EventEmitter {
         this.buildIdleDiscardCandidate(tabId, tab, this.hibernationBoundTabIds(), this.hibernationCdpBoundTabIds()),
         {
           now: Date.now(),
-          idleMs: discardConfig.idleMs || 1,
+          idleMs: options?.idleMs || discardConfig.idleMs || 1,
           enabled: options?.skipIdleCheck ? true : discardConfig.enabled,
         },
       );
@@ -15001,7 +15080,8 @@ export class NativeTabHost extends EventEmitter {
 
     const plan = planWorkerTabClose(candidates, {
       closingTerminalId: terminalId,
-      activeTabId: this.activeTabId || '',
+      // Only a tab a person can see is kept for being active: a hidden window's active tab is not looked at.
+      activeTabId: this.sampleHostShown() ? (this.activeTabId || '') : '',
       affiliatedTabIds,
       heldByOtherSessionTabIds,
       sharedByUserTabIds,
@@ -16383,11 +16463,14 @@ export class NativeTabHost extends EventEmitter {
       // A popup is bound to its opener's page through window.opener; reloaded alone after a
       // restart it would be a stale sign-in page that can never hand its result back.
       if (tab.state.popupOf) return null;
-      // projectId lives on the record, not on AntiFanTab, so the sanitize/migrate
-      // whitelist never sees it: merge it onto the serialized row here and read it back
-      // verbatim in restoreTabs. Optional field — absent means "minted outside a project".
-      const persisted: Partial<AntiFanTab> & { projectId?: string } = sanitizeTabForPersistence(tab.state);
+      // projectId and the minting terminal live on the record, not on AntiFanTab, so the
+      // sanitize/migrate whitelist never sees them: merge them onto the serialized row here and
+      // read them back verbatim in restoreTabs. Optional fields — absent projectId means "minted
+      // outside a project"; the terminal stamp lets the worker-tab reaper still close an agent's
+      // tab when its terminal ends after an app restart (terminal ids survive one).
+      const persisted: Partial<AntiFanTab> & { projectId?: string; createdByTerminalId?: string } = sanitizeTabForPersistence(tab.state);
       if (tab.projectId) persisted.projectId = tab.projectId;
+      if (tab.createdByTerminalId) persisted.createdByTerminalId = tab.createdByTerminalId;
       return persisted;
     }).filter(Boolean);
 
@@ -16838,6 +16921,9 @@ export class NativeTabHost extends EventEmitter {
       // The persisted stamp decides, not the mint-time default: a row restored without
       // a stamp stays a shared tab.
       tab.projectId = persistedProjectId;
+      if (typeof rawTab.createdByTerminalId === 'string' && rawTab.createdByTerminalId) {
+        tab.createdByTerminalId = rawTab.createdByTerminalId;
+      }
       tab.state.url = safeUrl;
       if (isUnloadedStub) {
         tab.state.isLoading = false;

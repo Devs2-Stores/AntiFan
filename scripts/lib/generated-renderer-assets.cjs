@@ -23,4 +23,9 @@ module.exports = Object.freeze([
     ],
     scoped: true,
   }),
+  Object.freeze({
+    file: 'terminal-pane-parking.js',
+    globals: ['selectParkedTerminalPanes', 'TERMINAL_PANE_PARK_DELAY_MS'],
+    scoped: true,
+  }),
 ]);

@@ -1922,10 +1922,11 @@ function projectFolderSuffixes(label, bucket) {
 
 /**
  * Release every renderer-side resource for one pooled pane. Shared by the
- * closed-session sweep and the sleeping-session sweep so a sleeping tab can
- * never keep a live xterm (and its WebGL context) alive.
+ * closed-session sweep, the sleeping-session sweep and hidden-pane parking so a
+ * pane can never keep a live xterm (and its WebGL context) alive. `keepLayout`
+ * keeps the session's split geometry: a parked session is still open.
  */
-function releaseTerminalPane(id, item) {
+function releaseTerminalPane(id, item, options) {
   if (!item) return;
   // Async work started while the pane was live (activate-time refits, settle timers, in-flight
   // hydration) holds this item directly, so disposal needs a flag: without it those paths call
@@ -1951,8 +1952,61 @@ function releaseTerminalPane(id, item) {
   }
   try { item.paneEl.remove(); } catch {}
   rawTerminalPool.delete(id);
+  if (options && options.keepLayout) return;
   sessionSplitRatios.delete(id);
   sessionSplitPaneWidths.delete(id);
+}
+
+// Hidden-pane parking (policy: src/shared/terminal-pane-parking.ts). A pane hidden long enough
+// gives up its xterm, scrollback copy and WebGL context; the session keeps its PTY and the pane is
+// rebuilt from the daemon's buffer on the next activation, the same path a never-opened tab takes.
+const TERMINAL_PARK_SWEEP_MS = 15_000;
+let terminalPaneActivationSeq = 0;
+let terminalParkSweepTimer = null;
+
+/** Panes that must stay built: anything mid-transition, or a reader's place nothing could restore. */
+function isTerminalPaneParkExempt(id, item) {
+  return item.isUserScrolledUp === true
+    || item.activeHydratingEpoch != null
+    || item.hasAuthoritativeState !== true
+    || wakeInFlight.has(id)
+    || deferredWakeInput.has(id)
+    || splitPanes.has(id);
+}
+
+/** Park the hidden panes the policy picks; returns the parked session ids. */
+function sweepParkedTerminalPanes(nowMs = Date.now()) {
+  if (typeof selectParkedTerminalPanes !== 'function') return [];
+  const candidates = [];
+  for (const [id, item] of rawTerminalPool.entries()) {
+    if (!item || item.released || !item.paneEl) continue;
+    if (item.paneEl.classList.contains('active')) {
+      item.hiddenSinceMs = null;
+      continue;
+    }
+    if (item.hiddenSinceMs == null) item.hiddenSinceMs = nowMs;
+    candidates.push({
+      id,
+      hiddenSinceMs: item.hiddenSinceMs,
+      lastActivatedSeq: item.lastActivatedSeq || 0,
+      exempt: isTerminalPaneParkExempt(id, item),
+    });
+  }
+  const parked = [];
+  for (const id of selectParkedTerminalPanes(candidates, { nowMs })) {
+    const item = rawTerminalPool.get(id);
+    if (!item || item.paneEl.classList.contains('active')) continue;
+    releaseTerminalPane(id, item, { keepLayout: true });
+    parked.push(id);
+  }
+  if (parked.length > 0) console.debug(`[terminal-park] parked=${parked.join(',')} live=${rawTerminalPool.size}`);
+  return parked;
+}
+
+function ensureTerminalParkSweep() {
+  if (terminalParkSweepTimer !== null || typeof selectParkedTerminalPanes !== 'function') return;
+  terminalParkSweepTimer = setInterval(() => { sweepParkedTerminalPanes(); }, TERMINAL_PARK_SWEEP_MS);
+  try { terminalParkSweepTimer.unref?.(); } catch {}
 }
 
 // Keystrokes that triggered a wake are buffered until the fresh PTY has a pane,
@@ -5074,10 +5128,13 @@ function syncTerminalPool(allSessions, currentActiveId, snapshot, snapshotThroug
     if (wasActive && !isNowActive) {
       recordViewportReadPosition(item, item.term);
       item.paneEl.classList.remove('active');
+      item.hiddenSinceMs = Date.now();
       setPaneWebgl(item, false);
     } else if (isNowActive) {
       const justBecameActive = !wasActive;
       item.paneEl.classList.add('active');
+      item.hiddenSinceMs = null;
+      if (justBecameActive || !item.lastActivatedSeq) item.lastActivatedSeq = ++terminalPaneActivationSeq;
       setPaneWebgl(item, true);
       if (globalResizeObserver) {
         try { globalResizeObserver.observe(item.paneEl); } catch {}
@@ -5202,9 +5259,11 @@ function syncTerminalPool(allSessions, currentActiveId, snapshot, snapshotThroug
       }
     } else {
       item.paneEl.classList.remove('active');
+      if (item.hiddenSinceMs == null) item.hiddenSinceMs = Date.now();
       setPaneWebgl(item, false);
     }
   }
+  ensureTerminalParkSweep();
   syncTerminalCursorBlink();
   // Viewing a sleeping tab, or asking a live one for its transcript, is a read-only
   // replay: mount the plain-text view instead of an xterm, and drop it the moment the
