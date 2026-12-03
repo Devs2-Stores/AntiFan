@@ -1132,6 +1132,7 @@ function shellStatements(line: string): ShellStatement[] {
   let mask = "";
   let started = false;
   let quote = "";
+  let ansi = false;
   let piped = false;
   let start = 0;
   const endWord = (): void => {
@@ -1154,13 +1155,27 @@ function shellStatements(line: string): ShellStatement[] {
   for (let i = 0; i < line.length && statements.length < SHELL_TOKEN_LIMIT; i += 1) {
     const ch = line.charAt(i);
     if (quote.length > 0) {
-      if (ch === quote) quote = "";
-      else {
+      const next = line.charAt(i + 1);
+      if (ch === "\\" && i + 1 < line.length && ((quote === '"' && '"\\$`'.includes(next)) || ansi)) {
+        // Inside "..." a backslash escapes " \ $ and `; inside $'...' it escapes any character: neither closes the quote.
+        word += next;
+        mask += "1";
+        i += 1;
+      } else if (ch === quote) {
+        quote = "";
+        ansi = false;
+      } else {
         word += ch;
         mask += "1";
       }
+    } else if (ch === "\\" && (line.charAt(i + 1) === '"' || line.charAt(i + 1) === "'")) {
+      word += line.charAt(i + 1); // an escaped quote outside quotes is a plain character
+      mask += "0";
+      started = true;
+      i += 1;
     } else if (ch === '"' || ch === "'") {
       quote = ch;
+      ansi = ch === "'" && word.endsWith("$");
       started = true;
     } else if (ch === "\n" || ch === "\r" || ch === ";") {
       endStatement(false, i + 1);
