@@ -651,6 +651,27 @@
       "note": "Start-Process electron with repo root"
     },
     {
+      "id": "block-launch-start-process-positional",
+      "tool": "bash",
+      "input": { "command": "Start-Process 'E:\\Work\\apps\\AntiFan\\node_modules\\electron\\dist\\electron.exe' 'E:\\Work\\apps\\AntiFan'" },
+      "expect": "block",
+      "note": "Start-Process positional exe + repo root: the second positional arg names the tree, so it is a launch"
+    },
+    {
+      "id": "block-launch-electron-bin-in-tree",
+      "tool": "bash",
+      "input": { "command": "Start-Process -FilePath 'E:\\Work\\apps\\AntiFan\\node_modules\\electron\\dist\\electron.exe'" },
+      "expect": "block",
+      "note": "the tree's own electron binary is the live app even with no root argument"
+    },
+    {
+      "id": "allow-launch-notepad-filepath",
+      "tool": "bash",
+      "input": { "command": "Start-Process -FilePath 'C:\\Windows\\notepad.exe'" },
+      "expect": "pass",
+      "note": "Start-Process of an unrelated binary is not a launch of the app"
+    },
+    {
       "id": "block-launch-electron-dot",
       "tool": "bash",
       "input": { "command": "npx electron ." },

@@ -126,7 +126,8 @@ function blockPlan(snippet: string, why: string): AppRestartPlan {
     reason:
       `${APP_RESTART_CODES.APP_RESTART}: lệnh '${cleanSnippet}' bị chặn vì ${why}. ` +
       `KHÔNG tự quit/restart/kill app AntiFan hay daemon-host khi chủ chưa duyệt rõ trong hội thoại. ` +
-      `Nếu thay đổi cần restart mới có hiệu lực, hãy dừng và báo STATUS: NEEDS_INPUT (Leader dùng stop: destructive) "cần restart app AntiFan để áp dụng" để chủ quyết định.`,
+      `Nếu thay đổi cần restart mới có hiệu lực, hãy dừng và báo STATUS: NEEDS_INPUT (Leader dùng stop: destructive) "cần restart app AntiFan để áp dụng" để chủ quyết định. ` +
+      `Chủ đã duyệt rõ thì chủ tự tạo <dataRoot>/approvals/app-restart.json (kind, ownerQuote nguyên văn, grantedAt/expiresAt ISO, scope.actions + pid/appDir); agent KHÔNG tự tạo file này, và một lệnh đúng nguyên văn được cho qua trong hạn duyệt.`,
   };
 }
 
@@ -614,10 +615,14 @@ const QUIT_FLAG_RE = /(?:^|[\s"'`=,(])--antifan-(?:force-)?quit-request(?=$|[\s"
 const LAUNCHER_VBS_RE = /(?:^|[\s"'`&./\\:=,(])run-antifan\.vbs(?=$|[\s"'`;|&)\]},])/i;
 const ELECTRON_BIN_RE = /(?:^|[\s"'`=,(&/\\])(?:electron(?:\.exe)?|run-electron\.cjs)(?=$|[\s"'`,;)])/i;
 const APP_ROOT_ARG_RE = /(?:^|[\s"'`=,(])(?:\.|[A-Za-z]:[\\/]+(?:[^\s"'`,;]*?[\\/]+)?apps[\\/]+AntiFan(?:-WebHub)?)[\\/]*(?=$|[\s"'`,;)}])/i;
+// The tree's own electron binary IS the live app, with or without a root argument: `Start-Process -FilePath
+// "...\apps\AntiFan\node_modules\electron\dist\electron.exe"` launches the owner's app from an agent desktop.
+const APP_TREE_BIN_RE = /apps[\\/]+AntiFan(?:-WebHub)?[\\/](?:[^\s"'`,;]*[\\/])?(?:electron(?:\.exe)?|run-electron\.cjs)(?=$|[\s"'`,;)])/i;
 
-/** `run-antifan.vbs`, or electron / run-electron.cjs given the AntiFan repo root (`.` or `...\apps\AntiFan`). */
+/** `run-antifan.vbs`, or electron / run-electron.cjs from the AntiFan tree or handed the repo root. */
 function liveAppLaunchOf(view: string): string | null {
   if (LAUNCHER_VBS_RE.test(view)) return "run-antifan.vbs";
+  if (APP_TREE_BIN_RE.test(view)) return "electron <repo AntiFan>";
   const bin = ELECTRON_BIN_RE.exec(view);
   if (bin !== null && APP_ROOT_ARG_RE.test(view.slice(bin.index + bin[0].length))) return "electron <repo AntiFan>";
   return null;
@@ -968,7 +973,9 @@ function extractNestedShellCommands(tokens: ShellToken[]): { bash: string[]; eva
     for (let i = 0; i < args.length; i += 1) {
       const val = args[i]?.value.toLowerCase() ?? "";
       if (val === "-filepath" && args[i + 1]) {
-        filePath = args[i + 1]!.value;
+        // Raw token: the tokenizer eats backslashes inside double quotes, so `-FilePath "E:\...\electron.exe"`
+        // arrived as `E:WorkappsAntiFan...` and the in-tree launch check never matched it.
+        filePath = stripOuterQuotes(args[i + 1]!.raw);
         i += 1;
       } else if ((val === "-argumentlist" || val === "-args") && args[i + 1]) {
         const rawList = args[i + 1]!.raw;
@@ -980,12 +987,19 @@ function extractNestedShellCommands(tokens: ShellToken[]): { bash: string[]; eva
           .filter(Boolean)
           .join(" ");
         i += 1;
-      } else if (!val.startsWith("-") && !filePath) {
-        filePath = args[i]!.value;
+      } else if (!val.startsWith("-")) {
+        // `Start-Process "<exe>" "<app dir>"`: the second positional argument names the tree, so dropping it made
+        // the positional form a launch the policy never inspected. Raw tokens keep the backslashes.
+        const part = stripOuterQuotes(args[i]!.raw);
+        if (!filePath) filePath = part;
+        else argList = [argList, part].filter(Boolean).join(" ");
       }
     }
     if (filePath || argList) {
-      bash.push([filePath, argList].filter(Boolean).join(" "));
+      // Re-quote each part: the tokenizer eats backslashes inside double quotes, so a raw Windows path pushed
+      // unquoted came out as `E:WorkappsAntiFan...` and the launch check below never matched it.
+      const quotePart = (part: string): string => (/[\s]/.test(part) && !/^["']/.test(part) ? `"${part}"` : part);
+      bash.push([quotePart(filePath), argList].filter(Boolean).join(" "));
       outerTokens = [head];
       consumed = true;
     }
@@ -1034,6 +1048,7 @@ export function planAppRestartBash(
   command: string,
   protectedPids: ProtectedPids = { mainPids: [], daemonPids: [] },
   depth = 0,
+  approval: AppRestartApproval | null = null,
 ): AppRestartPlan {
   if (typeof command !== "string" || command.trim().length === 0) return ALLOW_PLAN;
   const pidSet = protectedPidSetOf(protectedPids);
@@ -1061,7 +1076,7 @@ export function planAppRestartBash(
       // 1. Check command substitutions inside non-search stages (`echo "$(./scripts/antifan-restart.ps1)"`).
       if (depth < 2 && !SEARCH_VERBS.has(verb) && verb !== "git") {
         for (const sub of extractCommandSubstitutions(stage)) {
-          const subPlan = planAppRestartBash(sub, protectedPids, depth + 1);
+          const subPlan = planAppRestartBash(sub, protectedPids, depth + 1, approval);
           if (subPlan.decision === "block") return subPlan;
         }
       }
@@ -1073,7 +1088,7 @@ export function planAppRestartBash(
           .map((t) => t.value)
           .join(" ");
         if (payload.trim().length > 0) {
-          const pipedPlan = planAppRestartBash(payload, protectedPids, depth + 1);
+          const pipedPlan = planAppRestartBash(payload, protectedPids, depth + 1, approval);
           if (pipedPlan.decision === "block") return pipedPlan;
         }
       }
@@ -1082,11 +1097,11 @@ export function planAppRestartBash(
       if (depth < 2 && !dataOnly) {
         const nested = extractNestedShellCommands(tokens);
         for (const subBash of nested.bash) {
-          const subPlan = planAppRestartBash(subBash, protectedPids, depth + 1);
+          const subPlan = planAppRestartBash(subBash, protectedPids, depth + 1, approval);
           if (subPlan.decision === "block") return subPlan;
         }
         for (const subEval of nested.evalCode) {
-          const evalPlan = planAppRestartEval(subEval, protectedPids, depth + 1);
+          const evalPlan = planAppRestartEval(subEval, protectedPids, depth + 1, approval);
           if (evalPlan.decision === "block") return evalPlan;
         }
         if (nested.consumed) {
@@ -1115,7 +1130,14 @@ export function planAppRestartBash(
       // 6. Group D: launching the live app; from an agent shell it would run on a hidden desktop.
       const launch = [stage, unquote(stage)].map(liveAppLaunchOf).find((hit) => hit !== null);
       if (launch !== undefined && launch !== null) {
-        return blockPlan(stage, `mở app AntiFan (${launch}) từ phiên agent: app sẽ chạy trên desktop ẩn của sandbox, chủ không thấy`);
+        return blockOrApprove(
+          approval,
+          "launch",
+          { text: stage },
+          stage,
+          `mở app AntiFan (${launch}) từ phiên agent: app sẽ chạy trên desktop ẩn của sandbox, chủ không thấy`,
+          command,
+        );
       }
 
       // 7. Group C: kill/stop commands targeting electron.exe, antifan.exe, or live main/daemon PIDs.
@@ -1250,6 +1272,7 @@ export function planAppRestartEval(
   code: string,
   protectedPids: ProtectedPids = { mainPids: [], daemonPids: [] },
   depth = 0,
+  approval: AppRestartApproval | null = null,
 ): AppRestartPlan {
   if (typeof code !== "string" || code.trim().length === 0) return ALLOW_PLAN;
   const pidSet = protectedPidSetOf(protectedPids);
@@ -1309,7 +1332,7 @@ export function planAppRestartEval(
   }
 
   for (const cmd of candidates) {
-    const plan = planAppRestartBash(cmd, protectedPids, depth + 1);
+    const plan = planAppRestartBash(cmd, protectedPids, depth + 1, approval);
     if (plan.decision === "block") return plan;
   }
 

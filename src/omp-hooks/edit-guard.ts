@@ -89,7 +89,7 @@ import {
   normalizeRoot,
   type PushApprovalContext,
 } from "./theme-push-approval";
-import { planAppRestartToolCall, readProtectedAntifanPids } from "./app-restart-policy";
+import { APP_RESTART_CODES, planAppRestartToolCall, readProtectedAntifanPids, resolveAppRestartApproval } from "./app-restart-policy";
 
 export const GUARD_ENTRY_TYPE = "antifan.edit-mode";
 export const LOG_DIR_PARTS = [".antifan", "edit-guard"];
@@ -584,7 +584,15 @@ function gateAppRestart(
   tool: string,
   input: Record<string, unknown>,
 ): string | null {
-  const plan = planAppRestartToolCall(tool, input, readProtectedAntifanPids(process.env));
+  const plan = planAppRestartToolCall(
+    tool,
+    input,
+    readProtectedAntifanPids(process.env),
+    resolveAppRestartApproval(process.env).approval,
+  );
+  if (plan.code === APP_RESTART_CODES.APPROVAL_APPLIED) {
+    appendRows(session, [rowFor(session, tool, plan.matched.slice(0, AUDIT_COMMAND_MAX), "allow", plan.code)]);
+  }
   if (plan.decision !== "block") return null;
   appendRows(session, [rowFor(session, tool, plan.matched.slice(0, AUDIT_COMMAND_MAX), "block", plan.code)]);
   return plan.reason;

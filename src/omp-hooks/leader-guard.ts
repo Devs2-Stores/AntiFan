@@ -841,7 +841,7 @@ export function planLeaderToolCall(
   if (tool === "bash") {
     const command = typeof input.command === "string" ? input.command : "";
     const cwd = typeof input.cwd === "string" && input.cwd.trim().length > 0 ? path.resolve(params.cwd, input.cwd.trim()) : params.cwd;
-    const restart = planAppRestartBash(command, readProtectedAntifanPids(env));
+    const restart = planAppRestartBash(command, readProtectedAntifanPids(env), 0, resolveAppRestartApproval(env).approval);
     if (restart.decision === "block") return { code: restart.code, reason: restart.reason };
     const cli = themeCliRefusal(command, "bash");
     if (cli !== null) return cli;
@@ -853,7 +853,7 @@ export function planLeaderToolCall(
   }
   if (tool === "eval") {
     const code = typeof input.code === "string" ? input.code : "";
-    const restart = planAppRestartEval(code, readProtectedAntifanPids(env));
+    const restart = planAppRestartEval(code, readProtectedAntifanPids(env), 0, resolveAppRestartApproval(env).approval);
     if (restart.decision === "block") return { code: restart.code, reason: restart.reason };
     return themeCliRefusal(code, "eval") ?? toolNameInTextRefusal(code);
   }
