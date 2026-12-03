@@ -315,6 +315,7 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
   const log = options.log ?? ((message: string) => console.log(`[leader-fleet-host] ${message}`));
 
   const watchers = new Map<string, Child>();
+  const releasing = new Set<string>();
   const failedAt = new Map<string, number>();
   let orphanSignature = '';
   let backlogSignature = '';
@@ -428,6 +429,18 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
   };
 
   const autoRelease = async (leader: string, jobs: readonly FleetHostJob[]): Promise<void> => {
+    // `reap` can sit on a bridge call for minutes; without this guard every 60 s tick started another one
+    // (main 19568, 03/12/2026: five `leader-job.mjs reap` for terminal-1232, one per minute, all alive).
+    if (releasing.has(leader)) return;
+    releasing.add(leader);
+    try {
+      await releaseOnce(leader, jobs);
+    } finally {
+      releasing.delete(leader);
+    }
+  };
+
+  const releaseOnce = async (leader: string, jobs: readonly FleetHostJob[]): Promise<void> => {
     if (keepWorkers()) return;
     // Orca closes a worker when its task is done, never mid-job. `reap` alone would read an agy worker
     // with no OMP run file as dead even while its job still has rounds ahead, so the host only releases

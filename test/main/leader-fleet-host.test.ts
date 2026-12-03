@@ -446,3 +446,31 @@ describe('wake backlog', () => {
     assert.deepEqual(reports, [[4], [6], []]);
   });
 });
+
+describe('release reaping', () => {
+  it('starts at most one reap pass per Leader while a slow one is still running', () => {
+    const dir = scratch();
+    writeJob(dir, 'done-1', 'verified', 'terminal-1');
+    const spawned: string[][] = [];
+    const stuckSpawn = ((exec: string, argv: string[]) => {
+      spawned.push(argv.slice(1));
+      return new FakeChild(argv.slice(1)) as unknown as ReturnType<typeof spawnProcess>;
+    }) as unknown as typeof spawnProcess;
+
+    const host = createLeaderFleetHost({
+      leaders: () => ['terminal-1'],
+      jobsRoot: () => dir,
+      runsDir: () => dir,
+      configDir: () => path.join(dir, 'config'),
+      ledgerDir: () => path.join(dir, 'leader'),
+      spawnFn: stuckSpawn,
+      spawnWatcher: fakeSpawner().spawnWatcher,
+      log: () => {},
+      now: () => 1,
+    });
+    host.tick();
+    host.tick();
+    host.tick();
+    assert.equal(spawned.filter((argv) => argv[0] === 'reap').length, 1);
+  });
+});
