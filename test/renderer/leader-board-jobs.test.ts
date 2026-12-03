@@ -127,6 +127,20 @@ describe('Worker board job rows', () => {
     assert.deepStrictEqual(jobRows(harness).map((r) => r.getAttribute('data-job')), ['keep']);
   });
 
+  it('shows how many wake events a busy Leader has deferred, and why', async () => {
+    const harness = await openWith({ jobs: {}, backlog: { L1: { pending: 12, action: 'job', reason: 'leader-busy', at: 1_700_000_000_000 } } });
+    const note = harness.leaderBoardDialog.querySelector('.leader-job-backlog');
+    assert.ok(note, 'the backlog note is on the board');
+    assert.match(note.textContent, /12/);
+    assert.match(note.textContent, /leader-busy/);
+  });
+
+  it('keeps a bare job map from an older Main working', async () => {
+    const harness = await openWith({ L1: [{ job: 'old', state: 'dispatched' }] });
+    assert.deepStrictEqual(jobRows(harness).map((r) => r.getAttribute('data-job')), ['old']);
+    assert.strictEqual(harness.leaderBoardDialog.querySelector('.leader-job-backlog'), null);
+  });
+
   it('draws nothing extra when the preload has no job reader', async () => {
     const harness = await openWith(undefined);
     assert.strictEqual(jobRows(harness).length, 0);

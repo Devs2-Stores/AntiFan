@@ -473,4 +473,44 @@ describe('release reaping', () => {
     host.tick();
     assert.equal(spawned.filter((argv) => argv[0] === 'reap').length, 1);
   });
+
+  it('kills a one-shot script that never answers, so the next tick starts a clean pass', async () => {
+    const dir = scratch();
+    writeJob(dir, 'done-1', 'verified', 'terminal-1');
+    const children: FakeChild[] = [];
+    const stubbornSpawn = ((exec: string, argv: string[]) => {
+      const child = new FakeChild(argv.slice(1));
+      // A bridge call that never returns: the child ignores the kill and never emits close.
+      child.kill = () => {
+        child.killed = true;
+        return true;
+      };
+      children.push(child);
+      return child as unknown as ReturnType<typeof spawnProcess>;
+    }) as unknown as typeof spawnProcess;
+    const logs: string[] = [];
+
+    const host = createLeaderFleetHost({
+      leaders: () => ['terminal-1'],
+      jobsRoot: () => dir,
+      runsDir: () => dir,
+      configDir: () => path.join(dir, 'config'),
+      ledgerDir: () => path.join(dir, 'leader'),
+      spawnFn: stubbornSpawn,
+      spawnWatcher: fakeSpawner().spawnWatcher,
+      scriptTimeoutMs: 5,
+      log: (message) => { logs.push(message); },
+      now: () => 1,
+    });
+    host.tick();
+    assert.equal(children.length, 1, 'the first pass starts one reap');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const first = children[0];
+    assert.ok(first);
+    assert.equal(first.killed, true, 'the stuck child is killed');
+    assert.ok(logs.some((line) => /timed out/.test(line)), 'the timeout is logged, not silent');
+    host.tick();
+    assert.equal(children.length, 2, 'the pass released, so the next tick is free to start again');
+    assert.equal(children.filter((child) => child.killed).length, 1, 'only the stuck pass was killed');
+  });
 });

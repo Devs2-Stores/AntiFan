@@ -8043,6 +8043,7 @@ let leaderBoardRender = null;
 let leaderBoardAttentionOnly = false;
 /** Last good Leader-job rows from Main, `{ [leaderTerminalId]: row[] }`; kept when a later read fails. */
 let leaderJobsByLeader = {};
+let leaderBacklogByLeader = {};
 let leaderJobsFetchInFlight = false;
 
 /** Refusal every agent-owned row answers, verbatim from the context-menu gate. */
@@ -8613,7 +8614,10 @@ async function fetchLeaderJobs() {
     leaderJobsFetchInFlight = false;
   }
   if (!reply || typeof reply !== 'object' || Array.isArray(reply)) return;
-  leaderJobsByLeader = reply;
+  // Main answers `{ jobs, backlog }`; a bare map is still accepted so a stale Main keeps the rows.
+  const envelope = !Array.isArray(reply.jobs) && reply.jobs && typeof reply.jobs === 'object' ? reply.jobs : reply;
+  leaderJobsByLeader = envelope;
+  leaderBacklogByLeader = reply.backlog && typeof reply.backlog === 'object' && !Array.isArray(reply.backlog) ? reply.backlog : {};
   refreshLeaderBoard();
 }
 
@@ -8691,9 +8695,22 @@ function buildLeaderJobRow(job) {
 function buildLeaderJobsBlock(leaderId) {
   let jobs = leaderJobRowsOf(leaderId);
   if (leaderBoardAttentionOnly) jobs = jobs.filter((r) => r.needsMe === true);
-  if (jobs.length === 0) return null;
+  const backlogRow = leaderBacklogByLeader && leaderBacklogByLeader[leaderId];
+  const backlog = backlogRow && typeof backlogRow === 'object' && Number.isFinite(backlogRow.pending) ? backlogRow : null;
+  if (jobs.length === 0 && !backlog) return null;
   const block = document.createElement('div');
   block.className = 'leader-job-block';
+  if (backlog && backlog.pending > 0) {
+    // The wake watcher deferred these because the pane is busy or absent; the count and reason say
+    // why a Leader that owns open jobs looks quiet, instead of leaving that to main.log.
+    const note = document.createElement('div');
+    note.className = 'leader-job-backlog';
+    note.textContent = `${backlog.pending} lượt đánh thức đang chờ`;
+    if (typeof backlog.reason === 'string' && backlog.reason) note.textContent += ` · ${backlog.reason}`;
+    if (Number.isFinite(backlog.at) && backlog.at > 0) note.title = `Lần chờ gần nhất: ${new Date(backlog.at).toLocaleString('vi-VN')}`;
+    block.appendChild(note);
+  }
+  if (jobs.length === 0) return block;
   const table = document.createElement('table');
   table.className = 'leader-board-table leader-job-table';
   const thead = document.createElement('thead');

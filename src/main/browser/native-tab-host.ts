@@ -24,7 +24,7 @@ import { AntiFanTab, SplitPaneId, AntiFanPickedElement, TOOLBAR_CHANNELS, SIDEBA
 import { buildBridgeHealthReport, subscribeBridgeHealth } from '../bridge/bridge-health';
 import { RunStateService } from '../run/run-state-service';
 import { LeaderRegistry } from '../leader/leader-registry';
-import { leaderHasOpenJob } from '../leader/leader-fleet-host';
+import { leaderHasOpenJob, readBackloggedLeaders } from '../leader/leader-fleet-host';
 import { leaderJobsRoot } from '../leader/leader-jobs-board';
 import { pickCloseSuccessor } from './close-successor';
 import { registerLeaderPlacementPort, type LeaderPlacementRequest, type LeaderPlacementResult } from '../leader/leader-runtime';
@@ -4937,11 +4937,18 @@ export class NativeTabHost extends EventEmitter {
   {
     channel: TERMINAL_CHANNELS.LEADER_JOBS,
     surface: ['sidebar', 'terminalPopout'],
-    run: ({ host }, event) => {
+    run: async ({ host }, event) => {
       // Read-only, no renderer input: the job rows of the Leaders this window can see, under the
       // same scope as its terminal list (a project window never reads another project's Leader).
+      // The backlog rides along: a busy Leader defers its wake events into `wake-state.json`, and the
+      // board shows the count so "why is it quiet" is answered without reading main.log.
       const leaders = LeaderRegistry.getInstance().leaders().filter((id) => host.isSessionVisibleToWindow(id, undefined, event?.sender?.id));
-      return readLeaderJobsBoard({ leaders });
+      const jobs = await readLeaderJobsBoard({ leaders });
+      const backlog: Record<string, { pending: number; action: string | null; reason: string | null; at: number }> = {};
+      for (const row of readBackloggedLeaders(path.join(StorageLocations.getDataRoot(), 'leader'), leaders)) {
+        backlog[row.leader] = { pending: row.pending, action: row.action, reason: row.reason, at: row.at };
+      }
+      return { jobs, backlog };
     },
   },
   ...AUTOMATION_IPC_ROUTES,

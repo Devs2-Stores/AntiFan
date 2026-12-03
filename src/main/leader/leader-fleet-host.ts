@@ -31,6 +31,8 @@ import { leaderRunsDir } from './leader-runtime';
 
 /** How often the host reconciles watchers and re-reads reap candidates. */
 const TICK_MS = 60_000;
+/** A one-shot script (`reap`) that sits this long is killed: a stuck bridge call must not pin the pass forever. */
+const SCRIPT_TIMEOUT_MS = 120_000;
 /** A reap candidate must be seen this long before its pane is closed, so a quick follow-up still lands. */
 export const RELEASE_GRACE_MS = 2 * 60_000;
 
@@ -279,6 +281,8 @@ export interface LeaderFleetHostOptions {
   spawnWatcher?: (file: string, args: string[], options: { cwd: string; env: NodeJS.ProcessEnv }) => ChildProcess;
   tickMs?: number;
   graceMs?: number;
+  /** Kill a one-shot script after this long (tests drive it small); default {@link SCRIPT_TIMEOUT_MS}. */
+  scriptTimeoutMs?: number;
   /** Skip auto-release entirely (owner asked to keep panes). */
   keepWorkers?: () => boolean;
   /** Open jobs nothing can wake; called only when that set changes (main records it as an event). */
@@ -368,17 +372,35 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
     }
   };
 
-  /** One-shot script whose stdout we need; resolves to its text ('' on any failure). */
+  /** One-shot script whose stdout we need; resolves to its text ('' on any failure, timeout included). */
   const runOnce = (script: string, args: string[], leader?: string): Promise<string> =>
     new Promise((resolve) => {
       let out = '';
       let err = '';
+      const timeoutMs = options.scriptTimeoutMs ?? SCRIPT_TIMEOUT_MS;
+      let done = false;
+      let timer: NodeJS.Timeout | undefined;
+      const settle = (text: string): void => {
+        if (done) return;
+        done = true;
+        if (timer) clearTimeout(timer);
+        resolve(text);
+      };
       try {
         const proc = spawnFn(process.execPath, [script, ...args], {
           cwd: path.dirname(script),
           env: childEnv(leader),
           windowsHide: true,
         });
+        // `reap` talks to the bridge; a call that never answers used to keep the pass (and, before the
+        // in-flight guard, one more child every tick) alive for as long as the app ran.
+        timer = setTimeout(() => {
+          log(`${path.basename(script)} timed out after ${Math.round(timeoutMs / 1000)}s; killing it`);
+          try { proc.kill(); } catch {}
+          // A child that ignores the kill must not pin the pass: the next tick starts a clean one.
+          settle(out);
+        }, timeoutMs);
+        timer.unref?.();
         proc.stdout?.on('data', (chunk: Buffer | string) => {
           if (out.length < 256 * 1024) out += String(chunk);
         });
@@ -387,17 +409,17 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
         });
         proc.on?.('error', (e: Error) => {
           log(`${path.basename(script)} failed to start: ${e.message}`);
-          resolve('');
+          settle('');
         });
         // A refused reap (`close-worker` turning a Leader away, the bridge not answering) writes its reason
         // to stderr and nothing to stdout; without this line that failure would read as "no candidates".
         proc.on?.('close', (code?: number | null) => {
           if (code !== 0) log(`${path.basename(script)} exited ${code ?? 'null'}${err.trim() ? `: ${err.trim().split(/\r?\n/).slice(-3).join(' | ')}` : ''}`);
-          resolve(out);
+          settle(out);
         });
       } catch (e) {
         log(`${path.basename(script)} spawn threw: ${String(e)}`);
-        resolve('');
+        settle('');
       }
     });
 

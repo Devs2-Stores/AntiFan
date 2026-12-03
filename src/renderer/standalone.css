@@ -3112,6 +3112,17 @@ body.is-strip-empty:not(.is-web-shown) #terminal::before {
   margin-bottom: 6px;
 }
 
+/* Wake events the watcher deferred because this Leader's pane is busy or absent. */
+.leader-job-backlog {
+  margin: 0 0 6px;
+  padding: 3px 8px;
+  font-size: 11px;
+  color: #fdba74;
+  background: rgba(249, 115, 22, 0.12);
+  border: 1px solid rgba(249, 115, 22, 0.35);
+  border-radius: 6px;
+}
+
 .leader-job-row {
   cursor: default;
 }
