@@ -594,6 +594,12 @@ function shellCodeSpans(line: string): string[] {
  * that writes the file itself is not a shell verb and is not seen.
  */
 function shellWritesTheme(command: string, cwd: string, jobsRoot: string, env: Env, depth = 0): string | null {
+  // The line may run in bash or in PowerShell (the hook guards Windows terminals): they read quotes differently
+  // (bash escapes with a backslash, PowerShell with a backtick), so it is read both ways and either finding refuses it.
+  return shellWritesThemeAs(command, cwd, jobsRoot, env, depth, false) ?? shellWritesThemeAs(command, cwd, jobsRoot, env, depth, true);
+}
+
+function shellWritesThemeAs(command: string, cwd: string, jobsRoot: string, env: Env, depth: number, ps: boolean): string | null {
   const line = maskHeredocBodies(command);
   // The regex is only the cheap gate: it must also fire when a verb sits directly behind a quote (the
   // `-c "rm ..."` string), which the per-word analysis below then judges by position, not by this text.
@@ -608,7 +614,11 @@ function shellWritesTheme(command: string, cwd: string, jobsRoot: string, env: E
     checks += 1;
     return isThemePath(path.resolve(eff, token), jobsRoot, env);
   };
-  for (const statement of shellStatements(line)) {
+  const quoting = { openGt: false };
+  const statements = shellStatements(line, ps, quoting);
+  // A quote that never closes and holds a `>` may be a redirect the other reading of the quotes would see.
+  if (quoting.openGt) return line.trim().slice(0, 80);
+  for (const statement of statements) {
     const words = splitGluedRedirects(statement.words, statement.masks);
     if (words.length === 0) continue;
     const cmdIndex = words.length - leadingCommand(words).length;
@@ -1124,7 +1134,7 @@ interface ShellStatement {
 }
 
 /** Splits a shell line into statements (`;` `&&` `||` `&` newline) and pipeline stages (`|`) outside quotes. */
-function shellStatements(line: string): ShellStatement[] {
+function shellStatements(line: string, ps = false, info?: { openGt: boolean }): ShellStatement[] {
   const statements: ShellStatement[] = [];
   let words: string[] = [];
   let masks: string[] = [];
@@ -1133,6 +1143,7 @@ function shellStatements(line: string): ShellStatement[] {
   let started = false;
   let quote = "";
   let ansi = false;
+  let quoteStart = 0;
   let piped = false;
   let start = 0;
   const endWord = (): void => {
@@ -1154,9 +1165,15 @@ function shellStatements(line: string): ShellStatement[] {
   };
   for (let i = 0; i < line.length && statements.length < SHELL_TOKEN_LIMIT; i += 1) {
     const ch = line.charAt(i);
-    if (quote.length > 0) {
+    if (ps && ch === "`" && quote !== "'" && i + 1 < line.length) {
+      // PowerShell's escape: the next character is plain data, a quote included; its backslash is an ordinary character.
+      word += line.charAt(i + 1);
+      mask += quote.length > 0 ? "1" : "0";
+      started = true;
+      i += 1;
+    } else if (quote.length > 0) {
       const next = line.charAt(i + 1);
-      if (ch === "\\" && i + 1 < line.length && ((quote === '"' && '"\\$`'.includes(next)) || ansi)) {
+      if (!ps && ch === "\\" && i + 1 < line.length && ((quote === '"' && '"\\$`'.includes(next)) || ansi)) {
         // Inside "..." a backslash escapes " \ $ and `; inside $'...' it escapes any character: neither closes the quote.
         word += next;
         mask += "1";
@@ -1168,14 +1185,15 @@ function shellStatements(line: string): ShellStatement[] {
         word += ch;
         mask += "1";
       }
-    } else if (ch === "\\" && (line.charAt(i + 1) === '"' || line.charAt(i + 1) === "'")) {
+    } else if (!ps && ch === "\\" && (line.charAt(i + 1) === '"' || line.charAt(i + 1) === "'")) {
       word += line.charAt(i + 1); // an escaped quote outside quotes is a plain character
       mask += "0";
       started = true;
       i += 1;
     } else if (ch === '"' || ch === "'") {
       quote = ch;
-      ansi = ch === "'" && word.endsWith("$");
+      quoteStart = i;
+      ansi = !ps && ch === "'" && word.endsWith("$");
       started = true;
     } else if (ch === "\n" || ch === "\r" || ch === ";") {
       endStatement(false, i + 1);
@@ -1204,6 +1222,7 @@ function shellStatements(line: string): ShellStatement[] {
       started = true;
     }
   }
+  if (info !== undefined && quote.length > 0 && line.indexOf(">", quoteStart) >= 0) info.openGt = true;
   endStatement(false, line.length);
   return statements;
 }
