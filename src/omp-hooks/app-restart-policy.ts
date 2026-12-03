@@ -21,7 +21,169 @@ import * as path from "node:path";
 
 export const APP_RESTART_CODES = {
   APP_RESTART: "REFUSED_APP_RESTART",
+  APPROVAL_APPLIED: "OWNER_APPROVAL_APPLIED",
 } as const;
+
+/**
+ * One-shot owner approval for a single app restart/kill/launch.
+ *
+ * The owner writes `<dataRoot>/approvals/app-restart.json` quoting his own words; the policy consumes
+ * it (marks `consumedAt`) the moment a forbidden action is matched, so it authorises exactly one tool
+ * call. It is an intent record, not a signature: anyone who can write the file can mint one, so the
+ * quote, the short expiry and the explicit pid/dir scope keep it honest rather than cryptographic.
+ */
+export const APP_RESTART_APPROVAL_KIND = "antifan-app-restart-approval";
+export const APP_RESTART_APPROVAL_ACTIONS = ["kill", "restart", "quit", "launch"] as const;
+export type AppRestartApprovalAction = (typeof APP_RESTART_APPROVAL_ACTIONS)[number];
+const APPROVAL_MAX_TTL_MS = 60 * 60_000;
+const APPROVAL_CLOCK_SKEW_MS = 5 * 60_000;
+const APPROVAL_MIN_QUOTE_LEN = 8;
+
+export interface AppRestartApproval {
+  path: string;
+  ownerQuote: string;
+  grantedAtMs: number;
+  expiresAtMs: number;
+  actions: Set<AppRestartApprovalAction>;
+  pids: Set<number>;
+  appDir: string | null;
+  raw: Record<string, unknown>;
+  /** Set once the file is consumed, so the same in-memory approval cannot authorise a second call. */
+  usedFor: string | null;
+}
+
+export interface AppRestartApprovalCheck {
+  approval: AppRestartApproval | null;
+  reason: string;
+  path: string;
+}
+
+function approvalPathOf(env: Record<string, string | undefined>): string {
+  const { dataRoot } = resolveDataAndConfigDirs(env);
+  return path.join(dataRoot, "approvals", "app-restart.json");
+}
+
+function isoMs(value: unknown): number | null {
+  if (typeof value !== "string" || value.trim().length === 0) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function pidListOf(value: unknown): number[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((v): v is number => typeof v === "number" && Number.isInteger(v) && v > 0);
+}
+
+/**
+ * Reads and validates the owner approval file. Never throws; any doubt yields `approval: null` with a reason.
+ */
+export function resolveAppRestartApproval(
+  env: Record<string, string | undefined> = process.env,
+  opts: { now?: number } = {},
+): AppRestartApprovalCheck {
+  const filePath = approvalPathOf(env);
+  const reject = (reason: string): AppRestartApprovalCheck => ({ approval: null, reason, path: filePath });
+  let raw: unknown;
+  try {
+    raw = JSON.parse(fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, ""));
+  } catch {
+    return reject("không có file duyệt");
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return reject("file duyệt không phải object JSON");
+  const rec = raw as Record<string, unknown>;
+  if (rec.kind !== APP_RESTART_APPROVAL_KIND) return reject(`kind phải là ${APP_RESTART_APPROVAL_KIND}`);
+  // A used file stays readable: a second gate evaluating the same tool call sees the same signature and allows it,
+  // while any other command is refused because the signature no longer matches.
+  const consumedAt = typeof rec.consumedAt === "string" && rec.consumedAt.trim().length > 0 ? rec.consumedAt.trim() : null;
+  const usedFor = typeof rec.usedFor === "string" && rec.usedFor.trim().length > 0 ? rec.usedFor.trim() : null;
+  if (consumedAt !== null && usedFor === null) return reject("file duyệt đã được dùng");
+  const quote = typeof rec.ownerQuote === "string" ? rec.ownerQuote.trim() : "";
+  if (quote.length < APPROVAL_MIN_QUOTE_LEN) return reject("ownerQuote quá ngắn");
+  const grantedAtMs = isoMs(rec.grantedAt);
+  const expiresAtMs = isoMs(rec.expiresAt);
+  if (grantedAtMs === null || expiresAtMs === null) return reject("grantedAt/expiresAt phải là ISO-8601");
+  const now = opts.now ?? Date.now();
+  if (grantedAtMs > now + APPROVAL_CLOCK_SKEW_MS) return reject("grantedAt ở tương lai");
+  if (expiresAtMs <= grantedAtMs) return reject("expiresAt phải sau grantedAt");
+  if (expiresAtMs - grantedAtMs > APPROVAL_MAX_TTL_MS) return reject("hiệu lực tối đa 60 phút");
+  if (expiresAtMs <= now) return reject("file duyệt đã hết hạn");
+  const scope = rec.scope;
+  if (!scope || typeof scope !== "object" || Array.isArray(scope)) return reject("thiếu scope");
+  const scopeRec = scope as Record<string, unknown>;
+  const actionsRaw = Array.isArray(scopeRec.actions) ? scopeRec.actions : [];
+  const actions = new Set<AppRestartApprovalAction>();
+  for (const a of actionsRaw) {
+    if (typeof a === "string" && (APP_RESTART_APPROVAL_ACTIONS as readonly string[]).includes(a)) {
+      actions.add(a as AppRestartApprovalAction);
+    }
+  }
+  if (actions.size === 0) return reject("scope.actions phải có ít nhất một trong kill|restart|quit|launch");
+  const pids = new Set<number>([...pidListOf(scopeRec.mainPids), ...pidListOf(scopeRec.daemonPids)]);
+  if ((actions.has("kill") || actions.has("quit")) && pids.size === 0) {
+    return reject("scope cấp kill/quit phải nêu mainPids/daemonPids cụ thể");
+  }
+  const appDir = typeof scopeRec.appDir === "string" && scopeRec.appDir.trim() ? path.resolve(scopeRec.appDir.trim()) : null;
+  if (actions.has("launch") && appDir === null) return reject("scope cấp launch phải nêu appDir");
+  return {
+    approval: { path: filePath, ownerQuote: quote, grantedAtMs, expiresAtMs, actions, pids, appDir, raw: rec, usedFor },
+    reason: "",
+    path: filePath,
+  };
+}
+
+const normaliseForMatch = (text: string): string => text.replace(/\\/g, "/").replace(/\/+$/g, "").toLowerCase();
+
+/** True when the text names exactly this directory, not one that merely starts with its name (`AntiFan` vs `AntiFan-WebHub`). */
+function textMentionsDir(text: string, dir: string): boolean {
+  const hay = normaliseForMatch(text);
+  const needle = normaliseForMatch(dir);
+  if (needle.length === 0) return false;
+  const boundary = (ch: string): boolean => ch === "" || !/[a-z0-9._-]/.test(ch);
+  let idx = hay.indexOf(needle);
+  while (idx !== -1) {
+    const before = idx === 0 ? "" : (hay[idx - 1] ?? "");
+    const after = hay[idx + needle.length] ?? "";
+    if (boundary(before) && boundary(after)) return true;
+    idx = hay.indexOf(needle, idx + 1);
+  }
+  return false;
+}
+
+/**
+ * True when the approval covers this exact action (and, for kill, this exact pid; for launch, this dir).
+ */
+export function approvalPermits(
+  approval: AppRestartApproval,
+  action: AppRestartApprovalAction,
+  detail: { pid?: number; text?: string } = {},
+): boolean {
+  if (!approval.actions.has(action)) return false;
+  if (action === "kill" || action === "quit") {
+    if (detail.pid === undefined) return action === "quit";
+    return approval.pids.has(detail.pid);
+  }
+  if (action === "launch") {
+    if (!approval.appDir || typeof detail.text !== "string") return false;
+    return textMentionsDir(detail.text, approval.appDir);
+  }
+  return true;
+}
+
+/** Marks the approval used. Returns false (fail closed) when the file cannot be rewritten. */
+export function consumeAppRestartApproval(approval: AppRestartApproval, usedFor: string): boolean {
+  try {
+    const next = {
+      ...approval.raw,
+      consumedAt: new Date().toISOString(),
+      usedFor: usedFor.replace(/\s+/g, " ").trim().slice(0, 160),
+    };
+    fs.writeFileSync(approval.path, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+    approval.usedFor = usedFor;
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export interface ProtectedPids {
   mainPids: readonly number[];
@@ -128,6 +290,65 @@ function blockPlan(snippet: string, why: string): AppRestartPlan {
       `KHÔNG tự quit/restart/kill app AntiFan hay daemon-host khi chủ chưa duyệt rõ trong hội thoại. ` +
       `Nếu thay đổi cần restart mới có hiệu lực, hãy dừng và báo STATUS: NEEDS_INPUT (Leader dùng stop: destructive) "cần restart app AntiFan để áp dụng" để chủ quyết định. ` +
       `Chủ đã duyệt rõ thì chủ tự tạo <dataRoot>/approvals/app-restart.json (kind, ownerQuote nguyên văn, grantedAt/expiresAt ISO, scope.actions + pid/appDir); agent KHÔNG tự tạo file này, và một lệnh đúng nguyên văn được cho qua trong hạn duyệt.`,
+  };
+}
+
+/**
+ * Owner approval beats a single block reason, once: consumes the file and reports why the policy stood down.
+ */
+function blockOrApprove(
+  approval: AppRestartApproval | null,
+  action: AppRestartApprovalAction,
+  detail: { pid?: number; text?: string },
+  snippet: string,
+  why: string,
+  ownerText: string = snippet,
+): AppRestartPlan {
+  if (approval !== null && approvalPermits(approval, action, detail)) {
+    const cleanSnippet = snippet.replace(/\s+/g, " ").trim().slice(0, 160);
+    // The signature is the whole command line: a stage cannot tell a replay from a different statement in the
+    // same call, and the approval must not leak to one.
+    const signature = `${action}: ${ownerText.replace(/\s+/g, " ").trim().slice(0, 160)}`;
+    // Already spent by a twin gate evaluating this same tool call: the signature still matches, so stand down again
+    // without touching the file. Any other command no longer matches and stays refused.
+    if (approval.usedFor === signature || (approval.usedFor === null && consumeAppRestartApproval(approval, signature))) {
+      return {
+        decision: "allow",
+        code: APP_RESTART_CODES.APPROVAL_APPLIED,
+        matched: cleanSnippet,
+        reason:
+          `${APP_RESTART_CODES.APPROVAL_APPLIED}: chủ đã duyệt "${approval.ownerQuote}" (hết hạn ${new Date(approval.expiresAtMs).toISOString()}); ` +
+          `chủ đã cho phép lệnh này trong hạn duyệt (một lần ghi nhận; chạy lại y nguyên văn vẫn qua): ${why}.`,
+      };
+    }
+  }
+  return blockPlan(snippet, why);
+}
+
+/**
+ * A kill approval names explicit PIDs; a name-based target (`electron.exe`) never matches because it cannot be
+ * scoped to one process.
+ */
+function approveKillOnly(
+  approval: AppRestartApproval | null,
+  hit: string,
+  snippet: string,
+  ownerText: string = snippet,
+): AppRestartPlan | null {
+  if (approval === null) return null;
+  const pids = (hit.match(/\d+/g) ?? []).map(Number).filter((n) => Number.isInteger(n) && n > 0);
+  if (pids.length === 0) return null;
+  if (!pids.every((pid) => approvalPermits(approval, "kill", { pid }))) return null;
+  const cleanSnippet = snippet.replace(/\s+/g, " ").trim().slice(0, 160);
+  const signature = `kill: ${ownerText.replace(/\s+/g, " ").trim().slice(0, 160)}`;
+  if (approval.usedFor !== signature && !(approval.usedFor === null && consumeAppRestartApproval(approval, signature))) return null;
+  return {
+    decision: "allow",
+    code: APP_RESTART_CODES.APPROVAL_APPLIED,
+    matched: cleanSnippet,
+    reason:
+      `${APP_RESTART_CODES.APPROVAL_APPLIED}: chủ đã duyệt "${approval.ownerQuote}" (hết hạn ${new Date(approval.expiresAtMs).toISOString()}); ` +
+      `chủ đã cho phép lệnh này trong hạn duyệt (một lần ghi nhận; chạy lại y nguyên văn vẫn qua): dừng/kill ${hit}.`,
   };
 }
 
@@ -1077,7 +1298,7 @@ export function planAppRestartBash(
       if (depth < 2 && !SEARCH_VERBS.has(verb) && verb !== "git") {
         for (const sub of extractCommandSubstitutions(stage)) {
           const subPlan = planAppRestartBash(sub, protectedPids, depth + 1, approval);
-          if (subPlan.decision === "block") return subPlan;
+          if (subPlan.decision !== "allow" || subPlan.code) return subPlan;
         }
       }
 
@@ -1089,7 +1310,7 @@ export function planAppRestartBash(
           .join(" ");
         if (payload.trim().length > 0) {
           const pipedPlan = planAppRestartBash(payload, protectedPids, depth + 1, approval);
-          if (pipedPlan.decision === "block") return pipedPlan;
+          if (pipedPlan.decision !== "allow" || pipedPlan.code) return pipedPlan;
         }
       }
 
@@ -1098,16 +1319,16 @@ export function planAppRestartBash(
         const nested = extractNestedShellCommands(tokens);
         for (const subBash of nested.bash) {
           const subPlan = planAppRestartBash(subBash, protectedPids, depth + 1, approval);
-          if (subPlan.decision === "block") return subPlan;
+          if (subPlan.decision !== "allow" || subPlan.code) return subPlan;
         }
         for (const subEval of nested.evalCode) {
           const evalPlan = planAppRestartEval(subEval, protectedPids, depth + 1, approval);
-          if (evalPlan.decision === "block") return evalPlan;
+          if (evalPlan.decision !== "allow" || evalPlan.code) return evalPlan;
         }
         if (nested.consumed) {
           const outerText = nested.outerRawWithoutPayload;
           if ([outerText, unquote(outerText)].some((view) => QUIT_FLAG_RE.test(view))) {
-            return blockPlan(stage, "gửi cờ quit app AntiFan (--antifan-quit-request / --antifan-force-quit-request)");
+            return blockOrApprove(approval, "quit", {}, stage, "gửi cờ quit app AntiFan (--antifan-quit-request / --antifan-force-quit-request)", command);
           }
           continue;
         }
@@ -1118,13 +1339,13 @@ export function planAppRestartBash(
       // 4. Group B: `--antifan-quit-request` / `--antifan-force-quit-request` (always blocked, even with -DryRun).
       const quitCandidate = [stage, unquote(stage)].find((view) => QUIT_FLAG_RE.test(view));
       if (quitCandidate !== undefined) {
-        return blockPlan(stage, "gửi cờ quit app AntiFan (--antifan-quit-request / --antifan-force-quit-request)");
+        return blockOrApprove(approval, "quit", {}, stage, "gửi cờ quit app AntiFan (--antifan-quit-request / --antifan-force-quit-request)", command);
       }
 
       // 5. Group A: `scripts/antifan-restart*.ps1` unless `-DryRun` or `-ReportInFlightOnly` is passed cleanly on this stage.
       const restartHit = [stage, unquote(stage)].some((view) => RESTART_SCRIPT_RE.test(view));
       if (restartHit && !hasValidRestartExemptFlag(tokens)) {
-        return blockPlan(stage, "chạy script restart app AntiFan mà không có -DryRun hoặc -ReportInFlightOnly");
+        return blockOrApprove(approval, "restart", {}, stage, "chạy script restart app AntiFan mà không có -DryRun hoặc -ReportInFlightOnly", command);
       }
 
       // 6. Group D: launching the live app; from an agent shell it would run on a hidden desktop.
@@ -1144,7 +1365,7 @@ export function planAppRestartBash(
       if (isKillStage(stage, tokens)) {
         const direct = findDirectKillTarget(stage, tokens, pidSet);
         if (direct !== null) {
-          return blockPlan(stage, `dừng/kill tiến trình được bảo vệ (${direct})`);
+          return approveKillOnly(approval, direct, stage, command) ?? blockPlan(stage, `dừng/kill tiến trình được bảo vệ (${direct})`);
         }
         if (k > 0) {
           for (let prevStage = 0; prevStage < k; prevStage += 1) {
@@ -1333,7 +1554,7 @@ export function planAppRestartEval(
 
   for (const cmd of candidates) {
     const plan = planAppRestartBash(cmd, protectedPids, depth + 1, approval);
-    if (plan.decision === "block") return plan;
+    if (plan.decision !== "allow" || plan.code) return plan;
   }
 
   return ALLOW_PLAN;
@@ -1346,16 +1567,17 @@ export function planAppRestartToolCall(
   tool: unknown,
   input: Record<string, unknown> | undefined,
   protectedPids: ProtectedPids = { mainPids: [], daemonPids: [] },
+  approval: AppRestartApproval | null = null,
 ): AppRestartPlan {
   try {
     const name = typeof tool === "string" ? tool.trim().toLowerCase() : "";
     if (name === "bash") {
       const cmd = typeof input?.command === "string" ? input.command : "";
-      return planAppRestartBash(cmd, protectedPids);
+      return planAppRestartBash(cmd, protectedPids, 0, approval);
     }
     if (name === "eval") {
       const code = typeof input?.code === "string" ? input.code : "";
-      return planAppRestartEval(code, protectedPids);
+      return planAppRestartEval(code, protectedPids, 0, approval);
     }
     return ALLOW_PLAN;
   } catch {
