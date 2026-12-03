@@ -5,9 +5,15 @@ import {
   ClientInvocationIntent,
   InvocationDispatchStage,
   MainResolvedAuthority,
+  type McpAuditEvent,
   canonicalDigest,
   makeControlPlaneId,
 } from '../../shared/control-plane-contracts';
+import {
+  appendMcpAuditEvent,
+  pruneMcpAudit,
+  resolveMcpAuditRetentionDays,
+} from './audit-sink';
 import {
   DEFAULT_MAX_INVOCATION_FRAME_BYTES,
   computeFrameChecksum,
@@ -65,6 +71,7 @@ export interface InvocationLedgerOptions {
   dataRoot: string;
   maxHotRecordsPerPartition?: number;
   maxFrameBytes?: number;
+  auditRetentionDays?: number;
 }
 export interface InvocationLedgerStats {
   partitionCount: number;
@@ -104,6 +111,7 @@ export class InvocationLedger {
   private readonly partitionsDir: string;
   private readonly maxHotRecords: number;
   private readonly maxFrameBytes: number;
+  private readonly auditRetentionDays: number;
   // attachmentId -> Map(idempotencyKey, InvocationRecord)
   private readonly hotPartitions = new Map<string, Map<string, InvocationRecord>>();
   // invocationId -> InFlightClaim
@@ -124,6 +132,7 @@ export class InvocationLedger {
     this.partitionsDir = path.join(options.dataRoot, 'invocations');
     this.maxHotRecords = options.maxHotRecordsPerPartition ?? 200;
     this.maxFrameBytes = options.maxFrameBytes ?? DEFAULT_MAX_INVOCATION_FRAME_BYTES;
+    this.auditRetentionDays = resolveMcpAuditRetentionDays(options.auditRetentionDays);
   }
 
   /**
@@ -132,6 +141,9 @@ export class InvocationLedger {
    * dropped a moment later; quarantined partitions past the retention window go with them.
    */
   public async initialize(activeAttachmentIds?: Set<string>): Promise<void> {
+    try {
+      pruneMcpAudit(this.options.dataRoot, this.auditRetentionDays);
+    } catch {}
     if (!fs.existsSync(this.partitionsDir)) {
       fs.mkdirSync(this.partitionsDir, { recursive: true });
       return;
@@ -759,6 +771,14 @@ export class InvocationLedger {
       }
     }
     return settlement;
+  }
+
+  public getDataRoot(): string {
+    return this.options.dataRoot;
+  }
+
+  public recordAuditEvent(event: McpAuditEvent): void {
+    appendMcpAuditEvent(this.options.dataRoot, event);
   }
 
   public getRecord(invocationId: string): InvocationRecord | undefined {

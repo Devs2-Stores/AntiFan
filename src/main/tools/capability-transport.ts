@@ -16,6 +16,7 @@ import {
   CapabilityRisk,
   ChildDispatchSpec,
   InvocationState,
+  type McpAuditEvent,
   type TargetStaleCause,
 } from '../../shared/control-plane-contracts';
 import { CapabilityCatalogue } from './capability-catalogue';
@@ -24,6 +25,12 @@ import { describeUsableTabs } from './usable-tabs';
 import { AttachmentRegistry, type PageCloseAdmission } from '../run/attachment-registry';
 import { onceCloseAdmissionRelease, assertPageAdmitsWork, assertApplicationAdmitsWork } from './browser-control-port';
 import { InvocationLedger } from '../session/invocation-ledger';
+import {
+  buildRedactedAuditTarget,
+  extractAuditDomain,
+  paramDigest,
+  redactAuditTarget,
+} from '../session/audit-sink';
 import { IssueRegister } from '../session/issue-register';
 import { safeErrorText } from './browser-capabilities';
 import { carriesSemanticRef } from './sequence-fence';
@@ -253,6 +260,62 @@ const BENIGN_SETTLEMENT_CODES = new Set([
   'CANCELLED',
   'PROCESS_INTERRUPTED',
 ]);
+
+const AUDIT_DENIED_CODES = new Set([
+  'POLICY_DENIED',
+  'UNAUTHENTICATED',
+  'AUTHENTICATION_DENIED',
+  'REFUSED_TOOL_SURFACE',
+  'PROJECT_MISMATCH',
+  'WORKSPACE_MISMATCH',
+  'WORKSPACE_UNBOUND',
+  'OUTSIDE_WORKSPACE',
+  'TERMINAL_FORBIDDEN',
+  'TERMINAL_SCOPE_UNRESOLVED',
+  'USER_VISIBLE_OPERATION_FORBIDDEN',
+  'SHOP_IDENTITY_MISMATCH',
+  'WORKSPACE_SHOP_UNBOUND',
+  'URL_HOST_MISMATCH',
+  'URL_THEME_MISMATCH',
+  'URL_PATH_MISMATCH',
+  'URL_EXPECTATION_MISSING',
+  'SHEET_PROTECTED_RANGE',
+  'SHEET_HEADER_PROTECTED',
+  'REPLAY_DENIED',
+  'ATTACHMENT_REQUIRED',
+  'ATTACHMENT_INVALID',
+  'ATTACHMENT_STALE',
+  'LINEAGE_MISMATCH',
+  'PROJECT_IDENTITY_REQUIRED',
+  'DOMAIN_POLICY_DENIED',
+  'SHEET_SCOPE_DENIED',
+  'PROD_WRITE_CONFIRMATION_REQUIRED',
+  'ENVIRONMENT_MISMATCH',
+]);
+
+function classifyAuditOutcome(
+  state: InvocationState,
+  code?: string,
+  details?: Record<string, unknown>
+): McpAuditEvent['outcome'] {
+  if (details?.wouldDeny === true) return 'would-deny';
+  if (state === 'unknown') return 'unknown';
+  if (code && AUDIT_DENIED_CODES.has(code)) return 'denied';
+  return 'failed';
+}
+
+function extractAuditParamUrl(params: unknown): string | undefined {
+  if (!params || typeof params !== 'object' || Array.isArray(params)) return undefined;
+  const rec = params as Record<string, unknown>;
+  for (const key of ['url', 'targetUrl', 'expectUrl', 'href']) {
+    const val = rec[key];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      return val.trim();
+    }
+  }
+  return undefined;
+}
+
 export interface CapabilityListItem {
   name: string;
   description: string;
@@ -488,6 +551,8 @@ export class CapabilityTransportAdapter {
       throw new CapabilityError('INVALID_ARGUMENT', 'Intent capability name must be a non-empty string');
     }
 
+    const startedAtMs = Date.now();
+
     // Step 1: Authenticate lineage
     let authResult: { record: ExecutionAttachmentRecord; authority: MainResolvedAuthority };
     try {
@@ -504,12 +569,46 @@ export class CapabilityTransportAdapter {
       );
     } catch (err) {
       const typed = err as { code?: string; message?: string; details?: unknown };
+      const authErrorCode = typeof typed.code === 'string' && typed.code ? typed.code : 'AUTHENTICATION_DENIED';
+      const authFailureInvocationId = makeControlPlaneId('invocation');
+      if (this.ledger) {
+        try {
+          const def = this.catalogue.get(intent.name);
+          const risk = def?.policy?.risk ?? def?.risk;
+          if (def && risk && risk !== 'read') {
+            const rawUrl = extractAuditParamUrl(intent.params);
+            const redactedUrl = rawUrl ? redactAuditTarget(rawUrl) : undefined;
+            const targetDomain = extractAuditDomain(redactedUrl);
+            const redactedTarget = buildRedactedAuditTarget(intent.params);
+            this.ledger.recordAuditEvent({
+              ts: new Date().toISOString(),
+              kind: 'invocation',
+              invocationId: authFailureInvocationId,
+              attachmentId: intent.attachmentId,
+              actor: {},
+              identity: {},
+              action: {
+                capability: intent.name,
+                risk,
+                paramDigest: paramDigest(intent.params ?? {}),
+                ...(redactedUrl && redactedUrl.trim() ? { targetUrl: redactedUrl } : {}),
+                ...(targetDomain ? { targetDomain } : {}),
+                ...(redactedTarget ? { redactedTarget } : {}),
+              },
+              approvalId: null,
+              outcome: 'denied',
+              errorCode: authErrorCode,
+              durationMs: Math.max(0, Date.now() - startedAtMs),
+            });
+          }
+        } catch {}
+      }
       return {
         ok: false,
         requestId: intent.requestId,
-        invocationId: makeControlPlaneId('invocation'),
+        invocationId: authFailureInvocationId,
         error: {
-          code: typeof typed.code === 'string' && typed.code ? typed.code : 'AUTHENTICATION_DENIED',
+          code: authErrorCode,
           message: relayErrorMessage(err),
           details: typed.details,
         },
@@ -552,10 +651,96 @@ export class CapabilityTransportAdapter {
     const policyDigest = policy?.policyDigest || 'unversioned';
     const policyVersion = policy?.policyVersion || 1;
     const recordedVisibility = policy?.recordedVisibility || 'public';
+    const capabilityRisk: CapabilityRisk = policy?.risk ?? definition.risk;
+    const shouldAudit = Boolean(this.ledger) && capabilityRisk !== 'read';
 
     // Step 3: Disclose / Authorize
     let invocationId = makeControlPlaneId('invocation');
     let isOwner = true;
+    let auditEmitted = false;
+    const emitAudit = (opts: {
+      outcome: McpAuditEvent['outcome'];
+      errorCode?: string | null;
+      wouldDeny?: boolean;
+      data?: unknown;
+      tabId?: string;
+      targetUrl?: string;
+      resolvedAuthority?: MainResolvedAuthority;
+      approvalId?: string | null;
+    }): void => {
+      if (!shouldAudit || !this.ledger || auditEmitted) return;
+      auditEmitted = true;
+      try {
+        const auth = opts.resolvedAuthority ?? authority;
+        const latestRecord = this.attachmentRegistry.getRecord?.(record.id) ?? record;
+        const resolvedTabId =
+          opts.tabId ??
+          auth.browserTarget?.tabId ??
+          latestRecord.browserTarget?.tabId ??
+          latestRecord.tabId;
+        // Read passively from result/registry/authority without calling listUsableTabs so auditing stays strictly observational.
+        const rawUrl =
+          opts.targetUrl ??
+          this.extractResultUrl(opts.data) ??
+          (resolvedTabId ? this.attachmentRegistry.getTabUrl?.(resolvedTabId) : undefined) ??
+          auth.browserTarget?.url ??
+          latestRecord.browserTarget?.url ??
+          extractAuditParamUrl(intent.params);
+        const redactedUrl = rawUrl ? redactAuditTarget(rawUrl) : undefined;
+        const targetDomain = extractAuditDomain(redactedUrl);
+        const redactedTarget = buildRedactedAuditTarget(intent.params);
+
+        const actorFromRecord = latestRecord.actor ?? record.actor;
+        const originTerminal =
+          actorFromRecord?.originTerminalSessionId !== undefined
+            ? actorFromRecord.originTerminalSessionId
+            : (latestRecord.originTerminalSessionId ?? null);
+        const ownerPid =
+          actorFromRecord?.ownerPid ??
+          latestRecord.boundPid ??
+          auth.runtimePid;
+        const actor: McpAuditEvent['actor'] = {
+          ...(actorFromRecord ?? {}),
+          clientClass: actorFromRecord?.clientClass ?? (originTerminal ? 'terminal' : 'mcp'),
+          ...(typeof ownerPid === 'number' && Number.isFinite(ownerPid) ? { ownerPid } : {}),
+          originTerminalSessionId: originTerminal,
+        };
+
+        const identity: McpAuditEvent['identity'] = {
+          ...(auth.projectId || latestRecord.projectId ? { projectId: auth.projectId || latestRecord.projectId } : {}),
+          ...(auth.workspaceId || latestRecord.workspaceId ? { workspaceId: auth.workspaceId || latestRecord.workspaceId } : {}),
+          ...(latestRecord.shopId ? { shopId: latestRecord.shopId } : {}),
+          ...(latestRecord.environment ? { environment: latestRecord.environment } : {}),
+        };
+
+        const grant = auth.grant ?? latestRecord.grant;
+        const action: McpAuditEvent['action'] = {
+          capability: intent.name,
+          risk: capabilityRisk,
+          ...(grant ? { grant } : {}),
+          ...(resolvedTabId ? { tabId: resolvedTabId } : {}),
+          ...(redactedUrl && redactedUrl.trim() ? { targetUrl: redactedUrl } : {}),
+          ...(targetDomain ? { targetDomain } : {}),
+          paramDigest: paramDigest(intent.params ?? {}),
+          ...(redactedTarget ? { redactedTarget } : {}),
+        };
+
+        this.ledger.recordAuditEvent({
+          ts: new Date().toISOString(),
+          kind: 'invocation',
+          invocationId,
+          attachmentId: auth.attachmentId,
+          actor,
+          identity,
+          action,
+          approvalId: opts.approvalId ?? null,
+          outcome: opts.outcome,
+          ...(opts.wouldDeny ? { wouldDeny: true } : {}),
+          errorCode: opts.errorCode ?? null,
+          durationMs: Math.max(0, Date.now() - startedAtMs),
+        });
+      } catch {}
+    };
 
     if (!this.ledger) {
       // In standalone / ledger-less transport mode, replay denial is checked via attachment nonces
@@ -637,12 +822,21 @@ export class CapabilityTransportAdapter {
         }
       } catch (err) {
         const typed = err as { code?: string; message?: string; details?: unknown };
+        const observeErrCode = typeof typed.code === 'string' && typed.code ? typed.code : 'LEDGER_CLAIM_FAILED';
+        const observeDetails = typed.details && typeof typed.details === 'object' && !Array.isArray(typed.details)
+          ? (typed.details as Record<string, unknown>)
+          : undefined;
+        emitAudit({
+          outcome: classifyAuditOutcome('failed', observeErrCode, observeDetails),
+          errorCode: observeErrCode,
+          wouldDeny: observeDetails?.wouldDeny === true,
+        });
         return {
           ok: false,
           requestId: intent.requestId,
           invocationId,
           error: {
-            code: typeof typed.code === 'string' && typed.code ? typed.code : 'LEDGER_CLAIM_FAILED',
+            code: observeErrCode,
             message: relayErrorMessage(err),
             details: typed.details,
           },
@@ -656,12 +850,21 @@ export class CapabilityTransportAdapter {
       liveAuthority = this.attachmentRegistry.validateLiveExecution(record, intent.authorityRevision, intent.idempotencyKey);
     } catch (err) {
       const typed = err as { code?: string; message?: string; details?: unknown };
+      const validateErrCode = typeof typed.code === 'string' && typed.code ? typed.code : 'UNAUTHENTICATED';
+      const validateDetails = typed.details && typeof typed.details === 'object' && !Array.isArray(typed.details)
+        ? (typed.details as Record<string, unknown>)
+        : undefined;
+      emitAudit({
+        outcome: classifyAuditOutcome('failed', validateErrCode, validateDetails),
+        errorCode: validateErrCode,
+        wouldDeny: validateDetails?.wouldDeny === true,
+      });
       return {
         ok: false,
         requestId: intent.requestId,
         invocationId,
         error: {
-          code: typeof typed.code === 'string' && typed.code ? typed.code : 'UNAUTHENTICATED',
+          code: validateErrCode,
           message: relayErrorMessage(err),
           details: typed.details,
         },
@@ -743,12 +946,22 @@ export class CapabilityTransportAdapter {
       } catch (err) {
         ensureRpcReleased();
         const typed = err as { code?: string; message?: string; details?: unknown };
+        const claimErrCode = typeof typed.code === 'string' && typed.code ? typed.code : 'LEDGER_CLAIM_FAILED';
+        const claimDetails = typed.details && typeof typed.details === 'object' && !Array.isArray(typed.details)
+          ? (typed.details as Record<string, unknown>)
+          : undefined;
+        emitAudit({
+          outcome: classifyAuditOutcome('failed', claimErrCode, claimDetails),
+          errorCode: claimErrCode,
+          wouldDeny: claimDetails?.wouldDeny === true,
+          resolvedAuthority: liveAuthority,
+        });
         return {
           ok: false,
           requestId: intent.requestId,
           invocationId,
           error: {
-            code: typeof typed.code === 'string' && typed.code ? typed.code : 'LEDGER_CLAIM_FAILED',
+            code: claimErrCode,
             message: relayErrorMessage(err),
             details: typed.details,
           },
@@ -768,6 +981,11 @@ export class CapabilityTransportAdapter {
           await this.ledger.settle(invocationId, 'interrupted', undefined, preDispatchErr);
         } catch {}
       }
+      emitAudit({
+        outcome: 'failed',
+        errorCode: preDispatchErr.code,
+        resolvedAuthority: liveAuthority,
+      });
       return {
         ok: false,
         requestId: intent.requestId,
@@ -784,12 +1002,22 @@ export class CapabilityTransportAdapter {
       } catch (err) {
         ensureRpcReleased();
         const typed = err as { code?: string; message?: string; details?: unknown };
+        const stageErrCode = typeof typed.code === 'string' && typed.code ? typed.code : 'DURABILITY_FAILED';
+        const stageDetails = typed.details && typeof typed.details === 'object' && !Array.isArray(typed.details)
+          ? (typed.details as Record<string, unknown>)
+          : undefined;
+        emitAudit({
+          outcome: classifyAuditOutcome('failed', stageErrCode, stageDetails),
+          errorCode: stageErrCode,
+          wouldDeny: stageDetails?.wouldDeny === true,
+          resolvedAuthority: liveAuthority,
+        });
         return {
           ok: false,
           requestId: intent.requestId,
           invocationId,
           error: {
-            code: typeof typed.code === 'string' && typed.code ? typed.code : 'DURABILITY_FAILED',
+            code: stageErrCode,
             message: relayErrorMessage(err),
             details: typed.details,
           },
@@ -1598,6 +1826,12 @@ export class CapabilityTransportAdapter {
             await this.ledger.settle(invocationId, isInterrupted ? 'interrupted' : 'unknown', undefined, errObj);
           } catch {}
         }
+        emitAudit({
+          outcome: classifyAuditOutcome(isInterrupted ? 'interrupted' : 'unknown', errObj.code),
+          errorCode: errObj.code,
+          tabId: effectiveBoundTabId,
+          resolvedAuthority: liveAuthority,
+        });
         return {
           ok: false,
           requestId: intent.requestId,
@@ -1618,6 +1852,13 @@ export class CapabilityTransportAdapter {
           replacementAuthorityRevision
         );
       }
+      emitAudit({
+        outcome: 'completed',
+        errorCode: null,
+        data,
+        tabId: bindingTransition.current?.newTabId ?? authContext.browserTarget?.tabId ?? effectiveBoundTabId,
+        resolvedAuthority: liveAuthority,
+      });
 
       // Step 8: Respond
       return {
@@ -1666,6 +1907,13 @@ export class CapabilityTransportAdapter {
           await this.ledger.settle(invocationId, classified.state, undefined, errObj);
         } catch {}
       }
+      emitAudit({
+        outcome: classifyAuditOutcome(classified.state, errObj.code, errDetails),
+        errorCode: errObj.code,
+        wouldDeny: errDetails?.wouldDeny === true,
+        tabId: effectiveBoundTabId,
+        resolvedAuthority: liveAuthority,
+      });
 
       // Step 8: Respond
       const shouldResyncOnError =
