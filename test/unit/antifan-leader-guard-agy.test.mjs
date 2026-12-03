@@ -11,6 +11,7 @@ import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  appRestartDenial,
   registryRulesOutLeader,
   visitLinesFromEnd,
 } from "../../src/agy-hooks/antifan-leader-guard-agy.mjs";
@@ -173,5 +174,74 @@ describe("antifan-leader-guard-agy resilience & bounded I/O", () => {
     assert.equal(res.timedOut, false);
     assert.equal(res.code, 0);
     assert.deepEqual(JSON.parse(res.stdout.trim()), { decision: "allow" });
+  });
+});
+
+describe("antifan-leader-guard-agy app-restart gate", () => {
+  const home = path.join(TEMP, "home");
+  const guardPath = path.join(home, ".omp", "agent", "hooks", "pre", "antifan-leader-guard.js");
+  const dataRoot = path.join(TEMP, "data");
+  const configDir = path.join(dataRoot, "config");
+  const kill = { toolName: "bash", input: { command: "taskkill /F /IM electron.exe" } };
+
+  test("setup: bundle the OMP leader-guard the way install-omp-hooks does", async () => {
+    const esbuild = await import("esbuild");
+    fs.mkdirSync(path.dirname(guardPath), { recursive: true });
+    fs.mkdirSync(configDir, { recursive: true });
+    await esbuild.build({
+      entryPoints: [path.join(REPO, "src", "omp-hooks", "leader-guard.ts")],
+      bundle: true,
+      format: "esm",
+      platform: "node",
+      target: "node20",
+      logLevel: "silent",
+      outfile: guardPath,
+    });
+  });
+
+  test("a non-leader Agy terminal is refused killing electron, and allowed an ordinary command", async () => {
+    const env = {
+      ...process.env,
+      USERPROFILE: home,
+      HOME: home,
+      ANTIFAN_TERMINAL_SESSION_ID: "agy-worker-1",
+      ANTIFAN_DATA_ROOT: dataRoot,
+      ANTIFAN_CONFIG_DIR: configDir,
+      LEADER_RUNS_DIR: path.join(dataRoot, "runs"),
+    };
+    const call = (CommandLine) =>
+      spawnHookAsync(["--event", "PreToolUse"], env, {
+        writeStdin: JSON.stringify({ hookEventName: "PreToolUse", toolCall: { name: "run_command", args: { CommandLine } } }),
+        timeoutMs: 15000,
+      });
+
+    const denied = await call("taskkill /F /IM electron.exe");
+    assert.equal(denied.code, 0, denied.stderr);
+    const deniedOut = JSON.parse(denied.stdout.trim());
+    assert.equal(deniedOut.decision, "deny");
+    assert.match(deniedOut.reason, /REFUSED_APP_RESTART/);
+
+    const allowed = await call("npm test");
+    assert.deepEqual(JSON.parse(allowed.stdout.trim()), { decision: "allow" });
+  });
+
+  test("outside an AntiFan terminal the same kill is still refused", async () => {
+    const res = await spawnHookAsync(
+      ["--event", "PreToolUse"],
+      { ...process.env, USERPROFILE: home, HOME: home, ANTIFAN_TERMINAL_SESSION_ID: "", ANTIFAN_DATA_ROOT: dataRoot },
+      {
+        writeStdin: JSON.stringify({ hookEventName: "PreToolUse", toolCall: { name: "run_command", args: { CommandLine: "Stop-Process -Name electron -Force" } } }),
+        timeoutMs: 15000,
+      },
+    );
+    assert.equal(JSON.parse(res.stdout.trim()).decision, "deny");
+  });
+
+  test("quote-obfuscated kill passes the pre-check, and a missing OMP bundle fails open", async () => {
+    const env = { ANTIFAN_DATA_ROOT: dataRoot };
+    const obfuscated = { toolName: "bash", input: { command: 'task"kill" /F /IM electron.exe' } };
+    assert.match(await appRestartDenial(obfuscated, { guardPath, env }), /REFUSED_APP_RESTART/);
+    assert.equal(await appRestartDenial(kill, { guardPath: path.join(TEMP, "absent.js"), env }), null);
+    assert.equal(await appRestartDenial({ toolName: "read", input: { path: "kill.txt" } }, { guardPath, env }), null);
   });
 });

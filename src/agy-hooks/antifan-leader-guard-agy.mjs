@@ -453,6 +453,29 @@ function canonicalGuardTool(name) {
     .replace(/^mcp_/, "");
 }
 
+/** Cheap pre-check: a command without any of these words cannot quit, restart, or kill a process. */
+const APP_RESTART_HINT_RE = /antifan-restart|quit-request|kill|spps|stop-process|terminate|delete/;
+
+/**
+ * App-restart gate for every Agy session, leader or not: the same policy the OMP edit-guard applies
+ * to all OMP sessions (no quitting, restarting, or killing AntiFan / daemon-host without owner approval).
+ * Returns the refusal reason, or null. Fails open when the installed OMP bundle is absent or throws.
+ */
+export async function appRestartDenial(mapped, { guardPath = OMP_LEADER_GUARD, env = process.env } = {}) {
+  const tool = canonicalGuardTool(mapped?.toolName);
+  const text = tool === "bash" ? mapped.input?.command : tool === "eval" ? mapped.input?.code : null;
+  if (typeof text !== "string" || !APP_RESTART_HINT_RE.test(text.toLowerCase().replace(/["'`^]/g, ""))) return null;
+  if (!existsSync(guardPath)) return null;
+  try {
+    const guard = await import(pathToFileURL(guardPath).href);
+    if (typeof guard.planAppRestartToolCall !== "function") return null;
+    const plan = guard.planAppRestartToolCall(tool, mapped.input, guard.readProtectedAntifanPids(env));
+    return plan?.decision === "block" ? plan.reason : null;
+  } catch {
+    return null;
+  }
+}
+
 const GUARDED_PRE_TOOLS = new Set([
   // FILE_WRITERS
   "write",
@@ -661,7 +684,9 @@ async function main() {
 
   const terminalId = process.env.ANTIFAN_TERMINAL_SESSION_ID?.trim();
   if (!terminalId) {
-    emitAndExit(eventName === "PreToolUse" ? "{\"decision\":\"allow\"}" : "{}");
+    const denial = eventName === "PreToolUse" ? await appRestartDenial(mapAgyToolCall(input.toolCall)) : null;
+    if (denial) emitAndExit(JSON.stringify({ decision: "deny", reason: denial }));
+    else emitAndExit(eventName === "PreToolUse" ? "{\"decision\":\"allow\"}" : "{}");
     return;
   }
 
@@ -679,6 +704,11 @@ async function main() {
     preMapped = mapAgyToolCall(input.toolCall);
     if (!isGuardedPreTool(preMapped)) {
       emitAndExit("{\"decision\":\"allow\"}");
+      return;
+    }
+    const denial = await appRestartDenial(preMapped);
+    if (denial) {
+      emitAndExit(JSON.stringify({ decision: "deny", reason: denial }));
       return;
     }
   } else if (eventName === "PostToolUse") {

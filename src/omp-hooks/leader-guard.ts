@@ -79,6 +79,9 @@ import { isAskTool } from "./run-state";
 import { isInside, resolveWorkspaceShape } from "./theme-paths";
 import { SUBPROCESS_RE, THEME_PUSH_CODES, classifyThemeLine, maskHeredocBodies, mentionsThemeCli, planEvalThemeCode, planThemeCommand, sapoIsReadOnly } from "./theme-push-policy";
 
+// The Agy hook loads this bundle and applies the app-restart gate to every Agy session, leader or not.
+export { planAppRestartToolCall, readProtectedAntifanPids } from "./app-restart-policy";
+
 export const LEADER_GUARD_CODES = {
   THEME_EDIT: "REFUSED_LEADER_THEME_EDIT",
   THEME_CLI: "REFUSED_LEADER_THEME_CLI",
