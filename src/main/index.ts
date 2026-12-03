@@ -178,7 +178,6 @@ import {
 import { IssueRegister } from './session/issue-register';
 import { getAutomationScheduler, getAutomationStore, stopAutomationScheduler } from './automation/service';
 import { automationSchedulerDisableReason } from './automation/scheduler';
-import { readLeaderJobsBoard } from './leader/leader-jobs-board';
 import { getDesktopNotifier, disposeDesktopNotifier } from './notifications/service';
 import { resolveNotificationSessionMeta, routeTerminalNotificationClick } from './notifications/session-project';
 import { NotificationEventBridge } from './notifications/wiring';
@@ -4505,8 +4504,6 @@ function activateProjectTab(payload: unknown): ProjectTabActivationResult {
 
 // --- Desktop Notifications (#5) ---------------------------------------------------------------
 let notificationBridge: NotificationEventBridge | null = null;
-let leaderNotificationTimer: NodeJS.Timeout | null = null;
-let leaderNotificationPollInFlight = false;
 
 function isNotificationTargetFocused(target?: DesktopNotificationTarget): boolean {
   const focusedWin = BrowserWindow.getFocusedWindow();
@@ -4578,7 +4575,7 @@ function focusNotificationTarget(target?: DesktopNotificationTarget): void {
       {
         focusProject: (projectId) => {
           const shell = liveShellFor(ownerKey({ kind: 'project', projectId }));
-          if (!shell || shell.window.isDestroyed()) return false;
+          if (!shell || shell.window.isDestroyed() || isDockPreferred(shell)) return false;
           focusShellWindow(shell);
           return true;
         },
@@ -4599,6 +4596,12 @@ function focusNotificationTarget(target?: DesktopNotificationTarget): void {
       },
       { ...target, terminalSessionId: target.terminalSessionId },
     );
+    recordLifecycleEvent('notification.click', {
+      kind: target.kind,
+      projectId: target.projectId,
+      terminalSessionId: target.terminalSessionId,
+      routed,
+    });
     if (!routed) {
       void openSharedTerminalManagerWindow('user').then(() => {
         const opened = managerShell();
@@ -4649,34 +4652,9 @@ function initDesktopNotifications(): void {
   if (latestRunStates.length > 0) {
     notificationBridge.handleRunCards(latestRunStates);
   }
-
-  const pollLeaderBoard = () => {
-    if (leaderNotificationPollInFlight || !notificationBridge) return;
-    const leaders = LeaderRegistry.getInstance().leaders();
-    if (leaders.length === 0) return;
-    leaderNotificationPollInFlight = true;
-    void readLeaderJobsBoard({ leaders })
-      .then((board) => {
-        notificationBridge?.handleLeaderJobsBoard(board);
-      })
-      .catch(() => {})
-      .finally(() => {
-        leaderNotificationPollInFlight = false;
-      });
-  };
-
-  pollLeaderBoard();
-  if (!leaderNotificationTimer) {
-    leaderNotificationTimer = setInterval(pollLeaderBoard, 10_000);
-    leaderNotificationTimer.unref?.();
-  }
 }
 
 function stopDesktopNotifications(): void {
-  if (leaderNotificationTimer) {
-    clearInterval(leaderNotificationTimer);
-    leaderNotificationTimer = null;
-  }
   notificationBridge = null;
   disposeDesktopNotifier();
 }

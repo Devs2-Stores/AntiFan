@@ -57,7 +57,7 @@ describe('notification title shows project name', () => {
     const card = (id: string, state: RunCardState['state']): RunCardState => ({
       terminalSessionId: id, state, stale: false, mode: 'unset', runSeq: 1, viewOnly: false,
     } as RunCardState);
-    bridge.handleRunCards([]);
+    bridge.handleRunCards([card('a', 'running'), card('b', 'running')]);
     bridge.handleRunCards([card('a', 'waiting_user'), card('b', 'waiting_user')]);
     assert.match(shown[0]?.title ?? '', /Cửa hàng Hải sản · Term a/);
     assert.doesNotMatch(shown[1]?.title ?? '·', /·/);

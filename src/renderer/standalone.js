@@ -8659,16 +8659,21 @@ function leaderBoardProjectOf(session) {
   return capsuleId && capsuleIndex.has(capsuleId) ? capsuleLabelOf(capsuleId) : '';
 }
 
-/** Jump to a terminal from the board: the board covers the pane, so it closes first. */
+/** Jump to a terminal from the board or a notification click: clear covering views first. */
 function focusTerminalFromBoard(sessionId) {
   if (!findSession(sessionId)) return;
   closeLeaderBoard();
+  clearWebSelection();
+  closeAutomationsTab(true);
+  stripSelectedGroupKey = '';
   if (sessionId !== activeId) {
     activateTabLocally(sessionId);
     reconcileSplitPanes();
     fitCurrentTerminal();
   } else {
+    if (tabStripActive) renderTabs();
     api?.switchTerminal?.(sessionId);
+    fitCurrentTerminal();
   }
   focusMainPane();
 }

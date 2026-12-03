@@ -5,7 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import type { RunCardState } from '../../src/shared/contracts';
 import type { AutomationRunRecord } from '../../src/main/automation/types';
-import type { LeaderJobsBoard } from '../../src/main/leader/leader-jobs-board';
+import type { LeaderJobRow, LeaderJobsBoard } from '../../src/main/leader/leader-jobs-board';
 import {
   DesktopNotifier,
   type DesktopNotificationTarget,
@@ -44,10 +44,11 @@ function makeHarness() {
   });
   const bridge = new NotificationEventBridge({
     notifier,
+    now: () => now,
     resolveSessionMeta: (id) => ({ name: `Pane ${id}`, projectId: `proj-${id}` }),
     resolveAutomationName: (id) => (id === 'auto-1' ? 'Backup Theme Hàng Ngày' : id),
   });
-  return { notifier, bridge, shown, clickedTargets, advance: (ms: number) => { now += ms; } };
+  return { notifier, bridge, shown, clickedTargets, advance: (ms: number) => { now += ms; }, now: () => now };
 }
 
 function makeCard(partial: Partial<RunCardState> & { terminalSessionId: string }): RunCardState {
@@ -62,104 +63,93 @@ function makeCard(partial: Partial<RunCardState> & { terminalSessionId: string }
 }
 
 describe('NotificationEventBridge wiring (#5B)', () => {
-  it('seeds initial run cards without boot spam, then fires once on waiting_user and worker_done transitions', () => {
-    const { bridge, shown, clickedTargets, advance } = makeHarness();
+  it('toasts once per new ask; never a finished turn, a killed run, a restored ask or a card that blinks out', () => {
+    const { bridge, shown, clickedTargets, advance, now } = makeHarness();
+    const t1 = (state: RunCardState['state'], runSeq: number) =>
+      makeCard({ terminalSessionId: 't-1', state, runSeq, promptHead: 'Fix header CSS' });
 
-    // Initial seed: already waiting_user before boot -> should NOT notify.
-    bridge.handleRunCards([makeCard({ terminalSessionId: 't-boot', state: 'waiting_user', runSeq: 1 })]);
+    // Launch: an ask already waiting is the baseline, not news.
+    bridge.handleRunCards([makeCard({ terminalSessionId: 't-boot', state: 'waiting_user', lastEventAt: now() - 60_000 })]);
+    bridge.handleRunCards([t1('running', 2)]);
     assert.equal(shown.length, 0);
 
-    // Worker starts running -> no notification yet.
-    bridge.handleRunCards([
-      makeCard({ terminalSessionId: 't-boot', state: 'waiting_user', runSeq: 1 }),
-      makeCard({ terminalSessionId: 't-1', state: 'running', runSeq: 2, promptHead: 'Fix header CSS' }),
-    ]);
-    assert.equal(shown.length, 0);
-
-    // Worker enters waiting_user -> 1 Vietnamese notification, click routes to terminal t-1.
-    bridge.handleRunCards([
-      makeCard({ terminalSessionId: 't-boot', state: 'waiting_user', runSeq: 1 }),
-      makeCard({ terminalSessionId: 't-1', state: 'waiting_user', runSeq: 2, promptHead: 'Fix header CSS' }),
-    ]);
+    // The agent asks: one toast, which does not pass the owner's own prompt off as the question.
+    bridge.handleRunCards([t1('waiting_user', 2)]);
     assert.equal(shown.length, 1);
     assert.match(shown[0]!.opts.title, /Cần bạn: Pane t-1/);
-    assert.equal(clickedTargets.length, 0);
+    assert.equal(shown[0]!.opts.body, 'Agent đang hỏi, chờ bạn trả lời · việc: Fix header CSS');
     shown[0]!.click();
     assert.deepEqual(clickedTargets[0], { kind: 'terminal', terminalSessionId: 't-1', projectId: 'proj-t-1' });
 
-    // Repeating same waiting_user snapshot -> no duplicate notification.
+    // The same ask on later polls, also after its card blinked out of one projection (run file locked mid-rename).
     advance(20_000);
-    bridge.handleRunCards([
-      makeCard({ terminalSessionId: 't-boot', state: 'waiting_user', runSeq: 1 }),
-      makeCard({ terminalSessionId: 't-1', state: 'waiting_user', runSeq: 2, promptHead: 'Fix header CSS' }),
-    ]);
+    bridge.handleRunCards([t1('waiting_user', 2)]);
+    bridge.handleRunCards([]);
+    bridge.handleRunCards([t1('waiting_user', 2)]);
     assert.equal(shown.length, 1);
 
-    // Worker resumes running, then finishes (idle) -> 1 worker_done notification.
-    bridge.handleRunCards([makeCard({ terminalSessionId: 't-1', state: 'running', runSeq: 3 })]);
-    bridge.handleRunCards([makeCard({ terminalSessionId: 't-1', state: 'idle', runSeq: 3, promptHead: 'Fix header CSS' })]);
-    assert.equal(shown.length, 2);
-    assert.match(shown[1]!.opts.title, /Worker xong việc: Pane t-1/);
+    // A turn that ends, a killed session and a stale ask are not the owner's to answer.
+    bridge.handleRunCards([t1('running', 3)]);
+    bridge.handleRunCards([t1('idle', 3)]);
+    bridge.handleRunCards([t1('running', 4)]);
+    bridge.handleRunCards([t1('ended', 4)]);
+    bridge.handleRunCards([t1('running', 5)]);
+    bridge.handleRunCards([{ ...t1('waiting_user', 5), stale: true }]);
+    assert.equal(shown.length, 1);
 
-    // Repeating idle snapshot -> no duplicate.
-    advance(20_000);
-    bridge.handleRunCards([makeCard({ terminalSessionId: 't-1', state: 'idle', runSeq: 3, promptHead: 'Fix header CSS' })]);
+    // First seen after launch: an ask older than the app is a restored session, a newer one is news.
+    bridge.handleRunCards([makeCard({ terminalSessionId: 't-restored', state: 'waiting_user', lastEventAt: now() - 60_000 })]);
+    assert.equal(shown.length, 1);
+    bridge.handleRunCards([makeCard({ terminalSessionId: 't-new', state: 'waiting_user', lastEventAt: now() })]);
     assert.equal(shown.length, 2);
+    assert.match(shown[1]!.opts.title, /Cần bạn: Pane t-new/);
   });
 
-  it('notifies once when a Leader job transitions to needsMe/NEEDS_INPUT or DONE', () => {
+  it('never toasts Leader jobs board ledger states (verified, needsMe, worker_dead, DONE, NEEDS_INPUT); only an actual waiting_user prompt in the terminal toasts', () => {
     const { bridge, shown, clickedTargets, advance } = makeHarness();
+    const leader = (state: RunCardState['state'], runSeq: number, lastTool?: string) => [
+      makeCard({ terminalSessionId: 'leader-1', state, runSeq, ...(lastTool ? { lastTool } : {}) }),
+    ];
+    const board = (...rows: Array<Partial<LeaderJobRow> & { job: string; state: string }>): LeaderJobsBoard => ({
+      'leader-1': rows.map((row) => ({ worker: 'w-1', ...row })),
+    });
 
-    const seedBoard: LeaderJobsBoard = {
-      'leader-1': [{ job: '261202-job-a', state: 'running', needsMe: false, round: 1, worker: 'w-1' }],
-    };
-    bridge.handleLeaderJobsBoard(seedBoard);
+    bridge.handleRunCards(leader('idle', 1));
+    // Launch baseline + Leader to-do states: worker question, dead worker, DONE report, user-approved.
+    bridge.handleLeaderJobsBoard(board({ job: 'job-a', state: 'dispatched' }, { job: 'job-old', state: 'verified' }));
+    bridge.handleLeaderJobsBoard(board(
+      { job: 'job-a', state: 'needs_input', needsMe: true, reportStatus: 'NEEDS_INPUT', blocking: 'a worker asks' },
+      { job: 'job-old', state: 'verified', needsMe: true },
+    ));
+    bridge.handleLeaderJobsBoard(board({ job: 'job-a', state: 'worker_dead', needsMe: true }));
+    bridge.handleLeaderJobsBoard(board({ job: 'job-a', state: 'dispatched', needsMe: true, reportStatus: 'DONE' }));
+    bridge.handleLeaderJobsBoard(board({ job: 'job-a', state: 'user-approved', needsMe: true }));
     assert.equal(shown.length, 0);
 
-    // Transitions to needsMe: true -> fires once.
-    const needsBoard: LeaderJobsBoard = {
-      'leader-1': [
-        {
-          job: '261202-job-a',
-          state: 'needs_input',
-          needsMe: true,
-          reportStatus: 'NEEDS_INPUT',
-          blocking: 'Cần xác nhận đổi giá',
-          round: 1,
-          worker: 'w-1',
-        },
-      ],
-    };
-    bridge.handleLeaderJobsBoard(needsBoard);
-    assert.equal(shown.length, 1);
-    assert.match(shown[0]!.opts.title, /Cần bạn: 261202-job-a/);
-    assert.match(shown[0]!.opts.body, /Cần xác nhận đổi giá/);
+    // Verified while Leader is running, then Leader finishes turn to idle without asking: NO toast.
+    bridge.handleRunCards(leader('running', 2));
+    bridge.handleLeaderJobsBoard(board({ job: 'job-a', state: 'verified', needsMe: true, blocking: "verified; waiting for the user's approval" }));
+    bridge.handleRunCards(leader('idle', 2));
+    assert.equal(shown.length, 0);
 
-    shown[0]!.click();
-    assert.equal(clickedTargets[0]?.terminalSessionId, 'w-1');
-    assert.equal(clickedTargets[0]?.jobName, '261202-job-a');
+    // Verified while Leader is already idle (no approval prompt shown in terminal): NO toast.
+    bridge.handleLeaderJobsBoard(board({ job: 'job-b', state: 'dispatched' }));
+    bridge.handleLeaderJobsBoard(board({ job: 'job-b', state: 'verified', needsMe: true }));
+    assert.equal(shown.length, 0);
 
-    // Same board on next poll -> no duplicate!
+    // Only when the Leader actually shows an approval/ask prompt in its terminal (`waiting_user`) does it toast.
     advance(20_000);
-    bridge.handleLeaderJobsBoard(needsBoard);
+    bridge.handleRunCards(leader('running', 3));
+    bridge.handleRunCards(leader('waiting_user', 3, 'ask'));
     assert.equal(shown.length, 1);
-
-    // Next round finishes DONE -> fires worker_done once.
-    const doneBoard: LeaderJobsBoard = {
-      'leader-1': [
-        {
-          job: '261202-job-a',
-          state: 'done',
-          needsMe: false,
-          reportStatus: 'DONE',
-          round: 2,
-          worker: 'w-1',
-        },
-      ],
-    };
-    bridge.handleLeaderJobsBoard(doneBoard);
-    assert.equal(shown.length, 2);
-    assert.match(shown[1]!.opts.title, /Worker xong việc: 261202-job-a/);
+    assert.match(shown[0]!.opts.title, /Cần bạn: Pane leader-1/);
+    assert.equal(shown[0]!.opts.body, 'Đang chờ xác nhận ở bước ask.');
+    shown[0]!.click();
+    assert.deepEqual(clickedTargets[0], {
+      kind: 'terminal',
+      terminalSessionId: 'leader-1',
+      projectId: 'proj-leader-1',
+    });
   });
 
   it('notifies on automation failed and timeout runs, ignoring ok/skipped runs, and exposes RAM-gate hook', () => {

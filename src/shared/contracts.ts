@@ -1283,7 +1283,6 @@ export const NOTIFICATION_CHANNELS = {
 export interface DesktopNotificationConfig {
   enabled: boolean;
   onNeedsInput: boolean;
-  onWorkerDone: boolean;
   onAutomationFailed: boolean;
   onRamGateQueued: boolean;
   suppressWhenFocused: boolean;

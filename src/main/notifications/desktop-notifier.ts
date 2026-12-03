@@ -8,7 +8,6 @@ import { StorageLocations } from '../config/storage-locations';
 
 export type DesktopNotificationKind =
   | 'needs_input'
-  | 'worker_done'
   | 'automation_failed'
   | 'ram_gate_queued';
 
@@ -73,7 +72,6 @@ export const MAX_NOTIFICATION_COOLDOWN_MS = 3_600_000;
 export const DEFAULT_DESKTOP_NOTIFICATION_CONFIG: Readonly<DesktopNotificationConfig> = Object.freeze({
   enabled: true,
   onNeedsInput: true,
-  onWorkerDone: true,
   onAutomationFailed: true,
   onRamGateQueued: true,
   suppressWhenFocused: true,
@@ -117,7 +115,6 @@ export function normalizeDesktopNotificationConfig(
   return {
     enabled: bool('enabled', base.enabled),
     onNeedsInput: bool('onNeedsInput', base.onNeedsInput),
-    onWorkerDone: bool('onWorkerDone', base.onWorkerDone),
     onAutomationFailed: bool('onAutomationFailed', base.onAutomationFailed),
     onRamGateQueued: bool('onRamGateQueued', base.onRamGateQueued),
     suppressWhenFocused: bool('suppressWhenFocused', base.suppressWhenFocused),
@@ -130,8 +127,6 @@ function isKindEnabled(config: DesktopNotificationConfig, kind: DesktopNotificat
   switch (kind) {
     case 'needs_input':
       return config.onNeedsInput;
-    case 'worker_done':
-      return config.onWorkerDone;
     case 'automation_failed':
       return config.onAutomationFailed;
     case 'ram_gate_queued':
@@ -317,25 +312,6 @@ export class DesktopNotifier {
       sourceId: params.sourceId,
       groupKey: params.groupKey,
       title: `Cần bạn: ${label}`,
-      body: detail,
-      target: params.target,
-    });
-  }
-
-  public notifyWorkerDone(params: {
-    sourceId: string;
-    label: string;
-    detail?: string;
-    target?: DesktopNotificationTarget;
-    groupKey?: string;
-  }): DesktopNotificationDispatchResult {
-    const label = compactText(params.label || params.sourceId, 64);
-    const detail = params.detail ? compactText(params.detail, 180) : 'Worker đã hoàn tất lượt chạy.';
-    return this.notify({
-      kind: 'worker_done',
-      sourceId: params.sourceId,
-      groupKey: params.groupKey,
-      title: `Worker xong việc: ${label}`,
       body: detail,
       target: params.target,
     });

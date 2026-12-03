@@ -1,6 +1,6 @@
 import type { RunCardLifecycle, RunCardState } from '../../shared/contracts';
 import type { AutomationRunRecord } from '../automation/types';
-import type { LeaderJobRow, LeaderJobsBoard } from '../leader/leader-jobs-board';
+import type { LeaderJobsBoard } from '../leader/leader-jobs-board';
 import type {
   DesktopNotificationDispatchResult,
   DesktopNotificationTarget,
@@ -19,214 +19,127 @@ export interface NotificationEventBridgeOptions {
   notifier: DesktopNotifier;
   resolveSessionMeta?: (terminalSessionId: string) => NotificationSessionMeta | undefined;
   resolveAutomationName?: (automationId: string) => string | undefined;
+  /** Clock seam for tests; compared with a run card's `lastEventAt`. */
+  now?: () => number;
 }
 
 interface PreviousRunSnapshot {
   state: RunCardLifecycle;
   runSeq: number;
-  stale: boolean;
-}
-
-interface PreviousJobSnapshot {
-  needsMe: boolean;
-  reportStatus: string | null;
-  round: number | null;
-  state: string;
+  /** When the card was last in a projection. */
+  seenAt: number;
 }
 
 /**
- * Stateful edge-detector that translates RunCard changes, Leader Jobs Board deltas,
- * Automation run completions, and RAM-gate queue events into single-shot DesktopNotifier calls.
+ * How long a run card may be missing from the projection before it is forgotten. The run-state
+ * service drops a card for a pass when its file is locked mid-rename; forgetting it at once would
+ * make its return look like a new ask and toast the same question again.
+ */
+const RUN_CARD_FORGET_MS = 10 * 60_000;
+
+/**
+ * Stateful edge-detector that translates RunCard changes, Automation run failures, and
+ * RAM-gate queue events into single-shot DesktopNotifier calls.
  *
- * The first snapshot of RunCards / LeaderJobsBoard seeds the baseline without firing stale
- * notifications for events that were already waiting before the app launched.
+ * Only what actually waits on the owner in a terminal (or a real failure) toasts:
+ * - a run entering `waiting_user` (an interactive ask or approval prompt shown in that terminal);
+ * - an automation run failing or timing out;
+ * - a RAM-gate spawn queue alert.
+ *
+ * A normal turn end (`running -> idle | ended`), a killed/stale run, and Leader Jobs Board ledger
+ * states (`verified`, `needsMe`, `needs_input`, `worker_dead`, `DONE`, `NEEDS_INPUT`) do NOT toast:
+ * if a Leader actually prompts the owner for approval in its terminal, its own run card enters
+ * `waiting_user` and toasts from `handleRunCards`. Nothing toasts for state already present at launch.
  */
 export class NotificationEventBridge {
   private readonly notifier: DesktopNotifier;
   private readonly resolveSessionMeta?: (terminalSessionId: string) => NotificationSessionMeta | undefined;
   private readonly resolveAutomationName?: (automationId: string) => string | undefined;
+  private readonly now: () => number;
+  /** An ask older than this bridge belongs to a session restored at launch. */
+  private readonly startedAt: number;
 
   private runCardsSeeded = false;
   private readonly prevRunCards = new Map<string, PreviousRunSnapshot>();
-
-  private leaderBoardSeeded = false;
-  private readonly prevJobs = new Map<string, PreviousJobSnapshot>();
 
   constructor(options: NotificationEventBridgeOptions) {
     this.notifier = options.notifier;
     this.resolveSessionMeta = options.resolveSessionMeta;
     this.resolveAutomationName = options.resolveAutomationName;
+    this.now = options.now ?? Date.now;
+    this.startedAt = this.now();
   }
 
   public handleRunCards(cards: readonly RunCardState[]): DesktopNotificationDispatchResult[] {
     const results: DesktopNotificationDispatchResult[] = [];
     const list = Array.isArray(cards) ? cards : [];
-
-    if (!this.runCardsSeeded) {
-      this.runCardsSeeded = true;
-      for (const card of list) {
-        this.prevRunCards.set(card.terminalSessionId, {
-          state: card.state,
-          runSeq: card.runSeq,
-          stale: card.stale,
-        });
-      }
-      return results;
-    }
+    const now = this.now();
+    // The first projection is the baseline: what already waited at launch is not news.
+    const seeding = !this.runCardsSeeded;
+    this.runCardsSeeded = true;
 
     const seen = new Set<string>();
     for (const card of list) {
       const id = card.terminalSessionId;
       seen.add(id);
       const prev = this.prevRunCards.get(id);
-      const meta = this.resolveSessionMeta?.(id);
-      const label = notificationLabel(meta, id);
-      const target: DesktopNotificationTarget = {
+      this.prevRunCards.set(id, { state: card.state, runSeq: card.runSeq, seenAt: now });
+      if (seeding) continue;
+
+      if (this.enteredWaitingUser(card, prev)) {
+        // `promptHead` is the owner's own prompt that started the run, not the question.
+        const detail = card.promptHead
+          ? `Agent đang hỏi, chờ bạn trả lời · việc: ${card.promptHead}`
+          : card.lastTool
+            ? `Đang chờ xác nhận ở bước ${card.lastTool}.`
+            : 'Agent đang hỏi, chờ bạn trả lời.';
+        results.push(this.notifyTerminal(id, detail));
+      }
+    }
+
+    for (const [id, snapshot] of this.prevRunCards) {
+      if (!seen.has(id) && now - snapshot.seenAt > RUN_CARD_FORGET_MS) this.prevRunCards.delete(id);
+    }
+    return results;
+  }
+
+  /**
+   * Leader Jobs Board ledger rows never toast on their own: `needsMe`, `worker_dead`, `NEEDS_INPUT`,
+   * `DONE` and even `verified` are ledger states without proof that an approval prompt is shown in
+   * any terminal. When a Leader actually asks or prompts for approval in its terminal, that
+   * terminal's run card enters `waiting_user` and `handleRunCards` notifies instead.
+   */
+  public handleLeaderJobsBoard(_board: LeaderJobsBoard): DesktopNotificationDispatchResult[] {
+    return [];
+  }
+
+  /**
+   * A run that started waiting on the owner (an ask or approval tool call) since the last
+   * projection. A card seen for the first time counts only when its last event is newer than this
+   * bridge: an older one is a session restored at launch.
+   */
+  private enteredWaitingUser(card: RunCardState, prev: PreviousRunSnapshot | undefined): boolean {
+    if (card.state !== 'waiting_user' || card.stale) return false;
+    if (prev) return prev.state !== 'waiting_user' || card.runSeq > prev.runSeq;
+    return typeof card.lastEventAt === 'number' && card.lastEventAt >= this.startedAt;
+  }
+
+  /**
+   * A "Cần bạn" toast whose click brings the owner to terminal `id`.
+   */
+  private notifyTerminal(id: string, detail: string): DesktopNotificationDispatchResult {
+    const meta = this.resolveSessionMeta?.(id);
+    return this.notifier.notifyNeedsInput({
+      sourceId: `run:${id}`,
+      label: notificationLabel(meta, id),
+      detail,
+      target: {
         kind: 'terminal',
         terminalSessionId: id,
         ...(meta?.projectId ? { projectId: meta.projectId } : {}),
         ...(meta?.tabId ? { tabId: meta.tabId } : {}),
-      };
-
-      // 1. Newly entered waiting_user (either first time seen after boot or transitioned from another state / newer runSeq).
-      const enteredWaitingUser =
-        card.state === 'waiting_user' &&
-        !card.stale &&
-        (!prev || prev.state !== 'waiting_user' || card.runSeq > prev.runSeq);
-
-      if (enteredWaitingUser) {
-        const detail = card.promptHead
-          ? `Đang chờ bạn trả lời: ${card.promptHead}`
-          : card.lastTool
-            ? `Đang chờ xác nhận ở bước ${card.lastTool}.`
-            : 'Worker đang chờ bạn phản hồi.';
-        results.push(
-          this.notifier.notifyNeedsInput({
-            sourceId: `run:${id}`,
-            label,
-            detail,
-            target,
-          }),
-        );
-      }
-
-      // 2. Active run finished: running -> idle | ended (non-stale, real runSeq > 0).
-      const finishedRun =
-        prev !== undefined &&
-        prev.state === 'running' &&
-        !prev.stale &&
-        (card.state === 'idle' || card.state === 'ended') &&
-        !card.stale &&
-        card.runSeq > 0;
-
-      if (finishedRun) {
-        const detail = card.promptHead
-          ? `Đã hoàn tất lượt chạy: ${card.promptHead}`
-          : 'Worker đã hoàn tất lượt chạy.';
-        results.push(
-          this.notifier.notifyWorkerDone({
-            sourceId: `run:${id}`,
-            label,
-            detail,
-            target,
-          }),
-        );
-      }
-
-      this.prevRunCards.set(id, {
-        state: card.state,
-        runSeq: card.runSeq,
-        stale: card.stale,
-      });
-    }
-
-    for (const oldId of [...this.prevRunCards.keys()]) {
-      if (!seen.has(oldId)) this.prevRunCards.delete(oldId);
-    }
-
-    return results;
-  }
-
-  public handleLeaderJobsBoard(board: LeaderJobsBoard): DesktopNotificationDispatchResult[] {
-    const results: DesktopNotificationDispatchResult[] = [];
-    const rows: Array<{ leaderId: string; row: LeaderJobRow }> = [];
-    for (const [leaderId, list] of Object.entries(board || {})) {
-      if (!Array.isArray(list)) continue;
-      for (const row of list) {
-        if (row && typeof row.job === 'string') {
-          rows.push({ leaderId, row });
-        }
-      }
-    }
-
-    if (!this.leaderBoardSeeded) {
-      this.leaderBoardSeeded = true;
-      for (const { leaderId, row } of rows) {
-        this.prevJobs.set(jobKey(leaderId, row), snapshotJob(row));
-      }
-      return results;
-    }
-
-    const seen = new Set<string>();
-    for (const { leaderId, row } of rows) {
-      const key = jobKey(leaderId, row);
-      seen.add(key);
-      const prev = this.prevJobs.get(key);
-      const curr = snapshotJob(row);
-      const terminalSessionId = (typeof row.worker === 'string' && row.worker.trim()) || leaderId;
-      const meta = this.resolveSessionMeta?.(terminalSessionId);
-      const prefix = meta?.projectName ? `${meta.projectName} · ` : '';
-      const target: DesktopNotificationTarget = {
-        kind: 'terminal',
-        terminalSessionId,
-        jobName: row.job,
-        ...(meta?.projectId ? { projectId: meta.projectId } : {}),
-        ...(meta?.tabId ? { tabId: meta.tabId } : {}),
-      };
-
-      const isNeedsInputStatus = curr.reportStatus === 'NEEDS_INPUT';
-      const becameNeedsMe =
-        (curr.needsMe || isNeedsInputStatus) &&
-        (!prev || (!prev.needsMe && prev.reportStatus !== 'NEEDS_INPUT') || curr.round !== prev.round);
-
-      if (becameNeedsMe) {
-        const detail = row.blocking
-          ? `${row.job}: ${row.blocking}`
-          : isNeedsInputStatus
-            ? `${row.job} báo NEEDS_INPUT, cần bạn xử lý.`
-            : `${row.job} đang cần bạn kiểm tra.`;
-        results.push(
-          this.notifier.notifyNeedsInput({
-            sourceId: `job:${row.job}`,
-            label: `${prefix}${row.job}`,
-            detail,
-            target,
-          }),
-        );
-      } else {
-        const becameDone =
-          curr.reportStatus === 'DONE' &&
-          (!prev || prev.reportStatus !== 'DONE' || curr.round !== prev.round);
-        if (becameDone) {
-          results.push(
-            this.notifier.notifyWorkerDone({
-              sourceId: `job:${row.job}`,
-              label: `${prefix}${row.job}`,
-              detail: `${row.job}${curr.round ? ` (vòng ${curr.round})` : ''} đã báo DONE.`,
-              target,
-            }),
-          );
-        }
-      }
-
-      this.prevJobs.set(key, curr);
-    }
-
-    for (const oldKey of [...this.prevJobs.keys()]) {
-      if (!seen.has(oldKey)) this.prevJobs.delete(oldKey);
-    }
-
-    return results;
+      },
+    });
   }
 
   public handleAutomationRun(record: AutomationRunRecord): DesktopNotificationDispatchResult | null {
@@ -261,17 +174,4 @@ export class NotificationEventBridge {
 function notificationLabel(meta: NotificationSessionMeta | undefined, id: string): string {
   const name = meta?.name || id;
   return meta?.projectName ? `${meta.projectName} · ${name}` : name;
-}
-
-function jobKey(leaderId: string, row: LeaderJobRow): string {
-  return `${leaderId}::${row.job}`;
-}
-
-function snapshotJob(row: LeaderJobRow): PreviousJobSnapshot {
-  return {
-    needsMe: row.needsMe === true,
-    reportStatus: typeof row.reportStatus === 'string' ? row.reportStatus.toUpperCase() : null,
-    round: typeof row.round === 'number' ? row.round : null,
-    state: row.state,
-  };
 }

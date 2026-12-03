@@ -176,7 +176,7 @@ describe('DesktopNotifier (#5)', () => {
 
     const disabled = ipc.setConfig({ enabled: false, sound: false, cooldownMs: 5000 });
     assert.equal(disabled.ok, true);
-    assert.deepEqual(notifier.notifyWorkerDone({ sourceId: 'run:t1', label: 't1' }), {
+    assert.deepEqual(notifier.notifyNeedsInput({ sourceId: 'run:t1', label: 't1' }), {
       sent: false,
       reason: 'disabled',
     });
