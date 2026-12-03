@@ -108,6 +108,54 @@ export function orphanOpenJobs(
   });
 }
 
+/** One Leader's wake backlog as its own watcher last saw it (`<leaderDir>/wake-state.json`). */
+export interface LeaderBacklog {
+  leader: string;
+  /** Wake events the watcher has not delivered yet: a busy or absent pane defers them here. */
+  pending: number;
+  action: string | null;
+  reason: string | null;
+  at: number;
+  openJobs: number;
+}
+
+/**
+ * Read `<leaderDir>/wake-state.json`, written by `leader-wake.mjs --watch` every tick. A missing or
+ * half-written file is "no state" (null), never "no backlog": the caller keeps the previous reading.
+ */
+export function readLeaderBacklog(ledgerDir: string, leader: string): LeaderBacklog | null {
+  if (!TERMINAL_ID_RE.test(leader)) return null;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(fs.readFileSync(path.join(ledgerDir, leader, 'wake-state.json'), 'utf8'));
+  } catch {
+    return null;
+  }
+  if (typeof raw !== 'object' || raw === null) return null;
+  const rec = raw as Record<string, unknown>;
+  const pending = rec.pendingWake;
+  if (typeof pending !== 'number' || !Number.isInteger(pending) || pending < 0) return null;
+  const str = (value: unknown): string | null => (typeof value === 'string' && value ? value : null);
+  return {
+    leader,
+    pending,
+    action: str(rec.action),
+    reason: str(rec.reason),
+    at: typeof rec.at === 'number' && Number.isFinite(rec.at) ? rec.at : 0,
+    openJobs: typeof rec.openJobs === 'number' && Number.isFinite(rec.openJobs) ? rec.openJobs : 0,
+  };
+}
+
+/** Backlogged Leaders with at least one undelivered wake event, leader order preserved. */
+export function readBackloggedLeaders(ledgerDir: string, leaders: readonly string[]): LeaderBacklog[] {
+  const rows: LeaderBacklog[] = [];
+  for (const leader of leaders) {
+    const row = readLeaderBacklog(ledgerDir, leader);
+    if (row && row.pending > 0) rows.push(row);
+  }
+  return rows;
+}
+
 /**
  * The subset of `candidates` that has been a candidate since at least `graceMs` ago. `since` is the
  * host's memory of when each terminal first appeared as a candidate; it is pruned in place to the
@@ -235,6 +283,10 @@ export interface LeaderFleetHostOptions {
   keepWorkers?: () => boolean;
   /** Open jobs nothing can wake; called only when that set changes (main records it as an event). */
   onOrphanJobs?: (jobs: FleetHostJob[]) => void;
+  /** `<dataRoot>/leader`: one directory per Leader with its inbox, cursor and wake state. */
+  ledgerDir?: () => string;
+  /** Leaders whose watcher sees undelivered wake events; called only when that set changes. */
+  onBacklog?: (rows: LeaderBacklog[]) => void;
   log?: (message: string) => void;
 }
 
@@ -258,12 +310,14 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
   const jobsRootOf = options.jobsRoot ?? (() => leaderJobsRoot(process.env));
   const configDirOf = options.configDir ?? (() => StorageLocations.getConfigDir());
   const runsDirOf = options.runsDir ?? (() => leaderRunsDir());
+  const ledgerDirOf = options.ledgerDir ?? (() => path.join(path.dirname(configDirOf()), 'leader'));
   const keepWorkers = options.keepWorkers ?? (() => process.env.ANTIFAN_KEEP_LEADER_WORKERS === '1');
   const log = options.log ?? ((message: string) => console.log(`[leader-fleet-host] ${message}`));
 
   const watchers = new Map<string, Child>();
   const failedAt = new Map<string, number>();
   let orphanSignature = '';
+  let backlogSignature = '';
   const reapRoot = new Map<string, Map<string, number>>();
   let timer: NodeJS.Timeout | undefined;
   let running = false;
@@ -424,6 +478,21 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
     log(`orphan open jobs (no live Leader pane): ${detailed.join(', ')}${orphans.length > detailed.length ? ` … +${orphans.length - detailed.length}` : ''}`);
   };
 
+  /**
+   * Name the Leaders whose watcher is holding undelivered wake events (a busy pane defers them). The
+   * watcher already knows this; before the state file the deferral looked exactly like an empty inbox,
+   * so a Leader could sit behind 12 finished rounds and nothing said so. Emitted once per distinct set.
+   */
+  const reportBacklog = (leaders: readonly string[]): void => {
+    const rows = readBackloggedLeaders(ledgerDirOf(), leaders);
+    const signature = rows.map((row) => `${row.leader}:${row.pending}`).sort().join(',');
+    if (signature === backlogSignature) return;
+    backlogSignature = signature;
+    options.onBacklog?.(rows);
+    if (rows.length === 0) return;
+    log(`wake backlog: ${rows.map((row) => `${row.leader} ${row.pending} pending${row.reason ? ` (${row.reason})` : ''}`).join(', ')}`);
+  };
+
   const tick = (): void => {
     const leaders = leadersOf();
     const jobs = readFleetJobs(jobsRootOf());
@@ -432,6 +501,7 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
     for (const leader of [...watchers.keys()]) if (!wanted.has(leader)) stopWatcher(leader);
     for (const leader of wanted) ensureWatcher(leader);
     reportOrphanJobs(leaders, jobs, paneStateOf);
+    reportBacklog(leaders);
     if (leaders.length === 0) return;
     if (!keepWorkers()) {
       for (const leader of leaders) void autoRelease(leader, jobs).catch(() => {

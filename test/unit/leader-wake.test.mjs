@@ -28,6 +28,7 @@ import {
   readCursor,
   readInboxBatch,
   runWakeOnce,
+  wakeStateFileOf,
   watchLeaderWake,
 } from "../../scripts/leader/leader-wake.mjs";
 
@@ -613,6 +614,7 @@ describe("leader-wake --watch and CLI", () => {
     const sent = [];
     const lines = [];
     let step = 0;
+    let stateWhileBusy = null;
 
     const result = await watchLeaderWake(w.opts({ watch: true, json: true }), {
       now: () => clock,
@@ -631,6 +633,8 @@ describe("leader-wake --watch and CLI", () => {
           w.appendInbox([{ key: "watch-ev-1", kind: "settled", job: "261202-watch-1", terminal: "terminal-10" }], clock);
           w.writeRun(LEADER, { state: "running", runSeq: 1, updatedAt: clock });
         } else if (step === 2) {
+          // The deferral must be visible on disk while the pane is still busy, not only in the wake message.
+          stateWhileBusy = JSON.parse(fs.readFileSync(wakeStateFileOf(w.inboxFile), "utf8"));
           // Leader finishes its turn -> becomes idle.
           w.writeRun(LEADER, { state: "idle", runSeq: 2, updatedAt: clock });
         } else if (step === 3) {
@@ -647,6 +651,9 @@ describe("leader-wake --watch and CLI", () => {
     assert.equal(result.wakes, 1);
     assert.equal(sent.length, 1);
     assert.match(sent[0].message, /261202-watch-1 settled/);
+    assert.equal(stateWhileBusy?.schema, "leader-wake-state/1");
+    assert.equal(stateWhileBusy?.pendingWake, 1);
+    assert.equal(stateWhileBusy?.openJobs, 1);
     assert.equal(lines.at(-1).type, "exit");
     assert.equal(lines.at(-1).reason, "no-open-jobs");
   });

@@ -179,6 +179,56 @@ export function writeCursorAtomic(cursorFile, cursor) {
   }
 }
 
+export const WAKE_STATE_SCHEMA = "leader-wake-state/1";
+
+/** `<leaderDir>/wake-state.json`: what the watcher last saw, so a busy pane's backlog is not invisible. */
+export function wakeStateFileOf(inboxFile) {
+  return path.join(path.dirname(inboxFile), "wake-state.json");
+}
+
+/**
+ * Write `<leaderDir>/wake-state.json` atomically. Only the `--watch` loop that owns a Leader writes it,
+ * every tick, after it has seen the inbox: the host (and a human reading the data root) can then tell
+ * "no events" from "12 wake events waiting behind a busy pane" without re-deriving the wake rules.
+ */
+export function writeWakeStateAtomic(inboxFile, state, now = Date.now()) {
+  const dir = path.dirname(inboxFile);
+  fs.mkdirSync(dir, { recursive: true });
+  const payload = {
+    schema: WAKE_STATE_SCHEMA,
+    leader: state.leader ?? null,
+    at: nonNegInt(state.at, now),
+    action: typeof state.action === "string" ? state.action : null,
+    reason: typeof state.reason === "string" ? state.reason : null,
+    pendingWake: nonNegInt(state.pendingWake, 0),
+    pendingNotes: nonNegInt(state.pendingNotes, 0),
+    openJobs: nonNegInt(state.openJobs, 0),
+    lastWakeAt: nonNegInt(state.lastWakeAt, 0),
+    cursor: {
+      readSeq: nonNegInt(state.cursor?.readSeq, 0),
+      wokenSeq: nonNegInt(state.cursor?.wokenSeq, 0),
+    },
+  };
+  const file = wakeStateFileOf(inboxFile);
+  const tmp = path.join(dir, `.wake-state.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`);
+  fs.writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.renameSync(tmp, file);
+      return payload;
+    } catch (e) {
+      if (attempt >= 8 || !RENAME_RETRY_CODES.has(e.code)) {
+        try {
+          fs.rmSync(tmp, { force: true });
+        } catch {}
+        throw e;
+      }
+      Atomics.wait(sleepBuf, 0, 0, 25 * (attempt + 1));
+    }
+  }
+}
+
 /**
  * True iff an inbox record should wake the Leader.
  * Wake classes: settled (worker_done), question, escalation/dead/stalled, needs_input.
@@ -742,6 +792,23 @@ export async function watchLeaderWake(opts, deps = {}) {
       const cur = readCursor(opts.cursorFile);
       const wakeFloor = Math.max(cur.readSeq, cur.wokenSeq);
       const remainingWake = readInbox(opts.inboxFile).filter((e) => Number.isInteger(e.seq) && e.seq > wakeFloor && isWakeEvent(e));
+
+      // A busy pane defers the wake; without this record the deferral looked like an empty inbox.
+      try {
+        writeWakeStateAtomic(opts.inboxFile, {
+          leader: opts.leader,
+          at: t,
+          action: res.action,
+          reason: res.reason ?? res.error?.code ?? null,
+          pendingWake: remainingWake.length,
+          pendingNotes: Number.isInteger(res.skippedNotesCount) ? res.skippedNotesCount : 0,
+          openJobs: openJobs.length,
+          lastWakeAt: cur.lastWakeAt,
+          cursor: cur,
+        });
+      } catch {
+        // Observability must never stop the watcher.
+      }
 
       const leaderGone = res.action === "deferred" && (res.reason === "leader-not-alive" || res.reason === "no-run-file");
       if (openJobs.length === 0 && (remainingWake.length === 0 || opts.dryRun || opts.peek || leaderGone)) {

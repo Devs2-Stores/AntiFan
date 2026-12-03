@@ -15,6 +15,8 @@ import {
   maturedCandidates,
   orphanOpenJobs,
   parseReapCandidates,
+  readBackloggedLeaders,
+  readLeaderBacklog,
   watchableLeaders,
   type FleetHostJob,
   type LeaderFleetHostOptions,
@@ -377,5 +379,70 @@ describe('createLeaderFleetHost pane liveness', () => {
     host.tick();
     assert.equal(wake.child.killed, true, 'a closed pane leaves no zombie watcher');
     host.stop();
+  });
+});
+
+describe('wake backlog', () => {
+  it('reads pending wake events from the watcher state file and rejects junk', () => {
+    const ledger = scratch();
+    fs.mkdirSync(path.join(ledger, 'terminal-1'), { recursive: true });
+    fs.writeFileSync(
+      path.join(ledger, 'terminal-1', 'wake-state.json'),
+      JSON.stringify({ schema: 'leader-wake-state/1', leader: 'terminal-1', at: 5, action: 'deferred', reason: 'leader-busy', pendingWake: 3, openJobs: 2 }),
+      'utf8',
+    );
+    fs.mkdirSync(path.join(ledger, 'terminal-2'), { recursive: true });
+    fs.writeFileSync(path.join(ledger, 'terminal-2', 'wake-state.json'), '{half', 'utf8');
+    fs.mkdirSync(path.join(ledger, 'evil'), { recursive: true });
+
+    assert.deepEqual(readLeaderBacklog(ledger, 'terminal-1'), {
+      leader: 'terminal-1',
+      pending: 3,
+      action: 'deferred',
+      reason: 'leader-busy',
+      at: 5,
+      openJobs: 2,
+    });
+    assert.equal(readLeaderBacklog(ledger, 'terminal-2'), null);
+    assert.equal(readLeaderBacklog(ledger, 'terminal-404'), null);
+    assert.equal(readLeaderBacklog(ledger, '../evil'), null);
+    assert.deepEqual(readBackloggedLeaders(ledger, ['terminal-1', 'terminal-2', 'terminal-404']), [
+      { leader: 'terminal-1', pending: 3, action: 'deferred', reason: 'leader-busy', at: 5, openJobs: 2 },
+    ]);
+  });
+
+  it('reports a backlog once per distinct set, including while the pane is busy', () => {
+    const dir = scratch();
+    const ledger = path.join(dir, 'leader');
+    fs.mkdirSync(path.join(ledger, 'terminal-1'), { recursive: true });
+    const stateFile = path.join(ledger, 'terminal-1', 'wake-state.json');
+    const write = (pending: number, reason = 'leader-busy') =>
+      fs.writeFileSync(stateFile, JSON.stringify({ pendingWake: pending, reason, action: 'deferred', openJobs: 1 }), 'utf8');
+    write(4);
+
+    const reports: number[][] = [];
+    const host = createLeaderFleetHost({
+      leaders: () => ['terminal-1'],
+      jobsRoot: () => dir,
+      runsDir: () => dir,
+      configDir: () => path.join(dir, 'config'),
+      ledgerDir: () => ledger,
+      spawnFn: fakeSpawner().spawnFn,
+      spawnWatcher: fakeSpawner().spawnWatcher,
+      onBacklog: (rows) => reports.push(rows.map((row) => row.pending)),
+      log: () => {},
+      now: () => 1,
+    });
+    host.tick();
+    host.tick();
+    assert.deepEqual(reports, [[4]]);
+    write(6);
+    host.tick();
+    assert.deepEqual(reports, [[4], [6]]);
+    write(0);
+    host.tick();
+    assert.deepEqual(reports, [[4], [6], []]);
+    host.tick();
+    assert.deepEqual(reports, [[4], [6], []]);
   });
 });

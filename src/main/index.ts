@@ -5237,6 +5237,21 @@ async function createWindow(): Promise<void> {
           jobs: jobs.slice(0, 20).map((job) => ({ job: job.job, leader: job.leader ?? null, state: job.state ?? 'open' })),
         });
       },
+      // A busy Leader defers its wake events; the watcher's wake-state file is the only place that
+      // backlog is visible, so a lane explanation of "why is my Leader silent" exists in main.log.
+      onBacklog: (rows) => {
+        if (rows.length === 0) return;
+        recordLifecycleEvent('leader.fleet.backlog', {
+          count: rows.length,
+          leaders: rows.slice(0, 20).map((row) => ({
+            leader: row.leader,
+            pending: row.pending,
+            reason: row.reason,
+            action: row.action,
+            openJobs: row.openJobs,
+          })),
+        });
+      },
     });
   }
   // The bootstrap host got everything that existed when it was built; the control plane

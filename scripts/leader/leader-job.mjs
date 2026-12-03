@@ -42,6 +42,7 @@ const {
   readQueueEvents: readSpawnQueueEvents,
   readSpawnQueueSnapshot,
 } = _leaderRequire("../lib/spawn-queue.cjs");
+const { measureMachinePressure, readSpawnGateConfig } = _leaderRequire("../lib/machine-pressure-probe.cjs");
 
 let nudgeImpl = (terminal) => nudgeEnter(terminal);
 /** Test seam: replace the function that presses Enter in an unstarted worker pane. */
@@ -148,7 +149,51 @@ export function checkAgyAvailability(env = process.env) {
   return { ok: false, reason: "agy command not found on PATH" };
 }
 
-export const DEFAULT_MAX_LIVE_WORKERS = 4;
+/**
+ * Cost ceiling per Leader, not a machine-capacity number: the host RAM budget below is what actually
+ * bounds concurrency (600 MB per worker, 2048 MB reserve -> ~10 workers on a 16 GB host when it is idle),
+ * and this only stops one Leader from spending a whole free machine. 4 was the old fixed cap; the RAM
+ * budget now refuses on its own when the box is short, so the ceiling can sit where cost stays sane.
+ */
+export const DEFAULT_MAX_LIVE_WORKERS = 8;
+
+/** How many more workers the host can start right now: floor((free - in-flight - reserve) / estimate). */
+export function hostWorkerBudget(freeMb, { reserveMb, estimatedMb }, inFlightReservedMb = 0) {
+  if (!Number.isFinite(freeMb) || !Number.isFinite(estimatedMb) || estimatedMb <= 0) return null;
+  const reserved = Number.isFinite(inFlightReservedMb) && inFlightReservedMb > 0 ? inFlightReservedMb : 0;
+  return Math.max(0, Math.floor((freeMb - reserved - reserveMb) / estimatedMb));
+}
+
+/**
+ * Measure the host worker budget for one dispatch. CPU and lag are skipped: the load gate samples them
+ * milliseconds later, and the budget only needs free RAM vs the configured reserve and worker estimate.
+ * Returns null when the measurement is unavailable, and admission then falls back to the cost ceiling.
+ */
+async function hostBudgetNow({ dataRoot, runsDir, workerKind, queueDir, probeOptions = {}, env = process.env }) {
+  let config;
+  let reading;
+  try {
+    config = readSpawnGateConfig({ dataRoot, workerKind, env });
+    reading = await measureMachinePressure({ ...probeOptions, skipCpu: true, skipLag: true, dataRoot, runsDir, env });
+  } catch {
+    return null;
+  }
+  if (!Number.isFinite(reading.freeMb)) return null;
+  let inFlightReservedMb = 0;
+  try {
+    inFlightReservedMb = Number(readSpawnQueueSnapshot({ queueDir }).inFlightReservedMb) || 0;
+  } catch {
+    // A queue that cannot be read reserves nothing; the load gate still measures the same RAM.
+  }
+  return {
+    budget: hostWorkerBudget(reading.freeMb, config, inFlightReservedMb),
+    freeMb: reading.freeMb,
+    reserveMb: config.reserveMb,
+    estimatedMb: config.estimatedMb,
+    workerKind: config.workerKind,
+    inFlightReservedMb,
+  };
+}
 
 export function resolveMaxLiveWorkers(env = process.env) {
   const raw = env.LEADER_MAX_LIVE_WORKERS;
@@ -176,7 +221,7 @@ EXIT.STALLED = 9;
 EXIT.QUESTION = EXIT_QUESTION;
 /** wait/wait-any: agy worker emitted Stop/PostInvocation and stayed idle past --escalation-min without a valid report. */
 EXIT.ESCALATION = 11;
-/** dispatch: live workers for this Leader reached LEADER_MAX_LIVE_WORKERS (default 4) without --allow-busy-host --reason. */
+/** dispatch: live workers for this Leader reached the host RAM budget or LEADER_MAX_LIVE_WORKERS (cost ceiling, default 8) without --allow-busy-host --reason. */
 EXIT.CAPACITY = 12;
 
 /**
@@ -2502,29 +2547,61 @@ async function cmdDispatch(flags, internalOpts = {}) {
     const liveWorkerIds = leaderIdForCap
       ? countLeaderLiveWorkers({ leader: leaderIdForCap, runsDir, jobs: readLeaderJobs(leaderIdForCap), excludeTerminal: worker })
       : [];
+    // The per-Leader number is a cost ceiling only. Machine admission is the load gate below
+    // (`free - est >= 2048 MB`, commit floor, CPU, lag) plus the FIFO queue, which already refuses a
+    // spawn when the host cannot hold one more worker; the RAM budget is measured only to explain a
+    // refusal, so an admitted dispatch pays nothing for it.
+    const capLabel = `LEADER_MAX_LIVE_WORKERS (${maxLiveWorkers})`;
     if (liveWorkerIds.length >= maxLiveWorkers) {
+      const hostBudget = !work || forceLoad
+        ? null
+        : await hostBudgetNow({
+          dataRoot: spawnDataRoot,
+          runsDir,
+          workerKind: dispatchWorkerKind,
+          queueDir: spawnQueueDir,
+          probeOptions: loadProbeOptions(),
+        });
       if (!allowBusyHost) {
         if (queueOnCapacity && !noQueue) {
-          return enqueueCurrentDispatch([`CAPACITY: ${liveWorkerIds.length} live workers for ${leaderIdForCap} >= LEADER_MAX_LIVE_WORKERS (${maxLiveWorkers})`]);
+          const budgetProbe = hostBudget
+            ? {
+              ok: hostBudget.budget !== null && hostBudget.budget > 0,
+              freeMb: hostBudget.freeMb,
+              reserveMb: hostBudget.reserveMb,
+              commitFreeMb: null,
+              cpuPct: null,
+              lagMs: null,
+              liveWorkers: liveWorkerIds.length,
+              estimatedMb: hostBudget.estimatedMb,
+              requiredFreeMb: hostBudget.reserveMb + hostBudget.estimatedMb,
+              sampledAt: Date.now(),
+            }
+            : null;
+          return enqueueCurrentDispatch([`CAPACITY: ${liveWorkerIds.length} live workers for ${leaderIdForCap} >= ${capLabel}`], budgetProbe);
         }
         const peers = peerLeaderLoad(leaderIdForCap, runsDir);
         const peerLine = peers.length ? ` Other Leaders on this host hold ${peers.map((p) => `${p.live} (${p.leader})`).join(", ")}` : " No other Leader on this host holds a live pane";
         throw new CliError(
           EXIT.CAPACITY,
-          `CAPACITY: ${liveWorkerIds.length} live workers for ${leaderIdForCap} >= LEADER_MAX_LIVE_WORKERS (${maxLiveWorkers}): ${liveWorkerIds.join(", ")}.${peerLine}. Wait for running workers to finish, close idle workers, pass --queue to enqueue, or pass --allow-busy-host --reason "<why>"`,
+          `CAPACITY: ${liveWorkerIds.length} live workers for ${leaderIdForCap} >= ${capLabel}: ${liveWorkerIds.join(", ")}.${peerLine}. Wait for running workers to finish, close idle workers, pass --queue to enqueue, or pass --allow-busy-host --reason "<why>"`,
           {
             errorCode: "CAPACITY",
             reason: "CAPACITY",
             canQueue: true,
             liveCount: liveWorkerIds.length,
             maxLiveWorkers,
+            hostBudget,
             liveWorkers: liveWorkerIds,
-            admission: { basis: "LEADER_MAX_LIVE_WORKERS + live panes of every Leader on this host (measured, not a fixed cap on the machine)", otherLeaders: peers },
+            admission: {
+              basis: "LEADER_MAX_LIVE_WORKERS (cost ceiling) + live panes of every Leader on this host; the measured host RAM budget is attached as evidence and the load gate refuses when no worker fits",
+              otherLeaders: peers,
+            },
             next: `wait for a worker to settle (node ${fwd(path.join(HERE, "leader-job.mjs"))} wait-any), pass --queue to enter the FIFO spawn queue, or close idle workers (close-worker.mjs <TERMINAL>)`,
           },
         );
       }
-      capacityOverride = { reason: allowBusyHostReason, liveCount: liveWorkerIds.length, maxLiveWorkers };
+      capacityOverride = { reason: allowBusyHostReason, liveCount: liveWorkerIds.length, maxLiveWorkers, hostBudget };
       process.stderr.write(`note: --allow-busy-host bypassed CAPACITY (${liveWorkerIds.length}/${maxLiveWorkers} live workers): ${allowBusyHostReason}\n`);
     }
   }
