@@ -53,6 +53,7 @@ import { PROJECT_WINDOWS_SAVED_TABS_VERSION, backupSavedTabsBeforeMigration, mig
 import { createTerminalProjectAdopter, type TerminalAdoptionOutcome } from './project/terminal-project-adopter';
 import { LeaderRegistry } from './leader/leader-registry';
 import { isQuitRequestArgv, quitRequestMode, singleInstanceLockExitCode } from './browser/single-instance-lock';
+import { currentDesktop, hiddenDesktopBootAction, relaunchOnInteractiveDesktop } from './browser/interactive-desktop';
 import { describeChildProcessGone, type LiveTabSummary } from './diagnostics/child-process-gone';
 import { ProcessRegistry } from './process/process-registry';
 import { markWindowClosed, markWindowOpen, openWindowLedgerPath, readOpenWindowLedger, retainOpenWindows } from './browser/open-window-ledger';
@@ -1146,6 +1147,27 @@ try {
 } catch {
   bootIdentityJournalPath = null;
 }
+
+/**
+ * Exits (after relaunching onto the interactive desktop when it can) when the live app booted on
+ * a hidden desktop, e.g. launched from an agent sandbox. Returns true when the process is exiting.
+ */
+function leaveHiddenDesktop(): boolean {
+  const desktop = currentDesktop();
+  const liveDataRoot =
+    path.resolve(StorageLocations.getDataRoot()).toLowerCase() === path.resolve(StorageLocations.resolveDefaultDataRoot()).toLowerCase();
+  const action = hiddenDesktopBootAction({ desktop, argv: process.argv, liveDataRoot, quitRequest: quitRequestMode(process.argv) !== null });
+  if (action === 'run') return false;
+  let relaunchStatus: number | null = null;
+  if (action === 'relaunch') {
+    app.releaseSingleInstanceLock();
+    relaunchStatus = relaunchOnInteractiveDesktop(process.argv, process.cwd());
+  }
+  recordLifecycleEvent('boot.hidden-desktop', { station: desktop?.station, desktop: desktop?.desktop, action, relaunchStatus }, { sync: true });
+  console.error(`[antifan] Booted on hidden desktop ${desktop?.station}\\${desktop?.desktop}; ${action === 'relaunch' ? `relaunched on WinSta0\\Default (status ${relaunchStatus})` : 'not running hidden'}. Exiting.`);
+  app.exit(0);
+  return true;
+}
 // Enforce single instance lock
 const gotTheLock = app.requestSingleInstanceLock();
 if (bootIdentityJournalPath) appendBootIdentity(bootIdentityJournalPath, { pid: process.pid, gotLock: gotTheLock });
@@ -1154,6 +1176,8 @@ if (!gotTheLock) {
   const exitCode = singleInstanceLockExitCode(gotTheLock, failOnContention);
   console.error(`[antifan] Another instance is already running (${IS_DEV ? 'DEV' : 'PROD'}). Exiting with code ${exitCode}.`);
   app.exit(exitCode ?? 0);
+} else if (leaveHiddenDesktop()) {
+  // Exiting: the app never runs on a desktop the owner cannot see.
 } else {
   app.on('second-instance', (_event, commandLine) => {
     // A second launch is a user action in an already running process: bring the window the
