@@ -164,7 +164,7 @@ const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
 const DEFAULT_DATA_ROOT = "E:/Work/.antifan-data";
 const JOB_SCHEMA = "leader-job/1";
 const HOST = "Taiz";
-const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-busy-host", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "force-load", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "dry-run", "ignore-deps", "no-snapshot", "idle", "busy", "send", "pending", "flush", "approve", "reject", "resume", "headless", "queue", "no-queue", "strict"]);
+const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-busy-host", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "force-load", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "allow-same-worker", "reset", "dry-run", "ignore-deps", "no-snapshot", "idle", "busy", "send", "pending", "flush", "approve", "reject", "resume", "headless", "queue", "no-queue", "strict"]);
 const VERIFY_KINDS = ["sheet", "dashboard", "storefront", "adhoc"];
 const VERIFY_STATUSES = ["PASS", "WARN", "FAIL", "UNREADABLE"];
 const PROBES = { themeId: "themeId.js", overflow: "overflow.js", "element-rect": "element-rect.js", "dashboard-issue": "dashboard-issue.js", "trello-card": "trello-card.js", "telegram-otp": "telegram-otp.js" };
@@ -263,7 +263,7 @@ Commands
        [--mode auto|fresh|followup] [--resume] [--cwd DIR] [--skip-token-probe --reason "<why>"] [--owner-quote "<owner's words>"]
        [--allow-busy] [--allow-busy-host --reason "<why>"] [--allow-low-memory] [--allow-low-disk] [--allow-no-owner] [--allow-extra-round --reason "<text>"]
        [--ignore-deps --reason "<why>"] [--allow-ide-suffix-model] [--force-load --reason "<why>"] [--cap name=NUMBER]... [--forbid "<action>"]...
-       [--request-id ID] [--files "p1,p2"] [--snapshot-max-mb N] [--no-snapshot --reason "<why>"]
+       [--request-id ID] [--files "p1,p2"] [--retry-of ROUND] [--snapshot-max-mb N] [--no-snapshot --reason "<why>"]
        [--worktree auto [--worktree-base REF (default origin/main)] [--worktree-branch NAME (default leader/<slug>)]]
        --worktree auto (git repos only) creates E:/Work/scratch/wt/<slug> on a new branch, stores {path,branch,base} in job.json as "worktree",
        and makes it the worker's cwd (node_modules is never linked; run npm ci --ignore-scripts there if needed). Later rounds reuse it.
@@ -282,6 +282,9 @@ Commands
        --resume (--kind followup only) resumes the previous round's OMP session transcript or Agy conversation on a new
        shell pane (omp --resume "<transcript>" ... or agy --resume '<id>' ...) when the old worker pane is closed,
        recording round.resumedFrom {round, session} (refused if that pane is still open or no session/conversation is found).
+       A round that replaces a dead, undelivered or adopted-away round records retryOf=<n> (also --retry-of <n>):
+       validate-report then REFUSES a late report of the abandoned round (exit 4, fenced.byRound) instead of settling
+       the job on it; --retry-of refuses a round that already has a retry or an accepted report.
        Stamp dispatchedAt/preRunSeq, append a round, state=dispatched, print {input} for terminal.write. A followup round
        (typed into a pane that already runs the agent CLI) also prints {message}: pass it as terminal.write {message}, not
        {input}. closeNow lists
@@ -753,6 +756,39 @@ function readLeaderJobs(leader) {
     } catch {}
   }
   return jobs;
+}
+
+/** Every job on disk, whatever Leader wrote it: the input of cross-Leader admission, never of a command. */
+function allLeaderJobs() {
+  const jobs = [];
+  let names = [];
+  try {
+    names = fs.readdirSync(jobsRoot());
+  } catch {}
+  for (const name of names) {
+    try {
+      const job = JSON.parse(fs.readFileSync(path.join(jobsRoot(), name, "job.json"), "utf8"));
+      if (job.schema === JOB_SCHEMA) jobs.push({ dir: path.join(jobsRoot(), name), job });
+    } catch {}
+  }
+  return jobs;
+}
+
+/** Live worker panes held by Leaders other than `self`, one row per Leader: admission evidence, not a quota. */
+function peerLeaderLoad(self, runsDir) {
+  const byLeader = new Map();
+  for (const { job } of allLeaderJobs()) {
+    const leader = job.leader?.terminal;
+    if (!leader || leader === self) continue;
+    if (!byLeader.has(leader)) byLeader.set(leader, []);
+    byLeader.get(leader).push(job);
+  }
+  const rows = [];
+  for (const [leader, jobs] of byLeader) {
+    const live = countLeaderLiveWorkers({ leader, runsDir, jobs });
+    if (live.length) rows.push({ leader, live: live.length });
+  }
+  return rows;
 }
 
 /** The terminal of a job's latest round: the one worker the job still talks to. */
@@ -2471,9 +2507,11 @@ async function cmdDispatch(flags, internalOpts = {}) {
         if (queueOnCapacity && !noQueue) {
           return enqueueCurrentDispatch([`CAPACITY: ${liveWorkerIds.length} live workers for ${leaderIdForCap} >= LEADER_MAX_LIVE_WORKERS (${maxLiveWorkers})`]);
         }
+        const peers = peerLeaderLoad(leaderIdForCap, runsDir);
+        const peerLine = peers.length ? ` Other Leaders on this host hold ${peers.map((p) => `${p.live} (${p.leader})`).join(", ")}` : " No other Leader on this host holds a live pane";
         throw new CliError(
           EXIT.CAPACITY,
-          `CAPACITY: ${liveWorkerIds.length} live workers for ${leaderIdForCap} >= LEADER_MAX_LIVE_WORKERS (${maxLiveWorkers}): ${liveWorkerIds.join(", ")}. Wait for running workers to finish, close idle workers, pass --queue to enqueue, or pass --allow-busy-host --reason "<why>"`,
+          `CAPACITY: ${liveWorkerIds.length} live workers for ${leaderIdForCap} >= LEADER_MAX_LIVE_WORKERS (${maxLiveWorkers}): ${liveWorkerIds.join(", ")}.${peerLine}. Wait for running workers to finish, close idle workers, pass --queue to enqueue, or pass --allow-busy-host --reason "<why>"`,
           {
             errorCode: "CAPACITY",
             reason: "CAPACITY",
@@ -2481,6 +2519,7 @@ async function cmdDispatch(flags, internalOpts = {}) {
             liveCount: liveWorkerIds.length,
             maxLiveWorkers,
             liveWorkers: liveWorkerIds,
+            admission: { basis: "LEADER_MAX_LIVE_WORKERS + live panes of every Leader on this host (measured, not a fixed cap on the machine)", otherLeaders: peers },
             next: `wait for a worker to settle (node ${fwd(path.join(HERE, "leader-job.mjs"))} wait-any), pass --queue to enter the FIFO spawn queue, or close idle workers (close-worker.mjs <TERMINAL>)`,
           },
         );
@@ -2647,6 +2686,45 @@ async function cmdDispatch(flags, internalOpts = {}) {
   };
   if (resumeTarget) round.resumedFrom = resumeTarget.resumedFrom;
   if (kind === "review") round.stateBefore = job.state;
+  {
+    const explicitRetry = asked.retryOf === undefined ? null : String(asked.retryOf);
+    const priorSameKind = job.rounds.filter((r) => r.kind === kind);
+    if (explicitRetry !== null) {
+      const n2 = Number(explicitRetry);
+      if (!Number.isInteger(n2) || n2 < 1) throw new CliError(EXIT.USAGE, `--retry-of needs a round number, got ${JSON.stringify(asked.retryOf)}`);
+      const target = job.rounds.find((r) => r.n === n2);
+      if (!target) throw new CliError(EXIT.USAGE, `--retry-of ${n2}: this job has no round ${n2} (rounds 1..${job.rounds.length})`);
+      const already = job.rounds.find((r) => r.retryOf === n2);
+      if (already) throw new CliError(EXIT.REFUSED, `round ${n2} already has retry round ${already.n}: retry that one, or fix the cause it reported`, { next: `validate-report --job ${fwd(dir)} --round ${already.n}` });
+      if (target.report?.valid) throw new CliError(EXIT.REFUSED, `round ${n2} already has a valid report accepted by the ledger: a retry would fence an accepted result`, { next: `status --job ${fwd(dir)}` });
+      round.retryOf = n2;
+    } else {
+      // A round that replaces a dead, undelivered or adopted-away round IS a retry even when nobody said so: the
+      // fence then refuses a late report of the abandoned round instead of accepting it as this round's result.
+      const prev = priorSameKind.at(-1);
+      if (prev && !prev.report?.valid && (prev.deadAt || prev.undelivered || prev.supersededBy || !prev.settledAt)) round.retryOf = prev.n;
+    }
+  }
+  if (kind === "review") {
+    // Arbiter independence (AK orchestrate step 6): a review is worth something only when a different worker wrote the
+    // result under review, and the Leader must see when the model family is the same.
+    const author = [...job.rounds].reverse().find((r) => r.kind !== "review" && r.worker);
+    if (author) {
+      const sameWorker = author.worker.terminal === worker;
+      if (sameWorker && !one(flags, "allow-same-worker")) {
+        throw new CliError(
+          EXIT.REFUSED,
+          `round ${author.n} is reviewed: a review must run in a DIFFERENT pane (${worker} wrote it). Dispatch the review to a fresh terminal, or pass --allow-same-worker when the only reviewer is that pane`,
+          { next: `dispatch --job ${fwd(dir)} --worker <other TERMINAL> --kind review` },
+        );
+      }
+      const am = author.worker.model;
+      const rm = round.worker.model;
+      const sameModel = typeof am === "string" && typeof rm === "string" && am !== "unknown" && rm !== "unknown" && am === rm;
+      round.reviewIndependence = { authorRound: author.n, sameWorker: Boolean(sameWorker), sameModel };
+      if (sameModel) process.stderr.write(`warning: review round ${n} runs on ${rm}, the same model as round ${author.n}: the verdict is same-family, say so when you report it\n`);
+    }
+  }
   if (extraRoundReason) round.extraRoundReason = extraRoundReason;
   if (ignoreDepsInfo) round.ignoreDeps = ignoreDepsInfo;
   if (caps) round.caps = caps;
@@ -3899,6 +3977,9 @@ function cmdValidateReport(flags) {
     json = v.json;
     errors.push(...v.errors);
     warnings.push(...v.warnings);
+    for (const c of routeChangesOf(job)) {
+      if (c.round === round.n) warnings.push(`round ${c.round} route changed ${c.from} -> ${c.to}${c.reason ? ` (${c.reason})` : ""}: this result came from a different CLI than the one dispatched`);
+    }
     if ((job.subject.noSheet || job.subject.kind === "adhoc") && Array.isArray(json?.sheet?.cells) && json.sheet.cells.length) {
       errors.push(job.subject.kind === "adhoc" ? "report claims sheet cells but this job is ad-hoc (no sheet)" : "report claims sheet cells but this job has no sheet (init --no-sheet)");
     }
@@ -4133,6 +4214,30 @@ function requireOwnerQuote(flags, mentions, where) {
   const problem = ownerQuoteProblem(quote);
   if (problem) throw new CliError(EXIT.USAGE, problem);
   return { quote: String(quote).trim(), commands: mentions.map((m) => m.command) };
+}
+
+/**
+ * `abandon`: mark a round dead by decision, for the cases `wait` cannot classify (unreachable pane, worker that never
+ * wrote a run file, a round the owner stopped). It is the same state `wait` writes on a dead verdict, so a retry after it
+ * records retryOf and the fence refuses that round's late report.
+ */
+function cmdAbandon(flags) {
+  const { dir, job } = loadJob(flags);
+  const round = pickRound(job, flags);
+  const reason = String(one(flags, "reason") ?? "").replace(/\s+/g, " ").trim();
+  if (!reason) throw new CliError(EXIT.USAGE, 'abandon needs --reason "<why this round is dead>"');
+  if (round.settledAt) throw new CliError(EXIT.REFUSED, `round ${round.n} already settled at ${new Date(round.settledAt).toISOString()}: nothing to abandon`, { next: `validate-report --job ${fwd(dir)} --round ${round.n}` });
+  if (round.report?.valid) throw new CliError(EXIT.REFUSED, `round ${round.n} has a valid report accepted by the ledger: abandon would throw away an accepted result`, { next: `status --job ${fwd(dir)}` });
+  if (round.deadAt) throw new CliError(EXIT.REFUSED, `round ${round.n} was already marked dead (${round.deadWhy ?? "no reason"})`, { next: `dispatch --job ${fwd(dir)} --worker <TERMINAL> --retry-of ${round.n} --reason "<why>"` });
+  round.deadAt = Date.now();
+  round.deadWhy = `abandoned: ${reason}`;
+  round.abandoned = { reason, at: round.deadAt };
+  job.state = stateAfterFailure(job, round);
+  saveJob(dir, job);
+  const next = `dispatch --job ${fwd(dir)} --worker <TERMINAL> --retry-of ${round.n} --reason "<what changes this time>"`;
+  process.stderr.write(`round ${round.n} abandoned: ${reason}\nnext: ${next}\n`);
+  emit({ cmd: "abandon", ok: true, job: job.job, round: round.n, kind: round.kind, state: job.state, why: round.deadWhy, next });
+  return EXIT.OK;
 }
 
 function cmdRecord(flags) {
@@ -4747,6 +4852,8 @@ function cmdStatus(flags) {
       ...(jobQueued.length ? { queuedTickets: jobQueued } : {}),
       nextReportPath: reportPathFor(dir, job, job.rounds.length + 1),
       ...(overridesOf(job).length ? { overrides: overridesOf(job) } : {}),
+      ...(routeChangesOf(job).length ? { routeChanges: routeChangesOf(job) } : {}),
+      ...(job.rounds.some((r) => r.retryOf) ? { retries: job.rounds.filter((r) => r.retryOf).map((r) => ({ round: r.n, of: r.retryOf })) } : {}),
       ...(job.rounds.some((r) => r.skipTokenProbe) ? { tokenProbeSkips: job.rounds.filter((r) => r.skipTokenProbe).map((r) => ({ round: r.n, ...r.skipTokenProbe })) } : {}),
       ...(job.rounds.some((r) => r.login) ? { loginRounds: job.rounds.filter((r) => r.login).map((r) => ({ round: r.n, orgId: r.login.orgId, email: r.login.email, at: r.login.at, dead: Boolean(r.deadAt) })) } : {}),
       ...(Array.isArray(job.approvals) && job.approvals.length ? { ownerApprovals: job.approvals.map((a) => ({ round: a.round, via: a.via, commands: a.commands, quote: a.quote })) } : {}),
@@ -5545,6 +5652,29 @@ async function cmdRead(flags) {
     runsDir,
     mcpFactory: () => new McpStdio(),
   });
+  // A cursor over the text, not a byte offset: the next read returns only the lines printed after the last one the
+  // Leader saw, so an inspection loop costs one new screenful instead of the whole tail every time.
+  const previous = round.readCursor ?? null;
+  const reset = one(flags, "reset") === true;
+  if (Array.isArray(res.lines) && res.lines.length) {
+    if (previous && !reset) {
+      let idx = -1;
+      for (let i = res.lines.length - 1; i >= 0; i--) {
+        if (res.lines[i] === previous.lastLine) {
+          idx = i;
+          break;
+        }
+      }
+      res.sinceLast = idx >= 0 ? res.lines.slice(idx + 1) : res.lines;
+      res.cursor = idx >= 0 ? { matched: true, at: previous.at ?? null } : { matched: false, note: "the line read last is no longer in the buffer (rotated or replaced): everything is shown again" };
+    }
+    round.readCursor = { source: res.source, lastLine: res.lines.at(-1), at: Date.now() };
+    saveJob(dir, job);
+    res.readCursor = { source: round.readCursor.source, at: round.readCursor.at };
+  } else if (reset && previous) {
+    delete round.readCursor;
+    saveJob(dir, job);
+  }
   emit({ cmd: "read", ...res });
   return EXIT.OK;
 }
@@ -5733,6 +5863,7 @@ const COMMANDS = {
   next: cmdNext,
   "verify-sheet": cmdVerifySheet,
   record: cmdRecord,
+  abandon: cmdAbandon,
   probe: cmdProbe,
   "verify-adhoc": cmdVerifyAdhoc,
   status: cmdStatus,
@@ -5751,7 +5882,7 @@ const COMMANDS = {
 };
 
 /** Commands whose state or flag refusals print the exact command that works now (`next:` line and JSON `next` field). */
-const NEXT_HINT_COMMANDS = new Set(["record", "approve", "gate-create", "gate-resolve", "close", "dispatch", "validate-report", "fill-task", "restore", "deps", "reply", "send"]);
+const NEXT_HINT_COMMANDS = new Set(["record", "abandon", "approve", "gate-create", "gate-resolve", "close", "dispatch", "validate-report", "fill-task", "restore", "deps", "reply", "send"]);
 
 /** The command shape to retype when a flag was wrong, so the option names never have to be guessed. */
 const COMMAND_FORMS = {

@@ -438,6 +438,7 @@ class TerminalWriteDispatcher {
         // parser cost closely enough for frame budgeting without an O(n) UTF-8 scan.
         const chunkChars = chunk.length;
         if (this.maxQueueChars > 0 && target.queueByteLength + chunkChars > this.maxQueueChars) {
+            outputHealth.capHits += 1;
             const info = {
                 queuedChars: target.queueByteLength,
                 incomingChars: chunkChars,
@@ -584,7 +585,8 @@ class TerminalWriteDispatcher {
             }
             catch { }
             const sliceEnd = this.now();
-            target.frameWorkMs += Math.max(0, sliceEnd - sliceStart);
+            const sliceMs = Math.max(0, sliceEnd - sliceStart);
+            target.frameWorkMs += sliceMs;
             target.lastWorkEndTime = sliceEnd;
             // Schedule next slice immediately via MessageChannel while frame budget remains,
             // or yield to requestAnimationFrame once the frame budget is spent.
