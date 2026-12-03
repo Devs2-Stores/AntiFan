@@ -2857,6 +2857,11 @@ export interface BridgeMintResolverDeps {
    * windows could answer, so a mint never lands in whichever window was created first.
    */
   ambientHost(): NativeTabHost;
+  /**
+   * The Leader terminal a worker terminal is recorded under, or undefined when `terminalSessionId`
+   * is no worker. Read live from the Leader registry — the affiliation is derived, never stored here.
+   */
+  leaderOfWorker(terminalSessionId: string): string | undefined;
 }
 
 type ProjectHostReopen =
@@ -2887,6 +2892,23 @@ function reopenFailureDetails(failure: ProjectHostReopen | undefined): Record<st
 }
 
 /**
+ * The window of the Leader a worker terminal is recorded under, or undefined when the terminal
+ * is no worker, its Leader owns no project key, or that window is not live. Only the HOST moves:
+ * the tab keeps the worker's own capsule, project stamp and `createdByTerminalId`, so every
+ * scope check (`TERMINAL_FORBIDDEN`, project/capsule affiliation, worker-tab reaping) still
+ * derives from the worker terminal that minted the attachment — the Leader window only
+ * displays the tab. A Leader window that is gone falls back to the worker's own window: a
+ * mint never reopens a window on the Leader's behalf.
+ */
+function leaderWindowHost(deps: BridgeMintResolverDeps, workerId: string): NativeTabHost | undefined {
+  const leaderId = deps.leaderOfWorker(workerId);
+  if (!leaderId) return undefined;
+  const leaderOwnerKey = deps.sessionOwnerKey(leaderId);
+  if (!leaderOwnerKey || parseOwnerKey(leaderOwnerKey).kind !== 'project') return undefined;
+  return deps.hostForOwnerKey(leaderOwnerKey) ?? undefined;
+}
+
+/**
  * Build the bridge's mint-host resolver: where an agent tab mint lands. Routing
  * rules, in order:
  *
@@ -2900,7 +2922,9 @@ function reopenFailureDetails(failure: ProjectHostReopen | undefined): Record<st
  *   say why). Malformed owner keys and project claims with no owning window refuse
  *   rather than borrowing the ambient window — the incident anchor that landed in
  *   another project's window and died with it. A terminal that names no project
- *   (an agent-held one) answers on the ambient window.
+ *   (an agent-held one) answers on the ambient window. A terminal recorded as a
+ *   worker of a Leader whose project window is live mints on THAT window instead
+ *   (see `leaderWindowHost`): the tab surfaces with the Leader, scope unchanged.
  * - `projectId` → the validated claim mints on that project's window (reopened once
  *   when closed) and refuses typed when it cannot be reopened.
  * - No claim → the ambient window, which refuses `TARGET_REQUIRED` when it is
@@ -2937,7 +2961,8 @@ export function createBridgeMintHostResolver(deps: BridgeMintResolverDeps): Brid
       }
       // Only a project claim names a window to mint on: the Terminal Manager hosts no
       // browser tabs, and an agent-held terminal's key names no window at all.
-      let host: NativeTabHost | undefined = claimedProjectId && ownerKeyValue ? deps.hostForOwnerKey(ownerKeyValue) ?? undefined : undefined;
+      let host: NativeTabHost | undefined = leaderWindowHost(deps, opts.terminalSessionId)
+        ?? (claimedProjectId && ownerKeyValue ? deps.hostForOwnerKey(ownerKeyValue) ?? undefined : undefined);
       // A project whose window is gone while one of its terminals is alive and asking for a
       // tab: reopen that window (unfocused) once instead of refusing a request the project
       // itself made. Admission lives in the dependency, never here.
@@ -5754,6 +5779,7 @@ async function createWindow(): Promise<void> {
         return host;
       },
       ambientHost: () => ambientHostOrThrow(),
+      leaderOfWorker: (terminalSessionId) => LeaderRegistry.getInstance().workerOf(terminalSessionId)?.leaderId,
     }));
     // Direct-RPC tab ops (switch/close/getDOM/capture/evalJS/navigate/reload/goBack/
     // goForward) act on the window's host that owns the resolved tab — not the

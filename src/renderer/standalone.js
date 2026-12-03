@@ -933,6 +933,7 @@ function promoteAwakeProjects(groups) {
   if (blocks.has(OTHER_PARENT_KEY)) parentKeys.push(OTHER_PARENT_KEY);
   const arranged = headerless.concat(promoted);
   for (const parentKey of parentKeys) arranged.push(...blocks.get(parentKey));
+  nestLeaderSections(arranged);
   groups.splice(0, groups.length, ...arranged);
   // Only project sections are reorderable, so Alt+Arrow steps among those alone.
   displayedProjectKeys = groups.map((g) => g.key).filter((key) => isProjectGroupKey(key));
@@ -1470,6 +1471,76 @@ function assignParentFolders(groups) {
   }
 }
 
+/**
+ * Derive which project sections are drawn indented under a Leader's section. Nothing is stored:
+ * the affiliation is the live `workerOf` stamp. A worker row is already filed under its Leader's
+ * section (see `groupKeyOf`), wherever its own project is, so the worker's own project section
+ * is left holding no rows of its own. That section nests under the Leader's when every
+ * worker row naming it sits in ONE Leader's section and the section holds nothing else — a
+ * project that also has terminals of its own does not nest. A Leader that is itself nested,
+ * or that is no longer marked, anchors nothing: the nesting is one level and dissolves with
+ * the mark. `group.nestedUnder` is the Leader section's key, or '' for no nesting.
+ */
+function assignLeaderNesting(groups) {
+  for (const g of groups) g.nestedUnder = '';
+  if (!isSharedManagerShell()) return;
+  const sectionsByProject = new Map();
+  for (const g of groups) {
+    if (g.kind === 'project' && g.projectId) sectionsByProject.set(g.projectId, g);
+  }
+  const anchorsByProject = new Map();
+  for (const leaderSection of groups) {
+    if (!isDerivedGroupKey(leaderSection.key)) continue;
+    const leaders = new Set(leaderSection.items.filter((s) => s && s.leader === true).map((s) => s.id));
+    for (const s of leaderSection.items) {
+      if (!s || s.splitOf || typeof s.workerOf !== 'string' || !leaders.has(s.workerOf)) continue;
+      const projectId = projectIdOfRow(s);
+      if (!projectId || PROJECT_GROUP_PREFIX + projectId === leaderSection.key) continue;
+      const anchors = anchorsByProject.get(projectId) || new Set();
+      anchors.add(leaderSection.key);
+      anchorsByProject.set(projectId, anchors);
+    }
+  }
+  const candidates = new Map();
+  for (const [projectId, anchors] of anchorsByProject) {
+    const section = sectionsByProject.get(projectId);
+    if (!section || section.items.length > 0 || anchors.size !== 1) continue;
+    candidates.set(section.key, anchors.values().next().value);
+  }
+  for (const g of groups) {
+    const anchor = candidates.get(g.key);
+    if (anchor && !candidates.has(anchor)) g.nestedUnder = anchor;
+  }
+}
+
+/**
+ * Move every nested section to sit right after its Leader's section (after the nested sections
+ * already placed there) and give it the Leader's awake/parent-block standing, so the drawn run
+ * stays one block and no block header splits a Leader from the sections indented under it.
+ * In place; a section whose Leader section is not in the run keeps its slot and un-nests.
+ */
+function nestLeaderSections(arranged) {
+  for (const g of arranged.filter((x) => x.nestedUnder)) {
+    const from = arranged.indexOf(g);
+    arranged.splice(from, 1);
+    const anchorAt = arranged.findIndex((x) => x.key === g.nestedUnder);
+    if (anchorAt < 0) {
+      g.nestedUnder = '';
+      arranged.splice(from, 0, g);
+      continue;
+    }
+    const anchor = arranged[anchorAt];
+    let at = anchorAt;
+    while (arranged[at + 1] && arranged[at + 1].nestedUnder === g.nestedUnder) at += 1;
+    g.promoted = anchor.promoted === true;
+    g.parentKey = anchor.parentKey;
+    g.parentPath = anchor.parentPath;
+    g.parentLabel = anchor.parentLabel;
+    projectParentByKey.set(g.key, g.parentKey);
+    arranged.splice(at + 1, 0, g);
+  }
+}
+
 /** A folder section and a project section both speak for a workspace folder: they share the
  *  new-terminal, Space, run-count and appearance controls. */
 function isFolderLikeGroupKey(key) {
@@ -1837,6 +1908,7 @@ function groupSessionsByCategory(list) {
   groups.sort((a, b) => categoryOrder.indexOf(a.key) - categoryOrder.indexOf(b.key));
   disambiguateProjectGroupLabels(groups);
   assignParentFolders(groups);
+  assignLeaderNesting(groups);
   return groups;
 }
 
@@ -9354,6 +9426,9 @@ function ensureCategoryHeader(group) {
   if (tabStripActive) header.setAttribute('data-tab-count', String(group.items.filter((s) => s && !s.splitOf).length));
   else header.removeAttribute('data-tab-count');
   header.classList.toggle('is-strip-selected', tabStripActive && group.key === stripShownGroupKey);
+  // A section nested under a Leader's is drawn indented; the class is refreshed every render
+  // because the nesting is derived and dissolves with the Leader mark.
+  header.classList.toggle('is-leader-nested', Boolean(group.nestedUnder));
   // A project section is only ordered among the sections of its own parent block.
   if (group.parentKey) header.setAttribute('data-parent-key', group.parentKey);
   else header.removeAttribute('data-parent-key');
@@ -10284,6 +10359,48 @@ function applyCategoryChip(wrap, group, isSidebarLayout, session) {
   if (chip.textContent !== group.label) chip.textContent = group.label;
 }
 
+/** Display name of a project by id: Main's appearance record, then the stored inventory, then the row's folder label. */
+function projectNameOfId(projectId, row) {
+  const known = projectAppearance.get(projectId);
+  if (known && known.name) return known.name;
+  const stored = projectStoredInfo.get(projectId);
+  if (stored && stored.name) return stored.name;
+  return row && typeof row.folderLabel === 'string' ? row.folderLabel.trim() : '';
+}
+
+/**
+ * Name the project of a worker row filed under its Leader's section. The section header names the
+ * Leader's project, so a worker whose own project differs would otherwise read as one of the
+ * Leader's. The chip is derived from the row's owner key and the section it is drawn in: no row
+ * of the section's own project, no split pane and no non-worker ever carries one.
+ */
+function applyWorkerProjectChip(wrap, group, session) {
+  const btn = wrap.querySelector('.terminal-tab');
+  if (!btn) return;
+  const existing = wrap.querySelector('.terminal-tab-worker-project');
+  const isWorker = isSharedManagerShell() && !session.splitOf && typeof session.workerOf === 'string' && session.workerOf;
+  const projectId = isWorker ? projectIdOfRow(session) : '';
+  const sectionProjectId = group && group.kind === 'project' ? group.projectId : '';
+  const name = projectId && projectId !== sectionProjectId ? projectNameOfId(projectId, session) : '';
+  if (!name) {
+    if (existing) existing.remove();
+    return;
+  }
+  let chip = existing;
+  if (!chip) {
+    chip = document.createElement('span');
+    chip.className = 'terminal-tab-worker-project';
+    const beacon = btn.querySelector('.terminal-tab-status-beacon');
+    if (beacon) btn.insertBefore(chip, beacon);
+    else btn.appendChild(chip);
+  }
+  const tip = `Dự án của worker: ${name}`;
+  if (chip.title !== tip) chip.title = tip;
+  const color = (projectAppearance.get(projectId) || {}).color || derivedCategoryColorOf(PROJECT_GROUP_PREFIX + projectId);
+  if (chip.style.background !== color) chip.style.background = color;
+  if (chip.textContent !== name) chip.textContent = name;
+}
+
 /** The chip element every grouping label shares, placed before the status beacon. */
 function createCategoryChip(wrap, btn) {
   const chip = document.createElement('span');
@@ -10699,6 +10816,7 @@ function renderTabs() {
       wrap.draggable = false;
       wrap.classList.toggle('is-category-collapsed', isCollapsed);
       applyCategoryChip(wrap, group, isSidebarLayout, s);
+      applyWorkerProjectChip(wrap, group, s);
       updateTabActivityUi(s.id);
       applyRunCardToWrap(wrap, s.id);
       ordered.push(wrap);
@@ -10788,6 +10906,7 @@ function renderTabStrip(group, currentWraps, isSidebarLayout) {
     wrap.classList.remove('is-split-pane', 'is-category-collapsed');
     wrap.draggable = false;
     applyCategoryChip(wrap, group, isSidebarLayout, s);
+    applyWorkerProjectChip(wrap, group, s);
     updateTabActivityUi(s.id);
     applyRunCardToWrap(wrap, s.id);
     ordered.push(wrap);
