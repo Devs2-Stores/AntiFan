@@ -10,6 +10,7 @@ import type {
 export interface NotificationSessionMeta {
   name?: string;
   projectId?: string;
+  projectName?: string;
   tabId?: string;
   isWorker?: boolean;
 }
@@ -79,7 +80,7 @@ export class NotificationEventBridge {
       seen.add(id);
       const prev = this.prevRunCards.get(id);
       const meta = this.resolveSessionMeta?.(id);
-      const label = meta?.name || id;
+      const label = notificationLabel(meta, id);
       const target: DesktopNotificationTarget = {
         kind: 'terminal',
         terminalSessionId: id,
@@ -174,6 +175,7 @@ export class NotificationEventBridge {
       const curr = snapshotJob(row);
       const terminalSessionId = (typeof row.worker === 'string' && row.worker.trim()) || leaderId;
       const meta = this.resolveSessionMeta?.(terminalSessionId);
+      const prefix = meta?.projectName ? `${meta.projectName} · ` : '';
       const target: DesktopNotificationTarget = {
         kind: 'terminal',
         terminalSessionId,
@@ -196,7 +198,7 @@ export class NotificationEventBridge {
         results.push(
           this.notifier.notifyNeedsInput({
             sourceId: `job:${row.job}`,
-            label: row.job,
+            label: `${prefix}${row.job}`,
             detail,
             target,
           }),
@@ -209,7 +211,7 @@ export class NotificationEventBridge {
           results.push(
             this.notifier.notifyWorkerDone({
               sourceId: `job:${row.job}`,
-              label: row.job,
+              label: `${prefix}${row.job}`,
               detail: `${row.job}${curr.round ? ` (vòng ${curr.round})` : ''} đã báo DONE.`,
               target,
             }),
@@ -254,6 +256,11 @@ export class NotificationEventBridge {
   }): DesktopNotificationDispatchResult {
     return this.notifier.notifyRamGateQueued(params);
   }
+}
+
+function notificationLabel(meta: NotificationSessionMeta | undefined, id: string): string {
+  const name = meta?.name || id;
+  return meta?.projectName ? `${meta.projectName} · ${name}` : name;
 }
 
 function jobKey(leaderId: string, row: LeaderJobRow): string {

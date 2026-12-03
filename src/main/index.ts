@@ -180,6 +180,7 @@ import { getAutomationScheduler, getAutomationStore, stopAutomationScheduler } f
 import { automationSchedulerDisableReason } from './automation/scheduler';
 import { readLeaderJobsBoard } from './leader/leader-jobs-board';
 import { getDesktopNotifier, disposeDesktopNotifier } from './notifications/service';
+import { resolveNotificationSessionMeta, routeTerminalNotificationClick } from './notifications/session-project';
 import { NotificationEventBridge } from './notifications/wiring';
 import type { DesktopNotificationTarget } from './notifications/desktop-notifier';
 import { NOTIFICATION_CHANNELS } from '../shared/contracts';
@@ -4573,28 +4574,40 @@ function focusNotificationTarget(target?: DesktopNotificationTarget): void {
   }
   if (target.kind === 'terminal' && target.terminalSessionId) {
     const tm = TerminalManager.getInstance();
-    const session = tm.getSession(target.terminalSessionId);
-    const owner = session ? tm.sessionOwnerKey(session.id) : undefined;
-    const parsed = owner ? parseOwnerKey(owner) : undefined;
-    const owningProjectId = target.projectId || (parsed?.kind === 'project' ? parsed.projectId : undefined);
-    const manager = managerShell();
-    const targetShell =
-      (manager && !manager.window.isDestroyed() ? manager : undefined) ??
-      (owningProjectId ? liveShellFor(ownerKey({ kind: 'project', projectId: owningProjectId })) : undefined) ??
-      liveProjectShells()[0];
-    if (targetShell && !targetShell.window.isDestroyed()) {
-      focusShellWindow(targetShell);
-      try { tm.switchSession(target.terminalSessionId); } catch {}
-      sendNotificationFocusToShell(targetShell, target);
-      return;
+    const routed = routeTerminalNotificationClick(
+      {
+        focusProject: (projectId) => {
+          const shell = liveShellFor(ownerKey({ kind: 'project', projectId }));
+          if (!shell || shell.window.isDestroyed()) return false;
+          focusShellWindow(shell);
+          return true;
+        },
+        focusManager: () => {
+          const manager = managerShell();
+          if (!manager || manager.window.isDestroyed()) return false;
+          focusShellWindow(manager);
+          return true;
+        },
+        activateTerminal: (id) => {
+          try { tm.switchSession(id); } catch {}
+        },
+        notifyRenderer: (t) => {
+          const projectShell = t.projectId ? liveShellFor(ownerKey({ kind: 'project', projectId: t.projectId })) : undefined;
+          const shell = projectShell && !projectShell.window.isDestroyed() && !isDockPreferred(projectShell) ? projectShell : managerShell();
+          if (shell && !shell.window.isDestroyed()) sendNotificationFocusToShell(shell, t);
+        },
+      },
+      { ...target, terminalSessionId: target.terminalSessionId },
+    );
+    if (!routed) {
+      void openSharedTerminalManagerWindow('user').then(() => {
+        const opened = managerShell();
+        if (opened && !opened.window.isDestroyed()) {
+          try { tm.switchSession(target.terminalSessionId!); } catch {}
+          sendNotificationFocusToShell(opened, target);
+        }
+      });
     }
-    void openSharedTerminalManagerWindow('user').then(() => {
-      const opened = managerShell();
-      if (opened && !opened.window.isDestroyed()) {
-        try { tm.switchSession(target.terminalSessionId!); } catch {}
-        sendNotificationFocusToShell(opened, target);
-      }
-    });
   }
 }
 
@@ -4609,15 +4622,21 @@ function initDesktopNotifications(): void {
   const tm = TerminalManager.getInstance();
   notificationBridge = new NotificationEventBridge({
     notifier,
-    resolveSessionMeta: (terminalSessionId) => {
-      const session = tm.getSession(terminalSessionId);
-      const owner = tm.sessionOwnerKey(terminalSessionId);
-      const parsed = owner ? parseOwnerKey(owner) : undefined;
-      return {
-        name: session?.name || terminalSessionId,
-        projectId: parsed?.kind === 'project' ? parsed.projectId : undefined,
-      };
-    },
+    resolveSessionMeta: (terminalSessionId) =>
+      resolveNotificationSessionMeta(
+        {
+          sessionName: (id) => tm.getSession(id)?.name,
+          projectIdForSession: (id) => {
+            const shell = managerShell() ?? liveProjectShells()[0];
+            const host = shell ? tabAuthorities.hostForShell(shell) : undefined;
+            if (host) return host.projectIdForSession(id);
+            const parsed = parseOwnerKey(tm.sessionOwnerKey(id) ?? '');
+            return parsed.kind === 'project' ? parsed.projectId : undefined;
+          },
+          projectName: (projectId) => projectRegistry.getProject(projectId)?.name,
+        },
+        terminalSessionId,
+      ),
     resolveAutomationName: (automationId) => {
       try {
         return getAutomationStore().get(automationId)?.name;

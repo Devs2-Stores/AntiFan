@@ -1777,6 +1777,14 @@ export class NativeTabHost extends EventEmitter {
     return projectId ? `project:${projectId}` : ownerKeyValue;
   }
 
+  /** Project a terminal belongs to: its `project:<id>` owner, else its capsule's project. */
+  public projectIdForSession(sessionId: string): string | undefined {
+    const owner = TerminalManager.getInstance().sessionOwnerKey(sessionId);
+    if (!owner) return undefined;
+    const parsed = parseOwnerKey(this.linkOwnerKeyForSession(sessionId, owner));
+    return parsed.kind === 'project' ? parsed.projectId : undefined;
+  }
+
   /**
    * Owner key for a Leader's worker in `folder`: the folder's own project when one claims it, else
    * the Leader's project when the folder lies inside it, else what the Manager's mint would file.
