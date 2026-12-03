@@ -30,7 +30,7 @@ import { ensureAgyTrustedWorkspace } from "./agy-trust.mjs";
 import { detectAgyDialog, detectAgyStopped, isTrustDialogForRound, readPaneSnapshot } from "./agy-dialog.mjs";
 
 export { ensureAgyTrustedWorkspace };
-import { headlessLiveInfo, isHeadlessRound, judgeHeadlessRound, liveHeadlessRounds, roundRunDir, spawnHeadlessWorker, stopHeadlessWorker, unsettledHeadlessError, waitPathsChange } from "./headless-dispatch.mjs";
+import { headlessLiveInfo, isHeadlessRound, judgeHeadlessRound, liveHeadlessRounds, stopHeadlessWorker, unsettledHeadlessError, waitPathsChange } from "./headless-dispatch.mjs";
 import { planSendRoute } from "./send-route.mjs";
 import { checkLoadAdmission } from "./load-gate.mjs";
 import { WorktreeError, createJobWorktree, removeJobWorktree, worktreeDirtyEntries } from "./job-worktree.mjs";
@@ -258,8 +258,8 @@ Commands
        Put the task text into the round-1 prompt skeleton (replaces its {{TASK}} marker; refused once a round exists
        or the marker is gone). --customer-file holds customer-written text (dashboard message, devNote, comments): it
        is fenced by untrusted.mjs and placed before the task text, so the Leader never assembles a prompt by hand.
-  dispatch --job DIR [--worker TERMINAL] [--prompt FILE] [--kind work|followup|close|review] [--cli agy|omp]
-       [--headless] [--tier mechanical|standard|deep] [--model ID] [--effort LEVEL] [--reason "<why>"]
+  dispatch --job DIR --worker TERMINAL [--prompt FILE] [--kind work|followup|close|review] [--cli agy|omp]
+       [--tier mechanical|standard|deep] [--model ID] [--effort LEVEL] [--reason "<why>"]
        [--mode auto|fresh|followup] [--resume] [--cwd DIR] [--skip-token-probe --reason "<why>"] [--owner-quote "<owner's words>"]
        [--allow-busy] [--allow-busy-host --reason "<why>"] [--allow-low-memory] [--allow-low-disk] [--allow-no-owner] [--allow-extra-round --reason "<text>"]
        [--ignore-deps --reason "<why>"] [--allow-ide-suffix-model] [--force-load --reason "<why>"] [--cap name=NUMBER]... [--forbid "<action>"]...
@@ -275,10 +275,8 @@ Commands
        (default 4), unless --allow-busy-host --reason "<why>" is passed.
        A work round is refused (exit 4, next: names blocking deps) while any dep is not verified/user-approved/closed,
        unless --ignore-deps --reason "<why>" is passed (stored on the round).
-       With --headless (work/followup rounds only, --cli omp|agy): instead of typing into a terminal pane, spawns detached
-       node scripts/leader/acp-worker.mjs with --run-dir <jobDir>/r<N> and records round.headless {runDir, pid}. --worker is
-       optional (defaults to headless-r<N>). status/next/wait read <runDir>/acp-worker.json; close writes <runDir>/stop and
-       waits for state stopped.
+       headless workers were removed; dispatch without --headless (every worker runs in a visible terminal tab). Legacy rounds
+       that already carry round.headless are still read by status/next/wait/close.
        Without --prompt a work/followup round uses the round's own prompt file (<slug>.prompt.md that init wrote, later
        <slug>.rN.prompt.md) and is refused when that file does not exist; close and review write their template there.
        --resume (--kind followup only) resumes the previous round's OMP session transcript or Agy conversation on a new
@@ -319,7 +317,7 @@ Commands
        floor; --allow-low-memory overrides that only on the user's say-so. Any dispatch (fresh or followup) is refused
        (exit 4, "disk is short: ...") while AntiFan's disk-pressure.json reports a volume under its floor; --allow-low-disk
        overrides that only on the user's say-so.
-       A work/followup dispatch (fresh, followup, or headless) also checks host free RAM (hard floor 2048 MB untouched
+       A work/followup dispatch (fresh or followup) also checks host free RAM (hard floor 2048 MB untouched
        after estimated worker RAM via ANTIFAN_LEADER_MIN_FREE_MB >= 2048), commit/pagefile headroom, 2-sample CPU load
        (ANTIFAN_LEADER_MAX_CPU, default 90%) and event-loop lag. When resources are tight, dispatch enqueues a FIFO ticket
        in runtime/spawn-queue/queue.json and returns {queued:true, ticketId, position, reasons} by default; pass --no-queue
@@ -370,7 +368,7 @@ Commands
        and Opus (included in the plan) and aibox/qwen3.8-flash (paid per use); the machine file
        <ANTIFAN_CONFIG_DIR or ANTIFAN_DATA_ROOT/config>/leader-worker-models.json adds models (merged by id) or moves
        tiers (merged by name). A catalog file that cannot be used makes models and dispatch exit 2.
-  load [--runs-dir DIR] [--kind agy|omp|headless|subagent|automation|shell]
+  load [--runs-dir DIR] [--kind agy|omp|subagent|automation|shell]
        Measure host free RAM (hard 2048 MB reserve floor), commit headroom, 2-sample CPU load, event-loop lag, and
        active spawn-queue backlog (<300 ms).
   queue [list|cancel <ticketId>|drain] [--leader TERMINAL] [--ticket ID] [--reason "<why>"] [--all]
@@ -506,7 +504,7 @@ Commands
        Worker panes this Leader opened for the job are closed automatically (close-worker.mjs); a pane it will not close, or one that
        is still working, keeps the refusal below. --keep-workers skips the auto-close.
        Refused (exit 4) while any worker terminal of the job is still open after that: terminal.close each first, then close.
-       Active --headless rounds are stopped automatically by writing <runDir>/stop and waiting for state stopped.
+       Legacy headless rounds are stopped automatically by writing <runDir>/stop and waiting for state stopped.
        --keep-workers leaves them open on purpose; job.json then records workersKept, so status and the stop hook stop flagging them.
        A worker whose OMP has ended gets --settle-ms (default 5000) for its run file to go away (close-worker.mjs now waits
        for that file too and says run-file-lingering when it stays). --without-done also closes a verified job whose
@@ -1628,6 +1626,9 @@ async function drainLeaderDispatchQueue(flags, { silent = false } = {}) {
       }),
   });
   q.registerExecutor("leader-dispatch", async (ticket) => {
+    if (ticket.kind === "headless" || ticket.payload?.headless) {
+      throw new Error("headless workers were removed; dispatch without --headless");
+    }
     const subFlags = buildFlagsFromQueuedPayload(ticket.payload || {}, flags);
     let captured = null;
     await cmdDispatch(subFlags, {
@@ -1933,11 +1934,10 @@ async function cmdDispatch(flags, internalOpts = {}) {
   if (!["work", "followup", "close", "review"].includes(kind)) throw new CliError(EXIT.USAGE, "--kind must be work, followup, close or review");
   const gateBlocked = gateBlockCheck(job, "dispatch", dir, `node ${fwd(path.join(HERE, "leader-job.mjs"))}`);
   if (gateBlocked) throw new CliError(EXIT.REFUSED, gateBlocked.error, { pendingGates: gateBlocked.pendingGates, next: gateBlocked.next });
-  const headless = one(flags, "headless") === true;
-  if (headless && kind !== "work" && kind !== "followup") {
-    throw new CliError(EXIT.USAGE, `--headless only supports --kind work or followup (got ${kind})`);
+  if (one(flags, "headless") !== undefined) {
+    throw new CliError(EXIT.USAGE, "headless workers were removed; dispatch without --headless (every worker runs in a visible AntiFan terminal tab; pass --worker TERMINAL).");
   }
-  const worker = headless && one(flags, "worker") === undefined ? `headless-r${n}` : validTerminalId(req(flags, "worker"), "worker");
+  const worker = validTerminalId(req(flags, "worker"), "worker");
   const rawCliFlag = one(flags, "cli");
   const explicitCli = rawCliFlag !== undefined ? String(rawCliFlag).toLowerCase() : null;
   if (explicitCli !== null && !WORKER_CLIS.includes(explicitCli)) throw new CliError(EXIT.USAGE, `--cli must be ${WORKER_CLIS.join(" or ")}`);
@@ -1950,12 +1950,12 @@ async function cmdDispatch(flags, internalOpts = {}) {
     throw new CliError(EXIT.USAGE, "--mode must be auto, fresh or followup");
   }
   const runsDirEarly = runsDirOf(flags);
-  const runEarly = headless ? null : readRun(runsDirEarly, worker);
+  const runEarly = readRun(runsDirEarly, worker);
   const resumeEarly = one(flags, "resume") === true;
   let cli = explicitCli ?? DEFAULT_WORKER_CLI;
   let cliFallback = null;
   if (cli === "agy") {
-    if (explicitCli === null && !headless && explicitModeEarly !== "fresh" && runEarly && !runEarly.unreadable && runEarly.ompSessionId && runEarly.state !== "ended") {
+    if (explicitCli === null && explicitModeEarly !== "fresh" && runEarly && !runEarly.unreadable && runEarly.ompSessionId && runEarly.state !== "ended") {
       cli = "omp";
       cliFallback = { from: "agy", reason: "pane already runs an active OMP session" };
     } else if (explicitCli === null && resumeEarly) {
@@ -2092,7 +2092,7 @@ async function cmdDispatch(flags, internalOpts = {}) {
       next: `wait for worker ${worker} to go idle (node ${fwd(path.join(HERE, "worker-status.mjs"))} --terminal ${worker}), then dispatch again; --allow-busy only if two turns on one pane are intended`,
     });
   }
-  const ownerCheck = headless ? "headless" : checkWorkerOwner(readLeaderRegistry(), worker, one(flags, "allow-no-owner") === true);
+  const ownerCheck = checkWorkerOwner(readLeaderRegistry(), worker, one(flags, "allow-no-owner") === true);
   // The Leader picks the worker's model and reasoning effort for every round (owner Tài, 30/11/2026: "Tùy leader chọn
   // model sử dụng"); worker-catalog.mjs holds the models, their cost and the tier guidance. A fresh pane starts on the
   // chosen model and effort; a pane that already runs OMP keeps its own (its transcript, else the configured default),
@@ -2100,11 +2100,7 @@ async function cmdDispatch(flags, internalOpts = {}) {
   // on a 9router/cc model: only a round doing the work would fail at every tool (that route names every MCP tool with
   // an _ide suffix the runtime rejects).
   const explicitMode = explicitModeEarly;
-  if (headless && explicitMode === "followup") {
-    throw new CliError(EXIT.USAGE, "--headless spawns a fresh ACP worker per round and cannot use --mode followup");
-  }
-  if (headless && resume) throw new CliError(EXIT.USAGE, "--headless spawns a fresh ACP worker per round and cannot use --resume");
-  const prevAgyOnWorker = !headless && isAgy ? [...job.rounds].reverse().find((r) => r.worker?.terminal === worker && r.worker?.cli === "agy" && !r.deadAt) ?? null : null;
+  const prevAgyOnWorker = isAgy ? [...job.rounds].reverse().find((r) => r.worker?.terminal === worker && r.worker?.cli === "agy" && !r.deadAt) ?? null : null;
   let resumeTarget = null;
   if (resume) {
     const res = resolveResumeTarget({
@@ -2124,7 +2120,7 @@ async function cmdDispatch(flags, internalOpts = {}) {
     if (!res.ok) throw new CliError(EXIT[res.code] ?? EXIT.REFUSED, res.message, { ...res.extra, ...(res.next ? { next: res.next } : {}) });
     resumeTarget = res;
   }
-  let mode = headless || resumeTarget ? "fresh" : explicitMode || (isAgy ? (kind === "followup" && prevAgyOnWorker ? "followup" : "fresh") : "auto");
+  let mode = resumeTarget ? "fresh" : explicitMode || (isAgy ? (kind === "followup" && prevAgyOnWorker ? "followup" : "fresh") : "auto");
   if (mode === "auto") mode = isAgy ? (prevAgyOnWorker ? "followup" : "fresh") : run && run.ompSessionId && run.state !== "ended" ? "followup" : "fresh";
   const work = kind === "work" || kind === "followup";
   const configFile = defaultConfigFile();
@@ -2396,7 +2392,7 @@ async function cmdDispatch(flags, internalOpts = {}) {
   const queueOnCapacity = one(flags, "queue") === true;
   const spawnQueueDir = spawnQueueDirOf(flags);
   const spawnDataRoot = process.env.ANTIFAN_DATA_ROOT || DEFAULT_DATA_ROOT;
-  const dispatchWorkerKind = headless ? "headless" : isAgy ? "agy" : "omp";
+  const dispatchWorkerKind = isAgy ? "agy" : "omp";
   const dispatchLeaderId = job.leader?.terminal || one(flags, "leader") || process.env.ANTIFAN_TERMINAL_SESSION_ID?.trim() || null;
   const enqueueCurrentDispatch = (reasons, probe = null) => {
     const q = new SpawnQueue({ dataRoot: spawnDataRoot, queueDir: spawnQueueDir, runsDir });
@@ -2406,7 +2402,7 @@ async function cmdDispatch(flags, internalOpts = {}) {
       leaderId: dispatchLeaderId,
       jobDir: fwd(dir),
       jobName: job.job,
-      label: `${job.slug} r${n} (${kind}${headless ? "/headless" : ""})`,
+      label: `${job.slug} r${n} (${kind})`,
       reasons,
       probe,
       payload: {
@@ -2416,7 +2412,6 @@ async function cmdDispatch(flags, internalOpts = {}) {
         kind,
         explicitCli,
         cli,
-        headless,
         explicitMode: explicitMode ?? null,
         cwd: themeCwd ? fwd(themeCwd) : null,
         tier: one(flags, "tier") ?? null,
@@ -2456,7 +2451,6 @@ async function cmdDispatch(flags, internalOpts = {}) {
       kind,
       worker,
       cli,
-      headless,
       workerKind: dispatchWorkerKind,
       estimatedMb: enq.estimatedMb,
       next: `wait for host resources (node ${fwd(path.join(HERE, "leader-job.mjs"))} wait-any receives event "spawned"), inspect with "queue list", or cancel with "queue cancel ${enq.ticketId}"`,
@@ -2495,7 +2489,7 @@ async function cmdDispatch(flags, internalOpts = {}) {
       process.stderr.write(`note: --allow-busy-host bypassed CAPACITY (${liveWorkerIds.length}/${maxLiveWorkers} live workers): ${allowBusyHostReason}\n`);
     }
   }
-  // Machine pressure admission gate applies to every work/followup dispatch (fresh, followup, and headless modes alike).
+  // Machine pressure admission gate applies to every work/followup dispatch (fresh and followup modes alike).
   // Under RAM (< 2048 MB reserve after worker estimate), commit, CPU, or lag pressure:
   //   - Default: enqueue into durable FIFO spawn queue and return `{ queued: true, ticketId, position, reasons }`
   //   - `--no-queue`: refuse with exit 9 (`event: "load-refused"`, `canQueue: true`)
@@ -2570,33 +2564,12 @@ async function cmdDispatch(flags, internalOpts = {}) {
   if (agyTrust && !agyTrust.ok && !agyTrust.skipped) {
     process.stderr.write(`warning: ${agyTrust.error}\n`);
   }
-  if (isAgy && !headless) markAgyWorkerInRegistry(worker);
+  if (isAgy) markAgyWorkerInRegistry(worker);
   const dispatchedAt = Date.now();
   let launcherPath = null;
   let mcpDiet = null;
   let input;
-  let headlessInfo = null;
-  if (headless) {
-    const effectiveCwd = themeCwd || dir;
-    const runDir = roundRunDir(dir, n);
-    const effortArg = isAgy ? (choice.effortSource === "flag" ? choice.effort : null) : choice.effort;
-    try {
-      const spawned = spawnHeadlessWorker({
-        cli,
-        cwd: effectiveCwd,
-        promptFile: promptPath,
-        runDir,
-        model: choice.model,
-        effort: effortArg,
-        worker,
-        jobName: job.job,
-        roundNum: n,
-      });
-      headlessInfo = { runDir: spawned.runDir, pid: spawned.pid };
-    } catch (e) {
-      throw new CliError(EXIT.USAGE, e?.message ?? String(e));
-    }
-  } else if (mode === "fresh") {
+  if (mode === "fresh") {
     if (isAgy) {
       const psSingle = (s) => `'${String(s).replace(/'/g, "''")}'`;
       launcherPath = fwd(path.join(dir, `launch-r${n}.ps1`));
@@ -2673,7 +2646,6 @@ async function cmdDispatch(flags, internalOpts = {}) {
     verification: {},
   };
   if (resumeTarget) round.resumedFrom = resumeTarget.resumedFrom;
-  if (headlessInfo) round.headless = headlessInfo;
   if (kind === "review") round.stateBefore = job.state;
   if (extraRoundReason) round.extraRoundReason = extraRoundReason;
   if (ignoreDepsInfo) round.ignoreDeps = ignoreDepsInfo;
@@ -2705,7 +2677,6 @@ async function cmdDispatch(flags, internalOpts = {}) {
   if (cliApproval) job.approvals = [...(Array.isArray(job.approvals) ? job.approvals : []), { at: round.dispatchedAt, via: "dispatch", round: n, ...cliApproval }];
   job.state = "dispatched";
   const dispatchNotes = [
-    headlessInfo ? `headless ACP worker spawned (runDir ${headlessInfo.runDir}, pid ${headlessInfo.pid}); monitor with wait --job ${fwd(dir)}` : null,
     launcherPath ? `Agy launcher written to ${launcherPath}; send input via terminal.write {input} (single-line PowerShell call, no >> stall)` : null,
     mode === "followup" ? "this worker already runs the agent CLI: pass message (not input) to terminal.write; input is for a shell pane" : null,
     replacedPanes.length ? "earlier workers of this job are still open and nobody needs them: terminal.close {sessionId, removeMintedProject:true} each one in closeNow now, a replacedStillRunning one once it settles" : null,
@@ -2724,7 +2695,7 @@ async function cmdDispatch(flags, internalOpts = {}) {
     model: roundModel ?? "unknown",
     ...(block ? { providerBlock: block } : {}),
     state: job.state,
-    ...(headlessInfo ? { headless: headlessInfo, cli } : { input }),
+    input,
     ...(launcherPath ? { launcherPath } : {}),
     ...(resumeTarget ? { resumedFrom: resumeTarget.resumedFrom, resumeTranscript: resumeTarget.transcriptPath } : {}),
     ...(mcpDiet ? { ompConfigPath: mcpDiet.configPath, disabledMcpServers: mcpDiet.disabledMcpServers } : {}),
@@ -2760,7 +2731,7 @@ async function cmdDispatch(flags, internalOpts = {}) {
     ...(dispatchNotes.length ? { note: dispatchNotes.join("; ") } : {}),
   });
   saveJob(dir, job);
-  if (work && !internalOpts.skipLoadGate && (mode === "fresh" || headless)) {
+  if (work && !internalOpts.skipLoadGate && mode === "fresh") {
     try {
       const rq = new SpawnQueue({ dataRoot: spawnDataRoot, queueDir: spawnQueueDir, runsDir });
       rq.recordImmediateSpawn(dispatchWorkerKind, loadCheck?.estimatedMb, `${job.job}-r${n}`);
@@ -4237,7 +4208,7 @@ function cmdAnswer(flags) {
   if (isHeadlessRound(round)) {
     throw new CliError(
       EXIT.REFUSED,
-      `headless worker of round ${round.n} runs one-shot ACP and has no interactive pane: dispatch a new --headless --kind followup round with the answer in its prompt`,
+      `headless worker of round ${round.n} runs one-shot ACP and has no interactive pane: dispatch a new --kind followup round with --worker TERMINAL carrying the answer in its prompt`,
     );
   }
   const isAgy = round.worker?.cli === "agy";
@@ -5613,6 +5584,9 @@ async function deliverToPane(terminal, steps, flags) {
  * followup round when the worker is done. answer/reply/broadcast/dispatch --kind followup keep working unchanged.
  */
 async function cmdSend(flags) {
+  if (one(flags, "headless") !== undefined) {
+    throw new CliError(EXIT.USAGE, "headless workers were removed; dispatch without --headless (every worker runs in a visible AntiFan terminal tab; pass --worker TERMINAL).");
+  }
   const { dir, job } = loadJob(flags);
   const rawText = one(flags, "text");
   if (typeof rawText !== "string" || !rawText.trim()) throw new CliError(EXIT.USAGE, 'send needs --text "<what the worker must know or do>"');
@@ -5678,10 +5652,9 @@ async function cmdSend(flags) {
   // followup: the worker is done (or gone); a new round carries the text.
   const n = job.rounds.length + 1;
   const promptPath = promptPathFor(dir, job, n);
-  const last = [...job.rounds].reverse().find((r) => r.worker?.terminal);
-  const headless = plan.headless === true || (last && isHeadlessRound(last) && one(flags, "worker") === undefined);
+  const last = [...job.rounds].reverse().find((r) => r.worker?.terminal && !isHeadlessRound(r));
   let worker = one(flags, "worker");
-  if (!headless && worker === undefined) {
+  if (worker === undefined) {
     const prev = last?.worker?.terminal ?? null;
     const info = prev ? inspectWorkerForBroadcast(prev, last.worker?.cli === "agy" ? "agy" : "omp", { runsDir, sessionsDir, configDir, registry: readRegistry(configDir) }) : null;
     if (!prev || !info?.alive) {
@@ -5696,11 +5669,10 @@ async function cmdSend(flags) {
   for (const k of ["text", "id", "choice", "dry-run"]) f.delete(k);
   f.set("kind", ["followup"]);
   f.set("prompt", [promptPath]);
-  if (headless) f.set("headless", [true]);
-  else f.set("worker", [worker]);
+  f.set("worker", [worker]);
   const res = await captured(() => cmdDispatch(f));
   const out = res.out;
-  if (!out || out.replayed || headless) return finish({ round: out?.round ?? n, dispatch: out });
+  if (!out || out.replayed) return finish({ round: out?.round ?? n, dispatch: out });
   const cli = loadJob(f).job.rounds.at(-1)?.worker?.cli === "agy" ? "agy" : "omp";
   const steps = out.message !== undefined ? deliverSteps(cli, out.message) : [{ input: out.input }];
   const delivered = await deliverToPane(out.worker, steps, flags);
@@ -5762,7 +5734,7 @@ const COMMAND_FORMS = {
   close: "close --job DIR [--without-done] [--keep-workers] [--force --reason \"<why dirty worktree / active worker is fine>\"]",
   queue: "queue [list|cancel <ticketId>|drain] [--leader TERMINAL] [--ticket ID] [--reason \"<why>\"] [--all]",
   health: "health [--leader TERMINAL] [--worker-kind agy|omp] [--text] [--strict]",
-  dispatch: "dispatch --job DIR [--worker TERMINAL] [--headless] [--cli agy|omp] [--reason \"<why>\"] [--kind work|followup|close|review] [--prompt FILE] [--resume] [--cwd DIR] [--worktree auto [--worktree-base REF] [--worktree-branch NAME]] [--queue|--no-queue] [--allow-busy-host --reason \"<why>\"] [--files \"p1,p2\"] [--snapshot-max-mb N] [--no-snapshot --reason \"<why>\"] [--skip-token-probe] [--ignore-deps --reason TEXT] [--allow-ide-suffix-model]",
+  dispatch: "dispatch --job DIR --worker TERMINAL [--cli agy|omp] [--reason \"<why>\"] [--kind work|followup|close|review] [--prompt FILE] [--resume] [--cwd DIR] [--worktree auto [--worktree-base REF] [--worktree-branch NAME]] [--queue|--no-queue] [--allow-busy-host --reason \"<why>\"] [--files \"p1,p2\"] [--snapshot-max-mb N] [--no-snapshot --reason \"<why>\"] [--skip-token-probe] [--ignore-deps --reason TEXT] [--allow-ide-suffix-model]",
   worker: 'worker note --job DIR --round N --text "<note <=500 chars>" | worker done --job DIR --round N --outcome succeeded|failed --report FILE',
   read: "read --job DIR [--round N] [--limit 40]",
   "validate-report": "validate-report --job DIR [--round N]",

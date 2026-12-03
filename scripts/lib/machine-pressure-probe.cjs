@@ -39,10 +39,10 @@ const CONFIG_FILE_NAME = 'spawn-gate.json';
  * Default RAM footprint estimates (MB) per spawn kind, grounded in live measurements on a 16 GB host:
  *   - agy: ~283 MB avg / ~325 MB max + shell (~35 MB) + MCP proxy (~80 MB) + tool headroom -> 600 MB
  *   - omp: ~178 MB avg / ~467 MB max + shell (~35 MB) + MCP proxy (~80 MB) -> 600 MB
- *   - headless: ACP worker without xterm/ConPTY/MCP servers -> 450 MB
  *   - subagent: in-process OMP `task` subagent (shared binary, added context/tool heap) -> 300 MB
  *   - automation: local shell/node automation job -> 256 MB
  *   - shell: plain child terminal split pane -> 128 MB
+ *   (legacy `headless: 450` kept in DEFAULT_WORKER_ESTIMATES_MB only so old spawn-queue tickets remain readable)
  */
 const DEFAULT_WORKER_ESTIMATES_MB = Object.freeze({
   agy: 600,
@@ -53,7 +53,7 @@ const DEFAULT_WORKER_ESTIMATES_MB = Object.freeze({
   shell: 128,
 });
 
-const KNOWN_WORKER_KINDS = Object.freeze(Object.keys(DEFAULT_WORKER_ESTIMATES_MB));
+const KNOWN_WORKER_KINDS = Object.freeze(['agy', 'omp', 'subagent', 'automation', 'shell']);
 
 const ENV_RESERVE_MB = 'ANTIFAN_SPAWN_RESERVE_MB';
 const ENV_LEGACY_MIN_FREE_MB = 'ANTIFAN_LEADER_MIN_FREE_MB';

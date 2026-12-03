@@ -304,4 +304,54 @@ describe("SpawnQueue", () => {
       await q.dispose();
     }
   });
+
+  test("refuses new headless tickets while keeping legacy headless tickets readable", async () => {
+    const dataRoot = makeRoot("no-headless-kind");
+    const q = new SpawnQueue({ dataRoot, pollMs: 60_000, probe: makeProbe({ freeMb: 1000 }) });
+    try {
+      assert.throws(
+        () => q.enqueue({ source: "leader-dispatch", kind: "headless", payload: { jobDir: "E:/x" } }),
+        /headless workers were removed; dispatch without --headless/,
+      );
+
+      // Legacy queue.json containing an old headless ticket must remain readable.
+      const qFile = queueFileOf({ dataRoot });
+      fs.mkdirSync(path.dirname(qFile), { recursive: true });
+      const now = Date.now();
+      fs.writeFileSync(
+        qFile,
+        JSON.stringify({
+          schema: "spawn-queue/1",
+          nextSeq: 2,
+          updatedAt: now,
+          tickets: [
+            {
+              ticketId: "sq-old-1-beef",
+              seq: 1,
+              source: "leader-dispatch",
+              kind: "headless",
+              status: "spawned",
+              createdAt: now - 5000,
+              updatedAt: now - 1000,
+              expiresAt: now + 600_000,
+              estimatedMb: 450,
+              leaderId: "terminal-1",
+              jobDir: "E:/Work/scratch/leader/old",
+              jobName: "old",
+              label: "old r1 (work/headless)",
+              reasons: ["CPU"],
+              payload: {},
+            },
+          ],
+          recentSpawns: [],
+        }),
+      );
+      const snap = readSpawnQueueSnapshot({ dataRoot });
+      assert.equal(snap.recent.length, 1);
+      assert.equal(snap.recent[0].ticketId, "sq-old-1-beef");
+      assert.equal(snap.recent[0].kind, "headless");
+    } finally {
+      await q.dispose();
+    }
+  });
 });

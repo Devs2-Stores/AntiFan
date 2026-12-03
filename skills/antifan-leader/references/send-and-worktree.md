@@ -12,7 +12,7 @@ One command for every worker state. It reads the job and picks the way itself (`
 | open OMP round, worker idle | `message` | `terminal.write {message}` through the broadcast path |
 | open OMP round, worker running/starting/waiting_user | `queue` | `broadcast-queue.jsonl`, flushed when idle, never forced |
 | no open round, or the pane is gone | `followup` | a `followup` round is dispatched with the text as its prompt; `--worker TERMINAL` for a fresh pane, plus `--tier/--model/--cli/--resume/--reason` |
-| closed job, or a headless round still running | refused | exit 4 |
+| closed job | refused | exit 4 |
 
 Only this Leader's own panes are reached (`checkSendScope` + registry owner check). Every send is logged in `<job>/sends.jsonl`. Exit 0 sent, 1 the pane did not take it (the output names the `terminal.write` to repeat), 4 refused. `answer`, `reply`, `broadcast` and `dispatch --kind followup` keep working; use them when you need their exact flags.
 
