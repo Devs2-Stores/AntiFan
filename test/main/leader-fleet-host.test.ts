@@ -13,6 +13,7 @@ import {
   maturedCandidates,
   parseReapCandidates,
   type FleetHostJob,
+  type LeaderFleetHostOptions,
 } from '../../src/main/leader/leader-fleet-host';
 
 /** A ChildProcess stand-in: records the argv, emits stdout lines and closes when the test says so. */
@@ -32,22 +33,26 @@ class FakeChild extends EventEmitter {
   }
 }
 
-type Spawned = { script: string; args: string[]; env: NodeJS.ProcessEnv; child: FakeChild };
+type Spawned = { script: string; args: string[]; env: NodeJS.ProcessEnv; via: 'plain' | 'owned'; child: FakeChild };
 
 function fakeSpawner(outputs: (args: string[]) => string = () => '') {
   const calls: Spawned[] = [];
-  const spawnFn = ((exec: string, argv: string[], opts?: { env?: NodeJS.ProcessEnv }) => {
+  const record = (argv: string[], opts: { env?: NodeJS.ProcessEnv } | undefined, via: 'plain' | 'owned') => {
     const script = argv[0] ?? '';
     const args = argv.slice(1);
     const child = new FakeChild(args);
-    calls.push({ script, args, env: opts?.env ?? {}, child });
+    calls.push({ script, args, env: opts?.env ?? {}, via, child });
     const text = outputs(args);
     // One-shot scripts are consumed by runOnce, which needs stdout then close, in that order.
     if (text) setImmediate(() => child.stdout.emit('data', Buffer.from(text, 'utf8')));
     setImmediate(() => child.finish(0));
-    return child as unknown as ReturnType<typeof spawnProcess>;
-  }) as unknown as typeof spawnProcess;
-  return { calls, spawnFn };
+    return child;
+  };
+  const spawnFn = ((exec: string, argv: string[], opts?: { env?: NodeJS.ProcessEnv }) =>
+    record(argv, opts, 'plain') as unknown as ReturnType<typeof spawnProcess>) as unknown as typeof spawnProcess;
+  const spawnWatcher = ((exec: string, argv: string[], opts: { env: NodeJS.ProcessEnv }) =>
+    record(argv, opts, 'owned')) as unknown as LeaderFleetHostOptions['spawnWatcher'];
+  return { calls, spawnFn, spawnWatcher };
 }
 
 /** One event-loop turn: lets the injected child's setImmediate emissions run. */
@@ -120,13 +125,14 @@ describe('createLeaderFleetHost', () => {
   it('starts one watcher per Leader with open work and stops it when the work is done', () => {
     const dir = scratch();
     writeJob(dir, 'j1', 'open', 'terminal-1');
-    const { calls, spawnFn } = fakeSpawner();
+    const { calls, spawnFn, spawnWatcher } = fakeSpawner();
     const host = createLeaderFleetHost({
       leaders: () => ['terminal-1'],
       jobsRoot: () => dir,
       configDir: () => 'config',
       runsDir: () => 'runs',
       spawnFn,
+      spawnWatcher,
       keepWorkers: () => true,
       log: () => {},
     });
@@ -136,6 +142,7 @@ describe('createLeaderFleetHost', () => {
     const wake = wakes[0];
     assert.ok(wake);
     assert.deepEqual(wake.args.slice(0, 3), ['--watch', '--leader', 'terminal-1']);
+    assert.equal(wake.via, 'owned', 'a long-lived watcher is registered with the process registry');
 
     host.tick();
     assert.equal(calls.filter((c) => c.script.endsWith('leader-wake.mjs')).length, 1, 'idempotent per tick');
@@ -147,13 +154,14 @@ describe('createLeaderFleetHost', () => {
   });
 
   it('spawns nothing when the jobs root has no rows', () => {
-    const { calls, spawnFn } = fakeSpawner();
+    const { calls, spawnFn, spawnWatcher } = fakeSpawner();
     const host = createLeaderFleetHost({
       leaders: () => ['terminal-1'],
       jobsRoot: () => path.join(scratch(), 'missing'),
       configDir: () => 'config',
       runsDir: () => 'runs',
       spawnFn,
+      spawnWatcher,
       keepWorkers: () => true,
       log: () => {},
     });
@@ -165,7 +173,7 @@ describe('createLeaderFleetHost', () => {
   it('releases a done pane only after the grace period, through reap', async () => {
     const dir = scratch();
     writeJob(dir, 'j2', 'verified', 'terminal-1');
-    const { calls, spawnFn } = fakeSpawner((args) => {
+    const { calls, spawnFn, spawnWatcher } = fakeSpawner((args) => {
       if (args.includes('reap') && args.includes('--list')) {
         return JSON.stringify({ cmd: 'reap', ok: true, leader: 'terminal-1', candidates: [{ terminal: 'terminal-8', why: 'idle, job done' }] });
       }
@@ -178,6 +186,7 @@ describe('createLeaderFleetHost', () => {
       configDir: () => 'config',
       runsDir: () => 'runs',
       spawnFn,
+      spawnWatcher,
       now: () => clock,
       keepWorkers: () => false,
       log: () => {},
@@ -206,7 +215,7 @@ describe('createLeaderFleetHost', () => {
   it('does not release a pane while a job of that Leader still has rounds ahead', async () => {
     const dir = scratch();
     writeJob(dir, 'j4', 'open', 'terminal-1');
-    const { calls, spawnFn } = fakeSpawner((args) =>
+    const { calls, spawnFn, spawnWatcher } = fakeSpawner((args) =>
       args.includes('reap') && args.includes('--list')
         ? JSON.stringify({ cmd: 'reap', ok: true, candidates: [{ terminal: 'terminal-8' }] })
         : '',
@@ -218,6 +227,7 @@ describe('createLeaderFleetHost', () => {
       configDir: () => 'config',
       runsDir: () => 'runs',
       spawnFn,
+      spawnWatcher,
       now: () => clock,
       keepWorkers: () => false,
       log: () => {},
@@ -233,7 +243,7 @@ describe('createLeaderFleetHost', () => {
   it('never releases a pane when the owner asked to keep workers', async () => {
     const dir = scratch();
     writeJob(dir, 'j3', 'verified', 'terminal-1');
-    const { calls, spawnFn } = fakeSpawner((args) =>
+    const { calls, spawnFn, spawnWatcher } = fakeSpawner((args) =>
       args.includes('reap') && args.includes('--list')
         ? JSON.stringify({ cmd: 'reap', ok: true, candidates: [{ terminal: 'terminal-8' }] })
         : '',
@@ -245,6 +255,7 @@ describe('createLeaderFleetHost', () => {
       configDir: () => 'config',
       runsDir: () => 'runs',
       spawnFn,
+      spawnWatcher,
       now: () => clock,
       keepWorkers: () => true,
       log: () => {},

@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import { StorageLocations } from '../config/storage-locations';
+import { spawnOwned } from '../process/spawn-owned';
 import { leaderJobsRoot } from './leader-jobs-board';
 import { LeaderRegistry } from './leader-registry';
 import { leaderRunsDir } from './leader-runtime';
@@ -163,7 +164,10 @@ export interface LeaderFleetHostOptions {
   configDir?: () => string;
   runsDir?: () => string;
   now?: () => number;
+  /** One-shot scripts (`reap`); the default is a plain spawn. */
   spawnFn?: typeof spawn;
+  /** Long-lived watchers; the default is {@link spawnOwned} so a hard-killed app leaves a sweepable marker. */
+  spawnWatcher?: (file: string, args: string[], options: { cwd: string; env: NodeJS.ProcessEnv }) => ChildProcess;
   tickMs?: number;
   graceMs?: number;
   /** Skip auto-release entirely (owner asked to keep panes). */
@@ -221,14 +225,22 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
     ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
   });
 
-  const spawnQuiet = (script: string, args: string[], leader?: string): Child | null => {
+  const spawnQuiet = (script: string, args: string[]): Child | null => {
     try {
-      const proc = spawnFn(process.execPath, [script, ...args], {
-        cwd: path.dirname(script),
-        env: childEnv(leader),
-        windowsHide: true,
-        stdio: 'ignore',
-      });
+      const cwd = path.dirname(script);
+      const env = childEnv();
+      // `spawnOwned` and not a bare spawn: this child lives as long as the Leader has work, and the app has
+      // been hard-killed six times in one day — the registry marker is what lets the next boot sweep it.
+      const proc = options.spawnWatcher
+        ? options.spawnWatcher(process.execPath, [script, ...args], { cwd, env })
+        : spawnOwned(process.execPath, [script, ...args], {
+          cwd,
+          env,
+          owner: 'leader-fleet-host',
+          name: path.basename(script),
+          windowsHide: true,
+          stdio: 'ignore',
+        });
       proc.on?.('error', () => {});
       return { proc, startedAt: now() };
     } catch (err) {
@@ -241,6 +253,7 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
   const runOnce = (script: string, args: string[], leader?: string): Promise<string> =>
     new Promise((resolve) => {
       let out = '';
+      let err = '';
       try {
         const proc = spawnFn(process.execPath, [script, ...args], {
           cwd: path.dirname(script),
@@ -250,9 +263,21 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
         proc.stdout?.on('data', (chunk: Buffer | string) => {
           if (out.length < 256 * 1024) out += String(chunk);
         });
-        proc.on?.('error', () => resolve(''));
-        proc.on?.('close', () => resolve(out));
-      } catch {
+        proc.stderr?.on('data', (chunk: Buffer | string) => {
+          if (err.length < 8 * 1024) err += String(chunk);
+        });
+        proc.on?.('error', (e: Error) => {
+          log(`${path.basename(script)} failed to start: ${e.message}`);
+          resolve('');
+        });
+        // A refused reap (`close-worker` turning a Leader away, the bridge not answering) writes its reason
+        // to stderr and nothing to stdout; without this line that failure would read as "no candidates".
+        proc.on?.('close', (code?: number | null) => {
+          if (code !== 0) log(`${path.basename(script)} exited ${code ?? 'null'}${err.trim() ? `: ${err.trim().split(/\r?\n/).slice(-3).join(' | ')}` : ''}`);
+          resolve(out);
+        });
+      } catch (e) {
+        log(`${path.basename(script)} spawn threw: ${String(e)}`);
         resolve('');
       }
     });
