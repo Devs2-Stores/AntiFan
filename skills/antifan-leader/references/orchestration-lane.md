@@ -115,6 +115,11 @@ rerunnable command has not, even when it is green.
   on the same files until the pane is closed (`close-worker.mjs`) or the
   worktree is checked; a cancelled request is not a stopped writer.
 - The Leader never edits code: it holds the tree, reviews diffs, and merges.
+- Builds in a fresh `wt/<slug>` have no incremental gain and cost 1-1.3 GB each;
+  two at once already paged this 16 GB box (02/12/2026, 22,948 hard faults/s).
+  Run every worker build through `node scripts/leader/tsc-slot.mjs --slots 2 --
+  <build command>` (wait-for-slot, stale locks reclaimed) instead of plain
+  `tsc`/`npm run check`, and put that command in the round prompt.
 
 ## 6. Gates instead of improvised questions
 
