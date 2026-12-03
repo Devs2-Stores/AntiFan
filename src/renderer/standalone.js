@@ -11141,8 +11141,8 @@ function applyBuildInfo(info) {
   const builtLabel = builtAt
     ? `${builtAt.toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit' })} ${builtAt.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}`
     : '';
-  // Two spans rather than one string: the narrow sidebar stacks the commit under the version so both stay
-  // legible at drag widths where one joined line would only show the version.
+  // Two spans rather than one string: the narrow sidebar drops the commit and keeps version + build time on one
+  // line, while the wide header still shows the joined form.
   const core = [version ? `v${version}` : '', builtLabel].filter(Boolean).join(' · ');
   if (!core && !commit) return;
   el.replaceChildren();

@@ -1750,19 +1750,11 @@ button {
     padding-bottom: 1px;
   }
 
-  /* Sidebar shows the commit alone (owner Tài: "để 1 dòng thôi"): the short sha is what tells one restart from
-     the next, fits the column unbroken, and the full version/time/hash stays in the tooltip and the wide header. */
-  .standalone.tabs-sidebar > header .brand-version .bv-core,
+  /* Sidebar drops the commit hash (owner Tài: xoá dòng sha): version + build time stay on one line, and the hash
+     remains in the tooltip and the wide header. */
+  .standalone.tabs-sidebar > header .brand-version .bv-sha,
   .standalone.tabs-sidebar > header .brand-version .bv-sep {
     display: none;
-  }
-
-  .standalone.tabs-sidebar > header .brand-version .bv-sha {
-    display: block;
-    font-size: 11px;
-    font-weight: 600;
-    color: #94a3b8;
-    letter-spacing: 0.04em;
   }
 
   .standalone.tabs-sidebar > header > .header-actions {
