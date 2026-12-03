@@ -5794,11 +5794,12 @@ async function createWindow(): Promise<void> {
 app.whenReady().then(async () => {
   if (!ownsElectronInstance) return;
   recordBenchmark({ surface: 'startup', name: 'ready' });
-  // Reap helper processes (spawnOwned / core-health) that a crashed predecessor left behind. The terminal daemon-host
-  // and its PTYs are excluded by owner (NEVER_SWEEP_OWNERS): they outlive main on purpose. Runs before any child of
-  // this boot registers, because the marker file is rewritten from the live set on the first registration.
+  // Reap helper processes (spawnOwned / core-health / leader-fleet-host) that a crashed predecessor left behind. The
+  // terminal daemon-host and its PTYs are excluded by owner (NEVER_SWEEP_OWNERS): they outlive main on purpose. Runs
+  // before any child of this boot registers, because the marker file is rewritten from the live set on the first
+  // registration. A new spawnOwned owner must be named here, or its orphans are skipped forever.
   await ProcessRegistry.getInstance()
-    .sweepOrphans({ owners: ['core-health', 'spawn-owned'] })
+    .sweepOrphans({ owners: ['core-health', 'spawn-owned', 'leader-fleet-host'] })
     .then((report) => recordLifecycleEvent('boot.processSweep', { ...report, errors: report.errors.length }))
     .catch((err: unknown) => recordLifecycleEvent('boot.processSweep.error', { detail: String(err) }));
   try {
