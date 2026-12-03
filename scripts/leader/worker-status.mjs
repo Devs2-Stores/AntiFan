@@ -270,6 +270,40 @@ function readRegistrySafe(configDir) {
   }
 }
 
+const sec = (ms, now) => (typeof ms === "number" ? Math.max(0, Math.round((now - ms) / 1000)) : null);
+
+/**
+ * Where each verdict comes from, one row per source actually read. A state without a row here was not observed:
+ * `unknown`/`unverifiable` never become `running` by silence alone (Orca worker-show observation.agentWait, AK
+ * observation.md), so the caller can see the difference between "quiet" and "nothing was read".
+ */
+export function ompEvidence(runsDir, terminal, run, { file, effective, live } = {}, now = Date.now()) {
+  const rows = [
+    { source: "run-file", value: run?.state ?? "unknown", detail: runsDir ? `${runsDir}/${terminal}.json` : null },
+    { source: "process", value: run?.pid ? (pidAlive(run.pid) ? "alive" : "gone") : "unknown" },
+    { source: "heartbeat", value: sec(run?.lastEventAt, now), unit: "secAgo" },
+    { source: "transcript", value: file ? "found" : "missing" },
+  ];
+  if (effective?.state) rows.push({ source: "effective-state", value: effective.state });
+  if (live?.dead) rows.push({ source: "stale", value: live.why ?? "silent past the stale threshold" });
+  return rows;
+}
+
+/** The same table for an Agy worker, whose sources are registry, pane buffer, job round, hook and worktree mtime. */
+export function agyEvidence({ registryState, assignedAt, jobMatch, hookActivity, paneInfo } = {}, out = {}, now = Date.now()) {
+  const rows = [{ source: "registry", value: registryState ?? "unknown" }];
+  if (typeof assignedAt === "number") rows.push({ source: "assignedAt", value: sec(assignedAt, now), unit: "secAgo" });
+  rows.push({
+    source: "pane",
+    value: paneInfo ? (paneInfo.available === false ? `unavailable: ${paneInfo.reason ?? "no-bridge"}` : "read") : "unreadable",
+    ...(typeof paneInfo?.bytes === "number" ? { detail: `${paneInfo.bytes} bytes` } : {}),
+  });
+  if (jobMatch) rows.push({ source: "job", value: `${jobMatch.job?.job ?? "job"} round ${jobMatch.round?.n ?? "?"}` });
+  if (hookActivity) rows.push({ source: "hook", value: hookActivity.lastEvent ?? "activity" });
+  if (typeof out.lastActivityAt === "number") rows.push({ source: out.source ?? "activity", value: sec(out.lastActivityAt, now), unit: "secAgo" });
+  return rows;
+}
+
 export function assignedAtOf(configDir, terminal) {
   if (!configDir || !terminal) return null;
   const registry = readRegistrySafe(configDir);
@@ -342,6 +376,7 @@ export function status(opts, now = Date.now()) {
           worktreeOpts: opts.worktreeOpts ?? {},
           env,
         });
+        out.evidence = agyEvidence({ registryState: agy.registryState, assignedAt: agy.assignedAt, jobMatch: agy.jobMatch, hookActivity: agy.hookActivity, paneInfo: opts.paneInfo ?? null }, out, now);
         return { code: 0, out };
       }
       // Only an absent file can be "starting": a file that exists but cannot be read is a different fault.
@@ -393,6 +428,7 @@ export function status(opts, now = Date.now()) {
       lastTool: run.lastTool ?? null,
       promptHead: run.promptHead ?? null,
       transcript: file ? path.basename(file) : null,
+      evidence: ompEvidence(opts.runsDir, opts.terminal, run, { file, effective, live }, now),
       ...(model ? { model, modelSource: resolved.source } : {}),
       ...(warnings.length ? { warnings } : {}),
       ...(deliveryOf(run, effective, opts, now) ?? {}),

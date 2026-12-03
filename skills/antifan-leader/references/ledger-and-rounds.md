@@ -41,3 +41,8 @@ Rules from the day's mistakes:
 - `up`/`down` keys are for an open `ask` dialog only (`waiting_user`). Sent to an idle or running OMP pane they mark the line unreadable (OMP may recall an unjudged history line), so the next Enter and any `message` are refused until `key:"ctrl-c"`. A `message` may not start with `!`, `$`, `&`, `>` or `/` (OMP would run it as a shell/Python/slash command outside every hook), and a `message` to a `waiting_user` pane is `TERMINAL_BUSY` even with `force:true`.
 - Do not `npm run build` the shared Haravan CLI (`rimraf dist`, about 23 s) while workers run hrv; schedule it or tell the user the risk.
 - State an unknown cause as unknown. A grep miss is not proof that no test depends on old wording (2 `leader-guard` tests did).
+
+## Retry, fence and review independence (03/12/2026)
+A round that replaces a dead, undelivered or adopted-away round is a retry: `round.retryOf` records which round it replaced (automatic, or `dispatch --retry-of N`). The abandoned round is fenced — `validate-report --round N` on it returns exit 4 with `fenced:{byRound,via:"retry"|"adopt"}` and `next:` pointing at the retry. So when a report arrives late, first read `LJ status`: `retries:[{round,of}]` tells you whether that report belongs to a round you already gave up on. A retry cannot fence a round whose report the ledger accepted, and a round cannot be retried twice.
+
+A `--kind review` round must run in a different pane than the round it reviews (refused, `--allow-same-worker` overrides with the reason recorded in `round.reviewIndependence`); a same-model review warns and must be reported as same-family. Review rounds never verify a job; the Leader's own `record` does.

@@ -522,10 +522,47 @@ export function resolveAgyTranscriptPath({
 
 // ----------------------------------------------------------------------------------------- pane buffer
 
-const SPINNER_RE = /\b(Running command|Editing files|Generating|Thinking|Reading files|Searching files|Calling tool|Esc to cancel|esc to interrupt)\b/i;
+const SPINNER_RE = /(?:Esc to cancel|esc to interrupt|(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]\s*|^)(?:Running command|Editing files|Generating|Thinking|Reading files|Searching files|Calling tool)(?:\s*(?:\.\.\.|…|·\s*\d+[smh]))?)/im;
+const SPINNER_LINE_RE = /(?:Esc to cancel|esc to interrupt|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]\s*(?:Running command|Editing files|Generating|Thinking|Reading files|Searching files|Calling tool)\b|^(?:Running command|Editing files|Generating|Thinking|Reading files|Searching files|Calling tool)(?:\s*(?:\.\.\.|…|·\s*\d+[smh])|$))/im;
 const BG_TASKS_RE = /\b([1-9]\d*)\s+(?:task\(s\)|background\s+tasks?\b)/i;
 const AGY_UI_RE = /(?:\?\s*for shortcuts|\/tasks\b|Gemini\s+\d|Antigravity|Type your message|Ask anything)/i;
 const SHELL_PROMPT_RE = /^(?:PS\s+[A-Za-z]:\\.*>|[A-Za-z]:\\[^>\r\n]*>|[^@\s]+@[^:\s]+:[^$#\r\n]*[$#])\s*$/;
+const RESTORE_MARKER_RE = /^─{2,}\s*phiên trước\s*─{2,}$/m;
+const SYNC_UPDATE_START_RE = /\x1b\[\?2026h/;
+
+function extractPostRestore(raw) {
+  const idx = raw.lastIndexOf("── phiên trước ──");
+  if (idx < 0) return { raw, restored: false };
+  const after = raw.slice(idx + "── phiên trước ──".length);
+  return { raw: after, restored: true };
+}
+
+function classifyLines(lines) {
+  if (!lines.length) return null;
+  const bottomLines = lines.slice(-12);
+  const bottomText = bottomLines.join("\n");
+  const lastLine = bottomLines.at(-1) ?? "";
+
+  if (SHELL_PROMPT_RE.test(lastLine)) {
+    return { state: "ended", active: false, backgroundTasks: 0, indicator: "shell-prompt" };
+  }
+  const bgMatch = BG_TASKS_RE.exec(bottomText);
+  const backgroundTasks = bgMatch ? Number(bgMatch[1]) : 0;
+  const spinnerMatch = SPINNER_LINE_RE.exec(bottomText);
+  const hasAgyUi = AGY_UI_RE.test(bottomText);
+
+  if (spinnerMatch) {
+    const label = SPINNER_RE.exec(spinnerMatch[0])?.[0]?.trim() || spinnerMatch[0].trim();
+    return { state: "working", active: true, backgroundTasks, indicator: label };
+  }
+  if (backgroundTasks > 0) {
+    return { state: "waiting_background", active: true, backgroundTasks, indicator: `${backgroundTasks} task(s)` };
+  }
+  if (hasAgyUi) {
+    return { state: "idle_prompt", active: false, backgroundTasks: 0, indicator: "idle-prompt" };
+  }
+  return null;
+}
 
 /**
  * Classify an Agy terminal pane from its `terminal.list` session state and raw ANSI buffer tail.
@@ -535,40 +572,50 @@ export function parseAgyPaneBuffer(rawBuffer, sessionState = null) {
   if (sessionState === "exited" || sessionState === "closed") {
     return { state: "ended", active: false, backgroundTasks: 0, indicator: `session:${sessionState}` };
   }
-  const clean = stripAnsi(typeof rawBuffer === "string" ? rawBuffer : "");
+  const rawStr = typeof rawBuffer === "string" ? rawBuffer : "";
+  const { raw: currentRaw, restored } = extractPostRestore(rawStr);
+  const clean = stripAnsi(currentRaw);
   const lines = clean
     .split("\n")
     .map((l) => l.trim())
-    .filter(Boolean);
+    .filter((l) => l && !RESTORE_MARKER_RE.test(l));
   if (!lines.length) {
+    if (restored) {
+      return { state: "ended", active: false, backgroundTasks: 0, indicator: "restored-empty" };
+    }
     if (sessionState === "sleeping") {
       return { state: "idle_prompt", active: false, backgroundTasks: 0, indicator: "session:sleeping" };
     }
     return { state: null, active: false, backgroundTasks: 0, indicator: null };
   }
 
-  const bottomLines = lines.slice(-12);
-  const bottomText = bottomLines.join("\n");
-  const lastLine = bottomLines.at(-1) ?? "";
-
-  const bgMatch = BG_TASKS_RE.exec(bottomText);
-  const backgroundTasks = bgMatch ? Number(bgMatch[1]) : 0;
-  const spinnerMatch = SPINNER_RE.exec(bottomText);
-  const hasAgyUi = AGY_UI_RE.test(bottomText);
-  const atShellPrompt = SHELL_PROMPT_RE.test(lastLine);
-
-  if (atShellPrompt && !hasAgyUi && !spinnerMatch && backgroundTasks === 0) {
+  // Shell prompt on the newest line always proves the foreground agent exited back to the shell,
+  // even when scrollback lines above it still contain old TUI/spinner text.
+  const lastLine = lines.at(-1) ?? "";
+  if (SHELL_PROMPT_RE.test(lastLine)) {
     return { state: "ended", active: false, backgroundTasks: 0, indicator: "shell-prompt" };
   }
-  if (spinnerMatch) {
-    return { state: "working", active: true, backgroundTasks, indicator: spinnerMatch[1] };
+
+  // Agy's Ink TUI wraps each redraw in DEC synchronized-update frames (`\x1b[?2026h ... \x1b[?2026l`).
+  // When a turn ends, the newest sync frame erases the spinner and paints only the idle prompt/footer;
+  // stripping ANSI from the raw ConPTY stream leaves older spinner frames right above it, so inspect
+  // the latest non-empty sync frame first before falling back to the bottom-12-line window.
+  if (SYNC_UPDATE_START_RE.test(currentRaw)) {
+    const frames = currentRaw.split(SYNC_UPDATE_START_RE);
+    for (let i = frames.length - 1; i >= 1; i--) {
+      const frameClean = stripAnsi(frames[i]);
+      const frameLines = frameClean
+        .split("\n")
+        .map((l) => l.trim())
+        .filter((l) => l && !RESTORE_MARKER_RE.test(l));
+      if (!frameLines.length) continue;
+      const hit = classifyLines(frameLines);
+      if (hit) return hit;
+    }
   }
-  if (backgroundTasks > 0) {
-    return { state: "waiting_background", active: true, backgroundTasks, indicator: `${backgroundTasks} task(s)` };
-  }
-  if (hasAgyUi) {
-    return { state: "idle_prompt", active: false, backgroundTasks: 0, indicator: "idle-prompt" };
-  }
+
+  const classified = classifyLines(lines);
+  if (classified) return classified;
   if (sessionState === "sleeping") {
     return { state: "idle_prompt", active: false, backgroundTasks: 0, indicator: "session:sleeping" };
   }

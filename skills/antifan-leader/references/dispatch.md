@@ -86,3 +86,11 @@ Worker round on a branch, then an independent gate worker (switch branch, typech
 - Command typed but not executed (pane shows the line at `PS ...>`): `terminal.write {key:"enter"}` as its own call; `runSeq` not growing is the proof the Enter stayed in the box.
 - `run-idle` timeouts with no `π` footer: the launch line was never submitted.
 - Worker asks a question: it should not use `ask` (see `report-contract.md`); an open dialog is answered with `answerKeys` (table above).
+
+## Ledger mechanics added 03/12/2026 (read before re-dispatching or reviewing)
+- `dispatch --retry-of N` (or automatic when the previous same-kind round is `deadAt`/`undelivered`/`supersededBy`) stores `round.retryOf`. `validate-report` then REFUSES a report of the abandoned round (exit 4, `fenced:{byRound,via}`, `next:` names the retry) so a late report never settles a job; `status.retries` lists them. `--retry-of` itself refuses an unknown round, a round that already has a retry, and a round whose report was accepted.
+- `dispatch --kind review` refuses the pane that wrote the round under review; `--allow-same-worker` overrides for a single-reviewer job and `round.reviewIndependence` records `{authorRound,sameWorker,sameModel}`. A review on the same model as the author warns on stderr: report that verdict as same-family.
+- `LJ abandon --job DIR --round N --reason "<why>"` marks a round dead by decision (unreachable pane, worker that wrote no run file, owner stopped it) with the same state `wait` writes: `deadWhy:"abandoned: …"`, job state via the failure path, and `next:` pointing at the `--retry-of` dispatch. Refused when the round settled, has a valid report, or is already dead.
+- `LJ read` keeps `round.readCursor` and returns `sinceLast` (only lines printed after the last one you saw) with `cursor.matched`; a rotated buffer says so instead of pretending it re-read. `--reset` drops the cursor.
+- `worker-status.mjs` answers carry `evidence[]` (`run-file`, `process`, `heartbeat`, `transcript`, `registry`, `pane`, `job`, `hook`, activity age): quote it when saying a worker is quiet, and never turn `unknown`/`unverifiable` into `running`.
+- A CAPACITY refusal (exit 12) prints this Leader's live panes, the ceiling, and the other Leaders' live panes on the host: that is the admission evidence to quote when asking the owner for `--allow-busy-host`.

@@ -224,6 +224,39 @@ describe("source 1c: ANSI-stripped pane buffer classification", () => {
     const exitedSession = parseAgyPaneBuffer("? for shortcuts · 1 task(s)", "exited");
     assert.equal(exitedSession.state, "ended");
     assert.equal(exitedSession.active, false);
+
+    // Restored shell after daemon/app restart: stale spinner BEFORE `── phiên trước ──` must never read "working".
+    const restoredShell = parseAgyPaneBuffer(
+      "\x1b[?2026h\r\x1b[2A⣾  \x1b[90mEditing files... 1\x1b[m\n\n\x1b[?2026l\r\n── phiên trước ──\r\n\x1b[1t\x1b[?1004h\x1b[?9001hPS E:\\Work\\themes\\f1genz\\Hestia\\Haravan> ",
+      "running",
+    );
+    assert.equal(restoredShell.state, "ended");
+    assert.equal(restoredShell.active, false);
+
+    // Exited back to shell prompt with stale spinner + agy footer right above it: still ended.
+    const exitedAfterAgy = parseAgyPaneBuffer(
+      "⠋ Generating...\n? for shortcuts · Gemini 4 Neon · high\nPS E:\\Work\\themes\\f1genz> ",
+      "running",
+    );
+    assert.equal(exitedAfterAgy.state, "ended");
+    assert.equal(exitedAfterAgy.active, false);
+
+    // Synchronized-update repaint: older sync frame had spinner, newest sync frame painted only the idle footer.
+    const syncIdleAfterSpinner = parseAgyPaneBuffer(
+      "\x1b[?2026h\r\x1b[2A⣻  \x1b[90mEditing files... 1\x1b[m\x1b[?2026l" +
+        "\x1b[?2026h\x1b[0m\x1b[90m? for shortcuts\x1b[m\x1b[185X\x1b[185C\x1b[32maccept-edits\x1b[39;2m · Gemini 4 Neon · high\x1b[m\r\x1b[2A\x1b[2C\x1b[?2026l",
+      "running",
+    );
+    assert.equal(syncIdleAfterSpinner.state, "idle_prompt");
+    assert.equal(syncIdleAfterSpinner.active, false);
+
+    // Plain prose mentioning "Generating" / "Thinking" above an idle footer must not trigger "working".
+    const proseIdle = parseAgyPaneBuffer(
+      "Summary: Generating report finished cleanly.\n? for shortcuts · Gemini 4 Neon · high",
+      "running",
+    );
+    assert.equal(proseIdle.state, "idle_prompt");
+    assert.equal(proseIdle.active, false);
   });
 });
 
