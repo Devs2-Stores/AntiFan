@@ -12095,6 +12095,25 @@ document.getElementById('btnAutomationsTab')?.addEventListener('click', () => {
   else openAutomationsTab();
 });
 document.getElementById('btnAutomationBack')?.addEventListener('click', () => closeAutomationsTab());
+
+// --- Native chat pane (ACP) ---
+// The composer echoes locally, so this pane is the lane to type in while the PTY terminals are
+// saturated. Scope comes from the shell: a chat belongs to the workspace it was opened in.
+if (window.AntifanChatPane) {
+  window.AntifanChatPane.mount({
+    getScope: () => ({
+      chatId: shellScope.projectId || shellScope.workspacePath || 'default',
+      cwd: shellScope.workspacePath || '',
+    }),
+    beforeOpen: () => {
+      if (automationsTabOpen) closeAutomationsTab(true);
+    },
+    afterClose: () => {
+      fitCurrentTerminal();
+      focusMainPane();
+    },
+  });
+}
 document.getElementById('btnAutomationRefresh')?.addEventListener('click', () => void refreshAutomationsList());
 document.getElementById('btnAutomationAdd')?.addEventListener('click', () => openAutomationFormModal(null));
 document.getElementById('btnAutomationHistoryClose')?.addEventListener('click', closeAutomationHistoryDrawer);
