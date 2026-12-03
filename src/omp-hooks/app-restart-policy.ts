@@ -1,0 +1,1319 @@
+/**
+ * App-restart / kill policy for OMP and Leader sessions.
+ *
+ * Prevents any agent (Leader OMP, worker OMP, or Agy Leader via leader-guard)
+ * from quitting, restarting, or killing the running AntiFan Electron app or its
+ * detached terminal daemon-host without explicit owner approval in chat:
+ *   1. Running `scripts/antifan-restart*.ps1` (except with `-DryRun` or `-ReportInFlightOnly`).
+ *   2. Passing `--antifan-quit-request` or `--antifan-force-quit-request`.
+ *   3. `Stop-Process` / `taskkill` / `kill` (and equivalents) targeting `electron.exe`,
+ *      `antifan.exe`, or a live protected main / daemon-host PID from runtime state files.
+ *
+ * Pure decision logic over tool input + explicit `ProtectedPids`, with a fail-open,
+ * spawn-free PID reader (`readProtectedAntifanPids`). Never throws.
+ */
+
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+
+export const APP_RESTART_CODES = {
+  APP_RESTART: "REFUSED_APP_RESTART",
+} as const;
+
+export interface ProtectedPids {
+  mainPids: readonly number[];
+  daemonPids: readonly number[];
+}
+
+export interface AppRestartPlan {
+  decision: "allow" | "block";
+  code: string;
+  reason: string;
+  matched: string;
+}
+
+export interface ReadProtectedPidsOptions {
+  checkAlive?: (pid: number) => boolean;
+}
+
+const ALLOW_PLAN: AppRestartPlan = { decision: "allow", code: "", reason: "", matched: "" };
+
+/**
+ * Default PID liveness check using signal 0 (`EPERM` still means the process exists).
+ */
+function defaultIsPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException | undefined)?.code === "EPERM";
+  }
+}
+
+function readJsonPid(filePath: string): number | null {
+  try {
+    const raw = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const pid = (parsed as { pid?: unknown }).pid;
+    return typeof pid === "number" && Number.isInteger(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveDataAndConfigDirs(env: Record<string, string | undefined>): { dataRoot: string; configDir: string } {
+  const envData = env.ANTIFAN_DATA_ROOT?.trim();
+  const envConfig = env.ANTIFAN_CONFIG_DIR?.trim();
+  const dataRoot = envData
+    ? path.resolve(envData)
+    : envConfig
+      ? path.dirname(path.resolve(envConfig))
+      : process.platform === "win32"
+        ? "E:\\Work\\.antifan-data"
+        : path.join(os.homedir(), ".antifan-data");
+  const configDir = envConfig ? path.resolve(envConfig) : path.join(dataRoot, "config");
+  return { dataRoot, configDir };
+}
+
+/**
+ * Reads live protected PIDs for AntiFan main (`bridge.json`, `bridge-dev.json`) and
+ * terminal daemon-host (`daemon-host/daemon.json`, `daemon-host/daemon-handshake.json`).
+ * Never spawns subprocesses, never reads tokens/secrets, and fails open on any I/O error.
+ */
+export function readProtectedAntifanPids(
+  env: Record<string, string | undefined> = process.env,
+  opts: ReadProtectedPidsOptions = {},
+): ProtectedPids {
+  try {
+    const checkAlive = opts.checkAlive ?? defaultIsPidAlive;
+    const { dataRoot, configDir } = resolveDataAndConfigDirs(env);
+    const collect = (files: string[]): number[] => {
+      const seen = new Set<number>();
+      for (const file of files) {
+        const pid = readJsonPid(file);
+        if (pid === null || seen.has(pid)) continue;
+        try {
+          if (checkAlive(pid)) seen.add(pid);
+        } catch {
+          /* ignore checkAlive errors (fail-open per PID) */
+        }
+      }
+      return [...seen];
+    };
+    return {
+      mainPids: collect([path.join(configDir, "bridge.json"), path.join(configDir, "bridge-dev.json")]),
+      daemonPids: collect([
+        path.join(dataRoot, "daemon-host", "daemon.json"),
+        path.join(dataRoot, "daemon-host", "daemon-handshake.json"),
+      ]),
+    };
+  } catch {
+    return { mainPids: [], daemonPids: [] };
+  }
+}
+
+function blockPlan(snippet: string, why: string): AppRestartPlan {
+  const cleanSnippet = snippet.replace(/\s+/g, " ").trim().slice(0, 160);
+  return {
+    decision: "block",
+    code: APP_RESTART_CODES.APP_RESTART,
+    matched: cleanSnippet,
+    reason:
+      `${APP_RESTART_CODES.APP_RESTART}: lệnh '${cleanSnippet}' bị chặn vì ${why}. ` +
+      `KHÔNG tự quit/restart/kill app AntiFan hay daemon-host khi chủ chưa duyệt rõ trong hội thoại. ` +
+      `Nếu thay đổi cần restart mới có hiệu lực, hãy dừng và báo STATUS: NEEDS_INPUT (Leader dùng stop: destructive) "cần restart app AntiFan để áp dụng" để chủ quyết định.`,
+  };
+}
+
+function protectedPidSetOf(pids: ProtectedPids): Set<number> {
+  const out = new Set<number>();
+  for (const pid of pids.mainPids) {
+    if (Number.isInteger(pid) && pid > 0) out.add(pid);
+  }
+  for (const pid of pids.daemonPids) {
+    if (Number.isInteger(pid) && pid > 0) out.add(pid);
+  }
+  return out;
+}
+
+function unquote(text: string): string {
+  return text.replace(/["'`^]/g, "");
+}
+
+function stripOuterQuotes(token: string): string {
+  if (token.length >= 2) {
+    const first = token.charAt(0);
+    const last = token.charAt(token.length - 1);
+    if ((first === '"' || first === "'") && last === first) {
+      return token.slice(1, -1);
+    }
+  }
+  return token;
+}
+
+/** Masks plain `git commit -m "..."` strings (unless they contain command substitution). */
+function withoutCommitMessages(text: string): string {
+  if (!/\bgit\s+(?:-\S+\s+(?:\S+\s+)?)*commit\b/i.test(text)) return text;
+  return text.replace(
+    /(?:^|\s)(?:-m|--message)(?:\s+|=)("(?:[^"\\]|\\.)*"|'[^']*')/g,
+    (whole, payload: string) => (/\$\(|`/.test(payload) ? whole : " "),
+  );
+}
+
+interface ShellToken {
+  raw: string;
+  value: string;
+  quoted: boolean;
+}
+
+/**
+ * Splits a shell string into sequential statements (`;`, `&&`, `||`, newline, and
+ * non-call-operator `&`), preserving PowerShell `& <cmd>` and redirect `>&` / `&>`.
+ */
+function splitSequentialStatements(text: string): string[] {
+  const statements: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | "`" | null = null;
+  let braceDepth = 0;
+
+  const isCallOperatorAmpersand = (idx: number): boolean => {
+    const prevSlice = current.trimEnd();
+    if (prevSlice.length === 0) return true;
+    const prevCh = prevSlice.charAt(prevSlice.length - 1);
+    if (";|{(\n\r=".includes(prevCh)) return true;
+    const before = idx > 0 ? text.charAt(idx - 1) : "";
+    const after = text.charAt(idx + 1);
+    if (before === ">" || before === "<" || after === ">") return true;
+    return false;
+  };
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text.charAt(i);
+    if (quote !== null) {
+      if (ch === "\\" && quote !== "'") {
+        current += ch + text.charAt(i + 1);
+        i += 1;
+        continue;
+      }
+      if (ch === "`" && quote === '"') {
+        current += ch + text.charAt(i + 1);
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      current += ch;
+      continue;
+    }
+    if (ch === "\\") {
+      current += ch + text.charAt(i + 1);
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "{" || ch === "(") {
+      braceDepth += 1;
+      current += ch;
+      continue;
+    }
+    if (ch === "}" || ch === ")") {
+      braceDepth = Math.max(0, braceDepth - 1);
+      current += ch;
+      continue;
+    }
+    if (braceDepth === 0 && (ch === ";" || ch === "\n" || ch === "\r")) {
+      if (current.trim().length > 0) statements.push(current.trim());
+      current = "";
+      continue;
+    }
+    if (braceDepth === 0 && ch === "|" && text.charAt(i + 1) === "|") {
+      if (current.trim().length > 0) statements.push(current.trim());
+      current = "";
+      i += 1;
+      continue;
+    }
+    if (braceDepth === 0 && ch === "&") {
+      if (text.charAt(i + 1) === "&") {
+        if (current.trim().length > 0) statements.push(current.trim());
+        current = "";
+        i += 1;
+        continue;
+      }
+      if (!isCallOperatorAmpersand(i)) {
+        if (current.trim().length > 0) statements.push(current.trim());
+        current = "";
+        continue;
+      }
+    }
+    current += ch;
+  }
+  if (current.trim().length > 0) statements.push(current.trim());
+  return statements;
+}
+
+/** Splits a sequential statement into pipeline stages on unquoted single `|`. */
+function splitPipelineStages(statement: string): string[] {
+  const stages: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | "`" | null = null;
+  let braceDepth = 0;
+
+  for (let i = 0; i < statement.length; i += 1) {
+    const ch = statement.charAt(i);
+    if (quote !== null) {
+      if ((ch === "\\" || ch === "`") && quote === '"') {
+        current += ch + statement.charAt(i + 1);
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      current += ch;
+      continue;
+    }
+    if (ch === "\\") {
+      current += ch + statement.charAt(i + 1);
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "{" || ch === "(") {
+      braceDepth += 1;
+      current += ch;
+      continue;
+    }
+    if (ch === "}" || ch === ")") {
+      braceDepth = Math.max(0, braceDepth - 1);
+      current += ch;
+      continue;
+    }
+    if (braceDepth === 0 && ch === "|" && statement.charAt(i + 1) !== "|") {
+      if (current.trim().length > 0) stages.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim().length > 0) stages.push(current.trim());
+  return stages;
+}
+
+function tokenizeStage(stage: string): ShellToken[] {
+  const tokens: ShellToken[] = [];
+  let raw = "";
+  let value = "";
+  let quoted = false;
+  let quote: '"' | "'" | "`" | null = null;
+  let parenDepth = 0;
+  let braceDepth = 0;
+
+  const flush = (): void => {
+    if (raw.length > 0) {
+      tokens.push({ raw, value, quoted });
+      raw = "";
+      value = "";
+      quoted = false;
+    }
+  };
+
+  for (let i = 0; i < stage.length; i += 1) {
+    const ch = stage.charAt(i);
+    if (quote !== null) {
+      raw += ch;
+      if ((ch === "\\" && quote !== "'") || (ch === "`" && quote === '"')) {
+        const next = stage.charAt(i + 1);
+        if (next.length > 0) {
+          raw += next;
+          value += next;
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+      } else {
+        value += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      quoted = true;
+      raw += ch;
+      continue;
+    }
+    if (ch === "(" || ch === "{") {
+      if (ch === "(") parenDepth += 1;
+      else braceDepth += 1;
+      raw += ch;
+      value += ch;
+      continue;
+    }
+    if (ch === ")" || ch === "}") {
+      if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
+      else braceDepth = Math.max(0, braceDepth - 1);
+      raw += ch;
+      value += ch;
+      continue;
+    }
+    if (parenDepth === 0 && braceDepth === 0 && /\s/.test(ch)) {
+      flush();
+      continue;
+    }
+    raw += ch;
+    value += ch;
+  }
+  flush();
+  return tokens;
+}
+
+/** Extracts `$(...)` and backtick command substitutions outside single quotes. */
+function extractCommandSubstitutions(text: string): string[] {
+  const out: string[] = [];
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < text.length && out.length < 16; i += 1) {
+    const ch = text.charAt(i);
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (ch === "\\") {
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      quote = quote === '"' ? null : '"';
+      continue;
+    }
+    if (ch === "'" && quote === null) {
+      quote = "'";
+      continue;
+    }
+    if (ch === "`") {
+      // Skip PowerShell escape backticks before a quote/escape char; extract bash-style `` `cmd` `` spans.
+      const end = text.indexOf("`", i + 1);
+      if (end > i + 1) {
+        const inner = text.slice(i + 1, end);
+        if (/\s/.test(inner)) out.push(inner);
+        i = end;
+      }
+      continue;
+    }
+    if (ch === "$" && text.charAt(i + 1) === "(") {
+      let depth = 1;
+      let innerQuote: '"' | "'" | null = null;
+      let j = i + 2;
+      while (j < text.length && depth > 0) {
+        const c = text.charAt(j);
+        if (innerQuote !== null) {
+          if (c === "\\" && innerQuote !== "'") j += 2;
+          else {
+            if (c === innerQuote) innerQuote = null;
+            j += 1;
+          }
+          continue;
+        }
+        if (c === '"' || c === "'") {
+          innerQuote = c;
+          j += 1;
+        } else if (c === "$" && text.charAt(j + 1) === "(") {
+          depth += 1;
+          j += 2;
+        } else if (c === "(") {
+          depth += 1;
+          j += 1;
+        } else if (c === ")") {
+          depth -= 1;
+          j += 1;
+        } else {
+          j += 1;
+        }
+      }
+      if (depth === 0) {
+        out.push(text.slice(i + 2, j - 1));
+        i = j - 1;
+      }
+    }
+  }
+  return out;
+}
+
+function commandVerbOf(token: string): string {
+  const clean = stripOuterQuotes(token).replace(/\\/g, "/");
+  const base = clean.split("/").pop() ?? clean;
+  return base.toLowerCase().replace(/\.(?:exe|cmd|bat|ps1|com)$/, "");
+}
+
+const LIGHT_WRAPPERS = new Set(["env", "time", "command", "nohup", "nice", "sudo"]);
+
+function skipPrefixTokens(tokens: ShellToken[]): ShellToken[] {
+  let i = 0;
+  while (i < tokens.length) {
+    const t = tokens[i];
+    if (!t) break;
+    if (t.value === "&") {
+      i += 1;
+      continue;
+    }
+    if (/^[A-Za-z_]\w*=/.test(t.raw)) {
+      i += 1;
+      continue;
+    }
+    if (LIGHT_WRAPPERS.has(t.value.toLowerCase())) {
+      i += 1;
+      continue;
+    }
+    break;
+  }
+  return tokens.slice(i);
+}
+
+const SEARCH_VERBS = new Set(["rg", "ripgrep", "grep", "egrep", "fgrep", "findstr", "select-string", "sls"]);
+
+const READ_DATA_VERBS = new Set([
+  ...SEARCH_VERBS,
+  "cat",
+  "type",
+  "head",
+  "tail",
+  "more",
+  "less",
+  "bat",
+  "wc",
+  "ls",
+  "dir",
+  "tree",
+  "stat",
+  "file",
+  "get-content",
+  "gc",
+  "get-item",
+  "gi",
+  "get-childitem",
+  "gci",
+  "test-path",
+  "resolve-path",
+  "sha1sum",
+  "sha256sum",
+  "md5sum",
+  "get-filehash",
+  "diff",
+  "cmp",
+  "echo",
+  "write-output",
+  "write-host",
+  "printf",
+  "get-process",
+  "gps",
+  "ps",
+  "get-ciminstance",
+  "gcim",
+  "get-wmiobject",
+  "gwmi",
+  "tasklist",
+  "get-nettcpconnection",
+  "netstat",
+  "where-object",
+  "where",
+  "?",
+  "select-object",
+  "select",
+  "format-table",
+  "ft",
+  "format-list",
+  "fl",
+  "sort-object",
+  "out-string",
+  "measure-object",
+  "convertfrom-json",
+  "convertto-json",
+  "out-null",
+]);
+
+const SAFE_GIT_SUBCOMMANDS = new Set([
+  "status",
+  "diff",
+  "log",
+  "show",
+  "blame",
+  "grep",
+  "ls-files",
+  "add",
+  "commit",
+  "rev-parse",
+  "branch",
+  "check-ignore",
+  "ls-tree",
+  "rev-list",
+]);
+
+const GIT_VALUE_OPTS = new Set(["-C", "--git-dir", "--work-tree", "--namespace", "--exec-path"]);
+
+function isSafeGitStage(args: ShellToken[]): boolean {
+  let i = 0;
+  while (i < args.length) {
+    const val = args[i]?.value ?? "";
+    if (val === "-c" || val.startsWith("-c=")) return false;
+    if (GIT_VALUE_OPTS.has(val)) {
+      i += 2;
+      continue;
+    }
+    if (val.startsWith("-")) {
+      i += 1;
+      continue;
+    }
+    return SAFE_GIT_SUBCOMMANDS.has(val.toLowerCase());
+  }
+  return false;
+}
+
+const EVAL_OR_METHOD_CALL_IN_DATA_RE = /\.\s*(?:kill|terminate)\s*\(/i;
+
+function isDataOnlyStage(stage: string, tokens: ShellToken[]): boolean {
+  const effective = skipPrefixTokens(tokens);
+  const head = effective[0];
+  if (!head) return false;
+  // A stage invoking a method like `(Get-Process electron).Kill()` executes code, never data-only.
+  if (head.value.startsWith("(") || EVAL_OR_METHOD_CALL_IN_DATA_RE.test(stage)) return false;
+  const verb = commandVerbOf(head.value);
+  const args = effective.slice(1);
+
+  if (verb === "rg" || verb === "ripgrep") {
+    return !args.some((t) => /^--(?:pre|hostname-bin)(?:=|$)/i.test(t.value));
+  }
+  if (READ_DATA_VERBS.has(verb)) {
+    return true;
+  }
+  if (verb === "git") {
+    return isSafeGitStage(args);
+  }
+  if (verb === "vitest" || verb === "jest") return true;
+  if (verb === "node" || verb === "bun") {
+    const hasInline = args.some((t) => t.value === "-e" || t.value === "--eval" || t.value === "-p" || t.value === "--print");
+    if (hasInline) return false;
+    return args.some((t) => t.value === "--test" || t.value === "test");
+  }
+  return false;
+}
+
+const RESTART_SCRIPT_RE = /(?:^|[\s"'`&./\\:])antifan-restart[\w.*?-]*\.ps1(?=$|[\s"'`;|&)\]}])/i;
+const QUIT_FLAG_RE = /(?:^|[\s"'`=,(])--antifan-(?:force-)?quit-request(?=$|[\s"'`,;)\]}&|])/i;
+const PIPELINE_SHELL_SINK_VERBS = new Set(["iex", "invoke-expression", "powershell", "pwsh", "bash", "sh", "zsh", "dash", "cmd"]);
+
+function hasValidRestartExemptFlag(tokens: ShellToken[]): boolean {
+  for (let i = 0; i < tokens.length; i += 1) {
+    const val = tokens[i]?.value ?? "";
+    const stripped = unquote(val);
+    const match = /^-(dryrun|reportinflightonly)(?::(.*))?$/i.exec(stripped);
+    if (!match) continue;
+    const inline = match[2];
+    if (inline !== undefined) {
+      if (/^(?:\$true|true|1)$/i.test(inline)) return true;
+      continue;
+    }
+    const next = unquote(tokens[i + 1]?.value ?? "");
+    if (/^(?:\$false|false|0|\$null)$/i.test(next)) continue;
+    return true;
+  }
+  return false;
+}
+
+const KILL_VERBS = new Set(["stop-process", "spps", "taskkill", "tskill", "pkill", "killall", "kill"]);
+const KILL_METHOD_RE = /\.\s*(?:kill|terminate)\s*\(/i;
+const LOOP_VERBS = new Set(["foreach-object", "%", "foreach"]);
+
+/** POSIX `kill -0 <pid>` / `kill -s 0 <pid>` / `kill -SIGNULL <pid>` is a liveness probe, never a kill. */
+function isPosixKillProbe(args: ShellToken[]): boolean {
+  let sawSignalZero = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const val = args[i]?.value ?? "";
+    if (/^-(?:0|SIGNULL)$/i.test(val)) {
+      sawSignalZero = true;
+      continue;
+    }
+    if (/^(?:-s|--signal)$/i.test(val)) {
+      const sig = args[i + 1]?.value ?? "";
+      if (/^(?:0|SIGNULL)$/i.test(sig)) {
+        sawSignalZero = true;
+        i += 1;
+        continue;
+      }
+      return false;
+    }
+    if (/^--signal=(?:0|SIGNULL)$/i.test(val)) {
+      sawSignalZero = true;
+      continue;
+    }
+    if (val.startsWith("-")) return false;
+    if (!/^\d+$/.test(val)) return false;
+  }
+  return sawSignalZero;
+}
+
+function isKillStage(stage: string, tokens: ShellToken[]): boolean {
+  if (KILL_METHOD_RE.test(stage)) return true;
+  const effective = skipPrefixTokens(tokens);
+  const head = effective[0];
+  if (!head) return false;
+  const verb = commandVerbOf(head.value);
+  const args = effective.slice(1);
+  if (verb === "kill") {
+    if (isPosixKillProbe(args)) return false;
+    return true;
+  }
+  if (KILL_VERBS.has(verb)) return true;
+  if (verb === "wmic") {
+    const joined = args.map((t) => t.value.toLowerCase()).join(" ");
+    return /\bprocess\b/.test(joined) && /\b(?:delete|terminate)\b/.test(joined);
+  }
+  if (verb === "invoke-cimmethod" || verb === "icim") {
+    return args.some((t) => t.value.toLowerCase() === "terminate");
+  }
+  if (LOOP_VERBS.has(verb)) {
+    return /\b(?:stop-process|spps|taskkill|tskill|kill|pkill|killall)\b/i.test(stage) || KILL_METHOD_RE.test(stage);
+  }
+  return false;
+}
+
+const PROTECTED_PROCESS_BASES = ["electron", "electron.exe", "antifan", "antifan.exe"];
+
+function globMatches(pattern: string, candidate: string): boolean {
+  if (!/[*?]/.test(pattern)) return pattern === candidate;
+  const regexBody = pattern
+    .split("*")
+    .map((part) => part.split("?").map((chunk) => chunk.replace(/[.+^${}()|[\]\\]/g, "\\$&")).join("."))
+    .join(".*");
+  return new RegExp(`^${regexBody}$`, "i").test(candidate);
+}
+
+function isProtectedProcessTarget(rawToken: string): boolean {
+  const cleaned = unquote(rawToken).trim().toLowerCase();
+  if (!cleaned) return false;
+  const base = (cleaned.replace(/\\/g, "/").split("/").pop() ?? cleaned).replace(/,+$/, "");
+  if (!base) return false;
+  if (PROTECTED_PROCESS_BASES.includes(base)) return true;
+  if (/[*?]/.test(base) && PROTECTED_PROCESS_BASES.some((name) => globMatches(base, name))) return true;
+  return false;
+}
+
+/** Matches direct references inside a subexpression, filter, or upstream stage to AntiFan / electron / daemon-host. */
+function stageReferencesProtectedTarget(stageText: string, protectedPids: Set<number>): string | null {
+  const rawAndUnquoted = [stageText, unquote(stageText)];
+  for (const view of rawAndUnquoted) {
+    if (/\belectron(?:\.exe)?\b/i.test(view)) return "electron.exe";
+    if (/\bantifan(?:\.exe)?\b/i.test(view)) return "antifan.exe";
+    if (/\bdaemon-(?:entry|host)\b/i.test(view)) return "daemon-host";
+    if (/\bbridge(?:-dev)?\.json\b/i.test(view)) return "bridge.json";
+    if (/\bdaemon(?:-handshake)?\.json\b/i.test(view)) return "daemon.json";
+    if (/(?:LocalPort\s*=?\s*20130\b|:20130\b)/i.test(view)) return "bridge port 20130";
+    for (const pid of protectedPids) {
+      const pidRe = new RegExp(`(?<![\\d.])${pid}(?![\\d.])`);
+      if (pidRe.test(view)) return `PID ${pid}`;
+    }
+  }
+  return null;
+}
+
+/** Extracts candidate process names and numeric PIDs from a kill stage. */
+function findDirectKillTarget(stage: string, tokens: ShellToken[], protectedPids: Set<number>): string | null {
+  const effective = skipPrefixTokens(tokens);
+  const verb = commandVerbOf(effective[0]?.value ?? "");
+  const args = effective.slice(1);
+
+  // Check subexpressions like `Stop-Process -Id (Get-Process electron).Id` or `(Get-Process electron).Kill()`
+  const subMatches = stage.match(/\([^)]*\)/g) ?? [];
+  for (const sub of subMatches) {
+    const hit = stageReferencesProtectedTarget(sub, protectedPids);
+    if (hit !== null) return hit;
+  }
+
+  // Filter / CIM / WMIC expressions in the kill stage
+  if (/IMAGENAME\s+eq\s+/i.test(stage) || /Name\s*=\s*['"]?electron/i.test(stage)) {
+    const hit = stageReferencesProtectedTarget(stage, protectedPids);
+    if (hit !== null) return hit;
+  }
+
+  const pidNumbers: number[] = [];
+  const nameTokens: string[] = [];
+
+  const collectPidParts = (val: string): void => {
+    for (const part of val.replace(/^@\(/, "").replace(/\)$/, "").split(/[,\s]+/)) {
+      const trimmed = part.trim();
+      if (/^\d+$/.test(trimmed)) pidNumbers.push(Number(trimmed));
+    }
+  };
+
+  if (verb === "taskkill") {
+    for (let i = 0; i < args.length; i += 1) {
+      const val = args[i]?.value ?? "";
+      if (/^[/\-]pid$/i.test(val)) {
+        collectPidParts(args[i + 1]?.value ?? "");
+        i += 1;
+      } else if (/^[/\-]pid[:=](.+)$/i.test(val)) {
+        collectPidParts(val.replace(/^[/\-]pid[:=]/i, ""));
+      } else if (/^[/\-]im$/i.test(val)) {
+        nameTokens.push(args[i + 1]?.value ?? "");
+        i += 1;
+      } else if (/^[/\-]im[:=](.+)$/i.test(val)) {
+        nameTokens.push(val.replace(/^[/\-]im[:=]/i, ""));
+      } else if (/^[/\-]fi$/i.test(val)) {
+        const filterText = args[i + 1]?.value ?? "";
+        const pidEq = /\bPID\s+eq\s+(\d+)\b/i.exec(filterText);
+        if (pidEq?.[1]) pidNumbers.push(Number(pidEq[1]));
+        const imEq = /\bIMAGENAME\s+eq\s+([^\s"']+)/i.exec(filterText);
+        if (imEq?.[1]) nameTokens.push(imEq[1]);
+        i += 1;
+      }
+    }
+  } else if (verb === "stop-process" || verb === "spps") {
+    let expectKind: "id" | "name" | null = null;
+    for (let i = 0; i < args.length; i += 1) {
+      const val = args[i]?.value ?? "";
+      if (expectKind === "id") {
+        collectPidParts(val);
+        if (!val.trim().endsWith(",")) expectKind = null;
+        continue;
+      }
+      if (expectKind === "name") {
+        nameTokens.push(val);
+        if (!val.trim().endsWith(",")) expectKind = null;
+        continue;
+      }
+      if (/^-(?:id)$/i.test(val)) {
+        expectKind = "id";
+        continue;
+      }
+      if (/^-(?:id)[:=](.+)$/i.test(val)) {
+        collectPidParts(val.replace(/^-(?:id)[:=]/i, ""));
+        continue;
+      }
+      if (/^-(?:name|processname)$/i.test(val)) {
+        expectKind = "name";
+        continue;
+      }
+      if (/^-(?:name|processname)[:=](.+)$/i.test(val)) {
+        nameTokens.push(val.replace(/^-(?:name|processname)[:=]/i, ""));
+        continue;
+      }
+      if (val.startsWith("-")) continue;
+      if (/^[\d,]+$/.test(val)) collectPidParts(val);
+      else nameTokens.push(val);
+    }
+  } else if (verb === "kill") {
+    let skipNext = false;
+    for (const arg of args) {
+      const val = arg.value;
+      if (skipNext) {
+        skipNext = false;
+        continue;
+      }
+      if (/^-(?:name|processname)$/i.test(val)) {
+        skipNext = false;
+        continue;
+      }
+      if (/^(?:-s|--signal)$/i.test(val)) {
+        skipNext = true;
+        continue;
+      }
+      if (val.startsWith("-")) continue;
+      if (/^\d+$/.test(val)) pidNumbers.push(Number(val));
+      else nameTokens.push(val);
+    }
+  } else if (verb === "pkill" || verb === "killall" || verb === "tskill") {
+    let skipNext = false;
+    for (const arg of args) {
+      const val = arg.value;
+      if (skipNext) {
+        skipNext = false;
+        continue;
+      }
+      if (/^-(?:u|U|g|G|t|P|s|--signal)$/i.test(val)) {
+        skipNext = true;
+        continue;
+      }
+      if (val.startsWith("-")) continue;
+      if (/^\d+$/.test(val)) pidNumbers.push(Number(val));
+      else nameTokens.push(val);
+    }
+  } else if (verb === "wmic" || verb === "invoke-cimmethod" || verb === "icim") {
+    const pidMatch = /\bProcessId\s*=\s*(\d+)\b/i.exec(stage);
+    if (pidMatch?.[1]) pidNumbers.push(Number(pidMatch[1]));
+    const nameMatch = /\bName\s*=\s*['"]?([^\s'"]+)/i.exec(stage);
+    if (nameMatch?.[1]) nameTokens.push(nameMatch[1]);
+  }
+
+  // Also detect `GetProcessById(15936).Kill()`
+  for (const m of stage.matchAll(/GetProcessById\s*\(\s*(\d+)\s*\)/gi)) {
+    if (m[1]) pidNumbers.push(Number(m[1]));
+  }
+
+  for (const name of nameTokens) {
+    if (isProtectedProcessTarget(name)) return unquote(name);
+  }
+  for (const pid of pidNumbers) {
+    if (protectedPids.has(pid)) return `PID ${pid}`;
+  }
+  return null;
+}
+
+function killStageUsesDynamicTarget(stage: string, tokens: ShellToken[]): boolean {
+  const effective = skipPrefixTokens(tokens);
+  const args = effective.slice(1).map((t) => t.raw).join(" ");
+  if (/\$[A-Za-z_]\w*|%[A-Za-z_]\w*%|\$\{[^}]+\}/.test(args)) return true;
+  if (LOOP_VERBS.has(commandVerbOf(effective[0]?.value ?? "")) && /\$_|\$PSItem/i.test(stage)) return true;
+  return false;
+}
+
+function decodePsEncodedCommand(b64: string): string | null {
+  try {
+    const clean = stripOuterQuotes(b64).trim();
+    if (!/^[A-Za-z0-9+/=]{8,}$/.test(clean)) return null;
+    const decoded = Buffer.from(clean, "base64").toString("utf16le").replace(/\0+$/, "");
+    if (!decoded || !/[\x20-\x7e]/.test(decoded)) return null;
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+/** Extracts nested shell command text or Start-Process launch command from a stage. */
+function extractNestedShellCommands(tokens: ShellToken[]): { bash: string[]; evalCode: string[]; outerRawWithoutPayload: string; consumed: boolean } {
+  const bash: string[] = [];
+  const evalCode: string[] = [];
+  const effective = skipPrefixTokens(tokens);
+  const head = effective[0];
+  if (!head) return { bash, evalCode, outerRawWithoutPayload: "", consumed: false };
+  const verb = commandVerbOf(head.value);
+  const args = effective.slice(1);
+  let consumed = false;
+  let outerTokens: ShellToken[] = [];
+
+  if (verb === "powershell" || verb === "pwsh") {
+    for (let i = 0; i < args.length; i += 1) {
+      const val = args[i]?.value.toLowerCase() ?? "";
+      if (val === "-command" || val === "-c") {
+        const rest = args.slice(i + 1);
+        if (rest.length === 1 && rest[0]) bash.push(rest[0].value);
+        else if (rest.length > 1) bash.push(rest.map((t) => t.raw).join(" "));
+        outerTokens = [head, ...args.slice(0, i + 1)];
+        consumed = rest.length > 0;
+        break;
+      }
+      if (val === "-encodedcommand" || val === "-enc" || val === "-ec") {
+        const next = args[i + 1]?.value;
+        if (next) {
+          const decoded = decodePsEncodedCommand(next);
+          if (decoded) {
+            bash.push(decoded);
+            outerTokens = [head, ...args.slice(0, i + 1)];
+            consumed = true;
+          }
+        }
+        break;
+      }
+    }
+  } else if (verb === "bash" || verb === "sh" || verb === "zsh" || verb === "dash") {
+    for (let i = 0; i < args.length; i += 1) {
+      const val = args[i]?.value ?? "";
+      if (/^-[a-z]*c$/i.test(val)) {
+        const payload = args[i + 1]?.value;
+        if (payload) {
+          bash.push(payload);
+          outerTokens = [head, ...args.slice(0, i + 1), ...args.slice(i + 2)];
+          consumed = true;
+        }
+        break;
+      }
+    }
+  } else if (verb === "cmd") {
+    for (let i = 0; i < args.length; i += 1) {
+      const val = args[i]?.value.toLowerCase() ?? "";
+      if (val === "/c" || val === "/k") {
+        const rest = args.slice(i + 1);
+        if (rest.length === 1 && rest[0]) bash.push(rest[0].value);
+        else if (rest.length > 1) bash.push(rest.map((t) => t.raw).join(" "));
+        outerTokens = [head, ...args.slice(0, i + 1)];
+        consumed = rest.length > 0;
+        break;
+      }
+    }
+  } else if (verb === "start-process" || verb === "saps" || verb === "start") {
+    let filePath = "";
+    let argList = "";
+    for (let i = 0; i < args.length; i += 1) {
+      const val = args[i]?.value.toLowerCase() ?? "";
+      if (val === "-filepath" && args[i + 1]) {
+        filePath = args[i + 1]!.value;
+        i += 1;
+      } else if ((val === "-argumentlist" || val === "-args") && args[i + 1]) {
+        const rawList = args[i + 1]!.raw;
+        // Flatten PowerShell `@('.', '--antifan-quit-request')` or `"-File scripts/antifan-restart.ps1"`
+        const stripped = rawList.replace(/^@\(/, "").replace(/\)$/, "");
+        argList = stripped
+          .split(",")
+          .map((part) => stripOuterQuotes(part.trim()))
+          .filter(Boolean)
+          .join(" ");
+        i += 1;
+      } else if (!val.startsWith("-") && !filePath) {
+        filePath = args[i]!.value;
+      }
+    }
+    if (filePath || argList) {
+      bash.push([filePath, argList].filter(Boolean).join(" "));
+      outerTokens = [head];
+      consumed = true;
+    }
+  } else if (verb === "node" || verb === "bun") {
+    const isTestRunner = args.some((t) => t.value === "--test");
+    if (!isTestRunner) {
+      for (let i = 0; i < args.length; i += 1) {
+        const val = args[i]?.value ?? "";
+        if (val === "-e" || val === "--eval" || val === "-p" || val === "--print") {
+          const code = args[i + 1]?.value;
+          if (code) {
+            evalCode.push(code);
+            outerTokens = [head, ...args.slice(0, i + 1), ...args.slice(i + 2)];
+            consumed = true;
+          }
+          break;
+        }
+      }
+    }
+  } else if (verb === "python" || verb === "python3" || verb === "py") {
+    for (let i = 0; i < args.length; i += 1) {
+      const val = args[i]?.value ?? "";
+      if (val === "-c") {
+        const code = args[i + 1]?.value;
+        if (code) {
+          evalCode.push(code);
+          outerTokens = [head, ...args.slice(0, i + 1), ...args.slice(i + 2)];
+          consumed = true;
+        }
+        break;
+      }
+    }
+  }
+  return {
+    bash,
+    evalCode,
+    outerRawWithoutPayload: outerTokens.map((t) => t.raw).join(" "),
+    consumed,
+  };
+}
+
+/**
+ * Evaluates a shell command line (`bash` / PowerShell) against the AntiFan app restart/kill policy.
+ */
+export function planAppRestartBash(
+  command: string,
+  protectedPids: ProtectedPids = { mainPids: [], daemonPids: [] },
+  depth = 0,
+): AppRestartPlan {
+  if (typeof command !== "string" || command.trim().length === 0) return ALLOW_PLAN;
+  const pidSet = protectedPidSetOf(protectedPids);
+  const masked = withoutCommitMessages(command);
+  const statements = splitSequentialStatements(masked);
+
+  const priorStatementRefs: Array<string | null> = [];
+
+  for (let sIdx = 0; sIdx < statements.length; sIdx += 1) {
+    const stmt = statements[sIdx] ?? "";
+    const stages = splitPipelineStages(stmt);
+    const hasShellSinkTail = stages.some((st, idx) => {
+      if (idx === 0) return false;
+      const head = skipPrefixTokens(tokenizeStage(st))[0];
+      return head !== undefined && PIPELINE_SHELL_SINK_VERBS.has(commandVerbOf(head.value));
+    });
+
+    for (let k = 0; k < stages.length; k += 1) {
+      const stage = stages[k] ?? "";
+      const tokens = tokenizeStage(stage);
+      const effective = skipPrefixTokens(tokens);
+      const verb = commandVerbOf(effective[0]?.value ?? "");
+      const dataOnly = isDataOnlyStage(stage, tokens);
+
+      // 1. Check command substitutions inside non-search stages (`echo "$(./scripts/antifan-restart.ps1)"`).
+      if (depth < 2 && !SEARCH_VERBS.has(verb) && verb !== "git") {
+        for (const sub of extractCommandSubstitutions(stage)) {
+          const subPlan = planAppRestartBash(sub, protectedPids, depth + 1);
+          if (subPlan.decision === "block") return subPlan;
+        }
+      }
+
+      // 2. If pipeline pipes string literals into `iex`/`powershell`/`bash`/`sh`/`cmd`, inspect their unquoted strings.
+      if (depth < 2 && hasShellSinkTail && dataOnly && (verb === "echo" || verb === "write-output" || verb === "printf")) {
+        const payload = effective
+          .slice(1)
+          .map((t) => t.value)
+          .join(" ");
+        if (payload.trim().length > 0) {
+          const pipedPlan = planAppRestartBash(payload, protectedPids, depth + 1);
+          if (pipedPlan.decision === "block") return pipedPlan;
+        }
+      }
+
+      // 3. Unwrap nested shells (`powershell -Command`, `bash -c`, `cmd /c`, `Start-Process`, `node -e`, `python -c`).
+      if (depth < 2 && !dataOnly) {
+        const nested = extractNestedShellCommands(tokens);
+        for (const subBash of nested.bash) {
+          const subPlan = planAppRestartBash(subBash, protectedPids, depth + 1);
+          if (subPlan.decision === "block") return subPlan;
+        }
+        for (const subEval of nested.evalCode) {
+          const evalPlan = planAppRestartEval(subEval, protectedPids, depth + 1);
+          if (evalPlan.decision === "block") return evalPlan;
+        }
+        if (nested.consumed) {
+          const outerText = nested.outerRawWithoutPayload;
+          if ([outerText, unquote(outerText)].some((view) => QUIT_FLAG_RE.test(view))) {
+            return blockPlan(stage, "gửi cờ quit app AntiFan (--antifan-quit-request / --antifan-force-quit-request)");
+          }
+          continue;
+        }
+      }
+
+      if (dataOnly) continue;
+
+      // 4. Group B: `--antifan-quit-request` / `--antifan-force-quit-request` (always blocked, even with -DryRun).
+      const quitCandidate = [stage, unquote(stage)].find((view) => QUIT_FLAG_RE.test(view));
+      if (quitCandidate !== undefined) {
+        return blockPlan(stage, "gửi cờ quit app AntiFan (--antifan-quit-request / --antifan-force-quit-request)");
+      }
+
+      // 5. Group A: `scripts/antifan-restart*.ps1` unless `-DryRun` or `-ReportInFlightOnly` is passed cleanly on this stage.
+      const restartHit = [stage, unquote(stage)].some((view) => RESTART_SCRIPT_RE.test(view));
+      if (restartHit && !hasValidRestartExemptFlag(tokens)) {
+        return blockPlan(stage, "chạy script restart app AntiFan mà không có -DryRun hoặc -ReportInFlightOnly");
+      }
+
+      // 6. Group C: kill/stop commands targeting electron.exe, antifan.exe, or live main/daemon PIDs.
+      if (isKillStage(stage, tokens)) {
+        const direct = findDirectKillTarget(stage, tokens, pidSet);
+        if (direct !== null) {
+          return blockPlan(stage, `dừng/kill tiến trình được bảo vệ (${direct})`);
+        }
+        if (k > 0) {
+          for (let prevStage = 0; prevStage < k; prevStage += 1) {
+            const upstreamHit = stageReferencesProtectedTarget(stages[prevStage] ?? "", pidSet);
+            if (upstreamHit !== null) {
+              return blockPlan(stmt, `pipeline kill nhắm tới ${upstreamHit}`);
+            }
+          }
+        }
+        if (killStageUsesDynamicTarget(stage, tokens)) {
+          for (const prevRef of priorStatementRefs) {
+            if (prevRef !== null) {
+              return blockPlan(stmt, `lệnh kill dùng biến liên quan tới ${prevRef}`);
+            }
+          }
+        }
+      }
+    }
+
+    priorStatementRefs.push(stageReferencesProtectedTarget(stmt, pidSet));
+  }
+
+  return ALLOW_PLAN;
+}
+
+const EVAL_SUBPROCESS_RE =
+  /subprocess|os\.(?:system|popen|exec|spawn)|child_process|Bun\.(?:\$|spawn)|Deno\.(?:run|Command)|shelljs|\$`|\bspawn\w*\s*\(|(?<![.\w$])exec\w*\s*\(|\.exec(?:Sync|File|FileSync|a)\s*\(|(?<![\w.$])sh\s*(?:\(|`)|\.bash\s*\(|\[\s*["']bash["']\s*\]\s*\(|(?:^|\n)\s*[!%]/;
+
+function extractBalancedCallArgs(code: string, openParenIdx: number): string {
+  let depth = 1;
+  let quote: '"' | "'" | "`" | null = null;
+  let i = openParenIdx + 1;
+  while (i < code.length && depth > 0) {
+    const ch = code.charAt(i);
+    if (quote !== null) {
+      if (ch === "\\" && quote !== "'") {
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "(") depth += 1;
+    else if (ch === ")") depth -= 1;
+    i += 1;
+  }
+  return depth === 0 ? code.slice(openParenIdx + 1, i - 1) : code.slice(openParenIdx + 1);
+}
+
+function collectStringLiterals(snippet: string): string[] {
+  const literals: string[] = [];
+  const re = /"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`((?:[^`\\]|\\.)*)`/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(snippet)) !== null) {
+    const val = match[1] ?? match[2] ?? match[3] ?? "";
+    if (val.length > 0) literals.push(val);
+  }
+  return literals;
+}
+
+function extractBalancedBrackets(text: string): string {
+  let depth = 0;
+  let quote: '"' | "'" | "`" | null = null;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text.charAt(i);
+    if (quote !== null) {
+      if (ch === "\\" && quote !== "'") {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "[") depth += 1;
+    else if (ch === "]") {
+      depth -= 1;
+      if (depth === 0) return text.slice(0, i + 1);
+    }
+  }
+  return text;
+}
+
+function formatEvalSinkCommand(argsText: string, strVars: Map<string, string>): string | null {
+  const trimmed = argsText.trim();
+  if (/^[A-Za-z_]\w*$/.test(trimmed)) {
+    return strVars.get(trimmed) ?? null;
+  }
+  const quoteArg = (lit: string): string =>
+    /[\s"'`;|&$(){}]/.test(lit) ? `"${lit.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"` : lit;
+
+  const cmdProp = /(?:^|[,{\s])["']?command["']?\s*[:=]\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`((?:[^`\\]|\\.)*)`)/i.exec(trimmed);
+  if (cmdProp) {
+    return cmdProp[1] ?? cmdProp[2] ?? cmdProp[3] ?? null;
+  }
+  if (trimmed.startsWith("[")) {
+    const argvLiterals = collectStringLiterals(extractBalancedBrackets(trimmed));
+    return argvLiterals.length > 0 ? argvLiterals.map(quoteArg).join(" ") : null;
+  }
+  const bracketAt = trimmed.indexOf("[");
+  if (bracketAt > 0) {
+    const headLiterals = collectStringLiterals(trimmed.slice(0, bracketAt));
+    const argvLiterals = collectStringLiterals(extractBalancedBrackets(trimmed.slice(bracketAt)));
+    const all = [...headLiterals, ...argvLiterals];
+    if (all.length > 0) return all.map(quoteArg).join(" ");
+  }
+  const literals = collectStringLiterals(argsText);
+  if (literals.length === 0) return null;
+  return literals[0] ?? null;
+}
+
+/**
+ * Evaluates an `eval` cell (`js` or `python`) or inline script (`node -e` / `python -c`).
+ */
+export function planAppRestartEval(
+  code: string,
+  protectedPids: ProtectedPids = { mainPids: [], daemonPids: [] },
+  depth = 0,
+): AppRestartPlan {
+  if (typeof code !== "string" || code.trim().length === 0) return ALLOW_PLAN;
+  const pidSet = protectedPidSetOf(protectedPids);
+
+  // Track simple integer assignments (`const pid = 15936`, `pid = 14644`) and string vars (`cmd = "..."`)
+  const numVars = new Map<string, number>();
+  const strVars = new Map<string, string>();
+  for (const m of code.matchAll(/(?:^|[;\n])\s*(?:(?:const|let|var)\s+)?([A-Za-z_]\w*)\s*=\s*(\d+)\b/g)) {
+    if (m[1] && m[2]) numVars.set(m[1], Number(m[2]));
+  }
+  for (const m of code.matchAll(/(?:^|[;\n])\s*(?:(?:const|let|var)\s+)?([A-Za-z_]\w*)\s*=\s*(?:"([^"\n]*)"|'([^'\n]*)')/g)) {
+    const val = m[2] ?? m[3];
+    if (m[1] && val) strVars.set(m[1], val);
+  }
+
+  // 1. Direct `process.kill(pid[, sig])` or `os.kill(pid, sig)`
+  for (const m of code.matchAll(/\b(?:process|os)\s*\.\s*kill\s*\(/g)) {
+    const openIdx = (m.index ?? 0) + m[0].length - 1;
+    const rawArgs = extractBalancedCallArgs(code, openIdx);
+    const parts = rawArgs.split(",").map((s) => s.trim()).filter(Boolean);
+    const pidArg = parts[0] ?? "";
+    const sigArg = parts[1];
+    // Signal 0 is a liveness probe, never a kill.
+    if (sigArg === "0") continue;
+    let resolvedPid: number | null = null;
+    if (/^\d+$/.test(pidArg)) resolvedPid = Number(pidArg);
+    else if (numVars.has(pidArg)) resolvedPid = numVars.get(pidArg) ?? null;
+
+    if (resolvedPid !== null && pidSet.has(resolvedPid)) {
+      return blockPlan(m[0] + rawArgs + ")", `kill trực tiếp PID được bảo vệ (${resolvedPid})`);
+    }
+    if (resolvedPid === null && stageReferencesProtectedTarget(code, pidSet) !== null) {
+      return blockPlan(m[0] + rawArgs + ")", "kill động khi code tham chiếu tới AntiFan / daemon-host");
+    }
+  }
+
+  if (!EVAL_SUBPROCESS_RE.test(code)) return ALLOW_PLAN;
+
+  const candidates: string[] = [];
+
+  // IPython bang/magic lines (`!taskkill ...`)
+  for (const m of code.matchAll(/(?:^|\n)\s*[!%]([^\n]+)/g)) {
+    if (m[1]) candidates.push(m[1].trim());
+  }
+  // Tagged template literals (`Bun.$`...``, `sh`...``)
+  for (const m of code.matchAll(/(?:Bun\s*\.\s*\$|(?<![\w.$])sh)\s*`([^`]+)`/g)) {
+    if (m[1]) candidates.push(m[1]);
+  }
+  // Process-spawning function calls
+  const callSinkRe =
+    /\b(?:os\s*\.\s*(?:system|popen|exec\w*|spawn\w*)|subprocess\s*\.\s*(?:run|call|check_call|check_output|Popen|getoutput|getstatusoutput)|Bun\s*\.\s*spawn(?:Sync)?|Deno\s*\.\s*(?:run|Command)|execFileSync|execFile|execSync|exec|spawnSync|spawn|sh|tool\s*\.\s*bash)\s*\(/g;
+  for (const m of code.matchAll(callSinkRe)) {
+    const openIdx = (m.index ?? 0) + m[0].length - 1;
+    const argsText = extractBalancedCallArgs(code, openIdx);
+    const cmd = formatEvalSinkCommand(argsText, strVars);
+    if (cmd !== null) candidates.push(cmd);
+  }
+
+  for (const cmd of candidates) {
+    const plan = planAppRestartBash(cmd, protectedPids, depth + 1);
+    if (plan.decision === "block") return plan;
+  }
+
+  return ALLOW_PLAN;
+}
+
+/**
+ * Top-level policy entrypoint for OMP `tool_call` hooks (`bash` and `eval`).
+ */
+export function planAppRestartToolCall(
+  tool: unknown,
+  input: Record<string, unknown> | undefined,
+  protectedPids: ProtectedPids = { mainPids: [], daemonPids: [] },
+): AppRestartPlan {
+  try {
+    const name = typeof tool === "string" ? tool.trim().toLowerCase() : "";
+    if (name === "bash") {
+      const cmd = typeof input?.command === "string" ? input.command : "";
+      return planAppRestartBash(cmd, protectedPids);
+    }
+    if (name === "eval") {
+      const code = typeof input?.code === "string" ? input.code : "";
+      return planAppRestartEval(code, protectedPids);
+    }
+    return ALLOW_PLAN;
+  } catch {
+    return ALLOW_PLAN;
+  }
+}

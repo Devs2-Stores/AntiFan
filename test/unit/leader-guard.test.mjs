@@ -21,7 +21,7 @@ const CLI = path.join(REPO, "scripts", "leader", "leader-job.mjs");
 
 // The hook imports its siblings by extensionless relative specifier, which Node's ESM
 // resolver rejects: copy the unit into a temp tree as .mts with the specifiers rewritten.
-const UNIT = ["edit-mode", "theme-paths", "edit-guard-policy", "theme-push-policy", "run-state", "leader-guard"];
+const UNIT = ["edit-mode", "theme-paths", "edit-guard-policy", "theme-push-policy", "app-restart-policy", "run-state", "leader-guard"];
 const TEMP = fs.mkdtempSync(path.join(os.tmpdir(), "leader-guard-"));
 const SPECIFIER_RE = new RegExp(`from "\\./(${UNIT.join("|")})"`, "g");
 for (const name of UNIT) {

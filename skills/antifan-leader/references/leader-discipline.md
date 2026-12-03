@@ -17,6 +17,7 @@ Read before dispatching work and again before reporting a result to the user. `L
 - **Long jobs**: start the command in a worker shell, `terminal.wait` on its done pattern / exit, then run the next step and report.
 
 ## 4. Never
+- Quit, restart, or kill the running AntiFan Electron app or `daemon-host` (or instruct a worker to run `scripts/antifan-restart*.ps1` without `-DryRun`/`-ReportInFlightOnly`, pass `--antifan-quit-request`/`--antifan-force-quit-request`, or `Stop-Process`/`taskkill`/`kill` `electron.exe` or main/daemon PIDs) without the owner's explicit approval in the conversation (03/12/2026; enforced by `REFUSED_APP_RESTART`). If a change requires restarting AntiFan to take effect, stop and report `stop: destructive` / `NEEDS_INPUT` ("cần restart app AntiFan để áp dụng").
 - Touch feedback rows whose `host` is not `Taiz` (comment, Stage, Deadline, Tags, Priority, delete) — they belong to Lâm, Quốc and others.
 - Push a live theme yourself, or publish a theme, force-push, or delete data without the user's answer. A push to the worker's bound theme (live or copy alike) is typed by the worker itself and needs no approval (§5.5); you never type it.
 - Re-dispatch a command a worker reported as `REFUSED_THEME_*` unchanged (the edit-guard hook refused it in the worker terminal, or a worker's `terminal.write` was refused with `POLICY_DENIED` + `REFUSED_THEME_*`: unverified login or binding, foreign theme id, `--force` or `--prune`, chained line, `hrv theme dev` on the live theme, Shopify write, publish/delete, complex command shape). It is NEEDS_INPUT, and a worker-side path inside §8 and the bound theme is your decision: the one plain line the refusal asks for (split a chained or wrapped line, add `--nodelete`, `--only` or `--ignore config/settings_data.json`), the `# LOGIN` block `LJ dispatch --cwd` attaches for a dead token, one of the four §8 forms you approve (§5.13), or a recycled worker whose hook is older than the installed one (§5.16). Only when no such path exists, because the task needs the refused action itself, does it go to the owner, once: `--force`/`--prune`, publish/delete, `hrv theme dev` on the live theme → `stop: destructive`; a foreign theme id, a Shopify write → `stop: scope`; a login the `# LOGIN` block cannot do → `stop: prereq`. A push to the bound theme is no longer refused for being live (§5.5), so a refusal there names a login, binding, scope or line-shape problem.
@@ -34,7 +35,7 @@ Read before dispatching work and again before reporting a result to the user. `L
 
 ## 4b. Decide, don't ask (ak-atoz gate 3) and the NEEDS_INPUT allowlist
 Owner Tài, 29/11/2026: "Bạn là leader mà, tự quyết những gì tốt nhất tới khi hoàn thành mục tiêu của tôi chứ?". Every decision inside the owner's brief is yours, a worker's NEEDS_INPUT included: pick the safest option, state it with a one-line reason, keep going, and list every such decision in the final report; a hard fork goes to `kongming`. Stop and ask the owner only on one of these conditions, named on its own line `stop: <class>` in the question (leader-guard refuses an `ask`, or a turn that ends with a question, without one: `REFUSED_LEADER_ASK_REVERSIBLE`):
-- `destructive`: delete, publish, `--force`/`--prune`, a watcher on a live theme, production data or any other irreversible action the brief did not name.
+- `destructive`: delete, publish, `--force`/`--prune`, a watcher on a live theme, restarting/quitting/killing the running AntiFan app or `daemon-host`, production data or any other irreversible action the brief did not name.
 - `scope`: changing a Done-means item; leaving the brief's scope, repository, issue or bound theme (another theme id, an action in the owner's own accounts: Partners, billing, Cloudflare, Shopify admin); an action `E:/Work/AGENTS.md` §1.E gates that the brief does not approve.
 - `money`: spending money or sending a message on the owner's behalf.
 - `unexplained`: a failure still unexplained after a worker's diagnosis and `kongming`.
@@ -50,7 +51,7 @@ Allowlist categories:
 - Scope reduction: take the smaller listed change, skip an optional extra, leave an out-of-scope finding as a note in the report.
 - Verification choice: re-measure, rerun a test file or the suite, widen the check, or accept a listed fallback when it is not a weaker safety check.
 - Retry versus Pending for a non-destructive step the worker could not finish, when both options are listed.
-- A dev server, watcher or test runner the worker itself started (not the owner's, not a `pm2` service): restart or stop it.
+- A dev server, watcher or test runner the worker itself started (not the owner's, not a `pm2` service, and NEVER the running AntiFan app, `electron.exe`, or `daemon-host`): restart or stop it.
 - The model and effort a worker runs on (never `9router/cc/*`; the paid `aibox/qwen3.8-flash` only with `--reason`; SKILL.md "Worker model and effort").
 - Closing a worker whose round is finished and recorded (§5.7).
 - A theme mismatch: answer with the theme bound in the worker's `.haravan-cli_local.json`, never another id.

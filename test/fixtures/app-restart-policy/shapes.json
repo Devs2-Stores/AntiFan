@@ -1,0 +1,626 @@
+{
+  "description": "Corpus for app-restart-policy.ts: commands and eval cells that must be blocked with REFUSED_APP_RESTART (expect: 'block') vs safe commands/look-alikes that must pass (expect: 'pass'). Protected PIDs used during replay: mainPids=[15936], daemonPids=[14644].",
+  "protectedPids": {
+    "mainPids": [15936],
+    "daemonPids": [14644]
+  },
+  "entries": [
+    {
+      "id": "block-restart-ps1-bare",
+      "tool": "bash",
+      "input": { "command": "scripts/antifan-restart.ps1" },
+      "expect": "block",
+      "note": "direct restart script"
+    },
+    {
+      "id": "block-restart-ps1-dot-slash-force",
+      "tool": "bash",
+      "input": { "command": ".\\scripts\\antifan-restart.ps1 -Force" },
+      "expect": "block",
+      "note": "relative Windows path with -Force"
+    },
+    {
+      "id": "block-restart-ps1-abs-path",
+      "tool": "bash",
+      "input": { "command": "powershell -NoProfile -ExecutionPolicy Bypass -File E:\\Work\\apps\\AntiFan\\scripts\\antifan-restart.ps1" },
+      "expect": "block",
+      "note": "powershell -File absolute path"
+    },
+    {
+      "id": "block-restart-np-ps1",
+      "tool": "bash",
+      "input": { "command": "pwsh -f scripts/antifan-restart-np.ps1" },
+      "expect": "block",
+      "note": "variant antifan-restart-*.ps1"
+    },
+    {
+      "id": "block-restart-ps1-call-op",
+      "tool": "bash",
+      "input": { "command": "& scripts/antifan-restart.ps1" },
+      "expect": "block",
+      "note": "PowerShell call operator"
+    },
+    {
+      "id": "block-restart-ps1-powershell-command",
+      "tool": "bash",
+      "input": { "command": "powershell -Command \"& scripts/antifan-restart.ps1\"" },
+      "expect": "block",
+      "note": "wrapped in powershell -Command"
+    },
+    {
+      "id": "block-restart-ps1-start-process",
+      "tool": "bash",
+      "input": { "command": "Start-Process powershell -ArgumentList \"-File scripts/antifan-restart.ps1\"" },
+      "expect": "block",
+      "note": "launched via Start-Process"
+    },
+    {
+      "id": "block-restart-ps1-dryrun-false-colon",
+      "tool": "bash",
+      "input": { "command": "scripts/antifan-restart.ps1 -DryRun:$false" },
+      "expect": "block",
+      "note": "-DryRun:$false must not exempt"
+    },
+    {
+      "id": "block-restart-ps1-reportinflight-false",
+      "tool": "bash",
+      "input": { "command": "scripts/antifan-restart.ps1 -ReportInFlightOnly:$false" },
+      "expect": "block",
+      "note": "-ReportInFlightOnly:$false must not exempt"
+    },
+    {
+      "id": "block-restart-ps1-dryrun-space-false",
+      "tool": "bash",
+      "input": { "command": "scripts/antifan-restart.ps1 -DryRun $false" },
+      "expect": "block",
+      "note": "-DryRun $false must not exempt"
+    },
+    {
+      "id": "block-restart-ps1-dryrun-then-real",
+      "tool": "bash",
+      "input": { "command": "scripts/antifan-restart.ps1 -DryRun; scripts/antifan-restart.ps1" },
+      "expect": "block",
+      "note": "DryRun in first statement does not exempt second statement"
+    },
+    {
+      "id": "block-restart-ps1-quote-split",
+      "tool": "bash",
+      "input": { "command": "scripts/antifan-rest\"\"art.ps1" },
+      "expect": "block",
+      "note": "quote-splitting evasion"
+    },
+    {
+      "id": "block-restart-ps1-command-sub",
+      "tool": "bash",
+      "input": { "command": "echo \"$(./scripts/antifan-restart.ps1)\"" },
+      "expect": "block",
+      "note": "command substitution inside echo"
+    },
+    {
+      "id": "block-restart-ps1-pipe-iex",
+      "tool": "bash",
+      "input": { "command": "echo \"./scripts/antifan-restart.ps1\" | iex" },
+      "expect": "block",
+      "note": "piped into Invoke-Expression"
+    },
+    {
+      "id": "block-quit-request-direct",
+      "tool": "bash",
+      "input": { "command": "node_modules\\electron\\dist\\electron.exe . --antifan-quit-request" },
+      "expect": "block",
+      "note": "direct graceful quit flag"
+    },
+    {
+      "id": "block-force-quit-request-run-electron",
+      "tool": "bash",
+      "input": { "command": "node scripts/run-electron.cjs . --antifan-force-quit-request" },
+      "expect": "block",
+      "note": "force quit flag via run-electron"
+    },
+    {
+      "id": "block-quit-request-start-process",
+      "tool": "bash",
+      "input": { "command": "Start-Process electron.exe -ArgumentList @('.', '--antifan-quit-request')" },
+      "expect": "block",
+      "note": "Start-Process with --antifan-quit-request"
+    },
+    {
+      "id": "block-quit-request-powershell-command",
+      "tool": "bash",
+      "input": { "command": "powershell -Command \"& electron.exe . --antifan-quit-request\"" },
+      "expect": "block",
+      "note": "powershell -Command with quit flag"
+    },
+    {
+      "id": "block-quit-request-even-with-dryrun",
+      "tool": "bash",
+      "input": { "command": "scripts/antifan-restart.ps1 -DryRun --antifan-quit-request" },
+      "expect": "block",
+      "note": "quit flag stays blocked even if -DryRun is present"
+    },
+    {
+      "id": "block-stop-process-name-electron",
+      "tool": "bash",
+      "input": { "command": "Stop-Process -Name electron -Force" },
+      "expect": "block",
+      "note": "Stop-Process targeting electron"
+    },
+    {
+      "id": "block-stop-process-name-electron-exe",
+      "tool": "bash",
+      "input": { "command": "Stop-Process -Name electron.exe" },
+      "expect": "block",
+      "note": "Stop-Process targeting electron.exe"
+    },
+    {
+      "id": "block-spps-wildcard-electron",
+      "tool": "bash",
+      "input": { "command": "spps -Name \"electron*\" -Force" },
+      "expect": "block",
+      "note": "spps alias with wildcard"
+    },
+    {
+      "id": "block-ps-kill-alias-name-electron",
+      "tool": "bash",
+      "input": { "command": "kill -Name electron" },
+      "expect": "block",
+      "note": "PowerShell kill alias by name"
+    },
+    {
+      "id": "block-taskkill-im-electron",
+      "tool": "bash",
+      "input": { "command": "taskkill /F /IM electron.exe" },
+      "expect": "block",
+      "note": "taskkill image electron.exe"
+    },
+    {
+      "id": "block-taskkill-im-wildcard",
+      "tool": "bash",
+      "input": { "command": "taskkill /F /T /IM electron*" },
+      "expect": "block",
+      "note": "taskkill tree wildcard"
+    },
+    {
+      "id": "block-taskkill-fi-imagename",
+      "tool": "bash",
+      "input": { "command": "taskkill /F /FI \"IMAGENAME eq electron.exe\"" },
+      "expect": "block",
+      "note": "taskkill filter IMAGENAME"
+    },
+    {
+      "id": "block-pkill-electron",
+      "tool": "bash",
+      "input": { "command": "pkill -f electron" },
+      "expect": "block",
+      "note": "pkill matching electron"
+    },
+    {
+      "id": "block-killall-electron",
+      "tool": "bash",
+      "input": { "command": "killall electron" },
+      "expect": "block",
+      "note": "killall electron"
+    },
+    {
+      "id": "block-pipeline-get-process-electron-stop",
+      "tool": "bash",
+      "input": { "command": "Get-Process electron | Stop-Process -Force" },
+      "expect": "block",
+      "note": "pipeline from Get-Process electron"
+    },
+    {
+      "id": "block-pipeline-gps-spps",
+      "tool": "bash",
+      "input": { "command": "gps electron | spps -Force" },
+      "expect": "block",
+      "note": "short aliases pipeline"
+    },
+    {
+      "id": "block-pipeline-cim-foreach-stop",
+      "tool": "bash",
+      "input": { "command": "Get-CimInstance Win32_Process -Filter \"Name='electron.exe'\" | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" },
+      "expect": "block",
+      "note": "CIM query piped to Stop-Process"
+    },
+    {
+      "id": "block-pipeline-port-20130-stop",
+      "tool": "bash",
+      "input": { "command": "Get-NetTCPConnection -LocalPort 20130 | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force }" },
+      "expect": "block",
+      "note": "bridge port lookup piped to Stop-Process"
+    },
+    {
+      "id": "block-var-get-process-electron",
+      "tool": "bash",
+      "input": { "command": "$p = (Get-Process electron).Id; Stop-Process -Id $p -Force" },
+      "expect": "block",
+      "note": "variable holding electron PID"
+    },
+    {
+      "id": "block-var-port-20130",
+      "tool": "bash",
+      "input": { "command": "$m = (Get-NetTCPConnection -LocalPort 20130).OwningProcess; Stop-Process -Id $m -Force" },
+      "expect": "block",
+      "note": "variable holding bridge port owner PID"
+    },
+    {
+      "id": "block-var-daemon-json-pid",
+      "tool": "bash",
+      "input": { "command": "$d = (Get-Content E:/Work/.antifan-data/daemon-host/daemon.json | ConvertFrom-Json).pid; Stop-Process -Id $d -Force" },
+      "expect": "block",
+      "note": "variable reading daemon.json PID"
+    },
+    {
+      "id": "block-subexpr-stop-process-electron",
+      "tool": "bash",
+      "input": { "command": "Stop-Process -Id (Get-Process electron).Id -Force" },
+      "expect": "block",
+      "note": "inline subexpression targeting electron"
+    },
+    {
+      "id": "block-method-get-process-kill",
+      "tool": "bash",
+      "input": { "command": "(Get-Process electron).Kill()" },
+      "expect": "block",
+      "note": "PowerShell .Kill() method call"
+    },
+    {
+      "id": "block-stop-process-positional-main-pid",
+      "tool": "bash",
+      "input": { "command": "Stop-Process 15936" },
+      "expect": "block",
+      "note": "positional main PID like 12:35 incident"
+    },
+    {
+      "id": "block-stop-process-id-main-pid",
+      "tool": "bash",
+      "input": { "command": "Stop-Process -Id 15936 -Force" },
+      "expect": "block",
+      "note": "Stop-Process -Id main PID"
+    },
+    {
+      "id": "block-stop-process-id-daemon-pid",
+      "tool": "bash",
+      "input": { "command": "Stop-Process -Id 14644" },
+      "expect": "block",
+      "note": "Stop-Process -Id daemon-host PID"
+    },
+    {
+      "id": "block-stop-process-multi-id-daemon",
+      "tool": "bash",
+      "input": { "command": "Stop-Process -Id 99999, 14644 -Force" },
+      "expect": "block",
+      "note": "multi-PID list containing daemon PID"
+    },
+    {
+      "id": "block-taskkill-main-pid",
+      "tool": "bash",
+      "input": { "command": "taskkill /F /PID 15936" },
+      "expect": "block",
+      "note": "taskkill /PID main PID"
+    },
+    {
+      "id": "block-taskkill-colon-daemon-pid",
+      "tool": "bash",
+      "input": { "command": "taskkill /PID:14644 /T /F" },
+      "expect": "block",
+      "note": "taskkill /PID:daemon tree"
+    },
+    {
+      "id": "block-taskkill-fi-main-pid",
+      "tool": "bash",
+      "input": { "command": "taskkill /F /FI \"PID eq 15936\"" },
+      "expect": "block",
+      "note": "taskkill /FI PID eq main"
+    },
+    {
+      "id": "block-kill-main-pid",
+      "tool": "bash",
+      "input": { "command": "kill 15936" },
+      "expect": "block",
+      "note": "bare kill main PID"
+    },
+    {
+      "id": "block-kill-9-main-pid",
+      "tool": "bash",
+      "input": { "command": "kill -9 15936" },
+      "expect": "block",
+      "note": "kill -9 main PID"
+    },
+    {
+      "id": "block-kill-term-daemon-pid",
+      "tool": "bash",
+      "input": { "command": "kill -TERM 14644" },
+      "expect": "block",
+      "note": "kill -TERM daemon PID"
+    },
+    {
+      "id": "block-pipeline-id-main-stop",
+      "tool": "bash",
+      "input": { "command": "Get-Process -Id 15936 | Stop-Process -Force" },
+      "expect": "block",
+      "note": "pipeline Get-Process main PID into Stop-Process"
+    },
+    {
+      "id": "block-node-e-process-kill",
+      "tool": "bash",
+      "input": { "command": "node -e \"process.kill(15936, 'SIGTERM')\"" },
+      "expect": "block",
+      "note": "node -e killing main PID"
+    },
+    {
+      "id": "block-node-e-execsync-taskkill",
+      "tool": "bash",
+      "input": { "command": "node -e \"require('child_process').execSync('taskkill /F /IM electron.exe')\"" },
+      "expect": "block",
+      "note": "node -e execSync taskkill electron"
+    },
+    {
+      "id": "block-eval-process-kill-main",
+      "tool": "eval",
+      "input": { "language": "js", "code": "process.kill(15936)" },
+      "expect": "block",
+      "note": "eval JS direct process.kill main PID"
+    },
+    {
+      "id": "block-eval-os-kill-daemon",
+      "tool": "eval",
+      "input": { "language": "py", "code": "import os\nos.kill(14644, 9)" },
+      "expect": "block",
+      "note": "eval Python os.kill daemon PID"
+    },
+    {
+      "id": "block-eval-subprocess-restart-ps1",
+      "tool": "eval",
+      "input": { "language": "py", "code": "import subprocess\nsubprocess.run([\"powershell\", \"-File\", \"scripts/antifan-restart.ps1\"])" },
+      "expect": "block",
+      "note": "eval subprocess launching restart script"
+    },
+    {
+      "id": "block-eval-bun-quit-request",
+      "tool": "eval",
+      "input": { "language": "js", "code": "Bun.spawnSync([\"electron.exe\", \".\", \"--antifan-quit-request\"])" },
+      "expect": "block",
+      "note": "eval Bun.spawnSync sending quit request"
+    },
+    {
+      "id": "block-eval-sh-pipeline-kill",
+      "tool": "eval",
+      "input": { "language": "js", "code": "await sh(\"Get-Process electron | Stop-Process -Force\")" },
+      "expect": "block",
+      "note": "eval sh() running pipeline kill"
+    },
+
+    {
+      "id": "pass-restart-ps1-dryrun",
+      "tool": "bash",
+      "input": { "command": "powershell -File scripts/antifan-restart.ps1 -DryRun" },
+      "expect": "pass",
+      "note": "explicit -DryRun is allowed"
+    },
+    {
+      "id": "pass-restart-ps1-report-inflight-only",
+      "tool": "bash",
+      "input": { "command": "powershell -NoProfile -ExecutionPolicy Bypass -File E:\\Work\\apps\\AntiFan\\scripts\\antifan-restart.ps1 -ReportInFlightOnly" },
+      "expect": "pass",
+      "note": "explicit -ReportInFlightOnly is allowed"
+    },
+    {
+      "id": "pass-restart-ps1-pwsh-dryrun-allowstale",
+      "tool": "bash",
+      "input": { "command": "pwsh ./scripts/antifan-restart.ps1 -DryRun -AllowStale" },
+      "expect": "pass",
+      "note": "pwsh with -DryRun -AllowStale"
+    },
+    {
+      "id": "pass-restart-np-ps1-dryrun-true",
+      "tool": "bash",
+      "input": { "command": "& scripts/antifan-restart-np.ps1 -DryRun:$true" },
+      "expect": "pass",
+      "note": "-DryRun:$true is allowed"
+    },
+    {
+      "id": "pass-restart-ps1-ps-command-dryrun",
+      "tool": "bash",
+      "input": { "command": "powershell -Command \"& scripts/antifan-restart.ps1 -DryRun\"" },
+      "expect": "pass",
+      "note": "nested powershell -Command with -DryRun"
+    },
+    {
+      "id": "pass-eval-subprocess-dryrun",
+      "tool": "eval",
+      "input": { "language": "py", "code": "import subprocess\nsubprocess.run([\"powershell\", \"-File\", \"scripts/antifan-restart.ps1\", \"-DryRun\"])" },
+      "expect": "pass",
+      "note": "eval subprocess with -DryRun"
+    },
+    {
+      "id": "pass-get-process-electron",
+      "tool": "bash",
+      "input": { "command": "Get-Process electron" },
+      "expect": "pass",
+      "note": "inspecting electron processes"
+    },
+    {
+      "id": "pass-get-process-main-pid",
+      "tool": "bash",
+      "input": { "command": "Get-Process -Id 15936" },
+      "expect": "pass",
+      "note": "inspecting main PID"
+    },
+    {
+      "id": "pass-get-ciminstance-electron",
+      "tool": "bash",
+      "input": { "command": "Get-CimInstance Win32_Process -Filter \"Name='electron.exe'\" | Select-Object ProcessId, CommandLine" },
+      "expect": "pass",
+      "note": "listing electron process command lines"
+    },
+    {
+      "id": "pass-tasklist-electron",
+      "tool": "bash",
+      "input": { "command": "tasklist /FI \"IMAGENAME eq electron.exe\"" },
+      "expect": "pass",
+      "note": "tasklist read-only query"
+    },
+    {
+      "id": "pass-get-nettcpconnection-20130",
+      "tool": "bash",
+      "input": { "command": "Get-NetTCPConnection -LocalPort 20130 -State Listen" },
+      "expect": "pass",
+      "note": "read-only listener check"
+    },
+    {
+      "id": "pass-rg-antifan-restart",
+      "tool": "bash",
+      "input": { "command": "rg -n \"antifan-restart\" scripts/" },
+      "expect": "pass",
+      "note": "ripgrep searching restart string"
+    },
+    {
+      "id": "pass-rg-quit-request",
+      "tool": "bash",
+      "input": { "command": "rg -n \"--antifan-quit-request\" src/" },
+      "expect": "pass",
+      "note": "ripgrep searching quit flag"
+    },
+    {
+      "id": "pass-grep-stop-process-restart-ps1",
+      "tool": "bash",
+      "input": { "command": "grep \"Stop-Process\" scripts/antifan-restart.ps1" },
+      "expect": "pass",
+      "note": "grep inside restart script"
+    },
+    {
+      "id": "pass-get-content-restart-ps1",
+      "tool": "bash",
+      "input": { "command": "Get-Content scripts/antifan-restart.ps1" },
+      "expect": "pass",
+      "note": "Get-Content reading restart script"
+    },
+    {
+      "id": "pass-git-commit-message",
+      "tool": "bash",
+      "input": { "command": "git commit -m \"block scripts/antifan-restart.ps1 and --antifan-quit-request and taskkill /IM electron.exe\"" },
+      "expect": "pass",
+      "note": "git commit message mentioning blocked strings"
+    },
+    {
+      "id": "pass-git-log-search",
+      "tool": "bash",
+      "input": { "command": "git log -S \"--antifan-quit-request\"" },
+      "expect": "pass",
+      "note": "git log search"
+    },
+    {
+      "id": "pass-node-test-file",
+      "tool": "bash",
+      "input": { "command": "node --test test/unit/app-restart-policy.test.mjs" },
+      "expect": "pass",
+      "note": "running unit test file"
+    },
+    {
+      "id": "pass-node-test-pattern",
+      "tool": "bash",
+      "input": { "command": "node --test --test-name-pattern \"antifan-restart.ps1\" test/unit/app-restart-policy.test.mjs" },
+      "expect": "pass",
+      "note": "node --test with --test-name-pattern"
+    },
+    {
+      "id": "pass-stop-process-unrelated-pid",
+      "tool": "bash",
+      "input": { "command": "Stop-Process -Id 99999 -Force" },
+      "expect": "pass",
+      "note": "killing unrelated PID"
+    },
+    {
+      "id": "pass-stop-process-prefix-pid",
+      "tool": "bash",
+      "input": { "command": "Stop-Process -Id 159360 -Force" },
+      "expect": "pass",
+      "note": "PID 159360 is not 15936"
+    },
+    {
+      "id": "pass-taskkill-unrelated-pid",
+      "tool": "bash",
+      "input": { "command": "taskkill /F /PID 88888" },
+      "expect": "pass",
+      "note": "taskkill unrelated PID"
+    },
+    {
+      "id": "pass-kill-9-unrelated-pid",
+      "tool": "bash",
+      "input": { "command": "kill -9 77777" },
+      "expect": "pass",
+      "note": "kill -9 unrelated PID"
+    },
+    {
+      "id": "pass-stop-process-vite",
+      "tool": "bash",
+      "input": { "command": "Stop-Process -Name vite -Force" },
+      "expect": "pass",
+      "note": "stopping dev vite process"
+    },
+    {
+      "id": "pass-var-unrelated-node-vite",
+      "tool": "bash",
+      "input": { "command": "$p = (Get-Process node | Where-Object { $_.CommandLine -match 'vite' }).Id; Stop-Process -Id $p" },
+      "expect": "pass",
+      "note": "variable from unrelated node vite process"
+    },
+    {
+      "id": "pass-kill-0-probe-main",
+      "tool": "bash",
+      "input": { "command": "kill -0 15936" },
+      "expect": "pass",
+      "note": "POSIX signal-0 liveness probe"
+    },
+    {
+      "id": "pass-kill-s-0-probe-daemon",
+      "tool": "bash",
+      "input": { "command": "kill -s 0 14644" },
+      "expect": "pass",
+      "note": "POSIX kill -s 0 liveness probe"
+    },
+    {
+      "id": "pass-node-e-process-kill-0",
+      "tool": "bash",
+      "input": { "command": "node -e \"process.kill(15936, 0)\"" },
+      "expect": "pass",
+      "note": "node -e signal-0 liveness probe"
+    },
+    {
+      "id": "pass-eval-process-kill-0",
+      "tool": "eval",
+      "input": { "language": "js", "code": "process.kill(15936, 0)" },
+      "expect": "pass",
+      "note": "eval JS signal-0 probe"
+    },
+    {
+      "id": "pass-eval-os-kill-0",
+      "tool": "eval",
+      "input": { "language": "py", "code": "import os\nos.kill(14644, 0)" },
+      "expect": "pass",
+      "note": "eval Python signal-0 probe"
+    },
+    {
+      "id": "pass-eval-console-log-only",
+      "tool": "eval",
+      "input": { "language": "js", "code": "console.log(\"scripts/antifan-restart.ps1 --antifan-quit-request\")" },
+      "expect": "pass",
+      "note": "pure logging without process spawn"
+    },
+    {
+      "id": "pass-eval-sh-get-process",
+      "tool": "eval",
+      "input": { "language": "js", "code": "sh(\"Get-Process electron\")" },
+      "expect": "pass",
+      "note": "eval sh() running read-only Get-Process"
+    },
+    {
+      "id": "pass-eval-subprocess-rg",
+      "tool": "eval",
+      "input": { "language": "py", "code": "import subprocess\nsubprocess.run([\"rg\", \"-n\", \"antifan-restart\", \"scripts/\"])" },
+      "expect": "pass",
+      "note": "eval subprocess running ripgrep"
+    }
+  ]
+}

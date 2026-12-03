@@ -28,6 +28,10 @@
  * shape the rules cannot read (wrapper, subshell, quoted CLI word; `REFUSED_THEME_COMPLEX`). The decision
  * is `gateThemeLine` in `theme-draft-probe.ts`, shared with the Manager's `terminal.write`.
  *
+ * Refuses `scripts/antifan-restart*.ps1` (unless `-DryRun` / `-ReportInFlightOnly`),
+ * `--antifan-quit-request` / `--antifan-force-quit-request`, and kill commands targeting
+ * `electron.exe` / live AntiFan or daemon-host PIDs in every session (`app-restart-policy.ts`).
+ *
  * Nothing in here throws: a hook that throws turns a policy into an outage, so
  * every handler catches and every refusal is a returned value. A `tool_call` the
  * wiring could not classify is a refusal while the session is scoped - an
@@ -85,6 +89,7 @@ import {
   normalizeRoot,
   type PushApprovalContext,
 } from "./theme-push-approval";
+import { planAppRestartToolCall, readProtectedAntifanPids } from "./app-restart-policy";
 
 export const GUARD_ENTRY_TYPE = "antifan.edit-mode";
 export const LOG_DIR_PARTS = [".antifan", "edit-guard"];
@@ -574,6 +579,17 @@ function gateSecretExposure(
   return plan.reason;
 }
 
+function gateAppRestart(
+  session: GuardSession,
+  tool: string,
+  input: Record<string, unknown>,
+): string | null {
+  const plan = planAppRestartToolCall(tool, input, readProtectedAntifanPids(process.env));
+  if (plan.decision !== "block") return null;
+  appendRows(session, [rowFor(session, tool, plan.matched.slice(0, AUDIT_COMMAND_MAX), "block", plan.code)]);
+  return plan.reason;
+}
+
 function failedCallNamesThemeCli(event: unknown): boolean {
   try {
     const record = contextRecord(event);
@@ -751,6 +767,12 @@ export default function editGuardHook(pi: GuardPi): void {
       if (exposure !== null) {
         warnSafely(pi, exposure);
         return { block: true, reason: exposure };
+      }
+
+      const appRestart = gateAppRestart(session, normalizedTool, input);
+      if (appRestart !== null) {
+        warnSafely(pi, appRestart);
+        return { block: true, reason: appRestart };
       }
 
       if (normalizedTool === "bash") {

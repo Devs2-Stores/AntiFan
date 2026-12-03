@@ -74,6 +74,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { DEVICE_PATH_RE, WRITE_TOOLS, extractTargetPaths } from "./edit-guard-policy";
+import { planAppRestartBash, planAppRestartEval, readProtectedAntifanPids } from "./app-restart-policy";
 import { isAskTool } from "./run-state";
 import { isInside, resolveWorkspaceShape } from "./theme-paths";
 import { SUBPROCESS_RE, THEME_PUSH_CODES, classifyThemeLine, maskHeredocBodies, mentionsThemeCli, planEvalThemeCode, planThemeCommand, sapoIsReadOnly } from "./theme-push-policy";
@@ -837,6 +838,8 @@ export function planLeaderToolCall(
   if (tool === "bash") {
     const command = typeof input.command === "string" ? input.command : "";
     const cwd = typeof input.cwd === "string" && input.cwd.trim().length > 0 ? path.resolve(params.cwd, input.cwd.trim()) : params.cwd;
+    const restart = planAppRestartBash(command, readProtectedAntifanPids(env));
+    if (restart.decision === "block") return { code: restart.code, reason: restart.reason };
     const cli = themeCliRefusal(command, "bash");
     if (cli !== null) return cli;
     const named = toolNameInTextRefusal(command);
@@ -847,6 +850,8 @@ export function planLeaderToolCall(
   }
   if (tool === "eval") {
     const code = typeof input.code === "string" ? input.code : "";
+    const restart = planAppRestartEval(code, readProtectedAntifanPids(env));
+    if (restart.decision === "block") return { code: restart.code, reason: restart.reason };
     return themeCliRefusal(code, "eval") ?? toolNameInTextRefusal(code);
   }
   return null;

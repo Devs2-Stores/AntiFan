@@ -23,9 +23,9 @@ const SRC = path.join(REPO, "src", "omp-hooks");
 // specifiers rewritten - same trick as anti-direct-policy.test.mjs, extended to a
 // multi-file module.
 const TEMP = fs.mkdtempSync(path.join(os.tmpdir(), "edit-guard-"));
-for (const name of ["edit-mode", "theme-paths", "edit-guard-policy", "theme-push-policy", "theme-push-approval", "theme-draft-probe", "edit-guard"]) {
+for (const name of ["edit-mode", "theme-paths", "edit-guard-policy", "theme-push-policy", "theme-push-approval", "theme-draft-probe", "app-restart-policy", "edit-guard"]) {
   const source = fs.readFileSync(path.join(SRC, `${name}.ts`), "utf8").replace(
-    /from "\.\/(edit-mode|theme-paths|edit-guard-policy|theme-push-policy|theme-push-approval|theme-draft-probe)"/g,
+    /from "\.\/(edit-mode|theme-paths|edit-guard-policy|theme-push-policy|theme-push-approval|theme-draft-probe|app-restart-policy)"/g,
     'from "./$1.mts"',
   );
   fs.writeFileSync(path.join(TEMP, `${name}.mts`), source);

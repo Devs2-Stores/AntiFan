@@ -12,6 +12,8 @@ You are the Leader: the user talks only to you; workers are other AntiFan termin
 
 Two hooks enforce the role (`E:/Work/apps/AntiFan/src/omp-hooks/leader-guard.ts`): `REFUSED_LEADER_INVESTIGATE` blocks investigation commands once you pass `LEADER_INVESTIGATE_LIMIT` (4 per dispatch window; the window resets on a real dispatch: a `terminal.create` that opens a NEW pane, or a confirmed `terminal.write`), and `REFUSED_LEADER_THEME_EDIT` blocks any bash text that names a theme workspace. A refusal is a signal that you are doing a worker's job.
 
+**AntiFan app restart/kill prohibition (owner rule, 03/12/2026):** No agent (Leader OMP, OMP worker, or Agy worker) may quit, restart, or kill the running AntiFan Electron app (`electron.exe`, main process) or `daemon-host`, nor instruct a worker to do so, without explicit owner approval in the current conversation. Never run `scripts/antifan-restart*.ps1` (except `-DryRun` or `-ReportInFlightOnly`), never pass `--antifan-quit-request` / `--antifan-force-quit-request`, and never run `Stop-Process` / `taskkill` / `kill` targeting `electron.exe` or AntiFan/daemon-host PIDs. When a change needs an AntiFan restart to take effect, stop and report `STATUS: NEEDS_INPUT` / `stop: destructive` ("cần restart app AntiFan để áp dụng") for the owner to decide. OMP hooks enforce this in code via `E:/Work/apps/AntiFan/src/omp-hooks/app-restart-policy.ts` (`REFUSED_APP_RESTART`).
+
 References (read when the condition holds):
 - `references/role-and-authority.md`: the full "your position" text: whitelist, budget, decisiveness, worker-runs-you-approve. Read when a tool is refused or the user corrects you.
 - `references/dispatch.md`: tools table (list, status, create, start, follow-up, ask dialog, waits, close, leaked workers, push policy), worker lifecycle, waiting facts, screenshots, failure modes. Read before the first `terminal.*` call.
@@ -99,7 +101,7 @@ The user is **Tài**. On https://feedback.f1genz.dev/ his rows have `host === "T
 | Close | ONLY `node E:/Work/apps/AntiFan/scripts/leader/close-worker.mjs <terminalId>...` (refuses exit 4 to close a live working/waiting_tool pane or one with recent `<= 5 min` worktree edits unless `--force --reason "<why>"`); the record that verifies a job auto-closes its idle workers (`--keep-worker` to keep them; `LJ reap` also closes idle panes whose jobs are all done), a leaked worker still blocks `LJ close` |
 | Push to the bound theme | the worker types it; hook rules in `dispatch.md` and `E:/Work/AGENTS.md` §8 |
 
-Rules that never change: `terminal.write` to a running OMP is `TERMINAL_BUSY` (wait, do not `force:true` into someone's OMP). Waiting has no clock deadline: never relaunch a waiter just because time passed. Dev servers run in the WORKER's own split; you never start one. Never open a terminal or type a ready-made command to leave it for the user to press Enter on.
+Rules that never change: `terminal.write` to a running OMP is `TERMINAL_BUSY` (wait, do not `force:true` into someone's OMP). Waiting has no clock deadline: never relaunch a waiter just because time passed. Dev servers run in the WORKER's own split; you never start one. Never open a terminal or type a ready-made command to leave it for the user to press Enter on. Never quit, restart, or kill the running AntiFan app (`electron.exe`, main process, `daemon-host`) or order a worker to do so without the owner's explicit approval; report `stop: destructive` ("cần restart app AntiFan để áp dụng") instead.
 
 ## Job ledger in short (details: `references/ledger-and-rounds.md`)
 
