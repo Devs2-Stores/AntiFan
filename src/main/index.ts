@@ -393,17 +393,23 @@ app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
 // Raise Chromium's default ~16 active WebGL context cap so heavy web tabs do not evict
 // xterm WebGL contexts and force terminal panes onto the slower DOM renderer.
 app.commandLine.appendSwitch('max-active-webgl-contexts', '128');
-// Native window occlusion stays ENABLED (Chromium default): a window fully covered by another
-// app or project window stops compositing. Measured on an isolated 4-window probe with a fully
-// covered stack, GPU process CPU dropped 15.5% -> 7.7%, and capturePage() of a covered view
-// still returned the full non-blank frame in ~100ms (Electron's capturer count forces a frame),
-// so background capture does not need the occlusion switches.
-// IntensiveWakeUpThrottling is still disabled (Chromium honors only one disable-features value;
-// calling appendSwitch twice overwrites the first) so background terminal timers are not
-// intensively throttled.
+// Invariant: covered windows and views stacked beneath another view (parked dock-preferred
+// project roots lent beneath Terminal Manager via `holdForAgent`, and background QA tabs held
+// by `runWithAttachedTabView`) must keep `document.visibilityState === 'visible'` and receive
+// BeginFrames so rAF, CSS transitions (`state_matrix`) and CDP screenshots do not starve.
+// Both switches are required on Windows Electron 43: `CalculateNativeWinOcclusion` stops the
+// Win32 HWND occlusion tracker from hiding covered/off-screen windows, and
+// `disable-backgrounding-occluded-windows` stops Aura/Views occlusion from hiding a pane
+// stacked beneath a sibling view. Detached idle background tabs still stay `hidden` (0 rAF)
+// via `tab-background-throttling.ts` + view detachment, so `disable-renderer-backgrounding`
+// is intentionally omitted.
+// Merge `IntensiveWakeUpThrottling` into the same `disable-features` switch (Chromium honors
+// only one `disable-features` value; calling `appendSwitch` twice overwrites the first).
 appendChromiumDisableFeatures(app.commandLine, [
+  'CalculateNativeWinOcclusion',
   'IntensiveWakeUpThrottling',
 ]);
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 const CHROME_USER_AGENT = chromeSessionUserAgent();
 app.userAgentFallback = CHROME_USER_AGENT;
 
