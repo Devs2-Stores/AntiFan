@@ -394,6 +394,13 @@ button {
   display: none !important;
 }
 
+/* Chromium-first Web mode: the header's restart / animation-toggle / fullscreen icons are
+   terminal-shell controls. The Web window keeps the DOM nodes and keyboard paths, the buttons
+   are only drawn in terminal mode. */
+body.is-web-shown .standalone header .header-actions {
+  display: none !important;
+}
+
 body.is-web-shown #terminal {
   visibility: hidden;
 }
