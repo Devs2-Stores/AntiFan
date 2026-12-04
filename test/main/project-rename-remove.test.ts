@@ -42,7 +42,6 @@ import {
   synchronizeCapsulesWithRegistry,
   projectRegistry as sharedProjectRegistry,
 } from '../../src/main/index';
-import { TerminalManager } from '../../src/main/browser/terminal-manager';
 
 const PROJECT_A = 'project-00000000-0000-4000-8000-0000000000a1';
 const WORKSPACE_A = 'workspace-00000000-0000-4000-8000-0000000000a1';
@@ -88,25 +87,6 @@ function readOwners(): Record<string, { tabs?: Array<Record<string, unknown>> }>
 
 let tmpDir = '';
 let workspaceAPath = '';
-
-/** A fake terminal manager: the sessions Main would see and the closes it would issue. */
-function installFakeTerminalManager(sessions: Array<{ id: string; state: string; ownerKey?: string; capsuleId?: string; splitOf?: string }>) {
-  const closed: string[] = [];
-  const byId = new Map(sessions.map((s) => [s.id, s]));
-  const fake = {
-    listSessions: () => sessions.map((s) => ({ id: s.id, state: s.state, splitOf: s.splitOf })),
-    sessionOwnerKey: (id: string) => byId.get(id)?.ownerKey,
-    sessionCapsuleId: (id: string) => byId.get(id)?.capsuleId,
-    closeSession: async (id: string) => { closed.push(id); return true; },
-  };
-  const holder = TerminalManager as unknown as { instance?: unknown };
-  const previous = holder.instance;
-  holder.instance = fake;
-  return {
-    closed,
-    restore: () => { holder.instance = previous; },
-  };
-}
 
 function seedProject(projectId: string, workspaceId: string, name: string): void {
   sharedProjectRegistry.ensureInitialWorkspace(projectId, workspaceId, workspaceAPath, tmpDir);
@@ -202,15 +182,8 @@ describe('Project rename/remove', () => {
   it('removeProjectEntry closes the record, keeps the files, and drops the id from the known inventory', async () => {
     seedProject(PROJECT_C, WORKSPACE_C, 'Soon Removed');
     try {
-      const tm = installFakeTerminalManager([]);
-      try {
-        const first = await removeProjectEntry({ projectId: PROJECT_C });
-        assert.deepStrictEqual(first, { status: 'REMOVED', projectId: PROJECT_C });
-        assert.strictEqual(tm.closed.length, 0, 'nothing to close: no sessions were ever claimed');
-      } finally {
-        // The project is already removed; restore the manager anyway for order.
-        tm.restore();
-      }
+      const first = await removeProjectEntry({ projectId: PROJECT_C });
+      assert.deepStrictEqual(first, { status: 'REMOVED', projectId: PROJECT_C });
 
       assert.strictEqual(sharedProjectRegistry.getProject(PROJECT_C).state, 'closed');
       assert.strictEqual(isKnownProjectId(PROJECT_C), false, 'a removed project is no longer openable');
@@ -225,36 +198,6 @@ describe('Project rename/remove', () => {
     }
   });
 
-  it('live terminals gate removal behind CONFIRM_REQUIRED, and the confirmed answer closes them', async () => {
-    seedProject(PROJECT_D, WORKSPACE_D, 'With Terminals');
-    try {
-      const tm = installFakeTerminalManager([
-        { id: 'session-live', state: 'running', ownerKey: `project:${PROJECT_D}` },
-        { id: 'session-done', state: 'exited', ownerKey: `project:${PROJECT_D}` },
-        { id: 'session-foreign', state: 'running', ownerKey: 'project:other' },
-      ]);
-      try {
-        const ask = await removeProjectEntry({ projectId: PROJECT_D });
-        assert.deepStrictEqual(ask, { status: 'CONFIRM_REQUIRED', projectId: PROJECT_D, liveSessions: 1 });
-        assert.strictEqual(tm.closed.length, 0, 'an unconfirmed ask never touches sessions');
-        assert.strictEqual(sharedProjectRegistry.getProject(PROJECT_D).state, 'open', 'unconfirmed removal changes nothing');
-
-        const confirmed = await removeProjectEntry({ projectId: PROJECT_D, confirmed: true });
-        assert.deepStrictEqual(confirmed, { status: 'REMOVED', projectId: PROJECT_D });
-        assert.deepStrictEqual(
-          [...tm.closed].sort(),
-          ['session-done', 'session-live'],
-          'the confirmed remove closes every session the project owns, live or just exited',
-        );
-        assert.strictEqual(isKnownProjectId(PROJECT_D), false);
-      } finally {
-        tm.restore();
-      }
-    } finally {
-      unseedProject(PROJECT_D);
-    }
-  });
-
   it("with no project window the removal purges the project's persisted record host-free", async () => {
     seedProject(PROJECT_E, WORKSPACE_E, 'No Window');
     seedSavedTabs({
@@ -262,13 +205,8 @@ describe('Project rename/remove', () => {
       [PROJECT_B]: [{ id: 'o1', url: 'https://example.test/o1' }],
     });
     try {
-      const tm = installFakeTerminalManager([]);
-      try {
-        const removed = await removeProjectEntry({ projectId: PROJECT_E });
-        assert.deepStrictEqual(removed, { status: 'REMOVED', projectId: PROJECT_E });
-      } finally {
-        tm.restore();
-      }
+      const removed = await removeProjectEntry({ projectId: PROJECT_E });
+      assert.deepStrictEqual(removed, { status: 'REMOVED', projectId: PROJECT_E });
       const owners = readOwners();
       assert.strictEqual(owners[`project:${PROJECT_E}`], undefined, "the project's owner record is gone");
       assert.deepStrictEqual(
@@ -287,21 +225,16 @@ describe('Project rename/remove', () => {
     seedProject(PROJECT_F, WORKSPACE_F, 'Corrupt Purge');
     fs.writeFileSync(savedTabsPath(), 'this is not json', 'utf8');
     try {
-      const tm = installFakeTerminalManager([]);
-      try {
-        const result = await removeProjectEntry({ projectId: PROJECT_F });
-        assert.strictEqual(result.status, 'FAILED');
-        assert.match(
-          result.status === 'FAILED' ? result.reason : '',
-          /unreadable|corrupt/,
-          'a file it cannot prove clean is a failure, not a purge',
-        );
-        assert.strictEqual(sharedProjectRegistry.getProject(PROJECT_F).state, 'open', 'a failed purge changes nothing');
-        assert.strictEqual(isKnownProjectId(PROJECT_F), true);
-        assert.strictEqual(fs.readFileSync(savedTabsPath(), 'utf8'), 'this is not json', 'a refused purge rewrites nothing');
-      } finally {
-        tm.restore();
-      }
+      const result = await removeProjectEntry({ projectId: PROJECT_F });
+      assert.strictEqual(result.status, 'FAILED');
+      assert.match(
+        result.status === 'FAILED' ? result.reason : '',
+        /unreadable|corrupt/,
+        'a file it cannot prove clean is a failure, not a purge',
+      );
+      assert.strictEqual(sharedProjectRegistry.getProject(PROJECT_F).state, 'open', 'a failed purge changes nothing');
+      assert.strictEqual(isKnownProjectId(PROJECT_F), true);
+      assert.strictEqual(fs.readFileSync(savedTabsPath(), 'utf8'), 'this is not json', 'a refused purge rewrites nothing');
     } finally {
       unseedProject(PROJECT_F);
       fs.rmSync(savedTabsPath(), { force: true });

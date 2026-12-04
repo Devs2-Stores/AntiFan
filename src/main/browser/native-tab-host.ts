@@ -20,18 +20,10 @@ import { parseOwnerKey } from '../project/project-context';
 import { openSpace, openSpaceSplits, openBuiltinSplits, describeSpaceSplits, createConfirmationStore, type SpaceOpenDeps, type SpaceSplitAnchor, type SpaceSplitDeps } from '../project/space-open';
 import { buildSpaceTemplate, writeSpaceManifestExclusive, antifanDirUnignoredInGit } from '../project/space-manifest';
 import type { SpaceInitResult, SpaceOpenReason, SpaceSplitsInfo, ReadFilePreviewResult, OpenTerminalDocumentResult, CaptureFullPageResult, TerminalLeaderSetResult, TerminalLeaderStamp } from '../../shared/contracts';
-import { AntiFanTab, SplitPaneId, AntiFanPickedElement, TOOLBAR_CHANNELS, SIDEBAR_CHANNELS, TERMINAL_CHANNELS, FRAME_BACKDROP_CHANNELS, PROJECT_WINDOW_CHANNELS, TerminalAckPayload, TerminalDataPayload, TerminalNewInFolderResult, SpaceOpenResult, TerminalTabLayout, TerminalTabPrefs, TERMINAL_TAB_LAYOUT_DEFAULT_WIDTH, clampTerminalTabSidebarWidth, TERMINAL_CATEGORY_COLORS_MAX, TERMINAL_CATEGORY_COLOR_PATTERN, ToolbarPhoneStatus, TerminalAgentAffinityInfo, ProjectWindowIdentity, BRIDGE_CHANNELS, RunCardState, RunControlOp, RunControlReason, RunControlResult, CapsuleBrief, CapsuleBriefResult, CapsuleBriefReason } from '../../shared/contracts';
+import { AntiFanTab, SplitPaneId, AntiFanPickedElement, TOOLBAR_CHANNELS, SIDEBAR_CHANNELS, TERMINAL_CHANNELS, AUTOMATION_CHANNELS, FRAME_BACKDROP_CHANNELS, PROJECT_WINDOW_CHANNELS, TerminalAckPayload, TerminalDataPayload, TerminalNewInFolderResult, SpaceOpenResult, TerminalTabLayout, TerminalTabPrefs, TERMINAL_TAB_LAYOUT_DEFAULT_WIDTH, clampTerminalTabSidebarWidth, TERMINAL_CATEGORY_COLORS_MAX, TERMINAL_CATEGORY_COLOR_PATTERN, ToolbarPhoneStatus, TerminalAgentAffinityInfo, ProjectWindowIdentity, BRIDGE_CHANNELS, RunCardState, RunControlReason, RunControlResult, CapsuleBrief, CapsuleBriefResult, CapsuleBriefReason } from '../../shared/contracts';
 import { buildBridgeHealthReport, subscribeBridgeHealth } from '../bridge/bridge-health';
-import { RunStateService } from '../run/run-state-service';
-import { LeaderRegistry } from '../leader/leader-registry';
-import { leaderHasOpenJob, readBackloggedLeaders } from '../leader/leader-fleet-host';
-import { leaderJobsRoot } from '../leader/leader-jobs-board';
 import { pickCloseSuccessor } from './close-successor';
-import { registerLeaderPlacementPort, type LeaderPlacementRequest, type LeaderPlacementResult } from '../leader/leader-runtime';
-import { readLeaderJobsBoard } from '../leader/leader-jobs-board';
-import { AUTOMATION_IPC_ROUTES } from '../automation/ipc';
 import { NOTIFICATION_IPC_ROUTES } from '../notifications/ipc';
-import { CHAT_IPC_ROUTES } from '../chat/ipc';
 import type { ExecutionBackend } from '../agent/execution-backend';
 import type { ExecutionAttachmentRecord } from '../../shared/control-plane-contracts';
 import { SESSION_TAB_LIMIT, shareTabMenuText, shareTabAllProjectsMenuText } from '../../shared/tab-sharing';
@@ -100,7 +92,6 @@ import { settleWithinBound } from './target-operation-chain';
 import { TabAutomationHost } from './tab-automation-host';
 import { TabDevToolsHost, deviceMetricsOverrideParams, type TabDevToolsStats } from './tab-devtools-host';
 import { describeJsDialog, type JsDialogAnswer, type JsDialogDescription } from './js-dialog-tracker';
-import { TerminalOutputRouter } from './terminal-output-router';
 import {
   TERMINAL_ACTIVITY_SLOT_IDLE_MS,
   TERMINAL_ACTIVITY_SLOTS_MAX,
@@ -1810,82 +1801,6 @@ export class NativeTabHost extends EventEmitter {
   }
 
   /**
-   * Owner key for a Leader's worker in `folder`: the folder's own project when one claims it, else
-   * the Leader's project when the folder lies inside it, else what the Manager's mint would file.
-   */
-  private leaderWorkerOwnerKey(folder: string, capsule: WorkspaceCapsule | null | undefined, leaderOwnerKey: string | undefined): string | undefined {
-    const own = this.managerFolderMintOwnerKey(folder, capsule, undefined);
-    if (own?.startsWith('project:') || !leaderOwnerKey?.startsWith('project:')) return own;
-    const leaderProjectId = leaderOwnerKey.slice('project:'.length);
-    return this.capsuleManager.folderWithinProject(folder, leaderProjectId) ? leaderOwnerKey : own;
-  }
-
-  /**
-   * The host half of a Leader's `terminal.create`: a BASE terminal minted in the project that owns
-   * `request.cwd`, filed exactly as the Terminal Manager's "new terminal in folder" files it (the
-   * capsule that records the folder, the project owner key of that capsule), so the user can operate
-   * it from the Manager. It never re-points a window's capsule, and it runs under the same
-   * admission as the manager's own mint.
-   */
-  public async placeLeaderTerminal(request: LeaderPlacementRequest): Promise<LeaderPlacementResult> {
-    let realPath = '';
-    try {
-      realPath = fs.realpathSync.native(request.cwd);
-      if (!fs.statSync(realPath).isDirectory()) realPath = '';
-    } catch {
-      realPath = '';
-    }
-    if (!realPath) {
-      return { ok: false, reason: 'FOLDER_INVALID', message: `'${request.cwd}' is not a readable directory` };
-    }
-    // The owner key is settled before admission, as the manager's own mint does, so the admission is
-    // attributed to the project window the terminal will belong to.
-    let mintOwnerKey: string | undefined;
-    try {
-      const activeId = this.capsuleManager.getActive()?.id ?? '';
-      mintOwnerKey = this.leaderWorkerOwnerKey(realPath, findCapsuleByRoot(this.capsuleManager.list(), realPath, activeId), request.leaderOwnerKey);
-    } catch (err) {
-      return { ok: false, reason: 'CREATE_FAILED', message: String(err instanceof Error ? err.message : err) };
-    }
-    try {
-      return await this.admitThenRun<LeaderPlacementResult>(
-        TERMINAL_CHANNELS.NEW_IN_FOLDER,
-        { ownerKey: mintOwnerKey },
-        async () => {
-          const activeId = this.capsuleManager.getActive()?.id ?? '';
-          const existing = findCapsuleByRoot(this.capsuleManager.list(), realPath, activeId);
-          const capsule = existing ?? this.capsuleManager.create(path.basename(realPath) || 'Workspace', realPath);
-          // A capsule created just now may change the answer; an existing one cannot.
-          if (!existing) mintOwnerKey = this.leaderWorkerOwnerKey(realPath, capsule, request.leaderOwnerKey);
-          const manager = TerminalManager.getInstance();
-          let sessionId: string;
-          try {
-            // Leader workers run automated CLIs (omp/agy) on PATH and never depend on interactive $PROFILE;
-            // stamping role 'agent' opts their shell into -NoLogo -NoProfile across mint, wake and restore.
-            sessionId = await manager.createSession(realPath, capsule.id, mintOwnerKey, { role: 'agent' });
-          } catch (err) {
-            return { ok: false, reason: 'CREATE_FAILED', message: String(err instanceof Error ? err.message : err) };
-          }
-          if (typeof sessionId !== 'string' || !sessionId) {
-            return { ok: false, reason: 'CREATE_FAILED', message: 'Terminal minted no session id' };
-          }
-          // Naming is cosmetic: a failed rename must not turn a terminal that exists into a failed mint.
-          if (request.name) {
-            try {
-              await Promise.resolve(manager.renameSession(sessionId, request.name));
-            } catch (err) {
-              console.warn(`[native-tab-host] leader terminal ${sessionId} minted but not renamed:`, err);
-            }
-          }
-          return { ok: true, sessionId, capsuleId: capsule.id, ...(mintOwnerKey ? { ownerKey: mintOwnerKey } : {}), ...(existing ? {} : { minted: { capsuleId: capsule.id } }) };
-        },
-      );
-    } catch (err) {
-      return { ok: false, reason: 'SENDER_NOT_ADMITTED', message: String(err instanceof Error ? err.message : err) };
-    }
-  }
-
-  /**
    * Whether a window currently owns an owner key, as Main's window directory answers it.
    *
    * A seam that is absent, or that fails, answers "absent": the hand-over is refused rather than
@@ -2482,14 +2397,6 @@ export class NativeTabHost extends EventEmitter {
         try { TerminalManager.getInstance().removeListener(event, handler); } catch {}
       });
     };
-    // Routed delivery: TerminalOutputRouter holds the single `data` listener on the
-    // seam and hands each chunk only to hosts whose session map includes it, so this
-    // path performs no visibility check per chunk. The unregister releases with the
-    // rest of this host's subscriptions at dispose.
-    const unregisterRoute = TerminalOutputRouter.getInstance().registerHost(this);
-    this.terminalSubscriptionReleases?.push(() => {
-      try { unregisterRoute(); } catch {}
-    });
 
     const onTerminalSession = (state: unknown): void => {
       // Session state must never overtake buffered output for the same session.
@@ -2507,31 +2414,8 @@ export class NativeTabHost extends EventEmitter {
       // Sweep any remaining unattached about:blank tabs still tagged to the closed terminal
       // (e.g. tabs whose runtime createdByTerminalId was cleared or lost across restore).
       this.reapOrphanBlankTabs({ deadTerminalIds: new Set([id]) });
-      this.pruneLeaderRegistry(id);
     };
     subscribe('session-closed', onTerminalSessionClosed);
-
-    // A Leader flag or a worker assignment changed: every window's rows carry those stamps, so each
-    // surface is re-pushed the way a session change re-pushes it.
-    const onLeaderRegistryChange = (): void => {
-      try {
-        this.flushAllTerminalDataBatches();
-        this.sendTerminalProjections(TerminalManager.getInstance().getSessionState());
-      } catch (err) {
-        console.warn('[native-tab-host] failed to push leader state:', err);
-      }
-    };
-    const leaderRegistry = LeaderRegistry.getInstance();
-    leaderRegistry.on('change', onLeaderRegistryChange);
-    this.terminalSubscriptionReleases?.push(() => {
-      try { leaderRegistry.removeListener('change', onLeaderRegistryChange); } catch {}
-    });
-    // The shared Terminal Manager's host places Leader worker terminals; any other host is the fallback.
-    const releasePlacement = registerLeaderPlacementPort(
-      { placeTerminal: (request) => this.placeLeaderTerminal(request) },
-      { sharedManager: this.isSharedTerminalManagerSender() },
-    );
-    this.terminalSubscriptionReleases?.push(releasePlacement);
 
     const onTerminalSessionRestarted = ({ id, generation }: { id: string; generation: number }): void => {
       this.flushTerminalDataBatch(id);
@@ -2574,46 +2458,6 @@ export class NativeTabHost extends EventEmitter {
     this.terminalSubscriptionReleases?.push(() => {
       try { unsubscribeBridgeHealth(); } catch {}
     });
-
-    const wireRunStateService = (service: RunStateService): void => {
-      const onRunStateChange = (payload?: unknown): void => {
-        void (async () => {
-          try {
-            const runs = Array.isArray(payload) ? (payload as RunCardState[]) : await service.getRuns();
-            if (this.shell.sidebarView && !this.shell.sidebarView.webContents.isDestroyed()) {
-              safeSendWebContents(
-                this.shell.sidebarView.webContents,
-                TERMINAL_CHANNELS.RUN_STATE,
-                { runs: this.runCardsForWindow(runs, this.shell.sidebarView.webContents.id) }
-              );
-            }
-            for (const [id, win] of this.terminalWindows.entries()) {
-              if (win && !win.isDestroyed()) {
-                const boundSessionId = this.terminalWindowMeta.get(id)?.sessionId;
-                safeSendWebContents(
-                  win.webContents,
-                  TERMINAL_CHANNELS.RUN_STATE,
-                  { runs: this.runCardsForWindow(runs, win.webContents.id, boundSessionId) }
-                );
-              } else {
-                this.terminalWindows.delete(id);
-              }
-            }
-          } catch (err) {
-            console.warn('[native-tab-host] failed to push run state:', err);
-          }
-        })();
-      };
-      service.on('change', onRunStateChange);
-      this.terminalSubscriptionReleases?.push(() => {
-        try { service.removeListener('change', onRunStateChange); } catch {}
-      });
-    };
-
-    this.wireRunStateService = wireRunStateService;
-    if (this.runStateService) {
-      wireRunStateService(this.runStateService);
-    }
   }
 
   private setupVaultIpc(): void {
@@ -4905,36 +4749,7 @@ export class NativeTabHost extends EventEmitter {
   {
     channel: TERMINAL_CHANNELS.LEADER_SET,
     surface: ['sidebar', 'terminalPopout'],
-    sessionArgs: (args) => [(args[0] as { sessionId?: string } | undefined)?.sessionId],
-    run: ({ host }, event, args): TerminalLeaderSetResult => {
-      // Only a chrome surface reaches this route (an MCP agent answers through the terminal
-      // capability surface and never lands here), so the user's own gesture is the only way a
-      // terminal becomes a Leader.
-      const raw = args[0] && typeof args[0] === 'object' ? (args[0] as { sessionId?: unknown; leader?: unknown }) : undefined;
-      const sessionId = typeof raw?.sessionId === 'string' ? raw.sessionId.trim() : '';
-      if (!sessionId || typeof raw?.leader !== 'boolean') return { ok: false, leader: false, error: 'INVALID_PAYLOAD' };
-      const registry = LeaderRegistry.getInstance();
-      if (!host.isSessionVisibleToWindow(sessionId, undefined, event?.sender?.id)) {
-        return { ok: false, leader: registry.isLeader(sessionId), error: 'SESSION_NOT_VISIBLE' };
-      }
-      const session = TerminalManager.getInstance().getSession(sessionId, { includeBuffer: false }) as
-        | { splitOf?: string; state?: string; disposed?: boolean; ownerKey?: string }
-        | undefined;
-      if (!session || session.disposed === true || session.state === 'closed') {
-        return { ok: false, leader: registry.isLeader(sessionId), error: 'UNKNOWN_SESSION' };
-      }
-      // Only a base terminal carries Leader rights: a split is a pane of someone else's shell.
-      if (typeof session.splitOf === 'string' && session.splitOf) {
-        return { ok: false, leader: registry.isLeader(sessionId), error: 'SPLIT_NOT_ALLOWED' };
-      }
-      // An agent minted that shell and drives it; granting it Leader reach would hand every terminal to
-      // an agent the user never chose. Taking the flag away stays allowed.
-      if (raw.leader && typeof session.ownerKey === 'string' && session.ownerKey.startsWith('agent:')) {
-        return { ok: false, leader: registry.isLeader(sessionId), error: 'AGENT_OWNED' };
-      }
-      registry.setLeader(sessionId, raw.leader);
-      return { ok: true, leader: registry.isLeader(sessionId) };
-    },
+    run: (): TerminalLeaderSetResult => ({ ok: false, leader: false, error: 'UNKNOWN_SESSION' }),
   },
   {
     channel: TERMINAL_CHANNELS.APP_RESTART_FORCE,
@@ -4945,23 +4760,57 @@ export class NativeTabHost extends EventEmitter {
   {
     channel: TERMINAL_CHANNELS.LEADER_JOBS,
     surface: ['sidebar', 'terminalPopout'],
-    run: async ({ host }, event) => {
-      // Read-only, no renderer input: the job rows of the Leaders this window can see, under the
-      // same scope as its terminal list (a project window never reads another project's Leader).
-      // The backlog rides along: a busy Leader defers its wake events into `wake-state.json`, and the
-      // board shows the count so "why is it quiet" is answered without reading main.log.
-      const leaders = LeaderRegistry.getInstance().leaders().filter((id) => host.isSessionVisibleToWindow(id, undefined, event?.sender?.id));
-      const jobs = await readLeaderJobsBoard({ leaders });
-      const backlog: Record<string, { pending: number; action: string | null; reason: string | null; at: number }> = {};
-      for (const row of readBackloggedLeaders(path.join(StorageLocations.getDataRoot(), 'leader'), leaders)) {
-        backlog[row.leader] = { pending: row.pending, action: row.action, reason: row.reason, at: row.at };
-      }
-      return { jobs, backlog };
-    },
+    run: () => ({ jobs: {}, backlog: {} }),
   },
-  ...AUTOMATION_IPC_ROUTES,
+  {
+    channel: AUTOMATION_CHANNELS.LIST,
+    surface: ['sidebar', 'terminalPopout'],
+    kind: 'handle',
+    run: () => ({ ok: true, automations: [] }),
+  },
+  {
+    channel: AUTOMATION_CHANNELS.GET,
+    surface: ['sidebar', 'terminalPopout'],
+    kind: 'handle',
+    run: () => ({ ok: false, code: 'INTERNAL_ERROR', error: 'Automations are disabled in Web Hub mode' }),
+  },
+  {
+    channel: AUTOMATION_CHANNELS.CREATE,
+    surface: ['sidebar', 'terminalPopout'],
+    kind: 'handle',
+    run: () => ({ ok: false, code: 'INTERNAL_ERROR', error: 'Automations are disabled in Web Hub mode' }),
+  },
+  {
+    channel: AUTOMATION_CHANNELS.UPDATE,
+    surface: ['sidebar', 'terminalPopout'],
+    kind: 'handle',
+    run: () => ({ ok: false, code: 'INTERNAL_ERROR', error: 'Automations are disabled in Web Hub mode' }),
+  },
+  {
+    channel: AUTOMATION_CHANNELS.REMOVE,
+    surface: ['sidebar', 'terminalPopout'],
+    kind: 'handle',
+    run: () => ({ ok: false, code: 'INTERNAL_ERROR', error: 'Automations are disabled in Web Hub mode' }),
+  },
+  {
+    channel: AUTOMATION_CHANNELS.SET_ENABLED,
+    surface: ['sidebar', 'terminalPopout'],
+    kind: 'handle',
+    run: () => ({ ok: false, code: 'INTERNAL_ERROR', error: 'Automations are disabled in Web Hub mode' }),
+  },
+  {
+    channel: AUTOMATION_CHANNELS.RUN_NOW,
+    surface: ['sidebar', 'terminalPopout'],
+    kind: 'handle',
+    run: () => ({ ok: false, code: 'INTERNAL_ERROR', error: 'Automations are disabled in Web Hub mode' }),
+  },
+  {
+    channel: AUTOMATION_CHANNELS.RUNS,
+    surface: ['sidebar', 'terminalPopout'],
+    kind: 'handle',
+    run: () => ({ ok: true, runs: [] }),
+  },
   ...NOTIFICATION_IPC_ROUTES,
-  ...CHAT_IPC_ROUTES,
   {
     channel: TERMINAL_CHANNELS.SPACE_OPEN,
     surface: ['sidebar'],
@@ -5188,11 +5037,6 @@ export class NativeTabHost extends EventEmitter {
 
       if (typeof host.capsuleManager.setBrief === 'function') {
         const result = host.capsuleManager.setBrief(capsuleId, briefInput);
-        if (result.ok === true && host.runStateService) {
-          void host.runStateService.syncBriefs().catch((err) => {
-            console.warn('[native-tab-host] syncBriefs failed after set-brief:', err);
-          });
-        }
         return result.ok === true
           ? { ok: true, capsuleId: result.capsuleId, brief: result.brief }
           : { ok: false, reason: result.reason, message: result.message };
@@ -5205,229 +5049,11 @@ export class NativeTabHost extends EventEmitter {
     channel: TERMINAL_CHANNELS.RUN_CONTROL,
     kind: 'handle',
     surface: ['sidebar', 'terminalPopout'],
-    sessionArgs: (args) => [(args[0] as { terminalSessionId?: string })?.terminalSessionId],
-    run: async ({ host }, event, args): Promise<RunControlResult> => {
-      const payload = (args[0] || {}) as {
-        terminalSessionId?: string;
-        runId?: string;
-        op?: unknown;
-        text?: unknown;
-      };
-
-      const op = payload.op;
-      if (op !== 'cancel' && op !== 'steer') {
-        return { ok: false, reason: 'INVALID_PAYLOAD', message: 'Invalid or missing op' };
-      }
-
-      let text: string | undefined = undefined;
-      if (op === 'steer') {
-        if (typeof payload.text !== 'string' || !payload.text.trim() || payload.text.length > 4000) {
-          return { ok: false, reason: 'INVALID_PAYLOAD', message: 'Steer requires non-empty text <= 4000 characters' };
-        }
-        text = payload.text;
-      }
-
-      let terminalSessionId = typeof payload.terminalSessionId === 'string' && payload.terminalSessionId.trim()
-        ? payload.terminalSessionId.trim()
-        : undefined;
-      const runId = typeof payload.runId === 'string' && payload.runId.trim()
-        ? payload.runId.trim()
-        : undefined;
-
-      if (!terminalSessionId && !runId) {
-        return { ok: false, reason: 'INVALID_PAYLOAD', message: 'Must specify terminalSessionId or runId' };
-      }
-
-      if (!terminalSessionId && runId) {
-        // Control-plane branch
-        if (!host.controlPlane?.runs) {
-          return { ok: false, reason: 'RUN_CONTROL_FAILED', message: 'Control plane runs service is not available' };
-        }
-
-        let runRecord: { id: string; state: string; backendId?: string } | undefined;
-        try {
-          runRecord = host.controlPlane.runs.getRun(runId);
-        } catch {
-          return { ok: false, reason: 'RUN_NOT_ACTIVE', message: `Run '${runId}' not found` };
-        }
-
-        if (runRecord.state === 'completed' || runRecord.state === 'failed' || runRecord.state === 'interrupted') {
-          return { ok: false, reason: 'RUN_NOT_ACTIVE', message: `Run '${runId}' is not active (${runRecord.state})` };
-        }
-
-        const registry = host.controlPlane.runs.attachments;
-        let matchedRecord: ExecutionAttachmentRecord | undefined;
-        if (registry) {
-          for (const attachmentId of registry.getActiveRecordIds()) {
-            const rec = registry.getRecord(attachmentId);
-            if (rec && rec.runId === runId) {
-              matchedRecord = rec;
-              break;
-            }
-          }
-          if (!matchedRecord) {
-            const internalRegistry = registry as unknown as { records?: Map<string, ExecutionAttachmentRecord> };
-            if (internalRegistry.records instanceof Map) {
-              for (const rec of internalRegistry.records.values()) {
-                if (rec && rec.runId === runId) {
-                  matchedRecord = rec;
-                  break;
-                }
-              }
-            }
-          }
-        }
-
-        const originTerminalSessionId = matchedRecord?.originTerminalSessionId;
-        if (!originTerminalSessionId || !host.isSessionVisibleToWindow(originTerminalSessionId, undefined, event?.sender?.id)) {
-          return { ok: false, reason: 'SESSION_NOT_VISIBLE', message: `Origin session for run '${runId}' is not visible to this window` };
-        }
-
-        const gate = host.assertManagerMayOperate(originTerminalSessionId, event?.sender?.id);
-        if (gate !== true) {
-          return { ok: false, reason: gate.reason as RunControlReason, message: gate.message };
-        }
-
-        const backendId = runRecord.backendId || matchedRecord?.backendId || '';
-        if (backendId === 'cli') {
-          const runsDir = path.join(StorageLocations.getRuntimeDir(), 'runs');
-          const runFilePath = path.join(runsDir, `${originTerminalSessionId}.json`);
-          let isLiveRun = false;
-          try {
-            if (fs.existsSync(runFilePath)) {
-              const data = JSON.parse(fs.readFileSync(runFilePath, 'utf8'));
-              if (data && (data.state === 'running' || data.state === 'waiting_user')) {
-                isLiveRun = true;
-              }
-            }
-          } catch {}
-
-          if (isLiveRun) {
-            terminalSessionId = originTerminalSessionId;
-            // Falls through to terminal branch below
-          } else {
-            return { ok: false, reason: 'RUN_NOT_ACTIVE', message: `No active run for session '${originTerminalSessionId}'` };
-          }
-        } else {
-          if (op === 'steer') {
-            return { ok: false, reason: 'RUN_CONTROL_UNSUPPORTED', message: 'Steer is not supported on control-plane runs' };
-          }
-          const backend = host.runBackendFor(backendId);
-          if (!backend) {
-            return { ok: false, reason: 'RUN_BACKEND_UNAVAILABLE', message: `Backend '${backendId}' is not registered` };
-          }
-          try {
-            await host.controlPlane.runs.cancel(runId, backend);
-            return { ok: true, op: 'cancel', at: Date.now() };
-          } catch (err) {
-            return { ok: false, reason: 'RUN_CONTROL_FAILED', message: (err as Error)?.message || 'Failed to cancel run' };
-          }
-        }
-      }
-
-      if (terminalSessionId) {
-        // Terminal branch
-        const gate = host.assertManagerMayOperate(terminalSessionId, event?.sender?.id);
-        if (gate !== true) {
-          return { ok: false, reason: gate.reason as RunControlReason, message: gate.message };
-        }
-
-        if (!host.isSessionVisibleToWindow(terminalSessionId, undefined, event?.sender?.id)) {
-          return { ok: false, reason: 'SESSION_NOT_VISIBLE', message: `Session '${terminalSessionId}' does not belong to this window` };
-        }
-
-        const runsDir = path.join(StorageLocations.getRuntimeDir(), 'runs');
-        const runFilePath = path.join(runsDir, `${terminalSessionId}.json`);
-        let runFile: { state?: string; ompSessionId?: string; runSeq?: number } | null = null;
-        try {
-          if (fs.existsSync(runFilePath)) {
-            runFile = JSON.parse(fs.readFileSync(runFilePath, 'utf8'));
-          }
-        } catch {
-          runFile = null;
-        }
-
-        if (!runFile || (runFile.state !== 'running' && runFile.state !== 'waiting_user') || !runFile.ompSessionId) {
-          return { ok: false, reason: 'RUN_NOT_ACTIVE', message: `Run is not active for session '${terminalSessionId}'` };
-        }
-
-        const controlDir = path.join(runsDir, 'control', runFile.ompSessionId);
-        try {
-          fs.mkdirSync(controlDir, { recursive: true });
-        } catch {}
-
-        const nonce = randomUUID();
-        const reqPath = path.join(controlDir, `${nonce}.json`);
-        const tmpPath = path.join(controlDir, `${nonce}.tmp-${process.pid}-${Date.now()}`);
-        const ackPath = path.join(controlDir, `${nonce}.ack.json`);
-
-        const now = Date.now();
-        const requestPayload = {
-          schema: 1,
-          op,
-          ...(text ? { text } : {}),
-          runSeq: typeof runFile.runSeq === 'number' ? runFile.runSeq : 0,
-          requestedAt: now,
-          expiresAt: now + 15_000,
-        };
-
-        try {
-          fs.writeFileSync(tmpPath, JSON.stringify(requestPayload), 'utf8');
-          fs.renameSync(tmpPath, reqPath);
-        } catch (err) {
-          try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
-          return { ok: false, reason: 'RUN_CONTROL_FAILED', message: `Failed to write control request: ${(err as Error)?.message || String(err)}` };
-        }
-
-        const pollIntervalMs = 100;
-        const deadline = Date.now() + RUN_CONTROL_ACK_TIMEOUT_MS;
-        let ackContent: string | null = null;
-        let ackFailureJournaled = false;
-
-        while (Date.now() < deadline) {
-          try {
-            ackContent = await fs.promises.readFile(ackPath, 'utf8');
-            await fs.promises.unlink(ackPath).catch(() => {});
-            break;
-          } catch (err) {
-            const code = (err as NodeJS.ErrnoException | undefined)?.code;
-            if (code !== 'ENOENT' && !ackFailureJournaled) {
-              ackFailureJournaled = true;
-              recordLifecycleEvent('runControl.ackReadFailed', {
-                ackPath,
-                code: typeof code === 'string' ? code : undefined,
-                message: err instanceof Error ? err.message : String(err),
-              });
-            }
-          }
-          const { promise, resolve } = Promise.withResolvers<void>();
-          setTimeout(resolve, pollIntervalMs);
-          await promise;
-        }
-
-        try { if (fs.existsSync(reqPath)) fs.unlinkSync(reqPath); } catch {}
-
-        if (!ackContent) {
-          return { ok: false, reason: 'RUN_CONTROL_TIMEOUT', message: 'Timed out waiting for run control acknowledgement' };
-        }
-
-        try {
-          const ack = JSON.parse(ackContent);
-          if (ack && ack.ok === true) {
-            return { ok: true, op, at: typeof ack.at === 'number' ? ack.at : Date.now() };
-          }
-          const errorStr = typeof ack?.error === 'string' ? ack.error : '';
-          if (KNOWN_RUN_CONTROL_REASONS.has(errorStr as RunControlReason)) {
-            return { ok: false, reason: errorStr as RunControlReason, message: typeof ack?.message === 'string' ? ack.message : errorStr };
-          }
-          return { ok: false, reason: 'RUN_CONTROL_FAILED', message: typeof ack?.message === 'string' ? ack.message : (errorStr || 'Run control failed') };
-        } catch {
-          return { ok: false, reason: 'RUN_CONTROL_FAILED', message: 'Malformed run control acknowledgement' };
-        }
-      }
-
-      return { ok: false, reason: 'INVALID_PAYLOAD', message: 'Must specify terminalSessionId or runId' };
-    },
+    run: (): RunControlResult => ({
+      ok: false,
+      reason: 'RUN_CONTROL_UNSUPPORTED',
+      message: 'Terminal run control is disabled in Web Hub mode',
+    }),
   },
   {
     channel: TERMINAL_CHANNELS.ASSIGN_PROJECT,
@@ -5466,8 +5092,6 @@ export class NativeTabHost extends EventEmitter {
       }
       const capsuleId = assignment.capsuleId;
       const success = (): TerminalProjectAssignResult => {
-        // A recorded Leader worker follows the manual move so a later dispatch reads the new owner.
-        LeaderRegistry.getInstance().syncWorkerOwnerKey(sessionId, ownerKeyValue);
         return {
           ok: true,
           sessionId,
@@ -5596,7 +5220,7 @@ export class NativeTabHost extends EventEmitter {
     run: async ({ host }, event) => {
       const activeTab = host.tabs.get(host.activeTabId);
       const targetWorkspace = host.resolveTabWorkspace(host.activeTabId, activeTab?.state.url);
-      const runs = host.runStateService ? await host.runStateService.getRuns() : [];
+      const runs: RunCardState[] = [];
       return {
         isOpen: host.shell.isSidebarOpen,
         width: host.shell.sidebarWidth,
@@ -7586,7 +7210,6 @@ export class NativeTabHost extends EventEmitter {
   public setWindowWorkspaceAffiliation(affiliation: WindowWorkspaceAffiliation | null): boolean {
     if (affiliation === null) {
       this.windowWorkspaceAffiliation = null;
-      try { TerminalOutputRouter.getInstance().invalidateRoutes(); } catch {}
       return true;
     }
     if (!affiliation || typeof affiliation !== 'object') return false;
@@ -7598,9 +7221,6 @@ export class NativeTabHost extends EventEmitter {
       workspacePath: path.normalize(workspacePath),
       ...(capsuleId ? { capsuleId: capsuleId.trim() } : {}),
     };
-    // The affiliation decides which sessions this window owns; the routed map
-    // follows it immediately instead of the next session event.
-    try { TerminalOutputRouter.getInstance().invalidateRoutes(); } catch {}
     return true;
   }
 
@@ -8006,38 +7626,7 @@ export class NativeTabHost extends EventEmitter {
    * `agentHeld`: the registry is the record, and every registry change re-pushes the projections.
    */
   private stampLeaderState(rows: SessionSummary[]): SessionSummary[] {
-    const registry = LeaderRegistry.getInstance();
-    return rows.map((row) => {
-      const worker = registry.workerOf(row.id);
-      const stamp: TerminalLeaderStamp = {
-        ...(registry.isLeader(row.id) ? { leader: true as const } : {}),
-        ...(worker ? { workerOf: worker.leaderId, ...(worker.title ? { workerTitle: worker.title } : {}) } : {}),
-      };
-      return stamp.leader || stamp.workerOf ? { ...row, ...stamp } : row;
-    });
-  }
-
-  /**
-   * A terminal closed: drop its Leader flag and its own worker record. The workers it drove keep theirs
-   * (their terminals are still open and still gated; they become orphans). Forgetting the one closed id
-   * (not pruning against the session list) keeps a Leader safe when the list is a daemon cache that has
-   * not yet seen a freshly minted session.
-   */
-  private pruneLeaderRegistry(closedId: string): void {
-    try {
-      const registry = LeaderRegistry.getInstance();
-      // A Leader pane can close (crash, force quit, a closed window) while its jobs are still open. Forgetting
-      // it silently is how terminal-1821's three jobs lost their watcher on 03/12/2026: the ledger no longer
-      // named the Leader, so nothing could report that the work was stranded. Keep the row while any job is
-      // open; the fleet host stops watching an absent pane and records the orphan instead.
-      if (registry.isLeader(closedId) && leaderHasOpenJob(leaderJobsRoot(process.env), closedId)) {
-        recordLifecycleEvent('leader.registry.keptAfterPaneClosed', { leader: closedId });
-        return;
-      }
-      registry.forget(closedId);
-    } catch (err) {
-      console.warn('[native-tab-host] failed to prune leader registry:', err);
-    }
+    return rows;
   }
 
   /**
@@ -8052,12 +7641,11 @@ export class NativeTabHost extends EventEmitter {
     if (!closingId) return;
     try {
       const tm = TerminalManager.getInstance();
-      const registry = LeaderRegistry.getInstance();
       const successor = pickCloseSuccessor(
         tm.listSessions() as unknown as Array<{ id: string; splitOf?: string }>,
         closingId,
         (sid) => this.sessionOwnerKey(sid),
-        (sid) => registry.workerOf(sid)?.leaderId === closingId,
+        () => false,
       );
       if (!successor) return;
       for (const [senderId, selected] of Array.from(this.windowSelectedSession?.entries() ?? [])) {
@@ -14757,7 +14345,6 @@ export class NativeTabHost extends EventEmitter {
    * this window) and the suppression sets (the window now displays a session).
    */
   private terminalWindowBindingChanged(): void {
-    try { TerminalOutputRouter.getInstance().invalidateRoutes(); } catch {}
     this.refreshDisplayedSessionSets();
   }
 
@@ -16468,24 +16055,6 @@ export class NativeTabHost extends EventEmitter {
   }
 
   /**
-   * RunStateService instance for observing and projecting terminal runs.
-   */
-  private runStateService: RunStateService | null = null;
-  private wireRunStateService: ((service: RunStateService) => void) | null = null;
-
-  public setRunStateService(service: RunStateService | null): void {
-    if (this.runStateService === service) return;
-    this.runStateService = service;
-    if (service && this.wireRunStateService) {
-      this.wireRunStateService(service);
-    }
-  }
-
-  public getRunStateService(): RunStateService | null {
-    return this.runStateService;
-  }
-
-  /**
    * Main's assignment record for a project id, or undefined for an unknown or ambiguous project.
    * Resolver failure is observed as a refusal: a malformed authority never turns into a guess.
    */
@@ -16655,13 +16224,7 @@ export class NativeTabHost extends EventEmitter {
       return true;
     }
     const owner = this.windowOwnerKey();
-    // A terminal a Leader mints in this window's folder is a worker: the registry records it right after
-    // the mint, so the answer is read again just before the split opens (the process-table probe awaits).
-    const leaderDriven = (): boolean => {
-      const registry = LeaderRegistry.getInstance();
-      return windowHasLeaderWorker(owner, TerminalManager.getInstance().listSessions() as SessionSummary[], (id) => registry.workerOf(id) !== undefined);
-    };
-    const specs = planThemeSyncAutostart(folder, { leaderDriven: leaderDriven() });
+    const specs = planThemeSyncAutostart(folder, { leaderDriven: false });
     if (specs.length === 0) return true;
     const sessions = TerminalManager.getInstance().listSessions() as SessionSummary[];
     const rows = sessions.filter((s) => s.ownerKey === owner);
@@ -16693,7 +16256,7 @@ export class NativeTabHost extends EventEmitter {
       }
       toStart = specsWithoutRunningWatcher(folder, specs, running.map((s) => ({ cwd: s.cwd, shellPid: s.shellPid })), processes);
     }
-    if (toStart.length === 0 || leaderDriven()) return true;
+    if (toStart.length === 0) return true;
     const result = await openBuiltinSplits(
       this.spaceTerminalDeps(TERMINAL_CHANNELS.SPACE_OPEN_SPLITS, () => owner),
       folder,

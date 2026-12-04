@@ -11,7 +11,6 @@ import { EventStore } from '../../src/main/session/event-store';
 import { ReceiptStore } from '../../src/main/session/receipt-store';
 import { ControlPlaneRuntime } from '../../src/main/control-plane/control-plane-runtime';
 import { RuntimeLease, CapabilityError } from '../../src/shared/control-plane-contracts';
-import { resolveScriptsDir } from '../../src/main/browser/terminal-manager';
 
 function makeMockLease(overrides: Partial<RuntimeLease> = {}): RuntimeLease {
   const now = Date.now();
@@ -346,10 +345,9 @@ describe('CLI Session and Agent Launcher Lifecycle', () => {
     assert.strictEqual(pkg.bin['antifan-agent'], './scripts/antifan-agent.cjs', 'package.json bin should map antifan-agent');
     assert.ok(pkg.scripts.agent, 'package.json should have agent script');
 
-    const resolvedDir = resolveScriptsDir();
-    assert.ok(resolvedDir !== undefined, 'resolveScriptsDir() must return a defined string');
-    assert.ok(fs.existsSync(resolvedDir), 'resolveScriptsDir() must return an existing directory');
-    assert.ok(fs.existsSync(path.join(resolvedDir, 'antifan-agent.cjs')), 'resolveScriptsDir() must contain antifan-agent.cjs');
+    const resolvedDir = path.resolve(rootDir, 'scripts');
+    assert.ok(fs.existsSync(resolvedDir), 'scripts directory must exist');
+    assert.ok(fs.existsSync(path.join(resolvedDir, 'antifan-agent.cjs')), 'scripts directory must contain antifan-agent.cjs');
   });
   it('Launcher candidate resolution, PID liveness priority, and zero master-token child isolation', async () => {
     const rootDir = process.cwd();
