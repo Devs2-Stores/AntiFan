@@ -401,6 +401,18 @@ body.is-web-shown .standalone header .header-actions {
   display: none !important;
 }
 
+/* With the strip and the header's actions gone, the Web-mode header is an empty band. Collapse
+   it so the browser tab strip sits flush under the window title bar. Terminal mode keeps the
+   header (brand, version, restart/animations/fullscreen). */
+body.is-web-shown .standalone.tabs-sidebar > header {
+  display: none;
+}
+
+body.is-web-shown .standalone.tabs-sidebar {
+  padding-top: 2px;
+  row-gap: 4px;
+}
+
 body.is-web-shown #terminal {
   visibility: hidden;
 }
