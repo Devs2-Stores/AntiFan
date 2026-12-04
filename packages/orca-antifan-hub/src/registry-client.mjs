@@ -359,6 +359,69 @@ export function createRegistryClient(options = {}) {
         body: res.body,
       };
     },
+
+    async openProjectTab(projectId, workspaceId) {
+      const trimmedProjectId = readTrimmedString(projectId);
+      if (trimmedProjectId.length === 0) {
+        throw new TypeError('Project id must be a non-blank string');
+      }
+
+      const trimmedWorkspaceId =
+        typeof workspaceId === 'string'
+          ? workspaceId.trim()
+          : readTrimmedString(workspaceId?.workspaceId);
+      const payload = trimmedWorkspaceId.length > 0 ? { workspaceId: trimmedWorkspaceId } : {};
+
+      const port = currentPort();
+      const res = await sendJsonRequest({
+        port,
+        method: 'POST',
+        path: `/projects/${encodeURIComponent(trimmedProjectId)}/open`,
+        payload,
+        timeoutMs,
+      });
+
+      if (!res.transportOk) {
+        return {
+          ok: false,
+          status: 0,
+          opened: false,
+          code: res.code,
+          projectId: trimmedProjectId,
+          workspaceId: trimmedWorkspaceId || null,
+          error: res.error,
+          body: null,
+        };
+      }
+
+      if (res.status >= 200 && res.status < 300) {
+        const opened = res.body?.opened !== false;
+        return {
+          ok: opened,
+          status: res.status,
+          opened,
+          projectId: trimmedProjectId,
+          workspaceId: trimmedWorkspaceId || null,
+          ...(opened ? {} : { error: 'Not opened' }),
+          body: res.body,
+        };
+      }
+
+      const serverError =
+        readTrimmedString(res.body?.error) ||
+        readTrimmedString(res.body?.message) ||
+        `HTTP ${res.status}`;
+      return {
+        ok: false,
+        status: res.status,
+        opened: false,
+        ...(res.status === 409 ? { conflict: true } : {}),
+        projectId: trimmedProjectId,
+        workspaceId: trimmedWorkspaceId || null,
+        error: serverError,
+        body: res.body,
+      };
+    },
   };
 }
 
@@ -372,4 +435,12 @@ export async function unregisterProject(id, options = {}) {
 
 export async function unregisterWorkspace(projectId, workspaceId, options = {}) {
   return createRegistryClient(options).unregisterWorkspace(projectId, workspaceId);
+}
+
+export async function openProjectTab(projectId, workspaceIdOrOptions, maybeOptions) {
+  if (typeof workspaceIdOrOptions === 'string') {
+    return createRegistryClient(maybeOptions ?? {}).openProjectTab(projectId, workspaceIdOrOptions);
+  }
+  const opts = workspaceIdOrOptions && typeof workspaceIdOrOptions === 'object' ? workspaceIdOrOptions : {};
+  return createRegistryClient(opts).openProjectTab(projectId, opts.workspaceId);
 }
