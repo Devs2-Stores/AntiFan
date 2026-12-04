@@ -2453,6 +2453,9 @@ async function performPairingExchange(host, port, options = {}) {
         declaredEnvironment: declared.declaredEnvironment,
         actor: declared.actor,
         cwd: process.cwd(),
+        // Opt-in to first-pairing project bootstrap. The bridge is a different process, so the
+        // app-side env gate cannot see this variable: the flag travels with the pairing request.
+        autoProject: process.env.ANTIFAN_ORCA_AUTO_PROJECT === '1',
       });
       if (exchange?.proxyStale === true) {
         process.stderr.write(
@@ -5707,6 +5710,24 @@ if (require.main === module) {
       process.stdout.write(formatCoreAttemptReport(storeReport));
     }
     process.exit(0);
+  }
+  // Orca launches this server per agent workspace. Adopt that workspace as the pairing cwd so
+  // the Control Plane binds the session to the agent's worktree rather than Orca's install
+  // directory, and opt into first-pairing project bootstrap: a worktree nobody opened yet
+  // becomes its own AntiFan project instead of pairing to the default workspace.
+  // Orca exports the worktree as ORCA_WORKTREE_PATH (ORCA_WORKSPACE_ROOT is CLI-only), and the
+  // main repo as ORCA_ROOT_PATH, which is not the session folder.
+  const orcaWorkspaceRoot = [process.env.ORCA_WORKTREE_PATH, process.env.ORCA_WORKSPACE_ROOT]
+    .find((value) => typeof value === 'string' && value.trim() !== '')
+    ?.trim() ?? '';
+  if (orcaWorkspaceRoot) {
+    try {
+      const resolvedRoot = fs.realpathSync.native(orcaWorkspaceRoot);
+      if (fs.statSync(resolvedRoot).isDirectory()) process.chdir(resolvedRoot);
+    } catch {}
+  }
+  if (orcaWorkspaceRoot || process.env.ORCA_AGENT_SESSION_ID || process.env.ORCA_WORKTREE_ID) {
+    process.env.ANTIFAN_ORCA_AUTO_PROJECT = '1';
   }
   // Read the bootstrap channel BEFORE the MCP transport attaches to stdin: the transport would
   // otherwise consume a piped first line as a JSON-RPC frame.

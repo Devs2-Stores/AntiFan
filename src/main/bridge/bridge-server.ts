@@ -401,6 +401,10 @@ export class BridgeServer {
   // through the app's shell/capsule directory (wired in index.ts). Never set means every
   // mint lands on the construction host — the single-window bootstrap semantics.
   private mintHostResolver?: BridgeMintHostResolver;
+  // Resolve-or-mint the project a pairing client's cwd belongs to (Orca worktrees first use).
+  // Unset for standalone instances; the app wires it so a first-ever session in a folder binds
+  // to a real project instead of the default workspace.
+  private workspaceBootstrap?: (cwd: string) => Promise<{ projectId: string; workspaceId: string } | null>;
   private persistQueued: Promise<void> | null = null;
 
   public issueExtensionGrant(targetPartitionId: string, allowedDomains: string[] = DEFAULT_EXTENSION_ALLOWED_DOMAINS, ttlMs = 3600_000): ExtensionSessionGrant {
@@ -686,6 +690,18 @@ export class BridgeServer {
    */
   public setMintHostResolver(resolver?: BridgeMintHostResolver): void {
     this.mintHostResolver = resolver;
+  }
+
+  /**
+   * Installs the first-pairing project seam. Called with a pairing client's cwd when that cwd
+   * matched no open project; the app creates (or reopens) the capsule/project/workspace for it
+   * and surfaces the project window. Gated by the caller: only clients that opt in (the Orca
+   * MCP launcher) trigger it, so an arbitrary cwd never mints a project.
+   */
+  public setWorkspaceBootstrap(
+    bootstrap?: (cwd: string) => Promise<{ projectId: string; workspaceId: string } | null>,
+  ): void {
+    this.workspaceBootstrap = bootstrap;
   }
 
   /**
@@ -1651,6 +1667,40 @@ export class BridgeServer {
                 measuredWorkspace = this.controlPlaneRuntime?.resolveBrowserSessionWorkspace({
                   originTerminalSessionId: terminalSessionId,
                 });
+              }
+              // A first-ever session in a folder (an Orca worktree on its first launch) has no
+              // project yet, so the cwd fallback lands on the default workspace. The client that
+              // opts in asks the app to resolve-or-mint the project for that exact cwd and
+              // surface its window; the same fallback then resolves the real project. Gated by
+              // the client's own request, never by whatever cwd happens to be current.
+              if (
+                allowCwdFallback &&
+                !declaredProjectId &&
+                typeof data.cwd === 'string' &&
+                data.cwd.trim() &&
+                this.workspaceBootstrap &&
+                data.autoProject === true
+              ) {
+                try {
+                  const bootstrapped = await this.workspaceBootstrap(data.cwd);
+                  if (bootstrapped) {
+                    measuredWorkspace = this.controlPlaneRuntime?.resolveBrowserSessionWorkspace({
+                      tabId: evidenceTabId,
+                      originTerminalSessionId: terminalSessionId,
+                      declaredProjectId: bootstrapped.projectId,
+                      declaredWorkspaceId: bootstrapped.workspaceId,
+                      allowCwdFallback: true,
+                      cwd: data.cwd,
+                    }) ?? measuredWorkspace;
+                  }
+                } catch (bootstrapError: unknown) {
+                  // A failed mint must not refuse the pairing: the session still pairs to the
+                  // default workspace and the caller sees the usual project-less scope.
+                  console.warn(
+                    '[BridgeServer] auto project bootstrap failed:',
+                    bootstrapError instanceof Error ? bootstrapError.message : String(bootstrapError),
+                  );
+                }
               }
               const projectId = measuredWorkspace?.projectId || declaredProjectId || binding?.projectId || 'default-project';
               const workspaceId = measuredWorkspace?.id || declaredWorkspaceId || binding?.workspaceId || 'default-workspace';

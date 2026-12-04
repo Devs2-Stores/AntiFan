@@ -12,6 +12,7 @@ import { StorageLocations } from '../../src/main/config/storage-locations';
 import { ControlPlaneRuntime } from '../../src/main/control-plane/control-plane-runtime';
 import { ProjectRegistry, ProjectShopBindingStore, PROJECT_SHOP_BINDINGS_FILE } from '../../src/main/project/project-registry';
 import { WorkspaceCapsuleManager } from '../../src/main/project/workspace-capsule';
+import { ensureProjectForWorkspace } from '../../src/main/project/auto-project';
 import { AttachmentRegistry } from '../../src/main/run/attachment-registry';
 import { flushMcpAuditEvents, mcpAuditDir } from '../../src/main/session/audit-sink';
 import {
@@ -612,6 +613,48 @@ describe('P0.1 ProjectShopBinding, pairing identity & external tab scope', () =>
       const actorOrder = audits.map((e) => e.actor?.actorId).filter((id) => id === 'fifo-1' || id === 'fifo-2');
       assert.deepEqual(actorOrder, ['fifo-1', 'fifo-2']);
       assert.ok(audits.every((e) => e.outcome === 'would-deny' && e.errorCode === 'SHOP_IDENTITY_MISMATCH'));
+    } finally {
+      fx.dispose();
+    }
+  });
+
+  it('mints the project for an opted-in Orca worktree cwd and re-resolves the pairing onto it', async () => {
+    const fx = await createPairingHarness();
+    try {
+      const worktree = path.join(tmpDir, 'orca-worktree');
+      fs.mkdirSync(worktree, { recursive: true });
+      const capsules = new WorkspaceCapsuleManager({
+        filePath: path.join(configDir, 'workspace-capsules.json'),
+        affiliationAuthority: { projectRegistry: fx.runtime.projects },
+      });
+      const bootstrapped: string[] = [];
+      fx.server.setWorkspaceBootstrap(async (cwd) => {
+        bootstrapped.push(cwd);
+        const result = await ensureProjectForWorkspace(
+          { registry: fx.runtime.projects, capsules, dataRoot: StorageLocations.getControlPlaneDir() },
+          cwd,
+        );
+        return result ? { projectId: result.projectId, workspaceId: result.workspaceId } : null;
+      });
+
+      const code = fx.server.issuePairingCode({ clientClass: 'mcp' }).code;
+      const res = await postExchange(fx.port, {
+        code,
+        clientClass: 'mcp',
+        cwd: worktree,
+        autoProject: true,
+      });
+      assert.equal(res.status, 200, JSON.stringify(res.body));
+      assert.deepEqual(bootstrapped, [worktree], 'the bridge asks for the cwd it measured, once');
+      const projectId = String(res.body.projectId);
+      assert.notEqual(projectId, fx.defaultProjectId, 'the pairing lands on the minted project, not the default');
+      const workspaces = fx.runtime.projects.listWorkspaces(projectId);
+      assert.equal(workspaces.length, 1);
+      const [mintedWorkspace] = workspaces;
+      assert.ok(mintedWorkspace);
+      assert.equal(path.resolve(String(mintedWorkspace.rootPath)), path.resolve(worktree));
+      assert.equal(String(res.body.workspaceId), mintedWorkspace.id);
+      assert.ok(capsules.list().some((capsule) => capsule.projectId === projectId), 'a capsule was created for the folder');
     } finally {
       fx.dispose();
     }

@@ -27,6 +27,7 @@ import { StorageLocations, DISK_CACHE_BYTES, MEDIA_CACHE_BYTES, rendererProcessL
 import { appendBootIdentity, BOOT_IDENTITY_JOURNAL_FILE } from './config/boot-identity-journal';
 import { WorkspaceCapsuleManager, canonicalFolderKey, findReusableCapsule, type WorkspaceCapsule } from './project/workspace-capsule';
 import { ProjectRegistry } from './project/project-registry';
+import { ensureProjectForWorkspace } from './project/auto-project';
 import { ProjectPreferences, PROJECT_PREFERENCES_FILE } from './project/project-preferences';
 import { reconcileProjectRecords } from './project/project-reconcile';
 import { isUnderLeaderScratchRoot, registerLeaderProjectRemovalPort, registerLeaderPlacementAdoptPort, type LeaderMintedCapsuleRemoval, type LeaderMintedProjectRemoval, type LeaderMintOwner } from './leader/leader-runtime';
@@ -5784,6 +5785,34 @@ async function createWindow(): Promise<void> {
     // getActiveTabId defaults). This is the same authority index the mint resolver
     // consults.
     bridgeServer.setTabHostResolver((tabId) => tabAuthorities.hostForTab(tabId));
+    // A pairing client that runs in a folder no project owns yet (an Orca worktree on its first
+    // session) asks for its project here: mint/reopen the capsule, then surface that project's
+    // window. Opt-in is the client's env gate read by BridgeServer; this callback only acts on
+    // the folder it is handed and never on the app's active window.
+    bridgeServer.setWorkspaceBootstrap(async (cwd) => {
+      if (isShuttingDown) return null;
+      if (!capsuleManager) await app.whenReady();
+      if (isShuttingDown || !capsuleManager) return null;
+      const resolved = await ensureProjectForWorkspace(
+        {
+          registry: projectRegistry,
+          capsules: capsuleManager,
+          dataRoot: StorageLocations.getControlPlaneDir(),
+        },
+        cwd,
+      );
+      if (!resolved) return null;
+      if (!isKnownProjectId(resolved.projectId)) return resolved;
+      try {
+        await ensureProjectWindow({ kind: 'project', projectId: resolved.projectId }, 'agent-visible');
+      } catch (err) {
+        console.warn(
+          '[antifan] project window for a bootstrapped session did not open:',
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+      return resolved;
+    });
     bridgeServer.setAgentTerminalHold(agentHoldsTerminal);
     recordBenchmark({ surface: 'startup', name: 'bridgeCtor' });
     const bridgePort = await bridgeServer.start();
