@@ -5,6 +5,8 @@ export const DEFAULT_REGISTRY_PORT = 20150;
 export const REGISTRY_PORT_ENV = 'ANTIFAN_REGISTRY_PORT';
 export const DEFAULT_TIMEOUT_MS = 3000;
 
+const VALID_ROLES = new Set(['project', 'worker']);
+
 function readTrimmedString(value) {
   if (typeof value !== 'string') return '';
   return value.trim();
@@ -49,14 +51,35 @@ function parseJsonSafe(rawText) {
   }
 }
 
-function extractProjectId(body) {
-  if (!body || typeof body !== 'object') return null;
-  const candidates = [body.id, body.projectId, body.project?.id];
+function firstNonBlank(candidates) {
   for (const candidate of candidates) {
     const trimmed = readTrimmedString(candidate);
     if (trimmed.length > 0) return trimmed;
   }
   return null;
+}
+
+function extractIds(body) {
+  if (!body || typeof body !== 'object') {
+    return { id: null, projectId: null, workspaceId: null };
+  }
+  const explicitProjectId = firstNonBlank([body.projectId, body.project?.id, body.parentProjectId]);
+  const explicitWorkspaceId = firstNonBlank([body.workspaceId, body.workspace?.id]);
+  const genericId = readTrimmedString(body.id) || null;
+
+  const projectId =
+    explicitProjectId ??
+    (explicitWorkspaceId
+      ? genericId && genericId !== explicitWorkspaceId
+        ? genericId
+        : null
+      : genericId);
+  const workspaceId =
+    explicitWorkspaceId ??
+    (explicitProjectId && genericId && genericId !== explicitProjectId ? genericId : null);
+  const id = genericId ?? explicitProjectId ?? explicitWorkspaceId ?? null;
+
+  return { id, projectId, workspaceId };
 }
 
 function sendJsonRequest({ port, method, path: reqPath, payload, timeoutMs }) {
@@ -162,6 +185,27 @@ export function createRegistryClient(options = {}) {
       }
 
       const payload = { name, path: projectPath };
+
+      const parentPath = readTrimmedString(input?.parentPath);
+      if (parentPath.length > 0) {
+        payload.parentPath = parentPath;
+      }
+
+      const parentProjectId = readTrimmedString(input?.parentProjectId);
+      if (parentProjectId.length > 0) {
+        payload.parentProjectId = parentProjectId;
+      }
+
+      if (input?.role !== undefined && input?.role !== null) {
+        const role = readTrimmedString(input.role);
+        if (role.length > 0) {
+          if (!VALID_ROLES.has(role)) {
+            throw new TypeError(`Invalid project role: ${role}`);
+          }
+          payload.role = role;
+        }
+      }
+
       const orchestrationRunId = readTrimmedString(input?.orchestrationRunId);
       if (orchestrationRunId.length > 0) {
         payload.orchestrationRunId = orchestrationRunId;
@@ -187,10 +231,13 @@ export function createRegistryClient(options = {}) {
       }
 
       if (res.status >= 200 && res.status < 300) {
+        const ids = extractIds(res.body);
         return {
           ok: true,
           status: res.status,
-          id: extractProjectId(res.body),
+          id: ids.id,
+          projectId: ids.projectId,
+          workspaceId: ids.workspaceId,
           body: res.body,
         };
       }
@@ -227,6 +274,7 @@ export function createRegistryClient(options = {}) {
           status: 0,
           code: res.code,
           id: trimmedId,
+          projectId: trimmedId,
           error: res.error,
           body: null,
         };
@@ -237,6 +285,7 @@ export function createRegistryClient(options = {}) {
           ok: true,
           status: res.status,
           id: trimmedId,
+          projectId: trimmedId,
           body: res.body,
         };
       }
@@ -250,6 +299,62 @@ export function createRegistryClient(options = {}) {
         status: res.status,
         ...(res.status === 404 ? { notFound: true } : {}),
         id: trimmedId,
+        projectId: trimmedId,
+        error: serverError,
+        body: res.body,
+      };
+    },
+
+    async unregisterWorkspace(projectId, workspaceId) {
+      const trimmedProjectId = readTrimmedString(projectId);
+      const trimmedWorkspaceId = readTrimmedString(workspaceId);
+      if (trimmedProjectId.length === 0) {
+        throw new TypeError('Project id must be a non-blank string');
+      }
+      if (trimmedWorkspaceId.length === 0) {
+        throw new TypeError('Workspace id must be a non-blank string');
+      }
+
+      const port = currentPort();
+      const res = await sendJsonRequest({
+        port,
+        method: 'DELETE',
+        path: `/projects/${encodeURIComponent(trimmedProjectId)}/workspaces/${encodeURIComponent(trimmedWorkspaceId)}`,
+        timeoutMs,
+      });
+
+      if (!res.transportOk) {
+        return {
+          ok: false,
+          status: 0,
+          code: res.code,
+          projectId: trimmedProjectId,
+          workspaceId: trimmedWorkspaceId,
+          error: res.error,
+          body: null,
+        };
+      }
+
+      if (res.status >= 200 && res.status < 300) {
+        return {
+          ok: true,
+          status: res.status,
+          projectId: trimmedProjectId,
+          workspaceId: trimmedWorkspaceId,
+          body: res.body,
+        };
+      }
+
+      const serverError =
+        readTrimmedString(res.body?.error) ||
+        readTrimmedString(res.body?.message) ||
+        `HTTP ${res.status}`;
+      return {
+        ok: false,
+        status: res.status,
+        ...(res.status === 404 ? { notFound: true } : {}),
+        projectId: trimmedProjectId,
+        workspaceId: trimmedWorkspaceId,
         error: serverError,
         body: res.body,
       };
@@ -263,4 +368,8 @@ export async function registerProject(input, options = {}) {
 
 export async function unregisterProject(id, options = {}) {
   return createRegistryClient(options).unregisterProject(id);
+}
+
+export async function unregisterWorkspace(projectId, workspaceId, options = {}) {
+  return createRegistryClient(options).unregisterWorkspace(projectId, workspaceId);
 }
