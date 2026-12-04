@@ -387,6 +387,18 @@ body.is-web-shown #terminal {
   visibility: hidden;
 }
 
+/* Chromium-first Web mode: the Web Hub brand header only repeats the shop chrome above the
+   browser toolbar, so it collapses and lets the tab strip and omnibox sit directly under the
+   window title bar. Terminal mode keeps the header (brand, restart, animations, fullscreen). */
+body.is-web-shown .standalone.tabs-sidebar > header {
+  display: none;
+}
+
+body.is-web-shown .standalone.tabs-sidebar {
+  padding-top: 4px;
+  row-gap: 6px;
+}
+
 .web-hub-empty-state {
   position: absolute;
   inset: 0;
