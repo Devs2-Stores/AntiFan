@@ -4023,8 +4023,11 @@ function isDockPreferred(shell: ProjectWindowShell): boolean {
 function projectWebState(): ProjectWebState {
   const ids = new Set<string>(dockStore().detached());
   for (const shell of liveProjectShells()) if (shell.owner.kind === 'project') ids.add(shell.owner.projectId);
+  const stateById = new Map(listRegisteredProjects().map((project) => [project.id, project.state]));
   const projects: ProjectWebState['projects'] = {};
   for (const projectId of ids) {
+    // Same ghost rule as the sidebar: a closed row's hub keeps no manager web tab.
+    if ((stateById.get(projectId) || 'open') !== 'open') continue;
     const shell = liveShellFor(ownerKey({ kind: 'project', projectId }));
     const host = shell ? tabAuthorities.hostForShell(shell) : undefined;
     projects[projectId] = { docked: dockStore().isDocked(projectId), tabCount: host ? host.getTabList().length : 0, live: Boolean(shell) };
