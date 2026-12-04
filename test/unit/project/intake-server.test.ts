@@ -12,6 +12,7 @@ import {
 } from '../../../src/main/project/project-registry';
 import { ProjectPreferences } from '../../../src/main/project/project-preferences';
 import { ProjectIntakeServer } from '../../../src/main/project/intake-server';
+import { CONTROL_PLANE_DEFAULT_PROJECT_ID, CONTROL_PLANE_DEFAULT_WORKSPACE_ID } from '../../../src/shared/control-plane-contracts';
 
 function makeServer(): ProjectIntakeServer {
   return new ProjectIntakeServer({
@@ -219,6 +220,7 @@ describe('intake server hardening', () => {
       const junk = server.openProject({ name: 'Junk', path: junkPath });
       const stale = server.openProject({ name: 'Stale', path: stalePath });
       staleId = stale.project.id;
+      registry.ensureInitialWorkspace(CONTROL_PLANE_DEFAULT_PROJECT_ID, CONTROL_PLANE_DEFAULT_WORKSPACE_ID, '', path.join(tmpDir, 'data'));
 
       const result = server.pruneProjects([keep.project.id, '   ']);
       assert.deepEqual([...result.closed].sort(), [junk.project.id, stale.project.id].sort());
@@ -226,7 +228,8 @@ describe('intake server hardening', () => {
       assert.equal(result.affiliationCleared, 1);
       assert.deepEqual(result.affiliationKept, [stale.project.id]);
       assert.deepEqual([...pruned].sort(), [junk.project.id, stale.project.id].sort());
-      assert.deepEqual(server.list().map((row) => row.project.id), [keep.project.id]);
+      assert.deepEqual(server.list().map((row) => row.project.id).filter((id) => id !== CONTROL_PLANE_DEFAULT_PROJECT_ID), [keep.project.id]);
+      assert.equal(registry.getProject(CONTROL_PLANE_DEFAULT_PROJECT_ID).state, 'open', 'prune never closes the control-plane identity');
 
       const again = server.pruneProjects([keep.project.id]);
       assert.deepEqual(again.closed, [], 'an already-closed row is never reported twice');

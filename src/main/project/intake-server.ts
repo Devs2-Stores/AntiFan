@@ -15,7 +15,7 @@
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { normalizeProjectPath, type ProjectRegistry } from './project-registry';
-import type { ProjectRecord, WorkspaceRecord } from '../../shared/control-plane-contracts';
+import { CONTROL_PLANE_DEFAULT_PROJECT_ID, type ProjectRecord, type WorkspaceRecord } from '../../shared/control-plane-contracts';
 
 const MAX_BODY_BYTES = 64 * 1024;
 const DEFAULT_PORT = 20150;
@@ -225,7 +225,9 @@ export class ProjectIntakeServer {
     const affiliationKept: string[] = [];
     let affiliationCleared = 0;
     for (const project of this.registry.listProjects()) {
-      if (project.state !== 'open' || keep.has(project.id)) continue;
+      // The control-plane lease identity is not a sidebar project; closing it would detach the
+      // default workspace every unbound capability resolves through.
+      if (project.state !== 'open' || keep.has(project.id) || project.id === CONTROL_PLANE_DEFAULT_PROJECT_ID) continue;
       // Closing detaches the workspaces, so the folders must be read before the close.
       const workspacePaths = this.registry.listWorkspaces(project.id).map((workspace) => workspace.rootPath);
       try {
