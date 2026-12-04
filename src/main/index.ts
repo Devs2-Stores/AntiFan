@@ -27,6 +27,7 @@ import { StorageLocations, DISK_CACHE_BYTES, MEDIA_CACHE_BYTES, rendererProcessL
 import { appendBootIdentity, BOOT_IDENTITY_JOURNAL_FILE } from './config/boot-identity-journal';
 import { WorkspaceCapsuleManager, canonicalFolderKey, findReusableCapsule, type WorkspaceCapsule } from './project/workspace-capsule';
 import { ProjectRegistry } from './project/project-registry';
+import { ProjectIntakeServer } from './project/intake-server';
 import { ProjectPreferences, PROJECT_PREFERENCES_FILE } from './project/project-preferences';
 import { reconcileProjectRecords } from './project/project-reconcile';
 import {
@@ -3113,6 +3114,55 @@ export function projectStoredStatuses(): ProjectStoredStatus[] {
 }
 
 /** Every live window re-reads the project list: one moved (opened, renamed, recoloured, removed). */
+/**
+ * Loopback intake the Orca plugin registers workspaces with. Started after the registry is
+ * live, so a registration lands on the same records the renderer reads. Best-effort: a port
+ * already held by a stale instance is logged and the app still boots (tabs stay drivable).
+ */
+let projectIntakeServer: ProjectIntakeServer | null = null;
+
+async function openWorkspaceWebTab(project: ProjectRecord, workspace: WorkspaceRecord): Promise<boolean> {
+  try {
+    const owner = { kind: 'project', projectId: project.id } as const;
+    const runtime = await ensureProjectWindow(owner, 'agent');
+    runtime.host.createTab(undefined, true, { plane: 'agent' });
+    recordLifecycleEvent('project-intake.open-tab', { projectId: project.id, workspaceId: workspace.id });
+    return true;
+  } catch (error) {
+    recordLifecycleEvent('project-intake.open-tab.failed', { projectId: project.id, detail: String(error) });
+    return false;
+  }
+}
+
+function startProjectIntake(): void {
+  if (projectIntakeServer) return;
+  const port = Number(process.env.ANTIFAN_REGISTRY_PORT ?? 20150);
+  const server = new ProjectIntakeServer({
+    registry: projectRegistry,
+    dataRoot: StorageLocations.getDataRoot(),
+    port,
+    onChange: (change) => {
+      recordLifecycleEvent('project-intake.change', { kind: change.kind });
+      broadcastProjectInventoryChanged();
+    },
+    onOpenTab: (project, workspace) => openWorkspaceWebTab(project, workspace),
+    log: (message) => console.warn(`[project-intake] ${message}`),
+  });
+  projectIntakeServer = server;
+  server.start()
+    .then((boundPort) => recordLifecycleEvent('project-intake.started', { port: boundPort }))
+    .catch((error: unknown) => {
+      recordLifecycleEvent('project-intake.failed', { port, detail: String(error) });
+      console.warn(`[project-intake] port ${port} unavailable:`, error);
+      if (projectIntakeServer === server) projectIntakeServer = null;
+    });
+}
+
+function stopProjectIntake(): void {
+  projectIntakeServer?.dispose();
+  projectIntakeServer = null;
+}
+
 function broadcastProjectInventoryChanged(): void {
   for (const host of tabAuthorities.hosts()) {
     try {
@@ -5088,6 +5138,7 @@ app.whenReady().then(async () => {
   }
   synchronizeCapsulesWithRegistry(capsuleManager, projectRegistry, StorageLocations.getControlPlaneDir());
   registerPreviewProtocolHandler(capsuleManager);
+  startProjectIntake();
   await createWindow();
   recordBenchmark({ surface: 'startup', name: 'windowCreated' });
 
@@ -5376,6 +5427,7 @@ app.on('before-quit', (event) => {
   requestApplicationQuit('before-quit');
 });
 app.on('will-quit', () => {
+  stopProjectIntake();
   willQuitDelivered = true;
   recordLifecycleEvent('will-quit', { committed: closeCoordinator.hasCommittedShutdown() });
   // Synchronous and idempotent, deliberately: the committed teardown already flushed and

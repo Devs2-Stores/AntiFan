@@ -21,7 +21,7 @@ export interface IntakeServerOptions {
   /** Called after a project/workspace was created, attached, detached or closed. */
   readonly onChange?: (change: IntakeChange) => void;
   /** Opens the project's (or one workspace's) Web tab; true when the app opened it. */
-  readonly onOpenTab?: (project: ProjectRecord, workspace: WorkspaceRecord) => boolean;
+  readonly onOpenTab?: (project: ProjectRecord, workspace: WorkspaceRecord) => boolean | Promise<boolean>;
   readonly port?: number;
   readonly host?: string;
   readonly log?: (message: string) => void;
@@ -81,7 +81,7 @@ export class ProjectIntakeServer {
   private readonly registry: ProjectRegistry;
   private readonly dataRoot: string;
   private readonly onChange: ((change: IntakeChange) => void) | undefined;
-  private readonly onOpenTab: ((project: ProjectRecord, workspace: WorkspaceRecord) => boolean) | undefined;
+  private readonly onOpenTab: ((project: ProjectRecord, workspace: WorkspaceRecord) => boolean | Promise<boolean>) | undefined;
   private readonly requestedPort: number;
   private readonly host: string;
   private readonly log: (message: string) => void;
@@ -138,7 +138,7 @@ export class ProjectIntakeServer {
     return { project, workspace, created: true, nested: false };
   }
 
-  openTab(projectId: string, workspaceId?: string): boolean {
+  async openTab(projectId: string, workspaceId?: string): Promise<boolean> {
     let project: ProjectRecord;
     try {
       project = this.registry.getProject(projectId);
@@ -151,7 +151,7 @@ export class ProjectIntakeServer {
       ? workspaces.find((item) => item.id === workspaceId)
       : workspaces[0];
     if (!workspace) return false;
-    const opened = this.onOpenTab?.(project, workspace) ?? false;
+    const opened = (await this.onOpenTab?.(project, workspace)) ?? false;
     if (opened) this.log(`intake: opened tab for ${project.id}/${workspace.id}`);
     return opened;
   }
@@ -255,7 +255,7 @@ export class ProjectIntakeServer {
     if (openMatch && req.method === 'POST') {
       const body = (await readJsonBody(req)) as { workspaceId?: unknown } | undefined;
       const workspaceId = typeof body?.workspaceId === 'string' ? body.workspaceId : undefined;
-      const opened = this.openTab(decodeURIComponent(openMatch[1]!), workspaceId);
+      const opened = await this.openTab(decodeURIComponent(openMatch[1]!), workspaceId);
       return sendJson(res, opened ? 200 : 409, { opened });
     }
 
