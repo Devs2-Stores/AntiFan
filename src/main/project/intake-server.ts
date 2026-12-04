@@ -1,0 +1,252 @@
+/**
+ * Loopback HTTP intake for externally-owned project registration (Orca plugin).
+ *
+ * The Web-Hub-only AntiFan no longer derives projects from terminal sessions; an outer
+ * tool registers a workspace when it opens one and unregisters it on close. This module
+ * is deliberately thin: it validates the request, maps it onto ProjectRegistry, and reports
+ * the resulting ids. It owns no storage of its own, so a restart cannot diverge from the
+ * registry the renderer reads.
+ */
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { ProjectRegistry } from './project-registry';
+import type { ProjectRecord, WorkspaceRecord } from '../../shared/control-plane-contracts';
+
+const MAX_BODY_BYTES = 64 * 1024;
+const DEFAULT_PORT = 20150;
+
+export interface IntakeServerOptions {
+  readonly registry: ProjectRegistry;
+  /** AntiFan data root passed to new project records. */
+  readonly dataRoot: string;
+  /** Called after a project/workspace was created, attached, detached or closed. */
+  readonly onChange?: (change: IntakeChange) => void;
+  readonly port?: number;
+  readonly host?: string;
+  readonly log?: (message: string) => void;
+}
+
+export type IntakeChange =
+  | { kind: 'project-opened'; project: ProjectRecord; workspace: WorkspaceRecord }
+  | { kind: 'project-closed'; projectId: string }
+  | { kind: 'workspace-attached'; project: ProjectRecord; workspace: WorkspaceRecord }
+  | { kind: 'workspace-detached'; projectId: string; workspaceId: string };
+
+export interface IntakeOpenResult {
+  readonly project: ProjectRecord;
+  readonly workspace: WorkspaceRecord;
+  /** True when this call created the project record (false = reused existing). */
+  readonly created: boolean;
+  /** True when the workspace was attached to an existing parent project instead of a new one. */
+  readonly nested: boolean;
+}
+
+function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
+  res.end(body);
+}
+
+function readJsonBody(req: IncomingMessage): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        reject(new Error('body-too-large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) return resolve(undefined);
+      try { resolve(JSON.parse(raw)); } catch { reject(new Error('invalid-json')); }
+    });
+    req.on('error', reject);
+  });
+}
+
+function normalizePath(input: unknown): string | undefined {
+  if (typeof input !== 'string') return undefined;
+  const trimmed = input.trim();
+  if (!trimmed) return undefined;
+  return trimmed.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+export class ProjectIntakeServer {
+  private readonly registry: ProjectRegistry;
+  private readonly dataRoot: string;
+  private readonly onChange: ((change: IntakeChange) => void) | undefined;
+  private readonly requestedPort: number;
+  private readonly host: string;
+  private readonly log: (message: string) => void;
+  private server: Server | null = null;
+  private listeningPort = 0;
+
+  constructor(options: IntakeServerOptions) {
+    this.registry = options.registry;
+    this.dataRoot = options.dataRoot;
+    this.onChange = options.onChange;
+    this.requestedPort = options.port ?? DEFAULT_PORT;
+    this.host = options.host ?? '127.0.0.1';
+    this.log = options.log ?? (() => {});
+  }
+
+  get port(): number {
+    return this.listeningPort || this.requestedPort;
+  }
+
+  /** Idempotent open: the same workspace path maps onto one project, never two. */
+  openProject(input: unknown): IntakeOpenResult {
+    const body = (input ?? {}) as {
+      name?: unknown;
+      path?: unknown;
+      parentPath?: unknown;
+      parentProjectId?: unknown;
+    };
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    if (!name) throw new IntakeError(400, 'name-required');
+    const workspacePath = typeof body.path === 'string' ? body.path.trim() : '';
+    if (!workspacePath) throw new IntakeError(400, 'path-required');
+    const key = normalizePath(workspacePath);
+    if (!key) throw new IntakeError(400, 'path-required');
+
+    const existing = this.findOpenByPath(key);
+    if (existing) return { ...existing, created: false, nested: existing.nested };
+
+    const parent = this.resolveParent(body.parentPath, body.parentProjectId);
+    if (parent) {
+      const workspace = this.registry.attachWorkspace(parent.id, workspacePath);
+      this.onChange?.({ kind: 'workspace-attached', project: parent, workspace });
+      this.log(`intake: attached ${workspace.rootPath} under ${parent.id}`);
+      return { project: parent, workspace, created: false, nested: true };
+    }
+
+    const project = this.registry.createProject(name, this.dataRoot);
+    const workspace = this.registry.attachWorkspace(project.id, workspacePath);
+    if (body.parentPath !== undefined || body.parentProjectId !== undefined) {
+      this.log(`intake: WARNING unresolved parent for ${workspacePath}; created top-level project ${project.id}`);
+    }
+    this.onChange?.({ kind: 'project-opened', project, workspace });
+    this.log(`intake: opened ${project.id} (${name}) at ${workspace.rootPath}`);
+    return { project, workspace, created: true, nested: false };
+  }
+
+  detachWorkspace(projectId: string, workspaceId: string): boolean {
+    try {
+      this.registry.detachWorkspace(workspaceId, projectId);
+    } catch {
+      return false;
+    }
+    this.onChange?.({ kind: 'workspace-detached', projectId, workspaceId });
+    this.log(`intake: detached ${workspaceId} from ${projectId}`);
+    return true;
+  }
+
+  closeProject(projectId: string): boolean {
+    const project = this.registry.listProjects().find((item) => item.id === projectId);
+    if (!project || project.state === 'closed') return false;
+    this.registry.closeProject(projectId);
+    this.onChange?.({ kind: 'project-closed', projectId });
+    this.log(`intake: closed ${projectId}`);
+    return true;
+  }
+
+  list(): Array<{ project: ProjectRecord; workspaces: WorkspaceRecord[] }> {
+    return this.registry
+      .listProjects()
+      .filter((project) => project.state === 'open')
+      .map((project) => ({ project, workspaces: this.registry.listWorkspaces(project.id) }));
+  }
+
+  async start(): Promise<number> {
+    if (this.server) return this.listeningPort;
+    const server = createServer((req, res) => {
+      this.handle(req, res).catch((error: unknown) => {
+        const status = error instanceof IntakeError ? error.status : 500;
+        sendJson(res, status, { error: error instanceof Error ? error.message : 'internal-error' });
+      });
+    });
+    this.server = server;
+    await new Promise<void>((resolve, reject) => {
+      const onError = (error: Error): void => reject(error);
+      server.once('error', onError);
+      server.listen(this.requestedPort, this.host, () => {
+        server.off('error', onError);
+        resolve();
+      });
+    });
+    const address = server.address();
+    this.listeningPort = typeof address === 'object' && address ? address.port : this.requestedPort;
+    this.log(`intake: listening on http://${this.host}:${this.listeningPort}`);
+    return this.listeningPort;
+  }
+
+  dispose(): void {
+    this.server?.close();
+    this.server = null;
+    this.listeningPort = 0;
+  }
+
+  private resolveParent(parentPath: unknown, parentProjectId: unknown): ProjectRecord | undefined {
+    if (typeof parentProjectId === 'string' && parentProjectId.trim()) {
+      try {
+        const project = this.registry.getProject(parentProjectId.trim());
+        if (project.state === 'open') return project;
+      } catch {
+        return undefined;
+      }
+    }
+    const key = normalizePath(parentPath);
+    if (!key) return undefined;
+    const found = this.findOpenByPath(key);
+    return found?.project;
+  }
+
+  private findOpenByPath(key: string): { project: ProjectRecord; workspace: WorkspaceRecord; nested: boolean } | undefined {
+    for (const project of this.registry.listProjects()) {
+      if (project.state !== 'open') continue;
+      for (const workspace of this.registry.listWorkspaces(project.id)) {
+        if (normalizePath(workspace.rootPath) !== key) continue;
+        const nested = this.registry.listWorkspaces(project.id).length > 1;
+        return { project, workspace, nested };
+      }
+    }
+    return undefined;
+  }
+
+  private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const url = new URL(req.url ?? '/', `http://${this.host}`);
+    const pathname = url.pathname.replace(/\/+$/, '') || '/';
+
+    if (req.method === 'GET' && pathname === '/health') return sendJson(res, 200, { ok: true });
+    if (req.method === 'GET' && pathname === '/projects') return sendJson(res, 200, { projects: this.list() });
+
+    if (req.method === 'POST' && pathname === '/projects') {
+      const result = this.openProject(await readJsonBody(req));
+      return sendJson(res, 200, result);
+    }
+
+    const workspaceMatch = /^\/projects\/([^/]+)\/workspaces\/([^/]+)$/.exec(pathname);
+    if (workspaceMatch && req.method === 'DELETE') {
+      const removed = this.detachWorkspace(decodeURIComponent(workspaceMatch[1]!), decodeURIComponent(workspaceMatch[2]!));
+      return sendJson(res, removed ? 200 : 404, { removed });
+    }
+
+    const projectMatch = /^\/projects\/([^/]+)$/.exec(pathname);
+    if (projectMatch && req.method === 'DELETE') {
+      const removed = this.closeProject(decodeURIComponent(projectMatch[1]!));
+      return sendJson(res, removed ? 200 : 404, { removed });
+    }
+
+    sendJson(res, 404, { error: 'not-found' });
+  }
+}
+
+export class IntakeError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
