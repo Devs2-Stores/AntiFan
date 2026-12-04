@@ -5744,6 +5744,17 @@ if (require.main === module) {
   server.oninitialized = () => {
     schedulePrewarmCoreWorker();
   };
+  // Orca runs one server per agent session and expects that session's project window before the
+  // agent asks for anything. Registration is normally deferred until the first tool call, so an
+  // Orca session that never touches a tab would stay invisible; pair here instead. Other clients
+  // keep the lazy path because their process may outlive many projects.
+  if (!bootstrap && process.env.ANTIFAN_ORCA_AUTO_PROJECT === '1') {
+    setImmediate(() => {
+      autohealSession().catch((error) => {
+        process.stderr.write(`[antifan-mcp] eager pairing failed: ${error instanceof Error ? error.message : String(error)}\n`);
+      });
+    });
+  }
   server.connect(new LiteStdioTransport())
     .then(() => {
       backgroundFallbackTimer = setTimeout(() => {
