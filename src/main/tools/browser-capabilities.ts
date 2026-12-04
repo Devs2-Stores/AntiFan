@@ -878,6 +878,8 @@ interface NormalizedFileUploadParams {
 }
 
 const FILE_UPLOAD_EXAMPLE = '{"refOrSelector":"#main","filePaths":["C:/path/to/file.txt"]}';
+const FILE_UPLOAD_ACCEPTED_KEYS =
+  "target: 'refOrSelector' | 'ref' | 'selector'; files: 'filePaths' | 'files' | 'paths' | 'filePath' | 'path' | 'file' (string or string[]); optional: 'viaFileChooser' (boolean), 'workspaceRoot' (string), 'tabId', 'paneId' ('desktop'|'mobile')";
 const FILE_UPLOAD_CONTROL_CHAR_RE = /[\x00-\x1f]/;
 
 function normalizeUploadPathEntry(raw: string): string {
@@ -924,7 +926,7 @@ export function normalizeFileUploadParams(raw: FileUploadParams | undefined | nu
   if (typeof rawTarget !== 'string' || !rawTarget.trim()) {
     throw new CapabilityError(
       'INVALID_ARGUMENT',
-      `file_upload requires 'refOrSelector' (or alias 'ref'/'selector') as a non-empty string (received ${rawTarget === undefined ? 'undefined' : typeof rawTarget}). Example: ${FILE_UPLOAD_EXAMPLE}`,
+      `file_upload: field 'refOrSelector' (alias 'ref'/'selector') must be a non-empty string (received ${rawTarget === undefined ? 'undefined' : typeof rawTarget}). Accepted keys - ${FILE_UPLOAD_ACCEPTED_KEYS}. Example: ${FILE_UPLOAD_EXAMPLE}`,
       { invalid: ['refOrSelector'], example: FILE_UPLOAD_EXAMPLE }
     );
   }
@@ -948,7 +950,7 @@ export function normalizeFileUploadParams(raw: FileUploadParams | undefined | nu
     const received = rawFiles === undefined ? 'undefined' : Array.isArray(rawFiles) ? 'empty array' : typeof rawFiles === 'string' ? 'empty string' : typeof rawFiles;
     throw new CapabilityError(
       'INVALID_ARGUMENT',
-      `file_upload requires 'filePaths' (or alias 'files'/'paths'/'filePath'/'path'/'file') as a non-empty path string or string[] (received ${received}). Example: ${FILE_UPLOAD_EXAMPLE}`,
+      `file_upload: field 'filePaths' (alias 'files'/'paths'/'filePath'/'path'/'file') must be a non-empty path string or string[] (received ${received}). Accepted keys - ${FILE_UPLOAD_ACCEPTED_KEYS}. Example: ${FILE_UPLOAD_EXAMPLE}`,
       { invalid: ['filePaths'], example: FILE_UPLOAD_EXAMPLE }
     );
   }
@@ -960,14 +962,14 @@ export function normalizeFileUploadParams(raw: FileUploadParams | undefined | nu
       const desc = typeof entry === 'string' ? 'empty string' : typeof entry;
       throw new CapabilityError(
         'INVALID_ARGUMENT',
-        `file_upload requires every entry in 'filePaths' to be a non-empty string (filePaths[${i}] is ${desc}). Example: ${FILE_UPLOAD_EXAMPLE}`,
+        `file_upload: every entry in 'filePaths' must be a non-empty string (filePaths[${i}] is ${desc}). Accepted keys - ${FILE_UPLOAD_ACCEPTED_KEYS}. Example: ${FILE_UPLOAD_EXAMPLE}`,
         { invalid: ['filePaths'], example: FILE_UPLOAD_EXAMPLE }
       );
     }
     if (FILE_UPLOAD_CONTROL_CHAR_RE.test(entry)) {
       throw new CapabilityError(
         'INVALID_ARGUMENT',
-        `file_upload rejected 'filePaths[${i}]': path contains a control character (likely an unescaped Windows backslash such as \\t, \\n, \\r, \\b, or \\f). Use forward slashes (E:/...) or doubled backslashes (E:\\\\...). Example: ${FILE_UPLOAD_EXAMPLE}`,
+        `file_upload rejected field 'filePaths[${i}]': path contains a control character (U+${(entry.match(FILE_UPLOAD_CONTROL_CHAR_RE)![0].charCodeAt(0)).toString(16).padStart(4, '0')}), likely an unescaped backslash in a Windows path inside JSON (\\t, \\n, \\r, \\b, \\f became control characters). Use forward slashes (E:/...) or doubled backslashes (E:\\\\...). Accepted keys - ${FILE_UPLOAD_ACCEPTED_KEYS}. Example: ${FILE_UPLOAD_EXAMPLE}`,
         { invalid: ['filePaths'], example: FILE_UPLOAD_EXAMPLE }
       );
     }
@@ -977,7 +979,7 @@ export function normalizeFileUploadParams(raw: FileUploadParams | undefined | nu
   if (p.viaFileChooser !== undefined && typeof p.viaFileChooser !== 'boolean') {
     throw new CapabilityError(
       'INVALID_ARGUMENT',
-      `file_upload requires 'viaFileChooser' to be a boolean (received ${typeof p.viaFileChooser}). Example: ${FILE_UPLOAD_EXAMPLE}`,
+      `file_upload: field 'viaFileChooser' must be a boolean (received ${typeof p.viaFileChooser}). Accepted keys - ${FILE_UPLOAD_ACCEPTED_KEYS}. Example: ${FILE_UPLOAD_EXAMPLE}`,
       { invalid: ['viaFileChooser'], example: FILE_UPLOAD_EXAMPLE }
     );
   }
@@ -987,7 +989,7 @@ export function normalizeFileUploadParams(raw: FileUploadParams | undefined | nu
     if (typeof p.workspaceRoot !== 'string' || !p.workspaceRoot.trim()) {
       throw new CapabilityError(
         'INVALID_ARGUMENT',
-        `file_upload requires 'workspaceRoot' to be a non-empty string. Example: ${FILE_UPLOAD_EXAMPLE}`,
+        `file_upload: field 'workspaceRoot' must be a non-empty string. Accepted keys - ${FILE_UPLOAD_ACCEPTED_KEYS}. Example: ${FILE_UPLOAD_EXAMPLE}`,
         { invalid: ['workspaceRoot'], example: FILE_UPLOAD_EXAMPLE }
       );
     }
@@ -997,7 +999,7 @@ export function normalizeFileUploadParams(raw: FileUploadParams | undefined | nu
   if (p.paneId !== undefined && p.paneId !== 'desktop' && p.paneId !== 'mobile') {
     throw new CapabilityError(
       'INVALID_ARGUMENT',
-      `file_upload requires 'paneId' to be 'desktop' or 'mobile'. Example: ${FILE_UPLOAD_EXAMPLE}`,
+      `file_upload: field 'paneId' must be 'desktop' or 'mobile'. Accepted keys - ${FILE_UPLOAD_ACCEPTED_KEYS}. Example: ${FILE_UPLOAD_EXAMPLE}`,
       { invalid: ['paneId'], example: FILE_UPLOAD_EXAMPLE }
     );
   }

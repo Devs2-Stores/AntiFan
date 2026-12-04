@@ -466,5 +466,13 @@ describe('TabAutomationHost: Upload & Drag-Drop Automation Security & CDP Parity
       () => normalizeFileUploadParams({ refOrSelector: '#up', filePaths: ['E:/a.png'], viaFileChooser: 'yes' }),
       (err: unknown) => err instanceof CapabilityError && err.code === 'INVALID_ARGUMENT' && /viaFileChooser/.test(err.message) && /Example:/.test(err.message)
     );
+    assert.throws(
+      () => normalizeFileUploadParams({ refOrSelector: '#up', filePaths: ['E:\temp\a.png'] }),
+      (err: unknown) => err instanceof CapabilityError && /field 'filePaths\[0\]'/.test(err.message) && /unescaped backslash/.test(err.message) && /Accepted keys/.test(err.message)
+    );
+    assert.throws(
+      () => normalizeFileUploadParams({ refOrSelector: '#up' }),
+      (err: unknown) => err instanceof CapabilityError && /'filePaths'/.test(err.message) && /'files' \| 'paths'/.test(err.message) && /Accepted keys/.test(err.message)
+    );
   });
 });
