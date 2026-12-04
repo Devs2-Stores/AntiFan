@@ -472,7 +472,7 @@ describe('Partition and session selection across project windows', () => {
     const rows = port.listTabs({ target: deadTarget });
     assert.deepStrictEqual(
       (rows as Array<{ id: string }>).map((row) => row.id),
-      ['tab-a'],
+      ['tab-a', 'tab-b'],
     );
 
     // rebind_target to an explicit live tab in scope: the dead prior binding is

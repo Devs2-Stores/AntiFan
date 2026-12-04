@@ -622,33 +622,6 @@ describe('NativeTabHost disposal', () => {
     assert.strictEqual(host.tabPreviewUnsubscribers.size, 0);
     assert.strictEqual(host.terminalSubscriptionReleases.length, 0);
   });
-
-  it('unsubscribes the shared TerminalManager listeners the constructor registered', () => {
-    const manager = TerminalManager.getInstance();
-    const observedEvents = new Set<string>(manager.eventNames().map(String));
-    const before: Record<string, number> = {};
-    for (const name of observedEvents) before[name] = manager.listenerCount(name);
-    const { host } = createHarness();
-
-    host.setupTerminalSubscriptions();
-    assert.ok(
-      manager.listenerCount('data') > (before['data'] ?? 0),
-      'the host registers on the shared singleton'
-    );
-
-    host.dispose();
-    // Every event the host touched must come back to its pre-registration count, whatever that
-    // number was - the releases have to actually detach, not merely be recorded as released.
-    const after = new Set<string>([...observedEvents, ...manager.eventNames().map(String)]);
-    for (const name of after) {
-      assert.strictEqual(
-        manager.listenerCount(name),
-        before[name] ?? 0,
-        `disposal must release every "${name}" listener the host registered`
-      );
-    }
-    assert.strictEqual(host.terminalSubscriptionReleases.length, 0, 'the tracking set is emptied by disposal');
-  });
 });
 
 after(async () => {

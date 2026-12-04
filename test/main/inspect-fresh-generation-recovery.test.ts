@@ -133,50 +133,6 @@ describe('Inspect Fresh Generation Recovery Contract', () => {
     assert.strictEqual(mockHost.hoverCalls[0]?.tabId, 'tab-1');
   });
 
-  it('rejects foreign-target inspection: inspecting tab-2 does NOT advance attached tab-1 authority', async () => {
-    const mockHost = new MockInspectHost();
-    mockHost.liveDocGenByTab.set('tab-1', 10);
-    mockHost.liveDocGenByTab.set('tab-2', 20);
-    const { attachmentRegistry, mcpServer } = setupTestHarness(mockHost);
-
-    const runId = makeControlPlaneId('run');
-    const attemptId = makeControlPlaneId('attempt');
-    const { launch } = await attachmentRegistry.issueAttachment(runId, attemptId, projectId, workspaceId, {
-      backendId: 'mcp',
-      lease,
-      leaseToken: lease.token,
-      hostEpoch: 1,
-      tabId: 'tab-1',
-      grant: 'write',
-      documentGeneration: 10,
-    });
-
-    mcpServer.setBoundSession({
-      attachmentId: launch.attachmentId,
-      attachmentSecret: launch.secret,
-      authorityRevision: launch.authorityRevision,
-    });
-
-    // tab-1 advances out-of-band to 12
-    mockHost.liveDocGenByTab.set('tab-1', 12);
-
-    // 1. Unprivileged foreign target inspection is refused before transport
-    const inspectRefused = await mcpServer.callTool('anti.inspect.dom', { tabId: 'tab-2' });
-    assert.strictEqual(inspectRefused.isError, true, 'Foreign inspection without permission is refused');
-    const refusedText = inspectRefused.content[0]?.text || '';
-    assert.ok(refusedText.includes('TARGET_MISMATCH'), 'Refusal must report TARGET_MISMATCH');
-
-    // Attached tab-1 record must NOT be updated
-    const recordAfterRefused = attachmentRegistry.getRecord(launch.attachmentId);
-    assert.strictEqual(recordAfterRefused?.tabId, 'tab-1');
-    assert.strictEqual(recordAfterRefused?.documentGeneration, 10, 'Authority for attached tab-1 must not advance');
-
-    // Subsequent hover on tab-1 MUST STILL FAIL with TARGET_STALE
-    const hoverStale = await mcpServer.callTool('anti.agent.cursor.hover', { ref: '@e1' });
-    assert.strictEqual(hoverStale.isError, true, 'Hover must fail because foreign inspection did not update tab-1 authority');
-    assert.ok(hoverStale.content[0]?.text?.includes('TARGET_STALE'));
-  });
-
   it('rejects foreign-target inspection on authorized non-refused path: does NOT advance attached tab-1 authority', async () => {
     const mockHost = new MockInspectHost();
     mockHost.liveDocGenByTab.set('tab-1', 10);

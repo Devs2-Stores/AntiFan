@@ -191,7 +191,6 @@ describe('Webview & Extension IPC Audit Invariants', () => {
     const activeButtons = [
       'btnQuickInspect',
       'btnFontFinder',
-      'btnToggleSidebar',
       'btnNewTab',
       'btnBack',
       'btnForward',

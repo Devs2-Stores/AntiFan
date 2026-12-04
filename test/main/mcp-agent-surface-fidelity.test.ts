@@ -221,10 +221,10 @@ describe('anti.inspect.layout visibility facts', () => {
 describe('anti.qa.visual_quality', () => {
   it('runs the visual-quality scanner on the bound tab with the caller options and normalizes the result', async () => {
     const scope = makeScope();
-    let script = '';
+    const scripts: string[] = [];
     const host = baseHost({
       evalJs: async (s: string) => {
-        script = s;
+        scripts.push(s);
         return {
           measured: true,
           viewport: { width: 375, height: 667 },
@@ -238,8 +238,8 @@ describe('anti.qa.visual_quality', () => {
     const res = await scope.catalogue.dispatch('anti.qa.visual_quality', { tabId: 'tab-1', scopeSelector: '.drawer', skipPageEnd: true }, scope.dispatchContext) as { measured: boolean; findings: unknown[] };
     assert.strictEqual(res.measured, true);
     assert.strictEqual(res.findings.length, 1);
-    assert.ok(script.includes('"scopeSelector":".drawer"'), 'scope selector reaches the page script');
-    assert.ok(script.includes('"skipPageEnd":true'));
+    assert.ok(scripts.some((script) => script.includes('"scopeSelector":".drawer"')), 'scope selector reaches the page script');
+    assert.ok(scripts.some((script) => script.includes('"skipPageEnd":true')));
   });
 
   it('reports an unmeasured scan instead of an empty clean result when the page returns garbage', async () => {
