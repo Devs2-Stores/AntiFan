@@ -27,10 +27,8 @@ import { StorageLocations, DISK_CACHE_BYTES, MEDIA_CACHE_BYTES, rendererProcessL
 import { appendBootIdentity, BOOT_IDENTITY_JOURNAL_FILE } from './config/boot-identity-journal';
 import { WorkspaceCapsuleManager, canonicalFolderKey, findReusableCapsule, type WorkspaceCapsule } from './project/workspace-capsule';
 import { ProjectRegistry } from './project/project-registry';
-import { ensureProjectForWorkspace } from './project/auto-project';
 import { ProjectPreferences, PROJECT_PREFERENCES_FILE } from './project/project-preferences';
 import { reconcileProjectRecords } from './project/project-reconcile';
-import { isUnderLeaderScratchRoot, registerLeaderProjectRemovalPort, registerLeaderPlacementAdoptPort, type LeaderMintedCapsuleRemoval, type LeaderMintedProjectRemoval, type LeaderMintOwner } from './leader/leader-runtime';
 import {
   hasValidatedAffiliation,
   parseOwnerKey,
@@ -50,9 +48,6 @@ import {
 } from './project/project-open-picker';
 import { NativeTabHost, collectTabSearchInventory, type SavedTabsDocument, activateTabSearchResult, isUnhostedTerminalWindow, purgeSavedTabsFileForProject, readSavedTabsDocument, writeSavedTabsDocument, savedTabsFilePath, type TabSearchInventoryRow, type TabSearchActivationFailure } from './browser/native-tab-host';
 import { PROJECT_WINDOWS_SAVED_TABS_VERSION, backupSavedTabsBeforeMigration, migrateSavedTabsToProjectWindows } from './browser/saved-tabs-migration';
-import { createTerminalProjectAdopter, type TerminalAdoptionOutcome } from './project/terminal-project-adopter';
-import { LeaderRegistry } from './leader/leader-registry';
-import { createLeaderTabAuthority } from './leader/leader-tab-authority';
 import { isQuitRequestArgv, quitRequestMode, singleInstanceLockExitCode } from './browser/single-instance-lock';
 import { currentDesktop, hiddenDesktopBootAction, relaunchOnInteractiveDesktop } from './browser/interactive-desktop';
 import { describeChildProcessGone, type LiveTabSummary } from './diagnostics/child-process-gone';
@@ -102,10 +97,6 @@ import { LiveMirrorServer } from './live-mirror/live-mirror-server';
 import { toMirrorHost } from './live-mirror/native-mirror-host';
 import { atomicWriteWithDacl } from './security/windows-acl';
 import { redactCredentials } from './diagnostics/redact-credentials';
-import { TerminalManager, DEFAULT_TERMINAL_CAPSULE_ID, type SessionSummary } from './browser/terminal-manager';
-import { ensureDaemon } from './terminal-daemon/daemon-spawner';
-import { DaemonTerminalProxy } from './terminal-daemon/daemon-client';
-import { TerminalOutputRouter } from './browser/terminal-output-router';
 import { EventEmitter } from 'node:events';
 import { buildApplicationMenu, dispatchApplicationMenuShortcut } from './browser/app-menu';
 import type { ApplicationMenuOptions } from './browser/app-menu';
@@ -118,8 +109,6 @@ import { LocalIpcServer } from './native-messaging/local-ipc-server';
 import { installNativeHost, COMPANION_EXTENSION_ID } from './native-messaging/manifest-installer';
 import { chromeSessionUserAgent } from './browser/google-auth-identity';
 import { ControlPlaneRuntime, resolveArtifactStoreOptionsFromEnv } from './control-plane/control-plane-runtime';
-import { RunStateService } from './run/run-state-service';
-import type { ExecutionBackend } from './agent/execution-backend';
 import { BrowserControlPort, assertApplicationAdmitsWork } from './tools/browser-control-port';
 import { CockpitPort } from './tools/cockpit-port';
 import { CapabilityTransportAdapter } from './tools/capability-transport';
@@ -142,7 +131,6 @@ import {
   type ProjectTabUnavailableCode,
   type ProjectWindowIdentity,
   type ProjectWindowOwner,
-  type RunCardState,
 } from '../shared/contracts';
 import type { ProjectWebEvent, ProjectWebState } from '../shared/contracts';
 import { dockWithIntent, ProjectDockIntent } from './browser/project-dock-intent';
@@ -166,7 +154,6 @@ import { intakeCrashReports } from './diagnostics/crash-report-intake';
 import { startCommitPressureWatch, formatGb, commitPressureStateBody, COMMIT_PRESSURE_STATE_FILE, type CommitReading } from './diagnostics/commit-pressure';
 import { startUrgentDiscard, readSystemMemoryLevel } from './browser/memory-pressure-discard';
 import { startDiskPressureWatch, diskPressureStateBody, boundedDirSize, DISK_ALARM_FREE_BYTES, DISK_PRESSURE_STATE_FILE, type DiskVolumeReading } from './diagnostics/disk-pressure';
-import { rankTerminalHolders, snapshotProcessMemory, type TerminalMemoryHolder } from './diagnostics/memory-holders';
 import {
   BeatLagWindow,
   PerfLedger,
@@ -179,12 +166,7 @@ import {
   type HotProcessSummary,
 } from './diagnostics/perf-ledger';
 import { IssueRegister } from './session/issue-register';
-import { getAutomationScheduler, getAutomationStore, stopAutomationScheduler } from './automation/service';
-import { automationSchedulerDisableReason } from './automation/scheduler';
-import { startLeaderFleetHost, stopLeaderFleetHost } from './leader/leader-fleet-host';
 import { getDesktopNotifier, disposeDesktopNotifier } from './notifications/service';
-import { resolveNotificationSessionMeta, routeTerminalNotificationClick } from './notifications/session-project';
-import { NotificationEventBridge } from './notifications/wiring';
 import type { DesktopNotificationTarget } from './notifications/desktop-notifier';
 import { NOTIFICATION_CHANNELS } from '../shared/contracts';
 
@@ -753,13 +735,11 @@ let bootstrapShell: ProjectWindowShell | null = null;
  * window happened to be created first.
  */
 const tabAuthorities = new TabAuthorityDirectory();
-/** Whether an agent still holds a terminal; see `TabAuthorityDirectory.agentHoldsTerminal`. */
-function agentHoldsTerminal(terminalId: string): boolean {
-  const tm = TerminalManager.getInstance();
-  return tabAuthorities.agentHoldsTerminal(terminalId, tm.sessionOwnerKey(terminalId), (id) => {
-    const row = tm.getSession(id);
-    return Boolean(row && row.state !== 'closed' && row.state !== 'exited');
-  });
+const DEFAULT_TERMINAL_CAPSULE_ID = 'default';
+
+/** Whether an agent still holds a terminal (disabled in Web-Hub-only mode). */
+function agentHoldsTerminal(_terminalId: string): boolean {
+  return false;
 }
 /**
  * Tab→host routing with the dead-binding degrade contract: an explicit id no live
@@ -1119,18 +1099,9 @@ let controlPlane: ControlPlaneRuntime | null = null;
 let browserPort: BrowserControlPort | null = null;
 let cockpitPort: CockpitPort | null = null;
 let deviceAdapter: IosDeviceAdapter | null = null;
-let terminalDaemonInitialized = false;
 /** Hosts already given the control plane; attaching twice would re-run its device query. */
 const hostsWithControlPlane = new WeakSet<NativeTabHost>();
 let profileLease: ProfileLease | null = null;
-let runStateService: RunStateService | null = null;
-const executionBackends = new Map<string, ExecutionBackend>();
-function resolveRunBackend(backendId: string): ExecutionBackend | undefined {
-  return executionBackends.get(backendId);
-}
-export function registerExecutionBackend(backend: ExecutionBackend): void {
-  executionBackends.set(backend.id, backend);
-}
 let localIpcServer: LocalIpcServer | null = null;
 let liveMirrorServer: LiveMirrorServer | null = null;
 // Identity journal: written BEFORE the lock is requested so a process that loses it still
@@ -1394,7 +1365,6 @@ const HOT_GPU_CPU_PCT = 40;
 const HOT_CPU_CORES = Math.max(1, os.cpus().length);
 const perfBeatLagWindow = new BeatLagWindow();
 let perfLedger: PerfLedger | null = null;
-let latestRunStates: RunCardState[] = [];
 let hotProcessTimer: NodeJS.Timeout | null = null;
 
 function collectChromeRendererPids(allWc: readonly Electron.WebContents[]): ChromeRendererPids {
@@ -1430,20 +1400,7 @@ function sampleTerminalAndWorkerCounts(): {
   leaderWorkers: number | null;
   activeRuns: number | null;
 } {
-  // Read in-memory RunStateService projection rather than rescanning disk on every minute tick.
-  const activeRuns = runStateService ? latestRunStates.filter((r) => r.state === 'running' && !r.stale).length : null;
-  try {
-    const sessions = TerminalManager.getInstance().listSessions() as SessionSummary[];
-    const terminalSessions = sessions.filter((s) => s && s.state === 'running').length;
-    const terminalSessionsTotal = sessions.filter((s) => s && s.state !== 'closed').length;
-    const leaderRegistry = LeaderRegistry.getInstance();
-    const leaderWorkers = sessions.filter(
-      (s) => s && s.state === 'running' && typeof s.id === 'string' && leaderRegistry.workerOf(s.id) !== undefined,
-    ).length;
-    return { terminalSessions, terminalSessionsTotal, leaderWorkers, activeRuns };
-  } catch {
-    return { terminalSessions: null, terminalSessionsTotal: null, leaderWorkers: null, activeRuns };
-  }
+  return { terminalSessions: 0, terminalSessionsTotal: 0, leaderWorkers: 0, activeRuns: 0 };
 }
 
 function startHotProcessReporting(): void {
@@ -1582,10 +1539,6 @@ function attachSharedServices(host: NativeTabHost): void {
   host.setProjectAssignmentResolver(resolveProjectAssignment);
   host.setTerminalLinkOpener(openTerminalLinkInOwner);
   host.setSpaceWindowOpener(openSpaceWindow);
-  if (runStateService) {
-    host.setRunStateService(runStateService);
-  }
-  host.setRunBackendResolver(resolveRunBackend);
 }
 
 /**
@@ -1864,42 +1817,7 @@ const closeLiveUsePort: CloseLiveUsePort = {
     }
     return affinities;
   },
-  terminalState: (): CloseLiveUseTerminalState => {
-    if (process.env.ANTIFAN_USE_TERMINAL_DAEMON !== '0' && !terminalDaemonInitialized) {
-      return { available: false, detail: 'the terminal host daemon connection has not settled' };
-    }
-    const terminal = TerminalManager.getInstance();
-    const candidate: unknown = terminal;
-    if (!candidate || typeof candidate !== 'object') {
-      return { available: false, detail: 'the terminal manager is unavailable' };
-    }
-    if ('isDisposed' in candidate && candidate.isDisposed === true) {
-      return { available: false, detail: 'the terminal manager is disposed' };
-    }
-    if ('client' in candidate && candidate.client && typeof candidate.client === 'object' && 'connected' in candidate.client) {
-      if (candidate.client.connected !== true) {
-        return { available: false, detail: 'the terminal host daemon is not connected' };
-      }
-    } else if (candidate instanceof DaemonTerminalProxy) {
-      return { available: false, detail: 'the terminal host daemon is not connected' };
-    }
-    try {
-      const raw = terminal.listSessions();
-      if (!Array.isArray(raw)) {
-        return { available: false, detail: 'the terminal manager did not return a session list' };
-      }
-      const sessions = (raw as Array<{ id?: unknown; state?: unknown }>).map((session) => ({
-        id: typeof session?.id === 'string' ? session.id : '',
-        ...(typeof session?.state === 'string' ? { state: session.state } : {}),
-      }));
-      return { available: true, sessions };
-    } catch (err) {
-      return {
-        available: false,
-        detail: `the terminal session list could not be read: ${err instanceof Error ? err.message : String(err)}`,
-      };
-    }
-  },
+  terminalState: (): CloseLiveUseTerminalState => ({ available: true, sessions: [] }),
 };
 
 /**
@@ -1933,46 +1851,9 @@ async function releaseGoneOwnerBindings(): Promise<void> {
   }
 }
 
-/**
- * Terminals the terminal host reported closed (`session-closed`, the explicit signal
- * `TerminalManager.closeSession`/`kill` emit and the daemon relays) whose agent sessions have
- * not been released yet. Only this signal proves a terminal gone: a session list that is
- * empty or partial after a daemon reconnect proves nothing, and a sleeping terminal never
- * emits it. A PTY that exits on its own emits nothing and stays with the pid and lease sweep.
- */
-const closedTerminalIds = new Set<string>();
-
-/**
- * Release the sessions minted from the terminals reported closed (a worker the Leader or the
- * user closed). The owner pid sweep above cannot do it in time: the MCP proxy holding the
- * binding outlives its shell for a moment and the socket-close release waits out a grace
- * period, while the project window closes itself 600 ms after its terminals stop. Runs left
- * without a live binding end through the same reap. Idempotent: the close gate runs it too,
- * so a measurement taken right after the event sees the released state.
- */
-async function releaseClosedTerminalSessions(trigger: 'close-read' | 'terminal-event'): Promise<void> {
-  const runs = controlPlane?.runs;
-  if (!runs || closedTerminalIds.size === 0) return;
-  const ids = new Set(closedTerminalIds);
-  try {
-    const released = await runs.releaseGoneTerminalSessions((terminalSessionId) => ids.has(terminalSessionId));
-    for (const id of ids) closedTerminalIds.delete(id);
-    if (released.revoked.length > 0) {
-      recordLifecycleEvent('terminal-close.session-release', {
-        trigger,
-        revoked: released.revoked.length,
-        interrupted: released.interrupted.length,
-      });
-    }
-  } catch (err) {
-    recordLifecycleEvent('terminal-close.session-release.failed', { trigger, detail: String(err) });
-  }
-}
-
 /** One authoritative read (see `close-live-use`), classified into idle / busy / unknown. */
 async function readLiveUse(request: LiveUseRequest): Promise<LiveUseReport> {
   await releaseGoneOwnerBindings();
-  await releaseClosedTerminalSessions('close-read');
   // A run whose owner process is gone can never call endSession again: without
   // this reap it would report 'streaming' to every close/quit question forever.
   try {
@@ -2195,7 +2076,6 @@ function handleShellClosed(shell: ProjectWindowShell): void {
   // Windows logoff/shutdown destroys windows without a quit, so it is excluded the same way.
   if (closeCoordinator.applicationPhase() === 'open' && !isShuttingDown && !osSessionEnding) {
     updateOpenWindowLedger('user-close', (filePath) => markWindowClosed(filePath, ownerKey(shell.owner)));
-    journalProjectShellClosedWithLiveTerminals(shell.owner);
     // A closed project window stops being one of the reasons a project is LIVE, so every
     // manager re-reads the inventory instead of pinning a section that is no longer online.
     broadcastProjectInventoryChanged();
@@ -2223,41 +2103,6 @@ function handleShellClosed(shell: ProjectWindowShell): void {
     ...(remaining > 0 ? { offScreenShells: remaining } : {}),
   });
   requestApplicationQuit('last-browser-shell-closed');
-}
-
-/**
- * A project shell the user closed while its terminals live on leaves those terminals owned by a
- * project with no window. That is deliberate (the close stays closed) and the mint resolver
- * reopens the shell only when an agent in one of those terminals asks for a tab; the journal
- * line is what lets a later "no window for this project" refusal be traced to the close.
- */
-function journalProjectShellClosedWithLiveTerminals(owner: WindowOwner): void {
-  if (owner.kind !== 'project') return;
-  try {
-    const terminal = TerminalManager.getInstance();
-    const key = ownerKey(owner);
-    let liveTerminals = 0;
-    for (const summary of terminal.listSessions()) {
-      const sessionId = summary?.id;
-      if (typeof sessionId !== 'string' || !sessionId) continue;
-      if (summary.state === 'closed') continue;
-      if (terminal.sessionOwnerKey(sessionId) === key) liveTerminals += 1;
-    }
-    if (liveTerminals > 0) {
-      recordLifecycleEvent('detached-shell.closed-with-live-terminals', { projectId: owner.projectId, liveTerminals });
-    }
-  } catch {
-    // A journal line must never disturb the close it describes.
-  }
-}
-
-/** A terminal that closes takes its agent sessions with it: release them as the signal arrives. */
-function onTerminalSessionClosed(payload: unknown): void {
-  if (!payload || typeof payload !== 'object' || !('id' in payload)) return;
-  const id = payload.id;
-  if (typeof id !== 'string' || id.length === 0) return;
-  closedTerminalIds.add(id);
-  void releaseClosedTerminalSessions('terminal-event');
 }
 
 /**
@@ -2696,92 +2541,6 @@ export async function runSavedTabsMigrationAtBoot(): Promise<SavedTabsMigrationB
       .map((key) => key.slice('project:'.length));
     return unmigrated(ledgerProjects);
   }
-}
-
-/**
- * Live terminals the detached daemon kept across a GUI restart may still carry the owner key
- * of the retired shared window (`web`) or of the placeholder project the control plane's
- * default lease used to be. Neither names a window any more. Each such row loses the stamp:
- * it is re-homed onto the Terminal Manager's own key, which no project claims, and project
- * adoption then decides where it lives from its folder. The daemon owns those rows, so the
- * on-read sanitization in TerminalManager never sees them. A refusal for one row (closed,
- * disposed) is journaled and never blocks the boot.
- */
-async function releaseRetiredHubTerminals(terminal: TerminalManager): Promise<void> {
-  let summaries: unknown[];
-  try {
-    summaries = terminal.listSessions();
-  } catch (err) {
-    recordLifecycleEvent('terminal-retired-hub.failed', { detail: redactCredentials(String(err)) });
-    return;
-  }
-  if (!Array.isArray(summaries)) return;
-  const retired = new Set(['web', `project:${CONTROL_PLANE_DEFAULT_PROJECT_ID}`]);
-  let released = 0;
-  let refused = 0;
-  for (const summary of summaries) {
-    if (!summary || typeof summary !== 'object' || !('id' in summary)) continue;
-    const sessionId = summary.id;
-    if (typeof sessionId !== 'string' || !sessionId) continue;
-    const current = terminal.sessionOwnerKey(sessionId);
-    if (typeof current !== 'string' || !retired.has(current)) continue;
-    try {
-      const transferred = await Promise.resolve(
-        terminal.transferSessionOwner(sessionId, ownerKey({ kind: 'unassigned' }), terminal.sessionCapsuleId(sessionId)),
-      );
-      if (transferred) released += 1; else refused += 1;
-    } catch (err) {
-      refused += 1;
-      recordLifecycleEvent('terminal-retired-hub.failed', { sessionId, detail: redactCredentials(String(err)) });
-    }
-  }
-  if (released > 0 || refused > 0) {
-    recordLifecycleEvent('terminal-retired-hub.done', { released, refused });
-  }
-}
-
-/** The folder every project lives under; a terminal started here or above it is never turned into a project. */
-const TERMINAL_ADOPTION_WORK_ROOT = 'E:\\Work';
-
-/**
- * The adopter the control plane calls for a terminal that no project claims: the project is
- * decided from the folder the PTY was started in and stamped once on its owner key (see
- * `createTerminalProjectAdopter`). A folder inside the work root that no project covers becomes
- * a project of its own, through the same adoption rules the folder chooser uses.
- */
-function createTerminalAdopter(terminal: TerminalManager): (terminalSessionId: string) => Promise<TerminalAdoptionOutcome | undefined> {
-  return createTerminalProjectAdopter({
-    sessionCwd: async (terminalSessionId) => {
-      const session = await Promise.resolve(terminal.getSession(terminalSessionId));
-      return session && typeof session === 'object' && 'cwd' in session && typeof session.cwd === 'string'
-        ? session.cwd
-        : undefined;
-    },
-    sessionOwnerKey: (terminalSessionId) => terminal.sessionOwnerKey(terminalSessionId),
-    knownProjects: () => listRegisteredProjects()
-      .filter((project) => project.state === 'open')
-      .map((project) => ({
-        projectId: project.id,
-        workspacePaths: projectRegistry.listWorkspaces(project.id).filter((w) => w.state === 'attached').map((w) => w.rootPath),
-      })),
-    projectForFolder: (folder) => {
-      const resolved = fs.realpathSync(folder);
-      if (!fs.statSync(resolved).isDirectory()) throw new Error('not a directory');
-      const outcome = projectIdForResolvedFolder(resolved);
-      if ('projectId' in outcome) return { projectId: outcome.projectId };
-      throw new Error(outcome.result.status === 'FAILED' ? outcome.result.reason : outcome.result.status);
-    },
-    capsuleIdForProject: (projectId) => resolveWindowRecord({ kind: 'project', projectId }).capsuleId,
-    stampOwner: (terminalSessionId, ownerKeyValue, capsuleId) =>
-      Promise.resolve(terminal.transferSessionOwner(terminalSessionId, ownerKeyValue, capsuleId)).then((moved) => {
-        // A recorded Leader worker follows the re-attribution so a later dispatch reads the new owner.
-        if (moved === true) LeaderRegistry.getInstance().syncWorkerOwnerKey(terminalSessionId, ownerKeyValue);
-        return moved;
-      }),
-    workRoot: TERMINAL_ADOPTION_WORK_ROOT,
-    homeDir: os.homedir(),
-    journal: recordLifecycleEvent,
-  });
 }
 
 /**
@@ -3317,13 +3076,8 @@ export function projectStoredStatuses(): ProjectStoredStatus[] {
   for (const id of liveWindowProjectIds) ids.add(id);
   const liveSessionProjectIds = new Set<string>();
   const registeredProjects = new Map(registryProjects.map((project) => [project.id, project]));
-  // A project is live when a terminal session belongs to it (the `projectTerminalSessions`
-  // leg) or its own window is open (`liveWindowProjectIds`, handed to the reconciler below).
   const stored = Array.from(ids).map((id) => {
     const record = resolveWindowRecord({ kind: 'project', projectId: id });
-    if (projectTerminalSessions(id).open.length > 0) {
-      liveSessionProjectIds.add(id);
-    }
     // A closed project detaches its workspace, so the record's path may be blank; the
     // registry still remembers the root the project was closed at.
     const registered = allWorkspaces
@@ -3393,36 +3147,6 @@ export function projectOpenListFor(sender: Electron.WebContents | undefined): Pr
     }),
     stored: projectStoredStatuses(),
   };
-}
-
-/**
- * The terminal sessions Main can prove belong to a project: stamped with that
- * window's owner key, or attributed to the project's own capsule. `live` is the
- * subset a removal would interrupt — running sessions plus sleeping ones that can
- * wake into work again; an exited shell is the only one provably not interrupted.
- */
-function projectTerminalSessions(projectId: string): { live: string[]; open: string[] } {
-  const live: string[] = [];
-  const open: string[] = [];
-  let manager: TerminalManager;
-  try {
-    manager = TerminalManager.getInstance();
-  } catch {
-    return { live, open };
-  }
-  const capsuleId = resolveWindowRecord({ kind: 'project', projectId }).capsuleId;
-  const projectOwnerKey = `project:${projectId}`;
-  for (const summary of manager.listSessions()) {
-    const sessionId = summary?.id;
-    if (typeof sessionId !== 'string' || !sessionId) continue;
-    if (manager.sessionOwnerKey(sessionId) !== projectOwnerKey && (!capsuleId || manager.sessionCapsuleId(sessionId) !== capsuleId)) continue;
-    if (summary.state === 'closed') continue;
-    open.push(sessionId);
-    if (summary.state === 'running' || summary.state === 'sleeping' || typeof summary.splitOf === 'string') {
-      live.push(sessionId);
-    }
-  }
-  return { live, open };
 }
 
 /**
@@ -3565,7 +3289,6 @@ export async function removeProjectEntry(payload: unknown): Promise<ProjectRemov
   const projectId = payload && typeof payload === 'object' && 'projectId' in payload && typeof payload.projectId === 'string'
     ? payload.projectId.trim()
     : '';
-  const confirmed = payload && typeof payload === 'object' && 'confirmed' in payload && payload.confirmed === true;
   let validatedId: string;
   try {
     validatedId = validateControlPlaneId(projectId, 'project');
@@ -3574,11 +3297,6 @@ export async function removeProjectEntry(payload: unknown): Promise<ProjectRemov
   }
   if (!isKnownProjectId(validatedId)) {
     return { status: 'UNKNOWN_PROJECT', projectId: validatedId };
-  }
-
-  const sessions = projectTerminalSessions(validatedId);
-  if (sessions.live.length > 0 && !confirmed) {
-    return { status: 'CONFIRM_REQUIRED', projectId: validatedId, liveSessions: sessions.live.length };
   }
 
   // The project's own window goes first, before any purge: it is closed through the
@@ -3615,18 +3333,6 @@ export async function removeProjectEntry(payload: unknown): Promise<ProjectRemov
     return { status: 'FAILED', projectId: validatedId, reason: redactCredentials(String(err)) };
   }
 
-  // Sessions are released only after the window is gone (or never existed): a failed
-  // close must not leave the project stripped of terminals it still shows.
-  let manager: TerminalManager | null = null;
-  try {
-    manager = TerminalManager.getInstance();
-  } catch {
-    manager = null;
-  }
-  if (manager && sessions.open.length > 0) {
-    await Promise.all(sessions.open.map((sessionId) => manager!.closeSession(sessionId).catch(() => false)));
-  }
-
   // The appearance belongs to the list entry. It must still be durable for the removal to
   // count: a failure here is reported, never swallowed. Tabs and sessions are already
   // closed, so a retry repairs registry state.
@@ -3652,160 +3358,6 @@ export async function removeProjectEntry(payload: unknown): Promise<ProjectRemov
   broadcastProjectInventoryChanged();
   return { status: 'REMOVED', projectId: validatedId };
 }
-
-/**
- * The host half of a Leader's `terminal.close { removeMintedProject: true }`: remove the project that the
- * Leader's own worker placement created, and nothing else.
- *
- * It re-derives every safety fact from the live capsule store instead of trusting the caller's record:
- * the capsule's folder must be inside a Leader scratch folder; it must carry a validated project
- * affiliation (a capsule that never became a project has nothing to remove); it must be the one capsule
- * claiming that project; and every folder the project attaches must be scratch too. A project a person
- * has since taken up is left alone: one with a window on screen, saved tabs, or a colour or star the
- * user chose. Removal goes through `removeProjectEntry` without consent, so a project that still has live
- * terminals is refused (`CONFIRM_REQUIRED`), never torn down. Anything the registry or the saved-tabs file
- * cannot answer refuses the removal rather than assuming the project is unused.
- */
-export async function removeLeaderMintedProject(capsuleId: string, mintedProjectId?: string): Promise<LeaderMintedProjectRemoval> {
-  if (!capsuleManager) return { status: 'FAILED', reason: 'CAPSULE_STORE_UNAVAILABLE' };
-  let capsule: WorkspaceCapsule;
-  try {
-    capsule = capsuleManager.get(capsuleId);
-  } catch {
-    return { status: 'NO_PROJECT', reason: 'UNKNOWN_CAPSULE' };
-  }
-  // A project this placement itself minted (the minted record names this capsule's project) may be
-  // removed outside the scratch allowlist; an adopted pre-existing project keeps the protection.
-  const placementMinted = Boolean(mintedProjectId) && capsule.projectId === mintedProjectId;
-  if (!placementMinted && !isUnderLeaderScratchRoot(capsule.workspacePath)) return { status: 'REFUSED', reason: 'OUTSIDE_SCRATCH_ALLOWLIST' };
-  if (!hasValidatedAffiliation(capsule)) return { status: 'NO_PROJECT', reason: 'CAPSULE_HAS_NO_PROJECT' };
-  const projectId = capsule.projectId;
-  if (uniqueValidatedClaim(capsuleManager.list(), projectId)?.id !== capsule.id) {
-    return { status: 'REFUSED', reason: 'PROJECT_NOT_EXCLUSIVE', projectId };
-  }
-  let workspaces: WorkspaceRecord[];
-  try {
-    workspaces = projectRegistry.listWorkspaces(projectId);
-  } catch (err) {
-    recordLifecycleEvent('project-remove.minted-refused', { projectId, reason: 'WORKSPACES_UNREADABLE', detail: String(err) });
-    return { status: 'REFUSED', reason: 'WORKSPACES_UNREADABLE', projectId };
-  }
-  for (const workspace of workspaces) {
-    if (!placementMinted && workspace.state === 'attached' && workspace.rootPath && !isUnderLeaderScratchRoot(workspace.rootPath)) {
-      return { status: 'REFUSED', reason: 'PROJECT_ATTACHES_NON_SCRATCH_FOLDER', projectId };
-    }
-  }
-  const projectShell = liveShellFor(ownerKey({ kind: 'project', projectId }));
-  if (projectShell && shellIsOnScreen(projectShell)) return { status: 'REFUSED', reason: 'PROJECT_WINDOW_OPEN', projectId };
-  let chosenAppearance = false;
-  try {
-    const record = projectRegistry.getProject(projectId);
-    chosenAppearance = Boolean(record.color) || record.starred === true;
-  } catch {
-    // A project known only through its capsule has no registry record, so nothing was customised on it.
-  }
-  if (chosenAppearance) return { status: 'REFUSED', reason: 'PROJECT_CUSTOMIZED', projectId };
-  const savedTabs = savedTabsFilePath();
-  const savedDocument = readSavedTabsDocument(savedTabs);
-  if (!savedDocument && fs.existsSync(savedTabs)) return { status: 'REFUSED', reason: 'SAVED_TABS_UNREADABLE', projectId };
-  if ((savedDocument?.owners[ownerKey({ kind: 'project', projectId })]?.tabs?.length ?? 0) > 0) {
-    return { status: 'REFUSED', reason: 'PROJECT_HAS_SAVED_TABS', projectId };
-  }
-  const result = await removeProjectEntry({ projectId });
-  switch (result.status) {
-    case 'REMOVED':
-      return { status: 'REMOVED', projectId };
-    case 'CONFIRM_REQUIRED':
-      return { status: 'REFUSED', reason: 'LIVE_TERMINALS_IN_PROJECT', projectId, liveSessions: result.liveSessions };
-    case 'UNKNOWN_PROJECT':
-      return { status: 'NO_PROJECT', reason: 'PROJECT_NOT_LISTED', projectId };
-    case 'CLOSE_REFUSED':
-      return { status: 'REFUSED', reason: result.reason, projectId };
-    case 'FAILED':
-      return { status: 'FAILED', reason: result.reason, projectId };
-  }
-}
-
-/**
- * The host half of a Leader's `terminal.close { removeMintedProject: true }` for a capsule the placement
- * minted that never became a project: remove the capsule record, and nothing else (the folder on disk is
- * never touched, and no scratch allowlist applies: a capsule no project claims holds no project data).
- *
- * A capsule that carries a project or workspace id is `NOT_ORPHAN` and goes the project way. Every other
- * safety fact is re-derived here from the live stores, and each one that cannot be proven refuses with its
- * own code, so the record stays for the next close in that folder: the Leader that is closing the worker
- * must be the one that minted the capsule; the capsule is not the active one, sits in no open window
- * (window affiliation or live tab), keeps no saved browser or terminal tab (its own state, or the saved-tabs
- * file) and no brief or Chrome profile a person chose; and no other terminal, open or sleeping, is still
- * attributed to it. A store Main cannot read refuses instead of being assumed empty.
- */
-export async function removeLeaderMintedCapsule(request: { capsuleId: string; mintedBy: LeaderMintOwner }): Promise<LeaderMintedCapsuleRemoval> {
-  const { capsuleId } = request;
-  if (!capsuleManager) return { status: 'FAILED', reason: 'CAPSULE_STORE_UNAVAILABLE', capsuleId };
-  let capsule: WorkspaceCapsule;
-  try {
-    capsule = capsuleManager.get(capsuleId);
-  } catch {
-    return { status: 'NOT_ORPHAN' };
-  }
-  if (capsule.projectId || capsule.workspaceId) return { status: 'NOT_ORPHAN' };
-  const refuse = (reason: string): LeaderMintedCapsuleRemoval => {
-    recordLifecycleEvent('capsule-remove.minted-refused', { capsuleId, reason });
-    return { status: 'REFUSED', reason, capsuleId };
-  };
-  if (request.mintedBy === 'other') return refuse('MINTED_BY_ANOTHER_LEADER');
-  if (request.mintedBy === 'unknown') return refuse('MINT_OWNER_UNKNOWN');
-  if (capsuleManager.getActive()?.id === capsuleId) return refuse('CAPSULE_IS_ACTIVE');
-  if (capsule.state.browserTabs.length > 0) return refuse('CAPSULE_HAS_SAVED_BROWSER_TABS');
-  if (capsule.state.terminalTabs.length > 0) return refuse('CAPSULE_HAS_SAVED_TERMINAL_TABS');
-  if (capsule.brief) return refuse('CAPSULE_HAS_BRIEF');
-  if (capsule.state.chromeProfileId) return refuse('CAPSULE_HAS_CHROME_PROFILE');
-  const savedTabs = savedTabsFilePath();
-  const savedDocument = readSavedTabsDocument(savedTabs);
-  if (!savedDocument && fs.existsSync(savedTabs)) return refuse('SAVED_TABS_UNREADABLE');
-  for (const record of Object.values(savedDocument?.owners ?? {})) {
-    if (record?.tabs?.some((tab) => tab?.capsuleId === capsuleId)) return refuse('CAPSULE_HAS_SAVED_TABS');
-  }
-  try {
-    for (const host of tabAuthorities.hosts()) {
-      if (host.getWindowWorkspaceAffiliation()?.capsuleId === capsuleId) return refuse('CAPSULE_IN_OPEN_WINDOW');
-      if (host.getTabList().some((tab) => host.getTabCapsuleId(tab.id) === capsuleId)) return refuse('CAPSULE_IN_OPEN_WINDOW');
-    }
-  } catch (err) {
-    recordLifecycleEvent('capsule-remove.minted-refused', { capsuleId, reason: 'WINDOWS_UNREADABLE', detail: String(err) });
-    return { status: 'REFUSED', reason: 'WINDOWS_UNREADABLE', capsuleId };
-  }
-  try {
-    const terminals = TerminalManager.getInstance();
-    for (const summary of terminals.listSessions()) {
-      const sessionId = summary?.id;
-      if (typeof sessionId !== 'string' || !sessionId || summary.state === 'closed') continue;
-      if (terminals.sessionCapsuleId(sessionId) === capsuleId) return refuse('CAPSULE_HAS_OTHER_TERMINALS');
-    }
-  } catch (err) {
-    recordLifecycleEvent('capsule-remove.minted-refused', { capsuleId, reason: 'TERMINALS_UNREADABLE', detail: String(err) });
-    return { status: 'REFUSED', reason: 'TERMINALS_UNREADABLE', capsuleId };
-  }
-  try {
-    capsuleManager.remove(capsuleId);
-  } catch (err) {
-    recordLifecycleEvent('capsule-remove.failed', { capsuleId, detail: String(err) });
-    return { status: 'FAILED', reason: redactCredentials(String(err)), capsuleId };
-  }
-  recordLifecycleEvent('capsule-removed', { capsuleId });
-  for (const host of tabAuthorities.hosts()) {
-    try {
-      host.reapOrphanBlankTabs?.({ deadCapsuleIds: new Set([capsuleId]) });
-    } catch {}
-  }
-  broadcastProjectInventoryChanged();
-  return { status: 'REMOVED_CAPSULE', capsuleId };
-}
-
-registerLeaderProjectRemovalPort({
-  removeMintedProject: ({ capsuleId, mintedProjectId }) => removeLeaderMintedProject(capsuleId, mintedProjectId),
-  removeMintedCapsule: (request) => removeLeaderMintedCapsule(request),
-});
 
 /**
  * The modal's explicit answer to a `CONFIRM_REQUIRED` ask. `confirmed: true` is the
@@ -4486,7 +4038,6 @@ function activateProjectTab(payload: unknown): ProjectTabActivationResult {
 }
 
 // --- Desktop Notifications (#5) ---------------------------------------------------------------
-let notificationBridge: NotificationEventBridge | null = null;
 
 function isNotificationTargetFocused(target?: DesktopNotificationTarget): boolean {
   const focusedWin = BrowserWindow.getFocusedWindow();
@@ -4504,14 +4055,6 @@ function isNotificationTargetFocused(target?: DesktopNotificationTarget): boolea
   if (target.kind === 'project' && target.projectId) {
     return focusedShell.owner.kind === 'project' && focusedShell.owner.projectId === target.projectId;
   }
-  if (target.kind === 'terminal' && target.terminalSessionId) {
-    const activeId = focusedHost?.windowActiveSessionId() || TerminalManager.getInstance().getActiveSessionId();
-    if (activeId === target.terminalSessionId) return true;
-    const session = TerminalManager.getInstance().getSession(target.terminalSessionId);
-    if (session?.splitOf && activeId === session.splitOf) return true;
-    return false;
-  }
-  // Automations panel is normally behind a tab in Terminal Manager: do not suppress unless explicitly visible.
   return false;
 }
 
@@ -4539,61 +4082,10 @@ function focusNotificationTarget(target?: DesktopNotificationTarget): void {
       return;
     }
   }
-  if (target.kind === 'automations') {
-    const manager = managerShell();
-    if (manager && !manager.window.isDestroyed()) {
-      focusShellWindow(manager);
-      sendNotificationFocusToShell(manager, target);
-    } else {
-      void openSharedTerminalManagerWindow('user').then(() => {
-        const opened = managerShell();
-        if (opened && !opened.window.isDestroyed()) sendNotificationFocusToShell(opened, target);
-      });
-    }
-    return;
-  }
-  if (target.kind === 'terminal' && target.terminalSessionId) {
-    const tm = TerminalManager.getInstance();
-    const routed = routeTerminalNotificationClick(
-      {
-        focusProject: (projectId) => {
-          const shell = liveShellFor(ownerKey({ kind: 'project', projectId }));
-          if (!shell || shell.window.isDestroyed() || isDockPreferred(shell)) return false;
-          focusShellWindow(shell);
-          return true;
-        },
-        focusManager: () => {
-          const manager = managerShell();
-          if (!manager || manager.window.isDestroyed()) return false;
-          focusShellWindow(manager);
-          return true;
-        },
-        activateTerminal: (id) => {
-          try { tm.switchSession(id); } catch {}
-        },
-        notifyRenderer: (t) => {
-          const projectShell = t.projectId ? liveShellFor(ownerKey({ kind: 'project', projectId: t.projectId })) : undefined;
-          const shell = projectShell && !projectShell.window.isDestroyed() && !isDockPreferred(projectShell) ? projectShell : managerShell();
-          if (shell && !shell.window.isDestroyed()) sendNotificationFocusToShell(shell, t);
-        },
-      },
-      { ...target, terminalSessionId: target.terminalSessionId },
-    );
-    recordLifecycleEvent('notification.click', {
-      kind: target.kind,
-      projectId: target.projectId,
-      terminalSessionId: target.terminalSessionId,
-      routed,
-    });
-    if (!routed) {
-      void openSharedTerminalManagerWindow('user').then(() => {
-        const opened = managerShell();
-        if (opened && !opened.window.isDestroyed()) {
-          try { tm.switchSession(target.terminalSessionId!); } catch {}
-          sendNotificationFocusToShell(opened, target);
-        }
-      });
-    }
+  const fallback = managerShell() ?? liveProjectShells()[0];
+  if (fallback && !fallback.window.isDestroyed()) {
+    focusShellWindow(fallback);
+    sendNotificationFocusToShell(fallback, target);
   }
 }
 
@@ -4604,41 +4096,9 @@ function initDesktopNotifications(): void {
   });
   notifier.setFocusResolver(isNotificationTargetFocused);
   notifier.setClickHandler((target) => focusNotificationTarget(target));
-
-  const tm = TerminalManager.getInstance();
-  notificationBridge = new NotificationEventBridge({
-    notifier,
-    resolveSessionMeta: (terminalSessionId) =>
-      resolveNotificationSessionMeta(
-        {
-          sessionName: (id) => tm.getSession(id)?.name,
-          projectIdForSession: (id) => {
-            const shell = managerShell() ?? liveProjectShells()[0];
-            const host = shell ? tabAuthorities.hostForShell(shell) : undefined;
-            if (host) return host.projectIdForSession(id);
-            const parsed = parseOwnerKey(tm.sessionOwnerKey(id) ?? '');
-            return parsed.kind === 'project' ? parsed.projectId : undefined;
-          },
-          projectName: (projectId) => projectRegistry.getProject(projectId)?.name,
-        },
-        terminalSessionId,
-      ),
-    resolveAutomationName: (automationId) => {
-      try {
-        return getAutomationStore().get(automationId)?.name;
-      } catch {
-        return undefined;
-      }
-    },
-  });
-
-  if (latestRunStates.length > 0) {
-    notificationBridge.handleRunCards(latestRunStates);
-  }
 }
 
 function stopDesktopNotifications(): void {
-  notificationBridge = null;
   disposeDesktopNotifier();
 }
 
@@ -4835,67 +4295,6 @@ async function createWindow(): Promise<void> {
   // half that does not include the project-opening and search channels.
   installProjectWindowChromeRoutes();
 
-  // Bring up or re-attach to the detached terminal host daemon so GUI restarts
-  // never kill live agent sessions or shell processes.
-  if (process.env.ANTIFAN_USE_TERMINAL_DAEMON !== '0') {
-    try {
-      const spawnResult = await ensureDaemon();
-      if (spawnResult.failures?.length) {
-        // A host that came up via `detached` on Windows is the GUI's descendant: a tree kill of the
-        // GUI takes every live terminal with it. Say so, with the reason the escape failed.
-        recordLifecycleEvent('terminal-daemon.fallback', { mode: spawnResult.mode, failures: spawnResult.failures.join(' | ') });
-        console.warn(`[index] Terminal Host Daemon spawn fell back (mode=${spawnResult.mode}): ${spawnResult.failures.join(' | ')}`);
-      }
-      if (spawnResult.handle) {
-        const proxy = new DaemonTerminalProxy({
-          port: spawnResult.handle.port,
-          token: spawnResult.handle.token,
-        }, {
-          // Re-attach if the recorded process is still alive; only a dead recorded PID
-          // authorizes ensureDaemon to spawn a replacement from the reconnect path.
-          respawn: () => ensureDaemon({ onlyIfDead: true }),
-        });
-        await proxy.connect();
-        TerminalManager.setInstance(proxy as unknown as TerminalManager);
-        console.log(`[index] Terminal Host Daemon connected (mode=${spawnResult.mode}, pid=${spawnResult.handle.pid}, port=${spawnResult.handle.port})`);
-      } else {
-        recordLifecycleEvent('terminal-daemon.fallback', { reason: spawnResult.reason || 'unknown' });
-        console.warn(`[index] Terminal Host Daemon unavailable (${spawnResult.reason || 'unknown'}); falling back to in-process TerminalManager`);
-      }
-    } catch (err) {
-      recordLifecycleFailure('terminal-daemon.init-failed', err);
-    } finally {
-      terminalDaemonInitialized = true;
-    }
-  } else {
-    terminalDaemonInitialized = true;
-  }
-
-  // Canonical single TerminalManager / DaemonTerminalProxy instance shared across
-  // UI IPC, Bridge, NativeTabHost, control-plane capabilities, and theme transactions.
-  const terminalManager = TerminalManager.getInstance();
-  await releaseRetiredHubTerminals(terminalManager);
-  const adoptTerminalProject = createTerminalAdopter(terminalManager);
-  // Eager attribution for a Leader's freshly placed worker (terminal.create): run the same adoption
-  // decision the lazy bridge adopter uses, so the worker is filed under a project immediately and a
-  // later dispatch is not refused for an unassigned owner. A NEW project minted here is recorded so
-  // close-worker can remove exactly it; an adopted ancestor project is never marked removable.
-  registerLeaderPlacementAdoptPort({
-    adoptTerminal: async ({ sessionId }) => {
-      const outcome = await adoptTerminalProject(sessionId);
-      if (!outcome) return {};
-      const ownerKeyValue = `project:${outcome.projectId}`;
-      LeaderRegistry.getInstance().syncWorkerOwnerKey(sessionId, ownerKeyValue);
-      return { ownerKey: ownerKeyValue, ...(outcome.source === 'create' ? { mintedProjectId: outcome.projectId } : {}) };
-    },
-  });
-
-  // One `data` listener for the whole process: the router owns the
-  // sessionId→host map and hands each chunk to the windows that present it,
-  // replacing the per-host listener+filter fan-out.
-  TerminalOutputRouter.getInstance().attach(terminalManager as unknown as EventEmitter);
-  terminalManager.on('session-closed', onTerminalSessionClosed);
-
   const workspaceId = validateControlPlaneId(process.env.ANTIFAN_WORKSPACE_ID || CONTROL_PLANE_DEFAULT_WORKSPACE_ID, 'workspace');
   /**
    * Measured affiliation of a tab: the capsule it was created under, read off the live host rather
@@ -4908,27 +4307,11 @@ async function createWindow(): Promise<void> {
   const measuredTabAffiliation = (tabId: string): { projectId?: string; workspaceId?: string; capsuleId?: string } | undefined =>
     tabAmbient.measuredTabAffiliation(tabId);
 
-  // A Leader has full authority over the web tabs of the projects its workers live in, as it has over
-  // their terminals: a worker-owned tab or any tab measuring into a worker's project is its to drive.
-  const leaderTabAuthority = createLeaderTabAuthority({
-    isLeader: (terminalId) => LeaderRegistry.getInstance().isLeader(terminalId),
-    workersOf: (leaderId) => LeaderRegistry.getInstance().workersOf(leaderId),
-    tabOwnerTerminals: (tabId) => tabAuthorities.hostForTab(tabId)?.getTerminalsOwningTab(tabId) ?? [],
-    tabProjectId: (tabId) => measuredTabAffiliation(tabId)?.projectId,
-    terminalProjectId: (terminalId) => {
-      const ownerKey = terminalManager.sessionOwnerKey(terminalId);
-      if (typeof ownerKey === 'string' && ownerKey.startsWith('project:')) return ownerKey.slice('project:'.length) || undefined;
-      const capsuleId = terminalManager.sessionCapsuleId(terminalId);
-      return capsuleId ? capsuleManager?.list().find((c) => c.id === capsuleId)?.projectId : undefined;
-    },
-  });
-
   controlPlane = new ControlPlaneRuntime({
     projectId,
     workspaceId,
     dataRoot: StorageLocations.getControlPlaneDir(),
     allowEval: ALLOW_EVAL,
-    terminal: terminalManager,
     projects: projectRegistry,
     // Terminal scope for attachment-bound calls: an agent reaches only the split panes of the
     // terminal it runs in. The tab's own terminal (the host's per-tab record) names that terminal
@@ -4958,8 +4341,7 @@ async function createWindow(): Promise<void> {
     getDocumentGeneration: (tabId) => hostForTabOrDegrade(tabId, 'controlPlane.getDocumentGeneration')?.getDocumentGeneration(tabId) ?? 1,
     getOpenJsDialog: (tabId) => hostForTabOrDegrade(tabId, 'controlPlane.getOpenJsDialog')?.getOpenJsDialog(tabId),
     isTabAllowed: (primaryTabId, requestedTabId) =>
-      (hostForTabOrDegrade(primaryTabId, 'controlPlane.isTabAllowed')?.isTabAllowedForPrimary(primaryTabId, requestedTabId) ?? false)
-      || leaderTabAuthority.leaderDrivesViaPrimary(primaryTabId, requestedTabId),
+      hostForTabOrDegrade(primaryTabId, 'controlPlane.isTabAllowed')?.isTabAllowedForPrimary(primaryTabId, requestedTabId) ?? false,
     describeTabOwnership: (boundTabId, targetTabId) => hostForTabOrDegrade(boundTabId, 'controlPlane.describeTabOwnership')?.describeTabOwnership(boundTabId, targetTabId),
     listUsableTabs: (boundTabId) => listUsableTabsForSession(boundTabId, {
       sourceForTab: (id) => {
@@ -4968,7 +4350,7 @@ async function createWindow(): Promise<void> {
         return {
           managedTabIds: (bound) => host.getManagedTabIdsForBoundTab(bound),
           isLive: (tabId) => host.hasTab(tabId),
-          isAllowed: (bound, tabId) => host.isTabAllowedForPrimary(bound, tabId) || leaderTabAuthority.leaderDrivesViaPrimary(bound, tabId),
+          isAllowed: (bound, tabId) => host.isTabAllowedForPrimary(bound, tabId),
           urlOf: (tabId) => host.getTabUrl(tabId),
         };
       },
@@ -5012,26 +4394,9 @@ async function createWindow(): Promise<void> {
       }
       return anyReleased;
     },
-    // Terminal-origin MCP authority is minted under, and re-measured against, the terminal's
-    // measured scope — never the caller's cwd. Capsule-exact first: the terminal's own workspace
-    // capsule names one workspace even when its project holds several. A row with no capsule, or one
-    // whose affiliation is incomplete, declines here on purpose, so the runtime's owner-key fallback
-    // and its fail-closed TERMINAL_SCOPE_UNRESOLVED stay the reachable paths rather than being
-    // short-circuited by a guess.
-    resolveTerminalProjectScope: (terminalSessionId: string) => {
-      const capsuleId = terminalManager.sessionCapsuleId(terminalSessionId);
-      if (!capsuleId) return undefined;
-      const capsule = capsuleManager?.list().find((c) => c.id === capsuleId);
-      if (!capsule?.projectId || !capsule.workspaceId) return undefined;
-      return { projectId: capsule.projectId, workspaceId: capsule.workspaceId };
-    },
     // A bound tab that provably belongs to another project than the attachment is refused with
     // POLICY_DENIED, so the runtime gates on the same measured affiliation the browser port uses.
     resolveTabAffiliation: measuredTabAffiliation,
-    leaderDrivesTab: leaderTabAuthority.leaderDrivesTab,
-    // A terminal with no project is given one once, from the folder its shell runs in, before
-    // the control plane measures it; see `adoptTerminalProject`.
-    adoptTerminalProject,
   });
 
   // Synchronize capsule affiliations into the shared ProjectRegistry before opening any window
@@ -5040,62 +4405,6 @@ async function createWindow(): Promise<void> {
   }
   // Saved tabs move to their project windows once, before any window restores its own record.
   const openProjectIdsAtBoot = (await runSavedTabsMigrationAtBoot()).openProjectIds;
-  runStateService = new RunStateService({
-    runsDir: path.join(StorageLocations.getRuntimeDir(), 'runs'),
-    lookupSession: (terminalSessionId) => {
-      const session = terminalManager.getSession(terminalSessionId);
-      if (!session) return undefined;
-      const ownerKey = terminalManager.sessionOwnerKey(session.id);
-      return {
-        id: session.id,
-        owner: ownerKey,
-        ownerKey,
-        capsuleId: terminalManager.sessionCapsuleId(session.id),
-        ...(typeof ownerKey === 'string' && ownerKey.startsWith('agent:') ? { agentHeld: agentHoldsTerminal(session.id) } : {}),
-      };
-    },
-    listSessions: () =>
-      terminalManager.listSessions().map((s) => {
-        const ownerKey = terminalManager.sessionOwnerKey(s.id);
-        return {
-          id: s.id,
-          owner: ownerKey,
-          ownerKey,
-          capsuleId: terminalManager.sessionCapsuleId(s.id),
-        };
-      }),
-    lookupCapsule: (terminalSessionId) => terminalManager.sessionCapsuleId(terminalSessionId),
-    lookupCapsuleBrief: (capsuleId) => {
-      const brief = capsuleManager?.getBrief(capsuleId);
-      if (!brief || !brief.ok || !brief.brief) return undefined;
-      return { brief: brief.brief, updatedAt: Date.now() };
-    },
-    lookupAttachment: (terminalSessionId) => {
-      if (!controlPlane) return undefined;
-      const registry = controlPlane.runs.attachments;
-      for (const id of registry.getActiveRecordIds()) {
-        const rec = registry.getRecord(id);
-        if (rec && rec.originTerminalSessionId === terminalSessionId) {
-          return {
-            runId: rec.runId,
-            attemptId: rec.attemptId,
-            backendId: rec.backendId,
-          };
-        }
-      }
-      return undefined;
-    },
-  });
-  runStateService.start();
-  // Reuse RunStateService's background projection so the 1-minute perf ledger avoids duplicate disk reads.
-  runStateService.setMaxListeners(Math.max(runStateService.getMaxListeners(), 50));
-  runStateService.on('change', (runs: RunCardState[]) => {
-    latestRunStates = Array.isArray(runs) ? runs : [];
-    notificationBridge?.handleRunCards(latestRunStates);
-  });
-  for (const host of tabAuthorities.hosts()) {
-    host.setRunStateService(runStateService);
-  }
 
   // Waking from sleep or unlocking the screen can leave a window's presented tab white
   // (renderer alive, surface gone). One process-wide listener asks every window to
@@ -5163,57 +4472,6 @@ async function createWindow(): Promise<void> {
   });
   startDiskPressureAlarm();
   initDesktopNotifications();
-  const automationDisableReason = automationSchedulerDisableReason();
-  if (!automationDisableReason) {
-    getAutomationScheduler({
-      onRunRecorded: (record) => {
-        recordLifecycleEvent('automation.run', {
-          automationId: record.automationId,
-          status: record.status,
-          trigger: record.trigger,
-          durationMs: record.durationMs,
-        });
-        notificationBridge?.handleAutomationRun(record);
-      },
-      onError: (message, err) => {
-        console.warn(`[automation-scheduler] ${message}`, err);
-      },
-    }).start();
-  } else {
-    console.log(`[automation-scheduler] Disabled at boot (${automationDisableReason})`);
-    recordLifecycleEvent('automation.scheduler.disabled', { reason: automationDisableReason });
-  }
-  // The Leader's watcher used to be an OMP service the Leader had to start by hand; forgetting it is how
-  // a pane sat at NEEDS_INPUT unnoticed. Hosted here, it starts with the app and closes done workers
-  // after a grace period. Same off-switch as the scheduler: a benchmark boot spawns no children.
-  if (!automationDisableReason) {
-    startLeaderFleetHost({
-      // A job whose Leader pane is gone cannot be woken and must not be silent (terminal-1852, 03/12/2026):
-      // the ledger row stays in main.log so the owner can re-dispatch or close it.
-      onOrphanJobs: (jobs) => {
-        if (jobs.length === 0) return;
-        recordLifecycleEvent('leader.fleet.orphanJobs', {
-          count: jobs.length,
-          jobs: jobs.slice(0, 20).map((job) => ({ job: job.job, leader: job.leader ?? null, state: job.state ?? 'open' })),
-        });
-      },
-      // A busy Leader defers its wake events; the watcher's wake-state file is the only place that
-      // backlog is visible, so a lane explanation of "why is my Leader silent" exists in main.log.
-      onBacklog: (rows) => {
-        if (rows.length === 0) return;
-        recordLifecycleEvent('leader.fleet.backlog', {
-          count: rows.length,
-          leaders: rows.slice(0, 20).map((row) => ({
-            leader: row.leader,
-            pending: row.pending,
-            reason: row.reason,
-            action: row.action,
-            openJobs: row.openJobs,
-          })),
-        });
-      },
-    });
-  }
   // The bootstrap host got everything that existed when it was built; the control plane
   // only exists now, so this is where it (and the phone status behind it) reaches the
   // window. Later windows get both from the same helper (see `attachSharedServices`).
@@ -5259,8 +4517,7 @@ async function createWindow(): Promise<void> {
       tabAuthorities.hostForTab(tabId)?.noteAgentTabActivity(tabId);
     },
     isTabAllowed: (primaryOrBoundTabId, requestedTabId) =>
-      (hostForTabOrDegrade(primaryOrBoundTabId, 'port.isTabAllowed')?.isTabAllowedForPrimary(primaryOrBoundTabId, requestedTabId) ?? false)
-      || leaderTabAuthority.leaderDrivesViaPrimary(primaryOrBoundTabId, requestedTabId),
+      hostForTabOrDegrade(primaryOrBoundTabId, 'port.isTabAllowed')?.isTabAllowedForPrimary(primaryOrBoundTabId, requestedTabId) ?? false,
     describeTabOwnership: (boundTabId, targetTabId) => hostForTabOrDegrade(boundTabId, 'port.describeTabOwnership')?.describeTabOwnership(boundTabId, targetTabId),
     isTabSplit: (tabId) => hostForTabOrDegrade(tabId, 'port.isTabSplit')?.isTabSplit(tabId),
     getTabList: () => tabAuthorities.hosts().flatMap((h) => h.getTabList()),
@@ -5302,7 +4559,6 @@ async function createWindow(): Promise<void> {
       }
     },
     resolveTabAffiliation: measuredTabAffiliation,
-    leaderDrivesTab: leaderTabAuthority.leaderDrivesTab,
     createTab: (url, activate = false, options) => {
       // `anchorTabId` selects the window and `projectId` picks the project a window-less call lands on;
       // an anchored creation also forwards `projectId` so a hub window stamps the capsule's project
@@ -5684,8 +4940,8 @@ async function createWindow(): Promise<void> {
     bridgeServer.setMintHostResolver(createBridgeMintHostResolver({
       hostForTab: (tabId) => tabAuthorities.hostForTab(tabId) ?? null,
       hostForOwnerKey: (ownerKeyValue) => hostForOwnerKey(ownerKeyValue),
-      sessionCapsuleId: (terminalSessionId) => terminalManager.sessionCapsuleId(terminalSessionId),
-      sessionOwnerKey: (terminalSessionId) => terminalManager.sessionOwnerKey(terminalSessionId),
+      sessionCapsuleId: () => undefined,
+      sessionOwnerKey: () => undefined,
       capsuleExists: (capsuleId) => capsuleManager?.list().some((c) => c.id === capsuleId) === true,
       projectCapsuleId: (projectId) => resolveProjectAssignment(projectId)?.capsuleId,
       capsuleProjectId: (capsuleId) => capsuleManager?.list().find((c) => c.id === capsuleId)?.projectId || undefined,
@@ -5704,40 +4960,10 @@ async function createWindow(): Promise<void> {
     // getActiveTabId defaults). This is the same authority index the mint resolver
     // consults.
     bridgeServer.setTabHostResolver((tabId) => tabAuthorities.hostForTab(tabId));
-    // A pairing client that runs in a folder no project owns yet (an Orca worktree on its first
-    // session) asks for its project here: mint/reopen the capsule, then surface that project's
-    // window. Opt-in is the client's env gate read by BridgeServer; this callback only acts on
-    // the folder it is handed and never on the app's active window.
-    bridgeServer.setWorkspaceBootstrap(async (cwd) => {
-      if (isShuttingDown) return null;
-      if (!capsuleManager) await app.whenReady();
-      if (isShuttingDown || !capsuleManager) return null;
-      const resolved = await ensureProjectForWorkspace(
-        {
-          registry: projectRegistry,
-          capsules: capsuleManager,
-          dataRoot: StorageLocations.getControlPlaneDir(),
-        },
-        cwd,
-      );
-      if (!resolved) return null;
-      if (!isKnownProjectId(resolved.projectId)) return resolved;
-      try {
-        await ensureProjectWindow({ kind: 'project', projectId: resolved.projectId }, 'agent-visible');
-      } catch (err) {
-        console.warn(
-          '[antifan] project window for a bootstrapped session did not open:',
-          err instanceof Error ? err.message : String(err),
-        );
-      }
-      return resolved;
-    });
     bridgeServer.setAgentTerminalHold(agentHoldsTerminal);
     recordBenchmark({ surface: 'startup', name: 'bridgeCtor' });
     const bridgePort = await bridgeServer.start();
     recordBenchmark({ surface: 'startup', name: 'bridgeStarted' });
-    // Terminals spawned by this instance carry this instance's own endpoint identity.
-    TerminalManager.getInstance().setBridgeEndpoint({ port: bridgePort, host: '127.0.0.1', pid: process.pid });
 
     // Live tab mirror for Orca's browser tab (loopback viewer + screencast). Optional: a
     // failure here (port taken) is logged and never blocks the bridge or the IPC pipe.
@@ -5812,12 +5038,11 @@ async function createWindow(): Promise<void> {
 app.whenReady().then(async () => {
   if (!ownsElectronInstance) return;
   recordBenchmark({ surface: 'startup', name: 'ready' });
-  // Reap helper processes (spawnOwned / core-health / leader-fleet-host) that a crashed predecessor left behind. The
-  // terminal daemon-host and its PTYs are excluded by owner (NEVER_SWEEP_OWNERS): they outlive main on purpose. Runs
+  // Reap helper processes (spawnOwned / core-health) that a crashed predecessor left behind. Runs
   // before any child of this boot registers, because the marker file is rewritten from the live set on the first
   // registration. A new spawnOwned owner must be named here, or its orphans are skipped forever.
   await ProcessRegistry.getInstance()
-    .sweepOrphans({ owners: ['core-health', 'spawn-owned', 'leader-fleet-host'] })
+    .sweepOrphans({ owners: ['core-health', 'spawn-owned'] })
     .then((report) => recordLifecycleEvent('boot.processSweep', { ...report, errors: report.errors.length }))
     .catch((err: unknown) => recordLifecycleEvent('boot.processSweep.error', { detail: String(err) }));
   try {
@@ -5923,36 +5148,8 @@ function startLifecycleHeartbeat(): void {
   lifecycleHeartbeat.unref?.();
 }
 
-/** How many terminals the commit warning names: enough to pick from, short enough to read. */
-const COMMIT_ALARM_HOLDERS = 5;
 /**
- * Longest the warning waits for the process table. Under commit exhaustion a PowerShell probe has
- * taken over 15 s (daemon-spawner.ts), so past this the warning shows without the list.
- */
-const COMMIT_ALARM_HOLDERS_DEADLINE_MS = 5_000;
-
-/**
- * The running terminals holding the most private memory, read from the process table when the
- * alarm fires; null when the table could not be read in time. Each shell's whole tree counts, so an
- * agent terminal carries its `omp.exe` and whatever that agent started.
- */
-async function terminalMemoryHolders(): Promise<TerminalMemoryHolder[] | null> {
-  const { promise: deadline, resolve: expire } = Promise.withResolvers<null>();
-  const timer = setTimeout(() => expire(null), COMMIT_ALARM_HOLDERS_DEADLINE_MS);
-  const rows = await Promise.race([snapshotProcessMemory(COMMIT_ALARM_HOLDERS_DEADLINE_MS).catch(() => null), deadline]);
-  clearTimeout(timer);
-  if (!rows) return null;
-  const sessions = TerminalManager.getInstance().listSessions() as SessionSummary[];
-  const roots = sessions.flatMap((s) => (s.state === 'running' && typeof s.shellPid === 'number'
-    ? [{ id: s.id, name: s.name, shellPid: s.shellPid }]
-    : []));
-  return rankTerminalHolders(rows, roots, COMMIT_ALARM_HOLDERS);
-}
-
-/**
- * Warns while the user can still act when Windows is about to run out of commit: the terminal
- * daemon holding every shell is often the process an exhausted system ends (see commit-pressure.ts).
- * The warning names the terminals worth closing, largest first.
+ * Warns while the user can still act when Windows is about to run out of commit.
  */
 function startCommitPressureAlarm(): void {
   const detail = (r: CommitReading) => ({
@@ -5962,20 +5159,11 @@ function startCommitPressureAlarm(): void {
     headroomBytes: r.headroomBytes,
   });
   const showAlarm = async (r: CommitReading): Promise<void> => {
-    const holders = await terminalMemoryHolders();
-    recordLifecycleEvent('commitPressure.holders', {
-      readable: holders !== null,
-      holders: (holders ?? []).map((h) => ({ id: h.id, privateBytes: h.privateBytes, agents: h.agents, processes: h.processes })),
-    });
-    const list = (holders ?? []).map((h) => `• ${h.name} (${h.id}): ${formatGb(h.privateBytes)}${h.agents > 0 ? `, ${h.agents} omp.exe` : ''}`);
     await dialog.showMessageBox({
       type: 'warning',
       title: 'AntiFan — Máy sắp hết bộ nhớ',
       message: `Windows đã cấp ${formatGb(r.chargeBytes)} trên tối đa ${formatGb(r.maxLimitBytes)} bộ nhớ (RAM + pagefile).`,
-      detail: 'Khi hết hẳn, Windows sẽ tắt một tiến trình bất kỳ; nếu đó là tiến trình giữ terminal thì mọi phiên terminal mất theo. '
-        + (list.length > 0
-          ? `Terminal giữ nhiều bộ nhớ nhất (cả cây tiến trình):\n${list.join('\n')}\n\nHãy đóng bớt các phiên này, job Whisper/python hoặc tab nặng ngay bây giờ.`
-          : 'Hãy đóng bớt phiên agent, job Whisper/python hoặc tab nặng ngay bây giờ.'),
+      detail: 'Khi hết hẳn, Windows sẽ tắt một tiến trình bất kỳ. Hãy đóng bớt các tab nặng hoặc tiến trình không cần thiết ngay bây giờ.',
       buttons: ['Đã hiểu'],
     });
   };
@@ -6113,7 +5301,6 @@ function shutdown(): Promise<void> {
         recordLifecycleEvent('ledger.settleInFlight', { ...settlement });
       }
     });
-    await step('terminal.persistSync', () => TerminalManager.getInstance().persistSync());
     await step('history.persistSync', () => HistoryManager.getInstance().persistSync());
     await step('tabHost.flushAllSessions', async () => {
       await Promise.all(tabAuthorities.hosts().map((h) => h.flushAllSessions()));
@@ -6123,13 +5310,8 @@ function shutdown(): Promise<void> {
     await step('tabHost.dispose', () => {
       for (const h of tabAuthorities.hosts()) h.dispose();
     });
-    await step('runStateService.dispose', () => {
-      runStateService?.dispose();
-    });
     await step('bridgeServer.dispose', () => bridgeServer?.dispose());
     await step('localIpcServer.close', () => localIpcServer?.close());
-    await step('terminal.dispose', () => TerminalManager.getInstance().dispose());
-    await step('automationScheduler.stop', () => stopAutomationScheduler());
     await step('desktopNotifications.dispose', () => stopDesktopNotifications());
     stopDiskPressureWatch?.();
     stopDiskPressureWatch = null;
@@ -6201,8 +5383,6 @@ app.on('will-quit', () => {
   // await. It stays as the last line of defence for an exit that reached the platform
   // without an orderly teardown (an OS-initiated quit).
   bridgeServer?.dispose();
-  stopAutomationScheduler();
-  stopLeaderFleetHost();
   stopDesktopNotifications();
   for (const h of tabAuthorities.hosts()) {
     h.dispose();

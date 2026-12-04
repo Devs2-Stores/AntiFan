@@ -33,6 +33,7 @@ import { PROJECT_WINDOW_ROUTES } from '../../src/main/index';
 import {
   BRIDGE_CHANNELS,
   FRAME_BACKDROP_CHANNELS,
+  NOTIFICATION_CHANNELS,
   PROJECT_WINDOW_CHANNELS,
   TERMINAL_CHANNELS,
   TOOLBAR_CHANNELS,
@@ -100,7 +101,7 @@ describe('Chrome IPC Routes Table Audit', () => {
       seenChannels.add(route.channel);
     }
 
-    assert.strictEqual(routes.length, 143, 'Route table must contain exactly 143 routes');
+    assert.strictEqual(routes.length, 144, 'Route table must contain exactly 144 routes');
   });
 
   it('2. every route has at least one surface and every surface is in the taxonomy', () => {
@@ -288,6 +289,7 @@ describe('Chrome IPC Routes Table Audit', () => {
     // channel nobody produces, is the mutation this audit exists to catch.
     const pushChannels = new Set<string>([
       BRIDGE_CHANNELS.STATUS_CHANGED,
+      NOTIFICATION_CHANNELS.FOCUS_TARGET,
       PROJECT_WINDOW_CHANNELS.PROJECT_OPEN_PICKER,
       PROJECT_WINDOW_CHANNELS.CLOSE_REFUSED,
       PROJECT_WINDOW_CHANNELS.PROJECT_INVENTORY_CHANGED,

@@ -65,10 +65,10 @@ describe('close live-use port honesty — uninitialized subsystems report unveri
       'attachments must throw when controlPlane is null'
     );
 
-    // 3. terminalState reports available: false when daemon connection has not settled
+    // 3. terminalState reports available: true with empty sessions in Web-Hub-only mode
     const terminalState = livePort.terminalState();
-    assert.equal(terminalState.available, false);
-    assert.ok('detail' in terminalState);
+    assert.equal(terminalState.available, true);
+    assert.deepEqual(terminalState.sessions, []);
 
     // 4. collectCloseLiveUse over the uninitialized shipping port yields unknown, never idle
     const shellReport = collectCloseLiveUse(SHELL_A, livePort);
