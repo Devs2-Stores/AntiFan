@@ -3246,7 +3246,8 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
       let reportToReturn: ThemeQaReport | undefined;
       let effectiveTarget: BrowserTarget = target;
       let rebindLock: QaRunLockHandle | undefined;
-      let autoReboundOnce = false;
+      let sameTabRebinds = 0;
+      let altTabRebound = false;
       let preQaUrl = target?.url || '';
       const waiverClassification = classifyQaWaivers(qaOptions.waivers);
       // Set once the promoted baseline store has been consulted for a declared greenfield run.
@@ -3273,7 +3274,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
         if (isRebindableStale(err)) return true;
         if (!(err instanceof CapabilityError) || err.code !== 'TARGET_STALE') return false;
         const details = err.details as Record<string, unknown> | undefined;
-        if (details?.canRebind === false || details?.cause === 'poisoned' || details?.cause === 'closing') return false;
+        if (details?.canRebind === false || details?.cause === 'poisoned' || details?.cause === 'closing' || details?.cause === 'aborted') return false;
         return true;
       };
       const enrichQaTargetStale = (err: unknown, currentTarget: BrowserTarget): unknown => {
@@ -3322,10 +3323,10 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
         return new CapabilityError('TARGET_STALE', enrichedMessage, enrichedDetails);
       };
       const tryAutoRebindOnce = async (reason: string, sourceErr?: unknown): Promise<BrowserTarget | null> => {
-        if (autoReboundOnce || context.signal?.aborted || !effectiveTarget?.tabId) return null;
+        if ((sameTabRebinds >= 2 && altTabRebound) || context.signal?.aborted || !effectiveTarget?.tabId) return null;
         // 1. Same-tab refresh when the tab itself is still alive on the same page
         // (e.g. storefront reload / documentGeneration drift during QA).
-        if (sourceErr !== undefined && browser.isTabAlive(effectiveTarget.tabId)) {
+        if (sameTabRebinds < 2 && sourceErr !== undefined && browser.isTabAlive(effectiveTarget.tabId)) {
           const liveUrl = await browser.getLiveTabUrl(effectiveTarget.tabId).catch(() => '');
           let stillMatchesPage = false;
           if (typeof params.expectedUrl === 'string' && params.expectedUrl.trim()) {
@@ -3339,7 +3340,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
               : liveNorm.length > 0;
           }
           if (stillMatchesPage) {
-            autoReboundOnce = true;
+            sameTabRebinds += 1;
             receiptRecovery.attempted = 1;
             try {
               const rebound = browser.rebindTarget({ tabId: effectiveTarget.tabId }, effectiveTarget);
@@ -3372,7 +3373,8 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
         if (!candidateTabId || candidateTabId === effectiveTarget.tabId) {
           return null;
         }
-        autoReboundOnce = true;
+        if (altTabRebound) return null;
+        altTabRebound = true;
         receiptRecovery.attempted = 1;
         let rebound: ReturnType<BrowserControlPort['rebindTarget']>;
         try {

@@ -9,6 +9,7 @@ import { LiquidErrorScanner } from '../../src/main/qa/scanners/liquid-error-scan
 import { LayoutOverflowEngine } from '../../src/main/qa/scanners/layout-overflow-engine';
 import { LayoutIntegrityEngine } from '../../src/main/qa/scanners/layout-integrity-engine';
 import { BrokenAssetScanner } from '../../src/main/qa/scanners/broken-asset-scanner';
+import { DoubleEscapeScanner } from '../../src/main/qa/scanners/double-escape-scanner';
 import { HsGateRules } from '../../src/main/qa/rules/hs-gate-rules';
 import { ServerCrashScanner } from '../../src/main/qa/scanners/server-crash-scanner';
 import { DomSemanticsScanner } from '../../src/main/qa/scanners/dom-semantics-scanner';
@@ -68,6 +69,7 @@ describe('ThemeQaWorkflow eval batching, early lock release, and adaptive dense 
     const liquidScript = LiquidErrorScanner.getBrowserScanScript();
     const overflowScript = LayoutOverflowEngine.getBrowserScanScript('active');
     const integrityScript = LayoutIntegrityEngine.getBrowserScanScript('active');
+    const doubleEscapeScript = DoubleEscapeScanner.getBrowserScanScript();
     const assetsScript = BrokenAssetScanner.getBrowserScanScript();
     const hsScript = HsGateRules.getBrowserEvaluationScript('unknown');
     const crashScript = ServerCrashScanner.getBrowserScanScript();
@@ -79,6 +81,7 @@ describe('ThemeQaWorkflow eval batching, early lock release, and adaptive dense 
       switch (key) {
         case 'liquid': return { ok: true, value: await baseEval(target, liquidScript) };
         case 'overflow': return { ok: true, value: await baseEval(target, overflowScript) };
+        case 'doubleEscape': return { ok: true, value: await baseEval(target, doubleEscapeScript) };
         case 'integrity': return { ok: true, value: await baseEval(target, integrityScript) };
         case 'assets': return { ok: true, value: await baseEval(target, assetsScript) };
         case 'hs': return { ok: true, value: await baseEval(target, hsScript) };

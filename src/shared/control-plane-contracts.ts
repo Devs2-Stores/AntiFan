@@ -847,7 +847,7 @@ export type CapabilityErrorCode =
   | 'ENVIRONMENT_MISMATCH';
 
 /** Why a `TARGET_STALE` refusal was raised: lets a caller choose between re-inspecting, rebinding and giving up. */
-export type TargetStaleCause = 'dom-drift' | 'tab-gone' | 'poisoned' | 'unowned' | 'closing' | 'navigated-away';
+export type TargetStaleCause = 'dom-drift' | 'tab-gone' | 'poisoned' | 'unowned' | 'closing' | 'navigated-away' | 'aborted';
 
 /**
  * Shape convention for `CapabilityError.details` on fail-closed refusals

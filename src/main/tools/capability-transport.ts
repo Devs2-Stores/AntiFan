@@ -113,7 +113,7 @@ export function describeRelayedFailure(err: unknown): RelayedFailure {
   return { code, message, ...(details ? { details } : {}), ...retryAdviceFor(code, details) };
 }
 
-const TARGET_STALE_CAUSES: ReadonlySet<string> = new Set<TargetStaleCause>(['dom-drift', 'tab-gone', 'poisoned', 'unowned', 'closing', 'navigated-away']);
+const TARGET_STALE_CAUSES: ReadonlySet<string> = new Set<TargetStaleCause>(['dom-drift', 'tab-gone', 'poisoned', 'unowned', 'closing', 'navigated-away', 'aborted']);
 
 /**
  * Why a `TARGET_STALE` refusal happened. An explicit `details.cause` set by the raising site

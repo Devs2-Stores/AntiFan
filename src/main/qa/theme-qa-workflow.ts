@@ -2055,7 +2055,7 @@ export class ThemeQaWorkflow {
     };
     try {
     if (input.signal?.aborted) {
-      throw new CapabilityError('TARGET_STALE', 'Theme QA validation was aborted by document navigation', { cause: 'navigated-away' satisfies TargetStaleCause });
+      throw new CapabilityError('TARGET_STALE', 'Theme QA validation aborted by caller signal (timeout, cancel, or preemption)', { cause: 'aborted' satisfies TargetStaleCause });
     }
     this.assertOwnership(input.target);
     const phaseClock = new QaPhaseClock();
@@ -2227,13 +2227,13 @@ export class ThemeQaWorkflow {
 
     // Stage 1: File system debounce quiescence
     if (input.signal?.aborted) {
-      throw new CapabilityError('TARGET_STALE', 'Theme QA validation was aborted by document navigation', { cause: 'navigated-away' satisfies TargetStaleCause });
+      throw new CapabilityError('TARGET_STALE', 'Theme QA validation aborted by caller signal (timeout, cancel, or preemption)', { cause: 'aborted' satisfies TargetStaleCause });
     }
     const quiescence = Promise.withResolvers<void>();
     setTimeout(quiescence.resolve, this.ports.fsQuiescenceMs ?? DEFAULT_FS_QUIESCENCE_MS);
     await quiescence.promise;
     if (input.signal?.aborted) {
-      throw new CapabilityError('TARGET_STALE', 'Theme QA validation was aborted by document navigation', { cause: 'navigated-away' satisfies TargetStaleCause });
+      throw new CapabilityError('TARGET_STALE', 'Theme QA validation aborted by caller signal (timeout, cancel, or preemption)', { cause: 'aborted' satisfies TargetStaleCause });
     }
 
     // Stage 2: Reload to reach load-complete document
@@ -2261,7 +2261,7 @@ export class ThemeQaWorkflow {
       const reload = await this.ports.reload(preReloadTarget, { ownedReloadToken });
       phaseClock.lap('reload');
       if (input.signal?.aborted) {
-        throw new CapabilityError('TARGET_STALE', 'Theme QA validation was aborted by document navigation', { cause: 'navigated-away' satisfies TargetStaleCause });
+        throw new CapabilityError('TARGET_STALE', 'Theme QA validation aborted by caller signal (timeout, cancel, or preemption)', { cause: 'aborted' satisfies TargetStaleCause });
       }
       if (!reload || !reload.reloaded || !reload.target) {
         throw new CapabilityError('TARGET_STALE', 'Bound browser tab could not reach a load-complete document', {
@@ -2398,8 +2398,8 @@ export class ThemeQaWorkflow {
 
     const checkAborted = () => {
       if (input.signal?.aborted) {
-        throw new CapabilityError('TARGET_STALE', 'Theme QA validation was aborted by document navigation', {
-          cause: 'navigated-away' satisfies TargetStaleCause,
+        throw new CapabilityError('TARGET_STALE', 'Theme QA validation aborted by caller signal (timeout, cancel, or preemption)', {
+          cause: 'aborted' satisfies TargetStaleCause,
           tabId: activeTarget.tabId,
         });
       }
@@ -2529,6 +2529,7 @@ export class ThemeQaWorkflow {
     const liquidScript = LiquidErrorScanner.getBrowserScanScript();
     const overflowScript = LayoutOverflowEngine.getBrowserScanScript('active');
     const integrityScript = LayoutIntegrityEngine.getBrowserScanScript('active');
+    const doubleEscapeScript = DoubleEscapeScanner.getBrowserScanScript();
 
     let measuredViewport: { width: number; height: number; requestedWidth?: number | null; observedWidth?: number } | undefined;
     try {
@@ -2556,6 +2557,7 @@ export class ThemeQaWorkflow {
             { key: 'liquid', script: liquidScript },
             { key: 'overflow', script: overflowScript },
             { key: 'integrity', script: integrityScript },
+            { key: 'doubleEscape', script: doubleEscapeScript },
           ])
         );
         checkAborted();
@@ -2603,9 +2605,15 @@ export class ThemeQaWorkflow {
     let escapeResult: DoubleEscapeScanResult = { hasGarbledText: false, findings: [], scannedElementsCount: 0 };
     let escapeScanRan = false;
     try {
-      checkAborted();
-      const evalRes = await this.ports.browser.eval(activeTarget, DoubleEscapeScanner.getBrowserScanScript());
-      checkAborted();
+      let evalRes: unknown;
+      if (batch1Results && batch1Results.doubleEscape) {
+        if (!batch1Results.doubleEscape.ok) throw new Error(batch1Results.doubleEscape.error || 'Double-escape scanner failed');
+        evalRes = batch1Results.doubleEscape.value;
+      } else {
+        checkAborted();
+        evalRes = await this.ports.browser.eval(activeTarget, doubleEscapeScript);
+        checkAborted();
+      }
       if (evalRes && typeof evalRes === 'object' && 'hasGarbledText' in evalRes) {
         escapeResult = evalRes as DoubleEscapeScanResult;
         escapeScanRan = true;
