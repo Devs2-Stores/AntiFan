@@ -1881,6 +1881,7 @@ export class NativeTabHost extends EventEmitter {
         visibleTerminalSessions: () => this.visibleTerminalSessions(),
         resolveTargetWorkspace: (targetSessionId, tabUrl) => this.resolveTargetWorkspace(targetSessionId, tabUrl),
         resolveAnnotationWorkspace: (targetSessionId, tabUrl) => this.resolveAnnotationWorkspace(targetSessionId, tabUrl),
+        resolveTabStrictWorkspace: (targetSessionId, tabUrl) => this.resolveTabStrictWorkspace(targetSessionId, tabUrl),
         windowActiveSessionId: () => this.windowActiveSessionId(),
         getDiagnostics: (tabId, level) => (this.diagnosticsManager && typeof this.diagnosticsManager.getDiagnostics === 'function') ? this.diagnosticsManager.getDiagnostics(tabId, level as any) : null,
         createTab: (url, activate) => this.createTab(url, activate),

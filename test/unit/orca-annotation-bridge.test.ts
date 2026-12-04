@@ -3,6 +3,7 @@ import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import { buildAnnotationTargetMenu } from '../../src/main/browser/element-picker';
 import {
+  buildOrcaRowsRefreshScript,
   ORCA_CHAT_PREFIX,
   ORCA_TERM_PREFIX,
   dispatchAnnotationToOrca,
@@ -68,7 +69,7 @@ describe('orca-annotation-bridge', () => {
     assert.equal(menu.deliverableCount, 2);
   });
 
-  it('khớp Tầng 2 cả parent/child path (<Theme> <-> <Theme>/Haravan) và bỏ qua dự án khác', async () => {
+  it('khớp Tầng 2 cả parent/child path (<Theme> <-> <Theme>/Haravan) và chỉ demote chứ không giấu dự án khác', async () => {
     assert.equal(matchWorkspacePathScore('E:\\Work\\themes\\devs2\\S2 Tech Nova', 'E:/Work/themes/devs2/S2 Tech Nova/Haravan'), 1);
     const runner: OrcaCliRunner = async (_cmd, args) => {
       if (args[0] === 'terminal') {
@@ -95,7 +96,11 @@ describe('orca-annotation-bridge', () => {
       fileExists: fakeCliExists,
       runner,
     });
-    assert.equal(res.targets.length, 2);
+    // A foreign-project terminal stays visible (demoted to the tail) instead of
+    // being dropped: hiding live terminals behind a wrong workspace guess is
+    // indistinguishable from a broken annotation feature.
+    assert.equal(res.targets.length, 3);
+    assert.equal(res.targets.at(-1)?.id, `${ORCA_TERM_PREFIX}term_other`);
     assert.equal(res.preferredTargetId, `${ORCA_TERM_PREFIX}term_tech`);
   });
 
@@ -159,4 +164,36 @@ describe('orca-annotation-bridge', () => {
     const res = await listOrcaAnnotationTargets({ fileExists: () => false });
     assert.deepEqual(res, { targets: [], preferredTargetId: '', orcaAvailable: false });
   });
+  it('script re-inject tự chứa hoàn toàn: không throw trong page scope, gộp row mới và loại row Orca cũ', () => {
+    // Regression: the builder used to interpolate isOrcaAnnotationTargetId.toString(),
+    // which references parseOrcaTargetId — undefined in page scope — so the script
+    // threw and the silent downstream .catch froze every open picker on stale rows.
+    const rows = [
+      { id: `${ORCA_TERM_PREFIX}term_new`, displayLabel: '[omp] New worker' },
+      { id: `${ORCA_CHAT_PREFIX}chat_new`, displayLabel: '[omp] Chat' },
+    ];
+    const script = buildOrcaRowsRefreshScript(rows);
+    const events: string[] = [];
+    const fakeWindow = {
+      __antifanTerminalContext: {
+        sessions: [
+          { id: 'local-a', displayLabel: 'Local' },
+          { id: `${ORCA_TERM_PREFIX}term_stale`, displayLabel: '[omp] Stale worker' },
+        ],
+      },
+      dispatchEvent(ev: { type?: string }) { events.push(String(ev?.type ?? '')); return true; },
+    };
+    class FakeCustomEvent {
+      type: string;
+      constructor(type: string) { this.type = type; }
+    }
+    // Execute exactly what the page would execute, with only page-scope globals
+    // available: a module-scope reference throws here the same way it did live.
+    const fn = new Function('window', 'CustomEvent', script);
+    fn(fakeWindow, FakeCustomEvent);
+    const ids = fakeWindow.__antifanTerminalContext.sessions.map((row: { id: string }) => row.id);
+    assert.deepEqual(ids, ['local-a', `${ORCA_TERM_PREFIX}term_new`, `${ORCA_CHAT_PREFIX}chat_new`]);
+    assert.deepEqual(events, ['antifan-terminal-context-changed']);
+  });
+
 });

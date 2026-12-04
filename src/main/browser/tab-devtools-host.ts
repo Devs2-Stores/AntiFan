@@ -17,7 +17,7 @@ import { GPU_LENS_SCRIPT, GPU_LENS_CLEANUP_SCRIPT } from './gpu-lens';
 import { RULER_SCRIPT } from './ruler';
 import { ELEMENT_PICKER_SCRIPT } from './element-picker';
 import { dispatchAnnotationToTerminal, stripDeliveryMode } from './annotation-dispatch';
-import { dispatchAnnotationToOrca, isOrcaAnnotationTargetId, listOrcaAnnotationTargets, mergeAnnotationRows } from './orca-annotation-bridge';
+import { buildOrcaRowsRefreshScript, dispatchAnnotationToOrca, isOrcaAnnotationTargetId, listOrcaAnnotationTargets, mergeAnnotationRows } from './orca-annotation-bridge';
 import { recordLifecycleEvent } from '../diagnostics/main-lifecycle-log';
 import { AnnotationManager } from '../bridge/annotation-manager';
 import { TerminalManager, selectAnnotationTargets, selectAnnotationPickerRows, type SessionSummary } from './terminal-manager';
@@ -258,6 +258,8 @@ export interface TabDevToolsContext {
   windowActiveSessionId?: () => string;
   resolveTargetWorkspace: (targetSessionId?: string, tabUrl?: string) => string;
   resolveAnnotationWorkspace: (targetSessionId?: string, tabUrl?: string) => string;
+  /** Fail-closed resolver (session + tab URL only, never ambient capsule/active terminal) used to scope Orca annotation rows: an unclassifiable page must not inherit whichever workspace the user touched last. */
+  resolveTabStrictWorkspace?: (targetSessionId?: string, tabUrl?: string) => string;
   getDiagnostics?: (tabId: string, level?: string) => { console?: Array<{ message: string; source?: string; line?: number; level?: number }>; failures?: Array<{ validatedURL?: string; errorDescription?: string; errorCode?: number }> } | null;
   createTab: (url?: string, activate?: boolean) => string;
   withTabAgentWorking: <T>(tabId: string, action: () => Promise<T>) => Promise<T>;
@@ -850,7 +852,13 @@ export class TabDevToolsHost {
       wc.executeJavaScript(`${termContextScript}\n${ELEMENT_PICKER_SCRIPT}`).catch(() => {});
       this.attachInspectPickListener(activeTabId, wc, paneId, currentGeneration);
     }
-    void this.refreshOrcaAnnotationRows(activeTabId, this.ctx.resolveAnnotationWorkspace(tabSessionId, this.ctx.getTabUrl?.(activeTabId)) || undefined);
+    // Rank rows against the fail-closed workspace (session binding, then URL
+    // classification). The loose annotation resolver falls through to the
+    // ambient capsule/active terminal — whichever window the user touched
+    // last — and ranking Orca rows by that accident used to hide every
+    // terminal but one behind the workspace filter.
+    const orcaRankWorkspace = (this.ctx.resolveTabStrictWorkspace ?? this.ctx.resolveAnnotationWorkspace)(tabSessionId, this.ctx.getTabUrl?.(activeTabId)) || undefined;
+    void this.refreshOrcaAnnotationRows(activeTabId, orcaRankWorkspace);
     this.ctx.broadcastState();
   }
 
@@ -880,13 +888,7 @@ export class TabDevToolsHost {
       state: row.state,
       role: row.role,
     }));
-    const script = `(() => {
-      const ctx = window.__antifanTerminalContext;
-      if (!ctx) return;
-      const local = (ctx.sessions || []).filter((row) => !${isOrcaAnnotationTargetId.toString()}(row && row.id));
-      ctx.sessions = local.concat(${JSON.stringify(rows)});
-      try { window.dispatchEvent(new CustomEvent('antifan-terminal-context-changed')); } catch {}
-    })();`;
+    const script = buildOrcaRowsRefreshScript(rows);
     const panes = [target.view?.webContents, target.state.splitMode ? target.mobileView?.webContents : null];
     for (const wc of panes) {
       if (!wc || wc.isDestroyed()) continue;

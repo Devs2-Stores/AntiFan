@@ -49,6 +49,27 @@ export function parseOrcaTargetId(id: string): { kind: 'terminal' | 'chat'; rawI
   return null;
 }
 
+/**
+ * Builds the picker re-injection script that swaps fresh Orca rows into an open
+ * "Gửi tới" menu. Exported and pure because the string is executed in page
+ * scope: anything it references must be inlined here — a `.toString()` of a
+ * module-scope function (the bug this replaces) drags unresolved identifiers
+ * like `parseOrcaTargetId` into the page, the script throws, and the silent
+ * `.catch` downstream leaves the picker frozen on stale rows forever.
+ */
+export function buildOrcaRowsRefreshScript(rows: readonly Record<string, unknown>[]): string {
+  const termPrefix = JSON.stringify(ORCA_TERM_PREFIX);
+  const chatPrefix = JSON.stringify(ORCA_CHAT_PREFIX);
+  return `(() => {
+  const ctx = window.__antifanTerminalContext;
+  if (!ctx) return;
+  const isOrcaRow = (row) => row && typeof row.id === 'string' && (row.id.startsWith(${termPrefix}) || row.id.startsWith(${chatPrefix}));
+  const local = (ctx.sessions || []).filter((row) => !isOrcaRow(row));
+  ctx.sessions = local.concat(${JSON.stringify(rows)});
+  try { window.dispatchEvent(new CustomEvent('antifan-terminal-context-changed')); } catch {}
+})();`;
+}
+
 function normPath(p?: string): string {
   if (!p) return '';
   const clean = p.trim().replace(/\\/g, '/').replace(/\/+$/, '');
@@ -106,7 +127,12 @@ export async function listOrcaAnnotationTargets(opts: ListOrcaTargetsOptions = {
     const isBound = opts.boundHandle === t.handle || (opts.boundSessionId && linked?.orcaSessionId === opts.boundSessionId);
     const wsScore = matchWorkspacePathScore(opts.workspacePath, t.worktreePath || worktreePathFromId(t.worktreeId));
     const hasAgent = Boolean(t.agentIdentity || linked?.agent);
-    if (!isBound && opts.workspacePath && wsScore === 0) continue;
+    // Workspace never drops a row, only ranks it: the workspace input for a
+    // web tab is a best-effort guess (session binding, then URL
+    // classification), and hiding a live terminal behind a wrong guess reads
+    // exactly like a broken annotation feature. The dropdown is pure UX — the
+    // dispatch path accepts any Orca id — so nothing safety-relevant is lost
+    // by showing foreign-workspace rows demoted below the matching ones.
     const tier = (isBound ? 100 : 0) + wsScore * 10 + (hasAgent ? 2 : 0);
     const wsPath = t.worktreePath || worktreePathFromId(t.worktreeId);
     const folder = path.basename(wsPath) || linked?.repo || 'Orca';
@@ -123,7 +149,6 @@ export async function listOrcaAnnotationTargets(opts: ListOrcaTargetsOptions = {
     const wsPath = worktreePathFromId(a.worktreeId);
     const isBound = opts.boundSessionId === a.orcaSessionId;
     const wsScore = matchWorkspacePathScore(opts.workspacePath, wsPath);
-    if (!isBound && opts.workspacePath && wsScore === 0) continue;
     const tier = (isBound ? 100 : 0) + wsScore * 10 + 1;
     const folder = a.repo || a.workspace || path.basename(wsPath) || 'Orca Chat';
     const rawTitle = (a.title || a.workspace || a.orcaSessionId).slice(0, 48);
