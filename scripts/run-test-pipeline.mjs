@@ -38,6 +38,7 @@ const TEST_LANES = [
   'test:canary',
   'test:fast',
   'test:site-clone',
+  'test:orca-plugin',
   'test:super-core',
   'test:integration',
   'test:main',
@@ -74,7 +75,7 @@ const KNOWN_LANES = new Set([
   'probe:headless-full-page',
 ]);
 // 'test:visual-qa' bundles the scanners from src/ itself and needs no compiled tree.
-const NON_COMPILE_LANES = new Set(['compile', 'test:canary', 'test:visual-qa', ...STATIC_LANES]);
+const NON_COMPILE_LANES = new Set(['compile', 'test:canary', 'test:visual-qa', 'test:orca-plugin', ...STATIC_LANES]);
 const COMPILE_DEPENDENT = new Set(
   [...KNOWN_LANES].filter((lane) => !NON_COMPILE_LANES.has(lane))
 );
