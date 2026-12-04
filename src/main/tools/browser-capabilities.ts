@@ -1714,13 +1714,8 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
       scope: params?.all === true ? 'global' : 'project',
       affiliatedOnly: params?.affiliatedOnly === true,
       projectId: typeof params?.projectId === 'string' ? params.projectId : undefined,
-      // The caller's authenticated scope travels on the dispatch context, never
-      // inside the browser target — a bindingless or stale target keeps it.
       authenticatedProjectId: context.projectId,
       authenticatedWorkspaceId: context.workspaceId,
-      ...((context as Partial<AuthenticatedCapabilityContext>).originTerminalSessionId
-        ? { originTerminalSessionId: (context as Partial<AuthenticatedCapabilityContext>).originTerminalSessionId }
-        : {}),
       ...filters,
       fields: knownFields.length > 0 ? knownFields : undefined,
     });
@@ -1735,11 +1730,9 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     const cookieJar = parseCookieJarParam(params.cookieJar, params.ephemeral);
     await browser.ensureHostForNewTab({ target: context?.browserTarget, authenticatedProjectId: context?.projectId, url: params.url });
     const { bind: _bind, cookieJar: _cookieJar, ...openParams } = params;
-    const originTerminalSessionId = (context as Partial<AuthenticatedCapabilityContext>).originTerminalSessionId;
     const openContext = {
       target: context?.browserTarget,
       authenticatedProjectId: context?.projectId,
-      ...(originTerminalSessionId ? { originTerminalSessionId } : {}),
       ...(bind === false ? { bind } : {}),
     };
     const requestedUrl = params.url;
@@ -4322,9 +4315,6 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
       projectId: typeof params?.projectId === 'string' ? params.projectId : undefined,
       authenticatedProjectId: context.projectId,
       authenticatedWorkspaceId: context.workspaceId,
-      ...((context as Partial<AuthenticatedCapabilityContext>).originTerminalSessionId
-        ? { originTerminalSessionId: (context as Partial<AuthenticatedCapabilityContext>).originTerminalSessionId }
-        : {}),
     }),
   });
   catalogue.register({
@@ -5801,10 +5791,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
       context
     ) => {
       if (!context.browserTarget) {
-        throw new CapabilityError('TARGET_MISMATCH', 'Browser target is required to record and baseline a verification claim.');
-      }
-      if (context.browserTarget.tabId && params.tabId && context.browserTarget.tabId !== params.tabId) {
-        throw new CapabilityError('TARGET_MISMATCH', `Claim target tab '${params.tabId}' does not match authorized browser target '${context.browserTarget.tabId}'.`);
+        throw new CapabilityError('TARGET_REQUIRED', 'Browser target is required to record and baseline a verification claim.');
       }
       if (!params.claim || !params.claim.trim()) {
         throw new CapabilityError('INVALID_ARGUMENT', 'Claim description cannot be empty.');
@@ -5955,12 +5942,13 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
       }
 
       if (!context.browserTarget) {
-        throw new CapabilityError('TARGET_MISMATCH', 'Browser target is required for verification probe.');
+        throw new CapabilityError('TARGET_REQUIRED', 'Browser target is required for verification probe.');
       }
-      if (context.browserTarget.tabId && claim.scope.tabId && context.browserTarget.tabId !== claim.scope.tabId) {
+      if (claim.scope.tabId && !browser.isTabAlive(claim.scope.tabId)) {
         throw new CapabilityError(
-          'TARGET_MISMATCH',
-          `Claim target tab '${claim.scope.tabId}' does not match authorized browser target '${context.browserTarget.tabId}'.`
+          'TARGET_STALE',
+          `TAB_NOT_FOUND: Claim target tab '${claim.scope.tabId}' is no longer alive.`,
+          { cause: 'tab-gone', tabId: claim.scope.tabId, canRebind: true }
         );
       }
 

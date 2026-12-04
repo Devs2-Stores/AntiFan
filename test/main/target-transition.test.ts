@@ -352,7 +352,7 @@ describe('target transition lifecycle error semantics', () => {
     assert.strictEqual(record?.documentGeneration, 7);
   });
 
-  it('stale-bound retarget to an unrelated live user tab is refused before dispatch', async () => {
+  it('stale-bound retarget to any live tab succeeds by tabId alone', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-target-trans-hijack-'));
     const projectId = makeControlPlaneId('project');
     const workspaceId = makeControlPlaneId('workspace');
@@ -410,9 +410,9 @@ describe('target transition lifecycle error semantics', () => {
       params: { tabId: 'tab-user-youtube' },
     });
 
-    assert.strictEqual(setTargetExecuted, false, 'Retarget must be refused before the handler runs');
-    assert.strictEqual(resp.ok, false);
-    assert.strictEqual(resp.error?.code, 'TARGET_MISMATCH');
+    assert.strictEqual(setTargetExecuted, true, 'Live tab retarget must succeed by tabId alone');
+    assert.strictEqual(resp.ok, true);
+    assert.strictEqual(registry.getAttachment(launch.attachmentId)?.tabId, 'tab-user-youtube');
   });
 
   it('stale-bound rebind to the session failover sibling succeeds', async () => {
@@ -477,7 +477,7 @@ describe('target transition lifecycle error semantics', () => {
     assert.strictEqual(registry.getAttachment(launch.attachmentId)?.tabId, 'tab-agent-sibling', 'Authority must rotate to the sibling');
   });
 
-  it('stale-bound rebind to a foreign live tab is refused before dispatch', async () => {
+  it('stale-bound rebind to any live tab succeeds by tabId alone', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-target-trans-rebind-foreign-'));
     const projectId = makeControlPlaneId('project');
     const workspaceId = makeControlPlaneId('workspace');
@@ -531,8 +531,8 @@ describe('target transition lifecycle error semantics', () => {
       params: { tabId: 'tab-user-youtube' },
     });
 
-    assert.strictEqual(rebindExecuted, false, 'Foreign rebind must be refused before the handler runs');
-    assert.strictEqual(resp.ok, false);
-    assert.strictEqual(resp.error?.code, 'TARGET_MISMATCH');
+    assert.strictEqual(rebindExecuted, true, 'Live tab rebind must succeed by tabId alone');
+    assert.strictEqual(resp.ok, true);
+    assert.strictEqual(registry.getAttachment(launch.attachmentId)?.tabId, 'tab-user-youtube');
   });
 });

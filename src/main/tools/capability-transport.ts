@@ -20,8 +20,6 @@ import {
   type TargetStaleCause,
 } from '../../shared/control-plane-contracts';
 import { CapabilityCatalogue } from './capability-catalogue';
-import { SHARE_TAB_GUIDANCE } from '../../shared/tab-sharing';
-import { describeUsableTabs } from './usable-tabs';
 import { AttachmentRegistry, type PageCloseAdmission } from '../run/attachment-registry';
 import { onceCloseAdmissionRelease, assertPageAdmitsWork, assertApplicationAdmitsWork } from './browser-control-port';
 import { InvocationLedger } from '../session/invocation-ledger';
@@ -271,7 +269,6 @@ const AUDIT_DENIED_CODES = new Set([
   'WORKSPACE_UNBOUND',
   'OUTSIDE_WORKSPACE',
   'TERMINAL_FORBIDDEN',
-  'TERMINAL_SCOPE_UNRESOLVED',
   'USER_VISIBLE_OPERATION_FORBIDDEN',
   'SHOP_IDENTITY_MISMATCH',
   'WORKSPACE_SHOP_UNBOUND',
@@ -1162,17 +1159,11 @@ export class CapabilityTransportAdapter {
         control: execControl,
         progressSink: runtimeOptions?.progressSink,
         authorityRevision: liveAuthority.authorityRevision,
-        originTerminalSessionId: record.originTerminalSessionId,
         dispatchChildIntent,
       };
-      // Tabs an attachment minted from a terminal are filed under that terminal as well, so the
-      // terminal's next attachment can re-adopt them. The registry has just re-measured the
-      // terminal's current project and workspace for this dispatch; an attachment with no origin
-      // terminal binds no owner scope.
       const tabOwnerScope = {
         projectId: liveAuthority.projectId,
         workspaceId: liveAuthority.workspaceId || '',
-        originTerminalSessionId: record.originTerminalSessionId,
       };
       this.catalogue.tabLedger.bindAttachment(authContext.attachmentId, tabOwnerScope);
       if (execControl.signal.aborted) {
@@ -1199,66 +1190,21 @@ export class CapabilityTransportAdapter {
       // 'auto' is not a tab id: the port resolves it to the single storefront-host candidate and
       // applies the same owner/project isolation to that tab, so the id gate below has nothing to read.
       const isAutoRebind = typeof requestedTabParam === 'string' && requestedTabParam.trim() === 'auto';
-      if (isRetargetOp && !isAutoRebind && typeof requestedTabParam === 'string' && requestedTabParam.trim() && authorityTabId) {
+      if (isRetargetOp && !isAutoRebind && typeof requestedTabParam === 'string' && requestedTabParam.trim()) {
         const resolvedRequested = this.catalogue.resolveTabId(requestedTabParam.trim()) || requestedTabParam.trim();
-        const resolvedAuthority = this.catalogue.resolveTabId(authorityTabId) || authorityTabId;
-        if (resolvedRequested !== resolvedAuthority) {
-          // Managed-sibling recovery: the host only names failover targets the
-          // stale session owns, so an exact failover match authorizes the retarget.
-          const failoverId = this.catalogue.resolveFailoverTabId(authorityTabId);
-          // A tab this attachment (or an attachment minted from the same terminal) created stays
-          // within its authority after the binding left the session pool; the dispatch gate in the
-          // catalogue applies the same rule. A tab recorded as created but already closed is not
-          // owned: it falls through to the gone-tab refusal below.
-          const createdByCaller =
-            this.catalogue.tabLedger.owns(authContext.attachmentId, resolvedRequested) &&
-            this.catalogue.tabExists(resolvedRequested) !== false;
-          const allowed = resolvedRequested === failoverId || createdByCaller ||
-            (this.catalogue.isTabAllowedForRetarget
-              ? this.catalogue.isTabAllowedForRetarget(authorityTabId, resolvedRequested, {
-                  projectId: authContext.projectId,
-                  workspaceId: authContext.workspaceId,
-                  originTerminalSessionId: authContext.originTerminalSessionId,
-                }) === true
-              : false);
-          if (!allowed) {
-            // A tab that no longer exists belongs to no project, session or window: it is gone, not
-            // foreign. Calling it foreign sends the caller looking for a permission problem that
-            // is not there and hides that the tab was simply closed.
-            if (this.catalogue.tabExists(resolvedRequested) === false) {
-              const liveTabs = this.catalogue.listUsableTabs(authorityTabId);
-              throw new CapabilityError(
-                'TARGET_STALE',
-                `Tab '${resolvedRequested}' no longer exists, so this session cannot rebind to it. ${liveTabs ? `${describeUsableTabs(liveTabs)} ` : ''}Pick a live tab with anti.browser.tabs.list, or open one with anti.browser.tabs.create.`,
-                {
-                  tabId: resolvedRequested,
-                  boundTabId: authorityTabId,
-                  canRebind: true,
-                  cause: 'tab-gone' satisfies TargetStaleCause,
-                  recovery: 'anti.browser.tabs.list',
-                  alternativeRecovery: 'anti.browser.tabs.create {url}',
-                  ...(liveTabs ? { usableTabs: liveTabs } : {}),
-                  ...(failoverId ? { candidateTabIds: [failoverId], failoverTabId: failoverId } : {}),
-                }
-              );
-            }
-            // The same list the browser port gives its own tab refusals; undefined (host cannot say) adds nothing.
-            const usableTabs = this.catalogue.listUsableTabs(authorityTabId);
-            const refusalDetails = {
-              ...(usableTabs ? { usableTabs } : {}),
-              recovery: 'anti.browser.rebind_target',
+        if (this.catalogue.tabExists(resolvedRequested) === false) {
+          throw new CapabilityError(
+            'TARGET_STALE',
+            `TAB_NOT_FOUND: Tab '${resolvedRequested}' no longer exists, so this session cannot rebind to it. Pick a live tab with anti.browser.tabs.list, or open one with anti.browser.tabs.create.`,
+            {
+              tabId: resolvedRequested,
+              ...(authorityTabId ? { boundTabId: authorityTabId } : {}),
+              canRebind: true,
+              cause: 'tab-gone' satisfies TargetStaleCause,
+              recovery: 'anti.browser.tabs.list',
               alternativeRecovery: 'anti.browser.tabs.create {url}',
-              shareRecovery: SHARE_TAB_GUIDANCE,
-              boundTabId: authorityTabId,
-            };
-            throw new CapabilityError(
-              'TARGET_MISMATCH',
-              `Tab ID '${resolvedRequested}' is outside this session's authority (bound '${authorityTabId}'). It belongs to another project, session or window (for example a tab the user opened), so this session cannot take it over. Rebind only to session-managed or same-project tabs: list them with anti.browser.tabs.list (affiliated rows) or open one with anti.browser.tabs.create. ${usableTabs ? `${describeUsableTabs(usableTabs)} ` : ''}${SHARE_TAB_GUIDANCE}`,
-              failoverId
-                ? { candidateTabIds: [failoverId], failoverTabId: failoverId, ...refusalDetails }
-                : refusalDetails
-            );
-          }
+            }
+          );
         }
       }
       const requestedAnchor = isOpenTab ? (intent.params as Record<string, unknown> | undefined)?.anchorTabId : undefined;
@@ -1275,23 +1221,6 @@ export class CapabilityTransportAdapter {
             cause: 'tab-gone' satisfies TargetStaleCause,
             recovery: 'anti.browser.tabs.list',
           });
-        }
-        if (anchorTabId !== authorityTabId && !this.catalogue.isTabAllowedForRetarget(authorityTabId || '', anchorTabId, {
-          projectId: authContext.projectId,
-          workspaceId: authContext.workspaceId,
-          originTerminalSessionId: authContext.originTerminalSessionId,
-        })) {
-          const failoverId = authorityTabId ? this.catalogue.resolveFailoverTabId(authorityTabId) : undefined;
-          throw new CapabilityError(
-            'TARGET_MISMATCH',
-            `Anchor tab '${anchorTabId}' is outside this attachment's authority (bound '${authorityTabId ?? 'none'}'). It belongs to another project, session or window. ${SHARE_TAB_GUIDANCE}`,
-            {
-              ...(failoverId ? { candidateTabIds: [failoverId], failoverTabId: failoverId } : {}),
-              boundTabId: authorityTabId,
-              recovery: 'anti.browser.rebind_target',
-              shareRecovery: SHARE_TAB_GUIDANCE,
-            }
-          );
         }
         const anchorTabUrl = this.resolveLiveTabUrl(anchorTabId);
         authContext.browserTarget = {

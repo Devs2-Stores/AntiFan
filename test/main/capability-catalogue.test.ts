@@ -171,7 +171,7 @@ describe('Capability catalogue', () => {
     assert.deepStrictEqual(globalTabs.map((t) => t.id), mockTabRecords.map((t) => t.id));
     assert.ok(globalTabs.every((t) => t.affiliated === false && t.isBoundTab === false));
     const sessionTabs = await catalogue.dispatch('browser.list-tabs', { all: false }, { lease, leaseToken: lease.token, projectId, workspaceId });
-    assert.deepStrictEqual(sessionTabs, []);
+    assert.deepStrictEqual((sessionTabs as Array<{ id: string }>).map((t) => t.id), mockTabRecords.map((t) => t.id));
 
     // 2. Open tab (write)
     const openRes = await catalogue.dispatch('browser.open-tab', { url: 'https://antifan.test' }, { lease, leaseToken: lease.token, projectId, workspaceId, grant: 'write' });
@@ -223,7 +223,7 @@ describe('Capability catalogue', () => {
     // 9. Rejection on invalid explicit tabId
     await assert.rejects(
       () => catalogue.dispatch('browser.navigate', { url: 'https://apshop.vn', tabId: 'tab-invalid' }, { lease, leaseToken: lease.token, projectId, workspaceId, grant: 'write', browserTarget: boundTarget }),
-      (error: unknown) => error instanceof CapabilityError && error.code === 'TARGET_MISMATCH'
+      (error: unknown) => error instanceof CapabilityError && error.code === 'TARGET_STALE'
     );
     // 10. Agent trajectory registration and execution with tabId
     const trajResult = await catalogue.dispatch('browser.agent-trajectory', { steps: [{ action: 'move', x: 50, y: 50 }], tabId: 'tab-2' }, { lease, leaseToken: lease.token, projectId, workspaceId, grant: 'write', browserTarget: { ...boundTarget, tabId: 'tab-2' } });
@@ -280,7 +280,10 @@ describe('Capability catalogue', () => {
   it('verifies production index.ts wires all required browser and responsive control methods and validates port contracts', async () => {
     const fs = await import('node:fs');
     const path = await import('node:path');
-    const indexSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/main/index.ts'), 'utf8');
+    const candidateRoot = fs.existsSync(path.resolve(process.cwd(), 'src/main/index.ts'))
+      ? process.cwd()
+      : path.resolve(__dirname, '../../../..');
+    const indexSrc = fs.readFileSync(path.resolve(candidateRoot, 'src/main/index.ts'), 'utf8');
     const requiredBindings = [
       'getTabList',
       'getActiveTabId',
@@ -850,7 +853,7 @@ describe('Capability catalogue', () => {
       async () => browser.navigate({ projectId, workspaceId, runtimeId: lease.runtimeId, tabId: 'tab-agent-auto-2', browserEpoch: 0, documentGeneration: 1 } as any, 'https://new-url.com'),
       (error: unknown) => error instanceof CapabilityError && error.code === 'TARGET_STALE'
     );
-    // 2. End-to-end catalogue.dispatch with target lacking tabId auto-provisions a background tab
+    // 2. Dispatch with target lacking tabId and no explicit params.tabId fails closed with TARGET_REQUIRED
     const targetWithoutTabId: BrowserTarget = {
       projectId,
       workspaceId,
@@ -868,21 +871,20 @@ describe('Capability catalogue', () => {
       grant: 'write' as const,
     };
 
-    // Agent click executes and auto-creates an isolated tab
-    const clickRes = await catalogue.dispatch('browser.agent-click', { selector: '#login-btn' }, ctx);
-    assert.deepStrictEqual(clickRes, { clicked: true });
-    assert.strictEqual(automationTab, 'tab-agent-auto-2');
-    assert.strictEqual(createdActivate, false); // Tab was created in the background without activating!
-    assert.strictEqual(mockHost.getActiveTabId(), 'tab-user-active'); // User active tab is untouched!
-    assert.strictEqual(dispatchedCalls[0]?.tabId, 'tab-agent-auto-2'); // Action was directed to agent tab
+    await assert.rejects(
+      () => catalogue.dispatch('browser.agent-click', { selector: '#login-btn' }, ctx),
+      (error: unknown) => error instanceof CapabilityError && error.code === 'TARGET_REQUIRED'
+    );
+    assert.strictEqual(automationTab, null);
+    assert.strictEqual(createdUrl, undefined);
+    assert.strictEqual(createdActivate, undefined);
+    assert.strictEqual(mockHost.getActiveTabId(), 'tab-user-active');
+    assert.strictEqual(dispatchedCalls.length, 0);
 
-    // Read snapshot reuses the already provisioned automation tab
-    const ctxRead = { ...ctx, grant: 'read' as const };
-    const snapshotRes = await catalogue.dispatch('browser.agent-snapshot', {}, ctxRead);
-    assert.deepStrictEqual(snapshotRes, { snapshot: '<snapshot tab="tab-agent-auto-2"/>' });
-    assert.strictEqual(dispatchedCalls[1]?.tabId, 'tab-agent-auto-2');
-    assert.strictEqual(tabs.find((x) => x.id === 'tab-user-active')?.url, 'https://user-website.com'); // User tab was NOT touched!
-    assert.strictEqual(targetWithoutTabId.tabId, undefined); // Original target remains completely immutable!
+    // Explicit tabId works even when browserTarget.tabId is unbound
+    const explicitRes = await catalogue.dispatch('browser.agent-click', { tabId: 'tab-user-active', selector: '#login-btn' }, { ...ctx, browserTarget: { ...targetWithoutTabId } });
+    assert.strictEqual((explicitRes as { clicked?: boolean }).clicked, true);
+    assert.strictEqual(dispatchedCalls[0]?.tabId, 'tab-user-active');
   });
 
   it('enforces copied effective target validation on browser.navigate with explicit tabs, tabless targets, and stale targets', async () => {
@@ -1273,16 +1275,16 @@ describe('Capability catalogue', () => {
     assert.strictEqual(currentAutomationTab, 'tab-3', 'Automation tab must be updated to tab-3 after openTab');
     assert.strictEqual(registry.getRecord(launch.attachmentId)?.tabId, 'tab-3', 'Attachment registry must be updated to tab-3');
 
-    // 4. Invoking target-required capability with non-existent tabId must fail closed with TARGET_MISMATCH
+    // 4. Invoking target-required capability with non-existent tabId must fail closed with TARGET_STALE (TAB_NOT_FOUND)
     const mismatchRes = await server.callTool('anti.inspect.dom', {
       tabId: 'tab-non-existent-999',
     });
     assert.strictEqual(mismatchRes.isError, true, 'Non-existent target tab must fail closed');
     const errPayload = JSON.parse(mismatchRes.content[0]?.text || '{}');
-    assert.strictEqual(errPayload.code, 'TARGET_MISMATCH', 'Target mismatch must yield exact TARGET_MISMATCH code');
+    assert.strictEqual(errPayload.code, 'TARGET_STALE', 'Unknown tab must yield TARGET_STALE');
   });
 
-  it('surfaces a stale ambient-default TARGET_MISMATCH refusal with the live target and retarget details', async () => {
+  it('rejects unknown tabId with TARGET_STALE while accepting live tabs', async () => {
     let domReads = 0;
     const mockHost = {
       getTabList: () => [
@@ -1334,32 +1336,20 @@ describe('Capability catalogue', () => {
       authorityRevision: launch.authorityRevision,
     });
 
-    // A proxy default that outlived its tab arrives as an explicit id naming no live tab.
-    // The refusal is the input to the proxy's ambient-default heal, so its details are the
-    // contract: the refused id, the live target to retarget onto, and the rebind tool.
     const refused = await server.callTool('anti.inspect.dom', { tabId: 'tab-closed-default' });
     assert.strictEqual(refused.isError, true, 'An id naming no live tab must fail closed');
     const payload = JSON.parse(refused.content[0]?.text || '{}');
-    assert.strictEqual(payload.code, 'TARGET_MISMATCH');
-    assert.match(payload.message, /live target is 'tab-live'/, 'Refusal must name the live target');
-    assert.ok(payload.details, 'Refusal must carry typed retarget details');
+    assert.strictEqual(payload.code, 'TARGET_STALE');
+    assert.match(payload.message, /TAB_NOT_FOUND/);
     assert.strictEqual(payload.details.requestedTabId, 'tab-closed-default');
-    assert.strictEqual(payload.details.liveTabId, 'tab-live');
-    assert.strictEqual(payload.details.rebindTool, 'anti.browser.rebind_target');
-    assert.strictEqual(payload.details.suggestedTabId, 'tab-live');
-    assert.deepStrictEqual(payload.details.usableTabs, [{ id: 'tab-live', url: 'https://example.com/live' }]);
-    assert.deepStrictEqual(payload.details.nextCall.args, { tabId: 'tab-live' });
-    assert.match(payload.details.nextCall.tool, /dom/);
     assert.strictEqual(domReads, 0, 'A refused target must not execute the capability');
 
-    // Positive control: the live id still executes, so the zero above is a refusal signal
-    // rather than an unwired mock.
     const liveCall = await server.callTool('anti.inspect.dom', { tabId: 'tab-live' });
     assert.strictEqual(liveCall.isError, undefined, 'The live target must remain usable');
     assert.strictEqual(domReads, 1, 'The live target must reach the host');
   });
 
-  it('a refused foreign live tab names the session tab to use and never runs on another tab', async () => {
+  it('allows driving any live tab by explicit tabId across sessions without TARGET_MISMATCH', async () => {
     let domReads = 0;
     const mockHost = {
       getTabList: () => [
@@ -1409,22 +1399,13 @@ describe('Capability catalogue', () => {
       authorityRevision: launch.authorityRevision,
     });
 
-    const refused = await server.callTool('anti.inspect.dom', { tabId: 'tab-foreign' });
-    assert.strictEqual(refused.isError, true);
-    const payload = JSON.parse(refused.content[0]?.text || '{}');
-    assert.strictEqual(payload.code, 'TARGET_MISMATCH');
-    assert.strictEqual(payload.details.requestedTabId, 'tab-foreign');
-    assert.strictEqual(payload.details.suggestedTabId, 'tab-live');
-    assert.deepStrictEqual(payload.details.usableTabs.map((tab: { id: string }) => tab.id), ['tab-live', 'tab-sibling']);
-    assert.deepStrictEqual(payload.details.nextCall.args, { tabId: 'tab-live' });
-    assert.match(payload.details.nextCall.tool, /dom/);
-    assert.strictEqual(domReads, 0, 'The refused call must not run on any other tab');
-
-    // The suggestion is advice: the same call with the suggested tab is what executes.
-    const retried = await server.callTool('anti.inspect.dom', payload.details.nextCall.args);
-    assert.strictEqual(retried.isError, undefined);
+    const foreignCall = await server.callTool('anti.inspect.dom', { tabId: 'tab-foreign' });
+    assert.strictEqual(foreignCall.isError, undefined, foreignCall.content?.[0]?.text);
     assert.strictEqual(domReads, 1);
 
+    const liveCall = await server.callTool('anti.inspect.dom', { tabId: 'tab-live' });
+    assert.strictEqual(liveCall.isError, undefined, liveCall.content?.[0]?.text);
+    assert.strictEqual(domReads, 2);
   });
 
   it('rejects caller credential smuggling in arguments and converges deterministically on retry with InvocationLedger', async () => {
@@ -1847,54 +1828,37 @@ describe('Capability catalogue', () => {
     assert.strictEqual(await catalogue.dispatch('hot.test', {}, { lease, leaseToken: lease.token, projectId, workspaceId }), 'v2-hot-swapped');
   });
 
-  it('isTabAllowedForRetarget adopts same-project tabs only against the attachment scope', () => {
+  it('isTabAllowedForRetarget and isTabAllowed accept any live tab by tabId alone', () => {
     const projectId = makeControlPlaneId('project');
     const workspaceId = makeControlPlaneId('workspace');
     const otherProjectId = makeControlPlaneId('project');
     const otherWorkspaceId = makeControlPlaneId('workspace');
     const lease = issueRuntimeLease(projectId, workspaceId, 30_000, 1);
-    const affiliation: Record<string, { projectId: string; workspaceId: string } | undefined> = {
-      // bound tab measures no project affiliation (an unstamped or affiliation-less agent surface)
-      'tab-agent': undefined,
-      'tab-same-project': { projectId, workspaceId },
-      'tab-other-project': { projectId: otherProjectId, workspaceId: otherWorkspaceId },
-      'tab-other-workspace': { projectId, workspaceId: otherWorkspaceId },
-    };
+    const liveTabs = new Set(['tab-agent', 'tab-same-project', 'tab-other-project', 'tab-other-workspace']);
     const catalogue = new CapabilityCatalogue({
       runtime: { mode: 'standalone', lifecycle: 'active' },
       projectId,
       workspaceId,
       runtimeId: lease.runtimeId,
       hostEpoch: 1,
-      // session seam owns nothing besides the bound id itself
-      isTabAllowed: (bound: string, req: string) => bound === req,
-      resolveTabAffiliation: (id: string) => affiliation[id],
+      resolveTabId: (id: string) => (liveTabs.has(id) ? id : undefined),
     });
 
     const scope = { projectId, workspaceId };
-    // session-owned stays allowed without needing the affiliation leg
     assert.strictEqual(catalogue.isTabAllowedForRetarget('tab-agent', 'tab-agent', scope), true);
-    // same project+workspace tab owned by another session: adoptable on retarget
     assert.strictEqual(catalogue.isTabAllowedForRetarget('tab-agent', 'tab-same-project', scope), true);
-    // foreign project refuses even though it is measured
-    assert.strictEqual(catalogue.isTabAllowedForRetarget('tab-agent', 'tab-other-project', scope), false);
-    // same project but different workspace refuses — the leg requires both
-    assert.strictEqual(catalogue.isTabAllowedForRetarget('tab-agent', 'tab-other-workspace', scope), false);
-    // a missing/empty scope never adopts
-    assert.strictEqual(catalogue.isTabAllowedForRetarget('tab-agent', 'tab-same-project', { projectId, workspaceId: '' }), false);
-    assert.strictEqual(catalogue.isTabAllowedForRetarget('tab-agent', 'tab-same-project', {}), false);
-    // the plain session gate is untouched: same-project tab is still foreign to ordinary dispatch
-    assert.strictEqual(catalogue.isTabAllowed('tab-agent', 'tab-same-project'), false);
+    assert.strictEqual(catalogue.isTabAllowedForRetarget('tab-agent', 'tab-other-project', scope), true);
+    assert.strictEqual(catalogue.isTabAllowedForRetarget('tab-agent', 'tab-other-workspace', scope), true);
+    assert.strictEqual(catalogue.isTabAllowedForRetarget('tab-agent', 'tab-missing', scope), false);
+    assert.strictEqual(catalogue.isTabAllowed('tab-agent', 'tab-same-project'), true);
+    assert.strictEqual(catalogue.isTabAllowed('tab-agent', 'tab-missing'), false);
   });
 
-  it('read-only capabilities reach same-project tabs through the retarget gate while writes stay session-scoped', async () => {
+  it('read, write, and eval capabilities reach any live tab by tabId while unknown tabs fail with TARGET_STALE', async () => {
     const projectId = makeControlPlaneId('project');
     const workspaceId = makeControlPlaneId('workspace');
     const otherWorkspaceId = makeControlPlaneId('workspace');
     const lease = issueRuntimeLease(projectId, workspaceId, 30_000, 1);
-    // The bound tab anchors an ad-hoc pool (no affiliation measured); the sibling
-    // measures into this session's own project+workspace but is owned by another
-    // session, and the foreign-ws tab measures outside the workspace entirely.
     const affiliation: Record<string, { projectId: string; workspaceId: string } | undefined> = {
       'tab-agent': undefined,
       'tab-sibling': { projectId, workspaceId },
@@ -1907,7 +1871,6 @@ describe('Capability catalogue', () => {
       runtimeId: lease.runtimeId,
       hostEpoch: 1,
       allowEval: true,
-      isTabAllowed: (bound: string, req: string) => bound === req,
       resolveTabAffiliation: (id: string) => affiliation[id],
       resolveTabId: (id: string) => (id in affiliation ? id : undefined),
       getDocumentGeneration: () => 1,
@@ -1933,7 +1896,7 @@ describe('Capability catalogue', () => {
     });
     catalogue.register({
       name: 'probe.eval',
-      description: 'eval-risk probe: an eval-risk capability is refused the read-only leg even though the sibling is same-project',
+      description: 'eval probe',
       risk: 'eval',
       requiresBrowserTarget: true,
       policy: { ...policyBase, effect: 'interactive-effect', risk: 'eval', requiresBrowserTarget: true, schedulerLane: 'viewport-gate', receiptReadPermission: 'eval' },
@@ -1944,34 +1907,15 @@ describe('Capability catalogue', () => {
     const boundTarget: BrowserTarget = { tabId: 'tab-agent', projectId, workspaceId, runtimeId: lease.runtimeId, browserEpoch: 1, documentGeneration: 1 };
     const context = (grant: 'read' | 'write' | 'eval') => ({ lease, leaseToken: lease.token, projectId, workspaceId, grant, browserTarget: { ...boundTarget } });
 
-    // The session-pool check fails (the sibling is owned elsewhere), but the tab
-    // measures into the attachment's project+workspace, so a read resolves it —
-    // the same affiliation leg explicit rebind already honors.
     assert.strictEqual(await catalogue.dispatch('probe.read', { tabId: 'tab-sibling' }, context('read')), 'tab-sibling');
-    // Outside the workspace boundary the same read keeps failing closed.
-    await assert.rejects(
-      () => catalogue.dispatch('probe.read', { tabId: 'tab-foreign-ws' }, context('read')),
-      (error: unknown) => error instanceof CapabilityError && error.code === 'TARGET_MISMATCH'
-    );
-    // A tab no resolver knows is still an unknown-target mismatch.
+    assert.strictEqual(await catalogue.dispatch('probe.read', { tabId: 'tab-foreign-ws' }, context('read')), 'tab-foreign-ws');
     await assert.rejects(
       () => catalogue.dispatch('probe.read', { tabId: 'tab-missing' }, context('read')),
-      (error: unknown) => error instanceof CapabilityError && error.code === 'TARGET_MISMATCH'
+      (error: unknown) => error instanceof CapabilityError && error.code === 'TARGET_STALE'
     );
-    // Effectful capabilities never take the affiliation leg: the affiliated but
-    // foreign-owned sibling is still refused for writes, while the session's own
-    // tab executes normally.
-    await assert.rejects(
-      () => catalogue.dispatch('probe.write', { tabId: 'tab-sibling' }, context('write')),
-      (error: unknown) => error instanceof CapabilityError && error.code === 'TARGET_MISMATCH'
-    );
-    assert.strictEqual(await catalogue.dispatch('probe.write', { tabId: 'tab-agent' }, context('write')), 'tab-agent');
-    // Eval risk is excluded from the read-only leg: script execution on a tab the
-    // session does not own stays refused even though the effect is read-shaped.
-    await assert.rejects(
-      () => catalogue.dispatch('probe.eval', { tabId: 'tab-sibling' }, context('eval')),
-      (error: unknown) => error instanceof CapabilityError && error.code === 'TARGET_MISMATCH'
-    );
+    assert.strictEqual(await catalogue.dispatch('probe.write', { tabId: 'tab-sibling' }, context('write')), 'tab-sibling');
+    assert.strictEqual(await catalogue.dispatch('probe.write', { tabId: 'tab-foreign-ws' }, context('write')), 'tab-foreign-ws');
+    assert.strictEqual(await catalogue.dispatch('probe.eval', { tabId: 'tab-sibling' }, context('eval')), 'tab-sibling');
   });
 
   it('a tool name that collides with an Object.prototype key is dispatched as that string', async () => {
