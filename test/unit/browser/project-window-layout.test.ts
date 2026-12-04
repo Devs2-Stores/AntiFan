@@ -599,3 +599,30 @@ describe('blank tab materialization', () => {
     assert.deepEqual(recordOf(harness.host, harness.secondTabId).view.webContents.loads, [], 'a plane-less blank tab stays an unloaded stub');
   });
 });
+
+describe('shell shownToUser visibility', () => {
+  // The fake display layout is a single 1920x1080 display at the origin; a window parked
+  // entirely outside it is invisible to any person, so its tabs must idle like a hidden shell's.
+  it('answers true for an on-screen window and false for one parked outside every display', () => {
+    const harness = createShellHarness(PROJECT_A, { x: 100, y: 50, width: 1440, height: 900 });
+    assert.equal(harness.shell.shownToUser, true, 'a window inside the only display is shown');
+
+    harness.window.setBounds({ x: -3000, y: -2500, width: 1552, height: 922 });
+    assert.equal(harness.shell.shownToUser, false, 'a window fully outside every display is not shown');
+
+    harness.window.setBounds({ x: 1900, y: 1000, width: 1552, height: 922 });
+    assert.equal(harness.shell.shownToUser, true, 'even a sliver of overlap with a display counts as shown');
+  });
+
+  it('keeps a minimized window shown even when parked off-screen', () => {
+    const harness = createShellHarness(PROJECT_A, { x: -3000, y: -2500, width: 1552, height: 922 });
+    (harness.window as { isMinimized: () => boolean }).isMinimized = () => true;
+    assert.equal(harness.shell.shownToUser, true, "minimized counts as shown under Chromium's discarder rule");
+  });
+
+  it('answers false for a hidden window regardless of position', () => {
+    const harness = createShellHarness(PROJECT_A, { x: 100, y: 50, width: 1440, height: 900 });
+    (harness.window as { isVisible: () => boolean }).isVisible = () => false;
+    assert.equal(harness.shell.shownToUser, false, 'a hidden on-screen window is not shown');
+  });
+});

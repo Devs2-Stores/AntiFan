@@ -151,6 +151,8 @@ export interface ShellNativeSeam {
   createRootView?(): View | undefined;
   /** The display a window rectangle occupies; undefined when it cannot be resolved. */
   displayForBounds(bounds: { x: number; y: number; width: number; height: number }): ShellDisplayInfo | undefined;
+  /** Bounds of every connected display; empty when the layout cannot be read (tests, pre-boot). */
+  allDisplayBounds?(): Array<{ x: number; y: number; width: number; height: number }>;
 }
 
 export const defaultShellNativeSeam: ShellNativeSeam = {
@@ -169,6 +171,13 @@ export const defaultShellNativeSeam: ShellNativeSeam = {
       };
     } catch {
       return undefined;
+    }
+  },
+  allDisplayBounds: () => {
+    try {
+      return screen.getAllDisplays().map((display) => ({ ...display.bounds }));
+    } catch {
+      return [];
     }
   },
 };
@@ -779,13 +788,22 @@ export class ProjectWindowShell {
   /**
    * Whether a person can currently see this shell's pages: docked in a manager window that is shown,
    * lent to one for a capture or an agent, or in its own shown window. A minimized window counts as
-   * shown (the same rule Chromium's discarder uses), so only a hidden or parked shell answers false.
+   * shown (the same rule Chromium's discarder uses), but a window parked entirely outside every
+   * connected display does not — nobody can see it there, so its pages idle like a hidden shell's.
    */
   public get shownToUser(): boolean {
     if (this.isWindowGone()) return false;
     if (this.lend) return true;
     const win = this.dockHost && !this.dockHost.isWindowGone() ? this.dockHost.window : this.window;
-    return win.isVisible() || win.isMinimized();
+    if (win.isMinimized()) return true; // checked first: a minimized window also reports not-visible
+    if (!win.isVisible()) return false;
+    const displays = this.native.allDisplayBounds?.() ?? [];
+    if (displays.length === 0) return true; // layout unreadable: fail toward shown, never idle a visible page
+    const bounds = win.getBounds();
+    return displays.some((display) =>
+      bounds.x < display.x + display.width && bounds.x + bounds.width > display.x
+      && bounds.y < display.y + display.height && bounds.y + bounds.height > display.y
+    );
   }
 
   /**
