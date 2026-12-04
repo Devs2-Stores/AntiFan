@@ -196,7 +196,7 @@ describe('worker workspace nesting under parent project', () => {
     assert.strictEqual(workspaceRows(harness, 'antifan')[1]!.classList.contains('is-selected'), false);
   });
 
-  it('filters worker workspaces on search and collapses nested workspaces with the parent folder block', async () => {
+  it('filters worker workspaces on search and restores them when the query clears', async () => {
     const harness = await loadManager([
       {
         projectId: 'antifan',
@@ -215,23 +215,14 @@ describe('worker workspace nesting under parent project', () => {
       workspaceRows(harness, 'antifan').map((r) => r.querySelector('[data-role="workspace-label"]')?.textContent),
       ['w-plugin'],
     );
-    assert.strictEqual(topHeaders(harness)[0]!.classList.contains('is-parent-collapsed'), false);
-    assert.strictEqual(workspaceContainer(harness, 'antifan')?.classList.contains('is-parent-collapsed'), false);
 
     harness.assign("setTabSearchQuery('')");
-    const parentBlock = harness.tabsRoot.querySelector('.terminal-tab-parent-header[data-parent-key="parent:e:\\work\\apps"]')!;
-    assert.strictEqual(topHeaders(harness)[0]!.classList.contains('is-parent-collapsed'), false);
-    assert.strictEqual(workspaceContainer(harness, 'antifan')?.classList.contains('is-parent-collapsed'), false);
-
-    parentBlock.dispatch('click');
     await flush();
-    assert.strictEqual(topHeaders(harness)[0]!.classList.contains('is-parent-collapsed'), true);
-    assert.strictEqual(workspaceContainer(harness, 'antifan')?.classList.contains('is-parent-collapsed'), true);
-
-    parentBlock.dispatch('click');
-    await flush();
-    assert.strictEqual(topHeaders(harness)[0]!.classList.contains('is-parent-collapsed'), false);
-    assert.strictEqual(workspaceContainer(harness, 'antifan')?.classList.contains('is-parent-collapsed'), false);
+    assert.deepStrictEqual(
+      workspaceRows(harness, 'antifan').map((r) => r.querySelector('[data-role="workspace-label"]')?.textContent),
+      ['w-main-cut', 'w-plugin'],
+    );
+    assert.strictEqual(harness.tabsRoot.querySelector('.terminal-tab-parent-header'), null);
   });
 
   it('omits .project-workspaces container when a project only has its root workspace', async () => {

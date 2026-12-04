@@ -559,98 +559,7 @@ body.is-web-shown #terminal {
   color: #64748b;
 }
 
-/* PROJECT & PARENT-FOLDER HEADERS */
-.terminal-tab-parent-header {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  margin-top: 8px;
-  padding: 4px 6px;
-  border-radius: 5px;
-  color: #64748b;
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  cursor: pointer;
-  user-select: none;
-}
-
-.terminal-tab-parent-header:hover {
-  background: rgba(255, 255, 255, 0.04);
-  color: #94a3b8;
-}
-
-.terminal-tab-parent-header.is-collapsed {
-  margin-top: 2px;
-  padding: 2px 6px;
-  font-size: 9px;
-  font-weight: 500;
-  letter-spacing: 0.03em;
-  color: #475569;
-  opacity: 0.62;
-}
-
-.terminal-tab-parent-header.is-collapsed:hover {
-  opacity: 0.92;
-  color: #94a3b8;
-}
-
-.terminal-tab-parent-header.is-collapsed .terminal-tab-parent-toggle {
-  font-size: 9px;
-}
-
-.terminal-tab-parent-header.is-collapsed .terminal-tab-parent-names {
-  font-size: 9px;
-  opacity: 0.55;
-}
-
-.terminal-tab-parent-header.is-collapsed .terminal-tab-parent-count {
-  font-size: 9px;
-  font-weight: 500;
-  opacity: 0.72;
-}
-
-.terminal-tab-parent-header.is-promotion-boundary {
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
-  margin-top: 8px;
-  padding-top: 8px;
-}
-
-.terminal-tab-parent-header[aria-expanded="false"] .terminal-tab-parent-toggle {
-  transform: rotate(-90deg);
-}
-
-.terminal-tab-parent-toggle {
-  display: inline-block;
-  font-size: 10px;
-  transition: transform 0.15s ease;
-}
-
-.terminal-tab-parent-label {
-  flex: 0 1 auto;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.terminal-tab-parent-names {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-weight: 500;
-  text-transform: none;
-  letter-spacing: 0;
-  color: #475569;
-}
-
-.terminal-tab-parent-count {
-  flex: 0 0 auto;
-  font-weight: 600;
-  color: #475569;
-}
+/* PROJECT HEADERS */
 
 .terminal-tab-category-header {
   display: flex;
@@ -671,10 +580,6 @@ body.is-web-shown #terminal {
 .terminal-tab-category-header.is-strip-selected {
   background: rgba(56, 189, 248, 0.12);
   box-shadow: inset 2px 0 0 #38bdf8;
-}
-
-.terminal-tab-category-header.is-parent-collapsed {
-  display: none;
 }
 
 .terminal-tab-category-header.is-project-stale {
@@ -719,7 +624,8 @@ body.is-web-shown #terminal {
 
 .project-web-tab-count {
   flex: 0 0 auto;
-  padding: 1px 6px;
+  margin-left: auto;
+  padding: 1px 5px;
   border-radius: 999px;
   background: rgba(56, 189, 248, 0.14);
   color: #7dd3fc;
@@ -727,21 +633,10 @@ body.is-web-shown #terminal {
   font-weight: 700;
 }
 
+/* Owner 04/12: the per-row "+ Web tab" button is gone from the sidebar; rows open their
+   Web tab by click, context menu or the strip. Kept in DOM for those entry points. */
 .project-header-new-web-tab {
-  flex: 0 0 auto;
-  padding: 2px 6px;
-  border-radius: 4px;
-  border: 1px solid rgba(56, 189, 248, 0.35);
-  background: rgba(56, 189, 248, 0.1);
-  color: #7dd3fc;
-  font-size: 10px;
-  font-weight: 600;
-  line-height: 1.2;
-}
-
-.project-header-new-web-tab:hover {
-  background: rgba(56, 189, 248, 0.22);
-  color: #f0f9ff;
+  display: none !important;
 }
 
 .terminal-tab-project-color {
@@ -755,20 +650,10 @@ body.is-web-shown #terminal {
   pointer-events: none;
 }
 
+/* Owner 04/12: no star glyph in the sidebar; starring stays in the header menu.
+   Kept in DOM: appearance tests and the menu flip read/write this node. */
 .terminal-tab-project-star {
-  flex: 0 0 auto;
-  font-size: 11px;
-  color: #475569;
-  opacity: 0;
-}
-
-.terminal-tab-category-header.is-project-starred .terminal-tab-project-star,
-.terminal-tab-category-header:hover .terminal-tab-project-star {
-  opacity: 1;
-}
-
-.terminal-tab-category-header.is-project-starred .terminal-tab-project-star {
-  color: #fbbf24;
+  display: none !important;
 }
 
 /* NESTED WORKER WORKSPACES */
@@ -779,10 +664,6 @@ body.is-web-shown #terminal {
   margin: 1px 0 4px 14px;
   padding-left: 10px;
   border-left: 1px solid rgba(148, 163, 184, 0.22);
-}
-
-.project-workspaces.is-parent-collapsed {
-  display: none;
 }
 
 .project-workspace-row {

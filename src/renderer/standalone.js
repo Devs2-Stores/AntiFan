@@ -236,7 +236,7 @@ function persistTerminalTabPrefs() {
     const result = api?.setTerminalTabPrefs?.({
       layout: 'sidebar',
       sidebarWidth: terminalSidebarWidth,
-      collapsedCategories: Array.from(collapsedCategories).filter((key) => !isParentGroupKey(key)),
+      collapsedCategories: Array.from(collapsedCategories),
       projectOrder: projectOrder.slice(),
     });
     if (result && typeof result.then === 'function') {
@@ -341,23 +341,15 @@ if (tabsSidebarResizer) {
 }
 
 // ---------------------------------------------------------------------------
-// Project grouping, parent-folder blocks, LIVE promotion, search & ordering
+// Project grouping, LIVE promotion, search & ordering
 // ---------------------------------------------------------------------------
 const PROJECT_GROUP_PREFIX = 'project:';
-const PARENT_GROUP_PREFIX = 'parent:';
-const PARENT_LABEL_ROOT = 'E:\\Work';
-const PARENT_LABEL_SEPARATOR = ' › ';
-const OTHER_PARENT_KEY = `${PARENT_GROUP_PREFIX}*`;
-const OTHER_PARENT_LABEL = 'KHÁC';
-const OTHER_PARENT_TITLE = 'Dự án chưa rõ thư mục';
 const CATEGORY_CHIP_COLORS = ['#38bdf8', '#a78bfa', '#34d399', '#fbbf24', '#fb7185', '#22d3ee', '#f472b6', '#84cc16'];
 
 const categoryHeaders = new Map();
-const parentHeaders = new Map();
 const workspaceContainers = new Map();
 const categoryOrder = [];
 const collapsedCategories = new Set();
-const projectParentByKey = new Map();
 
 let projectOrder = [];
 let promotedProjectKeys = new Set();
@@ -374,12 +366,8 @@ function isProjectGroupKey(key) {
   return typeof key === 'string' && key.startsWith(PROJECT_GROUP_PREFIX) && key.length > PROJECT_GROUP_PREFIX.length;
 }
 
-function isParentGroupKey(key) {
-  return typeof key === 'string' && key.startsWith(PARENT_GROUP_PREFIX) && key.length > PARENT_GROUP_PREFIX.length;
-}
-
 function isDerivedGroupKey(key) {
-  return isProjectGroupKey(key) || isParentGroupKey(key);
+  return isProjectGroupKey(key);
 }
 
 function derivedCategoryColorOf(key) {
@@ -394,9 +382,7 @@ function applyCollapsedCategories(list) {
   collapsedCategories.clear();
   if (!Array.isArray(list)) return;
   for (const entry of list) {
-    // Folder-level collapse is window-local: saved keys from older builds must never hide a
-    // whole folder again after a restart.
-    if (typeof entry === 'string' && entry && !isParentGroupKey(entry)) collapsedCategories.add(entry);
+    if (typeof entry === 'string' && entry) collapsedCategories.add(entry);
   }
 }
 
@@ -430,13 +416,14 @@ function commitProjectOrder(keys) {
   const ids = keys.map((key) => key.slice(PROJECT_GROUP_PREFIX.length));
   for (const id of projectOrder) if (!ids.includes(id)) ids.push(id);
   projectOrder = ids;
+  // A manual move inside the promoted block is the owner's order; keep it as the wake order.
+  promotedProjectKeys = new Set(keys.filter((key) => promotedProjectKeys.has(key)));
   renderTabs();
   persistTerminalTabPrefs();
 }
 
 function moveProjectGroup(sourceKey, targetKey, after) {
   if (!sourceKey || !targetKey || sourceKey === targetKey) return;
-  if (projectParentByKey.get(sourceKey) !== projectParentByKey.get(targetKey)) return;
   const keys = currentProjectKeys();
   if (!keys.includes(sourceKey) || !keys.includes(targetKey)) return;
   keys.splice(keys.indexOf(sourceKey), 1);
@@ -445,55 +432,12 @@ function moveProjectGroup(sourceKey, targetKey, after) {
 }
 
 function stepProjectGroup(key, delta) {
-  const parentKey = projectParentByKey.get(key);
   const all = displayedProjectKeys.length ? displayedProjectKeys : currentProjectKeys();
-  const shown = all.filter((k) => projectParentByKey.get(k) === parentKey);
-  const from = shown.indexOf(key);
+  const from = all.indexOf(key);
   const to = from + delta;
-  if (from < 0 || to < 0 || to >= shown.length) return;
-  if (promotedProjectKeys.has(key) !== promotedProjectKeys.has(shown[to])) return;
-  moveProjectGroup(key, shown[to], delta > 0);
-}
-
-function parentFolderInfo(folderPath) {
-  const raw = typeof folderPath === 'string' ? folderPath.trim() : '';
-  if (!raw) return null;
-  const parts = raw.split(/[\\/]+/).filter(Boolean);
-  const windowsStyle = raw.includes('\\') || /^[a-zA-Z]:/.test(raw);
-  let path;
-  if (windowsStyle) {
-    const parentParts = parts.slice(0, -1);
-    if (parentParts.length === 0) return null;
-    const unc = raw.startsWith('\\\\') ? '\\\\' : '';
-    path = unc + parentParts.join('\\');
-    if (parentParts.length === 1 && !unc) path += '\\';
-  } else {
-    path = '/' + parts.slice(0, -1).join('/');
-  }
-  return { key: PARENT_GROUP_PREFIX + path.toLowerCase(), path, label: parentGroupLabel(path) };
-}
-
-function parentGroupLabel(path) {
-  const root = PARENT_LABEL_ROOT.toLowerCase();
-  const folded = path.toLowerCase();
-  if (folded === root) return PARENT_LABEL_ROOT.split('\\').pop().toUpperCase();
-  if (folded.startsWith(`${root}\\`)) {
-    return path.slice(root.length + 1).split('\\').filter(Boolean)
-      .map((segment) => segment.toUpperCase()).join(PARENT_LABEL_SEPARATOR);
-  }
-  return path;
-}
-
-function assignParentFolders(groups) {
-  projectParentByKey.clear();
-  for (const g of groups) {
-    if (!isProjectGroupKey(g.key)) continue;
-    const info = parentFolderInfo(projectWorkspacePaths.get(g.projectId) || g.folderPath);
-    g.parentKey = info ? info.key : OTHER_PARENT_KEY;
-    g.parentPath = info ? info.path : '';
-    g.parentLabel = info ? info.label : OTHER_PARENT_LABEL;
-    projectParentByKey.set(g.key, g.parentKey);
-  }
+  if (from < 0 || to < 0 || to >= all.length) return;
+  if (promotedProjectKeys.has(key) !== promotedProjectKeys.has(all[to])) return;
+  moveProjectGroup(key, all[to], delta > 0);
 }
 
 function isSidebarReorderFrozen() {
@@ -543,6 +487,8 @@ function sameKeySet(a, b) {
 
 function promoteAwakeProjects(groups) {
   const awake = awakeProjectKeys(groups);
+  // Rows already at the top keep their place; a newly awake project joins below them.
+  const previousPromotedOrder = Array.from(promotedProjectKeys);
   if (isSidebarReorderFrozen()) {
     promotionPending = !sameKeySet(awake, promotedProjectKeys);
   } else {
@@ -565,48 +511,23 @@ function promoteAwakeProjects(groups) {
       rest.push(g);
     }
   }
-  const blocks = new Map();
-  for (const g of rest) {
-    if (g.projectId && promotedProjectIds.has(g.projectId)) continue;
+  const promotedRank = (g) => {
+    const i = previousPromotedOrder.indexOf(g.key);
+    return i === -1 ? previousPromotedOrder.length : i;
+  };
+  promoted.sort((a, b) => promotedRank(a) - promotedRank(b));
+  // The set's insertion order is the wake order the next render must preserve.
+  promotedProjectKeys = new Set(promoted.map((g) => g.key));
+  // An idle entry that mirrors a promoted project's id or folder is the same project seen
+  // twice; the promoted row stands for it.
+  const dedupedRest = rest.filter((g) => {
+    if (g.projectId && promotedProjectIds.has(g.projectId)) return false;
     const normPath = normalizePathForCompare(g.folderPath);
-    if (normPath && promotedPaths.has(normPath)) continue;
-    const block = blocks.get(g.parentKey);
-    if (block) block.push(g);
-    else blocks.set(g.parentKey, [g]);
-  }
-  const parentKeys = Array.from(blocks.keys()).filter((key) => key !== OTHER_PARENT_KEY).sort();
-  if (blocks.has(OTHER_PARENT_KEY)) parentKeys.push(OTHER_PARENT_KEY);
-  const arranged = promoted.slice();
-  for (const parentKey of parentKeys) arranged.push(...blocks.get(parentKey));
+    return !(normPath && promotedPaths.has(normPath));
+  });
+  const arranged = promoted.concat(dedupedRest);
   groups.splice(0, groups.length, ...arranged);
   displayedProjectKeys = groups.map((g) => g.key).filter((key) => isProjectGroupKey(key));
-}
-
-function drawnParentKeyOf(group) {
-  return group.parentKey && group.promoted !== true ? group.parentKey : '';
-}
-
-function buildParentInfo(groups) {
-  const info = new Map();
-  for (const g of groups) {
-    const parentKey = drawnParentKeyOf(g);
-    if (!parentKey) continue;
-    let entry = info.get(parentKey);
-    if (!entry) {
-      entry = { key: parentKey, label: g.parentLabel, path: g.parentPath, names: [], hasLive: false };
-      info.set(parentKey, entry);
-    }
-    entry.names.push(g.displayLabel || g.label);
-    if (isGroupEntryLive(g)) entry.hasLive = true;
-  }
-  return info;
-}
-
-function markPromotionBoundaries(visibleGroups) {
-  const derived = visibleGroups.filter((g) => isProjectGroupKey(g.key));
-  if (!derived.some((g) => g.promoted === true)) return;
-  const firstRest = derived.find((g) => g.promoted !== true);
-  if (firstRest && drawnParentKeyOf(firstRest)) firstRest.parentBoundary = true;
 }
 
 function flushPendingPromotion() {
@@ -634,16 +555,6 @@ function isGroupCollapsed(key) {
 
 function toggleCategoryCollapsed(key) {
   if (!key) return;
-  if (isParentGroupKey(key)) {
-    if (isGroupCollapsed(key)) {
-      collapsedCategories.delete(key);
-    } else {
-      collapsedCategories.add(key);
-    }
-    persistTerminalTabPrefs();
-    renderTabs();
-    return;
-  }
   if (collapsedCategories.has(key)) collapsedCategories.delete(key);
   else collapsedCategories.add(key);
   persistTerminalTabPrefs();
@@ -1021,9 +932,6 @@ function buildProjectGroups() {
       displayLabel: '',
       color,
       hint: folderPath,
-      parentKey: '',
-      parentPath: '',
-      parentLabel: '',
       promoted: false,
     });
   }
@@ -1034,7 +942,6 @@ function buildProjectGroups() {
   applyStoredProjectOrder();
   groups.sort((a, b) => categoryOrder.indexOf(a.key) - categoryOrder.indexOf(b.key));
   disambiguateProjectGroupLabels(groups);
-  assignParentFolders(groups);
   return groups;
 }
 
@@ -1314,8 +1221,6 @@ function ensureWorkspaceList(group) {
     list.setAttribute('data-parent-project-id', group.projectId);
     workspaceContainers.set(group.projectId, list);
   }
-  if (group.parentKey) list.setAttribute('data-parent-key', group.parentKey);
-  else list.removeAttribute('data-parent-key');
   list.setAttribute('aria-label', `Workspaces của ${group.displayLabel || group.label || group.projectId}`);
   while (list.firstChild) list.removeChild(list.firstChild);
   let rowCount = 0;
@@ -1452,8 +1357,6 @@ function ensureCategoryHeader(group) {
   if (headerSelected) header.setAttribute('aria-current', 'true');
   else header.removeAttribute('aria-current');
 
-  if (group.parentKey) header.setAttribute('data-parent-key', group.parentKey);
-  else header.removeAttribute('data-parent-key');
   header.setAttribute('data-folder-path', typeof group.folderPath === 'string' ? group.folderPath : '');
 
   const groupStatus = groupProjectId ? (projectStatus.get(groupProjectId) || '') : '';
@@ -1506,53 +1409,6 @@ function ensureCategoryHeader(group) {
     : '';
   const titleHint = [group.hint, staleNote, reorderHint].filter(Boolean).join(' · ');
   header.title = titleHint ? `${shownLabel} — ${titleHint}` : shownLabel;
-  return header;
-}
-
-function ensureParentHeader(info) {
-  let header = parentHeaders.get(info.key);
-  if (!header) {
-    header = document.createElement('div');
-    header.className = 'terminal-tab-parent-header';
-    header.setAttribute('data-parent-key', info.key);
-    header.setAttribute('role', 'button');
-    header.draggable = false;
-    header.tabIndex = 0;
-    const toggle = document.createElement('span');
-    toggle.className = 'terminal-tab-parent-toggle';
-    toggle.textContent = '▾';
-    const label = document.createElement('span');
-    label.className = 'terminal-tab-parent-label';
-    const names = document.createElement('span');
-    names.className = 'terminal-tab-parent-names';
-    const count = document.createElement('span');
-    count.className = 'terminal-tab-parent-count';
-    header.append(toggle, label, names, count);
-    header.addEventListener('click', (e) => {
-      e.stopPropagation();
-      toggleCategoryCollapsed(header.getAttribute('data-parent-key') || '');
-    });
-    header.addEventListener('keydown', (e) => {
-      if (e.target !== header || (e.key !== 'Enter' && e.key !== ' ')) return;
-      e.preventDefault();
-      toggleCategoryCollapsed(header.getAttribute('data-parent-key') || '');
-    });
-    parentHeaders.set(info.key, header);
-  }
-  const setText = (selector, text) => {
-    const el = header.querySelector(selector);
-    if (el && el.textContent !== text) el.textContent = text;
-  };
-  setText('.terminal-tab-parent-label', info.label);
-  setText('.terminal-tab-parent-names', info.names.length <= 3 ? info.names.join(' · ') : '');
-  const isOther = info.key === OTHER_PARENT_KEY;
-  setText('.terminal-tab-parent-count', `${info.names.length} ${isOther ? 'mục' : 'dự án'}`);
-  header.setAttribute('data-parent-path', info.path);
-  header.setAttribute('data-project-count', String(info.names.length));
-  header.title = isOther ? OTHER_PARENT_TITLE : info.path;
-  const collapsed = isGroupCollapsed(info.key);
-  header.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
-  header.classList.toggle('is-collapsed', collapsed);
   return header;
 }
 
@@ -1790,8 +1646,6 @@ function renderTabs() {
   const visibleGroups = tabSearchActive
     ? groups.map((g) => narrowGroupForSearch(g, searchTokens)).filter((g) => g !== null)
     : groups;
-  const parentInfo = buildParentInfo(visibleGroups);
-  markPromotionBoundaries(visibleGroups);
 
   const effectiveSelectedParentId = (webSelectedWorkspace && webSelectedWorkspace.parentProjectId)
     || (webSelectedProjectId && nestedProjectParentById.get(webSelectedProjectId))
@@ -1822,40 +1676,13 @@ function renderTabs() {
       workspaceContainers.delete(pid);
     }
   }
-  const liveParentKeys = new Set(
-    Array.from(parentInfo.entries())
-      .filter(([, info]) => Array.isArray(info.names) && info.names.length > 0)
-      .map(([key]) => key),
-  );
-  for (const [key, header] of Array.from(parentHeaders.entries())) {
-    if (!liveParentKeys.has(key)) {
-      header.remove();
-      parentHeaders.delete(key);
-    }
-  }
 
   const ordered = [];
-  let lastParentKey = '';
   for (const group of visibleGroups) {
-    const parentKey = drawnParentKeyOf(group);
-    const parentEntry = parentKey ? parentInfo.get(parentKey) : null;
-    if (parentKey && parentKey !== lastParentKey && parentEntry && parentEntry.names.length > 0) {
-      const parentHeader = ensureParentHeader(parentEntry);
-      parentHeader.classList.toggle('is-promotion-boundary', group.parentBoundary === true);
-      ordered.push(parentHeader);
-    }
-    lastParentKey = parentKey;
-    const parentCollapsed = parentKey ? isGroupCollapsed(parentKey) : false;
     const header = ensureCategoryHeader(group);
-    if (header) {
-      header.classList.toggle('is-parent-collapsed', parentCollapsed);
-      ordered.push(header);
-    }
+    if (header) ordered.push(header);
     const workspaceList = ensureWorkspaceList(group);
-    if (workspaceList) {
-      workspaceList.classList.toggle('is-parent-collapsed', parentCollapsed);
-      ordered.push(workspaceList);
-    }
+    if (workspaceList) ordered.push(workspaceList);
   }
 
   if (tabSearchActive && visibleGroups.length === 0) {
