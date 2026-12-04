@@ -3177,7 +3177,7 @@ function startProjectIntake(): void {
       scheduleProjectInventoryBroadcast();
     },
     onOpenTab: (project, workspace) => openWorkspaceWebTab(project, workspace),
-    onProjectPruned: (projectId) => clearCapsuleAffiliationForProject(projectId),
+    onProjectPruned: (projectId, workspacePaths) => clearCapsuleAffiliationForProject(projectId, workspacePaths),
     log: (message) => console.warn(`[project-intake] ${message}`),
   });
   projectIntakeServer = server;
@@ -3373,19 +3373,29 @@ export function setProjectAppearanceEntry(payload: unknown): ProjectAppearanceRe
 }
 
 /**
- * A sidebar row outlives its registry record only through the capsule that claims it: every
- * start registers a project for each capsule carrying an affiliation. Clearing the affiliation
- * on every capsule that claims the project is what keeps a pruned row gone; the capsule record
- * itself survives (kept as `explicit`, so the legacy mint never re-creates a project for it).
+ * A sidebar row outlives its registry record through the capsules that claim it: every start
+ * registers a project for each capsule carrying an affiliation, and mints one for each legacy
+ * capsule on an unclaimed folder. Withdrawing both claims — the affiliation on the project's
+ * own capsules, the legacy mint right on any capsule sitting on its folders — is what keeps a
+ * pruned row gone. Capsule records survive: name, path, state and brief are untouched.
  */
-function clearCapsuleAffiliationForProject(projectId: string): boolean {
+function clearCapsuleAffiliationForProject(projectId: string, workspacePaths: readonly string[]): boolean {
   if (!capsuleManager) return false;
+  const folderKeys = new Set(
+    workspacePaths
+      .filter((folder): folder is string => typeof folder === 'string' && folder.trim().length > 0)
+      .map((folder) => canonicalFolderKey(folder)),
+  );
   let cleared = 0;
   for (const capsule of capsuleManager.list()) {
-    if (capsule.projectId !== projectId) continue;
     try {
-      capsuleManager.clearAffiliation(capsule.id);
-      cleared++;
+      if (capsule.projectId === projectId) {
+        capsuleManager.clearAffiliation(capsule.id);
+        cleared++;
+      } else if (!capsule.projectId && capsule.migrationMarker !== 'explicit'
+        && typeof capsule.workspacePath === 'string' && folderKeys.has(canonicalFolderKey(capsule.workspacePath))) {
+        capsuleManager.suppressLegacyMint(capsule.id);
+      }
     } catch (err) {
       recordLifecycleEvent('project-prune.affiliation-failed', { projectId, capsuleId: capsule.id, detail: String(err) });
     }

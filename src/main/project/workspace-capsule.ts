@@ -526,6 +526,22 @@ export class WorkspaceCapsuleManager {
   }
 
   /**
+   * Withdraw a legacy capsule's right to auto-create a project. The boot sync mints a project
+   * for every legacy capsule on an unclaimed folder, so a folder the owner pruned comes back
+   * through its legacy twin unless that record is marked `explicit` — the marker the sync
+   * already skips. Name, path, state and brief stay; opening the capsule by hand still works.
+   */
+  suppressLegacyMint(capsuleId: string): WorkspaceCapsule {
+    const capsule = this.capsules.get(capsuleId);
+    if (!capsule) throw new Error(`Capsule not found: ${capsuleId}`);
+    if (capsule.migrationMarker === 'explicit') return this.clone(capsule);
+    capsule.migrationMarker = 'explicit';
+    capsule.updatedAt = this.now();
+    this.persist();
+    return this.clone(capsule);
+  }
+
+  /**
    * Drop a capsule record. Only the record leaves the store: the workspace folder is never touched. The
    * active capsule is refused, so the manager is never left pointing at nothing. A store that cannot be
    * written keeps the record in memory too, so memory and disk never disagree.

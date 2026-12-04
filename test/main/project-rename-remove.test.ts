@@ -294,4 +294,53 @@ describe('Project rename/remove', () => {
       fs.rmSync(capsuleDir, { recursive: true, force: true });
     }
   });
+
+  it('a pruned folder stays gone only when its legacy twin loses the mint right too', () => {
+    const capsuleDir = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-p10-legacy-twin-'));
+    try {
+      const wsPath = path.join(capsuleDir, 'ws-twin');
+      fs.mkdirSync(wsPath, { recursive: true });
+      const statePath = path.join(capsuleDir, 'workspace-capsules.json');
+      fs.writeFileSync(statePath, JSON.stringify({
+        version: 1,
+        activeCapsuleId: 'capsule-twin',
+        capsules: [
+          {
+            id: 'capsule-twin', name: 'Twin', workspacePath: wsPath, state: {},
+            createdAt: 1000, updatedAt: 1000,
+            projectId: PROJECT_B, workspaceId: WORKSPACE_B, migrationMarker: 'explicit',
+          },
+          {
+            id: 'capsule-twin-legacy', name: 'Twin legacy', workspacePath: wsPath, state: {},
+            createdAt: 900, updatedAt: 900, migrationMarker: 'legacy',
+          },
+        ],
+      }, null, 2), 'utf8');
+
+      const registry = new ProjectRegistry();
+      const manager = new WorkspaceCapsuleManager({ filePath: statePath, affiliationAuthority: { projectRegistry: registry } });
+      synchronizeCapsulesWithRegistry(manager, registry, tmpDir);
+      assert.strictEqual(registry.getProject(PROJECT_B).state, 'open');
+
+      // Clearing the affiliation alone frees the folder, and the legacy capsule on it mints a
+      // replacement project on the next boot: the row the owner pruned is back under a new id.
+      manager.clearAffiliation('capsule-twin');
+      const halfRegistry = new ProjectRegistry();
+      const halfManager = new WorkspaceCapsuleManager({ filePath: statePath, affiliationAuthority: { projectRegistry: halfRegistry } });
+      const halfSync = synchronizeCapsulesWithRegistry(halfManager, halfRegistry, tmpDir);
+      assert.strictEqual(halfSync.registeredProjects, 1, 'the legacy twin mints a replacement row');
+
+      // Withdrawing the mint right as well is what makes the prune durable.
+      const suppressed = manager.suppressLegacyMint('capsule-twin-legacy');
+      assert.strictEqual(suppressed.migrationMarker, 'explicit');
+      assert.strictEqual(suppressed.workspacePath, path.resolve(wsPath));
+      const bootRegistry = new ProjectRegistry();
+      const bootManager = new WorkspaceCapsuleManager({ filePath: statePath, affiliationAuthority: { projectRegistry: bootRegistry } });
+      const bootSync = synchronizeCapsulesWithRegistry(bootManager, bootRegistry, tmpDir);
+      assert.strictEqual(bootSync.registeredProjects, 0);
+      assert.strictEqual(bootRegistry.listProjects().length, 0);
+    } finally {
+      fs.rmSync(capsuleDir, { recursive: true, force: true });
+    }
+  });
 });

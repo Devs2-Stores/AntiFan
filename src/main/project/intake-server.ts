@@ -29,11 +29,12 @@ export interface IntakeServerOptions {
   /** Opens the project's (or one workspace's) Web tab; true when the app opened it. */
   readonly onOpenTab?: (project: ProjectRecord, workspace: WorkspaceRecord) => boolean | Promise<boolean>;
   /**
-   * Called for every project a prune closes, and the app's only chance to make the close
-   * durable: the registry is rebuilt from capsule affiliations on each start, so a closed row
-   * whose capsule still claims it comes back on the next boot. True = the affiliation was cleared.
+   * Called for every project a prune closes, with the folders it owned, and the app's only
+   * chance to make the close durable: the registry is rebuilt from capsules on each start, so
+   * a closed row whose capsule still claims it — or whose folder a legacy capsule claims —
+   * comes back on the next boot. True = the claim behind the row was withdrawn.
    */
-  readonly onProjectPruned?: (projectId: string) => boolean;
+  readonly onProjectPruned?: (projectId: string, workspacePaths: readonly string[]) => boolean;
   readonly port?: number;
   readonly host?: string;
   readonly log?: (message: string) => void;
@@ -89,7 +90,7 @@ export class ProjectIntakeServer {
   private readonly dataRoot: string;
   private readonly onChange: ((change: IntakeChange) => void) | undefined;
   private readonly onOpenTab: ((project: ProjectRecord, workspace: WorkspaceRecord) => boolean | Promise<boolean>) | undefined;
-  private readonly onProjectPruned: ((projectId: string) => boolean) | undefined;
+  private readonly onProjectPruned: ((projectId: string, workspacePaths: readonly string[]) => boolean) | undefined;
   private readonly requestedPort: number;
   private readonly host: string;
   private readonly log: (message: string) => void;
@@ -225,6 +226,8 @@ export class ProjectIntakeServer {
     let affiliationCleared = 0;
     for (const project of this.registry.listProjects()) {
       if (project.state !== 'open' || keep.has(project.id)) continue;
+      // Closing detaches the workspaces, so the folders must be read before the close.
+      const workspacePaths = this.registry.listWorkspaces(project.id).map((workspace) => workspace.rootPath);
       try {
         this.registry.closeProject(project.id);
       } catch {
@@ -233,7 +236,7 @@ export class ProjectIntakeServer {
       closed.push(project.id);
       if (!this.onProjectPruned) continue;
       try {
-        if (this.onProjectPruned(project.id)) {
+        if (this.onProjectPruned(project.id, workspacePaths)) {
           affiliationCleared++;
         } else {
           affiliationKept.push(project.id);
