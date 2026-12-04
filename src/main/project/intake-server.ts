@@ -6,7 +6,14 @@
  * is deliberately thin: it validates the request, maps it onto ProjectRegistry, and reports
  * the resulting ids. It owns no storage of its own, so a restart cannot diverge from the
  * registry the renderer reads.
+ *
+ * Invariants: bound to loopback only; any request carrying an Origin/Referer outside the
+ * loopback intake origin is refused (403) so a web page cannot drive it; when
+ * ANTIFAN_INTAKE_TOKEN is set every request must send it as x-antifan-intake-token (401).
+ * Workspace paths are compared by realpath (falling back to the spelled path when it does
+ * not exist) so junction spellings map onto one project.
  */
+import { realpathSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { ProjectRegistry } from './project-registry';
 import type { ProjectRecord, WorkspaceRecord } from '../../shared/control-plane-contracts';
@@ -55,7 +62,7 @@ function readJsonBody(req: IncomingMessage): Promise<unknown> {
     req.on('data', (chunk: Buffer) => {
       size += chunk.length;
       if (size > MAX_BODY_BYTES) {
-        reject(new Error('body-too-large'));
+        reject(new IntakeError(413, 'body-too-large'));
         req.destroy();
         return;
       }
@@ -64,17 +71,31 @@ function readJsonBody(req: IncomingMessage): Promise<unknown> {
     req.on('end', () => {
       const raw = Buffer.concat(chunks).toString('utf8').trim();
       if (!raw) return resolve(undefined);
-      try { resolve(JSON.parse(raw)); } catch { reject(new Error('invalid-json')); }
+      try { resolve(JSON.parse(raw)); } catch { reject(new IntakeError(400, 'invalid-json')); }
     });
     req.on('error', reject);
   });
+}
+
+let tokenWarningLogged = false;
+const realpathCache = new Map<string, string>();
+const REALPATH_CACHE_MAX = 512;
+
+function resolveReal(trimmed: string): string {
+  const cached = realpathCache.get(trimmed);
+  if (cached !== undefined) return cached;
+  let resolved = trimmed;
+  try { resolved = realpathSync.native(trimmed); } catch { /* nonexistent path keeps the spelled form */ }
+  if (realpathCache.size >= REALPATH_CACHE_MAX) realpathCache.clear();
+  realpathCache.set(trimmed, resolved);
+  return resolved;
 }
 
 function normalizePath(input: unknown): string | undefined {
   if (typeof input !== 'string') return undefined;
   const trimmed = input.trim();
   if (!trimmed) return undefined;
-  return trimmed.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  return resolveReal(trimmed).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
 }
 
 export class ProjectIntakeServer {
@@ -230,16 +251,43 @@ export class ProjectIntakeServer {
   private findOpenByPath(key: string): { project: ProjectRecord; workspace: WorkspaceRecord; nested: boolean } | undefined {
     for (const project of this.registry.listProjects()) {
       if (project.state !== 'open') continue;
-      for (const workspace of this.registry.listWorkspaces(project.id)) {
+      const workspaces = this.registry.listWorkspaces(project.id);
+      for (const workspace of workspaces) {
         if (normalizePath(workspace.rootPath) !== key) continue;
-        const nested = this.registry.listWorkspaces(project.id).length > 1;
-        return { project, workspace, nested };
+        return { project, workspace, nested: workspaces.length > 1 };
       }
     }
     return undefined;
   }
 
+  /** Returns a rejection status for requests failing the loopback guards, else undefined. */
+  private guard(req: IncomingMessage): { status: number; error: string } | undefined {
+    const allowed = new Set([
+      `http://127.0.0.1:${this.port}`, `http://localhost:${this.port}`,
+      `http://127.0.0.1:${DEFAULT_PORT}`, `http://localhost:${DEFAULT_PORT}`,
+    ]);
+    const origin = req.headers.origin;
+    if (origin !== undefined && !allowed.has(String(origin))) return { status: 403, error: 'origin-forbidden' };
+    const referer = req.headers.referer;
+    if (referer !== undefined) {
+      let refererOrigin = '';
+      try { refererOrigin = new URL(String(referer)).origin; } catch { /* malformed referer is rejected below */ }
+      if (!allowed.has(refererOrigin)) return { status: 403, error: 'origin-forbidden' };
+    }
+    const token = process.env.ANTIFAN_INTAKE_TOKEN;
+    if (token) {
+      if (req.headers['x-antifan-intake-token'] !== token) return { status: 401, error: 'token-required' };
+    } else if (!tokenWarningLogged) {
+      tokenWarningLogged = true;
+      this.log('intake: WARNING ANTIFAN_INTAKE_TOKEN is not set; accepting unauthenticated loopback requests');
+    }
+    return undefined;
+  }
+
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const rejected = this.guard(req);
+    if (rejected) return sendJson(res, rejected.status, { error: rejected.error });
+
     const url = new URL(req.url ?? '/', `http://${this.host}`);
     const pathname = url.pathname.replace(/\/+$/, '') || '/';
 

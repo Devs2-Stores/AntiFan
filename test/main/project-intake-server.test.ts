@@ -167,7 +167,7 @@ describe('project intake server', () => {
         req.on('error', reject);
         req.end('{not json');
       });
-      assert.equal(bad, 500);
+      assert.equal(bad, 400);
     } finally {
       server.dispose();
     }
