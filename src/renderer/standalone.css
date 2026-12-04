@@ -401,11 +401,13 @@ body.is-web-shown .standalone header .header-actions {
   display: none !important;
 }
 
-/* With the strip and the header's actions gone, the Web-mode header is an empty band. Collapse
-   it so the browser tab strip sits flush under the window title bar. Terminal mode keeps the
-   header (brand, version, restart/animations/fullscreen). */
-body.is-web-shown .standalone.tabs-sidebar > header {
-  display: none;
+/* Chromium-first Web mode: the brand stays in the sidebar's first row, but nothing else uses
+   the browser column's top row (strip hidden, header actions hidden), so the dock slot spans
+   both rows and the browser chrome sits flush under the window title bar. */
+@media (min-width: 640px) {
+  body.is-web-shown .standalone.tabs-sidebar > #terminal {
+    grid-row: 1 / span 2;
+  }
 }
 
 body.is-web-shown .standalone.tabs-sidebar {
