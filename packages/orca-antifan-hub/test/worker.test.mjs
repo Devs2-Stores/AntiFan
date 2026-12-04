@@ -11,6 +11,7 @@ import activate, {
   deactivate,
   extractOrcaWorktreeFolder,
   isLocalWorkspace,
+  openProjectTab,
   registerProject,
   resolveRegistryPort,
   resolveWorkspaceParent,
@@ -66,13 +67,30 @@ async function startMockRegistryServer(handler) {
   };
 }
 
-function createMockOrca({ workspaces = [], projects = [], supportsProjectList = true } = {}) {
+function createMockOrca({
+  workspaces = [],
+  projects = [],
+  supportsProjectList = true,
+  focusedContext = null,
+} = {}) {
   const eventHandlers = new Map();
+  const commandHandlers = new Map();
   const logs = [];
+  let currentContext = focusedContext;
 
   const orca = {
     api: { major: 1, minor: 10 },
     grantedCapabilities: ['workspace:read'],
+    commands: {
+      register(id, fn) {
+        commandHandlers.set(id, fn);
+        return {
+          dispose() {
+            commandHandlers.delete(id);
+          },
+        };
+      },
+    },
     events: {
       on(name, fn) {
         eventHandlers.set(name, fn);
@@ -86,12 +104,16 @@ function createMockOrca({ workspaces = [], projects = [], supportsProjectList = 
     host: {
       has(method) {
         if (method === 'workspace.list') return true;
+        if (method === 'workspace.readContext') return true;
         if (method === 'project.list') return supportsProjectList;
         return false;
       },
       async call(method) {
         if (method === 'workspace.list') {
           return { workspaces: [...workspaces], truncated: false };
+        }
+        if (method === 'workspace.readContext') {
+          return currentContext;
         }
         if (method === 'project.list') {
           return { projects: [...projects], truncated: false };
@@ -107,13 +129,24 @@ function createMockOrca({ workspaces = [], projects = [], supportsProjectList = 
   return {
     orca,
     logs,
+    setFocusedContext(nextContext) {
+      currentContext = nextContext;
+    },
     async emit(name, payload) {
       const fn = eventHandlers.get(name);
       assert.ok(fn, `Missing event handler for ${name}`);
       await fn(payload);
     },
+    async runCommand(id, args) {
+      const fn = commandHandlers.get(id);
+      assert.ok(fn, `Missing command handler for ${id}`);
+      return fn(args, { signal: new AbortController().signal });
+    },
     hasListener(name) {
       return eventHandlers.has(name);
+    },
+    hasCommand(id) {
+      return commandHandlers.has(id);
     },
   };
 }
@@ -498,6 +531,174 @@ test('worker logs offline intake once, logs orphan-worktree once, and retries wh
   });
 });
 
+test('openProjectTab sends POST /projects/<id>/open with optional workspaceId and handles 200 and 409', async (t) => {
+  const server = await startMockRegistryServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/projects/proj%2F1/open') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ opened: true }));
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/projects/proj%2Fmissing/open') {
+      res.writeHead(409, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ opened: false }));
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'not found' }));
+  });
+
+  const prevPort = process.env[REGISTRY_PORT_ENV];
+  process.env[REGISTRY_PORT_ENV] = String(server.port);
+  t.after(async () => {
+    if (prevPort === undefined) delete process.env[REGISTRY_PORT_ENV];
+    else process.env[REGISTRY_PORT_ENV] = prevPort;
+    await server.close();
+  });
+
+  const resDefault = await openProjectTab('proj/1');
+  assert.equal(resDefault.ok, true);
+  assert.equal(resDefault.status, 200);
+  assert.equal(resDefault.opened, true);
+
+  const resWorker = await openProjectTab('proj/1', 'ws-worker-1');
+  assert.equal(resWorker.ok, true);
+  assert.equal(resWorker.status, 200);
+  assert.equal(resWorker.opened, true);
+
+  const resConflict = await openProjectTab('proj/missing', 'ws-missing');
+  assert.equal(resConflict.ok, false);
+  assert.equal(resConflict.status, 409);
+  assert.equal(resConflict.opened, false);
+  assert.equal(resConflict.conflict, true);
+
+  assert.equal(server.requests.length, 3);
+  assert.equal(server.requests[0].url, '/projects/proj%2F1/open');
+  assert.deepEqual(server.requests[0].jsonBody, {});
+  assert.equal(server.requests[1].url, '/projects/proj%2F1/open');
+  assert.deepEqual(server.requests[1].jsonBody, { workspaceId: 'ws-worker-1' });
+  assert.equal(server.requests[2].url, '/projects/proj%2Fmissing/open');
+  assert.deepEqual(server.requests[2].jsonBody, { workspaceId: 'ws-missing' });
+
+  await server.close();
+  const resOffline = await openProjectTab('proj/1');
+  assert.equal(resOffline.ok, false);
+  assert.equal(resOffline.status, 0);
+  assert.equal(resOffline.opened, false);
+});
+
+test('antifan-hub.openTab resolves focused workspace, opens parent or worker tab, and handles 409/offline safely', async (t) => {
+  let openStatus = 200;
+  const server = await startMockRegistryServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/projects') {
+      if (req.jsonBody?.role === 'worker') {
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            projectId: req.jsonBody.parentProjectId ?? 'af-proj-1',
+            workspaceId: 'af-ws-1',
+          }),
+        );
+        return;
+      }
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ projectId: 'af-proj-1' }));
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/projects/af-proj-1/open') {
+      res.writeHead(openStatus, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ opened: openStatus === 200 }));
+      return;
+    }
+    if (req.method === 'DELETE') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const prevPort = process.env[REGISTRY_PORT_ENV];
+  process.env[REGISTRY_PORT_ENV] = String(server.port);
+  t.after(async () => {
+    await deactivate();
+    if (prevPort === undefined) delete process.env[REGISTRY_PORT_ENV];
+    else process.env[REGISTRY_PORT_ENV] = prevPort;
+    await server.close();
+  });
+
+  const projects = [
+    {
+      id: 'repo-af',
+      name: 'AntiFan',
+      kind: 'git',
+      hostId: 'local',
+      path: 'E:/Work/apps/AntiFan',
+    },
+  ];
+  const workspaces = [
+    {
+      id: 'ws-main',
+      kind: 'worktree',
+      name: 'main',
+      project: 'AntiFan',
+      projectId: 'repo-af',
+      path: 'E:/Work/apps/AntiFan',
+      branch: 'main',
+      hostId: 'local',
+    },
+    {
+      id: 'ws-w-plugin',
+      kind: 'worktree',
+      name: 'w-plugin',
+      project: 'AntiFan',
+      projectId: 'repo-af',
+      path: 'C:/Users/Admin/orca/workspaces/AntiFan/w-plugin',
+      branch: 'Devs2-Stores/w-plugin',
+      hostId: 'local',
+    },
+  ];
+
+  const host = createMockOrca({
+    workspaces,
+    projects,
+    supportsProjectList: true,
+    focusedContext: { workspaceId: 'ws-w-plugin', displayName: 'w-plugin', branch: 'Devs2-Stores/w-plugin' },
+  });
+  await activate(host.orca);
+  assert.equal(host.hasCommand('antifan-hub.openTab'), true);
+
+  // Opening focused worker worktree sends worker workspaceId.
+  const workerMsg = await host.runCommand('antifan-hub.openTab');
+  assert.match(workerMsg, /w-plugin/);
+  assert.equal(server.requests[2].method, 'POST');
+  assert.equal(server.requests[2].url, '/projects/af-proj-1/open');
+  assert.deepEqual(server.requests[2].jsonBody, { workspaceId: 'af-ws-1' });
+
+  // Opening focused parent project sends {} (no workspaceId).
+  host.setFocusedContext({ workspaceId: 'ws-main', displayName: 'main', branch: 'main' });
+  const parentMsg = await host.runCommand('antifan-hub.openTab');
+  assert.match(parentMsg, /main/);
+  assert.equal(server.requests[3].method, 'POST');
+  assert.equal(server.requests[3].url, '/projects/af-proj-1/open');
+  assert.deepEqual(server.requests[3].jsonBody, {});
+
+  // 409 conflict logs warning without throwing.
+  openStatus = 409;
+  const conflictMsg = await host.runCommand('antifan-hub.openTab');
+  assert.match(conflictMsg, /409/);
+  assert.ok(host.logs.some((line) => line.includes('openProjectTab conflict (409)')));
+
+  // Offline server logs once without throwing.
+  await server.close();
+  const offlineMsg = await host.runCommand('antifan-hub.openTab');
+  assert.match(offlineMsg, /Không thể mở tab Web AntiFan/);
+  assert.equal(host.logs.filter((line) => line.includes('openProjectTab offline')).length, 1);
+
+  await deactivate();
+  assert.equal(host.hasCommand('antifan-hub.openTab'), false);
+});
+
 test('isLocalWorkspace filters out remote hosts and WSL paths', () => {
   assert.equal(isLocalWorkspace({ path: 'E:/Work/app', hostId: null }), true);
   assert.equal(isLocalWorkspace({ path: 'E:/Work/app', hostId: 'local' }), true);
@@ -506,13 +707,20 @@ test('isLocalWorkspace filters out remote hosts and WSL paths', () => {
   assert.equal(isLocalWorkspace({ path: '   ', hostId: 'local' }), false);
 });
 
-test('orca-plugin.json declares only workspace:read and workspace lifecycle events', () => {
+test('orca-plugin.json declares workspace:read, antifan-hub.openTab command, and workspace lifecycle events', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, 'orca-plugin.json'), 'utf8'));
   assert.equal(manifest.manifestVersion, 2);
   assert.equal(manifest.execution, 'trusted-worker');
   assert.equal(manifest.pluginApi, 1);
   assert.equal(manifest.main, 'worker.mjs');
   assert.deepEqual(manifest.capabilities, [{ kind: 'workspace:read' }]);
+  assert.deepEqual(manifest.contributes?.commands, [
+    {
+      id: 'antifan-hub.openTab',
+      title: 'AntiFan Web Hub: Mở tab Web cho workspace hiện tại',
+      when: 'global',
+    },
+  ]);
   assert.deepEqual(manifest.contributes?.events, [
     { on: 'workspace.created' },
     { on: 'workspace.removed' },
@@ -522,6 +730,5 @@ test('orca-plugin.json declares only workspace:read and workspace lifecycle even
   assert.equal(manifest.contributes?.mcpServers, undefined);
   assert.equal(manifest.contributes?.panels, undefined);
   assert.equal(manifest.contributes?.settings, undefined);
-  assert.equal(manifest.contributes?.commands, undefined);
   assert.equal(manifest.contributes?.statusBarItems, undefined);
 });

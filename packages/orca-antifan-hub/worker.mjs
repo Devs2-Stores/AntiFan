@@ -4,6 +4,7 @@ import {
   REGISTRY_HOST,
   REGISTRY_PORT_ENV,
   createRegistryClient,
+  openProjectTab,
   registerProject,
   resolveRegistryPort,
   unregisterProject,
@@ -15,6 +16,7 @@ export {
   REGISTRY_HOST,
   REGISTRY_PORT_ENV,
   createRegistryClient,
+  openProjectTab,
   registerProject,
   resolveRegistryPort,
   unregisterProject,
@@ -492,6 +494,86 @@ async function handleWorkspaceChanged(orca, event) {
   );
 }
 
+async function readFocusedWorkspaceContext(orca) {
+  if (!orca?.host?.has?.('workspace.readContext')) return null;
+  try {
+    const ctx = await orca.host.call('workspace.readContext');
+    return ctx && typeof ctx === 'object' ? ctx : null;
+  } catch (err) {
+    safeLog(orca, `workspace.readContext failed: ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+}
+
+async function openFocusedWorkspaceTab(orca) {
+  const ctx = await readFocusedWorkspaceContext(orca);
+  const workspaceId = readTrimmed(ctx?.workspaceId);
+  if (workspaceId.length === 0) {
+    safeLog(orca, 'openTab: no focused workspace');
+    return 'Chưa có workspace đang chọn để mở tab Web AntiFan.';
+  }
+
+  let normalizedPath = pathByWorkspaceId.get(workspaceId) ?? '';
+  let tracked = normalizedPath ? registeredByPath.get(normalizedPath) : undefined;
+
+  if (!tracked) {
+    const context = await fetchHostContext(orca);
+    const match = context.workspaces.find((item) => collectWorkspaceIds(item).includes(workspaceId));
+    if (match && isLocalWorkspace(match)) {
+      normalizedPath = normalizeWorkspacePath(match.path);
+      tracked = normalizedPath ? registeredByPath.get(normalizedPath) : undefined;
+      if (!tracked) {
+        const resolution = resolveWorkspaceParent(match, context);
+        if (resolution.parentPath) {
+          const parentNorm = normalizeWorkspacePath(resolution.parentPath);
+          if (!registeredByPath.has(parentNorm)) {
+            const parentMatch = context.workspaces.find(
+              (item) => isLocalWorkspace(item) && normalizeWorkspacePath(item.path) === parentNorm,
+            );
+            if (parentMatch) {
+              await registerWorkspaceRecord(orca, parentMatch, context);
+            }
+          }
+        }
+        tracked = await registerWorkspaceRecord(
+          orca,
+          {
+            ...match,
+            name: readTrimmed(ctx?.displayName) || match.name,
+          },
+          context,
+        );
+      }
+    }
+  }
+
+  if (!tracked || !tracked.projectId) {
+    if (!intakeOfflineLogged) {
+      safeLog(orca, `openTab: workspace '${workspaceId}' is not registered`);
+    }
+    return 'Workspace hiện tại chưa được đăng ký với AntiFan Web Hub.';
+  }
+
+  const targetWorkspaceId =
+    tracked.role === 'worker' && readTrimmed(tracked.workspaceId).length > 0
+      ? tracked.workspaceId
+      : undefined;
+
+  const res = await openProjectTab(tracked.projectId, targetWorkspaceId);
+  if (res.ok && res.opened) {
+    intakeOfflineLogged = false;
+    return `Đã mở tab Web AntiFan cho '${tracked.name}'.`;
+  }
+  if (res.status === 409) {
+    intakeOfflineLogged = false;
+    safeLog(orca, `openProjectTab conflict (409) for '${tracked.path}' (${tracked.projectId})`);
+    return `AntiFan chưa mở project/workspace '${tracked.name}' (409).`;
+  }
+
+  logIntakeFailure(orca, 'openProjectTab', tracked.path, res);
+  return `Không thể mở tab Web AntiFan cho '${tracked.name}': ${res.error ?? 'lỗi không xác định'}.`;
+}
+
 function disposeListeners() {
   while (disposables.length > 0) {
     const item = disposables.pop();
@@ -548,6 +630,12 @@ export default async function activate(orca) {
       await handleWorkspaceChanged(orca, event);
     }),
   );
+
+  if (orca?.commands?.register) {
+    disposables.push(
+      orca.commands.register('antifan-hub.openTab', async () => openFocusedWorkspaceTab(orca)),
+    );
+  }
 
   await syncOpenWorkspaces(orca);
 }
