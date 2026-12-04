@@ -7,7 +7,10 @@
  */
 import { hibernationIdleMsForUrl } from './tab-hibernation';
 
-export const DEFAULT_IDLE_DISCARD_MINUTES = 15;
+// AntiFan keeps one Chromium view per open project tab; the owner asked for two minutes out
+// of sight, where the memory is worth more than the 1-3s reload. The hidden project window's
+// active tab uses the same clock from the moment the window went away.
+export const DEFAULT_IDLE_DISCARD_MINUTES = 2;
 export const DEFAULT_IDLE_DISCARD_MS = DEFAULT_IDLE_DISCARD_MINUTES * 60 * 1000;
 export const MIN_IDLE_DISCARD_MINUTES = 1;
 export const MAX_IDLE_DISCARD_MINUTES = 24 * 60;

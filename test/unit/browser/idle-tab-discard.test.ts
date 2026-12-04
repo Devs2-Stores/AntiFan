@@ -316,13 +316,13 @@ function createHostHarness(specs: HostTabSpec[], activeTabId: string) {
 }
 
 describe('idle-tab-discard config parsing', () => {
-  it('defaults to 15 minutes (900_000 ms)', () => {
-    assert.strictEqual(DEFAULT_IDLE_DISCARD_MINUTES, 15);
-    assert.strictEqual(DEFAULT_IDLE_DISCARD_MS, 15 * 60 * 1000);
+  it('defaults to 2 minutes (120_000 ms)', () => {
+    assert.strictEqual(DEFAULT_IDLE_DISCARD_MINUTES, 2);
+    assert.strictEqual(DEFAULT_IDLE_DISCARD_MS, 2 * 60 * 1000);
     assert.deepStrictEqual(resolveIdleTabDiscardConfig(), {
       enabled: true,
-      minutes: 15,
-      idleMs: 15 * 60 * 1000,
+      minutes: 2,
+      idleMs: 2 * 60 * 1000,
     });
   });
 
@@ -446,7 +446,7 @@ describe('evaluateIdleTabDiscard & selectIdleTabsToDiscard pure policy', () => {
     assert.strictEqual(evaluateIdleTabDiscard(expiredGate, makeCtx()).discard, true);
   });
 
-  it('keeps the 20-minute floor for Google Docs and Sheets even when base idleMs is 15m', () => {
+  it('keeps the 20-minute floor for Google Docs and Sheets above the 2-minute base', () => {
     const docs = makeCandidate({
       url: 'https://docs.google.com/document/d/doc1/edit',
       lastActiveAt: T0 - 16 * 60 * 1000,
@@ -467,7 +467,7 @@ describe('evaluateIdleTabDiscard & selectIdleTabsToDiscard pure policy', () => {
       makeCandidate({ id: 'skip-pinned', isPinned: true, lastActiveAt: T0 - 90 * 60 * 1000 }),
       makeCandidate({ id: 'tie-a', lastActiveAt: T0 - 20 * 60 * 1000 }),
       makeCandidate({ id: 'oldest', lastActiveAt: T0 - 60 * 60 * 1000 }),
-      makeCandidate({ id: 'skip-fresh', lastActiveAt: T0 - 5 * 60 * 1000 }),
+      makeCandidate({ id: 'skip-fresh', lastActiveAt: T0 - 60 * 1000 }),
       makeCandidate({ id: 'tie-b', lastActiveAt: T0 - 20 * 60 * 1000 }),
       makeCandidate({ id: 'middle', lastActiveAt: T0 - 30 * 60 * 1000 }),
     ];
