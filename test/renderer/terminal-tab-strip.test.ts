@@ -91,6 +91,21 @@ describe('Web Hub sidebar and strip', () => {
     assert.strictEqual(header(harness, 'pa').classList.contains('is-awake-promoted'), true);
   });
 
+  it('docks a zero-tab project with no Web state yet instead of leaving the previous hub shown', async () => {
+    const docked: string[] = [];
+    const harness = await loadManager([
+      { projectId: 'pa', name: 'Alpha', workspacePath: 'E:\\Work\\alpha', status: 'DEAD' },
+    ]);
+    harness.api.projectWeb = async (payload?: { op?: string; projectId?: string }) => {
+      if (payload?.op === 'dock' && payload.projectId) docked.push(payload.projectId);
+      return { projects: {} };
+    };
+    header(harness, 'pa').dispatch('click');
+    await flush();
+    assert.deepStrictEqual(docked, ['pa']);
+    assert.strictEqual(harness.read<boolean>("document.body.classList.contains('is-web-shown')"), true);
+  });
+
   it('detaches Web Hub when detach button is clicked', async () => {
     const detached: string[] = [];
     const harness = await loadManager([

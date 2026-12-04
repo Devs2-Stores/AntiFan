@@ -1255,10 +1255,6 @@ function ensureCategoryHeader(group) {
     liveDot.className = 'project-web-live-dot';
     liveDot.setAttribute('data-role', 'web-live-dot');
 
-    const star = document.createElement('span');
-    star.className = 'terminal-tab-project-star';
-    star.setAttribute('data-role', 'project-star');
-
     const label = document.createElement('span');
     label.className = 'terminal-tab-category-label';
 
@@ -1291,7 +1287,7 @@ function ensureCategoryHeader(group) {
       if (projectId) void writeProjectAppearance(projectId, { color: projectColor.value });
     });
 
-    header.append(liveDot, label, tabCountBadge, newWebBtn, projectColor, star);
+    header.append(liveDot, label, tabCountBadge, newWebBtn, projectColor);
     header.addEventListener('contextmenu', (e) => showProjectHeaderMenu(e, header));
     header.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -1351,7 +1347,6 @@ function ensureCategoryHeader(group) {
   header.setAttribute('data-web-tab-count', String(webTabCount));
   header.setAttribute('data-group-kind', 'project');
   header.classList.toggle('is-project-group', true);
-  header.classList.toggle('is-project-starred', Boolean(groupAppearance.starred));
   header.classList.toggle('is-awake-promoted', group.promoted === true);
   header.classList.toggle('is-strip-selected', headerSelected);
   if (headerSelected) header.setAttribute('aria-current', 'true');
@@ -1383,15 +1378,6 @@ function ensureCategoryHeader(group) {
   if (newWebBtn) {
     newWebBtn.style.display = webTabCount === 0 ? '' : 'none';
     newWebBtn.setAttribute('aria-label', `Mở Web tab mới cho ${shownLabel}`);
-  }
-
-  const projectStarBtn = header.querySelector('[data-role="project-star"]');
-  if (projectStarBtn) {
-    projectStarBtn.style.display = groupProjectId ? '' : 'none';
-    const starred = Boolean(groupAppearance.starred);
-    projectStarBtn.textContent = starred ? '★' : '☆';
-    projectStarBtn.setAttribute('aria-pressed', starred ? 'true' : 'false');
-    projectStarBtn.title = starred ? 'Bỏ đánh dấu sao dự án' : 'Đánh dấu sao dự án';
   }
 
   const projectColorInput = header.querySelector('[data-role="project-color"]');
@@ -1456,14 +1442,12 @@ function showProjectHeaderMenu(e, header) {
   const projectId = header.getAttribute('data-project-id') || '';
   if (!projectId) return;
 
-  const starred = Boolean((projectAppearance.get(projectId) || {}).starred);
   const webCount = webTabCountOf(projectId);
   const items = [];
   if (webCount > 0) {
     items.push({ info: true, label: `${webCount} tab Web` }, { divider: true });
   }
   items.push({ label: 'Mở Web tab', run: () => openWebTabForProject(projectId) });
-  items.push({ label: starred ? 'Bỏ đánh dấu sao' : 'Đánh dấu sao', run: () => writeProjectAppearance(projectId, { starred: !starred }) });
   const colorInput = header.querySelector('[data-role="project-color"]');
   if (colorInput) items.push({ label: 'Đổi màu dự án…', run: () => colorInput.click() });
   if (isSharedManagerShell() && typeof api?.openProject === 'function') {
@@ -1865,10 +1849,13 @@ function selectWebForProject(projectId) {
         return;
       }
     }
-    return;
+    // No Web state yet (zero tabs, never docked): Main creates the shell on dock, so the row
+    // switches to its OWN hub instead of leaving the previous project's Web tab shown.
+    stripSelectedGroupKey = PROJECT_GROUP_PREFIX + projectId;
+  } else {
+    stripSelectedGroupKey = key[0];
   }
   webSelectedWorkspace = null;
-  stripSelectedGroupKey = key[0];
   webSelectedProjectId = projectId;
   document.body.classList.add('is-web-shown');
   renderTabs();

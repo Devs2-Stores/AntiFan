@@ -650,12 +650,6 @@ body.is-web-shown #terminal {
   pointer-events: none;
 }
 
-/* Owner 04/12: no star glyph in the sidebar; starring stays in the header menu.
-   Kept in DOM: appearance tests and the menu flip read/write this node. */
-.terminal-tab-project-star {
-  display: none !important;
-}
-
 /* NESTED WORKER WORKSPACES */
 .project-workspaces {
   display: flex;

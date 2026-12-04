@@ -58,37 +58,17 @@ async function loadManagerWithProjects(stored: unknown[] = PROJECTS): Promise<St
 }
 
 describe('hub project appearance', () => {
-  it('wears the project id, star state and colour on the project header', async () => {
+  it('wears the project id and colour on the project header', async () => {
     const harness = await loadManagerWithProjects();
 
     const header = harness.tabsRoot.querySelector('.terminal-tab-category-header[data-project-id="p1"]');
     assert.ok(header);
     assert.strictEqual(header.getAttribute('data-project-id'), 'p1');
-    assert.strictEqual(header.classList.contains('is-project-starred'), true);
-
-    const star = header.querySelector('[data-role="project-star"]');
-    assert.ok(star);
-    assert.strictEqual(star.getAttribute('aria-pressed'), 'true');
-    assert.strictEqual(star.textContent, '★');
 
     const color = header.querySelector('[data-role="project-color"]');
     assert.ok(color);
     assert.strictEqual(color.value, '#ff8800');
     assert.strictEqual(header.querySelector('.terminal-tab-category-label')?.style.color, '#ff8800');
-  });
-
-  it('writes the star flip through Main when the header menu toggles it', async () => {
-    const harness = await loadManagerWithProjects();
-    const header = harness.tabsRoot.querySelector('.terminal-tab-category-header[data-project-id="p1"]');
-    assert.ok(header);
-    pickHeaderMenuItem(harness, header, 'Bỏ đánh dấu sao');
-    await flush();
-
-    assert.deepStrictEqual(
-      JSON.parse(JSON.stringify(lastArgs(harness, 'setProjectAppearance'))),
-      [{ projectId: 'p1', starred: false }],
-    );
-    assert.strictEqual(header.classList.contains('is-project-starred'), false);
   });
 
   it('selects the project Web Hub on click and offers Web actions without terminal counts in right-click menu', async () => {
