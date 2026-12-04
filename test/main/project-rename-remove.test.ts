@@ -334,6 +334,14 @@ describe('Project rename/remove', () => {
       const suppressed = manager.suppressLegacyMint('capsule-twin-legacy');
       assert.strictEqual(suppressed.migrationMarker, 'explicit');
       assert.strictEqual(suppressed.workspacePath, path.resolve(wsPath));
+      // The durable artifact is the record on disk, not this process's memory: both capsules
+      // must read back unaffiliated and explicit, which is what the next boot skips.
+      const onDisk = JSON.parse(fs.readFileSync(statePath, 'utf8')).capsules;
+      for (const record of onDisk) {
+        assert.strictEqual(record.projectId, undefined);
+        assert.strictEqual(record.workspaceId, undefined);
+        assert.strictEqual(record.migrationMarker, 'explicit');
+      }
       const bootRegistry = new ProjectRegistry();
       const bootManager = new WorkspaceCapsuleManager({ filePath: statePath, affiliationAuthority: { projectRegistry: bootRegistry } });
       const bootSync = synchronizeCapsulesWithRegistry(bootManager, bootRegistry, tmpDir);
