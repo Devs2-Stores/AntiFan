@@ -383,6 +383,17 @@ button {
   margin-left: auto;
 }
 
+/* The strip's only content was the "🌐 Web N" pill, which repeats the browser's own tab strip,
+   so the strip itself is not drawn. It stays in the DOM for the renderer and its tests; a project
+   still opens its Web tab from the sidebar's "+ Web tab" action. */
+#terminalTabStrip {
+  display: none !important;
+}
+
+.terminal-tab-strip-web {
+  display: none !important;
+}
+
 body.is-web-shown #terminal {
   visibility: hidden;
 }
