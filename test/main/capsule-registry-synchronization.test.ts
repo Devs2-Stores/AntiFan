@@ -30,6 +30,85 @@ import {
 
 describe('Capsule store to ProjectRegistry synchronization', () => {
 
+  it('a re-registered capsule never reopens a closed project and never re-attaches its workspace', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-sync-test-closed-'));
+    try {
+      const statePath = path.join(tmpDir, 'workspace-capsules.json');
+      const wsPath = path.join(tmpDir, 'closed-workspace');
+      fs.mkdirSync(wsPath, { recursive: true });
+      const projectId = 'project-00000000-0000-4000-8000-0000000000c1';
+      const workspaceId = 'workspace-00000000-0000-4000-8000-0000000000c1';
+      fs.writeFileSync(statePath, JSON.stringify({
+        version: 1,
+        activeCapsuleId: 'capsule-closed',
+        capsules: [{
+          id: 'capsule-closed',
+          name: 'Closed One',
+          workspacePath: wsPath,
+          state: {},
+          createdAt: 1000,
+          updatedAt: 1000,
+          projectId,
+          workspaceId,
+          migrationMarker: 'explicit',
+        }],
+      }, null, 2), 'utf8');
+
+      const registry = new ProjectRegistry();
+      const manager = new WorkspaceCapsuleManager({ filePath: statePath, affiliationAuthority: { projectRegistry: registry } });
+      synchronizeCapsulesWithRegistry(manager, registry, tmpDir);
+      assert.strictEqual(registry.getProject(projectId).state, 'open');
+
+      registry.closeProject(projectId);
+
+      const second = synchronizeCapsulesWithRegistry(manager, registry, tmpDir);
+      assert.strictEqual(registry.getProject(projectId).state, 'closed', 'a background sync must never reopen what the owner closed');
+      assert.strictEqual(second.registeredProjects, 0);
+      assert.strictEqual(second.registeredWorkspaces, 0);
+      assert.throws(() => registry.getWorkspace(workspaceId, projectId), /Workspace is detached/);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('a legacy capsule over a closed project folder mints no duplicate project', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-sync-test-closed-legacy-'));
+    try {
+      const statePath = path.join(tmpDir, 'workspace-capsules.json');
+      const wsPath = path.join(tmpDir, 'retired-workspace');
+      fs.mkdirSync(wsPath, { recursive: true });
+
+      const registry = new ProjectRegistry();
+      const closedProjectId = 'project-00000000-0000-4000-8000-0000000000c2';
+      const closedWorkspaceId = 'workspace-00000000-0000-4000-8000-0000000000c2';
+      registry.registerProject({ id: closedProjectId, name: 'Retired', dataRoot: path.resolve(tmpDir), state: 'open', createdAt: 1000, updatedAt: 1000 });
+      registry.registerWorkspace({ id: closedWorkspaceId, projectId: closedProjectId, rootPath: path.resolve(wsPath), state: 'attached', createdAt: 1000, updatedAt: 1000 });
+      registry.closeProject(closedProjectId);
+
+      fs.writeFileSync(statePath, JSON.stringify({
+        version: 1,
+        activeCapsuleId: 'capsule-retired-legacy',
+        capsules: [{
+          id: 'capsule-retired-legacy',
+          name: 'Retired',
+          workspacePath: wsPath,
+          state: {},
+          createdAt: 1000,
+          updatedAt: 1000,
+          migrationMarker: 'legacy',
+        }],
+      }, null, 2), 'utf8');
+
+      const manager = new WorkspaceCapsuleManager({ filePath: statePath, affiliationAuthority: { projectRegistry: registry } });
+      const result = synchronizeCapsulesWithRegistry(manager, registry, tmpDir);
+      assert.strictEqual(result.registeredProjects, 0, 'the closed row already owns the folder');
+      assert.strictEqual(registry.listProjects().length, 1);
+      assert.strictEqual(registry.getProject(closedProjectId).state, 'closed');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it('a capsule-claimed project becomes openable and control-plane-resolvable after synchronization', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-sync-test-1-'));
     try {

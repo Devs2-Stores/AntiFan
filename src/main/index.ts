@@ -463,14 +463,19 @@ function registerValidatedCapsule(
       updatedAt: capsuleTimestamp,
     });
     registeredProject = 1;
+  } else if (existingProject.state !== 'open') {
+    // Closing is an owner decision (remove, or a registry purge). A capsule
+    // re-registration is background bookkeeping and must never resurrect the
+    // row — nor re-attach its workspace — or the closed project returns on the
+    // next sync. Reopening a real project goes through createProject, which
+    // matches the path on an explicit open.
+    return { registeredProject, registeredWorkspace: 0 };
   } else {
-    const shouldUpdateProject = existingProject.state !== 'open' ||
-      (capsuleTimestamp > existingProject.updatedAt && Boolean(capsule.name) && capsule.name !== existingProject.name);
+    const shouldUpdateProject = capsuleTimestamp > existingProject.updatedAt && Boolean(capsule.name) && capsule.name !== existingProject.name;
     if (shouldUpdateProject) {
       registry.registerProject({
         ...existingProject,
         name: capsule.name || existingProject.name,
-        state: 'open',
         updatedAt: Math.max(existingProject.updatedAt, capsuleTimestamp),
       });
     }
@@ -643,14 +648,28 @@ export function synchronizeCapsulesWithRegistry(
     }
   }
 
+  const allProjects = registry.listProjects();
   const openProjectIds = new Set(
-    registry.listProjects()
+    allProjects
       .filter((project) => project.state === 'open' && project.id !== CONTROL_PLANE_DEFAULT_PROJECT_ID)
+      .map((project) => project.id),
+  );
+  const closedProjectIds = new Set(
+    allProjects
+      .filter((project) => project.state !== 'open')
       .map((project) => project.id),
   );
   const claimedPathKeys = new Set<string>();
   for (const ws of registry.listAllWorkspaces()) {
-    if (ws.state !== 'attached' || !openProjectIds.has(ws.projectId)) continue;
+    // An open project claims its folder only while the workspace is attached;
+    // a closed project claims it regardless, because closing detaches the
+    // workspace and the folder still belongs to the row the owner closed — a
+    // legacy capsule sitting there must never mint a fresh project over it.
+    if (openProjectIds.has(ws.projectId)) {
+      if (ws.state !== 'attached') continue;
+    } else if (!closedProjectIds.has(ws.projectId)) {
+      continue;
+    }
     if (typeof ws.rootPath === 'string' && ws.rootPath.trim().length > 0) {
       claimedPathKeys.add(canonicalFolderKey(ws.rootPath));
     }
