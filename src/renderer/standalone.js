@@ -236,7 +236,7 @@ function persistTerminalTabPrefs() {
     const result = api?.setTerminalTabPrefs?.({
       layout: 'sidebar',
       sidebarWidth: terminalSidebarWidth,
-      collapsedCategories: Array.from(collapsedCategories),
+      collapsedCategories: Array.from(collapsedCategories).filter((key) => !isParentGroupKey(key)),
       projectOrder: projectOrder.slice(),
     });
     if (result && typeof result.then === 'function') {
@@ -345,7 +345,6 @@ if (tabsSidebarResizer) {
 // ---------------------------------------------------------------------------
 const PROJECT_GROUP_PREFIX = 'project:';
 const PARENT_GROUP_PREFIX = 'parent:';
-const EXPANDED_PARENT_GROUPS_STORAGE_KEY = 'antifan:expandedParentGroups';
 const PARENT_LABEL_ROOT = 'E:\\Work';
 const PARENT_LABEL_SEPARATOR = ' › ';
 const OTHER_PARENT_KEY = `${PARENT_GROUP_PREFIX}*`;
@@ -358,7 +357,6 @@ const parentHeaders = new Map();
 const workspaceContainers = new Map();
 const categoryOrder = [];
 const collapsedCategories = new Set();
-const expandedParentGroups = new Set();
 const projectParentByKey = new Map();
 
 let projectOrder = [];
@@ -384,39 +382,6 @@ function isDerivedGroupKey(key) {
   return isProjectGroupKey(key) || isParentGroupKey(key);
 }
 
-function getLocalStorage() {
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) return window.localStorage;
-    if (typeof localStorage !== 'undefined') return localStorage;
-  } catch {}
-  return null;
-}
-
-function loadExpandedParentGroups() {
-  expandedParentGroups.clear();
-  const storage = getLocalStorage();
-  if (!storage) return;
-  try {
-    const raw = storage.getItem(EXPANDED_PARENT_GROUPS_STORAGE_KEY);
-    if (!raw) return;
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return;
-    for (const entry of parsed) {
-      if (isParentGroupKey(entry)) expandedParentGroups.add(entry);
-    }
-  } catch {}
-}
-
-function persistExpandedParentGroups() {
-  const storage = getLocalStorage();
-  if (!storage) return;
-  try {
-    storage.setItem(EXPANDED_PARENT_GROUPS_STORAGE_KEY, JSON.stringify(Array.from(expandedParentGroups)));
-  } catch {}
-}
-
-loadExpandedParentGroups();
-
 function derivedCategoryColorOf(key) {
   let hash = 0;
   for (let i = 0; i < key.length; i += 1) {
@@ -429,21 +394,10 @@ function applyCollapsedCategories(list) {
   collapsedCategories.clear();
   if (!Array.isArray(list)) return;
   for (const entry of list) {
+    // Folder-level collapse is window-local: saved keys from older builds must never hide a
+    // whole folder again after a restart.
     if (typeof entry === 'string' && entry && !isParentGroupKey(entry)) collapsedCategories.add(entry);
   }
-}
-
-/** Drops parent-folder collapses saved by older builds: a restart must show every project
- * again instead of reopening with whole folders hidden. */
-function purgeLegacyParentCollapses() {
-  let changed = false;
-  for (const key of Array.from(collapsedCategories)) {
-    if (isParentGroupKey(key)) {
-      collapsedCategories.delete(key);
-      changed = true;
-    }
-  }
-  if (changed) persistTerminalTabPrefs();
 }
 
 function applyProjectOrder(list) {
@@ -672,14 +626,9 @@ window.addEventListener('blur', () => {
 });
 window.addEventListener('pointerup', () => { setTimeout(flushPendingPromotion, 0); });
 
-function isGroupCollapsed(key, parentEntry) {
+function isGroupCollapsed(key) {
+  // A search forces every group open so results cannot hide inside a collapsed folder.
   if (tabSearchActive) return false;
-  if (isParentGroupKey(key)) {
-    // Parent folders default expanded: a persisted collapse hid every folder without a live
-    // terminal, which after a restart left the sidebar showing a single project.
-    void parentEntry;
-    return collapsedCategories.has(key);
-  }
   return collapsedCategories.has(key);
 }
 
@@ -688,12 +637,9 @@ function toggleCategoryCollapsed(key) {
   if (isParentGroupKey(key)) {
     if (isGroupCollapsed(key)) {
       collapsedCategories.delete(key);
-      expandedParentGroups.add(key);
     } else {
       collapsedCategories.add(key);
-      expandedParentGroups.delete(key);
     }
-    persistExpandedParentGroups();
     persistTerminalTabPrefs();
     renderTabs();
     return;
@@ -1593,7 +1539,7 @@ function ensureParentHeader(info) {
   header.setAttribute('data-parent-path', info.path);
   header.setAttribute('data-project-count', String(info.names.length));
   header.title = isOther ? OTHER_PARENT_TITLE : info.path;
-  const collapsed = isGroupCollapsed(info.key, info);
+  const collapsed = isGroupCollapsed(info.key);
   header.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
   header.classList.toggle('is-collapsed', collapsed);
   return header;
@@ -1888,7 +1834,7 @@ function renderTabs() {
       ordered.push(parentHeader);
     }
     lastParentKey = parentKey;
-    const parentCollapsed = parentKey ? isGroupCollapsed(parentKey, parentEntry) : false;
+    const parentCollapsed = parentKey ? isGroupCollapsed(parentKey) : false;
     const header = ensureCategoryHeader(group);
     if (header) {
       header.classList.toggle('is-parent-collapsed', parentCollapsed);
@@ -2726,7 +2672,6 @@ async function bootstrapWebHubState() {
     applyShellScope(s);
     applyBuildInfo(s?.buildInfo);
     applyCollapsedCategories(s?.terminalTabPrefs?.collapsedCategories);
-    purgeLegacyParentCollapses();
     applyProjectOrder(s?.terminalTabPrefs?.projectOrder);
     applySidebarWidth(s?.terminalTabPrefs?.sidebarWidth);
     wireWebDock();

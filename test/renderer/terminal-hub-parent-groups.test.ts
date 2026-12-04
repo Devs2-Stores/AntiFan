@@ -161,13 +161,11 @@ describe('hub parent-folder blocks', () => {
       assert.strictEqual(projectHeader(harness, 'p2').classList.contains('is-parent-collapsed'), true);
       assert.strictEqual(projectHeader(harness, 'p3').classList.contains('is-parent-collapsed'), false);
 
-      // The click is stored, but the next start purges folder collapses so every project is
-      // visible again — the restart regression that hid whole folders cannot come back.
+      // Folder collapse is window-local: the click never reaches the saved prefs, so a reload
+      // or restart reopens with every project visible again.
       const collapsedPrefs = lastArgs(harness, 'setTerminalTabPrefs')?.[0] as { collapsedCategories?: string[] } | undefined;
-      assert.deepStrictEqual(plain(collapsedPrefs?.collapsedCategories), [APPS]);
-      const reloaded = await loadManager(DEFAULT_WORKSPACES, {}, {}, {
-        'antifan:expandedParentGroups': '[]',
-      });
+      assert.deepStrictEqual(plain(collapsedPrefs?.collapsedCategories), []);
+      const reloaded = await loadManager(DEFAULT_WORKSPACES);
       const reloadedApps = parentHeaders(reloaded).find((h) => h.getAttribute('data-parent-key') === APPS)!;
       assert.strictEqual(reloadedApps.getAttribute('aria-expanded'), 'true');
       assert.strictEqual(projectHeader(reloaded, 'p1').classList.contains('is-parent-collapsed'), false);
