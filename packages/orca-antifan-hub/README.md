@@ -7,6 +7,7 @@ Minimal Orca `trusted-worker` plugin that registers open local Orca workspaces w
 - **Base URL:** `http://127.0.0.1:<port>` (`20150` default; override via `ANTIFAN_REGISTRY_PORT`)
 - **Register (`POST /projects`):**
   - Body: `{ "name": string, "path": string, "parentPath"?: string, "parentProjectId"?: string, "role"?: "project" | "worker", "orchestrationRunId"?: string }`
+  - `role: "project"` rows prefer Orca's `record.project` name, falling back to `name`/`displayName`/basename; generic (`main`, `master`, `worker`) or colliding names disambiguate to `parent/leaf`.
   - Parent projects register before child worktrees (`role: "project"`); child worktrees send `role: "worker"`, `parentPath`, and `parentProjectId`.
   - Skips remote (`hostId` other than `null`/`local`) and WSL (`\\wsl$\...`, `\\wsl.localhost\...`) paths.
   - Extracts `projectId` (`projectId` / `project.id` / `id`) and `workspaceId` (`workspaceId` / `workspace.id`).
@@ -22,8 +23,8 @@ Minimal Orca `trusted-worker` plugin that registers open local Orca workspaces w
 - **Unregister:**
   - Worker workspace: `DELETE /projects/:projectId/workspaces/:workspaceId`.
   - Parent project: `DELETE /projects/:projectId`.
-  - Triggered on `workspace.removed` and on `deactivate()` (workers first, then projects). `404` is treated as already unregistered.
-- **Resilience:** Fail-open. When the intake server is offline (`status: 0`), the plugin logs once and retries on the next workspace open/change event without crashing.
+  - Triggered on `workspace.removed` and single-flight periodic reconciliation (5 min). `deactivate()` flushes ownership without unregistering rows so AntiFan's sidebar survives Orca restarts/reloads. `404` is treated as already unregistered.
+- **Resilience:** When the intake server is offline (`status: 0` or failed `/health` probe), sync/reconcile passes are no-ops and the plugin logs once. A lightweight `/health` probe runs every 10s; on a `fail -> pass` transition (intake came back up or AntiFan restarted), the plugin runs a full sync + reconcile immediately without waiting for the 5-minute reconcile interval. Hidden-project filtering fails closed when `project.list` errors or returns empty (skipping the pass), and `truncated: true` host responses skip reconcile deletions while allowing registrations.
 
 ## Manifest & Permissions
 

@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { after, test } from 'node:test';
+import { after, beforeEach, test } from 'node:test';
 
 // Tests must never touch the production ownership file (~/.orca/antifan-web-hub-ownership.json):
 // override it process-wide before any test activates the plugin.
@@ -14,13 +14,17 @@ process.env.ANTIFAN_HUB_OWNERSHIP_FILE = path.join(
 fs.rmSync(process.env.ANTIFAN_HUB_OWNERSHIP_FILE, { force: true });
 import { fileURLToPath } from 'node:url';
 import activate, {
+  HEALTH_PROBE_INTERVAL_MS,
+  RECONCILE_INTERVAL_MS,
   whenActivationSettled,
   flushOwnership,
   normalizePathKey,
+  probeIntakeHealth,
   DEFAULT_REGISTRY_PORT,
   REGISTRY_PORT_ENV,
   createRegistryClient,
   deactivate,
+  deriveWorkspaceName,
   extractOrcaWorktreeFolder,
   isLocalWorkspace,
   openProjectTab,
@@ -84,11 +88,21 @@ function createMockOrca({
   projects = [],
   supportsProjectList = true,
   focusedContext = null,
+  workspacesTruncated = false,
+  projectsTruncated = false,
+  projectListError = null,
+  workspaceListError = null,
 } = {}) {
   const eventHandlers = new Map();
   const commandHandlers = new Map();
   const logs = [];
   let currentContext = focusedContext;
+  let currentWorkspaces = workspaces;
+  let currentProjects = projects;
+  let currentWorkspacesTruncated = workspacesTruncated;
+  let currentProjectsTruncated = projectsTruncated;
+  let currentProjectListError = projectListError;
+  let currentWorkspaceListError = workspaceListError;
 
   const orca = {
     api: { major: 1, minor: 10 },
@@ -122,13 +136,15 @@ function createMockOrca({
       },
       async call(method) {
         if (method === 'workspace.list') {
-          return { workspaces: [...workspaces], truncated: false };
+          if (currentWorkspaceListError) throw currentWorkspaceListError;
+          return { workspaces: [...currentWorkspaces], truncated: currentWorkspacesTruncated };
         }
         if (method === 'workspace.readContext') {
           return currentContext;
         }
         if (method === 'project.list') {
-          return { projects: [...projects], truncated: false };
+          if (currentProjectListError) throw currentProjectListError;
+          return { projects: [...currentProjects], truncated: currentProjectsTruncated };
         }
         throw new Error(`Unexpected host call: ${method}`);
       },
@@ -143,6 +159,20 @@ function createMockOrca({
     logs,
     setFocusedContext(nextContext) {
       currentContext = nextContext;
+    },
+    setWorkspaces(nextWorkspaces, { truncated = currentWorkspacesTruncated } = {}) {
+      currentWorkspaces = nextWorkspaces;
+      currentWorkspacesTruncated = truncated;
+    },
+    setProjects(nextProjects, { truncated = currentProjectsTruncated } = {}) {
+      currentProjects = nextProjects;
+      currentProjectsTruncated = truncated;
+    },
+    setProjectListError(err) {
+      currentProjectListError = err;
+    },
+    setWorkspaceListError(err) {
+      currentWorkspaceListError = err;
     },
     async emit(name, payload) {
       const fn = eventHandlers.get(name);
@@ -163,8 +193,13 @@ function createMockOrca({
   };
 }
 
+beforeEach(() => {
+  fs.rmSync(process.env.ANTIFAN_HUB_OWNERSHIP_FILE, { force: true });
+});
+
 after(async () => {
   await deactivate();
+  fs.rmSync(process.env.ANTIFAN_HUB_OWNERSHIP_FILE, { force: true });
 });
 
 test('resolveRegistryPort uses default 20150, accepts env override, and rejects invalid ports', () => {
@@ -374,7 +409,7 @@ test('worker nests child worktrees via project.list + workspace.list and unregis
   const writes = () => server.requests.filter((entry) => entry.method !== 'GET');
   assert.equal(writes().length, 2);
   assert.deepEqual(writes()[0].jsonBody, {
-    name: 'main',
+    name: 'AntiFan',
     path: 'E:/Work/apps/AntiFan',
     role: 'project',
   });
@@ -396,11 +431,9 @@ test('worker nests child worktrees via project.list + workspace.list and unregis
   assert.equal(writes()[2].method, 'DELETE');
   assert.equal(writes()[2].url, '/projects/af-proj-1/workspaces/af-ws-1');
 
-  // Deactivate unregisters the remaining parent project via DELETE /projects/:projectId.
+  // Deactivate preserves remaining rows in AntiFan (reconcile owns removal).
   await deactivate();
-  assert.equal(writes().length, 4);
-  assert.equal(writes()[3].method, 'DELETE');
-  assert.equal(writes()[3].url, '/projects/af-proj-1');
+  assert.equal(writes().length, 3);
 });
 
 test('resolveWorkspaceParent handles direct parent field, path convention fallback, and orphan worktrees', () => {
@@ -711,7 +744,7 @@ test('antifan-hub.openTab resolves focused workspace, opens parent or worker tab
   // Opening focused parent project sends {} (no workspaceId).
   host.setFocusedContext({ workspaceId: 'ws-main', displayName: 'main', branch: 'main' });
   const parentMsg = await host.runCommand('antifan-hub.openTab');
-  assert.match(parentMsg, /main/);
+  assert.match(parentMsg, /AntiFan/);
   assert.equal(writes()[3].method, 'POST');
   assert.equal(writes()[3].url, '/projects/af-proj-1/open');
   assert.deepEqual(writes()[3].jsonBody, {});
@@ -1058,4 +1091,605 @@ test('path key cache is dropped when the host context refreshes', async (t) => {
   const afterRefresh = normalizePathKey(link);
   assert.notEqual(afterRefresh, beforeLink);
   assert.equal(afterRefresh, normalizePathKey(target));
+});
+
+test('project naming uses record.project for project rows and parent/leaf on generic or colliding names', async (t) => {
+  assert.equal(deriveWorkspaceName('Custom', 'E:/Work/apps/Repo'), 'Custom');
+  assert.equal(deriveWorkspaceName('', 'E:/Work/apps/Repo'), 'Repo');
+
+  const registry = createStatefulRegistryHandler();
+  const server = await startMockRegistryServer(registry.handler);
+  t.after(() => server.close());
+  await withRegistryPort(t, server.port);
+
+  const projects = [
+    { id: 'p-af', name: 'AntiFan', kind: 'git', hostId: 'local', path: 'E:/Work/apps/AntiFan' },
+    { id: 'p-bill', name: 'Billing', kind: 'git', hostId: 'local', path: 'E:/Work/apps/Billing' },
+    { id: 'p-gen', name: 'main', kind: 'git', hostId: 'local', path: 'E:/Work/apps/FallbackRepo' },
+    { id: 'p-h1', name: 'Haravan', kind: 'folder', hostId: 'local', path: 'E:/Work/themes/S2 Construct/Haravan' },
+    { id: 'p-h2', name: 'Haravan', kind: 'folder', hostId: 'local', path: 'E:/Work/themes/S2 Alpha/Haravan' },
+    { id: 'p-solo', name: 'Storefront', kind: 'folder', hostId: 'local', path: 'E:/Work/themes/Solo/Storefront' },
+  ];
+  const workspaces = [
+    {
+      id: 'ws-af-main',
+      kind: 'worktree',
+      name: 'main',
+      project: 'AntiFan',
+      projectId: 'p-af',
+      path: 'E:/Work/apps/AntiFan',
+      branch: 'main',
+      hostId: 'local',
+    },
+    {
+      id: 'ws-af-worker',
+      kind: 'worktree',
+      name: 'worker',
+      project: 'AntiFan',
+      projectId: 'p-af',
+      path: 'C:/Users/Admin/orca/workspaces/AntiFan/worker',
+      branch: 'feat/worker',
+      hostId: 'local',
+    },
+    {
+      id: 'ws-bill-master',
+      kind: 'worktree',
+      name: 'master',
+      project: 'Billing',
+      projectId: 'p-bill',
+      path: 'E:/Work/apps/Billing',
+      branch: 'master',
+      hostId: 'local',
+    },
+    {
+      id: 'ws-gen-main',
+      kind: 'worktree',
+      name: 'main',
+      project: null,
+      projectId: 'p-gen',
+      path: 'E:/Work/apps/FallbackRepo',
+      branch: 'main',
+      hostId: 'local',
+    },
+    {
+      id: 'ws-h1',
+      kind: 'folder',
+      name: 'Haravan',
+      project: 'Haravan',
+      projectId: 'p-h1',
+      path: 'E:/Work/themes/S2 Construct/Haravan',
+      branch: null,
+      hostId: 'local',
+    },
+    {
+      id: 'ws-h2',
+      kind: 'folder',
+      name: 'Haravan',
+      project: 'Haravan',
+      projectId: 'p-h2',
+      path: 'E:/Work/themes/S2 Alpha/Haravan',
+      branch: null,
+      hostId: 'local',
+    },
+    {
+      id: 'ws-solo',
+      kind: 'folder',
+      name: 'Storefront',
+      project: 'Storefront',
+      projectId: 'p-solo',
+      path: 'E:/Work/themes/Solo/Storefront',
+      branch: null,
+      hostId: 'local',
+    },
+  ];
+
+  const host = createMockOrca({ workspaces, projects, supportsProjectList: true });
+  await activate(host.orca);
+  await whenActivationSettled();
+
+  const byPath = new Map(registry.posts.map((body) => [body.path, body.name]));
+  assert.equal(byPath.get('E:/Work/apps/AntiFan'), 'AntiFan');
+  assert.equal(byPath.get('E:/Work/apps/Billing'), 'Billing');
+  assert.equal(byPath.get('E:/Work/apps/FallbackRepo'), 'apps/FallbackRepo');
+  assert.equal(byPath.get('E:/Work/themes/S2 Construct/Haravan'), 'S2 Construct/Haravan');
+  assert.equal(byPath.get('E:/Work/themes/S2 Alpha/Haravan'), 'S2 Alpha/Haravan');
+  assert.equal(byPath.get('E:/Work/themes/Solo/Storefront'), 'Storefront');
+  assert.equal(byPath.get('C:/Users/Admin/orca/workspaces/AntiFan/worker'), 'AntiFan/worker');
+});
+
+test('reconcile single-flight guard coalesces concurrent triggers into at most one trailing pass', async (t) => {
+  let getProjectsCount = 0;
+  let gateFirstPass = false;
+  let releaseGate = null;
+  let gateReached = null;
+  const firstPassEntered = new Promise((resolve) => {
+    gateReached = resolve;
+  });
+  const deleteUrls = [];
+  const rows = [
+    {
+      project: { id: 'proj-live', name: 'Live' },
+      workspaces: [{ id: 'ws-live', rootPath: 'E:/Work/fake-orca/live' }],
+    },
+    {
+      project: { id: 'proj-stale', name: 'Stale' },
+      workspaces: [{ id: 'ws-stale', rootPath: 'E:/Work/fake-orca/stale' }],
+    },
+  ];
+
+  const server = await startMockRegistryServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.method === 'GET' && req.url === '/projects') {
+      getProjectsCount += 1;
+      const respond = () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ projects: rows }));
+      };
+      if (gateFirstPass) {
+        gateFirstPass = false;
+        gateReached();
+        releaseGate = respond;
+        return;
+      }
+      respond();
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/projects') {
+      const id = req.jsonBody?.path === 'E:/Work/fake-orca/stale' ? 'proj-stale' : 'proj-live';
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ projectId: id }));
+      return;
+    }
+    if (req.method === 'DELETE') {
+      deleteUrls.push(req.url);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  t.after(() => server.close());
+  await withRegistryPort(t, server.port);
+
+  const host = createMockOrca({
+    workspaces: [
+      { id: 'ws-live', kind: 'folder', name: 'Live', path: 'E:/Work/fake-orca/live', hostId: 'local' },
+      { id: 'ws-stale', kind: 'folder', name: 'Stale', path: 'E:/Work/fake-orca/stale', hostId: 'local' },
+    ],
+    supportsProjectList: false,
+  });
+  await activate(host.orca);
+  await whenActivationSettled();
+
+  // Drop stale from Orca without removing it via its own workspace.removed payload so
+  // reconcile owns deleting proj-stale.
+  host.setWorkspaces([
+    { id: 'ws-live', kind: 'folder', name: 'Live', path: 'E:/Work/fake-orca/live', hostId: 'local' },
+  ]);
+
+  const countBeforeBurst = getProjectsCount;
+  gateFirstPass = true;
+
+  // Fire 4 concurrent workspace.removed events (for unrelated paths so reconcile handles proj-stale).
+  const burst = Promise.all([
+    host.emit('workspace.removed', { workspaceId: 'ws-other-1', path: 'E:/Work/fake-orca/other-1' }),
+    host.emit('workspace.removed', { workspaceId: 'ws-other-2', path: 'E:/Work/fake-orca/other-2' }),
+    host.emit('workspace.removed', { workspaceId: 'ws-other-3', path: 'E:/Work/fake-orca/other-3' }),
+    host.emit('workspace.removed', { workspaceId: 'ws-other-4', path: 'E:/Work/fake-orca/other-4' }),
+  ]);
+
+  await firstPassEntered;
+  // Let the other 3 concurrent handlers reach reconcileRegistry while Pass 1 is in flight.
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  releaseGate();
+  await burst;
+
+  const passesDuringBurst = getProjectsCount - countBeforeBurst;
+  assert.equal(passesDuringBurst, 2, '4 concurrent triggers must coalesce into 1 in-flight + 1 trailing pass');
+  assert.deepEqual(
+    deleteUrls.filter((u) => u === '/projects/proj-stale'),
+    ['/projects/proj-stale'],
+    'stale project must only be deleted once',
+  );
+  assert.equal(
+    host.logs.filter((line) => line.includes('reconciled removed project Stale')).length,
+    1,
+  );
+});
+
+test('fail-closed hidden filter skips registrations and deletions when project.list throws or returns empty', async (t) => {
+  const posts = [];
+  const deletes = [];
+  const server = await startMockRegistryServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.method === 'GET' && req.url === '/projects') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          projects: [
+            {
+              project: { id: 'proj-owned', name: 'Owned' },
+              workspaces: [{ id: 'ws-owned', rootPath: 'E:/Work/fake-orca/owned' }],
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/projects') {
+      posts.push(req.jsonBody);
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ projectId: 'proj-new' }));
+      return;
+    }
+    if (req.method === 'DELETE') {
+      deletes.push(req.url);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  t.after(() => server.close());
+  await withRegistryPort(t, server.port);
+
+  const ownershipFile = process.env.ANTIFAN_HUB_OWNERSHIP_FILE;
+  const seedOwnership = () => {
+    fs.writeFileSync(
+      ownershipFile,
+      JSON.stringify({
+        version: 1,
+        entries: {
+          [path.win32.resolve('E:/Work/fake-orca/owned').toLowerCase()]: {
+            role: 'project',
+            projectId: 'proj-owned',
+            workspaceId: null,
+            parentPath: null,
+            workspaceIds: ['ws-owned'],
+            path: 'E:/Work/fake-orca/owned',
+            name: 'Owned',
+          },
+        },
+      }),
+      'utf8',
+    );
+  };
+
+  // Case 1: project.list throws
+  seedOwnership();
+  const hostError = createMockOrca({
+    workspaces: [
+      { id: 'ws-hidden', kind: 'folder', name: 'Hidden', projectId: 'p-hidden', path: 'E:/Work/fake-orca/hidden', hostId: 'local' },
+    ],
+    projects: [],
+    supportsProjectList: true,
+    projectListError: new Error('host busy'),
+  });
+  await activate(hostError.orca);
+  await whenActivationSettled();
+  assert.equal(posts.length, 0, 'must not register anything when project.list throws');
+  assert.equal(deletes.length, 0, 'must not delete anything when project.list throws');
+  await deactivate();
+
+  // Case 2: project.list returns empty array
+  seedOwnership();
+  const hostEmpty = createMockOrca({
+    workspaces: [
+      { id: 'ws-hidden', kind: 'folder', name: 'Hidden', projectId: 'p-hidden', path: 'E:/Work/fake-orca/hidden', hostId: 'local' },
+    ],
+    projects: [],
+    supportsProjectList: true,
+  });
+  await activate(hostEmpty.orca);
+  await whenActivationSettled();
+  assert.equal(posts.length, 0, 'must not register anything when project.list returns empty');
+  assert.equal(deletes.length, 0, 'must not delete anything when project.list returns empty');
+  assert.ok(hostEmpty.logs.some((line) => line.includes('project.list returned empty')));
+});
+
+test('truncated host responses skip reconcile deletions while allowing registrations', async (t) => {
+  const posts = [];
+  const deletes = [];
+  const server = await startMockRegistryServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.method === 'GET' && req.url === '/projects') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          projects: [
+            {
+              project: { id: 'proj-off-page', name: 'Off Page' },
+              workspaces: [{ id: 'ws-off-page', rootPath: 'E:/Work/fake-orca/off-page' }],
+            },
+            ...posts.map((body, idx) => ({
+              project: { id: `proj-reg-${idx + 1}`, name: body.name },
+              workspaces: [{ id: `ws-reg-${idx + 1}`, rootPath: body.path }],
+            })),
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/projects') {
+      posts.push(req.jsonBody);
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ projectId: `proj-reg-${posts.length}` }));
+      return;
+    }
+    if (req.method === 'DELETE') {
+      deletes.push(req.url);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  t.after(() => server.close());
+  await withRegistryPort(t, server.port);
+
+  const ownershipFile = process.env.ANTIFAN_HUB_OWNERSHIP_FILE;
+  const seedOffPageOwnership = () => {
+    fs.writeFileSync(
+      ownershipFile,
+      JSON.stringify({
+        version: 1,
+        entries: {
+          [path.win32.resolve('E:/Work/fake-orca/off-page').toLowerCase()]: {
+            role: 'project',
+            projectId: 'proj-off-page',
+            workspaceId: null,
+            parentPath: null,
+            workspaceIds: ['ws-off-page'],
+            path: 'E:/Work/fake-orca/off-page',
+            name: 'Off Page',
+          },
+        },
+      }),
+      'utf8',
+    );
+  };
+
+  // Case 1: workspace.list truncated: true
+  seedOffPageOwnership();
+  const hostWsTrunc = createMockOrca({
+    workspaces: [
+      { id: 'ws-on-page', kind: 'folder', name: 'On Page', project: 'On Page', projectId: 'p1', path: 'E:/Work/fake-orca/on-page', hostId: 'local' },
+    ],
+    projects: [{ id: 'p1', name: 'On Page', kind: 'folder', path: 'E:/Work/fake-orca/on-page' }],
+    supportsProjectList: true,
+    workspacesTruncated: true,
+  });
+  await activate(hostWsTrunc.orca);
+  await whenActivationSettled();
+  assert.equal(deletes.length, 0, 'must not delete when workspace.list is truncated');
+  assert.deepEqual(posts.map((p) => p.path), ['E:/Work/fake-orca/on-page']);
+  assert.equal(
+    hostWsTrunc.logs.filter((line) => line.includes('truncated')).length,
+    1,
+    'logs one warning line per reconcile pass',
+  );
+  await deactivate();
+
+  // Case 2: project.list truncated: true
+  posts.length = 0;
+  seedOffPageOwnership();
+  const hostProjTrunc = createMockOrca({
+    workspaces: [
+      { id: 'ws-on-page-2', kind: 'folder', name: 'On Page 2', project: 'On Page 2', projectId: 'p2', path: 'E:/Work/fake-orca/on-page-2', hostId: 'local' },
+    ],
+    projects: [{ id: 'p2', name: 'On Page 2', kind: 'folder', path: 'E:/Work/fake-orca/on-page-2' }],
+    supportsProjectList: true,
+    projectsTruncated: true,
+  });
+  await activate(hostProjTrunc.orca);
+  await whenActivationSettled();
+  assert.equal(deletes.length, 0, 'must not delete when project.list is truncated');
+  assert.deepEqual(posts.map((p) => p.path), ['E:/Work/fake-orca/on-page-2']);
+  assert.equal(
+    hostProjTrunc.logs.filter((line) => line.includes('truncated')).length,
+    1,
+    'logs one warning line per reconcile pass',
+  );
+});
+
+test('deactivate preserves registered rows, flushes ownership, and reconcile interval is 5 minutes', async (t) => {
+  assert.equal(RECONCILE_INTERVAL_MS, 300_000);
+
+  const deletes = [];
+  const rows = [];
+  let seq = 1;
+  const server = await startMockRegistryServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.method === 'GET' && req.url === '/projects') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ projects: rows }));
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/projects') {
+      const id = `proj-${seq++}`;
+      rows.push({
+        project: { id, name: req.jsonBody?.name },
+        workspaces: [{ id: `${id}-ws`, rootPath: req.jsonBody?.path }],
+      });
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ projectId: id }));
+      return;
+    }
+    if (req.method === 'DELETE') {
+      deletes.push(req.url);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  t.after(() => server.close());
+  await withRegistryPort(t, server.port);
+
+  const host = createMockOrca({
+    workspaces: [
+      { id: 'ws-keep', kind: 'folder', name: 'Keep', project: 'Keep', projectId: 'p-keep', path: 'E:/Work/fake-orca/keep', hostId: 'local' },
+      { id: 'ws-drop', kind: 'folder', name: 'Drop', project: 'Drop', projectId: 'p-drop', path: 'E:/Work/fake-orca/drop', hostId: 'local' },
+    ],
+    projects: [
+      { id: 'p-keep', name: 'Keep', kind: 'folder', path: 'E:/Work/fake-orca/keep' },
+      { id: 'p-drop', name: 'Drop', kind: 'folder', path: 'E:/Work/fake-orca/drop' },
+    ],
+    supportsProjectList: true,
+  });
+  await activate(host.orca);
+  await whenActivationSettled();
+
+  // Deactivate twice to verify idempotency and that ownership on disk is not wiped.
+  await deactivate();
+  await deactivate();
+  assert.equal(deletes.length, 0, 'rows must survive deactivate');
+
+  const ownershipFile = process.env.ANTIFAN_HUB_OWNERSHIP_FILE;
+  const saved = JSON.parse(fs.readFileSync(ownershipFile, 'utf8'));
+  assert.equal(Object.keys(saved.entries).length, 2, 'ownership entries persist across deactivate');
+
+  // Re-activate after "Drop" was removed while Orca was closed: reconcile deletes only "Drop".
+  host.setWorkspaces([
+    { id: 'ws-keep', kind: 'folder', name: 'Keep', project: 'Keep', projectId: 'p-keep', path: 'E:/Work/fake-orca/keep', hostId: 'local' },
+  ]);
+  host.setProjects([{ id: 'p-keep', name: 'Keep', kind: 'folder', path: 'E:/Work/fake-orca/keep' }]);
+
+  await activate(host.orca);
+  await whenActivationSettled();
+  assert.deepEqual(deletes, ['/projects/proj-2']);
+});
+
+test('health probe fail->pass transition triggers immediate full sync+reconcile while failed/steady probes are no-ops', async (t) => {
+  assert.ok(HEALTH_PROBE_INTERVAL_MS > 0 && HEALTH_PROBE_INTERVAL_MS < RECONCILE_INTERVAL_MS);
+
+  let healthStatus = 200;
+  const rows = [];
+  const posts = [];
+  const deletes = [];
+  let listCalls = 0;
+  let seq = 1;
+
+  const server = await startMockRegistryServer((req, res) => {
+    const json = (status, body) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+    if (req.method === 'GET' && req.url === '/health') {
+      return json(healthStatus, { ok: healthStatus < 500 });
+    }
+    if (req.method === 'GET' && req.url === '/projects') {
+      listCalls += 1;
+      return json(200, { projects: rows });
+    }
+    if (req.method === 'POST' && req.url === '/projects') {
+      const id = `proj-${seq++}`;
+      posts.push(req.jsonBody);
+      rows.push({
+        project: { id, name: req.jsonBody?.name },
+        workspaces: [{ id: `${id}-ws`, rootPath: req.jsonBody?.path }],
+      });
+      return json(201, { projectId: id });
+    }
+    if (req.method === 'DELETE') {
+      deletes.push(req.url);
+      return json(200, { ok: true });
+    }
+    return json(404, { error: 'unexpected' });
+  });
+  t.after(() => server.close());
+  await withRegistryPort(t, server.port);
+
+  const wsA = {
+    id: 'ws-a',
+    kind: 'folder',
+    name: 'Alpha',
+    project: 'Alpha',
+    projectId: 'p-a',
+    path: 'E:/Work/fake-orca/alpha',
+    hostId: 'local',
+  };
+  const wsB = {
+    id: 'ws-b',
+    kind: 'folder',
+    name: 'Beta',
+    project: 'Beta',
+    projectId: 'p-b',
+    path: 'E:/Work/fake-orca/beta',
+    hostId: 'local',
+  };
+  const host = createMockOrca({
+    workspaces: [wsA],
+    projects: [{ id: 'p-a', name: 'Alpha', kind: 'folder', path: 'E:/Work/fake-orca/alpha' }],
+    supportsProjectList: true,
+  });
+
+  // 1. Initial activation while healthy registers wsA.
+  await activate(host.orca);
+  await whenActivationSettled();
+  assert.deepEqual(posts.map((p) => p.path), ['E:/Work/fake-orca/alpha']);
+
+  // 2. Steady healthy probe is a no-op (no GET /projects, no POST /projects).
+  const postsBeforeSteady = posts.length;
+  const listCallsBeforeSteady = listCalls;
+  const steadyRes = await probeIntakeHealth(host.orca);
+  assert.deepEqual(steadyRes, { ok: true, recovered: false });
+  assert.equal(posts.length, postsBeforeSteady);
+  assert.equal(listCalls, listCallsBeforeSteady);
+
+  // 3. AntiFan restarts: intake fails /health and loses in-memory registry rows.
+  healthStatus = 503;
+  rows.length = 0;
+  const failRes = await probeIntakeHealth(host.orca);
+  assert.deepEqual(failRes, { ok: false, recovered: false });
+  assert.equal(posts.length, postsBeforeSteady, 'failed probe must be a no-op');
+  assert.equal(listCalls, listCallsBeforeSteady, 'failed probe must not list registry');
+  assert.equal(deletes.length, 0);
+
+  // 4. Intake comes back up (fail -> pass) while a new workspace wsB is also open in Orca.
+  host.setWorkspaces([wsA, wsB]);
+  host.setProjects([
+    { id: 'p-a', name: 'Alpha', kind: 'folder', path: 'E:/Work/fake-orca/alpha' },
+    { id: 'p-b', name: 'Beta', kind: 'folder', path: 'E:/Work/fake-orca/beta' },
+  ]);
+  healthStatus = 200;
+  const postsBeforeRecovery = posts.length;
+  const recoverRes = await probeIntakeHealth(host.orca);
+  assert.deepEqual(recoverRes, { ok: true, recovered: true });
+
+  const recoveredPaths = posts.slice(postsBeforeRecovery).map((p) => p.path).sort();
+  assert.deepEqual(
+    recoveredPaths,
+    ['E:/Work/fake-orca/alpha', 'E:/Work/fake-orca/beta'],
+    'fail->pass must refill both previously tracked rows lost on restart and newly opened workspaces',
+  );
+  assert.ok(host.logs.some((line) => line.includes('intake health recovered')));
+
+  // 5. Next healthy probe after recovery is once again a no-op.
+  const postsAfterRecovery = posts.length;
+  const listCallsAfterRecovery = listCalls;
+  const postSteadyRes = await probeIntakeHealth(host.orca);
+  assert.deepEqual(postSteadyRes, { ok: true, recovered: false });
+  assert.equal(posts.length, postsAfterRecovery);
+  assert.equal(listCalls, listCallsAfterRecovery);
 });

@@ -44,6 +44,15 @@ let intakeOfflineLogged = false;
 const OWNERSHIP_FLUSH_MS = 2000;
 let ownershipFlushTimer = null;
 let ownershipErrorLogged = false;
+let isActivated = false;
+let lifecycleGeneration = 0;
+let reconcileInFlight = null;
+let reconcileInFlightGeneration = 0;
+let reconcilePending = false;
+let reconcilePendingOrca = null;
+let lastHealthOk = null;
+let healthProbeTimer = null;
+let healthProbeInFlight = null;
 
 // Ownership persistence: the registry is shared with native AntiFan projects, so reconcile
 // may only delete rows this plugin itself registered. The map is in-memory, but Orca restarts
@@ -183,6 +192,8 @@ export function normalizeWorkspacePath(rawPath) {
   return isWinStyle ? stripped.toLowerCase() : stripped;
 }
 
+const GENERIC_WORKSPACE_NAMES = new Set(['main', 'master', 'worker']);
+
 export function deriveWorkspaceName(name, rawPath) {
   const trimmedName = readTrimmed(name);
   if (trimmedName.length > 0) return trimmedName;
@@ -192,6 +203,104 @@ export function deriveWorkspaceName(name, rawPath) {
   const pathLib = isWinStyle ? path.win32 : path.posix;
   const base = pathLib.basename(trimmedPath.replace(/[\\/]+$/, ''));
   return base.length > 0 ? base : 'workspace';
+}
+
+function formatParentLeafName(rawPath) {
+  const trimmedPath = readTrimmed(rawPath);
+  if (trimmedPath.length === 0) return '';
+  const isWinStyle = process.platform === 'win32' || WINDOWS_DRIVE_OR_UNC_RE.test(trimmedPath);
+  const pathLib = isWinStyle ? path.win32 : path.posix;
+  const stripped = trimmedPath.replace(/[\\/]+$/, '');
+  if (stripped.length === 0) return '';
+  const root = pathLib.parse(stripped).root;
+  if (stripped.length <= root.length) return '';
+  const leaf = pathLib.basename(stripped);
+  if (leaf.length === 0) return '';
+  const parentDir = pathLib.dirname(stripped);
+  const parentRoot = pathLib.parse(parentDir).root;
+  const parentStripped =
+    parentDir && parentDir !== stripped && parentDir.length > parentRoot.length
+      ? parentDir.replace(/[\\/]+$/, '')
+      : '';
+  const parent = parentStripped.length > 0 ? pathLib.basename(parentStripped) : '';
+  return parent.length > 0 ? `${parent}/${leaf}` : leaf;
+}
+
+function baseWorkspaceName(record, role, rawPath, context = {}) {
+  if (role === 'project') {
+    const fromProject = readTrimmed(record?.project);
+    if (fromProject.length > 0) return fromProject;
+    const recordProjectId = readTrimmed(record?.projectId);
+    if (recordProjectId.length > 0 && Array.isArray(context.projects)) {
+      const matched = context.projects.find((p) => readTrimmed(p?.id) === recordProjectId);
+      const fromProjectList = readTrimmed(matched?.name);
+      if (fromProjectList.length > 0) return fromProjectList;
+    }
+  }
+  return deriveWorkspaceName(record?.name ?? record?.displayName, rawPath);
+}
+
+function buildNameIndex(records, context = {}) {
+  const pathsByRoleName = new Map();
+  const add = (role, name, normalizedPath) => {
+    if (!normalizedPath) return;
+    const trimmed = readTrimmed(name);
+    if (trimmed.length === 0) return;
+    const key = `${role}:${trimmed.toLowerCase()}`;
+    let set = pathsByRoleName.get(key);
+    if (!set) {
+      set = new Set();
+      pathsByRoleName.set(key, set);
+    }
+    set.add(normalizedPath);
+  };
+
+  const seen = new Set();
+  for (const list of [records, context.workspaces]) {
+    if (!Array.isArray(list)) continue;
+    for (const ws of list) {
+      if (!ws || seen.has(ws) || !isLocalWorkspace(ws)) continue;
+      seen.add(ws);
+      const wsRawPath = readTrimmed(ws.path);
+      const wsNormPath = normalizeWorkspacePath(wsRawPath);
+      if (wsNormPath.length === 0) continue;
+      const res = resolveWorkspaceParent(ws, context);
+      const base = baseWorkspaceName(ws, res.role, wsRawPath, context);
+      add(res.role, base, wsNormPath);
+    }
+  }
+
+  for (const [trackedPath, entry] of registeredByPath.entries()) {
+    if (entry?.name) {
+      add(entry.role ?? 'project', entry.name, trackedPath);
+    }
+  }
+
+  return pathsByRoleName;
+}
+
+function resolveWorkspaceDisplayName(record, resolution, rawPath, normalizedPath, context = {}) {
+  const role = resolution?.role ?? 'project';
+  const base = baseWorkspaceName(record, role, rawPath, context);
+  const key = base.toLowerCase();
+
+  let collides = GENERIC_WORKSPACE_NAMES.has(key);
+  if (!collides) {
+    const index = context.nameIndex ?? buildNameIndex([record], context);
+    const paths = index.get(`${role}:${key}`);
+    if (paths) {
+      for (const candidatePath of paths) {
+        if (candidatePath !== normalizedPath) {
+          collides = true;
+          break;
+        }
+      }
+    }
+  }
+
+  if (!collides) return base;
+  const disambiguated = formatParentLeafName(rawPath);
+  return disambiguated.length > 0 ? disambiguated : base;
 }
 
 export function extractOrcaWorktreeFolder(rawPath) {
@@ -360,6 +469,7 @@ export function resolveWorkspaceParent(record, context = {}) {
 
 function logIntakeFailure(orca, actionLabel, targetLabel, res) {
   if (res.status === 0) {
+    lastHealthOk = false;
     if (!intakeOfflineLogged) {
       intakeOfflineLogged = true;
       safeLog(orca, `${actionLabel} offline (${res.error ?? 'intake unreachable'})`);
@@ -405,7 +515,7 @@ async function registerWorkspaceRecord(orca, record, context = {}) {
   const parentTracked = parentNormalized ? registeredByPath.get(parentNormalized) : undefined;
   const parentProjectId = parentTracked?.projectId ?? undefined;
 
-  const name = deriveWorkspaceName(record.name ?? record.displayName, rawPath);
+  const name = resolveWorkspaceDisplayName(record, resolution, rawPath, normalizedPath, context);
   const orchestrationRunId = resolveOrchestrationRunId(record);
 
   const task = (async () => {
@@ -448,7 +558,7 @@ async function registerWorkspaceRecord(orca, record, context = {}) {
         path: rawPath,
         name,
       };
-      entry.registeredAt = Date.now();
+      entry.registeredAt = performance.now();
       registeredByPath.set(normalizedPath, entry);
       scheduleOwnershipPersist();
       indexWorkspaceIds(normalizedPath, entry, ids);
@@ -537,35 +647,72 @@ async function unregisterWorkspaceEvent(orca, event) {
 }
 
 async function listOrcaWorkspaces(orca) {
-  if (!orca?.host?.has?.('workspace.list')) return [];
+  if (!orca?.host?.has?.('workspace.list')) {
+    return { supported: false, ok: true, workspaces: [], truncated: false };
+  }
   try {
     const result = await orca.host.call('workspace.list');
-    return Array.isArray(result?.workspaces) ? result.workspaces : [];
+    return {
+      supported: true,
+      ok: true,
+      workspaces: Array.isArray(result?.workspaces) ? result.workspaces : [],
+      truncated: result?.truncated === true,
+    };
   } catch (err) {
     safeLog(orca, `workspace.list failed: ${err instanceof Error ? err.message : String(err)}`);
-    return [];
+    return { supported: true, ok: false, workspaces: [], truncated: false };
   }
 }
 
 async function listOrcaProjects(orca) {
-  if (!orca?.host?.has?.('project.list')) return [];
+  if (!orca?.host?.has?.('project.list')) {
+    return { supported: false, ok: true, projects: [], truncated: false };
+  }
   try {
     const result = await orca.host.call('project.list');
-    return Array.isArray(result?.projects) ? result.projects : [];
+    return {
+      supported: true,
+      ok: true,
+      projects: Array.isArray(result?.projects) ? result.projects : [],
+      truncated: result?.truncated === true,
+    };
   } catch (err) {
     safeLog(orca, `project.list failed: ${err instanceof Error ? err.message : String(err)}`);
-    return [];
+    return { supported: true, ok: false, projects: [], truncated: false };
   }
 }
 
 async function fetchHostContext(orca) {
-  const [workspaces, projects] = await Promise.all([
+  const [wsRes, projRes] = await Promise.all([
     listOrcaWorkspaces(orca),
     listOrcaProjects(orca),
   ]);
   // Keys are realpath-based, so they are only valid for one view of the host state.
   pathKeyCache.clear();
-  return { workspaces: visibleWorkspaces(workspaces, projects), projects };
+
+  const projectListFailed = projRes.supported && (!projRes.ok || projRes.projects.length === 0);
+  const workspaceListFailed = wsRes.supported && !wsRes.ok;
+  const skipPass = projectListFailed || workspaceListFailed;
+
+  if (projectListFailed && projRes.ok) {
+    safeLog(orca, 'project.list returned empty; skipping sync/reconcile pass');
+  }
+
+  const workspaces = skipPass
+    ? []
+    : visibleWorkspaces(wsRes.workspaces, projRes.projects, {
+        projectListSupported: projRes.supported,
+      });
+
+  return {
+    workspaces,
+    projects: projRes.projects,
+    projectListSupported: projRes.supported,
+    truncated: wsRes.truncated || projRes.truncated,
+    workspacesTruncated: wsRes.truncated,
+    projectsTruncated: projRes.truncated,
+    skipPass,
+  };
 }
 
 /**
@@ -573,10 +720,12 @@ async function fetchHostContext(orca) {
  * `project.list` marks it `hidden`. Mirror the sidebar the owner sees: drop those rows, so a
  * removed project never comes back on the next sync or reconcile.
  */
-function visibleWorkspaces(workspaces, projects) {
+function visibleWorkspaces(workspaces, projects, { projectListSupported = false } = {}) {
   const rows = Array.isArray(projects) ? projects : [];
   // Older hosts expose no project.list; without it there is nothing to filter against.
-  if (rows.length === 0) return workspaces;
+  if (!projectListSupported) return workspaces;
+  // Fail closed when project.list is supported but empty: never let hidden rows pass through.
+  if (rows.length === 0) return [];
   const known = new Map(rows.map((project) => [String(project?.id ?? ''), project]));
   const hiddenKeys = rows
     .filter((project) => project?.hidden === true)
@@ -611,7 +760,8 @@ async function runPool(items, limit, fn) {
 // the intake is down, and every further attempt would only wait out the socket timeout.
 async function registerRecords(orca, records, context) {
   const pass = { aborted: false };
-  const passContext = { ...context, pass };
+  const nameIndex = buildNameIndex(records, context);
+  const passContext = { ...context, pass, nameIndex };
   const projectRecords = [];
   const workerRecords = [];
   for (const ws of records) {
@@ -627,14 +777,16 @@ async function registerRecords(orca, records, context) {
   await runPool(workerRecords, REGISTER_CONCURRENCY, register);
 }
 
-async function syncOpenWorkspaces(orca) {
-  const health = await checkHealth();
+async function syncOpenWorkspaces(orca, options = {}) {
+  const health = options.precheckedHealth ?? (await checkHealth());
+  lastHealthOk = health.ok;
   if (!health.ok) {
     // Unreachable intake is logged once (shared with registration); a 5xx skips silently.
     if (health.status === 0) logIntakeFailure(orca, 'registerProject', '/health', health);
     return;
   }
   const context = await fetchHostContext(orca);
+  if (context.skipPass) return;
   await registerRecords(orca, context.workspaces, context);
 }
 
@@ -690,56 +842,84 @@ function isInsidePath(childKey, parentKey) {
  * a live Orca workspace (the orca/workspaces worker folders) and paths known through the
  * parent resolution are kept.
  */
-async function reconcileRegistry(orca, context = null) {
-  if (!(await checkHealth()).ok) return;
-  const listStartedAtMs = Date.now();
+async function runReconcileRegistryPass(orca, context = null, gen = lifecycleGeneration, options = {}) {
+  const health = options.precheckedHealth ?? (await checkHealth());
+  if (gen !== lifecycleGeneration) return;
+  const prevHealthOk = lastHealthOk;
+  lastHealthOk = health.ok;
+  if (!health.ok) return;
+  if (!options.precheckedHealth && prevHealthOk === false) {
+    await syncOpenWorkspaces(orca, { precheckedHealth: health });
+    if (gen !== lifecycleGeneration) return;
+  }
+  const hostContext = context ?? (await fetchHostContext(orca));
+  if (gen !== lifecycleGeneration) return;
+  if (hostContext.skipPass) return;
+
+  const listStartedAtMs = performance.now();
   const listed = await listProjects();
+  if (gen !== lifecycleGeneration) return;
   if (!listed.ok) {
     if (listed.status !== 0) logIntakeFailure(orca, 'reconcile', '/projects', listed);
     return;
   }
-  const hostContext = context ?? (await fetchHostContext(orca));
+
   const knownKeys = collectOrcaPathKeys(hostContext);
   for (const workspace of hostContext.workspaces) {
     const resolution = resolveWorkspaceParent(workspace, hostContext);
     const parentKey = normalizePathKey(resolution.parentPath);
     if (parentKey.length > 0) knownKeys.add(parentKey);
   }
-  if (knownKeys.size === 0) return;
-  const knownKeyList = [...knownKeys];
-
-  // The registry is shared with native AntiFan projects (customer stores, app folders,
-  // browser sessions). Reconcile may ONLY delete rows this plugin itself registered —
-  // anything else is foreign state and must survive even when no Orca path matches it.
-  const ownedProjectIds = new Set(
-    [...registeredByPath.values()].map((entry) => entry.projectId).filter(Boolean),
-  );
 
   const listStartedAt = listStartedAtMs;
-  for (const record of listed.projects) {
-    const projectId = readTrimmed(record?.project?.id);
-    if (projectId.length === 0) continue;
-    if (!ownedProjectIds.has(projectId)) continue;
-    const rootKeys = (Array.isArray(record?.workspaces) ? record.workspaces : [])
-      .map((workspace) => normalizePathKey(workspace?.rootPath))
-      .filter((key) => key.length > 0);
-    if (rootKeys.length === 0) continue;
-    const kept = rootKeys.some((rootKey) =>
-      knownKeyList.some((knownKey) => isInsidePath(rootKey, knownKey)),
+  if (hostContext.truncated) {
+    const sources = [
+      hostContext.workspacesTruncated ? 'workspace.list' : null,
+      hostContext.projectsTruncated ? 'project.list' : null,
+    ].filter(Boolean);
+    safeLog(
+      orca,
+      `reconcile: skipping deletion pass because host response was truncated (${sources.join(', ')})`,
     );
-    if (kept) continue;
+  } else if (knownKeys.size > 0) {
+    const knownKeyList = [...knownKeys];
 
-    const name = readTrimmed(record?.project?.name) || projectId;
-    const res = await unregisterProject(projectId);
-    if (res.ok || res.notFound) {
-      const tracked = [...registeredByPath.entries()].filter(([, entry]) => entry.projectId === projectId);
-      for (const [trackedPath, entry] of tracked) {
-        removeTrackedRecord(trackedPath, entry, [...entry.workspaceIds]);
+    // The registry is shared with native AntiFan projects (customer stores, app folders,
+    // browser sessions). Reconcile may ONLY delete rows this plugin itself registered —
+    // anything else is foreign state and must survive even when no Orca path matches it.
+    const ownedProjectIds = new Set(
+      [...registeredByPath.values()].map((entry) => entry.projectId).filter(Boolean),
+    );
+
+    for (const record of listed.projects) {
+      if (gen !== lifecycleGeneration) return;
+      const projectId = readTrimmed(record?.project?.id);
+      if (projectId.length === 0) continue;
+      if (!ownedProjectIds.has(projectId)) continue;
+      const rootKeys = (Array.isArray(record?.workspaces) ? record.workspaces : [])
+        .map((workspace) => normalizePathKey(workspace?.rootPath))
+        .filter((key) => key.length > 0);
+      if (rootKeys.length === 0) continue;
+      const kept = rootKeys.some((rootKey) =>
+        knownKeyList.some((knownKey) => isInsidePath(rootKey, knownKey)),
+      );
+      if (kept) continue;
+
+      const name = readTrimmed(record?.project?.name) || projectId;
+      const res = await unregisterProject(projectId);
+      if (gen !== lifecycleGeneration) return;
+      if (res.ok || res.notFound) {
+        const tracked = [...registeredByPath.entries()].filter(([, entry]) => entry.projectId === projectId);
+        for (const [trackedPath, entry] of tracked) {
+          removeTrackedRecord(trackedPath, entry, [...entry.workspaceIds]);
+        }
+        safeLog(orca, `reconciled removed project ${name}`);
+      } else {
+        logIntakeFailure(orca, 'reconcile', projectId, res);
       }
-      safeLog(orca, `reconciled removed project ${name}`);
-    } else {
-      logIntakeFailure(orca, 'reconcile', projectId, res);
     }
+  } else {
+    return;
   }
 
   // Re-register what should exist but does not: rows lost while AntiFan was offline or wiped.
@@ -772,15 +952,103 @@ async function reconcileRegistry(orca, context = null) {
     }
     missing.push(workspace);
   }
-  if (missing.length > 0) {
+  if (missing.length > 0 && gen === lifecycleGeneration) {
     await registerRecords(orca, missing, hostContext);
   }
 }
 
-const RECONCILE_INTERVAL_MS = 60_000;
+// Single-flight reconcile guard: overlapping event/timer triggers coalesce into at most
+// one trailing pass after the in-flight pass completes.
+function reconcileRegistry(orca, context = null, options = {}) {
+  const gen = lifecycleGeneration;
+  if (reconcileInFlight && reconcileInFlightGeneration === gen) {
+    reconcilePending = true;
+    reconcilePendingOrca = orca;
+    return reconcileInFlight;
+  }
+
+  const loop = (async () => {
+    let nextOrca = orca;
+    let nextContext = context;
+    let nextOptions = options;
+    try {
+      while (true) {
+        reconcilePending = false;
+        reconcilePendingOrca = null;
+        await runReconcileRegistryPass(nextOrca, nextContext, gen, nextOptions);
+        if (!reconcilePending || gen !== lifecycleGeneration) break;
+        nextOrca = reconcilePendingOrca ?? nextOrca;
+        nextContext = null;
+        nextOptions = {};
+      }
+    } finally {
+      if (reconcileInFlight === loop) {
+        reconcileInFlight = null;
+        reconcileInFlightGeneration = 0;
+        reconcilePending = false;
+        reconcilePendingOrca = null;
+      }
+    }
+  })();
+
+  reconcileInFlight = loop;
+  reconcileInFlightGeneration = gen;
+  return loop;
+}
+
+export const RECONCILE_INTERVAL_MS = 300_000;
+export const HEALTH_PROBE_INTERVAL_MS = 10_000;
 let reconcileTimer = null;
 
+// Lightweight /health probe to detect AntiFan restarts without paying full reconcile cost:
+// steady pass and fail ticks are no-ops; a fail -> pass transition refills immediately.
+export async function probeIntakeHealth(orca) {
+  if (healthProbeInFlight) return healthProbeInFlight;
+  const gen = lifecycleGeneration;
+  const task = (async () => {
+    const health = await checkHealth();
+    if (gen !== lifecycleGeneration) return { ok: health.ok, recovered: false };
+    const prev = lastHealthOk;
+    lastHealthOk = health.ok;
+    if (!health.ok) {
+      return { ok: false, recovered: false };
+    }
+    if (prev === false) {
+      safeLog(orca, 'intake health recovered; running sync and reconcile');
+      await syncOpenWorkspaces(orca, { precheckedHealth: health });
+      if (gen !== lifecycleGeneration) return { ok: true, recovered: true };
+      await reconcileRegistry(orca, null, { precheckedHealth: health });
+      return { ok: true, recovered: true };
+    }
+    return { ok: true, recovered: false };
+  })().finally(() => {
+    if (healthProbeInFlight === task) {
+      healthProbeInFlight = null;
+    }
+  });
+  healthProbeInFlight = task;
+  return task;
+}
+
+function startHealthProbeTimer(orca) {
+  stopHealthProbeTimer();
+  healthProbeTimer = setInterval(() => {
+    void probeIntakeHealth(orca).catch((err) => {
+      safeLog(orca, `health probe error: ${err instanceof Error ? err.message : String(err)}`);
+    });
+  }, HEALTH_PROBE_INTERVAL_MS);
+  healthProbeTimer.unref?.();
+}
+
+function stopHealthProbeTimer() {
+  if (healthProbeTimer) {
+    clearInterval(healthProbeTimer);
+    healthProbeTimer = null;
+  }
+}
+
 function startReconcileTimer(orca) {
+  stopHealthProbeTimer();
   stopReconcileTimer();
   reconcileTimer = setInterval(() => {
     void reconcileRegistry(orca).catch((err) => {
@@ -804,6 +1072,7 @@ async function handleWorkspaceChanged(orca, event) {
 
   const displayName = readTrimmed(event?.context?.displayName);
   const context = await fetchHostContext(orca);
+  if (context.skipPass) return;
   const match = context.workspaces.find((item) => readTrimmed(item?.id) === workspaceId);
   if (!match) return;
 
@@ -841,7 +1110,9 @@ async function openFocusedWorkspaceTab(orca) {
 
   if (!tracked) {
     const context = await fetchHostContext(orca);
-    const match = context.workspaces.find((item) => collectWorkspaceIds(item).includes(workspaceId));
+    const match = context.skipPass
+      ? null
+      : context.workspaces.find((item) => collectWorkspaceIds(item).includes(workspaceId));
     if (match && isLocalWorkspace(match)) {
       normalizedPath = normalizeWorkspacePath(match.path);
       tracked = normalizedPath ? registeredByPath.get(normalizedPath) : undefined;
@@ -916,16 +1187,22 @@ function clearTrackedState() {
   orphanLoggedPaths.clear();
   pathKeyCache.clear();
   intakeOfflineLogged = false;
+  lastHealthOk = null;
 }
 
 export default async function activate(orca) {
+  lifecycleGeneration += 1;
+  reconcilePending = false;
+  reconcilePendingOrca = null;
   disposeListeners();
   clearTrackedState();
   loadOwnership();
+  isActivated = true;
 
   disposables.push(
     orca.events.on('workspace.created', async (event) => {
       const context = await fetchHostContext(orca);
+      if (context.skipPass) return;
       const eventIds = collectWorkspaceIds(event);
       const fromList = context.workspaces.find((item) =>
         collectWorkspaceIds(item).some((id) => eventIds.includes(id)),
@@ -965,6 +1242,7 @@ export default async function activate(orca) {
   }
 
   startReconcileTimer(orca);
+  startHealthProbeTimer(orca);
   // Never block plugin readiness on a full Orca sync: 100+ workspaces exceed the host's
   // readiness budget. Tests await activationSettled() instead of the promise racing them.
   activationSettled = (async () => {
@@ -982,23 +1260,18 @@ export function whenActivationSettled() {
 }
 
 export async function deactivate() {
+  lifecycleGeneration += 1;
+  reconcilePending = false;
+  reconcilePendingOrca = null;
+  stopHealthProbeTimer();
   stopReconcileTimer();
   disposeListeners();
-  const entries = [...registeredByPath.values()];
+  // Rows stay registered across Orca restarts/reloads; reconcile owns deletion when Orca
+  // actually removes workspaces. Flush ownership before clearing state so the next run keeps
+  // track of rows this plugin owns.
+  if (isActivated || ownershipFlushTimer !== null) {
+    flushOwnership();
+  }
+  isActivated = false;
   clearTrackedState();
-  // Rows are unregistered below, so ownership of them ends here regardless of outcome:
-  // a failed unregister leaks the row (safe) rather than risking foreign-row deletion later.
-  flushOwnership();
-
-  if (entries.length === 0) return;
-
-  const workers = entries.filter((entry) => entry.role === 'worker');
-  const projects = entries.filter((entry) => entry.role !== 'worker');
-
-  if (workers.length > 0) {
-    await Promise.allSettled(workers.map((entry) => unregisterTrackedEntry(null, entry)));
-  }
-  if (projects.length > 0) {
-    await Promise.allSettled(projects.map((entry) => unregisterTrackedEntry(null, entry)));
-  }
 }
