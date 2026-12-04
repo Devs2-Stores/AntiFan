@@ -17,9 +17,10 @@ import { GPU_LENS_SCRIPT, GPU_LENS_CLEANUP_SCRIPT } from './gpu-lens';
 import { RULER_SCRIPT } from './ruler';
 import { ELEMENT_PICKER_SCRIPT } from './element-picker';
 import { dispatchAnnotationToTerminal, stripDeliveryMode } from './annotation-dispatch';
+import { dispatchAnnotationToOrca, isOrcaAnnotationTargetId, listOrcaAnnotationTargets, mergeAnnotationRows } from './orca-annotation-bridge';
 import { recordLifecycleEvent } from '../diagnostics/main-lifecycle-log';
 import { AnnotationManager } from '../bridge/annotation-manager';
-import { TerminalManager, selectAnnotationTargets, selectAnnotationPickerRows } from './terminal-manager';
+import { TerminalManager, selectAnnotationTargets, selectAnnotationPickerRows, type SessionSummary } from './terminal-manager';
 import { canonicalFolderKey } from '../project/workspace-capsule';
 import { DEFAULT_WORKSPACE_ROOTS, resolveWorkspaceFromUrl } from './workspace-resolver';
 import { StorageLocations } from '../config/storage-locations';
@@ -67,6 +68,10 @@ const delay = (ms: number): Promise<void> => {
   setTimeout(resolve, ms);
   return promise;
 };
+
+/** Same rows in the same order: a fresh CLI answer that changed nothing must not re-inject script. */
+const sameRowIds = (a: readonly { id: string }[], b: readonly { id: string }[]): boolean =>
+  a.length === b.length && a.every((row, i) => row.id === b[i]!.id);
 
 /**
  * Execution budget for the full-page pre-warm walk. The walk itself is bounded
@@ -566,6 +571,8 @@ export class TabDevToolsHost {
   private isRulerActive: boolean = false;
   private isInspecting: boolean = false;
   private isProcessingInspectPick: boolean = false;
+  /** Orca terminals/chats offered in the "Gửi tới" menu, refreshed on every inspect start. */
+  private orcaAnnotationRows: SessionSummary[] = [];
   public inspectGeneration: number = 0;
   public lensGeneration: number = 0;
   public inspectedTabId: string | null = null;
@@ -819,7 +826,7 @@ export class TabDevToolsHost {
     const tabSessionId = this.ctx.getTabTerminalSession(activeTabId);
     const termContextData: Record<string, unknown> = {
       tabId: activeTabId,
-      sessions: selectAnnotationPickerRows(this.ctx.visibleTerminalSessions()),
+      sessions: mergeAnnotationRows(selectAnnotationPickerRows(this.ctx.visibleTerminalSessions()), this.orcaAnnotationRows),
       selectedSessionId: activeSessionId,
     };
     if (tabSessionId !== undefined) {
@@ -843,7 +850,47 @@ export class TabDevToolsHost {
       wc.executeJavaScript(`${termContextScript}\n${ELEMENT_PICKER_SCRIPT}`).catch(() => {});
       this.attachInspectPickListener(activeTabId, wc, paneId, currentGeneration);
     }
+    void this.refreshOrcaAnnotationRows(activeTabId, activeSessionId || undefined);
     this.ctx.broadcastState();
+  }
+
+  /**
+   * Orca terminals and chats join the "Gửi tới" menu beside this window's own
+   * sessions, so an annotation can land on an Orca worker instead of an
+   * AntiFan pane. The CLI answers after the picker script is already in the
+   * page, so the rows are cached and re-injected: a pick made before the first
+   * answer simply has no Orca row to choose, never one that routes nowhere.
+   */
+  private async refreshOrcaAnnotationRows(tabId: string, workspacePath?: string): Promise<void> {
+    const listed = await listOrcaAnnotationTargets({ workspacePath }).catch(() => null);
+    const next = listed ? listed.targets : [];
+    if (sameRowIds(this.orcaAnnotationRows, next)) return;
+    this.orcaAnnotationRows = next;
+    if (!this.isInspecting || this.inspectedTabId !== tabId) return;
+    const target = this.ctx.getTabRecord(tabId);
+    if (!target) return;
+    const rows = next.map((row) => ({
+      id: row.id,
+      name: row.name,
+      displayLabel: row.displayLabel,
+      folderKey: row.folderKey,
+      folderLabel: row.folderLabel,
+      folderPath: row.folderPath,
+      cwd: row.cwd,
+      state: row.state,
+      role: row.role,
+    }));
+    const script = `(() => {
+      const ctx = window.__antifanTerminalContext;
+      if (!ctx) return;
+      const local = (ctx.sessions || []).filter((row) => !${isOrcaAnnotationTargetId.toString()}(row && row.id));
+      ctx.sessions = local.concat(${JSON.stringify(rows)});
+    })();`;
+    const panes = [target.view?.webContents, target.state.splitMode ? target.mobileView?.webContents : null];
+    for (const wc of panes) {
+      if (!wc || wc.isDestroyed()) continue;
+      wc.executeJavaScript(script).catch(() => {});
+    }
   }
 
   private async attachInspectPickListener(
@@ -933,7 +980,11 @@ export class TabDevToolsHost {
       // it. An explicit foreign-window id is refused here and again at
       // dispatch below.
       const pickedTargetId = typeof rawResult.targetSessionId === 'string' ? rawResult.targetSessionId : '';
-      const pickedRefused = pickedTargetId !== '' && pickedTargetId !== 'auto' && !scope.some((s) => s.id === pickedTargetId);
+      // An Orca row is offered by this window's picker but lives outside the
+      // AntiFan session list, so it is never in `scope` and must not be
+      // refused as a foreign target.
+      const pickedIsOrca = isOrcaAnnotationTargetId(pickedTargetId);
+      const pickedRefused = pickedTargetId !== '' && pickedTargetId !== 'auto' && !pickedIsOrca && !scope.some((s) => s.id === pickedTargetId);
       if (pickedTargetId === 'auto' || (pickedTargetId !== '' && !pickedRefused)) {
         targetTab.state.terminalSessionId = rawResult.targetSessionId;
       }
@@ -1036,7 +1087,7 @@ export class TabDevToolsHost {
         });
         if (!wc.isDestroyed()) {
           wc.executeJavaScript(`(() => {
-            window.__antifanTerminalContext = Object.assign(window.__antifanTerminalContext || {}, ${JSON.stringify({ sessions: selectAnnotationPickerRows(this.ctx.visibleTerminalSessions()), selectedSessionId: '' })});
+            window.__antifanTerminalContext = Object.assign(window.__antifanTerminalContext || {}, ${JSON.stringify({ sessions: mergeAnnotationRows(selectAnnotationPickerRows(this.ctx.visibleTerminalSessions()), this.orcaAnnotationRows), selectedSessionId: '' })});
           })();`).catch(() => {});
         }
       }
@@ -1063,6 +1114,14 @@ export class TabDevToolsHost {
       } else {
         targetWorkspace = this.ctx.resolveTargetWorkspace(targetSessionId, tabUrl);
         annotationWorkspace = this.ctx.resolveAnnotationWorkspace(targetSessionId, tabUrl);
+        // An Orca target names a worktree, not an AntiFan session: the artifacts
+        // land beside the worker that receives the prompt, never in this
+        // window's capsule.
+        const orcaRow = pickedIsOrca ? this.orcaAnnotationRows.find((row) => row.id === targetSessionId) : undefined;
+        if (orcaRow && typeof orcaRow.cwd === 'string' && orcaRow.cwd) {
+          targetWorkspace = orcaRow.cwd;
+          annotationWorkspace = orcaRow.cwd;
+        }
       }
       const tabDiag = (this.ctx.getDiagnostics && typeof this.ctx.getDiagnostics === 'function')
         ? this.ctx.getDiagnostics(targetTabId, 'error')
@@ -1135,7 +1194,21 @@ export class TabDevToolsHost {
       // Copy Prompt publishes the same artifacts but leaves the terminal untouched:
       // the prompt lands on the clipboard for a manual paste instead.
       if (!rawResult.copyOnly) {
-        dispatchAnnotationToTerminal(tm, targetSessionId, fullPrompt);
+        if (targetSessionId && isOrcaAnnotationTargetId(targetSessionId)) {
+          const delivered = await dispatchAnnotationToOrca({ targetId: targetSessionId, fullPrompt });
+          if (!delivered.ok) {
+            // The prompt is already on the clipboard, so a refused Orca send
+            // degrades to the same manual paste the Copy action offers.
+            console.warn(`[tab-devtools-host] Orca annotation dispatch failed (${delivered.code ?? 'unknown'}): ${delivered.error ?? ''}`);
+            recordLifecycleEvent('annotation.orcaDispatchFailed', {
+              tabId: targetTabId,
+              targetId: targetSessionId,
+              code: delivered.code ?? 'unknown',
+            });
+          }
+        } else {
+          dispatchAnnotationToTerminal(tm, targetSessionId, fullPrompt);
+        }
       }
 
       try {
