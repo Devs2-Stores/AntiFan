@@ -176,6 +176,11 @@ test('registry client sends POST /projects with nesting fields and DELETE projec
       res.end(JSON.stringify({ id: 'proj/parent 1', name: req.jsonBody?.name }));
       return;
     }
+    if (req.method === 'GET' && req.url === '/projects') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ projects: [] }));
+      return;
+    }
     if (req.method === 'DELETE' && req.url.startsWith('/projects/')) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true }));
@@ -353,13 +358,14 @@ test('worker nests child worktrees via project.list + workspace.list and unregis
   const host = createMockOrca({ workspaces, projects, supportsProjectList: true });
   await activate(host.orca);
 
-  assert.equal(server.requests.length, 2);
-  assert.deepEqual(server.requests[0].jsonBody, {
+  const writes = () => server.requests.filter((entry) => entry.method !== 'GET');
+  assert.equal(writes().length, 2);
+  assert.deepEqual(writes()[0].jsonBody, {
     name: 'main',
     path: 'E:/Work/apps/AntiFan',
     role: 'project',
   });
-  assert.deepEqual(server.requests[1].jsonBody, {
+  assert.deepEqual(writes()[1].jsonBody, {
     name: 'w-plugin',
     path: 'C:/Users/Admin/orca/workspaces/AntiFan/w-plugin',
     role: 'worker',
@@ -373,15 +379,15 @@ test('worker nests child worktrees via project.list + workspace.list and unregis
     kind: 'worktree',
     path: 'C:/Users/Admin/orca/workspaces/AntiFan/w-plugin',
   });
-  assert.equal(server.requests.length, 3);
-  assert.equal(server.requests[2].method, 'DELETE');
-  assert.equal(server.requests[2].url, '/projects/af-proj-1/workspaces/af-ws-1');
+  assert.equal(writes().length, 3);
+  assert.equal(writes()[2].method, 'DELETE');
+  assert.equal(writes()[2].url, '/projects/af-proj-1/workspaces/af-ws-1');
 
   // Deactivate unregisters the remaining parent project via DELETE /projects/:projectId.
   await deactivate();
-  assert.equal(server.requests.length, 4);
-  assert.equal(server.requests[3].method, 'DELETE');
-  assert.equal(server.requests[3].url, '/projects/af-proj-1');
+  assert.equal(writes().length, 4);
+  assert.equal(writes()[3].method, 'DELETE');
+  assert.equal(writes()[3].url, '/projects/af-proj-1');
 });
 
 test('resolveWorkspaceParent handles direct parent field, path convention fallback, and orphan worktrees', () => {
@@ -604,6 +610,11 @@ test('antifan-hub.openTab resolves focused workspace, opens parent or worker tab
       res.end(JSON.stringify({ projectId: 'af-proj-1' }));
       return;
     }
+    if (req.method === 'GET' && req.url === '/projects') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ projects: [] }));
+      return;
+    }
     if (req.method === 'POST' && req.url === '/projects/af-proj-1/open') {
       res.writeHead(openStatus, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ opened: openStatus === 200 }));
@@ -667,21 +678,22 @@ test('antifan-hub.openTab resolves focused workspace, opens parent or worker tab
   });
   await activate(host.orca);
   assert.equal(host.hasCommand('antifan-hub.openTab'), true);
+  const writes = () => server.requests.filter((entry) => entry.method !== 'GET');
 
   // Opening focused worker worktree sends worker workspaceId.
   const workerMsg = await host.runCommand('antifan-hub.openTab');
   assert.match(workerMsg, /w-plugin/);
-  assert.equal(server.requests[2].method, 'POST');
-  assert.equal(server.requests[2].url, '/projects/af-proj-1/open');
-  assert.deepEqual(server.requests[2].jsonBody, { workspaceId: 'af-ws-1' });
+  assert.equal(writes()[2].method, 'POST');
+  assert.equal(writes()[2].url, '/projects/af-proj-1/open');
+  assert.deepEqual(writes()[2].jsonBody, { workspaceId: 'af-ws-1' });
 
   // Opening focused parent project sends {} (no workspaceId).
   host.setFocusedContext({ workspaceId: 'ws-main', displayName: 'main', branch: 'main' });
   const parentMsg = await host.runCommand('antifan-hub.openTab');
   assert.match(parentMsg, /main/);
-  assert.equal(server.requests[3].method, 'POST');
-  assert.equal(server.requests[3].url, '/projects/af-proj-1/open');
-  assert.deepEqual(server.requests[3].jsonBody, {});
+  assert.equal(writes()[3].method, 'POST');
+  assert.equal(writes()[3].url, '/projects/af-proj-1/open');
+  assert.deepEqual(writes()[3].jsonBody, {});
 
   // 409 conflict logs warning without throwing.
   openStatus = 409;
@@ -731,4 +743,60 @@ test('orca-plugin.json declares workspace:read, antifan-hub.openTab command, and
   assert.equal(manifest.contributes?.panels, undefined);
   assert.equal(manifest.contributes?.settings, undefined);
   assert.equal(manifest.contributes?.statusBarItems, undefined);
+});
+
+test('reconcile drops registry projects Orca no longer lists and keeps live ones', async (t) => {
+  const requests = [];
+  const projects = [
+    {
+      project: { id: 'project-live', name: 'Live' },
+      workspaces: [{ id: 'ws-live', projectId: 'project-live', rootPath: 'E:/Work/fake-orca/live-project' }],
+    },
+    {
+      project: { id: 'project-stale', name: 'Removed In Orca' },
+      workspaces: [{ id: 'ws-stale', projectId: 'project-stale', rootPath: 'E:/Work/fake-orca/removed-project' }],
+    },
+  ];
+  const server = await startMockRegistryServer((req, res) => {
+    requests.push({ method: req.method, url: req.url });
+    if (req.method === 'GET' && req.url === '/projects') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ projects }));
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/projects') {
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ projectId: 'project-live', workspaceId: 'ws-live' }));
+      return;
+    }
+    if (req.method === 'DELETE') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'unexpected' }));
+  });
+
+  const prevPort = process.env[REGISTRY_PORT_ENV];
+  process.env[REGISTRY_PORT_ENV] = String(server.port);
+  t.after(async () => {
+    await deactivate();
+    if (prevPort === undefined) delete process.env[REGISTRY_PORT_ENV];
+    else process.env[REGISTRY_PORT_ENV] = prevPort;
+    await server.close();
+  });
+
+  const host = createMockOrca({
+    workspaces: [
+      { id: 'ws-live', kind: 'folder', name: 'Live', path: 'E:/Work/fake-orca/live-project', hostId: 'local' },
+    ],
+    projects: [],
+    supportsProjectList: false,
+  });
+  await activate(host.orca);
+
+  const deletes = requests.filter((entry) => entry.method === 'DELETE');
+  assert.deepEqual(deletes.map((entry) => entry.url), ['/projects/project-stale']);
+  assert.ok(host.logs.some((line) => line.includes('reconciled removed project Removed In Orca')));
 });

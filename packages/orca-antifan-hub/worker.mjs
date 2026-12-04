@@ -1,9 +1,11 @@
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
   DEFAULT_REGISTRY_PORT,
   REGISTRY_HOST,
   REGISTRY_PORT_ENV,
   createRegistryClient,
+  listProjects,
   openProjectTab,
   registerProject,
   resolveRegistryPort,
@@ -16,6 +18,7 @@ export {
   REGISTRY_HOST,
   REGISTRY_PORT_ENV,
   createRegistryClient,
+  listProjects,
   openProjectTab,
   registerProject,
   resolveRegistryPort,
@@ -474,6 +477,114 @@ async function syncOpenWorkspaces(orca) {
   }
 }
 
+function normalizePathKey(value) {
+  const raw = String(value ?? '').trim();
+  if (raw.length === 0) return '';
+  let resolved = raw;
+  try {
+    resolved = fs.realpathSync.native(raw);
+  } catch {
+    // Not on disk (or unreadable): compare the path as written.
+  }
+  return resolved.replace(/[\\/]+/g, '\\').replace(/\\+$/, '').toLowerCase();
+}
+
+function collectOrcaPathKeys(context) {
+  const keys = new Set();
+  const add = (value) => {
+    const key = normalizePathKey(value);
+    if (key.length > 0) keys.add(key);
+  };
+  for (const ws of context.workspaces) {
+    add(ws?.path);
+    add(ws?.rootPath);
+    add(ws?.worktreePath);
+  }
+  for (const project of context.projects) {
+    add(project?.path);
+    add(project?.rootPath);
+    add(project?.folder);
+    add(project?.repoPath);
+  }
+  return keys;
+}
+
+function isInsidePath(childKey, parentKey) {
+  return (
+    childKey === parentKey ||
+    childKey.startsWith(parentKey + '\\') ||
+    parentKey.startsWith(childKey + '\\')
+  );
+}
+
+/**
+ * Drops registry rows whose workspace paths no longer exist in Orca. Orca is the owner of the
+ * project list, so a project removed there (or removed while the plugin was not running, so no
+ * `workspace.removed` event was delivered) must not survive in AntiFan. Paths that nest inside
+ * a live Orca workspace (the orca/workspaces worker folders) and paths known through the
+ * parent resolution are kept.
+ */
+async function reconcileRegistry(orca, context = null) {
+  const listed = await listProjects();
+  if (!listed.ok) {
+    if (listed.status !== 0) logIntakeFailure(orca, 'reconcile', '/projects', listed);
+    return;
+  }
+  const hostContext = context ?? (await fetchHostContext(orca));
+  const knownKeys = collectOrcaPathKeys(hostContext);
+  for (const workspace of hostContext.workspaces) {
+    const resolution = resolveWorkspaceParent(workspace, hostContext);
+    const parentKey = normalizePathKey(resolution.parentPath);
+    if (parentKey.length > 0) knownKeys.add(parentKey);
+  }
+  if (knownKeys.size === 0) return;
+
+  for (const record of listed.projects) {
+    const projectId = readTrimmed(record?.project?.id);
+    if (projectId.length === 0) continue;
+    const rootKeys = (Array.isArray(record?.workspaces) ? record.workspaces : [])
+      .map((workspace) => normalizePathKey(workspace?.rootPath))
+      .filter((key) => key.length > 0);
+    if (rootKeys.length === 0) continue;
+    const kept = rootKeys.some((rootKey) =>
+      [...knownKeys].some((knownKey) => isInsidePath(rootKey, knownKey)),
+    );
+    if (kept) continue;
+
+    const name = readTrimmed(record?.project?.name) || projectId;
+    const res = await unregisterProject(projectId);
+    if (res.ok || res.notFound) {
+      const tracked = [...registeredByPath.entries()].filter(([, entry]) => entry.projectId === projectId);
+      for (const [trackedPath, entry] of tracked) {
+        removeTrackedRecord(trackedPath, entry, [...entry.workspaceIds]);
+      }
+      safeLog(orca, `reconciled removed project ${name}`);
+    } else {
+      logIntakeFailure(orca, 'reconcile', projectId, res);
+    }
+  }
+}
+
+const RECONCILE_INTERVAL_MS = 60_000;
+let reconcileTimer = null;
+
+function startReconcileTimer(orca) {
+  stopReconcileTimer();
+  reconcileTimer = setInterval(() => {
+    void reconcileRegistry(orca).catch((err) => {
+      safeLog(orca, `reconcile error: ${err instanceof Error ? err.message : String(err)}`);
+    });
+  }, RECONCILE_INTERVAL_MS);
+  reconcileTimer.unref?.();
+}
+
+function stopReconcileTimer() {
+  if (reconcileTimer) {
+    clearInterval(reconcileTimer);
+    reconcileTimer = null;
+  }
+}
+
 async function handleWorkspaceChanged(orca, event) {
   const workspaceId = readTrimmed(event?.context?.workspaceId);
   if (workspaceId.length === 0) return;
@@ -622,6 +733,7 @@ export default async function activate(orca) {
   disposables.push(
     orca.events.on('workspace.removed', async (event) => {
       await unregisterWorkspaceEvent(orca, event);
+      await reconcileRegistry(orca);
     }),
   );
 
@@ -638,9 +750,12 @@ export default async function activate(orca) {
   }
 
   await syncOpenWorkspaces(orca);
+  await reconcileRegistry(orca);
+  startReconcileTimer(orca);
 }
 
 export async function deactivate() {
+  stopReconcileTimer();
   disposeListeners();
   const entries = [...registeredByPath.values()];
   clearTrackedState();

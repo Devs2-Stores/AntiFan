@@ -254,6 +254,31 @@ export function createRegistryClient(options = {}) {
       };
     },
 
+    async listProjects() {
+      const port = currentPort();
+      const res = await sendJsonRequest({
+        port,
+        method: 'GET',
+        path: '/projects',
+        timeoutMs,
+      });
+
+      if (!res.transportOk) {
+        return { ok: false, status: 0, code: res.code, error: res.error, projects: [] };
+      }
+
+      if (res.status >= 200 && res.status < 300) {
+        const projects = Array.isArray(res.body?.projects) ? res.body.projects : [];
+        return { ok: true, status: res.status, projects };
+      }
+
+      const serverError =
+        readTrimmedString(res.body?.error) ||
+        readTrimmedString(res.body?.message) ||
+        `HTTP ${res.status}`;
+      return { ok: false, status: res.status, error: serverError, projects: [] };
+    },
+
     async unregisterProject(id) {
       const trimmedId = readTrimmedString(id);
       if (trimmedId.length === 0) {
@@ -427,6 +452,10 @@ export function createRegistryClient(options = {}) {
 
 export async function registerProject(input, options = {}) {
   return createRegistryClient(options).registerProject(input);
+}
+
+export async function listProjects(options = {}) {
+  return createRegistryClient(options).listProjects();
 }
 
 export async function unregisterProject(id, options = {}) {
