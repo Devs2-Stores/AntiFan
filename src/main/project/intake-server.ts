@@ -20,6 +20,8 @@ export interface IntakeServerOptions {
   readonly dataRoot: string;
   /** Called after a project/workspace was created, attached, detached or closed. */
   readonly onChange?: (change: IntakeChange) => void;
+  /** Opens the project's (or one workspace's) Web tab; true when the app opened it. */
+  readonly onOpenTab?: (project: ProjectRecord, workspace: WorkspaceRecord) => boolean;
   readonly port?: number;
   readonly host?: string;
   readonly log?: (message: string) => void;
@@ -79,6 +81,7 @@ export class ProjectIntakeServer {
   private readonly registry: ProjectRegistry;
   private readonly dataRoot: string;
   private readonly onChange: ((change: IntakeChange) => void) | undefined;
+  private readonly onOpenTab: ((project: ProjectRecord, workspace: WorkspaceRecord) => boolean) | undefined;
   private readonly requestedPort: number;
   private readonly host: string;
   private readonly log: (message: string) => void;
@@ -89,6 +92,7 @@ export class ProjectIntakeServer {
     this.registry = options.registry;
     this.dataRoot = options.dataRoot;
     this.onChange = options.onChange;
+    this.onOpenTab = options.onOpenTab;
     this.requestedPort = options.port ?? DEFAULT_PORT;
     this.host = options.host ?? '127.0.0.1';
     this.log = options.log ?? (() => {});
@@ -132,6 +136,24 @@ export class ProjectIntakeServer {
     this.onChange?.({ kind: 'project-opened', project, workspace });
     this.log(`intake: opened ${project.id} (${name}) at ${workspace.rootPath}`);
     return { project, workspace, created: true, nested: false };
+  }
+
+  openTab(projectId: string, workspaceId?: string): boolean {
+    let project: ProjectRecord;
+    try {
+      project = this.registry.getProject(projectId);
+    } catch {
+      return false;
+    }
+    if (project.state !== 'open') return false;
+    const workspaces = this.registry.listWorkspaces(project.id);
+    const workspace = workspaceId
+      ? workspaces.find((item) => item.id === workspaceId)
+      : workspaces[0];
+    if (!workspace) return false;
+    const opened = this.onOpenTab?.(project, workspace) ?? false;
+    if (opened) this.log(`intake: opened tab for ${project.id}/${workspace.id}`);
+    return opened;
   }
 
   detachWorkspace(projectId: string, workspaceId: string): boolean {
@@ -227,6 +249,14 @@ export class ProjectIntakeServer {
     if (req.method === 'POST' && pathname === '/projects') {
       const result = this.openProject(await readJsonBody(req));
       return sendJson(res, 200, result);
+    }
+
+    const openMatch = /^\/projects\/([^/]+)\/open$/.exec(pathname);
+    if (openMatch && req.method === 'POST') {
+      const body = (await readJsonBody(req)) as { workspaceId?: unknown } | undefined;
+      const workspaceId = typeof body?.workspaceId === 'string' ? body.workspaceId : undefined;
+      const opened = this.openTab(decodeURIComponent(openMatch[1]!), workspaceId);
+      return sendJson(res, opened ? 200 : 409, { opened });
     }
 
     const workspaceMatch = /^\/projects\/([^/]+)\/workspaces\/([^/]+)$/.exec(pathname);

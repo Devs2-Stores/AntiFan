@@ -6,16 +6,21 @@ import * as path from 'node:path';
 import { ProjectRegistry } from '../../src/main/project/project-registry';
 import { IntakeError, ProjectIntakeServer } from '../../src/main/project/intake-server';
 
-function makeServer(): { server: ProjectIntakeServer; changes: string[] } {
+function makeServer(): { server: ProjectIntakeServer; changes: string[]; opened: string[] } {
   const registry = new ProjectRegistry();
   const changes: string[] = [];
+  const opened: string[] = [];
   const server = new ProjectIntakeServer({
     registry,
     dataRoot: path.join(os.tmpdir(), 'antifan-intake-test-data'),
     port: 0,
     onChange: (change) => changes.push(change.kind),
+    onOpenTab: (project, workspace) => {
+      opened.push(`${project.id}/${workspace.id}`);
+      return true;
+    },
   });
-  return { server, changes };
+  return { server, changes, opened };
 }
 
 interface IntakeResponse {
@@ -103,6 +108,28 @@ describe('project intake server', () => {
       assert.equal(detached.status, 200);
       assert.equal((await request(port, 'GET', '/projects')).json.projects?.[0]?.workspaces.length, 1);
       assert.deepEqual(changes, ['project-opened', 'workspace-attached', 'workspace-detached']);
+    } finally {
+      server.dispose();
+    }
+  });
+
+  it('opens a Web tab for a project or one of its workspaces', async () => {
+    const { server, opened } = makeServer();
+    const port = await server.start();
+    try {
+      const parent = await request(port, 'POST', '/projects', { name: 'main', path: 'E:/Work/apps/AntiFan' });
+      const worker = await request(port, 'POST', '/projects', {
+        name: 'w-main-cut',
+        path: 'C:/Users/Admin/orca/workspaces/AntiFan/w-main-cut',
+        parentProjectId: parent.json.project?.id,
+      });
+      const projectId = parent.json.project?.id ?? '';
+      assert.equal((await request(port, 'POST', `/projects/${projectId}/open`, {})).status, 200);
+      assert.equal(worker.json.project?.id, projectId);
+      assert.equal(opened.length, 1);
+      assert.equal((await request(port, 'POST', `/projects/${projectId}/open`, { workspaceId: worker.json.workspace?.id })).status, 200);
+      assert.equal(opened.length, 2);
+      assert.equal((await request(port, 'POST', '/projects/project_does_not_exist/open', {})).status, 409);
     } finally {
       server.dispose();
     }
