@@ -141,7 +141,8 @@ describe('hub project appearance', () => {
     header.dispatch('click');
     await flush();
     assert.strictEqual(lastArgs(harness, 'openProject'), undefined, 'a header click is not a project switch');
-    assert.strictEqual(harness.getActiveId(), 't-1', 'a header click opens the project\'s tab in the strip');
+    assert.strictEqual(harness.read<boolean>("document.body.classList.contains('is-web-shown')"), true, 'a header click opens the project\'s Web Hub');
+    assert.ok(harness.tabStrip.querySelector('.terminal-tab-wrap[data-session-id="t-1"]'), 'its terminal stays one click away in the strip');
     assert.strictEqual(header.classList.contains('is-strip-selected'), true);
     assert.strictEqual(header.getAttribute('aria-current'), 'true', 'the picked project reports the selection');
 

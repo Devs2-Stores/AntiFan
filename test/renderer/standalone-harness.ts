@@ -1018,6 +1018,12 @@ export function loadStandalone(options: {
     capsuleGetBrief: async () => ({ ok: true, capsuleId: '', brief: null }),
     capsuleSetBrief: async () => ({ ok: true, capsuleId: '', brief: null }),
     openInVSCode: async () => undefined,
+    // A project's Web Hub dock/hide; state-shaped so a docked project reads as live.
+    projectWeb: async (payload?: { op?: string; projectId?: string }) => {
+      const id = payload && payload.projectId ? payload.projectId : '';
+      if (id && (payload?.op === 'dock' || payload?.op === 'detach')) return { projects: { [id]: { live: true } } };
+      return { projects: {} };
+    },
     ...(options.hostOs ? { hostOs: options.hostOs } : {}),
   };
   // The renderer wires its whole preload bridge at load time, so unimplemented members are no-ops.

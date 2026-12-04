@@ -9141,16 +9141,15 @@ function ensureTerminalTabWrap(s, currentWraps) {
 
     b.onclick = () => {
       if (wrap.classList.contains('renaming')) return;
+      // The Web Hub covers the terminal area: picking any terminal tab goes back to terminals,
+      // the one being active included.
+      if (webSelectedProjectId) clearWebSelection();
       if (s.id !== activeId) {
         activateTabLocally(s.id);
         // A split is a pane of the lower row of the tab that owns it, because the main
         // process keeps the active session base-scoped and resolves a split to its
         // parent: selecting any tab mounts that base's whole row, or none.
         reconcileSplitPanes();
-        fitCurrentTerminal();
-      } else if (webSelectedProjectId) {
-        // The active terminal sits under the Web tab: clicking it goes back to it.
-        clearWebSelection();
         fitCurrentTerminal();
       }
       focusMainPane();
@@ -9335,7 +9334,7 @@ function ensureCategoryHeader(group) {
       e.stopPropagation();
       // The click that ends a project drag is not a request to collapse the section.
       if (swallowHeaderClick) return;
-      if (tabStripActive) selectStripGroup(header.getAttribute('data-category') || '');
+      if (tabStripActive) enterStripProject(header.getAttribute('data-category') || '');
       else toggleCategoryCollapsed(group.key);
     });
     // A project section in the manager is dragged by its header body; its buttons,
@@ -9367,7 +9366,7 @@ function ensureCategoryHeader(group) {
       }
       if (e.key !== 'Enter' && e.key !== ' ') return;
       e.preventDefault();
-      if (tabStripActive) selectStripGroup(header.getAttribute('data-category') || '');
+      if (tabStripActive) enterStripProject(header.getAttribute('data-category') || '');
       else toggleCategoryCollapsed(group.key);
     });
     header.addEventListener('dragstart', (e) => e.preventDefault());
@@ -10938,6 +10937,25 @@ function selectStripGroup(key) {
     renderTabs();
   }
   focusMainPane();
+}
+
+/**
+ * A project picked in the sidebar opens on its Web Hub (owner, 04/12/2026: "mặc định giờ luôn là
+ * Web"); its terminals stay one click away in the strip. A project whose terminal is already on
+ * screen keeps that terminal, so working in one is not interrupted by re-clicking its row.
+ */
+function enterStripProject(key) {
+  const group = stripGroupsByKey.get(key);
+  const projectId = webProjectIdOfGroup(group);
+  const tabs = group ? group.items.filter((s) => s && !s.splitOf) : [];
+  const onTerminalHere = tabs.some((s) => s.id === activeId);
+  if (projectId && api && api.projectWeb && tabStripActive
+    && (!onTerminalHere || webSelectedProjectId === projectId)) {
+    if (document.activeElement && container.contains(document.activeElement)) document.activeElement.blur();
+    selectWebForProject(projectId);
+    return;
+  }
+  selectStripGroup(key);
 }
 
 // --- Pinned Web tab (issue AntiFan#8) -------------------------------------------------------------

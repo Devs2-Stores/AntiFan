@@ -258,8 +258,13 @@ describe('hub idle project sections', () => {
     assert.strictEqual(wrapOf(harness, 'nap-1'), null, 'the strip shows only the active project, so the parked row has no tab yet');
     assert.strictEqual(headerFor(harness, 'x')?.classList.contains('is-group-idle'), false, 'a live project is not idle');
 
-    // Picking it opens its tab in the strip: session state only, nothing derived leaks into the persisted folds.
+    // Picking it opens its Web Hub first; its tab is one click away: session state only, nothing derived leaks into the persisted folds.
     idle.dispatch('click');
+    await flush();
+    assert.strictEqual(harness.read<boolean>("document.body.classList.contains('is-web-shown')"), true, 'the project opens on its Web Hub');
+    const parkedTab = wrapOf(harness, 'nap-1')?.querySelector('.terminal-tab');
+    assert.ok(parkedTab, 'the parked row is now a tab of the shown project');
+    parkedTab.dispatch('click');
     await flush();
     assert.strictEqual(harness.getActiveId(), 'nap-1', 'the click opens the project\'s first tab');
     assert.strictEqual(headerFor(harness, 'y')?.classList.contains('is-group-idle'), false, 'the shown project is never idle');
@@ -289,6 +294,9 @@ describe('hub idle project sections', () => {
     harness.renderTabs();
     assert.strictEqual(headerFor(harness, 'y')?.classList.contains('is-group-idle'), true, 'leaving the active tab marks it idle');
     headerFor(harness, 'y')!.dispatch('click');
+    await flush();
+    assert.strictEqual(harness.read<boolean>("document.body.classList.contains('is-web-shown')"), true, 'the project opens on its Web Hub');
+    wrapOf(harness, 'nap-1')!.querySelector('.terminal-tab')!.dispatch('click');
     await flush();
     assert.strictEqual(harness.getActiveId(), 'nap-1');
     assert.strictEqual(headerFor(harness, 'y')?.classList.contains('is-group-idle'), false, 'picked again');

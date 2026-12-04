@@ -77,24 +77,27 @@ describe('Renderer terminal tab strip', () => {
     assert.strictEqual(header(harness, 'project:pb').classList.contains('is-strip-selected'), false);
   });
 
-  it('switches project on a header click and reopens the tab last used there', async () => {
+  it('opens the project\'s Web Hub on a header click; its tab click returns to the terminal', async () => {
     const harness = await loadManager();
     seed(harness, [
       { id: 'a1', name: 'A1', state: 'running', ...project('pa', 'alpha') },
-      { id: 'a2', name: 'A2', state: 'running', ...project('pa', 'alpha') },
       { id: 'b1', name: 'B1', state: 'running', ...project('pb', 'beta') },
-    ], 'a2');
+    ], 'a1');
 
     header(harness, 'project:pb').dispatch('click');
     await flush();
-    assert.strictEqual(harness.getActiveId(), 'b1');
-    assert.deepStrictEqual(stripIds(harness), ['b1']);
+    assert.strictEqual(harness.read<boolean>("document.body.classList.contains('is-web-shown')"), true);
+    assert.deepStrictEqual(stripIds(harness), ['b1'], 'the project\'s terminal is listed in the strip');
 
-    // Back to the first project: its remembered tab (a2), not its first one (a1).
-    header(harness, 'project:pa').dispatch('click');
+    const wrap = harness.tabStrip.querySelectorAll('.terminal-tab-wrap')
+      .find((el) => el.getAttribute('data-session-id') === 'b1');
+    assert.ok(wrap);
+    const tab = wrap.querySelector('.terminal-tab');
+    assert.ok(tab);
+    tab.dispatch('click');
     await flush();
-    assert.strictEqual(harness.getActiveId(), 'a2', 'the tab last active in the project comes back');
-    assert.deepStrictEqual(stripIds(harness), ['a1', 'a2']);
+    assert.strictEqual(harness.read<boolean>("document.body.classList.contains('is-web-shown')"), false, 'the terminal is back');
+    assert.strictEqual(harness.getActiveId(), 'b1');
   });
 
   it('opens the Web Hub for a project with no terminal and hides the choice-less strip', async () => {
