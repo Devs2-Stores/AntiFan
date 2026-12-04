@@ -215,46 +215,6 @@ describe('attachment registry refusals', () => {
     );
   });
 
-  it('PROJECT_MISMATCH for a terminal that moved to another project carries a recovery', async () => {
-    const { registry, launch } = await issue({ originTerminalSessionId: 'term-1' });
-    registry.setTerminalProjectScopeResolver(() => ({ projectId: 'project-elsewhere', workspaceId: 'workspace-elsewhere' }));
-    const record = registry.getAttachment(launch.attachmentId);
-    assert.ok(record);
-
-    const refusal = refusalOf(() => registry.validateLiveExecution(record, launch.authorityRevision));
-
-    assertActionable(refusal, 'PROJECT_MISMATCH', 'moved terminal');
-    assert.strictEqual(detailsOf(refusal).resolvedProjectId, 'project-elsewhere');
-  });
-
-  it('POLICY_DENIED for a terminal-origin binding on a foreign tab names the tab and a recovery', async () => {
-    const { registry, launch, projectId, workspaceId } = await issue({ originTerminalSessionId: 'term-1' });
-    registry.setTerminalProjectScopeResolver(() => ({ projectId, workspaceId }));
-    registry.setTabAffiliationResolver(() => ({ projectId: 'project-elsewhere', workspaceId: 'workspace-elsewhere' }));
-    const record = registry.getAttachment(launch.attachmentId);
-    assert.ok(record);
-
-    const refusal = refusalOf(() => registry.validateLiveExecution(record, launch.authorityRevision));
-
-    assertActionable(refusal, 'POLICY_DENIED', 'foreign bound tab');
-    assert.strictEqual(detailsOf(refusal).boundTabId, 'tab-1');
-    assert.strictEqual(detailsOf(refusal).measuredTabProjectId, 'project-elsewhere');
-  });
-
-  it('rebinding onto a foreign project or workspace carries a recovery', async () => {
-    const { registry, launch, projectId } = await issue();
-    registry.setTabAffiliationResolver(() => ({ projectId: 'project-elsewhere' }));
-    await assert.rejects(
-      () => registry.updateAttachmentTab(launch.attachmentId, 'tab-foreign', 1),
-      (err: unknown) => assertActionable(err, 'PROJECT_MISMATCH', 'foreign project rebind') && detailsOf(err).attachmentProjectId === projectId
-    );
-
-    registry.setTabAffiliationResolver(() => ({ projectId, workspaceId: 'workspace-elsewhere' }));
-    await assert.rejects(
-      () => registry.updateAttachmentTab(launch.attachmentId, 'tab-foreign', 1),
-      (err: unknown) => assertActionable(err, 'WORKSPACE_MISMATCH', 'foreign workspace rebind')
-    );
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -279,6 +239,7 @@ function portHost(overrides: Partial<BrowserHostPort>): BrowserHostPort {
     hasTab: (id: string) => id === 'tab-1',
     getDocumentGeneration: () => 1,
     evalJs: async () => ({}),
+    createTab: () => 'tab-new',
     ...overrides,
   } as BrowserHostPort;
 }
@@ -337,26 +298,18 @@ async function transportHarness(options: TransportHarnessOptions = {}) {
 }
 
 describe('capability transport refusals', () => {
-  it('a foreign retarget is TARGET_MISMATCH naming the bound tab, the rebind tool and the reopen path', async () => {
+  it('retargets onto any live tab id (tab authority is id-only, not project-scoped)', async () => {
     const { transport, intent } = await transportHarness({ liveTabs: ['tab-1', 'tab-other'] });
     const res = await transport.dispatchIntent(intent('browser.rebind-target', { tabId: 'tab-other' }));
 
-    assert.strictEqual(res.ok, false);
-    assertActionable(res.error, 'TARGET_MISMATCH', 'foreign retarget');
-    assert.strictEqual(detailsOf(res.error).recovery, 'anti.browser.rebind_target');
-    assert.strictEqual(typeof detailsOf(res.error).alternativeRecovery, 'string');
-    assert.strictEqual(detailsOf(res.error).boundTabId, 'tab-1');
+    assert.strictEqual(res.ok, true);
   });
 
-  it('an anchor tab outside the attachment authority is TARGET_MISMATCH with the rebind recovery', async () => {
-    const { transport, intent } = await transportHarness({ liveTabs: ['tab-1', 'tab-other'] });
+  it('anchors a new tab to any live tab id', async () => {
+    const { transport, intent } = await transportHarness({ liveTabs: ['tab-1', 'tab-other'], browserCapabilities: true });
     const res = await transport.dispatchIntent(intent('anti.browser.tabs.create', { url: 'https://example.test/', anchorTabId: 'tab-other' }));
 
-    assert.strictEqual(res.ok, false);
-    assertActionable(res.error, 'TARGET_MISMATCH', 'foreign anchor');
-    assert.strictEqual(detailsOf(res.error).recovery, 'anti.browser.rebind_target');
-    assert.strictEqual(detailsOf(res.error).boundTabId, 'tab-1');
-    assert.match(res.error?.message ?? '', /another project, session or window/);
+    assert.strictEqual(res.ok, true, JSON.stringify(res.error));
   });
 
   it('a dead anchor tab is TARGET_STALE with a recovery', async () => {
@@ -689,23 +642,21 @@ describe('browser control port isolation refusals', () => {
     ...overrides,
   });
 
-  it('setAutomationTarget on a dead binding is TARGET_STALE with a recovery', () => {
-    const port = new BrowserControlPort(deadBoundHost({ setAutomationTabId: () => undefined }));
-    assertActionable(refusalOf(() => port.setAutomationTarget('tab-user')), 'TARGET_STALE', 'set target');
-  });
+  it('drives any tab by id: set target, rebind, close and switch are not project-scoped', () => {
+    const closed: string[] = [];
+    const switched: string[] = [];
+    const port = new BrowserControlPort(deadBoundHost({
+      setAutomationTabId: (id: string) => id,
+      closeTab: (id: string) => { closed.push(id); return true; },
+      switchTab: (id: string) => { switched.push(id); return true; },
+    }));
 
-  it('rebindTarget onto a foreign tab is TARGET_MISMATCH with a recovery', () => {
-    const port = new BrowserControlPort(deadBoundHost());
-    assertActionable(refusalOf(() => port.rebindTarget({ tabId: 'tab-user' }, target())), 'TARGET_MISMATCH', 'rebind');
-  });
+    port.setAutomationTarget('tab-user');
+    port.rebindTarget({ tabId: 'tab-user' }, target());
+    port.closeTab('tab-user', { target: target() });
+    port.switchTab('tab-user', { target: target() });
 
-  it('closeTab of a foreign tab is TARGET_MISMATCH with a recovery', () => {
-    const port = new BrowserControlPort(deadBoundHost({ closeTab: () => true }));
-    assertActionable(refusalOf(() => port.closeTab('tab-user', { target: target() })), 'TARGET_MISMATCH', 'close');
-  });
-
-  it('switchTab to a foreign tab is TARGET_MISMATCH with a recovery', () => {
-    const port = new BrowserControlPort(deadBoundHost({ switchTab: () => true }));
-    assertActionable(refusalOf(() => port.switchTab('tab-user', { target: target() })), 'TARGET_MISMATCH', 'switch');
+    assert.deepEqual(closed, ['tab-user']);
+    assert.deepEqual(switched, ['tab-user']);
   });
 });

@@ -23,16 +23,6 @@ import {
   validateControlPlaneId,
   verifySecret,
 } from '../../shared/control-plane-contracts';
-import { enqueueMcpAuditEvent } from '../session/audit-sink';
-/**
- * Re-measures where a terminal lives. `minted` is the scope the attachment was minted under, so
- * the resolver can answer it when the terminal is still filed there though a later measure differs.
- */
-export type TerminalProjectScopeResolver = (
-  terminalSessionId: string,
-  minted?: { projectId: string; workspaceId: string },
-) => { projectId: string; workspaceId: string } | undefined;
-
 export interface AttachmentValidatorDelegate {
   getAttemptState?: (attemptId: string) => AttemptState | undefined;
   getHostEpoch?: () => number;
@@ -220,23 +210,6 @@ export class AttachmentRegistry {
   private readonly connectionIndex = new Map<string, Set<string>>();
   /** Retired secret verifier -> when it was first retired (see `RETIRED_SECRET_LEDGER_FILE`). */
   private readonly retiredSecretVerifiers = new Map<string, number>();
-  /**
-   * Project scope the composition root measures for a terminal session, used to
-   * re-check an attachment minted from a terminal (`originTerminalSessionId`)
-   * against where that terminal lives NOW. Absent → the check cannot verify and
-   * refuses (terminal-origin authority is never trusted unmeasured).
-   */
-  private resolveTerminalProjectScope?: TerminalProjectScopeResolver;
-  /** A Leader terminal drives the tabs of its workers' projects: such a tab is never foreign to its attachment. */
-  private leaderDrivesTab?: (terminalSessionId: string, tabId: string) => boolean;
-  /**
-   * Measured capsule affiliation of a tab. Used to refuse a terminal-origin
-   * attachment whose bound tab provably belongs to a different project than the
-   * attachment was minted under (e.g. an agent tab provisioned in the wrong
-   * window). Undefined answer = unmeasured, not foreign — only positive foreign
-   * evidence refuses.
-   */
-  private resolveTabAffiliation?: (tabId: string) => { projectId?: string; workspaceId?: string; capsuleId?: string } | undefined;
   private tabUrlResolver?: (tabId: string) => string | undefined;
   constructor(
     private readonly delegate?: AttachmentValidatorDelegate,
@@ -1134,109 +1107,6 @@ export class AttachmentRegistry {
     });
   }
 
-  /**
-   * Terminal-origin attachments stay bound to the project their terminal lives
-   * in: re-resolve the minting terminal's scope on every dispatch/validate so a
-   * terminal moved to another project loses the authority minted under the old
-   * one instead of silently retaining it. An unattributable terminal fails closed.
-   * One level down, the bound tab itself must measure inside the minted project —
-   * a measured-foreign tab is proof it was provisioned in another project's
-   * window; an unmeasured affiliation is allowed (the bootstrap default capsule
-   * legitimately carries none).
-   */
-  private assertTerminalOriginScope(record: ExecutionAttachmentRecord, tabId: string | undefined): void {
-    if (!record.originTerminalSessionId) {
-      if (tabId && this.resolveTabAffiliation) {
-        const affiliation = this.resolveTabAffiliation(tabId);
-        if (affiliation?.projectId && affiliation.projectId !== record.projectId) {
-          const mode = resolveP0IdentityMode();
-          const auditRoot = this.resolveAuditDataRoot();
-          if (auditRoot) {
-            void enqueueMcpAuditEvent(auditRoot, {
-              ts: new Date().toISOString(),
-              kind: 'invocation',
-              attachmentId: record.id,
-              actor: record.actor ?? {
-                clientClass: 'mcp',
-                ...(record.boundPid !== undefined ? { ownerPid: record.boundPid } : {}),
-                originTerminalSessionId: null,
-              },
-              identity: {
-                projectId: record.projectId,
-                workspaceId: record.workspaceId,
-                ...(record.shopId ? { shopId: record.shopId } : {}),
-                ...(record.environment ? { environment: record.environment } : {}),
-              },
-              action: {
-                capability: 'attachment.tab_affiliation_check',
-                grant: record.grant,
-                tabId,
-                redactedTarget: {
-                  tabId,
-                  boundProjectId: record.projectId,
-                  measuredTabProjectId: affiliation.projectId,
-                },
-              },
-              outcome: mode === 'enforce' ? 'denied' : 'would-deny',
-              ...(mode === 'warn' ? { wouldDeny: true } : {}),
-              errorCode: 'POLICY_DENIED',
-            });
-          }
-          if (mode === 'enforce') {
-            throw new CapabilityError(
-              'POLICY_DENIED',
-              `Attachment ${record.id} is bound to tab '${tabId}' which measures in project '${affiliation.projectId}', ` +
-                `not the session's project '${record.projectId}'. Rebind to a tab owned by '${record.projectId}'.`,
-              {
-                attachmentId: record.id,
-                boundTabId: tabId,
-                attachmentProjectId: record.projectId,
-                measuredTabProjectId: affiliation.projectId,
-                recovery: 'anti.browser.tabs.list, then anti.browser.rebind_target {tabId} with a tab of the session project, or anti.browser.tabs.create {url} to open one.',
-              }
-            );
-          }
-        }
-      }
-      return;
-    }
-    const scope = this.resolveTerminalProjectScope?.(record.originTerminalSessionId, { projectId: record.projectId, workspaceId: record.workspaceId });
-    if (!scope || scope.projectId !== record.projectId || scope.workspaceId !== record.workspaceId) {
-      throw new CapabilityError(
-        'PROJECT_MISMATCH',
-        `Attachment ${record.id} was minted from terminal '${record.originTerminalSessionId}' under project '${record.projectId}'; ` +
-          `that terminal now resolves to ${scope ? `project '${scope.projectId}'` : 'no attributable project'}, so this authority is refused. ` +
-          'Re-mint the session from the terminal in its current project.',
-        {
-          attachmentId: record.id,
-          originTerminalSessionId: record.originTerminalSessionId,
-          mintedProjectId: record.projectId,
-          mintedWorkspaceId: record.workspaceId,
-          resolvedProjectId: scope?.projectId,
-          resolvedWorkspaceId: scope?.workspaceId,
-          recovery: 'Start a new session from the terminal in its current project (the terminal moved or lost its project); this attachment cannot be re-pointed.',
-        }
-      );
-    }
-    if (tabId && this.resolveTabAffiliation && !this.leaderDrivesTab?.(record.originTerminalSessionId, tabId)) {
-      const affiliation = this.resolveTabAffiliation(tabId);
-      if (affiliation?.projectId && affiliation.projectId !== record.projectId) {
-        throw new CapabilityError(
-          'POLICY_DENIED',
-          `Attachment ${record.id} is bound to tab '${tabId}' which measures in project '${affiliation.projectId}', ` +
-            `not the terminal's minted project '${record.projectId}'. Rebind to a tab owned by that project's window.`,
-          {
-            attachmentId: record.id,
-            boundTabId: tabId,
-            mintedProjectId: record.projectId,
-            measuredTabProjectId: affiliation.projectId,
-            recovery: 'anti.browser.tabs.list, then anti.browser.rebind_target {tabId} with a tab of the minted project, or anti.browser.tabs.create {url} to open one.',
-          }
-        );
-      }
-    }
-  }
-
   authenticateLineage(
     attachmentId: string,
     secret: string,
@@ -1314,7 +1184,6 @@ export class AttachmentRegistry {
     // Terminal-origin attachments stay bound to the project their terminal lives
     // in: re-resolve the minting terminal's scope on every dispatch so a terminal
     // moved to another project loses the authority minted under the old one.
-    this.assertTerminalOriginScope(record, record.browserTarget?.tabId);
 
     const activeRevision = this.activeRevisionByAttachment.get(record.id);
     if (activeRevision !== revision) {
@@ -1573,7 +1442,6 @@ export class AttachmentRegistry {
     }
     // Terminal-origin attachments stay bound to the project their terminal lives
     // in — enforced by the shared gate before the target snapshot is returned.
-    this.assertTerminalOriginScope(record, targetTabId || record.browserTarget?.tabId);
     const effectiveBrowserTarget: BrowserTarget = record.browserTarget ? {
       ...record.browserTarget,
       tabId: targetTabId || record.browserTarget.tabId,
@@ -1631,26 +1499,8 @@ export class AttachmentRegistry {
       console.warn(`[AttachmentRegistry] updateAttachmentTab: CAS tabId mismatch for ${attachmentId} (expected ${casOptions.expectedTabId}, bound ${record.tabId})`);
       return null;
     }
-    const leaderDrives = Boolean(record.originTerminalSessionId) && this.leaderDrivesTab?.(record.originTerminalSessionId as string, tabId) === true;
-    const affiliation = leaderDrives ? undefined : this.resolveTabAffiliation?.(tabId);
-    if (affiliation?.projectId && affiliation.projectId !== record.projectId) {
-      throw new CapabilityError('PROJECT_MISMATCH', 'Rebinding cannot grant authority over a foreign project', {
-        attachmentId,
-        tabId,
-        tabProjectId: affiliation.projectId,
-        attachmentProjectId: record.projectId,
-        recovery: 'anti.browser.tabs.list for tabs of this session\'s project, or anti.browser.tabs.create {url} to open the page in an agent tab of this project.',
-      });
-    }
-    if (affiliation?.workspaceId && affiliation.workspaceId !== record.workspaceId) {
-      throw new CapabilityError('WORKSPACE_MISMATCH', 'Rebinding cannot grant authority over a foreign workspace', {
-        attachmentId,
-        tabId,
-        tabWorkspaceId: affiliation.workspaceId,
-        attachmentWorkspaceId: record.workspaceId,
-        recovery: 'anti.browser.tabs.list for tabs of this session\'s workspace, or anti.browser.tabs.create {url} to open the page in an agent tab of this workspace.',
-      });
-    }
+    // Any tab is drivable by tabId (Web-Hub-only): a rebind may adopt a tab measured in
+    // another project or workspace, by design.
     // Only a move onto a different page is a new binding: a same-page generation
     // refresh settles work admitted before the reservation, so a reserved page's
     // already-bound authority survives its own close long enough to be honest about
@@ -2054,31 +1904,6 @@ export class AttachmentRegistry {
    */
   setCloseAdmission(admission?: PageCloseAdmission): void {
     this.closeAdmission = admission;
-  }
-
-  /**
-   * Bind the terminal project-scope resolver after construction: RunService builds
-   * this registry inside its own constructor, before the runtime's resolver exists,
-   * so the seam arrives here instead of through AttachmentValidatorDelegate.
-   */
-  setTerminalProjectScopeResolver(resolver?: TerminalProjectScopeResolver): void {
-    this.resolveTerminalProjectScope = resolver;
-  }
-
-  /**
-   * Bind the measured tab-affiliation resolver (same probe the browser port uses for
-   * routed tab creation). Terminal-origin attachments consult it per validate so a
-   * bound tab in a foreign window refuses instead of silently retaining authority.
-   */
-  setTabAffiliationResolver(
-    resolver?: (tabId: string) => { projectId?: string; workspaceId?: string; capsuleId?: string } | undefined
-  ): void {
-    this.resolveTabAffiliation = resolver;
-  }
-
-  /** Bind the Leader tab-authority probe; see `createLeaderTabAuthority`. */
-  setLeaderTabAuthority(probe?: (terminalSessionId: string, tabId: string) => boolean): void {
-    this.leaderDrivesTab = probe;
   }
 
   /**

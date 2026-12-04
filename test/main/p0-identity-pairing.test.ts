@@ -492,58 +492,6 @@ describe('P0.1 ProjectShopBinding, pairing identity & external tab scope', () =>
     }
   });
 
-  it('checks external attachment tab affiliation in assertTerminalOriginScope (warn audits, enforce refuses POLICY_DENIED)', async () => {
-    const projectA = makeControlPlaneId('project');
-    const workspaceA = makeControlPlaneId('workspace');
-    const projectB = makeControlPlaneId('project');
-    const workspaceB = makeControlPlaneId('workspace');
-
-    const registry = new AttachmentRegistry(undefined, dataRoot);
-    registry.setTabAffiliationResolver((tabId) =>
-      tabId === 'tab-foreign' ? { projectId: projectB, workspaceId: workspaceB } : { projectId: projectA, workspaceId: workspaceA },
-    );
-
-    const lease = issueRuntimeLease(projectA, workspaceA, 3_600_000, 1);
-    const { record, launch } = await registry.issueAttachment(
-      makeControlPlaneId('run'),
-      makeControlPlaneId('attempt'),
-      projectA,
-      workspaceA,
-      {
-        backendId: 'mcp',
-        lease,
-        leaseToken: lease.token,
-        grant: 'write',
-        tabId: 'tab-foreign',
-        shopId: 'sapo:shop-a.mysapo.net',
-        environment: 'staging',
-        actor: { clientClass: 'mcp', actorId: 'orca_session_id:ext-1', originTerminalSessionId: null },
-      },
-    );
-    assert.equal(record.originTerminalSessionId, undefined);
-
-    // In warn mode: allowed through + audit would-deny
-    process.env.ANTIFAN_P0_IDENTITY_MODE = 'warn';
-    const warnAuth = registry.validateAttachment({
-      attachmentId: launch.attachmentId,
-      attachmentSecret: launch.secret,
-      invocationId: 'inv-warn-1',
-    });
-    assert.equal(warnAuth.projectId, projectA);
-    assert.equal(warnAuth.shopId, 'sapo:shop-a.mysapo.net');
-
-    // In enforce mode: refused POLICY_DENIED + audit denied
-    process.env.ANTIFAN_P0_IDENTITY_MODE = 'enforce';
-    assert.throws(
-      () => registry.validateLiveExecution(record, launch.authorityRevision, 'inv-enf-1'),
-      (err: unknown) => err instanceof CapabilityError && err.code === 'POLICY_DENIED',
-    );
-
-    const events = (await readAuditEvents(dataRoot)).filter((e) => e.kind === 'invocation');
-    assert.ok(events.some((e) => e.outcome === 'would-deny' && e.wouldDeny === true && e.errorCode === 'POLICY_DENIED'));
-    assert.ok(events.some((e) => e.outcome === 'denied' && e.errorCode === 'POLICY_DENIED'));
-  });
-
   it('shares a single ProjectShopBindingStore instance per file and keeps resolveWorkspaceForSession legacy-safe', async () => {
     const fileA = path.join(configDir, PROJECT_SHOP_BINDINGS_FILE);
     const fileAlt = path.join(configDir, '.', PROJECT_SHOP_BINDINGS_FILE);

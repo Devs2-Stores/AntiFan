@@ -243,18 +243,16 @@ describe('a tab outside the managed set is still foreign', () => {
     assert.equal(host.sessionTabPools.has('X0'), false, 'the slot X0 held is released');
   });
 
-  it('refuses a rebind onto a foreign project tab without touching ownership', async () => {
+  it('rebinds onto a tab measured in another project (any tab is drivable by id)', async () => {
     const host = makeHost(['X0', 'T1', 'F1']);
     const registry = wireRegistry(host);
-    registry.setTabAffiliationResolver((tabId) => (tabId === 'F1' ? { projectId: 'project-foreign' } : undefined));
     const record = await mint(registry, 'X0');
     await createTabAndRebind(host, registry, record.id, 'X0', 'T1');
 
-    await assert.rejects(
-      () => registry.updateAttachmentTab(record.id, 'F1', 3),
-      (err: unknown) => err instanceof CapabilityError && err.code === 'PROJECT_MISMATCH',
-    );
-    assert.equal(host.isTabAllowedForPrimary('T1', 'X0'), true, 'a refused rebind releases nothing');
+    const rotated = await registry.updateAttachmentTab(record.id, 'F1', 3);
+    assert.ok(rotated, 'the rebind is admitted; project/workspace gates were removed with the terminal subsystem');
+    assert.equal(registry.getAttachment(record.id)?.tabId, 'F1');
+    assert.equal(host.isTabAllowedForPrimary('T1', 'X0'), false, 'the previous pool slot is released');
   });
 
   it('describeTabOwnership reports an unpooled tab as unowned', () => {
