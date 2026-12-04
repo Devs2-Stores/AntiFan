@@ -248,27 +248,28 @@ describe('intake server hardening', () => {
     }
   });
 
-  it('prune never closes a project that still owns a live Web hub', async () => {
+  it('prune sleeps a busy project first, then closes it like any other dropped row', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-intake-busy-'));
     try {
       const registry = new ProjectRegistry();
-      let busyId = '';
+      const slept: string[] = [];
       const server = new ProjectIntakeServer({
         registry,
         dataRoot: path.join(tmpDir, 'data'),
         port: 0,
-        isProjectBusy: (projectId) => projectId === busyId,
+        onProjectSleep: (projectId) => { slept.push(projectId); },
       });
       const busyPath = path.join(tmpDir, 'busy');
       const idlePath = path.join(tmpDir, 'idle');
       fs.mkdirSync(busyPath);
       fs.mkdirSync(idlePath);
       const busy = server.openProject({ name: 'Busy', path: busyPath });
-      busyId = busy.project.id;
       const idle = server.openProject({ name: 'Idle', path: idlePath });
       const result = server.pruneProjects([]);
-      assert.deepEqual(result.closed, [idle.project.id]);
-      assert.equal(registry.getProject(busy.project.id).state, 'open');
+      assert.deepEqual(result.closed.sort(), [busy.project.id, idle.project.id].sort());
+      assert.deepEqual(slept.sort(), [busy.project.id, idle.project.id].sort());
+      assert.equal(registry.getProject(busy.project.id).state, 'closed');
+      assert.equal(registry.getProject(idle.project.id).state, 'closed');
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

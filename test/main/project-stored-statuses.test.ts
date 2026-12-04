@@ -76,4 +76,10 @@ describe('Project stored statuses', () => {
     assert.strictEqual(byId.get(P_OK)?.color, undefined, 'a bare row invented a colour');
     projectRegistry.setProjectAppearance(P_GONE_OPEN, { color: null, starred: false });
   });
+
+  it('drops a live window whose registry row closed: Orca removed the project', () => {
+    projectRegistry.closeProject(P_GONE_LIVE);
+    const ids = projectStoredStatuses().map((row) => row.projectId);
+    assert.ok(!ids.includes(P_GONE_LIVE), 'a closed row resurrected through its still-live window');
+  });
 });

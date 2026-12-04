@@ -35,8 +35,13 @@ export interface IntakeServerOptions {
    * comes back on the next boot. True = the claim behind the row was withdrawn.
    */
   readonly onProjectPruned?: (projectId: string, workspacePaths: readonly string[]) => boolean;
-  /** True while the project still owns a live Web hub/shell; prune must not orphan its tabs. */
-  readonly isProjectBusy?: (projectId: string) => boolean;
+  /**
+   * Asked to sleep a project's tabs right before its row closes (Orca closed it, prune dropped
+   * it). Fire-and-forget: the close must not wait on renderer unload probes. A live Web hub is
+   * no longer a veto — its tabs sleep first and keep their placeholders, so the close orphans
+   * nothing.
+   */
+  readonly onProjectSleep?: (projectId: string) => void | Promise<void>;
   readonly port?: number;
   readonly host?: string;
   readonly log?: (message: string) => void;
@@ -93,7 +98,7 @@ export class ProjectIntakeServer {
   private readonly onChange: ((change: IntakeChange) => void) | undefined;
   private readonly onOpenTab: ((project: ProjectRecord, workspace: WorkspaceRecord) => boolean | Promise<boolean>) | undefined;
   private readonly onProjectPruned: ((projectId: string, workspacePaths: readonly string[]) => boolean) | undefined;
-  private readonly isProjectBusy: ((projectId: string) => boolean) | undefined;
+  private readonly onProjectSleep: ((projectId: string) => void | Promise<void>) | undefined;
   private readonly requestedPort: number;
   private readonly host: string;
   private readonly log: (message: string) => void;
@@ -106,7 +111,7 @@ export class ProjectIntakeServer {
     this.onChange = options.onChange;
     this.onOpenTab = options.onOpenTab;
     this.onProjectPruned = options.onProjectPruned;
-    this.isProjectBusy = options.isProjectBusy;
+    this.onProjectSleep = options.onProjectSleep;
     this.requestedPort = options.port ?? DEFAULT_PORT;
     this.host = options.host ?? '127.0.0.1';
     this.log = options.log ?? (() => {});
@@ -210,6 +215,7 @@ export class ProjectIntakeServer {
       return false;
     }
     if (project.state === 'closed') return false;
+    this.requestProjectSleep(projectId);
     this.registry.closeProject(projectId);
     this.onChange?.({ kind: 'project-closed', projectId });
     this.log(`intake: closed ${projectId}`);
@@ -232,7 +238,7 @@ export class ProjectIntakeServer {
       // The control-plane lease identity is not a sidebar project; closing it would detach the
       // default workspace every unbound capability resolves through.
       if (project.state !== 'open' || keep.has(project.id) || project.id === CONTROL_PLANE_DEFAULT_PROJECT_ID) continue;
-      if (this.isProjectBusy?.(project.id)) continue;
+      this.requestProjectSleep(project.id);
       // Closing detaches the workspaces, so the folders must be read before the close.
       const workspacePaths = this.registry.listWorkspaces(project.id).map((workspace) => workspace.rootPath);
       try {
@@ -255,6 +261,15 @@ export class ProjectIntakeServer {
     for (const projectId of closed) this.onChange?.({ kind: 'project-closed', projectId });
     this.log(`intake: pruned ${closed.length} project(s); affiliations cleared ${affiliationCleared}, kept ${affiliationKept.length}`);
     return { closed, kept: keep.size, affiliationCleared, affiliationKept };
+  }
+
+  private requestProjectSleep(projectId: string): void {
+    if (!this.onProjectSleep) return;
+    try {
+      void this.onProjectSleep(projectId);
+    } catch (err) {
+      this.log(`intake: sleep request failed for ${projectId}: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   list(): Array<{ project: ProjectRecord; workspaces: WorkspaceRecord[] }> {

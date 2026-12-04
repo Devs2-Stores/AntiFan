@@ -1047,43 +1047,53 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
     termSelect.style.cssText = 'flex:1;min-width:0;background:rgba(2,6,23,0.8);color:#38bdf8;border:1px solid rgba(56,189,248,0.25);border-radius:5px;padding:3px 6px;font-size:11px;font-weight:500;outline:none;cursor:pointer;text-overflow:ellipsis;';
 
     let hasSendTarget = false;
-    if (termContext.sessions && termContext.sessions.length > 0) {
-      const targetMenu = buildAnnotationTargetMenu(termContext.sessions, rememberedSessionId, termContext.selectedSessionId);
-      const preferredSessionId = targetMenu.selectedValue;
-      hasSendTarget = targetMenu.deliverableCount > 0;
-
-      const appendItem = (host, item) => {
-        const opt = document.createElement('option');
-        opt.value = item.value;
-        opt.selected = item.selected;
-        if (item.disabled) opt.disabled = true;
-        opt.textContent = item.label;
-        host.appendChild(opt);
-      };
-      targetMenu.options.forEach((item) => appendItem(termSelect, item));
-      targetMenu.groups.forEach((group) => {
-        const optgroup = document.createElement('optgroup');
-        optgroup.label = group.label;
-        group.options.forEach((item) => appendItem(optgroup, item));
-        termSelect.appendChild(optgroup);
-      });
-      termSelect.value = preferredSessionId;
-      termContext.annotationSessionId = preferredSessionId;
-      termSelect.addEventListener('change', () => {
-        const selectedSessionId = termSelect.value;
-        termContext.annotationSessionId = selectedSessionId;
-        window.__antifanTerminalContext = window.__antifanTerminalContext || {};
-        window.__antifanTerminalContext.annotationSessionId = selectedSessionId;
-      });
-    } else {
-      // Zero base sessions in this window's scope: name the real state instead
-      // of promising an "Active" terminal that does not exist — a send from
-      // here resolves nothing and would silently drop the pick.
+    const appendItem = (host, item) => {
       const opt = document.createElement('option');
-      opt.value = '';
-      opt.textContent = 'Không có terminal — mở một terminal trước';
-      termSelect.appendChild(opt);
-    }
+      opt.value = item.value;
+      opt.selected = item.selected;
+      if (item.disabled) opt.disabled = true;
+      opt.textContent = item.label;
+      host.appendChild(opt);
+    };
+    // Orca rows land asynchronously (CLI round-trip); rebuild the open select
+    // whenever the host re-injects the context so a pick never sees a stale menu.
+    const renderTermOptions = () => {
+      const ctxNow = window.__antifanTerminalContext || { sessions: [], selectedSessionId: '' };
+      const remembered = typeof ctxNow.annotationSessionId === 'string' && ctxNow.annotationSessionId
+        ? ctxNow.annotationSessionId
+        : rememberedSessionId;
+      termSelect.innerHTML = '';
+      hasSendTarget = false;
+      if (ctxNow.sessions && ctxNow.sessions.length > 0) {
+        const targetMenu = buildAnnotationTargetMenu(ctxNow.sessions, remembered, ctxNow.selectedSessionId);
+        hasSendTarget = targetMenu.deliverableCount > 0;
+        targetMenu.options.forEach((item) => appendItem(termSelect, item));
+        targetMenu.groups.forEach((group) => {
+          const optgroup = document.createElement('optgroup');
+          optgroup.label = group.label;
+          group.options.forEach((item) => appendItem(optgroup, item));
+          termSelect.appendChild(optgroup);
+        });
+        termSelect.value = targetMenu.selectedValue;
+        ctxNow.annotationSessionId = targetMenu.selectedValue;
+      } else {
+        // Zero base sessions in this window's scope: name the real state instead
+        // of promising an "Active" terminal that does not exist — a send from
+        // here resolves nothing and would silently drop the pick.
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = 'Không có terminal — mở một terminal trước';
+        termSelect.appendChild(opt);
+      }
+      return hasSendTarget;
+    };
+    renderTermOptions();
+    termSelect.addEventListener('change', () => {
+      const selectedSessionId = termSelect.value;
+      termContext.annotationSessionId = selectedSessionId;
+      window.__antifanTerminalContext = window.__antifanTerminalContext || {};
+      window.__antifanTerminalContext.annotationSessionId = selectedSessionId;
+    });
 
     termRow.appendChild(termLabel);
     termRow.appendChild(termSelect);
@@ -1656,14 +1666,22 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
     if (sendBtn) {
       // No live target means every send resolves to the same silent dispatch
       // skip — disable the affordance instead of letting it pretend to connect.
-      if (!hasSendTarget) {
-        sendBtn.disabled = true;
-        sendBtn.style.opacity = '0.45';
-        sendBtn.style.cursor = 'not-allowed';
-        sendBtn.title = 'Không có terminal đang chạy để gửi — đánh thức terminal 💤 hoặc mở terminal mới, rồi thử lại';
-        statusMsg.textContent = 'Không có terminal đang chạy. Đánh thức terminal 💤 (nhấp vào tab) hoặc mở terminal mới — hoặc dùng Copy Prompt.';
-        statusMsg.style.display = 'block';
-      }
+      const refreshSendAffordance = () => {
+        const ok = renderTermOptions();
+        sendBtn.disabled = !ok;
+        sendBtn.style.opacity = ok ? '' : '0.45';
+        sendBtn.style.cursor = ok ? '' : 'not-allowed';
+        sendBtn.title = ok ? '' : 'Không có terminal đang chạy để gửi — đánh thức terminal 💤 hoặc mở terminal mới, rồi thử lại';
+        statusMsg.textContent = ok ? '' : 'Không có terminal đang chạy. Đánh thức terminal 💤 (nhấp vào tab) hoặc mở terminal mới — hoặc dùng Copy Prompt.';
+        statusMsg.style.display = ok ? 'none' : 'block';
+      };
+      refreshSendAffordance();
+      window.addEventListener('antifan-terminal-context-changed', refreshSendAffordance);
+      const previousCleanupSendAffordance = cleanupModalListeners;
+      cleanupModalListeners = () => {
+        previousCleanupSendAffordance();
+        window.removeEventListener('antifan-terminal-context-changed', refreshSendAffordance);
+      };
       sendBtn.onclick = (ev) => {
         if (ev) {
           ev.preventDefault();

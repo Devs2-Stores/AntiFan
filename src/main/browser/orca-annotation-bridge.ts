@@ -69,7 +69,7 @@ const worktreePathFromId = (wtId?: string): string => {
 };
 
 const defaultRunner: OrcaCliRunner = (cmd, args) => new Promise((resolve) => {
-  execFile(cmd, [...args], { windowsHide: true, timeout: 8000, maxBuffer: 2 * 1024 * 1024 }, (err, stdout, stderr) => {
+  execFile(cmd, [...args], { windowsHide: true, timeout: 30000, maxBuffer: 2 * 1024 * 1024 }, (err, stdout, stderr) => {
     if (err) {
       const e = err as NodeJS.ErrnoException & { code?: string | number };
       resolve({ exitCode: typeof e.code === 'number' ? e.code : null, stdout: String(stdout ?? ''), stderr: String(stderr ?? ''), errorCode: typeof e.code === 'string' ? e.code : undefined, errorMessage: err.message });

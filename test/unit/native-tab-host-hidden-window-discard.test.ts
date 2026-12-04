@@ -100,3 +100,41 @@ describe('hidden window discard', () => {
     assert.equal(restored.tabs.get('new-tab').createdByTerminalId, 'terminal-42');
   });
 });
+
+describe('sleepProjectTabs', () => {
+  function hostWithProjects() {
+    const host: any = Object.create(NativeTabHost.prototype);
+    host.isDisposed = false;
+    const a: any = tab('a', Date.now());
+    a.projectId = 'project-x';
+    const b: any = tab('b', Date.now());
+    b.projectId = 'project-x';
+    const other: any = tab('other', Date.now());
+    other.projectId = 'project-y';
+    const shared: any = tab('shared', Date.now());
+    host.tabs = new Map([['a', a], ['b', b], ['other', other], ['shared', shared]]);
+    host.calls = [] as Array<[string, unknown]>;
+    host.hibernateTab = async (id: string, options?: unknown) => {
+      host.calls.push([id, options]);
+      return id !== 'b';
+    };
+    return host;
+  }
+
+  it('sleeps only the closed project tabs, forcing past idleness but keeping guards', async () => {
+    const host = hostWithProjects();
+    assert.equal(await host.sleepProjectTabs('project-x'), 1);
+    assert.deepEqual(host.calls.map(([id]: [string]) => id), ['a', 'b']);
+    for (const [, options] of host.calls) {
+      assert.deepEqual(options, { skipIdleCheck: true });
+    }
+  });
+
+  it('refuses an empty id and a disposed host without touching tabs', async () => {
+    const host = hostWithProjects();
+    assert.equal(await host.sleepProjectTabs('  '), 0);
+    host.isDisposed = true;
+    assert.equal(await host.sleepProjectTabs('project-x'), 0);
+    assert.equal(host.calls.length, 0);
+  });
+});

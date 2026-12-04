@@ -2987,12 +2987,23 @@ function activationFailureCode(reason: TabSearchActivationFailure, tabId: string
  * A closed record and an id nothing describes are both left out, because either one would be
  * refused by the open below and a button that cannot work is worse than no button.
  */
+/**
+ * Live project windows whose registry row is still open. A window whose row closed (Orca
+ * removed the project, intake pruned it) is a ghost: its tabs were slept on close and its
+ * sidebar row must disappear with the row, so a live shell alone no longer resurrects it.
+ * An id the registry never held keeps its window (boot identity).
+ */
+function liveProjectIdsWithOpenRows(): string[] {
+  const stateById = new Map(listRegisteredProjects().map((project) => [project.id, project.state]));
+  return liveProjectShells()
+    .map((shell) => (shell.owner.kind === 'project' ? shell.owner.projectId : ''))
+    .filter((projectId) => projectId.length > 0 && (stateById.get(projectId) || 'open') === 'open');
+}
+
 function projectOpenCandidates(): ProjectOpenCandidate[] {
   // A project is offered when the registry holds it open or one of its windows is live. The
   // control plane's default lease is neither a window nor a project and is never offered.
-  const liveProjectIds = liveProjectShells()
-    .map((shell) => (shell.owner.kind === 'project' ? shell.owner.projectId : ''))
-    .filter((projectId) => projectId.length > 0);
+  const liveProjectIds = liveProjectIdsWithOpenRows();
   return collectProjectOpenCandidates({
     registryProjects: listRegisteredProjects(),
     knownProjectIds: liveProjectIds,
@@ -3105,7 +3116,7 @@ export function projectStoredStatuses(): ProjectStoredStatus[] {
   // A closed record is a project the user removed: every action on it answers
   // UNKNOWN_PROJECT, so listing it would paint a section nothing can act on.
   const ids = new Set<string>(registryProjects.filter((project) => project.state === 'open').map((project) => project.id));
-  for (const id of liveWindowProjectIds) ids.add(id);
+  for (const id of liveProjectIdsWithOpenRows()) ids.add(id);
   const liveSessionProjectIds = new Set<string>();
   const registeredProjects = new Map(registryProjects.map((project) => [project.id, project]));
   const stored = Array.from(ids).map((id) => {
@@ -3178,8 +3189,9 @@ function startProjectIntake(): void {
     },
     onOpenTab: (project, workspace) => openWorkspaceWebTab(project, workspace),
     onProjectPruned: (projectId, workspacePaths) => clearCapsuleAffiliationForProject(projectId, workspacePaths),
-    isProjectBusy: (projectId) => Boolean(liveShellFor(ownerKey({ kind: 'project', projectId })))
-      || dockIntent.isWanted(projectId) || dockStore().isDocked(projectId),
+    onProjectSleep: (projectId) => {
+      void hostForOwnerKey(ownerKey({ kind: 'project', projectId }))?.sleepProjectTabs(projectId);
+    },
     log: (message) => console.warn(`[project-intake] ${message}`),
   });
   projectIntakeServer = server;

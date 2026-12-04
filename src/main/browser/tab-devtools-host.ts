@@ -850,7 +850,7 @@ export class TabDevToolsHost {
       wc.executeJavaScript(`${termContextScript}\n${ELEMENT_PICKER_SCRIPT}`).catch(() => {});
       this.attachInspectPickListener(activeTabId, wc, paneId, currentGeneration);
     }
-    void this.refreshOrcaAnnotationRows(activeTabId, activeSessionId || undefined);
+    void this.refreshOrcaAnnotationRows(activeTabId, this.ctx.resolveAnnotationWorkspace(tabSessionId, this.ctx.getTabUrl?.(activeTabId)) || undefined);
     this.ctx.broadcastState();
   }
 
@@ -885,6 +885,7 @@ export class TabDevToolsHost {
       if (!ctx) return;
       const local = (ctx.sessions || []).filter((row) => !${isOrcaAnnotationTargetId.toString()}(row && row.id));
       ctx.sessions = local.concat(${JSON.stringify(rows)});
+      try { window.dispatchEvent(new CustomEvent('antifan-terminal-context-changed')); } catch {}
     })();`;
     const panes = [target.view?.webContents, target.state.splitMode ? target.mobileView?.webContents : null];
     for (const wc of panes) {

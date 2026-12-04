@@ -11056,6 +11056,24 @@ export class NativeTabHost extends EventEmitter {
   }
 
   /**
+   * Sleep every discardable tab stamped for a project that is going away (Orca closed it,
+   * intake pruned it). Idleness is not a condition here — the project's owner is gone — but
+   * every hibernation guard still applies: agent-locked, pinned, playing, dirty-form and
+   * password-gate tabs stay awake, and each keeps its placeholder row so a later reopen
+   * restores URL/scroll instead of a blank tab. Returns how many tabs actually slept.
+   */
+  public async sleepProjectTabs(projectId: string): Promise<number> {
+    const id = typeof projectId === 'string' ? projectId.trim() : '';
+    if (!id || this.isDisposed) return 0;
+    let slept = 0;
+    for (const [tabId, tab] of [...this.tabs.entries()]) {
+      if (tab.projectId !== id) continue;
+      if (await this.hibernateTab(tabId, { skipIdleCheck: true })) slept++;
+    }
+    return slept;
+  }
+
+  /**
    * Snapshot the tab's URL/title/favicon/scroll, then destroy the desktop
    * WebContentsView (and `mobileView` in split mode) via an unload-aware close.
    * The record and id stay in `this.tabs`; `state.hibernated` marks the strip.
