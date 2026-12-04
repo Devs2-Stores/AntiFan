@@ -1927,6 +1927,17 @@ function applyWebState(state) {
     selectWebForProject(state.select);
     return;
   }
+
+  if (!webSelectedProjectId && state.projects) {
+    // The one-shot `select` is consumed on first delivery, so after a shell reload (Ctrl+Alt+R)
+    // the state answer no longer carries it: without this the docked browser stays visible while
+    // is-web-shown is never re-applied and the slot rect is never re-pushed.
+    const docked = Object.entries(state.projects).find(([, info]) => info && info.docked && info.live);
+    if (docked) {
+      selectWebForProject(docked[0]);
+      return;
+    }
+  }
   renderTabs();
 }
 
