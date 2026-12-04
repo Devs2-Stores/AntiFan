@@ -408,10 +408,28 @@ body.is-web-shown .standalone header .header-actions > :not(#btnRestartApp) {
 }
 
 /* Chromium-first Web mode: the brand stays in the sidebar's first row, the restart control
-   stays beside it, and the browser chrome sits flush under the window title bar. */
+   stays beside it, and the browser chrome sits flush under the window title bar. The dock slot
+   now spans the header row and the native browser paints over it, so the header's right-hand
+   column is covered: the restart control moves into the sidebar's own header cell, at the end of
+   the brand row, and the wordmark gives up the room it needs so the two never overlap. */
 @media (min-width: 640px) {
   body.is-web-shown .standalone.tabs-sidebar > #terminal {
     grid-row: 1 / span 2;
+  }
+
+  body.is-web-shown .standalone.tabs-sidebar > header > .header-actions {
+    grid-column: 1;
+    justify-self: end;
+    padding-left: 0;
+  }
+
+  body.is-web-shown .standalone.tabs-sidebar > header > .heading {
+    padding-right: 34px;
+  }
+
+  body.is-web-shown .standalone.tabs-sidebar > header .brand-version {
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 }
 
