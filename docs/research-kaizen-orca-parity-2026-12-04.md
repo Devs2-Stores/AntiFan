@@ -46,6 +46,15 @@ Integrated-state verification after the last edit: temp-outDir compile clean + 3
 - Orca parity gaps that remain absence-verified only: automation write/trigger tools, Leader ask/reply + broadcast + approval gates as MCP tools, Gmail/Drive connectors, native-GUI computer-use (Orca has these; AntiFan positioning is the evidence machine — adopt-or-skip is a product decision, not a defect).
 - `project.list` called by the plugin without a declared `project:read` capability — no evidence such a key exists in the manifest schema; host currently grants it.
 
-## Sidebar declutter (in flight)
+## Sidebar declutter — delivered
 
-Owner 04/12/2026: "Project tôi đã quản lý trong Orca rồi mà, tập trung quản lý WebHub Chromium thôi." Dispatched as an Orca antigravity (agy) worker, gemini-4-neon/high, spec at `E:/Work/scratch/kaizen-041204/sidebar-spec.md`: idle parent-folder groups default-collapsed (live groups stay expanded), empty groups hidden, dedupe double-rendered projects, quieter collapsed labels, state persisted, renderer-only if possible. Outcome pending — will be appended here.
+Worker analysis settled the data model: the colored-dot top rows are NOT capsules — they are promoted LIVE projects, and idle projects group below by parent folder. The same project could render twice (promoted row + idle path-group row) when a live top entry and its Orca-mirror entry shared a workspace path.
+
+Shipped in `83dcce35b8` + `e583cc43af` (worker: Orca antigravity/agy, gemini-4-neon high; diff reviewed, verification rerun in orchestrator):
+- Idle parent-folder groups render collapsed by default; expand/collapse persists per group in `localStorage:antifan:expandedParentGroups`.
+- Groups containing any LIVE project/workspace stay expanded regardless.
+- Empty groups render nothing; idle duplicates of promoted projects are dropped from path groups (dedupe by projectId + normalized path).
+- Collapsed headers render quieter (CSS class only — markup/ids preserved for the test suite).
+- Verification: temp compile clean; `node --test` all 17 renderer suites 144/144 (includes the wave-1 regression fix `1152c73055`: `onOpenTabSearch` stub missing in the close-refusal harness — a hole in wave-1 verification, found by the worker's baseline run).
+
+Live visual confirmation pending owner reload (copy-static + Ctrl+Alt+R), same constraint as the rest of the renderer work.
