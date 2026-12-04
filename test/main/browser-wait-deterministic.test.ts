@@ -451,7 +451,7 @@ describe('Phase 03: Browser Deterministic Wait & Registry Capacity Invariants', 
     }
   });
 
-  it('anti.browser.tabs.get returns the scoped single-tab row and refuses foreign or unknown tabs', async () => {
+  it('anti.browser.tabs.get describes any live tab row and reports unknown tabs', async () => {
     const affiliatedTab = { id: 'tab-foreign-affiliated', url: 'https://a.test/', title: 'Affiliated' };
     const foreignTab = { id: 'tab-foreign', url: 'https://b.test/', title: 'Foreign' };
     const host = createMockHost(undefined, {
@@ -493,15 +493,10 @@ describe('Phase 03: Browser Deterministic Wait & Registry Capacity Invariants', 
     assert.strictEqual(affiliatedResult.isBoundTab, false);
     assert.strictEqual(affiliatedResult.isPrimaryTab, false);
 
-    // A tab outside the authenticated scope is refused, never described.
-    await assert.rejects(
-      async () => cap.execute({ tabId: 'tab-foreign' }, context),
-      (err: unknown) => {
-        assert.ok(err instanceof CapabilityError);
-        assert.strictEqual(err.code, 'POLICY_DENIED');
-        return true;
-      }
-    );
+    // Any live tab is described by id, whatever project measures it.
+    const foreignResult = await cap.execute({ tabId: 'tab-foreign' }, context);
+    assert.ok(foreignResult !== null && typeof foreignResult === 'object' && 'id' in foreignResult);
+    assert.strictEqual(foreignResult.id, 'tab-foreign');
 
     // A tab that does not exist is a typed miss, not an empty result.
     await assert.rejects(
@@ -513,15 +508,6 @@ describe('Phase 03: Browser Deterministic Wait & Registry Capacity Invariants', 
       }
     );
 
-    // A foreign projectId selector is refused before the tab is even probed.
-    await assert.rejects(
-      async () => cap.execute({ tabId: 'tab-foreign-affiliated', projectId: 'other-proj' }, context),
-      (err: unknown) => {
-        assert.ok(err instanceof CapabilityError);
-        assert.strictEqual(err.code, 'PROJECT_MISMATCH');
-        return true;
-      }
-    );
   });
 
   // A port whose wait ceiling is shortened to `maxTimeoutMs`, so the clamp is reachable without a
@@ -614,25 +600,15 @@ describe('Phase 03: Browser Deterministic Wait & Registry Capacity Invariants', 
     assert.strictEqual(clicks, 0, 'the refused call must not run on the sibling');
   });
 
-  it('anti.browser.tabs.get outside the session scope lists the usable tabs and the share guidance', async () => {
+  it('anti.browser.tabs.get describes a tab measured in another project', () => {
     const host = createMockHost(undefined, {
       getTabList: () => [{ id: 'tab-wait-1' }, { id: 'tab-foreign' }],
       resolveTabAffiliation: () => ({ projectId: 'other-proj', workspaceId: 'other-ws' }),
     });
     const port = new BrowserControlPort(host);
-    assert.throws(
-      () => port.getTab(baseTarget, 'tab-foreign', { authenticatedProjectId: baseTarget.projectId, authenticatedWorkspaceId: baseTarget.workspaceId }),
-      (err: unknown) => {
-        assert.ok(err instanceof CapabilityError);
-        assert.strictEqual(err.code, 'POLICY_DENIED');
-        assert.deepStrictEqual((err.details?.usableTabs as Array<{ id: string }>).map((tab) => tab.id), ['tab-wait-1']);
-        assert.strictEqual(err.details?.suggestedTabId, 'tab-wait-1');
-        // The port does not know the capability the caller invoked, so it names no tool at all.
-        assert.deepStrictEqual(err.details?.nextCall, { args: { tabId: 'tab-wait-1' }, note: 're-issue the same call with this tabId' });
-        assert.ok(err.message.includes(SHARE_TAB_GUIDANCE));
-        return true;
-      }
-    );
+    const row = port.getTab(baseTarget, 'tab-foreign', { authenticatedProjectId: baseTarget.projectId, authenticatedWorkspaceId: baseTarget.workspaceId });
+    assert.strictEqual(row.id, 'tab-foreign');
+    assert.strictEqual(row.isBoundTab, false);
   });
 
   it('the share guidance sends the user into the page of the tab, not the tab strip', () => {

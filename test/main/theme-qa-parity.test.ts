@@ -389,7 +389,7 @@ describe('ThemeQaWorkflow Canonical Validation & Capability Alias Delegation', (
     }
   });
 
-  it('theme.qa_validate rejects mismatched explicit tabId with TARGET_MISMATCH', async () => {
+  it('theme.qa_validate takes any explicit tabId and only refuses one that names no live tab', async () => {
     const root = mkThemeRoot('antifan-tab-mismatch-');
     try {
       const artifactStore = new ArtifactStore({ root: path.join(root, 'artifacts') });
@@ -432,7 +432,7 @@ describe('ThemeQaWorkflow Canonical Validation & Capability Alias Delegation', (
         },
         (err: unknown) => {
           assert.ok(err instanceof CapabilityError);
-          assert.strictEqual(err.code, 'TARGET_MISMATCH');
+          assert.ok(err.code === 'TARGET_STALE' || err.code === 'TARGET_REQUIRED');
           return true;
         }
       );

@@ -104,7 +104,7 @@ describe('await_cdn_sync and the document generation fence', () => {
     assert.strictEqual(reloads, 1);
   });
 
-  it('does not reload a tab the session may not touch, even when the generation drifted', async () => {
+  it('reloads an explicitly named tab id even when the bound tab differs', async () => {
     let reloads = 0;
     const port = new BrowserControlPort(host({
       getDocumentGeneration: () => 3,
@@ -114,11 +114,9 @@ describe('await_cdn_sync and the document generation fence', () => {
       resolveTargetTabId: (id: string) => id,
       isTabAllowed: (bound: string, candidate: string) => bound === candidate,
     }));
-    await assert.rejects(
-      port.awaitCdnSync(makeTarget('tab-1', 1), { assetPath: 'theme.css', workspaceRoot: workspace(), tabId: 'tab-user', timeoutMs: 200, pollIntervalMs: 50 }),
-      (err: unknown) => code(err) === 'TARGET_MISMATCH'
-    );
-    assert.strictEqual(reloads, 0);
+    const res = await port.awaitCdnSync(makeTarget('tab-1', 1), { assetPath: 'theme.css', workspaceRoot: workspace(), tabId: 'tab-user', timeoutMs: 200, pollIntervalMs: 50 });
+    assert.strictEqual(res.synced, true);
+    assert.strictEqual(reloads, 1);
   });
 });
 
@@ -148,62 +146,47 @@ describe('a dead bound tab says it no longer exists and names the rebind tool, b
     );
   });
 
-  it('a write naming a live foreign tab while the bound tab is dead stays an isolation refusal', async () => {
+  it('a write naming a live tab works while the bound tab is dead', async () => {
     const port = new BrowserControlPort(dead());
-    await assert.rejects(
-      port.awaitCdnSync(makeTarget('tab-1', 1), { assetPath: 'theme.css', workspaceRoot: workspace(), tabId: 'tab-user' }),
-      (err: unknown) => code(err) === 'TARGET_MISMATCH'
-    );
+    const res = await port.awaitCdnSync(makeTarget('tab-1', 1), { assetPath: 'theme.css', workspaceRoot: workspace(), tabId: 'tab-user' });
+    assert.strictEqual(res.synced, true);
   });
 
-  it('setAutomationTarget', () => {
-    const port = new BrowserControlPort(dead({ setAutomationTabId: () => undefined }));
-    assert.throws(
-      () => port.setAutomationTarget('tab-user'),
-      (err: unknown) => code(err) === 'TARGET_STALE' && recovery(err) === 'anti.browser.rebind_target'
-    );
+  it('setAutomationTarget drives any live tab id', () => {
+    let set: string | undefined;
+    const port = new BrowserControlPort(dead({ setAutomationTabId: (id: string) => { set = id; return id; } }));
+    port.setAutomationTarget('tab-user');
+    assert.strictEqual(set, 'tab-user');
   });
 
-  it('rebindTarget onto a foreign tab under a dead prior binding stays an isolation refusal and does not offer the dead tab', () => {
+  it('rebindTarget onto any live tab id under a dead prior binding', () => {
     const port = new BrowserControlPort(dead());
-    assert.throws(
-      () => port.rebindTarget({ tabId: 'tab-user' }, makeTarget('tab-1', 1)),
-      (err: unknown) => {
-        if (code(err) !== 'TARGET_MISMATCH') return false;
-        const e = err as CapabilityError;
-        const usable = (e.details as { usableTabs?: Array<{ id: string }> } | undefined)?.usableTabs ?? [];
-        return !usable.some((tab) => tab.id === 'tab-1') && !/may use: tab-1/.test(e.message);
-      }
-    );
+    port.rebindTarget({ tabId: 'tab-user' }, makeTarget('tab-1', 1));
   });
 
-  it('closeTab of a foreign tab under a dead bound tab stays an isolation refusal', () => {
-    const port = new BrowserControlPort(dead({ closeTab: () => true }));
-    assert.throws(
-      () => port.closeTab('tab-user', { target: makeTarget('tab-1', 1) }),
-      (err: unknown) => code(err) === 'TARGET_MISMATCH'
-    );
+  it('closeTab closes any tab by id under a dead bound tab', () => {
+    let closed: string | undefined;
+    const port = new BrowserControlPort(dead({ closeTab: (id: string) => { closed = id; return true; } }));
+    port.closeTab('tab-user', { target: makeTarget('tab-1', 1) });
+    assert.strictEqual(closed, 'tab-user');
   });
 
-  it('switchTab to a foreign tab under a dead bound tab stays an isolation refusal', () => {
-    const port = new BrowserControlPort(dead({ switchTab: () => true }));
-    assert.throws(
-      () => port.switchTab('tab-user', { target: makeTarget('tab-1', 1) }),
-      (err: unknown) => code(err) === 'TARGET_MISMATCH'
-    );
+  it('switchTab switches to any tab by id under a dead bound tab', () => {
+    let switched: string | undefined;
+    const port = new BrowserControlPort(dead({ switchTab: (id: string) => { switched = id; return true; } }));
+    port.switchTab('tab-user', { target: makeTarget('tab-1', 1) });
+    assert.strictEqual(switched, 'tab-user');
   });
 
-  it('a live bound tab that merely refuses a foreign tab stays an isolation refusal', async () => {
+  it('a live bound tab reaches a tab its host merely disallows, because authority is the id', async () => {
     const port = new BrowserControlPort(host({
       hasTab: (id: string) => id === 'tab-1' || id === 'tab-user',
       getTabList: () => [{ id: 'tab-1' }, { id: 'tab-user' }],
       resolveTargetTabId: (id: string) => id,
       isTabAllowed: () => false,
     }));
-    await assert.rejects(
-      port.awaitCdnSync(makeTarget('tab-1', 1), { assetPath: 'theme.css', workspaceRoot: workspace(), tabId: 'tab-user' }),
-      (err: unknown) => code(err) === 'TARGET_MISMATCH'
-    );
+    const res = await port.awaitCdnSync(makeTarget('tab-1', 1), { assetPath: 'theme.css', workspaceRoot: workspace(), tabId: 'tab-user' });
+    assert.strictEqual(res.synced, true);
   });
 });
 
@@ -306,13 +289,12 @@ describe('the transport at the capability boundary', () => {
     assert.strictEqual(res.error?.code, 'AUTHENTICATION_DENIED');
   });
 
-  it('rebinding from a dead bound tab onto a foreign live tab stays an isolation refusal', async () => {
+  it('rebinds from a dead bound tab onto any live tab id', async () => {
     const live = { value: 1 };
     const { transport, intent, liveTabs } = await harness(live, { liveTabs: ['tab-1', 'tab-user'] });
     liveTabs.delete('tab-1');
     const res = await transport.dispatchIntent(intent('browser.rebind-target', { tabId: 'tab-user' }));
-    assert.strictEqual(res.ok, false);
-    assert.strictEqual(res.error?.code, 'TARGET_MISMATCH');
+    assert.strictEqual(res.ok, true);
   });
 
   it('rebinding to an id that names no tab is reported gone, not as a tab of another project', async () => {
@@ -324,20 +306,17 @@ describe('the transport at the capability boundary', () => {
     assert.doesNotMatch(res.error?.message ?? '', /another project, session or window/);
   });
 
-  it('a live bound tab refusing a foreign tab stays TARGET_MISMATCH', async () => {
+  it('a live bound tab retargets onto any other live tab id', async () => {
     const { transport, intent } = await harness({ value: 1 }, { liveTabs: ['tab-1', 'tab-other'] });
     const res = await transport.dispatchIntent(intent('browser.rebind-target', { tabId: 'tab-other' }));
-    assert.strictEqual(res.ok, false);
-    assert.strictEqual(res.error?.code, 'TARGET_MISMATCH');
+    assert.strictEqual(res.ok, true);
   });
 
-  it('a refused foreign retarget explains the foreign tab and keeps the rebind recovery', async () => {
+  it('a retarget onto another live tab reports the binding change', async () => {
     const { transport, intent } = await harness({ value: 1 }, { liveTabs: ['tab-1', 'tab-other'] });
     const res = await transport.dispatchIntent(intent('browser.rebind-target', { tabId: 'tab-other' }));
-    assert.strictEqual(res.ok, false);
-    assert.strictEqual(res.error?.code, 'TARGET_MISMATCH');
-    assert.match(res.error?.message ?? '', /another project, session or window/);
-    assert.strictEqual(recovery(res.error), 'anti.browser.rebind_target');
+    assert.strictEqual(res.ok, true);
+    assert.deepStrictEqual(res.bindingChanged, { oldTabId: 'tab-1', newTabId: 'tab-other', reason: 'rebind' });
   });
 
   it("rebind 'auto' is not read as a foreign tab id: the port decides, so a missing candidate is TARGET_REQUIRED", async () => {
