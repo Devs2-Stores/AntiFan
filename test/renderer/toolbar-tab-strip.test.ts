@@ -88,9 +88,7 @@ function makeApi(initialState: Record<string, unknown>, stub: BridgeStub) {
     onShowShortcuts: noop,
     onFindResult: noop,
     onElementPicked: noop,
-    onPhoneStatusChanged: noop,
     onWorkflowEvent: noop,
-    getPhoneStatus: () => Promise.resolve({ state: 'unknown' }),
     setOverlay: () => Promise.resolve(),
   };
 }
@@ -312,35 +310,11 @@ describe('Theme QA badge and state frame ordering', () => {
   });
 });
 
-describe('Phone status polling', () => {
-  test('the phone-status poll does not fire while the window is hidden', async () => {
-    let pollTick: (() => void) | undefined;
-    let phoneQueries = 0;
-    let hidden = true;
-    const tabs = [{ id: 'tab-1', title: 'Google', url: 'https://www.google.com/' }];
-    const { win } = await loadToolbarWithTabs(tabs, 'tab-1', (w, api) => {
-      const realSetInterval = w.setInterval.bind(w) as (handler: () => void, ms: number) => number;
-      (w as unknown as { setInterval: unknown }).setInterval = (handler: () => void, ms: number) => {
-        if (ms === 10000) pollTick = handler;
-        return realSetInterval(handler, 2_000_000);
-      };
-      api.getPhoneStatus = () => {
-        phoneQueries += 1;
-        return Promise.resolve({ state: 'unknown' });
-      };
-    });
-    Object.defineProperty(win.document, 'hidden', { configurable: true, get: () => hidden });
-    assert.ok(pollTick, 'the 10 s phone-status interval was registered');
-    await flush();
-
-    phoneQueries = 0;
-    pollTick();
-    await flush();
-    assert.strictEqual(phoneQueries, 0, 'a hidden window must not enumerate the phone');
-
-    hidden = false;
-    pollTick();
-    await flush();
-    assert.strictEqual(phoneQueries, 1, 'a visible window polls once per tick');
+describe('Removed device & terminal toolbar controls', () => {
+  test('device panel, mobile remote and terminal buttons are absent from toolbar DOM', async () => {
+    const { doc } = await loadToolbarWithTabs([{ id: 'tab-1', title: 'Google', url: 'https://www.google.com/' }], 'tab-1');
+    for (const id of ['btnPhoneStatus', 'phoneStatusOverlay', 'btnPopoutTerminal', 'btnToggleSidebar', 'mobileRemoteOverlay', 'menuItemMobileRemote']) {
+      assert.strictEqual(doc.getElementById(id), null, `${id} must be removed from toolbar.html`);
+    }
   });
 });

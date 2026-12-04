@@ -71,20 +71,10 @@ interface AntiFanTab {
   projectId?: string;
 }
 interface ThemeQaState { status: 'idle' | 'running' | 'pass' | 'fail' | 'error'; issueCount: number | null; reasonCode?: string; reportArtifactId?: string; report?: Record<string, unknown>; error?: string; updatedAt: number; }
-interface ToolbarPhoneStatus {
-  state: 'connected' | 'disconnected' | 'unknown';
-  name?: string;
-  model?: string;
-  osVersion?: string;
-  deviceId?: string;
-  connection?: string;
-  detail?: string;
-  lastChecked?: number;
-}
 /**
  * Wire shapes of the cross-project contracts. This renderer is a classic script, so it
  * cannot import `src/shared/contracts.ts` and mirrors the projections it consumes —
- * exactly as it already does for tabs and phone status. Everything arriving from the
+ * exactly as it already does for tabs. Everything arriving from the
  * bridge is validated before use: a renderer that trusted an unvalidated row could
  * address a tab id nobody reported.
  */
@@ -162,7 +152,6 @@ interface AntiFanToolbarApi {
   toggleLens: () => Promise<boolean>;
   toggleRuler: () => Promise<boolean>;
   toggleDevTools: () => Promise<void>;
-  toggleSidebar: () => Promise<boolean>;
   setDevicePreset: (presetId: string, tabId?: string) => Promise<boolean>;
   setZoom: (zoom: number, tabId?: string) => Promise<boolean>;
   toggleMute: (tabId?: string) => Promise<boolean>;
@@ -200,7 +189,6 @@ interface AntiFanToolbarApi {
   getVaultStats?: (customPath?: string) => Promise<{ exists: boolean; count: number; lastModified?: number; filePath: string }>;
   checkUpdates?: () => Promise<void>;
   isChromeRunning?: () => Promise<boolean>;
-  popoutTerminal?: () => Promise<boolean>;
   getSuggestions: (query: string) => Promise<{ suggestions: Array<{ type: 'search' | 'url' | 'bookmark' | 'history' | 'tab'; text: string; url?: string; tabId?: string; subText?: string }> }>;
   toggleSplitReview: (tabId?: string, enabled?: boolean) => Promise<boolean>;
   setSplitPreset: (paneId: 'desktop' | 'mobile', presetId: string, tabId?: string) => Promise<boolean>;
@@ -223,8 +211,6 @@ interface AntiFanToolbarApi {
   saveThemeChecklist?: (scope: string, workspaceRoot: string, items: ThemeChecklistItem[], baseUpdatedAt?: number) => Promise<ThemeChecklistSaveResult>;
   /** Push every mutation (toolbar or agent) triggers so each surface repaints the same scope. */
   onThemeChecklistUpdated?: (callback: (payload: ThemeChecklistUpdatedPayload) => void) => () => void;
-  getPhoneStatus?: (forceRefresh?: boolean) => Promise<ToolbarPhoneStatus>;
-  onPhoneStatusChanged?: (callback: (status: ToolbarPhoneStatus) => void) => () => void;
   /**
    * Cross-project tab inventory. Listing is side-effect free: it must never focus,
    * select or attach anything. Optional so an older preload cannot break this renderer —
@@ -1582,7 +1568,6 @@ let isRulerActive = false;
 let isBookmarkBarVisible = false;
 let themeQaState: ThemeQaState = { status: 'idle', issueCount: null, updatedAt: Date.now() };
 let lastThemeQaReport: any = null;
-const btnPopoutTerminal = document.getElementById('btnPopoutTerminal') as HTMLButtonElement | null;
 
 // DOM Elements
 const tabList = document.getElementById('tabList')!;
@@ -1628,19 +1613,7 @@ const themeQaText = document.getElementById('themeQaText') as HTMLElement | null
 const themeQaOverlay = document.getElementById('themeQaOverlay') as HTMLElement | null;
 const themeQaClose = document.getElementById('themeQaClose') as HTMLButtonElement | null;
 const themeQaSummary = document.getElementById('themeQaSummary') as HTMLElement | null;
-const btnPhoneStatus = document.getElementById('btnPhoneStatus') as HTMLButtonElement | null;
-const phoneStatusText = document.getElementById('phoneStatusText') as HTMLElement | null;
-const phoneStatusOverlay = document.getElementById('phoneStatusOverlay') as HTMLElement | null;
-const phoneStatusBody = document.getElementById('phoneStatusBody') as HTMLElement | null;
-const phoneStatusClose = document.getElementById('phoneStatusClose') as HTMLButtonElement | null;
-const btnPhoneStatusRefresh = document.getElementById('btnPhoneStatusRefresh') as HTMLButtonElement | null;
-let lastPhoneStatus: ToolbarPhoneStatus | null = null;
 const btnFontFinder = document.getElementById('btnFontFinder') as HTMLButtonElement;
-const mobileRemoteOverlay = document.getElementById('mobileRemoteOverlay')!;
-const mobileRemoteClose = document.getElementById('mobileRemoteClose') as HTMLButtonElement;
-const mobileRemoteQrContainer = document.getElementById('mobileRemoteQrContainer')!;
-const mobileRemoteUrlsList = document.getElementById('mobileRemoteUrlsList')!;
-const btnToggleSidebar = document.getElementById('btnToggleSidebar') as HTMLButtonElement;
 const btnChromeProfile = document.getElementById('btnChromeProfile') as HTMLButtonElement;
 const profileAvatar = document.getElementById('profileAvatar')!;
 const profileName = document.getElementById('profileName')!;
@@ -4134,161 +4107,15 @@ btnVpQuicks.forEach((btn) => {
   });
 });
 
-/**
- * True once this renderer session has actually seen an attached phone.
- *
- * It is the difference between "the phone was here and something broke" (worth an amber badge) and
- * "this host has no phone" (worth nothing at all). An unanswered usbmuxd is indistinguishable from an
- * absent phone, so the badge only appears once attachment has been observed for real.
- */
-let sawPhoneConnected = false;
-
-function renderPhoneStatus(status: ToolbarPhoneStatus | null | undefined) {
-  if (!btnPhoneStatus || !phoneStatusText) return;
-  lastPhoneStatus = status || null;
-  const connected = status?.state === 'connected';
-  if (connected) sawPhoneConnected = true;
-
-  if (!status || status.state === 'disconnected') {
-    btnPhoneStatus.style.display = 'none';
-    btnPhoneStatus.classList.remove('phone-wda-offline', 'phone-offline');
-  } else if (connected) {
-    const displayName = status.name || status.model || 'iPhone';
-    btnPhoneStatus.style.display = 'inline-flex';
-    btnPhoneStatus.classList.remove('phone-wda-offline', 'phone-offline');
-    btnPhoneStatus.title = [`${displayName} Connected`, status.osVersion ? `iOS ${status.osVersion}` : undefined, 'USB']
-      .filter(Boolean)
-      .join(' • ');
-    phoneStatusText.textContent = `${displayName} Connected`;
-  } else {
-    const displayName = status.name || status.model || 'iPhone';
-    btnPhoneStatus.style.display = sawPhoneConnected ? 'inline-flex' : 'none';
-    btnPhoneStatus.classList.remove('phone-offline');
-    btnPhoneStatus.classList.toggle('phone-wda-offline', sawPhoneConnected);
-    btnPhoneStatus.title = `${displayName} • usbmuxd chưa phản hồi (bấm để xem chi tiết)`;
-    phoneStatusText.textContent = `${displayName} (Muxer Offline)`;
-  }
-
-  // The badge above is cheap and always applies. The panel body is a full HTML
-  // parse plus a subtree rebuild, and the state broadcast calls this on every push:
-  // while the panel is closed that parse was invisible work five times a second. A
-  // panel that IS on screen still re-renders, including on disconnect, so an open
-  // panel can never keep showing "🟢 Đã kết nối" for a phone that was unplugged —
-  // and openPhoneStatusModal() renders once more before it shows.
-  if (phoneStatusOverlay?.style.display === 'flex') {
-    renderPhoneModalContent(status || null);
-  }
-}
-
-function renderPhoneModalContent(status: ToolbarPhoneStatus | null) {
-  if (!phoneStatusBody) return;
-  const detail = status?.detail ? escapeHtml(status.detail) : '';
-  if (!status || status.state === 'disconnected') {
-    phoneStatusBody.innerHTML = `
-      <div style="text-align:center;padding:24px 0;color:#94a3b8;">
-        <div style="font-size:32px;margin-bottom:8px;">🔌</div>
-        <div>Không phát hiện thiết bị iPhone nào cắm qua USB.</div>
-        <div style="font-size:11px;margin-top:6px;color:#64748b;">Hãy cắm cáp USB và mở khóa màn hình iPhone.</div>
-      </div>
-    `;
-    return;
-  }
-  if (status.state === 'unknown') {
-    phoneStatusBody.innerHTML = `
-      <div style="text-align:center;padding:24px 0;color:#eab308;">
-        <div style="font-size:32px;margin-bottom:8px;">⚠️</div>
-        <div style="font-weight:600;font-size:14px;color:#facc15;">Chưa đọc được trạng thái thiết bị</div>
-        <div style="font-size:12px;margin-top:8px;color:#94a3b8;line-height:1.5;">
-          ${detail || 'Cổng kết nối usbmuxd (tcp:27015) chưa phản hồi.'}
-        </div>
-        <div style="font-size:11px;margin-top:12px;color:#64748b;">
-          Hãy đảm bảo iTunes đang chạy ngầm hoặc bấm <strong>"🔄 Làm mới"</strong> ở góc trên.
-        </div>
-      </div>
-    `;
-    return;
-  }
-  // Every value below is device-reported. When the device did not report one, the panel says so rather
-  // than substituting a default that would read as an observation.
-  const name = status.name ? escapeHtml(status.name) : 'Chưa xác định';
-  const model = status.model ? escapeHtml(status.model) : 'Chưa xác định';
-  const osVersion = status.osVersion ? `iOS ${escapeHtml(status.osVersion)}` : 'Chưa xác định';
-  const connection = status.connection
-    ? (status.connection === 'usb' ? 'Cáp USB vật lý (usbmuxd)' : escapeHtml(status.connection))
-    : 'Chưa xác định';
-
-  phoneStatusBody.innerHTML = `
-    <div style="margin-bottom:14px;">
-      <div class="phone-card-row">
-        <span class="phone-card-label">Tên thiết bị</span>
-        <span class="phone-card-value">${name}</span>
-      </div>
-      <div class="phone-card-row">
-        <span class="phone-card-label">Model phần cứng</span>
-        <span class="phone-card-value">${model}</span>
-      </div>
-      <div class="phone-card-row">
-        <span class="phone-card-label">Phiên bản iOS</span>
-        <span class="phone-card-value">${osVersion}</span>
-      </div>
-      <div class="phone-card-row">
-        <span class="phone-card-label">Giao tiếp</span>
-        <span class="phone-card-value">${connection}</span>
-      </div>
-      <div class="phone-card-row">
-        <span class="phone-card-label">Trạng thái</span>
-        <span class="phone-card-value"><span style="color:#4ade80;font-weight:600;">🟢 Đã kết nối</span></span>
-      </div>
-      <div class="phone-card-row">
-        <span class="phone-card-label">UDID</span>
-        <span class="phone-card-value" style="font-size:11px;">${status.deviceId ? escapeHtml(status.deviceId) : 'Chưa cung cấp'}</span>
-      </div>
-      ${detail ? `
-      <div class="phone-card-row" style="margin-top:6px;">
-        <span class="phone-card-label">Chi tiết</span>
-        <span class="phone-card-value" style="font-size:11px;color:#94a3b8;">${detail}</span>
-      </div>` : ''}
-    </div>
-  `;
-}
-function openPhoneStatusModal() {
-  if (!phoneStatusOverlay) return;
-  renderPhoneModalContent(lastPhoneStatus);
-  phoneStatusOverlay.style.display = 'flex';
-  acquireOverlay('phone-status');
-}
-
-function closePhoneStatusModal() {
-  if (!phoneStatusOverlay) return;
-  phoneStatusOverlay.style.display = 'none';
-  releaseOverlay('phone-status');
-}
-
-if (btnPhoneStatus) {
-  btnPhoneStatus.addEventListener('click', () => {
-    openPhoneStatusModal();
-  });
-}
-btnPhoneStatusRefresh?.addEventListener('click', async () => {
-  showToolbarToast('Đang kiểm tra kết nối thiết bị...');
-  const res = await getApi()?.getPhoneStatus?.(true);
-  if (res) renderPhoneStatus(res);
-});
-phoneStatusClose?.addEventListener('click', () => closePhoneStatusModal());
-phoneStatusOverlay?.addEventListener('click', (e) => {
-  if (e.target === phoneStatusOverlay) closePhoneStatusModal();
-});
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
   if (projectPickerOverlay?.style.display === 'flex') { answerProjectPicker({ kind: 'cancelled' }); return; }
   if (tabSearchOverlay?.style.display === 'flex') { closeTabSearch(true); return; }
-  if (phoneStatusOverlay?.style.display === 'flex') { closePhoneStatusModal(); return; }
   if (tabContextMenu?.classList.contains('active')) { hideTabContextMenu(); return; }
   if (appDropdownMenu?.style.display !== 'none' && appDropdownMenu) { closeAppMenu(); return; }
   if (profileDropdownMenu?.style.display !== 'none' && profileDropdownMenu) { profileDropdownMenu.style.display = 'none'; releaseOverlay('profile-dropdown'); return; }
   if (shortcutsOverlay?.style.display === 'flex') { closeShortcutsOverlay(); return; }
   if (workflowHubOverlay?.style.display === 'flex') { closeWorkflowHub(); return; }
-  if (mobileRemoteOverlay?.style.display === 'flex') { closeMobileRemoteModal(); return; }
   if (themeItemEditOverlay?.style.display === 'flex') { closeItemEditorDialog(); return; }
   if (themeQaOverlay?.style.display === 'flex') { themeQaOverlay.style.display = 'none'; releaseOverlay('theme-qa'); return; }
   if (findBar?.style.display === 'flex') { hideFindBar(); return; }
@@ -4296,8 +4123,6 @@ document.addEventListener('keydown', (e) => {
 });
 if (btnQuickInspect) btnQuickInspect.addEventListener('click', () => getApi()?.toggleInspect());
 if (btnFontFinder) btnFontFinder.addEventListener('click', () => getApi()?.toggleFontFinder());
-if (btnToggleSidebar) btnToggleSidebar.addEventListener('click', () => getApi()?.toggleSidebar());
-if (btnPopoutTerminal) btnPopoutTerminal.addEventListener('click', () => getApi()?.popoutTerminal?.());
 // (btnRuler/btnDevTools/btnCaptureFullPage listeners removed — elements never existed.)
 
 let lastChromeProfilesSignature = '';
@@ -4715,61 +4540,6 @@ if (shortcutsClose) shortcutsClose.addEventListener('click', closeShortcutsOverl
 if (shortcutsOverlay) {
   shortcutsOverlay.addEventListener('click', (e) => {
     if (e.target === shortcutsOverlay) closeShortcutsOverlay();
-  });
-}
-
-async function openMobileRemoteModal() {
-  if (!mobileRemoteOverlay) return;
-  acquireOverlay('mobile-remote');
-  mobileRemoteOverlay.style.display = 'flex';
-
-  try {
-    const info = await (getApi() as any)?.getMobileRemoteInfo?.();
-    if (info) {
-      if (mobileRemoteQrContainer && info.qrSvg) {
-        mobileRemoteQrContainer.innerHTML = info.qrSvg;
-      }
-      if (mobileRemoteUrlsList && Array.isArray(info.urls)) {
-        mobileRemoteUrlsList.innerHTML = '';
-        info.urls.forEach((url: string) => {
-          const item = document.createElement('div');
-          item.className = 'mobile-url-item';
-          item.innerHTML = `
-            <span class="mobile-url-text">${escapeHtml(url)}</span>
-            <button class="btn-copy-url">Sao chép</button>
-          `;
-          item.querySelector('.btn-copy-url')?.addEventListener('click', (e) => {
-            e.stopPropagation();
-            navigator.clipboard.writeText(url);
-            showToolbarToast('📋 Đã sao chép liên kết Mobile Remote!');
-          });
-          mobileRemoteUrlsList.appendChild(item);
-        });
-      }
-    }
-  } catch (e) {
-    console.error('Failed to load mobile remote info', e);
-  }
-}
-
-function closeMobileRemoteModal() {
-  if (!mobileRemoteOverlay) return;
-  mobileRemoteOverlay.style.display = 'none';
-  releaseOverlay('mobile-remote');
-}
-
-// menuItemMobileRemote (app menu) is the opener — btnMobileRemote never existed in toolbar.html.
-document.getElementById('menuItemMobileRemote')?.addEventListener('click', (e) => {
-  e.stopPropagation();
-  closeAppMenu();
-  openMobileRemoteModal();
-});
-if (mobileRemoteClose) {
-  mobileRemoteClose.addEventListener('click', closeMobileRemoteModal);
-}
-if (mobileRemoteOverlay) {
-  mobileRemoteOverlay.addEventListener('click', (e) => {
-    if (e.target === mobileRemoteOverlay) closeMobileRemoteModal();
   });
 }
 
@@ -5242,12 +5012,6 @@ async function initToolbar() {
   const api = getApi();
   if (!api) return;
 
-  // Registered before the first `await`: the main process pushes the phone state during bootstrap, and a
-  // listener attached after `getInitialState()` resolves can miss that push entirely.
-  api.onPhoneStatusChanged?.((status) => {
-    renderPhoneStatus(status);
-  });
-
   // Same reason, and the same once-per-renderer rule: a refusal is pushed by Main while the
   // shell it refused is still settling, so a listener attached after the first await can
   // miss the only message that explains why this window is still open.
@@ -5277,7 +5041,6 @@ async function initToolbar() {
       isRulerActive = !!s.isRulerActive;
       isBookmarkBarVisible = !!s.isBookmarkBarVisible;
       if (s.themeQa) renderThemeQa(s.themeQa as unknown as ThemeQaState);
-      if ('phoneStatus' in s) renderPhoneStatus(s.phoneStatus as ToolbarPhoneStatus);
       const newTabsSig = computeTabsSignature(currentTabs, activeTabId);
       if (newTabsSig !== lastTabsSignature) {
         renderTabs();
@@ -5315,7 +5078,6 @@ async function initToolbar() {
       isRulerActive = !!state.isRulerActive;
       isBookmarkBarVisible = !!state.isBookmarkBarVisible;
       if (state.themeQa) renderThemeQa(state.themeQa);
-      if ('phoneStatus' in state) renderPhoneStatus(state.phoneStatus as ToolbarPhoneStatus);
       renderTabs();
       renderBookmarks();
       renderChromeProfiles();
@@ -5549,32 +5311,8 @@ async function initToolbar() {
     }
   });
 
-  let phonePollInFlight = false;
-  async function pollPhoneStatus() {
-    // The 10s tick, a window focus and a manual refresh coincide routinely; one query at a time keeps a
-    // single enumeration per burst instead of three overlapping walks of the USB bus.
-    if (phonePollInFlight) return;
-    phonePollInFlight = true;
-    try {
-      const currentApi = getApi();
-      const st = await currentApi?.getPhoneStatus?.();
-      if (st) renderPhoneStatus(st);
-    } catch {
-      // The badge is decorative: a failed poll leaves the previous state on screen and the next tick
-      // retries. It must never surface as a toolbar error.
-    } finally {
-      phonePollInFlight = false;
-    }
-  }
-  void pollPhoneStatus();
-  // A hidden or unfocused window has nobody to show the badge to, and every poll enumerates the USB bus;
-  // the focus/visibility listeners below refresh the moment the window comes back.
-  setInterval(() => {
-    if (!document.hidden && !document.body?.classList?.contains('af-quiet')) void pollPhoneStatus();
-  }, 10000);
   window.addEventListener('focus', () => {
     document.body?.classList?.remove('af-unfocused');
-    void pollPhoneStatus();
   });
   window.addEventListener('blur', () => {
     document.body?.classList?.add('af-unfocused');
@@ -5582,7 +5320,6 @@ async function initToolbar() {
   document.addEventListener('visibilitychange', () => {
     const hidden = Boolean(document.hidden);
     document.body?.classList?.toggle('af-hidden', hidden);
-    if (!hidden) void pollPhoneStatus();
   });
   document.body?.classList?.toggle('af-hidden', Boolean(document.hidden));
 }

@@ -29,7 +29,7 @@ function restartButton(harness: StandaloneHarness) {
 
 describe('header restart button', () => {
   it('sends one restart request per click and re-enables itself when the owner cancels', async () => {
-    const harness = loadStandalone({ initialState: MANAGER_STATE, contextMenuActions: [] });
+    const harness = loadStandalone({ initialState: MANAGER_STATE });
     let calls = 0;
     const answer = Promise.withResolvers<{ ok: boolean; cancelled?: boolean }>();
     harness.api.restartAntiFan = () => {
@@ -49,7 +49,7 @@ describe('header restart button', () => {
   });
 
   it('does nothing when the preload has no restart function', () => {
-    const harness = loadStandalone({ initialState: MANAGER_STATE, contextMenuActions: [] });
+    const harness = loadStandalone({ initialState: MANAGER_STATE });
     const button = restartButton(harness);
     assert.doesNotThrow(() => button.dispatch('click'));
   });
