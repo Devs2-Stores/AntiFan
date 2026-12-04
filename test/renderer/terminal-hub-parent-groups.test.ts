@@ -45,8 +45,9 @@ async function loadManager(
   workspaces: Record<string, string> = DEFAULT_WORKSPACES,
   initialState: Record<string, unknown> = {},
   statuses: Record<string, string> = {},
+  localStorage: Record<string, string> = {},
 ): Promise<StandaloneHarness> {
-  const harness = loadStandalone({ initialState: { ...MANAGER_STATE, ...initialState } });
+  const harness = loadStandalone({ initialState: { ...MANAGER_STATE, ...initialState }, localStorage });
   harness.api.listProjects = async () => ({
     candidates: [],
     stored: Object.entries(workspaces).map(([projectId, workspacePath]) => ({
@@ -127,37 +128,111 @@ describe('hub parent-folder blocks', () => {
     const apps = parentHeaders(harness).find((h) => h.getAttribute('data-parent-key') === APPS)!;
     assert.strictEqual(apps.classList.contains('is-promotion-boundary'), true);
 
+    assert.strictEqual(other.getAttribute('aria-expanded'), 'false');
+    assert.strictEqual(projectHeader(harness, 'hub').classList.contains('is-parent-collapsed'), true);
+
+    other.dispatch('click');
+    await flush();
+    assert.strictEqual(other.getAttribute('aria-expanded'), 'true');
+    assert.strictEqual(projectHeader(harness, 'hub').classList.contains('is-parent-collapsed'), false);
+
     other.dispatch('click');
     await flush();
     assert.strictEqual(projectHeader(harness, 'hub').classList.contains('is-parent-collapsed'), true);
   });
 
   describe('collapse', () => {
-    it('folds the block with its projects and persists the fold through collapsedCategories', async () => {
+    it('renders idle parent blocks collapsed by default and persists per-group expand/collapse across reloads', async () => {
       const harness = await loadManager();
       const apps = parentHeaders(harness).find((h) => h.getAttribute('data-parent-key') === APPS)!;
+      const themes = parentHeaders(harness).find((h) => h.getAttribute('data-parent-key') === THEMES)!;
+      assert.strictEqual(apps.getAttribute('aria-expanded'), 'false');
+      assert.strictEqual(apps.classList.contains('is-collapsed'), true);
+      assert.strictEqual(themes.getAttribute('aria-expanded'), 'false');
+      assert.strictEqual(themes.classList.contains('is-collapsed'), true);
+      assert.strictEqual(projectHeader(harness, 'p1').classList.contains('is-parent-collapsed'), true);
+      assert.strictEqual(projectHeader(harness, 'p2').classList.contains('is-parent-collapsed'), true);
+      assert.strictEqual(projectHeader(harness, 'p3').classList.contains('is-parent-collapsed'), true);
+
+      apps.dispatch('click');
+      await flush();
       assert.strictEqual(apps.getAttribute('aria-expanded'), 'true');
+      assert.strictEqual(apps.classList.contains('is-collapsed'), false);
+      assert.strictEqual(projectHeader(harness, 'p1').classList.contains('is-parent-collapsed'), false);
+      assert.strictEqual(projectHeader(harness, 'p2').classList.contains('is-parent-collapsed'), false);
+      assert.strictEqual(projectHeader(harness, 'p3').classList.contains('is-parent-collapsed'), true);
+      const storedAfterExpand = harness.localStorage.getItem('antifan:expandedParentGroups');
+      assert.deepStrictEqual(JSON.parse(storedAfterExpand || '[]'), [APPS]);
+
+      const reloaded = await loadManager(DEFAULT_WORKSPACES, {}, {}, {
+        'antifan:expandedParentGroups': storedAfterExpand || '[]',
+      });
+      const reloadedApps = parentHeaders(reloaded).find((h) => h.getAttribute('data-parent-key') === APPS)!;
+      const reloadedThemes = parentHeaders(reloaded).find((h) => h.getAttribute('data-parent-key') === THEMES)!;
+      assert.strictEqual(reloadedApps.getAttribute('aria-expanded'), 'true');
+      assert.strictEqual(reloadedApps.classList.contains('is-collapsed'), false);
+      assert.strictEqual(projectHeader(reloaded, 'p1').classList.contains('is-parent-collapsed'), false);
+      assert.strictEqual(reloadedThemes.getAttribute('aria-expanded'), 'false');
+      assert.strictEqual(projectHeader(reloaded, 'p3').classList.contains('is-parent-collapsed'), true);
 
       apps.dispatch('click');
       await flush();
       assert.strictEqual(apps.getAttribute('aria-expanded'), 'false');
+      assert.strictEqual(apps.classList.contains('is-collapsed'), true);
       assert.strictEqual(projectHeader(harness, 'p1').classList.contains('is-parent-collapsed'), true);
-      assert.strictEqual(projectHeader(harness, 'p2').classList.contains('is-parent-collapsed'), true);
-      const prefs = lastArgs(harness, 'setTerminalTabPrefs')?.[0] as { collapsedCategories?: string[] } | undefined;
-
-      apps.dispatch('click');
-      await flush();
-      assert.strictEqual(apps.getAttribute('aria-expanded'), 'true');
-      const restored = lastArgs(harness, 'setTerminalTabPrefs')?.[0] as { collapsedCategories?: string[] } | undefined;
-      assert.deepStrictEqual(plain(restored?.collapsedCategories), []);
+      assert.deepStrictEqual(JSON.parse(harness.localStorage.getItem('antifan:expandedParentGroups') || '[]'), []);
+      const collapsedPrefs = lastArgs(harness, 'setTerminalTabPrefs')?.[0] as { collapsedCategories?: string[] } | undefined;
+      assert.deepStrictEqual(plain(collapsedPrefs?.collapsedCategories), [APPS]);
     });
 
-    it('opens collapsed when the persisted prefs carry the block key', async () => {
-      const harness = await loadManager(DEFAULT_WORKSPACES, {
-        terminalTabPrefs: { layout: 'sidebar', sidebarWidth: 240, collapsedCategories: [THEMES] },
+    it('keeps a parent block expanded when it contains a LIVE project regardless of the default', async () => {
+      const harness = await loadManager();
+      const apps = parentHeaders(harness).find((h) => h.getAttribute('data-parent-key') === APPS)!;
+      assert.strictEqual(apps.getAttribute('aria-expanded'), 'false');
+      assert.strictEqual(projectHeader(harness, 'p2').classList.contains('is-parent-collapsed'), true);
+
+      // Freeze promotion while pointer is inside sidebar so the newly LIVE project stays inside its parent group.
+      harness.tabsRoot.dispatch('pointerenter');
+      harness.emitProjectWebEvent({
+        kind: 'state',
+        projects: { p2: { docked: true, tabCount: 1, live: true } },
       });
-      const themes = parentHeaders(harness).find((h) => h.getAttribute('data-parent-key') === THEMES)!;
-      assert.strictEqual(themes.getAttribute('aria-expanded'), 'false');
+      await flush();
+
+      assert.strictEqual(apps.getAttribute('aria-expanded'), 'true');
+      assert.strictEqual(apps.classList.contains('is-collapsed'), false);
+      assert.strictEqual(projectHeader(harness, 'p2').classList.contains('is-parent-collapsed'), false);
+      assert.strictEqual(
+        parentHeaders(harness).find((h) => h.getAttribute('data-parent-key') === THEMES)?.getAttribute('aria-expanded'),
+        'false',
+      );
+    });
+
+    it('hides parent blocks that have zero visible projects and drops path-group duplicates of promoted projects', async () => {
+      const harness = await loadManager(
+        {
+          liveTop: 'E:\\Work\\apps\\AntiFan',
+          mirrorDup: 'E:\\Work\\apps\\AntiFan',
+          idleTheme: 'E:\\Work\\themes\\f1genz\\Garden',
+        },
+        {},
+        { liveTop: 'LIVE', mirrorDup: 'DEAD', idleTheme: 'DEAD' },
+      );
+
+      assert.deepStrictEqual(drawnHeaders(harness), [
+        'project:liveTop',
+        THEMES, 'project:idleTheme',
+      ]);
+      assert.strictEqual(
+        parentHeaders(harness).find((h) => h.getAttribute('data-parent-key') === APPS),
+        undefined,
+        'empty parent block is not rendered once its only idle entry was deduped by the promoted top entry',
+      );
+      assert.strictEqual(
+        harness.tabsRoot.querySelector('.terminal-tab-category-header[data-project-id="mirrorDup"]'),
+        null,
+        'duplicate idle entry inside path group is dropped in favour of the top promoted entry',
+      );
     });
 
     it('keeps the key out of the user group list', async () => {
@@ -232,6 +307,14 @@ describe('hub parent-folder blocks', () => {
       const header = (key: string): FakeElement => parentHeaders(harness).find((h) => h.getAttribute('data-parent-key') === key)!;
       assert.strictEqual(header(APPS).classList.contains('is-promotion-boundary'), true);
       assert.strictEqual(header(THEMES).getAttribute('data-project-count'), '1');
+
+      assert.strictEqual(projectHeader(harness, 'p3').classList.contains('is-parent-collapsed'), true);
+      assert.strictEqual(projectHeader(harness, 'p4').classList.contains('is-parent-collapsed'), false);
+
+      header(THEMES).dispatch('click');
+      await flush();
+      assert.strictEqual(projectHeader(harness, 'p3').classList.contains('is-parent-collapsed'), false);
+      assert.strictEqual(projectHeader(harness, 'p4').classList.contains('is-parent-collapsed'), false);
 
       header(THEMES).dispatch('click');
       await flush();
