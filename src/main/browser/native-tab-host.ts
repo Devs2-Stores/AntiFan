@@ -7135,6 +7135,10 @@ export class NativeTabHost extends EventEmitter {
     safeSendWebContents(this.shell.toolbarView?.webContents, 'antifan:focus-find');
   }
 
+  public openTabSearch(): void {
+    safeSendWebContents(this.shell.toolbarView?.webContents, 'antifan:open-tab-search');
+  }
+
   public getTabList(): AntiFanTab[] {
     return this.tabOrder
       .map((id) => {

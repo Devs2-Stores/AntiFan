@@ -225,6 +225,14 @@ const toolbarApi = {
     };
   },
 
+  onOpenTabSearch: (callback: () => void) => {
+    const handler = () => callback();
+    ipcRenderer.on('antifan:open-tab-search', handler);
+    return () => {
+      ipcRenderer.removeListener('antifan:open-tab-search', handler);
+    };
+  },
+
   onFocusOmnibox: (callback: () => void) => {
     const handler = () => callback();
     ipcRenderer.on('antifan:focus-omnibox', handler);

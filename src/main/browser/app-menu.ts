@@ -688,6 +688,11 @@ export function buildApplicationMenu(mainWindow: BrowserWindow, tabHost?: Native
           accelerator: 'CmdOrCtrl+F',
           click: (_item, focusedWindow: BaseWindow | undefined) => hostForClick(focusedWindow)?.focusFindBar(),
         },
+        {
+          label: 'Tìm tab trong mọi cửa sổ dự án...',
+          accelerator: 'CmdOrCtrl+Shift+A',
+          click: (_item, focusedWindow: BaseWindow | undefined) => hostForClick(focusedWindow)?.openTabSearch(),
+        },
         { type: 'separator' },
         {
           label: '🔑 Quản lý mật khẩu đã lưu (Password Vault)',

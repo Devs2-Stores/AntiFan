@@ -196,6 +196,7 @@ interface AntiFanToolbarApi {
   onStateUpdated: (callback: (state: any) => void) => () => void;
   onElementPicked: (callback: (element: any) => void) => () => void;
   onFocusFind: (callback: () => void) => () => void;
+  onOpenTabSearch: (callback: () => void) => () => void;
   onFocusOmnibox: (callback: () => void) => () => void;
   onShowShortcuts: (callback: () => void) => () => void;
   onFindResult: (callback: (result: any) => void) => () => void;
@@ -5110,6 +5111,10 @@ async function initToolbar() {
 
   api.onFocusFind(() => {
     showFindBar();
+  });
+
+  api.onOpenTabSearch(() => {
+    void openTabSearch(btnTabSearch);
   });
 
   api.onFocusOmnibox(() => {
