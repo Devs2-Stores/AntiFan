@@ -1,0 +1,11 @@
+{
+  "name": "@antifan/orca-antifan-hub",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "node --check worker.mjs && node --check src/registry-client.mjs && node --check test/worker.test.mjs",
+    "test": "node --test test/worker.test.mjs",
+    "validate": "orca plugin validate . --json"
+  }
+}

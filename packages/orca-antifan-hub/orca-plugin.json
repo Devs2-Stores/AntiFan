@@ -1,0 +1,23 @@
+{
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "antifan-web-hub",
+  "name": "AntiFan Web Hub",
+  "version": "0.1.0",
+  "description": "Register and unregister local Orca workspaces with the AntiFan Web Hub HTTP project registry.",
+  "engines": {
+    "orca": ">=1.4.276"
+  },
+  "pluginApi": 1,
+  "main": "worker.mjs",
+  "capabilities": [
+    { "kind": "workspace:read" }
+  ],
+  "contributes": {
+    "events": [
+      { "on": "workspace.created" },
+      { "on": "workspace.removed" },
+      { "on": "workspace.changed" }
+    ]
+  }
+}
