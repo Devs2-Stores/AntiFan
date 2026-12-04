@@ -281,6 +281,21 @@ export function createRegistryClient(options = {}) {
       return { ok: false, status: res.status, error: serverError, projects: [] };
     },
 
+    // Liveness probe: any HTTP answer below 500 means the intake is up (older AntiFan builds
+    // without /health answer 404); only a transport failure or 5xx counts as unhealthy.
+    async health(probeTimeoutMs = 2000) {
+      const res = await sendJsonRequest({
+        port: currentPort(),
+        method: 'GET',
+        path: '/health',
+        timeoutMs: probeTimeoutMs,
+      });
+      if (!res.transportOk) {
+        return { ok: false, status: 0, code: res.code, error: res.error };
+      }
+      return { ok: res.status < 500, status: res.status };
+    },
+
     async unregisterProject(id) {
       const trimmedId = readTrimmedString(id);
       if (trimmedId.length === 0) {
@@ -474,4 +489,8 @@ export async function openProjectTab(projectId, workspaceIdOrOptions, maybeOptio
   }
   const opts = workspaceIdOrOptions && typeof workspaceIdOrOptions === 'object' ? workspaceIdOrOptions : {};
   return createRegistryClient(opts).openProjectTab(projectId, opts.workspaceId);
+}
+
+export async function checkHealth(options = {}) {
+  return createRegistryClient(options).health(options.probeTimeoutMs);
 }

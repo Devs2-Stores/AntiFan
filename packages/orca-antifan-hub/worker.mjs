@@ -6,6 +6,7 @@ import {
   REGISTRY_HOST,
   REGISTRY_PORT_ENV,
   createRegistryClient,
+  checkHealth,
   listProjects,
   openProjectTab,
   registerProject,
@@ -19,6 +20,7 @@ export {
   REGISTRY_HOST,
   REGISTRY_PORT_ENV,
   createRegistryClient,
+  checkHealth,
   listProjects,
   openProjectTab,
   registerProject,
@@ -36,7 +38,12 @@ const registeredByPath = new Map();
 const pathByWorkspaceId = new Map();
 const inFlightByPath = new Map();
 const orphanLoggedPaths = new Set();
+// Realpath-resolved path keys; cleared on every host context refresh (see fetchHostContext).
+const pathKeyCache = new Map();
 let intakeOfflineLogged = false;
+const OWNERSHIP_FLUSH_MS = 2000;
+let ownershipFlushTimer = null;
+let ownershipErrorLogged = false;
 
 // Ownership persistence: the registry is shared with native AntiFan projects, so reconcile
 // may only delete rows this plugin itself registered. The map is in-memory, but Orca restarts
@@ -65,7 +72,36 @@ function serializeOwnershipEntry(entry) {
   };
 }
 
-function persistOwnership() {
+function reportOwnershipError(action, err) {
+  if (ownershipErrorLogged) return;
+  ownershipErrorLogged = true;
+  console.warn(
+    `[antifan-hub] ownership ${action} failed (logged once per process): ${err instanceof Error ? err.message : String(err)}`,
+  );
+}
+
+function cancelOwnershipFlush() {
+  if (ownershipFlushTimer) {
+    clearTimeout(ownershipFlushTimer);
+    ownershipFlushTimer = null;
+  }
+}
+
+// Writes are coalesced: a registration burst would otherwise rewrite the whole file per row
+// (O(N^2) bytes). A crash may lose the unflushed tail; that is safe because the reconcile
+// re-registers workspaces missing from the registry, and ownership is only ever needed to
+// delete rows, where losing it leaks a stale row instead of deleting a foreign one.
+function scheduleOwnershipPersist() {
+  if (ownershipFlushTimer) return;
+  ownershipFlushTimer = setTimeout(() => {
+    ownershipFlushTimer = null;
+    flushOwnership();
+  }, OWNERSHIP_FLUSH_MS);
+  ownershipFlushTimer.unref?.();
+}
+
+export function flushOwnership() {
+  cancelOwnershipFlush();
   try {
     const filePath = ownershipFilePath();
     const entries = {};
@@ -77,8 +113,9 @@ function persistOwnership() {
     const tmpPath = `${filePath}.tmp`;
     fs.writeFileSync(tmpPath, body, 'utf8');
     fs.renameSync(tmpPath, filePath);
-  } catch {
+  } catch (err) {
     // Ownership loss only ever leaks stale rows; never fail the plugin over it.
+    reportOwnershipError('write', err);
   }
 }
 
@@ -101,8 +138,9 @@ function loadOwnership() {
         name: raw.name,
       });
     }
-  } catch {
+  } catch (err) {
     // Corrupt or unreadable ownership file: start empty rather than guessing.
+    reportOwnershipError('load', err);
   }
 }
 
@@ -381,6 +419,7 @@ async function registerWorkspaceRecord(orca, record, context = {}) {
         ...(orchestrationRunId ? { orchestrationRunId } : {}),
       });
       if (!res.ok) {
+        if (res.status === 0 && context.pass) context.pass.aborted = true;
         logIntakeFailure(orca, 'registerProject', rawPath, res);
         return null;
       }
@@ -409,8 +448,9 @@ async function registerWorkspaceRecord(orca, record, context = {}) {
         path: rawPath,
         name,
       };
+      entry.registeredAt = Date.now();
       registeredByPath.set(normalizedPath, entry);
-      persistOwnership();
+      scheduleOwnershipPersist();
       indexWorkspaceIds(normalizedPath, entry, ids);
       return entry;
     } catch (err) {
@@ -431,7 +471,7 @@ async function registerWorkspaceRecord(orca, record, context = {}) {
 function removeTrackedRecord(normalizedPath, tracked, extraIds) {
   if (normalizedPath && registeredByPath.has(normalizedPath)) {
     registeredByPath.delete(normalizedPath);
-    persistOwnership();
+    scheduleOwnershipPersist();
   }
   if (tracked) {
     for (const id of tracked.workspaceIds) {
@@ -523,6 +563,8 @@ async function fetchHostContext(orca) {
     listOrcaWorkspaces(orca),
     listOrcaProjects(orca),
   ]);
+  // Keys are realpath-based, so they are only valid for one view of the host state.
+  pathKeyCache.clear();
   return { workspaces: visibleWorkspaces(workspaces, projects), projects };
 }
 
@@ -551,38 +593,65 @@ function visibleWorkspaces(workspaces, projects) {
   });
 }
 
-async function syncOpenWorkspaces(orca) {
-  const context = await fetchHostContext(orca);
-  const projectRecords = [];
-  const workerRecords = [];
+const REGISTER_CONCURRENCY = 4;
 
-  for (const ws of context.workspaces) {
-    const resolution = resolveWorkspaceParent(ws, context);
-    if (resolution.role === 'worker') {
-      workerRecords.push(ws);
-    } else {
-      projectRecords.push(ws);
+async function runPool(items, limit, fn) {
+  let next = 0;
+  const lanes = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const item = items[next++];
+      await fn(item);
     }
-  }
-
-  for (const ws of projectRecords) {
-    await registerWorkspaceRecord(orca, ws, context);
-  }
-  for (const ws of workerRecords) {
-    await registerWorkspaceRecord(orca, ws, context);
-  }
+  });
+  await Promise.all(lanes);
 }
 
-function normalizePathKey(value) {
+// Parents register before their workers (workers read the parent's projectId); within a phase
+// a small window runs concurrently. The first transport failure stops the rest of the pass:
+// the intake is down, and every further attempt would only wait out the socket timeout.
+async function registerRecords(orca, records, context) {
+  const pass = { aborted: false };
+  const passContext = { ...context, pass };
+  const projectRecords = [];
+  const workerRecords = [];
+  for (const ws of records) {
+    const resolution = resolveWorkspaceParent(ws, context);
+    if (resolution.role === 'worker') workerRecords.push(ws);
+    else projectRecords.push(ws);
+  }
+  const register = async (ws) => {
+    if (pass.aborted) return;
+    await registerWorkspaceRecord(orca, ws, passContext);
+  };
+  await runPool(projectRecords, REGISTER_CONCURRENCY, register);
+  await runPool(workerRecords, REGISTER_CONCURRENCY, register);
+}
+
+async function syncOpenWorkspaces(orca) {
+  const health = await checkHealth();
+  if (!health.ok) {
+    // Unreachable intake is logged once (shared with registration); a 5xx skips silently.
+    if (health.status === 0) logIntakeFailure(orca, 'registerProject', '/health', health);
+    return;
+  }
+  const context = await fetchHostContext(orca);
+  await registerRecords(orca, context.workspaces, context);
+}
+
+export function normalizePathKey(value) {
   const raw = String(value ?? '').trim();
   if (raw.length === 0) return '';
+  const cached = pathKeyCache.get(raw);
+  if (cached !== undefined) return cached;
   let resolved = raw;
   try {
     resolved = fs.realpathSync.native(raw);
   } catch {
     // Not on disk (or unreadable): compare the path as written.
   }
-  return resolved.replace(/[\\/]+/g, '\\').replace(/\\+$/, '').toLowerCase();
+  const key = resolved.replace(/[\\/]+/g, '\\').replace(/\\+$/, '').toLowerCase();
+  pathKeyCache.set(raw, key);
+  return key;
 }
 
 function collectOrcaPathKeys(context) {
@@ -622,6 +691,8 @@ function isInsidePath(childKey, parentKey) {
  * parent resolution are kept.
  */
 async function reconcileRegistry(orca, context = null) {
+  if (!(await checkHealth()).ok) return;
+  const listStartedAtMs = Date.now();
   const listed = await listProjects();
   if (!listed.ok) {
     if (listed.status !== 0) logIntakeFailure(orca, 'reconcile', '/projects', listed);
@@ -635,6 +706,7 @@ async function reconcileRegistry(orca, context = null) {
     if (parentKey.length > 0) knownKeys.add(parentKey);
   }
   if (knownKeys.size === 0) return;
+  const knownKeyList = [...knownKeys];
 
   // The registry is shared with native AntiFan projects (customer stores, app folders,
   // browser sessions). Reconcile may ONLY delete rows this plugin itself registered —
@@ -643,6 +715,7 @@ async function reconcileRegistry(orca, context = null) {
     [...registeredByPath.values()].map((entry) => entry.projectId).filter(Boolean),
   );
 
+  const listStartedAt = listStartedAtMs;
   for (const record of listed.projects) {
     const projectId = readTrimmed(record?.project?.id);
     if (projectId.length === 0) continue;
@@ -652,7 +725,7 @@ async function reconcileRegistry(orca, context = null) {
       .filter((key) => key.length > 0);
     if (rootKeys.length === 0) continue;
     const kept = rootKeys.some((rootKey) =>
-      [...knownKeys].some((knownKey) => isInsidePath(rootKey, knownKey)),
+      knownKeyList.some((knownKey) => isInsidePath(rootKey, knownKey)),
     );
     if (kept) continue;
 
@@ -667,6 +740,40 @@ async function reconcileRegistry(orca, context = null) {
     } else {
       logIntakeFailure(orca, 'reconcile', projectId, res);
     }
+  }
+
+  // Re-register what should exist but does not: rows lost while AntiFan was offline or wiped.
+  // Untracked-and-absent workspaces are plain Orca state and registered like a sync would.
+  // A tracked entry whose row vanished is dropped first so it can register again; entries
+  // registered after the listing began are skipped, the listing cannot have seen them.
+  // This also heals the tail of the debounced ownership file a crash may have lost.
+  const registryKeys = new Set();
+  for (const record of listed.projects) {
+    for (const workspace of Array.isArray(record?.workspaces) ? record.workspaces : []) {
+      const key = normalizePathKey(workspace?.rootPath);
+      if (key.length > 0) registryKeys.add(key);
+    }
+    for (const value of [record?.project?.path, record?.project?.rootPath]) {
+      const key = normalizePathKey(value);
+      if (key.length > 0) registryKeys.add(key);
+    }
+  }
+  const missing = [];
+  for (const workspace of hostContext.workspaces) {
+    if (!isLocalWorkspace(workspace)) continue;
+    const rawPath = readTrimmed(workspace?.path ?? workspace?.rootPath);
+    const key = normalizePathKey(rawPath);
+    if (key.length === 0 || registryKeys.has(key)) continue;
+    const normalizedPath = normalizeWorkspacePath(rawPath);
+    const tracked = registeredByPath.get(normalizedPath);
+    if (tracked) {
+      if ((tracked.registeredAt ?? 0) >= listStartedAt) continue;
+      removeTrackedRecord(normalizedPath, tracked, []);
+    }
+    missing.push(workspace);
+  }
+  if (missing.length > 0) {
+    await registerRecords(orca, missing, hostContext);
   }
 }
 
@@ -802,10 +909,12 @@ function disposeListeners() {
 }
 
 function clearTrackedState() {
+  cancelOwnershipFlush();
   registeredByPath.clear();
   pathByWorkspaceId.clear();
   inFlightByPath.clear();
   orphanLoggedPaths.clear();
+  pathKeyCache.clear();
   intakeOfflineLogged = false;
 }
 
@@ -879,7 +988,7 @@ export async function deactivate() {
   clearTrackedState();
   // Rows are unregistered below, so ownership of them ends here regardless of outcome:
   // a failed unregister leaks the row (safe) rather than risking foreign-row deletion later.
-  persistOwnership();
+  flushOwnership();
 
   if (entries.length === 0) return;
 

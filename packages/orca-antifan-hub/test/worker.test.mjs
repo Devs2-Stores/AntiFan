@@ -15,6 +15,8 @@ fs.rmSync(process.env.ANTIFAN_HUB_OWNERSHIP_FILE, { force: true });
 import { fileURLToPath } from 'node:url';
 import activate, {
   whenActivationSettled,
+  flushOwnership,
+  normalizePathKey,
   DEFAULT_REGISTRY_PORT,
   REGISTRY_PORT_ENV,
   createRegistryClient,
@@ -503,7 +505,8 @@ test('worker logs offline intake once, logs orphan-worktree once, and retries wh
   const offlineLogsFirst = host.logs.filter((line) => line.includes('registerProject offline'));
   const orphanLogsFirst = host.logs.filter((line) => line.includes('orphan-worktree'));
   assert.equal(offlineLogsFirst.length, 1);
-  assert.equal(orphanLogsFirst.length, 1);
+  // The health gate skips the initial sync while offline, so no orphan registration ran yet.
+  assert.equal(orphanLogsFirst.length, 0);
 
   // Another open attempt while still offline does not spam offline or orphan logs.
   await host.emit('workspace.changed', {
@@ -606,8 +609,13 @@ test('openProjectTab sends POST /projects/<id>/open with optional workspaceId an
 
 test('antifan-hub.openTab resolves focused workspace, opens parent or worker tab, and handles 409/offline safely', async (t) => {
   let openStatus = 200;
+  const registeredRows = [];
   const server = await startMockRegistryServer((req, res) => {
     if (req.method === 'POST' && req.url === '/projects') {
+      registeredRows.push({
+        project: { id: 'af-proj-1', name: req.jsonBody?.name },
+        workspaces: [{ id: 'x', rootPath: req.jsonBody?.path }],
+      });
       if (req.jsonBody?.role === 'worker') {
         res.writeHead(201, { 'Content-Type': 'application/json' });
         res.end(
@@ -624,7 +632,7 @@ test('antifan-hub.openTab resolves focused workspace, opens parent or worker tab
     }
     if (req.method === 'GET' && req.url === '/projects') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ projects: [] }));
+      res.end(JSON.stringify({ projects: registeredRows }));
       return;
     }
     if (req.method === 'POST' && req.url === '/projects/af-proj-1/open') {
@@ -763,7 +771,17 @@ test('hidden and unowned Orca projects are never registered', async (t) => {
   const server = await startMockRegistryServer((req, res) => {
     if (req.method === 'GET') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ projects: [] }));
+      res.end(
+        JSON.stringify({
+          projects:
+            req.url === '/projects'
+              ? writes.map((body, index) => ({
+                  project: { id: `p${index + 1}`, name: body.name },
+                  workspaces: [{ id: `w${index + 1}`, rootPath: body.path }],
+                }))
+              : [],
+        }),
+      );
       return;
     }
     writes.push(req.jsonBody ?? {});
@@ -884,4 +902,160 @@ test('reconcile drops plugin-owned projects Orca no longer lists, keeps live and
     !deletes.some((entry) => entry.url === '/projects/project-foreign'),
     'foreign (native AntiFan) project must survive reconcile even with no Orca path match',
   );
+});
+
+// Registry mock that remembers what was POSTed so GET /projects stays consistent with writes.
+function createStatefulRegistryHandler({ seededRows = [], healthStatus = 200 } = {}) {
+  const rows = [...seededRows];
+  const posts = [];
+  const handler = (req, res) => {
+    const json = (status, body) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+    if (req.method === 'GET' && req.url === '/health') return json(healthStatus, { ok: healthStatus < 500 });
+    if (req.method === 'GET' && req.url === '/projects') return json(200, { projects: rows });
+    if (req.method === 'POST' && req.url === '/projects') {
+      const body = req.jsonBody ?? {};
+      posts.push(body);
+      const id = `reg-${posts.length}`;
+      rows.push({ project: { id, name: body.name }, workspaces: [{ id: `${id}-ws`, rootPath: body.path }] });
+      return json(201, { projectId: id });
+    }
+    return json(404, { error: 'unexpected' });
+  };
+  return { handler, posts, rows };
+}
+
+async function withRegistryPort(t, port) {
+  const prevPort = process.env[REGISTRY_PORT_ENV];
+  process.env[REGISTRY_PORT_ENV] = String(port);
+  t.after(async () => {
+    await deactivate();
+    if (prevPort === undefined) delete process.env[REGISTRY_PORT_ENV];
+    else process.env[REGISTRY_PORT_ENV] = prevPort;
+  });
+}
+
+test('reconcile re-registers tracked and untracked workspaces missing from the registry, skips present ones', async (t) => {
+  const present = { project: { id: 'reg-present', name: 'Present' }, workspaces: [{ id: 'w', rootPath: 'E:/Work/fake-orca/present' }] };
+  const registry = createStatefulRegistryHandler({ seededRows: [present] });
+  const server = await startMockRegistryServer(registry.handler);
+  t.after(() => server.close());
+  await withRegistryPort(t, server.port);
+
+  // A previous run registered "lost"; AntiFan has since lost the row but ownership survived.
+  const ownershipFile = process.env.ANTIFAN_HUB_OWNERSHIP_FILE;
+  const lostPath = 'E:/Work/fake-orca/lost';
+  fs.writeFileSync(
+    ownershipFile,
+    JSON.stringify({
+      version: 1,
+      entries: {
+        [path.win32.resolve(lostPath).toLowerCase()]: {
+          role: 'project',
+          projectId: 'reg-gone',
+          workspaceId: null,
+          parentPath: null,
+          workspaceIds: ['ws-lost'],
+          path: lostPath,
+          name: 'Lost',
+        },
+      },
+    }),
+    'utf8',
+  );
+
+  const host = createMockOrca({
+    workspaces: [
+      { id: 'ws-lost', kind: 'folder', name: 'Lost', path: lostPath, hostId: 'local' },
+      { id: 'ws-present', kind: 'folder', name: 'Present', path: 'E:/Work/fake-orca/present', hostId: 'local' },
+      { id: 'ws-new', kind: 'folder', name: 'New', path: 'E:/Work/fake-orca/new', hostId: 'local' },
+    ],
+    supportsProjectList: false,
+  });
+  await activate(host.orca);
+  await whenActivationSettled();
+
+  // Sync skips "lost" (still tracked from the ownership file) and posts new + present; only the
+  // reconcile pass can post "lost", and it must not repost rows the registry already lists.
+  const postedPaths = registry.posts.map((body) => body.path).sort();
+  assert.deepEqual(postedPaths, [
+    'E:/Work/fake-orca/lost',
+    'E:/Work/fake-orca/new',
+    'E:/Work/fake-orca/present',
+  ]);
+});
+
+test('ownership writes are coalesced during a burst and flushed on demand', async (t) => {
+  const registry = createStatefulRegistryHandler();
+  const server = await startMockRegistryServer(registry.handler);
+  t.after(() => server.close());
+  await withRegistryPort(t, server.port);
+
+  const ownershipFile = process.env.ANTIFAN_HUB_OWNERSHIP_FILE;
+  fs.rmSync(ownershipFile, { force: true });
+  const workspaces = ['a', 'b', 'c'].map((name) => ({
+    id: `ws-${name}`,
+    kind: 'folder',
+    name,
+    path: `E:/Work/fake-orca/burst-${name}`,
+    hostId: 'local',
+  }));
+  const host = createMockOrca({ workspaces, supportsProjectList: false });
+  await activate(host.orca);
+  await whenActivationSettled();
+
+  assert.equal(registry.posts.length, 3);
+  assert.equal(fs.existsSync(ownershipFile), false, 'no per-registration write happened');
+
+  flushOwnership();
+  const saved = JSON.parse(fs.readFileSync(ownershipFile, 'utf8'));
+  assert.equal(Object.keys(saved.entries).length, 3);
+});
+
+test('sync pass is skipped quietly when the intake health check fails', async (t) => {
+  const registry = createStatefulRegistryHandler({ healthStatus: 503 });
+  const server = await startMockRegistryServer(registry.handler);
+  t.after(() => server.close());
+  await withRegistryPort(t, server.port);
+
+  const host = createMockOrca({
+    workspaces: [{ id: 'ws-h', kind: 'folder', name: 'H', path: 'E:/Work/fake-orca/health', hostId: 'local' }],
+    supportsProjectList: false,
+  });
+  await activate(host.orca);
+  await whenActivationSettled();
+
+  // One probe for the sync pass, one for the reconcile pass; nothing else touches the intake.
+  assert.deepEqual(server.requests.map((r) => `${r.method} ${r.url}`), ['GET /health', 'GET /health']);
+  assert.equal(registry.posts.length, 0);
+  assert.deepEqual(host.logs, []);
+});
+
+test('path key cache is dropped when the host context refreshes', async (t) => {
+  // Closed port: activation must never reach a real intake.
+  const temp = await startMockRegistryServer((_req, res) => res.end());
+  const closedPort = temp.port;
+  await temp.close();
+  await withRegistryPort(t, closedPort);
+
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-hub-keys-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const target = path.join(base, 'target');
+  const link = path.join(base, 'link');
+  fs.mkdirSync(target);
+
+  const host = createMockOrca({ supportsProjectList: false });
+  await activate(host.orca);
+  await whenActivationSettled();
+
+  const beforeLink = normalizePathKey(link);
+  fs.symlinkSync(target, link, 'junction');
+  assert.equal(normalizePathKey(link), beforeLink, 'served from cache until the context refreshes');
+
+  await host.emit('workspace.changed', { context: { workspaceId: 'ws-none', displayName: 'x' } });
+  const afterRefresh = normalizePathKey(link);
+  assert.notEqual(afterRefresh, beforeLink);
+  assert.equal(afterRefresh, normalizePathKey(target));
 });
