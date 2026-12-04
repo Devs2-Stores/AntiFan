@@ -16,7 +16,6 @@ import { performance } from 'node:perf_hooks';
 import { isBenchmarkEnabled, recordBenchmark } from '../benchmark/telemetry';
 import { NativeTabHost } from '../browser/native-tab-host';
 import { TerminalManager, DEFAULT_TERMINAL_CAPSULE_ID, agentTerminalOwnerKey, type SessionSummary } from '../browser/terminal-manager';
-import { parseOwnerKey } from '../project/project-context';
 import { renderMobileRemoteHtml } from './mobile-remote-html';
 import { generateQrSvg } from './qr-generator';
 import {
@@ -1564,8 +1563,6 @@ export class BridgeServer {
               const suppliedProjectId = typeof data.projectId === 'string' ? data.projectId.trim() : undefined;
               const suppliedWorkspaceId = typeof data.workspaceId === 'string' ? data.workspaceId.trim() : undefined;
               const staleAnchor = Boolean(suppliedTabId && !this.hostTabExists(suppliedTabId, this.hostForRpcTab(suppliedTabId)));
-              // Only the explicit declaration is identity: a plain projectId/workspaceId is the
-              // proxy echoing its previous binding (often the default project), not a claim.
               const declaredProjectId = nonEmptyStr(data.declaredProjectId);
               const declaredWorkspaceId = nonEmptyStr(data.declaredWorkspaceId);
               const declaredShopId = nonEmptyStr(data.declaredShopId) ?? nonEmptyStr(data.shopId);
@@ -1574,14 +1571,7 @@ export class BridgeServer {
               const blankScopeSupplied =
                 (Object.prototype.hasOwnProperty.call(data, 'projectId') && data.projectId !== undefined && !suppliedProjectId) ||
                 (Object.prototype.hasOwnProperty.call(data, 'workspaceId') && data.workspaceId !== undefined && !suppliedWorkspaceId);
-              // Resolve the terminal's measured project scope before judging a stale anchor:
-              // a live terminal already anchors the caller's project/workspace when the caller
-              // omitted projectId/workspaceId on re-pair (explicit blank strings stay refused).
-              const pairingTerminalScope = terminalSessionId && typeof this.controlPlaneRuntime?.resolveTerminalScope === 'function'
-                ? this.controlPlaneRuntime.resolveTerminalScope(terminalSessionId)
-                : undefined;
-              const hasMeasuredTerminalScope = pairingTerminalScope?.kind === 'measured';
-              if (staleAnchor && (blankScopeSupplied || !terminalSessionId || !this.controlPlaneRuntime || (!hasMeasuredTerminalScope && (!suppliedProjectId || !suppliedWorkspaceId)))) {
+              if (staleAnchor && (blankScopeSupplied || !this.controlPlaneRuntime)) {
                 throw new CapabilityError('TARGET_STALE', 'Pairing anchor tab is not live in this bridge');
               }
 
@@ -1613,61 +1603,18 @@ export class BridgeServer {
                 }
               }
 
-              const ambientTabFitsScope = (tabId: string | undefined): tabId is string => {
-                if (!tabId) return false;
-                if (pairingTerminalScope?.kind === 'measured') {
-                  if (typeof this.controlPlaneRuntime?.resolveTabAffiliation !== 'function') return true;
-                  const affiliation = this.controlPlaneRuntime.resolveTabAffiliation(tabId);
-                  return !affiliation?.projectId || affiliation.projectId === pairingTerminalScope.projectId;
-                }
-                if (declaredProjectId) {
-                  if (typeof this.controlPlaneRuntime?.resolveTabAffiliation !== 'function') return false;
-                  const affiliation = this.controlPlaneRuntime.resolveTabAffiliation(tabId);
-                  return affiliation?.projectId === declaredProjectId;
-                }
-                if (!terminalSessionId && p0Mode === 'enforce') {
-                  return false;
-                }
-                return true;
-              };
-              const ambientBindingTabId = ambientTabFitsScope(binding?.browserTarget?.tabId)
-                ? binding?.browserTarget?.tabId
-                : undefined;
+              const ambientBindingTabId = binding?.browserTarget?.tabId;
               const evidenceTabId = staleAnchor ? undefined : suppliedTabId || ambientBindingTabId;
-              const staleRecoveryProjectId = suppliedProjectId || (pairingTerminalScope?.kind === 'measured' ? pairingTerminalScope.projectId : undefined);
-              const staleRecoveryWorkspaceId = suppliedWorkspaceId || (pairingTerminalScope?.kind === 'measured' ? pairingTerminalScope.workspaceId : undefined);
-              const allowCwdFallback = !(p0Mode === 'enforce' && !declaredProjectId && !terminalSessionId);
-              let measuredWorkspace;
-              try {
-                measuredWorkspace = this.controlPlaneRuntime?.resolveBrowserSessionWorkspace({
-                  tabId: evidenceTabId,
-                  originTerminalSessionId: terminalSessionId,
-                  projectId: staleAnchor ? staleRecoveryProjectId : undefined,
-                  workspaceId: staleAnchor ? staleRecoveryWorkspaceId : undefined,
-                  declaredProjectId,
-                  declaredWorkspaceId,
-                  requireMeasuredTerminalScope: staleAnchor,
-                  allowCwdFallback,
-                  cwd: allowCwdFallback && typeof data.cwd === 'string' ? data.cwd : undefined,
-                });
-              } catch (scopeError: unknown) {
-                // The anchor is dead, so the caller's projectId/workspaceId are
-                // claims, not evidence. requireMeasuredTerminalScope mints only
-                // for a terminal provably under a project; an unattributed
-                // terminal claims nothing, so refusing recovery would wedge the
-                // proxy forever while honoring the claims would let a stale
-                // anchor plant authority into a named project. Retry once with
-                // the claims stripped and the measured requirement lifted: an
-                // unattributed terminal mints the default binding, and a real
-                // but unmeasurable claim still fails closed on
-                // 'Pairing terminal scope cannot be measured'.
-                const retriable = staleAnchor && terminalSessionId !== undefined && this.controlPlaneRuntime !== null &&
-                  scopeError instanceof CapabilityError && scopeError.code === 'TERMINAL_SCOPE_UNRESOLVED';
-                if (!retriable) throw scopeError;
-                measuredWorkspace = this.controlPlaneRuntime?.resolveBrowserSessionWorkspace({
-                  originTerminalSessionId: terminalSessionId,
-                });
-              }
+              const allowCwdFallback = !(p0Mode === 'enforce' && !declaredProjectId);
+              let measuredWorkspace = this.controlPlaneRuntime?.resolveBrowserSessionWorkspace({
+                tabId: evidenceTabId,
+                projectId: staleAnchor ? suppliedProjectId : undefined,
+                workspaceId: staleAnchor ? suppliedWorkspaceId : undefined,
+                declaredProjectId,
+                declaredWorkspaceId,
+                allowCwdFallback,
+                cwd: allowCwdFallback && typeof data.cwd === 'string' ? data.cwd : undefined,
+              });
               // A first-ever session in a folder (an Orca worktree on its first launch) has no
               // project yet, so the cwd fallback lands on the default workspace. The client that
               // opts in asks the app to resolve-or-mint the project for that exact cwd and
@@ -1686,7 +1633,6 @@ export class BridgeServer {
                   if (bootstrapped) {
                     measuredWorkspace = this.controlPlaneRuntime?.resolveBrowserSessionWorkspace({
                       tabId: evidenceTabId,
-                      originTerminalSessionId: terminalSessionId,
                       declaredProjectId: bootstrapped.projectId,
                       declaredWorkspaceId: bootstrapped.workspaceId,
                       allowCwdFallback: true,
@@ -1737,16 +1683,12 @@ export class BridgeServer {
               let wouldDeny = Boolean(shopCheck.wouldDenyCode);
               let wouldDenyCode: string | null = shopCheck.wouldDenyCode ?? null;
 
-              if (p0Mode === 'warn' && data.defaultImplicitGrantWarn === true && !terminalSessionId) {
+              if (p0Mode === 'warn' && data.defaultImplicitGrantWarn === true) {
                 wouldDeny = true;
                 wouldDenyCode = wouldDenyCode || 'POLICY_DENIED';
               }
 
-              const hasVerifiedIdentity = Boolean(
-                declaredProjectId ||
-                terminalSessionId ||
-                (pairingTerminalScope?.kind === 'measured'),
-              );
+              const hasVerifiedIdentity = Boolean(declaredProjectId);
               const isDefaultOrUnidentified = !hasVerifiedIdentity ||
                 projectId === CONTROL_PLANE_DEFAULT_PROJECT_ID ||
                 projectId === 'default-project';
@@ -1795,16 +1737,8 @@ export class BridgeServer {
               const effectiveTabId = staleAnchor ? undefined :
                 suppliedTabId ||
                 ambientBindingTabId ||
-                (autoTabId && ambientTabFitsScope(autoTabId) && this.hostTabExists(autoTabId, this.hostForRpcTab(autoTabId)) ? autoTabId : undefined);
+                (autoTabId && this.hostTabExists(autoTabId, this.hostForRpcTab(autoTabId)) ? autoTabId : undefined);
               pairingTabIdForAudit = effectiveTabId;
-
-              if (p0Mode === 'warn' && effectiveTabId && typeof this.controlPlaneRuntime?.resolveTabAffiliation === 'function') {
-                const effectiveAffil = this.controlPlaneRuntime.resolveTabAffiliation(effectiveTabId);
-                if (effectiveAffil?.projectId && effectiveAffil.projectId !== projectId) {
-                  wouldDeny = true;
-                  wouldDenyCode = wouldDenyCode || 'POLICY_DENIED';
-                }
-              }
 
               const effectiveHost = effectiveTabId ? this.hostForRpcTab(effectiveTabId) : this.tabHost;
               const liveTabUrl = effectiveTabId ? this.getLiveTabUrl(effectiveTabId, effectiveHost) : undefined;
@@ -1823,15 +1757,6 @@ export class BridgeServer {
                     ...(resolvedUrl ? { url: resolvedUrl } : {}),
                   }
                 : undefined;
-              // The terminal this proxy runs in, stamped exactly as `createCliSession` stamps it: only when
-              // that terminal provably lives in the project the attachment is minted under. Without it a
-              // pairing-minted attachment has no origin, so it loses its home terminal whenever its tab names
-              // none, and a Leader terminal's agent can never be recognised as the Leader.
-              const originScope = pairingTerminalScope;
-              const originTerminalSessionId = originScope?.kind === 'measured' &&
-                originScope.projectId === projectId && originScope.workspaceId === workspaceId
-                ? terminalSessionId
-                : undefined;
 
               const { launch } = await this.attachmentRegistry.issueAttachment(
                 runId,
@@ -1848,7 +1773,6 @@ export class BridgeServer {
                   browserEpoch: browserTarget?.browserEpoch,
                   documentGeneration: browserTarget?.documentGeneration,
                   ttlMs: 3_600_000,
-                  ...(originTerminalSessionId ? { originTerminalSessionId } : {}),
                   ...(shopId !== undefined ? { shopId } : {}),
                   ...(environment !== undefined ? { environment } : {}),
                   actor,
@@ -2366,12 +2290,7 @@ export class BridgeServer {
               }
               const boundTabId = attachmentRecord?.tabId || attachmentRecord?.browserTarget?.tabId;
               const explicitTabId = typeof data.tabId === 'string' && data.tabId.trim() ? data.tabId.trim() : undefined;
-              if (explicitTabId && boundTabId && explicitTabId !== boundTabId) {
-                res.writeHead(403, responseHeaders);
-                res.end(JSON.stringify({ success: false, error: `Forbidden: attachment token bound to tab "${boundTabId}", cannot target "${data.tabId}"` }));
-                return;
-              }
-              const targetTabId = boundTabId || explicitTabId;
+              const targetTabId = explicitTabId || boundTabId;
               if (!targetTabId) {
                 res.writeHead(400, responseHeaders);
                 res.end(JSON.stringify({ success: false, error: 'TARGET_REQUIRED', message: 'TARGET_REQUIRED: Attachment token has no bound tab and no explicit tabId was specified.' }));
@@ -3366,11 +3285,7 @@ export class BridgeServer {
             }
 
             let resolvedShopCheck: { shopId?: string; environment?: ShopEnvironment; wouldDenyCode?: string } = {};
-            const preCheckProjectId = terminalSessionId
-              ? (this.controlPlaneRuntime.resolveTerminalScope(terminalSessionId).kind === 'measured'
-                  ? (this.controlPlaneRuntime.resolveTerminalScope(terminalSessionId) as { kind: 'measured'; projectId: string }).projectId
-                  : declaredProjectId)
-              : declaredProjectId;
+            const preCheckProjectId = declaredProjectId;
             if (preCheckProjectId) {
               resolvedShopCheck = this.validateDeclaredShopAndEnv(
                 preCheckProjectId,
@@ -3390,7 +3305,7 @@ export class BridgeServer {
             const grantRanksStart: Record<string, number> = { read: 1, write: 2, execute: 3, eval: 4 };
             const requestedStartGrant = nonEmptyStartStr(p.grant);
             let effectiveStartGrant: 'read' | 'write' | 'execute' | 'eval';
-            const hasStartIdentity = Boolean(declaredProjectId || terminalSessionId);
+            const hasStartIdentity = Boolean(declaredProjectId);
             if (!hasStartIdentity) {
               if (p0Mode === 'enforce') {
                 if (requestedStartGrant && (grantRanksStart[requestedStartGrant] ?? 99) > grantRanksStart.read!) {
@@ -3430,255 +3345,166 @@ export class BridgeServer {
               }
               tabId = effective;
             } else {
-              if (terminalSessionId) {
-                mintTarget = await this.resolveMintTarget({ terminalSessionId });
-                const sessionHost = mintTarget?.host ?? this.tabHost;
-                if (typeof sessionHost.getTerminalAgentAffinity === 'function') {
-                  const affinity = sessionHost.getTerminalAgentAffinity(terminalSessionId, terminalGen);
-                  if (affinity) {
-                    let affinityMatchesProject = true;
-                    if (this.controlPlaneRuntime && typeof this.controlPlaneRuntime.resolveTerminalScope === 'function') {
-                      const terminalScope = this.controlPlaneRuntime.resolveTerminalScope(terminalSessionId);
-                      if (terminalScope.kind === 'measured' && typeof this.controlPlaneRuntime.resolveTabAffiliation === 'function') {
-                        const tabAffiliation = this.controlPlaneRuntime.resolveTabAffiliation(affinity.tabId);
-                        if (tabAffiliation?.projectId && tabAffiliation.projectId !== terminalScope.projectId) {
-                          affinityMatchesProject = false;
-                          console.warn(
-                            `[antifan] startSession: tab previously attached to terminal ${terminalSessionId}#${terminalGen} (${affinity.tabId}) ` +
-                            `measures in project '${tabAffiliation.projectId}', not the terminal's measured project '${terminalScope.projectId}'. ` +
-                            `Discarding foreign affinity and auto-provisioning a replacement agent tab in the terminal's project.`
-                          );
-                          if (typeof sessionHost.releaseSessionTabPool === 'function') {
-                            sessionHost.releaseSessionTabPool(terminalSessionId);
-                          }
-                        }
-                      }
-                    }
-                    if (affinityMatchesProject && affinity.status === 'alive' && this.hostTabExists(affinity.tabId, sessionHost)) {
-                      tabId = affinity.tabId;
-                    } else if (affinityMatchesProject) {
-                      const closedNotice = affinity.lastUrl ? `(${affinity.lastUrl})` : `(${affinity.tabId})`;
-                      console.warn(
-                        `[antifan] startSession: tab previously attached to terminal ${terminalSessionId}#${terminalGen} ${closedNotice} was closed or dead; auto-provisioning a replacement agent tab.`
+              const targetAttachmentId = typeof p.attachmentId === 'string' && p.attachmentId.trim() ? p.attachmentId.trim() : boundAttachmentId;
+              const ownTabId = this.boundTabIdFor(targetAttachmentId);
+              if (ownTabId) {
+                mintTarget = await this.resolveMintTarget({ boundTabId: ownTabId });
+                tabId = ownTabId;
+              } else {
+                const registry = this.attachmentRegistry || this.controlPlaneRuntime?.runs?.attachments;
+                const boundRecord = boundAttachmentId && registry ? registry.getRecord(boundAttachmentId) : undefined;
+                if (boundRecord?.projectId && requestProjectId && requestProjectId !== boundRecord.projectId) {
+                  throw new CapabilityError(
+                    'PROJECT_MISMATCH',
+                    `Requested project '${requestProjectId}' conflicts with bound attachment project '${boundRecord.projectId}'`,
+                    { requestedProjectId: requestProjectId, attachmentProjectId: boundRecord.projectId }
+                  );
+                }
+                if (boundRecord?.workspaceId && requestWorkspaceId && requestWorkspaceId !== boundRecord.workspaceId) {
+                  throw new CapabilityError(
+                    'WORKSPACE_MISMATCH',
+                    `Requested workspace '${requestWorkspaceId}' conflicts with bound attachment workspace '${boundRecord.workspaceId}'`,
+                    { requestedWorkspaceId: requestWorkspaceId, attachmentWorkspaceId: boundRecord.workspaceId }
+                  );
+                }
+
+                let mintProjectId: string | undefined = requestProjectId === CONTROL_PLANE_DEFAULT_PROJECT_ID ? undefined : requestProjectId;
+                const allowStartCwdFallback = p0Mode !== 'enforce' && !declaredProjectId;
+                if (typeof this.controlPlaneRuntime.resolveWorkspaceForSession === 'function') {
+                  if (declaredProjectId) {
+                    const declaredWs = this.controlPlaneRuntime.resolveWorkspaceForSession({
+                      projectId: declaredProjectId,
+                      workspaceId: declaredWorkspaceId,
+                      allowCwdFallback: false,
+                      strictProjectResolution: true,
+                    });
+                    if (boundRecord?.projectId && boundRecord.projectId !== CONTROL_PLANE_DEFAULT_PROJECT_ID && declaredWs.projectId !== boundRecord.projectId) {
+                      throw new CapabilityError(
+                        'PROJECT_MISMATCH',
+                        `Declared project '${declaredWs.projectId}' conflicts with bound attachment project '${boundRecord.projectId}'`,
+                        { declaredProjectId: declaredWs.projectId, attachmentProjectId: boundRecord.projectId }
                       );
                     }
-                  }
-                }
-                if (!tabId) {
-                  const currentAutoTab = typeof sessionHost.getAutomationTabId === 'function' ? sessionHost.getAutomationTabId() : undefined;
-                  if (currentAutoTab && this.hostTabExists(currentAutoTab, sessionHost)) {
-                    const targetAttachmentId = typeof p.attachmentId === 'string' && p.attachmentId.trim() ? p.attachmentId.trim() : boundAttachmentId;
-                    const registry = this.attachmentRegistry || this.controlPlaneRuntime?.runs?.attachments;
-                    const attachmentRecord = targetAttachmentId && registry ? registry.getRecord(targetAttachmentId) : undefined;
-                    const belongsToThisAttachment = Boolean(
-                      attachmentRecord && (attachmentRecord.tabId === currentAutoTab || attachmentRecord.browserTarget?.tabId === currentAutoTab)
-                    );
-
-                    if (belongsToThisAttachment) {
-                      tabId = currentAutoTab;
-                      if (typeof sessionHost.bindTerminalAgentAffinity === 'function') {
-                        sessionHost.bindTerminalAgentAffinity(terminalSessionId, terminalGen, currentAutoTab);
-                      }
+                    if (boundRecord?.workspaceId && declaredWorkspaceId && declaredWs.id !== boundRecord.workspaceId) {
+                      throw new CapabilityError(
+                        'WORKSPACE_MISMATCH',
+                        `Declared workspace '${declaredWs.id}' conflicts with bound attachment workspace '${boundRecord.workspaceId}'`,
+                        { declaredWorkspaceId: declaredWs.id, attachmentWorkspaceId: boundRecord.workspaceId }
+                      );
                     }
-                  }
-                }
-                if (!tabId) {
-                  const reusableBlankId = typeof sessionHost.findReusableIdleBlankTab === 'function'
-                    ? sessionHost.findReusableIdleBlankTab({
-                        terminalSessionId,
-                        projectId: mintTarget?.projectId,
-                        capsuleId: mintTarget?.capsuleId,
-                      })
-                    : undefined;
-                  if (reusableBlankId) {
-                    tabId = reusableBlankId;
-                  } else {
-                    console.warn(`[antifan] startSession: terminal ${terminalSessionId}#${terminalGen} has no affinity in this instance (pid ${process.pid}); provisioning a local agent tab. A foreign attach was likely corrected.`);
-                    // The anchor is minted on the terminal's owning window and stamped with
-                    // the terminal's capsule — the ambient capsule is never a substitute.
-                    tabId = sessionHost.createTab('about:blank', wantsVisibleTab, {
-                      plane: wantsVisibleTab ? 'user' : 'agent',
-                      createdByTerminalId: terminalSessionId,
-                      ...(mintTarget?.capsuleId ? { capsuleId: mintTarget.capsuleId } : {}),
-                      ...(mintTarget?.projectId ? { projectId: mintTarget.projectId } : {}),
-                    });
-                    mintedTabs.push({ id: tabId, host: sessionHost });
-                  }
-                  if (typeof sessionHost.bindTerminalAgentAffinity === 'function') {
-                    sessionHost.bindTerminalAgentAffinity(terminalSessionId, terminalGen, tabId);
-                    boundAffinityTerminalId = terminalSessionId;
-                    boundAffinityHost = sessionHost;
-                  }
-                }
-              } else {
-                // Phase 2 (steps 2/3): reuse ONLY the authorized browser target this
-                // exact attachment already owns (attachment-record browserTarget).
-                // NEVER fall back to another session's global automation target
-                // (previous reuse of getAutomationTabId() made session B latch onto
-                // session A's tab, clobbering the bound invocation). If there is no
-                // owned live tab, provision a dedicated agent tab
-                // immediately (never inspect activeTabId / foreground).
-                const targetAttachmentId = typeof p.attachmentId === 'string' && p.attachmentId.trim() ? p.attachmentId.trim() : boundAttachmentId;
-                const ownTabId = this.boundTabIdFor(targetAttachmentId);
-                if (ownTabId) {
-                  mintTarget = await this.resolveMintTarget({ boundTabId: ownTabId });
-                  tabId = ownTabId;
-                } else {
-                  const registry = this.attachmentRegistry || this.controlPlaneRuntime?.runs?.attachments;
-                  const boundRecord = boundAttachmentId && registry ? registry.getRecord(boundAttachmentId) : undefined;
-                  if (boundRecord?.projectId && requestProjectId && requestProjectId !== boundRecord.projectId) {
-                    throw new CapabilityError(
-                      'PROJECT_MISMATCH',
-                      `Requested project '${requestProjectId}' conflicts with bound attachment project '${boundRecord.projectId}'`,
-                      { requestedProjectId: requestProjectId, attachmentProjectId: boundRecord.projectId }
-                    );
-                  }
-                  if (boundRecord?.workspaceId && requestWorkspaceId && requestWorkspaceId !== boundRecord.workspaceId) {
-                    throw new CapabilityError(
-                      'WORKSPACE_MISMATCH',
-                      `Requested workspace '${requestWorkspaceId}' conflicts with bound attachment workspace '${boundRecord.workspaceId}'`,
-                      { requestedWorkspaceId: requestWorkspaceId, attachmentWorkspaceId: boundRecord.workspaceId }
-                    );
-                  }
-
-                  let mintProjectId: string | undefined = requestProjectId === CONTROL_PLANE_DEFAULT_PROJECT_ID ? undefined : requestProjectId;
-                  const allowStartCwdFallback = p0Mode !== 'enforce' && !declaredProjectId;
-                  if (typeof this.controlPlaneRuntime.resolveWorkspaceForSession === 'function') {
-                    if (declaredProjectId) {
-                      const declaredWs = this.controlPlaneRuntime.resolveWorkspaceForSession({
-                        projectId: declaredProjectId,
-                        workspaceId: declaredWorkspaceId,
-                        allowCwdFallback: false,
-                        strictProjectResolution: true,
+                    effectiveProjectId = declaredWs.projectId;
+                    effectiveWorkspaceId = declaredWs.id;
+                    mintProjectId = declaredWs.projectId === CONTROL_PLANE_DEFAULT_PROJECT_ID ? undefined : declaredWs.projectId;
+                  } else if (allowStartCwdFallback && requestCwd) {
+                    const cwdWorkspace = this.controlPlaneRuntime.resolveWorkspaceForSession({ cwd: requestCwd });
+                    if (requestProjectId && requestProjectId !== cwdWorkspace.projectId) {
+                      throw new CapabilityError(
+                        'PROJECT_MISMATCH',
+                        `Requested project '${requestProjectId}' conflicts with cwd project '${cwdWorkspace.projectId}'`,
+                        { requestedProjectId: requestProjectId, cwdProjectId: cwdWorkspace.projectId, cwd: requestCwd }
+                      );
+                    }
+                    if (requestWorkspaceId && requestWorkspaceId !== cwdWorkspace.id) {
+                      throw new CapabilityError(
+                        'WORKSPACE_MISMATCH',
+                        `Requested workspace '${requestWorkspaceId}' conflicts with cwd workspace '${cwdWorkspace.id}'`,
+                        { requestedWorkspaceId: requestWorkspaceId, cwdWorkspaceId: cwdWorkspace.id, cwd: requestCwd }
+                      );
+                    }
+                    if (boundRecord?.projectId && cwdWorkspace.projectId !== boundRecord.projectId) {
+                      throw new CapabilityError(
+                        'PROJECT_MISMATCH',
+                        `Resolved cwd project '${cwdWorkspace.projectId}' conflicts with bound attachment project '${boundRecord.projectId}'`,
+                        { cwdProjectId: cwdWorkspace.projectId, attachmentProjectId: boundRecord.projectId, cwd: requestCwd }
+                      );
+                    }
+                    if (boundRecord?.workspaceId && cwdWorkspace.id !== boundRecord.workspaceId) {
+                      throw new CapabilityError(
+                        'WORKSPACE_MISMATCH',
+                        `Resolved cwd workspace '${cwdWorkspace.id}' conflicts with bound attachment workspace '${boundRecord.workspaceId}'`,
+                        { cwdWorkspaceId: cwdWorkspace.id, attachmentWorkspaceId: boundRecord.workspaceId, cwd: requestCwd }
+                      );
+                    }
+                    if (cwdWorkspace.projectId !== CONTROL_PLANE_DEFAULT_PROJECT_ID) {
+                      startWouldDeny = true;
+                      startWouldDenyCode = startWouldDenyCode || 'PROJECT_IDENTITY_REQUIRED';
+                    }
+                    effectiveProjectId = cwdWorkspace.projectId;
+                    effectiveWorkspaceId = cwdWorkspace.id;
+                    mintProjectId = cwdWorkspace.projectId === CONTROL_PLANE_DEFAULT_PROJECT_ID ? undefined : cwdWorkspace.projectId;
+                  } else if (requestProjectId && requestWorkspaceId) {
+                    let explicitWs;
+                    try {
+                      explicitWs = this.controlPlaneRuntime.resolveWorkspaceForSession({
+                        projectId: requestProjectId,
+                        workspaceId: requestWorkspaceId,
                       });
-                      if (boundRecord?.projectId && boundRecord.projectId !== CONTROL_PLANE_DEFAULT_PROJECT_ID && declaredWs.projectId !== boundRecord.projectId) {
-                        throw new CapabilityError(
-                          'PROJECT_MISMATCH',
-                          `Declared project '${declaredWs.projectId}' conflicts with bound attachment project '${boundRecord.projectId}'`,
-                          { declaredProjectId: declaredWs.projectId, attachmentProjectId: boundRecord.projectId }
-                        );
-                      }
-                      if (boundRecord?.workspaceId && declaredWorkspaceId && declaredWs.id !== boundRecord.workspaceId) {
-                        throw new CapabilityError(
-                          'WORKSPACE_MISMATCH',
-                          `Declared workspace '${declaredWs.id}' conflicts with bound attachment workspace '${boundRecord.workspaceId}'`,
-                          { declaredWorkspaceId: declaredWs.id, attachmentWorkspaceId: boundRecord.workspaceId }
-                        );
-                      }
-                      effectiveProjectId = declaredWs.projectId;
-                      effectiveWorkspaceId = declaredWs.id;
-                      mintProjectId = declaredWs.projectId === CONTROL_PLANE_DEFAULT_PROJECT_ID ? undefined : declaredWs.projectId;
-                    } else if (allowStartCwdFallback && requestCwd) {
-                      const cwdWorkspace = this.controlPlaneRuntime.resolveWorkspaceForSession({ cwd: requestCwd });
-                      if (requestProjectId && requestProjectId !== cwdWorkspace.projectId) {
-                        throw new CapabilityError(
-                          'PROJECT_MISMATCH',
-                          `Requested project '${requestProjectId}' conflicts with cwd project '${cwdWorkspace.projectId}'`,
-                          { requestedProjectId: requestProjectId, cwdProjectId: cwdWorkspace.projectId, cwd: requestCwd }
-                        );
-                      }
-                      if (requestWorkspaceId && requestWorkspaceId !== cwdWorkspace.id) {
-                        throw new CapabilityError(
-                          'WORKSPACE_MISMATCH',
-                          `Requested workspace '${requestWorkspaceId}' conflicts with cwd workspace '${cwdWorkspace.id}'`,
-                          { requestedWorkspaceId: requestWorkspaceId, cwdWorkspaceId: cwdWorkspace.id, cwd: requestCwd }
-                        );
-                      }
-                      if (boundRecord?.projectId && cwdWorkspace.projectId !== boundRecord.projectId) {
-                        throw new CapabilityError(
-                          'PROJECT_MISMATCH',
-                          `Resolved cwd project '${cwdWorkspace.projectId}' conflicts with bound attachment project '${boundRecord.projectId}'`,
-                          { cwdProjectId: cwdWorkspace.projectId, attachmentProjectId: boundRecord.projectId, cwd: requestCwd }
-                        );
-                      }
-                      if (boundRecord?.workspaceId && cwdWorkspace.id !== boundRecord.workspaceId) {
-                        throw new CapabilityError(
-                          'WORKSPACE_MISMATCH',
-                          `Resolved cwd workspace '${cwdWorkspace.id}' conflicts with bound attachment workspace '${boundRecord.workspaceId}'`,
-                          { cwdWorkspaceId: cwdWorkspace.id, attachmentWorkspaceId: boundRecord.workspaceId, cwd: requestCwd }
-                        );
-                      }
-                      if (cwdWorkspace.projectId !== CONTROL_PLANE_DEFAULT_PROJECT_ID) {
-                        startWouldDeny = true;
-                        startWouldDenyCode = startWouldDenyCode || 'PROJECT_IDENTITY_REQUIRED';
-                      }
-                      effectiveProjectId = cwdWorkspace.projectId;
-                      effectiveWorkspaceId = cwdWorkspace.id;
-                      mintProjectId = cwdWorkspace.projectId === CONTROL_PLANE_DEFAULT_PROJECT_ID ? undefined : cwdWorkspace.projectId;
-                    } else if (requestProjectId && requestWorkspaceId) {
-                      let explicitWs;
-                      try {
-                        explicitWs = this.controlPlaneRuntime.resolveWorkspaceForSession({
-                          projectId: requestProjectId,
-                          workspaceId: requestWorkspaceId,
+                    } catch (err: unknown) {
+                      if (err instanceof Error && err.message.includes('Workspace does not belong to Project')) {
+                        throw new CapabilityError('PROJECT_MISMATCH', err.message, {
+                          requestedProjectId: requestProjectId,
+                          requestedWorkspaceId: requestWorkspaceId,
                         });
-                      } catch (err: unknown) {
-                        if (err instanceof Error && err.message.includes('Workspace does not belong to Project')) {
-                          throw new CapabilityError('PROJECT_MISMATCH', err.message, {
-                            requestedProjectId: requestProjectId,
-                            requestedWorkspaceId: requestWorkspaceId,
-                          });
-                        }
-                        throw err;
                       }
-                      effectiveProjectId = explicitWs.projectId;
-                      effectiveWorkspaceId = explicitWs.id;
-                      mintProjectId = explicitWs.projectId === CONTROL_PLANE_DEFAULT_PROJECT_ID ? undefined : explicitWs.projectId;
-                    } else if (boundRecord?.projectId) {
-                      effectiveProjectId = requestProjectId ?? boundRecord.projectId;
-                      effectiveWorkspaceId = requestWorkspaceId ?? boundRecord.workspaceId;
-                      if (effectiveProjectId && effectiveWorkspaceId) {
-                        const boundWs = this.controlPlaneRuntime.resolveWorkspaceForSession({
-                          projectId: effectiveProjectId,
-                          workspaceId: effectiveWorkspaceId,
-                        });
-                        effectiveProjectId = boundWs.projectId;
-                        effectiveWorkspaceId = boundWs.id;
-                      }
-                      mintProjectId = effectiveProjectId === CONTROL_PLANE_DEFAULT_PROJECT_ID ? undefined : effectiveProjectId;
-                    } else if (requestProjectId) {
-                      if (requestProjectId === CONTROL_PLANE_DEFAULT_PROJECT_ID) {
-                        mintProjectId = undefined;
-                      } else {
-                        if (typeof this.controlPlaneRuntime.projects?.listProjects === 'function') {
-                          const openProject = this.controlPlaneRuntime.projects.listProjects().some(
-                            (proj) => proj.id === requestProjectId && proj.state === 'open'
-                          );
-                          if (!openProject) {
-                            throw new CapabilityError(
-                              'PROJECT_MISMATCH',
-                              `Requested project '${requestProjectId}' is not an open registered project`,
-                              { requestedProjectId: requestProjectId }
-                            );
-                          }
-                        }
-                        mintProjectId = requestProjectId;
-                      }
-                    } else {
-                      const defaultWs = this.controlPlaneRuntime.resolveWorkspaceForSession({});
-                      effectiveProjectId = defaultWs.projectId;
-                      effectiveWorkspaceId = defaultWs.id;
-                      mintProjectId = defaultWs.projectId === CONTROL_PLANE_DEFAULT_PROJECT_ID ? undefined : defaultWs.projectId;
+                      throw err;
                     }
-                  }
-                  mintTarget = await this.resolveMintTarget({ projectId: mintProjectId });
-                  const mintHost = mintTarget?.host ?? this.tabHost;
-                  const reusableBlankId = typeof mintHost.findReusableIdleBlankTab === 'function'
-                    ? mintHost.findReusableIdleBlankTab({
-                        projectId: mintTarget?.projectId ?? mintProjectId,
-                        capsuleId: mintTarget?.capsuleId,
-                      })
-                    : undefined;
-                  if (reusableBlankId) {
-                    tabId = reusableBlankId;
+                    effectiveProjectId = explicitWs.projectId;
+                    effectiveWorkspaceId = explicitWs.id;
+                    mintProjectId = explicitWs.projectId === CONTROL_PLANE_DEFAULT_PROJECT_ID ? undefined : explicitWs.projectId;
+                  } else if (boundRecord?.projectId) {
+                    effectiveProjectId = requestProjectId ?? boundRecord.projectId;
+                    effectiveWorkspaceId = requestWorkspaceId ?? boundRecord.workspaceId;
+                    if (effectiveProjectId && effectiveWorkspaceId) {
+                      const boundWs = this.controlPlaneRuntime.resolveWorkspaceForSession({
+                        projectId: effectiveProjectId,
+                        workspaceId: effectiveWorkspaceId,
+                      });
+                      effectiveProjectId = boundWs.projectId;
+                      effectiveWorkspaceId = boundWs.id;
+                    }
+                    mintProjectId = effectiveProjectId === CONTROL_PLANE_DEFAULT_PROJECT_ID ? undefined : effectiveProjectId;
+                  } else if (requestProjectId) {
+                    if (requestProjectId === CONTROL_PLANE_DEFAULT_PROJECT_ID) {
+                      mintProjectId = undefined;
+                    } else {
+                      if (typeof this.controlPlaneRuntime.projects?.listProjects === 'function') {
+                        const openProject = this.controlPlaneRuntime.projects.listProjects().some(
+                          (proj) => proj.id === requestProjectId && proj.state === 'open'
+                        );
+                        if (!openProject) {
+                          throw new CapabilityError(
+                            'PROJECT_MISMATCH',
+                            `Requested project '${requestProjectId}' is not an open registered project`,
+                            { requestedProjectId: requestProjectId }
+                          );
+                        }
+                      }
+                      mintProjectId = requestProjectId;
+                    }
                   } else {
-                    tabId = mintHost.createTab('about:blank', wantsVisibleTab, {
-                      plane: wantsVisibleTab ? 'user' : 'agent',
-                      ...(mintTarget?.capsuleId ? { capsuleId: mintTarget.capsuleId } : {}),
-                      ...(mintTarget?.projectId ? { projectId: mintTarget.projectId } : {}),
-                    });
-                    mintedTabs.push({ id: tabId, host: mintHost });
+                    const defaultWs = this.controlPlaneRuntime.resolveWorkspaceForSession({});
+                    effectiveProjectId = defaultWs.projectId;
+                    effectiveWorkspaceId = defaultWs.id;
+                    mintProjectId = defaultWs.projectId === CONTROL_PLANE_DEFAULT_PROJECT_ID ? undefined : defaultWs.projectId;
                   }
+                }
+                mintTarget = await this.resolveMintTarget({ projectId: mintProjectId });
+                const mintHost = mintTarget?.host ?? this.tabHost;
+                const reusableBlankId = typeof mintHost.findReusableIdleBlankTab === 'function'
+                  ? mintHost.findReusableIdleBlankTab({
+                      projectId: mintTarget?.projectId ?? mintProjectId,
+                      capsuleId: mintTarget?.capsuleId,
+                    })
+                  : undefined;
+                if (reusableBlankId) {
+                  tabId = reusableBlankId;
+                } else {
+                  tabId = mintHost.createTab('about:blank', wantsVisibleTab, {
+                    plane: wantsVisibleTab ? 'user' : 'agent',
+                    ...(mintTarget?.capsuleId ? { capsuleId: mintTarget.capsuleId } : {}),
+                    ...(mintTarget?.projectId ? { projectId: mintTarget.projectId } : {}),
+                  });
+                  mintedTabs.push({ id: tabId, host: mintHost });
                 }
               }
             }
@@ -3712,111 +3538,24 @@ export class BridgeServer {
             } : undefined;
 
             const ownerPid = typeof p.ownerPid === 'number' && p.ownerPid > 0 ? p.ownerPid : undefined;
-            const allowCliCwdFallback = !(p0Mode === 'enforce' && !declaredProjectId && !terminalSessionId);
-            let res;
-            try {
-              res = await this.controlPlaneRuntime.createCliSession({
-                projectId: effectiveProjectId,
-                workspaceId: effectiveWorkspaceId,
-                declaredProjectId,
-                declaredWorkspaceId,
-                allowCwdFallback: allowCliCwdFallback,
-                cwd: allowCliCwdFallback ? requestCwd : undefined,
-                backendId: p.backendId || 'cli',
-                grant: effectiveStartGrant,
-                tabId,
-                browserEpoch: p.browserEpoch,
-                ttlMs: typeof p.ttlMs === 'number' ? Math.min(Math.max(p.ttlMs, 10_000), 86_400_000) : 7_200_000,
-                ownerPid,
-                originTerminalSessionId: terminalSessionId,
-                shopId: resolvedShopCheck.shopId,
-                environment: resolvedShopCheck.environment,
-                actor: startActor,
-              });
-            } catch (err: unknown) {
-              // Recover only from the project-policy refusal of a tab THIS call inferred:
-              // the structured details name that exact tab, so an unrelated POLICY_DENIED
-              // (or a refusal about another tab) is rethrown, not retried.
-              const policyDetails = err instanceof CapabilityError && err.code === 'POLICY_DENIED' ? err.details : undefined;
-              if (
-                tabId &&
-                !p.tabId &&
-                terminalSessionId &&
-                policyDetails?.tabId === tabId &&
-                typeof policyDetails.measuredProjectId === 'string'
-              ) {
-                console.warn(
-                  `[antifan] startSession: inferred tab '${tabId}' failed project policy check for terminal '${terminalSessionId}'. Provisioning a fresh tab in terminal project...`
-                );
-                const sessionHost = mintTarget?.host ?? this.tabHost;
-                if (typeof sessionHost.releaseSessionTabPool === 'function') {
-                  sessionHost.releaseSessionTabPool(terminalSessionId);
-                }
-                const prevMintedIndex = mintedTabs.findIndex((m) => m.id === tabId);
-                if (prevMintedIndex >= 0) {
-                  const prevMinted = mintedTabs[prevMintedIndex]!;
-                  mintedTabs.splice(prevMintedIndex, 1);
-                  try {
-                    if (typeof prevMinted.host.closeTab === 'function') {
-                      prevMinted.host.closeTab(prevMinted.id, 'agent-mint-rollback');
-                    }
-                  } catch (e) {
-                    console.warn(`[antifan] Failed to close replaced minted tab ${prevMinted.id}`, e);
-                  }
-                  try {
-                    if (typeof prevMinted.host.tombstoneTerminalAgentAffinity === 'function') {
-                      prevMinted.host.tombstoneTerminalAgentAffinity(prevMinted.id);
-                    }
-                  } catch {}
-                }
-                const reusableRetryId = typeof sessionHost.findReusableIdleBlankTab === 'function'
-                  ? sessionHost.findReusableIdleBlankTab({
-                      terminalSessionId,
-                      projectId: mintTarget?.projectId,
-                      capsuleId: mintTarget?.capsuleId,
-                    })
-                  : undefined;
-                if (reusableRetryId) {
-                  tabId = reusableRetryId;
-                } else {
-                  tabId = sessionHost.createTab('about:blank', wantsVisibleTab, {
-                    plane: wantsVisibleTab ? 'user' : 'agent',
-                    createdByTerminalId: terminalSessionId,
-                    ...(mintTarget?.capsuleId ? { capsuleId: mintTarget.capsuleId } : {}),
-                    ...(mintTarget?.projectId ? { projectId: mintTarget.projectId } : {}),
-                  });
-                  mintedTabs.push({ id: tabId, host: sessionHost });
-                }
-                if (typeof sessionHost.bindTerminalAgentAffinity === 'function') {
-                  sessionHost.bindTerminalAgentAffinity(terminalSessionId, terminalGen, tabId);
-                  boundAffinityTerminalId = terminalSessionId;
-                  boundAffinityHost = sessionHost;
-                }
-                if (!tabId || !this.hostTabExists(tabId, sessionHost)) {
-                  throw new Error(`TAB_NOT_FOUND: no live agent tab is available for this session (tabId '${tabId || 'none provisioned'}')`);
-                }
-                res = await this.controlPlaneRuntime.createCliSession({
-                  projectId: effectiveProjectId,
-                  workspaceId: effectiveWorkspaceId,
-                  declaredProjectId,
-                  declaredWorkspaceId,
-                  allowCwdFallback: allowCliCwdFallback,
-                  cwd: allowCliCwdFallback ? requestCwd : undefined,
-                  backendId: p.backendId || 'cli',
-                  grant: effectiveStartGrant,
-                  tabId,
-                  browserEpoch: p.browserEpoch,
-                  ttlMs: typeof p.ttlMs === 'number' ? Math.min(Math.max(p.ttlMs, 10_000), 86_400_000) : 7_200_000,
-                  ownerPid,
-                  originTerminalSessionId: terminalSessionId,
-                  shopId: resolvedShopCheck.shopId,
-                  environment: resolvedShopCheck.environment,
-                  actor: startActor,
-                });
-              } else {
-                throw err;
-              }
-            }
+            const allowCliCwdFallback = !(p0Mode === 'enforce' && !declaredProjectId);
+            const res = await this.controlPlaneRuntime.createCliSession({
+              projectId: effectiveProjectId,
+              workspaceId: effectiveWorkspaceId,
+              declaredProjectId,
+              declaredWorkspaceId,
+              allowCwdFallback: allowCliCwdFallback,
+              cwd: allowCliCwdFallback ? requestCwd : undefined,
+              backendId: p.backendId || 'cli',
+              grant: effectiveStartGrant,
+              tabId,
+              browserEpoch: p.browserEpoch,
+              ttlMs: typeof p.ttlMs === 'number' ? Math.min(Math.max(p.ttlMs, 10_000), 86_400_000) : 7_200_000,
+              ownerPid,
+              shopId: resolvedShopCheck.shopId,
+              environment: resolvedShopCheck.environment,
+              actor: startActor,
+            });
 
             if (!preCheckProjectId && declaredShopId) {
               try {
@@ -3849,14 +3588,6 @@ export class BridgeServer {
             startAuditShopId = resolvedShopCheck.shopId ?? startAuditShopId;
             startAuditEnv = resolvedShopCheck.environment;
             startAuditTabId = res.launch.tabId || tabId;
-
-            if (p0Mode === 'warn' && startAuditTabId && typeof this.controlPlaneRuntime.resolveTabAffiliation === 'function') {
-              const affil = this.controlPlaneRuntime.resolveTabAffiliation(startAuditTabId);
-              if (affil?.projectId && affil.projectId !== res.launch.projectId) {
-                startWouldDeny = true;
-                startWouldDenyCode = startWouldDenyCode || 'POLICY_DENIED';
-              }
-            }
 
             this.emitPairingAudit({
               attachmentId: res.launch.attachmentId,
@@ -3901,7 +3632,6 @@ export class BridgeServer {
                 this.capabilityTransport.recordSessionCreatedTab(res.launch.attachmentId, minted.id, {
                   projectId: res.launch.projectId,
                   workspaceId: res.launch.workspaceId,
-                  originTerminalSessionId: terminalSessionId,
                 });
               }
             }
@@ -4150,17 +3880,11 @@ export class BridgeServer {
             // The new tab belongs to the window its attributed tab belongs to and carries
             // that tab's capsule — minting on the construction host would land it (and its
             // lifecycle) in whichever window happened to boot first.
-            const openAttachmentId = boundAttachmentId || (typeof p.attachmentId === 'string' && p.attachmentId.trim() ? p.attachmentId.trim() : undefined);
-            const openAttachmentRecord = openAttachmentId
-              ? (this.attachmentRegistry || this.controlPlaneRuntime?.runs?.attachments)?.getRecord?.(openAttachmentId)
-              : undefined;
-            const originTerminalSessionId = openAttachmentRecord?.originTerminalSessionId;
             const mintTarget = await this.resolveMintTarget({ boundTabId: targetTabId });
             const mintHost = mintTarget?.host ?? this.tabHost;
             const tabId = mintHost.createTab(p.url, activate, {
               ephemeral: isEphemeral,
               ...(p.userFacing === true ? { plane: 'user' as const } : isAgentCaller ? { plane: 'agent' as const } : {}),
-              ...(originTerminalSessionId ? { createdByTerminalId: originTerminalSessionId } : {}),
               ...(mintTarget?.capsuleId ? { capsuleId: mintTarget.capsuleId } : {}),
               ...(mintTarget?.projectId ? { projectId: mintTarget.projectId } : {}),
             });
@@ -5112,37 +4836,15 @@ export class BridgeServer {
    * minting anyway would put the anchor under the ambient capsule of another window.
    */
   private async resolveMintTarget(opts: BridgeMintTargetRequest): Promise<BridgeMintTargetResolution | undefined> {
-    const tm = TerminalManager.getInstance();
-    const terminalSessionId = typeof opts.terminalSessionId === 'string' && opts.terminalSessionId.trim() ? opts.terminalSessionId.trim() : undefined;
-    // A terminal no project claims is given its project (from the folder it runs in) before
-    // anything below reads its owner key or capsule; a terminal that already names a project
-    // is untouched, and one no project can be chosen for refuses here, typed.
-    if (terminalSessionId && this.controlPlaneRuntime) await this.controlPlaneRuntime.ensureTerminalProject(terminalSessionId);
-    // 'default' is the daemon's unattributed sentinel, not a workspace stamp — a session
-    // carrying it must never pin a tab under that literal id.
-    const stampedCapsuleId = terminalSessionId ? tm.sessionCapsuleId(terminalSessionId) : undefined;
-    const capsuleId = stampedCapsuleId === DEFAULT_TERMINAL_CAPSULE_ID ? undefined : stampedCapsuleId;
-    const ownerKey = terminalSessionId
-      ? (typeof tm.sessionOwnerKey === 'function' ? tm.sessionOwnerKey(terminalSessionId) : undefined)
-      : undefined;
-    const parsedOwner = parseOwnerKey(ownerKey);
-    const projectClaimed = parsedOwner.kind === 'project' || parsedOwner.kind === 'malformed';
-    const resolution = this.mintHostResolver ? await this.mintHostResolver({ ...opts, terminalSessionId }) : undefined;
-    if (projectClaimed && (!resolution?.host || !resolution.capsuleId)) {
-      throw new CapabilityError(
-        'TERMINAL_SCOPE_UNRESOLVED',
-        `TERMINAL_SCOPE_UNRESOLVED: Cannot mint an agent tab from terminal '${terminalSessionId}': a project owns it, but no owning window ` +
-          `or verified capsule could be resolved for it. The anchor would land in the ambient capsule of another window.`,
-        { terminalSessionId, ownerKey }
-      );
-    }
+    const resolution = this.mintHostResolver ? await this.mintHostResolver(opts) : undefined;
     if (!resolution) {
-      return capsuleId ? { host: this.tabHost, capsuleId } : undefined;
+      return undefined;
     }
-    // The resolver is authoritative on the capsule: it verified the stamp against the live
-    // capsule store, so a dropped/undefined capsuleId there means "mint unpinned", never
-    // "resurrect whatever the session happened to be stamped with".
-    return { host: resolution.host, capsuleId: resolution.capsuleId, ...(resolution.projectId ? { projectId: resolution.projectId } : {}) };
+    return {
+      host: resolution.host,
+      capsuleId: resolution.capsuleId,
+      ...(resolution.projectId ? { projectId: resolution.projectId } : {}),
+    };
   }
 
   /** Defensive tab-existence check: hasTab is an optional host capability.

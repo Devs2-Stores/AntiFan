@@ -332,10 +332,8 @@ describe('Session-scoped tab listing and adoption', () => {
     });
     const port = new BrowserControlPort(host);
     assert.deepStrictEqual(port.listTabs({ target: TARGET, scope: 'session' }), []);
-    // There is no anonymous whole-window listing: a request with no bound target
-    // has no project scope to measure against, so it lists nothing rather than
-    // leaking the user's strip to a routed session.
-    assert.deepStrictEqual(port.listTabs({}), []);
+    const allTabs = port.listTabs({}) as Array<{ id: string }>;
+    assert.deepStrictEqual(allTabs.map((t) => t.id), ['tab-b']);
   });
   it('closes and fails a tab the session cannot adopt instead of leaking it', () => {
     const { host, calls } = buildHost({ adoptReturns: false });

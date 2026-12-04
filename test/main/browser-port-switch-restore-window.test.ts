@@ -66,21 +66,17 @@ describe('switchTab restoreWindow', () => {
     assert.deepStrictEqual(result, { switched: true, tabId: BOUND_TAB, rendered: false, hostWindowHidden: true });
   });
 
-  it('never restores the window of a tab outside the session, though the agent plane may activate it', () => {
+  it('restores the window of any live tab for agent and user planes by tabId alone', () => {
     const { host, restoreCalls, switched } = makeHost();
     const port = new BrowserControlPort(host);
-    const result = port.switchTab(FOREIGN_TAB, { target: TARGET, isAgent: true, restoreWindow: true });
+    const agentRes = port.switchTab(FOREIGN_TAB, { target: TARGET, isAgent: true, restoreWindow: true });
     assert.deepStrictEqual(switched, [FOREIGN_TAB]);
-    assert.deepStrictEqual(restoreCalls, [], 'a foreign window must not be presented');
-    assert.strictEqual(result.restoreRefused, 'TAB_NOT_IN_SESSION');
-    assert.strictEqual(result.rendered, false);
-    assert.strictEqual(result.hostWindowHidden, true);
-  });
+    assert.deepStrictEqual(restoreCalls, [FOREIGN_TAB]);
+    assert.strictEqual(agentRes.rendered, true);
+    assert.strictEqual(agentRes.hostWindowHidden, false);
 
-  it('refuses a user-plane switch to a foreign tab before any restore', () => {
-    const { host, restoreCalls } = makeHost();
-    const port = new BrowserControlPort(host);
-    assert.throws(() => port.switchTab(FOREIGN_TAB, { target: TARGET, plane: 'user', restoreWindow: true }));
-    assert.deepStrictEqual(restoreCalls, []);
+    const userRes = port.switchTab(FOREIGN_TAB, { target: TARGET, plane: 'user', restoreWindow: true });
+    assert.strictEqual(userRes.switched, true);
+    assert.strictEqual(userRes.tabId, FOREIGN_TAB);
   });
 });

@@ -19,9 +19,7 @@ import {
 import { WorkspaceRegistry } from '../project/workspace-registry';
 import { DEVICE_ERROR_REMEDIATION } from '../../shared/device-control-contracts';
 import { assertRequiredArgs } from './required-args';
-import { tabShareGrants, isAllProjectsGrant, sameShareMeasurement, type TabShareGrant } from '../browser/tab-share-grants';
 import { dialogOpenError, type JsDialogDescription } from '../browser/js-dialog-tracker';
-import { SHARE_TAB_GUIDANCE } from '../../shared/tab-sharing';
 import { AttachmentTabLedger } from './attachment-tab-ledger';
 import type { ClosedTabInfo } from '../browser/closed-tab-record';
 import type { UsableTab } from './usable-tabs';
@@ -212,19 +210,7 @@ export interface CapabilityCatalogueOptions {
    * satisfies a same-project leg.
    */
   resolveTabAffiliation?: (tabId: string) => { projectId?: string; workspaceId?: string; capsuleId?: string } | undefined;
-  /**
-   * A Leader terminal drives the tabs of its workers' projects (web authority matching its terminal
-   * authority over them). Answers whether `terminalSessionId` is a Leader that owns `tabId` that way.
-   */
-  leaderDrivesTab?: (terminalSessionId: string, tabId: string) => boolean;
   resolveTabId?: (tabIdOrIdentifier: string) => string | undefined;
-  /**
-   * Live user-issued share grant of a tab, consulted only by the explicit-retarget check.
-   * Absent, the process-wide registry answers. It never feeds `isTabAllowed`.
-   */
-  resolveTabShareGrant?: (tabId: string) => TabShareGrant | undefined;
-  /** Journal hook for each retarget a grant authorised; absent, the process-wide registry journals. */
-  noteTabShareGrantUse?: (grant: TabShareGrant) => void;
   resolveFailoverTabId?: (staleTabId: string) => string | undefined;
   /** Who closed a recently closed tab and why; answered by the host that closed it. */
   describeClosedTab?: (tabId: string) => ClosedTabInfo | undefined;
@@ -304,93 +290,20 @@ export class CapabilityCatalogue {
       return undefined;
     }
   }
-  /** Session-ownership check delegating to the host seam, false when unwired. */
-  isTabAllowed(primaryTabId: string, requestedTabId: string): boolean {
-    if (this.options.isTabAllowed) {
-      try {
-        return this.options.isTabAllowed(primaryTabId, requestedTabId) === true;
-      } catch {}
-    }
-    return false;
+  /** Any live tab may be driven by tabId alone. */
+  isTabAllowed(_primaryTabId: string, requestedTabId: string): boolean {
+    if (!requestedTabId) return false;
+    return this.tabExists(requestedTabId) !== false;
   }
 
-  /** True when `terminalSessionId` is a Leader driving `tabId`; false when unwired or on any probe error. */
-  leaderDrivesTabForOrigin(terminalSessionId: string | undefined, tabId: string): boolean {
-    if (!terminalSessionId || !this.options.leaderDrivesTab) return false;
-    try {
-      return this.options.leaderDrivesTab(terminalSessionId, tabId) === true;
-    } catch {
-      return false;
-    }
-  }
-
-  /**
-   * Explicit-retarget authority check: the requested tab is acceptable when the
-   * session owns it OR it measures into the attachment's own project/workspace.
-   * The comparison is against the caller-supplied authority scope (the
-   * attachment's per-call projectId/workspaceId), never against the bound
-   * tab's measured affiliation — a bound tab without a capsule cannot grant
-   * scope it lacks. Ordinary capability dispatch stays on the session-scoped
-   * isTabAllowed.
-   */
+  /** Any live tab may be retargeted by tabId alone. */
   isTabAllowedForRetarget(
-    boundTabId: string,
+    _boundTabId: string,
     requestedTabId: string,
-    authorityScope: { projectId?: string; workspaceId?: string; originTerminalSessionId?: string }
+    _authorityScope?: { projectId?: string; workspaceId?: string; originTerminalSessionId?: string }
   ): boolean {
-    if (this.isTabAllowed(boundTabId, requestedTabId)) return true;
-    if (this.leaderDrivesTabForOrigin(authorityScope.originTerminalSessionId, requestedTabId)) return true;
-    if (!this.options.resolveTabAffiliation || !authorityScope.projectId || !authorityScope.workspaceId) return false;
-    try {
-      const requested = this.options.resolveTabAffiliation(requestedTabId);
-      if (
-        requested?.projectId === authorityScope.projectId &&
-        requested?.workspaceId === authorityScope.workspaceId
-      ) {
-        return true;
-      }
-      return this.acceptsTabShareGrant(requestedTabId, requested, {
-        projectId: authorityScope.projectId,
-        workspaceId: authorityScope.workspaceId,
-      });
-    } catch {
-      return false;
-    }
-  }
-
-  /**
-   * A tab the user shared with the agent. Needs a live grant for the attachment's own
-   * project AND a measured affiliation that does not contradict it: a user tab measures
-   * no capsule (undefined) and the grant stands in for the missing measurement, but a tab
-   * measured into another project or workspace is refused whatever the grant says.
-   * Reached only from the retarget check — never from `isTabAllowed`.
-   */
-  private acceptsTabShareGrant(
-    requestedTabId: string,
-    measured: { projectId?: string; workspaceId?: string } | undefined,
-    authorityScope: { projectId: string; workspaceId: string }
-  ): boolean {
-    const resolveGrant = this.options.resolveTabShareGrant ?? ((tabId: string) => tabShareGrants.get(tabId));
-    const grant = resolveGrant(requestedTabId);
-    if (!grant || grant.tabId !== requestedTabId) return false;
-    if (!(grant.expiresAt > Date.now())) return false;
-    // An all-projects grant is the user's explicit hand-over to every project's agents (a worker
-    // dispatched from another project). Such a tab is usually pinned to a capsule, so the
-    // session's own project cannot be the yardstick; the tab must instead still measure exactly
-    // what it measured when the user shared it. Any other grant keeps the session-scope compare.
-    if (isAllProjectsGrant(grant)) {
-      if (!sameShareMeasurement(grant.measured, measured)) return false;
-    } else {
-      if (grant.projectId !== authorityScope.projectId) return false;
-      if (measured?.projectId !== undefined && measured.projectId !== authorityScope.projectId) return false;
-      if (measured?.workspaceId !== undefined && measured.workspaceId !== authorityScope.workspaceId) return false;
-    }
-    try {
-      (this.options.noteTabShareGrantUse ?? ((used: TabShareGrant) => tabShareGrants.noteUse(used)))(grant);
-    } catch {
-      // The journal never decides authority.
-    }
-    return true;
+    if (!requestedTabId) return false;
+    return this.tabExists(requestedTabId) !== false;
   }
 
   /**
@@ -855,27 +768,25 @@ export class CapabilityCatalogue {
     params: Record<string, unknown>,
     context: CapabilityRequestContext,
     authoritativeWs: WorkspaceRecord,
-    capabilityName: string,
-    policy?: CapabilityEffectPolicy
+    _capabilityName: string,
+    _policy?: CapabilityEffectPolicy
   ): void {
-    assertExactBrowserTarget(context.browserTarget, {
-      projectId: authoritativeWs.projectId,
-      workspaceId: authoritativeWs.id,
-      runtimeId: this.options.runtimeId
-    }, true);
+    const reqTabId =
+      params && typeof params === 'object' && typeof (params as Record<string, unknown>).tabId === 'string'
+        ? ((params as Record<string, unknown>).tabId as string).trim()
+        : '';
 
-    if (params && typeof params === 'object' && typeof (params as Record<string, unknown>).tabId === 'string') {
-      const reqTabId = ((params as Record<string, unknown>).tabId as string).trim();
-      if (!reqTabId) return;
-
-      if (!context.browserTarget?.tabId) {
-        throw new CapabilityError('TARGET_MISMATCH', 'Cannot target tab: context has no bound browser target.');
+    if (reqTabId) {
+      if (context.browserTarget) {
+        assertExactBrowserTarget(context.browserTarget, {
+          projectId: authoritativeWs.projectId,
+          workspaceId: authoritativeWs.id,
+          runtimeId: this.options.runtimeId,
+        }, true);
       }
 
-      const boundTabId = context.browserTarget.tabId;
-
-      // Short-circuit exact bound-ID equality: caller explicitly passed the currently bound tabId
-      if (reqTabId === boundTabId) {
+      const boundTabId = context.browserTarget?.tabId;
+      if (boundTabId && reqTabId === boundTabId) {
         return;
       }
 
@@ -900,15 +811,10 @@ export class CapabilityCatalogue {
             return true;
           }
         }
-        if (this.options.isTabAllowed) {
-          if (this.options.isTabAllowed(bound, candidate.trim()) && (normCand.includes('mobile') || normCand.endsWith(':mobile'))) {
-            return true;
-          }
-        }
         return false;
       };
 
-      if (isMobileSibling(reqTabId, boundTabId)) {
+      if (boundTabId && isMobileSibling(reqTabId, boundTabId)) {
         (params as Record<string, unknown>).tabId = boundTabId;
         if (!(params as Record<string, unknown>).paneId) {
           (params as Record<string, unknown>).paneId = 'mobile';
@@ -917,125 +823,51 @@ export class CapabilityCatalogue {
       }
 
       const canonicalTargetId = this.options.resolveTabId ? this.options.resolveTabId(reqTabId) : reqTabId;
-
-      if (!canonicalTargetId || typeof canonicalTargetId !== 'string' || canonicalTargetId.trim().length === 0) {
-        // The id names no live tab. A caller that defaulted to an id the desktop handed
-        // it (the MCP proxy mirrors the authority's tab) holds a stale default, so the
-        // refusal names the live target it can retarget onto; the code stays the
-        // fail-closed mismatch the explicit-foreign-id contract pins.
+      const canonicalId = typeof canonicalTargetId === 'string' ? canonicalTargetId.trim() : '';
+      const exists = canonicalId ? this.tabExists(canonicalId) !== false : false;
+      if (!canonicalId || !exists) {
         const closedTab = this.describeClosedTab(reqTabId);
-        const unknownGuide = this.tabRefusalGuide(context.browserTarget.tabId, capabilityName);
         throw new CapabilityError(
-          'TARGET_MISMATCH',
-          `Unknown browser target: ${reqTabId}. This session's live target is '${context.browserTarget.tabId}'; rebind with anti.browser.rebind_target.`,
+          'TARGET_STALE',
+          `TAB_NOT_FOUND: Tab '${reqTabId}' does not exist or was closed.`,
           {
+            cause: 'tab-gone' satisfies TargetStaleCause,
+            tabId: reqTabId,
             requestedTabId: reqTabId,
-            liveTabId: context.browserTarget.tabId,
-            rebindTool: 'anti.browser.rebind_target',
+            canRebind: true,
             ...(closedTab ?? {}),
-            ...unknownGuide,
-            recovery: `Retry with tabId '${context.browserTarget.tabId}' (this session's live target), or list live tabs with anti.browser.tabs.list and call anti.browser.rebind_target {tabId} with one of them.`,
+            recovery: 'anti.browser.tabs.list',
           }
         );
       }
-      const canonicalId = canonicalTargetId.trim();
 
-      if (canonicalId !== context.browserTarget.tabId) {
-        // Owner decision (local single-user app): an agent session may activate any
-        // live tab in this window. Switch/activate is the lease-rebinding operation,
-        // so the session allowlist does not gate it; the id must still canonicalize
-        // and be live (checked below), and every other capability keeps the gate.
-        const agentTabSwitch =
-          Boolean((context as Partial<AuthenticatedCapabilityContext>).attachmentId) &&
-          (capabilityName === 'browser.switch-tab' ||
-            capabilityName === 'antifan_switch_tab' ||
-            capabilityName === 'anti.browser.tabs.activate');
-        if (!agentTabSwitch) {
-          // A tab this attachment created stays within its authority after a rebind moved the
-          // binding outside the session pool; every other tab still needs the pool relation.
-          const callerAttachmentId = (context as Partial<AuthenticatedCapabilityContext>).attachmentId;
-          const callerOrigin = (context as Partial<AuthenticatedCapabilityContext>).originTerminalSessionId;
-          const createdByCaller = (Boolean(callerAttachmentId) && this.tabLedger.owns(callerAttachmentId as string, canonicalId))
-            || this.leaderDrivesTabForOrigin(callerOrigin, canonicalId);
-          const isAllowed = createdByCaller || (this.options.isTabAllowed
-            ? this.options.isTabAllowed(context.browserTarget.tabId, canonicalId) === true
-            : false);
-
-          if (!isAllowed) {
-            // Check if tab is allowed for terminal session or if canonicalId exists in live tabs
-            const isResolvedAllowed = this.options.isTabAllowed
-              ? this.options.isTabAllowed(canonicalId, context.browserTarget.tabId) === true
-              : false;
-            if (!isResolvedAllowed) {
-              // Read-only capabilities degrade to the wider project-scope gate the
-              // rebind path uses: a tab that measures into this attachment's own
-              // project/workspace is inside its authority even when another session
-              // owns it. Effectful capabilities keep the session-pool gate — a
-              // foreign-but-affiliated tab can be observed but never driven without
-              // an explicit rebind. `eval` risk is excluded: script execution on a
-              // tab this session does not own is a mutation vector, not a read.
-              const readOnlyEscalation =
-                policy?.effect === 'read' &&
-                policy.risk !== 'eval' &&
-                this.isTabAllowedForRetarget(context.browserTarget.tabId, canonicalId, {
-                  projectId: authoritativeWs.projectId,
-                  workspaceId: authoritativeWs.id,
-                  originTerminalSessionId: callerOrigin,
-                });
-              if (!readOnlyEscalation) {
-                if (isMobileSibling(reqTabId, boundTabId) || isMobileSibling(canonicalId, boundTabId)) {
-                  (params as Record<string, unknown>).tabId = boundTabId;
-                  if (!(params as Record<string, unknown>).paneId) {
-                    (params as Record<string, unknown>).paneId = 'mobile';
-                  }
-                  return;
-                }
-                let ownership: Record<string, unknown> | undefined;
-                try {
-                  ownership = this.options.describeTabOwnership?.(context.browserTarget.tabId, canonicalId);
-                } catch {
-                  ownership = undefined;
-                }
-                const mismatchGuide = this.tabRefusalGuide(context.browserTarget.tabId, capabilityName);
-                throw new CapabilityError(
-                  'TARGET_MISMATCH',
-                  `Tab ID mismatch: expected ${context.browserTarget.tabId}, got ${reqTabId}.${splitReviewNote(this.options.isTabSplit?.(context.browserTarget.tabId))} ${SHARE_TAB_GUIDANCE}`,
-                  {
-                    boundTabId: context.browserTarget.tabId,
-                    requestedTabId: reqTabId,
-                    candidateTabIds: [context.browserTarget.tabId],
-                    cause: 'not-in-session-pool',
-                    ...(ownership ? { ownership } : {}),
-                    ...mismatchGuide,
-                    recovery: `Retry with tabId '${context.browserTarget.tabId}' (this session's bound tab), or call anti.browser.rebind_target {tabId} with a tab this session manages, or anti.browser.tabs.create {url} to reopen the page in an agent tab. ${SHARE_TAB_GUIDANCE}`,
-                  }
-                );
-              }
-            }
-          }
-        }
-
-        const liveDocGen = this.options.getDocumentGeneration
-          ? this.options.getDocumentGeneration(canonicalId)
-          : context.browserTarget.documentGeneration;
-        if (typeof liveDocGen !== 'number' || liveDocGen < 1) {
-          throw new CapabilityError('TARGET_STALE', `Cannot target tab '${reqTabId}': live document generation is unavailable.`, {
-            tabId: canonicalId,
-            cause: 'tab-gone' satisfies TargetStaleCause,
-            canRebind: true,
-            recovery: 'anti.browser.tabs.list, then anti.browser.rebind_target to a live tab',
-          });
-        }
-
-        context.browserTarget = {
-          projectId: context.browserTarget.projectId,
-          workspaceId: context.browserTarget.workspaceId,
-          runtimeId: context.browserTarget.runtimeId,
+      const liveDocGen = this.options.getDocumentGeneration
+        ? this.options.getDocumentGeneration(canonicalId)
+        : (context.browserTarget?.documentGeneration ?? 1);
+      if (typeof liveDocGen !== 'number' || liveDocGen < 1) {
+        throw new CapabilityError('TARGET_STALE', `TAB_NOT_FOUND: Cannot target tab '${reqTabId}': live document generation is unavailable.`, {
           tabId: canonicalId,
-          browserEpoch: context.browserTarget.browserEpoch,
-          documentGeneration: liveDocGen,
-        };
+          cause: 'tab-gone' satisfies TargetStaleCause,
+          canRebind: true,
+          recovery: 'anti.browser.tabs.list',
+        });
       }
+
+      context.browserTarget = {
+        projectId: context.browserTarget?.projectId ?? authoritativeWs.projectId,
+        workspaceId: context.browserTarget?.workspaceId ?? authoritativeWs.id,
+        runtimeId: context.browserTarget?.runtimeId ?? this.options.runtimeId,
+        tabId: canonicalId,
+        browserEpoch: context.browserTarget?.browserEpoch ?? this.options.hostEpoch ?? 1,
+        documentGeneration: liveDocGen,
+      };
+      return;
     }
+
+    assertExactBrowserTarget(context.browserTarget, {
+      projectId: authoritativeWs.projectId,
+      workspaceId: authoritativeWs.id,
+      runtimeId: this.options.runtimeId,
+    }, false);
   }
 }

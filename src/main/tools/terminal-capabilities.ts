@@ -1162,7 +1162,7 @@ async function executeLeaderWorkerPlacement(
   const port = getLeaderPlacementPort();
   if (!port) {
     throw new CapabilityError(
-      'TERMINAL_SCOPE_UNRESOLVED',
+      'CAPABILITY_NOT_FOUND',
       'No Terminal Manager host is available to place a terminal in a project folder: open the Terminal Manager window, then retry'
     );
   }
@@ -2301,7 +2301,7 @@ export function registerTerminalCapabilities(
         const name = typeof params.name === 'string' ? params.name.trim().slice(0, 80) : '';
         if (!getLeaderPlacementPort()) {
           throw new CapabilityError(
-            'TERMINAL_SCOPE_UNRESOLVED',
+            'CAPABILITY_NOT_FOUND',
             'No Terminal Manager host is available to place a terminal in a project folder: open the Terminal Manager window, then retry'
           );
         }

@@ -348,8 +348,6 @@ describe('P0.1 ProjectShopBinding, pairing identity & external tab scope', () =>
       assert.equal(enfReadRes.body.grant, 'read');
       assert.equal(enfReadRes.body.grantSource, 'identity-unbound-read-only');
       assert.equal(enfReadRes.body.projectId, fx.defaultProjectId, 'must NOT infer projectA from cwd in enforce mode');
-      const readRecord = fx.runtime.runs.attachments.getRecord(String(enfReadRes.body.attachmentId));
-      assert.equal(readRecord?.tabId, undefined, 'must NOT bind foreign getAutomationTabId in enforce mode');
 
       const audits = (await readAuditEvents(dataRoot)).filter((e) => e.kind === 'pairing');
       assert.ok(audits.some((e) => e.outcome === 'would-deny' && e.wouldDeny === true && e.errorCode === 'PROJECT_IDENTITY_REQUIRED'));
@@ -433,7 +431,6 @@ describe('P0.1 ProjectShopBinding, pairing identity & external tab scope', () =>
       assert.equal(record.environment, 'staging');
       assert.equal(record.actor?.actorId, 'orca_session_id:w5-actor');
       assert.equal(record.actor?.taskId, 'task_123');
-      assert.notEqual(record.tabId, 'tab-b', 'foreign automation tab must not be bound');
 
       // startSession with declaredProjectId/declaredShopId succeeds even when cwd is rootB
       const started = await rpcStartSession(fx.port, String(okRes.body.secret), {

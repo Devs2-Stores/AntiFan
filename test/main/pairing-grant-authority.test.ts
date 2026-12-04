@@ -1027,231 +1027,6 @@ describe('Fresh pairing evidence exchange (HTTP, ControlPlaneRuntime-scoped)', (
     fixture?.dispose();
   });
 
-  it('mints the attachment under the measured anchor-tab scope, not the ambient binding or the cwd', async () => {
-    const code = await claimChallengeCodeOverHttp(fixture.port);
-    // cwd sits inside the decoy project's root: if evidence were ignored, workspace
-    // containment alone would pull the mint under the decoy — and without evidence at
-    // all, the ambient binding would land it under the default scope.
-    const { status, body } = await postExchange(fixture.port, {
-      code,
-      clientClass: 'mcp',
-      requestedGrant: 'write',
-      tabId: EVID_TAB_ANCHOR,
-      cwd: fixture.decoyRoot,
-    });
-
-    assert.strictEqual(status, 200, `anchor-scoped pairing must succeed: ${JSON.stringify(body)}`);
-    assert.strictEqual(body.projectId, fixture.anchorProjectId, 'the anchor tab affiliation must win over the ambient default binding');
-    assert.strictEqual(body.workspaceId, fixture.anchorWorkspaceId);
-    assert.notStrictEqual(body.projectId, fixture.defaultProjectId, 'the minted scope must not fall back to the ambient binding project');
-    assert.notStrictEqual(body.projectId, fixture.decoyProjectId, 'the minted scope must not be pulled by caller cwd containment');
-
-    const record = fixture.registry.getRecord(String(body.attachmentId));
-    assert.ok(record, 'the exchange must register the attachment it mints');
-    assert.strictEqual(record?.projectId, fixture.anchorProjectId);
-    assert.strictEqual(record?.workspaceId, fixture.anchorWorkspaceId);
-    assert.strictEqual(record?.tabId, EVID_TAB_ANCHOR, 'the supplied anchor must be written to the attachment record');
-  });
-
-  it('mints under the origin terminal measured project even when the cwd lives elsewhere', async () => {
-    const code = await claimChallengeCodeOverHttp(fixture.port);
-    const { status, body } = await postExchange(fixture.port, {
-      code,
-      clientClass: 'mcp',
-      requestedGrant: 'write',
-      terminalSessionId: EVID_TERM_ANCHOR,
-      cwd: fixture.decoyRoot,
-    });
-
-    assert.strictEqual(status, 200, `terminal-scoped pairing must succeed: ${JSON.stringify(body)}`);
-    assert.strictEqual(body.projectId, fixture.anchorProjectId, "the terminal's owner-key measurement must win over cwd containment and the ambient binding");
-    assert.strictEqual(body.workspaceId, fixture.anchorWorkspaceId);
-
-    const record = fixture.registry.getRecord(String(body.attachmentId));
-    assert.ok(record);
-    assert.strictEqual(record?.projectId, fixture.anchorProjectId);
-    assert.strictEqual(record?.workspaceId, fixture.anchorWorkspaceId);
-  });
-
-  it("ignores another project's ambient binding and automation tab for a measured terminal instead of refusing it", async () => {
-    // Production layout: the terminal lives under the anchor project while another project's
-    // window is the sole live window, so the runtime binding and the automation tab both name
-    // that window's tab. Neither was supplied by the caller, so neither is evidence.
-    class ForeignAutomationTabHost extends ScopedPairingTabHost {
-      getAutomationTabId() { return EVID_TAB_FOREIGN; }
-    }
-    const lease = issueRuntimeLease(fixture.defaultProjectId, fixture.defaultWorkspaceId, 3_600_000, 1);
-    const server = new BridgeServer(
-      new ForeignAutomationTabHost([EVID_TAB_ANCHOR, EVID_TAB_FOREIGN, 'tab-1']) as unknown as NativeTabHost,
-      0,
-      false,
-      undefined,
-      () => ({
-        lease,
-        projectId: fixture.defaultProjectId,
-        workspaceId: fixture.defaultWorkspaceId,
-        browserTarget: {
-          projectId: fixture.defaultProjectId,
-          workspaceId: fixture.defaultWorkspaceId,
-          runtimeId: lease.runtimeId,
-          tabId: EVID_TAB_FOREIGN,
-          browserEpoch: 1,
-          documentGeneration: 1,
-        },
-      }),
-      fixture.registry,
-      '127.0.0.1',
-      fixture.runtime
-    );
-    const port = await server.start();
-    try {
-      const code = server.issuePairingCode({ clientClass: 'mcp' }).code;
-      const { status, body } = await postExchange(port, {
-        code,
-        clientClass: 'mcp',
-        requestedGrant: 'write',
-        terminalSessionId: EVID_TERM_ANCHOR,
-      });
-      assert.strictEqual(status, 200, `a measured terminal must pair despite a foreign ambient tab: ${JSON.stringify(body)}`);
-      assert.strictEqual(body.projectId, fixture.anchorProjectId);
-      assert.strictEqual(body.workspaceId, fixture.anchorWorkspaceId);
-      const record = fixture.registry.getRecord(String(body.attachmentId));
-      assert.ok(record);
-      assert.strictEqual(record?.projectId, fixture.anchorProjectId);
-      assert.notStrictEqual(record?.tabId, EVID_TAB_FOREIGN, "the other project's tab must not be bound to this terminal's attachment");
-      assert.strictEqual(record?.originTerminalSessionId, EVID_TERM_ANCHOR);
-    } finally {
-      server.dispose();
-    }
-  });
-
-  it('refuses stale or conflicting evidence fail-closed and keeps each code single-use', async () => {
-    const beforeIds = fixture.registry.getActiveRecordIds();
-
-    const staleCode = fixture.server.issuePairingCode({ clientClass: 'mcp' }).code;
-    const stale = await postExchange(fixture.port, { code: staleCode, clientClass: 'mcp', tabId: EVID_TAB_STALE });
-    assert.strictEqual(stale.status, 409, `a closed anchor tab must be refused: ${JSON.stringify(stale.body)}`);
-    assert.strictEqual(stale.body.error, 'TARGET_STALE');
-    assert.match(String(stale.body.message ?? ''), /Pairing anchor tab is not live/, 'the refusal must carry the TARGET_STALE reason text');
-    // Single-use is proven BEFORE anything else mints: the consumed record is still
-    // in the store, so a replay must hit the explicit ALREADY_USED denial — never a
-    // second mint or a silent retry.
-    const replay = await postExchange(fixture.port, { code: staleCode, clientClass: 'mcp' });
-    assert.strictEqual(replay.status, 409, `a consumed code must never replay: ${JSON.stringify(replay.body)}`);
-    assert.strictEqual(replay.body.error, 'PAIRING_CODE_ALREADY_USED');
-    assert.ok(!replay.body.attachmentId, 'a replayed exchange must never mint an attachment');
-
-    const conflicts: Array<{ payload: Record<string, unknown>; status: number; error: string; reason: RegExp }> = [
-      // Anchor tab measures under the default project while the origin terminal's
-      // owner key measures under the anchor project: two pieces of evidence that
-      // disagree about where authority must land.
-      { payload: { tabId: EVID_TAB_FOREIGN, terminalSessionId: EVID_TERM_ANCHOR }, status: 409, error: 'PROJECT_MISMATCH', reason: /conflicts with the measured anchor project/ },
-      // The terminal carries a malformed `project:` claim — a real claim that cannot
-      // be measured to a workspace, which must fail closed, not fall back to cwd.
-      { payload: { terminalSessionId: EVID_TERM_MALFORMED }, status: 403, error: 'TERMINAL_SCOPE_UNRESOLVED', reason: /terminal scope cannot be measured/ },
-    ];
-    for (const { payload, status, error, reason } of conflicts) {
-      const code = fixture.server.issuePairingCode({ clientClass: 'mcp' }).code;
-      const result = await postExchange(fixture.port, { code, clientClass: 'mcp', requestedGrant: 'write', ...payload });
-      assert.strictEqual(result.status, status, `conflicting evidence ${JSON.stringify(payload)} must be refused: ${JSON.stringify(result.body)}`);
-      assert.strictEqual(result.body.error, error);
-      assert.match(String(result.body.message ?? ''), reason, 'the refusal must name the measured reason');
-      const refusedReplay = await postExchange(fixture.port, { code, clientClass: 'mcp' });
-      assert.strictEqual(refusedReplay.status, 409);
-      assert.strictEqual(refusedReplay.body.error, 'PAIRING_CODE_ALREADY_USED');
-      assert.ok(!refusedReplay.body.attachmentId, 'scope refusal must consume the code without minting authority');
-    }
-    const unresolvedScopeCode = await claimChallengeCodeOverHttp(fixture.port);
-    const unresolvedScope = await postExchange(fixture.port, {
-      code: unresolvedScopeCode,
-      clientClass: 'mcp',
-      requestedGrant: 'write',
-      tabId: EVID_TAB_STALE,
-      terminalSessionId: 'term-ev-missing-workspace',
-      projectId: fixture.unresolvedProjectId,
-      workspaceId: fixture.ambiguousWorkspaceId,
-    });
-    assert.strictEqual(unresolvedScope.status, 403, `an unresolvable measured workspace must be refused: ${JSON.stringify(unresolvedScope.body)}`);
-    assert.strictEqual(unresolvedScope.body.error, 'TERMINAL_SCOPE_UNRESOLVED');
-    assert.ok(!unresolvedScope.body.attachmentId, 'unresolvable measured scope must never mint authority');
-    const unresolvedReplay = await postExchange(fixture.port, { code: unresolvedScopeCode, clientClass: 'mcp' });
-    assert.strictEqual(unresolvedReplay.status, 409);
-    assert.strictEqual(unresolvedReplay.body.error, 'PAIRING_CODE_ALREADY_USED');
-    assert.ok(!unresolvedReplay.body.attachmentId, 'the refused code must stay single-use');
-
-    for (const scope of [{ projectId: ' ' }, { workspaceId: ' ' }]) {
-      const code = await claimChallengeCodeOverHttp(fixture.port);
-      const result = await postExchange(fixture.port, {
-        code, clientClass: 'mcp', requestedGrant: 'write', tabId: EVID_TAB_STALE,
-        terminalSessionId: EVID_TERM_ANCHOR, projectId: fixture.anchorProjectId, workspaceId: fixture.anchorWorkspaceId,
-        ...scope,
-      });
-      assert.strictEqual(result.status, 409, `blank scope evidence must be refused: ${JSON.stringify(result.body)}`);
-      assert.strictEqual(result.body.error, 'TARGET_STALE');
-      assert.ok(!result.body.attachmentId, 'blank scope evidence must never mint authority');
-      const replay = await postExchange(fixture.port, { code, clientClass: 'mcp' });
-      assert.strictEqual(replay.status, 409);
-      assert.strictEqual(replay.body.error, 'PAIRING_CODE_ALREADY_USED');
-      assert.ok(!replay.body.attachmentId, 'the refused code must stay single-use');
-    }
-
-    assert.strictEqual(
-      fixture.registry.getActiveRecordIds().size,
-      beforeIds.size,
-      'refused evidence must never mint an attachment'
-    );
-
-    // The same code replayed again — now after `issuePairingCode` has pruned the
-    // consumed record — is still refused fail-closed (NOT_FOUND in place of
-    // ALREADY_USED). The invariant is "denied, never minted"; which refusal the
-    // store answers with depends on prune timing and is not pinned.
-    const replayAfterPrune = await postExchange(fixture.port, { code: staleCode, clientClass: 'mcp' });
-    assert.notStrictEqual(replayAfterPrune.status, 200, 'a spent code must stay refused even after store pruning');
-    assert.ok(replayAfterPrune.body.success !== true, 'a spent code must never answer success');
-    assert.ok(!replayAfterPrune.body.attachmentId, 'a replayed exchange must never mint an attachment');
-    assert.strictEqual(fixture.registry.getActiveRecordIds().size, beforeIds.size, 'replays must leave the registry untouched');
-  });
-
-  it('refuses stale-anchor recovery with missing or conflicting terminal scope and burns each code once', async () => {
-    const beforeIds = fixture.registry.getActiveRecordIds();
-    const cases = [
-      { terminalSessionId: EVID_TERM_ANCHOR, projectId: fixture.defaultProjectId, workspaceId: fixture.anchorWorkspaceId, status: 409, error: 'PROJECT_MISMATCH' },
-      { terminalSessionId: EVID_TERM_ANCHOR, projectId: fixture.anchorProjectId, workspaceId: fixture.defaultWorkspaceId, status: 409, error: 'WORKSPACE_MISMATCH' },
-    ];
-    for (const { status, error, ...scope } of cases) {
-      const code = await claimChallengeCodeOverHttp(fixture.port);
-      const result = await postExchange(fixture.port, {
-        code, clientClass: 'mcp', requestedGrant: 'write', tabId: EVID_TAB_STALE, ...scope,
-      });
-      assert.strictEqual(result.status, status, JSON.stringify(result.body));
-      assert.strictEqual(result.body.error, error);
-      assert.ok(!result.body.attachmentId, 'conflicting scope must not mint authority');
-      const replay = await postExchange(fixture.port, { code, clientClass: 'mcp', requestedGrant: 'write' });
-      assert.strictEqual(replay.status, 409);
-      assert.strictEqual(replay.body.error, 'PAIRING_CODE_ALREADY_USED');
-      assert.ok(!replay.body.attachmentId, 'scope refusal must not leave a reusable challenge');
-    }
-    // An unattributed terminal claims no project, so the caller's stale
-    // projectId/workspaceId cannot be verified against it — the recovery mints
-    // under the default binding instead of trusting the claim or refusing the
-    // re-pair outright (that refusal wedged every post-restart MCP proxy).
-    const unattributedCode = await claimChallengeCodeOverHttp(fixture.port);
-    const unattributed = await postExchange(fixture.port, {
-      code: unattributedCode, clientClass: 'mcp', requestedGrant: 'write', tabId: EVID_TAB_STALE,
-      terminalSessionId: 'term-unmeasured', projectId: fixture.anchorProjectId, workspaceId: fixture.anchorWorkspaceId,
-    });
-    assert.strictEqual(unattributed.status, 200, `unattributed recovery must mint: ${JSON.stringify(unattributed.body)}`);
-    assert.strictEqual(unattributed.body.recoveredStaleAnchor, true);
-    assert.strictEqual(unattributed.body.projectId, fixture.defaultProjectId, 'unverifiable caller scope must be stripped, not honored');
-    assert.strictEqual(unattributed.body.workspaceId, fixture.defaultWorkspaceId);
-    assert.ok(!unattributed.body.tabId, 'the stale anchor tab must not be bound');
-    assert.deepStrictEqual(
-      new Set([...fixture.registry.getActiveRecordIds()].filter((id) => !beforeIds.has(id))),
-      new Set([String(unattributed.body.attachmentId)]),
-      'only the unattributed recovery may mint an attachment',
-    );
-  });
-
   it('keeps malformed JSON a 400 refusal without consuming an unused challenge', async () => {
     const code = await claimChallengeCodeOverHttp(fixture.port);
     const response = await fetch(`http://127.0.0.1:${fixture.port}/api/pairing/exchange`, {
@@ -1263,7 +1038,8 @@ describe('Fresh pairing evidence exchange (HTTP, ControlPlaneRuntime-scoped)', (
     assert.strictEqual(body.error, 'INVALID_JSON_BODY');
     const valid = await postExchange(fixture.port, { code, clientClass: 'mcp', requestedGrant: 'write', tabId: EVID_TAB_ANCHOR });
     assert.strictEqual(valid.status, 200, JSON.stringify(valid.body));
-    assert.strictEqual(valid.body.projectId, fixture.anchorProjectId);
+    const record = fixture.registry.getRecord(String(valid.body.attachmentId));
+    assert.strictEqual(record?.tabId, EVID_TAB_ANCHOR);
   });
 
   for (const { error, status } of [
@@ -1310,10 +1086,7 @@ describe('Fresh pairing evidence exchange (HTTP, ControlPlaneRuntime-scoped)', (
     });
   }
 
-  it("has the omp-mcp proxy pair with env-supplied evidence and land the attachment under the terminal's project", async () => {
-    // The real proxy carries ANTIFAN_BOUND_TAB_ID / ANTIFAN_TERMINAL_*_SESSION_ID env
-    // evidence into the exchange body; running its own module scope (not a source
-    // assertion) proves the wire and the measured mint end-to-end.
+  it('has the omp-mcp proxy pair with env-supplied tabId and bind the attachment to that tab', async () => {
     const result = await runOmpPairingChild(
       fixture.port,
       {
@@ -1327,13 +1100,9 @@ describe('Fresh pairing evidence exchange (HTTP, ControlPlaneRuntime-scoped)', (
     assert.ok(result.exchange, `proxy pairing failed: ${result.error || result.stderr}`);
     const exchange = result.exchange;
     assert.strictEqual(exchange.success, true);
-    assert.strictEqual(exchange.projectId, fixture.anchorProjectId, 'the proxy evidence must steer the mint to the measured project');
-    assert.strictEqual(exchange.workspaceId, fixture.anchorWorkspaceId);
-    assert.notStrictEqual(exchange.projectId, fixture.decoyProjectId);
 
     const record = fixture.registry.getRecord(String(exchange.attachmentId));
     assert.ok(record, 'the proxy pairing must have minted an attachment');
-    assert.strictEqual(record?.projectId, fixture.anchorProjectId);
     assert.strictEqual(record?.tabId, EVID_TAB_ANCHOR, 'the proxy-sent tabId must land on the attachment record');
   });
 

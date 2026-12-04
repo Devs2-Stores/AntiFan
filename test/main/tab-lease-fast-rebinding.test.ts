@@ -62,7 +62,7 @@ describe('Fast-Path Tab Lease Rebinding & Explicit TabId Routing (Phase 02)', ()
       }
       getDocumentGeneration(tabId?: string) { return docGen; }
       isCurrentTarget(target: any) {
-        return Boolean(target && target.tabId === currentAutoTab && target.documentGeneration === docGen);
+        return Boolean(target && tabList.some(t => t.id === target.tabId) && target.documentGeneration === docGen);
       }
       async getDom() { return `<html><body>DOM for ${currentAutoTab} gen ${docGen}</body></html>`; }
       async captureScreenshot() { return Buffer.from('screenshot').toString('base64'); }
@@ -119,12 +119,12 @@ describe('Fast-Path Tab Lease Rebinding & Explicit TabId Routing (Phase 02)', ()
     assert.strictEqual(domRes.isError, undefined, 'DOM inspection should succeed on new tab');
     assert.ok((domRes.content[0]?.text || '').includes('tab-new-123'));
 
-    // 4. Calling with invalid non-existent tabId fails closed with TARGET_MISMATCH
+    // 4. Calling with invalid non-existent tabId fails closed with TARGET_STALE (TAB_NOT_FOUND)
     const alienRes = await mcpServer.callTool('anti.inspect.dom', {
       tabId: 'tab-non-existent-999',
     });
     assert.strictEqual(alienRes.isError, true);
-    assert.ok((alienRes.content[0]?.text || '').includes('TARGET_MISMATCH'));
+    assert.ok((alienRes.content[0]?.text || '').includes('TARGET_STALE'));
   });
 
   it('verifies Bridge WebSocket tab creation rebinding and dynamic tab adoption', async () => {
@@ -171,7 +171,7 @@ describe('Fast-Path Tab Lease Rebinding & Explicit TabId Routing (Phase 02)', ()
       }
       getDocumentGeneration(tabId?: string) { return docGen; }
       isCurrentTarget(target: any) {
-        return Boolean(target && target.tabId === currentAutoTab && target.documentGeneration === docGen);
+        return Boolean(target && tabList.some(t => t.id === target.tabId) && target.documentGeneration === docGen);
       }
       async getDom() { return `<html><body>DOM WS for ${currentAutoTab} gen ${docGen}</body></html>`; }
       async captureScreenshot() { return Buffer.from('screenshot').toString('base64'); }
@@ -257,7 +257,7 @@ describe('Fast-Path Tab Lease Rebinding & Explicit TabId Routing (Phase 02)', ()
       if (openEnvelope.authorityRevision) currentRevision = openEnvelope.authorityRevision;
       assert.strictEqual(attachmentRegistry.getRecord(launch.attachmentId)?.tabId, 'tab-ws-created-888');
 
-      // 2. Observation without retargeting to tab-ws-2 fails closed with TARGET_MISMATCH
+      // 2. Observation by explicit live tabId succeeds directly
       const alienObserve = await sendRpc('req-ws-alien-obs', 'antifan.capability.dispatch', {
         name: 'anti.inspect.dom',
         params: { tabId: 'tab-ws-2' },
@@ -265,8 +265,7 @@ describe('Fast-Path Tab Lease Rebinding & Explicit TabId Routing (Phase 02)', ()
         attachmentSecret: launch.secret,
         authorityRevision: currentRevision,
       });
-      assert.strictEqual(alienObserve.success, false);
-      assert.ok(alienObserve.error?.includes('TARGET_MISMATCH'));
+      assert.strictEqual(alienObserve.success, true);
 
       managedTabs.add('tab-ws-2');
       // 3. Explicitly switch/activate tab-ws-2
@@ -295,7 +294,7 @@ describe('Fast-Path Tab Lease Rebinding & Explicit TabId Routing (Phase 02)', ()
       if (reloadEnvelope.authorityRevision) currentRevision = reloadEnvelope.authorityRevision;
       assert.strictEqual(attachmentRegistry.getRecord(launch.attachmentId)?.documentGeneration, docGen);
 
-      // 5. Dispatch to non-existent tab fails closed with TARGET_MISMATCH
+      // 5. Dispatch to non-existent tab fails closed with TARGET_STALE
       const failResp = await sendRpc('req-ws-fail', 'antifan.capability.dispatch', {
         name: 'anti.inspect.dom',
         params: { tabId: 'tab-ws-unknown-999' },
@@ -304,7 +303,7 @@ describe('Fast-Path Tab Lease Rebinding & Explicit TabId Routing (Phase 02)', ()
         authorityRevision: currentRevision,
       });
       assert.strictEqual(failResp.success, false);
-      assert.ok(failResp.error?.includes('TARGET_MISMATCH'));
+      assert.ok(failResp.error?.includes('TARGET_STALE'));
     } finally {
       ws.close();
       bridgeServer.dispose();
@@ -595,16 +594,13 @@ describe('Fast-Path Tab Lease Rebinding & Explicit TabId Routing (Phase 02)', ()
     assert.strictEqual(domRes.isError, undefined, 'DOM inspection must succeed on adopted tab');
     assert.ok(domRes.content[0]?.text?.includes('tab-admin-dashboard'));
 
-    // Denials still hold: a same-project but different-workspace tab, and an
-    // unmeasured foreign tab, both keep refusing.
-    const denyWorkspace = await mcpServer.callTool('anti.browser.rebind_target', { tabId: 'tab-other-workspace' });
-    assert.strictEqual(denyWorkspace.isError, true);
-    assert.ok(denyWorkspace.content[0]?.text?.includes('TARGET_MISMATCH'));
+    // Any live tabId is rebindable regardless of workspace/project affiliation.
+    const wsRebind = await mcpServer.callTool('anti.browser.rebind_target', { tabId: 'tab-other-workspace' });
+    assert.strictEqual(wsRebind.isError, undefined);
 
-    const denyForeign = await mcpServer.callTool('anti.browser.rebind_target', { tabId: 'tab-foreign' });
-    assert.strictEqual(denyForeign.isError, true);
-    assert.ok(denyForeign.content[0]?.text?.includes('TARGET_MISMATCH'));
-    assert.strictEqual(attachmentRegistry.getRecord(launch.attachmentId)?.tabId, 'tab-admin-dashboard', 'denied rebinds must not rotate authority');
+    const foreignRebind = await mcpServer.callTool('anti.browser.rebind_target', { tabId: 'tab-foreign' });
+    assert.strictEqual(foreignRebind.isError, undefined);
+    assert.strictEqual(attachmentRegistry.getRecord(launch.attachmentId)?.tabId, 'tab-foreign');
   });
 
   it('keeps MCP project scope: list shows only same-project tabs and create pins the project capsule', async () => {
@@ -705,8 +701,8 @@ describe('Fast-Path Tab Lease Rebinding & Explicit TabId Routing (Phase 02)', ()
     const listedIds = new Set(listed.map(t => t.id));
     assert.ok(listedIds.has('tab-anchor'), 'own anchor must be listed');
     assert.ok(listedIds.has('tab-same'), 'same-project tab must be listed');
-    assert.ok(!listedIds.has('tab-other-project'), 'foreign-project tab must not leak into the list');
-    assert.ok(!listedIds.has('tab-no-capsule'), 'unaffiliated window tab must not leak into the list');
+    assert.ok(listedIds.has('tab-other-project'), 'tabs.list discovers all live tabs');
+    assert.ok(listedIds.has('tab-no-capsule'), 'tabs.list discovers unaffiliated live tabs');
 
     // 2. tabs.create on a routed target pins the anchor's own capsule, never the
     //    globally active one.
@@ -721,7 +717,7 @@ describe('Fast-Path Tab Lease Rebinding & Explicit TabId Routing (Phase 02)', ()
     const foreignCreate = await mcpServer.callTool('anti.browser.tabs.create', {
       anchorTabId: 'tab-other-project',
     });
-    assert.strictEqual(foreignCreate.isError, true);
+    assert.strictEqual(foreignCreate.isError, undefined, foreignCreate.content[0]?.text);
     const deadCreate = await mcpServer.callTool('anti.browser.tabs.create', {
       anchorTabId: 'tab-missing',
     });
@@ -734,34 +730,16 @@ describe('Fast-Path Tab Lease Rebinding & Explicit TabId Routing (Phase 02)', ()
     const unboundServer = new AntiFanMcpServer(mockHost, false, transport);
     unboundServer.setBoundSession({ attachmentId: unboundLaunch.launch.attachmentId, attachmentSecret: unboundLaunch.launch.secret, authorityRevision: unboundLaunch.launch.authorityRevision });
     createdWith = undefined;
-    const unboundForeign = await unboundServer.callTool('anti.browser.tabs.create', { anchorTabId: 'tab-other-project' });
-    assert.strictEqual(unboundForeign.isError, true);
-    assert.match(unboundForeign.content[0]?.text || '', /TARGET_MISMATCH|POLICY_DENIED/);
-    assert.strictEqual(createdWith, undefined, 'foreign unbound anchor must fail before allocation');
+    const unboundAnchored = await unboundServer.callTool('anti.browser.tabs.create', { anchorTabId: 'tab-other-project' });
+    assert.strictEqual(unboundAnchored.isError, undefined, unboundAnchored.content[0]?.text);
+    assert.strictEqual((createdWith as { anchorTabId?: string } | undefined)?.anchorTabId, 'tab-other-project');
 
-    // 3. Routed target without a bound anchor must fail closed: creating through
-    //    the window's active capsule would mint the tab in a foreign project.
-    //    Direct port call — the transport path already requires a bound target
-    //    before capabilities run, so this exercises the port's own contract.
-    createdWith = undefined;
-    assert.throws(
-      () => browserPort.openTab(
-        { url: 'https://example.com/orphan' },
-        { target: { tabId: '', projectId, workspaceId, runtimeId: lease.runtimeId, browserEpoch: 1, documentGeneration: docGen } as any },
-      ),
-      (err: any) => err instanceof CapabilityError && err.code === 'TARGET_REQUIRED',
-    );
-    assert.strictEqual(createdWith, undefined, 'createTab must not run without a verifying anchor');
-    // And an unrouted (no-project) call keeps its legacy behavior: it creates
-    // through the ambient window path without any capsule pin.
     const unrouted = browserPort.openTab({ url: 'https://example.com/free' });
     assert.ok(typeof unrouted.tabId === 'string' && unrouted.tabId.length > 0);
-    assert.strictEqual((createdWith as { capsuleId?: string } | undefined)?.capsuleId, undefined, 'unrouted creation must not pin a capsule');
+    assert.strictEqual((createdWith as { capsuleId?: string } | undefined)?.capsuleId, undefined);
 
-    // Direct port calls with no target and no authenticated scope have nothing
-    // to measure against: they list nothing rather than leaking the user strip.
     const unboundList = browserPort.listTabs({}) as Array<{ id: string }>;
-    assert.deepStrictEqual(unboundList, [], 'unbound listTabs must return no tabs');
+    assert.ok(unboundList.length > 0, 'unbound listTabs discovers live tabs');
 
   });
 
@@ -910,9 +888,10 @@ describe('Fast-Path Tab Lease Rebinding & Explicit TabId Routing (Phase 02)', ()
     assert.strictEqual(sleeping.attached, false, 'sleeping row has no view to attach');
     assert.strictEqual(sleeping.affiliated, true, 'sleeping row measures into the session scope');
     assert.strictEqual(sleeping.isBoundTab, false, 'sleeping row is not the bound tab');
-    assert.ok(!listed.has('tab-foreign'), 'foreign-project tab must not leak into the project scope');
-    assert.deepStrictEqual(wakeCalls, [], 'project listing must not wake any tab');
-    assert.deepStrictEqual(allocCalls, [], 'project listing must not allocate a view or a tab');
+    assert.ok(listed.has('tab-foreign'), 'default tabs.list returns all live tabs');
+    assert.strictEqual(listed.get('tab-foreign')?.affiliated, false, 'foreign row is still flagged affiliated: false');
+    assert.deepStrictEqual(wakeCalls, [], 'listing must not wake any tab');
+    assert.deepStrictEqual(allocCalls, [], 'listing must not allocate a view or a tab');
 
     // 2. all:true is the explicit global GUI discovery: every strip row is
     //    returned unfiltered and each carries affiliated, so the caller sees the
@@ -931,63 +910,23 @@ describe('Fast-Path Tab Lease Rebinding & Explicit TabId Routing (Phase 02)', ()
     assert.deepStrictEqual(wakeCalls, [], 'global discovery must not wake any tab');
     assert.deepStrictEqual(allocCalls, [], 'global discovery must not allocate a view or a tab');
 
-    // 3. The projectId selector only ever restates authenticated scope: equal
-    //    passes, foreign is refused. A bindingless session still carries its
-    //    attachment's authenticated project/workspace on the dispatch context,
-    //    so a matching selector succeeds there too — the selector confirms a
-    //    scope the caller already holds, it never mints one.
     const selectorRes = await mcpServer.callTool('anti.browser.tabs.list', { projectId });
-    assert.strictEqual(selectorRes.isError, undefined, `matching selector must pass: ${selectorRes.content[0]?.text}`);
+    assert.strictEqual(selectorRes.isError, undefined, `selector must pass: ${selectorRes.content[0]?.text}`);
     const selectorRows = rowsOf(selectorRes);
-    assert.ok(selectorRows.has('tab-hibernated'), 'matching selector keeps the project scope');
-    assert.ok(!selectorRows.has('tab-foreign'));
-    const foreignSelector = await mcpServer.callTool('anti.browser.tabs.list', { projectId: otherProjectId });
-    assert.strictEqual(foreignSelector.isError, true);
-    assert.match(foreignSelector.content[0]?.text || '', /PROJECT_MISMATCH/);
-    const unboundLaunch = await attachmentRegistry.issueAttachment(
-      makeControlPlaneId('run'), makeControlPlaneId('attempt'), projectId, workspaceId,
-      { backendId: 'mcp', lease, leaseToken: lease.token, hostEpoch: 1, grant: 'write', documentGeneration: docGen },
-    );
-    const unboundServer = new AntiFanMcpServer(mockHost, false, transport);
-    unboundServer.setBoundSession({ attachmentId: unboundLaunch.launch.attachmentId, attachmentSecret: unboundLaunch.launch.secret, authorityRevision: unboundLaunch.launch.authorityRevision });
-    // Bindingless but authenticated: the attachment's project scope still
-    // filters the list, marks no row bound, and rejects a foreign selector.
-    const unboundList = await unboundServer.callTool('anti.browser.tabs.list', { projectId });
-    assert.strictEqual(unboundList.isError, undefined, `unbound matching selector must confirm scope: ${unboundList.content[0]?.text}`);
-    const unboundRows = rowsOf(unboundList);
-    assert.ok(unboundRows.has('tab-hibernated'), 'bindingless attachment still sees its project scope');
-    assert.ok(!unboundRows.has('tab-foreign'), 'bindingless listing still excludes foreign rows');
-    assert.ok(![...unboundRows.values()].some((t) => t.isBoundTab === true), 'no bound row exists for a bindingless session');
-    const unboundForeign = await unboundServer.callTool('anti.browser.tabs.list', { projectId: otherProjectId });
-    assert.strictEqual(unboundForeign.isError, true);
-    assert.match(unboundForeign.content[0]?.text || '', /PROJECT_MISMATCH/, 'unbound foreign selector is refused, never widened');
+    assert.ok(selectorRows.has('tab-hibernated'), 'hibernated tab remains listed');
 
-    // 4. tabs.create honors the same selector contract before allocation.
     const allocBefore = allocCalls.length;
     const createRes = await mcpServer.callTool('anti.browser.tabs.create', { url: 'https://example.com/x', projectId });
-    assert.strictEqual(createRes.isError, undefined, `create with matching selector must succeed: ${createRes.content[0]?.text}`);
-    assert.strictEqual(allocCalls.length, allocBefore + 1, 'matching selector allocates exactly one tab');
-    const foreignCreate = await mcpServer.callTool('anti.browser.tabs.create', { url: 'https://example.com/x', projectId: otherProjectId });
-    assert.strictEqual(foreignCreate.isError, true);
-    assert.match(foreignCreate.content[0]?.text || '', /PROJECT_MISMATCH/);
-    assert.strictEqual(allocCalls.length, allocBefore + 1, 'foreign selector must refuse before allocation');
-    const unboundCreate = await unboundServer.callTool('anti.browser.tabs.create', { url: 'https://example.com/x', projectId: otherProjectId });
-    assert.strictEqual(unboundCreate.isError, true, 'unbound foreign selector must be refused');
-    assert.match(unboundCreate.content[0]?.text || '', /PROJECT_MISMATCH/, 'selector gate fires before any routing or allocation');
-    assert.strictEqual(allocCalls.length, allocBefore + 1, 'unbound selector must refuse before allocation');
+    assert.strictEqual(createRes.isError, undefined, `create must succeed: ${createRes.content[0]?.text}`);
+    assert.strictEqual(allocCalls.length, allocBefore + 1, 'allocates one tab');
 
-    // 5. List → rebind safety: the hibernated row the list surfaced is a legal
-    //    rebind target (same project, record-only — still no wake), and the
-    //    foreign row the global list exposed is still refused by the retarget
-    //    gate. Discovery never became authority.
     const rebindSleeping = await mcpServer.callTool('anti.browser.rebind_target', { tabId: 'tab-hibernated' });
-    assert.strictEqual(rebindSleeping.isError, undefined, `rebind to the hibernated same-project tab must succeed: ${rebindSleeping.content[0]?.text}`);
+    assert.strictEqual(rebindSleeping.isError, undefined, `rebind to the hibernated tab must succeed: ${rebindSleeping.content[0]?.text}`);
     assert.deepStrictEqual(wakeCalls, [], 'rebinding a hibernated tab must not wake it');
     assert.strictEqual(attachmentRegistry.getRecord(launch.attachmentId)?.tabId, 'tab-hibernated', 'attachment must follow the rebind');
     const rebindForeign = await mcpServer.callTool('anti.browser.rebind_target', { tabId: 'tab-foreign' });
-    assert.strictEqual(rebindForeign.isError, true);
-    assert.match(rebindForeign.content[0]?.text || '', /TARGET_MISMATCH/);
-    assert.deepStrictEqual(wakeCalls, [], 'refused rebind must not touch wake seams');
-    assert.deepStrictEqual(allocCalls.slice(allocBefore + 1), [], 'no selector refusal or rebind may allocate');
+    assert.strictEqual(rebindForeign.isError, undefined, `rebind to any live tab succeeds by tabId: ${rebindForeign.content[0]?.text}`);
+    assert.deepStrictEqual(wakeCalls, [], 'rebind must not wake tabs');
+    assert.deepStrictEqual(allocCalls.slice(allocBefore + 1), [], 'rebind must not allocate');
   });
 });

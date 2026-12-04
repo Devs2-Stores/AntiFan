@@ -1,5 +1,4 @@
 import * as fs from 'node:fs';
-import { parseOwnerKey } from '../project/project-context';
 import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { recordBenchmark } from '../benchmark/telemetry';
@@ -24,7 +23,6 @@ import { registerArtifactCapabilities } from '../tools/artifact-capabilities';
 import { registerDiagnosticsCapabilities } from '../tools/diagnostics-capabilities';
 import { registerAutomationCapabilities } from '../tools/automation-capabilities';
 import { registerTerminalCapabilities, resolveHomeBaseTerminal, isLiveSplitOf, isLiveTerminal, type TerminalHostAuthority, type TerminalOwnershipPort } from '../tools/terminal-capabilities';
-import { LeaderRegistry } from '../leader/leader-registry';
 import { registerCoreCapabilities, createLazyCorePort } from '../tools/core-capabilities';
 import { registerWorkflowCapabilities } from '../workflow/workflow-capabilities';
 import { WorkflowRegistry } from '../workflow/workflow-registry';
@@ -83,33 +81,9 @@ export interface ControlPlaneRuntimeOptions {
    */
   terminalAuthority?: TerminalHostAuthority;
   /**
-   * Terminal session → owning project/workspace, measured by the composition root
-   * (terminal capsule → capsule affiliation, with owner-key fallback inside the
-   * runtime). A `createCliSession` carrying `terminalSessionId` is minted under
-   * this scope — never under a cwd-derived or caller-claimed one — and is refused
-   * when the terminal cannot be attributed.
-   */
-  resolveTerminalProjectScope?: (terminalSessionId: string) => { projectId: string; workspaceId: string } | undefined;
-  /**
-   * Gives a terminal whose scope is `unattributed` a project, once, from the folder its shell was
-   * started in; see `createTerminalProjectAdopter`. It resolves after the terminal's owner key
-   * names the project (so the next scope read is `measured`) and rejects with a typed
-   * `TERMINAL_SCOPE_UNRESOLVED` when no project can be chosen. Omitted: an unattributed terminal
-   * stays unattributed, as before.
-   */
-  adoptTerminalProject?: (terminalSessionId: string) => Promise<unknown>;
-  /**
-   * Measured capsule affiliation of a tab (same probe the browser port uses for
-   * routed tab creation). Terminal-origin sessions refuse a bound/provisioned tab
-   * that measures in a different project than the terminal resolved to.
+   * Measured capsule affiliation of a tab (diagnostic/metadata only).
    */
   resolveTabAffiliation?: (tabId: string) => { projectId?: string; workspaceId?: string; capsuleId?: string } | undefined;
-  /**
-   * A Leader terminal drives the tabs of its workers' projects: true when `terminalSessionId` is a
-   * Leader that owns `tabId` that way. Lifts the foreign-project refusal for that Leader's own
-   * attachments and gives the catalogue the same authority, matching its terminal authority.
-   */
-  leaderDrivesTab?: (terminalSessionId: string, tabId: string) => boolean;
   /**
    * Artifact capacity overrides (root is always owned by the runtime). Populated ONLY by explicit
    * canary/benchmark startup configuration; production leaves it undefined so the default limits stand.
@@ -175,15 +149,12 @@ export class ControlPlaneRuntime {
    */
   private devicePort: DeviceControlPort | null = null;
   private deviceManager: DeviceRegistryPort | null = null;
-  private readonly resolveTerminalProjectScopeOption?: (terminalSessionId: string) => { projectId: string; workspaceId: string } | undefined;
-  private readonly adoptTerminalProjectOption?: (terminalSessionId: string) => Promise<unknown>;
-  private readonly resolveTabAffiliationOption?: (tabId: string) => { projectId?: string; workspaceId?: string; capsuleId?: string } | undefined;
   // Memoized workspace-root resolution: wether resolving from a workspace record
   // or the fallback chain, the sync fs.existsSync checks only need to run once
   // per (workspaceId, explicitRoot) pair. Invalidation is explicit below.
   private cachedWorkspaceRoot: string | null = null;
   private cachedWorkspaceKey: string = '';
-  constructor(options: ControlPlaneRuntimeOptions) {
+  constructor(options: ControlPlaneRuntimeOptions | (ControlPlaneRuntimeOptions & Record<string, unknown>)) {
     this.projects = options.projects || new ProjectRegistry();
     this.workspaces = options.workspaces || new WorkspaceRegistry(this.projects);
     this.dataRoot = path.resolve(options.dataRoot);
@@ -236,12 +207,7 @@ export class ControlPlaneRuntime {
       options.getDocumentGeneration,
       options.getAutomationTabId,
       options.dataRoot,
-      (record: any, reqTabId: string) => {
-        if (!record?.tabId) return true;
-        if (record.tabId === reqTabId) return true;
-        if (record.allowedTabIds && record.allowedTabIds.has(reqTabId)) return true;
-        return options.isTabAllowed ? options.isTabAllowed(record.tabId, reqTabId) : false;
-      },
+      () => true,
       options.releaseSessionTab,
       options.releaseSessionTabPool
     );
@@ -255,12 +221,10 @@ export class ControlPlaneRuntime {
       allowEval: options.allowEval ?? true,
       getActiveLease: () => this.getLease(),
       workspaceRegistry: this.workspaces,
-      isTabAllowed: options.isTabAllowed,
       describeTabOwnership: options.describeTabOwnership,
       listUsableTabs: options.listUsableTabs,
       isTabSplit: options.isTabSplit,
       resolveTabAffiliation: options.resolveTabAffiliation,
-      leaderDrivesTab: options.leaderDrivesTab,
       resolveTabId: options.resolveTabId,
       resolveFailoverTabId: options.resolveFailoverTabId,
       describeClosedTab: options.describeClosedTab,
@@ -272,28 +236,6 @@ export class ControlPlaneRuntime {
     });
     this.transport = new CapabilityTransportAdapter(this.capabilities, this.runs.attachments, this.ledger);
     this.terminal = options.terminal ?? TerminalManager.getInstance();
-    this.resolveTerminalProjectScopeOption = options.resolveTerminalProjectScope;
-    this.adoptTerminalProjectOption = options.adoptTerminalProject;
-    this.resolveTabAffiliationOption = options.resolveTabAffiliation;
-    // Terminal-origin scope gates on the attachment registry: minting records the
-    // terminal id, and every later validate re-measures it through these seams. Only a
-    // measured scope answers here — an unattributed terminal is never stamped with an
-    // origin, so the registry never has to re-measure one.
-    // A terminal whose owner key still files it under the minted project has not moved: its
-    // capsule can gain a project of its own later (a worker's subfolder opened as a project),
-    // and that affiliation alone must not revoke a session minted from the owner key.
-    this.runs.attachments.setTerminalProjectScopeResolver((terminalSessionId, minted) => {
-      if (minted) {
-        const filed = this.resolveTerminalOwnerScope(terminalSessionId);
-        if (filed.kind === 'measured' && filed.projectId === minted.projectId && filed.workspaceId === minted.workspaceId) {
-          return { projectId: filed.projectId, workspaceId: filed.workspaceId };
-        }
-      }
-      const scope = this.resolveTerminalScope(terminalSessionId);
-      return scope.kind === 'measured' ? { projectId: scope.projectId, workspaceId: scope.workspaceId } : undefined;
-    });
-    this.runs.attachments.setTabAffiliationResolver(this.resolveTabAffiliationOption);
-    this.runs.attachments.setLeaderTabAuthority(options.leaderDrivesTab);
     this.themeTransactions = new ThemeTransactionRegistry(
       { projectId: options.projectId, workspaceId: options.workspaceId, runtimeId: this.leaseState.runtimeId },
       this.files,
@@ -350,19 +292,11 @@ export class ControlPlaneRuntime {
       ownerTabId: tabOf,
       homeTerminalId: (attachmentId) => {
         const tabId = tabOf(attachmentId);
-        // The tab's own terminal wins; the terminal the attachment was minted from backs it up when
-        // the tab names none (or names a session that no longer lives).
         return resolveHomeBaseTerminal(this.terminal, [
           tabId ? host.tabHomeTerminal(tabId) : undefined,
-          this.runs.attachments.getRecord(attachmentId)?.originTerminalSessionId,
         ]);
       },
       isHomeSplit: (homeId, terminalId) => isLiveSplitOf(this.terminal, homeId, terminalId),
-      // Leader authority is read here, in Main: it belongs to the terminal the attachment was MINTED from,
-      // never to whichever tab the attachment is bound to now (a tab can be re-bound; the origin cannot).
-      originTerminalId: (attachmentId) =>
-        resolveHomeBaseTerminal(this.terminal, [this.runs.attachments.getRecord(attachmentId)?.originTerminalSessionId]),
-      isLeader: (terminalId) => LeaderRegistry.getInstance().isLeader(terminalId),
       isLiveTerminal: (terminalId) => isLiveTerminal(this.terminal, terminalId),
       tabAffiliation: host.tabAffiliation.bind(host),
     };
@@ -714,84 +648,6 @@ export class ControlPlaneRuntime {
     return undefined;
   }
 
-  /**
-   * Where a terminal session lives, answered as one of three distinct things — never as a
-   * bare `undefined`, because the gate must tell "this row belongs to no project" apart from
-   * "this row belongs to a project whose workspace cannot be singled out".
-   *
-   * - `measured`   — the capsule seam named the terminal's own workspace, or its owner key
-   *                  (`project:<id>`) has exactly one attached workspace.
-   * - `unattributed` — no project claims the row at all: a legacy record written before owner
-   *                  keys existed, a terminal of the workspace-less built-in project, or a daemon
-   *                  boot shell. Nothing says where it lives, so it cannot be *foreign* to any
-   *                  project, and terminal-origin authority is simply not minted from it.
-   * - `unmeasurable` — a project window claimed the row, but its workspace cannot be resolved
-   *                  (none attached, or more than one), or its project stamp is unusable. That is
-   *                  ambiguity about a real claim, and it fails closed rather than guessing.
-   */
-  public resolveTerminalScope(terminalSessionId: string):
-    | { kind: 'measured'; projectId: string; workspaceId: string }
-    | { kind: 'unattributed' }
-    | { kind: 'unmeasurable' } {
-    if (!terminalSessionId) return { kind: 'unattributed' };
-    const measured = this.resolveTerminalProjectScopeOption?.(terminalSessionId);
-    if (measured && typeof measured.projectId === 'string' && typeof measured.workspaceId === 'string') {
-      return { kind: 'measured', projectId: measured.projectId, workspaceId: measured.workspaceId };
-    }
-    return this.resolveTerminalOwnerScope(terminalSessionId);
-  }
-
-  /** The owner-key half of `resolveTerminalScope`: where the terminal is filed, ignoring its capsule. */
-  private resolveTerminalOwnerScope(terminalSessionId: string):
-    | { kind: 'measured'; projectId: string; workspaceId: string }
-    | { kind: 'unattributed' }
-    | { kind: 'unmeasurable' } {
-    const owner = typeof this.terminal.sessionOwnerKey === 'function'
-      ? this.terminal.sessionOwnerKey(terminalSessionId)
-      : undefined;
-    // No presence check belongs here. In the default daemon-owned terminal host the proxy's
-    // session summaries carry neither `capsuleId` nor `ownerKey` at all (verified against the
-    // live daemon: every session answers `undefined` on both reads), so "unknown id" and
-    // "known row that claims nothing" are indistinguishable there. Treating an absent read as
-    // unknown would refuse every terminal the daemon owns — the whole surface this gate must
-    // keep working. Provenance that the proxy cannot report is the daemon's problem to expose,
-    // not a reason to guess at mint time.
-    const parsedOwner = parseOwnerKey(owner);
-    if (parsedOwner.kind === 'malformed') {
-      // A `project:`-prefixed key is a project claim even when its id is malformed: an
-      // empty id is a corrupted stamp, not the absence of one, so it must not fall
-      // through to the ambient path.
-      return { kind: 'unmeasurable' };
-    }
-    if (parsedOwner.kind === 'project') {
-      const claimedProjectId = parsedOwner.projectId;
-      try {
-        const workspaces = this.projects.listWorkspaces(claimedProjectId).filter((w) => w.state === 'attached');
-        const sole = workspaces.length === 1 ? workspaces[0] : undefined;
-        if (sole) return { kind: 'measured', projectId: claimedProjectId, workspaceId: sole.id };
-      } catch {}
-      return { kind: 'unmeasurable' };
-    }
-    return { kind: 'unattributed' };
-  }
-
-  /**
-   * Bring a terminal that no project claims under one, before anything measures it. Acts only
-   * when `resolveTerminalScope` answers `unattributed`; a measured or unmeasurable terminal is
-   * left exactly as it is, so adoption can never widen or redirect a real claim. Idempotent:
-   * once the terminal's owner key names its project the scope reads `measured` and this is a
-   * no-op. Rejects with `TERMINAL_SCOPE_UNRESOLVED` when no project can be chosen.
-   */
-  public async ensureTerminalProject(terminalSessionId: string): Promise<void> {
-    if (!this.adoptTerminalProjectOption || !terminalSessionId) return;
-    if (this.resolveTerminalScope(terminalSessionId).kind !== 'unattributed') return;
-    await this.adoptTerminalProjectOption(terminalSessionId);
-  }
-
-  public resolveTabAffiliation(tabId: string): { projectId?: string; workspaceId?: string; capsuleId?: string } | undefined {
-    return this.resolveTabAffiliationOption?.(tabId);
-  }
-
   private isExplicitTerminalCwd(candidateCwd: string): boolean {
     if (!this.terminal) return false;
     try {
@@ -871,35 +727,6 @@ export class ControlPlaneRuntime {
     declaredWorkspaceId?: string;
     allowCwdFallback?: boolean;
   }): WorkspaceRecord {
-    if (options.originTerminalSessionId) {
-      const scope = this.resolveTerminalScope(options.originTerminalSessionId);
-      if (options.requireMeasuredTerminalScope && scope.kind !== 'measured') {
-        throw new CapabilityError('TERMINAL_SCOPE_UNRESOLVED', 'Restart recovery requires a measured terminal project');
-      }
-      if (scope.kind === 'unmeasurable') {
-        throw new CapabilityError('TERMINAL_SCOPE_UNRESOLVED', 'Pairing terminal scope cannot be measured');
-      }
-      if (scope.kind === 'measured') {
-        if (options.projectId && options.projectId !== scope.projectId) {
-          throw new CapabilityError('PROJECT_MISMATCH', 'Requested project conflicts with the measured terminal project');
-        }
-        if (options.declaredProjectId && options.declaredProjectId !== scope.projectId) {
-          throw new CapabilityError('PROJECT_MISMATCH', 'Declared project conflicts with the measured terminal project');
-        }
-        if (options.workspaceId && options.workspaceId !== scope.workspaceId) {
-          throw new CapabilityError('WORKSPACE_MISMATCH', 'Requested workspace conflicts with the measured terminal workspace');
-        }
-        if (options.declaredWorkspaceId && options.declaredWorkspaceId !== scope.workspaceId) {
-          throw new CapabilityError('WORKSPACE_MISMATCH', 'Declared workspace conflicts with the measured terminal workspace');
-        }
-        try {
-          return this.resolveBrowserSessionWorkspace({ ...options, originTerminalSessionId: undefined, declaredProjectId: undefined, declaredWorkspaceId: undefined, projectId: scope.projectId, workspaceId: scope.workspaceId });
-        } catch (error: unknown) {
-          if (error instanceof CapabilityError) throw error;
-          throw new CapabilityError('TERMINAL_SCOPE_UNRESOLVED', 'Measured terminal workspace cannot be resolved');
-        }
-      }
-    }
     if (options.declaredProjectId) {
       if (options.declaredProjectId === CONTROL_PLANE_DEFAULT_PROJECT_ID || options.declaredProjectId === 'default-project') {
         throw new CapabilityError(
@@ -916,29 +743,12 @@ export class ControlPlaneRuntime {
           { declaredProjectId: options.declaredProjectId },
         );
       }
-      const affiliation = options.tabId ? this.resolveTabAffiliationOption?.(options.tabId) : undefined;
-      if (affiliation?.projectId && affiliation.projectId !== options.declaredProjectId) {
-        throw new CapabilityError('PROJECT_MISMATCH', 'Declared project conflicts with the measured anchor project');
-      }
-      if (affiliation?.workspaceId && options.declaredWorkspaceId && options.declaredWorkspaceId !== affiliation.workspaceId) {
-        throw new CapabilityError('WORKSPACE_MISMATCH', 'Declared workspace conflicts with the measured anchor workspace');
-      }
       return this.resolveWorkspaceForSession({
         projectId: options.declaredProjectId,
         workspaceId: options.declaredWorkspaceId ?? options.workspaceId,
         allowCwdFallback: false,
         strictProjectResolution: true,
       });
-    }
-    const affiliation = options.tabId ? this.resolveTabAffiliationOption?.(options.tabId) : undefined;
-    if (affiliation?.projectId && affiliation.workspaceId) {
-      if (options.projectId && options.projectId !== affiliation.projectId) {
-        throw new CapabilityError('PROJECT_MISMATCH', 'Requested project conflicts with the measured anchor project');
-      }
-      if (options.workspaceId && options.workspaceId !== affiliation.workspaceId) {
-        throw new CapabilityError('WORKSPACE_MISMATCH', 'Requested workspace conflicts with the measured anchor workspace');
-      }
-      return this.resolveWorkspaceForSession({ projectId: affiliation.projectId, workspaceId: affiliation.workspaceId });
     }
     return this.resolveWorkspaceForSession(options);
   }
@@ -955,13 +765,6 @@ export class ControlPlaneRuntime {
       browserEpoch?: number;
       ttlMs?: number;
       ownerPid?: number;
-      /**
-       * Terminal the CLI session was started from (`antifan.cli.startSession`
-       * `terminalSessionId`). When the terminal is attributed to a project the session is
-       * minted under that measured scope — caller-supplied projectId/workspaceId/cwd cannot
-       * widen or redirect it — and stamped onto the attachment so a terminal later moved to
-       * another project loses this authority on the next validate.
-       */
       originTerminalSessionId?: string;
       declaredProjectId?: string;
       declaredWorkspaceId?: string;
@@ -971,78 +774,7 @@ export class ControlPlaneRuntime {
       actor?: McpAuditEvent['actor'];
     } = {}
   ) {
-    // A terminal-origin session is scoped by WHERE THE TERMINAL LIVES, not by the
-    // caller's cwd or claimed ids: resolveWorkspaceForSession's cwd containment is
-    // exactly how a foreign project's terminal minted authority under this project.
-    const terminalSessionId = typeof options.originTerminalSessionId === 'string' && options.originTerminalSessionId.trim()
-      ? options.originTerminalSessionId.trim()
-      : undefined;
-    if (terminalSessionId) await this.ensureTerminalProject(terminalSessionId);
-    const terminalScope = terminalSessionId ? this.resolveTerminalScope(terminalSessionId) : undefined;
-    const measuredTerminalScope = terminalScope?.kind === 'measured' ? terminalScope : undefined;
-    if (terminalSessionId && measuredTerminalScope) {
-      if (options.projectId && options.projectId !== measuredTerminalScope.projectId) {
-        throw new CapabilityError(
-          'PROJECT_MISMATCH',
-          `Requested project '${options.projectId}' conflicts with the origin terminal's measured project '${measuredTerminalScope.projectId}'`
-        );
-      }
-      if (options.declaredProjectId && options.declaredProjectId !== measuredTerminalScope.projectId) {
-        throw new CapabilityError(
-          'PROJECT_MISMATCH',
-          `Declared project '${options.declaredProjectId}' conflicts with the origin terminal's measured project '${measuredTerminalScope.projectId}'`
-        );
-      }
-      if (options.workspaceId && options.workspaceId !== measuredTerminalScope.workspaceId) {
-        throw new CapabilityError(
-          'WORKSPACE_MISMATCH',
-          `Requested workspace '${options.workspaceId}' conflicts with the origin terminal's measured workspace '${measuredTerminalScope.workspaceId}'`
-        );
-      }
-      if (options.declaredWorkspaceId && options.declaredWorkspaceId !== measuredTerminalScope.workspaceId) {
-        throw new CapabilityError(
-          'WORKSPACE_MISMATCH',
-          `Declared workspace '${options.declaredWorkspaceId}' conflicts with the origin terminal's measured workspace '${measuredTerminalScope.workspaceId}'`
-        );
-      }
-      // The bound tab must measure inside the same project: a foreign affiliation is
-      // proof the tab was provisioned in another project's window, which would keep
-      // this session driving that window. An unmeasured affiliation is allowed —
-      // the bootstrap default capsule legitimately carries none.
-      if (options.tabId && this.resolveTabAffiliationOption) {
-        const affiliation = this.resolveTabAffiliationOption(options.tabId);
-        if (affiliation?.projectId && affiliation.projectId !== measuredTerminalScope.projectId) {
-          throw new CapabilityError(
-            'POLICY_DENIED',
-            `Refusing to mint terminal-origin session: bound tab '${options.tabId}' measures in project '${affiliation.projectId}', ` +
-              `not the terminal's project '${measuredTerminalScope.projectId}'. The agent tab must be provisioned in the terminal's own project window.`,
-            { tabId: options.tabId, measuredProjectId: affiliation.projectId, terminalProjectId: measuredTerminalScope.projectId }
-          );
-        }
-      }
-    }
-    // A window claimed this terminal but its workspace cannot be singled out (none
-    // attached, or more than one). That is ambiguity about a real claim, so it fails
-    // closed: minting it under the caller's cwd would hand a project's terminal to
-    // whichever project that cwd resolved to.
-    if (terminalSessionId && terminalScope?.kind === 'unmeasurable') {
-      throw new CapabilityError(
-        'TERMINAL_SCOPE_UNRESOLVED',
-        `Cannot mint a session from terminal '${terminalSessionId}': a project owns it, but no single workspace could be measured for it ` +
-          '(none attached, or more than one). Terminal-origin browser authority is never minted from the caller cwd. ' +
-          'Attach exactly one workspace to the owning project, or start the session without terminal affinity.'
-      );
-    }
-    // No project claims this terminal at all — the app stamps terminal affinity into every
-    // PTY it mints, and a legacy row written before owner keys existed, a terminal of the
-    // workspace-less built-in project, or a daemon boot shell legitimately carries neither a
-    // capsule affiliation nor an owner key. Nothing says where such a terminal lives, so it
-    // cannot be foreign to any project, and refusing it would make the app's own terminal
-    // unable to mint at all. The caller's own resolution stands instead, and no
-    // terminal-origin binding is stamped: there is no claim for a later dispatch to re-measure.
-    const targetWs = measuredTerminalScope
-      ? this.resolveWorkspaceForSession({ projectId: measuredTerminalScope.projectId, workspaceId: measuredTerminalScope.workspaceId })
-      : this.resolveBrowserSessionWorkspace(options);
+    const targetWs = this.resolveBrowserSessionWorkspace(options);
     const ttlMs = typeof options.ttlMs === 'number' && options.ttlMs > 0 ? options.ttlMs : 7_200_000;
     const isDefault = targetWs.projectId === this.leaseState.projectId && targetWs.id === this.leaseState.workspaceId;
     const baseLease = isDefault ? this.getLease() : issueRuntimeLease(targetWs.projectId, targetWs.id, ttlMs, this.leaseState.hostEpoch);
@@ -1068,7 +800,6 @@ export class ControlPlaneRuntime {
       ownerPid: options.ownerPid,
       lease,
       leaseToken: lease.token,
-      originTerminalSessionId: measuredTerminalScope ? terminalSessionId : undefined,
     });
     if (options.shopId !== undefined || options.environment !== undefined || options.actor !== undefined) {
       await this.runs.attachments.setAttachmentIdentityMetadata(session.launch.attachmentId, {

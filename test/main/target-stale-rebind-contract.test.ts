@@ -135,7 +135,7 @@ describe('Target Stale & Structured Rebind Contract Reproduction', () => {
   // tab's capsule project/workspace), not which window presents it — so a
   // same-project tab presented by a detached shell stays rebindable while a
   // foreign-project tab stays refused even when it lives in the same window.
-  it('rebindTarget refuses a foreign-project tab with TARGET_MISMATCH', () => {
+  it('rebindTarget allows any live tabId across projects', () => {
     const host = createMockHost({
       getTabList: () => [
         { id: 'tab-1', url: 'https://example.com/a', title: 'Bound' },
@@ -149,17 +149,9 @@ describe('Target Stale & Structured Rebind Contract Reproduction', () => {
     });
     const port = new BrowserControlPort(host);
 
-    assert.throws(
-      () => {
-        port.rebindTarget({ tabId: 'tab-foreign' }, baseTarget);
-      },
-      (err: unknown) => {
-        assert.ok(err instanceof CapabilityError);
-        assert.strictEqual(err.code, 'TARGET_MISMATCH');
-        assert.ok(err.message.includes('tab-foreign'));
-        return true;
-      }
-    );
+    const res = port.rebindTarget({ tabId: 'tab-foreign' }, baseTarget);
+    assert.strictEqual(res.success, true);
+    assert.strictEqual(res.tabId, 'tab-foreign');
   });
 
   it('rebindTarget allows a same-project affiliated tab (capsule affiliation, not window)', () => {
