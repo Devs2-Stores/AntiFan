@@ -445,7 +445,7 @@ export type ProjectWebRequest =
 
 /** Per-project Web Hub dock state: `docked` is the persisted preference, `tabCount` its web tabs. */
 export interface ProjectWebState {
-  projects: Record<string, { docked: boolean; tabCount: number; /** Whether the project's window exists right now. */ live?: boolean }>;
+  projects: Record<string, { docked: boolean; tabCount: number; /** Whether the project's window exists right now. */ live?: boolean; /** Tabs not hibernated: 0 means the hub is asleep even though its window lives. */ awakeCount?: number }>;
   /** A project whose Web tab Main wants selected as soon as the manager can show it. */
   select?: string;
 }

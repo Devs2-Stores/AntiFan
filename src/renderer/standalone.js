@@ -451,6 +451,16 @@ function isProjectLive(projectId) {
   return Boolean(web && (web.live === true || (typeof web.tabCount === 'number' && web.tabCount > 0)));
 }
 
+// Orca greys a project whose terminals are idle; the honest AntiFan equivalent is a hub
+// whose Web tabs are all hibernated. The window still lives (row stays clickable), but the
+// dot must not promise activity nothing is doing.
+function isProjectAwake(projectId) {
+  if (!projectId) return false;
+  const web = webStateByProject[projectId];
+  if (web && typeof web.awakeCount === 'number') return web.awakeCount > 0;
+  return isProjectLive(projectId);
+}
+
 function workspaceWebTabCount(ws) {
   if (!ws || typeof ws !== 'object') return 0;
   const byProject = ws.projectId ? webTabCountOf(ws.projectId) : 0;
@@ -1341,7 +1351,7 @@ function ensureCategoryHeader(group) {
   else header.removeAttribute('data-project-id');
 
   const webTabCount = webTabCountOf(groupProjectId);
-  const live = isProjectLive(groupProjectId);
+  const live = isProjectAwake(groupProjectId);
   const headerSelected = group.key === stripShownGroupKey
     && !(webSelectedWorkspace && webSelectedWorkspace.parentProjectId === groupProjectId);
   header.setAttribute('data-web-tab-count', String(webTabCount));
@@ -1388,12 +1398,13 @@ function ensureCategoryHeader(group) {
   }
 
   const staleNote = groupStatus === 'STALE' ? 'thư mục dự án không còn tồn tại' : '';
+  const sleepNote = groupProjectId && isProjectLive(groupProjectId) && !live ? 'đang ngủ: mọi tab Web đã hibernate, nhấp để đánh thức' : '';
   const reorderHint = header.classList.contains('is-project-draggable')
     ? (group.promoted === true
       ? 'đang hoạt động: tạm đưa lên đầu · kéo để sắp xếp (Alt+↑/↓)'
       : 'kéo để sắp xếp (Alt+↑/↓)')
     : '';
-  const titleHint = [group.hint, staleNote, reorderHint].filter(Boolean).join(' · ');
+  const titleHint = [group.hint, staleNote, sleepNote, reorderHint].filter(Boolean).join(' · ');
   header.title = titleHint ? `${shownLabel} — ${titleHint}` : shownLabel;
   return header;
 }

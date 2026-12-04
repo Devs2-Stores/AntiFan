@@ -4030,7 +4030,13 @@ function projectWebState(): ProjectWebState {
     if ((stateById.get(projectId) || 'open') !== 'open') continue;
     const shell = liveShellFor(ownerKey({ kind: 'project', projectId }));
     const host = shell ? tabAuthorities.hostForShell(shell) : undefined;
-    projects[projectId] = { docked: dockStore().isDocked(projectId), tabCount: host ? host.getTabList().length : 0, live: Boolean(shell) };
+    const tabs = host ? host.getTabList() : [];
+    projects[projectId] = {
+      docked: dockStore().isDocked(projectId),
+      tabCount: tabs.length,
+      live: Boolean(shell),
+      awakeCount: tabs.filter((tab) => tab.hibernated !== true).length,
+    };
   }
   const select = pendingWebSelect;
   pendingWebSelect = undefined;
