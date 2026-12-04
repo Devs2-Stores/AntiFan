@@ -5,8 +5,13 @@
   color: #dbe7f5;
 }
 
-*, *::before, *::after, :focus, :focus-visible, :focus-within {
+*, *::before, *::after {
   outline: none;
+}
+
+:focus-visible {
+  outline: 2px solid #58a6ff;
+  outline-offset: 1px;
 }
 
 body.af-quiet *,

@@ -662,8 +662,10 @@ window.addEventListener('pointerup', () => { setTimeout(flushPendingPromotion, 0
 function isGroupCollapsed(key, parentEntry) {
   if (tabSearchActive) return false;
   if (isParentGroupKey(key)) {
+    if (collapsedCategories.has(key)) return true;
+    if (expandedParentGroups.has(key)) return false;
     if (parentEntry && parentEntry.hasLive === true) return false;
-    return !expandedParentGroups.has(key);
+    return true;
   }
   return collapsedCategories.has(key);
 }
