@@ -64,3 +64,10 @@
     animation: none !important;
   }
 }
+
+/* AntiFan no longer manages projects (Orca does): the sidebar's project search box and
+   "Mở dự án…" control stay in the DOM for the picker IPC and the renderer harness ids, but
+   are no longer drawn. */
+.terminal-tab-toolbar {
+  display: none !important;
+}

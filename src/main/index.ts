@@ -2419,14 +2419,26 @@ export interface BootWindowPlan {
 }
 
 /**
+ * Boot restores at most this many project windows behind the startup window. Each restored
+ * window is a full renderer (measured ~300 MB RSS), so a large last-exit set would spend most
+ * of the machine's RAM before anything is used. The remaining projects stay as sidebar rows
+ * and reopen on click with their saved tabs.
+ */
+export const MAX_BOOT_RESTORE_WINDOWS = 3;
+
+/**
  * The startup window is the first project window that was open at the last exit; the rest are
- * restored behind it. With no project to reopen the startup window is the shared Terminal
- * Manager alone — there is no project window to fall back to.
+ * restored behind it, capped at `MAX_BOOT_RESTORE_WINDOWS`. With no project to reopen the
+ * startup window is the shared Terminal Manager alone — there is no project window to fall
+ * back to.
  */
 export function planBootWindows(openAtLastExit: readonly string[], requestedProjectId: string | undefined): BootWindowPlan {
   const [first, ...rest] = bootProjectWindowIds(openAtLastExit, requestedProjectId);
   if (!first) return { bootOwner: { kind: 'unassigned' }, restoreProjectIds: [] };
-  return { bootOwner: { kind: 'project', projectId: first }, restoreProjectIds: rest };
+  return {
+    bootOwner: { kind: 'project', projectId: first },
+    restoreProjectIds: rest.slice(0, MAX_BOOT_RESTORE_WINDOWS),
+  };
 }
 
 /**

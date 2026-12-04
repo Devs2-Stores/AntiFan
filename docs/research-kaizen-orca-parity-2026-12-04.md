@@ -58,3 +58,19 @@ Shipped in `83dcce35b8` + `e583cc43af` (worker: Orca antigravity/agy, gemini-4-n
 - Verification: temp compile clean; `node --test` all 17 renderer suites 144/144 (includes the wave-1 regression fix `1152c73055`: `onOpenTabSearch` stub missing in the close-refusal harness — a hole in wave-1 verification, found by the worker's baseline run).
 
 Live visual confirmation pending owner reload (copy-static + Ctrl+Alt+R), same constraint as the rest of the renderer work.
+## Wave 2 (same day, evening) — delivered
+
+Four commits on main, each test-verified in a temp-outDir compile (`.compiled/_tmp-v2`):
+
+- `0577c6ccd9` fix(qa): `'aborted'` joins `TargetStaleCause` — a caller-cancelled QA run no longer surfaces as `TARGET_STALE` tab loss, and auto-rebind correctly skips it (rebinding cannot resurrect an aborted run). Same-tab rebinds capped at 2 once a different tab was adopted (the old single global `autoReboundOnce` could ping-pong). `DoubleEscapeScanner` joins QA eval batch 1 — it was added to the pipeline after the batching design and never batched, costing one extra browser round-trip per audit run; a latent suite failure (`theme-qa-eval-batch`) pinned exactly this and now passes.
+- `4582db4d0a` feat(project): single-owner workspace paths enforced realpath-aware across `createProject`/`attachWorkspace`/`registerWorkspace` — the duplicate-registry-row noise in the sidebar (2x f1genz/Haravan rows) is no longer constructible. Closed projects reopen on re-add preserving id/appearance/shop bindings; O(projects×workspaces) path lookup replaced with open/closed indexes plus an LRU realpath cache. Two legacy ambiguity tests repinned: dual ownership is impossible through the public API now, and an owned folder resolves to its owner.
+- `f640601b06` fix(orca-plugin): intake health probe loop — on fail→pass transition the plugin immediately reruns full sync+reconcile, so AntiFan's registry refills after an app restart (the empty-sidebar-after-restart failure mode). Single-flight reconcile with a lifecycle generation counter; skip passes when Orca listing fails or is truncated; collision-safe workspace naming with parent-leaf disambiguation.
+- `51aeaaeec0` fix(renderer): `:focus-visible` ring restored (the global outline reset swallowed keyboard focus); explicit user collapse/expand of a sidebar group wins over the live-content default.
+
+Verification counts (temp compile, zero TS errors): renderer suites 144/144, theme-qa family incl. target-stale contract 209/209, intake/registry/capsule lanes 27+29+46/46+29+46 all green, plugin lane 22/22.
+
+Activation: production compile into `.compiled` + in-app restart (owner-approved verbally for this wave); the in-memory registry resets on restart, so existing duplicate rows vanish and the new single-owner invariant keeps them gone.
+
+### Orchestration lesson worth keeping
+
+A wave-2 sidebar spec was drafted and dispatched before discovering wave-1 had already shipped exactly that design (`83dcce35`). The redundant worker was stopped before it started editing. Lesson: before writing a polish spec, grep the last wave's commits — the commit log is the cheapest dedupe index.

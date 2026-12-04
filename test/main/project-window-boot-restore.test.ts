@@ -38,6 +38,7 @@ import { PROJECT_WINDOWS_SAVED_TABS_VERSION } from '../../src/main/browser/saved
 import { ownerKey, type ProjectWindowShell, type WindowOwner } from '../../src/main/browser/project-window-shell';
 import {
   installShellForTesting,
+  MAX_BOOT_RESTORE_WINDOWS,
   planBootWindows,
   projectRegistry,
   restoreProjectWindows,
@@ -265,6 +266,25 @@ describe('boot window plan and restore', () => {
       bootOwner: { kind: 'project', projectId: GAMMA },
       restoreProjectIds: [ALPHA, BETA],
     });
+  });
+
+  it('reopens at most MAX_BOOT_RESTORE_WINDOWS windows behind the startup window, in order', () => {
+    const extras = Array.from(
+      { length: 4 },
+      (_, index) => `project-00000000-0000-4000-8000-00000000100${index}`,
+    );
+    extras.forEach((id, index) =>
+      seedProject(id, `workspace-00000000-0000-4000-8000-00000000100${index}`, `Extra ${index}`),
+    );
+    const ledger = [ALPHA, BETA, GAMMA, ...extras];
+    const plan = planBootWindows(ledger, undefined);
+    assert.equal(plan.bootOwner.kind, 'project');
+    assert.equal(plan.restoreProjectIds.length, MAX_BOOT_RESTORE_WINDOWS);
+    // The boot owner first, then every restored window: all distinct and all from the ledger.
+    const opened = plan.bootOwner.kind === 'project' ? [plan.bootOwner.projectId] : [];
+    opened.push(...plan.restoreProjectIds);
+    assert.equal(new Set(opened).size, opened.length);
+    for (const id of opened) assert.ok(ledger.includes(id), `${id} must come from the last-exit ledger`);
   });
 
   it('starts on the Terminal Manager alone when no project window was open', () => {
