@@ -4225,20 +4225,3 @@ body.af-no-animations *::after {
   line-height: 1.45;
   word-break: break-word;
 }
-
-/* Chromium-first toolbar: the AntiFan-only tool groups (Theme QA / inspect / font / capture,
-   Workflow Hub) and the Chrome-profile chip stay in the DOM — their handlers and the narrow-width
-   menu fallbacks click them by id — but they are not drawn in the default toolbar. */
-.toolbar-group-tools,
-.toolbar-group-terminal,
-.chrome-profile-wrap {
-  display: none !important;
-}
-
-/* Drop the separators that belonged to those groups, so the remaining controls are not fenced by
-   empty dividers. */
-.toolbar-divider:has(+ .toolbar-group-tools),
-.toolbar-divider:has(+ .toolbar-group-terminal),
-.toolbar-group-terminal + .toolbar-divider {
-  display: none !important;
-}
