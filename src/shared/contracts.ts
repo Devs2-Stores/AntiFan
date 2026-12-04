@@ -1285,6 +1285,19 @@ export const NOTIFICATION_CHANNELS = {
   FOCUS_TARGET: 'antifan:notifications:focus-target',
 } as const;
 
+/**
+ * Native chat surface (ACP over stdio). `EVENT` is the main→renderer push channel for
+ * status, streamed chunks and finished turns; the rest are request/response.
+ */
+export const CHAT_CHANNELS = {
+  OPEN: 'antifan:chat:open',
+  SEND: 'antifan:chat:send',
+  CANCEL: 'antifan:chat:cancel',
+  CLOSE: 'antifan:chat:close',
+  LIST: 'antifan:chat:list',
+  EVENT: 'antifan:chat:event',
+} as const;
+
 export interface DesktopNotificationConfig {
   enabled: boolean;
   onNeedsInput: boolean;
