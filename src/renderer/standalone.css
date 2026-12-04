@@ -4,16 +4,11 @@
   background: #080c13;
   color: #dbe7f5;
 }
-/* Accessible focus ring and target sizing */
-:focus-visible {
-  outline: 2px solid #38bdf8 !important;
-  outline-offset: 1px !important;
+
+*, *::before, *::after, :focus, :focus-visible, :focus-within {
+  outline: none;
 }
 
-/* Unfocused-window quiet mode: main toggles `af-quiet` on <body> from the shell's
-   focus/blur listener. Perpetual xterm/terminal badges (term-pulse, term-spin,
-   term-ai-bar) repaint at 60 fps per visible element; paused in place they cost
-   nothing, and they resume exactly where they froze once the window regains focus. */
 body.af-quiet *,
 body.af-quiet *::before,
 body.af-quiet *::after {
@@ -21,8 +16,6 @@ body.af-quiet *::after {
   animation-name: none !important;
 }
 
-/* Renderer-detected blur, hidden/minimized/occluded document, or user preference
-   to disable all animations completely. */
 body.af-unfocused *,
 body.af-unfocused *::before,
 body.af-unfocused *::after,
@@ -45,7 +38,6 @@ body.af-no-animations *::after {
     transition-duration: 0.01ms !important;
   }
 }
-
 
 * {
   box-sizing: border-box;
@@ -72,26 +64,6 @@ html, body {
   position: relative;
   overflow: hidden;
   box-sizing: border-box;
-}
-
-body.popout-mode .resize-handle {
-  display: none !important;
-}
-
-body.popout-mode .standalone {
-  padding: 8px 12px;
-}
-.resize-handle {
-  position: absolute;
-  left: 0;
-  top: 0;
-  bottom: 0;
-  width: 5px;
-  cursor: col-resize;
-}
-
-.resize-handle:hover {
-  background: #286b9e;
 }
 
 header {
@@ -121,6 +93,7 @@ header {
   background-clip: text;
   -webkit-text-fill-color: transparent;
 }
+
 .header-actions {
   display: flex;
   align-items: center;
@@ -164,12 +137,6 @@ button {
   cursor: wait;
 }
 
-/* Shown but not applicable here (e.g. the Space-splits button on a terminal whose folder declares
-   none): still clickable, so the click can say why. */
-.icon-button[aria-disabled="true"] {
-  opacity: .45;
-}
-
 .brand-subtext {
   font-size: 9.5px;
   font-weight: 700;
@@ -180,7 +147,6 @@ button {
   text-transform: uppercase;
 }
 
-/* Which build a restart actually loaded: version, compile stamp and short commit, quiet enough to sit in the header. */
 .brand-version {
   font: 500 10px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   color: #8b9bb0;
@@ -194,7 +160,8 @@ button {
 .brand-version[hidden] {
   display: none;
 }
-/* CONTROLS & UNIFIED WRAPPING TAB STRIP */
+
+/* SIDEBAR + WEB HUB GRID LAYOUT */
 .controls {
   display: flex;
   width: 100%;
@@ -202,60 +169,23 @@ button {
   flex-shrink: 0;
 }
 
-.icon-action-btn,
-.new-terminal,
-.split-terminal {
-  width: 26px;
-  height: 26px;
-  padding: 0;
-  border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.04);
-  color: #94a3b8;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  transition: all 0.15s cubic-bezier(0.4, 0, 0.2, 1);
-  flex: 0 0 26px;
-}
-
-.icon-action-btn:hover,
-.new-terminal:hover,
-.split-terminal:hover {
-  background: rgba(56, 189, 248, 0.12);
-  border-color: rgba(56, 189, 248, 0.35);
-  color: #38bdf8;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
-}
-
-.icon-action-btn:active,
-.new-terminal:active,
-.split-terminal:active {
-  transform: scale(0.94);
-  background: rgba(56, 189, 248, 0.2);
-}
-
-.split-terminal:disabled {
-  opacity: .5;
-  cursor: wait;
-}
-
 .terminal-tabs {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 5px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
   width: 100%;
   min-width: 0;
-  max-height: 90px;
+  height: 100%;
   overflow-y: auto;
+  overflow-x: hidden;
   scrollbar-width: thin;
   scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
-  padding-bottom: 2px;
+  padding-bottom: 4px;
 }
 
 .terminal-tabs::-webkit-scrollbar {
-  width: 3px;
+  width: 4px;
 }
 
 .terminal-tabs::-webkit-scrollbar-track {
@@ -263,1384 +193,13 @@ button {
 }
 
 .terminal-tabs::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.12);
   border-radius: 3px;
-}
-
-.terminal-tab-wrap {
-  display: flex;
-  align-items: center;
-  height: 26px;
-  border-radius: 6px;
-  background: rgba(255, 255, 255, 0.03);
-  border: 1px solid rgba(255, 255, 255, 0.07);
-  transition: background 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
-  overflow: hidden;
-  flex: 0 0 auto;
-  user-select: none;
-}
-.terminal-tab-wrap:hover {
-  background: rgba(255, 255, 255, 0.06);
-  border-color: rgba(255, 255, 255, 0.14);
-}
-
-.terminal-tab-wrap.dragging {
-  opacity: 0.45;
-  border-style: dashed;
-  border-color: #38bdf8;
-  transform: scale(0.96);
-  cursor: grabbing;
-}
-
-.terminal-tab-wrap.drag-over {
-  border-color: #38bdf8;
-  background: rgba(56, 189, 248, 0.18);
-  box-shadow: 0 0 10px rgba(56, 189, 248, 0.35);
-  transform: translateY(-2px);
-}
-
-.terminal-tab-wrap.active {
-  background: linear-gradient(180deg, #152336 0%, #0d1624 100%);
-  border-color: rgba(56, 189, 248, 0.45);
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3), inset 0 1px 0 rgba(56, 189, 248, 0.18);
-}
-
-.terminal-tab-wrap.is-streaming {
-  position: relative;
-  border-color: rgba(168, 85, 247, 0.65);
-  background: linear-gradient(180deg, #1e1333 0%, #0e091a 100%);
-  box-shadow: none;
-}
-
-/* Compositor-only streaming bar: a 200%-wide repeating gradient translated by -50%
-   loops seamlessly inside `.terminal-tab-wrap { overflow: hidden }` without repainting
-   `background-position` each frame. */
-.terminal-tab-wrap.is-streaming::before {
-  content: '';
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 2px;
-  background: linear-gradient(90deg, #a855f7, #38bdf8, #a855f7);
-  border-radius: 4px 4px 0 0;
-}
-
-.terminal-tab-wrap.is-completed {
-  border-color: rgba(16, 185, 129, 0.55);
-  box-shadow: none;
-  transition: background-color 0.2s ease, border-color 0.2s ease;
-}
-
-.terminal-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 100%;
-  padding: 0 4px 0 8px;
-  border: none;
-  background: transparent;
-  color: #94a3b8;
-  font-size: 11.5px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: color 0.15s ease;
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-}
-.terminal-tab-wrap.active .terminal-tab {
-  color: #f0f9ff;
-  font-weight: 600;
-}
-
-.terminal-tab-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: #64748b;
-  transition: color 0.15s ease;
-  flex-shrink: 0;
-}
-
-.terminal-tab-wrap.active .terminal-tab-icon {
-  color: #38bdf8;
-}
-
-.terminal-tab-wrap.is-streaming .terminal-tab-icon {
-  color: #c084fc;
-}
-
-.terminal-tab-wrap.is-waiting {
-  border-color: rgba(245, 158, 11, 0.65) !important;
-  background: linear-gradient(180deg, rgba(245, 158, 11, 0.14) 0%, rgba(245, 158, 11, 0.04) 100%);
-  box-shadow: none !important;
-}
-
-.terminal-tab-wrap.is-waiting .terminal-tab-icon {
-  color: #f59e0b;
-}
-
-.terminal-tab-spinner {
-  display: inline-block;
-  width: 11px;
-  height: 11px;
-  border: 1.8px solid rgba(168, 85, 247, 0.25);
-  border-top-color: #c084fc;
-  border-right-color: #38bdf8;
-  border-radius: 50%;
-  animation: term-spin 1.5s steps(6, end) infinite;
-}
-
-/* Only the active tab animates its spinner; background streaming tabs stay visually
-   distinct via their static accent bar and purple beacon without staggering GPU composites. */
-.terminal-tab-wrap:not(.active) .terminal-tab-spinner {
-  animation: none !important;
-}
-
-.terminal-tab-ai-pulse {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: #d8b4fe;
-  font-size: 11px;
-  font-weight: 700;
-  text-shadow: 0 0 4px #c084fc;
-}
-
-.terminal-tab-waiting-pulse {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: #fbbf24;
-  font-size: 13px;
-  font-weight: 800;
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  text-shadow: 0 0 5px rgba(245, 158, 11, 0.8);
-  line-height: 1;
-}
-
-.terminal-tab-status-beacon {
-  display: inline-block;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  margin-left: 2px;
-  margin-right: 2px;
-  flex-shrink: 0;
-  transition: background-color 0.2s ease, opacity 0.2s ease;
-  vertical-align: middle;
-}
-
-.terminal-tab-status-beacon.streaming {
-  background: #c084fc;
-  box-shadow: 0 0 6px #c084fc, 0 0 10px rgba(168, 85, 247, 0.8);
-}
-
-.terminal-tab-status-beacon.waiting {
-  background: #f59e0b;
-  box-shadow: 0 0 6px #f59e0b, 0 0 10px rgba(245, 158, 11, 0.8);
-}
-
-.terminal-tab-status-beacon.completed {
-  background: #10b981;
-}
-
-.terminal-tab-status-beacon.sleeping {
-  background: transparent;
-  box-shadow: none;
-}
-
-@keyframes term-spin {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
-}
-
-.terminal-tab-title {
-  white-space: nowrap;
-  flex: 0 0 auto;
-}
-
-.terminal-capsule-picker,
-.terminal-category-picker {
-  position: absolute;
-  z-index: 10000;
-  background: #0d1522;
-  border: 1px solid #1e293b;
-  border-radius: 6px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.7);
-  min-width: 220px;
-  max-width: 320px;
-  padding: 4px;
-  font-size: 11px;
-  color: #e2e8f0;
-}
-
-.terminal-capsule-picker-header,
-.terminal-category-picker-header {
-  font-weight: 600;
-  padding: 5px 8px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-  color: #94a3b8;
-  font-size: 10px;
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-}
-
-.terminal-capsule-picker-item,
-.terminal-category-picker-item {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 8px;
-  border-radius: 4px;
-  cursor: pointer;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  transition: background 0.15s ease;
-}
-
-.terminal-tab-rename-input {
-  background: #040810;
-  border: 1px solid #38bdf8;
-  border-radius: 3px;
-  color: #f0f9ff;
-  font-family: inherit;
-  font-size: 11px;
-  font-weight: 600;
-  padding: 1px 4px;
-  outline: none;
-  width: 90px;
-  height: 20px;
-  box-shadow: 0 0 6px rgba(56, 189, 248, 0.4);
-}
-
-.terminal-tab-close {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  margin-right: 4px;
-  margin-left: 1px;
-  border-radius: 3px;
-  border: none;
-  background: transparent;
-  color: #64748b;
-  cursor: pointer;
-  transition: all 0.12s ease;
-  padding: 0;
-}
-
-.terminal-tab-close:hover {
-  background: rgba(255, 255, 255, 0.15);
-  color: #f1f5f9;
-}
-
-.terminal-tab-wrap.active .terminal-tab-close {
-  color: #94a3b8;
-}
-
-.terminal-tab-wrap.active .terminal-tab-close:hover {
-  background: rgba(239, 68, 68, 0.25);
-  color: #fca5a5;
-}
-
-/* CATEGORY CHIP (horizontal strip only — the sidebar groups with headers) */
-.terminal-tab-category-chip {
-  display: inline-flex;
-  align-items: center;
-  flex-shrink: 0;
-  max-width: 72px;
-  margin-left: 4px;
-  padding: 0 5px;
-  border-radius: 3px;
-  font-size: 9px;
-  font-weight: 700;
-  line-height: 14px;
-  letter-spacing: 0.2px;
-  color: #0b1220;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-/* The same slot on the pill, carrying the other grouping axis: a project. Both chips are
-   background-coloured from a derived palette, so the project one is squared off on its left
-   edge — a row shows one chip or the other, and they must never look interchangeable. */
-.terminal-tab-capsule-chip {
-  max-width: 86px;
-  border-radius: 3px 3px 3px 0;
-  box-shadow: inset 2px 0 0 rgba(2, 6, 23, 0.5);
-}
-
-/* CATEGORY PICKER POPOVER */
-.terminal-capsule-picker-input,
-.terminal-category-picker-input {
-  display: block;
-  width: 100%;
-  box-sizing: border-box;
-  margin: 4px 0;
-  padding: 4px 6px;
-  background: #040810;
-  border: 1px solid #1e293b;
-  border-radius: 4px;
-  color: #f0f9ff;
-  font-family: inherit;
-  font-size: 11px;
-  outline: none;
-}
-
-.terminal-capsule-picker-input:focus,
-.terminal-category-picker-input:focus {
-  border-color: #38bdf8;
-  box-shadow: 0 0 6px rgba(56, 189, 248, 0.35);
-}
-
-.terminal-capsule-picker-dot,
-.terminal-category-picker-dot {
-  display: inline-block;
-  width: 8px;
-  height: 8px;
-  flex-shrink: 0;
-  border-radius: 50%;
-}
-
-.terminal-capsule-picker-name,
-.terminal-category-picker-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.terminal-category-picker-item:hover {
-  background: rgba(56, 189, 248, 0.15);
-  color: #38bdf8;
-}
-
-.terminal-category-picker-item.active {
-  background: rgba(56, 189, 248, 0.25);
-  color: #38bdf8;
-  font-weight: 600;
-}
-
-/* An inapplicable offer refuses rather than round-trips: the first group cannot move up
-   and the last cannot move down, and a row that looks like every other row but does
-   nothing is worse than one that says so. */
-.terminal-category-picker-item.is-disabled,
-.terminal-category-picker-item.is-disabled:hover {
-  color: #475569;
-  background: transparent;
-  cursor: default;
-}
-
-.terminal-category-picker-item.clear {
-  color: #94a3b8;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
-  margin-top: 4px;
-}
-
-/* PROJECT (CAPSULE) PICKER POPOVER
-   The category picker fronts a handful of groups; this one fronts a store of hundreds, so it
-   is wider, scrolls, and gives every row a second line for the workspace behind the name —
-   two storefronts can share a title, and the path is what tells them apart. */
-.terminal-capsule-picker {
-  min-width: 300px;
-  max-width: 400px;
-}
-
-.terminal-capsule-picker-list {
-  max-height: 264px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-}
-
-.terminal-capsule-picker-item {
-  flex-wrap: wrap;
-  row-gap: 1px;
-}
-
-/* The path sits on its own line, indented past the dot so the name column stays aligned. */
-.terminal-capsule-picker-path {
-  flex: 1 0 100%;
-  padding-left: 14px;
-  font-size: 10px;
-  color: #64748b;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.terminal-capsule-picker-item:hover {
-  background: rgba(56, 189, 248, 0.15);
-  color: #38bdf8;
-}
-
-.terminal-capsule-picker-item.active {
-  background: rgba(56, 189, 248, 0.25);
-  color: #38bdf8;
-  font-weight: 600;
-}
-
-/* The row the keyboard cursor is on. Distinct from `.active`, which marks where the session
-   already is: one follows the arrow keys, the other does not move at all. */
-.terminal-capsule-picker-item.is-highlighted {
-  background: rgba(56, 189, 248, 0.12);
-  box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.45);
-}
-
-/* Rows that cannot be picked — the session's own capsule, and one with no project to open.
-   Kept visible with their reason: a row that vanishes leaves the user wondering whether the
-   project is missing, and a row that looks pickable but refuses is worse than one that says so. */
-.terminal-capsule-picker-item.is-disabled,
-.terminal-capsule-picker-item.is-disabled:hover {
-  color: #475569;
-  background: transparent;
-  cursor: default;
-}
-
-.terminal-capsule-picker-item.is-disabled .terminal-capsule-picker-path {
-  color: #3f4a5c;
-}
-
-.terminal-capsule-picker-current,
-.terminal-capsule-picker-blocked {
-  flex: 0 0 auto;
-  margin-left: auto;
-  padding-left: 8px;
-  font-size: 9px;
-  font-weight: 600;
-  letter-spacing: 0.2px;
-}
-
-.terminal-capsule-picker-current {
-  color: #34d399;
-}
-
-.terminal-capsule-picker-blocked {
-  color: #fbbf24;
-}
-
-.terminal-capsule-picker-item.is-empty,
-.terminal-capsule-picker-item.is-empty:hover {
-  color: #64748b;
-  background: transparent;
-  cursor: default;
-}
-
-/* A failed read is a refusal, not an empty store: it is painted in the refusal colour so it
-   cannot be mistaken for "no projects". */
-.terminal-capsule-picker-item.is-error,
-.terminal-capsule-picker-item.is-error:hover {
-  color: #fca5a5;
-  background: rgba(248, 113, 113, 0.10);
-  cursor: default;
-  white-space: normal;
-}
-
-/* PROJECT OPEN PICKER — the modal Main pushes into this surface instead of the native
-   dialog. Same tokens as the other modals: #0d1522 panel, #38bdf8 accent, blur backdrop. */
-.project-open-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 99999;
-  display: flex;
-  align-items: flex-start;
-  justify-content: center;
-  padding: 48px 12px 12px;
-  box-sizing: border-box;
-  background: rgba(4, 7, 12, 0.78);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
-}
-
-.project-open-modal {
-  display: flex;
-  flex-direction: column;
-  width: 100%;
-  max-width: 460px;
-  max-height: 72vh;
-  overflow: hidden;
-  background: #0d1522;
-  border: 1px solid rgba(56, 189, 248, 0.35);
-  border-radius: 9px;
-  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.85), 0 0 1px 1px rgba(255, 255, 255, 0.08);
-  color: #e2e8f0;
-  font-size: 11px;
-}
-
-.project-open-header {
-  padding: 10px 14px 6px;
-}
-
-.project-open-title {
-  font-size: 12px;
-  font-weight: 600;
-  color: #e2e8f0;
-}
-
-.project-open-subtitle {
-  display: block;
-  margin-top: 2px;
-  font-size: 10px;
-  color: #64748b;
-}
-
-.project-open-input {
-  display: block;
-  box-sizing: border-box;
-  width: calc(100% - 20px);
-  margin: 0 10px 8px;
-  padding: 6px 8px;
-  background: #0a111d;
-  border: 1px solid #1e293b;
-  border-radius: 5px;
-  color: #e2e8f0;
-  font-size: 11px;
-  outline: none;
-}
-
-.project-open-input:focus {
-  border-color: #38bdf8;
-  box-shadow: 0 0 6px rgba(56, 189, 248, 0.35);
-}
-
-.project-open-input::placeholder {
-  color: #475569;
-}
-
-.project-open-results {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 0 10px;
-  overflow-y: auto;
-  scrollbar-width: thin;
-  overscroll-behavior: contain;
-}
-
-.project-open-row {
-  display: flex;
-  flex-direction: row;
-  align-items: center;
-  gap: 4px;
-  padding: 6px 8px;
-  border-radius: 4px;
-  border: 1px solid transparent;
-  cursor: pointer;
-  min-width: 0;
-}
-
-.project-open-row-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
-/* Row actions surface on hover or focus-visible: they exist for discoverability but
-   stay out of the scan path of a user only reading the list. */
-.project-open-row-actions {
-  display: none;
-  flex-direction: column;
-  gap: 2px;
-  flex-shrink: 0;
-}
-
-.project-open-row:hover .project-open-row-actions,
-.project-open-row:focus-within .project-open-row-actions {
-  display: flex;
-}
-
-.project-open-row-action {
-  width: 18px;
-  height: 18px;
-  padding: 0;
-  border-radius: 4px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: #94a3b8;
-  font-size: 11px;
-  line-height: 1;
-  cursor: pointer;
-}
-
-.project-open-row-action:hover,
-.project-open-row-action:focus-visible {
-  color: #38bdf8;
-  border-color: rgba(56, 189, 248, 0.5);
-  background: rgba(56, 189, 248, 0.12);
-  outline: none;
-}
-
-.project-open-row-action.is-danger:hover,
-.project-open-row-action.is-danger:focus-visible {
-  color: #fca5a5;
-  border-color: rgba(248, 113, 113, 0.5);
-  background: rgba(248, 113, 113, 0.12);
-}
-
-.project-open-row-rename-input {
-  box-sizing: border-box;
-  width: 100%;
-  padding: 4px 6px;
-  background: #0a111d;
-  border: 1px solid #38bdf8;
-  border-radius: 4px;
-  color: #e2e8f0;
-  font-size: 12px;
-  outline: none;
-}
-
-.project-open-row-rename-input.is-error {
-  border-color: rgba(248, 113, 113, 0.7);
-}
-
-.project-open-row-error {
-  font-size: 10px;
-  color: #fca5a5;
-  padding-top: 2px;
-}
-
-.project-open-row-confirm {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 0;
-}
-
-.project-open-row-confirm-text {
-  flex: 1;
-  min-width: 0;
-  font-size: 11px;
-  color: #fbbf24;
-}
-
-.project-open-row-confirm-btn {
-  height: 20px;
-  padding: 0 8px;
-  border-radius: 4px;
-  border: 1px solid rgba(148, 163, 184, 0.5);
-  background: transparent;
-  color: #cbd5e1;
-  font-size: 10px;
-  white-space: nowrap;
-  cursor: pointer;
-  flex-shrink: 0;
-}
-
-.project-open-row-confirm-btn:hover,
-.project-open-row-confirm-btn:focus-visible {
-  border-color: rgba(56, 189, 248, 0.6);
-  color: #38bdf8;
-  outline: none;
-}
-
-.project-open-row-confirm-btn.is-danger {
-  border-color: rgba(248, 113, 113, 0.5);
-  color: #fca5a5;
-}
-
-.project-open-row-confirm-btn.is-danger:hover,
-.project-open-row-confirm-btn.is-danger:focus-visible {
-  background: rgba(248, 113, 113, 0.15);
-}
-
-.project-open-row.is-highlighted {
-  background: rgba(56, 189, 248, 0.12);
-  border-color: rgba(56, 189, 248, 0.45);
-}
-
-.project-open-row:hover {
-  background: rgba(56, 189, 248, 0.15);
-}
-
-.project-open-row-name {
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.project-open-row-path {
-  font-size: 10px;
-  color: #64748b;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.project-open-row.is-current .project-open-row-name {
-  color: #38bdf8;
-}
-
-.project-open-row-current {
-  color: #34d399;
-  font-size: 10px;
-}
-
-.project-open-message {
-  padding: 14px 8px;
-  text-align: center;
-  color: #64748b;
-}
-
-.project-open-results[data-state="error"] .project-open-message {
-  color: #fca5a5;
-}
-
-.project-open-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-  padding: 10px 12px 12px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
-  margin-top: 6px;
-}
-
-.project-open-btn {
-  height: 22px;
-  padding: 0 10px;
-  border-radius: 5px;
-  border: 1px solid rgba(148, 163, 184, 0.5);
-  background: transparent;
-  color: #cbd5e1;
-  font-size: 10px;
-  cursor: pointer;
-}
-
-.project-open-btn:hover {
-  background: rgba(56, 189, 248, 0.15);
-  color: #38bdf8;
-  border-color: rgba(56, 189, 248, 0.6);
-}
-
-/* An action that cannot apply to the right-clicked tab (sleep while asleep, wake
-   while running). Kept visible for discoverability, but inert and non-clickable. */
-.context-item.is-disabled {
-  opacity: 0.4;
-  cursor: default;
-  pointer-events: none;
-}
-
-/* CONTEXT MENU */
-.tab-context-menu {
-  position: fixed;
-  z-index: 9999;
-  display: flex;
-  flex-direction: column;
-  min-width: 175px;
-  background: #0e1724;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  border-radius: 7px;
-  padding: 4px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.65), 0 0 1px rgba(255, 255, 255, 0.2);
-  backdrop-filter: blur(12px);
-  animation: menu-fade-in 0.1s ease-out;
-}
-
-@keyframes menu-fade-in {
-  from { opacity: 0; transform: scale(0.96); }
-  to { opacity: 1; transform: scale(1); }
-}
-
-.context-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
-  font-size: 11.5px;
-  color: #cbd5e1;
-  border-radius: 4px;
-  cursor: pointer;
-  transition: all 0.12s ease;
-  user-select: none;
-}
-
-.context-item:hover {
-  background: rgba(56, 189, 248, 0.15);
-  color: #ffffff;
-}
-
-.context-item.danger:hover {
-  background: rgba(239, 68, 68, 0.2);
-  color: #fca5a5;
-}
-
-.context-divider {
-  height: 1px;
-  background: rgba(255, 255, 255, 0.08);
-  margin: 3px 0;
-}
-
-/* TERMINAL CANVAS CONTAINER */
-#terminal {
-  flex: 1;
-  min-height: 0;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 7px;
-  background: #04070c;
-  padding: 6px;
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-}
-
-#terminal.split {
-  gap: 0;
-  padding: 4px 6px;
-}
-
-#terminal-main {
-  flex: 1 1 100%;
-  min-height: 0;
-  overflow: hidden;
-  position: relative;
-  width: 100%;
-  height: 100%;
-}
-
-#terminal.split #terminal-main {
-  height: auto;
-  min-height: 0;
-  flex: 1 1 0px;
-}
-
-#terminal.split #terminal-main.focused-pane {
-  box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.22);
-  border-radius: 4px;
-}
-
-.terminal-session-pane {
-  position: absolute;
-  top: 0;
-  left: 0;
-  width: 100%;
-  height: 100%;
-  visibility: hidden;
-  opacity: 0;
-  pointer-events: none;
-  z-index: 0;
-  overflow: hidden;
-  box-sizing: border-box;
-}
-.terminal-session-pane.active {
-  visibility: visible;
-  opacity: 1;
-  pointer-events: auto;
-  z-index: 1;
-}
-
-.terminal-session-pane .xterm,
-.terminal-split-pane-host .xterm {
-  height: 100%;
-  padding: 0;
-}
-
-.terminal-session-pane .xterm-viewport,
-.terminal-split-pane-host .xterm-viewport {
-  overflow-y: auto !important;
-  scrollbar-width: thin;
-  scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
-}
-
-.terminal-session-pane .xterm-viewport::-webkit-scrollbar,
-.terminal-split-pane-host .xterm-viewport::-webkit-scrollbar {
-  width: 8px;
-}
-
-.terminal-session-pane .xterm-viewport::-webkit-scrollbar-track,
-.terminal-split-pane-host .xterm-viewport::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-.terminal-session-pane .xterm-viewport::-webkit-scrollbar-thumb,
-.terminal-split-pane-host .xterm-viewport::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.18);
-  border-radius: 4px;
-  border: 1px solid rgba(0, 0, 0, 0.3);
-}
-
-.terminal-session-pane .xterm-viewport::-webkit-scrollbar-thumb:hover,
-.terminal-split-pane-host .xterm-viewport::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.35);
-}
-/* The lower region: one pane per split side by side, a vertical divider between neighbours. */
-#terminal-split {
-  min-height: 0;
-  overflow: hidden;
-  display: flex;
-  flex-direction: row;
-  position: relative;
-  width: 100%;
-  flex: 1 1 0px;
-}
-
-.terminal-split-pane {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-  height: 100%;
-  position: relative;
-  overflow: hidden;
-}
-
-.terminal-split-pane-host {
-  flex: 1;
-  min-height: 0;
-  min-width: 0;
-  overflow: hidden;
-  position: relative;
-  width: 100%;
-}
-.split-pane-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding: 2px 6px;
-  background: rgba(255, 255, 255, 0.04);
-  border-radius: 4px;
-  margin-bottom: 4px;
-  font-size: 11px;
-  color: #94a3b8;
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  flex-shrink: 0;
-  min-width: 0;
-}
-
-#terminal-split.focused-pane .split-pane-header {
-  border-color: rgba(56, 189, 248, 0.18);
-}
-#terminal-split.focused-pane .terminal-split-pane.is-focused .split-pane-header {
-  background: rgba(56, 189, 248, 0.12);
-  border-color: rgba(56, 189, 248, 0.35);
-}
-#terminal-split.focused-pane {
-  box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.22);
-  border-radius: 4px;
-}
-
-.split-pane-title {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-  font-weight: 600;
-  color: #38bdf8;
-}
-
-.split-pane-icon {
-  flex: 0 0 auto;
-  display: inline-flex;
-  align-items: center;
-}
-
-.split-pane-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* Same palette as the tab badges (.terminal-tab-sync-badge). */
-.split-pane-role-badge {
-  flex: 0 0 auto;
-  padding: 0 5px;
-  border-radius: 4px;
-  font-size: 9px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-}
-
-.split-pane-role-badge.role-sync {
-  color: #c4b5fd;
-  background: rgba(139, 92, 246, 0.18);
-}
-
-.split-pane-role-badge.role-agent {
-  color: #7dd3fc;
-  background: rgba(56, 189, 248, 0.16);
-}
-
-.split-pane-close-btn {
-  flex: 0 0 auto;
-  background: transparent;
-  border: none;
-  color: #94a3b8;
-  cursor: pointer;
-  padding: 2px 6px;
-  border-radius: 3px;
-  font-size: 12px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  transition: all 0.12s ease;
-}
-
-.split-pane-close-btn:hover {
-  background: rgba(239, 68, 68, 0.25);
-  color: #fca5a5;
-}
-
-#terminal-divider {
-  flex: 0 0 7px;
-  height: 7px;
-  cursor: row-resize;
-  border-top: 1px solid rgba(255, 255, 255, 0.1);
-  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
-  background: #0d1522;
-  transition: background 0.12s ease;
-  user-select: none;
-  touch-action: none;
-  margin: 2px 0;
-  border-radius: 3px;
-  position: relative;
-  z-index: 10;
-  flex-shrink: 0;
-}
-
-#terminal-divider::after {
-  content: '';
-  position: absolute;
-  top: 2px;
-  left: 50%;
-  transform: translateX(-50%);
-  width: 32px;
-  height: 2px;
-  background: rgba(255, 255, 255, 0.25);
-  border-radius: 1px;
-}
-
-#terminal-divider:hover,
-#terminal-divider.dragging {
-  background: #1b3552;
-}
-
-#terminal-divider:hover::after,
-#terminal-divider.dragging::after {
-  background: #38bdf8;
-}
-
-.terminal-split-vdivider {
-  flex: 0 0 7px;
-  width: 7px;
-  cursor: col-resize;
-  border-left: 1px solid rgba(255, 255, 255, 0.1);
-  border-right: 1px solid rgba(255, 255, 255, 0.1);
-  background: #0d1522;
-  transition: background 0.12s ease;
-  user-select: none;
-  touch-action: none;
-  margin: 0 2px;
-  border-radius: 3px;
-  position: relative;
-  z-index: 10;
-  flex-shrink: 0;
-}
-
-.terminal-split-vdivider::after {
-  content: '';
-  position: absolute;
-  left: 2px;
-  top: 50%;
-  transform: translateY(-50%);
-  width: 2px;
-  height: 32px;
-  background: rgba(255, 255, 255, 0.25);
-  border-radius: 1px;
-}
-
-.terminal-split-vdivider:hover,
-.terminal-split-vdivider.dragging {
-  background: #1b3552;
-}
-
-.terminal-split-vdivider:hover::after,
-.terminal-split-vdivider.dragging::after {
-  background: #38bdf8;
-}
-
-/* Empty state when no sessions are active */
-.terminal-empty-state {
-  position: absolute;
-  top: 0;
-  left: 0;
-  width: 100%;
-  height: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background-color: #060a11;
-  z-index: 10;
-  user-select: none;
-}
-
-.empty-state-card {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-  max-width: 440px;
-  padding: 32px 24px;
-  background: rgba(13, 21, 34, 0.7);
-  border: 1px solid rgba(56, 189, 248, 0.2);
-  border-radius: 12px;
-  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.6);
-}
-
-.empty-state-icon {
-  margin-bottom: 16px;
-  padding: 12px;
-  background: rgba(56, 189, 248, 0.1);
-  border-radius: 50%;
-  border: 1px solid rgba(56, 189, 248, 0.25);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.empty-state-title {
-  font-size: 16px;
-  font-weight: 600;
-  color: #f1f5f9;
-  margin: 0 0 8px 0;
-  font-family: inherit;
-}
-
-.empty-state-desc {
-  font-size: 13px;
-  color: #94a3b8;
-  margin: 0 0 20px 0;
-  line-height: 1.5;
-}
-
-.empty-state-action-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 9px 18px;
-  font-size: 13px;
-  font-weight: 500;
-  color: #ffffff;
-  background: #0284c7;
-  border: 1px solid rgba(56, 189, 248, 0.5);
-  border-radius: 6px;
-  cursor: pointer;
-  transition: all 0.15s ease;
-  box-shadow: 0 2px 8px rgba(2, 132, 199, 0.4);
-}
-
-.empty-state-action-btn:hover {
-  background: #0369a1;
-  border-color: #38bdf8;
-  box-shadow: 0 4px 14px rgba(2, 132, 199, 0.6);
-  transform: translateY(-1px);
-}
-
-.empty-state-action-btn:active {
-  transform: translateY(0);
-}
-
-/* SLEEPING TAB STATE (applies in both layouts — a tab state, not a sidebar rule) */
-.terminal-tab-wrap.is-sleeping {
-  opacity: 0.55;
-  border-left: 2px dashed rgba(148, 163, 184, 0.5);
-  cursor: pointer;
-}
-
-.terminal-tab-wrap.is-sleeping .terminal-tab {
-  color: #64748b;
-  font-style: italic;
-}
-
-.terminal-tab-wrap.is-sleeping:hover {
-  opacity: 0.8;
-}
-
-.terminal-tab-wrap.is-sleeping .terminal-tab-icon {
-  color: #7c8ba1;
-}
-
-/* SPLIT PANE ROW: a pane, not a peer tab. It keeps its own row because that is how the
-   pane is focused and closed, but it is indented under the tab it splits, drawn a step
-   quieter, and marked with a `⤷` glyph, so a split can never read as a second tab the
-   user does not remember opening. */
-.terminal-tab-wrap.is-split-pane {
-  margin-left: 14px;
-  background: rgba(255, 255, 255, 0.015);
-  border-left: 2px solid rgba(56, 189, 248, 0.35);
-}
-
-.terminal-tab-wrap.is-split-pane .terminal-tab {
-  font-size: 11px;
-  color: #7d8ea3;
-}
-
-.terminal-tab-wrap.is-split-pane.active {
-  background: linear-gradient(180deg, #14212f 0%, #0d1624 100%);
-}
-
-/* The glyph element is created with every tab so the row markup never depends on the
-   session shape at creation time; only a split row reveals it. Hidden is the base
-   state, so a plain tab that was once rendered as a pane can never keep the mark. */
-.terminal-tab-split-glyph {
-  display: none;
-  align-items: center;
-  justify-content: center;
-  flex: 0 0 auto;
-  font-size: 11px;
-  line-height: 1;
-  color: #38bdf8;
-  opacity: 0.75;
-}
-
-.terminal-tab-wrap.is-split-pane .terminal-tab-split-glyph {
-  display: inline-flex;
-}
-
-.terminal-tab-sleep-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: #8fa0b5;
-  line-height: 1;
-}
-
-.terminal-tab-sleep-icon svg {
-  display: block;
-}
-
-.terminal-tab-status-beacon.sleeping {
-  background: #64748b;
-}
-
-/* READ-ONLY TRANSCRIPT SURFACE
-   Plain text, deliberately: reading a slept tab or a full-screen TUI must not build an
-   xterm, and the capture is shown stripped rather than emulated. Mounted while the active
-   tab is asleep, and while the user reads a live tab as text (`data-mode="lossy"`). */
-.terminal-sleep-preview {
-  position: absolute;
-  inset: 0;
-  z-index: 2;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  /* A slept tab is inert, so the surface is washed out against a live terminal: one
-     glance has to say "nothing is running here". */
-  background: linear-gradient(180deg, #0a0f17 0%, #070b11 160px);
-  outline: none;
-  cursor: text;
-}
-
-.terminal-sleep-preview:focus-visible {
-  box-shadow: inset 0 0 0 2px rgba(56, 189, 248, 0.5);
-}
-
-.terminal-sleep-preview-header {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: 0 0 auto;
-  padding: 8px 12px;
-  font-size: 11px;
-  color: #94a3b8;
-  background: rgba(15, 23, 42, 0.72);
-  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
-}
-
-.terminal-sleep-preview-icon {
-  display: flex;
-  flex: 0 0 auto;
-  color: #94a3b8;
-}
-
-/* State as a pill rather than as an emoji: it reads at a glance, survives a font change,
-   and cannot be mistaken for content. */
-.terminal-sleep-preview-badge {
-  flex: 0 0 auto;
-  padding: 1px 6px;
-  font-size: 9.5px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: #cbd5e1;
-  background: rgba(148, 163, 184, 0.16);
-  border: 1px solid rgba(148, 163, 184, 0.22);
-  border-radius: 999px;
-}
-
-/* A live tab read as text is not a slept one: the badge keeps the live accent so the
-   surface never claims the session stopped running. */
-.terminal-sleep-preview[data-mode="lossy"] .terminal-sleep-preview-badge {
-  color: #bae6fd;
-  background: rgba(56, 189, 248, 0.14);
-  border-color: rgba(56, 189, 248, 0.3);
-}
-
-.terminal-sleep-preview[data-mode="lossy"] .terminal-sleep-preview-icon {
-  color: #7dd3fc;
-}
-
-.terminal-sleep-preview-name {
-  font-weight: 600;
-  color: #e2e8f0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.terminal-sleep-preview-hint {
-  margin-left: auto;
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: #64748b;
-}
-
-.terminal-sleep-preview-body {
-  flex: 1 1 auto;
-  min-height: 0;
-  /* A transcript is read like prose, so it gets a readable measure instead of running
-     the full width of a maximised window. */
-  max-width: 110ch;
-  margin: 0;
-  padding: 16px 16px 32px;
-  overflow: auto;
-  font-family: 'Cascadia Mono', Consolas, monospace;
-  font-size: 12.5px;
-  line-height: 1.5;
-  color: #a8b6c8;
-  white-space: pre-wrap;
-  word-break: break-word;
-  tab-size: 4;
-}
-
-/* SIDEBAR TAB LAYOUT
-   Every rule below is scoped to .standalone.tabs-sidebar (or a descendant of
-   it) precisely so the default horizontal install stays pixel-identical. */
-.tabs-sidebar-resizer {
-  display: none;
 }
 
 .standalone.tabs-sidebar {
   display: grid;
-  /* minmax(0, …) lets the column shrink below the dragged width: in a window narrower than the
-     sidebar, a fixed track pushed the search row and the "+" button past the right edge and
-     clipped them, with no scroll to reach them. The cap keeps the terminal usable when the view is
-     dragged narrow (the sidebar view clamps to 260px): with a dragged 298px track the terminal fell
-     to 93px at 420 and 14px at 340. It leaves the terminal 200px while there is room for it, and
-     below that splits 45/55 so neither pane vanishes. A 700px view still honors the full 140–400px
-     drag range (100% - 205px is 471px there). */
   grid-template-columns: minmax(0, min(var(--term-sidebar-w, 220px), max(45%, calc(100% - 205px)))) 13px minmax(0, 1fr);
-  /* Row 2 is the per-project terminal tab strip over the terminal; the sidebar spans both. */
   grid-template-rows: auto auto minmax(0, 1fr);
   gap: 8px 0;
 }
@@ -1657,23 +216,30 @@ button {
   overflow: hidden;
 }
 
-.standalone.tabs-sidebar > .tabs-sidebar-resizer {
+.tabs-sidebar-resizer {
   display: block;
   grid-column: 2;
   grid-row: 2 / span 2;
+  cursor: col-resize;
+  position: relative;
 }
 
-.standalone.tabs-sidebar > #terminal {
-  grid-column: 3;
-  grid-row: 3;
-  min-width: 0;
+.tabs-sidebar-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 6px;
+  width: 1px;
+  background: rgba(255, 255, 255, 0.08);
+  transition: background 0.15s ease;
 }
 
-/* The strip only exists beside the projects sidebar; the horizontal layout keeps its tabs
-   in #terminalTabs. One row that scrolls sideways, never wraps, so the terminal below
-   never moves when a tab opens or closes. */
-.terminal-tab-strip {
-  display: none;
+.tabs-sidebar-resizer:hover::after,
+.tabs-sidebar-resizer.is-dragging::after {
+  background: #38bdf8;
+  width: 2px;
+  left: 5px;
 }
 
 .standalone.tabs-sidebar > .terminal-tab-strip {
@@ -1682,9 +248,9 @@ button {
   grid-row: 2;
   align-items: center;
   flex-wrap: nowrap;
-  gap: 5px;
+  gap: 6px;
   min-width: 0;
-  min-height: 38px;
+  min-height: 36px;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: thin;
@@ -1692,17 +258,17 @@ button {
   padding: 0 4px 2px 8px;
 }
 
-/* The project has no terminal, so this bar holds only its Web tab and nothing to choose
-   between: it is hidden and the row collapses for the Web Hub. Temporary (owner,
-   04/12/2026): remove with the `is-web-only` toggle if a month proves it unnecessary. */
-.standalone.tabs-sidebar > .terminal-tab-strip.is-web-only {
-  display: none;
+.standalone.tabs-sidebar > #terminal {
+  grid-column: 3;
+  grid-row: 3;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+  border-radius: 8px;
+  background: #0a0f18;
+  border: 1px solid rgba(255, 255, 255, 0.06);
 }
 
-/* One chrome row instead of two (owner Tài, 02/12/2026: "dẹp gọn vô, tối ưu vùng làm việc"): the
-   brand sits above the sidebar, the terminal tab strip beside it, and the header's icon cluster at
-   the strip's right end, so the terminal gains the header's ~45px. Narrow views keep the stacked
-   header, where one row could not hold the brand, the strip and the icon cluster together. */
 @media (min-width: 640px) {
   .standalone.tabs-sidebar {
     grid-template-columns: minmax(0, min(var(--term-sidebar-w, 220px), max(45%, calc(100% - 205px)))) 13px minmax(0, 1fr) auto;
@@ -1720,12 +286,13 @@ button {
     min-height: 0;
     overflow: hidden;
     padding-left: 2px;
-    /* The wordmark is sized against this cell, so it spans the sidebar column at any drag width. */
     container-type: inline-size;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-content: center;
+    row-gap: 2px;
   }
 
-  /* Gradient letters only (owner Tài: "màu gradient chữ thôi"): the stacked drop-shadow filter
-     read as a dark slab behind the word at this size. */
   .standalone.tabs-sidebar > header .brand-wordmark,
   .standalone.tabs-sidebar > header .brand-wordmark:hover {
     font-size: clamp(14px, 17cqi, 34px);
@@ -1734,18 +301,8 @@ button {
     transform: none;
   }
 
-  /* The window title already says Terminal; at the default sidebar width the badge was clipped. */
   .standalone.tabs-sidebar > header .brand-subtext {
     display: none;
-  }
-
-  /* The sidebar column is too narrow for three chips in one row: the build label gets its own line
-     under the wordmark, so "which build is this restart running" stays readable at any drag width. */
-  .standalone.tabs-sidebar > header > .heading {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    align-content: center;
-    row-gap: 2px;
   }
 
   .standalone.tabs-sidebar > header .brand-version {
@@ -1757,8 +314,6 @@ button {
     padding-bottom: 1px;
   }
 
-  /* Sidebar drops the commit hash (owner Tài: xoá dòng sha): version + build time stay on one line, and the hash
-     remains in the tooltip and the wide header. */
   .standalone.tabs-sidebar > header .brand-version .bv-sha,
   .standalone.tabs-sidebar > header .brand-version .bv-sep {
     display: none;
@@ -1785,66 +340,34 @@ button {
   }
 }
 
-.standalone.tabs-sidebar > .terminal-tab-strip > .terminal-tab-wrap {
-  max-width: 240px;
-  height: 32px;
-}
-
-.standalone.tabs-sidebar > .terminal-tab-strip > .terminal-tab-wrap .terminal-tab {
-  padding: 0 6px 0 12px;
-  font-size: 12.5px;
-  gap: 6px;
-}
-
+/* WEB TAB STRIP & DOCK SLOT */
 .terminal-tab-strip-hint {
   flex: 0 0 auto;
-  font-size: 11px;
+  font-size: 11.5px;
   color: #64748b;
   white-space: nowrap;
 }
 
-.terminal-tab-strip-add {
-  flex: 0 0 auto;
-  width: 32px;
-  height: 32px;
-  border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.07);
-  background: rgba(255, 255, 255, 0.03);
-  color: #94a3b8;
-  font-size: 17px;
-  line-height: 1;
-  cursor: pointer;
-}
-
-.terminal-tab-strip-add:hover,
-.terminal-tab-strip-add:focus-visible {
-  color: #f0f9ff;
-  border-color: rgba(56, 189, 248, 0.45);
-  background: rgba(56, 189, 248, 0.12);
-}
-
-/* Pinned Web tab: first in the strip. While it is selected the project's Web Hub (a native view
-   docked by Main) covers the terminal area, so the terminal is hidden and no terminal tab reads
-   as selected. */
 .terminal-tab-strip-web,
+.terminal-tab-strip-add,
 .terminal-tab-strip-detach {
   flex: 0 0 auto;
-  height: 32px;
-  padding: 0 14px;
+  height: 30px;
+  padding: 0 12px;
   border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.07);
-  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.04);
   color: #94a3b8;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
 .terminal-tab-strip-web:hover,
-.terminal-tab-strip-web:focus-visible,
-.terminal-tab-strip-detach:hover,
-.terminal-tab-strip-detach:focus-visible {
+.terminal-tab-strip-add:hover,
+.terminal-tab-strip-detach:hover {
   color: #f0f9ff;
   border-color: rgba(56, 189, 248, 0.45);
   background: rgba(56, 189, 248, 0.12);
@@ -1860,2576 +383,627 @@ button {
   margin-left: auto;
 }
 
-.terminal-tab-strip.is-web-active > .terminal-tab-wrap.active {
-  box-shadow: none;
-  background: transparent;
-}
-
 body.is-web-shown #terminal {
   visibility: hidden;
 }
 
-/* The shown project has no terminal: the active terminal belongs to another project, so it
-   must not sit under this project's strip (typing would land in the wrong project). */
-body.is-strip-empty:not(.is-web-shown) #terminal {
-  position: relative;
-}
-
-/* The active session pane sets visibility: visible itself, so hiding #terminal's children alone
-   leaves it painted; it is named here to win over that rule. */
-body.is-strip-empty:not(.is-web-shown) #terminal > *,
-body.is-strip-empty:not(.is-web-shown) #terminal .terminal-session-pane {
-  visibility: hidden;
-  pointer-events: none;
-}
-
-body.is-strip-empty:not(.is-web-shown) #terminal::before {
-  content: 'Dự án này chưa có terminal — bấm + để mở terminal, hoặc chọn 🌐 Web.';
+.web-hub-empty-state {
   position: absolute;
   inset: 0;
   display: flex;
   align-items: center;
   justify-content: center;
+  padding: 20px;
+  text-align: center;
   color: #64748b;
   font-size: 13px;
 }
 
-/* In strip mode a project header selects the project instead of folding it, so the fold
-   arrow has nothing to say. Its tab and run counts live in the header's right-click menu,
-   which keeps the row to a name and a status dot. */
-.standalone.tabs-sidebar #terminalTabs.is-strip-mode .terminal-tab-category-toggle {
-  visibility: hidden;
-}
-
-.standalone.tabs-sidebar #terminalTabs.is-strip-mode .terminal-tab-category-run-counts {
-  display: none;
-}
-
-.standalone.tabs-sidebar .terminal-tab-category-header.is-strip-selected {
-  background: rgba(56, 189, 248, 0.1);
-  box-shadow: inset 2px 0 0 #38bdf8;
-}
-
-/* Keep popovers as overlays so they never become grid items */
-.standalone.tabs-sidebar > .tab-context-menu {
-  position: fixed;
-}
-
-.standalone.tabs-sidebar > .terminal-capsule-picker,
-.standalone.tabs-sidebar > .terminal-category-picker {
-  position: absolute;
-}
-
-/* 13px gutter with the divider line centred: the sidebar sits 6px off the line on each side, the
-   same breathing room as the window's 12px right margin (owner Tài, 02/12/2026: "cách sidebar ra
-   xíu giống lề phải"). The whole gutter is the drag handle. */
-.standalone.tabs-sidebar .tabs-sidebar-resizer {
-  position: relative;
-  width: 13px;
-  height: 100%;
-  cursor: col-resize;
-  user-select: none;
-  touch-action: none;
-}
-
-.standalone.tabs-sidebar .tabs-sidebar-resizer::before {
-  content: '';
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 6px;
-  width: 1px;
-  background: rgba(255, 255, 255, 0.08);
-  transition: background 0.15s ease;
-}
-
-.standalone.tabs-sidebar .tabs-sidebar-resizer:hover::before,
-.standalone.tabs-sidebar .tabs-sidebar-resizer:focus-visible::before,
-.standalone.tabs-sidebar .tabs-sidebar-resizer.is-dragging::before {
-  background: #38bdf8;
-}
-
-.standalone.tabs-sidebar #terminalTabs {
-  flex-direction: column;
-  flex-wrap: nowrap;
-  align-items: stretch;
-  height: 100%;
-  max-height: none;
-  overflow-y: auto;
-  overflow-x: hidden;
-  gap: 3px;
-  padding-bottom: 0;
-}
-
-/* The toolbar is the sticky header of the sidebar strip: one row carrying the search
-   field and both create actions, so neither can scroll out of reach. Stickiness had to
-   move here from #btnNewTerminal, which is now a child of this row rather than a direct
-   child of the strip. */
-.standalone.tabs-sidebar #terminalTabs > .terminal-tab-toolbar {
-  position: sticky;
-  top: 0;
-  z-index: 2;
-  background: #0d1522;
-}
-
-/* Sidebar rows are full-width, so the right-hand metadata cluster is pinned to
-   the right edge: the name takes the slack and ellipsizes, and the affinity
-   badge sits immediately left of the × close button. The status beacon is
-   grouped WITH the badge (it is the same right-hand status/binding cluster) and
-   carries the single `margin-left: auto`; the badge must not also take one.
-   `order` only exists in sidebar scope, so the horizontal strip — where the
-   badge keeps its fixed 78px slot inline — is untouched. */
-.standalone.tabs-sidebar .terminal-tab-title {
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.standalone.tabs-sidebar .terminal-tab-status-beacon {
-  order: 1;
-  margin-left: auto;
-}
-
-/* A capsule label can reach a sidebar row too — a sleeping terminal is parked in the state
-   bucket, outside every project section, and its capsule is the only thing that says which
-   project it came from. Sized for the column rather than the strip, so it cannot push the
-   tab's own name out of the row. */
-.standalone.tabs-sidebar .terminal-tab-capsule-chip {
-  max-width: 56px;
-  font-size: 8.5px;
-  padding: 0 4px;
-}
-
-.standalone.tabs-sidebar .terminal-tab-category-header {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 8px 2px;
-  font-size: 9.5px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.6px;
-  color: #64748b;
-  cursor: pointer;
-  user-select: none;
-  flex: 0 0 auto;
-  border-radius: 6px;
-  transition: color 0.15s cubic-bezier(0.25, 1, 0.5, 1),
-    background-color 0.15s cubic-bezier(0.25, 1, 0.5, 1);
-}
-
-.standalone.tabs-sidebar .terminal-tab-category-header:first-child {
-  margin-top: 0;
-}
-
-/* A capsule section names a project, not a user group. Same header geometry — both are
-   collapsible sections of the same strip — with a project-coloured edge so the axis a section
-   belongs to is legible before its name is read. */
-.standalone.tabs-sidebar .terminal-tab-category-header.is-capsule-group {
-  box-shadow: inset 2px 0 0 rgba(56, 189, 248, 0.55);
-  padding-left: 10px;
-  color: #7dd3fc;
-}
-
-.standalone.tabs-sidebar .terminal-tab-category-header.is-capsule-group:hover {
-  color: #bae6fd;
-}
-
-.standalone.tabs-sidebar .terminal-tab-category-header:hover {
-  color: #94a3b8;
-}
-
-/* The header is a real control, so it must show where the keyboard is. */
-.standalone.tabs-sidebar .terminal-tab-category-header:focus-visible {
-  outline: 2px solid rgba(56, 189, 248, 0.7);
-  outline-offset: -2px;
-  color: #cbd5e1;
-}
-
-/* A tab dragged over a group header. The header is a category drop target, so the
-   affordance is deliberately distinct from the reorder highlight on a tab row. */
-.standalone.tabs-sidebar .terminal-tab-category-header.drag-over {
-  color: #e2e8f0;
-  background: rgba(56, 189, 248, 0.12);
-  border-radius: 4px;
-  box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.45);
-}
-
-/* The strip header row. The search field takes the free width and the two create
-   actions keep their intrinsic size, so the row reads search-left / actions-right. */
+/* SIDEBAR TOOLBAR: SEARCH + OPEN PROJECT */
 .terminal-tab-toolbar {
   display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: 0 0 auto;
-  min-width: 0;
-}
-
-.standalone.tabs-sidebar .terminal-tab-toolbar {
-  width: 100%;
+  flex-direction: column;
+  gap: 5px;
   padding: 2px 0 6px;
+  flex-shrink: 0;
 }
 
 .terminal-tab-search {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 4px;
-  /* `min-width: 0` is what lets the field shrink instead of pushing the two action
-     buttons out of the sidebar — without it a long placeholder sets a floor width. */
-  flex: 1 1 auto;
-  min-width: 0;
-  height: 26px;
-  padding: 0 4px 0 8px;
-  background: #0b1220;
-  border: 1px solid rgba(100, 116, 139, 0.35);
+  height: 28px;
   border-radius: 6px;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.035);
+  padding: 0 6px;
+  gap: 6px;
 }
 
 .terminal-tab-search:focus-within {
-  border-color: #38bdf8;
-  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.25);
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(255, 255, 255, 0.055);
 }
 
 .terminal-tab-search-icon {
-  display: flex;
-  flex: 0 0 auto;
+  display: inline-flex;
   color: #64748b;
+  flex-shrink: 0;
 }
 
 .terminal-tab-search-input {
   flex: 1 1 auto;
   min-width: 0;
-  padding: 0;
-  font: inherit;
-  font-size: 11px;
-  color: #e2e8f0;
+  border: none;
   background: transparent;
-  border: 0;
-  outline: none;
+  color: #e2e8f0;
+  font-size: 12px;
+  font-family: inherit;
 }
 
 .terminal-tab-search-input::placeholder {
   color: #64748b;
 }
 
-/* The UA's own search affordance duplicates the icon and the clear button. */
-.terminal-tab-search-input::-webkit-search-cancel-button {
-  display: none;
-}
-
-/* Revealed by `updateTabSearchUi` only when there is a query to clear. */
 .terminal-tab-search-clear {
   display: none;
   align-items: center;
   justify-content: center;
-  flex: 0 0 auto;
-  width: 16px;
-  height: 16px;
+  width: 18px;
+  height: 18px;
   padding: 0;
-  color: #94a3b8;
+  border: none;
+  border-radius: 4px;
   background: transparent;
-  border: 0;
-  border-radius: 3px;
-  cursor: pointer;
+  color: #94a3b8;
 }
 
 .terminal-tab-search-clear:hover {
-  color: #e2e8f0;
-  background: rgba(148, 163, 184, 0.18);
-}
-
-/* The create actions form a split button: `+` makes a terminal, the chevron opens a menu of
-   the actions that need a choice first (folder, project), each spelled out in words. */
-.terminal-tab-toolbar {
-  position: relative;
-}
-
-.terminal-tab-new-split {
-  display: flex;
-  flex: 0 0 auto;
-  align-items: stretch;
-}
-
-.terminal-tab-toolbar #btnNewTerminal,
-.terminal-tab-new-menu-toggle {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex: 0 0 auto;
-  height: 26px;
-  padding: 0;
-  font-size: 14px;
-  font-weight: 600;
-  color: #7dd3fc;
-  background: rgba(56, 189, 248, 0.08);
-  border: 1px solid rgba(56, 189, 248, 0.45);
-  cursor: pointer;
-  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
-}
-
-.terminal-tab-toolbar #btnNewTerminal {
-  width: 26px;
-  border-radius: 6px;
-}
-
-.terminal-tab-new-menu-toggle {
-  width: 18px;
-  border-left: 0;
-  border-radius: 0 6px 6px 0;
-}
-
-.terminal-tab-new-split:has(.terminal-tab-new-menu-toggle:not([style*="display: none"])) #btnNewTerminal {
-  border-radius: 6px 0 0 6px;
-}
-
-.terminal-tab-toolbar #btnNewTerminal:hover,
-.terminal-tab-new-menu-toggle:hover {
-  color: #e2e8f0;
-  background: rgba(56, 189, 248, 0.18);
-}
-
-.terminal-tab-toolbar #btnNewTerminal:focus-visible,
-.terminal-tab-new-menu-toggle:focus-visible,
-.terminal-new-menu-item:focus-visible {
-  outline: 2px solid #38bdf8;
-  outline-offset: 1px;
-}
-
-.terminal-new-menu {
-  position: absolute;
-  top: 100%;
-  right: 0;
-  z-index: 30;
-  flex-direction: column;
-  min-width: 210px;
-  margin-top: 4px;
-  padding: 4px;
-  background: #0f172a;
-  border: 1px solid rgba(100, 116, 139, 0.45);
-  border-radius: 8px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
-}
-
-.terminal-new-menu-item {
-  align-items: center;
-  gap: 8px;
-  padding: 7px 10px;
-  font-size: 12px;
-  color: #cbd5e1;
-  text-align: left;
-  background: transparent;
-  border: 0;
-  border-radius: 6px;
-  cursor: pointer;
-}
-
-.terminal-new-menu-item:hover {
+  background: rgba(255, 255, 255, 0.08);
   color: #f1f5f9;
+}
+
+.terminal-tab-open-project {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.04);
+  color: #cbd5e1;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.terminal-tab-open-project:hover {
   background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #f0f9ff;
 }
 
 .terminal-new-menu-icon {
   display: inline-flex;
-  color: #7dd3fc;
-}
-
-.terminal-tab-search-empty {
-  padding: 10px 8px;
-  font-size: 11px;
-  line-height: 1.5;
-  color: #64748b;
-}
-
-/* "Đang ngủ" is a state bucket, not a group: quieter than a real header, and it has no
-   rename control because there is nothing to name. */
-.standalone.tabs-sidebar .terminal-tab-category-header[data-category="__sleeping__"] {
-  color: #7c8aa0;
-  font-style: italic;
-}
-
-/* Rename lives on the header itself, so renaming a group never requires right-clicking
-   a tab. It stays focusable while visually quiet, so it is reachable by keyboard. */
-.standalone.tabs-sidebar .terminal-tab-category-rename {
-  padding: 0 2px;
-  font-size: 10px;
-  line-height: 1;
-  color: #64748b;
-  background: transparent;
-  border: 0;
-  opacity: 0;
-  cursor: pointer;
-  transition: opacity 0.12s ease, color 0.12s ease;
-}
-
-.standalone.tabs-sidebar .terminal-tab-category-header:hover .terminal-tab-category-rename,
-.standalone.tabs-sidebar .terminal-tab-category-rename:focus-visible {
-  opacity: 1;
-}
-
-.standalone.tabs-sidebar .terminal-tab-category-rename:hover {
+  align-items: center;
   color: #38bdf8;
 }
 
-.terminal-capsule-picker-hint,
-.terminal-category-picker-hint {
-  padding: 2px 8px 6px;
+.terminal-tab-search-empty {
+  padding: 14px 8px;
+  text-align: center;
+  font-size: 11.5px;
+  color: #64748b;
+}
+
+/* PROJECT & PARENT-FOLDER HEADERS */
+.terminal-tab-parent-header {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 8px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  color: #64748b;
   font-size: 10px;
-  line-height: 1.4;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  cursor: pointer;
+  user-select: none;
+}
+
+.terminal-tab-parent-header:hover {
+  background: rgba(255, 255, 255, 0.04);
   color: #94a3b8;
 }
 
-.standalone.tabs-sidebar .terminal-tab-category-toggle {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  transition: transform 0.15s ease;
+.terminal-tab-parent-header.is-promotion-boundary {
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  padding-top: 8px;
 }
 
-.standalone.tabs-sidebar .terminal-tab-category-header[aria-expanded="false"] .terminal-tab-category-toggle {
+.terminal-tab-parent-header[aria-expanded="false"] .terminal-tab-parent-toggle {
   transform: rotate(-90deg);
 }
 
-/* The group name takes the free width, so the rename and menu controls sit on the right
-   edge whether or not the group is starred. Ellipsised rather than wrapped: a header is
-   one row, and a long name must not push its own controls out of the sidebar. */
-.standalone.tabs-sidebar .terminal-tab-category-label {
+.terminal-tab-parent-toggle {
+  display: inline-block;
+  font-size: 10px;
+  transition: transform 0.15s ease;
+}
+
+.terminal-tab-parent-label {
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.terminal-tab-parent-names {
   flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-/* Project/folder/capsule sections carry the most controls (new terminal, Space, brief, counts,
-   colour, star). At the 220px sidebar they cannot share one row with a readable name, so only
-   these headers may wrap: the name keeps a readable floor and the rest drops to a second row.
-   User-group headers keep the single-row layout above. */
-.standalone.tabs-sidebar .terminal-tab-category-header.is-folder-group,
-.standalone.tabs-sidebar .terminal-tab-category-header.is-capsule-group {
-  flex-wrap: wrap;
-  gap: 4px 8px;
-}
-
-.standalone.tabs-sidebar .terminal-tab-category-header.is-folder-group .terminal-tab-category-label,
-.standalone.tabs-sidebar .terminal-tab-category-header.is-capsule-group .terminal-tab-category-label {
-  min-width: 56px;
-}
-
-/* The `*` marker: a literal asterisk next to the name, in the same amber the tab strip
-   uses for attention, so the marked group is legible without reading the menu. */
-.standalone.tabs-sidebar .terminal-tab-category-star {
-  display: none;
-  flex: 0 0 auto;
-  font-size: 11px;
-  line-height: 1;
-  color: #fbbf24;
-}
-
-.standalone.tabs-sidebar .terminal-tab-category-header.is-starred .terminal-tab-category-star {
-  display: inline-block;
-}
-
-.standalone.tabs-sidebar .terminal-tab-category-header.is-starred .terminal-tab-category-label {
-  color: #cbd5e1;
-}
-
-/* The group menu (mark / colour / order). Same quiet-on-rest, visible-on-hover contract
-   as the rename control, so the header reads as a label until it is used. */
-.standalone.tabs-sidebar .terminal-tab-category-menu {
-  padding: 0 2px;
-  font-size: 11px;
-  line-height: 1;
-  color: #64748b;
-  background: transparent;
-  border: 0;
-  opacity: 0;
-  cursor: pointer;
-  transition: opacity 0.12s ease, color 0.12s ease;
-}
-
-.standalone.tabs-sidebar .terminal-tab-category-header:hover .terminal-tab-category-menu,
-.standalone.tabs-sidebar .terminal-tab-category-menu:focus-visible {
-  opacity: 1;
-}
-
-.standalone.tabs-sidebar .terminal-tab-category-menu:hover {
-  color: #38bdf8;
-}
-
-/* Colour swatches for one group: the automatic (derived) colour first, then the fixed
-   palette, so "back to automatic" is a visible choice next to the manual ones. */
-.terminal-category-swatches {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding: 2px 8px 6px;
-}
-
-.terminal-category-swatch {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  padding: 0;
-  font-size: 8px;
-  font-weight: 600;
-  color: #0b1220;
-  border: 1px solid rgba(148, 163, 184, 0.4);
-  border-radius: 50%;
-  cursor: pointer;
-}
-
-.terminal-category-swatch.auto {
-  width: auto;
-  padding: 0 7px;
-  font-size: 9px;
-  color: #e2e8f0;
-  border-radius: 9px;
-}
-
-.terminal-category-swatch.active {
-  box-shadow: 0 0 0 2px rgba(226, 232, 240, 0.85);
-}
-
-.terminal-category-swatch:hover {
-  border-color: #e2e8f0;
-}
-
-.terminal-category-swatch:focus-visible {
-  outline: 2px solid #38bdf8;
-  outline-offset: 1px;
-}
-
-.standalone.tabs-sidebar .terminal-tab-wrap.is-category-collapsed {
-  display: none;
-}
-
-/* BRIDGE HEALTH SURFACE (Component 5 / S3) */
-#bridgeHealthChip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 24px;
-  padding: 0 8px;
-  border-radius: 6px;
-  font-size: 11px;
-  font-weight: 600;
-  cursor: pointer;
-  user-select: none;
-  font-family: inherit;
-  line-height: 1.2;
-  transition: all 0.15s ease;
-}
-
-/* An overlay under the header's Bridge chip, never a layout item: in the sidebar grid an
-   in-flow banner was auto-placed into the projects column and pushed rows around. */
-#bridgeHealthBanner {
-  position: fixed;
-  top: 44px;
-  right: 12px;
-  z-index: 9000;
-  max-width: min(380px, calc(100vw - 24px));
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 12px;
-  border-radius: 6px;
-  font-size: 11px;
-  line-height: 1.4;
-  border: 1px solid rgba(248, 113, 113, 0.55);
-  background: rgba(69, 10, 10, 0.94);
-  color: #fecaca;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
-  box-sizing: border-box;
-}
-
-#bridgeHealthBanner.bridge-banner-degraded,
-#bridgeHealthBanner.bridge-banner-client-failures {
-  border-color: rgba(251, 191, 36, 0.55);
-  background: rgba(69, 45, 10, 0.94);
-  color: #fef08a;
-}
-
-.bridge-health-banner-text {
-  flex: 1;
-  min-width: 0;
-  word-break: break-word;
-}
-
-.bridge-health-banner-close {
-  background: transparent;
-  border: none;
-  color: inherit;
-  opacity: 0.7;
-  cursor: pointer;
-  padding: 0 4px;
-  font-size: 13px;
-  line-height: 1;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 4px;
-  transition: opacity 0.15s ease;
-}
-
-.bridge-health-banner-close:hover {
-  opacity: 1;
-  background: rgba(255, 255, 255, 0.1);
-}
-
-/* ---------------------------------------------------------------------------
-   RUN CARDS — one card per terminal session with a run, a child of the tab wrap.
-   Sidebar only; the horizontal strip shows the folded strip dot instead.
-
-   The card never adds a line to a resting row: it rides the row's own 26px line,
-   between the tab button and the close button. At rest it shows nothing the row
-   does not already say (the `đang chạy` badge names the state; an ended run keeps
-   its `kết thúc` chip). Hovering the row or moving keyboard focus into it reveals
-   elapsed time and the change count; the title yields the width. The dot/state/
-   tool/capsule/mode read-outs stay in the DOM for tooltips and tests but take no
-   width. The row grows only while the changed-file list is open.
---------------------------------------------------------------------------- */
-
-.terminal-tab-wrap.has-run-card > .terminal-tab-close {
-  order: 2;
-}
-
-/* The 88px basis is what line breaking measures: revealed controls stay on the row
-   while the title keeps roughly 60px, and drop to a second line only in a sidebar
-   too narrow for both (the resizer allows 140px). */
-.terminal-tab-wrap.has-run-card > .terminal-tab {
-  flex: 1 1 88px;
-  height: 24px;
-}
-
-.terminal-tab-wrap.has-run-card:is(:hover, :focus-within) {
-  flex-wrap: wrap;
-  height: auto;
-  min-height: 26px;
-}
-
-/* Shrinkable, but only ever shrinks alone on its own line: line breaking already
-   guarantees it fits beside the title whenever it shares line one. */
-.terminal-run-card {
-  flex: 0 1 auto;
-  min-width: 0;
-  margin: 0 2px 0 0;
-  padding: 0;
-  font-size: 10px;
-  color: #94a3b8;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  cursor: default;
-}
-
-.terminal-run-card.is-stale,
-.terminal-run-card.run-ended {
-  opacity: 0.62;
-}
-
-.terminal-run-card .terminal-run-head {
-  flex-wrap: wrap;
-  gap: 2px 4px;
-}
-
-.terminal-run-card .terminal-run-head > * {
-  flex: 0 0 auto;
-}
-
-.terminal-run-card .terminal-run-head > .terminal-run-dot,
-.terminal-run-card .terminal-run-head > .terminal-run-state,
-.terminal-run-card .terminal-run-head > .terminal-run-lastevent,
-.terminal-run-card .terminal-run-head > .terminal-run-mode,
-.terminal-run-card .terminal-run-head > .terminal-run-tool,
-.terminal-run-card .terminal-run-head > .terminal-run-capsule {
-  display: none;
-}
-
-.terminal-tab-wrap.has-run-card:not(:hover):not(:focus-within):not(:has(.terminal-run-changes-list[style*="block"])) .terminal-run-head > :is(.terminal-run-viewonly, .terminal-run-changes-summary) {
-  display: none;
-}
-
-/* Revealed controls take the badge's slot: they already say the run is live. */
-.terminal-tab-wrap.has-run-card:is(:hover, :focus-within) > .terminal-tab > .terminal-tab-run-badge {
-  display: none;
-}
-
-/* Opened file list: the card drops to its own full-width line. */
-.terminal-tab-wrap.has-run-card:has(.terminal-run-changes-list[style*="block"]) {
-  flex-wrap: wrap;
-  height: auto;
-  padding-bottom: 4px;
-}
-
-.terminal-tab-wrap.has-run-card:has(.terminal-run-changes-list[style*="block"]) > .terminal-run-card {
-  flex: 1 1 100%;
-  order: 3;
-  margin: 2px 6px 0;
-}
-
-
-.terminal-run-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.terminal-run-dot,
-.terminal-run-strip-dot {
-  display: inline-block;
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  flex: 0 0 auto;
-  background: #475569;
-}
-
-.terminal-run-dot.run-running,
-.terminal-run-strip-dot.run-running {
-  background: #2dd4bf;
-  box-shadow: 0 0 6px rgba(45, 212, 191, 0.85);
-}
-
-.terminal-run-dot.run-waiting_user,
-.terminal-run-strip-dot.run-waiting_user {
-  background: #f59e0b;
-  box-shadow: 0 0 6px rgba(245, 158, 11, 0.85);
-}
-
-.terminal-run-dot.run-idle,
-.terminal-run-strip-dot.run-idle {
-  background: #64748b;
-}
-
-.terminal-run-dot.run-ended,
-.terminal-run-strip-dot.run-ended {
-  background: #3f4a5c;
-  box-shadow: none;
-}
-
-.terminal-run-state {
-  color: #cbd5e1;
-  font-weight: 600;
-}
-
-.terminal-run-lastevent {
-  color: #64748b;
-  font-variant-numeric: tabular-nums;
-}
-
-.terminal-run-mode {
-  margin-left: auto;
-  padding: 0 5px;
-  border-radius: 4px;
-  font-size: 9px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-}
-
-.terminal-run-mode.mode-direct {
-  background: rgba(168, 85, 247, 0.18);
-  color: #c084fc;
-}
-
-.terminal-run-mode.mode-fast {
-  background: rgba(251, 191, 36, 0.16);
-  color: #fbbf24;
-}
-
-.terminal-run-mode.mode-core {
-  background: rgba(56, 189, 248, 0.16);
-  color: #7dd3fc;
-}
-
-.terminal-run-meta {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.terminal-run-tool {
-  font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace;
-  font-size: 10px;
-  color: #a78bfa;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.terminal-run-capsule {
-  color: #7dd3fc;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-
-.terminal-run-viewonly,
-.terminal-run-ended-chip {
-  display: inline-flex;
-  align-items: center;
-  align-self: flex-start;
-  padding: 1px 7px;
-  border-radius: 4px;
-  font-size: 9.5px;
-  background: rgba(100, 116, 139, 0.16);
-  color: #7c8ba1;
-  border: 1px solid rgba(100, 116, 139, 0.3);
-}
-
-.terminal-run-changes {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.terminal-run-changes-summary {
-  align-self: flex-start;
-  padding: 0;
-  border: none;
-  background: transparent;
-  color: #7dd3fc;
-  font-size: 10px;
-  font-family: inherit;
-  cursor: pointer;
-  text-align: left;
-}
-
-.terminal-run-changes-summary:hover {
-  color: #bae6fd;
-  text-decoration: underline;
-}
-
-.terminal-run-changes-list {
-  max-height: 120px;
-  overflow-y: auto;
-  border-left: 2px solid rgba(56, 189, 248, 0.3);
-  padding-left: 6px;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.terminal-run-file {
-  font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace;
-  font-size: 9.5px;
-  color: #94a3b8;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.terminal-run-file:hover {
-  color: #7dd3fc;
-}
-
-
-/* The capsule section header's brief pin. */
-.terminal-tab-category-brief {
-  opacity: 0;
-  background: transparent;
-  border: none;
-  color: inherit;
-  font-size: 11px;
-  cursor: pointer;
-  padding: 0 3px;
-  border-radius: 3px;
-  line-height: 1.4;
-  transition: opacity 0.15s ease;
-}
-
-.standalone.tabs-sidebar .terminal-tab-category-header:hover .terminal-tab-category-brief,
-.terminal-tab-category-brief:focus-visible {
-  opacity: 1;
-}
-
-/* ---------------------------------------------------------------------------
-   CAPSULE PINNED BRIEF dialog. Same tokens as project-open: #0d1522 panel,
-   #38bdf8 accent, blur backdrop.
---------------------------------------------------------------------------- */
-
-.capsule-brief-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 99998;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: rgba(2, 6, 23, 0.55);
-  backdrop-filter: blur(2px);
-}
-
-.capsule-brief-modal {
-  width: 380px;
-  max-width: calc(100vw - 40px);
-  max-height: calc(100vh - 60px);
-  overflow-y: auto;
-  background: #0d1522;
-  border: 1px solid rgba(56, 189, 248, 0.28);
-  border-radius: 10px;
-  padding: 14px 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.55);
-}
-
-.capsule-brief-title {
-  font-size: 13px;
-  font-weight: 700;
-  color: #e2e8f0;
-}
-
-.capsule-brief-field {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.capsule-brief-label {
-  font-size: 10.5px;
-  color: #7c8ba1;
-}
-
-.capsule-brief-input,
-.capsule-brief-rules {
-  padding: 5px 8px;
-  border-radius: 5px;
-  border: 1px solid rgba(148, 163, 184, 0.3);
-  background: rgba(2, 6, 23, 0.85);
-  color: #e2e8f0;
-  font-size: 11.5px;
-  font-family: inherit;
-  outline: none;
-  resize: vertical;
-}
-
-.capsule-brief-input:focus,
-.capsule-brief-rules:focus {
-  border-color: #38bdf8;
-  box-shadow: 0 0 6px rgba(56, 189, 248, 0.3);
-}
-
-.capsule-brief-error {
-  min-height: 14px;
-  font-size: 10.5px;
-  color: #fca5a5;
-}
-
-.capsule-brief-error:empty {
-  min-height: 0;
-}
-
-.capsule-brief-actions {
-  display: flex;
-  gap: 8px;
-  justify-content: flex-end;
-}
-
-.capsule-brief-btn {
-  padding: 5px 12px;
-  border-radius: 5px;
-  border: 1px solid rgba(148, 163, 184, 0.35);
-  background: rgba(30, 41, 59, 0.8);
-  color: #cbd5e1;
-  font-size: 11px;
-  font-family: inherit;
-  cursor: pointer;
-}
-
-.capsule-brief-btn:hover {
-  border-color: #38bdf8;
-  color: #e2e8f0;
-}
-
-.capsule-brief-btn.is-primary {
-  border-color: rgba(56, 189, 248, 0.6);
-  background: rgba(14, 116, 144, 0.5);
-  color: #e0f2fe;
-}
-
-/* ---------------------------------------------------------------------------
-   LEADER / WORKER: row badges and the Worker board dialog (Manager only).
---------------------------------------------------------------------------- */
-
-.terminal-tab-leader-badge,
-.terminal-tab-worker-badge {
-  flex: 0 0 auto;
-  padding: 0 4px;
-  margin-left: 4px;
-  border-radius: 4px;
-  font-size: 9px;
-  font-weight: 600;
-}
-
-.terminal-tab-leader-badge {
-  color: #fcd34d;
-  background: rgba(245, 158, 11, 0.18);
-}
-
-.terminal-tab-worker-badge {
-  color: #7dd3fc;
-  background: rgba(56, 189, 248, 0.14);
-}
-
-.leader-board-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 99998;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: rgba(2, 6, 23, 0.55);
-  backdrop-filter: blur(2px);
-}
-
-.leader-board-modal {
-  width: 860px;
-  max-width: calc(100vw - 40px);
-  max-height: calc(100vh - 60px);
-  overflow-y: auto;
-  background: #0d1522;
-  border: 1px solid rgba(56, 189, 248, 0.28);
-  border-radius: 10px;
-  padding: 14px 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.55);
-}
-
-.leader-board-header {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.leader-board-title {
-  font-size: 13px;
-  font-weight: 700;
-  color: #e2e8f0;
-}
-
-.leader-board-filter {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  margin-left: auto;
-  font-size: 11px;
-  color: #94a3b8;
-  cursor: pointer;
-}
-
-.leader-board-close {
-  padding: 2px 8px;
-  font-size: 11px;
-  font-family: inherit;
-  color: #94a3b8;
-  background: transparent;
-  border: 1px solid rgba(148, 163, 184, 0.3);
-  border-radius: 5px;
-  cursor: pointer;
-}
-
-.leader-board-close:hover {
-  color: #e2e8f0;
-  border-color: #38bdf8;
-}
-
-.leader-board-body {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.leader-board-empty,
-.leader-board-none {
-  padding: 10px 2px;
-  font-size: 11.5px;
-  line-height: 1.5;
-  color: #7c8ba1;
-}
-
-.leader-board-section {
-  border: 1px solid rgba(100, 116, 139, 0.28);
-  border-radius: 8px;
-  background: rgba(30, 41, 59, 0.35);
-  padding: 8px 10px;
-}
-
-.leader-board-section.is-orphan {
-  border-style: dashed;
-  background: rgba(30, 41, 59, 0.2);
-}
-
-.leader-board-orphan-title {
-  font-size: 12.5px;
-  font-weight: 700;
-  color: #94a3b8;
-}
-
-.leader-board-orphan-hint {
-  margin-bottom: 4px;
-  font-size: 10.5px;
-  line-height: 1.45;
-  color: #7c8ba1;
-}
-
-.leader-board-section-head {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  margin-bottom: 4px;
-}
-
-.leader-board-leader {
-  padding: 0;
-  font-size: 12.5px;
-  font-weight: 700;
-  font-family: inherit;
-  color: #fcd34d;
-  background: transparent;
-  border: none;
-  cursor: pointer;
-}
-
-.leader-board-leader:hover {
-  text-decoration: underline;
-}
-
-.leader-board-summary {
-  font-size: 10.5px;
-  color: #7c8ba1;
-}
-
-.leader-board-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 11px;
-  color: #cbd5e1;
-}
-
-.leader-board-table th {
-  padding: 3px 8px;
-  text-align: left;
-  font-size: 10px;
-  font-weight: 600;
-  color: #64748b;
-  border-bottom: 1px solid rgba(100, 116, 139, 0.25);
-}
-
-.leader-board-table td {
-  max-width: 280px;
-  padding: 4px 8px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.leader-board-row {
-  cursor: pointer;
-}
-
-.leader-board-row:hover {
-  background: rgba(148, 163, 184, 0.1);
-}
-
-.leader-board-row:focus-within {
-  background: rgba(148, 163, 184, 0.1);
-}
-
-.leader-board-row-open {
-  max-width: 100%;
-  padding: 0;
-  font: inherit;
-  color: inherit;
-  text-align: left;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  background: transparent;
-  border: none;
-  cursor: pointer;
-}
-
-.leader-board-row-open:hover {
-  text-decoration: underline;
-}
-
-.leader-board-row-open:focus-visible {
-  outline: 2px solid #38bdf8;
-  outline-offset: 2px;
-  border-radius: 2px;
-}
-
-.leader-board-row.is-attention .leader-board-cell-name {
-  color: #fbbf24;
-}
-
-.leader-board-cell-age {
-  color: #64748b;
-}
-
-.leader-board-state {
-  padding: 0 5px;
-  border-radius: 4px;
-  font-size: 9.5px;
-  font-weight: 600;
-  color: #94a3b8;
-  background: rgba(100, 116, 139, 0.18);
-}
-
-.leader-board-state.run-running {
-  color: #5eead4;
-  background: rgba(45, 212, 191, 0.15);
-}
-
-.leader-board-state.run-waiting_user {
-  color: #fbbf24;
-  background: rgba(245, 158, 11, 0.15);
-}
-
-.leader-board-state.run-done {
-  color: #86efac;
-  background: rgba(34, 197, 94, 0.14);
-}
-
-.leader-board-state.run-stale {
-  color: #fdba74;
-  background: rgba(249, 115, 22, 0.15);
-}
-
-.leader-board-state.run-ended,
-.leader-board-state.run-exited {
-  color: #fca5a5;
-  background: rgba(239, 68, 68, 0.14);
-}
-
-/* Leader job rows above a Leader's worker table. */
-.leader-job-block {
-  margin-bottom: 6px;
-}
-
-/* Wake events the watcher deferred because this Leader's pane is busy or absent. */
-.leader-job-backlog {
-  margin: 0 0 6px;
-  padding: 3px 8px;
-  font-size: 11px;
-  color: #fdba74;
-  background: rgba(249, 115, 22, 0.12);
-  border: 1px solid rgba(249, 115, 22, 0.35);
-  border-radius: 6px;
-}
-
-.leader-job-row {
-  cursor: default;
-}
-
-.leader-job-row:hover,
-.leader-job-row:focus-within {
-  background: rgba(148, 163, 184, 0.1);
-}
-
-.leader-job-open {
-  max-width: 100%;
-  padding: 0;
-  font: inherit;
-  color: inherit;
-  text-align: left;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  background: transparent;
-  border: none;
-  cursor: pointer;
-}
-
-.leader-job-open:hover {
-  text-decoration: underline;
-}
-
-.leader-job-open:focus-visible {
-  outline: 2px solid #38bdf8;
-  outline-offset: 2px;
-  border-radius: 2px;
-}
-
-.leader-job-row.is-attention .leader-board-cell-name {
-  color: #fbbf24;
-}
-
-.leader-job-cell-needs {
-  color: #fbbf24;
-  font-weight: 600;
-}
-
-/* ---------------------------------------------------------------------------
-   Folder-hub chrome: the manager's grouping sections, per-folder mint, the
-   triage block for sessions no window owns, and the textual run badge.
-   --------------------------------------------------------------------------- */
-
-.terminal-tab-category-mint {
-  flex: 0 0 auto;
-  margin-left: auto;
-  padding: 0 6px;
-  height: 18px;
-  font-size: 13px;
-  font-weight: 600;
-  line-height: 1;
-  color: #64748b;
-  background: transparent;
-  border: 1px solid rgba(100, 116, 139, 0.35);
-  border-radius: 5px;
-  cursor: pointer;
-}
-
-.terminal-tab-category-mint:hover {
-  color: #e2e8f0;
-  border-color: rgba(56, 189, 248, 0.55);
-  background: rgba(56, 189, 248, 0.12);
-}
-
-.terminal-tab-category-run-counts {
-  flex: 0 0 auto;
-  margin-left: 6px;
-  font-size: 10px;
-  color: #475569;
-  white-space: nowrap;
-}
-
-/* Project appearance controls on a derived (folder/capsule) section header: a star
-   toggle and a colour picker. Their size is fixed so the header keeps its one row at
-   the narrowest sidebar width (220px), leaving the label to absorb the squeeze. A
-   header with no project hides both inline; these rules only style the visible pair. */
-.standalone.tabs-sidebar .terminal-tab-project-star {
-  flex: 0 0 auto;
-  width: 18px;
-  height: 18px;
-  padding: 0;
-  font-size: 12px;
-  line-height: 1;
-  color: #64748b;
-  background: transparent;
-  border: 0;
-  border-radius: 4px;
-  cursor: pointer;
-  transition: color 0.12s ease;
-}
-
-.standalone.tabs-sidebar .terminal-tab-category-header.is-project-starred .terminal-tab-project-star,
-.standalone.tabs-sidebar .terminal-tab-project-star:hover {
-  color: #fbbf24;
-}
-
-/* A stored project whose folder is gone: dimmed, still readable, never mistaken for a live one. */
-.standalone.tabs-sidebar .terminal-tab-category-header.is-project-stale .terminal-tab-category-label {
-  opacity: 0.55;
-  text-decoration: line-through;
-}
-
-/* A manager section whose every terminal sleeps: folded to one quiet line, still named. */
-.standalone.tabs-sidebar .terminal-tab-category-header.is-group-idle .terminal-tab-category-label {
-  opacity: 0.6;
-}
-
-.standalone.tabs-sidebar .terminal-tab-project-star:focus-visible {
-  outline: 2px solid #38bdf8;
-  outline-offset: 1px;
-}
-
-.standalone.tabs-sidebar .terminal-tab-project-color {
-  flex: 0 0 auto;
-  width: 16px;
-  height: 16px;
-  padding: 0;
-  border: 0;
-  border-radius: 4px;
-  background: transparent;
-  cursor: pointer;
-}
-
-/* WebKit pads and borders a colour input even at border: 0; the inner swatch has to be
-   cleared too or the picked colour never reaches the control's edge. */
-.standalone.tabs-sidebar .terminal-tab-project-color::-webkit-color-swatch-wrapper {
-  padding: 0;
-}
-
-.standalone.tabs-sidebar .terminal-tab-project-color::-webkit-color-swatch {
-  border: 1px solid rgba(148, 163, 184, 0.4);
-  border-radius: 4px;
-}
-
-.standalone.tabs-sidebar .terminal-tab-project-color:focus-visible {
-  outline: 2px solid #38bdf8;
-  outline-offset: 1px;
-}
-
-/* Calm project header: one row reading "dot  name ... actions". The label is the only
-   part that yields width (ellipsis), so the star and the open button never drop to a
-   second line. The create / Space affordances appear on hover or keyboard focus and take
-   no width while hidden; a starred project keeps its star. */
-.standalone.tabs-sidebar .terminal-tab-category-header.is-project-group {
-  flex-wrap: nowrap;
-  gap: 6px;
-  /* Readable at a glance (owner Tài, 02/12/2026: "bị nhỏ quá khó nhìn", then "to quá, cân đối với
-     mấy chữ bên dưới"): one step above the 9.5px parent-folder captions, not a heading. */
-  padding: 5px 8px 4px;
-  font-size: 11px;
-  letter-spacing: 0.5px;
-}
-
-.standalone.tabs-sidebar .terminal-tab-category-header.is-project-group .terminal-tab-category-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.standalone.tabs-sidebar .terminal-tab-category-header.is-project-group .terminal-tab-project-color {
-  order: -2;
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-}
-
-.standalone.tabs-sidebar .terminal-tab-category-header.is-project-group .terminal-tab-project-color::-webkit-color-swatch {
-  border: 0;
-  border-radius: 50%;
-}
-
-/* The project's terminal status is drawn ON its colour dot (one dot, not two): the beacon
-   follows the dot in flex order and pulls back over it by the dot's width plus the gap, so the
-   name never shifts; idle leaves the dot showing the project colour. Clicks fall through to
-   the colour picker underneath. */
-.standalone.tabs-sidebar .terminal-tab-category-header .terminal-tab-project-beacon {
-  order: -1;
-  width: 7px;
-  height: 7px;
-  margin: 0;
-}
-
-.standalone.tabs-sidebar .terminal-tab-category-header.is-project-group .terminal-tab-project-beacon {
-  width: 10px;
-  height: 10px;
-  margin: 0 0 0 -16px;
-  pointer-events: none;
-}
-
-.standalone.tabs-sidebar .terminal-tab-category-header.is-project-group .terminal-tab-project-beacon:not(.waiting):not(.streaming):not(.completed) {
-  display: none;
-}
-
-.standalone.tabs-sidebar .terminal-tab-category-header.is-project-group:not(:hover):not(:focus-within) .terminal-tab-category-mint {
-  display: none;
-}
-
-.standalone.tabs-sidebar .terminal-tab-category-header.is-project-group:not(.is-project-starred) .terminal-tab-project-star {
-  opacity: 0;
-  transition: opacity 0.12s ease;
-}
-
-.standalone.tabs-sidebar .terminal-tab-category-header.is-project-group:hover .terminal-tab-project-star,
-.standalone.tabs-sidebar .terminal-tab-category-header.is-project-group:focus-within .terminal-tab-project-star {
-  opacity: 1;
-}
-
-/* Draggable project sections: grab cursor on the header body, a lifted source, and a
-   bar on the edge the section will land against. */
-.standalone.tabs-sidebar .terminal-tab-category-header.is-project-draggable {
-  cursor: grab;
-}
-
-body.is-project-dragging,
-body.is-project-dragging .terminal-tab-category-header {
-  cursor: grabbing !important;
-  user-select: none;
-}
-
-.standalone.tabs-sidebar .terminal-tab-category-header.is-project-dragging {
-  opacity: 0.5;
-}
-
-.standalone.tabs-sidebar .terminal-tab-category-header.project-drop-before {
-  box-shadow: inset 0 2px 0 #38bdf8;
-}
-
-.standalone.tabs-sidebar .terminal-tab-category-header.project-drop-after {
-  box-shadow: inset 0 -2px 0 #38bdf8;
-}
-
-/* A parent-folder block header: the direct parent directory of the projects under it. Same
-   header vocabulary as a project section (small caps, muted, collapsible), one level up:
-   a rule underneath and extra air above tell the block from the sections inside it. */
-.standalone.tabs-sidebar .terminal-tab-parent-header {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 10px;
-  padding: 5px 8px 3px;
-  font-size: 9.5px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.6px;
-  color: #94a3b8;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.18);
-  cursor: pointer;
-  user-select: none;
-  flex: 0 0 auto;
-  transition: color 0.15s cubic-bezier(0.25, 1, 0.5, 1),
-    background-color 0.15s cubic-bezier(0.25, 1, 0.5, 1);
-}
-
-.standalone.tabs-sidebar .terminal-tab-parent-header:hover {
-  color: #cbd5e1;
-}
-
-/* Awake project sections are drawn above every block (render-time only). A dashed rule over
-   the first block after them marks where the user's own order resumes; it is a border, not a
-   box-shadow, so a focus or drop bar can still paint over it. */
-.standalone.tabs-sidebar .terminal-tab-parent-header.is-promotion-boundary {
-  border-top: 1px dashed rgba(148, 163, 184, 0.3);
-  padding-top: 6px;
-}
-
-.standalone.tabs-sidebar .terminal-tab-parent-header:focus-visible {
-  outline: 2px solid rgba(56, 189, 248, 0.7);
-  outline-offset: -2px;
-  color: #e2e8f0;
-}
-
-.standalone.tabs-sidebar .terminal-tab-parent-toggle {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: 0 0 auto;
-  transition: transform 0.15s ease;
-}
-
-.standalone.tabs-sidebar .terminal-tab-parent-header[aria-expanded="false"] .terminal-tab-parent-toggle {
-  transform: rotate(-90deg);
-}
-
-.standalone.tabs-sidebar .terminal-tab-parent-label {
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* The names (only while a block holds a few projects) take the free width and give way first;
-   the count keeps its size so it is always readable. */
-.standalone.tabs-sidebar .terminal-tab-parent-names {
-  flex: 1 1 0;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   font-weight: 500;
-  letter-spacing: 0;
   text-transform: none;
-  color: #64748b;
-}
-
-.standalone.tabs-sidebar .terminal-tab-parent-count {
-  flex: 0 0 auto;
-  margin-left: auto;
-  font-weight: 600;
   letter-spacing: 0;
-  text-transform: none;
-  color: #64748b;
-}
-
-/* Folded with its block: the project headers keep their DOM slot (render order stays
-   deterministic) but take no space. */
-.standalone.tabs-sidebar .terminal-tab-category-header.is-parent-collapsed {
-  display: none;
-}
-
-/* A project section drawn under its Leader's: indented and ruled, so the run reads as the
-   Leader plus the projects its workers are working in. Derived each render, never stored. */
-.standalone.tabs-sidebar .terminal-tab-category-header.is-leader-nested {
-  margin-left: 14px;
-  border-left: 2px solid rgba(148, 163, 184, 0.35);
-}
-
-
-.terminal-tab-run-badge {
-  flex: 0 0 auto;
-  padding: 0 5px;
-  margin-left: 4px;
-  border-radius: 4px;
-  font-size: 9px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  color: #94a3b8;
-  background: rgba(100, 116, 139, 0.18);
-}
-
-.terminal-tab-sync-badge {
-  flex: 0 0 auto;
-  padding: 0 5px;
-  margin-left: 4px;
-  border-radius: 4px;
-  font-size: 9px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  color: #c4b5fd;
-  background: rgba(139, 92, 246, 0.18);
-}
-
-.terminal-tab-run-badge.run-waiting_user {
-  color: #fbbf24;
-  background: rgba(245, 158, 11, 0.15);
-}
-
-.terminal-capsule-picker-new-folder {
-  border-bottom: 1px solid rgba(100, 116, 139, 0.2);
-  font-weight: 600;
-  color: #7dd3fc;
-}
-
-.terminal-triage-section {
-  display: block;
-  width: 100%;
-  /* `auto`, not `100%`: in the sidebar the strip is a column, so a 100% basis is the strip's
-     whole height - the block ballooned into an empty bar however few rows it held. */
-  flex: 0 0 auto;
-  margin: 4px 4px 8px;
-  border: 1px solid rgba(245, 158, 11, 0.28);
-  border-radius: 7px;
-  background: rgba(30, 41, 59, 0.45);
-}
-
-.terminal-triage-header {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 7px 9px 5px;
-}
-
-.terminal-triage-title {
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  color: #fbbf24;
-}
-
-.terminal-triage-count {
-  font-size: 10px;
-  color: #64748b;
-}
-
-.terminal-triage-mint {
-  margin-left: auto;
-  padding: 1px 7px;
-  height: 18px;
-  font-size: 10px;
-  font-weight: 600;
-  color: #94a3b8;
-  background: transparent;
-  border: 1px solid rgba(100, 116, 139, 0.4);
-  border-radius: 5px;
-  cursor: pointer;
-}
-
-.terminal-triage-mint:hover {
-  color: #e2e8f0;
-  border-color: rgba(56, 189, 248, 0.55);
-  background: rgba(56, 189, 248, 0.12);
-}
-
-.terminal-triage-list {
-  padding: 0 5px 5px;
-}
-
-.terminal-triage-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 4px;
-  border-radius: 5px;
-  cursor: pointer;
-}
-
-.terminal-triage-row:hover {
-  background: rgba(148, 163, 184, 0.08);
-}
-
-.terminal-triage-name {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 11px;
-  font-weight: 600;
-  color: #cbd5e1;
-}
-
-.terminal-triage-path {
-  min-width: 0;
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  direction: rtl;
-  text-align: left;
-  font-size: 10px;
   color: #475569;
 }
 
-.terminal-triage-state {
+.terminal-tab-parent-count {
   flex: 0 0 auto;
-  padding: 0 5px;
-  border-radius: 4px;
-  font-size: 9px;
   font-weight: 600;
-  color: #94a3b8;
-  background: rgba(100, 116, 139, 0.18);
-}
-
-.terminal-triage-state.run-running {
-  color: #5eead4;
-  background: rgba(45, 212, 191, 0.15);
-}
-
-.terminal-triage-state.run-waiting_user {
-  color: #fbbf24;
-  background: rgba(245, 158, 11, 0.15);
-}
-
-.terminal-triage-assign {
-  flex: 0 0 auto;
-  padding: 1px 7px;
-  font-size: 10px;
-  font-weight: 600;
-  color: #7dd3fc;
-  background: rgba(56, 189, 248, 0.08);
-  border: 1px solid rgba(56, 189, 248, 0.4);
-  border-radius: 5px;
-  cursor: pointer;
-}
-
-.terminal-triage-assign:hover {
-  color: #e0f2fe;
-  background: rgba(56, 189, 248, 0.18);
-}
-
-.terminal-triage-close {
-  flex: 0 0 auto;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 20px;
-  height: 20px;
-  padding: 0;
-  color: #94a3b8;
-  background: transparent;
-  border: 1px solid transparent;
-  border-radius: 5px;
-  cursor: pointer;
-}
-
-.terminal-triage-close:hover {
-  color: #fecaca;
-  background: rgba(239, 68, 68, 0.2);
-  border-color: rgba(239, 68, 68, 0.45);
-}
-
-/* Project star and colour are read-outs; the header's right-click menu writes them. */
-.standalone.tabs-sidebar .terminal-tab-project-star,
-.standalone.tabs-sidebar .terminal-tab-project-color {
-  pointer-events: none;
-}
-
-.standalone.tabs-sidebar .terminal-tab-category-header:not(.is-project-starred) .terminal-tab-project-star {
-  display: none !important;
-}
-
-/* -------------------------------------------------------------------------
- * File Quick-Look Popup Modal (Developer-Grade Code Preview)
- * ------------------------------------------------------------------------- */
-@keyframes quickLookFadeIn {
-  from { opacity: 0; }
-  to { opacity: 1; }
-}
-
-@keyframes quickLookZoomIn {
-  from {
-    opacity: 0;
-    transform: scale(0.96) translateY(-8px);
-  }
-  to {
-    opacity: 1;
-    transform: scale(1) translateY(0);
-  }
-}
-
-.file-quick-look-modal {
-  position: fixed;
-  inset: 0;
-  z-index: 99999;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-  box-sizing: border-box;
-  animation: quickLookFadeIn 0.18s ease-out;
-}
-
-.file-quick-look-backdrop {
-  position: absolute;
-  inset: 0;
-  background: rgba(3, 7, 18, 0.78);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  cursor: pointer;
-}
-
-.file-quick-look-dialog {
-  position: relative;
-  z-index: 1;
-  width: min(97vw, 1720px);
-  height: min(93vh, 1020px);
-  max-height: 94vh;
-  background: #080d1a;
-  border: 1px solid rgba(56, 189, 248, 0.35);
-  border-radius: 14px;
-  box-shadow: 0 28px 72px -12px rgba(0, 0, 0, 0.95), 0 0 0 1px rgba(255, 255, 255, 0.08), 0 0 32px rgba(14, 165, 233, 0.18);
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  animation: quickLookZoomIn 0.22s cubic-bezier(0.16, 1, 0.3, 1) forwards;
-  transition: width 0.25s ease, height 0.25s ease, max-height 0.25s ease;
-}
-
-.file-quick-look-dialog.is-expanded {
-  width: 99vw;
-  height: 97vh;
-  max-height: 97vh;
-  border-radius: 8px;
-}
-
-.file-quick-look-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 12px;
-  flex-wrap: wrap;
-  padding: 10px 18px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(15, 23, 42, 0.85);
-  backdrop-filter: blur(8px);
-  user-select: none;
-}
-
-.file-quick-look-title-wrap {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-  flex: 1 1 220px;
-  flex-wrap: nowrap;
-  overflow: hidden;
-}
-
-.file-quick-look-divider {
-  width: 1px;
-  height: 16px;
-  background: rgba(255, 255, 255, 0.12);
-  margin: 0 4px;
-  flex-shrink: 0;
-}
-
-.file-quick-look-dots {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-right: 4px;
-}
-
-.file-quick-look-dot {
-  width: 11px;
-  height: 11px;
-  border-radius: 50%;
-  border: none;
-  cursor: pointer;
-  transition: transform 0.12s ease, opacity 0.12s ease;
-}
-
-.file-quick-look-dot:hover {
-  transform: scale(1.15);
-}
-
-.file-quick-look-dot-close {
-  background: #ef4444;
-  box-shadow: 0 0 6px rgba(239, 68, 68, 0.4);
-}
-
-.file-quick-look-dot-expand {
-  background: #f59e0b;
-  box-shadow: 0 0 6px rgba(245, 158, 11, 0.4);
-}
-
-.file-quick-look-dot-min {
-  background: #10b981;
-  box-shadow: 0 0 6px rgba(16, 185, 129, 0.4);
-}
-
-.file-quick-look-file-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  background: rgba(2, 6, 23, 0.6);
-  border: 1px solid rgba(56, 189, 248, 0.25);
-  border-radius: 7px;
-  padding: 3px 8px;
-  min-width: 0;
-  flex-shrink: 0;
-}
-
-.file-quick-look-icon {
-  font-size: 13px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.file-quick-look-filename {
-  font-weight: 600;
-  font-size: 12.5px;
-  color: #38bdf8;
-  white-space: nowrap;
-}
-
-.file-quick-look-path-badge {
-  font-family: ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace;
-  font-size: 11px;
-  color: #94a3b8;
-  background: rgba(15, 23, 42, 0.6);
-  padding: 4px 12px;
-  border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-  max-width: min(650px, 100%);
-  cursor: pointer;
-  transition: all 0.15s ease;
-  flex-shrink: 1;
-}
-
-.file-quick-look-path-badge:hover {
-  color: #38bdf8;
-  background: rgba(56, 189, 248, 0.12);
-  border-color: rgba(56, 189, 248, 0.35);
-}
-.file-quick-look-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: 0 1 auto;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  margin-left: auto;
-}
-
-.file-quick-look-meta {
-  font-size: 11px;
-  color: #64748b;
-  font-family: ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace;
-  background: rgba(2, 6, 23, 0.4);
-  padding: 2px 7px;
-  border-radius: 4px;
-  border: 1px solid rgba(255, 255, 255, 0.05);
-}
-
-.file-quick-look-meta-target {
-  font-size: 11px;
-  color: #f59e0b;
-  background: rgba(245, 158, 11, 0.12);
-  border: 1px solid rgba(245, 158, 11, 0.3);
-  padding: 2px 7px;
-  border-radius: 4px;
-  font-weight: 600;
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-}
-
-.file-quick-look-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 4px 10px;
-  border-radius: 6px;
-  font-size: 11px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: all 0.15s ease;
-  user-select: none;
-}
-
-.file-quick-look-btn-copy {
-  background: rgba(14, 165, 233, 0.15);
-  border: 1px solid rgba(56, 189, 248, 0.4);
-  color: #38bdf8;
-}
-
-.file-quick-look-btn-copy:hover {
-  background: rgba(14, 165, 233, 0.28);
-  border-color: #38bdf8;
-  color: #e0f2fe;
-  box-shadow: 0 0 10px rgba(56, 189, 248, 0.25);
-}
-
-.file-quick-look-btn-copy.copied {
-  background: rgba(16, 185, 129, 0.22) !important;
-  border-color: #10b981 !important;
-  color: #34d399 !important;
-  box-shadow: 0 0 10px rgba(16, 185, 129, 0.3) !important;
-}
-.file-quick-look-btn-insert {
-  background: rgba(16, 185, 129, 0.15);
-  border: 1px solid rgba(52, 211, 153, 0.4);
-  color: #34d399;
-}
-
-.file-quick-look-btn-insert:hover {
-  background: rgba(16, 185, 129, 0.28);
-  border-color: #34d399;
-  color: #ecfdf5;
-  box-shadow: 0 0 10px rgba(52, 211, 153, 0.25);
-}
-
-.file-quick-look-btn-insert.inserted {
-  background: rgba(16, 185, 129, 0.35) !important;
-  border-color: #10b981 !important;
-  color: #a7f3d0 !important;
-  box-shadow: 0 0 10px rgba(16, 185, 129, 0.3) !important;
-}
-
-
-.file-quick-look-btn-vscode {
-  background: rgba(30, 41, 59, 0.75);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  color: #cbd5e1;
-}
-
-.file-quick-look-btn-vscode:hover {
-  background: rgba(51, 65, 85, 0.9);
-  border-color: rgba(255, 255, 255, 0.25);
-  color: #f8fafc;
-  box-shadow: 0 0 10px rgba(255, 255, 255, 0.08);
-}
-
-.file-quick-look-btn-close {
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  color: #94a3b8;
-  font-size: 11px;
-  padding: 3px 8px;
-  border-radius: 6px;
-  cursor: pointer;
-  display: inline-flex;
-  flex-shrink: 0;
-  white-space: nowrap;
-  align-items: center;
-  gap: 4px;
-  transition: all 0.15s ease;
-}
-
-.file-quick-look-btn-close:hover {
-  color: #ef4444;
-  background: rgba(239, 68, 68, 0.15);
-  border-color: rgba(239, 68, 68, 0.3);
-}
-
-.file-quick-look-content {
-  flex: 1;
-  min-height: 220px;
-  overflow-y: auto;
-  overflow-x: auto;
-  background: #030712;
-  display: flex;
-  scrollbar-width: thin;
-  scrollbar-color: rgba(56, 189, 248, 0.25) transparent;
-}
-
-.file-quick-look-content::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
-}
-
-.file-quick-look-content::-webkit-scrollbar-thumb {
-  background: rgba(56, 189, 248, 0.25);
-  border-radius: 4px;
-}
-
-.file-quick-look-content::-webkit-scrollbar-thumb:hover {
-  background: rgba(56, 189, 248, 0.45);
-}
-
-.file-quick-look-code-wrap {
-  display: flex;
-  width: 100%;
-  min-width: fit-content;
-}
-
-.file-quick-look-image-wrap {
-  display: none;
-  width: 100%;
-  justify-content: center;
-  align-items: flex-start;
-  padding: 16px;
-  box-sizing: border-box;
-  background-image: repeating-conic-gradient(#1e293b 0% 25%, #0f172a 0% 50%);
-  background-size: 20px 20px;
-  cursor: zoom-in;
-}
-
-.file-quick-look-content--image .file-quick-look-code-wrap {
-  display: none;
-}
-
-.file-quick-look-content--image .file-quick-look-image-wrap {
-  display: flex;
-}
-
-.file-quick-look-image {
-  display: block;
-  max-width: 100%;
-  height: auto;
-  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.5);
-}
-
-.file-quick-look-image-wrap.is-actual-size {
-  width: max-content;
-  min-width: 100%;
-  justify-content: flex-start;
-  cursor: zoom-out;
-}
-
-.file-quick-look-image-wrap.is-actual-size .file-quick-look-image {
-  max-width: none;
-}
-
-.file-quick-look-gutter {
-  padding: 10px 0;
-  background: rgba(2, 6, 23, 0.95);
-  border-right: 1px solid rgba(255, 255, 255, 0.08);
   color: #475569;
-  font-family: ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace;
-  font-size: 12px;
-  user-select: none;
-  flex-shrink: 0;
 }
 
-.file-quick-look-line-num {
-  height: 20px;
-  line-height: 20px;
-  padding: 0 12px 0 16px;
-  text-align: right;
-  min-width: 48px;
-  box-sizing: border-box;
-  transition: background 0.1s ease, color 0.1s ease;
+.terminal-tab-category-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 4px 7px;
+  border-radius: 6px;
   cursor: pointer;
+  user-select: none;
+  transition: background 0.12s ease;
 }
 
-.file-quick-look-line-num:hover {
-  color: #38bdf8;
-  background: rgba(56, 189, 248, 0.08);
+.terminal-tab-category-header:hover {
+  background: rgba(255, 255, 255, 0.05);
 }
 
-.file-quick-look-line-num.highlight-line {
-  color: #38bdf8;
-  font-weight: 700;
-  background: rgba(56, 189, 248, 0.18);
-  border-left: 2px solid #38bdf8;
-}
-
-.file-quick-look-code {
-  margin: 0;
-  padding: 10px 16px 10px 12px;
-  color: #e2e8f0;
-  font-family: ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace;
-  font-size: 12px;
-  tab-size: 2;
-  white-space: pre;
-  flex: 1;
-}
-
-.file-quick-look-code-row {
-  height: 20px;
-  line-height: 20px;
-  box-sizing: border-box;
-  padding: 0 8px;
-  border-radius: 2px;
-  transition: background 0.1s ease;
-}
-
-.file-quick-look-code-row:hover {
-  background: rgba(255, 255, 255, 0.04);
-}
-
-.file-quick-look-code-row.highlight-line {
-  background: rgba(56, 189, 248, 0.15);
+.terminal-tab-category-header.is-strip-selected {
+  background: rgba(56, 189, 248, 0.12);
   box-shadow: inset 2px 0 0 #38bdf8;
 }
 
-/* Syntax Token Colors (VS Code Dark+ inspired) */
-.tok-comment { color: #64748b; font-style: italic; }
-.tok-string { color: #86efac; }
-.tok-keyword { color: #f472b6; font-weight: 500; }
-.tok-literal { color: #facc15; }
-.tok-type { color: #38bdf8; }
-.tok-tag { color: #f43f5e; font-weight: 500; }
-.tok-attr { color: #93c5fd; }
-.tok-liquid { color: #c084fc; font-weight: 500; }
-.tok-liquid-var { color: #f59e0b; }
-.tok-punct { color: #64748b; }
+.terminal-tab-category-header.is-parent-collapsed {
+  display: none;
+}
 
-.file-quick-look-footer {
+.terminal-tab-category-header.is-project-stale {
+  opacity: 0.55;
+}
+
+.terminal-tab-category-header.is-project-dragging {
+  opacity: 0.45;
+}
+
+.terminal-tab-category-header.project-drop-before {
+  box-shadow: inset 0 2px 0 #38bdf8;
+}
+
+.terminal-tab-category-header.project-drop-after {
+  box-shadow: inset 0 -2px 0 #38bdf8;
+}
+
+.project-web-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background: rgba(148, 163, 184, 0.35);
+}
+
+.project-web-live-dot.is-live {
+  background: #34d399;
+  box-shadow: 0 0 6px rgba(52, 211, 153, 0.75);
+}
+
+.terminal-tab-category-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 600;
+  color: #cbd5e1;
+}
+
+.project-web-tab-count {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.project-header-new-web-tab {
+  flex: 0 0 auto;
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  background: rgba(56, 189, 248, 0.1);
+  color: #7dd3fc;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.project-header-new-web-tab:hover {
+  background: rgba(56, 189, 248, 0.22);
+  color: #f0f9ff;
+}
+
+.terminal-tab-project-color {
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  opacity: 0;
+  position: absolute;
+  pointer-events: none;
+}
+
+.terminal-tab-project-star {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: #475569;
+  opacity: 0;
+}
+
+.terminal-tab-category-header.is-project-starred .terminal-tab-project-star,
+.terminal-tab-category-header:hover .terminal-tab-project-star {
+  opacity: 1;
+}
+
+.terminal-tab-category-header.is-project-starred .terminal-tab-project-star {
+  color: #fbbf24;
+}
+
+/* NESTED WORKER WORKSPACES */
+.project-workspaces {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 1px 0 4px 14px;
+  padding-left: 10px;
+  border-left: 1px solid rgba(148, 163, 184, 0.22);
+}
+
+.project-workspaces.is-parent-collapsed {
+  display: none;
+}
+
+.project-workspace-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  padding: 3px 6px;
+  border-radius: 5px;
+  cursor: pointer;
+  user-select: none;
+  color: #94a3b8;
+  font-size: 11.5px;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.project-workspace-row:hover {
+  background: rgba(255, 255, 255, 0.05);
+  color: #e2e8f0;
+}
+
+.project-workspace-row.is-selected {
+  background: rgba(56, 189, 248, 0.14);
+  color: #f0f9ff;
+  box-shadow: inset 2px 0 0 #38bdf8;
+}
+
+.project-workspace-live-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background: rgba(148, 163, 184, 0.32);
+}
+
+.project-workspace-live-dot.is-live {
+  background: #34d399;
+  box-shadow: 0 0 6px rgba(52, 211, 153, 0.75);
+}
+
+.project-workspace-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.project-workspace-tab-count {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.project-workspace-open-web {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  background: rgba(56, 189, 248, 0.08);
+  color: #7dd3fc;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.project-workspace-open-web:hover {
+  background: rgba(56, 189, 248, 0.22);
+  color: #f0f9ff;
+}
+
+/* CONTEXT MENU */
+.tab-context-menu {
+  position: fixed;
+  z-index: 99999;
+  min-width: 190px;
+  padding: 5px;
+  border-radius: 8px;
+  background: #0f172a;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.context-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 5px;
+  font-size: 12px;
+  color: #dbe7f5;
+  cursor: pointer;
+}
+
+.context-item:hover:not(.is-disabled) {
+  background: rgba(56, 189, 248, 0.16);
+  color: #f8fafc;
+}
+
+.context-item.danger {
+  color: #fca5a5;
+}
+
+.context-item.danger:hover:not(.is-disabled) {
+  background: rgba(248, 113, 113, 0.16);
+  color: #fecaca;
+}
+
+.context-item.is-disabled {
+  color: #64748b;
+  cursor: default;
+  font-size: 11px;
+}
+
+.context-divider {
+  height: 1px;
+  margin: 3px 6px;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+/* PROJECT OPEN PICKER MODAL */
+.project-open-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 99998;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(2, 6, 23, 0.6);
+  backdrop-filter: blur(2px);
+}
+
+.project-open-modal {
+  width: min(520px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  background: #0d1522;
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  border-radius: 10px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
+}
+
+.project-open-header {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.project-open-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.project-open-subtitle {
+  font-size: 11.5px;
+  color: #fbbf24;
+}
+
+.project-open-input {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #080d16;
+  color: #f1f5f9;
+  font-size: 12.5px;
+}
+
+.project-open-input:focus {
+  border-color: #38bdf8;
+}
+
+.project-open-results {
+  flex: 1 1 auto;
+  min-height: 120px;
+  max-height: 360px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.project-open-message {
+  padding: 18px 10px;
+  text-align: center;
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+.project-open-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 8px 16px;
-  font-size: 11px;
-  color: #94a3b8;
-  background: rgba(15, 23, 42, 0.7);
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  cursor: pointer;
 }
 
-.file-quick-look-footer-warn {
-  color: #f59e0b;
-  display: inline-flex;
+.project-open-row:hover,
+.project-open-row.is-highlighted {
+  background: rgba(56, 189, 248, 0.12);
+  border-color: rgba(56, 189, 248, 0.3);
+}
+
+.project-open-row-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.project-open-row-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #e2e8f0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-open-row-current {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #34d399;
+}
+
+.project-open-row-path {
+  font-size: 11px;
+  color: #64748b;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-open-row-actions {
+  display: flex;
   align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.project-open-row-action,
+.project-open-row-confirm-btn,
+.project-open-btn {
+  padding: 4px 10px;
+  border-radius: 5px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(30, 41, 59, 0.75);
+  color: #cbd5e1;
+  font-size: 11.5px;
+}
+
+.project-open-row-action:hover,
+.project-open-row-confirm-btn:hover,
+.project-open-btn:hover {
+  border-color: #38bdf8;
+  color: #f8fafc;
+}
+
+.project-open-row-action.is-danger,
+.project-open-row-confirm-btn.is-danger {
+  color: #fca5a5;
+  border-color: rgba(248, 113, 113, 0.35);
+}
+
+.project-open-row-rename-input {
+  width: 100%;
+  padding: 4px 7px;
+  border-radius: 4px;
+  border: 1px solid #38bdf8;
+  background: #080d16;
+  color: #f8fafc;
+  font-size: 12px;
+}
+
+.project-open-row-rename-input.is-error,
+.project-open-row-error {
+  border-color: #f87171;
+  color: #fca5a5;
+  font-size: 11px;
+}
+
+.project-open-row-confirm {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
 }
 
-.file-quick-look-toast {
-  position: absolute;
-  bottom: 48px;
-  right: 24px;
-  z-index: 10;
-  background: rgba(15, 23, 42, 0.95);
-  border: 1px solid rgba(56, 189, 248, 0.4);
-  color: #38bdf8;
-  padding: 6px 12px;
-  border-radius: 6px;
+.project-open-row-confirm-text {
   font-size: 11.5px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6);
-  pointer-events: none;
-  animation: quickLookFadeIn 0.15s ease-out;
+  color: #fecaca;
 }
 
-/* Markdown mode switch (header), shown only for .md files */
-.file-quick-look-modes {
-  display: none;
-  align-items: center;
-  padding: 2px;
-  gap: 2px;
-  background: rgba(15, 23, 42, 0.8);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  border-radius: 7px;
-}
-
-.file-quick-look-mode {
-  padding: 3px 10px;
-  font-size: 11px;
-  font-weight: 500;
-  color: #94a3b8;
-  background: transparent;
-  border: 0;
-  border-radius: 5px;
-  cursor: pointer;
-  transition: background 0.15s ease, color 0.15s ease;
-}
-
-.file-quick-look-mode:hover {
-  color: #e2e8f0;
-}
-
-.file-quick-look-mode.is-active {
-  color: #38bdf8;
-  background: rgba(14, 165, 233, 0.18);
-}
-
-/* Rendered Markdown */
-.file-quick-look-markdown {
-  display: none;
-  width: 100%;
-  max-width: 980px;
-  margin: 0 auto;
-  padding: 28px 40px 56px;
-  box-sizing: border-box;
-  color: #d6e0ee;
-  font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
-  font-size: 15px;
-  line-height: 1.7;
-  overflow-wrap: anywhere;
-  user-select: text;
-}
-
-.file-quick-look-content--markdown .file-quick-look-code-wrap {
-  display: none;
-}
-
-.file-quick-look-content--markdown .file-quick-look-markdown {
-  display: block;
-}
-
-.file-quick-look-markdown > :first-child {
-  margin-top: 0;
-}
-
-.file-quick-look-markdown h1,
-.file-quick-look-markdown h2,
-.file-quick-look-markdown h3,
-.file-quick-look-markdown h4,
-.file-quick-look-markdown h5,
-.file-quick-look-markdown h6 {
-  margin: 1.6em 0 0.6em;
-  font-weight: 650;
-  line-height: 1.3;
-  color: #f1f5f9;
-}
-
-.file-quick-look-markdown h1 {
-  font-size: 1.95em;
-  padding-bottom: 0.3em;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
-}
-
-.file-quick-look-markdown h2 {
-  font-size: 1.5em;
-  padding-bottom: 0.28em;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.09);
-}
-
-.file-quick-look-markdown h3 { font-size: 1.22em; }
-.file-quick-look-markdown h4 { font-size: 1.05em; }
-.file-quick-look-markdown h5 { font-size: 0.95em; }
-.file-quick-look-markdown h6 { font-size: 0.9em; color: #94a3b8; }
-
-.file-quick-look-markdown p,
-.file-quick-look-markdown ul,
-.file-quick-look-markdown ol,
-.file-quick-look-markdown blockquote,
-.file-quick-look-markdown pre,
-.file-quick-look-markdown .md-table-wrap {
-  margin: 0 0 1em;
-}
-
-.file-quick-look-markdown ul,
-.file-quick-look-markdown ol {
-  padding-left: 1.7em;
-}
-
-.file-quick-look-markdown li + li {
-  margin-top: 0.25em;
-}
-
-.file-quick-look-markdown li > ul,
-.file-quick-look-markdown li > ol {
-  margin: 0.3em 0 0;
-}
-
-.file-quick-look-markdown .md-task-list {
-  list-style: none;
-  padding-left: 0.4em;
-}
-
-.file-quick-look-markdown .md-task {
-  margin: 0 0.5em 0 0;
-  vertical-align: middle;
-  accent-color: #38bdf8;
-}
-
-.file-quick-look-markdown a.md-link {
-  color: #38bdf8;
-  text-decoration: none;
-  cursor: pointer;
-}
-
-.file-quick-look-markdown a.md-link:hover {
-  text-decoration: underline;
-}
-
-.file-quick-look-markdown strong {
-  color: #f8fafc;
-  font-weight: 650;
-}
-
-.file-quick-look-markdown blockquote {
-  padding: 0.2em 1em;
-  color: #94a3b8;
-  border-left: 3px solid rgba(56, 189, 248, 0.5);
-  background: rgba(56, 189, 248, 0.05);
-  border-radius: 0 6px 6px 0;
-}
-
-.file-quick-look-markdown blockquote > :last-child {
-  margin-bottom: 0;
-}
-
-.file-quick-look-markdown hr {
-  height: 1px;
-  margin: 1.6em 0;
-  border: 0;
-  background: rgba(255, 255, 255, 0.14);
-}
-
-.file-quick-look-markdown .md-inline-code {
-  padding: 0.12em 0.4em;
-  font-family: ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace;
-  font-size: 0.88em;
-  color: #e2e8f0;
-  background: rgba(148, 163, 184, 0.16);
-  border-radius: 5px;
-}
-
-.file-quick-look-markdown pre.md-code {
-  padding: 14px 16px;
-  overflow-x: auto;
-  background: #0b1220;
-  border: 1px solid rgba(255, 255, 255, 0.09);
-  border-radius: 8px;
-  font-family: ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace;
-  font-size: 13px;
-  line-height: 1.55;
-  color: #e2e8f0;
-  overflow-wrap: normal;
-}
-
-.file-quick-look-markdown pre.md-code code {
-  white-space: pre;
-}
-
-.file-quick-look-markdown .md-table-wrap {
-  overflow-x: auto;
-}
-
-.file-quick-look-markdown table {
-  border-collapse: collapse;
-  min-width: 50%;
-  font-size: 0.93em;
-}
-
-.file-quick-look-markdown th,
-.file-quick-look-markdown td {
-  padding: 7px 13px;
-  /* `anywhere` (inherited from the article) would let a cell's minimum width shrink to one character,
-     so an automatic table layout crushes columns in a narrow viewer; `break-word` keeps word-level
-     minimums and still breaks a word that cannot fit. */
-  overflow-wrap: break-word;
-  vertical-align: top;
-  border: 1px solid rgba(255, 255, 255, 0.13);
-}
-
-.file-quick-look-markdown th {
-  font-weight: 650;
-  color: #f1f5f9;
-  background: rgba(30, 41, 59, 0.85);
-}
-
-.file-quick-look-markdown tbody tr:nth-child(even) td {
-  background: rgba(255, 255, 255, 0.025);
-}
-
-/* More than 8 columns: natural column widths, scrolled sideways, first column pinned. */
-.file-quick-look-markdown .md-table-wide table {
-  width: max-content;
-  min-width: 0;
-}
-
-.file-quick-look-markdown .md-table-wide th,
-.file-quick-look-markdown .md-table-wide td {
-  min-width: 7ch;
-  max-width: 26em;
-}
-
-.file-quick-look-markdown .md-table-wide th:first-child,
-.file-quick-look-markdown .md-table-wide td:first-child {
-  position: sticky;
-  left: 0;
-  z-index: 1;
-  background: #0f172a;
-}
-
-/* Hundreds of rows: fixed layout, columns sized from the header; many columns still scroll. */
-.file-quick-look-markdown .md-table-big table {
-  table-layout: fixed;
-  width: 100%;
-  min-width: calc(var(--md-cols, 1) * 9em);
-}
-
-.file-quick-look-markdown .md-table-big th,
-.file-quick-look-markdown .md-table-big td {
-  overflow-wrap: anywhere;
-}
-
-.file-quick-look-markdown img.md-img {
-  max-width: 100%;
-  height: auto;
-  border-radius: 6px;
-}
-
-.file-quick-look-markdown .md-img-missing {
-  padding: 1px 7px;
-  font-size: 0.88em;
-  color: #94a3b8;
-  border: 1px dashed rgba(148, 163, 184, 0.45);
-  border-radius: 5px;
-}
-
-/* Video */
-.file-quick-look-video-wrap {
-  outline: none;
-  display: none;
-  flex: 1;
-  min-width: 0;
-  align-items: center;
-  justify-content: center;
-  background: #000;
-}
-
-.file-quick-look-content--video .file-quick-look-code-wrap {
-  display: none;
-}
-
-.file-quick-look-content--video .file-quick-look-video-wrap {
+.project-open-actions {
   display: flex;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
-.file-quick-look-video {
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-  background: #000;
-  outline: none;
-}
-
-/* ---------------------------------------------------------------------------
-   NARROW WIDTHS
-   The manager is often dragged narrow and kept full height. Below these widths
-   the brand and the icon cluster no longer share one line, and the rows' fixed
-   chips (counts, status) would sit past the right edge, so the header wraps and
-   the tab rows keep their labels ellipsised instead of being clipped. Nothing is
-   hidden: every control and every count stays reachable.
-   --------------------------------------------------------------------------- */
 @media (max-width: 420px) {
   header {
     flex-wrap: wrap;
@@ -4440,7 +1014,6 @@ body.is-project-dragging .terminal-tab-category-header {
     gap: 4px;
   }
   .standalone.tabs-sidebar > .controls {
-    /* A dragged width wider than the window leaves the pane 0px; keep the tab list usable. */
     min-width: 0;
   }
   .tabs-sidebar-resizer {
@@ -4461,889 +1034,4 @@ body.is-project-dragging .terminal-tab-category-header {
     width: 24px;
     height: 24px;
   }
-}
-
-/* ---------------------------------------------------------------------------
-   AUTOMATIONS TAB (Terminal Manager)
-   --------------------------------------------------------------------------- */
-.automations-tab-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 26px;
-  padding: 0 9px;
-  border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(255, 255, 255, 0.04);
-  color: #cbd5e1;
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
-}
-
-.automations-tab-btn:hover {
-  background: rgba(56, 189, 248, 0.12);
-  border-color: rgba(56, 189, 248, 0.45);
-  color: #f0f9ff;
-}
-
-.automations-tab-btn[aria-selected="true"],
-.automations-tab-btn.is-active {
-  background: rgba(56, 189, 248, 0.22);
-  border-color: rgba(56, 189, 248, 0.7);
-  color: #e0f2fe;
-}
-
-body.is-automations-shown #terminal {
-  display: none !important;
-}
-
-.automations-panel {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  flex: 1 1 auto;
-  min-width: 0;
-  min-height: 0;
-  background: #0b111b;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 8px;
-  overflow: hidden;
-  container-type: inline-size;
-}
-
-.automations-panel[hidden] {
-  display: none !important;
-}
-
-.standalone.tabs-sidebar > .automations-panel {
-  grid-column: 1 / -1;
-  grid-row: 2 / span 2;
-  z-index: 20;
-}
-
-@media (min-width: 640px) {
-  .standalone.tabs-sidebar > .automations-panel {
-    grid-column: 3 / -1;
-    grid-row: 2;
-    z-index: 10;
-  }
-}
-
-.automations-topbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px 12px;
-  padding: 10px 14px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.02);
-  flex-shrink: 0;
-}
-
-.automations-heading {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 8px;
-  min-width: 0;
-}
-
-.automations-title {
-  margin: 0;
-  font-size: 14px;
-  font-weight: 700;
-  color: #f1f5f9;
-}
-
-.automations-summary {
-  font-size: 11.5px;
-  color: #94a3b8;
-}
-
-.automations-toolbar {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.automations-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  height: 28px;
-  padding: 0 10px;
-  border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: rgba(255, 255, 255, 0.05);
-  color: #e2e8f0;
-  font-size: 12px;
-  font-weight: 500;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
-}
-
-.automations-btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.11);
-  border-color: rgba(255, 255, 255, 0.24);
-}
-
-.automations-btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-.automations-btn.is-primary {
-  background: rgba(56, 189, 248, 0.2);
-  border-color: rgba(56, 189, 248, 0.55);
-  color: #e0f2fe;
-  font-weight: 600;
-}
-
-.automations-btn.is-primary:hover:not(:disabled) {
-  background: rgba(56, 189, 248, 0.3);
-  border-color: #38bdf8;
-}
-
-.automations-btn.is-danger {
-  color: #fca5a5;
-  border-color: rgba(248, 113, 113, 0.3);
-}
-
-.automations-btn.is-danger:hover:not(:disabled) {
-  background: rgba(248, 113, 113, 0.16);
-  border-color: rgba(248, 113, 113, 0.6);
-}
-
-.automations-btn.is-sm {
-  height: 24px;
-  padding: 0 8px;
-  font-size: 11.5px;
-}
-
-.automations-notice {
-  padding: 7px 14px;
-  font-size: 12px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
-  background: rgba(56, 189, 248, 0.1);
-  color: #bae6fd;
-  flex-shrink: 0;
-}
-
-.automations-notice.is-error {
-  background: rgba(248, 113, 113, 0.14);
-  color: #fecaca;
-}
-
-.automations-table-wrap {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow: auto;
-  padding: 8px 12px 16px;
-}
-
-.automations-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 12.5px;
-}
-
-.automations-table th {
-  text-align: left;
-  padding: 8px 8px;
-  font-size: 11px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: #94a3b8;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.09);
-  white-space: nowrap;
-}
-
-.automations-table td {
-  padding: 9px 8px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-  vertical-align: middle;
-  color: #dbe7f5;
-}
-
-.automations-row:hover td {
-  background: rgba(255, 255, 255, 0.025);
-}
-
-.automations-name-cell {
-  min-width: 150px;
-  max-width: 280px;
-}
-
-.automations-name-main {
-  font-weight: 600;
-  color: #f8fafc;
-  word-break: break-word;
-}
-
-.automations-name-sub {
-  margin-top: 2px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 11px;
-  color: #64748b;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 260px;
-}
-
-.automations-schedule-code {
-  display: inline-block;
-  padding: 2px 6px;
-  border-radius: 4px;
-  background: rgba(255, 255, 255, 0.06);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 11.5px;
-  color: #cbd5e1;
-  white-space: nowrap;
-}
-
-.automations-time-cell {
-  font-size: 12px;
-  color: #cbd5e1;
-  white-space: nowrap;
-}
-
-.automations-time-cell.is-muted {
-  color: #64748b;
-}
-
-.automations-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 600;
-  white-space: nowrap;
-  background: rgba(148, 163, 184, 0.14);
-  color: #cbd5e1;
-}
-
-.automations-badge.status-ok {
-  background: rgba(34, 197, 94, 0.18);
-  color: #86efac;
-}
-
-.automations-badge.status-failed {
-  background: rgba(248, 113, 113, 0.2);
-  color: #fca5a5;
-}
-
-.automations-badge.status-timeout {
-  background: rgba(251, 146, 60, 0.2);
-  color: #fdba74;
-}
-
-.automations-badge.status-skipped_precheck {
-  background: rgba(148, 163, 184, 0.2);
-  color: #cbd5e1;
-}
-
-.automations-badge.status-missed {
-  background: rgba(250, 204, 21, 0.18);
-  color: #fde047;
-}
-
-.automations-badge.status-running {
-  background: rgba(56, 189, 248, 0.22);
-  color: #7dd3fc;
-}
-
-.automations-switch {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  width: 36px;
-  height: 20px;
-  cursor: pointer;
-}
-
-.automations-switch input {
-  position: absolute;
-  opacity: 0;
-  width: 100%;
-  height: 100%;
-  margin: 0;
-  cursor: pointer;
-}
-
-.automations-switch-track {
-  width: 36px;
-  height: 20px;
-  border-radius: 999px;
-  background: rgba(148, 163, 184, 0.28);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  position: relative;
-  transition: background 0.15s ease, border-color 0.15s ease;
-}
-
-.automations-switch-track::after {
-  content: '';
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  background: #e2e8f0;
-  transition: transform 0.15s ease;
-}
-
-.automations-switch input:checked + .automations-switch-track {
-  background: rgba(34, 197, 94, 0.45);
-  border-color: rgba(74, 222, 128, 0.7);
-}
-
-.automations-switch input:checked + .automations-switch-track::after {
-  transform: translateX(16px);
-  background: #f0fdf4;
-}
-
-.automations-row-actions {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 5px;
-}
-
-.automations-empty {
-  padding: 28px 16px;
-  text-align: center;
-  color: #94a3b8;
-  font-size: 13px;
-  line-height: 1.5;
-}
-
-.automations-empty code {
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: rgba(255, 255, 255, 0.08);
-  color: #e2e8f0;
-}
-
-/* Run History Drawer */
-.automations-drawer {
-  position: absolute;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  width: min(460px, 100%);
-  display: flex;
-  flex-direction: column;
-  background: #0d1420;
-  border-left: 1px solid rgba(255, 255, 255, 0.14);
-  box-shadow: -8px 0 28px rgba(0, 0, 0, 0.55);
-  z-index: 30;
-}
-
-.automations-drawer[hidden] {
-  display: none !important;
-}
-
-.automations-drawer-header {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.02);
-  flex-shrink: 0;
-}
-
-.automations-drawer-heading {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.automations-drawer-title {
-  font-size: 13.5px;
-  font-weight: 700;
-  color: #f8fafc;
-  word-break: break-word;
-}
-
-.automations-drawer-meta {
-  font-size: 11px;
-  color: #94a3b8;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-}
-
-.automations-drawer-actions {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.automations-select {
-  height: 24px;
-  padding: 0 6px;
-  border-radius: 5px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: #111a2a;
-  color: #e2e8f0;
-  font-size: 11.5px;
-}
-
-.automations-close-btn {
-  margin-left: auto;
-  width: 24px;
-  height: 24px;
-  border-radius: 5px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(255, 255, 255, 0.04);
-  color: #94a3b8;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-}
-
-.automations-close-btn:hover {
-  background: rgba(255, 255, 255, 0.12);
-  color: #f8fafc;
-}
-
-.automations-drawer-body {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow: auto;
-  padding: 10px 12px 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.automations-run-card {
-  border: 1px solid rgba(255, 255, 255, 0.09);
-  border-radius: 7px;
-  background: rgba(255, 255, 255, 0.025);
-  padding: 9px 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.automations-run-head {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  justify-content: space-between;
-}
-
-.automations-run-meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  font-size: 11.5px;
-  color: #94a3b8;
-}
-
-.automations-run-error {
-  font-size: 11.5px;
-  color: #fca5a5;
-  background: rgba(248, 113, 113, 0.1);
-  border-radius: 4px;
-  padding: 5px 7px;
-  word-break: break-word;
-}
-
-.automations-log-block {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.automations-log-label {
-  font-size: 10.5px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: #94a3b8;
-}
-
-.automations-log-tail {
-  margin: 0;
-  padding: 7px 8px;
-  border-radius: 5px;
-  background: #060a10;
-  border: 1px solid rgba(255, 255, 255, 0.07);
-  color: #cbd5e1;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 11px;
-  line-height: 1.45;
-  max-height: 160px;
-  overflow: auto;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.automations-log-tail.is-stderr {
-  color: #fecaca;
-  border-color: rgba(248, 113, 113, 0.2);
-}
-
-/* Add / Edit Modal Form */
-.automations-form-overlay {
-  position: fixed;
-  inset: 0;
-  background: rgba(3, 7, 15, 0.72);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 12px;
-  z-index: 1200;
-}
-
-.automations-form-modal {
-  width: min(500px, 100%);
-  max-height: calc(100vh - 24px);
-  display: flex;
-  flex-direction: column;
-  background: #0e1624;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  border-radius: 10px;
-  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
-  overflow: hidden;
-}
-
-.automations-form-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 12px 14px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-}
-
-.automations-form-title {
-  font-size: 14px;
-  font-weight: 700;
-  color: #f8fafc;
-}
-
-.automations-form-body {
-  padding: 12px 14px;
-  overflow: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.automations-field {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-
-.automations-label {
-  font-size: 12px;
-  font-weight: 600;
-  color: #cbd5e1;
-}
-
-.automations-req {
-  color: #f87171;
-}
-
-.automations-hint {
-  font-size: 11px;
-  color: #64748b;
-}
-
-.automations-input,
-.automations-textarea {
-  width: 100%;
-  padding: 7px 9px;
-  border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: #080d16;
-  color: #f1f5f9;
-  font-size: 12.5px;
-  font-family: inherit;
-}
-
-.automations-input:focus,
-.automations-textarea:focus,
-.automations-select:focus {
-  border-color: #38bdf8;
-}
-
-.automations-input.is-mono,
-.automations-textarea.is-mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 12px;
-}
-
-.automations-textarea {
-  resize: vertical;
-  min-height: 64px;
-}
-
-.automations-form-row {
-  display: flex;
-  align-items: flex-end;
-  flex-wrap: wrap;
-  gap: 12px;
-}
-
-.automations-form-row > .automations-field {
-  flex: 1 1 150px;
-}
-
-.automations-checkbox-field {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 12.5px;
-  color: #dbe7f5;
-  padding-bottom: 6px;
-  cursor: pointer;
-}
-
-.automations-form-error {
-  font-size: 12px;
-  color: #fca5a5;
-  min-height: 16px;
-}
-
-.automations-form-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-  padding: 10px 14px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.02);
-}
-
-/* Responsive card layout for narrow viewports (360px - 680px) so no column or button breaks */
-@container (max-width: 680px) {
-  .automations-topbar {
-    padding: 8px 10px;
-  }
-  .automations-table-wrap {
-    padding: 8px;
-  }
-  .automations-table thead {
-    display: none;
-  }
-  .automations-table,
-  .automations-table tbody,
-  .automations-table tr,
-  .automations-table td {
-    display: block;
-    width: 100%;
-  }
-  .automations-table tr.automations-row {
-    margin-bottom: 10px;
-    padding: 8px 10px;
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    border-radius: 8px;
-    background: rgba(255, 255, 255, 0.025);
-  }
-  .automations-table td {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 4px 0;
-    border-bottom: none;
-    max-width: none;
-    min-width: 0;
-  }
-  .automations-table td::before {
-    content: attr(data-label);
-    font-size: 11px;
-    font-weight: 600;
-    color: #94a3b8;
-    flex-shrink: 0;
-  }
-  .automations-table td.automations-name-cell {
-    display: block;
-    padding-bottom: 6px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-    margin-bottom: 4px;
-  }
-  .automations-table td.automations-name-cell::before {
-    display: none;
-  }
-  .automations-name-sub {
-    max-width: 100%;
-  }
-  .automations-table td.automations-actions-cell {
-    display: block;
-    padding-top: 6px;
-    margin-top: 4px;
-    border-top: 1px solid rgba(255, 255, 255, 0.06);
-  }
-  .automations-table td.automations-actions-cell::before {
-    display: none;
-  }
-}
-
-@media (max-width: 420px) {
-  .automations-tab-btn {
-    height: 24px;
-    padding: 0 7px;
-    font-size: 11px;
-  }
-}
-
-/* --- Native chat pane (ACP) --------------------------------------------------------------
-   Same shell as the automations panel so the two tabs read as siblings. The transcript is a
-   plain scrolling log; bubbles are text-only, never HTML. */
-.chat-tab-btn {
-  margin-right: 6px;
-}
-
-.chat-panel {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  flex: 1 1 auto;
-  min-width: 0;
-  min-height: 0;
-  background: #0b111b;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 8px;
-  overflow: hidden;
-}
-
-.chat-panel[hidden] {
-  display: none;
-}
-
-.standalone.tabs-sidebar > .chat-panel {
-  grid-column: 1 / -1;
-  grid-row: 2 / span 2;
-  z-index: 20;
-}
-
-@media (min-width: 640px) {
-  .standalone.tabs-sidebar > .chat-panel {
-    grid-column: 2 / -1;
-  }
-}
-
-.chat-header {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 12px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-  background: #0e1520;
-}
-
-.chat-title {
-  font-weight: 600;
-  color: #e2e8f0;
-}
-
-.chat-status {
-  flex: 1 1 auto;
-  min-width: 0;
-  font-size: 12px;
-  color: #94a3b8;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.chat-status[data-tone='ready'] {
-  color: #86efac;
-}
-
-.chat-status[data-tone='busy'] {
-  color: #fbbf24;
-}
-
-.chat-status[data-tone='error'] {
-  color: #fca5a5;
-}
-
-.chat-transcript {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.chat-row {
-  display: flex;
-}
-
-.chat-row.is-user {
-  justify-content: flex-end;
-}
-
-.chat-bubble {
-  max-width: min(720px, 78%);
-  padding: 8px 11px;
-  border-radius: 10px;
-  font-size: 13px;
-  line-height: 1.45;
-  white-space: pre-wrap;
-  word-break: break-word;
-  background: #111b27;
-  border: 1px solid rgba(255, 255, 255, 0.07);
-  color: #e2e8f0;
-}
-
-.chat-row.is-user .chat-bubble {
-  background: rgba(56, 189, 248, 0.16);
-  border-color: rgba(56, 189, 248, 0.4);
-}
-
-.chat-empty {
-  color: #64748b;
-  font-size: 12px;
-  text-align: center;
-  padding: 24px 12px;
-}
-
-.chat-composer-row {
-  display: flex;
-  align-items: flex-end;
-  gap: 8px;
-  padding: 10px 12px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
-  background: #0e1520;
-}
-
-.chat-composer {
-  flex: 1 1 auto;
-  min-height: 44px;
-  max-height: 40vh;
-  resize: vertical;
-  padding: 8px 10px;
-  border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: #0b111b;
-  color: #e2e8f0;
-  font: 13px/1.4 system-ui, sans-serif;
-}
-
-.chat-composer:focus {
-  outline: none;
-  border-color: rgba(56, 189, 248, 0.7);
 }

@@ -704,7 +704,6 @@ body.af-no-animations *::after {
 /* Glyph slots that hold an icon rather than a character. They used to hold emoji,
    which cannot inherit the toolbar's colour; the spans now size an SVG, so the box
    needs saying explicitly. */
-.phone-status-icon,
 .theme-qa-badge-icon,
 .agent-badge-icon {
   display: inline-flex;
@@ -712,7 +711,6 @@ body.af-no-animations *::after {
   justify-content: center;
 }
 
-.phone-status-icon svg,
 .theme-qa-badge-icon svg,
 .agent-badge-icon svg,
 .split-pane-pill > svg {
@@ -1874,114 +1872,6 @@ body.af-no-animations *::after {
 @keyframes toastFadeIn {
   from { opacity: 0; transform: translateY(6px); }
   to { opacity: 1; transform: translateY(0); }
-}
-
-/* MOBILE REMOTE OVERLAY & MODAL */
-.mobile-remote-overlay {
-  position: fixed;
-  top: 0;
-  left: 0;
-  width: 100vw;
-  height: 100vh;
-  background: rgba(0, 0, 0, 0.75);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  z-index: 2147483640;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  animation: toastFadeIn 0.2s ease-out;
-}
-
-.mobile-remote-modal {
-  width: 360px;
-  max-width: 90vw;
-  background: #0b1120;
-  border: 1px solid #1e293b;
-  border-radius: 14px;
-  overflow: hidden;
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.8), 0 0 20px rgba(56, 189, 248, 0.2);
-}
-
-.mobile-remote-header {
-  padding: 12px 16px;
-  background: #0f172a;
-  border-bottom: 1px solid #1e293b;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.mobile-remote-body {
-  padding: 16px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-}
-
-.mobile-remote-qr-box {
-  width: 220px;
-  height: 220px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: #ffffff;
-  border: 3px solid rgba(56, 189, 248, 0.5);
-  border-radius: 14px;
-  margin-bottom: 14px;
-  padding: 10px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45), 0 0 15px rgba(56, 189, 248, 0.3);
-}
-
-.mobile-remote-qr-box svg {
-  width: 100%;
-  height: 100%;
-  display: block;
-}
-
-.mobile-remote-urls {
-  width: 100%;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.mobile-url-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  background: #0f172a;
-  border: 1px solid #1e293b;
-  border-radius: 8px;
-  padding: 6px 10px;
-  font-size: 11.5px;
-  color: #38bdf8;
-  gap: 8px;
-}
-
-.mobile-url-text {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-family: 'JetBrains Mono', Consolas, monospace;
-}
-
-.btn-copy-url {
-  background: #1e293b;
-  border: 1px solid #334155;
-  color: #cbd5e1;
-  border-radius: 4px;
-  padding: 3px 8px;
-  font-size: 11px;
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: all 0.12s;
-}
-
-.btn-copy-url:hover {
-  background: #38bdf8;
-  color: #000;
-  border-color: #38bdf8;
 }
 
 /* PROMPT MODAL OVERLAY */
@@ -3879,138 +3769,6 @@ body.af-no-animations *::after {
 }
 
 
-/* Real iPhone Hardware Status Badge */
-.btn-phone-status {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  padding: 0 8px;
-  border-radius: var(--tb-r);
-  font-size: 12px;
-  font-weight: 600;
-  background: rgba(34, 197, 94, 0.12);
-  border: 1px solid rgba(34, 197, 94, 0.35);
-  color: #4ade80;
-  cursor: pointer;
-  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
-  width: auto !important;
-  height: var(--tb-h);
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-.btn-phone-status:hover {
-  background: rgba(34, 197, 94, 0.22);
-  border-color: #4ade80;
-}
-.btn-phone-status.phone-offline {
-  background: rgba(148, 163, 184, 0.1);
-  border-color: rgba(148, 163, 184, 0.25);
-  color: #94a3b8;
-}
-.btn-phone-status.phone-wda-offline {
-  background: rgba(234, 179, 8, 0.12);
-  border-color: rgba(234, 179, 8, 0.35);
-  color: #facc15;
-}
-.phone-status-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: #22c55e;
-  box-shadow: 0 0 6px rgba(34, 197, 94, 0.7);
-  display: inline-block;
-}
-.btn-phone-status.phone-offline .phone-status-dot {
-  background: #64748b;
-  box-shadow: none;
-}
-.btn-phone-status.phone-wda-offline .phone-status-dot {
-  background: #eab308;
-  box-shadow: 0 0 6px rgba(234, 179, 8, 0.6);
-}
-.phone-status-icon {
-  font-size: 12px;
-  line-height: 1;
-}
-.phone-status-text {
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  letter-spacing: 0.2px;
-}
-
-/* Real iPhone Phone Status Modal */
-.phone-status-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 2147483647;
-  background: rgba(0, 0, 0, 0.75);
-  backdrop-filter: blur(8px);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-.phone-status-modal {
-  width: min(520px, 92vw);
-  max-height: 85vh;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  background: #18191e;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  border-radius: 10px;
-  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.7);
-  color: #e2e8f0;
-}
-.phone-status-modal-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 12px 16px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
-  flex-shrink: 0;
-}
-.phone-status-modal-body {
-  padding: 18px 20px;
-  line-height: 1.55;
-  font-size: 13px;
-  overflow-y: auto;
-}
-.btn-phone-modal-action {
-  background: rgba(255, 255, 255, 0.08);
-  border: 1px solid rgba(255, 255, 255, 0.15);
-  color: #e2e8f0;
-  border-radius: 5px;
-  padding: 3px 9px;
-  font-size: 11px;
-  cursor: pointer;
-  transition: all 0.15s ease;
-}
-.btn-phone-modal-action:hover {
-  background: rgba(255, 255, 255, 0.15);
-  border-color: #38bdf8;
-  color: #38bdf8;
-}
-.phone-card-row {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 8px 0;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-}
-.phone-card-row:last-child {
-  border-bottom: none;
-}
-.phone-card-label {
-  color: #94a3b8;
-  font-size: 12px;
-}
-.phone-card-value {
-  font-weight: 500;
-  color: #f1f5f9;
-  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
-  font-size: 12px;
-}
-
 /* ---------------------------------------------------------------------------
    Narrow-width ladder
 
@@ -4044,7 +3802,6 @@ body.af-no-animations *::after {
     display: none;
   }
   /* The icon and its dot still carry the state; the title carries the words. */
-  .btn-phone-status .phone-status-text,
   .btn-theme-qa .theme-qa-badge-text {
     display: none;
   }
