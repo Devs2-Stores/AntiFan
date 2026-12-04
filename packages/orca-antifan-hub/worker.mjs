@@ -452,7 +452,32 @@ async function fetchHostContext(orca) {
     listOrcaWorkspaces(orca),
     listOrcaProjects(orca),
   ]);
-  return { workspaces, projects };
+  return { workspaces: visibleWorkspaces(workspaces, projects), projects };
+}
+
+/**
+ * Orca keeps a hidden project's workspaces in `workspace.list` after Remove Project; only
+ * `project.list` marks it `hidden`. Mirror the sidebar the owner sees: drop those rows, so a
+ * removed project never comes back on the next sync or reconcile.
+ */
+function visibleWorkspaces(workspaces, projects) {
+  const rows = Array.isArray(projects) ? projects : [];
+  // Older hosts expose no project.list; without it there is nothing to filter against.
+  if (rows.length === 0) return workspaces;
+  const known = new Map(rows.map((project) => [String(project?.id ?? ''), project]));
+  const hiddenKeys = rows
+    .filter((project) => project?.hidden === true)
+    .map((project) => normalizePathKey(project.path))
+    .filter((key) => key.length > 0);
+  const kept = new Set(rows.filter((project) => project?.hidden !== true).map((project) => String(project?.id ?? '')));
+  return (Array.isArray(workspaces) ? workspaces : []).filter((workspace) => {
+    const projectId = String(workspace?.projectId ?? '');
+    // A workspace whose project Orca does not list (or lists as hidden) is one the owner
+    // removed from the sidebar; workspace.list keeps returning it, so drop it here.
+    if (projectId.length === 0 || !known.has(projectId) || !kept.has(projectId)) return false;
+    const key = normalizePathKey(workspace?.path ?? workspace?.rootPath);
+    return !hiddenKeys.some((hiddenKey) => isInsidePath(key, hiddenKey));
+  });
 }
 
 async function syncOpenWorkspaces(orca) {
@@ -501,6 +526,7 @@ function collectOrcaPathKeys(context) {
     add(ws?.worktreePath);
   }
   for (const project of context.projects) {
+    if (project?.hidden === true) continue;
     add(project?.path);
     add(project?.rootPath);
     add(project?.folder);

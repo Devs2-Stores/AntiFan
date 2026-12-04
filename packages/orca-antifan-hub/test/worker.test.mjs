@@ -749,6 +749,46 @@ test('orca-plugin.json declares workspace:read, antifan-hub.openTab command, and
   assert.equal(manifest.contributes?.statusBarItems, undefined);
 });
 
+test('hidden and unowned Orca projects are never registered', async (t) => {
+  const writes = [];
+  const server = await startMockRegistryServer((req, res) => {
+    if (req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ projects: [] }));
+      return;
+    }
+    writes.push(req.jsonBody ?? {});
+    res.writeHead(201, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ projectId: 'p1', workspaceId: 'ws-live' }));
+  });
+  const prevPort = process.env[REGISTRY_PORT_ENV];
+  process.env[REGISTRY_PORT_ENV] = String(server.port);
+  t.after(async () => {
+    await deactivate();
+    if (prevPort === undefined) delete process.env[REGISTRY_PORT_ENV];
+    else process.env[REGISTRY_PORT_ENV] = prevPort;
+    await server.close();
+  });
+
+  const host = createMockOrca({
+    workspaces: [
+      { id: 'ws-live', kind: 'worktree', name: 'live', path: 'E:/Work/fake-orca/live', projectId: 'p1', hostId: 'local' },
+      { id: 'ws-hidden', kind: 'worktree', name: 'hidden', path: 'E:/Work/fake-orca/hidden', projectId: 'p2', hostId: 'local' },
+      { id: 'ws-orphan', kind: 'folder', name: 'orphan', path: 'E:/Work/fake-orca/orphan', hostId: 'local' },
+    ],
+    projects: [
+      { id: 'p1', name: 'Live', path: 'E:/Work/fake-orca/live' },
+      { id: 'p2', name: 'Hidden', path: 'E:/Work/fake-orca/hidden', hidden: true },
+    ],
+    supportsProjectList: true,
+  });
+  await activate(host.orca);
+  await whenActivationSettled();
+
+  const paths = writes.map((body) => String(body.path ?? '').toLowerCase());
+  assert.deepEqual(paths, ['e:/work/fake-orca/live']);
+});
+
 test('reconcile drops registry projects Orca no longer lists and keeps live ones', async (t) => {
   const requests = [];
   const projects = [

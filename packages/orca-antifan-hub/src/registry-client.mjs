@@ -3,7 +3,9 @@ import * as http from 'node:http';
 export const REGISTRY_HOST = '127.0.0.1';
 export const DEFAULT_REGISTRY_PORT = 20150;
 export const REGISTRY_PORT_ENV = 'ANTIFAN_REGISTRY_PORT';
-export const DEFAULT_TIMEOUT_MS = 3000;
+// AntiFan's main thread can stall for seconds while the app rebuilds a tab inventory;
+// a 3s socket timeout turned every such stall into a failed registration.
+export const DEFAULT_TIMEOUT_MS = 15000;
 
 const VALID_ROLES = new Set(['project', 'worker']);
 
