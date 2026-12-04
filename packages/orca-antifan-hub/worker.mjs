@@ -7,6 +7,7 @@ import {
   registerProject,
   resolveRegistryPort,
   unregisterProject,
+  unregisterWorkspace,
 } from './src/registry-client.mjs';
 
 export {
@@ -17,15 +18,19 @@ export {
   registerProject,
   resolveRegistryPort,
   unregisterProject,
+  unregisterWorkspace,
 };
 
 const WSL_PATH_RE = /^(?:\\\\|\/\/)wsl(?:\.localhost|\$)[\\/]/i;
 const WINDOWS_DRIVE_OR_UNC_RE = /^(?:[A-Za-z]:[\\/]|\\\\)/;
+const ORCA_WORKTREE_PATH_RE = /[\\/]orca[\\/]workspaces[\\/]([^\\/]+)[\\/]([^\\/]+)[\\/]*$/i;
 
 const disposables = [];
 const registeredByPath = new Map();
 const pathByWorkspaceId = new Map();
 const inFlightByPath = new Map();
+const orphanLoggedPaths = new Set();
+let intakeOfflineLogged = false;
 
 function readTrimmed(value) {
   return typeof value === 'string' ? value.trim() : '';
@@ -77,6 +82,21 @@ export function deriveWorkspaceName(name, rawPath) {
   return base.length > 0 ? base : 'workspace';
 }
 
+export function extractOrcaWorktreeFolder(rawPath) {
+  const trimmed = readTrimmed(rawPath);
+  if (trimmed.length === 0) return null;
+  const match = ORCA_WORKTREE_PATH_RE.exec(trimmed);
+  if (!match) return null;
+  const projectFolder = readTrimmed(match[1]);
+  const worktreeName = readTrimmed(match[2]);
+  if (projectFolder.length === 0 || worktreeName.length === 0) return null;
+  return { projectFolder, worktreeName };
+}
+
+function isUnderOrcaWorkspaces(rawPath) {
+  return extractOrcaWorktreeFolder(rawPath) !== null;
+}
+
 function collectWorkspaceIds(record) {
   const ids = [];
   for (const candidate of [record?.id, record?.workspaceId, record?.workspaceListId]) {
@@ -102,7 +122,143 @@ function resolveOrchestrationRunId(record) {
   return fromEnv.length > 0 ? fromEnv : undefined;
 }
 
-async function registerWorkspaceRecord(orca, record) {
+function findDirectParentId(record) {
+  const candidates = [
+    record?.parentId,
+    record?.parentWorkspaceId,
+    record?.parentWorktreeId,
+    record?.worktree?.parentId,
+    record?.lineage?.parentWorktreeId,
+  ];
+  for (const candidate of candidates) {
+    const trimmed = readTrimmed(candidate);
+    if (trimmed.length > 0) return trimmed;
+  }
+  return '';
+}
+
+function findMatchingParentCandidate(candidates, projectFolder, normalizedSelf) {
+  const folderKey = projectFolder.toLowerCase();
+  for (const candidate of candidates) {
+    if (!isLocalWorkspace(candidate)) continue;
+    const candidatePath = readTrimmed(candidate.path);
+    if (normalizeWorkspacePath(candidatePath) === normalizedSelf) continue;
+    if (isUnderOrcaWorkspaces(candidatePath)) continue;
+
+    const names = [
+      readTrimmed(candidate.name),
+      readTrimmed(candidate.project),
+      deriveWorkspaceName('', candidatePath),
+    ];
+    if (names.some((n) => n.length > 0 && n.toLowerCase() === folderKey)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+export function resolveWorkspaceParent(record, context = {}) {
+  const workspaces = Array.isArray(context.workspaces) ? context.workspaces : [];
+  const projects = Array.isArray(context.projects) ? context.projects : [];
+  const rawPath = readTrimmed(record?.path);
+  const normalizedSelf = normalizeWorkspacePath(rawPath);
+
+  if (record?.kind === 'folder') {
+    return { role: 'project', parentPath: null, source: 'kind-folder', orphan: false };
+  }
+
+  // Tier 1: Direct parent link field if exposed by Orca host.
+  const directParentId = findDirectParentId(record);
+  if (directParentId.length > 0) {
+    const parentWs = workspaces.find((item) => collectWorkspaceIds(item).includes(directParentId));
+    if (parentWs && isLocalWorkspace(parentWs)) {
+      const parentPath = readTrimmed(parentWs.path);
+      if (normalizeWorkspacePath(parentPath) !== normalizedSelf) {
+        return { role: 'worker', parentPath, source: 'parent-field', orphan: false };
+      }
+    }
+  }
+
+  // Tier 2: Match project.list via projectId or project name (Host API 1.7+).
+  const recordProjectId = readTrimmed(record?.projectId);
+  const recordProjectName = readTrimmed(record?.project);
+  if (recordProjectId.length > 0 || recordProjectName.length > 0) {
+    const matchedProject =
+      projects.find((p) => recordProjectId.length > 0 && readTrimmed(p?.id) === recordProjectId) ??
+      projects.find(
+        (p) =>
+          recordProjectName.length > 0 &&
+          readTrimmed(p?.name).toLowerCase() === recordProjectName.toLowerCase(),
+      );
+    if (matchedProject && isLocalWorkspace(matchedProject)) {
+      const projectPath = readTrimmed(matchedProject.path);
+      if (normalizeWorkspacePath(projectPath) === normalizedSelf) {
+        return { role: 'project', parentPath: null, source: 'project-root', orphan: false };
+      }
+      return { role: 'worker', parentPath: projectPath, source: 'project-list', orphan: false };
+    }
+  }
+
+  // Tier 3: Sibling parent in workspace.list sharing projectId or project name.
+  if (recordProjectId.length > 0 || recordProjectName.length > 0) {
+    const siblingParent = workspaces.find((w) => {
+      if (!isLocalWorkspace(w)) return false;
+      const wPath = readTrimmed(w.path);
+      if (normalizeWorkspacePath(wPath) === normalizedSelf) return false;
+      if (isUnderOrcaWorkspaces(wPath)) return false;
+      if (recordProjectId.length > 0 && readTrimmed(w.projectId) === recordProjectId) return true;
+      return (
+        recordProjectName.length > 0 &&
+        readTrimmed(w.project).toLowerCase() === recordProjectName.toLowerCase()
+      );
+    });
+    if (siblingParent) {
+      return {
+        role: 'worker',
+        parentPath: readTrimmed(siblingParent.path),
+        source: 'sibling-project',
+        orphan: false,
+      };
+    }
+  }
+
+  // Tier 4: Path convention fallback (<...>/orca/workspaces/<ProjectFolder>/<name>).
+  const parsedWorktree = extractOrcaWorktreeFolder(rawPath);
+  if (parsedWorktree) {
+    const parentCandidate =
+      findMatchingParentCandidate(projects, parsedWorktree.projectFolder, normalizedSelf) ??
+      findMatchingParentCandidate(workspaces, parsedWorktree.projectFolder, normalizedSelf);
+    if (parentCandidate) {
+      return {
+        role: 'worker',
+        parentPath: readTrimmed(parentCandidate.path),
+        source: 'path-fallback',
+        orphan: false,
+      };
+    }
+    return { role: 'worker', parentPath: null, source: 'orphan', orphan: true };
+  }
+
+  if (record?.isMainWorktree === false) {
+    return { role: 'worker', parentPath: null, source: 'orphan', orphan: true };
+  }
+
+  return { role: 'project', parentPath: null, source: 'standalone', orphan: false };
+}
+
+function logIntakeFailure(orca, actionLabel, targetLabel, res) {
+  if (res.status === 0) {
+    if (!intakeOfflineLogged) {
+      intakeOfflineLogged = true;
+      safeLog(orca, `${actionLabel} offline (${res.error ?? 'intake unreachable'})`);
+    }
+    return;
+  }
+  intakeOfflineLogged = false;
+  safeLog(orca, `${actionLabel} failed for '${targetLabel}': ${res.error ?? `status ${res.status}`}`);
+}
+
+async function registerWorkspaceRecord(orca, record, context = {}) {
   if (!isLocalWorkspace(record)) return null;
 
   const rawPath = readTrimmed(record.path);
@@ -125,6 +281,18 @@ async function registerWorkspaceRecord(orca, record) {
     return settled;
   }
 
+  const resolution = resolveWorkspaceParent(record, context);
+  if (resolution.orphan && !orphanLoggedPaths.has(normalizedPath)) {
+    orphanLoggedPaths.add(normalizedPath);
+    safeLog(orca, `orphan-worktree ${rawPath}`);
+  }
+
+  const parentNormalized = resolution.parentPath
+    ? normalizeWorkspacePath(resolution.parentPath)
+    : '';
+  const parentTracked = parentNormalized ? registeredByPath.get(parentNormalized) : undefined;
+  const parentProjectId = parentTracked?.projectId ?? undefined;
+
   const name = deriveWorkspaceName(record.name ?? record.displayName, rawPath);
   const orchestrationRunId = resolveOrchestrationRunId(record);
 
@@ -133,16 +301,36 @@ async function registerWorkspaceRecord(orca, record) {
       const res = await registerProject({
         name,
         path: rawPath,
+        role: resolution.role,
+        ...(resolution.parentPath ? { parentPath: resolution.parentPath } : {}),
+        ...(parentProjectId ? { parentProjectId } : {}),
         ...(orchestrationRunId ? { orchestrationRunId } : {}),
       });
       if (!res.ok) {
-        safeLog(orca, `registerProject failed for '${rawPath}': ${res.error ?? `status ${res.status}`}`);
+        logIntakeFailure(orca, 'registerProject', rawPath, res);
         return null;
       }
 
-      const registryId = res.id ?? ids[0] ?? name;
+      intakeOfflineLogged = false;
+      let storedProjectId = null;
+      let storedWorkspaceId = null;
+      if (resolution.role === 'worker') {
+        storedProjectId = res.projectId ?? parentProjectId ?? null;
+        storedWorkspaceId =
+          res.workspaceId ??
+          (res.id && res.id !== storedProjectId ? res.id : null) ??
+          ids[0] ??
+          null;
+      } else {
+        storedProjectId = res.projectId ?? res.id ?? ids[0] ?? name;
+        storedWorkspaceId = res.workspaceId ?? null;
+      }
+
       const entry = {
-        registryId,
+        role: resolution.role,
+        projectId: storedProjectId,
+        workspaceId: storedWorkspaceId,
+        parentPath: resolution.parentPath,
         workspaceIds: new Set(ids),
         path: rawPath,
         name,
@@ -151,7 +339,10 @@ async function registerWorkspaceRecord(orca, record) {
       indexWorkspaceIds(normalizedPath, entry, ids);
       return entry;
     } catch (err) {
-      safeLog(orca, `registerProject error for '${rawPath}': ${err instanceof Error ? err.message : String(err)}`);
+      safeLog(
+        orca,
+        `registerProject error for '${rawPath}': ${err instanceof Error ? err.message : String(err)}`,
+      );
       return null;
     } finally {
       inFlightByPath.delete(normalizedPath);
@@ -176,6 +367,41 @@ function removeTrackedRecord(normalizedPath, tracked, extraIds) {
   }
 }
 
+async function unregisterTrackedEntry(orca, tracked, fallbackId = '') {
+  const isWorker = tracked?.role === 'worker' && tracked?.projectId && tracked?.workspaceId;
+  try {
+    if (isWorker) {
+      const res = await unregisterWorkspace(tracked.projectId, tracked.workspaceId);
+      if (res.ok) {
+        intakeOfflineLogged = false;
+      } else if (!res.notFound) {
+        logIntakeFailure(
+          orca,
+          'unregisterWorkspace',
+          `${tracked.projectId}/${tracked.workspaceId}`,
+          res,
+        );
+      }
+      return;
+    }
+
+    const targetProjectId = readTrimmed(tracked?.projectId) || readTrimmed(fallbackId);
+    if (targetProjectId.length === 0) return;
+
+    const res = await unregisterProject(targetProjectId);
+    if (res.ok) {
+      intakeOfflineLogged = false;
+    } else if (!res.notFound) {
+      logIntakeFailure(orca, 'unregisterProject', targetProjectId, res);
+    }
+  } catch (err) {
+    safeLog(
+      orca,
+      `unregister error: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
 async function unregisterWorkspaceEvent(orca, event) {
   const ids = collectWorkspaceIds(event);
   let normalizedPath = normalizeWorkspacePath(event?.path);
@@ -190,19 +416,8 @@ async function unregisterWorkspaceEvent(orca, event) {
   }
 
   const tracked = normalizedPath.length > 0 ? registeredByPath.get(normalizedPath) : undefined;
-  const targetId = tracked?.registryId ?? ids[0] ?? '';
   removeTrackedRecord(normalizedPath, tracked, ids);
-
-  if (targetId.length === 0) return;
-
-  try {
-    const res = await unregisterProject(targetId);
-    if (!res.ok && !res.notFound) {
-      safeLog(orca, `unregisterProject failed for '${targetId}': ${res.error ?? `status ${res.status}`}`);
-    }
-  } catch (err) {
-    safeLog(orca, `unregisterProject error for '${targetId}': ${err instanceof Error ? err.message : String(err)}`);
-  }
+  await unregisterTrackedEntry(orca, tracked, ids[0] ?? '');
 }
 
 async function listOrcaWorkspaces(orca) {
@@ -216,10 +431,44 @@ async function listOrcaWorkspaces(orca) {
   }
 }
 
+async function listOrcaProjects(orca) {
+  if (!orca?.host?.has?.('project.list')) return [];
+  try {
+    const result = await orca.host.call('project.list');
+    return Array.isArray(result?.projects) ? result.projects : [];
+  } catch (err) {
+    safeLog(orca, `project.list failed: ${err instanceof Error ? err.message : String(err)}`);
+    return [];
+  }
+}
+
+async function fetchHostContext(orca) {
+  const [workspaces, projects] = await Promise.all([
+    listOrcaWorkspaces(orca),
+    listOrcaProjects(orca),
+  ]);
+  return { workspaces, projects };
+}
+
 async function syncOpenWorkspaces(orca) {
-  const workspaces = await listOrcaWorkspaces(orca);
-  for (const ws of workspaces) {
-    await registerWorkspaceRecord(orca, ws);
+  const context = await fetchHostContext(orca);
+  const projectRecords = [];
+  const workerRecords = [];
+
+  for (const ws of context.workspaces) {
+    const resolution = resolveWorkspaceParent(ws, context);
+    if (resolution.role === 'worker') {
+      workerRecords.push(ws);
+    } else {
+      projectRecords.push(ws);
+    }
+  }
+
+  for (const ws of projectRecords) {
+    await registerWorkspaceRecord(orca, ws, context);
+  }
+  for (const ws of workerRecords) {
+    await registerWorkspaceRecord(orca, ws, context);
   }
 }
 
@@ -229,14 +478,18 @@ async function handleWorkspaceChanged(orca, event) {
   if (pathByWorkspaceId.has(workspaceId)) return;
 
   const displayName = readTrimmed(event?.context?.displayName);
-  const workspaces = await listOrcaWorkspaces(orca);
-  const match = workspaces.find((item) => readTrimmed(item?.id) === workspaceId);
+  const context = await fetchHostContext(orca);
+  const match = context.workspaces.find((item) => readTrimmed(item?.id) === workspaceId);
   if (!match) return;
 
-  await registerWorkspaceRecord(orca, {
-    ...match,
-    name: displayName || match.name,
-  });
+  await registerWorkspaceRecord(
+    orca,
+    {
+      ...match,
+      name: displayName || match.name,
+    },
+    context,
+  );
 }
 
 function disposeListeners() {
@@ -254,6 +507,8 @@ function clearTrackedState() {
   registeredByPath.clear();
   pathByWorkspaceId.clear();
   inFlightByPath.clear();
+  orphanLoggedPaths.clear();
+  intakeOfflineLogged = false;
 }
 
 export default async function activate(orca) {
@@ -262,13 +517,23 @@ export default async function activate(orca) {
 
   disposables.push(
     orca.events.on('workspace.created', async (event) => {
-      await registerWorkspaceRecord(orca, {
-        id: event?.workspaceListId ?? event?.workspaceId,
-        workspaceId: event?.workspaceId,
-        workspaceListId: event?.workspaceListId,
-        path: event?.path,
-        hostId: 'local',
-      });
+      const context = await fetchHostContext(orca);
+      const eventIds = collectWorkspaceIds(event);
+      const fromList = context.workspaces.find((item) =>
+        collectWorkspaceIds(item).some((id) => eventIds.includes(id)),
+      );
+      await registerWorkspaceRecord(
+        orca,
+        fromList ?? {
+          id: event?.workspaceListId ?? event?.workspaceId,
+          workspaceId: event?.workspaceId,
+          workspaceListId: event?.workspaceListId,
+          kind: event?.kind,
+          path: event?.path,
+          hostId: 'local',
+        },
+        context,
+      );
     }),
   );
 
@@ -293,5 +558,14 @@ export async function deactivate() {
   clearTrackedState();
 
   if (entries.length === 0) return;
-  await Promise.allSettled(entries.map((entry) => unregisterProject(entry.registryId)));
+
+  const workers = entries.filter((entry) => entry.role === 'worker');
+  const projects = entries.filter((entry) => entry.role !== 'worker');
+
+  if (workers.length > 0) {
+    await Promise.allSettled(workers.map((entry) => unregisterTrackedEntry(null, entry)));
+  }
+  if (projects.length > 0) {
+    await Promise.allSettled(projects.map((entry) => unregisterTrackedEntry(null, entry)));
+  }
 }

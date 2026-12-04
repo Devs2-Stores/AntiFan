@@ -9,10 +9,13 @@ import activate, {
   REGISTRY_PORT_ENV,
   createRegistryClient,
   deactivate,
+  extractOrcaWorktreeFolder,
   isLocalWorkspace,
   registerProject,
   resolveRegistryPort,
+  resolveWorkspaceParent,
   unregisterProject,
+  unregisterWorkspace,
 } from '../worker.mjs';
 
 const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -63,10 +66,9 @@ async function startMockRegistryServer(handler) {
   };
 }
 
-function createMockOrca(workspaces = []) {
+function createMockOrca({ workspaces = [], projects = [], supportsProjectList = true } = {}) {
   const eventHandlers = new Map();
   const logs = [];
-  let listCalls = 0;
 
   const orca = {
     api: { major: 1, minor: 10 },
@@ -83,12 +85,16 @@ function createMockOrca(workspaces = []) {
     },
     host: {
       has(method) {
-        return method === 'workspace.list';
+        if (method === 'workspace.list') return true;
+        if (method === 'project.list') return supportsProjectList;
+        return false;
       },
       async call(method) {
         if (method === 'workspace.list') {
-          listCalls += 1;
           return { workspaces: [...workspaces], truncated: false };
+        }
+        if (method === 'project.list') {
+          return { projects: [...projects], truncated: false };
         }
         throw new Error(`Unexpected host call: ${method}`);
       },
@@ -101,7 +107,6 @@ function createMockOrca(workspaces = []) {
   return {
     orca,
     logs,
-    getListCalls: () => listCalls,
     async emit(name, payload) {
       const fn = eventHandlers.get(name);
       assert.ok(fn, `Missing event handler for ${name}`);
@@ -126,11 +131,16 @@ test('resolveRegistryPort uses default 20150, accepts env override, and rejects 
   assert.throws(() => resolveRegistryPort({}, 0), RangeError);
 });
 
-test('registry client sends POST /projects and DELETE /projects/<id> via ANTIFAN_REGISTRY_PORT', async (t) => {
+test('registry client sends POST /projects with nesting fields and DELETE project/workspace paths', async (t) => {
   const server = await startMockRegistryServer((req, res) => {
     if (req.method === 'POST' && req.url === '/projects') {
+      if (req.jsonBody?.role === 'worker') {
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ projectId: 'proj/parent 1', workspaceId: 'ws/child 1' }));
+        return;
+      }
       res.writeHead(201, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ id: 'proj/alpha 1', name: req.jsonBody?.name }));
+      res.end(JSON.stringify({ id: 'proj/parent 1', name: req.jsonBody?.name }));
       return;
     }
     if (req.method === 'DELETE' && req.url.startsWith('/projects/')) {
@@ -150,43 +160,50 @@ test('registry client sends POST /projects and DELETE /projects/<id> via ANTIFAN
     await server.close();
   });
 
-  const withRunId = await registerProject({
-    name: 'Theme Alpha',
-    path: 'E:/Work/themes/alpha',
+  const parentRes = await registerProject({
+    name: 'AntiFan',
+    path: 'E:/Work/apps/AntiFan',
+    role: 'project',
     orchestrationRunId: 'run-42',
   });
-  assert.equal(withRunId.ok, true);
-  assert.equal(withRunId.status, 201);
-  assert.equal(withRunId.id, 'proj/alpha 1');
+  assert.equal(parentRes.ok, true);
+  assert.equal(parentRes.projectId, 'proj/parent 1');
 
-  const withoutRunId = await registerProject({
-    name: 'Theme Beta',
-    path: 'E:/Work/themes/beta',
+  const workerRes = await registerProject({
+    name: 'w-plugin',
+    path: 'C:/Users/Admin/orca/workspaces/AntiFan/w-plugin',
+    parentPath: 'E:/Work/apps/AntiFan',
+    parentProjectId: 'proj/parent 1',
+    role: 'worker',
   });
-  assert.equal(withoutRunId.ok, true);
+  assert.equal(workerRes.ok, true);
+  assert.equal(workerRes.projectId, 'proj/parent 1');
+  assert.equal(workerRes.workspaceId, 'ws/child 1');
 
-  const del = await unregisterProject('proj/alpha 1');
-  assert.equal(del.ok, true);
-  assert.equal(del.status, 200);
+  const delWs = await unregisterWorkspace('proj/parent 1', 'ws/child 1');
+  assert.equal(delWs.ok, true);
 
-  assert.equal(server.requests.length, 3);
-  assert.equal(server.requests[0].method, 'POST');
-  assert.equal(server.requests[0].url, '/projects');
-  assert.match(String(server.requests[0].headers['content-type']), /application\/json/);
+  const delProj = await unregisterProject('proj/parent 1');
+  assert.equal(delProj.ok, true);
+
+  assert.equal(server.requests.length, 4);
   assert.deepEqual(server.requests[0].jsonBody, {
-    name: 'Theme Alpha',
-    path: 'E:/Work/themes/alpha',
+    name: 'AntiFan',
+    path: 'E:/Work/apps/AntiFan',
+    role: 'project',
     orchestrationRunId: 'run-42',
   });
-
   assert.deepEqual(server.requests[1].jsonBody, {
-    name: 'Theme Beta',
-    path: 'E:/Work/themes/beta',
+    name: 'w-plugin',
+    path: 'C:/Users/Admin/orca/workspaces/AntiFan/w-plugin',
+    parentPath: 'E:/Work/apps/AntiFan',
+    parentProjectId: 'proj/parent 1',
+    role: 'worker',
   });
-  assert.equal('orchestrationRunId' in server.requests[1].jsonBody, false);
-
   assert.equal(server.requests[2].method, 'DELETE');
-  assert.equal(server.requests[2].url, '/projects/proj%2Falpha%201');
+  assert.equal(server.requests[2].url, '/projects/proj%2Fparent%201/workspaces/ws%2Fchild%201');
+  assert.equal(server.requests[3].method, 'DELETE');
+  assert.equal(server.requests[3].url, '/projects/proj%2Fparent%201');
 });
 
 test('registry client handles HTTP errors and connection refusal without throwing', async (t) => {
@@ -209,7 +226,7 @@ test('registry client handles HTTP errors and connection refusal without throwin
   assert.equal(postErr.status, 500);
   assert.equal(postErr.error, 'intake error');
 
-  const del404 = await client.unregisterProject('missing-id');
+  const del404 = await client.unregisterWorkspace('missing-proj', 'missing-ws');
   assert.equal(del404.ok, false);
   assert.equal(del404.status, 404);
   assert.equal(del404.notFound, true);
@@ -221,19 +238,23 @@ test('registry client handles HTTP errors and connection refusal without throwin
   assert.ok(offline.error.length > 0);
 });
 
-test('worker registers open local workspaces, skips remote/WSL, deduplicates, and unregisters on remove and deactivate', async (t) => {
-  let nextSeq = 1;
-  let acceptRequests = true;
+test('worker nests child worktrees via project.list + workspace.list and unregisters worker vs parent correctly', async (t) => {
+  let projSeq = 1;
+  let wsSeq = 1;
   const server = await startMockRegistryServer((req, res) => {
-    if (!acceptRequests) {
-      res.writeHead(503, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'starting' }));
-      return;
-    }
     if (req.method === 'POST' && req.url === '/projects') {
-      const assignedId = `antifan-proj-${nextSeq++}`;
+      if (req.jsonBody?.role === 'worker') {
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            projectId: req.jsonBody.parentProjectId ?? 'af-proj-1',
+            workspaceId: `af-ws-${wsSeq++}`,
+          }),
+        );
+        return;
+      }
       res.writeHead(201, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ id: assignedId }));
+      res.end(JSON.stringify({ projectId: `af-proj-${projSeq++}` }));
       return;
     }
     if (req.method === 'DELETE' && req.url.startsWith('/projects/')) {
@@ -246,96 +267,235 @@ test('worker registers open local workspaces, skips remote/WSL, deduplicates, an
   });
 
   const prevPort = process.env[REGISTRY_PORT_ENV];
-  const prevRunId = process.env.ORCA_ORCHESTRATION_RUN_ID;
   process.env[REGISTRY_PORT_ENV] = String(server.port);
-  process.env.ORCA_ORCHESTRATION_RUN_ID = 'orch-99';
-
   t.after(async () => {
     await deactivate();
     if (prevPort === undefined) delete process.env[REGISTRY_PORT_ENV];
     else process.env[REGISTRY_PORT_ENV] = prevPort;
-    if (prevRunId === undefined) delete process.env.ORCA_ORCHESTRATION_RUN_ID;
-    else process.env.ORCA_ORCHESTRATION_RUN_ID = prevRunId;
     await server.close();
   });
 
-  const initialWorkspaces = [
-    { id: 'ws-local-1', kind: 'folder', name: 'Storefront A', path: 'E:/Work/themes/storefront-a', branch: null, hostId: 'local' },
-    { id: 'ws-ssh-1', kind: 'worktree', name: 'Remote Repo', path: '/srv/repo', branch: 'main', hostId: 'ssh:prod' },
-    { id: 'ws-wsl-1', kind: 'folder', name: 'WSL Repo', path: '\\\\wsl$\\Ubuntu\\home\\dev\\repo', branch: null, hostId: 'local' },
+  const projects = [
+    {
+      id: '89c1dbb0-85aa-4ca8-a334-5e9c87eee0b9',
+      name: 'AntiFan',
+      kind: 'git',
+      hostId: 'local',
+      path: 'E:/Work/apps/AntiFan',
+    },
   ];
 
-  const host = createMockOrca(initialWorkspaces);
+  // Put child worktree first in workspace.list to prove worker orders project before worker.
+  const workspaces = [
+    {
+      id: 'ws-w-plugin',
+      kind: 'worktree',
+      name: 'w-plugin',
+      project: 'AntiFan',
+      projectId: '89c1dbb0-85aa-4ca8-a334-5e9c87eee0b9',
+      path: 'C:/Users/Admin/orca/workspaces/AntiFan/w-plugin',
+      branch: 'Devs2-Stores/w-plugin',
+      hostId: 'local',
+    },
+    {
+      id: 'ws-main',
+      kind: 'worktree',
+      name: 'main',
+      project: 'AntiFan',
+      projectId: '89c1dbb0-85aa-4ca8-a334-5e9c87eee0b9',
+      path: 'E:/Work/apps/AntiFan',
+      branch: 'main',
+      hostId: 'local',
+    },
+    {
+      id: 'ws-ssh-1',
+      kind: 'worktree',
+      name: 'Remote',
+      path: '/srv/repo',
+      branch: 'main',
+      hostId: 'ssh:prod',
+    },
+  ];
+
+  const host = createMockOrca({ workspaces, projects, supportsProjectList: true });
   await activate(host.orca);
 
-  assert.equal(host.hasListener('workspace.created'), true);
-  assert.equal(host.hasListener('workspace.removed'), true);
-  assert.equal(host.hasListener('workspace.changed'), true);
-
-  assert.equal(server.requests.length, 1);
-  assert.deepEqual(server.requests[0].jsonBody, {
-    name: 'Storefront A',
-    path: 'E:/Work/themes/storefront-a',
-    orchestrationRunId: 'orch-99',
-  });
-
-  // Changing focus to an already-registered workspace does not re-POST.
-  await host.emit('workspace.changed', {
-    context: { workspaceId: 'ws-local-1', displayName: 'Storefront A', branch: 'main' },
-  });
-  assert.equal(server.requests.length, 1);
-
-  // Creating a new workspace while intake fails does not cache; later workspace.changed retries.
-  acceptRequests = false;
-  const createdWs = {
-    id: 'ws-local-2',
-    kind: 'worktree',
-    name: 'feature-cart',
-    path: 'E:/Work/themes/storefront-b',
-    branch: 'feat/cart',
-    hostId: 'local',
-  };
-  initialWorkspaces.push(createdWs);
-  await host.emit('workspace.created', {
-    workspaceId: 'ws-local-2',
-    workspaceListId: 'ws-local-2',
-    kind: 'worktree',
-    path: 'E:/Work/themes/storefront-b',
-    branch: 'feat/cart',
-  });
   assert.equal(server.requests.length, 2);
-  assert.ok(host.logs.some((line) => line.includes('registerProject failed')));
+  assert.deepEqual(server.requests[0].jsonBody, {
+    name: 'main',
+    path: 'E:/Work/apps/AntiFan',
+    role: 'project',
+  });
+  assert.deepEqual(server.requests[1].jsonBody, {
+    name: 'w-plugin',
+    path: 'C:/Users/Admin/orca/workspaces/AntiFan/w-plugin',
+    role: 'worker',
+    parentPath: 'E:/Work/apps/AntiFan',
+    parentProjectId: 'af-proj-1',
+  });
 
-  acceptRequests = true;
-  await host.emit('workspace.changed', {
-    context: { workspaceId: 'ws-local-2', displayName: 'Storefront B', branch: 'feat/cart' },
+  // Closing worker calls DELETE /projects/:projectId/workspaces/:workspaceId.
+  await host.emit('workspace.removed', {
+    workspaceId: 'ws-w-plugin',
+    kind: 'worktree',
+    path: 'C:/Users/Admin/orca/workspaces/AntiFan/w-plugin',
   });
   assert.equal(server.requests.length, 3);
-  assert.deepEqual(server.requests[2].jsonBody, {
-    name: 'Storefront B',
-    path: 'E:/Work/themes/storefront-b',
-    orchestrationRunId: 'orch-99',
-  });
+  assert.equal(server.requests[2].method, 'DELETE');
+  assert.equal(server.requests[2].url, '/projects/af-proj-1/workspaces/af-ws-1');
 
-  // Removing ws-local-1 sends DELETE with the id returned by POST /projects (antifan-proj-1).
-  await host.emit('workspace.removed', {
-    workspaceId: 'ws-local-1',
-    workspaceListId: 'ws-local-1',
-    kind: 'folder',
-    path: 'E:/Work/themes/storefront-a',
-  });
+  // Deactivate unregisters the remaining parent project via DELETE /projects/:projectId.
+  await deactivate();
   assert.equal(server.requests.length, 4);
   assert.equal(server.requests[3].method, 'DELETE');
-  assert.equal(server.requests[3].url, '/projects/antifan-proj-1');
+  assert.equal(server.requests[3].url, '/projects/af-proj-1');
+});
 
-  // Deactivate disposes listeners and unregisters remaining tracked workspace (antifan-proj-2).
-  await deactivate();
-  assert.equal(host.hasListener('workspace.created'), false);
-  assert.equal(host.hasListener('workspace.removed'), false);
-  assert.equal(host.hasListener('workspace.changed'), false);
-  assert.equal(server.requests.length, 5);
-  assert.equal(server.requests[4].method, 'DELETE');
-  assert.equal(server.requests[4].url, '/projects/antifan-proj-2');
+test('resolveWorkspaceParent handles direct parent field, path convention fallback, and orphan worktrees', () => {
+  const parentWs = {
+    id: 'ws-root',
+    kind: 'worktree',
+    name: 'main',
+    path: 'E:/Work/apps/AntiFan',
+    hostId: 'local',
+  };
+
+  // Direct parentWorkspaceId field takes precedence when present.
+  const viaField = resolveWorkspaceParent(
+    {
+      id: 'ws-child',
+      kind: 'worktree',
+      name: 'w-mcp',
+      path: 'D:/custom/w-mcp',
+      parentWorkspaceId: 'ws-root',
+      hostId: 'local',
+    },
+    { workspaces: [parentWs], projects: [] },
+  );
+  assert.equal(viaField.role, 'worker');
+  assert.equal(viaField.parentPath, 'E:/Work/apps/AntiFan');
+  assert.equal(viaField.source, 'parent-field');
+
+  // Path convention fallback when project.list and projectId are absent.
+  const viaPath = resolveWorkspaceParent(
+    {
+      id: 'ws-child-2',
+      kind: 'worktree',
+      name: 'w-renderer',
+      path: 'C:/Users/Admin/orca/workspaces/AntiFan/w-renderer',
+      hostId: 'local',
+    },
+    { workspaces: [parentWs], projects: [] },
+  );
+  assert.equal(viaPath.role, 'worker');
+  assert.equal(viaPath.parentPath, 'E:/Work/apps/AntiFan');
+  assert.equal(viaPath.source, 'path-fallback');
+
+  // Orphan worktree under orca/workspaces without matching parent.
+  const orphan = resolveWorkspaceParent(
+    {
+      id: 'ws-orphan',
+      kind: 'worktree',
+      name: 'mystery',
+      path: 'C:/Users/Admin/orca/workspaces/UnregisteredRepo/mystery',
+      hostId: 'local',
+    },
+    { workspaces: [parentWs], projects: [] },
+  );
+  assert.equal(orphan.role, 'worker');
+  assert.equal(orphan.parentPath, null);
+  assert.equal(orphan.orphan, true);
+
+  assert.deepEqual(extractOrcaWorktreeFolder('C:/Users/Admin/orca/workspaces/AntiFan/w-plugin'), {
+    projectFolder: 'AntiFan',
+    worktreeName: 'w-plugin',
+  });
+});
+
+test('worker logs offline intake once, logs orphan-worktree once, and retries when intake starts', async (t) => {
+  // Reserve an ephemeral closed port by opening and immediately closing a server.
+  const tempServer = await startMockRegistryServer((_req, res) => res.end());
+  const port = tempServer.port;
+  await tempServer.close();
+
+  const prevPort = process.env[REGISTRY_PORT_ENV];
+  process.env[REGISTRY_PORT_ENV] = String(port);
+
+  let liveServer = null;
+  t.after(async () => {
+    await deactivate();
+    if (prevPort === undefined) delete process.env[REGISTRY_PORT_ENV];
+    else process.env[REGISTRY_PORT_ENV] = prevPort;
+    if (liveServer) await liveServer.close();
+  });
+
+  const workspaces = [
+    {
+      id: 'ws-orphan-1',
+      kind: 'worktree',
+      name: 'orphan-branch',
+      path: 'C:/Users/Admin/orca/workspaces/MissingRepo/orphan-branch',
+      hostId: 'local',
+    },
+    {
+      id: 'ws-folder-1',
+      kind: 'folder',
+      name: 'Theme One',
+      path: 'E:/Work/themes/theme-one',
+      hostId: 'local',
+    },
+  ];
+
+  const host = createMockOrca({ workspaces, projects: [], supportsProjectList: false });
+  await activate(host.orca);
+
+  const offlineLogsFirst = host.logs.filter((line) => line.includes('registerProject offline'));
+  const orphanLogsFirst = host.logs.filter((line) => line.includes('orphan-worktree'));
+  assert.equal(offlineLogsFirst.length, 1);
+  assert.equal(orphanLogsFirst.length, 1);
+
+  // Another open attempt while still offline does not spam offline or orphan logs.
+  await host.emit('workspace.changed', {
+    context: { workspaceId: 'ws-orphan-1', displayName: 'orphan-branch', branch: 'feat' },
+  });
+  assert.equal(host.logs.filter((line) => line.includes('registerProject offline')).length, 1);
+  assert.equal(host.logs.filter((line) => line.includes('orphan-worktree')).length, 1);
+
+  // Start mock intake on the same port and trigger workspace.changed -> retries and succeeds.
+  const retryRequests = [];
+  liveServer = await new Promise((resolve, reject) => {
+    const srv = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        retryRequests.push({
+          method: req.method,
+          url: req.url,
+          body: raw.trim().length > 0 ? JSON.parse(raw) : null,
+        });
+        if (req.method === 'DELETE') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ projectId: 'proj-retried' }));
+      });
+    });
+    srv.once('error', reject);
+    srv.listen(port, '127.0.0.1', () => resolve({ close: () => new Promise((r) => srv.close(() => r())) }));
+  });
+
+  await host.emit('workspace.changed', {
+    context: { workspaceId: 'ws-folder-1', displayName: 'Theme One', branch: 'main' },
+  });
+  assert.equal(retryRequests.length, 1);
+  assert.deepEqual(retryRequests[0].body, {
+    name: 'Theme One',
+    path: 'E:/Work/themes/theme-one',
+    role: 'project',
+  });
 });
 
 test('isLocalWorkspace filters out remote hosts and WSL paths', () => {
