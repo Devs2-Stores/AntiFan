@@ -2196,6 +2196,9 @@ function handleShellClosed(shell: ProjectWindowShell): void {
   if (closeCoordinator.applicationPhase() === 'open' && !isShuttingDown && !osSessionEnding) {
     updateOpenWindowLedger('user-close', (filePath) => markWindowClosed(filePath, ownerKey(shell.owner)));
     journalProjectShellClosedWithLiveTerminals(shell.owner);
+    // A closed project window stops being one of the reasons a project is LIVE, so every
+    // manager re-reads the inventory instead of pinning a section that is no longer online.
+    broadcastProjectInventoryChanged();
   }
   // Electron fires `closed` before `window-all-closed`, so the keep-alive there never
   // gets its turn: a benchmark run that loses its window — to an incidental close, a

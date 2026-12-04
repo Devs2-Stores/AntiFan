@@ -882,12 +882,20 @@ function isAwakeTabRow(s) {
   return Boolean(s && s.state === 'running' && !s.splitOf);
 }
 
-/** Every manager section a row can land in: a project, or the folder/capsule fallback of a
- *  row Main cannot attribute to a project. All of them move with the awake partition. */
+/**
+ * Every manager section a row can land in: a project, or the folder/capsule fallback of a
+ * row Main cannot attribute to a project. All of them move with the awake partition.
+ *
+ * A LIVE project section with no terminal row is promoted too: its window is what keeps it
+ * reachable now, so it must not vanish into a collapsed folder block just because its last
+ * terminal closed. A section with any row (running or sleeping) keeps the row's rule.
+ */
 function awakeProjectKeys(groups) {
   const keys = new Set();
   for (const g of groups) {
-    if (isDerivedGroupKey(g.key) && g.items.some(isAwakeTabRow)) keys.add(g.key);
+    if (!isDerivedGroupKey(g.key)) continue;
+    if (g.items.some(isAwakeTabRow)) { keys.add(g.key); continue; }
+    if (g.kind === 'project' && g.items.length === 0 && g.projectId && projectStatus.get(g.projectId) === 'LIVE') keys.add(g.key);
   }
   return keys;
 }

@@ -55,12 +55,15 @@ const OTHER = 'parent:*';
 async function loadManager(
   workspaces: Record<string, string> = DEFAULT_WORKSPACES,
   initialState: Record<string, unknown> = {},
+  // A stored project with no live terminal is a closed record unless a test says its window
+  // is what keeps it online: only `LIVE` is promoted above the folder blocks.
+  statuses: Record<string, string> = {},
 ): Promise<StandaloneHarness> {
   const harness = loadStandalone({ initialState: { ...MANAGER_STATE, ...initialState } });
   harness.api.listProjects = async () => ({
     candidates: [],
     stored: Object.entries(workspaces).map(([projectId, workspacePath]) => ({
-      projectId, name: projectId, workspacePath, status: 'LIVE', color: '', starred: false,
+      projectId, name: projectId, workspacePath, status: statuses[projectId] || 'DEAD', color: '', starred: false,
     })),
   });
   await flush();
@@ -360,6 +363,20 @@ describe('hub parent-folder blocks', () => {
       ], 'c');
       assert.deepStrictEqual(drawnHeaders(harness), [APPS, 'project:p1', 'project:p2', THEMES, 'project:p3', 'project:p4']);
       assert.strictEqual(parentHeaders(harness).some((h) => h.classList.contains('is-promotion-boundary')), false, 'nothing awake, no rule');
+    });
+
+    it('promotes a LIVE project whose window keeps it even with no terminal row', async () => {
+      const harness = await loadManager(DEFAULT_WORKSPACES, {}, { p2: 'LIVE' });
+      seed(harness, [row('a', 'p1')], 'a');
+      assert.deepStrictEqual(
+        drawnHeaders(harness),
+        ['project:p2', APPS, 'project:p1', THEMES, 'project:p3', 'project:p4'],
+        'the online project is drawn above every block instead of inside the APPS fold',
+      );
+      assert.strictEqual(projectHeader(harness, 'p2').classList.contains('is-awake-promoted'), true);
+      const apps = parentHeaders(harness).find((h) => h.getAttribute('data-parent-key') === APPS);
+      assert.strictEqual(apps?.getAttribute('data-project-count'), '1', 'the promoted project is not counted in its block');
+      assert.ok(projectHeader(harness, 'p2'), 'its section stays in the sidebar with no terminal');
     });
 
     it('keeps a project asleep when its only running row is a pane whose tab is gone', async () => {
