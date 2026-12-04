@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import {
   DEFAULT_REGISTRY_PORT,
@@ -36,6 +37,74 @@ const pathByWorkspaceId = new Map();
 const inFlightByPath = new Map();
 const orphanLoggedPaths = new Set();
 let intakeOfflineLogged = false;
+
+// Ownership persistence: the registry is shared with native AntiFan projects, so reconcile
+// may only delete rows this plugin itself registered. The map is in-memory, but Orca restarts
+// or crashes wipe it while rows survive server-side — persist it so ownership survives restarts.
+// Losing the file leaks stale rows (safe); it must never cause foreign rows to be deleted.
+function ownershipFilePath() {
+  const override = readTrimmedEnv('ANTIFAN_HUB_OWNERSHIP_FILE');
+  if (override.length > 0) return override;
+  return path.join(os.homedir(), '.orca', 'antifan-web-hub-ownership.json');
+}
+
+function readTrimmedEnv(key) {
+  const value = process.env[key];
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function serializeOwnershipEntry(entry) {
+  return {
+    role: entry.role,
+    projectId: entry.projectId,
+    workspaceId: entry.workspaceId,
+    parentPath: entry.parentPath ?? null,
+    workspaceIds: [...(entry.workspaceIds ?? [])],
+    path: entry.path,
+    name: entry.name,
+  };
+}
+
+function persistOwnership() {
+  try {
+    const filePath = ownershipFilePath();
+    const entries = {};
+    for (const [key, entry] of registeredByPath.entries()) {
+      entries[key] = serializeOwnershipEntry(entry);
+    }
+    const body = JSON.stringify({ version: 1, entries });
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const tmpPath = `${filePath}.tmp`;
+    fs.writeFileSync(tmpPath, body, 'utf8');
+    fs.renameSync(tmpPath, filePath);
+  } catch {
+    // Ownership loss only ever leaks stale rows; never fail the plugin over it.
+  }
+}
+
+function loadOwnership() {
+  try {
+    const filePath = ownershipFilePath();
+    if (!fs.existsSync(filePath)) return;
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    const entries = parsed && typeof parsed === 'object' ? parsed.entries : null;
+    if (!entries || typeof entries !== 'object') return;
+    for (const [key, raw] of Object.entries(entries)) {
+      if (!raw || typeof raw !== 'object') continue;
+      registeredByPath.set(key, {
+        role: raw.role,
+        projectId: raw.projectId ?? null,
+        workspaceId: raw.workspaceId ?? null,
+        parentPath: raw.parentPath ?? null,
+        workspaceIds: new Set(Array.isArray(raw.workspaceIds) ? raw.workspaceIds : []),
+        path: raw.path,
+        name: raw.name,
+      });
+    }
+  } catch {
+    // Corrupt or unreadable ownership file: start empty rather than guessing.
+  }
+}
 
 function readTrimmed(value) {
   return typeof value === 'string' ? value.trim() : '';
@@ -341,6 +410,7 @@ async function registerWorkspaceRecord(orca, record, context = {}) {
         name,
       };
       registeredByPath.set(normalizedPath, entry);
+      persistOwnership();
       indexWorkspaceIds(normalizedPath, entry, ids);
       return entry;
     } catch (err) {
@@ -361,6 +431,7 @@ async function registerWorkspaceRecord(orca, record, context = {}) {
 function removeTrackedRecord(normalizedPath, tracked, extraIds) {
   if (normalizedPath && registeredByPath.has(normalizedPath)) {
     registeredByPath.delete(normalizedPath);
+    persistOwnership();
   }
   if (tracked) {
     for (const id of tracked.workspaceIds) {
@@ -565,9 +636,17 @@ async function reconcileRegistry(orca, context = null) {
   }
   if (knownKeys.size === 0) return;
 
+  // The registry is shared with native AntiFan projects (customer stores, app folders,
+  // browser sessions). Reconcile may ONLY delete rows this plugin itself registered —
+  // anything else is foreign state and must survive even when no Orca path matches it.
+  const ownedProjectIds = new Set(
+    [...registeredByPath.values()].map((entry) => entry.projectId).filter(Boolean),
+  );
+
   for (const record of listed.projects) {
     const projectId = readTrimmed(record?.project?.id);
     if (projectId.length === 0) continue;
+    if (!ownedProjectIds.has(projectId)) continue;
     const rootKeys = (Array.isArray(record?.workspaces) ? record.workspaces : [])
       .map((workspace) => normalizePathKey(workspace?.rootPath))
       .filter((key) => key.length > 0);
@@ -733,6 +812,7 @@ function clearTrackedState() {
 export default async function activate(orca) {
   disposeListeners();
   clearTrackedState();
+  loadOwnership();
 
   disposables.push(
     orca.events.on('workspace.created', async (event) => {
@@ -797,6 +877,9 @@ export async function deactivate() {
   disposeListeners();
   const entries = [...registeredByPath.values()];
   clearTrackedState();
+  // Rows are unregistered below, so ownership of them ends here regardless of outcome:
+  // a failed unregister leaks the row (safe) rather than risking foreign-row deletion later.
+  persistOwnership();
 
   if (entries.length === 0) return;
 

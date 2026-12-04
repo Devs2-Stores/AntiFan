@@ -1,8 +1,17 @@
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, test } from 'node:test';
+
+// Tests must never touch the production ownership file (~/.orca/antifan-web-hub-ownership.json):
+// override it process-wide before any test activates the plugin.
+process.env.ANTIFAN_HUB_OWNERSHIP_FILE = path.join(
+  os.tmpdir(),
+  `antifan-hub-test-ownership-${process.pid}.json`,
+);
+fs.rmSync(process.env.ANTIFAN_HUB_OWNERSHIP_FILE, { force: true });
 import { fileURLToPath } from 'node:url';
 import activate, {
   whenActivationSettled,
@@ -789,7 +798,7 @@ test('hidden and unowned Orca projects are never registered', async (t) => {
   assert.deepEqual(paths, ['e:/work/fake-orca/live']);
 });
 
-test('reconcile drops registry projects Orca no longer lists and keeps live ones', async (t) => {
+test('reconcile drops plugin-owned projects Orca no longer lists, keeps live and foreign rows', async (t) => {
   const requests = [];
   const projects = [
     {
@@ -799,6 +808,10 @@ test('reconcile drops registry projects Orca no longer lists and keeps live ones
     {
       project: { id: 'project-stale', name: 'Removed In Orca' },
       workspaces: [{ id: 'ws-stale', projectId: 'project-stale', rootPath: 'E:/Work/fake-orca/removed-project' }],
+    },
+    {
+      project: { id: 'project-foreign', name: 'Native AntiFan Project' },
+      workspaces: [{ id: 'ws-foreign', projectId: 'project-foreign', rootPath: 'E:/Work/customer-store' }],
     },
   ];
   const server = await startMockRegistryServer((req, res) => {
@@ -824,8 +837,31 @@ test('reconcile drops registry projects Orca no longer lists and keeps live ones
 
   const prevPort = process.env[REGISTRY_PORT_ENV];
   process.env[REGISTRY_PORT_ENV] = String(server.port);
+  const ownershipFile = process.env.ANTIFAN_HUB_OWNERSHIP_FILE;
+  // Seed ownership as if a previous plugin run (crashed before deactivate) had registered
+  // project-stale: only rows the plugin itself owns may ever be reconciled away.
+  const staleKey = path.win32.resolve('E:/Work/fake-orca/removed-project').toLowerCase();
+  fs.writeFileSync(
+    ownershipFile,
+    JSON.stringify({
+      version: 1,
+      entries: {
+        [staleKey]: {
+          role: 'project',
+          projectId: 'project-stale',
+          workspaceId: 'ws-stale',
+          parentPath: null,
+          workspaceIds: ['ws-stale'],
+          path: 'E:/Work/fake-orca/removed-project',
+          name: 'Removed In Orca',
+        },
+      },
+    }),
+    'utf8',
+  );
   t.after(async () => {
     await deactivate();
+    fs.rmSync(ownershipFile, { force: true });
     if (prevPort === undefined) delete process.env[REGISTRY_PORT_ENV];
     else process.env[REGISTRY_PORT_ENV] = prevPort;
     await server.close();
@@ -844,4 +880,8 @@ test('reconcile drops registry projects Orca no longer lists and keeps live ones
   const deletes = requests.filter((entry) => entry.method === 'DELETE');
   assert.deepEqual(deletes.map((entry) => entry.url), ['/projects/project-stale']);
   assert.ok(host.logs.some((line) => line.includes('reconciled removed project Removed In Orca')));
+  assert.ok(
+    !deletes.some((entry) => entry.url === '/projects/project-foreign'),
+    'foreign (native AntiFan) project must survive reconcile even with no Orca path match',
+  );
 });
