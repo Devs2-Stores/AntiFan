@@ -1009,7 +1009,16 @@ function buildProjectGroups() {
     const label = stored.name || appearance.name || projectId;
     const color = appearance.color || derivedCategoryColorOf(key);
     if (!categoryOrder.includes(key)) categoryOrder.push(key);
-    const workspaces = (projectWorkerWorkspaces.get(projectId) || []).map((ws) => Object.assign({}, ws));
+    // The project's own root workspace is not a second row: the project header already opens
+    // that Web tab, so only worker worktrees render underneath. Live registry rows list the
+    // root workspace too, which doubled every project and made the sidebar read as noise.
+    const folderNorm = normalizePathForCompare(folderPath);
+    const workspaces = (projectWorkerWorkspaces.get(projectId) || [])
+      .filter((ws) => {
+        const wsNorm = normalizePathForCompare(ws.rootPath);
+        return !(wsNorm && folderNorm && wsNorm === folderNorm);
+      })
+      .map((ws) => Object.assign({}, ws));
     groups.push({
       key,
       kind: 'project',

@@ -1,25 +1,25 @@
 /* Antigravity Desktop — Original Classic VS Code Dark Theme */
 :root {
   color-scheme: dark;
-  --vscode-editor-background: #121316;
+  --vscode-editor-background: #11161f;
   --vscode-editor-foreground: #d1d5db;
-  --vscode-tab-inactiveBackground: #252526;
+  --vscode-tab-inactiveBackground: #151d2c;
   --vscode-tab-inactiveForeground: #969696;
-  --vscode-tab-activeBackground: #1e1e1e;
+  --vscode-tab-activeBackground: #141a24;
   --vscode-tab-activeForeground: #ffffff;
-  --vscode-tab-hoverBackground: #2d2d2d;
-  --vscode-panel-border: #333333;
+  --vscode-tab-hoverBackground: #1c2432;
+  --vscode-panel-border: #263041;
   --vscode-toolbar-hoverBackground: rgba(90, 93, 94, 0.31);
   --vscode-icon-foreground: #c5c5c5;
-  --vscode-input-background: #3c3c3c;
-  --vscode-input-border: #555555;
+  --vscode-input-background: #232c3b;
+  --vscode-input-border: #35415a;
   --vscode-input-foreground: #cccccc;
   --vscode-focusBorder: #0e639c;
-  --vscode-menu-background: #252526;
-  --vscode-menu-border: #454545;
+  --vscode-menu-background: #151d2c;
+  --vscode-menu-border: #35415a;
   --vscode-menu-foreground: #cccccc;
   --vscode-descriptionForeground: #858585;
-  --vscode-disabledForeground: #555555;
+  --vscode-disabledForeground: #35415a;
   --vscode-list-activeSelectionBackground: #04395e;
   --vscode-list-activeSelectionForeground: #ffffff;
   --bookmark-bar-offset: 0px;
@@ -72,7 +72,7 @@ body, html {
 .tab-strip {
   display: flex;
   align-items: flex-end;
-  background: #121316;
+  background: #11161f;
   padding: 4px 8px 0 8px;
   gap: 3px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
@@ -126,7 +126,7 @@ body, html {
   -webkit-text-fill-color: transparent;
 }
 .chat-mode-switch { display:flex; align-items:center; gap:2px; flex:0 0 auto; padding:2px; z-index:100; position:relative; pointer-events:auto; }
-.chat-mode-btn { border:1px solid #4b5563; background:#252526; color:#cbd5e1; border-radius:4px; padding:4px 8px; font-size:11px; cursor:pointer; pointer-events:auto; }
+.chat-mode-btn { border:1px solid #4b5563; background:#151d2c; color:#cbd5e1; border-radius:4px; padding:4px 8px; font-size:11px; cursor:pointer; pointer-events:auto; }
 .chat-mode-btn:hover { background:#334155; color:#fff; }
 .chat-mode-btn.active { background:#0e639c; border-color:#38bdf8; color:#fff; }
 
@@ -203,7 +203,7 @@ body, html {
 }
 
 .tab.active {
-  background: #232529;
+  background: #151d2c;
   color: #ffffff;
   font-weight: 500;
   box-shadow: 0 -1px 4px rgba(0, 0, 0, 0.25);
@@ -682,7 +682,7 @@ body.af-no-animations *::after {
   align-items: center;
   gap: var(--tb-cluster);
   padding: 0 8px;
-  background: #121316;
+  background: #11161f;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   height: 38px;
   flex-shrink: 0;

@@ -399,16 +399,16 @@ button {
   display: none !important;
 }
 
-/* Chromium-first Web mode: the header's restart / animation-toggle / fullscreen icons are
-   terminal-shell controls. The Web window keeps the DOM nodes and keyboard paths, the buttons
-   are only drawn in terminal mode. */
-body.is-web-shown .standalone header .header-actions {
+/* Chromium-first Web mode: the animation toggle and fullscreen icons stay terminal-only; the
+   restart control is shared with the browser window. */
+/* Web mode keeps exactly one header control — the owner's restart/reset button — next to the
+   brand. Hiding every action here removed the only reset affordance from the browser window. */
+body.is-web-shown .standalone header .header-actions > :not(#btnRestartApp) {
   display: none !important;
 }
 
-/* Chromium-first Web mode: the brand stays in the sidebar's first row, but nothing else uses
-   the browser column's top row (strip hidden, header actions hidden), so the dock slot spans
-   both rows and the browser chrome sits flush under the window title bar. */
+/* Chromium-first Web mode: the brand stays in the sidebar's first row, the restart control
+   stays beside it, and the browser chrome sits flush under the window title bar. */
 @media (min-width: 640px) {
   body.is-web-shown .standalone.tabs-sidebar > #terminal {
     grid-row: 1 / span 2;
