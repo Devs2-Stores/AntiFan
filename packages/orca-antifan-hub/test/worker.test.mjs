@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import activate, {
+  whenActivationSettled,
   DEFAULT_REGISTRY_PORT,
   REGISTRY_PORT_ENV,
   createRegistryClient,
@@ -357,6 +358,7 @@ test('worker nests child worktrees via project.list + workspace.list and unregis
 
   const host = createMockOrca({ workspaces, projects, supportsProjectList: true });
   await activate(host.orca);
+  await whenActivationSettled();
 
   const writes = () => server.requests.filter((entry) => entry.method !== 'GET');
   assert.equal(writes().length, 2);
@@ -487,6 +489,7 @@ test('worker logs offline intake once, logs orphan-worktree once, and retries wh
 
   const host = createMockOrca({ workspaces, projects: [], supportsProjectList: false });
   await activate(host.orca);
+  await whenActivationSettled();
 
   const offlineLogsFirst = host.logs.filter((line) => line.includes('registerProject offline'));
   const orphanLogsFirst = host.logs.filter((line) => line.includes('orphan-worktree'));
@@ -677,6 +680,7 @@ test('antifan-hub.openTab resolves focused workspace, opens parent or worker tab
     focusedContext: { workspaceId: 'ws-w-plugin', displayName: 'w-plugin', branch: 'Devs2-Stores/w-plugin' },
   });
   await activate(host.orca);
+  await whenActivationSettled();
   assert.equal(host.hasCommand('antifan-hub.openTab'), true);
   const writes = () => server.requests.filter((entry) => entry.method !== 'GET');
 
@@ -795,6 +799,7 @@ test('reconcile drops registry projects Orca no longer lists and keeps live ones
     supportsProjectList: false,
   });
   await activate(host.orca);
+  await whenActivationSettled();
 
   const deletes = requests.filter((entry) => entry.method === 'DELETE');
   assert.deepEqual(deletes.map((entry) => entry.url), ['/projects/project-stale']);

@@ -3143,7 +3143,7 @@ function startProjectIntake(): void {
     port,
     onChange: (change) => {
       recordLifecycleEvent('project-intake.change', { kind: change.kind });
-      broadcastProjectInventoryChanged();
+      scheduleProjectInventoryBroadcast();
     },
     onOpenTab: (project, workspace) => openWorkspaceWebTab(project, workspace),
     log: (message) => console.warn(`[project-intake] ${message}`),
@@ -3161,6 +3161,21 @@ function startProjectIntake(): void {
 function stopProjectIntake(): void {
   projectIntakeServer?.dispose();
   projectIntakeServer = null;
+}
+
+let projectInventoryBroadcastTimer: NodeJS.Timeout | null = null;
+
+/**
+ * A single Orca sync registers 80+ workspaces back to back. Broadcasting per registration
+ * rebuilt the whole inventory in every renderer and stalled the main thread long enough for
+ * the intake requests themselves to time out, so coalesce bursts into one trailing push.
+ */
+function scheduleProjectInventoryBroadcast(): void {
+  if (projectInventoryBroadcastTimer) return;
+  projectInventoryBroadcastTimer = setTimeout(() => {
+    projectInventoryBroadcastTimer = null;
+    broadcastProjectInventoryChanged();
+  }, 250);
 }
 
 function broadcastProjectInventoryChanged(): void {

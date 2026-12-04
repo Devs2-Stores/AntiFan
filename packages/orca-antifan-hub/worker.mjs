@@ -749,9 +749,21 @@ export default async function activate(orca) {
     );
   }
 
-  await syncOpenWorkspaces(orca);
-  await reconcileRegistry(orca);
   startReconcileTimer(orca);
+  // Never block plugin readiness on a full Orca sync: 100+ workspaces exceed the host's
+  // readiness budget. Tests await activationSettled() instead of the promise racing them.
+  activationSettled = (async () => {
+    await syncOpenWorkspaces(orca);
+    await reconcileRegistry(orca);
+  })().catch((err) => {
+    console.warn('[antifan-hub] initial sync failed:', err instanceof Error ? err.message : String(err));
+  });
+  await Promise.race([activationSettled, new Promise((resolve) => setTimeout(resolve, 1500))]);
+}
+
+let activationSettled = Promise.resolve();
+export function whenActivationSettled() {
+  return activationSettled;
 }
 
 export async function deactivate() {
