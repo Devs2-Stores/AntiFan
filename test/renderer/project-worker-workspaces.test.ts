@@ -215,9 +215,19 @@ describe('worker workspace nesting under parent project', () => {
       workspaceRows(harness, 'antifan').map((r) => r.querySelector('[data-role="workspace-label"]')?.textContent),
       ['w-plugin'],
     );
+    assert.strictEqual(topHeaders(harness)[0]!.classList.contains('is-parent-collapsed'), false);
+    assert.strictEqual(workspaceContainer(harness, 'antifan')?.classList.contains('is-parent-collapsed'), false);
 
     harness.assign("setTabSearchQuery('')");
     const parentBlock = harness.tabsRoot.querySelector('.terminal-tab-parent-header[data-parent-key="parent:e:\\work\\apps"]')!;
+    assert.strictEqual(topHeaders(harness)[0]!.classList.contains('is-parent-collapsed'), true);
+    assert.strictEqual(workspaceContainer(harness, 'antifan')?.classList.contains('is-parent-collapsed'), true);
+
+    parentBlock.dispatch('click');
+    await flush();
+    assert.strictEqual(topHeaders(harness)[0]!.classList.contains('is-parent-collapsed'), false);
+    assert.strictEqual(workspaceContainer(harness, 'antifan')?.classList.contains('is-parent-collapsed'), false);
+
     parentBlock.dispatch('click');
     await flush();
     assert.strictEqual(topHeaders(harness)[0]!.classList.contains('is-parent-collapsed'), true);

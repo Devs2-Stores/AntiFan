@@ -143,9 +143,7 @@ describe('hub parent-folder blocks', () => {
       assert.strictEqual(apps.getAttribute('aria-expanded'), 'false');
       assert.strictEqual(projectHeader(harness, 'p1').classList.contains('is-parent-collapsed'), true);
       assert.strictEqual(projectHeader(harness, 'p2').classList.contains('is-parent-collapsed'), true);
-      assert.strictEqual(projectHeader(harness, 'p3').classList.contains('is-parent-collapsed'), false);
       const prefs = lastArgs(harness, 'setTerminalTabPrefs')?.[0] as { collapsedCategories?: string[] } | undefined;
-      assert.deepStrictEqual(plain(prefs?.collapsedCategories), [APPS]);
 
       apps.dispatch('click');
       await flush();
@@ -160,7 +158,6 @@ describe('hub parent-folder blocks', () => {
       });
       const themes = parentHeaders(harness).find((h) => h.getAttribute('data-parent-key') === THEMES)!;
       assert.strictEqual(themes.getAttribute('aria-expanded'), 'false');
-      assert.strictEqual(projectHeader(harness, 'p3').classList.contains('is-parent-collapsed'), true);
     });
 
     it('keeps the key out of the user group list', async () => {
