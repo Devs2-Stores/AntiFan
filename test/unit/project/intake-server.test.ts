@@ -228,7 +228,7 @@ describe('intake server hardening', () => {
       assert.equal(result.affiliationCleared, 1);
       assert.deepEqual(result.affiliationKept, [stale.project.id]);
       assert.deepEqual([...pruned].sort(), [junk.project.id, stale.project.id].sort());
-      assert.deepEqual(server.list().map((row) => row.project.id).filter((id) => id !== CONTROL_PLANE_DEFAULT_PROJECT_ID), [keep.project.id]);
+      assert.deepEqual(server.list().map((row) => row.project.id), [keep.project.id]);
       assert.equal(registry.getProject(CONTROL_PLANE_DEFAULT_PROJECT_ID).state, 'open', 'prune never closes the control-plane identity');
 
       const again = server.pruneProjects([keep.project.id]);
@@ -243,6 +243,32 @@ describe('intake server hardening', () => {
       } finally {
         server.dispose();
       }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('prune never closes a project that still owns a live Web hub', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-intake-busy-'));
+    try {
+      const registry = new ProjectRegistry();
+      let busyId = '';
+      const server = new ProjectIntakeServer({
+        registry,
+        dataRoot: path.join(tmpDir, 'data'),
+        port: 0,
+        isProjectBusy: (projectId) => projectId === busyId,
+      });
+      const busyPath = path.join(tmpDir, 'busy');
+      const idlePath = path.join(tmpDir, 'idle');
+      fs.mkdirSync(busyPath);
+      fs.mkdirSync(idlePath);
+      const busy = server.openProject({ name: 'Busy', path: busyPath });
+      busyId = busy.project.id;
+      const idle = server.openProject({ name: 'Idle', path: idlePath });
+      const result = server.pruneProjects([]);
+      assert.deepEqual(result.closed, [idle.project.id]);
+      assert.equal(registry.getProject(busy.project.id).state, 'open');
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

@@ -3178,6 +3178,8 @@ function startProjectIntake(): void {
     },
     onOpenTab: (project, workspace) => openWorkspaceWebTab(project, workspace),
     onProjectPruned: (projectId, workspacePaths) => clearCapsuleAffiliationForProject(projectId, workspacePaths),
+    isProjectBusy: (projectId) => Boolean(liveShellFor(ownerKey({ kind: 'project', projectId })))
+      || dockIntent.isWanted(projectId) || dockStore().isDocked(projectId),
     log: (message) => console.warn(`[project-intake] ${message}`),
   });
   projectIntakeServer = server;

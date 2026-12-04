@@ -35,6 +35,8 @@ export interface IntakeServerOptions {
    * comes back on the next boot. True = the claim behind the row was withdrawn.
    */
   readonly onProjectPruned?: (projectId: string, workspacePaths: readonly string[]) => boolean;
+  /** True while the project still owns a live Web hub/shell; prune must not orphan its tabs. */
+  readonly isProjectBusy?: (projectId: string) => boolean;
   readonly port?: number;
   readonly host?: string;
   readonly log?: (message: string) => void;
@@ -91,6 +93,7 @@ export class ProjectIntakeServer {
   private readonly onChange: ((change: IntakeChange) => void) | undefined;
   private readonly onOpenTab: ((project: ProjectRecord, workspace: WorkspaceRecord) => boolean | Promise<boolean>) | undefined;
   private readonly onProjectPruned: ((projectId: string, workspacePaths: readonly string[]) => boolean) | undefined;
+  private readonly isProjectBusy: ((projectId: string) => boolean) | undefined;
   private readonly requestedPort: number;
   private readonly host: string;
   private readonly log: (message: string) => void;
@@ -103,6 +106,7 @@ export class ProjectIntakeServer {
     this.onChange = options.onChange;
     this.onOpenTab = options.onOpenTab;
     this.onProjectPruned = options.onProjectPruned;
+    this.isProjectBusy = options.isProjectBusy;
     this.requestedPort = options.port ?? DEFAULT_PORT;
     this.host = options.host ?? '127.0.0.1';
     this.log = options.log ?? (() => {});
@@ -228,6 +232,7 @@ export class ProjectIntakeServer {
       // The control-plane lease identity is not a sidebar project; closing it would detach the
       // default workspace every unbound capability resolves through.
       if (project.state !== 'open' || keep.has(project.id) || project.id === CONTROL_PLANE_DEFAULT_PROJECT_ID) continue;
+      if (this.isProjectBusy?.(project.id)) continue;
       // Closing detaches the workspaces, so the folders must be read before the close.
       const workspacePaths = this.registry.listWorkspaces(project.id).map((workspace) => workspace.rootPath);
       try {
@@ -256,6 +261,7 @@ export class ProjectIntakeServer {
     return this.registry
       .listProjects()
       .filter((project) => project.state === 'open')
+      .filter((project) => project.id !== CONTROL_PLANE_DEFAULT_PROJECT_ID)
       .map((project) => ({ project, workspaces: this.registry.listWorkspaces(project.id) }));
   }
 
