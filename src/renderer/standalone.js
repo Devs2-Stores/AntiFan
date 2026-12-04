@@ -1327,8 +1327,19 @@ function ensureWorkspaceList(group) {
   else list.removeAttribute('data-parent-key');
   list.setAttribute('aria-label', `Workspaces của ${group.displayLabel || group.label || group.projectId}`);
   while (list.firstChild) list.removeChild(list.firstChild);
+  let rowCount = 0;
   for (const ws of workspaces) {
-    list.appendChild(createWorkspaceRowElement(group.projectId, ws));
+    // A row with no readable name is unusable noise: recover the basename from its path and
+    // drop rows that still have nothing to show.
+    const label = String(ws.label || '').trim() || pathBasename(ws.rootPath);
+    if (!label) continue;
+    list.appendChild(createWorkspaceRowElement(group.projectId, Object.assign({}, ws, { label })));
+    rowCount += 1;
+  }
+  if (rowCount === 0) {
+    workspaceContainers.delete(group.projectId);
+    if (list.parentNode) list.parentNode.removeChild(list);
+    return null;
   }
   return list;
 }
