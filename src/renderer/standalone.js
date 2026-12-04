@@ -429,8 +429,21 @@ function applyCollapsedCategories(list) {
   collapsedCategories.clear();
   if (!Array.isArray(list)) return;
   for (const entry of list) {
-    if (typeof entry === 'string' && entry) collapsedCategories.add(entry);
+    if (typeof entry === 'string' && entry && !isParentGroupKey(entry)) collapsedCategories.add(entry);
   }
+}
+
+/** Drops parent-folder collapses saved by older builds: a restart must show every project
+ * again instead of reopening with whole folders hidden. */
+function purgeLegacyParentCollapses() {
+  let changed = false;
+  for (const key of Array.from(collapsedCategories)) {
+    if (isParentGroupKey(key)) {
+      collapsedCategories.delete(key);
+      changed = true;
+    }
+  }
+  if (changed) persistTerminalTabPrefs();
 }
 
 function applyProjectOrder(list) {
@@ -662,10 +675,10 @@ window.addEventListener('pointerup', () => { setTimeout(flushPendingPromotion, 0
 function isGroupCollapsed(key, parentEntry) {
   if (tabSearchActive) return false;
   if (isParentGroupKey(key)) {
-    if (collapsedCategories.has(key)) return true;
-    if (expandedParentGroups.has(key)) return false;
-    if (parentEntry && parentEntry.hasLive === true) return false;
-    return true;
+    // Parent folders default expanded: a persisted collapse hid every folder without a live
+    // terminal, which after a restart left the sidebar showing a single project.
+    void parentEntry;
+    return collapsedCategories.has(key);
   }
   return collapsedCategories.has(key);
 }
@@ -673,12 +686,12 @@ function isGroupCollapsed(key, parentEntry) {
 function toggleCategoryCollapsed(key) {
   if (!key) return;
   if (isParentGroupKey(key)) {
-    if (expandedParentGroups.has(key)) {
-      expandedParentGroups.delete(key);
-      collapsedCategories.add(key);
-    } else {
-      expandedParentGroups.add(key);
+    if (isGroupCollapsed(key)) {
       collapsedCategories.delete(key);
+      expandedParentGroups.add(key);
+    } else {
+      collapsedCategories.add(key);
+      expandedParentGroups.delete(key);
     }
     persistExpandedParentGroups();
     persistTerminalTabPrefs();
@@ -2713,6 +2726,7 @@ async function bootstrapWebHubState() {
     applyShellScope(s);
     applyBuildInfo(s?.buildInfo);
     applyCollapsedCategories(s?.terminalTabPrefs?.collapsedCategories);
+    purgeLegacyParentCollapses();
     applyProjectOrder(s?.terminalTabPrefs?.projectOrder);
     applySidebarWidth(s?.terminalTabPrefs?.sidebarWidth);
     wireWebDock();

@@ -220,11 +220,6 @@ describe('worker workspace nesting under parent project', () => {
 
     harness.assign("setTabSearchQuery('')");
     const parentBlock = harness.tabsRoot.querySelector('.terminal-tab-parent-header[data-parent-key="parent:e:\\work\\apps"]')!;
-    assert.strictEqual(topHeaders(harness)[0]!.classList.contains('is-parent-collapsed'), true);
-    assert.strictEqual(workspaceContainer(harness, 'antifan')?.classList.contains('is-parent-collapsed'), true);
-
-    parentBlock.dispatch('click');
-    await flush();
     assert.strictEqual(topHeaders(harness)[0]!.classList.contains('is-parent-collapsed'), false);
     assert.strictEqual(workspaceContainer(harness, 'antifan')?.classList.contains('is-parent-collapsed'), false);
 
@@ -232,6 +227,11 @@ describe('worker workspace nesting under parent project', () => {
     await flush();
     assert.strictEqual(topHeaders(harness)[0]!.classList.contains('is-parent-collapsed'), true);
     assert.strictEqual(workspaceContainer(harness, 'antifan')?.classList.contains('is-parent-collapsed'), true);
+
+    parentBlock.dispatch('click');
+    await flush();
+    assert.strictEqual(topHeaders(harness)[0]!.classList.contains('is-parent-collapsed'), false);
+    assert.strictEqual(workspaceContainer(harness, 'antifan')?.classList.contains('is-parent-collapsed'), false);
   });
 
   it('omits .project-workspaces container when a project only has its root workspace', async () => {
