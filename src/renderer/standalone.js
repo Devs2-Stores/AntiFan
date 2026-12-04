@@ -470,14 +470,14 @@ function workspaceWebTabCount(ws) {
 
 function isWorkspaceLive(ws) {
   if (!ws || typeof ws !== 'object') return false;
+  if (ws.projectId) return isProjectAwake(ws.projectId);
   if (ws.live === true || ws.status === 'LIVE') return true;
-  if (ws.projectId && isProjectLive(ws.projectId)) return true;
   return workspaceWebTabCount(ws) > 0;
 }
 
 function isGroupEntryLive(group) {
   if (!group || group.kind !== 'project') return false;
-  if (isProjectLive(group.projectId)) return true;
+  if (isProjectAwake(group.projectId)) return true;
   return Array.isArray(group.workspaces) && group.workspaces.some(isWorkspaceLive);
 }
 
