@@ -22,6 +22,49 @@ export interface ProjectAppearanceStore {
 
 export const PROJECT_SHOP_BINDINGS_FILE = 'project-shop-bindings.json';
 export const PROJECT_SHOP_BINDINGS_MAX_PROJECTS = 512;
+export const REALPATH_CACHE_MAX = 512;
+
+const realpathCache = new Map<string, string>();
+
+function resolveRealPathCached(resolvedPath: string): string {
+  const cached = realpathCache.get(resolvedPath);
+  if (cached !== undefined) {
+    // Refresh recency so eviction removes the least-recently-used entry instead of clearing wholesale.
+    realpathCache.delete(resolvedPath);
+    realpathCache.set(resolvedPath, cached);
+    return cached;
+  }
+  let resolved = resolvedPath;
+  try {
+    resolved = fs.realpathSync.native(resolvedPath);
+  } catch {
+    /* nonexistent path keeps the resolved spelled form */
+  }
+  while (realpathCache.size >= REALPATH_CACHE_MAX) {
+    const oldestKey = realpathCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    realpathCache.delete(oldestKey);
+  }
+  realpathCache.set(resolvedPath, resolved);
+  return resolved;
+}
+
+/**
+ * Realpath-aware canonical path key shared by ProjectRegistry indexes and ProjectIntakeServer.
+ * Resolves symlinks/junctions (falling back to the spelled path when nonexistent) so junction
+ * and case/slash variants map onto one canonical key.
+ */
+export function normalizeProjectPath(input: unknown): string | undefined {
+  if (typeof input !== 'string') return undefined;
+  const trimmed = input.trim();
+  if (!trimmed) return undefined;
+  return resolveRealPathCached(path.resolve(trimmed)).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+/** @internal Read-only snapshot of the bounded realpath cache for eviction tests. */
+export function getRealpathCacheInfo(): { size: number; max: number; keys: string[] } {
+  return { size: realpathCache.size, max: REALPATH_CACHE_MAX, keys: Array.from(realpathCache.keys()) };
+}
 
 export interface ProjectShopBindingStorePort {
   get(projectId: string): ProjectShopBinding[];
@@ -270,16 +313,38 @@ export class ProjectShopBindingStore implements ProjectShopBindingStorePort {
 export class ProjectRegistry {
   private readonly projects = new Map<string, ProjectRecord>();
   private readonly workspaces = new Map<string, WorkspaceRecord>();
+  /** O(1) index: normalized realpath -> open owning project & attached workspace. */
+  private readonly openPathIndex = new Map<string, { projectId: string; workspaceId: string }>();
+  /** O(1) index: normalized realpath -> most recently closed project & its workspace for reopen-on-readd. */
+  private readonly closedPathIndex = new Map<string, { projectId: string; workspaceId: string }>();
+  /** Tracks the normalized path key currently indexed for each workspace id to prevent stale entries. */
+  private readonly workspacePathKey = new Map<string, string>();
+  private readonly projectWorkspaceIds = new Map<string, Set<string>>();
+  private readonly attachedWorkspaceIds = new Map<string, Set<string>>();
   private appearanceStore: ProjectAppearanceStore | undefined;
   private shopBindingStore: ProjectShopBindingStorePort | undefined;
   private readonly inMemoryShopBindings = new Map<string, ProjectShopBinding[]>();
 
-  createProject(name: string, dataRoot: string): ProjectRecord {
-    if (!name.trim()) throw new Error('Project name is required');
+  createProject(name: string, dataRoot: string, workspaceRootPath?: string): ProjectRecord {
+    const trimmedName = name.trim();
+    if (!trimmedName) throw new Error('Project name is required');
+    const pathKey = normalizeProjectPath(workspaceRootPath);
+    if (pathKey) {
+      const openMatch = this.findOpenByPathKey(pathKey);
+      if (openMatch) return openMatch.project;
+      const closedMatch = this.findClosedByPathKey(pathKey);
+      if (closedMatch) {
+        return this.reopenProject(closedMatch.project.id, {
+          name: trimmedName,
+          dataRoot,
+          workspaceRootPath: workspaceRootPath!,
+        }).project;
+      }
+    }
     const now = Date.now();
     const project: ProjectRecord = {
       id: makeControlPlaneId('project'),
-      name: name.trim(),
+      name: trimmedName,
       dataRoot: path.resolve(dataRoot),
       state: 'open',
       createdAt: now,
@@ -287,18 +352,91 @@ export class ProjectRegistry {
     };
     const stored = this.withStoredAppearance(project);
     this.projects.set(stored.id, stored);
+    if (pathKey && workspaceRootPath) {
+      this.attachWorkspace(stored.id, workspaceRootPath);
+    }
     return { ...stored };
   }
 
   registerProject(project: ProjectRecord): ProjectRecord {
     const id = validateControlPlaneId(project.id, 'project');
+    const previous = this.projects.get(id);
     const record: ProjectRecord = this.withStoredAppearance({
       ...project,
       id,
       dataRoot: path.resolve(project.dataRoot),
     });
     this.projects.set(id, record);
+    if (id !== CONTROL_PLANE_DEFAULT_PROJECT_ID) {
+      if (record.state === 'closed') {
+        const attachedIds = this.attachedWorkspaceIds.get(id);
+        if (attachedIds) {
+          for (const wsId of attachedIds) {
+            const ws = this.workspaces.get(wsId);
+            if (!ws) continue;
+            const key = this.workspacePathKey.get(wsId) ?? normalizeProjectPath(ws.rootPath);
+            if (!key) continue;
+            const openEntry = this.openPathIndex.get(key);
+            if (openEntry && openEntry.workspaceId === wsId) {
+              this.openPathIndex.delete(key);
+            }
+            if (!this.openPathIndex.has(key)) {
+              this.closedPathIndex.set(key, { projectId: id, workspaceId: wsId });
+              this.workspacePathKey.set(wsId, key);
+            }
+          }
+        }
+      } else if (record.state === 'open') {
+        if (previous?.state === 'closed') {
+          this.clearClosedIndexForProject(id);
+        }
+        const attachedIds = this.attachedWorkspaceIds.get(id);
+        if (attachedIds) {
+          for (const wsId of attachedIds) {
+            const ws = this.workspaces.get(wsId);
+            if (!ws || ws.state !== 'attached') continue;
+            const key = normalizeProjectPath(ws.rootPath);
+            if (!key) continue;
+            const existingOwner = this.openPathIndex.get(key);
+            if (!existingOwner || existingOwner.projectId === id) {
+              this.closedPathIndex.delete(key);
+              this.openPathIndex.set(key, { projectId: id, workspaceId: wsId });
+              this.workspacePathKey.set(wsId, key);
+            }
+          }
+        }
+      }
+    }
     return { ...record };
+  }
+
+  /**
+   * Reopen a closed project in place, preserving its id, appearance, and shop bindings while
+   * refreshing mutable fields and optionally re-attaching a workspace at `workspaceRootPath`.
+   */
+  reopenProject(
+    projectId: string,
+    options?: { name?: string; dataRoot?: string; workspaceRootPath?: string },
+  ): { project: ProjectRecord; workspace?: WorkspaceRecord } {
+    const existing = this.getProject(projectId);
+    const now = Date.now();
+    const nextName = options?.name?.trim() ? options.name.trim() : existing.name;
+    const nextDataRoot = options?.dataRoot ? path.resolve(options.dataRoot) : existing.dataRoot;
+    const reopened: ProjectRecord = this.withStoredAppearance({
+      ...existing,
+      name: nextName,
+      dataRoot: nextDataRoot,
+      state: 'open',
+      updatedAt: now,
+    });
+    this.projects.set(reopened.id, reopened);
+    this.clearClosedIndexForProject(reopened.id);
+
+    let workspace: WorkspaceRecord | undefined;
+    if (options?.workspaceRootPath && options.workspaceRootPath.trim()) {
+      workspace = this.attachWorkspace(reopened.id, options.workspaceRootPath);
+    }
+    return { project: { ...reopened }, workspace };
   }
 
   /**
@@ -415,12 +553,165 @@ export class ProjectRegistry {
     return next;
   }
 
+  private hydrateAndStoreAppearance(record: ProjectRecord): ProjectRecord {
+    const hydrated = this.withStoredAppearance(record);
+    this.projects.set(record.id, hydrated);
+    return hydrated;
+  }
+
+  private unindexWorkspaceFromPathMaps(workspaceId: string): void {
+    const prevKey = this.workspacePathKey.get(workspaceId);
+    if (prevKey === undefined) return;
+    const openEntry = this.openPathIndex.get(prevKey);
+    if (openEntry && openEntry.workspaceId === workspaceId) {
+      this.openPathIndex.delete(prevKey);
+    }
+    const closedEntry = this.closedPathIndex.get(prevKey);
+    if (closedEntry && closedEntry.workspaceId === workspaceId) {
+      this.closedPathIndex.delete(prevKey);
+    }
+    this.workspacePathKey.delete(workspaceId);
+  }
+
+  private clearClosedIndexForProject(projectId: string): void {
+    const wsIds = this.projectWorkspaceIds.get(projectId);
+    if (!wsIds) return;
+    for (const wsId of wsIds) {
+      const key = this.workspacePathKey.get(wsId);
+      if (key === undefined) continue;
+      const closedEntry = this.closedPathIndex.get(key);
+      if (closedEntry && closedEntry.projectId === projectId) {
+        this.closedPathIndex.delete(key);
+      }
+    }
+  }
+
+  private indexWorkspace(record: WorkspaceRecord, previous?: WorkspaceRecord): void {
+    if (previous) {
+      if (previous.projectId !== record.projectId) {
+        this.projectWorkspaceIds.get(previous.projectId)?.delete(previous.id);
+        this.attachedWorkspaceIds.get(previous.projectId)?.delete(previous.id);
+      }
+      this.unindexWorkspaceFromPathMaps(previous.id);
+    }
+
+    let allSet = this.projectWorkspaceIds.get(record.projectId);
+    if (!allSet) {
+      allSet = new Set<string>();
+      this.projectWorkspaceIds.set(record.projectId, allSet);
+    }
+    allSet.add(record.id);
+
+    let attachedSet = this.attachedWorkspaceIds.get(record.projectId);
+    if (record.state === 'attached') {
+      if (!attachedSet) {
+        attachedSet = new Set<string>();
+        this.attachedWorkspaceIds.set(record.projectId, attachedSet);
+      }
+      attachedSet.add(record.id);
+    } else {
+      attachedSet?.delete(record.id);
+    }
+
+    if (record.projectId === CONTROL_PLANE_DEFAULT_PROJECT_ID) return;
+    const key = normalizeProjectPath(record.rootPath);
+    if (!key) return;
+
+    const project = this.projects.get(record.projectId);
+    if (record.state === 'attached' && project && project.state === 'open') {
+      this.closedPathIndex.delete(key);
+      this.openPathIndex.set(key, { projectId: record.projectId, workspaceId: record.id });
+      this.workspacePathKey.set(record.id, key);
+    } else if (record.state === 'attached' && project && project.state === 'closed') {
+      if (!this.openPathIndex.has(key)) {
+        this.closedPathIndex.set(key, { projectId: record.projectId, workspaceId: record.id });
+        this.workspacePathKey.set(record.id, key);
+      }
+    }
+  }
+
+  private findOpenByPathKey(
+    key: string,
+  ): { project: ProjectRecord; workspace: WorkspaceRecord; nested: boolean } | undefined {
+    const entry = this.openPathIndex.get(key);
+    if (!entry) return undefined;
+    const rawProject = this.projects.get(entry.projectId);
+    const workspace = this.workspaces.get(entry.workspaceId);
+    if (!rawProject || rawProject.state !== 'open' || !workspace || workspace.state !== 'attached') {
+      this.openPathIndex.delete(key);
+      return undefined;
+    }
+    const project = this.appearanceStore ? this.hydrateAndStoreAppearance(rawProject) : rawProject;
+    const attachedCount = this.attachedWorkspaceIds.get(project.id)?.size ?? 0;
+    return { project: { ...project }, workspace: { ...workspace }, nested: attachedCount > 1 };
+  }
+
+  private findClosedByPathKey(key: string): { project: ProjectRecord; workspace: WorkspaceRecord } | undefined {
+    const entry = this.closedPathIndex.get(key);
+    if (!entry) return undefined;
+    const rawProject = this.projects.get(entry.projectId);
+    const workspace = this.workspaces.get(entry.workspaceId);
+    if (!rawProject || rawProject.state !== 'closed' || !workspace) {
+      this.closedPathIndex.delete(key);
+      return undefined;
+    }
+    const project = this.appearanceStore ? this.hydrateAndStoreAppearance(rawProject) : rawProject;
+    return { project: { ...project }, workspace: { ...workspace } };
+  }
+
+  /** O(1) realpath-aware lookup of the open project and attached workspace owning `rootPath`. */
+  findOpenByPath(rootPath: string): { project: ProjectRecord; workspace: WorkspaceRecord; nested: boolean } | undefined {
+    const key = normalizeProjectPath(rootPath);
+    if (!key) return undefined;
+    return this.findOpenByPathKey(key);
+  }
+
+  /** O(1) realpath-aware lookup of a closed project that previously owned `rootPath`. */
+  findClosedByPath(rootPath: string): { project: ProjectRecord; workspace: WorkspaceRecord } | undefined {
+    const key = normalizeProjectPath(rootPath);
+    if (!key) return undefined;
+    return this.findClosedByPathKey(key);
+  }
+
   registerWorkspace(workspace: WorkspaceRecord): WorkspaceRecord {
     const id = validateControlPlaneId(workspace.id, 'workspace');
     const projectId = validateControlPlaneId(workspace.projectId, 'project');
     const resolvedRoot = workspace.rootPath && typeof workspace.rootPath === 'string' && workspace.rootPath.trim().length > 0
       ? path.resolve(workspace.rootPath)
       : '';
+    const pathKey = resolvedRoot ? normalizeProjectPath(resolvedRoot) : undefined;
+    const targetProject = this.projects.get(projectId);
+
+    // Single-owner invariant across all creators (boot capsule sync, auto-project, ensureInitialWorkspace):
+    // keep the existing attached workspace on its open owner rather than creating dual ownership,
+    // and drop an empty duplicate project row that has no workspaces of its own.
+    if (
+      workspace.state === 'attached' &&
+      pathKey &&
+      projectId !== CONTROL_PLANE_DEFAULT_PROJECT_ID &&
+      (!targetProject || targetProject.state === 'open')
+    ) {
+      const openOwner = this.openPathIndex.get(pathKey);
+      if (openOwner && openOwner.workspaceId !== id) {
+        const ownerWs = this.workspaces.get(openOwner.workspaceId);
+        const ownerProject = this.projects.get(openOwner.projectId);
+        if (ownerWs && ownerWs.state === 'attached' && ownerProject && ownerProject.state === 'open') {
+          console.warn(
+            `[project-registry] refusing to register workspace "${resolvedRoot}" (${id}) on ${projectId}: already attached to open project ${openOwner.projectId} (${openOwner.workspaceId})`,
+          );
+          if (openOwner.projectId !== projectId && targetProject) {
+            const targetWsSet = this.projectWorkspaceIds.get(projectId);
+            if (!targetWsSet || targetWsSet.size === 0) {
+              this.projects.delete(projectId);
+            }
+          }
+          return { ...ownerWs };
+        }
+        this.openPathIndex.delete(pathKey);
+      }
+    }
+
+    const previous = this.workspaces.get(id);
     const record: WorkspaceRecord = {
       ...workspace,
       id,
@@ -428,15 +719,14 @@ export class ProjectRegistry {
       rootPath: resolvedRoot,
     };
     this.workspaces.set(id, record);
+    this.indexWorkspace(record, previous);
     return { ...record };
   }
   getProject(projectId: string): ProjectRecord {
     const project = this.projects.get(validateControlPlaneId(projectId, 'project'));
     if (!project) throw new Error(`Project not found: ${projectId}`);
     if (this.appearanceStore) {
-      const hydrated = this.withStoredAppearance(project);
-      this.projects.set(project.id, hydrated);
-      return { ...hydrated };
+      return { ...this.hydrateAndStoreAppearance(project) };
     }
     return { ...project };
   }
@@ -447,10 +737,30 @@ export class ProjectRegistry {
     project.state = 'closed';
     project.updatedAt = Date.now();
     this.projects.set(project.id, project);
-    for (const workspace of this.workspaces.values()) {
-      if (workspace.projectId === project.id) {
-        workspace.state = 'detached';
+    const wsIds = this.projectWorkspaceIds.get(project.id);
+    if (wsIds) {
+      for (const wsId of wsIds) {
+        const workspace = this.workspaces.get(wsId);
+        if (!workspace) continue;
+        const wasAttached = workspace.state === 'attached';
         workspace.updatedAt = project.updatedAt;
+        if (wasAttached) {
+          workspace.state = 'detached';
+          this.attachedWorkspaceIds.get(project.id)?.delete(wsId);
+          if (project.id !== CONTROL_PLANE_DEFAULT_PROJECT_ID) {
+            const key = this.workspacePathKey.get(wsId) ?? normalizeProjectPath(workspace.rootPath);
+            if (key) {
+              const openEntry = this.openPathIndex.get(key);
+              if (openEntry && openEntry.workspaceId === wsId) {
+                this.openPathIndex.delete(key);
+              }
+              if (!this.openPathIndex.has(key)) {
+                this.closedPathIndex.set(key, { projectId: project.id, workspaceId: wsId });
+                this.workspacePathKey.set(wsId, key);
+              }
+            }
+          }
+        }
       }
     }
     return { ...project };
@@ -460,7 +770,44 @@ export class ProjectRegistry {
     const project = this.getProject(projectId);
     if (project.state !== 'open') throw new Error('Cannot attach a Workspace to a closed Project');
     const normalized = path.resolve(rootPath);
-    const existing = Array.from(this.workspaces.values()).find((item) => item.projectId === project.id && item.rootPath.toLowerCase() === normalized.toLowerCase());
+    const pathKey = normalizeProjectPath(rootPath);
+
+    // Single-owner semantics: if another open project already owns this realpath, no-op and
+    // return the existing owner's workspace rather than duplicating or destructively moving it.
+    if (pathKey && project.id !== CONTROL_PLANE_DEFAULT_PROJECT_ID) {
+      const openOwner = this.openPathIndex.get(pathKey);
+      if (openOwner) {
+        const ownerWs = this.workspaces.get(openOwner.workspaceId);
+        const ownerProject = this.projects.get(openOwner.projectId);
+        if (ownerWs && ownerWs.state === 'attached' && ownerProject && ownerProject.state === 'open') {
+          if (openOwner.projectId === project.id) return { ...ownerWs };
+          console.warn(
+            `[project-registry] refusing to attach workspace "${normalized}" to ${project.id}: already attached to open project ${openOwner.projectId} (${openOwner.workspaceId})`,
+          );
+          return { ...ownerWs };
+        }
+        this.openPathIndex.delete(pathKey);
+      }
+    }
+
+    const projectWsIds = this.projectWorkspaceIds.get(project.id);
+    let existing: WorkspaceRecord | undefined;
+    if (projectWsIds) {
+      for (const wsId of projectWsIds) {
+        const candidate = this.workspaces.get(wsId);
+        if (!candidate) continue;
+        if (pathKey) {
+          const candidateKey = this.workspacePathKey.get(wsId) ?? normalizeProjectPath(candidate.rootPath);
+          if (candidateKey === pathKey) {
+            existing = candidate;
+            break;
+          }
+        } else if (candidate.rootPath.toLowerCase() === normalized.toLowerCase()) {
+          existing = candidate;
+          break;
+        }
+      }
+    }
     if (existing && existing.state === 'attached') return { ...existing };
     const now = Date.now();
     const workspace: WorkspaceRecord = existing ? {
@@ -477,6 +824,7 @@ export class ProjectRegistry {
       updatedAt: now,
     };
     this.workspaces.set(workspace.id, workspace);
+    this.indexWorkspace(workspace, existing);
     return { ...workspace };
   }
 
@@ -490,24 +838,31 @@ export class ProjectRegistry {
 
   detachWorkspace(workspaceId: string, projectId: string): WorkspaceRecord {
     const workspace = this.getWorkspace(workspaceId, projectId);
+    const previous = this.workspaces.get(workspace.id);
     workspace.state = 'detached';
     workspace.updatedAt = Date.now();
     this.workspaces.set(workspace.id, workspace);
+    this.indexWorkspace(workspace, previous);
     return { ...workspace };
   }
 
   listWorkspaces(projectId: string): WorkspaceRecord[] {
     const id = validateControlPlaneId(projectId, 'project');
-    return Array.from(this.workspaces.values()).filter((item) => item.projectId === id && item.state === 'attached').map((item) => ({ ...item }));
+    const attachedIds = this.attachedWorkspaceIds.get(id);
+    if (!attachedIds || attachedIds.size === 0) return [];
+    const result: WorkspaceRecord[] = [];
+    for (const wsId of attachedIds) {
+      const item = this.workspaces.get(wsId);
+      if (item && item.state === 'attached') result.push({ ...item });
+    }
+    return result;
   }
 
   listProjects(): ProjectRecord[] {
     if (this.appearanceStore) {
       const result: ProjectRecord[] = [];
-      for (const [id, project] of this.projects) {
-        const hydrated = this.withStoredAppearance(project);
-        this.projects.set(id, hydrated);
-        result.push({ ...hydrated });
+      for (const [, project] of this.projects) {
+        result.push({ ...this.hydrateAndStoreAppearance(project) });
       }
       return result;
     }
@@ -535,13 +890,13 @@ export class ProjectRegistry {
    * hand a terminal or a folder pick to a project nothing can open.
    */
   findWorkspacesByRoot(rootPath: string): WorkspaceRecord[] {
-    const normalized = path.resolve(rootPath);
-    const key = process.platform === 'win32' ? normalized.toLowerCase() : normalized;
-    return Array.from(this.workspaces.values()).filter((item) => {
-      if (item.projectId === CONTROL_PLANE_DEFAULT_PROJECT_ID) return false;
-      const itemKey = process.platform === 'win32' ? item.rootPath.toLowerCase() : item.rootPath;
-      return itemKey === key && item.state === 'attached';
-    }).map((item) => ({ ...item }));
+    const key = normalizeProjectPath(rootPath);
+    if (!key) return [];
+    const entry = this.openPathIndex.get(key);
+    if (!entry) return [];
+    const ws = this.workspaces.get(entry.workspaceId);
+    if (!ws || ws.state !== 'attached' || ws.projectId === CONTROL_PLANE_DEFAULT_PROJECT_ID) return [];
+    return [{ ...ws }];
   }
 
   ensureInitialWorkspace(projectId: string, workspaceId: string, rootPath: string, dataRoot: string): WorkspaceRecord {

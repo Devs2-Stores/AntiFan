@@ -13,9 +13,8 @@
  * Workspace paths are compared by realpath (falling back to the spelled path when it does
  * not exist) so junction spellings map onto one project.
  */
-import { realpathSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import type { ProjectRegistry } from './project-registry';
+import { normalizeProjectPath, type ProjectRegistry } from './project-registry';
 import type { ProjectRecord, WorkspaceRecord } from '../../shared/control-plane-contracts';
 
 const MAX_BODY_BYTES = 64 * 1024;
@@ -78,25 +77,6 @@ function readJsonBody(req: IncomingMessage): Promise<unknown> {
 }
 
 let tokenWarningLogged = false;
-const realpathCache = new Map<string, string>();
-const REALPATH_CACHE_MAX = 512;
-
-function resolveReal(trimmed: string): string {
-  const cached = realpathCache.get(trimmed);
-  if (cached !== undefined) return cached;
-  let resolved = trimmed;
-  try { resolved = realpathSync.native(trimmed); } catch { /* nonexistent path keeps the spelled form */ }
-  if (realpathCache.size >= REALPATH_CACHE_MAX) realpathCache.clear();
-  realpathCache.set(trimmed, resolved);
-  return resolved;
-}
-
-function normalizePath(input: unknown): string | undefined {
-  if (typeof input !== 'string') return undefined;
-  const trimmed = input.trim();
-  if (!trimmed) return undefined;
-  return resolveReal(trimmed).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-}
 
 export class ProjectIntakeServer {
   private readonly registry: ProjectRegistry;
@@ -135,10 +115,10 @@ export class ProjectIntakeServer {
     if (!name) throw new IntakeError(400, 'name-required');
     const workspacePath = typeof body.path === 'string' ? body.path.trim() : '';
     if (!workspacePath) throw new IntakeError(400, 'path-required');
-    const key = normalizePath(workspacePath);
+    const key = normalizeProjectPath(workspacePath);
     if (!key) throw new IntakeError(400, 'path-required');
 
-    const existing = this.findOpenByPath(key);
+    const existing = this.registry.findOpenByPath(workspacePath);
     if (existing) return { ...existing, created: false, nested: existing.nested };
 
     const parent = this.resolveParent(body.parentPath, body.parentProjectId);
@@ -149,7 +129,28 @@ export class ProjectIntakeServer {
       return { project: parent, workspace, created: false, nested: true };
     }
 
-    const project = this.registry.createProject(name, this.dataRoot);
+    const closed = this.registry.findClosedByPath(workspacePath);
+    if (closed) {
+      const reopened = this.registry.reopenProject(closed.project.id, {
+        name,
+        dataRoot: this.dataRoot,
+        workspaceRootPath: workspacePath,
+      });
+      const workspace = reopened.workspace ?? this.registry.attachWorkspace(reopened.project.id, workspacePath);
+      if (body.parentPath !== undefined || body.parentProjectId !== undefined) {
+        this.log(`intake: WARNING unresolved parent for ${workspacePath}; reopened top-level project ${reopened.project.id}`);
+      }
+      this.onChange?.({ kind: 'project-opened', project: reopened.project, workspace });
+      this.log(`intake: reopened ${reopened.project.id} (${reopened.project.name}) at ${workspace.rootPath}`);
+      return {
+        project: reopened.project,
+        workspace,
+        created: false,
+        nested: this.registry.listWorkspaces(reopened.project.id).length > 1,
+      };
+    }
+
+    const project = this.registry.createProject(name, this.dataRoot, workspacePath);
     const workspace = this.registry.attachWorkspace(project.id, workspacePath);
     if (body.parentPath !== undefined || body.parentProjectId !== undefined) {
       this.log(`intake: WARNING unresolved parent for ${workspacePath}; created top-level project ${project.id}`);
@@ -189,8 +190,13 @@ export class ProjectIntakeServer {
   }
 
   closeProject(projectId: string): boolean {
-    const project = this.registry.listProjects().find((item) => item.id === projectId);
-    if (!project || project.state === 'closed') return false;
+    let project: ProjectRecord;
+    try {
+      project = this.registry.getProject(projectId);
+    } catch {
+      return false;
+    }
+    if (project.state === 'closed') return false;
     this.registry.closeProject(projectId);
     this.onChange?.({ kind: 'project-closed', projectId });
     this.log(`intake: closed ${projectId}`);
@@ -242,22 +248,8 @@ export class ProjectIntakeServer {
         return undefined;
       }
     }
-    const key = normalizePath(parentPath);
-    if (!key) return undefined;
-    const found = this.findOpenByPath(key);
-    return found?.project;
-  }
-
-  private findOpenByPath(key: string): { project: ProjectRecord; workspace: WorkspaceRecord; nested: boolean } | undefined {
-    for (const project of this.registry.listProjects()) {
-      if (project.state !== 'open') continue;
-      const workspaces = this.registry.listWorkspaces(project.id);
-      for (const workspace of workspaces) {
-        if (normalizePath(workspace.rootPath) !== key) continue;
-        return { project, workspace, nested: workspaces.length > 1 };
-      }
-    }
-    return undefined;
+    if (typeof parentPath !== 'string' || !parentPath.trim()) return undefined;
+    return this.registry.findOpenByPath(parentPath)?.project;
   }
 
   /** Returns a rejection status for requests failing the loopback guards, else undefined. */

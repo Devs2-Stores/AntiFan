@@ -149,6 +149,14 @@ describe('project intake server', () => {
       assert.equal((await request(port, 'DELETE', `/projects/${id}`)).status, 404);
       assert.deepEqual(changes, ['project-opened', 'project-closed']);
       assert.equal((await request(port, 'GET', '/projects')).json.projects?.length, 0);
+
+      // Re-registering the same path over HTTP reopens the closed project with the same id.
+      const reopened = await request(port, 'POST', '/projects', { name: 'P reopened', path: 'e:\\work\\x\\' });
+      assert.equal(reopened.status, 200);
+      assert.equal(reopened.json.created, false);
+      assert.equal(reopened.json.project?.id, id);
+      assert.equal((await request(port, 'GET', '/projects')).json.projects?.length, 1);
+      assert.deepEqual(changes, ['project-opened', 'project-closed', 'project-opened']);
     } finally {
       server.dispose();
     }

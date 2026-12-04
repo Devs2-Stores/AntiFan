@@ -219,9 +219,10 @@ describe('open project from folder', () => {
     }
   });
 
-  it('refuses a folder two attached workspaces share rather than tie-break between them', async () => {
-    // Two projects rooted at one folder is ambiguity, not a choice: picking either would
-    // hand the user's click to a project they never named.
+  it('keeps a single owner for one folder when a second project claims it, and the picker resolves to the owner', async () => {
+    // Single-owner invariant: the second claim is refused at the registry, so the ambiguous
+    // two-projects-one-folder state cannot be constructed through the public API. Opening the
+    // folder must adopt the owning project rather than minting a duplicate.
     const dir = freshFolder();
     try {
       const dataRoot = path.join(TEST_DATA_ROOT, 'control-plane');
@@ -231,15 +232,22 @@ describe('open project from folder', () => {
       registry().ensureInitialWorkspace(second.id, makeControlPlaneId('workspace'), dir, dataRoot);
       const projectsBefore = registry().listProjects().length;
 
+      assert.deepStrictEqual(
+        registry().findWorkspacesByRoot(dir).map((workspace) => workspace.projectId),
+        [first.id],
+        'the second claim is refused and the first project keeps sole ownership',
+      );
+
       pickerScript = 'folder';
       folderAnswer = { canceled: false, filePaths: [dir] };
 
       const result = await openViaPicker();
 
-      assert.deepStrictEqual(result, { status: 'FAILED', reason: 'AMBIGUOUS_PROJECT_FOLDER' });
-      assert.strictEqual(registry().listProjects().length, projectsBefore, 'an ambiguous folder mints no third project');
-      assert.strictEqual(registry().findWorkspacesByRoot(dir).length, 2, 'both claims stay attached and undisturbed');
-      assert.strictEqual(fs.existsSync(capsuleStorePath()), false, 'an ambiguous folder writes no capsule record');
+      assert.strictEqual(result.status, 'FAILED');
+      assert.strictEqual('projectId' in result ? result.projectId : '', first.id, 'the folder answered the project that already owns it');
+      assert.match('reason' in result ? result.reason : '', /window manager/i, 'the refusal is the absent window factory, not the folder');
+      assert.strictEqual(registry().listProjects().length, projectsBefore, 'an owned folder never mints a duplicate project');
+      assert.strictEqual(fs.existsSync(capsuleStorePath()), false, 'an owned folder writes no capsule record');
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

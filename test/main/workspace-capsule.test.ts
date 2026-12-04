@@ -269,7 +269,7 @@ describe('WorkspaceCapsuleManager', () => {
     );
   });
 
-  it('resolveUniqueAffiliationByRoot returns the pair for a unique match, undefined for zero matches, and undefined for two pairs sharing one canonical root', () => {
+  it('resolveUniqueAffiliationByRoot returns the pair for a unique match, undefined for zero matches, and the owner pair when a second project claims the same root', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-capsules-resolve-'));
     const statePath = path.join(root, 'capsules.json');
     const projects = new ProjectRegistry();
@@ -285,8 +285,9 @@ describe('WorkspaceCapsuleManager', () => {
     // Unique workspace attached only to project 1
     const uniqueWs = projects.attachWorkspace(project1.id, uniqueDir);
 
-    // Shared root attached to both project 1 and project 2
-    projects.attachWorkspace(project1.id, sharedDir);
+    // Single-owner invariant: project 1 owns the shared root; project 2's claim is refused,
+    // so resolution is unambiguous and lands on the owner.
+    const sharedWs = projects.attachWorkspace(project1.id, sharedDir);
     projects.attachWorkspace(project2.id, sharedDir);
 
     const manager = new WorkspaceCapsuleManager({
@@ -296,7 +297,7 @@ describe('WorkspaceCapsuleManager', () => {
 
     const uniqueCapsule = manager.create('Unique Capsule', uniqueDir);
     const zeroCapsule = manager.create('Zero Capsule', unmatchedDir);
-    const ambiguousCapsule = manager.create('Ambiguous Capsule', sharedDir);
+    const sharedCapsule = manager.create('Shared Capsule', sharedDir);
 
     // 1. Unique match returns the pair
     const match = resolveUniqueAffiliationByRoot(uniqueCapsule, projects);
@@ -306,9 +307,9 @@ describe('WorkspaceCapsuleManager', () => {
     const zeroMatch = resolveUniqueAffiliationByRoot(zeroCapsule, projects);
     assert.strictEqual(zeroMatch, undefined);
 
-    // 3. Ambiguous matches (2+ pairs sharing root) returns undefined
-    const ambiguousMatch = resolveUniqueAffiliationByRoot(ambiguousCapsule, projects);
-    assert.strictEqual(ambiguousMatch, undefined);
+    // 3. A root two projects claimed resolves to the single owner — the second claim never attached
+    const sharedMatch = resolveUniqueAffiliationByRoot(sharedCapsule, projects);
+    assert.deepStrictEqual(sharedMatch, { projectId: project1.id, workspaceId: sharedWs.id });
 
     // 4. Capsule with explicit affiliation returns its stored ids without querying path matches
     const explicitCapsule = manager.create('Explicit Capsule', unmatchedDir);

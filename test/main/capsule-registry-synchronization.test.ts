@@ -708,4 +708,87 @@ describe('Capsule store to ProjectRegistry synchronization', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('duplicate validated capsules with distinct projectIds for one workspace path collapse to one open project at boot seed', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-sync-test-boot-dedupe-'));
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map((arg) => String(arg)).join(' '));
+    };
+    try {
+      const statePath = path.join(tmpDir, 'workspace-capsules.json');
+      const sharedPath = path.join(tmpDir, 'Dientulinhanh');
+      const otherPath = path.join(tmpDir, 'Sartor');
+      fs.mkdirSync(sharedPath, { recursive: true });
+      fs.mkdirSync(otherPath, { recursive: true });
+
+      const projectA = 'project-00000000-0000-4000-8000-0000000000c1';
+      const workspaceA = 'workspace-00000000-0000-4000-8000-0000000000c1';
+      const projectB = 'project-00000000-0000-4000-8000-0000000000c2';
+      const workspaceB = 'workspace-00000000-0000-4000-8000-0000000000c2';
+      const projectC = 'project-00000000-0000-4000-8000-0000000000c3';
+      const workspaceC = 'workspace-00000000-0000-4000-8000-0000000000c3';
+
+      fs.writeFileSync(statePath, JSON.stringify({
+        version: 2,
+        activeCapsuleId: 'capsule-a',
+        capsules: [
+          {
+            id: 'capsule-a',
+            name: 'Dientulinhanh',
+            workspacePath: sharedPath,
+            state: {},
+            createdAt: 1000,
+            updatedAt: 1000,
+            projectId: projectA,
+            workspaceId: workspaceA,
+            migrationMarker: 'explicit',
+          },
+          {
+            id: 'capsule-b',
+            name: 'Dientulinhanh dup',
+            workspacePath: sharedPath.replace(/\\/g, '/').toUpperCase() + '/',
+            state: {},
+            createdAt: 2000,
+            updatedAt: 2000,
+            projectId: projectB,
+            workspaceId: workspaceB,
+            migrationMarker: 'explicit',
+          },
+          {
+            id: 'capsule-c',
+            name: 'Sartor',
+            workspacePath: otherPath,
+            state: {},
+            createdAt: 3000,
+            updatedAt: 3000,
+            projectId: projectC,
+            workspaceId: workspaceC,
+            migrationMarker: 'explicit',
+          },
+        ],
+      }, null, 2), 'utf8');
+
+      const registry = new ProjectRegistry();
+      const manager = new WorkspaceCapsuleManager({
+        filePath: statePath,
+        affiliationAuthority: { projectRegistry: registry },
+      });
+
+      synchronizeCapsulesWithRegistry(manager, registry, tmpDir);
+
+      const openProjects = registry.listProjects().filter((p) => p.state === 'open');
+      assert.strictEqual(openProjects.length, 2, '3 capsules across 2 distinct paths must seed only 2 open projects');
+      assert.strictEqual(registry.listProjects().length, 2, 'no orphan duplicate project row should remain');
+      assert.strictEqual(registry.listAllWorkspaces().length, 2, 'each distinct path must have exactly 1 workspace');
+      assert.deepStrictEqual(registry.findWorkspacesByRoot(sharedPath).map((ws) => ws.projectId), [projectA]);
+      assert.deepStrictEqual(registry.findWorkspacesByRoot(otherPath).map((ws) => ws.projectId), [projectC]);
+      assert.strictEqual(registry.findOpenByPath(sharedPath)?.project.id, projectA);
+      assert.strictEqual(warnings.length, 1);
+    } finally {
+      console.warn = originalWarn;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

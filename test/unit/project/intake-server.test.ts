@@ -4,7 +4,13 @@ import * as http from 'node:http';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { ProjectRegistry } from '../../../src/main/project/project-registry';
+import {
+  getRealpathCacheInfo,
+  normalizeProjectPath,
+  ProjectRegistry,
+  REALPATH_CACHE_MAX,
+} from '../../../src/main/project/project-registry';
+import { ProjectPreferences } from '../../../src/main/project/project-preferences';
 import { ProjectIntakeServer } from '../../../src/main/project/intake-server';
 
 function makeServer(): ProjectIntakeServer {
@@ -125,5 +131,93 @@ describe('intake server hardening', () => {
       fs.rmSync(link, { recursive: true, force: true });
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('reopens a closed project instead of minting a new id and preserves appearance and shop bindings', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-intake-reopen-'));
+    const repoDir = path.join(tmpDir, 'repo');
+    fs.mkdirSync(repoDir, { recursive: true });
+    try {
+      const registry = new ProjectRegistry();
+      registry.attachAppearanceStore(new ProjectPreferences(path.join(tmpDir, 'prefs.json')));
+      const changes: string[] = [];
+      const server = new ProjectIntakeServer({
+        registry,
+        dataRoot: path.join(tmpDir, 'data'),
+        port: 0,
+        onChange: (change) => changes.push(change.kind),
+      });
+
+      const opened = server.openProject({ name: 'Shop Theme', path: repoDir });
+      assert.equal(opened.created, true);
+      registry.setProjectAppearance(opened.project.id, { color: '#22aaff', starred: true });
+      registry.setShopBinding(opened.project.id, {
+        shopId: 'haravan:demo.myharavan.com',
+        platform: 'haravan',
+        environment: 'dev',
+        storefrontDomains: ['demo.myharavan.com'],
+        liveThemeId: '100001',
+      });
+
+      assert.equal(server.closeProject(opened.project.id), true);
+      assert.equal(server.list().length, 0);
+      assert.equal(registry.findOpenByPath(repoDir), undefined);
+      assert.equal(registry.findClosedByPath(repoDir)?.project.id, opened.project.id);
+
+      const spelled = repoDir.replace(/\\/g, '/').toUpperCase() + '/';
+      const reopened = server.openProject({ name: 'Shop Theme Renamed', path: spelled });
+      assert.equal(reopened.created, false);
+      assert.equal(reopened.nested, false);
+      assert.equal(reopened.project.id, opened.project.id, 'must reopen the closed project id');
+      assert.equal(reopened.workspace.id, opened.workspace.id, 'must preserve workspace id');
+      assert.equal(reopened.project.state, 'open');
+      assert.equal(reopened.project.name, 'Shop Theme Renamed');
+      assert.equal(reopened.project.color, '#22aaff');
+      assert.equal(reopened.project.starred, true);
+      assert.equal(registry.getShopBindings(reopened.project.id).length, 1);
+      assert.equal(registry.findOpenByPath(repoDir)?.project.id, opened.project.id);
+      assert.equal(registry.findClosedByPath(repoDir), undefined);
+      assert.equal(server.list().length, 1);
+      assert.deepEqual(changes, ['project-opened', 'project-closed', 'project-opened']);
+
+      // Subsequent open hits the O(1) open index without scanning listProjects().
+      let listProjectsCalls = 0;
+      const origListProjects = registry.listProjects.bind(registry);
+      registry.listProjects = () => {
+        listProjectsCalls++;
+        return origListProjects();
+      };
+      const repeat = server.openProject({ name: 'Shop Theme Again', path: repoDir });
+      assert.equal(repeat.project.id, opened.project.id);
+      assert.equal(repeat.created, false);
+      assert.equal(listProjectsCalls, 0, 'openProject lookup must use O(1) index instead of listProjects()');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('evicts oldest realpath cache entries incrementally instead of clearing wholesale', () => {
+    const base = path.join(os.tmpdir(), `antifan-cache-evict-${process.pid}-${Date.now()}`);
+    const firstPath = path.join(base, 'entry-0');
+    const secondPath = path.join(base, 'entry-1');
+    normalizeProjectPath(firstPath);
+    normalizeProjectPath(secondPath);
+    for (let i = 2; i < REALPATH_CACHE_MAX; i++) {
+      normalizeProjectPath(path.join(base, `entry-${i}`));
+    }
+    const beforeOverflow = getRealpathCacheInfo();
+    assert.equal(beforeOverflow.size, REALPATH_CACHE_MAX);
+
+    // Touch entry-0 so LRU makes entry-1 the oldest entry.
+    normalizeProjectPath(firstPath);
+
+    // Insert one more entry past the cap: cache stays at REALPATH_CACHE_MAX (not cleared to 1).
+    const overflowPath = path.join(base, `entry-${REALPATH_CACHE_MAX}`);
+    normalizeProjectPath(overflowPath);
+    const afterOverflow = getRealpathCacheInfo();
+    assert.equal(afterOverflow.size, REALPATH_CACHE_MAX, 'cache must evict one entry, not clear wholesale');
+    assert.ok(afterOverflow.keys.includes(path.resolve(firstPath)), 'recently touched entry must stay cached');
+    assert.ok(!afterOverflow.keys.includes(path.resolve(secondPath)), 'least-recently-used entry must be evicted');
+    assert.ok(afterOverflow.keys.includes(path.resolve(overflowPath)), 'new entry must be cached');
   });
 });
