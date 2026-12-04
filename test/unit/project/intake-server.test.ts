@@ -196,6 +196,55 @@ describe('intake server hardening', () => {
     }
   });
 
+  it('prune closes every project outside the keep list, clears each affiliation, and is idempotent', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-intake-prune-'));
+    try {
+      const registry = new ProjectRegistry();
+      const pruned: string[] = [];
+      let staleId = '';
+      const server = new ProjectIntakeServer({
+        registry,
+        dataRoot: path.join(tmpDir, 'data'),
+        port: 0,
+        // false = this project has no capsule affiliation to clear; it must be reported, not dropped.
+        onProjectPruned: (projectId) => { pruned.push(projectId); return projectId !== staleId; },
+      });
+      const keepPath = path.join(tmpDir, 'keep');
+      const junkPath = path.join(tmpDir, 'junk');
+      const stalePath = path.join(tmpDir, 'stale');
+      fs.mkdirSync(keepPath);
+      fs.mkdirSync(junkPath);
+      fs.mkdirSync(stalePath);
+      const keep = server.openProject({ name: 'Keep', path: keepPath });
+      const junk = server.openProject({ name: 'Junk', path: junkPath });
+      const stale = server.openProject({ name: 'Stale', path: stalePath });
+      staleId = stale.project.id;
+
+      const result = server.pruneProjects([keep.project.id, '   ']);
+      assert.deepEqual([...result.closed].sort(), [junk.project.id, stale.project.id].sort());
+      assert.equal(result.kept, 1);
+      assert.equal(result.affiliationCleared, 1);
+      assert.deepEqual(result.affiliationKept, [stale.project.id]);
+      assert.deepEqual([...pruned].sort(), [junk.project.id, stale.project.id].sort());
+      assert.deepEqual(server.list().map((row) => row.project.id), [keep.project.id]);
+
+      const again = server.pruneProjects([keep.project.id]);
+      assert.deepEqual(again.closed, [], 'an already-closed row is never reported twice');
+      assert.equal(pruned.length, 2, 'the prune hook runs once per row it closes');
+
+      const port = await server.start();
+      try {
+        const routed = await send(port, 'POST', '/projects/prune', JSON.stringify({ keep: [keep.project.id] }));
+        assert.equal(routed.status, 200);
+        assert.deepEqual(routed.json.closed, []);
+      } finally {
+        server.dispose();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it('evicts oldest realpath cache entries incrementally instead of clearing wholesale', () => {
     const base = path.join(os.tmpdir(), `antifan-cache-evict-${process.pid}-${Date.now()}`);
     const firstPath = path.join(base, 'entry-0');

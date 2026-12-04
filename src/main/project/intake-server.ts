@@ -28,6 +28,12 @@ export interface IntakeServerOptions {
   readonly onChange?: (change: IntakeChange) => void;
   /** Opens the project's (or one workspace's) Web tab; true when the app opened it. */
   readonly onOpenTab?: (project: ProjectRecord, workspace: WorkspaceRecord) => boolean | Promise<boolean>;
+  /**
+   * Called for every project a prune closes, and the app's only chance to make the close
+   * durable: the registry is rebuilt from capsule affiliations on each start, so a closed row
+   * whose capsule still claims it comes back on the next boot. True = the affiliation was cleared.
+   */
+  readonly onProjectPruned?: (projectId: string) => boolean;
   readonly port?: number;
   readonly host?: string;
   readonly log?: (message: string) => void;
@@ -83,6 +89,7 @@ export class ProjectIntakeServer {
   private readonly dataRoot: string;
   private readonly onChange: ((change: IntakeChange) => void) | undefined;
   private readonly onOpenTab: ((project: ProjectRecord, workspace: WorkspaceRecord) => boolean | Promise<boolean>) | undefined;
+  private readonly onProjectPruned: ((projectId: string) => boolean) | undefined;
   private readonly requestedPort: number;
   private readonly host: string;
   private readonly log: (message: string) => void;
@@ -94,6 +101,7 @@ export class ProjectIntakeServer {
     this.dataRoot = options.dataRoot;
     this.onChange = options.onChange;
     this.onOpenTab = options.onOpenTab;
+    this.onProjectPruned = options.onProjectPruned;
     this.requestedPort = options.port ?? DEFAULT_PORT;
     this.host = options.host ?? '127.0.0.1';
     this.log = options.log ?? (() => {});
@@ -203,6 +211,42 @@ export class ProjectIntakeServer {
     return true;
   }
 
+  /**
+   * Closes every open project outside `keepProjectIds` and asks the app to clear the capsule
+   * affiliation behind it. Saved tabs and appearance are untouched: a prune removes the row, it
+   * does not remove the project's history. A capsule left claiming a pruned project would
+   * re-register it on the next boot, so an uncleared affiliation fails the project, not just a
+   * log line.
+   */
+  pruneProjects(keepProjectIds: readonly string[]): { closed: string[]; kept: number; affiliationCleared: number; affiliationKept: string[] } {
+    const keep = new Set(keepProjectIds.map((id) => id.trim()).filter((id) => id.length > 0));
+    const closed: string[] = [];
+    const affiliationKept: string[] = [];
+    let affiliationCleared = 0;
+    for (const project of this.registry.listProjects()) {
+      if (project.state !== 'open' || keep.has(project.id)) continue;
+      try {
+        this.registry.closeProject(project.id);
+      } catch {
+        continue;
+      }
+      closed.push(project.id);
+      if (!this.onProjectPruned) continue;
+      try {
+        if (this.onProjectPruned(project.id)) {
+          affiliationCleared++;
+        } else {
+          affiliationKept.push(project.id);
+        }
+      } catch {
+        affiliationKept.push(project.id);
+      }
+    }
+    for (const projectId of closed) this.onChange?.({ kind: 'project-closed', projectId });
+    this.log(`intake: pruned ${closed.length} project(s); affiliations cleared ${affiliationCleared}, kept ${affiliationKept.length}`);
+    return { closed, kept: keep.size, affiliationCleared, affiliationKept };
+  }
+
   list(): Array<{ project: ProjectRecord; workspaces: WorkspaceRecord[] }> {
     return this.registry
       .listProjects()
@@ -289,6 +333,14 @@ export class ProjectIntakeServer {
     if (req.method === 'POST' && pathname === '/projects') {
       const result = this.openProject(await readJsonBody(req));
       return sendJson(res, 200, result);
+    }
+
+    if (req.method === 'POST' && pathname === '/projects/prune') {
+      const body = (await readJsonBody(req)) as { keep?: unknown } | undefined;
+      const keep = Array.isArray(body?.keep)
+        ? body.keep.filter((id): id is string => typeof id === 'string')
+        : [];
+      return sendJson(res, 200, this.pruneProjects(keep));
     }
 
     const openMatch = /^\/projects\/([^/]+)\/open$/.exec(pathname);

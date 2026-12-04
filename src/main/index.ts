@@ -3177,6 +3177,7 @@ function startProjectIntake(): void {
       scheduleProjectInventoryBroadcast();
     },
     onOpenTab: (project, workspace) => openWorkspaceWebTab(project, workspace),
+    onProjectPruned: (projectId) => clearCapsuleAffiliationForProject(projectId),
     log: (message) => console.warn(`[project-intake] ${message}`),
   });
   projectIntakeServer = server;
@@ -3369,6 +3370,27 @@ export function setProjectAppearanceEntry(payload: unknown): ProjectAppearanceRe
     ...(record.color ? { color: record.color } : {}),
     ...(record.starred ? { starred: true } : {}),
   };
+}
+
+/**
+ * A sidebar row outlives its registry record only through the capsule that claims it: every
+ * start registers a project for each capsule carrying an affiliation. Clearing the affiliation
+ * on every capsule that claims the project is what keeps a pruned row gone; the capsule record
+ * itself survives (kept as `explicit`, so the legacy mint never re-creates a project for it).
+ */
+function clearCapsuleAffiliationForProject(projectId: string): boolean {
+  if (!capsuleManager) return false;
+  let cleared = 0;
+  for (const capsule of capsuleManager.list()) {
+    if (capsule.projectId !== projectId) continue;
+    try {
+      capsuleManager.clearAffiliation(capsule.id);
+      cleared++;
+    } catch (err) {
+      recordLifecycleEvent('project-prune.affiliation-failed', { projectId, capsuleId: capsule.id, detail: String(err) });
+    }
+  }
+  return cleared > 0;
 }
 
 /**
