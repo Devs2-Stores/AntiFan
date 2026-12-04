@@ -10883,6 +10883,10 @@ function renderTabStrip(group, currentWraps, isSidebarLayout) {
     if (selected) ordered.push(webDetachBtn);
   }
   tabStripEl.classList.toggle('is-web-active', Boolean(webProjectId) && webSelectedProjectId === webProjectId);
+  // Only the project's Web tab would sit in this bar, with nothing to choose between: it steps
+  // out of the way so the Web Hub keeps the height. Temporary (owner, 04/12/2026): hide it for
+  // ~30 days, then delete this rule and its CSS if it never had to come back.
+  tabStripEl.classList.toggle('is-web-only', Boolean(webProjectId) && tabStripActive && tabs.length === 0);
   document.body.classList.toggle('is-strip-empty', tabStripActive && Boolean(group) && group.kind !== 'sleep' && tabs.length === 0);
   // Move only what is out of place, so an unchanged strip costs no DOM writes.
   ordered.forEach((el, i) => {
@@ -10894,8 +10898,9 @@ function renderTabStrip(group, currentWraps, isSidebarLayout) {
 
 /**
  * A project header clicked in the projects sidebar: show that project's strip and open the
- * tab last used there (else its first awake tab). A project with no terminal is shown with
- * an empty strip until the active tab moves.
+ * tab last used there (else its first awake tab). A project with no terminal opens its Web
+ * Hub instead: the window no longer dies with its last terminal (04/12/2026), so the Web tab
+ * is what the project is reached through, and an empty "no terminal" pane would be a dead end.
  */
 function selectStripGroup(key) {
   const group = stripGroupsByKey.get(key);
@@ -10906,6 +10911,13 @@ function selectStripGroup(key) {
     || tabs.find((s) => s.state !== 'sleeping')
     || tabs[0];
   if (!target) {
+    const projectId = webProjectIdOfGroup(group);
+    if (projectId && api && api.projectWeb && tabStripActive) {
+      // The focused terminal belongs to another project and is hidden now: keys must not reach it.
+      if (document.activeElement && container.contains(document.activeElement)) document.activeElement.blur();
+      selectWebForProject(projectId);
+      return;
+    }
     stripSelectedGroupKey = key;
     stripSelectedAtActiveId = activeId;
     clearWebSelection(false, true);

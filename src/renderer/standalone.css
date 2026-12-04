@@ -1692,6 +1692,13 @@ button {
   padding: 0 4px 2px 8px;
 }
 
+/* The project has no terminal, so this bar holds only its Web tab and nothing to choose
+   between: it is hidden and the row collapses for the Web Hub. Temporary (owner,
+   04/12/2026): remove with the `is-web-only` toggle if a month proves it unnecessary. */
+.standalone.tabs-sidebar > .terminal-tab-strip.is-web-only {
+  display: none;
+}
+
 /* One chrome row instead of two (owner Tài, 02/12/2026: "dẹp gọn vô, tối ưu vùng làm việc"): the
    brand sits above the sidebar, the terminal tab strip beside it, and the header's icon cluster at
    the strip's right end, so the terminal gains the header's ~45px. Narrow views keep the stacked

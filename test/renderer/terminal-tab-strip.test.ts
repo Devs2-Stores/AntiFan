@@ -97,24 +97,32 @@ describe('Renderer terminal tab strip', () => {
     assert.deepStrictEqual(stripIds(harness), ['a1', 'a2']);
   });
 
-  it('hides the other project\'s terminal while a project with no terminal is shown', async () => {
+  it('opens the Web Hub for a project with no terminal and hides the choice-less strip', async () => {
     const harness = await loadManager();
+    const docked: string[] = [];
+    harness.api.projectWeb = async (payload: { op: string; projectId?: string }) => {
+      if (payload.op === 'dock' && payload.projectId) docked.push(payload.projectId);
+      return { projects: {} };
+    };
     harness.api.listProjects = async () => ({ candidates: [], stored: [
       { projectId: 'pe', name: 'EMPTY', workspacePath: 'E:\\Work\\empty', status: 'LIVE' },
     ] });
     await harness.read<() => Promise<boolean>>('ensureProjectAppearance')();
     seed(harness, [{ id: 'a1', name: 'A1', state: 'running', ...project('pa', 'alpha') }], 'a1');
     const bodyHasEmpty = () => harness.read<boolean>("document.body.classList.contains('is-strip-empty')");
+    const bodyShowsWeb = () => harness.read<boolean>("document.body.classList.contains('is-web-shown')");
     assert.strictEqual(bodyHasEmpty(), false, 'a project with terminals shows its terminal');
 
     header(harness, 'project:pe').dispatch('click');
     await flush();
-    assert.deepStrictEqual(stripIds(harness), [], 'the empty project\'s strip holds no tab');
-    assert.strictEqual(bodyHasEmpty(), true, 'alpha\'s terminal is not shown under the empty project');
+    assert.deepStrictEqual(docked, ['pe'], 'the terminal-less project opens its Web Hub on the click');
+    assert.strictEqual(bodyShowsWeb(), true, 'the Web Hub takes the terminal area');
+    assert.strictEqual(harness.tabStrip.classList.contains('is-web-only'), true, 'the bar with only a Web tab is hidden');
 
     header(harness, 'project:pa').dispatch('click');
     await flush();
-    assert.strictEqual(bodyHasEmpty(), false, 'back to a project with terminals');
+    assert.strictEqual(bodyShowsWeb(), false, 'back to a project with terminals');
+    assert.strictEqual(harness.tabStrip.classList.contains('is-web-only'), false, 'its strip is back');
   });
 
   it('opens a terminal through the folder path when "+" is pressed in a folder section', async () => {
