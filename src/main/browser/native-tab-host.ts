@@ -10579,6 +10579,13 @@ export class NativeTabHost extends EventEmitter {
   private lastBoundTabsUnreadable: string | null = null;
 
   /**
+   * Last journaled idle-discard refusal reason per tab. A sweep runs every minute, so a row per
+   * sweep would rotate the journal out in minutes; a row per reason change names the guard that
+   * keeps a tab awake and still fits a day of history.
+   */
+  private idleRefusalReasons = new Map<string, string>();
+
+  /**
    * Stamp agent activity on `tabId`. Called by the three target-resolution
    * funnels (control-port resolveTargetTab, automation-host
    * resolveAutomationTargetId, bridge resolveDirectRpcTargetTab); surfaced in
@@ -11051,9 +11058,46 @@ export class NativeTabHost extends EventEmitter {
       idleMs: discardConfig.idleMs,
       enabled: true,
     });
+    this.journalIdleDiscardRefusals(candidates, toDiscard, { now, idleMs: discardConfig.idleMs });
     for (const id of toDiscard) {
       await this.hibernateTab(id);
     }
+  }
+
+  /**
+   * Journal the guard that kept each candidate awake, once per reason change. The discard decision
+   * itself stays in `selectIdleTabsToDiscard`; this only names its outcome so a green dot that never
+   * greys can be traced to `visible`, `agent-locked`, `playing-media`, `dirty-form` and so on.
+   */
+  private journalIdleDiscardRefusals(
+    candidates: readonly IdleTabDiscardCandidate[],
+    discarded: readonly string[],
+    ctx: { now: number; idleMs: number }
+  ): void {
+    const discardedSet = new Set(discarded);
+    const seen = new Set<string>();
+    // A harness can build a host without running field initializers, so the map is created on use.
+    const reasons = (this.idleRefusalReasons ??= new Map<string, string>());
+    for (const candidate of candidates) {
+      seen.add(candidate.id);
+      if (discardedSet.has(candidate.id)) {
+        reasons.delete(candidate.id);
+        continue;
+      }
+      const decision = evaluateIdleTabDiscard(candidate, { now: ctx.now, idleMs: ctx.idleMs, enabled: true });
+      if (decision.discard || decision.reason === 'already-discarded') {
+        reasons.delete(candidate.id);
+        continue;
+      }
+      if (reasons.get(candidate.id) === decision.reason) continue;
+      reasons.set(candidate.id, decision.reason);
+      recordLifecycleEvent('tabhost.idleDiscardRefused', {
+        tabId: candidate.id,
+        reason: decision.reason,
+        idleForMs: 'idleForMs' in decision && typeof decision.idleForMs === 'number' ? Math.round(decision.idleForMs) : null,
+      });
+    }
+    for (const id of [...reasons.keys()]) if (!seen.has(id)) reasons.delete(id);
   }
 
   /**
