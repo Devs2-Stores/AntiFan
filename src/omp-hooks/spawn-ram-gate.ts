@@ -20,6 +20,14 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import {
+  createHeavySlotRegistry,
+  evaluateHeavyCommandGate,
+  releaseHeavyCommandForEvent,
+  releaseHeavyCommandsForSession,
+} from "./heavy-cmd-gate";
+
+export * from "./heavy-cmd-gate";
 
 export const SPAWN_RAM_GATE_CODES = {
   RAM_PRESSURE: "REFUSED_SPAWN_RAM_PRESSURE",
@@ -49,6 +57,7 @@ export const DEFAULT_SUBAGENT_POLL_MS = 2_000;
 export interface SpawnGateHookEvent {
   toolName?: unknown;
   name?: unknown;
+  toolCallId?: unknown;
   input?: unknown;
   args?: unknown;
 }
@@ -60,7 +69,7 @@ export interface SpawnGateHookDecision {
 
 export interface SpawnGatePi {
   on(
-    event: "tool_call",
+    event: "tool_call" | "tool_result" | "before_agent_start" | "session_shutdown",
     handler: (
       event: SpawnGateHookEvent,
       ctx?: unknown,
@@ -429,12 +438,44 @@ export async function evaluateSubagentSpawnGate(
 
 export default function spawnRamGateHook(pi: SpawnGatePi): void {
   if (!pi || typeof pi.on !== "function") return;
-  pi.on("tool_call", async (event: SpawnGateHookEvent) => {
+  const heavyRegistry = createHeavySlotRegistry();
+
+  pi.on("tool_call", async (event: SpawnGateHookEvent, ctx?: unknown) => {
     try {
-      return await evaluateSubagentSpawnGate(event);
+      if (isSubagentSpawnTool(event)) {
+        return await evaluateSubagentSpawnGate(event);
+      }
+      return await evaluateHeavyCommandGate(event, { ctx, registry: heavyRegistry });
     } catch {
       // Fail open: a hook error must never trap an OMP session.
       return undefined;
     }
+  });
+
+  pi.on("tool_result", (event: SpawnGateHookEvent, ctx?: unknown) => {
+    try {
+      releaseHeavyCommandForEvent(event, ctx, heavyRegistry);
+    } catch {
+      // ignore release errors
+    }
+    return undefined;
+  });
+
+  pi.on("before_agent_start", (_event: SpawnGateHookEvent, ctx?: unknown) => {
+    try {
+      releaseHeavyCommandsForSession(ctx, heavyRegistry);
+    } catch {
+      // ignore release errors
+    }
+    return undefined;
+  });
+
+  pi.on("session_shutdown", (_event: SpawnGateHookEvent, ctx?: unknown) => {
+    try {
+      releaseHeavyCommandsForSession(ctx, heavyRegistry);
+    } catch {
+      // ignore release errors
+    }
+    return undefined;
   });
 }
