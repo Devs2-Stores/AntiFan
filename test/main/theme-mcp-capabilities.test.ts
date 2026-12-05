@@ -149,6 +149,11 @@ describe('Theme QA MCP Capabilities', () => {
     assert.ok(toolNames.includes('theme.debug_bundle'));
     assert.ok(toolNames.includes('antifan_theme_qa_validate'));
     assert.ok(toolNames.includes('antifan_theme_debug_bundle'));
+    assert.ok(!toolNames.includes('theme.unlock_storefront'), 'write tool must not appear in read grant');
+
+    const writeToolNames = catalogue.list({ grant: 'write' }).map((t) => t.name);
+    assert.ok(writeToolNames.includes('theme.unlock_storefront'));
+    assert.ok(writeToolNames.includes('anti.theme.unlock_storefront'));
   });
 
   it('executes theme.debug_bundle with hierarchy and passive cart telemetry', async () => {

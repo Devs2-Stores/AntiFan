@@ -200,6 +200,7 @@ test('alias rows publish the same inputSchema as their base', () => {
     ['anti.theme.qa_validate', 'theme.qa_validate'],
     ['anti.theme.debug_bundle', 'theme.debug_bundle'],
     ['anti.theme.style_override', 'theme.style_override'],
+    ['anti.theme.unlock_storefront', 'theme.unlock_storefront'],
     ['storefront.resolve_product', 'theme.resolve_product'],
   ]) {
     assert.deepEqual(published(alias).inputSchema, published(base).inputSchema, alias);

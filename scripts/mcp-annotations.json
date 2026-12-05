@@ -163,6 +163,9 @@
   "destructiveHint": false,
   "idempotentHint": true
  },
+ "theme.unlock_storefront": {
+  "destructiveHint": false
+ },
  "anti.agent.file_upload": {
   "destructiveHint": false
  },
@@ -570,6 +573,9 @@
  "anti.theme.style_override": {
   "destructiveHint": false,
   "idempotentHint": true
+ },
+ "anti.theme.unlock_storefront": {
+  "destructiveHint": false
  },
  "storefront.resolve_product": {
   "readOnlyHint": true

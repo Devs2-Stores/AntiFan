@@ -28,6 +28,7 @@ import {
   type QaSettleOverrides,
   type QaProfile,
 } from '../qa/theme-qa-workflow';
+import { STOREFRONT_PASSWORD_RECOVERY, isStorefrontPasswordUrl } from '../qa/theme-qa-workflow';
 import { dispositionFor, isRebindableStale, type RefusalDisposition } from '../qa/qa-state';
 import { boundQaReportResponse } from '../qa/qa-response-bounds';
 import { acquireQaRunLockWithWait, DEFAULT_QA_BUSY_WAIT_MS, MAX_QA_BUSY_WAIT_MS, type QaRunLockHandle } from '../qa/qa-run-lock';
@@ -43,6 +44,7 @@ import { registerQaProbeCapabilities } from './qa-probe-capabilities';
 import { registerSheetCapabilities } from './sheet-capabilities';
 import { registerPerfCapabilities } from './perf-capabilities';
 import { registerExtractCapabilities } from './extract-capabilities';
+import { unlockStorefront } from './storefront-unlock';
 import { recordFallbackTelemetry, FallbackTelemetryPayload } from '../telemetry/fallback-recorder';
 import { IssueRegister, VerificationVerdict } from '../session/issue-register';
 import { VerificationEvaluator, deriveFailureSignature, resolvePreviousLifecycle } from '../verification/verification-evaluator';
@@ -3520,7 +3522,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
                 `Theme QA route gate failed on tab '${effectiveTarget.tabId}': ${routeCheck.reason || routeCheck.status} (observed: ${routeCheck.observedUrl || 'unknown'})`
               );
             }
-            authLandingNote = `AUTH_REDIRECT: Route '${params.expectedUrl}' landed on authentication page '${routeCheck.observedUrl}' (${routeCheck.code}); the page is not graded`;
+            authLandingNote = `AUTH_REDIRECT: Route '${params.expectedUrl}' landed on authentication page '${routeCheck.observedUrl}' (${routeCheck.code}); the page is not graded${isStorefrontPasswordUrl(routeCheck.observedUrl) ? `. ${STOREFRONT_PASSWORD_RECOVERY}` : ''}`;
           }
         }
         // Auto-recovery is bounded to ONE safe rebind: when TARGET_STALE fires during validate
@@ -4192,6 +4194,34 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     policy: makeBrowserPolicy({ effect: 'read', risk: 'read', requiresBrowserTarget: true, lane: 'short-passive', timeoutMs: 30_000 }),
     inputSchema: { type: 'object', properties: { handle: { type: 'string' }, tabId: { type: 'string' } } },
     execute: (params: Record<string, unknown>, context) => catalogue.get('theme.resolve_product')!.execute(params, context),
+  });
+  const unlockStorefrontPolicy = makeBrowserPolicy({ effect: 'interactive-effect', risk: 'write', requiresBrowserTarget: true, lane: 'viewport-gate', timeoutMs: 45_000 });
+  const unlockStorefrontSchema = {
+    type: 'object',
+    properties: {
+      tabId: { type: 'string', description: 'Target tab ID' },
+      password: { type: 'string', description: 'Storefront password; omit on Haravan to try the workspace default once, required on Shopify' },
+      platform: { type: 'string', enum: ['haravan', 'shopify'], description: 'Override platform detection' },
+    },
+  };
+  const unlockStorefrontDescription = 'Open a /password-protected storefront on the bound tab with one form submission (per-host single-flight, cooldown after a rejection or HTTP 429). Haravan: default password tried once if password is omitted; Shopify: password required. Never touches CAPTCHA/Turnstile.';
+  catalogue.register({
+    name: 'theme.unlock_storefront',
+    description: unlockStorefrontDescription,
+    risk: 'write',
+    requiresBrowserTarget: true,
+    policy: unlockStorefrontPolicy,
+    inputSchema: unlockStorefrontSchema,
+    execute: (params: Record<string, unknown>, context) => unlockStorefront(browser, context.browserTarget as BrowserTarget, params),
+  });
+  catalogue.register({
+    name: 'anti.theme.unlock_storefront',
+    description: 'Alias for theme.unlock_storefront',
+    risk: 'write',
+    requiresBrowserTarget: true,
+    policy: unlockStorefrontPolicy,
+    inputSchema: unlockStorefrontSchema,
+    execute: (params: Record<string, unknown>, context) => catalogue.get('theme.unlock_storefront')!.execute(params, context),
   });
   catalogue.register({
     name: 'theme.style_override',

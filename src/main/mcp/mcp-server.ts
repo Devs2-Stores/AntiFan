@@ -109,6 +109,8 @@ const TOOL_ALIASES: ReadonlyMap<string, string> = new Map(Object.entries({
   'theme.resolve_product': 'theme.resolve_product',
   'anti.theme.style_override': 'theme.style_override',
   'theme.style_override': 'theme.style_override',
+  'anti.theme.unlock_storefront': 'theme.unlock_storefront',
+  'theme.unlock_storefront': 'theme.unlock_storefront',
   'anti.theme.qa_repair.begin': 'antifan_theme_qa_repair_begin',
   'theme.qa_repair.begin': 'antifan_theme_qa_repair_begin',
   'anti.theme.qa_repair.verify': 'antifan_theme_qa_repair_verify',
