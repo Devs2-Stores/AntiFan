@@ -226,6 +226,21 @@ const HEAVY_NPM_TSC_SCRIPTS = new Set(["compile", "rebuild", "build:site-clone"]
 const HEAVY_NPM_SCRIPT_RE =
   /^(?:compile|rebuild|typecheck(?::.+)?|build:site-clone|verify(?::.+)?|test(?::.+)?|smoke(?::.+)?|benchmark(?::.+)?|certify(?::.+)?|soak(?::.+)?|package)$/i;
 
+const PKG_LEADING_VALUE_FLAGS = new Set([
+  "--prefix",
+  "--cwd",
+  "--dir",
+  "--filter",
+  "--workspace",
+  "--userconfig",
+  "--cache",
+  "--registry",
+  "--loglevel",
+  "--config",
+  "-C",
+  "-F",
+]);
+
 const STANDALONE_TEST_RUNNERS = new Set(["vitest", "jest", "mocha", "ava", "pytest"]);
 
 const NODE_VALUE_FLAGS = new Set([
@@ -333,10 +348,31 @@ function withoutCommitMessages(text: string): string {
   );
 }
 
+function isWindowsTrailingPathQuote(text: string, quoteStartIdx: number, slashIdx: number): boolean {
+  if (text.charAt(slashIdx + 1) !== '"') return false;
+  const afterQuote = text.charAt(slashIdx + 2);
+  if (afterQuote !== "" && !/[\s;&|)]/.test(afterQuote)) return false;
+  const quoteContent = text.slice(quoteStartIdx + 1, slashIdx);
+  return (
+    /(?:^[A-Za-z]:\\|^\\\\|^\.{1,2}\\)/.test(quoteContent) ||
+    (/^[A-Za-z0-9_.:-]+\\/.test(quoteContent) && !/\s/.test(quoteContent))
+  );
+}
+
+function isWindowsUnquotedPathTrailingSlash(current: string, nextCh: string): boolean {
+  if (nextCh !== ";" && nextCh !== "&" && nextCh !== "|" && nextCh !== "\n" && nextCh !== "\r") {
+    return false;
+  }
+  const lastWord = current.slice(Math.max(current.lastIndexOf(" "), current.lastIndexOf("\t")) + 1);
+  if (lastWord.length === 0) return false;
+  return /(?:^[A-Za-z]:\\|^\\\\|^\.{1,2}\\)/.test(lastWord) || lastWord.includes("\\");
+}
+
 function splitSequentialStatements(text: string): string[] {
   const statements: string[] = [];
   let current = "";
   let quote: '"' | "'" | "`" | null = null;
+  let quoteStart = -1;
   let braceDepth = 0;
 
   const isCallOperatorAmpersand = (idx: number): boolean => {
@@ -354,6 +390,10 @@ function splitSequentialStatements(text: string): string[] {
     const ch = text.charAt(i);
     if (quote !== null) {
       if (ch === "\\" && quote !== "'") {
+        if (quote === '"' && isWindowsTrailingPathQuote(text, quoteStart, i)) {
+          current += ch;
+          continue;
+        }
         current += ch + text.charAt(i + 1);
         i += 1;
         continue;
@@ -368,12 +408,17 @@ function splitSequentialStatements(text: string): string[] {
       continue;
     }
     if (ch === "\\") {
+      if (isWindowsUnquotedPathTrailingSlash(current, text.charAt(i + 1))) {
+        current += ch;
+        continue;
+      }
       current += ch + text.charAt(i + 1);
       i += 1;
       continue;
     }
     if (ch === '"' || ch === "'" || ch === "`") {
       quote = ch;
+      quoteStart = i;
       current += ch;
       continue;
     }
@@ -421,12 +466,17 @@ function splitPipelineStages(statement: string): string[] {
   const stages: string[] = [];
   let current = "";
   let quote: '"' | "'" | "`" | null = null;
+  let quoteStart = -1;
   let braceDepth = 0;
 
   for (let i = 0; i < statement.length; i += 1) {
     const ch = statement.charAt(i);
     if (quote !== null) {
       if ((ch === "\\" || ch === "`") && quote === '"') {
+        if (ch === "\\" && isWindowsTrailingPathQuote(statement, quoteStart, i)) {
+          current += ch;
+          continue;
+        }
         current += ch + statement.charAt(i + 1);
         i += 1;
         continue;
@@ -436,12 +486,17 @@ function splitPipelineStages(statement: string): string[] {
       continue;
     }
     if (ch === "\\") {
+      if (isWindowsUnquotedPathTrailingSlash(current, statement.charAt(i + 1))) {
+        current += ch;
+        continue;
+      }
       current += ch + statement.charAt(i + 1);
       i += 1;
       continue;
     }
     if (ch === '"' || ch === "'" || ch === "`") {
       quote = ch;
+      quoteStart = i;
       current += ch;
       continue;
     }
@@ -472,6 +527,7 @@ function tokenizeStage(stage: string): ShellToken[] {
   let value = "";
   let quoted = false;
   let quote: '"' | "'" | "`" | null = null;
+  let quoteStart = -1;
   let parenDepth = 0;
   let braceDepth = 0;
 
@@ -489,6 +545,10 @@ function tokenizeStage(stage: string): ShellToken[] {
     if (quote !== null) {
       raw += ch;
       if ((ch === "\\" && quote !== "'") || (ch === "`" && quote === '"')) {
+        if (ch === "\\" && quote === '"' && isWindowsTrailingPathQuote(stage, quoteStart, i)) {
+          value += ch;
+          continue;
+        }
         const next = stage.charAt(i + 1);
         if (next.length > 0) {
           raw += next;
@@ -506,6 +566,7 @@ function tokenizeStage(stage: string): ShellToken[] {
     }
     if (ch === '"' || ch === "'" || ch === "`") {
       quote = ch;
+      quoteStart = i;
       quoted = true;
       raw += ch;
       continue;
@@ -733,31 +794,65 @@ export function classifyHeavyEval(language: unknown, code: unknown, depth = 0): 
   return null;
 }
 
+function isPkgLeadingValueFlag(verb: string, flag: string): boolean {
+  if (flag.includes("=")) return false;
+  if (PKG_LEADING_VALUE_FLAGS.has(flag)) return true;
+  if (verb === "npm" && flag === "-w") return true;
+  if (verb === "bun" && flag === "-c") return true;
+  return false;
+}
+
 function classifyPackageRunner(verb: string, args: ShellToken[], stage: string): HeavyCommandMatch | null {
   const pkgExec = verb === "npx" || verb === "pnpx" || verb === "bunx";
   let i = 0;
 
   if (!pkgExec) {
-    if (args.length === 0) return null;
-    const first = args[0]?.value.toLowerCase() ?? "";
+    while (i < args.length) {
+      const val = args[i]?.value ?? "";
+      const lower = val.toLowerCase();
+      if (val === "--") break;
+      if (LIGHT_INFO_FLAGS.has(lower)) return null;
+      if (val.startsWith("-")) {
+        i += isPkgLeadingValueFlag(verb, val) ? 2 : 1;
+        continue;
+      }
+      break;
+    }
+    if (i >= args.length) return null;
+    const first = args[i]?.value.toLowerCase() ?? "";
     if (first === "exec") {
-      i = 1;
+      i += 1;
     } else if (first === "t" || first === "test") {
-      const rest = args.slice(1);
+      const rest = args.slice(i + 1);
       if (hasLightInfoFlag(rest)) return null;
       return { kind: "test", label: `${verb} test`, stage };
     } else if (first === "run" || first === "run-script") {
-      const scriptTok = args[1];
+      let j = i + 1;
+      while (j < args.length) {
+        const val = args[j]?.value ?? "";
+        const lower = val.toLowerCase();
+        if (val === "--") {
+          j += 1;
+          break;
+        }
+        if (LIGHT_INFO_FLAGS.has(lower)) return null;
+        if (val.startsWith("-")) {
+          j += isPkgLeadingValueFlag(verb, val) ? 2 : 1;
+          continue;
+        }
+        break;
+      }
+      const scriptTok = args[j];
       if (!scriptTok) return null;
       const scriptName = scriptTok.value.trim();
-      const rest = args.slice(2);
+      const rest = args.slice(j + 1);
       if (hasLightInfoFlag(rest) || !HEAVY_NPM_SCRIPT_RE.test(scriptName)) return null;
       const lower = scriptName.toLowerCase();
       const kind: HeavyCommandKind =
         HEAVY_NPM_TSC_SCRIPTS.has(lower) || lower.startsWith("typecheck") ? "tsc" : "test";
       return { kind, label: `${verb} run ${scriptName}`, stage };
     } else if ((verb === "yarn" || verb === "pnpm") && HEAVY_NPM_SCRIPT_RE.test(first)) {
-      const rest = args.slice(1);
+      const rest = args.slice(i + 1);
       if (hasLightInfoFlag(rest)) return null;
       const kind: HeavyCommandKind =
         HEAVY_NPM_TSC_SCRIPTS.has(first) || first.startsWith("typecheck") ? "tsc" : "test";
@@ -1204,9 +1299,11 @@ export function releaseHeavySlot(lease: HeavySlotLease | null | undefined): bool
   if (!lease || !lease.file) return false;
   try {
     const current = readSlotRecordSafe(lease.file);
-    // Only unlink when this lease's token still owns the lock, so a late release cannot drop another process's slot.
-    if (current && current.token && lease.token && current.token !== lease.token) {
-      return false;
+    // Only unlink when this lease's token still owns the lock, so a late release cannot drop another process's slot (including a 0-byte mid-write lock).
+    if (lease.token) {
+      if (!current || current.token !== lease.token) {
+        return false;
+      }
     }
     fs.unlinkSync(lease.file);
     return true;

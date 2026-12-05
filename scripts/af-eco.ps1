@@ -261,7 +261,16 @@ foreach ($daemonJsonPath in @('E:\Work\.antifan-data\daemon-host\daemon.json', '
       if ($dj -and $dj.pid) {
         $dp = [int]$dj.pid
         if ($dp -gt 0 -and $procById.ContainsKey($dp)) {
-          [void]$daemonHandshakePids.Add($dp)
+          $dProc = $procById[$dp]
+          $dName = [string]$dProc.Name
+          $dCmd = [string]$dProc.CommandLine
+          $dExe = [string]$dProc.ExecutablePath
+          $isValidDaemonName = ($dName -ieq 'node.exe' -or $dName -ieq 'electron.exe' -or $dName -ieq 'Orca.exe')
+          $hasDaemonMarker = ($dCmd -match 'daemon-entry\.js' -or $dCmd -match 'daemon-host' -or $dExe -match 'daemon-host')
+          $isRendererOrCrashpad = ($dCmd -match '--type=renderer' -or $dCmd -match '--type=crashpad-handler')
+          if ($isValidDaemonName -and $hasDaemonMarker -and -not $isRendererOrCrashpad) {
+            [void]$daemonHandshakePids.Add($dp)
+          }
         }
       }
     } catch {

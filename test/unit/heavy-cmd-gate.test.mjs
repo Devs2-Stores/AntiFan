@@ -71,6 +71,10 @@ describe("OMP pre-hook: heavy-cmd-gate beside spawn-ram-gate", () => {
       ["npx playwright test", "test"],
       ["pytest", "test"],
       ["cd sub && npx tsc -p ./", "tsc"],
+      ['cd "E:\\Work\\apps\\AntiFan\\" && npx tsc -p ./', "tsc"],
+      ["cd E:\\Work\\apps\\AntiFan\\; npx tsc -p ./", "tsc"],
+      ["npm --prefix packages/super-core test", "test"],
+      ["pnpm -C packages/foo test", "test"],
       ['powershell -Command "npx tsc -p ./"', "tsc"],
       ["powershell -File scripts/verify-in-worktree.ps1 -Ref HEAD", "test"],
     ];
@@ -100,6 +104,10 @@ describe("OMP pre-hook: heavy-cmd-gate beside spawn-ram-gate", () => {
       "node scripts/verify-changed.mjs --plan",
       "node scripts/leader/tsc-slot.mjs --status",
       "npm run hooks:check",
+      "npm --prefix packages/super-core run hooks:check",
+      "pnpm -C packages/foo test --help",
+      'echo "quoted \\"npx tsc -p ./\\" text"',
+      'find . -name "*.ts" -exec echo tsc \\;',
       "npm run audit",
       "powershell -File scripts/verify-in-worktree.ps1 -Cleanup",
     ];
@@ -223,6 +231,14 @@ describe("OMP pre-hook: heavy-cmd-gate beside spawn-ram-gate", () => {
     const wrongRelease = mod.releaseHeavySlot({ ...l0, token: "wrong-token" });
     assert.equal(wrongRelease, false);
     assert.equal(fs.existsSync(l0.file), true);
+
+    // A 0-byte mid-write lock file created after reclaim must never be unlinked by an old lease.
+    const zeroByteFile = path.join(slotDir, "slot-0-zero.lock");
+    fs.writeFileSync(zeroByteFile, "");
+    const zeroRelease = mod.releaseHeavySlot({ ...l0, file: zeroByteFile });
+    assert.equal(zeroRelease, false);
+    assert.equal(fs.existsSync(zeroByteFile), true);
+    fs.unlinkSync(zeroByteFile);
 
     assert.equal(mod.releaseHeavySlot(l0), true);
     assert.equal(mod.releaseHeavySlot(l1), true);
