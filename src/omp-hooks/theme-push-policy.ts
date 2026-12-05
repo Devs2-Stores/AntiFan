@@ -35,6 +35,8 @@ export const THEME_PUSH_CODES = {
   VIA_EVAL: "REFUSED_THEME_VIA_EVAL",
   /** The line names the theme CLI in a shape the rules cannot read: wrapper, subshell, quoted, line-continued. */
   COMPLEX: "REFUSED_THEME_COMPLEX",
+  /** Solo Dev belt 3: `theme delete|rm`, `--force`, `--prune`, `hrv|sapo logout`. */
+  DESTRUCTIVE: "REFUSED_THEME_DESTRUCTIVE",
 } as const;
 
 export interface ThemeCommand {
@@ -2793,4 +2795,361 @@ export function sapoBoundVerdict(
     code: THEME_PUSH_CODES.PUSH_UNVERIFIED,
     reason: `${THEME_PUSH_CODES.PUSH_UNVERIFIED}: could not prove the shop holds the bound theme ${boundThemeId} before '${cmd.text}' (sapo theme info --json: ${seen}). Run 'sapo theme info --json' alone in the theme folder and read its answer: if the login expired, run 'sapo login --oauth -s <store>' (one line), then 'sapo select <store>' if the theme is not the bound one, and retry.`,
   };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Solo Dev Local + 3 live-data safety belts (owner policy 2026-12-05)
+//
+// Every OMP/Orca/AGY session may run `hrv|haravan|sapo|shopify` freely - sign-in, fetch, pull, info,
+// list, push, dev, chained or piped, after a `cd` - with no terminal registry, no probe and no
+// per-command question. Only an actual theme-CLI command segment is read (the first word of a shell
+// segment, or the payload of `bash -c` / `cmd /c` / `powershell -Command`); a CLI name inside the
+// arguments, a string or a here-document of `orca`, `echo`, `gh`, `python`, `node` is text, not a command.
+// Three belts remain, and they are the only thing this section refuses:
+//   1. `hrv|haravan theme push` carries `--nodelete`.
+//   2. A push that is not narrowed away from `config/settings_data.json` (no `--only`, or an `--only`
+//      glob that reaches it) excludes it (`--ignore` / `-x`); `--only config/settings_data.json` is the
+//      deliberate way to push it.
+//   3. No `theme delete|rm`, no `--force`, no `--prune`, no `hrv|sapo logout`.
+// The AGY hook (`src/agy-hooks/antifan-leader-guard-agy.mjs`) carries a self-contained twin of this
+// reader; keep the two in step.
+// ---------------------------------------------------------------------------------------------
+
+export interface SoloDevCommand {
+  cli: "hrv" | "shopify" | "sapo";
+  /** The command is a theme command (`... theme <action>`, or a Sapo top-level shortcut such as `sapo push`). */
+  isTheme: boolean;
+  /** First positional word of the CLI, lower-cased (`theme`, `logout`, `push`, `whoiam`, ...); "" when none. */
+  top: string;
+  /** The theme action, lower-cased (`push`, `fetch`, `delete`, ...); "" when none. */
+  action: string;
+  /** Lower-cased words that start with `-`, after the CLI word. */
+  flags: string[];
+  /** Every word after the CLI word, quotes removed, redirections dropped. */
+  args: string[];
+  /** The words after the action word, for the file-selection reader. */
+  rest: string[];
+  /** `--help` / `-h` is present: the CLI prints usage and runs nothing. */
+  help: boolean;
+  /** Folder the command runs in after the `cd` / `Set-Location` words before it, or null when unknown. */
+  cwd: string | null;
+  /** The command from the CLI word on, for refusals and audit rows. */
+  text: string;
+}
+
+export type SoloDevLinePlan =
+  /** No theme CLI is run by this line. */
+  | { decision: "none" }
+  | { decision: "allow"; commands: SoloDevCommand[] }
+  | { decision: "block"; code: string; reason: string; command: string };
+
+const SOLO_SKIP_WORDS: Record<string, true> = Object.fromEntries(
+  "call command exec nohup time env sudo npx bunx".split(" ").map((word) => [word, true]),
+);
+const SOLO_CD_WORDS: Record<string, true> = Object.fromEntries(
+  "cd chdir set-location sl push-location pushd".split(" ").map((word) => [word, true]),
+);
+const SOLO_SHELL_WORDS: Record<string, true> = Object.fromEntries(
+  "bash sh zsh dash ksh cmd powershell pwsh".split(" ").map((word) => [word, true]),
+);
+const SOLO_SHELL_COMMAND_FLAG_RE = /^(?:-[a-z]*c|\/[ck]|-command)$/i;
+const SOLO_REDIRECT_RE = /^(?:\d*|&)(?:>>?|<)(.*)$/;
+const SOLO_DELETE_ACTIONS: Record<string, true> = { delete: true, rm: true, remove: true };
+/** Actions whose single-dash bundle `-f` means `--force`. */
+const SOLO_FORCE_SHORT_ACTIONS: Record<string, true> = { push: true, delete: true, rm: true, remove: true, publish: true };
+const SOLO_MAX_DEPTH = 3;
+
+/** Shell words of `text` grouped by command: split on `;`, `&&`, `||`, `|`, `&` and line breaks outside quotes; quotes removed. */
+function soloDevSegments(text: string): string[][] {
+  const segments: string[][] = [];
+  let words: string[] = [];
+  let word = "";
+  let hasWord = false;
+  let quote: string | null = null;
+  const endWord = (): void => {
+    if (hasWord) words.push(word);
+    word = "";
+    hasWord = false;
+  };
+  const endSegment = (): void => {
+    endWord();
+    if (words.length > 0) segments.push(words);
+    words = [];
+  };
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text.charAt(i);
+    if (quote !== null) {
+      if (ch === quote) quote = null;
+      else if (ch === "\\" && quote === '"' && text.charAt(i + 1) === '"') {
+        word += '"';
+        i += 1;
+      } else word += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      hasWord = true;
+    } else if (/\s/.test(ch) && ch !== "\n" && ch !== "\r") {
+      endWord();
+    } else if (ch === ";" || ch === "\n" || ch === "\r" || ch === "|") {
+      endSegment();
+    } else if (ch === "&") {
+      // `2>&1` and `&>` are redirections, every other `&` ends a command.
+      if (text.charAt(i - 1) === ">" || text.charAt(i + 1) === ">") {
+        word += ch;
+        hasWord = true;
+      } else endSegment();
+    } else {
+      word += ch;
+      hasWord = true;
+    }
+  }
+  endSegment();
+  return segments;
+}
+
+/** The words of one segment without redirections (`2>&1`, `> out`, `>/dev/null`, `< in`). */
+function soloDevWithoutRedirects(words: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < words.length; i += 1) {
+    const word = words[i] ?? "";
+    const match = SOLO_REDIRECT_RE.exec(word);
+    if (match === null) {
+      out.push(word);
+      continue;
+    }
+    if ((match[1] ?? "") === "") i += 1;
+  }
+  return out;
+}
+
+/** The folder a `cd` / `Set-Location` segment moves to, or null when it cannot be known statically. */
+function soloDevCdTarget(words: string[], cwd: string | null): string | null {
+  let i = 1;
+  let target: string | undefined;
+  while (i < words.length) {
+    const word = words[i] ?? "";
+    const lower = word.toLowerCase();
+    if (lower === "/d" || lower === "-l" || lower === "-p") i += 1;
+    else if (lower === "-path" || lower === "-literalpath") {
+      target = words[i + 1];
+      break;
+    } else if (word.startsWith("-") && word.length > 1) i += 1;
+    else {
+      target = word;
+      break;
+    }
+  }
+  if (target === undefined || target.length === 0 || /[$%~`]/.test(target) || target === "-") return null;
+  if (path.win32.isAbsolute(target) || path.posix.isAbsolute(target)) return path.resolve(target);
+  return cwd === null ? null : path.resolve(cwd, target);
+}
+
+/** The CLI word of a command position: the bare word, a path to its binary, never a folder named after it. */
+function soloDevCliOf(token: string): "hrv" | "shopify" | "sapo" | null {
+  const cli = cliOf(token);
+  if (cli === null || cli === "bizweb" || !isCliToken(token)) return null;
+  return cli;
+}
+
+function soloDevTrim(word: string): string {
+  return word.replace(/[)}]+$/, "");
+}
+
+function soloDevCommandFrom(cli: "hrv" | "shopify" | "sapo", head: string, args: string[], cwd: string | null): SoloDevCommand {
+  const flags = args.filter((word) => word.length > 1 && word.startsWith("-")).map((word) => soloDevTrim(word).toLowerCase());
+  const positional = (word: string): boolean => !word.startsWith("-");
+  let top = "";
+  let action = "";
+  let actionIndex = -1;
+  let isTheme = false;
+  let themeAt = -1;
+  for (let i = 0; i < args.length; i += 1) {
+    const word = args[i] ?? "";
+    if (word.toLowerCase() === "theme") {
+      themeAt = i;
+      break;
+    }
+    // Only global options (and their values) may stand between the CLI word and `theme`.
+    if (positional(word) && !/^\d+$/.test(word) && !(i > 0 && (args[i - 1] ?? "").startsWith("-"))) break;
+  }
+  if (themeAt >= 0) {
+    top = "theme";
+    isTheme = true;
+    for (let i = themeAt + 1; i < args.length; i += 1) {
+      const word = args[i] ?? "";
+      if (positional(word)) {
+        action = soloDevTrim(word).toLowerCase();
+        actionIndex = i;
+        break;
+      }
+    }
+  } else {
+    const at = args.findIndex(positional);
+    if (at >= 0) {
+      top = soloDevTrim(args[at] ?? "").toLowerCase();
+      actionIndex = at;
+      if (cli === "sapo") {
+        action = top === "pull" ? "fetch" : top;
+        isTheme = top === "push" || top === "fetch" || top === "pull" || top === "dev";
+      }
+    }
+  }
+  return {
+    cli,
+    isTheme,
+    top,
+    action,
+    flags,
+    args,
+    rest: actionIndex >= 0 ? args.slice(actionIndex + 1) : [],
+    help: flags.some((flag) => flag === "--help" || flag === "-h"),
+    cwd,
+    text: [head, ...args].join(" ").slice(0, 300),
+  };
+}
+
+function soloDevCollect(source: string, startCwd: string | null, depth: number, found: SoloDevCommand[]): void {
+  let cwd = startCwd;
+  for (const raw of soloDevSegments(maskHeredocBodies(source))) {
+    const words = soloDevWithoutRedirects(raw);
+    let i = 0;
+    for (; i < words.length; i += 1) {
+      const word = (words[i] ?? "").replace(/^[({]+/, "");
+      if (word.length === 0 || /^[A-Za-z_]\w*=/.test(word) || /^\$env:\w+=/i.test(word) || SOLO_SKIP_WORDS[word.toLowerCase()] === true) continue;
+      break;
+    }
+    const head = (words[i] ?? "").replace(/^[({]+/, "");
+    if (head.length === 0) continue;
+    const base = path.win32.basename(path.posix.basename(head)).toLowerCase().replace(/\.(?:cmd|exe|ps1|bat)$/, "");
+    if (SOLO_CD_WORDS[base] === true) {
+      cwd = soloDevCdTarget(words.slice(i), cwd);
+      continue;
+    }
+    const cli = soloDevCliOf(head);
+    if (cli !== null) {
+      found.push(soloDevCommandFrom(cli, head, words.slice(i + 1), cwd));
+      continue;
+    }
+    if (SOLO_SHELL_WORDS[base] === true && depth < SOLO_MAX_DEPTH) {
+      const rest = words.slice(i + 1);
+      const at = rest.findIndex((word) => SOLO_SHELL_COMMAND_FLAG_RE.test(word));
+      if (at >= 0) soloDevCollect(rest.slice(at + 1).join(" "), cwd, depth + 1, found);
+    }
+  }
+}
+
+/** Every theme-CLI command that a shell line runs, in order, each with the folder it runs in. */
+export function parseSoloDevCommands(source: string, cwd: string | null = null): SoloDevCommand[] {
+  if (typeof source !== "string" || source.length === 0) return [];
+  const found: SoloDevCommand[] = [];
+  soloDevCollect(source, cwd, 0, found);
+  return found;
+}
+
+/** The settings-data keys a CLI treats as one file: Sapo themes keep it under `config/` or `configs/`. */
+function soloDevSettingsKeys(cli: "hrv" | "shopify" | "sapo"): string[] {
+  return cli === "sapo" ? [SETTINGS_DATA_KEY, "configs/settings_data.json"] : [SETTINGS_DATA_KEY];
+}
+
+function soloDevSelection(cmd: SoloDevCommand, actionWord: "push" | "fetch"): { named: string[]; ignore: string[] } {
+  // Only `hrv theme push` takes its files as a positional list; Sapo and Shopify name them with --only alone.
+  return parseSettingsFileSelection(`${actionWord} ${cmd.rest.join(" ")}`, actionWord, cmd.cli === "hrv" ? "hrv" : "sapo");
+}
+
+function soloDevIgnores(ignore: string[], key: string): boolean {
+  return ignore.some((pattern) => pattern === key || globMatch(pattern, key) === true);
+}
+
+/** Whether an `--only` pattern may reach `key`. A bare `*` is read as "everything": the CLIs differ on whether it crosses `/`. */
+function soloDevReaches(pattern: string, key: string): boolean {
+  return pattern === "*" || globMatch(pattern, key) !== false;
+}
+
+/** True when a push sends the settings file at all: named exactly, reached by a glob, or selected by no `--only`. */
+export function soloDevPushTargetsSettingsData(cmd: SoloDevCommand): boolean {
+  if (cmd.action !== "push" || cmd.help) return false;
+  const { named, ignore } = soloDevSelection(cmd, "push");
+  return soloDevSettingsKeys(cmd.cli).some(
+    (key) => !soloDevIgnores(ignore, key) && (named.length === 0 || named.some((pattern) => pattern === key || soloDevReaches(pattern, key))),
+  );
+}
+
+/** True when a push would send the settings file without naming it: no `--only`, or an `--only` glob that reaches it, and no `--ignore` of it. */
+export function soloDevPushSendsSettingsUnnamed(cmd: SoloDevCommand): boolean {
+  if (cmd.action !== "push" || cmd.help) return false;
+  const { named, ignore } = soloDevSelection(cmd, "push");
+  return soloDevSettingsKeys(cmd.cli).some(
+    (key) => !soloDevIgnores(ignore, key) && (named.length === 0 || named.some((pattern) => pattern !== key && soloDevReaches(pattern, key))),
+  );
+}
+
+/** True when a fetch/pull refreshes `config/settings_data.json` (no `--only`, or an `--only` that names or reaches it). */
+export function soloDevFetchTargetsSettingsData(cmd: SoloDevCommand): boolean {
+  if (cmd.cli === "shopify" || cmd.action !== "fetch" || cmd.help) return false;
+  if (cmd.cli === "sapo") return true;
+  const { named, ignore } = soloDevSelection(cmd, "fetch");
+  if (soloDevIgnores(ignore, SETTINGS_DATA_KEY)) return false;
+  return named.length === 0 || named.some((pattern) => pattern === SETTINGS_DATA_KEY || globMatch(pattern, SETTINGS_DATA_KEY) === true);
+}
+
+function soloDevBlock(cmd: SoloDevCommand, code: string, why: string): { code: string; reason: string } {
+  return { code, reason: `${code}: '${cmd.text}' ${why}` };
+}
+
+/** The belt a command crosses, or null. A `--help` call prints usage and crosses none. */
+export function soloDevCommandRefusal(cmd: SoloDevCommand): { code: string; reason: string } | null {
+  if (cmd.help) return null;
+  const destructive = THEME_PUSH_CODES.DESTRUCTIVE;
+  if (cmd.top === "logout" && (cmd.cli === "hrv" || cmd.cli === "sapo")) {
+    return soloDevBlock(cmd, destructive, `signs the shared ${cmd.cli === "hrv" ? "Haravan" : "Sapo"} login out for every project on this machine. Do not run logout; ask the owner if it is really needed.`);
+  }
+  if (cmd.isTheme && SOLO_DELETE_ACTIONS[cmd.action] === true) {
+    return soloDevBlock(cmd, destructive, `deletes a theme on the shop. Do not run theme ${cmd.action}; the owner deletes themes in the admin.`);
+  }
+  const forceScoped = cmd.cli !== "shopify" || cmd.isTheme;
+  if (forceScoped) {
+    const long = cmd.flags.find((flag) => flag === "--force" || flag.startsWith("--force=") || flag === "--prune" || flag.startsWith("--prune="));
+    const short =
+      long === undefined && (SOLO_FORCE_SHORT_ACTIONS[cmd.action] === true || cmd.top === "refresh-all")
+        ? cmd.flags.find((flag) => isShortBundleWith(flag, "f"))
+        : undefined;
+    const used = long ?? short;
+    if (used !== undefined) {
+      return soloDevBlock(
+        cmd,
+        destructive,
+        `uses ${used.startsWith("--prune") ? "--prune, which deletes local files missing on the shop" : "--force, which overwrites changes made on the shop"}. Remove the flag and run it again.`,
+      );
+    }
+  }
+  if (cmd.cli === "hrv" && cmd.isTheme && cmd.action === "push" && !hasNodeleteFlag(cmd.flags)) {
+    return soloDevBlock(
+      cmd,
+      THEME_PUSH_CODES.PUSH_NODELETE,
+      "has no --nodelete, so hrv would delete every shop file this folder does not hold (apps' snippets and assets included). Add --nodelete.",
+    );
+  }
+  if (cmd.isTheme && cmd.action === "push" && soloDevPushSendsSettingsUnnamed(cmd)) {
+    return soloDevBlock(
+      cmd,
+      THEME_PUSH_CODES.PUSH_SETTINGS_DATA,
+      `would also push ${SETTINGS_DATA_KEY}, which the shop admin rewrites whenever the merchant saves. Add --ignore ${SETTINGS_DATA_KEY} (or -x), name the files with --only, or fetch it first (hrv theme fetch <themeId> --only ${SETTINGS_DATA_KEY}) and push --only ${SETTINGS_DATA_KEY} --nodelete.`,
+    );
+  }
+  return null;
+}
+
+/**
+ * Reads one shell line under the Solo Dev policy. Pure and synchronous: no probe, no registry, no
+ * environment. `none` when the line runs no theme CLI; `block` names the first belt a command crosses.
+ */
+export function planSoloDevThemeLine(source: string, opts: { cwd?: string | null } = {}): SoloDevLinePlan {
+  const commands = parseSoloDevCommands(source, opts.cwd ?? null);
+  if (commands.length === 0) return { decision: "none" };
+  for (const cmd of commands) {
+    const refusal = soloDevCommandRefusal(cmd);
+    if (refusal !== null) return { decision: "block", code: refusal.code, reason: refusal.reason, command: cmd.text };
+  }
+  return { decision: "allow", commands };
 }
