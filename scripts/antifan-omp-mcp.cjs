@@ -2552,6 +2552,10 @@ async function performPairingExchange(host, port, options = {}) {
       const grantInfo = resolveSessionGrantInfo();
       const declared = readDeclaredIdentityFromEnv();
       const boot = peekBootstrapNonBlocking();
+      const terminalSessionId = resolveTerminalSessionId();
+      const hintTabId = !terminalSessionId ? nonEmptyString(options && options.tabId) : undefined;
+      const hintProjectId = !terminalSessionId ? nonEmptyString(options && options.projectId) : undefined;
+      const effectiveDeclaredProjectId = declared.declaredProjectId || hintProjectId;
       const exchange = await httpJsonPost(host, port, '/api/pairing/exchange', {
         code,
         clientClass: 'mcp',
@@ -2562,11 +2566,11 @@ async function performPairingExchange(host, port, options = {}) {
         grantExplicit: grantInfo.explicit,
         defaultImplicitGrantWarn: grantInfo.defaultImplicitGrantWarn,
         proxyBuild: PROXY_BUILD,
-        tabId: process.env.ANTIFAN_BOUND_TAB_ID || undefined,
-        terminalSessionId: resolveTerminalSessionId(),
-        projectId: declared.declaredProjectId || boot?.projectId,
+        tabId: nonEmptyString(process.env.ANTIFAN_BOUND_TAB_ID) || hintTabId || undefined,
+        terminalSessionId,
+        projectId: effectiveDeclaredProjectId || boot?.projectId,
         workspaceId: declared.declaredWorkspaceId || boot?.workspaceId,
-        declaredProjectId: declared.declaredProjectId,
+        declaredProjectId: effectiveDeclaredProjectId,
         declaredWorkspaceId: declared.declaredWorkspaceId,
         declaredShopId: declared.declaredShopId,
         declaredEnvironment: declared.declaredEnvironment,
@@ -3123,13 +3127,17 @@ let healInFlight = null;
 async function autohealSession(options = {}) {
   const forceRenewal = Boolean(options && options.forceRenewal);
   const skipReuse = Boolean(options && options.skipReuse);
+  const tabId = nonEmptyString(options && options.tabId);
+  const projectId = nonEmptyString(options && options.projectId);
   if (healInFlight) {
     const existing = await healInFlight;
     if (!skipReuse && (!forceRenewal || (existing && existing.secret))) {
-      return existing;
+      if ((existing && existing.secret) || (!tabId && !projectId)) {
+        return existing;
+      }
     }
   }
-  const run = autohealSessionOnce({ forceRenewal, skipReuse }).finally(() => {
+  const run = autohealSessionOnce({ forceRenewal, skipReuse, tabId, projectId }).finally(() => {
     if (healInFlight === run) healInFlight = null;
   });
   healInFlight = run;
@@ -3210,6 +3218,8 @@ function parseAutohealRebindReceipt(resp, expectedTabId) {
 
 async function autohealPass(options = {}) {
   const skipReuse = Boolean(options && options.skipReuse);
+  const hintTabId = nonEmptyString(options && options.tabId);
+  const hintProjectId = nonEmptyString(options && options.projectId);
   const candidates = resolveFailoverCandidates();
   lastAutohealFailures = [];
   autohealRun += 1;
@@ -3237,7 +3247,7 @@ async function autohealPass(options = {}) {
       let authSecret = candidate.token || '';
       let pairedExchange = null;
       try {
-        pairedExchange = await performPairingExchange(candidate.host, candidate.port);
+        pairedExchange = await performPairingExchange(candidate.host, candidate.port, { tabId: hintTabId, projectId: hintProjectId });
         authSecret = pairedExchange.secret;
       } catch (pairErr) {
         // Keep the reason in BOTH branches. Falling through to a held secret is still worth ONE
@@ -3309,10 +3319,7 @@ async function autohealPass(options = {}) {
 
       let session = null;
       if (pairedExchange && pairedExchange.secret && pairedExchange.attachmentId && !pairedExchange.recoveredStaleAnchor) {
-        const boundEnvTabId =
-          typeof process.env.ANTIFAN_BOUND_TAB_ID === 'string' && process.env.ANTIFAN_BOUND_TAB_ID.trim()
-            ? process.env.ANTIFAN_BOUND_TAB_ID.trim()
-            : undefined;
+        const boundEnvTabId = nonEmptyString(process.env.ANTIFAN_BOUND_TAB_ID) || (!resolveTerminalSessionId() ? hintTabId : undefined);
         let resolvedTabId;
         try {
           const tabListId = 'tabs-' + crypto.randomUUID();
@@ -3438,16 +3445,19 @@ async function autohealPass(options = {}) {
           const declared = readDeclaredIdentityFromEnv();
           const allowedCaps = resolveAllowedCapabilities();
           const forbiddenCaps = resolveForbiddenCapabilities();
+          const effectiveHintTabId = !rawTerminalId ? hintTabId : undefined;
+          const effectiveHintProjectId = !rawTerminalId ? hintProjectId : undefined;
           const startParams = {
             backendId: 'cli',
             grant: targetGrant,
             grantExplicit: grantInfo.explicit,
             defaultImplicitGrantWarn: grantInfo.defaultImplicitGrantWarn,
             cwd: process.cwd(),
+            tabId: nonEmptyString(process.env.ANTIFAN_BOUND_TAB_ID) || effectiveHintTabId || undefined,
             attachmentId: pairedExchange?.attachmentId || undefined,
-            projectId: declared.declaredProjectId || pairedExchange?.projectId || undefined,
+            projectId: declared.declaredProjectId || pairedExchange?.projectId || effectiveHintProjectId || undefined,
             workspaceId: declared.declaredWorkspaceId || pairedExchange?.workspaceId || undefined,
-            declaredProjectId: declared.declaredProjectId,
+            declaredProjectId: declared.declaredProjectId || effectiveHintProjectId || undefined,
             declaredWorkspaceId: declared.declaredWorkspaceId,
             declaredShopId: declared.declaredShopId || pairedExchange?.shopId || undefined,
             declaredEnvironment: declared.declaredEnvironment,
@@ -4352,10 +4362,15 @@ async function invokeResolved(method, params = {}, callerRequestId, meta) {
     ).catch(() => {});
     return coreAttemptPromise;
   }
+  const rawParamTabId = nonEmptyString(params?.tabId);
+  const callAutohealHint = {
+    tabId: rawParamTabId && rawParamTabId.toLowerCase() !== 'auto' ? rawParamTabId : undefined,
+    projectId: nonEmptyString(params?.projectId),
+  };
   let bootstrap = getBootstrap();
   if (!bootstrap || !bootstrap.secret) {
     try {
-      await autohealSession();
+      await autohealSession(callAutohealHint);
     } catch (err) {
       process.stderr.write(`[AntiFan MCP] Autoheal failed: ${err.message}\n`);
     }
@@ -4674,7 +4689,7 @@ async function invokeResolved(method, params = {}, callerRequestId, meta) {
         if (dispatchWs === failedSocket) dispatchWs = null;
         try { failedSocket.close(); } catch {}
       }
-      const healed = await autohealSession();
+      const healed = await autohealSession(callAutohealHint);
       if (!healed || !healed.secret) {
         if (refusalOfThisCall()) throw definitiveRefusalError(previousFailure);
         continue;
