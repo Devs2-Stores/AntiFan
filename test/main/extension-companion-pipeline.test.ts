@@ -18,6 +18,7 @@ import {
   type BridgeAuth,
 } from '../../src/extension/background';
 import { SCOPE_PROFILES, isCookieInScope } from '../../src/extension/domain-scoper';
+import { isIdentityCookie } from '../../src/shared/identity-cookie-patterns';
 import type { NativeTabHost } from '../../src/main/browser/native-tab-host';
 
 class MockCookieStore {
@@ -650,15 +651,21 @@ test('Companion Pipeline: default grant reaches every domain the companion exten
         return hostValue.startsWith('.') ? hostValue.slice(1) : hostValue;
       })
     );
-    const missing = scopeEntries.filter((entry) => !landedHosts.has(entry.host.slice(1)));
+    // The Google account plane is refused whatever the cookie is called, so a cookie on a refused
+    // host is expected to be reported as an auth refusal instead of landing.
+    const refusedEntries = scopeEntries.filter((entry) => isIdentityCookie({ name: 'scoped', domain: entry.host }));
+    const landingEntries = scopeEntries.filter((entry) => !refusedEntries.includes(entry));
+    assert.deepStrictEqual(refusedEntries.map((entry) => entry.host), ['.accounts.google.com']);
+    const missing = landingEntries.filter((entry) => !landedHosts.has(entry.host.slice(1)));
     assert.deepStrictEqual(
       missing,
       [],
       `default grant dropped companion-scoped domains (add them to DEFAULT_EXTENSION_ALLOWED_DOMAINS): ${JSON.stringify(missing)}`
     );
-    assert.strictEqual(data.importedCount, scopeEntries.length);
+    assert.strictEqual(data.importedCount, landingEntries.length);
+    assert.strictEqual(data.authRejectedCount, refusedEntries.length);
     assert.strictEqual(data.totalReceived, scopeEntries.length + 1);
-    assert.strictEqual(data.filteredCount, 1, 'the out-of-scope cookie must be reported as filtered, never silently dropped');
+    assert.strictEqual(data.filteredCount, refusedEntries.length + 1, 'the out-of-scope cookie and every refusal must be reported as filtered, never silently dropped');
     assert.strictEqual(landedHosts.has('evil.test'), false, 'allowlist must stay a least-privilege boundary');
   } finally {
     server.dispose();
@@ -798,7 +805,7 @@ test('Companion Pipeline: Shopify account-plane cookies stay out of extension sc
   assert.strictEqual(isCookieInScope({ name: 'cart', domain: '.myshopify.com' }, ['all']), true);
 });
 
-test('Companion Pipeline: Google auth cookies are suppressed in background sync but permitted on manual active-tab sync', async () => {
+test('Companion Pipeline: Google session cookies are suppressed in background sync and on a manual sync without an explicit opt-in', async () => {
   const googleAuthCookies = [
     { name: 'SAPISID', domain: '.google.com' },
     { name: 'LOGIN_INFO', domain: '.youtube.com' },
@@ -806,6 +813,31 @@ test('Companion Pipeline: Google auth cookies are suppressed in background sync 
     { name: 'SSID', domain: '.google.com' },
     { name: '__Secure-3PSID', domain: '.google.com' },
     { name: '__Secure-1PAPISID', domain: '.google.com' },
+    { name: 'APISID', domain: '.google.com' },
+    { name: 'HSID', domain: '.google.com' },
+    { name: 'LSID', domain: 'accounts.google.com' },
+    { name: 'ACCOUNT_CHOOSER', domain: 'accounts.google.com' },
+    { name: 'OSID', domain: 'mail.google.com' },
+    { name: '__Secure-OSID', domain: 'mail.google.com' },
+    { name: '__Host-OSID', domain: 'mail.google.com' },
+    { name: '__Host-1PLSID', domain: 'accounts.google.com' },
+    { name: '__Host-3PLSID', domain: 'accounts.google.com' },
+    { name: '__Host-GAPS', domain: 'accounts.google.com' },
+    { name: '__Host-MAIL_SSID', domain: 'mail.google.com' },
+    { name: 'GMAIL_AT', domain: 'mail.google.com' },
+    { name: 'COMPASS', domain: 'mail.google.com' },
+    // Rotating freshness tokens and the device/integrity cookies tied to the session.
+    { name: 'SIDTS', domain: '.google.com' },
+    { name: 'SIDCC', domain: '.google.com' },
+    { name: '__Secure-1PSIDTS', domain: '.google.com' },
+    { name: '__Secure-3PSIDRTS', domain: '.google.com' },
+    { name: '__Secure-1PSIDCC', domain: '.google.com' },
+    { name: 'AEC', domain: '.google.com' },
+    { name: 'NID', domain: '.google.com' },
+    { name: 'OTZ', domain: 'accounts.google.com' },
+    { name: 'SOCS', domain: '.google.com' },
+    { name: 'DV', domain: 'www.google.com' },
+    { name: 'CONSENT', domain: '.youtube.com' },
   ];
 
   // 1. Background sync (default options, e.g. triggerAutoHydration and chrome.cookies.onChanged)
@@ -817,18 +849,32 @@ test('Companion Pipeline: Google auth cookies are suppressed in background sync 
     assert.strictEqual(isCookieInScope(c, ['google'], 'music.youtube.com'), false, `${c.name} must be suppressed without allowGoogleAuth`);
   }
 
-  // Non-auth Google preferences & consent cookies remain in scope in the background
+  // Non-auth Google preferences remain in scope in the background
   assert.strictEqual(isCookieInScope({ name: 'PREF', domain: '.youtube.com' }, ['google']), true);
-  assert.strictEqual(isCookieInScope({ name: 'SOCS', domain: '.google.com' }, ['google']), true);
+  assert.strictEqual(isCookieInScope({ name: 'FOO', domain: '.google.com' }, ['google']), true);
+  // Any cookie on the account hosts is the account itself, whatever it is called.
+  assert.strictEqual(isCookieInScope({ name: 'anything', domain: 'accounts.google.com' }, ['google']), false);
+  assert.strictEqual(isCookieInScope({ name: 'anything', domain: 'mail.google.com' }, ['all']), false);
 
-  // 2. Manual sync (allowGoogleAuth: true from popup SYNC_ACTIVE_TAB)
-  // Deliberate user action allows syncing Google auth cookies for the active tab
+  // 2. Manual sync (allowGoogleAuth: true from popup SYNC_ACTIVE_TAB) is not consent to move the
+  // Google session: without the explicit opt-in the hardened invariant holds.
   for (const c of googleAuthCookies) {
     const activeHost = c.domain.includes('youtube') ? 'music.youtube.com' : 'accounts.google.com';
     assert.strictEqual(
       isCookieInScope(c, ['google'], activeHost, [], { allowGoogleAuth: true }),
+      false,
+      `${c.name} must stay out of a manual active-tab sync without an explicit opt-in`
+    );
+    assert.strictEqual(
+      isCookieInScope(c, ['google'], activeHost, [], { googleAuthOptIn: true }),
+      false,
+      `${c.name}: the opt-in alone is not a manual sync`
+    );
+    // 2b. Only a deliberate manual sync that also carries the opt-in admits the session.
+    assert.strictEqual(
+      isCookieInScope(c, ['google'], activeHost, [], { allowGoogleAuth: true, googleAuthOptIn: true }),
       true,
-      `${c.name} must be allowed on manual active-tab sync`
+      `${c.name} is admitted when the user explicitly opts in`
     );
   }
 
@@ -1158,6 +1204,165 @@ test('Companion Pipeline: a failed hydrate is not remembered and is retried', as
     const retried = await triggerAutoHydration();
     assert.strictEqual(retried.success, true);
     assert.strictEqual(posts, 2);
+  } finally {
+    __resetExtensionStateForTesting();
+    globalThis.fetch = originalFetch;
+    (globalThis as any).chrome = originalChrome;
+  }
+});
+
+test('Companion Pipeline: Google session cookies are refused at the bridge for every extension payload and for a master caller without opt-in', async () => {
+  const host = new LiveJarTabHost();
+  const server = new BridgeServer(host as unknown as NativeTabHost, 0);
+  const port = await server.start();
+  const targetPartition = 'persist:profile-default';
+  const googleCookies = [
+    { name: 'SID', value: 'chrome-sid', domain: '.google.com', path: '/' },
+    { name: 'SIDCC', value: 'chrome-sidcc', domain: '.google.com', path: '/' },
+    { name: '__Secure-1PSIDTS', value: 'chrome-psidts', domain: '.google.com', path: '/' },
+    { name: 'NID', value: 'chrome-nid', domain: '.google.com', path: '/' },
+    { name: 'OSID', value: 'chrome-osid', domain: 'mail.google.com', path: '/' },
+    { name: 'LSID', value: 'chrome-lsid', domain: 'accounts.google.com', path: '/' },
+    { name: 'FOO', value: 'chrome-foo', domain: 'accounts.google.com', path: '/' },
+  ];
+
+  try {
+    const grant = server.issueExtensionGrant(targetPartition, ['google.com', 'youtube.com']);
+    for (const source of ['chrome-extension-hydrate', 'chrome-extension-delta']) {
+      const data = await postCookieImport(port, grant.grantToken, { targetPartition, source, cookies: googleCookies });
+      assert.strictEqual(data.importedCount, 0, `${source} must land no Google session cookie`);
+      assert.strictEqual(data.authRejectedCount, googleCookies.length);
+    }
+    // The popup's allowGoogleAuth flag on a background-sourced payload is not an opt-in.
+    const flagged = await postCookieImport(port, grant.grantToken, { targetPartition, source: 'chrome-extension-delta', allowGoogleAuth: true, cookies: googleCookies });
+    assert.strictEqual(flagged.importedCount, 0);
+
+    const master = await postCookieImport(port, server.getToken(), { targetPartition, cookies: googleCookies });
+    assert.strictEqual(master.importedCount, 0, 'a master caller needs the explicit opt-in as well');
+    assert.strictEqual(master.authRejectedCount, googleCookies.length);
+    assert.strictEqual(host.liveJar.valueOf('SID'), undefined);
+  } finally {
+    server.dispose();
+  }
+});
+
+test('Companion Pipeline: an explicit manual opt-in imports the Google session but never over a live one', async () => {
+  const host = new LiveJarTabHost();
+  host.liveJar.seed({ name: 'LSID', value: 'live-lsid', domain: 'accounts.google.com' });
+  const server = new BridgeServer(host as unknown as NativeTabHost, 0);
+  const port = await server.start();
+  const targetPartition = 'persist:profile-default';
+  const cookies = [
+    { name: 'SID', value: 'manual-sid', domain: '.google.com', path: '/' },
+    { name: 'LSID', value: 'manual-lsid', domain: 'accounts.google.com', path: '/' },
+  ];
+
+  try {
+    const grant = server.issueExtensionGrant(targetPartition, ['google.com']);
+    const manual = await postCookieImport(port, grant.grantToken, {
+      targetPartition,
+      source: 'chrome-extension-manual',
+      allowGoogleAuth: true,
+      cookies,
+    });
+    assert.strictEqual(manual.authRejectedCount, 0);
+    assert.strictEqual(manual.importedCount, 1, 'only the gap is filled');
+    assert.strictEqual(manual.liveJarWinsCount, 1);
+    assert.strictEqual(host.liveJar.valueOf('SID'), 'manual-sid');
+    assert.strictEqual(host.liveJar.valueOf('LSID'), 'live-lsid', 'the signed-in cookie wins');
+
+    // A master caller that explicitly opts in writes what it is told to.
+    const forced = await postCookieImport(port, server.getToken(), { targetPartition, allowGoogleAuth: true, cookies });
+    assert.strictEqual(forced.authRejectedCount, 0);
+    assert.strictEqual(forced.importedCount, 2);
+    assert.strictEqual(host.liveJar.valueOf('LSID'), 'manual-lsid');
+  } finally {
+    server.dispose();
+  }
+});
+
+test('Companion Pipeline: a delta never overwrites a live Google-family cookie but still mirrors storefront cookies', async () => {
+  const host = new LiveJarTabHost();
+  host.liveJar.seed({ name: 'PREF', value: 'live-pref', domain: '.google.com' });
+  host.liveJar.seed({ name: 'foo', value: 'old', domain: '.haravan.com' });
+  const server = new BridgeServer(host as unknown as NativeTabHost, 0);
+  const port = await server.start();
+  const targetPartition = 'persist:profile-default';
+
+  try {
+    const grant = server.issueExtensionGrant(targetPartition, ['google.com', 'haravan.com']);
+    const data = await postCookieImport(port, grant.grantToken, {
+      targetPartition,
+      source: 'chrome-extension-delta',
+      cookies: [
+        { name: 'PREF', value: 'chrome-pref', domain: '.google.com', path: '/' },
+        { name: 'NEWPREF', value: 'chrome-new', domain: '.google.com', path: '/' },
+        { name: 'foo', value: 'new', domain: '.haravan.com', path: '/' },
+      ],
+    });
+    assert.strictEqual(host.liveJar.valueOf('PREF'), 'live-pref', 'the live Google cookie must survive a delta');
+    assert.strictEqual(host.liveJar.valueOf('NEWPREF'), 'chrome-new', 'a Google cookie the jar lacks is still filled in');
+    assert.strictEqual(host.liveJar.valueOf('foo'), 'new', 'a storefront delta still mirrors Chrome');
+    assert.strictEqual(data.liveJarWinsCount, 1);
+    assert.strictEqual(data.importedCount, 2);
+  } finally {
+    server.dispose();
+  }
+});
+
+test('Companion Pipeline: unattended hydration no longer carries the Google profile by default', async () => {
+  __resetExtensionStateForTesting();
+  const originalFetch = globalThis.fetch;
+  const originalChrome = (globalThis as any).chrome;
+  const sent: Array<Record<string, unknown>> = [];
+  (globalThis as any).fetch = (async (_input: unknown, init?: { body?: string }) => {
+    sent.push(JSON.parse(init?.body ?? '{}'));
+    return { status: 200, ok: true, json: async () => ({ success: true, importedCount: 1 }) } as any;
+  }) as unknown as typeof fetch;
+  installHydrationChrome({}, [
+    { name: 'PREF', value: 'g', domain: '.google.com', path: '/', secure: true, httpOnly: false },
+    { name: 'cart', value: 'a', domain: '.haravan.com', path: '/', secure: true, httpOnly: false },
+  ]);
+
+  try {
+    await loadSettings();
+    const result = await triggerAutoHydration();
+    assert.strictEqual(result.success, true);
+    assert.strictEqual(sent.length, 1);
+    const names = (sent[0]?.cookies as Array<{ name: string }>).map((c) => c.name);
+    assert.deepStrictEqual(names, ['cart'], 'only the e-commerce profile is hydrated unless the user enables google');
+  } finally {
+    __resetExtensionStateForTesting();
+    globalThis.fetch = originalFetch;
+    (globalThis as any).chrome = originalChrome;
+  }
+});
+
+test('Companion Pipeline: a rolling expiry does not defeat the hydrate dedupe window', async () => {
+  __resetExtensionStateForTesting();
+  const originalFetch = globalThis.fetch;
+  const originalChrome = (globalThis as any).chrome;
+  const storage: Record<string, unknown> = {};
+  const chromeCookies = [
+    { name: 'cart', value: 'a', domain: '.haravan.com', path: '/', secure: true, httpOnly: false, expirationDate: 4102444800 },
+    { name: 'theme', value: 'b', domain: '.haravan.com', path: '/', secure: true, httpOnly: false, expirationDate: 4102444800 },
+  ];
+  let posts = 0;
+  (globalThis as any).fetch = (async () => {
+    posts += 1;
+    return { status: 200, ok: true, json: async () => ({ success: true, importedCount: 2 }) } as any;
+  }) as unknown as typeof fetch;
+  installHydrationChrome(storage, chromeCookies);
+
+  try {
+    assert.strictEqual((await triggerAutoHydration()).success, true);
+    assert.strictEqual(posts, 1);
+
+    // The sites re-issue the same cookies with a later expiry on every visit.
+    for (const cookie of chromeCookies) cookie.expirationDate += 86_400;
+    __resetExtensionStateForTesting();
+    assert.deepStrictEqual(await triggerAutoHydration(), { success: true, count: 0 });
+    assert.strictEqual(posts, 1, 'an expiry bump alone must not re-post the jar');
   } finally {
     __resetExtensionStateForTesting();
     globalThis.fetch = originalFetch;

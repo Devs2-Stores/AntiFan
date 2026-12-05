@@ -44,6 +44,7 @@ function digestCookie(overrides: Partial<FakeCookie> = {}): FakeCookie {
 class FakeCookieStore implements StorefrontCookieGuardTarget {
   public sets: CookieSetDetails[] = [];
   public failNextSet = false;
+  public live: FakeCookie[] = [];
   private listener: ((...args: unknown[]) => void) | null = null;
 
   public cookies = {
@@ -59,6 +60,8 @@ class FakeCookieStore implements StorefrontCookieGuardTarget {
       }
       return Promise.resolve();
     },
+    get: (filter: { name?: string; domain?: string }): Promise<unknown[]> =>
+      Promise.resolve(this.live.filter((c) => (!filter.name || c.name === filter.name) && (!filter.domain || c.domain.replace(/^\./, '') === filter.domain))),
   };
 
   public change(cookie: FakeCookie, cause: string, removed: boolean): void {
@@ -209,5 +212,133 @@ describe('armStorefrontPasswordCookieGuard', () => {
       armStorefrontPasswordCookieGuard({ cookies: { on: () => undefined } } as unknown as StorefrontCookieGuardTarget, 'persist:p', () => {}),
       false,
     );
+  });
+});
+
+describe('armStorefrontPasswordCookieGuard deferred recovery', () => {
+  interface FakeTimer { callback: () => void; delayMs: number; unrefCalled: boolean }
+
+  class LiveStore extends FakeCookieStore {}
+
+  function armDeferred(store: FakeCookieStore, clock: { at: number }, options: Record<string, unknown> = {}): { records: StorefrontCookieGuardRecord[]; timers: FakeTimer[] } {
+    const records: StorefrontCookieGuardRecord[] = [];
+    const timers: FakeTimer[] = [];
+    assert.strictEqual(armStorefrontPasswordCookieGuard(store, 'persist:p', (r) => records.push(r), {
+      now: () => clock.at,
+      setTimer: (callback, delayMs) => {
+        const timer: FakeTimer = { callback, delayMs, unrefCalled: false };
+        timers.push(timer);
+        return { unref: () => { timer.unrefCalled = true; } };
+      },
+      ...options,
+    }), true);
+    return { records, timers };
+  }
+
+  it('keeps the synchronous cooldown record and schedules one unref\'d recovery for the remaining window', async () => {
+    const store = new LiveStore();
+    const clock = { at: 1_000_000 };
+    const { records, timers } = armDeferred(store, clock);
+
+    store.change(digestCookie(), 'evicted', true);
+    clock.at += 1200;
+    store.change(digestCookie(), 'evicted', true);
+    clock.at += 300;
+    store.change(digestCookie(), 'evicted', true);
+    await settle();
+
+    assert.deepStrictEqual(records.filter((r) => r.action === 'restore-skipped').map((r) => r.reason), ['cooldown', 'cooldown']);
+    assert.strictEqual(store.sets.length, 1);
+    assert.strictEqual(timers.length, 1, 'a purge burst on one domain|path schedules a single recovery');
+    assert.strictEqual(timers[0]?.delayMs, STOREFRONT_RESTORE_COOLDOWN_MS - 1200 + 250);
+    assert.strictEqual(timers[0]?.unrefCalled, true);
+  });
+
+  it('restores a cookie still missing once the cooldown has cleared, and says it was deferred', async () => {
+    const store = new LiveStore();
+    const clock = { at: 1_000_000 };
+    const { records, timers } = armDeferred(store, clock);
+
+    store.change(digestCookie(), 'evicted', true);
+    clock.at += 1000;
+    store.change(digestCookie({ value: 'newer' }), 'evicted', true);
+    clock.at += STOREFRONT_RESTORE_COOLDOWN_MS;
+    timers[0]!.callback();
+    await settle();
+
+    assert.deepStrictEqual(store.sets.map((s) => s.value), [DIGEST, 'newer'], 'the most recent evicted value is the one recovered');
+    assert.deepStrictEqual(
+      records.filter((r) => r.action === 'restored').map((r) => r.reason),
+      [undefined, 'deferred'],
+    );
+    assert.ok(!JSON.stringify(records).includes(DIGEST), 'the digest value must never reach a record');
+  });
+
+  it('does not write when the page has put the cookie back', async () => {
+    const store = new LiveStore();
+    const clock = { at: 1_000_000 };
+    const { timers } = armDeferred(store, clock);
+
+    store.change(digestCookie(), 'evicted', true);
+    clock.at += 10;
+    store.change(digestCookie(), 'evicted', true);
+    store.live.push(digestCookie());
+    clock.at += STOREFRONT_RESTORE_COOLDOWN_MS;
+    timers[0]!.callback();
+    await settle();
+    assert.strictEqual(store.sets.length, 1);
+  });
+
+  it('is cancelled by a later insert, an explicit delete or an overwrite', async () => {
+    for (const settleWith of [
+      (store: FakeCookieStore) => store.change(digestCookie({ secure: true }), 'inserted', false),
+      (store: FakeCookieStore) => store.change(digestCookie(), 'explicit', true),
+      (store: FakeCookieStore) => store.change(digestCookie(), 'overwrite', true),
+    ]) {
+      const store = new LiveStore();
+      const clock = { at: 1_000_000 };
+      const { timers } = armDeferred(store, clock);
+      store.change(digestCookie(), 'evicted', true);
+      clock.at += 10;
+      store.change(digestCookie(), 'evicted', true);
+      settleWith(store);
+      clock.at += STOREFRONT_RESTORE_COOLDOWN_MS;
+      timers[0]!.callback();
+      await settle();
+      assert.strictEqual(store.sets.length, 1, 'the deferred pass must leave a settled cookie alone');
+    }
+  });
+
+  it('retries at most twice when the clock has not cleared the cooldown, then gives up', async () => {
+    const store = new LiveStore();
+    const clock = { at: 1_000_000 };
+    const { timers } = armDeferred(store, clock);
+
+    store.change(digestCookie(), 'evicted', true);
+    clock.at += 10;
+    store.change(digestCookie(), 'evicted', true);
+    // The window has not closed when the timer fires (a clock that lags the timer).
+    timers[0]!.callback();
+    assert.strictEqual(timers.length, 2);
+    timers[1]!.callback();
+    assert.strictEqual(timers.length, 2, 'the retry budget is two');
+    await settle();
+    assert.strictEqual(store.sets.length, 1);
+
+    // The next drop starts a fresh, bounded recovery.
+    clock.at += 10;
+    store.change(digestCookie(), 'evicted', true);
+    assert.strictEqual(timers.length, 3);
+  });
+
+  it('keeps one recovery per domain and path', async () => {
+    const store = new LiveStore();
+    const clock = { at: 1_000_000 };
+    const { timers } = armDeferred(store, clock);
+    for (const domain of ['a.myharavan.com', 'b.myharavan.com']) {
+      store.change(digestCookie({ domain }), 'evicted', true);
+      store.change(digestCookie({ domain }), 'evicted', true);
+    }
+    assert.strictEqual(timers.length, 2);
   });
 });

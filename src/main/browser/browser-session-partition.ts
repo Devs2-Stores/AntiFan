@@ -5,7 +5,7 @@ import { armCookieDurability } from './cookie-durability';
 import { armCookieEvictionLog } from './cookie-eviction-log';
 import { armGoogleAuthCookieLog } from './google-auth-cookie-log';
 import { armStorefrontPasswordCookieGuard } from './storefront-password-cookie-guard';
-import { armGoogleAuthCookieGuard } from './google-auth-cookie-guard';
+import { armGoogleAuthCookieGuard, armCookieJarPressureGuard } from './google-auth-cookie-guard';
 import { recordLifecycleEvent } from '../diagnostics/main-lifecycle-log';
 import { installWebPermissionPolicy } from './web-permission-policy';
 export type BrowserSessionUserAgentMode = 'clean' | 'native';
@@ -159,6 +159,11 @@ export function configureBrowserSessionPartition(
       armGoogleAuthCookieLog(sess, partition, (record) => recordLifecycleEvent('cookies.googleAuth', { ...record }));
       armStorefrontPasswordCookieGuard(sess, partition, (record) => recordLifecycleEvent('cookies.storefrontGuard', { ...record }));
       armGoogleAuthCookieGuard(sess, partition, (record) => recordLifecycleEvent('cookies.googleAuthGuard', { ...record }));
+      // A named jar holds one account's handful of cookies; only the shared profile and capsule
+      // jars grow toward Chromium's per-store cap.
+      if (!isCookieJarPartition(partition)) {
+        armCookieJarPressureGuard(sess, partition, (record) => recordLifecycleEvent('cookie-jar.pressure', { ...record }));
+      }
     }
   }
 

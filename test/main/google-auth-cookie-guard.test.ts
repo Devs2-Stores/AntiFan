@@ -2,9 +2,14 @@ import { describe, it, mock } from 'node:test';
 import * as assert from 'node:assert';
 import type { CookieSetDetails } from '../../src/main/browser/capsule-partition-migration';
 import {
+  armCookieJarPressureGuard,
   armGoogleAuthCookieGuard,
+  isCookieJarProtected,
   isGoogleAnalyticsCookieName,
+  isGoogleRotatingTokenName,
   isGoogleSessionCookieName,
+  type CookieJarPressureRecord,
+  type CookieJarPressureTarget,
   type GoogleAuthCookieGuardRecord,
   type GoogleAuthCookieGuardTarget,
 } from '../../src/main/browser/google-auth-cookie-guard';
@@ -85,7 +90,9 @@ describe('cookie-name classifiers', () => {
     for (const n of ['SID', 'HSID', 'SSID', 'APISID', 'SAPISID', 'LSID', 'SIDCC', 'SIDTS', 'LOGIN_INFO',
       '__Secure-1PSID', '__Secure-3PSID', '__Secure-1PAPISID', '__Secure-3PAPISID',
       '__Secure-1PSIDTS', '__Secure-3PSIDTS', '__Secure-1PSIDCC', '__Secure-3PSIDCC',
-      '__Host-GAPS', '__Host-1PLSID', '__Host-3PLSID', 'ACCOUNT_CHOOSER']) {
+      '__Host-GAPS', '__Host-1PLSID', '__Host-3PLSID', 'ACCOUNT_CHOOSER',
+      'OSID', '__Secure-OSID', '__Host-OSID', '__Host-MAIL_SSID', 'GMAIL_AT', 'COMPASS',
+      '__Secure-1PSIDRTS', '__Secure-3PSIDRTS', 'SIDRTS']) {
       assert.equal(isGoogleSessionCookieName(n), true, n);
     }
     for (const n of ['_ga', '_gcl_au', '__utmz', 'NID', 'OTZ', 'FOO', 'AEC']) {
@@ -94,26 +101,65 @@ describe('cookie-name classifiers', () => {
   });
 
   it('classifies analytics cookies without catching session names', () => {
-    for (const n of ['_ga', '_ga_B7W0ZKZYDK', '_gcl_au', '_gcl_aw', '_gac_UA-1-1', '__utmz', '__utma', 'NID', 'OTZ', 'AEC', 'SOCS', 'CONSENT', '_gid', 'AMP_TOKEN']) {
+    for (const n of ['_ga', '_ga_B7W0ZKZYDK', '_gcl_au', '_gcl_aw', '_gac_UA-1-1', '__utmz', '__utma', '_gat_gtag', '_gid', 'AMP_TOKEN']) {
       assert.equal(isGoogleAnalyticsCookieName(n), true, n);
     }
-    for (const n of ['SID', 'SIDCC', '__Secure-1PSID', 'SEARCH_SAMESITE', 'storefront_digest', 'sessionid']) {
+    // Device/integrity cookies Google ties to the session: pruning them signs the account out.
+    for (const n of ['NID', 'OTZ', 'SOCS', 'AEC', 'DV', 'CONSENT', 'SID', 'SIDCC', '__Secure-1PSID', 'SEARCH_SAMESITE', 'storefront_digest', 'sessionid']) {
       assert.equal(isGoogleAnalyticsCookieName(n), false, n);
+    }
+  });
+
+  it('identifies the rotating freshness tokens', () => {
+    for (const n of ['SIDCC', 'SIDTS', 'SIDRTS', '__Secure-1PSIDCC', '__Secure-3PSIDCC', '__Secure-1PSIDTS', '__Secure-3PSIDTS', '__Secure-1PSIDRTS', '__Secure-3PSIDRTS']) {
+      assert.equal(isGoogleRotatingTokenName(n), true, n);
+    }
+    for (const n of ['SID', 'HSID', 'SSID', 'APISID', 'SAPISID', 'LSID', 'LOGIN_INFO', 'OSID', '__Secure-1PSID', '__Secure-3PAPISID', '__Host-GAPS', '__Host-MAIL_SSID', 'GMAIL_AT', 'COMPASS']) {
+      assert.equal(isGoogleRotatingTokenName(n), false, n);
     }
   });
 });
 
 describe('armGoogleAuthCookieGuard session restore', () => {
-  it('restores an evicted session cookie with its reported value', async () => {
+  it('restores an evicted static session cookie but never replays a rotating SIDCC', async () => {
     const store = new FakeCookieStore();
     const records = arm(store);
+    store.change(cookie({ name: 'SID' }), 'evicted', true);
     store.change(cookie({ name: 'SIDCC' }), 'evicted', true);
     await settle();
-    assert.equal(store.sets.length, 1);
-    assert.equal(store.sets[0]!.name, 'SIDCC');
+    assert.equal(store.sets.length, 1, 'only the static SID is written back');
+    assert.equal(store.sets[0]!.name, 'SID');
     assert.equal(store.sets[0]!.value, 'session-secret');
     assert.equal(store.sets[0]!.domain, '.google.com');
-    assert.equal(records.some((r) => r.action === 'session-restored' && r.name === 'SIDCC'), true);
+    assert.equal(records.some((r) => r.action === 'session-restored' && r.name === 'SID'), true);
+    assert.equal(records.some((r) => r.action === 'session-restored' && r.name === 'SIDCC'), false);
+    const skipped = records.find((r) => r.action === 'session-restore-skipped' && r.name === 'SIDCC');
+    assert.equal(skipped?.reason, 'rotating-token');
+    assert.ok(!JSON.stringify(records).includes('session-secret'), 'a cookie value reached the sink');
+  });
+
+  it('restores every static Gmail and sign-in cookie it knows', async () => {
+    const names = ['SID', 'HSID', 'SSID', 'APISID', 'SAPISID', 'LSID', 'LOGIN_INFO', 'ACCOUNT_CHOOSER', 'OSID', '__Secure-OSID',
+      '__Host-OSID', '__Host-GAPS', '__Host-1PLSID', '__Host-3PLSID', '__Host-MAIL_SSID', 'GMAIL_AT', 'COMPASS',
+      '__Secure-1PSID', '__Secure-3PSID', '__Secure-1PAPISID', '__Secure-3PAPISID'];
+    const store = new FakeCookieStore();
+    arm(store);
+    for (const name of names) store.change(cookie({ name, domain: '.google.com' }), 'evicted', true);
+    await settle();
+    assert.deepEqual(store.sets.map((s) => s.name).sort(), [...names].sort());
+  });
+
+  it('skips every rotating token without a write', async () => {
+    const store = new FakeCookieStore();
+    const records = arm(store);
+    const names = ['SIDCC', 'SIDTS', '__Secure-1PSIDCC', '__Secure-3PSIDCC', '__Secure-1PSIDTS', '__Secure-3PSIDTS', '__Secure-1PSIDRTS', '__Secure-3PSIDRTS'];
+    for (const name of names) store.change(cookie({ name }), 'evicted', true);
+    await settle();
+    assert.equal(store.sets.length, 0);
+    assert.deepEqual(
+      records.filter((r) => r.action === 'session-restore-skipped' && r.reason === 'rotating-token').map((r) => r.name).sort(),
+      [...names].sort(),
+    );
   });
 
   it('does not restore on Google-decided causes', async () => {
@@ -225,5 +271,197 @@ describe('armGoogleAuthCookieGuard analytics pruning', () => {
     const store = new FakeCookieStore();
     assert.equal(armGoogleAuthCookieGuard(store, 'p', () => {}), true);
     assert.equal(armGoogleAuthCookieGuard(store, 'p', () => {}), false);
+  });
+});
+
+class FakePressureStore implements CookieJarPressureTarget {
+  public removed: { url: string; name: string }[] = [];
+  public getCalls = 0;
+  public failRemove = false;
+  private listener: ((...args: unknown[]) => void) | null = null;
+
+  constructor(public stored: FakeCookie[]) {}
+
+  public cookies = {
+    on: (_event: 'changed', listener: (...args: unknown[]) => void) => {
+      this.listener = listener;
+    },
+    get: (): Promise<unknown[]> => {
+      this.getCalls += 1;
+      return Promise.resolve(this.stored);
+    },
+    remove: (url: string, name: string): Promise<void> => {
+      if (this.failRemove) return Promise.reject(new Error('remove failed'));
+      this.removed.push({ url, name });
+      return Promise.resolve();
+    },
+  };
+
+  public change(c: FakeCookie, cause: string, removed: boolean): void {
+    this.listener?.({}, c, cause, removed);
+  }
+}
+
+function filler(count: number, domain: string, namePrefix = 'f'): FakeCookie[] {
+  return Array.from({ length: count }, (_, i) => cookie({ name: `${namePrefix}${i}`, domain, value: 'v' }));
+}
+
+function armPressure(store: FakePressureStore, options: Record<string, unknown> = {}): CookieJarPressureRecord[] {
+  const records: CookieJarPressureRecord[] = [];
+  armCookieJarPressureGuard(store, 'persist:profile-x', (r) => records.push(r), { debounceMs: 1, periodMs: 60_000, ...options });
+  return records;
+}
+
+describe('armCookieJarPressureGuard', () => {
+  it('protects auth, Google and storefront_digest cookies from every pass', () => {
+    for (const [name, domain] of [
+      ['storefront_digest', '.shop.myharavan.com'], ['_ga', '.google.com'], ['NID', 'accounts.google.com'], ['x', '.youtube.com'],
+      ['x', 'mail.gmail.com'], ['SID', '.example.com'], ['idsrv', '.accounts.haravan.com'], ['.AspNetCore.Cookies', 'a.haravan.com'],
+      ['_secure_admin_session_id', 'x.myshopify.com'], ['sapo_admin_session', 'a.mysapo.net'], ['c_user', '.facebook.com'],
+      ['xs', '.facebook.com'], ['datr', '.facebook.com'], ['sb', '.facebook.com'], ['_haravan_session', 'a.haravan.com'],
+      ['access_token', 'a.example.com'], ['oauth', 'a.example.com'], ['_hjSession_1', '.example.com'],
+    ] as const) {
+      assert.equal(isCookieJarProtected({ name, domain }), true, `${name}@${domain}`);
+    }
+    for (const [name, domain] of [['_fbp', '.example.com'], ['_ga', '.example.com'], ['cart_currency', 'a.myshopify.com']] as const) {
+      assert.equal(isCookieJarProtected({ name, domain }), false, `${name}@${domain}`);
+    }
+  });
+
+  it('stays silent and prunes nothing below the thresholds', async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+    try {
+      const store = new FakePressureStore([...filler(100, '.shop.myharavan.com'), cookie({ name: '_ga', domain: '.example.com' })]);
+      const records = armPressure(store);
+      store.change(cookie({ name: 'x' }), 'inserted', false);
+      mock.timers.tick(5);
+      await settle();
+      assert.equal(store.getCalls, 1);
+      assert.equal(store.removed.length, 0);
+      assert.deepEqual(records, []);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it('reports pressure past 2400 with domain counts only, and prunes tracking garbage past 2000', async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+    try {
+      const stored = [
+        ...filler(1700, '.big.example.com'),
+        ...filler(400, '.shop.myharavan.com'),
+        ...filler(300, '.google.com'),
+        cookie({ name: '_ga', domain: '.google.com', value: 'keep-google' }),
+        cookie({ name: 'storefront_digest', domain: '.shop.myharavan.com', value: 'keep-digest' }),
+        cookie({ name: '_fbp', domain: '.shop.myharavan.com', value: 'drop' }),
+        cookie({ name: '_hjid', domain: '.big.example.com', value: 'drop' }),
+        cookie({ name: '_shopify_y', domain: '.shop.myshopify.com', value: 'drop', secure: true }),
+        cookie({ name: 'old', domain: '.big.example.com', value: 'dead', expirationDate: 1 }),
+        cookie({ name: 'SID', domain: '.example.com', value: 'keep-auth', expirationDate: 1 }),
+        cookie({ name: 'plain', domain: '.big.example.com', value: 'keep' }),
+      ];
+      const store = new FakePressureStore(stored);
+      const records = armPressure(store, { now: () => 1_000_000 });
+      store.change(cookie({ name: 'x' }), 'inserted', false);
+      mock.timers.tick(5);
+      await settle();
+      await settle();
+
+      const pressure = records.find((r) => r.action === 'pressure');
+      assert.equal(pressure?.totalCookies, stored.length);
+      assert.deepEqual(pressure?.topDomains?.slice(0, 3), [
+        { domain: 'big.example.com', count: 1703 },
+        { domain: 'shop.myharavan.com', count: 402 },
+        { domain: 'google.com', count: 301 },
+      ]);
+      assert.ok(!JSON.stringify(records).includes('keep'), 'no cookie value may reach the pressure record');
+      assert.ok(!JSON.stringify(records).includes('drop'), 'no cookie name or value may reach the pressure record');
+
+      assert.deepEqual(store.removed.map((r) => `${r.url}::${r.name}`).sort(), [
+        'http://big.example.com/::_hjid',
+        'http://big.example.com/::old',
+        'http://shop.myharavan.com/::_fbp',
+        'https://shop.myshopify.com/::_shopify_y',
+      ]);
+      assert.equal(records.some((r) => r.action === 'garbage-pruned' && r.count === 4), true);
+      assert.equal(store.removed.some((r) => r.name === 'storefront_digest' || r.name === 'SID' || r.url.includes('google.com')), false);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it('falls through to storefront UI cookies only while still over 2000, never touching auth or Google', async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+    try {
+      const stored = [
+        ...filler(1996, '.big.example.com'),
+        cookie({ name: 'cart_currency', domain: 'a.myshopify.com', value: 'v', expirationDate: FUTURE }),
+        cookie({ name: 'localization', domain: 'a.myshopify.com', value: 'v', expirationDate: FUTURE + 10 }),
+        cookie({ name: 'popup_seen', domain: 'a.myharavan.com', value: 'v', expirationDate: FUTURE + 20 }),
+        cookie({ name: 'storefront_digest', domain: 'a.myharavan.com', value: 'v' }),
+        cookie({ name: 'idsrv', domain: 'accounts.haravan.com', value: 'v' }),
+        cookie({ name: 'popup_seen', domain: '.google.com', value: 'v' }),
+        cookie({ name: 'popup_seen', domain: '.not-a-storefront.com', value: 'v' }),
+      ];
+      const store = new FakePressureStore(stored);
+      const records = armPressure(store, { now: () => 1_000_000 });
+      store.change(cookie({ name: 'x' }), 'inserted', false);
+      mock.timers.tick(5);
+      await settle();
+      await settle();
+      // 2003 cookies, 3 over the threshold: exactly the 3 soonest-expiring storefront UI cookies go.
+      assert.deepEqual(store.removed.map((r) => r.name).sort(), ['cart_currency', 'localization', 'popup_seen']);
+      assert.equal(store.removed.every((r) => /myshopify|myharavan/.test(r.url)), true);
+      assert.equal(records.some((r) => r.action === 'storefront-ui-pruned' && r.count === 3), true);
+      assert.equal(records.some((r) => r.action === 'garbage-pruned'), false);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it('checks the jar at most once per period and ignores removal-only changes', async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+    try {
+      const store = new FakePressureStore([]);
+      armPressure(store);
+      store.change(cookie({ name: 'x' }), 'explicit', true);
+      mock.timers.tick(5);
+      await settle();
+      assert.equal(store.getCalls, 0, 'a plain deletion does not raise the count');
+      store.change(cookie({ name: 'x' }), 'inserted', false);
+      mock.timers.tick(5);
+      await settle();
+      assert.equal(store.getCalls, 1);
+      store.change(cookie({ name: 'y' }), 'inserted', false);
+      mock.timers.tick(5);
+      await settle();
+      assert.equal(store.getCalls, 1, 'a second check inside the period must not run');
+      mock.timers.tick(61_000);
+      store.change(cookie({ name: 'z' }), 'evicted', true);
+      mock.timers.tick(5);
+      await settle();
+      assert.equal(store.getCalls, 2);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it('reports nothing pruned when every delete fails, and arms a store once', async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+    try {
+      const store = new FakePressureStore([...filler(2100, '.big.example.com'), cookie({ name: '_fbp', domain: '.big.example.com' })]);
+      store.failRemove = true;
+      const records = armPressure(store, { now: () => 1_000_000 });
+      assert.equal(armCookieJarPressureGuard(store, 'p', () => {}), false);
+      store.change(cookie({ name: 'x' }), 'inserted', false);
+      mock.timers.tick(5);
+      await settle();
+      await settle();
+      assert.equal(records.some((r) => r.action === 'garbage-pruned'), false);
+      assert.equal(armCookieJarPressureGuard(null, 'p', () => {}), false);
+      assert.equal(armCookieJarPressureGuard({ cookies: { on: () => undefined } } as unknown as CookieJarPressureTarget, 'p', () => {}), false);
+    } finally {
+      mock.timers.reset();
+    }
   });
 });

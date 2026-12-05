@@ -282,17 +282,20 @@ function addNavigationClientHints(headers: Record<string, string>): void {
  */
 const SAFARI_DESKTOP_USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
 
-/** Lower-case path roots of the sign-in, account-chooser, OAuth consent and post-sign-in interstitial pages. */
+/**
+ * Lower-case path roots of the sign-in and OAuth consent pages. The account-management
+ * endpoints a signed-in user passes through (`/accountchooser`, `/addsession`, `/speedbump`,
+ * `/lifecycle`) are not listed: they run on an existing SID, and presenting that SID as
+ * macOS Safari on one request and Windows Chrome on the next is the device ping-pong that
+ * gets a session revoked. If one of them leads to a real sign-in it navigates to
+ * `/v3/signin` or `/ServiceLogin`, which still claim Safari.
+ */
 const GOOGLE_SIGN_IN_PATH_ROOTS = [
   '/v3/signin',
   '/signin',
   '/servicelogin',
   '/interactivelogin',
-  '/accountchooser',
-  '/addsession',
   '/o/oauth2',
-  '/speedbump',
-  '/lifecycle',
 ];
 
 function isGoogleAuthHostUrl(rawUrl: string): boolean {

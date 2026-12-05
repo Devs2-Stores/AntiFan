@@ -61,6 +61,73 @@ describe('armGoogleAuthCookieLog', () => {
     assert.ok(!JSON.stringify(records).includes(SECRET), 'a cookie value reached the journal');
   });
 
+  it('boot record covers Gmail and RTS session cookies on mail and accounts hosts', async () => {
+    const jar = new FakeJar([
+      { name: 'OSID', domain: 'mail.google.com', value: SECRET },
+      { name: '__Secure-OSID', domain: 'mail.google.com', value: SECRET },
+      { name: '__Host-OSID', domain: 'mail.google.com', value: SECRET },
+      { name: '__Host-MAIL_SSID', domain: 'mail.google.com', value: SECRET },
+      { name: 'GMAIL_AT', domain: 'mail.google.com', value: SECRET },
+      { name: 'COMPASS', domain: 'mail.google.com', value: SECRET },
+      { name: '__Secure-1PSIDRTS', domain: '.google.com', value: SECRET },
+      { name: '__Secure-3PSIDRTS', domain: '.google.com', value: SECRET },
+      { name: 'LSID', domain: 'accounts.google.com', value: SECRET },
+      { name: '_ga', domain: '.google.com', value: SECRET },
+    ]);
+    const records: GoogleAuthCookieRecord[] = [];
+    armGoogleAuthCookieLog(jar, 'persist:profile-profile-2', (r) => records.push(r));
+    await nextTurn();
+
+    assert.deepStrictEqual(records, [{
+      kind: 'present',
+      partition: 'persist:profile-profile-2',
+      cookies: [
+        '.google.com __Secure-1PSIDRTS',
+        '.google.com __Secure-3PSIDRTS',
+        'accounts.google.com LSID',
+        'mail.google.com COMPASS',
+        'mail.google.com GMAIL_AT',
+        'mail.google.com OSID',
+        'mail.google.com __Host-MAIL_SSID',
+        'mail.google.com __Host-OSID',
+        'mail.google.com __Secure-OSID',
+      ],
+    }]);
+    assert.ok(!JSON.stringify(records).includes(SECRET), 'a cookie value reached the journal');
+  });
+
+  it('queries the Google, YouTube, mail and accounts hosts for the boot snapshot', async () => {
+    const asked: string[] = [];
+    const jar: GoogleAuthCookieTarget = {
+      cookies: {
+        on: () => undefined,
+        get: async (filter) => {
+          asked.push(filter.domain ?? '');
+          return [];
+        },
+      },
+    };
+    armGoogleAuthCookieLog(jar, 'persist:p', () => {});
+    await nextTurn();
+    assert.deepStrictEqual([...asked].sort(), ['accounts.google.com', 'google.com', 'mail.google.com', 'youtube.com']);
+  });
+
+  it('still records the boot snapshot when one host query fails', async () => {
+    const records: GoogleAuthCookieRecord[] = [];
+    const jar: GoogleAuthCookieTarget = {
+      cookies: {
+        on: () => undefined,
+        get: async (filter) => {
+          if (filter.domain === 'mail.google.com') throw new Error('boom');
+          return filter.domain === 'google.com' ? [{ name: 'SID', domain: '.google.com' }] : [];
+        },
+      },
+    };
+    armGoogleAuthCookieLog(jar, 'persist:p', (r) => records.push(r));
+    await nextTurn();
+    assert.deepStrictEqual(records, [{ kind: 'present', partition: 'persist:p', cookies: ['.google.com SID'] }]);
+  });
+
   it('batches session cookie changes with their cause and ignores the rest', async (t) => {
     const records: GoogleAuthCookieRecord[] = [];
     const jar = new FakeJar([]);

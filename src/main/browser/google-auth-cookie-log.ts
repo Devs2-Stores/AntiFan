@@ -40,20 +40,31 @@ export const GOOGLE_SESSION_COOKIE_NAMES: Readonly<Record<string, true>> = {
   SIDTS: true,
   LOGIN_INFO: true,
   ACCOUNT_CHOOSER: true,
+  OSID: true,
+  GMAIL_AT: true,
+  COMPASS: true,
+  '__Secure-OSID': true,
   '__Secure-1PSID': true,
   '__Secure-3PSID': true,
   '__Secure-1PAPISID': true,
   '__Secure-3PAPISID': true,
   '__Secure-1PSIDTS': true,
   '__Secure-3PSIDTS': true,
+  '__Secure-1PSIDRTS': true,
+  '__Secure-3PSIDRTS': true,
   '__Secure-1PSIDCC': true,
   '__Secure-3PSIDCC': true,
   '__Host-GAPS': true,
   '__Host-1PLSID': true,
   '__Host-3PLSID': true,
+  '__Host-MAIL_SSID': true,
+  '__Host-OSID': true,
 };
 
 export const GOOGLE_AUTH_COOKIE_BATCH_MS = 250;
+
+/** Domains queried for the boot snapshot. The first two cover their subdomains; the others pin the hosts Gmail and sign-in write to. */
+const GOOGLE_AUTH_BOOT_DOMAINS: readonly string[] = ['google.com', 'youtube.com', 'mail.google.com', 'accounts.google.com'];
 
 const googleAuthLogArmed = new WeakSet<object>();
 
@@ -102,8 +113,10 @@ export function armGoogleAuthCookieLog(
     pending.push({ ...match, cause: typeof cause === 'string' ? cause : '(unknown)', removed: removed === true });
   });
 
-  // What the jar loaded from disk, before any page of this run has touched it.
-  Promise.all([cookies.get({ domain: 'google.com' }), cookies.get({ domain: 'youtube.com' })])
+  // What the jar loaded from disk, before any page of this run has touched it. Gmail keeps its
+  // own session cookies on mail.google.com and the sign-in satellites on accounts.google.com, so
+  // each is asked for by name: a missing one is the local loss this record exists to expose.
+  Promise.all(GOOGLE_AUTH_BOOT_DOMAINS.map((domain) => cookies.get({ domain }).catch(() => [])))
     .then((lists) => {
       const found = new Set<string>();
       for (const cookie of lists.flat()) {

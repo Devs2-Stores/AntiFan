@@ -43,7 +43,56 @@ export const IDENTITY_COOKIE_PATTERNS: readonly RegExp[] = [
   /^__Secure-[0-9]?PSIDTS$/i,
   /^__Secure-[0-9]?PSIDRTS$/i,
   /^__Secure-[0-9]?PSIDCC$/i,
+  // Google sign-in family: the prefix makes the name Google-only on any host.
+  /^__Secure-[0-9]?(P?APISID|P?SID|OSID)$/i,
+  /^__Host-(OSID|GAPS|[13]PLSID|MAIL_SSID)$/i,
 ];
+
+/**
+ * Google session, device and integrity cookies. The bare names (`SID`, `NID`,
+ * `DV`...) are common elsewhere, so they only count on a Google host.
+ *
+ * One signed-in Google session is single-owner: Chrome's copy of any of these
+ * pushed into a jar that is already signed in forks the session from the
+ * device-bound cookies Google issued next to it (`SIDCC`/`SIDTS` rotation,
+ * `AEC`/`NID`/`OTZ`/`SOCS`/`DV` integrity), and the account is signed out.
+ */
+export const GOOGLE_AUTH_COOKIE_PATTERNS: readonly RegExp[] = [
+  /^(SAPISID|APISID|SSID|HSID|SID|LSID|LOGIN_INFO|ACCOUNT_CHOOSER|OSID|SIDTS|SIDCC|SIDRTS|GMAIL_AT|COMPASS|MAIL_SSID|AEC|NID|OTZ|SOCS|DV|CONSENT)$/i,
+  /^__Secure-[0-9]?(P?APISID|P?SID|OSID|PSIDTS|PSIDRTS|PSIDCC)$/i,
+  /^__Host-(OSID|GAPS|[13]PLSID|MAIL_SSID)$/i,
+];
+
+export function isGoogleAuthCookieName(name: string | null | undefined): boolean {
+  if (typeof name !== 'string') return false;
+  const trimmed = name.trim();
+  if (!trimmed) return false;
+  return GOOGLE_AUTH_COOKIE_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
+/** Hosts whose cookies are the Google account itself, whatever their name. */
+const GOOGLE_ACCOUNT_HOST_SUFFIXES: readonly string[] = [
+  'accounts.google.com',
+  'mail.google.com',
+];
+
+const GOOGLE_FAMILY_HOST_SUFFIXES: readonly string[] = [
+  'google.com',
+  'google.com.vn',
+  'youtube.com',
+];
+
+function hostMatches(host: string | null | undefined, suffixes: readonly string[]): boolean {
+  if (typeof host !== 'string') return false;
+  const clean = host.trim().toLowerCase().replace(/^\./, '');
+  if (!clean) return false;
+  return suffixes.some((suffix) => clean === suffix || clean.endsWith(`.${suffix}`));
+}
+
+/** google.com, google.com.vn, youtube.com and their subdomains. */
+export function isGoogleFamilyHost(host: string | null | undefined): boolean {
+  return hostMatches(host, GOOGLE_FAMILY_HOST_SUFFIXES);
+}
 
 function isIdentityCookieName(name: string | null | undefined): boolean {
   if (typeof name !== 'string') return false;
@@ -57,6 +106,7 @@ function isIdentityCookieName(name: string | null | undefined): boolean {
 
 const IDENTITY_HOST_SUFFIXES: readonly string[] = [
   'shopify.com',
+  ...GOOGLE_ACCOUNT_HOST_SUFFIXES,
 ];
 
 function isIdentityHost(host: string | null | undefined): boolean {
@@ -66,6 +116,28 @@ function isIdentityHost(host: string | null | undefined): boolean {
   return IDENTITY_HOST_SUFFIXES.some((suffix) => clean === suffix || clean.endsWith(`.${suffix}`));
 }
 
-export function isIdentityCookie(cookie: { name?: string | null; domain?: string | null; host?: string | null }): boolean {
-  return isIdentityCookieName(cookie.name) || isIdentityHost(cookie.domain) || isIdentityHost(cookie.host);
+export interface IdentityCookieOptions {
+  /**
+   * An explicit, deliberate manual import of the Google session. Lifts only the
+   * Google rules; every other identity rule keeps applying.
+   */
+  allowGoogleAuth?: boolean;
+}
+
+function isGoogleSessionCookie(cookie: { name?: string | null; domain?: string | null; host?: string | null }): boolean {
+  const host = cookie.domain || cookie.host;
+  if (hostMatches(host, GOOGLE_ACCOUNT_HOST_SUFFIXES)) return true;
+  return isGoogleFamilyHost(host) && isGoogleAuthCookieName(cookie.name);
+}
+
+export function isIdentityCookie(
+  cookie: { name?: string | null; domain?: string | null; host?: string | null },
+  options?: IdentityCookieOptions
+): boolean {
+  // Only a cookie on a Google host is lifted; platform identity rules never are.
+  if (options?.allowGoogleAuth === true && isGoogleSessionCookie(cookie)) return false;
+  return isIdentityCookieName(cookie.name)
+    || isGoogleSessionCookie(cookie)
+    || isIdentityHost(cookie.domain)
+    || isIdentityHost(cookie.host);
 }
