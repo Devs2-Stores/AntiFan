@@ -17,7 +17,7 @@ import { GPU_LENS_SCRIPT, GPU_LENS_CLEANUP_SCRIPT } from './gpu-lens';
 import { RULER_SCRIPT } from './ruler';
 import { ELEMENT_PICKER_SCRIPT } from './element-picker';
 import { dispatchAnnotationToTerminal, stripDeliveryMode } from './annotation-dispatch';
-import { buildOrcaRowsRefreshScript, dispatchAnnotationToOrca, isOrcaAnnotationTargetId, listOrcaAnnotationTargets, mergeAnnotationRows } from './orca-annotation-bridge';
+import { applyOrcaListing, buildOrcaRowsRefreshScript, dispatchAnnotationToOrca, isOrcaAnnotationTargetId, listOrcaAnnotationTargets, mergeAnnotationRows } from './orca-annotation-bridge';
 import { recordLifecycleEvent } from '../diagnostics/main-lifecycle-log';
 import { AnnotationManager } from '../bridge/annotation-manager';
 import { TerminalManager, selectAnnotationTargets, selectAnnotationPickerRows, type SessionSummary } from './terminal-manager';
@@ -68,10 +68,6 @@ const delay = (ms: number): Promise<void> => {
   setTimeout(resolve, ms);
   return promise;
 };
-
-/** Same rows in the same order: a fresh CLI answer that changed nothing must not re-inject script. */
-const sameRowIds = (a: readonly { id: string }[], b: readonly { id: string }[]): boolean =>
-  a.length === b.length && a.every((row, i) => row.id === b[i]!.id);
 
 /**
  * Execution budget for the full-page pre-warm walk. The walk itself is bounded
@@ -575,6 +571,8 @@ export class TabDevToolsHost {
   private isProcessingInspectPick: boolean = false;
   /** Orca terminals/chats offered in the "Gửi tới" menu, refreshed on every inspect start. */
   private orcaAnnotationRows: SessionSummary[] = [];
+  private orcaRowsRetryTimer: NodeJS.Timeout | null = null;
+  private orcaRowsRetries = 0;
   public inspectGeneration: number = 0;
   public lensGeneration: number = 0;
   public inspectedTabId: string | null = null;
@@ -830,6 +828,9 @@ export class TabDevToolsHost {
       tabId: activeTabId,
       sessions: mergeAnnotationRows(selectAnnotationPickerRows(this.ctx.visibleTerminalSessions()), this.orcaAnnotationRows),
       selectedSessionId: activeSessionId,
+      // Nothing cached yet: the CLI round-trip is in flight, so the picker must
+      // say so instead of claiming no terminal exists.
+      orcaPending: this.orcaAnnotationRows.length === 0,
     };
     if (tabSessionId !== undefined) {
       termContextData.annotationSessionId = tabSessionId;
@@ -857,27 +858,77 @@ export class TabDevToolsHost {
     // ambient capsule/active terminal — whichever window the user touched
     // last — and ranking Orca rows by that accident used to hide every
     // terminal but one behind the workspace filter.
-    const orcaRankWorkspace = (this.ctx.resolveTabStrictWorkspace ?? this.ctx.resolveAnnotationWorkspace)(tabSessionId, this.ctx.getTabUrl?.(activeTabId)) || undefined;
-    void this.refreshOrcaAnnotationRows(activeTabId, orcaRankWorkspace);
+    this.orcaRowsRetries = 0;
+    void this.refreshOrcaAnnotationRows(activeTabId, this.orcaRankWorkspaceFor(activeTabId));
     this.ctx.broadcastState();
+  }
+
+  private orcaRankWorkspaceFor(tabId: string): string | undefined {
+    const tabSessionId = this.ctx.getTabTerminalSession(tabId);
+    return (this.ctx.resolveTabStrictWorkspace ?? this.ctx.resolveAnnotationWorkspace)(tabSessionId, this.ctx.getTabUrl?.(tabId)) || undefined;
+  }
+
+  /** Rows already known to the "Gửi tới" menu; also what a page load re-injects. */
+  public getAnnotationOrcaRows(): readonly SessionSummary[] {
+    return this.orcaAnnotationRows;
+  }
+
+  /** Warm the cache outside an inspect start (a page load replaces the page's context). */
+  public prefetchOrcaAnnotationRows(tabId: string): void {
+    if (this.orcaAnnotationRows.length > 0) return;
+    void this.refreshOrcaAnnotationRows(tabId, this.orcaRankWorkspaceFor(tabId));
   }
 
   /**
    * Orca terminals and chats join the "Gửi tới" menu beside this window's own
    * sessions, so an annotation can land on an Orca worker instead of an
    * AntiFan pane. The CLI answers after the picker script is already in the
-   * page, so the rows are cached and re-injected: a pick made before the first
-   * answer simply has no Orca row to choose, never one that routes nowhere.
+   * page (measured 4-20 s cold), so the rows are cached and re-injected, and a
+   * failed round-trip is retried instead of emptying the picker.
    */
   private async refreshOrcaAnnotationRows(tabId: string, workspacePath?: string): Promise<void> {
     const listed = await listOrcaAnnotationTargets({ workspacePath }).catch(() => null);
-    const next = listed ? listed.targets : [];
-    if (sameRowIds(this.orcaAnnotationRows, next)) return;
-    this.orcaAnnotationRows = next;
+    const outcome = applyOrcaListing(this.orcaAnnotationRows, listed);
+    if (outcome.failed) {
+      recordLifecycleEvent('annotation.orcaRowsFailed', { tabId, attempt: this.orcaRowsRetries + 1 });
+      if (this.orcaRowsRetries < 3 && this.isInspecting && this.inspectedTabId === tabId) {
+        this.orcaRowsRetries++;
+        this.scheduleOrcaRowsRetry(tabId, workspacePath);
+        return;
+      }
+      // Out of retries: unlock the pending state so the picker names the real
+      // state instead of waiting forever.
+      this.orcaRowsRetries = 0;
+      this.injectOrcaRows(tabId, false);
+      return;
+    }
+    this.orcaRowsRetries = 0;
+    this.orcaAnnotationRows = [...outcome.rows];
+    this.injectOrcaRows(tabId, false);
+  }
+
+  private scheduleOrcaRowsRetry(tabId: string, workspacePath?: string): void {
+    if (this.orcaRowsRetryTimer) return;
+    this.orcaRowsRetryTimer = setTimeout(() => {
+      this.orcaRowsRetryTimer = null;
+      if (!this.isInspecting || this.inspectedTabId !== tabId) return;
+      void this.refreshOrcaAnnotationRows(tabId, workspacePath);
+    }, 1500);
+  }
+
+  private clearOrcaRowsRetry(): void {
+    if (this.orcaRowsRetryTimer) {
+      clearTimeout(this.orcaRowsRetryTimer);
+      this.orcaRowsRetryTimer = null;
+    }
+    this.orcaRowsRetries = 0;
+  }
+
+  private injectOrcaRows(tabId: string, pending: boolean): void {
     if (!this.isInspecting || this.inspectedTabId !== tabId) return;
     const target = this.ctx.getTabRecord(tabId);
     if (!target) return;
-    const rows = next.map((row) => ({
+    const rows = this.orcaAnnotationRows.map((row) => ({
       id: row.id,
       name: row.name,
       displayLabel: row.displayLabel,
@@ -888,7 +939,7 @@ export class TabDevToolsHost {
       state: row.state,
       role: row.role,
     }));
-    const script = buildOrcaRowsRefreshScript(rows);
+    const script = buildOrcaRowsRefreshScript(rows, pending);
     const panes = [target.view?.webContents, target.state.splitMode ? target.mobileView?.webContents : null];
     for (const wc of panes) {
       if (!wc || wc.isDestroyed()) continue;
@@ -1225,6 +1276,7 @@ export class TabDevToolsHost {
   public stopInspect(targetTabId?: string, preserveProcessingLock: boolean = false): void {
     this.inspectGeneration++;
     this.isInspecting = false;
+    this.clearOrcaRowsRetry();
     if (!preserveProcessingLock) {
       this.isProcessingInspectPick = false;
     }

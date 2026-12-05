@@ -3,6 +3,7 @@ import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import { buildAnnotationTargetMenu } from '../../src/main/browser/element-picker';
 import {
+  applyOrcaListing,
   buildOrcaRowsRefreshScript,
   ORCA_CHAT_PREFIX,
   ORCA_TERM_PREFIX,
@@ -194,6 +195,42 @@ describe('orca-annotation-bridge', () => {
     const ids = fakeWindow.__antifanTerminalContext.sessions.map((row: { id: string }) => row.id);
     assert.deepEqual(ids, ['local-a', `${ORCA_TERM_PREFIX}term_new`, `${ORCA_CHAT_PREFIX}chat_new`]);
     assert.deepEqual(events, ['antifan-terminal-context-changed']);
+    assert.equal((fakeWindow.__antifanTerminalContext as { orcaPending?: boolean }).orcaPending, false);
+  });
+
+  it('script re-inject pending=true giữ trạng thái "đang tải" cho menu Gửi tới', () => {
+    const script = buildOrcaRowsRefreshScript([], true);
+    const fakeWindow = {
+      __antifanTerminalContext: { sessions: [{ id: 'local-a' }] },
+      dispatchEvent() { return true; },
+    };
+    class FakeCustomEvent {
+      type: string;
+      constructor(type: string) { this.type = type; }
+    }
+    new Function('window', 'CustomEvent', script)(fakeWindow, FakeCustomEvent);
+    assert.equal((fakeWindow.__antifanTerminalContext as { orcaPending?: boolean }).orcaPending, true);
+  });
+
+  it('listing lỗi (CLI lạnh/timeout) giữ nguyên row đang dùng, listing mới thì thay', () => {
+    const cached = [{ id: `${ORCA_TERM_PREFIX}term_a` }, { id: `${ORCA_CHAT_PREFIX}chat_a` }];
+    const failed = applyOrcaListing(cached, null);
+    assert.equal(failed.failed, true);
+    assert.deepEqual(failed.rows, cached, 'a failed round-trip must not empty a working picker');
+    assert.equal(failed.changed, false);
+
+    const missingCli = applyOrcaListing(cached, { targets: [], orcaAvailable: false });
+    assert.equal(missingCli.failed, true);
+    assert.deepEqual(missingCli.rows, cached);
+
+    const same = applyOrcaListing(cached, { targets: [{ id: `${ORCA_TERM_PREFIX}term_a` }, { id: `${ORCA_CHAT_PREFIX}chat_a` }], orcaAvailable: true });
+    assert.equal(same.failed, false);
+    assert.equal(same.changed, false);
+    assert.equal(same.rows, cached, 'unchanged ids keep the cached row objects');
+
+    const next = applyOrcaListing(cached, { targets: [{ id: `${ORCA_TERM_PREFIX}term_b` }], orcaAvailable: true });
+    assert.equal(next.changed, true);
+    assert.deepEqual(next.rows.map((row) => row.id), [`${ORCA_TERM_PREFIX}term_b`]);
   });
 
 });

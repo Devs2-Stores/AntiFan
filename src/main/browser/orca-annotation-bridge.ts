@@ -57,7 +57,7 @@ export function parseOrcaTargetId(id: string): { kind: 'terminal' | 'chat'; rawI
  * like `parseOrcaTargetId` into the page, the script throws, and the silent
  * `.catch` downstream leaves the picker frozen on stale rows forever.
  */
-export function buildOrcaRowsRefreshScript(rows: readonly Record<string, unknown>[]): string {
+export function buildOrcaRowsRefreshScript(rows: readonly Record<string, unknown>[], pending = false): string {
   const termPrefix = JSON.stringify(ORCA_TERM_PREFIX);
   const chatPrefix = JSON.stringify(ORCA_CHAT_PREFIX);
   return `(() => {
@@ -66,8 +66,30 @@ export function buildOrcaRowsRefreshScript(rows: readonly Record<string, unknown
   const isOrcaRow = (row) => row && typeof row.id === 'string' && (row.id.startsWith(${termPrefix}) || row.id.startsWith(${chatPrefix}));
   const local = (ctx.sessions || []).filter((row) => !isOrcaRow(row));
   ctx.sessions = local.concat(${JSON.stringify(rows)});
+  ctx.orcaPending = ${pending ? 'true' : 'false'};
   try { window.dispatchEvent(new CustomEvent('antifan-terminal-context-changed')); } catch {}
 })();`;
+}
+
+export interface OrcaListingOutcome<T extends { id: string }> {
+  rows: readonly T[];
+  changed: boolean;
+  failed: boolean;
+}
+
+/**
+ * Merges one Orca CLI listing into the cached picker rows. A failed listing is
+ * not "every Orca terminal closed": a cold CLI (measured 4-20 s), a timeout or
+ * an Orca restart must keep the rows the picker already offers, or one flaky
+ * round-trip empties a working "Gửi tới" menu until the rows happen to change.
+ */
+export function applyOrcaListing<T extends { id: string }>(
+  cached: readonly T[],
+  listed: { targets: readonly T[]; orcaAvailable: boolean } | null
+): OrcaListingOutcome<T> {
+  if (!listed || !listed.orcaAvailable) return { rows: cached, changed: false, failed: true };
+  const sameIds = cached.length === listed.targets.length && cached.every((row, index) => row.id === listed.targets[index]?.id);
+  return { rows: sameIds ? cached : listed.targets, changed: !sameIds, failed: false };
 }
 
 function normPath(p?: string): string {
