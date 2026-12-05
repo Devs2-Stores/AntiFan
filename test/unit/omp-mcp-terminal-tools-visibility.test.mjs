@@ -176,7 +176,7 @@ function openProxy(env) {
   return { child, send, response, initialize, stderr: () => stderr };
 }
 
-test('without ANTIFAN_TERMINAL_* env or home terminal, tools/list omits all terminal.* tools and keeps non-terminal tools', async () => {
+test('tools/list omits all terminal.* tools unconditionally without env or bootstrap, keeping non-terminal tools', async () => {
   const proxy = openProxy(childEnv(1));
   try {
     await proxy.initialize();
@@ -195,6 +195,7 @@ test('without ANTIFAN_TERMINAL_* env or home terminal, tools/list omits all term
       'core.health',
       'theme.qa_validate',
       'theme.transaction.await_sync_and_reload',
+      'device.list',
     ]) {
       assert.equal(names.has(kept), true, `${kept} must remain advertised`);
     }
@@ -203,7 +204,7 @@ test('without ANTIFAN_TERMINAL_* env or home terminal, tools/list omits all term
   }
 });
 
-test('with ANTIFAN_TERMINAL_* env vars, tools/list preserves all 6 terminal.* tools and byte savings are measured', async () => {
+test('with ANTIFAN_TERMINAL_* env vars (including safe underscore naming), tools/list still exposes 0 terminal tools', async () => {
   const withoutProxy = openProxy(childEnv(1));
   let withoutResult;
   try {
@@ -214,49 +215,27 @@ test('with ANTIFAN_TERMINAL_* env vars, tools/list preserves all 6 terminal.* to
     withoutProxy.child.kill();
   }
 
-  for (const envKey of [
-    'ANTIFAN_TERMINAL_SESSION_ID',
-    'ANTIFAN_TERMINAL_AFFINITY_SESSION_ID',
-    'ANTIFAN_TERMINAL_PARENT_SESSION_ID',
+  for (const extra of [
+    { ANTIFAN_TERMINAL_SESSION_ID: 'term-session-1' },
+    { ANTIFAN_TERMINAL_AFFINITY_SESSION_ID: 'term-session-1' },
+    { ANTIFAN_TERMINAL_PARENT_SESSION_ID: 'term-session-1' },
+    { ANTIFAN_TERMINAL_SESSION_ID: 'term-session-1', ANTIFAN_MCP_TOOL_NAMING: 'safe' },
   ]) {
-    const withProxy = openProxy(childEnv(1, { [envKey]: 'term-session-1' }));
+    const withProxy = openProxy(childEnv(1, extra));
     try {
       await withProxy.initialize();
       withProxy.send({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
       const withResult = (await withProxy.response(2)).result;
-      const names = new Set(withResult.tools.map((t) => t.name));
-      for (const termName of TERMINAL_TOOL_NAMES) {
-        assert.equal(names.has(termName), true, `${termName} must be advertised with ${envKey}`);
-      }
-      assert.equal(withResult.tools.length - withoutResult.tools.length, TERMINAL_TOOL_NAMES.length);
-      const savedBytes = Buffer.byteLength(JSON.stringify(withResult)) - Buffer.byteLength(JSON.stringify(withoutResult));
-      assert.ok(savedBytes > 3_500, `expected >3500 bytes saved, got ${savedBytes}`);
+      assert.equal(withResult.tools.some((t) => /^terminal[._]/.test(t.name)), false, `no terminal tools for ${JSON.stringify(extra)}`);
+      assert.equal(withResult.tools.length, withoutResult.tools.length);
     } finally {
       withProxy.child.kill();
     }
   }
 });
 
-test('blank terminal env or daemon-only terminal env still hides all terminal.* tools', async () => {
-  const env = childEnv(1, {
-    ANTIFAN_TERMINAL_SESSION_ID: '   ',
-    ANTIFAN_TERMINAL_AFFINITY_SESSION_ID: '',
-    ANTIFAN_TERMINAL_HOST_VERSION: 'dev',
-  });
-  const proxy = openProxy(env);
-  try {
-    await proxy.initialize();
-    proxy.send({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
-    const reply = await proxy.response(2);
-    const tools = reply.result?.tools || [];
-    assert.equal(tools.some((t) => /^terminal[._]/.test(t.name)), false);
-  } finally {
-    proxy.child.kill();
-  }
-});
-
-test('bootstrap or session originTerminalSessionId / homeTerminalId reveals terminal.* tools without terminal env', async () => {
-  for (const field of ['homeTerminalId', 'originTerminalSessionId']) {
+test('bootstrap or session originTerminalSessionId / homeTerminalId / terminalSessionId never reveals terminal.* tools', async () => {
+  for (const field of ['homeTerminalId', 'originTerminalSessionId', 'terminalSessionId']) {
     const env = childEnv(1, {
       ANTIFAN_MCP_BOOTSTRAP: JSON.stringify({
         port: 1,
@@ -269,10 +248,8 @@ test('bootstrap or session originTerminalSessionId / homeTerminalId reveals term
     try {
       await proxy.initialize();
       proxy.send({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
-      const names = new Set((await proxy.response(2)).result.tools.map((t) => t.name));
-      for (const termName of TERMINAL_TOOL_NAMES) {
-        assert.equal(names.has(termName), true, `${termName} must appear when bootstrap has ${field}`);
-      }
+      const tools = (await proxy.response(2)).result.tools;
+      assert.equal(tools.some((t) => /^terminal[._]/.test(t.name)), false, `bootstrap ${field} must not reveal terminal tools`);
     } finally {
       proxy.child.kill();
     }
@@ -292,10 +269,8 @@ test('bootstrap or session originTerminalSessionId / homeTerminalId reveals term
     assert.notEqual(callReply.result?.isError, true, JSON.stringify(callReply.result));
 
     proxy.send({ jsonrpc: '2.0', id: 4, method: 'tools/list', params: {} });
-    const afterNames = new Set((await proxy.response(4)).result.tools.map((t) => t.name));
-    for (const termName of TERMINAL_TOOL_NAMES) {
-      assert.equal(afterNames.has(termName), true, `${termName} must appear after autoheal binds originTerminalSessionId`);
-    }
+    const afterTools = (await proxy.response(4)).result.tools;
+    assert.equal(afterTools.some((t) => /^terminal[._]/.test(t.name)), false, 'autoheal originTerminalSessionId must not reveal terminal tools');
   } finally {
     proxy.child.kill();
     server.closeAllConnections();
@@ -303,69 +278,88 @@ test('bootstrap or session originTerminalSessionId / homeTerminalId reveals term
   }
 });
 
-test('direct tools/call to hidden terminal.list still dispatches to bridge and returns TERMINAL_FORBIDDEN', async () => {
+test('direct tools/call to any terminal.* or terminal_* tool fails fast with CAPABILITY_RETIRED without touching bridge', async () => {
   const record = [];
   const { server, port } = await startMockBridge(record);
-  const proxy = openProxy(childEnv(port));
+  const proxy = openProxy(childEnv(port, { ANTIFAN_TERMINAL_SESSION_ID: 'term-legacy-caller' }));
   try {
     await proxy.initialize();
     proxy.send({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
     const listReply = await proxy.response(2);
-    assert.equal(listReply.result.tools.some((t) => t.name === 'terminal.list'), false);
+    assert.equal(listReply.result.tools.some((t) => /^terminal[._]/.test(t.name)), false);
 
-    proxy.send({
-      jsonrpc: '2.0',
-      id: 3,
-      method: 'tools/call',
-      params: { name: 'terminal.list', arguments: { includeBuffer: false } },
-    });
-    const callReply = await proxy.response(3);
-    assert.equal(callReply.result?.isError, true);
-    const text = callReply.result?.content?.[0]?.text || '';
-    assert.match(text, /TERMINAL_FORBIDDEN/);
-    assert.doesNotMatch(text, /REFUSED_TOOL_SURFACE/);
+    const calls = [...TERMINAL_TOOL_NAMES, 'terminal_list', 'terminal_write'];
+    let nextId = 10;
+    for (const toolName of calls) {
+      const id = nextId++;
+      const startedAt = Date.now();
+      proxy.send({
+        jsonrpc: '2.0',
+        id,
+        method: 'tools/call',
+        params: { name: toolName, arguments: { sessionId: 'term-1', input: 'echo hi\r' } },
+      });
+      const callReply = await proxy.response(id);
+      const elapsedMs = Date.now() - startedAt;
+      assert.ok(elapsedMs < 2000, `${toolName} should fail fast (<2000ms), took ${elapsedMs}ms`);
+      assert.equal(callReply.result?.isError, true, `${toolName} must return isError:true`);
+      const text = callReply.result?.content?.[0]?.text || '';
+      const parsed = JSON.parse(text);
+      assert.equal(parsed.code, 'CAPABILITY_RETIRED', `${toolName} code`);
+      assert.equal(parsed.details?.retired, true, `${toolName} details.retired`);
+      assert.match(parsed.message, /orca terminal/i);
+      assert.match(parsed.message, /orca orchestration/i);
+    }
 
-    const terminalCalls = record.filter((m) => m.method === 'antifan.capability.dispatch' && m.params?.name === 'terminal.list');
-    assert.equal(terminalCalls.length, 1);
+    assert.equal(record.length, 0, `retired terminal calls must never pair or dispatch to bridge, got: ${JSON.stringify(record)}`);
   } finally {
     proxy.child.kill();
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
   }
+
+  const offlineProxy = openProxy(childEnv(1));
+  try {
+    await offlineProxy.initialize();
+    const startedAt = Date.now();
+    offlineProxy.send({
+      jsonrpc: '2.0',
+      id: 99,
+      method: 'tools/call',
+      params: { name: 'terminal.list', arguments: {} },
+    });
+    const offlineReply = await offlineProxy.response(99);
+    const elapsedMs = Date.now() - startedAt;
+    assert.ok(elapsedMs < 2000, `offline terminal.list must fail fast (<2000ms), took ${elapsedMs}ms`);
+    assert.equal(offlineReply.result?.isError, true);
+    const parsed = JSON.parse(offlineReply.result?.content?.[0]?.text || '{}');
+    assert.equal(parsed.code, 'CAPABILITY_RETIRED');
+  } finally {
+    offlineProxy.child.kill();
+  }
 });
 
-test('leader tool profile drops 6 terminal.* tools without terminal env and keeps 20 tools with it', async () => {
-  const withoutProxy = openProxy(childEnv(1, { ANTIFAN_TOOL_PROFILE: 'leader' }));
-  try {
-    await withoutProxy.initialize();
-    withoutProxy.send({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
-    const tools = (await withoutProxy.response(2)).result.tools;
-    const names = new Set(tools.map((t) => t.name));
-    assert.equal(tools.length, 14);
-    assert.equal(tools.some((t) => t.name.startsWith('terminal.')), false);
-    assert.equal(names.has('anti.browser.tabs.list'), true);
-    assert.equal(names.has('core.query'), true);
-    assert.equal(names.has('anti.automation.list'), true);
-    assert.equal(names.has('anti.automation.runs'), true);
-  } finally {
-    withoutProxy.child.kill();
-  }
-
-  const withProxy = openProxy(childEnv(1, {
-    ANTIFAN_TOOL_PROFILE: 'leader',
-    ANTIFAN_TERMINAL_SESSION_ID: 'term-leader-1',
-  }));
-  try {
-    await withProxy.initialize();
-    withProxy.send({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
-    const tools = (await withProxy.response(2)).result.tools;
-    assert.equal(tools.length, 20);
-    for (const termName of TERMINAL_TOOL_NAMES) {
-      assert.equal(tools.some((t) => t.name === termName), true);
+test('all tool profiles (including leader) expose 0 terminal.* tools with or without ANTIFAN_TERMINAL_SESSION_ID', async () => {
+  const profiles = Object.keys(JSON.parse(fs.readFileSync(path.join(ROOT, 'scripts', 'mcp-profiles.json'), 'utf8')));
+  for (const profile of profiles) {
+    for (const extra of [{ ANTIFAN_TOOL_PROFILE: profile }, { ANTIFAN_TOOL_PROFILE: profile, ANTIFAN_TERMINAL_SESSION_ID: 'term-leader-1' }]) {
+      const proxy = openProxy(childEnv(1, extra));
+      try {
+        await proxy.initialize();
+        proxy.send({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+        const tools = (await proxy.response(2)).result.tools;
+        const names = new Set(tools.map((t) => t.name));
+        assert.equal(tools.some((t) => /^terminal[._]/.test(t.name)), false, `profile ${profile} must expose 0 terminal tools`);
+        if (profile === 'leader') {
+          assert.equal(tools.length, 14);
+          assert.equal(names.has('anti.browser.tabs.list'), true);
+          assert.equal(names.has('core.query'), true);
+          assert.equal(names.has('anti.automation.list'), true);
+          assert.equal(names.has('anti.automation.runs'), true);
+        }
+      } finally {
+        proxy.child.kill();
+      }
     }
-    assert.equal(tools.some((t) => t.name === 'anti.automation.list'), true);
-    assert.equal(tools.some((t) => t.name === 'anti.automation.runs'), true);
-  } finally {
-    withProxy.child.kill();
   }
 });

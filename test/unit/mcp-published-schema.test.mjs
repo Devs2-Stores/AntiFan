@@ -51,18 +51,6 @@ function accepts(name, args) {
 }
 
 const OBSERVED = [
-  ['terminal.write', { terminalId: 't-1', input: 'x' }, { sessionId: 't-1', input: 'x' }],
-  ['terminal.write', { id: 't-1', input: 'x' }, { sessionId: 't-1', input: 'x' }],
-  ['terminal.write', { terminal: 't-1', input: 'x' }, { sessionId: 't-1', input: 'x' }],
-  ['terminal.write', { session: 't-1', input: 'x' }, { sessionId: 't-1', input: 'x' }],
-  ['terminal.write', { sessionId: 't-1', text: 'x' }, { sessionId: 't-1', input: 'x' }],
-  ['terminal.write', { sessionId: 't-1', key: 'ctrl+c' }, { sessionId: 't-1', key: 'ctrl-c' }],
-  ['terminal.write', { sessionId: 't-1', key: 'Ctrl-C' }, { sessionId: 't-1', key: 'ctrl-c' }],
-  ['terminal.write', { sessionId: 't-1', key: 'ctrl-C' }, { sessionId: 't-1', key: 'ctrl-c' }],
-  ['terminal.write', { sessionId: 't-1', key: 'Escape' }, { sessionId: 't-1', key: 'esc' }],
-  ['terminal.write', { sessionId: 't-1', keys: ['Down', 'Return'] }, { sessionId: 't-1', keys: ['down', 'enter'] }],
-  ['terminal.close', { terminalId: 't-1' }, { sessionId: 't-1' }],
-  ['terminal.resize', { id: 't-1', cols: 80, rows: 24 }, { sessionId: 't-1', cols: 80, rows: 24 }],
   ['anti.agent.file_upload', { selector: '#f', filePaths: ['a.txt'] }, { refOrSelector: '#f', filePaths: ['a.txt'] }],
   ['anti.agent.file_upload', { selector: '#f', files: ['a.txt'] }, { refOrSelector: '#f', filePaths: ['a.txt'] }],
   ['anti.agent.file_upload', { selector: '#f', paths: ['a.txt'] }, { refOrSelector: '#f', filePaths: ['a.txt'] }],
@@ -97,23 +85,17 @@ test('every observed argument shape passes the published schema and normalises t
 });
 
 test('the published schema no longer demands a name an alias can supply', () => {
-  assert.equal(published('terminal.write').inputSchema.required, undefined);
-  assert.equal(published('terminal.close').inputSchema.required, undefined);
-  assert.deepEqual(published('terminal.resize').inputSchema.required, ['cols', 'rows']);
   assert.equal(published('anti.agent.file_upload').inputSchema.required, undefined);
   assert.equal(published('anti.agent.set_control').inputSchema.required, undefined);
-  for (const [name, field] of [['terminal.write', 'id'], ['terminal.write', 'terminalId'], ['terminal.write', 'text'], ['anti.agent.file_upload', 'paths'], ['anti.agent.set_control', 'checked']]) {
+  for (const [name, field] of [['anti.agent.file_upload', 'paths'], ['anti.agent.set_control', 'checked']]) {
     assert.ok(published(name).inputSchema.properties[field], `${name}.${field} is published`);
     assert.match(published(name).inputSchema.properties[field].description, /^alias of /);
   }
-  assert.match(published('terminal.write').description, /Required: sessionId \(or id, terminal, terminalId, session\)\./);
   assert.match(published('anti.agent.file_upload').description, /Required: refOrSelector \(or ref, selector\), filePaths \(or files, paths\)\./);
 });
 
 test('closed enums and the locator anyOf are relaxed in the published schema only', () => {
   const props = (name) => published(name).inputSchema.properties;
-  assert.equal(props('terminal.write').key.enum, undefined);
-  assert.equal(props('terminal.write').keys.items.enum, undefined);
   assert.equal(props('anti.browser.navigate').waitUntil.enum, undefined);
   assert.equal(props('browser.wait').condition.enum, undefined);
   assert.equal(props('anti.browser.wait').type.enum, undefined);
@@ -134,8 +116,6 @@ test('closed enums and the locator anyOf are relaxed in the published schema onl
   }
   // The advertised rows keep the strict contract the compile gate compares with the catalogue.
   const row = (name) => proxy.definitions.find(([n]) => n === name);
-  assert.deepEqual(row('terminal.write')[2].key.enum, ['enter', 'esc', 'ctrl-c', 'tab', 'up', 'down', 'right', 'left']);
-  assert.deepEqual(row('terminal.write')[3], ['sessionId']);
   assert.ok(row('anti.agent.cursor.click')[2].locator.anyOf);
   assert.deepEqual(row('anti.agent.set_control')[3], ['state']);
 });
@@ -148,11 +128,8 @@ test('a call that lacks the field under every name is still refused by the proxy
       return true;
     });
   };
-  await refused('terminal.close', {}, /requires sessionId/);
-  await refused('terminal.write', { input: 'x' }, /requires sessionId/);
   await refused('anti.agent.file_upload', { filePaths: ['a.txt'] }, /requires refOrSelector/);
   await refused('anti.agent.set_control', { selector: '#c' }, /requires state/);
-  await refused('terminal.write', { sessionId: 't-1' }, /requires one of: input \| key \| keys \| message/);
   await refused('anti.telemetry.record_fallback', { primaryTool: 'anti.browser.navigate', fallbackTool: 'playwright' }, /fallbackResult \(one of: SUCCESS, FAILED, SKIPPED\)/);
   await refused('anti.qa.pick_product', {}, /strategy \(one of: max-variants, long-title, sold-out, no-image\)/);
 });
@@ -179,11 +156,10 @@ test('a refusal names one legal call, and a core tool names every field it accep
   assert.deepEqual(exampleOf(wait), { selector: '#main' });
   assert.deepEqual(wait.details.example, '{"selector":"#main"}');
 
-  // The four capabilities whose argument shapes agents guessed at each name a full call.
+  // The capabilities whose argument shapes agents guessed at each name a full call.
   assert.deepEqual(exampleOf(await refusal('anti.agent.file_upload', { filePaths: ['a.txt'] })), { refOrSelector: '#main', filePaths: ['C:/path/to/file.txt'] });
   assert.deepEqual(exampleOf(await refusal('anti.agent.sequence', {})), { actions: [{ type: 'click', selector: '#main' }] });
   assert.deepEqual(exampleOf(await refusal('anti.agent.cursor.type', {})), { text: 'hello', ref: '@e1' });
-  assert.deepEqual(exampleOf(await refusal('terminal.write', {})), { sessionId: '<sessionId>', input: 'echo ok' });
 
   // A core tool told a guessed vocabulary gets the whole accepted set, required names marked,
   // and the names it does not take.
@@ -198,35 +174,14 @@ test('a refusal names one legal call, and a core tool names every field it accep
   assert.doesNotMatch((await refusal('anti.agent.file_upload', { filePaths: ['a.txt'] })).message, /Accepted fields:/);
 });
 
-test('terminal.write refuses submit before dispatch; an alias never replaces a supplied value', async () => {
-  for (const args of [{ sessionId: 't-1', text: 'ls', submit: true }, { terminalId: 't-1', input: 'x', submit: false }]) {
-    await assert.rejects(proxy.invoke('terminal.write', args), (err) => {
-      const body = JSON.parse(err.message);
-      assert.equal(body.code, 'INVALID_ARGUMENT');
-      assert.match(body.message, /no 'submit' argument/);
-      assert.match(body.message, /\\r/);
-      assert.match(body.message, /message/);
-      return true;
-    });
-  }
-  // text ending in a carriage return still aliases onto input
-  const ok = proxy.normalizeParameterAliases('terminal.write', { sessionId: 't-1', text: 'ls\r' });
-  assert.deepEqual(ok.params, { sessionId: 't-1', input: 'ls\r' });
-  assert.deepEqual(ok.aliasApplied, [{ from: 'text', to: 'input' }]);
-  assert.equal(published('terminal.write').inputSchema.additionalProperties, undefined, 'the host schema stays open, so submit reaches the proxy');
+test('an alias never replaces a supplied value', () => {
   // an explicit state:false is a supplied value; checked must not override it
   const kept = proxy.normalizeParameterAliases('anti.agent.set_control', { selector: '#c', state: false, checked: true });
   assert.equal(kept.params.state, false);
   assert.deepEqual(kept.aliasApplied, []);
-  // message is a canonical field, never an alias target
-  for (const aliases of [['terminal.write', { sessionId: 's', note: 'hi' }]]) {
-    assert.deepEqual(proxy.normalizeParameterAliases(...aliases).aliasApplied, []);
-  }
 });
 
 test('unknown values and unsafe locator shapes are left for the capability to refuse', () => {
-  const unknown = { sessionId: 's', key: 'ctrl-z' };
-  assert.deepEqual(proxy.normalizeParameterAliases('terminal.write', unknown).params, unknown);
   assert.deepEqual(proxy.normalizeParameterAliases('anti.browser.navigate', { url: 'u', waitUntil: 'idle' }).aliasApplied, []);
   assert.deepEqual(proxy.normalizeParameterAliases('browser.wait', { condition: 'selector', selector: '#a' }).aliasApplied, []);
   assert.deepEqual(proxy.normalizeParameterAliases('anti.inspect.responsive_matrix', { customBreakpoints: [375.5] }).aliasApplied, []);
@@ -255,47 +210,12 @@ test('alias rows publish the same inputSchema as their base', () => {
   }
 });
 
-test('descriptions stay short and carry no millisecond cap literal for terminal.wait', () => {
-  for (const tool of tools) assert.doesNotMatch(tool.description, /28000|28 s\b/, tool.name);
-  assert.ok(published('terminal.write').description.length < 1200, `terminal.write description is ${published('terminal.write').description.length} characters`);
-  assert.match(published('terminal.write').description, /POLICY_DENIED/);
-  assert.match(published('terminal.write').description, /REFUSED_THEME_\*/);
-  assert.match(published('terminal.wait').description, /maxTimeoutMs/);
+test('descriptions stay short and carry no retired terminal.list guidance', () => {
+  for (const tool of tools) {
+    assert.doesNotMatch(tool.description, /28000|28 s\b/, tool.name);
+    assert.doesNotMatch(tool.description, /terminal\.list/, tool.name);
+  }
   assert.match(published('browser.wait').description, /clamped: true/);
-});
-
-test('terminal.write publishes message as a plain string and requires exactly one input form', () => {
-  const props = published('terminal.write').inputSchema.properties;
-  const message = props.message;
-  assert.equal(message.type, 'string');
-  assert.equal(message.enum, undefined);
-  assert.equal(props.waitIdleMs.type, 'number');
-  assert.match(published('terminal.write').description, /exactly one of: input \| key \| keys \| message/);
-  assert.deepEqual(accepts('terminal.write', { sessionId: 't-1', message: 'hello' }), []);
-  assert.deepEqual(accepts('terminal.write', { sessionId: 't-1', message: 'hello', waitIdleMs: 5000 }), []);
-});
-
-test('terminal.write proxy refusals name the offending field and give OMP message, shell input+\\r and ask-dialog keys examples', async () => {
-  const refuse = async (args) => {
-    const err = await proxy.invoke('terminal.write', args).then(() => null, (e) => e);
-    assert.ok(err, `expected refusal for ${JSON.stringify(args)}`);
-    const body = JSON.parse(String(err.message));
-    assert.equal(body.code, 'INVALID_ARGUMENT');
-    assert.match(body.message, /"message":/);
-    assert.match(body.message, /"input":"echo ok\\r"/);
-    assert.match(body.message, /"keys":\["down","enter"\]/);
-    return body;
-  };
-
-  const blankInput = await refuse({ sessionId: 't-1', input: '\r' });
-  assert.match(blankInput.message, /Field "input" was empty or whitespace-only/);
-  assert.match(blankInput.message, /key: "enter"/);
-
-  const blankMessage = await refuse({ sessionId: 't-1', message: '   ' });
-  assert.match(blankMessage.message, /Field "message" was empty or whitespace-only/);
-
-  const missingSession = await refuse({ input: 'echo hi\r' });
-  assert.match(missingSession.message, /requires sessionId/);
 });
 
 test('a capture with saveTo reports savedTo, as its saveTo description promises', () => {
@@ -346,7 +266,7 @@ test('rows without aliases or relaxations are published exactly as defined', () 
   assert.deepEqual(row, [unrelated.name, unrelated.description, unrelated.inputSchema.properties, ['presetId'], [], 'tabId']);
 });
 
-test('terminal.* tools are omitted from listTools() without AntiFan terminal context', async () => {
+test('terminal.* tools are retired from listTools() unconditionally and fail fast on invoke()', async () => {
   const keys = [
     'ANTIFAN_TERMINAL_SESSION_ID',
     'ANTIFAN_TERMINAL_AFFINITY_SESSION_ID',
@@ -354,14 +274,30 @@ test('terminal.* tools are omitted from listTools() without AntiFan terminal con
     'ANTIFAN_MCP_BOOTSTRAP',
   ];
   const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
-  for (const key of keys) delete process.env[key];
   try {
+    for (const key of keys) delete process.env[key];
     const { tools: noTerminalTools } = await proxy.listTools();
-    assert.equal(noTerminalTools.some((t) => t.name.startsWith('terminal.') || t.name.startsWith('terminal_')), false);
+    assert.equal(noTerminalTools.some((t) => /^terminal[._]/.test(t.name)), false);
+
+    process.env.ANTIFAN_TERMINAL_SESSION_ID = 'term-test-1';
+    process.env.ANTIFAN_MCP_BOOTSTRAP = JSON.stringify({ port: 1, host: '127.0.0.1', secret: 's', homeTerminalId: 'term-home-1' });
+    const { tools: withContextTools } = await proxy.listTools();
+    assert.equal(withContextTools.some((t) => /^terminal[._]/.test(t.name)), false);
     for (const name of ['terminal.write', 'terminal.resize', 'terminal.wait', 'terminal.list', 'terminal.create', 'terminal.close']) {
-      assert.equal(noTerminalTools.some((t) => t.name === name), false, `${name} is hidden`);
+      assert.equal(withContextTools.some((t) => t.name === name), false, `${name} is retired`);
     }
-    assert.equal(tools.length - noTerminalTools.length, 6);
+    assert.equal(tools.length, noTerminalTools.length);
+    assert.equal(tools.length, withContextTools.length);
+
+    await assert.rejects(
+      () => proxy.invoke('terminal.list', {}),
+      (err) => {
+        const body = JSON.parse(String(err.message));
+        assert.equal(body.code, 'CAPABILITY_RETIRED');
+        assert.match(body.message, /orca terminal/i);
+        return true;
+      }
+    );
   } finally {
     for (const key of keys) {
       if (saved[key] === undefined) delete process.env[key];

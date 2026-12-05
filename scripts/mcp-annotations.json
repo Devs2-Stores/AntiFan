@@ -511,16 +511,6 @@
  "core.receipt_v2": {
   "destructiveHint": false
  },
- "terminal.resize": {
-  "destructiveHint": false,
-  "idempotentHint": true
- },
- "terminal.wait": {
-  "readOnlyHint": true
- },
- "terminal.list": {
-  "readOnlyHint": true
- },
  "anti.sheet.extract": {
   "readOnlyHint": true
  },

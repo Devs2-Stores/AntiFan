@@ -238,7 +238,6 @@ function startRotatingAttachmentBridge(record) {
 
 test('isHeavyRpcName classifies long-running calls and rejects lightweight reads', () => {
   for (const name of [
-    'terminal.wait',
     'anti.browser.navigate',
     'browser.navigate',
     'anti.browser.evaluate',
@@ -251,7 +250,7 @@ test('isHeavyRpcName classifies long-running calls and rejects lightweight reads
   }
   for (const name of [
     'anti.browser.tabs.list',
-    'terminal.list',
+    'anti.browser.tabs.get',
     'anti.browser.get_viewport',
     'anti.agent.cursor.click',
     '',
@@ -275,7 +274,7 @@ test('isReplaySafeAcrossAttachment resolves aliases without 2nd arg and covers m
   assert.equal(proxyMod.isReplaySafeAcrossAttachment('artifact_read'), true);
   assert.equal(proxyMod.isReplaySafeAcrossAttachment('anti_browser_tabs_list'), true);
   // Non-idempotent writes remain fail-closed
-  assert.equal(proxyMod.isReplaySafeAcrossAttachment('terminal.write', 'terminal.write'), false);
+  assert.equal(proxyMod.isReplaySafeAcrossAttachment('anti.sheet.write_cell', 'anti.sheet.write_cell'), false);
   assert.equal(proxyMod.isReplaySafeAcrossAttachment('anti.agent.cursor.click', 'browser.agent-click'), false);
   assert.equal(proxyMod.isReplaySafeAcrossAttachment('anti.agent.cursor.click'), false);
 });

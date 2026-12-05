@@ -34,28 +34,17 @@ test('a wait carrying only timeoutMs is a plain timeout wait, and stays the boun
   }
 });
 
-test('terminal.write accepts text for input and reports the alias', () => {
-  const given = { sessionId: 'terminal-9', text: 'git status\r' };
-  const { params, aliasApplied } = normalizeParameterAliases('terminal.write', given);
-  assert.deepEqual(params, { sessionId: 'terminal-9', input: 'git status\r' });
-  assert.deepEqual(aliasApplied, [{ from: 'text', to: 'input' }]);
-  assert.deepEqual(given, { sessionId: 'terminal-9', text: 'git status\r' }, 'the caller object is not mutated');
-});
-
 test('an alias never overrides a field the caller supplied', () => {
-  const { params, aliasApplied } = normalizeParameterAliases('terminal.write', { sessionId: 's', input: 'real', text: 'other' });
-  assert.equal(params.input, 'real');
-  assert.equal(params.text, 'other', 'the unused alias field is left for the capability to refuse');
-  assert.deepEqual(aliasApplied, []);
-});
+  const upload = normalizeParameterAliases('anti.agent.file_upload', { refOrSelector: '#real', selector: '#other', filePaths: ['a.txt'], files: ['b.txt'] });
+  assert.equal(upload.params.refOrSelector, '#real');
+  assert.deepEqual(upload.params.filePaths, ['a.txt']);
+  assert.equal(upload.params.selector, '#other');
+  assert.deepEqual(upload.params.files, ['b.txt']);
+  assert.deepEqual(upload.aliasApplied, []);
 
-test('text is not promoted when the call already carries another form of the exclusive input group', () => {
-  for (const other of [{ key: 'enter' }, { keys: ['down', 'enter'] }]) {
-    const given = { sessionId: 's', text: 'typed', ...other };
-    const { params, aliasApplied } = normalizeParameterAliases('terminal.write', given);
-    assert.deepEqual(params, given, 'typed text and keystrokes must not be merged into one PTY write');
-    assert.deepEqual(aliasApplied, []);
-  }
+  const control = normalizeParameterAliases('anti.agent.set_control', { selector: '#c', state: false, checked: true });
+  assert.equal(control.params.state, false);
+  assert.deepEqual(control.aliasApplied, []);
 });
 
 test('files is promoted as a non-empty string or non-empty array of strings; malformed values are not promoted', () => {
@@ -70,8 +59,10 @@ test('files is promoted as a non-empty string or non-empty array of strings; mal
 });
 
 test('an empty or non-string value is not promoted into the target field', () => {
-  assert.deepEqual(normalizeParameterAliases('terminal.write', { sessionId: 's', text: '' }).aliasApplied, []);
-  assert.deepEqual(normalizeParameterAliases('terminal.write', { sessionId: 's', text: 42 }).aliasApplied, []);
+  assert.deepEqual(normalizeParameterAliases('anti.agent.file_upload', { selector: '', filePaths: ['a.txt'] }).aliasApplied, []);
+  assert.deepEqual(normalizeParameterAliases('anti.agent.file_upload', { selector: 42, filePaths: ['a.txt'] }).aliasApplied, []);
+  assert.deepEqual(normalizeParameterAliases('anti.agent.set_control', { selector: '#c', checked: '' }).aliasApplied, []);
+  assert.deepEqual(normalizeParameterAliases('anti.agent.set_control', { selector: '#c', checked: 42 }).aliasApplied, []);
 });
 
 test('file_upload and drop accept files, selector and ref for filePaths and refOrSelector', () => {
@@ -98,31 +89,4 @@ test('aliasApplied is attached to an object result and never invented for other 
   assert.deepEqual(attachAliasApplied({ woke: false }, []), { woke: false });
   assert.equal(attachAliasApplied('plain', applied), 'plain');
   assert.deepEqual(attachAliasApplied([1, 2], applied), [1, 2]);
-});
-
-test('terminal.write normalises extra sessionId/input aliases, key/keys shapes and trailing newline on message without promoting mixed forms', () => {
-  for (const [given, expected] of [
-    [{ session_id: 't-1', command: 'ls\r' }, { sessionId: 't-1', input: 'ls\r' }],
-    [{ terminal_id: 't-2', cmd: 'pwd\r' }, { sessionId: 't-2', input: 'pwd\r' }],
-    [{ paneId: 't-3', data: 'echo hi\r' }, { sessionId: 't-3', input: 'echo hi\r' }],
-    [{ sessionId: '  t-4  ', message: 'chạy test\r\n' }, { sessionId: 't-4', message: 'chạy test' }],
-    [{ sessionId: 't-5', keys: 'Return' }, { sessionId: 't-5', keys: ['enter'] }],
-    [{ sessionId: 't-6', key: ['ArrowDown', 'Enter'] }, { sessionId: 't-6', keys: ['down', 'enter'] }],
-  ]) {
-    const { params, aliasApplied } = normalizeParameterAliases('terminal.write', given);
-    assert.deepEqual(params, expected, JSON.stringify(given));
-    assert.ok(aliasApplied.length > 0, JSON.stringify(given));
-  }
-
-  // Mixed input forms or blank-only message newline are left untouched so gates refuse them.
-  for (const mixed of [
-    { sessionId: 's', command: 'ls', key: 'enter' },
-    { sessionId: 's', text: 'ls', key: ['down', 'enter'] },
-    { sessionId: 's', key: 'esc', keys: 'enter' },
-    { sessionId: 's', message: '\r\n' },
-  ]) {
-    const { params, aliasApplied } = normalizeParameterAliases('terminal.write', mixed);
-    assert.deepEqual(params, mixed, JSON.stringify(mixed));
-    assert.deepEqual(aliasApplied, [], JSON.stringify(mixed));
-  }
 });

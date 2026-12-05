@@ -283,11 +283,14 @@ test('network inspection is read-safe, set_control and cart_contract are not', (
   assert.equal(proxy.actionOutcomeFailed('anti.agent.set_control', { applied: false }), true);
 });
 
-test('terminal rows advertise multi-session wait and scoped project removal', () => {
-  const wait = properties('terminal.wait');
-  assert.equal(wait.sessionIds?.type, 'array');
-  assert.deepEqual([...row('terminal.wait')[3]], []);
-  assert.equal(properties('terminal.close').removeMintedProject?.type, 'boolean');
+test('retired terminal.* tools are absent from definitions and READ_SAFE_CAPABILITIES, and await_sync_and_reload drops terminal.list guidance', () => {
+  for (const name of ['terminal.write', 'terminal.resize', 'terminal.wait', 'terminal.list', 'terminal.create', 'terminal.close']) {
+    assert.equal(row(name), undefined, `${name} is retired from definitions`);
+    assert.equal(proxy.READ_SAFE_CAPABILITIES[name], undefined, `${name} is retired from READ_SAFE_CAPABILITIES`);
+  }
+  const awaitSyncDesc = row('theme.transaction.await_sync_and_reload')[1];
+  assert.doesNotMatch(awaitSyncDesc, /terminal\.list/);
+  assert.match(awaitSyncDesc, /orca terminal/i);
 });
 
 test('anti.browser.extract is read-safe, uses ambient tabId, and requires one extraction target via anyOf', () => {

@@ -118,7 +118,6 @@ for (const name of [
 ]) {
   delete process.env[name];
 }
-process.env.ANTIFAN_TERMINAL_SESSION_ID = 'budget-gate';
 const proxy = require(PROXY_PATH);
 const ceiling = proxy.DEFAULT_CLIENT_TIMEOUT_MS;
 if (typeof ceiling !== 'number' || !Number.isFinite(ceiling) || ceiling <= 0) {
@@ -301,6 +300,9 @@ if (CapabilityCatalogue && BrowserControlPort && makeControlPlaneId && problems.
   // name itself, or the rename its routing row declares. This is what catches a
   // row that survives a rename/retirement on the server side.
   for (const [advertised] of proxy.definitions || []) {
+    if (/^terminal[._]/.test(advertised)) {
+      problems.push(`advertised tool '${advertised}' must remain retired from the MCP proxy surface`);
+    }
     const resolved = map[advertised] || advertised;
     if (!catalogue.has(resolved)) {
       problems.push(`advertised tool '${advertised}' resolves to '${resolved}', which the catalogue does not register`);
@@ -435,10 +437,9 @@ if (CapabilityCatalogue && BrowserControlPort && makeControlPlaneId && problems.
   // be advertised: an unadvertised registration is unreachable through this
   // surface. `core.*` additionally requires a CORE_DISPATCH entry, because the
   // proxy implements those in-process — a dispatch entry with no registration
-  // is a phantom. `terminal.*` and `theme.transaction.*` join the rule because
-  // both namespaces were registered and wired while the surface advertised
-  // zero of their lines.
-  const COMPLETENESS_NAMESPACES = Object.freeze(['core.', 'terminal.', 'theme.transaction.']);
+  // is a phantom. `theme.transaction.*` stays enforced here; `terminal.*` was
+  // retired from the MCP proxy surface because Orca owns terminals and workers.
+  const COMPLETENESS_NAMESPACES = Object.freeze(['core.', 'theme.transaction.']);
   for (const entry of catalogue.listAll()) {
     if (!COMPLETENESS_NAMESPACES.some((prefix) => entry.name.startsWith(prefix))) continue;
     if (!advertisedResolved.has(entry.name)) {
@@ -566,26 +567,20 @@ if (CapabilityCatalogue && BrowserControlPort && makeControlPlaneId && problems.
       }
     }
   }
-  // The proxy words the terminal.wait cap without a number of its own: a published description
-  // (the row or an alias of it) that carries a millisecond literal different from the compiled
-  // cap goes stale the moment the cap moves.
-  const terminalCapabilities = required('main/tools/terminal-capabilities.js');
-  const terminalWaitCap = terminalCapabilities && terminalCapabilities.TERMINAL_WAIT_MAX_TIMEOUT_MS;
-  if (typeof terminalWaitCap !== 'number') {
-    problems.push('compiled terminal-capabilities does not export TERMINAL_WAIT_MAX_TIMEOUT_MS');
-  } else {
-    const published = await proxy.listTools();
-    for (const tool of published.tools.filter((entry) => /^(anti\.)?terminal\.wait$/.test(entry.name))) {
-      const texts = [tool.description, ...Object.values(tool.inputSchema.properties || {}).map((spec) => spec && spec.description).filter(Boolean)];
-      for (const text of texts) {
-        for (const match of text.matchAll(/\b(\d{4,6})\s*(?:ms|milliseconds)\b|\bmaximum\s+(\d{4,6})\b/gi)) {
-          const literal = Number(match[1] ?? match[2]);
-          if (literal !== terminalWaitCap) {
-            problems.push(`published ${tool.name} text carries ${literal} ms, but the compiled TERMINAL_WAIT_MAX_TIMEOUT_MS is ${terminalWaitCap}`);
-          }
-        }
+  // terminal.* tools are retired unconditionally from the MCP proxy surface: even
+  // when ANTIFAN_TERMINAL_SESSION_ID is set, tools/list must never expose them.
+  const prevTermEnv = process.env.ANTIFAN_TERMINAL_SESSION_ID;
+  process.env.ANTIFAN_TERMINAL_SESSION_ID = 'budget-gate-retired-check';
+  try {
+    const withTermEnv = await proxy.listTools();
+    for (const tool of withTermEnv.tools) {
+      if (/^terminal[._]/.test(tool.name)) {
+        problems.push(`retired terminal tool '${tool.name}' leaked into tools/list when ANTIFAN_TERMINAL_SESSION_ID was set`);
       }
     }
+  } finally {
+    if (prevTermEnv === undefined) delete process.env.ANTIFAN_TERMINAL_SESSION_ID;
+    else process.env.ANTIFAN_TERMINAL_SESSION_ID = prevTermEnv;
   }
   // A row that redirects a name the catalogue ALSO registers swaps the server's
   // own semantics for the target's. It is reported rather than rejected: several
