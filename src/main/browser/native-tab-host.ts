@@ -11058,7 +11058,7 @@ export class NativeTabHost extends EventEmitter {
       idleMs: discardConfig.idleMs,
       enabled: true,
     });
-    this.journalIdleDiscardRefusals(candidates, toDiscard, { now, idleMs: discardConfig.idleMs });
+    this.journalIdleDiscardRefusals(candidates, toDiscard, { now: Date.now(), idleMs: discardConfig.idleMs });
     for (const id of toDiscard) {
       await this.hibernateTab(id);
     }
