@@ -864,8 +864,40 @@
     // Rotating identity tokens.
     /^__Secure-[0-9]?PSIDTS$/i,
     /^__Secure-[0-9]?PSIDRTS$/i,
-    /^__Secure-[0-9]?PSIDCC$/i
+    /^__Secure-[0-9]?PSIDCC$/i,
+    // Google sign-in family: the prefix makes the name Google-only on any host.
+    /^__Secure-[0-9]?(P?APISID|P?SID|OSID)$/i,
+    /^__Host-(OSID|GAPS|[13]PLSID|MAIL_SSID)$/i
   ];
+  var GOOGLE_AUTH_COOKIE_PATTERNS = [
+    /^(SAPISID|APISID|SSID|HSID|SID|LSID|LOGIN_INFO|ACCOUNT_CHOOSER|OSID|SIDTS|SIDCC|SIDRTS|GMAIL_AT|COMPASS|MAIL_SSID|AEC|NID|OTZ|SOCS|DV|CONSENT)$/i,
+    /^__Secure-[0-9]?(P?APISID|P?SID|OSID|PSIDTS|PSIDRTS|PSIDCC)$/i,
+    /^__Host-(OSID|GAPS|[13]PLSID|MAIL_SSID)$/i
+  ];
+  function isGoogleAuthCookieName(name) {
+    if (typeof name !== "string") return false;
+    const trimmed = name.trim();
+    if (!trimmed) return false;
+    return GOOGLE_AUTH_COOKIE_PATTERNS.some((pattern) => pattern.test(trimmed));
+  }
+  var GOOGLE_ACCOUNT_HOST_SUFFIXES = [
+    "accounts.google.com",
+    "mail.google.com"
+  ];
+  var GOOGLE_FAMILY_HOST_SUFFIXES = [
+    "google.com",
+    "google.com.vn",
+    "youtube.com"
+  ];
+  function hostMatches(host, suffixes) {
+    if (typeof host !== "string") return false;
+    const clean = host.trim().toLowerCase().replace(/^\./, "");
+    if (!clean) return false;
+    return suffixes.some((suffix) => clean === suffix || clean.endsWith(`.${suffix}`));
+  }
+  function isGoogleFamilyHost(host) {
+    return hostMatches(host, GOOGLE_FAMILY_HOST_SUFFIXES);
+  }
   function isIdentityCookieName(name) {
     if (typeof name !== "string") return false;
     const trimmed = name.trim();
@@ -876,7 +908,8 @@
     return false;
   }
   var IDENTITY_HOST_SUFFIXES = [
-    "shopify.com"
+    "shopify.com",
+    ...GOOGLE_ACCOUNT_HOST_SUFFIXES
   ];
   function isIdentityHost(host) {
     if (typeof host !== "string") return false;
@@ -884,8 +917,14 @@
     if (!clean) return false;
     return IDENTITY_HOST_SUFFIXES.some((suffix) => clean === suffix || clean.endsWith(`.${suffix}`));
   }
-  function isIdentityCookie(cookie) {
-    return isIdentityCookieName(cookie.name) || isIdentityHost(cookie.domain) || isIdentityHost(cookie.host);
+  function isGoogleSessionCookie(cookie) {
+    const host = cookie.domain || cookie.host;
+    if (hostMatches(host, GOOGLE_ACCOUNT_HOST_SUFFIXES)) return true;
+    return isGoogleFamilyHost(host) && isGoogleAuthCookieName(cookie.name);
+  }
+  function isIdentityCookie(cookie, options) {
+    if (options?.allowGoogleAuth === true && isGoogleSessionCookie(cookie)) return false;
+    return isIdentityCookieName(cookie.name) || isGoogleSessionCookie(cookie) || isIdentityHost(cookie.domain) || isIdentityHost(cookie.host);
   }
 
   // src/extension/domain-scoper.ts
@@ -935,18 +974,8 @@
     const rootDomain = getDomain2(cleanHost, { allowPrivateDomains: true });
     return rootDomain || cleanHost;
   }
-  var GOOGLE_AUTH_COOKIE_PATTERNS = [
-    /^(SAPISID|APISID|SSID|HSID|SID|LOGIN_INFO|OSID|SIDCC|ACCOUNT_CHOOSER)$/i,
-    /^__Secure-[0-9]?(P?APISID|P?SID|OSID|PSIDCC)$/i
-  ];
-  function isGoogleAuthCookieName(name) {
-    if (typeof name !== "string") return false;
-    const trimmed = name.trim();
-    if (!trimmed) return false;
-    for (const pattern of GOOGLE_AUTH_COOKIE_PATTERNS) {
-      if (pattern.test(trimmed)) return true;
-    }
-    return false;
+  function isGoogleAuthCookieName2(name) {
+    return isGoogleAuthCookieName(name);
   }
   function isGoogleOrYouTubeDomain(domain) {
     if (!domain) return false;
@@ -957,10 +986,11 @@
   function isCookieInScope(cookie, enabledProfiles2 = ["google", "ecommerce"], activeTabHostname = null, customDomains = [], options) {
     const rawDomain = (cookie.domain || "").replace(/^\./, "").trim().toLowerCase();
     if (!rawDomain) return false;
-    if (isIdentityCookie(cookie)) {
+    const googleAuthAdmitted = options?.allowGoogleAuth === true && options?.googleAuthOptIn === true;
+    if (isIdentityCookie(cookie, { allowGoogleAuth: googleAuthAdmitted })) {
       return false;
     }
-    if (!options?.allowGoogleAuth && isGoogleOrYouTubeDomain(rawDomain) && isGoogleAuthCookieName(cookie.name)) {
+    if (!googleAuthAdmitted && isGoogleOrYouTubeDomain(rawDomain) && isGoogleAuthCookieName2(cookie.name)) {
       return false;
     }
     if (enabledProfiles2.includes("all") || enabledProfiles2.includes("*")) {
@@ -1086,7 +1116,7 @@
   var bridgeAuth = null;
   var activeOperationToken = null;
   var inFlightHandshakePromise = null;
-  var enabledProfiles = ["google", "ecommerce"];
+  var enabledProfiles = ["ecommerce"];
   var syncActiveTabOnly = false;
   var isDeltaSyncEnabled = true;
   var lastBridgeError = null;
@@ -1399,11 +1429,16 @@
       () => ensureBridgeAuth(true)
     );
   }
-  async function dispatchDeltaSync(batch) {
+  async function dispatchDeltaSync(batch, options = {}) {
     if (!batch.upserted || batch.upserted.length === 0) {
       return { success: true, count: 0 };
     }
-    const payload = {
+    const payload = options.googleAuthOptIn ? {
+      cookies: batch.upserted,
+      source: "chrome-extension-manual",
+      allowGoogleAuth: true,
+      timestamp: Date.now()
+    } : {
       cookies: batch.upserted,
       source: "chrome-extension-delta",
       timestamp: Date.now()
@@ -1420,7 +1455,7 @@
   async function computeHydrateDigest(cookies, target) {
     const subtle = globalThis.crypto?.subtle;
     if (!subtle) return "";
-    const rows = cookies.map((c) => `${c.name}|${c.domain}|${c.path}|${c.expirationDate ?? ""}`).sort();
+    const rows = cookies.map((c) => `${c.name}|${c.domain}|${c.path}`).sort();
     const bytes = new TextEncoder().encode(`${target}
 ${rows.join("\n")}`);
     const hash = new Uint8Array(await subtle.digest("SHA-256", bytes));
@@ -1517,11 +1552,12 @@ ${rows.join("\n")}`);
               sendResponse({ success: false, error: "NO_ACTIVE_TAB" });
               return;
             }
+            const googleAuthOptIn = request.googleAuthOptIn === true;
             const allCookies = await chrome.cookies.getAll({});
             const targetCookies = allCookies.filter(
-              (c) => isCookieInScope(c, enabledProfiles, activeHost, [], { allowGoogleAuth: true })
+              (c) => isCookieInScope(c, enabledProfiles, activeHost, [], { allowGoogleAuth: true, googleAuthOptIn })
             );
-            const dispatched = await dispatchDeltaSync({ upserted: targetCookies, removed: [] });
+            const dispatched = await dispatchDeltaSync({ upserted: targetCookies, removed: [] }, { googleAuthOptIn });
             sendResponse({
               success: dispatched.success,
               count: dispatched.count,

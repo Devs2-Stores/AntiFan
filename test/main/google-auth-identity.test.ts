@@ -121,6 +121,37 @@ test('only requests from a sign-in document get Safari; a signed-in page keeps i
   assert.ok(isSafari(rewrite(chromeRequest, 'subFrame', 'https://accounts.google.com/_/bscframe', { frame: { url: '', top: { url: '' } }, referrer: signInPage })), 'uncommitted frame');
 });
 
+test('signed-in account switching keeps the Chrome desktop identity; sign-in pages keep Safari', () => {
+  const desktopUa = chromeSessionUserAgent();
+  const rewrite = captureHintsRewrite(desktopUa);
+  const chromeRequest = { 'User-Agent': desktopUa, 'sec-ch-ua': '"Chromium";v="150"' };
+  const inTab = (topUrl: string) => ({ frame: { url: topUrl, top: { url: topUrl } } });
+  const isSafari = (h: Record<string, string>) => /Safari\/605\.1\.15$/.test(h['User-Agent']!) && !h['sec-ch-ua'];
+
+  // An already signed-in user switching or adding an account runs these on an existing SID: one
+  // device, one identity. Flipping macOS Safari <-> Windows Chrome per request revokes the session.
+  for (const url of [
+    'https://accounts.google.com/AccountChooser?continue=https://mail.google.com/mail/',
+    'https://accounts.google.com/AddSession?continue=https://mail.google.com/mail/',
+    'https://accounts.google.com/speedbump/gaplustos',
+    'https://accounts.google.com/lifecycle/steps/signup/name',
+  ]) {
+    const nav = rewrite(chromeRequest, 'mainFrame', url);
+    assert.equal(nav['User-Agent'], desktopUa, `navigation to ${url}`);
+    assert.ok(nav['sec-ch-ua'], `hints kept for ${url}`);
+    assert.equal(rewrite(chromeRequest, 'xhr', 'https://accounts.google.com/ListAccounts?gpsia=1', inTab(url))['User-Agent'], desktopUa, `upkeep from ${url}`);
+  }
+  assert.equal(rewrite(chromeRequest, 'mainFrame', 'https://mail.google.com/mail/u/1/')['User-Agent'], desktopUa);
+  assert.equal(rewrite(chromeRequest, 'xhr', 'https://accounts.google.com/ListAccounts', inTab('https://mail.google.com/mail/u/0/'))['User-Agent'], desktopUa);
+
+  // The sign-in itself, including the hop an account chooser makes into it, is unchanged.
+  assert.ok(isSafari(rewrite(chromeRequest, 'mainFrame', 'https://accounts.google.com/v3/signin/identifier?flowName=GlifWebSignIn')));
+  assert.ok(isSafari(rewrite(chromeRequest, 'mainFrame', 'https://accounts.google.com/v3/signin/accountchooser?continue=x')));
+  assert.ok(isSafari(rewrite(chromeRequest, 'mainFrame', 'https://accounts.google.com/ServiceLogin?service=mail')));
+  assert.ok(isSafari(rewrite(chromeRequest, 'mainFrame', 'https://accounts.google.com/o/oauth2/v2/auth?client_id=x')));
+  assert.ok(isSafari(rewrite(chromeRequest, 'xhr', 'https://accounts.google.com/generate_204', inTab('https://accounts.google.com/v3/signin/identifier'))));
+});
+
 test('UA metadata for the session UA names the same brands the sec-ch-ua rewrite sends', () => {
   const ua = chromeSessionUserAgent();
   const metadata = chromeUserAgentMetadata(ua);

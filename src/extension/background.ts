@@ -14,7 +14,10 @@ let nativePort: any = null;
 let bridgeAuth: BridgeAuth | null = null;
 let activeOperationToken: object | null = null;
 let inFlightHandshakePromise: Promise<BridgeAuth | null> | null = null;
-let enabledProfiles: string[] = ['google', 'ecommerce'];
+// The Google session is single-owner, so it is not part of the unattended default: a handshake
+// would hydrate it and every wake would repeat the cycle. A user who wants it opts in through the
+// stored `enabledProfiles` setting.
+let enabledProfiles: string[] = ['ecommerce'];
 let syncActiveTabOnly = false;
 let isDeltaSyncEnabled = true;
 let lastBridgeError: string | null = null;
@@ -395,18 +398,30 @@ export async function dispatchFullSync(allCookies: ExtensionCookie[]): Promise<{
   );
 }
 
-export async function dispatchDeltaSync(batch: DeltaSyncBatch): Promise<{ success: boolean; count: number; error?: string }> {
+export async function dispatchDeltaSync(
+  batch: DeltaSyncBatch,
+  options: { googleAuthOptIn?: boolean } = {}
+): Promise<{ success: boolean; count: number; error?: string }> {
   // One-way additive: do not attempt to propagate deletions; no-op if no upserts
   if (!batch.upserted || batch.upserted.length === 0) {
     return { success: true, count: 0 };
   }
 
-  // Strictly strip removals before HTTP to respect server's one-way additive contract
-  const payload = {
-    cookies: batch.upserted,
-    source: 'chrome-extension-delta',
-    timestamp: Date.now(),
-  };
+  // Strictly strip removals before HTTP to respect server's one-way additive contract.
+  // An explicit manual opt-in is declared as such: the bridge refuses the Google session
+  // for every payload that does not carry it, and treats a manual import as set-if-absent.
+  const payload = options.googleAuthOptIn
+    ? {
+        cookies: batch.upserted,
+        source: 'chrome-extension-manual',
+        allowGoogleAuth: true,
+        timestamp: Date.now(),
+      }
+    : {
+        cookies: batch.upserted,
+        source: 'chrome-extension-delta',
+        timestamp: Date.now(),
+      };
 
   return await executeAuthenticatedCookieImport(
     payload,
@@ -436,11 +451,13 @@ interface HydrateRecord {
   at: number;
 }
 
+// Rows hash name|domain|path only. A rolling expiry (Google and storefront cookies re-issue the
+// same cookie with a later `expirationDate` on every visit) must not make an unchanged jar look new.
 async function computeHydrateDigest(cookies: ExtensionCookie[], target: string): Promise<string> {
   const subtle = globalThis.crypto?.subtle;
   if (!subtle) return '';
   const rows = cookies
-    .map((c) => `${c.name}|${c.domain}|${c.path}|${c.expirationDate ?? ''}`)
+    .map((c) => `${c.name}|${c.domain}|${c.path}`)
     .sort();
   const bytes = new TextEncoder().encode(`${target}\n${rows.join('\n')}`);
   const hash = new Uint8Array(await subtle.digest('SHA-256', bytes));
@@ -546,16 +563,19 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
             return;
           }
 
+          // `allowGoogleAuth` marks a deliberate manual sync, but it only admits the Google
+          // session together with an explicit opt-in from the caller (`googleAuthOptIn`).
+          const googleAuthOptIn = request.googleAuthOptIn === true;
           const allCookies = await chrome.cookies.getAll({});
           const targetCookies = allCookies.filter((c: ExtensionCookie) =>
-            isCookieInScope(c, enabledProfiles, activeHost, [], { allowGoogleAuth: true })
+            isCookieInScope(c, enabledProfiles, activeHost, [], { allowGoogleAuth: true, googleAuthOptIn })
           );
 
           // Report what the bridge actually accepted, never what we attempted:
           // the receiver drops out-of-scope domains and reports them as
           // `filteredCount`, so echoing `targetCookies.length` here announced a
           // successful sync for batches that landed nothing at all.
-          const dispatched = await dispatchDeltaSync({ upserted: targetCookies, removed: [] });
+          const dispatched = await dispatchDeltaSync({ upserted: targetCookies, removed: [] }, { googleAuthOptIn });
           sendResponse({
             success: dispatched.success,
             count: dispatched.count,

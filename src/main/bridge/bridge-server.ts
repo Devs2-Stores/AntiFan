@@ -62,7 +62,7 @@ import { PROJECT_SHOP_BINDINGS_FILE, ProjectShopBindingStore } from '../project/
 import { enqueueMcpAuditEvent } from '../session/audit-sink';
 import { deriveCapsulePartition, isCookieJarSession } from '../browser/browser-session-partition';
 import { extensionCookieImportSetDetails, type ExtensionCookieInput } from '../browser/chrome-profile-sync';
-import { isIdentityCookie } from '../../shared/identity-cookie-patterns';
+import { isGoogleFamilyHost, isIdentityCookie } from '../../shared/identity-cookie-patterns';
 import { injectedScriptStore } from '../browser/scripts/injected-script-store.js';
 import { redactCredentials } from '../diagnostics/redact-credentials';
 import { recordLifecycleEvent } from '../diagnostics/main-lifecycle-log';
@@ -2357,9 +2357,13 @@ export class BridgeServer {
             // only the companion extension grant. Overwriting the auth half of
             // an already signed-in jar with another browser's copy is what
             // invalidates the session server-side, so no caller is allowed to
-            // do it.
-            const identityCookies = rawCookies.filter((c: ExtensionCookieInput) => isIdentityCookie(c));
-            const importableCookies = rawCookies.filter((c: ExtensionCookieInput) => !isIdentityCookie(c));
+            // do it. The Google session is the one exception, and only on an
+            // explicit manual import (`allowGoogleAuth: true`): never on a
+            // background delta/hydrate carried by an extension grant.
+            const googleAuthOptIn = data.allowGoogleAuth === true
+              && (!verifiedExtensionGrant || data.source === 'chrome-extension-manual');
+            const identityCookies = rawCookies.filter((c: ExtensionCookieInput) => isIdentityCookie(c, { allowGoogleAuth: googleAuthOptIn }));
+            const importableCookies = rawCookies.filter((c: ExtensionCookieInput) => !isIdentityCookie(c, { allowGoogleAuth: googleAuthOptIn }));
             const candidateCookies = verifiedExtensionGrant
               ? (verifiedExtensionGrant.allowedDomains && verifiedExtensionGrant.allowedDomains.length > 0
                   ? importableCookies.filter((c: ExtensionCookieInput) => {
@@ -2387,12 +2391,21 @@ export class BridgeServer {
             // user out. Delta syncs stay authoritative because they mirror a
             // change Chrome just observed. An extension payload that does not
             // say which kind it is counts as hydrate (fail-closed).
+            //
+            // Even a delta never replaces a live Google-family cookie: the
+            // signed-in Google session (and the device/integrity cookies issued
+            // beside it) belongs to the AntiFan jar, so an external Chrome that
+            // just rotated its own copy must not silently take it over.
             const isHydrate = Boolean(verifiedExtensionGrant) && data.source !== 'chrome-extension-delta';
+            const protectsLiveGoogle = (domain: string | null | undefined): boolean =>
+              Boolean(verifiedExtensionGrant) && !googleAuthOptIn && isGoogleFamilyHost(domain);
             const liveJar = new Set<string>();
             let liveJarWinsCount = 0;
             const liveJarKey = (name: string, domain: string, cookiePath: string): string =>
               `${name}|${(domain.startsWith('.') ? domain.slice(1) : domain).toLowerCase()}|${cookiePath}`;
-            if (isHydrate && candidateCookies.length > 0) {
+            const needsLiveSnapshot = isHydrate
+              || candidateCookies.some((c: ExtensionCookieInput) => protectsLiveGoogle(c.domain));
+            if (needsLiveSnapshot && candidateCookies.length > 0) {
               // One snapshot per request: the jar is read once and looked up by
               // name|domain|path, never queried per cookie.
               const nowSeconds = Date.now() / 1000;
@@ -2408,7 +2421,7 @@ export class BridgeServer {
                 continue;
               }
 
-              if (isHydrate) {
+              if (isHydrate || protectsLiveGoogle(setDetails.domain || new URL(setDetails.url).hostname)) {
                 const setHost = setDetails.domain || new URL(setDetails.url).hostname;
                 if (liveJar.has(liveJarKey(setDetails.name || '', setHost, setDetails.path || '/'))) {
                   liveJarWinsCount++;

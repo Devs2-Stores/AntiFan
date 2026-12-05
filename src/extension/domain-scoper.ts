@@ -1,5 +1,9 @@
 import { getDomain } from 'tldts';
-import { isIdentityCookie } from '../shared/identity-cookie-patterns';
+import {
+  GOOGLE_AUTH_COOKIE_PATTERNS as SHARED_GOOGLE_AUTH_COOKIE_PATTERNS,
+  isGoogleAuthCookieName as isSharedGoogleAuthCookieName,
+  isIdentityCookie,
+} from '../shared/identity-cookie-patterns';
 
 export const SCOPE_PROFILES: Record<string, RegExp[]> = {
   google: [
@@ -54,19 +58,13 @@ export function extractEtldPlusOne(hostname: string | null | undefined): string 
   return rootDomain || cleanHost;
 }
 
-export const GOOGLE_AUTH_COOKIE_PATTERNS: readonly RegExp[] = [
-  /^(SAPISID|APISID|SSID|HSID|SID|LOGIN_INFO|OSID|SIDCC|ACCOUNT_CHOOSER)$/i,
-  /^__Secure-[0-9]?(P?APISID|P?SID|OSID|PSIDCC)$/i,
-];
+// Google session, device and integrity cookies (SID family, rotating SIDCC/SIDTS,
+// AEC/NID/OTZ/SOCS/DV/CONSENT): the single list lives with the server-side refusal
+// so the sender and the bridge cannot drift apart.
+export const GOOGLE_AUTH_COOKIE_PATTERNS: readonly RegExp[] = SHARED_GOOGLE_AUTH_COOKIE_PATTERNS;
 
 export function isGoogleAuthCookieName(name: string | null | undefined): boolean {
-  if (typeof name !== 'string') return false;
-  const trimmed = name.trim();
-  if (!trimmed) return false;
-  for (const pattern of GOOGLE_AUTH_COOKIE_PATTERNS) {
-    if (pattern.test(trimmed)) return true;
-  }
-  return false;
+  return isSharedGoogleAuthCookieName(name);
 }
 
 export function isGoogleOrYouTubeDomain(domain?: string | null): boolean {
@@ -77,7 +75,14 @@ export function isGoogleOrYouTubeDomain(domain?: string | null): boolean {
 }
 
 export interface CookieScopeOptions {
+  /** Set by the popup's manual active-tab sync. On its own it no longer admits Google session cookies. */
   allowGoogleAuth?: boolean;
+  /**
+   * The user explicitly asked to move the Google session. Both flags are needed:
+   * a Google session is single-owner, so no background path and no default
+   * manual path may carry it.
+   */
+  googleAuthOptIn?: boolean;
 }
 
 export function isCookieInScope(
@@ -93,16 +98,18 @@ export function isCookieInScope(
   // configured: no profile, wildcard, active-tab match or custom domain may
   // pull an auth cookie, or any cookie of an identity-only host, into a sync
   // payload.
-  if (isIdentityCookie(cookie)) {
+  const googleAuthAdmitted = options?.allowGoogleAuth === true && options?.googleAuthOptIn === true;
+  if (isIdentityCookie(cookie, { allowGoogleAuth: googleAuthAdmitted })) {
     return false;
   }
   // 0.1. Google/YouTube session auth tokens are single-owner per browser instance.
   // Pushing them in the background (periodic auto-hydration, onChanged delta sync)
-  // clobbers active SPAs in AntiFan (e.g. YouTube Music "Tài khoản Google đã thay đổi").
-  // They are only admitted on deliberate user-initiated actions (popup SYNC_ACTIVE_TAB).
+  // clobbers active SPAs in AntiFan (e.g. YouTube Music "Tài khoản Google đã thay đổi"),
+  // and a manual active-tab sync is not consent to move the session either: only an
+  // explicit opt-in on a manual sync admits them.
   // Crucially, this check requires the domain to be Google/YouTube so unrelated sites with
   // generic cookie names like 'SID' or 'SSID' are never inadvertently suppressed.
-  if (!options?.allowGoogleAuth && isGoogleOrYouTubeDomain(rawDomain) && isGoogleAuthCookieName(cookie.name)) {
+  if (!googleAuthAdmitted && isGoogleOrYouTubeDomain(rawDomain) && isGoogleAuthCookieName(cookie.name)) {
     return false;
   }
 
