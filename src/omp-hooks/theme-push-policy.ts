@@ -1752,8 +1752,21 @@ const ORCA_FLAGS: readonly string[] = [
   "deps", "parent", "worktree", "name", "repo", "base-branch", "display-name",
   "setup", "agent", "model", "effort", "terminal", "retry-of", "timeout-ms",
 ];
-/** Bare `orca` / `orca.exe` or a literal absolute path ending in `orca.exe` (no shell expansion; checked after `opensExpansion`). */
-const ORCA_HEAD_RE = /^["']?(?:[A-Za-z]:[\\/][^"'`$;|&<>()\s]+[\\/])?orca(?:\.exe)?["']?$/i;
+/** Boolean flags in `ORCA_FLAGS` (take no following value token); every other flag in `ORCA_FLAGS` takes one value. */
+const ORCA_BOOL_FLAGS: Record<string, true> = {
+  help: true,
+  json: true,
+  all: true,
+  multi: true,
+  "leave-thread": true,
+  interrupt: true,
+  full: true,
+  "keep-open": true,
+};
+/** Bare `orca` / `orca.exe` or a literal Windows absolute path ending in `orca.exe` with matched quotes (or unquoted) and safe path characters only (no globs, `%VAR%`, `$`, backticks, or metacharacters). */
+const ORCA_PATH_UNQUOTED = String.raw`(?:[A-Za-z]:[\\/](?:[A-Za-z0-9._-]+[\\/])*)?orca(?:\.exe)?`;
+const ORCA_PATH_QUOTED = String.raw`(?:[A-Za-z]:[\\/](?:[A-Za-z0-9._-](?:[A-Za-z0-9._ -]*[A-Za-z0-9._-])?[\\/])*)?orca(?:\.exe)?`;
+const ORCA_HEAD_RE = new RegExp(`^(?:${ORCA_PATH_UNQUOTED}|"${ORCA_PATH_QUOTED}"|'${ORCA_PATH_QUOTED}')$`, "i");
 /** Environment words that may lead a data-only segment: none of them loads a config, a pager or a program. */
 const DATA_ENV_WORD_RE = /^(?:NO_COLOR|FORCE_COLOR|LC_ALL|LANG|TZ|CI)=/;
 /** The only redirections a data-only segment may carry. */
@@ -1906,23 +1919,36 @@ function orcaArgsOk(args: QuotedToken[]): boolean {
     start = 2;
   }
   if (start < 0) return false;
-  for (const token of args.slice(start)) {
-    const word = token.text;
+  const rest = args.slice(start);
+  for (let i = 0; i < rest.length; i += 1) {
+    const raw = rest[i]?.text ?? "";
+    const word = foldAll(raw);
     if (!word.startsWith("-")) continue;
-    if (!word.startsWith("--") || !ORCA_FLAGS.includes(word.slice(2).split("=", 1)[0] ?? "")) return false;
+    if (!word.startsWith("--")) return false;
+    const eq = word.indexOf("=");
+    const flag = eq >= 0 ? word.slice(2, eq) : word.slice(2);
+    if (!ORCA_FLAGS.includes(flag)) return false;
+    if (ORCA_BOOL_FLAGS[flag] === true) {
+      if (eq >= 0) return false;
+      continue;
+    }
+    if (eq < 0) {
+      if (i + 1 >= rest.length) return false;
+      i += 1;
+    }
   }
   return true;
 }
 
 /**
- * Where the arguments of a data-only segment start (just after its command word), or null when the
- * segment is not data-only: the command word (after leading `NO_COLOR=1`-style words) is, plain or
- * with `.exe`, a program of the table, every flag is on that program's allow-list, nothing in it
- * expands (`$`, backtick), groups or redirects (`( ) { } < >` outside quotes, except the three
- * redirections of DATA_REDIRECTS), has a comment (`#` outside quotes) or continues a line, and its
- * quotes balance.
+ * Where the arguments of a data-only segment start (just after its command word) and the canonical
+ * command name, or null when the segment is not data-only: the command word (after leading
+ * `NO_COLOR=1`-style words) is, plain or with `.exe`, a program of the table, every flag is on that
+ * program's allow-list, nothing in it expands (`$`, backtick), groups or redirects (`( ) { } < >`
+ * outside quotes, except the three redirections of DATA_REDIRECTS), has a comment (`#` outside quotes)
+ * or continues a line, and its quotes balance.
  */
-function dataOnlyArgsStart(segment: string): number | null {
+function dataOnlySegmentInfo(segment: string): { from: number; commandName: string } | null {
   if (opensExpansion(segment, true) || /\\\r?\n/.test(segment)) return null;
   const tokens = quotedTokens(segment);
   if (tokens === null) return null;
@@ -1937,21 +1963,28 @@ function dataOnlyArgsStart(segment: string): number | null {
   const named = /^([A-Za-z]+)(?:\.exe)?$/i.exec(head.text);
   const name = named?.[1]?.toLowerCase() ?? "";
   const args = tokens.slice(first + 1).filter((token) => DATA_REDIRECTS[token.text] !== true);
-  if (name === "gh") return ghArgsOk(args) ? head.start + head.text.length : null;
-  if (name === "orca" || ORCA_HEAD_RE.test(head.text)) return orcaArgsOk(args) ? head.start + head.text.length : null;
+  const from = head.start + head.text.length;
+  if (name === "gh") return ghArgsOk(args) ? { from, commandName: "gh" } : null;
+  if (name === "orca" || ORCA_HEAD_RE.test(head.text)) return orcaArgsOk(args) ? { from, commandName: "orca" } : null;
   if (!hasProgram(DATA_PROGRAMS, name)) return null;
-  return dataProgramArgsOk(DATA_PROGRAMS[name] as DataProgram, args) ? head.start + head.text.length : null;
+  return dataProgramArgsOk(DATA_PROGRAMS[name] as DataProgram, args) ? { from, commandName: name } : null;
 }
 
-/** `text` with the arguments of every data-only segment replaced by blanks (same length); see `dataOnlyArgsStart`. */
+function dataOnlyArgsStart(segment: string): number | null {
+  return dataOnlySegmentInfo(segment)?.from ?? null;
+}
+
+/** `text` with the arguments of every data-only segment replaced by blanks (same length); fail-closed on expansions, opaque flows, shell/script runs, pipes into non-filter programs, and command redefinitions. */
 function maskDataOnlyArguments(text: string): string {
-  if (opensExpansion(text, false)) return text;
+  if (opensExpansion(text, false) || OPAQUE_FLOW_RE.test(text) || runsShellOrFile(text)) return text;
+  const spans = topLevelSpans(text);
   let out = "";
   let last = 0;
-  for (const span of topLevelSpans(text)) {
-    const from = dataOnlyArgsStart(text.slice(span.start, span.end));
-    if (from === null) continue;
-    out += text.slice(last, span.start + from) + " ".repeat(span.end - span.start - from);
+  for (const [index, span] of spans.entries()) {
+    if (pipesIntoProgram(text, spans, index)) continue;
+    const info = dataOnlySegmentInfo(text.slice(span.start, span.end));
+    if (info === null || redefinesCommand(text, info.commandName)) continue;
+    out += text.slice(last, span.start + info.from) + " ".repeat(span.end - span.start - info.from);
     last = span.end;
   }
   return last === 0 ? text : out + text.slice(last);
@@ -2071,7 +2104,10 @@ function heredocConsumer(beforeOperator: string): string {
 
 /** Whether the line redefines `name` (a function, an alias, a variable): then `name` need not be the program of that name. */
 function redefinesCommand(text: string, name: string): boolean {
-  return new RegExp(String.raw`(?:^|[\s;&|(])(?:function\s+)?${name}\s*\(\s*\)|\b(?:alias|function|set-alias|new-alias)\s+${name}\b|(?:^|[\s;&|(])${name}=`, "i").test(text);
+  return new RegExp(
+    String.raw`(?:^|[\s;&|(])(?:function\s+)?${name}\s*\(\s*\)|\b(?:alias|function|set-alias|new-alias)\s+(?:-[A-Za-z-]+(?:\s+|:))*["']?${name}\b|(?:^|[\s;&|(])${name}=`,
+    "i",
+  ).test(text);
 }
 
 /** Whether a segment's command runs a shell, a script file or a file just written (`bash f.sh`, `./a.sh`, `node probe.mjs`): masking is off for the line then. */
@@ -2331,6 +2367,22 @@ function maskTokenQuotes(word: string, keep: (content: string) => boolean): stri
 /** Programs a masked segment may be piped into: they filter or store what they read and run none of it (`sed` and `awk` can, so they are not here). */
 const PIPE_DATA_TARGETS: Record<string, true> = Object.fromEntries("head tail wc sort uniq cut tee rg grep jq cat tr base64 clip".split(" ").map((name) => [name, true]));
 
+/** Whether `spans[index]` pipes (directly or through filters) into anything outside `PIPE_DATA_TARGETS`, an unallowlisted filter, or a redefined filter command. */
+function pipesIntoProgram(text: string, spans: { start: number; end: number }[], index: number): boolean {
+  for (let at = index; at < spans.length && text.charAt(spans[at]?.end ?? -1) === "|"; at += 1) {
+    const next = spans[at + 1];
+    if (next === undefined) continue;
+    const stage = text.slice(next.start, next.end);
+    const word = stage.trim().split(/\s+/)[0] ?? "";
+    if (word.length === 0) continue;
+    const name = word.toLowerCase();
+    if (PIPE_DATA_TARGETS[name] !== true) return true;
+    if (redefinesCommand(text, name)) return true;
+    if ((name === "rg" || name === "grep" || name === "sort") && dataOnlyArgsStart(stage) === null) return true;
+  }
+  return false;
+}
+
 /**
  * `text` with what no shell runs blanked (same length): here-document bodies (`maskHeredocBodies`)
  * and the quoted strings after `echo`, `printf`, `sd`, `git commit|tag|log|show|diff|status|branch|
@@ -2346,25 +2398,11 @@ export function maskInertText(text: string): string {
   const heads = inertVariableHeads(heredocFree);
   const spans = topLevelSpans(heredocFree);
   if (runsShellOrFile(heredocFree)) return text;
-  // Text piped, however many filters later, into a shell or an interpreter (`echo "hrv theme push" | tee x | bash`) is a command line, not data.
-  const pipesIntoProgram = (index: number): boolean => {
-    for (let at = index; at < spans.length && heredocFree.charAt(spans[at]?.end ?? -1) === "|"; at += 1) {
-      const next = spans[at + 1];
-      if (next === undefined) continue;
-      const stage = heredocFree.slice(next.start, next.end);
-      const word = stage.trim().split(/\s+/)[0] ?? "";
-      if (word.length === 0) continue;
-      const name = word.toLowerCase();
-      if (PIPE_DATA_TARGETS[name] !== true) return true;
-      if ((name === "rg" || name === "grep" || name === "sort") && dataOnlyArgsStart(stage) === null) return true;
-    }
-    return false;
-  };
   let out = "";
   let last = 0;
   for (const [index, span] of spans.entries()) {
     const segment = heredocFree.slice(span.start, span.end);
-    if (pipesIntoProgram(index)) continue;
+    if (pipesIntoProgram(heredocFree, spans, index)) continue;
     const masked = maskInertSegment(segment, heads);
     if (masked === segment) continue;
     out += heredocFree.slice(last, span.start) + masked;

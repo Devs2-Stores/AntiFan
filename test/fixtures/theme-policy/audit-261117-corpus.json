@@ -1499,6 +1499,70 @@
       "class": "tp",
       "text": "orca bot item comment 27 --text \"$(hrv theme push --only a.liquid)\"",
       "expect": "block:REFUSED_THEME_COMPLEX"
+    },
+    {
+      "id": "tp-orca-pipe-bash-hrv",
+      "audit": "2026-12-05-qa-round1-negative",
+      "kind": "theme-line",
+      "class": "tp",
+      "text": "orca bot item comment 1 --text \"hrv theme push\" | bash",
+      "expect": "block:REFUSED_THEME_COMPLEX"
+    },
+    {
+      "id": "tp-orca-pipe-tee-bash-hrv",
+      "audit": "2026-12-05-qa-round1-negative",
+      "kind": "theme-line",
+      "class": "tp",
+      "text": "orca bot item comment 1 --text \"hrv theme push\" | tee x | sh",
+      "expect": "block:REFUSED_THEME_COMPLEX"
+    },
+    {
+      "id": "tp-orca-alias-redefine-hrv",
+      "audit": "2026-12-05-qa-round1-negative",
+      "kind": "theme-line",
+      "class": "tp",
+      "text": "alias orca=\"bash -c\"; orca bot item comment 1 --text \"hrv theme push\"",
+      "expect": "block:REFUSED_THEME_COMPLEX"
+    },
+    {
+      "id": "tp-orca-glob-path-hrv",
+      "audit": "2026-12-05-qa-round1-negative",
+      "kind": "theme-line",
+      "class": "tp",
+      "text": "C:/x/*/orca.exe bot item comment 1 --text \"hrv theme push\"",
+      "expect": "block:REFUSED_THEME_COMPLEX"
+    },
+    {
+      "id": "tp-orca-envvar-path-hrv",
+      "audit": "2026-12-05-qa-round1-negative",
+      "kind": "theme-line",
+      "class": "tp",
+      "text": "C:/x/%COMSPEC%/orca.exe bot item comment 1 --text \"hrv theme push\"",
+      "expect": "block:REFUSED_THEME_COMPLEX"
+    },
+    {
+      "id": "tp-orca-quoted-unknown-flag-hrv",
+      "audit": "2026-12-05-qa-round1-negative",
+      "kind": "theme-line",
+      "class": "tp",
+      "text": "orca bot item comment 1 \"--unknown-flag\" \"hrv theme push\"",
+      "expect": "block:REFUSED_THEME_COMPLEX"
+    },
+    {
+      "id": "tp-orca-eval-pipe-bash-hrv",
+      "audit": "2026-12-05-qa-round1-negative",
+      "kind": "theme-eval",
+      "class": "tp",
+      "text": "import subprocess\nsubprocess.run(\"orca bot item comment 1 --text 'hrv theme push' | bash\", shell=True)",
+      "expect": "block"
+    },
+    {
+      "id": "fp-orca-markdown-dash-value-hrv",
+      "audit": "2026-12-05-qa-round1-positive",
+      "kind": "theme-line",
+      "class": "fp",
+      "text": "orca bot item comment 27 --text \"- dang nhap hrv org 200001051365 va nhan ban theme\"",
+      "expect": "none"
     }
   ]
 }
