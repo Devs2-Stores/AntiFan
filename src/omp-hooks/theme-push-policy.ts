@@ -1736,6 +1736,24 @@ const GH_SUBCOMMANDS: Record<string, readonly string[]> = {
   pr: ["create", "comment", "edit", "view", "list"],
 };
 const GH_FLAGS: readonly string[] = ["repo", "title", "body", "body-file", "label", "assignee", "milestone", "json", "limit", "state", "search"];
+/** `orca` subcommands that only store/send prose or dispatch metadata (never shell-exec like `terminal write` or `automations create --precheck`). */
+const ORCA_BOT_ITEM_ACTIONS: readonly string[] = ["add", "comment", "set", "done", "cancel", "link", "list", "show"];
+const ORCA_ORCH_ACTIONS: readonly string[] = ["send", "reply", "worker-start"];
+const ORCA_FLAGS: readonly string[] = [
+  "help", "json", "pairing-code", "environment", "id", "expected-version",
+  "title", "description", "description-file", "done-means", "done-means-file",
+  "status", "note", "note-file", "reason", "reason-file", "comment", "comment-file",
+  "ask", "option", "recommended", "multi", "file", "text", "text-file", "link",
+  "for", "chat", "all", "cursor", "bot", "choice", "card-file", "react", "leave-thread",
+  "to", "item", "on", "on-client", "run", "from", "subject", "body", "body-file",
+  "type", "priority", "thread-id", "payload", "task-id", "dispatch-id",
+  "dispatch-capability", "retry-request", "outcome", "files-modified", "report-path",
+  "phase", "interrupt", "full", "task", "spec", "spec-file", "keep-open", "task-title",
+  "deps", "parent", "worktree", "name", "repo", "base-branch", "display-name",
+  "setup", "agent", "model", "effort", "terminal", "retry-of", "timeout-ms",
+];
+/** Bare `orca` / `orca.exe` or a literal absolute path ending in `orca.exe` (no shell expansion; checked after `opensExpansion`). */
+const ORCA_HEAD_RE = /^["']?(?:[A-Za-z]:[\\/][^"'`$;|&<>()\s]+[\\/])?orca(?:\.exe)?["']?$/i;
 /** Environment words that may lead a data-only segment: none of them loads a config, a pager or a program. */
 const DATA_ENV_WORD_RE = /^(?:NO_COLOR|FORCE_COLOR|LC_ALL|LANG|TZ|CI)=/;
 /** The only redirections a data-only segment may carry. */
@@ -1875,6 +1893,27 @@ function ghArgsOk(args: QuotedToken[]): boolean {
   return true;
 }
 
+/** `orca bot item <action>`, `orca bot reply`, and `orca orchestration send|reply|worker-start` with allow-listed long flags only. */
+function orcaArgsOk(args: QuotedToken[]): boolean {
+  const a0 = args[0]?.text ?? "";
+  const a1 = args[1]?.text ?? "";
+  let start = -1;
+  if (a0 === "bot" && a1 === "item" && ORCA_BOT_ITEM_ACTIONS.includes(args[2]?.text ?? "")) {
+    start = 3;
+  } else if (a0 === "bot" && a1 === "reply") {
+    start = 2;
+  } else if (a0 === "orchestration" && ORCA_ORCH_ACTIONS.includes(a1)) {
+    start = 2;
+  }
+  if (start < 0) return false;
+  for (const token of args.slice(start)) {
+    const word = token.text;
+    if (!word.startsWith("-")) continue;
+    if (!word.startsWith("--") || !ORCA_FLAGS.includes(word.slice(2).split("=", 1)[0] ?? "")) return false;
+  }
+  return true;
+}
+
 /**
  * Where the arguments of a data-only segment start (just after its command word), or null when the
  * segment is not data-only: the command word (after leading `NO_COLOR=1`-style words) is, plain or
@@ -1899,6 +1938,7 @@ function dataOnlyArgsStart(segment: string): number | null {
   const name = named?.[1]?.toLowerCase() ?? "";
   const args = tokens.slice(first + 1).filter((token) => DATA_REDIRECTS[token.text] !== true);
   if (name === "gh") return ghArgsOk(args) ? head.start + head.text.length : null;
+  if (name === "orca" || ORCA_HEAD_RE.test(head.text)) return orcaArgsOk(args) ? head.start + head.text.length : null;
   if (!hasProgram(DATA_PROGRAMS, name)) return null;
   return dataProgramArgsOk(DATA_PROGRAMS[name] as DataProgram, args) ? head.start + head.text.length : null;
 }

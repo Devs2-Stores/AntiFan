@@ -1443,6 +1443,62 @@
       "class": "tp",
       "text": "node probe.mjs \"hrv theme push\"",
       "expect": "block:REFUSED_THEME_COMPLEX"
+    },
+    {
+      "id": "fp-orca-bot-item-set-option-names-hrv-login",
+      "audit": "01a2447e-d45b-77a8-bc3a-c2614fcf3f75:L664",
+      "kind": "theme-line",
+      "class": "fp",
+      "text": "orca bot item set 25 --expected-version 28 --status needs-you --comment-file \"C:/work/ask25.txt\" --ask \"Purity Haravan di duong nao?\" --option \"Chu tu hrv login tren trinh duyet that (vuot Turnstile) roi bao\" --recommended 1 2>&1 | tail -2",
+      "expect": "none"
+    },
+    {
+      "id": "fp-orca-orch-reply-names-hrv-login-and-sapo",
+      "audit": "01a2447e-d45b-77a8-bc3a-c2614fcf3f75:L485",
+      "kind": "theme-line",
+      "class": "fp",
+      "text": "orca orchestration reply --id msg_abc --body \"Lam ngay Purity Sapo (theme 1175351). Dang hoi owner de chay 'hrv login --no-open --org 200001226892'\"",
+      "expect": "none"
+    },
+    {
+      "id": "fp-orca-worker-start-task-title-names-hrv-theme",
+      "audit": "01a24480-9d4a-7609-81df-5f0e9db0a72f:L587",
+      "kind": "theme-line",
+      "class": "fp",
+      "text": "cd C:/work/bot && orca orchestration worker-start --agent antigravity --model gemini-pro-orchestrator-neon --worktree \"id:repo::C:/work/shop\" --spec-file C:/work/SPEC.md --task-title \"Login hrv + nhan ban theme + fetch shop\" --item 27 2>&1 | head -6",
+      "expect": "none"
+    },
+    {
+      "id": "fp-orca-exe-full-path-item-comment-hrv",
+      "audit": "01a24480-9d4a-7609-81df-5f0e9db0a72f:L602",
+      "kind": "theme-line",
+      "class": "fp",
+      "text": "\"C:/Users/Admin/AppData/Local/Programs/orca/resources/bin/orca.exe\" bot item comment 27 --text \"dang nhap hrv org 200001051365 va nhan ban theme\"",
+      "expect": "none"
+    },
+    {
+      "id": "tp-orca-automations-precheck-hrv",
+      "audit": "2026-12-05-kaizen-negative",
+      "kind": "theme-line",
+      "class": "tp",
+      "text": "orca automations create --bot \"Tong Quan\" --name \"x\" --precheck \"hrv theme push --only a.liquid\" --prompt \"ok\"",
+      "expect": "block:REFUSED_THEME_COMPLEX"
+    },
+    {
+      "id": "tp-orca-terminal-write-hrv",
+      "audit": "2026-12-05-kaizen-negative",
+      "kind": "theme-line",
+      "class": "tp",
+      "text": "orca terminal write --terminal term_1 --text \"hrv theme push --nodelete\"",
+      "expect": "block:REFUSED_THEME_COMPLEX"
+    },
+    {
+      "id": "tp-orca-item-command-substitution-hrv",
+      "audit": "2026-12-05-kaizen-negative",
+      "kind": "theme-line",
+      "class": "tp",
+      "text": "orca bot item comment 27 --text \"$(hrv theme push --only a.liquid)\"",
+      "expect": "block:REFUSED_THEME_COMPLEX"
     }
   ]
 }
