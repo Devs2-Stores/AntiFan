@@ -28,9 +28,9 @@
  * shape the rules cannot read (wrapper, subshell, quoted CLI word; `REFUSED_THEME_COMPLEX`). The decision
  * is `gateThemeLine` in `theme-draft-probe.ts`, shared with the Manager's `terminal.write`.
  *
- * Refuses `scripts/antifan-restart*.ps1` (unless `-DryRun` / `-ReportInFlightOnly`),
- * `--antifan-quit-request` / `--antifan-force-quit-request`, and kill commands targeting
- * `electron.exe` / live AntiFan or daemon-host PIDs in every session (`app-restart-policy.ts`).
+ * Allows controlled restarts via `scripts/antifan-restart*.ps1` (owner decision 05/12/2026);
+ * still refuses `--antifan-quit-request` / `--antifan-force-quit-request`, hidden launches,
+ * and kill commands targeting `electron.exe` / live AntiFan or daemon-host PIDs (`app-restart-policy.ts`).
  *
  * Nothing in here throws: a hook that throws turns a policy into an outage, so
  * every handler catches and every refusal is a returned value. A `tool_call` the

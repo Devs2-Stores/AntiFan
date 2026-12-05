@@ -200,7 +200,6 @@ test("edit-guard tool_call blocks app restart/kill in every mode (including unse
 
       // Blocked cases at edit-guard tool_call door
       for (const [toolName, input] of [
-        ["bash", { command: "scripts/antifan-restart.ps1" }],
         ["bash", { command: "electron.exe . --antifan-quit-request" }],
         ["bash", { command: "taskkill /F /IM electron.exe" }],
         ["bash", { command: `Stop-Process -Id ${liveFakeMainPid} -Force` }],
@@ -213,6 +212,7 @@ test("edit-guard tool_call blocks app restart/kill in every mode (including unse
 
       // Allowed cases pass through cleanly
       for (const [toolName, input] of [
+        ["bash", { command: "scripts/antifan-restart.ps1" }],
         ["bash", { command: "powershell -File scripts/antifan-restart.ps1 -DryRun" }],
         ["bash", { command: "scripts/antifan-restart.ps1 -ReportInFlightOnly" }],
         ["bash", { command: "Get-Process electron" }],
@@ -231,7 +231,7 @@ test("edit-guard tool_call blocks app restart/kill in every mode (including unse
         .split("\n")
         .map((line) => JSON.parse(line));
       const blockedRows = rows.filter((r) => r.decision === "block" && r.code === "REFUSED_APP_RESTART");
-      assert.equal(blockedRows.length, 5, "all 5 blocked calls recorded in edit-guard audit log");
+      assert.equal(blockedRows.length, 4, "all 4 blocked calls recorded in edit-guard audit log");
     },
   );
 });
@@ -246,9 +246,11 @@ test("leader-guard planLeaderToolCall and leaderGuardHook refuse app restart/kil
     LEADER_JOBS_ROOT: world.jobsRoot,
   };
 
-  // Pure planLeaderToolCall checks
-  const b1 = planLeaderToolCall({ toolName: "bash", input: { command: "scripts/antifan-restart.ps1 -Force" }, cwd: world.workspace }, env);
-  assert.equal(b1?.code, "REFUSED_APP_RESTART");
+  // Pure planLeaderToolCall checks: controlled restart script passes, while direct quit/kill still blocks
+  assert.equal(
+    planLeaderToolCall({ toolName: "bash", input: { command: "scripts/antifan-restart.ps1 -Force" }, cwd: world.workspace }, env),
+    null,
+  );
 
   const b2 = planLeaderToolCall({ toolName: "bash", input: { command: `Stop-Process ${liveFakeMainPid}` }, cwd: world.workspace }, env);
   assert.equal(b2?.code, "REFUSED_APP_RESTART");

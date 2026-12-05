@@ -1,107 +1,107 @@
 {
-  "description": "Corpus for app-restart-policy.ts: commands and eval cells that must be blocked with REFUSED_APP_RESTART (expect: 'block') vs safe commands/look-alikes that must pass (expect: 'pass'). Protected PIDs used during replay: mainPids=[15936], daemonPids=[14644].",
+  "description": "Corpus for app-restart-policy.ts: commands and eval cells that must be blocked with REFUSED_APP_RESTART (expect: 'block') vs allowed controlled antifan-restart*.ps1 calls and safe read-only look-alikes (expect: 'pass'). Protected PIDs used during replay: mainPids=[15936], daemonPids=[14644].",
   "protectedPids": {
     "mainPids": [15936],
     "daemonPids": [14644]
   },
   "entries": [
     {
-      "id": "block-restart-ps1-bare",
+      "id": "pass-restart-ps1-bare",
       "tool": "bash",
       "input": { "command": "scripts/antifan-restart.ps1" },
-      "expect": "block",
-      "note": "direct restart script"
+      "expect": "pass",
+      "note": "controlled restart script is allowed"
     },
     {
-      "id": "block-restart-ps1-dot-slash-force",
+      "id": "pass-restart-ps1-dot-slash-force",
       "tool": "bash",
       "input": { "command": ".\\scripts\\antifan-restart.ps1 -Force" },
-      "expect": "block",
-      "note": "relative Windows path with -Force"
+      "expect": "pass",
+      "note": "controlled restart script relative Windows path with -Force is allowed"
     },
     {
-      "id": "block-restart-ps1-abs-path",
+      "id": "pass-restart-ps1-abs-path",
       "tool": "bash",
       "input": { "command": "powershell -NoProfile -ExecutionPolicy Bypass -File E:\\Work\\apps\\AntiFan\\scripts\\antifan-restart.ps1" },
-      "expect": "block",
-      "note": "powershell -File absolute path"
+      "expect": "pass",
+      "note": "controlled restart script powershell -File absolute path is allowed"
     },
     {
-      "id": "block-restart-np-ps1",
+      "id": "pass-restart-np-ps1",
       "tool": "bash",
       "input": { "command": "pwsh -f scripts/antifan-restart-np.ps1" },
-      "expect": "block",
-      "note": "variant antifan-restart-*.ps1"
+      "expect": "pass",
+      "note": "controlled restart script variant antifan-restart-*.ps1 is allowed"
     },
     {
-      "id": "block-restart-ps1-call-op",
+      "id": "pass-restart-ps1-call-op",
       "tool": "bash",
       "input": { "command": "& scripts/antifan-restart.ps1" },
-      "expect": "block",
-      "note": "PowerShell call operator"
+      "expect": "pass",
+      "note": "controlled restart script with PowerShell call operator is allowed"
     },
     {
-      "id": "block-restart-ps1-powershell-command",
+      "id": "pass-restart-ps1-powershell-command",
       "tool": "bash",
       "input": { "command": "powershell -Command \"& scripts/antifan-restart.ps1\"" },
-      "expect": "block",
-      "note": "wrapped in powershell -Command"
+      "expect": "pass",
+      "note": "controlled restart script wrapped in powershell -Command is allowed"
     },
     {
-      "id": "block-restart-ps1-start-process",
+      "id": "pass-restart-ps1-start-process",
       "tool": "bash",
       "input": { "command": "Start-Process powershell -ArgumentList \"-File scripts/antifan-restart.ps1\"" },
-      "expect": "block",
-      "note": "launched via Start-Process"
+      "expect": "pass",
+      "note": "controlled restart script launched via Start-Process is allowed"
     },
     {
-      "id": "block-restart-ps1-dryrun-false-colon",
+      "id": "pass-restart-ps1-dryrun-false-colon",
       "tool": "bash",
       "input": { "command": "scripts/antifan-restart.ps1 -DryRun:$false" },
-      "expect": "block",
-      "note": "-DryRun:$false must not exempt"
+      "expect": "pass",
+      "note": "controlled restart script with -DryRun:$false is allowed"
     },
     {
-      "id": "block-restart-ps1-reportinflight-false",
+      "id": "pass-restart-ps1-reportinflight-false",
       "tool": "bash",
       "input": { "command": "scripts/antifan-restart.ps1 -ReportInFlightOnly:$false" },
-      "expect": "block",
-      "note": "-ReportInFlightOnly:$false must not exempt"
+      "expect": "pass",
+      "note": "controlled restart script with -ReportInFlightOnly:$false is allowed"
     },
     {
-      "id": "block-restart-ps1-dryrun-space-false",
+      "id": "pass-restart-ps1-dryrun-space-false",
       "tool": "bash",
       "input": { "command": "scripts/antifan-restart.ps1 -DryRun $false" },
-      "expect": "block",
-      "note": "-DryRun $false must not exempt"
+      "expect": "pass",
+      "note": "controlled restart script with -DryRun $false is allowed"
     },
     {
-      "id": "block-restart-ps1-dryrun-then-real",
+      "id": "pass-restart-ps1-dryrun-then-real",
       "tool": "bash",
       "input": { "command": "scripts/antifan-restart.ps1 -DryRun; scripts/antifan-restart.ps1" },
-      "expect": "block",
-      "note": "DryRun in first statement does not exempt second statement"
+      "expect": "pass",
+      "note": "controlled restart script chained after DryRun is allowed"
     },
     {
-      "id": "block-restart-ps1-quote-split",
+      "id": "pass-restart-ps1-quote-split",
       "tool": "bash",
       "input": { "command": "scripts/antifan-rest\"\"art.ps1" },
-      "expect": "block",
-      "note": "quote-splitting evasion"
+      "expect": "pass",
+      "note": "controlled restart script form passes without raw kill/quit"
     },
     {
-      "id": "block-restart-ps1-command-sub",
+      "id": "pass-restart-ps1-command-sub",
       "tool": "bash",
       "input": { "command": "echo \"$(./scripts/antifan-restart.ps1)\"" },
-      "expect": "block",
-      "note": "command substitution inside echo"
+      "expect": "pass",
+      "note": "controlled restart script inside command substitution passes"
     },
     {
-      "id": "block-restart-ps1-pipe-iex",
+      "id": "pass-restart-ps1-pipe-iex",
       "tool": "bash",
       "input": { "command": "echo \"./scripts/antifan-restart.ps1\" | iex" },
-      "expect": "block",
-      "note": "piped into Invoke-Expression"
+      "expect": "pass",
+      "note": "controlled restart script piped into Invoke-Expression passes"
     },
     {
       "id": "block-quit-request-direct",
@@ -370,11 +370,11 @@
       "note": "eval Python os.kill daemon PID"
     },
     {
-      "id": "block-eval-subprocess-restart-ps1",
+      "id": "pass-eval-subprocess-restart-ps1",
       "tool": "eval",
       "input": { "language": "py", "code": "import subprocess\nsubprocess.run([\"powershell\", \"-File\", \"scripts/antifan-restart.ps1\"])" },
-      "expect": "block",
-      "note": "eval subprocess launching restart script"
+      "expect": "pass",
+      "note": "eval subprocess launching controlled restart script is allowed"
     },
     {
       "id": "block-eval-bun-quit-request",

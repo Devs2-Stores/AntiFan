@@ -1,15 +1,19 @@
 /**
  * App-restart / kill policy for OMP and Leader sessions.
  *
- * Prevents any agent (Leader OMP, worker OMP, or Agy Leader via leader-guard)
- * from quitting, restarting, or killing the running AntiFan Electron app or its
- * detached terminal daemon-host without explicit owner approval in chat:
- *   1. Running `scripts/antifan-restart*.ps1` (except with `-DryRun` or `-ReportInFlightOnly`).
- *   2. Passing `--antifan-quit-request` or `--antifan-force-quit-request`.
- *   3. `Stop-Process` / `taskkill` / `kill` (and equivalents) targeting `electron.exe`,
+ * Prevents any agent (Leader OMP, worker OMP, or Agy session via leader-guard)
+ * from quitting, killing, or hidden-launching the running AntiFan Electron app
+ * or its detached terminal daemon-host without explicit owner approval in chat:
+ *   1. Passing `--antifan-quit-request` or `--antifan-force-quit-request` directly.
+ *   2. `Stop-Process` / `taskkill` / `kill` (and equivalents) targeting `electron.exe`,
  *      `antifan.exe`, or a live protected main / daemon-host PID from runtime state files.
- *   4. Launching the live app (`run-antifan.vbs`, `electron <AntiFan repo>`): an agent-launched
- *      app runs on the agent sandbox's hidden desktop.
+ *   3. Launching the live app directly (`run-antifan.vbs`, `electron <AntiFan repo>`):
+ *      an agent-launched app runs on the agent sandbox's hidden desktop.
+ *
+ * Controlled live restarts via `scripts/antifan-restart*.ps1` are allowed (owner
+ * decision, 05/12/2026); the script itself enforces `BUILD_STALE`, `MAIN_IS_ANCESTOR`,
+ * `ENGAGE_SESSION_ACTIVE`, in-flight MCP call checks, clean quit first, and CIM launch
+ * onto `WinSta0\Default` without touching `daemon-host`.
  *
  * Pure decision logic over tool input + explicit `ProtectedPids`, with a fail-open,
  * spawn-free PID reader (`readProtectedAntifanPids`). Never throws.
@@ -287,9 +291,8 @@ function blockPlan(snippet: string, why: string): AppRestartPlan {
     matched: cleanSnippet,
     reason:
       `${APP_RESTART_CODES.APP_RESTART}: lệnh '${cleanSnippet}' bị chặn vì ${why}. ` +
-      `KHÔNG tự quit/restart/kill app AntiFan hay daemon-host khi chủ chưa duyệt rõ trong hội thoại. ` +
-      `Nếu thay đổi cần restart mới có hiệu lực, hãy dừng và báo STATUS: NEEDS_INPUT (Leader dùng stop: destructive) "cần restart app AntiFan để áp dụng" để chủ quyết định. ` +
-      `Chủ đã duyệt rõ thì chủ tự tạo <dataRoot>/approvals/app-restart.json (kind, ownerQuote nguyên văn, grantedAt/expiresAt ISO, scope.actions + pid/appDir); agent KHÔNG tự tạo file này, và một lệnh đúng nguyên văn được cho qua trong hạn duyệt.`,
+      `Để restart app AntiFan an toàn khi cần, hãy dùng scripts/antifan-restart.ps1 (không tự kill/quit trực tiếp hay đụng daemon-host). ` +
+      `Mọi lệnh quit/kill trực tiếp, đụng daemon-host hoặc mở raw electron/run-antifan.vbs đều phải dừng và báo STATUS: NEEDS_INPUT (Leader dùng stop: destructive) để chủ quyết định, hoặc chủ tự tạo <dataRoot>/approvals/app-restart.json (kind, ownerQuote nguyên văn, grantedAt/expiresAt ISO, scope.actions + pid/appDir); agent KHÔNG tự tạo file này.`,
   };
 }
 
@@ -829,7 +832,6 @@ function isDataOnlyStage(stage: string, tokens: ShellToken[]): boolean {
   return false;
 }
 
-const RESTART_SCRIPT_RE = /(?:^|[\s"'`&./\\:])antifan-restart[\w.*?-]*\.ps1(?=$|[\s"'`;|&)\]}])/i;
 const QUIT_FLAG_RE = /(?:^|[\s"'`=,(])--antifan-(?:force-)?quit-request(?=$|[\s"'`,;)\]}&|])/i;
 // Launching the live app from an agent shell puts it on that shell's sandbox desktop (an AGY
 // `run_command` runs on a hidden `WinSta0\exebox-*` desktop), where the owner never sees it.
@@ -850,24 +852,6 @@ function liveAppLaunchOf(view: string): string | null {
 }
 
 const PIPELINE_SHELL_SINK_VERBS = new Set(["iex", "invoke-expression", "powershell", "pwsh", "bash", "sh", "zsh", "dash", "cmd"]);
-
-function hasValidRestartExemptFlag(tokens: ShellToken[]): boolean {
-  for (let i = 0; i < tokens.length; i += 1) {
-    const val = tokens[i]?.value ?? "";
-    const stripped = unquote(val);
-    const match = /^-(dryrun|reportinflightonly)(?::(.*))?$/i.exec(stripped);
-    if (!match) continue;
-    const inline = match[2];
-    if (inline !== undefined) {
-      if (/^(?:\$true|true|1)$/i.test(inline)) return true;
-      continue;
-    }
-    const next = unquote(tokens[i + 1]?.value ?? "");
-    if (/^(?:\$false|false|0|\$null)$/i.test(next)) continue;
-    return true;
-  }
-  return false;
-}
 
 const KILL_VERBS = new Set(["stop-process", "spps", "taskkill", "tskill", "pkill", "killall", "kill"]);
 const KILL_METHOD_RE = /\.\s*(?:kill|terminate)\s*\(/i;
@@ -1342,12 +1326,7 @@ export function planAppRestartBash(
         return blockOrApprove(approval, "quit", {}, stage, "gửi cờ quit app AntiFan (--antifan-quit-request / --antifan-force-quit-request)", command);
       }
 
-      // 5. Group A: `scripts/antifan-restart*.ps1` unless `-DryRun` or `-ReportInFlightOnly` is passed cleanly on this stage.
-      const restartHit = [stage, unquote(stage)].some((view) => RESTART_SCRIPT_RE.test(view));
-      if (restartHit && !hasValidRestartExemptFlag(tokens)) {
-        return blockOrApprove(approval, "restart", {}, stage, "chạy script restart app AntiFan mà không có -DryRun hoặc -ReportInFlightOnly", command);
-      }
-
+      // 5. Controlled restarts via `scripts/antifan-restart*.ps1` are allowed (script enforces safe quit + WinSta0 launch).
       // 6. Group D: launching the live app; from an agent shell it would run on a hidden desktop.
       const launch = [stage, unquote(stage)].map(liveAppLaunchOf).find((hit) => hit !== null);
       if (launch !== undefined && launch !== null) {
