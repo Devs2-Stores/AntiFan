@@ -279,6 +279,7 @@ describe('boot window plan and restore', () => {
     const ledger = [ALPHA, BETA, GAMMA, ...extras];
     const plan = planBootWindows(ledger, undefined);
     assert.equal(plan.bootOwner.kind, 'project');
+    assert.equal(MAX_BOOT_RESTORE_WINDOWS, 2);
     assert.equal(plan.restoreProjectIds.length, MAX_BOOT_RESTORE_WINDOWS);
     // The boot owner first, then every restored window: all distinct and all from the ledger.
     const opened = plan.bootOwner.kind === 'project' ? [plan.bootOwner.projectId] : [];

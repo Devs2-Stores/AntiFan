@@ -50,4 +50,26 @@ describe('ArtifactStore stage and stageAsync share their input validation', () =
       assert.equal(store.getStats().artifactCount, 0);
     });
   }
+
+  it('rehydrates indexed artifacts via single-readdir runFiles Set and ignores deleted artifact files', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-artifact-rehydrate-'));
+    try {
+      const s1 = new ArtifactStore({ root: dir, maxArtifactBytes: 1024 * 1024, maxRunBytes: 1024 * 1024 });
+      const a = s1.stage({ ...base('run-rehydrate-1'), data: Buffer.from('alpha') });
+      const b = s1.stage({ ...base('run-rehydrate-1'), data: Buffer.from('beta-123') });
+      fs.unlinkSync(a.path);
+
+      const s2 = new ArtifactStore({ root: dir, maxArtifactBytes: 1024 * 1024, maxRunBytes: 1024 * 1024 });
+      assert.equal(s2.getStats().artifactCount, 1);
+      assert.equal(s2.get(a.id), undefined);
+      assert.equal(s2.get(b.id)?.id, b.id);
+
+      // Without index.json, rehydrate falls back to single-readdir scan of .artifact files
+      fs.unlinkSync(path.join(dir, 'run-rehydrate-1', 'index.json'));
+      const s3 = new ArtifactStore({ root: dir, maxArtifactBytes: 1024 * 1024, maxRunBytes: 1024 * 1024 });
+      assert.equal(s3.getStats().storedBytes, Buffer.from('beta-123').length);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

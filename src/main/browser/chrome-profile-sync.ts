@@ -191,6 +191,9 @@ export class ChromeProfileSyncManager {
   public activeProfileId: string = 'Default';
   private cachedProfiles: ChromeProfileInfo[] | null = null;
   private cacheTimestamp: number = 0;
+  private cachedLocalStateMtimeMs: number | null = null;
+  private cacheEpoch = 0;
+  private inFlightProfileRefresh: Promise<ChromeProfileInfo[]> | null = null;
   private readonly CACHE_TTL_MS = 30000;
   private chromeRunningCache: { value: boolean; timestamp: number } | null = null;
   private readonly CHROME_RUNNING_CACHE_TTL_MS = 3000;
@@ -217,59 +220,126 @@ export class ChromeProfileSyncManager {
     return profiles.find((p) => p.id === this.activeProfileId) || profiles[0];
   }
 
+  private withActiveFlag(profiles: ChromeProfileInfo[]): ChromeProfileInfo[] {
+    return profiles.map((p) => ({
+      ...p,
+      active: p.id === this.activeProfileId || (this.activeProfileId === 'Default' && profiles.length === 1 && p.id === 'Default' && p.active),
+    }));
+  }
+
+  private parseLocalStateProfiles(raw: string, hasDefaultDir: boolean): ChromeProfileInfo[] {
+    const localState = JSON.parse(raw);
+    const infoCache = localState.profile?.info_cache || {};
+    const profiles: ChromeProfileInfo[] = [];
+
+    for (const [id, info] of Object.entries(infoCache)) {
+      const pInfo = info as any;
+      profiles.push({
+        id,
+        name: pInfo.name || id,
+        avatar: pInfo.avatar_icon,
+        path: path.join(this.chromeUserDataPath, id),
+        active: id === this.activeProfileId,
+      });
+    }
+
+    if (profiles.length === 0 && hasDefaultDir) {
+      profiles.push({
+        id: 'Default',
+        name: 'Default Profile',
+        path: path.join(this.chromeUserDataPath, 'Default'),
+        active: true,
+      });
+    }
+    return profiles;
+  }
+
+  private refreshProfilesAsync(): Promise<ChromeProfileInfo[]> {
+    if (this.inFlightProfileRefresh) return this.inFlightProfileRefresh;
+    const localStatePath = path.join(this.chromeUserDataPath, 'Local State');
+    const epoch = this.cacheEpoch;
+    this.inFlightProfileRefresh = (async () => {
+      try {
+        const st = await fs.promises.stat(localStatePath).catch(() => null);
+        if (epoch !== this.cacheEpoch) {
+          return this.withActiveFlag(this.cachedProfiles || []);
+        }
+        if (!st) {
+          this.cachedProfiles = [];
+          this.cachedLocalStateMtimeMs = null;
+          this.cacheTimestamp = Date.now();
+          return [];
+        }
+        if (this.cachedLocalStateMtimeMs !== null && st.mtimeMs === this.cachedLocalStateMtimeMs && this.cachedProfiles !== null) {
+          this.cacheTimestamp = Date.now();
+          return this.withActiveFlag(this.cachedProfiles);
+        }
+        const raw = await fs.promises.readFile(localStatePath, 'utf8');
+        const hasDefaultDir = await fs.promises.access(path.join(this.chromeUserDataPath, 'Default')).then(() => true, () => false);
+        if (epoch !== this.cacheEpoch) {
+          return this.withActiveFlag(this.cachedProfiles || []);
+        }
+        const profiles = this.parseLocalStateProfiles(raw, hasDefaultDir);
+        this.cachedProfiles = profiles;
+        this.cachedLocalStateMtimeMs = st.mtimeMs;
+        this.cacheTimestamp = Date.now();
+        return this.withActiveFlag(profiles);
+      } catch (err) {
+        console.error('[ChromeProfileSync] Failed to refresh Chrome profiles asynchronously:', err);
+        return this.withActiveFlag(this.cachedProfiles || []);
+      } finally {
+        this.inFlightProfileRefresh = null;
+      }
+    })();
+    return this.inFlightProfileRefresh;
+  }
+
+  public prewarmProfilesAsync(): Promise<ChromeProfileInfo[]> {
+    return this.refreshProfilesAsync();
+  }
+
   /**
    * Get all detected Google Chrome Profiles on the user's computer
    */
   public getAvailableProfiles(forceRefresh = false): ChromeProfileInfo[] {
     const now = Date.now();
-    if (!forceRefresh && this.cachedProfiles && now - this.cacheTimestamp < this.CACHE_TTL_MS) {
-      return this.cachedProfiles;
+    if (!forceRefresh && this.cachedProfiles !== null) {
+      if (now - this.cacheTimestamp >= this.CACHE_TTL_MS) {
+        void this.refreshProfilesAsync();
+      }
+      return this.withActiveFlag(this.cachedProfiles);
     }
 
     const localStatePath = path.join(this.chromeUserDataPath, 'Local State');
     if (!fs.existsSync(localStatePath)) {
       this.cachedProfiles = [];
+      this.cachedLocalStateMtimeMs = null;
       this.cacheTimestamp = now;
       return [];
     }
 
     try {
-      const localState = JSON.parse(fs.readFileSync(localStatePath, 'utf8'));
-      const infoCache = localState.profile?.info_cache || {};
-      const profiles: ChromeProfileInfo[] = [];
-
-      for (const [id, info] of Object.entries(infoCache)) {
-        const pInfo = info as any;
-        profiles.push({
-          id,
-          name: pInfo.name || id,
-          avatar: pInfo.avatar_icon,
-          path: path.join(this.chromeUserDataPath, id),
-          active: id === this.activeProfileId,
-        });
-      }
-
-      if (profiles.length === 0 && fs.existsSync(path.join(this.chromeUserDataPath, 'Default'))) {
-        profiles.push({
-          id: 'Default',
-          name: 'Default Profile',
-          path: path.join(this.chromeUserDataPath, 'Default'),
-          active: true,
-        });
-      }
+      const stat = fs.statSync(localStatePath);
+      const raw = fs.readFileSync(localStatePath, 'utf8');
+      const hasDefaultDir = fs.existsSync(path.join(this.chromeUserDataPath, 'Default'));
+      const profiles = this.parseLocalStateProfiles(raw, hasDefaultDir);
 
       this.cachedProfiles = profiles;
+      this.cachedLocalStateMtimeMs = stat.mtimeMs;
       this.cacheTimestamp = now;
-      return profiles;
+      this.cacheEpoch += 1;
+      return this.withActiveFlag(profiles);
     } catch (err) {
       console.error('[ChromeProfileSync] Failed to read Chrome profiles:', err);
-      return this.cachedProfiles || [];
+      return this.withActiveFlag(this.cachedProfiles || []);
     }
   }
 
   public invalidateCache(): void {
+    this.cacheEpoch += 1;
     this.cachedProfiles = null;
     this.cacheTimestamp = 0;
+    this.cachedLocalStateMtimeMs = null;
   }
 
   /** True when the named profile directory exists on disk (fail-closed partition routing). */

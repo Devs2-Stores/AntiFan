@@ -1843,7 +1843,11 @@ export class TabDevToolsHost {
 
     try {
       await this.sendCdpCommand(wc, 'Page.enable', {});
-      await this.sendCdpCommand(wc, 'Network.enable', {});
+      await this.sendCdpCommand(wc, 'Network.enable', {
+        maxTotalBufferSize: 0,
+        maxResourceBufferSize: 0,
+        maxPostDataSize: 0,
+      });
     } catch (err: unknown) {
       receipt.degradedReason = `CDP domain enable failed: ${err instanceof Error ? err.message : String(err)}`;
       return receipt;

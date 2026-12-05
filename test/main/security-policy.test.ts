@@ -47,6 +47,7 @@ describe('AntiFan Security Policy', () => {
     assert.strictEqual(prefs.nodeIntegration, false);
     assert.strictEqual(prefs.webSecurity, true);
     assert.strictEqual(prefs.backgroundThrottling, true);
+    assert.strictEqual(prefs.autoplayPolicy, 'document-user-activation-required');
   });
   it('attaches partition string when provided to getSecureWebPreferences', () => {
     const prefs = getSecureWebPreferences('persist:capsule-workspace-1');

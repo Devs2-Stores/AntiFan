@@ -24,6 +24,7 @@ const PRELOAD = path.join(__dirname, '..', '..', 'src', 'preload', 'tab-preload.
 
 let dom: { window: any; getInternalVMContext(): vm.Context };
 let sent: string[];
+let invoked: string[];
 let samples: Array<{ sample?: string }>;
 let timers: Map<number, () => void>;
 
@@ -46,6 +47,7 @@ beforeEach(async () => {
     runScripts: 'outside-only',
   });
   sent = [];
+  invoked = [];
   samples = [];
   timers = new Map();
   let nextTimer = 1;
@@ -63,7 +65,10 @@ beforeEach(async () => {
         sent.push(channel);
         if (channel === 'antifan:dom-mutation') samples.push(payload ?? {});
       },
-      invoke: async () => undefined,
+      invoke: async (channel: string) => {
+        invoked.push(channel);
+        return undefined;
+      },
       on: () => undefined,
     },
   };
@@ -75,6 +80,7 @@ beforeEach(async () => {
   }, mod.exports, mod);
   await drain();
   sent.length = 0;
+  invoked.length = 0;
   samples.length = 0;
 });
 
@@ -235,6 +241,75 @@ describe('tab preload DOM mutation report', () => {
     assert.ok(maskedWidgets.length >= 5, 'the default widget mask list lost the notification/chat widgets this parity covers');
     for (const selector of maskedWidgets) {
       assert.ok(region.has(selector), `masked widget selector ${selector} is missing from the preload's VOLATILE_REGION`);
+    }
+  });
+
+  it('skips innerText reflow and script text in theme error sentinel, skips DOM mutation spam when hidden, and skips password IPC without empty visible password inputs', async () => {
+    const source = fs.readFileSync(PRELOAD, 'utf8');
+    assert.ok(/window\.addEventListener\(\s*['"]wheel['"],[\s\S]{0,600}passive:\s*false\s*\}/.test(source), 'touchpad wheel listener must stay passive: false');
+
+    const origInnerText = Object.getOwnPropertyDescriptor(dom.window.HTMLElement.prototype, 'innerText');
+    let innerTextReads = 0;
+    Object.defineProperty(dom.window.HTMLElement.prototype, 'innerText', {
+      configurable: true,
+      get() {
+        innerTextReads += 1;
+        return '';
+      },
+    });
+    try {
+      const doc = dom.window.document;
+      const scriptEl = doc.createElement('script');
+      scriptEl.textContent = 'const msg = "Liquid error: fake in script";';
+      doc.body.appendChild(scriptEl);
+      doc.dispatchEvent(new dom.window.Event('visibilitychange'));
+      await drain();
+      assert.strictEqual(innerTextReads, 0, 'checkThemeError must use TreeWalker instead of reading innerText');
+      assert.strictEqual(sent.includes('antifan:tab-theme-error'), false, 'script text must not trigger theme error');
+
+      // Adjacent elements without spaces must still match word-boundary error signatures
+      const h1 = doc.createElement('h1');
+      h1.textContent = '500 Internal Server Error';
+      const p = doc.createElement('p');
+      p.textContent = 'Please retry';
+      doc.body.appendChild(h1);
+      doc.body.appendChild(p);
+      await drain();
+      assert.strictEqual(sent.includes('antifan:tab-theme-error'), true, 'adjacent elements must preserve word boundaries');
+
+      // Hidden state skips mutation IPC and flushes once on visible
+      let vis = 'hidden';
+      Object.defineProperty(doc, 'visibilityState', { configurable: true, get: () => vis });
+      const beforeHiddenCount = samples.length;
+      doc.body.appendChild(doc.createElement('section'));
+      await drain();
+      assert.strictEqual(samples.length, beforeHiddenCount, 'must not emit antifan:dom-mutation while hidden');
+
+      vis = 'visible';
+      doc.dispatchEvent(new dom.window.Event('visibilitychange'));
+      await drain();
+      assert.strictEqual(samples.length, beforeHiddenCount + 1, 'must emit one catch-up mutation when returning to visible');
+
+      // Password vault pre-check: 0 IPC calls when no password input exists; calls when 1 visible empty password input exists
+      assert.strictEqual(invoked.filter((c) => c === 'antifan:password:get-for-origin').length, 0);
+      const pwInput = doc.createElement('input');
+      pwInput.type = 'password';
+      Object.defineProperty(pwInput, 'offsetParent', { configurable: true, get: () => doc.body });
+      doc.body.appendChild(pwInput);
+      // Hidden load defers autofill until visibility returns
+      vis = 'hidden';
+      const countBeforeHiddenLoad = invoked.filter((c) => c === 'antifan:password:get-for-origin').length;
+      dom.window.dispatchEvent(new dom.window.Event('load'));
+      await drain();
+      assert.strictEqual(invoked.filter((c) => c === 'antifan:password:get-for-origin').length, countBeforeHiddenLoad);
+
+      vis = 'visible';
+      doc.dispatchEvent(new dom.window.Event('visibilitychange'));
+      await drain();
+      assert.ok(invoked.filter((c) => c === 'antifan:password:get-for-origin').length > countBeforeHiddenLoad);
+    } finally {
+      if (origInnerText) Object.defineProperty(dom.window.HTMLElement.prototype, 'innerText', origInnerText);
+      else delete dom.window.HTMLElement.prototype.innerText;
     }
   });
 });

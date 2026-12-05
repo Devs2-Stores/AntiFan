@@ -2081,6 +2081,23 @@ describe('Bridge failure ledger, derived health, and record publish', () => {
     }
   });
 
+  it('does not resurrect discovery files if dispose() runs while async persistBridgeInfo is in flight', async () => {
+    await withIsolatedRoots(async ({ configDir }) => {
+      const mockHost = new MockTabHost() as unknown as NativeTabHost;
+      const server = new BridgeServer(mockHost, 0, true);
+      try {
+        await server.start();
+        const pending = surface(server).persistBridgeInfo();
+        server.dispose();
+        await pending;
+        const recordPath = path.join(configDir, 'bridge-dev.json');
+        assert.strictEqual(fs.existsSync(recordPath), false);
+      } finally {
+        server.dispose();
+      }
+    });
+  });
+
   it('emits on the module-level health channel for failures and lifecycle transitions', async () => {
     await withIsolatedRoots(async () => {
       const mockHost = new MockTabHost() as unknown as NativeTabHost;

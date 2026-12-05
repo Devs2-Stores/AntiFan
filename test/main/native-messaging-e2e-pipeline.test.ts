@@ -148,6 +148,12 @@ test('Native Messaging E2E: Framed Stdio Host -> Named Pipe IPC -> BridgeServer 
     assert.equal(handshakeRes.port, bridgePort);
     assert.equal(handshakeRes.activePartition, targetPartition);
 
+    const nativeHostLogPath = path.join(tmpRuntimeDir, 'logs', 'native-host.log');
+    assert.equal(fs.existsSync(nativeHostLogPath), true, 'native-host.log must be created during handshake');
+    const logContent = fs.readFileSync(nativeHostLogPath, 'utf8');
+    assert.equal(logContent.includes(masterToken), false, 'native-host.log must redact master grant token');
+    assert.equal(logContent.includes('[REDACTED]'), true);
+
     // 5. Execute HTTP POST /api/cookies/import on real BridgeServer with negotiated token
     // 5A. Valid Upsert into Capsule A
     const upsertResp = await fetch(`http://127.0.0.1:${bridgePort}/api/cookies/import`, {

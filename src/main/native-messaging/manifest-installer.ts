@@ -1,7 +1,10 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { execFileSync } from 'child_process';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
+
+const execFileAsync = promisify(execFile);
 
 export const HOST_NAME = 'com.antifan.bridge';
 export const HOST_DESCRIPTION = 'AntiFan Browser Desktop Native Messaging Bridge';
@@ -68,15 +71,34 @@ export function writeManifestFile(manifest: NativeHostManifest, targetPath?: str
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
   }
-
-  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+  const nextContent = JSON.stringify(manifest, null, 2);
+  try {
+    if (fs.existsSync(manifestPath) && fs.readFileSync(manifestPath, 'utf8') === nextContent) {
+      return manifestPath;
+    }
+  } catch {}
+  fs.writeFileSync(manifestPath, nextContent, 'utf8');
   return manifestPath;
 }
 
-function registerWindowsRegistryKey(registryKey: string, manifestPath: string): boolean {
+async function writeManifestFileAsync(manifest: NativeHostManifest, targetPath?: string): Promise<string> {
+  const manifestPath = targetPath || getDefaultManifestPath();
+  const dir = path.dirname(manifestPath);
+  await fs.promises.mkdir(dir, { recursive: true });
+  const nextContent = JSON.stringify(manifest, null, 2);
   try {
-    execFileSync('reg.exe', ['add', registryKey, '/ve', '/t', 'REG_SZ', '/d', manifestPath, '/f'], {
-      stdio: 'pipe',
+    const existing = await fs.promises.readFile(manifestPath, 'utf8');
+    if (existing === nextContent) return manifestPath;
+  } catch {}
+  await fs.promises.writeFile(manifestPath, nextContent, 'utf8');
+  return manifestPath;
+}
+
+async function registerWindowsRegistryKey(registryKey: string, manifestPath: string): Promise<boolean> {
+  try {
+    await execFileAsync('reg.exe', ['add', registryKey, '/ve', '/t', 'REG_SZ', '/d', manifestPath, '/f'], {
+      windowsHide: true,
+      timeout: 10_000,
     });
     return true;
   } catch (err) {
@@ -85,10 +107,11 @@ function registerWindowsRegistryKey(registryKey: string, manifestPath: string): 
   }
 }
 
-function unregisterWindowsRegistryKey(registryKey: string): boolean {
+export async function unregisterWindowsRegistryKey(registryKey: string): Promise<boolean> {
   try {
-    execFileSync('reg.exe', ['delete', registryKey, '/f'], {
-      stdio: 'pipe',
+    await execFileAsync('reg.exe', ['delete', registryKey, '/f'], {
+      windowsHide: true,
+      timeout: 10_000,
     });
     return true;
   } catch {
@@ -108,21 +131,21 @@ export async function installNativeHost(
   options: { hostBinaryPath?: string; manifestPath?: string; browsers?: SupportedBrowser[] } = {}
 ): Promise<InstallResult> {
   const manifest = generateHostManifest(extensionId, options.hostBinaryPath);
-  const manifestPath = writeManifestFile(manifest, options.manifestPath);
+  const manifestPath = await writeManifestFileAsync(manifest, options.manifestPath);
 
   const browsers: SupportedBrowser[] = options.browsers || ['chrome', 'edge', 'brave'];
   const registeredKeys: string[] = [];
   const failedKeys: string[] = [];
 
   if (process.platform === 'win32') {
-    for (const browser of browsers) {
+    const results = await Promise.all(browsers.map(async (browser) => {
       const regKey = WINDOWS_REGISTRY_KEYS[browser];
-      const ok = registerWindowsRegistryKey(regKey, manifestPath);
-      if (ok) {
-        registeredKeys.push(regKey);
-      } else {
-        failedKeys.push(regKey);
-      }
+      const ok = await registerWindowsRegistryKey(regKey, manifestPath);
+      return { regKey, ok };
+    }));
+    for (const { regKey, ok } of results) {
+      if (ok) registeredKeys.push(regKey);
+      else failedKeys.push(regKey);
     }
   }
 

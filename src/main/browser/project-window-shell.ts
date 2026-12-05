@@ -412,6 +412,7 @@ export class ProjectWindowShell {
         contextIsolation: true,
         sandbox: false,
         nodeIntegration: false,
+        backgroundThrottling: true,
       },
     });
 
@@ -498,6 +499,7 @@ export class ProjectWindowShell {
           contextIsolation: true,
           sandbox: false,
           nodeIntegration: false,
+          backgroundThrottling: true,
         },
       });
       this.frameBackdropView.setBackgroundColor('#060910');
@@ -523,6 +525,7 @@ export class ProjectWindowShell {
           contextIsolation: true,
           sandbox: false,
           nodeIntegration: false,
+          backgroundThrottling: true,
         },
       });
       this.sidebarView.setBackgroundColor('#060a11');
@@ -665,6 +668,15 @@ export class ProjectWindowShell {
     };
   }
 
+  private frameBackdropVisible = true;
+
+  public setFrameBackdropVisible(visible: boolean): void {
+    if (this.chromeDisposed || this.isWindowGone()) return;
+    if (visible === this.frameBackdropVisible) return;
+    this.frameBackdropVisible = visible;
+    this.frameBackdropView?.setVisible?.(visible);
+  }
+
   /**
    * Apply chrome bounds for the current geometry. Tab view bounds stay with the
    * tab authority, which owns the tab records.
@@ -696,10 +708,13 @@ export class ProjectWindowShell {
     }
 
     if (this.sidebarView) {
-      if (this.isSidebarOpen && geometry.sidebarActualWidth > 0) {
+      const sidebarVisible = this.isSidebarOpen && !this.docked && geometry.sidebarActualWidth > 0;
+      if (sidebarVisible) {
         this.sidebarView.setBounds({ x: geometry.availableWidth, y: 0, width: geometry.sidebarActualWidth, height: geometry.height });
+        this.sidebarView.setVisible?.(true);
       } else {
         this.sidebarView.setBounds({ x: geometry.width, y: 0, width: 0, height: 0 });
+        this.sidebarView.setVisible?.(false);
       }
     }
   }
@@ -1010,7 +1025,9 @@ export class ProjectWindowShell {
     if (!this.isWindowGone() && this.root) {
       try { this.window.contentView.addChildView(this.root); } catch (err) { console.error('[project-window-shell] undock failed:', err); }
       this.syncRootToWindow();
-      this.sidebarView?.setVisible(true);
+      const geom = this.getContentGeometry(0);
+      const canShowSidebar = this.isSidebarOpen && (geom ? geom.sidebarActualWidth > 0 : true);
+      this.sidebarView?.setVisible?.(canShowSidebar);
     }
     this.emitSurfaceEvent('resize');
     this.emitSurfaceEvent('show');

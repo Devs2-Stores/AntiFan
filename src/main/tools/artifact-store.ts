@@ -152,18 +152,36 @@ export class ArtifactStore {
         const runId = entry.name;
         const runDir = path.join(this.options.root, runId);
         let runTotalBytes = 0;
+        let runFilesList: string[] = [];
+        try {
+          runFilesList = fs.readdirSync(runDir);
+        } catch {
+          runFilesList = [];
+        }
+        const runFiles = new Set(process.platform === 'win32' ? runFilesList.map((f) => f.toLowerCase()) : runFilesList);
         const indexFile = this.getIndexFilePath(runId);
-        if (fs.existsSync(indexFile)) {
+        const indexName = path.basename(indexFile);
+        const hasIndex = runFiles.has(process.platform === 'win32' ? indexName.toLowerCase() : indexName);
+        if (hasIndex) {
           try {
             const raw = fs.readFileSync(indexFile, 'utf8');
             const parsed = JSON.parse(raw);
             if (Array.isArray(parsed)) {
               const runList: ArtifactRef[] = [];
               const seenSha = new Set<string>();
+              const resolvedRunDir = path.resolve(runDir);
               for (const item of parsed) {
                 if (item && typeof item.id === 'string' && typeof item.path === 'string') {
                   const ref = item as ArtifactRef;
-                  if (fs.existsSync(ref.path)) {
+                  const refDir = path.dirname(path.resolve(ref.path));
+                  const inRunDir = process.platform === 'win32'
+                    ? refDir.toLowerCase() === resolvedRunDir.toLowerCase()
+                    : refDir === resolvedRunDir;
+                  const refName = path.basename(ref.path);
+                  const exists = inRunDir
+                    ? runFiles.has(process.platform === 'win32' ? refName.toLowerCase() : refName)
+                    : fs.existsSync(ref.path);
+                  if (exists) {
                     this.artifacts.set(ref.id, ref);
                     runList.push(ref);
                     if (ref.sha256 && !seenSha.has(ref.sha256)) {
@@ -177,17 +195,14 @@ export class ArtifactStore {
             }
           } catch {}
         } else {
-          try {
-            const files = fs.readdirSync(runDir);
-            for (const f of files) {
-              if (f.endsWith('.artifact')) {
-                try {
-                  const st = fs.statSync(path.join(runDir, f));
-                  runTotalBytes += st.size;
-                } catch {}
-              }
+          for (const f of runFilesList) {
+            if (f.endsWith('.artifact')) {
+              try {
+                const st = fs.statSync(path.join(runDir, f));
+                runTotalBytes += st.size;
+              } catch {}
             }
-          } catch {}
+          }
         }
         this.runBytes.set(runId, runTotalBytes);
       }

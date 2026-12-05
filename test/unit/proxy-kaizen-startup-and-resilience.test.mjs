@@ -106,14 +106,14 @@ function spawnStdioProxy(extraEnv = {}, extraArgs = []) {
         if (child.exitCode !== null || child.signalCode !== null) return resolve();
         const t = setTimeout(() => {
           try { child.kill('SIGKILL'); } catch {}
-          resolve();
+          setTimeout(resolve, 200);
         }, 1500);
         child.once('exit', () => {
           clearTimeout(t);
           resolve();
         });
       });
-      fs.rmSync(tempRoot, { recursive: true, force: true });
+      fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     },
   };
 }
@@ -866,7 +866,138 @@ test('prewarm super-core worker on notifications/initialized speeds up core.stat
     assert.ok(callMs < 200, `Prewarmed core.stats should respond quickly, took ${callMs.toFixed(1)} ms`);
   } finally {
     await proc.cleanup();
-    fs.rmSync(tempDbDir, { recursive: true, force: true });
+    fs.rmSync(tempDbDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+test('shouldPrewarmCoreWorker is opt-in and idle super-core worker reaps cleanly except for :memory: DBs', async (t) => {
+  const proxy = require(PROXY);
+  assert.equal(proxy.isEphemeralMemoryCoreDb(':memory:'), true);
+  assert.equal(proxy.isEphemeralMemoryCoreDb('file:memdb?mode=memory&cache=shared'), true);
+  assert.equal(proxy.isEphemeralMemoryCoreDb('E:\\Work\\.antifan-data\\super-core\\core.db'), false);
+
+  const savedPrewarm = process.env.ANTIFAN_CORE_PREWARM;
+  const savedLegacyDisable = process.env.ANTIFAN_DISABLE_CORE_PREWARM;
+  const savedInline = process.env.ANTIFAN_CORE_INLINE;
+  const savedDb = process.env.SUPER_CORE_DB;
+  try {
+    delete process.env.ANTIFAN_CORE_PREWARM;
+    delete process.env.ANTIFAN_DISABLE_CORE_PREWARM;
+    delete process.env.ANTIFAN_CORE_INLINE;
+    process.env.SUPER_CORE_DB = ':memory:';
+    if (fs.existsSync(SUPER_CORE_DIST)) {
+      assert.equal(proxy.shouldPrewarmCoreWorker(), false, 'default env must not prewarm');
+      process.env.ANTIFAN_CORE_PREWARM = '1';
+      assert.equal(proxy.shouldPrewarmCoreWorker(), true, 'ANTIFAN_CORE_PREWARM=1 opts in');
+    }
+  } finally {
+    if (savedPrewarm === undefined) delete process.env.ANTIFAN_CORE_PREWARM; else process.env.ANTIFAN_CORE_PREWARM = savedPrewarm;
+    if (savedLegacyDisable === undefined) delete process.env.ANTIFAN_DISABLE_CORE_PREWARM; else process.env.ANTIFAN_DISABLE_CORE_PREWARM = savedLegacyDisable;
+    if (savedInline === undefined) delete process.env.ANTIFAN_CORE_INLINE; else process.env.ANTIFAN_CORE_INLINE = savedInline;
+    if (savedDb === undefined) delete process.env.SUPER_CORE_DB; else process.env.SUPER_CORE_DB = savedDb;
+  }
+
+  if (!fs.existsSync(SUPER_CORE_DIST)) {
+    t.skip('packages/super-core/dist/index.js not built');
+    return;
+  }
+
+  const tempDbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-reap-db-'));
+  const dbPath = path.join(tempDbDir, 'core.db');
+  const proc = spawnStdioProxy({
+    ANTIFAN_CORE_INLINE: '0',
+    ANTIFAN_CORE_WORKER_IDLE_MS: '120',
+    SUPER_CORE_DB: dbPath,
+  });
+  try {
+    let lineBuf = '';
+    const waiters = new Map();
+    proc.child.stdout.on('data', (chunk) => {
+      lineBuf += chunk.toString('utf8');
+      let nl;
+      while ((nl = lineBuf.indexOf('\n')) !== -1) {
+        const line = lineBuf.slice(0, nl).trim();
+        lineBuf = lineBuf.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (waiters.has(msg.id)) {
+          waiters.get(msg.id)(msg);
+          waiters.delete(msg.id);
+        }
+      }
+    });
+    const callId = (payload) => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Timeout id=${payload.id} stderr=${proc.getStderr()}`)), 8000);
+      waiters.set(payload.id, (m) => { clearTimeout(timer); resolve(m); });
+      proc.child.stdin.write(JSON.stringify(payload) + '\n');
+    });
+
+    await callId({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {} } });
+    const first = await callId({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'core.stats', arguments: {} } });
+    assert.notEqual(first.result?.isError, true);
+
+    await new Promise((r) => setTimeout(r, 380));
+    assert.equal(proc.getStderr().includes('CORE_WORKER_LOST'), false, 'graceful idle reap must not emit CORE_WORKER_LOST');
+
+    const second = await callId({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'core.stats', arguments: {} } });
+    assert.notEqual(second.result?.isError, true, 'subsequent call after idle reap must respawn cleanly');
+  } finally {
+    await proc.cleanup();
+    fs.rmSync(tempDbDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+
+  // :memory: DB must NEVER be reaped after idle timeout (preserving in-memory state)
+  const memProc = spawnStdioProxy({
+    ANTIFAN_CORE_INLINE: '0',
+    ANTIFAN_CORE_WORKER_IDLE_MS: '60',
+    SUPER_CORE_DB: ':memory:',
+  });
+  try {
+    let lineBuf = '';
+    const waiters = new Map();
+    memProc.child.stdout.on('data', (chunk) => {
+      lineBuf += chunk.toString('utf8');
+      let nl;
+      while ((nl = lineBuf.indexOf('\n')) !== -1) {
+        const line = lineBuf.slice(0, nl).trim();
+        lineBuf = lineBuf.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (waiters.has(msg.id)) {
+          waiters.get(msg.id)(msg);
+          waiters.delete(msg.id);
+        }
+      }
+    });
+    const callMem = (payload) => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Timeout id=${payload.id} stderr=${memProc.getStderr()}`)), 8000);
+      waiters.set(payload.id, (m) => { clearTimeout(timer); resolve(m); });
+      memProc.child.stdin.write(JSON.stringify(payload) + '\n');
+    });
+    await callMem({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {} } });
+    const rec = await callMem({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'core.record_regression',
+        arguments: { newKnowledge: 'mem-persist-check', checks: [{ kind: 'query-hit', text: 'mem-persist-check', min: 0 }] },
+      },
+    });
+    assert.notEqual(rec.result?.isError, true, JSON.stringify(rec));
+    const recJson = JSON.parse(rec.result.content[0].text);
+    assert.equal(typeof recJson.regressionId, 'string');
+    await new Promise((r) => setTimeout(r, 200));
+    const rep = await callMem({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'core.replay_regression', arguments: { regressionId: recJson.regressionId } },
+    });
+    assert.notEqual(rep.result?.isError, true, JSON.stringify(rep));
+    assert.equal(rep.result.content[0].text.includes(recJson.regressionId), true, ':memory: worker must retain data across idleMs');
+  } finally {
+    await memProc.cleanup();
   }
 });
 
@@ -992,6 +1123,6 @@ test('safe tool naming helpers, LiteMcpServer.getClientVersion(), and --safe-too
     assert.equal(typeof statsPayload, 'object');
   } finally {
     await proc.cleanup();
-    fs.rmSync(tempDbDir, { recursive: true, force: true });
+    fs.rmSync(tempDbDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

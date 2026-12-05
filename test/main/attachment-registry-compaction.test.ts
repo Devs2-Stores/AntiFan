@@ -235,4 +235,31 @@ describe('AttachmentRegistry compaction serialization, retry backoff, and memory
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('caps attachments-v1.jsonl.quarantine-* to 5 newest files without touching invocations quarantine files', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-attach-qcap-'));
+    const invocationsDir = path.join(dir, 'invocations');
+    fs.mkdirSync(invocationsDir, { recursive: true });
+    const base = path.join(dir, 'attachments-v1.jsonl');
+    for (let i = 1; i <= 7; i++) {
+      fs.writeFileSync(`${base}.quarantine-${1000 + i}-aa${i}`, `old-${i}`, 'utf8');
+    }
+    const protectedInvocationQ = path.join(invocationsDir, 'ledger.quarantine-1');
+    fs.writeFileSync(protectedInvocationQ, 'keep-me', 'utf8');
+    fs.writeFileSync(base, '{corrupt-json\n', 'utf8');
+
+    const registry = new AttachmentRegistry(undefined, dir);
+    try {
+      await assert.rejects(() => registry.initialize(), /quarantined/i);
+
+      const kept = fs.readdirSync(dir).filter((n) => n.startsWith('attachments-v1.jsonl.quarantine-'));
+      assert.equal(kept.length, 5, `expected max 5 quarantine files, got ${kept.length}`);
+      assert.equal(kept.includes('attachments-v1.jsonl.quarantine-1001-aa1'), false);
+      assert.equal(kept.includes('attachments-v1.jsonl.quarantine-1002-aa2'), false);
+      assert.equal(fs.existsSync(protectedInvocationQ), true, 'invocations/*.quarantine-* must never be deleted');
+    } finally {
+      registry.dispose();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

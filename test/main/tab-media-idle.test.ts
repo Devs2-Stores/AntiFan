@@ -14,6 +14,7 @@ import {
   type MediaIdleFacts,
 } from '../../src/main/browser/tab-media-idle';
 import { NativeTabHost } from '../../src/main/browser/native-tab-host';
+import { URGENT_HIDDEN_MS } from '../../src/main/browser/memory-pressure-discard';
 
 const idle: MediaIdleFacts = {
   presented: false,
@@ -156,5 +157,87 @@ describe('NativeTabHost pauseIdleMedia / resumeIdleMedia', () => {
     assert.deepEqual(removed, ['css-key-1']);
     assert.deepEqual(scripts, [MEDIA_PAUSE_SCRIPT, MEDIA_RESUME_SCRIPT]);
     assert.equal(host.mediaFrozenTabs.has('tab-1'), false);
+  });
+
+  it('keeps active tab of an unfocused window frozen without self-resuming and allows CSS-only or stale frozen discard', async () => {
+    const { host, removed } = buildHost({ activeTabId: 'tab-1', focused: false });
+    await host.pauseIdleMedia('tab-1');
+    assert.deepEqual(removed, []);
+    assert.deepEqual(host.mediaFrozenTabs.get('tab-1'), ['css-key-1']);
+
+    const fullHost = host as unknown as {
+      sweepIdleMedia: () => Promise<void>;
+      urgentDiscardCandidate: (now: number) => { tabId: string } | null;
+      hibernateTab: (id: string, opts?: { skipIdleCheck?: boolean; idleMs?: number; allowFrozenDiscard?: boolean }) => Promise<boolean>;
+      isTabPlayingMedia: (id: string, tab: unknown, opts?: { ignoreFrozenMedia?: boolean; now?: number }) => boolean;
+      mediaFrozenMeta?: Map<string, { frozenAt: number; hadPlayingMedia: boolean }>;
+      tabs: Map<string, { state: Record<string, unknown>; lastActiveAt: number; view: { webContents: Record<string, unknown> } }>;
+      hibernatingTabIds: Set<string>;
+      unloadVetoedTabIds: Set<string>;
+      shell: { window: Record<string, unknown>; surface: { children: unknown[]; removeChildView: () => void }; shownToUser?: boolean };
+      playingMediaPanes?: Set<string>;
+      resolveEffectiveIdleDiscardConfig?: () => { enabled: boolean; idleMs: number };
+      schedulePersist?: () => void;
+      broadcastState?: () => void;
+    };
+
+    const tab = fullHost.tabs.get('tab-1')!;
+    tab.state = { id: 'tab-1', url: 'https://example.test/video', title: 'Video', isLoading: false, canGoBack: false, canGoForward: false, zoomFactor: 1 };
+    fullHost.shell.shownToUser = false;
+    fullHost.shell.surface = { children: [], removeChildView: () => {} };
+    fullHost.shell.window.isFocused = () => false;
+    fullHost.hibernatingTabIds = new Set();
+    fullHost.unloadVetoedTabIds = new Set();
+    fullHost.playingMediaPanes = new Set(['tab-1:desktop']);
+    fullHost.resolveEffectiveIdleDiscardConfig = () => ({ enabled: true, idleMs: 60_000 });
+    fullHost.schedulePersist = () => {};
+    fullHost.broadcastState = () => {};
+    let closeCount = 0;
+    const destroyedListeners: Array<() => void> = [];
+    (tab.view.webContents as Record<string, unknown>).isCurrentlyAudible = () => false;
+    (tab.view.webContents as Record<string, unknown>).isDevToolsOpened = () => false;
+    (tab.view.webContents as Record<string, unknown>).debugger = { isAttached: () => false };
+    (tab.view.webContents as Record<string, unknown>).close = () => {
+      closeCount += 1;
+      for (const fn of destroyedListeners.splice(0)) fn();
+    };
+    (tab.view.webContents as Record<string, unknown>).once = (ev: string, fn: () => void) => {
+      if (ev === 'destroyed') destroyedListeners.push(fn);
+    };
+
+    await fullHost.sweepIdleMedia();
+    assert.equal(host.mediaFrozenTabs.has('tab-1'), true);
+    assert.deepEqual(removed, []);
+
+    const baseNow = Date.now();
+    const urgentNow = baseNow + URGENT_HIDDEN_MS + 1000;
+    const candidate = fullHost.urgentDiscardCandidate(urgentNow);
+    assert.equal(candidate?.tabId, 'tab-1');
+    assert.equal(fullHost.isTabPlayingMedia('tab-1', tab, { ignoreFrozenMedia: true, now: urgentNow }), false);
+
+    // CSS-only freeze (hadPlayingMedia: false) must allow immediate hibernateTab without 30m wait
+    fullHost.mediaFrozenMeta!.set('tab-1', { frozenAt: baseNow, hadPlayingMedia: false });
+    assert.equal(fullHost.isTabPlayingMedia('tab-1', tab, { now: baseNow }), false);
+
+    // Frozen audio past 30m must allow regular hibernateTab and trigger wc.close()
+    fullHost.mediaFrozenMeta!.set('tab-1', { frozenAt: baseNow - 31 * 60_000, hadPlayingMedia: true });
+    const slept = await fullHost.hibernateTab('tab-1', { skipIdleCheck: true });
+    assert.equal(slept, true);
+    assert.equal(closeCount, 1);
+    assert.equal(host.mediaFrozenTabs.has('tab-1'), false);
+    assert.equal(fullHost.mediaFrozenMeta?.has('tab-1') ?? false, false);
+  });
+
+  it('undoes freeze if active tab switches to that tab during the pause probe', async () => {
+    const rawHost = buildHost({
+      activeTabId: 'other-tab',
+      focused: false,
+      onDuringProbe: () => {
+        (rawHost.host as unknown as { activeTabId: string }).activeTabId = 'tab-1';
+      },
+    });
+    await rawHost.host.pauseIdleMedia('tab-1');
+    assert.deepEqual(rawHost.removed, ['css-key-1']);
+    assert.equal(rawHost.host.mediaFrozenTabs.has('tab-1'), false);
   });
 });

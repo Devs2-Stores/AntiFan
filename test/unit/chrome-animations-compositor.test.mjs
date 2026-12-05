@@ -288,4 +288,22 @@ describe('Chrome Animations — Static Activity & Compositor-Only Contract', () 
     assert.doesNotMatch(source, /animation:\s*antifan_cursor_glow\b/, 'cursor halo must not run infinite glow animation');
     assert.match(source, /@media\s*\(prefers-reduced-motion:\s*reduce\)/, 'agent-browser.ts must honor prefers-reduced-motion');
   });
+
+  it('toolbar.css avoids heavy backdrop-filter blurs (>=12px or saturate) and adds no extra outline rules beyond existing focus-visible', () => {
+    const rawCss = fs.readFileSync(path.join(ROOT, 'src', 'renderer', 'toolbar.css'), 'utf8');
+    const toolbarCss = stripCssComments(rawCss);
+    const backdropMatches = [...toolbarCss.matchAll(/(?:^|[;\s{])(?:-webkit-)?backdrop-filter:\s*([^;]+);/gi)];
+    for (const m of backdropMatches) {
+      const val = m[1] || '';
+      assert.doesNotMatch(val, /saturate\(/i, `heavy saturate backdrop-filter forbidden: ${val}`);
+      const blur = /blur\((\d+(?:\.\d+)?)px\)/i.exec(val);
+      if (blur) {
+        assert.ok(Number(blur[1]) < 12, `backdrop-filter blur must stay < 12px, got ${blur[0]}`);
+      }
+    }
+    const nonNoneOutlines = [...toolbarCss.matchAll(/(?:^|[;\s{])outline\s*:\s*([^;]+);/gi)]
+      .map((m) => (m[1] || '').trim().toLowerCase())
+      .filter((val) => val !== 'none' && val !== '0' && val !== '0px');
+    assert.ok(nonNoneOutlines.length <= 2, `unexpected extra CSS outline rules in toolbar.css: ${nonNoneOutlines.join(' | ')}`);
+  });
 });

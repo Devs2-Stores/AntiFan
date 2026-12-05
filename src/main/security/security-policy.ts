@@ -135,7 +135,7 @@ export function getSecureWebPreferences(partition?: string, options?: { backgrou
     navigateOnDragDrop: false,
     spellcheck: false,
     backgroundThrottling: options?.backgroundThrottling ?? true,
-    autoplayPolicy: 'no-user-gesture-required',
+    autoplayPolicy: 'document-user-activation-required',
     plugins: true,
     webgl: true,
   };

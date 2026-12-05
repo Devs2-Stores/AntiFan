@@ -425,7 +425,11 @@ export class FirstPartyNetworkTracker {
       }
 
       try {
-        await wc.debugger.sendCommand('Network.enable');
+        await wc.debugger.sendCommand('Network.enable', {
+          maxTotalBufferSize: 0,
+          maxResourceBufferSize: 0,
+          maxPostDataSize: 0,
+        });
         this.networkLog.ensureTab(tabId, paneId);
         this.networkLog.markAttached(tabId, paneId);
         if (!this.lastActivityAtByTarget.has(key)) {

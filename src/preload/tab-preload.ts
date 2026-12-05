@@ -313,10 +313,52 @@ window.addEventListener(
     { pattern: /\bHaravan::TemplateError\b/i, name: 'Haravan Template Error' },
   ];
 
+  const SKIP_TEXT_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+  const readBoundedDocumentText = (root: Node | null, maxChars: number): string => {
+    if (!root) return '';
+    if (typeof document.createTreeWalker !== 'function') {
+      return (root.textContent || '').slice(0, maxChars);
+    }
+    const walker = document.createTreeWalker(
+      root,
+      NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+      {
+        acceptNode(node: Node): number {
+          if (node.nodeType === 1) {
+            return SKIP_TEXT_TAGS.has((node as Element).tagName)
+              ? NodeFilter.FILTER_REJECT
+              : NodeFilter.FILTER_SKIP;
+          }
+          return NodeFilter.FILTER_ACCEPT;
+        },
+      },
+    );
+    let out = '';
+    let remaining = maxChars;
+    let current: Node | null;
+      while (remaining > 0 && (current = walker.nextNode())) {
+        const text = current.nodeValue;
+        if (!text) continue;
+        if (out.length > 0 && !/\s$/.test(out) && !/^\s/.test(text)) {
+          out += ' ';
+          remaining -= 1;
+          if (remaining <= 0) break;
+        }
+        if (text.length <= remaining) {
+          out += text;
+          remaining -= text.length;
+        } else {
+          out += text.slice(0, remaining);
+          remaining = 0;
+        }
+      }
+    return out;
+  };
+
   const checkThemeError = () => {
     if (typeof document === 'undefined' || !document.documentElement) return;
     const pageTitle = document.title || '';
-    const bodyText = (document.body ? document.body.innerText || document.body.textContent || '' : '').slice(0, 15000);
+    const bodyText = readBoundedDocumentText(document.body, 15000);
     const combined = `${pageTitle}\n${bodyText}`;
 
     let detected: string | null = null;
@@ -392,6 +434,7 @@ window.addEventListener(
 // 7. Authoritative Client-Side DOM Mutation Tracker for Verification Freshness
 (() => {
   let mutationDebounceTimer: NodeJS.Timeout | null = null;
+  let dirtyWhileHidden = false;
   // First accepted mutation of the debounce window, e.g. `body.page + div#cart.is-open` (a node
   // added under body) or `header.site-header @class`. The host keeps the last few per tab so an
   // INCONCLUSIVE compare can name which element kept the document moving.
@@ -416,10 +459,19 @@ window.addEventListener(
     return text.length > MUTATION_SAMPLE_MAX_CHARS ? text.slice(0, MUTATION_SAMPLE_MAX_CHARS) : text;
   };
   const notifyMutation = (sample: string) => {
+    if (document.visibilityState === 'hidden') {
+      dirtyWhileHidden = true;
+      return;
+    }
     if (pendingSample === null) pendingSample = sample;
     if (mutationDebounceTimer) return;
     mutationDebounceTimer = setTimeout(() => {
       mutationDebounceTimer = null;
+      if (document.visibilityState === 'hidden') {
+        dirtyWhileHidden = true;
+        pendingSample = null;
+        return;
+      }
       const reported = pendingSample;
       pendingSample = null;
       try {
@@ -503,9 +555,19 @@ window.addEventListener(
 
   try {
     const observer = new MutationObserver((mutations) => {
+      if (document.visibilityState === 'hidden') {
+        dirtyWhileHidden = true;
+        return;
+      }
       const first = mutations.find(isMeaningfulMutation);
       if (first) {
         notifyMutation(describeMutation(first));
+      }
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && dirtyWhileHidden) {
+        dirtyWhileHidden = false;
+        notifyMutation('#document');
       }
     });
     // `document` is the only valid target at document start: this preload runs before the parser
@@ -570,7 +632,19 @@ window.addEventListener(
     }
   };
 
+  let captureDirtyWhileHidden = false;
+  let autofillPendingWhileHidden = false;
+
+  const findEmptyVisiblePasswordInputs = (): HTMLInputElement[] =>
+    Array.from(document.querySelectorAll<HTMLInputElement>('input[type="password"]'))
+      .filter((input) => !input.value && input.offsetParent !== null);
+
   const attemptAutofill = (): void => {
+    if (document.visibilityState === 'hidden') {
+      autofillPendingWhileHidden = true;
+      return;
+    }
+    if (findEmptyVisiblePasswordInputs().length !== 1) return;
     void (async () => {
       try {
         // Origin is derived by the main process from the sender frame — the
@@ -579,8 +653,7 @@ window.addEventListener(
           'antifan:password:get-for-origin'
         )) as Array<{ id: string; origin: string; username: string; password: string }>;
         if (!Array.isArray(credentials) || credentials.length === 0) return;
-        const passwordInputs = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="password"]'))
-          .filter((input) => !input.value && input.offsetParent !== null);
+        const passwordInputs = findEmptyVisiblePasswordInputs();
         if (passwordInputs.length !== 1) return;
         const passwordInput = passwordInputs[0];
         const credential = credentials[0];
@@ -599,6 +672,11 @@ window.addEventListener(
   };
 
   const onReady = (): void => {
+    if (document.visibilityState === 'hidden') {
+      captureDirtyWhileHidden = true;
+      autofillPendingWhileHidden = true;
+      return;
+    }
     setupCapture();
     attemptAutofill();
   };
@@ -608,6 +686,11 @@ window.addEventListener(
     onReady();
   }
   window.addEventListener('load', () => {
+    if (document.visibilityState === 'hidden') {
+      captureDirtyWhileHidden = true;
+      autofillPendingWhileHidden = true;
+      return;
+    }
     setupCapture();
     setTimeout(attemptAutofill, 800);
   });
@@ -615,12 +698,32 @@ window.addEventListener(
   // burst schedules one pass instead of walking document.forms per batch.
   let spawnCheckTimer: number | NodeJS.Timeout | null = null;
   const scheduleCaptureSetup = () => {
+    if (document.visibilityState === 'hidden') {
+      captureDirtyWhileHidden = true;
+      autofillPendingWhileHidden = true;
+      return;
+    }
     if (spawnCheckTimer !== null) return;
     spawnCheckTimer = setTimeout(() => {
       spawnCheckTimer = null;
+      if (document.visibilityState === 'hidden') {
+        captureDirtyWhileHidden = true;
+        return;
+      }
       setupCapture();
     }, 400);
   };
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') return;
+    if (captureDirtyWhileHidden) {
+      captureDirtyWhileHidden = false;
+      scheduleCaptureSetup();
+    }
+    if (autofillPendingWhileHidden) {
+      autofillPendingWhileHidden = false;
+      attemptAutofill();
+    }
+  });
   try {
     const spawnObserver = new MutationObserver(() => scheduleCaptureSetup());
     // `document` for the same document-start reason: `documentElement` may not exist yet, and

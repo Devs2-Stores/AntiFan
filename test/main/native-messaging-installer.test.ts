@@ -107,3 +107,26 @@ test('Companion Extension ID: mathematically matches extension/manifest.json RSA
     'chrome-extension://khjcaadjohoclofjkkfblkbfbpmjjedp/',
   ]);
 });
+
+test('writeManifestFile skips unchanged rewrites and module avoids execFileSync', () => {
+  const src = fs.readFileSync(
+    path.join(process.cwd(), 'src', 'main', 'native-messaging', 'manifest-installer.ts'),
+    'utf8',
+  );
+  assert.equal(src.includes('execFileSync'), false, 'manifest-installer must use async execFile instead of execFileSync');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-test-manifest-skip-'));
+  const targetFile = path.join(tmpDir, 'com.antifan.bridge.json');
+  try {
+    const manifest = generateHostManifest('testextensionid1234567890123456');
+    writeManifestFile(manifest, targetFile);
+    const oldTime = new Date(Date.now() - 10_000);
+    fs.utimesSync(targetFile, oldTime, oldTime);
+    const beforeMtime = fs.statSync(targetFile).mtimeMs;
+    writeManifestFile(manifest, targetFile);
+    const afterMtime = fs.statSync(targetFile).mtimeMs;
+    assert.equal(afterMtime, beforeMtime, 'unchanged manifest must not rewrite disk file');
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
+  }
+});

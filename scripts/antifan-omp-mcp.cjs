@@ -841,8 +841,16 @@ function coreWorkerBody() {
     });
   }
   parentPort.on('message', (msg) => {
-    if (!msg || msg.kind === 'prewarm') {
+    if (!msg) return;
+    if (msg.kind === 'prewarm') {
       open();
+      return;
+    }
+    if (msg.kind === 'close') {
+      try { if (core && typeof core.close === 'function') core.close(); } catch {}
+      core = null;
+      try { parentPort.postMessage({ kind: 'closed' }); } catch {}
+      try { parentPort.close(); } catch {}
       return;
     }
     const { id, storeMethod, args } = msg;
@@ -863,14 +871,50 @@ function coreWorkerBody() {
   });
 }
 let coreWorker = null;
+let coreWorkerDbPath = null;
+let coreWorkerIdleTimer = null;
+let coreWorkerClosingPromise = null;
 let coreCallSeq = 0;
 let corePrewarmScheduled = false;
 const corePending = new Map();
 function coreDistEntryPath() {
   return require('node:path').join(__dirname, '..', 'packages', 'super-core', 'dist', 'index.js');
 }
+function isEphemeralMemoryCoreDb(dbPath) {
+  if (typeof dbPath !== 'string') return false;
+  const trimmed = dbPath.trim().toLowerCase();
+  return trimmed === ':memory:' || /(?:^|[?&])mode=memory(?:&|$)/.test(trimmed);
+}
+function resolveCoreWorkerIdleMs() {
+  const raw = process.env.ANTIFAN_CORE_WORKER_IDLE_MS;
+  if (typeof raw !== 'string' || !raw.trim()) return 180_000;
+  const parsed = Number(raw.trim());
+  if (parsed === 0) return 0;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 180_000;
+}
+function clearCoreWorkerIdleTimer() {
+  if (!coreWorkerIdleTimer) return;
+  clearTimeout(coreWorkerIdleTimer);
+  coreWorkerIdleTimer = null;
+}
+function armCoreWorkerIdleTimer(targetWorker) {
+  clearCoreWorkerIdleTimer();
+  const idleMs = resolveCoreWorkerIdleMs();
+  if (idleMs <= 0 || corePending.size > 0 || coreWorker !== targetWorker || isEphemeralMemoryCoreDb(coreWorkerDbPath)) {
+    return;
+  }
+  coreWorkerIdleTimer = setTimeout(() => {
+    coreWorkerIdleTimer = null;
+    if (coreWorker === targetWorker && corePending.size === 0 && typeof targetWorker.__closeGracefully === 'function') {
+      targetWorker.__closeGracefully();
+    }
+  }, idleMs);
+  if (typeof coreWorkerIdleTimer.unref === 'function') coreWorkerIdleTimer.unref();
+}
 function shouldPrewarmCoreWorker() {
-  if (process.env.ANTIFAN_CORE_INLINE === '1' || process.env.ANTIFAN_DISABLE_CORE_PREWARM === '1') return false;
+  if (process.env.ANTIFAN_CORE_INLINE === '1') return false;
+  const optIn = process.env.ANTIFAN_CORE_PREWARM === '1' || process.env.ANTIFAN_DISABLE_CORE_PREWARM === '0';
+  if (!optIn) return false;
   if (!fs.existsSync(coreDistEntryPath())) return false;
   const explicitDb = typeof process.env.SUPER_CORE_DB === 'string' && process.env.SUPER_CORE_DB.trim();
   if (explicitDb) return true;
@@ -895,39 +939,100 @@ function failCorePending(error) {
 function ensureCoreWorker(options = {}) {
   if (coreWorker) return coreWorker;
   const { Worker } = require('node:worker_threads');
+  const dbPath = coreDbPath();
   const worker = new Worker(`(${coreWorkerBody.toString()})()`, {
     eval: true,
     workerData: {
-      dbPath: coreDbPath(),
+      dbPath,
       distEntry: coreDistEntryPath(),
       prewarm: Boolean(options && options.prewarm),
     },
   });
+  let intentionalClose = false;
+  let forceTerminateTimer = null;
+  let settleClosePromise = null;
+  worker.__closeGracefully = () => {
+    if (intentionalClose) return;
+    intentionalClose = true;
+    clearCoreWorkerIdleTimer();
+    const closing = new Promise((resolve) => {
+      settleClosePromise = resolve;
+    });
+    coreWorkerClosingPromise = closing;
+    if (coreWorker === worker) {
+      coreWorker = null;
+      coreWorkerDbPath = null;
+    }
+    try {
+      worker.postMessage({ kind: 'close' });
+    } catch {
+      if (settleClosePromise) { settleClosePromise(); settleClosePromise = null; }
+      if (coreWorkerClosingPromise === closing) coreWorkerClosingPromise = null;
+    }
+    forceTerminateTimer = setTimeout(() => {
+      try { worker.terminate().catch(() => {}); } catch {}
+      if (settleClosePromise) { settleClosePromise(); settleClosePromise = null; }
+      if (coreWorkerClosingPromise === closing) coreWorkerClosingPromise = null;
+    }, 1500);
+    if (typeof forceTerminateTimer.unref === 'function') forceTerminateTimer.unref();
+  };
   // Referenced only while a call is in flight, so an idle worker never keeps the process alive.
   worker.unref();
   worker.on('message', (reply) => {
+    if (reply && reply.kind === 'closed') return;
     const waiting = corePending.get(reply.id);
     if (!waiting) return;
     corePending.delete(reply.id);
-    if (corePending.size === 0) worker.unref();
+    if (corePending.size === 0) {
+      worker.unref();
+      armCoreWorkerIdleTimer(worker);
+    }
     waiting.resolve(reply);
   });
   const lost = (cause) => {
-    if (coreWorker === worker) coreWorker = null;
+    if (forceTerminateTimer) {
+      clearTimeout(forceTerminateTimer);
+      forceTerminateTimer = null;
+    }
+    if (settleClosePromise) {
+      settleClosePromise();
+      settleClosePromise = null;
+    }
+    if (intentionalClose) {
+      coreWorkerClosingPromise = null;
+      if (coreWorker === worker) {
+        coreWorker = null;
+        coreWorkerDbPath = null;
+      }
+      return;
+    }
+    if (coreWorker === worker) {
+      clearCoreWorkerIdleTimer();
+      coreWorker = null;
+      coreWorkerDbPath = null;
+    }
     failCorePending(new Error(JSON.stringify({ code: 'CORE_WORKER_LOST', message: `Super Core worker ended before answering: ${cause}` })));
   };
   worker.on('error', (err) => lost(err && err.message ? err.message : String(err)));
   worker.on('exit', (exitCode) => lost(`exit code ${exitCode}`));
   coreWorker = worker;
+  coreWorkerDbPath = dbPath;
+  if (options && options.prewarm) {
+    armCoreWorkerIdleTimer(worker);
+  }
   return worker;
 }
 // One store call, answered as {status: 'unavailable' | 'no-method' | 'ok' | 'error', ...}.
-function callCoreStore(storeMethod, args) {
+async function callCoreStore(storeMethod, args) {
   if (process.env.ANTIFAN_CORE_INLINE === '1') {
     const core = getCore();
-    if (!core) return Promise.resolve({ status: 'unavailable' });
-    if (typeof core[storeMethod] !== 'function') return Promise.resolve({ status: 'no-method' });
-    return Promise.resolve().then(() => ({ status: 'ok', value: core[storeMethod](...args) }));
+    if (!core) return { status: 'unavailable' };
+    if (typeof core[storeMethod] !== 'function') return { status: 'no-method' };
+    return { status: 'ok', value: core[storeMethod](...args) };
+  }
+  clearCoreWorkerIdleTimer();
+  if (!coreWorker && coreWorkerClosingPromise) {
+    try { await coreWorkerClosingPromise; } catch {}
   }
   const worker = ensureCoreWorker();
   return new Promise((resolve, reject) => {
@@ -5821,6 +5926,12 @@ module.exports = {
   stopDispatchPing,
   shouldPrewarmCoreWorker,
   schedulePrewarmCoreWorker,
+  isEphemeralMemoryCoreDb,
+  getCoreWorkerStateForTesting: () => ({
+    alive: Boolean(coreWorker),
+    pending: corePending.size,
+    idleTimerArmed: Boolean(coreWorkerIdleTimer),
+  }),
   resolveP0IdentityMode,
   resolveSessionGrant,
   resolveSessionGrantInfo,
@@ -6120,9 +6231,17 @@ function shutdown() {
     backgroundFallbackTimer = null;
   }
   stopHeartbeat();
+  clearCoreWorkerIdleTimer();
+  if (corePending.size > 0) {
+    failCorePending(new Error(JSON.stringify({ code: 'SHUTDOWN', message: 'MCP server shutting down' })));
+  }
   if (coreWorker) {
-    try { void coreWorker.terminate(); } catch {}
+    try {
+      if (typeof coreWorker.__closeGracefully === 'function') coreWorker.__closeGracefully();
+      else void coreWorker.terminate();
+    } catch {}
     coreWorker = null;
+    coreWorkerDbPath = null;
   }
   if (dispatchWs) {
     try { dispatchWs.close(); } catch {}

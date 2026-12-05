@@ -106,4 +106,47 @@ describe('ChromeProfileSyncManager Invariants', () => {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it('serves stale-while-revalidate on expired TTL and refreshes asynchronously when mtimeMs changes', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-chrome-swr-'));
+    const manager = ChromeProfileSyncManager.getInstance();
+    const origPath = (manager as any).chromeUserDataPath;
+    try {
+      const localStatePath = path.join(tempDir, 'Local State');
+      fs.writeFileSync(localStatePath, JSON.stringify({ profile: { info_cache: { Default: { name: 'Initial' } } } }), 'utf8');
+      (manager as any).chromeUserDataPath = tempDir;
+      manager.invalidateCache();
+
+      const first = manager.getAvailableProfiles(true);
+      assert.strictEqual(first[0]?.name, 'Initial');
+
+      fs.writeFileSync(localStatePath, JSON.stringify({ profile: { info_cache: { Default: { name: 'Updated' } } } }), 'utf8');
+      const future = new Date(Date.now() + 5000);
+      fs.utimesSync(localStatePath, future, future);
+      (manager as any).cacheTimestamp = 0;
+
+      // Expired TTL returns stale cache immediately without blocking main thread, triggering async refresh on its own
+      const stale = manager.getAvailableProfiles(false);
+      assert.strictEqual(stale[0]?.name, 'Initial');
+      const inFlight = (manager as any).inFlightProfileRefresh;
+      assert.ok(inFlight, 'expired TTL must trigger inFlightProfileRefresh automatically');
+      await inFlight;
+      const updated = manager.getAvailableProfiles(false);
+      assert.strictEqual(updated[0]?.name, 'Updated');
+
+      // Invalidate mid-flight must not overwrite cache with stale refresh result
+      fs.writeFileSync(localStatePath, JSON.stringify({ profile: { info_cache: { Default: { name: 'StaleMidFlight' } } } }), 'utf8');
+      const future2 = new Date(Date.now() + 10000);
+      fs.utimesSync(localStatePath, future2, future2);
+      (manager as any).cacheTimestamp = 0;
+      manager.getAvailableProfiles(false);
+      manager.invalidateCache();
+      await (manager as any).inFlightProfileRefresh;
+      assert.strictEqual((manager as any).cachedProfiles, null, 'invalidateCache mid-flight must prevent stale overwrite');
+    } finally {
+      manager.invalidateCache();
+      (manager as any).chromeUserDataPath = origPath;
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

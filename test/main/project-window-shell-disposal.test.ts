@@ -346,4 +346,31 @@ describe('project window shell — own-content disposal audit', () => {
       assert.equal(view.contents.isDestroyed(), false, `${role} contents was disposed by a close that was vetoed`);
     }
   });
+
+  it('deduplicates setFrameBackdropVisible transitions and still recognizes all 3 chrome surfaces', () => {
+    const fixture = createShell();
+    let visCalls = 0;
+    let lastVisible: boolean | undefined;
+    (fixture.backdrop as unknown as { setVisible?: (v: boolean) => void }).setVisible = (v: boolean) => {
+      visCalls += 1;
+      lastVisible = v;
+    };
+
+    fixture.shell.setFrameBackdropVisible(false);
+    fixture.shell.setFrameBackdropVisible(false);
+    assert.equal(visCalls, 1);
+    assert.equal(lastVisible, false);
+
+    fixture.shell.setFrameBackdropVisible(true);
+    assert.equal(visCalls, 2);
+    assert.equal(lastVisible, true);
+
+    (fixture.toolbar.contents as unknown as { getURL?: () => string }).getURL = () => 'file:///E:/Work/apps/AntiFan/.compiled/src/renderer/toolbar.html';
+    (fixture.sidebar.contents as unknown as { getURL?: () => string }).getURL = () => 'file:///E:/Work/apps/AntiFan/.compiled/src/renderer/standalone.html';
+    (fixture.backdrop.contents as unknown as { getURL?: () => string }).getURL = () => 'file:///E:/Work/apps/AntiFan/.compiled/src/renderer/frame-backdrop.html';
+    assert.equal(fixture.shell.chromeSurfaceFor(fixture.toolbar.contents.id), 'toolbar');
+    assert.equal(fixture.shell.chromeSurfaceFor(fixture.sidebar.contents.id), 'sidebar');
+    assert.equal(fixture.shell.chromeSurfaceFor(fixture.backdrop.contents.id), 'frameBackdrop');
+    assert.equal(fixture.shell.chromeSurfaceFor(999999), undefined);
+  });
 });

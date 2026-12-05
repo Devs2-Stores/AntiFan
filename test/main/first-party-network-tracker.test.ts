@@ -126,8 +126,13 @@ describe('FirstPartyNetworkTracker & Settle Gate Invariants', () => {
       debugger: {
         isAttached: () => false,
         attach: (_ver: string) => {},
-        sendCommand: async (cmd: string) => {
+        sendCommand: async (cmd: string, params?: Record<string, unknown>) => {
           assert.equal(cmd, 'Network.enable');
+          assert.deepEqual(params, {
+            maxTotalBufferSize: 0,
+            maxResourceBufferSize: 0,
+            maxPostDataSize: 0,
+          });
         },
         on: (ev: string, listener: any) => {
           if (ev === 'message') messageListeners.push(listener);

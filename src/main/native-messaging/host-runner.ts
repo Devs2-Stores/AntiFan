@@ -5,6 +5,51 @@ import { LocalIpcClient } from './local-ipc-client';
 import { StorageLocations } from '../config/storage-locations';
 
 const MAX_LOG_BYTES = 2 * 1024 * 1024; // 2 MB
+const MAX_LOG_LINE_CHARS = 2048;
+const SENSITIVE_KEY_RE = /^(?:upserted|removed|value)$|token|secret|nonce|password|cookie|authorization|credential|api[_-]?key|private[_-]?key|access[_-]?key/i;
+const INLINE_SECRET_RE = /(Bearer\s+)[A-Za-z0-9._~+/=-]+|((?:token|grantToken|secret|nonce|password|authorization|cookie|api[_-]?key|private[_-]?key|access[_-]?key)["']?\s*[:=]\s*(?:Bearer\s+)?)(?:"[^"]*"|'[^']*'|[^\s"',}]+)/gi;
+
+function redactInlineSecrets(text: string): string {
+  return text.replace(INLINE_SECRET_RE, (_m, bearerPrefix?: string, kvPrefix?: string) =>
+    bearerPrefix ? `${bearerPrefix}[REDACTED]` : `${kvPrefix || ''}[REDACTED]`,
+  );
+}
+
+export function redactForLog(value: unknown, depth = 0, seen = new WeakSet<object>()): unknown {
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'string') return redactInlineSecrets(value);
+  if (typeof value !== 'object') return value;
+  if (Buffer.isBuffer(value) || ArrayBuffer.isView(value)) return '[REDACTED_BINARY]';
+  if (depth >= 6) return '[MAX_DEPTH]';
+  if (seen.has(value)) return '[CIRCULAR]';
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.slice(0, 20).map((item) => redactForLog(item, depth + 1, seen));
+    }
+    const out: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+      if (SENSITIVE_KEY_RE.test(key)) {
+        out[key] = Array.isArray(val) ? `[REDACTED_ARRAY len=${val.length}]` : '[REDACTED]';
+      } else {
+        out[key] = redactForLog(val, depth + 1, seen);
+      }
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+export function sanitizeLogPayload(value: unknown, maxChars = MAX_LOG_LINE_CHARS): string {
+  try {
+    const text = typeof value === 'string' ? redactInlineSecrets(value) : JSON.stringify(redactForLog(value));
+    if (!text) return '';
+    return text.length > maxChars ? `${text.slice(0, maxChars)}...[truncated]` : text;
+  } catch {
+    return '[UNSERIALIZABLE]';
+  }
+}
 
 /**
  * Resolve the runtime directory that holds `bridge-auth.json`.
@@ -87,10 +132,18 @@ function setupDiagnosticLogging(): (msg: string) => void {
       }
       logFile = path.join(logDir, 'native-host.log');
       logFileOld = path.join(logDir, 'native-host.log.1');
+      if (fs.existsSync(logFileOld)) {
+        try {
+          if (fs.statSync(logFileOld).size > MAX_LOG_BYTES * 2) fs.unlinkSync(logFileOld);
+        } catch {}
+      }
       if (fs.existsSync(logFile)) {
         currentBytes = fs.statSync(logFile).size;
       }
       openLogFd();
+      if (currentBytes > MAX_LOG_BYTES) {
+        rotateIfNeeded(0);
+      }
     } catch {
       logFile = null;
       logFileOld = null;
@@ -150,7 +203,7 @@ export async function main(): Promise<void> {
   log('Starting AntiFan Native Messaging Host runner...');
 
   process.on('uncaughtException', (err) => {
-    log(`Uncaught Exception: ${err.stack || err.message}`);
+    log(`Uncaught Exception: ${sanitizeLogPayload(err.stack || err.message)}`);
     // Do not write unformatted text to stdout; write framed error
     try {
       const errBuf = encodeNativeMessage({
@@ -171,18 +224,18 @@ export async function main(): Promise<void> {
   let isExiting = false;
 
   decoder.on('data', async (message: any) => {
-    log(`Received message from Chromium: ${JSON.stringify(message)}`);
+    log(`Received message from Chromium: ${sanitizeLogPayload(message)}`);
 
     try {
       // Forward framed message to AntiFan Desktop via Local IPC
       const response = await ipcClient.send(message);
-      log(`Received response from Desktop IPC: ${JSON.stringify(response)}`);
+      log(`Received response from Desktop IPC: ${sanitizeLogPayload(response)}`);
       const outBuf = encodeNativeMessage(response);
       process.stdout.write(outBuf);
     } catch (err) {
       if (isExiting) return;
       isExiting = true;
-      log(`IPC forwarding error: ${(err as Error).message}`);
+      log(`IPC forwarding error: ${sanitizeLogPayload((err as Error).message)}`);
       let errBuf: Buffer | null = null;
       try {
         errBuf = encodeNativeMessage({
@@ -210,7 +263,7 @@ export async function main(): Promise<void> {
   });
 
   decoder.on('error', (err) => {
-    log(`Framing decoder error: ${err.message}`);
+    log(`Framing decoder error: ${sanitizeLogPayload(err.message)}`);
     try {
       const errBuf = encodeNativeMessage({
         status: 'ERROR',

@@ -632,11 +632,41 @@ export class AttachmentRegistry {
     this.connectionIndex.clear();
     this.invocationNonces.clear();
     this.lastPersistedAtMs.clear();
-    const quarantinePath = `${filePath}.quarantine-${Date.now()}`;
+    const quarantinePath = `${filePath}.quarantine-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
     try {
       await fs.promises.rename(filePath, quarantinePath);
     } catch {}
+    try {
+      await this.pruneExcessAttachmentQuarantines(filePath);
+    } catch {}
     throw new CapabilityError('DURABILITY_FAILED', `Attachment registry file ${filePath} is corrupted and quarantined. Startup halted.`);
+  }
+
+  private async pruneExcessAttachmentQuarantines(filePath: string): Promise<void> {
+    const MAX_ATTACHMENT_QUARANTINE_FILES = 5;
+    const dir = path.dirname(filePath);
+    const prefix = `${path.basename(filePath)}.quarantine-`;
+    const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    const candidates: Array<{ fullPath: string; ts: number }> = [];
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.startsWith(prefix)) continue;
+      const fullPath = path.join(dir, entry.name);
+      const parsedTs = parseInt(entry.name.slice(prefix.length), 10);
+      let ts = Number.isFinite(parsedTs) && parsedTs > 0 ? parsedTs : 0;
+      if (ts === 0) {
+        try {
+          ts = (await fs.promises.stat(fullPath)).mtimeMs;
+        } catch {}
+      }
+      candidates.push({ fullPath, ts });
+    }
+    if (candidates.length <= MAX_ATTACHMENT_QUARANTINE_FILES) return;
+    candidates.sort((a, b) => b.ts - a.ts);
+    for (const stale of candidates.slice(MAX_ATTACHMENT_QUARANTINE_FILES)) {
+      try {
+        await fs.promises.unlink(stale.fullPath);
+      } catch {}
+    }
   }
   private async compactAttachmentsUnlocked(): Promise<void> {
     if (!this.dataRoot || this.isQuarantined) return;

@@ -99,4 +99,13 @@ describe('stepCommitPressure', () => {
   it('does not count a sample exactly at the alarm line as low', () => {
     assert.deepEqual(run([COMMIT_ALARM_HEADROOM_BYTES, COMMIT_ALARM_HEADROOM_BYTES]), [null, null]);
   });
+
+  it('uses async fs.promises.statfs instead of fs.statfsSync', () => {
+    const src = require('node:fs').readFileSync(
+      require('node:path').join(process.cwd(), 'src', 'main', 'diagnostics', 'commit-pressure.ts'),
+      'utf8',
+    );
+    assert.equal(src.includes('statfsSync'), false, 'commit-pressure must not call fs.statfsSync');
+    assert.equal(src.includes('fs.promises.statfs'), true);
+  });
 });

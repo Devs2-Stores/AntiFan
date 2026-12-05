@@ -27,10 +27,15 @@ export class ReceiptStore {
   private load(): void {
     if (!fs.existsSync(this.options.filePath)) return;
     const raw = fs.readFileSync(this.options.filePath, 'utf8');
-    if (raw.split(/\r?\n/).filter(Boolean).some((line) => Buffer.byteLength(line, 'utf8') + 1 > this.maxReceiptBytes)) {
-      throw new Error(`Receipt store record exceeds ${this.maxReceiptBytes} byte persistence limit`);
+    const lines = raw.split(/\r?\n/);
+    for (const line of lines) {
+      if (!line) continue;
+      if (Buffer.byteLength(line, 'utf8') + 1 > this.maxReceiptBytes) {
+        throw new Error(`Receipt store record exceeds ${this.maxReceiptBytes} byte persistence limit`);
+      }
     }
-    for (const line of raw.split(/\r?\n/).filter(Boolean)) {
+    for (const line of lines) {
+      if (!line) continue;
       const receipt = JSON.parse(line) as AuthoritativeReceipt;
       if (receipt.formatVersion !== 1 || !receipt.id || !receipt.binding) throw new Error('Invalid receipt store record');
       this.records.set(receipt.id, receipt);

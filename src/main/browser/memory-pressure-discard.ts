@@ -11,9 +11,14 @@
 export type SystemMemoryLevel = 'none' | 'moderate' | 'critical';
 
 /** A page must have been out of sight this long before memory pressure may free it. */
-export const URGENT_HIDDEN_MS = 10 * 60_000;
+export const URGENT_HIDDEN_MS = 2 * 60_000;
 /** Memory is read this often; at most one page is freed per read. */
 export const MEMORY_PRESSURE_SAMPLE_MS = 10_000;
+
+export const WIN32_SOFT_HEADROOM_MIN_TOTAL_KB = 12 * 1024 * 1024; // 12 GiB
+export const WIN32_SOFT_HEADROOM_ALARM_FREE_KB = 1536 * 1024;     // 1536 MiB
+export const WIN32_SOFT_HEADROOM_CLEAR_FREE_KB = 2048 * 1024;     // 2048 MiB (hysteresis)
+export const WIN32_SOFT_HEADROOM_STREAK = 2;
 
 /**
  * Available physical memory thresholds in KiB, from Chromium's threshold evaluator: Windows
@@ -85,6 +90,51 @@ export interface UrgentDiscardSources {
 /** True when memory is short enough that a hidden page must be freed. */
 export function isUrgentMemoryPressure(level: SystemMemoryLevel, commitAlarmed: boolean): boolean {
   return level === 'critical' || commitAlarmed;
+}
+
+/**
+ * Proactive Windows physical-headroom alarm on >=12 GiB hosts: arms after two consecutive samples
+ * at or below 1536 MiB free, and clears only once free memory rises above 2048 MiB.
+ */
+export function createSoftPhysicalHeadroomAlarm(
+  platform: NodeJS.Platform = process.platform,
+  read: () => MemoryInfo = () => process.getSystemMemoryInfo(),
+): () => boolean {
+  let lowStreak = 0;
+  let alarmed = false;
+  return () => {
+    if (platform !== 'win32') return false;
+    try {
+      const info = read();
+      const total = info.total;
+      const free = info.free;
+      if (typeof total !== 'number' || !Number.isFinite(total) || total < WIN32_SOFT_HEADROOM_MIN_TOTAL_KB) {
+        lowStreak = 0;
+        alarmed = false;
+        return false;
+      }
+      if (typeof free !== 'number' || !Number.isFinite(free) || free < 0) return alarmed;
+      if (alarmed) {
+        if (free > WIN32_SOFT_HEADROOM_CLEAR_FREE_KB) {
+          alarmed = false;
+          lowStreak = 0;
+        }
+        return alarmed;
+      }
+      if (free <= WIN32_SOFT_HEADROOM_ALARM_FREE_KB) {
+        lowStreak += 1;
+        if (lowStreak >= WIN32_SOFT_HEADROOM_STREAK) {
+          alarmed = true;
+          lowStreak = 0;
+        }
+      } else {
+        lowStreak = 0;
+      }
+      return alarmed;
+    } catch {
+      return false;
+    }
+  };
 }
 
 /** Owns no timer: `sample` runs on the caller's tick and frees at most one page per call. */

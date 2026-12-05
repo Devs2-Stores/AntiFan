@@ -11,7 +11,7 @@ import * as assert from 'node:assert';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { isDeadPartitionName, pruneDeadStores } from '../../src/main/browser/dead-store-cleaner';
+import { isDeadPartitionName, pruneDeadStores, pruneDeadStoresAsync } from '../../src/main/browser/dead-store-cleaner';
 
 const LEGACY_CAPSULE = 'capsule-capsule-4f9c1b2e-77aa-4c6f-9d10-8b2c5e0a1f33';
 const REPREFIXED_COPY = 'profile-capsule-9a1d0c33-1111-4222-8333-444455556666';
@@ -165,5 +165,41 @@ describe('pruneDeadStores', () => {
     assert.deepStrictEqual(report.deletedPartitions, []);
     assert.deepStrictEqual(report.deletedFiles, []);
     assert.deepStrictEqual(report.errors, []);
+  });
+
+  it('emits onPlanned before deleting files in single-pass sync and async cleaners', async () => {
+    const dead = path.join(profileDir, 'Partitions', 'capsule-capsule-11111111-1111-4111-8111-111111111111');
+    writeFile(path.join(dead, 'Cookies'), 'abc');
+
+    let syncExistsDuringPlanned = false;
+    const syncApplied = pruneDeadStores({
+      profileDir,
+      configDir,
+      livePartitions: [],
+      onPlanned: (plan) => {
+        assert.strictEqual(plan.dryRun, true);
+        assert.deepStrictEqual(plan.deletedPartitions, ['capsule-capsule-11111111-1111-4111-8111-111111111111']);
+        syncExistsDuringPlanned = fs.existsSync(dead);
+      },
+    });
+    assert.strictEqual(syncExistsDuringPlanned, true);
+    assert.strictEqual(syncApplied.dryRun, false);
+    assert.strictEqual(fs.existsSync(dead), false);
+
+    const dead2 = path.join(profileDir, 'Partitions', 'profile-capsule-22222222-2222-4222-8222-222222222222');
+    writeFile(path.join(dead2, 'Cookies'), 'def');
+    let asyncExistsDuringPlanned = false;
+    const asyncApplied = await pruneDeadStoresAsync({
+      profileDir,
+      configDir,
+      livePartitions: [],
+      onPlanned: (plan) => {
+        assert.strictEqual(plan.dryRun, true);
+        asyncExistsDuringPlanned = fs.existsSync(dead2);
+      },
+    });
+    assert.strictEqual(asyncExistsDuringPlanned, true);
+    assert.strictEqual(asyncApplied.dryRun, false);
+    assert.strictEqual(fs.existsSync(dead2), false);
   });
 });

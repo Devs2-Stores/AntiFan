@@ -891,9 +891,7 @@ body.af-no-animations *::after {
   position: absolute;
   top: calc(100% + 6px);
   right: 0;
-  background: rgba(18, 18, 24, 0.96);
-  backdrop-filter: blur(20px) saturate(180%);
-  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  background: rgba(18, 18, 24, 0.98);
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 10px;
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.75), 0 0 1px rgba(255, 255, 255, 0.2);
@@ -1522,7 +1520,6 @@ body.af-no-animations *::after {
   flex-direction: column;
   padding: 4px 0;
   min-width: 210px;
-  backdrop-filter: blur(12px);
   animation: contextMenuFadeIn 0.1s ease-out;
 }
 
@@ -1971,9 +1968,9 @@ body.af-no-animations *::after {
   left: 0;
   width: 100vw;
   height: 100vh;
-  background: rgba(8, 12, 20, 0.82);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  background: rgba(8, 12, 20, 0.90);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
   z-index: 2147483647;
   display: flex;
   align-items: center;
@@ -2867,8 +2864,8 @@ body.af-no-animations *::after {
   position: fixed;
   inset: 0;
   z-index: 2147483647;
-  background: rgba(0, 0, 0, 0.75);
-  backdrop-filter: blur(8px);
+  background: rgba(0, 0, 0, 0.84);
+  backdrop-filter: blur(3px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -3925,9 +3922,9 @@ body.af-no-animations *::after {
   align-items: flex-start;
   justify-content: center;
   padding: 56px 16px 16px;
-  background: rgba(8, 12, 20, 0.72);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  background: rgba(8, 12, 20, 0.86);
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
 }
 
 .tab-search-modal {

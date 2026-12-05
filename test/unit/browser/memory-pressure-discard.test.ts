@@ -2,6 +2,10 @@ import { describe, it } from 'node:test';
 import * as assert from 'node:assert/strict';
 import {
   URGENT_HIDDEN_MS,
+  WIN32_SOFT_HEADROOM_MIN_TOTAL_KB,
+  WIN32_SOFT_HEADROOM_ALARM_FREE_KB,
+  WIN32_SOFT_HEADROOM_CLEAR_FREE_KB,
+  createSoftPhysicalHeadroomAlarm,
   createUrgentDiscard,
   readSystemMemoryLevel,
   type UrgentDiscardCandidate,
@@ -107,5 +111,27 @@ describe('createUrgentDiscard', () => {
     await first;
     await discard.sample();
     assert.deepEqual(calls, ['slow', 'slow'], 'the next sample runs once the first settled');
+  });
+});
+
+describe('createSoftPhysicalHeadroomAlarm', () => {
+  it('uses 2-minute urgent hidden floor and 1536/2048 MiB hysteresis on >=12 GiB Windows hosts', () => {
+    assert.equal(URGENT_HIDDEN_MS, 2 * 60_000);
+    let free = WIN32_SOFT_HEADROOM_ALARM_FREE_KB;
+    const total = WIN32_SOFT_HEADROOM_MIN_TOTAL_KB;
+    const alarm = createSoftPhysicalHeadroomAlarm('win32', () => ({ total, free }));
+
+    assert.equal(alarm(), false, 'first low sample arms streak without triggering yet');
+    assert.equal(alarm(), true, 'second consecutive low sample triggers alarm');
+    free = WIN32_SOFT_HEADROOM_CLEAR_FREE_KB;
+    assert.equal(alarm(), true, 'stays armed until free exceeds hysteresis ceiling');
+    free = WIN32_SOFT_HEADROOM_CLEAR_FREE_KB + 1024;
+    assert.equal(alarm(), false, 'clears once free exceeds ceiling');
+  });
+
+  it('ignores non-win32 platforms, <12 GiB machines, and throwing readers', () => {
+    assert.equal(createSoftPhysicalHeadroomAlarm('darwin', () => ({ total: 16 * 1024 * MIB, free: 512 * MIB }))(), false);
+    assert.equal(createSoftPhysicalHeadroomAlarm('win32', () => ({ total: 8 * 1024 * MIB, free: 512 * MIB }))(), false);
+    assert.equal(createSoftPhysicalHeadroomAlarm('win32', () => { throw new Error('boom'); })(), false);
   });
 });

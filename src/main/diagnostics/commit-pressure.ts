@@ -162,22 +162,14 @@ function readPagingFiles(): Promise<string> {
   return promise;
 }
 
-function volumeBytes(drive: string): number {
-  const stat = fs.statfsSync(`${systemDriveOf(drive)}:\\`);
-  return stat.blocks * stat.bsize;
-}
-
-function volumeFreeBytes(drive: string): number {
-  const stat = fs.statfsSync(`${systemDriveOf(drive)}:\\`);
-  return stat.bavail * stat.bsize;
-}
-
 /** Starts sampling; returns a stop function. A no-op off Windows, where swap is not commit. */
 export function startCommitPressureWatch(options: CommitPressureWatchOptions): () => void {
   if (process.platform !== 'win32') return () => {};
   let timer: NodeJS.Timeout | null = null;
   let stopped = false;
+  let inFlight = false;
   let state = INITIAL_COMMIT_PRESSURE;
+  const totalByDrive = new Map<string, number>();
 
   void readPagingFiles().then((output) => {
     if (stopped) return;
@@ -188,13 +180,28 @@ export function startCommitPressureWatch(options: CommitPressureWatchOptions): (
       options.onUnavailable(`PagingFiles not understood: ${JSON.stringify(output.trim().slice(-200))}`);
       return;
     }
-    const sample = (): void => {
+    const uniqueDrives = [...new Set(specs.map((s) => systemDriveOf(s.drive)))];
+    const sample = async (): Promise<void> => {
+      if (stopped || inFlight) return;
+      inFlight = true;
       try {
         const info = options.readMemory();
         if (typeof info.swapTotal !== 'number' || typeof info.swapFree !== 'number') return;
+        const freeByDrive = new Map<string, number>();
+        await Promise.all(uniqueDrives.map(async (drive) => {
+          const stat = await fs.promises.statfs(`${drive}:\\`);
+          if (!totalByDrive.has(drive)) totalByDrive.set(drive, stat.blocks * stat.bsize);
+          freeByDrive.set(drive, stat.bavail * stat.bsize);
+        }));
+        if (stopped) return;
         const limitBytes = info.swapTotal * 1024;
         const chargeBytes = (info.swapTotal - info.swapFree) * 1024;
-        const maxLimitBytes = reachableCommitBytes(limitBytes, maxCommitBytes(info.total * 1024, specs, volumeBytes), specs, volumeFreeBytes);
+        const maxLimitBytes = reachableCommitBytes(
+          limitBytes,
+          maxCommitBytes(info.total * 1024, specs, (d) => totalByDrive.get(systemDriveOf(d)) ?? 0),
+          specs,
+          (d) => freeByDrive.get(systemDriveOf(d)) ?? 0,
+        );
         const reading: CommitReading = { chargeBytes, limitBytes, maxLimitBytes, headroomBytes: maxLimitBytes - chargeBytes };
         const step = stepCommitPressure(state, reading.headroomBytes);
         state = step.state;
@@ -209,11 +216,13 @@ export function startCommitPressureWatch(options: CommitPressureWatchOptions): (
       } catch (err) {
         options.onUnavailable(String(err));
         stop();
+      } finally {
+        inFlight = false;
       }
     };
-    sample();
+    void sample();
     if (stopped) return;
-    timer = setInterval(sample, COMMIT_SAMPLE_INTERVAL_MS);
+    timer = setInterval(() => { void sample(); }, COMMIT_SAMPLE_INTERVAL_MS);
     timer.unref?.();
   }, (err) => options.onUnavailable(`reg query PagingFiles failed: ${String(err)}`));
 

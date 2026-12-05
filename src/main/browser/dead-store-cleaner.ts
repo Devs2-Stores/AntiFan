@@ -83,6 +83,8 @@ export interface DeadStoreCleanupOptions {
    */
   livePartitions: Iterable<string>;
   dryRun?: boolean;
+  /** Optional 1-pass hook fired with the `dryRun: true` plan before any byte is removed. */
+  onPlanned?: (plan: CleanupReport) => void;
 }
 
 export function isDeadPartitionName(name: string): boolean {
@@ -93,10 +95,11 @@ export function isDeadPartitionName(name: string): boolean {
 function directorySize(target: string): number {
   let stats: fs.Stats;
   try {
-    stats = fs.statSync(target);
+    stats = fs.lstatSync(target);
   } catch {
     return 0;
   }
+  if (stats.isSymbolicLink()) return 0;
   if (stats.isFile()) return stats.size;
   let total = 0;
   let entries: string[];
@@ -136,45 +139,38 @@ function readDirOrEmpty(dir: string): string[] {
   }
 }
 
+interface CleanupCandidate {
+  kind: 'partition' | 'file';
+  name?: string;
+  target: string;
+  size: number;
+}
+
 export function pruneDeadStores(options: DeadStoreCleanupOptions): CleanupReport {
   const dryRun = options.dryRun === true;
-  const report: CleanupReport = {
+  const planned: CleanupReport = {
     scannedCount: 0,
     deletedPartitions: [],
     skippedPartitions: [],
     deletedFiles: [],
     deferredPaths: [],
     reclaimedBytes: 0,
-    dryRun,
+    dryRun: true,
     errors: [],
   };
 
   const profileDir = path.resolve(options.profileDir);
+  const configDir = path.resolve(options.configDir);
   const partitionsDir = path.join(profileDir, 'Partitions');
   const livePartitions = new Set(options.livePartitions);
+  const candidates: CleanupCandidate[] = [];
 
-  const removePath = (target: string): boolean => {
+  const queueCandidate = (kind: 'partition' | 'file', target: string, name?: string): void => {
     const size = directorySize(target);
-    if (dryRun) {
-      report.reclaimedBytes += size;
-      return true;
-    }
-    try {
-      fs.rmSync(target, { recursive: true, force: true });
-      report.reclaimedBytes += size;
-      return true;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException | undefined)?.code;
-      // EPERM/EBUSY on Windows is what a directory held by another process
-      // reports; the holder is a live session, and this pass must not treat a
-      // live holder as a broken cleanup. Reclaimed on a later launch instead.
-      if (code === 'EPERM' || code === 'EBUSY') {
-        report.deferredPaths.push(target);
-        return false;
-      }
-      report.errors.push(`delete failed for ${target}: ${error instanceof Error ? error.message : String(error)}`);
-      return false;
-    }
+    planned.reclaimedBytes += size;
+    if (kind === 'partition' && name) planned.deletedPartitions.push(name);
+    else planned.deletedFiles.push(target);
+    candidates.push({ kind, name, target, size });
   };
 
   // 1 + 2. Dead partitions.
@@ -186,56 +182,40 @@ export function pruneDeadStores(options: DeadStoreCleanupOptions): CleanupReport
   }
   for (const entry of partitionEntries) {
     if (!isDeadPartitionName(entry)) continue;
-    report.scannedCount += 1;
+    planned.scannedCount += 1;
     const target = path.resolve(partitionsDir, entry);
-    // Path containment: a name that escapes the partitions root is refused
-    // outright, whatever it matched.
     if (!target.startsWith(path.resolve(partitionsDir) + path.sep)) {
-      report.errors.push(`containment refusal for ${target}`);
-      report.skippedPartitions.push(entry);
+      planned.errors.push(`containment refusal for ${target}`);
+      planned.skippedPartitions.push(entry);
       continue;
     }
     if (livePartitions.has(partitionNameForDirectory(entry))) {
-      report.skippedPartitions.push(entry);
+      planned.skippedPartitions.push(entry);
       continue;
     }
-    if (removePath(target)) {
-      report.deletedPartitions.push(entry);
-    }
+    queueCandidate('partition', target, entry);
   }
 
-  // 3. Abandoned default-partition cache. Only when no tab still lives on the
-  //    default session, because that session owns this directory, and only when
-  //    the directory has been quiet for a day — a cache written seconds ago
-  //    belongs to a running session whatever the tab list says.
+  // 3. Abandoned default-partition cache.
   if (!livePartitions.has('default') && !livePartitions.has('')) {
     const cacheDir = path.join(profileDir, 'Cache');
     const cacheStats = statOrNull(cacheDir);
     if (cacheStats && isQuiet(cacheStats, CACHE_QUIET_MS)) {
-      report.scannedCount += 1;
-      if (removePath(cacheDir)) {
-        report.deletedFiles.push(cacheDir);
-      }
+      planned.scannedCount += 1;
+      queueCandidate('file', cacheDir);
     }
   }
 
-  // 4. Stale duplicate state file: only removable once the live copy exists,
-  //    otherwise it is the only surviving record of the user's tabs.
+  // 4. Stale duplicate state file.
   const liveStatePath = path.join(profileDir, SAVED_TABS_FILE);
-  const staleStatePath = path.join(path.resolve(options.configDir), SAVED_TABS_FILE);
+  const staleStatePath = path.join(configDir, SAVED_TABS_FILE);
   if (fs.existsSync(liveStatePath) && fs.existsSync(staleStatePath) && path.resolve(staleStatePath) !== path.resolve(liveStatePath)) {
-    report.scannedCount += 1;
-    if (removePath(staleStatePath)) {
-      report.deletedFiles.push(staleStatePath);
-    }
+    planned.scannedCount += 1;
+    queueCandidate('file', staleStatePath);
   }
 
-  // 5. Torn atomic-write leftovers, in both state directories. A temp is debris
-  //    only when its final name already exists (so the write completed and the
-  //    rename failed) and it has been quiet for an hour (so no writer is mid
-  //    flight). Either guard alone would risk deleting the only copy of a state
-  //    file, or a sibling instance's in-progress write.
-  for (const dir of [profileDir, path.resolve(options.configDir)]) {
+  // 5. Torn atomic-write leftovers.
+  for (const dir of [profileDir, configDir]) {
     for (const entry of readDirOrEmpty(dir)) {
       if (!entry.includes(ATOMIC_TMP_MARKER)) continue;
       const markerAt = entry.indexOf(ATOMIC_TMP_MARKER);
@@ -243,23 +223,213 @@ export function pruneDeadStores(options: DeadStoreCleanupOptions): CleanupReport
       const finalName = entry.slice(0, markerAt);
       const target = path.resolve(dir, entry);
       if (!target.startsWith(dir + path.sep)) {
-        report.errors.push(`containment refusal for ${target}`);
+        planned.errors.push(`containment refusal for ${target}`);
         continue;
       }
       if (!fs.existsSync(path.resolve(dir, finalName))) {
-        // Some writers dot-prefix the temp (`.bridge-dev.json.tmp.<id>`) while
-        // renaming onto the undotted target: same rule, resolved name.
         const undotted = finalName.replace(/^\.+/, '');
         if (undotted === '' || !fs.existsSync(path.resolve(dir, undotted))) continue;
       }
       const stats = statOrNull(target);
       if (!stats || !isQuiet(stats, TMP_QUIET_MS)) continue;
-      report.scannedCount += 1;
-      if (removePath(target)) {
-        report.deletedFiles.push(target);
-      }
+      planned.scannedCount += 1;
+      queueCandidate('file', target);
     }
   }
 
-  return report;
+  if (dryRun) {
+    options.onPlanned?.(planned);
+    return planned;
+  }
+
+  options.onPlanned?.(planned);
+  const applied: CleanupReport = {
+    scannedCount: planned.scannedCount,
+    deletedPartitions: [],
+    skippedPartitions: [...planned.skippedPartitions],
+    deletedFiles: [],
+    deferredPaths: [],
+    reclaimedBytes: 0,
+    dryRun: false,
+    errors: [...planned.errors],
+  };
+  for (const item of candidates) {
+    try {
+      fs.rmSync(item.target, { recursive: true, force: true });
+      applied.reclaimedBytes += item.size;
+      if (item.kind === 'partition' && item.name) applied.deletedPartitions.push(item.name);
+      else applied.deletedFiles.push(item.target);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'EPERM' || code === 'EBUSY') {
+        applied.deferredPaths.push(item.target);
+      } else {
+        applied.errors.push(`delete failed for ${item.target}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+  return applied;
+}
+
+async function directorySizeAsync(target: string): Promise<number> {
+  let stats: fs.Stats;
+  try {
+    stats = await fs.promises.lstat(target);
+  } catch {
+    return 0;
+  }
+  if (stats.isSymbolicLink()) return 0;
+  if (stats.isFile()) return stats.size;
+  let entries: string[];
+  try {
+    entries = await fs.promises.readdir(target);
+  } catch {
+    return 0;
+  }
+  let total = 0;
+  for (const entry of entries) {
+    total += await directorySizeAsync(path.join(target, entry));
+  }
+  return total;
+}
+
+async function statOrNullAsync(target: string): Promise<fs.Stats | null> {
+  try {
+    return await fs.promises.stat(target);
+  } catch {
+    return null;
+  }
+}
+
+async function existsAsync(target: string): Promise<boolean> {
+  try {
+    await fs.promises.access(target);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function readDirOrEmptyAsync(dir: string): Promise<string[]> {
+  try {
+    return await fs.promises.readdir(dir);
+  } catch {
+    return [];
+  }
+}
+
+export async function pruneDeadStoresAsync(options: DeadStoreCleanupOptions): Promise<CleanupReport> {
+  const dryRun = options.dryRun === true;
+  const planned: CleanupReport = {
+    scannedCount: 0,
+    deletedPartitions: [],
+    skippedPartitions: [],
+    deletedFiles: [],
+    deferredPaths: [],
+    reclaimedBytes: 0,
+    dryRun: true,
+    errors: [],
+  };
+
+  const profileDir = path.resolve(options.profileDir);
+  const configDir = path.resolve(options.configDir);
+  const partitionsDir = path.join(profileDir, 'Partitions');
+  const livePartitions = new Set(options.livePartitions);
+  const candidates: CleanupCandidate[] = [];
+
+  const queueCandidate = async (kind: 'partition' | 'file', target: string, name?: string): Promise<void> => {
+    const size = await directorySizeAsync(target);
+    planned.reclaimedBytes += size;
+    if (kind === 'partition' && name) planned.deletedPartitions.push(name);
+    else planned.deletedFiles.push(target);
+    candidates.push({ kind, name, target, size });
+  };
+
+  const partitionEntries = await readDirOrEmptyAsync(partitionsDir);
+  for (const entry of partitionEntries) {
+    if (!isDeadPartitionName(entry)) continue;
+    planned.scannedCount += 1;
+    const target = path.resolve(partitionsDir, entry);
+    if (!target.startsWith(path.resolve(partitionsDir) + path.sep)) {
+      planned.errors.push(`containment refusal for ${target}`);
+      planned.skippedPartitions.push(entry);
+      continue;
+    }
+    if (livePartitions.has(partitionNameForDirectory(entry))) {
+      planned.skippedPartitions.push(entry);
+      continue;
+    }
+    await queueCandidate('partition', target, entry);
+  }
+
+  if (!livePartitions.has('default') && !livePartitions.has('')) {
+    const cacheDir = path.join(profileDir, 'Cache');
+    const cacheStats = await statOrNullAsync(cacheDir);
+    if (cacheStats && isQuiet(cacheStats, CACHE_QUIET_MS)) {
+      planned.scannedCount += 1;
+      await queueCandidate('file', cacheDir);
+    }
+  }
+
+  const liveStatePath = path.join(profileDir, SAVED_TABS_FILE);
+  const staleStatePath = path.join(configDir, SAVED_TABS_FILE);
+  if ((await existsAsync(liveStatePath)) && (await existsAsync(staleStatePath)) && path.resolve(staleStatePath) !== path.resolve(liveStatePath)) {
+    planned.scannedCount += 1;
+    await queueCandidate('file', staleStatePath);
+  }
+
+  for (const dir of [profileDir, configDir]) {
+    for (const entry of await readDirOrEmptyAsync(dir)) {
+      if (!entry.includes(ATOMIC_TMP_MARKER)) continue;
+      const markerAt = entry.indexOf(ATOMIC_TMP_MARKER);
+      if (markerAt <= 0) continue;
+      const finalName = entry.slice(0, markerAt);
+      const target = path.resolve(dir, entry);
+      if (!target.startsWith(dir + path.sep)) {
+        planned.errors.push(`containment refusal for ${target}`);
+        continue;
+      }
+      if (!(await existsAsync(path.resolve(dir, finalName)))) {
+        const undotted = finalName.replace(/^\.+/, '');
+        if (undotted === '' || !(await existsAsync(path.resolve(dir, undotted)))) continue;
+      }
+      const stats = await statOrNullAsync(target);
+      if (!stats || !isQuiet(stats, TMP_QUIET_MS)) continue;
+      planned.scannedCount += 1;
+      await queueCandidate('file', target);
+    }
+  }
+
+  if (dryRun) {
+    options.onPlanned?.(planned);
+    return planned;
+  }
+
+  options.onPlanned?.(planned);
+  const applied: CleanupReport = {
+    scannedCount: planned.scannedCount,
+    deletedPartitions: [],
+    skippedPartitions: [...planned.skippedPartitions],
+    deletedFiles: [],
+    deferredPaths: [],
+    reclaimedBytes: 0,
+    dryRun: false,
+    errors: [...planned.errors],
+  };
+  for (const item of candidates) {
+    try {
+      await fs.promises.rm(item.target, { recursive: true, force: true });
+      applied.reclaimedBytes += item.size;
+      if (item.kind === 'partition' && item.name) applied.deletedPartitions.push(item.name);
+      else applied.deletedFiles.push(item.target);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'EPERM' || code === 'EBUSY') {
+        applied.deferredPaths.push(item.target);
+      } else {
+        applied.errors.push(`delete failed for ${item.target}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+  return applied;
 }

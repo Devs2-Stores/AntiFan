@@ -2913,20 +2913,29 @@ export class BridgeServer {
       const targets: string[] = [this.bridgeInfoPath];
 
       const geminiDir = path.join(os.homedir(), '.gemini');
-      if (fs.existsSync(geminiDir)) {
+      const geminiExists = await fs.promises.access(geminiDir).then(() => true, () => false);
+      if (this.isDisposed) return;
+      if (geminiExists) {
         const geminiFileName = this.isDev ? 'antifan_bridge_dev.json' : 'antifan_bridge.json';
         const mirrorPath = path.join(geminiDir, geminiFileName);
-        if (this.canPublishLegacyMirror(mirrorPath)) {
+        if (await this.canPublishLegacyMirror(mirrorPath)) {
           targets.push(mirrorPath);
         } else {
           console.warn(`[antifan] Keeping the existing entry in ${mirrorPath}: it is held by a live instance.`);
         }
       }
 
-      const pending = targets.filter((targetPath) => !this.refreshPublishedDiscoveryInPlace(targetPath, content));
-      if (pending.length === 0) return;
+      if (this.isDisposed) return;
+      const pending: string[] = [];
+      for (const targetPath of targets) {
+        if (!(await this.refreshPublishedDiscoveryInPlace(targetPath, content))) {
+          pending.push(targetPath);
+        }
+      }
+      if (pending.length === 0 || this.isDisposed) return;
       await this.atomicWriteManyWithDacl(pending.map((targetPath) => ({ targetPath, content })));
-      this.rememberPublishedDiscoveryFiles(pending, content);
+      if (this.isDisposed) return;
+      await this.rememberPublishedDiscoveryFiles(pending, content);
       console.log(`[antifan] Persisted non-secret bridge info to ${this.bridgeInfoPath}`);
     } catch (err) {
       console.error('[antifan] Failed to persist bridge info:', err);
@@ -2938,38 +2947,40 @@ export class BridgeServer {
    * place. Only the same file object (volume + file id) at the same padded size
    * qualifies: a replaced, resized, or missing file takes the full DACL'd path.
    */
-  private refreshPublishedDiscoveryInPlace(targetPath: string, content: string): boolean {
-    if (process.platform !== 'win32') return false;
+  private async refreshPublishedDiscoveryInPlace(targetPath: string, content: string): Promise<boolean> {
+    if (process.platform !== 'win32' || this.isDisposed) return false;
     const published = this.publishedDiscoveryFiles.get(targetPath);
     if (!published) return false;
     const buffer = Buffer.from(content, 'utf8');
     if (buffer.length !== published.size) return false;
-    let fd: number | null = null;
+    let fh: fs.promises.FileHandle | null = null;
     try {
-      fd = fs.openSync(targetPath, 'r+');
-      const stat = fs.fstatSync(fd, { bigint: true });
+      fh = await fs.promises.open(targetPath, 'r+');
+      const stat = await fh.stat({ bigint: true });
       if (stat.dev !== published.dev || stat.ino !== published.ino || stat.size !== BigInt(published.size)) {
         this.publishedDiscoveryFiles.delete(targetPath);
         return false;
       }
-      fs.writeSync(fd, buffer, 0, buffer.length, 0);
+      if (this.isDisposed) return false;
+      await fh.write(buffer, 0, buffer.length, 0);
       return true;
     } catch {
       this.publishedDiscoveryFiles.delete(targetPath);
       return false;
     } finally {
-      if (fd !== null) {
-        try { fs.closeSync(fd); } catch {}
+      if (fh !== null) {
+        try { await fh.close(); } catch {}
       }
     }
   }
 
-  private rememberPublishedDiscoveryFiles(targetPaths: string[], content: string): void {
+  private async rememberPublishedDiscoveryFiles(targetPaths: string[], content: string): Promise<void> {
     if (process.platform !== 'win32' || this.isDisposed) return;
     const size = Buffer.byteLength(content, 'utf8');
     for (const targetPath of targetPaths) {
+      if (this.isDisposed) return;
       try {
-        const stat = fs.statSync(targetPath, { bigint: true });
+        const stat = await fs.promises.stat(targetPath, { bigint: true });
         if (stat.size === BigInt(size)) {
           this.publishedDiscoveryFiles.set(targetPath, { dev: stat.dev, ino: stat.ino, size });
           continue;
@@ -2984,10 +2995,10 @@ export class BridgeServer {
    * (dev, probe, canary) instance must not erase a live holder's entry. The
    * per-instance file is always authoritative for that instance.
    */
-  private canPublishLegacyMirror(mirrorPath: string): boolean {
+  private async canPublishLegacyMirror(mirrorPath: string): Promise<boolean> {
     try {
-      if (!fs.existsSync(mirrorPath)) return true;
-      const parsed = JSON.parse(fs.readFileSync(mirrorPath, 'utf8')) as { pid?: unknown };
+      const raw = await fs.promises.readFile(mirrorPath, 'utf8');
+      const parsed = JSON.parse(raw) as { pid?: unknown };
       const holderPid = typeof parsed?.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0 ? parsed.pid : null;
       if (!holderPid || holderPid === process.pid) return true;
       try {

@@ -573,12 +573,17 @@ describe('project window per-shell layout isolation', () => {
         assert.equal(internalsOf(a.host).captureLift?.view, aView, "A's lifted pane survives B's capture");
         assert.ok(aCaptureHost!.contentView.children.includes(aView), "A's capture host still holds A's pane");
 
+        // Set idle timeout before release() so release() itself arms the idle reaper.
+        (b.host as unknown as { captureHostIdleMs: number }).captureHostIdleMs = 60;
         // Releasing B's lease returns B's pane to B's capture context and touches nothing in A.
         bLease.release('raster-finished');
         assert.equal(internalsOf(b.host).captureLift, null, "B's release frees only B's lifted pane");
         assert.equal(internalsOf(a.host).captureLift?.view, aView, "A's lifted pane must survive B's release");
         assert.ok(aCaptureHost!.contentView.children.includes(aView), "A's capture host is untouched by B's release");
         assert.equal(internalsOf(b.host).captureHostWindow, bCaptureHost, "B's own capture host stays B's");
+
+        await new Promise((r) => setTimeout(r, 180));
+        assert.equal(internalsOf(b.host).captureHostWindow, null, "idle captureHostWindow must be reaped after idleMs");
       });
 
       aLease.release('raster-finished');

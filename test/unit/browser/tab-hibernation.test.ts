@@ -551,4 +551,24 @@ describe('idle blank tab close', () => {
     assert.deepStrictEqual(closed, [['blank-old', 'idle-blank-sweep']]);
     assert.strictEqual(tabs.get('page-old')!.record.state.hibernated, true, 'a page tab still sleeps instead of closing');
   });
+
+  it('getTabCount excludes ephemeral tabs in O(1) and runHibernationSweep returns early when tabs are empty', async () => {
+    const { host, tabs } = createHibernationHost(
+      [
+        { id: 'tab-active', url: 'https://a.example.com', lastActiveAt: Date.now() },
+        { id: 'page-old', url: 'https://b.example.com', lastActiveAt: Date.now() },
+      ],
+      'tab-active',
+    );
+    tabs.get('page-old')!.record.state.ephemeral = true;
+    assert.strictEqual((host as unknown as { getTabCount: () => number }).getTabCount(), 1);
+
+    tabs.clear();
+    (host as unknown as { tabs: Map<string, unknown> }).tabs.clear();
+    let mediaSwept = false;
+    (host as unknown as Record<string, unknown>).sweepIdleMedia = async () => { mediaSwept = true; };
+    const sweep = host['runHibernationSweep' as keyof HostHarness] as () => Promise<void>;
+    await sweep.call(host);
+    assert.strictEqual(mediaSwept, false, 'empty host must short-circuit hibernation sweep');
+  });
 });

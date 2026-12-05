@@ -104,7 +104,7 @@ import type { ApplicationMenuOptions } from './browser/app-menu';
 import { WindowStateManager } from './browser/window-state';
 import { HistoryManager } from './browser/history-manager';
 import { configureBrowserSessionPartition } from './browser/browser-session-partition';
-import { pruneDeadStores } from './browser/dead-store-cleaner';
+import { pruneDeadStoresAsync } from './browser/dead-store-cleaner';
 import { ChromeProfileSyncManager } from './browser/chrome-profile-sync';
 import { LocalIpcServer } from './native-messaging/local-ipc-server';
 import { installNativeHost, COMPANION_EXTENSION_ID } from './native-messaging/manifest-installer';
@@ -153,7 +153,7 @@ import {
 import { pruneOldCrashDumps } from './diagnostics/crash-dump-retention';
 import { intakeCrashReports } from './diagnostics/crash-report-intake';
 import { startCommitPressureWatch, formatGb, commitPressureStateBody, COMMIT_PRESSURE_STATE_FILE, type CommitReading } from './diagnostics/commit-pressure';
-import { startUrgentDiscard, readSystemMemoryLevel } from './browser/memory-pressure-discard';
+import { startUrgentDiscard, readSystemMemoryLevel, createSoftPhysicalHeadroomAlarm } from './browser/memory-pressure-discard';
 import { startDiskPressureWatch, diskPressureStateBody, boundedDirSize, DISK_ALARM_FREE_BYTES, DISK_PRESSURE_STATE_FILE, type DiskVolumeReading } from './diagnostics/disk-pressure';
 import {
   BeatLagWindow,
@@ -1122,6 +1122,7 @@ let deviceAdapter: IosDeviceAdapter | null = null;
 /** Hosts already given the control plane; attaching twice would re-run its device query. */
 const hostsWithControlPlane = new WeakSet<NativeTabHost>();
 let profileLease: ProfileLease | null = null;
+let bootSafeStart = false;
 let localIpcServer: LocalIpcServer | null = null;
 let liveMirrorServer: LiveMirrorServer | null = null;
 // Identity journal: written BEFORE the lock is requested so a process that loses it still
@@ -1474,7 +1475,7 @@ function startHotProcessReporting(): void {
 
     let tabCount: number | null = null;
     try {
-      tabCount = tabAuthorities.hosts().reduce((acc, h) => acc + h.getTabList().length, 0);
+      tabCount = tabAuthorities.hosts().reduce((acc, h) => acc + (typeof h.getTabCount === 'function' ? h.getTabCount() : h.getTabList().length), 0);
     } catch {}
 
     let machineCpuPct: number | null = null;
@@ -2347,8 +2348,10 @@ async function ensureProjectWindow(
   // A window an agent opened gets the tab the agent is about to mint, not a default page; a
   // person opening a window still never sees it empty, and a launch URL is always opened.
   const launchUrl = owner.kind === 'project' ? consumeLaunchUrlArgument() : undefined;
+  const useSafeStart = bootSafeStart && (intent === 'user' || intent === 'restore');
   host.restoreTabs(launchUrl, {
     emptyWindowOk: !launchUrl && (intent === 'agent' || intent === 'agent-visible'),
+    safeStart: useSafeStart,
   });
   recordBenchmark({ surface: 'startup', name: 'tabsRestored' });
   attachSharedServices(host);
@@ -2443,7 +2446,7 @@ export interface BootWindowPlan {
  * of the machine's RAM before anything is used. The remaining projects stay as sidebar rows
  * and reopen on click with their saved tabs.
  */
-export const MAX_BOOT_RESTORE_WINDOWS = 3;
+export const MAX_BOOT_RESTORE_WINDOWS = 2;
 
 /**
  * The startup window is the first project window that was open at the last exit; the rest are
@@ -4614,10 +4617,14 @@ async function createWindow(): Promise<void> {
   startLifecycleHeartbeat();
   startHotProcessReporting();
   startCommitPressureAlarm();
+  const softPhysicalHeadroomAlarmed = createSoftPhysicalHeadroomAlarm();
   startUrgentDiscard({
     now: () => Date.now(),
     memoryLevel: () => readSystemMemoryLevel(),
-    commitAlarmed: () => commitPressureAlarmed,
+    commitAlarmed: () => {
+      const headroom = softPhysicalHeadroomAlarmed();
+      return commitPressureAlarmed || headroom;
+    },
     hosts: () => tabAuthorities.hosts(),
     record: (event, fields) => recordLifecycleEvent(event, fields),
   });
@@ -4633,7 +4640,11 @@ async function createWindow(): Promise<void> {
   // The first one was already opened above as the startup window. The open-window ledger as
   // the last process left it also decides whether the Terminal Manager comes back.
   const openAtLastExit = readOpenWindowLedger(openWindowLedgerPath(savedTabsFilePath()));
-  await restoreProjectWindows(restoreProjectIds);
+  try {
+    await restoreProjectWindows(restoreProjectIds);
+  } finally {
+    bootSafeStart = false;
+  }
   await restoreTerminalManagerIfOpenAtLastExit(openAtLastExit, (intent) => openSharedTerminalManagerWindow(intent));
 
   // A launch URL no project window consumed (the process booted with only the Terminal
@@ -4973,17 +4984,13 @@ async function createWindow(): Promise<void> {
     .catch((err) => recordLifecycleFailure('capsule-profile-migration.failed', err));
 
   /** Reclaims Chromium state nothing can reach, once the migration has settled. */
-  const reclaimDeadStores = () => {
+  const reclaimDeadStores = async () => {
     // Runs after the tab list exists so every live partition vetoes its own
-    // deletion; dry-run first so the exact inventory is
+    // deletion; dry-run plan first so the exact inventory is
     // journaled before a single byte is removed.
-    const host = sharedServiceHostOrThrow();
     try {
-      // Every partition a tab currently owns, plus every partition the profile
-      // resolver can derive for a real Chrome profile. The second half matters
-      // because a Chrome profile directory may legitimately be named
-      // `capsule-<something>`: its derived partition lands in the same namespace
-      // the dead-store pattern matches, and only this list can tell them apart.
+      const host = sharedServiceHostOrThrow();
+      await ChromeProfileSyncManager.getInstance().prewarmProfilesAsync().catch(() => []);
       const derivableProfiles: string[] = [];
       try {
         for (const profile of ChromeProfileSyncManager.getInstance().getAvailableProfiles()) {
@@ -4999,9 +5006,10 @@ async function createWindow(): Promise<void> {
         configDir: StorageLocations.getConfigDir(),
         livePartitions: [...tabAuthorities.hosts().flatMap((h) => h.getLivePartitionNames()), ...derivableProfiles],
       };
-      const planned = pruneDeadStores({ ...cleanupTargets, dryRun: true });
-      recordLifecycleEvent('housekeeping.deadStores.planned', { ...planned });
-      const applied = pruneDeadStores(cleanupTargets);
+      const applied = await pruneDeadStoresAsync({
+        ...cleanupTargets,
+        onPlanned: (planned) => recordLifecycleEvent('housekeeping.deadStores.planned', { ...planned }),
+      });
       recordLifecycleEvent('housekeeping.deadStores.applied', { ...applied });
       if (applied.deletedPartitions.length > 0 || applied.deletedFiles.length > 0) {
         console.log(
@@ -5211,7 +5219,8 @@ app.whenReady().then(async () => {
       prevSafeStartRecommended: profileLease.priorRecovery.safeStartRecommended,
       lifecycleLog: getLifecycleLogPath(),
     });
-    if (!profileLease.priorRecovery.cleanShutdown) {
+    bootSafeStart = !profileLease.priorRecovery.cleanShutdown;
+    if (bootSafeStart) {
       console.warn('[antifan] Previous shutdown was unclean; restoring the active tab only (safe start).');
     }
   } catch (error) {
@@ -5283,7 +5292,7 @@ function startLifecycleHeartbeat(): void {
     let webContentsCount: number | null = null;
     try {
       const hosts = tabAuthorities.hosts();
-      tabCount = hosts.length > 0 ? hosts.reduce((acc, h) => acc + h.getTabList().length, 0) : null;
+      tabCount = hosts.length > 0 ? hosts.reduce((acc, h) => acc + (typeof h.getTabCount === 'function' ? h.getTabCount() : h.getTabList().length), 0) : null;
     } catch {}
     try { webContentsCount = webContents.getAllWebContents().length; } catch {}
     const memory = process.memoryUsage();

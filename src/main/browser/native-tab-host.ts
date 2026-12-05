@@ -4,7 +4,7 @@
  * Multi-tab, Docked DevTools, GPU Lens, Font Finder, Device Emulation, Bookmarks,
  * AI Chat Sidebar (WebSocket Relay with Antigravity IDE), Global Shortcuts, and Context Menu.
  */
-import { app, BrowserWindow, WebContentsView, Menu, MenuItem, clipboard, Rectangle, ipcMain, shell, dialog, net, session, safeStorage, screen } from 'electron';
+import { app, BaseWindow, BrowserWindow, WebContentsView, Menu, MenuItem, clipboard, Rectangle, ipcMain, shell, dialog, net, session, safeStorage, screen } from 'electron';
 import { spawn } from 'node:child_process';
 import * as path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -1378,6 +1378,8 @@ export interface CaptureLiftLease {
 /** First-party network silence `reloadAndWait` requires after did-finish-load. */
 export const RELOAD_SETTLE_IDLE_MS = 150;
 
+let nextHibernationSweepStaggerSeq = 0;
+
 export class NativeTabHost extends EventEmitter {
   /**
    * The window this host presents in. The shell owns the BrowserWindow and the
@@ -1414,7 +1416,9 @@ export class NativeTabHost extends EventEmitter {
    */
   private windowSelectedSession: Map<number, string> | undefined = new Map<number, string>();
   /** Off-screen window that hosts a background pane for one raster so MCP capture does not paint that pane over the user's tab. */
-  private captureHostWindow: BrowserWindow | null = null;
+  private captureHostWindow: BaseWindow | null = null;
+  private captureHostIdleTimer: NodeJS.Timeout | null = null;
+  private captureHostIdleMs = 60_000;
   /**
    * Shown, off-screen, unfocusable windows that keep a pane painting while a multi-step
    * interaction runs on a tab whose window cannot composite it; one per pane, reference-counted.
@@ -1521,6 +1525,7 @@ export class NativeTabHost extends EventEmitter {
    * keep the process alive for a timer that only frees memory.
    */
   private hibernationSweepTimer: NodeJS.Timeout | null = null;
+  private hibernationSweepStaggerTimer: NodeJS.Timeout | null = null;
   /**
    * Idle threshold the sweep uses. Fixed at `HIBERNATE_IDLE_MS` in production;
    * the probe/test seam may narrow it via `setHibernationIdleMsForTesting`.
@@ -1542,6 +1547,8 @@ export class NativeTabHost extends EventEmitter {
    * a window nobody is looking at keeps a renderer (and the shared GPU process) busy forever.
    */
   private mediaFrozenTabs = new Map<string, string[]>();
+  /** Metadata for frozen tabs: freeze timestamp and whether live media was paused (for hibernation stale-age & CSS-only gating). */
+  private mediaFrozenMeta?: Map<string, { frozenAt: number; hadPlayingMedia: boolean }>;
   /**
    * When this window's pages went out of sight (its window hidden, or its Web Hub parked), or null
    * while they are shown. The active tab of a hidden window is idle from this moment on.
@@ -2354,6 +2361,13 @@ export class NativeTabHost extends EventEmitter {
     if (!geometry) return;
     const { availableWidth, availableHeight } = geometry;
     const activeTab = this.activeTabId ? this.tabs.get(this.activeTabId) : null;
+    const needsBackdrop = this.isTerminalOnlyWindow()
+      || !activeTab
+      || !activeTab.view
+      || activeTab.state.hibernated === true
+      || activeTab.state.splitMode === true
+      || (Boolean(activeTab.state.devicePresetId) && activeTab.state.devicePresetId !== 'responsive');
+    this.shell.setFrameBackdropVisible?.(needsBackdrop);
 
     const isAgentWorking = Boolean(activeTab && activeTab.state.aiState === 'agent_working');
     if (activeTab && activeTab.state.splitMode) {
@@ -6785,6 +6799,9 @@ export class NativeTabHost extends EventEmitter {
       reason,
     });
     if (isCurrent) this.wakeCaptureLiftQueue();
+    if (this.captureLift === null && (!this.captureLiftQueue || this.captureLiftQueue.length === 0)) {
+      this.scheduleCaptureHostIdleReap();
+    }
   }
 
   /**
@@ -6823,12 +6840,39 @@ export class NativeTabHost extends EventEmitter {
     }
   }
 
-  private ensureCaptureHostWindow(): BrowserWindow | null {
+  private clearCaptureHostIdleReap(): void {
+    if (!this.captureHostIdleTimer) return;
+    clearTimeout(this.captureHostIdleTimer);
+    this.captureHostIdleTimer = null;
+  }
+
+  private scheduleCaptureHostIdleReap(): void {
+    this.clearCaptureHostIdleReap();
+    if (this.isDisposed || !this.captureHostWindow) return;
+    const idleMs = Number.isFinite(this.captureHostIdleMs) && this.captureHostIdleMs > 0 ? this.captureHostIdleMs : 60_000;
+    this.captureHostIdleTimer = setTimeout(() => {
+      this.captureHostIdleTimer = null;
+      if (this.isDisposed || this.captureLift !== null || (this.captureLiftQueue && this.captureLiftQueue.length > 0)) return;
+      const current = this.captureHostWindow;
+      if (!current) return;
+      if ((current.contentView?.children?.length ?? 0) > 0) return;
+      try {
+        if (typeof current.destroy === 'function' && (typeof current.isDestroyed !== 'function' || !current.isDestroyed())) {
+          current.destroy();
+        }
+      } catch {}
+      this.captureHostWindow = null;
+    }, idleMs);
+    this.captureHostIdleTimer.unref?.();
+  }
+
+  private ensureCaptureHostWindow(): BaseWindow | null {
+    this.clearCaptureHostIdleReap();
     if (this.captureHostWindow && (typeof this.captureHostWindow.isDestroyed !== 'function' || !this.captureHostWindow.isDestroyed())) {
       return this.captureHostWindow;
     }
     try {
-      const host = new BrowserWindow({
+      const opts = {
         show: false,
         frame: false,
         skipTaskbar: true,
@@ -6841,7 +6885,17 @@ export class NativeTabHost extends EventEmitter {
         x: -16000,
         y: -16000,
         backgroundColor: '#000000',
-      });
+      };
+      let host: BaseWindow | null = null;
+      if (typeof BaseWindow === 'function') {
+        const candidate = new BaseWindow(opts);
+        if (candidate && candidate.contentView && typeof candidate.setBounds === 'function') {
+          host = candidate;
+        }
+      }
+      if (!host) {
+        host = new BrowserWindow(opts);
+      }
       this.captureHostWindow = host;
       return host;
     } catch (err) {
@@ -7138,6 +7192,14 @@ export class NativeTabHost extends EventEmitter {
 
   public openTabSearch(): void {
     safeSendWebContents(this.shell.toolbarView?.webContents, 'antifan:open-tab-search');
+  }
+
+  public getTabCount(): number {
+    let count = 0;
+    for (const tab of this.tabs.values()) {
+      if (tab.state.ephemeral !== true) count += 1;
+    }
+    return count;
   }
 
   public getTabList(): AntiFanTab[] {
@@ -9684,6 +9746,8 @@ export class NativeTabHost extends EventEmitter {
       this.hibernatingTabIds?.delete(targetId);
       this.unloadVetoedTabIds?.delete(targetId);
       this.urgentRefusedTabs?.delete(targetId);
+      this.mediaFrozenTabs?.delete(targetId);
+      this.mediaFrozenMeta?.delete(targetId);
       this.viewportGate?.cleanupTab(targetId);
       if (hadOrderEntry) {
         try { this.broadcastState?.(); } catch {}
@@ -9706,6 +9770,7 @@ export class NativeTabHost extends EventEmitter {
     // A frozen tab's CSS keys live on webContents that are about to be destroyed; dropping the
     // record here keeps `mediaFrozenTabs` from naming tabs the host no longer has.
     this.mediaFrozenTabs?.delete(tabId);
+    this.mediaFrozenMeta?.delete(tabId);
     this.playingMediaPanes?.delete(`${tabId}:desktop`);
     this.playingMediaPanes?.delete(`${tabId}:mobile`);
     if (this.semanticDocumentGenerations) {
@@ -10346,10 +10411,29 @@ export class NativeTabHost extends EventEmitter {
     });
   }
 
-  private isTabPlayingMedia(tabId: string, tab: NativeTabRecord): boolean {
+  private isProtectedFrozenAudio(tabId: string, now = Date.now()): boolean {
+    if (this.mediaFrozenTabs?.has(tabId) !== true) return false;
+    const meta = this.mediaFrozenMeta?.get(tabId);
+    // Backward compatibility: unit test harnesses that populate mediaFrozenTabs directly without pauseIdleMedia
+    if (!meta) return true;
+    if (!meta.hadPlayingMedia) return false;
+    return now - meta.frozenAt < 30 * 60_000;
+  }
+
+  private isTabPlayingMedia(
+    tabId: string,
+    tab: NativeTabRecord,
+    options?: { ignoreFrozenMedia?: boolean; now?: number },
+  ): boolean {
     if (tab.state.isAudible === true) return true;
-    if (this.mediaFrozenTabs?.has(tabId) === true) return true;
-    if (this.playingMediaPanes?.has(`${tabId}:desktop`) || this.playingMediaPanes?.has(`${tabId}:mobile`)) return true;
+    const isFrozen = this.mediaFrozenTabs?.has(tabId) === true;
+    const protectedFrozen = this.isProtectedFrozenAudio(tabId, options?.now);
+    if (!options?.ignoreFrozenMedia && protectedFrozen) return true;
+    const skipFrozenPlayingPanes = isFrozen && (options?.ignoreFrozenMedia === true || !protectedFrozen);
+    if (!skipFrozenPlayingPanes
+      && (this.playingMediaPanes?.has(`${tabId}:desktop`) || this.playingMediaPanes?.has(`${tabId}:mobile`))) {
+      return true;
+    }
     return [tab.view, tab.mobileView].some((pane) => {
       const contents = pane?.webContents;
       try {
@@ -10422,6 +10506,7 @@ export class NativeTabHost extends EventEmitter {
     tab: NativeTabRecord,
     boundTabIds: ReadonlySet<string>,
     cdpBoundTabIds: ReadonlySet<string>,
+    options?: { ignoreFrozenMedia?: boolean; now?: number },
   ): IdleTabDiscardCandidate {
     const isActive = tabId === this.activeTabId;
     // Each window keeps its own active tab, so "active" alone would keep one page per hidden
@@ -10442,7 +10527,7 @@ export class NativeTabHost extends EventEmitter {
       isPinned: tab.state.pinned === true,
       isLoading: tab.state.isLoading === true,
       isPopup: typeof tab.state.popupOf === 'string' && tab.state.popupOf.length > 0,
-      isPlayingMedia: this.isTabPlayingMedia(tabId, tab),
+      isPlayingMedia: this.isTabPlayingMedia(tabId, tab, options),
       hasDirtyForm: this.unloadVetoedTabIds?.has(tabId) === true,
       isAgentLocked: this.isTabAgentLocked(tabId, tab, boundTabIds, cdpBoundTabIds),
       lastActiveAt,
@@ -10465,9 +10550,9 @@ export class NativeTabHost extends EventEmitter {
     const cdpBound = this.hibernationCdpBoundTabIds();
     let best: UrgentDiscardCandidate | null = null;
     for (const [id, tab] of this.tabs) {
-      if (this.hibernatingTabIds?.has(id) || this.mediaFrozenTabs?.has(id)) continue;
+      if (this.hibernatingTabIds?.has(id)) continue;
       const decision = evaluateIdleTabDiscard(
-        this.buildIdleDiscardCandidate(id, tab, bound, cdpBound),
+        this.buildIdleDiscardCandidate(id, tab, bound, cdpBound, { ignoreFrozenMedia: true, now }),
         { now, idleMs: URGENT_HIDDEN_MS, enabled: true },
       );
       if (!decision.discard) continue;
@@ -10480,7 +10565,7 @@ export class NativeTabHost extends EventEmitter {
 
   /** Free `tabId` for memory pressure; a refusal benches it for the rest of its hidden stretch. */
   public async urgentDiscardTab(tabId: string, episodeKey: number): Promise<boolean> {
-    const freed = await this.hibernateTab(tabId, { idleMs: URGENT_HIDDEN_MS });
+    const freed = await this.hibernateTab(tabId, { idleMs: URGENT_HIDDEN_MS, allowFrozenDiscard: true });
     if (freed) this.urgentRefusedTabs?.delete(tabId);
     else if (this.tabs?.has(tabId)) this.urgentRefusedTabs?.set(tabId, episodeKey);
     return freed;
@@ -10529,13 +10614,26 @@ export class NativeTabHost extends EventEmitter {
 
   /** Ensure the per-host sweep timer exists (created lazily, `unref`'d). */
   public ensureHibernationSweep(): void {
-    if (this.isDisposed || this.hibernationSweepTimer) return;
-    this.hibernationSweepTimer = setInterval(() => {
-      this.runHibernationSweep().catch((err) => {
-        console.warn('[native-tab-host] hibernation sweep failed:', err);
-      });
-    }, HIBERNATE_SWEEP_INTERVAL_MS);
-    this.hibernationSweepTimer.unref?.();
+    if (this.isDisposed || this.hibernationSweepTimer || this.hibernationSweepStaggerTimer) return;
+    const staggerMs = ((nextHibernationSweepStaggerSeq++) % 12) * 5_000;
+    const armInterval = () => {
+      if (this.isDisposed || this.hibernationSweepTimer) return;
+      this.hibernationSweepTimer = setInterval(() => {
+        this.runHibernationSweep().catch((err) => {
+          console.warn('[native-tab-host] hibernation sweep failed:', err);
+        });
+      }, HIBERNATE_SWEEP_INTERVAL_MS);
+      this.hibernationSweepTimer.unref?.();
+    };
+    if (staggerMs === 0) {
+      armInterval();
+      return;
+    }
+    this.hibernationSweepStaggerTimer = setTimeout(() => {
+      this.hibernationSweepStaggerTimer = null;
+      armInterval();
+    }, staggerMs);
+    this.hibernationSweepStaggerTimer.unref?.();
   }
 
   /**
@@ -10678,7 +10776,7 @@ export class NativeTabHost extends EventEmitter {
       });
       if (decision.pause) {
         await this.pauseIdleMedia(id);
-      } else if (this.mediaFrozenTabs?.has(id) && (focused || this.activeTabId === id || decision.reason === 'window-in-use')) {
+      } else if (this.mediaFrozenTabs?.has(id) && (focused || decision.reason === 'window-in-use' || decision.reason === 'agent-plane' || decision.reason === 'not-idle')) {
         this.resumeIdleMedia(id);
       }
     }
@@ -10689,6 +10787,7 @@ export class NativeTabHost extends EventEmitter {
     const tab = this.tabs.get(tabId);
     if (!tab) return;
     const activeAtBeforeProbe = tab.lastActiveAt || 0;
+    const activeTabIdBeforeProbe = this.activeTabId;
     const keys = new Map<number, string>();
     let pausedMedia = 0;
     for (const pane of [tab.view, tab.mobileView]) {
@@ -10711,9 +10810,18 @@ export class NativeTabHost extends EventEmitter {
     // the freeze we just applied instead of leaving the tab frozen in front of the user until the
     // next sweep.
     const win = this.shell?.window;
+    const windowVisibleAndFocused = Boolean(
+      win && !win.isDestroyed()
+        && (typeof win.isVisible !== 'function' || win.isVisible())
+        && (typeof win.isMinimized !== 'function' || !win.isMinimized())
+        && typeof win.isFocused === 'function' && win.isFocused(),
+    );
+    const switchedToTabDuringProbe = activeTabIdBeforeProbe !== tabId && this.activeTabId === tabId;
     const touchedDuringProbe = (tab.lastActiveAt || 0) > activeAtBeforeProbe;
-    const stillOutOfSight = Boolean(win && !win.isDestroyed() && !win.isFocused())
-      && this.activeTabId !== tabId
+    const stillOutOfSight = !this.isDisposed
+      && Boolean(win && !win.isDestroyed())
+      && !windowVisibleAndFocused
+      && !switchedToTabDuringProbe
       && !touchedDuringProbe
       && this.tabs.get(tabId) === tab;
     if (keys.size === 0) return;
@@ -10729,6 +10837,10 @@ export class NativeTabHost extends EventEmitter {
       return;
     }
     this.mediaFrozenTabs.set(tabId, [...keys.values()]);
+    (this.mediaFrozenMeta ??= new Map()).set(tabId, {
+      frozenAt: Date.now(),
+      hadPlayingMedia: pausedMedia > 0,
+    });
     recordLifecycleEvent('tabhost.mediaPaused', { tabId, pausedMedia, frozenPanes: keys.size });
   }
 
@@ -10757,6 +10869,7 @@ export class NativeTabHost extends EventEmitter {
     const keys = this.mediaFrozenTabs?.get(tabId);
     if (!keys) return;
     this.mediaFrozenTabs?.delete(tabId);
+    this.mediaFrozenMeta?.delete(tabId);
     const tab = this.tabs.get(tabId);
     for (const pane of [tab?.view, tab?.mobileView]) {
       const wc = pane?.webContents;
@@ -11027,7 +11140,7 @@ export class NativeTabHost extends EventEmitter {
    * never blocks waiting for a single tab's answer.
    */
   private async runHibernationSweep(): Promise<void> {
-    if (this.isDisposed) return;
+    if (this.isDisposed || !this.tabs || this.tabs.size === 0) return;
     await this.sweepIdleMedia();
     this.reapOrphanBlankTabs();
     const bound = this.hibernationBoundTabIds();
@@ -11042,6 +11155,7 @@ export class NativeTabHost extends EventEmitter {
       ...(this.blankTabCloseIdleMs ? { blankCloseIdleMs: this.blankTabCloseIdleMs } : {}),
     };
     const discardConfig = this.resolveEffectiveIdleDiscardConfig();
+    const now = Date.now();
     const candidates: IdleTabDiscardCandidate[] = [];
     for (const [id, tab] of [...this.tabs.entries()]) {
       if (shouldCloseIdleBlankTab({ id, state: tab.state, lastActiveAt: tab.lastActiveAt, agentActivityAt: tab.agentActivityAt }, ctx)) {
@@ -11049,12 +11163,12 @@ export class NativeTabHost extends EventEmitter {
         continue;
       }
       if (discardConfig.enabled) {
-        candidates.push(this.buildIdleDiscardCandidate(id, tab, bound, cdpBound));
+        candidates.push(this.buildIdleDiscardCandidate(id, tab, bound, cdpBound, { now }));
       }
     }
     if (!discardConfig.enabled || candidates.length === 0) return;
     const toDiscard = selectIdleTabsToDiscard(candidates, {
-      now: Date.now(),
+      now,
       idleMs: discardConfig.idleMs,
       enabled: true,
     });
@@ -11130,24 +11244,28 @@ export class NativeTabHost extends EventEmitter {
    * `idleMs` replaces the configured idle threshold for this one sleep (memory pressure frees a page
    * hidden `URGENT_HIDDEN_MS`, sooner than the idle sweep would).
    */
-  private async hibernateTab(tabId: string, options?: { skipIdleCheck?: boolean; idleMs?: number }): Promise<boolean> {
+  private async hibernateTab(tabId: string, options?: { skipIdleCheck?: boolean; idleMs?: number; allowFrozenDiscard?: boolean }): Promise<boolean> {
     const tab = this.tabs.get(tabId);
     if (!tab || tab.state.hibernated === true) return false;
     if (this.hibernatingTabIds.has(tabId)) return false;
     // Freezing media clears `isCurrentlyAudible`, which is what otherwise keeps a playing tab alive.
     // Without this refusal a tab the idle sweep just paused could be unloaded in the very same
     // sweep, losing the playback position the freeze promised to keep.
-    if (this.mediaFrozenTabs?.has(tabId)) return false;
+    if (!options?.allowFrozenDiscard && this.isProtectedFrozenAudio(tabId)) return false;
     const view = tab.view;
     const wc = view?.webContents;
     if (!view || !wc || wc.isDestroyed()) return false;
     const canStillHibernate = (): boolean => {
       if (this.isDisposed || this.tabs.get(tabId) !== tab || tab.view !== view || wc.isDestroyed()) return false;
       const discardConfig = this.resolveEffectiveIdleDiscardConfig();
+      const now = Date.now();
       const decision = evaluateIdleTabDiscard(
-        this.buildIdleDiscardCandidate(tabId, tab, this.hibernationBoundTabIds(), this.hibernationCdpBoundTabIds()),
+        this.buildIdleDiscardCandidate(tabId, tab, this.hibernationBoundTabIds(), this.hibernationCdpBoundTabIds(), {
+          ignoreFrozenMedia: options?.allowFrozenDiscard === true,
+          now,
+        }),
         {
-          now: Date.now(),
+          now,
           idleMs: options?.idleMs || discardConfig.idleMs || 1,
           enabled: options?.skipIdleCheck ? true : discardConfig.enabled,
         },
@@ -11222,6 +11340,8 @@ export class NativeTabHost extends EventEmitter {
       }
 
       // 3. Both panes destroyed: mark the record asleep and broadcast the strip.
+      this.mediaFrozenTabs?.delete(tabId);
+      this.mediaFrozenMeta?.delete(tabId);
       this.playingMediaPanes?.delete(`${tabId}:desktop`);
       this.playingMediaPanes?.delete(`${tabId}:mobile`);
       tab.state.hibernated = true;
@@ -18243,11 +18363,16 @@ export class NativeTabHost extends EventEmitter {
       clearTimeout(this.terminalDataFlushTimer);
       this.terminalDataFlushTimer = null;
     }
+    if (this.hibernationSweepStaggerTimer) {
+      clearTimeout(this.hibernationSweepStaggerTimer);
+      this.hibernationSweepStaggerTimer = null;
+    }
     if (this.hibernationSweepTimer) {
       clearInterval(this.hibernationSweepTimer);
       this.hibernationSweepTimer = null;
     }
     this.mediaFrozenTabs?.clear();
+    this.mediaFrozenMeta?.clear();
     this.playingMediaPanes?.clear();
     if (this.mediaFocusHandler) {
       const win = this.shell?.window;
@@ -18271,9 +18396,10 @@ export class NativeTabHost extends EventEmitter {
     this.releaseTerminalSubscriptions();
     this.pendingPageCloses?.clear();
     this.attemptAuthorizedCloses?.clear();
+    this.clearCaptureHostIdleReap();
     try {
       if (this.captureHostWindow && (typeof this.captureHostWindow.isDestroyed !== 'function' || !this.captureHostWindow.isDestroyed())) {
-        this.captureHostWindow.destroy();
+        if (typeof this.captureHostWindow.destroy === 'function') this.captureHostWindow.destroy();
       }
     } catch {}
     this.captureHostWindow = null;

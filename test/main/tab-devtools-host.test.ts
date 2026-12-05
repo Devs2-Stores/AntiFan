@@ -2374,6 +2374,30 @@ describe('TabDevToolsHost (Sub-Controller Unit Tests)', () => {
       assert.strictEqual(envelope.backend, 'cdp');
       assert.strictEqual(methods.includes('Page.captureScreenshot'), true);
     });
+
+    it('beginTrackerIsolation passes zero-buffer parameters to CDP Network.enable while keeping Page.enable', async () => {
+      const { ctx } = createFrameGateContext({ frameAlive: () => true });
+      const devTools = new TabDevToolsHost(ctx);
+      const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+      (devTools as unknown as {
+        sendCdpCommand: (wc: unknown, method: string, params?: Record<string, unknown>) => Promise<unknown>;
+      }).sendCdpCommand = async (_wc, method, params = {}) => {
+        calls.push({ method, params });
+        if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 'stub-1' };
+        return {};
+      };
+
+      const receipt = await devTools.beginTrackerIsolation('tab-1', 'desktop');
+      assert.strictEqual(receipt.active, true);
+      const pageIdx = calls.findIndex((c) => c.method === 'Page.enable');
+      const netIdx = calls.findIndex((c) => c.method === 'Network.enable');
+      assert.ok(pageIdx >= 0 && netIdx > pageIdx, 'Page.enable must run before Network.enable');
+      assert.deepStrictEqual(calls[netIdx]?.params, {
+        maxTotalBufferSize: 0,
+        maxResourceBufferSize: 0,
+        maxPostDataSize: 0,
+      });
+    });
   });
 
 });
