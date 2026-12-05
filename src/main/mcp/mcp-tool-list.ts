@@ -58,6 +58,7 @@ export function buildMcpToolList(transport?: CapabilityTransportAdapter, isHighR
     if (item.name === 'theme.assert_cart') generated.push({ ...item, name: 'anti.theme.assert_cart' });
     if (item.name === 'theme.resolve_product' || item.name === 'antifan_theme_resolve_product') generated.push({ ...item, name: 'anti.theme.resolve_product' }, { ...item, name: 'storefront.resolve_product' });
     if (item.name === 'theme.style_override') generated.push({ ...item, name: 'anti.theme.style_override' });
+    if (item.name === 'theme.unlock_storefront') generated.push({ ...item, name: 'anti.theme.unlock_storefront' });
     if (item.name === 'antifan_set_zoom') generated.push({ ...item, name: 'anti.browser.set_zoom' }, { ...item, name: 'anti.browser.zoom.set' });
     if (item.name === 'antifan_agent_snapshot') generated.push({ ...item, name: 'anti.inspect.snapshot' });
     if (item.name === 'antifan_eval_js') generated.push({ ...item, name: 'anti.browser.evaluate' }, { ...item, name: 'anti.inspect.eval' });

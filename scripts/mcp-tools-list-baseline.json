@@ -1,15 +1,15 @@
 {
   "full": {
-    "bytes": 88922,
-    "tools": 185
+    "bytes": 91049,
+    "tools": 191
   },
   "qa": {
-    "bytes": 61306,
-    "tools": 104
+    "bytes": 63105,
+    "tools": 108
   },
   "leader": {
-    "bytes": 9112,
-    "tools": 18
+    "bytes": 9199,
+    "tools": 20
   },
   "core-admin": {
     "bytes": 20001,

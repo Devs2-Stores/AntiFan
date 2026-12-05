@@ -1375,6 +1375,24 @@ export interface CaptureLiftLease {
   upgradeToInWindow(opts?: { budgetMs?: number }): boolean;
   release(reason?: string): void;
 }
+/**
+ * Sign-in and anti-bot origins. A page on one of them reads the debugger session as one more signal
+ * that it is being driven, so the host does not open a CDP session on such a tab only to say
+ * "no emulation" (see applyCdpDeviceEmulationStateNow). Matching is on the exact host or a subdomain.
+ */
+const CDP_QUIET_AUTH_HOSTS: readonly string[] = ['accounts.haravan.com', 'challenges.cloudflare.com', 'accounts.google.com'];
+
+/** True when `url` is a document on a sign-in or anti-bot origin that should not get a CDP session opened for it. */
+export function isCdpQuietAuthUrl(url: string | undefined | null): boolean {
+  if (typeof url !== 'string' || !url) return false;
+  let host: string;
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  return CDP_QUIET_AUTH_HOSTS.some((quiet) => host === quiet || host.endsWith(`.${quiet}`));
+}
 /** First-party network silence `reloadAndWait` requires after did-finish-load. */
 export const RELOAD_SETTLE_IDLE_MS = 150;
 
@@ -13039,6 +13057,16 @@ export class NativeTabHost extends EventEmitter {
   ): Promise<boolean> {
     if (!wc || (typeof wc.isDestroyed === 'function' && wc.isDestroyed()) || !wc.debugger) return false;
     if (typeof wc.isCrashed === 'function' && wc.isCrashed()) return false;
+    // A desktop reset (no preset) on a sign-in or anti-bot origin has nothing to clear that this host
+    // installed: it only installs overrides once a debugger session exists, and none exists here.
+    // Opening one just to send "clear" is the only thing a bot-detector on that origin could see,
+    // so leave the tab without a session. A session another consumer already holds is left as it is
+    // (the network tracker and the CDP eval fallback share it and assume it stays attached).
+    if (!preset && !wc.debugger.isAttached()) {
+      let quietUrl = '';
+      try { quietUrl = typeof wc.getURL === 'function' ? wc.getURL() : ''; } catch {}
+      if (isCdpQuietAuthUrl(quietUrl)) return true;
+    }
 
     // No committed document → no renderer → the metrics override dereferences a
     // missing widget and kills the process. Defer to first load; a clear on a

@@ -130,6 +130,7 @@ const definitions = [
   ['theme.cockpit_findings', 'Read latest Theme QA state (status, issueCount, report, reasonCode) for bound tab.', { tabId: { type: 'string' } }, [], [], 'tabId'],
   ['theme.cockpit_report', 'Render markdown progress report for bound tab checklist.', { scope: { type: 'string' }, tabId: { type: 'string' } }, [], [], 'tabId'],
   ['theme.style_override', 'Apply/clear/remove/revert ephemeral in-memory CSS override on tab (no disk writes).', { operation: { type: 'string', enum: ['apply', 'clear', 'remove', 'revert'] }, id: { type: 'string' }, css: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, ['operation'], [], 'tabId'],
+  ['theme.unlock_storefront', 'Unlock a /password storefront on the tab: one form submit, per-host single-flight and cooldown. Haravan: default password tried once if omitted; Shopify needs password. Never solves CAPTCHA.', { password: { type: 'string', description: 'Storefront password (omit on Haravan to try the default once)' }, platform: { type: 'string', enum: ['haravan', 'shopify'] }, tabId: { type: 'string' } }, [], [], 'tabId'],
   ['anti.agent.file_upload', 'Upload local files (filePaths: string[]) into file input or viaFileChooser.', { ...EXPECT_URL_PROPERTY, ...INCLUDE_EFFECTS_PROPERTY, refOrSelector: { type: 'string' }, filePaths: { type: 'array', items: { type: 'string' } }, viaFileChooser: { type: 'boolean' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, ['refOrSelector', 'filePaths'], [], 'tabId'],
   ['anti.agent.drop', 'Dispatch drag-and-drop file transfer (filePaths: string[]) onto target element.', { refOrSelector: { type: 'string' }, filePaths: { type: 'array', items: { type: 'string' } }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, ['refOrSelector', 'filePaths'], [], 'tabId'],
   ['anti.agent.drag', 'Interpolated drag gesture (steps 4..20) between origin and destination elements/coords.', { fromRef: { type: 'string' }, fromSelector: { type: 'string' }, fromX: { type: 'number' }, fromY: { type: 'number' }, toRef: { type: 'string' }, toSelector: { type: 'string' }, toX: { type: 'number' }, toY: { type: 'number' }, steps: { type: 'number', description: '4..20, default 10' }, force: { type: 'boolean', description: 'Skip occlusion/stability gates' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
@@ -295,6 +296,7 @@ const DEFINITION_ALIASES = Object.freeze([
   ['anti.theme.qa_validate', 'theme.qa_validate'],
   ['anti.theme.debug_bundle', 'theme.debug_bundle'],
   ['anti.theme.style_override', 'theme.style_override'],
+  ['anti.theme.unlock_storefront', 'theme.unlock_storefront'],
   ['storefront.resolve_product', 'theme.resolve_product'],
 ]);
 for (const [alias, base] of DEFINITION_ALIASES) {

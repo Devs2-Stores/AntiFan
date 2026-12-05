@@ -1373,6 +1373,18 @@ const VISUAL_MISMATCH_PASS_THRESHOLD_PERCENT = 10;
 /** `/password` is the storefront lock Shopify shows instead of every page. */
 export const AUTH_ROUTE_RE = /\/(?:account\/(?:login|register)|challenge|auth|password)(?:[/?#]|$)/i;
 
+/**
+ * Recovery text for a route that landed on the storefront `/password` wall. QA stays blocked (the
+ * page is not graded) until the wall is open; this names the tool that opens it.
+ */
+export const STOREFRONT_PASSWORD_RECOVERY =
+  'Recovery: the storefront is password-protected. Call theme.unlock_storefront (anti.theme.unlock_storefront) on this tab - Haravan tries the workspace default password once, Shopify needs the owner-supplied password; unlock one host at a time - then re-run theme.qa_validate. QA stays blocked until the page is graded.';
+
+/** True when `url` is the storefront `/password` wall. */
+export function isStorefrontPasswordUrl(url: string | undefined | null): boolean {
+  return typeof url === 'string' && /\/password(?:[/?#]|$)/i.test(url);
+}
+
 /** Profile ThemeQaWorkflow.validate applies when its caller names none: the same default as the `theme.qa_validate` tool, so every entry point grades identically. */
 export { DEFAULT_QA_PROFILE };
 
@@ -3086,7 +3098,7 @@ export class ThemeQaWorkflow {
       !AUTH_ROUTE_RE.test(requestedRouteUrl) &&
       AUTH_ROUTE_RE.test(landedRouteUrl)
     ) {
-      const authMsg = `AUTH_REDIRECT: Route '${requestedRouteUrl}' redirected to authentication page '${landedRouteUrl}'`;
+      const authMsg = `AUTH_REDIRECT: Route '${requestedRouteUrl}' redirected to authentication page '${landedRouteUrl}'${isStorefrontPasswordUrl(landedRouteUrl) ? `. ${STOREFRONT_PASSWORD_RECOVERY}` : ''}`;
       diagnosticWarnings.push({
         kind: 'network',
         origin: landedRouteUrl,
