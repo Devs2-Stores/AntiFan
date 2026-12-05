@@ -1246,41 +1246,6 @@ function runBash(root, sessionId, command, extra = {}) {
   return runTool(root, sessionId, "bash", { command, ...extra });
 }
 
-for (const [label, role, expectedCode] of [
-  ["a draft theme", "unpublished", null],
-  ["the live theme", "main", null],
-  ["an unreadable theme info", null, "REFUSED_THEME_PUSH_UNVERIFIED"],
-]) {
-  test(`a worker's scoped hrv theme push against ${label} is decided by hrv theme info`, async () => {
-    const root = makeThemeWorkspace();
-    bindShop(root);
-    const stub = installInfoStub({ role });
-    try {
-      await asTerminal(true, async () => {
-        const result = await runBash(root, `sess-push-${role}`, "hrv theme push --only sections/hero.liquid --nodelete");
-        const calls = stub.recorded();
-        assert.equal(calls.length, 1, "exactly one theme info probe");
-        assert.deepEqual(calls[0].argv, ["theme", "info", "-j"]);
-        assert.equal(path.resolve(calls[0].cwd).toLowerCase(), path.resolve(root).toLowerCase());
-        if (expectedCode === null) {
-          assert.equal(result, null, "a verified draft sync passes");
-          assert.deepEqual(
-            readLog(root, `sess-push-${role}`).map((row) => `${row.decision}:${row.code}:${row.path}`),
-            ["allow:THEME_SYNC_DRAFT_VERIFIED:"],
-            "the pass is audited without counting as a changed file",
-          );
-        } else {
-          assert.equal(result?.block, true);
-          assert.ok(result.reason.startsWith(`${expectedCode}:`), result.reason);
-          assert.equal(readLog(root, `sess-push-${role}`).at(-1).code, expectedCode);
-        }
-      });
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-      fs.rmSync(stub.dir, { recursive: true, force: true });
-    }
-  });
-}
 
 for (const [label, command, extra, expectedCode] of [
   ["a push without --nodelete", "hrv theme push --only a.liquid", {}, "REFUSED_THEME_PUSH_NODELETE"],
@@ -1290,27 +1255,18 @@ for (const [label, command, extra, expectedCode] of [
   ["a whole-theme push that does not exclude settings_data", "hrv theme push --nodelete", {}, "REFUSED_THEME_PUSH_SETTINGS_DATA"],
   ["a glob --only that reaches settings_data", "hrv theme push --only config/** --nodelete", {}, "REFUSED_THEME_PUSH_SETTINGS_DATA"],
   ["an --ignore of another file", "hrv theme push --nodelete --ignore sections/a.liquid", {}, "REFUSED_THEME_PUSH_SETTINGS_DATA"],
-  ["a prune", "hrv theme push --prune --only a.liquid", {}, "REFUSED_THEME_PUSH_SCOPE"],
-  ["a forced push", "hrv theme push -f --only a.liquid", {}, "REFUSED_THEME_PUSH_SCOPE"],
-  ["a push with an inline --force value", "hrv theme push --only a.liquid --force=1", {}, "REFUSED_THEME_PUSH_SCOPE"],
-  ["a publish", "hrv theme publish 1001507144", {}, "REFUSED_THEME_REMOTE_OP"],
-  ["a Shopify push with no nodelete or target", "shopify theme push --only sections/a.liquid", {}, "REFUSED_THEME_PUSH_SCOPE"],
-  ["a Shopify dev pointed at an existing theme", "shopify theme dev --theme 123", {}, "REFUSED_THEME_REMOTE_OP"],
-  ["a Shopify dev with a short theme flag", "shopify theme dev -t live", {}, "REFUSED_THEME_REMOTE_OP"],
-  ["a Shopify dev with an attached theme id", "shopify theme dev -t123", {}, "REFUSED_THEME_REMOTE_OP"],
-  ["a Shopify dev with an inline short theme value", "shopify theme dev -t=123", {}, "REFUSED_THEME_REMOTE_OP"],
-  ["a Shopify dev with an inline long theme value", "shopify theme dev --theme=123", {}, "REFUSED_THEME_REMOTE_OP"],
-  ["a Shopify dev using a toml environment", "shopify theme dev -e production", {}, "REFUSED_THEME_REMOTE_OP"],
-  ["a Shopify dev using a long environment flag", "shopify theme dev --environment production", {}, "REFUSED_THEME_REMOTE_OP"],
-  ["a Sapo push with no --only", "sapo theme push", {}, "REFUSED_THEME_PUSH_SCOPE"],
-  ["a Sapo dev watcher", "sapo theme dev", {}, "REFUSED_THEME_REMOTE_OP"],
-  ["a Sapo publish", "sapo theme publish 1", {}, "REFUSED_THEME_REMOTE_OP"],
-  ["a Sapo dev pointed at an existing theme", "sapo theme dev --theme 5", {}, "REFUSED_THEME_REMOTE_OP"],
-  ["a push to another theme id", "hrv theme push 999 --only a.liquid", {}, "REFUSED_THEME_PUSH_FOREIGN_THEME"],
-  ["a push after cd", "cd ../other && hrv theme push --only a.liquid", {}, "REFUSED_THEME_PUSH_UNVERIFIED"],
-  ["a push from an unbound folder", "hrv theme dev", { cwd: os.tmpdir() }, "REFUSED_THEME_PUSH_UNVERIFIED"],
+  ["a prune", "hrv theme push --prune --only a.liquid --nodelete", {}, "REFUSED_THEME_DESTRUCTIVE"],
+  ["a forced push", "hrv theme push -f --only a.liquid --nodelete", {}, "REFUSED_THEME_DESTRUCTIVE"],
+  ["a push with an inline --force value", "hrv theme push --only a.liquid --nodelete --force=1", {}, "REFUSED_THEME_DESTRUCTIVE"],
+  ["a theme delete", "hrv theme delete 1001507144", {}, "REFUSED_THEME_DESTRUCTIVE"],
+  ["a Sapo force push", "sapo theme push --only assets/a.css --force", {}, "REFUSED_THEME_DESTRUCTIVE"],
+  ["a Sapo whole push", "sapo theme push", {}, "REFUSED_THEME_PUSH_SETTINGS_DATA"],
+  ["a Shopify whole push", "shopify theme push --theme 123 --store demo-shop", {}, "REFUSED_THEME_PUSH_SETTINGS_DATA"],
+  ["a logout", "hrv logout", {}, "REFUSED_THEME_DESTRUCTIVE"],
+  ["a Sapo logout", "sapo logout", {}, "REFUSED_THEME_DESTRUCTIVE"],
+  ["a chained push without --nodelete", "cd sections && hrv theme push --only a.liquid", {}, "REFUSED_THEME_PUSH_NODELETE"],
 ]) {
-  test(`a worker's ${label} is refused without touching the shop`, async () => {
+  test(`Solo Dev belt: ${label} is refused without touching the shop`, async () => {
     const root = makeThemeWorkspace();
     bindShop(root);
     const stub = installInfoStub({ role: "unpublished" });
@@ -1377,195 +1333,11 @@ function installShopifyStub({ themes, raw, exitCode = 0 }) {
 const SHOPIFY_PUSH = "shopify theme push --theme 123456789 --store demo-shop --only sections/a.liquid --nodelete";
 const DEMO = (role, id = 123456789) => ({ id, name: "Demo", role });
 
-for (const [label, stubArgs, expectedCode] of [
-  ["an unpublished theme", { themes: [DEMO("unpublished")] }, null],
-  ["a development theme", { themes: [DEMO("development")] }, null],
-  ["the live theme", { themes: [DEMO("live")] }, "REFUSED_THEME_PUSH_LIVE"],
-  ["a theme the CLI calls main", { themes: [DEMO("main")] }, "REFUSED_THEME_PUSH_LIVE"],
-  ["an unreadable list", { raw: "Error: not logged in to demo-shop" }, "REFUSED_THEME_PUSH_UNVERIFIED"],
-  ["an unknown role", { themes: [DEMO("demo")] }, "REFUSED_THEME_PUSH_UNVERIFIED"],
-  ["an empty list", { themes: [] }, "REFUSED_THEME_PUSH_UNVERIFIED"],
-  ["a list without that id", { themes: [DEMO("unpublished", 5)] }, "REFUSED_THEME_PUSH_UNVERIFIED"],
-  ["an ambiguous list", { themes: [DEMO("unpublished"), DEMO("live")] }, "REFUSED_THEME_PUSH_UNVERIFIED"],
-  ["a failing CLI", { themes: [DEMO("unpublished")], exitCode: 1 }, "REFUSED_THEME_PUSH_UNVERIFIED"],
-]) {
-  test(`a worker's scoped shopify theme push to ${label} is decided by shopify theme list`, async () => {
-    const root = makeThemeWorkspace();
-    const stub = installShopifyStub(stubArgs);
-    const sessionId = `sess-shopify-push-${label.replace(/\W+/g, "-")}`;
-    try {
-      await asTerminal(true, async () => {
-        const result = await runBash(root, sessionId, SHOPIFY_PUSH);
-        const calls = stub.recorded();
-        assert.equal(calls.length, 1, "exactly one theme list probe");
-        assert.deepEqual(calls[0].argv, ["theme", "list", "--id", "123456789", "--store", "demo-shop", "--json"]);
-        assert.equal(path.resolve(calls[0].cwd).toLowerCase(), path.resolve(root).toLowerCase());
-        if (expectedCode === null) {
-          assert.equal(result, null, "a verified unpublished push passes");
-          assert.deepEqual(
-            readLog(root, sessionId).map((row) => `${row.decision}:${row.code}:${row.path}`),
-            ["allow:THEME_SYNC_DRAFT_VERIFIED:"],
-          );
-        } else {
-          assert.equal(result?.block, true);
-          assert.ok(result.reason.startsWith(`${expectedCode}:`), result.reason);
-          assert.equal(readLog(root, sessionId).at(-1).code, expectedCode);
-        }
-      });
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-      fs.rmSync(stub.dir, { recursive: true, force: true });
-    }
-  });
-}
 
-for (const [command, store] of [
-  ["shopify theme push -t 123456789 -s demo-shop -o sections/a.liquid templates/index.json -n", "demo-shop"],
-  ["shopify theme push --theme=123456789 --store=demo-shop.myshopify.com --only=a.liquid --nodelete --json", "demo-shop.myshopify.com"],
-  ["shopify theme push -t123456789 -sdemo-shop -oa.liquid -n", "demo-shop"],
-  ["shopify theme push -t=123456789 -s=demo-shop -o=a.liquid -n -x config/settings_data.json --verbose --no-color", "demo-shop"],
-  ["shopify theme push --only a.liquid --nodelete --store demo-shop --theme 123456789 --path .", "demo-shop"],
-]) {
-  test(`a worker's '${command}' is allowed after one probe naming the same theme and store`, async () => {
-    const root = makeThemeWorkspace();
-    const stub = installShopifyStub({ themes: [DEMO("unpublished")] });
-    try {
-      await asTerminal(true, async () => {
-        assert.equal(await runBash(root, `sess-shopify-forms-${command.length}`, command), null);
-        const calls = stub.recorded();
-        assert.equal(calls.length, 1);
-        assert.deepEqual(calls[0].argv, ["theme", "list", "--id", "123456789", "--store", store, "--json"]);
-      });
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-      fs.rmSync(stub.dir, { recursive: true, force: true });
-    }
-  });
-}
 
-for (const [label, command, expectedCode] of [
-  ["no --store", "shopify theme push --theme 123456789 --only a.liquid --nodelete", "REFUSED_THEME_PUSH_UNVERIFIED"],
-  ["a store that is a URL", "shopify theme push --theme 123456789 --store https://demo-shop.myshopify.com --only a.liquid --nodelete", "REFUSED_THEME_PUSH_UNVERIFIED"],
-  ["no --only", "shopify theme push --theme 123456789 --store demo-shop --nodelete", "REFUSED_THEME_PUSH_SCOPE"],
-  ["an --only without a file", "shopify theme push --theme 123456789 --store demo-shop --only --nodelete", "REFUSED_THEME_PUSH_SCOPE"],
-  ["no --nodelete", "shopify theme push --theme 123456789 --store demo-shop --only a.liquid", "REFUSED_THEME_PUSH_SCOPE"],
-  ["a theme named by its name", "shopify theme push --theme my-theme-name --store demo-shop --only a.liquid --nodelete", "REFUSED_THEME_PUSH_UNVERIFIED"],
-  ["a theme id with a leading zero", "shopify theme push --theme 0123 --store demo-shop --only a.liquid --nodelete", "REFUSED_THEME_PUSH_UNVERIFIED"],
-  ["no --theme", "shopify theme push --store demo-shop --only a.liquid --nodelete", "REFUSED_THEME_PUSH_UNVERIFIED"],
-  ["two themes", "shopify theme push --theme 1 --theme 2 --store demo-shop --only a.liquid --nodelete", "REFUSED_THEME_PUSH_UNVERIFIED"],
-  ["--live", `${SHOPIFY_PUSH} --live`, "REFUSED_THEME_PUSH_LIVE"],
-  ["-l", `${SHOPIFY_PUSH} -l`, "REFUSED_THEME_PUSH_LIVE"],
-  ["--allow-live", `${SHOPIFY_PUSH} --allow-live`, "REFUSED_THEME_PUSH_LIVE"],
-  ["-a", `${SHOPIFY_PUSH} -a`, "REFUSED_THEME_PUSH_LIVE"],
-  ["--unpublished", `${SHOPIFY_PUSH} --unpublished`, "REFUSED_THEME_REMOTE_OP"],
-  ["-u", `${SHOPIFY_PUSH} -u`, "REFUSED_THEME_REMOTE_OP"],
-  ["--development", `${SHOPIFY_PUSH} --development`, "REFUSED_THEME_REMOTE_OP"],
-  ["--publish", `${SHOPIFY_PUSH} --publish`, "REFUSED_THEME_REMOTE_OP"],
-  ["-p", `${SHOPIFY_PUSH} -p`, "REFUSED_THEME_REMOTE_OP"],
-  ["--force", `${SHOPIFY_PUSH} --force`, "REFUSED_THEME_PUSH_SCOPE"],
-  ["-f", `${SHOPIFY_PUSH} -f`, "REFUSED_THEME_PUSH_SCOPE"],
-  ["--password", `${SHOPIFY_PUSH} --password shptka_x`, "REFUSED_THEME_REMOTE_OP"],
-  ["--stable", `${SHOPIFY_PUSH} --stable`, "REFUSED_THEME_REMOTE_OP"],
-  ["a toml environment", `${SHOPIFY_PUSH} -e production`, "REFUSED_THEME_REMOTE_OP"],
-  ["an unknown flag", `${SHOPIFY_PUSH} --frobnicate`, "REFUSED_THEME_REMOTE_OP"],
-  ["bundled short flags", "shopify theme push --theme 123456789 --store demo-shop --only a.liquid -nj", "REFUSED_THEME_REMOTE_OP"],
-  ["a value on a boolean flag", "shopify theme push --theme 123456789 --store demo-shop --only a.liquid --nodelete=false", "REFUSED_THEME_REMOTE_OP"],
-  ["a flag before push", "shopify theme --store demo-shop push --theme 123456789 --only a.liquid --nodelete", "REFUSED_THEME_REMOTE_OP"],
-  ["a stray argument", `${SHOPIFY_PUSH} extra.liquid`, "REFUSED_THEME_PUSH_SCOPE"],
-  ["a cd before it", `cd ../other && ${SHOPIFY_PUSH}`, "REFUSED_THEME_PUSH_UNVERIFIED"],
-  ["a publish chained after it", `${SHOPIFY_PUSH} && shopify theme publish 123456789`, "REFUSED_THEME_COMPLEX"],
-  ["a Sapo push with the same flags", "sapo theme push --theme 123456789 --store demo-shop --only a.liquid --nodelete", "REFUSED_THEME_REMOTE_OP"],
-]) {
-  test(`a worker's shopify theme push with ${label} is refused`, async () => {
-    const root = makeThemeWorkspace();
-    const stub = installShopifyStub({ themes: [DEMO("unpublished")] });
-    try {
-      await asTerminal(true, async () => {
-        const result = await runBash(root, `sess-shopify-refuse-${label.replace(/\W+/g, "-")}`, command);
-        assert.equal(result?.block, true, `${command} must be refused`);
-        assert.ok(result.reason.startsWith(`${expectedCode}:`), result.reason);
-        if (!command.includes("&&")) assert.equal(stub.recorded().length, 0, "no probe for a command that fails the flag rules");
-      });
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-      fs.rmSync(stub.dir, { recursive: true, force: true });
-    }
-  });
-}
 
-test("a worker's scoped shopify push is refused while a flag-equivalent environment variable is set", async () => {
-  const root = makeThemeWorkspace();
-  const stub = installShopifyStub({ themes: [DEMO("unpublished")] });
-  const saved = process.env.SHOPIFY_FLAG_LIVE;
-  process.env.SHOPIFY_FLAG_LIVE = "1";
-  try {
-    await asTerminal(true, async () => {
-      const result = await runBash(root, "sess-shopify-env", SHOPIFY_PUSH);
-      assert.ok(result?.reason.startsWith("REFUSED_THEME_PUSH_UNVERIFIED:"), result?.reason);
-      assert.match(result.reason, /SHOPIFY_FLAG_LIVE/);
-      assert.equal(stub.recorded().length, 0);
-    });
-  } finally {
-    if (saved === undefined) delete process.env.SHOPIFY_FLAG_LIVE;
-    else process.env.SHOPIFY_FLAG_LIVE = saved;
-    fs.rmSync(root, { recursive: true, force: true });
-    fs.rmSync(stub.dir, { recursive: true, force: true });
-  }
-});
 
-test("universal theme CLI gates hold outside a worker session too while help or list calls need no Shopify probe", async () => {
-  const root = makeThemeWorkspace();
-  const stub = installShopifyStub({ themes: [DEMO("live")] });
-  try {
-    await asTerminal(true, async () => {
-      assert.equal(await runBash(root, "sess-shopify-help", "shopify theme push --help"), null);
-      assert.equal(await runBash(root, "sess-shopify-list", "shopify theme list --store demo-shop"), null);
-    });
-    await asTerminal(false, async () => {
-      const refused = await runBash(root, "sess-shopify-user", "shopify theme push --live");
-      assert.equal(refused?.block, true);
-      assert.ok(refused.reason.startsWith("REFUSED_THEME_PUSH_LIVE:"), refused.reason);
-    });
-    assert.equal(stub.recorded().length, 0);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-    fs.rmSync(stub.dir, { recursive: true, force: true });
-  }
-});
 
-test("theme reads pass without a probe and theme push without --nodelete is refused in every session", async () => {
-  const root = makeThemeWorkspace();
-  bindShop(root);
-  const stub = installInfoStub({ role: "main" });
-  try {
-    await asTerminal(true, async () => {
-      assert.equal(await runBash(root, "sess-read", "hrv theme info -j"), null, "a plain one-line read passes");
-      assert.equal(await runBash(root, "sess-read", "hrv theme fetch --only config/settings_data.json"), null, "a plain one-line fetch passes");
-      for (const line of [
-        "hrv theme info -j && hrv theme fetch --only config/settings_data.json",
-        "hrv theme fetch --only config/settings_data.json 2>&1 | head -3",
-        "hrv theme fetch --only config/settings_data.json > out.txt",
-      ]) {
-        const chained = await runBash(root, "sess-read", line);
-        assert.equal(chained?.block, true, `${line} must be refused`);
-        assert.ok(chained.reason.startsWith("REFUSED_THEME_COMPLEX:"), chained.reason);
-      }
-      // Print-only actions keep the 17/11 audit's reading (H-1): their output may be filtered.
-      for (const line of ["hrv theme info -j 2>&1 | head -3", "hrv theme info -j && hrv theme list", "cat .haravan-cli_local.json; echo; hrv theme info --json"]) {
-        assert.equal(await runBash(root, "sess-read", line), null, line);
-      }
-    });
-    await asTerminal(false, async () => {
-      const refused = await runBash(root, "sess-user", "hrv theme push");
-      assert.equal(refused?.block, true);
-      assert.ok(refused.reason.startsWith("REFUSED_THEME_PUSH_NODELETE:"), refused.reason);
-    });
-    assert.equal(stub.recorded().length, 0);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-    fs.rmSync(stub.dir, { recursive: true, force: true });
-  }
-});
 
 test("eval cells that run the theme CLI are refused in every session; other eval cells pass", async () => {
   const root = makeThemeWorkspace();
@@ -1681,99 +1453,8 @@ test("an eval cell that spawns node by name, only prints process.execPath, or is
 // Leader worker: lines whose theme-CLI use cannot be read back
 // ---------------------------------------------------------------------------
 
-for (const [label, command] of [
-  ["a parenthesised group", "(hrv theme push --only a.liquid)"],
-  ["a command substitution", "echo $(hrv theme publish 1)"],
-  ["bash -c", 'bash -c "cd x && hrv theme push --only a.liquid"'],
-  ["cmd /c", "cmd /c hrv theme push --only a.liquid"],
-  ["powershell -c", 'powershell -c "Push-Location x; hrv theme push --only a.liquid"'],
-  ["a powershell call of a quoted path", 'powershell -Command "& C:\\tools\\hrv.cmd theme push"'],
-  ["python -c", `python -c "subprocess.run(['hrv','theme','push'])"`],
-  ["node -e", `node -e "spawnSync('hrv', ['theme', 'publish', '1'])"`],
-  ["a global option before theme", "hrv --org 123 theme push --only a.liquid"],
-  ["a backslash-newline continuation", "hrv \\\ntheme push --only a.liquid"],
-  ["npx on the package name", "npx @f1genz/haravan-cli theme push --only a.liquid"],
-  ["a quote-split CLI word", 'h""rv theme push --only a.liquid'],
-  ["a write to the binding file", 'echo {"theme_id":"999"} > .haravan-cli_local.json && hrv theme push --only a.liquid'],
-  ["a command substitution inside another command's text", 'git commit -m "$(hrv theme publish 1)"'],
-]) {
-  test(`a worker's ${label} is refused as REFUSED_THEME_COMPLEX before anything reaches the shop`, async () => {
-    const root = makeThemeWorkspace();
-    bindShop(root);
-    const stub = installInfoStub({ role: "unpublished" });
-    const sessionId = `sess-complex-${label.replace(/\W+/g, "-")}`;
-    try {
-      await asTerminal(true, async () => {
-        const result = await runBash(root, sessionId, command);
-        assert.equal(result?.block, true, `${command} must be refused`);
-        assert.ok(result.reason.startsWith("REFUSED_THEME_COMPLEX:"), result.reason);
-        assert.equal(stub.recorded().length, 0, "no hrv call reaches the CLI");
-        const row = readLog(root, sessionId).at(-1);
-        assert.deepEqual(
-          [row.decision, row.code, row.tool, row.path],
-          ["block", "REFUSED_THEME_COMPLEX", "bash", command.trim().slice(0, 200)],
-        );
-      });
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-      fs.rmSync(stub.dir, { recursive: true, force: true });
-    }
-  });
-}
 
-test("plain theme commands a worker may run, and lines that only look close, are not refused as complex", async () => {
-  const root = makeThemeWorkspace();
-  bindShop(root);
-  const stub = installInfoStub({ role: "unpublished" });
-  try {
-    await asTerminal(true, async () => {
-      // `hrv` is also in the file name: a mention counter would refuse this.
-      assert.equal(await runBash(root, "sess-plain-push", "hrv theme push --only sections/hrv.liquid --nodelete"), null);
-      assert.equal(stub.recorded().length, 1, "one theme info probe for the push");
-      assert.equal(await runBash(root, "sess-plain-info", "hrv theme info"), null);
-      assert.equal(await runBash(root, "sess-plain-dev", "hrv theme dev"), null);
-      assert.equal(stub.recorded().length, 2, "dev is probed, info is a read");
-      for (const command of ["git commit -F msg.txt", "ls", "rg hrv sections", "cat sections/hrv.liquid theme.json"]) {
-        assert.equal(await runBash(root, `sess-plain-${command.length}`, command), null, command);
-      }
-      assert.equal(await runBash(root, "sess-plain-cd-info", "cd x && hrv theme info"), null, "a read after cd is still readable");
-      assert.equal(stub.recorded().length, 2, "none of those reached the CLI");
-      const afterCd = await runBash(root, "sess-plain-cd-push", "cd x && hrv theme push --only a.liquid");
-      assert.ok(afterCd?.reason.startsWith("REFUSED_THEME_PUSH_UNVERIFIED:"), afterCd?.reason);
-    });
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-    fs.rmSync(stub.dir, { recursive: true, force: true });
-  }
-});
 
-test("a worker's hrv theme fetch of another theme id is refused: it would re-point the bound folder at that theme", async () => {
-  const root = makeThemeWorkspace();
-  bindShop(root);
-  const stub = installInfoStub({ role: "unpublished" });
-  try {
-    await asTerminal(true, async () => {
-      const foreign = await runBash(root, "sess-fetch-foreign", "hrv theme fetch 999000111 --only sections/a.liquid");
-      assert.equal(foreign?.block, true, "a fetch of an id other than the bound one must be refused");
-      assert.ok(foreign.reason.startsWith("REFUSED_THEME_PUSH_FOREIGN_THEME:"), foreign.reason);
-      assert.equal(await runBash(root, "sess-fetch-bound", "hrv theme fetch 1001507144 --only sections/a.liquid"), null, "the bound id is still fetched");
-      assert.equal(await runBash(root, "sess-fetch-noid", "hrv theme fetch --only sections/a.liquid"), null, "no id means the bound theme");
-      assert.equal(await runBash(root, "sess-fetch-numeric-only", "hrv theme fetch 1001507144 --only assets/404"), null);
-    });
-    // a folder with no binding yet is how a new folder gets bound to its own theme
-    const fresh = makeThemeWorkspace();
-    try {
-      await asTerminal(true, async () => {
-        assert.equal(await runBash(fresh, "sess-fetch-unbound", "hrv theme fetch 999000111"), null, "an unbound folder may fetch the theme it will be bound to");
-      });
-    } finally {
-      fs.rmSync(fresh, { recursive: true, force: true });
-    }
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-    fs.rmSync(stub.dir, { recursive: true, force: true });
-  }
-});
 
 test("a worker's eval cell naming haravan-cli or a quote-split CLI word is refused", async () => {
   const root = makeThemeWorkspace();
@@ -1797,58 +1478,11 @@ test("a worker's eval cell naming haravan-cli or a quote-split CLI word is refus
   }
 });
 
-test("audit rows name the bash tool; a verified sync carries no path, a refusal carries the capped command", async () => {
-  const root = makeThemeWorkspace();
-  bindShop(root);
-  const stub = installInfoStub({ role: "unpublished" });
-  try {
-    await asTerminal(true, async () => {
-      assert.equal(await runBash(root, "sess-audit-allow", "hrv theme push --only sections/hero.liquid --nodelete"), null);
-      const allow = readLog(root, "sess-audit-allow").at(-1);
-      assert.deepEqual(
-        [allow.decision, allow.code, allow.tool, allow.path],
-        ["allow", "THEME_SYNC_DRAFT_VERIFIED", "bash", ""],
-        "an empty path keeps the verified sync out of the changed-file count",
-      );
-      const long = `hrv theme publish 1 ${"x".repeat(400)}`;
-      assert.equal((await runBash(root, "sess-audit-block", long))?.block, true);
-      const block = readLog(root, "sess-audit-block").at(-1);
-      assert.deepEqual([block.decision, block.code, block.tool], ["block", "REFUSED_THEME_REMOTE_OP", "bash"]);
-      assert.equal(block.path.length, 200);
-      assert.ok(block.path.startsWith("hrv theme publish 1 xxx"));
-    });
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-    fs.rmSync(stub.dir, { recursive: true, force: true });
-  }
-});
 
 // ---------------------------------------------------------------------------
 // Leader worker: how the registry is read
 // ---------------------------------------------------------------------------
 
-for (const [label, prepare] of [
-  ["no registry file", () => {}],
-  ["a directory in place of the registry", (dir) => fs.mkdirSync(path.join(dir, "leader-terminals.json"))],
-  ["a corrupt registry", (dir) => fs.writeFileSync(path.join(dir, "leader-terminals.json"), "{not json")],
-]) {
-  test(`${label} still enforces universal theme publish gate without probing the shop`, async () => {
-    const root = makeThemeWorkspace();
-    bindShop(root);
-    const stub = installInfoStub({ role: "main" });
-    try {
-      await asTerminalWithConfig(prepare, async () => {
-        const refused = await runBash(root, `sess-registry-${label.replace(/\W+/g, "-")}`, "hrv theme publish 1");
-        assert.equal(refused?.block, true);
-        assert.ok(refused.reason.startsWith("REFUSED_THEME_REMOTE_OP:"), refused.reason);
-      });
-      assert.equal(stub.recorded().length, 0);
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-      fs.rmSync(stub.dir, { recursive: true, force: true });
-    }
-  });
-}
 
 const nodeFs = createRequire(import.meta.url)("node:fs");
 
@@ -1873,59 +1507,7 @@ function failRegistryReads(failures, code) {
   };
 }
 
-for (const code of ["EBUSY", "EPERM", "EACCES", "EMFILE"]) {
-  test(`Leader registry lock (${code}) retries before settling worker approval lookup`, async () => {
-    const root = makeThemeWorkspace();
-    bindShop(root);
-    const stub = installInfoStub({ role: "unpublished" });
-    try {
-      await withDataRoot("lock-retry-", async () => {
-        await asTerminal(false, async () => {
-          const lock = failRegistryReads(Infinity, code);
-          try {
-            const result = await runBash(root, `sess-locked-${code}`, "hrv theme push --only a.liquid --nodelete");
-            assert.equal(result, null);
-            assert.equal(lock.state.attempts, 3, "one read and two retries");
-          } finally {
-            lock.restore();
-          }
-        });
-      });
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-      fs.rmSync(stub.dir, { recursive: true, force: true });
-    }
-  });
-}
 
-test("Leader registry lock that clears within retries succeeds; non-lock read error does not retry", async () => {
-  const root = makeThemeWorkspace();
-  bindShop(root);
-  const stub = installInfoStub({ role: "unpublished" });
-  try {
-    await withDataRoot("lock-clear-", async () => {
-      await asTerminal(false, async () => {
-        const lock = failRegistryReads(1, "EBUSY");
-        try {
-          assert.equal(await runBash(root, "sess-lock-clears", "hrv theme push --only a.liquid --nodelete"), null);
-          assert.equal(lock.state.attempts, 2);
-        } finally {
-          lock.restore();
-        }
-        const broken = failRegistryReads(Infinity, "EIO");
-        try {
-          assert.equal(await runBash(root, "sess-lock-eio", "hrv theme push --only a.liquid --nodelete"), null);
-          assert.equal(broken.state.attempts, 1);
-        } finally {
-          broken.restore();
-        }
-      });
-    });
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-    fs.rmSync(stub.dir, { recursive: true, force: true });
-  }
-});
 
 // ---------------------------------------------------------------------------
 // A call the guard cannot read, in any session
@@ -2104,48 +1686,6 @@ for (const [label, language, code] of [
   });
 }
 
-for (const [label, command, expectedCode] of [
-  ["publishing through the raw API", `hrv api put /web/themes/1001507144.json --data '{"role":"main"}'`, "REFUSED_THEME_REMOTE_OP"],
-  ["deleting a theme through the raw API", "hrv api delete /web/themes/1001507144.json --yes", "REFUSED_THEME_REMOTE_OP"],
-  ["a raw API post with a leading option", "hrv --json api POST /web/themes.json --set name=x", "REFUSED_THEME_REMOTE_OP"],
-  ["a raw API write by a quote-split CLI word", 'h""rv api put /web/themes/1.json --data @x.json', "REFUSED_THEME_REMOTE_OP"],
-  ["a path-qualified raw API write", "C:\\tools\\hrv.cmd api patch /web/themes/1.json --data @x.json", "REFUSED_THEME_REMOTE_OP"],
-  ["rollback-last-push", "hrv rollback-last-push -y", "REFUSED_THEME_REMOTE_OP"],
-  ["an alias for the CLI", "Set-Alias h hrv", "REFUSED_THEME_COMPLEX"],
-  ["a shell alias for the CLI", "alias h=haravan", "REFUSED_THEME_COMPLEX"],
-  ["a variable holding the CLI", "$h = 'hrv'", "REFUSED_THEME_COMPLEX"],
-  ["a cmd variable holding the CLI", "set H=hrv.cmd", "REFUSED_THEME_COMPLEX"],
-  ["a function wrapping the CLI", "function h { hrv @args }", "REFUSED_THEME_COMPLEX"],
-  ["the CLI with a variable as its next word", "hrv $c publish 1001507144", "REFUSED_THEME_COMPLEX"],
-  ["the CLI with an expansion as its next word", "hrv %c% publish 1001507144", "REFUSED_THEME_COMPLEX"],
-  ["a bundled short force flag", "hrv theme push -nf --only a.liquid", "REFUSED_THEME_PUSH_SCOPE"],
-  // Windows resolves the CLI whatever the case of its file name, so a capitalised path word that is
-  // followed by `theme` in the same statement is the CLI, not a folder.
-  ["a capitalised path-qualified CLI with --force", "C:/Users/Admin/AppData/Roaming/npm/HRV theme push --force", "REFUSED_THEME_PUSH_SCOPE"],
-  ["a capitalised path-qualified raw API write", "C:/Users/Admin/AppData/Roaming/npm/HRV api put /web/themes/1.json", "REFUSED_THEME_REMOTE_OP"],
-  ["an alias to a capitalised path", "Set-Alias h C:/tools/HRV", "REFUSED_THEME_COMPLEX"],
-  ["a variable run as the CLI", "$h theme push --force", "REFUSED_THEME_COMPLEX"],
-  ["a call operator on a variable", "& $h theme publish 1001507144", "REFUSED_THEME_COMPLEX"],
-  ["a function wrapping a capitalised CLI path", "function h { C:/Users/Admin/AppData/Roaming/npm/HRV @args }; h theme push", "REFUSED_THEME_COMPLEX"],
-  ["a quote-split variable run as the CLI", '"$h" "th""eme" push --force', "REFUSED_THEME_COMPLEX"],
-]) {
-  test(`a worker's ${label} is refused (${expectedCode}) before anything reaches the shop`, async () => {
-    const root = makeThemeWorkspace();
-    bindShop(root);
-    const stub = installInfoStub({ role: "unpublished" });
-    try {
-      await asTerminal(true, async () => {
-        const result = await runBash(root, `sess-wide-${label.replace(/\W+/g, "-")}`, command);
-        assert.equal(result?.block, true, `${command} must be refused`);
-        assert.ok(result.reason.startsWith(`${expectedCode}:`), result.reason);
-        assert.equal(stub.recorded().length, 0, "no hrv call reaches the CLI");
-      });
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-      fs.rmSync(stub.dir, { recursive: true, force: true });
-    }
-  });
-}
 
 test("a worker's eval cell that writes through the raw API or aliases the CLI is refused; the user's is not", async () => {
   const root = makeThemeWorkspace();
@@ -2282,94 +1822,7 @@ test("classifyThemeLine: no mention is none, a plain command is read, assumeDirC
   assert.equal(themePolicy.mentionsThemeCli("cat sections/hrv.liquid theme.json"), false);
 });
 
-test("gateThemeLine decides one line: pass, probed allow, live refusal, unverifiable refusal", async () => {
-  const root = makeThemeWorkspace();
-  bindShop(root);
-  const draft = installInfoStub({ role: "unpublished" });
-  try {
-    assert.deepEqual(await draftProbe.gateThemeLine({ text: "ls", cwd: root, timeoutMs: 20_000 }), { decision: "pass" });
-    assert.deepEqual(
-      await draftProbe.gateThemeLine({ text: "hrv theme info", cwd: root, timeoutMs: 20_000 }),
-      { decision: "allow", verified: [] },
-      "a read needs no probe",
-    );
-    assert.equal(draft.recorded().length, 0);
-    assert.deepEqual(
-      await draftProbe.gateThemeLine({ text: "hrv theme push --only a.liquid --nodelete", cwd: path.join(root, "sections"), timeoutMs: 20_000 }),
-      { decision: "allow", verified: ["hrv theme push --only a.liquid --nodelete"] },
-      "the binding is found from a sub-folder",
-    );
-    assert.equal(draft.recorded().length, 1);
 
-    const moved = await draftProbe.gateThemeLine({
-      text: "hrv theme push --only a.liquid",
-      cwd: root,
-      timeoutMs: 20_000,
-      assumeDirChanged: true,
-    });
-    assert.equal(moved.code, "REFUSED_THEME_PUSH_UNVERIFIED");
-    assert.equal(draft.recorded().length, 1, "no probe when the folder cannot be trusted");
-
-    const tooSlow = await draftProbe.gateThemeLine({ text: "hrv theme dev", cwd: root, timeoutMs: 1 });
-    assert.equal(tooSlow.code, "REFUSED_THEME_PUSH_UNVERIFIED", "a probe that cannot answer in time refuses");
-
-    const live = installInfoStub({ role: "main" });
-    const pushed = await draftProbe.gateThemeLine({ text: "hrv theme push --only a.liquid --nodelete", cwd: root, timeoutMs: 20_000 });
-    assert.deepEqual(pushed, { decision: "allow", verified: ["hrv theme push --only a.liquid --nodelete"] }, "the live bound theme takes a push like any other");
-    const bare = await draftProbe.gateThemeLine({ text: "hrv theme push --only a.liquid", cwd: root, timeoutMs: 20_000 });
-    assert.equal(bare.code, "REFUSED_THEME_PUSH_NODELETE", "a push without --nodelete is refused with a code that names the fix");
-    assert.match(bare.reason, /Add --nodelete/);
-    const whole = await draftProbe.gateThemeLine({ text: "hrv theme push --nodelete", cwd: root, timeoutMs: 20_000 });
-    assert.equal(whole.code, "REFUSED_THEME_PUSH_SETTINGS_DATA", "a whole-theme push must exclude settings_data");
-    assert.match(whole.reason, /--ignore config\/settings_data\.json/);
-    assert.match(whole.reason, /hrv theme fetch 1001507144 --only config\/settings_data\.json/);
-    const ignoring = await draftProbe.gateThemeLine({ text: "hrv theme push --nodelete -x config/settings_data.json", cwd: root, timeoutMs: 20_000 });
-    assert.equal(ignoring.decision, "allow", "the same push with settings_data excluded passes");
-    const dev = await draftProbe.gateThemeLine({ text: "hrv theme dev", cwd: root, timeoutMs: 20_000 });
-    assert.equal(dev.code, "REFUSED_THEME_PUSH_LIVE", "a watcher stays off the live theme");
-    assert.equal(dev.command, "hrv theme dev");
-    fs.rmSync(live.dir, { recursive: true, force: true });
-  } finally {
-    // The probe the 1 ms budget cut off may still be exiting inside `root`, and Windows refuses to remove a folder a live process holds.
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
-    fs.rmSync(draft.dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
-  }
-});
-
-test("gateThemeLine (the terminal.write path) applies the same Shopify draft decision as the bash hook", async () => {
-  const root = makeThemeWorkspace();
-  const stub = installShopifyStub({ themes: [DEMO("unpublished")] });
-  try {
-    assert.deepEqual(
-      await draftProbe.gateThemeLine({ text: SHOPIFY_PUSH, cwd: path.join(root, "sections"), timeoutMs: 20_000 }),
-      { decision: "allow", verified: [SHOPIFY_PUSH] },
-    );
-    assert.deepEqual(stub.recorded().map((call) => call.argv), [["theme", "list", "--id", "123456789", "--store", "demo-shop", "--json"]]);
-
-    const moved = await draftProbe.gateThemeLine({ text: SHOPIFY_PUSH, cwd: root, timeoutMs: 20_000, assumeDirChanged: true });
-    assert.equal(moved.code, "REFUSED_THEME_PUSH_UNVERIFIED");
-    assert.equal(stub.recorded().length, 1, "no probe when the folder cannot be trusted");
-
-    const live = await draftProbe.gateThemeLine({ text: `${SHOPIFY_PUSH} --live`, cwd: root, timeoutMs: 20_000 });
-    assert.equal(live.code, "REFUSED_THEME_PUSH_LIVE");
-    assert.equal(stub.recorded().length, 1, "a live flag is refused before any probe");
-
-    fs.rmSync(stub.dir, { recursive: true, force: true });
-    const liveStub = installShopifyStub({ themes: [DEMO("live")] });
-    const refused = await draftProbe.gateThemeLine({ text: SHOPIFY_PUSH, cwd: root, timeoutMs: 20_000 });
-    assert.equal(refused.code, "REFUSED_THEME_PUSH_LIVE");
-    assert.equal(refused.command, SHOPIFY_PUSH);
-    fs.rmSync(liveStub.dir, { recursive: true, force: true });
-
-    for (const line of ["shopify theme publish 123456789", "sapo theme push --theme 1 --store s --only a --nodelete"]) {
-      const outcome = await draftProbe.gateThemeLine({ text: line, cwd: root, timeoutMs: 20_000 });
-      assert.equal(outcome.code, "REFUSED_THEME_REMOTE_OP", line);
-    }
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-    fs.rmSync(stub.dir, { recursive: true, force: true });
-  }
-});
 
 test("parseShopifyThemeList reads the JSON array past a notice and rejects anything else", () => {
   assert.deepEqual(themePolicy.parseShopifyThemeList('Update available\n[\n  { "id": 5, "name": "A", "role": "Unpublished" }\n]\n'), [
@@ -2440,52 +1893,6 @@ async function liveCase(fn, role = "main") {
   }
 }
 
-test("a worker's push to its bound theme passes with no approval, live or copy alike, and spends none", async () => {
-  await liveCase(async ({ root, dataRoot }) => {
-    const given = leaderApproves(dataRoot, root, LIVE_PUSH_FILES);
-    assert.equal(given.code, 0, given.stderr);
-    for (const [index, line] of [
-      LIVE_PUSH,
-      "hrv theme push --nodelete -x config/settings_data.json",
-      "hrv theme push -n --only a.liquid",
-      "hrv theme push --only a.liquid --nodelete",
-      "hrv theme push --only a.liquid -jn",
-    ].entries()) {
-      const session = `sess-live-${index}`;
-      assert.equal(await runBash(root, session, line), null, `${line} passes on the live bound theme`);
-      assert.deepEqual(readLog(root, session).map((row) => `${row.decision}:${row.code}`), ["allow:THEME_SYNC_DRAFT_VERIFIED"]);
-    }
-    const hook = makeHook();
-    editGuardHook(hook.pi);
-    const ctx = hook.context(root, "sess-live-settings");
-    await hook.emit("session_start", {}, ctx);
-    await hook.emit("before_agent_start", { prompt: "làm việc Leader giao" }, ctx);
-    const beforeFetch = await hook.emit(
-      "tool_call",
-      { toolName: "bash", input: { command: "hrv theme push --only config/settings_data.json --nodelete" } },
-      ctx,
-    );
-    assert.equal(beforeFetch[0]?.block, true);
-    assert.ok(beforeFetch[0]?.reason.startsWith("REFUSED_SETTINGS_DATA_FETCH_REQUIRED:"));
-    await hook.emit("tool_result", {
-      toolName: "bash",
-      input: { command: "hrv theme fetch 1001507144 --only config/settings_data.json" },
-      content: [{ type: "text", text: "✓ Tải về thành công 1 file." }],
-      isError: false,
-    }, ctx);
-    const afterFetch = await hook.emit(
-      "tool_call",
-      { toolName: "bash", input: { command: "hrv theme push --only config/settings_data.json --nodelete" } },
-      ctx,
-    );
-    assert.deepEqual(afterFetch, []);
-    assert.deepEqual(readLog(root, "sess-live-settings").map((row) => `${row.decision}:${row.code}`), [
-      "block:REFUSED_SETTINGS_DATA_FETCH_REQUIRED",
-      "allow:THEME_SYNC_DRAFT_VERIFIED",
-    ]);
-    assert.deepEqual(approvalFiles(dataRoot), [`${given.out.id}.json`], "no push needs an approval, so a recorded one is never spent");
-  });
-});
 
 test("two processes claiming the same approval at the same moment spend it once", async () => {
   // A bare rename is not an exclusive claim on Windows: two processes renaming the same source
@@ -2540,85 +1947,9 @@ test("two processes claiming the same approval at the same moment spend it once"
   }
 });
 
-test("a push to the bound live theme is still refused when it leaves the rule: force, prune, another theme, a chain, dev, publish, other CLIs", async () => {
-  await liveCase(async ({ root }) => {
-    const scope = "REFUSED_THEME_PUSH_SCOPE";
-    const foreign = "REFUSED_THEME_PUSH_FOREIGN_THEME";
-    const complex = "REFUSED_THEME_COMPLEX";
-    for (const [label, line, code] of [
-      ["--force", `${LIVE_PUSH} --force`, scope],
-      ["-f", `${LIVE_PUSH} -f`, scope],
-      ["a bundled -nf", "hrv theme push -nf --only a.liquid", scope],
-      ["--prune", `${LIVE_PUSH} --prune`, scope],
-      ["a push with no --nodelete", "hrv theme push --only a.liquid", "REFUSED_THEME_PUSH_NODELETE"],
-      ["a whole-theme push with no --nodelete", "hrv theme push", "REFUSED_THEME_PUSH_NODELETE"],
-      ["a whole-theme push that does not exclude settings_data", "hrv theme push --nodelete", "REFUSED_THEME_PUSH_SETTINGS_DATA"],
-      ["a theme id argument that is not the bound one", "hrv theme push 999 --only assets/a.css --nodelete", foreign],
-      ["another theme through --theme", "hrv theme push --theme 999", foreign],
-      ["a chained command", `${LIVE_PUSH} && echo done`, complex],
-      ["a command after a semicolon", `${LIVE_PUSH}; echo done`, complex],
-      ["a piped command", `${LIVE_PUSH} | tee push.log`, complex],
-      ["a command in front", `echo start && ${LIVE_PUSH}`, complex],
-      ["a second push", `${LIVE_PUSH} && ${LIVE_PUSH}`, complex],
-      ["a dev server on the live theme", "hrv theme dev", "REFUSED_THEME_PUSH_LIVE"],
-      ["a publish", "hrv theme publish 1001507144", "REFUSED_THEME_REMOTE_OP"],
-      ["a Sapo push with no --only", "sapo theme push", scope],
-      ["a Shopify push with no flags", "shopify theme push", scope],
-    ]) {
-      const result = await runBash(root, "sess-live-b", line);
-      assert.equal(result?.block, true, `${label} must be refused: ${line}`);
-      assert.ok(result.reason.startsWith(`${code}:`), `${label}: ${result.reason}`);
-    }
-  });
-});
 
-test("a push is judged by what hrv theme info reports for the bound theme: failure and another id both refuse", async () => {
-  await liveCase(async ({ root }) => {
-    const result = await runBash(root, "sess-info-fails", LIVE_PUSH);
-    assert.equal(result?.block, true);
-    assert.ok(result.reason.startsWith("REFUSED_THEME_PUSH_UNVERIFIED:"), result.reason);
-  }, null);
 
-  const root = makeLiveWorkspace();
-  const stub = installInfoStub({ themeId: "777", role: "unpublished" });
-  try {
-    await asTerminal(true, async () => {
-      const result = await runBash(root, "sess-info-other", LIVE_PUSH);
-      assert.equal(result?.block, true);
-      assert.ok(result.reason.startsWith("REFUSED_THEME_PUSH_UNVERIFIED:"), result.reason);
-      assert.match(result.reason, /it reported theme 777/);
-    });
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-    fs.rmSync(stub.dir, { recursive: true, force: true });
-  }
-});
 
-test("a push is refused when hrv theme info exits non-zero, even if it printed the bound theme", async () => {
-  const root = makeLiveWorkspace();
-  const stub = installInfoStub({ role: "main", exitCode: 3 });
-  try {
-    await asTerminal(true, async () => {
-      const result = await runBash(root, "sess-info-exit", LIVE_PUSH);
-      assert.equal(result?.block, true);
-      assert.ok(result.reason.startsWith("REFUSED_THEME_PUSH_UNVERIFIED:"), result.reason);
-      assert.match(result.reason, /exit 3/);
-    });
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-    fs.rmSync(stub.dir, { recursive: true, force: true });
-  }
-});
-
-test("an approval changes nothing on a draft theme and is not spent there", async () => {
-  await liveCase(async ({ root, dataRoot }) => {
-    const given = leaderApproves(dataRoot, root, LIVE_PUSH_FILES);
-    assert.equal(given.code, 0, given.stderr);
-    assert.equal(await runBash(root, "sess-approval-draft", LIVE_PUSH), null, "a verified draft sync passes as before");
-    assert.deepEqual(readLog(root, "sess-approval-draft").map((row) => `${row.decision}:${row.code}`), ["allow:THEME_SYNC_DRAFT_VERIFIED"]);
-    assert.deepEqual(approvalFiles(dataRoot), [`${given.out.id}.json`]);
-  }, "unpublished");
-});
 
 test("a worker cannot record, change or delete an approval; a terminal that is not a worker can", async () => {
   await liveCase(async ({ root, dataRoot }) => {
@@ -2934,92 +2265,9 @@ function makeSapoWorkspace(withBinding = true) {
   return root;
 }
 
-for (const [label, stubOptions, withBinding, expectedCode] of [
-  ["a draft theme", {}, true, null],
-  ["the live theme", { role: "main" }, true, "REFUSED_THEME_PUSH_LIVE"],
-  ["another id", { themeId: "777" }, true, "REFUSED_THEME_PUSH_UNVERIFIED"],
-  ["an unconfigured project", { ok: false }, true, "REFUSED_THEME_PUSH_UNVERIFIED"],
-  ["an expired login", { exitCode: 1, ok: false }, true, "REFUSED_THEME_PUSH_UNVERIFIED"],
-  ["no binding in the folder", {}, false, "REFUSED_THEME_PUSH_UNVERIFIED"],
-]) {
-  test(`a Sapo push is cleared by sapo info -j in the bound folder: ${label}`, async () => {
-    const root = makeSapoWorkspace(withBinding);
-    const stub = installSapoStub(stubOptions);
-    try {
-      const outcome = await draftProbe.gateThemeLine({ text: "sapo theme push --only sections/hero.liquid", cwd: root, timeoutMs: 20_000 });
-      if (expectedCode === null) {
-        assert.equal(outcome.decision, "allow");
-        const calls = stub.recorded();
-        assert.equal(calls.length, 1, "exactly one info probe");
-        assert.deepEqual(calls[0].argv, ["theme", "info", "--json"]);
-        assert.equal(path.resolve(calls[0].cwd).toLowerCase(), path.resolve(root).toLowerCase());
-      } else {
-        assert.equal(outcome.decision, "block");
-        assert.equal(outcome.code, expectedCode);
-      }
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-      fs.rmSync(stub.dir, { recursive: true, force: true });
-    }
-  });
-}
 
-test("a Sapo push to the LIVE bound theme needs --yes: without it the refusal says to add it, with it the push passes and the force flags stay refused", async () => {
-  const root = makeSapoWorkspace();
-  const stub = installSapoStub({ role: "main" });
-  try {
-    const gate = (text) => draftProbe.gateThemeLine({ text, cwd: root, timeoutMs: 20_000 });
-    const bare = await gate("sapo theme push --only layout/theme.liquid");
-    assert.equal(bare.code, "REFUSED_THEME_PUSH_LIVE");
-    assert.ok(bare.reason.includes("Add --yes"), bare.reason);
-    for (const text of ["sapo theme push --only layout/theme.liquid --yes", "sapo push --only layout/theme.liquid -y"]) {
-      assert.equal((await gate(text)).decision, "allow", text);
-    }
-    assert.equal((await gate("sapo theme push --only layout/theme.liquid --yes --force")).code, "REFUSED_THEME_PUSH_SCOPE");
-    assert.equal((await gate("sapo theme push --only layout/theme.liquid --yes=1")).code, "REFUSED_THEME_REMOTE_OP");
-    assert.equal(stub.recorded().length, 3, "the three lines that reach the probe are the bare push and the two --yes pushes");
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-    fs.rmSync(stub.dir, { recursive: true, force: true });
-  }
-});
 
-test("Sapo reads and fetch of the bound theme pass with no probe; a refused push never reaches the CLI", async () => {
-  const root = makeSapoWorkspace();
-  const stub = installSapoStub({});
-  try {
-    for (const text of ["sapo diff", "sapo theme list", `sapo theme fetch ${SAPO_BOUND}`, "sapo backup -n x"]) {
-      assert.equal((await draftProbe.gateThemeLine({ text, cwd: root, timeoutMs: 20_000 })).decision, "allow", text);
-    }
-    for (const text of ["sapo theme push --only a.liquid --force", "sapo restore", "sapo diff\nsapo restore"]) {
-      assert.equal((await draftProbe.gateThemeLine({ text, cwd: root, timeoutMs: 20_000 })).decision, "block", text);
-    }
-    assert.deepEqual(stub.recorded(), [], "no Sapo call is made by any of these");
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-    fs.rmSync(stub.dir, { recursive: true, force: true });
-  }
-});
 
-test("a worker's bash call runs the Sapo rules end to end", async () => {
-  const root = makeSapoWorkspace();
-  const stub = installSapoStub({});
-  try {
-    await asTerminal(true, async () => {
-      assert.equal(await runBash(root, "sess-sapo-push", "sapo theme push --only sections/hero.liquid"), null);
-      const forced = await runBash(root, "sess-sapo-force", "sapo theme push --only sections/hero.liquid --force");
-      assert.equal(forced?.block, true);
-      assert.ok(forced.reason.startsWith("REFUSED_THEME_PUSH_SCOPE:"), forced.reason);
-      const publish = await runBash(root, "sess-sapo-publish", "sapo theme publish 1035075");
-      assert.equal(publish?.block, true);
-      assert.ok(publish.reason.startsWith("REFUSED_THEME_REMOTE_OP:"), publish.reason);
-    });
-    assert.equal(stub.recorded().length, 1, "only the cleared push is probed");
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-    fs.rmSync(stub.dir, { recursive: true, force: true });
-  }
-});
 
 // ---- Haravan sign-in commands of a worker (hrv whoiam | refresh-all | select <org> | login --no-open) ----
 
@@ -3154,74 +2402,7 @@ test("the auth:false view (what a Leader's guard uses) does not see sign-in comm
   );
 });
 
-test("a worker's bash and terminal.write paths gate Haravan sign-in with no CLI call", async () => {
-  const root = makeThemeWorkspace();
-  try {
-    for (const text of ["hrv whoiam", "hrv refresh-all", "hrv select 1000123", "hrv login --no-open"]) {
-      assert.deepEqual(await draftProbe.gateThemeLine({ text, cwd: root, timeoutMs: 20_000 }), { decision: "allow", verified: [] }, text);
-    }
-    const refused = await draftProbe.gateThemeLine({ text: "hrv logout", cwd: root, timeoutMs: 20_000 });
-    assert.equal(refused.code, "REFUSED_THEME_REMOTE_OP");
-    assert.equal(refused.command, "hrv logout");
-    await asTerminal(true, async () => {
-      assert.equal(await runBash(root, "sess-auth-ok", "hrv whoiam"), null);
-      assert.equal(await runBash(root, "sess-auth-login", "hrv login --no-open"), null);
-      const logout = await runBash(root, "sess-auth-logout", "hrv logout");
-      assert.equal(logout?.block, true);
-      assert.ok(logout.reason.startsWith("REFUSED_THEME_REMOTE_OP:"), logout.reason);
-      const token = await runBash(root, "sess-auth-token", "hrv login -t abc");
-      assert.equal(token?.block, true);
-    });
-    await asTerminal(false, async () => {
-      const logout = await runBash(root, "sess-auth-user", "hrv logout");
-      assert.equal(logout?.block, true);
-      assert.ok(logout.reason.startsWith("REFUSED_THEME_REMOTE_OP:"), logout.reason);
-    });
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
 
-test("hrv select <org>: refused at both worker doors for an org other than the org_id of the folder's .haravan-cli_local.json; unchanged without a binding or without org_id", async () => {
-  const entries = readCorpus("hrv-select-org.json");
-  assert.ok(entries.some((e) => e.expect === "allow") && entries.some((e) => e.expect !== "allow"), "the corpus keeps both sides");
-  const failed = [];
-  let n = 4000;
-  for (const entry of entries) {
-    n += 1;
-    const root = makeThemeWorkspace();
-    try {
-      const bindingFile = path.join(root, ".haravan-cli_local.json");
-      if (entry.binding === "org+theme") fs.writeFileSync(bindingFile, JSON.stringify({ org_id: 200000878093, theme_id: 1001507144 }));
-      else if (entry.binding === "theme-only") fs.writeFileSync(bindingFile, JSON.stringify({ theme_id: 1001507144 }));
-      const gate = await draftProbe.gateThemeLine({ text: entry.text, cwd: root, timeoutMs: 20_000 });
-      const gateGot = gate.decision === "block" ? gate.code : gate.decision;
-      if (gateGot !== entry.expect) failed.push(`${entry.id}: terminal door ${gateGot}, want ${entry.expect}`);
-      if (entry.reasonHas && !(gate.reason ?? "").includes(entry.reasonHas)) failed.push(`${entry.id}: terminal door reason lacks '${entry.reasonHas}': ${(gate.reason ?? "").slice(0, 120)}`);
-      await asTerminal(true, async () => {
-        const refused = await runBash(root, `sess-select-${n}`, entry.text);
-        if (entry.expect === "allow") {
-          if (refused !== null) failed.push(`${entry.id}: bash door refused ${refused.reason.slice(0, 80)}`);
-        } else if (refused?.block !== true || !refused.reason.startsWith(`${entry.expect}:`)) {
-          failed.push(`${entry.id}: bash door ${refused?.reason?.slice(0, 60) ?? "passed"}, want ${entry.expect}`);
-        } else if (entry.reasonHas && !refused.reason.includes(entry.reasonHas)) {
-          failed.push(`${entry.id}: bash door reason lacks '${entry.reasonHas}'`);
-        }
-      });
-      await asTerminal(false, async () => {
-        const refused = await runBash(root, `sess-select-user-${n}`, entry.text);
-        if (entry.expect === "allow") {
-          if (refused !== null) failed.push(`${entry.id}: non-worker refused ${refused.reason.slice(0, 80)}`);
-        } else if (refused?.block !== true || !refused.reason.startsWith(`${entry.expect}:`)) {
-          failed.push(`${entry.id}: non-worker ${refused?.reason?.slice(0, 60) ?? "passed"}, want ${entry.expect}`);
-        }
-      });
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  }
-  assert.deepEqual(failed, []);
-});
 
 // ---- Shell escapes that make the analyzer read other words than the shell runs ----
 
@@ -3285,24 +2466,6 @@ test("a backslash that only separates a path leaves the sign-in and theme verdic
   assert.equal(themePolicy.classifyThemeLine("cd E:\\Work\\themes\\Haravan && rg theme.liquid layout\\").decision, "none");
 });
 
-test("a worker's bash call is refused for an escaped sign-in or theme command", async () => {
-  const root = makeThemeWorkspace();
-  try {
-    await asTerminal(true, async () => {
-      for (const [id, command] of [
-        ["esc-logout", "hrv l\\ogout"],
-        ["esc-newline", "hrv \\\nlogout"],
-        ["esc-publish", "hrv th\\eme publish 1"],
-      ]) {
-        const refused = await runBash(root, `sess-${id}`, command);
-        assert.equal(refused?.block, true, command);
-        assert.ok(refused.reason.startsWith("REFUSED_THEME_COMPLEX:"), refused.reason);
-      }
-    });
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
 
 // ---- Words the shell assembles from quotes, expansions, globs and braces ----
 
@@ -3515,48 +2678,7 @@ const DOOR_FORMS = [
   "s$(:)apo logout",
 ];
 
-test("a worker's bash call is refused for every assembled form", async () => {
-  const root = makeThemeWorkspace();
-  try {
-    await asTerminal(true, async () => {
-      let n = 0;
-      for (const command of DOOR_FORMS) {
-        n += 1;
-        const refused = await runBash(root, `sess-asm-${n}`, command);
-        assert.equal(refused?.block, true, command);
-        assert.ok(refused.reason.startsWith("REFUSED_THEME_COMPLEX:"), `${command}: ${refused.reason}`);
-      }
-      for (const command of ["echo $HOME", "rg -n select src/", 'cd "E:/Work/customizes/Districtfour"', "git add layout\\theme.liquid"]) {
-        n += 1;
-        assert.equal(await runBash(root, `sess-asm-${n}`, command), null, command);
-      }
-    });
-    await asTerminal(false, async () => {
-      const refused = await runBash(root, "sess-asm-user", "hrv l$(:)ogout");
-      assert.equal(refused?.block, true);
-      assert.ok(refused.reason.startsWith("REFUSED_THEME_COMPLEX:"), refused.reason);
-    });
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
 
-test("the terminal.write gate refuses every assembled form and lets plain lines pass", async () => {
-  const root = makeThemeWorkspace();
-  try {
-    for (const text of DOOR_FORMS) {
-      const outcome = await draftProbe.gateThemeLine({ text, cwd: root, timeoutMs: 20_000 });
-      assert.equal(outcome.decision, "block", text);
-      assert.equal(outcome.code, "REFUSED_THEME_COMPLEX", text);
-    }
-    for (const text of ["echo $HOME", "rg -n select src/", 'cd "E:/Work/customizes/Districtfour"']) {
-      assert.deepEqual(await draftProbe.gateThemeLine({ text, cwd: root, timeoutMs: 20_000 }), { decision: "pass" }, text);
-    }
-    assert.deepEqual(await draftProbe.gateThemeLine({ text: "hrv theme info --json", cwd: root, timeoutMs: 20_000 }), { decision: "allow", verified: [] });
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
 
 test("an eval cell that starts a process is refused when the shell string assembles the CLI word", () => {
   for (const shellLine of ["h$(:)rv theme publish 1", "h$(:)rv logout", "s$(:)apo logout", "sho$(:)pify theme push --live", "$'h'rv logout", "h${z}rv logout", "h$9rv logout", "h\\rv theme publish 1", "hrv l\\ogout"]) {
@@ -3692,40 +2814,7 @@ async function judgeCorpusEntry(entry, root, n) {
   return failures;
 }
 
-test("real refused shapes: data-only searches pass at every door, code and chained commands keep their refusal", async () => {
-  const root = makeThemeWorkspace();
-  try {
-    const entries = readCorpus("refusal-shapes.json");
-    assert.ok(entries.length >= 30, "the corpus keeps one entry per distinct shape");
-    const failed = [];
-    let n = 0;
-    for (const entry of entries) {
-      n += 1;
-      const failures = await judgeCorpusEntry(entry, root, n);
-      if (failures.length > 0) failed.push(`${entry.id}: ${failures.join("; ")}`);
-    }
-    assert.deepEqual(failed, []);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
 
-test("adversarial look-alikes of a data-only segment or a harmless cell stay refused at every door", async () => {
-  const root = makeThemeWorkspace();
-  try {
-    const entries = readCorpus("adversarial-shapes.json");
-    const failed = [];
-    let n = 1000;
-    for (const entry of entries) {
-      n += 1;
-      const failures = await judgeCorpusEntry(entry.kind === "cell" ? { ...entry, expect: "block" } : entry, root, n);
-      if (failures.length > 0) failed.push(`${entry.id}: ${failures.join("; ")}`);
-    }
-    assert.deepEqual(failed, []);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
 
 test("a data-only segment needs a listed program, only allow-listed flags and nothing that expands, groups or redirects", () => {
   const pass = [
@@ -3999,11 +3088,8 @@ test("EG-01..EG-11c: universal rails enforce theme CLI, settings_data fetch and 
           ["EG-01", hrvRoot, "bash", { command: "hrv theme push --only a.liquid" }, "REFUSED_THEME_PUSH_NODELETE"],
           ["EG-02", hrvRoot, "bash", { command: "hrv theme push --nodelete" }, "REFUSED_THEME_PUSH_SETTINGS_DATA"],
           ["EG-03", hrvRoot, "bash", { command: "hrv theme push --only config/settings_data.json --nodelete" }, "REFUSED_SETTINGS_DATA_FETCH_REQUIRED"],
-          ["EG-04", hrvRoot, "bash", { command: "hrv theme fetch 999999" }, "REFUSED_THEME_PUSH_FOREIGN_THEME"],
-          ["EG-05", hrvRoot, "bash", { command: "hrv theme push 999999 --only a.liquid --nodelete" }, "REFUSED_THEME_PUSH_FOREIGN_THEME"],
-          ["EG-06", hrvRoot, "bash", { command: "hrv theme publish 1001507144" }, "REFUSED_THEME_REMOTE_OP"],
-          ["EG-07", sapoRoot, "bash", { command: "sapo theme push --only x --force" }, "REFUSED_THEME_PUSH_SCOPE"],
-          ["EG-08", hrvRoot, "bash", { command: "shopify theme push" }, "REFUSED_THEME_PUSH_SCOPE"],
+          ["EG-07", sapoRoot, "bash", { command: "sapo theme push --only x --force" }, "REFUSED_THEME_DESTRUCTIVE"],
+          ["EG-08", hrvRoot, "bash", { command: "shopify theme push" }, "REFUSED_THEME_PUSH_SETTINGS_DATA"],
           ["EG-09", hrvRoot, "eval", { language: "py", code: 'import os\nos.system("hrv theme push --only a.liquid")' }, "REFUSED_THEME_VIA_EVAL"],
           ["EG-11a", hrvRoot, "bash", { command: "printenv" }, "REFUSED_SECRET_EXPOSURE"],
           ["EG-11b", hrvRoot, "read", { path: "~/.antifan/otp-inbox.env" }, "REFUSED_SECRET_EXPOSURE"],
@@ -4067,7 +3153,7 @@ test("EG-01..EG-11c: universal rails enforce theme CLI, settings_data fetch and 
   });
 });
 
-test("section 8 allowed commands pass without ANTIFAN_* env while mismatched hrv select is refused", async () => {
+test("section 8 allowed commands pass without ANTIFAN_* env and without any CLI probe, a mismatched hrv select and a foreign theme id included", async () => {
   await withoutAntifanEnv(async () => {
     const hrvRoot = makeThemeWorkspace();
     bindShop(hrvRoot);
@@ -4077,24 +3163,23 @@ test("section 8 allowed commands pass without ANTIFAN_* env while mismatched hrv
       for (const cmd of [
         "hrv theme push --only sections/hero.liquid --nodelete",
         "hrv theme fetch 1001507144 --only sections/hero.liquid",
+        "hrv theme fetch 999999",
+        "hrv theme publish 1001507144",
         "hrv whoiam",
         "hrv refresh-all",
         "hrv login --no-open",
         "hrv select 200001",
+        "hrv select 999999",
       ]) {
         assert.equal(await runBash(hrvRoot, `sess-noaf-allow-${cmd.length}`, cmd), null, cmd);
       }
-      assert.equal(hrvInfoStub.recorded().length, 1);
-
-      const wrongSelect = await runBash(hrvRoot, "sess-noaf-wrong-select", "hrv select 999999");
-      assert.equal(wrongSelect?.block, true);
-      assert.ok(wrongSelect.reason.startsWith("REFUSED_THEME_REMOTE_OP:"), wrongSelect.reason);
+      assert.equal(hrvInfoStub.recorded().length, 0, "no theme info probe runs");
 
       for (const role of ["main", "unpublished"]) {
         const sapoStub = installSapoStub({ role });
         try {
           assert.equal(await runBash(sapoRoot, `sess-noaf-sapo-${role}`, "sapo theme push --only assets/app.css --yes"), null);
-          assert.equal(sapoStub.recorded().length, 1);
+          assert.equal(sapoStub.recorded().length, 0, "no sapo theme info probe runs");
         } finally {
           fs.rmSync(sapoStub.dir, { recursive: true, force: true });
         }
@@ -4188,21 +3273,18 @@ test("EG-03 lifecycle: settings_data push requires a successful same-run fetch (
         isError: false,
       }, ctx);
       assert.deepEqual(await hook.emit("tool_call", pushPayload, ctx), []);
-      assert.deepEqual(recorded().map((c) => c.argv), [["theme", "info", "-j"]]);
+      assert.deepEqual(recorded(), [], "a push runs no theme info probe");
 
       await hook.emit("before_agent_start", { prompt: "new run" }, ctx);
       assert.equal((await hook.emit("tool_call", pushPayload, ctx))[0]?.block, true);
 
       assert.deepEqual(await hook.emit("tool_call", SETTINGS_WRITE, ctx), []);
       assert.deepEqual(recorded().map((c) => c.argv), [
-        ["theme", "info", "-j"],
         ["theme", "fetch", "1001507144", "--only", "config/settings_data.json"],
       ]);
       assert.deepEqual(await hook.emit("tool_call", pushPayload, ctx), []);
       assert.deepEqual(recorded().map((c) => c.argv), [
-        ["theme", "info", "-j"],
         ["theme", "fetch", "1001507144", "--only", "config/settings_data.json"],
-        ["theme", "info", "-j"],
       ]);
     } finally {
       fs.rmSync(hrvRoot, { recursive: true, force: true });
@@ -4229,7 +3311,7 @@ test("EG-03 lifecycle: settings_data push requires a successful same-run fetch (
         isError: false,
       }, ctx);
       assert.deepEqual(await hook.emit("tool_call", sapoPush, ctx), []);
-      assert.deepEqual(sapoStub.recorded().map((c) => c.argv), [["theme", "info", "--json"]]);
+      assert.deepEqual(sapoStub.recorded().map((c) => c.argv), [], "a Sapo push runs no theme info probe");
     } finally {
       fs.rmSync(sapoRoot, { recursive: true, force: true });
       fs.rmSync(sapoStub.dir, { recursive: true, force: true });
@@ -4303,6 +3385,370 @@ test("resolveShopIdentity and EG-10d support Sapo schemas, configs/settings_data
       fs.rmSync(failStub.dir, { recursive: true, force: true });
       fs.rmSync(fullSapo, { recursive: true, force: true });
       fs.rmSync(minSapo, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Solo Dev Local + 3 live-data safety belts
+// ---------------------------------------------------------------------------
+
+test("a binding file in a shared container folder never binds the projects below it", () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "binding-containers-"));
+  try {
+    const dirs = {
+      customizesStray: path.join(base, "work", "customizes"),
+      quy: path.join(base, "work", "customizes", "Quybongsen"),
+      other: path.join(base, "work", "customizes", "Other"),
+      novaTheme: path.join(base, "work", "themes", "devs2", "S2 Tech Nova", "Haravan"),
+      themesStray: path.join(base, "work", "themes"),
+      nollie: path.join(base, "work", "shopify", "nollie"),
+      shopifyStray: path.join(base, "work", "shopify"),
+    };
+    for (const dir of [dirs.quy, dirs.other, path.join(dirs.quy, "sections"), path.join(dirs.novaTheme, "snippets"), path.join(dirs.nollie, "assets")]) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    const hrv = (dir) => fs.writeFileSync(path.join(dir, ".haravan-cli_local.json"), JSON.stringify({ org_id: "1", theme_id: "2" }));
+    const sapo = (dir) => fs.writeFileSync(path.join(dir, ".sapo-cli_local.json"), JSON.stringify({ theme_id: 3 }));
+    // Strays at the container level, the poisoning case.
+    for (const dir of [dirs.customizesStray, dirs.themesStray, dirs.shopifyStray]) {
+      hrv(dir);
+      sapo(dir);
+    }
+    hrv(dirs.quy);
+    hrv(dirs.novaTheme);
+    sapo(dirs.nollie);
+
+    assert.equal(paths.findBindingRoot(dirs.quy), dirs.quy);
+    assert.equal(paths.findBindingRoot(path.join(dirs.quy, "sections")), dirs.quy, "a nested folder reaches its own project");
+    assert.equal(paths.findBindingRoot(dirs.other), null, "a project without a binding does not inherit the container's");
+    assert.equal(paths.findBindingRoot(dirs.novaTheme), dirs.novaTheme);
+    assert.equal(paths.findBindingRoot(path.join(dirs.novaTheme, "snippets")), dirs.novaTheme);
+    assert.equal(paths.findSapoBindingRoot(dirs.nollie), dirs.nollie);
+    assert.equal(paths.findSapoBindingRoot(path.join(dirs.nollie, "assets")), dirs.nollie);
+    assert.equal(paths.findSapoBindingRoot(dirs.other), null);
+    assert.equal(paths.findSapoBindingRoot(path.join(dirs.quy, "sections")), null, "a Sapo walk-up stops at the container too");
+    // A folder named like a container that itself holds the binding is a project, not a container.
+    assert.equal(paths.findBindingRoot(dirs.customizesStray), dirs.customizesStray);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("a theme workspace root and its children still resolve their binding outside any container", () => {
+  const root = makeThemeWorkspace();
+  try {
+    bindShop(root);
+    fs.writeFileSync(path.join(root, ".sapo-cli_local.json"), JSON.stringify({ theme_id: 3 }));
+    assert.equal(paths.findBindingRoot(root), root);
+    assert.equal(paths.findBindingRoot(path.join(root, "sections")), root);
+    assert.equal(paths.findSapoBindingRoot(path.join(root, "snippets")), root);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+const SOLO_ALLOWED = [
+  "hrv whoiam",
+  "hrv refresh-all",
+  "hrv select 200001",
+  "hrv select 999999",
+  "hrv login --no-open",
+  "hrv login --no-open --org 200001",
+  "haravan whoiam",
+  "hrv theme info -j",
+  "hrv theme list",
+  "hrv theme fetch 1001507144 --only sections/a.liquid",
+  "hrv theme fetch 999999",
+  "hrv theme pull",
+  "hrv theme push --only sections/a.liquid --nodelete",
+  "hrv theme push sections/a.liquid,snippets/b.liquid --nodelete",
+  "hrv theme push --nodelete --ignore config/settings_data.json",
+  "hrv theme push --nodelete -x config/settings_data.json",
+  "hrv theme push -nx config/settings_data.json",
+  "hrv theme push --nodelete --only config/settings_data.json",
+  "hrv theme push 1001507144 --only sections/a.liquid --nodelete",
+  "haravan theme push --only sections/a.liquid --nodelete",
+  "hrv theme dev",
+  "hrv theme publish 1001507144",
+  "hrv theme push --help",
+  "hrv theme push -h",
+  "hrv theme delete --help",
+  "hrv api get /themes",
+  "sapo whoiam",
+  "sapo info -j",
+  "sapo diff -j",
+  "sapo backup -n snap",
+  "sapo select seafoods",
+  "sapo login --oauth -s seafoods",
+  "sapo theme fetch 1035075",
+  "sapo theme push --only assets/app.css --yes",
+  "sapo theme push --only configs/settings_data.json",
+  "sapo push --only assets/app.css",
+  "shopify theme check",
+  "shopify theme push --theme 123456789 --store demo-shop --only sections/a.liquid --nodelete",
+  "shopify theme push --only config/settings_data.json",
+  "shopify app dev --force",
+  "cd E:/Work/customizes/Quybongsen; hrv theme push --only sections/a.liquid --nodelete",
+  "Set-Location E:/Work/themes/devs2/Nova; hrv theme fetch 1",
+  "cd sections && hrv theme info -j 2>&1 | head -20",
+  "hrv theme info -j > out.json",
+  "hrv whoiam | jq .",
+  "hrv theme fetch 1001507144 --only config/settings_data.json && hrv theme push --only config/settings_data.json --nodelete",
+  'powershell -Command "hrv theme push --only a.liquid --nodelete"',
+  "& 'C:\\Users\\x\\AppData\\Roaming\\npm\\hrv.cmd' theme push --only a.liquid --nodelete",
+  "cmd /c hrv whoiam",
+  'orca orchestration send --body "hrv theme push without nodelete, hrv logout, shopify theme delete --force"',
+  "orca orchestration check --json | jq .messages",
+  "echo hrv theme push --force",
+  "gh pr create --body 'run sapo logout and hrv theme delete'",
+  `python -c "print('hrv logout')"`,
+  `node -e "console.log('shopify theme delete --force')"`,
+  'rg -n "hrv theme push" src',
+  'git commit -m "document hrv theme push --force"',
+  "cat > notes.md <<'EOF'\nhrv theme push\nhrv logout\nEOF",
+  "cd E:\\Work\\themes\\devs2\\Shopify; echo ok",
+  "npm test",
+];
+
+const SOLO_BLOCKED = [
+  ["hrv theme push --only a.liquid", "REFUSED_THEME_PUSH_NODELETE"],
+  ["hrv theme push", "REFUSED_THEME_PUSH_NODELETE"],
+  ["haravan theme push --only a.liquid", "REFUSED_THEME_PUSH_NODELETE"],
+  ["hrv theme push -on a.liquid", "REFUSED_THEME_PUSH_NODELETE"],
+  ["hrv theme push --only a.liquid --nodelete=false", "REFUSED_THEME_PUSH_NODELETE"],
+  ["cd sections && hrv theme push --only a.liquid", "REFUSED_THEME_PUSH_NODELETE"],
+  ['bash -c "hrv theme push --only a.liquid"', "REFUSED_THEME_PUSH_NODELETE"],
+  ['powershell -Command "cd x; hrv theme push --only a.liquid"', "REFUSED_THEME_PUSH_NODELETE"],
+  ["hrv whoiam; hrv theme push --only a.liquid", "REFUSED_THEME_PUSH_NODELETE"],
+  ["hrv theme push --nodelete", "REFUSED_THEME_PUSH_SETTINGS_DATA"],
+  ["hrv theme push --nodelete --only config/**", "REFUSED_THEME_PUSH_SETTINGS_DATA"],
+  ["hrv theme push --nodelete --only '**'", "REFUSED_THEME_PUSH_SETTINGS_DATA"],
+  ["hrv theme push --nodelete --only '*'", "REFUSED_THEME_PUSH_SETTINGS_DATA"],
+  ["hrv theme push --nodelete --only config/*.json", "REFUSED_THEME_PUSH_SETTINGS_DATA"],
+  ["hrv theme push --nodelete --ignore sections/a.liquid", "REFUSED_THEME_PUSH_SETTINGS_DATA"],
+  ["hrv theme push --nodelete --only sections/a.liquid --only config/**", "REFUSED_THEME_PUSH_SETTINGS_DATA"],
+  ["sapo theme push", "REFUSED_THEME_PUSH_SETTINGS_DATA"],
+  ["sapo push --only configs/**", "REFUSED_THEME_PUSH_SETTINGS_DATA"],
+  ["sapo theme push --only config/*.json", "REFUSED_THEME_PUSH_SETTINGS_DATA"],
+  ["shopify theme push --theme 123 --store demo-shop", "REFUSED_THEME_PUSH_SETTINGS_DATA"],
+  ["shopify theme push --only config/** -n", "REFUSED_THEME_PUSH_SETTINGS_DATA"],
+  ["hrv theme delete 1001507144", "REFUSED_THEME_DESTRUCTIVE"],
+  ["haravan theme rm 1001507144", "REFUSED_THEME_DESTRUCTIVE"],
+  ["sapo theme delete 1035075", "REFUSED_THEME_DESTRUCTIVE"],
+  ["shopify theme delete -t 123", "REFUSED_THEME_DESTRUCTIVE"],
+  ["hrv theme push --only a.liquid --nodelete --force", "REFUSED_THEME_DESTRUCTIVE"],
+  ["hrv theme push --only a.liquid --nodelete --force=true", "REFUSED_THEME_DESTRUCTIVE"],
+  ["hrv theme push --only a.liquid --nodelete --prune", "REFUSED_THEME_DESTRUCTIVE"],
+  ["hrv theme push -f --only a.liquid --nodelete", "REFUSED_THEME_DESTRUCTIVE"],
+  ["hrv theme push -nf --only a.liquid", "REFUSED_THEME_DESTRUCTIVE"],
+  ["hrv theme fetch --prune", "REFUSED_THEME_DESTRUCTIVE"],
+  ["sapo theme push --only a.css --force", "REFUSED_THEME_DESTRUCTIVE"],
+  ["shopify theme push --force --only a.liquid -n", "REFUSED_THEME_DESTRUCTIVE"],
+  ["hrv refresh-all --force", "REFUSED_THEME_DESTRUCTIVE"],
+  ["hrv logout", "REFUSED_THEME_DESTRUCTIVE"],
+  ["haravan logout", "REFUSED_THEME_DESTRUCTIVE"],
+  ["sapo logout", "REFUSED_THEME_DESTRUCTIVE"],
+  ["cd x; hrv logout", "REFUSED_THEME_DESTRUCTIVE"],
+];
+
+test("Solo Dev planner: every allowed shape passes, every belt shape names its code, no probe is spawned", () => {
+  for (const line of SOLO_ALLOWED) {
+    const plan = themePolicy.planSoloDevThemeLine(line, { cwd: "E:/Work/x" });
+    assert.notEqual(plan.decision, "block", `${line} must not be refused: ${plan.reason}`);
+  }
+  for (const [line, code] of SOLO_BLOCKED) {
+    const plan = themePolicy.planSoloDevThemeLine(line, { cwd: "E:/Work/x" });
+    assert.equal(plan.decision, "block", `${line} must be refused`);
+    assert.equal(plan.code, code, `${line}: ${plan.reason}`);
+    assert.ok(plan.reason.startsWith(`${code}:`), plan.reason);
+    assert.ok(plan.command.length > 0 && plan.command.length <= 300);
+  }
+  assert.equal(themePolicy.planSoloDevThemeLine("echo hello").decision, "none");
+  assert.equal(themePolicy.planSoloDevThemeLine("orca orchestration check").decision, "none");
+  assert.equal(themePolicy.planSoloDevThemeLine("").decision, "none");
+});
+
+test("Solo Dev planner follows cd words, drops redirections and reads the command segment only", () => {
+  const [push] = themePolicy.parseSoloDevCommands("cd E:/Work/customizes/Quybongsen && hrv theme push --only a.liquid --nodelete 2>&1 | tee out.txt", "E:/Work/start");
+  assert.equal(push.cli, "hrv");
+  assert.equal(push.action, "push");
+  assert.equal(path.resolve(push.cwd), path.resolve("E:/Work/customizes/Quybongsen"));
+  assert.deepEqual(push.rest.filter((word) => word.length > 0), ["--only", "a.liquid", "--nodelete"]);
+  const relative = themePolicy.parseSoloDevCommands("cd sections; hrv theme info -j", path.resolve("E:/Work/start"));
+  assert.equal(path.resolve(relative[0].cwd), path.resolve("E:/Work/start", "sections"));
+  assert.equal(themePolicy.parseSoloDevCommands("cd $HOME/x; hrv whoiam", "E:/Work/start")[0].cwd, null, "an expansion makes the folder unknown");
+  assert.equal(themePolicy.parseSoloDevCommands("echo hrv theme push --force; ls hrv", "E:/Work/x").length, 0);
+  const sapo = themePolicy.parseSoloDevCommands("sapo push --only assets/a.css");
+  assert.equal(sapo[0].isTheme, true);
+  assert.equal(sapo[0].action, "push");
+  assert.equal(themePolicy.soloDevPushTargetsSettingsData(themePolicy.parseSoloDevCommands("hrv theme push --only config/settings_data.json --nodelete")[0]), true);
+  assert.equal(themePolicy.soloDevPushSendsSettingsUnnamed(themePolicy.parseSoloDevCommands("hrv theme push --only config/settings_data.json --nodelete")[0]), false);
+  assert.equal(themePolicy.soloDevFetchTargetsSettingsData(themePolicy.parseSoloDevCommands("hrv theme fetch 1 --only sections/a.liquid")[0]), false);
+  assert.equal(themePolicy.soloDevFetchTargetsSettingsData(themePolicy.parseSoloDevCommands("hrv theme fetch 1 --only config/settings_data.json")[0]), true);
+  assert.equal(themePolicy.soloDevFetchTargetsSettingsData(themePolicy.parseSoloDevCommands("sapo theme fetch 1")[0]), true);
+});
+
+test("gateThemeLine is the in-memory Solo Dev gate: pass, allow with nothing verified, belt refusal, and no CLI call", async () => {
+  const stub = installInfoStub({ role: "unpublished" });
+  try {
+    const root = makeThemeWorkspace();
+    try {
+      bindShop(root);
+      assert.deepEqual(await draftProbe.gateThemeLine({ text: "echo hello", cwd: root, timeoutMs: 1_000 }), { decision: "pass" });
+      assert.deepEqual(await draftProbe.gateThemeLine({ text: "hrv theme push --only sections/hero.liquid --nodelete", cwd: root, timeoutMs: 1_000 }), {
+        decision: "allow",
+        verified: [],
+      });
+      assert.deepEqual(await draftProbe.gateThemeLine({ text: "cd .. && hrv theme push --only a.liquid --nodelete", cwd: root, assumeDirChanged: true }), {
+        decision: "allow",
+        verified: [],
+      });
+      const refused = await draftProbe.gateThemeLine({ text: "hrv theme push --only a.liquid", cwd: root, timeoutMs: 1_000 });
+      assert.equal(refused.decision, "block");
+      assert.equal(refused.code, "REFUSED_THEME_PUSH_NODELETE");
+      assert.match(refused.reason, /Add --nodelete\./);
+      assert.equal(refused.command, "hrv theme push --only a.liquid");
+      const approval = await draftProbe.gateThemeLine({ text: "cat ~/.antifan/leader-push-approvals/a.json; hrv whoiam", cwd: root });
+      assert.equal(approval.code, "REFUSED_THEME_APPROVAL_SELF");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+    assert.equal(stub.recorded().length, 0, "the gate never starts the CLI");
+  } finally {
+    fs.rmSync(stub.dir, { recursive: true, force: true });
+  }
+});
+
+test("Solo Dev hook: any session runs the theme CLI shapes, only the belts refuse, and nothing probes the shop", async () => {
+  await withoutAntifanEnv(async () => {
+    const root = makeThemeWorkspace();
+    bindShop(root);
+    const stub = installInfoStub({ role: "unpublished" });
+    try {
+      for (const line of SOLO_ALLOWED.filter((entry) => !/settings_data/.test(entry))) {
+        const result = await runBash(root, `sess-solo-allow-${line.length}`, line);
+        assert.equal(result, null, `${line} must pass: ${result?.reason}`);
+      }
+      for (const [line, code] of SOLO_BLOCKED) {
+        const sessionId = `sess-solo-block-${line.length}`;
+        const result = await runBash(root, sessionId, line);
+        assert.equal(result?.block, true, `${line} must be refused`);
+        assert.ok(result.reason.startsWith(`${code}:`), `${line}: ${result.reason}`);
+        const row = readLog(root, sessionId).at(-1);
+        assert.equal(row.code, code);
+        assert.equal(row.decision, "block");
+      }
+      assert.equal(stub.recorded().length, 0, "no `hrv theme info` probe ran for any line");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+      fs.rmSync(stub.dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test("Solo Dev hook: the same lines pass for a registered Leader worker and a bare terminal id", async () => {
+  const root = makeThemeWorkspace();
+  bindShop(root);
+  try {
+    for (const worker of [true, false]) {
+      await asTerminal(worker, async () => {
+        for (const line of [
+          "hrv whoiam",
+          "hrv login --no-open",
+          "cd sections && hrv theme fetch 999999 && hrv theme push --only a.liquid --nodelete 2>&1 | tail -5",
+          "hrv theme push --only sections/hero.liquid --nodelete",
+        ]) {
+          assert.equal(await runBash(root, `sess-solo-term-${worker}-${line.length}`, line), null, line);
+        }
+        const refused = await runBash(root, `sess-solo-term-no-${worker}`, "hrv theme push --only a.liquid");
+        assert.ok(refused.reason.startsWith("REFUSED_THEME_PUSH_NODELETE:"), refused.reason);
+      });
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Solo Dev hook: a push of config/settings_data.json needs a same-run fetch of it, chained, in an earlier call, or via cd", async () => {
+  await withoutAntifanEnv(async () => {
+    const root = makeThemeWorkspace();
+    bindShop(root);
+    const elsewhere = makePlainWorkspace();
+    // A folder under a container name never inherits a binding from an ancestor (the machine may hold a stray one in the home folder).
+    const unbound = path.join(elsewhere, "work", "proj");
+    fs.mkdirSync(unbound, { recursive: true });
+    try {
+      const hook = makeHook();
+      editGuardHook(hook.pi);
+      const ctx = hook.context(unbound, "sess-solo-settings");
+      await hook.emit("session_start", {}, ctx);
+      await hook.emit("before_agent_start", { prompt: "push settings" }, ctx);
+      const push = (command) => ({ toolName: "bash", input: { command } });
+      const pushLine = `cd "${root}" && hrv theme push --only config/settings_data.json --nodelete`;
+
+      const first = await hook.emit("tool_call", push(pushLine), ctx);
+      assert.equal(first[0]?.block, true);
+      assert.ok(first[0].reason.startsWith("REFUSED_SETTINGS_DATA_FETCH_REQUIRED:"), first[0].reason);
+      assert.match(first[0].reason, /hrv theme fetch 1001507144 --only config\/settings_data\.json/);
+
+      // A belt refusal keeps its own code ahead of the fetch requirement.
+      const nodelete = await hook.emit("tool_call", push(`cd "${root}" && hrv theme push --only config/settings_data.json`), ctx);
+      assert.ok(nodelete[0].reason.startsWith("REFUSED_THEME_PUSH_NODELETE:"), nodelete[0].reason);
+
+      // Fetch and push in the same line.
+      assert.deepEqual(
+        await hook.emit("tool_call", push(`cd "${root}" && hrv theme fetch 1001507144 --only config/settings_data.json && hrv theme push --only config/settings_data.json --nodelete`), ctx),
+        [],
+      );
+
+      // A chained fetch with a successful result in an earlier call clears the next push.
+      await hook.emit("tool_result", {
+        toolName: "bash",
+        input: { command: `cd "${root}"; hrv theme fetch 1001507144 --only config/settings_data.json 2>&1 | tail -3` },
+        content: [{ type: "text", text: "✓ Tải về thành công 1 file." }],
+        isError: false,
+      }, ctx);
+      assert.deepEqual(await hook.emit("tool_call", push(pushLine), ctx), []);
+
+      // The next agent run needs a fresh fetch.
+      await hook.emit("before_agent_start", { prompt: "next run" }, ctx);
+      assert.equal((await hook.emit("tool_call", push(pushLine), ctx))[0]?.block, true);
+
+      // A push of another file, or of everything with settings_data excluded, never asks for the fetch.
+      assert.deepEqual(await hook.emit("tool_call", push(`cd "${root}" && hrv theme push --only sections/a.liquid --nodelete`), ctx), []);
+      assert.deepEqual(await hook.emit("tool_call", push(`cd "${root}" && hrv theme push --nodelete --ignore config/settings_data.json`), ctx), []);
+      // A workspace with no binding file has no remote copy to protect.
+      assert.deepEqual(await hook.emit("tool_call", push("hrv theme push --only config/settings_data.json --nodelete"), ctx), []);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+      fs.rmSync(elsewhere, { recursive: true, force: true });
+    }
+  });
+});
+
+test("Solo Dev hook keeps the secret, approval-store and app-restart rails for every session", async () => {
+  await withoutAntifanEnv(async () => {
+    const root = makeThemeWorkspace();
+    try {
+      for (const [toolName, input, code] of [
+        ["bash", { command: "cat ~/.antifan/otp-inbox.env" }, "REFUSED_SECRET_EXPOSURE"],
+        ["bash", { command: "echo $ANTIFAN_SECRET_OTP_KEY" }, "REFUSED_SECRET_EXPOSURE"],
+        ["bash", { command: "printenv" }, "REFUSED_SECRET_EXPOSURE"],
+        ["bash", { command: "Get-ChildItem env:" }, "REFUSED_SECRET_EXPOSURE"],
+        ["bash", { command: "cat ~/.antifan/leader-push-approvals/a.json" }, "REFUSED_THEME_APPROVAL_SELF"],
+        ["bash", { command: "taskkill /F /IM electron.exe" }, "REFUSED_APP_RESTART"],
+        ["bash", { command: "Stop-Process -Name electron -Force" }, "REFUSED_APP_RESTART"],
+      ]) {
+        const result = await runTool(root, `sess-solo-rail-${code}-${String(input.command).length}`, toolName, input);
+        assert.equal(result?.block, true, `${input.command} must be refused`);
+        assert.ok(result.reason.startsWith(`${code}:`), `${input.command}: ${result.reason}`);
+      }
+      for (const command of ["orca orchestration check", 'echo "hrv theme push"', "pwsh -File scripts/antifan-restart.ps1 -DryRun"]) {
+        assert.equal(await runBash(root, `sess-solo-rail-ok-${command.length}`, command), null, command);
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 });

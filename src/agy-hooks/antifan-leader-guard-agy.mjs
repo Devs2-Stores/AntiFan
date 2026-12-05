@@ -476,6 +476,420 @@ export async function appRestartDenial(mapped, { guardPath = OMP_LEADER_GUARD, e
   }
 }
 
+/*
+ * Solo Dev Local + 3 live-data safety belts for every Agy session (owner policy 2026-12-05).
+ *
+ * A self-contained twin of `planSoloDevThemeLine` in src/omp-hooks/theme-push-policy.ts: this file is
+ * copied and run alone, so it carries no import from the OMP sources. It runs in memory (no spawn, no
+ * registry, no network) and only refuses what crosses a belt:
+ *   1. `hrv|haravan theme push` without `--nodelete`            -> REFUSED_THEME_PUSH_NODELETE
+ *   2. a push that would send config/settings_data.json unnamed -> REFUSED_THEME_PUSH_SETTINGS_DATA
+ *   3. `theme delete|rm`, `--force`, `--prune`, `hrv|sapo logout`, the otp-inbox key / ANTIFAN_SECRET_*
+ *      / a whole-environment dump, and a raw kill of AntiFan / Orca / daemon-host -> REFUSED_THEME_DESTRUCTIVE,
+ *      REFUSED_SECRET_EXPOSURE, REFUSED_APP_RESTART
+ * Everything else - `hrv login --no-open`, `whoiam`, `select`, `theme fetch|pull|info|list|push --only ...`,
+ * `cd <dir>; hrv ...`, `orca ... | jq`, `echo "hrv theme push"` - is allowed. Only a real command segment is
+ * read: a CLI name inside the arguments of another command is text.
+ */
+const SETTINGS_DATA_KEY = "config/settings_data.json";
+const SOLO_SKIP_WORDS = new Set(["call", "command", "exec", "nohup", "time", "env", "sudo", "npx", "bunx"]);
+const SOLO_CD_WORDS = new Set(["cd", "chdir", "set-location", "sl", "push-location", "pushd"]);
+const SOLO_SHELL_WORDS = new Set(["bash", "sh", "zsh", "dash", "ksh", "cmd", "powershell", "pwsh"]);
+const SOLO_SHELL_COMMAND_FLAG_RE = /^(?:-[a-z]*c|\/[ck]|-command)$/i;
+const SOLO_REDIRECT_RE = /^(?:\d*|&)(?:>>?|<)(.*)$/;
+const SOLO_DELETE_ACTIONS = new Set(["delete", "rm", "remove"]);
+const SOLO_FORCE_SHORT_ACTIONS = new Set(["push", "delete", "rm", "remove", "publish"]);
+const SOLO_MAX_DEPTH = 3;
+const SOLO_CLI_BASES = { hrv: "hrv", haravan: "hrv", "haravan-cli": "hrv", shopify: "shopify", sapo: "sapo" };
+
+const SOLO_CODES = {
+  PUSH_NODELETE: "REFUSED_THEME_PUSH_NODELETE",
+  PUSH_SETTINGS_DATA: "REFUSED_THEME_PUSH_SETTINGS_DATA",
+  DESTRUCTIVE: "REFUSED_THEME_DESTRUCTIVE",
+  SECRET_EXPOSURE: "REFUSED_SECRET_EXPOSURE",
+  APP_RESTART: "REFUSED_APP_RESTART",
+};
+
+function soloHeredocFree(text) {
+  return text
+    .replace(/<<-?[ \t]*(["']?)([A-Za-z_][\w.-]*)\1([^\n]*)\n[\s\S]*?\n[ \t]*\2(?=\r?\n|$)/g, (_all, _q, _tag, tail) => `${tail}\n`)
+    .replace(/@(["'])[ \t]*\r?\n[\s\S]*?\r?\n\1@/g, '""');
+}
+
+/** Shell words of `text` grouped by command: split on `;`, `&&`, `||`, `|`, `&` and line breaks outside quotes; quotes removed. */
+function soloSegments(text) {
+  const segments = [];
+  let words = [];
+  let word = "";
+  let hasWord = false;
+  let quote = null;
+  const endWord = () => {
+    if (hasWord) words.push(word);
+    word = "";
+    hasWord = false;
+  };
+  const endSegment = () => {
+    endWord();
+    if (words.length > 0) segments.push(words);
+    words = [];
+  };
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text.charAt(i);
+    if (quote !== null) {
+      if (ch === quote) quote = null;
+      else if (ch === "\\" && quote === '"' && text.charAt(i + 1) === '"') {
+        word += '"';
+        i += 1;
+      } else word += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      hasWord = true;
+    } else if (/\s/.test(ch) && ch !== "\n" && ch !== "\r") {
+      endWord();
+    } else if (ch === ";" || ch === "\n" || ch === "\r" || ch === "|") {
+      endSegment();
+    } else if (ch === "&") {
+      if (text.charAt(i - 1) === ">" || text.charAt(i + 1) === ">") {
+        word += ch;
+        hasWord = true;
+      } else endSegment();
+    } else {
+      word += ch;
+      hasWord = true;
+    }
+  }
+  endSegment();
+  return segments;
+}
+
+function soloWithoutRedirects(words) {
+  const out = [];
+  for (let i = 0; i < words.length; i += 1) {
+    const match = SOLO_REDIRECT_RE.exec(words[i]);
+    if (match === null) {
+      out.push(words[i]);
+      continue;
+    }
+    if (match[1] === "") i += 1;
+  }
+  return out;
+}
+
+function soloCdTarget(words, cwd) {
+  let i = 1;
+  let target;
+  while (i < words.length) {
+    const word = words[i];
+    const lower = word.toLowerCase();
+    if (lower === "/d" || lower === "-l" || lower === "-p") i += 1;
+    else if (lower === "-path" || lower === "-literalpath") {
+      target = words[i + 1];
+      break;
+    } else if (word.startsWith("-") && word.length > 1) i += 1;
+    else {
+      target = word;
+      break;
+    }
+  }
+  if (target === undefined || target.length === 0 || /[$%~`]/.test(target) || target === "-") return null;
+  if (/^(?:[A-Za-z]:[\\/]|[\\/])/.test(target)) return resolve(target);
+  return cwd === null ? null : resolve(cwd, target);
+}
+
+function soloBaseName(token) {
+  return String(token).split(/[\\/]/).pop().toLowerCase().replace(/\.(?:cmd|exe|ps1|bat|js|mjs|cjs)$/, "");
+}
+
+/** The CLI word of a command position: the bare word or a path to its binary, never a folder named after it (`E:/x/Shopify`). */
+function soloCliOf(token) {
+  const cli = SOLO_CLI_BASES[soloBaseName(token)];
+  if (cli === undefined) return null;
+  if (!/[\\/]/.test(token)) return cli;
+  const file = String(token).split(/[\\/]/).pop();
+  // A capitalised path word without an executable extension is a folder named after the CLI (`.../Haravan`), not the CLI.
+  return /^[A-Z]/.test(file) && !/^hrv$/i.test(file) && !/\.(?:cmd|exe|ps1|bat|js|mjs|cjs)$/i.test(file) ? null : cli;
+}
+
+function soloTrim(word) {
+  return word.replace(/[)}]+$/, "");
+}
+
+function soloGlobMatch(pattern, key) {
+  if (/[{}[\]!()]/.test(pattern)) return null;
+  const body = pattern
+    .split("**")
+    .map((part) =>
+      part
+        .split("*")
+        .map((piece) => piece.replace(/[.+^$|\\]/g, "\\$&").replace(/\?/g, "[^/]"))
+        .join("[^/]*"),
+    )
+    .join(".*");
+  return new RegExp(`^${body}$`).test(key);
+}
+
+/** `--only` / `--ignore` (and `-o` / `-x`, Sapo `-i`) file selections of one push or fetch. */
+function soloSelection(rest, actionWord, cli) {
+  const named = [];
+  const ignore = [];
+  const clean = (value) => value.replace(/^["']+|["']+$/g, "").replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+  let into = null;
+  for (const token of rest) {
+    if (!token.startsWith("-") || token === "-") {
+      if (into !== null) into.push(clean(token));
+      else if (actionWord === "push" && cli === "hrv") {
+        for (const file of token.split(",")) if (file.length > 0 && !/^\d+$/.test(file)) named.push(clean(file));
+      }
+      continue;
+    }
+    into = null;
+    const long = /^--(only|ignore)(?:=(.*))?$/i.exec(token);
+    if (long !== null) {
+      const target = long[1].toLowerCase() === "only" ? named : ignore;
+      if (long[2] !== undefined) {
+        if (long[2].length > 0) target.push(clean(long[2]));
+      } else into = target;
+      continue;
+    }
+    if (token.startsWith("--")) continue;
+    for (let i = 1; i < token.length; i += 1) {
+      const letter = token[i].toLowerCase();
+      if (letter !== "o" && letter !== "x" && !(cli === "sapo" && letter === "i")) continue;
+      const target = letter === "o" ? named : ignore;
+      const tail = token.slice(i + 1).replace(/^=/, "");
+      if (tail.length > 0) target.push(clean(tail));
+      else into = target;
+      break;
+    }
+  }
+  return { named, ignore };
+}
+
+function soloCommandFrom(cli, head, args) {
+  const flags = args.filter((word) => word.length > 1 && word.startsWith("-")).map((word) => soloTrim(word).toLowerCase());
+  const positional = (word) => !word.startsWith("-");
+  let top = "";
+  let action = "";
+  let actionIndex = -1;
+  let isTheme = false;
+  let themeAt = -1;
+  for (let i = 0; i < args.length; i += 1) {
+    const word = args[i];
+    if (word.toLowerCase() === "theme") {
+      themeAt = i;
+      break;
+    }
+    if (positional(word) && !/^\d+$/.test(word) && !(i > 0 && args[i - 1].startsWith("-"))) break;
+  }
+  if (themeAt >= 0) {
+    top = "theme";
+    isTheme = true;
+    for (let i = themeAt + 1; i < args.length; i += 1) {
+      if (positional(args[i])) {
+        action = soloTrim(args[i]).toLowerCase();
+        actionIndex = i;
+        break;
+      }
+    }
+  } else {
+    const at = args.findIndex(positional);
+    if (at >= 0) {
+      top = soloTrim(args[at]).toLowerCase();
+      actionIndex = at;
+      if (cli === "sapo") {
+        action = top === "pull" ? "fetch" : top;
+        isTheme = top === "push" || top === "fetch" || top === "pull" || top === "dev";
+      }
+    }
+  }
+  return {
+    cli,
+    isTheme,
+    top,
+    action,
+    flags,
+    rest: actionIndex >= 0 ? args.slice(actionIndex + 1) : [],
+    help: flags.some((flag) => flag === "--help" || flag === "-h"),
+    text: [head, ...args].join(" ").slice(0, 300),
+  };
+}
+
+function soloCollect(source, cwd, depth, found) {
+  let here = cwd;
+  for (const raw of soloSegments(soloHeredocFree(source))) {
+    const words = soloWithoutRedirects(raw);
+    let i = 0;
+    for (; i < words.length; i += 1) {
+      const word = words[i].replace(/^[({]+/, "");
+      if (word.length === 0 || /^[A-Za-z_]\w*=/.test(word) || /^\$env:\w+=/i.test(word) || SOLO_SKIP_WORDS.has(word.toLowerCase())) continue;
+      break;
+    }
+    const head = (words[i] ?? "").replace(/^[({]+/, "");
+    if (head.length === 0) continue;
+    const base = soloBaseName(head).replace(/\.(?:js|mjs|cjs)$/, "");
+    if (SOLO_CD_WORDS.has(base)) {
+      here = soloCdTarget(words.slice(i), here);
+      continue;
+    }
+    const cli = soloCliOf(head);
+    if (cli !== null) {
+      found.push(soloCommandFrom(cli, head, words.slice(i + 1)));
+      continue;
+    }
+    if (SOLO_SHELL_WORDS.has(base) && depth < SOLO_MAX_DEPTH) {
+      const rest = words.slice(i + 1);
+      const at = rest.findIndex((word) => SOLO_SHELL_COMMAND_FLAG_RE.test(word));
+      if (at >= 0) soloCollect(rest.slice(at + 1).join(" "), here, depth + 1, found);
+    }
+  }
+}
+
+function soloSettingsKeys(cli) {
+  return cli === "sapo" ? [SETTINGS_DATA_KEY, "configs/settings_data.json"] : [SETTINGS_DATA_KEY];
+}
+
+function soloIgnores(ignore, key) {
+  return ignore.some((pattern) => pattern === key || soloGlobMatch(pattern, key) === true);
+}
+
+/** Whether an `--only` pattern may reach `key`. A bare `*` is read as "everything": the CLIs differ on whether it crosses `/`. */
+function soloReaches(pattern, key) {
+  return pattern === "*" || soloGlobMatch(pattern, key) !== false;
+}
+
+/** A push that would send the settings file without naming it: no `--only`, or an `--only` glob that reaches it, and no `--ignore` of it. */
+function soloPushSendsSettingsUnnamed(cmd) {
+  if (cmd.action !== "push") return false;
+  const { named, ignore } = soloSelection(cmd.rest, "push", cmd.cli);
+  return soloSettingsKeys(cmd.cli).some(
+    (key) => !soloIgnores(ignore, key) && (named.length === 0 || named.some((pattern) => pattern !== key && soloReaches(pattern, key))),
+  );
+}
+
+function soloHasNodelete(flags) {
+  return flags.some((flag) => {
+    if (flag === "--nodelete") return true;
+    if (flag.startsWith("--") || !flag.startsWith("-")) return false;
+    for (const letter of flag.slice(1)) {
+      if (letter === "n") return true;
+      if (letter !== "j" && letter !== "b") return false;
+    }
+    return false;
+  });
+}
+
+/** The belt one theme-CLI command crosses, as `CODE: reason`, or null. `--help` crosses none. */
+function soloCommandRefusal(cmd) {
+  if (cmd.help) return null;
+  const refuse = (code, why) => `${code}: '${cmd.text}' ${why}`;
+  if (cmd.top === "logout" && (cmd.cli === "hrv" || cmd.cli === "sapo")) {
+    return refuse(SOLO_CODES.DESTRUCTIVE, `signs the shared ${cmd.cli === "hrv" ? "Haravan" : "Sapo"} login out for every project on this machine. Do not run logout; ask the owner if it is really needed.`);
+  }
+  if (cmd.isTheme && SOLO_DELETE_ACTIONS.has(cmd.action)) {
+    return refuse(SOLO_CODES.DESTRUCTIVE, `deletes a theme on the shop. Do not run theme ${cmd.action}; the owner deletes themes in the admin.`);
+  }
+  if (cmd.cli !== "shopify" || cmd.isTheme) {
+    const long = cmd.flags.find((flag) => flag === "--force" || flag.startsWith("--force=") || flag === "--prune" || flag.startsWith("--prune="));
+    const short =
+      long === undefined && (SOLO_FORCE_SHORT_ACTIONS.has(cmd.action) || cmd.top === "refresh-all")
+        ? cmd.flags.find((flag) => /^-[a-z]+$/.test(flag) && flag.includes("f"))
+        : undefined;
+    const used = long ?? short;
+    if (used !== undefined) {
+      return refuse(
+        SOLO_CODES.DESTRUCTIVE,
+        `uses ${used.startsWith("--prune") ? "--prune, which deletes local files missing on the shop" : "--force, which overwrites changes made on the shop"}. Remove the flag and run it again.`,
+      );
+    }
+  }
+  if (cmd.cli === "hrv" && cmd.isTheme && cmd.action === "push" && !soloHasNodelete(cmd.flags)) {
+    return refuse(SOLO_CODES.PUSH_NODELETE, "has no --nodelete, so hrv would delete every shop file this folder does not hold (apps' snippets and assets included). Add --nodelete.");
+  }
+  if (cmd.isTheme && cmd.action === "push" && soloPushSendsSettingsUnnamed(cmd)) {
+    return refuse(
+      SOLO_CODES.PUSH_SETTINGS_DATA,
+      `would also push ${SETTINGS_DATA_KEY}, which the shop admin rewrites whenever the merchant saves. Add --ignore ${SETTINGS_DATA_KEY} (or -x), name the files with --only, or fetch it first (hrv theme fetch <themeId> --only ${SETTINGS_DATA_KEY}) and push --only ${SETTINGS_DATA_KEY} --nodelete.`,
+    );
+  }
+  return null;
+}
+
+/** The otp-inbox read-key file, or anything under a `.antifan/otp-inbox` folder. */
+const SOLO_OTP_ENV_FILE_RE = /otp-inbox[\w.-]*\.env\b|[\\/]\.antifan[\\/]+otp-inbox/i;
+const SOLO_HOME_ANTIFAN_DIR_RE =
+  /(?:~|%(?:USERPROFILE|HOME)%|\$\{?(?:HOME|USERPROFILE)\}?|\$env:(?:USERPROFILE|HOME)|(?:Users|home)[\\/]+[^\\/\r\n"'|;&<>]+)[\\/]+\.antifan(?![\w-])/i;
+const SOLO_FILE_CONTENT_VERB_RE =
+  /(?<![\w.-])(?:cat|type|more|less|head|tail|gc|Get-Content|rg|grep|egrep|fgrep|findstr|Select-String|sls|awk|sed|cp|copy|Copy-Item|xxd|od|strings|jq)(?![\w-])/i;
+const SOLO_SECRET_VAR_READ_RE =
+  /(?:\$\{?|%|\benv:|process\s*\.\s*env\s*(?:\.|\[\s*["'`])|os\s*\.\s*environ\s*(?:\.get)?\s*[[(]\s*["']|os\s*\.\s*getenv\s*\(\s*["']|\bprintenv\s+(?:-\S+\s+)*|GetEnvironmentVariable\s*\(\s*["'])ANTIFAN_SECRET_/i;
+const SOLO_ENV_DRIVE_LISTING_RE =
+  /(?<![\w-])(?:(?:Get-ChildItem|gci|dir|ls)\s+(?:-\w+\s+)*(?:-Path\s+)?["']?env:(?:\w*\*|(?!\w))|(?:Get-Item|gi)\s+(?:-\w+\s+)*(?:-Path\s+)?["']?env:\w*\*)/i;
+const SOLO_ENV_DUMP_SEGMENT_RE = /^(?:env(?:\s+-[0a-z]+)*|printenv|export\s+-p|declare\s+-[px]+|typeset\s+-x|cmd(?:\.exe)?\s+\/c\s+set)\s*(?:\d?>>?\s*\S+)?\s*$/i;
+const SOLO_SET_DUMP_RE = /^set\s*(?:\d?>>?\s*\S+)?\s*$/i;
+const SOLO_SECRET_REASON = `${SOLO_CODES.SECRET_EXPOSURE}: the otp-inbox read key lives in %USERPROFILE%/.antifan/otp-inbox*.env and in the ANTIFAN_SECRET_* variables, and every tool result is copied verbatim into the session log. Never print, read, copy or list that file, the content of the %USERPROFILE%/.antifan folder, those variables or the whole environment; naming one variable (printenv PATH) is fine.`;
+
+function soloSecretExposure(tool, input) {
+  const target = tool === "read" || tool === "write" || tool === "edit" ? input?.path : null;
+  if (typeof target === "string" && (SOLO_OTP_ENV_FILE_RE.test(target) || SOLO_HOME_ANTIFAN_DIR_RE.test(target))) return true;
+  if (tool !== "bash") return false;
+  const raw = input?.command;
+  if (typeof raw !== "string" || raw.length === 0) return false;
+  // A git commit message may name the key file without printing it.
+  const text = /\bgit\s+(?:-C\s+\S+\s+)?commit\b/i.test(raw)
+    ? raw.replace(/(?:^|\s)(?:-m|--message)(?:\s+|=)("(?:[^"\\]|\\.)*"|'[^']*')/g, (whole, payload) => (/\$\(|`/.test(payload) ? whole : " "))
+    : raw;
+  if (SOLO_OTP_ENV_FILE_RE.test(text) || SOLO_SECRET_VAR_READ_RE.test(text) || SOLO_ENV_DRIVE_LISTING_RE.test(text)) return true;
+  if (SOLO_HOME_ANTIFAN_DIR_RE.test(text) && SOLO_FILE_CONTENT_VERB_RE.test(text)) return true;
+  const segments = text.split(/[;&|\r\n]+/).map((segment) => segment.trim());
+  if (segments.some((segment) => SOLO_ENV_DUMP_SEGMENT_RE.test(segment))) return true;
+  return !/[\r\n]/.test(text.trim()) && segments.some((segment) => SOLO_SET_DUMP_RE.test(segment));
+}
+
+const SOLO_KILL_HEADS = new Set(["taskkill", "stop-process", "spps", "kill", "pkill", "killall", "wmic"]);
+const SOLO_PROTECTED_NAME_RE = /(?:^|[\s/\\="'])(?:electron|antifan|orca|daemon-host)(?:\.exe)?(?![\w-])/i;
+
+/** A raw kill command that names AntiFan, Orca, electron or daemon-host as its target (the PID form stays with the OMP bundle). */
+function soloRawKill(text) {
+  for (const raw of soloSegments(soloHeredocFree(text))) {
+    const words = soloWithoutRedirects(raw);
+    const head = soloBaseName(words[0] ?? "").replace(/\.(?:js|mjs|cjs)$/, "");
+    if (!SOLO_KILL_HEADS.has(head)) continue;
+    if (words.slice(1).some((word) => SOLO_PROTECTED_NAME_RE.test(` ${word}`))) return true;
+  }
+  return false;
+}
+
+/**
+ * The refusal reason a Solo Dev safety belt gives an Agy tool call, or null to allow. Fast (no spawn, no
+ * file read), and fail-open: a malformed call, or anything that throws, is allowed.
+ */
+export function soloDevCliSafetyDenial(mapped, cwd = null) {
+  try {
+    if (mapped === null || typeof mapped !== "object") return null;
+    const tool = canonicalGuardTool(mapped.toolName);
+    const input = record(mapped.input);
+    if (soloSecretExposure(tool, input)) return SOLO_SECRET_REASON;
+    if (tool !== "bash") return null;
+    const text = input.command;
+    if (typeof text !== "string" || text.length === 0) return null;
+    if (soloRawKill(text)) {
+      return `${SOLO_CODES.APP_RESTART}: a raw kill of AntiFan, Orca, electron or daemon-host is refused; use scripts/antifan-restart.ps1 and have the owner approve a restart.`;
+    }
+    if (!/hrv|haravan|shopify|sapo/i.test(text)) return null;
+    const found = [];
+    soloCollect(text, typeof cwd === "string" ? cwd : null, 0, found);
+    for (const cmd of found) {
+      const refusal = soloCommandRefusal(cmd);
+      if (refusal !== null) return refusal;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 const GUARDED_PRE_TOOLS = new Set([
   // FILE_WRITERS
   "write",
@@ -684,7 +1098,11 @@ async function main() {
 
   const terminalId = process.env.ANTIFAN_TERMINAL_SESSION_ID?.trim();
   if (!terminalId) {
-    const denial = eventName === "PreToolUse" ? await appRestartDenial(mapAgyToolCall(input.toolCall)) : null;
+    let denial = null;
+    if (eventName === "PreToolUse") {
+      const mapped = mapAgyToolCall(input.toolCall);
+      denial = soloDevCliSafetyDenial(mapped, input.cwd) ?? (await appRestartDenial(mapped));
+    }
     if (denial) emitAndExit(JSON.stringify({ decision: "deny", reason: denial }));
     else emitAndExit(eventName === "PreToolUse" ? "{\"decision\":\"allow\"}" : "{}");
     return;
@@ -706,7 +1124,7 @@ async function main() {
       emitAndExit("{\"decision\":\"allow\"}");
       return;
     }
-    const denial = await appRestartDenial(preMapped);
+    const denial = soloDevCliSafetyDenial(preMapped, input.cwd) ?? (await appRestartDenial(preMapped));
     if (denial) {
       emitAndExit(JSON.stringify({ decision: "deny", reason: denial }));
       return;

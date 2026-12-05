@@ -12,21 +12,20 @@
  * second writer of that file, so the first write per agent run first refreshes it
  * with `hrv theme fetch <themeId> --only config/settings_data.json` (theme id from
  * `.haravan-cli_local.json`). A failed fetch refuses the write; a workspace with no
- * bound shop has no remote copy and writes without one. That fetch, and the
- * `hrv theme info -j` behind a push, each run under `themeCliDeadlineMs()`: a probe the
- * host kills at its 30 s hook limit would leave the call unguarded, so it is cut first
- * and the call ends in the refusal the branch already gives.
+ * bound shop has no remote copy and writes without one. That fetch runs under
+ * `themeCliDeadlineMs()`: a probe the host kills at its 30 s hook limit would leave the call
+ * unguarded, so it is cut first and the call ends in the refusal the branch already gives.
  *
- * In a Leader's worker terminal (its id is under `workers` in the Manager's
- * `leader-terminals.json`), a shell call that would change a theme on the shop is
- * gated in every mode: `hrv theme push [--only ...] --nodelete` (a push without `--nodelete` is
- * `REFUSED_THEME_PUSH_NODELETE`) and a
- * `hrv theme dev` on a non-live theme pass against the bound theme id, and only after
- * `hrv theme info -j` in that folder succeeds and reports that same id (live or copy alike
- * for a push; `dev` is refused on the live `main` theme). Publish, delete, Shopify writes,
- * `--force` and `--prune` are refused, and so is any line that names the theme CLI in a
- * shape the rules cannot read (wrapper, subshell, quoted CLI word; `REFUSED_THEME_COMPLEX`). The decision
- * is `gateThemeLine` in `theme-draft-probe.ts`, shared with the Manager's `terminal.write`.
+ * Shell calls follow the Solo Dev Local + 3 live-data safety belts (owner policy 2026-12-05): every
+ * session may run `hrv|haravan|sapo|shopify` (sign-in, fetch, pull, info, list, push, dev, chained,
+ * piped, after a `cd`) with no terminal id, no Leader registry and no `theme info` probe. Only three
+ * belts refuse a call: `hrv theme push` without `--nodelete` (`REFUSED_THEME_PUSH_NODELETE`), a push
+ * that would send `config/settings_data.json` unnamed (`REFUSED_THEME_PUSH_SETTINGS_DATA`), and
+ * `theme delete`, `--force`, `--prune`, `hrv|sapo logout` (`REFUSED_THEME_DESTRUCTIVE`). A push of
+ * `config/settings_data.json` itself must follow a successful fetch of it in the same run
+ * (`SETTINGS_DATA_FETCH_REQUIRED`). The decision is `gateThemeLine` in `theme-draft-probe.ts`, shared
+ * with the Manager's `terminal.write`; an `eval` cell that starts a process and names the theme CLI is
+ * still refused, because its command line cannot be read.
  *
  * Refuses `scripts/antifan-restart*.ps1` (unless `-DryRun` / `-ReportInFlightOnly`),
  * `--antifan-quit-request` / `--antifan-force-quit-request`, and kill commands targeting
@@ -73,22 +72,14 @@ import {
 } from "./theme-paths";
 import { describeError, gateThemeLine, lastOutputLine, runHrv, runSapo } from "./theme-draft-probe";
 import {
-  classifyThemeLine,
-  fetchTargetsSettingsData,
   mentionsThemeCli,
+  parseSoloDevCommands,
   planEvalThemeCode,
-  planWorkerThemeCommand,
-  pushTargetsSettingsData,
+  planSoloDevThemeLine,
+  soloDevFetchTargetsSettingsData,
+  soloDevPushTargetsSettingsData,
 } from "./theme-push-policy";
-import {
-  THEME_PUSH_LIVE_APPROVED,
-  APPROVAL_SELF_CODE,
-  APPROVAL_SELF_REASON,
-  approvalsDirOf,
-  namesApprovalStore,
-  normalizeRoot,
-  type PushApprovalContext,
-} from "./theme-push-approval";
+import { APPROVAL_SELF_CODE, APPROVAL_SELF_REASON, namesApprovalStore, normalizeRoot } from "./theme-push-approval";
 import { APP_RESTART_CODES, planAppRestartToolCall, readProtectedAntifanPids, resolveAppRestartApproval } from "./app-restart-policy";
 
 export const GUARD_ENTRY_TYPE = "antifan.edit-mode";
@@ -118,10 +109,7 @@ export function themeCliDeadlineMs(env: Record<string, string | undefined> = pro
   return Math.min(CLI_DEADLINE_CEIL_MS, Math.max(CLI_DEADLINE_FLOOR_MS, raw));
 }
 
-/** Audit code of a worker push/dev the guard let through after `hrv theme info` reported the bound theme id. */
-const THEME_DRAFT_VERIFIED = "THEME_SYNC_DRAFT_VERIFIED";
-/** The Manager's Leader registry under the config dir (`src/main/leader/leader-registry.ts`). */
-const LEADER_REGISTRY_FILE = "leader-terminals.json";
+
 
 export interface AuditRow {
   ts: string;
@@ -435,119 +423,68 @@ async function runSettingsDataFetch(themeRoot: string, shop: ShopIdentityTuple):
   return { ok: false, detail: `${lastOutputLine(run.output)} (exit ${run.exitCode ?? "null"})` };
 }
 
-/** Registry read errors that mean "the file is locked right now", not "there is no registry". */
-const TRANSIENT_READ_CODES: Record<string, true> = { EBUSY: true, EPERM: true, EACCES: true, EMFILE: true };
-const REGISTRY_READ_RETRIES = 2;
-const REGISTRY_RETRY_DELAY_MS = 50;
-
-type WorkerLookup = { worker: false } | { worker: true; leaderId: string | null };
-
-/**
- * Whether the terminal this OMP runs in is a Leader's worker, and the Leader that drives it.
- * Read fresh per call: the Leader can take a worker on or hand it over at any time, and the
- * registry the Manager writes is the only record of it.
- *
- * The Manager replaces the file atomically (temp file + rename), and on Windows a reader
- * can hit EBUSY/EPERM/EACCES/EMFILE during that swap. Those lock errors are retried, and
- * if the file still cannot be read the answer is "worker" of an unknown Leader: a wrong
- * "worker" only costs a refused theme remote operation, while a wrong "not a worker" lets a
- * push through. A missing file, a directory in its place or unparsable JSON are not lock
- * errors: there is no record that could name this terminal, so it is not a worker.
- */
-async function lookupLeaderWorker(env: Record<string, string | undefined> = process.env): Promise<WorkerLookup> {
-  const terminalId = env.ANTIFAN_TERMINAL_SESSION_ID?.trim();
-  if (!terminalId) return { worker: false };
-  const dataRoot = env.ANTIFAN_DATA_ROOT?.trim();
-  const configDir = env.ANTIFAN_CONFIG_DIR?.trim() || (dataRoot ? path.join(dataRoot, "config") : "");
-  if (!configDir) return { worker: false };
-  const registryPath = path.join(configDir, LEADER_REGISTRY_FILE);
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      const file = JSON.parse(fs.readFileSync(registryPath, "utf8")) as {
-        workers?: Record<string, { leaderId?: unknown } | undefined>;
-      };
-      const leaderId = file?.workers?.[terminalId]?.leaderId;
-      return typeof leaderId === "string" && leaderId.length > 0 ? { worker: true, leaderId } : { worker: false };
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | undefined)?.code;
-      if (typeof code !== "string" || TRANSIENT_READ_CODES[code] !== true) return { worker: false };
-      if (attempt >= REGISTRY_READ_RETRIES) return { worker: true, leaderId: null };
-      const { promise, resolve } = Promise.withResolvers<void>();
-      setTimeout(resolve, REGISTRY_RETRY_DELAY_MS);
-      await promise;
-    }
-  }
-}
-
 /** Longest command text an audit row keeps in its `path` column. */
 const AUDIT_COMMAND_MAX = 200;
 
+/**
+ * `config/settings_data.json` is the one file the shop admin rewrites behind a push's back, so a push
+ * that names it (`--only config/settings_data.json`) first needs a successful `theme fetch` of it for
+ * the same theme folder in this agent run - run earlier (its output is read in `tool_result`) or earlier
+ * in the very same command line. A line a safety belt already refuses, a folder with no binding file and a
+ * Shopify push (no shop copy to compare) never draw this refusal.
+ */
 function checkSettingsDataPushPreFetch(session: GuardSession, text: string, cwd: string): string | null {
   if (namesApprovalStore(text)) return null;
-  const line = classifyThemeLine(text);
-  if (line.decision !== "commands") return null;
-  const bindingRoot = findBindingRoot(cwd);
-  const identity = bindingRoot === null ? null : resolveShopIdentity(bindingRoot);
-  const boundThemeId = identity && identity.source !== "sapo_cli_local" ? identity.themeId : null;
-  const boundOrgId = identity?.source === "cli_local" ? identity.orgId : null;
-  const sapoRoot = findSapoBindingRoot(cwd);
-  const sapoBoundThemeId = sapoRoot === null ? null : readSapoBoundThemeId(sapoRoot);
-  for (const cmd of line.commands) {
-    const plan = planWorkerThemeCommand(cmd, cmd.cli === "sapo" ? sapoBoundThemeId : boundThemeId, boundOrgId);
-    if (plan.decision === "block") return null;
-    if (!pushTargetsSettingsData(cmd)) continue;
-    const root = cmd.cli === "sapo" ? sapoRoot : bindingRoot;
-    const themeId = cmd.cli === "sapo" ? sapoBoundThemeId : boundThemeId;
-    if (root !== null && !hasSettingsDataFetched(session, root)) {
-      const fetchCmd =
-        cmd.cli === "sapo"
-          ? `sapo theme fetch ${themeId ?? ""}`.trim()
-          : `hrv theme fetch ${themeId ?? ""} --only config/settings_data.json`.replace(/  +/g, " ");
-      const reason = `${REFUSAL_CODES.SETTINGS_DATA_FETCH_REQUIRED}: '${cmd.text}' pushes config/settings_data.json before a successful fetch in this run. Run '${fetchCmd}' first (and review any shop changes), then retry the push.`;
-      appendRows(session, [
-        rowFor(session, "bash", cmd.text.slice(0, AUDIT_COMMAND_MAX), "block", REFUSAL_CODES.SETTINGS_DATA_FETCH_REQUIRED),
-      ]);
-      return reason;
+  const plan = planSoloDevThemeLine(text, { cwd });
+  if (plan.decision !== "allow") return null;
+  const fetchedInLine = new Set<string>();
+  for (const cmd of plan.commands) {
+    if (cmd.cli === "shopify") continue;
+    const base = cmd.cwd ?? cwd;
+    const root = cmd.cli === "sapo" ? findSapoBindingRoot(base) : findBindingRoot(base);
+    if (root === null) continue;
+    if (soloDevFetchTargetsSettingsData(cmd)) {
+      fetchedInLine.add(normalizeRoot(root));
+      continue;
     }
+    if (!soloDevPushTargetsSettingsData(cmd)) continue;
+    if (hasSettingsDataFetched(session, root) || fetchedInLine.has(normalizeRoot(root))) continue;
+    const themeId = cmd.cli === "sapo" ? readSapoBoundThemeId(root) : (resolveShopIdentity(root)?.themeId ?? null);
+    const fetchCmd =
+      cmd.cli === "sapo"
+        ? `sapo theme fetch ${themeId ?? ""}`.trim()
+        : `hrv theme fetch ${themeId ?? ""} --only config/settings_data.json`.replace(/  +/g, " ");
+    const reason = `${REFUSAL_CODES.SETTINGS_DATA_FETCH_REQUIRED}: '${cmd.text}' pushes config/settings_data.json before a successful fetch in this run. Run '${fetchCmd}' first (and review any shop changes), then retry the push.`;
+    appendRows(session, [
+      rowFor(session, "bash", cmd.text.slice(0, AUDIT_COMMAND_MAX), "block", REFUSAL_CODES.SETTINGS_DATA_FETCH_REQUIRED),
+    ]);
+    return reason;
   }
   return null;
 }
 
+/** A bare mention of a theme CLI name: the cheap test that lets every other shell line skip the reader. */
+const THEME_CLI_NAME_RE = /hrv|haravan|shopify|sapo/i;
+
+/**
+ * Solo Dev Local + 3 safety belts for a shell call: any session, any terminal, no probe. The line
+ * is read in memory (`planSoloDevThemeLine`) and only a belt refuses it: `hrv theme push` without
+ * `--nodelete`, a push that would send `config/settings_data.json` unnamed, and `theme delete` /
+ * `--force` / `--prune` / `logout`. `theme-draft-probe.ts` carries the decision, shared with the Manager.
+ */
 async function gateThemeCommand(session: GuardSession, input: Record<string, unknown>): Promise<string | null> {
   const text = typeof input.command === "string" ? input.command : "";
-  if (!mentionsThemeCli(text)) return null;
+  if (!THEME_CLI_NAME_RE.test(text)) return null;
   const cwd =
     typeof input.cwd === "string" && input.cwd.trim().length > 0
       ? path.resolve(session.shape.cwd, input.cwd.trim())
       : session.shape.cwd;
-  const preFetchRefusal = checkSettingsDataPushPreFetch(session, text, cwd);
-  if (preFetchRefusal !== null) return preFetchRefusal;
-  const terminalId = process.env.ANTIFAN_TERMINAL_SESSION_ID?.trim();
-  const dataRoot = process.env.ANTIFAN_DATA_ROOT?.trim();
-  let approval: PushApprovalContext | undefined;
-  if (terminalId && dataRoot) {
-    const lookup = await lookupLeaderWorker();
-    if (lookup.worker) {
-      approval = { dir: approvalsDirOf(dataRoot), worker: terminalId, leader: lookup.leaderId, via: "hook:bash" };
-    }
-  }
-  const outcome = await gateThemeLine({ text, cwd, timeoutMs: themeCliDeadlineMs(), ...(approval ? { approval } : {}) });
-  if (outcome.decision === "pass") return null;
+  const outcome = await gateThemeLine({ text, cwd });
   if (outcome.decision === "block") {
     appendRows(session, [rowFor(session, "bash", outcome.command.slice(0, AUDIT_COMMAND_MAX), "block", outcome.code)]);
     return outcome.reason;
   }
-  // The path stays empty on purpose: the Manager counts every allow row with a path as a
-  // changed file, and a verified sync is not one.
-  appendRows(session, outcome.verified.map(() => rowFor(session, "bash", "", "allow", THEME_DRAFT_VERIFIED)));
-  appendRows(
-    session,
-    (outcome.approved ?? []).map((use) => ({
-      ...rowFor(session, "bash", "", "allow", THEME_PUSH_LIVE_APPROVED),
-      detail: `${use.id} leader=${use.leader} ${use.command}`.slice(0, AUDIT_COMMAND_MAX),
-    })),
-  );
-  return null;
+  return checkSettingsDataPushPreFetch(session, text, cwd);
 }
 
 function gateApprovalTampering(
@@ -960,27 +897,14 @@ export default function editGuardHook(pi: GuardPi): void {
           ? path.resolve(session.shape.cwd, rawInput.cwd.trim())
           : (pending?.cwd ?? session.shape.cwd);
 
-      const line = classifyThemeLine(command);
-      if (line.decision !== "commands" || line.commands.length !== 1) return undefined;
-      const cmd = line.commands[0];
-      if (cmd === undefined || (cmd.cli !== "hrv" && cmd.cli !== "sapo") || !fetchTargetsSettingsData(cmd)) {
-        return undefined;
+      const cmdCwd = cwd;
+      for (const cmd of parseSoloDevCommands(command, cmdCwd)) {
+        if ((cmd.cli !== "hrv" && cmd.cli !== "sapo") || !soloDevFetchTargetsSettingsData(cmd)) continue;
+        const root = cmd.cli === "sapo" ? findSapoBindingRoot(cmd.cwd ?? cmdCwd) : findBindingRoot(cmd.cwd ?? cmdCwd);
+        if (root === null) continue;
+        if (!isFetchOutputOk(cmd.cli, extractResultText(record.content))) continue;
+        markSettingsDataFetched(session, root);
       }
-
-      const bindingRoot = findBindingRoot(cwd);
-      const identity = bindingRoot === null ? null : resolveShopIdentity(bindingRoot);
-      const boundThemeId = identity && identity.source !== "sapo_cli_local" ? identity.themeId : null;
-      const boundOrgId = identity?.source === "cli_local" ? identity.orgId : null;
-      const sapoRoot = findSapoBindingRoot(cwd);
-      const sapoBoundThemeId = sapoRoot === null ? null : readSapoBoundThemeId(sapoRoot);
-      const root = cmd.cli === "sapo" ? sapoRoot : bindingRoot;
-      if (root === null) return undefined;
-
-      const plan = planWorkerThemeCommand(cmd, cmd.cli === "sapo" ? sapoBoundThemeId : boundThemeId, boundOrgId);
-      if (plan.decision !== "allow") return undefined;
-
-      if (!isFetchOutputOk(cmd.cli, extractResultText(record.content))) return undefined;
-      markSettingsDataFetched(session, root);
     } catch {
     }
     return undefined;

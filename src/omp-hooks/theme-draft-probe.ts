@@ -1,36 +1,21 @@
 /**
- * The decision "may this shell line run a theme command from a Leader's worker?", shared by
- * everything that carries a worker's keystrokes to a shell: the edit-guard hook (the bash
- * tool) and the Manager (`terminal.write`). One module owns classify -> find the binding ->
- * `hrv theme info -j` -> verdict, so both entry points apply the same classification.
+ * The decision "may this shell line run a theme command?", shared by everything that carries a
+ * keystroke to a shell: the edit-guard hook (the bash tool) and the Manager (`terminal.write`).
  *
- * It decides only; the caller decides whether the caller is a worker, and writes its own
- * audit rows. Free of Electron and Manager imports on purpose: the hook bundle ships it.
+ * Solo Dev Local + 3 live-data safety belts (owner policy 2026-12-05): the gate reads the line
+ * (`planSoloDevThemeLine`, `theme-push-policy.ts`) and decides in memory. It spawns no CLI, reads no
+ * Leader registry and needs no terminal id; the only refusals are the three belts (a push without
+ * `--nodelete`, a push that would send `config/settings_data.json` unnamed, and `theme delete` /
+ * `--force` / `--prune` / `logout`).
+ *
+ * It decides only; the caller writes its own audit rows. Free of Electron and Manager imports on
+ * purpose: the hook bundle ships it. The `run*` helpers stay for the settings_data pre-write fetch.
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { findBindingRoot, findSapoBindingRoot, readSapoBoundThemeId, resolveShopIdentity } from "./theme-paths";
-import {
-  classifyThemeLine,
-  draftVerdict,
-  parseSapoThemeInfo,
-  parseShopifyThemeList,
-  parseThemeInfo,
-  planWorkerThemeCommand,
-  sapoBoundVerdict,
-  shopifyDraftVerdict,
-  THEME_PUSH_CODES,
-} from "./theme-push-policy";
-import {
-  APPROVAL_SELF_CODE,
-  APPROVAL_SELF_REASON,
-  approvalHint,
-  claimPushApproval,
-  namesApprovalStore,
-  parseApprovedPush,
-  type PushApprovalContext,
-  type PushApprovalUse,
-} from "./theme-push-approval";
+import { planSoloDevThemeLine } from "./theme-push-policy";
+import { APPROVAL_SELF_CODE, APPROVAL_SELF_REASON, namesApprovalStore, type PushApprovalContext, type PushApprovalUse } from "./theme-push-approval";
+
 
 /** Shell command prefix that runs the Haravan CLI; tests and non-PATH installs override it. */
 export const HRV_COMMAND_ENV = "ANTIFAN_HRV_COMMAND";
@@ -165,43 +150,6 @@ export function runSapo(cwd: string, args: string, timeoutMs: number): Promise<H
 
 
 
-/**
- * One probe attempt, retried once after a short backoff when the CLI could not answer in time at
- * all: a loaded host makes a correct theme look unverifiable, and the push rules must not read a
- * slow machine as a wrong binding. A run that produced output (any exit code, any error text) is a
- * definitive answer and is never retried; a probe that still cannot answer after the retry stays a
- * refusal, never a pass.
- */
-async function runProbeWithRetry(runner: (cwd: string, args: string, timeoutMs: number) => Promise<HrvRun>, cwd: string, args: string, timeoutMs: number): Promise<HrvRun> {
-  const first = await runner(cwd, args, timeoutMs);
-  if (first.output !== null || !/timed out/.test(first.failure)) return first;
-  const { promise: backoff, resolve: endBackoff } = Promise.withResolvers<void>();
-  setTimeout(endBackoff, 750);
-  await backoff;
-  const second = await runner(cwd, args, timeoutMs);
-  if (second.output !== null || second.failure === first.failure) {
-    return second.output !== null ? second : { ...second, failure: `${second.failure} (first attempt also timed out, retried once)` };
-  }
-  return second;
-}
-
-/**
- * Environment variables the Shopify CLI reads in place of the flags a worker may not pass to
- * `theme push` (live, publish, create, development, force, legacy upload, environment, token). A
- * line that looks scoped on the command line would still act on them, so one set in this process
- * stops the push.
- */
-const SHOPIFY_PUSH_ENV_OVERRIDES = [
-  "SHOPIFY_FLAG_LIVE",
-  "SHOPIFY_FLAG_ALLOW_LIVE",
-  "SHOPIFY_FLAG_PUBLISH",
-  "SHOPIFY_FLAG_UNPUBLISHED",
-  "SHOPIFY_FLAG_DEVELOPMENT",
-  "SHOPIFY_FLAG_FORCE",
-  "SHOPIFY_FLAG_STABLE",
-  "SHOPIFY_FLAG_ENVIRONMENT",
-  "SHOPIFY_CLI_THEME_TOKEN",
-];
 
 export function lastOutputLine(output: string): string {
   const lines = output
@@ -212,105 +160,32 @@ export function lastOutputLine(output: string): string {
   return lines[lines.length - 1] ?? "(no output)";
 }
 
+
 export type ThemeGateOutcome =
-  /** The line names no theme CLI. */
+  /** The line runs no theme CLI. */
   | { decision: "pass" }
-  /** Every theme command in the line may run; `verified` lists the sync commands the login check (`hrv theme info -j` reported the bound theme id / `shopify theme list` proved a draft) cleared. */
+  /** Every theme command in the line may run. `verified` stays empty (no probe runs); `approved` is kept for old push-approval audit rows. */
   | { decision: "allow"; verified: string[]; approved?: PushApprovalUse[] }
   | { decision: "block"; code: string; reason: string; command: string };
 
 /**
- * Gate one shell line of a worker. `cwd` is the folder the line will run in;
- * `assumeDirChanged` says the shell was moved by an earlier line, so the binding found
- * from `cwd` cannot be trusted and any sync action is unverifiable. `timeoutMs` bounds each
- * draft probe (`hrv theme info -j`, `shopify theme list`); a probe that cannot answer in time is a refusal, never a pass.
- * `approval` is the older Leader approval of a push to the LIVE theme (`theme-push-approval.ts`).
- * A push to the bound theme no longer draws `REFUSED_THEME_PUSH_LIVE` (live or copy alike), so
- * the claim below is not reached by today's rules and a recorded approval simply expires
- * unspent; the branch stays so an old `approve-push` record and its audit rows keep working.
+ * Gate one shell line. `cwd` is the folder the line runs in; a `cd` / `Set-Location` before the
+ * command moves it. `timeoutMs`, `assumeDirChanged` and `approval` are accepted so callers keep
+ * their signature: Solo Dev runs no probe, trusts the `cd` words it reads, and has no live-push
+ * approval to claim.
  */
 export async function gateThemeLine(o: {
   text: string;
   cwd: string;
-  timeoutMs: number;
+  timeoutMs?: number;
   assumeDirChanged?: boolean;
   approval?: PushApprovalContext;
 }): Promise<ThemeGateOutcome> {
   if (namesApprovalStore(o.text)) {
     return { decision: "block", code: APPROVAL_SELF_CODE, reason: APPROVAL_SELF_REASON, command: o.text.slice(0, 200) };
   }
-  const line = classifyThemeLine(o.text, { assumeDirChanged: o.assumeDirChanged });
-  if (line.decision === "none") return { decision: "pass" };
-  if (line.decision === "block") {
-    return { decision: "block", code: line.code, reason: line.reason, command: line.command };
-  }
-  const bindingRoot = findBindingRoot(o.cwd);
-  const identity = bindingRoot === null ? null : resolveShopIdentity(bindingRoot);
-  const boundThemeId = identity && identity.source !== "sapo_cli_local" ? identity.themeId : null;
-  // Only the CLI's own binding file names the org `hrv select` may pick; a workspace-context fallback does not.
-  const boundOrgId = identity?.source === "cli_local" ? identity.orgId : null;
-  const sapoRoot = findSapoBindingRoot(o.cwd);
-  const sapoBoundThemeId = sapoRoot === null ? null : readSapoBoundThemeId(sapoRoot);
-  const verified: string[] = [];
-  const approved: PushApprovalUse[] = [];
-  for (const cmd of line.commands) {
-    const plan = planWorkerThemeCommand(cmd, cmd.cli === "sapo" ? sapoBoundThemeId : boundThemeId, boundOrgId);
-    let verdict: { decision: "allow" } | { decision: "block"; code: string; reason: string };
-    if (plan.decision === "verify-draft" && bindingRoot !== null) {
-      const run = await runProbeWithRetry(runHrv, bindingRoot, "theme info -j", o.timeoutMs);
-      const info = run.output === null || run.exitCode !== 0 ? null : parseThemeInfo(run.output);
-      const detail =
-        run.output === null ? run.failure : run.exitCode !== 0 ? `exit ${run.exitCode ?? "null"}: ${lastOutputLine(run.output)}` : lastOutputLine(run.output);
-      verdict = draftVerdict(cmd, plan.themeId, info, detail);
-      if (verdict.decision === "allow") verified.push(cmd.text);
-    } else if (plan.decision === "verify-draft") {
-      verdict = draftVerdict(cmd, plan.themeId, null, "no binding folder");
-    } else if (plan.decision === "verify-sapo-bound") {
-      const run = sapoRoot === null ? null : await runProbeWithRetry(runSapo, sapoRoot, "theme info --json", o.timeoutMs);
-      const info = run === null || run.output === null || run.exitCode !== 0 ? null : parseSapoThemeInfo(run.output);
-      const detail =
-        run === null
-          ? "no .sapo-cli_local.json folder"
-          : run.output === null
-            ? run.failure
-            : run.exitCode !== 0
-              ? `exit ${run.exitCode ?? "null"}: ${lastOutputLine(run.output)}`
-              : lastOutputLine(run.output);
-      verdict = sapoBoundVerdict(cmd, plan.themeId, info, detail);
-      if (verdict.decision === "allow") verified.push(cmd.text);
-    } else if (plan.decision === "verify-shopify-draft") {
-      const override = SHOPIFY_PUSH_ENV_OVERRIDES.find((name) => (process.env[name] ?? "").trim().length > 0);
-      if (override !== undefined) {
-        verdict = {
-          decision: "block",
-          code: THEME_PUSH_CODES.PUSH_UNVERIFIED,
-          reason: `${THEME_PUSH_CODES.PUSH_UNVERIFIED}: ${override} is set in the environment, and the Shopify CLI would apply it to '${cmd.text}' in place of a flag the push rules check. Stop and report STATUS: NEEDS_INPUT to the Leader with the exact command; only the user can approve it.`,
-        };
-      } else {
-        const run = await runProbeWithRetry(runShopify, o.cwd, `theme list --id ${plan.themeId} --store ${plan.store} --json`, o.timeoutMs);
-        const info = run.output === null || run.exitCode !== 0 ? null : parseShopifyThemeList(run.output);
-        const detail =
-          run.output === null ? run.failure : run.exitCode !== 0 ? `exit ${run.exitCode ?? "null"}: ${lastOutputLine(run.output)}` : lastOutputLine(run.output);
-        verdict = shopifyDraftVerdict(cmd, plan, info, detail);
-        if (verdict.decision === "allow") verified.push(cmd.text);
-      }
-    } else {
-      verdict = plan;
-    }
-    if (verdict.decision === "block") {
-      if (verdict.code === THEME_PUSH_CODES.PUSH_LIVE && o.approval !== undefined && cmd.cli === "hrv" && bindingRoot !== null && boundThemeId !== null) {
-        const files = line.commands.length === 1 ? parseApprovedPush(o.text) : null;
-        if (files !== null) {
-          const claim = claimPushApproval(o.approval, { themeId: boundThemeId, root: bindingRoot, files }, o.text.trim());
-          if (claim.status === "claimed") {
-            approved.push(claim.use);
-            continue;
-          }
-          return { decision: "block", code: verdict.code, reason: `${verdict.reason}\n${approvalHint(claim.miss, files)}`, command: cmd.text };
-        }
-      }
-      return { decision: "block", code: verdict.code, reason: verdict.reason, command: cmd.text };
-    }
-  }
-  return approved.length > 0 ? { decision: "allow", verified, approved } : { decision: "allow", verified };
+  const plan = planSoloDevThemeLine(o.text, { cwd: o.cwd });
+  if (plan.decision === "none") return { decision: "pass" };
+  if (plan.decision === "block") return { decision: "block", code: plan.code, reason: plan.reason, command: plan.command };
+  return { decision: "allow", verified: [] };
 }

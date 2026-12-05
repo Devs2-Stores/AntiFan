@@ -335,11 +335,28 @@ export function resolveShopIdentity(workspaceRoot: string): ShopIdentityTuple | 
   return null;
 }
 
-/** Nearest folder at or above `start` that holds `.haravan-cli_local.json`. */
-export function findBindingRoot(start: string): string | null {
-  let current = path.resolve(start);
+/**
+ * Shared workspace folders that group many theme projects (`E:/Work/customizes/<shop>`,
+ * `E:/Work/themes/devs2/<theme>`). A binding file that happens to sit in one of them (a stray
+ * `.haravan-cli_local.json`) must never become the binding of every project below it, so the
+ * walk up from a nested folder stops at the first one instead of reading it. A theme folder that
+ * itself carries the binding file (`start`) is always honoured, whatever its name.
+ */
+const CONTAINER_DIR_NAMES: ReadonlySet<string> = new Set(["customizes", "themes", "devs2", "f1genz", "shopify", "apps", "work"]);
+
+/** True for a shared container folder or a drive/filesystem root. Names compare case-insensitively (Windows paths). */
+function isContainerDir(dir: string): boolean {
+  if (path.parse(dir).root === dir) return true;
+  return CONTAINER_DIR_NAMES.has(path.basename(dir).toLowerCase());
+}
+
+/** Nearest folder at or above `start` that holds `fileName`, never reading a container folder reached from below `start`. */
+function findBindingFileRoot(start: string, fileName: string): string | null {
+  const origin = path.resolve(start);
+  let current = origin;
   for (let depth = 0; depth < MAX_WALK_UP; depth += 1) {
-    if (fs.existsSync(path.join(current, ".haravan-cli_local.json"))) return current;
+    if (current !== origin && isContainerDir(current)) return null;
+    if (fs.existsSync(path.join(current, fileName))) return current;
     const parent = path.dirname(current);
     if (parent === current) return null;
     current = parent;
@@ -347,16 +364,14 @@ export function findBindingRoot(start: string): string | null {
   return null;
 }
 
-/** Nearest folder at or above `start` that holds `.sapo-cli_local.json` (the file `sapo select` writes). */
+/** Nearest folder at or above `start` that holds `.haravan-cli_local.json`, stopping before a shared container folder. */
+export function findBindingRoot(start: string): string | null {
+  return findBindingFileRoot(start, ".haravan-cli_local.json");
+}
+
+/** Nearest folder at or above `start` that holds `.sapo-cli_local.json` (the file `sapo select` writes), stopping before a shared container folder. */
 export function findSapoBindingRoot(start: string): string | null {
-  let current = path.resolve(start);
-  for (let depth = 0; depth < MAX_WALK_UP; depth += 1) {
-    if (fs.existsSync(path.join(current, ".sapo-cli_local.json"))) return current;
-    const parent = path.dirname(current);
-    if (parent === current) return null;
-    current = parent;
-  }
-  return null;
+  return findBindingFileRoot(start, ".sapo-cli_local.json");
 }
 
 /** The numeric `theme_id` that `sapo select` stored in `<root>/.sapo-cli_local.json`; null when absent, unreadable or not numeric. */
