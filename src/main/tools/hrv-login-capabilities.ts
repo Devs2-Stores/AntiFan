@@ -29,9 +29,9 @@ const ALLOWED_ACCOUNTS: readonly HrvAccount[] = ['services', 'support'];
 const ALLOWED_PARAM_KEYS = new Set(['job', 'account', 'org', 'timeoutSec', 'turnstileWaitSec', 'dryRun']);
 const JOB_RE = /^[A-Za-z0-9._-]{1,80}$/;
 const ORG_RE = /^\d{1,20}$/;
-const DEFAULT_TIMEOUT_SEC = 240;
-const MIN_TIMEOUT_SEC = 1;
-const MAX_TIMEOUT_SEC = 290;
+export const DEFAULT_TIMEOUT_SEC = 170;
+export const MIN_TIMEOUT_SEC = 1;
+export const MAX_TIMEOUT_SEC = 180;
 const DEFAULT_TURNSTILE_WAIT_SEC = 15;
 const MIN_TURNSTILE_WAIT_SEC = 1;
 const MAX_TURNSTILE_WAIT_SEC = 60;
@@ -100,6 +100,7 @@ export interface HrvCleanLoginResult {
 
 export interface HrvCleanLoginDeps {
   resolveScript?: () => string;
+  otpFetchPath?: string;
   env?: NodeJS.ProcessEnv;
   maxChildWaitMs?: number;
 }
@@ -350,10 +351,38 @@ function killChildTree(child: ChildProcess): void {
   }
 }
 
+function resolveOtpFetchPath(scriptPath: string, overridePath?: string): string {
+  return overridePath ?? path.join(path.dirname(scriptPath), 'otp-fetch.mjs');
+}
+
+/** Best-effort clipboard + lock cleanup when a child had to be aborted or forcibly timed out. */
+function runDefensiveCleanup(otpFetchPath: string, job: string, childEnv: NodeJS.ProcessEnv): void {
+  if (!otpFetchPath || !fs.existsSync(otpFetchPath)) return;
+  try {
+    spawnSync(process.execPath, [otpFetchPath, '--clear'], {
+      env: childEnv,
+      timeout: 5000,
+      windowsHide: true,
+      stdio: 'ignore',
+      shell: false,
+    });
+  } catch {}
+  try {
+    spawnSync(process.execPath, [otpFetchPath, '--unlock', '--job', job], {
+      env: childEnv,
+      timeout: 5000,
+      windowsHide: true,
+      stdio: 'ignore',
+      shell: false,
+    });
+  } catch {}
+}
+
 export async function runHrvCleanLogin(
   params: HrvCleanLoginParams,
   options: {
     scriptPath: string;
+    otpFetchPath?: string;
     env?: NodeJS.ProcessEnv;
     signal?: AbortSignal;
     maxChildWaitMs?: number;
@@ -366,9 +395,15 @@ export async function runHrvCleanLogin(
 
   const baseEnv = options.env ?? process.env;
   const childEnv: NodeJS.ProcessEnv = { ...baseEnv, ELECTRON_RUN_AS_NODE: '1' };
-  const args = buildHrvCleanLoginArgs(options.scriptPath, params);
-  const requestedBoundMs = (params.timeoutSec + 30) * 1000;
+  const otpFetchPath = resolveOtpFetchPath(options.scriptPath, options.otpFetchPath);
   const maxWaitMs = options.maxChildWaitMs ?? HRV_CLEAN_LOGIN_MAX_CHILD_WAIT_MS;
+  // Clamp child --timeout-sec so `hrv-clean-login.mjs` expires and runs its own `finally` >= 20s before `boundTimer`.
+  const effectiveTimeoutSec =
+    maxWaitMs > 20_000
+      ? Math.min(params.timeoutSec, Math.max(1, Math.floor((maxWaitMs - 20_000) / 1000)))
+      : params.timeoutSec;
+  const args = buildHrvCleanLoginArgs(options.scriptPath, { ...params, timeoutSec: effectiveTimeoutSec });
+  const requestedBoundMs = (effectiveTimeoutSec + 30) * 1000;
   const boundMs = Math.max(50, Math.min(requestedBoundMs, maxWaitMs));
 
   return new Promise<HrvCleanLoginResult>((resolve, reject) => {
@@ -404,6 +439,9 @@ export async function runHrvCleanLogin(
       if (settled) return;
       settled = true;
       cleanupTimers();
+      if (timedOut || aborted) {
+        runDefensiveCleanup(otpFetchPath, params.job, childEnv);
+      }
       resolve(sanitizeHrvCleanLoginOutput(stdout, exitCode, params, Date.now() - startedAt, { timedOut, aborted }));
     };
 
@@ -419,6 +457,7 @@ export async function runHrvCleanLogin(
       }
       if (!settleFallbackTimer) {
         settleFallbackTimer = setTimeout(() => {
+          killChildTree(child);
           try {
             child.stdout?.destroy();
             child.stderr?.destroy();
@@ -492,7 +531,7 @@ export function registerHrvLoginCapabilities(
         job: { type: 'string', pattern: '^[A-Za-z0-9._-]{1,80}$', description: 'Lock owner job id' },
         account: { type: 'string', enum: ['services', 'support'], description: 'Default services' },
         org: { type: 'string', pattern: '^\\d{1,20}$', description: 'Optional numeric org id' },
-        timeoutSec: { type: 'integer', minimum: MIN_TIMEOUT_SEC, maximum: MAX_TIMEOUT_SEC, description: '1-290, default 240' },
+        timeoutSec: { type: 'integer', minimum: MIN_TIMEOUT_SEC, maximum: MAX_TIMEOUT_SEC, description: '1-180, default 170' },
         turnstileWaitSec: { type: 'integer', minimum: MIN_TURNSTILE_WAIT_SEC, maximum: MAX_TURNSTILE_WAIT_SEC, description: '1-60, default 15' },
         dryRun: { type: 'boolean', description: 'Plan only (default false)' },
       },
@@ -503,6 +542,7 @@ export function registerHrvLoginCapabilities(
       const scriptPath = resolveScript();
       return runHrvCleanLogin(params, {
         scriptPath,
+        ...(deps.otpFetchPath ? { otpFetchPath: deps.otpFetchPath } : {}),
         ...(deps.env ? { env: deps.env } : {}),
         ...(deps.maxChildWaitMs !== undefined ? { maxChildWaitMs: deps.maxChildWaitMs } : {}),
         signal: context.signal,

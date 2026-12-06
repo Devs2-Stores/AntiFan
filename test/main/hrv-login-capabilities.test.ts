@@ -12,9 +12,12 @@ import { CapabilityCatalogue } from '../../src/main/tools/capability-catalogue';
 import { BrowserControlPort, type BrowserHostPort } from '../../src/main/tools/browser-control-port';
 import { registerBrowserCapabilities } from '../../src/main/tools/browser-capabilities';
 import {
+  DEFAULT_TIMEOUT_SEC,
   HRV_CLEAN_LOGIN_CANCELLATION_ACK_MS,
   HRV_CLEAN_LOGIN_CAPABILITY,
+  HRV_CLEAN_LOGIN_MAX_CHILD_WAIT_MS,
   HRV_CLEAN_LOGIN_POLICY_TIMEOUT_MS,
+  MAX_TIMEOUT_SEC,
   buildHrvCleanLoginArgs,
   parseHrvCleanLoginParams,
   registerHrvLoginCapabilities,
@@ -148,6 +151,7 @@ describe('anti.hrv.clean_login capability', () => {
       { job: 'j1', org: 'abc' },
       { job: 'j1', org: '1'.repeat(21) },
       { job: 'j1', timeoutSec: 0 },
+      { job: 'j1', timeoutSec: 181 },
       { job: 'j1', timeoutSec: 291 },
       { job: 'j1', timeoutSec: 12.5 },
       { job: 'j1', turnstileWaitSec: 0 },
@@ -278,5 +282,124 @@ process.exitCode = 4;
     assert.ok(Date.now() - t1 < 5000, 'abort signal should terminate child promptly');
     assert.equal(cancelledResult.ok, false);
     assert.equal(cancelledResult.status, 'CANCELLED');
+  });
+
+  it('prevents timeout inversion (B1): DEFAULT_TIMEOUT_SEC=170, MAX_TIMEOUT_SEC=180, and clamps child --timeout-sec below maxChildWaitMs', async () => {
+    assert.equal(DEFAULT_TIMEOUT_SEC, 170);
+    assert.equal(MAX_TIMEOUT_SEC, 180);
+    assert.ok(
+      DEFAULT_TIMEOUT_SEC * 1000 <= HRV_CLEAN_LOGIN_MAX_CHILD_WAIT_MS - 20_000,
+      'DEFAULT_TIMEOUT_SEC must leave >= 20s headroom below maxChildWaitMs',
+    );
+    assert.ok(
+      MAX_TIMEOUT_SEC * 1000 <= HRV_CLEAN_LOGIN_MAX_CHILD_WAIT_MS - 20_000,
+      'MAX_TIMEOUT_SEC must leave >= 20s headroom below maxChildWaitMs',
+    );
+    assert.equal(parseHrvCleanLoginParams({ job: 'j-def' }).timeoutSec, 170);
+    assert.throws(
+      () => parseHrvCleanLoginParams({ job: 'j-over', timeoutSec: 181 }),
+      (err: unknown) => err instanceof CapabilityError && err.code === 'INVALID_ARGUMENT',
+    );
+
+    const argsCaptureFile = path.join(TEMP, 'captured-argv.json');
+    const argvStub = path.join(TEMP, 'stub-capture-argv.mjs');
+    fs.writeFileSync(
+      argvStub,
+      `import * as fs from 'node:fs';
+fs.writeFileSync(${JSON.stringify(argsCaptureFile)}, JSON.stringify(process.argv.slice(2)));
+console.log(JSON.stringify({ status: 'LOGIN_OK', otpUsed: false }));
+`,
+      'utf8',
+    );
+
+    const catalogue = makeCatalogue();
+    registerHrvLoginCapabilities(catalogue, { resolveScript: () => argvStub, maxChildWaitMs: 60_000 });
+    const res = (await catalogue.dispatch(
+      HRV_CLEAN_LOGIN_CAPABILITY,
+      { job: 'clamp-check', timeoutSec: 180 },
+      makeContext('write'),
+    )) as Record<string, unknown>;
+    assert.equal(res.ok, true);
+    const argv = JSON.parse(fs.readFileSync(argsCaptureFile, 'utf8')) as string[];
+    const idx = argv.indexOf('--timeout-sec');
+    assert.notEqual(idx, -1);
+    assert.equal(argv[idx + 1], '40', 'timeoutSec must be clamped to floor((60000 - 20000) / 1000) = 40');
+  });
+
+  it('defensively clears clipboard and releases .hrv-login.lock on forced timeout and AbortSignal cancellation (B1)', async () => {
+    const otpFetchPath = path.join(path.dirname(resolveHrvCleanLoginScript()), 'otp-fetch.mjs');
+    assert.equal(fs.existsSync(otpFetchPath), true, `expected otp-fetch.mjs at ${otpFetchPath}`);
+
+    const lockHangStub = path.join(TEMP, 'stub-lock-clip-hang.mjs');
+    fs.writeFileSync(
+      lockHangStub,
+      `import { spawnSync } from 'node:child_process';
+import * as fs from 'node:fs';
+const argv = process.argv.slice(2);
+const job = argv[argv.indexOf('--job') + 1];
+const lock = spawnSync(process.execPath, [${JSON.stringify(otpFetchPath)}, '--lock', '--job', job], { env: process.env });
+if (lock.status !== 0) process.exit(99);
+fs.writeFileSync(process.env.OTP_FETCH_CLIPBOARD_FILE, '778899');
+console.log(JSON.stringify({ status: 'CHROME_LAUNCHED', remoteDebugging: false }));
+setTimeout(() => {}, 30000);
+`,
+      'utf8',
+    );
+
+    // 1) Forced timeout scenario
+    const lockTimeout = path.join(TEMP, 'b1-timeout.lock');
+    const clipTimeout = path.join(TEMP, 'b1-timeout-clip.txt');
+    const catTimeout = makeCatalogue();
+    registerHrvLoginCapabilities(catTimeout, {
+      resolveScript: () => lockHangStub,
+      otpFetchPath,
+      maxChildWaitMs: 1200,
+      env: { ...process.env, OTP_FETCH_LOCK_FILE: lockTimeout, OTP_FETCH_CLIPBOARD_FILE: clipTimeout },
+    });
+    const timedOut = (await catTimeout.dispatch(
+      HRV_CLEAN_LOGIN_CAPABILITY,
+      { job: 'b1-timeout-job', timeoutSec: 120 },
+      makeContext('write'),
+    )) as Record<string, unknown>;
+    assert.equal(timedOut.ok, false);
+    assert.equal(timedOut.status, 'LOGIN_TIMEOUT');
+    assert.ok(
+      Array.isArray(timedOut.events) && (timedOut.events as Array<{ status?: string }>).some((e) => e.status === 'CHROME_LAUNCHED'),
+      'stub should have acquired lock and populated clipboard before boundTimer fired',
+    );
+    assert.equal(fs.existsSync(lockTimeout), false, 'timeout must defensively unlock .hrv-login.lock');
+    assert.equal(fs.readFileSync(clipTimeout, 'utf8'), '', 'timeout must defensively clear clipboard');
+
+    // 2) AbortSignal cancellation scenario
+    const lockAbort = path.join(TEMP, 'b1-abort.lock');
+    const clipAbort = path.join(TEMP, 'b1-abort-clip.txt');
+    const ac = new AbortController();
+    const catAbort = makeCatalogue();
+    registerHrvLoginCapabilities(catAbort, {
+      resolveScript: () => lockHangStub,
+      otpFetchPath,
+      maxChildWaitMs: 20_000,
+      env: { ...process.env, OTP_FETCH_LOCK_FILE: lockAbort, OTP_FETCH_CLIPBOARD_FILE: clipAbort },
+    });
+    const pending = catAbort.dispatch(
+      HRV_CLEAN_LOGIN_CAPABILITY,
+      { job: 'b1-abort-job', timeoutSec: 120 },
+      makeContext('write', ac.signal),
+    ) as Promise<Record<string, unknown>>;
+
+    const waitDeadline = Date.now() + 5000;
+    while (Date.now() < waitDeadline) {
+      if (fs.existsSync(lockAbort) && fs.existsSync(clipAbort)) break;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    assert.equal(fs.existsSync(lockAbort), true, 'stub must hold lock before abort');
+    assert.equal(fs.readFileSync(clipAbort, 'utf8'), '778899', 'stub must hold clipboard OTP before abort');
+    ac.abort('user cancelled');
+
+    const cancelled = await pending;
+    assert.equal(cancelled.ok, false);
+    assert.equal(cancelled.status, 'CANCELLED');
+    assert.equal(fs.existsSync(lockAbort), false, 'abort must defensively unlock .hrv-login.lock');
+    assert.equal(fs.readFileSync(clipAbort, 'utf8'), '', 'abort must defensively clear clipboard');
   });
 });
