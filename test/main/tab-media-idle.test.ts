@@ -3,8 +3,11 @@
  * tab an agent is driving, or a page that vetoed unloading. The sweep acts on `pause: true`, so the
  * refusals matter as much as the decision.
  */
-import { describe, it } from 'node:test';
+import { after, before, describe, it } from 'node:test';
 import * as assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import {
   MEDIA_IDLE_MS,
   MEDIA_FREEZE_CSS,
@@ -15,6 +18,33 @@ import {
 } from '../../src/main/browser/tab-media-idle';
 import { NativeTabHost } from '../../src/main/browser/native-tab-host';
 import { URGENT_HIDDEN_MS } from '../../src/main/browser/memory-pressure-discard';
+import { getLifecycleLogPath, lifecycleLogDrained } from '../../src/main/diagnostics/main-lifecycle-log';
+
+let isolatedDataRoot = '';
+const prevDataEnv: Record<string, string | undefined> = {};
+
+before(() => {
+  for (const key of ['ANTIFAN_DATA_ROOT', 'ANTIFAN_RUNTIME_DIR', 'ANTIFAN_CONFIG_DIR']) {
+    prevDataEnv[key] = process.env[key];
+  }
+  isolatedDataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-tab-media-idle-'));
+  process.env.ANTIFAN_DATA_ROOT = isolatedDataRoot;
+  process.env.ANTIFAN_RUNTIME_DIR = path.join(isolatedDataRoot, 'runtime');
+  process.env.ANTIFAN_CONFIG_DIR = path.join(isolatedDataRoot, 'config');
+  fs.mkdirSync(process.env.ANTIFAN_RUNTIME_DIR, { recursive: true });
+  fs.mkdirSync(process.env.ANTIFAN_CONFIG_DIR, { recursive: true });
+});
+
+after(async () => {
+  await lifecycleLogDrained();
+  for (const [key, val] of Object.entries(prevDataEnv)) {
+    if (val === undefined) delete process.env[key];
+    else process.env[key] = val;
+  }
+  if (isolatedDataRoot) {
+    fs.rmSync(isolatedDataRoot, { recursive: true, force: true });
+  }
+});
 
 const idle: MediaIdleFacts = {
   presented: false,
@@ -99,8 +129,11 @@ describe('NativeTabHost pauseIdleMedia / resumeIdleMedia', () => {
     };
     const raw = Object.create(NativeTabHost.prototype) as Record<string, unknown>;
     raw.tabs = new Map([['tab-1', tab]]);
+    raw.tabOrder = ['tab-1'];
     raw.activeTabId = opts.activeTabId;
     raw.mediaFrozenTabs = new Map<string, string[]>();
+    raw.schedulePersist = () => {};
+    raw.persistSync = () => {};
     raw.shell = {
       window: {
         isDestroyed: () => false,
@@ -226,6 +259,13 @@ describe('NativeTabHost pauseIdleMedia / resumeIdleMedia', () => {
     assert.equal(closeCount, 1);
     assert.equal(host.mediaFrozenTabs.has('tab-1'), false);
     assert.equal(fullHost.mediaFrozenMeta?.has('tab-1') ?? false, false);
+
+    await lifecycleLogDrained();
+    const logPath = getLifecycleLogPath();
+    assert.ok(logPath && path.resolve(logPath).startsWith(path.resolve(isolatedDataRoot)), 'lifecycle journal must stay isolated in temp root');
+    const logContent = fs.readFileSync(logPath, 'utf8');
+    assert.match(logContent, /"event":"tabhost\.tabDiscarded"/);
+    assert.doesNotMatch(logContent, /"event":"tabhost\.persistFailed"/);
   });
 
   it('undoes freeze if active tab switches to that tab during the pause probe', async () => {
@@ -279,6 +319,7 @@ describe('NativeTabHost pauseIdleMedia / resumeIdleMedia', () => {
       },
     ]]);
     host.activeTabId = 'tab-1';
+    host.tabOrder = ['tab-1'];
     host.automationTabId = null;
     host.mediaFrozenTabs = new Map([['tab-1', ['css-key-1']]]);
     host.mediaFrozenMeta = new Map();
@@ -290,6 +331,7 @@ describe('NativeTabHost pauseIdleMedia / resumeIdleMedia', () => {
     host.isTabPlayingMedia = () => false;
     host.broadcastState = () => {};
     host.schedulePersist = () => {};
+    host.persistSync = () => {};
     host.disposeChildViewContents = () => {};
     host.releaseTerminalSubscriptions = () => {};
     host.clearCaptureHostIdleReap = () => {};
@@ -313,6 +355,12 @@ describe('NativeTabHost pauseIdleMedia / resumeIdleMedia', () => {
     assert.equal(hostWin.listenerCount('focus'), 0);
     assert.equal(hostWin.listenerCount('restore'), 0);
     assert.equal(hostWin.listenerCount('show'), 0);
+
+    await lifecycleLogDrained();
+    const logPath = getLifecycleLogPath();
+    if (logPath && fs.existsSync(logPath)) {
+      assert.doesNotMatch(fs.readFileSync(logPath, 'utf8'), /"event":"tabhost\.persistFailed"/);
+    }
   });
 
   it('re-attaches media focus listeners on shell.window after undock and thaws frozen media on focus', async () => {
@@ -354,6 +402,7 @@ describe('NativeTabHost pauseIdleMedia / resumeIdleMedia', () => {
       },
     ]]);
     host.activeTabId = 'tab-1';
+    host.tabOrder = ['tab-1'];
     host.automationTabId = null;
     host.mediaFrozenTabs = new Map([['tab-1', ['css-key-1']]]);
     host.mediaFrozenMeta = new Map();
@@ -365,6 +414,7 @@ describe('NativeTabHost pauseIdleMedia / resumeIdleMedia', () => {
     host.isTabPlayingMedia = () => false;
     host.broadcastState = () => {};
     host.schedulePersist = () => {};
+    host.persistSync = () => {};
 
     await (host as unknown as { sweepIdleMedia: () => Promise<void> }).sweepIdleMedia();
     assert.equal(hostWin.listenerCount('focus'), 1);
