@@ -1293,7 +1293,7 @@ function webTabCountOf(projectId) {
 function openWebTabForProject(projectId) {
   if (!projectId) return;
   if (api && typeof api.projectWeb === 'function') {
-    selectWebForProject(projectId);
+    selectWebForProject(projectId, { clearSearch: true });
     if (projectSelectOpen) closeProjectSelect({ clearSearch: true });
     return;
   }
@@ -1310,7 +1310,7 @@ function openWebTabForWorkspace(parentProjectId, ws) {
   }
   const targetProjectId = ws.projectId || parentProjectId;
   if (api && typeof api.projectWeb === 'function' && targetProjectId) {
-    selectWebForWorkspace(parentProjectId, ws);
+    selectWebForWorkspace(parentProjectId, ws, { clearSearch: true });
     if (projectSelectOpen) closeProjectSelect({ clearSearch: true });
     return;
   }
@@ -2103,7 +2103,7 @@ function webSlotRect() {
   return { x: r.left, y: r.top, width: r.width, height: r.height };
 }
 
-function selectWebForWorkspace(parentProjectId, ws) {
+function selectWebForWorkspace(parentProjectId, ws, options) {
   if (!api || !api.projectWeb || !parentProjectId || !ws) return;
   const parentKey = PROJECT_GROUP_PREFIX + parentProjectId;
   if (!stripGroupsByKey.has(parentKey)) return;
@@ -2125,9 +2125,10 @@ function selectWebForWorkspace(parentProjectId, ws) {
   if (ws.workspaceId) payload.workspaceId = ws.workspaceId;
   if (ws.rootPath) payload.workspaceRoot = ws.rootPath;
   void api.projectWeb(payload).then(applyWebState).catch(() => {});
+  if (projectSelectOpen) closeProjectSelect({ clearSearch: Boolean(options && options.clearSearch) });
 }
 
-function selectWebForProject(projectId) {
+function selectWebForProject(projectId, options) {
   if (!api || !api.projectWeb || !projectId) return;
   const shown = stripGroupsByKey.get(stripShownGroupKey);
   const key = shown && shown.projectId === projectId
@@ -2139,7 +2140,7 @@ function selectWebForProject(projectId) {
         ? group.workspaces.find((item) => item.projectId === projectId)
         : null;
       if (ws) {
-        selectWebForWorkspace(group.projectId, ws);
+        selectWebForWorkspace(group.projectId, ws, options);
         return;
       }
     }
@@ -2155,10 +2156,12 @@ function selectWebForProject(projectId) {
   renderTabs();
   webDockedProjectId = projectId;
   void api.projectWeb({ op: 'dock', projectId, rect: webSlotRect() }).then(applyWebState).catch(() => {});
+  if (projectSelectOpen) closeProjectSelect({ clearSearch: Boolean(options && options.clearSearch) });
 }
 
 function clearWebSelection(skipHide, skipRender) {
   if (!webSelectedProjectId && !webDockedProjectId && !webSelectedWorkspace) return;
+  if (projectSelectOpen) closeProjectSelect({ clearSearch: false });
   const docked = webDockedProjectId;
   webSelectedProjectId = '';
   webDockedProjectId = '';
@@ -2632,6 +2635,7 @@ async function openProjectOpenPicker(payload) {
   projectOpenRemovingId = '';
   projectOpenRemoveLive = 0;
   projectOpenRowError = null;
+  if (projectSelectOpen) closeProjectSelect({ clearSearch: false });
   projectOpenReturnFocus = document.activeElement || null;
   projectOpenOverlay.style.display = 'flex';
   syncWebOverlay();

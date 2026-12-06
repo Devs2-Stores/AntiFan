@@ -159,6 +159,107 @@ describe('Project Select top bar & dropdown overlay', () => {
     assert.deepStrictEqual(JSON.parse(JSON.stringify(projectWebRequests)), [{ op: 'overlay', active: true }]);
   });
 
+  it('closes project select dropdown and clears overlay when web tab is docked externally via event or workspace selection', async () => {
+    const { harness, projectWebRequests } = await loadManager();
+    const searchInput = harness.tabsRoot.querySelector('.terminal-tab-search-input')!;
+
+    // 1. External project web selection closes dropdown and preserves typed query.
+    trigger(harness).dispatch('click');
+    await flush();
+    searchInput.value = 'apps';
+    searchInput.dispatch('input');
+    await flush();
+    projectWebRequests.length = 0;
+
+    harness.emitProjectWebEvent({ kind: 'select', projectId: 'devs2' });
+    await flush();
+    assert.strictEqual(popover(harness).classList.contains('is-open'), false);
+    assert.strictEqual(trigger(harness).getAttribute('aria-expanded'), 'false');
+    assert.strictEqual(harness.elements.get('projectSelectBackdrop')!.hidden, true);
+    assert.strictEqual(harness.read<boolean>("document.documentElement.classList.contains('is-web-overlay')"), false);
+    assert.strictEqual(projectWebRequests.some((r) => r.op === 'overlay' && r.active === false), true);
+    assert.strictEqual(searchInput.value, 'apps');
+
+    // 2. External selectWebForWorkspace also closes dropdown and clears overlay.
+    harness.read<() => void>("() => setTabSearchQuery('')")();
+    trigger(harness).dispatch('click');
+    await flush();
+    assert.strictEqual(popover(harness).classList.contains('is-open'), true);
+    projectWebRequests.length = 0;
+
+    harness.read<() => void>("() => selectWebForWorkspace('devs2', { projectId: 'devs2', workspaceId: 'ws-1', label: 'worker1' })")();
+    await flush();
+    assert.strictEqual(popover(harness).classList.contains('is-open'), false);
+    assert.strictEqual(trigger(harness).getAttribute('aria-expanded'), 'false');
+    assert.strictEqual(harness.read<boolean>("document.documentElement.classList.contains('is-web-overlay')"), false);
+    assert.strictEqual(projectWebRequests.some((r) => r.op === 'overlay' && r.active === false), true);
+  });
+
+  it('closes project select dropdown and sends overlay:false on webDetachBtn click, external clearWebSelection, and projectOpenPicker', async () => {
+    const { harness, projectWebRequests } = await loadManager();
+
+    // 1. Detach button click closes open dropdown and sends overlay:false before clearing webDockedProjectId.
+    trigger(harness).dispatch('click');
+    await flush();
+    assert.strictEqual(popover(harness).classList.contains('is-open'), true);
+    assert.strictEqual(harness.read<boolean>("document.documentElement.classList.contains('is-web-overlay')"), true);
+    projectWebRequests.length = 0;
+
+    const detachBtn = harness.tabStrip.querySelector('.terminal-tab-strip-detach')!;
+    assert.ok(detachBtn, 'detach button should be visible for docked project');
+    detachBtn.dispatch('click');
+    await flush();
+    assert.strictEqual(popover(harness).classList.contains('is-open'), false);
+    assert.strictEqual(trigger(harness).getAttribute('aria-expanded'), 'false');
+    assert.strictEqual(harness.read<boolean>("document.documentElement.classList.contains('is-web-overlay')"), false);
+    assert.strictEqual(projectWebRequests.some((r) => r.op === 'overlay' && r.active === false), true);
+
+    // 2. External state clear (selected project becomes non-live) closes open dropdown cleanly.
+    harness.emitProjectWebEvent({ kind: 'select', projectId: 'devs2' });
+    await flush();
+    trigger(harness).dispatch('click');
+    await flush();
+    assert.strictEqual(popover(harness).classList.contains('is-open'), true);
+    projectWebRequests.length = 0;
+
+    harness.emitProjectWebEvent({
+      kind: 'state',
+      projects: {
+        devs2: { docked: false, tabCount: 0, live: false, awakeCount: 0 },
+        antifan: { docked: false, tabCount: 1, live: true, awakeCount: 1 },
+      },
+    });
+    await flush();
+    assert.strictEqual(popover(harness).classList.contains('is-open'), false);
+    assert.strictEqual(trigger(harness).getAttribute('aria-expanded'), 'false');
+    assert.strictEqual(harness.read<boolean>("document.documentElement.classList.contains('is-web-overlay')"), false);
+    assert.strictEqual(projectWebRequests.some((r) => r.op === 'overlay' && r.active === false), true);
+
+    // 3. Opening projectOpenPicker modal closes the project select dropdown first.
+    trigger(harness).dispatch('click');
+    await flush();
+    assert.strictEqual(popover(harness).classList.contains('is-open'), true);
+    harness.emitProjectPicker({ requestId: 'req-picker-close-dropdown' });
+    await flush();
+    assert.strictEqual(popover(harness).classList.contains('is-open'), false);
+    assert.strictEqual(trigger(harness).getAttribute('aria-expanded'), 'false');
+  });
+
+  it('still clears search query when user clicks a project directly from the dropdown', async () => {
+    const { harness } = await loadManager();
+    trigger(harness).dispatch('click');
+    await flush();
+    const searchInput = harness.tabsRoot.querySelector('.terminal-tab-search-input')!;
+    searchInput.value = 'devs';
+    searchInput.dispatch('input');
+    await flush();
+
+    harness.tabsRoot.querySelector('.terminal-tab-category-header[data-project-id="devs2"]')!.dispatch('click');
+    await flush();
+    assert.strictEqual(popover(harness).classList.contains('is-open'), false);
+    assert.strictEqual(searchInput.value, '');
+  });
+
   it('keeps standalone.css free of non-none CSS outline declarations and preserves global outline reset', () => {
     const cssPath = path.resolve(__dirname, '../../../src/renderer/standalone.css');
     const raw = fs.readFileSync(cssPath, 'utf8');
