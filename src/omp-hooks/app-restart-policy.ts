@@ -836,19 +836,85 @@ const QUIT_FLAG_RE = /(?:^|[\s"'`=,(])--antifan-(?:force-)?quit-request(?=$|[\s"
 // Launching the live app from an agent shell puts it on that shell's sandbox desktop (an AGY
 // `run_command` runs on a hidden `WinSta0\exebox-*` desktop), where the owner never sees it.
 const LAUNCHER_VBS_RE = /(?:^|[\s"'`&./\\:=,(])run-antifan\.vbs(?=$|[\s"'`;|&)\]},])/i;
-const ELECTRON_BIN_RE = /(?:^|[\s"'`=,(&/\\])(?:electron(?:\.exe)?|run-electron\.cjs)(?=$|[\s"'`,;)])/i;
+const ELECTRON_BIN_RE = /(?:^|[\s"'`=,(&/\\])electron(?:\.exe)?(?=$|[\s"'`,;)])/i;
 const APP_ROOT_ARG_RE = /(?:^|[\s"'`=,(])(?:\.|[A-Za-z]:[\\/]+(?:[^\s"'`,;]*?[\\/]+)?apps[\\/]+AntiFan(?:-WebHub)?)[\\/]*(?=$|[\s"'`,;)}])/i;
 // The tree's own electron binary IS the live app, with or without a root argument: `Start-Process -FilePath
 // "...\apps\AntiFan\node_modules\electron\dist\electron.exe"` launches the owner's app from an agent desktop.
-const APP_TREE_BIN_RE = /apps[\\/]+AntiFan(?:-WebHub)?[\\/](?:[^\s"'`,;]*[\\/])?(?:electron(?:\.exe)?|run-electron\.cjs)(?=$|[\s"'`,;)])/i;
+const APP_TREE_BIN_RE = /apps[\\/]+AntiFan(?:-WebHub)?[\\/](?:[^\s"'`,;]*[\\/])?electron(?:\.exe)?(?=$|[\s"'`,;)])/i;
+const RUN_ELECTRON_RE = /(?:^|[\s"'`=,(&/\\])run-electron\.cjs(?=$|[\s"'`,;)])/gi;
+const RUN_ELECTRON_SINGLE_RE = /(?:^|[\s"'`=,(&/\\])run-electron\.cjs(?=$|[\s"'`,;)])/i;
 
-/** `run-antifan.vbs`, or electron / run-electron.cjs from the AntiFan tree or handed the repo root. */
-function liveAppLaunchOf(view: string): string | null {
+function readRunElectronFirstEntry(rest: string): string | null {
+  let i = 0;
+  // Consume any closing quote left over from the `run-electron.cjs` token itself.
+  while (i < rest.length && (rest[i] === '"' || rest[i] === "'" || rest[i] === "`")) i += 1;
+  const tokens: string[] = [];
+  while (i < rest.length) {
+    while (i < rest.length && /[\s,]/.test(rest[i]!)) i += 1;
+    if (i >= rest.length) break;
+    const ch = rest[i]!;
+    if (ch === ";" || ch === "|" || ch === "&" || ch === ")" || ch === "\r" || ch === "\n") break;
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const q = ch;
+      i += 1;
+      const start = i;
+      while (i < rest.length && rest[i] !== q) i += 1;
+      tokens.push(rest.slice(start, i));
+      if (i < rest.length && rest[i] === q) i += 1;
+    } else {
+      const start = i;
+      while (i < rest.length && !/[\s,;)|&\r\n]/.test(rest[i]!)) i += 1;
+      tokens.push(rest.slice(start, i));
+    }
+  }
+  for (let t = 0; t < tokens.length; t += 1) {
+    const tok = tokens[t]!;
+    if (tok === "--state-record") {
+      t += 1;
+      continue;
+    }
+    if (tok.startsWith("--state-record=")) continue;
+    return tok;
+  }
+  return null;
+}
+
+function isSafeIsolatedRunElectronEntry(entry: string): boolean {
+  const norm = stripOuterQuotes(entry.trim()).replace(/\\/g, "/");
+  if (!norm || norm.startsWith("-") || norm === "." || norm === "..") return false;
+  if (/(?:^|\/)\.\.(?:$|\/)/.test(norm)) return false;
+  if (/(?:^|\/)run-electron\.cjs$/i.test(norm)) return false;
+  if (/(?:^|\/)(?:\.compiled|out|dist|src\/main)(?:\/|$)/i.test(norm)) return false;
+  return /(?:^|\/)(?:scripts|test)\/.+\.(?:cjs|mjs)$/i.test(norm);
+}
+
+/** `run-antifan.vbs`, or electron from the AntiFan tree or handed the repo root, or unsafe `run-electron.cjs` target. */
+function liveAppLaunchOf(view: string, opts: { checkRunElectron?: boolean } = {}): string | null {
   if (LAUNCHER_VBS_RE.test(view)) return "run-antifan.vbs";
   if (APP_TREE_BIN_RE.test(view)) return "electron <repo AntiFan>";
   const bin = ELECTRON_BIN_RE.exec(view);
   if (bin !== null && APP_ROOT_ARG_RE.test(view.slice(bin.index + bin[0].length))) return "electron <repo AntiFan>";
+  if (opts.checkRunElectron !== false) {
+    RUN_ELECTRON_RE.lastIndex = 0;
+    let runMatch: RegExpExecArray | null;
+    while ((runMatch = RUN_ELECTRON_RE.exec(view)) !== null) {
+      const firstEntry = readRunElectronFirstEntry(view.slice(runMatch.index + runMatch[0].length));
+      if (!firstEntry || !isSafeIsolatedRunElectronEntry(firstEntry)) {
+        return "electron <repo AntiFan>";
+      }
+    }
+  }
   return null;
+}
+
+function detectLiveAppLaunch(stage: string): string | null {
+  const direct = liveAppLaunchOf(stage);
+  if (direct !== null) return direct;
+  const unquoted = unquote(stage);
+  if (unquoted === stage) return null;
+  // Avoid false-positive splitting on quoted paths with spaces when `run-electron.cjs` was already verified un-obfuscated.
+  const checkRunElectron = !RUN_ELECTRON_SINGLE_RE.test(stage);
+  return liveAppLaunchOf(unquoted, { checkRunElectron });
 }
 
 const PIPELINE_SHELL_SINK_VERBS = new Set(["iex", "invoke-expression", "powershell", "pwsh", "bash", "sh", "zsh", "dash", "cmd"]);
@@ -1328,7 +1394,7 @@ export function planAppRestartBash(
 
       // 5. Controlled restarts via `scripts/antifan-restart*.ps1` are allowed (script enforces safe quit + WinSta0 launch).
       // 6. Group D: launching the live app; from an agent shell it would run on a hidden desktop.
-      const launch = [stage, unquote(stage)].map(liveAppLaunchOf).find((hit) => hit !== null);
+      const launch = detectLiveAppLaunch(stage);
       if (launch !== undefined && launch !== null) {
         return blockOrApprove(
           approval,

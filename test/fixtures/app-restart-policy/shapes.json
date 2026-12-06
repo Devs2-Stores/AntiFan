@@ -686,6 +686,76 @@
       "note": "run-electron.cjs with repo root"
     },
     {
+      "id": "pass-run-electron-abs-benchmark",
+      "tool": "bash",
+      "input": { "command": "node E:/Work/apps/AntiFan/scripts/run-electron.cjs scripts/benchmark-mcp-electron.cjs --samples 3 --out C:/Temp/bench.json" },
+      "expect": "pass",
+      "note": "absolute path run-electron.cjs executing an isolated benchmark script under scripts/"
+    },
+    {
+      "id": "pass-run-electron-abs-quoted-script",
+      "tool": "bash",
+      "input": { "command": "node \"E:\\Work\\apps\\AntiFan\\scripts\\run-electron.cjs\" \"E:\\Work\\apps\\AntiFan\\test\\e2e\\mcp-dispatch-hub-probe.cjs\"" },
+      "expect": "pass",
+      "note": "quoted absolute paths under AntiFan for run-electron.cjs and isolated e2e script"
+    },
+    {
+      "id": "pass-run-electron-abs-space-script",
+      "tool": "bash",
+      "input": { "command": "node \"C:\\Users\\Admin\\Work Spaces\\apps\\AntiFan\\scripts\\run-electron.cjs\" \"C:\\Users\\Admin\\Work Spaces\\apps\\AntiFan\\scripts\\smoke-media-freeze.cjs\"" },
+      "expect": "pass",
+      "note": "quoted absolute paths with spaces under AntiFan for run-electron.cjs and isolated script"
+    },
+    {
+      "id": "block-launch-run-electron-rel-no-entry",
+      "tool": "bash",
+      "input": { "command": "node scripts/run-electron.cjs --allow-eval" },
+      "expect": "block",
+      "note": "relative run-electron.cjs without isolated script entry"
+    },
+    {
+      "id": "block-launch-run-electron-rel-compiled-main",
+      "tool": "bash",
+      "input": { "command": "node scripts/run-electron.cjs .compiled/src/main/index.js" },
+      "expect": "block",
+      "note": "relative run-electron.cjs targeting compiled main app entry"
+    },
+    {
+      "id": "block-launch-run-electron-abs-dot",
+      "tool": "bash",
+      "input": { "command": "node E:/Work/apps/AntiFan/scripts/run-electron.cjs . --allow-eval" },
+      "expect": "block",
+      "note": "absolute path run-electron.cjs targeting dot (main app)"
+    },
+    {
+      "id": "block-launch-run-electron-abs-repo-root",
+      "tool": "bash",
+      "input": { "command": "node \"E:\\Work\\apps\\AntiFan\\scripts\\run-electron.cjs\" \"E:\\Work\\apps\\AntiFan\"" },
+      "expect": "block",
+      "note": "absolute path run-electron.cjs targeting AntiFan repo root directory"
+    },
+    {
+      "id": "block-launch-run-electron-no-entry",
+      "tool": "bash",
+      "input": { "command": "node E:/Work/apps/AntiFan/scripts/run-electron.cjs" },
+      "expect": "block",
+      "note": "run-electron.cjs without a concrete isolated script entry"
+    },
+    {
+      "id": "block-launch-run-electron-compiled-main",
+      "tool": "bash",
+      "input": { "command": "node E:/Work/apps/AntiFan/scripts/run-electron.cjs .compiled/src/main/index.js" },
+      "expect": "block",
+      "note": "run-electron.cjs targeting compiled main app entry"
+    },
+    {
+      "id": "block-launch-tree-electron-exe-with-script",
+      "tool": "bash",
+      "input": { "command": "& \"E:\\Work\\apps\\AntiFan\\node_modules\\electron\\dist\\electron.exe\" scripts/benchmark-mcp-electron.cjs" },
+      "expect": "block",
+      "note": "in-tree electron.exe binary remains blocked even when passed a script"
+    },
+    {
       "id": "pass-electron-test-probe",
       "tool": "bash",
       "input": { "command": "npx electron test/e2e/state-matrix-fixtures-probe.cjs" },
