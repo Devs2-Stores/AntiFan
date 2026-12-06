@@ -321,7 +321,7 @@ test('anti.hrv.clean_login is never read-safe, requires job, and exposes only wh
   assert.equal(proxy.ambientTargetFieldFor('anti.hrv.clean_login'), undefined);
   assert.deepEqual(found[3], ['job']);
   const props = found[2];
-  for (const key of ['job', 'account', 'org', 'timeoutSec', 'turnstileWaitSec', 'dryRun']) {
+  for (const key of ['job', 'account', 'org', 'cwd', 'timeoutSec', 'turnstileWaitSec', 'waitHuman', 'dryRun']) {
     assert.ok(key in props, `anti.hrv.clean_login advertises ${key}`);
   }
   assert.ok(!('chromePath' in props), 'must not accept arbitrary chromePath');

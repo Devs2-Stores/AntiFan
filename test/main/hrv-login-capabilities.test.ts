@@ -121,15 +121,23 @@ describe('anti.hrv.clean_login capability', () => {
   });
 
   it('builds only whitelisted CLI flags and rejects arbitrary paths, flags, or malformed inputs', async () => {
-    const parsed = parseHrvCleanLoginParams({ job: 'job_1.ok-a', account: 'support', org: '200001226892', timeoutSec: 120, turnstileWaitSec: 10, dryRun: true });
-    assert.deepEqual(parsed, { job: 'job_1.ok-a', account: 'support', org: '200001226892', timeoutSec: 120, turnstileWaitSec: 10, dryRun: true });
+    const boundDir = path.join(TEMP, 'bound-theme-dir');
+    fs.mkdirSync(boundDir, { recursive: true });
+    fs.writeFileSync(path.join(boundDir, '.haravan-cli_local.json'), JSON.stringify({ org_id: '200001226892', theme_id: '1001525013' }));
+    const unboundDir = path.join(TEMP, 'unbound-dir');
+    fs.mkdirSync(unboundDir, { recursive: true });
+
+    const parsed = parseHrvCleanLoginParams({ job: 'job_1.ok-a', account: 'support', org: '200001226892', cwd: boundDir, timeoutSec: 120, turnstileWaitSec: 10, waitHuman: true, dryRun: true });
+    assert.deepEqual(parsed, { job: 'job_1.ok-a', account: 'support', org: '200001226892', cwd: boundDir, timeoutSec: 120, turnstileWaitSec: 10, waitHuman: true, dryRun: true });
     assert.deepEqual(buildHrvCleanLoginArgs('/abs/hrv-clean-login.mjs', parsed), [
       '/abs/hrv-clean-login.mjs',
       '--job', 'job_1.ok-a',
       '--account', 'support',
       '--org', '200001226892',
+      '--cwd', boundDir,
       '--timeout-sec', '120',
       '--turnstile-wait-sec', '10',
+      '--wait-human',
       '--dry-run',
     ]);
 
@@ -150,12 +158,16 @@ describe('anti.hrv.clean_login capability', () => {
       { job: 'j1', account: 'admin' },
       { job: 'j1', org: 'abc' },
       { job: 'j1', org: '1'.repeat(21) },
+      { job: 'j1', cwd: '' },
+      { job: 'j1', cwd: path.join(TEMP, 'does-not-exist') },
+      { job: 'j1', cwd: unboundDir },
       { job: 'j1', timeoutSec: 0 },
       { job: 'j1', timeoutSec: 181 },
       { job: 'j1', timeoutSec: 291 },
       { job: 'j1', timeoutSec: 12.5 },
       { job: 'j1', turnstileWaitSec: 0 },
       { job: 'j1', turnstileWaitSec: 61 },
+      { job: 'j1', waitHuman: 'yes' },
       { job: 'j1', dryRun: 'yes' },
       { job: 'j1', chromePath: 'C:\\evil\\chrome.exe' },
       { job: 'j1', noChrome: true },
@@ -248,6 +260,45 @@ process.exitCode = 4;
       assert.equal(serialized.includes(secretText), false, `result must not leak '${secretText}'`);
     }
     assert.match(String(result.reason), /Bearer \[REDACTED\]/);
+  });
+
+  it('forwards verified/themeId/role and scrubs JWT, access_token, refresh_token and cookies', async () => {
+    const fakeJwt = ['eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9', 'eyJzdWIiOiIxMjMifQ', 'sig_secret_val'].join('.');
+    const stubScript = path.join(TEMP, 'stub-verified-and-jwt.mjs');
+    fs.writeFileSync(
+      stubScript,
+      `
+console.log(JSON.stringify({
+  status: 'LOGIN_OK',
+  account: 'services',
+  orgId: '200001226892',
+  otpUsed: true,
+  verified: true,
+  themeId: '1001525013',
+  role: 'main',
+  reason: 'ok with ${fakeJwt} access_token=at_123 refresh_token=rt_456 set-cookie=sid_789'
+}));
+`,
+      'utf8',
+    );
+
+    const catalogue = makeCatalogue();
+    registerHrvLoginCapabilities(catalogue, { resolveScript: () => stubScript });
+    const res = (await catalogue.dispatch(
+      HRV_CLEAN_LOGIN_CAPABILITY,
+      { job: 'verified-fields' },
+      makeContext('write'),
+    )) as Record<string, unknown>;
+
+    assert.equal(res.ok, true);
+    assert.equal(res.orgId, '200001226892');
+    assert.equal(res.verified, true);
+    assert.equal(res.themeId, '1001525013');
+    assert.equal(res.role, 'main');
+    const serialized = JSON.stringify(res);
+    for (const secret of [fakeJwt, 'at_123', 'rt_456', 'sid_789']) {
+      assert.equal(serialized.includes(secret), false, `must redact ${secret}`);
+    }
   });
 
   it('enforces bounded execution timeout and AbortSignal cancellation', async () => {

@@ -42,7 +42,7 @@ async function multiAccountWorker(buckets) {
     const acc = u.searchParams.get("account") || "services";
     const list = buckets[acc] || [];
     const since = Number(u.searchParams.get("since") || "0");
-    const idx = list.findIndex((item) => item.receivedAt > since);
+    const idx = list.findIndex((item) => item.receivedAt > since && (!item.when || item.when()));
     res.writeHead(200, { "content-type": "application/json" });
     if (idx < 0) {
       res.end(JSON.stringify({ found: false, serverNow: Date.now() }));
@@ -91,21 +91,24 @@ function writeMockDriver(scenario, traceFile, clipFile) {
 const scenario = ${JSON.stringify(scenario)};
 const traceFile = ${JSON.stringify(traceFile)};
 const clipFile = ${JSON.stringify(clipFile)};
-const trace = { created: null, calls: [], typedEmail: null, pasted: false, clipAtPaste: null, closed: false };
+const trace = { created: null, calls: [], step: "login", typedEmail: null, pasted: false, clipAtPaste: null, closed: false };
 const flush = () => fs.writeFileSync(traceFile, JSON.stringify(trace));
 
 export async function createDriver(ctx) {
   trace.created = { account: ctx.account, email: ctx.email, userDataDir: ctx.userDataDir };
-  let step = "login";
+  let step = scenario.initialStep || "login";
+  let turnstilePolls = 0;
   flush();
   return {
     async findWindow() {
       trace.calls.push("findWindow");
+      trace.step = step;
       flush();
       return { found: true, hwnd: "1001", pid: 4242, allowedPids: [4242], title: "Đăng nhập - Haravan", url: "https://accounts.haravan.com/Account/Login" };
     },
     async activateWindow(hwnd) {
       trace.calls.push("activateWindow:" + hwnd);
+      trace.step = step;
       flush();
       return { ok: true };
     },
@@ -137,6 +140,16 @@ export async function createDriver(ctx) {
         url = "https://accounts.haravan.com/account/verify-otp";
         turnstileChallenge = true;
       }
+      if (scenario.turnstileClearsAfterPolls && step === scenario.turnstileClearsAfterPolls.fromStep) {
+        turnstilePolls += 1;
+        if (turnstilePolls <= scenario.turnstileClearsAfterPolls.polls) {
+          turnstileChallenge = true;
+        } else {
+          step = scenario.turnstileClearsAfterPolls.nextStep;
+          url = step === "otp" ? "https://accounts.haravan.com/account/verify-otp" : "https://accounts.haravan.com/Account/Login";
+        }
+      }
+      trace.step = step;
       flush();
       return {
         ok: true,
@@ -154,13 +167,16 @@ export async function createDriver(ctx) {
     },
     async focusDocumentInput(hwnd, kind) {
       trace.calls.push("focus:" + kind);
+      trace.step = step;
       flush();
       return { ok: true };
     },
     async typeEmailAndSubmit({ hwnd, allowedPids, email }) {
       trace.calls.push("typeEmailAndSubmit:" + email);
       trace.typedEmail = email;
-      step = scenario.stayOnLoginAfterSubmit || scenario.turnstileOn === "after-submit" ? "submitted" : "otp";
+      if (scenario.turnstileClearsAfterPolls?.fromStep === "submitted") step = "submitted";
+      else step = scenario.stayOnLoginAfterSubmit || scenario.turnstileOn === "after-submit" ? "submitted" : "otp";
+      trace.step = step;
       flush();
       return { ok: true, code: "OK" };
     },
@@ -169,16 +185,19 @@ export async function createDriver(ctx) {
       trace.pasted = true;
       trace.clipAtPaste = fs.existsSync(clipFile) ? fs.readFileSync(clipFile, "utf8") : null;
       if (scenario.turnstileOn === "after-paste") step = "post-paste";
+      trace.step = step;
       flush();
       return { ok: true, code: "OK" };
     },
     async pressEnter() {
       trace.calls.push("pressEnter");
+      trace.step = step;
       flush();
       return { ok: true, code: "OK" };
     },
     async clickConsentIfPresent() {
       trace.calls.push("clickConsent");
+      trace.step = step;
       flush();
       return { ok: true };
     },
@@ -600,5 +619,261 @@ if (args.includes("--since")) {
     );
     assert.equal(res.code, 6);
     assert.ok(Date.now() - tStart < 5000, "stopping hrv child must exit immediately without hanging");
+  });
+
+  function makeStubHrvOnPath({
+    clipFile = null,
+    selectCode = 0,
+    selectStdout = "",
+    infoCode = 0,
+    infoStdout = null,
+    infoStderr = "",
+    loginLeakText = "",
+  } = {}) {
+    const id = ++seq;
+    const binDir = path.join(TEMP, `stub-path-${id}`);
+    fs.mkdirSync(binDir, { recursive: true });
+    const logFile = path.join(TEMP, `stub-hrv-log-${id}.jsonl`);
+    const jsPath = path.join(binDir, "stub-hrv-impl.cjs");
+    const cmdPath = path.join(binDir, process.platform === "win32" ? "hrv.cmd" : "hrv");
+    fs.writeFileSync(
+      jsPath,
+      `const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ cwd: process.cwd(), args }) + "\\n");
+if (args[0] === "login") {
+  console.log("Listening on http://localhost:9999/login");
+  ${loginLeakText ? `console.error(${JSON.stringify(loginLeakText)});` : ""}
+  const clipPath = ${JSON.stringify(clipFile)};
+  if (clipPath) {
+    const t = setInterval(() => {
+      if (fs.existsSync(clipPath) && fs.readFileSync(clipPath, "utf8") === "") {
+        clearInterval(t);
+        setTimeout(() => process.exit(0), 40);
+      }
+    }, 35);
+  } else {
+    setTimeout(() => process.exit(0), 200);
+  }
+} else if (args[0] === "select") {
+  const out = ${JSON.stringify(selectStdout)};
+  if (out) process.stdout.write(out + "\\n");
+  process.exit(${selectCode});
+} else if (args[0] === "theme" && args[1] === "info") {
+  const err = ${JSON.stringify(infoStderr)};
+  if (err) process.stderr.write(err + "\\n");
+  const out = ${JSON.stringify(infoStdout)};
+  if (out !== null) {
+    process.stdout.write(out + "\\n");
+  } else {
+    const binding = JSON.parse(fs.readFileSync(path.join(process.cwd(), ".haravan-cli_local.json"), "utf8"));
+    process.stdout.write(JSON.stringify({ theme_id: Number(binding.theme_id), name: "Purity", role: "main", org_id: binding.org_id }) + "\\n");
+  }
+  process.exit(${infoCode});
+} else {
+  process.exit(0);
+}
+`,
+    );
+    fs.writeFileSync(
+      cmdPath,
+      process.platform === "win32" ? `@echo off\r\nnode "${jsPath}" %*\r\n` : `#!/bin/sh\nexec node "${jsPath}" "$@"\n`,
+      { mode: 0o755 },
+    );
+    return { binDir, cmdPath, logFile };
+  }
+
+  test("resolveHrvEntry honors stub hrv.cmd ahead of %APPDATA%\\npm on PATH", () => {
+    if (process.platform !== "win32") return;
+    const stubDir = "C:\\StubBin";
+    const npmDir = "C:\\FakeAppData\\npm";
+    const stubCmd = path.win32.join(stubDir, "hrv.cmd");
+    const npmCmd = path.win32.join(npmDir, "hrv.cmd");
+    const npmEntry = path.win32.join(npmDir, "node_modules", "@local", "haravan-theme-ops-cli", "dist", "index.js");
+    const exists = (p) => p === stubCmd || p === npmCmd || p === npmEntry;
+
+    const rStub = resolveHrvEntry("hrv", { APPDATA: "C:\\FakeAppData", PATH: `${stubDir};${npmDir}` }, exists);
+    assert.deepEqual(rStub, { mode: "shell", target: stubCmd });
+
+    const rNpm = resolveHrvEntry("hrv", { APPDATA: "C:\\FakeAppData", PATH: `${npmDir};${stubDir}` }, exists);
+    assert.deepEqual(rNpm, { mode: "node", target: npmEntry });
+  });
+
+  test("post-login verification runs hrv select + hrv theme info via PATH stub and emits POST_LOGIN_VERIFIED + verified LOGIN_OK", async () => {
+    const OTP = "445566";
+    const w = await multiAccountWorker({ services: [{ otp: OTP, receivedAt: Date.now() + 5000 }] });
+    const id = ++seq;
+    const clipFile = path.join(TEMP, `clip-postverify-${id}.txt`);
+    const traceFile = path.join(TEMP, `trace-postverify-${id}.json`);
+    const projectDir = path.join(TEMP, `theme-proj-${id}`);
+    fs.mkdirSync(projectDir, { recursive: true });
+    fs.writeFileSync(path.join(projectDir, ".haravan-cli_local.json"), JSON.stringify({ org_id: "200001226892", theme_id: "1001525013" }));
+
+    const driverPath = writeMockDriver({}, traceFile, clipFile);
+    const { binDir, logFile } = makeStubHrvOnPath({ clipFile });
+
+    const r = await runCleanLogin(
+      ["--job", "post-verify-ok", "--cwd", projectDir, "--chrome-path", process.execPath, "--timeout-sec", "15", "--turnstile-wait-sec", "5"],
+      {
+        ANTIFAN_SECRET_OTP_INBOX_URL: w.url,
+        ANTIFAN_SECRET_OTP_INBOX_KEY: READ_KEY,
+        PATH: `${binDir}${path.delimiter}${process.env.PATH || ""}`,
+        HRV_CLEAN_LOGIN_OS_DRIVER: driverPath,
+        OTP_FETCH_CLIPBOARD_FILE: clipFile,
+      },
+    );
+    w.close();
+
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    const cmds = fs.readFileSync(logFile, "utf8").trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.deepEqual(cmds.map((c) => c.args), [
+      ["login", "--no-open", "--org", "200001226892"],
+      ["select", "200001226892"],
+      ["theme", "info", "--json"],
+    ]);
+    assert.equal(path.resolve(cmds[1].cwd), path.resolve(projectDir));
+    assert.equal(path.resolve(cmds[2].cwd), path.resolve(projectDir));
+    const verifiedEvt = r.events.find((e) => e.status === "POST_LOGIN_VERIFIED");
+    assert.ok(verifiedEvt);
+    assert.equal(verifiedEvt.themeId, "1001525013");
+    assert.equal(verifiedEvt.role, "main");
+    const last = r.events[r.events.length - 1];
+    assert.equal(last.status, "LOGIN_OK");
+    assert.equal(last.verified, true);
+    assert.equal(last.orgId, "200001226892");
+    assert.equal(last.themeId, "1001525013");
+    assert.equal(last.role, "main");
+    assert.ok(!r.stdout.includes(OTP) && !r.stdout.includes(READ_KEY));
+  });
+
+  test("post-login verification fails honestly (exit 7 VERIFY_FAILED) on select error or exit-0 theme info failure, and scrubs leaked tokens", async () => {
+    const fakeJwt = ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", "eyJzdWIiOiIxMjM0NTYifQ", "sig_part_secret"].join(".");
+    const fakeOpaque = "tok_opaque_secret_value_1234567890abcdef";
+    for (const mode of ["select-fail", "theme-info-silent-exit0"]) {
+      const OTP = "778899";
+      const w = await multiAccountWorker({ services: [{ otp: OTP, receivedAt: Date.now() + 5000 }] });
+      const id = ++seq;
+      const clipFile = path.join(TEMP, `clip-vfail-${id}.txt`);
+      const traceFile = path.join(TEMP, `trace-vfail-${id}.json`);
+      const projectDir = path.join(TEMP, `theme-vfail-${id}`);
+      fs.mkdirSync(projectDir, { recursive: true });
+      fs.writeFileSync(path.join(projectDir, ".haravan-cli_local.json"), JSON.stringify({ org_id: "200001226892", theme_id: "1001525013" }));
+
+      const driverPath = writeMockDriver({}, traceFile, clipFile);
+      const { binDir } = makeStubHrvOnPath(
+        mode === "select-fail"
+          ? {
+              clipFile,
+              selectCode: 1,
+              selectStdout: `Lỗi khi đọc auth file: access_token=${fakeJwt} Set-Cookie: sid=secret_cookie ${fakeOpaque}`,
+            }
+          : {
+              clipFile,
+              infoCode: 0,
+              infoStdout: `Không lấy được thông tin theme. Bearer ${fakeOpaque} cookie=ck_secret_123 ${fakeJwt}`,
+            },
+      );
+
+      const r = await runCleanLogin(
+        ["--job", `vfail-${mode}`, "--cwd", projectDir, "--chrome-path", process.execPath, "--timeout-sec", "15", "--turnstile-wait-sec", "5"],
+        {
+          ANTIFAN_SECRET_OTP_INBOX_URL: w.url,
+          ANTIFAN_SECRET_OTP_INBOX_KEY: READ_KEY,
+          PATH: `${binDir}${path.delimiter}${process.env.PATH || ""}`,
+          HRV_CLEAN_LOGIN_OS_DRIVER: driverPath,
+          OTP_FETCH_CLIPBOARD_FILE: clipFile,
+        },
+      );
+      w.close();
+
+      assert.equal(r.code, 7, `${mode}: ${r.stdout}`);
+      const last = r.events[r.events.length - 1];
+      assert.equal(last.status, "VERIFY_FAILED");
+      assert.equal(last.step, mode === "select-fail" ? "select" : "theme-info");
+      for (const secret of [OTP, READ_KEY, fakeJwt, fakeOpaque, "secret_cookie", "ck_secret_123"]) {
+        assert.equal(r.stdout.includes(secret), false, `${mode} must redact ${secret}`);
+        assert.equal(r.stderr.includes(secret), false, `${mode} stderr must redact ${secret}`);
+      }
+    }
+  });
+
+  test("ORG_MISMATCH rejects mismatched --org and .haravan-cli_local.json org_id before locking or launching", async () => {
+    const id = ++seq;
+    const projectDir = path.join(TEMP, `theme-mismatch-${id}`);
+    fs.mkdirSync(projectDir, { recursive: true });
+    fs.writeFileSync(path.join(projectDir, ".haravan-cli_local.json"), JSON.stringify({ org_id: "200001226892", theme_id: "1001525013" }));
+
+    const r = await runCleanLogin(["--job", "org-mismatch", "--org", "999999", "--cwd", projectDir, "--chrome-path", process.execPath]);
+    assert.equal(r.code, 2);
+    assert.equal(r.events[0].status, "ORG_MISMATCH");
+    assert.equal(r.events[0].bindingOrgId, "200001226892");
+    assert.equal(fs.existsSync(r.lockFile), false);
+  });
+
+  test("--wait-human passively waits for owner to clear Turnstile (never touching Turnstile), then completes OTP + post-login verify", async () => {
+    for (const phase of ["initial", "submitted"]) {
+      const OTP = "246810";
+      const id = ++seq;
+      const clipFile = path.join(TEMP, `clip-wh-${id}.txt`);
+      const traceFile = path.join(TEMP, `trace-wh-${id}.json`);
+      const projectDir = path.join(TEMP, `theme-wh-${id}`);
+      fs.mkdirSync(projectDir, { recursive: true });
+      fs.writeFileSync(path.join(projectDir, ".haravan-cli_local.json"), JSON.stringify({ org_id: "200001226892", theme_id: "1001525013" }));
+
+      const w = await multiAccountWorker({
+        services: [
+          {
+            otp: OTP,
+            receivedAt: Date.now() + 5000,
+            when: () => {
+              if (!fs.existsSync(traceFile)) return false;
+              const t = JSON.parse(fs.readFileSync(traceFile, "utf8"));
+              if (phase === "initial") return Boolean(t.typedEmail);
+              return t.step === "otp";
+            },
+          },
+        ],
+      });
+
+      const driverPath = writeMockDriver(
+        {
+          turnstileClearsAfterPolls:
+            phase === "initial"
+              ? { fromStep: "login", polls: 2, nextStep: "login" }
+              : { fromStep: "submitted", polls: 2, nextStep: "otp" },
+        },
+        traceFile,
+        clipFile,
+      );
+      const { binDir } = makeStubHrvOnPath({ clipFile });
+
+      const r = await runCleanLogin(
+        ["--job", `wh-${phase}`, "--cwd", projectDir, "--wait-human", "--chrome-path", process.execPath, "--timeout-sec", "20", "--turnstile-wait-sec", "2"],
+        {
+          ANTIFAN_SECRET_OTP_INBOX_URL: w.url,
+          ANTIFAN_SECRET_OTP_INBOX_KEY: READ_KEY,
+          PATH: `${binDir}${path.delimiter}${process.env.PATH || ""}`,
+          HRV_CLEAN_LOGIN_OS_DRIVER: driverPath,
+          OTP_FETCH_CLIPBOARD_FILE: clipFile,
+        },
+      );
+      w.close();
+
+      assert.equal(r.code, 0, `${phase}: ${r.stdout + r.stderr}`);
+      const statuses = r.events.map((e) => e.status);
+      assert.ok(statuses.includes("WAITING_HUMAN_TURNSTILE"), `${phase} should emit WAITING_HUMAN_TURNSTILE`);
+      assert.ok(statuses.includes("POST_LOGIN_VERIFIED"));
+      assert.equal(statuses[statuses.length - 1], "LOGIN_OK");
+      assert.equal(r.events[r.events.length - 1].verified, true);
+      assert.equal(r.clip, "");
+      assert.equal(fs.existsSync(r.lockFile), false);
+
+      const trace = JSON.parse(fs.readFileSync(traceFile, "utf8"));
+      assert.equal(trace.typedEmail, "services@f1genz.com");
+      assert.equal(trace.pasted, true);
+      assert.equal(trace.clipAtPaste, OTP);
+      assert.ok(!r.stdout.includes(OTP) && !r.stdout.includes(READ_KEY));
+    }
   });
 });

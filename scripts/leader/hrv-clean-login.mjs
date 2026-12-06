@@ -7,13 +7,15 @@
 // A real Chrome launched with no remote-debugging switch is what it expects. This script never solves, clicks or bypasses Turnstile:
 // if Turnstile presents an interactive challenge or holds the form, it stops immediately, cleans up and reports NEEDS_HUMAN_TURNSTILE.
 //
-//   node hrv-clean-login.mjs --job <name> [--account services|support] [--org <orgId>] [--chrome-path <chrome.exe>]
-//                            [--timeout-sec <n, default 240>] [--turnstile-wait-sec <n, default 15>]
+//   node hrv-clean-login.mjs --job <name> [--account services|support] [--org <orgId>] [--cwd <dir>]
+//                            [--chrome-path <chrome.exe>] [--timeout-sec <n, default 240>]
+//                            [--turnstile-wait-sec <n, default 15>] [--wait-human] [--no-verify]
 //                            [--no-chrome] [--dry-run] [--help]
 //
-// Exit: 0 signed in | 1 `hrv login` / auto-input failed or timed out | 2 usage / no Chrome / helper not configured
+// Exit: 0 signed in | 1 `hrv login` / auto-input failed or timed out | 2 usage / no Chrome / helper not configured / org mismatch
 //       | 3 otp-fetch failed (Worker refused, clipboard, lock file) | 4 NEEDS_HUMAN_TURNSTILE
-//       | 5 login lock held by another job (or lost) | 6 WRONG_FOREGROUND_WINDOW.
+//       | 5 login lock held by another job (or lost) | 6 WRONG_FOREGROUND_WINDOW
+//       | 7 post-login verify failed (hrv select / hrv theme info).
 //
 // Env: OTP_FETCH_LOCK_FILE / OTP_FETCH_* pass through to otp-fetch untouched. Test seams: HRV_BIN (hrv executable; a .js/.mjs/.cjs path runs under
 // node), HRV_CLEAN_LOGIN_OTP_FETCH (otp-fetch script path), HRV_CLEAN_LOGIN_OS_DRIVER (module exporting createDriver),
@@ -48,9 +50,45 @@ const LOGIN_RENDER_WAIT_MS = 15_000;
 /** Chrome switches that would turn the browser into the thing Turnstile looks for. */
 const FORBIDDEN_CHROME_SWITCH = /^--(?:remote-debugging|enable-automation|headless|auto-open-devtools|disable-blink-features)/i;
 
-const USAGE = `usage: node hrv-clean-login.mjs --job <name> [--account services|support] [--org <orgId>] [--chrome-path <path>] [--timeout-sec <${MIN_TIMEOUT_S}-${MAX_TIMEOUT_S}, default ${DEFAULT_TIMEOUT_S}>] [--turnstile-wait-sec <${MIN_TURNSTILE_WAIT_S}-${MAX_TURNSTILE_WAIT_S}, default ${DEFAULT_TURNSTILE_WAIT_S}>] [--no-chrome] [--dry-run] [--help]`;
+const USAGE = `usage: node hrv-clean-login.mjs --job <name> [--account services|support] [--org <orgId>] [--cwd <dir>] [--chrome-path <path>] [--timeout-sec <${MIN_TIMEOUT_S}-${MAX_TIMEOUT_S}, default ${DEFAULT_TIMEOUT_S}>] [--turnstile-wait-sec <${MIN_TURNSTILE_WAIT_S}-${MAX_TURNSTILE_WAIT_S}, default ${DEFAULT_TURNSTILE_WAIT_S}>] [--wait-human] [--no-verify] [--no-chrome] [--dry-run] [--help]`;
+const SAFE_BIN = /^[A-Za-z0-9._:\\/ -]+$/;
+const SAFE_ARG = /^[A-Za-z0-9._:-]+$/;
+// eslint-disable-next-line no-control-regex
+const ANSI_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 
-const emit = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`);
+export function stripAnsi(s) {
+  return String(s ?? "").replace(ANSI_RE, "");
+}
+
+/** Mask tokens, OTPs, cookies, JWTs and opaque strings while keeping local file paths and URL origins readable. */
+export function sanitizeText(value, maxLen = 300) {
+  const raw = stripAnsi(value)
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
+    .replace(/ANTIFAN_SECRET_[A-Z0-9_]*(?:\s*[:=]\s*\S+)?/g, "ANTIFAN_SECRET_[REDACTED]")
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b/g, "[REDACTED_JWT]")
+    .replace(
+      /\b(otp|access_token|refresh_token|id_token|token|secret|password|cookie|set-cookie|authorization|read[_-]?key|webhook[_-]?key)\s*[:=]\s*["']?([^\s"',;}{\r\n]+)["']?/gi,
+      "$1=[REDACTED]",
+    )
+    .replace(
+      /(https?:\/\/[A-Za-z0-9.-]+(?::\d+)?(?:\/[A-Za-z0-9._~/-]*)?|(?:[A-Za-z]:[\\/]|[.\\/]{1,2})[A-Za-z0-9_.\-\\/]+|[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+)|([A-Za-z0-9_+/=-]{32,})/g,
+      (full, safePathOrUrl) => (safePathOrUrl ? full : "[REDACTED]"),
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+  return raw.length > maxLen ? `${raw.slice(0, maxLen)}...` : raw;
+}
+
+const emit = (obj) => {
+  if (obj && typeof obj === "object") {
+    const out = { ...obj };
+    if (typeof out.error === "string") out.error = sanitizeText(out.error);
+    if (typeof out.reason === "string") out.reason = sanitizeText(out.reason);
+    process.stdout.write(`${JSON.stringify(out)}\n`);
+    return;
+  }
+  process.stdout.write(`${JSON.stringify(obj)}\n`);
+};
 /** A timer that never keeps the process alive: it only bounds a race, the children own the event loop. */
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms).unref());
 
@@ -65,9 +103,12 @@ export function parseArgs(argv) {
     job: null,
     account: DEFAULT_ACCOUNT,
     org: null,
+    cwd: null,
     chromePath: null,
     timeoutSec: DEFAULT_TIMEOUT_S,
     turnstileWaitSec: DEFAULT_TURNSTILE_WAIT_S,
+    waitHuman: false,
+    noVerify: false,
     noChrome: false,
     dryRun: false,
     help: false,
@@ -77,6 +118,8 @@ export function parseArgs(argv) {
     if (a === "--help" || a === "-h") flags.help = true;
     else if (a === "--dry-run") flags.dryRun = true;
     else if (a === "--no-chrome") flags.noChrome = true;
+    else if (a === "--wait-human") flags.waitHuman = true;
+    else if (a === "--no-verify") flags.noVerify = true;
     else if (a === "--account") {
       const v = parseAccount(argv[++i]);
       if (!v) return { error: `--account must be one of: ${Object.keys(ACCOUNTS).join(", ")}` };
@@ -89,6 +132,10 @@ export function parseArgs(argv) {
       const v = argv[++i];
       if (v === undefined || !/^\d{1,20}$/.test(v)) return { error: "--org needs a numeric org id" };
       flags.org = v;
+    } else if (a === "--cwd") {
+      const v = argv[++i];
+      if (v === undefined || v.trim() === "") return { error: "--cwd needs a directory path" };
+      flags.cwd = v;
     } else if (a === "--chrome-path") {
       const v = argv[++i];
       if (v === undefined || v.trim() === "") return { error: "--chrome-path needs a path" };
@@ -183,14 +230,172 @@ function otpWait(script, args, env) {
   };
 }
 
-/** Resolve `hrv` to its JS entry on Windows when installed under %APPDATA%\npm so we spawn node directly (clean stop, no cmd.exe orphan). */
+/** Resolve `hrv` to its JS entry on Windows when installed under %APPDATA%\npm, respecting PATH overrides first so offline stubs win. */
 export function resolveHrvEntry(bin = "hrv", env = process.env, exists = fs.existsSync) {
   if (/\.(?:mjs|cjs|js)$/i.test(bin)) return { mode: "node", target: bin };
-  if (process.platform === "win32" && /^hrv(?:\.cmd)?$/i.test(path.basename(bin)) && env.APPDATA) {
-    const npmEntry = path.win32.join(env.APPDATA, "npm", "node_modules", "@local", "haravan-theme-ops-cli", "dist", "index.js");
-    if (exists(npmEntry)) return { mode: "node", target: npmEntry };
+  if (process.platform === "win32" && /^hrv(?:\.(?:cmd|bat|exe))?$/i.test(bin)) {
+    const npmDir = env.APPDATA ? path.win32.join(env.APPDATA, "npm") : "";
+    const npmEntry = npmDir
+      ? path.win32.join(npmDir, "node_modules", "@local", "haravan-theme-ops-cli", "dist", "index.js")
+      : "";
+    const pathVar = String(env.PATH ?? env.Path ?? "");
+    if (pathVar.trim()) {
+      const normDir = (d) => path.win32.normalize(d).replace(/[\\/]+$/, "").toLowerCase();
+      const normNpmDir = npmDir ? normDir(npmDir) : "";
+      const exts = /\.(?:cmd|bat|exe)$/i.test(bin) ? [""] : [".cmd", ".exe", ".bat"];
+      for (const rawDir of pathVar.split(";")) {
+        const dir = rawDir.trim().replace(/^"+|"+$/g, "");
+        if (!dir) continue;
+        for (const ext of exts) {
+          const candidate = path.win32.join(dir, `${bin}${ext}`);
+          if (!exists(candidate)) continue;
+          if (normNpmDir && normDir(dir) === normNpmDir && npmEntry && exists(npmEntry)) {
+            return { mode: "node", target: npmEntry };
+          }
+          return { mode: "shell", target: candidate };
+        }
+      }
+    }
+    if (npmEntry && exists(npmEntry)) return { mode: "node", target: npmEntry };
   }
   return { mode: "shell", target: bin };
+}
+
+/** Run an `hrv` subcommand synchronously (never accepts unvalidated args when routed via cmd.exe). */
+export function runHrvSync(args, { cwd, env = process.env, timeoutMs = 25_000 } = {}) {
+  const bin = env.HRV_BIN || "hrv";
+  const resolved = resolveHrvEntry(bin, env);
+  if (resolved.mode === "node") {
+    const childEnv = { ...env, NO_COLOR: "1" };
+    delete childEnv.FORCE_COLOR;
+    const r = spawnSync(process.execPath, [resolved.target, ...args], {
+      cwd,
+      env: childEnv,
+      encoding: "utf8",
+      timeout: timeoutMs,
+      maxBuffer: 16 * 1024 * 1024,
+      windowsHide: true,
+      shell: false,
+    });
+    return {
+      code: r.status ?? (r.error ? 127 : 1),
+      stdout: r.stdout ?? "",
+      stderr: r.stderr ?? "",
+      error: r.error ? String(r.error.code ?? r.error.message) : undefined,
+    };
+  }
+  const childEnv = { ...envWithoutElectronRunAsNode(env), NO_COLOR: "1" };
+  delete childEnv.FORCE_COLOR;
+  const viaShell = process.platform === "win32";
+  if (viaShell && (!SAFE_BIN.test(resolved.target) || !args.every((a) => SAFE_ARG.test(String(a))))) {
+    return { code: 2, stdout: "", stderr: "", error: "unsafe hrv executable path or argument" };
+  }
+  const r = viaShell
+    ? spawnSync(`"${resolved.target}" ${args.join(" ")}`, {
+        cwd,
+        env: childEnv,
+        encoding: "utf8",
+        timeout: timeoutMs,
+        maxBuffer: 16 * 1024 * 1024,
+        windowsHide: true,
+        shell: true,
+      })
+    : spawnSync(resolved.target, args, {
+        cwd,
+        env: childEnv,
+        encoding: "utf8",
+        timeout: timeoutMs,
+        maxBuffer: 16 * 1024 * 1024,
+        windowsHide: true,
+        shell: false,
+      });
+  return {
+    code: r.status ?? (r.error ? 127 : 1),
+    stdout: r.stdout ?? "",
+    stderr: r.stderr ?? "",
+    error: r.error ? String(r.error.code ?? r.error.message) : undefined,
+  };
+}
+
+/** Read numeric org_id/theme_id metadata from `.haravan-cli_local.json` without exposing unrelated keys. */
+export function readProjectBinding(dir) {
+  if (!dir) return { exists: false, orgId: null, themeId: null };
+  const file = path.join(dir, ".haravan-cli_local.json");
+  if (!fs.existsSync(file)) return { exists: false, orgId: null, themeId: null };
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    const orgStr = String(raw?.org_id ?? "").trim();
+    const themeStr = String(raw?.theme_id ?? "").trim();
+    return {
+      exists: true,
+      orgId: /^\d{1,20}$/.test(orgStr) ? orgStr : null,
+      themeId: /^\d{1,20}$/.test(themeStr) ? themeStr : null,
+    };
+  } catch {
+    return { exists: true, orgId: null, themeId: null };
+  }
+}
+
+/** Confirm post-login usability via `hrv select <orgId>` followed by `hrv theme info --json`. */
+export function verifyPostLogin({ orgId, cwd, expectedThemeId = null, env = process.env }) {
+  const selectRes = runHrvSync(["select", orgId], { cwd, env });
+  const selectOut = stripAnsi(`${selectRes.stdout}\n${selectRes.stderr}`).trim();
+  if (
+    selectRes.error ||
+    selectRes.code !== 0 ||
+    /Lỗi khi đọc auth file|must be number|Chưa đăng nhập shop nào/i.test(selectOut)
+  ) {
+    return {
+      ok: false,
+      step: "select",
+      code: selectRes.code,
+      reason: sanitizeText(selectRes.error || selectOut || `hrv select ${orgId} failed with code ${selectRes.code}`),
+    };
+  }
+
+  const infoRes = runHrvSync(["theme", "info", "--json"], { cwd, env });
+  const infoOut = stripAnsi(infoRes.stdout);
+  const infoErr = stripAnsi(infoRes.stderr);
+  const info = lastJson(infoOut);
+  const hasPayload = info && typeof info === "object" && Object.keys(info).length > 0;
+  const infoError = typeof info?.error === "string" && info.error.trim() ? info.error.trim() : null;
+  const themeId = /^\d{1,20}$/.test(String(info?.theme_id ?? "")) ? String(info.theme_id) : null;
+  const returnedOrgId =
+    info?.org_id !== undefined && info?.org_id !== null && String(info.org_id).trim() !== ""
+      ? String(info.org_id).trim()
+      : null;
+
+  if (infoRes.error || infoRes.code !== 0 || !hasPayload || infoError || !themeId) {
+    const firstLine = `${infoOut}\n${infoErr}`.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
+    return {
+      ok: false,
+      step: "theme-info",
+      code: infoRes.code,
+      reason: sanitizeText(infoRes.error || infoError || firstLine || `hrv theme info --json failed with code ${infoRes.code}`),
+    };
+  }
+  if (expectedThemeId && themeId !== String(expectedThemeId)) {
+    return {
+      ok: false,
+      step: "theme-info",
+      code: 1,
+      reason: sanitizeText(`bound theme_id mismatch (expected ${expectedThemeId}, got ${themeId})`),
+    };
+  }
+  if (returnedOrgId && returnedOrgId !== String(orgId)) {
+    return {
+      ok: false,
+      step: "theme-info",
+      code: 1,
+      reason: sanitizeText(`active org_id mismatch (expected ${orgId}, got ${returnedOrgId})`),
+    };
+  }
+  return {
+    ok: true,
+    orgId: returnedOrgId ?? String(orgId),
+    themeId,
+    role: typeof info.role === "string" && info.role.trim() ? info.role.trim() : null,
+  };
 }
 
 /** `hrv login --no-open [--org id]`. Its output is read for readiness only and never printed. */
@@ -198,11 +403,20 @@ function startHrv(org, env) {
   const bin = env.HRV_BIN || "hrv";
   const resolved = resolveHrvEntry(bin, env);
   const args = ["login", "--no-open", ...(org ? ["--org", org] : [])];
+  if (resolved.mode === "shell" && process.platform === "win32" && !SAFE_BIN.test(resolved.target)) {
+    return {
+      done: Promise.resolve({ code: 2 }),
+      ready: Promise.resolve(false),
+      stop: () => {},
+    };
+  }
   const child =
     resolved.mode === "node"
       ? spawn(process.execPath, [resolved.target, ...args], { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: false })
-      : // Every argument is fixed or validated above (numeric org), so a shell for the .cmd shim on Windows adds no injection surface.
-        spawn(resolved.target, args, { env: envWithoutElectronRunAsNode(env), stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: process.platform === "win32" });
+      : process.platform === "win32"
+        ? // Every argument is fixed or validated above (numeric org), and resolved.target passed SAFE_BIN.
+          spawn(`"${resolved.target}" ${args.join(" ")}`, { env: envWithoutElectronRunAsNode(env), stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: true })
+        : spawn(resolved.target, args, { env: envWithoutElectronRunAsNode(env), stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: false });
   let seen = "";
   let ready;
   const readyPromise = new Promise((resolve) => (ready = resolve));
@@ -299,26 +513,59 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
   const chromePath = flags.noChrome ? null : resolveChromePath(flags.chromePath, env);
   const email = ACCOUNTS[flags.account];
 
+  let verifyDir = null;
+  if (flags.cwd !== null) {
+    const resolvedCwd = path.resolve(flags.cwd);
+    let isDir = false;
+    try {
+      isDir = fs.statSync(resolvedCwd).isDirectory();
+    } catch {}
+    if (!isDir) {
+      emit({ status: "USAGE", error: "--cwd must be an existing directory" });
+      return 2;
+    }
+    verifyDir = resolvedCwd;
+  } else if (fs.existsSync(path.join(process.cwd(), ".haravan-cli_local.json"))) {
+    verifyDir = process.cwd();
+  }
+
+  const binding = verifyDir ? readProjectBinding(verifyDir) : { exists: false, orgId: null, themeId: null };
+  if (flags.org && binding.orgId && flags.org !== binding.orgId) {
+    emit({
+      status: "ORG_MISMATCH",
+      error: "requested --org does not match .haravan-cli_local.json org_id in target directory",
+      orgId: flags.org,
+      bindingOrgId: binding.orgId,
+    });
+    return 2;
+  }
+  const effectiveOrg = flags.org ?? binding.orgId ?? null;
+  const shouldVerify = !flags.noVerify && Boolean(verifyDir) && Boolean(effectiveOrg);
+
   if (flags.dryRun) {
     emit({
       status: "DRY_RUN",
       job: flags.job,
       account: flags.account,
       email,
-      orgId: flags.org,
+      orgId: effectiveOrg,
+      cwd: verifyDir,
+      shouldVerify,
+      waitHuman: flags.waitHuman,
       timeoutSec: flags.timeoutSec,
       turnstileWaitSec: flags.turnstileWaitSec,
       otpFetch: otpScript,
       lockFile: env.OTP_FETCH_LOCK_FILE ?? null,
-      hrvCommand: `hrv login --no-open${flags.org ? ` --org ${flags.org}` : ""}`,
+      hrvCommand: `hrv login --no-open${effectiveOrg ? ` --org ${effectiveOrg}` : ""}`,
       chrome: flags.noChrome ? { launch: false } : { launch: true, path: chromePath, chromeArgs: chromePath ? buildChromeArgs("<temp user-data-dir>", DEFAULT_LOGIN_URL) : null },
       steps: [
         "otp-fetch --lock",
         "hrv login --no-open",
         flags.noChrome ? "(no browser launched)" : "launch clean Chrome",
-        ...(flags.noChrome ? [] : ["verify foreground HWND+PID+URL", "otp-fetch --now", "OS SendInput email + Enter", "watch Turnstile / verify-otp"]),
+        ...(flags.noChrome ? [] : ["verify foreground HWND+PID+URL", "otp-fetch --now", "OS SendInput email + Enter", flags.waitHuman ? "watch Turnstile (wait passively if challenged) / verify-otp" : "watch Turnstile / verify-otp"]),
         `otp-fetch --since t0 --account ${flags.account} --wait`,
         ...(flags.noChrome ? [] : ["verify foreground HWND+PID+URL", "OS SendInput Ctrl+V OTP", "otp-fetch --clear immediately"]),
+        ...(shouldVerify ? [`hrv select ${effectiveOrg}`, "hrv theme info --json"] : []),
         "otp-fetch --unlock",
       ],
       ...(!flags.noChrome && !chromePath ? { warning: flags.chromePath ? "chrome-path does not exist" : "no Chrome install found; pass --chrome-path or --no-chrome" } : {}),
@@ -343,6 +590,42 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
   let targetHwnd = "0";
   let userDataDir = "";
 
+  const completeLogin = async (otpUsed) => {
+    if (!shouldVerify) {
+      emit({ status: "LOGIN_OK", account: flags.account, orgId: effectiveOrg, otpUsed, verified: false });
+      return 0;
+    }
+    const v = verifyPostLogin({ orgId: effectiveOrg, cwd: verifyDir, expectedThemeId: binding.themeId, env });
+    if (!v.ok) {
+      emit({
+        status: "VERIFY_FAILED",
+        account: flags.account,
+        orgId: effectiveOrg,
+        otpUsed,
+        step: v.step,
+        reason: v.reason,
+      });
+      return 7;
+    }
+    emit({
+      status: "POST_LOGIN_VERIFIED",
+      account: flags.account,
+      orgId: v.orgId,
+      themeId: v.themeId,
+      role: v.role,
+    });
+    emit({
+      status: "LOGIN_OK",
+      account: flags.account,
+      orgId: v.orgId,
+      otpUsed,
+      verified: true,
+      themeId: v.themeId,
+      role: v.role,
+    });
+    return 0;
+  };
+
   try {
     const deadline = Date.now() + flags.timeoutSec * 1000;
     const prewarmDriverPromise = !flags.noChrome
@@ -350,7 +633,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       : null;
     if (prewarmDriverPromise) prewarmDriverPromise.catch(() => {});
 
-    hrv = startHrv(flags.org, env);
+    hrv = startHrv(effectiveOrg, env);
     const hrvReady = await Promise.race([hrv.ready, sleep(HRV_READY_WAIT_MS).then(() => null)]);
     if (hrvReady === false) {
       if (prewarmDriverPromise) driver = await prewarmDriverPromise.catch(() => null);
@@ -373,10 +656,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
 
       if (first.kind === "hrv") {
         pendingOtp.kill();
-        if (first.code === 0) {
-          emit({ status: "LOGIN_OK", account: flags.account, otpUsed: false });
-          return 0;
-        }
+        if (first.code === 0) return await completeLogin(false);
         emit({ status: "HRV_LOGIN_FAILED", code: first.code });
         return 1;
       }
@@ -384,13 +664,12 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
         clipboardTouched = true;
         emit({ status: "OTP_COPIED_TO_CLIPBOARD", account: flags.account, len: first.json.len ?? null, ageSec: first.json.ageSec ?? null });
         const outcome = await Promise.race([hrv.done.then((r) => ({ kind: "hrv", ...r })), sleep(Math.max(1000, deadline - Date.now())).then(() => ({ kind: "timeout" }))]);
-        if (outcome.kind === "hrv" && outcome.code === 0) {
-          emit({ status: "LOGIN_OK", account: flags.account, otpUsed: true });
-          return 0;
-        }
+        if (outcome.kind === "hrv" && outcome.code === 0) return await completeLogin(true);
         emit(outcome.kind === "timeout" ? { status: "LOGIN_TIMEOUT", reason: "OTP was copied but hrv login did not finish in time" } : { status: "HRV_LOGIN_FAILED", code: outcome.code });
         return 1;
       }
+      // pendingOtp exited on its own without finding a code, so it did not touch the clipboard.
+      clipboardTouched = false;
       if (first.code === 1) {
         emit({
           status: "NEEDS_HUMAN_TURNSTILE",
@@ -430,10 +709,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       }
     }
     if (hrvEarly) {
-      if (hrvEarly.code === 0) {
-        emit({ status: "LOGIN_OK", account: flags.account, otpUsed: false });
-        return 0;
-      }
+      if (hrvEarly.code === 0) return await completeLogin(false);
       emit({ status: "HRV_LOGIN_FAILED", code: hrvEarly.code });
       return 1;
     }
@@ -450,18 +726,18 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     while (Date.now() < renderDeadline) {
       const race = await Promise.race([hrv.done.then((r) => ({ kind: "hrv", ...r })), sleep(1).then(() => null)]);
       if (race?.kind === "hrv") {
-        if (race.code === 0) {
-          emit({ status: "LOGIN_OK", account: flags.account, otpUsed: false });
-          return 0;
-        }
+        if (race.code === 0) return await completeLogin(false);
         emit({ status: "HRV_LOGIN_FAILED", code: race.code });
         return 1;
       }
       initialState = await verifyTargetForeground(driver, targetHwnd, allowedPids, { includeDocProbe: true });
       allowedPids = initialState.pids;
       if (initialState.ins.turnstileChallenge) {
-        emit({ status: "NEEDS_HUMAN_TURNSTILE", account: flags.account, reason: "Cloudflare Turnstile interactive challenge detected before email entry; stopping without touching it." });
-        return 4;
+        if (!flags.waitHuman) {
+          emit({ status: "NEEDS_HUMAN_TURNSTILE", account: flags.account, reason: "Cloudflare Turnstile interactive challenge detected before email entry; stopping without touching it." });
+          return 4;
+        }
+        break;
       }
       if (initialState.verdict.ok && (initialState.ins.hasEmailInput || isHaravanOtpUrl(initialState.ins.url) || initialState.ins.otpInputCount >= 4)) {
         break;
@@ -475,7 +751,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       await sleep(300);
     }
 
-    if (!initialState || !initialState.verdict.ok) {
+    if (!initialState?.ins?.turnstileChallenge && (!initialState || !initialState.verdict.ok)) {
       emit({
         status: WRONG_FOREGROUND_WINDOW,
         step: "pre-email",
@@ -484,9 +760,100 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       return 6;
     }
 
-    const alreadyOnOtp = isHaravanOtpUrl(initialState.ins.url) || initialState.ins.otpInputCount >= 4;
     let t0;
-    if (!alreadyOnOtp) {
+    let otpResult = null;
+    const ensurePendingOtp = () => {
+      if (t0 === undefined) {
+        const now = otpSync(otpScript, ["--now"], env);
+        t0 = Number(now.json.now);
+        if (now.code !== 0 || !Number.isFinite(t0)) {
+          emit({ status: "OTP_HELPER_ERROR", step: "now", code: now.code });
+          return 3;
+        }
+      }
+      if (!pendingOtp) {
+        const otpWaitSec = Math.max(1, Math.floor((deadline - Date.now()) / 1000));
+        pendingOtp = otpWait(otpScript, ["--since", String(t0), "--account", flags.account, "--job", flags.job, "--wait", String(otpWaitSec)], env);
+        clipboardTouched = true;
+      }
+      return 0;
+    };
+
+    /** Passively wait for owner to solve Turnstile in clean Chrome; never clicks or modifies Turnstile. */
+    const waitThroughTurnstile = async ({ emailSubmitted: startSubmitted }) => {
+      otpSync(otpScript, ["--renew", "--job", flags.job], env);
+      const rc = ensurePendingOtp();
+      if (rc !== 0) return { terminalCode: rc };
+      emit({
+        status: "WAITING_HUMAN_TURNSTILE",
+        account: flags.account,
+        orgId: effectiveOrg,
+        url: DEFAULT_LOGIN_URL,
+        reason: "Cloudflare Turnstile challenge detected; waiting passively for owner to complete Turnstile in clean Chrome (script never touches Turnstile).",
+      });
+      let submitted = startSubmitted;
+      while (Date.now() < deadline) {
+        const race = await Promise.race([
+          hrv.done.then((r) => ({ kind: "hrv", ...r })),
+          pendingOtp.done.then((r) => ({ kind: "otp", ...r })),
+          sleep(500).then(() => ({ kind: "tick" })),
+        ]);
+        if (race.kind === "hrv") {
+          pendingOtp.kill();
+          if (race.code === 0) return { terminalCode: await completeLogin(false) };
+          emit({ status: "HRV_LOGIN_FAILED", code: race.code });
+          return { terminalCode: 1 };
+        }
+        if (race.kind === "otp") {
+          return { otpResult: race, passedToOtp: true, emailSubmitted: submitted };
+        }
+        let probe = null;
+        try {
+          probe = await driver.inspect(targetHwnd, { includeDocProbe: true });
+        } catch {}
+        if (!probe || probe.turnstileChallenge) continue;
+        if (isHaravanOtpUrl(probe.url) || probe.otpInputCount >= 4) {
+          return { otpResult: null, passedToOtp: true, emailSubmitted: submitted };
+        }
+        if (!submitted && probe.hasEmailInput && isHaravanAccountUrl(probe.url)) {
+          const fg = await verifyTargetForeground(driver, targetHwnd, allowedPids, { includeDocProbe: true });
+          allowedPids = fg.pids;
+          if (fg.verdict.ok && !fg.ins.turnstileChallenge && fg.ins.hasEmailInput) {
+            const focused = await driver.focusDocumentInput(targetHwnd, "email");
+            if (focused?.ok) {
+              const recheck = await verifyTargetForeground(driver, targetHwnd, allowedPids, { includeDocProbe: true });
+              allowedPids = recheck.pids;
+              if (recheck.verdict.ok && !recheck.ins.turnstileChallenge) {
+                const typed = await driver.typeEmailAndSubmit({ hwnd: targetHwnd, allowedPids, email });
+                if (typed?.ok) {
+                  submitted = true;
+                  emit({ status: "EMAIL_SUBMITTED", account: flags.account });
+                }
+              }
+            }
+          }
+        }
+      }
+      pendingOtp.kill();
+      emit({
+        status: "NEEDS_HUMAN_TURNSTILE",
+        account: flags.account,
+        reason: `Turnstile challenge was not cleared within ${flags.timeoutSec}s. Stopping without touching it.`,
+      });
+      return { terminalCode: 4 };
+    };
+
+    const alreadyOnOtp = !initialState?.ins?.turnstileChallenge && (isHaravanOtpUrl(initialState.ins.url) || initialState.ins.otpInputCount >= 4);
+    let emailSubmitted = alreadyOnOtp;
+    let passedToOtp = alreadyOnOtp;
+
+    if (initialState?.ins?.turnstileChallenge) {
+      const waitRes = await waitThroughTurnstile({ emailSubmitted: false });
+      if (waitRes.terminalCode !== undefined) return waitRes.terminalCode;
+      emailSubmitted = waitRes.emailSubmitted;
+      passedToOtp = waitRes.passedToOtp;
+      otpResult = waitRes.otpResult;
+    } else if (!alreadyOnOtp) {
       if (!initialState.ins.hasEmailInput) {
         emit({ status: "AUTO_INPUT_FAILED", step: "locate-email-input", reason: "email input field not detected on accounts.haravan.com" });
         return 1;
@@ -516,39 +883,41 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
         return 6;
       }
       if (preType.ins.turnstileChallenge) {
-        emit({ status: "NEEDS_HUMAN_TURNSTILE", account: flags.account, reason: "Cloudflare Turnstile challenge detected before typing email; stopping without touching it." });
-        return 4;
+        if (!flags.waitHuman) {
+          emit({ status: "NEEDS_HUMAN_TURNSTILE", account: flags.account, reason: "Cloudflare Turnstile challenge detected before typing email; stopping without touching it." });
+          return 4;
+        }
+        const waitRes = await waitThroughTurnstile({ emailSubmitted: false });
+        if (waitRes.terminalCode !== undefined) return waitRes.terminalCode;
+        emailSubmitted = waitRes.emailSubmitted;
+        passedToOtp = waitRes.passedToOtp;
+        otpResult = waitRes.otpResult;
       }
 
-      const typed = await driver.typeEmailAndSubmit({ hwnd: targetHwnd, allowedPids, email });
-      if (!typed?.ok) {
-        if (typed?.code === WRONG_FOREGROUND_WINDOW) {
-          emit({ status: WRONG_FOREGROUND_WINDOW, step: "type-email", reason: typed.reason || "foreground window changed while typing email" });
-          return 6;
+      if (!emailSubmitted && !passedToOtp && !otpResult) {
+        const typed = await driver.typeEmailAndSubmit({ hwnd: targetHwnd, allowedPids, email });
+        if (!typed?.ok) {
+          if (typed?.code === WRONG_FOREGROUND_WINDOW) {
+            emit({ status: WRONG_FOREGROUND_WINDOW, step: "type-email", reason: typed.reason || "foreground window changed while typing email" });
+            return 6;
+          }
+          emit({ status: "AUTO_INPUT_FAILED", step: "type-email", reason: typed?.code || typed?.reason || "SendInput failed while typing email" });
+          return 1;
         }
-        emit({ status: "AUTO_INPUT_FAILED", step: "type-email", reason: typed?.code || typed?.reason || "SendInput failed while typing email" });
-        return 1;
-      }
-      emit({ status: "EMAIL_SUBMITTED", account: flags.account });
-    } else {
-      const now = otpSync(otpScript, ["--now"], env);
-      t0 = Number(now.json.now);
-      if (now.code !== 0 || !Number.isFinite(t0)) {
-        emit({ status: "OTP_HELPER_ERROR", step: "now", code: now.code });
-        return 3;
+        emailSubmitted = true;
+        emit({ status: "EMAIL_SUBMITTED", account: flags.account });
       }
     }
 
-    const otpWaitSec = Math.max(1, Math.floor((deadline - Date.now()) / 1000));
-    pendingOtp = otpWait(otpScript, ["--since", String(t0), "--account", flags.account, "--job", flags.job, "--wait", String(otpWaitSec)], env);
-    clipboardTouched = true;
+    if (!otpResult) {
+      const rc = ensurePendingOtp();
+      if (rc !== 0) return rc;
+    }
 
     // Phase 1 after submit: verify Turnstile passed and page moved to OTP (or OTP already arrived / hrv finished).
     const turnstileDeadline = Math.min(deadline, Date.now() + flags.turnstileWaitSec * 1000);
-    let otpResult = null;
-    let passedToOtp = alreadyOnOtp;
 
-    while (!passedToOtp && Date.now() < turnstileDeadline) {
+    while (!otpResult && !passedToOtp && Date.now() < turnstileDeadline) {
       const race = await Promise.race([
         pendingOtp.done.then((r) => ({ kind: "otp", ...r })),
         hrv.done.then((r) => ({ kind: "hrv", ...r })),
@@ -556,10 +925,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       ]);
       if (race.kind === "hrv") {
         pendingOtp.kill();
-        if (race.code === 0) {
-          emit({ status: "LOGIN_OK", account: flags.account, otpUsed: false });
-          return 0;
-        }
+        if (race.code === 0) return await completeLogin(false);
         emit({ status: "HRV_LOGIN_FAILED", code: race.code });
         return 1;
       }
@@ -569,9 +935,16 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       }
       const probe = await driver.inspect(targetHwnd, { includeDocProbe: true });
       if (probe.turnstileChallenge) {
-        pendingOtp.kill();
-        emit({ status: "NEEDS_HUMAN_TURNSTILE", account: flags.account, reason: "Cloudflare Turnstile challenge appeared after submitting email; stopping without touching it." });
-        return 4;
+        if (!flags.waitHuman) {
+          pendingOtp.kill();
+          emit({ status: "NEEDS_HUMAN_TURNSTILE", account: flags.account, reason: "Cloudflare Turnstile challenge appeared after submitting email; stopping without touching it." });
+          return 4;
+        }
+        const waitRes = await waitThroughTurnstile({ emailSubmitted: true });
+        if (waitRes.terminalCode !== undefined) return waitRes.terminalCode;
+        passedToOtp = waitRes.passedToOtp;
+        otpResult = waitRes.otpResult;
+        break;
       }
       if (isHaravanOtpUrl(probe.url) || probe.otpInputCount >= 4) {
         passedToOtp = true;
@@ -580,13 +953,19 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     }
 
     if (!otpResult && !passedToOtp) {
-      pendingOtp.kill();
-      emit({
-        status: "NEEDS_HUMAN_TURNSTILE",
-        account: flags.account,
-        reason: `login form did not advance to OTP within ${flags.turnstileWaitSec}s; Cloudflare Turnstile is likely holding the page. Stopping without touching it.`,
-      });
-      return 4;
+      if (!flags.waitHuman) {
+        pendingOtp.kill();
+        emit({
+          status: "NEEDS_HUMAN_TURNSTILE",
+          account: flags.account,
+          reason: `login form did not advance to OTP within ${flags.turnstileWaitSec}s; Cloudflare Turnstile is likely holding the page. Stopping without touching it.`,
+        });
+        return 4;
+      }
+      const waitRes = await waitThroughTurnstile({ emailSubmitted: true });
+      if (waitRes.terminalCode !== undefined) return waitRes.terminalCode;
+      passedToOtp = waitRes.passedToOtp;
+      otpResult = waitRes.otpResult;
     }
 
     // Phase 2: wait for OTP from otp-fetch (or hrv completing early).
@@ -597,10 +976,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       ]);
       if (first.kind === "hrv") {
         pendingOtp.kill();
-        if (first.code === 0) {
-          emit({ status: "LOGIN_OK", account: flags.account, otpUsed: false });
-          return 0;
-        }
+        if (first.code === 0) return await completeLogin(false);
         emit({ status: "HRV_LOGIN_FAILED", code: first.code });
         return 1;
       }
@@ -608,6 +984,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     }
 
     if (otpResult.code === 1) {
+      clipboardTouched = false;
       if (passedToOtp) {
         emit({
           status: "OTP_TIMEOUT",
@@ -626,6 +1003,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       return 4;
     }
     if (otpResult.code !== 0 || otpResult.json.found !== true) {
+      clipboardTouched = false;
       emit({
         status: otpResult.code === 4 ? "LOGIN_LOCK_HELD" : "OTP_HELPER_ERROR",
         step: "since",
@@ -639,45 +1017,64 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     clipboardTouched = true;
     emit({ status: "OTP_COPIED_TO_CLIPBOARD", account: flags.account, len: otpResult.json.len ?? null, ageSec: otpResult.json.ageSec ?? null });
 
+    let otpPasted = false;
     const prePaste = await verifyTargetForeground(driver, targetHwnd, allowedPids, { includeDocProbe: true, requireUrl: true });
     allowedPids = prePaste.pids;
     if (!prePaste.verdict.ok) {
-      otpSync(otpScript, ["--clear"], env);
-      clipboardTouched = false;
-      emit({ status: WRONG_FOREGROUND_WINDOW, step: "before-paste-otp", reason: prePaste.verdict.reason });
-      return 6;
-    }
-
-    await driver.focusDocumentInput(targetHwnd, "otp");
-    const preSendPaste = await verifyTargetForeground(driver, targetHwnd, allowedPids, { includeDocProbe: false, requireUrl: true });
-    allowedPids = preSendPaste.pids;
-    if (!preSendPaste.verdict.ok) {
-      otpSync(otpScript, ["--clear"], env);
-      clipboardTouched = false;
-      emit({ status: WRONG_FOREGROUND_WINDOW, step: "pre-send-paste", reason: preSendPaste.verdict.reason });
-      return 6;
-    }
-
-    const pasted = await driver.pasteOtp({ hwnd: targetHwnd, allowedPids });
-    if (!pasted?.ok) {
-      otpSync(otpScript, ["--clear"], env);
-      clipboardTouched = false;
-      if (pasted?.code === WRONG_FOREGROUND_WINDOW) {
-        emit({ status: WRONG_FOREGROUND_WINDOW, step: "paste-otp", reason: pasted.reason || "foreground window changed before pasting OTP" });
+      if (!flags.waitHuman) {
+        otpSync(otpScript, ["--clear"], env);
+        clipboardTouched = false;
+        emit({ status: WRONG_FOREGROUND_WINDOW, step: "before-paste-otp", reason: prePaste.verdict.reason });
         return 6;
       }
-      emit({ status: "AUTO_INPUT_FAILED", step: "paste-otp", reason: pasted?.code || pasted?.reason || "SendInput paste failed" });
-      return 1;
-    }
+      emit({
+        status: "WAITING_HUMAN_PASTE",
+        account: flags.account,
+        orgId: effectiveOrg,
+        reason: "OTP is on clipboard; waiting passively for owner/Chrome OTP completion without blind keystrokes.",
+      });
+    } else {
+      await driver.focusDocumentInput(targetHwnd, "otp");
+      const preSendPaste = await verifyTargetForeground(driver, targetHwnd, allowedPids, { includeDocProbe: false, requireUrl: true });
+      allowedPids = preSendPaste.pids;
+      if (!preSendPaste.verdict.ok) {
+        if (!flags.waitHuman) {
+          otpSync(otpScript, ["--clear"], env);
+          clipboardTouched = false;
+          emit({ status: WRONG_FOREGROUND_WINDOW, step: "pre-send-paste", reason: preSendPaste.verdict.reason });
+          return 6;
+        }
+        emit({
+          status: "WAITING_HUMAN_PASTE",
+          account: flags.account,
+          orgId: effectiveOrg,
+          reason: "OTP is on clipboard; waiting passively for owner/Chrome OTP completion without blind keystrokes.",
+        });
+      } else {
+        const pasted = await driver.pasteOtp({ hwnd: targetHwnd, allowedPids });
+        if (!pasted?.ok) {
+          otpSync(otpScript, ["--clear"], env);
+          clipboardTouched = false;
+          if (pasted?.code === WRONG_FOREGROUND_WINDOW) {
+            emit({ status: WRONG_FOREGROUND_WINDOW, step: "paste-otp", reason: pasted.reason || "foreground window changed before pasting OTP" });
+            return 6;
+          }
+          emit({ status: "AUTO_INPUT_FAILED", step: "paste-otp", reason: pasted?.code || pasted?.reason || "SendInput paste failed" });
+          return 1;
+        }
 
-    await sleep(150);
-    const cleared = otpSync(otpScript, ["--clear"], env);
-    if (cleared.code === 0 && cleared.json?.cleared === true) clipboardTouched = false;
-    emit({ status: "OTP_PASTED", account: flags.account, len: otpResult.json.len ?? null, clipboardCleared: Boolean(cleared.json?.cleared) });
+        await sleep(150);
+        const cleared = otpSync(otpScript, ["--clear"], env);
+        if (cleared.code === 0 && cleared.json?.cleared === true) clipboardTouched = false;
+        otpPasted = true;
+        emit({ status: "OTP_PASTED", account: flags.account, len: otpResult.json.len ?? null, clipboardCleared: Boolean(cleared.json?.cleared) });
+      }
+    }
 
     // Wait for `hrv login` completion; gently assist Enter/Consent only if foreground stays strictly verified.
     let enterSent = false;
     let consentClicked = false;
+    let waitedPostPasteTurnstile = false;
     const pasteTime = Date.now();
     while (Date.now() < deadline) {
       const outcome = await Promise.race([
@@ -685,10 +1082,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
         sleep(700).then(() => ({ kind: "tick" })),
       ]);
       if (outcome.kind === "hrv") {
-        if (outcome.code === 0) {
-          emit({ status: "LOGIN_OK", account: flags.account, otpUsed: true });
-          return 0;
-        }
+        if (outcome.code === 0) return await completeLogin(true);
         emit({ status: "HRV_LOGIN_FAILED", code: outcome.code });
         return 1;
       }
@@ -697,10 +1091,24 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
         post = await verifyTargetForeground(driver, targetHwnd, allowedPids, { includeDocProbe: true });
       } catch {}
       if (post?.ins?.turnstileChallenge) {
-        emit({ status: "NEEDS_HUMAN_TURNSTILE", account: flags.account, reason: "Cloudflare Turnstile challenge appeared after pasting OTP; stopping without touching it." });
-        return 4;
+        if (!flags.waitHuman) {
+          emit({ status: "NEEDS_HUMAN_TURNSTILE", account: flags.account, reason: "Cloudflare Turnstile challenge appeared after pasting OTP; stopping without touching it." });
+          return 4;
+        }
+        if (!waitedPostPasteTurnstile) {
+          waitedPostPasteTurnstile = true;
+          otpSync(otpScript, ["--renew", "--job", flags.job], env);
+          emit({
+            status: "WAITING_HUMAN_TURNSTILE",
+            account: flags.account,
+            orgId: effectiveOrg,
+            url: DEFAULT_LOGIN_URL,
+            reason: "Cloudflare Turnstile challenge appeared after OTP; waiting passively for owner in clean Chrome.",
+          });
+        }
+        continue;
       }
-      if (post?.verdict?.ok) {
+      if (otpPasted && post?.verdict?.ok) {
         if (!enterSent && Date.now() - pasteTime >= 2200 && isHaravanOtpUrl(post.ins.url)) {
           enterSent = true;
           await driver.pressEnter({ hwnd: targetHwnd, allowedPids }).catch(() => {});
@@ -711,7 +1119,15 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       }
     }
 
-    emit({ status: "LOGIN_TIMEOUT", reason: "OTP was pasted and clipboard cleared, but hrv login did not finish in time" });
+    if (waitedPostPasteTurnstile) {
+      emit({
+        status: "NEEDS_HUMAN_TURNSTILE",
+        account: flags.account,
+        reason: `Turnstile challenge was not cleared within ${flags.timeoutSec}s. Stopping without touching it.`,
+      });
+      return 4;
+    }
+    emit({ status: "LOGIN_TIMEOUT", reason: otpPasted ? "OTP was pasted and clipboard cleared, but hrv login did not finish in time" : "OTP was on clipboard, but hrv login did not finish in time" });
     return 1;
   } finally {
     if (pendingOtp) {

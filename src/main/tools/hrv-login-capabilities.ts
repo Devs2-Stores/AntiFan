@@ -26,7 +26,7 @@ export const HRV_CLEAN_LOGIN_MAX_CHILD_WAIT_MS = 205_000;
 export type HrvAccount = 'services' | 'support';
 
 const ALLOWED_ACCOUNTS: readonly HrvAccount[] = ['services', 'support'];
-const ALLOWED_PARAM_KEYS = new Set(['job', 'account', 'org', 'timeoutSec', 'turnstileWaitSec', 'dryRun']);
+const ALLOWED_PARAM_KEYS = new Set(['job', 'account', 'org', 'cwd', 'timeoutSec', 'turnstileWaitSec', 'waitHuman', 'dryRun']);
 const JOB_RE = /^[A-Za-z0-9._-]{1,80}$/;
 const ORG_RE = /^\d{1,20}$/;
 export const DEFAULT_TIMEOUT_SEC = 170;
@@ -43,8 +43,10 @@ export interface HrvCleanLoginParams {
   job: string;
   account: HrvAccount;
   org?: string;
+  cwd?: string;
   timeoutSec: number;
   turnstileWaitSec: number;
+  waitHuman: boolean;
   dryRun: boolean;
 }
 
@@ -60,6 +62,9 @@ export interface HrvCleanLoginEvent {
   url?: string;
   remoteDebugging?: boolean;
   otpUsed?: boolean;
+  verified?: boolean;
+  themeId?: string | null;
+  role?: string | null;
   len?: number | null;
   ageSec?: number | null;
   clipboardCleared?: boolean;
@@ -87,6 +92,9 @@ export interface HrvCleanLoginResult {
   reason?: string;
   error?: string;
   otpUsed?: boolean;
+  verified?: boolean;
+  themeId?: string | null;
+  role?: string | null;
   clipboardCleared?: boolean;
   waitedSec?: number | null;
   remoteDebugging?: boolean;
@@ -139,6 +147,22 @@ export function parseHrvCleanLoginParams(raw: Record<string, unknown> | undefine
     org = p.org;
   }
 
+  let cwd: string | undefined;
+  if (p.cwd !== undefined) {
+    if (typeof p.cwd !== 'string' || !p.cwd.trim() || p.cwd.includes('\0')) {
+      throw invalid('cwd must be a non-empty directory path');
+    }
+    const resolvedCwd = path.resolve(p.cwd.trim());
+    let hasBinding = false;
+    try {
+      hasBinding = fs.statSync(resolvedCwd).isDirectory() && fs.existsSync(path.join(resolvedCwd, '.haravan-cli_local.json'));
+    } catch {}
+    if (!hasBinding) {
+      throw invalid('cwd must be an existing bound theme directory containing .haravan-cli_local.json');
+    }
+    cwd = resolvedCwd;
+  }
+
   let timeoutSec = DEFAULT_TIMEOUT_SEC;
   if (p.timeoutSec !== undefined) {
     if (typeof p.timeoutSec !== 'number' || !Number.isInteger(p.timeoutSec) || p.timeoutSec < MIN_TIMEOUT_SEC || p.timeoutSec > MAX_TIMEOUT_SEC) {
@@ -155,6 +179,14 @@ export function parseHrvCleanLoginParams(raw: Record<string, unknown> | undefine
     turnstileWaitSec = p.turnstileWaitSec;
   }
 
+  let waitHuman = false;
+  if (p.waitHuman !== undefined) {
+    if (typeof p.waitHuman !== 'boolean') {
+      throw invalid('waitHuman must be a boolean');
+    }
+    waitHuman = p.waitHuman;
+  }
+
   let dryRun = false;
   if (p.dryRun !== undefined) {
     if (typeof p.dryRun !== 'boolean') {
@@ -167,8 +199,10 @@ export function parseHrvCleanLoginParams(raw: Record<string, unknown> | undefine
     job: p.job,
     account,
     ...(org !== undefined ? { org } : {}),
+    ...(cwd !== undefined ? { cwd } : {}),
     timeoutSec,
     turnstileWaitSec,
+    waitHuman,
     dryRun,
   };
 }
@@ -196,8 +230,10 @@ export function buildHrvCleanLoginArgs(scriptPath: string, params: HrvCleanLogin
     '--job', params.job,
     '--account', params.account,
     ...(params.org ? ['--org', params.org] : []),
+    ...(params.cwd ? ['--cwd', params.cwd] : []),
     '--timeout-sec', String(params.timeoutSec),
     '--turnstile-wait-sec', String(params.turnstileWaitSec),
+    ...(params.waitHuman ? ['--wait-human'] : []),
     ...(params.dryRun ? ['--dry-run'] : []),
   ];
   return args;
@@ -208,7 +244,11 @@ function redactSensitiveText(value: unknown, maxLen = MAX_STRING_LEN): string {
   const sanitized = raw
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
     .replace(/ANTIFAN_SECRET_[A-Z0-9_]*(?:\s*[:=]\s*\S+)?/g, 'ANTIFAN_SECRET_[REDACTED]')
-    .replace(/\b(otp|token|secret|password|authorization|read[_-]?key|webhook[_-]?key)\s*[:=]\s*["']?([^\s"',;}{]+)["']?/gi, '$1=[REDACTED]');
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b/g, '[REDACTED_JWT]')
+    .replace(
+      /\b(otp|access_token|refresh_token|id_token|token|secret|password|cookie|set-cookie|authorization|read[_-]?key|webhook[_-]?key)\s*[:=]\s*["']?([^\s"',;}{\r\n]+)["']?/gi,
+      '$1=[REDACTED]',
+    );
   return sanitized.length > maxLen ? `${sanitized.slice(0, maxLen)}...` : sanitized;
 }
 
@@ -241,6 +281,13 @@ function sanitizeEvent(raw: unknown): HrvCleanLoginEvent | null {
   if (typeof obj.url === 'string') out.url = sanitizeUrlText(obj.url);
   if (typeof obj.remoteDebugging === 'boolean') out.remoteDebugging = obj.remoteDebugging;
   if (typeof obj.otpUsed === 'boolean') out.otpUsed = obj.otpUsed;
+  if (typeof obj.verified === 'boolean') out.verified = obj.verified;
+  if (obj.themeId === null || typeof obj.themeId === 'string') {
+    out.themeId = obj.themeId === null ? null : redactSensitiveText(obj.themeId, 40);
+  }
+  if (obj.role === null || typeof obj.role === 'string') {
+    out.role = obj.role === null ? null : redactSensitiveText(obj.role, 40);
+  }
   if (obj.len === null || (typeof obj.len === 'number' && Number.isFinite(obj.len))) out.len = obj.len;
   if (obj.ageSec === null || (typeof obj.ageSec === 'number' && Number.isFinite(obj.ageSec))) out.ageSec = obj.ageSec;
   if (typeof obj.clipboardCleared === 'boolean') out.clipboardCleared = obj.clipboardCleared;
@@ -319,7 +366,7 @@ export function sanitizeHrvCleanLoginOutput(
     exitCode,
     status,
     account: params.account,
-    orgId: params.org ?? null,
+    orgId: params.org ?? last?.orgId ?? null,
     job: params.job,
     dryRun: params.dryRun,
     durationMs,
@@ -328,6 +375,9 @@ export function sanitizeHrvCleanLoginOutput(
     ...(last?.reason !== undefined ? { reason: last.reason } : {}),
     ...(last?.error !== undefined ? { error: last.error } : {}),
     ...(last?.otpUsed !== undefined ? { otpUsed: last.otpUsed } : {}),
+    ...(last?.verified !== undefined ? { verified: last.verified } : {}),
+    ...(last?.themeId !== undefined ? { themeId: last.themeId } : {}),
+    ...(last?.role !== undefined ? { role: last.role } : {}),
     ...(last?.clipboardCleared !== undefined ? { clipboardCleared: last.clipboardCleared } : {}),
     ...(last?.waitedSec !== undefined ? { waitedSec: last.waitedSec } : {}),
     ...(last?.remoteDebugging !== undefined ? { remoteDebugging: last.remoteDebugging } : {}),
@@ -531,8 +581,10 @@ export function registerHrvLoginCapabilities(
         job: { type: 'string', pattern: '^[A-Za-z0-9._-]{1,80}$', description: 'Lock owner job id' },
         account: { type: 'string', enum: ['services', 'support'], description: 'Default services' },
         org: { type: 'string', pattern: '^\\d{1,20}$', description: 'Optional numeric org id' },
+        cwd: { type: 'string', description: 'Optional bound theme folder containing .haravan-cli_local.json' },
         timeoutSec: { type: 'integer', minimum: MIN_TIMEOUT_SEC, maximum: MAX_TIMEOUT_SEC, description: '1-180, default 170' },
         turnstileWaitSec: { type: 'integer', minimum: MIN_TURNSTILE_WAIT_SEC, maximum: MAX_TURNSTILE_WAIT_SEC, description: '1-60, default 15' },
+        waitHuman: { type: 'boolean', description: 'Wait passively for owner on Turnstile (default false)' },
         dryRun: { type: 'boolean', description: 'Plan only (default false)' },
       },
       required: ['job'],
