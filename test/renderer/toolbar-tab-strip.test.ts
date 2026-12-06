@@ -84,6 +84,7 @@ function makeApi(initialState: Record<string, unknown>, stub: BridgeStub) {
     onThemeQaState: noop,
     onCloseRefused: noop,
     onFocusFind: noop,
+    onOpenTabSearch: noop,
     onFocusOmnibox: noop,
     onShowShortcuts: noop,
     onFindResult: noop,

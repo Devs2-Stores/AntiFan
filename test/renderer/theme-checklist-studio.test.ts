@@ -360,6 +360,7 @@ function makeApi(clipboard: ClipboardSpy, calls: string[], tabs: StubTab[], acti
     },
     onThemeQaState: () => () => undefined,
     onFocusFind: () => () => undefined,
+    onOpenTabSearch: () => () => undefined,
     onFocusOmnibox: () => () => undefined,
     onShowShortcuts: () => () => undefined,
     onFindResult: () => () => undefined,

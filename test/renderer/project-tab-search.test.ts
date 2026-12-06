@@ -134,6 +134,7 @@ function makeApi(state: Record<string, unknown>, stub: BridgeStub) {
     // its absence here would be the harness lying about which bridge the renderer talks to.
     onCloseRefused: noop,
     onFocusFind: noop,
+    onOpenTabSearch: noop,
     onFocusOmnibox: noop,
     onShowShortcuts: noop,
     onFindResult: noop,
