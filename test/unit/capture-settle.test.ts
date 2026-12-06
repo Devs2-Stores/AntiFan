@@ -573,6 +573,102 @@ describe('buildPreCaptureSampleExpr (quiescence sample expressions)', () => {
     assert.deepStrictEqual(sample.brokenImages, ['https://ex.com/missing.png']);
   });
 });
+
+  it('detects running finite animations while ignoring infinite ambient loops', () => {
+    const baseDoc = { readyState: 'complete', fonts: { status: 'loaded' }, documentElement: { scrollHeight: 500, scrollWidth: 1000 }, images: [] };
+    const infiniteOnly = runScriptInDom(buildPreCaptureSampleExpr(), {
+      window: { innerWidth: 1000, innerHeight: 500, scrollY: 0 },
+      document: {
+        ...baseDoc,
+        getAnimations: () => [{ playState: 'running', effect: { getComputedTiming: () => ({ iterations: Infinity }) } }],
+      },
+    });
+    assert.strictEqual(infiniteOnly.hasRunningAnimations, false);
+
+    const finiteTransition = runScriptInDom(buildPreCaptureSampleExpr(), {
+      window: { innerWidth: 1000, innerHeight: 500, scrollY: 0 },
+      document: {
+        ...baseDoc,
+        getAnimations: () => [{ playState: 'running', effect: { getComputedTiming: () => ({ iterations: 1 }) } }],
+      },
+    });
+    assert.strictEqual(finiteTransition.hasRunningAnimations, true);
+  });
+});
+
+describe('evaluatePreCaptureQuiescence adaptive dwell (Item 3)', () => {
+  const quietSample = {
+    readyState: 'complete',
+    fontsSettled: true,
+    fontsStatus: 'loaded',
+    imageCount: 1,
+    pendingImages: 0,
+    srclessImages: 0,
+    brokenImages: [],
+    imageSetHash: 'h1',
+    imageStructureHash: 's1',
+    imageStructureCount: 1,
+    imageParts: ['100x100@a.png'],
+    imageContentParts: ['a.png'],
+    imageStructureParts: ['100x100'],
+    docHeight: 900,
+    scrollWidth: 1200,
+    hasRunningAnimations: false,
+  };
+
+  it('fast-skips dwell and second eval when adaptive, clean, quiet >= 1000ms, and MO active', async () => {
+    let evalCount = 0;
+    const now = 10_000;
+    const res = await evaluatePreCaptureQuiescence(
+      { evalJs: async () => { evalCount += 1; return quietSample; } },
+      'tab-1',
+      'desktop',
+      { adaptive: true, lastVisualActivityAt: now - 1_500, mutationObserverActive: true, now }
+    );
+    assert.strictEqual(res.ready, true);
+    assert.strictEqual(evalCount, 1);
+    assert.strictEqual(res.measurements.adaptiveMode, 'fast-skip');
+  });
+
+  it('uses short-dwell on Google/YouTube when mutationObserverActive is false', async () => {
+    let evalCount = 0;
+    const now = 10_000;
+    const res = await evaluatePreCaptureQuiescence(
+      { evalJs: async () => { evalCount += 1; return quietSample; } },
+      'tab-1',
+      'desktop',
+      { adaptive: true, lastVisualActivityAt: now - 5_000, mutationObserverActive: false, now }
+    );
+    assert.strictEqual(res.ready, true);
+    assert.strictEqual(evalCount, 2);
+    assert.strictEqual(res.measurements.adaptiveMode, 'short-dwell');
+  });
+
+  it('forces full-dwell after recent interaction or running finite animations, and leaves non-adaptive unchanged', async () => {
+    const now = 10_000;
+    const recent = await evaluatePreCaptureQuiescence(
+      { evalJs: async () => quietSample },
+      'tab-1',
+      'desktop',
+      { adaptive: true, lastVisualActivityAt: now - 100, mutationObserverActive: true, now }
+    );
+    assert.strictEqual(recent.measurements.adaptiveMode, 'full-dwell');
+
+    const animating = await evaluatePreCaptureQuiescence(
+      { evalJs: async () => ({ ...quietSample, hasRunningAnimations: true }) },
+      'tab-1',
+      'desktop',
+      { adaptive: true, lastVisualActivityAt: now - 5_000, mutationObserverActive: true, now }
+    );
+    assert.strictEqual(animating.measurements.adaptiveMode, 'full-dwell');
+
+    const legacy = await evaluatePreCaptureQuiescence(
+      { evalJs: async () => quietSample },
+      'tab-1',
+      'desktop'
+    );
+    assert.strictEqual(legacy.measurements.adaptiveMode, undefined);
+  });
 });
 
 describe('evaluatePreCaptureQuiescence (capture-admissibility verdicts)', () => {

@@ -171,4 +171,53 @@ describe('armGoogleAuthCookieLog', () => {
       false,
     );
   });
+
+  it('throttles routine rotating-token refreshes and flushes suppressed count on window expiry or critical event', async (t) => {
+    const records: GoogleAuthCookieRecord[] = [];
+    const jar = new FakeJar([]);
+    let currentNow = 1_000_000;
+    armGoogleAuthCookieLog(jar, 'persist:p', (r) => records.push(r), GOOGLE_AUTH_COOKIE_BATCH_MS, {
+      rotationWindowMs: 10 * 60_000,
+      now: () => currentNow,
+    });
+    await nextTurn();
+    records.length = 0;
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+
+    // 1. First routine rotation emits immediately.
+    jar.change({ name: '__Secure-1PSIDCC', domain: '.google.com', value: SECRET }, 'overwrite', true);
+    jar.change({ name: '__Secure-1PSIDCC', domain: '.google.com', value: SECRET }, 'inserted', false);
+    t.mock.timers.tick(GOOGLE_AUTH_COOKIE_BATCH_MS);
+    assert.strictEqual(records.length, 1);
+
+    // 2. Subsequent routine rotations inside 10m window are suppressed.
+    currentNow += 60_000;
+    jar.change({ name: '__Secure-3PSIDCC', domain: '.google.com', value: SECRET }, 'overwrite', true);
+    jar.change({ name: '__Secure-3PSIDCC', domain: '.google.com', value: SECRET }, 'inserted', false);
+    t.mock.timers.tick(GOOGLE_AUTH_COOKIE_BATCH_MS);
+    assert.strictEqual(records.length, 1);
+
+    // 3. Critical non-routine eviction emits immediately and reports suppressedRotations.
+    currentNow += 5_000;
+    jar.change({ name: 'SID', domain: '.google.com', value: SECRET }, 'evicted', true);
+    t.mock.timers.tick(GOOGLE_AUTH_COOKIE_BATCH_MS);
+    assert.strictEqual(records.length, 2);
+    assert.deepStrictEqual(records[1], {
+      kind: 'changed',
+      partition: 'persist:p',
+      changes: [{ domain: '.google.com', name: 'SID', cause: 'evicted', removed: true }],
+      suppressedRotations: 2,
+    });
+
+    // 4. After rotationWindowMs passes, next routine batch emits cleanly again.
+    currentNow += 11 * 60_000;
+    jar.change({ name: 'SIDCC', domain: '.google.com', value: SECRET }, 'overwrite', true);
+    t.mock.timers.tick(GOOGLE_AUTH_COOKIE_BATCH_MS);
+    assert.strictEqual(records.length, 3);
+    assert.deepStrictEqual(records[2], {
+      kind: 'changed',
+      partition: 'persist:p',
+      changes: [{ domain: '.google.com', name: 'SIDCC', cause: 'overwrite', removed: true }],
+    });
+  });
 });

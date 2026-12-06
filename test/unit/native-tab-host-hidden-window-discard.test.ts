@@ -12,6 +12,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { NativeTabHost } from '../../src/main/browser/native-tab-host';
+import { evaluateIdleTabDiscard } from '../../src/main/browser/idle-tab-discard';
 import { URGENT_HIDDEN_MS } from '../../src/main/browser/memory-pressure-discard';
 
 process.env.ANTIFAN_RUNTIME_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-hidden-window-discard-'));
@@ -76,6 +77,24 @@ describe('hidden window discard', () => {
     host.shell.shownToUser = false;
     host.hostHiddenSince = Date.now() - URGENT_HIDDEN_MS - 1_000;
     assert.equal(host.urgentDiscardCandidate(Date.now())?.tabId, 'active', 'a new hidden stretch is offered again');
+  });
+
+  it('classifies a temporarily attached background view as agent-locked rather than visible', () => {
+    const now = Date.now();
+    const host = createHost(true);
+    const bgTab: any = tab('bg', now - 10 * 60_000);
+    host.tabs.set('bg', bgTab);
+    host.temporaryViewAttachCounts = new WeakMap([[bgTab.view, { count: 1 }]]);
+    host.hasActiveTargetOperation = () => false;
+    host.isPageReservedForClose = () => false;
+
+    const cand = host.buildIdleDiscardCandidate('bg', bgTab, new Set(), new Set(), { now });
+    assert.equal(cand.isVisible, false);
+    assert.equal(cand.isAgentLocked, true);
+
+    const decision = evaluateIdleTabDiscard(cand, { now, idleMs: 120_000, enabled: true });
+    assert.equal(decision.discard, false);
+    assert.equal(decision.reason, 'agent-locked');
   });
 
   it('saves and restores the terminal that minted a tab', () => {

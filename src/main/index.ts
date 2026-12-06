@@ -4901,7 +4901,7 @@ async function createWindow(): Promise<void> {
       return host.getMatchedStylesForNode(params);
     },
     resolveSemanticRefDescriptor: (tabId, paneId, ref) => hostForTabOrBootstrap(tabId).resolveSemanticRefDescriptor(tabId, paneId, ref),
-    withPaintingSurface: (tabId, paneId, action) => hostForTabOrBootstrap(tabId).withPaintingSurface(tabId, paneId, action),
+    withPaintingSurface: (tabId, paneId, action, options) => hostForTabOrBootstrap(tabId).withPaintingSurface(tabId, paneId, action, options),
     holdPageNavigation: (tabId, paneId) => hostForTabOrBootstrap(tabId).holdPageNavigation(tabId, paneId),
     settleTabEmulation: (tabId) => hostForTabOrBootstrap(tabId).settleTabEmulation(tabId),
     resolveTabWorkspace: (tabId, tabUrl) => hostForTabOrBootstrap(tabId).resolveTabWorkspace(tabId, tabUrl),

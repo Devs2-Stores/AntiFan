@@ -464,4 +464,55 @@ describe('armCookieJarPressureGuard', () => {
       mock.timers.reset();
     }
   });
+
+  it('throttles steady-state pressure and small prune logs while continuing to prune and flushing on window/delta/burst', async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+    try {
+      let at = 1_000_000;
+      const store = new FakePressureStore([
+        ...filler(2500, '.big.example.com'),
+        cookie({ name: '_fbp', domain: '.shop.myharavan.com', value: 'g1' }),
+      ]);
+      const records = armPressure(store, { logWindowMs: 10 * 60_000, now: () => at });
+
+      // Sweep 1 (first): emits pressure and garbage-pruned immediately.
+      store.change(cookie({ name: 'x' }), 'inserted', false);
+      mock.timers.tick(5);
+      await settle();
+      await settle();
+      assert.equal(records.filter((r) => r.action === 'pressure').length, 1);
+      assert.equal(records.filter((r) => r.action === 'garbage-pruned').length, 1);
+
+      // Sweeps 2 & 3 (within 10m, steady total ~2501, small prune = 2): still prunes store, logs throttled.
+      at += 61_000;
+      mock.timers.tick(61_000);
+      store.stored.push(cookie({ name: '_ga', domain: '.big.example.com', value: 'g2' }), cookie({ name: '_gid', domain: '.big.example.com', value: 'g3' }));
+      store.change(cookie({ name: 'y' }), 'inserted', false);
+      mock.timers.tick(5);
+      await settle();
+      await settle();
+      assert.equal(records.filter((r) => r.action === 'pressure').length, 1);
+      assert.equal(records.filter((r) => r.action === 'garbage-pruned').length, 1);
+      assert.ok(store.removed.some((r) => r.name === '_gid'), 'throttling log must not skip pruning');
+
+      // Sweep 4: delta >= 100 triggers early pressure summary; burst >= 25 triggers early prune summary.
+      at += 61_000;
+      mock.timers.tick(61_000);
+      store.stored.push(...filler(120, '.spike.example.com'), ...Array.from({ length: 25 }, (_, i) => cookie({ name: `_ga`, domain: `.g${i}.example.com`, value: 'b' })));
+      store.change(cookie({ name: 'z' }), 'inserted', false);
+      mock.timers.tick(5);
+      await settle();
+      await settle();
+
+      const pressures = records.filter((r) => r.action === 'pressure');
+      const prunes = records.filter((r) => r.action === 'garbage-pruned');
+      assert.equal(pressures.length, 2);
+      assert.equal(pressures[1]!.suppressedEvents, 1);
+      assert.equal(prunes.length, 2);
+      assert.equal(prunes[1]!.suppressedEvents, 1);
+      assert.ok((prunes[1]!.suppressedCount ?? 0) >= 1);
+    } finally {
+      mock.timers.reset();
+    }
+  });
 });

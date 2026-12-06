@@ -288,6 +288,8 @@ export interface TabAutomationContext {
   navigateAndWait?: (tabId: string, inputUrl: string, wait?: number | NavigationWaitOptions) => Promise<boolean>;
   /** The recorded failure of the tab's last navigation, when the host kept one. */
   getLastNavigationFailure?: (tabId: string) => { cause: string; message: string; timedOut: boolean } | undefined;
+  /** Note user/agent interaction on a tab so adaptive screenshot settle stays protective immediately afterwards. */
+  noteVisualActivity?: (tabId: string, at?: number) => void;
 }
 
 const UPLOAD_CONTROL_CHAR_RE = /[\x00-\x1f]/;
@@ -1323,6 +1325,7 @@ export class TabAutomationHost {
     if (!target) {
       return { success: false, reason: `Tab '${targetId}' not found` };
     }
+    this.ctx.noteVisualActivity?.(targetId);
 
     const splitHasLiveMobile = Boolean(target.state.splitMode && target.mobileView && !target.mobileView.webContents.isDestroyed());
     const effectivePane: SplitPaneId = params.paneId || (splitHasLiveMobile ? (target.focusedPane || target.state.splitFocusedPane || 'desktop') : 'desktop');
@@ -2358,6 +2361,7 @@ export class TabAutomationHost {
     if (!tab) {
       return { success: false, executedSteps: 0, totalSteps, reason: 'Target tab is unavailable' };
     }
+    this.ctx.noteVisualActivity?.(targetId);
     const effectivePane = paneId || params?.paneId || (tab.state.splitMode ? (tab.focusedPane || tab.state.splitFocusedPane || 'desktop') : 'desktop');
     const wc = this.ctx.getTabWebContents(targetId, effectivePane);
     if (!wc || wc.isDestroyed()) {
@@ -2611,6 +2615,7 @@ export class TabAutomationHost {
     const targetId = this.resolveAutomationTargetId(tabId, 'uploadFileInput');
     const target = this.ctx.getTabRecord(targetId);
     if (!target) return { success: false, uploadedCount: 0, reason: 'Target tab not found' };
+    this.ctx.noteVisualActivity?.(targetId);
 
     if (!Array.isArray(filePaths) || filePaths.length === 0) {
       throw new CapabilityError(
@@ -2846,6 +2851,7 @@ export class TabAutomationHost {
     const targetId = this.resolveAutomationTargetId(tabId, 'dropFiles');
     const target = this.ctx.getTabRecord(targetId);
     if (!target) return { success: false, droppedCount: 0, reason: 'Target tab not found' };
+    this.ctx.noteVisualActivity?.(targetId);
 
     if (!Array.isArray(filePaths) || filePaths.length === 0) {
       return { success: false, droppedCount: 0, reason: 'filePaths array is required and must not be empty' };
@@ -3097,6 +3103,7 @@ export class TabAutomationHost {
     if (!target) {
       return { success: false, reason: `Tab '${targetId}' not found` };
     }
+    this.ctx.noteVisualActivity?.(targetId);
 
     const splitHasLiveMobile = Boolean(target.state.splitMode && target.mobileView && !target.mobileView.webContents.isDestroyed());
     const effectivePane: SplitPaneId = params.paneId || (splitHasLiveMobile ? (target.focusedPane || target.state.splitFocusedPane || 'desktop') : 'desktop');

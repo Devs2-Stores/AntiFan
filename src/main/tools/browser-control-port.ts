@@ -101,6 +101,7 @@ import { DEFAULT_SWEEP_BREAKPOINTS, resolveSweepBreakpoints, viewportsToBreakpoi
 import { pickAutoBindCandidate, storefrontHostMatches } from './tab-binding.js';
 import { FULL_PAGE_ARTIFACT_MAX_BYTES } from './artifact-store.js';
 import { composeContactSheetFromPngs } from '../verification/png-contact-sheet.js';
+import { FULL_PAGE_AUTO_JPEG_DEVICE_PX } from '../verification/full-page-tiles.js';
 import type { PageCloseAdmission } from '../run/attachment-registry';
 import { carriesSemanticRef, sequenceDependsOnPriorDocument, SEQUENCE_STEP_TYPES } from './sequence-fence.js';
 import { AntiBotLatch, DEFAULT_ANTI_BOT_PARTITION, antiBotChallengeError, classifyAntiBotUrl, isOrdinaryPageOnHost } from './anti-bot-challenge.js';
@@ -446,7 +447,7 @@ export interface BrowserHostPort {
   reloadAndWait?(tabId: string, timeoutMs?: number, options?: { ownedReloadToken?: string }): Promise<boolean>;
   getDom(selector?: string, tabId?: string, paneId?: 'desktop' | 'mobile'): Promise<string>;
   captureScreenshot(rect?: unknown, tabId?: string, paneId?: 'desktop' | 'mobile', options?: { format?: 'png' | 'jpeg'; quality?: number; fullPage?: boolean }): Promise<string>;
-  captureVerificationScreenshot?(rect?: unknown, tabId?: string, paneId?: 'desktop' | 'mobile', options?: { format?: 'png' | 'jpeg'; quality?: number; fullPage?: boolean; timeoutMs?: number; maxBytes?: number }): Promise<VerificationCaptureEnvelope>;
+  captureVerificationScreenshot?(rect?: unknown, tabId?: string, paneId?: 'desktop' | 'mobile', options?: { format?: 'png' | 'jpeg'; quality?: number; fullPage?: boolean; timeoutMs?: number; maxBytes?: number; autoJpegAboveDevicePx?: number }): Promise<VerificationCaptureEnvelope>;
   /** Session-owned tab records, including agent-plane tabs the strip never shows. */
   getSessionTabList?(boundTabId: string): unknown[];
   /** True while the target holds a timed-out in-flight CDP command. */
@@ -536,7 +537,7 @@ export interface BrowserHostPort {
   /** Registry descriptor (traversal path + fingerprint) of a snapshot ref on the tab's current document. */
   resolveSemanticRefDescriptor?(tabId: string, paneId: 'desktop' | 'mobile' | undefined, ref: string): { path: unknown[]; fingerprint?: { tag?: string; id?: string } ; id?: string } | null;
   /** Hold the pane attached and unthrottled (producing frames) while `action` runs. */
-  withPaintingSurface?<T>(tabId: string, paneId: 'desktop' | 'mobile' | undefined, action: () => Promise<T>): Promise<T>;
+  withPaintingSurface?<T>(tabId: string, paneId: 'desktop' | 'mobile' | undefined, action: () => Promise<T>, options?: { forcePaintingHost?: boolean }): Promise<T>;
   /** Refuse page-initiated navigation until released; release reports where the page tried to go. */
   holdPageNavigation?(tabId: string, paneId: 'desktop' | 'mobile' | undefined): { release(): string[] };
   /** Apply the tab's current preset/viewport (attached when it is a background tab) and wait for it to land. */
@@ -4825,7 +4826,7 @@ export class BrowserControlPort {
     quality?: number;
   }): Promise<Record<string, unknown>> {
     const { target, tabId, effectivePane, runId, attemptId, budget, leaseToken, expectedUrl } = args;
-    const format = args.format === 'jpeg' ? 'jpeg' : 'png';
+    const requestedFormat = args.format === 'jpeg' ? 'jpeg' : args.format === 'png' ? 'png' : undefined;
     const observedUrl = await this.getLiveTabUrl(tabId);
     const redirectChain = this.getTabRedirectChain(tabId);
     const routeCheck = checkRouteIdentity(expectedUrl, observedUrl, redirectChain);
@@ -4847,11 +4848,12 @@ export class BrowserControlPort {
         'Page.captureScreenshot(full-page)',
         () =>
           this.host.captureVerificationScreenshot!(undefined, tabId, effectivePane, {
-            format,
+            format: requestedFormat,
             quality: args.quality,
             fullPage: true,
             maxBytes: FULL_PAGE_ARTIFACT_MAX_BYTES,
             timeoutMs: bound,
+            ...(requestedFormat === undefined ? { autoJpegAboveDevicePx: FULL_PAGE_AUTO_JPEG_DEVICE_PX } : {}),
           }),
         bound + 3_000
       );
