@@ -58,6 +58,12 @@ import { AttachmentRegistry, type PageCloseAdmission } from '../run/attachment-r
 import { SessionCapabilityFilter, isCapabilityNamePermitted } from '../tools/capability-catalogue';
 import { enforceProtectedDirectoryDacl, resolveCurrentUserSid, applyProtectedPathsDacl } from '../security/windows-acl';
 import { ControlPlaneRuntime } from '../control-plane/control-plane-runtime';
+import {
+  ATOMIC_TEMP_STALE_MAX_AGE_MS,
+  cleanupStaleAtomicTempFiles,
+} from './atomic-temp-cleanup';
+
+export { ATOMIC_TEMP_STALE_MAX_AGE_MS, cleanupStaleAtomicTempFiles };
 import { PROJECT_SHOP_BINDINGS_FILE, ProjectShopBindingStore } from '../project/project-registry';
 import { enqueueMcpAuditEvent } from '../session/audit-sink';
 import { deriveCapsulePartition, isCookieJarSession } from '../browser/browser-session-partition';
@@ -1240,6 +1246,13 @@ export class BridgeServer {
         if (fs.existsSync(p.tempPath)) {
           try { fs.unlinkSync(p.tempPath); } catch {}
         }
+      }
+      // Best-effort sweep of aged orphaned `.tmp.*` siblings left by crashed runs.
+      const seenTargets = new Set<string>();
+      for (const item of items) {
+        if (seenTargets.has(item.targetPath)) continue;
+        seenTargets.add(item.targetPath);
+        cleanupStaleAtomicTempFiles(item.targetPath);
       }
     }
   }
@@ -2887,6 +2900,7 @@ export class BridgeServer {
           try { fs.writeFileSync(targetPath, content, 'utf8'); } catch {}
           try { fs.unlinkSync(tempPath); } catch {}
         }
+        cleanupStaleAtomicTempFiles(targetPath);
       } catch {}
     }
   }
