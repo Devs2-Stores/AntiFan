@@ -36,13 +36,13 @@ const REDUCTION_CEILINGS = Object.freeze({
   qa: 46707,
 });
 
-function stripDescriptions(node) {
+function stripDescriptions(node, parentKey = null) {
   if (!node || typeof node !== 'object') return node;
-  if (Array.isArray(node)) return node.map(stripDescriptions);
+  if (Array.isArray(node)) return node.map((item) => stripDescriptions(item, null));
   const out = {};
   for (const key of Object.keys(node)) {
-    if (key === 'description') continue;
-    out[key] = stripDescriptions(node[key]);
+    if (key === 'description' && parentKey !== 'properties' && typeof node[key] === 'string') continue;
+    out[key] = stripDescriptions(node[key], key);
   }
   return out;
 }
@@ -133,5 +133,36 @@ test('structural inputSchema, tool ordering, and annotations remain identical ac
       ambient ?? null,
     ]);
     assert.equal(sha256Json(rawStructural), STRUCTURAL_DIGESTS.rawDefs, 'definitions structural schema diverged');
+  });
+});
+
+test('stripDescriptions preserves a property literally named description inside properties map', () => {
+  const sample = {
+    type: 'object',
+    description: 'outer schema description',
+    properties: {
+      title: { type: 'string', description: 'title hint' },
+      description: { type: 'string', description: 'actual description field' },
+      nested: {
+        type: 'object',
+        description: 'nested schema description',
+        properties: {
+          description: { type: 'number', description: 'nested field named description' },
+        },
+      },
+    },
+  };
+  assert.deepEqual(stripDescriptions(sample), {
+    type: 'object',
+    properties: {
+      title: { type: 'string' },
+      description: { type: 'string' },
+      nested: {
+        type: 'object',
+        properties: {
+          description: { type: 'number' },
+        },
+      },
+    },
   });
 });
