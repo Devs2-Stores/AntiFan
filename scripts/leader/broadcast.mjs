@@ -1,9 +1,9 @@
-// broadcast.mjs - multi-worker broadcast payloads, safe MCP send, and per-job logging for leader-job.mjs.
+// broadcast.mjs - multi-worker broadcast payloads, Orca CLI send, and per-job logging for leader-job.mjs.
 
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { McpStdio, scopeProblem } from "./close-worker.mjs";
+import { defaultRunOrca, extractOrcaErrorCode, parseJsonSafe, scopeProblem } from "./close-worker.mjs";
 import { defaultDirs, readRegistry } from "./fleet-watch.mjs";
 import { defaultSessionsDir } from "./worker-liveness.mjs";
 import { status as workerStatus } from "./worker-status.mjs";
@@ -267,8 +267,73 @@ export function checkSendScope({ leader, configDir, env = process.env, registry 
   return registry;
 }
 
-/** Send ready targets over McpStdio (or test sendMessage) without ever forcing deferred panes. */
-export async function sendBroadcastTargets(targets, { leader, registry, mcp = null, sendMessage = null }) {
+/** Build a sender that delivers broadcast payloads via `orca` CLI (never retired MCP `terminal.write`). */
+export function createOrcaBroadcastSender({
+  runOrca = defaultRunOrca,
+  orcaBin = process.env.ORCA_CLI_BIN || "orca",
+  from = null,
+  subject = "Leader broadcast",
+  timeoutMs = 30_000,
+  env = process.env,
+} = {}) {
+  return async (payload, target = null) => {
+    const rawId = String(payload?.sessionId ?? "").trim();
+    const isDispatch = Boolean(target?.dispatchId) || /^(?:dispatch:|ctx_|run:|bot:|@)/i.test(rawId);
+    const args = isDispatch
+      ? (() => {
+          const toTarget = target?.dispatchId
+            ? `dispatch:${String(target.dispatchId).replace(/^dispatch:/i, "")}`
+            : /^ctx_/i.test(rawId)
+              ? `dispatch:${rawId}`
+              : rawId;
+          return [
+            "orchestration",
+            "send",
+            "--to",
+            toTarget,
+            "--subject",
+            subject,
+            "--body",
+            payload.message,
+            ...(from ? ["--from", from] : []),
+            "--json",
+          ];
+        })()
+      : ["terminal", "send", "--terminal", rawId, "--text", payload.message, "--enter", "--json"];
+
+    const res = await runOrca(args, { bin: orcaBin, timeoutMs, env });
+    if (res.error?.code === "ENOENT") {
+      throw Object.assign(new Error(`orca CLI not found (${orcaBin}): ${res.error.message}`), {
+        code: "ORCA_UNAVAILABLE",
+      });
+    }
+    const parsed = parseJsonSafe(res.stdout);
+    const combined = `${res.stderr ?? ""}\n${res.stdout ?? ""}\n${res.error?.message ?? ""}`.trim();
+    if (res.code === 0 && parsed?.ok !== false) {
+      const delivery =
+        typeof parsed?.result?.delivery === "string"
+          ? parsed.result.delivery
+          : typeof parsed?.delivery === "string"
+            ? parsed.delivery
+            : "orca-cli";
+      return { written: true, writtenAt: Date.now(), delivery };
+    }
+    if (/\bTERMINAL_BUSY\b/i.test(combined) || parsed?.error?.code === "TERMINAL_BUSY" || parsed?.code === "TERMINAL_BUSY") {
+      throw Object.assign(new Error((parsed?.error?.message ?? parsed?.message ?? combined).slice(0, 300)), {
+        code: "TERMINAL_BUSY",
+      });
+    }
+    const code = extractOrcaErrorCode(parsed, combined, "ORCA_SEND_FAILED");
+    const msg = parsed?.error?.message ?? parsed?.message ?? (combined || `orca send exited ${res.code}`);
+    throw Object.assign(new Error(String(msg).slice(0, 300)), { code });
+  };
+}
+
+/** Send ready targets via Orca CLI (or injected sendMessage/mcp seam) without ever forcing deferred panes. */
+export async function sendBroadcastTargets(
+  targets,
+  { leader, registry, mcp = null, sendMessage = null, runOrca = null, orcaBin = null, env = process.env },
+) {
   const leaders = Array.isArray(registry?.leaders) ? registry.leaders : [];
   for (const target of targets) {
     if (target.status !== "ready") continue;
@@ -287,64 +352,53 @@ export async function sendBroadcastTargets(targets, { leader, registry, mcp = nu
   const toSend = targets.filter((t) => t.status === "ready");
   if (toSend.length === 0) return targets;
 
-  let client = mcp;
-  let ownClient = false;
   let callSend;
   if (typeof sendMessage === "function") {
     callSend = sendMessage;
+  } else if (mcp) {
+    callSend = (payload) => mcp.call("terminal.write", payload);
   } else {
-    if (!client) {
-      client = new McpStdio();
-      ownClient = true;
-      try {
-        await client.start();
-      } catch (e) {
-        client.stop();
-        throw new BroadcastError(2, `cannot start the AntiFan MCP proxy: ${e.message}`, {
-          next: "Run broadcast without --send to print terminal.write payloads, or ensure AntiFan Desktop is running.",
-        });
-      }
-    }
-    callSend = (payload) => client.call("terminal.write", payload);
+    callSend = createOrcaBroadcastSender({
+      runOrca: runOrca ?? defaultRunOrca,
+      orcaBin: orcaBin ?? env.ORCA_CLI_BIN ?? "orca",
+      from: leader,
+      env,
+    });
   }
 
-  try {
-    for (const target of toSend) {
-      try {
-        const res = await callSend(target.payload, target);
-        if (res && res.written === false) {
-          target.status = "failed";
-          target.sent = false;
-          target.written = false;
-          target.error = {
-            code: "NOT_WRITTEN",
-            message: String(res.message ?? "terminal.write returned written:false").slice(0, 300),
-          };
-        } else {
-          target.status = "sent";
-          target.sent = true;
-          target.written = true;
-          target.writtenAt = typeof res?.writtenAt === "number" ? res.writtenAt : null;
-          target.delivery = typeof res?.delivery === "string" ? res.delivery : null;
-        }
-      } catch (e) {
-        if (e?.code === "TERMINAL_BUSY") {
-          target.status = "deferred";
-          target.deferred = true;
-          target.deferredReason = `TERMINAL_BUSY: ${String(e.message ?? e).slice(0, 200)}`;
-          target.sent = false;
-        } else {
-          target.status = "failed";
-          target.sent = false;
-          target.error = {
-            code: String(e?.code ?? "ERROR"),
-            message: String(e?.message ?? e).slice(0, 300),
-          };
-        }
+  for (const target of toSend) {
+    try {
+      const res = await callSend(target.payload, target);
+      if (res && res.written === false) {
+        target.status = "failed";
+        target.sent = false;
+        target.written = false;
+        target.error = {
+          code: "NOT_WRITTEN",
+          message: String(res.message ?? "send returned written:false").slice(0, 300),
+        };
+      } else {
+        target.status = "sent";
+        target.sent = true;
+        target.written = true;
+        target.writtenAt = typeof res?.writtenAt === "number" ? res.writtenAt : null;
+        target.delivery = typeof res?.delivery === "string" ? res.delivery : null;
+      }
+    } catch (e) {
+      if (e?.code === "TERMINAL_BUSY") {
+        target.status = "deferred";
+        target.deferred = true;
+        target.deferredReason = `TERMINAL_BUSY: ${String(e.message ?? e).slice(0, 200)}`;
+        target.sent = false;
+      } else {
+        target.status = "failed";
+        target.sent = false;
+        target.error = {
+          code: String(e?.code ?? "ERROR"),
+          message: String(e?.message ?? e).slice(0, 300),
+        };
       }
     }
-  } finally {
-    if (ownClient) client.stop();
   }
 
   return targets;
@@ -519,6 +573,9 @@ export async function runBroadcast(opts, deps = {}) {
       registry,
       mcp: deps.mcp ?? null,
       sendMessage: deps.sendMessage ?? null,
+      runOrca: deps.runOrca ?? null,
+      orcaBin: deps.orcaBin ?? null,
+      env,
     });
     queueFiles = enqueueDeferredBroadcasts(targets, {
       id,
@@ -861,6 +918,9 @@ export async function runBroadcastFlush(opts, deps = {}) {
       registry,
       mcp: deps.mcp ?? null,
       sendMessage: deps.sendMessage ?? null,
+      runOrca: deps.runOrca ?? null,
+      orcaBin: deps.orcaBin ?? null,
+      env,
     });
   }
 

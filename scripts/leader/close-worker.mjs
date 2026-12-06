@@ -42,7 +42,7 @@ export function nodeBinary(execPath = process.execPath) {
 /** Codes of a refusal a retry cannot change (a retry is for EXECUTION_UNCERTAIN, timeouts and a terminal that stays listed). */
 export const NON_RETRYABLE = /^(TERMINAL_FORBIDDEN|INVALID_ARGUMENT|POLICY_DENIED|CAPABILITY_RETIRED|REFUSED_\w+)$/;
 
-function parseJsonSafe(text) {
+export function parseJsonSafe(text) {
   const raw = String(text ?? "").trim();
   if (!raw) return null;
   try {
