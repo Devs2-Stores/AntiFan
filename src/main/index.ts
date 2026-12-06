@@ -149,6 +149,8 @@ import {
   getLifecycleLogPath,
   runBoundedShutdownStep,
   recordLifecycleFailure,
+  createHeartbeatLogState,
+  shouldJournalHeartbeat,
 } from './diagnostics/main-lifecycle-log';
 import { pruneOldCrashDumps } from './diagnostics/crash-dump-retention';
 import { intakeCrashReports } from './diagnostics/crash-report-intake';
@@ -5291,6 +5293,7 @@ function startLifecycleHeartbeat(): void {
   // thread being busy, and that is exactly what "the app feels stuck" is. `beatLagMs` is the
   // overshoot in ms, so a benchmark reads jank straight off the log instead of inferring it.
   let lastBeatAt = 0;
+  const heartbeatLogState = createHeartbeatLogState();
   const beat = (): void => {
     const now = Date.now();
     const hasPrevBeat = lastBeatAt !== 0;
@@ -5306,6 +5309,13 @@ function startLifecycleHeartbeat(): void {
       tabCount = hosts.length > 0 ? hosts.reduce((acc, h) => acc + (typeof h.getTabCount === 'function' ? h.getTabCount() : h.getTabList().length), 0) : null;
     } catch {}
     try { webContentsCount = webContents.getAllWebContents().length; } catch {}
+    const journalDecision = shouldJournalHeartbeat(heartbeatLogState, {
+      nowMs: now,
+      lagMs,
+      tabCount,
+      webContentsCount,
+    });
+    if (!journalDecision.emit) return;
     const memory = process.memoryUsage();
     recordLifecycleEvent('heartbeat', {
       rss: memory.rss,
@@ -5313,6 +5323,7 @@ function startLifecycleHeartbeat(): void {
       tabCount,
       webContentsCount,
       beatLagMs: lagMs,
+      ...(journalDecision.suppressedBeats > 0 ? { suppressedBeats: journalDecision.suppressedBeats } : {}),
     });
   };
   beat();

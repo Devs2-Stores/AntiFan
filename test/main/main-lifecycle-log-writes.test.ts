@@ -19,12 +19,15 @@ process.env.ANTIFAN_RUNTIME_DIR = runtimeDir;
 
 import {
   MAX_LOG_BYTES,
+  MAX_LOG_FILES,
   getLifecycleLogPath,
   installExitInterceptor,
   lifecycleLogDrained,
   formatLifecycleRecord,
   recordLifecycleFailure,
   recordLifecycleEvent,
+  createHeartbeatLogState,
+  shouldJournalHeartbeat,
 } from '../../src/main/diagnostics/main-lifecycle-log';
 
 function readEvents(): string[] {
@@ -166,6 +169,66 @@ describe('lifecycle journal writes', () => {
     assert.ok(String(row.detail).includes('at '), 'detail carries the stack');
     assert.ok(!raw.includes('abc999'), 'credential must not reach the journal');
     assert.ok(printed.length === 1 && printed[0]!.includes('failure.probe') && !printed[0]!.includes('abc999'));
+  });
+
+  it('retains up to MAX_LOG_FILES (5) archives across repeated rotations without losing entries', async () => {
+    await lifecycleLogDrained();
+    assert.equal(MAX_LOG_FILES, 5);
+    const mainLog = getLifecycleLogPath()!;
+    const logDir = path.dirname(mainLog);
+    const padding = 'y'.repeat(160 * 1024); // ~160 KB per line -> ~13 lines per 2 MB file
+    const batchCount = 70; // ~11.2 MB total -> rotates 5+ times, populating .1 .. .4
+
+    for (let i = 0; i < batchCount; i++) {
+      recordLifecycleEvent('multi.rotation.test', { seq: i, padding });
+    }
+    await lifecycleLogDrained();
+
+    for (const suffix of ['', '.1', '.2', '.3', '.4']) {
+      assert.ok(fs.existsSync(path.join(logDir, `main.log${suffix}`)), `main.log${suffix} must exist`);
+    }
+    assert.equal(fs.existsSync(path.join(logDir, 'main.log.5')), false, 'rotation must keep at most MAX_LOG_FILES (5) files total');
+
+    const retainedSeqs: number[] = [];
+    for (const suffix of ['.4', '.3', '.2', '.1', '']) {
+      const content = fs.readFileSync(path.join(logDir, `main.log${suffix}`), 'utf8');
+      for (const line of content.split('\n').filter(Boolean)) {
+        const rec = JSON.parse(line) as { event: string; seq?: number };
+        if (rec.event === 'multi.rotation.test' && typeof rec.seq === 'number') {
+          retainedSeqs.push(rec.seq);
+        }
+      }
+    }
+    assert.ok(retainedSeqs.length > 50, '5x2MB rotation retains substantially more history than 2 files');
+    for (let i = 1; i < retainedSeqs.length; i++) {
+      assert.equal(retainedSeqs[i], retainedSeqs[i - 1]! + 1, 'retained sequence across .4 -> .1 -> current must stay strictly contiguous');
+    }
+    assert.equal(retainedSeqs[retainedSeqs.length - 1], batchCount - 1, 'newest entry must be retained');
+  });
+
+  it('throttles steady heartbeat writes (~90% fewer lines) while flushing on count changes, lag >= 100ms, or 60s elapsed', () => {
+    const state = createHeartbeatLogState();
+    const emitted: Array<{ nowMs: number; suppressedBeats: number; reason: string }> = [];
+
+    // Simulate 12 beats at 5s intervals (60s) with identical counts and normal lag (<100ms).
+    for (let i = 0; i < 12; i++) {
+      const nowMs = 1_000_000 + i * 5_000;
+      const d = shouldJournalHeartbeat(state, { nowMs, lagMs: 4, tabCount: 6, webContentsCount: 22 });
+      if (d.emit) emitted.push({ nowMs, suppressedBeats: d.suppressedBeats, reason: 'initial-or-steady' });
+    }
+    assert.equal(emitted.length, 1, '12 identical beats inside 60s emit only the initial beat');
+    assert.equal(state.suppressedBeats, 11);
+
+    // Beat 13 at +60s flushes with suppressedBeats = 11.
+    const d13 = shouldJournalHeartbeat(state, { nowMs: 1_060_000, lagMs: 5, tabCount: 6, webContentsCount: 22 });
+    assert.deepEqual(d13, { emit: true, suppressedBeats: 11 });
+
+    // Steady beat right after is suppressed again.
+    assert.deepEqual(shouldJournalHeartbeat(state, { nowMs: 1_065_000, lagMs: 8, tabCount: 6, webContentsCount: 22 }), { emit: false, suppressedBeats: 1 });
+
+    // Count change or high lag emits immediately and carries suppressedBeats.
+    assert.deepEqual(shouldJournalHeartbeat(state, { nowMs: 1_070_000, lagMs: 3, tabCount: 7, webContentsCount: 22 }), { emit: true, suppressedBeats: 1 });
+    assert.deepEqual(shouldJournalHeartbeat(state, { nowMs: 1_075_000, lagMs: 125, tabCount: 7, webContentsCount: 22 }), { emit: true, suppressedBeats: 0 });
   });
 
   after(async () => {

@@ -35,7 +35,63 @@ import { StorageLocations } from '../config/storage-locations';
 import { redactCredentials, redactFields } from './redact-credentials';
 
 export const MAX_LOG_BYTES = 2 * 1024 * 1024; // 2 MB, matching the native-host journal
+export const MAX_LOG_FILES = 5; // Active main.log + .1 .. .4 (10 MB retained history)
+export const LIFECYCLE_HEARTBEAT_LOG_INTERVAL_MS = 60_000;
+export const LIFECYCLE_HEARTBEAT_LAG_LOG_THRESHOLD_MS = 100;
 const LOG_FILENAME = 'main.log';
+
+export interface HeartbeatLogSample {
+  nowMs: number;
+  lagMs: number;
+  tabCount: number | null;
+  webContentsCount: number | null;
+}
+
+export interface HeartbeatLogState {
+  lastLoggedAt: number;
+  lastTabCount: number | null;
+  lastWebContentsCount: number | null;
+  suppressedBeats: number;
+}
+
+export function createHeartbeatLogState(): HeartbeatLogState {
+  return {
+    lastLoggedAt: Number.NEGATIVE_INFINITY,
+    lastTabCount: null,
+    lastWebContentsCount: null,
+    suppressedBeats: 0,
+  };
+}
+
+/**
+ * Journal a lifecycle heartbeat only when counts change, lag crosses 100 ms,
+ * or 60 s elapsed since the last journaled beat, keeping high-frequency loop
+ * lag telemetry in PerfLedger without flooding main.log.
+ */
+export function shouldJournalHeartbeat(
+  state: HeartbeatLogState,
+  sample: HeartbeatLogSample,
+  options?: { intervalMs?: number; lagThresholdMs?: number }
+): { emit: boolean; suppressedBeats: number } {
+  const intervalMs = options?.intervalMs ?? LIFECYCLE_HEARTBEAT_LOG_INTERVAL_MS;
+  const lagThresholdMs = options?.lagThresholdMs ?? LIFECYCLE_HEARTBEAT_LAG_LOG_THRESHOLD_MS;
+  const isFirst = state.lastLoggedAt === Number.NEGATIVE_INFINITY;
+  const countChanged = sample.tabCount !== state.lastTabCount || sample.webContentsCount !== state.lastWebContentsCount;
+  const highLag = sample.lagMs >= lagThresholdMs;
+  const intervalElapsed = sample.nowMs - state.lastLoggedAt >= intervalMs;
+
+  if (!isFirst && !countChanged && !highLag && !intervalElapsed) {
+    state.suppressedBeats += 1;
+    return { emit: false, suppressedBeats: state.suppressedBeats };
+  }
+
+  const suppressedBeats = state.suppressedBeats;
+  state.lastLoggedAt = sample.nowMs;
+  state.lastTabCount = sample.tabCount;
+  state.lastWebContentsCount = sample.webContentsCount;
+  state.suppressedBeats = 0;
+  return { emit: true, suppressedBeats };
+}
 
 export interface LifecycleRecord {
   /** ISO-8601 instant, for humans reading the file. */
@@ -55,7 +111,6 @@ export interface ExitInterceptable {
 }
 
 let logFile: string | null = null;
-let logFileOld: string | null = null;
 let currentBytes = 0;
 let initialized = false;
 let interceptorInstalled = false;
@@ -70,11 +125,9 @@ function initLogFile(): void {
       try { fs.mkdirSync(logDir, { recursive: true }); } catch {}
     }
     logFile = path.join(logDir, LOG_FILENAME);
-    logFileOld = path.join(logDir, `${LOG_FILENAME}.1`);
     if (fs.existsSync(logFile)) currentBytes = fs.statSync(logFile).size;
   } catch {
     logFile = null;
-    logFileOld = null;
   }
 }
 
@@ -87,14 +140,39 @@ function getMaxLogBytes(): number {
   return MAX_LOG_BYTES;
 }
 
+function getMaxLogFiles(): number {
+  const envVal = process.env.ANTIFAN_LIFECYCLE_LOG_MAX_FILES;
+  if (envVal) {
+    const parsed = parseInt(envVal, 10);
+    if (!Number.isNaN(parsed) && parsed >= 2) return parsed;
+  }
+  return MAX_LOG_FILES;
+}
+
 function rotateLogFiles(): void {
-  if (!logFile || !logFileOld) return;
+  if (!logFile) return;
+  const maxFiles = getMaxLogFiles();
   try {
-    if (fs.existsSync(logFileOld)) {
-      try { fs.unlinkSync(logFileOld); } catch {}
+    const oldest = `${logFile}.${maxFiles - 1}`;
+    if (fs.existsSync(oldest)) {
+      try { fs.unlinkSync(oldest); } catch {}
+    }
+    for (let index = maxFiles - 2; index >= 1; index -= 1) {
+      const src = `${logFile}.${index}`;
+      const dst = `${logFile}.${index + 1}`;
+      if (fs.existsSync(src)) {
+        if (fs.existsSync(dst)) {
+          try { fs.unlinkSync(dst); } catch {}
+        }
+        fs.renameSync(src, dst);
+      }
     }
     if (fs.existsSync(logFile)) {
-      fs.renameSync(logFile, logFileOld);
+      const firstArchive = `${logFile}.1`;
+      if (fs.existsSync(firstArchive)) {
+        try { fs.unlinkSync(firstArchive); } catch {}
+      }
+      fs.renameSync(logFile, firstArchive);
     }
     currentBytes = 0;
   } catch {
