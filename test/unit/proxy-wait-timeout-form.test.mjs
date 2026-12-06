@@ -57,7 +57,8 @@ server.on('connection', (socket) => {
   assert.equal(child.status, 0, `probe failed\nstdout:\n${child.stdout}\nstderr:\n${child.stderr}`);
   const observed = JSON.parse(child.stdout.trim().split('\n').pop());
   assert.equal(observed.error, undefined, `the call must dispatch: ${observed.error}`);
-  assert.equal(observed.name, 'anti.browser.wait', 'the advertised alias row is registered by the catalogue, so it dispatches under its own name');
+  assert.equal(observed.name, 'browser.wait', 'deprecated anti.browser.wait resolves to canonical browser.wait for dispatch');
+  assert.match(child.stderr, /DEPRECATED tool alias 'anti\.browser\.wait' -> 'browser\.wait'/);
   assert.deepEqual(observed.params, { tabId: 't-1', timeoutMs: 3000, timeout: 3000 }, 'the capability receives the duration in the form it infers its condition from');
   assert.equal(observed.attachmentId, 'att-unit');
   assert.deepEqual(observed.result.aliasApplied, [{ from: 'timeoutMs=3000', to: 'timeout=3000' }]);

@@ -10,7 +10,8 @@ import { AttachmentRegistry } from '../run/attachment-registry';
 import { envelope } from './result-envelope';
 import { recordFallbackTelemetry, FallbackTelemetryPayload } from '../telemetry/fallback-recorder';
 import { checkRequiredArgs } from '../tools/required-args';
-import { buildMcpToolList } from './mcp-tool-list';
+import { buildMcpToolList, DEPRECATED_MCP_TOOL_ALIASES } from './mcp-tool-list';
+import { recordLifecycleEvent } from '../diagnostics/main-lifecycle-log';
 export interface BoundAttachmentSession {
   attachmentId: string;
   attachmentSecret: string;
@@ -201,7 +202,17 @@ export class AntiFanMcpServer {
   }
 
   public async callTool(toolName: string, args: Record<string, unknown> = {}, callerRequestId?: string): Promise<{ content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>; isError?: boolean }> {
-    const name = TOOL_ALIASES.get(toolName) ?? toolName;
+    const deprecatedCanonical = DEPRECATED_MCP_TOOL_ALIASES.get(toolName);
+    if (deprecatedCanonical) {
+      recordLifecycleEvent('mcp.tool.deprecated_alias', {
+        alias: toolName,
+        canonical: deprecatedCanonical,
+        message: `Deprecated MCP tool alias '${toolName}' invoked; use '${deprecatedCanonical}' instead.`,
+      });
+      console.warn(`[AntiFan MCP] DEPRECATED tool alias '${toolName}' -> '${deprecatedCanonical}'; use '${deprecatedCanonical}' instead.`);
+    }
+    const canonicalToolName = deprecatedCanonical ?? toolName;
+    const name = TOOL_ALIASES.get(canonicalToolName) ?? canonicalToolName;
     const a = (args || {}) as Record<string, unknown>;
     if (!a.tabId && a.id) a.tabId = a.id;
     if (toolName === 'anti.devtools.console.errors') a.level = 3;
@@ -245,7 +256,7 @@ export class AntiFanMcpServer {
     // anti.browser.set_automation_target still ACCEPTED an omitted required `tabId` and
     // acted on a tab the caller never named. Authority and credential checks stay ahead of
     // this on purpose, so they keep reporting their own codes.
-    const advertisedSchema = await this.advertisedInputSchema(toolName);
+    const advertisedSchema = await this.advertisedInputSchema(canonicalToolName);
     const requiredArgsRefusal = checkRequiredArgs(toolName, advertisedSchema, a);
     if (requiredArgsRefusal) {
       return {

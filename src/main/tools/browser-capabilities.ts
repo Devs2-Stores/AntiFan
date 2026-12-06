@@ -5343,7 +5343,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
 
   catalogue.register({
     name: 'anti.visual.promote_baseline',
-    description: 'Alias for browser.promote-baseline: canonically capture and promote current tab to an authoritative visual baseline reference',
+    description: 'Canonically capture the current tab (or specified tabId) via CDP, stage screenshot artifact, and promote to an authoritative, immutable visual baseline reference (Phase 6, V-22)',
     risk: 'write',
     requiresBrowserTarget: true,
     policy: makeBrowserPolicy({ effect: 'idempotent-write', risk: 'write', requiresBrowserTarget: true, lane: 'viewport-gate' }),

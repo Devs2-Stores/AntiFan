@@ -14,7 +14,7 @@ test('a wait carrying only timeoutMs is a plain timeout wait, and stays the boun
   const row = definitions.find(([name]) => name === 'browser.wait');
   const forms = row[4].anyOf.map((group) => group.required.join('+'));
   assert.ok(forms.includes('timeoutMs'), `the wait accepts a bare timeoutMs (forms: ${forms.join(' | ')})`);
-  assert.equal(definitions.find(([name]) => name === 'anti.browser.wait')[4], row[4], 'the alias row shares the wait forms');
+  assert.equal(definitions.find(([name]) => name === 'anti.browser.wait'), undefined, 'deprecated anti.browser.wait is hidden from definitions');
 
   const given = { tabId: 't-1', timeoutMs: 3000 };
   const { params, aliasApplied } = normalizeParameterAliases('anti.browser.wait', given);

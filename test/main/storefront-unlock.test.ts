@@ -494,11 +494,11 @@ describe('theme.unlock_storefront MCP surface', () => {
     }
   });
 
-  it('is advertised under both names through the MCP tool list', () => {
+  it('hides deprecated anti.theme.unlock_storefront from the MCP tool list while advertising theme.unlock_storefront', () => {
     const { catalogue } = makeCatalogue(() => null, () => 'https://x.myharavan.com/password', () => {});
     const names = buildMcpToolList({ list: ({ grant }: { grant: string }) => catalogue.list({ grant: grant as 'read' | 'write' | 'eval' }) } as never).map((t) => t.name);
     assert.ok(names.includes('theme.unlock_storefront'));
-    assert.ok(names.includes('anti.theme.unlock_storefront'));
+    assert.ok(!names.includes('anti.theme.unlock_storefront'));
     assert.strictEqual(new Set(names).size, names.length, 'no duplicate advertised names');
   });
 
@@ -533,7 +533,7 @@ describe('theme.unlock_storefront MCP surface', () => {
     resetStorefrontUnlockStateForTests();
   });
 
-  it('AntiFanMcpServer advertises and dispatches both theme.unlock_storefront and anti.theme.unlock_storefront', async () => {
+  it('AntiFanMcpServer hides anti.theme.unlock_storefront from listTools while dispatching both canonical and deprecated alias', async () => {
     let unlocked = false;
     let current = 'https://shop.myharavan.com/password';
     const host: BrowserHostPort = {
@@ -579,7 +579,7 @@ describe('theme.unlock_storefront MCP surface', () => {
 
     const listedNames = (await mcpServer.listTools()).tools.map((t) => t.name);
     assert.ok(listedNames.includes('theme.unlock_storefront'));
-    assert.ok(listedNames.includes('anti.theme.unlock_storefront'));
+    assert.ok(!listedNames.includes('anti.theme.unlock_storefront'));
 
     const { launch } = await registry.issueAttachment(
       makeControlPlaneId('run'),

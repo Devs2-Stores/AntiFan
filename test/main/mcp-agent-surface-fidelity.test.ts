@@ -262,10 +262,9 @@ describe('advertised MCP schemas', () => {
     return found;
   };
 
-  it('lets style_override clear every override without an id', () => {
-    for (const name of ['theme.style_override', 'anti.theme.style_override']) {
-      assert.deepStrictEqual(row(name)[3], ['operation']);
-    }
+  it('lets style_override clear every override without an id and hides deprecated anti.theme.style_override', () => {
+    assert.deepStrictEqual(row('theme.style_override')[3], ['operation']);
+    assert.strictEqual(proxy.definitions.some(([defName]) => defName === 'anti.theme.style_override'), false);
   });
 
   it('publishes the typed agent.sequence step schema, including waitMs and pressKey', () => {
@@ -281,14 +280,12 @@ describe('advertised MCP schemas', () => {
   it('advertises the visual-quality scan as replay-safe and the QA profile switch', () => {
     assert.ok(row('anti.qa.visual_quality'));
     assert.strictEqual(proxy.READ_SAFE_CAPABILITIES['anti.qa.visual_quality'], true);
-    for (const name of ['theme.qa_validate', 'anti.theme.qa_validate']) {
-      assert.deepStrictEqual(row(name)[2].profile.enum, ['audit', 'build-strict']);
-    }
+    assert.deepStrictEqual(row('theme.qa_validate')[2].profile.enum, ['audit', 'build-strict']);
+    assert.strictEqual(proxy.definitions.some(([defName]) => defName === 'anti.theme.qa_validate'), false);
   });
 
   it('tells agents that a structural PASS is not a matrix certification', () => {
     assert.ok(row('theme.qa_validate')[1].includes('summary.certification'));
-    assert.ok(row('anti.theme.qa_validate')[1].includes('summary.certification'));
   });
 });
 

@@ -62,11 +62,12 @@ test('tool profile qa is a strict, smaller subset; an unknown profile allows not
   assert.equal(listWith({ ANTIFAN_TOOL_PROFILE: 'no-such-profile' }).tools.length, 0);
 });
 
-test('published list carries annotations and the base descriptions stay on aliases', () => {
+test('published list carries annotations on canonical names and hides deprecated aliases', () => {
   const full = listWith({});
   const byName = new Map(full.tools.map((t) => [t.name, t]));
   assert.deepEqual(byName.get('anti.inspect.dom').annotations, { readOnlyHint: true });
-  assert.ok(byName.get('anti.theme.qa_validate').description.startsWith('Alias of theme.qa_validate: '));
+  assert.deepEqual(byName.get('theme.qa_validate').annotations, { readOnlyHint: true });
+  assert.equal(byName.get('anti.theme.qa_validate'), undefined);
 });
 
 test('the budget gate passes on the real tree', () => {

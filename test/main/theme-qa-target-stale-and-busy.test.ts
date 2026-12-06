@@ -529,9 +529,9 @@ describe('theme.qa_validate and anti.theme.qa_validate alias parity', () => {
     const advertised = buildMcpToolList(transport, false);
     const antiAlias = advertised.find((t) => t.name === 'anti.theme.qa_validate');
     const canonical = advertised.find((t) => t.name === 'theme.qa_validate');
-    assert.ok(antiAlias && canonical);
-    assert.deepEqual(antiAlias.inputSchema, canonical.inputSchema);
-    const props = (antiAlias.inputSchema as { properties?: Record<string, unknown> }).properties ?? {};
+    assert.equal(antiAlias, undefined, 'deprecated anti.theme.qa_validate must be hidden from tools/list');
+    assert.ok(canonical);
+    const props = (canonical.inputSchema as { properties?: Record<string, unknown> }).properties ?? {};
     assert.ok('expectedUrl' in props && 'profile' in props && 'annotationId' in props && 'waitIfBusyMs' in props);
     registry.dispose();
     fs.rmSync(registryDir, { recursive: true, force: true });

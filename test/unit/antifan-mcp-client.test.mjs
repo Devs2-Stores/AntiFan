@@ -20,7 +20,7 @@ function createClient() {
   });
 }
 
-test('standalone MCP exposes both certified baseline producers', async () => {
+test('standalone MCP exposes canonical baseline producer anti.visual.promote_baseline and hides browser.promote-baseline', async () => {
   const client = new Client({ name: 'baseline-discovery-test', version: '1.0.0' });
   const transport = new StdioClientTransport({
     command: process.execPath,
@@ -30,11 +30,10 @@ test('standalone MCP exposes both certified baseline producers', async () => {
   try {
     await client.connect(transport);
     const { tools } = await client.listTools();
-    for (const name of ['browser.promote-baseline', 'anti.visual.promote_baseline']) {
-      const tool = tools.find(item => item.name === name);
-      assert.ok(tool, `Missing callable baseline producer: ${name}`);
-      assert.equal(tool.inputSchema.properties.fullPage.type, 'boolean');
-    }
+    const canonical = tools.find(item => item.name === 'anti.visual.promote_baseline');
+    assert.ok(canonical, 'Missing callable baseline producer: anti.visual.promote_baseline');
+    assert.equal(canonical.inputSchema.properties.fullPage.type, 'boolean');
+    assert.equal(tools.find(item => item.name === 'browser.promote-baseline'), undefined, 'deprecated browser.promote-baseline must be hidden');
   } finally {
     await client.close();
   }

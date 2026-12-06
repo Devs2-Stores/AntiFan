@@ -116,7 +116,7 @@ const definitions = [
   ['device.swipe', 'Swipe gesture on the physical device.', { x1: { type: 'number' }, y1: { type: 'number' }, x2: { type: 'number' }, y2: { type: 'number' }, durationMs: { type: 'number' } }, ['x1', 'y1', 'x2', 'y2']],
   ['device.type', 'Type text via native keyboard into focused device input.', { text: { type: 'string' } }, ['text']],
   ['device.wait', "Wait on real device ('timeout', 'page_loaded', 'stable').", { type: { type: 'string', enum: ['timeout', 'page_loaded', 'stable'] }, value: { type: 'number', description: 'Timeout ms' }, timeoutMs: { type: 'number' } }, ['type']],
-  ['theme.qa_validate', 'Run Theme QA on tab/workspace. CERTIFIED needs baselineViewports {compareReceiptId} from anti.visual.compare; else STRUCTURAL.', QA_VALIDATE_PROPERTIES, [], [], 'tabId'],
+  ['theme.qa_validate', 'Run Theme QA on tab/workspace. Check summary.certification: CERTIFIED needs baselineViewports {compareReceiptId} from anti.visual.compare; else STRUCTURAL.', QA_VALIDATE_PROPERTIES, [], [], 'tabId'],
   ['theme.debug_bundle', 'Return storefront diagnostic bundle (platform, Liquid, overflow, HS).', { tabId: { type: 'string' } }, [], [], 'tabId'],
   ['theme.settings_check', 'Offline Haravan settings_schema.json/settings.html/Liquid checks.', { workspaceRoot: { type: 'string' }, files: { type: 'array', items: { type: 'string' }, description: 'Relative paths' }, changedSince: { type: ['string', 'number'], description: 'ISO time or epoch ms' } }],
   ['theme.assert_cart', 'Inspect passive storefront cart telemetry.', { tabId: { type: 'string' } }, [], [], 'tabId'],
@@ -143,8 +143,7 @@ const definitions = [
   ['anti.inspect.region', 'Inspect bounds and intersecting visible elements.', { x: { type: 'number' }, y: { type: 'number' }, width: { type: 'number' }, height: { type: 'number' }, selector: { type: 'string' }, ref: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
   ['anti.trace.interaction', 'Trace click/hover/focus/type/scroll capturing DOM/style/layout deltas.', { action: { type: 'string', enum: ['click', 'hover', 'focus', 'type', 'scroll'] }, selector: { type: 'string' }, ref: { type: 'string' }, text: { type: 'string' }, deltaY: { type: 'number' }, settleMs: { type: 'number' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, ['action'], [], 'tabId'],
   ['anti.visual.compare', 'Compare tab vs baseline screenshot (returns compareReceiptId for theme.qa_validate).', { baselineScreenshotRef: { type: 'string' }, baselineRef: { type: 'string' }, comparisonTabId: { type: 'string' }, tolerance: { type: 'number' }, selector: { type: 'string' }, clipRect: { type: 'object', properties: { x: { type: 'number' }, y: { type: 'number' }, width: { type: 'number' }, height: { type: 'number' } } }, maskSelectors: { type: 'array', items: { type: 'string' } }, maskOptionalSelectors: { type: 'array', items: { type: 'string' } }, normalizeScroll: { type: 'boolean' }, fullPage: { type: 'boolean' }, useDefaultWidgetMasks: { type: 'boolean' }, leaseToken: { type: 'string' }, trackedSelectors: { type: 'array', items: { type: 'string' } }, heightTolerance: { type: 'number' }, allowHeightDrift: { type: 'boolean' }, maxGeometryDeltaPx: { type: 'number' }, expectedUrl: { type: 'string' }, expectedTargetUrl: { type: 'string' }, expectedBaselineUrl: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
-  ['browser.promote-baseline', 'Promote tab screenshot to visual baseline.', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, fullPage: { type: 'boolean' }, clipRect: { type: 'object', properties: { x: { type: 'number' }, y: { type: 'number' }, width: { type: 'number' }, height: { type: 'number' } } }, materializeDataSrc: { type: 'boolean' } }, [], [], 'tabId'],
-  ['anti.visual.promote_baseline', 'Alias: promote tab to visual baseline.', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, fullPage: { type: 'boolean' }, clipRect: { type: 'object', properties: { x: { type: 'number' }, y: { type: 'number' }, width: { type: 'number' }, height: { type: 'number' } } }, materializeDataSrc: { type: 'boolean' } }, [], [], 'tabId'],
+  ['anti.visual.promote_baseline', 'Promote tab screenshot to visual baseline.', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, fullPage: { type: 'boolean' }, clipRect: { type: 'object', properties: { x: { type: 'number' }, y: { type: 'number' }, width: { type: 'number' }, height: { type: 'number' } } }, materializeDataSrc: { type: 'boolean' } }, [], [], 'tabId'],
   ['anti.media.freeze', 'Freeze/resume media and CSS animations.', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, freeze: { type: 'boolean' } }, [], [], 'tabId'],
   ['anti.layout.compare_candidates', 'Compare 1-5 CSS candidates for scopeSelector across <=3 widths (contact sheets + rank).', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, scopeSelector: { type: 'string' }, candidates: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, label: { type: 'string' }, css: { type: 'string' } }, required: ['id', 'css'] } }, breakpoints: { type: 'array', items: { type: 'number' } }, settleMs: { type: 'number' }, includeBaseline: { type: 'boolean' } }, ['scopeSelector', 'candidates'], [], 'tabId'],
   ['anti.qa.state_matrix', 'Test overlays (OPEN->MEASURE->CLOSE; safe mode): OVERLAY_*, BODY_NOT_RESTORED, CLOSE_ESCAPE_FAILED, CLOSE_ESCAPE_UNMEASURED, CLOSE_ESCAPE_FLAKY, CLOSE_BUTTON_FAILED, CLOSE_BACKDROP_FAILED. autoPopulate:\'pdp\' adds PDP openers.', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, triggers: { type: 'array', items: { type: 'object', properties: { selector: { type: 'string' }, panelSelector: { type: 'string' }, closeSelector: { type: 'string' }, kind: { type: 'string', enum: ['drawer', 'modal', 'dropdown', 'megamenu'] } }, required: ['selector'] } }, maxTriggers: { type: 'number' }, settleMs: { type: 'number' }, closeMethods: { type: 'array', items: { type: 'string', enum: ['escape', 'close-button', 'backdrop'] } }, gradeVisualQuality: { type: 'boolean' }, autoPopulate: { type: 'string', enum: ['pdp'] } }, [], [], 'tabId'],
@@ -167,8 +166,6 @@ const definitions = [
   ['anti.agent.sequence', 'Execute action steps atomically (actions or steps; step has type or action).', { ...EXPECT_URL_PROPERTY, ...INCLUDE_EFFECTS_PROPERTY, actions: SEQUENCE_STEPS_PROPERTY, steps: { ...SEQUENCE_STEPS_PROPERTY, description: 'Alias of actions' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, stopOnError: { type: 'boolean' } }, [], [{ required: ['actions'] }, { required: ['steps'] }], 'tabId'],
   ['anti.artifact.read', 'Read artifact chunk by ID (<= 32KB/frame).', { artifactId: { type: 'string' }, offset: { type: 'number' }, limit: { type: 'number' } }, ['artifactId']],
   ['anti.artifact.stat', 'Get artifact metadata and byte size.', { artifactId: { type: 'string' } }, ['artifactId']],
-  ['browser.set-viewport', 'Set tab viewport and device emulation.', { width: { type: 'number' }, height: { type: 'number' }, mobile: { type: 'boolean' }, deviceScaleFactor: { type: 'number' }, tabId: { type: 'string' }, reload: { type: 'boolean' }, hideScrollbar: { type: 'boolean', description: 'Hide scrollbars for exact width' } }, ['width', 'height'], [], 'tabId'],
-  ['browser.get-viewport', 'Get tab viewport, DPR, preset, and surface state.', { tabId: { type: 'string' } }, [], [], 'tabId'],
   ['browser.wait', 'Wait for condition or timeoutMs; returns {satisfied:false, timedOut:true, maxTimeoutMs} (clamped: true if capped).', { condition: { type: 'string', enum: ['selector', 'url', 'navigation', 'dom-stable', 'network', 'actionability', 'generation', 'ref', 'document_loaded', 'url_match', 'network_idle', 'dom_stable', 'images-settled', 'timeout'], description: 'Wait condition' }, type: { type: 'string', enum: ['selector', 'url', 'navigation', 'dom-stable', 'network', 'actionability', 'generation', 'ref', 'document_loaded', 'url_match', 'network_idle', 'dom_stable', 'images-settled', 'timeout'], description: 'Alias of condition' }, selector: { type: 'string' }, ref: { type: 'string' }, urlPattern: { type: 'string' }, url: { type: 'string', description: 'Alias of urlPattern' }, minGeneration: { type: 'number' }, state: { type: 'string', enum: ['attached', 'visible', 'actionable', 'detached', 'hidden'] }, timeoutMs: { type: 'number', description: 'Ms (def 5000, max 30000)' }, timeout: { type: 'number', description: 'Alias of timeoutMs' }, ms: { type: 'number', description: 'Alias of timeoutMs' }, idleWindowMs: { type: 'number', description: 'Idle debounce ms (def 500)' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], { anyOf: [{ required: ['condition'] }, { required: ['type'] }, { required: ['selector'] }, { required: ['ref'] }, { required: ['urlPattern'] }, { required: ['url'] }, { required: ['minGeneration'] }, { required: ['timeout'] }, { required: ['ms'] }, { required: ['timeoutMs'] }] }, 'tabId'],
   ['file.read', 'Read workspace file.', { path: { type: 'string' }, maxBytes: { type: 'number' } }, ['path']],
   ['file.write', 'Write workspace file.', { path: { type: 'string' }, content: { type: 'string' } }, ['path', 'content']],
@@ -281,25 +278,57 @@ const definitions = [
   ['anti.hrv.clean_login', 'Sign in to Haravan via clean desktop Chrome + Zoho OTP on WinSta0\\Default. Never solves Turnstile.', { job: { type: 'string', pattern: '^[A-Za-z0-9._-]{1,80}$' }, account: { type: 'string', enum: ['services', 'support'] }, org: { type: 'string', pattern: '^\\d{1,20}$' }, cwd: { type: 'string', description: 'Optional bound theme folder containing .haravan-cli_local.json' }, timeoutSec: { type: 'integer', minimum: 1, maximum: 180, description: '1-180, default 170' }, turnstileWaitSec: { type: 'integer', minimum: 1, maximum: 60 }, waitHuman: { type: 'boolean', description: 'Wait passively for owner on Turnstile' }, dryRun: { type: 'boolean' } }, ['job']],
 ];
 
-// Catalogue aliases: [alias, base]. An alias row is derived from its base row, so the two can
-// never describe different arguments, and it keeps the base's replay safety. The alias carries
-// the base's whole description: agents call the alias name, so the guidance must be on it.
-// The name an alias is published under never changes.
-const DEFINITION_ALIASES = Object.freeze([
-  ['anti.browser.wait', 'browser.wait'],
-  ['anti.theme.qa_validate', 'theme.qa_validate'],
-  ['anti.theme.debug_bundle', 'theme.debug_bundle'],
-  ['anti.theme.style_override', 'theme.style_override'],
-  ['anti.theme.unlock_storefront', 'theme.unlock_storefront'],
-  ['storefront.resolve_product', 'theme.resolve_product'],
-]);
-for (const [alias, base] of DEFINITION_ALIASES) {
-  const baseRow = definitions.find(([name]) => name === base);
-  if (!baseRow) throw new Error(`${base} definition is required to advertise its ${alias} alias`);
-  // The alias carries the base's whole description: agents call the alias name, so the guidance must be on it
-  // (pinned by test/unit/mcp-published-schema.test.mjs; collapsing it saves about 1 KB and was rejected).
-  const aliasText = String(baseRow[1]);
-  definitions.push([alias, `Alias of ${base}: ${aliasText.charAt(0).toLowerCase()}${aliasText.slice(1)}`, ...baseRow.slice(2)]);
+// Deprecated duplicate aliases hidden from tools/list to trim session prompt size while preserving
+// backward-compatible tools/call and invoke() execution with a single stderr deprecation warning.
+const DEPRECATED_TOOL_ALIASES = Object.freeze({
+  'anti.theme.qa_validate': 'theme.qa_validate',
+  'anti.browser.wait': 'browser.wait',
+  'anti.theme.unlock_storefront': 'theme.unlock_storefront',
+  'browser.set-viewport': 'anti.browser.set_viewport',
+  'anti.theme.style_override': 'theme.style_override',
+  'browser.promote-baseline': 'anti.visual.promote_baseline',
+  'storefront.resolve_product': 'theme.resolve_product',
+  'anti.theme.debug_bundle': 'theme.debug_bundle',
+  'browser.get-viewport': 'anti.browser.get_viewport',
+});
+
+const DEPRECATED_ALIAS_LOOKUP = (() => {
+  const map = new Map();
+  const register = (variant, alias, canonical) => {
+    if (variant && !map.has(variant)) map.set(variant, { alias, canonical });
+  };
+  for (const [alias, canonical] of Object.entries(DEPRECATED_TOOL_ALIASES)) {
+    register(alias, alias, canonical);
+    register(alias.replace(/\./g, '_'), alias, canonical);
+    register(alias.replace(/[.-]/g, '_'), alias, canonical);
+  }
+  register('anti.theme.qa.validate', 'anti.theme.qa.validate', 'theme.qa_validate');
+  register('anti.theme.debug.bundle', 'anti.theme.debug.bundle', 'theme.debug_bundle');
+  return map;
+})();
+
+const DEPRECATED_ALIASES_BY_CANONICAL = (() => {
+  const map = new Map();
+  for (const [variant, info] of DEPRECATED_ALIAS_LOOKUP.entries()) {
+    let list = map.get(info.canonical);
+    if (!list) {
+      list = [];
+      map.set(info.canonical, list);
+    }
+    list.push(variant);
+  }
+  return map;
+})();
+
+function resolveDeprecatedToolAlias(name) {
+  if (typeof name !== 'string' || !name) return null;
+  return DEPRECATED_ALIAS_LOOKUP.get(name) || null;
+}
+
+function emitDeprecatedToolAliasWarning(rawName, info) {
+  if (!info) return;
+  const label = rawName === info.alias ? `'${rawName}'` : `'${rawName}' (${info.alias})`;
+  process.stderr.write(`[AntiFan MCP] DEPRECATED tool alias ${label} -> '${info.canonical}'; use '${info.canonical}' instead.\n`);
 }
 
 // MCP annotations (readOnlyHint / destructiveHint / idempotentHint), generated from the catalogue policy by
@@ -338,7 +367,8 @@ function recordBoundTab(tabId) {
 // no ambient field — including filter-shaped fields like anti.verification.list's
 // tabId — are dispatched exactly as called.
 function ambientTargetFieldFor(method) {
-  const row = definitions.find(([defName]) => defName === method);
+  const canonical = resolveCanonicalToolName(method);
+  const row = definitions.find(([defName]) => defName === canonical) || definitions.find(([defName]) => defName === method);
   const field = row && row[5];
   return typeof field === 'string' && field.length > 0 ? field : undefined;
 }
@@ -1868,12 +1898,19 @@ function matchCapabilityPattern(name, pattern) {
   return new RegExp(`^${escaped}$`).test(name);
 }
 
-function isCapabilityPermitted(name, allowedCaps, forbiddenCaps) {
+function matchesExactPattern(name, pat) {
+  return !pat.includes('*') && !pat.includes('?') && name === pat;
+}
+
+function isCapabilityPermitted(name, allowedCaps, forbiddenCaps, rawDeprecatedAlias) {
   const mapped = CAPABILITY_MAP[name];
+  const deprecatedAliases = DEPRECATED_ALIASES_BY_CANONICAL.get(name) || [];
   if (forbiddenCaps && forbiddenCaps.length > 0) {
     for (const pat of forbiddenCaps) {
       if (matchCapabilityPattern(name, pat)) return false;
       if (mapped && matchCapabilityPattern(mapped, pat)) return false;
+      if (rawDeprecatedAlias && matchCapabilityPattern(rawDeprecatedAlias, pat)) return false;
+      if (deprecatedAliases.some((alias) => matchesExactPattern(alias, pat))) return false;
     }
   }
   if (allowedCaps && allowedCaps.length > 0) {
@@ -1883,12 +1920,16 @@ function isCapabilityPermitted(name, allowedCaps, forbiddenCaps) {
       const pat = rawPat.trim();
       if (!pat) continue;
       if (pat.startsWith('!')) {
-        if (matchCapabilityPattern(name, pat.slice(1))) return false;
-        if (mapped && matchCapabilityPattern(mapped, pat.slice(1))) return false;
+        const negated = pat.slice(1);
+        if (matchCapabilityPattern(name, negated)) return false;
+        if (mapped && matchCapabilityPattern(mapped, negated)) return false;
+        if (rawDeprecatedAlias && matchCapabilityPattern(rawDeprecatedAlias, negated)) return false;
+        if (deprecatedAliases.some((alias) => matchesExactPattern(alias, negated))) return false;
       } else {
         hasPositive = true;
         if (matchCapabilityPattern(name, pat)) allowedPositive = true;
         if (mapped && matchCapabilityPattern(mapped, pat)) allowedPositive = true;
+        if (rawDeprecatedAlias && matchesExactPattern(rawDeprecatedAlias, pat)) allowedPositive = true;
       }
     }
     if (hasPositive && !allowedPositive) return false;
@@ -2121,11 +2162,8 @@ const READ_SAFE_CAPABILITIES = Object.freeze({
   'theme.qa_validate': true,
   'theme.debug_bundle': true,
   'theme.settings_check': true,
-  'anti.theme.qa_validate': true,
-  'anti.theme.debug_bundle': true,
   'theme.assert_cart': true,
   'theme.resolve_product': true,
-  'storefront.resolve_product': true,
   'theme.cockpit_list': true,
   'theme.cockpit_findings': true,
   'theme.cockpit_report': true,
@@ -2147,9 +2185,7 @@ const READ_SAFE_CAPABILITIES = Object.freeze({
   'anti.spec.validate_gate': true,
   'anti.artifact.read': true,
   'anti.artifact.stat': true,
-  'browser.get-viewport': true,
   'browser.wait': true,
-  'anti.browser.wait': true,
   'anti.browser.extract': true,
   'file.read': true,
   'anti.theme.resolve_element': true,
@@ -4222,8 +4258,9 @@ const VALUE_NORMALIZERS = (() => {
 })();
 
 function normalizeParameterAliases(method, params) {
-  const aliases = PARAMETER_ALIASES[method] || [];
-  const normalizers = VALUE_NORMALIZERS[method] || [];
+  const canonical = resolveCanonicalToolName(method);
+  const aliases = PARAMETER_ALIASES[canonical] || PARAMETER_ALIASES[method] || [];
+  const normalizers = VALUE_NORMALIZERS[canonical] || VALUE_NORMALIZERS[method] || [];
   const source = params && typeof params === 'object' && !Array.isArray(params) ? params : {};
   if (aliases.length === 0 && normalizers.length === 0) return { params: source, aliasApplied: [] };
   const next = { ...source };
@@ -4322,16 +4359,20 @@ const CAPABILITY_ERROR_HINTS = Object.freeze({
   'anti.theme.await_cdn_sync': 'Hint: pass assetPath (e.g. "assets/theme.css", "theme.css", or a CDN asset URL); optional workspaceRoot/themeRoot/cwd inside the bound workspace; .liquid assets require expectContains or expectNotContains.',
 });
 async function invoke(rawMethod, params = {}, callerRequestId, meta) {
+  const deprecated = resolveDeprecatedToolAlias(rawMethod);
   const method = resolveCanonicalToolName(rawMethod);
   if (isTerminalToolName(method)) {
     throw createRetiredTerminalToolError(method);
   }
+  if (deprecated) {
+    emitDeprecatedToolAliasWarning(rawMethod, deprecated);
+  }
   const { params: normalized, aliasApplied } = normalizeParameterAliases(method, params);
-  const result = await invokeResolved(method, normalized, callerRequestId, meta);
+  const result = await invokeResolved(method, normalized, callerRequestId, meta, deprecated ? deprecated.alias : undefined);
   return attachAliasApplied(result, aliasApplied);
 }
 
-async function invokeResolved(method, params = {}, callerRequestId, meta) {
+async function invokeResolved(method, params = {}, callerRequestId, meta, rawDeprecatedAlias) {
   // Per-call view of the recovery state: a refusal only counts when a recovery run begun after this
   // call started produced it, so an old refusal never relabels an unrelated failure.
   const healRunAtStart = autohealRun;
@@ -4339,7 +4380,7 @@ async function invokeResolved(method, params = {}, callerRequestId, meta) {
   const invokeMeta = meta && typeof meta === 'object' ? meta : null;
   const allowedCaps = resolveAllowedCapabilities();
   const forbiddenCaps = resolveForbiddenCapabilities();
-  if (!isCapabilityPermitted(method, allowedCaps, forbiddenCaps)) {
+  if (!isCapabilityPermitted(method, allowedCaps, forbiddenCaps, rawDeprecatedAlias)) {
     const err = new Error(`REFUSED_TOOL_SURFACE: Capability '${method}' is forbidden by session tool surface policy`);
     err.code = 'REFUSED_TOOL_SURFACE';
     throw err;
@@ -5533,7 +5574,6 @@ const PUBLISH_RELAXATIONS = (() => {
     },
     'anti.browser.navigate': { waitUntil: openEnum('networkidle->load, none->commit') },
     'browser.wait': waitFields,
-    'anti.browser.wait': waitFields,
     'anti.agent.file_upload': {
       filePaths: (spec) => ({
         anyOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
@@ -5579,6 +5619,8 @@ const SAFE_TOOL_NAME_CLIENT_RE = /antigravity|jetski|gemini|codeium|windsurf|\ba
 
 function resolveCanonicalToolName(name) {
   if (typeof name !== 'string') return name;
+  const deprecated = resolveDeprecatedToolAlias(name);
+  if (deprecated) return deprecated.canonical;
   return SAFE_TOOL_NAME_TO_CANONICAL.get(name) || name;
 }
 
@@ -5736,7 +5778,8 @@ async function callTool(request, extra) {
 
 async function runCallTool(request, extra, meta) {
   try {
-    const canonicalName = resolveCanonicalToolName(request.params.name);
+    const rawName = request.params.name;
+    const canonicalName = resolveCanonicalToolName(rawName);
     if (isTerminalToolName(canonicalName)) {
       throw createRetiredTerminalToolError(canonicalName);
     }
@@ -5744,7 +5787,7 @@ async function runCallTool(request, extra, meta) {
     const callerRequestId = extra && (typeof extra.requestId === 'string' || typeof extra.requestId === 'number')
       ? String(extra.requestId)
       : undefined;
-    const data = await invoke(canonicalName, request.params.arguments || {}, callerRequestId, meta);
+    const data = await invoke(rawName, request.params.arguments || {}, callerRequestId, meta);
     if (!bootstrap || !bootstrap.secret) {
       bootstrap = getBootstrap();
     }
@@ -6042,6 +6085,8 @@ module.exports = {
   recordClientFailure,
   bridgeClientFailuresPath,
   listTools,
+  DEPRECATED_TOOL_ALIASES,
+  resolveDeprecatedToolAlias,
   resolveCanonicalToolName,
   shouldUseSafeToolNames,
   hasAntiFanTerminalContext,

@@ -559,14 +559,15 @@ describe('MCP proxy bound-tab default follows the authority', { concurrency: 4 }
       const lastRemoveDispatch = harness.lastDispatch('theme.style_override');
       assert.equal(lastRemoveDispatch.params.operation, 'clear', 'operation "remove" must be normalized to "clear" on the wire');
 
-      // Dispatch with operation 'revert' via anti.theme.style_override
+      // Dispatch with operation 'revert' via deprecated anti.theme.style_override
       const resRevert = await harness.callTool(2, 'anti.theme.style_override', {
         operation: 'revert',
         id: 'fix-nav',
       });
       assert.equal(toolCallFailed(resRevert), false);
-      const lastRevertDispatch = harness.lastDispatch('anti.theme.style_override');
+      const lastRevertDispatch = harness.lastDispatch('theme.style_override');
       assert.equal(lastRevertDispatch.params.operation, 'clear', 'operation "revert" must be normalized to "clear" on the wire');
+      assert.match(harness.stderrText(), /DEPRECATED tool alias 'anti\.theme\.style_override' -> 'theme\.style_override'/);
     } finally {
       harness.dispose();
     }
@@ -606,16 +607,15 @@ describe('MCP proxy bound-tab default follows the authority', { concurrency: 4 }
     }
   });
 
-  it('12. tools/list advertises anti.browser.wait, dialog read, secret typing, frame selectors and file chooser upload', async () => {
+  it('12. tools/list hides anti.browser.wait while advertising browser.wait, dialog read, secret typing, frame selectors and file chooser upload', async () => {
     const harness = await startHarness(() => ({}));
     try {
       const response = await harness.request(1, 'tools/list', {});
       const tools = (response.result as { tools: Array<{ name: string; description: string; inputSchema: { properties: Record<string, { enum?: string[] }>; required?: string[]; oneOf?: unknown[]; anyOf?: unknown[] } }> }).tools;
       const byName = new Map(tools.map((tool) => [tool.name, tool]));
 
-      const wait = byName.get('anti.browser.wait');
-      assert.ok(wait, 'anti.browser.wait must be advertised');
-      assert.deepEqual(wait.inputSchema, byName.get('browser.wait')!.inputSchema, 'the alias advertises exactly the browser.wait arguments');
+      assert.equal(byName.get('anti.browser.wait'), undefined, 'deprecated anti.browser.wait must be hidden from tools/list');
+      assert.ok(byName.get('browser.wait'), 'canonical browser.wait must be advertised');
 
       assert.ok(byName.get('anti.browser.dialog')!.inputSchema.properties.action!.enum!.includes('read'));
 
@@ -636,12 +636,13 @@ describe('MCP proxy bound-tab default follows the authority', { concurrency: 4 }
     }
   });
 
-  it('13. anti.browser.wait dispatches under its own name', async () => {
-    const harness = await startHarness((capability) => (capability === 'anti.browser.wait' ? { satisfied: true } : {}));
+  it('13. deprecated anti.browser.wait routes to canonical browser.wait with a deprecation warning', async () => {
+    const harness = await startHarness((capability) => (capability === 'browser.wait' ? { satisfied: true } : {}));
     try {
       const response = await harness.callTool(1, 'anti.browser.wait', { condition: 'dom-stable' });
       assert.equal(toolCallFailed(response), false, harness.stderrText());
-      assert.equal(harness.lastDispatch('anti.browser.wait').params.condition, 'dom-stable');
+      assert.equal(harness.lastDispatch('browser.wait').params.condition, 'dom-stable');
+      assert.match(harness.stderrText(), /DEPRECATED tool alias 'anti\.browser\.wait' -> 'browser\.wait'/);
     } finally {
       harness.dispose();
     }

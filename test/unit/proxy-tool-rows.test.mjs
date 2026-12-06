@@ -67,13 +67,12 @@ test('cockpit_scan forwards the QA run knobs and the product pick strategy', () 
   }
 });
 
-test('qa_validate advertises extra viewports and the non-theme opt-out', () => {
-  for (const name of ['theme.qa_validate', 'anti.theme.qa_validate']) {
-    const props = properties(name);
-    assert.ok('baselineViewports' in props, `${name} advertises baselineViewports`);
-    assert.ok(!('viewports' in props), `${name} no longer advertises the renamed viewports key`);
-    assert.ok('allowNonTheme' in props, `${name} advertises allowNonTheme`);
-  }
+test('qa_validate advertises extra viewports and the non-theme opt-out, while anti.theme.qa_validate is hidden', () => {
+  const props = properties('theme.qa_validate');
+  assert.ok('baselineViewports' in props, 'theme.qa_validate advertises baselineViewports');
+  assert.ok(!('viewports' in props), 'theme.qa_validate no longer advertises the renamed viewports key');
+  assert.ok('allowNonTheme' in props, 'theme.qa_validate advertises allowNonTheme');
+  assert.equal(row('anti.theme.qa_validate'), undefined, 'deprecated anti.theme.qa_validate is hidden from definitions');
 });
 
 test('the audit-fix arguments are advertised on the rows that accept them', () => {
@@ -84,9 +83,9 @@ test('the audit-fix arguments are advertised on the rows that accept them', () =
     'anti.screenshot.viewport': ['saveTo'],
     'anti.screenshot.full_page': ['saveTo'],
     'anti.browser.set_viewport': ['hideScrollbar'],
-    'browser.set-viewport': ['hideScrollbar'],
     'anti.sheet.write_cell': ['confirmTimeoutMs', 'mode'],
   };
+  assert.equal(row('browser.set-viewport'), undefined, 'deprecated browser.set-viewport is hidden from definitions');
   for (const [name, keys] of Object.entries(expected)) {
     const props = properties(name);
     for (const key of keys) assert.ok(key in props, `${name} advertises ${key}`);
@@ -242,12 +241,10 @@ test('settings_check advertises the result filters it accepts', () => {
 });
 
 test('qa_validate rows declare the greenfield opt-in with a mandatory reason', () => {
-  for (const name of ['theme.qa_validate', 'anti.theme.qa_validate']) {
-    const greenfield = properties(name).greenfield;
-    assert.equal(greenfield?.type, 'object', `${name} advertises greenfield`);
-    assert.equal(greenfield.properties.reason.type, 'string');
-    assert.deepEqual(greenfield.required, ['reason']);
-  }
+  const greenfield = properties('theme.qa_validate').greenfield;
+  assert.equal(greenfield?.type, 'object', 'theme.qa_validate advertises greenfield');
+  assert.equal(greenfield.properties.reason.type, 'string');
+  assert.deepEqual(greenfield.required, ['reason']);
 });
 
 test('write_cell is an advertised mutating tool, never read-safe, with an ambient tab', () => {

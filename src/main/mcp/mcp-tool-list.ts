@@ -8,6 +8,22 @@ import type { CapabilityTransportAdapter } from '../tools/capability-transport';
 
 export type McpAdvertisedTool = Tool & { risk?: string };
 
+/**
+ * Duplicate aliases hidden from tools/list while remaining callable on AntiFanMcpServer.callTool()
+ * with a single lifecycle deprecation warning.
+ */
+export const DEPRECATED_MCP_TOOL_ALIASES: ReadonlyMap<string, string> = new Map(Object.entries({
+  'anti.theme.qa_validate': 'theme.qa_validate',
+  'anti.browser.wait': 'browser.wait',
+  'anti.theme.unlock_storefront': 'theme.unlock_storefront',
+  'browser.set-viewport': 'anti.browser.set_viewport',
+  'anti.theme.style_override': 'theme.style_override',
+  'browser.promote-baseline': 'anti.visual.promote_baseline',
+  'storefront.resolve_product': 'theme.resolve_product',
+  'anti.theme.debug_bundle': 'theme.debug_bundle',
+  'browser.get-viewport': 'anti.browser.get_viewport',
+}));
+
 export function buildMcpToolList(transport?: CapabilityTransportAdapter, isHighRiskAllowed = false): McpAdvertisedTool[] {
   if (!transport) {
     return [];
@@ -50,15 +66,13 @@ export function buildMcpToolList(transport?: CapabilityTransportAdapter, isHighR
     if (item.name === 'antifan_set_device_preset') generated.push({ ...item, name: 'anti.browser.set_device' }, { ...item, name: 'anti.browser.viewport.set_preset' }, { ...item, name: 'anti.browser.set_device_preset' });
     if (item.name === 'antifan_list_device_presets') generated.push({ ...item, name: 'anti.browser.viewport.list_presets' });
     if (item.name === 'antifan_toggle_split_review') generated.push({ ...item, name: 'anti.browser.split_review' }, { ...item, name: 'browser.split_review' });
-    if (item.name === 'theme.qa_validate' || item.name === 'antifan_theme_qa_validate') generated.push({ ...item, name: 'anti.theme.qa.validate' }, { ...item, name: 'anti.theme.qa_validate' });
-    if (item.name === 'antifan_theme_debug_bundle') generated.push({ ...item, name: 'anti.theme.debug.bundle' }, { ...item, name: 'anti.theme.debug_bundle' });
+    if (item.name === 'theme.qa_validate' || item.name === 'antifan_theme_qa_validate') generated.push({ ...item, name: 'anti.theme.qa.validate' });
+    if (item.name === 'antifan_theme_debug_bundle') generated.push({ ...item, name: 'anti.theme.debug.bundle' });
     if (item.name === 'antifan_theme_qa_repair_begin') generated.push({ ...item, name: 'anti.theme.qa_repair.begin' }, { ...item, name: 'theme.qa_repair.begin' });
     if (item.name === 'antifan_theme_qa_repair_verify') generated.push({ ...item, name: 'anti.theme.qa_repair.verify' }, { ...item, name: 'theme.qa_repair.verify' });
     if (item.name === 'antifan_theme_qa_rollback') generated.push({ ...item, name: 'anti.theme.qa_rollback' }, { ...item, name: 'theme.qa_rollback' });
     if (item.name === 'theme.assert_cart') generated.push({ ...item, name: 'anti.theme.assert_cart' });
-    if (item.name === 'theme.resolve_product' || item.name === 'antifan_theme_resolve_product') generated.push({ ...item, name: 'anti.theme.resolve_product' }, { ...item, name: 'storefront.resolve_product' });
-    if (item.name === 'theme.style_override') generated.push({ ...item, name: 'anti.theme.style_override' });
-    if (item.name === 'theme.unlock_storefront') generated.push({ ...item, name: 'anti.theme.unlock_storefront' });
+    if (item.name === 'theme.resolve_product' || item.name === 'antifan_theme_resolve_product') generated.push({ ...item, name: 'anti.theme.resolve_product' });
     if (item.name === 'antifan_set_zoom') generated.push({ ...item, name: 'anti.browser.set_zoom' }, { ...item, name: 'anti.browser.zoom.set' });
     if (item.name === 'antifan_agent_snapshot') generated.push({ ...item, name: 'anti.inspect.snapshot' });
     if (item.name === 'antifan_eval_js') generated.push({ ...item, name: 'anti.browser.evaluate' }, { ...item, name: 'anti.inspect.eval' });
@@ -83,5 +97,5 @@ export function buildMcpToolList(transport?: CapabilityTransportAdapter, isHighR
     emitted.add(item.name);
     return true;
   });
-  return [...listed, ...uniqueAliases];
+  return [...listed, ...uniqueAliases].filter((item) => !DEPRECATED_MCP_TOOL_ALIASES.has(item.name));
 }

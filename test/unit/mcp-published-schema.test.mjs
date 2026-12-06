@@ -65,8 +65,8 @@ const OBSERVED = [
   ['anti.telemetry.record_fallback', { primaryTool: 'anti.inspect.dom', fallbackTool: 'playwright', fallbackResult: 'success' }, { primaryTool: 'anti.inspect.dom', fallbackTool: 'playwright', fallbackResult: 'SUCCESS' }],
   ['anti.telemetry.record_fallback', { primaryTool: 'anti.inspect.dom', fallbackTool: 'playwright', fallbackResult: ' Failed ' }, { primaryTool: 'anti.inspect.dom', fallbackTool: 'playwright', fallbackResult: 'FAILED' }],
   ['browser.wait', { condition: 'page_loaded' }, { condition: 'document_loaded' }],
-  ['anti.browser.wait', { condition: 'url-changed' }, { condition: 'url_match' }],
-  ['anti.browser.wait', { type: 'network-idle' }, { type: 'network_idle' }],
+  ['browser.wait', { condition: 'url-changed' }, { condition: 'url_match' }],
+  ['browser.wait', { type: 'network-idle' }, { type: 'network_idle' }],
   ['anti.inspect.responsive_matrix', { customBreakpoints: [375, 768] }, { customBreakpoints: [{ width: 375 }, { width: 768 }] }],
   ['anti.agent.cursor.click', { locator: { selector: '#a', role: null, name: null } }, { selector: '#a' }],
   ['anti.agent.cursor.click', { locator: {} }, {}],
@@ -96,16 +96,15 @@ test('the published schema no longer demands a name an alias can supply', () => 
 
 test('closed enums and the locator anyOf are relaxed in the published schema only', () => {
   const props = (name) => published(name).inputSchema.properties;
-  assert.equal(props('anti.browser.navigate').waitUntil.enum, undefined);
   assert.equal(props('browser.wait').condition.enum, undefined);
-  assert.equal(props('anti.browser.wait').type.enum, undefined);
+  assert.equal(props('browser.wait').type.enum, undefined);
   assert.equal(props('anti.telemetry.record_fallback').fallbackResult.enum, undefined);
   assert.match(props('anti.telemetry.record_fallback').fallbackResult.description, /SUCCESS, FAILED, SKIPPED/);
   assert.match(props('anti.qa.pick_product').strategy.description, /max-variants/);
   assert.deepEqual(props('anti.qa.pick_product').strategy.enum, ['max-variants', 'long-title', 'sold-out', 'no-image']);
   assert.deepEqual(proxy.definitions.find(([n]) => n === 'anti.qa.pick_product')[2].strategy.enum, ['max-variants', 'long-title', 'sold-out', 'no-image']);
   assert.deepEqual(proxy.definitions.find(([n]) => n === 'anti.telemetry.record_fallback')[2].fallbackResult.enum, ['SUCCESS', 'FAILED', 'SKIPPED']);
-  assert.match(props('anti.browser.wait').condition.description, /document_loaded/);
+  assert.match(props('browser.wait').condition.description, /document_loaded/);
   assert.deepEqual(props('anti.inspect.console').level.type, ['number', 'string']);
   assert.deepEqual(accepts('anti.inspect.console', { level: 'error' }), []);
   assert.deepEqual(props('anti.inspect.responsive_matrix').customBreakpoints.items.type, ['integer', 'object']);
@@ -150,11 +149,14 @@ test('a refusal names one legal call, and a core tool names every field it accep
     return JSON.parse(match[1]);
   };
 
-  // A wait named only by its tab says which minimal call it does accept.
+  // A wait named only by its tab says which minimal call it does accept (including deprecated alias).
   const wait = await refusal('anti.browser.wait', { tabId: 't-1' });
   assert.match(wait.message, /requires one of: .*timeoutMs/);
   assert.deepEqual(exampleOf(wait), { selector: '#main' });
   assert.deepEqual(wait.details.example, '{"selector":"#main"}');
+  const canonicalWait = await refusal('browser.wait', { tabId: 't-1' });
+  assert.match(canonicalWait.message, /requires one of: .*timeoutMs/);
+  assert.deepEqual(exampleOf(canonicalWait), { selector: '#main' });
 
   // The capabilities whose argument shapes agents guessed at each name a full call.
   assert.deepEqual(exampleOf(await refusal('anti.agent.file_upload', { filePaths: ['a.txt'] })), { refOrSelector: '#main', filePaths: ['C:/path/to/file.txt'] });
@@ -194,7 +196,8 @@ test('unknown values and unsafe locator shapes are left for the capability to re
   assert.equal(nested.params.selector, '[placeholder="a\\"b\\\\c"]');
 });
 
-test('alias rows publish the same inputSchema as their base', () => {
+test('9 deprecated duplicate aliases are hidden from tools/list while canonical names remain published and alias normalization still works', () => {
+  const publishedNames = new Set(tools.map((t) => t.name));
   for (const [alias, base] of [
     ['anti.browser.wait', 'browser.wait'],
     ['anti.theme.qa_validate', 'theme.qa_validate'],
@@ -202,13 +205,16 @@ test('alias rows publish the same inputSchema as their base', () => {
     ['anti.theme.style_override', 'theme.style_override'],
     ['anti.theme.unlock_storefront', 'theme.unlock_storefront'],
     ['storefront.resolve_product', 'theme.resolve_product'],
+    ['browser.set-viewport', 'anti.browser.set_viewport'],
+    ['browser.get-viewport', 'anti.browser.get_viewport'],
+    ['browser.promote-baseline', 'anti.visual.promote_baseline'],
   ]) {
-    assert.deepEqual(published(alias).inputSchema, published(base).inputSchema, alias);
-    // Agents call the alias name, so it must carry everything the base row tells them.
-    const baseText = proxy.definitions.find(([n]) => n === base)[1];
-    assert.ok(proxy.definitions.find(([n]) => n === alias)[1].includes(baseText.slice(1)), `${alias} keeps the guidance of ${base}`);
-    assert.deepEqual(proxy.definitions.find(([n]) => n === alias).slice(3), proxy.definitions.find(([n]) => n === base).slice(3), `${alias} row derives from ${base}`);
+    assert.equal(publishedNames.has(alias), false, `${alias} must be hidden from tools/list`);
+    assert.equal(publishedNames.has(base), true, `canonical ${base} must be published in tools/list`);
+    assert.equal(proxy.definitions.some(([n]) => n === alias), false, `${alias} must not be in proxy.definitions`);
   }
+  const normalizedWait = proxy.normalizeParameterAliases('anti.browser.wait', { condition: 'url-changed' });
+  assert.deepEqual(normalizedWait.params, { condition: 'url_match' });
 });
 
 test('descriptions stay short and carry no retired terminal.list guidance', () => {

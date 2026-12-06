@@ -197,10 +197,6 @@
  "anti.visual.compare": {
   "readOnlyHint": true
  },
- "browser.promote-baseline": {
-  "destructiveHint": false,
-  "idempotentHint": true
- },
  "anti.visual.promote_baseline": {
   "destructiveHint": false,
   "idempotentHint": true
@@ -270,13 +266,6 @@
   "readOnlyHint": true
  },
  "anti.artifact.stat": {
-  "readOnlyHint": true
- },
- "browser.set-viewport": {
-  "destructiveHint": false,
-  "idempotentHint": true
- },
- "browser.get-viewport": {
   "readOnlyHint": true
  },
  "browser.wait": {
@@ -563,24 +552,5 @@
  },
  "anti.hrv.clean_login": {
   "destructiveHint": false
- },
- "anti.browser.wait": {
-  "readOnlyHint": true
- },
- "anti.theme.qa_validate": {
-  "readOnlyHint": true
- },
- "anti.theme.debug_bundle": {
-  "readOnlyHint": true
- },
- "anti.theme.style_override": {
-  "destructiveHint": false,
-  "idempotentHint": true
- },
- "anti.theme.unlock_storefront": {
-  "destructiveHint": false
- },
- "storefront.resolve_product": {
-  "readOnlyHint": true
  }
 }
