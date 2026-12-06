@@ -2404,6 +2404,48 @@ describe('TabDevToolsHost (Sub-Controller Unit Tests)', () => {
       assert.strictEqual(methods.includes('Page.captureScreenshot'), true);
     });
 
+    it('skips the foreground entry frame probe by default and honors ANTIFAN_CAPTURE_ENTRY_PROBE=1', async () => {
+      const prev = process.env.ANTIFAN_CAPTURE_ENTRY_PROBE;
+      try {
+        delete process.env.ANTIFAN_CAPTURE_ENTRY_PROBE;
+        const { ctx, probes } = createFrameGateContext({ frameAlive: () => true });
+        const devTools = new TabDevToolsHost(ctx);
+        withCdpDouble(devTools);
+
+        await devTools.captureVerificationScreenshot(undefined, 'tab-1', 'desktop');
+        assert.strictEqual(probes.length, 1, 'default foreground capture should only run the ensureFramesForRaster probe');
+
+        process.env.ANTIFAN_CAPTURE_ENTRY_PROBE = '1';
+        await devTools.captureVerificationScreenshot(undefined, 'tab-1', 'desktop');
+        assert.strictEqual(probes.length, 3, 'enabling ANTIFAN_CAPTURE_ENTRY_PROBE adds the entry telemetry probe');
+      } finally {
+        if (prev === undefined) delete process.env.ANTIFAN_CAPTURE_ENTRY_PROBE;
+        else process.env.ANTIFAN_CAPTURE_ENTRY_PROBE = prev;
+      }
+    });
+
+    it('caches Page.enable per attachment across captures and re-enables after resetHungCdpTransport', async () => {
+      const { ctx, mockWc } = createFrameGateContext({ frameAlive: () => true });
+      const devTools = new TabDevToolsHost(ctx);
+      const methods = withCdpDouble(devTools);
+
+      await devTools.captureVerificationScreenshot(undefined, 'tab-1', 'desktop');
+      await devTools.captureVerificationScreenshot(undefined, 'tab-1', 'desktop');
+      assert.strictEqual(
+        methods.filter((m) => m === 'Page.enable').length,
+        1,
+        'Page.enable should run only once across back-to-back captures on the same attachment'
+      );
+
+      (devTools as unknown as { resetHungCdpTransport: (wc: unknown) => void }).resetHungCdpTransport(mockWc);
+      await devTools.captureVerificationScreenshot(undefined, 'tab-1', 'desktop');
+      assert.strictEqual(
+        methods.filter((m) => m === 'Page.enable').length,
+        2,
+        'Page.enable must run again after resetHungCdpTransport clears attachment state'
+      );
+    });
+
     it('beginTrackerIsolation passes zero-buffer parameters to CDP Network.enable while keeping Page.enable', async () => {
       const { ctx } = createFrameGateContext({ frameAlive: () => true });
       const devTools = new TabDevToolsHost(ctx);

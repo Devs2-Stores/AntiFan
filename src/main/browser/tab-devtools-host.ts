@@ -674,6 +674,7 @@ export class TabDevToolsHost {
   private starvationActivationRestore = new Map<string, string>();
   private cdpAttachedWebContents = new Set<number>();
   private cdpAttachedByHost = new Set<number>();
+  private cdpPageEnabledWebContents = new Set<number>();
   private cdpWebContentsRefs = new Map<number, Electron.WebContents>();
   private cdpListeners = new Map<number, { onDetach: () => void; onNavigate?: () => void; onMessage?: (_event: Electron.Event, method: string, params: Record<string, unknown>) => void }>();
   private stylesheetUrls = new Map<number, Map<string, string>>();
@@ -1624,6 +1625,7 @@ export class TabDevToolsHost {
     this.clearCdpDrainTimer(wcId);
     this.cdpAttachedWebContents.delete(wcId);
     this.cdpAttachedByHost.delete(wcId);
+    this.cdpPageEnabledWebContents.delete(wcId);
     this.cdpWebContentsRefs.delete(wcId);
     this.cdpQueues.delete(wcId);
     this.cdpDrainingTargets.delete(wcId);
@@ -1669,6 +1671,28 @@ export class TabDevToolsHost {
         wc.debugger.detach();
       }
     } catch {}
+  }
+
+  /**
+   * Enable the CDP `Page` domain once per active debugger attachment; detach and hung-transport
+   * resets clear `cdpPageEnabledWebContents` so re-attaching re-enables cleanly.
+   */
+  private async ensureCdpPageEnabled(wc: Electron.WebContents, timeoutMs?: number): Promise<void> {
+    if (!wc || wc.isDestroyed()) return;
+    const wcId = wc.id;
+    if (
+      this.cdpAttachedWebContents.has(wcId) &&
+      wc.debugger &&
+      typeof wc.debugger.isAttached === 'function' &&
+      !wc.debugger.isAttached()
+    ) {
+      this.cleanupCdpTarget(wcId);
+    }
+    if (this.cdpPageEnabledWebContents.has(wcId)) return;
+    await this.sendCdpCommand(wc, 'Page.enable', {}, timeoutMs);
+    if (!wc.isDestroyed() && !this.cdpDrainingTargets.has(wcId)) {
+      this.cdpPageEnabledWebContents.add(wcId);
+    }
   }
 
   /**
@@ -3350,12 +3374,10 @@ export class TabDevToolsHost {
     };
     try {
       captureEnvelope = await this.ctx.withTabAgentWorking(targetId, async () => {
-        // Post-freeze frame-liveness reading (instrumentation only): this is the
-        // first spot that can separate a tab that already arrived frame-starved
-        // (tool-layer media freeze or a wedged window presenter) from one the
-        // host steps starved later. Foreground targets only — probing a
-        // background tab pays an attach cycle, and attach churn is a suspect.
-        if (isForeground) {
+        // Opt-in entry-only frame-liveness telemetry (`ANTIFAN_CAPTURE_ENTRY_PROBE=1`).
+        // By default, skip this extra renderer rAF round-trip because `ensureFramesForRaster`
+        // performs the authoritative frame-liveness gate right before CDP rasterization.
+        if (isForeground && process.env.ANTIFAN_CAPTURE_ENTRY_PROBE === '1') {
           recordLifecycleEvent('capture.frameProbe', {
             at: 'entry',
             tabId: targetId,
@@ -3566,7 +3588,7 @@ export class TabDevToolsHost {
             }
           }
 
-          await this.sendCdpCommand(wc, 'Page.enable');
+          await this.ensureCdpPageEnabled(wc);
           await this.sendCdpCommand(wc, 'Emulation.setDefaultBackgroundColorOverride', {
             color: { r: 255, g: 255, b: 255, a: 1 },
           }).catch(() => {});
@@ -3906,7 +3928,7 @@ export class TabDevToolsHost {
                 });
                 const reEnableCdpDomain = async (cmdBoundMs: number) => {
                   const bounded = Math.max(250, Math.min(2_000, cmdBoundMs));
-                  await this.sendCdpCommand(wc, 'Page.enable', {}, bounded);
+                  await this.ensureCdpPageEnabled(wc, bounded);
                   await this.sendCdpCommand(
                     wc,
                     'Emulation.setDefaultBackgroundColorOverride',
@@ -5697,6 +5719,7 @@ ${expression}
     this.cdpDrainTimers.clear();
     this.cdpAttachedByHost.clear();
     this.cdpAttachedWebContents.clear();
+    this.cdpPageEnabledWebContents.clear();
     this.cdpWebContentsRefs.clear();
     this.cdpListeners.clear();
     this.cdpQueues.clear();
