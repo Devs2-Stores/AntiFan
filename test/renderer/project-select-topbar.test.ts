@@ -270,4 +270,90 @@ describe('Project Select top bar & dropdown overlay', () => {
       .filter((val) => val !== 'none' && val !== '0' && val !== '0px');
     assert.deepStrictEqual(nonNoneOutlines, [], `standalone.css must not declare non-none outline: ${nonNoneOutlines.join(', ')}`);
   });
+
+  it('meets WCAG AA text contrast (>= 4.5) and UI dot contrast (>= 3.0) in standalone.css', () => {
+    type Rgb = [number, number, number];
+    const parseColor = (rawColor: string): [number, number, number, number] => {
+      const s = rawColor.trim().toLowerCase();
+      if (s.startsWith('#')) {
+        const hex = s.slice(1);
+        const full = hex.length === 3 ? hex.split('').map((c) => c + c).join('') : hex;
+        return [
+          parseInt(full.slice(0, 2), 16),
+          parseInt(full.slice(2, 4), 16),
+          parseInt(full.slice(4, 6), 16),
+          1,
+        ];
+      }
+      const m = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/.exec(s);
+      if (!m) throw new Error(`Unsupported color: ${rawColor}`);
+      return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
+    };
+    const composite = (fgRaw: string, bgRgb: Rgb, extraOpacity = 1): Rgb => {
+      const [r, g, b, a] = parseColor(fgRaw);
+      const eff = a * extraOpacity;
+      return [
+        Math.round(r * eff + bgRgb[0] * (1 - eff)),
+        Math.round(g * eff + bgRgb[1] * (1 - eff)),
+        Math.round(b * eff + bgRgb[2] * (1 - eff)),
+      ];
+    };
+    const luminance = ([r, g, b]: Rgb): number => {
+      const lin = [r, g, b].map((v) => {
+        const c = v / 255;
+        return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+      });
+      return 0.2126 * lin[0]! + 0.7152 * lin[1]! + 0.0722 * lin[2]!;
+    };
+    const contrastRatio = (fg: Rgb, bg: Rgb): number => {
+      const l1 = luminance(fg);
+      const l2 = luminance(bg);
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+    const ruleProp = (css: string, selectorRe: RegExp, prop: string): string => {
+      const blockMatch = selectorRe.exec(css);
+      assert.ok(blockMatch, `Missing CSS block matching ${selectorRe}`);
+      const propMatch = new RegExp(`(?:^|[;\\s])${prop}\\s*:\\s*([^;]+);`, 'i').exec(blockMatch[1]!);
+      assert.ok(propMatch, `Missing property ${prop} in ${selectorRe}`);
+      return propMatch[1]!.trim();
+    };
+
+    const css = fs.readFileSync(path.resolve(__dirname, '../../../src/renderer/standalone.css'), 'utf8');
+    const popoverBg: Rgb = [19, 27, 41]; // #131b29
+    const topbarTopBg: Rgb = [16, 22, 34]; // #101622
+    const triggerBg = composite('rgba(255, 255, 255, 0.05)', topbarTopBg);
+    const footerBg = composite('rgba(8, 12, 20, 0.52)', popoverBg);
+    const searchBg = composite('rgba(255, 255, 255, 0.035)', popoverBg);
+    const modalBg: Rgb = [18, 26, 39]; // #121a27
+
+    const textChecks: Array<{ name: string; selectorRe: RegExp; bg: Rgb; prop?: string }> = [
+      { name: '.project-select-path-hint', selectorRe: /\.project-select-path-hint\s*\{([^}]+)\}/, bg: topbarTopBg },
+      { name: '.project-select-footer', selectorRe: /\.project-select-footer\s*\{([^}]+)\}/, bg: footerBg },
+      { name: '.terminal-tab-search-icon', selectorRe: /\.terminal-tab-search-icon\s*\{([^}]+)\}/, bg: searchBg },
+      { name: '.terminal-tab-search-input::placeholder', selectorRe: /\.terminal-tab-search-input::placeholder\s*\{([^}]+)\}/, bg: searchBg },
+      { name: '.terminal-tab-search-empty', selectorRe: /\.terminal-tab-search-empty\s*\{([^}]+)\}/, bg: popoverBg },
+      { name: '.project-open-row-path', selectorRe: /\.project-open-row-path\s*\{([^}]+)\}/, bg: modalBg },
+    ];
+    for (const item of textChecks) {
+      const color = ruleProp(css, item.selectorRe, 'color');
+      const ratio = contrastRatio(composite(color, item.bg), item.bg);
+      assert.ok(ratio >= 4.5, `${item.name} color ${color} contrast ${ratio.toFixed(2)} must be >= 4.5`);
+    }
+
+    const categoryLabelColor = ruleProp(css, /\.terminal-tab-category-label\s*\{([^}]+)\}/, 'color');
+    const staleOpacity = Number(ruleProp(css, /\.terminal-tab-category-header\.is-project-stale\s*\{([^}]+)\}/, 'opacity'));
+    const staleRatio = contrastRatio(composite(categoryLabelColor, popoverBg, staleOpacity), popoverBg);
+    assert.ok(staleRatio >= 4.5, `.terminal-tab-category-header.is-project-stale contrast ${staleRatio.toFixed(2)} must be >= 4.5`);
+
+    const dotChecks: Array<{ name: string; selectorRe: RegExp; bg: Rgb }> = [
+      { name: '.project-select-dot', selectorRe: /\.project-select-dot\s*\{([^}]+)\}/, bg: triggerBg },
+      { name: '.project-web-live-dot', selectorRe: /\.project-web-live-dot\s*\{([^}]+)\}/, bg: popoverBg },
+      { name: '.project-workspace-live-dot', selectorRe: /\.project-workspace-live-dot\s*\{([^}]+)\}/, bg: popoverBg },
+    ];
+    for (const dot of dotChecks) {
+      const bgProp = ruleProp(css, dot.selectorRe, 'background');
+      const ratio = contrastRatio(composite(bgProp, dot.bg), dot.bg);
+      assert.ok(ratio >= 3.0, `${dot.name} background ${bgProp} contrast ${ratio.toFixed(2)} must be >= 3.0`);
+    }
+  });
 });
