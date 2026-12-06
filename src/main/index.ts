@@ -4100,6 +4100,13 @@ async function handleProjectWeb(event: unknown, request: unknown): Promise<Proje
   try {
     if (op === 'state') {
       if (!dockStorePruned) { dockStorePruned = true; dockStore().prune(isKnownProjectId); }
+    } else if (op === 'overlay') {
+      const active = 'active' in request && request.active === true;
+      manager.setManagerOverlayActive(active);
+      if (active && manager.window.isFocused() && manager.sidebarView && !manager.sidebarView.webContents.isDestroyed()) {
+        manager.sidebarView.webContents.focus();
+      }
+      return { projects: {} };
     } else if (op === 'rect') {
       // Synchronous and cheap (fires while the window is dragged): it only moves a slot that is
       // already docked and still wanted, and never creates a window.
@@ -4118,6 +4125,7 @@ async function handleProjectWeb(event: unknown, request: unknown): Promise<Proje
         for (const other of liveProjectShells()) if (other !== shell && other.docked) other.undock();
         if (!shell.docked && shell.window.isVisible()) shell.window.hide();
         if (!shell.dockInto(manager, rect)) return;
+        manager.setManagerOverlayActive(false);
         if (pendingWebSelect === projectId) pendingWebSelect = undefined;
         updateOpenWindowLedger('open', (filePath) => markWindowOpen(filePath, ownerKey(owner)));
         // The person just chose this tab: keys go to its page, not to the terminal that had focus.
@@ -4126,6 +4134,7 @@ async function handleProjectWeb(event: unknown, request: unknown): Promise<Proje
     } else if ((op === 'hide' || op === 'detach') && projectId) {
       dockIntent.clear(projectId);
       if (pendingWebSelect === projectId) pendingWebSelect = undefined;
+      manager.setManagerOverlayActive(false);
       const shell = liveShellFor(ownerKey({ kind: 'project', projectId }));
       const wasDocked = Boolean(shell?.docked);
       shell?.undock();

@@ -5,13 +5,8 @@
   color: #dbe7f5;
 }
 
-*, *::before, *::after {
+*, *::before, *::after, :focus, :focus-visible, :focus-within {
   outline: none;
-}
-
-:focus-visible {
-  outline: 2px solid #58a6ff;
-  outline-offset: 1px;
 }
 
 body.af-quiet *,
@@ -62,35 +57,51 @@ html, body {
   height: 100%;
   min-height: 0;
   min-width: 0;
-  padding: 8px 12px;
+  padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 0;
   position: relative;
   overflow: hidden;
   box-sizing: border-box;
 }
 
-header {
+html.is-web-overlay,
+html.is-web-overlay body,
+html.is-web-overlay .standalone {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
+header,
+.project-topbar {
+  height: 38px;
+  flex: 0 0 38px;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
-  padding: 2px 0 8px;
+  justify-content: flex-start;
+  gap: 10px;
+  padding: 0 10px;
+  background: linear-gradient(180deg, #101622 0%, #0c111a 100%);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   flex-shrink: 0;
+  position: relative;
+  z-index: 20;
 }
 
 .heading {
-  min-height: 28px;
+  min-height: 0;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 8px;
+  flex: 0 0 auto;
 }
 
 .brand-wordmark {
-  font-size: 21px;
+  font-size: 13.5px;
   font-weight: 900;
-  letter-spacing: .14em;
+  letter-spacing: 0.14em;
   line-height: 1;
   color: #fff;
   background: linear-gradient(100deg, #f5fdff 0%, #72e6ff 28%, #4b9dff 58%, #b85cff 86%, #f1a4ff 100%);
@@ -103,6 +114,8 @@ header {
   display: flex;
   align-items: center;
   gap: 6px;
+  margin-left: auto;
+  flex-shrink: 0;
 }
 
 button {
@@ -115,18 +128,19 @@ button {
   height: 26px;
   padding: 0;
   border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.09);
   background: rgba(255, 255, 255, 0.04);
   color: #94a3b8;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition: all 0.15s ease;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
-.icon-button:hover {
+.icon-button:hover,
+.icon-button:focus-visible {
   background: rgba(255, 255, 255, 0.1);
-  border-color: rgba(255, 255, 255, 0.2);
+  border-color: rgba(56, 189, 248, 0.55);
   color: #f1f5f9;
 }
 
@@ -143,35 +157,177 @@ button {
 }
 
 .brand-subtext {
-  font-size: 9.5px;
-  font-weight: 700;
-  color: #38bdf8;
-  letter-spacing: 0.12em;
-  line-height: 1;
-  opacity: 0.9;
-  text-transform: uppercase;
+  display: none;
 }
 
 .brand-version {
-  font: 500 10px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font: 500 10.5px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   color: #8b9bb0;
   letter-spacing: 0.02em;
   white-space: nowrap;
   user-select: text;
-  align-self: flex-end;
-  padding-bottom: 1px;
+  padding: 3px 7px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.07);
 }
 
 .brand-version[hidden] {
   display: none;
 }
 
-/* SIDEBAR + WEB HUB GRID LAYOUT */
-.controls {
+.brand-version .bv-sha,
+.brand-version .bv-sep {
+  display: none;
+}
+
+.topbar-divider {
+  width: 1px;
+  height: 18px;
+  background: rgba(255, 255, 255, 0.1);
+  flex-shrink: 0;
+}
+
+/* PROJECT SELECT TRIGGER (TOP BAR) */
+.project-select-wrap {
+  position: relative;
   display: flex;
-  width: 100%;
+  align-items: center;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.project-select-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 27px;
+  min-width: 196px;
+  max-width: 340px;
+  padding: 0 9px 0 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: rgba(255, 255, 255, 0.05);
+  color: #e2e8f0;
+  font-size: 12.5px;
+  font-weight: 600;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.project-select-trigger:hover,
+.project-select-trigger:focus-visible {
+  background: rgba(56, 189, 248, 0.11);
+  border-color: rgba(56, 189, 248, 0.5);
+  color: #f8fafc;
+}
+
+.project-select-trigger[aria-expanded="true"] {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: #38bdf8;
+  color: #f8fafc;
+}
+
+.project-select-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background: rgba(148, 163, 184, 0.45);
+}
+
+.project-select-dot.is-live {
+  background: #34d399;
+  box-shadow: 0 0 6px rgba(52, 211, 153, 0.75);
+}
+
+.project-select-dot.is-stale {
+  background: #f59e0b;
+}
+
+.project-select-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+
+.project-select-count {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.project-select-count[hidden] {
+  display: none;
+}
+
+.project-select-chevron {
+  flex: 0 0 auto;
+  color: #94a3b8;
+  transition: transform 0.15s ease, color 0.15s ease;
+}
+
+.project-select-trigger[aria-expanded="true"] .project-select-chevron {
+  transform: rotate(180deg);
+  color: #7dd3fc;
+}
+
+.project-select-path-hint {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 500 11px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: #64748b;
+  user-select: text;
+}
+
+.project-select-path-hint[hidden] {
+  display: none;
+}
+
+.project-select-backdrop {
+  position: fixed;
+  inset: 38px 0 0 0;
+  z-index: 15;
+  background: rgba(2, 6, 23, 0.22);
+}
+
+.project-select-backdrop[hidden] {
+  display: none;
+}
+
+/* PROJECT SELECT DROPDOWN POPOVER + FULL-WIDTH BROWSER SLOT */
+.controls,
+.project-select-popover {
+  display: none;
   min-width: 0;
   flex-shrink: 0;
+}
+
+.controls.is-open,
+.project-select-popover.is-open {
+  display: flex;
+  flex-direction: column;
+  position: fixed;
+  top: 42px;
+  left: 10px;
+  width: min(348px, calc(100vw - 16px));
+  max-height: min(460px, calc(100vh - 54px));
+  z-index: 99990;
+  background: #131b29;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  border-radius: 10px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.65), 0 4px 12px rgba(0, 0, 0, 0.35);
+  overflow: hidden;
 }
 
 .terminal-tabs {
@@ -181,16 +337,17 @@ button {
   gap: 2px;
   width: 100%;
   min-width: 0;
-  height: 100%;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
   scrollbar-width: thin;
-  scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
-  padding-bottom: 4px;
+  scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
+  padding: 0 8px 8px;
 }
 
 .terminal-tabs::-webkit-scrollbar {
-  width: 4px;
+  width: 5px;
 }
 
 .terminal-tabs::-webkit-scrollbar-track {
@@ -198,59 +355,36 @@ button {
 }
 
 .terminal-tabs::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.14);
   border-radius: 3px;
 }
 
+.project-select-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  background: rgba(8, 12, 20, 0.52);
+  font-size: 10.5px;
+  color: #64748b;
+  flex-shrink: 0;
+}
+
 .standalone.tabs-sidebar {
-  display: grid;
-  grid-template-columns: minmax(0, min(var(--term-sidebar-w, 220px), max(45%, calc(100% - 205px)))) 13px minmax(0, 1fr);
-  grid-template-rows: auto auto minmax(0, 1fr);
-  gap: 8px 0;
-}
-
-.standalone.tabs-sidebar > header {
-  grid-column: 1 / -1;
-  grid-row: 1;
-}
-
-.standalone.tabs-sidebar > .controls {
-  grid-column: 1;
-  grid-row: 2 / span 2;
-  min-height: 0;
-  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  gap: 0;
 }
 
 .tabs-sidebar-resizer {
-  display: block;
-  grid-column: 2;
-  grid-row: 2 / span 2;
-  cursor: col-resize;
-  position: relative;
-}
-
-.tabs-sidebar-resizer::after {
-  content: '';
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 6px;
-  width: 1px;
-  background: rgba(255, 255, 255, 0.08);
-  transition: background 0.15s ease;
-}
-
-.tabs-sidebar-resizer:hover::after,
-.tabs-sidebar-resizer.is-dragging::after {
-  background: #38bdf8;
-  width: 2px;
-  left: 5px;
+  display: none;
 }
 
 .standalone.tabs-sidebar > .terminal-tab-strip {
   display: flex;
-  grid-column: 3;
-  grid-row: 2;
   align-items: center;
   flex-wrap: nowrap;
   gap: 6px;
@@ -260,89 +394,18 @@ button {
   overflow-y: hidden;
   scrollbar-width: thin;
   scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
-  padding: 0 4px 2px 8px;
+  padding: 0 8px;
 }
 
 .standalone.tabs-sidebar > #terminal {
-  grid-column: 3;
-  grid-row: 3;
+  flex: 1 1 auto;
+  width: 100%;
   min-width: 0;
   min-height: 0;
   position: relative;
-  border-radius: 8px;
+  border-radius: 0;
   background: #141a24;
-  border: 1px solid rgba(255, 255, 255, 0.06);
-}
-
-@media (min-width: 640px) {
-  .standalone.tabs-sidebar {
-    grid-template-columns: minmax(0, min(var(--term-sidebar-w, 220px), max(45%, calc(100% - 205px)))) 13px minmax(0, 1fr) auto;
-    grid-template-rows: auto minmax(0, 1fr);
-  }
-
-  .standalone.tabs-sidebar > header {
-    display: contents;
-  }
-
-  .standalone.tabs-sidebar > header > .heading {
-    grid-column: 1;
-    grid-row: 1;
-    min-width: 0;
-    min-height: 0;
-    overflow: hidden;
-    padding-left: 2px;
-    container-type: inline-size;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    align-content: center;
-    row-gap: 2px;
-  }
-
-  .standalone.tabs-sidebar > header .brand-wordmark,
-  .standalone.tabs-sidebar > header .brand-wordmark:hover {
-    font-size: clamp(14px, 17cqi, 34px);
-    letter-spacing: 0.16em;
-    filter: none;
-    transform: none;
-  }
-
-  .standalone.tabs-sidebar > header .brand-subtext {
-    display: none;
-  }
-
-  .standalone.tabs-sidebar > header .brand-version {
-    display: block;
-    min-width: 0;
-    font: 600 10.5px/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    color: #94a3b8;
-    letter-spacing: 0.02em;
-    padding-bottom: 1px;
-  }
-
-  .standalone.tabs-sidebar > header .brand-version .bv-sha,
-  .standalone.tabs-sidebar > header .brand-version .bv-sep {
-    display: none;
-  }
-
-  .standalone.tabs-sidebar > header > .header-actions {
-    grid-column: 4;
-    grid-row: 1;
-    padding-left: 8px;
-  }
-
-  .standalone.tabs-sidebar > .controls,
-  .standalone.tabs-sidebar > .tabs-sidebar-resizer {
-    grid-row: 2;
-  }
-
-  .standalone.tabs-sidebar > .terminal-tab-strip {
-    grid-row: 1;
-  }
-
-  .standalone.tabs-sidebar > #terminal {
-    grid-column: 3 / -1;
-    grid-row: 2;
-  }
+  border: none;
 }
 
 /* WEB TAB STRIP & DOCK SLOT */
@@ -390,7 +453,7 @@ button {
 
 /* The strip's only content was the "🌐 Web N" pill, which repeats the browser's own tab strip,
    so the strip itself is not drawn. It stays in the DOM for the renderer and its tests; a project
-   still opens its Web tab from the sidebar's "+ Web tab" action. */
+   still opens its Web tab from the project select control. */
 #terminalTabStrip {
   display: none !important;
 }
@@ -400,54 +463,14 @@ button {
 }
 
 /* Chromium-first Web mode: the animation toggle and fullscreen icons stay terminal-only; the
-   restart control is shared with the browser window. */
-/* Web mode keeps exactly one header control — the owner's restart/reset button — next to the
-   brand. Hiding every action here removed the only reset affordance from the browser window. */
+   restart control stays in the top bar right cluster. */
 body.is-web-shown .standalone header .header-actions > :not(#btnRestartApp) {
   display: none !important;
 }
 
-/* Chromium-first Web mode: the brand stays in the sidebar's first row, the restart control
-   stays beside it, and the browser chrome sits flush under the window title bar. The dock slot
-   now spans the header row and the native browser paints over it, so the header's right-hand
-   column is covered: the restart control moves into the sidebar's own header cell, at the end of
-   the brand row, and the wordmark gives up the room it needs so the two never overlap. */
-@media (min-width: 640px) {
-  body.is-web-shown .standalone.tabs-sidebar > #terminal {
-    grid-row: 1 / span 2;
-  }
-
-  body.is-web-shown .standalone.tabs-sidebar > header > .header-actions {
-    grid-column: 1;
-    justify-self: end;
-    padding-left: 0;
-  }
-
-  body.is-web-shown .standalone.tabs-sidebar > header > .heading {
-    padding-right: 34px;
-  }
-
-  body.is-web-shown .standalone.tabs-sidebar > header .brand-version {
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-}
-
-/* Below 640px the header is a full-width first row and the tab strip's row 2 is empty in Web
-   mode, so the dock slot takes rows 2-3 (the same rows the sidebar column spans). */
-@media (max-width: 639.98px) {
-  body.is-web-shown .standalone.tabs-sidebar > #terminal {
-    grid-row: 2 / span 2;
-  }
-}
-
-body.is-web-shown .standalone.tabs-sidebar {
-  padding-top: 2px;
-  row-gap: 4px;
-}
-
 body.is-web-shown #terminal {
   visibility: hidden;
+  background: transparent;
 }
 
 .web-hub-empty-state {
@@ -462,12 +485,18 @@ body.is-web-shown #terminal {
   font-size: 13px;
 }
 
-/* SIDEBAR TOOLBAR: SEARCH + OPEN PROJECT */
+/* DROPDOWN TOOLBAR: SEARCH + OPEN PROJECT */
 .terminal-tab-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
   display: flex;
   flex-direction: column;
   gap: 5px;
-  padding: 2px 0 6px;
+  padding: 8px 0 6px;
+  margin-bottom: 2px;
+  background: #131b29;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
   flex-shrink: 0;
 }
 
@@ -564,21 +593,24 @@ body.is-web-shown #terminal {
 .terminal-tab-category-header {
   display: flex;
   align-items: center;
-  gap: 6px;
-  min-height: 28px;
-  padding: 4px 7px;
-  border-radius: 6px;
+  gap: 7px;
+  min-height: 30px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
   cursor: pointer;
   user-select: none;
-  transition: background 0.12s ease;
+  transition: background 0.12s ease, border-color 0.12s ease;
 }
 
-.terminal-tab-category-header:hover {
-  background: rgba(255, 255, 255, 0.05);
+.terminal-tab-category-header:hover,
+.terminal-tab-category-header:focus-visible {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(56, 189, 248, 0.3);
 }
 
 .terminal-tab-category-header.is-strip-selected {
-  background: rgba(56, 189, 248, 0.12);
+  background: rgba(56, 189, 248, 0.14);
   box-shadow: inset 2px 0 0 #38bdf8;
 }
 
@@ -664,18 +696,21 @@ body.is-web-shown #terminal {
   display: flex;
   align-items: center;
   gap: 6px;
-  min-height: 24px;
-  padding: 3px 6px;
-  border-radius: 5px;
+  min-height: 26px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  border: 1px solid transparent;
   cursor: pointer;
   user-select: none;
   color: #94a3b8;
   font-size: 11.5px;
-  transition: background 0.12s ease, color 0.12s ease;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 
-.project-workspace-row:hover {
-  background: rgba(255, 255, 255, 0.05);
+.project-workspace-row:hover,
+.project-workspace-row:focus-visible {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(56, 189, 248, 0.3);
   color: #e2e8f0;
 }
 
@@ -973,31 +1008,39 @@ body.is-web-shown #terminal {
   gap: 8px;
 }
 
-@media (max-width: 420px) {
-  header {
-    flex-wrap: wrap;
-    row-gap: 6px;
-  }
-  .header-actions {
-    margin-left: auto;
-    gap: 4px;
-  }
-  .standalone.tabs-sidebar > .controls {
-    min-width: 0;
-  }
-  .tabs-sidebar-resizer {
-    width: 3px;
+@media (max-width: 960px) {
+  .project-select-path-hint {
+    display: none;
   }
 }
 
-@media (max-width: 340px) {
-  .brand-wordmark {
-    font-size: 15px;
-    letter-spacing: .08em;
+@media (max-width: 639.98px) {
+  .standalone.tabs-sidebar > header .brand-version,
+  .topbar-divider {
+    display: none;
   }
-  .brand-subtext {
-    font-size: 9px;
-    padding: 1px 4px;
+  .project-select-wrap {
+    flex: 1 1 auto;
+  }
+  .project-select-trigger {
+    width: 100%;
+    min-width: 120px;
+    max-width: none;
+  }
+}
+
+@media (max-width: 420px) {
+  .standalone > header,
+  .project-topbar {
+    gap: 6px;
+    padding: 0 8px;
+  }
+  .header-actions {
+    gap: 4px;
+  }
+  .brand-wordmark {
+    font-size: 12px;
+    letter-spacing: 0.08em;
   }
   .icon-button {
     width: 24px;

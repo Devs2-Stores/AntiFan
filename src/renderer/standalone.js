@@ -5,6 +5,26 @@ const tabStripEl = document.getElementById('terminalTabStrip');
 const standaloneRoot = document.querySelector('.standalone');
 const tabsSidebarResizer = document.getElementById('tabsSidebarResizer');
 const toggleAnimationsBtn = document.getElementById('btnToggleAnimations');
+const projectSelectTrigger = document.getElementById('projectSelectTrigger');
+const projectSelectDot = document.getElementById('projectSelectDot');
+const projectSelectLabel = document.getElementById('projectSelectLabel');
+const projectSelectCount = document.getElementById('projectSelectCount');
+const projectSelectPathHint = document.getElementById('projectSelectPathHint');
+const projectTriggerColorInput = document.getElementById('projectTriggerColorInput');
+const projectSelectPopover = document.getElementById('projectSelectPopover') || document.querySelector('.controls');
+const projectSelectBackdrop = document.getElementById('projectSelectBackdrop');
+let projectSelectOpen = false;
+let colorPickerPending = false;
+let colorPickerPendingTimer = null;
+
+function markColorPickerPending() {
+  colorPickerPending = true;
+  clearTimeout(colorPickerPendingTimer);
+  colorPickerPendingTimer = setTimeout(() => {
+    colorPickerPending = false;
+    colorPickerPendingTimer = null;
+  }, 2500);
+}
 
 /** Project whose Web tab is selected and docked. */
 let stripSelectedGroupKey = '';
@@ -551,9 +571,16 @@ if (tabsEl) {
     flushPendingPromotion();
   });
 }
+window.addEventListener('focus', () => {
+  colorPickerPending = false;
+});
 window.addEventListener('blur', () => {
   sidebarPointerInside = false;
   flushPendingPromotion();
+  if (!colorPickerPending) {
+    hideProjectHeaderMenu();
+    if (projectSelectOpen) closeProjectSelect();
+  }
 });
 window.addEventListener('pointerup', () => { setTimeout(flushPendingPromotion, 0); });
 
@@ -1092,8 +1119,20 @@ tabSearchInput.addEventListener('input', () => {
 tabSearchInput.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     e.preventDefault();
-    setTabSearchQuery('');
-    tabSearchInput.blur();
+    e.stopPropagation();
+    if (tabSearchQuery) {
+      setTabSearchQuery('');
+    } else if (projectSelectOpen) {
+      closeProjectSelect({ restoreFocus: true });
+    } else {
+      tabSearchInput.blur();
+    }
+  } else if (e.key === 'ArrowDown' && projectSelectOpen && tabsEl) {
+    const firstItem = tabsEl.querySelector('.terminal-tab-category-header, .project-workspace-row');
+    if (firstItem && typeof firstItem.focus === 'function') {
+      e.preventDefault();
+      firstItem.focus();
+    }
   } else if (e.key === 'Enter' && tabSearchActive && tabsEl) {
     e.preventDefault();
     const first = tabsEl.querySelector('.terminal-tab-category-header[data-project-id]');
@@ -1103,6 +1142,139 @@ tabSearchInput.addEventListener('keydown', (e) => {
       tabSearchInput.blur();
     }
   }
+});
+
+if (tabsEl) {
+  tabsEl.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (projectHeaderMenuEl && projectHeaderMenuEl.style.display !== 'none') {
+        e.preventDefault();
+        e.stopPropagation();
+        hideProjectHeaderMenu();
+        return;
+      }
+      if (projectSelectOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeProjectSelect({ restoreFocus: true });
+      }
+      return;
+    }
+    if (e.altKey || (e.key !== 'ArrowDown' && e.key !== 'ArrowUp')) return;
+    if (e.target === tabSearchInput) return;
+    const items = Array.from(tabsEl.querySelectorAll('.terminal-tab-category-header, .project-workspace-row'));
+    const idx = items.indexOf(e.target);
+    if (idx === -1) return;
+    e.preventDefault();
+    if (e.key === 'ArrowDown') {
+      const next = items[idx + 1];
+      if (next && typeof next.focus === 'function') next.focus();
+    } else if (idx === 0) {
+      try { tabSearchInput.focus(); } catch {}
+    } else {
+      const prev = items[idx - 1];
+      if (prev && typeof prev.focus === 'function') prev.focus();
+    }
+  });
+}
+
+function positionProjectSelectPopover() {
+  if (!projectSelectPopover || !projectSelectTrigger || typeof projectSelectTrigger.getBoundingClientRect !== 'function') return;
+  const rect = projectSelectTrigger.getBoundingClientRect();
+  if (!rect || !Number.isFinite(rect.left) || !Number.isFinite(rect.bottom) || rect.width <= 0) return;
+  const winW = typeof window.innerWidth === 'number' && window.innerWidth > 0 ? window.innerWidth : 1280;
+  const popoverW = Math.min(348, Math.max(220, winW - 16));
+  const left = Math.max(8, Math.min(Math.round(rect.left), winW - popoverW - 8));
+  const top = Math.max(40, Math.round(rect.bottom + 5));
+  projectSelectPopover.style.left = `${left}px`;
+  projectSelectPopover.style.top = `${top}px`;
+}
+
+function openProjectSelect(options) {
+  if (projectSelectOpen) return;
+  projectSelectOpen = true;
+  if (projectSelectPopover) {
+    projectSelectPopover.classList.add('is-open');
+    positionProjectSelectPopover();
+  }
+  if (projectSelectBackdrop) projectSelectBackdrop.hidden = false;
+  if (projectSelectTrigger) projectSelectTrigger.setAttribute('aria-expanded', 'true');
+  syncWebOverlay();
+  if (!options || options.focusSearch !== false) {
+    try { tabSearchInput?.focus?.(); } catch {}
+  }
+}
+
+function closeProjectSelect(options) {
+  const clearSearch = Boolean(options && options.clearSearch);
+  const restoreFocus = Boolean(options && options.restoreFocus);
+  const wasOpen = projectSelectOpen;
+  projectSelectOpen = false;
+  if (projectSelectPopover) projectSelectPopover.classList.remove('is-open');
+  if (projectSelectBackdrop) projectSelectBackdrop.hidden = true;
+  if (projectSelectTrigger) projectSelectTrigger.setAttribute('aria-expanded', 'false');
+  hideProjectHeaderMenu();
+  if (clearSearch && tabSearchQuery) setTabSearchQuery('');
+  if (wasOpen) syncWebOverlay();
+  if (restoreFocus) {
+    try { projectSelectTrigger?.focus?.(); } catch {}
+  }
+}
+
+function toggleProjectSelect() {
+  if (projectSelectOpen) closeProjectSelect({ restoreFocus: true });
+  else openProjectSelect({ focusSearch: true });
+}
+
+projectSelectTrigger?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  hideProjectHeaderMenu();
+  toggleProjectSelect();
+});
+
+projectSelectTrigger?.addEventListener('keydown', (e) => {
+  if (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    if (!projectSelectOpen) openProjectSelect({ focusSearch: true });
+    else if (e.key === 'ArrowDown' && tabsEl) {
+      const firstItem = tabsEl.querySelector('.terminal-tab-category-header, .project-workspace-row');
+      if (firstItem && typeof firstItem.focus === 'function') firstItem.focus();
+      else try { tabSearchInput.focus(); } catch {}
+    } else {
+      closeProjectSelect({ restoreFocus: true });
+    }
+  } else if (e.key === 'Escape' && projectSelectOpen) {
+    e.preventDefault();
+    closeProjectSelect({ restoreFocus: true });
+  }
+});
+
+projectSelectTrigger?.addEventListener('contextmenu', (e) => {
+  const pid = projectSelectTrigger.getAttribute('data-project-id') || '';
+  if (!pid) return;
+  showProjectHeaderMenu(e, projectSelectTrigger, pid);
+});
+
+projectTriggerColorInput?.addEventListener('change', () => {
+  colorPickerPending = false;
+  const pid = projectTriggerColorInput.getAttribute('data-project-id') || '';
+  if (pid) void writeProjectAppearance(pid, { color: projectTriggerColorInput.value });
+});
+
+projectSelectBackdrop?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  hideProjectHeaderMenu();
+  closeProjectSelect({ restoreFocus: true });
+});
+
+document.addEventListener('click', (e) => {
+  if (!projectSelectOpen || colorPickerPending) return;
+  const t = e && e.target;
+  if (t && projectSelectPopover && typeof projectSelectPopover.contains === 'function' && projectSelectPopover.contains(t)) return;
+  if (t && projectSelectTrigger && typeof projectSelectTrigger.contains === 'function' && projectSelectTrigger.contains(t)) return;
+  if (t && projectHeaderMenuEl && typeof projectHeaderMenuEl.contains === 'function' && projectHeaderMenuEl.contains(t)) return;
+  if (t && projectOpenOverlay && typeof projectOpenOverlay.contains === 'function' && projectOpenOverlay.contains(t)) return;
+  closeProjectSelect();
 });
 
 // ---------------------------------------------------------------------------
@@ -1122,10 +1294,12 @@ function openWebTabForProject(projectId) {
   if (!projectId) return;
   if (api && typeof api.projectWeb === 'function') {
     selectWebForProject(projectId);
+    if (projectSelectOpen) closeProjectSelect({ clearSearch: true });
     return;
   }
   if (api && typeof api.openProject === 'function') {
     void openProjectWindow(projectId);
+    if (projectSelectOpen) closeProjectSelect({ clearSearch: true });
   }
 }
 
@@ -1137,14 +1311,17 @@ function openWebTabForWorkspace(parentProjectId, ws) {
   const targetProjectId = ws.projectId || parentProjectId;
   if (api && typeof api.projectWeb === 'function' && targetProjectId) {
     selectWebForWorkspace(parentProjectId, ws);
+    if (projectSelectOpen) closeProjectSelect({ clearSearch: true });
     return;
   }
   if (ws.rootPath && api && typeof api.openProjectFromFolder === 'function') {
     void Promise.resolve(api.openProjectFromFolder(ws.rootPath)).catch(() => {});
+    if (projectSelectOpen) closeProjectSelect({ clearSearch: true });
     return;
   }
   if (targetProjectId && api && typeof api.openProject === 'function') {
     void openProjectWindow(targetProjectId);
+    if (projectSelectOpen) closeProjectSelect({ clearSearch: true });
   }
 }
 
@@ -1293,6 +1470,7 @@ function ensureCategoryHeader(group) {
     projectColor.setAttribute('aria-label', 'Màu dự án');
     projectColor.addEventListener('click', (e) => e.stopPropagation());
     projectColor.addEventListener('change', () => {
+      colorPickerPending = false;
       const projectId = header.getAttribute('data-project-id') || '';
       if (projectId) void writeProjectAppearance(projectId, { color: projectColor.value });
     });
@@ -1445,12 +1623,13 @@ let projectHeaderMenuEl = null;
 
 function hideProjectHeaderMenu() {
   if (projectHeaderMenuEl) projectHeaderMenuEl.style.display = 'none';
+  syncWebOverlay();
 }
 
-function showProjectHeaderMenu(e, header) {
+function showProjectHeaderMenu(e, header, explicitProjectId) {
   e.preventDefault();
   e.stopPropagation();
-  const projectId = header.getAttribute('data-project-id') || '';
+  const projectId = explicitProjectId || (header && header.getAttribute ? header.getAttribute('data-project-id') : '') || '';
   if (!projectId) return;
 
   const webCount = webTabCountOf(projectId);
@@ -1459,8 +1638,26 @@ function showProjectHeaderMenu(e, header) {
     items.push({ info: true, label: `${webCount} tab Web` }, { divider: true });
   }
   items.push({ label: 'Mở Web tab', run: () => openWebTabForProject(projectId) });
-  const colorInput = header.querySelector('[data-role="project-color"]');
-  if (colorInput) items.push({ label: 'Đổi màu dự án…', run: () => colorInput.click() });
+  const headerColorInput = header && header !== projectSelectTrigger && typeof header.querySelector === 'function'
+    ? header.querySelector('[data-role="project-color"]')
+    : null;
+  const colorTarget = (headerColorInput && (projectSelectOpen || !projectTriggerColorInput))
+    ? headerColorInput
+    : projectTriggerColorInput;
+  if (colorTarget) {
+    items.push({
+      label: 'Đổi màu dự án…',
+      run: () => {
+        markColorPickerPending();
+        if (colorTarget === projectTriggerColorInput) {
+          const currentColor = (projectAppearance.get(projectId) || {}).color || '#64748b';
+          projectTriggerColorInput.setAttribute('data-project-id', projectId);
+          projectTriggerColorInput.value = currentColor;
+        }
+        colorTarget.click();
+      },
+    });
+  }
   if (isSharedManagerShell() && typeof api?.openProject === 'function') {
     items.push({ label: 'Mở dự án này', run: () => openProjectWindow(projectId) });
   }
@@ -1480,7 +1677,6 @@ function showProjectHeaderMenu(e, header) {
       if (projectHeaderMenuEl && !projectHeaderMenuEl.contains(ev.target)) hideProjectHeaderMenu();
     });
     document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') hideProjectHeaderMenu(); });
-    window.addEventListener('blur', hideProjectHeaderMenu);
   }
   const menu = projectHeaderMenuEl;
   while (menu.firstChild) menu.removeChild(menu.firstChild);
@@ -1508,10 +1704,18 @@ function showProjectHeaderMenu(e, header) {
     menu.appendChild(row);
   }
   menu.style.display = 'flex';
-  const x = Math.min(e.clientX, window.innerWidth - menu.offsetWidth - 10);
-  const y = Math.min(e.clientY, window.innerHeight - menu.offsetHeight - 10);
+  const winW = typeof window.innerWidth === 'number' && window.innerWidth > 0 ? window.innerWidth : 1280;
+  const winH = typeof window.innerHeight === 'number' && window.innerHeight > 0 ? window.innerHeight : 800;
+  const triggerRect = typeof e.clientX === 'number' && typeof e.clientY === 'number'
+    ? null
+    : (header && typeof header.getBoundingClientRect === 'function' ? header.getBoundingClientRect() : null);
+  const clientX = typeof e.clientX === 'number' ? e.clientX : (triggerRect ? triggerRect.left : 20);
+  const clientY = typeof e.clientY === 'number' ? e.clientY : (triggerRect ? triggerRect.bottom + 4 : 42);
+  const x = Math.min(clientX, winW - (menu.offsetWidth || 200) - 10);
+  const y = Math.min(clientY, winH - (menu.offsetHeight || 160) - 10);
   menu.style.left = `${Math.max(10, x)}px`;
   menu.style.top = `${Math.max(10, y)}px`;
+  syncWebOverlay();
 }
 
 // ---------------------------------------------------------------------------
@@ -1625,9 +1829,83 @@ function updateEmptyStateDisplay(hasShownWeb) {
     emptyEl = document.createElement('div');
     emptyEl.id = 'webHubEmptyState';
     emptyEl.className = 'web-hub-empty-state';
-    emptyEl.textContent = 'Chọn một dự án ở thanh bên để mở Web Hub.';
+    emptyEl.textContent = 'Chọn một dự án ở ô chọn phía trên để mở Web Hub.';
     container.appendChild(emptyEl);
   }
+}
+
+function updateProjectSelectTrigger(groups, activeGroup) {
+  if (!projectSelectTrigger) return;
+  const projectId = activeGroup && typeof activeGroup.projectId === 'string' ? activeGroup.projectId : '';
+  const activeWs = projectId && webSelectedWorkspace && webSelectedWorkspace.parentProjectId === projectId
+    ? webSelectedWorkspace
+    : null;
+  const activeProjectId = (activeWs && activeWs.projectId) || projectId;
+
+  if (!activeGroup || !projectId) {
+    const emptyLabel = Array.isArray(groups) && groups.length > 0 ? 'Chọn dự án…' : 'Chưa có dự án';
+    if (projectSelectLabel) {
+      projectSelectLabel.textContent = emptyLabel;
+      projectSelectLabel.style.color = '';
+    }
+    if (projectSelectDot) {
+      projectSelectDot.classList.remove('is-live', 'is-stale');
+    }
+    if (projectSelectCount) {
+      projectSelectCount.textContent = '';
+      projectSelectCount.hidden = true;
+    }
+    if (projectSelectPathHint) {
+      projectSelectPathHint.textContent = '';
+      projectSelectPathHint.hidden = true;
+      projectSelectPathHint.removeAttribute('title');
+    }
+    projectSelectTrigger.removeAttribute('data-project-id');
+    projectSelectTrigger.title = 'Chọn dự án hoặc tìm nhanh (chuột phải để tuỳ chọn)';
+    return;
+  }
+
+  const baseName = typeof activeGroup.displayLabel === 'string' && activeGroup.displayLabel
+    ? activeGroup.displayLabel
+    : (activeGroup.label || projectId);
+  const displayName = activeWs && activeWs.label ? `${baseName} / ${activeWs.label}` : baseName;
+  const tabCount = activeWs ? workspaceWebTabCount(activeWs) : webTabCountOf(projectId);
+  const live = activeWs ? isWorkspaceLive(activeWs) : isGroupEntryLive(activeGroup);
+  const status = projectStatus.get(projectId) || '';
+  const pathText = (activeWs && activeWs.rootPath) || activeGroup.folderPath || activeGroup.hint || '';
+
+  if (projectSelectLabel) {
+    projectSelectLabel.textContent = displayName;
+    projectSelectLabel.style.color = activeGroup.color || '';
+  }
+  if (projectSelectDot) {
+    projectSelectDot.classList.toggle('is-live', live);
+    projectSelectDot.classList.toggle('is-stale', !live && status === 'STALE');
+  }
+  if (projectSelectCount) {
+    if (tabCount > 0) {
+      projectSelectCount.textContent = String(tabCount);
+      projectSelectCount.hidden = false;
+    } else {
+      projectSelectCount.textContent = '';
+      projectSelectCount.hidden = true;
+    }
+  }
+  if (projectSelectPathHint) {
+    if (pathText) {
+      projectSelectPathHint.textContent = pathText;
+      projectSelectPathHint.title = pathText;
+      projectSelectPathHint.hidden = false;
+    } else {
+      projectSelectPathHint.textContent = '';
+      projectSelectPathHint.hidden = true;
+      projectSelectPathHint.removeAttribute('title');
+    }
+  }
+  projectSelectTrigger.setAttribute('data-project-id', projectId);
+  projectSelectTrigger.title = pathText
+    ? `${displayName} — ${pathText} (nhấp để đổi dự án, chuột phải để tuỳ chọn)`
+    : `${displayName} (nhấp để đổi dự án, chuột phải để tuỳ chọn)`;
 }
 
 function renderTabs() {
@@ -1645,12 +1923,16 @@ function renderTabs() {
   const effectiveSelectedParentId = (webSelectedWorkspace && webSelectedWorkspace.parentProjectId)
     || (webSelectedProjectId && nestedProjectParentById.get(webSelectedProjectId))
     || webSelectedProjectId;
+  const triggerGroup = (stripSelectedGroupKey && groups.find((g) => g.key === stripSelectedGroupKey))
+    || (effectiveSelectedParentId && groups.find((g) => g.projectId === effectiveSelectedParentId))
+    || (stripShownGroupKey && groups.find((g) => g.key === stripShownGroupKey))
+    || null;
   const stripGroup = (stripSelectedGroupKey && visibleGroups.find((g) => g.key === stripSelectedGroupKey))
     || (effectiveSelectedParentId && visibleGroups.find((g) => g.projectId === effectiveSelectedParentId))
     || (stripShownGroupKey && visibleGroups.find((g) => g.key === stripShownGroupKey))
     || null;
 
-  stripShownGroupKey = stripGroup ? stripGroup.key : '';
+  stripShownGroupKey = triggerGroup ? triggerGroup.key : (stripGroup ? stripGroup.key : '');
   stripGroupsByKey = new Map(visibleGroups.map((g) => [g.key, g]));
 
   const liveKeys = new Set(visibleGroups.map((g) => g.key));
@@ -1687,7 +1969,8 @@ function renderTabs() {
   }
 
   reorderTabChildren(ordered);
-  renderTabStrip(stripGroup);
+  updateProjectSelectTrigger(groups, triggerGroup);
+  renderTabStrip(stripGroup || triggerGroup);
   updateEmptyStateDisplay(Boolean(webSelectedProjectId));
 }
 
@@ -1880,7 +2163,8 @@ function clearWebSelection(skipHide, skipRender) {
   webSelectedProjectId = '';
   webDockedProjectId = '';
   webSelectedWorkspace = null;
-  webOverlayHidden = false;
+  webOverlayActive = false;
+  try { document.documentElement?.classList?.remove('is-web-overlay'); } catch {}
   document.body.classList.remove('is-web-shown');
   if (docked && !skipHide && api && api.projectWeb) {
     void api.projectWeb({ op: 'hide', projectId: docked }).then(applyWebState).catch(() => {});
@@ -1888,8 +2172,8 @@ function clearWebSelection(skipHide, skipRender) {
   if (!skipRender) renderTabs();
 }
 
-let webOverlayHidden = false;
-const WEB_OVERLAY_SELECTOR = '[role="dialog"], [aria-modal="true"], [role="menu"], .tab-context-menu';
+let webOverlayActive = false;
+const WEB_OVERLAY_SELECTOR = '[role="dialog"], [aria-modal="true"], [role="menu"], .tab-context-menu, .project-select-popover.is-open';
 
 function managerOverlayOpen() {
   for (const el of document.querySelectorAll(WEB_OVERLAY_SELECTOR)) {
@@ -1899,19 +2183,25 @@ function managerOverlayOpen() {
 }
 
 function syncWebOverlay() {
-  if (!webDockedProjectId || !api || !api.projectWeb) return;
-  const open = managerOverlayOpen();
-  if (open === webOverlayHidden) return;
-  webOverlayHidden = open;
-  if (open) void api.projectWeb({ op: 'hide', projectId: webDockedProjectId }).catch(() => {});
-  else void api.projectWeb({ op: 'dock', projectId: webDockedProjectId, rect: webSlotRect() }).catch(() => {});
+  const hasOverlay = projectSelectOpen || managerOverlayOpen();
+  const shouldOverlayWeb = hasOverlay && Boolean(webDockedProjectId);
+  try {
+    document.documentElement?.classList?.toggle('is-web-overlay', shouldOverlayWeb);
+  } catch {}
+  if (!webDockedProjectId || !api || !api.projectWeb) {
+    webOverlayActive = false;
+    return;
+  }
+  if (shouldOverlayWeb === webOverlayActive) return;
+  webOverlayActive = shouldOverlayWeb;
+  void api.projectWeb({ op: 'overlay', active: shouldOverlayWeb }).catch(() => {});
 }
 
 function scheduleWebRect() {
-  if (!webDockedProjectId || webOverlayHidden || webRectFrame) return;
+  if (!webDockedProjectId || webRectFrame) return;
   webRectFrame = requestAnimationFrame(() => {
     webRectFrame = 0;
-    if (webDockedProjectId && !webOverlayHidden) {
+    if (webDockedProjectId) {
       void api?.projectWeb?.({ op: 'rect', projectId: webDockedProjectId, rect: webSlotRect() });
     }
   });
@@ -1924,7 +2214,10 @@ function wireWebDock() {
   if (typeof ResizeObserver === 'function' && container) {
     new ResizeObserver(scheduleWebRect).observe(container);
   }
-  window.addEventListener('resize', scheduleWebRect);
+  window.addEventListener('resize', () => {
+    scheduleWebRect();
+    if (projectSelectOpen) positionProjectSelectPopover();
+  });
   let overlayFrame = 0;
   if (typeof MutationObserver === 'function' && document.body) {
     new MutationObserver(() => {
@@ -1978,6 +2271,7 @@ function answerProjectOpen(choice) {
 
 function hideProjectOpenPicker() {
   if (projectOpenOverlay) projectOpenOverlay.style.display = 'none';
+  syncWebOverlay();
   projectOpenRequestId = '';
   projectOpenCandidates = [];
   projectOpenRowElements = [];
@@ -2340,6 +2634,7 @@ async function openProjectOpenPicker(payload) {
   projectOpenRowError = null;
   projectOpenReturnFocus = document.activeElement || null;
   projectOpenOverlay.style.display = 'flex';
+  syncWebOverlay();
   if (projectOpenInput) {
     projectOpenInput.value = '';
     projectOpenInput.removeAttribute('aria-activedescendant');

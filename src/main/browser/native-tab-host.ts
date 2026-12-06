@@ -82,7 +82,7 @@ import { ViewportGate } from '../tools/browser-control-port';
 import { describeRelayedFailure } from '../tools/capability-transport';
 import { tabShareGrants, ALL_PROJECTS_SHARE, type TabShareGrant } from './tab-share-grants';
 import { safeSendWebContents } from './web-contents-guard';
-import { ownerKey, ownerLabel, type ProjectWindowShell, type WindowOwner, type ChromeSurface } from './project-window-shell';
+import { computeAvailableBrowserWidth, ownerKey, ownerLabel, type ProjectWindowShell, type WindowOwner, type ChromeSurface } from './project-window-shell';
 import { installChromeIpcOnce, type IpcRoute, type IpcEvent } from './ipc-router';
 
 import { HistoryManager } from './history-manager';
@@ -6986,6 +6986,20 @@ export class NativeTabHost extends EventEmitter {
    * would present, so the pane is laid out exactly as activation lays it out (device
    * presets, split frames and all) instead of being handed an invented size.
    */
+  private resolveAvailableBrowserWidth(surfaceWidth: number): number {
+    if (typeof this.shell.getAvailableBrowserWidth === 'function') {
+      return this.shell.getAvailableBrowserWidth(surfaceWidth);
+    }
+    return computeAvailableBrowserWidth({
+      surfaceWidth,
+      terminalOnly: typeof this.shell.isTerminalOnly === 'function' ? this.shell.isTerminalOnly() : false,
+      isSidebarOpen: Boolean(this.shell.isSidebarOpen),
+      docked: Boolean(this.shell.docked),
+      lentForCapture: Boolean(this.shell.lentForCapture),
+      sidebarWidth: typeof this.shell.sidebarWidth === 'number' ? this.shell.sidebarWidth : 0,
+    });
+  }
+
   private layOutDetachedView(view: WebContentsView | null | undefined): void {
     if (!view || !view.webContents) return;
     if (!this.shell.window || (typeof this.shell.window.isDestroyed === 'function' && this.shell.window.isDestroyed()) || typeof this.shell.window.getContentBounds !== 'function') return;
@@ -6993,7 +7007,7 @@ export class NativeTabHost extends EventEmitter {
     if (!indexed) return;
     const { width, height } = this.shell.getSurfaceSize();
     if (!Number.isFinite(width) || !Number.isFinite(height) || width < 1 || height < 1) return;
-    const availableWidth = this.shell.isSidebarOpen && !this.shell.docked ? Math.max(400, width - this.shell.sidebarWidth) : width;
+    const availableWidth = this.resolveAvailableBrowserWidth(width);
     const toolbarHeight = this.getToolbarHeight();
     const availableHeight = Math.max(0, height - toolbarHeight);
     if (availableWidth < 1 || availableHeight < 1) return;
@@ -7011,7 +7025,7 @@ export class NativeTabHost extends EventEmitter {
     }
     const { width, height } = this.shell.getSurfaceSize();
     if (!Number.isFinite(width) || !Number.isFinite(height) || width < 1 || height < 1) return undefined;
-    const availableWidth = this.shell.isSidebarOpen && !this.shell.docked ? Math.max(400, width - this.shell.sidebarWidth) : width;
+    const availableWidth = this.resolveAvailableBrowserWidth(width);
     const toolbarHeight = this.getToolbarHeight();
     const availableHeight = Math.max(0, height - toolbarHeight);
     if (availableWidth < 1 || availableHeight < 1) return undefined;
@@ -12800,7 +12814,7 @@ export class NativeTabHost extends EventEmitter {
     // answer, because the method reference still exists on a destroyed window.
     if (!this.shell.window || (typeof this.shell.window.isDestroyed === 'function' && this.shell.window.isDestroyed()) || typeof this.shell.window.getContentBounds !== 'function') return;
     const { width, height } = this.shell.getSurfaceSize();
-    const availableWidth = this.shell.isSidebarOpen && !this.shell.docked ? Math.max(400, width - this.shell.sidebarWidth) : width;
+    const availableWidth = this.resolveAvailableBrowserWidth(width);
     const toolbarHeight = this.getToolbarHeight();
     const availableHeight = Math.max(0, height - toolbarHeight);
     this.applyTabDeviceEmulation(tab, availableWidth, availableHeight, toolbarHeight);
@@ -18151,7 +18165,7 @@ export class NativeTabHost extends EventEmitter {
         : undefined;
       const toolbarHeight = typeof this.getToolbarHeight === 'function' ? this.getToolbarHeight() : 40;
       const availableWidth = contentBounds
-        ? (this.shell.isSidebarOpen && !this.shell.docked ? Math.max(400, contentBounds.width - this.shell.sidebarWidth) : contentBounds.width)
+        ? this.resolveAvailableBrowserWidth(contentBounds.width)
         : 0;
       const availableHeight = contentBounds ? Math.max(0, contentBounds.height - toolbarHeight) : 0;
       if (!contentBounds || !Number.isFinite(contentBounds.width) || !Number.isFinite(contentBounds.height)

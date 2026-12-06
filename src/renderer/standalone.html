@@ -11,18 +11,46 @@
       color: #dbe7f5;
       color-scheme: dark;
     }
+    html.is-web-overlay,
+    html.is-web-overlay body {
+      background: transparent !important;
+      background-color: transparent !important;
+    }
   </style>
   <link rel="stylesheet" href="standalone.css">
   <link rel="stylesheet" href="standalone-overrides.css">
 </head>
 <body style="background-color:#11161f;">
-  <main class="standalone tabs-sidebar">
-    <header>
+  <main class="standalone tabs-sidebar project-topbar-layout">
+    <header class="project-topbar">
       <div class="heading">
         <span class="brand-wordmark" data-text="ANTIFAN">ANTIFAN</span>
         <span class="brand-subtext">WEB HUB</span>
         <span class="brand-version" id="brandVersion" hidden title="Bản đang chạy (version · thời điểm build · commit)"></span>
       </div>
+      <span class="topbar-divider" aria-hidden="true"></span>
+      <div id="projectSelectWrap" class="project-select-wrap">
+        <button
+          id="projectSelectTrigger"
+          class="project-select-trigger"
+          type="button"
+          role="combobox"
+          aria-haspopup="listbox"
+          aria-expanded="false"
+          aria-controls="projectSelectPopover"
+          aria-label="Chọn dự án"
+          title="Chọn dự án hoặc tìm nhanh (chuột phải để tuỳ chọn)"
+        >
+          <span id="projectSelectDot" class="project-select-dot" aria-hidden="true"></span>
+          <span id="projectSelectLabel" class="project-select-label">Chọn dự án…</span>
+          <span id="projectSelectCount" class="project-select-count" hidden></span>
+          <svg class="project-select-chevron" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 6l4 4 4-4"/>
+          </svg>
+        </button>
+        <input id="projectTriggerColorInput" class="terminal-tab-project-color" type="color" tabindex="-1" aria-label="Màu dự án đang chọn" title="Màu dự án" />
+      </div>
+      <span id="projectSelectPathHint" class="project-select-path-hint" hidden></span>
       <div class="header-actions">
         <!-- Restart: the owner's own force restart; Main confirms, relaunches and force-quits. -->
         <button id="btnRestartApp" class="icon-button" type="button" aria-label="Khởi động lại AntiFan (restart --force)" title="Khởi động lại AntiFan (restart --force)">
@@ -43,8 +71,13 @@
         </button>
       </div>
     </header>
-    <section class="controls">
+    <div id="projectSelectBackdrop" class="project-select-backdrop" hidden></div>
+    <section id="projectSelectPopover" class="controls project-select-popover" aria-label="Danh sách dự án">
       <div id="terminalTabs" class="terminal-tabs"></div>
+      <div class="project-select-footer">
+        <span>Kéo thả / Alt+↑↓ sắp xếp</span>
+        <span>Chuột phải để tuỳ chọn</span>
+      </div>
     </section>
     <div id="tabsSidebarResizer" class="tabs-sidebar-resizer" role="separator" aria-orientation="vertical" tabindex="0" aria-hidden="false"></div>
     <div id="terminalTabStrip" class="terminal-tab-strip" role="group" aria-label="Web Hub của dự án"></div>

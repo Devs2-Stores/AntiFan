@@ -207,6 +207,31 @@ export interface ProjectWindowShellOptions {
   show?: boolean;
 }
 
+/** Inputs deciding how much horizontal width belongs to the browser pane. */
+export interface BrowserWidthInput {
+  surfaceWidth: number;
+  terminalOnly: boolean;
+  isSidebarOpen: boolean;
+  docked: boolean;
+  lentForCapture: boolean;
+  sidebarWidth: number;
+}
+
+/**
+ * Compute the width available to browser views inside a project window or docked slot.
+ * Docked and capture-lent shells hide their own terminal sidebar so the browser takes the
+ * full surface width, and legacy persisted `sidebarWidth` values never crash or underflow.
+ */
+export function computeAvailableBrowserWidth(input: BrowserWidthInput): number {
+  if (input.terminalOnly) return 0;
+  const width = Number.isFinite(input.surfaceWidth) ? Math.max(0, input.surfaceWidth) : 0;
+  if (width === 0) return 0;
+  if (!input.isSidebarOpen || input.docked || input.lentForCapture) return width;
+  const rawSidebar = Number.isFinite(input.sidebarWidth) ? Math.max(0, input.sidebarWidth) : 0;
+  const minBrowserWidth = Math.min(400, width);
+  return Math.max(minBrowserWidth, width - rawSidebar);
+}
+
 /** Content rectangle available to tab views for a given sidebar/toolbar state. */
 export interface ShellContentGeometry {
   width: number;
@@ -302,6 +327,8 @@ export class ProjectWindowShell {
   private agentPresence: { release: () => void; lend: object; timer: NodeJS.Timeout | undefined } | null = null;
   /** Shells docked into this one's window; released before this window can go away. */
   private readonly guests = new Set<ProjectWindowShell>();
+  /** True while the shared manager is presenting an HTML dropdown/modal above docked Web Hubs. */
+  private managerOverlayActive = false;
   private dockForwarders: Array<[SurfaceEvent, () => void]> = [];
   private readonly surfaceListeners: Record<SurfaceEvent, Set<() => void>> = {
     resize: new Set(), restore: new Set(), show: new Set(), focus: new Set(), blur: new Set(),
@@ -400,6 +427,8 @@ export class ProjectWindowShell {
       this.syncRootToWindow();
     }
     this.window.on('resize', () => { this.syncRootToWindow(); if (!this.dockHost) this.emitSurfaceEvent('resize'); });
+    this.window.on('maximize', () => { this.syncRootToWindow(); if (!this.dockHost) this.emitSurfaceEvent('resize'); });
+    this.window.on('unmaximize', () => { this.syncRootToWindow(); if (!this.dockHost) this.emitSurfaceEvent('resize'); });
     this.window.on('restore', () => { this.syncRootToWindow(); if (!this.dockHost) this.emitSurfaceEvent('restore'); });
     this.window.on('show', () => { if (!this.dockHost) this.emitSurfaceEvent('show'); });
     this.window.on('focus', () => { if (!this.dockHost) this.emitSurfaceEvent('focus'); });
@@ -528,7 +557,7 @@ export class ProjectWindowShell {
           backgroundThrottling: true,
         },
       });
-      this.sidebarView.setBackgroundColor('#060a11');
+      this.sidebarView.setBackgroundColor(this.isTerminalOnly() ? '#00000000' : '#060a11');
       this.surface.addChildView(this.sidebarView);
       this.sidebarView.webContents.loadFile(resolveRendererAsset('standalone.html'));
     } catch (err) {
@@ -650,14 +679,26 @@ export class ProjectWindowShell {
    * must not be the thing that aborts the steps after it. Only destruction answers this way —
    * a live window whose measurement genuinely fails still raises.
    */
+  /** Effective horizontal browser pane width for the shell's current presentation state. */
+  public getAvailableBrowserWidth(surfaceWidth?: number): number {
+    const width = typeof surfaceWidth === 'number' ? surfaceWidth : this.getSurfaceSize().width;
+    return computeAvailableBrowserWidth({
+      surfaceWidth: width,
+      terminalOnly: this.isTerminalOnly(),
+      isSidebarOpen: this.isSidebarOpen,
+      docked: this.docked,
+      lentForCapture: this.lentForCapture,
+      sidebarWidth: this.sidebarWidth,
+    });
+  }
+
   public getContentGeometry(toolbarHeight: number): ShellContentGeometry | undefined {
     if (this.isWindowGone()) return undefined;
     const { width, height } = this.getSurfaceSize();
     if (this.isTerminalOnly()) {
       return { width, height, toolbarHeight: 0, availableWidth: 0, availableHeight: 0, sidebarActualWidth: width };
     }
-    // A docked Web Hub has the whole slot: its terminal sidebar is hidden while docked.
-    const availableWidth = this.isSidebarOpen && !this.docked ? Math.max(400, width - this.sidebarWidth) : width;
+    const availableWidth = this.getAvailableBrowserWidth(width);
     return {
       width,
       height,
@@ -708,7 +749,7 @@ export class ProjectWindowShell {
     }
 
     if (this.sidebarView) {
-      const sidebarVisible = this.isSidebarOpen && !this.docked && geometry.sidebarActualWidth > 0;
+      const sidebarVisible = this.isSidebarOpen && !this.docked && !this.lentForCapture && geometry.sidebarActualWidth > 0;
       if (sidebarVisible) {
         this.sidebarView.setBounds({ x: geometry.availableWidth, y: 0, width: geometry.sidebarActualWidth, height: geometry.height });
         this.sidebarView.setVisible?.(true);
@@ -883,6 +924,7 @@ export class ProjectWindowShell {
     const lend = { host, refs: 1, rect };
     this.lend = lend;
     host.guests.add(this);
+    this.sidebarView?.setVisible?.(false);
     this.root.setBounds(rect);
     this.emitSurfaceEvent('resize');
     this.emitSurfaceEvent('show');
@@ -953,6 +995,9 @@ export class ProjectWindowShell {
     if (!this.isWindowGone() && this.root) {
       try { this.window.contentView.addChildView(this.root); } catch (err) { console.error('[project-window-shell] lend return failed:', err); }
       this.syncRootToWindow();
+      const geom = this.getContentGeometry(0);
+      const canShowSidebar = this.isSidebarOpen && (geom ? geom.sidebarActualWidth > 0 : true);
+      this.sidebarView?.setVisible?.(canShowSidebar);
     }
     if (notify) {
       this.emitSurfaceEvent('resize');
@@ -1001,6 +1046,7 @@ export class ProjectWindowShell {
       }
       this.dockHost = host;
       host.guests.add(this);
+      host.managerOverlayActive = false;
       this.sidebarView?.setVisible(false);
       for (const name of ['show', 'restore', 'focus', 'blur'] as const) {
         const forward = (): void => this.emitSurfaceEvent(name);
@@ -1031,6 +1077,32 @@ export class ProjectWindowShell {
     }
     this.emitSurfaceEvent('resize');
     this.emitSurfaceEvent('show');
+  }
+
+  /**
+   * Toggle whether the manager's own HTML surface sits above docked Web Hubs so a
+   * dropdown/context-menu/modal can float over the Chromium viewport without undocking.
+   */
+  public setManagerOverlayActive(active: boolean): void {
+    const next = Boolean(active);
+    if (next === this.managerOverlayActive) return;
+    this.managerOverlayActive = next;
+    this.syncGuestZOrder();
+  }
+
+  private syncGuestZOrder(): void {
+    if (this.isWindowGone()) return;
+    if (this.managerOverlayActive) {
+      if (this.root) {
+        try { this.window.contentView.addChildView(this.root); } catch {}
+      }
+      return;
+    }
+    for (const guest of this.guests) {
+      if (guest.docked && guest.root) {
+        try { this.window.contentView.addChildView(guest.root); } catch {}
+      }
+    }
   }
 
   /** Forget the dock host and take the root out of its window; the root is left parentless. */

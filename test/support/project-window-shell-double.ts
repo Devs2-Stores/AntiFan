@@ -12,7 +12,7 @@
  * same numbers a real shell would produce.
  */
 import type { ChromeSurface, ProjectWindowShell, ShellContentGeometry } from '../../src/main/browser/project-window-shell';
-import { TOOLBAR_HEIGHT_COMPACT, TOOLBAR_HEIGHT_WITH_BOOKMARKS } from '../../src/main/browser/project-window-shell';
+import { computeAvailableBrowserWidth, TOOLBAR_HEIGHT_COMPACT, TOOLBAR_HEIGHT_WITH_BOOKMARKS } from '../../src/main/browser/project-window-shell';
 
 /** The chrome view surface the host reaches: bounds application and a webContents handle. */
 export interface ShellDoubleView {
@@ -72,6 +72,7 @@ export interface ShellDouble {
   retitle(title: string): void;
   sidebarWidth: number;
   getToolbarHeight(hasBookmarks: boolean, bookmarkBarVisible: boolean): number;
+  getAvailableBrowserWidth(surfaceWidth?: number): number;
   getContentGeometry(toolbarHeight: number): ShellContentGeometry | undefined;
   /** Same rule as the real shell: only an unassigned owner is the terminal-only manager window. */
   isTerminalOnly(): boolean;
@@ -165,9 +166,20 @@ export function createShellDouble(options: ShellDoubleOptions = {}): ProjectWind
     isTerminalOnly(): boolean {
       return (shell as unknown as { owner?: { kind?: string } }).owner?.kind === 'unassigned';
     },
+    getAvailableBrowserWidth(surfaceWidth?: number): number {
+      const width = typeof surfaceWidth === 'number' ? surfaceWidth : shell.getSurfaceSize().width;
+      return computeAvailableBrowserWidth({
+        surfaceWidth: width,
+        terminalOnly: shell.isTerminalOnly(),
+        isSidebarOpen: shell.isSidebarOpen,
+        docked: shell.docked,
+        lentForCapture: shell.lentForCapture,
+        sidebarWidth: shell.sidebarWidth,
+      });
+    },
     getContentGeometry(toolbarHeight: number): ShellContentGeometry {
       const bounds = window.getContentBounds();
-      const availableWidth = shell.isSidebarOpen ? Math.max(400, bounds.width - shell.sidebarWidth) : bounds.width;
+      const availableWidth = shell.isTerminalOnly() ? 0 : shell.getAvailableBrowserWidth(bounds.width);
       return {
         width: bounds.width,
         height: bounds.height,
@@ -187,7 +199,7 @@ export function createShellDouble(options: ShellDoubleOptions = {}): ProjectWind
       toolbarView.setBounds({ x: 0, y: 0, width: geometry.availableWidth, height: overlayHeight });
       if (sidebarView) {
         sidebarView.setBounds(
-          shell.isSidebarOpen && geometry.sidebarActualWidth > 0
+          shell.isSidebarOpen && !shell.docked && !shell.lentForCapture && geometry.sidebarActualWidth > 0
             ? { x: geometry.availableWidth, y: 0, width: geometry.sidebarActualWidth, height: geometry.height }
             : { x: geometry.width, y: 0, width: 0, height: 0 },
         );

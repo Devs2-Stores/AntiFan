@@ -114,6 +114,7 @@ export class FakeElement {
   public title = '';
   public value = '';
   public draggable = false;
+  public hidden = false;
   public style = new FakeStyle();
   public tabIndex = -1;
   public dataset: Record<string, string> = {};
@@ -279,7 +280,11 @@ export class FakeElement {
   }
 
   public matches(selector: string): boolean {
-    const chain = selector.replace(/:last-child/g, '').trim().split(/\s+/).filter(Boolean);
+    const alternatives = selector.split(',').map(part => part.trim()).filter(Boolean);
+    if (alternatives.length > 1) {
+      return alternatives.some(alternative => this.matches(alternative));
+    }
+    const chain = (alternatives[0] ?? '').replace(/:last-child/g, '').trim().split(/\s+/).filter(Boolean);
     if (chain.length === 0) return false;
     if (!this.matchesCompound(chain[chain.length - 1]!)) return false;
     let ancestor = this.parent;
@@ -377,7 +382,9 @@ export class FakeElement {
   }
 
   public getClientRects(): unknown[] {
-    return this.style.display === 'none' ? [] : [{}];
+    if (this.style.display === 'none' || this.hidden) return [];
+    if (this.classes.has('project-select-popover') && !this.classes.has('is-open')) return [];
+    return [{}];
   }
 
   private descendants(): FakeElement[] {
@@ -443,11 +450,45 @@ export function loadStandalone(options: {
   };
 
   const standaloneElement = new FakeElement('main');
-  standaloneElement.className = 'standalone tabs-sidebar';
+  standaloneElement.className = 'standalone tabs-sidebar project-topbar-layout';
   const headerElement = new FakeElement('header');
+  headerElement.className = 'project-topbar';
   const headingElement = new FakeElement('div');
   headingElement.className = 'heading';
   headerElement.appendChild(headingElement);
+  const projectSelectWrapElement = elementById('projectSelectWrap');
+  projectSelectWrapElement.className = 'project-select-wrap';
+  const projectSelectTriggerElement = new FakeElement('button', 'projectSelectTrigger');
+  projectSelectTriggerElement.registry = elements;
+  elements.set('projectSelectTrigger', projectSelectTriggerElement);
+  projectSelectTriggerElement.className = 'project-select-trigger';
+  projectSelectTriggerElement.setAttribute('aria-expanded', 'false');
+  const projectSelectDotElement = new FakeElement('span', 'projectSelectDot');
+  projectSelectDotElement.registry = elements;
+  elements.set('projectSelectDot', projectSelectDotElement);
+  projectSelectDotElement.className = 'project-select-dot';
+  const projectSelectLabelElement = new FakeElement('span', 'projectSelectLabel');
+  projectSelectLabelElement.registry = elements;
+  elements.set('projectSelectLabel', projectSelectLabelElement);
+  projectSelectLabelElement.className = 'project-select-label';
+  const projectSelectCountElement = new FakeElement('span', 'projectSelectCount');
+  projectSelectCountElement.registry = elements;
+  elements.set('projectSelectCount', projectSelectCountElement);
+  projectSelectCountElement.className = 'project-select-count';
+  projectSelectCountElement.hidden = true;
+  projectSelectTriggerElement.append(projectSelectDotElement, projectSelectLabelElement, projectSelectCountElement);
+  const projectTriggerColorElement = new FakeElement('input', 'projectTriggerColorInput');
+  projectTriggerColorElement.registry = elements;
+  elements.set('projectTriggerColorInput', projectTriggerColorElement);
+  projectTriggerColorElement.className = 'terminal-tab-project-color';
+  projectSelectWrapElement.append(projectSelectTriggerElement, projectTriggerColorElement);
+  headerElement.appendChild(projectSelectWrapElement);
+  const projectSelectPathHintElement = new FakeElement('span', 'projectSelectPathHint');
+  projectSelectPathHintElement.registry = elements;
+  elements.set('projectSelectPathHint', projectSelectPathHintElement);
+  projectSelectPathHintElement.className = 'project-select-path-hint';
+  projectSelectPathHintElement.hidden = true;
+  headerElement.appendChild(projectSelectPathHintElement);
   const headerActionsElement = new FakeElement('div');
   headerActionsElement.className = 'header-actions';
   headerActionsElement.appendChild(elementById('btnRestartApp'));
@@ -455,8 +496,14 @@ export function loadStandalone(options: {
   headerActionsElement.appendChild(elementById('btnFullscreenHeader'));
   headerElement.appendChild(headerActionsElement);
   standaloneElement.appendChild(headerElement);
-  const controlsElement = new FakeElement('section');
-  controlsElement.className = 'controls';
+  const projectSelectBackdropElement = elementById('projectSelectBackdrop');
+  projectSelectBackdropElement.className = 'project-select-backdrop';
+  projectSelectBackdropElement.hidden = true;
+  standaloneElement.appendChild(projectSelectBackdropElement);
+  const controlsElement = new FakeElement('section', 'projectSelectPopover');
+  controlsElement.registry = elements;
+  elements.set('projectSelectPopover', controlsElement);
+  controlsElement.className = 'controls project-select-popover';
   standaloneElement.appendChild(controlsElement);
   const tabsRootElement = elementById('terminalTabs');
   controlsElement.appendChild(tabsRootElement);
@@ -481,6 +528,7 @@ export function loadStandalone(options: {
   standaloneElement.appendChild(projectOpenOverlayElement);
 
   const documentKeydownListeners: Array<(event: KeyEventLike) => boolean | void> = [];
+  const documentClickListeners: Array<(event: KeyEventLike) => boolean | void> = [];
   const documentVisibilityListeners: Array<() => void> = [];
   let elementFromPointHit: FakeElement | null = null;
   const documentBodyElement = new FakeElement('body', 'body');
@@ -507,12 +555,16 @@ export function loadStandalone(options: {
     elementFromPoint: () => elementFromPointHit,
     addEventListener: (type: string, listener: (event: KeyEventLike) => boolean | void) => {
       if (type === 'keydown') documentKeydownListeners.push(listener);
+      else if (type === 'click') documentClickListeners.push(listener);
       else if (type === 'visibilitychange') documentVisibilityListeners.push(listener as unknown as () => void);
     },
     removeEventListener: (type: string, listener: (event: KeyEventLike) => boolean | void) => {
       if (type === 'keydown') {
         const index = documentKeydownListeners.indexOf(listener);
         if (index >= 0) documentKeydownListeners.splice(index, 1);
+      } else if (type === 'click') {
+        const index = documentClickListeners.indexOf(listener);
+        if (index >= 0) documentClickListeners.splice(index, 1);
       } else if (type === 'visibilitychange') {
         const index = documentVisibilityListeners.indexOf(listener as unknown as () => void);
         if (index >= 0) documentVisibilityListeners.splice(index, 1);
@@ -529,9 +581,12 @@ export function loadStandalone(options: {
       if (selector === '.standalone' || selector === 'main.standalone' || selector === 'main' || standaloneElement.matches(selector)) {
         return standaloneElement;
       }
-      return standaloneElement.querySelector(selector);
+      return standaloneElement.querySelector(selector) ?? documentBodyElement.querySelector(selector);
     },
-    querySelectorAll: (selector: string) => standaloneElement.querySelectorAll(selector),
+    querySelectorAll: (selector: string) => [
+      ...standaloneElement.querySelectorAll(selector),
+      ...documentBodyElement.querySelectorAll(selector),
+    ],
     readyState: 'complete',
     hidden: false,
   };

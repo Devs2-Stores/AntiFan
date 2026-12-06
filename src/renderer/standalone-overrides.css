@@ -65,6 +65,18 @@
   }
 }
 
+.project-topbar .brand-wordmark,
+.project-topbar .brand-wordmark:hover {
+  font-size: 13.5px;
+  letter-spacing: 0.14em;
+  filter: none;
+  transform: none;
+}
+
+.project-topbar .brand-subtext {
+  display: none;
+}
+
 /* Orca owns project registration now: the sidebar keeps the search field but not the
    "Mở dự án…" action, which promised a picker that no longer exists. */
 .terminal-tab-open-project {

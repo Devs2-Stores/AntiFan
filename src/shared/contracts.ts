@@ -441,6 +441,7 @@ export const PROJECT_WINDOW_CHANNELS = {
 export type ProjectWebRequest =
   | { op: 'dock' | 'rect'; projectId: string; rect: { x: number; y: number; width: number; height: number } }
   | { op: 'hide' | 'detach'; projectId: string }
+  | { op: 'overlay'; active: boolean }
   | { op: 'state' };
 
 /** Per-project Web Hub dock state: `docked` is the persisted preference, `tabCount` its web tabs. */
