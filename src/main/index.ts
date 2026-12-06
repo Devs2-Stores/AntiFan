@@ -5254,6 +5254,8 @@ app.whenReady().then(async () => {
   capsuleManager = new WorkspaceCapsuleManager({
     filePath: capsuleStoragePath,
     affiliationAuthority: { projectRegistry },
+    compactOnLoad: true,
+    onCompacted: (summary) => recordLifecycleEvent('capsules.compacted', { ...summary }),
   });
   if (!capsuleManager.getActive()) {
     const defaultDir = fs.existsSync('E:/Work') ? 'E:/Work' : (fs.existsSync('E:\\Work') ? 'E:\\Work' : process.cwd());

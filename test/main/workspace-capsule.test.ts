@@ -5,6 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import {
   canonicalFolderKey,
+  compactWorkspaceCapsules,
   findCapsuleByRoot,
   findReusableCapsule,
   WorkspaceCapsuleManager,
@@ -955,5 +956,124 @@ describe('canonicalFolderKey', () => {
     fs.symlinkSync(real, link, 'junction');
     const capsule = { id: 'c1', name: 'x', workspacePath: link, updatedAt: 1, state: {} } as unknown as WorkspaceCapsule;
     assert.equal(findCapsuleByRoot([capsule], real, '')?.id, 'c1');
+  });
+});
+
+describe('workspace capsule housekeeping compaction', () => {
+  it('merges duplicate paths while preserving brief, shopBindings and explicit affiliation', () => {
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-compact-dup-')));
+    const projDir = path.join(root, 'AntiFan');
+    fs.mkdirSync(projDir, { recursive: true });
+    const statePath = path.join(root, 'capsules.json');
+
+    const baseState = {
+      browserTabs: [],
+      terminalTabs: [],
+      sidebarOpen: false,
+      sidebarWidth: 380,
+      appZoomFactor: 1,
+      devicePresetId: 'responsive',
+    };
+    const capsules: WorkspaceCapsule[] = [
+      {
+        id: 'cap-legacy-old',
+        name: 'AntiFan',
+        workspacePath: projDir,
+        state: baseState,
+        createdAt: 100,
+        updatedAt: 200,
+        migrationMarker: 'legacy',
+        brief: { siteName: 'AntiFan App' },
+      },
+      {
+        id: 'cap-explicit',
+        name: 'AntiFan',
+        workspacePath: process.platform === 'win32' ? projDir.toUpperCase() : `${projDir}${path.sep}`,
+        state: baseState,
+        createdAt: 150,
+        updatedAt: 300,
+        projectId: 'project-11111111-1111-4111-8111-111111111111',
+        workspaceId: 'workspace-11111111-1111-4111-8111-111111111111',
+        migrationMarker: 'explicit',
+      },
+      {
+        id: 'cap-legacy-newer',
+        name: 'AntiFan',
+        workspacePath: projDir,
+        state: baseState,
+        createdAt: 400,
+        updatedAt: 500,
+        migrationMarker: 'legacy',
+      },
+    ];
+
+    fs.writeFileSync(statePath, JSON.stringify({ version: 2, activeCapsuleId: 'cap-legacy-old', capsules }, null, 2));
+
+    let compactedCount = 0;
+    const manager = new WorkspaceCapsuleManager({
+      filePath: statePath,
+      compactOnLoad: true,
+      onCompacted: (s) => {
+        compactedCount = s.mergedDuplicateCount;
+      },
+    });
+    assert.equal(compactedCount, 2);
+    const list = manager.list();
+    assert.equal(list.length, 1);
+    assert.equal(list[0]!.id, 'cap-legacy-old', 'active capsule id must stay winner');
+    assert.equal(list[0]!.projectId, 'project-11111111-1111-4111-8111-111111111111', 'explicit affiliation inherits onto active winner');
+    assert.equal(list[0]!.brief?.siteName, 'AntiFan App');
+    assert.equal(list[0]!.createdAt, 100);
+    assert.equal(list[0]!.updatedAt, 500);
+
+    const persisted = JSON.parse(fs.readFileSync(statePath, 'utf8')) as { capsules: WorkspaceCapsule[] };
+    assert.equal(persisted.capsules.length, 1);
+  });
+
+  it('prunes dead paths on mounted drives while protecting active, open-project and unmounted-drive capsules', () => {
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-compact-dead-')));
+    const liveDir = path.join(root, 'live');
+    fs.mkdirSync(liveDir, { recursive: true });
+    const deadDir = path.join(root, 'gone');
+    const unmountedDir = 'Z:\\OfflineProject\\Theme';
+    const openProjDeadDir = path.join(root, 'open-proj-gone');
+
+    const baseState = {
+      browserTabs: [],
+      terminalTabs: [],
+      sidebarOpen: false,
+      sidebarWidth: 380,
+      appZoomFactor: 1,
+      devicePresetId: 'responsive',
+    };
+    const makeCap = (id: string, workspacePath: string, projectId?: string): WorkspaceCapsule => ({
+      id,
+      name: id,
+      workspacePath,
+      state: baseState,
+      createdAt: 10,
+      updatedAt: 20,
+      ...(projectId ? { projectId } : {}),
+    });
+
+    const input: WorkspaceCapsule[] = [
+      makeCap('cap-live', liveDir),
+      makeCap('cap-dead', deadDir),
+      makeCap('cap-dead-active', deadDir),
+      makeCap('cap-dead-open-proj', openProjDeadDir, 'project-open-1'),
+      makeCap('cap-unmounted', unmountedDir),
+    ];
+
+    const res = compactWorkspaceCapsules(input, 'cap-dead-active', {
+      protectedProjectIds: new Set(['project-open-1']),
+      pathExists: (p) => p === liveDir,
+      rootExists: (r) => !r.toUpperCase().startsWith('Z:'),
+    });
+
+    assert.equal(res.summary.removedDeadCount, 1, 'only unpinned dead path on mounted drive is removed');
+    assert.deepEqual(
+      res.capsules.map((c) => c.id).sort(),
+      ['cap-dead-active', 'cap-dead-open-proj', 'cap-live', 'cap-unmounted'],
+    );
   });
 });

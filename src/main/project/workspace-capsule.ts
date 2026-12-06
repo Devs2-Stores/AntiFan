@@ -54,11 +54,34 @@ export interface WorkspaceCapsule {
   shopBindings?: ProjectShopBinding[];
 }
 
+export interface CapsuleCompactionSummary {
+  beforeCount: number;
+  afterCount: number;
+  removedDeadCount: number;
+  mergedDuplicateCount: number;
+  nextActiveCapsuleId: string;
+}
+
+export interface CompactCapsulesOptions {
+  protectedCapsuleIds?: ReadonlySet<string>;
+  protectedProjectIds?: ReadonlySet<string>;
+  pathExists?: (targetPath: string) => boolean;
+  rootExists?: (rootPath: string) => boolean;
+  canonicalKey?: (folder: string) => string;
+}
+
+export interface CompactCapsulesResult {
+  capsules: WorkspaceCapsule[];
+  summary: CapsuleCompactionSummary;
+}
+
 export interface WorkspaceCapsuleManagerOptions {
   filePath: string;
   now?: () => number;
   idFactory?: () => string;
   affiliationAuthority?: { projectRegistry: ProjectRegistry };
+  compactOnLoad?: boolean;
+  onCompacted?: (summary: CapsuleCompactionSummary) => void;
 }
 
 const DEFAULT_STATE: WorkspaceCapsuleState = {
@@ -147,6 +170,171 @@ export function canonicalFolderKey(folder: string): string {
 export function workspaceDialogDefaultPath(): string {
   const preferred = path.normalize('E:\\Work');
   return fs.existsSync(preferred) ? preferred : path.normalize(process.cwd());
+}
+
+function capsulePriorityScore(
+  capsule: WorkspaceCapsule,
+  activeCapsuleId: string,
+  protectedIds: ReadonlySet<string>,
+  protectedProjects: ReadonlySet<string>,
+): number {
+  let score = 0;
+  if (capsule.id === activeCapsuleId) score += 1000;
+  if (protectedIds.has(capsule.id)) score += 200;
+  if (capsule.projectId && protectedProjects.has(capsule.projectId)) score += 100;
+  if (capsule.migrationMarker === 'explicit' && capsule.projectId && capsule.workspaceId) score += 40;
+  if (capsule.shopBindings && capsule.shopBindings.length > 0) score += 20;
+  if (capsule.brief) score += 10;
+  return score;
+}
+
+function mergeDuplicateCapsules(
+  items: readonly WorkspaceCapsule[],
+  activeCapsuleId: string,
+  protectedIds: ReadonlySet<string>,
+  protectedProjects: ReadonlySet<string>,
+): WorkspaceCapsule {
+  const sorted = [...items].sort((a, b) => {
+    const scoreDiff =
+      capsulePriorityScore(b, activeCapsuleId, protectedIds, protectedProjects) -
+      capsulePriorityScore(a, activeCapsuleId, protectedIds, protectedProjects);
+    if (scoreDiff !== 0) return scoreDiff;
+    return b.updatedAt - a.updatedAt;
+  });
+  const winner = JSON.parse(JSON.stringify(sorted[0]!)) as WorkspaceCapsule;
+  let minCreated = winner.createdAt;
+  let maxUpdated = winner.updatedAt;
+
+  const byShopId = new Map<string, ProjectShopBinding>();
+  for (const b of winner.shopBindings ?? []) {
+    byShopId.set(b.shopId, b);
+  }
+
+  for (let i = 1; i < sorted.length; i++) {
+    const dup = sorted[i]!;
+    if (dup.createdAt < minCreated) minCreated = dup.createdAt;
+    if (dup.updatedAt > maxUpdated) maxUpdated = dup.updatedAt;
+    if (!winner.brief && dup.brief) {
+      winner.brief = JSON.parse(JSON.stringify(dup.brief)) as CapsuleBrief;
+    }
+    if (dup.shopBindings) {
+      for (const b of dup.shopBindings) {
+        if (!byShopId.has(b.shopId)) {
+          byShopId.set(b.shopId, b);
+        }
+      }
+    }
+    if (!winner.projectId && dup.migrationMarker === 'explicit' && dup.projectId && dup.workspaceId) {
+      winner.projectId = dup.projectId;
+      winner.workspaceId = dup.workspaceId;
+      winner.migrationMarker = 'explicit';
+    }
+  }
+
+  winner.createdAt = minCreated;
+  winner.updatedAt = maxUpdated;
+  if (byShopId.size > 0) {
+    winner.shopBindings = Array.from(byShopId.values());
+  }
+  return winner;
+}
+
+/**
+ * Deduplicate capsules sharing a canonical folder path and drop entries whose
+ * folder no longer exists on disk, while protecting the active capsule, open
+ * project capsules, and entries living on currently unmounted drives.
+ */
+export function compactWorkspaceCapsules(
+  capsules: readonly WorkspaceCapsule[],
+  activeCapsuleId: string,
+  options: CompactCapsulesOptions = {},
+): CompactCapsulesResult {
+  const protectedIds = new Set(options.protectedCapsuleIds ?? []);
+  if (activeCapsuleId) protectedIds.add(activeCapsuleId);
+  const protectedProjects = options.protectedProjectIds ?? new Set<string>();
+  const pathExists = options.pathExists ?? fs.existsSync;
+  const rootExists = options.rootExists ?? fs.existsSync;
+  const canonicalKey = options.canonicalKey ?? canonicalFolderKey;
+
+  const resolveDriveRoot = (workspacePath: string): string => {
+    try {
+      return path.parse(path.resolve(workspacePath)).root;
+    } catch {
+      return '';
+    }
+  };
+
+  let removedDeadCount = 0;
+  const alive: WorkspaceCapsule[] = [];
+  for (const capsule of capsules) {
+    const protectedById = protectedIds.has(capsule.id);
+    const protectedByProject = Boolean(capsule.projectId && protectedProjects.has(capsule.projectId));
+    const driveRoot = resolveDriveRoot(capsule.workspacePath);
+    const driveMounted = driveRoot.length > 0 && rootExists(driveRoot);
+    if (!protectedById && !protectedByProject && driveMounted && !pathExists(capsule.workspacePath)) {
+      removedDeadCount += 1;
+      continue;
+    }
+    alive.push(capsule);
+  }
+
+  // Group by canonical folder path; keep capsules belonging to distinct protected open projects separate.
+  const byFolder = new Map<string, WorkspaceCapsule[]>();
+  for (const capsule of alive) {
+    const key = canonicalKey(capsule.workspacePath);
+    const list = byFolder.get(key);
+    if (list) list.push(capsule);
+    else byFolder.set(key, [capsule]);
+  }
+
+  const compacted: WorkspaceCapsule[] = [];
+  let mergedDuplicateCount = 0;
+
+  for (const group of byFolder.values()) {
+    if (group.length === 1) {
+      compacted.push(JSON.parse(JSON.stringify(group[0]!)) as WorkspaceCapsule);
+      continue;
+    }
+    const distinctProtectedProjects = new Set(
+      group
+        .map((c) => c.projectId)
+        .filter((pid): pid is string => Boolean(pid && protectedProjects.has(pid))),
+    );
+    if (distinctProtectedProjects.size <= 1) {
+      compacted.push(mergeDuplicateCapsules(group, activeCapsuleId, protectedIds, protectedProjects));
+      mergedDuplicateCount += group.length - 1;
+    } else {
+      const subGroups = new Map<string, WorkspaceCapsule[]>();
+      for (const item of group) {
+        const subKey = item.projectId && protectedProjects.has(item.projectId) ? item.projectId : '__unpinned__';
+        const subList = subGroups.get(subKey);
+        if (subList) subList.push(item);
+        else subGroups.set(subKey, [item]);
+      }
+      for (const subItems of subGroups.values()) {
+        if (subItems.length === 1) {
+          compacted.push(JSON.parse(JSON.stringify(subItems[0]!)) as WorkspaceCapsule);
+        } else {
+          compacted.push(mergeDuplicateCapsules(subItems, activeCapsuleId, protectedIds, protectedProjects));
+          mergedDuplicateCount += subItems.length - 1;
+        }
+      }
+    }
+  }
+
+  const nextActiveCapsuleId =
+    activeCapsuleId && compacted.some((c) => c.id === activeCapsuleId) ? activeCapsuleId : '';
+
+  return {
+    capsules: compacted,
+    summary: {
+      beforeCount: capsules.length,
+      afterCount: compacted.length,
+      removedDeadCount,
+      mergedDuplicateCount,
+      nextActiveCapsuleId,
+    },
+  };
 }
 
 /**
@@ -372,6 +560,41 @@ export class WorkspaceCapsuleManager {
       );
     }
     this.load();
+    if (options.compactOnLoad === true && this.capsules.size > 0) {
+      try {
+        const summary = this.compact();
+        if (summary.removedDeadCount > 0 || summary.mergedDuplicateCount > 0) {
+          options.onCompacted?.(summary);
+        }
+      } catch {
+        // Best-effort housekeeping on boot must never prevent loading surviving capsules.
+      }
+    }
+  }
+
+  compact(options?: CompactCapsulesOptions): CapsuleCompactionSummary {
+    const protectedProjects = new Set<string>(options?.protectedProjectIds ?? []);
+    const registry = this.options.affiliationAuthority?.projectRegistry;
+    if (registry) {
+      try {
+        for (const proj of registry.listProjects()) {
+          if (proj.state === 'open') protectedProjects.add(proj.id);
+        }
+      } catch {}
+    }
+    const { capsules, summary } = compactWorkspaceCapsules([...this.capsules.values()], this.activeCapsuleId, {
+      ...options,
+      protectedProjectIds: protectedProjects,
+    });
+    if (summary.removedDeadCount > 0 || summary.mergedDuplicateCount > 0 || summary.nextActiveCapsuleId !== this.activeCapsuleId) {
+      this.capsules.clear();
+      for (const c of capsules) {
+        this.capsules.set(c.id, c);
+      }
+      this.activeCapsuleId = summary.nextActiveCapsuleId;
+      this.persist();
+    }
+    return summary;
   }
 
   create(name: string, workspacePath: string, state?: Partial<WorkspaceCapsuleState>): WorkspaceCapsule {
