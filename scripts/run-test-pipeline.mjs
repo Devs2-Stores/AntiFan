@@ -31,7 +31,9 @@ import { buildLaneEnv } from './lane-env.cjs';
 // 'check:rpc-surface' is extracted from Pass 1 of probe-rpc-surface-coverage.cjs to run in the
 // default static lanes. It covers ONLY the missing-method class (GUI tm.* call sites vs proxy methods);
 // it does NOT replace live dispatch coverage, which stays opt-in under 'test:probes'.
-const STATIC_LANES = ['audit', 'plans:check', 'typecheck', 'check:rpc-surface'];
+// Retired after 84810779 removed terminal-daemon (`daemon-client.ts`) in the Web-Hub-only cutover:
+// 'check:rpc-surface', 'test:terminal-transport', 'test:terminal-rename'.
+const STATIC_LANES = ['audit', 'plans:check', 'typecheck'];
 const TEST_LANES = [
   ...STATIC_LANES,
   'compile',
@@ -49,8 +51,6 @@ const TEST_LANES = [
   'smoke:terminal',
   'smoke:site-mute',
   'smoke:media-freeze',
-  'test:terminal-transport',
-  'test:terminal-rename',
   'test:mcp-dispatch-hub',
   'test:toolbar-qa-hub',
   'test:visual-qa',
@@ -104,8 +104,6 @@ export const SPAWN_HEAVY_LANES = new Set([
   'smoke:terminal',
   'smoke:site-mute',
   'smoke:media-freeze',
-  'test:terminal-transport',
-  'test:terminal-rename',
   'test:mcp-dispatch-hub',
   'test:toolbar-qa-hub',
   'test:visual-qa',

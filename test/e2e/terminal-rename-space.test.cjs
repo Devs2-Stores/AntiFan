@@ -13,6 +13,11 @@ const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
 const { TerminalManager, SessionRecord } = require('../../.compiled/src/main/browser/terminal-manager.js');
+if (typeof SessionRecord !== 'function') {
+  console.error('RETIRED_TEST: SessionRecord was removed from terminal-manager.ts in commit 84810779 (Web-Hub-only cutover)');
+  app.exit(1);
+  return;
+}
 app.disableHardwareAcceleration();
 app.commandLine.appendSwitch('no-sandbox');
 app.commandLine.appendSwitch('disable-gpu');

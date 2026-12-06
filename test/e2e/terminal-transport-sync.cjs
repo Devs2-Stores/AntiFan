@@ -32,6 +32,11 @@ const compiledRoot = process.env.ANTIFAN_COMPILED_ROOT
   ? path.resolve(process.env.ANTIFAN_COMPILED_ROOT)
   : path.resolve(__dirname, '../../.compiled');
 const { TerminalManager, SessionDeliveryJournal } = require(path.join(compiledRoot, 'src/main/browser/terminal-manager.js'));
+if (typeof SessionDeliveryJournal !== 'function') {
+  console.error('RETIRED_TEST: SessionDeliveryJournal was removed from terminal-manager.ts in commit 84810779 (Web-Hub-only cutover)');
+  app.exit(1);
+  return;
+}
 
 app.disableHardwareAcceleration();
 app.commandLine.appendSwitch('no-sandbox');

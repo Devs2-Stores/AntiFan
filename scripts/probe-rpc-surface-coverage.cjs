@@ -157,6 +157,10 @@ function getProxyMethods() {
     } catch {}
   }
   const srcPath = path.join(ROOT, 'src', 'main', 'terminal-daemon', 'daemon-client.ts');
+  if (!fs.existsSync(srcPath)) {
+    console.error('RETIRED_DAEMON_SURFACE: src/main/terminal-daemon/daemon-client.ts was removed in commit 84810779 (Web-Hub-only cutover)');
+    process.exit(1);
+  }
   const text = fs.readFileSync(srcPath, 'utf8');
   const classStart = text.indexOf('export class DaemonTerminalProxy');
   const classBody = classStart !== -1 ? text.slice(classStart) : text;
