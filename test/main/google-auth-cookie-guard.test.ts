@@ -515,4 +515,126 @@ describe('armCookieJarPressureGuard', () => {
       mock.timers.reset();
     }
   });
+
+  it('applies hysteresis around pressureThreshold so borderline oscillation does not re-emit', async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+    try {
+      let at = 1_000_000;
+      const store = new FakePressureStore(filler(2405, '.big.example.com'));
+      const records = armPressure(store, { logWindowMs: 10 * 60_000, maxPeriodMs: 60_000, now: () => at });
+
+      store.change(cookie({ name: 'a' }), 'inserted', false);
+      mock.timers.tick(5);
+      await settle();
+      assert.equal(records.filter((r) => r.action === 'pressure').length, 1);
+
+      // Dip slightly below 2400 (2395 > 2300 hysteresis floor) then bounce back to 2405.
+      store.stored.splice(0, 10);
+      at += 61_000;
+      mock.timers.tick(61_000);
+      store.change(cookie({ name: 'b' }), 'inserted', false);
+      mock.timers.tick(5);
+      await settle();
+
+      store.stored.push(...filler(10, '.big.example.com'));
+      at += 61_000;
+      mock.timers.tick(61_000);
+      store.change(cookie({ name: 'c' }), 'inserted', false);
+      mock.timers.tick(5);
+      await settle();
+      assert.equal(records.filter((r) => r.action === 'pressure').length, 1, 'oscillation inside hysteresis band must stay latched');
+
+      // Drop below 2300 (hysteresis floor), then cross 2400 again -> re-emits pressure.
+      store.stored.splice(0, 150);
+      at += 61_000;
+      mock.timers.tick(61_000);
+      store.change(cookie({ name: 'd' }), 'inserted', false);
+      mock.timers.tick(5);
+      await settle();
+
+      store.stored.push(...filler(160, '.big.example.com'));
+      at += 61_000;
+      mock.timers.tick(61_000);
+      store.change(cookie({ name: 'e' }), 'inserted', false);
+      mock.timers.tick(5);
+      await settle();
+      assert.equal(records.filter((r) => r.action === 'pressure').length, 2);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it('backs off sweep cadence on repeated steady low-yield jars and resets on growth', async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+    try {
+      let at = 1_000_000;
+      const store = new FakePressureStore(filler(2500, '.big.example.com'));
+      armPressure(store, { periodMs: 60_000, maxPeriodMs: 300_000, now: () => at });
+
+      // Sweeps 1, 2, 3 at +61s intervals -> 3 steady low-yield sweeps raise effectivePeriodMs to 120s.
+      for (let i = 0; i < 3; i++) {
+        if (i > 0) {
+          at += 61_000;
+          mock.timers.tick(61_000);
+        }
+        store.change(cookie({ name: `k${i}` }), 'inserted', false);
+        mock.timers.tick(5);
+        await settle();
+      }
+      assert.equal(store.getCalls, 3);
+
+      // +61s (< 120s backed-off period) should be skipped, saving full-jar scans.
+      at += 61_000;
+      mock.timers.tick(61_000);
+      store.change(cookie({ name: 'skipped' }), 'inserted', false);
+      mock.timers.tick(5);
+      await settle();
+      assert.equal(store.getCalls, 3, 'steady low-yield backoff skips scan inside 2x period');
+
+      // Advance past 120s since Sweep 3 -> Sweep 4 runs, then spikes +150 cookies resetting cadence back to 60s.
+      at += 65_000;
+      mock.timers.tick(65_000);
+      store.stored.push(...filler(150, '.spike.example.com'));
+      store.change(cookie({ name: 'spike' }), 'inserted', false);
+      mock.timers.tick(5);
+      await settle();
+      assert.equal(store.getCalls, 4);
+
+      at += 61_000;
+      mock.timers.tick(61_000);
+      store.change(cookie({ name: 'after-reset' }), 'inserted', false);
+      mock.timers.tick(5);
+      await settle();
+      assert.equal(store.getCalls, 5, 'significant growth resets period back to base 60s');
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it('prunes extended tracking cookies while never removing protected Google or auth cookies', async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+    try {
+      const stored = [
+        ...filler(2100, '.big.example.com'),
+        cookie({ name: '_uetsid', domain: '.shop.example.com', value: 'v1' }),
+        cookie({ name: 'ttclid', domain: '.shop.example.com', value: 'v2' }),
+        cookie({ name: 'fbclid', domain: '.shop.example.com', value: 'v3' }),
+        cookie({ name: 'hubspotutk', domain: '.shop.example.com', value: 'v4' }),
+        cookie({ name: '_ym_uid', domain: '.shop.example.com', value: 'v5' }),
+        cookie({ name: '_uetsid', domain: '.google.com', value: 'keep-google' }),
+        cookie({ name: 'storefront_digest', domain: '.shop.example.com', value: 'keep-auth' }),
+      ];
+      const store = new FakePressureStore(stored);
+      armPressure(store, { now: () => 1_000_000 });
+      store.change(cookie({ name: 'x' }), 'inserted', false);
+      mock.timers.tick(5);
+      await settle();
+      await settle();
+
+      assert.deepEqual(store.removed.map((r) => r.name).sort(), ['_uetsid', '_ym_uid', 'fbclid', 'hubspotutk', 'ttclid']);
+      assert.equal(store.removed.some((r) => r.url.includes('google.com') || r.name === 'storefront_digest'), false);
+    } finally {
+      mock.timers.reset();
+    }
+  });
 });

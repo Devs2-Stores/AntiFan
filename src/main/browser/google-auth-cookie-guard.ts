@@ -266,6 +266,8 @@ export const COOKIE_JAR_PRESSURE_PERIOD_MS = 60_000;
 export const COOKIE_JAR_PRESSURE_LOG_WINDOW_MS = 10 * 60_000;
 export const COOKIE_JAR_PRESSURE_SIGNIFICANT_DELTA = 100;
 export const COOKIE_JAR_PRUNE_BURST_THRESHOLD = 25;
+export const COOKIE_JAR_PRESSURE_HYSTERESIS = 100;
+export const COOKIE_JAR_PRESSURE_LOW_YIELD_THRESHOLD = 10;
 const COOKIE_JAR_TOP_DOMAINS = 10;
 
 export interface CookieJarPressureTarget {
@@ -293,14 +295,16 @@ export type CookieJarPressureSink = (record: CookieJarPressureRecord) => void;
 export interface CookieJarPressureOptions {
   debounceMs?: number;
   periodMs?: number;
+  maxPeriodMs?: number;
   pruneThreshold?: number;
   pressureThreshold?: number;
+  hysteresis?: number;
   logWindowMs?: number;
   now?: () => number;
 }
 
 /** Tracking and attribution cookies: losing one costs a visit distinction, never a session. */
-const TRACKING_COOKIE_PATTERN = /^(_ga|_gid$|_gat|_gcl_|_gac_|_fbp$|_fbc$|_tt_|_hj|_clck$|_clsk$|utm_|_shopify_s$|_shopify_y$|_orig_referrer$|_landing_page$|_s$|_y$)/i;
+const TRACKING_COOKIE_PATTERN = /^(_ga|_gid$|_gat|_gcl_|_gac_|_fbp$|_fbc$|_tt_|_uetsid$|_uetvid$|_pin_unauth$|ajs_anonymous_id$|ajs_user_id$|ttclid$|fbclid$|hubspotutk$|__hs(?:sc|rc|tc)$|_ym_(?:uid|d|isad)$|_vwo_uuid|mp_[a-z0-9]+_mixpanel|_hj|_clck$|_clsk$|utm_|_shopify_s$|_shopify_y$|_orig_referrer$|_landing_page$|_s$|_y$)/i;
 
 /** Storefront interface state: preferences and banners the page recreates on the next visit. */
 const STOREFRONT_UI_COOKIE_PATTERN = /^(cart_currency|cart_ts|localization|_shopify_evids|_shopify_sa_[pt]|_cmp_a|_pandectes.*|wishlist.*|recently[_-]?viewed.*|popup.*|announcement.*|banner.*|newsletter.*|age[_-]?verified|cookie[_-]?(consent|notice|banner).*)$/i;
@@ -352,8 +356,11 @@ export function armCookieJarPressureGuard(
 
   const debounceMs = options.debounceMs ?? COOKIE_JAR_PRESSURE_DEBOUNCE_MS;
   const periodMs = options.periodMs ?? COOKIE_JAR_PRESSURE_PERIOD_MS;
+  const maxPeriodMs = Math.max(periodMs, options.maxPeriodMs ?? periodMs * 5);
   const pruneThreshold = options.pruneThreshold ?? COOKIE_JAR_PRUNE_THRESHOLD;
   const pressureThreshold = options.pressureThreshold ?? COOKIE_JAR_PRESSURE_THRESHOLD;
+  const hysteresis = Math.max(0, options.hysteresis ?? COOKIE_JAR_PRESSURE_HYSTERESIS);
+  const deactivateThreshold = Math.max(0, pressureThreshold - hysteresis);
   const logWindowMs = options.logWindowMs ?? COOKIE_JAR_PRESSURE_LOG_WINDOW_MS;
   const now = options.now ?? Date.now;
 
@@ -361,6 +368,9 @@ export function armCookieJarPressureGuard(
   let lastPressureLogAt = Number.NEGATIVE_INFINITY;
   let lastPressureTotal = 0;
   let suppressedPressureEvents = 0;
+  let effectivePeriodMs = periodMs;
+  let steadyLowYieldSweeps = 0;
+  let lastSweepTotal = 0;
   const pruneLogState: Record<'garbage-pruned' | 'storefront-ui-pruned', { lastAt: number; suppressedEvents: number; suppressedCount: number }> = {
     'garbage-pruned': { lastAt: Number.NEGATIVE_INFINITY, suppressedEvents: 0, suppressedCount: 0 },
     'storefront-ui-pruned': { lastAt: Number.NEGATIVE_INFINITY, suppressedEvents: 0, suppressedCount: 0 },
@@ -462,10 +472,15 @@ export function armCookieJarPressureGuard(
       } else {
         suppressedPressureEvents += 1;
       }
-    } else {
+    } else if (total <= deactivateThreshold) {
       pressureActive = false;
     }
-    if (total <= pruneThreshold) return;
+    if (total <= pruneThreshold) {
+      steadyLowYieldSweeps = 0;
+      effectivePeriodMs = periodMs;
+      lastSweepTotal = total;
+      return;
+    }
 
     // 1. Tracking garbage and cookies that are already dead, on every domain.
     const garbage = all.filter((cookie) => {
@@ -477,16 +492,32 @@ export function armCookieJarPressureGuard(
     if (garbageRemoved > 0) emitPruneLog('garbage-pruned', total, garbageRemoved, at);
 
     // 2. Still crowded: storefront interface cookies, the ones expiring soonest first.
+    let uiRemoved = 0;
     const remaining = total - garbageRemoved;
-    if (remaining <= pruneThreshold) return;
-    const removedKeys = new Set(garbage.map((cookie) => `${cookie.domain}|${cookie.path}|${cookie.name}`));
-    const ui = all
-      .filter((cookie) => !removedKeys.has(`${cookie.domain}|${cookie.path}|${cookie.name}`))
-      .filter((cookie) => !isCookieJarProtected(cookie) && isCookieJarStorefrontUiCookie(cookie))
-      .sort((a, b) => (a.expirationDate ?? Number.MAX_SAFE_INTEGER) - (b.expirationDate ?? Number.MAX_SAFE_INTEGER))
-      .slice(0, remaining - pruneThreshold);
-    const uiRemoved = await removeAll(ui);
-    if (uiRemoved > 0) emitPruneLog('storefront-ui-pruned', remaining, uiRemoved, at);
+    if (remaining > pruneThreshold) {
+      const removedKeys = new Set(garbage.map((cookie) => `${cookie.domain}|${cookie.path}|${cookie.name}`));
+      const ui = all
+        .filter((cookie) => !removedKeys.has(`${cookie.domain}|${cookie.path}|${cookie.name}`))
+        .filter((cookie) => !isCookieJarProtected(cookie) && isCookieJarStorefrontUiCookie(cookie))
+        .sort((a, b) => (a.expirationDate ?? Number.MAX_SAFE_INTEGER) - (b.expirationDate ?? Number.MAX_SAFE_INTEGER))
+        .slice(0, remaining - pruneThreshold);
+      uiRemoved = await removeAll(ui);
+      if (uiRemoved > 0) emitPruneLog('storefront-ui-pruned', remaining, uiRemoved, at);
+    }
+
+    const totalRemoved = garbageRemoved + uiRemoved;
+    const remainingAfter = total - totalRemoved;
+    const deltaChanged = lastSweepTotal > 0 && Math.abs(total - lastSweepTotal) >= COOKIE_JAR_PRESSURE_SIGNIFICANT_DELTA;
+    if (remainingAfter <= pruneThreshold || totalRemoved >= COOKIE_JAR_PRESSURE_LOW_YIELD_THRESHOLD || deltaChanged) {
+      steadyLowYieldSweeps = 0;
+      effectivePeriodMs = periodMs;
+    } else {
+      steadyLowYieldSweeps += 1;
+      if (steadyLowYieldSweeps >= 3) {
+        effectivePeriodMs = Math.min(maxPeriodMs, periodMs * Math.min(5, steadyLowYieldSweeps - 1));
+      }
+    }
+    lastSweepTotal = total;
   };
 
   let timer: NodeJS.Timeout | undefined;
@@ -494,7 +525,7 @@ export function armCookieJarPressureGuard(
   let running = false;
   const schedule = (): void => {
     if (timer || running) return;
-    if (now() - lastSweepAt < periodMs) return;
+    if (now() - lastSweepAt < effectivePeriodMs) return;
     timer = setTimeout(() => {
       timer = undefined;
       running = true;
