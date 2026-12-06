@@ -107,7 +107,7 @@ const NATIVE_VIEWPORT_RASTER_BOUND_MS = 4_000;
 const NO_SURFACE_CAPTURE_PROBE_BOUND_MS = 8_000;
 
 /** Hosts where `tab-preload.ts` skips the DOM MutationObserver, so adaptive settle keeps a short dwell. */
-const GOOGLE_PROPERTY_HOST_RE = /(?:^|\.)(?:google\.[a-z.]+|youtube\.com|youtu\.be|gstatic\.com)$/i;
+export const GOOGLE_PROPERTY_HOST_RE = /(?:^|\.)(?:google\.(?:com?(?:\.[a-z]{2})?|[a-z]{2})|youtube\.com|youtu\.be|googleapis\.com|gstatic\.com|1e100\.net|gvt1\.com)$/i;
 
 /**
  * Chromium rasterizes a capture into one GPU texture capped at 16384 device px per edge; a
@@ -3180,7 +3180,7 @@ export class TabDevToolsHost {
     format: 'png' | 'jpeg',
     quality?: number,
     boundMs: number = NATIVE_VIEWPORT_RASTER_BOUND_MS
-  ): Promise<{ bytes: Buffer | null; timedOut: boolean; uniform?: boolean }> {
+  ): Promise<{ bytes: Buffer | null; timedOut: boolean; uniform?: boolean; format?: 'png' | 'jpeg' }> {
     if (!wc || (typeof wc.isDestroyed === 'function' && wc.isDestroyed())) return { bytes: null, timedOut: false };
     if (typeof wc.capturePage !== 'function') return { bytes: null, timedOut: false };
     const wcId = typeof wc.id === 'number' ? wc.id : undefined;
@@ -3233,10 +3233,10 @@ export class TabDevToolsHost {
       const uniform = isUniformNativeRaster(image);
       if (format === 'jpeg' && typeof image.toJPEG === 'function') {
         const jpeg = image.toJPEG(Math.max(1, Math.min(100, Math.round(quality ?? 85))));
-        if (jpeg.length > 0) return { bytes: jpeg, timedOut: false, uniform };
+        if (jpeg.length > 0) return { bytes: jpeg, timedOut: false, uniform, format: 'jpeg' };
       }
       const png = typeof image.toPNG === 'function' ? image.toPNG() : Buffer.alloc(0);
-      return { bytes: png.length > 0 ? png : null, timedOut: false, uniform };
+      return { bytes: png.length > 0 ? png : null, timedOut: false, uniform, format: 'png' };
     } catch {
       return { bytes: null, timedOut };
     } finally {
@@ -3502,10 +3502,15 @@ export class TabDevToolsHost {
                 if (GOOGLE_PROPERTY_HOST_RE.test(host)) mutationObserverActive = false;
               } catch {}
             }
+            const latestVisualActivityAt = this.ctx.getLastVisualActivityAt?.(targetId);
+            const observedVisualActivityAt =
+              preCaptureVisualActivityAt !== undefined && latestVisualActivityAt !== undefined
+                ? Math.max(preCaptureVisualActivityAt, latestVisualActivityAt)
+                : (latestVisualActivityAt ?? preCaptureVisualActivityAt);
             const effectiveVisualActivityAt =
               lastPrewarmReceipt && lastPrewarmReceipt.steps > 0
                 ? Date.now()
-                : preCaptureVisualActivityAt;
+                : observedVisualActivityAt;
             let quiescence = await evaluatePreCaptureQuiescence(
               {
                 evalJs: (script: string, tId?: string, pId?: 'desktop' | 'mobile') =>
@@ -3857,7 +3862,8 @@ export class TabDevToolsHost {
                     window: this.ctx.getWindowPresentationState?.(),
                   });
                   if (native.bytes && native.uniform !== true) {
-                    const fallbackImage = effectiveFormat === 'jpeg' ? validateJpegBuffer(native.bytes) : validatePngBuffer(native.bytes);
+                    const nativeFormat = native.format ?? effectiveFormat;
+                    const fallbackImage = nativeFormat === 'jpeg' ? validateJpegBuffer(native.bytes) : validatePngBuffer(native.bytes);
                     const fallbackRaster = { width: fallbackImage.width, height: fallbackImage.height };
                     const fallbackCss = fallbackImage.ok ? provenViewportCssSize(fallbackRaster, surface, dpr, zoom) : null;
                     if (fallbackCss) {
@@ -3873,6 +3879,7 @@ export class TabDevToolsHost {
                         rasterSize: fallbackRaster,
                         captureMode: mode,
                         timestamp: Date.now(),
+                        format: nativeFormat,
                         prewarm: lastPrewarmReceipt,
                         prewarmError: prewarmFailure,
                         settle: lastQuiescence?.warnings,
@@ -3962,7 +3969,8 @@ export class TabDevToolsHost {
                       window: this.ctx.getWindowPresentationState?.(),
                     });
                     if (native.bytes && native.uniform !== true) {
-                      const fallbackImage = effectiveFormat === 'jpeg' ? validateJpegBuffer(native.bytes) : validatePngBuffer(native.bytes);
+                      const nativeFormat = native.format ?? effectiveFormat;
+                      const fallbackImage = nativeFormat === 'jpeg' ? validateJpegBuffer(native.bytes) : validatePngBuffer(native.bytes);
                       const fallbackRaster = { width: fallbackImage.width, height: fallbackImage.height };
                       const fallbackCss = fallbackImage.ok ? provenViewportCssSize(fallbackRaster, surface, dpr, zoom) : null;
                       if (fallbackCss) {
@@ -3978,6 +3986,7 @@ export class TabDevToolsHost {
                           rasterSize: fallbackRaster,
                           captureMode: mode,
                           timestamp: Date.now(),
+                          format: nativeFormat,
                           prewarm: lastPrewarmReceipt,
                           prewarmError: prewarmFailure,
                           settle: lastQuiescence?.warnings,

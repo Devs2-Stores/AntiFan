@@ -496,6 +496,7 @@ export interface BrowserHostPort {
   /** Newest-last short descriptions (`tag#id.class`, at most 8) of the page mutations that moved the tab's mutation revision. */
   getMutationSamples?(tabId?: string): string[];
   bumpMutationRevision?(tabId?: string): number;
+  noteVisualActivity?(tabId?: string, at?: number): void;
   uploadFileInput?(params: { refOrSelector: string; filePaths: string[]; workspaceRoot?: string; workspaceRootAuthoritative?: boolean; viaFileChooser?: boolean; tabId?: string; paneId?: 'desktop' | 'mobile' }): Promise<{ success: boolean; uploadedCount: number; reason?: string }>;
   dropFiles?(params: { refOrSelector: string; filePaths: string[]; tabId?: string; paneId?: 'desktop' | 'mobile' }): Promise<{ success: boolean; droppedCount: number; reason?: string }>;
   /**
@@ -4637,7 +4638,7 @@ export class BrowserControlPort {
     attemptId: string,
     explicitTabId?: string,
     paneId?: 'desktop' | 'mobile',
-    options?: { leaseToken?: string; signal?: AbortSignal; timeoutMs?: number; expectedUrl?: string | null; materializeDataSrc?: boolean; format?: 'png' | 'jpeg'; quality?: number }
+    options?: { leaseToken?: string; signal?: AbortSignal; timeoutMs?: number; expectedUrl?: string | null; materializeDataSrc?: boolean; format?: 'png' | 'jpeg'; quality?: number; saveTo?: string }
   ): Promise<Record<string, unknown>> {
     if (typeof this.host.captureVerificationScreenshot !== 'function') {
       throw new CapabilityError('CAPABILITY_NOT_FOUND', "Host does not implement required 'captureVerificationScreenshot' canonical CDP interface");
@@ -4678,7 +4679,7 @@ export class BrowserControlPort {
                 );
               }
             }
-            return await this.captureFullPageEnvelope({ target, tabId, effectivePane, runId, attemptId, budget, leaseToken: options?.leaseToken, expectedUrl: options?.expectedUrl, format: options?.format, quality: options?.quality });
+            return await this.captureFullPageEnvelope({ target, tabId, effectivePane, runId, attemptId, budget, leaseToken: options?.leaseToken, expectedUrl: options?.expectedUrl, format: options?.format, quality: options?.quality, saveTo: options?.saveTo });
           } catch (err) {
             if (isViewportRestoreFailure(err)) {
               // The capture left the layout viewport where it could not prove it
@@ -4824,9 +4825,11 @@ export class BrowserControlPort {
     expectedUrl?: string | null;
     format?: 'png' | 'jpeg';
     quality?: number;
+    saveTo?: string;
   }): Promise<Record<string, unknown>> {
     const { target, tabId, effectivePane, runId, attemptId, budget, leaseToken, expectedUrl } = args;
-    const requestedFormat = args.format === 'jpeg' ? 'jpeg' : args.format === 'png' ? 'png' : undefined;
+    const saveToForcesPng = args.format === undefined && typeof args.saveTo === 'string' && /\.png$/i.test(args.saveTo.trim());
+    const requestedFormat = args.format === 'jpeg' ? 'jpeg' : (args.format === 'png' || saveToForcesPng) ? 'png' : undefined;
     const observedUrl = await this.getLiveTabUrl(tabId);
     const redirectChain = this.getTabRedirectChain(tabId);
     const routeCheck = checkRouteIdentity(expectedUrl, observedUrl, redirectChain);
@@ -5000,7 +5003,12 @@ export class BrowserControlPort {
           }
         }
       }
-      const value = await this.host.evalJs(expression, tabId, paneId, false, evalBudgetMs);
+      let value: unknown;
+      try {
+        value = await this.host.evalJs(expression, tabId, paneId, false, evalBudgetMs);
+      } finally {
+        this.host.noteVisualActivity?.(tabId);
+      }
       return {
         value,
         ...(surface ? { surface } : {}),
@@ -5041,7 +5049,13 @@ export class BrowserControlPort {
     }
     return this.passivePool.execute(
       tabId,
-      async () => this.host.evalJsInFrame!(expression, childFrame, tabId, paneId),
+      async () => {
+        try {
+          return await this.host.evalJsInFrame!(expression, childFrame, tabId, paneId);
+        } finally {
+          this.host.noteVisualActivity?.(tabId);
+        }
+      },
       { tier: 'lightweight' }
     );
   }

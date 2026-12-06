@@ -4871,6 +4871,7 @@ async function createWindow(): Promise<void> {
     bumpDocumentGeneration: (tabId) => hostForTabOrBootstrap(tabId).bumpDocumentGeneration(tabId),
     getMutationRevision: (tabId) => hostForTabOrBootstrap(tabId).getMutationRevision(tabId),
     bumpMutationRevision: (tabId) => hostForTabOrBootstrap(tabId).bumpMutationRevision(tabId),
+    noteVisualActivity: (tabId, at) => hostForTabOrBootstrap(tabId).noteVisualActivity(tabId, at),
     uploadFileInput: (params) => {
       const host = hostForTabOrBootstrap(params.tabId);
       return host.uploadFileInput(params);

@@ -1327,7 +1327,8 @@ export class TabAutomationHost {
     }
     this.ctx.noteVisualActivity?.(targetId);
 
-    const splitHasLiveMobile = Boolean(target.state.splitMode && target.mobileView && !target.mobileView.webContents.isDestroyed());
+    try {
+      const splitHasLiveMobile = Boolean(target.state.splitMode && target.mobileView && !target.mobileView.webContents.isDestroyed());
     const effectivePane: SplitPaneId = params.paneId || (splitHasLiveMobile ? (target.focusedPane || target.state.splitFocusedPane || 'desktop') : 'desktop');
     const navExpect = navigationExpectation(params);
 
@@ -1362,7 +1363,7 @@ export class TabAutomationHost {
     if (typeof params.ref === 'string' && params.ref.trim().length > 0) {
       const refToken = params.ref.trim();
 
-      return this.withTabAgentWorking(targetId, async () => {
+      return await this.withTabAgentWorking(targetId, async () => {
         return await this.ctx.runTargetOperation(targetId, effectivePane, async () => {
           const curTab = this.ctx.getTabRecord(targetId);
           if (!curTab) return { success: false, reason: 'Tab closed' };
@@ -1530,7 +1531,7 @@ export class TabAutomationHost {
     }
 
     // 2. Explicit Selector / Coordinate / Non-ref Mode (FIFO synchronized with target operations)
-    return this.withTabAgentWorking(targetId, async () => {
+    return await this.withTabAgentWorking(targetId, async () => {
       return await this.ctx.runTargetOperation(targetId, effectivePane, async () => {
         const wc = this.ctx.getTabWebContents(targetId, effectivePane);
         if (!wc || wc.isDestroyed()) return { success: false, reason: 'WebContents destroyed' };
@@ -1697,6 +1698,9 @@ export class TabAutomationHost {
         }
       });
     });
+    } finally {
+      this.ctx.noteVisualActivity?.(targetId);
+    }
   }
 
   private documentGenerationOf(tabId: string, paneId: SplitPaneId): number {
@@ -2416,6 +2420,8 @@ export class TabAutomationHost {
             ? err.message
             : 'Trajectory execution failed',
       };
+    } finally {
+      this.ctx.noteVisualActivity?.(targetId);
     }
   }
 
@@ -2662,7 +2668,8 @@ export class TabAutomationHost {
     const wc = this.ctx.getTabWebContents(targetId, effectivePane);
     if (!wc || wc.isDestroyed()) return { success: false, uploadedCount: 0, reason: 'WebContents destroyed' };
 
-    return await this.ctx.runTargetOperation(targetId, effectivePane, async () => {
+    try {
+      return await this.ctx.runTargetOperation(targetId, effectivePane, async () => {
       let resolvedObjectId: string | undefined;
       let resolvedNodeId: number | undefined;
       const targetRef = String(refOrSelector || '').trim();
@@ -2835,6 +2842,9 @@ export class TabAutomationHost {
 
       return { success: true, uploadedCount: resolvedPaths.length };
     });
+    } finally {
+      this.ctx.noteVisualActivity?.(targetId);
+    }
   }
 
   public async dropFiles(
@@ -2880,7 +2890,8 @@ export class TabAutomationHost {
       throw new CapabilityError('CAPABILITY_NOT_FOUND', 'CDP TabDevToolsHost is required for native drag-drop');
     }
 
-    return await this.ctx.runTargetOperation(targetId, effectivePane, async () => {
+    try {
+      return await this.ctx.runTargetOperation(targetId, effectivePane, async () => {
       // 1. Resolve target element coordinates strictly without @eN fallback to querySelector
       const targetSel = JSON.stringify(targetRef);
       const isRef = targetRef.startsWith('@') || /^e\d+$/i.test(targetRef);
@@ -2970,6 +2981,9 @@ export class TabAutomationHost {
         throw new CapabilityError('CAPABILITY_NOT_FOUND', `CDP Input.dispatchDragEvent failed: ${msg}`);
       }
     });
+    } finally {
+      this.ctx.noteVisualActivity?.(targetId);
+    }
   }
   /**
    * Builds a non-mutating probe for one drag endpoint: no scrolling, no
@@ -3108,7 +3122,8 @@ export class TabAutomationHost {
     const splitHasLiveMobile = Boolean(target.state.splitMode && target.mobileView && !target.mobileView.webContents.isDestroyed());
     const effectivePane: SplitPaneId = params.paneId || (splitHasLiveMobile ? (target.focusedPane || target.state.splitFocusedPane || 'desktop') : 'desktop');
 
-    return this.withTabAgentWorking(targetId, async () => {
+    try {
+      return await this.withTabAgentWorking(targetId, async () => {
       // Every step of the gesture is a `mouseMoved`, each one stalled on a pane that paints nothing.
       return await this.ctx.runTargetOperation(targetId, effectivePane, () => this.withPointerSurface(this.ctx.getTabWebContents(targetId, effectivePane), async () => {
         const wc = this.ctx.getTabWebContents(targetId, effectivePane);
@@ -3301,6 +3316,9 @@ export class TabAutomationHost {
         }
       }));
     });
+    } finally {
+      this.ctx.noteVisualActivity?.(targetId);
+    }
   }
 
   public async inspectStyles(params: {

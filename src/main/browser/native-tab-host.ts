@@ -1577,8 +1577,10 @@ export class NativeTabHost extends EventEmitter {
   private hostHiddenSince: number | null = null;
   /** Tabs memory pressure failed to free, keyed to the hidden stretch they refused in. */
   private urgentRefusedTabs = new Map<string, number>();
-  /** Window-focus listener that thaws frozen tabs the instant the user comes back; installed once. */
+  /** Window-focus listener that thaws frozen tabs the instant the user comes back, tracked with its target window. */
   private mediaFocusHandler: (() => void) | null = null;
+  private mediaFocusWindow: BrowserWindow | null = null;
+  private shellMediaFocusBound = false;
   /** In-flight `ensureTabReady` waits, deduped per tab so a burst of MCP calls shares one wake. */
   private tabReadyWaits = new Map<string, Promise<boolean>>();
   private automationTabId: string | null = null;
@@ -2283,17 +2285,20 @@ export class NativeTabHost extends EventEmitter {
     // the page keeps running but paints white. `updateLayout` only invalidates an attached
     // view, which does not restart its frames, so these re-present it instead.
     this.shell.onShow(() => {
+      if (this.shell?.lentForCapture !== true) this.resumeAllFrozenMedia();
       this.wakePresentedTabIfAsleep();
       this.updateLayout();
       this.resurfacePresentedView('show');
     });
     this.shell.onRestore(() => {
+      if (this.shell?.lentForCapture !== true) this.resumeAllFrozenMedia();
       this.wakePresentedTabIfAsleep();
       this.updateLayout();
       this.resurfacePresentedView('restore');
     });
     this.shell.onBlur(() => this.noteWindowBlurred());
     this.shell.onFocus(() => this.noteWindowFocused());
+    this.shellMediaFocusBound = true;
     // The 60s idle sweep is per-host: it frees renderers for background tabs of
     // THIS window only, so it is created here with the subscriptions and cleared
     // by dispose. The timer is unref'd — it never keeps the process alive.
@@ -6323,6 +6328,7 @@ export class NativeTabHost extends EventEmitter {
     const blurredAt = this.windowBlurredAtMs;
     this.windowBlurredAtMs = null;
     this.setChromeQuietMode(false);
+    if (this.shell?.lentForCapture !== true) this.resumeAllFrozenMedia();
     if (typeof blurredAt !== 'number') return;
     const blurredMs = Date.now() - blurredAt;
     if (blurredMs >= PRESENTED_VIEW_RESURFACE_AFTER_BLUR_MS) this.resurfacePresentedView('focus', blurredMs);
@@ -10771,13 +10777,35 @@ export class NativeTabHost extends EventEmitter {
    * Reversible by construction — the page is never unloaded, so no form, scroll or session state can
    * be lost, and `resumeIdleMedia` plays back only the media this pass paused.
    */
+  private detachMediaFocusListeners(): void {
+    const handler = this.mediaFocusHandler;
+    const win = this.mediaFocusWindow ?? this.shell?.window;
+    this.mediaFocusHandler = null;
+    this.mediaFocusWindow = null;
+    if (!handler || !win) return;
+    try {
+      const destroyed = typeof win.isDestroyed === 'function' && win.isDestroyed();
+      if (!destroyed && typeof win.removeListener === 'function') {
+        win.removeListener('focus', handler);
+        win.removeListener('restore', handler);
+        win.removeListener('show', handler);
+      }
+    } catch {}
+  }
+
   private async sweepIdleMedia(): Promise<void> {
     const win = this.shell?.presentingWindow ?? this.shell?.window;
+    if (this.mediaFocusWindow && this.mediaFocusWindow !== win) {
+      this.detachMediaFocusListeners();
+    }
     // Returning to the window must thaw it at once, not up to 60 s later: a click on the toolbar's
     // Scan runs against whatever state the page is in, so a still-frozen page would be captured.
-    if (win && !win.isDestroyed() && !this.mediaFocusHandler && typeof win.on === 'function') {
-      const handler = () => this.resumeAllFrozenMedia();
+    if (!this.shellMediaFocusBound && win && (typeof win.isDestroyed !== 'function' || !win.isDestroyed()) && !this.mediaFocusHandler && typeof win.on === 'function') {
+      const handler = () => {
+        if (this.shell?.lentForCapture !== true) this.resumeAllFrozenMedia();
+      };
       this.mediaFocusHandler = handler;
+      this.mediaFocusWindow = win;
       win.on('focus', handler);
       win.on('restore', handler);
       win.on('show', handler);
@@ -18441,17 +18469,8 @@ export class NativeTabHost extends EventEmitter {
     this.mediaFrozenTabs?.clear();
     this.mediaFrozenMeta?.clear();
     this.playingMediaPanes?.clear();
-    if (this.mediaFocusHandler) {
-      const win = this.shell?.window;
-      try {
-        if (win && !win.isDestroyed()) {
-          win.removeListener('focus', this.mediaFocusHandler);
-          win.removeListener('restore', this.mediaFocusHandler);
-          win.removeListener('show', this.mediaFocusHandler);
-        }
-      } catch {}
-      this.mediaFocusHandler = null;
-    }
+    this.detachMediaFocusListeners();
+    this.shellMediaFocusBound = false;
     // A queued wake-and-wait must not hold a disposed host's promise open.
     this.tabReadyWaits?.clear();
     this.isDisposed = true;

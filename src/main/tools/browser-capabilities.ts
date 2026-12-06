@@ -4491,7 +4491,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
       properties: {
         tabId: { type: 'string' },
         paneId: { type: 'string', enum: ['desktop', 'mobile'] },
-        format: { type: 'string', enum: ['png', 'jpeg'], description: 'png (default) is validated as PNG bytes; jpeg stages a smaller file for very tall pages. A page taller than the single-capture limit is captured in tiles and stitched' },
+        format: { type: 'string', enum: ['png', 'jpeg'], description: 'png (default <= 8000 device px, or whenever saveTo ends in .png) or jpeg; pages > 8000 device px default to JPEG 85 unless format:"png" is set, and very tall pages are tiled and stitched' },
         quality: { type: 'number', description: 'JPEG quality 1-100 (default 85); ignored for png' },
         leaseToken: { type: 'string', description: 'Evidence-run artifact lease token from artifact.preflight; required while the run holds an exclusive lease' },
         expectedUrl: { type: 'string', description: 'Expected route URL for route identity gate assertion' },
@@ -4507,6 +4507,8 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
       if (params.quality !== undefined && (typeof params.quality !== 'number' || !Number.isFinite(params.quality) || params.quality < 1 || params.quality > 100)) {
         throw new CapabilityError('INVALID_ARGUMENT', 'anti.screenshot.full_page quality must be a number between 1 and 100');
       }
+      const saveToForcesPng = params.format === undefined && typeof params.saveTo === 'string' && /\.png$/i.test(params.saveTo.trim());
+      const effectiveFormat = params.format ?? (saveToForcesPng ? 'png' : undefined);
       return captureWithSaveTo(() => browser.screenshotFullPage(
         context.browserTarget as BrowserTarget,
         context.runId || 'run-unbound',
@@ -4519,8 +4521,9 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
           timeoutMs: FULL_PAGE_CAPTURE_EXECUTION_BUDGET_MS,
           expectedUrl: params.expectedUrl,
           materializeDataSrc: params.materializeDataSrc,
-          ...(params.format ? { format: params.format } : {}),
+          ...(effectiveFormat ? { format: effectiveFormat } : {}),
           ...(params.quality !== undefined ? { quality: params.quality } : {}),
+          ...(params.saveTo !== undefined ? { saveTo: params.saveTo } : {}),
         }
       ), params.saveTo, context);
     },

@@ -1,17 +1,26 @@
 import { describe, it } from 'node:test';
 import * as assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import {
   FULL_PAGE_AUTO_JPEG_DEVICE_PX,
   FULL_PAGE_FIRST_ATTEMPT_BOUND_MS,
   FULL_PAGE_GATED_FIRST_ATTEMPT_BOUND_MS,
   FULL_PAGE_RETRY_SLICE_DEVICE_PX,
+  GOOGLE_PROPERTY_HOST_RE,
   TabDevToolsHost,
   VIEWPORT_FIRST_ATTEMPT_BOUND_MS,
   VIEWPORT_GATED_FIRST_ATTEMPT_BOUND_MS,
   computeRasterAttemptPlan,
 } from '../../src/main/browser/tab-devtools-host';
+import { TabAutomationHost, type TabAutomationContext } from '../../src/main/browser/tab-automation-host';
 import { CaptureError } from '../../src/main/verification/visual-capture';
-import { BrowserControlPort } from '../../src/main/tools/browser-control-port';
+import { BrowserControlPort, type BrowserHostPort } from '../../src/main/tools/browser-control-port';
+import { CapabilityCatalogue } from '../../src/main/tools/capability-catalogue';
+import { registerBrowserCapabilities } from '../../src/main/tools/browser-capabilities';
+import { ArtifactStore } from '../../src/main/tools/artifact-store';
+import type { CapabilityRequestContext, RuntimeLease } from '../../src/shared/control-plane-contracts';
 import { createCaptureHarness, makeSolidPng } from './capture-host-harness';
 
 function makeValidJpeg(width: number, height: number): Buffer {
@@ -417,5 +426,246 @@ describe('capture timeout early recovery and double-rAF frame gate', () => {
 
     const pngRes = await port.screenshotFullPage(target, 'run-fp', 'att-2', 'tab-1', 'desktop', { format: 'png' });
     assert.equal((pngRes.receipt as { format?: string } | undefined)?.format, 'png');
+  });
+});
+
+describe('QA Round 1 hardening: settle probes, activity stamps, and full_page saveTo format', () => {
+  const makeTestJpeg = (width: number, height: number): Buffer =>
+    Buffer.from([
+      0xff, 0xd8,
+      0xff, 0xc0, 0x00, 0x0b, 0x08, (height >> 8) & 0xff, height & 0xff, (width >> 8) & 0xff, width & 0xff, 0x01, 0x01, 0x11, 0x00,
+      0xff, 0xd9,
+    ]);
+
+  it('syncs GOOGLE_PROPERTY_HOST_RE with tab-preload hosts including TLDs and googleapis/1e100/gvt1', () => {
+    for (const host of [
+      'www.googleapis.com',
+      'accounts.google.com',
+      'google.co.uk',
+      'google.com.vn',
+      '1e100.net',
+      'redirector.gvt1.com',
+      'www.youtube.com',
+      'youtu.be',
+      'ssl.gstatic.com',
+    ]) {
+      assert.equal(GOOGLE_PROPERTY_HOST_RE.test(host), true, `expected ${host} to match`);
+    }
+    for (const host of ['example.com', 'mygoogle.com', 'evil-googleapis.com']) {
+      assert.equal(GOOGLE_PROPERTY_HOST_RE.test(host), false, `expected ${host} not to match`);
+    }
+  });
+
+  it('re-reads visual activity after runWithAttachedTabView attach so flushed mutations disable fast-skip', async () => {
+    let visualActivityAt = Date.now() - 15_000;
+    let sampleScriptsSeen = 0;
+    const harness = createCaptureHarness({
+      frameAlive: () => true,
+      surface: { dpr: 1, vw: 200, vh: 600 },
+      onScript: (script) => {
+        if (script.includes('scrollWidth')) {
+          sampleScriptsSeen += 1;
+          return {
+            readyState: 'complete',
+            fontsStatus: 'loaded',
+            fontsSettled: true,
+            totalImages: 0,
+            loadedImages: 0,
+            pendingImages: 0,
+            brokenImages: 0,
+            imagesSettled: true,
+            imageUrls: [],
+            finiteRunningAnimations: 0,
+            scrollHeight: 600,
+            clientHeight: 600,
+            docHeight: 600,
+            scrollWidth: 200,
+            srclessImages: 0,
+          };
+        }
+        if (script.includes('document.fonts')) return true;
+        return undefined;
+      },
+    });
+    harness.setActiveTab('tab-2');
+    harness.ctx.getLastVisualActivityAt = () => visualActivityAt;
+    harness.ctx.runWithAttachedTabView = async (_view, action) => {
+      // Simulate tab-preload flushing a hidden DOM mutation on visibilitychange when attached.
+      visualActivityAt = Date.now();
+      return await action();
+    };
+    const devTools = new TabDevToolsHost(harness.ctx);
+    (devTools as unknown as { sendCdpCommand: (wc: unknown, method: string, params?: Record<string, unknown>) => Promise<unknown> }).sendCdpCommand =
+      (harness.devTools as unknown as { sendCdpCommand: (wc: unknown, method: string, params?: Record<string, unknown>) => Promise<unknown> }).sendCdpCommand;
+    try {
+      const envelope = await devTools.captureVerificationScreenshot(undefined, 'tab-1', 'desktop');
+      assert.equal(envelope.backend, 'cdp');
+      assert.ok(sampleScriptsSeen >= 2, `expected full settle (>=2 samples, no fast-skip) after attach update, saw ${sampleScriptsSeen}`);
+    } finally {
+      devTools.dispose();
+    }
+  });
+
+  it('stamps noteVisualActivity after BrowserControlPort.eval and evalInFrame even when evaluation throws', async () => {
+    const noted: Array<string | undefined> = [];
+    const target = { tabId: 'tab-1', projectId: 'p1', workspaceId: 'w1', runtimeId: 'r1', browserEpoch: 1, documentGeneration: 1 };
+    const host: BrowserHostPort = {
+      getTabList: () => [{ id: 'tab-1' }],
+      navigate: () => true,
+      reload: () => true,
+      getDom: async () => '<html></html>',
+      captureScreenshot: async () => 'png',
+      evalJs: async (expr) => {
+        if (expr.includes('boom')) throw new Error('eval failed');
+        return 42;
+      },
+      evalJsInFrame: async (expr) => {
+        if (expr.includes('boom')) throw new Error('frame failed');
+        return 'ok';
+      },
+      noteVisualActivity: (tabId) => { noted.push(tabId); },
+    };
+    const port = new BrowserControlPort(host);
+    assert.equal(await port.eval(target, '21 * 2', 'tab-1'), 42);
+    await assert.rejects(() => port.eval(target, 'boom()', 'tab-1'));
+    assert.equal(await port.evalInFrame(target, '1 + 1', { frameUrl: 'child' }, 'tab-1'), 'ok');
+    await assert.rejects(() => port.evalInFrame(target, 'boom()', { frameUrl: 'child' }, 'tab-1'));
+    assert.deepEqual(noted, ['tab-1', 'tab-1', 'tab-1', 'tab-1']);
+  });
+
+  it('stamps noteVisualActivity again in finally after an awaited slow TabAutomationHost.dispatchAgentAction', async () => {
+    const trace: string[] = [];
+    const wc = {
+      id: 99,
+      isDestroyed: () => false,
+      getURL: () => 'https://example.com',
+      executeJavaScript: async () => ({ ok: true, executed: true }),
+      executeJavaScriptInIsolatedWorld: async () => ({ ok: true, executed: true }),
+    } as unknown as Electron.WebContents;
+    const tabRecord = {
+      state: { id: 'tab-1', url: 'https://example.com', splitMode: false, aiState: 'idle' },
+      focusedPane: 'desktop',
+      view: { webContents: wc },
+    };
+    const ctx = {
+      getTabWebContents: () => wc,
+      getTabRecord: (id: string) => (id === 'tab-1' ? tabRecord : undefined),
+      getAutomationTabId: () => 'tab-1',
+      getActiveTabId: () => 'tab-1',
+      getBrowserEpoch: () => 1,
+      getSemanticDocumentGeneration: () => 1,
+      semanticRefRegistry: {} as TabAutomationContext['semanticRefRegistry'],
+      runTargetOperation: async <T>(_tabId: string, _pane: unknown, op: () => Promise<T>) => {
+        await new Promise((r) => setTimeout(r, 25));
+        try {
+          return await op();
+        } finally {
+          trace.push('op-finished');
+        }
+      },
+      broadcastState: () => {},
+      syncFrameBackdrop: () => {},
+      getAllTabs: function* () { yield ['tab-1', tabRecord] as unknown as [string, never]; },
+      noteVisualActivity: () => {
+        trace.push('noteVisualActivity');
+      },
+    } as unknown as TabAutomationContext;
+
+    const automation = new TabAutomationHost(ctx);
+    try {
+      const res = await automation.dispatchAgentAction('clear', { tabId: 'tab-1' });
+      assert.equal(res.success, true);
+      assert.deepEqual(trace, ['noteVisualActivity', 'op-finished', 'noteVisualActivity']);
+    } finally {
+      automation.dispose();
+    }
+  });
+
+  it('anti.screenshot.full_page documents auto-JPEG threshold and preserves PNG bytes when saveTo ends in .png', async () => {
+    const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-fp-saveto-')));
+    const workspaceDir = path.join(tmpRoot, 'ws');
+    const artifactsDir = path.join(tmpRoot, 'artifacts');
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(artifactsDir, { recursive: true });
+    const harness = createCaptureHarness({
+      frameAlive: () => true,
+      surface: { dpr: 1, vw: 100, vh: 500 },
+      documentHeight: 9000,
+      onCapture: (params) => {
+        if (params.format === 'jpeg') {
+          return { data: makeTestJpeg(100, 9000).toString('base64') };
+        }
+        return { data: makeSolidPng(100, 9000, 77).toString('base64') };
+      },
+    });
+    const host: BrowserHostPort = {
+      getTabList: () => [{ id: 'tab-1' }],
+      navigate: () => true,
+      reload: () => true,
+      getDom: async () => '<html></html>',
+      captureScreenshot: async () => '',
+      evalJs: async (script) => harness.mockWc.executeJavaScript(script),
+      readRenderSurface: async () => ({ vw: 100, vh: 500, dpr: 1, scrollX: 0, scrollY: 0, docH: 9000, readyState: 'complete', hidden: false }),
+      reapplyTabGeometry: async (_t, _p, before) => ({ restored: true, attempts: 1, before, after: before }),
+      captureVerificationScreenshot: (rect, tabId, paneId, opts) =>
+        harness.devTools.captureVerificationScreenshot(rect as never, tabId, paneId, opts),
+    };
+    const port = new BrowserControlPort(host, new ArtifactStore({ root: artifactsDir }));
+    const projectId = 'proj-saveto';
+    const workspaceId = 'ws-saveto';
+    const catalogue = new CapabilityCatalogue({
+      runtime: { mode: 'standalone', lifecycle: 'active' },
+      projectId,
+      workspaceId,
+      runtimeId: 'run-1',
+      hostEpoch: 1,
+      workspaceRegistry: {
+        get: () => ({ id: workspaceId, projectId, rootPath: workspaceDir, state: 'attached', createdAt: 0, updatedAt: 0 }),
+      },
+    } as unknown as ConstructorParameters<typeof CapabilityCatalogue>[0]);
+    registerBrowserCapabilities(catalogue, port);
+
+    const lease: RuntimeLease = {
+      token: 'lease-tok',
+      expiresAt: Date.now() + 60_000,
+      runtimeId: 'run-1',
+      projectId,
+      workspaceId,
+      protocolVersion: 1,
+      hostEpoch: 1,
+      ownerPid: process.pid,
+      issuedAt: Date.now(),
+    };
+    const context: CapabilityRequestContext = {
+      lease,
+      leaseToken: 'lease-tok',
+      projectId,
+      workspaceId,
+      runId: 'run-1',
+      attemptId: 'att-saveto',
+      browserTarget: { projectId, workspaceId, runtimeId: 'run-1', tabId: 'tab-1', browserEpoch: 1, documentGeneration: 1 },
+      grant: 'write',
+    };
+
+    try {
+      const cap = catalogue.get('anti.screenshot.full_page')!;
+      const formatDesc = ((cap.inputSchema.properties as Record<string, { description?: string }>).format?.description) ?? '';
+      assert.ok(formatDesc.includes('8000') && formatDesc.includes('.png') && formatDesc.includes('saveTo'), `unexpected format schema description: ${formatDesc}`);
+
+      const pngSave = await cap.execute({ saveTo: 'tall.PNG' }, context) as { savedTo?: string; receipt?: { format?: string } };
+      assert.equal(pngSave.receipt?.format, 'png');
+      assert.ok(pngSave.savedTo);
+      const pngBytes = fs.readFileSync(pngSave.savedTo!);
+      assert.deepEqual([...pngBytes.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47]);
+
+      const jpgSave = await cap.execute({ saveTo: 'tall.jpg' }, context) as { savedTo?: string; receipt?: { format?: string } };
+      assert.equal(jpgSave.receipt?.format, 'jpeg');
+      assert.ok(jpgSave.savedTo);
+      const jpgBytes = fs.readFileSync(jpgSave.savedTo!);
+      assert.deepEqual([...jpgBytes.subarray(0, 3)], [0xff, 0xd8, 0xff]);
+    } finally {
+      harness.devTools.dispose();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });
