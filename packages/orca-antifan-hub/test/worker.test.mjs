@@ -1197,6 +1197,58 @@ test('project naming uses record.project for project rows and parent/leaf on gen
   assert.equal(byPath.get('C:/Users/Admin/orca/workspaces/AntiFan/worker'), 'AntiFan/worker');
 });
 
+test('generic platform/client leaf names use parent/leaf even without siblings, and multiple Haravan folders stay disambiguated', async (t) => {
+  const registry = createStatefulRegistryHandler();
+  const server = await startMockRegistryServer(registry.handler);
+  t.after(() => server.close());
+  await withRegistryPort(t, server.port);
+
+  // Case A: solo generic leaf folders (no duplicate names in workspace.list)
+  const soloProjects = [
+    { id: 'p-nova', name: 'Haravan', kind: 'folder', hostId: 'local', path: 'E:/Work/themes/devs2/S2 Tech Nova/Haravan' },
+    { id: 'p-sapo', name: 'Sapo', kind: 'folder', hostId: 'local', path: 'E:/Work/themes/devs2/S2 Alpha/Sapo' },
+    { id: 'p-shop', name: 'Shopify', kind: 'folder', hostId: 'local', path: 'E:/Work/themes/devs2/S2 Beta/Shopify' },
+    { id: 'p-cli', name: 'client', kind: 'folder', hostId: 'local', path: 'E:/Work/apps/F1GENZ Review/client' },
+  ];
+  const soloWorkspaces = [
+    { id: 'ws-nova', kind: 'folder', name: 'Haravan', project: 'Haravan', projectId: 'p-nova', path: 'E:/Work/themes/devs2/S2 Tech Nova/Haravan', branch: null, hostId: 'local' },
+    { id: 'ws-sapo', kind: 'folder', name: 'Sapo', project: 'Sapo', projectId: 'p-sapo', path: 'E:/Work/themes/devs2/S2 Alpha/Sapo', branch: null, hostId: 'local' },
+    { id: 'ws-shop', kind: 'folder', name: 'Shopify', project: 'Shopify', projectId: 'p-shop', path: 'E:/Work/themes/devs2/S2 Beta/Shopify', branch: null, hostId: 'local' },
+    { id: 'ws-cli', kind: 'folder', name: 'client', project: 'client', projectId: 'p-cli', path: 'E:/Work/apps/F1GENZ Review/client', branch: null, hostId: 'local' },
+  ];
+
+  const hostSolo = createMockOrca({ workspaces: soloWorkspaces, projects: soloProjects, supportsProjectList: true });
+  await activate(hostSolo.orca);
+  await whenActivationSettled();
+
+  const soloByPath = new Map(registry.posts.map((body) => [body.path, body.name]));
+  assert.equal(soloByPath.get('E:/Work/themes/devs2/S2 Tech Nova/Haravan'), 'S2 Tech Nova/Haravan');
+  assert.equal(soloByPath.get('E:/Work/themes/devs2/S2 Alpha/Sapo'), 'S2 Alpha/Sapo');
+  assert.equal(soloByPath.get('E:/Work/themes/devs2/S2 Beta/Shopify'), 'S2 Beta/Shopify');
+  assert.equal(soloByPath.get('E:/Work/apps/F1GENZ Review/client'), 'F1GENZ Review/client');
+  await deactivate();
+
+  // Case B: multiple Haravan leaf folders together remain distinct
+  registry.posts.length = 0;
+  registry.rows.length = 0;
+  const multiProjects = [
+    { id: 'p-move', name: 'Haravan', kind: 'folder', hostId: 'local', path: 'E:/Work/themes/devs2/S2 Move Express/Haravan' },
+    { id: 'p-tech', name: 'Haravan', kind: 'folder', hostId: 'local', path: 'E:/Work/themes/devs2/S2 Tech Nova/Haravan' },
+  ];
+  const multiWorkspaces = [
+    { id: 'ws-move', kind: 'folder', name: 'Haravan', project: 'Haravan', projectId: 'p-move', path: 'E:/Work/themes/devs2/S2 Move Express/Haravan', branch: null, hostId: 'local' },
+    { id: 'ws-tech', kind: 'folder', name: 'Haravan', project: 'Haravan', projectId: 'p-tech', path: 'E:/Work/themes/devs2/S2 Tech Nova/Haravan', branch: null, hostId: 'local' },
+  ];
+
+  const hostMulti = createMockOrca({ workspaces: multiWorkspaces, projects: multiProjects, supportsProjectList: true });
+  await activate(hostMulti.orca);
+  await whenActivationSettled();
+
+  const multiByPath = new Map(registry.posts.map((body) => [body.path, body.name]));
+  assert.equal(multiByPath.get('E:/Work/themes/devs2/S2 Move Express/Haravan'), 'S2 Move Express/Haravan');
+  assert.equal(multiByPath.get('E:/Work/themes/devs2/S2 Tech Nova/Haravan'), 'S2 Tech Nova/Haravan');
+});
+
 test('reconcile single-flight guard coalesces concurrent triggers into at most one trailing pass', async (t) => {
   let getProjectsCount = 0;
   let gateFirstPass = false;

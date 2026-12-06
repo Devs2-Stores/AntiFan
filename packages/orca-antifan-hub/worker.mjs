@@ -192,7 +192,7 @@ export function normalizeWorkspacePath(rawPath) {
   return isWinStyle ? stripped.toLowerCase() : stripped;
 }
 
-const GENERIC_WORKSPACE_NAMES = new Set(['main', 'master', 'worker']);
+const GENERIC_WORKSPACE_NAMES = new Set(['main', 'master', 'worker', 'haravan', 'sapo', 'shopify', 'client']);
 
 export function deriveWorkspaceName(name, rawPath) {
   const trimmedName = readTrimmed(name);
