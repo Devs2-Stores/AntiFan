@@ -158,7 +158,7 @@ test('retired browser_find routing row is behaviour-preserving: alias is absent 
 // wrong and callers get whichever behaviour the routing row happens to pick.
 // This is the per-row proof the deferred routing sweep needs, asserted so a
 // future divergence cannot hide behind the row.
-test('every shadowing routing row agrees with its registration on the port method', () => {
+test('every shadowing routing row agrees with its registration on the port method', async () => {
   const { CapabilityCatalogue } = require(path.join(COMPILED, 'main/tools/capability-catalogue.js'));
   const { makeControlPlaneId } = require(path.join(COMPILED, 'shared/control-plane-contracts.js'));
   const { registerBrowserCapabilities } = require(path.join(COMPILED, 'main/tools/browser-capabilities.js'));
@@ -185,13 +185,25 @@ test('every shadowing routing row agrees with its registration on the port metho
     name: 'p', note: 'p', releaseId: 'p', fromNodeId: 'p', depth: 1, phase: 'p', gate: 'p', regressionId: 'p',
     tabId: 'tab-1', paneId: 'desktop', width: 800, height: 600, selector: '.x', ref: '@e1', text: 'x', key: 'Enter',
     action: 'click', steps: [], actions: [], deltaY: 1, zoomFactor: 1, presetId: 'p', operation: 'apply', id: 'i',
-    artifactId: 'a', path: 'p', outputPath: 'p', expression: '1', frameUrl: 'f', claimId: 'c',
+    artifactId: 'a', path: 'p', outputPath: 'p', expression: '1', frameUrl: 'f', claimId: 'c', includeEffects: false,
   };
-  const portMethodFor = (name) => {
+  const paramsFor = (def) => {
+    const inp = { ...SENTINEL };
+    const oneOf = def?.inputSchema?.oneOf;
+    if (
+      Array.isArray(oneOf) &&
+      oneOf.some((g) => Array.isArray(g?.required) && g.required.includes('actions')) &&
+      oneOf.some((g) => Array.isArray(g?.required) && g.required.includes('steps'))
+    ) {
+      delete inp.steps;
+    }
+    return inp;
+  };
+  const portMethodFor = async (name) => {
     const def = catalogue.get(name);
     if (!def) return null;
     calls.length = 0;
-    try { def.execute({ ...SENTINEL }, {}); } catch { /* a throwing binding still records the method it reached for */ }
+    try { await def.execute(paramsFor(def), {}); } catch { /* a throwing binding still records the method it reached for */ }
     return calls[0] ? calls[0][0] : '(none)';
   };
 
@@ -200,8 +212,10 @@ test('every shadowing routing row agrees with its registration on the port metho
   assert.ok(rows.length > 0, 'positive control: the sweep has rows to check');
   const divergent = [];
   for (const [advertised, target] of rows) {
-    const own = portMethodFor(advertised);
-    const routed = portMethodFor(target);
+    const own = await portMethodFor(advertised);
+    const routed = await portMethodFor(target);
+    assert.notEqual(own, '(none)', `${advertised} must invoke a port method`);
+    assert.notEqual(routed, '(none)', `${target} must invoke a port method`);
     if (own !== routed) divergent.push(`${advertised} binds ${own} but routes to ${target} which binds ${routed}`);
   }
   assert.deepEqual(divergent, [], 'a shadowing row must not change which port method runs');
