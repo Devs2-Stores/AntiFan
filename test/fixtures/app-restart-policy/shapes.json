@@ -707,6 +707,139 @@
       "note": "quoted absolute paths with spaces under AntiFan for run-electron.cjs and isolated script"
     },
     {
+      "id": "pass-run-electron-abs-quoted-bench",
+      "tool": "bash",
+      "input": { "command": "node \"E:/Work/apps/AntiFan/scripts/run-electron.cjs\" \"E:/Work/apps/AntiFan/scripts/benchmark-mcp-electron.cjs\" --samples 3" },
+      "expect": "pass",
+      "note": "quoted forward-slash absolute paths for run-electron.cjs and allowlisted benchmark script"
+    },
+    {
+      "id": "pass-run-electron-test-smoke-foo",
+      "tool": "bash",
+      "input": { "command": "node scripts/run-electron.cjs test/e2e/smoke-foo.cjs" },
+      "expect": "pass",
+      "note": "relative isolated test e2e entry via run-electron.cjs"
+    },
+    {
+      "id": "pass-run-electron-orca-worktree-abs",
+      "tool": "bash",
+      "input": { "command": "node \"C:\\Users\\Admin\\orca\\workspaces\\AntiFan\\antifan-orca-opt\\scripts\\run-electron.cjs\" \"C:\\Users\\Admin\\orca\\workspaces\\AntiFan\\antifan-orca-opt\\scripts\\benchmark-mcp-electron.cjs\" --samples 3" },
+      "expect": "pass",
+      "note": "Orca AntiFan worktree absolute paths for run-electron.cjs and allowlisted benchmark script"
+    },
+    {
+      "id": "block-launch-run-electron-decoy-single-quoted",
+      "tool": "bash",
+      "input": { "command": "node \"scripts/run-ele\"\"ctron.cjs\" . --note=\"run-electron.cjs 'scripts/bench.cjs'\"" },
+      "expect": "block",
+      "note": "QA R1 Must-1 decoy note + quote-split obfuscation with dot target"
+    },
+    {
+      "id": "block-launch-run-electron-decoy-trailing-space",
+      "tool": "bash",
+      "input": { "command": "node \"scripts/run-ele\"\"ctron.cjs\" . --note=\"run-electron.cjs scripts/bench.cjs \"" },
+      "expect": "block",
+      "note": "QA R1 Must-1 decoy note trailing space + quote-split obfuscation with dot target"
+    },
+    {
+      "id": "block-launch-run-electron-env-prefix-decoy",
+      "tool": "bash",
+      "input": { "command": "FOO=\"run-electron.cjs scripts/a.cjs \" node \"E:/Work/apps/AntiFan/scripts/run-ele\"\"ctron.cjs\" \"E:/Work/apps/AntiFan\"" },
+      "expect": "block",
+      "note": "QA R1 Must-1 env prefix decoy + obfuscated run-electron.cjs launching app root"
+    },
+    {
+      "id": "block-launch-run-electron-dev-mjs",
+      "tool": "bash",
+      "input": { "command": "node E:/Work/apps/AntiFan/scripts/run-electron.cjs scripts/dev.mjs" },
+      "expect": "block",
+      "note": "QA R1 Must-2 non-allowlisted scripts/dev.mjs"
+    },
+    {
+      "id": "block-launch-run-electron-kill-all-mjs",
+      "tool": "bash",
+      "input": { "command": "node E:/Work/apps/AntiFan/scripts/run-electron.cjs scripts/kill-all.mjs --daemon" },
+      "expect": "block",
+      "note": "QA R1 Must-2 dangerous scripts/kill-all.mjs"
+    },
+    {
+      "id": "block-launch-run-electron-quoted-traversal",
+      "tool": "bash",
+      "input": { "command": "node E:/Work/apps/AntiFan/scripts/run-electron.cjs scripts/\"..\"/index.cjs" },
+      "expect": "block",
+      "note": "QA R1 Must-3 partial-quoted path traversal"
+    },
+    {
+      "id": "block-launch-run-electron-concat-quote-traversal",
+      "tool": "bash",
+      "input": { "command": "node E:/Work/apps/AntiFan/scripts/run-electron.cjs \"scripts/a.cjs\"\"/../../.\"" },
+      "expect": "block",
+      "note": "QA R1 Must-3 adjacent concatenated quotes path traversal to repo root"
+    },
+    {
+      "id": "block-launch-run-electron-backtick-cmdsub-dot",
+      "tool": "bash",
+      "input": { "command": "node scripts/run-electron.cjs `scripts/bench.cjs` ." },
+      "expect": "block",
+      "note": "QA R1 Must-3 backtick decoy before dot app launch"
+    },
+    {
+      "id": "block-launch-run-electron-outside-repo-abs",
+      "tool": "bash",
+      "input": { "command": "node E:/Work/apps/AntiFan/scripts/run-electron.cjs C:/Temp/scripts/launch-live.cjs" },
+      "expect": "block",
+      "note": "QA R1 Should-1 external absolute script outside AntiFan tree"
+    },
+    {
+      "id": "block-launch-run-electron-extra-positional-dot",
+      "tool": "bash",
+      "input": { "command": "node scripts/run-electron.cjs scripts/bench.cjs ." },
+      "expect": "block",
+      "note": "extra positional dot argument after allowlisted script"
+    },
+    {
+      "id": "block-launch-run-electron-bool-flag-dot",
+      "tool": "bash",
+      "input": { "command": "node scripts/run-electron.cjs scripts/bench.cjs --allow-eval ." },
+      "expect": "block",
+      "note": "dot argument after boolean flag on run-electron.cjs"
+    },
+    {
+      "id": "block-launch-run-electron-node-test-bypass",
+      "tool": "bash",
+      "input": { "command": "node scripts/run-electron.cjs . --test" },
+      "expect": "block",
+      "note": "isDataOnlyStage must not treat node run-electron.cjs . --test as test runner"
+    },
+    {
+      "id": "block-launch-run-electron-flag-before-dot",
+      "tool": "bash",
+      "input": { "command": "node scripts/run-electron.cjs --no-eval ." },
+      "expect": "block",
+      "note": "non-state-record flag before dot entry"
+    },
+    {
+      "id": "block-launch-run-electron-temp-antifan-dir",
+      "tool": "bash",
+      "input": { "command": "node E:/Work/apps/AntiFan/scripts/run-electron.cjs C:/Temp/AntiFan/scripts/benchmark-evil.cjs" },
+      "expect": "block",
+      "note": "absolute path containing AntiFan under Temp directory must be refused"
+    },
+    {
+      "id": "block-launch-run-electron-dollar-sub-var",
+      "tool": "bash",
+      "input": { "command": "node scripts/run-electron.cjs $ENTRY" },
+      "expect": "block",
+      "note": "shell variable as run-electron.cjs entry must fail closed"
+    },
+    {
+      "id": "block-launch-run-electron-trailing-var",
+      "tool": "bash",
+      "input": { "command": "node scripts/run-electron.cjs scripts/benchmark-mcp-electron.cjs --out $VAR" },
+      "expect": "block",
+      "note": "shell variable expansion in trailing args of run-electron.cjs must fail closed"
+    },
+    {
       "id": "block-launch-run-electron-rel-no-entry",
       "tool": "bash",
       "input": { "command": "node scripts/run-electron.cjs --allow-eval" },

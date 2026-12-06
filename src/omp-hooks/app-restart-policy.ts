@@ -394,6 +394,7 @@ interface ShellToken {
   raw: string;
   value: string;
   quoted: boolean;
+  unclosedQuote?: boolean;
 }
 
 /**
@@ -539,13 +540,13 @@ function tokenizeStage(stage: string): ShellToken[] {
   let raw = "";
   let value = "";
   let quoted = false;
-  let quote: '"' | "'" | "`" | null = null;
+  let quote: '"' | "'" | null = null;
   let parenDepth = 0;
   let braceDepth = 0;
 
-  const flush = (): void => {
+  const flush = (unclosedQuote = false): void => {
     if (raw.length > 0) {
-      tokens.push({ raw, value, quoted });
+      tokens.push(unclosedQuote ? { raw, value, quoted, unclosedQuote: true } : { raw, value, quoted });
       raw = "";
       value = "";
       quoted = false;
@@ -556,13 +557,15 @@ function tokenizeStage(stage: string): ShellToken[] {
     const ch = stage.charAt(i);
     if (quote !== null) {
       raw += ch;
-      if ((ch === "\\" && quote !== "'") || (ch === "`" && quote === '"')) {
+      if (ch === "\\" && quote === '"') {
         const next = stage.charAt(i + 1);
-        if (next.length > 0) {
+        if (next === '"' || next === "\\" || next === "$" || next === "`") {
           raw += next;
           value += next;
           i += 1;
+          continue;
         }
+        value += ch;
         continue;
       }
       if (ch === quote) {
@@ -572,7 +575,7 @@ function tokenizeStage(stage: string): ShellToken[] {
       }
       continue;
     }
-    if (ch === '"' || ch === "'" || ch === "`") {
+    if (ch === '"' || ch === "'") {
       quote = ch;
       quoted = true;
       raw += ch;
@@ -599,7 +602,7 @@ function tokenizeStage(stage: string): ShellToken[] {
     raw += ch;
     value += ch;
   }
-  flush();
+  flush(quote !== null);
   return tokens;
 }
 
@@ -827,7 +830,10 @@ function isDataOnlyStage(stage: string, tokens: ShellToken[]): boolean {
   if (verb === "node" || verb === "bun") {
     const hasInline = args.some((t) => t.value === "-e" || t.value === "--eval" || t.value === "-p" || t.value === "--print");
     if (hasInline) return false;
-    return args.some((t) => t.value === "--test" || t.value === "test");
+    if (stageMentionsRunElectron(stage, tokens)) return false;
+    return verb === "bun"
+      ? args.some((t) => t.value === "--test" || t.value === "test")
+      : args.some((t) => t.value === "--test");
   }
   return false;
 }
@@ -841,80 +847,200 @@ const APP_ROOT_ARG_RE = /(?:^|[\s"'`=,(])(?:\.|[A-Za-z]:[\\/]+(?:[^\s"'`,;]*?[\\
 // The tree's own electron binary IS the live app, with or without a root argument: `Start-Process -FilePath
 // "...\apps\AntiFan\node_modules\electron\dist\electron.exe"` launches the owner's app from an agent desktop.
 const APP_TREE_BIN_RE = /apps[\\/]+AntiFan(?:-WebHub)?[\\/](?:[^\s"'`,;]*[\\/])?electron(?:\.exe)?(?=$|[\s"'`,;)])/i;
-const RUN_ELECTRON_RE = /(?:^|[\s"'`=,(&/\\])run-electron\.cjs(?=$|[\s"'`,;)])/gi;
-const RUN_ELECTRON_SINGLE_RE = /(?:^|[\s"'`=,(&/\\])run-electron\.cjs(?=$|[\s"'`,;)])/i;
+const RUN_ELECTRON_SUBSTR_RE = /run-electron\.cjs/i;
+const SHELL_META_RE = /[`$^%<>|&;*?]|\$\(|\$\{/;
+const RUN_ELECTRON_TRAILING_META_RE = /[`^]|\$(?:[({A-Za-z_])/;
+const SAFE_ISOLATED_SCRIPT_FILE_RE = /^(?:benchmark|bench|smoke|probe|verify|test|repro|certify|render|toolbar|visual)[a-z0-9._-]*\.(?:cjs|mjs)$/i;
+const SAFE_PATH_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
+const ANTIFAN_DIR_SEGMENT_RE = /^antifan(?:-webhub)?$/i;
+const TEMP_DIR_SEGMENT_RE = /^(?:temp|tmp)$/i;
+const RUN_ELECTRON_BOOL_FLAGS = new Set(["--allow-eval", "--no-eval", "--production", "--mcp-high-risk"]);
 
-function readRunElectronFirstEntry(rest: string): string | null {
-  let i = 0;
-  // Consume any closing quote left over from the `run-electron.cjs` token itself.
-  while (i < rest.length && (rest[i] === '"' || rest[i] === "'" || rest[i] === "`")) i += 1;
-  const tokens: string[] = [];
-  while (i < rest.length) {
-    while (i < rest.length && /[\s,]/.test(rest[i]!)) i += 1;
-    if (i >= rest.length) break;
-    const ch = rest[i]!;
-    if (ch === ";" || ch === "|" || ch === "&" || ch === ")" || ch === "\r" || ch === "\n") break;
-    if (ch === '"' || ch === "'" || ch === "`") {
-      const q = ch;
-      i += 1;
-      const start = i;
-      while (i < rest.length && rest[i] !== q) i += 1;
-      tokens.push(rest.slice(start, i));
-      if (i < rest.length && rest[i] === q) i += 1;
-    } else {
-      const start = i;
-      while (i < rest.length && !/[\s,;)|&\r\n]/.test(rest[i]!)) i += 1;
-      tokens.push(rest.slice(start, i));
-    }
-  }
-  for (let t = 0; t < tokens.length; t += 1) {
-    const tok = tokens[t]!;
-    if (tok === "--state-record") {
-      t += 1;
-      continue;
-    }
-    if (tok.startsWith("--state-record=")) continue;
-    return tok;
-  }
-  return null;
+function stageMentionsRunElectron(stage: string, tokens: ShellToken[]): boolean {
+  const views = [stage, unquote(stage), unquote(stage).replace(/\\(?=[A-Za-z0-9._-])/g, "")];
+  if (views.some((v) => RUN_ELECTRON_SUBSTR_RE.test(v))) return true;
+  return tokens.some((t) => RUN_ELECTRON_SUBSTR_RE.test(t.value) || RUN_ELECTRON_SUBSTR_RE.test(unquote(t.raw)));
 }
 
-function isSafeIsolatedRunElectronEntry(entry: string): boolean {
-  const norm = stripOuterQuotes(entry.trim()).replace(/\\/g, "/");
-  if (!norm || norm.startsWith("-") || norm === "." || norm === "..") return false;
-  if (/(?:^|\/)\.\.(?:$|\/)/.test(norm)) return false;
-  if (/(?:^|\/)run-electron\.cjs$/i.test(norm)) return false;
-  if (/(?:^|\/)(?:\.compiled|out|dist|src\/main)(?:\/|$)/i.test(norm)) return false;
-  return /(?:^|\/)(?:scripts|test)\/.+\.(?:cjs|mjs)$/i.test(norm);
+function isCleanShellToken(tok: ShellToken): boolean {
+  if (tok.unclosedQuote) return false;
+  const raw = tok.raw;
+  if (!raw) return false;
+  if (raw.includes("`")) return false;
+  if (!raw.includes('"') && !raw.includes("'")) return true;
+  if (raw.length >= 2) {
+    const first = raw.charAt(0);
+    const last = raw.charAt(raw.length - 1);
+    if ((first === '"' || first === "'") && last === first) {
+      const inner = raw.slice(1, -1);
+      return !inner.includes(first);
+    }
+  }
+  return false;
+}
+
+function extractAntifanRelativePath(normPath: string): { isAbsolute: boolean; relSegments: string[] } | null {
+  if (!normPath || normPath.includes("//") || /[\x00-\x1f]/.test(normPath)) return null;
+  if (normPath.startsWith("~/") || /^[A-Za-z]:(?!\/)/.test(normPath)) return null;
+  const isWinAbs = /^[A-Za-z]:\//.test(normPath);
+  const isPosixAbs = normPath.startsWith("/");
+  if (isWinAbs || isPosixAbs) {
+    const rest = isWinAbs ? normPath.slice(3) : normPath.slice(1);
+    if (!rest) return null;
+    const segments = rest.split("/");
+    if (segments.length === 0 || segments.some((s) => s === "" || s === "." || s === "..")) return null;
+    for (let k = 2; k < segments.length; k += 1) {
+      if (
+        segments[k - 2]!.toLowerCase() === "orca" &&
+        segments[k - 1]!.toLowerCase() === "workspaces" &&
+        ANTIFAN_DIR_SEGMENT_RE.test(segments[k]!) &&
+        k + 1 < segments.length &&
+        SAFE_PATH_SEGMENT_RE.test(segments[k + 1]!)
+      ) {
+        if (segments.slice(0, k - 2).some((s) => TEMP_DIR_SEGMENT_RE.test(s))) return null;
+        return { isAbsolute: true, relSegments: segments.slice(k + 2) };
+      }
+    }
+    for (let k = 0; k < segments.length; k += 1) {
+      if (ANTIFAN_DIR_SEGMENT_RE.test(segments[k]!)) {
+        if (segments.slice(0, k).some((s) => TEMP_DIR_SEGMENT_RE.test(s))) return null;
+        return { isAbsolute: true, relSegments: segments.slice(k + 1) };
+      }
+    }
+    return null;
+  }
+  const stripped = normPath.startsWith("./") ? normPath.slice(2) : normPath;
+  if (!stripped) return null;
+  const segments = stripped.split("/");
+  if (segments.length === 0 || segments.some((s) => s === "" || s === "." || s === "..")) return null;
+  return { isAbsolute: false, relSegments: segments };
+}
+
+function isSafeRunElectronLauncherToken(tok: ShellToken): boolean {
+  if (!isCleanShellToken(tok)) return false;
+  if (SHELL_META_RE.test(tok.raw) || SHELL_META_RE.test(tok.value)) return false;
+  const extracted = extractAntifanRelativePath(tok.value.trim().replace(/\\/g, "/"));
+  if (extracted === null || extracted.relSegments.length !== 2) return false;
+  return extracted.relSegments[0]!.toLowerCase() === "scripts" && extracted.relSegments[1]!.toLowerCase() === "run-electron.cjs";
+}
+
+function isSafeIsolatedRunElectronEntry(tok: ShellToken): boolean {
+  if (!isCleanShellToken(tok)) return false;
+  if (SHELL_META_RE.test(tok.raw) || SHELL_META_RE.test(tok.value)) return false;
+  const norm = tok.value.trim().replace(/\\/g, "/");
+  if (!norm || norm.startsWith("-")) return false;
+  const extracted = extractAntifanRelativePath(norm);
+  if (extracted === null) return false;
+  const rel = extracted.relSegments;
+  if (rel.length < 2 || rel.some((seg) => !SAFE_PATH_SEGMENT_RE.test(seg))) return false;
+  const top = rel[0]!.toLowerCase();
+  const file = rel[rel.length - 1]!;
+  if (top === "test") {
+    return /\.(?:cjs|mjs)$/i.test(file) && file.toLowerCase() !== "run-electron.cjs";
+  }
+  if (rel.length === 2 && top === "scripts") {
+    return SAFE_ISOLATED_SCRIPT_FILE_RE.test(rel[1]!);
+  }
+  return false;
+}
+
+function isDangerousTrailingArg(tok: ShellToken): boolean {
+  if (tok.unclosedQuote) return true;
+  if (RUN_ELECTRON_TRAILING_META_RE.test(tok.raw) || RUN_ELECTRON_TRAILING_META_RE.test(tok.value)) return true;
+  if (RUN_ELECTRON_SUBSTR_RE.test(tok.raw) || RUN_ELECTRON_SUBSTR_RE.test(unquote(tok.raw))) return true;
+  const norm = tok.value.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  const eqIdx = norm.indexOf("=");
+  const candidates = eqIdx >= 0 ? [norm, stripOuterQuotes(norm.slice(eqIdx + 1).trim()).replace(/\/+$/, "")] : [norm];
+  if (APP_ROOT_ARG_RE.test(tok.raw) || APP_ROOT_ARG_RE.test(tok.value)) return true;
+  for (const cand of candidates) {
+    if (cand === "." || cand === ".." || /(?:^|\/)\.\.(?:$|\/)/.test(cand)) return true;
+    if (/(?:^|\/)(?:\.compiled\/src\/main|src\/main)(?:\/|$)/i.test(cand)) return true;
+    if (/^[A-Za-z]:\//.test(cand) || cand.startsWith("/")) {
+      const extracted = extractAntifanRelativePath(cand);
+      if (extracted !== null && extracted.relSegments.length === 0) return true;
+    }
+  }
+  return false;
+}
+
+function isSafeRunElectronInvocation(stage: string, tokens: ShellToken[]): boolean {
+  if (tokens.some((t) => t.unclosedQuote) || stage.includes("`")) return false;
+  const effective = skipPrefixTokens(tokens);
+  const prefix = tokens.slice(0, tokens.length - effective.length);
+  for (const pre of prefix) {
+    if (
+      RUN_ELECTRON_SUBSTR_RE.test(pre.raw) ||
+      RUN_ELECTRON_SUBSTR_RE.test(pre.value) ||
+      RUN_ELECTRON_SUBSTR_RE.test(unquote(pre.raw)) ||
+      RUN_ELECTRON_TRAILING_META_RE.test(pre.raw) ||
+      RUN_ELECTRON_TRAILING_META_RE.test(pre.value)
+    ) {
+      return false;
+    }
+  }
+  const head = effective[0];
+  const launcher = effective[1];
+  if (!head || !launcher) return false;
+  if (!isCleanShellToken(head) || SHELL_META_RE.test(head.raw) || SHELL_META_RE.test(head.value)) return false;
+  if (commandVerbOf(head.value) !== "node") return false;
+  if (!isSafeRunElectronLauncherToken(launcher)) return false;
+
+  const runArgs = effective.slice(2);
+  let idx = 0;
+  while (idx < runArgs.length) {
+    const tok = runArgs[idx]!;
+    if (tok.value === "--state-record") {
+      const val = runArgs[idx + 1];
+      if (!val || isDangerousTrailingArg(val)) return false;
+      idx += 2;
+      continue;
+    }
+    if (tok.value.startsWith("--state-record=")) {
+      if (isDangerousTrailingArg(tok)) return false;
+      idx += 1;
+      continue;
+    }
+    break;
+  }
+
+  const entry = runArgs[idx];
+  if (!entry || !isSafeIsolatedRunElectronEntry(entry)) return false;
+
+  const trailing = runArgs.slice(idx + 1);
+  if (trailing.length > 0) {
+    if (!trailing[0]!.value.startsWith("-")) return false;
+    for (let j = 0; j < trailing.length; j += 1) {
+      const tok = trailing[j]!;
+      if (isDangerousTrailingArg(tok)) return false;
+      if (RUN_ELECTRON_BOOL_FLAGS.has(tok.value.toLowerCase()) && j + 1 < trailing.length) {
+        if (!trailing[j + 1]!.value.startsWith("-")) return false;
+      }
+    }
+  }
+  return true;
 }
 
 /** `run-antifan.vbs`, or electron from the AntiFan tree or handed the repo root, or unsafe `run-electron.cjs` target. */
-function liveAppLaunchOf(view: string, opts: { checkRunElectron?: boolean } = {}): string | null {
+function liveAppLaunchOf(view: string): string | null {
   if (LAUNCHER_VBS_RE.test(view)) return "run-antifan.vbs";
   if (APP_TREE_BIN_RE.test(view)) return "electron <repo AntiFan>";
   const bin = ELECTRON_BIN_RE.exec(view);
   if (bin !== null && APP_ROOT_ARG_RE.test(view.slice(bin.index + bin[0].length))) return "electron <repo AntiFan>";
-  if (opts.checkRunElectron !== false) {
-    RUN_ELECTRON_RE.lastIndex = 0;
-    let runMatch: RegExpExecArray | null;
-    while ((runMatch = RUN_ELECTRON_RE.exec(view)) !== null) {
-      const firstEntry = readRunElectronFirstEntry(view.slice(runMatch.index + runMatch[0].length));
-      if (!firstEntry || !isSafeIsolatedRunElectronEntry(firstEntry)) {
-        return "electron <repo AntiFan>";
-      }
-    }
-  }
   return null;
 }
 
-function detectLiveAppLaunch(stage: string): string | null {
+function detectLiveAppLaunch(stage: string, tokens: ShellToken[] = tokenizeStage(stage)): string | null {
   const direct = liveAppLaunchOf(stage);
   if (direct !== null) return direct;
   const unquoted = unquote(stage);
-  if (unquoted === stage) return null;
-  // Avoid false-positive splitting on quoted paths with spaces when `run-electron.cjs` was already verified un-obfuscated.
-  const checkRunElectron = !RUN_ELECTRON_SINGLE_RE.test(stage);
-  return liveAppLaunchOf(unquoted, { checkRunElectron });
+  if (unquoted !== stage) {
+    const unquotedLaunch = liveAppLaunchOf(unquoted);
+    if (unquotedLaunch !== null) return unquotedLaunch;
+  }
+  if (stageMentionsRunElectron(stage, tokens) && !isSafeRunElectronInvocation(stage, tokens)) {
+    return "electron <repo AntiFan>";
+  }
+  return null;
 }
 
 const PIPELINE_SHELL_SINK_VERBS = new Set(["iex", "invoke-expression", "powershell", "pwsh", "bash", "sh", "zsh", "dash", "cmd"]);
@@ -1394,7 +1520,7 @@ export function planAppRestartBash(
 
       // 5. Controlled restarts via `scripts/antifan-restart*.ps1` are allowed (script enforces safe quit + WinSta0 launch).
       // 6. Group D: launching the live app; from an agent shell it would run on a hidden desktop.
-      const launch = detectLiveAppLaunch(stage);
+      const launch = detectLiveAppLaunch(stage, tokens);
       if (launch !== undefined && launch !== null) {
         return blockOrApprove(
           approval,
