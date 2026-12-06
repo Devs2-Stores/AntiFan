@@ -261,6 +261,7 @@ function makeApi(state: unknown, mode: DispatchMode) {
     onStateUpdated: noop,
     onThemeQaState: noop,
     onFocusFind: noop,
+    onOpenTabSearch: noop,
     onFocusOmnibox: noop,
     onShowShortcuts: noop,
     onFindResult: noop,

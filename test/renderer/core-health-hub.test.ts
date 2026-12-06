@@ -115,6 +115,7 @@ function makeApi(state: unknown) {
     onStateUpdated: noop,
     onThemeQaState: noop,
     onFocusFind: noop,
+    onOpenTabSearch: noop,
     onFocusOmnibox: noop,
     onShowShortcuts: noop,
     onFindResult: noop,
