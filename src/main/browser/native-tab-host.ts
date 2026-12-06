@@ -12790,6 +12790,7 @@ export class NativeTabHost extends EventEmitter {
     const tab = this.tabs.get(tabId);
     const wc = tab?.view?.webContents;
     if (!tab || !wc || wc.isDestroyed() || this.sweepingEmulationTabs?.has(tabId)) return;
+    this.lastAppliedCdpUserAgent?.delete(wc);
     if (requestedViewportWidth({ ...tab.state, customViewport: tab.customViewport }) === null) return;
     // Best effort: a navigation that landed must not fail because the emulation could not be put back.
     try {
@@ -13114,11 +13115,12 @@ export class NativeTabHost extends EventEmitter {
       const finish = () => { if (!done) { done = true; resolve(true); } };
       const matchedNow = ${targetW} > 0 && Math.abs((window.innerWidth || 0) - ${targetW}) <= 1;
       const fallbackMs = matchedNow ? ${fastFallbackMs} : ${slowFallbackMs};
+      const scheduleFinish = () => { if (typeof queueMicrotask === 'function') queueMicrotask(finish); else Promise.resolve().then(finish); };
       const fallback = setTimeout(() => { try { window.dispatchEvent(new Event('resize')); } catch (e) {} finish(); }, fallbackMs);
       if (matchedNow) {
-        requestAnimationFrame(() => { clearTimeout(fallback); setTimeout(finish, 0); });
+        requestAnimationFrame(() => { clearTimeout(fallback); scheduleFinish(); });
       } else {
-        requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(fallback); setTimeout(finish, 0); }));
+        requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(fallback); scheduleFinish(); }));
       }
     })`;
     const bound = Promise.withResolvers<void>();
@@ -13162,6 +13164,44 @@ export class NativeTabHost extends EventEmitter {
         remedy: { tool: 'anti.browser.set_viewport', args: { tabId, width, height }, then: 'retry; anti.browser.set_device_preset is the alternative when it repeats' },
       }
     );
+  }
+
+  private lastAppliedCdpUserAgent?: WeakMap<Electron.WebContents, string>;
+  private cdpUaDetachWatched?: WeakSet<Electron.WebContents>;
+
+  private async applyCdpUserAgentOverrideIfChanged(
+    devTools: ReturnType<NativeTabHost['getDevToolsHost']>,
+    wc: Electron.WebContents,
+    userAgent: string,
+    acceptLanguage: string,
+    platform: string
+  ): Promise<void> {
+    const uaKey = `${userAgent}\0${acceptLanguage}\0${platform}`;
+    if (this.lastAppliedCdpUserAgent?.get(wc) === uaKey) return;
+    if (wc.debugger && typeof wc.debugger.once === 'function') {
+      const watched = (this.cdpUaDetachWatched ??= new WeakSet());
+      if (!watched.has(wc)) {
+        watched.add(wc);
+        try {
+          wc.debugger.once('detach', () => {
+            this.cdpUaDetachWatched?.delete(wc);
+            this.lastAppliedCdpUserAgent?.delete(wc);
+          });
+        } catch {
+          watched.delete(wc);
+        }
+      }
+    }
+    const userAgentMetadata = chromeUserAgentMetadata(userAgent);
+    try {
+      await devTools.sendCdpCommand(wc, 'Emulation.setUserAgentOverride', {
+        userAgent,
+        acceptLanguage,
+        platform,
+        ...(userAgentMetadata ? { userAgentMetadata } : {}),
+      });
+      (this.lastAppliedCdpUserAgent ??= new WeakMap()).set(wc, uaKey);
+    } catch {}
   }
 
   private async applyCdpDeviceEmulationStateNow(
@@ -13222,6 +13262,7 @@ export class NativeTabHost extends EventEmitter {
     {
       try {
         if (!wc.debugger.isAttached()) {
+          this.lastAppliedCdpUserAgent?.delete(wc);
           try {
             wc.debugger.attach('1.3');
           } catch {}
@@ -13244,13 +13285,13 @@ export class NativeTabHost extends EventEmitter {
           // navigator.userAgentData and drops sec-ch-ua*). acceptLanguage is a bare list:
           // Chromium appends the q-values itself, and q-values passed in end up inside
           // navigator.languages ("vi;q=0.9") and doubled in the header ("vi;q=0.9;q=0.9").
-          const userAgentMetadata = chromeUserAgentMetadata(ua);
-          await devTools.sendCdpCommand(wc, 'Emulation.setUserAgentOverride', {
-            userAgent: ua,
-            acceptLanguage: 'vi-VN,vi,en-US,en',
-            platform,
-            ...(userAgentMetadata ? { userAgentMetadata } : {}),
-          }).catch(() => {});
+          await this.applyCdpUserAgentOverrideIfChanged(
+            devTools,
+            wc,
+            ua,
+            'vi-VN,vi,en-US,en',
+            platform
+          );
 
           // The pane's bounds own the surface size (`applyTabDeviceEmulation` sizes the
           // view to the drawn box); the override only lays the page out.
@@ -13268,13 +13309,13 @@ export class NativeTabHost extends EventEmitter {
           // The scrollbar override is part of the same viewport emulation: clearing the viewport
           // must not leave the page scrollbar-less.
           await this.releaseScrollbarsOverride(wc);
-          const userAgentMetadata = chromeUserAgentMetadata(this.defaultUserAgent);
-          await devTools.sendCdpCommand(wc, 'Emulation.setUserAgentOverride', {
-            userAgent: this.defaultUserAgent,
-            acceptLanguage: DEFAULT_ACCEPT_LANGUAGE,
-            platform: 'Win32',
-            ...(userAgentMetadata ? { userAgentMetadata } : {}),
-          }).catch(() => {});
+          await this.applyCdpUserAgentOverrideIfChanged(
+            devTools,
+            wc,
+            this.defaultUserAgent,
+            DEFAULT_ACCEPT_LANGUAGE,
+            'Win32'
+          );
         }
       } catch (err) {
         console.warn('[native-tab-host] applyCdpDeviceEmulationState error:', err);

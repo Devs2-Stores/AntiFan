@@ -1777,4 +1777,57 @@ describe('Responsive sweep surface', () => {
     assert.strictEqual(await applyEmulation.call(host, tab, 1280, 860, 40), true);
     assert.strictEqual(activityCalls, 4, 'Zoom change must stamp visual activity');
   });
+
+  it('deduplicates Emulation.setUserAgentOverride across consecutive same-UA steps, updates on mobile<->desktop switch, and invalidates on debugger detach', async () => {
+    const host = createTestHost();
+    const tab = createTestTabRecord('tab-1');
+    host.tabs.set('tab-1', tab);
+
+    let attached = true;
+    let detachListener: (() => void) | undefined;
+    const uaCalls: Array<Record<string, unknown>> = [];
+    (tab.view!.webContents as unknown as { debugger: unknown }).debugger = {
+      isAttached: () => attached,
+      attach: () => { attached = true; },
+      once: (event: string, listener: () => void) => {
+        if (event === 'detach') detachListener = listener;
+      },
+      on: () => {},
+      sendCommand: async (method: string, params: Record<string, unknown>) => {
+        if (method === 'Emulation.setUserAgentOverride') {
+          uaCalls.push(params);
+        }
+        tab.cdpCalls.push({ method, params });
+      },
+    };
+
+    const applyCdpNow = (NativeTabHost.prototype as unknown as {
+      applyCdpDeviceEmulationStateNow: (wc: unknown, preset?: { id: string; name: string; width: number; height: number; deviceScaleFactor: number; mobile: boolean; category: string } | null, scale?: number) => Promise<boolean>;
+    }).applyCdpDeviceEmulationStateNow;
+
+    const desktopA = { id: 'custom-1024x900', name: '1024', width: 1024, height: 900, deviceScaleFactor: 1, mobile: false, category: 'desktop' };
+    const desktopB = { id: 'custom-1440x900', name: '1440', width: 1440, height: 900, deviceScaleFactor: 1, mobile: false, category: 'desktop' };
+    const mobileA = { id: 'custom-320x720', name: '320', width: 320, height: 720, deviceScaleFactor: 2, mobile: true, category: 'mobile' };
+    const mobileB = { id: 'custom-375x812', name: '375', width: 375, height: 812, deviceScaleFactor: 2, mobile: true, category: 'mobile' };
+
+    // Multiple desktop widths -> only 1 UA override sent
+    assert.strictEqual(await applyCdpNow.call(host, tab.view!.webContents, desktopA, 1), true);
+    assert.strictEqual(await applyCdpNow.call(host, tab.view!.webContents, desktopB, 1), true);
+    assert.strictEqual(uaCalls.length, 1);
+
+    // Switching to mobile sends mobile UA once, second mobile width reuses it
+    assert.strictEqual(await applyCdpNow.call(host, tab.view!.webContents, mobileA, 1), true);
+    assert.strictEqual(await applyCdpNow.call(host, tab.view!.webContents, mobileB, 1), true);
+    assert.strictEqual(uaCalls.length, 2);
+
+    // Switching back to desktop clears metrics and updates UA once (locale/platform matches reset)
+    assert.strictEqual(await applyCdpNow.call(host, tab.view!.webContents, desktopA, 1), true);
+    assert.strictEqual(uaCalls.length, 3);
+
+    // Debugger detach clears cached UA so next apply re-sends it cleanly
+    attached = false;
+    detachListener?.();
+    assert.strictEqual(await applyCdpNow.call(host, tab.view!.webContents, desktopA, 1), true);
+    assert.strictEqual(uaCalls.length, 4);
+  });
 });
