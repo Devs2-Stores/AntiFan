@@ -4643,7 +4643,9 @@ async function createWindow(): Promise<void> {
     record: (event, fields) => recordLifecycleEvent(event, fields),
   });
   startDiskPressureAlarm();
-  const deferredHousekeepingTimer = setTimeout(() => {
+  if (deferredHousekeepingTimer) clearTimeout(deferredHousekeepingTimer);
+  deferredHousekeepingTimer = setTimeout(() => {
+    deferredHousekeepingTimer = null;
     try { pruneNeutralRuntimeAnnotations(StorageLocations.getRuntimeDir()); } catch {}
     try { cleanupStaleChromeHistoryTempDirs(); } catch {}
   }, 15_000);
@@ -5401,6 +5403,7 @@ const DISK_ALARM_WALK_MAX_ENTRIES = 200_000;
 const DISK_ALARM_WALK_MAX_MS = 4_000;
 
 let stopDiskPressureWatch: (() => void) | null = null;
+let deferredHousekeepingTimer: NodeJS.Timeout | null = null;
 /**
  * Warns while the owner can still act when a volume the app, the workspace, the temp dir or the
  * system pagefile live on is nearly full. Nothing is deleted: the stores listed hold QA evidence,
@@ -5495,6 +5498,10 @@ function shutdown(): Promise<void> {
     });
     await step('history.persistSync', () => HistoryManager.getInstance().persistSync());
     await step('housekeeping.cleanup', () => {
+      if (deferredHousekeepingTimer) {
+        clearTimeout(deferredHousekeepingTimer);
+        deferredHousekeepingTimer = null;
+      }
       controlPlane?.artifacts.dispose();
       cleanupStaleChromeHistoryTempDirs();
     });

@@ -160,4 +160,28 @@ describe('Auto-cleanup and retention utilities (Round 4)', () => {
       fs.rmSync(runtimeDir, { recursive: true, force: true });
     }
   });
+
+  it('never follows symlink or junction parent directories when pruning neutral runtime annotations', () => {
+    const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-neutral-sym-rt-'));
+    const externalDir = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-neutral-sym-ext-'));
+    try {
+      const antifanDir = path.join(runtimeDir, 'annotations', '.antifan');
+      fs.mkdirSync(antifanDir, { recursive: true });
+      const nowMs = Date.now();
+      const oldSec = (nowMs - 20 * 24 * 3600 * 1000) / 1000;
+      const extFile = path.join(externalDir, 'keep-external.md');
+      fs.writeFileSync(extFile, Buffer.alloc(1024, 'e'));
+      fs.utimesSync(extFile, oldSec, oldSec);
+
+      fs.symlinkSync(externalDir, path.join(antifanDir, 'annotations'), process.platform === 'win32' ? 'junction' : 'dir');
+
+      const res = pruneNeutralRuntimeAnnotations(runtimeDir, { nowMs });
+      assert.equal(res.scannedFiles, 0);
+      assert.equal(res.deletedFiles, 0);
+      assert.equal(fs.existsSync(extFile), true, 'files behind a symlink/junction directory must remain untouched');
+    } finally {
+      fs.rmSync(runtimeDir, { recursive: true, force: true });
+      fs.rmSync(externalDir, { recursive: true, force: true });
+    }
+  });
 });

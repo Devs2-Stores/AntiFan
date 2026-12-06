@@ -34,13 +34,24 @@ export function pruneNeutralRuntimeAnnotations(
   const minProtectAgeMs = Math.max(0, options.minProtectAgeMs ?? NEUTRAL_ANNOTATION_MIN_PROTECT_AGE_MS);
   const maxFiles = Math.max(0, options.maxFiles ?? NEUTRAL_ANNOTATION_MAX_FILES);
   const nowMs = options.nowMs ?? Date.now();
-  const antifanDir = path.join(runtimeDir, 'annotations', '.antifan');
+  const annotationsRoot = path.join(runtimeDir, 'annotations');
+  const antifanDir = path.join(annotationsRoot, '.antifan');
+  try {
+    const rootStat = fs.lstatSync(annotationsRoot);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return { scannedFiles: 0, deletedFiles: 0, freedBytes: 0 };
+    const antifanStat = fs.lstatSync(antifanDir);
+    if (antifanStat.isSymbolicLink() || !antifanStat.isDirectory()) return { scannedFiles: 0, deletedFiles: 0, freedBytes: 0 };
+  } catch {
+    return { scannedFiles: 0, deletedFiles: 0, freedBytes: 0 };
+  }
   const subdirs = [path.join(antifanDir, 'annotations'), path.join(antifanDir, 'snapshots')];
 
   const items: Array<{ path: string; size: number; mtimeMs: number }> = [];
   for (const dir of subdirs) {
     let entries: fs.Dirent[];
     try {
+      const dirStat = fs.lstatSync(dir);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) continue;
       entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch {
       continue;

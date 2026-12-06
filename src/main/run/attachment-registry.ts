@@ -30,18 +30,19 @@ export async function pruneAttachmentQuarantines(
   let freedBytes = 0;
   const survivors: Array<{ fullPath: string; sortTs: number; size: number }> = [];
   for (const entry of entries) {
-    if (!entry.isFile() || !entry.name.startsWith(prefix)) continue;
-    scanned += 1;
+    if (entry.isSymbolicLink() || !entry.isFile() || !entry.name.startsWith(prefix)) continue;
     const fullPath = path.join(dir, entry.name);
     let mtimeMs = nowMs;
     let size = 0;
     try {
-      const stat = await fs.promises.stat(fullPath);
+      const stat = await fs.promises.lstat(fullPath);
+      if (stat.isSymbolicLink() || !stat.isFile()) continue;
       mtimeMs = stat.mtimeMs;
       size = stat.size;
     } catch {
       continue;
     }
+    scanned += 1;
     if (nowMs - mtimeMs > maxAgeMs) {
       try {
         await fs.promises.unlink(fullPath);

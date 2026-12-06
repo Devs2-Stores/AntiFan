@@ -11308,7 +11308,7 @@ export class NativeTabHost extends EventEmitter {
         continue;
       }
       if (decision.reason === 'not-idle' && decision.idleForMs < ctx.idleMs) {
-        reasons.set(candidate.id, decision.reason);
+        reasons.set(candidate.id, 'not-idle:below-base');
         continue;
       }
       if (reasons.get(candidate.id) === decision.reason) continue;

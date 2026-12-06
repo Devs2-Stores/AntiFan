@@ -785,6 +785,57 @@ describe('NativeTabHost idle discard integration', () => {
     assert.notStrictEqual(tabMap.get('tab-agent-locked')!.state.hibernated, true, 'agent-locked tab must remain protected');
   });
 
+  it('logs extended URL-floor not-idle refusal once tab crosses base idleMs across consecutive sweeps', async () => {
+    const startNow = Date.now();
+    const { host, tabMap, fields } = createHostHarness(
+      [
+        { id: 'tab-active', url: 'https://active.example.test', lastActiveAt: startNow },
+        { id: 'tab-docs-multi', url: 'https://docs.google.com/document/d/multi-sweep/edit', lastActiveAt: startNow - 30_000 },
+      ],
+      'tab-active',
+    );
+    fields.hibernationIdleMs = 2 * 60_000;
+
+    await lifecycleLogDrained();
+    const logPath = getLifecycleLogPath();
+    assert.ok(logPath, 'isolated lifecycle log path must exist');
+    const beforeLen = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8').length : 0;
+
+    const readDocsRefusals = (): Array<Record<string, unknown>> =>
+      fs
+        .readFileSync(logPath, 'utf8')
+        .slice(beforeLen)
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((line: string) => JSON.parse(line) as Record<string, unknown>)
+        .filter((rec: Record<string, unknown>) => rec.event === 'tabhost.idleDiscardRefused' && rec.tabId === 'tab-docs-multi');
+
+    const sweep = host['runHibernationSweep' as keyof NativeTabHost] as () => Promise<void>;
+
+    // Sweep 1 (+30s): below base idleMs (2m), suppressed silently without blocking later URL-floor log
+    await sweep.call(host);
+    await lifecycleLogDrained();
+    assert.strictEqual(readDocsRefusals().length, 0);
+
+    // Sweep 2 (+8m): past base idleMs (2m) but below Google Docs floor (20m), logs once with real idleForMs
+    tabMap.get('tab-docs-multi')!.lastActiveAt = Date.now() - 8 * 60_000;
+    await sweep.call(host);
+    await lifecycleLogDrained();
+    const afterSweep2 = readDocsRefusals();
+    assert.strictEqual(afterSweep2.length, 1);
+    assert.strictEqual(afterSweep2[0]!.reason, 'not-idle');
+    assert.strictEqual(typeof afterSweep2[0]!.idleForMs, 'number');
+    assert.ok((afterSweep2[0]!.idleForMs as number) >= 480_000);
+    assert.strictEqual(afterSweep2[0]!.effectiveIdleMs, 1_200_000);
+
+    // Sweep 3 (+9m): still inside URL floor window, dedups cleanly without repeating log
+    tabMap.get('tab-docs-multi')!.lastActiveAt = Date.now() - 9 * 60_000;
+    await sweep.call(host);
+    await lifecycleLogDrained();
+    assert.strictEqual(readDocsRefusals().length, 1);
+    assert.notStrictEqual(tabMap.get('tab-docs-multi')!.state.hibernated, true);
+  });
+
   it('evicts per-tab diagnostics, semantic refs, navigation failures, and refusal cache on hibernateTab and closeTab', async () => {
     const old = Date.now() - 20 * 60_000;
     const { host, tabMap, fields } = createHostHarness(
