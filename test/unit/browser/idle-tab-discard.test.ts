@@ -24,6 +24,9 @@ import {
   type IdleTabDiscardContext,
 } from '../../../src/main/browser/idle-tab-discard';
 import { NativeTabHost, type NativeTabRecord } from '../../../src/main/browser/native-tab-host';
+import { getLifecycleLogPath, lifecycleLogDrained } from '../../../src/main/diagnostics/main-lifecycle-log';
+import { TabDiagnosticsManager } from '../../../src/main/browser/tab-diagnostics';
+import { SemanticRefRegistry } from '../../../src/main/browser/semantic-ref-registry';
 import { migratePersistedTab, sanitizeTabForPersistence } from '../../../src/main/browser/split-review-coordinator';
 import { createShellDouble, type ShellDoubleWindow } from '../../support/project-window-shell-double';
 import type { AntiFanTab } from '../../../src/shared/contracts';
@@ -404,6 +407,8 @@ describe('evaluateIdleTabDiscard & selectIdleTabsToDiscard pure policy', () => {
     assert.deepStrictEqual(evaluateIdleTabDiscard(recentUser, makeCtx()), {
       discard: false,
       reason: 'not-idle',
+      idleForMs: DEFAULT_IDLE_DISCARD_MS - 1,
+      effectiveIdleMs: DEFAULT_IDLE_DISCARD_MS,
     });
 
     const recentAgent = makeCandidate({
@@ -413,6 +418,8 @@ describe('evaluateIdleTabDiscard & selectIdleTabsToDiscard pure policy', () => {
     assert.deepStrictEqual(evaluateIdleTabDiscard(recentAgent, makeCtx()), {
       discard: false,
       reason: 'not-idle',
+      idleForMs: DEFAULT_IDLE_DISCARD_MS - 1,
+      effectiveIdleMs: DEFAULT_IDLE_DISCARD_MS,
     });
   });
 
@@ -454,6 +461,8 @@ describe('evaluateIdleTabDiscard & selectIdleTabsToDiscard pure policy', () => {
     assert.deepStrictEqual(evaluateIdleTabDiscard(docs, makeCtx()), {
       discard: false,
       reason: 'not-idle',
+      idleForMs: 16 * 60 * 1000,
+      effectiveIdleMs: 20 * 60 * 1000,
     });
     const docsOld = makeCandidate({
       url: 'https://docs.google.com/spreadsheets/d/sheet1/edit',
@@ -713,5 +722,138 @@ describe('NativeTabHost idle discard integration', () => {
       if (prevEnv === undefined) delete process.env[IDLE_DISCARD_ENV_KEY];
       else process.env[IDLE_DISCARD_ENV_KEY] = prevEnv;
     }
+  });
+
+  it('suppresses normal not-idle refusal logs, logs real numeric idleForMs on URL-floor/guard refusals, and protects agent-locked tabs', async () => {
+    const now = Date.now();
+    const { host, tabMap, fields } = createHostHarness(
+      [
+        { id: 'tab-active', url: 'https://active.example.test', lastActiveAt: now },
+        { id: 'tab-fresh-bg', url: 'https://fresh.example.test', lastActiveAt: now - 30_000 },
+        { id: 'tab-docs-floor', url: 'https://docs.google.com/document/d/123/edit', lastActiveAt: now - 8 * 60_000 },
+        { id: 'tab-agent-locked', url: 'https://locked.example.test', lastActiveAt: now - 12 * 60_000 },
+      ],
+      'tab-active',
+    );
+    fields.hibernationIdleMs = 2 * 60_000;
+    fields.controlPlane = {
+      runs: {
+        attachments: {
+          getActiveRecordIds: () => new Set(['att-1']),
+          getRecord: (id: string) => (id === 'att-1' ? { tabId: 'tab-agent-locked', state: 'active', expiresAt: now + 60_000 } : undefined),
+        },
+      },
+    };
+
+    await lifecycleLogDrained();
+    const logPath = getLifecycleLogPath();
+    assert.ok(logPath, 'isolated lifecycle log path must exist');
+    const beforeLen = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8').length : 0;
+
+    const sweep = host['runHibernationSweep' as keyof NativeTabHost] as () => Promise<void>;
+    await sweep.call(host);
+    await lifecycleLogDrained();
+
+    const appended = fs.readFileSync(logPath, 'utf8').slice(beforeLen);
+    const events: Array<Record<string, unknown>> = appended
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line: string) => JSON.parse(line) as Record<string, unknown>)
+      .filter((rec: Record<string, unknown>) => rec.event === 'tabhost.idleDiscardRefused');
+
+    const freshEvents = events.filter((e: Record<string, unknown>) => e.tabId === 'tab-fresh-bg');
+    assert.strictEqual(freshEvents.length, 0, 'normal not-idle below base idleMs must not spam main.log');
+
+    const docsEvents = events.filter((e: Record<string, unknown>) => e.tabId === 'tab-docs-floor');
+    assert.strictEqual(docsEvents.length, 1, 'not-idle held only by extended URL floor must still log once');
+    assert.strictEqual(docsEvents[0]!.reason, 'not-idle');
+    assert.strictEqual(typeof docsEvents[0]!.idleForMs, 'number');
+    assert.ok((docsEvents[0]!.idleForMs as number) >= 8 * 60_000);
+    assert.strictEqual(docsEvents[0]!.effectiveIdleMs, 20 * 60_000);
+
+    const lockedEvents = events.filter((e: Record<string, unknown>) => e.tabId === 'tab-agent-locked');
+    assert.strictEqual(lockedEvents.length, 1);
+    assert.strictEqual(lockedEvents[0]!.reason, 'agent-locked');
+    assert.strictEqual(typeof lockedEvents[0]!.idleForMs, 'number');
+    assert.ok((lockedEvents[0]!.idleForMs as number) >= 12 * 60_000);
+
+    const visibleEvents = events.filter((e: Record<string, unknown>) => e.tabId === 'tab-active');
+    assert.strictEqual(visibleEvents.length, 1);
+    assert.strictEqual(visibleEvents[0]!.reason, 'visible');
+    assert.strictEqual(typeof visibleEvents[0]!.idleForMs, 'number');
+
+    assert.notStrictEqual(tabMap.get('tab-agent-locked')!.state.hibernated, true, 'agent-locked tab must remain protected');
+  });
+
+  it('evicts per-tab diagnostics, semantic refs, navigation failures, and refusal cache on hibernateTab and closeTab', async () => {
+    const old = Date.now() - 20 * 60_000;
+    const { host, tabMap, fields } = createHostHarness(
+      [
+        { id: 'tab-active', url: 'https://active.example.test', lastActiveAt: Date.now() },
+        { id: 'tab-hib', url: 'https://hib.example.test', lastActiveAt: old },
+        { id: 'tab-close', url: 'https://close.example.test', lastActiveAt: Date.now() },
+      ],
+      'tab-active',
+    );
+    const diag = new TabDiagnosticsManager();
+    const semanticRefs = new SemanticRefRegistry();
+    const navFailures = new Map<string, { cause: string; message: string; timedOut: boolean }>();
+    const idleReasons = new Map<string, string>();
+    const popupOpenedAt = new Map<string, number>();
+
+    fields.diagnosticsManager = diag;
+    fields.semanticRefRegistry = semanticRefs;
+    fields.lastNavigationFailures = navFailures;
+    fields.idleRefusalReasons = idleReasons;
+    fields.popupOpenedAt = popupOpenedAt;
+    fields.tabPreviewUnsubscribers = new Map();
+    fields.recentlyClosedTabs = [];
+    fields.unindexTabWebContents = (tab: NativeTabRecord) => {
+      if (tab.view?.webContents) (fields.tabByWebContents as WeakMap<object, unknown>).delete(tab.view.webContents);
+    };
+    fields.rememberClosedTab = () => {};
+    fields.recordTabClosedTelemetry = () => {};
+    fields.tombstoneTerminalAgentAffinity = () => {};
+    fields.cancelAttachLinger = () => {};
+    fields.clearTabAgentWorking = () => {};
+    fields.isPageReservedForClose = () => false;
+
+    for (const id of ['tab-hib', 'tab-close']) {
+      diag.recordConsole(id, { level: 3, message: 'err', source: 'x', line: 1, timestamp: Date.now() });
+      const { sequence, nonce } = semanticRefs.beginCollection({
+        tabId: id,
+        browserEpoch: 1,
+        documentGeneration: 1,
+        documentUrl: `https://${id}.example.test`,
+      });
+      semanticRefs.publishSnapshot({
+        tabId: id,
+        browserEpoch: 1,
+        documentGeneration: 1,
+        documentUrl: `https://${id}.example.test`,
+        sequence,
+        nonce,
+        rawDescriptors: [{ path: [{ kind: 'dom', index: 0, tag: 'button' }], fingerprint: { tag: 'button', role: 'button' }, rect: { x: 0, y: 0, width: 10, height: 10, centerX: 5, centerY: 5 }, label: 'Buy', role: 'button' }],
+      });
+      navFailures.set(id, { cause: 'net', message: 'fail', timedOut: false });
+      idleReasons.set(id, 'not-idle');
+      popupOpenedAt.set(id, Date.now());
+    }
+
+    assert.strictEqual(semanticRefs.getStats().activeTargets, 2);
+    const hibernateFn = host['hibernateTab' as keyof NativeTabHost] as (id: string) => Promise<boolean>;
+    assert.strictEqual(await hibernateFn.call(host, 'tab-hib'), true);
+    assert.strictEqual(tabMap.get('tab-hib')!.state.hibernated, true);
+    assert.deepStrictEqual(diag.getDiagnostics('tab-hib'), { console: [], failures: [] });
+    assert.strictEqual(navFailures.has('tab-hib'), false);
+    assert.strictEqual(idleReasons.has('tab-hib'), false);
+    assert.strictEqual(semanticRefs.getStats().activeTargets, 1);
+
+    assert.strictEqual(host.closeTab('tab-close', 'user-close'), true);
+    assert.deepStrictEqual(diag.getDiagnostics('tab-close'), { console: [], failures: [] });
+    assert.strictEqual(navFailures.has('tab-close'), false);
+    assert.strictEqual(idleReasons.has('tab-close'), false);
+    assert.strictEqual(popupOpenedAt.has('tab-close'), false);
+    assert.strictEqual(semanticRefs.getStats().activeTargets, 0);
   });
 });

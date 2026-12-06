@@ -63,7 +63,8 @@ export type IdleTabDiscardRefusal =
 
 export type IdleTabDiscardDecision =
   | { discard: true; idleForMs: number }
-  | { discard: false; reason: IdleTabDiscardRefusal };
+  | { discard: false; reason: 'not-idle'; idleForMs: number; effectiveIdleMs: number }
+  | { discard: false; reason: Exclude<IdleTabDiscardRefusal, 'not-idle'> };
 
 const DISABLED_STRING_TOKENS = new Set(['0', 'off', 'false', 'disabled']);
 const PASSWORD_GATE_PATH_RE = /(?:^|\/)password(?:\/|$)/i;
@@ -205,9 +206,9 @@ export function evaluateIdleTabDiscard(
     : DEFAULT_IDLE_DISCARD_MS;
   const effectiveIdleMs = hibernationIdleMsForUrl(tab.url, baseIdleMs);
   const lastUsedAt = Math.max(positiveFinite(tab.lastActiveAt), positiveFinite(tab.lastAgentActivityAt));
-  const idleForMs = now - lastUsedAt;
+  const idleForMs = Math.max(0, now - lastUsedAt);
   if (idleForMs < effectiveIdleMs) {
-    return { discard: false, reason: 'not-idle' };
+    return { discard: false, reason: 'not-idle', idleForMs, effectiveIdleMs };
   }
 
   return { discard: true, idleForMs };

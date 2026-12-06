@@ -67,4 +67,26 @@ describe('TARGET_REQUIRED guidance', () => {
     assert.match(String(err.details?.recovery), new RegExp(MENU_LABEL));
     assert.match(String(err.details?.recovery), /anti\.browser\.tabs\.list/);
   });
+
+  it('bounds journaledUnowned tracking set to at most 512 entries', () => {
+    const journalCalls: Array<{ event: string; tabId: unknown }> = [];
+    const auth = new TabAmbientAuthority({
+      directory: {
+        hosts: () => [],
+        hostForTab: () => undefined,
+        hostForProject: () => undefined,
+      },
+      journal: (event, fields) => {
+        journalCalls.push({ event, tabId: fields?.tabId });
+      },
+    });
+    for (let i = 0; i < 600; i += 1) {
+      assert.equal(auth.hostForTabOrDegrade(`dead-tab-${i}`, 'attachments.getTabUrl'), undefined);
+    }
+    const internal = auth as unknown as { journaledUnowned: Set<string> };
+    assert.equal(journalCalls.length, 600);
+    assert.ok(internal.journaledUnowned.size <= 512, `expected <= 512, got ${internal.journaledUnowned.size}`);
+    assert.equal(internal.journaledUnowned.has('dead-tab-599'), true);
+    assert.equal(internal.journaledUnowned.has('dead-tab-0'), false);
+  });
 });

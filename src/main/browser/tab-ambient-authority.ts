@@ -55,6 +55,8 @@ function liveProjectIdsOf(hosts: readonly NativeTabHost[]): string[] {
   return ids;
 }
 
+const MAX_JOURNALED_UNOWNED = 512;
+
 export class TabAmbientAuthority {
   /** Ids already journaled as unowned — a dead binding polls many seams per dispatch. */
   private readonly journaledUnowned = new Set<string>();
@@ -198,6 +200,10 @@ export class TabAmbientAuthority {
   /** Journal the first degrade per id so a bound-but-dead route stays diagnosable. */
   private noteUnowned(tabId: string, seam: string): void {
     if (!this.deps.journal || this.journaledUnowned.has(tabId)) return;
+    if (this.journaledUnowned.size >= MAX_JOURNALED_UNOWNED) {
+      const oldest = this.journaledUnowned.values().next().value;
+      if (oldest !== undefined) this.journaledUnowned.delete(oldest);
+    }
     this.journaledUnowned.add(tabId);
     try {
       this.deps.journal('tabhost.boundTabDegraded', { tabId, seam });

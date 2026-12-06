@@ -9883,6 +9883,10 @@ export class NativeTabHost extends EventEmitter {
     this.hibernatingTabIds?.delete(tabId);
     this.unloadVetoedTabIds?.delete(tabId);
     this.urgentRefusedTabs?.delete(tabId);
+    this.diagnosticsManager?.deleteTab?.(tabId);
+    this.lastNavigationFailures?.delete(tabId);
+    this.idleRefusalReasons?.delete(tabId);
+    this.popupOpenedAt?.delete(tabId);
     if (this.automationTabId === tabId) {
       this.automationTabId = null;
     }
@@ -11255,16 +11259,33 @@ export class NativeTabHost extends EventEmitter {
       idleMs: discardConfig.idleMs,
       enabled: true,
     });
-    this.journalIdleDiscardRefusals(candidates, toDiscard, { now: Date.now(), idleMs: discardConfig.idleMs });
+    const actuallyDiscarded: string[] = [];
     for (const id of toDiscard) {
-      await this.hibernateTab(id);
+      if (await this.hibernateTab(id)) {
+        actuallyDiscarded.push(id);
+      }
     }
+    const postNow = Date.now();
+    const actuallyDiscardedSet = new Set(actuallyDiscarded);
+    const toDiscardSet = new Set(toDiscard);
+    const postCandidates = actuallyDiscarded.length === toDiscard.length
+      ? candidates
+      : candidates.map((c) => {
+          if (!toDiscardSet.has(c.id) || actuallyDiscardedSet.has(c.id)) return c;
+          const liveTab = this.tabs.get(c.id);
+          return liveTab ? this.buildIdleDiscardCandidate(c.id, liveTab, bound, cdpBound, { now: postNow }) : c;
+        });
+    this.journalIdleDiscardRefusals(postCandidates, actuallyDiscarded, { now: postNow, idleMs: discardConfig.idleMs });
   }
 
   /**
    * Journal the guard that kept each candidate awake, once per reason change. The discard decision
    * itself stays in `selectIdleTabsToDiscard`; this only names its outcome so a green dot that never
    * greys can be traced to `visible`, `agent-locked`, `playing-media`, `dirty-form` and so on.
+   *
+   * Normal `not-idle` inside the base `ctx.idleMs` window is expected and is tracked silently so it
+   * does not flood `main.log`; `not-idle` is journaled only when a tab already crossed `ctx.idleMs`
+   * but is kept awake by an extended URL floor (e.g., Google Docs/Sheets 20m).
    */
   private journalIdleDiscardRefusals(
     candidates: readonly IdleTabDiscardCandidate[],
@@ -11286,12 +11307,30 @@ export class NativeTabHost extends EventEmitter {
         reasons.delete(candidate.id);
         continue;
       }
+      if (decision.reason === 'not-idle' && decision.idleForMs < ctx.idleMs) {
+        reasons.set(candidate.id, decision.reason);
+        continue;
+      }
       if (reasons.get(candidate.id) === decision.reason) continue;
       reasons.set(candidate.id, decision.reason);
+      const lastUsedAt = Math.max(
+        typeof candidate.lastActiveAt === 'number' && Number.isFinite(candidate.lastActiveAt) && candidate.lastActiveAt > 0
+          ? candidate.lastActiveAt
+          : 0,
+        typeof candidate.lastAgentActivityAt === 'number' && Number.isFinite(candidate.lastAgentActivityAt) && candidate.lastAgentActivityAt > 0
+          ? candidate.lastAgentActivityAt
+          : 0,
+      );
+      const idleForMs = decision.reason === 'not-idle'
+        ? Math.round(decision.idleForMs)
+        : lastUsedAt > 0
+          ? Math.max(0, Math.round(ctx.now - lastUsedAt))
+          : null;
       recordLifecycleEvent('tabhost.idleDiscardRefused', {
         tabId: candidate.id,
         reason: decision.reason,
-        idleForMs: 'idleForMs' in decision && typeof decision.idleForMs === 'number' ? Math.round(decision.idleForMs) : null,
+        idleForMs,
+        ...(decision.reason === 'not-idle' ? { effectiveIdleMs: Math.round(decision.effectiveIdleMs) } : {}),
       });
     }
     for (const id of [...reasons.keys()]) if (!seen.has(id)) reasons.delete(id);
@@ -11416,17 +11455,23 @@ export class NativeTabHost extends EventEmitter {
             this.shell.surface.removeChildView(pane);
           }
         } catch {}
-        // Drop the tracker + devtools-session bookkeeping bound to the dead wc.
+        // Drop the tracker + devtools-session + weak index bound to the dead wc.
         try { this.networkTracker?.detachTarget(tabId, kind); } catch {}
+        this.tabByWebContents?.delete(pwc);
         if (kind === 'desktop') tab.view = undefined;
         else tab.mobileView = undefined;
       }
 
-      // 3. Both panes destroyed: mark the record asleep and broadcast the strip.
+      // 3. Both panes destroyed: mark the record asleep, drop per-tab in-memory caches, and broadcast the strip.
       this.mediaFrozenTabs?.delete(tabId);
       this.mediaFrozenMeta?.delete(tabId);
       this.playingMediaPanes?.delete(`${tabId}:desktop`);
       this.playingMediaPanes?.delete(`${tabId}:mobile`);
+      this.semanticRefRegistry?.invalidateTab?.(tabId);
+      this.diagnosticsManager?.deleteTab?.(tabId);
+      this.lastNavigationFailures?.delete(tabId);
+      this.visualActivityAt?.delete(tabId);
+      this.idleRefusalReasons?.delete(tabId);
       tab.state.hibernated = true;
       tab.state.isLoading = false;
       tab.state.isAudible = false;
@@ -18657,6 +18702,12 @@ export class NativeTabHost extends EventEmitter {
     this.semanticDocumentGenerations?.clear();
     this.crossDocumentGenerations?.clear();
     this.sessionTabPools?.clear();
+    this.diagnosticsManager?.clear?.();
+    this.idleRefusalReasons?.clear();
+    this.lastNavigationFailures?.clear();
+    this.visualActivityAt?.clear();
+    this.popupOpenedAt?.clear();
+    this.admittedLocalFileUrls?.clear();
     // Chrome surfaces belong to the shell and are torn down by it; tab and
     // auxiliary webContents above stay this host's responsibility.
     this.runDisposalStep('shellChrome', () => this.shell.disposeChrome());
