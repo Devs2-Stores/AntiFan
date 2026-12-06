@@ -1484,7 +1484,7 @@ async function setViewportAndConfirm(rpc, tabId, viewport) {
   let reportedError = null;
   let reported = null;
   try {
-    reported = await rpc.call('browser.set-viewport', { tabId, ...requested }, 120_000);
+    reported = await rpc.call('anti.browser.set_viewport', { tabId, ...requested }, 120_000);
   } catch (e) {
     reportedError = String((e && e.message) || e).slice(0, 200);
   }
@@ -1500,7 +1500,7 @@ async function setViewportAndConfirm(rpc, tabId, viewport) {
   }
   return {
     ok: false,
-    reason: reportedError ? `browser.set-viewport failed and the tab never measured the request: ${reportedError}` : 'the tab never measured the requested viewport',
+    reason: reportedError ? `anti.browser.set_viewport failed and the tab never measured the request: ${reportedError}` : 'the tab never measured the requested viewport',
     detail: { requested, last, reportedError, reportedSuccess: reported?.success ?? null },
   };
 }

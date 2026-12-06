@@ -395,7 +395,7 @@ if (CapabilityCatalogue && BrowserControlPort && makeControlPlaneId && problems.
   //    default, so declaring one is dead configuration);
   //   * a declared row whose capability does not consume a browser target must
   //    still show browser-target forwarding in its execute body — the evidence
-  //    that separates a selector (browser.get-viewport -> browser.getViewport)
+  //    that separates a selector (anti.browser.get_viewport -> browser.getViewport)
   //    from a filter (anti.verification.list -> IssueRegister.listVerifications);
   //   * an undeclared row that advertises an optional `tabId` while its
   //    capability consumes a browser target (requiresBrowserTarget, or the same

@@ -2067,7 +2067,7 @@ function isWaitDeadlineError(err: unknown): boolean {
 }
 
 /**
- * Longest observation a single wait may run (`browser.wait` / `anti.browser.wait`,
+ * Longest observation a single wait may run (`browser.wait`,
  * the `WaitRegistry` cap, and the ceiling any condition — including
  * `images-settled` — may ask for).
  */

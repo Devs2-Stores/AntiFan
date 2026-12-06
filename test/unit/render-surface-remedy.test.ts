@@ -20,7 +20,7 @@ describe('renderSurfaceRemedy', () => {
   it('tells a loading document to wait, not to resize it', () => {
     const remedy = renderSurfaceRemedy({ cause: 'document-not-loaded' });
     assert.equal(remedy.hostWindowHidden, false);
-    assert.deepEqual(remedy.steps, ['anti.browser.wait', 'retry']);
+    assert.deepEqual(remedy.steps, ['browser.wait', 'retry']);
     assert.doesNotMatch(remedy.text, /set_viewport/);
   });
 

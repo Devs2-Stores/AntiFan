@@ -809,10 +809,10 @@ export function renderSurfaceRemedy(input: { cause: string; hostWindowHidden?: b
   }
   if (input.cause === 'document-not-loaded') {
     return {
-      text: 'The document has not finished loading, so it has no laid-out surface yet. Wait for it (anti.browser.wait) and retry.',
+      text: 'The document has not finished loading, so it has no laid-out surface yet. Wait for it (browser.wait) and retry.',
       retryable: true,
       hostWindowHidden: false,
-      steps: ['anti.browser.wait', 'retry'],
+      steps: ['browser.wait', 'retry'],
     };
   }
   if (input.cause === 'background-hidden') {

@@ -1378,7 +1378,7 @@ export const AUTH_ROUTE_RE = /\/(?:account\/(?:login|register)|challenge|auth|pa
  * page is not graded) until the wall is open; this names the tool that opens it.
  */
 export const STOREFRONT_PASSWORD_RECOVERY =
-  'Recovery: the storefront is password-protected. Call theme.unlock_storefront (anti.theme.unlock_storefront) on this tab - Haravan tries the workspace default password once, Shopify needs the owner-supplied password; unlock one host at a time - then re-run theme.qa_validate. QA stays blocked until the page is graded.';
+  'Recovery: the storefront is password-protected. Call theme.unlock_storefront on this tab - Haravan tries the workspace default password once, Shopify needs the owner-supplied password; unlock one host at a time - then re-run theme.qa_validate. QA stays blocked until the page is graded.';
 
 /** True when `url` is the storefront `/password` wall. */
 export function isStorefrontPasswordUrl(url: string | undefined | null): boolean {

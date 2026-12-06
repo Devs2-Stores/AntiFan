@@ -644,9 +644,9 @@ export class WorkflowEngine {
       case 'browser.set_viewport': {
         const width = Number(params.width);
         const height = Number(params.height);
-        if (!width || !height) throw new CapabilityError('INVALID_ARGUMENT', 'browser.set-viewport requires width and height');
+        if (!width || !height) throw new CapabilityError('INVALID_ARGUMENT', 'anti.browser.set_viewport requires width and height');
         const res = await invokeCap(
-          'browser.set-viewport',
+          'anti.browser.set_viewport',
           { width, height, mobile: params.mobile, deviceScaleFactor: params.deviceScaleFactor, tabId }
         );
         return { data: res.data, replacementRevision: res.replacementRevision };

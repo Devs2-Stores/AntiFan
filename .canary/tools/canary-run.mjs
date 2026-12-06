@@ -247,7 +247,7 @@ try {
       // Atomic viewport + reload, then the canonical settle contract. A separate
       // set-viewport + reload leaves the tab hydrated against the previous layout,
       // and an ad-hoc sampler can then "stabilize" on an under-hydrated shell.
-      await call('browser.set-viewport', {
+      await call('anti.browser.set_viewport', {
         tabId: refTabId,
         width: vp.width,
         height: vp.height,
@@ -441,7 +441,7 @@ try {
       // Atomic viewport + reload, then the shared hydration contract. The child is
       // told the tab is already hydrated, so nothing reloads the reference between
       // this measurement, the artifact and the comparison.
-      await call('browser.set-viewport', {
+      await call('anti.browser.set_viewport', {
         tabId: vpRefTabId,
         width: vp.width,
         height: vp.height,

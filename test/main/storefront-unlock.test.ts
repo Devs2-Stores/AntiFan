@@ -620,7 +620,7 @@ describe('theme.unlock_storefront MCP surface', () => {
     assert.ok(!isStorefrontPasswordUrl('https://shop.myharavan.com/pages/password-tips'));
     assert.ok(!isStorefrontPasswordUrl('https://shop.myharavan.com/account/login'));
     assert.ok(STOREFRONT_PASSWORD_RECOVERY.includes('theme.unlock_storefront'));
-    assert.ok(STOREFRONT_PASSWORD_RECOVERY.includes('anti.theme.unlock_storefront'));
+    assert.ok(!STOREFRONT_PASSWORD_RECOVERY.includes('anti.theme.unlock_storefront'));
     assert.ok(/blocked/i.test(STOREFRONT_PASSWORD_RECOVERY), 'recovery text must not promise a PASS');
   });
 });

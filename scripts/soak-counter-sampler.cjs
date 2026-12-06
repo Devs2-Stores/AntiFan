@@ -152,8 +152,8 @@ const ROTATION_POOL = [
  * Low-cadence group (every --every-n sample, and always on the final sample so
  * short runs still emit the R4 names once). `anti.visual.compare` is skipped
  * with a recorded reason when no promoted baseline exists. The OMP proxy
- * advertises the QA validator as `theme.qa_validate` (`anti.theme.qa_validate`
- * is the in-app MCP alias for the same catalogue entry); the advertised name
+ * advertises the QA validator as `theme.qa_validate`; `anti.theme.qa_validate`
+ * is kept only as a hidden deprecated alias, so callers invoke the canonical name
  * is what the ledger records, so it is what we dispatch. A refusal is data
  * for the R4 error-rate row, not a crash — it is recorded verbatim.
  */
@@ -171,7 +171,7 @@ function cadenceSpecs(dataRoot, baselineRefArg) {
     // workspaceRoot points at the temp dir: the call passes args validation
     // and reaches the real capability, which refuses or runs against a
     // throwaway directory — never the repo, never live app state.
-    { name: 'theme.qa_validate', requestedAs: 'anti.theme.qa_validate', args: { workspaceRoot: os.tmpdir() } },
+    { name: 'theme.qa_validate', args: { workspaceRoot: os.tmpdir() } },
   ];
 }
 

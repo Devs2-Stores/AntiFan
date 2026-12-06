@@ -543,7 +543,7 @@ async function runCampaignLocked(options, { runId, lock, pagesFilter, viewportSe
       console.log(`[P${p.id}] Reference tab opened: ${refTabId}`);
       // Explicitly set 1440x900 desktop viewport with reload to guarantee clean desktop state
       console.log(`[P${p.id}] Initializing reference tab at desktop viewport (1440x900)...`);
-      await call('browser.set-viewport', {
+      await call('anti.browser.set_viewport', {
         tabId: refTabId,
         width: 1440,
         height: 900,
@@ -625,7 +625,7 @@ async function runCampaignLocked(options, { runId, lock, pagesFilter, viewportSe
       console.log(`[P${p.id}] Probing empirical per-viewport readiness floors...`);
       const readinessFloors = {};
       for (const vp of RUN_VIEWPORTS) {
-        await call('browser.set-viewport', {
+        await call('anti.browser.set_viewport', {
           tabId: refTabId,
           width: vp.width,
           height: vp.height,
@@ -663,7 +663,7 @@ async function runCampaignLocked(options, { runId, lock, pagesFilter, viewportSe
       fs.writeFileSync(path.join(evDir, 'readiness-floors.json'), JSON.stringify(readinessFloors, null, 2));
 
       // Restore desktop viewport on reference tab
-      await call('browser.set-viewport', {
+      await call('anti.browser.set_viewport', {
         tabId: refTabId,
         width: 1440,
         height: 900,

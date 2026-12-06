@@ -124,7 +124,7 @@ This was cleanly resolved by moving the two `const` declarations inside the meth
 - The wedging operation that the acquire bound protects against is still unidentified: a
   restart clears the in-process state that causes the silences, but the operation that
   creates it has not been caught.
-- `browser.set-viewport`'s alias validity has not been measured on a live app.
+- `anti.browser.set_viewport` (and its hidden deprecated alias `browser.set-viewport`)'s alias validity has not been measured on a live app.
 - The in-process `AntiFanMcpServer` (`src/main/mcp/mcp-server.ts`) carries the same rule at
   its single `tools/call` entry point. The Electron `--mcp-server` flag it belongs to is
   discontinued (`src/main/index.ts`), so that path is defensive rather than load-bearing;

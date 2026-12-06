@@ -3,7 +3,7 @@
 //   a single digit of the code: {topicOpen, newest:{ageSec,len,fromHaravan}|null, count, newerThanSend?}.
 // USAGE: `LJ probe --name telegram-otp [--after <epochMs of the login/send click>]`, then pass the expression unchanged to
 //   anti.browser.evaluate. It returns at once (NO waiting inside): evaluate is cut at 15 s with CAPABILITY_ERROR (measured
-//   13/11/2026, an 80 s wait loop died), so poll from outside every 3-10 s with anti.browser.wait {condition:"timeout"}
+//   13/11/2026, an 80 s wait loop died), so poll from outside every 3-10 s with browser.wait {condition:"timeout"}
 //   and call it again. newerThanSend is true when the newest message's own "Lúc: HH:MM:SS DD/MM/YYYY" (GMT+7) is
 //   >= after - 5 s; it is absent without --after.
 // MEASURES: messages of the form "MÃ XÁC THỰC / Bấm để copy: ###### / Từ: <sender> / Lúc: ..." in the open chat.

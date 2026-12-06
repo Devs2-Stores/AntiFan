@@ -272,7 +272,7 @@ async function runThemeProbeBatch(options) {
   counters.receiptWrites += 1;
   assert.equal(productVerification.data?.verdict, 'VERIFIED');
 
-  await dispatch('browser.set-viewport', { width: 375, height: 667, mobile: true, deviceScaleFactor: 2, tabId });
+  await dispatch('anti.browser.set_viewport', { width: 375, height: 667, mobile: true, deviceScaleFactor: 2, tabId });
   const drawerNavigation = await dispatch('anti.browser.navigate', { url: drawerUrl, tabId });
   assert.equal(drawerNavigation.data?.navigated, true);
 

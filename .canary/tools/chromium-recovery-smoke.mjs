@@ -226,7 +226,7 @@ try {
   const base = `http://127.0.0.1:${PORT}`;
   const viewportTab = await openTab(`${base}/${PAGE_VIEWPORT}`);
   await waitReady(viewportTab);
-  await call('browser.set-viewport', { tabId: viewportTab, width: 1440, height: 900, mobile: false, deviceScaleFactor: 1, reload: true }, 30_000);
+  await call('anti.browser.set_viewport', { tabId: viewportTab, width: 1440, height: 900, mobile: false, deviceScaleFactor: 1, reload: true }, 30_000);
   await waitReady(viewportTab);
 
   // ── 1. viewport receipt ────────────────────────────────────────────────────
@@ -268,7 +268,7 @@ try {
   // ── 4. full-page integrity + >8 MiB round-trip ─────────────────────────────
   const tallTab = await openTab(`${base}/${PAGE_ROUNDTRIP}`);
   await waitReady(tallTab);
-  await call('browser.set-viewport', { tabId: tallTab, width: 1440, height: 900, mobile: false, deviceScaleFactor: 1, reload: true }, 30_000);
+  await call('anti.browser.set_viewport', { tabId: tallTab, width: 1440, height: 900, mobile: false, deviceScaleFactor: 1, reload: true }, 30_000);
   await waitReady(tallTab);
 
   const marker = await call('anti.browser.evaluate', {
@@ -304,7 +304,7 @@ try {
     fs.writeFileSync(path.join(tmp, file), noisePage(h, h - 300));
     const t = await openTab(`${base}/${file}`);
     await waitReady(t);
-    await call('browser.set-viewport', { tabId: t, width: 1440, height: 900, mobile: false, deviceScaleFactor: 1, reload: true }, 30_000);
+    await call('anti.browser.set_viewport', { tabId: t, width: 1440, height: 900, mobile: false, deviceScaleFactor: 1, reload: true }, 30_000);
     await waitReady(t);
     let r;
     try {
@@ -338,7 +338,7 @@ try {
   // ── 7. pre-dispatch lock cancellation + next waiter succeeds ───────────────
   const compareTab = await openTab(`${base}/${PAGE_COMPARE}`);
   await waitReady(compareTab);
-  await call('browser.set-viewport', { tabId: compareTab, width: 1440, height: 900, mobile: false, deviceScaleFactor: 1, reload: true }, 30_000);
+  await call('anti.browser.set_viewport', { tabId: compareTab, width: 1440, height: 900, mobile: false, deviceScaleFactor: 1, reload: true }, 30_000);
   await waitReady(compareTab);
   const slow = call('anti.visual.compare', {
     tabId: compareTab, comparisonTabId: compareTab, fullPage: true, tolerance: 2, normalizeScroll: true,
@@ -364,7 +364,7 @@ try {
   // ── 8. post-dispatch timeout: quarantine exclusion then recovery ───────────
   const slowTab = await openTab(`${base}/${PAGE_SLOW}`);
   await waitReady(slowTab, 120_000);
-  await call('browser.set-viewport', { tabId: slowTab, width: 1440, height: 900, mobile: false, deviceScaleFactor: 1, reload: true }, 30_000);
+  await call('anti.browser.set_viewport', { tabId: slowTab, width: 1440, height: 900, mobile: false, deviceScaleFactor: 1, reload: true }, 30_000);
   await waitReady(slowTab, 120_000);
   const postDispatch = call('anti.screenshot.full_page', { tabId: slowTab }, 1_200).then(() => ({ ok: true }), (e) => ({ error: String(e.message), code: e.code }));
   // Clip-only compare: a serialized run stays under the 8 MiB per-side compare

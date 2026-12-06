@@ -207,16 +207,13 @@ function plan(ctx) {
     { name: 'anti.browser.set_automation_target', args: t, isolatedOnly: true },
     { name: 'anti.browser.rebind_target', args: t, isolatedOnly: true },
     { name: 'anti.browser.get_viewport', args: t },
-    { name: 'browser.get-viewport', args: t },
     { name: 'anti.browser.navigate', args: () => ({ ...t(), url: ctx.url }), samples: 3 },
     { name: 'anti.browser.reload', args: t, samples: 3 },
-    { name: 'anti.browser.wait', label: 'anti.browser.wait#dom-stable', args: () => ({ ...t(), condition: 'dom-stable', timeoutMs: 5000 }) },
     { name: 'browser.wait', label: 'browser.wait#dom-stable', args: () => ({ ...t(), condition: 'dom-stable', timeoutMs: 5000 }) },
     { name: 'browser.wait', label: 'browser.wait#selector', args: () => ({ ...t(), condition: 'selector', selector: sel.card, timeoutMs: 5000 }) },
     { name: 'browser.wait', label: 'browser.wait#network', args: () => ({ ...t(), condition: 'network', timeoutMs: 5000 }) },
     { name: 'browser.wait', label: 'browser.wait#images-settled', args: () => ({ ...t(), condition: 'images-settled', timeoutMs: 5000 }) },
     { name: 'anti.browser.set_viewport', args: () => ({ ...t(), width: 1280, height: 800 }), samples: 3 },
-    { name: 'browser.set-viewport', args: () => ({ ...t(), width: 1280, height: 800 }), samples: 3 },
     // DOM / CSS inspection
     { name: 'anti.inspect.dom', args: t },
     { name: 'anti.inspect.dom', label: 'anti.inspect.dom#selector', args: () => ({ ...t(), selector: sel.card }) },
@@ -248,13 +245,12 @@ function plan(ctx) {
     { name: 'anti.reference.capture', args: () => ({ ...t(), screenshot: false }), samples: 3, capture: captureIds },
     { name: 'anti.reference.capture', label: 'anti.reference.capture#screenshot', args: () => ({ ...t(), screenshot: true, format: 'jpeg', quality: 70 }), samples: 3, capture: captureIds },
     { name: 'anti.visual.promote_baseline', args: t, samples: 2, capture: captureBaseline },
-    { name: 'browser.promote-baseline', args: t, samples: 2, capture: captureBaseline },
     { name: 'anti.visual.compare', args: () => ({ ...t(), baselineRef: ctx.baselineRef }), samples: 3, needs: () => ctx.baselineRef, needsWhy: 'no promoted baseline to compare against' },
     { name: 'anti.visual.compare', label: 'anti.visual.compare#fullPage', args: () => ({ ...t(), fullPage: true, baselineRef: ctx.baselineRef }), samples: 3, needs: () => ctx.baselineRef, needsWhy: 'no promoted baseline to compare against' },
     { name: 'anti.media.freeze', args: () => ({ ...t(), freeze: true }) },
     { name: 'anti.media.freeze', label: 'anti.media.freeze#unfreeze', args: () => ({ ...t(), freeze: false }) },
-    { name: 'anti.theme.style_override', args: () => ({ ...t(), operation: 'apply', id: 'bench', css: 'footer{outline:1px solid red}' }) },
-    { name: 'theme.style_override', args: () => ({ ...t(), operation: 'remove', id: 'bench' }) },
+    { name: 'theme.style_override', label: 'theme.style_override#apply', args: () => ({ ...t(), operation: 'apply', id: 'bench', css: 'footer{outline:1px solid red}' }) },
+    { name: 'theme.style_override', label: 'theme.style_override#remove', args: () => ({ ...t(), operation: 'remove', id: 'bench' }) },
     { name: 'anti.browser.dump_dom', args: () => ({ ...t(), outputPath: outFile('dom.html') }), samples: 3 },
     { name: 'anti.browser.dump_dom', label: 'anti.browser.dump_dom#materializeDataSrc', args: () => ({ ...t(), outputPath: outFile('dom-materialized.html'), materializeDataSrc: true }), samples: 3 },
     { name: 'anti.theme.export_clean', args: () => ({ ...t(), outputPath: outFile('clean.html') }), samples: 3 },
@@ -279,15 +275,12 @@ function plan(ctx) {
     { name: 'anti.agent.sequence', args: () => ({ ...t(), actions: [{ type: 'scroll', deltaY: 300 }, { type: 'hover', selector: sel.title }, { type: 'wait', waitMs: 10 }] }) },
     // theme QA (synthetic page is not a Haravan/Shopify theme: measures the detect + refusal path)
     { name: 'theme.debug_bundle', args: t, samples: 3 },
-    { name: 'anti.theme.debug_bundle', args: t, samples: 3 },
     // Offline: reads the authoritative workspace on disk, no tab.
     { name: 'theme.settings_check', args: () => ({}), samples: 3 },
     { name: 'theme.assert_cart', args: t },
     { name: 'theme.resolve_product', args: () => ({ ...t(), handle: sel.product }), samples: 3 },
-    { name: 'storefront.resolve_product', args: () => ({ ...t(), handle: sel.product }), samples: 3 },
     // The fixture theme gives the root-marker guard a real theme root; a user tab (--tab) keeps its own workspace.
     { name: 'theme.qa_validate', args: () => ({ ...t(), ...(ctx.userTab ? {} : { workspaceRoot: ctx.themeRoot }) }), samples: 2, timeoutMs: 180_000 },
-    { name: 'anti.theme.qa_validate', args: () => ({ ...t(), ...(ctx.userTab ? {} : { workspaceRoot: ctx.themeRoot }) }), samples: 2, timeoutMs: 180_000 },
     { name: 'theme.package_check', args: () => (ctx.userTab ? {} : { workspaceRoot: ctx.themeRoot }), samples: 3 },
     // QA probes: read-only measurements of the bound page.
     { name: 'anti.qa.page_structure', args: t, samples: 3 },
@@ -313,7 +306,7 @@ function plan(ctx) {
     // Device presets: the preset is applied last among the tab rows and the viewport put back right after.
     { name: 'browser.list-device-presets', args: () => ({}) },
     { name: 'browser.set-device-preset', args: () => ({ ...t(), presetId: 'phone-iphone14pro', reload: false }), samples: 2 },
-    { name: 'browser.set-viewport', label: 'browser.set-viewport#after-preset', args: () => ({ ...t(), width: 1280, height: 800 }), samples: 1 },
+    { name: 'anti.browser.set_viewport', label: 'anti.browser.set_viewport#after-preset', args: () => ({ ...t(), width: 1280, height: 800 }), samples: 1 },
     // workspace / host
     { name: 'file.read', args: () => ({ path: 'package.json', maxBytes: 4096 }) },
     { name: 'anti.diagnostics.memory', args: () => ({ topN: 5 }), samples: 2 },
@@ -364,7 +357,6 @@ function plan(ctx) {
 const SKIPPED = {
   'anti.telemetry.record_fallback': 'appends fallback telemetry rows to the shared telemetry store',
   'theme.unlock_storefront': 'submits a storefront /password form with per-host rate-limit cooldown; the synthetic storefront has no password wall',
-  'anti.theme.unlock_storefront': 'alias of theme.unlock_storefront; submits a storefront /password form with per-host rate-limit cooldown',
   'anti.hrv.clean_login': 'launches real desktop Chrome for Haravan OTP login on WinSta0\\Default outside synthetic benchmark scope',
   'theme.cockpit_mark': 'mutates a theme checklist scope on disk',
   'theme.cockpit_mark_page': 'mutates a theme checklist scope on disk',

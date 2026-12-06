@@ -27,7 +27,7 @@ record.tabId = tabId;
 log(`tab ${tabId}`);
 
 await call('browser.switch-tab', { tabId }, 30_000).catch(() => null);
-await call('browser.set-viewport', {
+await call('anti.browser.set_viewport', {
   tabId,
   width: WIDTH,
   height: HEIGHT,

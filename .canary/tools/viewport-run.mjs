@@ -564,7 +564,7 @@ if (REFERENCE_PREHYDRATED) {
     }
   }
 } else {
-  await call('browser.set-viewport', { tabId: refTabId, width, height, mobile: false, deviceScaleFactor: dpr, reload: true });
+  await call('anti.browser.set_viewport', { tabId: refTabId, width, height, mobile: false, deviceScaleFactor: dpr, reload: true });
   for (let i = 0; i < 40; i++) {
     await new Promise(r => setTimeout(r, 400));
     try {
@@ -695,7 +695,7 @@ async function enforceViewportGeometry(stage, repairRole) {
     if (!sameViewport(measured, requested)) {
       log(`viewport drift at ${stage}: ${repairRole} measures ${describeViewport(measured)} for a requested ${describeViewport(requested)} — re-applying the request`);
       try {
-        await call('browser.set-viewport', { tabId, width, height, mobile: false, deviceScaleFactor: dpr, reload: true }, 120_000);
+        await call('anti.browser.set_viewport', { tabId, width, height, mobile: false, deviceScaleFactor: dpr, reload: true }, 120_000);
       } catch (e) {
         log(`  ${repairRole} repair write refused: ${String(e.message || e).slice(0, 200)}`);
       }
@@ -727,7 +727,7 @@ function refuseViewportAsymmetry(stage, record) {
 
 await assertServedEntryMatchesMinted();
 
-await call('browser.set-viewport', { tabId: cloneTabId, width, height, mobile: false, deviceScaleFactor: dpr, reload: true });
+await call('anti.browser.set_viewport', { tabId: cloneTabId, width, height, mobile: false, deviceScaleFactor: dpr, reload: true });
 for (let i = 0; i < 40; i++) {
   await new Promise(r => setTimeout(r, 400));
   try {

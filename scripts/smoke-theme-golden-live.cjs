@@ -736,13 +736,13 @@ async function run() {
       await tool('anti.browser.reload', { tabId }, 40_000);
     }
     // --- End P0.4 Rendered Chromium Mutations ---
-    const mobileViewport = parseTextResult(await tool('browser.set-viewport', {
+    const mobileViewport = parseTextResult(await tool('anti.browser.set_viewport', {
       width: 375,
       height: 667,
       mobile: true,
       deviceScaleFactor: 2,
       tabId,
-    }), 'browser.set-viewport');
+    }), 'anti.browser.set_viewport');
     assert.equal(mobileViewport.success, true);
 
     const drawerNavigation = parseTextResult(await tool('anti.browser.navigate', {
