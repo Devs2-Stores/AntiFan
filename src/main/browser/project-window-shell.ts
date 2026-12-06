@@ -801,14 +801,14 @@ export class ProjectWindowShell {
   }
 
   /**
-   * Whether a person can currently see this shell's pages: docked in a manager window that is shown,
-   * lent to one for a capture or an agent, or in its own shown window. A minimized window counts as
-   * shown (the same rule Chromium's discarder uses), but a window parked entirely outside every
-   * connected display does not — nobody can see it there, so its pages idle like a hidden shell's.
+   * Whether a person can currently see this shell's pages: docked in a manager window that is shown
+   * or in its own shown window. A root lent beneath the manager for a capture or an agent is hidden
+   * from the user, so it does not make the shell shown. A minimized window counts as shown (the same
+   * rule Chromium's discarder uses), but a window parked entirely outside every connected display does
+   * not — nobody can see it there, so its pages idle like a hidden shell's.
    */
   public get shownToUser(): boolean {
     if (this.isWindowGone()) return false;
-    if (this.lend) return true;
     const win = this.dockHost && !this.dockHost.isWindowGone() ? this.dockHost.window : this.window;
     if (win.isMinimized()) return true; // checked first: a minimized window also reports not-visible
     if (!win.isVisible()) return false;

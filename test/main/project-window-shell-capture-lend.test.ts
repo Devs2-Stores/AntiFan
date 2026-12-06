@@ -222,4 +222,24 @@ describe('project window shell — capture lend for a docked-preferred project',
     assert.equal(project.shell.holdForAgent(60_000), false, 'a detached project is presented by its own window');
     assert.equal(project.shell.lentForCapture, false);
   });
+
+  it('does not mark a hidden docked-preferred shell shownToUser when merely lent beneath the manager', () => {
+    const project = createShell('project-lend-hidden');
+    const manager = createShell('manager', 'unassigned');
+    manager.window.visible = true;
+    project.shell.setDockLender(() => manager.shell);
+
+    assert.equal(project.shell.shownToUser, false, 'hidden parked shell is not shown');
+    const release = project.shell.holdForCapture()!;
+    assert.equal(project.shell.lentForCapture, true);
+    assert.equal(project.shell.shownToUser, false, 'lending for capture must not count as user visibility');
+    release();
+
+    assert.equal(project.shell.holdForAgent(20_000), true);
+    assert.equal(project.shell.shownToUser, false, 'lending for agent presence must not reset idle visibility');
+
+    project.window.visible = true;
+    project.window.minimized = true;
+    assert.equal(project.shell.shownToUser, true, 'minimized own window retains Chromium discarder visibility contract');
+  });
 });

@@ -7,6 +7,7 @@
 // present at boot, followed by Google rewriting or expiring them (`overwrite`, `expired-overwrite`).
 
 import { isGoogleDomain } from './google-auth-identity';
+import { isGoogleRotatingTokenName } from './google-auth-cookie-guard';
 
 export interface GoogleAuthCookieTarget {
   cookies: {
@@ -24,7 +25,7 @@ export interface GoogleAuthCookieChange {
 
 export type GoogleAuthCookieRecord =
   | { kind: 'present'; partition: string; cookies: string[] }
-  | { kind: 'changed'; partition: string; changes: GoogleAuthCookieChange[] };
+  | { kind: 'changed'; partition: string; changes: GoogleAuthCookieChange[]; suppressedRotations?: number };
 
 export type GoogleAuthCookieSink = (record: GoogleAuthCookieRecord) => void;
 
@@ -62,6 +63,13 @@ export const GOOGLE_SESSION_COOKIE_NAMES: Readonly<Record<string, true>> = {
 };
 
 export const GOOGLE_AUTH_COOKIE_BATCH_MS = 250;
+/** Throttle routine `overwrite`/`inserted` freshness-token rotations to at most one log line per window. */
+export const GOOGLE_AUTH_ROTATION_LOG_WINDOW_MS = 10 * 60_000;
+
+export interface GoogleAuthCookieLogOptions {
+  rotationWindowMs?: number;
+  now?: () => number;
+}
 
 /** Domains queried for the boot snapshot. The first two cover their subdomains; the others pin the hosts Gmail and sign-in write to. */
 const GOOGLE_AUTH_BOOT_DOMAINS: readonly string[] = ['google.com', 'youtube.com', 'mail.google.com', 'accounts.google.com'];
@@ -88,13 +96,19 @@ export function armGoogleAuthCookieLog(
   target: GoogleAuthCookieTarget | null | undefined,
   partition: string,
   sink: GoogleAuthCookieSink,
-  batchMs: number = GOOGLE_AUTH_COOKIE_BATCH_MS
+  batchMs: number = GOOGLE_AUTH_COOKIE_BATCH_MS,
+  options: GoogleAuthCookieLogOptions = {}
 ): boolean {
   if (!target || typeof target !== 'object') return false;
   const { cookies } = target;
   if (typeof cookies?.on !== 'function' || typeof cookies.get !== 'function') return false;
   if (googleAuthLogArmed.has(target)) return false;
   googleAuthLogArmed.add(target);
+
+  const rotationWindowMs = options.rotationWindowMs ?? GOOGLE_AUTH_ROTATION_LOG_WINDOW_MS;
+  const now = options.now ?? Date.now;
+  let lastRotationEmitAt = Number.NEGATIVE_INFINITY;
+  let suppressedRotations = 0;
 
   let pending: GoogleAuthCookieChange[] | null = null;
   cookies.on('changed', (...args: unknown[]) => {
@@ -106,7 +120,28 @@ export function armGoogleAuthCookieLog(
       const timer = setTimeout(() => {
         const changes = pending ?? [];
         pending = null;
-        emit(sink, { kind: 'changed', partition, changes });
+        if (changes.length === 0) return;
+        const routineOnly = changes.every(
+          (c) => isGoogleRotatingTokenName(c.name) && (c.cause === 'overwrite' || c.cause === 'inserted')
+        );
+        const at = now();
+        if (
+          routineOnly &&
+          lastRotationEmitAt !== Number.NEGATIVE_INFINITY &&
+          at - lastRotationEmitAt < rotationWindowMs
+        ) {
+          suppressedRotations += changes.length;
+          return;
+        }
+        const suppressed = suppressedRotations;
+        suppressedRotations = 0;
+        if (routineOnly) lastRotationEmitAt = at;
+        emit(
+          sink,
+          suppressed > 0
+            ? { kind: 'changed', partition, changes, suppressedRotations: suppressed }
+            : { kind: 'changed', partition, changes }
+        );
       }, batchMs);
       timer.unref?.();
     }

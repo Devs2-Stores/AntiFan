@@ -50,7 +50,16 @@ import { evaluatePreCaptureQuiescence, type PreCaptureQuiescenceResult } from '.
 import { buildTrackerStubScript, buildTrackerStubTeardownScript, TRACKER_BLOCK_PATTERNS } from './tracker-isolation';
 import type { TrackerIsolationReceipt } from './tracker-isolation';
 import { withEvalCeiling } from './eval-ceiling';
-import { finalizeFullPageTiles, fullPageMaxCssHeight, planTiles, prewarmOptionsForDocument, shouldUseTiledFullPageCapture, type PrewarmWalkOptions } from '../verification/full-page-tiles';
+import {
+  FULL_PAGE_AUTO_JPEG_DEVICE_PX,
+  FULL_PAGE_FALLBACK_JPEG_QUALITY,
+  finalizeFullPageTiles,
+  fullPageMaxCssHeight,
+  planTiles,
+  prewarmOptionsForDocument,
+  shouldUseTiledFullPageCapture,
+  type PrewarmWalkOptions,
+} from '../verification/full-page-tiles';
 import {
   buildIframeProbeExpression,
   normalizeFrameRef,
@@ -96,6 +105,9 @@ const NATIVE_VIEWPORT_RASTER_BOUND_MS = 4_000;
  * surface by name when it cannot answer.
  */
 const NO_SURFACE_CAPTURE_PROBE_BOUND_MS = 8_000;
+
+/** Hosts where `tab-preload.ts` skips the DOM MutationObserver, so adaptive settle keeps a short dwell. */
+export const GOOGLE_PROPERTY_HOST_RE = /(?:^|\.)(?:google\.(?:com?(?:\.[a-z]{2})?|[a-z]{2})|youtube\.com|youtu\.be|googleapis\.com|gstatic\.com|1e100\.net|gvt1\.com)$/i;
 
 /**
  * Chromium rasterizes a capture into one GPU texture capped at 16384 device px per edge; a
@@ -152,6 +164,66 @@ export const CAPTURE_SLIDER_RELEASE_SCRIPT = `(() => {
   return held.length;
 })()`;
 export const FULL_PAGE_SLICE_DEVICE_PX = 8_192;
+export { FULL_PAGE_AUTO_JPEG_DEVICE_PX };
+
+/** Bounded first-attempt raster ceilings so stalled foreground captures fail early and retry cleanly. */
+export const VIEWPORT_FIRST_ATTEMPT_BOUND_MS = 2_500;
+export const VIEWPORT_GATED_FIRST_ATTEMPT_BOUND_MS = 1_800;
+export const FULL_PAGE_FIRST_ATTEMPT_BOUND_MS = 12_000;
+export const FULL_PAGE_GATED_FIRST_ATTEMPT_BOUND_MS = 8_000;
+export const FULL_PAGE_TILE_BOUND_MS = 10_000;
+export const FULL_PAGE_RETRY_SLICE_DEVICE_PX = 4_096;
+
+export interface RasterAttemptPlan {
+  firstAttemptBoundMs: number;
+  allowRecovery: boolean;
+  recoveryStrategy: 'none' | 'in-window-lift' | 'painting-host' | 'tiled-retry';
+}
+
+/**
+ * Split a CDP raster budget between a bounded initial attempt and one isolated recovery attempt
+ * whenever a secondary recovery path exists (painting host, in-window lift, or smaller tiles).
+ * Short test bounds (`< 500ms`) stay single-attempt so deterministic timeout tests never stretch.
+ */
+export function computeRasterAttemptPlan(params: {
+  mode: CaptureMode;
+  cdpBoundMs: number;
+  isForeground: boolean;
+  hasPaintingSurface: boolean;
+  hasLiftUpgrade: boolean;
+  gateRecovered: boolean;
+  deviceHeight?: number;
+}): RasterAttemptPlan {
+  const { mode, cdpBoundMs, isForeground, hasPaintingSurface, hasLiftUpgrade, gateRecovered, deviceHeight } = params;
+  if (!Number.isFinite(cdpBoundMs) || cdpBoundMs < 500) {
+    return { firstAttemptBoundMs: cdpBoundMs, allowRecovery: false, recoveryStrategy: 'none' };
+  }
+  if (mode === 'viewport') {
+    const targetFirst = gateRecovered ? VIEWPORT_GATED_FIRST_ATTEMPT_BOUND_MS : VIEWPORT_FIRST_ATTEMPT_BOUND_MS;
+    const recoveryStrategy = !isForeground && hasLiftUpgrade
+      ? 'in-window-lift'
+      : hasPaintingSurface
+      ? 'painting-host'
+      : 'none';
+    if (recoveryStrategy !== 'none' && cdpBoundMs > targetFirst + 600) {
+      return { firstAttemptBoundMs: targetFirst, allowRecovery: true, recoveryStrategy };
+    }
+    return { firstAttemptBoundMs: cdpBoundMs, allowRecovery: false, recoveryStrategy: 'none' };
+  }
+  const targetFirst = gateRecovered ? FULL_PAGE_GATED_FIRST_ATTEMPT_BOUND_MS : FULL_PAGE_FIRST_ATTEMPT_BOUND_MS;
+  const canTileRetry = mode === 'full-page' && (deviceHeight ?? 0) > FULL_PAGE_RETRY_SLICE_DEVICE_PX;
+  const recoveryStrategy = !isForeground && hasLiftUpgrade
+    ? 'in-window-lift'
+    : hasPaintingSurface
+    ? 'painting-host'
+    : canTileRetry
+    ? 'tiled-retry'
+    : 'none';
+  if (recoveryStrategy !== 'none' && cdpBoundMs > targetFirst + 2_000) {
+    return { firstAttemptBoundMs: targetFirst, allowRecovery: true, recoveryStrategy };
+  }
+  return { firstAttemptBoundMs: cdpBoundMs, allowRecovery: false, recoveryStrategy: 'none' };
+}
 
 /**
  * Budget for one compositor-liveness probe: requestAnimationFrame fires within a
@@ -170,6 +242,24 @@ const FRAME_LIVENESS_PROBE_EXPRESSION = `(() => {
   try {
     requestAnimationFrame(() => { clearTimeout(timer); resolve(true); });
   } catch { resolve(false); }
+  return promise;
+})()`;
+
+/**
+ * Strict post-repair compositor probe requiring two consecutive animation frames: a single
+ * invalidate()/reassert call can fire one stale BeginFrame on an occluded Windows window before
+ * stalling Page.captureScreenshot({ fromSurface: true }).
+ */
+const FRAME_LIVENESS_DOUBLE_RAF_PROBE_EXPRESSION = `(() => {
+  const { promise, resolve } = Promise.withResolvers();
+  const timer = setTimeout(() => resolve(false), 350);
+  try {
+    requestAnimationFrame(() => {
+      try {
+        requestAnimationFrame(() => { clearTimeout(timer); resolve(true); });
+      } catch { clearTimeout(timer); resolve(false); }
+    });
+  } catch { clearTimeout(timer); resolve(false); }
   return promise;
 })()`;
 
@@ -265,6 +355,7 @@ export interface TabDevToolsContext {
   getSemanticDocumentGeneration?: (tabId: string, paneId?: SplitPaneId) => number;
   getLegacyDocumentGeneration?: (tabId: string) => number;
   getMutationRevision?: (tabId: string) => number;
+  getLastVisualActivityAt?: (tabId?: string) => number | undefined;
   getTabUrl?: (tabId: string) => string;
   getRedirectChain?: (tabId: string) => string[];
   getLastNavigationFailure?: (tabId: string) => { cause: string; message: string; timedOut: boolean } | undefined;
@@ -310,7 +401,7 @@ export interface TabDevToolsContext {
    * is hidden, minimized, or covered by other windows (zero idle GPU cost: host
    * is torn down in finally once the action ends).
    */
-  withPaintingSurface?: <T>(tabId: string | undefined, paneId: SplitPaneId | undefined, action: () => Promise<T>) => Promise<T>;
+  withPaintingSurface?: <T>(tabId: string | undefined, paneId: SplitPaneId | undefined, action: () => Promise<T>, options?: { forcePaintingHost?: boolean }) => Promise<T>;
   /**
    * Overrides `EVAL_JS_DEFAULT_TIMEOUT_MS` for the bounded eval sites so a test can
    * prove the refusal without waiting the production budget; production leaves it unset.
@@ -1559,6 +1650,27 @@ export class TabDevToolsHost {
     this.cdpListeners.delete(wcId);
   }
 
+  private isTimeoutCaptureError(err: unknown): boolean {
+    if (err instanceof CaptureError) return err.code === 'CAPTURE_TIMEOUT';
+    const message = err instanceof Error ? err.message : String(err);
+    return /timed out after \d+ms/i.test(message);
+  }
+
+  /**
+   * Immediately tear down a wedged CDP transport after an early first-attempt timeout so a bounded
+   * recovery attempt can re-attach cleanly without sitting behind a 5s draining quarantine.
+   */
+  private resetHungCdpTransport(wc: Electron.WebContents): void {
+    if (!wc || (typeof wc.isDestroyed === 'function' && wc.isDestroyed())) return;
+    const wcId = wc.id;
+    this.cleanupCdpTarget(wcId);
+    try {
+      if (wc.debugger && typeof wc.debugger.isAttached === 'function' && wc.debugger.isAttached() && typeof wc.debugger.detach === 'function') {
+        wc.debugger.detach();
+      }
+    } catch {}
+  }
+
   /**
    * Attach the debugger and enable the Page domain on a tab's WebContents as soon as it exists, so
    * a JavaScript dialog the page opens later is reported (`Page.javascriptDialogOpening`) and can be
@@ -2723,7 +2835,7 @@ export class TabDevToolsHost {
           // in WindowSnapshotReachedScreen -> GrabNativeWindowSnapshot) when no native
           // window exists.
           try {
-            liftLease = await this.ensureFramesForRaster(wc, targetId, effectivePane, rect ? 'clip' : 'viewport', liftLease, 4_000);
+            ({ liftLease } = await this.ensureFramesForRaster(wc, targetId, effectivePane, rect ? 'clip' : 'viewport', liftLease, 4_000));
             await this.sendCdpCommand(wc, 'Page.enable', {}, 4_000);
             const cdpRes = await this.sendCdpCommand<{ data?: string }>(wc, 'Page.captureScreenshot', {
               format,
@@ -2854,10 +2966,10 @@ export class TabDevToolsHost {
    * null is deliberately fail-open: an unreadable probe must not refuse a
    * capture that might succeed, it only loses the measurement.
    */
-  private async probeFrameLiveness(tabId: string, paneId: SplitPaneId | undefined): Promise<boolean | null> {
+  private async probeFrameLiveness(tabId: string, paneId: SplitPaneId | undefined, requireDoubleRaf = false): Promise<boolean | null> {
     try {
       const res = await this.evalJs(
-        FRAME_LIVENESS_PROBE_EXPRESSION,
+        requireDoubleRaf ? FRAME_LIVENESS_DOUBLE_RAF_PROBE_EXPRESSION : FRAME_LIVENESS_PROBE_EXPRESSION,
         tabId,
         paneId,
         false,
@@ -2910,10 +3022,10 @@ export class TabDevToolsHost {
     mode: CaptureMode,
     liftLease: CaptureLiftLease | null,
     rasterBoundMs?: number,
-  ): Promise<CaptureLiftLease | null> {
+  ): Promise<{ liftLease: CaptureLiftLease | null; gateRecovered: boolean }> {
     const readLiftTelemetry = () => ({ liftedMs: liftLease ? Date.now() - liftLease.liftedAtMs : undefined, lowered: liftLease?.released ?? false });
-    const initial = await this.probeFrameLiveness(targetId, effectivePane);
-    if (initial !== false) return liftLease;
+    const initial = await this.probeFrameLiveness(targetId, effectivePane, false);
+    if (initial !== false) return { liftLease, gateRecovered: false };
 
     const windowState = this.ctx.getWindowPresentationState?.();
     const steps: string[] = [];
@@ -2923,15 +3035,15 @@ export class TabDevToolsHost {
         steps.push('invalidate');
       }
     } catch {}
-    if ((await this.probeFrameLiveness(targetId, effectivePane)) === true) {
+    if ((await this.probeFrameLiveness(targetId, effectivePane, true)) === true) {
       recordLifecycleEvent('capture.frameGate', { tabId: targetId, paneId: effectivePane, mode, probe: initial, recovered: 'invalidate', window: windowState, ...readLiftTelemetry() });
-      return liftLease;
+      return { liftLease, gateRecovered: true };
     }
     if (!liftLease) {
       try { this.ctx.reassertPresentedView?.(); steps.push('reassert'); } catch {}
-      if ((await this.probeFrameLiveness(targetId, effectivePane)) === true) {
+      if ((await this.probeFrameLiveness(targetId, effectivePane, true)) === true) {
         recordLifecycleEvent('capture.frameGate', { tabId: targetId, paneId: effectivePane, mode, probe: initial, recovered: 'reassert', window: windowState, ...readLiftTelemetry() });
-        return liftLease;
+        return { liftLease, gateRecovered: true };
       }
     } else {
       // The capture host parks the pane on a fully off-screen window, and that
@@ -2942,9 +3054,9 @@ export class TabDevToolsHost {
       // re-armed bound is the raster budget that remains, never wider than the
       // in-window hard cap.
       try { if (liftLease.upgradeToInWindow({ budgetMs: rasterBoundMs })) steps.push('in-window-lift'); } catch {}
-      if ((await this.probeFrameLiveness(targetId, effectivePane)) === true) {
+      if ((await this.probeFrameLiveness(targetId, effectivePane, true)) === true) {
         recordLifecycleEvent('capture.frameGate', { tabId: targetId, paneId: effectivePane, mode, probe: initial, recovered: 'in-window-lift', window: windowState, ...readLiftTelemetry() });
-        return liftLease;
+        return { liftLease, gateRecovered: true };
       }
     }
 
@@ -2980,9 +3092,9 @@ export class TabDevToolsHost {
         }
       } catch {}
     }
-    if ((await this.probeFrameLiveness(targetId, effectivePane)) === true) {
+    if ((await this.probeFrameLiveness(targetId, effectivePane, true)) === true) {
       recordLifecycleEvent('capture.frameGate', { tabId: targetId, paneId: effectivePane, mode, probe: initial, recovered: 'compositor-kick', steps, window: windowState, ...readLiftTelemetry() });
-      return liftLease;
+      return { liftLease, gateRecovered: true };
     }
 
     // Last rung: activate the target itself. A target the window is not presenting produces no
@@ -2992,9 +3104,9 @@ export class TabDevToolsHost {
     // capture ends, or right here if the rung did not help.
     const activationSteps = await this.activateTargetForRaster(wc, targetId, effectivePane);
     steps.push(...activationSteps);
-    if ((await this.probeFrameLiveness(targetId, effectivePane)) === true) {
+    if ((await this.probeFrameLiveness(targetId, effectivePane, true)) === true) {
       recordLifecycleEvent('capture.frameGate', { tabId: targetId, paneId: effectivePane, mode, probe: initial, recovered: 'activate', steps, window: windowState, ...readLiftTelemetry() });
-      return liftLease;
+      return { liftLease, gateRecovered: true };
     }
     this.restoreAfterStarvationActivation(targetId);
     // Release any newly acquired lift lease before throwing so downstream painting-host
@@ -3068,7 +3180,7 @@ export class TabDevToolsHost {
     format: 'png' | 'jpeg',
     quality?: number,
     boundMs: number = NATIVE_VIEWPORT_RASTER_BOUND_MS
-  ): Promise<{ bytes: Buffer | null; timedOut: boolean; uniform?: boolean }> {
+  ): Promise<{ bytes: Buffer | null; timedOut: boolean; uniform?: boolean; format?: 'png' | 'jpeg' }> {
     if (!wc || (typeof wc.isDestroyed === 'function' && wc.isDestroyed())) return { bytes: null, timedOut: false };
     if (typeof wc.capturePage !== 'function') return { bytes: null, timedOut: false };
     const wcId = typeof wc.id === 'number' ? wc.id : undefined;
@@ -3121,10 +3233,10 @@ export class TabDevToolsHost {
       const uniform = isUniformNativeRaster(image);
       if (format === 'jpeg' && typeof image.toJPEG === 'function') {
         const jpeg = image.toJPEG(Math.max(1, Math.min(100, Math.round(quality ?? 85))));
-        if (jpeg.length > 0) return { bytes: jpeg, timedOut: false, uniform };
+        if (jpeg.length > 0) return { bytes: jpeg, timedOut: false, uniform, format: 'jpeg' };
       }
       const png = typeof image.toPNG === 'function' ? image.toPNG() : Buffer.alloc(0);
-      return { bytes: png.length > 0 ? png : null, timedOut: false, uniform };
+      return { bytes: png.length > 0 ? png : null, timedOut: false, uniform, format: 'png' };
     } catch {
       return { bytes: null, timedOut };
     } finally {
@@ -3143,6 +3255,8 @@ export class TabDevToolsHost {
       skipQuiescence?: boolean;
       /** Per-artifact byte ceiling of the caller; a full-page PNG above it is delivered as JPEG with a fallbackReason. */
       maxBytes?: number;
+      /** Full-page captures taller than this device-pixel height switch to JPEG automatically when caller did not force PNG. */
+      autoJpegAboveDevicePx?: number;
     }
   ): Promise<VerificationCaptureEnvelope> {
     const release = this.ctx.holdCapturePresence ? await this.ctx.holdCapturePresence() : undefined;
@@ -3164,6 +3278,7 @@ export class TabDevToolsHost {
       timeoutMs?: number;
       skipQuiescence?: boolean;
       maxBytes?: number;
+      autoJpegAboveDevicePx?: number;
     }
   ): Promise<VerificationCaptureEnvelope> {
     const targetId = tabId || this.ctx.getActiveTabId();
@@ -3250,6 +3365,7 @@ export class TabDevToolsHost {
           });
         }
         // Screenshot Guard: Temporarily suppress agent overlay & visual cursor during capture
+        const preCaptureVisualActivityAt = this.ctx.getLastVisualActivityAt?.(targetId);
         try {
           await this.evalJs(
             `(() => {
@@ -3378,6 +3494,23 @@ export class TabDevToolsHost {
 
           if (!options?.skipQuiescence) {
             const settleStartedAt = Date.now();
+            const rawTabUrl = this.ctx.getTabUrl?.(targetId) ?? target.state.url ?? (typeof wc.getURL === 'function' ? wc.getURL() : '');
+            let mutationObserverActive = true;
+            if (rawTabUrl) {
+              try {
+                const host = new URL(rawTabUrl).hostname;
+                if (GOOGLE_PROPERTY_HOST_RE.test(host)) mutationObserverActive = false;
+              } catch {}
+            }
+            const latestVisualActivityAt = this.ctx.getLastVisualActivityAt?.(targetId);
+            const observedVisualActivityAt =
+              preCaptureVisualActivityAt !== undefined && latestVisualActivityAt !== undefined
+                ? Math.max(preCaptureVisualActivityAt, latestVisualActivityAt)
+                : (latestVisualActivityAt ?? preCaptureVisualActivityAt);
+            const effectiveVisualActivityAt =
+              lastPrewarmReceipt && lastPrewarmReceipt.steps > 0
+                ? Date.now()
+                : observedVisualActivityAt;
             let quiescence = await evaluatePreCaptureQuiescence(
               {
                 evalJs: (script: string, tId?: string, pId?: 'desktop' | 'mobile') =>
@@ -3385,7 +3518,13 @@ export class TabDevToolsHost {
               },
               targetId,
               effectivePane,
-              { fullPage: mode === 'full-page', surface: mode === 'full-page' ? 'fullPage' : 'viewport' }
+              {
+                fullPage: mode === 'full-page',
+                surface: mode === 'full-page' ? 'fullPage' : 'viewport',
+                adaptive: true,
+                lastVisualActivityAt: effectiveVisualActivityAt,
+                mutationObserverActive,
+              }
             );
             let fontsRetryMs = quiescence.measurements.fontsRetryMs ?? 0;
             if (!quiescence.ready && quiescence.failingPredicate === 'imageIdentityStable') {
@@ -3402,7 +3541,7 @@ export class TabDevToolsHost {
                   },
                   targetId,
                   effectivePane,
-                  { fullPage: mode === 'full-page', surface: mode === 'full-page' ? 'fullPage' : 'viewport' }
+                  { fullPage: mode === 'full-page', surface: mode === 'full-page' ? 'fullPage' : 'viewport', adaptive: false }
                 );
                 fontsRetryMs += quiescence.measurements.fontsRetryMs ?? 0;
               } catch {}
@@ -3447,6 +3586,24 @@ export class TabDevToolsHost {
             throw new CaptureError('FULLPAGE_CAPTURE_UNSUPPORTED_GEOMETRY', `Clip capture requires a rectangle on tab '${targetId}'`);
           } else {
             cssCaptureSize = { width: cssViewport.width, height: cssViewport.height };
+          }
+
+          const rasterScale = dpr * zoom;
+          const autoJpegThreshold = options?.autoJpegAboveDevicePx;
+          let effectiveFormat: 'png' | 'jpeg' = imageFormat;
+          let effectiveQuality = imageFormat === 'jpeg' ? Math.max(1, Math.min(100, Math.round(options?.quality ?? FULL_PAGE_FALLBACK_JPEG_QUALITY))) : undefined;
+          let autoJpegReason: string | undefined;
+          if (
+            mode === 'full-page' &&
+            options?.format === undefined &&
+            typeof autoJpegThreshold === 'number' &&
+            Number.isFinite(autoJpegThreshold) &&
+            autoJpegThreshold > 0 &&
+            cssCaptureSize.height * rasterScale > autoJpegThreshold
+          ) {
+            effectiveFormat = 'jpeg';
+            effectiveQuality = Math.max(1, Math.min(100, Math.round(options?.quality ?? FULL_PAGE_FALLBACK_JPEG_QUALITY)));
+            autoJpegReason = `Tall full-page (${Math.round(cssCaptureSize.height * rasterScale)}px > ${autoJpegThreshold}px threshold): encoded directly as JPEG ${effectiveQuality}`;
           }
 
           // Reject unsupported geometry instead of clamping: a clamped capture
@@ -3538,8 +3695,8 @@ export class TabDevToolsHost {
           let captureRes: { data?: string } | undefined;
           // Set when the page is captured in slices; stitched once the lift lease is released.
           let fullPageSlices: Buffer[] | null = null;
-          let deliveredFormat: 'png' | 'jpeg' = imageFormat;
-          let formatFallbackReason: string | undefined;
+          let deliveredFormat: 'png' | 'jpeg' = effectiveFormat;
+          let formatFallbackReason: string | undefined = autoJpegReason;
           let tileCount = 1;
 
           // Frame-liveness gate: refuse the dispatch when the presenter cannot
@@ -3548,23 +3705,30 @@ export class TabDevToolsHost {
           // timed-out inside the command it is quarantined as draining and
           // every later command waits out the drain window (both measured).
           const rasterStartedAt = Date.now();
+          const rasterDeadlineAt = rasterStartedAt + cdpBoundMs;
           let rasterDispatchedAt: number | undefined;
-          const dispatchVerificationRaster = async (): Promise<{ res?: { data?: string }; slices?: Buffer[] }> => {
+          const dispatchVerificationRaster = async (dispatchOpts?: { boundMs?: number; forceTiledSliceDevicePx?: number }): Promise<{ res?: { data?: string }; slices?: Buffer[] }> => {
             rasterDispatchedAt = Date.now();
-            const rasterScale = dpr * zoom;
-            if (mode === 'full-page' && clip && shouldUseTiledFullPageCapture(cssCaptureSize.width, cssCaptureSize.height, rasterScale, FULL_PAGE_SINGLE_RASTER_MAX_DEVICE_PX)) {
-              // Every tile shares the one raster bound the lift lease was granted for.
-              const tilePlan = planTiles(cssCaptureSize.height, Math.max(1, Math.floor(FULL_PAGE_SLICE_DEVICE_PX / rasterScale)));
-              const rasterDeadline = Date.now() + cdpBoundMs;
+            const attemptBoundMs = Math.max(1, dispatchOpts?.boundMs ?? cdpBoundMs);
+            const tiledSliceDevicePx = dispatchOpts?.forceTiledSliceDevicePx ?? FULL_PAGE_SLICE_DEVICE_PX;
+            const shouldTile = mode === 'full-page' && clip && (
+              dispatchOpts?.forceTiledSliceDevicePx !== undefined ||
+              shouldUseTiledFullPageCapture(cssCaptureSize.width, cssCaptureSize.height, rasterScale, FULL_PAGE_SINGLE_RASTER_MAX_DEVICE_PX)
+            );
+            if (shouldTile && clip) {
+              // Every tile shares the one raster bound the attempt was granted for.
+              const tilePlan = planTiles(cssCaptureSize.height, Math.max(1, Math.floor(tiledSliceDevicePx / rasterScale)));
+              const attemptDeadline = Date.now() + attemptBoundMs;
               const slices: Buffer[] = [];
               for (const tile of tilePlan) {
-                const remainingMs = rasterDeadline - Date.now();
+                const remainingMs = attemptDeadline - Date.now();
                 if (remainingMs <= 0) {
                   throw new CaptureError(
                     'CAPTURE_TIMEOUT',
-                    `Full-page capture on tab '${targetId}' used its ${cdpBoundMs}ms raster bound after ${slices.length} of ${tilePlan.length} tiles`
+                    `Full-page capture on tab '${targetId}' used its ${attemptBoundMs}ms raster bound after ${slices.length} of ${tilePlan.length} tiles`
                   );
                 }
+                const sliceBoundMs = Math.min(FULL_PAGE_TILE_BOUND_MS, remainingMs);
                 const sliceRes = await this.sendCdpCommand<{ data?: string }>(
                   wc,
                   'Page.captureScreenshot',
@@ -3574,7 +3738,7 @@ export class TabDevToolsHost {
                     captureBeyondViewport: true,
                     clip: { x: clip.x, y: clip.y + tile.offsetCssY, width: clip.width, height: tile.cssHeight, scale: 1 },
                   },
-                  remainingMs
+                  sliceBoundMs
                 );
                 // One missing tile leaves a hole in the page: the whole capture is empty, never a
                 // shorter image under the full-page geometry.
@@ -3590,24 +3754,64 @@ export class TabDevToolsHost {
               wc,
               'Page.captureScreenshot',
               {
-                format: imageFormat,
-                quality: imageFormat === 'jpeg' ? Math.max(1, Math.min(100, Math.round(options?.quality ?? 85))) : undefined,
+                format: effectiveFormat,
+                quality: effectiveFormat === 'jpeg' ? effectiveQuality : undefined,
                 fromSurface: true,
                 captureBeyondViewport: mode !== 'viewport',
                 clip,
               },
-              cdpBoundMs
+              attemptBoundMs
             );
             return { res };
           };
 
+          const reportUnrecoveredTimeout = async (finalErr: unknown): Promise<never> => {
+            // Measure compositor liveness BEFORE reassertPresentedView/invalidate mutates the presenter state.
+            const postTimeoutProbe =
+              isForeground ? await this.probeFrameLiveness(targetId, effectivePane) : 'skipped-background';
+            // A timed-out raster can leave the presented pane blank even though the
+            // view is still attached: the compositor stopped committing frames.
+            // Re-assert restores z-order and invalidates so the user sees the page
+            // again instead of a white content box (measured: dienmaycholan.com).
+            if (!liftLease) {
+              this.ctx.reassertPresentedView?.();
+            }
+            recordLifecycleEvent('capture.raster', {
+              tabId: targetId,
+              paneId: effectivePane,
+              mode,
+              engine: 'surface',
+              boundMs: cdpBoundMs,
+              outcome: 'timeout',
+              postTimeoutProbe,
+              window: this.ctx.getWindowPresentationState?.(),
+            });
+            try {
+              if (typeof wc.invalidate === 'function' && !(typeof wc.isDestroyed === 'function' && wc.isDestroyed())) wc.invalidate();
+            } catch {}
+            throw this.toCaptureError(finalErr, `Page.captureScreenshot (${mode}) on tab '${targetId}'`);
+          };
+
+          let gateRecovered = false;
+          let attemptPlan: RasterAttemptPlan | undefined;
           try {
             try {
-              liftLease = await this.ensureFramesForRaster(wc, targetId, effectivePane, mode, liftLease, cdpBoundMs);
+              const gateResult = await this.ensureFramesForRaster(wc, targetId, effectivePane, mode, liftLease, cdpBoundMs);
+              liftLease = gateResult.liftLease;
+              gateRecovered = gateResult.gateRecovered;
             } finally {
               phase.activationMs = Date.now() - activationStartedAt;
             }
-            const rasterOut = await dispatchVerificationRaster();
+            attemptPlan = computeRasterAttemptPlan({
+              mode,
+              cdpBoundMs,
+              isForeground,
+              hasPaintingSurface: Boolean(this.ctx.withPaintingSurface),
+              hasLiftUpgrade: Boolean(liftLease && !liftLease.released && liftLease.origin === 'capture-host'),
+              gateRecovered,
+              deviceHeight: cssCaptureSize.height * rasterScale,
+            });
+            const rasterOut = await dispatchVerificationRaster({ boundMs: attemptPlan.firstAttemptBoundMs });
             captureRes = rasterOut.res;
             fullPageSlices = rasterOut.slices ?? null;
           } catch (err) {
@@ -3626,11 +3830,11 @@ export class TabDevToolsHost {
                 liftLease = null;
                 try {
                   const painted = await this.ctx.withPaintingSurface(targetId, effectivePane, async () => {
-                    if ((await this.probeFrameLiveness(targetId, effectivePane)) === true) {
+                    if ((await this.probeFrameLiveness(targetId, effectivePane, true)) === true) {
                       return await dispatchVerificationRaster();
                     }
                     return null;
-                  });
+                  }, { forcePaintingHost: true });
                   if (painted) {
                     captureRes = painted.res;
                     fullPageSlices = painted.slices ?? null;
@@ -3647,7 +3851,7 @@ export class TabDevToolsHost {
               }
               if (!recoveredViaPaintingHost) {
                 if (mode === 'viewport') {
-                  const native = await this.captureNativeViewportRaster(wc, imageFormat, options?.quality);
+                  const native = await this.captureNativeViewportRaster(wc, effectiveFormat, options?.quality);
                   recordLifecycleEvent('capture.raster', {
                     tabId: targetId,
                     paneId: effectivePane,
@@ -3658,7 +3862,8 @@ export class TabDevToolsHost {
                     window: this.ctx.getWindowPresentationState?.(),
                   });
                   if (native.bytes && native.uniform !== true) {
-                    const fallbackImage = imageFormat === 'jpeg' ? validateJpegBuffer(native.bytes) : validatePngBuffer(native.bytes);
+                    const nativeFormat = native.format ?? effectiveFormat;
+                    const fallbackImage = nativeFormat === 'jpeg' ? validateJpegBuffer(native.bytes) : validatePngBuffer(native.bytes);
                     const fallbackRaster = { width: fallbackImage.width, height: fallbackImage.height };
                     const fallbackCss = fallbackImage.ok ? provenViewportCssSize(fallbackRaster, surface, dpr, zoom) : null;
                     if (fallbackCss) {
@@ -3674,6 +3879,7 @@ export class TabDevToolsHost {
                         rasterSize: fallbackRaster,
                         captureMode: mode,
                         timestamp: Date.now(),
+                        format: nativeFormat,
                         prewarm: lastPrewarmReceipt,
                         prewarmError: prewarmFailure,
                         settle: lastQuiescence?.warnings,
@@ -3684,35 +3890,115 @@ export class TabDevToolsHost {
                 throw err;
               }
             } else {
-              // A timed-out raster can leave the presented pane blank even though the
-              // view is still attached: the compositor stopped committing frames.
-              // Re-assert restores z-order and invalidates so the user sees the page
-              // again instead of a white content box (measured: dienmaycholan.com).
-              if (!liftLease) {
-                this.ctx.reassertPresentedView?.();
+              const remainingMs = rasterDeadlineAt - Date.now();
+              if (attemptPlan?.allowRecovery && this.isTimeoutCaptureError(err) && remainingMs >= 500) {
+                this.resetHungCdpTransport(wc);
+                recordLifecycleEvent('capture.raster', {
+                  tabId: targetId,
+                  paneId: effectivePane,
+                  mode,
+                  engine: 'surface',
+                  boundMs: attemptPlan.firstAttemptBoundMs,
+                  outcome: 'early-timeout-recovery',
+                  strategy: attemptPlan.recoveryStrategy,
+                  remainingMs,
+                  window: this.ctx.getWindowPresentationState?.(),
+                });
+                const reEnableCdpDomain = async (cmdBoundMs: number) => {
+                  const bounded = Math.max(250, Math.min(2_000, cmdBoundMs));
+                  await this.sendCdpCommand(wc, 'Page.enable', {}, bounded);
+                  await this.sendCdpCommand(
+                    wc,
+                    'Emulation.setDefaultBackgroundColorOverride',
+                    { color: { r: 255, g: 255, b: 255, a: 1 } },
+                    bounded
+                  ).catch(() => {});
+                };
+                const retrySlicePx =
+                  mode === 'full-page' && cssCaptureSize.height * rasterScale > FULL_PAGE_RETRY_SLICE_DEVICE_PX
+                    ? FULL_PAGE_RETRY_SLICE_DEVICE_PX
+                    : undefined;
+                let recoveryOut: { res?: { data?: string }; slices?: Buffer[] } | undefined;
+                let recoveryError: unknown;
+                try {
+                  if (attemptPlan.recoveryStrategy === 'painting-host' && this.ctx.withPaintingSurface) {
+                    if (liftLease && !liftLease.released) {
+                      try { liftLease.release('early-timeout-painting-host'); } catch {}
+                    }
+                    liftLease = null;
+                    recoveryOut = await this.ctx.withPaintingSurface(targetId, effectivePane, async () => {
+                      const rem = Math.max(500, rasterDeadlineAt - Date.now());
+                      await reEnableCdpDomain(rem);
+                      return await dispatchVerificationRaster({ boundMs: rem, forceTiledSliceDevicePx: retrySlicePx });
+                    }, { forcePaintingHost: true });
+                  } else if (attemptPlan.recoveryStrategy === 'in-window-lift' && liftLease && !liftLease.released) {
+                    const rem = Math.max(500, rasterDeadlineAt - Date.now());
+                    liftLease.upgradeToInWindow({ budgetMs: rem });
+                    await this.evalJs(
+                      'new Promise(r => { const t = setTimeout(r, 60); if (typeof requestAnimationFrame === "function") { requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(t); r(); })); } })',
+                      targetId,
+                      effectivePane
+                    ).catch(() => {});
+                    await reEnableCdpDomain(rem);
+                    recoveryOut = await dispatchVerificationRaster({ boundMs: Math.max(500, rasterDeadlineAt - Date.now()), forceTiledSliceDevicePx: retrySlicePx });
+                  } else if (attemptPlan.recoveryStrategy === 'tiled-retry') {
+                    const rem = Math.max(500, rasterDeadlineAt - Date.now());
+                    await reEnableCdpDomain(rem);
+                    recoveryOut = await dispatchVerificationRaster({ boundMs: rem, forceTiledSliceDevicePx: FULL_PAGE_RETRY_SLICE_DEVICE_PX });
+                  }
+                } catch (recErr: unknown) {
+                  recoveryError = recErr;
+                }
+                const hasRecoveryData = Boolean(
+                  (recoveryOut?.res && typeof recoveryOut.res.data === 'string' && recoveryOut.res.data.length > 0) ||
+                  (recoveryOut?.slices && recoveryOut.slices.length > 0)
+                );
+                if (hasRecoveryData && recoveryOut) {
+                  captureRes = recoveryOut.res;
+                  fullPageSlices = recoveryOut.slices ?? null;
+                } else {
+                  if (mode === 'viewport') {
+                    const native = await this.captureNativeViewportRaster(wc, effectiveFormat, options?.quality);
+                    recordLifecycleEvent('capture.raster', {
+                      tabId: targetId,
+                      paneId: effectivePane,
+                      mode,
+                      engine: 'native-fallback',
+                      outcome: native.timedOut ? 'timeout' : !native.bytes ? 'empty' : native.uniform === true ? 'blank-canvas' : 'fallback-pixels',
+                      uniform: native.uniform,
+                      window: this.ctx.getWindowPresentationState?.(),
+                    });
+                    if (native.bytes && native.uniform !== true) {
+                      const nativeFormat = native.format ?? effectiveFormat;
+                      const fallbackImage = nativeFormat === 'jpeg' ? validateJpegBuffer(native.bytes) : validatePngBuffer(native.bytes);
+                      const fallbackRaster = { width: fallbackImage.width, height: fallbackImage.height };
+                      const fallbackCss = fallbackImage.ok ? provenViewportCssSize(fallbackRaster, surface, dpr, zoom) : null;
+                      if (fallbackCss) {
+                        cssViewport = fallbackCss;
+                        cssCaptureSize = fallbackCss;
+                        return {
+                          data: native.bytes.toString('base64'),
+                          backend: 'native-fallback',
+                          dpr,
+                          zoom,
+                          cssViewport,
+                          cssCaptureSize,
+                          rasterSize: fallbackRaster,
+                          captureMode: mode,
+                          timestamp: Date.now(),
+                          format: nativeFormat,
+                          prewarm: lastPrewarmReceipt,
+                          prewarmError: prewarmFailure,
+                          settle: lastQuiescence?.warnings,
+                        };
+                      }
+                    }
+                  }
+                  await reportUnrecoveredTimeout(recoveryError ?? err);
+                }
+              } else {
+                await reportUnrecoveredTimeout(err);
               }
-              // Instrumentation and best-effort revive: the raster burned its whole
-              // bound, so record whether frames were already dead at that point (the
-              // gate may have been bypassed by a probe that
-              // could not run) and nudge the compositor once before the typed error
-              // propagates. Background targets are skipped: probing them here pays
-              // another attach cycle inside this capture's own attach scope.
-              const postTimeoutProbe =
-                isForeground ? await this.probeFrameLiveness(targetId, effectivePane) : 'skipped-background';
-              recordLifecycleEvent('capture.raster', {
-                tabId: targetId,
-                paneId: effectivePane,
-                mode,
-                engine: 'surface',
-                boundMs: cdpBoundMs,
-                outcome: 'timeout',
-                postTimeoutProbe,
-                window: this.ctx.getWindowPresentationState?.(),
-              });
-              try {
-                if (typeof wc.invalidate === 'function' && !(typeof wc.isDestroyed === 'function' && wc.isDestroyed())) wc.invalidate();
-              } catch {}
-              throw this.toCaptureError(err, `Page.captureScreenshot (${mode}) on tab '${targetId}'`);
             }
           } finally {
             if (rasterDispatchedAt !== undefined) phase.rasterMs = Date.now() - rasterDispatchedAt;
@@ -3734,20 +4020,20 @@ export class TabDevToolsHost {
 
           const encodeStartedAt = Date.now();
           if (fullPageSlices && fullPageSlices.length > 0) {
-            const finalized = await finalizeFullPageTiles(fullPageSlices, { format: imageFormat, quality: options?.quality, maxBytes: options?.maxBytes });
+            const finalized = await finalizeFullPageTiles(fullPageSlices, { format: effectiveFormat, quality: effectiveQuality, maxBytes: options?.maxBytes });
             if (!finalized) {
               throw new CaptureError('CAPTURE_PNG_UNDECODABLE', `Full-page tiles on tab '${targetId}' could not be stitched: a tile is not a supported PNG, the widths differ, or the composed image exceeds the pixel budget`);
             }
             captureRes = { data: finalized.data.toString('base64') };
             deliveredFormat = finalized.format;
-            formatFallbackReason = finalized.fallbackReason;
+            formatFallbackReason = finalized.fallbackReason ?? autoJpegReason;
             tileCount = finalized.tileCount;
-          } else if (mode === 'full-page' && imageFormat === 'png' && options?.maxBytes !== undefined && typeof captureRes?.data === 'string' && Buffer.byteLength(captureRes.data, 'base64') > options.maxBytes) {
+          } else if (mode === 'full-page' && effectiveFormat === 'png' && options?.maxBytes !== undefined && typeof captureRes?.data === 'string' && Buffer.byteLength(captureRes.data, 'base64') > options.maxBytes) {
             const finalized = await finalizeFullPageTiles([Buffer.from(captureRes.data, 'base64')], { format: 'png', maxBytes: options.maxBytes });
             if (finalized) {
               captureRes = { data: finalized.data.toString('base64') };
               deliveredFormat = finalized.format;
-              formatFallbackReason = finalized.fallbackReason;
+              formatFallbackReason = finalized.fallbackReason ?? autoJpegReason;
             }
           }
           if (!captureRes || typeof captureRes.data !== 'string' || captureRes.data.length === 0) {

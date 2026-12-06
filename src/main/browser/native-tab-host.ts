@@ -245,7 +245,9 @@ export const TOOLBAR_HEIGHT_WITH_BOOKMARKS = 102;
 export const TOOLBAR_HEIGHT_COMPACT = 74;
 const TITLE_BROADCAST_INTERVAL_MS = 200;
 /** How long a parked dock-preferred project stays composited after an agent's last command on it. */
-const AGENT_PRESENCE_LINGER_MS = 60_000;
+const AGENT_PRESENCE_LINGER_MS = 20_000;
+/** How long the off-screen capture host window lingers after its last capture lift finishes. */
+export const CAPTURE_HOST_IDLE_REAP_MS = 20_000;
 // Chunks at or below this size with no pending batch bypass coalescing so
 // keystroke echo latency never regresses; `data.length` counts UTF-16 code
 // units, which is what the renderer consumes.
@@ -1437,7 +1439,7 @@ export class NativeTabHost extends EventEmitter {
   /** Off-screen window that hosts a background pane for one raster so MCP capture does not paint that pane over the user's tab. */
   private captureHostWindow: BaseWindow | null = null;
   private captureHostIdleTimer: NodeJS.Timeout | null = null;
-  private captureHostIdleMs = 60_000;
+  private captureHostIdleMs = CAPTURE_HOST_IDLE_REAP_MS;
   /**
    * Shown, off-screen, unfocusable windows that keep a pane painting while a multi-step
    * interaction runs on a tab whose window cannot composite it; one per pane, reference-counted.
@@ -1575,8 +1577,10 @@ export class NativeTabHost extends EventEmitter {
   private hostHiddenSince: number | null = null;
   /** Tabs memory pressure failed to free, keyed to the hidden stretch they refused in. */
   private urgentRefusedTabs = new Map<string, number>();
-  /** Window-focus listener that thaws frozen tabs the instant the user comes back; installed once. */
+  /** Window-focus listener that thaws frozen tabs the instant the user comes back, tracked with its target window. */
   private mediaFocusHandler: (() => void) | null = null;
+  private mediaFocusWindow: BrowserWindow | null = null;
+  private shellMediaFocusBound = false;
   /** In-flight `ensureTabReady` waits, deduped per tab so a burst of MCP calls shares one wake. */
   private tabReadyWaits = new Map<string, Promise<boolean>>();
   private automationTabId: string | null = null;
@@ -1920,6 +1924,7 @@ export class NativeTabHost extends EventEmitter {
         getSemanticDocumentGeneration: (tabId, paneId) => this.getSemanticDocumentGeneration(tabId, paneId),
         getLegacyDocumentGeneration: (tabId) => (this.getDocumentGeneration ? this.getDocumentGeneration(tabId) : (this.documentGenerations?.get(tabId) || 0)),
         getMutationRevision: (tabId) => (this.mutationRevisions ? (this.mutationRevisions.get(tabId) || 0) : 0),
+        getLastVisualActivityAt: (tabId) => this.getLastVisualActivityAt(tabId),
         getTabUrl: (tabId) => this.getTabUrl(tabId),
         getRedirectChain: (tabId) => this.getRedirectChain(tabId),
         getLastNavigationFailure: (tabId) => this.getLastNavigationFailure(tabId),
@@ -1937,7 +1942,7 @@ export class NativeTabHost extends EventEmitter {
           return true;
         },
         holdCapturePresence: () => this.holdCapturePresence(),
-        withPaintingSurface: (tabId, paneId, action) => this.withPaintingSurface(tabId, paneId, action),
+        withPaintingSurface: (tabId, paneId, action, options) => this.withPaintingSurface(tabId, paneId, action, options),
         getWindowPresentationState: () => {
           const win = this.shell.capturePresentingWindow;
           const alive = !win.isDestroyed();
@@ -1979,6 +1984,7 @@ export class NativeTabHost extends EventEmitter {
         withPaintingSurface: (tabId, paneId, action) => this.withPaintingSurface(tabId, paneId, action),
         navigateAndWait: (tabId, inputUrl, wait) => this.navigateAndWait(tabId, inputUrl, wait),
         getLastNavigationFailure: (tabId) => this.getLastNavigationFailure(tabId),
+        noteVisualActivity: (tabId, at) => this.noteVisualActivity(tabId, at),
       });
     }
     return this.automationHost;
@@ -2279,17 +2285,20 @@ export class NativeTabHost extends EventEmitter {
     // the page keeps running but paints white. `updateLayout` only invalidates an attached
     // view, which does not restart its frames, so these re-present it instead.
     this.shell.onShow(() => {
+      if (this.shell?.lentForCapture !== true) this.resumeAllFrozenMedia();
       this.wakePresentedTabIfAsleep();
       this.updateLayout();
       this.resurfacePresentedView('show');
     });
     this.shell.onRestore(() => {
+      if (this.shell?.lentForCapture !== true) this.resumeAllFrozenMedia();
       this.wakePresentedTabIfAsleep();
       this.updateLayout();
       this.resurfacePresentedView('restore');
     });
     this.shell.onBlur(() => this.noteWindowBlurred());
     this.shell.onFocus(() => this.noteWindowFocused());
+    this.shellMediaFocusBound = true;
     // The 60s idle sweep is per-host: it frees renderers for background tabs of
     // THIS window only, so it is created here with the subscriptions and cleared
     // by dispose. The timer is unref'd — it never keeps the process alive.
@@ -6319,6 +6328,7 @@ export class NativeTabHost extends EventEmitter {
     const blurredAt = this.windowBlurredAtMs;
     this.windowBlurredAtMs = null;
     this.setChromeQuietMode(false);
+    if (this.shell?.lentForCapture !== true) this.resumeAllFrozenMedia();
     if (typeof blurredAt !== 'number') return;
     const blurredMs = Date.now() - blurredAt;
     if (blurredMs >= PRESENTED_VIEW_RESURFACE_AFTER_BLUR_MS) this.resurfacePresentedView('focus', blurredMs);
@@ -6868,7 +6878,7 @@ export class NativeTabHost extends EventEmitter {
   private scheduleCaptureHostIdleReap(): void {
     this.clearCaptureHostIdleReap();
     if (this.isDisposed || !this.captureHostWindow) return;
-    const idleMs = Number.isFinite(this.captureHostIdleMs) && this.captureHostIdleMs > 0 ? this.captureHostIdleMs : 60_000;
+    const idleMs = Number.isFinite(this.captureHostIdleMs) && this.captureHostIdleMs > 0 ? this.captureHostIdleMs : CAPTURE_HOST_IDLE_REAP_MS;
     this.captureHostIdleTimer = setTimeout(() => {
       this.captureHostIdleTimer = null;
       if (this.isDisposed || this.captureLift !== null || (this.captureLiftQueue && this.captureLiftQueue.length > 0)) return;
@@ -8573,6 +8583,7 @@ export class NativeTabHost extends EventEmitter {
       });
     });
     wc.on('did-start-navigation', (_event, navUrl, isInPlace, isMainFrame) => {
+      if (isMainFrame) this.noteVisualActivity(id);
       if (isMainFrame && !isInPlace) {
         this.playingMediaPanes?.delete(`${id}:${paneId}`);
       }
@@ -8669,6 +8680,7 @@ export class NativeTabHost extends EventEmitter {
     });
 
     wc.on('did-finish-load', () => {
+      this.noteVisualActivity(id);
       const currentTab = this.tabs.get(id);
       const liveUrl = wc.getURL();
       // Background about:blank loads on unattached WebContents can fire did-finish-load
@@ -8800,6 +8812,7 @@ export class NativeTabHost extends EventEmitter {
 
     wc.on('did-navigate', (_event, navUrl, httpResponseCode, httpStatusText) => {
       if (isInternalWidgetOrSubframeUrl(navUrl)) return;
+      this.noteVisualActivity(id);
       const currentUrl = wc.getURL();
       const chosenUrl = (currentUrl && currentUrl !== 'about:blank' && !isInternalWidgetOrSubframeUrl(currentUrl))
         ? currentUrl
@@ -9773,6 +9786,7 @@ export class NativeTabHost extends EventEmitter {
       this.urgentRefusedTabs?.delete(targetId);
       this.mediaFrozenTabs?.delete(targetId);
       this.mediaFrozenMeta?.delete(targetId);
+      this.visualActivityAt?.delete(targetId);
       this.viewportGate?.cleanupTab(targetId);
       if (hadOrderEntry) {
         try { this.broadcastState?.(); } catch {}
@@ -9798,6 +9812,7 @@ export class NativeTabHost extends EventEmitter {
     this.mediaFrozenMeta?.delete(tabId);
     this.playingMediaPanes?.delete(`${tabId}:desktop`);
     this.playingMediaPanes?.delete(`${tabId}:mobile`);
+    this.visualActivityAt?.delete(tabId);
     if (this.semanticDocumentGenerations) {
       const prefix = `${String(tabId).trim()}:`;
       for (const key of Array.from(this.semanticDocumentGenerations.keys())) {
@@ -10537,9 +10552,10 @@ export class NativeTabHost extends EventEmitter {
     // Each window keeps its own active tab, so "active" alone would keep one page per hidden
     // project alive forever: only a window a person can see presents its active tab.
     const shown = this.sampleHostShown();
-    const isVisible = (isActive && shown)
-      || this.isTemporarilyAttachedView(tab.view)
+    const isTempAttached =
+      this.isTemporarilyAttachedView(tab.view)
       || this.isTemporarilyAttachedView(tab.mobileView);
+    const isVisible = isActive && shown;
     // The active tab of a hidden window stopped being looked at when the window went out of sight.
     const lastActiveAt = isActive && !shown
       ? Math.max(tab.lastActiveAt || 0, this.hostHiddenSince ?? Date.now())
@@ -10554,7 +10570,7 @@ export class NativeTabHost extends EventEmitter {
       isPopup: typeof tab.state.popupOf === 'string' && tab.state.popupOf.length > 0,
       isPlayingMedia: this.isTabPlayingMedia(tabId, tab, options),
       hasDirtyForm: this.unloadVetoedTabIds?.has(tabId) === true,
-      isAgentLocked: this.isTabAgentLocked(tabId, tab, boundTabIds, cdpBoundTabIds),
+      isAgentLocked: this.isTabAgentLocked(tabId, tab, boundTabIds, cdpBoundTabIds) || isTempAttached,
       lastActiveAt,
       lastAgentActivityAt: tab.agentActivityAt,
       passwordGateEnteredAt: tab.passwordGateEnteredAt,
@@ -10761,13 +10777,35 @@ export class NativeTabHost extends EventEmitter {
    * Reversible by construction — the page is never unloaded, so no form, scroll or session state can
    * be lost, and `resumeIdleMedia` plays back only the media this pass paused.
    */
+  private detachMediaFocusListeners(): void {
+    const handler = this.mediaFocusHandler;
+    const win = this.mediaFocusWindow ?? this.shell?.window;
+    this.mediaFocusHandler = null;
+    this.mediaFocusWindow = null;
+    if (!handler || !win) return;
+    try {
+      const destroyed = typeof win.isDestroyed === 'function' && win.isDestroyed();
+      if (!destroyed && typeof win.removeListener === 'function') {
+        win.removeListener('focus', handler);
+        win.removeListener('restore', handler);
+        win.removeListener('show', handler);
+      }
+    } catch {}
+  }
+
   private async sweepIdleMedia(): Promise<void> {
-    const win = this.shell?.window;
+    const win = this.shell?.presentingWindow ?? this.shell?.window;
+    if (this.mediaFocusWindow && this.mediaFocusWindow !== win) {
+      this.detachMediaFocusListeners();
+    }
     // Returning to the window must thaw it at once, not up to 60 s later: a click on the toolbar's
     // Scan runs against whatever state the page is in, so a still-frozen page would be captured.
-    if (win && !win.isDestroyed() && !this.mediaFocusHandler && typeof win.on === 'function') {
-      const handler = () => this.resumeAllFrozenMedia();
+    if (!this.shellMediaFocusBound && win && (typeof win.isDestroyed !== 'function' || !win.isDestroyed()) && !this.mediaFocusHandler && typeof win.on === 'function') {
+      const handler = () => {
+        if (this.shell?.lentForCapture !== true) this.resumeAllFrozenMedia();
+      };
       this.mediaFocusHandler = handler;
+      this.mediaFocusWindow = win;
       win.on('focus', handler);
       win.on('restore', handler);
       win.on('show', handler);
@@ -10775,6 +10813,7 @@ export class NativeTabHost extends EventEmitter {
     // Probed like the other window reads in this host: a harness window may model only part of it.
     const focused = Boolean(
       win && !win.isDestroyed()
+        && this.shell?.lentForCapture !== true
         && typeof win.isVisible === 'function' && win.isVisible()
         && typeof win.isMinimized === 'function' && !win.isMinimized()
         && typeof win.isFocused === 'function' && win.isFocused(),
@@ -12468,6 +12507,7 @@ export class NativeTabHost extends EventEmitter {
   ): Promise<boolean> {
     if (!tab || !tab.view) return false;
     if (tab.view.webContents.isDestroyed()) return false;
+    if (tab.state?.id) this.noteVisualActivity(tab.state.id);
     let applied = true;
 
     try {
@@ -12808,6 +12848,7 @@ export class NativeTabHost extends EventEmitter {
     if (!tab) return false;
     const clamped = Math.max(0.25, Math.min(zoomFactor, 5.0));
     tab.state.zoomFactor = clamped;
+    this.noteVisualActivity(tabId);
     this.updateLayout();
     this.broadcastState();
     return true;
@@ -13508,13 +13549,13 @@ export class NativeTabHost extends EventEmitter {
    * attached and unthrottled (measured on Electron 43: ~10 rAF/s, a 400ms transition at 25ms after
    * 200ms). That pane is parked on an off-screen painting host for the run instead.
    */
-  public async withPaintingSurface<T>(tabId: string | undefined, paneId: SplitPaneId | undefined, action: () => Promise<T>): Promise<T> {
+  public async withPaintingSurface<T>(tabId: string | undefined, paneId: SplitPaneId | undefined, action: () => Promise<T>, options?: { forcePaintingHost?: boolean }): Promise<T> {
     const targetId = tabId || this.activeTabId;
     const tab = this.tabs.get(targetId);
     const isMobile = paneId === 'mobile';
     const view = isMobile ? tab?.mobileView : tab?.view;
     if (!tab || !view) return action();
-    if (this.isParkedForPainting(view) || await this.paneCannotPaint(view)) {
+    if (options?.forcePaintingHost === true || this.isParkedForPainting(view) || await this.paneCannotPaint(view)) {
       const parked = await this.runOnPaintingHost(view, targetId, paneId, action);
       if (parked.ran) return parked.value as T;
     }
@@ -15942,7 +15983,7 @@ export class NativeTabHost extends EventEmitter {
     return this.getDevToolsHost().captureScreenshot(rect, tabId, paneId, options);
   }
 
-  public async captureVerificationScreenshot(rect?: Rectangle, tabId?: string, paneId?: SplitPaneId, options?: { format?: 'png' | 'jpeg'; quality?: number; fullPage?: boolean; timeoutMs?: number; maxBytes?: number }): Promise<VerificationCaptureEnvelope> {
+  public async captureVerificationScreenshot(rect?: Rectangle, tabId?: string, paneId?: SplitPaneId, options?: { format?: 'png' | 'jpeg'; quality?: number; fullPage?: boolean; timeoutMs?: number; maxBytes?: number; autoJpegAboveDevicePx?: number }): Promise<VerificationCaptureEnvelope> {
     return this.getDevToolsHost().captureVerificationScreenshot(rect, tabId, paneId, options);
   }
   public async drainTarget(
@@ -18084,6 +18125,7 @@ export class NativeTabHost extends EventEmitter {
         const reloadOk = await this.reloadAndWait(targetId);
         if (!reloadOk) throw new CapabilityError('TARGET_STALE', 'Reload failed or timed out before a load-complete document was available', { tabId: targetId, operation: 'setViewport' });
       }
+      this.noteVisualActivity(targetId);
       return true;
     };
     if (targetId === this.activeTabId) {
@@ -18213,13 +18255,31 @@ export class NativeTabHost extends EventEmitter {
     return this.mutationRevisions.get(id) || 1;
   }
 
+  private visualActivityAt?: Map<string, number>;
+
+  public noteVisualActivity(tabId?: string, at: number = Date.now()): void {
+    if (!this.visualActivityAt) this.visualActivityAt = new Map<string, number>();
+    const id = tabId || this.activeTabId;
+    if (!id) return;
+    const prev = this.visualActivityAt.get(id) ?? 0;
+    if (at >= prev) this.visualActivityAt.set(id, at);
+  }
+
+  public getLastVisualActivityAt(tabId?: string): number | undefined {
+    if (!this.visualActivityAt) return undefined;
+    const id = tabId || this.activeTabId;
+    return id ? this.visualActivityAt.get(id) : undefined;
+  }
+
   public bumpMutationRevision(tabId?: string): number {
     if (!this.mutationRevisions) this.mutationRevisions = new Map<string, number>();
     if (!this.mutationLastChangedAt) this.mutationLastChangedAt = new Map<string, number>();
     const id = tabId || this.activeTabId;
     const next = (this.mutationRevisions.get(id) || 1) + 1;
     this.mutationRevisions.set(id, next);
-    this.mutationLastChangedAt.set(id, Date.now());
+    const now = Date.now();
+    this.mutationLastChangedAt.set(id, now);
+    this.noteVisualActivity(id, now);
     return next;
   }
 
@@ -18409,17 +18469,8 @@ export class NativeTabHost extends EventEmitter {
     this.mediaFrozenTabs?.clear();
     this.mediaFrozenMeta?.clear();
     this.playingMediaPanes?.clear();
-    if (this.mediaFocusHandler) {
-      const win = this.shell?.window;
-      try {
-        if (win && !win.isDestroyed()) {
-          win.removeListener('focus', this.mediaFocusHandler);
-          win.removeListener('restore', this.mediaFocusHandler);
-          win.removeListener('show', this.mediaFocusHandler);
-        }
-      } catch {}
-      this.mediaFocusHandler = null;
-    }
+    this.detachMediaFocusListeners();
+    this.shellMediaFocusBound = false;
     // A queued wake-and-wait must not hold a disposed host's promise open.
     this.tabReadyWaits?.clear();
     this.isDisposed = true;

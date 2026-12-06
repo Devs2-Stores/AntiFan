@@ -262,6 +262,10 @@ export const COOKIE_JAR_PRESSURE_THRESHOLD = 2400;
 export const COOKIE_JAR_PRESSURE_DEBOUNCE_MS = 5000;
 /** A full `cookies.get({})` of a crowded jar is not free: never more often than this. */
 export const COOKIE_JAR_PRESSURE_PERIOD_MS = 60_000;
+/** Throttle steady-state pressure/small-prune log emission to one summary per 10 minutes unless a delta/burst triggers early. */
+export const COOKIE_JAR_PRESSURE_LOG_WINDOW_MS = 10 * 60_000;
+export const COOKIE_JAR_PRESSURE_SIGNIFICANT_DELTA = 100;
+export const COOKIE_JAR_PRUNE_BURST_THRESHOLD = 25;
 const COOKIE_JAR_TOP_DOMAINS = 10;
 
 export interface CookieJarPressureTarget {
@@ -280,6 +284,8 @@ export interface CookieJarPressureRecord {
   topDomains?: { domain: string; count: number }[];
   count?: number;
   reason?: string;
+  suppressedEvents?: number;
+  suppressedCount?: number;
 }
 
 export type CookieJarPressureSink = (record: CookieJarPressureRecord) => void;
@@ -289,6 +295,7 @@ export interface CookieJarPressureOptions {
   periodMs?: number;
   pruneThreshold?: number;
   pressureThreshold?: number;
+  logWindowMs?: number;
   now?: () => number;
 }
 
@@ -347,7 +354,51 @@ export function armCookieJarPressureGuard(
   const periodMs = options.periodMs ?? COOKIE_JAR_PRESSURE_PERIOD_MS;
   const pruneThreshold = options.pruneThreshold ?? COOKIE_JAR_PRUNE_THRESHOLD;
   const pressureThreshold = options.pressureThreshold ?? COOKIE_JAR_PRESSURE_THRESHOLD;
+  const logWindowMs = options.logWindowMs ?? COOKIE_JAR_PRESSURE_LOG_WINDOW_MS;
   const now = options.now ?? Date.now;
+
+  let pressureActive = false;
+  let lastPressureLogAt = Number.NEGATIVE_INFINITY;
+  let lastPressureTotal = 0;
+  let suppressedPressureEvents = 0;
+  const pruneLogState: Record<'garbage-pruned' | 'storefront-ui-pruned', { lastAt: number; suppressedEvents: number; suppressedCount: number }> = {
+    'garbage-pruned': { lastAt: Number.NEGATIVE_INFINITY, suppressedEvents: 0, suppressedCount: 0 },
+    'storefront-ui-pruned': { lastAt: Number.NEGATIVE_INFINITY, suppressedEvents: 0, suppressedCount: 0 },
+  };
+
+  const emitPruneLog = (
+    action: 'garbage-pruned' | 'storefront-ui-pruned',
+    totalCookies: number,
+    count: number,
+    atNow: number
+  ): void => {
+    if (count <= 0) return;
+    const state = pruneLogState[action];
+    const cumulativeCount = state.suppressedCount + count;
+    const shouldEmit =
+      state.lastAt === Number.NEGATIVE_INFINITY ||
+      atNow - state.lastAt >= logWindowMs ||
+      count >= COOKIE_JAR_PRUNE_BURST_THRESHOLD ||
+      cumulativeCount >= COOKIE_JAR_PRUNE_BURST_THRESHOLD;
+    if (!shouldEmit) {
+      state.suppressedEvents += 1;
+      state.suppressedCount += count;
+      return;
+    }
+    const suppressedEvents = state.suppressedEvents;
+    const suppressedCount = state.suppressedCount;
+    state.suppressedEvents = 0;
+    state.suppressedCount = 0;
+    state.lastAt = atNow;
+    emit({
+      partition,
+      action,
+      totalCookies,
+      count,
+      ...(suppressedEvents > 0 ? { suppressedEvents } : {}),
+      ...(suppressedCount > 0 ? { suppressedCount } : {}),
+    });
+  };
 
   const emit = (record: CookieJarPressureRecord): void => {
     try {
@@ -379,29 +430,51 @@ export function armCookieJarPressureGuard(
       if (cookie) all.push(cookie);
     }
     const total = all.length;
+    const at = now();
     if (total > pressureThreshold) {
-      const byDomain = new Map<string, number>();
-      for (const cookie of all) {
-        const domain = cookie.domain.replace(/^\./, '').toLowerCase();
-        byDomain.set(domain, (byDomain.get(domain) ?? 0) + 1);
+      const shouldLogPressure =
+        !pressureActive ||
+        lastPressureLogAt === Number.NEGATIVE_INFINITY ||
+        at - lastPressureLogAt >= logWindowMs ||
+        Math.abs(total - lastPressureTotal) >= COOKIE_JAR_PRESSURE_SIGNIFICANT_DELTA;
+      pressureActive = true;
+      if (shouldLogPressure) {
+        const byDomain = new Map<string, number>();
+        for (const cookie of all) {
+          const domain = cookie.domain.replace(/^\./, '').toLowerCase();
+          byDomain.set(domain, (byDomain.get(domain) ?? 0) + 1);
+        }
+        const topDomains = [...byDomain.entries()]
+          .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+          .slice(0, COOKIE_JAR_TOP_DOMAINS)
+          .map(([domain, count]) => ({ domain, count }));
+        const suppressed = suppressedPressureEvents;
+        suppressedPressureEvents = 0;
+        lastPressureLogAt = at;
+        lastPressureTotal = total;
+        emit({
+          partition,
+          action: 'pressure',
+          totalCookies: total,
+          topDomains,
+          ...(suppressed > 0 ? { suppressedEvents: suppressed } : {}),
+        });
+      } else {
+        suppressedPressureEvents += 1;
       }
-      const topDomains = [...byDomain.entries()]
-        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-        .slice(0, COOKIE_JAR_TOP_DOMAINS)
-        .map(([domain, count]) => ({ domain, count }));
-      emit({ partition, action: 'pressure', totalCookies: total, topDomains });
+    } else {
+      pressureActive = false;
     }
     if (total <= pruneThreshold) return;
 
     // 1. Tracking garbage and cookies that are already dead, on every domain.
-    const at = now();
     const garbage = all.filter((cookie) => {
       if (isCookieJarProtected(cookie)) return false;
       const expired = typeof cookie.expirationDate === 'number' && cookie.expirationDate * 1000 <= at;
       return expired || isCookieJarTrackingCookie(cookie.name);
     });
     const garbageRemoved = await removeAll(garbage);
-    if (garbageRemoved > 0) emit({ partition, action: 'garbage-pruned', totalCookies: total, count: garbageRemoved });
+    if (garbageRemoved > 0) emitPruneLog('garbage-pruned', total, garbageRemoved, at);
 
     // 2. Still crowded: storefront interface cookies, the ones expiring soonest first.
     const remaining = total - garbageRemoved;
@@ -413,7 +486,7 @@ export function armCookieJarPressureGuard(
       .sort((a, b) => (a.expirationDate ?? Number.MAX_SAFE_INTEGER) - (b.expirationDate ?? Number.MAX_SAFE_INTEGER))
       .slice(0, remaining - pruneThreshold);
     const uiRemoved = await removeAll(ui);
-    if (uiRemoved > 0) emit({ partition, action: 'storefront-ui-pruned', totalCookies: remaining, count: uiRemoved });
+    if (uiRemoved > 0) emitPruneLog('storefront-ui-pruned', remaining, uiRemoved, at);
   };
 
   let timer: NodeJS.Timeout | undefined;

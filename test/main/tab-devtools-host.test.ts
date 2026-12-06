@@ -2305,6 +2305,7 @@ describe('TabDevToolsHost (Sub-Controller Unit Tests)', () => {
 
       const envelope = await devTools.captureVerificationScreenshot(undefined, 'tab-1', 'desktop');
       assert.strictEqual(envelope.backend, 'native-fallback', 'a starved viewport capture must be labeled by the tier that produced the pixels');
+      assert.strictEqual(envelope.format, 'png', 'native-fallback envelope must report effective png format');
       assert.strictEqual(envelope.captureMode, 'viewport');
       assert.deepStrictEqual(envelope.rasterSize, { width: 6, height: 4 });
       assert.ok(envelope.data.length > 0, 'the fallback envelope must carry the native raster bytes');
@@ -2312,6 +2313,34 @@ describe('TabDevToolsHost (Sub-Controller Unit Tests)', () => {
       assert.strictEqual(methods.includes('Page.captureScreenshot'), false, 'a starved presenter must never receive the CDP dispatch');
       assert.strictEqual(invalidates(), 2, 'invalidate rung and kick invalidate both ran before the fallback');
       assert.strictEqual(devTools.isTargetDraining('tab-1', 'desktop'), false, 'the fallback refusal path never drains the CDP queue');
+    });
+
+    it('reports actual jpeg or png format on native-fallback depending on capturePage output', async () => {
+      const { ctx, mockWc } = createFrameGateContext({ frameAlive: () => false });
+      const jpegBytes = Buffer.from([
+        0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x04, 0x00, 0x06, 0x01, 0x01, 0x11, 0x00, 0xff, 0xd9,
+      ]);
+      mockWc.capturePage = async () => ({
+        isEmpty: () => false,
+        toBitmap: () => Buffer.from([1, 2, 3, 4, 9, 8, 7, 6, 1, 2, 3, 4, 5, 6, 7, 8, 9, 8, 7, 6, 1, 2, 3, 4]),
+        toPNG: () => makePng(6, 4),
+        toJPEG: () => jpegBytes,
+      } as never);
+      const devTools = new TabDevToolsHost(ctx);
+      withCdpDouble(devTools);
+
+      const jpegEnv = await devTools.captureVerificationScreenshot(undefined, 'tab-1', 'desktop', { format: 'jpeg', quality: 80 });
+      assert.strictEqual(jpegEnv.backend, 'native-fallback');
+      assert.strictEqual(jpegEnv.format, 'jpeg');
+
+      mockWc.capturePage = async () => ({
+        isEmpty: () => false,
+        toBitmap: () => Buffer.from([1, 2, 3, 4, 9, 8, 7, 6, 1, 2, 3, 4, 5, 6, 7, 8, 9, 8, 7, 6, 1, 2, 3, 4]),
+        toPNG: () => makePng(6, 4),
+      } as never);
+      const pngFallbackEnv = await devTools.captureVerificationScreenshot(undefined, 'tab-1', 'desktop', { format: 'jpeg', quality: 80 });
+      assert.strictEqual(pngFallbackEnv.backend, 'native-fallback');
+      assert.strictEqual(pngFallbackEnv.format, 'png');
     });
 
     it('heals through the compositor kick when the second reassert restarts the presenter', async () => {

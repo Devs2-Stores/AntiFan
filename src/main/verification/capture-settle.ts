@@ -547,6 +547,8 @@ export interface PreCaptureQuiescenceResult {
     toleratedPredicates: string[];
     /** Observed document.fonts.status when the final sample ran. */
     fontsStatus?: string;
+    /** Dwell strategy chosen when adaptive settle is enabled. */
+    adaptiveMode?: 'fast-skip' | 'short-dwell' | 'full-dwell';
     /** True when a fonts-only refusal was re-sampled once after waiting on document.fonts.ready. */
     fontsRetried?: boolean;
     /** Wall time of the fonts retry (document.fonts.ready wait plus the re-sample); present only when the retry ran. */
@@ -751,6 +753,22 @@ export function buildPreCaptureSampleExpr(options: { fullPage?: boolean } = {}):
     document.body ? document.body.scrollHeight : 0
   );
   const scrollWidth = document.documentElement ? document.documentElement.scrollWidth : 0;
+  let hasRunningAnimations = false;
+  try {
+    if (typeof document.getAnimations === 'function') {
+      const anims = document.getAnimations();
+      for (let i = 0; i < anims.length; i++) {
+        const anim = anims[i];
+        if (!anim || anim.playState !== 'running') continue;
+        const timing = anim.effect && typeof anim.effect.getComputedTiming === 'function' ? anim.effect.getComputedTiming() : null;
+        const iterations = timing && typeof timing.iterations === 'number' ? timing.iterations : Infinity;
+        if (Number.isFinite(iterations) && iterations > 0 && iterations <= 10) {
+          hasRunningAnimations = true;
+          break;
+        }
+      }
+    }
+  } catch {}
 
   return {
     readyState,
@@ -768,6 +786,7 @@ export function buildPreCaptureSampleExpr(options: { fullPage?: boolean } = {}):
     imageStructureParts,
     docHeight,
     scrollWidth,
+    hasRunningAnimations,
   };
 })()`;
 }
@@ -776,6 +795,13 @@ export const PRE_CAPTURE_SAMPLE_EXPR = buildPreCaptureSampleExpr({ fullPage: fal
 
 /** How long a fonts-only refusal waits (while actively awaiting document.fonts.ready) before its single re-sample. */
 export const FONTS_RETRY_WAIT_MS = 1500;
+
+/** Minimum quiet period (no DOM mutation, navigation, viewport change, or input) before skipping the 250ms dwell. */
+export const ADAPTIVE_SETTLE_QUIET_MS = 1_000;
+/** Activity newer than this triggers the full 250ms settle dwell to absorb asynchronous framework renders. */
+export const ADAPTIVE_SETTLE_RECENT_MS = 300;
+/** Bounded safety dwell used when activity is unknown or mutation observation is disabled (e.g. Google/YouTube). */
+export const ADAPTIVE_SETTLE_SHORT_DWELL_MS = 60;
 
 /**
  * Quiescence gate with one bounded retry for the one predicate a wait can clear without any
@@ -790,7 +816,7 @@ export async function evaluatePreCaptureQuiescence(
   paneId: 'desktop' | 'mobile' = 'desktop',
   options: PreCaptureQuiescenceOptions = {}
 ): Promise<PreCaptureQuiescenceResult> {
-  const first = await evaluatePreCaptureQuiescenceOnce(evalHost, tabId, paneId, options);
+  const first = await evaluatePreCaptureQuiescenceOnce(evalHost, tabId, paneId, options, 0);
   const p = first.predicates;
   // Only wait out FONTS_RETRY_WAIT_MS when document.fonts.status is actively 'loading'.
   const onlyFontsLoading =
@@ -804,7 +830,7 @@ export async function evaluatePreCaptureQuiescence(
   try {
     await evalHost.evalJs(buildFontSettleScript(retryWaitMs), tabId, paneId);
   } catch {}
-  const second = await evaluatePreCaptureQuiescenceOnce(evalHost, tabId, paneId, options);
+  const second = await evaluatePreCaptureQuiescenceOnce(evalHost, tabId, paneId, options, 1);
   return { ...second, measurements: { ...second.measurements, fontsRetried: true, fontsRetryMs: Date.now() - retryStartedAt } };
 }
 
@@ -817,6 +843,16 @@ export interface PreCaptureQuiescenceOptions {
   fullPage?: boolean;
   fontsRetryWaitMs?: number;
   surface?: PreCaptureSurface;
+  /** Enable activity-aware dwell adaptation (defaults to false so direct callers keep fixed dwell). */
+  adaptive?: boolean;
+  /** Timestamp (epoch ms) of the last DOM mutation, navigation, viewport/emulation change, or agent input. */
+  lastVisualActivityAt?: number;
+  /** False when preload MutationObserver is disabled (e.g. Google/YouTube) so fast-skip is withheld. */
+  mutationObserverActive?: boolean;
+  /** Override for quiet threshold before fast-skip (defaults to ADAPTIVE_SETTLE_QUIET_MS). */
+  adaptiveQuietThresholdMs?: number;
+  /** Clock override for deterministic tests. */
+  now?: number;
 }
 
 function srclessImageRemedy(surface: PreCaptureSurface | undefined): string {
@@ -830,10 +866,12 @@ async function evaluatePreCaptureQuiescenceOnce(
   evalHost: EvalHost,
   tabId: string,
   paneId: 'desktop' | 'mobile',
-  options: PreCaptureQuiescenceOptions
+  options: PreCaptureQuiescenceOptions,
+  attempt: number = 0
 ): Promise<PreCaptureQuiescenceResult> {
   const t0 = Date.now();
-  const dwellMs = options.dwellMs ?? 250;
+  const isAdaptive = options.adaptive === true && options.dwellMs === undefined;
+  let dwellMs = options.dwellMs ?? 250;
   const sampleExpr = buildPreCaptureSampleExpr({ fullPage: options.fullPage });
 
   type InPageSample = {
@@ -852,6 +890,7 @@ async function evaluatePreCaptureQuiescenceOnce(
     imageStructureParts?: string[];
     docHeight: number;
     scrollWidth: number;
+    hasRunningAnimations?: boolean;
   };
 
   const emptyWarnings = (): CaptureSettleWarnings => ({
@@ -910,6 +949,37 @@ async function evaluatePreCaptureQuiescenceOnce(
     }
   };
 
+  let adaptiveMode: 'fast-skip' | 'short-dwell' | 'full-dwell' | undefined;
+  if (isAdaptive) {
+    const sample1Cleaned =
+      sample1.readyState === 'complete' &&
+      sample1.docHeight > 0 &&
+      sample1.scrollWidth > 0 &&
+      sample1.fontsSettled === true &&
+      sample1.pendingImages === 0 &&
+      (sample1.srclessImages ?? 0) === 0 &&
+      sample1.hasRunningAnimations !== true;
+    const quietThresholdMs = options.adaptiveQuietThresholdMs ?? ADAPTIVE_SETTLE_QUIET_MS;
+    const currentNow = options.now ?? Date.now();
+    const quietMs =
+      typeof options.lastVisualActivityAt === 'number' && Number.isFinite(options.lastVisualActivityAt)
+        ? Math.max(0, currentNow - options.lastVisualActivityAt)
+        : undefined;
+    if (attempt > 0 || !sample1Cleaned) {
+      adaptiveMode = 'full-dwell';
+      dwellMs = 250;
+    } else if (options.mutationObserverActive !== false && quietMs !== undefined && quietMs >= quietThresholdMs) {
+      adaptiveMode = 'fast-skip';
+      dwellMs = 0;
+    } else if (quietMs === undefined || quietMs >= ADAPTIVE_SETTLE_RECENT_MS) {
+      adaptiveMode = 'short-dwell';
+      dwellMs = ADAPTIVE_SETTLE_SHORT_DWELL_MS;
+    } else {
+      adaptiveMode = 'full-dwell';
+      dwellMs = 250;
+    }
+  }
+
   // Layout convergence: take up to LAYOUT_OBSERVATION_ATTEMPTS readings and require the
   // document to hold within the drift allowance across the whole window — the last pair
   // must agree (the document stopped moving) AND the last reading must still match the
@@ -919,14 +989,14 @@ async function evaluatePreCaptureQuiescenceOnce(
   // predicate. A perfectly still document is the only early exit: once any movement is
   // observed, the full window is spent confirming it stopped, because a document that
   // keeps growing by less than the per-pair tolerance is still growing.
-  let sample2 = await readSample();
-  let layoutObservations = 2;
+  let sample2 = adaptiveMode === 'fast-skip' ? sample1 : await readSample();
+  let layoutObservations = adaptiveMode === 'fast-skip' ? 1 : 2;
   if (!sample2) {
     sample2 = sample1;
     layoutObservations = 1;
   }
   let layoutDriftPx = 0;
-  let layoutStable = false;
+  let layoutStable = adaptiveMode === 'fast-skip';
   let layoutWindowTruncated = false;
   let lastLayoutTolerance = layoutDriftTolerancePx(Math.max(sample1.docHeight, sample2.docHeight));
   const layoutWindow = {
@@ -935,7 +1005,7 @@ async function evaluatePreCaptureQuiescenceOnce(
     lastHeight: sample2.docHeight,
     lastWidth: sample2.scrollWidth,
   };
-  for (let attempt = 0; attempt < LAYOUT_OBSERVATION_ATTEMPTS; attempt++) {
+  for (let attemptIdx = 0; adaptiveMode !== 'fast-skip' && attemptIdx < LAYOUT_OBSERVATION_ATTEMPTS; attemptIdx++) {
     const drift = Math.max(
       Math.abs(sample1.docHeight - sample2.docHeight),
       Math.abs(sample1.scrollWidth - sample2.scrollWidth)
@@ -949,7 +1019,7 @@ async function evaluatePreCaptureQuiescenceOnce(
     layoutDriftPx = Math.max(layoutDriftPx, drift, cumulativeDrift);
     layoutStable = drift <= tolerance && cumulativeDrift <= tolerance;
     if (drift === 0 && cumulativeDrift === 0) break;
-    if (attempt === LAYOUT_OBSERVATION_ATTEMPTS - 1) break;
+    if (attemptIdx === LAYOUT_OBSERVATION_ATTEMPTS - 1) break;
     sample1 = sample2;
     const next = await readSample();
     if (!next) {
@@ -1099,6 +1169,7 @@ async function evaluatePreCaptureQuiescenceOnce(
     layoutDriftPx,
     rotatedImages,
     toleratedPredicates,
+    ...(adaptiveMode ? { adaptiveMode } : {}),
   };
 
   let ready = true;

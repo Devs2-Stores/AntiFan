@@ -240,4 +240,191 @@ describe('NativeTabHost pauseIdleMedia / resumeIdleMedia', () => {
     assert.deepEqual(rawHost.removed, ['css-key-1']);
     assert.equal(rawHost.host.mediaFrozenTabs.has('tab-1'), false);
   });
+
+  it('detaches media focus listeners from host window on dispose after dock or lend', async () => {
+    const { EventEmitter } = await import('node:events');
+    const makeWindow = () => {
+      const ee = new EventEmitter();
+      return Object.assign(ee, {
+        isDestroyed: () => false,
+        isVisible: () => true,
+        isMinimized: () => false,
+        isFocused: () => false,
+      });
+    };
+    const hostWin = makeWindow();
+    const shellWin = makeWindow();
+    const host = Object.create(NativeTabHost.prototype) as unknown as Record<string, unknown>;
+    host.shell = {
+      window: shellWin,
+      presentingWindow: hostWin,
+      lentForCapture: true,
+      disposeChrome: () => {},
+    };
+    host.tabs = new Map([[
+      'tab-1',
+      {
+        lastActiveAt: Date.now() - 10 * 60 * 1000,
+        state: { hibernated: false, isLoading: false },
+        view: {
+          webContents: {
+            id: 42,
+            isDestroyed: () => false,
+            insertCSS: async () => 'css-key-1',
+            removeInsertedCSS: () => {},
+            isCurrentlyAudible: () => false,
+            isDevToolsOpened: () => false,
+          },
+        },
+      },
+    ]]);
+    host.activeTabId = 'tab-1';
+    host.automationTabId = null;
+    host.mediaFrozenTabs = new Map([['tab-1', ['css-key-1']]]);
+    host.mediaFrozenMeta = new Map();
+    host.playingMediaPanes = new Set();
+    host.unloadVetoedTabIds = new Set();
+    host.hibernatingTabIds = new Set();
+    host.hibernationBoundTabIds = () => new Set();
+    host.hibernationCdpBoundTabIds = () => new Set();
+    host.isTabPlayingMedia = () => false;
+    host.broadcastState = () => {};
+    host.schedulePersist = () => {};
+    host.disposeChildViewContents = () => {};
+    host.releaseTerminalSubscriptions = () => {};
+    host.clearCaptureHostIdleReap = () => {};
+    host.cleanupWebContents = () => {};
+    host.networkTracker = { dispose: () => {} };
+    host.previewWatcherPool = new Map();
+    host.terminalWindows = new Map();
+    host.terminalWindowMeta = new Map();
+    host.terminalDisplayedSessions = new Map();
+    host.tabPreviewUnsubscribers = new Map();
+    host.claimTerminalWindowsLeftBehind = () => {};
+    host.windowOwnerKey = () => 'test';
+    host.isDisposed = false;
+
+    await (host as unknown as { sweepIdleMedia: () => Promise<void> }).sweepIdleMedia();
+    assert.equal(hostWin.listenerCount('focus'), 1);
+    assert.equal(hostWin.listenerCount('restore'), 1);
+    assert.equal(hostWin.listenerCount('show'), 1);
+
+    (host as unknown as NativeTabHost).dispose();
+    assert.equal(hostWin.listenerCount('focus'), 0);
+    assert.equal(hostWin.listenerCount('restore'), 0);
+    assert.equal(hostWin.listenerCount('show'), 0);
+  });
+
+  it('re-attaches media focus listeners on shell.window after undock and thaws frozen media on focus', async () => {
+    const { EventEmitter } = await import('node:events');
+    const makeWindow = () => {
+      const ee = new EventEmitter();
+      return Object.assign(ee, {
+        isDestroyed: () => false,
+        isVisible: () => true,
+        isMinimized: () => false,
+        isFocused: () => false,
+      });
+    };
+    const hostWin = makeWindow();
+    const shellWin = makeWindow();
+    const removed: string[] = [];
+    const shell = {
+      window: shellWin,
+      presentingWindow: hostWin,
+      lentForCapture: true,
+    };
+    const host = Object.create(NativeTabHost.prototype) as unknown as Record<string, unknown>;
+    host.shell = shell;
+    host.tabs = new Map([[
+      'tab-1',
+      {
+        lastActiveAt: Date.now() - 10 * 60 * 1000,
+        state: { hibernated: false, isLoading: false },
+        view: {
+          webContents: {
+            id: 43,
+            isDestroyed: () => false,
+            insertCSS: async () => 'css-key-1',
+            removeInsertedCSS: (key: string) => { removed.push(key); },
+            isCurrentlyAudible: () => false,
+            isDevToolsOpened: () => false,
+          },
+        },
+      },
+    ]]);
+    host.activeTabId = 'tab-1';
+    host.automationTabId = null;
+    host.mediaFrozenTabs = new Map([['tab-1', ['css-key-1']]]);
+    host.mediaFrozenMeta = new Map();
+    host.playingMediaPanes = new Set();
+    host.unloadVetoedTabIds = new Set();
+    host.hibernatingTabIds = new Set();
+    host.hibernationBoundTabIds = () => new Set();
+    host.hibernationCdpBoundTabIds = () => new Set();
+    host.isTabPlayingMedia = () => false;
+    host.broadcastState = () => {};
+    host.schedulePersist = () => {};
+
+    await (host as unknown as { sweepIdleMedia: () => Promise<void> }).sweepIdleMedia();
+    assert.equal(hostWin.listenerCount('focus'), 1);
+    assert.equal(shellWin.listenerCount('focus'), 0);
+
+    // Focusing hostWin while lentForCapture is true must NOT thaw the tab prematurely.
+    hostWin.emit('focus');
+    await Promise.resolve();
+    assert.deepEqual(removed, []);
+    assert.equal((host.mediaFrozenTabs as Map<string, string[]>).has('tab-1'), true);
+
+    // Simulate undock back to shell.window.
+    shell.presentingWindow = shellWin;
+    shell.lentForCapture = false;
+    await (host as unknown as { sweepIdleMedia: () => Promise<void> }).sweepIdleMedia();
+
+    assert.equal(hostWin.listenerCount('focus'), 0);
+    assert.equal(hostWin.listenerCount('restore'), 0);
+    assert.equal(hostWin.listenerCount('show'), 0);
+    assert.equal(shellWin.listenerCount('focus'), 1);
+    assert.equal(shellWin.listenerCount('restore'), 1);
+    assert.equal(shellWin.listenerCount('show'), 1);
+
+    shellWin.emit('focus');
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(removed, ['css-key-1']);
+    assert.equal((host.mediaFrozenTabs as Map<string, string[]>).has('tab-1'), false);
+  });
+
+  it('thaws frozen media immediately inside noteWindowFocused when not lentForCapture', async () => {
+    const removed: string[] = [];
+    const shell = { lentForCapture: true };
+    const host = Object.create(NativeTabHost.prototype) as unknown as Record<string, unknown>;
+    host.shell = shell;
+    host.tabs = new Map([[
+      'tab-1',
+      {
+        state: { hibernated: false, isLoading: false },
+        view: {
+          webContents: {
+            id: 44,
+            isDestroyed: () => false,
+            removeInsertedCSS: (key: string) => { removed.push(key); },
+          },
+        },
+      },
+    ]]);
+    host.mediaFrozenTabs = new Map([['tab-1', ['css-key-focus']]]);
+    host.mediaFrozenMeta = new Map();
+    host.windowBlurredAtMs = null;
+
+    (host as unknown as { noteWindowFocused: () => void }).noteWindowFocused();
+    await Promise.resolve();
+    assert.deepEqual(removed, []);
+    assert.equal((host.mediaFrozenTabs as Map<string, string[]>).has('tab-1'), true);
+
+    shell.lentForCapture = false;
+    (host as unknown as { noteWindowFocused: () => void }).noteWindowFocused();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(removed, ['css-key-focus']);
+    assert.equal((host.mediaFrozenTabs as Map<string, string[]>).has('tab-1'), false);
+  });
 });

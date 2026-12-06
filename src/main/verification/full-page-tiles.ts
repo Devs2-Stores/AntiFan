@@ -15,6 +15,13 @@ export const FULL_PAGE_MAX_STITCHED_DEVICE_PIXELS = 150_000_000;
 /** Quality of the JPEG re-encode used when a PNG exceeds the artifact ceiling. */
 export const FULL_PAGE_FALLBACK_JPEG_QUALITY = 85;
 
+/**
+ * Full-page captures taller than this device-pixel threshold default to JPEG when the caller
+ * leaves `format` unspecified, avoiding multi-second lossless Chromium PNG encoding on tall pages
+ * that exceed the artifact byte ceiling anyway.
+ */
+export const FULL_PAGE_AUTO_JPEG_DEVICE_PX = 8_000;
+
 export interface TilePlanEntry {
   index: number;
   /** Document-space CSS offset of the tile's top edge. */
