@@ -90,7 +90,7 @@ describe("otp-fetch", () => {
     assert.equal(out.len, 6);
     assert.ok(out.ageSec >= 3 && out.ageSec <= 8, `ageSec ${out.ageSec}`);
     assert.deepEqual(Object.keys(out).sort(), ["ageSec", "found", "len"]);
-    assert.equal(w.seen[0].url, "/otp?since=123456");
+    assert.equal(w.seen[0].url, "/otp?since=123456&account=services");
     assert.equal(w.seen[0].auth, `Bearer ${KEY}`);
     noSecrets(r);
   });
@@ -160,7 +160,7 @@ describe("otp-fetch", () => {
     const r = await run(["--since", "1", "--wait", "0"], { OTP_FETCH_ENV_FILE: first });
     assert.equal(r.code, 0, r.stderr);
     assert.equal(r.clip, CODE);
-    assert.equal(w.seen[0].url, "/otp?since=1", "the trailing slash of the URL is dropped");
+    assert.equal(w.seen[0].url, "/otp?since=1&account=services", "the trailing slash of the URL is dropped");
     assert.equal(w.seen[0].auth, `Bearer ${KEY}`);
 
     const other = await fakeWorker(() => [200, { found: false }]);
@@ -194,6 +194,39 @@ describe("otp-fetch", () => {
   test("bad arguments exit 2", async () => {
     assert.equal((await run(["--since", "abc"])).code, 2);
     assert.equal((await run(["--wat"])).code, 2);
+    assert.equal((await run(["--account", "invalid"])).code, 2);
+    assert.equal((await run(["--account"])).code, 2);
+  });
+
+  test("--account isolates services and support OTP requests", async () => {
+    const buckets = {
+      services: [{ otp: "111222", receivedAt: Date.now() }],
+      support: [{ otp: "888999", receivedAt: Date.now() }],
+    };
+    const w = await fakeWorker((req) => {
+      const u = new URL(req.url, "http://x");
+      const acc = u.searchParams.get("account") || "services";
+      const list = buckets[acc] || [];
+      if (!list.length) return [200, { found: false, serverNow: Date.now() }];
+      const next = list.shift();
+      return [200, { found: true, otp: next.otp, receivedAt: next.receivedAt, serverNow: Date.now() }];
+    });
+
+    const sup = await run(["--since", "1", "--account", "support", "--wait", "5"], cfg(w));
+    assert.equal(sup.code, 0, sup.stderr);
+    assert.equal(sup.clip, "888999");
+    assert.equal(w.seen[0].url, "/otp?since=1&account=support");
+    assert.ok(!sup.stdout.includes("888999") && !sup.stdout.includes("111222"));
+
+    const supEmpty = await run(["--since", "1", "--account", "support", "--wait", "0"], cfg(w));
+    assert.equal(supEmpty.code, 1, "services code must never be served to support");
+    assert.equal(supEmpty.clip, null);
+
+    const srv = await run(["--since", "1", "--account", "services", "--wait", "5"], cfg(w));
+    w.close();
+    assert.equal(srv.code, 0, srv.stderr);
+    assert.equal(srv.clip, "111222");
+    assert.equal(w.seen[w.seen.length - 1].url, "/otp?since=1&account=services");
   });
 
   // ---- clock skew (review finding 7): t0 is a local clock, receivedAt a Worker clock

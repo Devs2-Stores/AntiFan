@@ -2,14 +2,15 @@
 // otp-fetch.mjs - read the newest Haravan OTP from the otp-inbox Worker into the Windows clipboard, never onto a screen.
 //
 // A worker that has to sign in (`hrv login --no-open`) runs this instead of reading the mail itself: the Worker (fed by a Zoho
-// webhook for services@f1genz.com) keeps the code for at most 120 s and hands it over exactly once. The code goes straight into
-// the clipboard through the stdin of `clip` (never a command line, so no process list or log can hold it) and the worker pastes
-// it with Ctrl+V. stdout is ONE json line {found, len, ageSec}; the code, the read key and the mail are never printed.
+// webhook for services@f1genz.com or support@f1genz.com) keeps each account's code isolated for at most 120 s and hands it over
+// exactly once. The code goes straight into the clipboard through the stdin of `clip` (never a command line, so no process list or
+// log can hold it) and the worker pastes it with Ctrl+V. stdout is ONE json line {found, len, ageSec}; the code, the read key and
+// the mail are never printed.
 //
-//   node otp-fetch.mjs --now                                                print {now: <epochMs>}: the t0 to take RIGHT BEFORE clicking the "send / resend OTP" button
-//   node otp-fetch.mjs --since <t0> --job <name> [--wait <seconds, default 120>]   wait for a code newer than t0, copy it (the job must hold the lock)
-//   node otp-fetch.mjs --clear                                              overwrite the clipboard with an empty string
-//   node otp-fetch.mjs --lock --job <name> | --renew --job <name> | --unlock --job <name>   machine-wide login lock (one Haravan login at a time, 20 min expiry, --renew restarts it)
+//   node otp-fetch.mjs --now                                                                                  print {now: <epochMs>}: the t0 to take RIGHT BEFORE clicking the "send / resend OTP" button
+//   node otp-fetch.mjs --since <t0> --job <name> [--account services|support] [--wait <seconds, default 120>] wait for a code newer than t0 for that account, copy it (the job must hold the lock)
+//   node otp-fetch.mjs --clear                                                                                overwrite the clipboard with an empty string
+//   node otp-fetch.mjs --lock --job <name> | --renew --job <name> | --unlock --job <name>                     machine-wide login lock (one Haravan login at a time, 20 min expiry, --renew restarts it)
 //
 // The Worker's answer carries `serverNow`; when it does, t0 (a local clock) is converted to the Worker's clock before the next poll and
 // stdout reports `skewSec` (server minus local), so a fast or slow local clock cannot make a valid code look old.
@@ -31,6 +32,11 @@ import { fileURLToPath } from "node:url";
 
 const URL_KEY = "ANTIFAN_SECRET_OTP_INBOX_URL";
 const KEY_KEY = "ANTIFAN_SECRET_OTP_INBOX_KEY";
+export const ACCOUNTS = Object.freeze({
+  services: "services@f1genz.com",
+  support: "support@f1genz.com",
+});
+export const DEFAULT_ACCOUNT = "services";
 const DEFAULT_WAIT_S = 120;
 const DEFAULT_POLL_MS = 5000;
 const REQUEST_TIMEOUT_MS = 8000;
@@ -89,15 +95,22 @@ export function setClipboard(text, env = process.env) {
   return !r.error && r.status === 0;
 }
 
+export function parseAccount(v) {
+  if (typeof v !== "string") return null;
+  const normalized = v.trim().toLowerCase();
+  return Object.hasOwn(ACCOUNTS, normalized) ? normalized : null;
+}
+
 /**
  * One GET /otp. Resolves {kind: "found"|"none"|"unauthorized"|"http"|"network"|"bad"|"burned", serverNow?, skewMs?, ...}; never throws,
  * never carries the key. `skewMs` (Worker clock minus local clock, round trip halved) is present when the Worker sent `serverNow`.
  */
-async function readOnce(cfg, since) {
+async function readOnce(cfg, since, account = DEFAULT_ACCOUNT) {
   let res;
   const sentAt = Date.now();
   try {
-    res = await fetch(`${cfg.url}/otp?since=${encodeURIComponent(String(Math.round(since)))}`, { headers: { Authorization: `Bearer ${cfg.key}` }, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+    const qs = `since=${encodeURIComponent(String(Math.round(since)))}&account=${encodeURIComponent(account)}`;
+    res = await fetch(`${cfg.url}/otp?${qs}`, { headers: { Authorization: `Bearer ${cfg.key}` }, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
   } catch {
     return { kind: "network" };
   }
@@ -120,7 +133,7 @@ async function readOnce(cfg, since) {
 }
 
 function parseArgs(argv) {
-  const flags = { since: null, wait: DEFAULT_WAIT_S, clear: false, now: false, lock: false, unlock: false, renew: false, job: null };
+  const flags = { since: null, wait: DEFAULT_WAIT_S, account: DEFAULT_ACCOUNT, clear: false, now: false, lock: false, unlock: false, renew: false, job: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--clear") flags.clear = true;
@@ -128,7 +141,11 @@ function parseArgs(argv) {
     else if (a === "--lock") flags.lock = true;
     else if (a === "--unlock") flags.unlock = true;
     else if (a === "--renew") flags.renew = true;
-    else if (a === "--job") {
+    else if (a === "--account") {
+      const v = parseAccount(argv[++i]);
+      if (!v) return { error: `--account must be one of: ${Object.keys(ACCOUNTS).join(", ")}` };
+      flags.account = v;
+    } else if (a === "--job") {
       const v = argv[++i];
       if (v === undefined || !/^[\w.-]{1,80}$/.test(v)) return { error: "--job needs the job name (letters, digits, . _ -)" };
       flags.job = v;
@@ -350,7 +367,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   let fastRepoll = true;
   for (;;) {
     const usedSince = sinceSent;
-    last = await readOnce(cfg, usedSince);
+    last = await readOnce(cfg, usedSince, flags.account);
     if (last.skewMs !== undefined) {
       skewMs = last.skewMs;
       sinceSent = since + skewMs;

@@ -1,0 +1,434 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import * as fs from "node:fs";
+import * as http from "node:http";
+import * as os from "node:os";
+import * as path from "node:path";
+import { after, describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  WRONG_FOREGROUND_WINDOW,
+  detectTurnstileChallengeText,
+  isHaravanAccountUrl,
+  isHaravanLoginUrl,
+  isHaravanOtpUrl,
+  validateForegroundWindow,
+} from "../../scripts/leader/win-chrome-input.mjs";
+
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+const SCRIPT = path.join(REPO, "scripts", "leader", "hrv-clean-login.mjs");
+const OTP_FETCH = path.join(REPO, "scripts", "leader", "otp-fetch.mjs");
+const TEMP = fs.mkdtempSync(path.join(os.tmpdir(), "hrv-clean-auto-"));
+const servers = new Set();
+
+after(() => {
+  for (const s of servers) {
+    s.closeAllConnections?.();
+    s.close();
+  }
+  fs.rmSync(TEMP, { recursive: true, force: true });
+});
+
+let seq = 0;
+const READ_KEY = "r".repeat(40);
+
+async function multiAccountWorker(buckets) {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    seen.push(req.url);
+    const u = new URL(req.url, "http://127.0.0.1");
+    const acc = u.searchParams.get("account") || "services";
+    const list = buckets[acc] || [];
+    const since = Number(u.searchParams.get("since") || "0");
+    const idx = list.findIndex((item) => item.receivedAt > since);
+    res.writeHead(200, { "content-type": "application/json" });
+    if (idx < 0) {
+      res.end(JSON.stringify({ found: false, serverNow: Date.now() }));
+      return;
+    }
+    const [hit] = list.splice(idx, 1);
+    res.end(JSON.stringify({ found: true, otp: hit.otp, receivedAt: hit.receivedAt, serverNow: Date.now() }));
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  servers.add(server);
+  return { url: `http://127.0.0.1:${server.address().port}`, seen, close: () => server.close() };
+}
+
+function makeFakeHrv({ finishOnPaste = false, clipFile = null, lifetimeMs = 30_000, exitCode = 0 } = {}) {
+  const id = ++seq;
+  const bin = path.join(TEMP, `fake-hrv-${id}.js`);
+  const marker = path.join(TEMP, `hrv-marker-${id}.txt`);
+  fs.writeFileSync(
+    bin,
+    `const fs = require('node:fs');
+fs.writeFileSync(${JSON.stringify(marker)}, process.argv.slice(2).join(' '));
+console.log('Listening on http://localhost:9999/login');
+${
+  finishOnPaste && clipFile
+    ? `const clipPath = ${JSON.stringify(clipFile)};
+const timer = setInterval(() => {
+  if (fs.existsSync(clipPath) && fs.readFileSync(clipPath, 'utf8') === '') {
+    clearInterval(timer);
+    setTimeout(() => process.exit(0), 50);
+  }
+}, 40);`
+    : ""
+}
+setTimeout(() => process.exit(${exitCode}), ${lifetimeMs});
+`,
+  );
+  return { bin, marker };
+}
+
+function writeMockDriver(scenario, traceFile, clipFile) {
+  const id = ++seq;
+  const driverPath = path.join(TEMP, `mock-driver-${id}.mjs`);
+  fs.writeFileSync(
+    driverPath,
+    `import * as fs from "node:fs";
+const scenario = ${JSON.stringify(scenario)};
+const traceFile = ${JSON.stringify(traceFile)};
+const clipFile = ${JSON.stringify(clipFile)};
+const trace = { created: null, calls: [], typedEmail: null, pasted: false, clipAtPaste: null, closed: false };
+const flush = () => fs.writeFileSync(traceFile, JSON.stringify(trace));
+
+export async function createDriver(ctx) {
+  trace.created = { account: ctx.account, email: ctx.email, userDataDir: ctx.userDataDir };
+  let step = "login";
+  flush();
+  return {
+    async findWindow() {
+      trace.calls.push("findWindow");
+      flush();
+      return { found: true, hwnd: "1001", pid: 4242, allowedPids: [4242], title: "Đăng nhập - Haravan", url: "https://accounts.haravan.com/Account/Login" };
+    },
+    async activateWindow(hwnd) {
+      trace.calls.push("activateWindow:" + hwnd);
+      flush();
+      return { ok: true };
+    },
+    async inspect(hwnd, { includeDocProbe = false } = {}) {
+      trace.calls.push("inspect:" + step + ":" + includeDocProbe);
+      let fgHwnd = "1001";
+      let fgPid = 4242;
+      let url = step === "otp" ? "https://accounts.haravan.com/account/verify-otp" : "https://accounts.haravan.com/Account/Login";
+      let title = "Đăng nhập - Haravan";
+      let turnstileChallenge = false;
+      if (scenario.wrongBeforeEmail === "hwnd" && step === "login") fgHwnd = "9999";
+      if (scenario.wrongBeforeEmail === "pid" && step === "login") fgPid = 7777;
+      if (scenario.wrongBeforeEmail === "url" && step === "login") {
+        url = "https://example.com/phishing";
+        title = "Example";
+      }
+      if (scenario.wrongBeforePaste === "hwnd" && step === "otp") fgHwnd = "9999";
+      if (scenario.wrongBeforePaste === "url" && step === "otp") {
+        url = "https://other-site.example";
+        title = "Other";
+      }
+      if (scenario.turnstileOn === "initial" && step === "login") turnstileChallenge = true;
+      if (scenario.turnstileOn === "after-submit" && step === "submitted") turnstileChallenge = true;
+      flush();
+      return {
+        ok: true,
+        allowedPids: [4242],
+        foregroundHwnd: fgHwnd,
+        foregroundPid: fgPid,
+        title,
+        url,
+        hasEmailInput: step === "login",
+        otpInputCount: step === "otp" ? 6 : 1,
+        focusedInDocument: true,
+        hasConsentButton: false,
+        turnstileChallenge,
+      };
+    },
+    async focusDocumentInput(hwnd, kind) {
+      trace.calls.push("focus:" + kind);
+      flush();
+      return { ok: true };
+    },
+    async typeEmailAndSubmit({ hwnd, allowedPids, email }) {
+      trace.calls.push("typeEmailAndSubmit:" + email);
+      trace.typedEmail = email;
+      step = scenario.stayOnLoginAfterSubmit || scenario.turnstileOn === "after-submit" ? "submitted" : "otp";
+      flush();
+      return { ok: true, code: "OK" };
+    },
+    async pasteOtp({ hwnd, allowedPids }) {
+      trace.calls.push("pasteOtp");
+      trace.pasted = true;
+      trace.clipAtPaste = fs.existsSync(clipFile) ? fs.readFileSync(clipFile, "utf8") : null;
+      flush();
+      return { ok: true, code: "OK" };
+    },
+    async pressEnter() {
+      trace.calls.push("pressEnter");
+      flush();
+      return { ok: true, code: "OK" };
+    },
+    async clickConsentIfPresent() {
+      trace.calls.push("clickConsent");
+      flush();
+      return { ok: true };
+    },
+    async closeChromeAndQuit() {
+      trace.calls.push("closeChromeAndQuit");
+      trace.closed = true;
+      flush();
+    },
+  };
+}
+`,
+  );
+  return driverPath;
+}
+
+function runCleanLogin(args, extraEnv = {}) {
+  const id = ++seq;
+  const clipFile = extraEnv.OTP_FETCH_CLIPBOARD_FILE ?? path.join(TEMP, `clip-${id}.txt`);
+  const lockFile = extraEnv.OTP_FETCH_LOCK_FILE ?? path.join(TEMP, `lock-${id}.lock`);
+  const envFile = extraEnv.OTP_FETCH_ENV_FILE ?? path.join(TEMP, `absent-${id}.env`);
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [SCRIPT, ...args], {
+      env: {
+        ...process.env,
+        ANTIFAN_SECRET_OTP_INBOX_URL: "",
+        ANTIFAN_SECRET_OTP_INBOX_KEY: "",
+        OTP_FETCH_ENV_FILE: envFile,
+        OTP_FETCH_CLIPBOARD_FILE: clipFile,
+        OTP_FETCH_POLL_MS: "50",
+        OTP_FETCH_LOCK_FILE: lockFile,
+        HRV_CLEAN_LOGIN_OTP_FETCH: OTP_FETCH,
+        HRV_CLEAN_LOGIN_SKIP_CHROME_SPAWN: "1",
+        ...extraEnv,
+      },
+      windowsHide: true,
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => (stdout += d));
+    child.stderr.on("data", (d) => (stderr += d));
+    child.on("close", (code) => {
+      const events = stdout
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((l) => {
+          try {
+            return JSON.parse(l);
+          } catch {
+            return { raw: l };
+          }
+        });
+      resolve({
+        code,
+        stdout,
+        stderr,
+        events,
+        clip: fs.existsSync(clipFile) ? fs.readFileSync(clipFile, "utf8") : null,
+        clipFile,
+        lockFile,
+      });
+    });
+  });
+}
+
+describe("win-chrome-input pure verifiers", () => {
+  test("URL matchers accept only accounts.haravan.com and detect OTP/login paths", () => {
+    assert.equal(isHaravanAccountUrl("https://accounts.haravan.com/Account/Login?ReturnUrl=/x"), true);
+    assert.equal(isHaravanAccountUrl("accounts.haravan.com/account/verify-otp"), true);
+    assert.equal(isHaravanOtpUrl("accounts.haravan.com/account/verify-otp"), true);
+    assert.equal(isHaravanLoginUrl("https://accounts.haravan.com/Account/Login"), true);
+
+    assert.equal(isHaravanAccountUrl("https://accounts.haravan.com.evil.io/Account/Login"), false);
+    assert.equal(isHaravanAccountUrl("https://evil.io/accounts.haravan.com"), false);
+    assert.equal(isHaravanAccountUrl(""), false);
+  });
+
+  test("validateForegroundWindow enforces HWND, PID and URL/title", () => {
+    const base = {
+      expectedHwnd: "1001",
+      allowedPids: [4242],
+      foregroundHwnd: "1001",
+      foregroundPid: 4242,
+      title: "Đăng nhập - Haravan",
+      url: "accounts.haravan.com/Account/Login",
+    };
+    assert.deepEqual(validateForegroundWindow(base), { ok: true });
+    assert.equal(validateForegroundWindow({ ...base, foregroundHwnd: "2002" }).code, WRONG_FOREGROUND_WINDOW);
+    assert.equal(validateForegroundWindow({ ...base, foregroundPid: 9999 }).code, WRONG_FOREGROUND_WINDOW);
+    assert.equal(validateForegroundWindow({ ...base, url: "https://google.com" }).code, WRONG_FOREGROUND_WINDOW);
+    assert.equal(validateForegroundWindow({ ...base, url: "", title: "New Tab" }).code, WRONG_FOREGROUND_WINDOW);
+    assert.deepEqual(validateForegroundWindow({ ...base, url: "", title: "Đăng nhập - Haravan" }), { ok: true });
+  });
+
+  test("detectTurnstileChallengeText identifies interactive challenge cues", () => {
+    assert.equal(detectTurnstileChallengeText(["Verify you are human"]), true);
+    assert.equal(detectTurnstileChallengeText(["Xác minh bạn là con người"]), true);
+    assert.equal(detectTurnstileChallengeText(["Đăng nhập bằng email"]), false);
+  });
+});
+
+describe("hrv-clean-login auto-input & multi-account scenarios", () => {
+  test("(a) account selection defaults to services, accepts support, and rejects unknown values", async () => {
+    const defDry = await runCleanLogin(["--job", "acc-def", "--chrome-path", process.execPath, "--dry-run"]);
+    assert.equal(defDry.code, 0);
+    assert.equal(defDry.events[0].account, "services");
+    assert.equal(defDry.events[0].email, "services@f1genz.com");
+
+    const supDry = await runCleanLogin(["--job", "acc-sup", "--account", "support", "--chrome-path", process.execPath, "--dry-run"]);
+    assert.equal(supDry.code, 0);
+    assert.equal(supDry.events[0].account, "support");
+    assert.equal(supDry.events[0].email, "support@f1genz.com");
+
+    const bad = await runCleanLogin(["--job", "acc-bad", "--account", "other"]);
+    assert.equal(bad.code, 2);
+    assert.equal(bad.events[0].status, "USAGE");
+  });
+
+  test("(b, c, d) types selected account email, reads isolated OTP for that account only, pastes via OS driver, and clears clipboard immediately", async () => {
+    const SUPPORT_OTP = "948271";
+    const SERVICES_OTP = "112233";
+    const nowFuture = Date.now() + 5000;
+    const w = await multiAccountWorker({
+      services: [{ otp: SERVICES_OTP, receivedAt: nowFuture }],
+      support: [{ otp: SUPPORT_OTP, receivedAt: nowFuture }],
+    });
+    const id = ++seq;
+    const clipFile = path.join(TEMP, `clip-ok-${id}.txt`);
+    const traceFile = path.join(TEMP, `trace-ok-${id}.json`);
+    const driverPath = writeMockDriver({}, traceFile, clipFile);
+    const { bin, marker } = makeFakeHrv({ finishOnPaste: true, clipFile });
+
+    const r = await runCleanLogin(
+      ["--job", "full-support", "--account", "support", "--org", "200001226892", "--chrome-path", process.execPath, "--timeout-sec", "15", "--turnstile-wait-sec", "5"],
+      {
+        ANTIFAN_SECRET_OTP_INBOX_URL: w.url,
+        ANTIFAN_SECRET_OTP_INBOX_KEY: READ_KEY,
+        HRV_BIN: bin,
+        HRV_CLEAN_LOGIN_OS_DRIVER: driverPath,
+        OTP_FETCH_CLIPBOARD_FILE: clipFile,
+      },
+    );
+    w.close();
+
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    const trace = JSON.parse(fs.readFileSync(traceFile, "utf8"));
+    assert.equal(trace.typedEmail, "support@f1genz.com");
+    assert.equal(trace.pasted, true);
+    assert.equal(trace.clipAtPaste, SUPPORT_OTP, "support OTP was in clipboard during OS paste");
+    assert.equal(trace.closed, true, "launched Chrome was closed cleanly");
+    assert.equal(r.clip, "", "clipboard must be cleared right after paste");
+    assert.equal(fs.existsSync(r.lockFile), false, "lock must be released");
+    assert.equal(fs.readFileSync(marker, "utf8"), "login --no-open --org 200001226892");
+
+    assert.ok(w.seen.every((u) => u.includes("account=support")), `must only query support: ${JSON.stringify(w.seen)}`);
+    assert.ok(!r.stdout.includes(SUPPORT_OTP) && !r.stderr.includes(SUPPORT_OTP), "OTP must never appear in stdout/stderr");
+    assert.ok(!r.stdout.includes(READ_KEY) && !r.stderr.includes(READ_KEY), "read key must never appear in stdout/stderr");
+
+    const statuses = r.events.map((e) => e.status);
+    assert.ok(statuses.includes("EMAIL_SUBMITTED"));
+    assert.ok(statuses.includes("OTP_COPIED_TO_CLIPBOARD"));
+    assert.ok(statuses.includes("OTP_PASTED"));
+    assert.equal(statuses[statuses.length - 1], "LOGIN_OK");
+  });
+
+  test("(e1) wrong HWND/PID before typing email stops immediately with WRONG_FOREGROUND_WINDOW (exit 6) and sends zero keys", async () => {
+    for (const badKind of ["hwnd", "pid", "url"]) {
+      const id = ++seq;
+      const clipFile = path.join(TEMP, `clip-wrong-${id}.txt`);
+      const traceFile = path.join(TEMP, `trace-wrong-${id}.json`);
+      const driverPath = writeMockDriver({ wrongBeforeEmail: badKind }, traceFile, clipFile);
+      const { bin } = makeFakeHrv();
+
+      const r = await runCleanLogin(
+        ["--job", `wrong-${badKind}`, "--chrome-path", process.execPath, "--timeout-sec", "10", "--turnstile-wait-sec", "2"],
+        {
+          ANTIFAN_SECRET_OTP_INBOX_URL: "http://127.0.0.1:9",
+          ANTIFAN_SECRET_OTP_INBOX_KEY: READ_KEY,
+          HRV_BIN: bin,
+          HRV_CLEAN_LOGIN_OS_DRIVER: driverPath,
+          OTP_FETCH_CLIPBOARD_FILE: clipFile,
+        },
+      );
+
+      assert.equal(r.code, 6, `${badKind}: ${r.stdout}`);
+      const trace = JSON.parse(fs.readFileSync(traceFile, "utf8"));
+      assert.equal(trace.typedEmail, null, "must send zero keystrokes on wrong window");
+      assert.equal(trace.pasted, false);
+      assert.equal(trace.closed, true);
+      assert.equal(fs.existsSync(r.lockFile), false);
+      assert.equal(r.events[r.events.length - 1].status, WRONG_FOREGROUND_WINDOW);
+    }
+  });
+
+  test("(e2) focus/URL mismatch right before pasting OTP clears clipboard immediately, does not paste, and exits 6", async () => {
+    const OTP = "773311";
+    const w = await multiAccountWorker({ services: [{ otp: OTP, receivedAt: Date.now() + 5000 }] });
+    const id = ++seq;
+    const clipFile = path.join(TEMP, `clip-paste-wrong-${id}.txt`);
+    const traceFile = path.join(TEMP, `trace-paste-wrong-${id}.json`);
+    const driverPath = writeMockDriver({ wrongBeforePaste: "hwnd" }, traceFile, clipFile);
+    const { bin } = makeFakeHrv();
+
+    const r = await runCleanLogin(
+      ["--job", "wrong-paste", "--chrome-path", process.execPath, "--timeout-sec", "15", "--turnstile-wait-sec", "5"],
+      {
+        ANTIFAN_SECRET_OTP_INBOX_URL: w.url,
+        ANTIFAN_SECRET_OTP_INBOX_KEY: READ_KEY,
+        HRV_BIN: bin,
+        HRV_CLEAN_LOGIN_OS_DRIVER: driverPath,
+        OTP_FETCH_CLIPBOARD_FILE: clipFile,
+      },
+    );
+    w.close();
+
+    assert.equal(r.code, 6, r.stdout + r.stderr);
+    const trace = JSON.parse(fs.readFileSync(traceFile, "utf8"));
+    assert.equal(trace.typedEmail, "services@f1genz.com");
+    assert.equal(trace.pasted, false, "must NOT paste OTP when foreground window changed");
+    assert.equal(trace.closed, true);
+    assert.equal(r.clip, "", "clipboard must still be cleared immediately");
+    assert.equal(fs.existsSync(r.lockFile), false);
+    assert.equal(r.events[r.events.length - 1].status, WRONG_FOREGROUND_WINDOW);
+    assert.ok(!r.stdout.includes(OTP));
+  });
+
+  test("(f) Turnstile challenge stops immediately, cleans up everything, and prints NEEDS_HUMAN_TURNSTILE (exit 4)", async () => {
+    for (const mode of ["initial", "after-submit", "timeout-held"]) {
+      const w = await multiAccountWorker({ services: [] });
+      const id = ++seq;
+      const clipFile = path.join(TEMP, `clip-ts-${id}.txt`);
+      const traceFile = path.join(TEMP, `trace-ts-${id}.json`);
+      const scenario =
+        mode === "timeout-held"
+          ? { stayOnLoginAfterSubmit: true }
+          : { turnstileOn: mode };
+      const driverPath = writeMockDriver(scenario, traceFile, clipFile);
+      const { bin } = makeFakeHrv({ lifetimeMs: 60_000 });
+      const started = Date.now();
+
+      const r = await runCleanLogin(
+        ["--job", `ts-${mode}`, "--chrome-path", process.execPath, "--timeout-sec", "20", "--turnstile-wait-sec", "1"],
+        {
+          ANTIFAN_SECRET_OTP_INBOX_URL: w.url,
+          ANTIFAN_SECRET_OTP_INBOX_KEY: READ_KEY,
+          HRV_BIN: bin,
+          HRV_CLEAN_LOGIN_OS_DRIVER: driverPath,
+          OTP_FETCH_CLIPBOARD_FILE: clipFile,
+        },
+      );
+      w.close();
+
+      assert.equal(r.code, 4, `${mode}: ${r.stdout}`);
+      assert.ok(Date.now() - started < 10_000, `${mode} should stop promptly without waiting full timeout`);
+      const trace = JSON.parse(fs.readFileSync(traceFile, "utf8"));
+      assert.equal(trace.pasted, false);
+      assert.equal(trace.closed, true);
+      assert.equal(r.clip, null, "nothing written to clipboard");
+      assert.equal(fs.existsSync(r.lockFile), false, "lock released");
+      const last = r.events[r.events.length - 1];
+      assert.equal(last.status, "NEEDS_HUMAN_TURNSTILE");
+    }
+  });
+});
