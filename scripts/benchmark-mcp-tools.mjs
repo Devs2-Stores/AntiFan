@@ -236,6 +236,7 @@ function plan(ctx) {
     { name: 'anti.browser.evaluate', args: () => ({ ...t(), expression: 'document.title' }) },
     { name: 'anti.browser.evaluate', label: 'anti.browser.evaluate#bulk', args: () => ({ ...t(), expression: `[...document.querySelectorAll(${JSON.stringify(sel.card)})].map(c => c.textContent.trim())` }) },
     { name: 'anti.browser.evaluate_frame', args: () => ({ ...t(), frameUrl: '/frame/promo', expression: 'document.getElementById("promo-text").textContent' }), isolatedOnly: true },
+    { name: 'anti.browser.extract', args: () => ({ ...t(), fields: { title: sel.title, cards: { selector: sel.card, all: true } } }) },
     // capture + visual
     { name: 'anti.screenshot.viewport', args: () => ({ ...t(), format: 'jpeg', quality: 70 }), capture: captureIds },
     { name: 'anti.screenshot.viewport', label: 'anti.screenshot.viewport#png', args: () => ({ ...t(), format: 'png' }) },
@@ -315,6 +316,9 @@ function plan(ctx) {
     { name: 'browser.set-viewport', label: 'browser.set-viewport#after-preset', args: () => ({ ...t(), width: 1280, height: 800 }), samples: 1 },
     // workspace / host
     { name: 'file.read', args: () => ({ path: 'package.json', maxBytes: 4096 }) },
+    { name: 'anti.diagnostics.memory', args: () => ({ topN: 5 }), samples: 2 },
+    { name: 'anti.automation.list', args: () => ({}) },
+    { name: 'anti.automation.runs', args: () => ({ limit: 5 }) },
     // The isolated runtime is wired without host tab authority and without a device
     // adapter, so these refuse by construction there; only live mode times them.
     { name: 'terminal.list', args: () => ({}), liveOnly: true },
@@ -359,6 +363,9 @@ function plan(ctx) {
 // Never exercised: they act on state outside any benchmark scope in both modes.
 const SKIPPED = {
   'anti.telemetry.record_fallback': 'appends fallback telemetry rows to the shared telemetry store',
+  'theme.unlock_storefront': 'submits a storefront /password form with per-host rate-limit cooldown; the synthetic storefront has no password wall',
+  'anti.theme.unlock_storefront': 'alias of theme.unlock_storefront; submits a storefront /password form with per-host rate-limit cooldown',
+  'anti.hrv.clean_login': 'launches real desktop Chrome for Haravan OTP login on WinSta0\\Default outside synthetic benchmark scope',
   'theme.cockpit_mark': 'mutates a theme checklist scope on disk',
   'theme.cockpit_mark_page': 'mutates a theme checklist scope on disk',
   'theme.cockpit_add_item': 'mutates a theme checklist scope on disk',
@@ -395,9 +402,15 @@ const SKIPPED = {
 };
 const CORE_WRITE = /^core\.(record_|ingest_outcome|adjudicate|receipt|invalidate|revoke|snapshot|rollback|resolve_conflict|replay_regression|mark_injected|reinforce|update_unknown|upsert_session_summary)/;
 // Tools that never address a browser tab: they run even when no benchmark tab exists.
-const TAB_FREE = /^(core\.|file\.|terminal\.|device\.|anti\.verification\.list$|anti\.browser\.tabs\.list$|theme\.package_check$|browser\.list-device-presets$)/;
+const TAB_FREE = /^(core\.|file\.|terminal\.|device\.|anti\.verification\.list$|anti\.browser\.tabs\.list$|anti\.diagnostics\.memory$|anti\.automation\.(?:list|runs)$|theme\.package_check$|browser\.list-device-presets$)/;
 // Measured separately by the tab-lifecycle probe.
 const LIFECYCLE = new Set(['anti.browser.tabs.create', 'anti.browser.tabs.close']);
+
+export function findUncoveredTools(advertised) {
+  const planned = new Set(plan({ url: '', scratchDir: '', themeRoot: '', tabId: 'tab-1', userTab: false }).map((s) => s.name));
+  const covered = (n) => planned.has(n) || Boolean(SKIPPED[n]) || CORE_WRITE.test(n) || LIFECYCLE.has(n);
+  return [...advertised].filter((n) => !covered(n));
+}
 
 /**
  * A minimal theme workspace under the scratch dir. QA entry points refuse a root without the
