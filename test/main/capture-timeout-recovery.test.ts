@@ -668,4 +668,95 @@ describe('QA Round 1 hardening: settle probes, activity stamps, and full_page sa
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('short-circuits repeated occluded foreground captures to withPaintingSurface (0 extra timeouts), resets on focused: true and TTL expiry, and clears sticky state on dispose', async () => {
+    const state = {
+      onPaintingHost: false,
+      focused: false,
+      directAttempts: 0,
+      paintingHostCalls: 0,
+    };
+    const harness = createCaptureHarness({ frameAlive: () => true });
+    const pngData = makeSolidPng(200, 600, 88).toString('base64');
+    harness.ctx.getWindowPresentationState = () => ({
+      visible: true,
+      minimized: false,
+      maximized: false,
+      focused: state.focused,
+    });
+    harness.ctx.paintingHostStickyTtlMs = 80;
+    let attached = false;
+    (harness.mockWc as unknown as Record<string, unknown>).debugger = {
+      isAttached: () => attached,
+      attach: () => { attached = true; },
+      detach: () => { attached = false; },
+      once: () => {},
+      on: () => {},
+      removeListener: () => {},
+      sendCommand: async (method: string, params?: Record<string, unknown>) => {
+        if (method === 'Runtime.evaluate') {
+          return {
+            result: {
+              value: { vw: 200, vh: 600, dpr: 1, scrollX: 0, scrollY: 0, docH: 600, readyState: 'complete', hidden: false },
+            },
+          };
+        }
+        if (method === 'Page.captureScreenshot') {
+          harness.calls.push({ method, params });
+          if (!state.onPaintingHost && !state.focused) {
+            state.directAttempts += 1;
+            throw new Error('CDP command Page.captureScreenshot timed out after 1800ms');
+          }
+          return { data: pngData };
+        }
+        return {};
+      },
+    };
+    harness.ctx.withPaintingSurface = async (_tabId, _paneId, action, options) => {
+      assert.equal(options?.forcePaintingHost, true);
+      state.paintingHostCalls += 1;
+      state.onPaintingHost = true;
+      try {
+        return await action();
+      } finally {
+        state.onPaintingHost = false;
+      }
+    };
+
+    const host = new TabDevToolsHost(harness.ctx);
+    try {
+      // 5 consecutive captures while window is occluded (focused: false):
+      // only capture 1 suffers a direct attempt + early-timeout-recovery; captures 2-5 go straight to painting-host.
+      for (let i = 0; i < 5; i += 1) {
+        const env = await host.captureVerificationScreenshot(undefined, 'tab-1', 'desktop', { timeoutMs: 8_000 });
+        assert.equal(env.backend, 'cdp');
+      }
+      assert.equal(state.directAttempts, 1, 'only first occluded capture may spend a direct timeout attempt');
+      assert.equal(state.paintingHostCalls, 5, 'captures 1-5 must execute on painting-host');
+
+      // Once user focuses AntiFan again, sticky shortcut clears and direct capture succeeds with no painting-host call.
+      state.focused = true;
+      const focusedEnv = await host.captureVerificationScreenshot(undefined, 'tab-1', 'desktop', { timeoutMs: 8_000 });
+      assert.equal(focusedEnv.backend, 'cdp');
+      assert.equal(state.paintingHostCalls, 5, 'focused capture must bypass painting-host');
+
+      // Re-occlude -> sticky entry is still absent, so one fresh recovery re-arms it, then expires after TTL.
+      state.focused = false;
+      await host.captureVerificationScreenshot(undefined, 'tab-1', 'desktop', { timeoutMs: 8_000 });
+      assert.equal(state.directAttempts, 2);
+      assert.equal(state.paintingHostCalls, 6);
+
+      await new Promise((r) => setTimeout(r, 110));
+      await host.captureVerificationScreenshot(undefined, 'tab-1', 'desktop', { timeoutMs: 8_000 });
+      assert.equal(state.directAttempts, 3, 'after TTL expiry, capture must probe direct surface again');
+      assert.equal(state.paintingHostCalls, 7);
+
+      // dispose() clears sticky bookkeeping
+      host.dispose();
+      const raw = host as unknown as { paintingHostStickyUntil: Map<number, number> };
+      assert.equal(raw.paintingHostStickyUntil.size, 0);
+    } finally {
+      host.dispose();
+    }
+  });
 });

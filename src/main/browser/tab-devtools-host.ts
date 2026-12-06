@@ -369,7 +369,7 @@ export interface TabDevToolsContext {
    * reporting a visible, restored window, and only the measured liveness of the
    * presenter distinguishes the two.
    */
-  getWindowPresentationState?: () => { visible: boolean; minimized: boolean; maximized: boolean };
+  getWindowPresentationState?: () => { visible: boolean; minimized: boolean; maximized: boolean; focused?: boolean };
   /** True while the host window is on screen (visible, not minimized, not destroyed). */
   isWindowRenderable?: () => boolean;
   /**
@@ -411,6 +411,8 @@ export interface TabDevToolsContext {
   nativeRasterPoisonTtlMs?: number;
   /** Test override for proactive CDP drain cleanup delay (defaults to CDP_DRAIN_SELF_CLEAN_MS). */
   cdpDrainSelfCleanMs?: number;
+  /** Test override for painting-host sticky TTL on occluded foreground windows (defaults to 30_000 ms). */
+  paintingHostStickyTtlMs?: number;
 }
 export interface TabDevToolsStats {
   attachedWebContentsCount: number;
@@ -690,7 +692,14 @@ export class TabDevToolsHost {
    * mapped to the timestamp when poison started. Expires after TTL or on
    * navigation so a transient compositor stall does not wedge forever.
    */
+  private static readonly PAINTING_HOST_STICKY_TTL_MS = 30_000;
   private nativeRasterPoisoned = new Map<number, number>();
+  /**
+   * WebContents whose foreground window recently needed the off-screen painting host
+   * (e.g. occluded by another app), mapped to expiry timestamp so consecutive captures
+   * route straight to withPaintingSurface instead of burning the 1.8s first-attempt timeout.
+   */
+  private paintingHostStickyUntil = new Map<number, number>();
   /**
    * Per-target tracker-isolation state, keyed by WebContents id. Presence means
    * the target may still have a pre-document stub script registered and/or a
@@ -1633,6 +1642,7 @@ export class TabDevToolsHost {
     this.isolatedContextIds.delete(wcId);
     this.nativeRasterPoisoned.delete(wcId);
     this.nativeRasterInFlight.delete(wcId);
+    this.paintingHostStickyUntil.delete(wcId);
     // The stub registration and URL blocklist live in the CDP session, so a
     // detached target loses them with the session; keeping the bookkeeping would
     // make a later isolation look active while nothing is applied.
@@ -3046,6 +3056,7 @@ export class TabDevToolsHost {
     mode: CaptureMode,
     liftLease: CaptureLiftLease | null,
     rasterBoundMs?: number,
+    fastBailToPaintingHost = false,
   ): Promise<{ liftLease: CaptureLiftLease | null; gateRecovered: boolean }> {
     const readLiftTelemetry = () => ({ liftedMs: liftLease ? Date.now() - liftLease.liftedAtMs : undefined, lowered: liftLease?.released ?? false });
     const initial = await this.probeFrameLiveness(targetId, effectivePane, false);
@@ -3062,6 +3073,21 @@ export class TabDevToolsHost {
     if ((await this.probeFrameLiveness(targetId, effectivePane, true)) === true) {
       recordLifecycleEvent('capture.frameGate', { tabId: targetId, paneId: effectivePane, mode, probe: initial, recovered: 'invalidate', window: windowState, ...readLiftTelemetry() });
       return { liftLease, gateRecovered: true };
+    }
+    if (
+      fastBailToPaintingHost &&
+      !liftLease &&
+      targetId === this.ctx.getActiveTabId() &&
+      Boolean(this.ctx.withPaintingSurface)
+    ) {
+      recordLifecycleEvent('capture.frameGate', { tabId: targetId, paneId: effectivePane, mode, probe: initial, recovered: false, fastBailToPaintingHost: true, steps, window: windowState, ...readLiftTelemetry() });
+      const window = windowState
+        ? `window is ${windowState.minimized ? 'minimized' : windowState.maximized ? 'maximized' : 'restored'} and ${windowState.visible ? 'visible' : 'not visible'}`
+        : 'window presentation unknown';
+      throw new CaptureError(
+        'CAPTURE_FRAME_STARVATION',
+        `Page.captureScreenshot (${mode}) on tab '${targetId}' would hang: no compositor frame reached its renderer (requestAnimationFrame stalled while the renderer still answered), so no raster can complete. Observed: ${window}; repair steps tried: ${steps.join(', ') || 'none'}. Remedy: the window is not presenting frames: bring the AntiFan window to the front (restore it if minimized, or move it once), then repeat the same call. A restart is needed only if frames do not resume after that.`
+      );
     }
     if (!liftLease) {
       try { this.ctx.reassertPresentedView?.(); steps.push('reassert'); } catch {}
@@ -3358,6 +3384,7 @@ export class TabDevToolsHost {
     let lastPrewarmReceipt: ScrollPrewarmReceipt | undefined;
     let prewarmFailure: string | undefined;
     let lastQuiescence: PreCaptureQuiescenceResult | undefined;
+    let sliderHeld = false;
     // Phase clocks: plain Date.now() reads around work that already runs. They ride the
     // envelope and a `capture.timings` lifecycle event so a slow capture names its phase.
     const captureStartedAt = Date.now();
@@ -3556,6 +3583,7 @@ export class TabDevToolsHost {
                   targetId,
                   effectivePane
                 );
+                sliderHeld = true;
                 quiescence = await evaluatePreCaptureQuiescence(
                   {
                     evalJs: (script: string, tId?: string, pId?: 'desktop' | 'mobile') =>
@@ -3817,25 +3845,82 @@ export class TabDevToolsHost {
           let gateRecovered = false;
           let attemptPlan: RasterAttemptPlan | undefined;
           try {
-            try {
-              const gateResult = await this.ensureFramesForRaster(wc, targetId, effectivePane, mode, liftLease, cdpBoundMs);
-              liftLease = gateResult.liftLease;
-              gateRecovered = gateResult.gateRecovered;
-            } finally {
-              phase.activationMs = Date.now() - activationStartedAt;
+            const nowMs = Date.now();
+            const winState = this.ctx.getWindowPresentationState?.();
+            if (winState?.focused === true) {
+              this.paintingHostStickyUntil.delete(wc.id);
             }
-            attemptPlan = computeRasterAttemptPlan({
-              mode,
-              cdpBoundMs,
-              isForeground,
-              hasPaintingSurface: Boolean(this.ctx.withPaintingSurface),
-              hasLiftUpgrade: Boolean(liftLease && !liftLease.released && liftLease.origin === 'capture-host'),
-              gateRecovered,
-              deviceHeight: cssCaptureSize.height * rasterScale,
-            });
-            const rasterOut = await dispatchVerificationRaster({ boundMs: attemptPlan.firstAttemptBoundMs });
-            captureRes = rasterOut.res;
-            fullPageSlices = rasterOut.slices ?? null;
+            const stickyUntil = this.paintingHostStickyUntil.get(wc.id) ?? 0;
+            let stickyHandled = false;
+            if (
+              isForeground &&
+              !liftLease &&
+              Boolean(this.ctx.withPaintingSurface) &&
+              winState?.focused !== true &&
+              stickyUntil > nowMs
+            ) {
+              try {
+                const painted = await this.ctx.withPaintingSurface!(
+                  targetId,
+                  effectivePane,
+                  async () => await dispatchVerificationRaster({ boundMs: cdpBoundMs }),
+                  { forcePaintingHost: true }
+                );
+                phase.activationMs = Date.now() - activationStartedAt;
+                if (
+                  painted &&
+                  ((painted.res && typeof painted.res.data === 'string' && painted.res.data.length > 0) ||
+                    (painted.slices && painted.slices.length > 0))
+                ) {
+                  captureRes = painted.res;
+                  fullPageSlices = painted.slices ?? null;
+                  stickyHandled = true;
+                  this.paintingHostStickyUntil.set(
+                    wc.id,
+                    Date.now() + (this.ctx.paintingHostStickyTtlMs ?? TabDevToolsHost.PAINTING_HOST_STICKY_TTL_MS)
+                  );
+                } else {
+                  this.paintingHostStickyUntil.delete(wc.id);
+                }
+              } catch (stickyErr: unknown) {
+                phase.activationMs = Date.now() - activationStartedAt;
+                this.paintingHostStickyUntil.delete(wc.id);
+                if (
+                  (stickyErr instanceof CaptureError && stickyErr.code === 'TARGET_BUSY_DRAINING') ||
+                  (stickyErr instanceof Error && 'code' in stickyErr && (stickyErr as { code?: unknown }).code === 'TARGET_STALE')
+                ) {
+                  throw stickyErr;
+                }
+                if (this.isTimeoutCaptureError(stickyErr)) {
+                  this.resetHungCdpTransport(wc);
+                  await reportUnrecoveredTimeout(stickyErr);
+                }
+              }
+            }
+            if (!stickyHandled) {
+              try {
+                const gateResult = await this.ensureFramesForRaster(wc, targetId, effectivePane, mode, liftLease, cdpBoundMs, true);
+                liftLease = gateResult.liftLease;
+                gateRecovered = gateResult.gateRecovered;
+              } finally {
+                phase.activationMs = Date.now() - activationStartedAt;
+              }
+              attemptPlan = computeRasterAttemptPlan({
+                mode,
+                cdpBoundMs,
+                isForeground,
+                hasPaintingSurface: Boolean(this.ctx.withPaintingSurface),
+                hasLiftUpgrade: Boolean(liftLease && !liftLease.released && liftLease.origin === 'capture-host'),
+                gateRecovered,
+                deviceHeight: cssCaptureSize.height * rasterScale,
+              });
+              const rasterOut = await dispatchVerificationRaster({ boundMs: attemptPlan.firstAttemptBoundMs });
+              captureRes = rasterOut.res;
+              fullPageSlices = rasterOut.slices ?? null;
+              if (isForeground) {
+                this.paintingHostStickyUntil.delete(wc.id);
+              }
+            }
           } catch (err) {
             // Frame refusal occurs before dispatch: do not classify it as a
             // raster timeout or probe again. First, if the host provides a scoped
@@ -3861,6 +3946,12 @@ export class TabDevToolsHost {
                     captureRes = painted.res;
                     fullPageSlices = painted.slices ?? null;
                     recoveredViaPaintingHost = true;
+                    if (isForeground) {
+                      this.paintingHostStickyUntil.set(
+                        wc.id,
+                        Date.now() + (this.ctx.paintingHostStickyTtlMs ?? TabDevToolsHost.PAINTING_HOST_STICKY_TTL_MS)
+                      );
+                    }
                   }
                 } catch (paintErr: unknown) {
                   if (
@@ -3978,6 +4069,12 @@ export class TabDevToolsHost {
                 if (hasRecoveryData && recoveryOut) {
                   captureRes = recoveryOut.res;
                   fullPageSlices = recoveryOut.slices ?? null;
+                  if (isForeground && attemptPlan.recoveryStrategy === 'painting-host') {
+                    this.paintingHostStickyUntil.set(
+                      wc.id,
+                      Date.now() + (this.ctx.paintingHostStickyTtlMs ?? TabDevToolsHost.PAINTING_HOST_STICKY_TTL_MS)
+                    );
+                  }
                 } else {
                   if (mode === 'viewport') {
                     const native = await this.captureNativeViewportRaster(wc, effectiveFormat, options?.quality);
@@ -4147,11 +4244,9 @@ export class TabDevToolsHost {
       captureError = this.toCaptureError(err, `Verification capture on tab '${targetId}'`);
     } finally {
       try {
-        await this.evalJs(CAPTURE_SLIDER_RELEASE_SCRIPT, targetId, effectivePane);
-      } catch {}
-      try {
         await this.evalJs(
           `(() => {
+            ${sliderHeld ? `${CAPTURE_SLIDER_RELEASE_SCRIPT};` : ''}
             const ov = document.getElementById('__antifan_agent_overlay__');
             if (ov) ov.classList.remove('suppressed');
             const st = document.getElementById('__antifan_screenshot_guard__');
@@ -5726,6 +5821,7 @@ ${expression}
     this.cdpDrainingTargets.clear();
     this.nativeRasterPoisoned.clear();
     this.nativeRasterInFlight.clear();
+    this.paintingHostStickyUntil.clear();
     this.stylesheetUrls.clear();
     this.isolatedContextIds.clear();
     this.trackerIsolation.clear();

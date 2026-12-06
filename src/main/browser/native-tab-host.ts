@@ -1946,7 +1946,12 @@ export class NativeTabHost extends EventEmitter {
         getWindowPresentationState: () => {
           const win = this.shell.capturePresentingWindow;
           const alive = !win.isDestroyed();
-          return { visible: alive && win.isVisible(), minimized: alive && win.isMinimized(), maximized: alive && win.isMaximized() };
+          return {
+            visible: alive && win.isVisible(),
+            minimized: alive && win.isMinimized(),
+            maximized: alive && win.isMaximized(),
+            focused: alive && typeof win.isFocused === 'function' ? win.isFocused() : false,
+          };
         },
       });
     }
@@ -13698,10 +13703,33 @@ export class NativeTabHost extends EventEmitter {
     const releaseFrameHold = this.acquireFrameUnthrottleHold(view);
     try {
       try { view.webContents.invalidate(); } catch {}
-      // A freshly reparented view needs a couple of frames before its compositor produces output.
-      const { promise, resolve } = Promise.withResolvers<void>();
-      setTimeout(resolve, 120);
-      await promise;
+      // A freshly reparented view needs a couple of frames before its compositor produces output;
+      // wait for double-rAF (usually ~32ms) capped at 120ms when the renderer cannot tick yet.
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        let fallback: ReturnType<typeof setTimeout> | undefined;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          if (fallback !== undefined) clearTimeout(fallback);
+          resolve();
+        };
+        fallback = setTimeout(finish, 120);
+        if (typeof fallback === 'object' && fallback !== null && typeof fallback.unref === 'function') {
+          fallback.unref();
+        }
+        const wc = view.webContents;
+        if (wc && !wc.isDestroyed() && typeof wc.executeJavaScript === 'function') {
+          Promise.resolve(
+            wc.executeJavaScript(
+              'new Promise((resolve) => { if (typeof requestAnimationFrame === "function") { requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))); } else { resolve(false); } })'
+            )
+          ).then(
+            (ok) => { if (ok) finish(); },
+            () => {}
+          );
+        }
+      });
       return { ran: true, value: await action() };
     } finally {
       this.releaseFrameUnthrottleHold(view, releaseFrameHold);
