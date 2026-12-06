@@ -1,6 +1,71 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { cleanupStalePidTempFiles } from '../bridge/atomic-temp-cleanup';
+
+export const DEFAULT_ATTACHMENT_QUARANTINE_MAX_FILES = 5;
+export const DEFAULT_ATTACHMENT_QUARANTINE_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
+
+/**
+ * Prunes `attachments-v1.jsonl.quarantine-*` files older than `maxAgeMs` (measured by `stat.mtimeMs`,
+ * never by filename suffix) and caps surviving files to the `maxFiles` newest.
+ */
+export async function pruneAttachmentQuarantines(
+  filePath: string,
+  options: { maxFiles?: number; maxAgeMs?: number; nowMs?: number } = {},
+): Promise<{ scanned: number; deleted: number; freedBytes: number }> {
+  const maxFiles = Math.max(0, options.maxFiles ?? DEFAULT_ATTACHMENT_QUARANTINE_MAX_FILES);
+  const maxAgeMs = Math.max(0, options.maxAgeMs ?? DEFAULT_ATTACHMENT_QUARANTINE_MAX_AGE_MS);
+  const nowMs = options.nowMs ?? Date.now();
+  const dir = path.dirname(filePath);
+  const prefix = `${path.basename(filePath)}.quarantine-`;
+  let entries: fs.Dirent[];
+  try {
+    entries = await fs.promises.readdir(dir, { withFileTypes: true });
+  } catch {
+    return { scanned: 0, deleted: 0, freedBytes: 0 };
+  }
+  let scanned = 0;
+  let deleted = 0;
+  let freedBytes = 0;
+  const survivors: Array<{ fullPath: string; sortTs: number; size: number }> = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.startsWith(prefix)) continue;
+    scanned += 1;
+    const fullPath = path.join(dir, entry.name);
+    let mtimeMs = nowMs;
+    let size = 0;
+    try {
+      const stat = await fs.promises.stat(fullPath);
+      mtimeMs = stat.mtimeMs;
+      size = stat.size;
+    } catch {
+      continue;
+    }
+    if (nowMs - mtimeMs > maxAgeMs) {
+      try {
+        await fs.promises.unlink(fullPath);
+        deleted += 1;
+        freedBytes += size;
+      } catch {}
+      continue;
+    }
+    const parsedTs = parseInt(entry.name.slice(prefix.length), 10);
+    const sortTs = Number.isFinite(parsedTs) && parsedTs > 0 ? parsedTs : mtimeMs;
+    survivors.push({ fullPath, sortTs, size });
+  }
+  if (survivors.length > maxFiles) {
+    survivors.sort((a, b) => b.sortTs - a.sortTs);
+    for (const stale of survivors.slice(maxFiles)) {
+      try {
+        await fs.promises.unlink(stale.fullPath);
+        deleted += 1;
+        freedBytes += stale.size;
+      } catch {}
+    }
+  }
+  return { scanned, deleted, freedBytes };
+}
 import {
   AttemptState,
   AuthenticatedCapabilityContext,
@@ -394,6 +459,8 @@ export class AttachmentRegistry {
     const ledgerPath = path.join(this.dataRoot, RETIRED_SECRET_LEDGER_FILE);
     await this.loadRetiredSecretLedger(ledgerPath, now);
     const filePath = path.join(this.dataRoot, 'attachments-v1.jsonl');
+    await pruneAttachmentQuarantines(filePath).catch(() => {});
+    cleanupStalePidTempFiles([filePath, ledgerPath]);
     try {
       await fs.promises.access(filePath);
     } catch {
@@ -644,30 +711,7 @@ export class AttachmentRegistry {
   }
 
   private async pruneExcessAttachmentQuarantines(filePath: string): Promise<void> {
-    const MAX_ATTACHMENT_QUARANTINE_FILES = 5;
-    const dir = path.dirname(filePath);
-    const prefix = `${path.basename(filePath)}.quarantine-`;
-    const entries = await fs.promises.readdir(dir, { withFileTypes: true });
-    const candidates: Array<{ fullPath: string; ts: number }> = [];
-    for (const entry of entries) {
-      if (!entry.isFile() || !entry.name.startsWith(prefix)) continue;
-      const fullPath = path.join(dir, entry.name);
-      const parsedTs = parseInt(entry.name.slice(prefix.length), 10);
-      let ts = Number.isFinite(parsedTs) && parsedTs > 0 ? parsedTs : 0;
-      if (ts === 0) {
-        try {
-          ts = (await fs.promises.stat(fullPath)).mtimeMs;
-        } catch {}
-      }
-      candidates.push({ fullPath, ts });
-    }
-    if (candidates.length <= MAX_ATTACHMENT_QUARANTINE_FILES) return;
-    candidates.sort((a, b) => b.ts - a.ts);
-    for (const stale of candidates.slice(MAX_ATTACHMENT_QUARANTINE_FILES)) {
-      try {
-        await fs.promises.unlink(stale.fullPath);
-      } catch {}
-    }
+    await pruneAttachmentQuarantines(filePath);
   }
   private async compactAttachmentsUnlocked(): Promise<void> {
     if (!this.dataRoot || this.isQuarantined) return;

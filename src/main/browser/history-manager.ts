@@ -6,6 +6,74 @@ import { EventEmitter } from 'events';
 import { performance } from 'node:perf_hooks';
 import { StorageLocations } from '../config/storage-locations';
 import { isBenchmarkEnabled, recordBenchmark } from '../benchmark/telemetry';
+
+export const CHROME_HISTORY_TEMP_PREFIX = 'antifan_chrome_hist_';
+export const CHROME_HISTORY_TEMP_MAX_AGE_MS = 24 * 3600 * 1000;
+
+function dirSizeSafe(dirPath: string): number {
+  let bytes = 0;
+  const stack = [dirPath];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(cur, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const full = path.join(cur, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(full);
+      } else if (entry.isFile()) {
+        try {
+          bytes += fs.lstatSync(full).size;
+        } catch {}
+      }
+    }
+  }
+  return bytes;
+}
+
+/**
+ * Removes orphaned `antifan_chrome_hist_*` temp directories older than `maxAgeMs` (default 24h)
+ * without following symlinks or disturbing active imports.
+ */
+export function cleanupStaleChromeHistoryTempDirs(options: {
+  tempRoot?: string;
+  maxAgeMs?: number;
+  nowMs?: number;
+} = {}): { scanned: number; removed: number; freedBytes: number } {
+  const root = options.tempRoot ?? os.tmpdir();
+  const maxAgeMs = Math.max(0, options.maxAgeMs ?? CHROME_HISTORY_TEMP_MAX_AGE_MS);
+  const nowMs = options.nowMs ?? Date.now();
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(root);
+  } catch {
+    return { scanned: 0, removed: 0, freedBytes: 0 };
+  }
+  let scanned = 0;
+  let removed = 0;
+  let freedBytes = 0;
+  for (const name of entries) {
+    if (!name.startsWith(CHROME_HISTORY_TEMP_PREFIX)) continue;
+    const fullPath = path.join(root, name);
+    try {
+      const stat = fs.lstatSync(fullPath);
+      if (stat.isSymbolicLink()) continue;
+      scanned += 1;
+      if (nowMs - stat.mtimeMs < maxAgeMs) continue;
+      const bytes = stat.isDirectory() ? dirSizeSafe(fullPath) : stat.size;
+      fs.rmSync(fullPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      removed += 1;
+      freedBytes += bytes;
+    } catch {}
+  }
+  return { scanned, removed, freedBytes };
+}
+
 interface HistoryItem {
   url: string;
   title: string;
@@ -81,9 +149,22 @@ export class HistoryManager extends EventEmitter {
             }
           }
         }
+        this.trimHistoryMapIfNeeded();
       }
     } catch (err) {
       console.warn('[HistoryManager] Failed to load history:', err);
+    }
+  }
+
+  /** Caps in-memory history entries when sustained browsing exceeds `MAX_HISTORY_ITEMS`. */
+  private trimHistoryMapIfNeeded(): void {
+    if (this.historyMap.size <= this.MAX_HISTORY_ITEMS + 500) return;
+    const newest = [...this.historyMap.values()]
+      .sort((a, b) => b.lastVisitTime - a.lastVisitTime)
+      .slice(0, this.MAX_HISTORY_ITEMS);
+    this.historyMap.clear();
+    for (const item of newest) {
+      this.historyMap.set(item.url, item);
     }
   }
 
@@ -154,11 +235,16 @@ export class HistoryManager extends EventEmitter {
         const json = this.serializeHistory();
         const startedAt = performance.now();
         await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
-        await fs.promises.writeFile(tempPath, json, 'utf8');
-        if (version === this.mutationVersion) {
-          await fs.promises.rename(tempPath, filePath);
-        } else {
-          await fs.promises.rm(tempPath, { force: true });
+        try {
+          await fs.promises.writeFile(tempPath, json, 'utf8');
+          if (version === this.mutationVersion) {
+            await fs.promises.rename(tempPath, filePath);
+          } else {
+            await fs.promises.rm(tempPath, { force: true });
+          }
+        } catch (err) {
+          await fs.promises.rm(tempPath, { force: true }).catch(() => {});
+          throw err;
         }
         const elapsedMs = performance.now() - startedAt;
         // The bytes figure costs an O(json) scan, so it is only paid when the metric is emitted.
@@ -213,6 +299,7 @@ export class HistoryManager extends EventEmitter {
         });
       }
 
+      this.trimHistoryMapIfNeeded();
       this.schedulePersist();
     } catch {}
   }
@@ -240,6 +327,7 @@ export class HistoryManager extends EventEmitter {
     this.isImporting = true;
     let total = 0;
     try {
+      cleanupStaleChromeHistoryTempDirs();
       if (!fs.existsSync(this.chromeUserDataPath)) return 0;
       const entries = fs.readdirSync(this.chromeUserDataPath);
       for (const entry of entries) {
@@ -258,7 +346,7 @@ export class HistoryManager extends EventEmitter {
     const historySrc = path.join(this.chromeUserDataPath, profileId, 'History');
     if (!fs.existsSync(historySrc)) return 0;
 
-    const tempDir = path.join(os.tmpdir(), 'antifan_chrome_hist_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6));
+    const tempDir = path.join(os.tmpdir(), CHROME_HISTORY_TEMP_PREFIX + Date.now() + '_' + Math.random().toString(36).slice(2, 6));
     fs.mkdirSync(tempDir, { recursive: true });
     const tempDb = path.join(tempDir, 'History.db');
 
@@ -335,14 +423,20 @@ except Exception as e:
       }
 
       if (count > 0) {
+        this.trimHistoryMapIfNeeded();
         this.schedulePersist();
       }
     } catch (err) {
       console.warn('[HistoryManager] Chrome history import note:', err);
     } finally {
       try {
-        fs.rmSync(tempDir, { recursive: true, force: true });
-      } catch {}
+        fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+      } catch {
+        const retryTimer = setTimeout(() => {
+          try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch {}
+        }, 1000);
+        retryTimer.unref?.();
+      }
     }
     return count;
   }

@@ -219,7 +219,84 @@ describe('ArtifactRetentionCleaner & SessionResumeController (Phase 3)', () => {
       assert.strictEqual(fs.existsSync(capture.path), false, 'stale captures must still be pruned');
       assert.strictEqual(sweeper.sweepRetention().deletedFiles, 0, 'the constructor sweep must already have pruned both stale files');
       assert.ok(sweeper.get(permanent.id), 'the surviving artifact must still be indexed');
+      sweeper.dispose();
     } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('triggers cross-run retention sweep when aggregate bytes across runs exceed maxBytes', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-cross-run-sweep-'));
+    const twoHoursAgo = (Date.now() - 2 * 3600 * 1000) / 1000;
+    let store: ArtifactStore | null = null;
+    try {
+      const seeder = new ArtifactStore({ root: tempDir });
+      const oldPayload = Buffer.alloc(120 * 1024, 'x');
+      const r1 = seeder.stage({
+        kind: 'screenshot',
+        mime: 'image/png',
+        data: Buffer.concat([oldPayload, Buffer.from('run1')]),
+        runId: 'run-old-1',
+        attemptId: 'att-1',
+        projectId: 'p1',
+        workspaceId: 'w1',
+      });
+      const r2 = seeder.stage({
+        kind: 'screenshot',
+        mime: 'image/png',
+        data: Buffer.concat([oldPayload, Buffer.from('run2')]),
+        runId: 'run-old-2',
+        attemptId: 'att-1',
+        projectId: 'p1',
+        workspaceId: 'w1',
+      });
+      const rep = seeder.stage({
+        kind: 'report',
+        mime: 'application/json',
+        data: '{"permanent":true}',
+        runId: 'run-report',
+        attemptId: 'att-1',
+        projectId: 'p1',
+        workspaceId: 'w1',
+        retentionPolicy: 'permanent',
+      });
+      fs.utimesSync(r1.path, twoHoursAgo, twoHoursAgo);
+      fs.utimesSync(r2.path, twoHoursAgo + 60, twoHoursAgo + 60);
+      fs.utimesSync(rep.path, twoHoursAgo, twoHoursAgo);
+      seeder.dispose();
+
+      // Re-open with maxBytes=220KB (old artifacts total ~240KB < maxRunBytes=10MB each), plus minProtectAgeMs=30m
+      store = new ArtifactStore({
+        root: tempDir,
+        maxRunBytes: 10 * 1024 * 1024,
+        enableRetentionCleaner: true,
+        retentionSweepIntervalMs: 0,
+        retentionSweepCooldownMs: 0,
+        retentionOptions: {
+          maxBytes: 220 * 1024,
+          maxAgeMs: 48 * 3600 * 1000,
+          minProtectAgeMs: 30 * 60 * 1000,
+        },
+      });
+      await setImmediateAsync();
+      assert.strictEqual(fs.existsSync(r1.path), false, 'oldest run artifact exceeding cross-run maxBytes is pruned');
+      assert.strictEqual(fs.existsSync(rep.path), true, 'permanent report survives cross-run budget sweep');
+
+      // Stage fresh 120KB in run-new-3 -> total crosses 220KB again -> async cross-run sweep prunes r2 while keeping fresh r3
+      const r3 = store.stage({
+        kind: 'screenshot',
+        mime: 'image/png',
+        data: Buffer.concat([oldPayload, Buffer.from('run3')]),
+        runId: 'run-new-3',
+        attemptId: 'att-1',
+        projectId: 'p1',
+        workspaceId: 'w1',
+      });
+      await setImmediateAsync();
+      assert.strictEqual(fs.existsSync(r2.path), false, 'second old run artifact pruned after new run pushed aggregate over maxBytes');
+      assert.strictEqual(fs.existsSync(r3.path), true, 'freshly staged artifact inside protect window survives');
+    } finally {
+      store?.dispose();
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   });

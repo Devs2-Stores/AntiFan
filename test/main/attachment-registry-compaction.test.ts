@@ -262,4 +262,44 @@ describe('AttachmentRegistry compaction serialization, retry backoff, and memory
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('prunes attachments-v1.jsonl.quarantine-* older than 7 days on healthy initialize() while keeping fresh ones and invocations/', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-attach-qttl-'));
+    const invocationsDir = path.join(dir, 'invocations');
+    fs.mkdirSync(invocationsDir, { recursive: true });
+    const base = path.join(dir, 'attachments-v1.jsonl');
+    const staleQ = `${base}.quarantine-${Date.now() - 8 * 24 * 3600 * 1000}-old1`;
+    const freshQ = `${base}.quarantine-${Date.now() - 1000}-new1`;
+    const protectedInvQ = path.join(invocationsDir, 'ledger.quarantine-old');
+    fs.writeFileSync(staleQ, 'stale-quarantine', 'utf8');
+    fs.writeFileSync(freshQ, 'fresh-quarantine', 'utf8');
+    fs.writeFileSync(protectedInvQ, 'invocations-keep', 'utf8');
+
+    const eightDaysAgoSec = (Date.now() - 8 * 24 * 3600 * 1000) / 1000;
+    fs.utimesSync(staleQ, eightDaysAgoSec, eightDaysAgoSec);
+
+    // Seed a valid attachments-v1.jsonl (so initialize() takes the healthy path)
+    const seeder = new AttachmentRegistry(undefined, dir);
+    const projectId = makeControlPlaneId('project');
+    const workspaceId = makeControlPlaneId('workspace');
+    const lease = issueRuntimeLease(projectId, workspaceId);
+    await seeder.issueAttachment(makeControlPlaneId('run'), makeControlPlaneId('attempt'), projectId, workspaceId, {
+      backendId: 'mcp',
+      grant: 'write',
+      lease,
+      leaseToken: lease.token,
+    });
+    seeder.dispose();
+
+    const registry = new AttachmentRegistry(undefined, dir);
+    try {
+      await registry.initialize();
+      assert.equal(fs.existsSync(staleQ), false, '>7d quarantine file must be pruned on startup');
+      assert.equal(fs.existsSync(freshQ), true, '<7d quarantine file must be preserved');
+      assert.equal(fs.existsSync(protectedInvQ), true, 'invocations quarantine must never be touched');
+    } finally {
+      registry.dispose();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

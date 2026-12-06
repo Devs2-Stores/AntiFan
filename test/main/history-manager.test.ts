@@ -3,7 +3,7 @@ import * as assert from 'node:assert';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
-import { HistoryManager } from '../../src/main/browser/history-manager';
+import { cleanupStaleChromeHistoryTempDirs, HistoryManager } from '../../src/main/browser/history-manager';
 
 /** Every debounced flush a case launched, awaitable as real file I/O. */
 interface FlushTracker {
@@ -236,6 +236,52 @@ describe('HistoryManager (Intelligent Browsing History & Frecency Search)', () =
       assert.ok(fs.readFileSync(file, 'utf8').includes('After Sync Visit'), 'file must include the debounced mutation');
     } finally {
       await releaseVirtualClock(mgr, flushes);
+    }
+  });
+
+  it('cleans stale antifan_chrome_hist_* directories (>24h) without touching recent or unrelated dirs', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-hist-prune-root-'));
+    try {
+      const nowMs = Date.now();
+      const staleDir = path.join(tmpRoot, 'antifan_chrome_hist_1111_aa');
+      const freshDir = path.join(tmpRoot, 'antifan_chrome_hist_2222_bb');
+      const otherDir = path.join(tmpRoot, 'unrelated_dir');
+      for (const d of [staleDir, freshDir, otherDir]) {
+        fs.mkdirSync(d, { recursive: true });
+        fs.writeFileSync(path.join(d, 'History.db'), Buffer.alloc(4096, 1));
+      }
+      const twoDaysAgoSec = (nowMs - 48 * 3600 * 1000) / 1000;
+      fs.utimesSync(staleDir, twoDaysAgoSec, twoDaysAgoSec);
+
+      const res = cleanupStaleChromeHistoryTempDirs({ tempRoot: tmpRoot, nowMs });
+      assert.strictEqual(res.scanned, 2);
+      assert.strictEqual(res.removed, 1);
+      assert.ok(res.freedBytes >= 4096);
+      assert.strictEqual(fs.existsSync(staleDir), false);
+      assert.strictEqual(fs.existsSync(freshDir), true);
+      assert.strictEqual(fs.existsSync(otherDir), true);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('removes its temporary directory when importChromeHistory exits early on unreadable/missing source', async () => {
+    const mgr = HistoryManager.getInstance();
+    const fakeUserData = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-chrome-ud-'));
+    const profDir = path.join(fakeUserData, 'Default');
+    fs.mkdirSync(profDir, { recursive: true });
+    fs.writeFileSync(path.join(profDir, 'History'), 'tiny'); // < 1024 bytes triggers early return in finally
+    const beforeDirs = new Set(fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('antifan_chrome_hist_')));
+    const prevPath = (mgr as unknown as { chromeUserDataPath: string }).chromeUserDataPath;
+    (mgr as unknown as { chromeUserDataPath: string }).chromeUserDataPath = fakeUserData;
+    try {
+      const imported = await mgr.importChromeHistory('Default');
+      assert.strictEqual(imported, 0);
+      const afterNew = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('antifan_chrome_hist_') && !beforeDirs.has(n));
+      assert.deepStrictEqual(afterNew, [], 'importChromeHistory must not leak antifan_chrome_hist_* dirs');
+    } finally {
+      (mgr as unknown as { chromeUserDataPath: string }).chromeUserDataPath = prevPath;
+      fs.rmSync(fakeUserData, { recursive: true, force: true });
     }
   });
 });

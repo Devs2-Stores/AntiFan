@@ -66,6 +66,8 @@ export interface ArtifactStoreOptions {
   maxRunBytes?: number;
   enableRetentionCleaner?: boolean;
   retentionOptions?: RetentionSweepOptions;
+  retentionSweepIntervalMs?: number;
+  retentionSweepCooldownMs?: number;
 }
 export interface ArtifactStoreStats {
   artifactCount: number;
@@ -86,12 +88,70 @@ export class ArtifactStore {
   /** Tail of each run's queue of async stages: one stage per run at a time. */
   private readonly stageQueues = new Map<string, Promise<void>>();
   private readonly MAX_HOT_CACHE_ITEMS = 32;
+  private readonly DEFAULT_RETENTION_SWEEP_INTERVAL_MS = 30 * 60_000;
+  private readonly DEFAULT_RETENTION_SWEEP_COOLDOWN_MS = 5 * 60_000;
+  private totalStoredBytes = 0;
+  private lastAutoSweepAt = 0;
+  private autoSweepScheduled = false;
+  private retentionTimer: NodeJS.Timeout | null = null;
+  private disposed = false;
+
   constructor(private readonly options: ArtifactStoreOptions) {
     this.maxArtifactBytes = options.maxArtifactBytes ?? DEFAULT_MAX_ARTIFACT_BYTES;
     this.maxRunBytes = options.maxRunBytes ?? 256 * 1024 * 1024;
     this.rehydrateIndex();
     if (options.enableRetentionCleaner) {
-      Promise.resolve().then(() => this.sweepRetention()).catch(() => {});
+      Promise.resolve().then(() => {
+        if (!this.disposed) this.sweepRetention();
+      }).catch(() => {});
+      const intervalMs = options.retentionSweepIntervalMs ?? this.DEFAULT_RETENTION_SWEEP_INTERVAL_MS;
+      if (intervalMs > 0) {
+        this.retentionTimer = setInterval(() => {
+          if (!this.disposed) this.sweepRetention();
+        }, intervalMs);
+        this.retentionTimer.unref?.();
+      }
+    }
+  }
+
+  private setRunBytes(runId: string, bytes: number): void {
+    const prev = this.runBytes.get(runId) ?? 0;
+    const next = Math.max(0, bytes);
+    this.runBytes.set(runId, next);
+    this.totalStoredBytes += next - prev;
+  }
+
+  private deleteRunBytes(runId: string): void {
+    const prev = this.runBytes.get(runId);
+    if (prev !== undefined) {
+      this.runBytes.delete(runId);
+      this.totalStoredBytes = Math.max(0, this.totalStoredBytes - prev);
+    }
+  }
+
+  private maybeScheduleCrossRunRetentionSweep(): void {
+    if (!this.options.enableRetentionCleaner || this.disposed || this.autoSweepScheduled) return;
+    const maxBytes = this.options.retentionOptions?.maxBytes ?? 200 * 1024 * 1024;
+    if (this.totalStoredBytes <= maxBytes) return;
+    const now = Date.now();
+    const cooldownMs = this.options.retentionSweepCooldownMs ?? this.DEFAULT_RETENTION_SWEEP_COOLDOWN_MS;
+    if (this.lastAutoSweepAt > 0 && now - this.lastAutoSweepAt < cooldownMs) return;
+    this.autoSweepScheduled = true;
+    setImmediate(() => {
+      this.autoSweepScheduled = false;
+      if (this.disposed) return;
+      this.lastAutoSweepAt = Date.now();
+      try {
+        this.sweepRetention();
+      } catch {}
+    });
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    if (this.retentionTimer) {
+      clearInterval(this.retentionTimer);
+      this.retentionTimer = null;
     }
   }
 
@@ -204,7 +264,7 @@ export class ArtifactStore {
             }
           }
         }
-        this.runBytes.set(runId, runTotalBytes);
+        this.setRunBytes(runId, runTotalBytes);
       }
     } catch {}
   }
@@ -267,7 +327,7 @@ export class ArtifactStore {
 
   private refreshRunBytesFromDisk(runId: string): number {
     const committedBytes = this.readCommittedBytesFromDisk(runId);
-    this.runBytes.set(runId, committedBytes);
+    this.setRunBytes(runId, committedBytes);
     return committedBytes;
   }
 
@@ -507,11 +567,12 @@ export class ArtifactStore {
         throw err;
       }
       stored = fs.statSync(artifactPath).size;
-      this.runBytes.set(runId, committedBytes + stored);
+      this.setRunBytes(runId, committedBytes + stored);
     }
     const ref = this.registerStagedRef(input, runId, artifactPath, stored, sha256, truncated, redacted);
     this.persistRunIndex(runId);
     this.cacheHot(ref, storedData);
+    this.maybeScheduleCrossRunRetentionSweep();
     recordBenchmark({ surface: 'artifact', name: 'stage', value: performance.now() - stageStartMs, extra: { kind: input.kind, mime: input.mime, inputBytes: raw.byteLength, storedBytes: stored, truncated, redacted: ref.redacted } });
     return ref;
   }
@@ -594,11 +655,12 @@ export class ArtifactStore {
       stored = (await fs.promises.stat(artifactPath)).size;
       // A sync stage() of the same run can commit while this turn awaits; never write back a
       // total read before the write, or that stage's bytes drop out of the run budget.
-      this.runBytes.set(runId, Math.max(this.runBytes.get(runId) ?? 0, committedBytes) + stored);
+      this.setRunBytes(runId, Math.max(this.runBytes.get(runId) ?? 0, committedBytes) + stored);
     }
     const ref = this.registerStagedRef(input, runId, artifactPath, stored, sha256, truncated, redacted);
     await this.persistRunIndexAsync(runId);
     this.cacheHot(ref, storedData);
+    this.maybeScheduleCrossRunRetentionSweep();
     recordBenchmark({ surface: 'artifact', name: 'stage', value: performance.now() - stageStartMs, extra: { kind: input.kind, mime: input.mime, inputBytes: raw.byteLength, storedBytes: stored, truncated, redacted: ref.redacted } });
     return ref;
   }
@@ -790,7 +852,7 @@ export class ArtifactStore {
       const runDir = path.join(this.options.root, runId);
       if (surviving.length === 0 || !fs.existsSync(runDir)) {
         this.runArtifactsCache.delete(runId);
-        this.runBytes.delete(runId);
+        this.deleteRunBytes(runId);
       } else {
         this.runArtifactsCache.set(runId, surviving);
         this.refreshRunBytesFromDisk(runId);
@@ -800,7 +862,7 @@ export class ArtifactStore {
     for (const runId of Array.from(this.runBytes.keys())) {
       const runDir = path.join(this.options.root, runId);
       if (!fs.existsSync(runDir)) {
-        this.runBytes.delete(runId);
+        this.deleteRunBytes(runId);
         this.runArtifactsCache.delete(runId);
       }
     }

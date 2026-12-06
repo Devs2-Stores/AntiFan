@@ -16,6 +16,67 @@ import {
 import { PlatformDetector } from '../qa/scanners/platform-detector';
 import { ThemeSourceMapper, themeSourceDirs } from '../browser/theme-source-mapper';
 
+export const NEUTRAL_ANNOTATION_MAX_AGE_MS = 14 * 24 * 3600 * 1000;
+export const NEUTRAL_ANNOTATION_MIN_PROTECT_AGE_MS = 24 * 3600 * 1000;
+export const NEUTRAL_ANNOTATION_MAX_FILES = 200;
+
+/**
+ * Prunes neutral fallback annotation files (`.md` / `.png`) under `<runtimeDir>/annotations/.antifan/{annotations,snapshots}`
+ * past `maxAgeMs` or above `maxFiles`, while never touching user workspace annotations, `qa-receipts/`, symlinks,
+ * or files newer than `minProtectAgeMs`.
+ */
+export function pruneNeutralRuntimeAnnotations(
+  runtimeDir: string,
+  options: { maxAgeMs?: number; minProtectAgeMs?: number; maxFiles?: number; nowMs?: number } = {},
+): { scannedFiles: number; deletedFiles: number; freedBytes: number } {
+  if (!runtimeDir) return { scannedFiles: 0, deletedFiles: 0, freedBytes: 0 };
+  const maxAgeMs = Math.max(0, options.maxAgeMs ?? NEUTRAL_ANNOTATION_MAX_AGE_MS);
+  const minProtectAgeMs = Math.max(0, options.minProtectAgeMs ?? NEUTRAL_ANNOTATION_MIN_PROTECT_AGE_MS);
+  const maxFiles = Math.max(0, options.maxFiles ?? NEUTRAL_ANNOTATION_MAX_FILES);
+  const nowMs = options.nowMs ?? Date.now();
+  const antifanDir = path.join(runtimeDir, 'annotations', '.antifan');
+  const subdirs = [path.join(antifanDir, 'annotations'), path.join(antifanDir, 'snapshots')];
+
+  const items: Array<{ path: string; size: number; mtimeMs: number }> = [];
+  for (const dir of subdirs) {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink() || !entry.isFile()) continue;
+      if (!/\.(?:md|png)$/i.test(entry.name)) continue;
+      const fullPath = path.join(dir, entry.name);
+      try {
+        const stat = fs.lstatSync(fullPath);
+        if (stat.isSymbolicLink() || !stat.isFile()) continue;
+        items.push({ path: fullPath, size: stat.size, mtimeMs: stat.mtimeMs });
+      } catch {}
+    }
+  }
+
+  items.sort((a, b) => a.mtimeMs - b.mtimeMs);
+  let remaining = items.length;
+  let deletedFiles = 0;
+  let freedBytes = 0;
+
+  for (const item of items) {
+    const ageMs = nowMs - item.mtimeMs;
+    if (ageMs < minProtectAgeMs) continue;
+    if (ageMs > maxAgeMs || remaining > maxFiles) {
+      try {
+        fs.unlinkSync(item.path);
+        deletedFiles += 1;
+        freedBytes += item.size;
+        remaining -= 1;
+      } catch {}
+    }
+  }
+  return { scannedFiles: items.length, deletedFiles, freedBytes };
+}
+
 export const ACTIVE_CSS_PROPERTIES: Record<string, true> = {
   display: true,
   'flex-direction': true,

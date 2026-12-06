@@ -102,7 +102,9 @@ import { EventEmitter } from 'node:events';
 import { buildApplicationMenu, dispatchApplicationMenuShortcut } from './browser/app-menu';
 import type { ApplicationMenuOptions } from './browser/app-menu';
 import { WindowStateManager } from './browser/window-state';
-import { HistoryManager } from './browser/history-manager';
+import { HistoryManager, cleanupStaleChromeHistoryTempDirs } from './browser/history-manager';
+import { cleanupStalePidTempFiles, writeFileAtomicBestEffort } from './bridge/atomic-temp-cleanup';
+import { pruneNeutralRuntimeAnnotations } from './bridge/annotation-manager';
 import { configureBrowserSessionPartition } from './browser/browser-session-partition';
 import { pruneDeadStoresAsync } from './browser/dead-store-cleaner';
 import { ChromeProfileSyncManager } from './browser/chrome-profile-sync';
@@ -4641,6 +4643,11 @@ async function createWindow(): Promise<void> {
     record: (event, fields) => recordLifecycleEvent(event, fields),
   });
   startDiskPressureAlarm();
+  const deferredHousekeepingTimer = setTimeout(() => {
+    try { pruneNeutralRuntimeAnnotations(StorageLocations.getRuntimeDir()); } catch {}
+    try { cleanupStaleChromeHistoryTempDirs(); } catch {}
+  }, 15_000);
+  deferredHousekeepingTimer.unref?.();
   initDesktopNotifications();
   // The bootstrap host got everything that existed when it was built; the control plane
   // only exists now, so this is where it (and the phone status behind it) reaches the
@@ -5337,6 +5344,9 @@ function startLifecycleHeartbeat(): void {
  * Warns while the user can still act when Windows is about to run out of commit.
  */
 function startCommitPressureAlarm(): void {
+  try {
+    cleanupStalePidTempFiles([path.join(StorageLocations.getRuntimeDir(), COMMIT_PRESSURE_STATE_FILE)]);
+  } catch {}
   const detail = (r: CommitReading) => ({
     chargeBytes: r.chargeBytes,
     limitBytes: r.limitBytes,
@@ -5381,10 +5391,7 @@ function publishCommitPressure(reading: CommitReading, alarmed: boolean): void {
   if (commitPressureWriteInFlight) return;
   commitPressureWriteInFlight = true;
   const file = path.join(StorageLocations.getRuntimeDir(), COMMIT_PRESSURE_STATE_FILE);
-  const tmp = `${file}.tmp-${process.pid}`;
-  fs.promises.writeFile(tmp, commitPressureStateBody(reading, alarmed, Date.now()))
-    .then(() => fs.promises.rename(tmp, file))
-    .catch(() => fs.promises.unlink(tmp).catch(() => {}))
+  void writeFileAtomicBestEffort(file, commitPressureStateBody(reading, alarmed, Date.now()))
     .finally(() => { commitPressureWriteInFlight = false; });
 }
 
@@ -5401,6 +5408,9 @@ let stopDiskPressureWatch: (() => void) | null = null;
  * hysteresis latch) and runs outside the sampling loop.
  */
 function startDiskPressureAlarm(): void {
+  try {
+    cleanupStalePidTempFiles([path.join(StorageLocations.getRuntimeDir(), DISK_PRESSURE_STATE_FILE)]);
+  } catch {}
   const dataRoot = StorageLocations.getDataRoot();
   const systemDrive = `${process.env.SystemDrive || 'C:'}\\`;
   const dirs = [dataRoot, path.dirname(path.resolve(dataRoot)), os.tmpdir(), ...(process.platform === 'win32' ? [systemDrive] : [])];
@@ -5438,10 +5448,7 @@ function publishDiskPressure(volumes: DiskVolumeReading[]): void {
   if (diskPressureWriteInFlight || volumes.length === 0) return;
   diskPressureWriteInFlight = true;
   const file = path.join(StorageLocations.getRuntimeDir(), DISK_PRESSURE_STATE_FILE);
-  const tmp = `${file}.tmp-${process.pid}`;
-  fs.promises.writeFile(tmp, diskPressureStateBody(Date.now(), volumes))
-    .then(() => fs.promises.rename(tmp, file))
-    .catch(() => fs.promises.unlink(tmp).catch(() => {}))
+  void writeFileAtomicBestEffort(file, diskPressureStateBody(Date.now(), volumes))
     .finally(() => { diskPressureWriteInFlight = false; });
 }
 
@@ -5487,6 +5494,10 @@ function shutdown(): Promise<void> {
       }
     });
     await step('history.persistSync', () => HistoryManager.getInstance().persistSync());
+    await step('housekeeping.cleanup', () => {
+      controlPlane?.artifacts.dispose();
+      cleanupStaleChromeHistoryTempDirs();
+    });
     await step('tabHost.flushAllSessions', async () => {
       await Promise.all(tabAuthorities.hosts().map((h) => h.flushAllSessions()));
     });
