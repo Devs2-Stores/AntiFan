@@ -65,6 +65,7 @@ export interface ControlPlaneRuntimeOptions {
   describeClosedTab?: (tabId: string) => ClosedTabInfo | undefined;
   releaseSessionTab?: (sessionId: string, tabId: string) => boolean;
   releaseSessionTabPool?: (sessionId: string) => boolean;
+  reapIdleBlankTabIfOrphan?: (tabId: string) => boolean;
   browserControlPort?: BrowserControlPort;
   /**
    * Canonical single TerminalManager owned by the composition root (src/main/index.ts).
@@ -209,7 +210,8 @@ export class ControlPlaneRuntime {
       options.dataRoot,
       () => true,
       options.releaseSessionTab,
-      options.releaseSessionTabPool
+      options.releaseSessionTabPool,
+      options.reapIdleBlankTabIfOrphan
     );
     this.files = new WorkspaceFilePort();
     this.capabilities = new CapabilityCatalogue({

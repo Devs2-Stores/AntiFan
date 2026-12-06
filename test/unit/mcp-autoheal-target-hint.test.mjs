@@ -214,7 +214,7 @@ test('unbound caller tabId + projectId are forwarded to pairing exchange, rebind
   assert.equal(start.terminalSessionId, undefined);
 });
 
-test('unbound caller projectId alone is forwarded and sends no tab target', async () => {
+test('unbound caller projectId alone is forwarded and skips startSession on tabs.list', async () => {
   const run = await runProxy({
     calls: [{ id: 2, name: 'anti.browser.tabs.list', args: { projectId: 'project-hint-2' } }],
   });
@@ -224,15 +224,13 @@ test('unbound caller projectId alone is forwarded and sends no tab target', asyn
   assert.equal(exchange.projectId, 'project-hint-2');
   assert.equal(exchange.declaredProjectId, 'project-hint-2');
   assert.equal(run.rebinds.length, 0);
-  const [start] = run.startSessions;
-  assert.equal(start.tabId, undefined);
-  assert.equal(start.declaredProjectId, 'project-hint-2');
+  assert.equal(run.startSessions.length, 0);
 });
 
 test('caller projectId becomes startSession.projectId when pairing assigned none', async () => {
   const run = await runProxy({
     bridge: { pairedProjectId: null },
-    calls: [{ id: 2, name: 'anti.browser.tabs.list', args: { projectId: 'project-hint-2b' } }],
+    calls: [{ id: 2, name: 'anti.browser.tabs.get', args: { projectId: 'project-hint-2b' } }],
   });
   ok(run.responses[2]);
   assert.equal(run.startSessions[0].projectId, 'project-hint-2b');

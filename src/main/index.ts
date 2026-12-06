@@ -4548,6 +4548,7 @@ async function createWindow(): Promise<void> {
       }
       return anyReleased;
     },
+    reapIdleBlankTabIfOrphan: (tabId) => (tabAuthorities.hostForTab(tabId)?.reapIdleBlankTabIfOrphan(tabId) ?? false),
     // A bound tab that provably belongs to another project than the attachment is refused with
     // POLICY_DENIED, so the runtime gates on the same measured affiliation the browser port uses.
     resolveTabAffiliation: measuredTabAffiliation,

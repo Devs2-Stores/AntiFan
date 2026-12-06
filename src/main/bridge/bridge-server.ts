@@ -352,6 +352,7 @@ export class BridgeServer {
   // an attachment whose every renewing connection is gone, and a WeakMap lets the id
   // die with the socket it names.
   private readonly socketConnectionIds: WeakMap<WebSocket, string> = new WeakMap();
+  private readonly sessionMintedBlankTabs: Map<string, Set<string>> = new Map();
   private tabHost: NativeTabHost;
   private closeAdmission?: PageCloseAdmission;
   private pairingQueueDir: string;
@@ -2739,6 +2740,7 @@ export class BridgeServer {
       ws.on('close', () => {
         this.clients.delete(ws);
         const connectionId = this.socketConnectionIds.get(ws);
+        const boundAttachmentId = this.socketAttachmentIds.get(ws);
         const registry = this.attachmentRegistry || this.controlPlaneRuntime?.runs?.attachments;
         if (connectionId && registry) {
           // The releasing half of connection-scoped renewal: an attachment whose every
@@ -2746,7 +2748,20 @@ export class BridgeServer {
           // forever — including owners whose renewals never carried a pid the
           // gone-owner sweep could check. Records another live socket still renews are
           // left alone inside `revokeForConnection`.
-          registry.revokeForConnection(connectionId).catch((err) => {
+          registry.revokeForConnection(connectionId).then(() => {
+            if (!boundAttachmentId) return;
+            const tracked = this.sessionMintedBlankTabs.get(boundAttachmentId);
+            if (!tracked || tracked.size === 0) return;
+            for (const tabId of tracked) {
+              try {
+                this.hostForRpcTab(tabId)?.reapIdleBlankTabIfOrphan?.(tabId);
+              } catch {}
+            }
+            const rec = registry.getRecord?.(boundAttachmentId);
+            if (!rec || rec.state === 'revoked' || rec.state === 'expired') {
+              this.sessionMintedBlankTabs.delete(boundAttachmentId);
+            }
+          }).catch((err) => {
             console.warn(`[antifan] connection ${connectionId} release failed:`, err);
           });
         }
@@ -3648,15 +3663,31 @@ export class BridgeServer {
             // scoped to the single freshly-minted attachment for subsequent dispatch.
             if (!this.socketBridgeTokens.has(ws)) {
               this.socketAttachmentIds.set(ws, res.launch.attachmentId);
+              let connectionId = this.socketConnectionIds.get(ws);
+              if (!connectionId) {
+                connectionId = `conn-${randomUUID()}`;
+                this.socketConnectionIds.set(ws, connectionId);
+              }
+              (this.attachmentRegistry || this.controlPlaneRuntime?.runs?.attachments)?.registerConnection?.(res.launch.attachmentId, connectionId);
             }
             // Record any tab minted by this session in the attachment's tab ledger so
             // the session can close its own bootstrap tab even after rebinding elsewhere.
-            if (mintedTabs.length > 0 && typeof this.capabilityTransport?.recordSessionCreatedTab === 'function') {
+            if (mintedTabs.length > 0) {
+              let tracked = this.sessionMintedBlankTabs.get(res.launch.attachmentId);
+              if (!tracked) {
+                tracked = new Set<string>();
+                this.sessionMintedBlankTabs.set(res.launch.attachmentId, tracked);
+              }
               for (const minted of mintedTabs) {
-                this.capabilityTransport.recordSessionCreatedTab(res.launch.attachmentId, minted.id, {
-                  projectId: res.launch.projectId,
-                  workspaceId: res.launch.workspaceId,
-                });
+                tracked.add(minted.id);
+              }
+              if (typeof this.capabilityTransport?.recordSessionCreatedTab === 'function') {
+                for (const minted of mintedTabs) {
+                  this.capabilityTransport.recordSessionCreatedTab(res.launch.attachmentId, minted.id, {
+                    projectId: res.launch.projectId,
+                    workspaceId: res.launch.workspaceId,
+                  });
+                }
               }
             }
             respond(true, {
@@ -3790,10 +3821,17 @@ export class BridgeServer {
             }
             // Clean up an unused automation-minted about:blank anchor tab as soon as the
             // session ends cleanly and no other live attachment/affinity/focus holds it.
-            if (endingBoundTabId) {
+            const mintedIds = this.sessionMintedBlankTabs.get(p.attachmentId);
+            this.sessionMintedBlankTabs.delete(p.attachmentId);
+            const reapTargets = new Set<string>();
+            if (endingBoundTabId) reapTargets.add(endingBoundTabId);
+            if (mintedIds) {
+              for (const mintedId of mintedIds) reapTargets.add(mintedId);
+            }
+            for (const targetId of reapTargets) {
               try {
-                const ownerHost = this.hostForRpcTab(endingBoundTabId);
-                ownerHost?.reapIdleBlankTabIfOrphan?.(endingBoundTabId);
+                const ownerHost = this.hostForRpcTab(targetId);
+                ownerHost?.reapIdleBlankTabIfOrphan?.(targetId);
               } catch {}
             }
             respond(true, res);

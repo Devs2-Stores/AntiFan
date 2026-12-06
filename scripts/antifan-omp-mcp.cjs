@@ -3126,11 +3126,13 @@ function takeAppRestartedAt() {
 }
 
 let healInFlight = null;
+let tabUpgradeInFlight = null;
 async function autohealSession(options = {}) {
   const forceRenewal = Boolean(options && options.forceRenewal);
   const skipReuse = Boolean(options && options.skipReuse);
   const tabId = nonEmptyString(options && options.tabId);
   const projectId = nonEmptyString(options && options.projectId);
+  const requireTab = Boolean(options && options.requireTab);
   if (healInFlight) {
     const existing = await healInFlight;
     if (!skipReuse && (!forceRenewal || (existing && existing.secret))) {
@@ -3139,7 +3141,7 @@ async function autohealSession(options = {}) {
       }
     }
   }
-  const run = autohealSessionOnce({ forceRenewal, skipReuse, tabId, projectId }).finally(() => {
+  const run = autohealSessionOnce({ forceRenewal, skipReuse, tabId, projectId, requireTab }).finally(() => {
     if (healInFlight === run) healInFlight = null;
   });
   healInFlight = run;
@@ -3218,10 +3220,300 @@ function parseAutohealRebindReceipt(resp, expectedTabId) {
   return { tabId: rawTabId, authorityRevision };
 }
 
+function parseWsRpcError(method, resp, fallbackCode = 'BRIDGE_RPC_ERROR') {
+  const dataObj = resp && resp.data && typeof resp.data === 'object' ? resp.data : null;
+  let parsedJsonErr = null;
+  if (resp && typeof resp.error === 'string' && resp.error.trim().startsWith('{')) {
+    try { parsedJsonErr = JSON.parse(resp.error); } catch {}
+  }
+  const rawMessage =
+    (typeof dataObj?.message === 'string' && dataObj.message) ||
+    (typeof parsedJsonErr?.message === 'string' && parsedJsonErr.message) ||
+    (typeof resp?.error === 'string' && resp.error) ||
+    `${method} failed`;
+  const codeMatch = typeof rawMessage === 'string' ? rawMessage.match(/^([A-Z][A-Z0-9_]+):\s*/) : null;
+  const code =
+    (typeof dataObj?.code === 'string' && dataObj.code) ||
+    (typeof parsedJsonErr?.code === 'string' && parsedJsonErr.code) ||
+    (codeMatch && codeMatch[1]) ||
+    fallbackCode;
+  const details = dataObj?.details ?? parsedJsonErr?.details;
+  const payload = { code, message: rawMessage, ...(details !== undefined ? { details } : {}) };
+  return transportError(code, JSON.stringify(payload), details);
+}
+
+function wsRpcRaw(ws, method, params, timeoutMs = 5000) {
+  return new Promise((resolve, reject) => {
+    if (!ws || ws.readyState !== WS_OPEN) {
+      reject(transportError('CONNECTION_CLOSED', JSON.stringify({
+        code: 'CONNECTION_CLOSED',
+        message: `WebSocket is not open for ${method}`,
+      })));
+      return;
+    }
+    const id = `rpc-${crypto.randomUUID()}`;
+    let settled = false;
+    function cleanup() {
+      clearTimeout(timer);
+      ws.removeListener('message', onMsg);
+      ws.removeListener('close', onClose);
+      ws.removeListener('error', onError);
+    }
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const timeoutErr = transportError('CONNECTION_TIMEOUT', JSON.stringify({
+        code: 'CONNECTION_TIMEOUT',
+        message: `${method} timeout`,
+      }));
+      timeoutErr.transientTimeout = true;
+      reject(timeoutErr);
+    }, timeoutMs);
+    function onClose(code, reason) {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(transportError('CONNECTION_CLOSED', JSON.stringify({
+        code: 'CONNECTION_CLOSED',
+        message: `WebSocket closed (${code}) waiting for ${method}: ${reason || ''}`,
+      }), { closeCode: code }));
+    }
+    function onError(err) {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err instanceof Error ? err : new Error(String(err)));
+    }
+    function onMsg(raw) {
+      let resp;
+      try { resp = JSON.parse(raw.toString()); } catch { return; }
+      if (!resp || resp.id !== id) return;
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (resp.success === true) {
+        resolve(resp);
+      } else {
+        reject(parseWsRpcError(method, resp));
+      }
+    }
+    ws.on('message', onMsg);
+    ws.once('close', onClose);
+    ws.once('error', onError);
+    try {
+      ws.send(JSON.stringify({ id, method, params }));
+    } catch (err) {
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(err);
+      }
+    }
+  });
+}
+
+async function tryRebindScopedTabOnSocket(ws, sessionCtx, boundEnvTabId) {
+  if (!ws || ws.readyState !== WS_OPEN || !sessionCtx?.attachmentId || !sessionCtx?.secret) return null;
+  try {
+    const listResp = await wsRpcRaw(ws, 'antifan.capability.dispatch', {
+      name: 'browser.list-tabs',
+      attachmentId: sessionCtx.attachmentId,
+      attachmentSecret: sessionCtx.secret,
+      authorityRevision: sessionCtx.authorityRevision,
+      params: {},
+    }, 3000);
+    const rawList = listResp?.data?.data ?? listResp?.data;
+    const tabResult = Array.isArray(rawList) ? rawList : [];
+    const candidateTabId = selectAutohealScopedTab(tabResult, boundEnvTabId) || boundEnvTabId;
+    if (!candidateTabId) return null;
+    const rebindResp = await wsRpcRaw(ws, 'antifan.capability.dispatch', {
+      name: 'browser.rebind-target',
+      attachmentId: sessionCtx.attachmentId,
+      attachmentSecret: sessionCtx.secret,
+      authorityRevision: sessionCtx.authorityRevision,
+      params: { tabId: candidateTabId },
+    }, 3000);
+    return parseAutohealRebindReceipt(rebindResp, candidateTabId);
+  } catch {
+    return null;
+  }
+}
+
+function buildStartSessionParams({ pairedExchange, hintTabId, hintProjectId }) {
+  const rawTerminalId = resolveTerminalSessionId();
+  const rawGeneration = process.env.ANTIFAN_TERMINAL_AFFINITY_GENERATION || process.env.ANTIFAN_TERMINAL_GENERATION;
+  const grantInfo = resolveSessionGrantInfo();
+  const declared = readDeclaredIdentityFromEnv();
+  const allowedCaps = resolveAllowedCapabilities();
+  const forbiddenCaps = resolveForbiddenCapabilities();
+  const effectiveHintTabId = !rawTerminalId ? nonEmptyString(hintTabId) : undefined;
+  const effectiveHintProjectId = !rawTerminalId ? nonEmptyString(hintProjectId) : undefined;
+  const startParams = {
+    backendId: 'cli',
+    grant: grantInfo.grant,
+    grantExplicit: grantInfo.explicit,
+    defaultImplicitGrantWarn: grantInfo.defaultImplicitGrantWarn,
+    cwd: process.cwd(),
+    tabId: nonEmptyString(process.env.ANTIFAN_BOUND_TAB_ID) || effectiveHintTabId || undefined,
+    attachmentId: pairedExchange?.attachmentId || undefined,
+    projectId: declared.declaredProjectId || pairedExchange?.projectId || effectiveHintProjectId || undefined,
+    workspaceId: declared.declaredWorkspaceId || pairedExchange?.workspaceId || undefined,
+    declaredProjectId: declared.declaredProjectId || effectiveHintProjectId || undefined,
+    declaredWorkspaceId: declared.declaredWorkspaceId,
+    declaredShopId: declared.declaredShopId || pairedExchange?.shopId || undefined,
+    declaredEnvironment: declared.declaredEnvironment,
+    actor: declared.actor,
+    terminalSessionId: rawTerminalId,
+    terminalGeneration: rawGeneration ? String(rawGeneration).trim() : undefined,
+  };
+  if (allowedCaps && allowedCaps.length > 0) {
+    startParams.allowedCapabilityNames = allowedCaps;
+  }
+  if (forbiddenCaps && forbiddenCaps.length > 0) {
+    startParams.forbiddenCapabilityNames = forbiddenCaps;
+  }
+  return startParams;
+}
+
+function applySessionBootstrap(session, candidate, pairedExchange, opts = {}) {
+  const resolvedTabId = nonEmptyString(session?.tabId);
+  const homeTerminalId = resolveAttachmentHomeTerminal(session) || resolveAttachmentHomeTerminal(pairedExchange);
+  const ownerPid = resolveOwnerPid(undefined) ?? (typeof session?.ownerPid === 'number' ? session.ownerPid : undefined);
+  dynamicBootstrap = {
+    port: candidate.port,
+    host: candidate.host,
+    secret: session.secret,
+    attachmentId: session.attachmentId,
+    authorityRevision: session.authorityRevision,
+    runId: session.runId,
+    attemptId: session.attemptId,
+    projectId: session.projectId,
+    workspaceId: session.workspaceId,
+    ...(resolvedTabId ? { tabId: resolvedTabId } : {}),
+    token: candidate.token || session.secret,
+    sessionStarted: Boolean(opts.sessionStarted),
+    tabProvisionDeferred: Boolean(opts.tabProvisionDeferred && !resolvedTabId),
+    ...((session.shopId || pairedExchange?.shopId) ? { shopId: session.shopId || pairedExchange?.shopId } : {}),
+    ...((session.environment || pairedExchange?.environment) ? { environment: session.environment || pairedExchange?.environment } : {}),
+    ...((session.grant || pairedExchange?.grant) ? { grant: session.grant || pairedExchange?.grant } : {}),
+    ...(homeTerminalId ? { homeTerminalId } : {}),
+    // A pairing-minted session carries no declared owner (startSession answers
+    // `runtimePid` — the bridge's own pid, which must never be bound as owner), so
+    // resolve here: env declaration first, then the spawning agent client pid.
+    // Heartbeats read `bootstrap.ownerPid` verbatim; a missing one persists a
+    // binding nothing can reclaim.
+    ...(ownerPid !== undefined ? { ownerPid } : {}),
+  };
+  currentAuthorityRevision = session.authorityRevision;
+
+  // The healed endpoint may be a different instance than the one this session
+  // was pinned to: say so, and rebind to the tab that instance actually gave us
+  // (the previously bound tab does not exist there).
+  const rawPinnedPid = parseInt(process.env.ANTIFAN_BRIDGE_PID || '', 10);
+  const pinnedPid = Number.isInteger(rawPinnedPid) && rawPinnedPid > 0 ? rawPinnedPid : null;
+  const answeredPid = typeof session.runtimePid === 'number' && Number.isInteger(session.runtimePid) && session.runtimePid > 0
+    ? session.runtimePid
+    : null;
+  if (pinnedPid !== null && answeredPid !== pinnedPid) {
+    process.stderr.write(`[AntiFan Autoheal] FOREIGN_INSTANCE_ATTACH: pinned pid ${pinnedPid} did not answer; attached to ${candidate.host}:${candidate.port} (pid ${answeredPid === null ? 'unknown' : answeredPid})\n`);
+  }
+  // Through the owner, not the env alone: `resolveBoundTabId` reads the
+  // observed override first, so writing only the env would leave an override
+  // recorded by an earlier switch/rebind/open naming a tab on the instance we
+  // just failed over from, and every omitted-tabId call would ride it.
+  // For tabless pairing sessions we must NOT call recordBoundTab(undefined), because
+  // that deletes a caller-supplied ANTIFAN_BOUND_TAB_ID; only clear stale overrides.
+  if (resolvedTabId) {
+    recordBoundTab(resolvedTabId);
+  } else if (!nonEmptyString(process.env.ANTIFAN_BOUND_TAB_ID)) {
+    boundTabOverride = null;
+  }
+  return dynamicBootstrap;
+}
+
+async function provisionTabOnLiveSocket(ws, currentBoot, options = {}) {
+  const hintTabId = nonEmptyString(options && options.hintTabId);
+  const hintProjectId = nonEmptyString(options && options.hintProjectId);
+  const boundEnvTabId = nonEmptyString(process.env.ANTIFAN_BOUND_TAB_ID) || (!resolveTerminalSessionId() ? hintTabId : undefined);
+  const receipt = await tryRebindScopedTabOnSocket(ws, currentBoot, boundEnvTabId);
+  if (receipt) {
+    const nextBoot = {
+      ...currentBoot,
+      authorityRevision: receipt.authorityRevision,
+      tabId: receipt.tabId,
+      tabProvisionDeferred: false,
+    };
+    dynamicBootstrap = nextBoot;
+    currentAuthorityRevision = receipt.authorityRevision;
+    persistAuthorityRevision(receipt.authorityRevision);
+    recordBoundTab(receipt.tabId);
+    return nextBoot;
+  }
+  const startResp = await wsRpcRaw(
+    ws,
+    'antifan.cli.startSession',
+    buildStartSessionParams({ pairedExchange: currentBoot, hintTabId, hintProjectId }),
+    5000
+  );
+  const session = startResp?.data;
+  if (!session || !session.attachmentId || !session.secret || !session.authorityRevision || !session.tabId) {
+    const missing = [
+      !session?.attachmentId && 'attachmentId',
+      !session?.secret && 'secret',
+      !session?.authorityRevision && 'authorityRevision',
+      !session?.tabId && 'tabId',
+    ].filter(Boolean).join(', ');
+    const err = new Error(`BOOTSTRAP_INVALID: Bridge startSession response missing mandatory fields (${missing})`);
+    err.code = 'BOOTSTRAP_INVALID';
+    throw err;
+  }
+  const nextBoot = applySessionBootstrap(
+    session,
+    { port: currentBoot.port, host: currentBoot.host, token: currentBoot.token || session.secret },
+    currentBoot,
+    { sessionStarted: true, tabProvisionDeferred: false }
+  );
+  if (heartbeatTimer === null || nextBoot.attachmentId !== currentBoot.attachmentId || nextBoot.secret !== currentBoot.secret) {
+    stopHeartbeat();
+    startHeartbeat(nextBoot);
+  }
+  return nextBoot;
+}
+
+async function ensureBoundTabOnLiveSession(currentBoot, hint = {}) {
+  if (tabUpgradeInFlight) {
+    return tabUpgradeInFlight;
+  }
+  const run = (async () => {
+    const currentResolved = resolveBoundTabId((getBootstrap() || currentBoot)?.tabId);
+    if (currentResolved) {
+      return getBootstrap() || currentBoot;
+    }
+    const ws = await ensureDispatchSocket(currentBoot);
+    const latestBoot = getBootstrap() || currentBoot;
+    if (resolveBoundTabId(latestBoot?.tabId)) {
+      return latestBoot;
+    }
+    return provisionTabOnLiveSocket(ws, latestBoot, {
+      hintTabId: hint?.tabId,
+      hintProjectId: hint?.projectId,
+    });
+  })().finally(() => {
+    if (tabUpgradeInFlight === run) tabUpgradeInFlight = null;
+  });
+  tabUpgradeInFlight = run;
+  return run;
+}
+
 async function autohealPass(options = {}) {
   const skipReuse = Boolean(options && options.skipReuse);
   const hintTabId = nonEmptyString(options && options.tabId);
   const hintProjectId = nonEmptyString(options && options.projectId);
+  const requireTab = Boolean(options && options.requireTab);
+  const envBoundTabId = nonEmptyString(process.env.ANTIFAN_BOUND_TAB_ID);
+  const effectiveHintTabId = !resolveTerminalSessionId() ? hintTabId : undefined;
+  const mustProvisionTab = requireTab || Boolean(envBoundTabId) || Boolean(effectiveHintTabId);
   const candidates = resolveFailoverCandidates();
   lastAutohealFailures = [];
   autohealRun += 1;
@@ -3237,12 +3529,16 @@ async function autohealPass(options = {}) {
   let failedCandidates = 0;
   let refusedCandidates = 0;
   for (const candidate of candidates) {
+    let ws = null;
     try {
       // Reuse first: a client that already holds live authority never needs a pairing code, so a
       // restart only costs a re-pair for the clients whose attachment was actually invalidated.
       const reused = skipReuse ? null : await tryReuseLiveAttachment(candidate);
       if (reused) {
         noteBridgeStart(candidate);
+        if (mustProvisionTab && reused.tabProvisionDeferred === true && !resolveBoundTabId(reused.tabId) && dispatchWs && dispatchWs.readyState === WS_OPEN) {
+          return await provisionTabOnLiveSocket(dispatchWs, reused, { hintTabId, hintProjectId });
+        }
         return reused;
       }
 
@@ -3284,7 +3580,7 @@ async function autohealPass(options = {}) {
         headers['Authorization'] = `Bearer ${authSecret}`;
         headers['x-antifan-attachment-secret'] = authSecret;
       }
-      const ws = new (getWebSocket())(wsUrl, { headers });
+      ws = new (getWebSocket())(wsUrl, { headers });
 
       await new Promise((resolve, reject) => {
         let settled = false;
@@ -3319,221 +3615,65 @@ async function autohealPass(options = {}) {
         });
       });
 
+      const needsTabForPairing = mustProvisionTab || Boolean(pairedExchange?.recoveredStaleAnchor);
       let session = null;
+      let sessionStarted = false;
       if (pairedExchange && pairedExchange.secret && pairedExchange.attachmentId && !pairedExchange.recoveredStaleAnchor) {
-        const boundEnvTabId = nonEmptyString(process.env.ANTIFAN_BOUND_TAB_ID) || (!resolveTerminalSessionId() ? hintTabId : undefined);
-        let resolvedTabId;
-        try {
-          const tabListId = 'tabs-' + crypto.randomUUID();
-          const tabResult = await new Promise((resolve) => {
-            const timer = setTimeout(() => {
-              ws.removeListener('message', onMsg);
-              resolve(null);
-            }, 3000);
-            const onMsg = (raw) => {
-              try {
-                const resp = JSON.parse(raw.toString());
-                if (resp && resp.id === tabListId) {
-                  clearTimeout(timer);
-                  ws.removeListener('message', onMsg);
-                  if (resp.success !== true) {
-                    resolve([]);
-                    return;
-                  }
-                  const list = resp.data?.data ?? resp.data;
-                  resolve(Array.isArray(list) ? list : []);
-                }
-              } catch {}
-            };
-            ws.on('message', onMsg);
-            ws.send(JSON.stringify({
-              id: tabListId,
-              method: 'antifan.capability.dispatch',
-              params: {
-                name: 'browser.list-tabs',
-                attachmentId: pairedExchange.attachmentId,
-                attachmentSecret: pairedExchange.secret,
-                authorityRevision: pairedExchange.authorityRevision,
-                params: {},
-              },
-            }));
-          });
-          const candidateTabId = selectAutohealScopedTab(tabResult, boundEnvTabId) || boundEnvTabId;
-          if (candidateTabId) {
-            const rebindId = 'rebind-' + crypto.randomUUID();
-            const rebindResp = await new Promise((resolve) => {
-              const timer = setTimeout(() => {
-                ws.removeListener('message', onMsg);
-                resolve(null);
-              }, 3000);
-              const onMsg = (raw) => {
-                try {
-                  const resp = JSON.parse(raw.toString());
-                  if (resp && resp.id === rebindId) {
-                    clearTimeout(timer);
-                    ws.removeListener('message', onMsg);
-                    resolve(resp);
-                  }
-                } catch {}
-              };
-              ws.on('message', onMsg);
-              ws.send(JSON.stringify({
-                id: rebindId,
-                method: 'antifan.capability.dispatch',
-                params: {
-                  name: 'browser.rebind-target',
-                  attachmentId: pairedExchange.attachmentId,
-                  attachmentSecret: pairedExchange.secret,
-                  authorityRevision: pairedExchange.authorityRevision,
-                  params: { tabId: candidateTabId },
-                },
-              }));
-            });
-            const receipt = parseAutohealRebindReceipt(rebindResp, candidateTabId);
-            if (receipt) {
-              pairedExchange.authorityRevision = receipt.authorityRevision;
-              resolvedTabId = receipt.tabId;
-            }
+        const pairedHomeTerminalId = resolveAttachmentHomeTerminal(pairedExchange);
+        const buildPairingSession = (resolvedTabId, authorityRevision) => ({
+          attachmentId: pairedExchange.attachmentId,
+          secret: pairedExchange.secret,
+          authorityRevision: authorityRevision ?? pairedExchange.authorityRevision,
+          ...(resolvedTabId ? { tabId: resolvedTabId } : {}),
+          runId: pairedExchange.runId,
+          attemptId: pairedExchange.attemptId,
+          projectId: pairedExchange.projectId,
+          workspaceId: pairedExchange.workspaceId,
+          ...(pairedExchange.shopId ? { shopId: pairedExchange.shopId } : {}),
+          ...(pairedExchange.environment ? { environment: pairedExchange.environment } : {}),
+          ...(pairedExchange.grant ? { grant: pairedExchange.grant } : {}),
+          ...(pairedHomeTerminalId ? { homeTerminalId: pairedHomeTerminalId } : {}),
+        });
+        if (!needsTabForPairing) {
+          session = buildPairingSession(undefined, pairedExchange.authorityRevision);
+        } else {
+          const boundEnvTabId = envBoundTabId || effectiveHintTabId;
+          const receipt = await tryRebindScopedTabOnSocket(ws, pairedExchange, boundEnvTabId);
+          if (receipt) {
+            pairedExchange.authorityRevision = receipt.authorityRevision;
+            session = buildPairingSession(receipt.tabId, receipt.authorityRevision);
           }
-        } catch {}
-        if (resolvedTabId) {
-          const pairedHomeTerminalId = resolveAttachmentHomeTerminal(pairedExchange);
-          session = {
-            attachmentId: pairedExchange.attachmentId,
-            secret: pairedExchange.secret,
-            authorityRevision: pairedExchange.authorityRevision,
-            tabId: resolvedTabId,
-            runId: pairedExchange.runId,
-            attemptId: pairedExchange.attemptId,
-            projectId: pairedExchange.projectId,
-            workspaceId: pairedExchange.workspaceId,
-            ...(pairedExchange.shopId ? { shopId: pairedExchange.shopId } : {}),
-            ...(pairedExchange.environment ? { environment: pairedExchange.environment } : {}),
-            ...(pairedExchange.grant ? { grant: pairedExchange.grant } : {}),
-            ...(pairedHomeTerminalId ? { homeTerminalId: pairedHomeTerminalId } : {}),
-          };
         }
-        // No real tabId resolved (unbound pairing attachment, empty list-tabs):
-        // fall through to startSession, which is self-scoped to this attachment
-        // and provisions the dedicated agent tab. 'default-tab' was a phantom
-        // id that passed validation and left the session permanently unbound.
+        // Only fall through to startSession when a tab is genuinely needed and no affiliated
+        // tab resolved, or when recovery needs a fresh tab after a bridge restart.
       }
       if (!session) {
-        const startId = 'autoheal-' + crypto.randomUUID();
-        session = await new Promise((resolve, reject) => {
-          const timer = setTimeout(() => {
-            ws.removeListener('message', onMsg);
-            reject(new Error('startSession timeout'));
-          }, 5000);
-          const onMsg = (raw) => {
-            try {
-              const resp = JSON.parse(raw.toString());
-              if (resp && resp.id === startId) {
-                clearTimeout(timer);
-                ws.removeListener('message', onMsg);
-                if (resp.success && resp.data) {
-                  resolve(resp.data);
-                } else {
-                  reject(new Error(resp.error || 'startSession failed'));
-                }
-              }
-            } catch {}
-          };
-          ws.on('message', onMsg);
-          const rawTerminalId = resolveTerminalSessionId();
-          const rawGeneration = process.env.ANTIFAN_TERMINAL_AFFINITY_GENERATION || process.env.ANTIFAN_TERMINAL_GENERATION;
-          const grantInfo = resolveSessionGrantInfo();
-          const targetGrant = grantInfo.grant;
-          const declared = readDeclaredIdentityFromEnv();
-          const allowedCaps = resolveAllowedCapabilities();
-          const forbiddenCaps = resolveForbiddenCapabilities();
-          const effectiveHintTabId = !rawTerminalId ? hintTabId : undefined;
-          const effectiveHintProjectId = !rawTerminalId ? hintProjectId : undefined;
-          const startParams = {
-            backendId: 'cli',
-            grant: targetGrant,
-            grantExplicit: grantInfo.explicit,
-            defaultImplicitGrantWarn: grantInfo.defaultImplicitGrantWarn,
-            cwd: process.cwd(),
-            tabId: nonEmptyString(process.env.ANTIFAN_BOUND_TAB_ID) || effectiveHintTabId || undefined,
-            attachmentId: pairedExchange?.attachmentId || undefined,
-            projectId: declared.declaredProjectId || pairedExchange?.projectId || effectiveHintProjectId || undefined,
-            workspaceId: declared.declaredWorkspaceId || pairedExchange?.workspaceId || undefined,
-            declaredProjectId: declared.declaredProjectId || effectiveHintProjectId || undefined,
-            declaredWorkspaceId: declared.declaredWorkspaceId,
-            declaredShopId: declared.declaredShopId || pairedExchange?.shopId || undefined,
-            declaredEnvironment: declared.declaredEnvironment,
-            actor: declared.actor,
-            terminalSessionId: rawTerminalId,
-            terminalGeneration: rawGeneration ? String(rawGeneration).trim() : undefined,
-          };
-          if (allowedCaps && allowedCaps.length > 0) {
-            startParams.allowedCapabilityNames = allowedCaps;
-          }
-          if (forbiddenCaps && forbiddenCaps.length > 0) {
-            startParams.forbiddenCapabilityNames = forbiddenCaps;
-          }
-          ws.send(JSON.stringify({
-            id: startId,
-            method: 'antifan.cli.startSession',
-            params: startParams,
-          }));
-        });
+        const startResp = await wsRpcRaw(
+          ws,
+          'antifan.cli.startSession',
+          buildStartSessionParams({ pairedExchange, hintTabId, hintProjectId }),
+          5000
+        );
+        session = startResp?.data;
+        sessionStarted = true;
       }
-      if (!session || !session.attachmentId || !session.secret || !session.authorityRevision || !session.tabId) {
+      const tabRequiredNow = needsTabForPairing || sessionStarted;
+      if (!session || !session.attachmentId || !session.secret || !session.authorityRevision || (tabRequiredNow && !session.tabId)) {
         const missing = [
           !session?.attachmentId && 'attachmentId',
           !session?.secret && 'secret',
           !session?.authorityRevision && 'authorityRevision',
-          !session?.tabId && 'tabId',
+          tabRequiredNow && !session?.tabId && 'tabId',
         ].filter(Boolean).join(', ');
         const err = new Error(`BOOTSTRAP_INVALID: Bridge startSession response missing mandatory fields (${missing})`);
         err.code = 'BOOTSTRAP_INVALID';
         throw err;
       }
 
-      const homeTerminalId = resolveAttachmentHomeTerminal(session) || resolveAttachmentHomeTerminal(pairedExchange);
-      dynamicBootstrap = {
-        port: candidate.port,
-        host: candidate.host,
-        secret: session.secret,
-        attachmentId: session.attachmentId,
-        authorityRevision: session.authorityRevision,
-        runId: session.runId,
-        attemptId: session.attemptId,
-        projectId: session.projectId,
-        workspaceId: session.workspaceId,
-        tabId: session.tabId,
-        token: candidate.token || session.secret,
-        ...((session.shopId || pairedExchange?.shopId) ? { shopId: session.shopId || pairedExchange?.shopId } : {}),
-        ...((session.environment || pairedExchange?.environment) ? { environment: session.environment || pairedExchange?.environment } : {}),
-        ...((session.grant || pairedExchange?.grant) ? { grant: session.grant || pairedExchange?.grant } : {}),
-        ...(homeTerminalId ? { homeTerminalId } : {}),
-        // A pairing-minted session carries no declared owner (startSession answers
-        // `runtimePid` — the bridge's own pid, which must never be bound as owner), so
-        // resolve here: env declaration first, then the spawning agent client pid.
-        // Heartbeats read `bootstrap.ownerPid` verbatim; a missing one persists a
-        // binding nothing can reclaim.
-        ownerPid: resolveOwnerPid(undefined),
-      };
-      currentAuthorityRevision = session.authorityRevision;
-
-      // The healed endpoint may be a different instance than the one this session
-      // was pinned to: say so, and rebind to the tab that instance actually gave us
-      // (the previously bound tab does not exist there).
-      const rawPinnedPid = parseInt(process.env.ANTIFAN_BRIDGE_PID || '', 10);
-      const pinnedPid = Number.isInteger(rawPinnedPid) && rawPinnedPid > 0 ? rawPinnedPid : null;
-      const answeredPid = typeof session.runtimePid === 'number' && Number.isInteger(session.runtimePid) && session.runtimePid > 0
-        ? session.runtimePid
-        : null;
-      if (pinnedPid !== null && answeredPid !== pinnedPid) {
-        process.stderr.write(`[AntiFan Autoheal] FOREIGN_INSTANCE_ATTACH: pinned pid ${pinnedPid} did not answer; attached to ${candidate.host}:${candidate.port} (pid ${answeredPid === null ? 'unknown' : answeredPid})\n`);
-      }
-      // Through the owner, not the env alone: `resolveBoundTabId` reads the
-      // observed override first, so writing only the env would leave an override
-      // recorded by an earlier switch/rebind/open naming a tab on the instance we
-      // just failed over from, and every omitted-tabId call would ride it.
-      recordBoundTab(session.tabId);
+      applySessionBootstrap(session, candidate, pairedExchange, {
+        sessionStarted,
+        tabProvisionDeferred: !needsTabForPairing && !sessionStarted && !nonEmptyString(session?.tabId),
+      });
 
       // Wire the dispatch socket before the heartbeat so no recovery path can
       // observe an unbound dispatcher while the binding is being rebound.
@@ -3545,11 +3685,23 @@ async function autohealPass(options = {}) {
       noteBridgeStart(candidate);
       return dynamicBootstrap;
     } catch (err) {
+      if (ws && ws !== dispatchWs) {
+        try { ws.close(); } catch {}
+      }
       failedCandidates += 1;
       if (isNothingListening(err)) refusedCandidates += 1;
       const candidateCause = `${candidate.host}:${candidate.port} connect failed (${err.message})`;
       rememberAutohealFailure(candidateCause);
       deferAutohealReport('CONNECT_FAILED', candidateCause, `[AntiFan Autoheal] Candidate ${candidate.host}:${candidate.port} failed: ${err.message}\n`);
+      const refusalCode = definitiveRefusalCode(err);
+      if (refusalCode && !lastDefinitiveRefusal) {
+        lastDefinitiveRefusal = {
+          code: refusalCode,
+          message: pairingFailureParts(err).msg,
+          details: (err && (err.details ?? err.data)) || undefined,
+          run: autohealRun,
+        };
+      }
       // A definitive refusal is this bridge's verdict about THIS client (scope, project, policy).
       // Trying the next candidate would hand the terminal to another instance's bridge, which is
       // an authority leak, not a recovery; only availability failures fall through.
@@ -3579,7 +3731,7 @@ async function autohealPass(options = {}) {
   return null;
 }
 
-async function ensureDispatchSocket(bootstrap) {
+async function ensureDispatchSocket(bootstrap, healOptions) {
   if (require.main === module && !backgroundServicesStarted) {
     startBackgroundServices();
   }
@@ -3647,7 +3799,7 @@ async function ensureDispatchSocket(bootstrap) {
       }
     }
 
-    const healed = await autohealSession();
+    const healed = await autohealSession(healOptions || { requireTab: false });
     if (healed && dispatchWs && dispatchWs.readyState === WS_OPEN) {
       return dispatchWs;
     }
@@ -4364,10 +4516,21 @@ async function invokeResolved(method, params = {}, callerRequestId, meta) {
     ).catch(() => {});
     return coreAttemptPromise;
   }
+  const ambientTargetField = ambientTargetFieldFor(method);
+  const rawParamTarget = ambientTargetField ? nonEmptyString(params?.[ambientTargetField]) : undefined;
+  const callerSuppliedConcreteTarget = Boolean(
+    ambientTargetField &&
+    rawParamTarget &&
+    !(ambientTargetField === 'tabId' && rawParamTarget.toLowerCase() === 'auto')
+  );
+  const callRequiresTab = Boolean(
+    ambientTargetField && (!callerSuppliedConcreteTarget || Boolean(resolveTerminalSessionId()))
+  );
   const rawParamTabId = nonEmptyString(params?.tabId);
   const callAutohealHint = {
     tabId: rawParamTabId && rawParamTabId.toLowerCase() !== 'auto' ? rawParamTabId : undefined,
     projectId: nonEmptyString(params?.projectId),
+    requireTab: callRequiresTab,
   };
   let bootstrap = getBootstrap();
   if (!bootstrap || !bootstrap.secret) {
@@ -4391,6 +4554,9 @@ async function invokeResolved(method, params = {}, callerRequestId, meta) {
       applyRetryHints(contextFailure, restartHints || {});
       throw contextFailure;
     }
+  }
+  if (callRequiresTab && bootstrap.tabProvisionDeferred === true && !resolveBoundTabId(bootstrap.tabId)) {
+    bootstrap = await ensureBoundTabOnLiveSession(bootstrap, callAutohealHint);
   }
 
   const mapped = CAPABILITY_MAP[method] || method;
@@ -4422,7 +4588,6 @@ async function invokeResolved(method, params = {}, callerRequestId, meta) {
   // naming the tab to act on — anti.verification.list's tabId filter — declares
   // no ambient field, so an omitted value stays omitted and the call is
   // dispatched unscoped.
-  const ambientTargetField = ambientTargetFieldFor(method);
   const ambientTargetSuppliedByCaller = Boolean(ambientTargetField && effectiveParams[ambientTargetField]);
   if (ambientTargetField && !effectiveParams[ambientTargetField] && boundTabId) {
     effectiveParams[ambientTargetField] = boundTabId;
@@ -4445,7 +4610,7 @@ async function invokeResolved(method, params = {}, callerRequestId, meta) {
   const sendDispatch = async (currentBoot) => {
     let ws;
     try {
-      ws = await ensureDispatchSocket(currentBoot);
+      ws = await ensureDispatchSocket(currentBoot, callAutohealHint);
     } catch (err) {
       // This rejection object may be shared by every invoke awaiting the same
       // dispatchConnecting — stamp a copy, never mutate the shared error, so
@@ -4458,7 +4623,10 @@ async function invokeResolved(method, params = {}, callerRequestId, meta) {
     // the healed authority while `currentBoot` still names the stale one. Sign the
     // envelope with the live bootstrap or the dispatch carries a dead secret.
     const liveBoot = getBootstrap();
-    const boot = liveBoot && liveBoot.secret ? liveBoot : currentBoot;
+    let boot = liveBoot && liveBoot.secret ? liveBoot : currentBoot;
+    if (callRequiresTab && boot.tabProvisionDeferred === true && !resolveBoundTabId(boot.tabId)) {
+      boot = await ensureBoundTabOnLiveSession(boot, callAutohealHint);
+    }
     if (everTransmitted && boot.attachmentId !== lastTransmittedAttachmentId && !isReplaySafeAcrossAttachment(method, mapped)) {
       throw transportError('EXECUTION_UNCERTAIN', JSON.stringify({
         code: 'EXECUTION_UNCERTAIN',
@@ -4466,7 +4634,8 @@ async function invokeResolved(method, params = {}, callerRequestId, meta) {
         details: { method: mapped, idempotencyKey: identity.idempotencyKey },
       }));
     }
-    if (!everTransmitted && boot.attachmentId !== currentBoot.attachmentId && ambientTargetField && !ambientTargetSuppliedByCaller) {
+    const gainedDeferredTab = Boolean(currentBoot.tabProvisionDeferred && !boot.tabProvisionDeferred && !injectedAmbientTabId);
+    if (!everTransmitted && (boot.attachmentId !== currentBoot.attachmentId || gainedDeferredTab) && ambientTargetField && !ambientTargetSuppliedByCaller) {
       const target = resolveBoundTabId(boot.tabId);
       if (target) effectiveParams[ambientTargetField] = target;
       else delete effectiveParams[ambientTargetField];
@@ -4502,11 +4671,19 @@ async function invokeResolved(method, params = {}, callerRequestId, meta) {
             typeof targetTabId === 'string' && targetTabId.length > 0
           ) {
             recordBoundTab(targetTabId);
+            if (dynamicBootstrap) {
+              dynamicBootstrap.tabId = targetTabId;
+              dynamicBootstrap.tabProvisionDeferred = false;
+            }
           } else if (mapped === 'browser.open-tab' && data && typeof data === 'object' && typeof data.tabId === 'string' && effectiveParams.bind !== false) {
             // The session adopts the tab it opens, so the new tab becomes the target an
             // omitted-tabId call rides - the same rotation the authority performs. `bind:false`
             // opens the tab without that hand-over, so the default must stay where it was.
             recordBoundTab(data.tabId);
+            if (dynamicBootstrap) {
+              dynamicBootstrap.tabId = data.tabId;
+              dynamicBootstrap.tabProvisionDeferred = false;
+            }
           } else if (mapped === 'browser.close-tab' && data && typeof data === 'object' && data.closed === true) {
             // Closing a tab moves the session when the closed tab was the one the client
             // was defaulting to: the port hands back the replacement it adopted
@@ -4521,6 +4698,11 @@ async function invokeResolved(method, params = {}, callerRequestId, meta) {
             const closedTabId = typeof data.tabId === 'string' ? data.tabId : '';
             if (closedTabId && closedTabId === resolveBoundTabId(boot.tabId)) {
               recordBoundTab(data.failoverTabId);
+              if (dynamicBootstrap) {
+                const nextFailover = nonEmptyString(data.failoverTabId);
+                if (nextFailover) dynamicBootstrap.tabId = nextFailover;
+                else delete dynamicBootstrap.tabId;
+              }
             }
           }
           if (resolveMeta && resolveMeta.bindingChanged && invokeMeta) invokeMeta.bindingChanged = resolveMeta.bindingChanged;
@@ -5778,7 +5960,7 @@ if (require.main === module) {
   // keep the lazy path because their process may outlive many projects.
   if (!bootstrap && process.env.ANTIFAN_ORCA_AUTO_PROJECT === '1') {
     setImmediate(() => {
-      autohealSession().catch((error) => {
+      autohealSession({ requireTab: false }).catch((error) => {
         process.stderr.write(`[antifan-mcp] eager pairing failed: ${error instanceof Error ? error.message : String(error)}\n`);
       });
     });
@@ -5862,6 +6044,7 @@ module.exports = {
   resolveCoreAuditDataRoot,
   peekBootstrapNonBlocking,
   flushCoreWriteAuditEvents,
+  shutdown,
 };
 
 const coreAuditPath = require('node:path');
@@ -6167,6 +6350,30 @@ function shutdown() {
     coreWorkerDbPath = null;
   }
   if (dispatchWs) {
+    const boot = getBootstrap();
+    if (
+      dispatchWs.readyState === WS_OPEN &&
+      boot &&
+      boot.attachmentId &&
+      boot.secret &&
+      boot.runId &&
+      boot.attemptId &&
+      (boot.sessionStarted === true || Boolean(nonEmptyString(boot.tabId)))
+    ) {
+      try {
+        dispatchWs.send(JSON.stringify({
+          id: `end-${crypto.randomUUID()}`,
+          method: 'antifan.cli.endSession',
+          params: {
+            runId: boot.runId,
+            attemptId: boot.attemptId,
+            attachmentId: boot.attachmentId,
+            secret: boot.secret,
+            outcome: 'completed',
+          },
+        }));
+      } catch {}
+    }
     try { dispatchWs.close(); } catch {}
     dispatchWs = null;
   }

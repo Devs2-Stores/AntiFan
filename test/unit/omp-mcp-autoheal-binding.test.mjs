@@ -243,7 +243,46 @@ function startMockBridge(record, options = {}) {
   });
 }
 
-test('paired exchange with an unbound attachment falls through to startSession and dispatches on the minted session', async () => {
+test('paired exchange with an unbound attachment skips startSession on tabs.list', async () => {
+  const record = [];
+  const { server, port } = await startMockBridge(record);
+  const child = spawn(process.execPath, [PROXY], { env: childEnv(port), stdio: ['pipe', 'pipe', 'pipe'] });
+  const stdout = [];
+  const stderr = [];
+  child.stdout.on('data', (d) => stdout.push(d));
+  child.stderr.on('data', (d) => stderr.push(d));
+  const send = (o) => child.stdin.write(JSON.stringify(o) + '\n');
+
+  try {
+    send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '0' } } });
+    await new Promise((r) => setTimeout(r, 1200));
+    send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'anti.browser.tabs.list', arguments: { all: true } } });
+
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      const text = Buffer.concat(stdout).toString('utf8');
+      if (/"id"\s*:\s*2/.test(text)) break;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+
+    const startSessionCalls = record.filter((m) => m.method === 'antifan.cli.startSession');
+    assert.equal(startSessionCalls.length, 0, 'tabs.list on unbound pairing attachment must NOT invoke startSession');
+
+    const dispatches = record.filter((m) => m.method === 'antifan.capability.dispatch');
+    const agentDispatch = dispatches.find((m) => m.params?.name === 'anti.browser.tabs.list');
+    assert.ok(agentDispatch, 'the caller tools/call must reach the bridge as a dispatch');
+    assert.equal(
+      agentDispatch.params?.attachmentId,
+      UNBOUND_ATTACHMENT,
+      'tabless dispatch uses the pairing attachment directly without minting a blank tab'
+    );
+  } finally {
+    child.kill();
+    await new Promise((r) => server.close(r));
+  }
+});
+
+test('paired exchange with an unbound attachment falls through to startSession on tab-scoped call and dispatches on the minted session', async () => {
   const record = [];
   const { server, port } = await startMockBridge(record);
   const child = spawn(process.execPath, [PROXY], { env: childEnv(port), stdio: ['pipe', 'pipe', 'pipe'] });
@@ -256,9 +295,9 @@ test('paired exchange with an unbound attachment falls through to startSession a
   try {
     send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '0' } } });
     // The first tools/call triggers connect (401 on the stale bootstrap secret)
-    // → autoheal → pairing → unbound attachment → the code under test.
+    // → autoheal → pairing → unbound attachment → lazy startSession for tab-scoped call.
     await new Promise((r) => setTimeout(r, 1200));
-    send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'anti.browser.tabs.list', arguments: { all: true } } });
+    send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'anti.browser.tabs.get', arguments: {} } });
 
     const deadline = Date.now() + 10_000;
     while (Date.now() < deadline) {
@@ -268,7 +307,7 @@ test('paired exchange with an unbound attachment falls through to startSession a
     }
 
     const startSessionCalls = record.filter((m) => m.method === 'antifan.cli.startSession');
-    assert.equal(startSessionCalls.length, 1, 'startSession must run exactly once when no tabId resolves');
+    assert.equal(startSessionCalls.length, 1, 'startSession must run exactly once when a tab-scoped call resolves no tabId');
     assert.equal(
       startSessionCalls[0].params?.attachmentId,
       UNBOUND_ATTACHMENT,
@@ -276,7 +315,7 @@ test('paired exchange with an unbound attachment falls through to startSession a
     );
 
     const dispatches = record.filter((m) => m.method === 'antifan.capability.dispatch');
-    const agentDispatch = dispatches.find((m) => m.params?.name === 'anti.browser.tabs.list');
+    const agentDispatch = dispatches.find((m) => m.params?.name === 'anti.browser.tabs.get');
     assert.ok(agentDispatch, 'the caller tools/call must reach the bridge as a dispatch');
     assert.equal(
       agentDispatch.params?.attachmentId,

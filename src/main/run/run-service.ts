@@ -84,7 +84,8 @@ export class RunService {
     dataRoot?: string,
     private readonly isTabAllowed?: (record: any, tabId: string) => boolean,
     private readonly releaseSessionTab?: (sessionId: string, tabId: string) => boolean,
-    private readonly releaseSessionTabPool?: (sessionId: string) => boolean
+    private readonly releaseSessionTabPool?: (sessionId: string) => boolean,
+    private readonly reapIdleBlankTabIfOrphan?: (tabId: string) => boolean
   ) {
     this.attachments =
       attachments ||
@@ -99,6 +100,7 @@ export class RunService {
         isTabAllowed: this.isTabAllowed,
         releaseSessionTab: this.releaseSessionTab,
         releaseSessionTabPool: this.releaseSessionTabPool,
+        reapIdleBlankTabIfOrphan: this.reapIdleBlankTabIfOrphan,
       },
       dataRoot);
   }

@@ -199,6 +199,7 @@ test('readDeclaredIdentityFromEnv reads project/shop/orca actor without ANTIFAN_
     const res = await loadProxyInIsolatedChild(
       `try {
          await proxy.invoke('anti.browser.tabs.list', {});
+         await proxy.invoke('anti.browser.tabs.get', {});
          process.stdout.write('WIRE_OK\\n');
        } finally {
          if (typeof proxy.shutdown === 'function') proxy.shutdown();

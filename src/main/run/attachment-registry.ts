@@ -42,6 +42,7 @@ export interface AttachmentValidatorDelegate {
   isTabAllowed?: (record: any, tabId: string) => boolean;
   releaseSessionTab?: (sessionId: string, tabId: string) => boolean;
   releaseSessionTabPool?: (sessionId: string) => boolean;
+  reapIdleBlankTabIfOrphan?: (tabId: string) => boolean;
 }
 
 /**
@@ -1860,6 +1861,18 @@ export class AttachmentRegistry {
     }
   }
 
+  registerConnection(attachmentId: string, connectionId: string): void {
+    if (!attachmentId || !connectionId || typeof connectionId !== 'string') return;
+    const record = this.records.get(attachmentId);
+    if (!record || record.state !== 'active') return;
+    let conns = this.connectionIndex.get(attachmentId);
+    if (!conns) {
+      conns = new Set<string>();
+      this.connectionIndex.set(attachmentId, conns);
+    }
+    conns.add(connectionId);
+  }
+
   /**
    * Releases every active binding whose only renewing connections are gone.
    *
@@ -2031,11 +2044,20 @@ export class AttachmentRegistry {
     // Releasing is bookkeeping only and must never break the mutation path
     // that fired it.
     const sessionId = record?.tabId || record?.browserTarget?.tabId;
-    if (sessionId && this.delegate?.releaseSessionTabPool && !this.hasLiveSessionPeer(record, sessionId)) {
-      try {
-        this.delegate.releaseSessionTabPool(sessionId);
-      } catch (err) {
-        console.warn(`[AttachmentRegistry] Failed to release session tab pool ${sessionId} on dispose:`, err);
+    if (sessionId && !this.hasLiveSessionPeer(record, sessionId)) {
+      if (this.delegate?.releaseSessionTabPool) {
+        try {
+          this.delegate.releaseSessionTabPool(sessionId);
+        } catch (err) {
+          console.warn(`[AttachmentRegistry] Failed to release session tab pool ${sessionId} on dispose:`, err);
+        }
+      }
+      if (this.delegate?.reapIdleBlankTabIfOrphan) {
+        try {
+          this.delegate.reapIdleBlankTabIfOrphan(sessionId);
+        } catch (err) {
+          console.warn(`[AttachmentRegistry] Failed to reap orphan blank tab ${sessionId} on dispose:`, err);
+        }
       }
     }
   }
