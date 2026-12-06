@@ -548,6 +548,15 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     }
 
     if (otpResult.code === 1) {
+      if (passedToOtp) {
+        emit({
+          status: "OTP_TIMEOUT",
+          account: flags.account,
+          reason: `page reached OTP verification (Turnstile cleared) but no OTP arrived for ${flags.account} within ${flags.timeoutSec}s (check Zoho webhook for this account).`,
+          waitedSec: otpResult.json.waitedSec ?? null,
+        });
+        return 1;
+      }
       emit({
         status: "NEEDS_HUMAN_TURNSTILE",
         account: flags.account,

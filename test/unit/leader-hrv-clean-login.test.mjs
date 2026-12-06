@@ -431,4 +431,31 @@ describe("hrv-clean-login auto-input & multi-account scenarios", () => {
       assert.equal(last.status, "NEEDS_HUMAN_TURNSTILE");
     }
   });
+
+  test("(f2) when page advances to OTP (Turnstile passed) but otp-inbox has no code, exits 1 with OTP_TIMEOUT", async () => {
+    const w = await multiAccountWorker({ support: [] });
+    const id = ++seq;
+    const clipFile = path.join(TEMP, `clip-otptimeout-${id}.txt`);
+    const traceFile = path.join(TEMP, `trace-otptimeout-${id}.json`);
+    const driverPath = writeMockDriver({}, traceFile, clipFile);
+    const { bin } = makeFakeHrv({ lifetimeMs: 60_000 });
+
+    const r = await runCleanLogin(
+      ["--job", "otp-timeout", "--account", "support", "--chrome-path", process.execPath, "--timeout-sec", "1", "--turnstile-wait-sec", "1"],
+      {
+        ANTIFAN_SECRET_OTP_INBOX_URL: w.url,
+        ANTIFAN_SECRET_OTP_INBOX_KEY: READ_KEY,
+        HRV_BIN: bin,
+        HRV_CLEAN_LOGIN_OS_DRIVER: driverPath,
+        OTP_FETCH_CLIPBOARD_FILE: clipFile,
+      },
+    );
+    w.close();
+
+    assert.equal(r.code, 1, r.stdout + r.stderr);
+    const last = r.events[r.events.length - 1];
+    assert.equal(last.status, "OTP_TIMEOUT");
+    assert.equal(last.account, "support");
+    assert.equal(fs.existsSync(r.lockFile), false);
+  });
 });
