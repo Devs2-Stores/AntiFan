@@ -44,7 +44,7 @@ const MAX_TURNSTILE_WAIT_S = 60;
 const DEFAULT_LOGIN_URL = "http://localhost:9999/login";
 const HRV_READY_WAIT_MS = 15_000;
 const WINDOW_FIND_WAIT_MS = 20_000;
-const LOGIN_RENDER_WAIT_MS = 10_000;
+const LOGIN_RENDER_WAIT_MS = 15_000;
 /** Chrome switches that would turn the browser into the thing Turnstile looks for. */
 const FORBIDDEN_CHROME_SWITCH = /^--(?:remote-debugging|enable-automation|headless|auto-open-devtools|disable-blink-features)/i;
 

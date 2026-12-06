@@ -178,15 +178,25 @@ public static class WinChromeInput {
             if (root == null) return "";
             var doc = FindDocument(root);
             var edits = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit));
+            string fallback = "";
             for (int i = 0; i < edits.Count; i++) {
                 var edit = edits[i];
                 if (doc != null && IsDescendantOf(edit, doc)) continue;
                 object pat;
                 if (edit.TryGetCurrentPattern(ValuePattern.Pattern, out pat)) {
-                    var val = ((ValuePattern)pat).Current.Value ?? "";
-                    if (!string.IsNullOrWhiteSpace(val)) return val.Trim();
+                    var val = (((ValuePattern)pat).Current.Value ?? "").Trim();
+                    if (string.IsNullOrWhiteSpace(val)) continue;
+                    var name = (edit.Current.Name ?? "").ToLowerInvariant();
+                    if (name.Contains("address") || name.Contains("location") || name.Contains("\u0111\u1ecba ch\u1ec9")) {
+                        return val;
+                    }
+                    if (val.Contains(".") || val.StartsWith("http", StringComparison.OrdinalIgnoreCase) || val.StartsWith("localhost", StringComparison.OrdinalIgnoreCase)) {
+                        return val;
+                    }
+                    if (string.IsNullOrEmpty(fallback)) fallback = val;
                 }
             }
+            return fallback;
         } catch {}
         return "";
     }
@@ -236,10 +246,10 @@ public static class WinChromeInput {
                     if (!string.IsNullOrWhiteSpace(cur.Name)) {
                         var name = cur.Name.Trim();
                         var low = name.ToLowerInvariant();
-                        if (low.Contains("human") || low.Contains("con người") || low.Contains("turnstile") || low.Contains("cloudflare") || low.Contains("just a moment") || low.Contains("connection is secure") || low.Contains("thử thách")) {
+                        if (low.Contains("human") || low.Contains("con ng\u01b0\u1eddi") || low.Contains("turnstile") || low.Contains("cloudflare") || low.Contains("just a moment") || low.Contains("connection is secure") || low.Contains("th\u1eed th\u00e1ch")) {
                             res.turnstileTexts.Add(name);
                         }
-                        if (cur.ControlType == ControlType.Button && (low == "đồng ý" || low == "cho phép" || low == "allow" || low == "approve" || low == "accept" || low == "tiếp tục đăng nhập")) {
+                        if (cur.ControlType == ControlType.Button && (low == "\u0111\u1ed3ng \u00fd" || low == "cho ph\u00e9p" || low == "allow" || low == "approve" || low == "accept" || low == "ti\u1ebfp t\u1ee5c \u0111\u0103ng nh\u1eadp")) {
                             res.hasConsentButton = true;
                         }
                     }
@@ -297,7 +307,7 @@ public static class WinChromeInput {
             try {
                 var b = buttons[i];
                 var name = (b.Current.Name ?? "").Trim().ToLowerInvariant();
-                if (name == "đồng ý" || name == "cho phép" || name == "allow" || name == "approve" || name == "accept" || name == "tiếp tục đăng nhập") {
+                if (name == "\u0111\u1ed3ng \u00fd" || name == "cho ph\u00e9p" || name == "allow" || name == "approve" || name == "accept" || name == "ti\u1ebfp t\u1ee5c \u0111\u0103ng nh\u1eadp") {
                     object pat;
                     if (b.TryGetCurrentPattern(InvokePattern.Pattern, out pat)) {
                         ((InvokePattern)pat).Invoke();
