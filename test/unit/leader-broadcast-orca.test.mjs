@@ -5,6 +5,7 @@ import { after, describe, test } from "node:test";
 
 import {
   createOrcaBroadcastSender,
+  isOrcaFromHandle,
   readBroadcastQueue,
   runBroadcast,
   runBroadcastFlush,
@@ -256,5 +257,105 @@ describe("broadcast --send and --flush --send via orca CLI", () => {
     assert.equal(byT.get("term_ret").error.code, "CAPABILITY_RETIRED");
     assert.equal(byT.get("term_eno").error.code, "ORCA_UNAVAILABLE");
     assert.equal(readBroadcastQueue(jBusy.dir).length, 1);
+  });
+
+  test("omits --from for legacy leader ids (terminal-1) while preserving valid Orca handles", async () => {
+    assert.equal(isOrcaFromHandle("terminal-1"), false);
+    assert.equal(isOrcaFromHandle("orca_session_id:leader-1"), true);
+    assert.equal(isOrcaFromHandle("bot:tong-quan"), true);
+    assert.equal(isOrcaFromHandle("term_leader"), true);
+    assert.equal(isOrcaFromHandle("dispatch:ctx_123"), true);
+    assert.equal(isOrcaFromHandle("run:run_123"), true);
+    assert.equal(isOrcaFromHandle("structworker_abc"), true);
+
+    const legacyCalls = [];
+    const legacySender = createOrcaBroadcastSender({
+      from: "terminal-1",
+      runOrca: (args) => {
+        legacyCalls.push(args);
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+      },
+    });
+    await legacySender({ sessionId: "ctx_abc123", message: "Ping legacy" });
+    assert.equal(legacyCalls[0].includes("--from"), false);
+    assert.deepEqual(legacyCalls[0], [
+      "orchestration",
+      "send",
+      "--to",
+      "dispatch:ctx_abc123",
+      "--subject",
+      "Leader broadcast",
+      "--body",
+      "Ping legacy",
+      "--json",
+    ]);
+
+    for (const validFrom of [
+      "orca_session_id:leader-1",
+      "bot:tong-quan",
+      "term_abc",
+      "dispatch:ctx_leader",
+      "run:run_leader",
+      "structworker_123",
+    ]) {
+      const validCalls = [];
+      const sender = createOrcaBroadcastSender({
+        from: validFrom,
+        runOrca: (args) => {
+          validCalls.push(args);
+          return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+        },
+      });
+      await sender({ sessionId: "ctx_abc123", message: "Ping valid" });
+      const fromIdx = validCalls[0].indexOf("--from");
+      assert.ok(fromIdx >= 0, `${validFrom} should pass --from`);
+      assert.equal(validCalls[0][fromIdx + 1], validFrom);
+    }
+
+    const w = world();
+    const now = Date.now();
+    const j = initJob(w, "send-dispatch-legacy-leader", "507");
+    assert.equal(dispatch(w, j, "ctx_e89b446b247d", "work").code, 0);
+    writeRun(w, "ctx_e89b446b247d", { state: "idle", runSeq: 1, pid: process.pid, lastEventAt: now - 5_000, updatedAt: now });
+    const registry = { schema: 1, leaders: ["terminal-1"], workers: { ctx_e89b446b247d: { leaderId: "terminal-1" } } };
+    writeRegistryFile(w, registry);
+
+    const broadcastCalls = [];
+    const res = await runBroadcast(
+      {
+        text: "Dispatch sync",
+        send: true,
+        jobs: [{ dir: j.dir, job: j.job() }],
+        leader: "terminal-1",
+        runsDir: w.runs,
+        sessionsDir: path.join(w.root, "no-sessions"),
+        configDir: w.config,
+        configFile: path.join(w.root, "no-omp", "config.yml"),
+        env: w.env,
+        now,
+      },
+      {
+        registry,
+        runOrca: (args) => {
+          broadcastCalls.push(args);
+          return { code: 0, stdout: JSON.stringify({ ok: true, result: { delivery: "orca-cli" } }), stderr: "" };
+        },
+      },
+    );
+
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.sent, 1);
+    assert.equal(broadcastCalls[0].includes("--from"), false);
+    assert.deepEqual(broadcastCalls[0], [
+      "orchestration",
+      "send",
+      "--to",
+      "dispatch:ctx_e89b446b247d",
+      "--subject",
+      "Leader broadcast",
+      "--body",
+      "Dispatch sync",
+      "--json",
+    ]);
   });
 });

@@ -28,7 +28,7 @@ import { appendEvents, defaultDirs, incarnationOf, ledgerFileOf, readRegistry } 
 import { isHeadlessRound, stopHeadlessWorker } from "./headless-dispatch.mjs";
 import { checkWorkerCloseGuard } from "./worker-protocol.mjs";
 
-const TERMINAL_ID = /^[A-Za-z0-9_-]+$/;
+const TERMINAL_ID = /^(?:dispatch:)?[A-Za-z0-9_-]+$/;
 const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AGENT_SCRIPT = path.resolve(SCRIPTS_DIR, "..", "antifan-agent.cjs");
 const CALL_TIMEOUT_MS = 90_000;
@@ -87,6 +87,46 @@ export function defaultRunOrca(args, { bin = process.env.ORCA_CLI_BIN || "orca",
   };
 }
 
+const DISPATCH_ID_RE = /^(?:dispatch:|ctx_)/i;
+const CLOSED_LIVENESS_RE = /^(?:exited|dead|stopped|ended|closed|gone|released)$/i;
+const CLOSED_TERMINAL_STATE_RE = /^(?:released|closed|exited|stopped|ended|gone)$/i;
+const CLOSED_STATE_RE = /^(?:stopped|exited|ended|closed|cancelled|canceled|abandoned)$/i;
+const DISPATCH_NOT_FOUND_RE = /(?:dispatch_not_found|NOT_FOUND|was not found|no such|does not exist)/i;
+
+export function isDispatchId(id) {
+  return DISPATCH_ID_RE.test(String(id ?? "").trim());
+}
+
+export function cleanDispatchId(id) {
+  return String(id ?? "").trim().replace(/^dispatch:/i, "");
+}
+
+/**
+ * Parse `orca orchestration worker-show --dispatch <id> --json` output into liveness boolean (true = still open).
+ * Fail-closed: returns true unless Orca explicitly confirms exited/released/stopped/ended/closed with no live signal.
+ */
+export function parseOrcaDispatchOpen(parsed) {
+  const rec =
+    parsed && typeof parsed === "object" && parsed.result && typeof parsed.result === "object"
+      ? parsed.result
+      : parsed;
+  if (!rec || typeof rec !== "object") return true;
+  const liveness = typeof rec.liveness === "string" ? rec.liveness.trim().toLowerCase() : "";
+  const terminalState = typeof rec.terminalState === "string" ? rec.terminalState.trim().toLowerCase() : "";
+  const state = typeof rec.state === "string" ? rec.state.trim().toLowerCase() : "";
+  if (liveness === "live") return true;
+  if (terminalState && !CLOSED_TERMINAL_STATE_RE.test(terminalState)) return true;
+  if (liveness && !CLOSED_LIVENESS_RE.test(liveness)) return true;
+  if (
+    (liveness && CLOSED_LIVENESS_RE.test(liveness)) ||
+    (terminalState && CLOSED_TERMINAL_STATE_RE.test(terminalState)) ||
+    (state && CLOSED_STATE_RE.test(state))
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function parseOrcaTerminalIds(parsed) {
   const rows = Array.isArray(parsed?.result?.terminals)
     ? parsed.result.terminals
@@ -113,9 +153,9 @@ export function createOrcaCloseTransport({
   const exec = (args) => runOrca(args, { bin: orcaBin, timeoutMs, env });
   return {
     async closeCall(id) {
-      const isDispatch = /^(?:dispatch:|ctx_)/i.test(id);
-      const args = isDispatch
-        ? ["orchestration", "worker-stop", "--dispatch", id.replace(/^dispatch:/i, ""), "--json"]
+      const dispatch = isDispatchId(id);
+      const args = dispatch
+        ? ["orchestration", "worker-stop", "--dispatch", cleanDispatchId(id), "--json"]
         : ["terminal", "close", "--terminal", id, "--json"];
       const res = await exec(args);
       const parsed = parseJsonSafe(res.stdout);
@@ -128,12 +168,29 @@ export function createOrcaCloseTransport({
       if (res.code === 0 && parsed?.ok !== false) {
         return { closed: true, via: "orca", raw: parsed };
       }
-      if (/NOT_FOUND|no such|does not exist|already closed|already stopped/i.test(combined)) {
+      if (/dispatch_not_found|NOT_FOUND|no such|does not exist|already closed|already stopped/i.test(combined)) {
         return { closed: true, alreadyGone: true, via: "orca" };
       }
       const code = extractOrcaErrorCode(parsed, combined, "ORCA_CLOSE_FAILED");
       const msg = parsed?.error?.message ?? parsed?.message ?? (combined || `orca close exited ${res.code}`);
       throw Object.assign(new Error(String(msg).slice(0, 300)), { code });
+    },
+    async isDispatchOpen(id) {
+      const cleanId = cleanDispatchId(id);
+      const res = await exec(["orchestration", "worker-show", "--dispatch", cleanId, "--json"]);
+      if (res.error?.code === "ENOENT") {
+        return true;
+      }
+      const parsed = parseJsonSafe(res.stdout);
+      const combined = `${res.stderr ?? ""}\n${res.stdout ?? ""}\n${res.error?.message ?? ""}`.trim();
+      if (res.code !== 0 || parsed?.ok === false) {
+        const errCode = String(parsed?.error?.code ?? parsed?.code ?? "");
+        if (DISPATCH_NOT_FOUND_RE.test(errCode) || DISPATCH_NOT_FOUND_RE.test(combined)) {
+          return false;
+        }
+        return true;
+      }
+      return parseOrcaDispatchOpen(parsed);
     },
     async listOpenIds() {
       const res = await exec(["terminal", "list", "--json"]);
@@ -150,6 +207,13 @@ export function createOrcaCloseTransport({
         throw Object.assign(new Error(String(msg).slice(0, 300)), { code });
       }
       return parseOrcaTerminalIds(parsed);
+    },
+    async isOpen(id) {
+      if (isDispatchId(id)) {
+        return this.isDispatchOpen(id);
+      }
+      const openIds = await this.listOpenIds();
+      return openIds.has(id);
     },
   };
 }
@@ -169,7 +233,10 @@ export async function closeWorkers(ids, deps, opts) {
   const results = [];
   const registry = deps.registry();
   for (const id of ids) {
-    const record = registry?.workers?.[id];
+    const cleanId = isDispatchId(id) ? cleanDispatchId(id) : id;
+    const record =
+      registry?.workers?.[id] ??
+      (isDispatchId(id) ? (registry?.workers?.[cleanId] ?? registry?.workers?.[`dispatch:${cleanId}`]) : undefined);
     if (!registry) {
       results.push({ type: "close", terminal: id, result: "refused", attempts: 0, note: "cannot read the Leader registry (leader-terminals.json): cannot confirm this is your worker" });
       continue;
@@ -482,9 +549,12 @@ export async function main(argv, env = process.env, runtimeDeps = {}) {
       now: runtimeDeps.now ?? Date.now,
       sleep: runtimeDeps.sleep ?? sleepMs,
       closeCall: (id, extra) => orca.closeCall(id, extra),
-      // Orca CLI does not delete entries from leader-terminals.json, so a successful `orca terminal list`
-      // is the authoritative liveness witness; fall back to the registry only if listing fails.
+      // Orca CLI does not delete entries from leader-terminals.json: check dispatches via `orca orchestration worker-show`
+      // and terminal handles via `orca terminal list`, falling back to the registry only if `terminal list` fails.
       isOpen: async (id) => {
+        if (isDispatchId(id)) {
+          return orca.isDispatchOpen(id);
+        }
         try {
           const openIds = await orca.listOpenIds();
           return openIds.has(id);
@@ -492,7 +562,7 @@ export async function main(argv, env = process.env, runtimeDeps = {}) {
           return Boolean(registry()?.workers?.[id]);
         }
       },
-      runFileExists: (id) => fs.existsSync(path.join(opts.runsDir, `${id}.json`)),
+      runFileExists: (id) => fs.existsSync(path.join(opts.runsDir, `${cleanDispatchId(id)}.json`)),
       checkGuard: (id) => checkWorkerCloseGuard({ terminal: id, runsDir: opts.runsDir, jobsRoot: opts.jobsRoot, env }),
       recordGone: (id, incarnation, meta = null) => {
         try {

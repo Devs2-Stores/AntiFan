@@ -267,6 +267,12 @@ export function checkSendScope({ leader, configDir, env = process.env, registry 
   return registry;
 }
 
+const ORCA_FROM_HANDLE_RE = /^(?:orca_session_id:|bot:|term_|dispatch:|run:|structworker_)/i;
+
+export function isOrcaFromHandle(value) {
+  return typeof value === "string" && ORCA_FROM_HANDLE_RE.test(value.trim());
+}
+
 /** Build a sender that delivers broadcast payloads via `orca` CLI (never retired MCP `terminal.write`). */
 export function createOrcaBroadcastSender({
   runOrca = defaultRunOrca,
@@ -276,6 +282,7 @@ export function createOrcaBroadcastSender({
   timeoutMs = 30_000,
   env = process.env,
 } = {}) {
+  const validFrom = isOrcaFromHandle(from) ? from.trim() : null;
   return async (payload, target = null) => {
     const rawId = String(payload?.sessionId ?? "").trim();
     const isDispatch = Boolean(target?.dispatchId) || /^(?:dispatch:|ctx_|run:|bot:|@)/i.test(rawId);
@@ -295,7 +302,7 @@ export function createOrcaBroadcastSender({
             subject,
             "--body",
             payload.message,
-            ...(from ? ["--from", from] : []),
+            ...(validFrom ? ["--from", validFrom] : []),
             "--json",
           ];
         })()
@@ -361,7 +368,7 @@ export async function sendBroadcastTargets(
     callSend = createOrcaBroadcastSender({
       runOrca: runOrca ?? defaultRunOrca,
       orcaBin: orcaBin ?? env.ORCA_CLI_BIN ?? "orca",
-      from: leader,
+      from: isOrcaFromHandle(leader) ? leader : null,
       env,
     });
   }

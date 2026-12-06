@@ -9,6 +9,8 @@ import {
   closeWorkers,
   createOrcaCloseTransport,
   main,
+  parseArgs,
+  parseOrcaDispatchOpen,
   parseOrcaTerminalIds,
 } from "../../scripts/leader/close-worker.mjs";
 
@@ -115,7 +117,7 @@ describe("close-worker orca CLI migration", () => {
     assert.equal(res.lines[0].attempts, 1);
   });
 
-  test("closes dispatch id (ctx_...) via `orca orchestration worker-stop`", async () => {
+  test("closes dispatch id (ctx_...) via `orca orchestration worker-stop` and verifies via `worker-show`", async () => {
     const w = makeWorld("dispatch-ok", {
       schema: 1,
       leaders: ["terminal-1"],
@@ -130,8 +132,15 @@ describe("close-worker orca CLI migration", () => {
         w.writeRegistry({ schema: 1, leaders: ["terminal-1"], workers: {} });
         return { code: 0, stdout: JSON.stringify({ ok: true, result: { processAction: "closed_agent_terminal" } }), stderr: "" };
       }
-      if (args[0] === "terminal" && args[1] === "list") {
-        return { code: 0, stdout: JSON.stringify({ ok: true, result: { terminals: [] } }), stderr: "" };
+      if (args[0] === "orchestration" && args[1] === "worker-show") {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            result: { dispatchId: "ctx_e89b446b247d", liveness: "exited", terminalState: "released", state: "succeeded" },
+          }),
+          stderr: "",
+        };
       }
       throw new Error(`unexpected orca args: ${args.join(" ")}`);
     };
@@ -144,6 +153,7 @@ describe("close-worker orca CLI migration", () => {
 
     assert.equal(res.code, 0);
     assert.deepEqual(calls[0], ["orchestration", "worker-stop", "--dispatch", "ctx_e89b446b247d", "--json"]);
+    assert.deepEqual(calls[1], ["orchestration", "worker-show", "--dispatch", "ctx_e89b446b247d", "--json"]);
     assert.equal(res.lines[0].result, "closed");
   });
 
@@ -349,5 +359,205 @@ describe("close-worker orca CLI migration", () => {
     );
     assert.equal(fallbackRes.code, 1);
     assert.equal(fallbackRes.lines[0].result, "still-open");
+  });
+
+  test("dispatch failing stop_unknown, CAPABILITY_RETIRED, or worker-show error while live returns still-open (never false-closed)", async () => {
+    const wUnknown = makeWorld("dispatch-stop-unknown", {
+      schema: 1,
+      leaders: ["terminal-1"],
+      workers: { ctx_live_unknown: { leaderId: "terminal-1", assignedAt: 1000 } },
+    });
+    let clockA = 0;
+    const unknownRes = await runMainCaptured(
+      ["ctx_live_unknown", "--retries", "1", "--settle-sec", "1", "--config-dir", wUnknown.configDir, "--runs-dir", wUnknown.runsDir, "--jobs-root", wUnknown.jobsRoot, "--events-file", wUnknown.eventsFile],
+      wUnknown.env,
+      {
+        now: () => (clockA += 600),
+        sleep: async () => {},
+        runOrca: (args) => {
+          if (args[1] === "worker-stop") {
+            return { code: 1, stdout: JSON.stringify({ ok: false, error: { code: "stop_unknown", message: "unknown stop failure" } }), stderr: "" };
+          }
+          if (args[1] === "worker-show") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({ ok: true, result: { dispatchId: "ctx_live_unknown", liveness: "live", terminalState: "active", state: "working" } }),
+              stderr: "",
+            };
+          }
+          throw new Error(`unexpected orca args: ${args.join(" ")}`);
+        },
+      },
+    );
+    assert.equal(unknownRes.code, 1);
+    assert.equal(unknownRes.lines[0].result, "still-open");
+    assert.equal(unknownRes.lines[0].error.code, "stop_unknown");
+
+    const wRetired = makeWorld("dispatch-cap-retired", {
+      schema: 1,
+      leaders: ["terminal-1"],
+      workers: { ctx_live_retired: { leaderId: "terminal-1", assignedAt: 1000 } },
+    });
+    let stopCalls = 0;
+    const retiredRes = await runMainCaptured(
+      ["ctx_live_retired", "--retries", "3", "--settle-sec", "1", "--config-dir", wRetired.configDir, "--runs-dir", wRetired.runsDir, "--jobs-root", wRetired.jobsRoot, "--events-file", wRetired.eventsFile],
+      wRetired.env,
+      {
+        sleep: async () => {},
+        runOrca: (args) => {
+          if (args[1] === "worker-stop") {
+            stopCalls += 1;
+            return { code: 1, stdout: JSON.stringify({ ok: false, error: { code: "CAPABILITY_RETIRED", message: "retired" } }), stderr: "" };
+          }
+          if (args[1] === "worker-show") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({ ok: true, result: { dispatchId: "ctx_live_retired", liveness: "live", terminalState: "active" } }),
+              stderr: "",
+            };
+          }
+          throw new Error(`unexpected orca args: ${args.join(" ")}`);
+        },
+      },
+    );
+    assert.equal(stopCalls, 1);
+    assert.equal(retiredRes.code, 1);
+    assert.equal(retiredRes.lines[0].result, "still-open");
+    assert.equal(retiredRes.lines[0].attempts, 1);
+    assert.equal(retiredRes.lines[0].error.code, "CAPABILITY_RETIRED");
+
+    const wShowErr = makeWorld("dispatch-show-error", {
+      schema: 1,
+      leaders: ["terminal-1"],
+      workers: { ctx_show_err: { leaderId: "terminal-1", assignedAt: 1000 } },
+    });
+    let clockB = 0;
+    const showErrRes = await runMainCaptured(
+      ["ctx_show_err", "--retries", "1", "--settle-sec", "1", "--config-dir", wShowErr.configDir, "--runs-dir", wShowErr.runsDir, "--jobs-root", wShowErr.jobsRoot, "--events-file", wShowErr.eventsFile],
+      wShowErr.env,
+      {
+        now: () => (clockB += 600),
+        sleep: async () => {},
+        runOrca: (args) => {
+          if (args[1] === "worker-stop") return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+          if (args[1] === "worker-show") {
+            return { code: 1, stdout: JSON.stringify({ ok: false, error: { code: "ORCA_DAEMON_UNREACHABLE", message: "daemon down" } }), stderr: "" };
+          }
+          throw new Error(`unexpected orca args: ${args.join(" ")}`);
+        },
+      },
+    );
+    assert.equal(showErrRes.code, 1);
+    assert.equal(showErrRes.lines[0].result, "still-open");
+
+    const enoentTransport = createOrcaCloseTransport({
+      runOrca: () => ({ code: 1, stdout: "", stderr: "", error: Object.assign(new Error("spawn orca ENOENT"), { code: "ENOENT" }) }),
+    });
+    assert.equal(await enoentTransport.isOpen("ctx_enoent"), true);
+  });
+
+  test("unregistered ctx_... that is live in worker-show is refused (exit 4, not already-gone); dispatch_not_found is already-gone", async () => {
+    const wLive = makeWorld("unreg-live-dispatch", {
+      schema: 1,
+      leaders: ["terminal-1"],
+      workers: {},
+    });
+    const liveCalls = [];
+    const liveRes = await runMainCaptured(
+      ["ctx_unreg_live", "--config-dir", wLive.configDir, "--runs-dir", wLive.runsDir, "--jobs-root", wLive.jobsRoot, "--events-file", wLive.eventsFile],
+      wLive.env,
+      {
+        runOrca: (args) => {
+          liveCalls.push(args);
+          if (args[0] === "orchestration" && args[1] === "worker-show") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({ ok: true, result: { dispatchId: "ctx_unreg_live", liveness: "live", terminalState: "active" } }),
+              stderr: "",
+            };
+          }
+          throw new Error(`unexpected orca args: ${args.join(" ")}`);
+        },
+      },
+    );
+    assert.equal(liveRes.code, 4);
+    assert.equal(liveRes.lines[0].result, "refused");
+    assert.deepEqual(liveCalls, [["orchestration", "worker-show", "--dispatch", "ctx_unreg_live", "--json"]]);
+
+    const wGone = makeWorld("unreg-gone-dispatch", {
+      schema: 1,
+      leaders: ["terminal-1"],
+      workers: {},
+    });
+    const goneRes = await runMainCaptured(
+      ["ctx_unreg_missing", "ctx_unreg_released", "--config-dir", wGone.configDir, "--runs-dir", wGone.runsDir, "--jobs-root", wGone.jobsRoot, "--events-file", wGone.eventsFile],
+      wGone.env,
+      {
+        runOrca: (args) => {
+          if (args[3] === "ctx_unreg_missing") {
+            return {
+              code: 1,
+              stdout: JSON.stringify({ ok: false, error: { code: "dispatch_not_found", message: "Worker Dispatch ctx_unreg_missing was not found." } }),
+              stderr: "",
+            };
+          }
+          return {
+            code: 0,
+            stdout: JSON.stringify({ ok: true, result: { dispatchId: "ctx_unreg_released", liveness: "exited", terminalState: "released", state: "succeeded" } }),
+            stderr: "",
+          };
+        },
+      },
+    );
+    assert.equal(goneRes.code, 0);
+    assert.equal(goneRes.lines[0].result, "already-gone");
+    assert.equal(goneRes.lines[1].result, "already-gone");
+  });
+
+  test("parseArgs accepts dispatch:ctx_abc (rejects malformed colons) and main closes dispatch:ctx_abc even when terminal list is empty", async () => {
+    const parsed = parseArgs(["dispatch:ctx_abc", "--leader", "terminal-1"], { ANTIFAN_TERMINAL_SESSION_ID: "terminal-1" });
+    assert.deepEqual(parsed.ids, ["dispatch:ctx_abc"]);
+    assert.throws(() => parseArgs(["dispatch:", "--leader", "terminal-1"], { ANTIFAN_TERMINAL_SESSION_ID: "terminal-1" }), /bad terminal id/);
+    assert.throws(() => parseArgs(["bad:ctx_abc", "--leader", "terminal-1"], { ANTIFAN_TERMINAL_SESSION_ID: "terminal-1" }), /bad terminal id/);
+
+    assert.equal(parseOrcaDispatchOpen({ result: { liveness: "live", terminalState: "released" } }), true);
+    assert.equal(parseOrcaDispatchOpen({ result: { liveness: "unknown", terminalState: "active" } }), true);
+    assert.equal(parseOrcaDispatchOpen({ result: { liveness: "exited", terminalState: "released" } }), false);
+    assert.equal(parseOrcaDispatchOpen({ result: {} }), true);
+
+    const w = makeWorld("dispatch-prefix-close", {
+      schema: 1,
+      leaders: ["terminal-1"],
+      workers: { ctx_abc: { leaderId: "terminal-1", assignedAt: 1000 } },
+    });
+    const calls = [];
+    const res = await runMainCaptured(
+      ["dispatch:ctx_abc", "--settle-sec", "1", "--config-dir", w.configDir, "--runs-dir", w.runsDir, "--jobs-root", w.jobsRoot, "--events-file", w.eventsFile],
+      w.env,
+      {
+        sleep: async () => {},
+        runOrca: (args) => {
+          calls.push(args);
+          if (args[1] === "worker-stop") return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+          if (args[1] === "worker-show") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({ ok: true, result: { dispatchId: "ctx_abc", liveness: "exited", terminalState: "released" } }),
+              stderr: "",
+            };
+          }
+          if (args[0] === "terminal" && args[1] === "list") {
+            return { code: 0, stdout: JSON.stringify({ ok: true, result: { terminals: [] } }), stderr: "" };
+          }
+          throw new Error(`unexpected orca args: ${args.join(" ")}`);
+        },
+      },
+    );
+    assert.equal(res.code, 0);
+    assert.equal(res.lines[0].result, "closed");
+    assert.deepEqual(calls, [
+      ["orchestration", "worker-stop", "--dispatch", "ctx_abc", "--json"],
+      ["orchestration", "worker-show", "--dispatch", "ctx_abc", "--json"],
+    ]);
   });
 });
