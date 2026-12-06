@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { resolveHrvEntry } from "../../scripts/leader/hrv-clean-login.mjs";
 import {
   WRONG_FOREGROUND_WINDOW,
   detectTurnstileChallengeText,
@@ -457,5 +458,29 @@ describe("hrv-clean-login auto-input & multi-account scenarios", () => {
     assert.equal(last.status, "OTP_TIMEOUT");
     assert.equal(last.account, "support");
     assert.equal(fs.existsSync(r.lockFile), false);
+  });
+
+  test("resolveHrvEntry resolves Windows npm hrv entry to node directly and clean exit does not wait for long-lived hrv child", async () => {
+    const fakeEntry = path.win32.join("C:\\FakeAppData", "npm", "node_modules", "@local", "haravan-theme-ops-cli", "dist", "index.js");
+    const r = resolveHrvEntry("hrv", { APPDATA: "C:\\FakeAppData" }, (p) => p === fakeEntry);
+    if (process.platform === "win32") {
+      assert.deepEqual(r, { mode: "node", target: fakeEntry });
+    }
+    const id = ++seq;
+    const clipFile = path.join(TEMP, `clip-fastexit-${id}.txt`);
+    const traceFile = path.join(TEMP, `trace-fastexit-${id}.json`);
+    const driverPath = writeMockDriver({ wrongBeforeEmail: "hwnd" }, traceFile, clipFile);
+    const { bin } = makeFakeHrv({ lifetimeMs: 60_000 });
+    const tStart = Date.now();
+    const res = await runCleanLogin(
+      ["--job", "fast-stop", "--chrome-path", process.execPath, "--timeout-sec", "15", "--turnstile-wait-sec", "5"],
+      {
+        HRV_BIN: bin,
+        HRV_CLEAN_LOGIN_OS_DRIVER: driverPath,
+        OTP_FETCH_CLIPBOARD_FILE: clipFile,
+      },
+    );
+    assert.equal(res.code, 6);
+    assert.ok(Date.now() - tStart < 5000, "stopping hrv child must exit immediately without hanging");
   });
 });

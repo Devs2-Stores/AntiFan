@@ -158,15 +158,26 @@ function otpWait(script, args, env) {
   return { done, kill: () => child.kill() };
 }
 
+/** Resolve `hrv` to its JS entry on Windows when installed under %APPDATA%\npm so we spawn node directly (clean stop, no cmd.exe orphan). */
+export function resolveHrvEntry(bin = "hrv", env = process.env, exists = fs.existsSync) {
+  if (/\.(?:mjs|cjs|js)$/i.test(bin)) return { mode: "node", target: bin };
+  if (process.platform === "win32" && /^hrv(?:\.cmd)?$/i.test(path.basename(bin)) && env.APPDATA) {
+    const npmEntry = path.win32.join(env.APPDATA, "npm", "node_modules", "@local", "haravan-theme-ops-cli", "dist", "index.js");
+    if (exists(npmEntry)) return { mode: "node", target: npmEntry };
+  }
+  return { mode: "shell", target: bin };
+}
+
 /** `hrv login --no-open [--org id]`. Its output is read for readiness only and never printed. */
 function startHrv(org, env) {
   const bin = env.HRV_BIN || "hrv";
+  const resolved = resolveHrvEntry(bin, env);
   const args = ["login", "--no-open", ...(org ? ["--org", org] : [])];
-  const isScript = /\.(?:mjs|cjs|js)$/i.test(bin);
-  const child = isScript
-    ? spawn(process.execPath, [bin, ...args], { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: false })
-    : // Every argument is fixed or validated above (numeric org), so a shell for the .cmd shim on Windows adds no injection surface.
-      spawn(bin, args, { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: process.platform === "win32" });
+  const child =
+    resolved.mode === "node"
+      ? spawn(process.execPath, [resolved.target, ...args], { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: false })
+      : // Every argument is fixed or validated above (numeric org), so a shell for the .cmd shim on Windows adds no injection surface.
+        spawn(resolved.target, args, { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: process.platform === "win32" });
   let seen = "";
   let ready;
   const readyPromise = new Promise((resolve) => (ready = resolve));
@@ -188,7 +199,22 @@ function startHrv(org, env) {
   });
   let exited = false;
   done.then(() => (exited = true));
-  return { done, ready: readyPromise, stop: () => (exited ? undefined : child.kill()) };
+  const stop = () => {
+    if (exited) return;
+    if (resolved.mode === "shell" && process.platform === "win32" && child.pid) {
+      try {
+        spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, shell: false });
+      } catch {}
+    }
+    try {
+      child.kill();
+    } catch {}
+    try {
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    } catch {}
+  };
+  return { done, ready: readyPromise, stop };
 }
 
 function launchChrome(chromePath, url, env = process.env) {

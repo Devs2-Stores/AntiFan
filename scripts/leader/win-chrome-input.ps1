@@ -268,6 +268,10 @@ public static class WinChromeInput {
         var h = new IntPtr(hwnd);
         ShowWindow(h, SW_RESTORE);
         SetForegroundWindow(h);
+        try {
+            var ae = AutomationElement.FromHandle(h);
+            if (ae != null) ae.SetFocus();
+        } catch {}
     }
 
     public static void CloseWindowGracefully(long hwnd) {
