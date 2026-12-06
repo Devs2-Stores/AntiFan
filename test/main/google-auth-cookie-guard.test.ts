@@ -4,6 +4,9 @@ import type { CookieSetDetails } from '../../src/main/browser/capsule-partition-
 import {
   armCookieJarPressureGuard,
   armGoogleAuthCookieGuard,
+  COOKIE_JAR_CRITICAL_THRESHOLD,
+  COOKIE_JAR_PRESSURE_MAX_PERIOD_MS,
+  isCookieJarAdTechDomain,
   isCookieJarProtected,
   isGoogleAnalyticsCookieName,
   isGoogleRotatingTokenName,
@@ -633,6 +636,171 @@ describe('armCookieJarPressureGuard', () => {
 
       assert.deepEqual(store.removed.map((r) => r.name).sort(), ['_uetsid', '_ym_uid', 'fbclid', 'hubspotutk', 'ttclid']);
       assert.equal(store.removed.some((r) => r.url.includes('google.com') || r.name === 'storefront_digest'), false);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it('protects 100% of Haravan, Cloudflare, Google, Facebook, TikTok, Upwork, Shopify, and Sapo auth cookies above 2600 cookies', async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+    try {
+      const authCookies: FakeCookie[] = [
+        cookie({ name: 'storefront_digest', domain: '.hangquoctai.myharavan.com', value: 'keep' }),
+        cookie({ name: 'idsrv.session', domain: '.accounts.haravan.com', value: 'keep' }),
+        cookie({ name: 'idsv.device', domain: '.accounts.haravan.com', value: 'keep' }),
+        cookie({ name: 'hrv_session', domain: '.hangquoctai.myharavan.com', value: 'keep' }),
+        cookie({ name: 'cf_clearance', domain: '.dash.cloudflare.com', value: 'keep' }),
+        cookie({ name: '__cf_bm', domain: '.dash.cloudflare.com', value: 'keep' }),
+        cookie({ name: 'SID', domain: '.google.com', value: 'keep' }),
+        cookie({ name: 'SAPISID', domain: '.youtube.com', value: 'keep' }),
+        cookie({ name: 'c_user', domain: '.facebook.com', value: 'keep' }),
+        cookie({ name: 'xs', domain: '.facebook.com', value: 'keep' }),
+        cookie({ name: 'fr', domain: '.facebook.com', value: 'keep' }),
+        cookie({ name: 'sessionid', domain: '.tiktok.com', value: 'keep' }),
+        cookie({ name: 'sid_tt', domain: '.tiktok.com', value: 'keep' }),
+        cookie({ name: 'ttwid', domain: '.tiktok.com', value: 'keep' }),
+        cookie({ name: 'master_access_token', domain: '.upwork.com', value: 'keep' }),
+        cookie({ name: '_shopify_essential', domain: '.shop.myshopify.com', value: 'keep' }),
+        cookie({ name: 'secure_customer_sig', domain: '.shop.myshopify.com', value: 'keep' }),
+        cookie({ name: 'sapo_admin_session', domain: '.shop.mysapo.net', value: 'keep' }),
+      ];
+      const store = new FakePressureStore([
+        ...filler(2610, '.misc.example.com'),
+        ...authCookies,
+        cookie({ name: '_fbp', domain: '.hangquoctai.myharavan.com', value: 'drop' }),
+      ]);
+      armPressure(store, { now: () => 1_000_000 });
+      store.change(cookie({ name: 'x' }), 'inserted', false);
+      mock.timers.tick(5);
+      await settle();
+      await settle();
+
+      assert.deepEqual(store.removed.map((r) => r.name), ['_fbp']);
+      for (const protectedCookie of authCookies) {
+        assert.equal(isCookieJarProtected(protectedCookie), true, protectedCookie.name);
+        assert.equal(
+          store.removed.some((r) => r.name === protectedCookie.name),
+          false,
+          `protected cookie ${protectedCookie.name} must never be removed`
+        );
+      }
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it('prunes pure ad-tech SSP/DSP domain cookies while preserving first-party/SaaS cookies', async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+    try {
+      assert.equal(isCookieJarAdTechDomain('.pubmatic.com'), true);
+      assert.equal(isCookieJarAdTechDomain('pixel.rubiconproject.com'), true);
+      assert.equal(isCookieJarAdTechDomain('.criteo.com'), true);
+      assert.equal(isCookieJarAdTechDomain('.google.com'), false);
+      assert.equal(isCookieJarAdTechDomain('.upwork.com'), false);
+      assert.equal(isCookieJarAdTechDomain('.dash.cloudflare.com'), false);
+      assert.equal(isCookieJarAdTechDomain('.capcut.com'), false);
+      assert.equal(isCookieJarAdTechDomain('.hangquoctai.myharavan.com'), false);
+
+      const store = new FakePressureStore([
+        ...filler(2450, '.firstparty.example.com'),
+        ...filler(32, '.pubmatic.com', 'pm_'),
+        ...filler(28, '.rubiconproject.com', 'rp_'),
+        ...filler(15, 'rtb.criteo.com', 'cr_'),
+        cookie({ name: 'ui_pref', domain: '.upwork.com', value: 'keep' }),
+        cookie({ name: 'cf_pref', domain: '.dash.cloudflare.com', value: 'keep' }),
+        cookie({ name: 'editor_mode', domain: '.capcut.com', value: 'keep' }),
+        cookie({ name: 'theme_pref', domain: '.hangquoctai.myharavan.com', value: 'keep' }),
+      ]);
+      const records = armPressure(store, { now: () => 1_000_000 });
+      store.change(cookie({ name: 'x' }), 'inserted', false);
+      mock.timers.tick(5);
+      await settle();
+      await settle();
+
+      assert.equal(store.removed.length, 75, 'all 75 pure ad-tech cookies should be pruned in garbage pass');
+      assert.equal(
+        store.removed.every((r) => /pubmatic|rubiconproject|criteo/.test(r.url)),
+        true
+      );
+      assert.equal(records.some((r) => r.action === 'garbage-pruned' && r.count === 75), true);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it('cuts full-jar scans and steady-state pressure logs across a 4h soak at 2639 cookies, while reacting immediately on eviction or >=3000', async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+    try {
+      let at = 1_000_000;
+      const store = new FakePressureStore(filler(2639, '.steady.example.com'));
+      const baseRemove = store.cookies.remove;
+      store.cookies.remove = async (url: string, name: string) => {
+        await baseRemove(url, name);
+        const host = new URL(url).hostname;
+        store.stored = store.stored.filter((c) => !(c.name === name && c.domain.replace(/^\./, '') === host));
+      };
+      const records = armPressure(store, { now: () => at });
+      assert.equal(COOKIE_JAR_PRESSURE_MAX_PERIOD_MS, 30 * 60_000);
+      assert.equal(COOKIE_JAR_CRITICAL_THRESHOLD, 3000);
+
+      // Simulate 4 hours (240 minutes) of steady-state browsing at 2,639 cookies where the same tracking
+      // cookies (_ga, _fbp on a handful of active domains) are rewritten every minute and pruned when scanned.
+      for (let minute = 0; minute < 240; minute += 1) {
+        if (minute > 0) {
+          at += 60_000;
+          mock.timers.tick(60_000);
+        }
+        const host = `.active${minute % 2}.example.com`;
+        for (const name of ['_ga', '_fbp']) {
+          if (!store.stored.some((c) => c.domain === host && c.name === name)) {
+            store.stored.push(cookie({ name, domain: host, value: `t-${minute}` }));
+          }
+        }
+        store.change(cookie({ name: '_ga', domain: host }), 'inserted', false);
+        mock.timers.tick(5);
+        await settle();
+        await settle();
+      }
+
+      const steadyGets = store.getCalls;
+      const steadyPressureLogs = records.filter((r) => r.action === 'pressure').length;
+      assert.ok(steadyGets <= 18, `expected <= 18 full-jar scans in 4h (was 240), got ${steadyGets}`);
+      assert.ok(steadyPressureLogs <= 6, `expected <= 6 steady-state pressure logs in 4h, got ${steadyPressureLogs}`);
+
+      // Crossing COOKIE_JAR_CRITICAL_THRESHOLD (3000) after the 30m backoff window expires must reset cadence back to 60s.
+      store.stored.push(...filler(400, '.surge.example.com'));
+      at += 31 * 60_000;
+      mock.timers.tick(31 * 60_000);
+      store.change(cookie({ name: 'surge1' }), 'inserted', false);
+      mock.timers.tick(5);
+      await settle();
+      await settle();
+      assert.equal(store.getCalls, steadyGets + 1, 'sweep after backoff interval observes >=3000 surge');
+
+      at += 65_000;
+      mock.timers.tick(65_000);
+      store.change(cookie({ name: 'surge2' }), 'inserted', false);
+      mock.timers.tick(5);
+      await settle();
+      await settle();
+      assert.equal(store.getCalls, steadyGets + 2, 'crossing >=3000 cookies must reset cadence back to 60s');
+
+      // Also verify an eviction during slow backoff bypasses 30m period and scans at base 60s.
+      store.stored = filler(2639, '.steady.example.com');
+      for (let i = 0; i < 6; i += 1) {
+        at += 31 * 60_000;
+        mock.timers.tick(31 * 60_000);
+        store.change(cookie({ name: `idle${i}` }), 'inserted', false);
+        mock.timers.tick(5);
+        await settle();
+      }
+      const beforeEvictionGets = store.getCalls;
+      at += 65_000;
+      mock.timers.tick(65_000);
+      store.change(cookie({ name: 'evicted_item', domain: '.steady.example.com' }), 'evicted', true);
+      mock.timers.tick(5);
+      await settle();
+      assert.equal(store.getCalls, beforeEvictionGets + 1, 'eviction must bypass slow steady-state backoff');
     } finally {
       mock.timers.reset();
     }

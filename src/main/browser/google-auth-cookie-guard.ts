@@ -259,11 +259,14 @@ export function armGoogleAuthCookieGuard(
 /** Chromium purges the least-recently-used cookies of a store once it crosses ~3300. */
 export const COOKIE_JAR_PRUNE_THRESHOLD = 2000;
 export const COOKIE_JAR_PRESSURE_THRESHOLD = 2400;
+export const COOKIE_JAR_CRITICAL_THRESHOLD = 3000;
 export const COOKIE_JAR_PRESSURE_DEBOUNCE_MS = 5000;
 /** A full `cookies.get({})` of a crowded jar is not free: never more often than this. */
 export const COOKIE_JAR_PRESSURE_PERIOD_MS = 60_000;
+export const COOKIE_JAR_PRESSURE_MAX_PERIOD_MS = 30 * 60_000;
 /** Throttle steady-state pressure/small-prune log emission to one summary per 10 minutes unless a delta/burst triggers early. */
 export const COOKIE_JAR_PRESSURE_LOG_WINDOW_MS = 10 * 60_000;
+export const COOKIE_JAR_STEADY_LOG_MULTIPLIER = 6;
 export const COOKIE_JAR_PRESSURE_SIGNIFICANT_DELTA = 100;
 export const COOKIE_JAR_PRUNE_BURST_THRESHOLD = 25;
 export const COOKIE_JAR_PRESSURE_HYSTERESIS = 100;
@@ -313,10 +316,18 @@ const STOREFRONT_DOMAIN_PATTERN = /(^|\.)(haravan\.com|myharavan\.com|myshopify\
 
 /** Sign-in and session state of any platform: never a pruning candidate. */
 const AUTH_COOKIE_PATTERNS: readonly RegExp[] = [
-  /^(ids|\.?aspnet|_secure_admin|sapo_|sid)/i,
-  /^(c_user|xs|datr|sb)$/i,
+  /^(ids(v|rv)?|\.?aspnet|_secure_admin|sapo_|sid)/i,
+  /^__RequestVerificationToken$/i,
+  /^(c_user|xs|datr|sb|fr|presence|csm)$/i,
+  /^(__cf_bm|cf_clearance|__cflb|__cfruid|cf_use_ob)$/i,
+  /^(sessionid|sessionid_ss|sid_tt|uid_tt|sid_guard|passport_csrf_token|ttwid|msToken|odin_tt)$/i,
+  /^(master_access_token|oauth2_global_js_token|user_uid|console_user|csrf|xsrf|logged_in|remember_user_token|passport)/i,
+  /^(_shopify_essential|secure_customer_sig|customer_sig|cart_sig|_secure_session_id|hrv_session|_haravan_session)$/i,
   /session|token|auth/i,
 ];
+
+/** Pure third-party SSP/DSP/cookie-sync domains that hold zero user sessions. */
+const ADTECH_TRACKER_DOMAIN_PATTERN = /(^|\.)(pubmatic\.com|rubiconproject\.com|adnxs\.com|criteo\.com|casalemedia\.com|openx\.net|adsrvr\.org|bidswitch\.net|demdex\.net|rlcdn\.com|taboola\.com|outbrain\.com|sharethrough\.com|33across\.com|smartadserver\.com|id5-sync\.com|tapad\.com|bluekai\.com|quantserve\.com|scorecardresearch\.com|mathtag\.com|teads\.tv|triplelift\.com|gumgum\.com|contextweb\.com|adform\.net|eyeota\.net|yieldmo\.com|lijit\.com|indexww\.com|mgid\.com)$/i;
 
 function isProtectedGoogleHost(domain: string): boolean {
   const host = domain.toLowerCase().replace(/^\./, '');
@@ -338,6 +349,10 @@ export function isCookieJarStorefrontUiCookie(cookie: { name: string; domain: st
   return STOREFRONT_DOMAIN_PATTERN.test(cookie.domain.replace(/^\./, '')) && STOREFRONT_UI_COOKIE_PATTERN.test(cookie.name);
 }
 
+export function isCookieJarAdTechDomain(domain: string): boolean {
+  return ADTECH_TRACKER_DOMAIN_PATTERN.test(domain.toLowerCase().replace(/^\./, ''));
+}
+
 type JarCookie = CapsuleMigrationCookie & { domain: string; path: string };
 
 const cookieJarPressureArmed = new WeakSet<object>();
@@ -356,7 +371,7 @@ export function armCookieJarPressureGuard(
 
   const debounceMs = options.debounceMs ?? COOKIE_JAR_PRESSURE_DEBOUNCE_MS;
   const periodMs = options.periodMs ?? COOKIE_JAR_PRESSURE_PERIOD_MS;
-  const maxPeriodMs = Math.max(periodMs, options.maxPeriodMs ?? periodMs * 5);
+  const maxPeriodMs = Math.max(periodMs, options.maxPeriodMs ?? COOKIE_JAR_PRESSURE_MAX_PERIOD_MS);
   const pruneThreshold = options.pruneThreshold ?? COOKIE_JAR_PRUNE_THRESHOLD;
   const pressureThreshold = options.pressureThreshold ?? COOKIE_JAR_PRESSURE_THRESHOLD;
   const hysteresis = Math.max(0, options.hysteresis ?? COOKIE_JAR_PRESSURE_HYSTERESIS);
@@ -380,14 +395,15 @@ export function armCookieJarPressureGuard(
     action: 'garbage-pruned' | 'storefront-ui-pruned',
     totalCookies: number,
     count: number,
-    atNow: number
+    atNow: number,
+    effectiveLogWindowMs: number = logWindowMs
   ): void => {
     if (count <= 0) return;
     const state = pruneLogState[action];
     const cumulativeCount = state.suppressedCount + count;
     const shouldEmit =
       state.lastAt === Number.NEGATIVE_INFINITY ||
-      atNow - state.lastAt >= logWindowMs ||
+      atNow - state.lastAt >= effectiveLogWindowMs ||
       count >= COOKIE_JAR_PRUNE_BURST_THRESHOLD ||
       cumulativeCount >= COOKIE_JAR_PRUNE_BURST_THRESHOLD;
     if (!shouldEmit) {
@@ -441,11 +457,15 @@ export function armCookieJarPressureGuard(
     }
     const total = all.length;
     const at = now();
+    const effectiveLogWindowMs =
+      steadyLowYieldSweeps >= 3 && total < COOKIE_JAR_CRITICAL_THRESHOLD
+        ? logWindowMs * COOKIE_JAR_STEADY_LOG_MULTIPLIER
+        : logWindowMs;
     if (total > pressureThreshold) {
       const shouldLogPressure =
         !pressureActive ||
         lastPressureLogAt === Number.NEGATIVE_INFINITY ||
-        at - lastPressureLogAt >= logWindowMs ||
+        at - lastPressureLogAt >= effectiveLogWindowMs ||
         Math.abs(total - lastPressureTotal) >= COOKIE_JAR_PRESSURE_SIGNIFICANT_DELTA;
       pressureActive = true;
       if (shouldLogPressure) {
@@ -482,14 +502,14 @@ export function armCookieJarPressureGuard(
       return;
     }
 
-    // 1. Tracking garbage and cookies that are already dead, on every domain.
+    // 1. Tracking garbage, expired cookies, and pure ad-tech SSP/DSP cookies, never touching protected auth/sessions.
     const garbage = all.filter((cookie) => {
       if (isCookieJarProtected(cookie)) return false;
       const expired = typeof cookie.expirationDate === 'number' && cookie.expirationDate * 1000 <= at;
-      return expired || isCookieJarTrackingCookie(cookie.name);
+      return expired || isCookieJarTrackingCookie(cookie.name) || isCookieJarAdTechDomain(cookie.domain);
     });
     const garbageRemoved = await removeAll(garbage);
-    if (garbageRemoved > 0) emitPruneLog('garbage-pruned', total, garbageRemoved, at);
+    if (garbageRemoved > 0) emitPruneLog('garbage-pruned', total, garbageRemoved, at, effectiveLogWindowMs);
 
     // 2. Still crowded: storefront interface cookies, the ones expiring soonest first.
     let uiRemoved = 0;
@@ -502,19 +522,25 @@ export function armCookieJarPressureGuard(
         .sort((a, b) => (a.expirationDate ?? Number.MAX_SAFE_INTEGER) - (b.expirationDate ?? Number.MAX_SAFE_INTEGER))
         .slice(0, remaining - pruneThreshold);
       uiRemoved = await removeAll(ui);
-      if (uiRemoved > 0) emitPruneLog('storefront-ui-pruned', remaining, uiRemoved, at);
+      if (uiRemoved > 0) emitPruneLog('storefront-ui-pruned', remaining, uiRemoved, at, effectiveLogWindowMs);
     }
 
     const totalRemoved = garbageRemoved + uiRemoved;
     const remainingAfter = total - totalRemoved;
     const deltaChanged = lastSweepTotal > 0 && Math.abs(total - lastSweepTotal) >= COOKIE_JAR_PRESSURE_SIGNIFICANT_DELTA;
-    if (remainingAfter <= pruneThreshold || totalRemoved >= COOKIE_JAR_PRESSURE_LOW_YIELD_THRESHOLD || deltaChanged) {
+    if (
+      remainingAfter <= pruneThreshold ||
+      totalRemoved >= COOKIE_JAR_PRESSURE_LOW_YIELD_THRESHOLD ||
+      deltaChanged ||
+      remainingAfter >= COOKIE_JAR_CRITICAL_THRESHOLD
+    ) {
       steadyLowYieldSweeps = 0;
       effectivePeriodMs = periodMs;
     } else {
       steadyLowYieldSweeps += 1;
       if (steadyLowYieldSweeps >= 3) {
-        effectivePeriodMs = Math.min(maxPeriodMs, periodMs * Math.min(5, steadyLowYieldSweeps - 1));
+        const multiplier = Math.pow(2, Math.min(5, steadyLowYieldSweeps - 2));
+        effectivePeriodMs = Math.min(maxPeriodMs, periodMs * multiplier);
       }
     }
     lastSweepTotal = total;
@@ -523,9 +549,10 @@ export function armCookieJarPressureGuard(
   let timer: NodeJS.Timeout | undefined;
   let lastSweepAt = Number.NEGATIVE_INFINITY;
   let running = false;
-  const schedule = (): void => {
+  const schedule = (urgent = false): void => {
     if (timer || running) return;
-    if (now() - lastSweepAt < effectivePeriodMs) return;
+    const minIntervalMs = urgent ? periodMs : effectivePeriodMs;
+    if (now() - lastSweepAt < minIntervalMs) return;
     timer = setTimeout(() => {
       timer = undefined;
       running = true;
@@ -539,10 +566,16 @@ export function armCookieJarPressureGuard(
     timer.unref?.();
   };
 
-  // Writes and evictions are the only moments the count can rise.
+  // Writes and evictions are the only moments the count can rise. Evictions exit slow backoff immediately.
   cookies.on('changed', (...args: unknown[]) => {
     const [, , cause, removed] = args;
-    if (removed === false || cause === 'evicted') schedule();
+    if (cause === 'evicted') {
+      steadyLowYieldSweeps = 0;
+      effectivePeriodMs = periodMs;
+      schedule(true);
+    } else if (removed === false) {
+      schedule(false);
+    }
   });
   return true;
 }
