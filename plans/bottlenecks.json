@@ -431,12 +431,22 @@
       "severity": "P1",
       "status": "closed",
       "evidence": "The proxy carried a hand-maintained CLIENT_TIMEOUT_MS table (8 entries, 30 s default) while the catalogue grew to a 180 s policy (browser.visual_compare). theme.debug_bundle carried a 60 s policy with no table entry, so the 30 s default fired first, and the human-read verdict at .canary/CORE-BOTTLENECKS.md:402 had already recorded this class as fixed.",
-      "closedBy": "The per-tool table is deleted; the proxy owns one ceiling (DEFAULT_CLIENT_TIMEOUT_MS = 240000) and scripts/check-mcp-budget-dominance.mjs runs inside `compile`, builds the real catalogue, and fails when the ceiling stops dominating the largest policy, when a per-tool table reappears, or when a routing row is a no-op.",
+      "closedBy": "The per-tool table is deleted; the proxy owns one ceiling (DEFAULT_CLIENT_TIMEOUT_MS = 240000) and `compile` runs `scripts/run-post-emit-checks.mjs` which runs `scripts/check-mcp-budget-dominance.mjs`, building the real catalogue and failing when the ceiling stops dominating the largest policy, when a per-tool table reappears, or when a routing row is a no-op.",
       "predicate": {
-        "kind": "script-matches",
-        "script": "compile",
-        "pattern": "check-mcp-budget-dominance",
-        "negate": true
+        "kind": "any-of",
+        "predicates": [
+          {
+            "kind": "script-matches",
+            "script": "compile",
+            "pattern": "run-post-emit-checks|check-mcp-budget-dominance",
+            "negate": true
+          },
+          {
+            "kind": "file-absent-regex",
+            "file": "scripts/run-post-emit-checks.mjs",
+            "pattern": "check-mcp-budget-dominance\\.mjs"
+          }
+        ]
       }
     },
     {
@@ -463,10 +473,20 @@
       "evidence": "Measured sweep 2026-09-16: `node scripts/check-mcp-budget-dominance.mjs` reports 20 shadowing rows at HEAD (anti.browser.tabs.create/.activate/.close, anti.browser.navigate/.reload/.set_viewport/.get_viewport, anti.inspect.dom/.styles/.region/.page_inventory, anti.agent.cursor.* (7), anti.agent.sequence, anti.trace.interaction). Per-row evidence gathered by invoking each registration and each routing target through a recording port: 19 of 20 bind the same port method with the same required set and risk class, so for those rows the routing row substitutes no semantics and its removal would be behaviour-preserving. The 20th diverged and was a real defect: anti.agent.cursor.move advertised 'move' but its registration bound agentHover while the routing row sent it to browser.agent-move (agentMove), so the two paths disagreed and the advertised name hovered or moved depending on which path ran; the registration now binds agentMove. The invariant is asserted per row by test/unit/mcp-core-parity.test.mjs ('every shadowing routing row agrees with its registration on the port method'). Rows are NOT retired: retiring a redundant row is a wire-name change that still needs its own behaviour proof, and 2 rows (anti.browser.tabs.create, anti.agent.sequence) advertise schemas that differ from their target's, so removal would also move payload validation.",
       "closedBy": "Re-verified 2026-09-19: the single divergent row (anti.agent.cursor.move advertised 'move' while its registration bound agentHover) is fixed, the parity suite is green (10/10, 0 divergent rows), and the 19 behaviour-preserving rows plus 2 schema-differing rows make what remains alias retirement — a backlog item, not a correctness defect",
       "predicate": {
-        "kind": "script-matches",
-        "script": "compile",
-        "pattern": "check-mcp-budget-dominance",
-        "negate": true
+        "kind": "any-of",
+        "predicates": [
+          {
+            "kind": "script-matches",
+            "script": "compile",
+            "pattern": "run-post-emit-checks|check-mcp-budget-dominance",
+            "negate": true
+          },
+          {
+            "kind": "file-absent-regex",
+            "file": "scripts/run-post-emit-checks.mjs",
+            "pattern": "check-mcp-budget-dominance\\.mjs"
+          }
+        ]
       },
       "reVerifyWith": "run `node scripts/check-mcp-budget-dominance.mjs` for the shadow count and `node --test test/unit/mcp-core-parity.test.mjs` for the per-row port-method agreement; retire a row only after an omp-mcp-adapter case proves the dispatched-name change is behaviour-preserving. If this reopens, the compile chain lost the dominance check"
     },
