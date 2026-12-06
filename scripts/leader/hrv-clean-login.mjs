@@ -54,6 +54,12 @@ const emit = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`);
 /** A timer that never keeps the process alive: it only bounds a race, the children own the event loop. */
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms).unref());
 
+function envWithoutElectronRunAsNode(baseEnv = process.env) {
+  const clean = { ...baseEnv };
+  delete clean.ELECTRON_RUN_AS_NODE;
+  return clean;
+}
+
 export function parseArgs(argv) {
   const flags = {
     job: null,
@@ -150,12 +156,31 @@ function otpSync(script, args, env) {
 function otpWait(script, args, env) {
   const child = spawn(process.execPath, [script, ...args], { env, stdio: ["ignore", "pipe", "ignore"], windowsHide: true, shell: false });
   let out = "";
+  let settled = false;
   child.stdout.on("data", (d) => (out += d));
   const done = new Promise((resolve) => {
-    child.on("error", () => resolve({ code: 3, json: {} }));
-    child.on("close", (code) => resolve({ code: code ?? 3, json: lastJson(out) }));
+    child.on("error", () => {
+      settled = true;
+      resolve({ code: 3, json: {} });
+    });
+    child.on("close", (code) => {
+      settled = true;
+      resolve({ code: code ?? 3, json: lastJson(out) });
+    });
   });
-  return { done, kill: () => child.kill() };
+  return {
+    done,
+    kill: () => {
+      if (!settled) {
+        try {
+          child.kill();
+        } catch {}
+      }
+      try {
+        child.stdout?.destroy();
+      } catch {}
+    },
+  };
 }
 
 /** Resolve `hrv` to its JS entry on Windows when installed under %APPDATA%\npm so we spawn node directly (clean stop, no cmd.exe orphan). */
@@ -177,7 +202,7 @@ function startHrv(org, env) {
     resolved.mode === "node"
       ? spawn(process.execPath, [resolved.target, ...args], { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: false })
       : // Every argument is fixed or validated above (numeric org), so a shell for the .cmd shim on Windows adds no injection surface.
-        spawn(resolved.target, args, { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: process.platform === "win32" });
+        spawn(resolved.target, args, { env: envWithoutElectronRunAsNode(env), stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: process.platform === "win32" });
   let seen = "";
   let ready;
   const readyPromise = new Promise((resolve) => (ready = resolve));
@@ -222,7 +247,13 @@ function launchChrome(chromePath, url, env = process.env) {
   if (env.HRV_CLEAN_LOGIN_SKIP_CHROME_SPAWN === "1") {
     return { userDataDir, pid: 0 };
   }
-  const child = spawn(chromePath, buildChromeArgs(userDataDir, url), { detached: true, stdio: "ignore", windowsHide: false, shell: false });
+  const child = spawn(chromePath, buildChromeArgs(userDataDir, url), {
+    env: envWithoutElectronRunAsNode(env),
+    detached: true,
+    stdio: "ignore",
+    windowsHide: false,
+    shell: false,
+  });
   child.on("error", () => {});
   child.unref();
   return { userDataDir, pid: child.pid ?? 0 };
@@ -238,7 +269,7 @@ async function resolveDriverFactory(env, deps) {
   return createWindowsChromeDriver;
 }
 
-async function verifyTargetForeground(driver, hwnd, allowedPids, { includeDocProbe = true } = {}) {
+async function verifyTargetForeground(driver, hwnd, allowedPids, { includeDocProbe = true, requireUrl = false } = {}) {
   const ins = await driver.inspect(hwnd, { includeDocProbe });
   const pids = Array.isArray(ins.allowedPids) && ins.allowedPids.length > 0 ? ins.allowedPids : allowedPids;
   const verdict = validateForegroundWindow({
@@ -248,6 +279,7 @@ async function verifyTargetForeground(driver, hwnd, allowedPids, { includeDocPro
     foregroundPid: ins.foregroundPid,
     title: ins.title,
     url: ins.url,
+    requireUrl,
   });
   return { ins, pids, verdict };
 }
@@ -336,6 +368,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       }
       emit({ status: "LOGIN_URL_READY", account: flags.account, url: DEFAULT_LOGIN_URL, note: "open it in a clean desktop Chrome (no remote debugging); no browser was launched" });
       pendingOtp = otpWait(otpScript, ["--since", String(t0), "--account", flags.account, "--job", flags.job, "--wait", String(Math.max(1, Math.floor((deadline - Date.now()) / 1000)))], env);
+      clipboardTouched = true;
       const first = await Promise.race([pendingOtp.done.then((r) => ({ kind: "otp", ...r })), hrv.done.then((r) => ({ kind: "hrv", ...r }))]);
 
       if (first.kind === "hrv") {
@@ -508,6 +541,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
 
     const otpWaitSec = Math.max(1, Math.floor((deadline - Date.now()) / 1000));
     pendingOtp = otpWait(otpScript, ["--since", String(t0), "--account", flags.account, "--job", flags.job, "--wait", String(otpWaitSec)], env);
+    clipboardTouched = true;
 
     // Phase 1 after submit: verify Turnstile passed and page moved to OTP (or OTP already arrived / hrv finished).
     const turnstileDeadline = Math.min(deadline, Date.now() + flags.turnstileWaitSec * 1000);
@@ -605,7 +639,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     clipboardTouched = true;
     emit({ status: "OTP_COPIED_TO_CLIPBOARD", account: flags.account, len: otpResult.json.len ?? null, ageSec: otpResult.json.ageSec ?? null });
 
-    const prePaste = await verifyTargetForeground(driver, targetHwnd, allowedPids, { includeDocProbe: true });
+    const prePaste = await verifyTargetForeground(driver, targetHwnd, allowedPids, { includeDocProbe: true, requireUrl: true });
     allowedPids = prePaste.pids;
     if (!prePaste.verdict.ok) {
       otpSync(otpScript, ["--clear"], env);
@@ -615,7 +649,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     }
 
     await driver.focusDocumentInput(targetHwnd, "otp");
-    const preSendPaste = await verifyTargetForeground(driver, targetHwnd, allowedPids, { includeDocProbe: false });
+    const preSendPaste = await verifyTargetForeground(driver, targetHwnd, allowedPids, { includeDocProbe: false, requireUrl: true });
     allowedPids = preSendPaste.pids;
     if (!preSendPaste.verdict.ok) {
       otpSync(otpScript, ["--clear"], env);
@@ -658,24 +692,32 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
         emit({ status: "HRV_LOGIN_FAILED", code: outcome.code });
         return 1;
       }
+      let post = null;
       try {
-        const post = await verifyTargetForeground(driver, targetHwnd, allowedPids, { includeDocProbe: true });
-        if (post.verdict.ok && !post.ins.turnstileChallenge) {
-          if (!enterSent && Date.now() - pasteTime >= 2200 && isHaravanOtpUrl(post.ins.url)) {
-            enterSent = true;
-            await driver.pressEnter({ hwnd: targetHwnd, allowedPids });
-          } else if (!consentClicked && post.ins.hasConsentButton && isHaravanAccountUrl(post.ins.url) && !isHaravanOtpUrl(post.ins.url)) {
-            consentClicked = true;
-            await driver.clickConsentIfPresent({ hwnd: targetHwnd });
-          }
-        }
+        post = await verifyTargetForeground(driver, targetHwnd, allowedPids, { includeDocProbe: true });
       } catch {}
+      if (post?.ins?.turnstileChallenge) {
+        emit({ status: "NEEDS_HUMAN_TURNSTILE", account: flags.account, reason: "Cloudflare Turnstile challenge appeared after pasting OTP; stopping without touching it." });
+        return 4;
+      }
+      if (post?.verdict?.ok) {
+        if (!enterSent && Date.now() - pasteTime >= 2200 && isHaravanOtpUrl(post.ins.url)) {
+          enterSent = true;
+          await driver.pressEnter({ hwnd: targetHwnd, allowedPids }).catch(() => {});
+        } else if (!consentClicked && post.ins.hasConsentButton && isHaravanAccountUrl(post.ins.url) && !isHaravanOtpUrl(post.ins.url)) {
+          consentClicked = true;
+          await driver.clickConsentIfPresent({ hwnd: targetHwnd }).catch(() => {});
+        }
+      }
     }
 
     emit({ status: "LOGIN_TIMEOUT", reason: "OTP was pasted and clipboard cleared, but hrv login did not finish in time" });
     return 1;
   } finally {
-    if (pendingOtp) pendingOtp.kill();
+    if (pendingOtp) {
+      pendingOtp.kill();
+      await Promise.race([pendingOtp.done, sleep(500)]);
+    }
     if (clipboardTouched) otpSync(otpScript, ["--clear"], env);
     if (driver) await driver.closeChromeAndQuit(targetHwnd || "0").catch(() => {});
     else if (userDataDir) {

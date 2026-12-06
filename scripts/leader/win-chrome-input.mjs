@@ -60,8 +60,9 @@ export function detectTurnstileChallengeText(texts) {
 /**
  * Pure verifier run before every OS keystroke or paste.
  * Checks foreground HWND match, allowed PID membership, and URL/title belonging to accounts.haravan.com.
+ * When `requireUrl` is true, an empty address-bar URL is rejected even if the window title mentions Haravan.
  */
-export function validateForegroundWindow({ expectedHwnd, allowedPids, foregroundHwnd, foregroundPid, title, url }) {
+export function validateForegroundWindow({ expectedHwnd, allowedPids, foregroundHwnd, foregroundPid, title, url, requireUrl = false }) {
   if (!expectedHwnd || String(expectedHwnd) === "0") {
     return { ok: false, code: WRONG_FOREGROUND_WINDOW, reason: "no target Chrome window handle" };
   }
@@ -83,11 +84,20 @@ export function validateForegroundWindow({ expectedHwnd, allowedPids, foreground
     }
     return { ok: true };
   }
+  if (requireUrl) {
+    return { ok: false, code: WRONG_FOREGROUND_WINDOW, reason: "foreground Chrome URL is empty (accounts.haravan.com URL required)" };
+  }
   // If Chrome omnibox temporarily returns empty text while loading/switching, require explicit Haravan title (never New Tab).
   if (cleanTitle && /haravan/i.test(cleanTitle) && !/^(new tab|tab mới|google chrome)$/i.test(cleanTitle)) {
     return { ok: true };
   }
   return { ok: false, code: WRONG_FOREGROUND_WINDOW, reason: "could not verify accounts.haravan.com URL or Haravan title on foreground window" };
+}
+
+function envWithoutElectronRunAsNode(baseEnv = process.env) {
+  const clean = { ...baseEnv };
+  delete clean.ELECTRON_RUN_AS_NODE;
+  return clean;
 }
 
 export async function createWindowsChromeDriver({ launchedPid = 0, userDataDir = "" } = {}) {
@@ -97,6 +107,7 @@ export async function createWindowsChromeDriver({ launchedPid = 0, userDataDir =
     "powershell.exe",
     ["-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "Bypass", "-File", PS_HELPER_PATH],
     {
+      env: envWithoutElectronRunAsNode(process.env),
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       shell: false,

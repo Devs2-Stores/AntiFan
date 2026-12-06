@@ -151,7 +151,17 @@ for (const spec of GENERATED_RENDERER_ASSETS) {
 // Copy scripts to .compiled/scripts for standalone deployment
 const scriptsSrcDir = path.join(ROOT, 'scripts');
 const scriptsOutDir = path.join(COMPILED_ROOT, 'scripts');
-const scriptsToCopy = ['antifan-agent.cjs', 'antifan-agent.cmd', 'antifan-omp-mcp.cjs', 'dev-watcher-helpers.mjs', 'lighthouse-run.mjs'];
+const scriptsToCopy = [
+  'antifan-agent.cjs',
+  'antifan-agent.cmd',
+  'antifan-omp-mcp.cjs',
+  'dev-watcher-helpers.mjs',
+  'lighthouse-run.mjs',
+  'leader/hrv-clean-login.mjs',
+  'leader/otp-fetch.mjs',
+  'leader/win-chrome-input.mjs',
+  'leader/win-chrome-input.ps1',
+];
 for (const scriptFile of scriptsToCopy) {
   const src = path.join(scriptsSrcDir, scriptFile);
   const dst = path.join(scriptsOutDir, scriptFile);

@@ -26,6 +26,7 @@ const NEW_TOOLS = [
   'anti.browser.extract',
   'anti.automation.list',
   'anti.automation.runs',
+  'anti.hrv.clean_login',
 ];
 
 test('every new probe tool is advertised once and maps to its own bridge capability', () => {
@@ -311,4 +312,18 @@ test('anti.browser.extract is read-safe, uses ambient tabId, and requires one ex
       { required: ['fetchJson'] },
     ],
   });
+});
+
+test('anti.hrv.clean_login is never read-safe, requires job, and exposes only whitelisted fields', () => {
+  const found = row('anti.hrv.clean_login');
+  assert.ok(found, 'anti.hrv.clean_login is advertised');
+  assert.equal(proxy.READ_SAFE_CAPABILITIES['anti.hrv.clean_login'], undefined, 'clean_login has login side-effects and must never be replay-safe');
+  assert.equal(proxy.ambientTargetFieldFor('anti.hrv.clean_login'), undefined);
+  assert.deepEqual(found[3], ['job']);
+  const props = found[2];
+  for (const key of ['job', 'account', 'org', 'timeoutSec', 'turnstileWaitSec', 'dryRun']) {
+    assert.ok(key in props, `anti.hrv.clean_login advertises ${key}`);
+  }
+  assert.ok(!('chromePath' in props), 'must not accept arbitrary chromePath');
+  assert.ok(!('noChrome' in props), 'must not accept noChrome');
 });

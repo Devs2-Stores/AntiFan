@@ -127,8 +127,16 @@ export async function createDriver(ctx) {
         url = "https://other-site.example";
         title = "Other";
       }
+      if (scenario.wrongBeforePaste === "empty-url-haravan-title" && step === "otp") {
+        url = "";
+        title = "Đăng nhập - Haravan";
+      }
       if (scenario.turnstileOn === "initial" && step === "login") turnstileChallenge = true;
       if (scenario.turnstileOn === "after-submit" && step === "submitted") turnstileChallenge = true;
+      if (scenario.turnstileOn === "after-paste" && step === "post-paste") {
+        url = "https://accounts.haravan.com/account/verify-otp";
+        turnstileChallenge = true;
+      }
       flush();
       return {
         ok: true,
@@ -160,6 +168,7 @@ export async function createDriver(ctx) {
       trace.calls.push("pasteOtp");
       trace.pasted = true;
       trace.clipAtPaste = fs.existsSync(clipFile) ? fs.readFileSync(clipFile, "utf8") : null;
+      if (scenario.turnstileOn === "after-paste") step = "post-paste";
       flush();
       return { ok: true, code: "OK" };
     },
@@ -261,6 +270,11 @@ describe("win-chrome-input pure verifiers", () => {
     assert.equal(validateForegroundWindow({ ...base, url: "https://google.com" }).code, WRONG_FOREGROUND_WINDOW);
     assert.equal(validateForegroundWindow({ ...base, url: "", title: "New Tab" }).code, WRONG_FOREGROUND_WINDOW);
     assert.deepEqual(validateForegroundWindow({ ...base, url: "", title: "Đăng nhập - Haravan" }), { ok: true });
+    assert.equal(
+      validateForegroundWindow({ ...base, url: "", title: "Đăng nhập - Haravan", requireUrl: true }).code,
+      WRONG_FOREGROUND_WINDOW,
+      "C2: requireUrl rejects empty omnibox URL even when title mentions Haravan",
+    );
   });
 
   test("detectTurnstileChallengeText identifies interactive challenge cues", () => {
@@ -426,11 +440,115 @@ describe("hrv-clean-login auto-input & multi-account scenarios", () => {
       const trace = JSON.parse(fs.readFileSync(traceFile, "utf8"));
       assert.equal(trace.pasted, false);
       assert.equal(trace.closed, true);
-      assert.equal(r.clip, null, "nothing written to clipboard");
+      assert.equal(
+        r.clip,
+        mode === "initial" ? null : "",
+        mode === "initial" ? "nothing written to clipboard" : "clipboard cleared on early exit after pendingOtp started (C4)",
+      );
       assert.equal(fs.existsSync(r.lockFile), false, "lock released");
       const last = r.events[r.events.length - 1];
       assert.equal(last.status, "NEEDS_HUMAN_TURNSTILE");
     }
+  });
+
+  test("(C2) empty Chrome omnibox URL before OTP paste rejects despite Haravan title, clears clipboard, and exits 6", async () => {
+    const OTP = "661188";
+    const w = await multiAccountWorker({ services: [{ otp: OTP, receivedAt: Date.now() + 5000 }] });
+    const id = ++seq;
+    const clipFile = path.join(TEMP, `clip-c2-${id}.txt`);
+    const traceFile = path.join(TEMP, `trace-c2-${id}.json`);
+    const driverPath = writeMockDriver({ wrongBeforePaste: "empty-url-haravan-title" }, traceFile, clipFile);
+    const { bin } = makeFakeHrv();
+
+    const r = await runCleanLogin(
+      ["--job", "c2-empty-url", "--chrome-path", process.execPath, "--timeout-sec", "15", "--turnstile-wait-sec", "5"],
+      {
+        ANTIFAN_SECRET_OTP_INBOX_URL: w.url,
+        ANTIFAN_SECRET_OTP_INBOX_KEY: READ_KEY,
+        HRV_BIN: bin,
+        HRV_CLEAN_LOGIN_OS_DRIVER: driverPath,
+        OTP_FETCH_CLIPBOARD_FILE: clipFile,
+      },
+    );
+    w.close();
+
+    assert.equal(r.code, 6, r.stdout + r.stderr);
+    const trace = JSON.parse(fs.readFileSync(traceFile, "utf8"));
+    assert.equal(trace.pasted, false, "must NOT paste OTP when address bar URL is empty even with Haravan title");
+    assert.equal(trace.closed, true);
+    assert.equal(r.clip, "");
+    assert.equal(fs.existsSync(r.lockFile), false);
+    assert.equal(r.events[r.events.length - 1].status, WRONG_FOREGROUND_WINDOW);
+  });
+
+  test("(C3) Turnstile appearing in post-paste wait loop stops immediately, cleans up, and exits 4 (NEEDS_HUMAN_TURNSTILE)", async () => {
+    const OTP = "332299";
+    const w = await multiAccountWorker({ services: [{ otp: OTP, receivedAt: Date.now() + 5000 }] });
+    const id = ++seq;
+    const clipFile = path.join(TEMP, `clip-c3-${id}.txt`);
+    const traceFile = path.join(TEMP, `trace-c3-${id}.json`);
+    const driverPath = writeMockDriver({ turnstileOn: "after-paste" }, traceFile, clipFile);
+    const { bin } = makeFakeHrv({ lifetimeMs: 60_000 });
+    const started = Date.now();
+
+    const r = await runCleanLogin(
+      ["--job", "c3-post-paste-ts", "--chrome-path", process.execPath, "--timeout-sec", "25", "--turnstile-wait-sec", "5"],
+      {
+        ANTIFAN_SECRET_OTP_INBOX_URL: w.url,
+        ANTIFAN_SECRET_OTP_INBOX_KEY: READ_KEY,
+        HRV_BIN: bin,
+        HRV_CLEAN_LOGIN_OS_DRIVER: driverPath,
+        OTP_FETCH_CLIPBOARD_FILE: clipFile,
+      },
+    );
+    w.close();
+
+    assert.equal(r.code, 4, r.stdout + r.stderr);
+    assert.ok(Date.now() - started < 10_000, "must abort immediately when Turnstile appears after paste");
+    const trace = JSON.parse(fs.readFileSync(traceFile, "utf8"));
+    assert.equal(trace.pasted, true);
+    assert.equal(trace.closed, true);
+    assert.equal(r.clip, "");
+    assert.equal(fs.existsSync(r.lockFile), false);
+    assert.equal(r.events[r.events.length - 1].status, "NEEDS_HUMAN_TURNSTILE");
+  });
+
+  test("(C4) killing pendingOtp on early exit clears clipboard even if child wrote OTP right before termination", async () => {
+    const id = ++seq;
+    const clipFile = path.join(TEMP, `clip-c4-${id}.txt`);
+    const traceFile = path.join(TEMP, `trace-c4-${id}.json`);
+    const raceOtpFetch = path.join(TEMP, `race-otp-fetch-${id}.mjs`);
+    fs.writeFileSync(
+      raceOtpFetch,
+      `import { spawnSync } from "node:child_process";
+import * as fs from "node:fs";
+const args = process.argv.slice(2);
+if (args.includes("--since")) {
+  if (process.env.OTP_FETCH_CLIPBOARD_FILE) fs.writeFileSync(process.env.OTP_FETCH_CLIPBOARD_FILE, "554433");
+  setTimeout(() => {}, 30000);
+} else {
+  const r = spawnSync(process.execPath, [${JSON.stringify(OTP_FETCH)}, ...args], { env: process.env, stdio: "inherit" });
+  process.exitCode = r.status ?? 3;
+}
+`,
+    );
+    const driverPath = writeMockDriver({ turnstileOn: "after-submit" }, traceFile, clipFile);
+    const { bin } = makeFakeHrv({ lifetimeMs: 60_000 });
+
+    const r = await runCleanLogin(
+      ["--job", "c4-race-clear", "--chrome-path", process.execPath, "--timeout-sec", "15", "--turnstile-wait-sec", "2"],
+      {
+        HRV_BIN: bin,
+        HRV_CLEAN_LOGIN_OTP_FETCH: raceOtpFetch,
+        HRV_CLEAN_LOGIN_OS_DRIVER: driverPath,
+        OTP_FETCH_CLIPBOARD_FILE: clipFile,
+      },
+    );
+
+    assert.equal(r.code, 4, r.stdout + r.stderr);
+    assert.equal(r.clip, "", "clipboard must be cleared after pendingOtp.kill() on early exit");
+    assert.equal(fs.existsSync(r.lockFile), false);
+    assert.equal(r.events[r.events.length - 1].status, "NEEDS_HUMAN_TURNSTILE");
   });
 
   test("(f2) when page advances to OTP (Turnstile passed) but otp-inbox has no code, exits 1 with OTP_TIMEOUT", async () => {

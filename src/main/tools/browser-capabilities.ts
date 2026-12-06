@@ -44,6 +44,7 @@ import { registerQaProbeCapabilities } from './qa-probe-capabilities';
 import { registerSheetCapabilities } from './sheet-capabilities';
 import { registerPerfCapabilities } from './perf-capabilities';
 import { registerExtractCapabilities } from './extract-capabilities';
+import { registerHrvLoginCapabilities } from './hrv-login-capabilities';
 import { unlockStorefront } from './storefront-unlock';
 import { recordFallbackTelemetry, FallbackTelemetryPayload } from '../telemetry/fallback-recorder';
 import { IssueRegister, VerificationVerdict } from '../session/issue-register';
@@ -4054,6 +4055,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
   registerSheetCapabilities(catalogue, browser);
   registerPerfCapabilities(catalogue, browser, getWorkspaceRoot);
   registerExtractCapabilities(catalogue, browser);
+  registerHrvLoginCapabilities(catalogue);
 
   catalogue.register({
     name: 'theme.assert_cart',
