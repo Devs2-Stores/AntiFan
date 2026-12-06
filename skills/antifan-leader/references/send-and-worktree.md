@@ -1,5 +1,7 @@
 # `LJ send`, job worktrees and auto-closing workers
 
+> **Lưu ý (đã gỡ):** Các tool MCP `terminal.*` đã bị gỡ ở commit `69bdfe95`; thay bằng `orca orchestration worker-start|send|worker-stop` và `orca terminal close`.
+
 ## `LJ send --job DIR --text "<text>"`
 
 One command for every worker state. It reads the job and picks the way itself (`--dry-run` prints the route and writes nothing):

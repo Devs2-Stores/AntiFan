@@ -1,5 +1,7 @@
 # Broadcast (`LJ broadcast`)
 
+> **Lưu ý (đã gỡ):** Các tool MCP `terminal.*` đã bị gỡ ở commit `69bdfe95`; thay bằng `orca orchestration worker-start|send|worker-stop` và `orca terminal close`.
+
 Gửi một thông điệp ngắn cùng lúc tới các worker còn sống thuộc những job đang mở của Leader (`scripts/leader/broadcast.mjs`, gọi qua `scripts/leader/leader-job.mjs`).
 
 ## Cú pháp

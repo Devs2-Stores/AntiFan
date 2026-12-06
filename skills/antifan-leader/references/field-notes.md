@@ -1,5 +1,7 @@
 # Field notes (dated, not loaded by default)
 
+> **Lưu ý (đã gỡ):** Các tool MCP `terminal.*` đã bị gỡ ở commit `69bdfe95`; thay bằng `orca orchestration worker-start|send|worker-stop` và `orca terminal close`.
+
 Incident logs behind the rules. Nothing here is required reading.
 
 ## 2026-11-07 wait-workers wake loop

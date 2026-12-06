@@ -1,9 +1,11 @@
 # Case: process F1GENZ feedback of Tài ("xử lý feedback", "xử lý feedback Taiz")
 
+> **Lưu ý (đã gỡ):** Các tool MCP `terminal.*` đã bị gỡ ở commit `69bdfe95`; thay bằng `orca orchestration worker-start|send|worker-stop` và `orca terminal close`.
+
 Read this file in full before touching a feedback job. Job bookkeeping (init, dispatch, wait, validate, verify, approve, close) is in `ledger-and-rounds.md`; discipline is in `leader-discipline.md`; the report contract is `report-contract.md`.
 
 ## Steps
-1. Open the dashboard in an AntiFan tab: `anti.browser.tabs.create {url:"https://feedback.f1genz.dev/?host=Taiz&sort=time_asc", activate:false}`, then `anti.browser.wait {type:"dom-stable"}`. If it lands on Cloudflare Access login, stop and tell the user to sign in once in that tab.
+1. Open the dashboard in an AntiFan tab: `anti.browser.tabs.create {url:"https://feedback.f1genz.dev/?host=Taiz&sort=time_asc", activate:false}`, then `browser.wait {type:"dom-stable"}`. If it lands on Cloudflare Access login, stop and tell the user to sign in once in that tab.
 2. Rows (wait for data, then filter by host in code). Keep the stable `id`: row numbers shift.
    `(async()=>{for(let i=0;i<40&&!(typeof originalFeedback!=='undefined'&&originalFeedback.length);i++)await new Promise(r=>setTimeout(r,300));return originalFeedback.filter(r=>r.host==='Taiz'&&/^(Feedback|Pending)$/.test((r.stage||'').trim())).map(r=>({id:r.id,row:r.rowNumber,shop:r.shop,link:r.link,note:r.note,stage:r.stage,deadline:r.deadline,tags:r.tags}))})()`
    - Stages on this dashboard: `Feedback` (new, open), `Pending` (waiting), `Done`, `Đã báo khách` (closed and reported to the client), `Deleted`. Only `Feedback` and `Pending` are work. Snapshot 29/10/2026: Taiz had 82 rows, 78 `Đã báo khách`, 2 `Done`, 1 `Deleted`, 1 `Feedback` (#294).

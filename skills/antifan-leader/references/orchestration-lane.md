@@ -1,5 +1,7 @@
 # Orchestration lane
 
+> **Lưu ý (đã gỡ):** Các tool MCP `terminal.*` đã bị gỡ ở commit `69bdfe95`; thay bằng `orca orchestration worker-start|send|worker-stop` và `orca terminal close`.
+
 REQUIRED before dispatching more than one worker at a time, before deciding a
 worker is stalled, and before writing a multi-job plan. This file ports the
 durable parts of Orca's `orchestration` guide and AK's `orchestrate` skill onto
