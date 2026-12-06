@@ -68,7 +68,7 @@ const ANTIFAN_EQUIVALENT: Array<[RegExp, string]> = [
   [/resize|emulate_media/, "anti.browser.set_viewport / browser.set_device_preset"],
   [/console_messages/, "anti.inspect.console"],
   [/network_request/, "anti.inspect.network"],
-  [/wait_for/, "anti.browser.wait"],
+  [/wait_for/, "browser.wait"],
   [/tabs|close/, "anti.browser.tabs.*"],
   [/handle_dialog/, "anti.browser.dialog"],
   [/evaluate|run_code/, "anti.browser.evaluate"],

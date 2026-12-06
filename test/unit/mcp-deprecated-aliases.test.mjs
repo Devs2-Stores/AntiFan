@@ -349,7 +349,7 @@ test('tools/call routes all 9 deprecated aliases (dot, safe underscore, and inte
   }
 });
 
-test('capability forbid/allow policy and replay safety continue to enforce on deprecated aliases without blocking unrelated canonicals', () => {
+test('capability forbid/allow policy and replay safety continue to enforce on deprecated aliases without blocking unrelated canonicals', async () => {
   const saved = {
     forbidden: process.env.ANTIFAN_FORBIDDEN_CAPABILITIES,
     allowed: process.env.ANTIFAN_ALLOWED_CAPABILITIES,
@@ -379,19 +379,15 @@ test('capability forbid/allow policy and replay safety continue to enforce on de
     }
 
     process.env.ANTIFAN_FORBIDDEN_CAPABILITIES = 'anti.theme.style_override';
-    return Promise.all([
-      assert.rejects(() => proxy.invoke('anti.theme.style_override', { operation: 'clear' }), /REFUSED_TOOL_SURFACE/),
-      assert.rejects(() => proxy.invoke('theme.style_override', { operation: 'clear' }), /REFUSED_TOOL_SURFACE/),
-      (async () => {
-        process.env.ANTIFAN_FORBIDDEN_CAPABILITIES = 'theme.style_override';
-        await assert.rejects(() => proxy.invoke('anti.theme.style_override', { operation: 'clear' }), /REFUSED_TOOL_SURFACE/);
-      })(),
-      (async () => {
-        process.env.ANTIFAN_FORBIDDEN_CAPABILITIES = 'anti.*';
-        const { tools } = await proxy.listTools();
-        assert.equal(tools.some((t) => t.name === 'theme.qa_validate'), true, 'anti.* must not hide theme.qa_validate');
-      })(),
-    ]);
+    await assert.rejects(() => proxy.invoke('anti.theme.style_override', { operation: 'clear' }), /REFUSED_TOOL_SURFACE/);
+    await assert.rejects(() => proxy.invoke('theme.style_override', { operation: 'clear' }), /REFUSED_TOOL_SURFACE/);
+
+    process.env.ANTIFAN_FORBIDDEN_CAPABILITIES = 'theme.style_override';
+    await assert.rejects(() => proxy.invoke('anti.theme.style_override', { operation: 'clear' }), /REFUSED_TOOL_SURFACE/);
+
+    process.env.ANTIFAN_FORBIDDEN_CAPABILITIES = 'anti.*';
+    const { tools } = await proxy.listTools();
+    assert.equal(tools.some((t) => t.name === 'theme.qa_validate'), true, 'anti.* must not hide theme.qa_validate');
   } finally {
     if (saved.forbidden === undefined) delete process.env.ANTIFAN_FORBIDDEN_CAPABILITIES;
     else process.env.ANTIFAN_FORBIDDEN_CAPABILITIES = saved.forbidden;

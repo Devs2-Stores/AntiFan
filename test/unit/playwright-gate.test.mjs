@@ -70,6 +70,18 @@ test("the refusal names the AntiFan tool that matches the Playwright one", () =>
   assert.match(hook.call("mcp__playwright_browser_navigate", {}).reason, /anti\.browser\.navigate/);
   assert.match(hook.call("mcp__playwright_browser_take_screenshot", {}).reason, /anti\.screenshot\.viewport/);
   assert.match(hook.call("mcp__playwright_browser_console_messages", {}).reason, /anti\.inspect\.console/);
+  const waitReason = hook.call("mcp__playwright_browser_wait_for", {}).reason;
+  assert.match(waitReason, /\bbrowser\.wait\b/);
+  assert.ok(!waitReason.includes("anti.browser.wait"), `wait_for refusal must suggest canonical browser.wait, got: ${waitReason}`);
+});
+
+test("both canonical browser.wait and deprecated anti.browser.wait failures unlock Playwright", () => {
+  for (const toolName of ["mcp__antifan_browser_browser_wait", "mcp__antifan_browser_anti_browser_wait"]) {
+    const hook = makeHook();
+    assert.equal(hook.call("mcp__playwright_browser_wait_for", {})?.block, true);
+    hook.result(toolName, {}, 'Error: {"code":"TARGET_STALE","message":"x"}', true);
+    assert.equal(hook.call("mcp__playwright_browser_wait_for", {}), undefined);
+  }
 });
 
 test("AntiFan tools, other tools and a session outside an AntiFan terminal are not gated", () => {
