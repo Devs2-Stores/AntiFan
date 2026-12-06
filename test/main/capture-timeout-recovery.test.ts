@@ -22,6 +22,7 @@ import { registerBrowserCapabilities } from '../../src/main/tools/browser-capabi
 import { ArtifactStore } from '../../src/main/tools/artifact-store';
 import type { CapabilityRequestContext, RuntimeLease } from '../../src/shared/control-plane-contracts';
 import { createCaptureHarness, makeSolidPng } from './capture-host-harness';
+import { getLifecycleLogPath, lifecycleLogDrained } from '../../src/main/diagnostics/main-lifecycle-log';
 
 function makeValidJpeg(width: number, height: number): Buffer {
   const sof0 = Buffer.from([
@@ -755,6 +756,231 @@ describe('QA Round 1 hardening: settle probes, activity stamps, and full_page sa
       host.dispose();
       const raw = host as unknown as { paintingHostStickyUntil: Map<number, number> };
       assert.equal(raw.paintingHostStickyUntil.size, 0);
+    } finally {
+      host.dispose();
+    }
+  });
+
+  const countLifecycleEventsSince = async (fromIndex: number) => {
+    await lifecycleLogDrained();
+    const logPath = getLifecycleLogPath();
+    if (!logPath || !fs.existsSync(logPath)) return [] as Array<Record<string, unknown>>;
+    const lines = fs.readFileSync(logPath, 'utf8').split('\n').filter(Boolean);
+    return lines.slice(fromIndex).map((line) => JSON.parse(line) as Record<string, unknown>);
+  };
+
+  const getLifecycleLineCount = async (): Promise<number> => {
+    await lifecycleLogDrained();
+    const logPath = getLifecycleLogPath();
+    if (!logPath || !fs.existsSync(logPath)) return 0;
+    return fs.readFileSync(logPath, 'utf8').split('\n').filter(Boolean).length;
+  };
+
+  it('sticky painting-host viewport timeout rescues via native-fallback (0 CAPTURE_TIMEOUT) while full-page timeout emits outcome:timeout exactly once', async () => {
+    const state = {
+      onPaintingHost: false,
+      stickyShouldTimeout: false,
+      reassertCalls: 0,
+      postTimeoutProbes: 0,
+    };
+    const harness = createCaptureHarness({ frameAlive: () => true, documentHeight: 900 });
+    const pngData = makeSolidPng(200, 600, 77).toString('base64');
+    const nonUniformBitmap = Buffer.alloc(200 * 600 * 4, 25);
+    nonUniformBitmap[0] = 240;
+    nonUniformBitmap[1] = 180;
+    nonUniformBitmap[2] = 90;
+    harness.mockWc.capturePage = (async () => ({
+      isEmpty: () => false,
+      toPNG: () => makeSolidPng(200, 600, 77),
+      toBitmap: () => nonUniformBitmap,
+    })) as never;
+    harness.ctx.getWindowPresentationState = () => ({
+      visible: true,
+      minimized: false,
+      maximized: false,
+      focused: false,
+    });
+    harness.ctx.reassertPresentedView = () => {
+      state.reassertCalls += 1;
+    };
+    const origExecJs = harness.mockWc.executeJavaScript.bind(harness.mockWc);
+    harness.mockWc.executeJavaScript = (async (script: string) => {
+      if (state.stickyShouldTimeout && typeof script === 'string' && script.includes('requestAnimationFrame')) {
+        state.postTimeoutProbes += 1;
+      }
+      return origExecJs(script);
+    }) as never;
+
+    let attached = false;
+    (harness.mockWc as unknown as Record<string, unknown>).debugger = {
+      isAttached: () => attached,
+      attach: () => { attached = true; },
+      detach: () => { attached = false; },
+      once: () => {},
+      on: () => {},
+      removeListener: () => {},
+      sendCommand: async (method: string, params?: Record<string, unknown>) => {
+        if (method === 'Runtime.evaluate') {
+          if (typeof params?.expression === 'string' && params.expression.includes('scrollHeight') && !params.expression.includes('innerWidth')) {
+            return { result: { value: 900 } };
+          }
+          return {
+            result: {
+              value: { vw: 200, vh: 600, dpr: 1, scrollX: 0, scrollY: 0, docH: 900, readyState: 'complete', hidden: false },
+            },
+          };
+        }
+        if (method === 'Page.captureScreenshot') {
+          if (!state.onPaintingHost || state.stickyShouldTimeout) {
+            throw new Error('CDP command Page.captureScreenshot timed out after 1800ms');
+          }
+          return { data: pngData };
+        }
+        return {};
+      },
+    };
+    harness.ctx.withPaintingSurface = async (_tabId, _paneId, action) => {
+      state.onPaintingHost = true;
+      try {
+        return await action();
+      } finally {
+        state.onPaintingHost = false;
+      }
+    };
+
+    const host = new TabDevToolsHost(harness.ctx);
+    try {
+      // Arm sticky painting-host via first viewport recovery
+      const armed = await host.captureVerificationScreenshot(undefined, 'tab-1', 'desktop', { timeoutMs: 8_000, skipQuiescence: true });
+      assert.equal(armed.backend, 'cdp');
+
+      // Case (a1): sticky viewport timeout -> native-fallback rescues, 0 CAPTURE_TIMEOUT, 0 outcome:timeout events
+      state.stickyShouldTimeout = true;
+      state.reassertCalls = 0;
+      const beforeA1 = await getLifecycleLineCount();
+      const rescued = await host.captureVerificationScreenshot(undefined, 'tab-1', 'desktop', { timeoutMs: 8_000, skipQuiescence: true });
+      assert.equal(rescued.backend, 'native-fallback');
+      assert.equal(state.reassertCalls, 0);
+      const eventsA1 = await countLifecycleEventsSince(beforeA1);
+      assert.equal(
+        eventsA1.filter((e) => e.event === 'capture.raster' && e.outcome === 'timeout').length,
+        0,
+        'rescued sticky viewport timeout must not emit capture.raster timeout event'
+      );
+
+      // Re-arm sticky, then Case (a2): sticky full-page timeout -> cannot native-fallback, must emit outcome:timeout ONCE (never double)
+      state.stickyShouldTimeout = false;
+      await host.captureVerificationScreenshot(undefined, 'tab-1', 'desktop', { timeoutMs: 8_000, skipQuiescence: true });
+      state.stickyShouldTimeout = true;
+      state.reassertCalls = 0;
+      state.postTimeoutProbes = 0;
+      const beforeA2 = await getLifecycleLineCount();
+      await assert.rejects(
+        () => host.captureVerificationScreenshot(undefined, 'tab-1', 'desktop', { fullPage: true, timeoutMs: 8_000, skipQuiescence: true }),
+        (err: unknown) => err instanceof CaptureError && err.code === 'CAPTURE_TIMEOUT'
+      );
+      assert.equal(state.reassertCalls, 1, 'unrecovered sticky full-page timeout must reassert exactly once');
+      assert.equal(state.postTimeoutProbes, 1, 'unrecovered sticky full-page timeout must probe postTimeoutProbe once');
+      const eventsA2 = await countLifecycleEventsSince(beforeA2);
+      assert.equal(
+        eventsA2.filter((e) => e.event === 'capture.raster' && e.outcome === 'timeout').length,
+        1,
+        'unrecovered sticky full-page timeout must emit capture.raster { outcome: "timeout" } exactly once'
+      );
+    } finally {
+      host.dispose();
+    }
+  });
+
+  it('sticky painting-host rethrows TARGET_STALE and TARGET_BUSY_DRAINING without postTimeoutProbe, reassert, or timeout telemetry', async () => {
+    const state = {
+      onPaintingHost: false,
+      injectedError: null as Error | null,
+      reassertCalls: 0,
+      rafProbes: 0,
+    };
+    const harness = createCaptureHarness({ frameAlive: () => true });
+    const pngData = makeSolidPng(200, 600, 55).toString('base64');
+    harness.ctx.getWindowPresentationState = () => ({
+      visible: true,
+      minimized: false,
+      maximized: false,
+      focused: false,
+    });
+    harness.ctx.reassertPresentedView = () => {
+      state.reassertCalls += 1;
+    };
+    const origExecJs = harness.mockWc.executeJavaScript.bind(harness.mockWc);
+    harness.mockWc.executeJavaScript = (async (script: string) => {
+      if (state.injectedError && typeof script === 'string' && script.includes('requestAnimationFrame')) {
+        state.rafProbes += 1;
+      }
+      return origExecJs(script);
+    }) as never;
+
+    let attached = false;
+    (harness.mockWc as unknown as Record<string, unknown>).debugger = {
+      isAttached: () => attached,
+      attach: () => { attached = true; },
+      detach: () => { attached = false; },
+      once: () => {},
+      on: () => {},
+      removeListener: () => {},
+      sendCommand: async (method: string) => {
+        if (method === 'Runtime.evaluate') {
+          return {
+            result: {
+              value: { vw: 200, vh: 600, dpr: 1, scrollX: 0, scrollY: 0, docH: 600, readyState: 'complete', hidden: false },
+            },
+          };
+        }
+        if (method === 'Page.captureScreenshot') {
+          if (!state.onPaintingHost) {
+            throw new Error('CDP command Page.captureScreenshot timed out after 1800ms');
+          }
+          return { data: pngData };
+        }
+        return {};
+      },
+    };
+    harness.ctx.withPaintingSurface = async (_tabId, _paneId, action) => {
+      if (state.injectedError) throw state.injectedError;
+      state.onPaintingHost = true;
+      try {
+        return await action();
+      } finally {
+        state.onPaintingHost = false;
+      }
+    };
+
+    const host = new TabDevToolsHost(harness.ctx);
+    try {
+      for (const expectedCode of ['TARGET_STALE', 'TARGET_BUSY_DRAINING'] as const) {
+        // Re-arm sticky
+        state.injectedError = null;
+        await host.captureVerificationScreenshot(undefined, 'tab-1', 'desktop', { timeoutMs: 8_000, skipQuiescence: true });
+
+        state.reassertCalls = 0;
+        state.rafProbes = 0;
+        state.injectedError =
+          expectedCode === 'TARGET_BUSY_DRAINING'
+            ? new CaptureError('TARGET_BUSY_DRAINING', 'Target draining')
+            : Object.assign(new Error('Target went stale'), { code: 'TARGET_STALE' });
+        const beforeCount = await getLifecycleLineCount();
+
+        await assert.rejects(
+          () => host.captureVerificationScreenshot(undefined, 'tab-1', 'desktop', { timeoutMs: 8_000, skipQuiescence: true }),
+          (err: unknown) => err instanceof Error && 'code' in err && (err as { code?: unknown }).code === expectedCode
+        );
+        assert.equal(state.rafProbes, 0, `${expectedCode} must not run postTimeoutProbe`);
+        assert.equal(state.reassertCalls, 0, `${expectedCode} must not call reassertPresentedView`);
+        const events = await countLifecycleEventsSince(beforeCount);
+        assert.equal(
+          events.filter((e) => e.event === 'capture.raster' && e.outcome === 'timeout').length,
+          0,
+          `${expectedCode} must not emit capture.raster timeout event`
+        );
+      }
     } finally {
       host.dispose();
     }

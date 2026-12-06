@@ -3578,12 +3578,12 @@ export class TabDevToolsHost {
             let fontsRetryMs = quiescence.measurements.fontsRetryMs ?? 0;
             if (!quiescence.ready && quiescence.failingPredicate === 'imageIdentityStable') {
               try {
+                sliderHeld = true;
                 await this.evalJs(
                   CAPTURE_SLIDER_HOLD_SCRIPT,
                   targetId,
                   effectivePane
                 );
-                sliderHeld = true;
                 quiescence = await evaluatePreCaptureQuiescence(
                   {
                     evalJs: (script: string, tId?: string, pId?: 'desktop' | 'mobile') =>
@@ -3842,62 +3842,106 @@ export class TabDevToolsHost {
             throw this.toCaptureError(finalErr, `Page.captureScreenshot (${mode}) on tab '${targetId}'`);
           };
 
-          let gateRecovered = false;
-          let attemptPlan: RasterAttemptPlan | undefined;
-          try {
-            const nowMs = Date.now();
-            const winState = this.ctx.getWindowPresentationState?.();
-            if (winState?.focused === true) {
-              this.paintingHostStickyUntil.delete(wc.id);
-            }
-            const stickyUntil = this.paintingHostStickyUntil.get(wc.id) ?? 0;
-            let stickyHandled = false;
-            if (
-              isForeground &&
-              !liftLease &&
-              Boolean(this.ctx.withPaintingSurface) &&
-              winState?.focused !== true &&
-              stickyUntil > nowMs
-            ) {
-              try {
-                const painted = await this.ctx.withPaintingSurface!(
-                  targetId,
-                  effectivePane,
-                  async () => await dispatchVerificationRaster({ boundMs: cdpBoundMs }),
-                  { forcePaintingHost: true }
-                );
-                phase.activationMs = Date.now() - activationStartedAt;
-                if (
-                  painted &&
-                  ((painted.res && typeof painted.res.data === 'string' && painted.res.data.length > 0) ||
-                    (painted.slices && painted.slices.length > 0))
-                ) {
-                  captureRes = painted.res;
-                  fullPageSlices = painted.slices ?? null;
-                  stickyHandled = true;
-                  this.paintingHostStickyUntil.set(
-                    wc.id,
-                    Date.now() + (this.ctx.paintingHostStickyTtlMs ?? TabDevToolsHost.PAINTING_HOST_STICKY_TTL_MS)
-                  );
-                } else {
-                  this.paintingHostStickyUntil.delete(wc.id);
-                }
-              } catch (stickyErr: unknown) {
-                phase.activationMs = Date.now() - activationStartedAt;
-                this.paintingHostStickyUntil.delete(wc.id);
-                if (
-                  (stickyErr instanceof CaptureError && stickyErr.code === 'TARGET_BUSY_DRAINING') ||
-                  (stickyErr instanceof Error && 'code' in stickyErr && (stickyErr as { code?: unknown }).code === 'TARGET_STALE')
-                ) {
-                  throw stickyErr;
-                }
-                if (this.isTimeoutCaptureError(stickyErr)) {
-                  this.resetHungCdpTransport(wc);
-                  await reportUnrecoveredTimeout(stickyErr);
-                }
+          const tryNativeViewportFallback = async (): Promise<VerificationCaptureEnvelope | null> => {
+            if (mode !== 'viewport') return null;
+            const native = await this.captureNativeViewportRaster(wc, effectiveFormat, options?.quality);
+            recordLifecycleEvent('capture.raster', {
+              tabId: targetId,
+              paneId: effectivePane,
+              mode,
+              engine: 'native-fallback',
+              outcome: native.timedOut ? 'timeout' : !native.bytes ? 'empty' : native.uniform === true ? 'blank-canvas' : 'fallback-pixels',
+              uniform: native.uniform,
+              window: this.ctx.getWindowPresentationState?.(),
+            });
+            if (native.bytes && native.uniform !== true) {
+              const nativeFormat = native.format ?? effectiveFormat;
+              const fallbackImage = nativeFormat === 'jpeg' ? validateJpegBuffer(native.bytes) : validatePngBuffer(native.bytes);
+              const fallbackRaster = { width: fallbackImage.width, height: fallbackImage.height };
+              const fallbackCss = fallbackImage.ok ? provenViewportCssSize(fallbackRaster, surface, dpr, zoom) : null;
+              if (fallbackCss) {
+                cssViewport = fallbackCss;
+                cssCaptureSize = fallbackCss;
+                return {
+                  data: native.bytes.toString('base64'),
+                  backend: 'native-fallback',
+                  dpr,
+                  zoom,
+                  cssViewport,
+                  cssCaptureSize,
+                  rasterSize: fallbackRaster,
+                  captureMode: mode,
+                  timestamp: Date.now(),
+                  format: nativeFormat,
+                  prewarm: lastPrewarmReceipt,
+                  prewarmError: prewarmFailure,
+                  settle: lastQuiescence?.warnings,
+                };
               }
             }
-            if (!stickyHandled) {
+            return null;
+          };
+
+          let gateRecovered = false;
+          let attemptPlan: RasterAttemptPlan | undefined;
+          const nowMs = Date.now();
+          const winState = this.ctx.getWindowPresentationState?.();
+          if (winState?.focused === true) {
+            this.paintingHostStickyUntil.delete(wc.id);
+          }
+          const stickyUntil = this.paintingHostStickyUntil.get(wc.id) ?? 0;
+          let stickyHandled = false;
+          if (
+            isForeground &&
+            !liftLease &&
+            Boolean(this.ctx.withPaintingSurface) &&
+            winState?.focused !== true &&
+            stickyUntil > nowMs
+          ) {
+            try {
+              const painted = await this.ctx.withPaintingSurface!(
+                targetId,
+                effectivePane,
+                async () => await dispatchVerificationRaster({ boundMs: cdpBoundMs }),
+                { forcePaintingHost: true }
+              );
+              phase.activationMs = Date.now() - activationStartedAt;
+              if (
+                painted &&
+                ((painted.res && typeof painted.res.data === 'string' && painted.res.data.length > 0) ||
+                  (painted.slices && painted.slices.length > 0))
+              ) {
+                captureRes = painted.res;
+                fullPageSlices = painted.slices ?? null;
+                stickyHandled = true;
+                this.paintingHostStickyUntil.set(
+                  wc.id,
+                  Date.now() + (this.ctx.paintingHostStickyTtlMs ?? TabDevToolsHost.PAINTING_HOST_STICKY_TTL_MS)
+                );
+              } else {
+                this.paintingHostStickyUntil.delete(wc.id);
+              }
+            } catch (stickyErr: unknown) {
+              phase.activationMs = Date.now() - activationStartedAt;
+              this.paintingHostStickyUntil.delete(wc.id);
+              if (
+                (stickyErr instanceof CaptureError && stickyErr.code === 'TARGET_BUSY_DRAINING') ||
+                (stickyErr instanceof Error && 'code' in stickyErr && (stickyErr as { code?: unknown }).code === 'TARGET_STALE')
+              ) {
+                throw stickyErr;
+              }
+              if (this.isTimeoutCaptureError(stickyErr)) {
+                this.resetHungCdpTransport(wc);
+                const nativeEnvelope = await tryNativeViewportFallback();
+                if (nativeEnvelope) return nativeEnvelope;
+                await reportUnrecoveredTimeout(stickyErr);
+              }
+            } finally {
+              if (rasterDispatchedAt !== undefined) phase.rasterMs = Date.now() - rasterDispatchedAt;
+            }
+          }
+          if (!stickyHandled) {
+            try {
               try {
                 const gateResult = await this.ensureFramesForRaster(wc, targetId, effectivePane, mode, liftLease, cdpBoundMs, true);
                 liftLease = gateResult.liftLease;
@@ -3920,8 +3964,7 @@ export class TabDevToolsHost {
               if (isForeground) {
                 this.paintingHostStickyUntil.delete(wc.id);
               }
-            }
-          } catch (err) {
+            } catch (err) {
             // Frame refusal occurs before dispatch: do not classify it as a
             // raster timeout or probe again. First, if the host provides a scoped
             // painting surface (e.g., an off-screen painting host for an occluded
@@ -3963,43 +4006,8 @@ export class TabDevToolsHost {
                 }
               }
               if (!recoveredViaPaintingHost) {
-                if (mode === 'viewport') {
-                  const native = await this.captureNativeViewportRaster(wc, effectiveFormat, options?.quality);
-                  recordLifecycleEvent('capture.raster', {
-                    tabId: targetId,
-                    paneId: effectivePane,
-                    mode,
-                    engine: 'native-fallback',
-                    outcome: native.timedOut ? 'timeout' : !native.bytes ? 'empty' : native.uniform === true ? 'blank-canvas' : 'fallback-pixels',
-                    uniform: native.uniform,
-                    window: this.ctx.getWindowPresentationState?.(),
-                  });
-                  if (native.bytes && native.uniform !== true) {
-                    const nativeFormat = native.format ?? effectiveFormat;
-                    const fallbackImage = nativeFormat === 'jpeg' ? validateJpegBuffer(native.bytes) : validatePngBuffer(native.bytes);
-                    const fallbackRaster = { width: fallbackImage.width, height: fallbackImage.height };
-                    const fallbackCss = fallbackImage.ok ? provenViewportCssSize(fallbackRaster, surface, dpr, zoom) : null;
-                    if (fallbackCss) {
-                      cssViewport = fallbackCss;
-                      cssCaptureSize = fallbackCss;
-                      return {
-                        data: native.bytes.toString('base64'),
-                        backend: 'native-fallback',
-                        dpr,
-                        zoom,
-                        cssViewport,
-                        cssCaptureSize,
-                        rasterSize: fallbackRaster,
-                        captureMode: mode,
-                        timestamp: Date.now(),
-                        format: nativeFormat,
-                        prewarm: lastPrewarmReceipt,
-                        prewarmError: prewarmFailure,
-                        settle: lastQuiescence?.warnings,
-                      };
-                    }
-                  }
-                }
+                const nativeEnvelope = await tryNativeViewportFallback();
+                if (nativeEnvelope) return nativeEnvelope;
                 throw err;
               }
             } else {
@@ -4076,56 +4084,22 @@ export class TabDevToolsHost {
                     );
                   }
                 } else {
-                  if (mode === 'viewport') {
-                    const native = await this.captureNativeViewportRaster(wc, effectiveFormat, options?.quality);
-                    recordLifecycleEvent('capture.raster', {
-                      tabId: targetId,
-                      paneId: effectivePane,
-                      mode,
-                      engine: 'native-fallback',
-                      outcome: native.timedOut ? 'timeout' : !native.bytes ? 'empty' : native.uniform === true ? 'blank-canvas' : 'fallback-pixels',
-                      uniform: native.uniform,
-                      window: this.ctx.getWindowPresentationState?.(),
-                    });
-                    if (native.bytes && native.uniform !== true) {
-                      const nativeFormat = native.format ?? effectiveFormat;
-                      const fallbackImage = nativeFormat === 'jpeg' ? validateJpegBuffer(native.bytes) : validatePngBuffer(native.bytes);
-                      const fallbackRaster = { width: fallbackImage.width, height: fallbackImage.height };
-                      const fallbackCss = fallbackImage.ok ? provenViewportCssSize(fallbackRaster, surface, dpr, zoom) : null;
-                      if (fallbackCss) {
-                        cssViewport = fallbackCss;
-                        cssCaptureSize = fallbackCss;
-                        return {
-                          data: native.bytes.toString('base64'),
-                          backend: 'native-fallback',
-                          dpr,
-                          zoom,
-                          cssViewport,
-                          cssCaptureSize,
-                          rasterSize: fallbackRaster,
-                          captureMode: mode,
-                          timestamp: Date.now(),
-                          format: nativeFormat,
-                          prewarm: lastPrewarmReceipt,
-                          prewarmError: prewarmFailure,
-                          settle: lastQuiescence?.warnings,
-                        };
-                      }
-                    }
-                  }
+                  const nativeEnvelope = await tryNativeViewportFallback();
+                  if (nativeEnvelope) return nativeEnvelope;
                   await reportUnrecoveredTimeout(recoveryError ?? err);
                 }
               } else {
                 await reportUnrecoveredTimeout(err);
               }
             }
-          } finally {
-            if (rasterDispatchedAt !== undefined) phase.rasterMs = Date.now() - rasterDispatchedAt;
-            if (liftLease && !liftLease.released) {
-              liftLease.release('raster-finished');
-            }
-            if (liftLease) {
-              try { this.ctx.reassertPresentedView?.(); } catch {}
+            } finally {
+              if (rasterDispatchedAt !== undefined) phase.rasterMs = Date.now() - rasterDispatchedAt;
+              if (liftLease && !liftLease.released) {
+                liftLease.release('raster-finished');
+              }
+              if (liftLease) {
+                try { this.ctx.reassertPresentedView?.(); } catch {}
+              }
             }
           }
           recordLifecycleEvent('capture.raster', {
@@ -4246,7 +4220,7 @@ export class TabDevToolsHost {
       try {
         await this.evalJs(
           `(() => {
-            ${sliderHeld ? `${CAPTURE_SLIDER_RELEASE_SCRIPT};` : ''}
+            ${sliderHeld ? `try { ${CAPTURE_SLIDER_RELEASE_SCRIPT}; } catch {}` : ''}
             const ov = document.getElementById('__antifan_agent_overlay__');
             if (ov) ov.classList.remove('suppressed');
             const st = document.getElementById('__antifan_screenshot_guard__');
