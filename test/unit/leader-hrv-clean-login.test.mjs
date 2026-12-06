@@ -220,6 +220,7 @@ function runCleanLogin(args, extraEnv = {}) {
   const envFile = extraEnv.OTP_FETCH_ENV_FILE ?? path.join(TEMP, `absent-${id}.env`);
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [SCRIPT, ...args], {
+      cwd: TEMP,
       env: {
         ...process.env,
         ANTIFAN_SECRET_OTP_INBOX_URL: "",

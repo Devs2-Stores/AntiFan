@@ -525,8 +525,11 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       return 2;
     }
     verifyDir = resolvedCwd;
-  } else if (fs.existsSync(path.join(process.cwd(), ".haravan-cli_local.json"))) {
-    verifyDir = process.cwd();
+  } else {
+    const cwdBinding = readProjectBinding(process.cwd());
+    if (cwdBinding.exists && cwdBinding.themeId) {
+      verifyDir = process.cwd();
+    }
   }
 
   const binding = verifyDir ? readProjectBinding(verifyDir) : { exists: false, orgId: null, themeId: null };

@@ -7,6 +7,7 @@
  * browser-view injection. Never solves, clicks, waits out, or bypasses Turnstile.
  */
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import {
@@ -468,6 +469,7 @@ export async function runHrvCleanLogin(
     let child: ChildProcess;
     try {
       child = spawn(process.execPath, args, {
+        cwd: params.cwd ?? os.tmpdir(),
         env: childEnv,
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
