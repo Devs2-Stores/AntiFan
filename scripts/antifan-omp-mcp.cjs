@@ -3341,6 +3341,30 @@ async function tryRebindScopedTabOnSocket(ws, sessionCtx, boundEnvTabId) {
   }
 }
 
+function isStaleTabStartSessionError(err) {
+  const code = nonEmptyString(err && err.code) || nonEmptyString(err && err.data && err.data.code) || '';
+  if (code === 'TAB_NOT_FOUND' || code === 'TARGET_STALE') return true;
+  const msg = String((err && err.message) || err || '');
+  return /\b(?:TAB_NOT_FOUND|TARGET_STALE)\b/.test(msg);
+}
+
+async function startSessionWithStaleTabRetry(ws, startParams) {
+  try {
+    return await wsRpcRaw(ws, 'antifan.cli.startSession', startParams, 5000);
+  } catch (err) {
+    const rejectedTabId = nonEmptyString(startParams && startParams.tabId);
+    if (!rejectedTabId || !isStaleTabStartSessionError(err)) {
+      throw err;
+    }
+    recordBoundTab(undefined);
+    process.stderr.write(
+      `[AntiFan Autoheal] startSession rejected stale tabId '${rejectedTabId}'; clearing bound tab and retrying without tabId.\n`
+    );
+    const retryParams = { ...startParams, tabId: undefined };
+    return await wsRpcRaw(ws, 'antifan.cli.startSession', retryParams, 5000);
+  }
+}
+
 function buildStartSessionParams({ pairedExchange, hintTabId, hintProjectId }) {
   const rawTerminalId = resolveTerminalSessionId();
   const rawGeneration = process.env.ANTIFAN_TERMINAL_AFFINITY_GENERATION || process.env.ANTIFAN_TERMINAL_GENERATION;
@@ -3451,11 +3475,9 @@ async function provisionTabOnLiveSocket(ws, currentBoot, options = {}) {
     recordBoundTab(receipt.tabId);
     return nextBoot;
   }
-  const startResp = await wsRpcRaw(
+  const startResp = await startSessionWithStaleTabRetry(
     ws,
-    'antifan.cli.startSession',
-    buildStartSessionParams({ pairedExchange: currentBoot, hintTabId, hintProjectId }),
-    5000
+    buildStartSessionParams({ pairedExchange: currentBoot, hintTabId, hintProjectId })
   );
   const session = startResp?.data;
   if (!session || !session.attachmentId || !session.secret || !session.authorityRevision || !session.tabId) {
@@ -3548,6 +3570,9 @@ async function autohealPass(options = {}) {
       try {
         pairedExchange = await performPairingExchange(candidate.host, candidate.port, { tabId: hintTabId, projectId: hintProjectId });
         authSecret = pairedExchange.secret;
+        if (pairedExchange && pairedExchange.recoveredStaleAnchor === true) {
+          recordBoundTab(undefined);
+        }
       } catch (pairErr) {
         // Keep the reason in BOTH branches. Falling through to a held secret is still worth ONE
         // attempt (the bridge may accept it), but the pairing failure is what actually explains the
@@ -3649,11 +3674,13 @@ async function autohealPass(options = {}) {
         // tab resolved, or when recovery needs a fresh tab after a bridge restart.
       }
       if (!session) {
-        const startResp = await wsRpcRaw(
+        const startResp = await startSessionWithStaleTabRetry(
           ws,
-          'antifan.cli.startSession',
-          buildStartSessionParams({ pairedExchange, hintTabId, hintProjectId }),
-          5000
+          buildStartSessionParams({
+            pairedExchange,
+            hintTabId: pairedExchange && pairedExchange.recoveredStaleAnchor ? undefined : hintTabId,
+            hintProjectId,
+          })
         );
         session = startResp?.data;
         sessionStarted = true;

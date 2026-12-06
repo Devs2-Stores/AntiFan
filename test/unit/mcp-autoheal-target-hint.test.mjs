@@ -47,7 +47,7 @@ const hasHint = (payload) => Boolean(payload.tabId || payload.declaredProjectId)
  * Mock bridge. `exchange(payload)` decides the pairing answer: return `{ refuse: { code, status } }`
  * to refuse, or nothing to accept. Every pairing exchange payload and every WS frame is recorded.
  */
-function startBridge(record, { exchange, exchangeDelayMs = 0, pairedProjectId = 'project-x' } = {}) {
+function startBridge(record, { exchange, exchangeDelayMs = 0, pairedProjectId = 'project-x', recoveredStaleAnchor = false, onStartSession } = {}) {
   const server = http.createServer((req, res) => {
     let body = '';
     req.on('data', (c) => (body += c));
@@ -76,7 +76,7 @@ function startBridge(record, { exchange, exchangeDelayMs = 0, pairedProjectId = 
           secret: 'pairing-secret',
           attachmentId: UNBOUND_ATTACHMENT,
           authorityRevision: 1,
-          recoveredStaleAnchor: false,
+          recoveredStaleAnchor: typeof verdict.recoveredStaleAnchor === 'boolean' ? verdict.recoveredStaleAnchor : Boolean(recoveredStaleAnchor),
           runId: 'run-pair',
           attemptId: 'attempt-pair',
           ...(pairedProjectId ? { projectId: pairedProjectId } : {}),
@@ -104,6 +104,19 @@ function startBridge(record, { exchange, exchangeDelayMs = 0, pairedProjectId = 
       record.push(msg);
       const send = (data) => ws.send(JSON.stringify({ id: msg.id, success: true, data }));
       if (msg.method === 'antifan.cli.startSession') {
+        if (typeof onStartSession === 'function') {
+          const custom = onStartSession(msg.params || {});
+          if (custom && custom.error) {
+            ws.send(JSON.stringify({
+              id: msg.id,
+              success: false,
+              error: custom.error.message ? `${custom.error.code}: ${custom.error.message}` : custom.error.code,
+              data: { code: custom.error.code, message: custom.error.message || custom.error.code },
+            }));
+            return;
+          }
+          if (custom) return send(custom);
+        }
         return send({
           runId: 'run-session', attemptId: 'attempt-session', attachmentId: BOUND_ATTACHMENT,
           secret: 'session-secret', authorityRevision: 2,
@@ -431,4 +444,93 @@ test('a hinted joiner reuses an in-flight heal that already produced a secret', 
   ok(run.responses[3]);
   assert.equal(run.exchanges.length, 1, 'the joiner takes the existing session instead of pairing again');
   assert.equal(run.exchanges[0].tabId, 'tab-hint-10');
+});
+
+// ── 6. Stale bound-tab recovery across bridge restart ────────────────────────────────────────────
+
+test('clearing stale ANTIFAN_BOUND_TAB_ID when pairing reports recoveredStaleAnchor avoids startSession TAB_NOT_FOUND deadlock', async () => {
+  const deadTabId = 'tab-dead-before-restart';
+  const run = await runProxy({
+    env: {
+      ANTIFAN_BOUND_TAB_ID: deadTabId,
+      ANTIFAN_TERMINAL_SESSION_ID: 'terminal-dead-anchor',
+    },
+    bridge: {
+      recoveredStaleAnchor: true,
+      onStartSession(params) {
+        if (params.tabId === deadTabId) {
+          return {
+            error: {
+              code: 'TAB_NOT_FOUND',
+              message: `The specified tabId '${deadTabId}' does not exist or was closed.`,
+            },
+          };
+        }
+        return null;
+      },
+    },
+    calls: [
+      { id: 2, name: 'anti.diagnostics.memory', args: {} },
+      { id: 3, name: 'anti.browser.tabs.list', args: {}, afterMs: 50 },
+    ],
+  });
+  assert.equal(run.exchanges.length, 1);
+  assert.equal(run.exchanges[0].tabId, deadTabId, 'pairing still sends the prior bound tab so the bridge can flag recoveredStaleAnchor');
+  assert.equal(run.startSessions.length, 1, 'startSession must succeed cleanly on first call after stale bound tab is cleared');
+  assert.equal(run.startSessions[0].tabId, undefined, 'cleared dead bound tab must not be forwarded to startSession');
+  ok(run.responses[2]);
+  ok(run.responses[3]);
+});
+
+test('startSession retries once without dead tabId if bridge throws TAB_NOT_FOUND after non-stale pairing', async () => {
+  const closedMidflightTab = 'tab-closed-midflight';
+  const run = await runProxy({
+    env: {
+      ANTIFAN_BOUND_TAB_ID: closedMidflightTab,
+      ANTIFAN_TERMINAL_SESSION_ID: 'terminal-midflight-close',
+    },
+    bridge: {
+      recoveredStaleAnchor: false,
+      onStartSession(params) {
+        if (params.tabId === closedMidflightTab) {
+          return {
+            error: {
+              code: 'TAB_NOT_FOUND',
+              message: `The specified tabId '${closedMidflightTab}' does not exist or was closed.`,
+            },
+          };
+        }
+        return null;
+      },
+    },
+    calls: [{ id: 2, name: 'anti.browser.tabs.list', args: {} }],
+  });
+  assert.equal(run.startSessions.length, 2, 'should retry startSession once after clearing the rejected tabId');
+  assert.equal(run.startSessions[0].tabId, closedMidflightTab);
+  assert.equal(run.startSessions[1].tabId, undefined);
+  ok(run.responses[2]);
+});
+
+test('startSession does not retry non-tab-stale errors such as PROJECT_MISMATCH', async () => {
+  const run = await runProxy({
+    env: {
+      ANTIFAN_BOUND_TAB_ID: 'tab-valid-mismatch',
+      ANTIFAN_PROJECT_ID: 'project-wrong',
+    },
+    bridge: {
+      recoveredStaleAnchor: false,
+      onStartSession() {
+        return {
+          error: {
+            code: 'PROJECT_MISMATCH',
+            message: 'Requested project conflicts with bound attachment project',
+          },
+        };
+      },
+    },
+    calls: [{ id: 2, name: 'anti.browser.tabs.get', args: {} }],
+  });
+  assert.equal(run.startSessions.length, 1, 'non-stale errors must fail closed without retrying startSession');
+  const diagnostic = diagnosticOf(run.responses[2]);
+  assert.match(diagnostic.details?.autohealCause || diagnostic.message, /PROJECT_MISMATCH/);
 });
