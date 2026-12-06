@@ -1733,7 +1733,13 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     const bind = parseBindFlag(params.bind);
     // Validated before any host or window is allocated, so a bad name never costs a tab.
     const cookieJar = parseCookieJarParam(params.cookieJar, params.ephemeral);
-    await browser.ensureHostForNewTab({ target: context?.browserTarget, authenticatedProjectId: context?.projectId, url: params.url });
+    const requestedProjectId = typeof params.projectId === 'string' && params.projectId.trim() ? params.projectId.trim() : undefined;
+    await browser.ensureHostForNewTab({
+      target: context?.browserTarget,
+      authenticatedProjectId: context?.projectId,
+      ...(requestedProjectId ? { requestedProjectId } : {}),
+      url: params.url,
+    });
     const { bind: _bind, cookieJar: _cookieJar, ...openParams } = params;
     const openContext = {
       target: context?.browserTarget,

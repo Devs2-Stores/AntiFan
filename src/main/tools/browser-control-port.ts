@@ -17,6 +17,7 @@ import {
   CapabilityRequestContext,
   AuthenticatedCapabilityContext,
   type TargetStaleCause,
+  CONTROL_PLANE_DEFAULT_PROJECT_ID,
 } from '../../shared/control-plane-contracts';
 import { computeSparseInteractionDelta } from '../verification/interaction-delta.js';
 import { attributeMutations } from '../verification/mutation-attribution.js';
@@ -3304,14 +3305,30 @@ export class BrowserControlPort {
    * A session already bound to a tab has a host by definition, and a call with no known project
    * has nothing to open.
    */
-  async ensureHostForNewTab(context?: { target?: BrowserTarget; authenticatedProjectId?: string; url?: string }): Promise<void> {
+  private resolveEffectiveProjectId(
+    authenticatedProjectId: string | undefined,
+    targetProjectId: string | undefined,
+    requestedProjectId: string | undefined,
+  ): string | undefined {
+    const asRealProject = (id: string | undefined): string | undefined => {
+      const clean = typeof id === 'string' ? id.trim() : '';
+      return clean && clean !== CONTROL_PLANE_DEFAULT_PROJECT_ID && clean !== 'default-project' ? clean : undefined;
+    };
+    // A session bound to a real project keeps its authenticated scope (never widens to a foreign project).
+    const scoped = asRealProject(authenticatedProjectId) ?? asRealProject(targetProjectId);
+    if (scoped) return scoped;
+    const requested = typeof requestedProjectId === 'string' ? requestedProjectId.trim() : '';
+    return requested || undefined;
+  }
+
+  async ensureHostForNewTab(context?: { target?: BrowserTarget; authenticatedProjectId?: string; requestedProjectId?: string; url?: string }): Promise<void> {
     const visible = isWebUrl(context?.url);
     const boundTabId = context?.target?.tabId;
     if (boundTabId) {
       if (visible) this.host.surfaceTabWindow?.(boundTabId);
       return;
     }
-    const projectId = context?.authenticatedProjectId ?? context?.target?.projectId;
+    const projectId = this.resolveEffectiveProjectId(context?.authenticatedProjectId, context?.target?.projectId, context?.requestedProjectId);
     if (!projectId || typeof this.host.ensureProjectTabHost !== 'function') return;
     await this.host.ensureProjectTabHost(projectId, { visible });
   }
@@ -5713,17 +5730,16 @@ export class BrowserControlPort {
     const isEphemeral = wantsUserPlane ? false : options.ephemeral;
     const plane = wantsUserPlane ? ('user' as const) : ('agent' as const);
 
+    const effectiveProjectId =
+      verified.projectId ??
+      this.resolveEffectiveProjectId(context?.authenticatedProjectId, context?.target?.projectId, options.projectId);
     const createOptions = {
       ephemeral: isEphemeral,
       ...(options.cookieJar ? { cookieJar: options.cookieJar } : {}),
       devicePresetId: options.devicePresetId,
       mobile: options.mobile,
       ...(verified.capsuleId ? { capsuleId: verified.capsuleId } : {}),
-      ...(verified.projectId
-        ? { projectId: verified.projectId }
-        : context?.authenticatedProjectId
-        ? { projectId: context.authenticatedProjectId }
-        : {}),
+      ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}),
       ...(liveBoundTabId ? { anchorTabId: liveBoundTabId } : {}),
       plane,
     };

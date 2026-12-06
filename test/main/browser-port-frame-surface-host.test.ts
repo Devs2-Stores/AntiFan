@@ -10,8 +10,10 @@ import { registerBrowserCapabilities } from '../../src/main/tools/browser-capabi
 import { PLATFORM_PREVIEW_CHROME_SELECTORS } from '../../src/main/qa/platform-preview-chrome';
 import {
   CapabilityError,
+  CONTROL_PLANE_DEFAULT_PROJECT_ID,
   type AuthenticatedCapabilityContext,
   type BrowserTarget,
+  type CapabilityRequestContext,
   type RuntimeLease,
 } from '../../src/shared/control-plane-contracts';
 
@@ -251,5 +253,131 @@ describe('default storefront widget masks (K9)', () => {
   it('the override style marker is never part of a shared constant', () => {
     assert.ok(!PLATFORM_PREVIEW_CHROME_SELECTORS.some((s) => s.includes('data-antifan-override')));
     assert.ok(!DEFAULT_STOREFRONT_WIDGETS.some((s) => s.includes('data-antifan-override')));
+  });
+});
+
+describe('unbound tabs.create explicit projectId resolution and scope isolation', () => {
+  const knownProjects = new Set(['proj-known', 'proj-A', 'proj-B']);
+
+  function buildScopedHarness(options: { sessionProjectId: string; hasBoundTab?: boolean; multiWindowLiveIds?: string[] }) {
+    const ensureCalls: Array<{ projectId: string; visible?: boolean }> = [];
+    const createCalls: Array<{ url?: string; activate?: boolean; options?: Record<string, unknown> }> = [];
+    const boundTabTarget: BrowserTarget | undefined = options.hasBoundTab
+      ? {
+          projectId: options.sessionProjectId,
+          workspaceId: 'ws-1',
+          runtimeId: 'run-1',
+          tabId: 'tab-1',
+          browserEpoch: 1,
+          documentGeneration: 1,
+        }
+      : undefined;
+
+    const host = buildHost({
+      ensureProjectTabHost: async (pid, opts) => {
+        ensureCalls.push({ projectId: pid, visible: opts?.visible });
+        if (!knownProjects.has(pid)) {
+          throw new CapabilityError(
+            'TARGET_REQUIRED',
+            `Project '${pid}' is not a known project, so no window can be opened for its tab`,
+            { projectId: pid }
+          );
+        }
+      },
+      createTab: (url, activate, createOpts) => {
+        if (!createOpts?.projectId && options.multiWindowLiveIds && options.multiWindowLiveIds.length >= 2) {
+          throw new CapabilityError(
+            'TARGET_REQUIRED',
+            `${options.multiWindowLiveIds.length} project windows are live and this request names no window, tab or sender`,
+            { liveProjectIds: options.multiWindowLiveIds }
+          );
+        }
+        createCalls.push({ url, activate, options: createOpts as Record<string, unknown> | undefined });
+        return 'tab-created';
+      },
+    });
+
+    const port = new BrowserControlPort(host);
+    const catalogue = new CapabilityCatalogue({
+      runtime: { mode: 'standalone', lifecycle: 'active' },
+      projectId: options.sessionProjectId,
+      workspaceId: 'ws-1',
+      runtimeId: 'run-1',
+      hostEpoch: 1,
+    });
+    registerBrowserCapabilities(catalogue, port);
+
+    const lease: RuntimeLease = {
+      token: 'lease-tok',
+      expiresAt: Date.now() + 60_000,
+      runtimeId: 'run-1',
+      projectId: options.sessionProjectId,
+      workspaceId: 'ws-1',
+      protocolVersion: 1,
+      hostEpoch: 1,
+      ownerPid: process.pid,
+      issuedAt: Date.now(),
+    };
+    const context: CapabilityRequestContext = {
+      lease,
+      leaseToken: 'lease-tok',
+      projectId: options.sessionProjectId,
+      workspaceId: 'ws-1',
+      runId: 'run-1',
+      attemptId: 'att-1',
+      ...(boundTabTarget ? { browserTarget: boundTabTarget } : {}),
+      grant: 'write',
+    };
+    const capability = catalogue.get('anti.browser.tabs.create');
+    assert.ok(capability, 'anti.browser.tabs.create must be registered');
+    return { capability, context, ensureCalls, createCalls };
+  }
+
+  it('honors a known params.projectId on an unbound default-lease session', async () => {
+    const h = buildScopedHarness({ sessionProjectId: CONTROL_PLANE_DEFAULT_PROJECT_ID });
+    const res = await h.capability.execute({ url: 'https://shop.example/', projectId: '  proj-known  ' }, h.context) as { tabId: string };
+    assert.equal(res.tabId, 'tab-created');
+    assert.deepEqual(h.ensureCalls, [{ projectId: 'proj-known', visible: true }]);
+    assert.equal(h.createCalls.length, 1);
+    assert.equal(h.createCalls[0]!.options?.projectId, 'proj-known');
+  });
+
+  it('refuses unknown, closed, or default params.projectId via ensureProjectTabHost without creating a tab', async () => {
+    for (const badProjectId of ['proj-missing', 'proj-closed', CONTROL_PLANE_DEFAULT_PROJECT_ID]) {
+      const h = buildScopedHarness({ sessionProjectId: CONTROL_PLANE_DEFAULT_PROJECT_ID });
+      await assert.rejects(
+        () => Promise.resolve(h.capability.execute({ url: 'https://shop.example/', projectId: badProjectId }, h.context)),
+        (err: unknown) => err instanceof CapabilityError
+          && err.code === 'TARGET_REQUIRED'
+          && err.message.includes(badProjectId)
+          && err.details?.projectId === badProjectId
+      );
+      assert.deepEqual(h.ensureCalls, [{ projectId: badProjectId, visible: true }]);
+      assert.equal(h.createCalls.length, 0, `no tab may be created for rejected ${badProjectId}`);
+    }
+  });
+
+  it('keeps authenticated project scope when a real project session supplies a foreign params.projectId', async () => {
+    const h = buildScopedHarness({ sessionProjectId: 'proj-A', hasBoundTab: false });
+    const res = await h.capability.execute({ url: 'https://shop.example/', projectId: 'proj-B' }, h.context) as { tabId: string };
+    assert.equal(res.tabId, 'tab-created');
+    assert.deepEqual(h.ensureCalls, [{ projectId: 'proj-A', visible: true }]);
+    assert.equal(h.createCalls.length, 1);
+    assert.equal(h.createCalls[0]!.options?.projectId, 'proj-A');
+  });
+
+  it('omits DEFAULT_PROJECT_ID from ensureProjectTabHost and createTab when unbound caller omits projectId', async () => {
+    const multiLive = ['proj-A', 'proj-B'];
+    const h = buildScopedHarness({ sessionProjectId: CONTROL_PLANE_DEFAULT_PROJECT_ID, multiWindowLiveIds: multiLive });
+    await assert.rejects(
+      () => Promise.resolve(h.capability.execute({ url: 'https://shop.example/' }, h.context)),
+      (err: unknown) => err instanceof CapabilityError
+        && err.code === 'TARGET_REQUIRED'
+        && err.message.includes('2 project windows are live')
+        && Array.isArray(err.details?.liveProjectIds)
+        && err.details.liveProjectIds.length === 2
+    );
+    assert.deepEqual(h.ensureCalls, []);
+    assert.deepEqual(h.createCalls, []);
   });
 });

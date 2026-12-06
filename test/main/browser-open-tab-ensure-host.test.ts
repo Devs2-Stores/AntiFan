@@ -42,8 +42,8 @@ const contextWith = (browserTarget?: BrowserTarget): CapabilityRequestContext =>
 
 interface Recorded {
   events: string[];
-  ensureCalls: Array<{ target?: BrowserTarget; authenticatedProjectId?: string }>;
-  openCalls: Array<{ target?: BrowserTarget; authenticatedProjectId?: string }>;
+  ensureCalls: Array<{ target?: BrowserTarget; authenticatedProjectId?: string; requestedProjectId?: string; url?: string }>;
+  openCalls: Array<{ options: Record<string, unknown>; target?: BrowserTarget; authenticatedProjectId?: string }>;
 }
 
 /**
@@ -54,15 +54,15 @@ function scenario(): { catalogue: CapabilityCatalogue; recorded: Recorded } {
   const recorded: Recorded = { events: [], ensureCalls: [], openCalls: [] };
   let windowOpen = false;
   const stub = {
-    ensureHostForNewTab: async (context: { target?: BrowserTarget; authenticatedProjectId?: string }) => {
+    ensureHostForNewTab: async (context: { target?: BrowserTarget; authenticatedProjectId?: string; requestedProjectId?: string; url?: string }) => {
       recorded.ensureCalls.push(context);
       recorded.events.push('ensure:start');
       await Promise.resolve();
       windowOpen = true;
       recorded.events.push('ensure:done');
     },
-    openTab: (_options: unknown, context: { target?: BrowserTarget; authenticatedProjectId?: string }) => {
-      recorded.openCalls.push(context);
+    openTab: (options: Record<string, unknown>, context: { target?: BrowserTarget; authenticatedProjectId?: string }) => {
+      recorded.openCalls.push({ options, ...context });
       recorded.events.push('open');
       if (!windowOpen) throw new CapabilityError('TARGET_REQUIRED', 'no project window is live');
       return { tabId: 'tab-new' };
@@ -123,5 +123,19 @@ describe('tab creation waits for the project window', () => {
       (error: unknown) => error instanceof CapabilityError && error.code === 'TARGET_REQUIRED'
     );
     assert.deepEqual(opened, []);
+  });
+
+  it('forwards trimmed params.projectId to ensureHostForNewTab and openTab, omitting blank strings', async () => {
+    const { catalogue, recorded } = scenario();
+    const capability = catalogue.get('anti.browser.tabs.create');
+    assert.ok(capability);
+
+    await capability.execute({ url: 'https://example.com', projectId: '  proj-target  ' }, contextWith());
+    assert.equal(recorded.ensureCalls[0]!.requestedProjectId, 'proj-target');
+    assert.equal(recorded.openCalls[0]!.options.projectId, '  proj-target  ');
+
+    await capability.execute({ url: 'https://example.com', projectId: '   ' }, contextWith());
+    assert.equal(recorded.ensureCalls[1]!.requestedProjectId, undefined);
+    assert.equal('requestedProjectId' in recorded.ensureCalls[1]!, false);
   });
 });
