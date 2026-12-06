@@ -303,4 +303,51 @@ describe("close-worker orca CLI migration", () => {
     assert.equal(res.lines[1].result, "refused");
     assert.deepEqual(parseOrcaTerminalIds({ result: { terminals: [{ handle: "a" }, { id: "b" }, { terminal: "c" }] } }), new Set(["a", "b", "c"]));
   });
+
+  test("treats successful `orca terminal list` as authoritative even if stale registry entry stays, and falls back to registry when list fails", async () => {
+    const wStale = makeWorld("stale-reg", {
+      schema: 1,
+      leaders: ["terminal-1"],
+      workers: {
+        term_stale_reg: { leaderId: "terminal-1", assignedAt: 1000 },
+      },
+    });
+    const staleRes = await runMainCaptured(
+      ["term_stale_reg", "--settle-sec", "1", "--config-dir", wStale.configDir, "--runs-dir", wStale.runsDir, "--jobs-root", wStale.jobsRoot, "--events-file", wStale.eventsFile],
+      wStale.env,
+      {
+        sleep: async () => {},
+        runOrca: (args) => {
+          if (args[1] === "close") return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+          // Intentionally keep leader-terminals.json unchanged; Orca says terminal is gone.
+          return { code: 0, stdout: JSON.stringify({ ok: true, result: { terminals: [] } }), stderr: "" };
+        },
+      },
+    );
+    assert.equal(staleRes.code, 0);
+    assert.equal(staleRes.lines[0].result, "closed");
+
+    const wFallback = makeWorld("list-fail-fallback", {
+      schema: 1,
+      leaders: ["terminal-1"],
+      workers: {
+        term_list_fail: { leaderId: "terminal-1", assignedAt: 1000 },
+      },
+    });
+    let clock = 0;
+    const fallbackRes = await runMainCaptured(
+      ["term_list_fail", "--retries", "1", "--settle-sec", "1", "--config-dir", wFallback.configDir, "--runs-dir", wFallback.runsDir, "--jobs-root", wFallback.jobsRoot, "--events-file", wFallback.eventsFile],
+      wFallback.env,
+      {
+        now: () => (clock += 600),
+        sleep: async () => {},
+        runOrca: (args) => {
+          if (args[1] === "close") return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+          return { code: 1, stdout: JSON.stringify({ ok: false, error: { code: "ORCA_LIST_FAILED", message: "daemon unreachable" } }), stderr: "" };
+        },
+      },
+    );
+    assert.equal(fallbackRes.code, 1);
+    assert.equal(fallbackRes.lines[0].result, "still-open");
+  });
 });

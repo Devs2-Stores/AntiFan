@@ -482,17 +482,15 @@ export async function main(argv, env = process.env, runtimeDeps = {}) {
       now: runtimeDeps.now ?? Date.now,
       sleep: runtimeDeps.sleep ?? sleepMs,
       closeCall: (id, extra) => orca.closeCall(id, extra),
-      // Two witnesses, both must say gone: `orca terminal list` (an out-of-scope failure falls back to the registry)
-      // and the registry (the Manager forgets a closed terminal's worker record as soon as it is closed).
+      // Orca CLI does not delete entries from leader-terminals.json, so a successful `orca terminal list`
+      // is the authoritative liveness witness; fall back to the registry only if listing fails.
       isOpen: async (id) => {
-        let listed = false;
         try {
           const openIds = await orca.listOpenIds();
-          listed = openIds.has(id);
+          return openIds.has(id);
         } catch {
-          // the registry alone decides
+          return Boolean(registry()?.workers?.[id]);
         }
-        return listed || Boolean(registry()?.workers?.[id]);
       },
       runFileExists: (id) => fs.existsSync(path.join(opts.runsDir, `${id}.json`)),
       checkGuard: (id) => checkWorkerCloseGuard({ terminal: id, runsDir: opts.runsDir, jobsRoot: opts.jobsRoot, env }),
