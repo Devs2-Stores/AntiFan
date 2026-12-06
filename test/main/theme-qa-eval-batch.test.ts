@@ -224,4 +224,32 @@ describe('ThemeQaWorkflow eval batching, early lock release, and adaptive dense 
 
     assert.deepEqual(denseWidthsSeen, [[700, 900, 1100, 1200, 1300]]);
   });
+
+  it('passes skipQuiescence: true to evidence screenshot only when settleCapture completed', async () => {
+    const captureCase = async (settleComplete: boolean) => {
+      const record = createCleanQaPorts({ activeWidth: 1440 });
+      const browser = record.ports.browser as unknown as Record<string, unknown>;
+      const seenOptions: unknown[] = [];
+      browser.screenshot = async (_t: unknown, _r: unknown, _a: unknown, _tab?: unknown, _pane?: unknown, opts?: unknown) => {
+        seenOptions.push(opts);
+        return { artifactRef: { id: 'art-screenshot', kind: 'screenshot' }, envelope: {} };
+      };
+      browser.settleCapture = async () => ({
+        settleComplete,
+        gates: { network: settleComplete, fonts: true, images: true, dom: true },
+        timingsMs: { network: 1, fonts: 1, images: 1, dom: 1, total: 4 },
+        brokenImages: [],
+      });
+      await new ThemeQaWorkflow(record.ports).validate({
+        runId: `run-${settleComplete}`,
+        attemptId: 'att-1',
+        workspaceRoot: root,
+        target: makeCleanTarget(),
+      });
+      return seenOptions[0];
+    };
+
+    assert.deepEqual(await captureCase(true), { skipQuiescence: true });
+    assert.equal(await captureCase(false), undefined);
+  });
 });

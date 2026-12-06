@@ -2483,7 +2483,9 @@ export class ThemeQaWorkflow {
     const dom = await this.ports.browser.dom(activeTarget, input.runId, input.attemptId);
     let screenshot: EvidenceCaptureEnvelope | undefined;
     try {
-      screenshot = await this.ports.browser.screenshot(activeTarget, input.runId, input.attemptId);
+      screenshot = settleReceipt?.settleComplete === true
+        ? await this.ports.browser.screenshot(activeTarget, input.runId, input.attemptId, undefined, undefined, { skipQuiescence: true })
+        : await this.ports.browser.screenshot(activeTarget, input.runId, input.attemptId);
     } catch (error) {
       rethrowTargetLifecycleError(error);
       const failure = captureEvidenceFailure(error);

@@ -448,7 +448,7 @@ export interface BrowserHostPort {
   reloadAndWait?(tabId: string, timeoutMs?: number, options?: { ownedReloadToken?: string }): Promise<boolean>;
   getDom(selector?: string, tabId?: string, paneId?: 'desktop' | 'mobile'): Promise<string>;
   captureScreenshot(rect?: unknown, tabId?: string, paneId?: 'desktop' | 'mobile', options?: { format?: 'png' | 'jpeg'; quality?: number; fullPage?: boolean }): Promise<string>;
-  captureVerificationScreenshot?(rect?: unknown, tabId?: string, paneId?: 'desktop' | 'mobile', options?: { format?: 'png' | 'jpeg'; quality?: number; fullPage?: boolean; timeoutMs?: number; maxBytes?: number; autoJpegAboveDevicePx?: number }): Promise<VerificationCaptureEnvelope>;
+  captureVerificationScreenshot?(rect?: unknown, tabId?: string, paneId?: 'desktop' | 'mobile', options?: { format?: 'png' | 'jpeg'; quality?: number; fullPage?: boolean; timeoutMs?: number; maxBytes?: number; autoJpegAboveDevicePx?: number; skipQuiescence?: boolean }): Promise<VerificationCaptureEnvelope>;
   /** Session-owned tab records, including agent-plane tabs the strip never shows. */
   getSessionTabList?(boundTabId: string): unknown[];
   /** True while the target holds a timed-out in-flight CDP command. */
@@ -4565,7 +4565,7 @@ export class BrowserControlPort {
    * ArtifactRef plus a receipt that names the mode, backend, CSS/raster geometry,
    * DPR, and zoom. The host owns target activation and restore internally.
    */
-  async screenshot(target: BrowserTarget, runId: string, attemptId: string, explicitTabId?: string, paneId?: 'desktop' | 'mobile', options?: { format?: 'png' | 'jpeg'; quality?: number; fullPage?: boolean }): Promise<EvidenceCaptureEnvelope> {
+  async screenshot(target: BrowserTarget, runId: string, attemptId: string, explicitTabId?: string, paneId?: 'desktop' | 'mobile', options?: { format?: 'png' | 'jpeg'; quality?: number; fullPage?: boolean; skipQuiescence?: boolean }): Promise<EvidenceCaptureEnvelope> {
     if (options?.fullPage === true) {
       throw new CapabilityError(
         'INVALID_ARGUMENT',
@@ -4591,6 +4591,7 @@ export class BrowserControlPort {
             format,
             quality: options?.quality,
             fullPage: false,
+            ...(options?.skipQuiescence === true ? { skipQuiescence: true } : {}),
             // Inside the policy cancellation grace, so a transport cancel can never
             // orphan a CDP command that is still allowed to run.
             timeoutMs: VIEWPORT_CAPTURE_EXECUTION_BUDGET_MS,
