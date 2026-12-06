@@ -12513,6 +12513,33 @@ export class NativeTabHost extends EventEmitter {
     return true;
   }
 
+  private lastAppliedEmulationSignature?: WeakMap<NativeTabRecord, {
+    signature: string;
+    view: unknown;
+    mobileView: unknown;
+  }>;
+
+  private buildEmulationVisualSignature(
+    tab: NativeTabRecord,
+    availableWidth: number,
+    availableHeight: number,
+    toolbarHeight: number
+  ): { signature: string; view: unknown; mobileView: unknown } {
+    const state = tab.state;
+    const splitActive = Boolean(state?.splitMode && tab.mobileView && !tab.mobileView.webContents.isDestroyed());
+    const customVp = tab.customViewport;
+    const isActiveTab = Boolean(state?.id && state.id === this.activeTabId);
+    const zoom = state?.zoomFactor || 1;
+    const signature = splitActive
+      ? `split:${availableWidth}x${availableHeight}+${toolbarHeight}:z=${zoom}:d=${state?.splitDesktopPresetId || DEFAULT_SPLIT_DESKTOP_PRESET}:m=${state?.splitMobilePresetId || DEFAULT_SPLIT_MOBILE_PRESET}`
+      : `single:${availableWidth}x${availableHeight}+${toolbarHeight}:z=${zoom}:p=${state?.devicePresetId || ''}:c=${customVp ? `${customVp.width}x${customVp.height}@${customVp.deviceScaleFactor ?? ''}:${customVp.mobile ? 1 : 0}` : ''}:e=${state?.ephemeral === true ? 1 : 0}:a=${isActiveTab ? 1 : 0}`;
+    return {
+      signature,
+      view: tab.view,
+      mobileView: splitActive ? tab.mobileView : undefined,
+    };
+  }
+
   private async applyTabDeviceEmulation(
     tab: NativeTabRecord,
     availableWidth: number,
@@ -12521,7 +12548,21 @@ export class NativeTabHost extends EventEmitter {
   ): Promise<boolean> {
     if (!tab || !tab.view) return false;
     if (tab.view.webContents.isDestroyed()) return false;
-    if (tab.state?.id) this.noteVisualActivity(tab.state.id);
+    const sigCache = (this.lastAppliedEmulationSignature ??= new WeakMap());
+    const prevSig = sigCache.get(tab);
+    const nextSig = typeof this.buildEmulationVisualSignature === 'function'
+      ? this.buildEmulationVisualSignature(tab, availableWidth, availableHeight, toolbarHeight)
+      : undefined;
+    const emulationVisualChanged = !nextSig || !prevSig ||
+      prevSig.signature !== nextSig.signature ||
+      prevSig.view !== nextSig.view ||
+      prevSig.mobileView !== nextSig.mobileView;
+    if (nextSig) {
+      sigCache.set(tab, nextSig);
+    }
+    if (tab.state?.id && emulationVisualChanged && typeof this.noteVisualActivity === 'function') {
+      this.noteVisualActivity(tab.state.id);
+    }
     let applied = true;
 
     try {
@@ -12720,8 +12761,14 @@ export class NativeTabHost extends EventEmitter {
         applied = await emulation;
       }
     } catch (err) {
+      if (nextSig && sigCache.get(tab) === nextSig) {
+        sigCache.delete(tab);
+      }
       console.error('[native-tab-host] applyTabDeviceEmulation error:', err);
       return false;
+    }
+    if (!applied && nextSig && sigCache.get(tab) === nextSig) {
+      sigCache.delete(tab);
     }
     return applied;
   }
@@ -17986,6 +18033,7 @@ export class NativeTabHost extends EventEmitter {
         // live surface, and the tab is handed back to its own preset through the same
         // restoration the visible-tab path always used.
         try {
+          this.lastAppliedEmulationSignature?.delete(tab);
           await this.applyCdpDeviceEmulationState(wc, null);
           // The clear above also released the scrollbar override; a custom viewport handed back
           // to the tab keeps the scrollbar state it had before the sweep.

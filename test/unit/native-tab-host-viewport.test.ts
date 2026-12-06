@@ -1281,6 +1281,7 @@ describe('Responsive sweep surface', () => {
     applyCdpTouchEmulation: (wc: unknown, enabled: boolean) => Promise<void>;
     setSafeUserAgent: (wc: unknown, ua: string) => void;
     updateLayout: () => void;
+    broadcastState: () => void;
     runResponsiveCheck: (params?: { tabId?: string; selector?: string; perWidthScript?: string }) => Promise<Record<string, unknown>>;
   }
 
@@ -1477,6 +1478,7 @@ describe('Responsive sweep surface', () => {
     host.updateLayout = () => {
       updateLayoutCount += 1;
     };
+    host.broadcastState = () => {};
 
     return {
       host,
@@ -1729,5 +1731,50 @@ describe('Responsive sweep surface', () => {
       backgroundTab.customViewport,
       { width: 1024, height: 768, deviceScaleFactor: 1, mobile: false }
     );
+  });
+
+  it('skips redundant noteVisualActivity when applyTabDeviceEmulation runs with unchanged layout and preset, but stamps when geometry/preset/zoom changes', async () => {
+    const host = createTestHost() as TestHostShape & {
+      noteVisualActivity: (tabId?: string, at?: number) => void;
+      getLastVisualActivityAt: (tabId?: string) => number | undefined;
+    };
+    const tab = createTestTabRecord('tab-1');
+    tab.customViewport = { width: 1440, height: 900, mobile: false, deviceScaleFactor: 1 };
+    tab.state.devicePresetId = 'custom-1440x900';
+    host.tabs.set('tab-1', tab);
+
+    let activityCalls = 0;
+    const protoNote = NativeTabHost.prototype.noteVisualActivity;
+    host.noteVisualActivity = function (tabId?: string, at?: number) {
+      activityCalls++;
+      return protoNote.call(this, tabId, at);
+    };
+
+    const applyEmulation = (NativeTabHost.prototype as unknown as {
+      applyTabDeviceEmulation: (t: NativeTabRecord, w: number, h: number, th: number) => Promise<boolean>;
+    }).applyTabDeviceEmulation;
+
+    assert.strictEqual(await applyEmulation.call(host, tab, 1440, 860, 40), true);
+    assert.strictEqual(activityCalls, 1, 'First emulation application must stamp visual activity');
+    const firstTs = host.getLastVisualActivityAt('tab-1');
+    assert.strictEqual(typeof firstTs, 'number');
+
+    await new Promise((r) => setTimeout(r, 10));
+    assert.strictEqual(await applyEmulation.call(host, tab, 1440, 860, 40), true);
+    assert.strictEqual(activityCalls, 1, 'Identical repeat layout pass (e.g. post-capture updateLayout) must NOT stamp visual activity');
+    assert.strictEqual(host.getLastVisualActivityAt('tab-1'), firstTs);
+
+    // Changing available width, preset, or zoom must stamp again
+    assert.strictEqual(await applyEmulation.call(host, tab, 1280, 860, 40), true);
+    assert.strictEqual(activityCalls, 2, 'Viewport bounds change must stamp visual activity');
+
+    tab.customViewport = { width: 390, height: 844, mobile: true, deviceScaleFactor: 3 };
+    tab.state.devicePresetId = 'custom-390x844';
+    assert.strictEqual(await applyEmulation.call(host, tab, 1280, 860, 40), true);
+    assert.strictEqual(activityCalls, 3, 'Preset/customViewport change must stamp visual activity');
+
+    tab.state.zoomFactor = 1.25;
+    assert.strictEqual(await applyEmulation.call(host, tab, 1280, 860, 40), true);
+    assert.strictEqual(activityCalls, 4, 'Zoom change must stamp visual activity');
   });
 });
