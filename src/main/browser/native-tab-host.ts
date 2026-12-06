@@ -12537,7 +12537,7 @@ export class NativeTabHost extends EventEmitter {
     const zoom = state?.zoomFactor || 1;
     const signature = splitActive
       ? `split:${availableWidth}x${availableHeight}+${toolbarHeight}:z=${zoom}:d=${state?.splitDesktopPresetId || DEFAULT_SPLIT_DESKTOP_PRESET}:m=${state?.splitMobilePresetId || DEFAULT_SPLIT_MOBILE_PRESET}`
-      : `single:${availableWidth}x${availableHeight}+${toolbarHeight}:z=${zoom}:p=${state?.devicePresetId || ''}:c=${customVp ? `${customVp.width}x${customVp.height}@${customVp.deviceScaleFactor ?? ''}:${customVp.mobile ? 1 : 0}` : ''}:e=${state?.ephemeral === true ? 1 : 0}:a=${isActiveTab ? 1 : 0}`;
+      : `single:${availableWidth}x${availableHeight}+${toolbarHeight}:z=${zoom}:p=${state?.devicePresetId || ''}:c=${customVp ? `${customVp.width}x${customVp.height}@${customVp.deviceScaleFactor ?? ''}:${(customVp.mobile ?? (customVp.width < 768)) ? 1 : 0}` : ''}:e=${state?.ephemeral === true ? 1 : 0}:a=${isActiveTab ? 1 : 0}`;
     return {
       signature,
       view: tab.view,
@@ -12638,7 +12638,11 @@ export class NativeTabHost extends EventEmitter {
           });
         } catch {}
         const results = await Promise.all([desktopApplied, mobileApplied]);
-        return results.every(Boolean);
+        const splitApplied = results.every(Boolean);
+        if (!splitApplied && nextSig && sigCache.get(tab) === nextSig) {
+          sigCache.delete(tab);
+        }
+        return splitApplied;
       }
 
       // Case B: Standard Single-View Preset or Fluid Responsive

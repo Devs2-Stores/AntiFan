@@ -1830,4 +1830,62 @@ describe('Responsive sweep surface', () => {
     assert.strictEqual(await applyCdpNow.call(host, tab.view!.webContents, desktopA, 1), true);
     assert.strictEqual(uaCalls.length, 4);
   });
+
+  it('evicts visual activity signature when Split Mode emulation returns false (!applied) and aligns omitted mobile flag with width < 768', async () => {
+    const host = createTestHost() as TestHostShape & {
+      noteVisualActivity: (tabId?: string, at?: number) => void;
+    };
+    const desktopTab = createTestTabRecord('tab-split');
+    const mobileTab = createTestTabRecord('tab-mobile-pane');
+    desktopTab.state.splitMode = true;
+    desktopTab.mobileView = mobileTab.view;
+    host.tabs.set('tab-split', desktopTab);
+
+    let activityCalls = 0;
+    const protoNote = NativeTabHost.prototype.noteVisualActivity;
+    host.noteVisualActivity = function (tabId?: string, at?: number) {
+      activityCalls++;
+      return protoNote.call(this, tabId, at);
+    };
+
+    let mobileShouldSucceed = false;
+    (host as unknown as Record<string, unknown>).applyCdpDeviceEmulationState = async (wc: unknown) => {
+      if (wc === mobileTab.view?.webContents) return mobileShouldSucceed;
+      return true;
+    };
+
+    const applyEmulation = (NativeTabHost.prototype as unknown as {
+      applyTabDeviceEmulation: (t: NativeTabRecord, w: number, h: number, th: number) => Promise<boolean>;
+    }).applyTabDeviceEmulation;
+
+    // One pane failed -> returns false, cache must be deleted so next identical call still stamps activity
+    assert.strictEqual(await applyEmulation.call(host, desktopTab, 1440, 860, 40), false);
+    assert.strictEqual(activityCalls, 1);
+
+    mobileShouldSucceed = true;
+    assert.strictEqual(await applyEmulation.call(host, desktopTab, 1440, 860, 40), true);
+    assert.strictEqual(activityCalls, 2, 'Failed Split Mode apply must evict signature so retry still stamps activity');
+
+    // Now repeated identical Split Mode apply skips noteVisualActivity
+    assert.strictEqual(await applyEmulation.call(host, desktopTab, 1440, 860, 40), true);
+    assert.strictEqual(activityCalls, 2);
+
+    // Custom viewport normalized mobile fallback (omitted mobile on width < 768 === mobile: true)
+    const vpTab = createTestTabRecord('tab-vp');
+    vpTab.state.devicePresetId = 'custom-390x844';
+    vpTab.customViewport = { width: 390, height: 844 } as NativeTabRecord['customViewport'];
+    host.tabs.set('tab-vp', vpTab);
+    assert.strictEqual(await applyEmulation.call(host, vpTab, 1440, 860, 40), true);
+    assert.strictEqual(activityCalls, 3);
+
+    // Explicit mobile: true matches inferred mobile: true (390 < 768) -> signature unchanged
+    vpTab.customViewport = { width: 390, height: 844, mobile: true };
+    assert.strictEqual(await applyEmulation.call(host, vpTab, 1440, 860, 40), true);
+    assert.strictEqual(activityCalls, 3);
+
+    // Explicit mobile: false differs -> signature changes
+    vpTab.customViewport = { width: 390, height: 844, mobile: false };
+    assert.strictEqual(await applyEmulation.call(host, vpTab, 1440, 860, 40), true);
+    assert.strictEqual(activityCalls, 4);
+  });
 });
