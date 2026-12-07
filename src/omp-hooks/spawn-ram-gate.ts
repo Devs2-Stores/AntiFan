@@ -69,7 +69,7 @@ export interface SpawnGateHookDecision {
 
 export interface SpawnGatePi {
   on(
-    event: "tool_call" | "tool_result" | "before_agent_start" | "session_shutdown",
+    event: "tool_call" | "tool_result" | "before_agent_start" | "turn_end" | "agent_end" | "session_shutdown",
     handler: (
       event: SpawnGateHookEvent,
       ctx?: unknown,
@@ -462,6 +462,24 @@ export default function spawnRamGateHook(pi: SpawnGatePi): void {
   });
 
   pi.on("before_agent_start", (_event: SpawnGateHookEvent, ctx?: unknown) => {
+    try {
+      releaseHeavyCommandsForSession(ctx, heavyRegistry);
+    } catch {
+      // ignore release errors
+    }
+    return undefined;
+  });
+
+  pi.on("turn_end", (_event: SpawnGateHookEvent, ctx?: unknown) => {
+    try {
+      releaseHeavyCommandsForSession(ctx, heavyRegistry);
+    } catch {
+      // ignore release errors
+    }
+    return undefined;
+  });
+
+  pi.on("agent_end", (_event: SpawnGateHookEvent, ctx?: unknown) => {
     try {
       releaseHeavyCommandsForSession(ctx, heavyRegistry);
     } catch {

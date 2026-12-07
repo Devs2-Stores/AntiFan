@@ -129,6 +129,8 @@ describe("OMP pre-hook: heavy-cmd-gate beside spawn-ram-gate", () => {
     assert.equal(typeof handlers.get("tool_call"), "function");
     assert.equal(typeof handlers.get("tool_result"), "function");
     assert.equal(typeof handlers.get("before_agent_start"), "function");
+    assert.equal(typeof handlers.get("turn_end"), "function");
+    assert.equal(typeof handlers.get("agent_end"), "function");
     assert.equal(typeof handlers.get("session_shutdown"), "function");
 
     const slotDir = fs.mkdtempSync(path.join(TEMP, "hook-slots-"));
@@ -205,6 +207,55 @@ describe("OMP pre-hook: heavy-cmd-gate beside spawn-ram-gate", () => {
         if (v === undefined) delete process.env[k];
         else process.env[k] = v;
       }
+    }
+  });
+
+  test("turn_end and agent_end release leaked slots of the finished session without touching other sessions", async () => {
+    const { mod } = await loadBundledHook();
+    const { pi, handlers } = makeFakePi();
+    mod.default(pi);
+
+    const slotDir = fs.mkdtempSync(path.join(TEMP, "turn-end-slots-"));
+    const prevDir = process.env.ANTIFAN_HEAVY_CMD_DIR;
+    const prevSlots = process.env.ANTIFAN_HEAVY_CMD_SLOTS;
+    const prevWait = process.env.ANTIFAN_HEAVY_CMD_WAIT_MS;
+    process.env.ANTIFAN_HEAVY_CMD_DIR = slotDir;
+    process.env.ANTIFAN_HEAVY_CMD_SLOTS = "2";
+    process.env.ANTIFAN_HEAVY_CMD_WAIT_MS = "0";
+
+    const onToolCall = handlers.get("tool_call");
+    const onTurnEnd = handlers.get("turn_end");
+    const onAgentEnd = handlers.get("agent_end");
+    const onShutdown = handlers.get("session_shutdown");
+
+    try {
+      // sess-leaked acquires slot-0 via tool_call, then never emits tool_result (e.g. blocked by OMP tool policy).
+      assert.equal(await onToolCall({ toolName: "bash", toolCallId: "leaked-1", input: { command: "npm test" } }, makeCtx("sess-leaked")), undefined);
+      // sess-other holds slot-1 concurrently.
+      assert.equal(await onToolCall({ toolName: "bash", toolCallId: "other-1", input: { command: "npx tsc -p ./" } }, makeCtx("sess-other")), undefined);
+      assert.deepEqual(fs.readdirSync(slotDir).sort(), ["slot-0.lock", "slot-1.lock"]);
+
+      // turn_end on sess-leaked frees slot-0 while keeping sess-other's slot-1 intact.
+      onTurnEnd({}, makeCtx("sess-leaked"));
+      assert.deepEqual(fs.readdirSync(slotDir).sort(), ["slot-1.lock"]);
+
+      // A new heavy call now acquires the freed slot-0 immediately.
+      assert.equal(await onToolCall({ toolName: "bash", toolCallId: "fresh-1", input: { command: "pytest" } }, makeCtx("sess-fresh")), undefined);
+      assert.deepEqual(fs.readdirSync(slotDir).sort(), ["slot-0.lock", "slot-1.lock"]);
+
+      // agent_end on sess-fresh frees slot-0 without disturbing sess-other's slot-1.
+      onAgentEnd({}, makeCtx("sess-fresh"));
+      assert.deepEqual(fs.readdirSync(slotDir).sort(), ["slot-1.lock"]);
+
+      onShutdown({}, makeCtx("sess-other"));
+      assert.deepEqual(fs.readdirSync(slotDir), []);
+    } finally {
+      if (prevDir === undefined) delete process.env.ANTIFAN_HEAVY_CMD_DIR;
+      else process.env.ANTIFAN_HEAVY_CMD_DIR = prevDir;
+      if (prevSlots === undefined) delete process.env.ANTIFAN_HEAVY_CMD_SLOTS;
+      else process.env.ANTIFAN_HEAVY_CMD_SLOTS = prevSlots;
+      if (prevWait === undefined) delete process.env.ANTIFAN_HEAVY_CMD_WAIT_MS;
+      else process.env.ANTIFAN_HEAVY_CMD_WAIT_MS = prevWait;
     }
   });
 
