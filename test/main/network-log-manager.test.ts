@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import * as assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import {
+  NETWORK_LOG_BACKGROUND_CAPACITY,
   NETWORK_LOG_HEADER_ALLOWLIST,
   NetworkLogManager,
   redactNetworkHeaders,
@@ -296,5 +297,37 @@ describe('evaluated result truncation markers', () => {
     assert.deepEqual(findEvalTruncation([long]), ['element-html']);
     assert.deepEqual(findEvalTruncation([short]), []);
     assert.deepEqual(findEvalTruncation({ deep: { level: [long, EVAL_MAX_DEPTH_MARKER] } }).sort(), ['element-html', 'max-depth']);
+  });
+
+  it('caps background tab ring buffers, preserves recently inspected buffers, interns documentUrl, clears tabs, and reports estimatedBytes', () => {
+    let clock = 10_000;
+    const manager = new NetworkLogManager(500, () => clock, 300_000);
+    for (let i = 0; i < 120; i++) {
+      request(manager, `req-${i}`, `https://shop.example.com/item/${i}`, {}, 't-bg');
+    }
+    const beforeBg = manager.query('t-inspected');
+    assert.equal(beforeBg.entries.length, 0);
+
+    manager.setTabBackground('t-bg', true);
+    const trimmed = manager.query('t-bg', 'desktop', { limit: 200 });
+    assert.equal(trimmed.entries.length, NETWORK_LOG_BACKGROUND_CAPACITY);
+    assert.equal(trimmed.entries[0]?.documentUrl, trimmed.entries[1]?.documentUrl);
+
+    const statsBeforeClear = manager.getStats();
+    assert.ok(statsBeforeClear.estimatedBytes > 0);
+    assert.equal(statsBeforeClear.entryCount, NETWORK_LOG_BACKGROUND_CAPACITY);
+
+    // Query above called markInspected('t-bg'), so within grace it holds foreground capacity even when backgrounded.
+    for (let i = 120; i < 200; i++) {
+      request(manager, `req-${i}`, `https://shop.example.com/item/${i}`, {}, 't-bg');
+    }
+    assert.ok(manager.query('t-bg', 'desktop', { limit: 200 }).entries.length > NETWORK_LOG_BACKGROUND_CAPACITY);
+
+    clock += 300_001;
+    manager.setTabBackground('t-bg', true);
+    assert.equal(manager.query('t-bg', 'desktop', { limit: 200 }).entries.length, NETWORK_LOG_BACKGROUND_CAPACITY);
+
+    manager.clearTab('t-bg');
+    assert.deepEqual(manager.getStats(), { tabCount: 0, entryCount: 0, estimatedBytes: 0 });
   });
 });

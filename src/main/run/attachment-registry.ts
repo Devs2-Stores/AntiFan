@@ -282,6 +282,7 @@ export class AttachmentRegistry {
   private readonly suspendedAtMs = new Map<string, number>();
   private readonly inFlightRpcCounts = new Map<string, number>();
   private readonly lastTtlWindowMs = new Map<string, number>();
+  private readonly attachmentDisposedListeners = new Set<(record: ExecutionAttachmentRecord) => void>();
   /** Wall-clock stamp of the newest dispatch start or settle per attachment (in memory only). */
   private readonly lastRpcActivityMs = new Map<string, number>();
   private disposed = false;
@@ -482,6 +483,13 @@ export class AttachmentRegistry {
 
   public setOnOwnerGoneRevoked(listener?: (record: ExecutionAttachmentRecord) => void): void {
     this.ownerGoneRevokedListener = listener;
+  }
+
+  public onAttachmentDisposed(listener: (record: ExecutionAttachmentRecord) => void): () => void {
+    this.attachmentDisposedListeners.add(listener);
+    return () => {
+      this.attachmentDisposedListeners.delete(listener);
+    };
   }
 
   public hasInFlightRpcForTab(tabId: string): boolean {
@@ -1449,6 +1457,7 @@ export class AttachmentRegistry {
     if (record.state === 'expired' || Date.now() > record.expiresAt) {
       this.clearSuspendedTimer(record.id);
       this.lastTtlWindowMs.delete(record.id);
+      this.invocationNonces.delete(record.id);
       record.state = 'expired';
       this.lastRpcActivityMs.delete(record.id);
       throw new CapabilityError('ATTACHMENT_STALE', `Attachment ${record.id} has expired`);
@@ -1460,6 +1469,7 @@ export class AttachmentRegistry {
         this.inFlightRpcCounts.delete(record.id);
         this.connectionIndex.delete(record.id);
         this.lastTtlWindowMs.delete(record.id);
+        this.invocationNonces.delete(record.id);
         record.state = 'revoked';
         record.revokedAt = Date.now();
         this.notifyDispose(record);
@@ -1954,6 +1964,7 @@ export class AttachmentRegistry {
     this.inFlightRpcCounts.delete(attachmentId);
     this.lastRpcActivityMs.delete(attachmentId);
     this.lastTtlWindowMs.delete(attachmentId);
+    this.invocationNonces.delete(attachmentId);
     const record = this.records.get(attachmentId);
     if (record) {
       // A terminal record renews nothing, so its renewing connections stop counting it:
@@ -2172,6 +2183,11 @@ export class AttachmentRegistry {
         }
       }
     }
+    for (const listener of [...this.attachmentDisposedListeners]) {
+      try {
+        listener(record);
+      } catch {}
+    }
   }
 
   /**
@@ -2241,6 +2257,7 @@ export class AttachmentRegistry {
           this.clearSuspendedTimer(record.id);
           this.inFlightRpcCounts.delete(record.id);
           this.lastTtlWindowMs.delete(record.id);
+          this.invocationNonces.delete(record.id);
           const candidateRecord: ExecutionAttachmentRecord = { ...record, state: 'expired' };
           const existingRevisions = Array.from(this.revisions.values()).filter((r) => r.attachmentId === record.id);
           await this.appendPersistenceFrameUnlocked(candidateRecord, existingRevisions);

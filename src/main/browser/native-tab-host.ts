@@ -51,6 +51,9 @@ import type { CaptureViewportTransaction, RenderSurfaceSnapshot, VerificationCap
 import { buildKeyboardInputEvents } from './keyboard-normalizer';
 import { FirstPartyNetworkTracker, type NetworkTrackerStats } from './first-party-network-tracker';
 import { NETWORK_LOG_CAPACITY, type NetworkLogFilters, type NetworkLogResult } from './network-log-manager';
+
+const NETWORK_TRACKER_IDLE_DETACH_MS = 90_000;
+const NETWORK_TRACKER_INSPECT_GRACE_MS = 300_000;
 import { WorkspaceCapsuleManager, canonicalFolderKey, findCapsuleByRoot, findReusableCapsule, workspaceDialogDefaultPath, type WorkspaceCapsule, type CapsuleAffiliation } from '../project/workspace-capsule';
 import { findSyncDuplicate, syncIdentity, platformSyncIdentity, themeSyncPlatformOfSpecId } from '../project/sync-identity';
 import { planThemeSyncAutostart, specsWithoutRunningWatcher, windowHasLeaderWorker } from '../project/theme-sync-autostart';
@@ -1161,6 +1164,7 @@ export interface HostBrowserDiagnosticsSnapshot {
     maxEntriesPerTab: number;
     attachedTargetCount: number;
     inflightRequestCount: number;
+    estimatedBytes?: number;
   };
   tabProcesses: HostTabProcessMapping[];
   partitions: string[];
@@ -1743,6 +1747,10 @@ export class NativeTabHost extends EventEmitter {
   private playingMediaPanes = new Set<string>();
   /** Blank-tab close threshold the sweep uses; 0 keeps `BLANK_TAB_CLOSE_IDLE_MS`. Narrowed only by the test seam. */
   private blankTabCloseIdleMs = 0;
+  /** True after an explicit window hide/minimize until focus/restore or visible show clears it. */
+  private hostWindowExplicitlyHidden = false;
+  /** Chrome views already wired with liveness/context/activity listeners (survives lazy re-creation). */
+  private readonly wiredChromeViews = new WeakSet<WebContentsView>();
   /** Tabs currently being destroyed by the hibernation sweep; their `destroyed`/`close` listeners must not run `closeTab`. */
   private hibernatingTabIds = new Set<string>();
   /** Tabs whose beforeunload vetoed a sleep probe in this cycle — never re-probed. */
@@ -2461,19 +2469,19 @@ export class NativeTabHost extends EventEmitter {
     // Chrome views are created and owned by the shell. The host only wires the
     // behaviour it owns: the backdrop context menu and the terminal projection.
     if (this.shell.frameBackdropView) {
-      this.setupBackdropContextMenu(this.shell.frameBackdropView.webContents);
+      this.wireFrameBackdropView(this.shell.frameBackdropView);
     }
     if (this.shell.sidebarView) {
-      this.shell.sidebarView.webContents.on('did-finish-load', () => {
-        // The first paint is scoped exactly like every later push: a window with no capsule
-        // of its own shows the sessions no project claimed, never the process-wide list.
-        const contents = this.shell.sidebarView?.webContents;
-        if (!contents || contents.isDestroyed()) return;
-        const projection = this.projectionForSurface(TerminalManager.getInstance().getSessionState(), contents.id);
-        this.terminalDisplayedSessions.set(`c${contents.id}`, this.displayedSessionIdsOf(projection));
-        safeSendWebContents(contents, 'antifan:terminal:session', projection);
-      });
+      this.wireSidebarView(this.shell.sidebarView);
     }
+    this.shell.onChromeViewCreated?.((role, view) => {
+      if (role === 'frameBackdrop') {
+        this.wireFrameBackdropView(view);
+        if (!this.isDisposed) this.syncFrameBackdrop();
+      } else if (role === 'sidebar') {
+        this.wireSidebarView(view);
+      }
+    });
 
     this.updateLayout();
 
@@ -2485,14 +2493,20 @@ export class NativeTabHost extends EventEmitter {
     // the page keeps running but paints white. `updateLayout` only invalidates an attached
     // view, which does not restart its frames, so these re-present it instead.
     this.shell.onShow(() => {
-      if (this.shell?.lentForCapture !== true) this.resumeAllFrozenMedia();
-      this.wakePresentedTabIfAsleep();
+      this.hostWindowExplicitlyHidden = this.shell?.lentForCapture === true ? this.hostWindowExplicitlyHidden : !this.shell.isHostSurfaceVisible?.();
+      if (this.shell?.lentForCapture !== true) {
+        this.resumeAllFrozenMedia();
+        this.wakePresentedTabIfAsleep({ fromFocus: false });
+      }
       this.updateLayout();
       this.resurfacePresentedView('show');
     });
+    this.shell.onHide?.(() => this.noteWindowHidden());
+    this.shell.onMinimize?.(() => this.noteWindowMinimized());
     this.shell.onRestore(() => {
+      this.hostWindowExplicitlyHidden = false;
       if (this.shell?.lentForCapture !== true) this.resumeAllFrozenMedia();
-      this.wakePresentedTabIfAsleep();
+      this.wakePresentedTabIfAsleep({ fromFocus: true });
       this.updateLayout();
       this.resurfacePresentedView('restore');
     });
@@ -2513,11 +2527,37 @@ export class NativeTabHost extends EventEmitter {
     // activation exactly like typing in a page. Terminal popout windows stay
     // out of scope — they belong to a different BrowserWindow.
     this.trackUserActivityOnView(this.shell.toolbarView?.webContents);
-    this.trackUserActivityOnView(this.shell.sidebarView?.webContents);
+  }
+
+  private wireFrameBackdropView(view: WebContentsView): void {
+    if (this.wiredChromeViews?.has(view)) return;
+    this.wiredChromeViews?.add(view);
+    const contents = view.webContents;
+    if (!contents || contents.isDestroyed()) return;
+    this.setupBackdropContextMenu(contents);
+    contents.on('did-finish-load', () => {
+      if (!this.isDisposed) this.syncFrameBackdrop();
+    });
+  }
+
+  private wireSidebarView(view: WebContentsView): void {
+    if (this.wiredChromeViews?.has(view)) return;
+    this.wiredChromeViews?.add(view);
+    const contents = view.webContents;
+    if (!contents || contents.isDestroyed()) return;
+    contents.on('did-finish-load', () => {
+      // The first paint is scoped exactly like every later push: a window with no capsule
+      // of its own shows the sessions no project claimed, never the process-wide list.
+      if (contents.isDestroyed()) return;
+      const projection = this.projectionForSurface(TerminalManager.getInstance().getSessionState(), contents.id);
+      this.terminalDisplayedSessions.set(`c${contents.id}`, this.displayedSessionIdsOf(projection));
+      safeSendWebContents(contents, 'antifan:terminal:session', projection);
+    });
+    this.trackUserActivityOnView(contents);
   }
 
   public getToolbarHeight(): number {
-    return this.shell.getToolbarHeight(this.bookmarks.length > 0, this.isBookmarkBarVisible);
+    return this.shell.getToolbarHeight((this.bookmarks?.length ?? 0) > 0, this.isBookmarkBarVisible);
   }
 
   public updateLayout(): void {
@@ -2538,10 +2578,16 @@ export class NativeTabHost extends EventEmitter {
     if (this.activeTabId) {
       const tab = this.tabs.get(this.activeTabId);
       if (tab && tab.view && !tab.state.ephemeral) {
-        if (!this.isTabViewAttached(tab.view)) {
+        if (!this.isTabViewAttached(tab.view) && (!this.hostWindowExplicitlyHidden || this.hasFrameUnthrottleHold(tab.view))) {
           try { this.attachTabView(tab.view, false); } catch {}
         }
-        if (tab.state.splitMode && tab.mobileView && !tab.mobileView.webContents.isDestroyed() && !this.isTabViewAttached(tab.mobileView)) {
+        if (
+          tab.state.splitMode &&
+          tab.mobileView &&
+          !tab.mobileView.webContents.isDestroyed() &&
+          !this.isTabViewAttached(tab.mobileView) &&
+          (!this.hostWindowExplicitlyHidden || this.hasFrameUnthrottleHold(tab.mobileView))
+        ) {
           try { this.attachTabView(tab.mobileView, true); } catch {}
         }
         this.applyTabDeviceEmulation(tab, availableWidth, availableHeight, toolbarHeight);
@@ -2581,50 +2627,61 @@ export class NativeTabHost extends EventEmitter {
   }
 
   private syncFrameBackdrop(): void {
-    const backdrop = this.liveViewContents(this.shell?.frameBackdropView);
-    if (!backdrop) return;
     // Geometry is absent once the window is gone; the shell answers that as a fact, and without
     // it there is no surface left to publish a layout to.
-    const geometry = this.shell.getContentGeometry(this.getToolbarHeight());
+    const geometry = this.shell?.getContentGeometry?.(this.getToolbarHeight());
     if (!geometry) return;
     const { availableWidth, availableHeight } = geometry;
-    const activeTab = this.activeTabId ? this.tabs.get(this.activeTabId) : null;
-    const needsBackdrop = this.isTerminalOnlyWindow()
-      || !activeTab
+    const activeTab = this.activeTabId ? this.tabs?.get(this.activeTabId) : null;
+    const needsBackdrop = !this.isTerminalOnlyWindow() && (
+      !activeTab
       || !activeTab.view
       || activeTab.state.hibernated === true
       || activeTab.state.splitMode === true
-      || (Boolean(activeTab.state.devicePresetId) && activeTab.state.devicePresetId !== 'responsive');
-    this.shell.setFrameBackdropVisible?.(needsBackdrop);
+      || (Boolean(activeTab.state.devicePresetId) && activeTab.state.devicePresetId !== 'responsive')
+    );
+    if (!needsBackdrop && !this.shell?.frameBackdropView) {
+      this.shell.setFrameBackdropVisible?.(false);
+      return;
+    }
+    if (needsBackdrop) {
+      this.shell.setFrameBackdropVisible?.(true);
+    }
 
+    const backdrop = this.liveViewContents(this.shell?.frameBackdropView);
     const isAgentWorking = Boolean(activeTab && activeTab.state.aiState === 'agent_working');
-    if (activeTab && activeTab.state.splitMode) {
-      const userZoom = activeTab.state.zoomFactor || 1.0;
-      const splitLayout = calculateSplitLayout(
-        { width: availableWidth, height: availableHeight, yOffset: 0 },
-        activeTab.state.splitDesktopPresetId || DEFAULT_SPLIT_DESKTOP_PRESET,
-        activeTab.state.splitMobilePresetId || DEFAULT_SPLIT_MOBILE_PRESET,
-        userZoom
-      );
-      const payload = {
-        splitMode: true,
-        focusedPane: activeTab.focusedPane || activeTab.state.splitFocusedPane || 'desktop',
-        desktopFrame: splitLayout.desktopFrame,
-        mobileFrame: splitLayout.mobileFrame,
-        containerWidth: availableWidth,
-        containerHeight: availableHeight,
-        url: activeTab.state.url || '',
-        agentWorking: isAgentWorking,
-      };
-      safeSendWebContents(backdrop, FRAME_BACKDROP_CHANNELS.UPDATE_LAYOUT, payload);
-    } else {
-      safeSendWebContents(backdrop, FRAME_BACKDROP_CHANNELS.UPDATE_LAYOUT, {
-        splitMode: false,
-        focusedPane: 'desktop',
-        containerWidth: availableWidth,
-        containerHeight: availableHeight,
-        agentWorking: isAgentWorking,
-      });
+    if (backdrop) {
+      if (activeTab && activeTab.state.splitMode) {
+        const userZoom = activeTab.state.zoomFactor || 1.0;
+        const splitLayout = calculateSplitLayout(
+          { width: availableWidth, height: availableHeight, yOffset: 0 },
+          activeTab.state.splitDesktopPresetId || DEFAULT_SPLIT_DESKTOP_PRESET,
+          activeTab.state.splitMobilePresetId || DEFAULT_SPLIT_MOBILE_PRESET,
+          userZoom
+        );
+        const payload = {
+          splitMode: true,
+          focusedPane: activeTab.focusedPane || activeTab.state.splitFocusedPane || 'desktop',
+          desktopFrame: splitLayout.desktopFrame,
+          mobileFrame: splitLayout.mobileFrame,
+          containerWidth: availableWidth,
+          containerHeight: availableHeight,
+          url: activeTab.state.url || '',
+          agentWorking: isAgentWorking,
+        };
+        safeSendWebContents(backdrop, FRAME_BACKDROP_CHANNELS.UPDATE_LAYOUT, payload);
+      } else {
+        safeSendWebContents(backdrop, FRAME_BACKDROP_CHANNELS.UPDATE_LAYOUT, {
+          splitMode: false,
+          focusedPane: 'desktop',
+          containerWidth: availableWidth,
+          containerHeight: availableHeight,
+          agentWorking: isAgentWorking,
+        });
+      }
+    }
+    if (!needsBackdrop) {
+      this.shell.setFrameBackdropVisible?.(false);
     }
   }
 
@@ -5986,6 +6043,9 @@ export class NativeTabHost extends EventEmitter {
     // The Terminal Manager's sidebar is the whole window; closing it would leave nothing.
     if (this.isTerminalOnlyWindow()) return true;
     this.shell.isSidebarOpen = !this.shell.isSidebarOpen;
+    if (this.shell.isSidebarOpen) {
+      this.shell.ensureSidebarView?.();
+    }
     this.updateLayout();
     this.broadcastState();
     if (this.shell.isSidebarOpen && this.shell.sidebarView && !this.shell.sidebarView.webContents.isDestroyed()) {
@@ -6796,6 +6856,10 @@ export class NativeTabHost extends EventEmitter {
     this.buryCaptureLift('reassert');
     if (this.isDisposed) return;
     if (!this.shell.window || (typeof this.shell.window.isDestroyed === 'function' && this.shell.window.isDestroyed()) || !this.shell.surface) return;
+    if (this.hostWindowExplicitlyHidden) {
+      this.detachTabViewsForHiddenHost();
+      return;
+    }
     // Guarded by their own fields: several tests build a host without running field
     // initializers, and a re-assert on such a host must be a no-op, not a TypeError.
     const activeTab = this.activeTabId && this.tabs ? this.tabs.get(this.activeTabId) : null;
@@ -6844,7 +6908,7 @@ export class NativeTabHost extends EventEmitter {
    * nothing presented, or a trigger arriving right after another recycle is left alone.
    */
   public resurfacePresentedView(trigger: PresentedViewResurfaceTrigger, blurredMs?: number): boolean {
-    if (this.isDisposed) return false;
+    if (this.isDisposed || this.hostWindowExplicitlyHidden) return false;
     const win = this.shell.presentingWindow;
     if (!win || (typeof win.isDestroyed === 'function' && win.isDestroyed())) return false;
     if (typeof win.isVisible === 'function' && !win.isVisible()) return false;
@@ -6879,6 +6943,33 @@ export class NativeTabHost extends EventEmitter {
     return true;
   }
 
+  public noteWindowHidden(): void {
+    this.hostWindowExplicitlyHidden = true;
+    this.setChromeQuietMode(true);
+    this.detachTabViewsForHiddenHost();
+  }
+
+  public noteWindowMinimized(): void {
+    this.hostWindowExplicitlyHidden = true;
+    this.setChromeQuietMode(true);
+    this.detachTabViewsForHiddenHost();
+  }
+
+  private detachTabViewsForHiddenHost(): void {
+    if (this.isDisposed || !this.shell?.window || (typeof this.shell.window.isDestroyed === 'function' && this.shell.window.isDestroyed()) || !this.shell.surface || !this.tabs) return;
+    if (this.shell.lentForCapture === true) return;
+    for (const tab of this.tabs.values()) {
+      for (const view of [tab.view, tab.mobileView]) {
+        if (!view) continue;
+        if (this.isTemporarilyAttachedView(view) || this.isParkedForPainting(view) || this.hasFrameUnthrottleHold(view)) continue;
+        if (!this.isTabViewAttached(view)) continue;
+        // Must throttle BEFORE detaching from contentView (electron#52844).
+        this.setWebContentsThrottling(this.liveViewContents(view), true);
+        try { this.shell.surface.removeChildView(view); } catch {}
+      }
+    }
+  }
+
   public noteWindowBlurred(): void {
     this.windowBlurredAtMs = Date.now();
     // Quiet mode: this window's chrome surfaces pause every perpetual animation
@@ -6892,6 +6983,7 @@ export class NativeTabHost extends EventEmitter {
   public noteWindowFocused(): void {
     const blurredAt = this.windowBlurredAtMs;
     this.windowBlurredAtMs = null;
+    this.hostWindowExplicitlyHidden = false;
     this.setChromeQuietMode(false);
     if (this.shell?.lentForCapture !== true) this.resumeAllFrozenMedia();
     const activeTab = this.activeTabId ? this.tabs?.get(this.activeTabId) : undefined;
@@ -6906,8 +6998,13 @@ export class NativeTabHost extends EventEmitter {
         activeTab.view.webContents?.isDestroyed?.() === true ||
         activeMobileMissing
       ) {
-        this.wakePresentedTabIfAsleep();
+        this.wakePresentedTabIfAsleep({ fromFocus: true });
         this.updateLayout();
+      } else {
+        this.applyTabThrottling();
+        if (!this.isTabViewAttached(activeTab.view) || (activeTab.state.splitMode && activeTab.mobileView && !this.isTabViewAttached(activeTab.mobileView))) {
+          this.updateLayout();
+        }
       }
     }
     if (typeof blurredAt !== 'number') return;
@@ -7106,7 +7203,7 @@ export class NativeTabHost extends EventEmitter {
     // A switch during the probe leaves that view in the tree — switchTab will not
     // detach a temporarily-held view — and skipping the detach here is what leaves
     // a second full-size pane painted over the tab the user is looking at.
-    if (!isActiveView) {
+    if (!isActiveView || this.hostWindowExplicitlyHidden) {
       // Only throttle a non-active pane while it is still attached to the window
       // (never call setBackgroundThrottling on a detached WebContentsView — electron#52844).
       try {
@@ -7129,7 +7226,7 @@ export class NativeTabHost extends EventEmitter {
     // view was already presented and is still the active one — mutated no view stack,
     // and re-asserting there recycles the layer the user is looking at and relays it
     // out under them, so only a release that changed the tree re-asserts the invariant.
-    if (current.attachedByHelper || !isActiveView) {
+    if (!this.hostWindowExplicitlyHidden && (current.attachedByHelper || !isActiveView)) {
       this.reassertPresentedView();
     }
     markSwitchStep(steps, 'reassert', mark);
@@ -7972,7 +8069,7 @@ export class NativeTabHost extends EventEmitter {
         }
       }
     }
-    const netLogStats = this.networkTracker?.getNetworkLog?.()?.getStats?.() ?? { tabCount: 0, entryCount: 0 };
+    const netLogStats = this.networkTracker?.getNetworkLog?.()?.getStats?.() ?? { tabCount: 0, entryCount: 0, estimatedBytes: 0 };
     const trackerStats = this.networkTracker?.getStats?.() ?? { attachedTargetCount: 0, listenerCount: 0, inflightRequestCount: 0 };
     return {
       windowOwnerKey: owner,
@@ -7983,6 +8080,7 @@ export class NativeTabHost extends EventEmitter {
         maxEntriesPerTab: NETWORK_LOG_CAPACITY,
         attachedTargetCount: trackerStats.attachedTargetCount,
         inflightRequestCount: trackerStats.inflightRequestCount,
+        estimatedBytes: netLogStats.estimatedBytes ?? 0,
       },
       tabProcesses,
       partitions: Array.from(partitions),
@@ -8851,6 +8949,78 @@ export class NativeTabHost extends EventEmitter {
     return t ? { ...t.state, isAgentControlled: this.activeTabId === this.automationTabId } : null;
   }
 
+  public peekTabWebContents(tabId?: string, paneId?: SplitPaneId): Electron.WebContents | null {
+    const targetId = tabId || this.activeTabId;
+    const tab = this.tabs?.get(targetId);
+    if (!tab || tab.state.hibernated === true) return null;
+
+    if (paneId === 'mobile') {
+      const mobileWc = tab.mobileView?.webContents;
+      return tab.state.splitMode && mobileWc && !mobileWc.isDestroyed() ? mobileWc : null;
+    }
+
+    if (paneId === 'desktop') {
+      const wc = tab.view?.webContents;
+      return !wc || wc.isDestroyed() ? null : wc;
+    }
+
+    if (tab.state.splitMode && tab.focusedPane === 'mobile') {
+      const mobileWc = tab.mobileView?.webContents;
+      if (mobileWc && !mobileWc.isDestroyed()) return mobileWc;
+    }
+    const wc = tab.view?.webContents;
+    return !wc || wc.isDestroyed() ? null : wc;
+  }
+
+  public collectLiveWebContentsRoleIds(): {
+    desktopTabIds: number[];
+    mobileTabIds: number[];
+    chromeByRole: Record<'toolbar' | 'sidebar' | 'frameBackdrop' | 'window', number[]>;
+    otherIds: number[];
+  } {
+    const desktopTabIds: number[] = [];
+    const mobileTabIds: number[] = [];
+    const chromeByRole: Record<'toolbar' | 'sidebar' | 'frameBackdrop' | 'window', number[]> = {
+      toolbar: [],
+      sidebar: [],
+      frameBackdrop: [],
+      window: [],
+    };
+    const otherIds: number[] = [];
+    const safeId = (wc: Electron.WebContents | null | undefined): number | null => {
+      try {
+        if (!wc || (typeof wc.isDestroyed === 'function' && wc.isDestroyed())) return null;
+        return typeof wc.id === 'number' ? wc.id : null;
+      } catch {
+        return null;
+      }
+    };
+    for (const tab of this.tabs?.values() ?? []) {
+      if (tab.state.hibernated === true) continue;
+      const dId = safeId(tab.view?.webContents);
+      if (dId !== null) desktopTabIds.push(dId);
+      const mId = safeId(tab.mobileView?.webContents);
+      if (mId !== null) mobileTabIds.push(mId);
+      const dDev = safeId((tab.view?.webContents as { devToolsWebContents?: Electron.WebContents | null } | undefined)?.devToolsWebContents);
+      if (dDev !== null) otherIds.push(dDev);
+      const mDev = safeId((tab.mobileView?.webContents as { devToolsWebContents?: Electron.WebContents | null } | undefined)?.devToolsWebContents);
+      if (mDev !== null) otherIds.push(mDev);
+    }
+    const liftId = safeId(this.captureLift?.view?.webContents);
+    if (liftId !== null) otherIds.push(liftId);
+    const addChrome = (role: 'toolbar' | 'sidebar' | 'frameBackdrop' | 'window', wc: Electron.WebContents | null | undefined): void => {
+      const id = safeId(wc);
+      if (id !== null) chromeByRole[role].push(id);
+      const devId = safeId((wc as { devToolsWebContents?: Electron.WebContents | null } | undefined)?.devToolsWebContents);
+      if (devId !== null) otherIds.push(devId);
+    };
+    addChrome('toolbar', this.shell?.toolbarView?.webContents);
+    addChrome('sidebar', this.shell?.sidebarView?.webContents);
+    addChrome('frameBackdrop', this.shell?.frameBackdropView?.webContents);
+    addChrome('window', this.shell?.window?.webContents);
+    return { desktopTabIds, mobileTabIds, chromeByRole, otherIds };
+  }
+
   public getTabWebContents(tabId?: string, paneId?: SplitPaneId): Electron.WebContents | null {
     const targetId = tabId || this.activeTabId;
     const tab = this.tabs.get(targetId);
@@ -9223,7 +9393,16 @@ export class NativeTabHost extends EventEmitter {
 
     // Page has to be enabled before a dialog appears for it to be answerable over CDP at all.
     this.getDevToolsHost().armJsDialogs(wc);
-    this.networkTracker.ensureAttached(id, paneId, wc, () => wc.getURL()).catch(() => {});
+    const ownerTab = this.tabs.get(id);
+    const isPersonal = this.isPersonalOwnerHost()
+      || Boolean(ownerTab && (isPersonalOwnerProjectId(ownerTab.projectId) || isPersonalOwnerPartitionName(ownerTab.state.partition)));
+    if (!isPersonal) {
+      const isBgTab = id !== this.activeTabId;
+      this.networkTracker.getNetworkLog?.().setTabBackground?.(id, isBgTab);
+      if (!isBgTab) {
+        this.networkTracker.ensureAttached(id, paneId, wc, () => wc.getURL()).catch(() => {});
+      }
+    }
     wc.on('did-start-loading', () => {
       state.isLoading = true;
       this.networkTracker.resetInflight(id, paneId);
@@ -10395,6 +10574,7 @@ export class NativeTabHost extends EventEmitter {
         }
       }
       this.applyTabThrottling();
+      this.syncNetworkTrackerPresentationState();
       stepMark = markSwitchStep(stepBucket, 'throttle', stepMark);
       if (targetWc && !targetWc.isDestroyed()) {
         try { targetWc.invalidate(); } catch {}
@@ -10463,6 +10643,7 @@ export class NativeTabHost extends EventEmitter {
     return shouldThrottleTabView({
       isActiveTab: id === this.activeTabId,
       hasFrameHold,
+      isHostHidden: this.hostWindowExplicitlyHidden,
     });
   }
 
@@ -10627,6 +10808,7 @@ export class NativeTabHost extends EventEmitter {
     }
     try { this.networkTracker?.detachTarget(tabId, 'desktop'); } catch {}
     try { this.networkTracker?.detachTarget(tabId, 'mobile'); } catch {}
+    try { this.networkTracker?.getNetworkLog?.()?.clearTab?.(tabId); } catch {}
     this.tabThemeQaStates?.delete(tabId);
     this.documentGenerations?.delete(tabId);
     this.hibernatingTabIds?.delete(tabId);
@@ -11416,11 +11598,19 @@ export class NativeTabHost extends EventEmitter {
   }
 
   /** The presented tab of a window coming back into sight is rebuilt if a discard took it meanwhile. */
-  private wakePresentedTabIfAsleep(): void {
+  private wakePresentedTabIfAsleep(options: { fromFocus?: boolean } = {}): void {
     if (this.isDisposed || !this.sampleHostShown()) return;
+    if (this.shell?.lentForCapture === true) return;
     const tabId = this.activeTabId;
     const tab = tabId ? this.tabs?.get(tabId) : undefined;
     if (!tabId || !tab) return;
+    if (tab.state.hibernated === true && isDefaultPlaceholderUrl(tab.state.url)) {
+      const win = this.shell?.presentingWindow ?? this.shell?.window;
+      const hasExplicitFocusCheck = typeof win?.isFocused === 'function';
+      if (options.fromFocus !== true || (hasExplicitFocusCheck && !this.isHostWindowFocused())) {
+        return;
+      }
+    }
     const mobileMissing =
       tab.state.splitMode === true &&
       (!tab.mobileView || tab.mobileView.webContents?.isDestroyed?.() === true);
@@ -12153,7 +12343,10 @@ export class NativeTabHost extends EventEmitter {
         candidates.push(this.buildIdleDiscardCandidate(id, tab, bound, cdpBound, { now }));
       }
     }
-    if (!discardConfig.enabled || candidates.length === 0) return;
+    if (!discardConfig.enabled || candidates.length === 0) {
+      this.detachIdleNetworkTrackers(now);
+      return;
+    }
     const toDiscard = selectIdleTabsToDiscard(candidates, {
       now,
       idleMs: discardConfig.idleMs,
@@ -12177,6 +12370,83 @@ export class NativeTabHost extends EventEmitter {
           return liveTab ? this.buildIdleDiscardCandidate(c.id, liveTab, bound, cdpBound, { now: postNow }) : c;
         });
     this.journalIdleDiscardRefusals(postCandidates, actuallyDiscarded, { now: postNow, idleMs: discardConfig.idleMs, liveAgentIdleMs });
+    this.detachIdleNetworkTrackers(postNow);
+  }
+
+  private isPersonalOwnerTabRecord(tab: NativeTabRecord | undefined): boolean {
+    if (this.isPersonalOwnerHost()) return true;
+    if (!tab) return false;
+    return isPersonalOwnerProjectId(tab.projectId) || isPersonalOwnerPartitionName(tab.state.partition);
+  }
+
+  private async ensureNetworkTrackerAttached(
+    tabId: string,
+    paneId: SplitPaneId,
+    wc: Electron.WebContents | null | undefined,
+  ): Promise<void> {
+    if (!this.networkTracker) return;
+    const tab = this.tabs?.get(tabId);
+    if (!wc || wc.isDestroyed() || this.isPersonalOwnerTabRecord(tab)) return;
+    try {
+      this.networkTracker.getNetworkLog?.().setTabBackground?.(tabId, tabId !== this.activeTabId);
+      await this.networkTracker.ensureAttached(tabId, paneId, wc, () => wc.getURL());
+    } catch {}
+  }
+
+  private syncNetworkTrackerPresentationState(): void {
+    const tracker = this.networkTracker;
+    if (!tracker || !this.tabs) return;
+    const netLog = tracker.getNetworkLog?.();
+    for (const [id, tab] of this.tabs) {
+      if (this.isPersonalOwnerTabRecord(tab)) continue;
+      const isActive = id === this.activeTabId;
+      netLog?.setTabBackground?.(id, !isActive);
+      if (!isActive || tab.state.hibernated === true) continue;
+      if (tab.view?.webContents && !tab.view.webContents.isDestroyed() && !tracker.isAttached?.(id, 'desktop')) {
+        void this.ensureNetworkTrackerAttached(id, 'desktop', tab.view.webContents);
+      }
+      if (
+        tab.state.splitMode &&
+        tab.mobileView?.webContents &&
+        !tab.mobileView.webContents.isDestroyed() &&
+        !tracker.isAttached?.(id, 'mobile')
+      ) {
+        void this.ensureNetworkTrackerAttached(id, 'mobile', tab.mobileView.webContents);
+      }
+    }
+  }
+
+  private detachIdleNetworkTrackers(now: number = Date.now()): number {
+    if (!this.networkTracker) return 0;
+    let detached = 0;
+    const netLog = this.networkTracker?.getNetworkLog?.();
+    const targets = this.networkTracker?.listAttachedTargets?.() ?? [];
+    for (const target of targets) {
+      if (target.tabId === this.activeTabId) continue;
+      const tab = this.tabs?.get(target.tabId);
+      if (!tab) {
+        try { this.networkTracker.detachTarget(target.tabId, target.paneId); } catch {}
+        try { netLog?.clearTab?.(target.tabId); } catch {}
+        detached++;
+        continue;
+      }
+      if (this.isPersonalOwnerTabRecord(tab)) continue;
+      if (tab.state.aiState === 'agent_working') continue;
+      const paneView = target.paneId === 'mobile' ? tab.mobileView : tab.view;
+      if (this.hasFrameUnthrottleHold(paneView)) continue;
+      const lastInspectedAt = netLog?.getLastInspectedAt?.(target.tabId) ?? 0;
+      if (lastInspectedAt > 0 && now - lastInspectedAt < NETWORK_TRACKER_INSPECT_GRACE_MS) {
+        continue;
+      }
+      if (!this.networkTracker.isIdleDetachable?.(target.tabId, target.paneId, NETWORK_TRACKER_IDLE_DETACH_MS, now)) {
+        continue;
+      }
+      try {
+        this.networkTracker.detachTarget(target.tabId, target.paneId);
+        detached++;
+      } catch {}
+    }
+    return detached;
   }
 
   /**
@@ -12379,6 +12649,7 @@ export class NativeTabHost extends EventEmitter {
       this.mediaFrozenMeta?.delete(tabId);
       this.playingMediaPanes?.delete(`${tabId}:desktop`);
       this.playingMediaPanes?.delete(`${tabId}:mobile`);
+      try { this.networkTracker?.getNetworkLog?.()?.clearTab?.(tabId); } catch {}
       this.semanticRefRegistry?.invalidateTab?.(tabId);
       this.diagnosticsManager?.deleteTab?.(tabId);
       this.lastNavigationFailures?.delete(tabId);
@@ -12801,8 +13072,10 @@ export class NativeTabHost extends EventEmitter {
     }
     tab.state.url = cleanUrl;
     this.networkTracker.resetInflight(tabId, 'desktop');
+    void this.ensureNetworkTrackerAttached(tabId, 'desktop', tab.view?.webContents);
     if (tab.state.splitMode) {
       this.networkTracker.resetInflight(tabId, 'mobile');
+      void this.ensureNetworkTrackerAttached(tabId, 'mobile', tab.mobileView?.webContents);
     }
     if (cleanUrl.startsWith('view-source:')) {
       const sourceTargetUrl = cleanUrl.slice('view-source:'.length).trim();
@@ -12920,6 +13193,7 @@ export class NativeTabHost extends EventEmitter {
 
     const runNavigation = async (): Promise<boolean> => {
       this.lastNavigationFailures.delete(tabId);
+      await this.ensureNetworkTrackerAttached(tabId, authorityPane, authorityView.webContents);
       const waiter = this.createNavigationLifecycleWaiter(authorityView.webContents, timeoutMs, Math.min(3000, timeoutMs), tabId, cleanUrl, waitUntil);
       const initiated = sameUrl ? this.reload(tabId) : this.navigate(tabId, inputUrl, admission);
       if (!initiated) {

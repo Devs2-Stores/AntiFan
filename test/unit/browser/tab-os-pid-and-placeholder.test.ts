@@ -126,6 +126,7 @@ describe('tab OS PID reporting and diagnostics memory snapshot', () => {
       maxEntriesPerTab: 500,
       attachedTargetCount: 2,
       inflightRequestCount: 1,
+      estimatedBytes: 0,
     });
     assert.equal(snap.tabProcesses.length, 3);
     assert.deepEqual(
@@ -271,5 +272,48 @@ describe('placeholder google.com avoidance in unused project windows', () => {
     const focusedHost = buildHost(true);
     focusedHost.closeTab('t1', 'user');
     assert.deepEqual(createCalls, [{ url: 'https://www.google.com', hibernated: false }]);
+  });
+
+  it('peekTabWebContents never wakes hibernated tabs, and wakePresentedTabIfAsleep skips unfocused or lent placeholders', () => {
+    const awakeCalls: string[] = [];
+    const buildHost = (opts: { focused: boolean; lentForCapture: boolean }) => {
+      const h: any = Object.create(NativeTabHost.prototype);
+      const wc = { id: 91, isDestroyed: () => false };
+      h.tabs = new Map([
+        ['tab-sleep-placeholder', { state: { id: 'tab-sleep-placeholder', url: 'https://www.google.com', title: 'Google', hibernated: true, isLoading: false, canGoBack: false, canGoForward: false, zoomFactor: 1 } }],
+        ['tab-awake', { state: { id: 'tab-awake', url: 'https://shop.example.com/', title: 'Shop', hibernated: false, isLoading: false, canGoBack: false, canGoForward: false, zoomFactor: 1 }, view: { webContents: wc } }],
+      ]);
+      h.activeTabId = 'tab-sleep-placeholder';
+      h.isDisposed = false;
+      h.shell = {
+        owner: OWNER,
+        shownToUser: true,
+        lentForCapture: opts.lentForCapture,
+        window: { isDestroyed: () => false, isVisible: () => true, isMinimized: () => false, isFocused: () => opts.focused },
+      };
+      h.ensureTabAwake = (tabId: string) => {
+        awakeCalls.push(tabId);
+      };
+      return h;
+    };
+
+    const lentHost = buildHost({ focused: true, lentForCapture: true });
+    assert.equal(lentHost.peekTabWebContents('tab-sleep-placeholder'), null);
+    assert.ok(lentHost.peekTabWebContents('tab-awake'));
+    assert.deepEqual(awakeCalls, [], 'peekTabWebContents must never call ensureTabAwake');
+
+    lentHost.wakePresentedTabIfAsleep({ fromFocus: true });
+    assert.deepEqual(awakeCalls, [], 'lentForCapture must not wake hibernated presented tab');
+
+    const unfocusedHost = buildHost({ focused: false, lentForCapture: false });
+    unfocusedHost.wakePresentedTabIfAsleep({ fromFocus: false });
+    unfocusedHost.wakePresentedTabIfAsleep({ fromFocus: true });
+    assert.deepEqual(awakeCalls, [], 'unfocused placeholder google.com stays hibernated');
+
+    const focusedHost = buildHost({ focused: true, lentForCapture: false });
+    focusedHost.wakePresentedTabIfAsleep({ fromFocus: false });
+    assert.deepEqual(awakeCalls, [], 'non-focus show must not wake placeholder google.com');
+    focusedHost.wakePresentedTabIfAsleep({ fromFocus: true });
+    assert.deepEqual(awakeCalls, ['tab-sleep-placeholder'], 'explicit focus on focused window wakes placeholder');
   });
 });

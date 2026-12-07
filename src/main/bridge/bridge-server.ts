@@ -1550,6 +1550,10 @@ export class BridgeServer {
           try {
             const data = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
             const { code, clientClass, clientId, requestedGrant } = data;
+            const rawOwnerPid = data.ownerPid ?? data.boundPid;
+            const pairingOwnerPid = typeof rawOwnerPid === 'number' && Number.isInteger(rawOwnerPid) && rawOwnerPid > 0
+              ? rawOwnerPid
+              : undefined;
             pairingClientClassForAudit = typeof clientClass === 'string' ? clientClass : undefined;
             const nonEmptyStr = (v: unknown): string | undefined =>
               typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined;
@@ -1933,6 +1937,7 @@ export class BridgeServer {
                   ttlMs: 3_600_000,
                   ...(shopId !== undefined ? { shopId } : {}),
                   ...(environment !== undefined ? { environment } : {}),
+                  ...(pairingOwnerPid !== undefined ? { boundPid: pairingOwnerPid } : {}),
                   actor,
                 }
               );

@@ -389,6 +389,7 @@ export interface EvalHost {
 
 export interface NetworkTrackerHost {
   isAttached?: (tabId: string, paneId?: 'desktop' | 'mobile') => boolean;
+  ensureAttached?: (tabId: string, paneId?: 'desktop' | 'mobile') => Promise<void>;
   awaitQuiescence?: (
     tabId: string,
     paneId?: 'desktop' | 'mobile',
@@ -422,6 +423,11 @@ export function createBrowserSettlePredicates(
       if (!options.networkTracker || typeof options.networkTracker.awaitQuiescence !== 'function') {
         // Fail closed: without a valid network tracker, first-party network quiescence cannot be verified
         return !requireTracker;
+      }
+      if (typeof options.networkTracker.isAttached === 'function' && !options.networkTracker.isAttached(tabId, paneId)) {
+        if (typeof options.networkTracker.ensureAttached === 'function') {
+          await options.networkTracker.ensureAttached(tabId, paneId);
+        }
       }
       if (typeof options.networkTracker.isAttached === 'function' && !options.networkTracker.isAttached(tabId, paneId)) {
         // Fail closed: tracker is not attached to this target; cannot certify network idle

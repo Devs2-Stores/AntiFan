@@ -2594,6 +2594,7 @@ async function performPairingExchange(host, port, options = {}) {
       const declared = readDeclaredIdentityFromEnv();
       const boot = peekBootstrapNonBlocking();
       const terminalSessionId = resolveTerminalSessionId();
+      const ownerPid = resolveOwnerPid(boot?.ownerPid);
       const hintTabId = !terminalSessionId ? nonEmptyString(options && options.tabId) : undefined;
       const hintProjectId = !terminalSessionId ? nonEmptyString(options && options.projectId) : undefined;
       const effectiveDeclaredProjectId = declared.declaredProjectId || hintProjectId;
@@ -2607,6 +2608,7 @@ async function performPairingExchange(host, port, options = {}) {
         grantExplicit: grantInfo.explicit,
         defaultImplicitGrantWarn: grantInfo.defaultImplicitGrantWarn,
         proxyBuild: PROXY_BUILD,
+        ...(ownerPid !== undefined ? { ownerPid } : {}),
         tabId: nonEmptyString(process.env.ANTIFAN_BOUND_TAB_ID) || hintTabId || undefined,
         terminalSessionId,
         projectId: effectiveDeclaredProjectId || boot?.projectId,

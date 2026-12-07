@@ -13,15 +13,18 @@ export interface TabThrottlingFacts {
   isActiveTab: boolean;
   /** Whether at least one active frame-needing operation currently holds this view unthrottled. */
   hasFrameHold: boolean;
+  /** Whether the host window itself is currently hidden or minimized. */
+  isHostHidden?: boolean;
 }
 
 /**
  * Returns whether Chromium should throttle the given tab view (`setBackgroundThrottling(allowed)`).
- * Active tabs and views with an active frame-unthrottle hold run unthrottled (`false`); all
- * other hidden tabs are throttled (`true`), regardless of agent working state.
+ * Active tabs on visible windows and views with an active frame-unthrottle hold run unthrottled
+ * (`false`); hidden tabs or tabs hosted in hidden/minimized windows are throttled (`true`).
  */
 export function shouldThrottleTabView(facts: TabThrottlingFacts): boolean {
-  return !facts.isActiveTab && !facts.hasFrameHold;
+  if (facts.hasFrameHold) return false;
+  return !facts.isActiveTab || facts.isHostHidden === true;
 }
 
 /**

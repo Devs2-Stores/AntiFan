@@ -782,10 +782,10 @@ describe('ProjectWindowManager and ProjectWindowShell over a stubbed Electron', 
 
     assert.deepStrictEqual(windowHost.tabIds(), [], 'an empty project has no member tabs');
     assert.strictEqual(windowHost.host.hasTab('tab-alpha'), false);
-    assert.strictEqual(stub.views.length, 3, 'exactly the three chrome views; no page view is allocated');
+    assert.strictEqual(stub.views.length, 1, 'only the toolbar chrome view is allocated initially; no hidden backdrop, sidebar, or page view');
     assert.deepStrictEqual(
       [...new Set(stub.loads.map((url) => decodeURIComponent(url).split('/').pop()))].sort(),
-      ['frame-backdrop.html', 'standalone.html', 'toolbar.html'],
+      ['toolbar.html'],
     );
     assert.ok(stub.loads.every((url) => url.startsWith('file:')), 'only local chrome assets load');
     assert.ok(!stub.loads.some((url) => url.includes('about:blank')), 'no hidden about:blank page is created');

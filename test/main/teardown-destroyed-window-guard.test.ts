@@ -394,7 +394,7 @@ describe('teardown over a destroyed window', () => {
     const { shell, window } = createShell();
     const host = createHost(shell);
     bindAgentTab(host, 'tab-1');
-    const backdrop = shell.frameBackdropView as unknown as StubView;
+    const backdrop = shell.ensureFrameBackdropView() as unknown as StubView;
     backdrop.nativeObjectGone = true;
 
     window.tearDownNatively();
@@ -461,7 +461,7 @@ describe('teardown over a destroyed window', () => {
     const { shell } = createShell();
     const host = createHost(shell);
     bindAgentTab(host, 'tab-1');
-    const backdrop = shell.frameBackdropView as unknown as StubView;
+    const backdrop = shell.ensureFrameBackdropView() as unknown as StubView;
 
     host.clearTabAgentWorking('tab-1');
 
@@ -504,7 +504,7 @@ describe('teardown over a destroyed window', () => {
   it('names the surface whose chrome renderer stops answering', () => {
     const { shell } = createShell();
     const toolbar = shell.toolbarView as unknown as StubView;
-    const sidebar = shell.sidebarView as unknown as StubView;
+    const sidebar = shell.ensureSidebarView() as unknown as StubView;
     assert.ok(toolbar && sidebar, 'the harness builds both chrome surfaces');
     const warnings: string[] = [];
     const originalWarn = console.warn;

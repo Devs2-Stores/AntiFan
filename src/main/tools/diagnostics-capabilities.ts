@@ -125,6 +125,7 @@ export interface BrowserDiagnosticsAggregate {
     maxEntriesPerTab: number;
     attachedTargetCount: number;
     inflightRequestCount: number;
+    estimatedBytes?: number;
   };
   partitions: {
     activeTabCount: number;
@@ -137,6 +138,7 @@ export interface BrowserDiagnosticsAggregate {
 export interface WebContentsSummary {
   total: number;
   byType: Record<string, number>;
+  byRole?: Record<string, number>;
 }
 
 export interface DiagnosticsMemoryProviders {
@@ -1350,6 +1352,7 @@ export async function buildDiagnosticsMemorySnapshot(
           maxEntriesPerTab: 0,
           attachedTargetCount: 0,
           inflightRequestCount: 0,
+          estimatedBytes: 0,
         },
         partitions: (() => {
           const activeTabNames = (browserDiagnostics?.partitions?.activeTabNames ?? []).filter(

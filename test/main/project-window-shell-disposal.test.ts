@@ -18,6 +18,7 @@
  */
 import { describe, it } from 'node:test';
 import * as assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
 import type { BrowserWindow, WebContentsView } from 'electron';
 import {
   ProjectWindowShell,
@@ -90,8 +91,15 @@ class StubWebContents {
     this.emit('destroyed');
   }
 
+  public lastLoadedUrl = '';
+
   public loadFile(file: string): void {
+    this.lastLoadedUrl = pathToFileURL(file).href;
     this.emit('did-finish-load', file);
+  }
+
+  public getURL(): string {
+    return this.lastLoadedUrl;
   }
 }
 
@@ -119,6 +127,8 @@ class StubView {
 class StubWindow {
   public destroyed = false;
   public vetoClose = false;
+  public visible = true;
+  public minimized = false;
   public readonly contentView: {
     children: unknown[];
     addChildView: (view: unknown) => void;
@@ -215,11 +225,11 @@ class StubWindow {
   }
 
   public isVisible(): boolean {
-    return !this.destroyed;
+    return !this.destroyed && this.visible;
   }
 
   public isMinimized(): boolean {
-    return false;
+    return this.minimized;
   }
 
   public isMaximized(): boolean {
@@ -265,13 +275,13 @@ function createShell(): ShellFixture {
   };
   const shell = new ProjectWindowShell(
     { owner: OWNER, title: 'Disposal audit', bounds: { width: 1280, height: 800 } },
-    undefined,
+    { isOpen: true, width: 380 },
     seam,
   );
+  shell.setFrameBackdropVisible(true);
   const [window] = windows;
-  // The shell's own creation order: toolbar in the constructor, then the backdrop, then
-  // the sidebar inside `createToolbarAndSidebar`.
-  const [toolbar, backdrop, sidebar] = views;
+  // The shell's own creation order: toolbar, then sidebar (when open), then lazy frameBackdrop.
+  const [toolbar, sidebar, backdrop] = views;
   assert.ok(window && toolbar && backdrop && sidebar, 'the seam must have created the window and three chrome views');
   return { shell, window: window!, toolbar: toolbar!, backdrop: backdrop!, sidebar: sidebar! };
 }
@@ -347,7 +357,7 @@ describe('project window shell — own-content disposal audit', () => {
     }
   });
 
-  it('deduplicates setFrameBackdropVisible transitions and still recognizes all 3 chrome surfaces', () => {
+  it('lazy-creates and disposes frameBackdropView on visibility transitions and recognizes all 3 chrome surfaces', async () => {
     const fixture = createShell();
     let visCalls = 0;
     let lastVisible: boolean | undefined;
@@ -356,21 +366,99 @@ describe('project window shell — own-content disposal audit', () => {
       lastVisible = v;
     };
 
-    fixture.shell.setFrameBackdropVisible(false);
-    fixture.shell.setFrameBackdropVisible(false);
-    assert.equal(visCalls, 1);
-    assert.equal(lastVisible, false);
-
     fixture.shell.setFrameBackdropVisible(true);
-    assert.equal(visCalls, 2);
+    assert.equal(visCalls, 1);
     assert.equal(lastVisible, true);
+    assert.ok(fixture.shell.frameBackdropView, 'setFrameBackdropVisible(true) keeps backdrop alive');
 
-    (fixture.toolbar.contents as unknown as { getURL?: () => string }).getURL = () => 'file:///E:/Work/apps/AntiFan/.compiled/src/renderer/toolbar.html';
-    (fixture.sidebar.contents as unknown as { getURL?: () => string }).getURL = () => 'file:///E:/Work/apps/AntiFan/.compiled/src/renderer/standalone.html';
-    (fixture.backdrop.contents as unknown as { getURL?: () => string }).getURL = () => 'file:///E:/Work/apps/AntiFan/.compiled/src/renderer/frame-backdrop.html';
     assert.equal(fixture.shell.chromeSurfaceFor(fixture.toolbar.contents.id), 'toolbar');
     assert.equal(fixture.shell.chromeSurfaceFor(fixture.sidebar.contents.id), 'sidebar');
     assert.equal(fixture.shell.chromeSurfaceFor(fixture.backdrop.contents.id), 'frameBackdrop');
     assert.equal(fixture.shell.chromeSurfaceFor(999999), undefined);
+
+    fixture.shell.setFrameBackdropVisible(false);
+    assert.equal(visCalls, 2);
+    assert.equal(lastVisible, false);
+    assert.equal(fixture.shell.frameBackdropView, null, 'setFrameBackdropVisible(false) disposes idle backdrop view');
+    await new Promise((r) => setImmediate(r));
+    assert.equal(fixture.backdrop.contents.isDestroyed(), true);
+  });
+
+  it('lazy-creates chrome views by role, disposes guest sidebar on dock, and emits hide instead of show on hidden undock/endLend', () => {
+    const createHarness = (owner: WindowOwner, sidebar?: { isOpen: boolean; width: number }) => {
+      let nextId = 200;
+      const windows: StubWindow[] = [];
+      const views: StubView[] = [];
+      const seam: ShellNativeSeam = {
+        createWindow: () => {
+          const w = new StubWindow();
+          windows.push(w);
+          return w as unknown as BrowserWindow;
+        },
+        createView: () => {
+          const v = new StubView(nextId++);
+          views.push(v);
+          return v as unknown as WebContentsView;
+        },
+        createRootView: () => {
+          const children: unknown[] = [];
+          return {
+            setBounds: () => {},
+            children,
+            addChildView: (c: unknown, idx?: number) => {
+              const i = children.indexOf(c);
+              if (i >= 0) children.splice(i, 1);
+              if (typeof idx === 'number') children.splice(idx, 0, c);
+              else children.push(c);
+            },
+            removeChildView: (c: unknown) => {
+              const i = children.indexOf(c);
+              if (i >= 0) children.splice(i, 1);
+            },
+          } as unknown as import('electron').View;
+        },
+        displayForBounds: () => ({ id: 1, scaleFactor: 1, bounds: { x: 0, y: 0, width: 1280, height: 800 }, workArea: { x: 0, y: 0, width: 1280, height: 800 } }),
+      };
+      const shell = new ProjectWindowShell({ owner, title: 'Lazy chrome', bounds: { width: 1280, height: 800 } }, sidebar, seam);
+      return { shell, window: windows[0]!, views };
+    };
+
+    const terminal = createHarness({ kind: 'unassigned' });
+    assert.equal(terminal.shell.toolbarView, null);
+    assert.equal(terminal.shell.frameBackdropView, null);
+    assert.ok(terminal.shell.sidebarView);
+    assert.equal(terminal.views.length, 1);
+
+    const project = createHarness(OWNER, { isOpen: false, width: 380 });
+    assert.ok(project.shell.toolbarView);
+    assert.equal(project.shell.frameBackdropView, null);
+    assert.equal(project.shell.sidebarView, null);
+    assert.equal(project.views.length, 1);
+
+    project.shell.isSidebarOpen = true;
+    project.shell.applyChromeBounds(
+      { width: 1280, height: 800, toolbarHeight: 40, availableWidth: 900, availableHeight: 760, sidebarActualWidth: 380 },
+      { active: false, extraHeight: 0 },
+    );
+    assert.ok(project.shell.sidebarView);
+    assert.equal(project.shell.dockInto(terminal.shell, { x: 0, y: 40, width: 900, height: 760 }), true);
+    assert.equal(project.shell.sidebarView, null, 'docking disposes guest sidebar view');
+
+    const surfaceEvents: string[] = [];
+    project.shell.onShow(() => surfaceEvents.push('show'));
+    project.shell.onHide(() => surfaceEvents.push('hide'));
+
+    project.window.visible = false;
+    project.shell.undock();
+    assert.deepEqual(surfaceEvents, ['hide'], 'undocking back into a hidden window emits hide rather than show');
+
+    surfaceEvents.length = 0;
+    project.shell.setDockLender(() => terminal.shell);
+    const release = project.shell.holdForCapture();
+    assert.ok(release);
+    assert.ok(surfaceEvents.includes('show'));
+    surfaceEvents.length = 0;
+    release!();
+    assert.deepEqual(surfaceEvents, ['hide'], 'ending a capture lend onto a hidden window emits hide rather than show');
   });
 });

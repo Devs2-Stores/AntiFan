@@ -1,0 +1,171 @@
+import { describe, it } from 'node:test';
+import * as assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import type { Session } from 'electron';
+import { AttachmentRegistry } from '../../src/main/run/attachment-registry';
+import { InvocationLedger } from '../../src/main/session/invocation-ledger';
+import {
+  DEFAULT_HTTP_CACHE_TRIM_THRESHOLD_BYTES,
+  PERSONAL_OWNER_PARTITION,
+  trimOversizedNonPersonalHttpCaches,
+} from '../../src/main/browser/browser-session-partition';
+import {
+  issueRuntimeLease,
+  makeControlPlaneId,
+  type ClientInvocationIntent,
+  type MainResolvedAuthority,
+} from '../../src/shared/control-plane-contracts';
+
+function makeTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+describe('Session heap eviction and non-personal HTTP cache trimming', () => {
+  it('clears invocationNonces and fires onAttachmentDisposed on revoke and expiry', async () => {
+    const dir = makeTempDir('antifan-nonce-evict-');
+    const registry = new AttachmentRegistry(undefined, dir);
+    const disposedIds: string[] = [];
+    const unsubscribe = registry.onAttachmentDisposed((record) => {
+      disposedIds.push(record.id);
+    });
+
+    try {
+      const projectId = makeControlPlaneId('project');
+      const workspaceId = makeControlPlaneId('workspace');
+      const lease = issueRuntimeLease(projectId, workspaceId);
+      const issued = await registry.issueAttachment(
+        makeControlPlaneId('run'),
+        makeControlPlaneId('attempt'),
+        projectId,
+        workspaceId,
+        { backendId: 'mcp', lease, leaseToken: lease.token, boundPid: process.pid, ttlMs: 60_000 },
+      );
+
+      assert.equal(issued.record.boundPid, process.pid);
+      registry.validateAttachment({
+        attachmentId: issued.record.id,
+        attachmentSecret: issued.launch.secret,
+        ownerPid: process.pid,
+        invocationId: 'inv-1',
+      });
+      const nonceMap = (registry as unknown as { invocationNonces: Map<string, Set<string>> }).invocationNonces;
+      assert.equal(nonceMap.get(issued.record.id)?.has('inv-1'), true);
+
+      await registry.revokeForAttempt(issued.record.attemptId);
+      assert.equal(nonceMap.has(issued.record.id), false);
+      assert.equal(disposedIds.includes(issued.record.id), true);
+
+      const expiring = await registry.issueAttachment(
+        makeControlPlaneId('run'),
+        makeControlPlaneId('attempt'),
+        projectId,
+        workspaceId,
+        { backendId: 'mcp', lease, leaseToken: lease.token, boundPid: process.pid, ttlMs: 5 },
+      );
+      registry.validateAttachment({
+        attachmentId: expiring.record.id,
+        attachmentSecret: expiring.launch.secret,
+        ownerPid: process.pid,
+        invocationId: 'inv-2',
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      const gone = await registry.revokeGoneOwnerAttachments();
+      assert.deepEqual(gone.expired, [expiring.record.id]);
+      assert.equal(nonceMap.has(expiring.record.id), false);
+      assert.equal(disposedIds.includes(expiring.record.id), true);
+    } finally {
+      unsubscribe();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('InvocationLedger.evictPartition skips active in-flight claims and evicts idle partition caches cleanly', async () => {
+    const dir = makeTempDir('antifan-ledger-evict-');
+    const ledger = new InvocationLedger({ dataRoot: dir });
+    await ledger.initialize();
+    const attachmentId = makeControlPlaneId('attachment');
+    const authority: MainResolvedAuthority = {
+      attachmentId,
+      authorityRevision: 'rev-evict-1',
+      revisionNumber: 1,
+      projectId: 'proj-1',
+      workspaceId: 'ws-1',
+      runId: 'run-1',
+      attemptId: 'att-1',
+      backendId: 'mcp',
+      grant: 'write',
+      hostEpoch: 1,
+      runtimePid: process.pid,
+      runtimeLeaseToken: 'lease-tok-1',
+      leaseExpiresAt: Date.now() + 3_600_000,
+      issuedAt: Date.now(),
+    };
+    const intent: ClientInvocationIntent = {
+      requestId: 'req-1',
+      idempotencyKey: 'idem-1',
+      attachmentId,
+      attachmentSecret: 'sec-1',
+      authorityRevision: 'rev-evict-1',
+      name: 'browser.eval',
+      params: { expression: '1+1' },
+    };
+
+    try {
+      const claim = await ledger.claimOrObserve(intent, authority, 'policy-digest-1', 1, 'public');
+      assert.equal(ledger.evictPartition(attachmentId), false, 'must retain hot partition while a call is in flight');
+
+      await ledger.settle(claim.invocationId, 'completed', { ok: true });
+      assert.equal(ledger.getRecord(claim.invocationId)?.state, 'completed');
+
+      assert.equal(ledger.evictPartition(attachmentId), true);
+      assert.equal(ledger.getStats().partitionCount, 0);
+      assert.equal(ledger.getRecord(claim.invocationId), undefined);
+    } finally {
+      await ledger.drain();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('trimOversizedNonPersonalHttpCaches calls clearCache only above threshold and never touches For Me or storage data', async () => {
+    const calls: Array<{ partition: string; method: string }> = [];
+    const makeSession = (partition: string, cacheSize: number, personalPath = false): Session => ({
+      getCacheSize: async () => {
+        calls.push({ partition, method: 'getCacheSize' });
+        return cacheSize;
+      },
+      clearCache: async () => {
+        calls.push({ partition, method: 'clearCache' });
+      },
+      clearStorageData: async () => {
+        calls.push({ partition, method: 'clearStorageData' });
+      },
+      ...(personalPath ? { getStoragePath: () => 'C:\\Users\\Admin\\AppData\\Local\\AntiFan\\Partitions\\for-me-owner' } : {}),
+    } as unknown as Session);
+
+    const sessions = new Map<string, Session>([
+      ['persist:profile-heavy', makeSession('persist:profile-heavy', DEFAULT_HTTP_CACHE_TRIM_THRESHOLD_BYTES + 1024)],
+      ['persist:profile-light', makeSession('persist:profile-light', 1024)],
+      [PERSONAL_OWNER_PARTITION, makeSession(PERSONAL_OWNER_PARTITION, DEFAULT_HTTP_CACHE_TRIM_THRESHOLD_BYTES * 4)],
+      ['persist:alias-to-personal', makeSession('persist:alias-to-personal', DEFAULT_HTTP_CACHE_TRIM_THRESHOLD_BYTES * 4, true)],
+    ]);
+
+    const res = await trimOversizedNonPersonalHttpCaches({
+      partitions: Array.from(sessions.keys()),
+      resolveSession: (p) => sessions.get(p),
+    });
+
+    assert.deepEqual(res, {
+      scannedPartitions: 2,
+      trimmedPartitions: 1,
+      skippedPersonalPartitions: 2,
+    });
+    assert.deepEqual(
+      calls.filter((c) => c.method === 'clearCache').map((c) => c.partition),
+      ['persist:profile-heavy'],
+    );
+    assert.equal(calls.some((c) => c.method === 'clearStorageData'), false);
+    assert.equal(calls.some((c) => c.partition === PERSONAL_OWNER_PARTITION || c.partition === 'persist:alias-to-personal'), false);
+  });
+});

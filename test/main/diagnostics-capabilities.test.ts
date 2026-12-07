@@ -531,4 +531,73 @@ describe('buildDiagnosticsMemorySnapshot', () => {
     assert.equal(serialized.includes('tab-private-2'), false);
     assert.equal(serialized.includes('for-me-owner'), false);
   });
+
+  it('includes webContents.byRole and networkBuffer.estimatedBytes while still masking personal-owner details', async () => {
+    const res = await buildDiagnosticsMemorySnapshot({ topN: 5 }, undefined, {
+      cpuSampleMs: 0,
+      readCpuTimes: () => [makeCpu(100, 100, 800)],
+      totalMemBytes: () => 8 * 1024 * 1024 * 1024,
+      freeMemBytes: () => 4 * 1024 * 1024 * 1024,
+      loadAvg: () => [0, 0, 0],
+      getSystemMemoryInfo: () => null,
+      readDaemonLiveRecord: () => null,
+      getDaemonVersionStatus: () => ({ outdated: false }),
+      snapshotOsProcesses: async () => null,
+      sampleProcessStats: () => new Map(),
+      getAppMetrics: () => [{ pid: 1000, type: 'Browser', cpu: { percentCPUUsage: 1 }, memory: { workingSetSize: 102400 } }],
+      getAllWebContentsSummary: () => ({
+        total: 9,
+        byType: { window: 2, webContentsView: 7 },
+        byRole: {
+          'tab-desktop': 3,
+          'tab-mobile': 1,
+          toolbar: 2,
+          overlay: 0,
+          terminal: 1,
+          window: 2,
+          other: 0,
+        },
+      }),
+      getBrowserDiagnostics: () => ({
+        windowCount: 2,
+        tabs: {
+          total: 4,
+          awake: 3,
+          hibernated: 1,
+          attached: 1,
+          hidden: 2,
+          ephemeral: 0,
+          splitMode: 1,
+          liveMobilePanes: 1,
+          placeholderDefault: 0,
+        },
+        networkBuffer: {
+          tabCount: 1,
+          entryCount: 12,
+          maxEntriesPerTab: 500,
+          attachedTargetCount: 1,
+          inflightRequestCount: 0,
+          estimatedBytes: 4096,
+        },
+        partitions: {
+          activeTabCount: 2,
+          activeTabNames: ['persist:profile-clean', PERSONAL_OWNER_PARTITION],
+          configuredCount: 2,
+        },
+        tabProcesses: [],
+      }),
+    });
+
+    assert.deepEqual(res.browser?.webContents?.byRole, {
+      'tab-desktop': 3,
+      'tab-mobile': 1,
+      toolbar: 2,
+      overlay: 0,
+      terminal: 1,
+      window: 2,
+      other: 0,
+    });
+    assert.equal(res.browser?.networkBuffer.estimatedBytes, 4096);
+    assert.deepEqual(res.browser?.partitions.activeTabNames, ['persist:profile-clean']);
+  });
 });

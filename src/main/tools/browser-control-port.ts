@@ -563,6 +563,7 @@ export interface BrowserHostPort {
   getProjectStorefrontOrigin?(scope: { projectId?: string; workspaceId?: string; boundTabId?: string }): string | undefined;
   getNetworkTracker?(): {
     isAttached: (tabId: string, paneId?: string) => boolean;
+    ensureAttached?: (tabId: string, paneId?: string) => Promise<void>;
     awaitQuiescence: (tabId: string, paneId?: string, options?: NetworkTrackerOptions, signal?: AbortSignal) => Promise<{ settled: boolean; durationMs: number; timedOut: boolean }>;
     getInflightSnapshot?: (tabId: string, paneId?: string) => Array<{ type: string; url: string; ageMs: number }>;
   };
@@ -5381,6 +5382,11 @@ export class BrowserControlPort {
       if (params.condition === 'network_idle' || params.condition === 'network') {
         if (this.host.getNetworkTracker) {
           const tracker = this.host.getNetworkTracker();
+          if (tracker && typeof tracker.isAttached === 'function' && !tracker.isAttached(tabId, effectivePane)) {
+            if (typeof tracker.ensureAttached === 'function') {
+              await tracker.ensureAttached(tabId, effectivePane);
+            }
+          }
           if (tracker && typeof tracker.isAttached === 'function' && !tracker.isAttached(tabId, effectivePane)) {
             throw new CapabilityError('TARGET_STALE', `FirstPartyNetworkTracker is not attached for target "${tabId}:${effectivePane}"`, staleDetails('tab-gone', { tabId }));
           }

@@ -24,6 +24,8 @@ const CRITICAL_RESOURCE_TYPES = new Set([
 interface AttachedTargetState {
   ready: Promise<void>;
   detach: () => void;
+  disableNetwork?: () => Promise<void>;
+  lastActivityAt: number;
 }
 
 /** One tracked first-party request that has not completed yet. */
@@ -242,6 +244,32 @@ export class FirstPartyNetworkTracker {
     }
   }
 
+  public isIdleDetachable(tabId: string, paneId: 'desktop' | 'mobile' = 'desktop', idleMs: number, now: number = Date.now()): boolean {
+    const key = this.makeKey(tabId, paneId);
+    if (!this.attachedTargets.has(key)) return false;
+    const inflight = this.inflightByTarget.get(key)?.size ?? 0;
+    if (inflight > 0) return false;
+    const lastAt = this.lastActivityAtByTarget.get(key) ?? 0;
+    return now - lastAt >= idleMs;
+  }
+
+  public listAttachedTargets(): Array<{ tabId: string; paneId: 'desktop' | 'mobile'; lastActivityAt: number; inflightCount: number }> {
+    const out: Array<{ tabId: string; paneId: 'desktop' | 'mobile'; lastActivityAt: number; inflightCount: number }> = [];
+    for (const key of this.attachedTargets.keys()) {
+      const sep = key.lastIndexOf(':');
+      const tabId = sep >= 0 ? key.slice(0, sep) : key;
+      const rawPane = sep >= 0 ? key.slice(sep + 1) : 'desktop';
+      const paneId: 'desktop' | 'mobile' = rawPane === 'mobile' ? 'mobile' : 'desktop';
+      out.push({
+        tabId,
+        paneId,
+        lastActivityAt: this.lastActivityAtByTarget.get(key) ?? 0,
+        inflightCount: this.inflightByTarget.get(key)?.size ?? 0,
+      });
+    }
+    return out;
+  }
+
   /**
    * Full teardown of target state and debugger listeners upon tab close / WebContents destruction.
    */
@@ -257,6 +285,9 @@ export class FirstPartyNetworkTracker {
       this.attachedTargets.delete(key);
       try {
         attached.detach();
+      } catch {}
+      try {
+        void attached.disableNetwork?.();
       } catch {}
     }
   }
@@ -496,9 +527,20 @@ export class FirstPartyNetworkTracker {
     wc.once('destroyed', onWebContentsDestroyed);
     wc.debugger.on('detach', onDebuggerDetach);
 
+    const disableNetwork = async (): Promise<void> => {
+      try {
+        if (!wc || (typeof wc.isDestroyed === 'function' && wc.isDestroyed())) return;
+        if (wc.debugger && (typeof wc.debugger.isAttached !== 'function' || wc.debugger.isAttached())) {
+          await wc.debugger.sendCommand('Network.disable');
+        }
+      } catch {}
+    };
+
     this.attachedTargets.set(key, {
       ready: readyPromise,
       detach,
+      disableNetwork,
+      lastActivityAt: Date.now(),
     });
 
     try {

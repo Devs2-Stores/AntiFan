@@ -251,7 +251,7 @@ export interface ShellDockRect {
 }
 
 /** Window events a shell re-emits from whichever window currently presents it. */
-type SurfaceEvent = 'resize' | 'restore' | 'show' | 'focus' | 'blur';
+type SurfaceEvent = 'resize' | 'restore' | 'show' | 'hide' | 'minimize' | 'focus' | 'blur';
 
 /** A usable dock rectangle, rounded to whole pixels, or null when any part is not a finite non-negative size. */
 export function normalizeDockRect(rect: ShellDockRect, limit?: { width: number; height: number }): ShellDockRect | null {
@@ -331,8 +331,10 @@ export class ProjectWindowShell {
   private managerOverlayActive = false;
   private dockForwarders: Array<[SurfaceEvent, () => void]> = [];
   private readonly surfaceListeners: Record<SurfaceEvent, Set<() => void>> = {
-    resize: new Set(), restore: new Set(), show: new Set(), focus: new Set(), blur: new Set(),
+    resize: new Set(), restore: new Set(), show: new Set(), hide: new Set(), minimize: new Set(), focus: new Set(), blur: new Set(),
   };
+  private readonly chromeViewCreatedListeners = new Set<(role: ChromeSurface, view: WebContentsView) => void>();
+  private lastGeometry: ShellContentGeometry | null = null;
 
   /**
    * Sidebar presentation state belongs to the shell: it is what the chrome
@@ -390,6 +392,7 @@ export class ProjectWindowShell {
         contextIsolation: true,
         sandbox: true,
         nodeIntegration: false,
+        backgroundThrottling: true,
       },
     });
     // A page title is not project identity. Electron would otherwise follow the
@@ -431,30 +434,19 @@ export class ProjectWindowShell {
     this.window.on('unmaximize', () => { this.syncRootToWindow(); if (!this.dockHost) this.emitSurfaceEvent('resize'); });
     this.window.on('restore', () => { this.syncRootToWindow(); if (!this.dockHost) this.emitSurfaceEvent('restore'); });
     this.window.on('show', () => { if (!this.dockHost) this.emitSurfaceEvent('show'); });
+    this.window.on('hide', () => { if (!this.dockHost) this.emitSurfaceEvent('hide'); });
+    this.window.on('minimize', () => { if (!this.dockHost) this.emitSurfaceEvent('minimize'); });
     this.window.on('focus', () => { if (!this.dockHost) this.emitSurfaceEvent('focus'); });
     this.window.on('blur', () => { if (!this.dockHost) this.emitSurfaceEvent('blur'); });
 
-    // Toolbar is never optional: it is the shell's own address surface.
-    this.toolbarView = native.createView({
-      webPreferences: {
-        preload: resolvePreloadAsset('toolbar-preload.js'),
-        contextIsolation: true,
-        sandbox: false,
-        nodeIntegration: false,
-        backgroundThrottling: true,
-      },
-    });
-
-    this.createFrameBackdrop();
-    this.createToolbarAndSidebar();
-
-    // Chrome renderers belong to this window alone, and a surface that stops answering is
-    // otherwise visible only as a caller that never returns somewhere else in the process,
-    // with nothing naming which surface went quiet. Electron reports the fact per contents;
-    // the shell is the one place that still knows which role it was created for.
-    this.watchChromeLiveness('toolbar', this.toolbarView);
-    this.watchChromeLiveness('sidebar', this.sidebarView);
-    this.watchChromeLiveness('frameBackdrop', this.frameBackdropView);
+    // Terminal Manager has no browser tabs or address bar; project windows create only the
+    // toolbar eagerly and lazy-create frameBackdrop/sidebar views only when shown.
+    if (!this.isTerminalOnly()) {
+      this.createToolbarView();
+    }
+    if (this.isSidebarOpen) {
+      this.ensureSidebarView();
+    }
   }
 
   /**
@@ -520,9 +512,56 @@ export class ProjectWindowShell {
     }
   }
 
-  private createFrameBackdrop(): void {
+  public onChromeViewCreated(listener: (role: ChromeSurface, view: WebContentsView) => void): () => void {
+    this.chromeViewCreatedListeners.add(listener);
+    return () => {
+      this.chromeViewCreatedListeners.delete(listener);
+    };
+  }
+
+  private emitChromeViewCreated(role: ChromeSurface, view: WebContentsView): void {
+    this.watchChromeLiveness(role, view);
+    for (const listener of [...this.chromeViewCreatedListeners]) {
+      try {
+        listener(role, view);
+      } catch (err) {
+        console.error(`[project-window-shell] ${role} creation listener failed:`, err);
+      }
+    }
+  }
+
+  private createToolbarView(): void {
     try {
-      this.frameBackdropView = this.native.createView({
+      this.toolbarView = this.native.createView({
+        webPreferences: {
+          preload: resolvePreloadAsset('toolbar-preload.js'),
+          contextIsolation: true,
+          sandbox: false,
+          nodeIntegration: false,
+          backgroundThrottling: true,
+        },
+      });
+      this.toolbarView.setBackgroundColor('#00000000');
+      this.surface.addChildView(this.toolbarView);
+      this.toolbarView.webContents.loadFile(resolveRendererAsset('toolbar.html'));
+      this.emitChromeViewCreated('toolbar', this.toolbarView);
+    } catch (err) {
+      console.error('[project-window-shell] Failed to initialize toolbarView:', err);
+      this.toolbarView = null;
+    }
+  }
+
+  public ensureFrameBackdropView(): WebContentsView | null {
+    if (this.chromeDisposed || this.isWindowGone() || this.isTerminalOnly()) return null;
+    if (this.frameBackdropView) {
+      const existing = this.contentsOf(this.frameBackdropView);
+      if (!existing || !this.isContentsDestroyed(existing)) {
+        return this.frameBackdropView;
+      }
+      this.frameBackdropView = null;
+    }
+    try {
+      const view = this.native.createView({
         webPreferences: {
           preload: resolvePreloadAsset('frame-backdrop-preload.js'),
           contextIsolation: true,
@@ -531,24 +570,45 @@ export class ProjectWindowShell {
           backgroundThrottling: true,
         },
       });
-      this.frameBackdropView.setBackgroundColor('#060910');
-      this.surface.addChildView(this.frameBackdropView);
-      this.frameBackdropView.webContents.loadFile(resolveRendererAsset('frame-backdrop.html'));
+      view.setBackgroundColor('#060910');
+      this.surface.addChildView(view, 0);
+      if (this.lastGeometry) {
+        view.setBounds({
+          x: 0,
+          y: this.lastGeometry.toolbarHeight,
+          width: this.lastGeometry.availableWidth,
+          height: this.lastGeometry.availableHeight,
+        });
+      }
+      view.webContents.loadFile(resolveRendererAsset('frame-backdrop.html'));
+      this.frameBackdropView = view;
+      this.emitChromeViewCreated('frameBackdrop', view);
+      return view;
     } catch (err) {
       console.error('[project-window-shell] Failed to initialize frameBackdropView:', err);
       this.frameBackdropView = null;
+      return null;
     }
   }
 
-  private createToolbarAndSidebar(): void {
-    if (this.toolbarView) {
-      this.toolbarView.setBackgroundColor('#00000000');
-      this.surface.addChildView(this.toolbarView);
-      this.toolbarView.webContents.loadFile(resolveRendererAsset('toolbar.html'));
-    }
+  public disposeFrameBackdropView(): void {
+    const view = this.frameBackdropView;
+    if (!view) return;
+    this.frameBackdropView = null;
+    this.disposeChromeView('frameBackdrop', view);
+  }
 
+  public ensureSidebarView(): WebContentsView | null {
+    if (this.chromeDisposed || this.isWindowGone()) return null;
+    if (this.sidebarView) {
+      const existing = this.contentsOf(this.sidebarView);
+      if (!existing || !this.isContentsDestroyed(existing)) {
+        return this.sidebarView;
+      }
+      this.sidebarView = null;
+    }
     try {
-      this.sidebarView = this.native.createView({
+      const view = this.native.createView({
         webPreferences: {
           preload: resolvePreloadAsset('standalone-preload.js'),
           contextIsolation: true,
@@ -557,13 +617,40 @@ export class ProjectWindowShell {
           backgroundThrottling: true,
         },
       });
-      this.sidebarView.setBackgroundColor(this.isTerminalOnly() ? '#00000000' : '#060a11');
-      this.surface.addChildView(this.sidebarView);
-      this.sidebarView.webContents.loadFile(resolveRendererAsset('standalone.html'));
+      view.setBackgroundColor(this.isTerminalOnly() ? '#00000000' : '#060a11');
+      this.surface.addChildView(view);
+      if (this.toolbarView && !this.isTerminalOnly()) {
+        try {
+          // Keep toolbar overlays stacked above sidebar chrome when sidebar is lazy-created.
+          this.surface.removeChildView(this.toolbarView);
+          this.surface.addChildView(this.toolbarView);
+        } catch {}
+      }
+      if (this.lastGeometry && this.lastGeometry.sidebarActualWidth > 0) {
+        view.setBounds({
+          x: this.lastGeometry.availableWidth,
+          y: 0,
+          width: this.lastGeometry.sidebarActualWidth,
+          height: this.lastGeometry.height,
+        });
+      }
+      view.webContents.loadFile(resolveRendererAsset('standalone.html'));
+      this.sidebarView = view;
+      this.emitChromeViewCreated('sidebar', view);
+      return view;
     } catch (err) {
       console.error('[project-window-shell] Failed to initialize sidebarView:', err);
       this.sidebarView = null;
+      return null;
     }
+  }
+
+  public disposeSidebarView(): void {
+    if (this.isTerminalOnly()) return;
+    const view = this.sidebarView;
+    if (!view) return;
+    this.sidebarView = null;
+    this.disposeChromeView('sidebar', view);
   }
 
   /** Toolbar height for the current bookmark-bar state; the authority owns bookmarks. */
@@ -709,13 +796,23 @@ export class ProjectWindowShell {
     };
   }
 
-  private frameBackdropVisible = true;
+  private frameBackdropVisible = false;
 
   public setFrameBackdropVisible(visible: boolean): void {
-    if (this.chromeDisposed || this.isWindowGone()) return;
-    if (visible === this.frameBackdropVisible) return;
-    this.frameBackdropVisible = visible;
-    this.frameBackdropView?.setVisible?.(visible);
+    if (this.chromeDisposed || this.isWindowGone() || this.isTerminalOnly()) return;
+    if (visible) {
+      if (!this.frameBackdropView) {
+        this.ensureFrameBackdropView();
+      }
+      this.frameBackdropVisible = true;
+      this.frameBackdropView?.setVisible?.(true);
+      return;
+    }
+    this.frameBackdropVisible = false;
+    if (this.frameBackdropView) {
+      this.frameBackdropView.setVisible?.(false);
+      this.disposeFrameBackdropView();
+    }
   }
 
   /**
@@ -728,6 +825,7 @@ export class ProjectWindowShell {
     // its children with it. Neither state may reach a native `setBounds` — a layout pass that
     // arrives after disposal is reporting on nothing, not failing.
     if (this.chromeDisposed || this.isWindowGone()) return;
+    this.lastGeometry = geometry;
     if (this.frameBackdropView) {
       this.frameBackdropView.setBounds({
         x: 0,
@@ -746,6 +844,14 @@ export class ProjectWindowShell {
       } else {
         this.toolbarView.setBounds({ x: 0, y: 0, width: geometry.availableWidth, height: geometry.toolbarHeight });
       }
+    }
+
+    const wantSidebarAlive = this.isTerminalOnly()
+      || (this.isSidebarOpen && !this.docked && (this.lentForCapture ? Boolean(this.sidebarView) : geometry.sidebarActualWidth > 0));
+    if (wantSidebarAlive && !this.sidebarView) {
+      this.ensureSidebarView();
+    } else if (!wantSidebarAlive && this.sidebarView) {
+      this.disposeSidebarView();
     }
 
     if (this.sidebarView) {
@@ -811,6 +917,26 @@ export class ProjectWindowShell {
 
   public onShow(listener: () => void): void {
     this.surfaceListeners.show.add(listener);
+  }
+
+  public onHide(listener: () => void): void {
+    this.surfaceListeners.hide.add(listener);
+  }
+
+  public onMinimize(listener: () => void): void {
+    this.surfaceListeners.minimize.add(listener);
+  }
+
+  public isHostSurfaceVisible(): boolean {
+    if (this.chromeDisposed || this.isWindowGone()) return false;
+    const hostWindow = this.dockHost && !this.dockHost.isWindowGone() ? this.dockHost.window : this.window;
+    try {
+      if (typeof hostWindow.isMinimized === 'function' && hostWindow.isMinimized()) return false;
+      if (typeof hostWindow.isVisible === 'function') return hostWindow.isVisible();
+    } catch {
+      return false;
+    }
+    return true;
   }
 
   public onFocus(listener: () => void): void {
@@ -1001,7 +1127,7 @@ export class ProjectWindowShell {
     }
     if (notify) {
       this.emitSurfaceEvent('resize');
-      this.emitSurfaceEvent('show');
+      this.emitSurfaceEvent(this.isHostSurfaceVisible() ? 'show' : 'hide');
     }
   }
 
@@ -1047,8 +1173,8 @@ export class ProjectWindowShell {
       this.dockHost = host;
       host.guests.add(this);
       host.managerOverlayActive = false;
-      this.sidebarView?.setVisible(false);
-      for (const name of ['show', 'restore', 'focus', 'blur'] as const) {
+      this.disposeSidebarView();
+      for (const name of ['show', 'hide', 'minimize', 'restore', 'focus', 'blur'] as const) {
         const forward = (): void => this.emitSurfaceEvent(name);
         (host.window as NodeJS.EventEmitter).on(name, forward);
         this.dockForwarders.push([name, forward]);
@@ -1073,10 +1199,15 @@ export class ProjectWindowShell {
       this.syncRootToWindow();
       const geom = this.getContentGeometry(0);
       const canShowSidebar = this.isSidebarOpen && (geom ? geom.sidebarActualWidth > 0 : true);
+      if (canShowSidebar && !this.sidebarView && this.isHostSurfaceVisible()) {
+        this.ensureSidebarView();
+      } else if (!canShowSidebar) {
+        this.disposeSidebarView();
+      }
       this.sidebarView?.setVisible?.(canShowSidebar);
     }
     this.emitSurfaceEvent('resize');
-    this.emitSurfaceEvent('show');
+    this.emitSurfaceEvent(this.isHostSurfaceVisible() ? 'show' : 'hide');
   }
 
   /**
@@ -1473,6 +1604,40 @@ export class ProjectWindowShell {
     }
   }
 
+  private disposeChromeView(role: string, view: WebContentsView | null): void {
+    if (!view) return;
+    let contents: (Electron.WebContents & { destroy?: () => void }) | null | undefined;
+    try {
+      contents = view.webContents as (Electron.WebContents & { destroy?: () => void }) | null | undefined;
+    } catch {
+      // A view whose native object is gone cannot be inspected; nothing is left to record
+      // or to destroy for it.
+      return;
+    }
+    // Remembered before the view is forgotten below: the shell's own `closed` listener
+    // disposes the chrome before a close attempt audits it, so an audit that read the live
+    // views alone could never see a sidebar or a backdrop that outlived its disposal.
+    if (contents) {
+      for (let i = this.disposedChrome.length - 1; i >= 0; i--) {
+        const item = this.disposedChrome[i];
+        if (item && this.isContentsDestroyed(item.contents)) {
+          this.disposedChrome.splice(i, 1);
+        }
+      }
+      this.disposedChrome.push({ role, contents });
+    }
+    try {
+      if (!this.window.isDestroyed()) this.surface.removeChildView(view);
+    } catch {}
+    try {
+      if (!contents || (typeof contents.isDestroyed === 'function' && contents.isDestroyed())) return;
+      // Electron 43 exposes destroy() at runtime but omits it from the declaration;
+      // chrome teardown is a hard teardown, matching the tab host's disposal path.
+      if (typeof contents.destroy === 'function') contents.destroy();
+      else contents.close();
+    } catch {}
+  }
+
   /**
    * Destroy this shell's chrome surfaces. Only this window's own chrome is
    * touched; tab webContents and every shared service stay the authority's.
@@ -1481,35 +1646,9 @@ export class ProjectWindowShell {
     if (this.chromeDisposed) return;
     this.chromeDisposed = true;
 
-    const detach = (role: string, view: WebContentsView | null): void => {
-      if (!view) return;
-      let contents: (Electron.WebContents & { destroy?: () => void }) | null | undefined;
-      try {
-        contents = view.webContents as (Electron.WebContents & { destroy?: () => void }) | null | undefined;
-      } catch {
-        // A view whose native object is gone cannot be inspected; nothing is left to record
-        // or to destroy for it.
-        return;
-      }
-      // Remembered before the view is forgotten below: the shell's own `closed` listener
-      // disposes the chrome before a close attempt audits it, so an audit that read the live
-      // views alone could never see a sidebar or a backdrop that outlived its disposal.
-      if (contents) this.disposedChrome.push({ role, contents });
-      try {
-        if (!this.window.isDestroyed()) this.surface.removeChildView(view);
-      } catch {}
-      try {
-        if (!contents || (typeof contents.isDestroyed === 'function' && contents.isDestroyed())) return;
-        // Electron 43 exposes destroy() at runtime but omits it from the declaration;
-        // chrome teardown is a hard teardown, matching the tab host's disposal path.
-        if (typeof contents.destroy === 'function') contents.destroy();
-        else contents.close();
-      } catch {}
-    };
-
-    detach('sidebar', this.sidebarView);
-    detach('frameBackdrop', this.frameBackdropView);
-    detach('toolbar', this.toolbarView);
+    this.disposeChromeView('sidebar', this.sidebarView);
+    this.disposeChromeView('frameBackdrop', this.frameBackdropView);
+    this.disposeChromeView('toolbar', this.toolbarView);
     this.sidebarView = null;
     this.frameBackdropView = null;
     this.toolbarView = null;

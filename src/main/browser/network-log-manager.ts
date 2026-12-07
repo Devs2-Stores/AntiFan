@@ -16,6 +16,7 @@ import { CapabilityError } from '../../shared/control-plane-contracts';
 
 /** Entries kept per tab and pane; the oldest entry is dropped first. */
 export const NETWORK_LOG_CAPACITY = 500;
+export const NETWORK_LOG_BACKGROUND_CAPACITY = 64;
 export const NETWORK_LOG_DEFAULT_LIMIT = 100;
 export const NETWORK_LOG_MAX_LIMIT = 500;
 
@@ -40,6 +41,32 @@ const URL_REGEX_FLAGS = /^[imsu]+$/;
 const URL_REGEX_MAX_CHARS = 200;
 const URL_REGEX_MAX_UNBOUNDED_REPEATS = 3;
 const REDACTED_VALUE = 'REDACTED';
+
+export function estimateNetworkLogEntryBytes(entry: NetworkLogEntry): number {
+  let bytes = 128;
+  bytes += (entry.url?.length ?? 0) * 2 + 32;
+  if (entry.method) bytes += entry.method.length * 2 + 24;
+  if (entry.resourceType) bytes += entry.resourceType.length * 2 + 24;
+  if (entry.documentUrl) bytes += entry.documentUrl.length * 2 + 24;
+  if (entry.errorText) bytes += entry.errorText.length * 2 + 24;
+  if (entry.mimeType) bytes += entry.mimeType.length * 2 + 24;
+  const addHeaders = (headers: Record<string, string> | undefined): void => {
+    if (!headers) return;
+    bytes += 64;
+    for (const [k, v] of Object.entries(headers)) {
+      bytes += (k.length + v.length) * 2 + 32;
+    }
+  };
+  addHeaders(entry.requestHeaders);
+  addHeaders(entry.responseHeaders);
+  return bytes;
+}
+
+export interface NetworkLogStats {
+  tabCount: number;
+  entryCount: number;
+  estimatedBytes: number;
+}
 
 export interface NetworkLogEntry {
   /** Monotonic across every tab of this manager; `sinceSeq` pages on it. */
@@ -119,6 +146,7 @@ interface TabNetworkLog {
   attachedAt: number;
   gaps: number;
   lastGap?: { startedAt: number; endedAt?: number; reason: string };
+  lastDocumentUrl?: string;
 }
 
 type CdpParams = Record<string, unknown> | undefined;
@@ -321,11 +349,14 @@ function compileStatusFilter(status: number | string): (entry: NetworkLogEntry) 
 export class NetworkLogManager {
   private readonly logs = new Map<string, TabNetworkLog>();
   private readonly startedAtMonotonic = new WeakMap<NetworkLogEntry, number>();
+  private readonly backgroundTabs = new Set<string>();
+  private readonly lastInspectedAtByTab = new Map<string, number>();
   private seq = 0;
 
   constructor(
     private readonly capacity: number = NETWORK_LOG_CAPACITY,
-    private readonly now: () => number = Date.now
+    private readonly now: () => number = Date.now,
+    private readonly inspectGraceMs: number = 300_000
   ) {}
 
   private keyOf(tabId: string, paneId: string): string {
@@ -420,10 +451,67 @@ export class NetworkLogManager {
     this.logs.delete(this.keyOf(tabId, paneId));
   }
 
-  public getStats(): { tabCount: number; entryCount: number } {
+  public clearTab(tabId: string): void {
+    if (!tabId) return;
+    const prefix = `${tabId}:`;
+    for (const key of Array.from(this.logs.keys())) {
+      if (key.startsWith(prefix)) this.logs.delete(key);
+    }
+    this.backgroundTabs.delete(tabId);
+    this.lastInspectedAtByTab.delete(tabId);
+  }
+
+  public setTabBackground(tabId: string, isBackground: boolean): void {
+    if (!tabId) return;
+    if (isBackground) {
+      this.backgroundTabs.add(tabId);
+      this.trimTabLogs(tabId);
+    } else {
+      this.backgroundTabs.delete(tabId);
+    }
+  }
+
+  public markInspected(tabId: string, at: number = this.now()): void {
+    if (!tabId) return;
+    this.lastInspectedAtByTab.set(tabId, at);
+  }
+
+  public getLastInspectedAt(tabId: string): number {
+    return this.lastInspectedAtByTab.get(tabId) ?? 0;
+  }
+
+  private effectiveCapacityFor(tabId: string): number {
+    if (!this.backgroundTabs.has(tabId)) return this.capacity;
+    const lastInspected = this.lastInspectedAtByTab.get(tabId) ?? 0;
+    if (lastInspected > 0 && this.now() - lastInspected < this.inspectGraceMs) {
+      return this.capacity;
+    }
+    return Math.min(this.capacity, NETWORK_LOG_BACKGROUND_CAPACITY);
+  }
+
+  private trimTabLogs(tabId: string): void {
+    const cap = this.effectiveCapacityFor(tabId);
+    const prefix = `${tabId}:`;
+    for (const [key, log] of this.logs) {
+      if (!key.startsWith(prefix)) continue;
+      while (log.entries.length > cap) {
+        const dropped = log.entries.shift();
+        log.evicted++;
+        if (dropped && log.byRequestId.get(dropped.requestId) === dropped) log.byRequestId.delete(dropped.requestId);
+      }
+    }
+  }
+
+  public getStats(): NetworkLogStats {
     let entryCount = 0;
-    for (const log of this.logs.values()) entryCount += log.entries.length;
-    return { tabCount: this.logs.size, entryCount };
+    let estimatedBytes = 0;
+    for (const log of this.logs.values()) {
+      entryCount += log.entries.length;
+      for (const entry of log.entries) {
+        estimatedBytes += estimateNetworkLogEntryBytes(entry);
+      }
+    }
+    return { tabCount: this.logs.size, entryCount, estimatedBytes };
   }
 
   public getInflightCount(tabId: string): number {
@@ -440,6 +528,7 @@ export class NetworkLogManager {
     if (filters.includeBodies === true) {
       throw new CapabilityError('INVALID_ARGUMENT', 'includeBodies is not supported: request and response bodies are never captured', { includeBodies: true });
     }
+    this.markInspected(tabId);
     const limit = filters.limit === undefined ? NETWORK_LOG_DEFAULT_LIMIT : filters.limit;
     if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > NETWORK_LOG_MAX_LIMIT) {
       throw new CapabilityError('INVALID_ARGUMENT', `limit must be an integer 1-${NETWORK_LOG_MAX_LIMIT}, got ${JSON.stringify(filters.limit)}`, { limit: filters.limit });
@@ -531,6 +620,16 @@ export class NetworkLogManager {
     }
     const wallTime = asFiniteNumber(params.wallTime);
     const documentUrl = asString(params.documentURL);
+    const redactedDocUrl = documentUrl ? redactNetworkUrl(documentUrl) : undefined;
+    let internedDocUrl: string | undefined;
+    if (redactedDocUrl) {
+      if (log.lastDocumentUrl === redactedDocUrl) {
+        internedDocUrl = log.lastDocumentUrl;
+      } else {
+        log.lastDocumentUrl = redactedDocUrl;
+        internedDocUrl = redactedDocUrl;
+      }
+    }
     const requestHeaders = redactNetworkHeaders(request.headers);
     const entry: NetworkLogEntry = {
       seq: ++this.seq,
@@ -538,7 +637,7 @@ export class NetworkLogManager {
       method: (asString(request.method) ?? 'GET').toUpperCase(),
       url: redactNetworkUrl(url),
       resourceType: (asString(params.type) ?? 'other').toLowerCase(),
-      ...(documentUrl ? { documentUrl: redactNetworkUrl(documentUrl) } : {}),
+      ...(internedDocUrl ? { documentUrl: internedDocUrl } : {}),
       startedAt: wallTime !== undefined ? Math.round(wallTime * 1000) : this.now(),
       ...(redirectedFrom !== undefined ? { redirectedFrom } : {}),
       ...(requestHeaders ? { requestHeaders } : {}),
@@ -547,7 +646,8 @@ export class NetworkLogManager {
     if (startedAt !== undefined) this.startedAtMonotonic.set(entry, startedAt);
     log.entries.push(entry);
     log.byRequestId.set(requestId, entry);
-    while (log.entries.length > this.capacity) {
+    const cap = this.effectiveCapacityFor(tabId);
+    while (log.entries.length > cap) {
       const dropped = log.entries.shift();
       log.evicted++;
       if (dropped && log.byRequestId.get(dropped.requestId) === dropped) log.byRequestId.delete(dropped.requestId);

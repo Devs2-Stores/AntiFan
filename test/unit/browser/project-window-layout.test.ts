@@ -473,7 +473,9 @@ describe('project window per-shell layout isolation', () => {
 
     // Observed calls: only A's own chrome was told about the split layout.
     const aSplitMessages = layoutMessages(a.shell.frameBackdropView!.webContents as unknown as FakeWebContents, FRAME_BACKDROP_CHANNELS.UPDATE_LAYOUT).filter((payload) => payload.splitMode === true);
-    const bSplitMessages = layoutMessages(b.shell.frameBackdropView!.webContents as unknown as FakeWebContents, FRAME_BACKDROP_CHANNELS.UPDATE_LAYOUT).filter((payload) => payload.splitMode === true);
+    const bSplitMessages = b.shell.frameBackdropView
+      ? layoutMessages(b.shell.frameBackdropView.webContents as unknown as FakeWebContents, FRAME_BACKDROP_CHANNELS.UPDATE_LAYOUT).filter((payload) => payload.splitMode === true)
+      : [];
     assert.ok(aSplitMessages.length > 0, "A's backdrop must receive A's split layout");
     assert.equal(bSplitMessages.length, 0, "B's backdrop must never receive A's split layout");
 

@@ -247,3 +247,51 @@ export function clearBrowserSessionPartitionPolicies(partition?: string): void {
     configuredPartitions.clear();
   }
 }
+
+export const DEFAULT_HTTP_CACHE_TRIM_THRESHOLD_BYTES = 128 * 1024 * 1024;
+
+/**
+ * Clears ONLY the Chromium HTTP disk/media cache (`clearCache()`) for non-personal partitions
+ * whose cache grew past `maxCacheBytesPerPartition`. Never calls `clearStorageData` or touches
+ * `persist:for-me-owner*` sessions, keeping cookies, localStorage, IndexedDB, and auth intact.
+ */
+export async function trimOversizedNonPersonalHttpCaches(options?: {
+  partitions?: readonly string[];
+  maxCacheBytesPerPartition?: number;
+  resolveSession?: (partition: string) => Session | null | undefined;
+}): Promise<{ scannedPartitions: number; trimmedPartitions: number; skippedPersonalPartitions: number }> {
+  const threshold = Math.max(0, options?.maxCacheBytesPerPartition ?? DEFAULT_HTTP_CACHE_TRIM_THRESHOLD_BYTES);
+  const resolveSession = options?.resolveSession ?? ((partition: string): Session | null | undefined => {
+    try {
+      return partition ? session.fromPartition(partition) : session.defaultSession;
+    } catch {
+      return null;
+    }
+  });
+  const targets = Array.from(new Set(options?.partitions ?? getConfiguredPartitionNames()));
+  let scannedPartitions = 0;
+  let trimmedPartitions = 0;
+  let skippedPersonalPartitions = 0;
+  for (const partition of targets) {
+    if (isPersonalOwnerPartition(partition)) {
+      skippedPersonalPartitions++;
+      continue;
+    }
+    const sess = resolveSession(partition);
+    if (!sess) continue;
+    if (isPersonalOwnerSession(sess)) {
+      skippedPersonalPartitions++;
+      continue;
+    }
+    scannedPartitions++;
+    try {
+      if (typeof sess.getCacheSize !== 'function' || typeof sess.clearCache !== 'function') continue;
+      const cacheBytes = await sess.getCacheSize();
+      if (typeof cacheBytes === 'number' && Number.isFinite(cacheBytes) && cacheBytes > threshold) {
+        await sess.clearCache();
+        trimmedPartitions++;
+      }
+    } catch {}
+  }
+  return { scannedPartitions, trimmedPartitions, skippedPersonalPartitions };
+}

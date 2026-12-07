@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test';
 import * as assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { FirstPartyNetworkTracker } from '../../src/main/browser/first-party-network-tracker';
+import { createBrowserSettlePredicates } from '../../src/main/verification/capture-settle';
 
 describe('FirstPartyNetworkTracker & Settle Gate Invariants', () => {
   const contextUrl = 'https://mystore.haravan.com/products/test-product';
@@ -314,5 +316,63 @@ describe('FirstPartyNetworkTracker & Settle Gate Invariants', () => {
     assert.equal(afterReset.settled, true);
     assert.equal(afterReset.timedOut, false);
     assert.ok(afterReset.durationMs >= 45, `Expected full quiet window after resetInflight, got ${afterReset.durationMs}ms`);
+  });
+
+  it('sends Network.disable without detaching debugger on detachTarget, tracks idle detachability, and lets capture-settle re-attach', async () => {
+    const commands: string[] = [];
+    let detachedDebuggerCalls = 0;
+    class FakeDebugger extends EventEmitter {
+      isAttached() { return true; }
+      attach() {}
+      detach() { detachedDebuggerCalls += 1; }
+      async sendCommand(method: string) {
+        commands.push(method);
+        return {};
+      }
+    }
+    class FakeWc extends EventEmitter {
+      debugger = new FakeDebugger();
+      isDestroyed() { return false; }
+      getURL() { return contextUrl; }
+    }
+
+    const wc = new FakeWc();
+    const tracker = new FirstPartyNetworkTracker();
+    await tracker.ensureAttached('t-idle', 'desktop', wc as never, () => contextUrl);
+    assert.equal(tracker.isAttached('t-idle', 'desktop'), true);
+    assert.equal(tracker.listAttachedTargets().length, 1);
+    const attachedAt = tracker.getLastActivityAt('t-idle', 'desktop')!;
+    assert.equal(tracker.isIdleDetachable('t-idle', 'desktop', 90_000, attachedAt + 1_000), false);
+    assert.equal(tracker.isIdleDetachable('t-idle', 'desktop', 90_000, attachedAt + 91_000), true);
+
+    tracker.detachTarget('t-idle', 'desktop');
+    await Promise.resolve();
+    assert.equal(tracker.isAttached('t-idle', 'desktop'), false);
+    assert.equal(detachedDebuggerCalls, 0, 'detachTarget must keep wc.debugger attached for sibling CDP listeners');
+    assert.deepEqual(commands, ['Network.enable', 'Network.disable']);
+
+    let reattachCount = 0;
+    const predicates = createBrowserSettlePredicates(
+      {
+        evalJs: async () => true,
+      },
+      't-idle',
+      'desktop',
+      {
+        networkTracker: {
+          isAttached: (tabId: string, paneId?: 'desktop' | 'mobile') => tracker.isAttached(tabId, paneId),
+          ensureAttached: async (tabId: string, paneId: 'desktop' | 'mobile' = 'desktop') => {
+            reattachCount += 1;
+            await tracker.ensureAttached(tabId, paneId, wc as never, () => contextUrl);
+          },
+          awaitQuiescence: (tabId: string, paneId?: 'desktop' | 'mobile', opts?: { idleWindowMs?: number; maxCeilingMs?: number; requireAttached?: boolean }, signal?: AbortSignal) => tracker.awaitQuiescence(tabId, paneId, opts, signal),
+        },
+      },
+    );
+
+    const idleOk = await predicates.networkIdle!(300);
+    assert.equal(idleOk, true);
+    assert.equal(reattachCount, 1);
+    assert.equal(tracker.isAttached('t-idle', 'desktop'), true);
   });
 });

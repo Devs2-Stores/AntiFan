@@ -1775,6 +1775,7 @@ export class TabDevToolsHost {
       targets.push({ wc, paneId: pane });
     };
     const record = this.ctx.getTabRecord(tabId);
+    if (record?.state.hibernated === true) return targets;
     const first: SplitPaneId = preferredPane ?? (record?.focusedPane === 'mobile' ? 'mobile' : 'desktop');
     push(this.ctx.getTabWebContents(tabId, first), first);
     push(this.ctx.getTabWebContents(tabId, first === 'mobile' ? 'desktop' : 'mobile'), first === 'mobile' ? 'desktop' : 'mobile');
@@ -2922,7 +2923,8 @@ export class TabDevToolsHost {
           return '';
         };
 
-      if (!isForeground && this.ctx.runWithAttachedTabView && targetPaneView) {
+      const paneDetached = Boolean(targetPaneView && this.ctx.isTabViewAttached && !this.ctx.isTabViewAttached(targetPaneView));
+      if ((!isForeground || paneDetached) && this.ctx.runWithAttachedTabView && targetPaneView) {
         return await this.ctx.runWithAttachedTabView(
           targetPaneView,
           async () => {
@@ -4198,7 +4200,8 @@ export class TabDevToolsHost {
           };
         };
 
-        if (!isForeground && this.ctx.runWithAttachedTabView && targetPaneView) {
+        const paneDetached = Boolean(targetPaneView && this.ctx.isTabViewAttached && !this.ctx.isTabViewAttached(targetPaneView));
+        if ((!isForeground || paneDetached) && this.ctx.runWithAttachedTabView && targetPaneView) {
           return await this.ctx.runWithAttachedTabView(
             targetPaneView,
             async () => {

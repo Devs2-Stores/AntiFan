@@ -25,6 +25,7 @@ import {
   type BrowserDiagnosticsAggregate,
   type DiagnosticsMemoryMask,
   type DiagnosticsMemoryProviders,
+  type WebContentsSummary,
 } from '../tools/diagnostics-capabilities';
 import {
   createForMeLockedError,
@@ -100,6 +101,7 @@ export interface ControlPlaneRuntimeOptions {
   wasWokenFromHibernation?: (tabId: string) => boolean;
   clearHibernationWakeFlag?: (tabId: string) => void;
   getBrowserDiagnostics?: () => BrowserDiagnosticsAggregate | null;
+  getAllWebContentsSummary?: () => WebContentsSummary | null;
   browserControlPort?: BrowserControlPort;
   /**
    * Canonical single TerminalManager owned by the composition root (src/main/index.ts).
@@ -263,6 +265,9 @@ export class ControlPlaneRuntime {
     if (options.onOwnerGoneRevoked) {
       this.runs.attachments.setOnOwnerGoneRevoked(options.onOwnerGoneRevoked);
     }
+    this.runs.attachments.onAttachmentDisposed((record) => {
+      this.ledger.evictPartition(record.id);
+    });
     this.files = new WorkspaceFilePort();
     this.personalOwnerLock = options.personalOwnerLock ?? new PersonalOwnerLockService();
     const resolveTabOwnership = options.resolveTabOwnership ?? ((tabId: string): TabOwnershipResolution | undefined => {
@@ -343,6 +348,9 @@ export class ControlPlaneRuntime {
     }
     if (options.getBrowserDiagnostics) {
       diagnosticsProviders.getBrowserDiagnostics = options.getBrowserDiagnostics;
+    }
+    if (options.getAllWebContentsSummary) {
+      diagnosticsProviders.getAllWebContentsSummary = options.getAllWebContentsSummary;
     }
     registerDiagnosticsCapabilities(
       this.capabilities,
@@ -474,6 +482,10 @@ export class ControlPlaneRuntime {
       if (this.ownerLivenessSweepInFlight) return;
       this.ownerLivenessSweepInFlight = true;
       void this.runs.attachments.revokeGoneOwnerAttachments()
+        .then((res) => {
+          for (const id of res.revoked) this.ledger.evictPartition(id);
+          for (const id of res.expired) this.ledger.evictPartition(id);
+        })
         .catch(() => {})
         .finally(() => {
           this.ownerLivenessSweepInFlight = false;

@@ -244,6 +244,7 @@ describe('ProjectWindowShell & NativeTabHost browser width across normal, maximi
       { isOpen: true, width: 380 },
     );
     const manager = createRealShell({ kind: 'unassigned' }, { x: 0, y: 0, width: 1568, height: 960 });
+    project.window.visible = true;
     manager.window.visible = true;
 
     // Docked at full top-bar slot (x: 0, y: 38, width: 1568, height: 922)
@@ -285,6 +286,7 @@ describe('ProjectWindowShell & NativeTabHost browser width across normal, maximi
       { isOpen: true, width: 380 },
     );
     const manager = createRealShell({ kind: 'unassigned' }, { x: 0, y: 0, width: 1568, height: 960 });
+    project.window.visible = true;
     manager.window.visible = true;
     project.shell.setDockLender(() => manager.shell);
 

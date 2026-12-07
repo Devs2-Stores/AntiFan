@@ -838,6 +838,26 @@ export class InvocationLedger {
   }
 
 
+  public evictPartition(attachmentId: string): boolean {
+    if (!attachmentId) return false;
+    for (const claim of this.inFlight.values()) {
+      if (claim.record.attachmentId === attachmentId) {
+        return false;
+      }
+    }
+    let evicted = false;
+    for (const [invocationId, boundAttachmentId] of this.invocationToAttachment.entries()) {
+      if (boundAttachmentId === attachmentId) {
+        this.invocationToAttachment.delete(invocationId);
+        evicted = true;
+      }
+    }
+    if (this.hotPartitions.delete(attachmentId)) evicted = true;
+    if (this.uncompactedFrameCounts.delete(attachmentId)) evicted = true;
+    if (this.persistedFrameCounts.delete(attachmentId)) evicted = true;
+    return evicted;
+  }
+
   public async drain(attachmentId?: string): Promise<void> {
     if (attachmentId) {
       await this.runWithIOLock(attachmentId, async () => {});

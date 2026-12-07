@@ -50,7 +50,7 @@ import {
   type ProjectOpenDialogSpec,
 } from './project/project-open-picker';
 import { NativeTabHost, collectTabSearchInventory, type HostTabProcessMapping, type SavedTabsDocument, activateTabSearchResult, isUnhostedTerminalWindow, purgeSavedTabsFileForProject, readSavedTabsDocument, writeSavedTabsDocument, savedTabsFilePath, type TabSearchInventoryRow, type TabSearchActivationFailure } from './browser/native-tab-host';
-import { getConfiguredPartitionNames } from './browser/browser-session-partition';
+import { getConfiguredPartitionNames, trimOversizedNonPersonalHttpCaches } from './browser/browser-session-partition';
 import { PROJECT_WINDOWS_SAVED_TABS_VERSION, backupSavedTabsBeforeMigration, migrateSavedTabsToProjectWindows } from './browser/saved-tabs-migration';
 import { isQuitRequestArgv, quitIdleMinutes, quitRequestMode, singleInstanceLockExitCode } from './browser/single-instance-lock';
 import { idleThresholdMs } from './run/idle-attachment-release';
@@ -130,7 +130,7 @@ import {
   resolveTabDisplayHintFromHost,
   resolveTabOwnershipFromHost,
 } from './security/personal-owner-lock';
-import type { DiagnosticsMemoryMask } from './tools/diagnostics-capabilities';
+import type { DiagnosticsMemoryMask, WebContentsSummary } from './tools/diagnostics-capabilities';
 import {
   validateControlPlaneId,
   makeControlPlaneId,
@@ -394,7 +394,7 @@ app.commandLine.appendSwitch('process-per-site');
 app.commandLine.appendSwitch('disk-cache-size', String(DISK_CACHE_BYTES)); // 128 MB
 app.commandLine.appendSwitch('media-cache-size', String(MEDIA_CACHE_BYTES));  // 64 MB
 app.commandLine.appendSwitch('disable-gpu-memory-buffer-video-frames');
-app.commandLine.appendSwitch('enable-features', 'PasswordManager,Autofill,SmoothScrolling,ParallelDownloading,BackForwardCache,AsyncImageDecoding');
+app.commandLine.appendSwitch('enable-features', 'PasswordManager,Autofill,SmoothScrolling,ParallelDownloading,AsyncImageDecoding');
 export function appendChromiumDisableFeatures(
   commandLine: {
     appendSwitch(theSwitch: string, value?: string): void;
@@ -1276,10 +1276,11 @@ function collectPersonalOwnerMemoryMask(): DiagnosticsMemoryMask {
   for (const host of tabAuthorities.hosts()) {
     const hostIsPersonal = host.isPersonalOwnerHost();
     for (const tab of host.getTabList()) {
+      if (tab.hibernated === true) continue;
       const tabIsPersonal = hostIsPersonal || host.isPersonalOwnerTab(tab.id);
       const target = tabIsPersonal ? forMeTabPids : nonForMeTabPids;
       for (const pane of ['desktop', 'mobile'] as const) {
-        recordWcPid(host.getTabWebContents(tab.id, pane), target);
+        recordWcPid(host.peekTabWebContents(tab.id, pane), target);
       }
     }
   }
@@ -1424,6 +1425,69 @@ recordBenchmark({ surface: 'startup', name: 'bootstrap' });
  * process. The app views are therefore named by file and joined when they share a
  * process, rather than being resolved to one arbitrary winner.
  */
+function collectWebContentsSummaryByRole(): WebContentsSummary {
+  const desktopTabIds = new Set<number>();
+  const mobileTabIds = new Set<number>();
+  const toolbarIds = new Set<number>();
+  const terminalIds = new Set<number>();
+  const overlayIds = new Set<number>();
+  const windowIds = new Set<number>();
+
+  for (const host of tabAuthorities.hosts()) {
+    if (typeof host.collectLiveWebContentsRoleIds !== 'function') continue;
+    const roleIds = host.collectLiveWebContentsRoleIds();
+    for (const id of roleIds.desktopTabIds) desktopTabIds.add(id);
+    for (const id of roleIds.mobileTabIds) mobileTabIds.add(id);
+    for (const id of roleIds.chromeByRole.toolbar) toolbarIds.add(id);
+    for (const id of roleIds.chromeByRole.sidebar) terminalIds.add(id);
+    for (const id of roleIds.chromeByRole.frameBackdrop) overlayIds.add(id);
+    for (const id of roleIds.chromeByRole.window) windowIds.add(id);
+  }
+  for (const shell of liveProjectShells()) {
+    const safeAdd = (set: Set<number>, wc: Electron.WebContents | null | undefined): void => {
+      try {
+        if (wc && !wc.isDestroyed()) set.add(wc.id);
+      } catch {}
+    };
+    safeAdd(toolbarIds, shell.toolbarView?.webContents);
+    safeAdd(terminalIds, shell.sidebarView?.webContents);
+    safeAdd(overlayIds, shell.frameBackdropView?.webContents);
+    safeAdd(windowIds, shell.window?.webContents);
+  }
+
+  const byType: Record<string, number> = {};
+  const byRole: Record<string, number> = {
+    'tab-desktop': 0,
+    'tab-mobile': 0,
+    toolbar: 0,
+    overlay: 0,
+    terminal: 0,
+    window: 0,
+    other: 0,
+  };
+  let total = 0;
+  for (const wc of webContents.getAllWebContents()) {
+    if (!wc || wc.isDestroyed()) continue;
+    total += 1;
+    let kind = 'unknown';
+    try {
+      if (typeof wc.getType === 'function') kind = wc.getType() || 'unknown';
+    } catch {}
+    byType[kind] = (byType[kind] ?? 0) + 1;
+
+    const id = wc.id;
+    let role = 'other';
+    if (desktopTabIds.has(id)) role = 'tab-desktop';
+    else if (mobileTabIds.has(id)) role = 'tab-mobile';
+    else if (toolbarIds.has(id)) role = 'toolbar';
+    else if (terminalIds.has(id)) role = 'terminal';
+    else if (overlayIds.has(id)) role = 'overlay';
+    else if (windowIds.has(id)) role = 'window';
+    byRole[role] = (byRole[role] ?? 0) + 1;
+  }
+  return { total, byType, byRole };
+}
+
 function describeLiveWebContentsRoles(): Map<number, { role: string; url: string }> {
   const collected = new Map<number, { roles: string[]; url: string }>();
   // Every project shell's chrome is a 'window' role. With several windows live the
@@ -1455,8 +1519,9 @@ function describeLiveWebContentsRoles(): Map<number, { role: string; url: string
   };
   for (const host of tabAuthorities.hosts()) {
     for (const tab of host.getTabList()) {
+      if (tab.hibernated === true) continue;
       for (const pane of ['desktop', 'mobile'] as const) {
-        const wc = host.getTabWebContents(tab.id, pane);
+        const wc = host.peekTabWebContents(tab.id, pane);
         if (!wc || wc.isDestroyed()) continue;
         push(wc, `tab:${tab.id.slice(0, 8)}${pane === 'mobile' ? ':mobile' : ''}`);
       }
@@ -4803,6 +4868,7 @@ async function createWindow(): Promise<void> {
     projects: projectRegistry,
     personalOwnerLock: ownerLock,
     getPersonalOwnerMemoryMask: () => collectPersonalOwnerMemoryMask(),
+    getAllWebContentsSummary: () => collectWebContentsSummaryByRole(),
     resolveTabOwnership: (tabId) => {
       const host = tabAuthorities.hostForTab(tabId);
       return resolveTabOwnershipFromHost(tabId, host, {
@@ -4921,6 +4987,7 @@ async function createWindow(): Promise<void> {
         maxEntriesPerTab: 0,
         attachedTargetCount: 0,
         inflightRequestCount: 0,
+        estimatedBytes: 0,
       };
       const tabProcesses: HostTabProcessMapping[] = [];
       const activePartitions = new Set<string>();
@@ -4942,6 +5009,7 @@ async function createWindow(): Promise<void> {
         networkBuffer.maxEntriesPerTab = Math.max(networkBuffer.maxEntriesPerTab, snap.networkBuffer.maxEntriesPerTab);
         networkBuffer.attachedTargetCount += snap.networkBuffer.attachedTargetCount;
         networkBuffer.inflightRequestCount += snap.networkBuffer.inflightRequestCount;
+        networkBuffer.estimatedBytes += snap.networkBuffer.estimatedBytes ?? 0;
         if (!hostIsPersonal) {
           for (const tp of snap.tabProcesses) {
             if (!isPersonalOwnerProjectId(tp.projectId) && !h.isPersonalOwnerTab(tp.tabId)) {
@@ -5036,6 +5104,11 @@ async function createWindow(): Promise<void> {
   controlPlane.startOwnerLivenessSweep(60_000);
   startLifecycleHeartbeat();
   startHotProcessReporting();
+  if (httpCacheTrimTimer) clearInterval(httpCacheTrimTimer);
+  httpCacheTrimTimer = setInterval(() => {
+    void trimOversizedNonPersonalHttpCaches().catch(() => {});
+  }, 15 * 60_000);
+  httpCacheTrimTimer.unref?.();
   startCommitPressureAlarm();
   const softPhysicalHeadroomAlarmed = createSoftPhysicalHeadroomAlarm();
   startUrgentDiscard({
@@ -5250,6 +5323,12 @@ async function createWindow(): Promise<void> {
     evalJsInFrame: (expression, frameUrl, tabId, paneId, userGesture, timeoutMs) => hostForTabOrBootstrap(tabId).evalJsInFrame(expression, frameUrl, tabId, paneId, userGesture, timeoutMs),
     getNetworkTracker: () => ({
       isAttached: (tabId, paneId) => hostForTabOrBootstrap(tabId).getNetworkTracker().isAttached(tabId, paneId),
+      ensureAttached: async (tabId, paneId) => {
+        const host = hostForTabOrBootstrap(tabId);
+        const wc = host.getTabWebContents(tabId, paneId as 'desktop' | 'mobile' | undefined);
+        if (!wc || wc.isDestroyed()) return;
+        await host.getNetworkTracker().ensureAttached(tabId, (paneId as 'desktop' | 'mobile' | undefined) ?? 'desktop', wc, () => wc.getURL());
+      },
       awaitQuiescence: (tabId, paneId, options, signal) => hostForTabOrBootstrap(tabId).getNetworkTracker().awaitQuiescence(tabId, paneId, options, signal),
       getInflightSnapshot: (tabId, paneId) => hostForTabOrBootstrap(tabId).getNetworkTracker().getInflightSnapshot?.(tabId, paneId) ?? [],
     }),
@@ -5872,6 +5951,7 @@ const DISK_ALARM_WALK_MAX_MS = 4_000;
 
 let stopDiskPressureWatch: (() => void) | null = null;
 let deferredHousekeepingTimer: NodeJS.Timeout | null = null;
+let httpCacheTrimTimer: NodeJS.Timeout | null = null;
 /**
  * Warns while the owner can still act when a volume the app, the workspace, the temp dir or the
  * system pagefile live on is nearly full. Nothing is deleted: the stores listed hold QA evidence,
@@ -5969,6 +6049,10 @@ function shutdown(): Promise<void> {
       if (deferredHousekeepingTimer) {
         clearTimeout(deferredHousekeepingTimer);
         deferredHousekeepingTimer = null;
+      }
+      if (httpCacheTrimTimer) {
+        clearInterval(httpCacheTrimTimer);
+        httpCacheTrimTimer = null;
       }
       controlPlane?.stopOwnerLivenessSweep();
       controlPlane?.artifacts.dispose();

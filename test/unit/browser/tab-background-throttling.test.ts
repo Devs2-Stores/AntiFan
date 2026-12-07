@@ -606,6 +606,39 @@ describe('NativeTabHost hidden agent tab throttling & scoped frame unthrottling'
     });
     assert.strictEqual(splitBg.desktop.isThrottled(), true, 'tab that became hidden during capture is throttled on exit');
   });
+
+  it('throttles active views when host is hidden unless held, and detaches cleanly on hide/minimize', () => {
+    assert.strictEqual(shouldThrottleTabView({ isActiveTab: true, hasFrameHold: false, isHostHidden: true }), true);
+    assert.strictEqual(shouldThrottleTabView({ isActiveTab: true, hasFrameHold: true, isHostHidden: true }), false);
+
+    const { host, handles, children } = createHarness(
+      [
+        { id: 'tab-active', aiState: 'idle', initialThrottled: false },
+        { id: 'tab-held', aiState: 'agent_working', initialThrottled: false },
+      ],
+      'tab-active',
+    );
+    const active = handles.get('tab-active')!;
+    const held = handles.get('tab-held')!;
+    children.push(held.desktop.view);
+    const releaseHold = (host as unknown as { getFrameUnthrottleTracker: () => FrameUnthrottleTracker<object> }).getFrameUnthrottleTracker().acquire(held.desktop.view);
+
+    host.noteWindowHidden();
+    assert.strictEqual(children.includes(active.desktop.view), false, 'active pane is detached while window is hidden');
+    assert.strictEqual(active.desktop.isThrottled(), true);
+    const lastEvent = active.desktop.history[active.desktop.history.length - 1];
+    assert.strictEqual(lastEvent?.allowed, true);
+    assert.strictEqual(lastEvent?.attached, 'main-window', 'throttling runs before detaching from contentView');
+    assert.strictEqual(children.includes(held.desktop.view), true, 'held frame view stays attached while capture holds it');
+
+    releaseHold();
+    (host as unknown as { updateLayout: () => void }).updateLayout = () => {
+      if (!children.includes(active.desktop.view)) children.push(active.desktop.view);
+    };
+    host.noteWindowFocused();
+    assert.strictEqual(children.includes(active.desktop.view), true, 'active pane re-attaches cleanly when window regains focus');
+    assert.strictEqual(active.desktop.isThrottled(), false);
+  });
 });
 
 after(async () => {
