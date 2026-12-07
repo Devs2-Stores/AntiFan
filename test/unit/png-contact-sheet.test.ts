@@ -215,7 +215,9 @@ describe('png-contact-sheet optimized decode/encode & CRC32', () => {
       lastTick = now;
     }, 20);
 
-    const startedAt = performance.now();
+    // CPU time, not wall-clock: under a parallel suite the scheduler can delay this process by many seconds
+    // while the work itself (main thread plus the zlib libuv threadpool) stays well under a second.
+    const startCpu = process.cpuUsage();
     let finalized: Awaited<ReturnType<typeof finalizeFullPageTiles>>;
     let sheet: Awaited<ReturnType<typeof composeContactSheetFromPngs>>;
     try {
@@ -224,7 +226,8 @@ describe('png-contact-sheet optimized decode/encode & CRC32', () => {
     } finally {
       clearInterval(lagProbe);
     }
-    const elapsedMs = performance.now() - startedAt;
+    const cpuDelta = process.cpuUsage(startCpu);
+    const cpuMs = (cpuDelta.user + cpuDelta.system) / 1000;
 
     assert.ok(finalized);
     assert.equal(finalized.format, 'png');
@@ -243,7 +246,8 @@ describe('png-contact-sheet optimized decode/encode & CRC32', () => {
     assert.ok(sheet);
     assertValidPngStructureAndCrc(sheet.png, decodePng(sheet.png)!.width, decodePng(sheet.png)!.height);
 
-    assert.ok(elapsedMs < 5_000, `Expected fast multi-tile stitch + contact sheet (<5000ms), got ${elapsedMs.toFixed(1)}ms`);
+    assert.ok(cpuMs > 0, `Expected the stitch + contact sheet to register real CPU time, got ${cpuMs.toFixed(1)}ms`);
+    assert.ok(cpuMs < 5_000, `Expected fast multi-tile stitch + contact sheet (<5000ms CPU), got ${cpuMs.toFixed(1)}ms`);
     assert.ok(maxLagMs < 500, `Expected event-loop tick lag <500ms (well below 5s heartbeat), got ${maxLagMs.toFixed(1)}ms`);
   });
 });
