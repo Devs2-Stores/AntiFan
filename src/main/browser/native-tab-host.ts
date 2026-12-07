@@ -61,7 +61,11 @@ import type { ControlPlaneResourceStats, ControlPlaneRuntime } from '../control-
 import type { BrowserTarget } from '../../shared/control-plane-contracts';
 import type { WorkflowDefinition } from '../workflow/workflow-schema';
 import type { CliSessionResult } from '../run/run-service';
-import { ChromeProfileSyncManager, extensionCookieImportSetDetails, type ChromeProfileInfo } from './chrome-profile-sync';
+import {
+  ChromeProfileSyncManager,
+  DEFAULT_PERSISTENT_SESSION_COOKIE_TTL_SECONDS,
+  type ChromeProfileInfo,
+} from './chrome-profile-sync';
 import { buildCookieSetDetails, runCapsuleToProfileMigration, type CapsuleMigrationCookie, type CapsuleMigrationDeps } from './capsule-partition-migration';
 import { LocalSessionVault, isTrustedSessionVaultSender } from './local-session-vault';
 import { LocalCredentialVault, resolveSenderFrameOrigin } from './local-credential-vault';
@@ -1421,6 +1425,105 @@ export const RELOAD_SETTLE_IDLE_MS = 150;
 
 let nextHibernationSweepStaggerSeq = 0;
 
+const PRIORITY_PERSONAL_AUTH_COOKIE_DOMAINS = [
+  'google.com',
+  'youtube.com',
+  'facebook.com',
+  'messenger.com',
+  'instagram.com',
+  'tiktok.com',
+  'zalo.me',
+  'github.com',
+  'cloudflare.com',
+  'haravan.com',
+  'myharavan.com',
+  'shopify.com',
+] as const;
+
+const PRIORITY_PERSONAL_AUTH_COOKIE_NAMES = new Set([
+  'SID', 'HSID', 'SSID', 'APISID', 'SAPISID', 'LOGIN_INFO',
+  'OSID', 'GMAIL_AT', 'LSID', 'ACCOUNT_CHOOSER', 'COMPASS',
+  'c_user', 'xs', 'datr', 'sb', 'fr', 'i_user',
+]);
+
+export function isPriorityPersonalAuthCookie(cookie: { domain?: string; name?: string }): boolean {
+  const name = typeof cookie?.name === 'string' ? cookie.name : '';
+  if (
+    PRIORITY_PERSONAL_AUTH_COOKIE_NAMES.has(name) ||
+    name.startsWith('__Secure-1P') ||
+    name.startsWith('__Secure-3P') ||
+    name.startsWith('__Host-')
+  ) {
+    return true;
+  }
+  const rawDomain = typeof cookie?.domain === 'string' ? cookie.domain.trim().toLowerCase().replace(/^\./, '') : '';
+  if (!rawDomain) return false;
+  return PRIORITY_PERSONAL_AUTH_COOKIE_DOMAINS.some(
+    (d) => rawDomain === d || rawDomain.endsWith(`.${d}`),
+  );
+}
+
+/**
+ * Converts an Electron.Cookie read from a profile jar into a valid cookies.set() payload for
+ * one-way seeding into `persist:for-me-owner*`, preserving hostOnly/domain semantics, __Host-
+ * constraints, secure/sameSite validity, and assigning durable 30-day TTL to session cookies so
+ * personal logins (Facebook, Gmail, YouTube) survive restarts.
+ */
+export function buildPersonalOwnerCookieSetDetails(
+  cookie: Partial<Electron.Cookie>,
+  options?: { persistSessionCookies?: boolean; sessionTtlSeconds?: number },
+): Electron.CookiesSetDetails | null {
+  if (!cookie || typeof cookie.name !== 'string' || !cookie.name) return null;
+  if (cookie.value === undefined || cookie.value === null) return null;
+  const rawDomain = typeof cookie.domain === 'string' ? cookie.domain.trim() : '';
+  if (!rawDomain) return null;
+  const hostNoDot = rawDomain.replace(/^\./, '');
+  if (!hostNoDot) return null;
+
+  const isHostPrefix = cookie.name.startsWith('__Host-');
+  const isSecurePrefix = cookie.name.startsWith('__Secure-');
+  const secure = Boolean(cookie.secure) || isHostPrefix || isSecurePrefix;
+  const cookiePath = isHostPrefix ? '/' : (typeof cookie.path === 'string' && cookie.path ? cookie.path : '/');
+  const cookieUrl = `${secure ? 'https://' : 'http://'}${hostNoDot}${cookiePath}`;
+
+  let sameSite: 'unspecified' | 'no_restriction' | 'lax' | 'strict' = 'unspecified';
+  if (cookie.sameSite === 'lax') sameSite = 'lax';
+  else if (cookie.sameSite === 'strict') sameSite = 'strict';
+  else if (cookie.sameSite === 'no_restriction') sameSite = secure ? 'no_restriction' : 'unspecified';
+
+  const details: Electron.CookiesSetDetails = {
+    url: cookieUrl,
+    name: cookie.name,
+    value: String(cookie.value),
+    path: cookiePath,
+    secure,
+    httpOnly: Boolean(cookie.httpOnly),
+    sameSite,
+  };
+
+  if (cookie.hostOnly !== true && !isHostPrefix && rawDomain.startsWith('.')) {
+    details.domain = rawDomain;
+  }
+
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  if (typeof cookie.expirationDate === 'number' && Number.isFinite(cookie.expirationDate) && cookie.expirationDate > 0) {
+    const unixSeconds = Math.floor(cookie.expirationDate);
+    if (unixSeconds <= nowSeconds) {
+      return null;
+    }
+    details.expirationDate = unixSeconds;
+  } else if (options?.persistSessionCookies !== false) {
+    const ttl = options?.sessionTtlSeconds ?? DEFAULT_PERSISTENT_SESSION_COOKIE_TTL_SECONDS;
+    details.expirationDate = nowSeconds + ttl;
+  }
+
+  return details;
+}
+
+function personalCookieDedupKey(c: { domain?: string; path?: string; name?: string }): string {
+  return `${(c.domain || '').toLowerCase()}|${c.path || '/'}|${c.name || ''}`;
+}
+
 export class NativeTabHost extends EventEmitter {
   /**
    * The window this host presents in. The shell owns the BrowserWindow and the
@@ -2631,19 +2734,10 @@ export class NativeTabHost extends EventEmitter {
         seededSet.add(targetPartition);
         return { seededCount: 0, alreadyHadCookies: false, sourcePartition, targetPartition };
       }
-      if (!options?.force) {
-        const existingCookies = await targetSession.cookies.get({}).catch(() => [] as Electron.Cookie[]);
-        if (existingCookies.length > 0) {
-          seededSet.add(targetPartition);
-          if (Array.isArray(this.bookmarks) && this.bookmarks.length === 0) {
-            const bm = ChromeProfileSyncManager.getInstance().getChromeBookmarks(resolvedProfileId);
-            if (bm.length > 0) {
-              this.bookmarks = bm.map((b) => ({ id: b.url, title: b.title, url: b.url, createdAt: Date.now() }));
-            }
-          }
-          return { seededCount: 0, alreadyHadCookies: true, sourcePartition, targetPartition };
-        }
-      }
+      const existingCookies = await targetSession.cookies.get({}).catch(() => [] as Electron.Cookie[]);
+      const existingKeys = new Set<string>(existingCookies.map(personalCookieDedupKey));
+      const shouldReplaceAll = options?.force === true || existingCookies.length === 0;
+
       let sourceSession = options?.sourceSessionOverride;
       if (!sourceSession) {
         const userDataDir = typeof app?.getPath === 'function' ? app.getPath('userData') : '';
@@ -2652,36 +2746,62 @@ export class NativeTabHost extends EventEmitter {
           : '';
         if (!sourceDir || !fs.existsSync(sourceDir)) {
           seededSet.add(targetPartition);
-          return { seededCount: 0, alreadyHadCookies: false, sourcePartition, targetPartition };
+          if (Array.isArray(this.bookmarks) && this.bookmarks.length === 0) {
+            const bm = ChromeProfileSyncManager.getInstance().getChromeBookmarks(resolvedProfileId);
+            if (bm.length > 0) {
+              this.bookmarks = bm.map((b) => ({ id: b.url, title: b.title, url: b.url, createdAt: Date.now() }));
+            }
+          }
+          return { seededCount: 0, alreadyHadCookies: existingCookies.length > 0, sourcePartition, targetPartition };
         }
         sourceSession = typeof session?.fromPartition === 'function' ? session.fromPartition(sourcePartition) : undefined;
       }
       if (!sourceSession?.cookies?.get) {
         seededSet.add(targetPartition);
-        return { seededCount: 0, alreadyHadCookies: false, sourcePartition, targetPartition };
+        return { seededCount: 0, alreadyHadCookies: existingCookies.length > 0, sourcePartition, targetPartition };
       }
+
       const sourceCookies = await sourceSession.cookies.get({}).catch(() => [] as Electron.Cookie[]);
-      let seededCount = 0;
-      for (const cookie of sourceCookies) {
-        const details = extensionCookieImportSetDetails(
-          {
-            name: cookie.name,
-            value: cookie.value,
-            domain: cookie.domain,
-            path: cookie.path,
-            secure: cookie.secure,
-            httpOnly: cookie.httpOnly,
-            sameSite: cookie.sameSite,
-            expirationDate: cookie.expirationDate,
-          },
-          { persistSessionCookies: false },
-        );
+      const candidates = shouldReplaceAll
+        ? sourceCookies
+        : sourceCookies.filter((c) => !existingKeys.has(personalCookieDedupKey(c)));
+
+      const regularDetails: Electron.CookiesSetDetails[] = [];
+      const priorityDetails: Electron.CookiesSetDetails[] = [];
+      for (const cookie of candidates) {
+        const details = buildPersonalOwnerCookieSetDetails(cookie, { persistSessionCookies: true });
         if (!details) continue;
-        try {
-          await targetSession.cookies.set(details);
-          seededCount += 1;
-        } catch {}
+        if (isPriorityPersonalAuthCookie(cookie)) {
+          priorityDetails.push(details);
+        } else {
+          regularDetails.push(details);
+        }
       }
+
+      const writeBatch = async (batch: Electron.CookiesSetDetails[], concurrency: number): Promise<number> => {
+        let count = 0;
+        for (let i = 0; i < batch.length; i += concurrency) {
+          const slice = batch.slice(i, i + concurrency);
+          const results = await Promise.all(
+            slice.map(async (details) => {
+              try {
+                await targetSession.cookies.set(details);
+                return 1;
+              } catch {
+                return 0;
+              }
+            }),
+          );
+          for (const r of results) count += r;
+        }
+        return count;
+      };
+
+      let seededCount = 0;
+      seededCount += await writeBatch(regularDetails, 24);
+      // Write Facebook/Gmail/YouTube auth cookies last so they sit newest on Chromium's LRU.
+      seededCount += await writeBatch(priorityDetails, 16);
+
       if (seededCount > 0) {
         await targetSession.cookies.flushStore?.().catch(() => {});
       }
@@ -2692,7 +2812,12 @@ export class NativeTabHost extends EventEmitter {
         }
       }
       seededSet.add(targetPartition);
-      return { seededCount, alreadyHadCookies: false, sourcePartition, targetPartition };
+      return {
+        seededCount,
+        alreadyHadCookies: !shouldReplaceAll && existingCookies.length > 0 && seededCount === 0,
+        sourcePartition,
+        targetPartition,
+      };
     })();
 
     if (!options?.force) {
@@ -2740,9 +2865,15 @@ export class NativeTabHost extends EventEmitter {
       targetSessionOverride: targetSession,
     });
 
+    let targetCookiesAfterSeed = 0;
+    try {
+      const liveCookies = targetSession?.cookies?.get ? await targetSession.cookies.get({}) : [];
+      targetCookiesAfterSeed = liveCookies.length;
+    } catch {}
+
     const manager = ChromeProfileSyncManager.getInstance();
     let syncRes: { success: boolean; cookiesCount: number; bookmarksCount: number; hasLiveCookies?: boolean; message?: string } | null = null;
-    if (options?.syncFromChrome !== false) {
+    if (options?.syncFromChrome !== false && seeded.seededCount === 0 && targetCookiesAfterSeed === 0) {
       syncRes = await manager.syncProfile(resolvedProfileId, targetSession, {
         allowPersonalOwnerTarget: true,
         preserveGlobalActiveProfile: true,
@@ -12225,13 +12356,28 @@ export class NativeTabHost extends EventEmitter {
         this.fetchAndLoadPageSource(tab.mobileView.webContents, sourceTargetUrl, tab.state);
       }
     } else {
-      if (tab.state.splitMode && tab.mobileView && !tab.mobileView.webContents.isDestroyed()) {
-        const authorityPane = tab.focusedPane || tab.state.splitFocusedPane || 'desktop';
-        this.splitCoordinator.startTransaction(tabId, authorityPane, cleanUrl);
-        const authorityView = authorityPane === 'mobile' ? tab.mobileView : tab.view;
-        authorityView?.webContents.loadURL(cleanUrl).catch(() => {});
+      const loadTargetUrl = (): void => {
+        if (this.isDisposed) return;
+        const currentTab = this.tabs.get(tabId);
+        if (!currentTab) return;
+        if (currentTab.state.splitMode && currentTab.mobileView && !currentTab.mobileView.webContents.isDestroyed()) {
+          const authorityPane = currentTab.focusedPane || currentTab.state.splitFocusedPane || 'desktop';
+          this.splitCoordinator.startTransaction(tabId, authorityPane, cleanUrl);
+          const authorityView = authorityPane === 'mobile' ? currentTab.mobileView : currentTab.view;
+          const targetWc = authorityView?.webContents;
+          if (targetWc && !targetWc.isDestroyed()) targetWc.loadURL(cleanUrl).catch(() => {});
+        } else {
+          const targetWc = currentTab.view?.webContents;
+          if (targetWc && !targetWc.isDestroyed()) targetWc.loadURL(cleanUrl).catch(() => {});
+        }
+      };
+      const pendingSeed = this.isPersonalOwnerHost()
+        ? this.getPersonalSeedInFlightMap().get(tab.state.partition || this.getPersonalOwnerPartition())
+        : undefined;
+      if (pendingSeed) {
+        void pendingSeed.finally(loadTargetUrl);
       } else {
-        tab.view?.webContents.loadURL(cleanUrl).catch(() => {});
+        loadTargetUrl();
       }
     }
     return true;

@@ -185,18 +185,20 @@ export function configureBrowserSessionPartition(
     // disposable by definition and the default session is Electron-managed.
     if (partition.startsWith('persist:')) {
       armCookieDurability(sess);
-      // Owner personal partition ("For Me") keeps crash-durable cookies for personal logins,
-      // but is strictly excluded from bot cookie eviction/Google Auth/storefront/pressure telemetry.
+      // Owner personal partition ("For Me") keeps crash-durable cookies AND quiet Google/pressure
+      // eviction protection (no-op sinks so zero private domain/cookie telemetry reaches main.log).
       if (!isPersonalOwnerPartition(partition)) {
         armCookieEvictionLog(sess, partition, (batch) => recordLifecycleEvent('cookies.evicted', { ...batch }));
         armGoogleAuthCookieLog(sess, partition, (record) => recordLifecycleEvent('cookies.googleAuth', { ...record }));
         armStorefrontPasswordCookieGuard(sess, partition, (record) => recordLifecycleEvent('cookies.storefrontGuard', { ...record }));
         armGoogleAuthCookieGuard(sess, partition, (record) => recordLifecycleEvent('cookies.googleAuthGuard', { ...record }));
-        // A named jar holds one account's handful of cookies; only the shared profile and capsule
-        // jars grow toward Chromium's per-store cap.
         if (!isCookieJarPartition(partition)) {
           armCookieJarPressureGuard(sess, partition, (record) => recordLifecycleEvent('cookie-jar.pressure', { ...record }));
         }
+      } else {
+        const silentSink = (): void => {};
+        armGoogleAuthCookieGuard(sess, partition, silentSink);
+        armCookieJarPressureGuard(sess, partition, silentSink);
       }
     }
   }

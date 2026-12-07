@@ -594,7 +594,8 @@ export class ChromeProfileSyncManager {
   private async hydrateCookiesViaOwnedChrome(
     profileId: string,
     profilePath: string,
-    targetSession: Electron.Session
+    targetSession: Electron.Session,
+    options?: { allowPersonalOwnerTarget?: boolean },
   ): Promise<{ count: number; message: string }> {
     if (await this.isChromeRunning()) {
       return { count: 0, message: 'Chrome đang chạy — app không đụng profile đang mở. Hãy đóng hẳn Chrome rồi đồng bộ lại.' };
@@ -642,7 +643,9 @@ export class ChromeProfileSyncManager {
       if (!reachable) {
         return { count: 0, message: 'Chrome headless CDP không phản hồi (hết thời gian chờ).' };
       }
-      const res = await LocalSessionVault.getInstance().importFromLiveChromeCDP(targetSession, port, tempDir);
+      const res = await LocalSessionVault.getInstance().importFromLiveChromeCDP(targetSession, port, tempDir, {
+        allowPersonalOwnerTarget: options?.allowPersonalOwnerTarget,
+      });
       if (!res.success) {
         // A zero-cookie answer is the signature of a profile that cannot be read
         // from outside the browser, not of a failed transfer: a real Chrome
@@ -735,7 +738,9 @@ export class ChromeProfileSyncManager {
     let cdpNote = '';
     if (targetSession && targetSession.cookies) {
       try {
-        const cdp = await this.hydrateCookiesViaOwnedChrome(profileId, profilePath, targetSession);
+        const cdp = await this.hydrateCookiesViaOwnedChrome(profileId, profilePath, targetSession, {
+          allowPersonalOwnerTarget: options?.allowPersonalOwnerTarget,
+        });
         if (cdp.count > 0) {
           try {
             const liveCookies = await targetSession.cookies.get({});

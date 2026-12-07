@@ -8,7 +8,11 @@ import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { WebSocket } from 'ws';
 import { BridgeServer } from '../../src/main/bridge/bridge-server';
-import type { NativeTabHost } from '../../src/main/browser/native-tab-host';
+import {
+  buildPersonalOwnerCookieSetDetails,
+  isPriorityPersonalAuthCookie,
+  type NativeTabHost,
+} from '../../src/main/browser/native-tab-host';
 import { StorageLocations } from '../../src/main/config/storage-locations';
 import { WorkspaceCapsuleManager } from '../../src/main/project/workspace-capsule';
 import { ProjectRegistry } from '../../src/main/project/project-registry';
@@ -1086,5 +1090,112 @@ describe('AntiFan "For Me" personal owner lock (Pha 1)', () => {
     } finally {
       lock.dispose();
     }
+  });
+
+  it('11. preserves Facebook/Gmail/YouTube auth cookie semantics and gates one-way LocalSessionVault import', async () => {
+    const fbCookie = buildPersonalOwnerCookieSetDetails({
+      name: 'c_user',
+      value: '100012345',
+      domain: '.facebook.com',
+      hostOnly: false,
+      path: '/',
+      secure: true,
+      httpOnly: false,
+      sameSite: 'no_restriction',
+      expirationDate: Math.floor(Date.now() / 1000) + 86_400,
+    });
+    assert.ok(fbCookie);
+    assert.equal(fbCookie.url, 'https://facebook.com/');
+    assert.equal(fbCookie.domain, '.facebook.com');
+    assert.equal(fbCookie.sameSite, 'no_restriction');
+    assert.equal(isPriorityPersonalAuthCookie({ domain: '.facebook.com', name: 'c_user' }), true);
+
+    const hostPrefixCookie = buildPersonalOwnerCookieSetDetails({
+      name: '__Host-GAPS',
+      value: 'gap-val',
+      domain: '.accounts.google.com',
+      hostOnly: true,
+      path: '/ServiceLogin',
+      secure: false,
+      httpOnly: true,
+      sameSite: 'lax',
+    });
+    assert.ok(hostPrefixCookie);
+    assert.equal(hostPrefixCookie.url, 'https://accounts.google.com/');
+    assert.equal(hostPrefixCookie.domain, undefined, '__Host- and hostOnly cookies must never emit Domain');
+    assert.equal(hostPrefixCookie.path, '/', '__Host- cookies must normalize path to /');
+    assert.equal(hostPrefixCookie.secure, true);
+    assert.ok(typeof hostPrefixCookie.expirationDate === 'number' && hostPrefixCookie.expirationDate > Math.floor(Date.now() / 1000) + 29 * 86_400);
+    assert.equal(isPriorityPersonalAuthCookie({ domain: 'accounts.google.com', name: '__Host-GAPS' }), true);
+
+    const gmailSessionCookie = buildPersonalOwnerCookieSetDetails({
+      name: 'GMAIL_AT',
+      value: 'at-session-val',
+      domain: 'mail.google.com',
+      hostOnly: true,
+      path: '/mail',
+      secure: true,
+      httpOnly: true,
+      sameSite: 'lax',
+    });
+    assert.ok(gmailSessionCookie);
+    assert.equal(gmailSessionCookie.domain, undefined);
+    assert.ok(
+      typeof gmailSessionCookie.expirationDate === 'number' && gmailSessionCookie.expirationDate > Math.floor(Date.now() / 1000) + 29 * 86_400,
+      'Session cookies (like GMAIL_AT) seeded into For Me must receive durable TTL',
+    );
+    assert.equal(isPriorityPersonalAuthCookie({ domain: 'mail.google.com', name: 'GMAIL_AT' }), true);
+
+    const insecureNone = buildPersonalOwnerCookieSetDetails({
+      name: 'misc',
+      value: '1',
+      domain: '.youtube.com',
+      secure: false,
+      sameSite: 'no_restriction',
+    });
+    assert.equal(insecureNone?.sameSite, 'unspecified');
+    assert.equal(isPriorityPersonalAuthCookie({ domain: '.youtube.com', name: 'LOGIN_INFO' }), true);
+
+    const expired = buildPersonalOwnerCookieSetDetails({
+      name: 'SID',
+      value: 'old',
+      domain: '.google.com',
+      expirationDate: 1_000,
+    });
+    assert.equal(expired, null);
+
+    let setCalls = 0;
+    const fakePersonalTarget = {
+      getStoragePath: () => path.join(tempRoot, 'Electron', 'Partitions', 'for-me-owner-profile-2'),
+      cookies: {
+        get: async () => [],
+        set: async () => { setCalls += 1; },
+        flushStore: async () => {},
+      },
+    } as unknown as Electron.Session;
+
+    const samplePayload = [
+      { name: 'c_user', value: '123', domain: '.facebook.com', path: '/', secure: true },
+    ];
+    const blockedImport = await LocalSessionVault.getInstance().importVaultFromJson(fakePersonalTarget, samplePayload);
+    assert.equal(blockedImport.success, false);
+    assert.match(blockedImport.error ?? '', /FOR_ME_LOCKED/);
+    assert.equal(setCalls, 0);
+
+    const allowedInternalImport = await LocalSessionVault.getInstance().importVaultFromJson(
+      fakePersonalTarget,
+      samplePayload,
+      { allowPersonalOwnerTarget: true },
+    );
+    assert.equal(allowedInternalImport.success, true);
+    assert.equal(allowedInternalImport.importedCount, 1);
+    assert.equal(setCalls, 1);
+
+    const blockedExport = await LocalSessionVault.getInstance().exportVaultToFile(
+      fakePersonalTarget,
+      path.join(tempRoot, 'should-never-exist.json'),
+    );
+    assert.equal(blockedExport.success, false);
+    assert.match(blockedExport.error ?? '', /FOR_ME_LOCKED/);
   });
 });

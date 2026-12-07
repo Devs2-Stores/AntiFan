@@ -985,4 +985,120 @@ describe('For Me isolated Chromium shell, titlebar sync, and non-interference wi
       fs.rmSync(fakeChromeRoot, { recursive: true, force: true });
     }
   });
+
+  it('6. merges missing Facebook/Gmail/YouTube login cookies when partition already has cookies, without overwriting owner-only cookies or spawning Chrome unnecessarily', async () => {
+    const syncManager = ChromeProfileSyncManager.getInstance();
+    const prevChromePath = (syncManager as unknown as { chromeUserDataPath: string }).chromeUserDataPath;
+    const prevActiveProfileId = syncManager.activeProfileId;
+    const prevSyncProfile = syncManager.syncProfile.bind(syncManager);
+    const fakeChromeRoot = fs.mkdtempSync(path.join(pinnedRoot, 'chrome-merge-'));
+    fs.mkdirSync(path.join(fakeChromeRoot, 'Default'), { recursive: true });
+    fs.mkdirSync(path.join(fakeChromeRoot, 'Profile 2'), { recursive: true });
+
+    const makeMemoryCookieSession = (storageSubDir: string, initialCookies: Electron.Cookie[]) => {
+      const store = new Map<string, Electron.Cookie>();
+      for (const c of initialCookies) store.set(`${c.domain}|${c.name}|${c.path}`, { ...c });
+      return {
+        getStoragePath: () => path.join(pinnedRoot, 'Profile', 'Partitions', storageSubDir),
+        cookies: {
+          get: async (_filter?: Electron.CookiesGetFilter) => Array.from(store.values()),
+          set: async (details: Electron.CookiesSetDetails) => {
+            const parsedUrl = new URL(details.url);
+            const domain = details.domain || parsedUrl.hostname;
+            store.set(`${domain}|${details.name}|${details.path || '/'}`, {
+              name: details.name || '',
+              value: details.value || '',
+              domain,
+              hostOnly: !details.domain,
+              path: details.path || '/',
+              secure: Boolean(details.secure),
+              httpOnly: Boolean(details.httpOnly),
+              sameSite: (details.sameSite as Electron.Cookie['sameSite']) || 'unspecified',
+              session: typeof details.expirationDate !== 'number',
+              expirationDate: details.expirationDate,
+            });
+          },
+          flushStore: async () => {},
+        },
+        _store: store,
+      };
+    };
+
+    const futureExp = Math.floor(Date.now() / 1000) + 86_400;
+    const sourceProfile2Session = makeMemoryCookieSession('profile-profile-2', [
+      { name: 'c_user', value: 'fb-user-2', domain: '.facebook.com', hostOnly: false, path: '/', secure: true, httpOnly: false, sameSite: 'no_restriction', session: false, expirationDate: futureExp },
+      { name: 'xs', value: 'fb-xs-2', domain: '.facebook.com', hostOnly: false, path: '/', secure: true, httpOnly: true, sameSite: 'no_restriction', session: false, expirationDate: futureExp },
+      { name: 'SID', value: 'google-sid-2', domain: '.google.com', hostOnly: false, path: '/', secure: false, httpOnly: false, sameSite: 'unspecified', session: false, expirationDate: futureExp },
+      { name: '__Secure-1PSID', value: 'google-1psid-2', domain: '.google.com', hostOnly: false, path: '/', secure: true, httpOnly: true, sameSite: 'unspecified', session: false, expirationDate: futureExp },
+      { name: 'GMAIL_AT', value: 'gmail-at-session', domain: 'mail.google.com', hostOnly: true, path: '/mail', secure: true, httpOnly: true, sameSite: 'lax', session: true },
+      { name: 'LOGIN_INFO', value: 'yt-login-2', domain: '.youtube.com', hostOnly: false, path: '/', secure: true, httpOnly: true, sameSite: 'no_restriction', session: false, expirationDate: futureExp },
+      { name: 'FOR_ME_OWN_ACCOUNT', value: 'shared-val', domain: '.example.org', hostOnly: false, path: '/', secure: true, httpOnly: false, sameSite: 'lax', session: false, expirationDate: futureExp },
+    ]);
+    // For Me already had an anonymous NID cookie and its own FOR_ME_OWN_ACCOUNT cookie, but was missing FB/Gmail/YouTube logins.
+    const targetForMeProfile2Session = makeMemoryCookieSession('for-me-owner-profile-2', [
+      { name: 'NID', value: 'existing-nid', domain: '.google.com', hostOnly: false, path: '/', secure: true, httpOnly: true, sameSite: 'no_restriction', session: false, expirationDate: futureExp },
+      { name: 'FOR_ME_OWN_ACCOUNT', value: 'owner-val', domain: '.example.org', hostOnly: false, path: '/', secure: true, httpOnly: false, sameSite: 'lax', session: false, expirationDate: futureExp },
+    ]);
+
+    let syncProfileCalls = 0;
+    try {
+      (syncManager as unknown as { chromeUserDataPath: string }).chromeUserDataPath = fakeChromeRoot;
+      syncManager.activeProfileId = 'Default';
+      syncManager.invalidateCache();
+      (syncManager as unknown as { syncProfile: typeof syncManager.syncProfile }).syncProfile = async (...args) => {
+        syncProfileCalls += 1;
+        return prevSyncProfile(...args);
+      };
+
+      const host = Object.create(NativeTabHost.prototype) as NativeTabHost & Record<string, unknown>;
+      Object.assign(host, {
+        shell: { owner: { kind: 'project', projectId: PERSONAL_OWNER_PROJECT_ID } },
+        tabs: new Map(),
+        tabOrder: [],
+        activeTabId: '',
+        bookmarks: [],
+        mutedSites: new Set<string>(),
+        idleTabDiscardMinutes: 30,
+        isDisposed: false,
+        updateLayout: () => {},
+        broadcastState: () => {},
+        schedulePersist: () => {},
+      });
+      host.setPersonalActiveProfileId('Profile 2');
+
+      const seedRes = await host.seedPersonalOwnerCookiesFromProfile('Profile 2', {
+        sourceSessionOverride: sourceProfile2Session as unknown as Electron.Session,
+        targetSessionOverride: targetForMeProfile2Session as unknown as Electron.Session,
+      });
+
+      assert.equal(seedRes.seededCount, 6, 'Must merge all 6 missing Facebook/Gmail/YouTube login cookies without skipping non-empty jar');
+      assert.equal(seedRes.alreadyHadCookies, false);
+
+      const mergedCookies = await targetForMeProfile2Session.cookies.get({});
+      assert.equal(mergedCookies.find((c) => c.name === 'c_user')?.value, 'fb-user-2');
+      assert.equal(mergedCookies.find((c) => c.name === 'xs')?.value, 'fb-xs-2');
+      assert.equal(mergedCookies.find((c) => c.name === 'SID')?.value, 'google-sid-2');
+      assert.equal(mergedCookies.find((c) => c.name === '__Secure-1PSID')?.value, 'google-1psid-2');
+      assert.equal(mergedCookies.find((c) => c.name === 'LOGIN_INFO')?.value, 'yt-login-2');
+      const gmailAt = mergedCookies.find((c) => c.name === 'GMAIL_AT');
+      assert.ok(gmailAt && typeof gmailAt.expirationDate === 'number' && gmailAt.expirationDate > Math.floor(Date.now() / 1000) + 29 * 86_400);
+      assert.equal(mergedCookies.find((c) => c.name === 'FOR_ME_OWN_ACCOUNT')?.value, 'owner-val', 'Merge mode must never overwrite owner cookie');
+
+      const switchRes = await host.switchPersonalOwnerProfile('Profile 2', {
+        syncFromChrome: true,
+        sourceSessionOverride: sourceProfile2Session as unknown as Electron.Session,
+        targetSessionOverride: targetForMeProfile2Session as unknown as Electron.Session,
+      });
+      assert.equal(switchRes.success, true);
+      assert.equal(switchRes.hasLiveCookies, true);
+      assert.equal(syncProfileCalls, 0, 'Must not spawn Chrome CDP when AntiFan profile already seeded live cookies');
+      assert.equal(syncManager.activeProfileId, 'Default');
+    } finally {
+      (syncManager as unknown as { syncProfile: typeof syncManager.syncProfile }).syncProfile = prevSyncProfile;
+      (syncManager as unknown as { chromeUserDataPath: string }).chromeUserDataPath = prevChromePath;
+      syncManager.activeProfileId = prevActiveProfileId;
+      syncManager.invalidateCache();
+      fs.rmSync(fakeChromeRoot, { recursive: true, force: true });
+    }
+  });
 });
