@@ -32,6 +32,9 @@ after(() => {
 });
 
 let seq = 0;
+// A mock OTP must outlast the child's own start-up: under load the script reads its t0 seconds after the test queued
+// the code, and the Worker only answers codes newer than t0.
+const newerThanAnySince = () => Date.now() + 10 * 60_000;
 const READ_KEY = "r".repeat(40);
 
 async function multiAccountWorker(buckets) {
@@ -362,7 +365,7 @@ describe("hrv-clean-login auto-input & multi-account scenarios", () => {
   test("(b, c, d) types selected account email, reads isolated OTP for that account only, pastes via OS driver, and clears clipboard immediately", async () => {
     const SUPPORT_OTP = "948271";
     const SERVICES_OTP = "112233";
-    const nowFuture = Date.now() + 5000;
+    const nowFuture = newerThanAnySince();
     const w = await multiAccountWorker({
       services: [{ otp: SERVICES_OTP, receivedAt: nowFuture }],
       support: [{ otp: SUPPORT_OTP, receivedAt: nowFuture }],
@@ -437,7 +440,7 @@ describe("hrv-clean-login auto-input & multi-account scenarios", () => {
 
   test("(e2) focus/URL mismatch right before pasting OTP clears clipboard immediately, does not paste, and exits 6", async () => {
     const OTP = "773311";
-    const w = await multiAccountWorker({ services: [{ otp: OTP, receivedAt: Date.now() + 5000 }] });
+    const w = await multiAccountWorker({ services: [{ otp: OTP, receivedAt: newerThanAnySince() }] });
     const id = ++seq;
     const clipFile = path.join(TEMP, `clip-paste-wrong-${id}.txt`);
     const traceFile = path.join(TEMP, `trace-paste-wrong-${id}.json`);
@@ -512,7 +515,7 @@ describe("hrv-clean-login auto-input & multi-account scenarios", () => {
 
   test("(C2) empty Chrome omnibox URL before OTP paste rejects despite Haravan title, clears clipboard, and exits 6", async () => {
     const OTP = "661188";
-    const w = await multiAccountWorker({ services: [{ otp: OTP, receivedAt: Date.now() + 5000 }] });
+    const w = await multiAccountWorker({ services: [{ otp: OTP, receivedAt: newerThanAnySince() }] });
     const id = ++seq;
     const clipFile = path.join(TEMP, `clip-c2-${id}.txt`);
     const traceFile = path.join(TEMP, `trace-c2-${id}.json`);
@@ -542,7 +545,7 @@ describe("hrv-clean-login auto-input & multi-account scenarios", () => {
 
   test("(C3) Turnstile appearing in post-paste wait loop stops immediately, cleans up, and exits 4 (NEEDS_HUMAN_TURNSTILE)", async () => {
     const OTP = "332299";
-    const w = await multiAccountWorker({ services: [{ otp: OTP, receivedAt: Date.now() + 5000 }] });
+    const w = await multiAccountWorker({ services: [{ otp: OTP, receivedAt: newerThanAnySince() }] });
     const id = ++seq;
     const clipFile = path.join(TEMP, `clip-c3-${id}.txt`);
     const traceFile = path.join(TEMP, `trace-c3-${id}.json`);
@@ -742,7 +745,7 @@ if (args[0] === "login") {
 
   test("post-login verification runs hrv select + hrv theme info via PATH stub and emits POST_LOGIN_VERIFIED + verified LOGIN_OK", async () => {
     const OTP = "445566";
-    const w = await multiAccountWorker({ services: [{ otp: OTP, receivedAt: Date.now() + 5000 }] });
+    const w = await multiAccountWorker({ services: [{ otp: OTP, receivedAt: newerThanAnySince() }] });
     const id = ++seq;
     const clipFile = path.join(TEMP, `clip-postverify-${id}.txt`);
     const traceFile = path.join(TEMP, `trace-postverify-${id}.json`);
@@ -792,7 +795,7 @@ if (args[0] === "login") {
     const fakeOpaque = "tok_opaque_secret_value_1234567890abcdef";
     for (const mode of ["select-fail", "theme-info-silent-exit0"]) {
       const OTP = "778899";
-      const w = await multiAccountWorker({ services: [{ otp: OTP, receivedAt: Date.now() + 5000 }] });
+      const w = await multiAccountWorker({ services: [{ otp: OTP, receivedAt: newerThanAnySince() }] });
       const id = ++seq;
       const clipFile = path.join(TEMP, `clip-vfail-${id}.txt`);
       const traceFile = path.join(TEMP, `trace-vfail-${id}.json`);
@@ -865,7 +868,7 @@ if (args[0] === "login") {
         services: [
           {
             otp: OTP,
-            receivedAt: Date.now() + 5000,
+            receivedAt: newerThanAnySince(),
             when: () => {
               if (!fs.existsSync(traceFile)) return false;
               const t = JSON.parse(fs.readFileSync(traceFile, "utf8"));

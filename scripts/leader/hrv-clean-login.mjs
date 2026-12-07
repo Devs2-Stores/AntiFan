@@ -954,7 +954,8 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     // Phase 1 after submit: verify Turnstile passed and page moved to OTP (or OTP already arrived / hrv finished).
     const turnstileDeadline = Math.min(deadline, Date.now() + flags.turnstileWaitSec * 1000);
 
-    while (!otpResult && !passedToOtp && Date.now() < turnstileDeadline) {
+    // Probe at least once: a slow start must not read as "Turnstile is holding the page" when the page was never looked at.
+    for (let firstProbe = true; !otpResult && !passedToOtp && (firstProbe || Date.now() < turnstileDeadline); firstProbe = false) {
       const race = await Promise.race([
         pendingOtp.done.then((r) => ({ kind: "otp", ...r })),
         hrv.done.then((r) => ({ kind: "hrv", ...r })),
