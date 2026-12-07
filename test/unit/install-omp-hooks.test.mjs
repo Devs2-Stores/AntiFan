@@ -80,8 +80,15 @@ test("install bundles each hook, supersedes the legacy .ts, and records a manife
   assert.equal(manifest.schema, 1);
   assert.deepEqual(
     manifest.hooks.map((entry) => entry.id).sort(),
-    ["edit-guard", "leader-guard", "playwright-gate", "run-state", "spawn-ram-gate", "theme-qa-gate"],
+    ["edit-guard", "google-connector-gate", "leader-guard", "playwright-gate", "run-state", "spawn-ram-gate", "theme-qa-gate"],
   );
+  const googleGate = hookPath(agentDir, "pre", "antifan-google-connector-gate.js");
+  assert.ok(fs.existsSync(googleGate), "antifan-google-connector-gate.js installed");
+  const googleGateSource = fs.readFileSync(googleGate, "utf8");
+  assert.ok(googleGateSource.startsWith("/* AntiFan hook"), "google-connector-gate banner present");
+  assert.ok(/export\s*\{[^}]*as default/.test(googleGateSource), "google-connector-gate factory is an ESM default export");
+  assert.ok(!googleGateSource.includes("module.exports"), "no CJS export shape in google-connector-gate");
+  assert.ok(!/^\s*(?:const|var)\s+\w+\s*=\s*require\(/m.test(googleGateSource), "no top-level require() in google-connector-gate");
   const spawnGate = hookPath(agentDir, "pre", "antifan-spawn-ram-gate.js");
   assert.ok(fs.existsSync(spawnGate), "antifan-spawn-ram-gate.js installed");
   const spawnGateSource = fs.readFileSync(spawnGate, "utf8");

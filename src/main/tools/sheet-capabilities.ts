@@ -1436,7 +1436,7 @@ export function registerSheetCapabilities(catalogue: CapabilityCatalogue, browse
   catalogue.register({
     name: 'anti.sheet.write_cell',
     description:
-      'Write one cell of a Google Sheet through its authenticated in-tab editor: the cell is selected through the Name Box and the selection is confirmed before typing, the header row is protected unless allowHeader is set, a supplied expectedPrevious must equal the live cell value, and the written value is read back from the spreadsheet itself (GViz CSV, not the editor) and returned with the previous one. A value with line breaks is typed with Alt+Enter and checked in the formula bar before the commit. mode append writes the live value plus value. success and verified are true only when the independent read-back matches (polled up to confirmTimeoutMs); a different value or a failed commit fails with SHEET_WRITE_UNVERIFIED, an edit Sheets refuses because the cell is protected fails with SHEET_PROTECTED_RANGE, a value not yet visible when the window ends returns success:false, verified:false with status SAVED_UNCONFIRMED (re-check with anti.sheet.extract; tabHidden marks a hidden tab whose autosave may not flush), and a formula returns success:true, verified:false with status FORMULA_EDITOR_CONFIRMED and reason formula-not-comparable',
+      'Fallback-only (ưu tiên dùng orca sheets/docs/drive trước). Write one cell of a Google Sheet through its authenticated in-tab editor: the cell is selected through the Name Box and the selection is confirmed before typing, the header row is protected unless allowHeader is set, a supplied expectedPrevious must equal the live cell value, and the written value is read back from the spreadsheet itself (GViz CSV, not the editor) and returned with the previous one. A value with line breaks is typed with Alt+Enter and checked in the formula bar before the commit. mode append writes the live value plus value. success and verified are true only when the independent read-back matches (polled up to confirmTimeoutMs); a different value or a failed commit fails with SHEET_WRITE_UNVERIFIED, an edit Sheets refuses because the cell is protected fails with SHEET_PROTECTED_RANGE, a value not yet visible when the window ends returns success:false, verified:false with status SAVED_UNCONFIRMED (re-check with anti.sheet.extract; tabHidden marks a hidden tab whose autosave may not flush), and a formula returns success:true, verified:false with status FORMULA_EDITOR_CONFIRMED and reason formula-not-comparable',
     risk: 'write',
     requiresBrowserTarget: true,
     policy: policy(),
@@ -1446,7 +1446,7 @@ export function registerSheetCapabilities(catalogue: CapabilityCatalogue, browse
 
   catalogue.register({
     name: 'antifan_sheet_write_cell',
-    description: 'Alias for anti.sheet.write_cell',
+    description: 'Alias for anti.sheet.write_cell (fallback-only — ưu tiên dùng orca sheets/docs/drive trước)',
     risk: 'write',
     requiresBrowserTarget: true,
     policy: policy(),
@@ -1457,7 +1457,7 @@ export function registerSheetCapabilities(catalogue: CapabilityCatalogue, browse
   catalogue.register({
     name: 'anti.sheet.write_range',
     description:
-      `Write a block of cells (values: rows of values, starting at cell) by running the anti.sheet.write_cell pipeline once per cell, row by row, so every gate of a single write applies to every cell: confirmed selection, header protection, expectedPrevious, editor read-back and the independent GViz read-back. It stops at the first cell that is not confirmed and returns success:false with cells (the status of every cell attempted), failedAt and notAttempted; a formula cell is editor-confirmed (success stays true). Never a bulk paste. At most ${SHEET_RANGE_MAX_CELLS} cells and about ${Math.round(SHEET_RANGE_EXECUTION_BUDGET_MS / 1000)} s per call: when the budget ends the answer carries stopped:'budget' and nextCell to continue from`,
+      `Fallback-only (ưu tiên dùng orca sheets/docs/drive trước). Write a block of cells (values: rows of values, starting at cell) by running the anti.sheet.write_cell pipeline once per cell, row by row, so every gate of a single write applies to every cell: confirmed selection, header protection, expectedPrevious, editor read-back and the independent GViz read-back. It stops at the first cell that is not confirmed and returns success:false with cells (the status of every cell attempted), failedAt and notAttempted; a formula cell is editor-confirmed (success stays true). Never a bulk paste. At most ${SHEET_RANGE_MAX_CELLS} cells and about ${Math.round(SHEET_RANGE_EXECUTION_BUDGET_MS / 1000)} s per call: when the budget ends the answer carries stopped:'budget' and nextCell to continue from`,
     risk: 'write',
     requiresBrowserTarget: true,
     policy: rangePolicy(),
@@ -1468,7 +1468,7 @@ export function registerSheetCapabilities(catalogue: CapabilityCatalogue, browse
   catalogue.register({
     name: 'anti.sheet.find_rows',
     description:
-      'Find the rows of a Google Sheet whose cells contain a query, in one authenticated in-tab GViz read (cache bypassed). Returns each matching row with its sheet row number, its cell values and the matched columns (1-indexed), plus headers, totalRows and matchCount. Restrict to a column letter or a header name with column; exact matches whole cells.',
+      'Fallback-only (ưu tiên dùng orca sheets/docs/drive trước). Find the rows of a Google Sheet whose cells contain a query, in one authenticated in-tab GViz read (cache bypassed). Returns each matching row with its sheet row number, its cell values and the matched columns (1-indexed), plus headers, totalRows and matchCount. Restrict to a column letter or a header name with column; exact matches whole cells.',
     risk: 'read',
     requiresBrowserTarget: true,
     policy: browserCaps.makeBrowserPolicy({ effect: 'read', risk: 'read', requiresBrowserTarget: true, lane: 'viewport-gate' }),

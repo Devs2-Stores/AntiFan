@@ -250,7 +250,8 @@ function normalizeMcpToolName(serverName, toolName) {
   const raw = String(toolName || "").trim();
   if (!raw) return "";
   if (raw.includes(".")) return raw;
-  if (String(serverName || "").toLowerCase() === "antifan") {
+  const serverLower = String(serverName || "").trim().toLowerCase();
+  if (/^antifan(?:[-_]?browser|[-_]?mcp)?$/.test(serverLower)) {
     // Map Agy-safe underscored AntiFan tool names back to canonical dotted names
     // that leader-guard's write boundary & dispatch matcher inspect.
     if (raw === "terminal_create") return "terminal.create";
@@ -437,7 +438,11 @@ function mapAgyToolCall(toolCall) {
   }
   if (name === "call_mcp_tool") {
     const toolName = normalizeMcpToolName(args.ServerName, args.ToolName);
-    return { toolName, input: record(args.Arguments) };
+    return {
+      toolName,
+      input: record(args.Arguments),
+      serverName: typeof args.ServerName === "string" ? args.ServerName.trim() : "",
+    };
   }
   return { toolName: name, input: args };
 }
@@ -1082,6 +1087,859 @@ export function registryRulesOutLeader(terminalId, env = process.env) {
   return checkLeaderRegistry(terminalId, env) === "not-leader" ? false : null;
 }
 
+/*
+ * Google Connector first gate — "nhắc rồi cho qua" for Google actions via AntiFan (AGY twin).
+ *
+ * Mirrors src/omp-hooks/google-connector-policy.ts (kept self-contained because this script is
+ * installed standalone into ~/.gemini/config/hooks/). Fail-open on all I/O or malformed inputs.
+ */
+export const GOOGLE_CONNECTOR_CODE = "GOOGLE_CONNECTOR_FIRST";
+const GOOGLE_CONNECTOR_STATE_SCHEMA = "antifan-google-connector-state/1";
+const GOOGLE_CONNECTOR_LOG_FILE = "google-connector-fallback.jsonl";
+const GOOGLE_CONNECTOR_LOG_ROTATE_BYTES = 5 * 1024 * 1024;
+const GOOGLE_CONNECTOR_STATE_DIR_NAME = "google-connector-state";
+const GOOGLE_CONNECTOR_STATE_TTL_MS = 24 * 60 * 60 * 1000;
+const GC_DEVICE_PATH_RE = /^(?:xd|mcp):\/\//i;
+const GC_PLAYWRIGHT_RAW_RE = /^(?:(?:xd|mcp):\/\/)?(?:mcp__)?playwright/i;
+const GC_ANTIFAN_SERVER_RE = /^antifan(?:[-_]?browser|[-_]?mcp)?$/i;
+
+const GC_SHEET_TOOL_MAP = {
+  anti_sheet_write_cell: "anti.sheet.write_cell",
+  antifan_sheet_write_cell: "anti.sheet.write_cell",
+  anti_sheet_write_range: "anti.sheet.write_range",
+  anti_sheet_find_rows: "anti.sheet.find_rows",
+  anti_sheet_extract: "anti.sheet.extract",
+  antifan_sheet_extract: "anti.sheet.extract",
+  sheet_extract: "anti.sheet.extract",
+};
+
+const GC_NAV_TOOL_MAP = {
+  anti_browser_navigate: "anti.browser.navigate",
+  antifan_navigate: "anti.browser.navigate",
+  browser_navigate: "anti.browser.navigate",
+  anti_browser_tabs_create: "anti.browser.tabs.create",
+  anti_browser_open_tab: "anti.browser.tabs.create",
+  antifan_open_tab: "anti.browser.tabs.create",
+  browser_open_tab: "anti.browser.tabs.create",
+};
+
+const GC_SEQUENCE_TOOLS = new Set(["anti_agent_sequence", "antifan_agent_sequence"]);
+
+const GC_SHEET_TOOL_TEXT_RE =
+  /(?<![a-z0-9_])(?:mcp__antifan(?:_browser)?_)?(?:anti[._]sheet[._](?:write_cell|write_range|find_rows|extract)|antifan_sheet_(?:write_cell|extract))(?![a-z0-9_])/i;
+const GC_NAV_TOOL_TEXT_RE =
+  /(?<![a-z0-9_])(?:mcp__antifan(?:_browser)?_)?(?:anti[._]browser[._](?:navigate|tabs[._]create|open_tab)|antifan_(?:navigate|open_tab)|anti[._]agent[._]sequence)(?![a-z0-9_])/i;
+const GC_ANTIFAN_BASH_MARKER_RE =
+  /(?<![a-z0-9_-])(?:antifan(?:-agent|-mcp|-omp-mcp)?(?:\.(?:cjs|mjs|js|cmd|exe))?|mcp__antifan(?:_browser)?_)(?![a-z0-9_-])/i;
+const GC_URL_LITERAL_RE = /https?:\/\/[^\s"'`<>|)\\]+/gi;
+
+const GC_NON_ACTION_SHELL_HEADS = new Set([
+  "rg",
+  "grep",
+  "egrep",
+  "fgrep",
+  "findstr",
+  "sls",
+  "select-string",
+  "git",
+  "echo",
+  "printf",
+  "write-output",
+  "write-host",
+  "cat",
+  "type",
+  "head",
+  "tail",
+  "more",
+  "less",
+  "get-content",
+  "gc",
+  "orca",
+]);
+
+function gcEmptyState(now = Date.now()) {
+  return {
+    schema: GOOGLE_CONNECTOR_STATE_SCHEMA,
+    nudgedCount: 0,
+    connectorFailed: false,
+    connectorFailureReason: null,
+    explicitReason: null,
+    updatedAt: now,
+  };
+}
+
+export function canonicalGoogleTool(name) {
+  return String(name ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:xd|mcp):\/\//, "")
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .replace(/^mcp_antifan_browser_/, "")
+    .replace(/^mcp_antifan_/, "")
+    .replace(/^mcp_/, "");
+}
+
+export function sanitizeGoogleUrlForLog(rawUrl) {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    const host = parsed.hostname.toLowerCase();
+    if (!host) return null;
+    const gidMatch = /(?:^|#|&)gid=([0-9]+)/.exec(parsed.hash);
+    const gidSuffix = gidMatch?.[1] ? `#gid=${gidMatch[1]}` : "";
+    const clean = `${parsed.protocol}//${host}${parsed.pathname}${gidSuffix}`.replace(/[\x00-\x1f\x7f]/g, "");
+    return clean.length > 240 ? clean.slice(0, 240) : clean;
+  } catch {
+    return null;
+  }
+}
+
+export function sanitizeTextForLog(raw, maxLen = 160) {
+  if (typeof raw !== "string") return "";
+  let clean = raw
+    .replace(/\u001b\[[0-9;]*[A-Za-z]/g, " ")
+    .replace(/\u001b\][^\u0007]*\u0007/g, " ")
+    .replace(/[\x00-\x1f\x7f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!clean) return "";
+
+  clean = clean
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED]")
+    .replace(
+      /\b(access_token|refresh_token|id_token|token|secret|api[_-]?key|password|passwd|cookie|set-cookie|authorization|x-api-key)\s*([:=])\s*(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)/gi,
+      "$1$2[REDACTED]",
+    )
+    .replace(/\bANTIFAN_SECRET_[A-Z0-9_]*(?:\s*[:=]\s*\S+)?/g, "[REDACTED_SECRET]")
+    .replace(
+      /\b(?:ya29\.[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9]{16,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{4,})?)\b/g,
+      "[REDACTED_TOKEN]",
+    )
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[REDACTED_EMAIL]")
+    .replace(/(?<!\d)(?:\+?84|0)(?:3|5|7|8|9)\d(?:[\s.-]?\d){7}(?!\d)/g, "[REDACTED_PHONE]");
+
+  if (maxLen > 3 && clean.length > maxLen) {
+    return `${clean.slice(0, maxLen - 3).trimEnd()}...`;
+  }
+  return clean.slice(0, maxLen);
+}
+
+export function matchGoogleConnectorUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    const host = parsed.hostname.toLowerCase();
+    const sanitizedUrl = sanitizeGoogleUrlForLog(trimmed);
+    if (!sanitizedUrl) return null;
+
+    if (host === "docs.google.com") {
+      const m = /^\/(?:u\/\d+\/)?(spreadsheets|document|presentation)(?:\/|$)/i.exec(parsed.pathname);
+      if (!m || !m[1]) return null;
+      const kind = m[1].toLowerCase();
+      const service = kind === "spreadsheets" ? "sheets" : kind === "document" ? "docs" : "slides";
+      return { service, sanitizedUrl };
+    }
+    if (host === "drive.google.com") {
+      return { service: "drive", sanitizedUrl };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function gcUnwrapCall(toolName, input) {
+  const raw = String(toolName ?? "").trim();
+  const tool = canonicalGoogleTool(raw);
+  if (tool === "write") {
+    const target = typeof input.path === "string" ? input.path.trim() : "";
+    if (GC_DEVICE_PATH_RE.test(target)) {
+      const body = typeof input.content === "string" ? input.content : "";
+      let parsed = {};
+      try {
+        parsed = record(JSON.parse(body));
+      } catch {
+        // non-JSON content carries no arguments
+      }
+      return { rawTool: target, tool: canonicalGoogleTool(target), input: parsed };
+    }
+  }
+  return { rawTool: raw, tool, input };
+}
+
+function gcFindUrlInSequence(input) {
+  for (const key of ["actions", "steps"]) {
+    const steps = input[key];
+    if (!Array.isArray(steps)) continue;
+    for (const step of steps) {
+      const rec = record(step);
+      const kind = String(rec.type ?? rec.action ?? "").trim().toLowerCase();
+      if (kind !== "navigate") continue;
+      if (typeof rec.url !== "string") continue;
+      const matched = matchGoogleConnectorUrl(rec.url);
+      if (matched) return matched;
+    }
+  }
+  return null;
+}
+
+function gcFindUrlInText(text) {
+  const matches = text.match(GC_URL_LITERAL_RE);
+  if (!matches) return null;
+  for (const candidate of matches) {
+    const matched = matchGoogleConnectorUrl(candidate);
+    if (matched) return matched;
+  }
+  return null;
+}
+
+function gcDetectTargetInText(text, via) {
+  const sheetMatch = GC_SHEET_TOOL_TEXT_RE.exec(text);
+  if (sheetMatch?.[0]) {
+    const canonical = canonicalGoogleTool(sheetMatch[0]);
+    const mapped = GC_SHEET_TOOL_MAP[canonical] ?? "anti.sheet.extract";
+    return { kind: "sheet", tool: mapped, service: "sheets", url: null };
+  }
+  if (GC_NAV_TOOL_TEXT_RE.test(text)) {
+    const urlMatch = gcFindUrlInText(text);
+    if (urlMatch) {
+      return {
+        kind: "url",
+        tool: via === "eval" ? "eval(anti.browser.navigate)" : "bash(antifan)",
+        service: urlMatch.service,
+        url: urlMatch.sanitizedUrl,
+      };
+    }
+  }
+  return null;
+}
+
+function gcLeadingWords(words) {
+  let i = 0;
+  while (i < words.length) {
+    const w = (words[i] ?? "").replace(/^[({&]+/, "");
+    if (
+      w.length === 0 ||
+      /^[A-Za-z_]\w*=/.test(w) ||
+      /^\$env:\w+=/i.test(w) ||
+      SOLO_SKIP_WORDS.has(w.toLowerCase())
+    ) {
+      i += 1;
+      continue;
+    }
+    break;
+  }
+  return words.slice(i);
+}
+
+function gcBashTouchesAntiFanGoogle(command) {
+  if (!GC_ANTIFAN_BASH_MARKER_RE.test(command)) return null;
+  for (const seg of soloSegments(command)) {
+    const words = gcLeadingWords(seg);
+    if (words.length === 0) continue;
+    const head = soloBaseName((words[0] ?? "").replace(/^[({&]+/, ""));
+    if (GC_NON_ACTION_SHELL_HEADS.has(head)) continue;
+    if (head === "node" && words.slice(1, 4).some((w) => w === "--test")) continue;
+    const segText = words.join(" ");
+    if (!GC_ANTIFAN_BASH_MARKER_RE.test(segText)) continue;
+    const hit = gcDetectTargetInText(segText, "bash");
+    if (hit) return hit;
+  }
+  return null;
+}
+
+export function detectGoogleConnectorTarget({ toolName, input, serverName } = {}) {
+  if (typeof serverName === "string" && serverName.trim().length > 0) {
+    if (!GC_ANTIFAN_SERVER_RE.test(serverName.trim())) return null;
+  }
+
+  const rawInput = record(input);
+  const { rawTool, tool, input: unwrappedInput } = gcUnwrapCall(toolName, rawInput);
+  if (!tool || GC_PLAYWRIGHT_RAW_RE.test(rawTool) || GC_PLAYWRIGHT_RAW_RE.test(String(toolName ?? ""))) {
+    return null;
+  }
+
+  const sheetDisplay = GC_SHEET_TOOL_MAP[tool];
+  if (sheetDisplay) {
+    return { kind: "sheet", tool: sheetDisplay, service: "sheets", url: null };
+  }
+
+  const navDisplay = GC_NAV_TOOL_MAP[tool];
+  if (navDisplay) {
+    const url = typeof unwrappedInput.url === "string" ? unwrappedInput.url : "";
+    const matched = matchGoogleConnectorUrl(url);
+    if (!matched) return null;
+    return { kind: "url", tool: navDisplay, service: matched.service, url: matched.sanitizedUrl };
+  }
+
+  if (GC_SEQUENCE_TOOLS.has(tool)) {
+    const matched = gcFindUrlInSequence(unwrappedInput);
+    if (!matched) return null;
+    return { kind: "url", tool: "anti.agent.sequence", service: matched.service, url: matched.sanitizedUrl };
+  }
+
+  if (tool === "eval") {
+    const code = typeof unwrappedInput.code === "string" ? unwrappedInput.code : "";
+    if (!code) return null;
+    return gcDetectTargetInText(code, "eval");
+  }
+
+  if (tool === "bash") {
+    const command = typeof unwrappedInput.command === "string" ? unwrappedInput.command : "";
+    if (!command) return null;
+    return gcBashTouchesAntiFanGoogle(command);
+  }
+
+  return null;
+}
+
+const GC_ORCA_SUBCOMMANDS = new Set(["sheets", "docs", "drive"]);
+
+function gcExtractOrcaRecursive(command, depth) {
+  for (const seg of soloSegments(command)) {
+    const words = gcLeadingWords(seg);
+    if (words.length === 0) continue;
+    const headRaw = (words[0] ?? "").replace(/^[({&]+/, "");
+    const head = soloBaseName(headRaw);
+    if (SOLO_CD_WORDS.has(head)) continue;
+
+    if (head === "orca") {
+      const rest = words.slice(1);
+      const positionals = rest.filter((w) => !w.startsWith("-"));
+      const sub = (positionals[0] ?? "").toLowerCase();
+      if (GC_ORCA_SUBCOMMANDS.has(sub)) {
+        const hasHelpOnly = positionals.length <= 1 && rest.some((w) => w === "--help" || w === "-h");
+        if (hasHelpOnly) continue;
+        const action = (positionals[1] ?? "").toLowerCase();
+        if (action === "help" || (rest.includes("--help") && !action)) continue;
+        const summary = action ? `orca ${sub} ${action}` : `orca ${sub}`;
+        return { service: sub, summary };
+      }
+      continue;
+    }
+
+    if (SOLO_SHELL_WORDS.has(head) && depth < 2) {
+      const rest = words.slice(1);
+      const flagIdx = rest.findIndex((w) => SOLO_SHELL_COMMAND_FLAG_RE.test(w));
+      if (flagIdx >= 0 && flagIdx + 1 < rest.length) {
+        const inner = rest.slice(flagIdx + 1).join(" ");
+        const found = gcExtractOrcaRecursive(inner, depth + 1);
+        if (found) return found;
+      }
+    }
+  }
+  return null;
+}
+
+export function extractOrcaGoogleConnectorCommand(command) {
+  if (typeof command !== "string" || !/\borca\b/i.test(command)) return null;
+  return gcExtractOrcaRecursive(command, 0);
+}
+
+const GC_CONNECTOR_ERROR_PATTERNS = [
+  /command exited with code\s+[1-9]\d*/i,
+  /\bexit(?:ed)?\s*(?:with\s+)?code\s*[:=]?\s*[1-9]\d*\b/i,
+  /No\s+(?:spreadsheet|document|file|folder|presentation)\b[^\n]{0,140}\bcan see\b/i,
+  /\b(?:not found|does not exist|no such file|http\s*40[134]|status\s*[:=]?\s*40[134]|\b403\b|\b404\b|\b401\b|forbidden|unauthorized)\b/i,
+  /\b(?:permission\s*(?:denied|error|required)|does not have permission|insufficient permissions?|access\s+denied)\b/i,
+  /\b(?:unable to|failed to|cannot|can't|couldn't)\s+(?:find|open|read|write|access|fetch|download|upload)\b/i,
+  /\b(?:quota exceeded|rate limit|file too large|exceeds\s+(?:size|limit|max)|too large for connector)\b/i,
+  /google\s+connector[^\n]{0,60}\b(?:unavailable|not connected|error|failed)\b/i,
+  /"(?:ok|success)"\s*:\s*false\b/i,
+  /"error"\s*:\s*"[^"]+"/i,
+];
+
+export function detectOrcaConnectorFailure({ command, isError, exitCode, error, outputText } = {}) {
+  const cmd = extractOrcaGoogleConnectorCommand(command);
+  if (!cmd) return null;
+
+  const output = typeof outputText === "string" ? outputText : "";
+  const errStr =
+    typeof error === "string"
+      ? error
+      : error && typeof error === "object" && "message" in error
+        ? String(error.message ?? "")
+        : "";
+
+  const cleanOutput = output.replace(/\u001b\[[0-9;]*m/g, "");
+  const numericExit = typeof exitCode === "number" && Number.isFinite(exitCode) ? exitCode : undefined;
+
+  if (isError === true || error === true || errStr.trim().length > 0) {
+    const detail = sanitizeTextForLog(errStr || cleanOutput || "command failed", 110);
+    return sanitizeTextForLog(`${cmd.summary}: ${detail}`, 150);
+  }
+  if (numericExit !== undefined && numericExit !== 0) {
+    const detail = sanitizeTextForLog(cleanOutput || `exit code ${numericExit}`, 110);
+    return sanitizeTextForLog(`${cmd.summary} (exit ${numericExit}): ${detail}`, 150);
+  }
+
+  for (const pattern of GC_CONNECTOR_ERROR_PATTERNS) {
+    const matched = pattern.exec(cleanOutput);
+    if (matched?.[0]) {
+      const snippet = sanitizeTextForLog(matched[0], 110);
+      return sanitizeTextForLog(`${cmd.summary}: ${snippet}`, 150);
+    }
+  }
+  return null;
+}
+
+const GC_FALLBACK_REASON_PATTERNS = [
+  {
+    label: "explicit",
+    re: /(?:l[yý]\s*do\s*fallback|fallback\s*(?:reason|qua\s*antifan|antifan)|d[uù]ng\s*antifan\s*v[iì]|use\s+antifan\s+because)\s*[:\-–]?\s*([^\r\n]{4,160})/i,
+  },
+  {
+    label: "connector_gap",
+    re: /(?:google\s*connector|orca\s+(?:sheets|docs|drive)|connector)\s+(?:kh[oô]ng|ch[uư]a|l[oỗ]i|th[aấ]t\s*b[aạ]i|fail(?:ed)?|thi[eế]u\s*quy[eề]n|kh[oô]ng\s*h[oỗ]\s*tr[oợ]|kh[oô]ng\s*th[aấ]y|cannot\s+see|no\s+access|unsupported)/i,
+  },
+  {
+    label: "private_unshared",
+    re: /(?:(?:sheet|google\s*sheet|file|t[aà]i\s*li[eệ]u|drive|doc|b[aả]ng\s*t[ií]nh)\s+(?:ri[eê]ng\s*t[uư]|private|ch[uư]a\s*(?:chia\s*s[eẻ]|share|c[aấ]p\s*quy[eề]n)|kh[oô]ng\s*(?:chia\s*s[eẻ]|share))|(?:ch[uư]a\s*(?:chia\s*s[eẻ]|share)|thi[eế]u\s*quy[eề]n)\s+(?:cho\s+)?(?:t[aà]i\s*kho[aả]n\s+)?(?:google\s+)?connector)/i,
+  },
+  {
+    label: "in_cell_image",
+    re: /(?:(?:[aả]nh|h[iì]nh(?:\s*[aả]nh)?|image)\s+(?:trong\s+[oô]|in[-\s]*cell|embedded\s+in\s+cell)|in[-\s]*cell\s+image)/i,
+  },
+  {
+    label: "sheet_formatting_ui",
+    re: /(?:[dđ][iị]nh\s*d[aạ]ng\s+(?:[oô]|m[aà]u|cell|b[aả]ng|ui|sheet)|t[oô]\s*m[aà]u|m[aà]u\s*n[eề]n|background\s*color|cell\s*(?:color|format(?:ting)?)|conditional\s+format(?:ting)?|g[oộ]p\s*[oô]|merge\s*cells?|dropdown|data\s*validation|x[aá]c\s*th[uự]c\s*d[uữ]\s*li[eệ]u|(?:ch[eè]n|xo[aá]|x[oó]a|th[eê]m|insert|delete)\s+(?:d[oò]ng|h[aà]ng|c[oộ]t|rows?|columns?))/i,
+  },
+  {
+    label: "slides_or_forms",
+    re: /(?:(?:c[aầ]n|ph[aả]i|d[uù]ng|m[oở]|s[uử]a|ghi|[dđ][oọ]c|x[uử]\s*l[yý]|fallback|connector\s+kh[oô]ng\s+h[oỗ]\s*tr[oợ])[^\r\n]{0,40}\b(?:google\s+)?(?:slides?|forms?)\b|\b(?:google\s+)?(?:slides?|forms?)\b[^\r\n]{0,40}(?:kh[oô]ng\s+h[oỗ]\s*tr[oợ]|qua\s+antifan|fallback|connector))/i,
+  },
+  {
+    label: "large_file",
+    re: /(?:(?:file|t[eệ]p|upload|download)\s+(?:l[oớ]n|n[aặ]ng|v[uư][oợ]t|qu[aá]|>|>=)\s*(?:570\s*kb|2[.,]9\s*mb|\d+\s*mb)|(?:>|>=|qu[aá]|v[uư][oợ]t)\s*(?:570\s*kb|2[.,]9\s*mb))/i,
+  },
+];
+
+function gcStripNudgeEchoLines(text) {
+  if (!text.includes(GOOGLE_CONNECTOR_CODE)) return text;
+  return text
+    .split(/\r?\n/)
+    .filter((line) => !line.includes(GOOGLE_CONNECTOR_CODE))
+    .join("\n");
+}
+
+export function detectExplicitFallbackReason(text) {
+  if (typeof text !== "string" || text.trim().length === 0) return null;
+  const cleaned = gcStripNudgeEchoLines(text);
+  if (!cleaned.trim()) return null;
+
+  for (const { label, re } of GC_FALLBACK_REASON_PATTERNS) {
+    const m = re.exec(cleaned);
+    if (!m) continue;
+    const rawSnippet = label === "explicit" && m[1] ? m[1] : m[0];
+    const sanitized = sanitizeTextForLog(rawSnippet, 120);
+    if (sanitized.length >= 4) return sanitized;
+  }
+  return null;
+}
+
+const GC_EXPLICIT_REASON_KEYS = [
+  "fallbackReason",
+  "googleFallbackReason",
+  "reason",
+  "note",
+  "context",
+  "why",
+  "justification",
+];
+
+function gcCommentLinesOnly(text) {
+  const lines = [];
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("//") || trimmed.startsWith("#") || trimmed.startsWith("/*")) {
+      lines.push(trimmed);
+    } else {
+      const idx = trimmed.indexOf("//");
+      if (idx >= 0) lines.push(trimmed.slice(idx));
+    }
+  }
+  return lines.join("\n");
+}
+
+function gcExtractExplicitReasonFromCall({ input, eventContext, toolName } = {}) {
+  const rec = record(input);
+  for (const dedicated of ["fallbackReason", "googleFallbackReason"]) {
+    const val = rec[dedicated];
+    if (typeof val === "string") {
+      const clean = sanitizeTextForLog(val, 120);
+      if (clean.length >= 4) return clean;
+    }
+  }
+  for (const key of GC_EXPLICIT_REASON_KEYS) {
+    const val = rec[key];
+    if (typeof val === "string") {
+      const hit = detectExplicitFallbackReason(val);
+      if (hit) return hit;
+    }
+  }
+  if (typeof eventContext === "string" && eventContext.trim().length > 0) {
+    const hit = detectExplicitFallbackReason(eventContext);
+    if (hit) return hit;
+  }
+  const tool = canonicalGoogleTool(toolName ?? "");
+  if (tool === "eval" && typeof rec.code === "string") {
+    const hit = detectExplicitFallbackReason(gcCommentLinesOnly(rec.code));
+    if (hit) return hit;
+  }
+  if (tool === "bash" && typeof rec.command === "string") {
+    const hit = detectExplicitFallbackReason(gcCommentLinesOnly(rec.command));
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function gcBuildNudgeMessage(target) {
+  const targetLabel = target.url ? `${target.tool} -> ${target.url}` : target.tool;
+  return (
+    `${GOOGLE_CONNECTOR_CODE}: Ưu tiên dùng Google Connector trước khi thao tác Google qua AntiFan (${targetLabel}). ` +
+    `Lệnh thay thế: \`orca sheets read\` / \`orca sheets write\` (Google Sheets), \`orca docs read\` (Google Docs), \`orca drive read\` (Google Drive). ` +
+    `Điều kiện cho qua (không khoá cứng session): ` +
+    `(1) thử chạy \`orca sheets|docs|drive\` trước — nếu Connector lỗi/thiếu quyền/không thấy file, lần gọi AntiFan tiếp theo tự động qua; ` +
+    `(2) hoặc nêu rõ lý do fallback bằng chữ (vd: ảnh trong ô, định dạng ô/màu/dropdown/chèn-xoá dòng, Slides/Forms, file lớn >570KB/>2.9MB, chưa chia sẻ cho Connector); ` +
+    `(3) nếu vẫn cần dùng AntiFan sau khi đã cân nhắc, gọi lại sẽ được cho qua và ghi log đo tỉ lệ fallback.`
+  );
+}
+
+function gcResolveDataRoot(env = process.env) {
+  const dataRoot = env.ANTIFAN_DATA_ROOT?.trim();
+  if (dataRoot) return resolve(dataRoot);
+  const configDir = env.ANTIFAN_CONFIG_DIR?.trim();
+  if (configDir) return dirname(resolve(configDir));
+  return resolve(DEFAULT_DATA_ROOT);
+}
+
+export function resolveGoogleConnectorLogPath(env = process.env) {
+  const override = env.ANTIFAN_GOOGLE_CONNECTOR_LOG_PATH?.trim();
+  if (override) return resolve(override);
+  return join(gcResolveDataRoot(env), "runtime", GOOGLE_CONNECTOR_LOG_FILE);
+}
+
+export function resolveGoogleConnectorStateDir(env = process.env) {
+  const override = env.ANTIFAN_GOOGLE_CONNECTOR_STATE_DIR?.trim();
+  if (override) return resolve(override);
+  return join(gcResolveDataRoot(env), "runtime", GOOGLE_CONNECTOR_STATE_DIR_NAME);
+}
+
+function gcSafeSessionId(sessionId) {
+  const clean = String(sessionId || "default")
+    .trim()
+    .replace(/[^A-Za-z0-9._-]/g, "_")
+    .slice(0, 96);
+  return clean && clean !== "." && clean !== ".." ? clean : "default";
+}
+
+function gcLoadState(sessionId, env = process.env, now = Date.now()) {
+  const filePath = join(resolveGoogleConnectorStateDir(env), `${gcSafeSessionId(sessionId)}.json`);
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return gcEmptyState(now);
+    if (parsed.schema !== GOOGLE_CONNECTOR_STATE_SCHEMA) return gcEmptyState(now);
+    const updatedAt = typeof parsed.updatedAt === "number" && Number.isFinite(parsed.updatedAt) ? parsed.updatedAt : 0;
+    if (updatedAt <= 0 || now - updatedAt > GOOGLE_CONNECTOR_STATE_TTL_MS) return gcEmptyState(now);
+    return {
+      schema: GOOGLE_CONNECTOR_STATE_SCHEMA,
+      nudgedCount:
+        typeof parsed.nudgedCount === "number" && Number.isFinite(parsed.nudgedCount) && parsed.nudgedCount >= 0
+          ? Math.floor(parsed.nudgedCount)
+          : 0,
+      connectorFailed: parsed.connectorFailed === true,
+      connectorFailureReason:
+        typeof parsed.connectorFailureReason === "string" && parsed.connectorFailureReason.trim()
+          ? sanitizeTextForLog(parsed.connectorFailureReason, 150)
+          : null,
+      explicitReason:
+        typeof parsed.explicitReason === "string" && parsed.explicitReason.trim()
+          ? sanitizeTextForLog(parsed.explicitReason, 120)
+          : null,
+      updatedAt,
+    };
+  } catch {
+    return gcEmptyState(now);
+  }
+}
+
+function gcSaveState(sessionId, state, env = process.env, now = Date.now()) {
+  const dir = resolveGoogleConnectorStateDir(env);
+  const filePath = join(dir, `${gcSafeSessionId(sessionId)}.json`);
+  const tmpPath = `${filePath}.tmp-${process.pid}-${now}-${Math.random().toString(36).slice(2, 6)}`;
+  const sanitizedState = {
+    schema: GOOGLE_CONNECTOR_STATE_SCHEMA,
+    nudgedCount: Math.max(0, Math.floor(state.nudgedCount)),
+    connectorFailed: state.connectorFailed === true,
+    connectorFailureReason: state.connectorFailureReason ? sanitizeTextForLog(state.connectorFailureReason, 150) : null,
+    explicitReason: state.explicitReason ? sanitizeTextForLog(state.explicitReason, 120) : null,
+    updatedAt: now,
+  };
+  try {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(tmpPath, `${JSON.stringify(sanitizedState)}\n`, "utf8");
+    renameSync(tmpPath, filePath);
+    return true;
+  } catch {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore cleanup error
+    }
+    return false;
+  }
+}
+
+function gcAppendLog(entry, env = process.env) {
+  try {
+    const logPath = resolveGoogleConnectorLogPath(env);
+    mkdirSync(dirname(logPath), { recursive: true });
+    try {
+      const fd = openSync(logPath, "r");
+      try {
+        if (fstatSync(fd).size > GOOGLE_CONNECTOR_LOG_ROTATE_BYTES) {
+          closeSync(fd);
+          renameSync(logPath, logPath.replace(/\.jsonl$/, ".1.jsonl"));
+        } else {
+          closeSync(fd);
+        }
+      } catch {
+        try {
+          closeSync(fd);
+        } catch {}
+      }
+    } catch {
+      // file does not exist yet
+    }
+    const sanitizedEntry = {
+      timestamp: entry.timestamp,
+      sessionId: gcSafeSessionId(entry.sessionId),
+      runtime: entry.runtime,
+      tool: sanitizeTextForLog(entry.tool, 80),
+      url: entry.url ? sanitizeGoogleUrlForLog(entry.url) : null,
+      allowKind: entry.allowKind,
+      reason: sanitizeTextForLog(entry.reason, 160),
+    };
+    writeFileSync(logPath, `${JSON.stringify(sanitizedEntry)}\n`, { encoding: "utf8", flag: "a" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function gcReasonFromTranscript(transcriptPath) {
+  if (!transcriptPath || !existsSync(transcriptPath)) return null;
+  let found = null;
+  let linesChecked = 0;
+  try {
+    visitLinesFromEnd(
+      transcriptPath,
+      (line) => {
+        if (linesChecked >= 20) return true;
+        linesChecked += 1;
+        try {
+          const entry = JSON.parse(line);
+          if (!entry || typeof entry !== "object") return false;
+          const typeLower = String(entry.type ?? entry.role ?? "").toLowerCase();
+          if (typeLower === "tool_result" || typeLower === "toolresult" || typeLower === "tool") return false;
+          if (entry.toolCallId || entry.toolResult) return false;
+          const candidates = [
+            entry.user_message,
+            entry.prompt,
+            entry.planner_response?.response,
+            entry.assistant_message,
+            entry.response,
+          ];
+          const msgRole = String(entry.message?.role ?? "").toLowerCase();
+          if ((msgRole === "user" || msgRole === "assistant") && typeof entry.message?.content === "string") {
+            candidates.push(entry.message.content);
+          }
+          for (const text of candidates) {
+            if (typeof text !== "string" || !text.trim()) continue;
+            const hit = detectExplicitFallbackReason(text);
+            if (hit) {
+              found = hit;
+              return true;
+            }
+          }
+        } catch {
+          // ignore malformed line
+        }
+        return false;
+      },
+      32 * 1024,
+      32 * 1024,
+    );
+  } catch {
+    return null;
+  }
+  return found;
+}
+
+function gcExtractOutputText(hookInput) {
+  const candidates = [
+    hookInput?.output,
+    hookInput?.result,
+    hookInput?.toolOutput,
+    hookInput?.response,
+    hookInput?.stdout,
+    hookInput?.stderr,
+    hookInput?.content,
+  ];
+  const parts = [];
+  for (const cand of candidates) {
+    if (typeof cand === "string" && cand.length > 0) parts.push(cand);
+    else if (Array.isArray(cand)) {
+      for (const item of cand) {
+        if (typeof item === "string") parts.push(item);
+        else if (item && typeof item === "object" && typeof item.text === "string") parts.push(item.text);
+      }
+    } else if (cand && typeof cand === "object") {
+      if (typeof cand.stdout === "string") parts.push(cand.stdout);
+      if (typeof cand.stderr === "string") parts.push(cand.stderr);
+      if (typeof cand.text === "string") parts.push(cand.text);
+      if (typeof cand.message === "string") parts.push(cand.message);
+    }
+  }
+  return parts.join("\n");
+}
+
+function gcRecordPromptReasonAgy(sessionId, hookInput, env = process.env) {
+  try {
+    const prompt = typeof hookInput?.prompt === "string" ? hookInput.prompt : "";
+    if (!prompt.trim()) return;
+    const reason = detectExplicitFallbackReason(prompt);
+    if (!reason) return;
+    const state = gcLoadState(sessionId, env);
+    state.explicitReason = reason;
+    gcSaveState(sessionId, state, env);
+  } catch {
+    // fail open
+  }
+}
+
+function gcRecordPostToolOutcomeAgy(sessionId, hookInput, env = process.env) {
+  try {
+    const mapped = mapAgyToolCall(hookInput?.toolCall);
+    const tool = canonicalGoogleTool(mapped.toolName);
+    if (tool !== "bash" && tool !== "eval") return;
+    const command = tool === "bash" ? mapped.input?.command : mapped.input?.code;
+    if (typeof command !== "string" || !command) return;
+
+    const failure = detectOrcaConnectorFailure({
+      command,
+      isError: hookInput?.isError === true,
+      exitCode: hookInput?.exitCode ?? hookInput?.code ?? hookInput?.status,
+      error: hookInput?.error,
+      outputText: gcExtractOutputText(hookInput),
+    });
+    if (!failure) return;
+
+    const state = gcLoadState(sessionId, env);
+    state.connectorFailed = true;
+    state.connectorFailureReason = failure;
+    gcSaveState(sessionId, state, env);
+  } catch {
+    // fail open
+  }
+}
+
+export function evaluateGoogleConnectorGateAgy({
+  mapped,
+  hookInput = {},
+  sessionId = "default",
+  env = process.env,
+  now = Date.now(),
+} = {}) {
+  try {
+    const target = detectGoogleConnectorTarget({
+      toolName: mapped?.toolName,
+      input: mapped?.input,
+      serverName: mapped?.serverName,
+    });
+    if (!target) return null;
+
+    const state = gcLoadState(sessionId, env, now);
+    const eventContext = [
+      typeof hookInput?.fallbackReason === "string" ? hookInput.fallbackReason : "",
+      typeof hookInput?.reason === "string" ? hookInput.reason : "",
+      typeof hookInput?.context === "string" ? hookInput.context : "",
+      typeof hookInput?.prompt === "string" ? hookInput.prompt : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    let callExplicitReason = gcExtractExplicitReasonFromCall({
+      input: mapped?.input,
+      eventContext,
+      toolName: mapped?.toolName,
+    });
+    if (!callExplicitReason && !state.explicitReason && !state.connectorFailed && state.nudgedCount === 0) {
+      callExplicitReason = gcReasonFromTranscript(hookInput?.transcriptPath);
+    }
+
+    const allow = (allowKind, reason) => {
+      const cleanReason = sanitizeTextForLog(reason, 160);
+      const nextState = {
+        ...state,
+        ...(allowKind === "explicit_reason" ? { explicitReason: sanitizeTextForLog(cleanReason, 120) } : {}),
+        updatedAt: now,
+      };
+      gcSaveState(sessionId, nextState, env, now);
+      gcAppendLog(
+        {
+          timestamp: new Date(now).toISOString(),
+          sessionId,
+          runtime: "agy",
+          tool: target.tool,
+          url: target.url,
+          allowKind,
+          reason: cleanReason,
+        },
+        env,
+      );
+      return null;
+    };
+
+    if (state.connectorFailed) {
+      return allow("connector_failed", state.connectorFailureReason || "orca google connector failed in session");
+    }
+
+    const explicit = callExplicitReason ?? state.explicitReason;
+    if (explicit) {
+      return allow("explicit_reason", explicit);
+    }
+
+    if (state.nudgedCount >= 1) {
+      return allow("post_nudge", "retried after GOOGLE_CONNECTOR_FIRST nudge");
+    }
+
+    const saved = gcSaveState(
+      sessionId,
+      {
+        ...state,
+        nudgedCount: state.nudgedCount + 1,
+        updatedAt: now,
+      },
+      env,
+      now,
+    );
+    // Fail-open when state storage cannot be persisted so we never trap the session in a repeat nudge loop.
+    if (!saved) return null;
+
+    return gcBuildNudgeMessage(target);
+  } catch {
+    return null;
+  }
+}
+
 const WORKER_DISPATCH_TOOLS = new Set(["terminal.create", "terminal.write"]);
 
 async function main() {
@@ -1097,11 +1955,25 @@ async function main() {
   }
 
   const terminalId = process.env.ANTIFAN_TERMINAL_SESSION_ID?.trim();
+  const googleSessionId =
+    typeof input.conversationId === "string" && input.conversationId.trim()
+      ? input.conversationId.trim()
+      : terminalId || "default";
+
+  if (eventName === "PreInvocation") {
+    gcRecordPromptReasonAgy(googleSessionId, input);
+  } else if (eventName === "PostToolUse") {
+    gcRecordPostToolOutcomeAgy(googleSessionId, input);
+  }
+
   if (!terminalId) {
     let denial = null;
     if (eventName === "PreToolUse") {
       const mapped = mapAgyToolCall(input.toolCall);
-      denial = soloDevCliSafetyDenial(mapped, input.cwd) ?? (await appRestartDenial(mapped));
+      denial =
+        soloDevCliSafetyDenial(mapped, input.cwd) ??
+        (await appRestartDenial(mapped)) ??
+        evaluateGoogleConnectorGateAgy({ mapped, hookInput: input, sessionId: googleSessionId });
     }
     if (denial) emitAndExit(JSON.stringify({ decision: "deny", reason: denial }));
     else emitAndExit(eventName === "PreToolUse" ? "{\"decision\":\"allow\"}" : "{}");
@@ -1121,7 +1993,13 @@ async function main() {
   if (eventName === "PreToolUse") {
     preMapped = mapAgyToolCall(input.toolCall);
     if (!isGuardedPreTool(preMapped)) {
-      emitAndExit("{\"decision\":\"allow\"}");
+      const googleDenial = evaluateGoogleConnectorGateAgy({
+        mapped: preMapped,
+        hookInput: input,
+        sessionId: googleSessionId,
+      });
+      if (googleDenial) emitAndExit(JSON.stringify({ decision: "deny", reason: googleDenial }));
+      else emitAndExit("{\"decision\":\"allow\"}");
       return;
     }
     const denial = soloDevCliSafetyDenial(preMapped, input.cwd) ?? (await appRestartDenial(preMapped));
@@ -1143,7 +2021,18 @@ async function main() {
 
   const leaderStatus = checkLeaderRegistry(terminalId);
   if (leaderStatus === "not-leader") {
-    emitAndExit(eventName === "PreToolUse" ? "{\"decision\":\"allow\"}" : "{}");
+    if (eventName === "PreToolUse") {
+      const mapped = preMapped ?? mapAgyToolCall(input.toolCall);
+      const googleDenial = evaluateGoogleConnectorGateAgy({
+        mapped,
+        hookInput: input,
+        sessionId: googleSessionId,
+      });
+      if (googleDenial) emitAndExit(JSON.stringify({ decision: "deny", reason: googleDenial }));
+      else emitAndExit("{\"decision\":\"allow\"}");
+      return;
+    }
+    emitAndExit("{}");
     return;
   }
 
@@ -1156,13 +2045,35 @@ async function main() {
   }
 
   if (!existsSync(OMP_LEADER_GUARD)) {
-    emitAndExit(eventName === "PreToolUse" ? "{\"decision\":\"allow\"}" : "{}");
+    if (eventName === "PreToolUse") {
+      const mapped = preMapped ?? mapAgyToolCall(input.toolCall);
+      const googleDenial = evaluateGoogleConnectorGateAgy({
+        mapped,
+        hookInput: input,
+        sessionId: googleSessionId,
+      });
+      if (googleDenial) emitAndExit(JSON.stringify({ decision: "deny", reason: googleDenial }));
+      else emitAndExit("{\"decision\":\"allow\"}");
+      return;
+    }
+    emitAndExit("{}");
     return;
   }
 
   const guard = await import(pathToFileURL(OMP_LEADER_GUARD).href);
   if (leaderStatus !== "leader" && !(await guard.isLeaderTerminal())) {
-    emitAndExit(eventName === "PreToolUse" ? "{\"decision\":\"allow\"}" : "{}");
+    if (eventName === "PreToolUse") {
+      const mapped = preMapped ?? mapAgyToolCall(input.toolCall);
+      const googleDenial = evaluateGoogleConnectorGateAgy({
+        mapped,
+        hookInput: input,
+        sessionId: googleSessionId,
+      });
+      if (googleDenial) emitAndExit(JSON.stringify({ decision: "deny", reason: googleDenial }));
+      else emitAndExit("{\"decision\":\"allow\"}");
+      return;
+    }
+    emitAndExit("{}");
     return;
   }
 
@@ -1199,6 +2110,15 @@ async function main() {
 
     if (refusal) {
       emitAndExit(JSON.stringify({ decision: "deny", reason: refusal.reason }));
+      return;
+    }
+    const googleDenial = evaluateGoogleConnectorGateAgy({
+      mapped,
+      hookInput: input,
+      sessionId: googleSessionId,
+    });
+    if (googleDenial) {
+      emitAndExit(JSON.stringify({ decision: "deny", reason: googleDenial }));
       return;
     }
     emitAndExit("{\"decision\":\"allow\"}");
