@@ -1662,9 +1662,25 @@ function updateToolbarForMeTtlButtons(): void {
 
 function renderForMeToolbarUi(): void {
   const now = Date.now();
+  const inForMeWindow = isPersonalOwnerWindow();
+  if (!inForMeWindow) {
+    if (forMeLockPill) {
+      forMeLockPill.classList.remove('is-unlocked');
+      forMeLockPill.style.display = 'none';
+    }
+    if (forMeLockPillText) forMeLockPillText.textContent = '';
+    if (btnForMeLockNow) btnForMeLockNow.style.display = 'none';
+    if (forMeApprovalNotice) forMeApprovalNotice.style.display = 'none';
+    releaseOverlay('for-me-approval');
+    if (toolbarForMeTimer) {
+      clearInterval(toolbarForMeTimer);
+      toolbarForMeTimer = null;
+    }
+    return;
+  }
+
   const grants = toolbarForMeState.activeGrants.filter((g) => typeof g.expiresAt === 'number' && g.expiresAt > now);
   const pending = toolbarForMeState.pendingRequests;
-  const inForMeWindow = isPersonalOwnerWindow();
 
   if (forMeLockPill && forMeLockPillText) {
     if (grants.length > 0) {
@@ -1673,19 +1689,16 @@ function renderForMeToolbarUi(): void {
       forMeLockPillText.textContent = `🔓 Đang mở cho Agent · ${formatToolbarCountdown(maxExpiry - now)}`;
       forMeLockPill.style.display = 'inline-flex';
       if (btnForMeLockNow) btnForMeLockNow.style.display = 'inline-flex';
-    } else if (inForMeWindow) {
+    } else {
       forMeLockPill.classList.remove('is-unlocked');
       forMeLockPillText.textContent = '🔒 For Me · Đã khoá Agent';
       forMeLockPill.style.display = 'inline-flex';
-      if (btnForMeLockNow) btnForMeLockNow.style.display = 'none';
-    } else {
-      forMeLockPill.style.display = 'none';
       if (btnForMeLockNow) btnForMeLockNow.style.display = 'none';
     }
   }
 
   if (forMeApprovalNotice) {
-    const head = inForMeWindow ? pending[0] : undefined;
+    const head = pending[0];
     if (head) {
       const agentStr = head.agentPid ? `${head.agentLabel || 'Agent'} (PID ${head.agentPid})` : (head.agentLabel || 'Agent không rõ');
       if (forMeToolbarAgent) forMeToolbarAgent.textContent = agentStr;
@@ -5199,8 +5212,8 @@ async function initToolbar() {
       activeTabId = (s.activeTabId as string) || '';
       if (s.projectWindow && typeof s.projectWindow === 'object') {
         currentProjectWindow = s.projectWindow as typeof currentProjectWindow;
-        renderForMeToolbarUi();
       }
+      renderForMeToolbarUi();
       if (s.bookmarks) currentBookmarks = s.bookmarks as unknown as Array<{ id: string; title: string; url: string }>;
       if (s.activeChromeProfile) activeProfileInfo = s.activeChromeProfile;
       if (s.chromeProfiles) availableChromeProfiles = s.chromeProfiles as unknown as unknown[];
@@ -5236,8 +5249,8 @@ async function initToolbar() {
       activeTabId = state.activeTabId || '';
       if (state.projectWindow && typeof state.projectWindow === 'object') {
         currentProjectWindow = state.projectWindow;
-        renderForMeToolbarUi();
       }
+      renderForMeToolbarUi();
       // Kick off the identity read without blocking the toolbar: a main process
       // that stalls here would freeze tabs, profiles and bookmarks. The checklist
       // paints its pending state until the answer lands.

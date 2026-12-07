@@ -152,6 +152,7 @@ import {
   PROJECT_WINDOW_CHANNELS,
   PERSONAL_OWNER_CHANNELS,
   PERSONAL_OWNER_DEFAULT_TTL_MINUTES,
+  type PersonalOwnerLockUiState,
   type PersonalOwnerTtlMinutes,
   type ProjectOpenListCandidate,
   type ProjectOpenListResult,
@@ -1196,13 +1197,39 @@ function broadcastPersonalOwnerLockState(): void {
   if (!personalOwnerLock) return;
   const state = personalOwnerLock.getUiState();
   for (const shell of liveProjectShells()) {
-    for (const view of [shell.toolbarView, shell.sidebarView]) {
-      const contents = view?.webContents;
-      if (contents && !contents.isDestroyed()) {
-        safeSendWebContents(contents, PERSONAL_OWNER_CHANNELS.STATE_CHANGED, state);
+    const isPersonal = isPersonalOwnerShell(shell);
+    if (isPersonal) {
+      const toolbarContents = shell.toolbarView?.webContents;
+      if (toolbarContents && !toolbarContents.isDestroyed()) {
+        safeSendWebContents(toolbarContents, PERSONAL_OWNER_CHANNELS.STATE_CHANGED, state);
+      }
+    }
+    if (isPersonal || shell.owner.kind === 'unassigned') {
+      const sidebarContents = shell.sidebarView?.webContents;
+      if (sidebarContents && !sidebarContents.isDestroyed()) {
+        safeSendWebContents(sidebarContents, PERSONAL_OWNER_CHANNELS.STATE_CHANGED, state);
       }
     }
   }
+}
+
+function getPersonalOwnerLockUiStateForSender(sender?: Electron.WebContents): PersonalOwnerLockUiState {
+  if (sender) {
+    const shell =
+      liveProjectShells().find(
+        (s) =>
+          s.toolbarView?.webContents === sender ||
+          s.sidebarView?.webContents === sender ||
+          s.window.webContents === sender,
+      ) ?? shellForPickerContents(sender);
+    if (shell && !isPersonalOwnerShell(shell)) {
+      const isToolbar = shell.toolbarView?.webContents === sender;
+      if (isToolbar || shell.owner.kind !== 'unassigned') {
+        return { pendingRequests: [], activeGrants: [], now: Date.now() };
+      }
+    }
+  }
+  return ensurePersonalOwnerLock().getUiState();
 }
 
 function ensurePersonalOwnerLock(): PersonalOwnerLockService {
@@ -4585,7 +4612,7 @@ export const PROJECT_WINDOW_ROUTES: readonly IpcRoute[] = [
     channel: PERSONAL_OWNER_CHANNELS.GET_STATE,
     surface: PROJECT_WINDOW_ROUTE_SURFACES,
     kind: 'handle',
-    run: () => ensurePersonalOwnerLock().getUiState(),
+    run: (_target, event) => getPersonalOwnerLockUiStateForSender(event?.sender),
   },
   {
     channel: PERSONAL_OWNER_CHANNELS.APPROVE,
@@ -6184,4 +6211,16 @@ export function resetProjectWebForTesting(): void {
   for (const shell of liveProjectShells()) {
     dockIntent.clear(shell.owner.kind === 'project' ? shell.owner.projectId : '');
   }
+}
+
+export function ensurePersonalOwnerLockForTesting(): PersonalOwnerLockService {
+  return ensurePersonalOwnerLock();
+}
+
+export function broadcastPersonalOwnerLockStateForTesting(): void {
+  broadcastPersonalOwnerLockState();
+}
+
+export function getPersonalOwnerLockUiStateForSenderForTesting(sender?: Electron.WebContents): PersonalOwnerLockUiState {
+  return getPersonalOwnerLockUiStateForSender(sender);
 }

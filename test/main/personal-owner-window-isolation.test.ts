@@ -40,8 +40,12 @@ import {
   type AuthenticatedCapabilityContext,
 } from '../../src/shared/control-plane-contracts';
 import type { AntiFanTab } from '../../src/shared/contracts';
+import { PERSONAL_OWNER_CHANNELS } from '../../src/shared/contracts';
 import {
+  broadcastPersonalOwnerLockStateForTesting,
+  ensurePersonalOwnerLockForTesting,
   getBridgeAnchorOwnerKeyForTesting,
+  getPersonalOwnerLockUiStateForSenderForTesting,
   handleProjectWebForTesting,
   projectRegistry,
   projectWindowAuthority,
@@ -130,7 +134,12 @@ describe('For Me isolated Chromium shell, titlebar sync, and non-interference wi
   let alphaDir = '';
   let betaDir = '';
   let forMeDir = '';
-  let sidebarSender: { isDestroyed: () => boolean; focus: () => void; send: () => void };
+  let sidebarSender: { isDestroyed: () => boolean; focus: () => void; send: (c?: string, p?: unknown) => void };
+  const sentByShellKey = new Map<string, { toolbar: Array<{ channel: string; payload: unknown }>; sidebar: Array<{ channel: string; payload: unknown }> }>();
+  const webContentsByShellKey = new Map<string, {
+    toolbar: Electron.WebContents;
+    sidebar: Electron.WebContents;
+  }>();
 
   function makeHostDouble(shell: ProjectWindowShell): NativeTabHost {
     const key = ownerKey(shell.owner);
@@ -196,8 +205,18 @@ describe('For Me isolated Chromium shell, titlebar sync, and non-interference wi
   function installFreshManager(): void {
     createdShells.clear();
     createdHosts.clear();
+    sentByShellKey.clear();
+    webContentsByShellKey.clear();
     resetProjectWebForTesting();
-    sidebarSender = { isDestroyed: () => false, focus: () => {}, send: () => {} };
+    const unassignedSent = { toolbar: [] as Array<{ channel: string; payload: unknown }>, sidebar: [] as Array<{ channel: string; payload: unknown }> };
+    sentByShellKey.set('unassigned', unassignedSent);
+    sidebarSender = {
+      isDestroyed: () => false,
+      isCrashed: () => false,
+      mainFrame: {},
+      focus: () => {},
+      send: (channel: string, payload: unknown) => { unassignedSent.sidebar.push({ channel, payload }); },
+    } as unknown as { isDestroyed: () => boolean; focus: () => void; send: (c?: string, p?: unknown) => void };
 
     setProjectWindowHostFactoryForTesting((shell) => makeHostDouble(shell));
     setProjectWindowManagerForTesting(new ProjectWindowManager({
@@ -205,6 +224,27 @@ describe('For Me isolated Chromium shell, titlebar sync, and non-interference wi
         const key = ownerKey(owner);
         const title = owner.kind === 'project' ? (titleByProjectId.get(owner.projectId) ?? owner.projectId) : 'Unassigned';
         const win = new IsolationWindowDouble(title);
+        const sent = sentByShellKey.get(key) ?? { toolbar: [], sidebar: [] };
+        sentByShellKey.set(key, sent);
+        const toolbarWebContents = {
+          id: Math.floor(Math.random() * 100000) + 1000,
+          isDestroyed: () => win.destroyed,
+          isCrashed: () => false,
+          mainFrame: {},
+          focus: () => {},
+          send: (channel: string, payload: unknown) => { sent.toolbar.push({ channel, payload }); },
+        } as unknown as Electron.WebContents;
+        const sidebarWebContents = owner.kind === 'unassigned'
+          ? (sidebarSender as unknown as Electron.WebContents)
+          : ({
+              id: Math.floor(Math.random() * 100000) + 2000,
+              isDestroyed: () => win.destroyed,
+              isCrashed: () => false,
+              mainFrame: {},
+              focus: () => {},
+              send: (channel: string, payload: unknown) => { sent.sidebar.push({ channel, payload }); },
+            } as unknown as Electron.WebContents);
+        webContentsByShellKey.set(key, { toolbar: toolbarWebContents, sidebar: sidebarWebContents });
         const shellObj: IsolationShellDouble = {
           owner,
           window: win as unknown as Electron.BrowserWindow,
@@ -214,10 +254,10 @@ describe('For Me isolated Chromium shell, titlebar sync, and non-interference wi
           titleState: title,
           get title() { return shellObj.titleState; },
           get docked() { return shellObj.dockState; },
-          sidebarView: owner.kind === 'unassigned'
-            ? ({ webContents: sidebarSender } as unknown as Electron.WebContentsView)
-            : null,
-          toolbarView: null,
+          sidebarView: { webContents: sidebarWebContents } as unknown as Electron.WebContentsView,
+          toolbarView: owner.kind === 'unassigned'
+            ? null
+            : ({ webContents: toolbarWebContents } as unknown as Electron.WebContentsView),
           frameBackdropView: null,
           setDockLender: () => {},
           setManagerOverlayActive: () => {},
@@ -611,5 +651,95 @@ describe('For Me isolated Chromium shell, titlebar sync, and non-interference wi
     assert.equal(alphaHostState.tabs.some((t) => t.partition === PERSONAL_OWNER_PARTITION), false);
     assert.equal(state.projects[PERSONAL_OWNER_PROJECT_ID]?.tabCount, 1);
     assert.equal(state.projects[ALPHA_PROJECT_ID]?.tabCount, 1);
+  });
+
+  it('4. scopes PERSONAL_OWNER_CHANNELS broadcasts and GET_STATE reads away from normal project shells', async () => {
+    installFreshManager();
+    await projectWindowAuthority.ensureProjectWindow({ kind: 'unassigned' }, 'user');
+    await projectWindowAuthority.ensureProjectWindow({ kind: 'project', projectId: ALPHA_PROJECT_ID }, 'user-dock');
+    await projectWindowAuthority.ensureProjectWindow({ kind: 'project', projectId: PERSONAL_OWNER_PROJECT_ID }, 'user-dock');
+
+    const lock = ensurePersonalOwnerLockForTesting();
+    lock.revokeAllGrants();
+
+    const firstReq = lock.requestApproval({
+      capability: 'anti.browser.tabs.create',
+      attachmentId: 'att-ipc-iso-1',
+      agentLabel: 'Isolation Agent',
+      agentPid: 7777,
+      tabId: PERSONAL_OWNER_PROJECT_ID,
+      tabTitle: 'For Me',
+    });
+    assert.ok(firstReq.request?.id, 'pending request should be created');
+    const grantRes = lock.approveRequest(firstReq.request!.id, 20);
+    assert.equal(grantRes.ok, true);
+
+    const secondReq = lock.requestApproval({
+      capability: 'anti.browser.tabs.create',
+      attachmentId: 'att-ipc-iso-2',
+      agentLabel: 'Second Agent',
+      agentPid: 8888,
+      tabId: PERSONAL_OWNER_PROJECT_ID,
+      tabTitle: 'For Me',
+    });
+    assert.ok(secondReq.request?.id, 'second pending request should exist');
+
+    sentByShellKey.get('unassigned')!.sidebar.length = 0;
+    sentByShellKey.get(`project:${ALPHA_PROJECT_ID}`)!.toolbar.length = 0;
+    sentByShellKey.get(`project:${ALPHA_PROJECT_ID}`)!.sidebar.length = 0;
+    sentByShellKey.get(`project:${PERSONAL_OWNER_PROJECT_ID}`)!.toolbar.length = 0;
+    sentByShellKey.get(`project:${PERSONAL_OWNER_PROJECT_ID}`)!.sidebar.length = 0;
+
+    broadcastPersonalOwnerLockStateForTesting();
+
+    const alphaSent = sentByShellKey.get(`project:${ALPHA_PROJECT_ID}`)!;
+    const forMeSent = sentByShellKey.get(`project:${PERSONAL_OWNER_PROJECT_ID}`)!;
+    const unassignedSent = sentByShellKey.get('unassigned')!;
+
+    assert.equal(
+      alphaSent.toolbar.filter((f) => f.channel === PERSONAL_OWNER_CHANNELS.STATE_CHANGED).length,
+      0,
+      'Alpha toolbar must never receive For Me lock broadcasts',
+    );
+    assert.equal(
+      alphaSent.sidebar.filter((f) => f.channel === PERSONAL_OWNER_CHANNELS.STATE_CHANGED).length,
+      0,
+      'Alpha sidebar must never receive For Me lock broadcasts',
+    );
+    assert.equal(
+      forMeSent.toolbar.filter((f) => f.channel === PERSONAL_OWNER_CHANNELS.STATE_CHANGED).length,
+      1,
+      'For Me toolbar should receive state broadcasts',
+    );
+    assert.equal(
+      unassignedSent.sidebar.filter((f) => f.channel === PERSONAL_OWNER_CHANNELS.STATE_CHANGED).length,
+      1,
+      'Unassigned manager sidebar should receive state broadcasts',
+    );
+
+    const alphaToolbarState = getPersonalOwnerLockUiStateForSenderForTesting(
+      webContentsByShellKey.get(`project:${ALPHA_PROJECT_ID}`)!.toolbar,
+    );
+    const alphaSidebarState = getPersonalOwnerLockUiStateForSenderForTesting(
+      webContentsByShellKey.get(`project:${ALPHA_PROJECT_ID}`)!.sidebar,
+    );
+    assert.deepEqual(alphaToolbarState.activeGrants, []);
+    assert.deepEqual(alphaToolbarState.pendingRequests, []);
+    assert.deepEqual(alphaSidebarState.activeGrants, []);
+    assert.deepEqual(alphaSidebarState.pendingRequests, []);
+
+    const forMeToolbarState = getPersonalOwnerLockUiStateForSenderForTesting(
+      webContentsByShellKey.get(`project:${PERSONAL_OWNER_PROJECT_ID}`)!.toolbar,
+    );
+    const unassignedSidebarState = getPersonalOwnerLockUiStateForSenderForTesting(
+      webContentsByShellKey.get('unassigned')!.sidebar,
+    );
+    assert.equal(forMeToolbarState.activeGrants.length, 1);
+    assert.equal(forMeToolbarState.pendingRequests.length, 1);
+    assert.equal(unassignedSidebarState.activeGrants.length, 1);
+    assert.equal(unassignedSidebarState.pendingRequests.length, 1);
+
+    lock.revokeAllGrants();
+    lock.dispose();
   });
 });

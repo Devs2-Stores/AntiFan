@@ -95,6 +95,7 @@ function applyShellScope(source) {
       if (changed && typeof renderTabs === 'function') renderTabs();
     });
   }
+  if (typeof renderForMeLockUi === 'function') renderForMeLockUi();
 }
 
 function shellScopeActionPlan(scope) {
@@ -2149,6 +2150,7 @@ function selectWebForWorkspace(parentProjectId, ws, options) {
   document.body.classList.add('is-web-shown');
   renderTabs();
   webDockedProjectId = targetProjectId;
+  if (typeof renderForMeLockUi === 'function') renderForMeLockUi();
   const payload = { op: 'dock', projectId: targetProjectId, rect: webSlotRect() };
   if (ws.workspaceId) payload.workspaceId = ws.workspaceId;
   if (ws.rootPath) payload.workspaceRoot = ws.rootPath;
@@ -2183,6 +2185,7 @@ function selectWebForProject(projectId, options) {
   document.body.classList.add('is-web-shown');
   renderTabs();
   webDockedProjectId = projectId;
+  if (typeof renderForMeLockUi === 'function') renderForMeLockUi();
   void api.projectWeb({ op: 'dock', projectId, rect: webSlotRect() }).then(applyWebState).catch(() => {});
   if (projectSelectOpen) closeProjectSelect({ clearSearch: Boolean(options && options.clearSearch) });
 }
@@ -2197,6 +2200,7 @@ function clearWebSelection(skipHide, skipRender) {
   webOverlayActive = false;
   try { document.documentElement?.classList?.remove('is-web-overlay'); } catch {}
   document.body.classList.remove('is-web-shown');
+  if (typeof renderForMeLockUi === 'function') renderForMeLockUi();
   if (docked && !skipHide && api && api.projectWeb) {
     void api.projectWeb({ op: 'hide', projectId: docked }).then(applyWebState).catch(() => {});
   }
@@ -2883,7 +2887,25 @@ function updateForMeTtlButtons() {
   }
 }
 
+function isViewingForMeProject() {
+  return isPersonalOwnerProject(webSelectedProjectId) || isPersonalOwnerProject(shellScope.projectId);
+}
+
 function renderForMeLockUi() {
+  const bannerWasVisible = Boolean(forMeUnlockBannerEl && !forMeUnlockBannerEl.hidden);
+  if (!isViewingForMeProject()) {
+    if (forMeUnlockBannerTextEl) forMeUnlockBannerTextEl.textContent = '';
+    if (forMeUnlockBannerEl) forMeUnlockBannerEl.hidden = true;
+    if (forMeApprovalOverlayEl) forMeApprovalOverlayEl.style.display = 'none';
+    syncWebOverlay();
+    if (bannerWasVisible) scheduleWebRect();
+    if (forMeCountdownTimer) {
+      clearInterval(forMeCountdownTimer);
+      forMeCountdownTimer = null;
+    }
+    return;
+  }
+
   const now = Date.now();
   const grants = Array.isArray(forMeUiState.activeGrants)
     ? forMeUiState.activeGrants.filter((g) => g && typeof g.expiresAt === 'number' && g.expiresAt > now)
@@ -2901,6 +2923,9 @@ function renderForMeLockUi() {
     } else {
       forMeUnlockBannerTextEl.textContent = '';
       forMeUnlockBannerEl.hidden = true;
+    }
+    if (Boolean(forMeUnlockBannerEl.hidden) === bannerWasVisible) {
+      scheduleWebRect();
     }
   }
 
