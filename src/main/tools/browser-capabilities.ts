@@ -44,7 +44,6 @@ import { registerQaProbeCapabilities } from './qa-probe-capabilities';
 import { registerSheetCapabilities } from './sheet-capabilities';
 import { registerPerfCapabilities } from './perf-capabilities';
 import { registerExtractCapabilities } from './extract-capabilities';
-import { registerHrvLoginCapabilities } from './hrv-login-capabilities';
 import { registerProjectCapabilities } from './project-capabilities';
 import { unlockStorefront } from './storefront-unlock';
 import { recordFallbackTelemetry, FallbackTelemetryPayload } from '../telemetry/fallback-recorder';
@@ -4072,7 +4071,6 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
   registerSheetCapabilities(catalogue, browser);
   registerPerfCapabilities(catalogue, browser, getWorkspaceRoot);
   registerExtractCapabilities(catalogue, browser);
-  registerHrvLoginCapabilities(catalogue);
   registerProjectCapabilities(catalogue, browser, getWorkspaceRoot);
 
   catalogue.register({

@@ -10,6 +10,7 @@ import {
   classifyOrgToken,
   parseRefreshAllOutput,
   readTokenStoreMetadata,
+  resolveHrvEntry,
 } from "../../scripts/leader/hrv-token-check.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -286,5 +287,27 @@ describe("hrv-token-check CLI offline integration", () => {
     const rMissing = runCheck(["--auth-file", expStore, "--org", "999999", "--no-refresh"], env);
     assert.equal(rMissing.code, 1);
     assert.equal(JSON.parse(rMissing.stdout).orgs[0].status, "invalid_grant");
+  });
+
+  test("resolveHrvEntry resolves Windows npm hrv entry to node directly and honors PATH stub first", () => {
+    if (process.platform !== "win32") return;
+    const fakeEntry = path.win32.join("C:\\FakeAppData", "npm", "node_modules", "@local", "haravan-theme-ops-cli", "dist", "index.js");
+    const direct = resolveHrvEntry("hrv", { APPDATA: "C:\\FakeAppData" }, (p) => p === fakeEntry);
+    assert.deepEqual(direct, { mode: "node", target: fakeEntry });
+
+    const stubDir = "C:\\StubBin";
+    const npmDir = "C:\\FakeAppData\\npm";
+    const stubCmd = path.win32.join(stubDir, "hrv.cmd");
+    const npmCmd = path.win32.join(npmDir, "hrv.cmd");
+    const exists = (p) => p === stubCmd || p === npmCmd || p === fakeEntry;
+
+    assert.deepEqual(resolveHrvEntry("hrv", { APPDATA: "C:\\FakeAppData", PATH: `${stubDir};${npmDir}` }, exists), {
+      mode: "shell",
+      target: stubCmd,
+    });
+    assert.deepEqual(resolveHrvEntry("hrv", { APPDATA: "C:\\FakeAppData", PATH: `${npmDir};${stubDir}` }, exists), {
+      mode: "node",
+      target: fakeEntry,
+    });
   });
 });

@@ -550,9 +550,6 @@
  "theme.transaction.resolve_hold": {
   "idempotentHint": true
  },
- "anti.hrv.clean_login": {
-  "destructiveHint": false
- },
  "anti.project.list": {
   "readOnlyHint": true
  }

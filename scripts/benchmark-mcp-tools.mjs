@@ -357,7 +357,6 @@ function plan(ctx) {
 const SKIPPED = {
   'anti.telemetry.record_fallback': 'appends fallback telemetry rows to the shared telemetry store',
   'theme.unlock_storefront': 'submits a storefront /password form with per-host rate-limit cooldown; the synthetic storefront has no password wall',
-  'anti.hrv.clean_login': 'launches real desktop Chrome for Haravan OTP login on WinSta0\\Default outside synthetic benchmark scope',
   'theme.cockpit_mark': 'mutates a theme checklist scope on disk',
   'theme.cockpit_mark_page': 'mutates a theme checklist scope on disk',
   'theme.cockpit_add_item': 'mutates a theme checklist scope on disk',

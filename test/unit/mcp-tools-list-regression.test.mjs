@@ -23,12 +23,12 @@ const ENV_KEYS = [
 ];
 
 const STRUCTURAL_DIGESTS = Object.freeze({
-  full: '98189991e48ed5c81b90e958bb7e099110c17b3c0609494b98208d4058864d7e',
-  qa: '2ddffaeaa8a7e3cd8ff31ebf85588c86d92deec58f609afcc1e70c1ccb8a6a02',
-  leader: 'cc42d5352f3283550f4b238f3f2e3fffe8afd9df6efc319edab6f051cb5ddbd9',
+  full: '99d659ca6830172d8e224f1981ee5fc4c9fb58d007163ba543f991ebd5f4b73a',
+  qa: 'f0790cd9a84c33d397367b171f14fd80dd48f3b997d6a1f50e9e0323f1693e0d',
+  leader: '4fb4b37d8a273334b99ef22aae21573d8c22fa138d0fb354beeab84cdfb2f749',
   'core-admin': '170a1afe40897e0b2cc877c9823c36abbe10d9ab713c9b1e1b3862f971ffb22c',
   device: 'decccb7c2212040e097afba623bf8088e5933a38b56f3b2c4520f446d09e765d',
-  rawDefs: 'eaa69f3ea8f3273c9b84cf1385859905fd948ad0cddbcf234e114291af594e7c',
+  rawDefs: '5059416878ce54fe5fe11d15cf47ceee7a16e48815e057499078a9de3f3a7558',
 });
 
 const REDUCTION_CEILINGS = Object.freeze({

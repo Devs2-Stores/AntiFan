@@ -1,10 +1,5 @@
-import { describe, it, afterEach, after } from 'node:test';
+import { describe, it, afterEach } from 'node:test';
 import * as assert from 'node:assert';
-import * as fs from 'node:fs';
-import * as http from 'node:http';
-import * as os from 'node:os';
-import * as path from 'node:path';
-import { spawn } from 'node:child_process';
 import { BrowserTarget, CapabilityError, issueRuntimeLease, makeControlPlaneId } from '../../src/shared/control-plane-contracts';
 import {
   StorefrontUnlockState,
@@ -26,17 +21,6 @@ import { buildMcpToolList } from '../../src/main/mcp/mcp-tool-list';
 import { STOREFRONT_PASSWORD_RECOVERY, isStorefrontPasswordUrl } from '../../src/main/qa/theme-qa-workflow';
 import { NativeTabHost, isCdpQuietAuthUrl } from '../../src/main/browser/native-tab-host';
 import { createShellDouble } from '../support/project-window-shell-double';
-
-const REPO_ROOT = ((): string => {
-  let dir = __dirname;
-  for (let i = 0; i < 6; i++) {
-    if (fs.existsSync(path.join(dir, 'scripts', 'leader', 'hrv-clean-login.mjs'))) return dir;
-    const parent = path.dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return 'E:\\Work\\apps\\AntiFan';
-})();
 
 const TARGET: BrowserTarget = {
   projectId: 'project-1',
@@ -693,158 +677,5 @@ describe('NativeTabHost CDP attach guard on sign-in origins', () => {
     await host.applyCdpDeviceEmulationStateNow(wc, { id: 'p', width: 390, height: 844, mobile: true, category: 'mobile', deviceScaleFactor: 3 });
     assert.deepStrictEqual(attachCalls, ['attach']);
     assert.ok(cdp.includes('Emulation.setDeviceMetricsOverride'));
-  });
-});
-
-// ---------------------------------------------------------------------------
-// scripts/leader/hrv-clean-login.mjs
-// ---------------------------------------------------------------------------
-describe('scripts/leader/hrv-clean-login.mjs', () => {
-  const SCRIPT = path.join(REPO_ROOT, 'scripts', 'leader', 'hrv-clean-login.mjs');
-  const OTP_FETCH = path.join(REPO_ROOT, 'scripts', 'leader', 'otp-fetch.mjs');
-  const TEMP = fs.mkdtempSync(path.join(os.tmpdir(), 'hrv-clean-login-test-'));
-  const servers = new Set<http.Server>();
-  let seq = 0;
-  const OTP = 'A7Q93Z';
-
-  after(() => {
-    for (const server of servers) {
-      server.closeAllConnections?.();
-      server.close();
-    }
-    fs.rmSync(TEMP, { recursive: true, force: true });
-  });
-
-  async function fakeWorker(answer: () => Record<string, unknown>): Promise<string> {
-    const server = http.createServer((_req, res) => {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ serverNow: Date.now(), ...answer() }));
-    });
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    servers.add(server);
-    return `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-  }
-
-  function fakeHrv(lifetimeMs: number, exitCode: number): { bin: string; startedMarker: string } {
-    const id = ++seq;
-    const bin = path.join(TEMP, `fake-hrv-${id}.js`);
-    const startedMarker = path.join(TEMP, `hrv-started-${id}.txt`);
-    fs.writeFileSync(
-      bin,
-      `require('node:fs').writeFileSync(${JSON.stringify(startedMarker)}, process.argv.slice(2).join(' '));\nconsole.log('Listening for the browser on http://localhost:9999/login');\nsetTimeout(() => process.exit(${exitCode}), ${lifetimeMs});\n`
-    );
-    return { bin, startedMarker };
-  }
-
-  function run(args: string[], extraEnv: Record<string, string> = {}): Promise<{ code: number | null; stdout: string; stderr: string; clip: string | null; lockFile: string }> {
-    const id = ++seq;
-    const clipFile = path.join(TEMP, `clip-${id}.txt`);
-    const lockFile = extraEnv.OTP_FETCH_LOCK_FILE ?? path.join(TEMP, `lock-${id}.lock`);
-    return new Promise((resolve) => {
-      const child = spawn(process.execPath, [SCRIPT, ...args], {
-        env: {
-          ...process.env,
-          OTP_FETCH_ENV_FILE: path.join(TEMP, `absent-${id}.env`),
-          ANTIFAN_SECRET_OTP_INBOX_URL: '',
-          ANTIFAN_SECRET_OTP_INBOX_KEY: '',
-          OTP_FETCH_CLIPBOARD_FILE: clipFile,
-          OTP_FETCH_POLL_MS: '50',
-          OTP_FETCH_LOCK_FILE: lockFile,
-          HRV_CLEAN_LOGIN_OTP_FETCH: OTP_FETCH,
-          ...extraEnv,
-        },
-        windowsHide: true,
-      });
-      let stdout = '';
-      let stderr = '';
-      child.stdout.on('data', (d) => (stdout += d));
-      child.stderr.on('data', (d) => (stderr += d));
-      child.on('close', (code) => resolve({ code, stdout, stderr, clip: fs.existsSync(clipFile) ? fs.readFileSync(clipFile, 'utf8') : null, lockFile }));
-    });
-  }
-
-  const statuses = (stdout: string): string[] => stdout.split(/\r?\n/).filter(Boolean).map((l) => (JSON.parse(l) as { status?: string }).status ?? '');
-
-  it('--help prints usage and exits 0', async () => {
-    const r = await run(['--help']);
-    assert.strictEqual(r.code, 0);
-    assert.ok(r.stdout.includes('--job <name>'));
-    assert.ok(r.stdout.includes('--dry-run'));
-  });
-
-  it('requires --job and validates arguments (exit 2)', async () => {
-    for (const args of [[], ['--job', 'bad name'], ['--job', 'j', '--org', 'abc'], ['--job', 'j', '--timeout-sec', '9999'], ['--job', 'j', '--wat']]) {
-      const r = await run(args);
-      assert.strictEqual(r.code, 2, `args ${JSON.stringify(args)}`);
-      assert.strictEqual(statuses(r.stdout)[0], 'USAGE');
-    }
-  });
-
-  it('--dry-run reports the plan, takes no lock, starts no hrv and passes no remote-debugging switch', async () => {
-    const lockFile = path.join(TEMP, 'dry-run.lock');
-    const r = await run(['--job', 'dry', '--org', '1000123', '--chrome-path', process.execPath, '--timeout-sec', '30', '--dry-run'], { OTP_FETCH_LOCK_FILE: lockFile });
-    assert.strictEqual(r.code, 0);
-    const plan = JSON.parse(r.stdout.trim()) as { status: string; job: string; orgId: string; timeoutSec: number; hrvCommand: string; lockFile: string; chrome: { launch: boolean; chromeArgs: string[] } };
-    assert.strictEqual(plan.status, 'DRY_RUN');
-    assert.strictEqual(plan.job, 'dry');
-    assert.strictEqual(plan.orgId, '1000123');
-    assert.strictEqual(plan.timeoutSec, 30);
-    assert.strictEqual(plan.hrvCommand, 'hrv login --no-open --org 1000123');
-    assert.strictEqual(plan.lockFile, lockFile, 'OTP_FETCH_LOCK_FILE is passed through to otp-fetch');
-    assert.ok(plan.chrome.launch);
-    assert.ok(plan.chrome.chromeArgs.some((a) => a.startsWith('--user-data-dir=')), 'isolated profile');
-    assert.ok(!plan.chrome.chromeArgs.some((a) => /remote-debugging|enable-automation|headless/i.test(a)), 'Chrome stays a plain desktop browser');
-    assert.strictEqual(fs.existsSync(lockFile), false, 'a dry run takes no login lock');
-  });
-
-  it('OTP arrives: announces the copy without printing the code, finishes the login, clears the clipboard and releases the lock', async () => {
-    const url = await fakeWorker(() => ({ found: true, otp: OTP, receivedAt: Date.now() + 5000 }));
-    const envFile = path.join(TEMP, `inbox-${++seq}.env`);
-    fs.writeFileSync(envFile, `ANTIFAN_SECRET_OTP_INBOX_URL=${url}\nANTIFAN_SECRET_OTP_INBOX_KEY=${'k'.repeat(40)}\n`);
-    const { bin, startedMarker } = fakeHrv(1500, 0);
-
-    const r = await run(['--job', 'otp-ok', '--org', '1000123', '--no-chrome', '--timeout-sec', '20'], { OTP_FETCH_ENV_FILE: envFile, HRV_BIN: bin });
-
-    assert.strictEqual(r.code, 0, r.stdout + r.stderr);
-    const seen = statuses(r.stdout);
-    assert.ok(seen.includes('OTP_COPIED_TO_CLIPBOARD'));
-    assert.strictEqual(seen[seen.length - 1], 'LOGIN_OK');
-    const copied = r.stdout.split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l) as { status: string; len?: number }).find((e) => e.status === 'OTP_COPIED_TO_CLIPBOARD');
-    assert.strictEqual(copied?.len, OTP.length);
-    assert.ok(!r.stdout.includes(OTP) && !r.stderr.includes(OTP), 'the code is never printed');
-    assert.strictEqual(r.clip, '', 'the clipboard is overwritten with an empty string after the login');
-    assert.strictEqual(fs.existsSync(r.lockFile), false, 'the login lock is released');
-    assert.strictEqual(fs.readFileSync(startedMarker, 'utf8'), 'login --no-open --org 1000123');
-  });
-
-  it('no OTP (held Turnstile): NEEDS_HUMAN_TURNSTILE, exit 4 within the timeout, hrv stopped, lock released', async () => {
-    const url = await fakeWorker(() => ({ found: false }));
-    const envFile = path.join(TEMP, `inbox-${++seq}.env`);
-    fs.writeFileSync(envFile, `ANTIFAN_SECRET_OTP_INBOX_URL=${url}\nANTIFAN_SECRET_OTP_INBOX_KEY=${'k'.repeat(40)}\n`);
-    const { bin } = fakeHrv(60_000, 0);
-    const started = Date.now();
-
-    const r = await run(['--job', 'turnstile', '--no-chrome', '--timeout-sec', '2'], { OTP_FETCH_ENV_FILE: envFile, HRV_BIN: bin });
-
-    assert.strictEqual(r.code, 4, r.stdout + r.stderr);
-    assert.ok(Date.now() - started < 20_000, 'does not hang for the 300 s hrv limit');
-    const final = JSON.parse(r.stdout.trim().split(/\r?\n/).pop() as string) as { status: string; reason: string };
-    assert.strictEqual(final.status, 'NEEDS_HUMAN_TURNSTILE');
-    assert.ok(/turnstile/i.test(final.reason));
-    assert.strictEqual(r.clip, null, 'nothing was ever copied');
-    assert.strictEqual(fs.existsSync(r.lockFile), false, 'the lock is released on every exit path');
-  });
-
-  it('a login lock held by another job stops before hrv or Chrome start (exit 5) and is left alone', async () => {
-    const lockFile = path.join(TEMP, 'held.lock');
-    fs.writeFileSync(lockFile, JSON.stringify({ job: 'someone-else', pid: 1, at: Date.now() }));
-    const { bin, startedMarker } = fakeHrv(1000, 0);
-
-    const r = await run(['--job', 'late', '--no-chrome'], { OTP_FETCH_LOCK_FILE: lockFile, HRV_BIN: bin });
-
-    assert.strictEqual(r.code, 5);
-    assert.strictEqual(statuses(r.stdout)[0], 'LOGIN_LOCK_HELD');
-    assert.strictEqual(fs.existsSync(startedMarker), false, 'hrv login never started');
-    assert.strictEqual(JSON.parse(fs.readFileSync(lockFile, 'utf8')).job, 'someone-else', "another job's lock is never released");
   });
 });

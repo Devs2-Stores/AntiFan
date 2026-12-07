@@ -11,19 +11,139 @@
 // Exit: 0 all checked orgs ok (or store empty) | 1 at least one org invalid_grant | 2 usage / store unreadable / refresh binary failed
 //       | 3 no invalid_grant, at least one org expiring.
 
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import { runHrvSync, sanitizeText, stripAnsi } from "./hrv-clean-login.mjs";
 import { parseWhoiam } from "./hrv-whoiam-find.mjs";
 
 const MAX_GRANT_DAYS = 30;
 const DEFAULT_WARN_DAYS = 25;
 const DEFAULT_ACCESS_WARN_MIN = 30;
 const MS_PER_DAY = 86_400_000;
+const SAFE_BIN = /^[A-Za-z0-9._:\\/ -]+$/;
+const SAFE_ARG = /^[A-Za-z0-9._:-]+$/;
+// eslint-disable-next-line no-control-regex
+const ANSI_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 const USAGE =
   "usage: node hrv-token-check.mjs [--org <id[,id2]> ...] [--warn-days <1-29, default 25>] [--access-warn-min <0-1440, default 30>] [--auth-file <path>] [--no-refresh] [--table] [--help]";
+
+export function stripAnsi(s) {
+  return String(s ?? "").replace(ANSI_RE, "");
+}
+
+/** Mask tokens, OTPs, cookies, JWTs and opaque strings while keeping local file paths and URL origins readable. */
+export function sanitizeText(value, maxLen = 300) {
+  const raw = stripAnsi(value)
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
+    .replace(/ANTIFAN_SECRET_[A-Z0-9_]*(?:\s*[:=]\s*\S+)?/g, "ANTIFAN_SECRET_[REDACTED]")
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b/g, "[REDACTED_JWT]")
+    .replace(
+      /\b(otp|access_token|refresh_token|id_token|token|secret|password|cookie|set-cookie|authorization|read[_-]?key|webhook[_-]?key)\s*[:=]\s*["']?([^\s"',;}{\r\n]+)["']?/gi,
+      "$1=[REDACTED]",
+    )
+    .replace(
+      /(https?:\/\/[A-Za-z0-9.-]+(?::\d+)?(?:\/[A-Za-z0-9._~/-]*)?|(?:[A-Za-z]:[\\/]|[.\\/]{1,2})[A-Za-z0-9_.\-\\/]+|[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+)|([A-Za-z0-9_+/=-]{32,})/g,
+      (full, safePathOrUrl) => (safePathOrUrl ? full : "[REDACTED]"),
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+  return raw.length > maxLen ? `${raw.slice(0, maxLen)}...` : raw;
+}
+
+function envWithoutElectronRunAsNode(baseEnv = process.env) {
+  const clean = { ...baseEnv };
+  delete clean.ELECTRON_RUN_AS_NODE;
+  return clean;
+}
+
+/** Resolve `hrv` to its JS entry on Windows when installed under %APPDATA%\npm, respecting PATH overrides first so offline stubs win. */
+export function resolveHrvEntry(bin = "hrv", env = process.env, exists = fs.existsSync) {
+  if (/\.(?:mjs|cjs|js)$/i.test(bin)) return { mode: "node", target: bin };
+  if (process.platform === "win32" && /^hrv(?:\.(?:cmd|bat|exe))?$/i.test(bin)) {
+    const npmDir = env.APPDATA ? path.win32.join(env.APPDATA, "npm") : "";
+    const npmEntry = npmDir
+      ? path.win32.join(npmDir, "node_modules", "@local", "haravan-theme-ops-cli", "dist", "index.js")
+      : "";
+    const pathVar = String(env.PATH ?? env.Path ?? "");
+    if (pathVar.trim()) {
+      const normDir = (d) => path.win32.normalize(d).replace(/[\\/]+$/, "").toLowerCase();
+      const normNpmDir = npmDir ? normDir(npmDir) : "";
+      const exts = /\.(?:cmd|bat|exe)$/i.test(bin) ? [""] : [".cmd", ".exe", ".bat"];
+      for (const rawDir of pathVar.split(";")) {
+        const dir = rawDir.trim().replace(/^"+|"+$/g, "");
+        if (!dir) continue;
+        for (const ext of exts) {
+          const candidate = path.win32.join(dir, `${bin}${ext}`);
+          if (!exists(candidate)) continue;
+          if (normNpmDir && normDir(dir) === normNpmDir && npmEntry && exists(npmEntry)) {
+            return { mode: "node", target: npmEntry };
+          }
+          return { mode: "shell", target: candidate };
+        }
+      }
+    }
+    if (npmEntry && exists(npmEntry)) return { mode: "node", target: npmEntry };
+  }
+  return { mode: "shell", target: bin };
+}
+
+/** Run an `hrv` subcommand synchronously (never accepts unvalidated args when routed via cmd.exe). */
+export function runHrvSync(args, { cwd, env = process.env, timeoutMs = 25_000 } = {}) {
+  const bin = env.HRV_BIN || "hrv";
+  const resolved = resolveHrvEntry(bin, env);
+  if (resolved.mode === "node") {
+    const childEnv = { ...env, NO_COLOR: "1" };
+    delete childEnv.FORCE_COLOR;
+    const r = spawnSync(process.execPath, [resolved.target, ...args], {
+      cwd,
+      env: childEnv,
+      encoding: "utf8",
+      timeout: timeoutMs,
+      maxBuffer: 16 * 1024 * 1024,
+      windowsHide: true,
+      shell: false,
+    });
+    return {
+      code: r.status ?? (r.error ? 127 : 1),
+      stdout: r.stdout ?? "",
+      stderr: r.stderr ?? "",
+      error: r.error ? String(r.error.code ?? r.error.message) : undefined,
+    };
+  }
+  const childEnv = { ...envWithoutElectronRunAsNode(env), NO_COLOR: "1" };
+  delete childEnv.FORCE_COLOR;
+  const viaShell = process.platform === "win32";
+  if (viaShell && (!SAFE_BIN.test(resolved.target) || !args.every((a) => SAFE_ARG.test(String(a))))) {
+    return { code: 2, stdout: "", stderr: "", error: "unsafe hrv executable path or argument" };
+  }
+  const r = viaShell
+    ? spawnSync(`"${resolved.target}" ${args.join(" ")}`, {
+        cwd,
+        env: childEnv,
+        encoding: "utf8",
+        timeout: timeoutMs,
+        maxBuffer: 16 * 1024 * 1024,
+        windowsHide: true,
+        shell: true,
+      })
+    : spawnSync(resolved.target, args, {
+        cwd,
+        env: childEnv,
+        encoding: "utf8",
+        timeout: timeoutMs,
+        maxBuffer: 16 * 1024 * 1024,
+        windowsHide: true,
+        shell: false,
+      });
+  return {
+    code: r.status ?? (r.error ? 127 : 1),
+    stdout: r.stdout ?? "",
+    stderr: r.stderr ?? "",
+    error: r.error ? String(r.error.code ?? r.error.message) : undefined,
+  };
+}
 
 export function parseArgs(argv) {
   const flags = {

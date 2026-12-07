@@ -157,10 +157,7 @@ const scriptsToCopy = [
   'antifan-omp-mcp.cjs',
   'dev-watcher-helpers.mjs',
   'lighthouse-run.mjs',
-  'leader/hrv-clean-login.mjs',
   'leader/otp-fetch.mjs',
-  'leader/win-chrome-input.mjs',
-  'leader/win-chrome-input.ps1',
 ];
 for (const scriptFile of scriptsToCopy) {
   const src = path.join(scriptsSrcDir, scriptFile);
