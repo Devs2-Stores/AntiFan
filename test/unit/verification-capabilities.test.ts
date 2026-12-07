@@ -340,7 +340,7 @@ describe('Verification Capabilities & Anti-Hallucination Barrier Suite (Phase 2)
           {} as any
         );
       },
-      (err: any) => err.code === 'TARGET_MISMATCH'
+      (err: any) => err.code === 'TARGET_REQUIRED'
     );
   });
 

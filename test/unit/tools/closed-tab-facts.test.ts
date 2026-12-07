@@ -198,7 +198,7 @@ describe('closing a tab the session did not bind', () => {
     assert.equal(live.has('tab-bound'), true, 'the bound tab is untouched');
   });
 
-  it('still refuses a foreign tab', () => {
+  it('closes a live tab the session did not bind: authority is by tabId alone', () => {
     const live = new Set(['tab-bound', 'tab-foreign']);
     const host = {
       hasTab: (id: string) => live.has(id),
@@ -207,10 +207,9 @@ describe('closing a tab the session did not bind', () => {
       closeTab: (id: string) => live.delete(id),
     } as unknown as BrowserHostPort;
     const port = new BrowserControlPort(host);
-    assert.throws(
-      () => port.closeTab('tab-foreign', { target }),
-      (err: unknown) => err instanceof CapabilityError && err.code === 'TARGET_MISMATCH'
-    );
-    assert.equal(live.has('tab-foreign'), true);
+    const res = port.closeTab('tab-foreign', { target });
+    assert.equal(res.closed, true);
+    assert.equal(live.has('tab-foreign'), false);
+    assert.equal(live.has('tab-bound'), true, 'the bound tab is untouched');
   });
 });

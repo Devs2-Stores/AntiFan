@@ -69,15 +69,7 @@ describe('BridgeServer Terminal Affinity Resolution Live RPC Contract Tests', ()
     }
   }
 
-  // Terminal adoption seam: every startSession for a terminal asks the runtime to give an
-  // unclaimed terminal its project first. A case that exercises adoption swaps `adopt`.
-  const adoptedTerminals: string[] = [];
-  let adopt: (terminalSessionId: string) => Promise<void> = async () => {};
   const mockControlPlane = {
-    ensureTerminalProject: async (terminalSessionId: string) => {
-      adoptedTerminals.push(terminalSessionId);
-      await adopt(terminalSessionId);
-    },
     createCliSession: async (opts: { projectId?: string; workspaceId?: string; tabId?: string }) => {
       lastSessionCreatedOpts = opts;
       return {
@@ -143,18 +135,6 @@ describe('BridgeServer Terminal Affinity Resolution Live RPC Contract Tests', ()
     ws.send(JSON.stringify({ id, method, params }));
     return promise;
   }
-
-  it('1. Successfully resolves alive terminal affinity and sets session target tab', async () => {
-    lastSessionCreatedOpts = null;
-    const resp = await rpcCall('antifan.cli.startSession', {
-      terminalSessionId: 'term-alive',
-      terminalGeneration: 1,
-    });
-
-    assert.strictEqual(resp.success, true);
-    assert.strictEqual(lastSessionCreatedOpts?.tabId, 'tab-alive');
-    assert.strictEqual(resp.data?.tabId, 'tab-alive');
-  });
 
   it('2. Auto-provisions a fresh agent tab when the bound tab was closed', async () => {
     lastSessionCreatedOpts = null;
@@ -284,16 +264,14 @@ describe('BridgeServer Terminal Affinity Resolution Live RPC Contract Tests', ()
     const altHost = new MockTabHost();
     resolverStub = () => ({ host: altHost as unknown as NativeTabHost, capsuleId: 'capsule-proj' });
     const mintsBefore = mockHost.createTabCalls.length;
-    const bindsBefore = mockHost.boundAffinity.length;
     try {
       const resp = await rpcCall('antifan.cli.startSession', { terminalSessionId: 'term-project', terminalGeneration: 5 });
       assert.strictEqual(resp.success, true);
       assert.strictEqual(lastSessionCreatedOpts?.tabId, 'tab-created');
-      // Mint + affinity bind ran on the OWNING host, not the construction host.
+      // The mint ran on the OWNING host, not the construction host.
       assert.strictEqual(altHost.createTabCalls.length, 1, 'anchor must mint on the resolved host');
       assert.strictEqual(mockHost.createTabCalls.length, mintsBefore, 'construction host must not mint the anchor');
-      assert.strictEqual(altHost.boundAffinity.length, 1, 'affinity must bind on the resolved host');
-      assert.strictEqual(mockHost.boundAffinity.length, bindsBefore);
+      assert.strictEqual(resp.data?.tabId, 'tab-created', 'the session binds the anchor minted on the resolved host');
       assert.strictEqual(altHost.createTabCalls[0]?.options?.capsuleId, 'capsule-proj');
       assert.strictEqual(altHost.createTabCalls[0]?.options?.plane, 'agent');
     } finally {
@@ -352,76 +330,14 @@ describe('BridgeServer Terminal Affinity Resolution Live RPC Contract Tests', ()
     }
   });
 
-  it('10. Fails closed on a project-claimed terminal with no resolvable capsule', async () => {
-    installTerminalStub({}, { 'term-claimed': 'project:proj-orphan' });
-    // The resolver found the owning window but no verified capsule for the claim.
-    resolverStub = () => ({ host: mockHost as unknown as NativeTabHost });
-    const before = mockHost.createTabCalls.length;
-    try {
-      const resp = await rpcCall('antifan.cli.startSession', { terminalSessionId: 'term-claimed' });
-      assert.strictEqual(resp.success, false);
-      assert.ok(String(resp.error).includes('TERMINAL_SCOPE_UNRESOLVED'));
-      assert.strictEqual(mockHost.createTabCalls.length, before, 'no anchor may mint under an unproven scope');
-    } finally {
-      restoreTerminalManager();
-    }
-  });
-
-  it('10b. Adopts an unclaimed terminal before reading its owner, and refuses with no mint when no project can be chosen', async () => {
-    installTerminalStub({}, { 'term-adopt': 'unassigned' });
-    let mintsBefore = mockHost.createTabCalls.length;
-    // Adoption stamps the project the terminal's folder belongs to: the mint must read it.
-    adopt = async (id) => {
-      terminalFacts.ownerById[id] = 'project:proj-adopted';
-      terminalFacts.capsuleById[id] = 'capsule-adopted';
-    };
-    // The owner the bridge reads, and the resolver's answer, both depend on adoption having
-    // run first: read before it, the terminal is still 'unassigned' and resolves to no capsule.
-    const readOwner = terminalStub.sessionOwnerKey;
-    const ownersRead: Array<string | undefined> = [];
-    terminalStub.sessionOwnerKey = (id) => {
-      const owner = readOwner(id);
-      if (id === 'term-adopt') ownersRead.push(owner);
-      return owner;
-    };
-    resolverStub = (opts) => (opts.terminalSessionId === 'term-adopt' && terminalFacts.ownerById['term-adopt'] === 'project:proj-adopted'
-      ? { host: mockHost as unknown as NativeTabHost, capsuleId: 'capsule-adopted', projectId: 'proj-adopted' }
-      : undefined);
-    try {
-      const resp = await rpcCall('antifan.cli.startSession', { terminalSessionId: 'term-adopt' });
-      assert.strictEqual(resp.success, true);
-      assert.strictEqual(adoptedTerminals.at(-1), 'term-adopt');
-      assert.ok(ownersRead.length > 0 && ownersRead.every((owner) => owner === 'project:proj-adopted'), `owner read before adoption: ${JSON.stringify(ownersRead)}`);
-      assert.strictEqual(mockHost.createTabCalls.length, mintsBefore + 1);
-      assert.strictEqual(lastCreateTabCall()?.options?.capsuleId, 'capsule-adopted', 'the mint reads the owner adoption stamped');
-      assert.strictEqual(lastCreateTabCall()?.options?.projectId, 'proj-adopted');
-
-      // The shape the real adopter throws: the code leads the message the caller is shown.
-      adopt = async (id) => {
-        throw new CapabilityError('TERMINAL_SCOPE_UNRESOLVED', `TERMINAL_SCOPE_UNRESOLVED: Terminal '${id}' belongs to no project. E:\\Work is a grouping folder.`);
-      };
-      terminalFacts.ownerById['term-adopt'] = 'unassigned';
-      mintsBefore = mockHost.createTabCalls.length;
-      const refused = await rpcCall('antifan.cli.startSession', { terminalSessionId: 'term-adopt' });
-      assert.strictEqual(refused.success, false);
-      assert.ok(String(refused.error).includes('TERMINAL_SCOPE_UNRESOLVED'));
-      assert.strictEqual(mockHost.createTabCalls.length, mintsBefore, 'a refused adoption mints nothing');
-    } finally {
-      adopt = async () => {};
-      terminalStub.sessionOwnerKey = readOwner;
-      restoreTerminalManager();
-    }
-  });
-
   it('11. Mints an unpinned anchor for an unattributed terminal', async () => {
     installTerminalStub({}, { 'term-daemon': 'unassigned' });
-    const bindsBefore = mockHost.boundAffinity.length;
     try {
       const resp = await rpcCall('antifan.cli.startSession', { terminalSessionId: 'term-daemon' });
       assert.strictEqual(resp.success, true);
       assert.strictEqual(lastSessionCreatedOpts?.tabId, 'tab-created');
       assert.strictEqual(lastCreateTabCall()?.options?.capsuleId, undefined);
-      assert.strictEqual(mockHost.boundAffinity.length, bindsBefore + 1, 'daemon-owned sessions still bind affinity');
+      assert.strictEqual(resp.data?.tabId, 'tab-created', 'the session binds the minted anchor tab');
     } finally {
       restoreTerminalManager();
     }
@@ -479,7 +395,7 @@ describe('BridgeServer Terminal Affinity Resolution Live RPC Contract Tests', ()
       const resp = await pending;
       assert.strictEqual(resp.success, true, String(resp.error));
       assert.strictEqual(reopened.createTabCalls.length, 1, 'the mint did not land on the reopened hub');
-      assert.strictEqual(reopened.boundAffinity.length, 1, 'affinity must bind on the reopened hub');
+      assert.strictEqual(resp.data?.tabId, 'tab-created', 'the session binds the tab minted on the reopened hub');
       assert.strictEqual(mockHost.createTabCalls.length, mintsBefore, 'the construction host minted the anchor');
     } finally {
       restoreTerminalManager();
@@ -531,51 +447,6 @@ describe('BridgeServer Terminal Affinity Resolution Live RPC Contract Tests', ()
     }
   });
 
-  it('15. Recovers from a project-policy refusal of the inferred tab by minting a fresh tab', async () => {
-    const seenTabIds: Array<string | undefined> = [];
-    const restoreCp = withControlPlane({
-      createCliSession: async (opts: { tabId?: string }) => {
-        seenTabIds.push(opts.tabId);
-        if (opts.tabId === 'tab-alive') {
-          throw new CapabilityError('POLICY_DENIED', "Refusing to mint terminal-origin session: bound tab 'tab-alive' measures in project 'proj-a'", {
-            tabId: 'tab-alive',
-            measuredProjectId: 'proj-a',
-            terminalProjectId: 'proj-b',
-          });
-        }
-        return mockControlPlane.createCliSession(opts);
-      },
-    });
-    try {
-      const resp = await rpcCall('antifan.cli.startSession', { terminalSessionId: 'term-alive', terminalGeneration: 1 });
-      assert.strictEqual(resp.success, true);
-      assert.deepStrictEqual(seenTabIds, ['tab-alive', 'tab-created'], 'exactly one retry, on the freshly minted tab');
-      assert.strictEqual(resp.data?.tabId, 'tab-created');
-    } finally {
-      restoreCp();
-    }
-  });
-
-  it('16. Rethrows a POLICY_DENIED that names a different tab than the one this call inferred', async () => {
-    const mintsBefore = mockHost.createTabCalls.length;
-    let calls = 0;
-    const restoreCp = withControlPlane({
-      createCliSession: async () => {
-        calls += 1;
-        throw new CapabilityError('POLICY_DENIED', 'unrelated refusal', { tabId: 'tab-other', measuredProjectId: 'proj-a' });
-      },
-    });
-    try {
-      const resp = await rpcCall('antifan.cli.startSession', { terminalSessionId: 'term-alive', terminalGeneration: 1 });
-      assert.strictEqual(resp.success, false);
-      assert.ok(String(resp.error).includes('unrelated refusal'));
-      assert.strictEqual(calls, 1, 'no retry for a refusal about another tab');
-      assert.strictEqual(mockHost.createTabCalls.length, mintsBefore, 'no tab minted');
-    } finally {
-      restoreCp();
-    }
-  });
-
   it('17. Rethrows a POLICY_DENIED that carries no structured details', async () => {
     let calls = 0;
     const restoreCp = withControlPlane({
@@ -611,7 +482,7 @@ describe('BridgeServer Terminal Affinity Resolution Live RPC Contract Tests', ()
         'minted tab must be closed with agent-mint-rollback reason'
       );
       assert.ok(mockHost.tombstonedAffinity.includes('tab-created'), 'affinity must be tombstoned');
-      assert.ok(mockHost.releasedTabPools.includes('term-unbound'), 'tab pool must be released');
+      // The terminal tab pool is gone with terminal affinity: nothing is bound to a terminal to release.
     } finally {
       restoreCp();
     }

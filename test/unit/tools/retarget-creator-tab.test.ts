@@ -28,25 +28,42 @@ function makePort() {
   return { port: new BrowserControlPort(host), bound };
 }
 
-const mismatch = (err: unknown) => err instanceof CapabilityError && err.code === 'TARGET_MISMATCH';
-
-describe('BrowserControlPort rebind and retarget to a tab the caller created', () => {
-  it('rebinds to the creator tab outside the pool, and to no other tab', () => {
+describe('BrowserControlPort rebind and retarget to a live tab outside the pool', () => {
+  it('rebinds to any live tab by tabId alone, creatorTabId notwithstanding', () => {
     const { port } = makePort();
-    assert.throws(() => port.rebindTarget({ tabId: 'tab-created' }, target), mismatch);
-    assert.throws(() => port.rebindTarget({ tabId: 'tab-created' }, target, { creatorTabId: 'tab-user' }), mismatch);
-    assert.throws(() => port.rebindTarget({ tabId: 'tab-user' }, target, { creatorTabId: 'tab-created' }), mismatch);
-    const res = port.rebindTarget({ tabId: 'tab-created' }, target, { creatorTabId: 'tab-created' });
-    assert.equal(res.success, true);
-    assert.equal(res.tabId, 'tab-created');
+    for (const [tabId, opts] of [
+      ['tab-created', undefined],
+      ['tab-created', { creatorTabId: 'tab-user' }],
+      ['tab-user', { creatorTabId: 'tab-created' }],
+    ] as const) {
+      const res = port.rebindTarget({ tabId }, target, opts);
+      assert.equal(res.success, true);
+      assert.equal(res.tabId, tabId);
+    }
   });
 
-  it('retargets the automation tab to the creator tab outside the pool, and to no other tab', () => {
+  it('retargets the automation tab to any live tab by tabId alone', () => {
     const { port, bound } = makePort();
-    assert.throws(() => port.setAutomationTarget('tab-created'), mismatch);
-    assert.throws(() => port.setAutomationTarget('tab-user', { creatorTabId: 'tab-created' }), mismatch);
+    assert.equal(port.setAutomationTarget('tab-created').success, true);
+    assert.equal(port.setAutomationTarget('tab-user', { creatorTabId: 'tab-created' }).success, true);
+    assert.deepEqual(bound, ['tab-created', 'tab-user']);
+  });
+
+  it('refuses a tab that is not live with TARGET_STALE and binds nothing', () => {
+    const bound: string[] = [];
+    const host = {
+      hasTab: (id: string) => id === 'tab-pool',
+      getTabList: () => [{ id: 'tab-pool' }],
+      getAutomationTabId: () => 'tab-pool',
+      setAutomationTabId: (id: string) => { bound.push(id); },
+      resolveTargetTabId: (id: string) => (id === 'tab-pool' ? id : undefined),
+      getManagedTabIds: () => new Set(['tab-pool']),
+      getDocumentGeneration: () => 1,
+    } as unknown as BrowserHostPort;
+    const port = new BrowserControlPort(host);
+    const stale = (err: unknown) => err instanceof CapabilityError && err.code === 'TARGET_STALE';
+    assert.throws(() => port.rebindTarget({ tabId: 'tab-gone' }, target), stale);
+    assert.throws(() => port.setAutomationTarget('tab-gone'), stale);
     assert.deepEqual(bound, []);
-    assert.equal(port.setAutomationTarget('tab-created', { creatorTabId: 'tab-created' }).success, true);
-    assert.deepEqual(bound, ['tab-created']);
   });
 });

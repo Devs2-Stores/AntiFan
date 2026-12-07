@@ -179,44 +179,26 @@ describe('BrowserControlPort.closeTab idempotence', () => {
     assert.deepEqual(closed, []);
   });
 
-  it('still refuses to close a live tab outside the session', () => {
+  it('closes a live tab outside the bound tab pool: authority is by tabId alone', () => {
     const { port, closed } = makePort(['tab-1', 'tab-user'], (bound, requested) => bound === requested);
-    assert.throws(
-      () => port.closeTab('tab-user', { target }),
-      (err: unknown) => err instanceof CapabilityError && err.code === 'TARGET_MISMATCH' && typeof err.details?.recovery === 'string'
-    );
-    assert.deepEqual(closed, []);
-  });
-
-  it('lets the creating attachment close a tab outside the bound tab pool, and nobody else', () => {
-    const { port, closed } = makePort(['tab-1', 'tab-created'], (bound, requested) => bound === requested);
-    assert.throws(
-      () => port.closeTab('tab-created', { target }),
-      (err: unknown) => err instanceof CapabilityError && err.code === 'TARGET_MISMATCH'
-    );
-    assert.throws(
-      () => port.closeTab('tab-created', { target, creatorTabId: 'tab-other' }),
-      (err: unknown) => err instanceof CapabilityError && err.code === 'TARGET_MISMATCH'
-    );
-    assert.deepEqual(closed, []);
-    const res = port.closeTab('tab-created', { target, creatorTabId: 'tab-created' });
+    const res = port.closeTab('tab-user', { target });
     assert.equal(res.closed, true);
-    assert.deepEqual(closed, ['tab-created']);
+    assert.deepEqual(closed, ['tab-user']);
   });
 
-  it('waives the pool check only for the creator tab itself: a #N alias resolving to another tab stays refused', () => {
+  it('ignores creatorTabId for authority: the same tab closes with or without it', () => {
+    const { port, closed } = makePort(['tab-1', 'tab-created', 'tab-other'], (bound, requested) => bound === requested);
+    assert.equal(port.closeTab('tab-created', { target, creatorTabId: 'tab-other' }).closed, true);
+    assert.equal(port.closeTab('tab-other', { target }).closed, true);
+    assert.deepEqual(closed, ['tab-created', 'tab-other']);
+  });
+
+  it('resolves a #N alias against the port tab list and closes exactly that tab', () => {
     const { port, closed } = makePort(['tab-1', 'tab-user', 'tab-created'], (bound, requested) => bound === requested);
-    // The surface resolved '#2' against ITS list to the creator-owned tab; this port resolves '#2'
-    // against its own list to a user tab. The creator waiver must not follow the alias.
-    assert.throws(
-      () => port.closeTab('#2', { target, creatorTabId: 'tab-created' }),
-      (err: unknown) => err instanceof CapabilityError && err.code === 'TARGET_MISMATCH' && err.details?.tabId === 'tab-user'
-    );
-    assert.deepEqual(closed, []);
-    const res = port.closeTab('#3', { target, creatorTabId: 'tab-created' });
+    const res = port.closeTab('#2', { target, creatorTabId: 'tab-created' });
     assert.equal(res.closed, true);
-    assert.equal(res.tabId, 'tab-created');
-    assert.deepEqual(closed, ['tab-created']);
+    assert.equal(res.tabId, 'tab-user');
+    assert.deepEqual(closed, ['tab-user']);
   });
 });
 

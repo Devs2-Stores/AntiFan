@@ -131,8 +131,10 @@ describe('Wave 1 Hardening Invariants Suite', () => {
   });
 
   // --- TEST B: Invariant A (Authenticated + Unauthorized Secondary) ---
-  test('Test B: dispatchAuthenticated with unauthorized secondary tab throws TARGET_MISMATCH and preserves original target', async () => {
-    const { catalogue } = createTestCatalogue();
+  test('Test B: dispatchAuthenticated with an unknown or closed secondary tab throws TARGET_STALE and preserves original target', async () => {
+    const { catalogue } = createTestCatalogue({
+      resolveTabId: (id) => (id === TAB_PRIMARY || id === TAB_SECONDARY ? id : undefined),
+    });
     let executed = false;
 
     catalogue.register({
@@ -153,7 +155,7 @@ describe('Wave 1 Hardening Invariants Suite', () => {
       async () => {
         await catalogue.dispatchAuthenticated('test.browse', { tabId: TAB_UNAUTHORIZED }, context);
       },
-      (err: any) => err.code === 'TARGET_MISMATCH'
+      (err: any) => err.code === 'TARGET_STALE'
     );
 
     assert.strictEqual(executed, false, 'Capability must not execute when unauthorized');
@@ -161,8 +163,10 @@ describe('Wave 1 Hardening Invariants Suite', () => {
   });
 
   // --- TEST C: Invariant A (Trusted + Unauthorized Secondary) ---
-  test('Test C: dispatchTrusted with unauthorized secondary tab throws TARGET_MISMATCH without silent rewrite', async () => {
-    const { catalogue } = createTestCatalogue();
+  test('Test C: dispatchTrusted with an unknown or closed secondary tab throws TARGET_STALE without silent rewrite', async () => {
+    const { catalogue } = createTestCatalogue({
+      resolveTabId: (id) => (id === TAB_PRIMARY || id === TAB_SECONDARY ? id : undefined),
+    });
     let executed = false;
 
     catalogue.register({
@@ -183,7 +187,7 @@ describe('Wave 1 Hardening Invariants Suite', () => {
       async () => {
         await catalogue.dispatchTrusted('test.browse', { tabId: TAB_UNAUTHORIZED }, context);
       },
-      (err: any) => err.code === 'TARGET_MISMATCH'
+      (err: any) => err.code === 'TARGET_STALE'
     );
 
     assert.strictEqual(executed, false, 'Capability must not execute on unauthorized target');
@@ -191,10 +195,10 @@ describe('Wave 1 Hardening Invariants Suite', () => {
   });
 
   // --- TEST D: Invariant B (switchTab unauthorized / missing target rejects and host is untouched) ---
-  test('Test D: switchTab without target or with unauthorized target rejects and host switchTab is NOT called', () => {
+  test('Test D: switchTab on an unknown tab rejects with TARGET_STALE without calling the host, and a live tab switches without a bound target (tabId-only authority)', () => {
     let hostSwitchedId = '';
     const mockHost: any = {
-      resolveTargetTabId: (id: string) => (id === TAB_UNAUTHORIZED ? TAB_UNAUTHORIZED : id),
+      resolveTargetTabId: (id: string) => (id === TAB_SECONDARY ? TAB_SECONDARY : undefined),
       isTabAllowed: () => false,
       switchTab: (id: string) => {
         hostSwitchedId = id;
@@ -204,14 +208,7 @@ describe('Wave 1 Hardening Invariants Suite', () => {
     };
     const port = new BrowserControlPort(mockHost);
 
-    // 1. Missing target entirely throws TARGET_REQUIRED
-    assert.throws(
-      () => (port as any).switchTab(TAB_SECONDARY),
-      (err: any) => err.code === 'TARGET_REQUIRED'
-    );
-    assert.strictEqual(hostSwitchedId, '', 'Host must not be called when target is missing');
-
-    // 2. Unauthorized tab throws TARGET_MISMATCH
+    // 1. Unknown tab throws TARGET_STALE and the host is untouched
     const target = {
       projectId: PROJECT_ID,
       workspaceId: WORKSPACE_ID,
@@ -222,9 +219,15 @@ describe('Wave 1 Hardening Invariants Suite', () => {
     };
     assert.throws(
       () => port.switchTab(TAB_UNAUTHORIZED, { target }),
-      (err: any) => err.code === 'TARGET_MISMATCH'
+      (err: any) => err.code === 'TARGET_STALE'
     );
-    assert.strictEqual(hostSwitchedId, '', 'Host must not be called when tab is unauthorized');
+    assert.strictEqual(hostSwitchedId, '', 'Host must not be called when the tab is unknown');
+
+    // 2. A live tab switches by tabId alone, with or without a bound target
+    const res = port.switchTab(TAB_SECONDARY);
+    assert.strictEqual(res.switched, true);
+    assert.strictEqual(res.tabId, TAB_SECONDARY);
+    assert.strictEqual(hostSwitchedId, TAB_SECONDARY, 'Host must be called with the live tab id');
   });
 
   // --- TEST E: Invariant B (Canonical resolution, authorization, host side effect, and attachment rebind) ---
@@ -270,7 +273,7 @@ describe('Wave 1 Hardening Invariants Suite', () => {
     hostSwitchedId = '';
     assert.throws(
       () => port.switchTab('#999', { target }),
-      (err: any) => err.code === 'TARGET_MISMATCH'
+      (err: any) => err.code === 'TARGET_STALE'
     );
     assert.strictEqual(hostSwitchedId, '', 'Host must not be called for unresolved identifier');
 

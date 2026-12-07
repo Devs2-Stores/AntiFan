@@ -472,7 +472,7 @@ describe('tab leak fix — deterministic orphan blank tab reaper (live-session s
 });
 
 describe('tab leak fix — session isolation preserved on closeTab', () => {
-  it('blocks session A from closing session B live tab (TARGET_MISMATCH) while allowing a session to close its own created tab after rebind', () => {
+  it('closes any live tab by tabId alone (no per-session ownership gate), reports a closed tab as already gone, and leaves other tabs untouched', () => {
     const live = new Set(['sessionA-initial-blank', 'sessionA-rebound', 'sessionB-live']);
     const closed: string[] = [];
     const host = {
@@ -494,21 +494,24 @@ describe('tab leak fix — session isolation preserved on closeTab', () => {
       documentGeneration: 1,
     };
 
-    // Session A MUST NOT close Session B's live tab.
-    assert.throws(
-      () => port.closeTab('sessionB-live', { target: sessionATarget }),
-      (err: unknown) => err instanceof CapabilityError && err.code === 'TARGET_MISMATCH',
-    );
-    assert.equal(live.has('sessionB-live'), true, 'session B live tab remains untouched');
-    assert.deepEqual(closed, []);
+    // Authority is by tabId alone: another session's live tab is reachable and closes.
+    const siblingClose = port.closeTab('sessionB-live', { target: sessionATarget });
+    assert.equal(siblingClose.closed, true);
+    assert.equal(live.has('sessionB-live'), false);
+    assert.deepEqual(closed, ['sessionB-live']);
 
-    // Session A CAN close the bootstrap blank tab it created even after rebinding to another tab.
+    // The bootstrap blank tab is closable even after rebinding to another tab.
     const ownClose = port.closeTab('sessionA-initial-blank', {
       target: sessionATarget,
       creatorTabId: 'sessionA-initial-blank',
     });
     assert.equal(ownClose.closed, true);
     assert.equal(live.has('sessionA-initial-blank'), false);
-    assert.equal(live.has('sessionB-live'), true);
+    assert.equal(live.has('sessionA-rebound'), true, 'the rebound tab is untouched');
+
+    // Closing an already-closed tab is idempotent.
+    const again = port.closeTab('sessionB-live', { target: sessionATarget });
+    assert.equal(again.closed, false);
+    assert.equal(again.alreadyGone, true);
   });
 });

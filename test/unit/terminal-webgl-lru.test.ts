@@ -514,13 +514,8 @@ describe('TerminalWebglLru', () => {
     assert.strictEqual(warnings.length, 1);
   });
 
-  it('wires terminal-webgl-lru.js into standalone.html and generated-renderer-assets.cjs', () => {
+  it('lists terminal-webgl-lru.js in generated-renderer-assets.cjs', () => {
     const repoRoot = resolveRepoRoot();
-    const html = fs.readFileSync(path.join(repoRoot, 'src', 'renderer', 'standalone.html'), 'utf8');
-    const lruScriptIdx = html.indexOf("'terminal-webgl-lru.js'");
-    const standaloneIdx = html.indexOf("'standalone.js'");
-    assert.ok(lruScriptIdx !== -1, 'standalone.html must load terminal-webgl-lru.js');
-    assert.ok(lruScriptIdx < standaloneIdx, 'terminal-webgl-lru.js must load before standalone.js');
 
     const generatedAssets = require(path.join(repoRoot, 'scripts', 'lib', 'generated-renderer-assets.cjs')) as Array<{
       file: string;

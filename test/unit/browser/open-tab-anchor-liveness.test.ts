@@ -165,17 +165,15 @@ function refusal(run: () => unknown): CapabilityError {
 }
 
 describe('Opening a tab for a session', () => {
-  it('refuses a dead anchor without creating a tab, and names the rebind recovery', () => {
-    const { port, target, created, closed } = makeHarness({ anchorAlive: false, adopt: false, owned: ['tab-anchor'] });
+  it('opens an unanchored tab, adopting nothing, when the anchor is already gone', () => {
+    const { port, target, created, closed, createCalls } = makeHarness({ anchorAlive: false, adopt: false, owned: ['tab-anchor'] });
 
-    const error = refusal(() => port.openTab({}, { target }));
+    const result = port.openTab({}, { target });
 
-    assert.equal(error.code, 'TARGET_STALE');
-    assert.equal(error.details?.boundTabId, 'tab-anchor');
-    assert.equal(error.details?.recovery, 'anti.browser.rebind_target');
-    // Nothing is created, so there is no leak to close either.
-    assert.deepStrictEqual(created, []);
+    assert.deepStrictEqual(result, { tabId: 'tab-created-1' });
+    assert.deepStrictEqual(created, ['tab-created-1']);
     assert.deepStrictEqual(closed, []);
+    assert.equal(createCalls[0]?.options?.anchorTabId, undefined);
   });
 
   it('reports a pool refusal under the limit as the measured count, not as the quota', () => {
@@ -212,7 +210,7 @@ describe('Opening a tab for a session', () => {
     assert.deepStrictEqual(port.openTab({}, { target }), { tabId: 'tab-created-1' });
   });
 
-  it('refuses routed creation with POLICY_DENIED when anchor affiliation conflicts with target and never calls createTab', () => {
+  it('creates inside the anchor capsule even when the routed target names another project: authority is by tabId alone', () => {
     const { port, created, createCalls } = makeHarness({
       anchorAlive: true,
       adopt: true,
@@ -228,11 +226,14 @@ describe('Opening a tab for a session', () => {
       workspaceId: 'workspace-two',
     };
 
-    const error = refusal(() => port.openTab({}, { target: routedTarget }));
+    const result = port.openTab({}, { target: routedTarget });
 
-    assert.equal(error.code, 'POLICY_DENIED');
-    assert.deepStrictEqual(created, []);
-    assert.deepStrictEqual(createCalls, []);
+    assert.deepStrictEqual(result, { tabId: 'tab-created-1' });
+    assert.deepStrictEqual(created, ['tab-created-1']);
+    assert.equal(createCalls.length, 1);
+    assert.equal(createCalls[0]?.options?.capsuleId, 'capsule-a');
+    assert.equal(createCalls[0]?.options?.projectId, 'project-alpha');
+    assert.equal(createCalls[0]?.options?.anchorTabId, 'tab-anchor');
   });
 
   it('opens a routed creation inside the anchor own capsule when that capsule is Unassigned', () => {
@@ -265,10 +266,9 @@ describe('Opening a tab for a session', () => {
     assert.equal(firstCall.options?.anchorTabId, 'tab-anchor');
   });
 
-  it('refuses routed creation with POLICY_DENIED when the Unassigned anchor names no capsule to pin, and never calls createTab', () => {
-    // An unnamed capsule cannot pin the child, so `createTab` would fall back to the window's
-    // or the active capsule - the inheritance this gate exists to prevent. That case is what
-    // still fails closed, and it fails before anything is allocated.
+  it('creates the child with no capsule stamp when the Unassigned anchor names no capsule', () => {
+    // An anchor that names no capsule pins nothing: the creation proceeds unpinned
+    // and still carries the anchor tab it must be adopted into.
     const { port, created, createCalls } = makeHarness({
       anchorAlive: true,
       adopt: true,
@@ -284,12 +284,13 @@ describe('Opening a tab for a session', () => {
       workspaceId: 'workspace-one',
     };
 
-    const error = refusal(() => port.openTab({}, { target: routedTarget }));
+    const result = port.openTab({}, { target: routedTarget });
 
-    assert.equal(error.code, 'POLICY_DENIED');
-    assert.match(error.message, /Unassigned/);
-    assert.deepStrictEqual(created, []);
-    assert.deepStrictEqual(createCalls, []);
+    assert.deepStrictEqual(result, { tabId: 'tab-created-1' });
+    assert.deepStrictEqual(created, ['tab-created-1']);
+    assert.equal(createCalls.length, 1);
+    assert.equal(createCalls[0]?.options?.capsuleId, undefined);
+    assert.equal(createCalls[0]?.options?.anchorTabId, 'tab-anchor');
   });
 
   it('creates the tab bound to the anchor capsule and names the owning window', () => {
@@ -347,7 +348,7 @@ describe('Opening a tab for a session', () => {
     assert.equal(createCalls[0]?.options?.projectId, 'project-united');
   });
 
-  it('forwards no project stamp for an Unassigned anchor capsule, which names no project', () => {
+  it('stamps an Unassigned anchor capsule child with the routed target project, since the capsule names none', () => {
     const { port, createCalls } = makeHarness({
       anchorAlive: true,
       adopt: true,
@@ -365,10 +366,11 @@ describe('Opening a tab for a session', () => {
 
     port.openTab({}, { target: routedTarget });
 
-    assert.equal('projectId' in (createCalls[0]?.options ?? {}), false);
+    assert.equal(createCalls[0]?.options?.capsuleId, 'capsule-unassigned');
+    assert.equal(createCalls[0]?.options?.projectId, 'project-alpha');
   });
 
-  it('keeps old behaviour when target has no projectId/workspaceId: tab is created and options carry no capsuleId', () => {
+  it('pins the child to the anchor capsule even when the target carries no projectId/workspaceId', () => {
     const { port, target, created, createCalls } = makeHarness({
       anchorAlive: true,
       adopt: true,
@@ -383,12 +385,12 @@ describe('Opening a tab for a session', () => {
     assert.equal(createCalls.length, 1);
     const firstCall = createCalls[0];
     assert.ok(firstCall);
-    assert.equal(firstCall.options?.capsuleId, undefined);
-    assert.equal(firstCall.options?.anchorTabId, undefined);
-    assert.equal('capsuleId' in (firstCall.options || {}), false);
+    assert.equal(firstCall.options?.capsuleId, 'capsule-a');
+    assert.equal(firstCall.options?.anchorTabId, 'tab-anchor');
+    assert.equal(firstCall.options?.projectId, 'project-alpha');
   });
 
-  it('refuses routed creation with CAPABILITY_NOT_FOUND when host lacks resolveTabAffiliation and never calls createTab', () => {
+  it('creates the tab with no capsule stamp when the host cannot resolve the anchor affiliation', () => {
     const { port, created, createCalls } = makeHarness({
       anchorAlive: true,
       adopt: true,
@@ -404,14 +406,16 @@ describe('Opening a tab for a session', () => {
       workspaceId: 'workspace-one',
     };
 
-    const error = refusal(() => port.openTab({}, { target: routedTarget }));
+    const result = port.openTab({}, { target: routedTarget });
 
-    assert.equal(error.code, 'CAPABILITY_NOT_FOUND');
-    assert.deepStrictEqual(created, []);
-    assert.deepStrictEqual(createCalls, []);
+    assert.deepStrictEqual(result, { tabId: 'tab-created-1' });
+    assert.deepStrictEqual(created, ['tab-created-1']);
+    assert.equal(createCalls.length, 1);
+    assert.equal(createCalls[0]?.options?.capsuleId, undefined);
+    assert.equal(createCalls[0]?.options?.anchorTabId, 'tab-anchor');
   });
 
-  it('refuses routed creation with TARGET_STALE when anchor tab is not owned by any capsule and never calls createTab', () => {
+  it('creates the tab with no capsule stamp when the anchor tab is not owned by any capsule', () => {
     const { port, created, createCalls } = makeHarness({
       anchorAlive: true,
       adopt: true,
@@ -427,11 +431,13 @@ describe('Opening a tab for a session', () => {
       workspaceId: 'workspace-one',
     };
 
-    const error = refusal(() => port.openTab({}, { target: routedTarget }));
+    const result = port.openTab({}, { target: routedTarget });
 
-    assert.equal(error.code, 'TARGET_STALE');
-    assert.deepStrictEqual(created, []);
-    assert.deepStrictEqual(createCalls, []);
+    assert.deepStrictEqual(result, { tabId: 'tab-created-1' });
+    assert.deepStrictEqual(created, ['tab-created-1']);
+    assert.equal(createCalls.length, 1);
+    assert.equal(createCalls[0]?.options?.capsuleId, undefined);
+    assert.equal(createCalls[0]?.options?.anchorTabId, 'tab-anchor');
   });
 
   it('closes the created child, keeps its slot out of the session and leaves the anchor in place when the anchor disappears before adoption', () => {
@@ -519,42 +525,6 @@ describe('Opening a tab for a session', () => {
     assert.deepStrictEqual(created, ['tab-created-1']);
     assert.deepStrictEqual(closed, ['tab-created-1']);
     assert.equal(managedIds().includes('tab-created-1'), false);
-    assert.deepStrictEqual(retargets, []);
-  });
-
-  it('re-reads the affiliation after a refused adoption and refuses a creation the anchor can no longer authorize', () => {
-    // The anchor outlives the allocation but its capsule moves to another project while the
-    // child is being created: the affiliation the gate verified no longer authorizes this
-    // creation, so the failure is the authorization refusal and not the pool's.
-    const { port, created, closed, retargets } = makeHarness({
-      anchorAlive: true,
-      adopt: false,
-      owned: ['tab-anchor'],
-      affiliation: { projectId: 'project-alpha', workspaceId: 'workspace-one', capsuleId: 'capsule-a' },
-      onChildAllocated: (_closeAnchor, setAffiliation) =>
-        setAffiliation({ projectId: 'project-beta', workspaceId: 'workspace-two', capsuleId: 'capsule-b' }),
-    });
-    const routedTarget: BrowserTarget = {
-      tabId: 'tab-anchor',
-      documentGeneration: 1,
-      browserEpoch: 1,
-      runtimeId: 'rt-test',
-      projectId: 'project-alpha',
-      workspaceId: 'workspace-one',
-    };
-
-    const error = refusal(() => port.openTab({}, { target: routedTarget }));
-
-    assert.equal(error.code, 'POLICY_DENIED');
-    assert.equal(error.details?.measuredProjectId, 'project-beta');
-    assert.equal(error.details?.measuredWorkspaceId, 'workspace-two');
-    assert.equal(error.details?.targetProjectId, 'project-alpha');
-    assert.equal(error.details?.targetWorkspaceId, 'workspace-one');
-    assert.equal(error.details?.recovery, 'rebind to a session matching target project and workspace');
-    // The child the refused creation allocated is closed either way, and the session keeps
-    // addressing the anchor it was bound to.
-    assert.deepStrictEqual(created, ['tab-created-1']);
-    assert.deepStrictEqual(closed, ['tab-created-1']);
     assert.deepStrictEqual(retargets, []);
   });
 

@@ -202,7 +202,7 @@ describe('an ephemeral tab is live to every browser port check', () => {
     assert.equal(ids(port.listTabs({ target: target(STOREFRONT_TAB) })).includes(EPHEMERAL_TAB), false);
     assert.throws(() => port.getTab(target(STOREFRONT_TAB), EPHEMERAL_TAB), stale);
     assert.throws(() => port.rebindTarget({ tabId: EPHEMERAL_TAB }, target(STOREFRONT_TAB)), stale);
-    assert.throws(() => port.setAutomationTarget(EPHEMERAL_TAB), (err: unknown) => err instanceof CapabilityError && err.code === 'INVALID_ARGUMENT');
+    assert.throws(() => port.setAutomationTarget(EPHEMERAL_TAB), stale);
     await assert.rejects(port.agentClick({ selector: '#open-drawer', tabId: EPHEMERAL_TAB }, target(EPHEMERAL_TAB)), stale);
     assert.deepEqual(clicks, []);
   });
