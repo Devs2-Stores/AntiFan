@@ -84,29 +84,54 @@ const TAB_PARAM_KEYS = new Set([
 /** Capability aliases that normalize to the same action scope for grant matching. */
 const ACTION_SCOPE_ALIASES: Record<string, string> = {
   'anti.browser.navigate': 'browser.navigate',
+  'antifan_navigate': 'browser.navigate',
+  'antifan.navigate': 'browser.navigate',
+  'navigate': 'browser.navigate',
   'anti.browser.reload': 'browser.reload',
+  'antifan_reload': 'browser.reload',
+  'antifan.reload': 'browser.reload',
+  'reload': 'browser.reload',
   'anti.browser.tabs.list': 'browser.list-tabs',
+  'antifan_list_tabs': 'browser.list-tabs',
+  'antifan.getTabs': 'browser.list-tabs',
+  'getTabs': 'browser.list-tabs',
   'tabs.list': 'browser.list-tabs',
   'browser.get-tab': 'anti.browser.tabs.get',
   'tabs.get': 'anti.browser.tabs.get',
   'anti.browser.tabs.create': 'browser.open-tab',
+  'antifan_open_tab': 'browser.open-tab',
+  'antifan.openTab': 'browser.open-tab',
+  'openTab': 'browser.open-tab',
   'tabs.create': 'browser.open-tab',
   'anti.browser.tabs.activate': 'browser.switch-tab',
+  'antifan_switch_tab': 'browser.switch-tab',
+  'antifan.switchTab': 'browser.switch-tab',
+  'switchTab': 'browser.switch-tab',
   'tabs.activate': 'browser.switch-tab',
   'anti.browser.tabs.close': 'browser.close-tab',
+  'antifan_close_tab': 'browser.close-tab',
+  'antifan.closeTab': 'browser.close-tab',
+  'closeTab': 'browser.close-tab',
   'tabs.close': 'browser.close-tab',
   'anti.browser.rebind_target': 'browser.rebind-target',
+  'antifan_rebind_target': 'browser.rebind-target',
   'anti.browser.set_automation_target': 'browser.set-automation-target',
+  'antifan_set_automation_target': 'browser.set-automation-target',
   'anti.browser.evaluate': 'browser.evaluate',
+  'antifan_eval_js': 'browser.evaluate',
   'antifan.evalJS': 'browser.evaluate',
   'evalJS': 'browser.evaluate',
   'anti.browser.dump_dom': 'browser.dump_dom',
   'anti.inspect.dom': 'inspect.dom',
+  'antifan_get_dom': 'inspect.dom',
   'antifan.getDOM': 'inspect.dom',
   'getDOM': 'inspect.dom',
   'anti.inspect.snapshot': 'inspect.snapshot',
+  'antifan_agent_snapshot': 'inspect.snapshot',
   'anti.inspect.console': 'inspect.console',
+  'antifan_console_messages': 'inspect.console',
   'anti.inspect.network': 'inspect.network',
+  'antifan_network_failures': 'inspect.network',
   'anti.inspect.styles': 'inspect.styles',
   'anti.inspect.region': 'inspect.region',
   'anti.inspect.layout': 'inspect.layout',
@@ -116,35 +141,52 @@ const ACTION_SCOPE_ALIASES: Record<string, string> = {
   'anti.inspect.matched_styles': 'inspect.matched_styles',
   'anti.inspect.responsive_matrix': 'inspect.responsive_matrix',
   'anti.screenshot.viewport': 'browser.screenshot',
+  'antifan_screenshot': 'browser.screenshot',
   'antifan.captureScreenshot': 'browser.screenshot',
   'captureScreenshot': 'browser.screenshot',
   'anti.screenshot.full_page': 'browser.screenshot.full_page',
   'anti.reference.capture': 'browser.reference.capture',
   'anti.browser.set_viewport': 'browser.set-viewport',
+  'antifan_set_viewport': 'browser.set-viewport',
   'anti.browser.get_viewport': 'browser.get-viewport',
+  'antifan_get_viewport': 'browser.get-viewport',
   'anti.agent.cursor_click': 'agent.cursor.click',
+  'antifan_agent_click': 'agent.cursor.click',
   'antifan.agentClick': 'agent.cursor.click',
   'agentClick': 'agent.cursor.click',
   'anti.agent.cursor_type': 'agent.cursor.type',
+  'antifan_agent_type': 'agent.cursor.type',
   'antifan.agentType': 'agent.cursor.type',
   'agentType': 'agent.cursor.type',
   'anti.agent.cursor_scroll': 'agent.cursor.scroll',
+  'antifan_agent_scroll': 'agent.cursor.scroll',
   'antifan.agentScroll': 'agent.cursor.scroll',
   'agentScroll': 'agent.cursor.scroll',
   'anti.agent.cursor_hover': 'agent.cursor.hover',
+  'antifan_agent_hover': 'agent.cursor.hover',
   'antifan.agentHover': 'agent.cursor.hover',
   'agentHover': 'agent.cursor.hover',
   'anti.agent.cursor_move': 'agent.cursor.move',
+  'antifan.agentMove': 'agent.cursor.move',
+  'agentMove': 'agent.cursor.move',
+  'antifan.agentTrajectory': 'agent.trajectory',
+  'agentTrajectory': 'agent.trajectory',
+  'antifan_agent_trajectory': 'agent.trajectory',
   'anti.agent.cursor_highlight': 'agent.cursor.highlight',
+  'antifan_agent_highlight': 'agent.cursor.highlight',
   'antifan.agentHighlight': 'agent.cursor.highlight',
   'agentHighlight': 'agent.cursor.highlight',
   'anti.agent.cursor_clear': 'agent.cursor.clear',
+  'antifan_agent_clear': 'agent.cursor.clear',
   'antifan.agentClear': 'agent.cursor.clear',
   'agentClear': 'agent.cursor.clear',
   'anti.agent.set_control': 'agent.control.set',
   'anti.agent.sequence': 'agent.sequence',
+  'antifan_agent_sequence': 'agent.sequence',
   'anti.agent.file_upload': 'agent.file_upload',
+  'antifan_upload_file': 'agent.file_upload',
   'anti.agent.drop': 'agent.drop',
+  'antifan_drop_files': 'agent.drop',
   'anti.agent.drag': 'agent.drag',
   'anti.browser.dialog': 'browser.dialog',
   'anti.browser.extract': 'browser.extract',
@@ -153,7 +195,9 @@ const ACTION_SCOPE_ALIASES: Record<string, string> = {
   'anti.perf.lighthouse_result': 'perf.lighthouse_result',
   'anti.trace.interaction': 'trace.interaction',
   'anti.sheet.extract': 'sheet.extract',
+  'antifan_sheet_extract': 'sheet.extract',
   'anti.sheet.write_cell': 'sheet.write_cell',
+  'antifan_sheet_write_cell': 'sheet.write_cell',
   'anti.sheet.write_range': 'sheet.write_range',
   'anti.sheet.find_rows': 'sheet.find_rows',
   'anti.project.list': 'project.list',
@@ -274,7 +318,7 @@ export function isPersonalOwnerPath(candidatePath: unknown, options: PersonalOwn
   const forMeDir = options.forMeDir ?? StorageLocations.getPersonalOwnerWorkspaceDir(options.env);
   const forMeVariants = [normalizePathSlashes(path.resolve(forMeDir)), normalizePathSlashes(realPathNearestAncestor(forMeDir))];
 
-  const candidateResolved = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(raw);
+  const candidateResolved = path.resolve(raw);
   const candidateVariants = [
     normalizePathSlashes(raw),
     normalizePathSlashes(candidateResolved),
@@ -461,6 +505,7 @@ function describeCapabilityForOwner(capabilityKey: string): string {
     'agent.cursor.scroll': 'Cuộn trang trong For Me',
     'agent.cursor.hover': 'Hover lên phần tử trong For Me',
     'agent.cursor.move': 'Di chuyển con trỏ trong For Me',
+    'agent.trajectory': 'Chạy chuỗi di chuyển con trỏ trên tab For Me',
     'agent.cursor.highlight': 'Đánh dấu phần tử trong For Me',
     'agent.cursor.clear': 'Xoá lớp đánh dấu trên tab For Me',
     'agent.control.set': 'Thay đổi chế độ điều khiển tab For Me',
@@ -613,9 +658,10 @@ export class PersonalOwnerLockService {
     const currentNow = this.now();
     this.pruneExpired(currentNow);
 
-    const attachmentId = typeof input.attachmentId === 'string' && input.attachmentId.trim()
-      ? input.attachmentId.trim()
-      : 'unattached-agent';
+    const attachmentId = typeof input.attachmentId === 'string' ? input.attachmentId.trim() : '';
+    if (!attachmentId) {
+      return { deniedRecently: false };
+    }
     const normalizedCapability = normalizePersonalCapabilityKey(input.capability);
     const tabId = input.tabId.trim() || PERSONAL_OWNER_PROJECT_SCOPE_KEY;
     const key = this.grantKey(attachmentId, normalizedCapability, tabId);
@@ -649,7 +695,7 @@ export class PersonalOwnerLockService {
     const id = `for-me-req-${crypto.randomUUID()}`;
     const label = typeof input.agentLabel === 'string' && input.agentLabel.trim()
       ? input.agentLabel.trim()
-      : (attachmentId === 'unattached-agent' ? 'Agent (không gắn attachment)' : `Agent ${attachmentId.slice(0, 14)}`);
+      : `Agent ${attachmentId.slice(0, 14)}`;
     const request: PersonalOwnerPendingRequest = {
       id,
       attachmentId,
@@ -828,17 +874,26 @@ export function enforceAgentCapabilityAccess(input: EnforceAgentAccessInput): vo
   // Profile directory and partition access is never grantable to agents.
   for (const partition of candidates.partitions) {
     if (isPersonalOwnerPartitionName(partition)) {
-      throw createForMeLockedError('Partition "persist:for-me-owner" is reserved exclusively for personal project "For Me".');
+      throw createForMeLockedError(
+        'Partition "persist:for-me-owner" is reserved exclusively for personal project "For Me".',
+        { requiresOwnerUiApproval: false },
+      );
     }
   }
   for (const rawPath of [...candidates.paths, ...candidates.fileUrls]) {
     if (isPersonalOwnerPath(rawPath, pathOpts)) {
-      throw createForMeLockedError('Access to protected personal project "For Me" files or session partition is forbidden.');
+      throw createForMeLockedError(
+        'Access to protected personal project "For Me" files or session partition is forbidden.',
+        { requiresOwnerUiApproval: false },
+      );
     }
     if (input.callerWorkspaceRoot && !/^file:/i.test(rawPath) && !path.isAbsolute(rawPath)) {
       const resolvedFromCaller = path.resolve(input.callerWorkspaceRoot, rawPath);
       if (isPersonalOwnerPath(resolvedFromCaller, pathOpts)) {
-        throw createForMeLockedError('Access to protected personal project "For Me" files or session partition is forbidden.');
+        throw createForMeLockedError(
+          'Access to protected personal project "For Me" files or session partition is forbidden.',
+          { requiresOwnerUiApproval: false },
+        );
       }
     }
   }
@@ -879,19 +934,22 @@ export function enforceAgentCapabilityAccess(input: EnforceAgentAccessInput): vo
   // Listing / get / project.list fail closed cleanly without ever triggering an approval popup.
   if (PASSIVE_NON_PROMPTING_CAPABILITIES.has(normalizedCap)) {
     if (normalizedCap === 'anti.browser.tabs.get') {
-      throw createForMeLockedError();
+      throw createForMeLockedError(undefined, { requiresOwnerUiApproval: false });
     }
     if (
       normalizedCap === 'browser.list-tabs' &&
-      candidates.projectIds.some((id) => isForMeProject(id))
+      (candidates.projectIds.some((id) => isForMeProject(id)) ||
+        candidates.workspaceIds.some((id) => isPersonalOwnerWorkspaceId(id)) ||
+        candidates.capsuleIds.some((id) => isPersonalOwnerCapsuleId(id)) ||
+        touchedPersonalTabs.size > 0)
     ) {
-      throw createForMeLockedError();
+      throw createForMeLockedError(undefined, { requiresOwnerUiApproval: false });
     }
     if (
       normalizedCap === 'project.list' &&
       (candidates.projectIds.some((id) => isForMeProject(id)) || candidates.workspaceIds.some((id) => isPersonalOwnerWorkspaceId(id)))
     ) {
-      throw createForMeLockedError();
+      throw createForMeLockedError(undefined, { requiresOwnerUiApproval: false });
     }
     return;
   }
@@ -901,6 +959,12 @@ export function enforceAgentCapabilityAccess(input: EnforceAgentAccessInput): vo
     : [PERSONAL_OWNER_PROJECT_SCOPE_KEY];
 
   const attachmentId = typeof ctx?.attachmentId === 'string' ? ctx.attachmentId.trim() : '';
+  if (!attachmentId) {
+    throw createForMeLockedError(
+      'Project "For Me" is locked for owner use only. An authenticated attachment is required before requesting temporary access.',
+      { requiresOwnerUiApproval: false },
+    );
+  }
   const lockService = input.lockService;
 
   const missingTabKey = scopeKeys.find(
@@ -917,9 +981,9 @@ export function enforceAgentCapabilityAccess(input: EnforceAgentAccessInput): vo
       ? input.getTabDisplayHint?.(missingTabKey)
       : { tabTitle: PERSONAL_OWNER_PROJECT_NAME };
     const agentLabel = ctx?.agentLabel
-      ?? (ctx?.backendId ? `${ctx.backendId}${attachmentId ? ` (${attachmentId.slice(0, 12)})` : ''}` : undefined);
+      ?? (ctx?.backendId ? `${ctx.backendId} (${attachmentId.slice(0, 12)})` : undefined);
     const queued = lockService.requestApproval({
-      attachmentId: attachmentId || undefined,
+      attachmentId,
       agentLabel,
       agentPid: ctx?.ownerPid,
       capability: normalizedCap,
@@ -939,4 +1003,89 @@ export function enforceAgentCapabilityAccess(input: EnforceAgentAccessInput): vo
       ...(deniedRecently ? { deniedRecently: true } : {}),
     },
   );
+}
+
+export interface HostTabLookupPort<TClosed = unknown, TSession = unknown> {
+  resolveTargetTabId?: (tabId?: string | null) => string | undefined;
+  getTabList?: () => Array<{ id: string; title?: string; url?: string; projectId?: string; capsuleId?: string }>;
+  isPersonalOwnerHost?: () => boolean;
+  isPersonalOwnerTab?: (tabId: string) => boolean;
+  getTabSession?: (tabId: string) => TSession;
+  getClosedTabInfo?: (tabId: string) => TClosed | undefined;
+}
+
+export function resolveCanonicalHostTabId(host: HostTabLookupPort<unknown, unknown> | undefined, tabId: string): string {
+  if (!host || typeof host.resolveTargetTabId !== 'function') return tabId;
+  return host.resolveTargetTabId(tabId) ?? tabId;
+}
+
+export function resolveTabOwnershipFromHost<TSession = unknown>(
+  tabId: string,
+  host: HostTabLookupPort<unknown, TSession> | undefined,
+  deps: {
+    measuredTabAffiliation?: (canonicalTabId: string) => { projectId?: string; workspaceId?: string; capsuleId?: string } | undefined;
+    isPersonalOwnerSession?: (session: TSession) => boolean;
+    isPersonalOwnerProjectIdOrRecord?: (projectId?: string | null) => boolean;
+  } = {},
+): TabOwnershipResolution | undefined {
+  if (!host) return undefined;
+  const canonicalTabId = resolveCanonicalHostTabId(host, tabId);
+  const row = host.getTabList?.().find((t) => t?.id === canonicalTabId);
+  const isPersonal = Boolean(
+    host.isPersonalOwnerHost?.() ||
+      host.isPersonalOwnerTab?.(canonicalTabId) ||
+      host.isPersonalOwnerTab?.(tabId),
+  );
+  let sessPersonal = false;
+  if (deps.isPersonalOwnerSession && typeof host.getTabSession === 'function') {
+    try {
+      sessPersonal = deps.isPersonalOwnerSession(host.getTabSession(canonicalTabId));
+    } catch {}
+  }
+  const aff = deps.measuredTabAffiliation?.(canonicalTabId);
+  const projectPersonal = deps.isPersonalOwnerProjectIdOrRecord
+    ? deps.isPersonalOwnerProjectIdOrRecord(aff?.projectId) || deps.isPersonalOwnerProjectIdOrRecord(row?.projectId)
+    : isPersonalOwnerProjectId(aff?.projectId) || isPersonalOwnerProjectId(row?.projectId);
+  const personal = isPersonal || sessPersonal || projectPersonal || isPersonalOwnerCapsuleId(row?.capsuleId ?? aff?.capsuleId);
+  return {
+    canonicalTabId,
+    projectId: aff?.projectId ?? row?.projectId ?? (personal ? PERSONAL_OWNER_PROJECT_ID : undefined),
+    workspaceId: aff?.workspaceId ?? (personal ? PERSONAL_OWNER_WORKSPACE_ID : undefined),
+    capsuleId: aff?.capsuleId ?? row?.capsuleId ?? (personal ? PERSONAL_OWNER_CAPSULE_ID : undefined),
+    partition: (personal || sessPersonal) ? PERSONAL_OWNER_PARTITION : undefined,
+    personalOwnerOnly: personal,
+  };
+}
+
+export function resolveTabDisplayHintFromHost(
+  tabId: string,
+  host: HostTabLookupPort<unknown, unknown> | undefined,
+): TabDisplayHint | undefined {
+  if (!host) return undefined;
+  const canonicalTabId = resolveCanonicalHostTabId(host, tabId);
+  const row = host.getTabList?.().find((t) => t?.id === canonicalTabId);
+  return row ? { tabTitle: row.title, tabUrl: row.url } : undefined;
+}
+
+export function describeClosedTabAcrossHosts<T>(
+  tabId: string,
+  hosts: Iterable<HostTabLookupPort<T, unknown>>,
+): T | undefined {
+  for (const host of hosts) {
+    if (host.isPersonalOwnerHost?.()) continue;
+    const canonicalTabId = resolveCanonicalHostTabId(host, tabId);
+    if (host.isPersonalOwnerTab?.(tabId) || host.isPersonalOwnerTab?.(canonicalTabId)) continue;
+    const info = host.getClosedTabInfo?.(canonicalTabId) ?? host.getClosedTabInfo?.(tabId);
+    if (info) return info;
+  }
+  return undefined;
+}
+
+export function formatPersonalOwnerApprovalAction(req: { actionSummary?: string; capability?: string }): string {
+  const cap = typeof req.capability === 'string' ? req.capability.trim() : '';
+  const summary = typeof req.actionSummary === 'string' ? req.actionSummary.trim() : '';
+  if (summary && cap && summary !== cap) {
+    return `${summary} (${cap})`;
+  }
+  return summary || cap;
 }

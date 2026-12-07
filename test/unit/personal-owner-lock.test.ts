@@ -6,6 +6,7 @@ import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { WebSocket } from 'ws';
 import { BridgeServer } from '../../src/main/bridge/bridge-server';
 import type { NativeTabHost } from '../../src/main/browser/native-tab-host';
 import { StorageLocations } from '../../src/main/config/storage-locations';
@@ -31,9 +32,13 @@ import {
   PERSONAL_OWNER_DENY_COOLDOWN_MS,
   PERSONAL_OWNER_PENDING_TTL_MS,
   PersonalOwnerLockService,
+  describeClosedTabAcrossHosts,
   enforceAgentCapabilityAccess,
+  formatPersonalOwnerApprovalAction,
   isPersonalOwnerPath,
   resolveEffectiveTabPartition,
+  resolveTabDisplayHintFromHost,
+  resolveTabOwnershipFromHost,
 } from '../../src/main/security/personal-owner-lock';
 import {
   CapabilityError,
@@ -180,6 +185,24 @@ describe('AntiFan "For Me" personal owner lock (Pha 1)', () => {
       const delWs = await httpRequestJson(port, 'DELETE', `/projects/${PERSONAL_OWNER_PROJECT_ID}/workspaces/${PERSONAL_OWNER_WORKSPACE_ID}`);
       assert.equal(delWs.status, 403);
       assert.equal(delWs.body.error || delWs.body.code, PERSONAL_OWNER_LOCK_CODE);
+
+      // M2: GET /projects (ProjectIntakeServer.list()) must never expose For Me
+      const listRes = await httpRequestJson(port, 'GET', '/projects');
+      assert.equal(listRes.status, 200);
+      const listedProjects = Array.isArray(listRes.body.projects) ? (listRes.body.projects as Array<{ project?: { id?: string; name?: string } }>) : [];
+      assert.equal(listedProjects.some((entry) => entry.project?.id === PERSONAL_OWNER_PROJECT_ID), false);
+      assert.equal(JSON.stringify(listedProjects).includes(resolvedDir), false);
+      assert.equal(intake.list().some((entry) => entry.project.id === PERSONAL_OWNER_PROJECT_ID), false);
+
+      // M2: POST /projects must block Partitions/for-me-owner and subpaths
+      for (const badPartPath of [
+        'C:\\Users\\Admin\\AppData\\Roaming\\AntiFan\\Partitions\\for-me-owner',
+        'C:\\Users\\Admin\\AppData\\Roaming\\AntiFan\\Partitions\\for-me-owner\\IndexedDB',
+      ]) {
+        const partPost = await httpRequestJson(port, 'POST', '/projects', { name: 'ForMePart', path: badPartPath });
+        assert.equal(partPost.status, 403);
+        assert.equal(partPost.body.error || partPost.body.code, PERSONAL_OWNER_LOCK_CODE);
+      }
 
       const staleDir = path.join(tempRoot, 'stale-proj');
       const staleProj = registry.registerProject({
@@ -529,6 +552,35 @@ describe('AntiFan "For Me" personal owner lock (Pha 1)', () => {
     assert.equal(freshLockAfterRestart.getUiState().pendingRequests.length, 0);
     clock += PERSONAL_OWNER_PENDING_TTL_MS + 1;
     assert.equal(lock.approveRequest(reqPending.request!.id, 20).ok, false);
+
+    // S1: callers with missing/empty attachmentId fail closed directly without queuing a pending request
+    const pendingCountBefore = lock.getUiState().pendingRequests.length;
+    for (const emptyAttachment of [undefined, '', '   ']) {
+      assert.equal(
+        lock.requestApproval({
+          attachmentId: emptyAttachment,
+          capability: 'anti.browser.evaluate',
+          tabId: 'tab-fm-1',
+        }).request,
+        undefined,
+      );
+      assert.throws(
+        () =>
+          enforceAgentCapabilityAccess({
+            capabilityName: 'anti.browser.evaluate',
+            params: { tabId: 'tab-fm-1' },
+            context: emptyAttachment !== undefined ? { attachmentId: emptyAttachment } : undefined,
+            lockService: lock,
+            resolveTabOwnership: ownership,
+          }),
+        (err: unknown) =>
+          err instanceof CapabilityError &&
+          err.code === 'POLICY_DENIED' &&
+          err.details?.code === PERSONAL_OWNER_LOCK_CODE &&
+          err.details?.requiresOwnerUiApproval === false,
+      );
+    }
+    assert.equal(lock.getUiState().pendingRequests.length, pendingCountBefore);
     lock.dispose();
   });
 
@@ -590,6 +642,42 @@ describe('AntiFan "For Me" personal owner lock (Pha 1)', () => {
         'E:/Work/customizes/demo/layout/theme.liquid',
       ]);
       assert.equal(allowNormal.decision, 'allow');
+
+      // M1: bash/eval commands targeting AntiFan\for-me or Partitions\for-me-owner with empty env ({}) must be blocked
+      const emptyEnv: NodeJS.ProcessEnv = {};
+      const blockedBashWithEmptyEnv = [
+        'ls "C:\\Users\\Admin\\AppData\\Roaming\\AntiFan\\for-me"',
+        "ls 'C:\\Users\\Admin\\AppData\\Roaming\\AntiFan\\for-me'",
+        'Get-ChildItem C:\\Users\\Admin\\AppData\\Roaming\\AntiFan\\for-me -Force',
+        'cd %APPDATA%\\AntiFan\\for-me; dir',
+        'ls "C:\\Users\\Admin\\AppData\\Roaming\\AntiFan\\Partitions\\for-me-owner"',
+        'cd %APPDATA%\\AntiFan\\Partitions\\for-me-owner; dir',
+        'type C:\\Users\\Admin\\AppData\\Roaming\\AntiFan\\for-me\\Cookies | findstr a',
+      ];
+      for (const cmd of blockedBashWithEmptyEnv) {
+        const res = policy.planPersonalOwnerPathAccess('bash', { command: cmd }, [], emptyEnv);
+        assert.equal(res.decision, 'block', `Expected M1 block for: ${cmd}`);
+        assert.equal(res.code, 'REFUSED_FOR_ME_LOCKED', `Expected REFUSED_FOR_ME_LOCKED for: ${cmd}`);
+      }
+      const blockedEval = policy.planPersonalOwnerPathAccess(
+        'eval',
+        { code: 'require("node:fs").readdirSync("C:\\\\Users\\\\Admin\\\\AppData\\\\Roaming\\\\AntiFan\\\\for-me")' },
+        [],
+        emptyEnv,
+      );
+      assert.equal(blockedEval.decision, 'block');
+      assert.equal(blockedEval.code, 'REFUSED_FOR_ME_LOCKED');
+
+      // Non-regression: worktree name containing antifan-for-me-owner-lock stays allowed
+      assert.equal(
+        policy.planPersonalOwnerPathAccess(
+          'bash',
+          { command: 'ls "C:\\Users\\Admin\\orca\\workspaces\\AntiFan\\antifan-for-me-owner-lock"' },
+          [],
+          emptyEnv,
+        ).decision,
+        'allow',
+      );
     } finally {
       fs.rmSync(hookTmpDir, { recursive: true, force: true });
     }
@@ -691,6 +779,234 @@ describe('AntiFan "For Me" personal owner lock (Pha 1)', () => {
       assert.equal(shotBody.code, PERSONAL_OWNER_LOCK_CODE);
     } finally {
       bridge.dispose();
+    }
+  });
+
+  it('8. canonicalizes positional tab aliases (#1) for ownership/hints and filters For Me from describeClosedTab', () => {
+    const forMeHost = {
+      isPersonalOwnerHost: () => true,
+      isPersonalOwnerTab: () => true,
+      resolveTargetTabId: (id?: string | null) => (id === '#1' || id === '1' ? 'tab-fm-real-1' : undefined),
+      getTabList: () => [
+        {
+          id: 'tab-fm-real-1',
+          title: 'Private Owner Watch',
+          url: 'https://private.video.example/watch?v=42',
+          projectId: PERSONAL_OWNER_PROJECT_ID,
+          capsuleId: PERSONAL_OWNER_CAPSULE_ID,
+        },
+        {
+          id: 'tab-fm-real-2',
+          title: 'Private Docs',
+          url: 'https://docs.private.example',
+          projectId: PERSONAL_OWNER_PROJECT_ID,
+          capsuleId: PERSONAL_OWNER_CAPSULE_ID,
+        },
+      ],
+      getClosedTabInfo: (id: string) => (id === 'tab-fm-closed-1' ? { url: 'https://private.bank.example', title: 'Closed Private Tab' } : undefined),
+    };
+    const normalHost = {
+      isPersonalOwnerHost: () => false,
+      isPersonalOwnerTab: () => false,
+      resolveTargetTabId: (id?: string | null) => id ?? undefined,
+      getTabList: () => [{ id: 'tab-normal-closed-holder', title: 'Alpha', url: 'https://alpha.example.com' }],
+      getClosedTabInfo: (id: string) => (id === 'tab-normal-closed-1' ? { url: 'https://alpha.example.com/closed', title: 'Alpha Closed' } : undefined),
+    };
+
+    const resolvedAlias = resolveTabOwnershipFromHost('#1', forMeHost);
+    assert.ok(resolvedAlias);
+    assert.equal(resolvedAlias?.canonicalTabId, 'tab-fm-real-1');
+    assert.equal(resolvedAlias?.personalOwnerOnly, true);
+
+    const hintAlias = resolveTabDisplayHintFromHost('#1', forMeHost);
+    assert.deepEqual(hintAlias, {
+      tabTitle: 'Private Owner Watch',
+      tabUrl: 'https://private.video.example/watch?v=42',
+    });
+
+    // Grant granted via alias #1 must bind to canonical tab-fm-real-1 and NEVER transfer when #1 later shifts to tab-fm-real-2
+    const lock = new PersonalOwnerLockService();
+    try {
+      enforceAgentCapabilityAccess({
+        capabilityName: 'anti.browser.navigate',
+        params: { tabId: '#1' },
+        context: { attachmentId: 'att-alias-test' },
+        lockService: lock,
+        resolveTabOwnership: (tid) => resolveTabOwnershipFromHost(tid, forMeHost),
+        getTabDisplayHint: (tid) => resolveTabDisplayHintFromHost(tid, forMeHost),
+      });
+      assert.fail('Expected FOR_ME_LOCKED');
+    } catch (err) {
+      assert.ok(err instanceof CapabilityError && err.details?.code === PERSONAL_OWNER_LOCK_CODE);
+    }
+    const pending = lock.getUiState().pendingRequests;
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0]?.tabId, 'tab-fm-real-1');
+    assert.equal(pending[0]?.tabTitle, 'Private Owner Watch');
+    assert.equal(pending[0]?.tabUrl, 'https://private.video.example/watch?v=42');
+    const approved = lock.approveRequest(pending[0]!.id, 20);
+    assert.equal(approved.ok, true);
+
+    // Simulate closing tab-fm-real-1 so alias #1 now resolves to tab-fm-real-2
+    let currentFirstTab = 'tab-fm-real-2';
+    const shiftedHost = {
+      ...forMeHost,
+      resolveTargetTabId: (id?: string | null) => (id === '#1' ? currentFirstTab : id ?? undefined),
+    };
+    assert.throws(
+      () =>
+        enforceAgentCapabilityAccess({
+          capabilityName: 'anti.browser.navigate',
+          params: { tabId: '#1' },
+          context: { attachmentId: 'att-alias-test' },
+          lockService: lock,
+          resolveTabOwnership: (tid) => resolveTabOwnershipFromHost(tid, shiftedHost),
+          getTabDisplayHint: (tid) => resolveTabDisplayHintFromHost(tid, shiftedHost),
+        }),
+      (err: unknown) => err instanceof CapabilityError && err.details?.code === PERSONAL_OWNER_LOCK_CODE,
+    );
+    lock.dispose();
+
+    // describeClosedTabAcrossHosts ignores For Me closed tabs while returning normal closed tabs
+    assert.equal(describeClosedTabAcrossHosts('tab-fm-closed-1', [forMeHost, normalHost]), undefined);
+    assert.deepEqual(describeClosedTabAcrossHosts('tab-normal-closed-1', [forMeHost, normalHost]), {
+      url: 'https://alpha.example.com/closed',
+      title: 'Alpha Closed',
+    });
+  });
+
+  it('9. blocks agentMove/agentTrajectory, prevents spoofed p.attachmentId on WS RPC, and normalizes targetTabId in agentClear', async () => {
+    let moveCalls = 0;
+    let trajectoryCalls = 0;
+    let evalCalls = 0;
+    const clearCalls: Array<{ tabId?: string; paneId?: unknown }> = [];
+
+    class RpcMockHost extends EventEmitter {
+      getTabList() {
+        return [
+          { id: 'tab-fm-rpc', url: 'https://private.example.com', title: 'Private', projectId: PERSONAL_OWNER_PROJECT_ID },
+          { id: 'tab-normal-rpc', url: 'https://shop.example.com', title: 'Shop', projectId: 'project-33333333-3333-4333-8333-333333333333' },
+        ];
+      }
+      getActiveTabId() { return 'tab-normal-rpc'; }
+      hasTab(id: string) { return id === 'tab-fm-rpc' || id === 'tab-normal-rpc'; }
+      isPersonalOwnerHost() { return false; }
+      isPersonalOwnerTab(id: string) { return id === 'tab-fm-rpc'; }
+      async agentMove() { moveCalls += 1; return true; }
+      async agentTrajectory() { trajectoryCalls += 1; return { success: true }; }
+      async evalJs() { evalCalls += 1; return 'ok'; }
+      async agentClear(tabId?: string, paneId?: unknown) { clearCalls.push({ tabId, paneId }); return true; }
+    }
+
+    const host = new RpcMockHost();
+    const lock = new PersonalOwnerLockService();
+    const bridge = new BridgeServer(host as unknown as NativeTabHost, 0, false);
+    bridge.setPersonalOwnerLock(lock);
+    const port = await bridge.start();
+
+    const grantedAgentId = 'att-granted-agent';
+    for (const cap of ['antifan.agentMove', 'antifan.agentTrajectory', 'antifan.evalJS', 'antifan.agentClear']) {
+      const req = lock.requestApproval({
+        attachmentId: grantedAgentId,
+        capability: cap,
+        tabId: 'tab-fm-rpc',
+      });
+      assert.ok(req.request);
+      lock.approveRequest(req.request!.id, 20);
+    }
+
+    const ws = new WebSocket(`ws://127.0.0.1:${port}`, {
+      headers: { Authorization: `Bearer ${bridge.getToken()}` },
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', reject);
+    });
+
+    const callRpc = (method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> =>
+      new Promise((resolve, reject) => {
+        const id = `${method}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+        const onMsg = (raw: unknown) => {
+          const parsed = JSON.parse(String(raw)) as { id?: string };
+          if (parsed.id !== id) return;
+          ws.off('message', onMsg);
+          resolve(parsed as Record<string, unknown>);
+        };
+        ws.on('message', onMsg);
+        ws.send(JSON.stringify({ id, method, params }), (err) => {
+          if (err) {
+            ws.off('message', onMsg);
+            reject(err);
+          }
+        });
+      });
+
+    try {
+      const pendingBefore = lock.getUiState().pendingRequests.length;
+      for (const [method, extra] of [
+        ['antifan.agentMove', { tabId: 'tab-fm-rpc', x: 10, y: 10, attachmentId: grantedAgentId }],
+        ['agentTrajectory', { tabId: 'tab-fm-rpc', steps: [], attachmentId: grantedAgentId }],
+        ['antifan.agentTrajectory', { tabId: 'tab-fm-rpc', steps: [], attachmentId: grantedAgentId }],
+        ['antifan.evalJS', { tabId: 'tab-fm-rpc', expression: 'document.cookie', attachmentId: grantedAgentId }],
+        ['antifan.agentClear', { tabId: 'tab-fm-rpc', attachmentId: grantedAgentId }],
+      ] as const) {
+        const resp = await callRpc(method, extra);
+        assert.equal(resp.success, false, `${method} must be blocked on For Me even with spoofed p.attachmentId`);
+        assert.match(String(resp.error ?? ''), /POLICY_DENIED|FOR_ME_LOCKED/);
+      }
+      assert.equal(moveCalls, 0);
+      assert.equal(trajectoryCalls, 0);
+      assert.equal(evalCalls, 0);
+      assert.equal(clearCalls.length, 0);
+      assert.equal(lock.getUiState().pendingRequests.length, pendingBefore, 'Unbound spoofed WS RPC must not enqueue owner prompts');
+
+      // N2: agentClear passes normalized targetTabId when p.tabId is omitted
+      const clearNormal = await callRpc('antifan.agentClear', {});
+      assert.equal(clearNormal.success, true);
+      assert.deepEqual(clearCalls, [{ tabId: 'tab-normal-rpc', paneId: undefined }]);
+    } finally {
+      ws.close();
+      lock.dispose();
+      bridge.dispose();
+    }
+  });
+
+  it('10. fails closed passively on antifan_list_tabs (0 prompts) and formats actionSummary (capability)', () => {
+    const lock = new PersonalOwnerLockService();
+    try {
+      assert.throws(
+        () =>
+          enforceAgentCapabilityAccess({
+            capabilityName: 'antifan_list_tabs',
+            params: { projectId: PERSONAL_OWNER_PROJECT_ID },
+            context: { attachmentId: 'att-list-alias' },
+            lockService: lock,
+          }),
+        (err: unknown) =>
+          err instanceof CapabilityError &&
+          err.code === 'POLICY_DENIED' &&
+          err.details?.code === PERSONAL_OWNER_LOCK_CODE &&
+          err.details?.requiresOwnerUiApproval === false,
+      );
+      assert.equal(lock.getUiState().pendingRequests.length, 0);
+
+      // S2: approval action displays both Vietnamese summary and raw capability identifier
+      const queued = lock.requestApproval({
+        attachmentId: 'att-ui-format',
+        capability: 'anti.browser.navigate',
+        tabId: 'tab-fm-ui-1',
+      });
+      assert.ok(queued.request);
+      assert.equal(
+        formatPersonalOwnerApprovalAction(queued.request!),
+        'Điều hướng URL trên tab For Me (browser.navigate)',
+      );
+      assert.equal(
+        formatPersonalOwnerApprovalAction({ capability: 'custom.cap', actionSummary: 'custom.cap' }),
+        'custom.cap',
+      );
+    } finally {
+      lock.dispose();
     }
   });
 });

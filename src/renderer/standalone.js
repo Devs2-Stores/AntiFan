@@ -2865,6 +2865,15 @@ function formatForMeCountdown(remainingMs) {
   return `${String(min).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
 }
 
+function formatForMeActionLabel(req) {
+  const cap = typeof req?.capability === 'string' ? req.capability.trim() : '';
+  const summary = typeof req?.actionSummary === 'string' ? req.actionSummary.trim() : '';
+  if (summary && cap && summary !== cap) {
+    return `${summary} (${cap})`;
+  }
+  return summary || cap;
+}
+
 function updateForMeTtlButtons() {
   for (const btn of forMeTtlBtns) {
     const val = Number(btn.getAttribute('data-for-me-ttl'));
@@ -2900,7 +2909,7 @@ function renderForMeLockUi() {
     if (head) {
       const agentText = head.agentPid ? `${head.agentLabel || 'Agent'} (PID ${head.agentPid})` : (head.agentLabel || 'Agent không rõ');
       if (forMeApprovalAgentEl) forMeApprovalAgentEl.textContent = agentText;
-      if (forMeApprovalActionEl) forMeApprovalActionEl.textContent = head.capability || '';
+      if (forMeApprovalActionEl) forMeApprovalActionEl.textContent = formatForMeActionLabel(head);
       if (forMeApprovalTabEl) forMeApprovalTabEl.textContent = head.tabTitle || head.tabId || 'Dự án For Me';
       if (forMeApprovalUrlRowEl && forMeApprovalUrlEl) {
         if (head.tabUrl) {

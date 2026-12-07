@@ -83,6 +83,7 @@ const PASSIVE_LIST_CAPABILITIES = new Set([
   'browser.list-tabs',
   'tabs.list',
   'anti.browser.tabs.list',
+  'antifan_list_tabs',
   'project.list',
   'anti.project.list',
 ]);
@@ -436,10 +437,12 @@ describe('For Me MCP & CapabilityCatalogue 100% fail-closed coverage', () => {
               assert.ok(err instanceof CapabilityError, `${def.name} must throw CapabilityError`);
               assert.equal(err.code, 'POLICY_DENIED', `${def.name} wrong error code`);
               assert.equal(err.details?.code, PERSONAL_OWNER_LOCK_CODE, `${def.name} missing FOR_ME_LOCKED`);
+              assert.equal(err.details?.requiresOwnerUiApproval, false, `${def.name} passive listing must not require owner approval`);
               assert.equal(containsCanary(err.message) || containsCanary(err.details), false, `${def.name} leaked canary`);
               return true;
             },
           );
+          assert.equal(lockService.getUiState().pendingRequests.length, pendingBefore, `${def.name} must not enqueue pending request on fail-closed reject`);
         }
         const listRes = await runtime.capabilities.dispatchAuthenticated(def.name, {}, {
           ...ctx,

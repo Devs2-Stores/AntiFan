@@ -69,6 +69,9 @@ import {
   enforceAgentCapabilityAccess,
   isPersonalOwnerPartitionName,
   isPersonalOwnerPath,
+  resolveCanonicalHostTabId,
+  resolveTabDisplayHintFromHost,
+  resolveTabOwnershipFromHost,
 } from '../security/personal-owner-lock';
 import { ControlPlaneRuntime } from '../control-plane/control-plane-runtime';
 import {
@@ -828,15 +831,20 @@ export class BridgeServer {
     if (!tabId) return false;
     const host = hostHint ?? this.hostForRpcTab(tabId);
     if (this.isPersonalOwnerHost(host)) return true;
+    const canonicalTabId = resolveCanonicalHostTabId(host, tabId);
     const h = host as unknown as {
       isPersonalOwnerTab?: (id: string) => boolean;
       getTabCapsuleId?: (id: string) => string | undefined;
     };
-    if (typeof h.isPersonalOwnerTab === 'function' && h.isPersonalOwnerTab(tabId)) return true;
-    const cid = typeof h.getTabCapsuleId === 'function' ? h.getTabCapsuleId(tabId) : undefined;
+    if (typeof h.isPersonalOwnerTab === 'function' && (h.isPersonalOwnerTab(canonicalTabId) || h.isPersonalOwnerTab(tabId))) {
+      return true;
+    }
+    const cid = typeof h.getTabCapsuleId === 'function'
+      ? (h.getTabCapsuleId(canonicalTabId) ?? h.getTabCapsuleId(tabId))
+      : undefined;
     if (cid && isPersonalOwnerCapsuleId(cid)) return true;
     const row = typeof host.getTabList === 'function'
-      ? (host.getTabList().find((t) => t?.id === tabId) as (AntiFanTab & { partition?: string }) | undefined)
+      ? (host.getTabList().find((t) => t?.id === canonicalTabId || t?.id === tabId) as (AntiFanTab & { partition?: string }) | undefined)
       : undefined;
     if (row) {
       if (
@@ -848,7 +856,7 @@ export class BridgeServer {
       }
     }
     try {
-      const sess = typeof host.getTabSession === 'function' ? host.getTabSession(tabId) : undefined;
+      const sess = typeof host.getTabSession === 'function' ? host.getTabSession(canonicalTabId) : undefined;
       if (isPersonalOwnerSession(sess)) return true;
     } catch {}
     return false;
@@ -872,11 +880,13 @@ export class BridgeServer {
       skipApprovalPrompt?: boolean;
     },
   ): void {
-    const resolvedHost = opts?.host ?? (opts?.tabId ? this.hostForRpcTab(opts.tabId) : undefined);
+    const rawHost = opts?.host ?? (opts?.tabId ? this.hostForRpcTab(opts.tabId) : undefined);
+    const canonicalOptTabId = opts?.tabId ? resolveCanonicalHostTabId(rawHost, opts.tabId) : undefined;
+    const resolvedHost = opts?.host ?? (canonicalOptTabId ? this.hostForRpcTab(canonicalOptTabId) : rawHost);
     const extraProjectId = opts?.projectId ?? (this.isPersonalOwnerHost(resolvedHost) ? PERSONAL_OWNER_PROJECT_ID : undefined);
     const scopedParams: Record<string, unknown> = {
       ...params,
-      ...(opts?.tabId ? { tabId: opts.tabId } : {}),
+      ...(canonicalOptTabId ? { tabId: canonicalOptTabId } : {}),
       ...(extraProjectId ? { projectId: extraProjectId } : {}),
       ...(opts?.capsuleId ? { capsuleId: opts.capsuleId } : {}),
     };
@@ -887,25 +897,28 @@ export class BridgeServer {
       lockService: this.personalOwnerLock,
       skipApprovalPrompt: opts?.skipApprovalPrompt,
       resolveTabOwnership: (tid) => {
-        const h = this.hostForRpcTab(tid);
+        const h = opts?.host ?? this.hostForRpcTab(tid);
+        const canonicalId = resolveCanonicalHostTabId(h, tid);
+        const resolved = resolveTabOwnershipFromHost(canonicalId, h, {
+          isPersonalOwnerSession,
+          isPersonalOwnerProjectIdOrRecord: (pid) =>
+            Boolean(pid && (isPersonalOwnerProjectId(pid) || this.controlPlaneRuntime?.projects?.isPersonalOwnerProject?.(pid))),
+        });
+        if (!resolved) return undefined;
         const row = typeof h.getTabList === 'function'
-          ? (h.getTabList().find((t) => t?.id === tid) as (AntiFanTab & { partition?: string }) | undefined)
+          ? (h.getTabList().find((t) => t?.id === canonicalId) as (AntiFanTab & { partition?: string }) | undefined)
           : undefined;
-        const isPersonal = this.isPersonalOwnerTabRpc(tid, h);
+        const isPersonal = resolved.personalOwnerOnly === true || this.isPersonalOwnerTabRpc(canonicalId, h);
+        const partition = resolved.partition
+          ?? (isPersonal ? PERSONAL_OWNER_PARTITION : row?.partition);
         if (!isPersonal && !row) return undefined;
         return {
-          canonicalTabId: tid,
-          projectId: row?.projectId ?? (isPersonal ? PERSONAL_OWNER_PROJECT_ID : undefined),
-          capsuleId: row?.capsuleId,
-          partition: row?.partition ?? (this.isPersonalOwnerHost(h) ? PERSONAL_OWNER_PARTITION : undefined),
+          ...resolved,
+          ...(partition ? { partition } : {}),
           personalOwnerOnly: isPersonal,
         };
       },
-      getTabDisplayHint: (tid) => {
-        const h = this.hostForRpcTab(tid);
-        const row = typeof h.getTabList === 'function' ? h.getTabList().find((t) => t?.id === tid) : undefined;
-        return row ? { tabTitle: row.title, tabUrl: row.url } : undefined;
-      },
+      getTabDisplayHint: (tid) => resolveTabDisplayHintFromHost(tid, opts?.host ?? this.hostForRpcTab(tid)),
       isPersonalOwnerProject: (pid) =>
         isPersonalOwnerProjectId(pid) || Boolean(this.controlPlaneRuntime?.projects?.isPersonalOwnerProject?.(pid)),
     });
@@ -4132,17 +4145,35 @@ export class BridgeServer {
           break;
         }
         case 'antifan.agentMove': {
-          const ok = await this.tabHost.agentMove({ selector: p.selector, ref: p.ref, x: p.x, y: p.y, label: p.label, tabId: p.tabId, paneId: p.paneId });
+          const targetTabId = (typeof p.tabId === 'string' && p.tabId.trim())
+            ? p.tabId.trim()
+            : (this.boundTabIdFor(boundAttachmentId) || this.tabHost.getActiveTabId?.() || undefined);
+          const targetHost = this.hostForRpcTab(targetTabId);
+          this.enforceDirectRpcForMeLock('antifan.agentMove', p, {
+            tabId: targetTabId,
+            host: targetHost,
+            attachmentId: boundAttachmentId,
+          });
+          const ok = await targetHost.agentMove({ selector: p.selector, ref: p.ref, x: p.x, y: p.y, label: p.label, tabId: targetTabId, paneId: p.paneId });
           respond(ok, { moved: ok });
           break;
         }
         case 'agentTrajectory':
         case 'antifan.agentTrajectory': {
-          const result = await this.tabHost.agentTrajectory({
+          const targetTabId = (typeof p.tabId === 'string' && p.tabId.trim())
+            ? p.tabId.trim()
+            : (this.boundTabIdFor(boundAttachmentId) || this.tabHost.getActiveTabId?.() || undefined);
+          const targetHost = this.hostForRpcTab(targetTabId);
+          this.enforceDirectRpcForMeLock('antifan.agentTrajectory', p, {
+            tabId: targetTabId,
+            host: targetHost,
+            attachmentId: boundAttachmentId,
+          });
+          const result = await targetHost.agentTrajectory({
             steps: p.steps,
             speed: p.speed,
             smoothScroll: p.smoothScroll,
-            tabId: p.tabId,
+            tabId: targetTabId,
             paneId: p.paneId,
           });
           respond(Boolean(result.success), result);
@@ -4191,7 +4222,7 @@ export class BridgeServer {
           const targetTabId = boundTabId || this.tabHost.getActiveTabId?.() || undefined;
           this.enforceDirectRpcForMeLock('antifan.openTab', p, {
             tabId: targetTabId,
-            attachmentId: boundAttachmentId || (typeof p.attachmentId === 'string' ? p.attachmentId : undefined),
+            attachmentId: boundAttachmentId,
           });
           const release = this.admitDirectRpcOperation('antifan.openTab', targetTabId);
           try {
@@ -4205,7 +4236,7 @@ export class BridgeServer {
               host: mintHost,
               projectId: mintTarget?.projectId,
               capsuleId: mintTarget?.capsuleId,
-              attachmentId: boundAttachmentId || (typeof p.attachmentId === 'string' ? p.attachmentId : undefined),
+              attachmentId: boundAttachmentId,
             });
             const tabId = mintHost.createTab(p.url, activate, {
               ephemeral: isEphemeral,
@@ -4264,7 +4295,7 @@ export class BridgeServer {
           this.enforceDirectRpcForMeLock('antifan.switchTab', p, {
             tabId: targetTabId,
             host: targetHost,
-            attachmentId: boundAttachmentId || (typeof p.attachmentId === 'string' ? p.attachmentId : undefined),
+            attachmentId: boundAttachmentId,
           });
           const ok = targetHost.switchTab(p.tabId, { plane: 'agent' });
           respond(ok, { switched: ok });
@@ -4278,7 +4309,7 @@ export class BridgeServer {
           this.enforceDirectRpcForMeLock('antifan.closeTab', p, {
             tabId: targetTabId,
             host: targetHost,
-            attachmentId: boundAttachmentId || (typeof p.attachmentId === 'string' ? p.attachmentId : undefined),
+            attachmentId: boundAttachmentId,
           });
           const ok = targetHost.closeTab(p.tabId, 'bridge-rpc');
           respond(ok, { closed: ok });
@@ -4297,7 +4328,7 @@ export class BridgeServer {
           this.enforceDirectRpcForMeLock('antifan.navigate', p, {
             tabId: target.tabId,
             host: targetHost,
-            attachmentId: boundAttachmentId || (typeof p.attachmentId === 'string' ? p.attachmentId : undefined),
+            attachmentId: boundAttachmentId,
           });
           const release = this.admitDirectRpcOperation('antifan.navigate', target.tabId);
           try {
@@ -4349,7 +4380,7 @@ export class BridgeServer {
           this.enforceDirectRpcForMeLock('antifan.reload', p, {
             tabId: target.tabId,
             host: targetHost,
-            attachmentId: boundAttachmentId || (typeof p.attachmentId === 'string' ? p.attachmentId : undefined),
+            attachmentId: boundAttachmentId,
           });
           const release = this.admitDirectRpcOperation('antifan.reload', target.tabId);
           try {
@@ -4373,7 +4404,7 @@ export class BridgeServer {
           this.enforceDirectRpcForMeLock('antifan.goBack', p, {
             tabId: target.tabId,
             host: targetHost,
-            attachmentId: boundAttachmentId || (typeof p.attachmentId === 'string' ? p.attachmentId : undefined),
+            attachmentId: boundAttachmentId,
           });
           const release = this.admitDirectRpcOperation('antifan.goBack', target.tabId);
           try {
@@ -4397,7 +4428,7 @@ export class BridgeServer {
           this.enforceDirectRpcForMeLock('antifan.goForward', p, {
             tabId: target.tabId,
             host: targetHost,
-            attachmentId: boundAttachmentId || (typeof p.attachmentId === 'string' ? p.attachmentId : undefined),
+            attachmentId: boundAttachmentId,
           });
           const release = this.admitDirectRpcOperation('antifan.goForward', target.tabId);
           try {
@@ -4411,6 +4442,11 @@ export class BridgeServer {
 
         case 'toggleInspect':
         case 'antifan.toggleInspect': {
+          this.enforceDirectRpcForMeLock('antifan.toggleInspect', p, {
+            tabId: this.tabHost.getActiveTabId?.() || undefined,
+            host: this.tabHost,
+            attachmentId: boundAttachmentId,
+          });
           const inspecting = this.tabHost.toggleInspect();
           respond(true, { inspecting });
           break;
@@ -4418,6 +4454,11 @@ export class BridgeServer {
 
         case 'toggleRuler':
         case 'antifan.toggleRuler': {
+          this.enforceDirectRpcForMeLock('antifan.toggleRuler', p, {
+            tabId: this.tabHost.getActiveTabId?.() || undefined,
+            host: this.tabHost,
+            attachmentId: boundAttachmentId,
+          });
           const active = this.tabHost.toggleRuler();
           respond(true, { active });
           break;
@@ -4425,6 +4466,11 @@ export class BridgeServer {
 
         case 'toggleFontFinder':
         case 'antifan.toggleFontFinder': {
+          this.enforceDirectRpcForMeLock('antifan.toggleFontFinder', p, {
+            tabId: this.tabHost.getActiveTabId?.() || undefined,
+            host: this.tabHost,
+            attachmentId: boundAttachmentId,
+          });
           const active = this.tabHost.toggleFontFinder();
           respond(true, { active });
           break;
@@ -4432,6 +4478,11 @@ export class BridgeServer {
 
         case 'toggleSidebar':
         case 'antifan.toggleSidebar': {
+          this.enforceDirectRpcForMeLock('antifan.toggleSidebar', p, {
+            tabId: this.tabHost.getActiveTabId?.() || undefined,
+            host: this.tabHost,
+            attachmentId: boundAttachmentId,
+          });
           const isOpen = this.tabHost.toggleSidebar();
           respond(true, { isOpen });
           break;
@@ -4776,7 +4827,7 @@ export class BridgeServer {
           this.enforceDirectRpcForMeLock('antifan.getDOM', p, {
             tabId: targetTabId,
             host: targetHost,
-            attachmentId: boundAttachmentId || (typeof p.attachmentId === 'string' ? p.attachmentId : undefined),
+            attachmentId: boundAttachmentId,
           });
           const release = this.admitDirectRpcOperation('antifan.getDOM', targetTabId);
           try {
@@ -4797,7 +4848,7 @@ export class BridgeServer {
           this.enforceDirectRpcForMeLock('antifan.captureScreenshot', p, {
             tabId: targetTabId,
             host: targetHost,
-            attachmentId: boundAttachmentId || (typeof p.attachmentId === 'string' ? p.attachmentId : undefined),
+            attachmentId: boundAttachmentId,
           });
           const release = this.admitDirectRpcOperation('antifan.captureScreenshot', targetTabId);
           try {
@@ -4825,7 +4876,7 @@ export class BridgeServer {
           this.enforceDirectRpcForMeLock('antifan.evalJS', p, {
             tabId: targetTabId,
             host: targetHost,
-            attachmentId: boundAttachmentId || (typeof p.attachmentId === 'string' ? p.attachmentId : undefined),
+            attachmentId: boundAttachmentId,
           });
           const release = this.admitDirectRpcOperation('antifan.evalJS', targetTabId);
           try {
@@ -4925,7 +4976,7 @@ export class BridgeServer {
           this.enforceDirectRpcForMeLock('antifan.agentClick', p, {
             tabId: targetTabId,
             host: targetHost,
-            attachmentId: boundAttachmentId || (typeof p.attachmentId === 'string' ? p.attachmentId : undefined),
+            attachmentId: boundAttachmentId,
           });
           const ok = await targetHost.agentClick({
             selector: p.selector,
@@ -4934,7 +4985,7 @@ export class BridgeServer {
             y: p.y,
             label: p.label,
             trusted: p.trusted,
-            tabId: p.tabId,
+            tabId: targetTabId,
             paneId: p.paneId,
           });
           respond(ok, { clicked: ok });
@@ -4950,7 +5001,7 @@ export class BridgeServer {
           this.enforceDirectRpcForMeLock('antifan.agentType', p, {
             tabId: targetTabId,
             host: targetHost,
-            attachmentId: boundAttachmentId || (typeof p.attachmentId === 'string' ? p.attachmentId : undefined),
+            attachmentId: boundAttachmentId,
           });
           const ok = await targetHost.agentType({
             selector: p.selector,
@@ -4958,7 +5009,7 @@ export class BridgeServer {
             text: p.text,
             clear: p.clear,
             trusted: p.trusted,
-            tabId: p.tabId,
+            tabId: targetTabId,
             paneId: p.paneId,
           });
           respond(ok, { typed: ok });
@@ -4974,13 +5025,13 @@ export class BridgeServer {
           this.enforceDirectRpcForMeLock('antifan.agentScroll', p, {
             tabId: targetTabId,
             host: targetHost,
-            attachmentId: boundAttachmentId || (typeof p.attachmentId === 'string' ? p.attachmentId : undefined),
+            attachmentId: boundAttachmentId,
           });
           const ok = await targetHost.agentScroll({
             deltaY: p.deltaY,
             selector: p.selector,
             ref: p.ref,
-            tabId: p.tabId,
+            tabId: targetTabId,
             paneId: p.paneId,
           });
           respond(ok, { scrolled: ok });
@@ -4996,7 +5047,7 @@ export class BridgeServer {
           this.enforceDirectRpcForMeLock('antifan.agentHover', p, {
             tabId: targetTabId,
             host: targetHost,
-            attachmentId: boundAttachmentId || (typeof p.attachmentId === 'string' ? p.attachmentId : undefined),
+            attachmentId: boundAttachmentId,
           });
           const ok = await targetHost.agentHover({
             selector: p.selector,
@@ -5004,7 +5055,7 @@ export class BridgeServer {
             x: p.x,
             y: p.y,
             label: p.label,
-            tabId: p.tabId,
+            tabId: targetTabId,
             paneId: p.paneId,
           });
           respond(ok, { hovered: ok });
@@ -5020,14 +5071,14 @@ export class BridgeServer {
           this.enforceDirectRpcForMeLock('antifan.agentHighlight', p, {
             tabId: targetTabId,
             host: targetHost,
-            attachmentId: boundAttachmentId || (typeof p.attachmentId === 'string' ? p.attachmentId : undefined),
+            attachmentId: boundAttachmentId,
           });
           const ok = await targetHost.agentHighlight({
             selector: p.selector,
             ref: p.ref,
             label: p.label,
             color: typeof p.color === 'string' ? p.color : undefined,
-            tabId: p.tabId,
+            tabId: targetTabId,
             paneId: p.paneId,
           });
           respond(ok, { highlighted: ok });
@@ -5043,9 +5094,9 @@ export class BridgeServer {
           this.enforceDirectRpcForMeLock('antifan.agentClear', p, {
             tabId: targetTabId,
             host: targetHost,
-            attachmentId: boundAttachmentId || (typeof p.attachmentId === 'string' ? p.attachmentId : undefined),
+            attachmentId: boundAttachmentId,
           });
-          const ok = await targetHost.agentClear(p.tabId, p.paneId);
+          const ok = await targetHost.agentClear(targetTabId, p.paneId);
           respond(ok, { cleared: ok });
           break;
         }

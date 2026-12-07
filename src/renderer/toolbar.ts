@@ -1630,12 +1630,21 @@ const btnForMeToolbarApprove = document.getElementById('btnForMeToolbarApprove')
 const forMeToolbarTtlBtns = Array.from(document.querySelectorAll('.for-me-toolbar-ttl-btn')) as HTMLButtonElement[];
 
 let toolbarForMeState: {
-  pendingRequests: Array<{ id: string; agentLabel: string; agentPid?: number; capability: string; tabId: string; tabTitle?: string; tabUrl?: string }>;
-  activeGrants: Array<{ id: string; agentLabel: string; capability: string; tabId: string; expiresAt: number }>;
+  pendingRequests: Array<{ id: string; agentLabel: string; agentPid?: number; capability: string; actionSummary?: string; tabId: string; tabTitle?: string; tabUrl?: string }>;
+  activeGrants: Array<{ id: string; agentLabel: string; capability: string; actionSummary?: string; tabId: string; expiresAt: number }>;
 } = { pendingRequests: [], activeGrants: [] };
 let toolbarForMeTtl: 15 | 20 | 30 = 20;
 let toolbarForMeTimer: ReturnType<typeof setInterval> | null = null;
 let toolbarForMeUnsubscribe: (() => void) | null = null;
+
+function formatToolbarForMeActionLabel(req: { actionSummary?: string; capability?: string }): string {
+  const cap = typeof req?.capability === 'string' ? req.capability.trim() : '';
+  const summary = typeof req?.actionSummary === 'string' ? req.actionSummary.trim() : '';
+  if (summary && cap && summary !== cap) {
+    return `${summary} (${cap})`;
+  }
+  return summary || cap;
+}
 
 function formatToolbarCountdown(ms: number): string {
   const secTotal = Math.max(0, Math.ceil(ms / 1000));
@@ -1680,7 +1689,7 @@ function renderForMeToolbarUi(): void {
     if (head) {
       const agentStr = head.agentPid ? `${head.agentLabel || 'Agent'} (PID ${head.agentPid})` : (head.agentLabel || 'Agent không rõ');
       if (forMeToolbarAgent) forMeToolbarAgent.textContent = agentStr;
-      if (forMeToolbarAction) forMeToolbarAction.textContent = head.capability || '';
+      if (forMeToolbarAction) forMeToolbarAction.textContent = formatToolbarForMeActionLabel(head);
       if (forMeToolbarTab) forMeToolbarTab.textContent = head.tabTitle || head.tabId || 'For Me';
       if (forMeToolbarUrlRow && forMeToolbarUrl) {
         if (head.tabUrl) {

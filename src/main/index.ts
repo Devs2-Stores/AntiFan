@@ -122,7 +122,13 @@ import { listUsableTabsForSession } from './tools/usable-tabs';
 import { DeviceManager } from './device/device-manager';
 import { IosDeviceAdapter } from './device/ios-device-adapter';
 import { isPersonalOwnerPartition, isPersonalOwnerSession } from './browser/browser-session-partition';
-import { PersonalOwnerLockService, isPersonalOwnerPath } from './security/personal-owner-lock';
+import {
+  PersonalOwnerLockService,
+  describeClosedTabAcrossHosts,
+  isPersonalOwnerPath,
+  resolveTabDisplayHintFromHost,
+  resolveTabOwnershipFromHost,
+} from './security/personal-owner-lock';
 import type { DiagnosticsMemoryMask } from './tools/diagnostics-capabilities';
 import {
   validateControlPlaneId,
@@ -4729,29 +4735,13 @@ async function createWindow(): Promise<void> {
     getPersonalOwnerMemoryMask: () => collectPersonalOwnerMemoryMask(),
     resolveTabOwnership: (tabId) => {
       const host = tabAuthorities.hostForTab(tabId);
-      if (!host) return undefined;
-      const row = host.getTabList().find((t) => t?.id === tabId);
-      const isPersonal = host.isPersonalOwnerHost() || host.isPersonalOwnerTab(tabId);
-      let sessPersonal = false;
-      try {
-        sessPersonal = isPersonalOwnerSession(host.getTabSession(tabId));
-      } catch {}
-      const aff = tabAmbient.measuredTabAffiliation(tabId);
-      const personal = isPersonal || sessPersonal || isPersonalOwnerProjectIdOrRecord(aff?.projectId);
-      return {
-        canonicalTabId: tabId,
-        projectId: aff?.projectId ?? row?.projectId ?? (personal ? PERSONAL_OWNER_PROJECT_ID : undefined),
-        workspaceId: aff?.workspaceId ?? (personal ? PERSONAL_OWNER_WORKSPACE_ID : undefined),
-        capsuleId: aff?.capsuleId ?? row?.capsuleId ?? (personal ? PERSONAL_OWNER_CAPSULE_ID : undefined),
-        partition: (personal || sessPersonal) ? PERSONAL_OWNER_PARTITION : undefined,
-        personalOwnerOnly: personal,
-      };
+      return resolveTabOwnershipFromHost(tabId, host, {
+        measuredTabAffiliation: (canonicalId) => tabAmbient.measuredTabAffiliation(canonicalId),
+        isPersonalOwnerSession,
+        isPersonalOwnerProjectIdOrRecord,
+      });
     },
-    getTabDisplayHint: (tabId) => {
-      const host = tabAuthorities.hostForTab(tabId);
-      const row = host?.getTabList().find((t) => t?.id === tabId);
-      return row ? { tabTitle: row.title, tabUrl: row.url } : undefined;
-    },
+    getTabDisplayHint: (tabId) => resolveTabDisplayHintFromHost(tabId, tabAuthorities.hostForTab(tabId)),
     // Terminal scope for attachment-bound calls: an agent reaches only the split panes of the
     // terminal it runs in. The tab's own terminal (the host's per-tab record) names that terminal
     // and the control plane joins it with the attachment's origin terminal. Without this the control
@@ -4821,13 +4811,7 @@ async function createWindow(): Promise<void> {
       }
       return undefined;
     },
-    describeClosedTab: (tabId) => {
-      for (const host of tabAuthorities.hosts()) {
-        const info = host.getClosedTabInfo(tabId);
-        if (info) return info;
-      }
-      return undefined;
-    },
+    describeClosedTab: (tabId) => describeClosedTabAcrossHosts(tabId, tabAuthorities.hosts()),
     releaseSessionTab: (sessionId, tabId) => (hostForTabOrDegrade(tabId, 'controlPlane.releaseSessionTab')?.releaseSessionTab(sessionId, tabId) ?? false),
     releaseSessionTabPool: (sessionId) => {
       let anyReleased = false;

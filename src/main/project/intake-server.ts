@@ -143,7 +143,14 @@ export class ProjectIntakeServer {
     ) {
       return true;
     }
-    return normalizedCandidate === 'antifan/for-me' || normalizedCandidate.endsWith('/antifan/for-me') || normalizedCandidate.includes('/antifan/for-me/');
+    return (
+      normalizedCandidate === 'antifan/for-me' ||
+      normalizedCandidate.endsWith('/antifan/for-me') ||
+      normalizedCandidate.includes('/antifan/for-me/') ||
+      normalizedCandidate === 'partitions/for-me-owner' ||
+      normalizedCandidate.endsWith('/partitions/for-me-owner') ||
+      normalizedCandidate.includes('/partitions/for-me-owner/')
+    );
   }
 
   private assertNotPersonalOwnerRequest(input: {
@@ -196,10 +203,18 @@ export class ProjectIntakeServer {
     if (!key) throw new IntakeError(400, 'path-required');
 
     const existing = this.registry.findOpenByPath(workspacePath);
-    if (existing) return { ...existing, created: false, nested: existing.nested };
+    if (existing) {
+      if (existing.project.personalOwnerOnly === true || isPersonalOwnerProjectId(existing.project.id)) {
+        throw new IntakeError(403, PERSONAL_OWNER_LOCK_CODE);
+      }
+      return { ...existing, created: false, nested: existing.nested };
+    }
 
     const parent = this.resolveParent(body.parentPath, body.parentProjectId);
     if (parent) {
+      if (parent.personalOwnerOnly === true || isPersonalOwnerProjectId(parent.id)) {
+        throw new IntakeError(403, PERSONAL_OWNER_LOCK_CODE);
+      }
       const workspace = this.registry.attachWorkspace(parent.id, workspacePath);
       this.onChange?.({ kind: 'workspace-attached', project: parent, workspace });
       this.log(`intake: attached ${workspace.rootPath} under ${parent.id}`);
@@ -208,6 +223,9 @@ export class ProjectIntakeServer {
 
     const closed = this.registry.findClosedByPath(workspacePath);
     if (closed) {
+      if (closed.project.personalOwnerOnly === true || isPersonalOwnerProjectId(closed.project.id)) {
+        throw new IntakeError(403, PERSONAL_OWNER_LOCK_CODE);
+      }
       const reopened = this.registry.reopenProject(closed.project.id, {
         name,
         dataRoot: this.dataRoot,
@@ -350,6 +368,7 @@ export class ProjectIntakeServer {
       .listProjects()
       .filter((project) => project.state === 'open')
       .filter((project) => project.id !== CONTROL_PLANE_DEFAULT_PROJECT_ID)
+      .filter((project) => project.personalOwnerOnly !== true && !isPersonalOwnerProjectId(project.id))
       .map((project) => ({ project, workspaces: this.registry.listWorkspaces(project.id) }));
   }
 

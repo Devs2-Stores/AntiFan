@@ -76,7 +76,7 @@ export function registerProjectCapabilities(
     execute: (params: Record<string, unknown> | undefined) => {
       const parsed = parseProjectListQuery(params);
       if (parsed.workspacePath && isPersonalOwnerPath(parsed.workspacePath)) {
-        throw createForMeLockedError('Project "For Me" is locked for owner use only.');
+        throw createForMeLockedError('Project "For Me" is locked for owner use only.', { requiresOwnerUiApproval: false });
       }
       return browser.listProjects(parsed);
     },

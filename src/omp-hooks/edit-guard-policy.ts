@@ -171,8 +171,9 @@ export function planSecretExposure(tool: unknown, input: Record<string, unknown>
   return allow;
 }
 
-const FOR_ME_PARTITION_PATH_RE = /(?:^|[\\/])partitions[\\/]for-me-owner(?:[\\/]|$)/i;
-const FOR_ME_WORKSPACE_PATH_RE = /(?:^|[\\/])antifan[\\/]for-me(?:[\\/]|$)/i;
+const FOR_ME_PARTITION_PATH_RE = /(?:^|[\\/\s"'`(=,:])partitions[\\/]+for-me-owner(?:[\\/\s"'`;|&)>},]|$)/i;
+const FOR_ME_WORKSPACE_PATH_RE = /(?:^|[\\/\s"'`(=,:])antifan[\\/]+for-me(?:[\\/\s"'`;|&)>},]|$)/i;
+const FOR_ME_PARTITION_TOKEN_RE = /(?:^|[:\\/\s"'`(=,])for-me-owner(?:[\\/\s"'`;|&)>},]|$)/i;
 const FOR_ME_LOCKED_REASON =
   `${REFUSAL_CODES.PERSONAL_OWNER_LOCKED}: project "For Me" workspace directory and session partition (Partitions/for-me-owner, AntiFan/for-me) are strictly locked for owner use only.`;
 
@@ -212,7 +213,13 @@ export function planPersonalOwnerPathAccess(
   const customForMeDir = typeof env.ANTIFAN_FOR_ME_DIR === "string" ? env.ANTIFAN_FOR_ME_DIR.trim() : "";
   const matchesTarget = (rawTarget: string): boolean => {
     const clean = rawTarget.replace(/\\/g, "/");
-    if (FOR_ME_PARTITION_PATH_RE.test(clean) || FOR_ME_WORKSPACE_PATH_RE.test(clean)) return true;
+    if (
+      FOR_ME_PARTITION_PATH_RE.test(clean) ||
+      FOR_ME_WORKSPACE_PATH_RE.test(clean) ||
+      FOR_ME_PARTITION_TOKEN_RE.test(clean)
+    ) {
+      return true;
+    }
     return customForMeDir ? matchesForMeEnvDir(rawTarget, customForMeDir) : false;
   };
   if (targets.some((target) => matchesTarget(target))) return block;
@@ -230,8 +237,13 @@ export function planPersonalOwnerPathAccess(
   if (typeof raw !== "string" || raw.length === 0) return allow;
   const text = name === "bash" ? withoutCommitMessages(raw) : raw;
   const slashText = text.replace(/\\/g, "/");
-  if (FOR_ME_PARTITION_PATH_RE.test(slashText) || FOR_ME_WORKSPACE_PATH_RE.test(slashText)) return block;
-  if (/for-me-owner/i.test(text)) return block;
+  if (
+    FOR_ME_PARTITION_PATH_RE.test(slashText) ||
+    FOR_ME_WORKSPACE_PATH_RE.test(slashText) ||
+    FOR_ME_PARTITION_TOKEN_RE.test(slashText)
+  ) {
+    return block;
+  }
   if (customForMeDir && matchesForMeEnvDir(text, customForMeDir)) return block;
   return allow;
 }
