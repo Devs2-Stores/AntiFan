@@ -42,3 +42,21 @@ export function quitRequestMode(argv: readonly string[] | undefined): 'graceful'
   if (argv.some((arg) => arg === QUIT_REQUEST_ARGUMENT)) return 'graceful';
   return null;
 }
+
+/** Launch flag prefix a graceful quit request uses to carry the idle-session window: `--antifan-quit-idle-minutes=<N>`. */
+export const QUIT_IDLE_MINUTES_PREFIX = '--antifan-quit-idle-minutes=';
+
+/**
+ * Idle window (minutes) a graceful quit request asks the app to release idle MCP sessions
+ * after, or null when the flag is absent, malformed, or `<= 0` (the old keep-everything
+ * behaviour). A force request never carries one: it overrides the gates instead.
+ */
+export function quitIdleMinutes(argv: readonly string[] | undefined): number | null {
+  if (!Array.isArray(argv) || quitRequestMode(argv) !== 'graceful') return null;
+  const arg = argv.find((a) => typeof a === 'string' && a.startsWith(QUIT_IDLE_MINUTES_PREFIX));
+  if (arg === undefined) return null;
+  const raw = arg.slice(QUIT_IDLE_MINUTES_PREFIX.length);
+  if (!/^\d+(\.\d+)?$/.test(raw)) return null;
+  const minutes = Number(raw);
+  return Number.isFinite(minutes) && minutes > 0 ? minutes : null;
+}

@@ -791,6 +791,26 @@ export class InvocationLedger {
     }
     return undefined;
   }
+  /**
+   * What this ledger knows about one attachment's calls: how many are in flight and when the
+   * newest one started or settled. Reads the hot partition and the live claims only.
+   */
+  public getAttachmentActivity(attachmentId: string): { inFlight: number; lastActivityAt: number | null } {
+    const live = new Set<string>();
+    for (const [invocationId, claim] of this.inFlight) {
+      if (claim.record.attachmentId === attachmentId) live.add(invocationId);
+    }
+    let lastActivityAt: number | null = null;
+    const stamp = (value: unknown): void => {
+      if (typeof value === 'number' && Number.isFinite(value) && (lastActivityAt === null || value > lastActivityAt)) lastActivityAt = value;
+    };
+    for (const record of this.hotPartitions.get(attachmentId)?.values() ?? []) {
+      if (record.state === 'claiming' || record.state === 'in_progress') live.add(record.id);
+      stamp(record.createdAt);
+      stamp(record.settledAt);
+    }
+    return { inFlight: live.size, lastActivityAt };
+  }
   public getStats(): InvocationLedgerStats {
     let hotRecordCount = 0;
     let persistedBytes = 0;

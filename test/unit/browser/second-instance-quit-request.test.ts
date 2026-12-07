@@ -61,7 +61,7 @@ describe('second-instance quit request wiring', () => {
   });
 
   it('quits through the shared quit path with its own origin', () => {
-    assert.match(handler, /requestApplicationQuit\('second-instance-quit'\)/);
+    assert.match(handler, /requestApplicationQuit\('second-instance-quit', \{ idleReleaseMinutes: quitIdleMinutes\(commandLine\) \}\)/);
     assert.match(handler, /requestApplicationQuit\('second-instance-force-quit',\s*\{\s*force:\s*true\s*\}\)/);
   });
 

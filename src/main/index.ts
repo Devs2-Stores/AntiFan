@@ -49,7 +49,8 @@ import {
 } from './project/project-open-picker';
 import { NativeTabHost, collectTabSearchInventory, type SavedTabsDocument, activateTabSearchResult, isUnhostedTerminalWindow, purgeSavedTabsFileForProject, readSavedTabsDocument, writeSavedTabsDocument, savedTabsFilePath, type TabSearchInventoryRow, type TabSearchActivationFailure } from './browser/native-tab-host';
 import { PROJECT_WINDOWS_SAVED_TABS_VERSION, backupSavedTabsBeforeMigration, migrateSavedTabsToProjectWindows } from './browser/saved-tabs-migration';
-import { isQuitRequestArgv, quitRequestMode, singleInstanceLockExitCode } from './browser/single-instance-lock';
+import { isQuitRequestArgv, quitIdleMinutes, quitRequestMode, singleInstanceLockExitCode } from './browser/single-instance-lock';
+import { idleThresholdMs } from './run/idle-attachment-release';
 import { currentDesktop, hiddenDesktopBootAction, relaunchOnInteractiveDesktop } from './browser/interactive-desktop';
 import { describeChildProcessGone, type LiveTabSummary } from './diagnostics/child-process-gone';
 import { ProcessRegistry } from './process/process-registry';
@@ -1193,7 +1194,7 @@ if (!gotTheLock) {
     }
     if (isQuitRequestArgv(commandLine)) {
       recordLifecycleEvent('second-instance.quit-request', { mode: 'graceful', liveShells: liveProjectShells().length });
-      requestApplicationQuit('second-instance-quit');
+      requestApplicationQuit('second-instance-quit', { idleReleaseMinutes: quitIdleMinutes(commandLine) });
       return;
     }
     const shells = liveProjectShells();
@@ -1876,6 +1877,43 @@ async function releaseGoneOwnerBindings(): Promise<void> {
   }
 }
 
+/**
+ * Release the MCP attachments that have been idle for `idleMs` before a clean quit measures
+ * live use, so a long-lived client that ran nothing for hours does not hold the quit as busy.
+ * Only AntiFan's own record is released: no process is signalled and no tab is closed, and an
+ * attachment with a call in flight or recent activity is kept and keeps refusing the quit.
+ * One `quit.idle-mcp-release` row per released attachment carries what proves it idle; a failed
+ * sweep releases nothing further and the measurement still runs.
+ */
+async function releaseIdleMcpAttachments(idleMs: number): Promise<void> {
+  const plane = controlPlane;
+  if (!plane) return;
+  try {
+    const sweep = await plane.runs.attachments.revokeIdleMcpAttachments({
+      idleMs,
+      activityOf: (attachmentId) => plane.ledger.getAttachmentActivity(attachmentId),
+    });
+    for (const release of sweep.released) {
+      recordLifecycleEvent('quit.idle-mcp-release', {
+        attachmentId: release.attachmentId,
+        idleForMs: release.idleForMs,
+        thresholdMs: release.thresholdMs,
+        backendId: release.backendId,
+        ...(release.tabId ? { tabId: release.tabId } : {}),
+        ...(release.ownerPid !== undefined ? { ownerPid: release.ownerPid } : {}),
+      });
+    }
+    recordLifecycleEvent('quit.idle-mcp-release.summary', {
+      thresholdMs: idleMs,
+      released: sweep.released.length,
+      retained: sweep.retained.length,
+      retainedReasons: sweep.retained.map((r) => `${r.attachmentId}:${r.reason}`).join(','),
+    });
+  } catch (err) {
+    recordLifecycleEvent('quit.idle-mcp-release.failed', { detail: redactCredentials(String(err)) });
+  }
+}
+
 /** One authoritative read (see `close-live-use`), classified into idle / busy / unknown. */
 async function readLiveUse(request: LiveUseRequest): Promise<LiveUseReport> {
   await releaseGoneOwnerBindings();
@@ -2003,11 +2041,13 @@ function requestShellClose(shell: ProjectWindowShell): void {
  * after every native closure succeeded; a refusal or a late veto keeps them and releases
  * its reservations, which is what makes a retry work.
  */
-function requestApplicationQuit(origin: string, options?: { force?: boolean }): void {
+function requestApplicationQuit(origin: string, options?: { force?: boolean; idleReleaseMinutes?: number | null }): void {
   if (closeCoordinator.hasCommittedShutdown()) return;
   const force = options?.force === true;
   recordLifecycleEvent('quit.requested', { origin, force, applicationPhase: closeCoordinator.applicationPhase() });
-  closeCoordinator.attemptQuit(force ? { force: true } : undefined).then(
+  const idleMs = force ? null : idleThresholdMs(options?.idleReleaseMinutes);
+  const idleRelease = idleMs === null ? Promise.resolve() : releaseIdleMcpAttachments(idleMs);
+  idleRelease.then(() => closeCoordinator.attemptQuit(force ? { force: true } : undefined)).then(
     (report) => {
       lastQuitReport = report;
       recordLifecycleEvent('quit.outcome', {

@@ -68,6 +68,13 @@ export async function pruneAttachmentQuarantines(
   return { scanned, deleted, freedBytes };
 }
 import {
+  IDLE_RELEASABLE_BACKEND_IDS,
+  type IdleAttachmentActivity,
+  type IdleAttachmentRelease,
+  type IdleAttachmentRetention,
+  type IdleAttachmentSweep,
+} from './idle-attachment-release';
+import {
   AttemptState,
   AuthenticatedCapabilityContext,
   AuthorityRevisionHandle,
@@ -257,6 +264,8 @@ export class AttachmentRegistry {
   private readonly suspendedAtMs = new Map<string, number>();
   private readonly inFlightRpcCounts = new Map<string, number>();
   private readonly lastTtlWindowMs = new Map<string, number>();
+  /** Wall-clock stamp of the newest dispatch start or settle per attachment (in memory only). */
+  private readonly lastRpcActivityMs = new Map<string, number>();
   private disposed = false;
   public suspendedGraceMs = ATTACHMENT_SUSPENDED_GRACE_MS;
   /**
@@ -432,10 +441,12 @@ export class AttachmentRegistry {
   beginActiveRpc(attachmentId: string): () => void {
     if (!attachmentId || typeof attachmentId !== 'string') return () => {};
     this.inFlightRpcCounts.set(attachmentId, (this.inFlightRpcCounts.get(attachmentId) ?? 0) + 1);
+    this.lastRpcActivityMs.set(attachmentId, Date.now());
     let released = false;
     return () => {
       if (released) return;
       released = true;
+      if (this.records.has(attachmentId)) this.lastRpcActivityMs.set(attachmentId, Date.now());
       const nextCount = Math.max(0, (this.inFlightRpcCounts.get(attachmentId) ?? 0) - 1);
       if (nextCount === 0) {
         this.inFlightRpcCounts.delete(attachmentId);
@@ -1884,9 +1895,10 @@ export class AttachmentRegistry {
     });
   }
 
-  private async revokeAttachmentUnlocked(attachmentId: string): Promise<void> {
+  private async revokeAttachmentUnlocked(attachmentId: string, options: { notify?: boolean } = {}): Promise<void> {
     this.clearSuspendedTimer(attachmentId);
     this.inFlightRpcCounts.delete(attachmentId);
+    this.lastRpcActivityMs.delete(attachmentId);
     this.lastTtlWindowMs.delete(attachmentId);
     const record = this.records.get(attachmentId);
     if (record) {
@@ -1901,7 +1913,7 @@ export class AttachmentRegistry {
       const existingRevisions = Array.from(this.revisions.values()).filter((r) => r.attachmentId === attachmentId);
       await this.appendPersistenceFrameUnlocked(candidateRecord, existingRevisions);
       this.records.set(attachmentId, candidateRecord);
-      this.notifyDispose(candidateRecord);
+      if (options.notify !== false) this.notifyDispose(candidateRecord);
       await this.maybeAutoCompactUnlocked();
     }
   }
@@ -2251,6 +2263,70 @@ export class AttachmentRegistry {
       return { revoked, retained };
     });
   }
+  /**
+   * Release every MCP attachment that is provably idle, so a session that ran nothing for
+   * `idleMs` stops holding a clean quit. Only AntiFan's own record is released: no process is
+   * signalled and no tab is closed (the dispose hook, which frees tab pools and reaps blank
+   * tabs, is deliberately not fired). An attachment is retained, never released, when it has a
+   * call in flight, any activity inside the window, or activity that cannot be read.
+   */
+  async revokeIdleMcpAttachments(options: {
+    idleMs: number;
+    activityOf: (attachmentId: string) => IdleAttachmentActivity;
+    now?: number;
+  }): Promise<IdleAttachmentSweep> {
+    return await this.runWithMutationLock(async () => {
+      const released: IdleAttachmentRelease[] = [];
+      const retained: IdleAttachmentRetention[] = [];
+      const now = options.now ?? Date.now();
+      for (const record of [...this.records.values()]) {
+        if (record.state !== 'active') continue;
+        if (typeof record.expiresAt === 'number' && record.expiresAt <= now) continue;
+        if (!IDLE_RELEASABLE_BACKEND_IDS.includes(record.backendId)) continue;
+        const tabId = record.browserTarget?.tabId ?? record.tabId;
+        const identity = {
+          attachmentId: record.id,
+          ...(tabId ? { tabId } : {}),
+          ...(typeof record.boundPid === 'number' ? { ownerPid: record.boundPid } : {}),
+        };
+        let activity: IdleAttachmentActivity;
+        try {
+          activity = options.activityOf(record.id);
+        } catch {
+          retained.push({ ...identity, reason: 'activity-unreadable', idleForMs: 0 });
+          continue;
+        }
+        const lastActivityAt = this.latestAttachmentActivityMs(record, activity.lastActivityAt);
+        const idleForMs = Math.max(0, now - lastActivityAt);
+        if (activity.inFlight > 0 || (this.inFlightRpcCounts.get(record.id) ?? 0) > 0) {
+          retained.push({ ...identity, reason: 'in-flight', idleForMs });
+          continue;
+        }
+        if (idleForMs < options.idleMs) {
+          retained.push({ ...identity, reason: 'recent-activity', idleForMs });
+          continue;
+        }
+        await this.revokeAttachmentUnlocked(record.id, { notify: false });
+        released.push({ ...identity, backendId: record.backendId, idleForMs, thresholdMs: options.idleMs });
+      }
+      return { released, retained };
+    });
+  }
+
+  /** Newest of issue time, authority revision time, ledger activity and dispatch stamp. */
+  private latestAttachmentActivityMs(record: ExecutionAttachmentRecord, ledgerLastAt: number | null): number {
+    let latest = record.issuedAt;
+    const handles = [record.authorityRevision, this.activeRevisionByAttachment.get(record.id)];
+    for (const handle of handles) {
+      const issuedAt = handle ? this.revisions.get(handle)?.issuedAt : undefined;
+      if (typeof issuedAt === 'number' && issuedAt > latest) latest = issuedAt;
+    }
+    const dispatchAt = this.lastRpcActivityMs.get(record.id);
+    if (typeof dispatchAt === 'number' && dispatchAt > latest) latest = dispatchAt;
+    if (typeof ledgerLastAt === 'number' && ledgerLastAt > latest) latest = ledgerLastAt;
+    return latest;
+  }
+
   getRecord(attachmentId: string): ExecutionAttachmentRecord | undefined {
     const record = this.records.get(attachmentId);
     return record ? { ...record } : undefined;
