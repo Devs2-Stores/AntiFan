@@ -66,6 +66,32 @@ function makeCleanFixture() {
   writeText(root, 'src/omp-hooks/theme-push-policy.ts', 'export const POLICY = 1;\n');
   writeText(root, 'src/omp-hooks/app-restart-policy.ts', 'export const RESTART = 1;\n');
   writeText(root, 'scripts/antifan-restart.ps1', 'Write-Output "ok"\n');
+  writeText(
+    root,
+    'scripts/antifan-omp-mcp.cjs',
+    [
+      'function rawBootstrapFromChannel() {',
+      "  if (require.main !== module && process.env.ANTIFAN_MCP_FORCE_STDIN_BOOTSTRAP !== '1') return null;",
+      '  return fs.readSync(0, Buffer.alloc(1), 0, 1, null);',
+      '}',
+    ].join('\n'),
+  );
+  writeText(
+    root,
+    'scripts/build-site-clone-if-stale.mjs',
+    'export function siteCloneStaleReason() { return null; }\nexport function buildSiteCloneIfStale() { return false; }\n',
+  );
+  writeText(
+    root,
+    'package.json',
+    JSON.stringify({
+      name: 'antifan-fixture',
+      scripts: {
+        typecheck: 'node scripts/build-site-clone-if-stale.mjs && tsc --noEmit',
+        compile: 'node scripts/build-super-core-if-stale.mjs && node scripts/build-site-clone-if-stale.mjs',
+      },
+    }),
+  );
 
   writeText(
     root,
@@ -242,6 +268,43 @@ describe('context-hygiene gate (Giỏ 2 — 2-way tests per rule)', () => {
     assert.ok(red2.violations.some((v) => v.rule === 'R8' && v.code === 'SKILL_CONTRACT_VIOLATION'));
   });
 
+  test('R9 MCP_BOOTSTRAP_LIBRARY_STDIN_GUARD: catches unguarded fs.readSync(0) or missing site-clone auto-build wiring (RED), passes guarded (GREEN)', () => {
+    const clean = makeCleanFixture();
+    assert.equal(runContextHygieneCheck({ repoRoot: clean.root }).ok, true);
+
+    const unguardedMcp = makeCleanFixture();
+    writeText(
+      unguardedMcp.root,
+      'scripts/antifan-omp-mcp.cjs',
+      'function rawBootstrapFromChannel() {\n  return fs.readSync(0, Buffer.alloc(1), 0, 1, null);\n}\n',
+    );
+    const red1 = runContextHygieneCheck({ repoRoot: unguardedMcp.root });
+    assert.equal(red1.ok, false);
+    assert.ok(
+      red1.violations.some(
+        (v) => v.rule === 'R9' && v.code === 'MCP_BOOTSTRAP_LIBRARY_STDIN_GUARD' && v.file === 'scripts/antifan-omp-mcp.cjs',
+      ),
+    );
+
+    const missingScript = makeCleanFixture();
+    fs.rmSync(path.join(missingScript.root, 'scripts/build-site-clone-if-stale.mjs'));
+    const red2 = runContextHygieneCheck({ repoRoot: missingScript.root });
+    assert.equal(red2.ok, false);
+    assert.ok(
+      red2.violations.some(
+        (v) => v.rule === 'R9' && v.code === 'MCP_BOOTSTRAP_LIBRARY_STDIN_GUARD' && v.file === 'scripts/build-site-clone-if-stale.mjs',
+      ),
+    );
+
+    const unwiredPkg = makeCleanFixture();
+    writeText(unwiredPkg.root, 'package.json', JSON.stringify({ name: 'x', scripts: { typecheck: 'tsc --noEmit', compile: 'tsc' } }));
+    const red3 = runContextHygieneCheck({ repoRoot: unwiredPkg.root });
+    assert.equal(red3.ok, false);
+    assert.ok(
+      red3.violations.some((v) => v.rule === 'R9' && v.code === 'MCP_BOOTSTRAP_LIBRARY_STDIN_GUARD' && v.file === 'package.json'),
+    );
+  });
+
   test('CLI scripts/check-context-hygiene.mjs returns exit 0 on clean fixture and exit 1 on violating fixture', () => {
     const clean = makeCleanFixture();
     const okCli = spawnSync(process.execPath, [SCRIPT, '--root', clean.root, '--learned-path', clean.learnedPath, '--json'], {
@@ -258,7 +321,7 @@ describe('context-hygiene gate (Giỏ 2 — 2-way tests per rule)', () => {
     assert.equal(JSON.parse(redCli.stdout).ok, false);
   });
 
-  test('real repository passes every context-hygiene gate (R1-R8)', () => {
+  test('real repository passes every context-hygiene gate (R1-R9)', () => {
     const res = runContextHygieneCheck({ repoRoot: REPO });
     assert.equal(res.ok, true, JSON.stringify(res.violations, null, 2));
   });

@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * Context Hygiene Gate (R1-R8): mechanical enforcement of instruction budgets,
+ * Context Hygiene Gate (R1-R9): mechanical enforcement of instruction budgets,
  * stale-rule removal, Safety Allowlist anchors, non-dangling doc links, secret
- * leak hygiene, worker template contracts, IPC security boundaries, and
- * managed skill floor/frontmatter contracts.
+ * leak hygiene, worker template contracts, IPC security boundaries,
+ * managed skill floor/frontmatter contracts, and runtime/bootstrap guards.
  *
  * Usage:
  *   node scripts/check-context-hygiene.mjs [--root <dir>] [--learned-path <file>] [--json]
@@ -578,6 +578,88 @@ function checkR8SkillContracts(repoRoot, violations, stats) {
   }
 }
 
+function checkR9RuntimeGuards(repoRoot, violations) {
+  const mcpRel = 'scripts/antifan-omp-mcp.cjs';
+  const mcpText = readUtf8IfExists(path.join(repoRoot, mcpRel));
+  if (mcpText !== null) {
+    const normalized = mcpText.replace(/\r\n/g, '\n');
+    const fnMatch = /function rawBootstrapFromChannel\s*\([^)]*\)\s*\{([\s\S]*?)\n\}/.exec(normalized);
+    if (!fnMatch) {
+      if (normalized.includes('fs.readSync(0')) {
+        violations.push({
+          rule: 'R9',
+          code: 'MCP_BOOTSTRAP_LIBRARY_STDIN_GUARD',
+          file: mcpRel,
+          message: `Cannot verify rawBootstrapFromChannel guard before fs.readSync(0) in ${mcpRel}`,
+        });
+      }
+    } else {
+      const body = fnMatch[1];
+      const readIdx = body.indexOf('fs.readSync(0');
+      if (readIdx !== -1) {
+        const prefix = body.slice(0, readIdx);
+        if (
+          !prefix.includes('require.main !== module') ||
+          !prefix.includes('ANTIFAN_MCP_FORCE_STDIN_BOOTSTRAP')
+        ) {
+          violations.push({
+            rule: 'R9',
+            code: 'MCP_BOOTSTRAP_LIBRARY_STDIN_GUARD',
+            file: mcpRel,
+            message: `${mcpRel} rawBootstrapFromChannel() must guard fs.readSync(0) with require.main !== module and ANTIFAN_MCP_FORCE_STDIN_BOOTSTRAP`,
+          });
+        }
+      }
+    }
+  }
+
+  const siteCloneRel = 'scripts/build-site-clone-if-stale.mjs';
+  const siteCloneText = readUtf8IfExists(path.join(repoRoot, siteCloneRel));
+  if (
+    siteCloneText === null ||
+    !siteCloneText.includes('siteCloneStaleReason') ||
+    !siteCloneText.includes('buildSiteCloneIfStale')
+  ) {
+    violations.push({
+      rule: 'R9',
+      code: 'MCP_BOOTSTRAP_LIBRARY_STDIN_GUARD',
+      file: siteCloneRel,
+      message: `${siteCloneRel} must exist and define siteCloneStaleReason and buildSiteCloneIfStale`,
+    });
+  }
+
+  const pkgRel = 'package.json';
+  const pkgText = readUtf8IfExists(path.join(repoRoot, pkgRel));
+  if (pkgText === null) {
+    violations.push({
+      rule: 'R9',
+      code: 'MCP_BOOTSTRAP_LIBRARY_STDIN_GUARD',
+      file: pkgRel,
+      message: `${pkgRel} missing; cannot verify build-site-clone-if-stale wiring`,
+    });
+  } else {
+    let pkg = null;
+    try {
+      pkg = JSON.parse(pkgText);
+    } catch {
+      pkg = null;
+    }
+    const typecheckCmd = typeof pkg?.scripts?.typecheck === 'string' ? pkg.scripts.typecheck : '';
+    const compileCmd = typeof pkg?.scripts?.compile === 'string' ? pkg.scripts.compile : '';
+    if (
+      !typecheckCmd.includes('build-site-clone-if-stale.mjs') ||
+      !compileCmd.includes('build-site-clone-if-stale.mjs')
+    ) {
+      violations.push({
+        rule: 'R9',
+        code: 'MCP_BOOTSTRAP_LIBRARY_STDIN_GUARD',
+        file: pkgRel,
+        message: `${pkgRel} scripts.typecheck and scripts.compile must invoke scripts/build-site-clone-if-stale.mjs`,
+      });
+    }
+  }
+}
+
 export function runContextHygieneCheck({ repoRoot = process.cwd(), learnedPath = null } = {}) {
   const resolvedRoot = path.resolve(repoRoot);
   const resolvedLearned = learnedPath ? path.resolve(learnedPath) : null;
@@ -593,6 +675,7 @@ export function runContextHygieneCheck({ repoRoot = process.cwd(), learnedPath =
   checkR6TemplateContract(resolvedRoot, violations);
   checkR7IpcSecurityBoundary(resolvedRoot, violations);
   checkR8SkillContracts(resolvedRoot, violations, stats);
+  checkR9RuntimeGuards(resolvedRoot, violations);
 
   return {
     ok: violations.length === 0,
