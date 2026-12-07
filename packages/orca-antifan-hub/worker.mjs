@@ -33,6 +33,85 @@ const WSL_PATH_RE = /^(?:\\\\|\/\/)wsl(?:\.localhost|\$)[\\/]/i;
 const WINDOWS_DRIVE_OR_UNC_RE = /^(?:[A-Za-z]:[\\/]|\\\\)/;
 const ORCA_WORKTREE_PATH_RE = /[\\/]orca[\\/]workspaces[\\/]([^\\/]+)[\\/]([^\\/]+)[\\/]*$/i;
 
+export const PERSONAL_OWNER_PROJECT_ID = 'project-00000000-0000-4000-8000-000000000002';
+export const PERSONAL_OWNER_WORKSPACE_ID = 'workspace-00000000-0000-4000-8000-000000000002';
+export const PERSONAL_OWNER_DIR_ENV = 'ANTIFAN_FOR_ME_DIR';
+
+function normalizeSlashKey(rawPath) {
+  const normalized = normalizeWorkspacePath(rawPath);
+  if (!normalized) return '';
+  return normalized.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+function getPersonalOwnerDirKey(env = process.env) {
+  const override = typeof env?.[PERSONAL_OWNER_DIR_ENV] === 'string' ? env[PERSONAL_OWNER_DIR_ENV].trim() : '';
+  if (override.length > 0) return normalizeSlashKey(override);
+  const appData =
+    typeof env?.APPDATA === 'string' && env.APPDATA.trim().length > 0
+      ? env.APPDATA.trim()
+      : path.join(os.homedir(), 'AppData', 'Roaming');
+  return normalizeSlashKey(path.join(appData, 'AntiFan', 'for-me'));
+}
+
+function isPersonalOwnerPathKey(rawPath, env = process.env) {
+  const candidate = normalizeSlashKey(rawPath);
+  if (!candidate) return false;
+  const forMeKey = getPersonalOwnerDirKey(env);
+  if (forMeKey && (candidate === forMeKey || candidate.startsWith(`${forMeKey}/`))) {
+    return true;
+  }
+  return candidate === 'antifan/for-me' || candidate.endsWith('/antifan/for-me') || candidate.includes('/antifan/for-me/');
+}
+
+/**
+ * Dual guard protecting AntiFan's owner-only "For Me" personal project from being synced into Orca
+ * or deleted during Orca->AntiFan reconciliation, by structural flag, fixed ID, or folder path.
+ */
+export function isPersonalOwnerRecord(recordOrWs, env = process.env) {
+  if (!recordOrWs || typeof recordOrWs !== 'object') return false;
+  if (recordOrWs.personalOwnerOnly === true || recordOrWs.project?.personalOwnerOnly === true) {
+    return true;
+  }
+  const idCandidates = [
+    recordOrWs.id,
+    recordOrWs.projectId,
+    recordOrWs.parentProjectId,
+    recordOrWs.workspaceId,
+    recordOrWs.project?.id,
+  ];
+  for (const id of idCandidates) {
+    const trimmed = readTrimmed(id);
+    if (trimmed === PERSONAL_OWNER_PROJECT_ID || trimmed === PERSONAL_OWNER_WORKSPACE_ID) {
+      return true;
+    }
+  }
+  const pathCandidates = [
+    recordOrWs.path,
+    recordOrWs.rootPath,
+    recordOrWs.parentPath,
+    recordOrWs.workspacePath,
+    recordOrWs.worktreePath,
+    recordOrWs.repoPath,
+    recordOrWs.folder,
+    recordOrWs.project?.path,
+    recordOrWs.project?.rootPath,
+  ];
+  if (Array.isArray(recordOrWs.workspaces)) {
+    for (const ws of recordOrWs.workspaces) {
+      if (!ws || typeof ws !== 'object') continue;
+      if (ws.personalOwnerOnly === true) return true;
+      const wsId = readTrimmed(ws.id);
+      const wsProjId = readTrimmed(ws.projectId);
+      if (wsId === PERSONAL_OWNER_WORKSPACE_ID || wsProjId === PERSONAL_OWNER_PROJECT_ID) return true;
+      pathCandidates.push(ws.path, ws.rootPath, ws.workspacePath);
+    }
+  }
+  for (const p of pathCandidates) {
+    if (isPersonalOwnerPathKey(p, env)) return true;
+  }
+  return false;
+}
+
 const disposables = [];
 const registeredByPath = new Map();
 const pathByWorkspaceId = new Map();
@@ -137,6 +216,7 @@ function loadOwnership() {
     if (!entries || typeof entries !== 'object') return;
     for (const [key, raw] of Object.entries(entries)) {
       if (!raw || typeof raw !== 'object') continue;
+      if (isPersonalOwnerRecord(raw)) continue;
       registeredByPath.set(key, {
         role: raw.role,
         projectId: raw.projectId ?? null,
@@ -482,6 +562,7 @@ function logIntakeFailure(orca, actionLabel, targetLabel, res) {
 
 async function registerWorkspaceRecord(orca, record, context = {}) {
   if (!isLocalWorkspace(record)) return null;
+  if (isPersonalOwnerRecord(record)) return null;
 
   const rawPath = readTrimmed(record.path);
   const normalizedPath = normalizeWorkspacePath(rawPath);
@@ -504,6 +585,9 @@ async function registerWorkspaceRecord(orca, record, context = {}) {
   }
 
   const resolution = resolveWorkspaceParent(record, context);
+  if (resolution.parentPath && isPersonalOwnerRecord({ path: resolution.parentPath })) {
+    return null;
+  }
   if (resolution.orphan && !orphanLoggedPaths.has(normalizedPath)) {
     orphanLoggedPaths.add(normalizedPath);
     safeLog(orca, `orphan-worktree ${rawPath}`);
@@ -594,6 +678,9 @@ function removeTrackedRecord(normalizedPath, tracked, extraIds) {
 }
 
 async function unregisterTrackedEntry(orca, tracked, fallbackId = '') {
+  if (isPersonalOwnerRecord(tracked) || isPersonalOwnerRecord({ id: fallbackId })) {
+    return;
+  }
   const isWorker = tracked?.role === 'worker' && tracked?.projectId && tracked?.workspaceId;
   try {
     if (isWorker) {
@@ -629,6 +716,7 @@ async function unregisterTrackedEntry(orca, tracked, fallbackId = '') {
 }
 
 async function unregisterWorkspaceEvent(orca, event) {
+  if (isPersonalOwnerRecord(event)) return;
   const ids = collectWorkspaceIds(event);
   let normalizedPath = normalizeWorkspacePath(event?.path);
   if (normalizedPath.length === 0) {
@@ -733,6 +821,7 @@ function visibleWorkspaces(workspaces, projects, { projectListSupported = false 
     .filter((key) => key.length > 0);
   const kept = new Set(rows.filter((project) => project?.hidden !== true).map((project) => String(project?.id ?? '')));
   return (Array.isArray(workspaces) ? workspaces : []).filter((workspace) => {
+    if (isPersonalOwnerRecord(workspace)) return false;
     const projectId = String(workspace?.projectId ?? '');
     // A workspace whose project Orca does not list (or lists as hidden) is one the owner
     // removed from the sidebar; workspace.list keeps returning it, so drop it here.
@@ -893,6 +982,7 @@ async function runReconcileRegistryPass(orca, context = null, gen = lifecycleGen
 
     for (const record of listed.projects) {
       if (gen !== lifecycleGeneration) return;
+      if (isPersonalOwnerRecord(record)) continue;
       const projectId = readTrimmed(record?.project?.id);
       if (projectId.length === 0) continue;
       if (!ownedProjectIds.has(projectId)) continue;
@@ -941,6 +1031,7 @@ async function runReconcileRegistryPass(orca, context = null, gen = lifecycleGen
   const missing = [];
   for (const workspace of hostContext.workspaces) {
     if (!isLocalWorkspace(workspace)) continue;
+    if (isPersonalOwnerRecord(workspace)) continue;
     const rawPath = readTrimmed(workspace?.path ?? workspace?.rootPath);
     const key = normalizePathKey(rawPath);
     if (key.length === 0 || registryKeys.has(key)) continue;
@@ -1103,6 +1194,10 @@ async function openFocusedWorkspaceTab(orca) {
   if (workspaceId.length === 0) {
     safeLog(orca, 'openTab: no focused workspace');
     return 'Chưa có workspace đang chọn để mở tab Web AntiFan.';
+  }
+  if (isPersonalOwnerRecord(ctx)) {
+    safeLog(orca, `openTab: blocked personal owner workspace '${workspaceId}'`);
+    return 'Project "For Me" là không gian cá nhân được khoá khỏi Orca.';
   }
 
   let normalizedPath = pathByWorkspaceId.get(workspaceId) ?? '';

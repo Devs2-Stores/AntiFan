@@ -1,11 +1,17 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
+  CapabilityError,
   ProjectRecord,
   WorkspaceRecord,
   ProjectShopBinding,
   CONTROL_PLANE_DEFAULT_PROJECT_ID,
+  PERSONAL_OWNER_LOCK_CODE,
+  PERSONAL_OWNER_PROJECT_ID,
+  PERSONAL_OWNER_PROJECT_NAME,
+  PERSONAL_OWNER_WORKSPACE_ID,
   isControlPlaneId,
+  isPersonalOwnerProjectId,
   makeControlPlaneId,
   parseShopId,
   sanitizeProjectShopBinding,
@@ -358,12 +364,48 @@ export class ProjectRegistry {
     return { ...stored };
   }
 
+  isPersonalOwnerProject(projectId?: string | null): boolean {
+    if (!projectId || typeof projectId !== 'string') return false;
+    const trimmed = projectId.trim();
+    if (isPersonalOwnerProjectId(trimmed)) return true;
+    const existing = this.projects.get(trimmed);
+    return existing?.personalOwnerOnly === true;
+  }
+
+  ensurePersonalOwnerProject(workspacePath: string, dataRoot: string): { project: ProjectRecord; workspace: WorkspaceRecord } {
+    const resolvedRoot = path.resolve(workspacePath);
+    const resolvedDataRoot = path.resolve(dataRoot);
+    const now = Date.now();
+    const existing = this.projects.get(PERSONAL_OWNER_PROJECT_ID);
+    const project = this.registerProject({
+      id: PERSONAL_OWNER_PROJECT_ID,
+      name: PERSONAL_OWNER_PROJECT_NAME,
+      dataRoot: resolvedDataRoot,
+      state: 'open',
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+      personalOwnerOnly: true,
+    });
+    const existingWs = this.workspaces.get(PERSONAL_OWNER_WORKSPACE_ID);
+    const workspace = this.registerWorkspace({
+      id: PERSONAL_OWNER_WORKSPACE_ID,
+      projectId: PERSONAL_OWNER_PROJECT_ID,
+      rootPath: resolvedRoot,
+      state: 'attached',
+      createdAt: existingWs?.createdAt ?? now,
+      updatedAt: now,
+    });
+    return { project, workspace };
+  }
+
   registerProject(project: ProjectRecord): ProjectRecord {
     const id = validateControlPlaneId(project.id, 'project');
     const previous = this.projects.get(id);
+    const personalOwnerOnly = isPersonalOwnerProjectId(id) || project.personalOwnerOnly === true || previous?.personalOwnerOnly === true;
     const record: ProjectRecord = this.withStoredAppearance({
       ...project,
       id,
+      ...(personalOwnerOnly ? { personalOwnerOnly: true } : {}),
       dataRoot: path.resolve(project.dataRoot),
     });
     this.projects.set(id, record);
@@ -733,6 +775,13 @@ export class ProjectRegistry {
 
   closeProject(projectId: string): ProjectRecord {
     const project = this.getProject(projectId);
+    if (isPersonalOwnerProjectId(project.id) || project.personalOwnerOnly === true) {
+      throw new CapabilityError(
+        'POLICY_DENIED',
+        `Project "${PERSONAL_OWNER_PROJECT_NAME}" is locked for owner use only and cannot be closed or removed.`,
+        { code: PERSONAL_OWNER_LOCK_CODE, reasonCode: PERSONAL_OWNER_LOCK_CODE, locked: true },
+      );
+    }
     if (project.state === 'closed') return project;
     project.state = 'closed';
     project.updatedAt = Date.now();
@@ -895,7 +944,7 @@ export class ProjectRegistry {
     const entry = this.openPathIndex.get(key);
     if (!entry) return [];
     const ws = this.workspaces.get(entry.workspaceId);
-    if (!ws || ws.state !== 'attached' || ws.projectId === CONTROL_PLANE_DEFAULT_PROJECT_ID) return [];
+    if (!ws || ws.state !== 'attached' || ws.projectId === CONTROL_PLANE_DEFAULT_PROJECT_ID || this.isPersonalOwnerProject(ws.projectId)) return [];
     return [{ ...ws }];
   }
 

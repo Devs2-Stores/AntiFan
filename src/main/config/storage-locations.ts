@@ -7,6 +7,7 @@ import * as path from 'node:path';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 
+import { PERSONAL_OWNER_DIR_ENV } from '../../shared/control-plane-contracts';
 import { enforceProtectedDirectoryDacl, resolveCurrentUserSid } from '../security/windows-acl';
 
 /**
@@ -142,6 +143,34 @@ export class StorageLocations {
 
   public static getRuntimeDir(customRoot?: string): string {
     return path.join(this.getDataRoot(customRoot), 'runtime');
+  }
+
+  /**
+   * Default folder for the owner-only personal project ("For Me"): outside E:\Work,
+   * never initialized as a git repo, and overridable via ANTIFAN_FOR_ME_DIR for isolated tests.
+   */
+  public static getPersonalOwnerWorkspaceDir(env: NodeJS.ProcessEnv = process.env): string {
+    const override = typeof env[PERSONAL_OWNER_DIR_ENV] === 'string' ? env[PERSONAL_OWNER_DIR_ENV].trim() : '';
+    if (override) {
+      return validateDataRootPath(override);
+    }
+    if (process.platform === 'win32') {
+      const appData = (typeof env.APPDATA === 'string' && env.APPDATA.trim())
+        ? env.APPDATA.trim()
+        : path.join(os.homedir(), 'AppData', 'Roaming');
+      return path.resolve(path.join(appData, 'AntiFan', 'for-me'));
+    }
+    const configHome = (typeof env.XDG_CONFIG_HOME === 'string' && env.XDG_CONFIG_HOME.trim())
+      ? env.XDG_CONFIG_HOME.trim()
+      : path.join(os.homedir(), '.config');
+    return path.resolve(path.join(configHome, 'AntiFan', 'for-me'));
+  }
+
+  /** Creates the "For Me" folder if absent without running git init or creating .git metadata. */
+  public static ensurePersonalOwnerWorkspaceDir(env: NodeJS.ProcessEnv = process.env): string {
+    const dir = this.getPersonalOwnerWorkspaceDir(env);
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
   }
 
   /**

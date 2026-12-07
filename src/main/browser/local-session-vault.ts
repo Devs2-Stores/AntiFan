@@ -285,8 +285,11 @@ export class LocalSessionVault {
    * actually landed.
    */
   private resolveCredentialJar(targetSession: Electron.Session): { jar: string; error?: string } {
-    const { getBrowserSessionPartition, isEphemeralSession, isCapsuleSession, isCookieJarSession } = partitionNaming();
+    const { getBrowserSessionPartition, isEphemeralSession, isCapsuleSession, isCookieJarSession, isPersonalOwnerSession } = partitionNaming();
     const jar = getBrowserSessionPartition(targetSession) || 'unknown';
+    if (isPersonalOwnerSession(targetSession)) {
+      return { jar, error: `FOR_ME_LOCKED: refusing credential operation against owner personal partition '${jar}'` };
+    }
     if (isEphemeralSession(targetSession)) {
       return { jar, error: `EPHEMERAL_TARGET_REJECTED: refusing credential operation against non-durable jar '${jar}'` };
     }

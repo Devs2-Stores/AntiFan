@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, clipboard } from 'electron';
-import { AUTOMATION_CHANNELS, BRIDGE_CHANNELS, NOTIFICATION_CHANNELS, PROJECT_WINDOW_CHANNELS, TERMINAL_CHANNELS } from '../shared/contracts';
+import { AUTOMATION_CHANNELS, BRIDGE_CHANNELS, NOTIFICATION_CHANNELS, PERSONAL_OWNER_CHANNELS, PROJECT_WINDOW_CHANNELS, TERMINAL_CHANNELS } from '../shared/contracts';
 import type {
   AutomationCreateIpcRequest,
   AutomationRunsIpcQuery,
@@ -9,6 +9,8 @@ import type {
   CapsuleBriefResult,
   DesktopNotificationConfig,
   NotificationFocusTargetPayload,
+  PersonalOwnerLockUiState,
+  PersonalOwnerTtlMinutes,
   ProjectAppearanceRequest,
   ProjectAppearanceResult,
   ProjectOpenListResult,
@@ -248,6 +250,21 @@ const api = {
     const h = (_e: unknown, cards: RunCardState[]) => cb(cards);
     ipcRenderer.on(TERMINAL_CHANNELS.RUN_STATE, h);
     return () => ipcRenderer.removeListener(TERMINAL_CHANNELS.RUN_STATE, h);
+  },
+  personalOwnerLock: {
+    getState: (): Promise<PersonalOwnerLockUiState> =>
+      ipcRenderer.invoke(PERSONAL_OWNER_CHANNELS.GET_STATE),
+    approve: (requestId: string, ttlMinutes?: PersonalOwnerTtlMinutes): Promise<{ ok: boolean; grant?: unknown }> =>
+      ipcRenderer.invoke(PERSONAL_OWNER_CHANNELS.APPROVE, { requestId, ttlMinutes }),
+    deny: (requestId: string): Promise<{ ok: boolean }> =>
+      ipcRenderer.invoke(PERSONAL_OWNER_CHANNELS.DENY, { requestId }),
+    lockNow: (grantId?: string): Promise<{ ok: boolean; revokedCount?: number }> =>
+      ipcRenderer.invoke(PERSONAL_OWNER_CHANNELS.LOCK_NOW, { grantId }),
+    onStateChanged: (cb: (state: PersonalOwnerLockUiState) => void) => {
+      const h = (_e: unknown, state: PersonalOwnerLockUiState) => cb(state);
+      ipcRenderer.on(PERSONAL_OWNER_CHANNELS.STATE_CHANGED, h);
+      return () => ipcRenderer.removeListener(PERSONAL_OWNER_CHANNELS.STATE_CHANGED, h);
+    },
   },
   hostOs: Object.freeze({
     platform: process.platform,

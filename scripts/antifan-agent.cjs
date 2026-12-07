@@ -734,24 +734,40 @@ function projectConfigDirs(candidates) {
   return [...new Set(dirs.map((dir) => path.resolve(dir)))];
 }
 
-// Distinct projects known to this instance: capsule rows that carry a projectId, grouped by it.
-function listKnownProjects(configDirs) {
-  const byId = new Map();
+const PERSONAL_OWNER_PROJECT_ID = 'project-00000000-0000-4000-8000-000000000002';
+const PERSONAL_OWNER_LOCK_CODE = 'FOR_ME_LOCKED';
+
+function readProjectCapsules(configDirs) {
+  const rows = [];
   for (const dir of configDirs) {
-    let rows;
     try {
       const parsed = JSON.parse(fs.readFileSync(path.join(dir, 'workspace-capsules.json'), 'utf8'));
-      rows = Array.isArray(parsed) ? parsed : parsed && Array.isArray(parsed.capsules) ? parsed.capsules : [];
+      const list = Array.isArray(parsed) ? parsed : parsed && Array.isArray(parsed.capsules) ? parsed.capsules : [];
+      rows.push(...list);
     } catch {
       continue;
     }
-    for (const row of rows) {
-      if (!row || typeof row.projectId !== 'string' || !row.projectId) continue;
-      const entry = byId.get(row.projectId) || { projectId: row.projectId, names: new Set(), paths: new Set() };
-      if (typeof row.name === 'string' && row.name.trim()) entry.names.add(row.name.trim());
-      if (typeof row.workspacePath === 'string' && row.workspacePath) entry.paths.add(row.workspacePath);
-      byId.set(row.projectId, entry);
-    }
+  }
+  return rows;
+}
+
+function isPersonalOwnerCapsuleRow(row) {
+  if (!row || typeof row !== 'object') return false;
+  if (row.personalOwnerOnly === true) return true;
+  return row.projectId === PERSONAL_OWNER_PROJECT_ID;
+}
+
+// Distinct projects known to this instance: capsule rows that carry a projectId, grouped by it.
+// Personal owner-only projects ("For Me") are always hidden from agent CLI project discovery.
+function listKnownProjects(configDirs) {
+  const byId = new Map();
+  for (const row of readProjectCapsules(configDirs)) {
+    if (!row || typeof row.projectId !== 'string' || !row.projectId) continue;
+    if (isPersonalOwnerCapsuleRow(row)) continue;
+    const entry = byId.get(row.projectId) || { projectId: row.projectId, names: new Set(), paths: new Set() };
+    if (typeof row.name === 'string' && row.name.trim()) entry.names.add(row.name.trim());
+    if (typeof row.workspacePath === 'string' && row.workspacePath) entry.paths.add(row.workspacePath);
+    byId.set(row.projectId, entry);
   }
   return [...byId.values()];
 }
@@ -767,10 +783,23 @@ function describeProject(project) {
 function resolveProjectSelector(selector, configDirs) {
   const wanted = String(selector || '').trim();
   if (!wanted) throw new Error('--project requires a non-empty project id or name.');
+  const lowered = wanted.toLowerCase();
+  const lockedMatch =
+    wanted === PERSONAL_OWNER_PROJECT_ID ||
+    lowered === 'for me' ||
+    readProjectCapsules(configDirs).some(
+      (row) =>
+        isPersonalOwnerCapsuleRow(row) &&
+        (row.projectId === wanted || (typeof row.name === 'string' && row.name.trim().toLowerCase() === lowered)),
+    );
+  if (lockedMatch) {
+    const err = new Error(`${PERSONAL_OWNER_LOCK_CODE}: Project "For Me" is locked for owner use only and cannot be targeted by agents.`);
+    err.code = PERSONAL_OWNER_LOCK_CODE;
+    throw err;
+  }
   const projects = listKnownProjects(configDirs);
   const byId = projects.find((project) => project.projectId === wanted);
   if (byId) return byId.projectId;
-  const lowered = wanted.toLowerCase();
   const byName = projects.filter((project) => [...project.names].some((name) => name.toLowerCase() === lowered));
   if (byName.length === 1) return byName[0].projectId;
   if (byName.length > 1) {
@@ -1097,6 +1126,7 @@ if (require.main === module) {
     spawnAgentChild,
     resolveAgentCommand,
     parseLauncherArgs,
+    listKnownProjects,
     resolveProjectSelector,
     projectConfigDirs,
   };

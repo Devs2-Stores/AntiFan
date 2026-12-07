@@ -19,6 +19,30 @@ export * from './theme-task-context';
 export const CONTROL_PLANE_DEFAULT_PROJECT_ID = 'project-00000000-0000-4000-8000-000000000001';
 export const CONTROL_PLANE_DEFAULT_WORKSPACE_ID = 'workspace-00000000-0000-4000-8000-000000000001';
 
+/**
+ * Owner-only personal browsing project ("For Me"): fixed identity across restarts,
+ * isolated session partition (`persist:for-me-owner`), and fail-closed agent lock.
+ */
+export const PERSONAL_OWNER_PROJECT_ID = 'project-00000000-0000-4000-8000-000000000002';
+export const PERSONAL_OWNER_WORKSPACE_ID = 'workspace-00000000-0000-4000-8000-000000000002';
+export const PERSONAL_OWNER_CAPSULE_ID = 'capsule-00000000-0000-4000-8000-000000000002';
+export const PERSONAL_OWNER_PROJECT_NAME = 'For Me';
+export const PERSONAL_OWNER_PARTITION = 'persist:for-me-owner';
+export const PERSONAL_OWNER_LOCK_CODE = 'FOR_ME_LOCKED';
+export const PERSONAL_OWNER_DIR_ENV = 'ANTIFAN_FOR_ME_DIR';
+
+export function isPersonalOwnerProjectId(projectId?: string | null): boolean {
+  return typeof projectId === 'string' && projectId.trim() === PERSONAL_OWNER_PROJECT_ID;
+}
+
+export function isPersonalOwnerWorkspaceId(workspaceId?: string | null): boolean {
+  return typeof workspaceId === 'string' && workspaceId.trim() === PERSONAL_OWNER_WORKSPACE_ID;
+}
+
+export function isPersonalOwnerCapsuleId(capsuleId?: string | null): boolean {
+  return typeof capsuleId === 'string' && capsuleId.trim() === PERSONAL_OWNER_CAPSULE_ID;
+}
+
 export type ControlPlaneEntity = 'project' | 'workspace' | 'chat' | 'run' | 'attempt' | 'tool' | 'artifact' | 'binding' | 'invocation' | 'event' | 'message' | 'request' | 'idempotency' | 'attachment' | 'runtime' | 'session';
 export type LifecycleState = 'open' | 'closed' | 'interrupted' | 'completed' | 'failed' | 'unknown';
 export type RunState = 'queued' | 'starting' | 'streaming' | 'waiting-tool' | 'cancelling' | 'completed' | 'failed' | 'interrupted' | 'unknown';
@@ -140,6 +164,8 @@ export interface ProjectRecord {
   state: 'open' | 'closed';
   createdAt: number;
   updatedAt: number;
+  /** True only for the owner-only personal project ("For Me"); excluded from Orca sync and agent control. */
+  personalOwnerOnly?: boolean;
   /** Project-level appearance shared by the picker and the Terminal Manager; absent when never set. */
   color?: string;
   starred?: boolean;

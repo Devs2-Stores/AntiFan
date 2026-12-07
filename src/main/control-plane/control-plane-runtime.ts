@@ -20,7 +20,18 @@ import type { DeviceControlPort, DeviceRegistryPort } from '../device/device-con
 import { WorkspaceFilePort } from '../tools/workspace-file-port';
 import { registerFileCapabilities } from '../tools/file-capabilities';
 import { registerArtifactCapabilities } from '../tools/artifact-capabilities';
-import { registerDiagnosticsCapabilities } from '../tools/diagnostics-capabilities';
+import {
+  registerDiagnosticsCapabilities,
+  type DiagnosticsMemoryMask,
+} from '../tools/diagnostics-capabilities';
+import {
+  createForMeLockedError,
+  enforceAgentCapabilityAccess,
+  isPersonalOwnerPath,
+  PersonalOwnerLockService,
+  type TabDisplayHint,
+  type TabOwnershipResolution,
+} from '../security/personal-owner-lock';
 import { registerAutomationCapabilities } from '../tools/automation-capabilities';
 import { registerTerminalCapabilities, resolveHomeBaseTerminal, isLiveSplitOf, isLiveTerminal, type TerminalHostAuthority, type TerminalOwnershipPort } from '../tools/terminal-capabilities';
 import { registerCoreCapabilities, createLazyCorePort } from '../tools/core-capabilities';
@@ -31,7 +42,23 @@ import type { JsDialogDescription } from '../browser/js-dialog-tracker';
 import type { ClosedTabInfo } from '../browser/closed-tab-record';
 import type { UsableTab } from '../tools/usable-tabs';
 import { WorkflowEngine } from '../workflow/workflow-engine';
-import { assertExactBrowserTarget, BrowserTarget, buildProjectIdentityRequiredMessage, CapabilityError, CapabilityRequestContext, canonicalizeWorkspaceRoot, CONTROL_PLANE_DEFAULT_PROJECT_ID, issueRuntimeLease, McpAuditEvent, RuntimeFeatureSwitch, RuntimeLease, ShopEnvironment, WorkspaceRecord } from '../../shared/control-plane-contracts';
+import {
+  assertExactBrowserTarget,
+  BrowserTarget,
+  buildProjectIdentityRequiredMessage,
+  CapabilityError,
+  CapabilityRequestContext,
+  canonicalizeWorkspaceRoot,
+  CONTROL_PLANE_DEFAULT_PROJECT_ID,
+  isPersonalOwnerProjectId,
+  isPersonalOwnerWorkspaceId,
+  issueRuntimeLease,
+  McpAuditEvent,
+  RuntimeFeatureSwitch,
+  RuntimeLease,
+  ShopEnvironment,
+  WorkspaceRecord,
+} from '../../shared/control-plane-contracts';
 import { WorkflowDefinition, WorkflowExecutionResult, WorkflowEventListener } from '../workflow/workflow-schema';
 import { ThemeQaWorkflow, ThemeQaReport } from '../qa/theme-qa-workflow';
 import { ThemeTransactionRegistry } from '../qa/theme-transaction-registry';
@@ -86,6 +113,16 @@ export interface ControlPlaneRuntimeOptions {
    */
   resolveTabAffiliation?: (tabId: string) => { projectId?: string; workspaceId?: string; capsuleId?: string } | undefined;
   /**
+   * Full tab ownership resolution including partition / personalOwnerOnly flags for For Me lock.
+   */
+  resolveTabOwnership?: (tabId: string) => TabOwnershipResolution | undefined;
+  /** Owner-only display hints (title/URL) for UI approval modals — never returned to agents. */
+  getTabDisplayHint?: (tabId: string) => TabDisplayHint | undefined;
+  /** Shared in-RAM owner lock service for "For Me". */
+  personalOwnerLock?: PersonalOwnerLockService;
+  /** Live renderer PIDs + protected paths to mask in anti.diagnostics.memory. */
+  getPersonalOwnerMemoryMask?: () => DiagnosticsMemoryMask;
+  /**
    * Artifact capacity overrides (root is always owned by the runtime). Populated ONLY by explicit
    * canary/benchmark startup configuration; production leaves it undefined so the default limits stand.
    */
@@ -138,6 +175,7 @@ export class ControlPlaneRuntime {
   readonly workflowEngine: WorkflowEngine;
   readonly workflowRegistry: WorkflowRegistry;
   readonly spawnQueue: ISpawnQueue;
+  readonly personalOwnerLock: PersonalOwnerLockService;
   private leaseState: RuntimeLease;
   private switchState: RuntimeFeatureSwitch = { mode: 'standalone', lifecycle: 'active' };
   private workspaceRoot: string;
@@ -214,6 +252,18 @@ export class ControlPlaneRuntime {
       options.reapIdleBlankTabIfOrphan
     );
     this.files = new WorkspaceFilePort();
+    this.personalOwnerLock = options.personalOwnerLock ?? new PersonalOwnerLockService();
+    const resolveTabOwnership = options.resolveTabOwnership ?? ((tabId: string): TabOwnershipResolution | undefined => {
+      const aff = options.resolveTabAffiliation?.(tabId);
+      if (!aff) return undefined;
+      return {
+        canonicalTabId: tabId,
+        projectId: aff.projectId,
+        workspaceId: aff.workspaceId,
+        capsuleId: aff.capsuleId,
+        personalOwnerOnly: this.projects.isPersonalOwnerProject(aff.projectId),
+      };
+    });
     this.capabilities = new CapabilityCatalogue({
       runtime: this.switchState,
       projectId: options.projectId,
@@ -235,6 +285,18 @@ export class ControlPlaneRuntime {
       // Read lazily at dispatch time: the device adapter registers after this runtime is constructed,
       // so the binding must be resolved per request rather than captured here.
       getDeviceBinding: () => this.deviceManager?.getLiveBinding(),
+      personalOwnerGuard: ({ name, params, context }) => {
+        enforceAgentCapabilityAccess({
+          capabilityName: name,
+          params,
+          context,
+          resolveTabOwnership,
+          getTabDisplayHint: options.getTabDisplayHint,
+          isPersonalOwnerProject: (id) => this.projects.isPersonalOwnerProject(id),
+          callerWorkspaceRoot: this.getWorkspaceRoot() || undefined,
+          lockService: this.personalOwnerLock,
+        });
+      },
     });
     this.transport = new CapabilityTransportAdapter(this.capabilities, this.runs.attachments, this.ledger);
     this.terminal = options.terminal ?? TerminalManager.getInstance();
@@ -261,7 +323,11 @@ export class ControlPlaneRuntime {
       terminalOwnership
     );
     registerArtifactCapabilities(this.capabilities, this.artifacts);
-    registerDiagnosticsCapabilities(this.capabilities, this.terminal);
+    registerDiagnosticsCapabilities(
+      this.capabilities,
+      this.terminal,
+      options.getPersonalOwnerMemoryMask ? { getPersonalOwnerMemoryMask: options.getPersonalOwnerMemoryMask } : undefined,
+    );
     registerAutomationCapabilities(this.capabilities);
     this.spawnQueue = getSharedSpawnQueue();
     registerTerminalCapabilities(this.capabilities, this.terminal, terminalOwnership, { spawnQueue: this.spawnQueue });
@@ -729,6 +795,17 @@ export class ControlPlaneRuntime {
     declaredWorkspaceId?: string;
     allowCwdFallback?: boolean;
   }): WorkspaceRecord {
+    if (
+      this.projects.isPersonalOwnerProject(options.declaredProjectId) ||
+      this.projects.isPersonalOwnerProject(options.projectId) ||
+      isPersonalOwnerProjectId(options.declaredProjectId) ||
+      isPersonalOwnerProjectId(options.projectId) ||
+      isPersonalOwnerWorkspaceId(options.declaredWorkspaceId) ||
+      isPersonalOwnerWorkspaceId(options.workspaceId) ||
+      isPersonalOwnerPath(options.cwd)
+    ) {
+      throw createForMeLockedError('Agent sessions cannot attach to personal project "For Me".');
+    }
     if (options.declaredProjectId) {
       if (options.declaredProjectId === CONTROL_PLANE_DEFAULT_PROJECT_ID || options.declaredProjectId === 'default-project') {
         throw new CapabilityError(

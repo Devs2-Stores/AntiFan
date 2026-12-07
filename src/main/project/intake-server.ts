@@ -13,9 +13,20 @@
  * Workspace paths are compared by realpath (falling back to the spelled path when it does
  * not exist) so junction spellings map onto one project.
  */
+import * as path from 'node:path';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { normalizeProjectPath, type ProjectRegistry } from './project-registry';
-import { CONTROL_PLANE_DEFAULT_PROJECT_ID, type ProjectRecord, type WorkspaceRecord } from '../../shared/control-plane-contracts';
+import { StorageLocations } from '../config/storage-locations';
+import {
+  CONTROL_PLANE_DEFAULT_PROJECT_ID,
+  PERSONAL_OWNER_LOCK_CODE,
+  PERSONAL_OWNER_PROJECT_ID,
+  PERSONAL_OWNER_WORKSPACE_ID,
+  isPersonalOwnerProjectId,
+  isPersonalOwnerWorkspaceId,
+  type ProjectRecord,
+  type WorkspaceRecord,
+} from '../../shared/control-plane-contracts';
 
 const MAX_BODY_BYTES = 64 * 1024;
 const DEFAULT_PORT = 20150;
@@ -121,6 +132,52 @@ export class ProjectIntakeServer {
     return this.listeningPort || this.requestedPort;
   }
 
+  private isPersonalOwnerTargetPath(candidatePath: unknown): boolean {
+    if (typeof candidatePath !== 'string' || !candidatePath.trim()) return false;
+    const normalizedCandidate = normalizeProjectPath(candidatePath);
+    if (!normalizedCandidate) return false;
+    const normalizedForMe = normalizeProjectPath(StorageLocations.getPersonalOwnerWorkspaceDir());
+    if (
+      normalizedForMe &&
+      (normalizedCandidate === normalizedForMe || normalizedCandidate.startsWith(`${normalizedForMe}/`))
+    ) {
+      return true;
+    }
+    return (
+      normalizedCandidate === 'antifan/for-me' ||
+      normalizedCandidate.endsWith('/antifan/for-me') ||
+      normalizedCandidate.includes('/antifan/for-me/') ||
+      normalizedCandidate === 'partitions/for-me-owner' ||
+      normalizedCandidate.endsWith('/partitions/for-me-owner') ||
+      normalizedCandidate.includes('/partitions/for-me-owner/')
+    );
+  }
+
+  private assertNotPersonalOwnerRequest(input: {
+    projectId?: unknown;
+    workspaceId?: unknown;
+    path?: unknown;
+    parentPath?: unknown;
+    parentProjectId?: unknown;
+    personalOwnerOnly?: unknown;
+  }): void {
+    const projectIdStr = typeof input.projectId === 'string' ? input.projectId.trim() : '';
+    const parentProjectIdStr = typeof input.parentProjectId === 'string' ? input.parentProjectId.trim() : '';
+    const workspaceIdStr = typeof input.workspaceId === 'string' ? input.workspaceId.trim() : '';
+    if (
+      input.personalOwnerOnly === true ||
+      isPersonalOwnerProjectId(projectIdStr) ||
+      isPersonalOwnerProjectId(parentProjectIdStr) ||
+      isPersonalOwnerWorkspaceId(workspaceIdStr) ||
+      this.registry.isPersonalOwnerProject(projectIdStr) ||
+      this.registry.isPersonalOwnerProject(parentProjectIdStr) ||
+      this.isPersonalOwnerTargetPath(input.path) ||
+      this.isPersonalOwnerTargetPath(input.parentPath)
+    ) {
+      throw new IntakeError(403, PERSONAL_OWNER_LOCK_CODE);
+    }
+  }
+
   /** Idempotent open: the same workspace path maps onto one project, never two. */
   openProject(input: unknown): IntakeOpenResult {
     const body = (input ?? {}) as {
@@ -128,7 +185,16 @@ export class ProjectIntakeServer {
       path?: unknown;
       parentPath?: unknown;
       parentProjectId?: unknown;
+      projectId?: unknown;
+      personalOwnerOnly?: unknown;
     };
+    this.assertNotPersonalOwnerRequest({
+      projectId: body.projectId,
+      path: body.path,
+      parentPath: body.parentPath,
+      parentProjectId: body.parentProjectId,
+      personalOwnerOnly: body.personalOwnerOnly,
+    });
     const name = typeof body.name === 'string' ? body.name.trim() : '';
     if (!name) throw new IntakeError(400, 'name-required');
     const workspacePath = typeof body.path === 'string' ? body.path.trim() : '';
@@ -137,10 +203,18 @@ export class ProjectIntakeServer {
     if (!key) throw new IntakeError(400, 'path-required');
 
     const existing = this.registry.findOpenByPath(workspacePath);
-    if (existing) return { ...existing, created: false, nested: existing.nested };
+    if (existing) {
+      if (existing.project.personalOwnerOnly === true || isPersonalOwnerProjectId(existing.project.id)) {
+        throw new IntakeError(403, PERSONAL_OWNER_LOCK_CODE);
+      }
+      return { ...existing, created: false, nested: existing.nested };
+    }
 
     const parent = this.resolveParent(body.parentPath, body.parentProjectId);
     if (parent) {
+      if (parent.personalOwnerOnly === true || isPersonalOwnerProjectId(parent.id)) {
+        throw new IntakeError(403, PERSONAL_OWNER_LOCK_CODE);
+      }
       const workspace = this.registry.attachWorkspace(parent.id, workspacePath);
       this.onChange?.({ kind: 'workspace-attached', project: parent, workspace });
       this.log(`intake: attached ${workspace.rootPath} under ${parent.id}`);
@@ -149,6 +223,9 @@ export class ProjectIntakeServer {
 
     const closed = this.registry.findClosedByPath(workspacePath);
     if (closed) {
+      if (closed.project.personalOwnerOnly === true || isPersonalOwnerProjectId(closed.project.id)) {
+        throw new IntakeError(403, PERSONAL_OWNER_LOCK_CODE);
+      }
       const reopened = this.registry.reopenProject(closed.project.id, {
         name,
         dataRoot: this.dataRoot,
@@ -179,11 +256,15 @@ export class ProjectIntakeServer {
   }
 
   async openTab(projectId: string, workspaceId?: string): Promise<boolean> {
+    this.assertNotPersonalOwnerRequest({ projectId, workspaceId });
     let project: ProjectRecord;
     try {
       project = this.registry.getProject(projectId);
     } catch {
       return false;
+    }
+    if (project.personalOwnerOnly === true || project.id === PERSONAL_OWNER_PROJECT_ID) {
+      throw new IntakeError(403, PERSONAL_OWNER_LOCK_CODE);
     }
     if (project.state !== 'open') return false;
     const workspaces = this.registry.listWorkspaces(project.id);
@@ -197,6 +278,7 @@ export class ProjectIntakeServer {
   }
 
   detachWorkspace(projectId: string, workspaceId: string): boolean {
+    this.assertNotPersonalOwnerRequest({ projectId, workspaceId });
     try {
       this.registry.detachWorkspace(workspaceId, projectId);
     } catch {
@@ -208,11 +290,15 @@ export class ProjectIntakeServer {
   }
 
   closeProject(projectId: string): boolean {
+    this.assertNotPersonalOwnerRequest({ projectId });
     let project: ProjectRecord;
     try {
       project = this.registry.getProject(projectId);
     } catch {
       return false;
+    }
+    if (project.personalOwnerOnly === true || project.id === PERSONAL_OWNER_PROJECT_ID) {
+      throw new IntakeError(403, PERSONAL_OWNER_LOCK_CODE);
     }
     if (project.state === 'closed') return false;
     this.requestProjectSleep(projectId);
@@ -235,9 +321,14 @@ export class ProjectIntakeServer {
     const affiliationKept: string[] = [];
     let affiliationCleared = 0;
     for (const project of this.registry.listProjects()) {
-      // The control-plane lease identity is not a sidebar project; closing it would detach the
-      // default workspace every unbound capability resolves through.
-      if (project.state !== 'open' || keep.has(project.id) || project.id === CONTROL_PLANE_DEFAULT_PROJECT_ID) continue;
+      // The control-plane lease identity and owner personal "For Me" project are never pruned via Orca sync.
+      if (
+        project.state !== 'open' ||
+        keep.has(project.id) ||
+        project.id === CONTROL_PLANE_DEFAULT_PROJECT_ID ||
+        project.id === PERSONAL_OWNER_PROJECT_ID ||
+        project.personalOwnerOnly === true
+      ) continue;
       this.requestProjectSleep(project.id);
       // Closing detaches the workspaces, so the folders must be read before the close.
       const workspacePaths = this.registry.listWorkspaces(project.id).map((workspace) => workspace.rootPath);
@@ -277,6 +368,7 @@ export class ProjectIntakeServer {
       .listProjects()
       .filter((project) => project.state === 'open')
       .filter((project) => project.id !== CONTROL_PLANE_DEFAULT_PROJECT_ID)
+      .filter((project) => project.personalOwnerOnly !== true && !isPersonalOwnerProjectId(project.id))
       .map((project) => ({ project, workspaces: this.registry.listWorkspaces(project.id) }));
   }
 

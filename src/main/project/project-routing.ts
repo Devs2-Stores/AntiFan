@@ -4,6 +4,8 @@ import * as path from 'node:path';
 import {
   CONTROL_PLANE_DEFAULT_PROJECT_ID,
   isControlPlaneId,
+  isPersonalOwnerCapsuleId,
+  isPersonalOwnerProjectId,
   parseShopId,
   type ProjectRecord,
   type ProjectShopBinding,
@@ -77,7 +79,12 @@ export const SHARED_PLATFORM_HOSTS: ReadonlySet<string> = Object.freeze(
 function isRealProjectId(projectId: unknown): projectId is string {
   if (typeof projectId !== 'string') return false;
   const trimmed = projectId.trim();
-  return Boolean(trimmed) && trimmed !== CONTROL_PLANE_DEFAULT_PROJECT_ID && trimmed !== 'default-project';
+  return (
+    Boolean(trimmed) &&
+    trimmed !== CONTROL_PLANE_DEFAULT_PROJECT_ID &&
+    trimmed !== 'default-project' &&
+    !isPersonalOwnerProjectId(trimmed)
+  );
 }
 
 function folderKey(folder: string): string {
@@ -318,11 +325,14 @@ export function listProjectsFromDeps(
   const registryProjectsById = new Map<string, ProjectRecord>();
   const projectIds = new Set<string>();
   for (const project of deps.registry.listProjects()) {
-    if (!isRealProjectId(project.id)) continue;
+    if (!isRealProjectId(project.id) || project.personalOwnerOnly === true) continue;
     registryProjectsById.set(project.id, project);
     projectIds.add(project.id);
   }
   for (const capsule of capsules) {
+    if (capsule.personalOwnerOnly === true || isPersonalOwnerCapsuleId(capsule.id) || isPersonalOwnerProjectId(capsule.projectId)) {
+      continue;
+    }
     if (
       isRealProjectId(capsule.projectId) &&
       isControlPlaneId(capsule.projectId, 'project') &&
@@ -427,6 +437,7 @@ export function listProjectsFromDeps(
 
   if (query?.includeUnregistered === true) {
     const unmatched = capsules
+      .filter((c) => c.personalOwnerOnly !== true && !isPersonalOwnerCapsuleId(c.id) && !isPersonalOwnerProjectId(c.projectId))
       .filter((c) => !isRealProjectId(c.projectId) || !isControlPlaneId(c.projectId, 'project'))
       .filter((c) => {
         if (!textFilter) return true;
