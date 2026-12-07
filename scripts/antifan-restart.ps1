@@ -44,6 +44,11 @@ param(
   [int]$ForceExitWaitSeconds = 20,
   [int]$WaitInFlightSeconds = 0,
   [switch]$ReportInFlightOnly,
+  # Minutes of silence (no call in flight, no activity) after which a clean quit releases an MCP
+  # session on the app side; 0 or less disables it. Never signals the owning process or closes tabs.
+  [double]$IdleAttachmentMinutes = 10,
+  # Print which active MCP sessions a quit would release or keep, then exit 0 without touching the app.
+  [switch]$ReportIdleOnly,
   # Data root the app persists under; empty resolves ANTIFAN_DATA_ROOT, then E:\Work\.antifan-data,
   # then %APPDATA%\AntiFan\data, the same order StorageLocations uses.
   [string]$DataRoot = '',
@@ -66,6 +71,15 @@ if (-not $DataRoot) {
   elseif (Test-Path 'E:\Work\.antifan-data') { $DataRoot = 'E:\Work\.antifan-data' }
   else { $DataRoot = Join-Path $env:APPDATA 'AntiFan\data' }
 }
+
+# Idle-session release window: the app releases MCP sessions idle this long (no call in flight, no
+# activity) before a clean quit measures live use. <= 0 keeps the old behaviour (every active
+# session holds the quit). Passed to the app as --antifan-quit-idle-minutes=<N>.
+if ([double]::IsNaN($IdleAttachmentMinutes) -or [double]::IsInfinity($IdleAttachmentMinutes) -or $IdleAttachmentMinutes -gt 10080 -or ($IdleAttachmentMinutes -gt 0 -and $IdleAttachmentMinutes -lt 0.001)) {
+  Write-Output 'INVALID_IDLE_ATTACHMENT_MINUTES: use 0 (disabled) or a number from 0.001 to 10080'
+  exit 2
+}
+$idleQuitArg = if ($IdleAttachmentMinutes -gt 0) { ' --antifan-quit-idle-minutes=' + $IdleAttachmentMinutes.ToString('0.###', [System.Globalization.CultureInfo]::InvariantCulture) } else { '' }
 
 # Capability calls a quit would cut. The control plane persists one JSON line per dispatch under
 # control-plane-v2\invocations\<attachment>.jsonl before the call runs and one terminal line when
@@ -103,12 +117,87 @@ function Write-InFlightMcpLine($Report) {
   else { Write-Output ("in-flight MCP calls: " + $Report.Count) }
 }
 
+# An active MCP attachment (backendId mcp/omp) the app would release on a clean quit: it has no call
+# in flight and nothing newer than the idle window. Activity is the newest of the attachment's issue
+# time, its authority revisions and its invocation frames (start and settle): the issue time alone
+# is never the answer, a session that issued its attachment hours ago and runs a command every
+# minute is busy. Read-only: attachments-v1.jsonl and the invocation journal are only read.
+function Get-IdleAttachmentReport([string]$Root, [double]$Minutes) {
+  if ($Minutes -le 0) { return [pscustomobject]@{ Enabled = $false; Minutes = $Minutes; Reason = $null; Rows = @() } }
+  $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+  $thresholdMs = [long][math]::Round($Minutes * 60000)
+  $attFile = Join-Path $Root 'control-plane-v2\attachments-v1.jsonl'
+  if (-not (Test-Path $attFile)) { return [pscustomobject]@{ Enabled = $true; Minutes = $Minutes; Reason = "no attachment journal at $attFile"; Rows = @() } }
+  # Last frame per attachment id wins (the registry appends a frame per state change).
+  $lastLine = @{}
+  try { $attLines = [System.IO.File]::ReadAllLines($attFile) } catch { return [pscustomobject]@{ Enabled = $true; Minutes = $Minutes; Reason = 'cannot read attachments-v1.jsonl'; Rows = @() } }
+  foreach ($line in $attLines) {
+    if ([string]::IsNullOrWhiteSpace($line)) { continue }
+    $m = [regex]::Match($line, '"record":\{"id":"([^"]+)"')
+    if ($m.Success) { $lastLine[$m.Groups[1].Value] = $line }
+  }
+  $candidates = @()
+  foreach ($id in $lastLine.Keys) {
+    if ($lastLine[$id].IndexOf('"state":"active"') -lt 0) { continue }
+    $frame = $null
+    try { $frame = $lastLine[$id] | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+    $rec = $frame.record
+    if (-not $rec -or $rec.state -ne 'active') { continue }
+    if (($rec.backendId -ne 'mcp') -and ($rec.backendId -ne 'omp')) { continue }
+    if (($null -ne $rec.expiresAt) -and ([double]$rec.expiresAt -le $nowMs)) { continue }
+    $last = [double]$rec.issuedAt
+    foreach ($rev in @($frame.revisions)) { if ($rev -and ($null -ne $rev.issuedAt) -and ([double]$rev.issuedAt -gt $last)) { $last = [double]$rev.issuedAt } }
+    $tab = if ($rec.browserTarget -and $rec.browserTarget.tabId) { [string]$rec.browserTarget.tabId } elseif ($rec.tabId) { [string]$rec.tabId } else { '' }
+    $candidates += [pscustomobject]@{ Id = [string]$id; BackendId = [string]$rec.backendId; TabId = $tab; OwnerPid = $rec.boundPid; LastMs = $last; InFlight = 0; Unreadable = $false }
+  }
+  # Invocation journal: per attachment, in-flight calls and the newest start/settle stamp.
+  $invDir = Join-Path $Root 'control-plane-v2\invocations'
+  foreach ($c in $candidates) {
+    $file = Join-Path $invDir ($c.Id + '.jsonl')
+    if (-not (Test-Path $file)) { continue }
+    $states = @{}
+    try { $invLines = [System.IO.File]::ReadAllLines($file) } catch { $c.Unreadable = $true; continue }
+    foreach ($line in $invLines) {
+      if ([string]::IsNullOrWhiteSpace($line)) { continue }
+      $f = $null
+      try { $f = $line | ConvertFrom-Json -ErrorAction Stop } catch { $c.Unreadable = $true; break }
+      if (-not $f -or ($f.state -isnot [string]) -or ($f.idempotencyKey -isnot [string])) { $c.Unreadable = $true; break }
+      $states[[string]$f.idempotencyKey] = [string]$f.state
+      foreach ($stamp in @($f.createdAt, $f.settledAt)) { if (($null -ne $stamp) -and ([double]$stamp -gt $c.LastMs)) { $c.LastMs = [double]$stamp } }
+    }
+    foreach ($s in $states.Values) { if ($s -eq 'claiming' -or $s -eq 'in_progress') { $c.InFlight++ } }
+  }
+  $rows = @()
+  foreach ($c in ($candidates | Sort-Object Id)) {
+    $idleMs = [math]::Max(0, $nowMs - $c.LastMs)
+    $verdict = 'RELEASE'; $why = ''
+    if ($c.Unreadable) { $verdict = 'KEEP'; $why = 'activity-unreadable' }
+    elseif ($c.InFlight -gt 0) { $verdict = 'KEEP'; $why = 'in-flight' }
+    elseif ($idleMs -lt $thresholdMs) { $verdict = 'KEEP'; $why = 'recent-activity' }
+    $rows += [pscustomobject]@{ Verdict = $verdict; Why = $why; Id = $c.Id; BackendId = $c.BackendId; TabId = $c.TabId; OwnerPid = $c.OwnerPid; InFlight = $c.InFlight; IdleSec = [long][math]::Floor($idleMs / 1000); IdleMin = [math]::Round($idleMs / 60000, 1) }
+  }
+  return [pscustomobject]@{ Enabled = $true; Minutes = $Minutes; Reason = $null; Rows = $rows }
+}
+
+function Write-IdleAttachmentReport($Report) {
+  if (-not $Report.Enabled) { Write-Output 'idle MCP sessions: release disabled (-IdleAttachmentMinutes 0); every active attachment holds a clean quit as before'; return }
+  if ($Report.Reason) { Write-Output ("idle MCP sessions: unknown (" + $Report.Reason + ")"); return }
+  $release = @($Report.Rows | Where-Object { $_.Verdict -eq 'RELEASE' })
+  $keep = @($Report.Rows | Where-Object { $_.Verdict -eq 'KEEP' })
+  Write-Output ("idle MCP sessions to release (idle >= " + $Report.Minutes + " min, no call in flight): " + $release.Count + "; kept: " + $keep.Count)
+  foreach ($r in $release) { Write-Output ("  RELEASE attachmentId={0} backendId={1} tabId={2} ownerPid={3} idleMin={4} idleSec={5}" -f $r.Id, $r.BackendId, $r.TabId, $r.OwnerPid, $r.IdleMin, $r.IdleSec) }
+  foreach ($r in $keep) { Write-Output ("  KEEP    attachmentId={0} backendId={1} tabId={2} ownerPid={3} reason={4} inFlight={5} idleMin={6} idleSec={7} (still holds the quit: haltedBy=busy)" -f $r.Id, $r.BackendId, $r.TabId, $r.OwnerPid, $r.Why, $r.InFlight, $r.IdleMin, $r.IdleSec) }
+}
+
+if ($ReportIdleOnly) { Write-IdleAttachmentReport (Get-IdleAttachmentReport $DataRoot $IdleAttachmentMinutes); exit 0 }
+
 if ($ReportInFlightOnly) { Write-InFlightMcpLine (Get-InFlightMcpReport $DataRoot); exit 0 }
 
 # Printed before every exit path that could precede a quit (stale build, missing main process,
 # engaged Facebook session), so the operator always sees what a restart would cut.
 $inFlight = Get-InFlightMcpReport $DataRoot
 Write-InFlightMcpLine $inFlight
+Write-IdleAttachmentReport (Get-IdleAttachmentReport $DataRoot $IdleAttachmentMinutes)
 
 # 0. The build the app will load must not be older than the source it was built from.
 $idx = Join-Path $repo '.compiled\src\main\index.js'
@@ -257,7 +346,7 @@ try {
   $stopAt = Get-Date
   $sinceMs = [DateTimeOffset]::new($stopAt.ToUniversalTime()).ToUnixTimeMilliseconds()
   Write-Output "sending $quitFlag to main $mainPid at $($stopAt.ToUniversalTime().ToString('HH:mm:ss.fff'))Z"
-  $quitCmd = "`"$electronExe`" `"$repo`" --allow-eval $quitFlag"
+  $quitCmd = "`"$electronExe`" `"$repo`" --allow-eval $quitFlag$idleQuitArg"
   [void](Start-DetachedProcess -CommandLine $quitCmd -WorkingDirectory $repo -ShowWindow 0)
 
   # 3. Wait for the old main PID and its listener to go.
