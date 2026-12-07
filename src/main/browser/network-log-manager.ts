@@ -426,6 +426,16 @@ export class NetworkLogManager {
     return { tabCount: this.logs.size, entryCount };
   }
 
+  public getInflightCount(tabId: string): number {
+    if (!tabId) return 0;
+    let count = 0;
+    const prefix = `${tabId}:`;
+    for (const [key, log] of this.logs) {
+      if (key.startsWith(prefix)) count += log.byRequestId.size;
+    }
+    return count;
+  }
+
   public query(tabId: string, paneId: string = 'desktop', filters: NetworkLogFilters = {}): NetworkLogResult {
     if (filters.includeBodies === true) {
       throw new CapabilityError('INVALID_ARGUMENT', 'includeBodies is not supported: request and response bodies are never captured', { includeBodies: true });
