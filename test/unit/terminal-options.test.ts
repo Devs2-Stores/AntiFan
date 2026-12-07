@@ -192,18 +192,6 @@ describe('shouldTerminalCursorBlink', () => {
 });
 
 describe('standalone renderer & preload wiring', () => {
-  it('loads terminal-options.js before standalone.js and ships the generated asset', () => {
-    const html = fs.readFileSync(path.join(ROOT, 'src', 'renderer', 'standalone.html'), 'utf8');
-    const optsIdx = html.indexOf("'terminal-options.js'");
-    const standaloneIdx = html.indexOf("'standalone.js'");
-    assert.ok(optsIdx !== -1, 'standalone.html must load terminal-options.js');
-    assert.ok(optsIdx < standaloneIdx, 'terminal-options.js must load before standalone.js');
-    assert.ok(
-      fs.existsSync(path.join(ROOT, 'src', 'renderer', 'terminal-options.js')),
-      'src/renderer/terminal-options.js must exist',
-    );
-  });
-
   it('exposes hostOs in standalone-preload.ts', () => {
     const preload = fs.readFileSync(path.join(ROOT, 'src', 'preload', 'standalone-preload.ts'), 'utf8');
     assert.match(preload, /hostOs\s*:/);

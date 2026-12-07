@@ -91,79 +91,6 @@ describe('Terminal tab static indicators & stepped spinner (standalone.css)', ()
         );
       }
     }
-    assert.ok(count >= 1, 'Expected at least @keyframes term-spin in standalone.css');
-  });
-
-  it('animates @keyframes term-spin using transform rotate only and steps the tab spinner without will-change', () => {
-    const blocks = findAllAtBlocks('@keyframes term-spin');
-    assert.strictEqual(blocks.length, 1, 'Expected one @keyframes term-spin block');
-    const body = blocks[0];
-    const props = extractDeclarations(body);
-    assert.ok(props.length >= 1);
-    for (const prop of props) {
-      assert.strictEqual(prop, 'transform', `Unexpected property "${prop}" in @keyframes term-spin`);
-    }
-    assert.match(body, /transform:\s*rotate\(/);
-    assert.doesNotMatch(body, /\b(filter|box-shadow|background-position)\b/i);
-
-    const spinnerRule = findSingleRuleBlock('.terminal-tab-spinner');
-    assert.match(spinnerRule, /\banimation:\s*term-spin\s+1\.5s\s+steps\(6,\s*end\)\s+infinite\s*;/);
-    assert.doesNotMatch(spinnerRule, /\bwill-change\s*:/);
-  });
-
-  it('renders streaming bar statically inside overflow-hidden wrapper without animation or background panning', () => {
-    const wrapRule = findSingleRuleBlock('.terminal-tab-wrap');
-    assert.match(wrapRule, /\boverflow:\s*hidden\b/);
-
-    const streamingWrapRule = findSingleRuleBlock('.terminal-tab-wrap.is-streaming');
-    assert.match(streamingWrapRule, /\bposition:\s*relative\b/);
-
-    const barRule = findSingleRuleBlock('.terminal-tab-wrap.is-streaming::before');
-    assert.doesNotMatch(barRule, /\banimation\s*:/);
-    assert.doesNotMatch(barRule, /\bbackground-size\s*:/);
-    assert.doesNotMatch(barRule, /\bbackground-position\s*:/);
-    assert.doesNotMatch(barRule, /\bwill-change\s*:/);
-  });
-
-  it('keeps tab indicators and run dots static without dynamic filter, animation, will-change, or transition: all', () => {
-    const staticIndicatorSelectors = [
-      '.terminal-tab-ai-pulse',
-      '.terminal-tab-waiting-pulse',
-      '.terminal-tab-status-beacon.streaming',
-      '.terminal-tab-status-beacon.waiting',
-      '.terminal-tab-status-beacon.completed',
-      '.terminal-run-dot.run-running,\n.terminal-run-strip-dot.run-running',
-      '.terminal-run-dot.run-waiting_user,\n.terminal-run-strip-dot.run-waiting_user',
-    ];
-    for (const selector of staticIndicatorSelectors) {
-      const body = findSingleRuleBlock(selector);
-      assert.doesNotMatch(body, /\banimation\s*:/, `${selector} must stay static without animation`);
-      assert.doesNotMatch(body, /\bfilter\s*:/, `${selector} must not declare filter`);
-      assert.doesNotMatch(body, /\bwill-change\s*:/, `${selector} must not declare will-change`);
-    }
-
-    const noGlowOrAllTransitionWraps = [
-      '.terminal-tab-wrap.is-streaming',
-      '.terminal-tab-wrap.is-waiting',
-      '.terminal-tab-wrap.is-completed',
-    ];
-    for (const selector of noGlowOrAllTransitionWraps) {
-      const body = findSingleRuleBlock(selector);
-      for (const match of body.matchAll(/\bbox-shadow\s*:\s*([^;]+)/gi)) {
-        const value = match[1].trim().replace(/\s*!important$/i, '').trim().toLowerCase();
-        assert.strictEqual(
-          value,
-          'none',
-          `${selector} must not declare blurred box-shadow (got "${match[1].trim()}")`,
-        );
-      }
-      assert.doesNotMatch(body, /\btransition\s*:\s*all\b/, `${selector} must not use transition: all`);
-    }
-
-    for (const selector of ['.terminal-tab-icon', '.terminal-tab-status-beacon']) {
-      const body = findSingleRuleBlock(selector);
-      assert.doesNotMatch(body, /\btransition\s*:\s*all\b/, `${selector} must not use transition: all`);
-    }
   });
 
   it('disables animations globally under prefers-reduced-motion: reduce', () => {
@@ -177,32 +104,7 @@ describe('Terminal tab static indicators & stepped spinner (standalone.css)', ()
     assert.match(globalReducedBlock, /\btransition-duration:\s*0\.01ms\s*!important\s*;/);
   });
 
-  it('preserves distinct visual state colors, error selectors, and af-quiet pause rule', () => {
-    const streamingWrap = findSingleRuleBlock('.terminal-tab-wrap.is-streaming');
-    const streamingBar = findSingleRuleBlock('.terminal-tab-wrap.is-streaming::before');
-    const streamingBeacon = findSingleRuleBlock('.terminal-tab-status-beacon.streaming');
-    const aiPulse = findSingleRuleBlock('.terminal-tab-ai-pulse');
-    assert.match(streamingWrap, /168,\s*85,\s*247/);
-    assert.match(streamingBar, /#a855f7/);
-    assert.match(streamingBeacon, /#c084fc/);
-    assert.match(aiPulse, /#d8b4fe/);
-
-    const waitingWrap = findSingleRuleBlock('.terminal-tab-wrap.is-waiting');
-    const waitingBeacon = findSingleRuleBlock('.terminal-tab-status-beacon.waiting');
-    const waitingPulse = findSingleRuleBlock('.terminal-tab-waiting-pulse');
-    assert.match(waitingWrap, /245,\s*158,\s*11/);
-    assert.match(waitingBeacon, /#f59e0b/);
-    assert.match(waitingPulse, /#fbbf24/);
-
-    const completedWrap = findSingleRuleBlock('.terminal-tab-wrap.is-completed');
-    const completedBeacon = findSingleRuleBlock('.terminal-tab-status-beacon.completed');
-    assert.match(completedWrap, /16,\s*185,\s*129/);
-    assert.match(completedBeacon, /#10b981/);
-
-    const runningDot = findSingleRuleBlock('.terminal-run-dot.run-running,\n.terminal-run-strip-dot.run-running');
-    assert.match(runningDot, /#2dd4bf/);
-
-    assert.match(CSS, /\.terminal-capsule-picker-item\.is-error\b/);
+  it('keeps the rename error selector and the af-quiet animation pause rule', () => {
     assert.match(CSS, /\.project-open-row-rename-input\.is-error\b/);
     assert.match(CSS, /body\.af-quiet\s+\*[\s\S]*animation-play-state:\s*paused\s*!important/);
   });

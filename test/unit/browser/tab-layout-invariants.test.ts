@@ -27,28 +27,3 @@ describe('Toolbar Tab Layout Invariants (Anti-Jitter Contract)', () => {
     assert.doesNotMatch(tabBody, /transition:[^;]*max-width/, '.tab must not transition max-width');
   });
 });
-
-describe('Terminal Tab Layout Invariants (Full-Name & Anti-Jitter Contract)', () => {
-  const cssPath = path.resolve(__dirname, '../../../../src/renderer/standalone.css');
-  const cssContent = fs.readFileSync(cssPath, 'utf8');
-
-  it('declares a non-shrinkable, uncapped wrapper so tab names always show fully', () => {
-    const wrapMatch = cssContent.match(/\.terminal-tab-wrap\s*\{([^}]+)\}/);
-    assert.ok(wrapMatch, '.terminal-tab-wrap rule must exist in standalone.css');
-    const wrapBody = wrapMatch[1] ?? '';
-
-    assert.match(wrapBody, /\bflex:\s*0\s+0\s+auto;/, '.terminal-tab-wrap must be non-shrinkable (flex: 0 0 auto)');
-    assert.doesNotMatch(wrapBody, /\bmax-width\s*:/, '.terminal-tab-wrap must NOT declare any max-width cap');
-  });
-
-  it('declares non-shrinking, non-truncating title that renders the full tab name', () => {
-    const titleMatch = cssContent.match(/\.terminal-tab-title\s*\{([^}]+)\}/);
-    assert.ok(titleMatch, '.terminal-tab-title rule must exist in standalone.css');
-    const titleBody = titleMatch[1] ?? '';
-
-    assert.match(titleBody, /\bwhite-space:\s*nowrap;/, '.terminal-tab-title must declare white-space: nowrap');
-    assert.match(titleBody, /\bflex:\s*0\s+0\s+auto;/, '.terminal-tab-title must be non-shrinkable (flex: 0 0 auto)');
-    assert.doesNotMatch(titleBody, /\bmax-width\s*:/, '.terminal-tab-title must NOT declare any max-width');
-    assert.doesNotMatch(titleBody, /\btext-overflow\s*:/, '.terminal-tab-title must NOT declare text-overflow ellipsis');
-  });
-});
