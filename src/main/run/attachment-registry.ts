@@ -2278,9 +2278,9 @@ export class AttachmentRegistry {
         await this.revokeAttachmentUnlocked(record.id);
         revoked.push(record.id);
         const revokedRecord = this.records.get(record.id) ?? record;
+        const onOwnerGone = this.ownerGoneRevokedListener ?? this.delegate?.onOwnerGoneRevoked;
         try {
-          this.ownerGoneRevokedListener?.(revokedRecord);
-          this.delegate?.onOwnerGoneRevoked?.(revokedRecord);
+          onOwnerGone?.(revokedRecord);
         } catch {}
       }
       return { revoked, expired, retained };

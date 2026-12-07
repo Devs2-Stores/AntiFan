@@ -121,6 +121,7 @@ function makeMockWebContents(opts: {
         x: 140,
         y: 116,
         rect: { x: 100, y: 100, width: 80, height: 32, centerX: 140, centerY: 116 },
+        data: { matched: true },
       };
     },
     capturePage: async () => ({
@@ -153,6 +154,10 @@ function makeMockWebContents(opts: {
     getZoomFactor: () => 1,
     focus: () => {},
     sendInputEvent: () => {},
+    invalidate: () => {},
+    isCrashed: () => false,
+    setBackgroundThrottling: () => {},
+    getBackgroundThrottling: () => false,
     debugger: Object.assign(new EventEmitter(), {
       isAttached: () => false,
       attach: () => {},
@@ -319,6 +324,7 @@ describe('orphan tab hibernation with dead owner, focus, and live-agent wake gua
       view: desktop.view,
       mobileView: mobile.view,
       focusedPane: 'desktop',
+      mintedByAutomation: true,
       lastActiveAt: Date.now(),
       agentActivityAt: Date.now(),
       state: {
@@ -385,6 +391,7 @@ describe('orphan tab hibernation with dead owner, focus, and live-agent wake gua
     host.tabs.set('tab-fg', {
       view: fg.view,
       focusedPane: 'desktop',
+      mintedByAutomation: true,
       lastActiveAt: Date.now() - 60 * 60_000,
       deadOwnerAt: Date.now() - 60_000,
       state: {
@@ -793,5 +800,428 @@ describe('orphan tab hibernation with dead owner, focus, and live-agent wake gua
     assert.equal(wokenTabId, 'tab-owner');
     assert.equal(ownerTab.deadOwnerAt, undefined);
     assert.equal(ownerTab.state.hibernated, false);
+  });
+
+  it('protects an owner-opened tab when its attached agent dies and preserves splitMode across later idle sleep', async () => {
+    const registry = new AttachmentRegistry({ isOwnerProcessAlive: () => false });
+    const { host } = createHostWithShell({ focused: false, shownToUser: true, registry });
+    registry.setOnOwnerGoneRevoked((rec) => {
+      const id = rec.tabId || rec.browserTarget?.tabId;
+      if (id) host.noteTabAttachmentOwnerDead(id);
+    });
+
+    const desktop = makeMockWebContents({ id: 60, osPid: 9101, kind: 'desktop', url: 'https://docs.google.com/document/d/123/edit' });
+    const mobile = makeMockWebContents({ id: 61, osPid: 9102, kind: 'mobile', url: 'https://docs.google.com/document/d/123/edit' });
+    const ownerTab: NativeTabRecord = {
+      view: desktop.view,
+      mobileView: mobile.view,
+      focusedPane: 'desktop',
+      lastActiveAt: Date.now() - 5 * 60_000,
+      agentActivityAt: Date.now() - 5 * 60_000,
+      state: {
+        id: 'tab-owner-attached',
+        url: 'https://docs.google.com/document/d/123/edit',
+        title: 'Owner Doc',
+        isLoading: false,
+        canGoBack: false,
+        canGoForward: false,
+        zoomFactor: 1,
+        splitMode: true,
+      },
+    };
+    host.tabs.set('tab-owner-attached', ownerTab);
+    host.tabOrder = ['tab-owner-attached'];
+    host.activeTabId = 'tab-owner-attached';
+    host.automationTabId = 'tab-owner-attached';
+
+    const issued = await mintActorAttachment(registry, 'tab-owner-attached', 88001, ownerTab.state.url);
+    await host.runHibernationSweep();
+
+    assert.equal(registry.getRecord(issued.launch.attachmentId)?.state, 'revoked');
+    assert.equal(host.automationTabId, null, 'stale automation latch is cleared');
+    assert.equal(ownerTab.deadOwnerAt, undefined, 'owner-opened tab never gets deadOwnerAt');
+    assert.notEqual(ownerTab.state.hibernated, true, 'Google Docs 20m floor still protects owner-opened tab');
+    assert.equal(ownerTab.state.splitMode, true);
+    assert.equal(desktop.wc.isDestroyed(), false);
+    assert.equal(mobile.wc.isDestroyed(), false);
+
+    // Even when the owner-opened tab later sleeps due to normal idle past 20m, its splitMode stays intact.
+    ownerTab.lastActiveAt = Date.now() - 25 * 60_000;
+    ownerTab.agentActivityAt = Date.now() - 25 * 60_000;
+    host.hostHiddenSince = Date.now() - 25 * 60_000;
+    host.shell.shownToUser = false;
+    await host.runHibernationSweep();
+    assert.equal(ownerTab.state.hibernated, true);
+    assert.equal(ownerTab.state.splitMode, true, 'owner splitMode is preserved when hibernating without deadOwnerAt');
+  });
+
+  it('rebuilds mobileView with live mobileOsPid when splitMode hibernate aborts on desktop beforeunload veto or focus change', async () => {
+    const wireMobileRebuild = (host: any) => {
+      let nextMockId = 700;
+      const loadedUrls: string[] = [];
+      const layoutCalls = { count: 0 };
+      const rebuiltViews: any[] = [];
+      host.recreateMobileView = (_tabId: string, tab: NativeTabRecord) => {
+        const mock = makeMockWebContents({
+          id: ++nextMockId,
+          osPid: 7000 + nextMockId,
+          kind: 'mobile',
+          url: 'about:blank',
+        });
+        const origLoad = mock.wc.loadURL.bind(mock.wc);
+        mock.wc.loadURL = async (u: string) => {
+          loadedUrls.push(u);
+          return origLoad(u);
+        };
+        tab.mobileView = mock.view;
+        rebuiltViews.push(mock.view);
+        return mock.view;
+      };
+      host.attachTabView = (view: unknown) => {
+        if (view && !host.shell.surface.children.includes(view)) {
+          host.shell.surface.children.push(view);
+        }
+      };
+      host.updateLayout = () => {
+        layoutCalls.count += 1;
+      };
+      return { loadedUrls, layoutCalls, rebuiltViews };
+    };
+
+    // Case A: mobile closes cleanly, then desktop vetoes beforeunload.
+    {
+      const { host, attachedChildren } = createHostWithShell({ focused: false, shownToUser: false });
+      const { loadedUrls, layoutCalls, rebuiltViews } = wireMobileRebuild(host);
+      const desktop = makeMockWebContents({ id: 70, osPid: 7101, kind: 'desktop', vetoUnload: true, url: 'https://shop.example.com/a' });
+      const mobile = makeMockWebContents({ id: 71, osPid: 7102, kind: 'mobile', url: 'https://shop.example.com/a' });
+      attachedChildren.push(desktop.view, mobile.view);
+      host.tabs.set('tab-veto', {
+        view: desktop.view,
+        mobileView: mobile.view,
+        focusedPane: 'desktop',
+        lastActiveAt: Date.now() - 15 * 60_000,
+        state: {
+          id: 'tab-veto',
+          url: 'https://shop.example.com/a',
+          title: 'Veto Tab',
+          isLoading: false,
+          canGoBack: false,
+          canGoForward: false,
+          zoomFactor: 1,
+          splitMode: true,
+        },
+      });
+      host.tabOrder = ['tab-veto'];
+      host.activeTabId = 'tab-veto';
+      host.hostHiddenSince = Date.now() - 15 * 60_000;
+
+      const slept = await host.hibernateTab('tab-veto', { skipIdleCheck: true });
+      assert.equal(slept, false);
+      assert.equal(desktop.wc.isDestroyed(), false);
+      assert.equal(mobile.wc.isDestroyed(), true);
+      assert.equal(rebuiltViews.length, 1);
+      assert.equal(loadedUrls.at(-1), 'https://shop.example.com/a');
+      assert.equal(attachedChildren.includes(rebuiltViews[0]), true);
+      assert.ok(layoutCalls.count >= 1);
+      const row = host.getTabList().find((r: any) => r.id === 'tab-veto');
+      assert.equal(typeof row.mobileOsPid, 'number');
+      assert.ok(row.mobileOsPid > 0, 'mobileOsPid must not stay null after veto rollback');
+    }
+
+    // Case B: mobile closes cleanly, then window gains focus so canStillHibernate() turns false before desktop closes.
+    {
+      let focusedNow = false;
+      const { host, attachedChildren } = createHostWithShell({ focused: false, shownToUser: true });
+      host.shell.window.isFocused = () => focusedNow;
+      const { loadedUrls, rebuiltViews } = wireMobileRebuild(host);
+      const closeOrder: Array<{ kind: string }> = [];
+      const desktop = makeMockWebContents({ id: 72, osPid: 7103, kind: 'desktop', onCloseOrder: closeOrder, url: 'https://shop.example.com/b' });
+      const mobile = makeMockWebContents({ id: 73, osPid: 7104, kind: 'mobile', onCloseOrder: closeOrder, url: 'https://shop.example.com/b' });
+      const origMobileClose = mobile.wc.close.bind(mobile.wc);
+      mobile.wc.close = () => {
+        origMobileClose();
+        focusedNow = true;
+      };
+      attachedChildren.push(desktop.view, mobile.view);
+      host.tabs.set('tab-focus-abort', {
+        view: desktop.view,
+        mobileView: mobile.view,
+        focusedPane: 'desktop',
+        mintedByAutomation: true,
+        deadOwnerAt: Date.now() - 10_000,
+        lastActiveAt: Date.now() - 10 * 60_000,
+        state: {
+          id: 'tab-focus-abort',
+          url: 'https://shop.example.com/b',
+          title: 'Abort Tab',
+          isLoading: false,
+          canGoBack: false,
+          canGoForward: false,
+          zoomFactor: 1,
+          splitMode: true,
+        },
+      });
+      host.tabOrder = ['tab-focus-abort'];
+      host.activeTabId = 'tab-focus-abort';
+
+      const slept = await host.hibernateTab('tab-focus-abort', { skipIdleCheck: true });
+      assert.equal(slept, false);
+      assert.deepEqual(closeOrder, [{ kind: 'mobile' }], 'desktop must not be closed once focus flipped');
+      assert.equal(desktop.wc.isDestroyed(), false);
+      assert.equal(rebuiltViews.length, 1);
+      assert.equal(loadedUrls.at(-1), 'https://shop.example.com/b');
+      const row = host.getTabList().find((r: any) => r.id === 'tab-focus-abort');
+      assert.ok(typeof row.mobileOsPid === 'number' && row.mobileOsPid > 0);
+    }
+
+    // Case C: half-slept live-desktop record missing mobileView is repaired by ensureTabAwake and trySwitchTab without touching desktop view.
+    {
+      const { host, attachedChildren } = createHostWithShell({ focused: true, shownToUser: true });
+      const { loadedUrls, layoutCalls, rebuiltViews } = wireMobileRebuild(host);
+      host.reassertPresentedView = () => {};
+      host.applyTabThrottling = () => {};
+      host.setChromeQuietMode = () => {};
+      host.resumeIdleMedia = () => {};
+      host.userInputRecentlySeen = () => false;
+      host.tabByWebContents = new WeakMap();
+      host.setWebContentsThrottling = () => {};
+      host.liveViewContents = (v: any) => v?.webContents;
+      host.backgroundThrottlingFor = () => false;
+      host.isTabViewAttached = (v: unknown) => attachedChildren.includes(v);
+
+      const desktopHalf = makeMockWebContents({ id: 74, osPid: 7105, url: 'https://shop.example.com/half' });
+      host.tabs.set('tab-half', {
+        view: desktopHalf.view,
+        mobileView: undefined,
+        focusedPane: 'desktop',
+        lastActiveAt: Date.now(),
+        state: {
+          id: 'tab-half',
+          url: 'https://shop.example.com/half',
+          title: 'Half Split',
+          isLoading: false,
+          canGoBack: false,
+          canGoForward: false,
+          zoomFactor: 1,
+          splitMode: true,
+        },
+      });
+      host.tabOrder = ['tab-half'];
+      host.activeTabId = 'tab-half';
+
+      assert.equal(host.ensureTabAwake('tab-half'), true);
+      assert.equal(host.tabs.get('tab-half').view, desktopHalf.view, 'live desktop view is preserved');
+      assert.equal(rebuiltViews.length, 1);
+      assert.equal(loadedUrls.at(-1), 'https://shop.example.com/half');
+      assert.equal(attachedChildren.includes(rebuiltViews[0]), true);
+
+      // Now clear mobileView again and switch to it via trySwitchTab.
+      host.tabs.get('tab-half').mobileView = undefined;
+      host.activeTabId = '';
+      const sw = host.trySwitchTab('tab-half', { plane: 'user' });
+      assert.equal(sw.ok, true);
+      assert.equal(host.tabs.get('tab-half').view, desktopHalf.view);
+      assert.equal(rebuiltViews.length, 2);
+      assert.equal(attachedChildren.includes(rebuiltViews[1]), true);
+      assert.ok(layoutCalls.count >= 2);
+    }
+  });
+
+  it('wakes a hibernated tab cleanly before measuring or acting on all 7 automation/devtools entry points', async () => {
+    const tabs = new Map<string, NativeTabRecord>();
+    const docGens = new Map<string, number>([['tab-wake7', 1]]);
+    const tabReadyWaits = new Map<string, Promise<boolean>>();
+    let nextWcId = 800;
+    let wakeCalls = 0;
+
+    const host: any = Object.create(NativeTabHost.prototype);
+    host.tabs = tabs;
+    host.tabOrder = ['tab-wake7'];
+    host.activeTabId = 'tab-wake7';
+    host.automationTabId = 'tab-wake7';
+    host.documentGenerations = docGens;
+    host.semanticDocumentGenerations = new Map<string, number>([['tab-wake7:desktop', 1]]);
+    host.crossDocumentGenerations = new Map<string, number>([['tab-wake7:desktop', 1]]);
+    host.mutationRevisions = new Map<string, number>([['tab-wake7', 1]]);
+    host.tabReadyWaits = tabReadyWaits;
+    host.lastNavigationFailures = new Map();
+    host.admittedLocalFileUrls = new Map();
+    host.semanticRefRegistry = new SemanticRefRegistry();
+    host.shell = {
+      shownToUser: true,
+      surface: { children: [], addChildView: () => {}, removeChildView: () => {} },
+      window: { isDestroyed: () => false, isVisible: () => true, isMinimized: () => false, isMaximized: () => false, isFocused: () => false },
+    };
+    host.broadcastState = () => {};
+    host.schedulePersist = () => {};
+    host.updateLayout = () => {};
+    host.noteVisualActivity = () => {};
+    host.withTabAgentWorking = async (_id: string, fn: () => Promise<unknown>) => fn();
+    host.withAgentInput = async (fn: () => Promise<unknown>) => fn();
+    host.withPaintingSurface = async (_id: string, _p: string, fn: () => Promise<unknown>) => fn();
+    host.runWithAttachedTabView = async (_v: unknown, fn: () => Promise<unknown>) => fn();
+    host.runTargetOperation = async (_id: string, _p: string, fn: () => Promise<unknown>) => fn();
+    host.getInputScale = () => 1;
+    host.recreateDesktopView = (tabId: string, tab: NativeTabRecord) => {
+      wakeCalls += 1;
+      const mock = makeMockWebContents({ id: ++nextWcId, url: tab.state.url });
+      mock.wc.on('did-stop-loading', () => {
+        tab.state.isLoading = false;
+      });
+      tab.view = mock.view;
+      return mock.view;
+    };
+
+    const devToolsHost = new TabDevToolsHost({
+      getTabWebContents: (tabId, paneId) => host.getTabWebContents(tabId, paneId),
+      getTabRecord: (tabId) => tabs.get(tabId),
+      ensureTabReady: (tabId, timeoutMs) => host.ensureTabReady(tabId, timeoutMs),
+      getActiveTabId: () => host.activeTabId,
+      getAllTabs: () => tabs.entries(),
+      broadcastState: () => {},
+      getTabTerminalSession: () => undefined,
+      visibleTerminalSessions: () => [],
+      resolveTargetWorkspace: () => '',
+      resolveAnnotationWorkspace: () => '',
+      createTab: () => 'tab-wake7',
+      withTabAgentWorking: async (_id, fn) => fn(),
+      runWithAttachedTabView: async (_v, fn) => fn(),
+      getTabContentBounds: () => ({ width: 1280, height: 800 }),
+      getSemanticDocumentGeneration: (id) => host.semanticDocumentGenerations.get(`${id}:desktop`) || 1,
+      getLegacyDocumentGeneration: (id) => docGens.get(id) || 1,
+      getMutationRevision: (id) => host.mutationRevisions.get(id) || 1,
+      getTabUrl: (id) => tabs.get(id)?.state.url || '',
+      isTabViewAttached: () => true,
+      isWindowRenderable: () => true,
+      getWindowPresentationState: () => ({ visible: true, minimized: false, maximized: false, focused: false }),
+      applyTabDeviceEmulation: () => {},
+    });
+    const automationHost = new TabAutomationHost({
+      getTabWebContents: (tabId, paneId) => host.getTabWebContents(tabId, paneId),
+      getTabRecord: (tabId) => tabs.get(tabId),
+      ensureTabReady: (tabId, timeoutMs) => host.ensureTabReady(tabId, timeoutMs),
+      getAutomationTabId: () => 'tab-wake7',
+      getActiveTabId: () => 'tab-wake7',
+      getBrowserEpoch: () => 1,
+      getSemanticDocumentGeneration: (id) => host.semanticDocumentGenerations.get(`${id}:desktop`) || 1,
+      getCrossDocumentGeneration: (id) => host.crossDocumentGenerations.get(`${id}:desktop`) || 1,
+      getLegacyDocumentGeneration: (id) => docGens.get(id) || 1,
+      semanticRefRegistry: host.semanticRefRegistry,
+      runTargetOperation: async (_id, _p, fn) => fn(),
+      broadcastState: () => {},
+      syncFrameBackdrop: () => {},
+      getAllTabs: () => tabs.entries(),
+      tabDevToolsHost: devToolsHost,
+      navigateAndWait: (id, url, wait) => host.navigateAndWait(id, url, wait),
+    });
+
+    tabs.set('tab-wake7', {
+      view: undefined,
+      focusedPane: 'desktop',
+      lastActiveAt: Date.now() - 15 * 60_000,
+      state: {
+        id: 'tab-wake7',
+        url: 'https://shop.example.com/pdp',
+        title: 'Sleeping PDP',
+        isLoading: false,
+        canGoBack: false,
+        canGoForward: false,
+        zoomFactor: 1,
+        hibernated: true,
+      },
+    });
+
+    const sleepAgain = () => {
+      const rec = tabs.get('tab-wake7')!;
+      rec.view = undefined;
+      rec.state.hibernated = true;
+    };
+
+    const dragRes = await automationHost.agentDrag({ fromX: 10, fromY: 10, toX: 100, toY: 100, tabId: 'tab-wake7' });
+    assert.equal(dragRes.success, true);
+    assert.equal(wakeCalls, 1);
+
+    sleepAgain();
+    const styleRes = await automationHost.inspectStyles({ selector: '#buy', tabId: 'tab-wake7' });
+    assert.deepEqual(styleRes, { matched: true });
+    assert.equal(wakeCalls, 2);
+
+    sleepAgain();
+    const regionRes = await automationHost.inspectRegion({ selector: '#buy', tabId: 'tab-wake7' });
+    assert.deepEqual(regionRes, { matched: true });
+    assert.equal(wakeCalls, 3);
+
+    sleepAgain();
+    const fontRes = await automationHost.inspectFont({ selector: '#buy', tabId: 'tab-wake7' });
+    assert.equal(typeof fontRes.summary, 'string');
+    assert.ok(fontRes.rendered && typeof fontRes.rendered === 'object');
+    assert.equal(wakeCalls, 4);
+
+    sleepAgain();
+    const globalRes = await automationHost.inspectPageGlobal({ propertyChain: 'location.href', tabId: 'tab-wake7' });
+    assert.notEqual(globalRes, undefined);
+    assert.equal(wakeCalls, 5);
+
+    sleepAgain();
+    const surface = await devToolsHost.readRenderSurface('tab-wake7');
+    assert.equal(surface.vw, 1280);
+    assert.equal(wakeCalls, 6);
+
+    sleepAgain();
+    const overrideRes = await devToolsHost.withDeviceMetricsOverride('tab-wake7', { width: 800, height: 600 }, async () => 'ok');
+    assert.equal(overrideRes, 'ok');
+    assert.equal(wakeCalls, 7);
+    assert.equal(tabs.get('tab-wake7')!.state.hibernated, false);
+  });
+
+  it('stamps lastUploadActivityAt only for valid upload/drop calls that succeed', async () => {
+    const { host } = createHostWithShell({ focused: true, shownToUser: true });
+    host.admitAgentAction = () => () => {};
+    const rec: NativeTabRecord = {
+      view: makeMockWebContents({ id: 90, osPid: 9900 }).view,
+      focusedPane: 'desktop',
+      lastActiveAt: Date.now(),
+      state: {
+        id: 'tab-up',
+        url: 'https://studio.example.com/',
+        title: 'Studio',
+        isLoading: false,
+        canGoBack: false,
+        canGoForward: false,
+        zoomFactor: 1,
+      },
+    };
+    host.tabs.set('tab-up', rec);
+    host.activeTabId = 'tab-up';
+
+    let nextSuccess = true;
+    host.getAutomationHost = () => ({
+      uploadFileInput: async () => ({ success: nextSuccess, uploadedCount: nextSuccess ? 1 : 0 }),
+      dropFiles: async () => ({ success: nextSuccess, droppedCount: nextSuccess ? 1 : 0 }),
+    });
+
+    await host.uploadFileInput({ refOrSelector: '', filePaths: ['/tmp/a.mp4'], tabId: 'tab-up' });
+    assert.equal(rec.lastUploadActivityAt, undefined, 'empty selector must not stamp lastUploadActivityAt');
+
+    await host.dropFiles({ refOrSelector: '#drop', filePaths: [], tabId: 'tab-up' });
+    assert.equal(rec.lastUploadActivityAt, undefined, 'empty filePaths must not stamp lastUploadActivityAt');
+
+    nextSuccess = false;
+    await host.uploadFileInput({ refOrSelector: '#file', filePaths: ['/tmp/a.mp4'], tabId: 'tab-up' });
+    assert.equal(rec.lastUploadActivityAt, undefined, 'failed upload must not stamp lastUploadActivityAt');
+
+    nextSuccess = true;
+    await host.uploadFileInput({ refOrSelector: '#file', filePaths: ['/tmp/a.mp4'], tabId: 'tab-up' });
+    assert.equal(typeof rec.lastUploadActivityAt, 'number');
+
+    const beforeDrop = rec.lastUploadActivityAt!;
+    nextSuccess = false;
+    await host.dropFiles({ refOrSelector: '#drop', filePaths: ['/tmp/b.mp4'], tabId: 'tab-up' });
+    assert.equal(rec.lastUploadActivityAt, beforeDrop, 'failed drop preserves prior timestamp without bumping');
+
+    nextSuccess = true;
+    await new Promise((r) => setTimeout(r, 5));
+    await host.dropFiles({ refOrSelector: '#drop', filePaths: ['/tmp/b.mp4'], tabId: 'tab-up' });
+    assert.ok(rec.lastUploadActivityAt! >= beforeDrop);
   });
 });

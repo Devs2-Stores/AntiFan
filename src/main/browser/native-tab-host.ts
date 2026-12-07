@@ -6401,7 +6401,15 @@ export class NativeTabHost extends EventEmitter {
     const activeTab = this.activeTabId ? this.tabs?.get(this.activeTabId) : undefined;
     if (activeTab) {
       activeTab.deadOwnerAt = undefined;
-      if (activeTab.state.hibernated === true || !activeTab.view || activeTab.view.webContents?.isDestroyed?.() === true) {
+      const activeMobileMissing =
+        activeTab.state.splitMode === true &&
+        (!activeTab.mobileView || activeTab.mobileView.webContents?.isDestroyed?.() === true);
+      if (
+        activeTab.state.hibernated === true ||
+        !activeTab.view ||
+        activeTab.view.webContents?.isDestroyed?.() === true ||
+        activeMobileMissing
+      ) {
         this.wakePresentedTabIfAsleep();
         this.updateLayout();
       }
@@ -9726,6 +9734,20 @@ export class NativeTabHost extends EventEmitter {
           }
         }
       }
+      if (
+        target.state.splitMode === true &&
+        (!target.mobileView || !target.mobileView.webContents || target.mobileView.webContents.isDestroyed())
+      ) {
+        const mobile = this.recreateMobileView(targetId, target);
+        if (
+          mobile &&
+          target.state.url &&
+          target.state.url !== 'about:blank' &&
+          (isAllowedNavigation(target.state.url) || this.isAdmittedLocalDocument(targetId, target.state.url))
+        ) {
+          mobile.webContents.loadURL(target.state.url).catch(() => {});
+        }
+      }
 
       const previousTabId = this.activeTabId;
       const previousTab = previousTabId ? this.tabs.get(previousTabId) : null;
@@ -10717,16 +10739,27 @@ export class NativeTabHost extends EventEmitter {
     return false;
   }
 
+  private isAgentOriginatedTab(tab: NativeTabRecord): boolean {
+    return (
+      tab.state.ephemeral === true ||
+      tab.mintedByAutomation === true ||
+      (typeof tab.createdByTerminalId === 'string' && tab.createdByTerminalId.trim().length > 0)
+    );
+  }
+
   /**
-   * Mark a tab as orphaned by a dead owner process (when no live attachment still holds it),
-   * and release any stale `automationTabId` latch pointing at it.
+   * Mark an agent-originated tab as orphaned by a dead owner process (when no live attachment
+   * still holds it), and release any stale `automationTabId` latch pointing at it.
+   * Owner-opened tabs only release the dead automation latch without receiving `deadOwnerAt`.
    */
   public noteTabAttachmentOwnerDead(tabId: string): void {
     if (!tabId || !this.tabs) return;
     const tab = this.tabs.get(tabId);
     if (!tab) return;
     if (this.hibernationBoundTabIds().has(tabId)) return;
-    tab.deadOwnerAt = Date.now();
+    if (this.isAgentOriginatedTab(tab)) {
+      tab.deadOwnerAt = Date.now();
+    }
     if (this.automationTabId === tabId) {
       this.automationTabId = null;
       this.broadcastState?.();
@@ -10813,7 +10846,7 @@ export class NativeTabHost extends EventEmitter {
     cdpBoundTabIds: ReadonlySet<string>,
   ): boolean {
     if (this.isTabActivelyBusyByAgent(tabId, tab, cdpBoundTabIds)) return true;
-    const isOwnerDead = Boolean(tab.deadOwnerAt) && !boundTabIds.has(tabId);
+    const isOwnerDead = Boolean(tab.deadOwnerAt) && this.isAgentOriginatedTab(tab) && !boundTabIds.has(tabId);
     if (tab.state.ephemeral === true && !isOwnerDead) return true;
     if (this.automationTabId && this.automationTabId === tabId) return true;
     if (boundTabIds.has(tabId)) return true;
@@ -10838,7 +10871,10 @@ export class NativeTabHost extends EventEmitter {
     const tabId = this.activeTabId;
     const tab = tabId ? this.tabs?.get(tabId) : undefined;
     if (!tabId || !tab) return;
-    if (tab.state.hibernated === true || !tab.view || tab.view.webContents?.isDestroyed?.() === true) {
+    const mobileMissing =
+      tab.state.splitMode === true &&
+      (!tab.mobileView || tab.mobileView.webContents?.isDestroyed?.() === true);
+    if (tab.state.hibernated === true || !tab.view || tab.view.webContents?.isDestroyed?.() === true || mobileMissing) {
       this.ensureTabAwake(tabId);
     }
   }
@@ -10856,7 +10892,7 @@ export class NativeTabHost extends EventEmitter {
     const win = this.shell?.presentingWindow ?? this.shell?.window;
     const hasExplicitFocusCheck = typeof win?.isFocused === 'function';
     const focused = this.isHostWindowFocused();
-    const isOwnerDead = Boolean(tab.deadOwnerAt) && !boundTabIds.has(tabId);
+    const isOwnerDead = Boolean(tab.deadOwnerAt) && this.isAgentOriginatedTab(tab) && !boundTabIds.has(tabId);
     const activelyBusy = this.isTabActivelyBusyByAgent(tabId, tab, cdpBoundTabIds);
     const liveAgentIdleMs = this.resolveLiveAgentIdleDiscardMs();
     const isLiveBoundOnly = !isOwnerDead && (boundTabIds.has(tabId) || this.automationTabId === tabId) && !activelyBusy;
@@ -10912,12 +10948,13 @@ export class NativeTabHost extends EventEmitter {
     for (const id of [...(refused?.keys() ?? [])]) if (!this.tabs.has(id)) refused?.delete(id);
     const bound = this.hibernationBoundTabIds();
     const cdpBound = this.hibernationCdpBoundTabIds();
+    const liveAgentIdleMs = this.resolveLiveAgentIdleDiscardMs();
     let best: UrgentDiscardCandidate | null = null;
     for (const [id, tab] of this.tabs) {
       if (this.hibernatingTabIds?.has(id)) continue;
       const decision = evaluateIdleTabDiscard(
         this.buildIdleDiscardCandidate(id, tab, bound, cdpBound, { ignoreFrozenMedia: true, now }),
-        { now, idleMs: URGENT_HIDDEN_MS, enabled: true },
+        { now, idleMs: URGENT_HIDDEN_MS, liveAgentIdleMs, enabled: true },
       );
       if (!decision.discard) continue;
       const episodeKey = now - decision.idleForMs;
@@ -10968,7 +11005,12 @@ export class NativeTabHost extends EventEmitter {
     if (!decision.hibernate) return Promise.resolve(false);
     const discardDecision = evaluateIdleTabDiscard(
       this.buildIdleDiscardCandidate(tabId, tab, boundTabIds, cdpBoundTabIds),
-      { now: Date.now(), idleMs: this.resolveEffectiveIdleDiscardConfig().idleMs || 1, enabled: true },
+      {
+        now: Date.now(),
+        idleMs: this.resolveEffectiveIdleDiscardConfig().idleMs || 1,
+        liveAgentIdleMs: this.resolveLiveAgentIdleDiscardMs(),
+        enabled: true,
+      },
     );
     if (!discardDecision.discard && discardDecision.reason !== 'not-idle') {
       return Promise.resolve(false);
@@ -11738,11 +11780,15 @@ export class NativeTabHost extends EventEmitter {
         panes.push({ pane: tab.mobileView, kind: 'mobile' });
       }
       panes.push({ pane: view, kind: 'desktop' });
+      let closedMobilePane = false;
       for (const { pane, kind } of panes) {
-        // Each page-close can await beforeunload; the desktop pane may already be
-        // gone, or the tab may have become active/audible. Re-check before the
-        // next pane loses its renderer.
-        if (!canStillHibernate()) return false;
+        // Each page-close can await beforeunload; the mobile pane may already be
+        // gone while the tab became active/audible. Re-check before the desktop
+        // pane loses its renderer, and restore mobile if desktop stays live.
+        if (!canStillHibernate()) {
+          if (closedMobilePane) this.restoreSplitMobilePaneAfterAbortedHibernate(tabId, tab);
+          return false;
+        }
         const pwc = pane.webContents;
         if (!pwc || pwc.isDestroyed()) continue;
         const outcome = await new Promise<'closed' | 'vetoed' | 'unknown'>((resolve) => {
@@ -11756,8 +11802,11 @@ export class NativeTabHost extends EventEmitter {
         });
         if (outcome !== 'closed') {
           if (outcome === 'vetoed') this.unloadVetoedTabIds.add(tabId);
-          // A pane that refused is left live; a pane already closed is detached
-          // below so its record keeps a coherent (dead or rebuilt-on-wake) view.
+          // A pane that refused is left live; if the mobile pane had already closed
+          // before the desktop pane refused, rebuild it so the live split tab never hangs.
+          if (closedMobilePane && kind === 'desktop') {
+            this.restoreSplitMobilePaneAfterAbortedHibernate(tabId, tab);
+          }
           return false;
         }
         try {
@@ -11769,7 +11818,10 @@ export class NativeTabHost extends EventEmitter {
         try { this.networkTracker?.detachTarget(tabId, kind); } catch {}
         this.tabByWebContents?.delete(pwc);
         if (kind === 'desktop') tab.view = undefined;
-        else tab.mobileView = undefined;
+        else {
+          tab.mobileView = undefined;
+          closedMobilePane = true;
+        }
       }
 
       // 3. Both panes destroyed: mark the record asleep, drop per-tab in-memory caches, and broadcast the strip.
@@ -11782,7 +11834,7 @@ export class NativeTabHost extends EventEmitter {
       this.lastNavigationFailures?.delete(tabId);
       this.visualActivityAt?.delete(tabId);
       this.idleRefusalReasons?.delete(tabId);
-      if (tab.deadOwnerAt) {
+      if (tab.deadOwnerAt && this.isAgentOriginatedTab(tab)) {
         tab.state.splitMode = false;
         try { this.splitCoordinator?.cleanupTab?.(tabId); } catch {}
       }
@@ -11817,6 +11869,9 @@ export class NativeTabHost extends EventEmitter {
     } catch {}
     try { this.destroyOwnedWebContents(target.view?.webContents); } catch {}
     if (target.view?.webContents) this.tabByWebContents?.delete(target.view.webContents);
+    if (target.state.partition) {
+      configureBrowserSessionPartition(target.state.partition, target.state.userAgentMode || 'clean');
+    }
     const view = new WebContentsView({
       webPreferences: getSecureWebPreferences(target.state.partition),
     });
@@ -11843,6 +11898,9 @@ export class NativeTabHost extends EventEmitter {
     } catch {}
     try { this.destroyOwnedWebContents(target.mobileView?.webContents); } catch {}
     if (target.mobileView?.webContents) this.tabByWebContents?.delete(target.mobileView.webContents);
+    if (target.state.partition) {
+      configureBrowserSessionPartition(target.state.partition, target.state.userAgentMode || 'clean');
+    }
     const mobileView = new WebContentsView({
       webPreferences: getSecureWebPreferences(target.state.partition),
     });
@@ -11857,20 +11915,53 @@ export class NativeTabHost extends EventEmitter {
   }
 
   /**
+   * Rebuild the split-mode `mobileView` when an aborted sleep (or half-slept
+   * crash) left the desktop pane alive with no mobile pane, attaching and
+   * laying it out if this tab is currently presented.
+   */
+  private restoreSplitMobilePaneAfterAbortedHibernate(tabId: string, tab: NativeTabRecord): void {
+    if (this.isDisposed || tab.state.splitMode !== true || !tab.view || tab.view.webContents?.isDestroyed?.()) {
+      return;
+    }
+    const mobile = this.recreateMobileView(tabId, tab);
+    if (!mobile) return;
+    const url = tab.state.url;
+    if (url && url !== 'about:blank' && (isAllowedNavigation(url) || this.isAdmittedLocalDocument(tabId, url))) {
+      mobile.webContents.loadURL(url).catch(() => {});
+    }
+    if (tabId === this.activeTabId) {
+      if (typeof this.attachTabView === 'function') {
+        try { this.attachTabView(mobile, true); } catch {}
+      }
+      try { this.updateLayout?.(); } catch {}
+    }
+    try { this.broadcastState?.(); } catch {}
+  }
+
+  /**
    * Wake a hibernated tab synchronously: rebuild its views and start loading
    * its saved URL. Navigation history back/forward is intentionally NOT
    * restored — the reload always lands on the saved current URL.
    *
-   * The guard reads the view as well as the flag: a sleep probe that closed the
-   * desktop pane but was vetoed on the mobile pane leaves `view` undefined with
-   * `hibernated` still false, and that half-slept record needs the same rebuild.
+   * The guard reads both panes as well as the flag: a sleep probe closes the
+   * mobile pane before the desktop pane, so a veto or abort before desktop closes
+   * leaves `view` live with `mobileView` missing and `hibernated` still false,
+   * and that half-slept record needs its mobile pane restored without tearing
+   * down the live desktop pane.
    */
   public ensureTabAwake(tabId: string): boolean {
     const tab = this.tabs.get(tabId);
     if (!tab) return false;
     const wasHibernated = tab.state.hibernated === true;
     const viewMissing = !tab.view || tab.view.webContents?.isDestroyed?.() === true;
-    if (!wasHibernated && !viewMissing) return true; // already awake
+    const mobileMissing =
+      tab.state.splitMode === true &&
+      (!tab.mobileView || tab.mobileView.webContents?.isDestroyed?.() === true);
+    if (!wasHibernated && !viewMissing && !mobileMissing) return true; // already awake
+    if (!wasHibernated && !viewMissing && mobileMissing) {
+      this.restoreSplitMobilePaneAfterAbortedHibernate(tabId, tab);
+      return true;
+    }
     const view = this.recreateDesktopView(tabId, tab);
     if (!view) return false;
     tab.state.hibernated = false;
@@ -11881,6 +11972,12 @@ export class NativeTabHost extends EventEmitter {
       const mobile = this.recreateMobileView(tabId, tab);
       if (mobile && tab.state.url && tab.state.url !== 'about:blank' && (isAllowedNavigation(tab.state.url) || this.isAdmittedLocalDocument(tabId, tab.state.url))) {
         mobile.webContents.loadURL(tab.state.url).catch(() => {});
+      }
+      if (mobile && tabId === this.activeTabId) {
+        if (typeof this.attachTabView === 'function') {
+          try { this.attachTabView(mobile, true); } catch {}
+        }
+        try { this.updateLayout?.(); } catch {}
       }
     }
     const url = tab.state.url;
@@ -11953,7 +12050,10 @@ export class NativeTabHost extends EventEmitter {
   private async doEnsureTabReady(tabId: string, timeoutMs: number): Promise<boolean> {
     const tab = this.tabs.get(tabId);
     if (!tab) return false;
-    if (tab.state.hibernated === true || !tab.view || tab.view.webContents?.isDestroyed?.()) {
+    const mobileMissing =
+      tab.state.splitMode === true &&
+      (!tab.mobileView || tab.mobileView.webContents?.isDestroyed?.() === true);
+    if (tab.state.hibernated === true || !tab.view || tab.view.webContents?.isDestroyed?.() || mobileMissing) {
       this.ensureTabAwake(tabId);
     }
     const wc = this.tabs.get(tabId)?.view?.webContents;
@@ -16566,26 +16666,51 @@ export class NativeTabHost extends EventEmitter {
     return this.getDevToolsHost().evalJsInFrame(expression, frame, tabId, paneId, userGesture, timeoutMs);
   }
 
+  private async runTrackedUploadAction<T extends { success: boolean }>(
+    tabId: string | undefined,
+    refOrSelector: string,
+    filePaths: string[],
+    execute: () => Promise<T>,
+  ): Promise<T> {
+    const validInputs =
+      typeof refOrSelector === 'string' &&
+      refOrSelector.trim().length > 0 &&
+      Array.isArray(filePaths) &&
+      filePaths.length > 0 &&
+      filePaths.every((p) => typeof p === 'string' && p.trim().length > 0);
+    const targetTab = validInputs && tabId ? this.tabs?.get(tabId) : undefined;
+    const prevUploadActivityAt = targetTab?.lastUploadActivityAt;
+    if (targetTab) {
+      targetTab.lastUploadActivityAt = Date.now();
+    }
+    try {
+      const result = await execute();
+      if (targetTab) {
+        if (result.success) targetTab.lastUploadActivityAt = Date.now();
+        else targetTab.lastUploadActivityAt = prevUploadActivityAt;
+      }
+      return result;
+    } catch (err) {
+      if (targetTab) targetTab.lastUploadActivityAt = prevUploadActivityAt;
+      throw err;
+    }
+  }
+
   public async uploadFileInput(params: { refOrSelector: string; filePaths: string[]; workspaceRoot?: string; workspaceRootAuthoritative?: boolean; tabId?: string; paneId?: SplitPaneId; viaFileChooser?: boolean }): Promise<{ success: boolean; uploadedCount: number; reason?: string }> {
     const release = this.admitAgentAction('uploadFileInput', params.tabId);
     const targetId = params.tabId || this.automationTabId || this.activeTabId;
-    const markUpload = () => {
-      const targetTab = targetId ? this.tabs?.get(targetId) : undefined;
-      if (targetTab) targetTab.lastUploadActivityAt = Date.now();
-    };
-    markUpload();
     try {
-      const result = await this.getAutomationHost().uploadFileInput({
-        refOrSelector: params.refOrSelector,
-        filePaths: params.filePaths,
-        tabId: params.tabId,
-        paneId: params.paneId,
-        workspaceRoot: params.workspaceRoot,
-        workspaceRootAuthoritative: params.workspaceRootAuthoritative,
-        viaFileChooser: params.viaFileChooser,
-      });
-      if (result.success) markUpload();
-      return result;
+      return await this.runTrackedUploadAction(targetId, params.refOrSelector, params.filePaths, () =>
+        this.getAutomationHost().uploadFileInput({
+          refOrSelector: params.refOrSelector,
+          filePaths: params.filePaths,
+          tabId: params.tabId,
+          paneId: params.paneId,
+          workspaceRoot: params.workspaceRoot,
+          workspaceRootAuthoritative: params.workspaceRootAuthoritative,
+          viaFileChooser: params.viaFileChooser,
+        }),
+      );
     } finally {
       release();
     }
@@ -16594,15 +16719,10 @@ export class NativeTabHost extends EventEmitter {
   public async dropFiles(params: { refOrSelector: string; filePaths: string[]; tabId?: string; paneId?: SplitPaneId }): Promise<{ success: boolean; droppedCount: number; reason?: string }> {
     const release = this.admitAgentAction('dropFiles', params.tabId);
     const targetId = params.tabId || this.automationTabId || this.activeTabId;
-    const markDrop = () => {
-      const targetTab = targetId ? this.tabs?.get(targetId) : undefined;
-      if (targetTab) targetTab.lastUploadActivityAt = Date.now();
-    };
-    markDrop();
     try {
-      const result = await this.getAutomationHost().dropFiles(params.refOrSelector, params.filePaths, params.tabId, params.paneId);
-      if (result.success) markDrop();
-      return result;
+      return await this.runTrackedUploadAction(targetId, params.refOrSelector, params.filePaths, () =>
+        this.getAutomationHost().dropFiles(params.refOrSelector, params.filePaths, params.tabId, params.paneId),
+      );
     } finally {
       release();
     }

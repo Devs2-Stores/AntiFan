@@ -68,11 +68,23 @@ describe('AttachmentRegistry dead ownerPid revocation', () => {
     assert.equal(registry.getRecord(alive.launch.attachmentId)?.state, 'active');
     assert.equal(registry.getRecord(pidless.launch.attachmentId)?.state, 'active');
     assert.deepEqual(listenerRevoked, [dead.launch.attachmentId]);
-    assert.deepEqual(delegateRevoked, [dead.launch.attachmentId]);
+    assert.deepEqual(delegateRevoked, []);
 
     const second = await registry.revokeGoneOwnerAttachments();
     assert.deepEqual(second, { revoked: [], expired: [], retained: 2 });
     assert.equal(listenerRevoked.length, 1);
+  });
+
+  it('falls back to delegate.onOwnerGoneRevoked once when setOnOwnerGoneRevoked is not set', async () => {
+    const delegateRevoked: string[] = [];
+    const registry = new AttachmentRegistry({
+      isOwnerProcessAlive: () => false,
+      onOwnerGoneRevoked: (rec) => delegateRevoked.push(rec.id),
+    });
+    const issued = await mintTestAttachment(registry, 'tab-delegate', { actorOwnerPid: 9009 });
+    const res = await registry.revokeGoneOwnerAttachments();
+    assert.deepEqual(res.revoked, [issued.launch.attachmentId]);
+    assert.deepEqual(delegateRevoked, [issued.launch.attachmentId]);
   });
 
   it('retains a dead-owner attachment while an RPC is in flight and revokes after release', async () => {
