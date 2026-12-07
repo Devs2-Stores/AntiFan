@@ -3,12 +3,13 @@ import * as path from 'node:path';
 
 import {
   CONTROL_PLANE_DEFAULT_PROJECT_ID,
+  isControlPlaneId,
   makeControlPlaneId,
   type ProjectRecord,
   type WorkspaceRecord,
 } from '../../shared/control-plane-contracts';
 import type { ProjectRegistry } from './project-registry';
-import type { WorkspaceCapsuleManager } from './workspace-capsule';
+import type { WorkspaceCapsule, WorkspaceCapsuleManager } from './workspace-capsule';
 
 export interface AutoProjectDeps {
   readonly registry: ProjectRegistry;
@@ -25,10 +26,67 @@ export interface AutoProjectResult {
   readonly reopened: boolean;
 }
 
+function canonicalFolderPath(folder: string): string {
+  const resolved = path.resolve(folder);
+  try {
+    return fs.realpathSync.native(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
 /** Path key for comparing workspace roots the way the registry does (case-insensitive on Windows). */
 function folderKey(folder: string): string {
-  const resolved = path.resolve(folder).replace(/[\\/]+$/, '');
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  const resolved = canonicalFolderPath(folder);
+  const stripped = /^[A-Za-z]:[\\/]+$/.test(resolved)
+    ? `${resolved.slice(0, 2)}\\`
+    : (resolved.replace(/[\\/]+$/, '') || path.parse(resolved).root);
+  return process.platform === 'win32' ? stripped.toLowerCase() : stripped;
+}
+
+type AffiliatedCapsule = WorkspaceCapsule & { projectId: string; workspaceId: string };
+
+/**
+ * Finds the deepest ancestor capsule (longest workspace root enclosing `targetKey`)
+ * that carries a valid non-default project/workspace affiliation. Returns `undefined`
+ * if the deepest matching root has multiple distinct projectIds (ambiguous owner).
+ */
+function findBestAncestorCapsule(
+  capsules: WorkspaceCapsuleManager,
+  targetKey: string,
+): AffiliatedCapsule | undefined {
+  const byRootKey = new Map<string, AffiliatedCapsule[]>();
+  for (const candidate of capsules.list()) {
+    if (!candidate.workspacePath) continue;
+    if (typeof candidate.projectId !== 'string' || typeof candidate.workspaceId !== 'string') continue;
+    if (candidate.projectId === CONTROL_PLANE_DEFAULT_PROJECT_ID) continue;
+    if (!isControlPlaneId(candidate.projectId, 'project') || !isControlPlaneId(candidate.workspaceId, 'workspace')) continue;
+    let rootKey: string;
+    try {
+      rootKey = folderKey(candidate.workspacePath);
+    } catch {
+      continue;
+    }
+    if (!isInsideOrEqual(rootKey, targetKey)) continue;
+    const list = byRootKey.get(rootKey);
+    const affiliated = candidate as AffiliatedCapsule;
+    if (list) list.push(affiliated);
+    else byRootKey.set(rootKey, [affiliated]);
+  }
+
+  let bestRootKey: string | undefined;
+  for (const rootKey of byRootKey.keys()) {
+    if (!bestRootKey || rootKey.length > bestRootKey.length) {
+      bestRootKey = rootKey;
+    }
+  }
+  if (!bestRootKey) return undefined;
+
+  const matches = byRootKey.get(bestRootKey) ?? [];
+  const distinctProjectIds = new Set(matches.map((m) => m.projectId));
+  if (distinctProjectIds.size !== 1) return undefined;
+
+  return [...matches].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
 }
 
 function isInsideOrEqual(root: string, target: string): boolean {
@@ -162,6 +220,23 @@ export async function ensureProjectForWorkspace(
   const existingWorkspace = findOpenWorkspaceByPath(deps.registry, cwd);
   if (existingWorkspace) {
     return { projectId: existingWorkspace.projectId, workspaceId: existingWorkspace.id, created: false, reopened: false };
+  }
+
+  const targetKey = folderKey(cwd);
+  const ancestor = findBestAncestorCapsule(deps.capsules, targetKey);
+  if (ancestor) {
+    const now = Date.now();
+    const ancestorRoot = canonicalFolderPath(ancestor.workspacePath);
+    registerOpenProject(deps.registry, ancestor.projectId, ancestor.name, deps.dataRoot, ancestor.createdAt || now, now);
+    const workspace = registerAttachedWorkspace(
+      deps.registry,
+      ancestor.workspaceId,
+      ancestor.projectId,
+      ancestorRoot,
+      ancestor.createdAt || now,
+      now,
+    );
+    return { projectId: ancestor.projectId, workspaceId: workspace.id, created: false, reopened: true };
   }
 
   const capsule = deps.capsules

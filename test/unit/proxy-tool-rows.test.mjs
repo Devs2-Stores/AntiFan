@@ -27,6 +27,7 @@ const NEW_TOOLS = [
   'anti.automation.list',
   'anti.automation.runs',
   'anti.hrv.clean_login',
+  'anti.project.list',
 ];
 
 test('every new probe tool is advertised once and maps to its own bridge capability', () => {
@@ -39,7 +40,7 @@ test('every new probe tool is advertised once and maps to its own bridge capabil
 });
 
 test('only the probes that never click or navigate are read-safe to replay', () => {
-  for (const name of ['anti.qa.pdp_contract', 'anti.qa.page_structure', 'anti.qa.pick_product', 'theme.package_check', 'anti.diagnostics.memory', 'anti.automation.list', 'anti.automation.runs']) {
+  for (const name of ['anti.qa.pdp_contract', 'anti.qa.page_structure', 'anti.qa.pick_product', 'theme.package_check', 'anti.diagnostics.memory', 'anti.automation.list', 'anti.automation.runs', 'anti.project.list']) {
     assert.equal(proxy.READ_SAFE_CAPABILITIES[name], true, `${name} is replay-safe`);
   }
   for (const name of ['anti.qa.variant_image_probe', 'anti.qa.menu_depth']) {
@@ -58,6 +59,9 @@ test('the probe tools advertise the arguments their capability accepts', () => {
   assert.ok('automationId' in properties('anti.automation.runs'));
   assert.ok('status' in properties('anti.automation.runs'));
   assert.ok('limit' in properties('anti.automation.runs'));
+  for (const key of ['query', 'workspacePath', 'shopHost', 'includeUnregistered']) {
+    assert.ok(key in properties('anti.project.list'), `anti.project.list advertises ${key}`);
+  }
 });
 
 test('cockpit_scan forwards the QA run knobs and the product pick strategy', () => {
@@ -78,7 +82,7 @@ test('qa_validate advertises extra viewports and the non-theme opt-out, while an
 test('the audit-fix arguments are advertised on the rows that accept them', () => {
   const expected = {
     'anti.browser.tabs.list': ['fields', 'limit', 'urlContains'],
-    'anti.browser.tabs.create': ['bind'],
+    'anti.browser.tabs.create': ['bind', 'workspacePath'],
     'anti.browser.navigate': ['waitUntil'],
     'anti.screenshot.viewport': ['saveTo'],
     'anti.screenshot.full_page': ['saveTo'],

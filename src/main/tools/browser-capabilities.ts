@@ -45,6 +45,7 @@ import { registerSheetCapabilities } from './sheet-capabilities';
 import { registerPerfCapabilities } from './perf-capabilities';
 import { registerExtractCapabilities } from './extract-capabilities';
 import { registerHrvLoginCapabilities } from './hrv-login-capabilities';
+import { registerProjectCapabilities } from './project-capabilities';
 import { unlockStorefront } from './storefront-unlock';
 import { recordFallbackTelemetry, FallbackTelemetryPayload } from '../telemetry/fallback-recorder';
 import { IssueRegister, VerificationVerdict } from '../session/issue-register';
@@ -1353,6 +1354,7 @@ interface OpenTabParams {
   devicePresetId?: string;
   mobile?: boolean;
   projectId?: string;
+  workspacePath?: string;
   bind?: unknown;
   cookieJar?: unknown;
 }
@@ -1733,14 +1735,22 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     const bind = parseBindFlag(params.bind);
     // Validated before any host or window is allocated, so a bad name never costs a tab.
     const cookieJar = parseCookieJarParam(params.cookieJar, params.ephemeral);
+    if (params.workspacePath !== undefined && typeof params.workspacePath !== 'string') {
+      throw new CapabilityError('INVALID_ARGUMENT', 'anti.browser.tabs.create: workspacePath must be a string');
+    }
     const requestedProjectId = typeof params.projectId === 'string' && params.projectId.trim() ? params.projectId.trim() : undefined;
-    await browser.ensureHostForNewTab({
+    const resolvedProjectId = await browser.ensureHostForNewTab({
       target: context?.browserTarget,
       authenticatedProjectId: context?.projectId,
       ...(requestedProjectId ? { requestedProjectId } : {}),
+      ...(params.workspacePath !== undefined ? { workspacePath: params.workspacePath } : {}),
       url: params.url,
     });
-    const { bind: _bind, cookieJar: _cookieJar, ...openParams } = params;
+    const { bind: _bind, cookieJar: _cookieJar, workspacePath: _workspacePath, ...openParams } = params;
+    const effectiveOpenParams =
+      !requestedProjectId && typeof resolvedProjectId === 'string' && resolvedProjectId
+        ? { ...openParams, projectId: resolvedProjectId }
+        : openParams;
     const openContext = {
       target: context?.browserTarget,
       authenticatedProjectId: context?.projectId,
@@ -1754,13 +1764,13 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
       // the root is refused with the loopback serve hint and the blank tab it created is closed.
       const localFileRoot = resolveCallerWorkspaceRoot(catalogue, context, getWorkspaceRoot);
       return browser.openTabWithLocalFile(
-        { ...openParams, url: requestedUrl, ...(cookieJar ? { cookieJar } : {}) },
+        { ...effectiveOpenParams, url: requestedUrl, ...(cookieJar ? { cookieJar } : {}) },
         openContext,
         localFileRoot
       );
     }
     return browser.openTab(
-      { ...openParams, ...(cookieJar ? { cookieJar } : {}) },
+      { ...effectiveOpenParams, ...(cookieJar ? { cookieJar } : {}) },
       openContext,
     );
   };
@@ -1896,6 +1906,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
         devicePresetId: { type: 'string', description: 'Device preset ID (e.g. iphone-15, xiaomi-14)' },
         mobile: { type: 'boolean', description: 'Open directly in mobile mode with mobile User-Agent and viewport' },
         projectId: { type: 'string', description: 'Scope selector: must equal this session\'s authenticated projectId. A foreign or unbound selector is refused before allocation; it never widens authority.' },
+        workspacePath: { type: 'string', description: 'Workspace directory used to resolve project window when projectId is omitted' },
         bind: { type: 'boolean', default: true, description: 'Pass false to open the tab without making it this session\'s bound target; every later call keeps its current tab until you rebind or pass this tab\'s tabId' },
         cookieJar: COOKIE_JAR_SCHEMA_PROPERTY,
       },
@@ -2805,7 +2816,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     description: 'Alias for browser.open-tab',
     risk: 'write',
     policy: makeBrowserPolicy({ effect: 'idempotent-write', risk: 'write', requiresBrowserTarget: false, lane: 'unbounded' }),
-    inputSchema: { type: 'object', properties: { url: { type: 'string', description: 'http(s) URL to load in the new tab, or a file: URL naming an existing file inside the workspace root (a file outside the root is refused with the http://127.0.0.1 serve hint and the new tab is closed); default about:blank' }, activate: { type: 'boolean' }, anchorTabId: { type: 'string', description: 'Live same-project tab selecting the window for creation' }, ephemeral: { type: 'boolean' }, userFacing: { type: 'boolean', description: 'Open tab directly on the visible user plane (non-ephemeral) for interactive inspection/debugging' }, projectId: { type: 'string', description: 'Scope selector: must equal this session\'s authenticated projectId. A foreign or unbound selector is refused before allocation; it never widens authority.' }, bind: { type: 'boolean', default: true, description: 'Pass false to open the tab without making it this session\'s bound target; every later call keeps its current tab until you rebind or pass this tab\'s tabId' }, cookieJar: COOKIE_JAR_SCHEMA_PROPERTY } },
+    inputSchema: { type: 'object', properties: { url: { type: 'string', description: 'http(s) URL to load in the new tab, or a file: URL naming an existing file inside the workspace root (a file outside the root is refused with the http://127.0.0.1 serve hint and the new tab is closed); default about:blank' }, activate: { type: 'boolean' }, anchorTabId: { type: 'string', description: 'Live same-project tab selecting the window for creation' }, ephemeral: { type: 'boolean' }, userFacing: { type: 'boolean', description: 'Open tab directly on the visible user plane (non-ephemeral) for interactive inspection/debugging' }, projectId: { type: 'string', description: 'Scope selector: must equal this session\'s authenticated projectId. A foreign or unbound selector is refused before allocation; it never widens authority.' }, workspacePath: { type: 'string', description: 'Workspace directory used to resolve project window when projectId is omitted' }, bind: { type: 'boolean', default: true, description: 'Pass false to open the tab without making it this session\'s bound target; every later call keeps its current tab until you rebind or pass this tab\'s tabId' }, cookieJar: COOKIE_JAR_SCHEMA_PROPERTY } },
     execute: (params: OpenTabParams, context) => openTabFromParams(params, context),
   });
 
@@ -4062,6 +4073,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
   registerPerfCapabilities(catalogue, browser, getWorkspaceRoot);
   registerExtractCapabilities(catalogue, browser);
   registerHrvLoginCapabilities(catalogue);
+  registerProjectCapabilities(catalogue, browser, getWorkspaceRoot);
 
   catalogue.register({
     name: 'theme.assert_cart',
@@ -4375,6 +4387,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
         devicePresetId: { type: 'string', description: 'Device preset ID (e.g. iphone-15, xiaomi-14)' },
         mobile: { type: 'boolean', description: 'Open directly in mobile mode with mobile User-Agent and viewport' },
         projectId: { type: 'string', description: 'Scope selector: must equal this session\'s authenticated projectId. A foreign or unbound selector is refused before allocation; it never widens authority.' },
+        workspacePath: { type: 'string', description: 'Workspace directory used to resolve project window when projectId is omitted' },
         bind: { type: 'boolean', default: true, description: 'Pass false to open the tab without making it this session\'s bound target; every later call keeps its current tab until you rebind or pass this tab\'s tabId' },
         cookieJar: COOKIE_JAR_SCHEMA_PROPERTY,
       },

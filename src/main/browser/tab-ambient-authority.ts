@@ -103,7 +103,7 @@ export class TabAmbientAuthority {
         liveHosts: hosts.length,
         ...(projectId ? { projectId } : {}),
         liveProjectIds: liveProjectIdsOf(hosts),
-        recovery: `Run from a terminal assigned to a project, or call anti.browser.tabs.list and then anti.browser.rebind_target {tabId} with an agent tab of your project. ${SHARE_TAB_GUIDANCE}`,
+        recovery: `Run from a terminal assigned to a project, call anti.project.list and pass workspacePath or projectId to anti.browser.tabs.create, or call anti.browser.tabs.list and then anti.browser.rebind_target {tabId} with an agent tab of your project. ${SHARE_TAB_GUIDANCE}`,
       }
     );
   }

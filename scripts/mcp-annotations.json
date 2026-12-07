@@ -552,5 +552,8 @@
  },
  "anti.hrv.clean_login": {
   "destructiveHint": false
+ },
+ "anti.project.list": {
+  "readOnlyHint": true
  }
 }
