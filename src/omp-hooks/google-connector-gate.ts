@@ -21,6 +21,8 @@ import {
   evaluateGoogleConnectorPolicy,
   extractExplicitReasonFromCall,
   extractOrcaGoogleConnectorCommand,
+  isLeaderSheetWriteCall,
+  isLeaderTerminalSync,
   matchGoogleConnectorUrl,
   resolveGoogleConnectorLogPath,
   sanitizeGoogleUrlForLog,
@@ -57,6 +59,7 @@ interface HookEvent {
   content?: unknown;
   isError?: unknown;
   exitCode?: unknown;
+  stderr?: unknown;
   error?: unknown;
   context?: unknown;
   reason?: unknown;
@@ -95,15 +98,17 @@ function textOf(content: unknown): string {
     .join("\n");
 }
 
-function extractMessageText(entry: unknown): string {
+function extractBranchEntry(entry: unknown): { role: "user" | "assistant"; text: string } | null {
   const rec = recordOf(entry);
   const msg = rec.message && typeof rec.message === "object" ? recordOf(rec.message) : rec;
   const role = String(msg.role ?? rec.type ?? "").trim().toLowerCase();
-  if (role !== "user" && role !== "assistant") return "";
+  if (role !== "user" && role !== "assistant") return null;
   const content = msg.content ?? msg.text;
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    return content
+  let text = "";
+  if (typeof content === "string") {
+    text = content;
+  } else if (Array.isArray(content)) {
+    text = content
       .map((block) => {
         if (typeof block === "string") return block;
         const b = recordOf(block);
@@ -115,7 +120,7 @@ function extractMessageText(entry: unknown): string {
       .filter((s) => s.length > 0)
       .join("\n");
   }
-  return "";
+  return text ? { role, text } : null;
 }
 
 function reasonFromBranch(ctx: unknown): string | null {
@@ -125,10 +130,11 @@ function reasonFromBranch(ctx: unknown): string | null {
     if (!Array.isArray(branch) || branch.length === 0) return null;
     const start = Math.max(0, branch.length - MAX_BRANCH_ENTRIES);
     for (let i = branch.length - 1; i >= start; i -= 1) {
-      const text = extractMessageText(branch[i]);
-      if (!text) continue;
-      const reason = detectExplicitFallbackReason(text);
+      const item = extractBranchEntry(branch[i]);
+      if (!item) continue;
+      const reason = detectExplicitFallbackReason(item.text);
       if (reason) return reason;
+      if (item.role === "user") break;
     }
     return null;
   } catch {
@@ -162,12 +168,19 @@ export default function googleConnectorGateHook(pi: GatePi): void {
     try {
       const prompt = typeof event?.prompt === "string" ? event.prompt : "";
       if (!prompt.trim()) return undefined;
-      const reason = detectExplicitFallbackReason(prompt);
-      if (!reason) return undefined;
       const sessionId = sessionIdOf(ctx);
-      const state = getState(sessionId);
-      state.explicitReason = reason;
-      state.updatedAt = Date.now();
+      const reason = detectExplicitFallbackReason(prompt);
+      if (reason) {
+        const state = getState(sessionId);
+        state.explicitReason = reason;
+        state.updatedAt = Date.now();
+      } else {
+        const existing = sessions.get(sessionId);
+        if (existing && existing.explicitReason !== null) {
+          existing.explicitReason = null;
+          existing.updatedAt = Date.now();
+        }
+      }
     } catch {
       // fail open
     }
@@ -202,13 +215,17 @@ export default function googleConnectorGateHook(pi: GatePi): void {
       const target = detectGoogleConnectorTarget({ toolName, input });
       if (!target) return undefined;
 
+      if (isLeaderSheetWriteCall(target, toolName, input) && isLeaderTerminalSync()) {
+        return undefined;
+      }
+
       const state = getState(sessionId);
       let callExplicitReason = extractExplicitReasonFromCall({
         input,
         eventContext: eventContextText(event),
         toolName,
       });
-      if (!callExplicitReason && !state.explicitReason && !state.connectorFailed && state.nudgedCount === 0) {
+      if (!callExplicitReason && !state.explicitReason && !state.connectorFailed) {
         callExplicitReason = reasonFromBranch(ctx);
       }
 
@@ -265,6 +282,7 @@ export default function googleConnectorGateHook(pi: GatePi): void {
         exitCode: rec.exitCode ?? details.exitCode ?? details.code ?? details.status,
         error: rec.error,
         outputText: textOf(rec.content),
+        stderrText: typeof details.stderr === "string" ? details.stderr : typeof rec.stderr === "string" ? rec.stderr : undefined,
       });
       if (!failure) return undefined;
 

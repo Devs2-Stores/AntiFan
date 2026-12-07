@@ -82,8 +82,21 @@ test("install bundles each hook, supersedes the legacy .ts, and records a manife
     manifest.hooks.map((entry) => entry.id).sort(),
     ["edit-guard", "google-connector-gate", "leader-guard", "playwright-gate", "run-state", "spawn-ram-gate", "theme-qa-gate"],
   );
-  const googleGate = hookPath(agentDir, "pre", "antifan-google-connector-gate.js");
-  assert.ok(fs.existsSync(googleGate), "antifan-google-connector-gate.js installed");
+  const googleGate = hookPath(agentDir, "pre", "antifan-z-google-connector-gate.js");
+  assert.ok(fs.existsSync(googleGate), "antifan-z-google-connector-gate.js installed");
+  assert.equal(
+    fs.existsSync(hookPath(agentDir, "pre", "antifan-google-connector-gate.js")),
+    false,
+    "legacy un-prefixed-z google connector hook path must be superseded when present",
+  );
+  const preFiles = fs
+    .readdirSync(path.join(agentDir, "hooks", "pre"))
+    .filter((name) => name.endsWith(".js"))
+    .sort();
+  assert.ok(
+    preFiles.indexOf("antifan-leader-guard.js") < preFiles.indexOf("antifan-z-google-connector-gate.js"),
+    `antifan-leader-guard.js must sort before antifan-z-google-connector-gate.js (${preFiles.join(", ")})`,
+  );
   const googleGateSource = fs.readFileSync(googleGate, "utf8");
   assert.ok(googleGateSource.startsWith("/* AntiFan hook"), "google-connector-gate banner present");
   assert.ok(/export\s*\{[^}]*as default/.test(googleGateSource), "google-connector-gate factory is an ESM default export");

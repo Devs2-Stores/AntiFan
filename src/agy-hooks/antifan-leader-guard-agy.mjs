@@ -1211,8 +1211,12 @@ export function sanitizeTextForLog(raw, maxLen = 160) {
   clean = clean
     .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED]")
     .replace(
-      /\b(access_token|refresh_token|id_token|token|secret|api[_-]?key|password|passwd|cookie|set-cookie|authorization|x-api-key)\s*([:=])\s*(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)/gi,
-      "$1$2[REDACTED]",
+      /\b(set-cookie|cookie)(["']?)\s*([:=])\s*(?:"[^"]*"|'[^']*'|[^\s,;}\]]+(?:\s*;\s*[^\s,;}\]]+)*)/gi,
+      "$1$2$3[REDACTED]",
+    )
+    .replace(
+      /\b(access_token|refresh_token|id_token|session[_-]?id|token|secret|api[_-]?key|password|passwd|authorization|x-api-key)(["']?)\s*([:=])\s*(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)/gi,
+      "$1$2$3[REDACTED]",
     )
     .replace(/\bANTIFAN_SECRET_[A-Z0-9_]*(?:\s*[:=]\s*\S+)?/g, "[REDACTED_SECRET]")
     .replace(
@@ -1443,24 +1447,33 @@ export function extractOrcaGoogleConnectorCommand(command) {
   return gcExtractOrcaRecursive(command, 0);
 }
 
-const GC_CONNECTOR_ERROR_PATTERNS = [
+const GC_STRUCTURED_CLI_ERROR_PATTERNS = [
   /command exited with code\s+[1-9]\d*/i,
   /\bexit(?:ed)?\s*(?:with\s+)?code\s*[:=]?\s*[1-9]\d*\b/i,
   /No\s+(?:spreadsheet|document|file|folder|presentation)\b[^\n]{0,140}\bcan see\b/i,
-  /\b(?:not found|does not exist|no such file|http\s*40[134]|status\s*[:=]?\s*40[134]|\b403\b|\b404\b|\b401\b|forbidden|unauthorized)\b/i,
+  /"(?:ok|success)"\s*:\s*false\b/i,
+  /"error"\s*:\s*"[^"]+"/i,
+  /^(?:error|err|fatal|orca(?:\s+(?:sheets|docs|drive))?)\s*(?:\[\w+\]|\(?\d{3}\)?)?\s*:\s*[^\n]*(?:permission|forbidden|unauthorized|not found|access denied|quota|rate limit|too large|exceeds|cannot see|unavailable|not connected|failed|unable to|does not exist|no such file|\b40[134]\b)/im,
+  /^(?:error|http|status)\s*[:=]?\s*40[134]\b[^\n]*/im,
+  /^google\s+connector\b[^\n]{0,80}\b(?:unavailable|not connected|error|failed|not configured)\b/im,
+];
+
+const GC_UNBOUNDED_EXIT_CONNECTOR_ERROR_PATTERNS = [
+  /\b(?:http|status|error|code)\s*[:=]?\s*40[134]\b/i,
   /\b(?:permission\s*(?:denied|error|required)|does not have permission|insufficient permissions?|access\s+denied)\b/i,
   /\b(?:unable to|failed to|cannot|can't|couldn't)\s+(?:find|open|read|write|access|fetch|download|upload)\b/i,
   /\b(?:quota exceeded|rate limit|file too large|exceeds\s+(?:size|limit|max)|too large for connector)\b/i,
   /google\s+connector[^\n]{0,60}\b(?:unavailable|not connected|error|failed)\b/i,
-  /"(?:ok|success)"\s*:\s*false\b/i,
-  /"error"\s*:\s*"[^"]+"/i,
+  /^(?:error|err|fatal|forbidden|unauthorized)\s*[:\-]/im,
+  /\b(?:(?:spreadsheet|sheet|document|doc|file|folder|drive|resource)\s+not\s+found|does not exist|no such file)\b/i,
 ];
 
-export function detectOrcaConnectorFailure({ command, isError, exitCode, error, outputText } = {}) {
+export function detectOrcaConnectorFailure({ command, isError, exitCode, error, outputText, stderrText } = {}) {
   const cmd = extractOrcaGoogleConnectorCommand(command);
   if (!cmd) return null;
 
   const output = typeof outputText === "string" ? outputText : "";
+  const stderrRaw = typeof stderrText === "string" ? stderrText : "";
   const errStr =
     typeof error === "string"
       ? error
@@ -1469,26 +1482,54 @@ export function detectOrcaConnectorFailure({ command, isError, exitCode, error, 
         : "";
 
   const cleanOutput = output.replace(/\u001b\[[0-9;]*m/g, "");
+  const cleanStderr = stderrRaw.replace(/\u001b\[[0-9;]*m/g, "");
   const numericExit = typeof exitCode === "number" && Number.isFinite(exitCode) ? exitCode : undefined;
 
   if (isError === true || error === true || errStr.trim().length > 0) {
-    const detail = sanitizeTextForLog(errStr || cleanOutput || "command failed", 110);
+    const detail = sanitizeTextForLog(errStr || cleanStderr || cleanOutput || "command failed", 110);
     return sanitizeTextForLog(`${cmd.summary}: ${detail}`, 150);
   }
   if (numericExit !== undefined && numericExit !== 0) {
-    const detail = sanitizeTextForLog(cleanOutput || `exit code ${numericExit}`, 110);
+    const detail = sanitizeTextForLog(cleanStderr || cleanOutput || `exit code ${numericExit}`, 110);
     return sanitizeTextForLog(`${cmd.summary} (exit ${numericExit}): ${detail}`, 150);
   }
 
-  for (const pattern of GC_CONNECTOR_ERROR_PATTERNS) {
-    const matched = pattern.exec(cleanOutput);
-    if (matched?.[0]) {
-      const snippet = sanitizeTextForLog(matched[0], 110);
-      return sanitizeTextForLog(`${cmd.summary}: ${snippet}`, 150);
+  for (const text of [cleanStderr, cleanOutput]) {
+    if (!text) continue;
+    for (const pattern of GC_STRUCTURED_CLI_ERROR_PATTERNS) {
+      const matched = pattern.exec(text);
+      if (matched?.[0]) {
+        const snippet = sanitizeTextForLog(matched[0], 110);
+        return sanitizeTextForLog(`${cmd.summary}: ${snippet}`, 150);
+      }
     }
   }
+
+  if (cleanStderr.trim().length > 0) {
+    for (const pattern of GC_UNBOUNDED_EXIT_CONNECTOR_ERROR_PATTERNS) {
+      const matched = pattern.exec(cleanStderr);
+      if (matched?.[0]) {
+        const snippet = sanitizeTextForLog(matched[0], 110);
+        return sanitizeTextForLog(`${cmd.summary}: ${snippet}`, 150);
+      }
+    }
+  }
+
+  if (numericExit === undefined) {
+    for (const pattern of GC_UNBOUNDED_EXIT_CONNECTOR_ERROR_PATTERNS) {
+      const matched = pattern.exec(cleanOutput);
+      if (matched?.[0]) {
+        const snippet = sanitizeTextForLog(matched[0], 110);
+        return sanitizeTextForLog(`${cmd.summary}: ${snippet}`, 150);
+      }
+    }
+  }
+
   return null;
 }
+
+const GC_SHEET_CONTEXT_RE =
+  /(?:(?<![\p{L}\d_])(?:google\s*sheets?|spreadsheets?|sheets?|cells?|data\s*validation|conditional\s+format(?:ting)?|connector|fallback|antifan|orca\s+sheets|b[aả]ng\s*t[ií]nh|(?:trong|tr[eê]n|cho|c[uủ]a|m[aà]u|g[oộ]p|[dđ][iị]nh\s*d[aạ]ng)\s+[oô]|[oô]\s+[A-Za-z]{1,3}\d+)(?![\p{L}\d_]))/iu;
 
 const GC_FALLBACK_REASON_PATTERNS = [
   {
@@ -1508,12 +1549,17 @@ const GC_FALLBACK_REASON_PATTERNS = [
     re: /(?:(?:[aả]nh|h[iì]nh(?:\s*[aả]nh)?|image)\s+(?:trong\s+[oô]|in[-\s]*cell|embedded\s+in\s+cell)|in[-\s]*cell\s+image)/i,
   },
   {
-    label: "sheet_formatting_ui",
-    re: /(?:[dđ][iị]nh\s*d[aạ]ng\s+(?:[oô]|m[aà]u|cell|b[aả]ng|ui|sheet)|t[oô]\s*m[aà]u|m[aà]u\s*n[eề]n|background\s*color|cell\s*(?:color|format(?:ting)?)|conditional\s+format(?:ting)?|g[oộ]p\s*[oô]|merge\s*cells?|dropdown|data\s*validation|x[aá]c\s*th[uự]c\s*d[uữ]\s*li[eệ]u|(?:ch[eè]n|xo[aá]|x[oó]a|th[eê]m|insert|delete)\s+(?:d[oò]ng|h[aà]ng|c[oộ]t|rows?|columns?))/i,
+    label: "sheet_formatting_strict",
+    re: /(?:[dđ][iị]nh\s*d[aạ]ng\s+(?:[oô]|cell|b[aả]ng\s*t[ií]nh|sheet)(?![\p{L}\d_])|\bcell\s*(?:color|format(?:ting)?|background|merge)\b|\bconditional\s+format(?:ting)?\b|\bdata\s*validation\b|(?<![\p{L}\d_])g[oộ]p\s*[oô](?![\p{L}\d_])|\bmerge\s*cells?\b)/iu,
+  },
+  {
+    label: "sheet_formatting_contextual",
+    requireSheetContext: true,
+    re: /(?:t[oô]\s*m[aà]u|m[aà]u\s*n[eề]n|background\s*color|\bdropdown\b|x[aá]c\s*th[uự]c\s*d[uữ]\s*li[eệ]u|[dđ][iị]nh\s*d[aạ]ng\s+(?:m[aà]u|b[aả]ng|ui)|(?:ch[eè]n|xo[aá]|x[oó]a|th[eê]m|insert|delete)\s+(?:d[oò]ng|h[aà]ng|c[oộ]t|rows?|columns?))/iu,
   },
   {
     label: "slides_or_forms",
-    re: /(?:(?:c[aầ]n|ph[aả]i|d[uù]ng|m[oở]|s[uử]a|ghi|[dđ][oọ]c|x[uử]\s*l[yý]|fallback|connector\s+kh[oô]ng\s+h[oỗ]\s*tr[oợ])[^\r\n]{0,40}\b(?:google\s+)?(?:slides?|forms?)\b|\b(?:google\s+)?(?:slides?|forms?)\b[^\r\n]{0,40}(?:kh[oô]ng\s+h[oỗ]\s*tr[oợ]|qua\s+antifan|fallback|connector))/i,
+    re: /(?:\bgoogle\s+(?:slides?|forms?|presentations?)\b|\b(?:slides?|forms?)\b[^\r\n]{0,50}\b(?:google\s*connector|connector|fallback|antifan|presentations?)\b|\b(?:google\s*connector|connector|fallback|antifan|presentations?)\b[^\r\n]{0,50}\b(?:slides?|forms?)\b)/i,
   },
   {
     label: "large_file",
@@ -1534,7 +1580,12 @@ export function detectExplicitFallbackReason(text) {
   const cleaned = gcStripNudgeEchoLines(text);
   if (!cleaned.trim()) return null;
 
-  for (const { label, re } of GC_FALLBACK_REASON_PATTERNS) {
+  let hasSheetContext = null;
+  for (const { label, re, requireSheetContext } of GC_FALLBACK_REASON_PATTERNS) {
+    if (requireSheetContext) {
+      hasSheetContext ??= GC_SHEET_CONTEXT_RE.test(cleaned);
+      if (!hasSheetContext) continue;
+    }
     const m = re.exec(cleaned);
     if (!m) continue;
     const rawSnippet = label === "explicit" && m[1] ? m[1] : m[0];
@@ -1554,18 +1605,73 @@ const GC_EXPLICIT_REASON_KEYS = [
   "justification",
 ];
 
-function gcCommentLinesOnly(text) {
-  const lines = [];
-  for (const line of text.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith("//") || trimmed.startsWith("#") || trimmed.startsWith("/*")) {
-      lines.push(trimmed);
-    } else {
-      const idx = trimmed.indexOf("//");
-      if (idx >= 0) lines.push(trimmed.slice(idx));
+function gcIsCommentBoundary(prev) {
+  return prev === "" || prev === "\n" || prev === "\r" || prev === " " || prev === "\t";
+}
+
+function gcCommentLinesOnly(text, mode) {
+  const comments = [];
+  let quote = null;
+  const len = text.length;
+
+  for (let i = 0; i < len; i += 1) {
+    const ch = text.charAt(i);
+    if (quote !== null) {
+      if (ch === "\\" && quote !== "'") {
+        i += 1;
+        continue;
+      }
+      if (mode === "bash" && quote === '"' && ch === "`") {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+      } else if ((ch === "\n" || ch === "\r") && quote !== "`") {
+        quote = null;
+      }
+      continue;
+    }
+
+    if (mode === "bash" && ch === "\\") {
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"' || ch === "'" || (mode === "eval" && ch === "`")) {
+      quote = ch;
+      continue;
+    }
+
+    const prev = i > 0 ? text.charAt(i - 1) : "";
+    if (mode === "eval") {
+      if (ch === "/" && text.charAt(i + 1) === "/") {
+        if (prev !== ":" && gcIsCommentBoundary(prev)) {
+          let end = i + 2;
+          while (end < len && text.charAt(end) !== "\n" && text.charAt(end) !== "\r") end += 1;
+          comments.push(text.slice(i, end).trim());
+          i = end - 1;
+          continue;
+        }
+        i += 1;
+        continue;
+      }
+      if (ch === "/" && text.charAt(i + 1) === "*") {
+        const closeAt = text.indexOf("*/", i + 2);
+        const end = closeAt >= 0 ? closeAt + 2 : len;
+        comments.push(text.slice(i, end).trim());
+        i = end - 1;
+        continue;
+      }
+    } else if (ch === "#" && gcIsCommentBoundary(prev)) {
+      let end = i + 1;
+      while (end < len && text.charAt(end) !== "\n" && text.charAt(end) !== "\r") end += 1;
+      comments.push(text.slice(i, end).trim());
+      i = end - 1;
     }
   }
-  return lines.join("\n");
+
+  return comments.join("\n");
 }
 
 function gcExtractExplicitReasonFromCall({ input, eventContext, toolName } = {}) {
@@ -1590,11 +1696,11 @@ function gcExtractExplicitReasonFromCall({ input, eventContext, toolName } = {})
   }
   const tool = canonicalGoogleTool(toolName ?? "");
   if (tool === "eval" && typeof rec.code === "string") {
-    const hit = detectExplicitFallbackReason(gcCommentLinesOnly(rec.code));
+    const hit = detectExplicitFallbackReason(gcCommentLinesOnly(rec.code, "eval"));
     if (hit) return hit;
   }
   if (tool === "bash" && typeof rec.command === "string") {
-    const hit = detectExplicitFallbackReason(gcCommentLinesOnly(rec.command));
+    const hit = detectExplicitFallbackReason(gcCommentLinesOnly(rec.command, "bash"));
     if (hit) return hit;
   }
   return null;
@@ -1706,7 +1812,10 @@ function gcAppendLog(entry, env = process.env) {
       try {
         if (fstatSync(fd).size > GOOGLE_CONNECTOR_LOG_ROTATE_BYTES) {
           closeSync(fd);
-          renameSync(logPath, logPath.replace(/\.jsonl$/, ".1.jsonl"));
+          const rotatedPath = /\.jsonl$/i.test(logPath)
+            ? logPath.replace(/\.jsonl$/i, ".1.jsonl")
+            : `${logPath}.1`;
+          renameSync(logPath, rotatedPath);
         } else {
           closeSync(fd);
         }
@@ -1750,24 +1859,35 @@ function gcReasonFromTranscript(transcriptPath) {
           const typeLower = String(entry.type ?? entry.role ?? "").toLowerCase();
           if (typeLower === "tool_result" || typeLower === "toolresult" || typeLower === "tool") return false;
           if (entry.toolCallId || entry.toolResult) return false;
-          const candidates = [
-            entry.user_message,
-            entry.prompt,
-            entry.planner_response?.response,
-            entry.assistant_message,
-            entry.response,
-          ];
-          const msgRole = String(entry.message?.role ?? "").toLowerCase();
-          if ((msgRole === "user" || msgRole === "assistant") && typeof entry.message?.content === "string") {
-            candidates.push(entry.message.content);
+          const userTexts = [];
+          const assistantTexts = [];
+          if (typeof entry.user_message === "string") userTexts.push(entry.user_message);
+          if (typeof entry.prompt === "string") userTexts.push(entry.prompt);
+          if (typeof entry.planner_response?.response === "string") {
+            assistantTexts.push(entry.planner_response.response);
           }
-          for (const text of candidates) {
-            if (typeof text !== "string" || !text.trim()) continue;
+          if (typeof entry.assistant_message === "string") assistantTexts.push(entry.assistant_message);
+          if (typeof entry.response === "string") assistantTexts.push(entry.response);
+          const msgRole = String(entry.message?.role ?? "").toLowerCase();
+          if (typeof entry.message?.content === "string") {
+            if (msgRole === "user") userTexts.push(entry.message.content);
+            else if (msgRole === "assistant") assistantTexts.push(entry.message.content);
+          }
+          for (const text of assistantTexts) {
+            if (!text.trim()) continue;
             const hit = detectExplicitFallbackReason(text);
             if (hit) {
               found = hit;
               return true;
             }
+          }
+          for (const text of userTexts) {
+            if (!text.trim()) continue;
+            const hit = detectExplicitFallbackReason(text);
+            if (hit) {
+              found = hit;
+            }
+            return true;
           }
         } catch {
           // ignore malformed line
@@ -1811,15 +1931,39 @@ function gcExtractOutputText(hookInput) {
   return parts.join("\n");
 }
 
+function gcExtractPromptText(hookInput) {
+  if (typeof hookInput?.prompt === "string") return hookInput.prompt;
+  if (typeof hookInput?.user_prompt === "string") return hookInput.user_prompt;
+  if (typeof hookInput?.userPrompt === "string") return hookInput.userPrompt;
+  if (typeof hookInput?.message === "string") return hookInput.message;
+  return "";
+}
+
+function gcExtractStderrText(hookInput) {
+  const parts = [];
+  if (typeof hookInput?.stderr === "string" && hookInput.stderr.length > 0) parts.push(hookInput.stderr);
+  if (typeof hookInput?.output?.stderr === "string" && hookInput.output.stderr.length > 0) {
+    parts.push(hookInput.output.stderr);
+  }
+  if (typeof hookInput?.result?.stderr === "string" && hookInput.result.stderr.length > 0) {
+    parts.push(hookInput.result.stderr);
+  }
+  return parts.join("\n");
+}
+
 function gcRecordPromptReasonAgy(sessionId, hookInput, env = process.env) {
   try {
-    const prompt = typeof hookInput?.prompt === "string" ? hookInput.prompt : "";
+    const prompt = gcExtractPromptText(hookInput);
     if (!prompt.trim()) return;
     const reason = detectExplicitFallbackReason(prompt);
-    if (!reason) return;
     const state = gcLoadState(sessionId, env);
-    state.explicitReason = reason;
-    gcSaveState(sessionId, state, env);
+    if (reason) {
+      state.explicitReason = reason;
+      gcSaveState(sessionId, state, env);
+    } else if (state.explicitReason !== null) {
+      state.explicitReason = null;
+      gcSaveState(sessionId, state, env);
+    }
   } catch {
     // fail open
   }
@@ -1839,6 +1983,7 @@ function gcRecordPostToolOutcomeAgy(sessionId, hookInput, env = process.env) {
       exitCode: hookInput?.exitCode ?? hookInput?.code ?? hookInput?.status,
       error: hookInput?.error,
       outputText: gcExtractOutputText(hookInput),
+      stderrText: gcExtractStderrText(hookInput),
     });
     if (!failure) return;
 
@@ -1881,7 +2026,7 @@ export function evaluateGoogleConnectorGateAgy({
       eventContext,
       toolName: mapped?.toolName,
     });
-    if (!callExplicitReason && !state.explicitReason && !state.connectorFailed && state.nudgedCount === 0) {
+    if (!callExplicitReason && !state.explicitReason && !state.connectorFailed) {
       callExplicitReason = gcReasonFromTranscript(hookInput?.transcriptPath);
     }
 
@@ -1949,16 +2094,22 @@ async function main() {
   const eventName = String(input.hookEventName || fallbackEvent || "");
   globalThis.__ev = eventName;
 
-  if (!ACTIVITY_EVENTS.has(eventName)) {
-    emitAndExit("{}");
-    return;
-  }
-
   const terminalId = process.env.ANTIFAN_TERMINAL_SESSION_ID?.trim();
   const googleSessionId =
     typeof input.conversationId === "string" && input.conversationId.trim()
       ? input.conversationId.trim()
       : terminalId || "default";
+
+  if (eventName === "UserPromptSubmit") {
+    gcRecordPromptReasonAgy(googleSessionId, input);
+    emitAndExit("{}");
+    return;
+  }
+
+  if (!ACTIVITY_EVENTS.has(eventName)) {
+    emitAndExit("{}");
+    return;
+  }
 
   if (eventName === "PreInvocation") {
     gcRecordPromptReasonAgy(googleSessionId, input);

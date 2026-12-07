@@ -92,10 +92,10 @@ const HOOKS = [
   },
   {
     id: "google-connector-gate",
-    installName: "antifan-google-connector-gate",
+    installName: "antifan-z-google-connector-gate",
     phase: "pre",
     source: "src/omp-hooks/google-connector-gate.ts",
-    legacyNames: [],
+    legacyNames: ["antifan-google-connector-gate.js"],
   },
   {
     id: "spawn-ram-gate",

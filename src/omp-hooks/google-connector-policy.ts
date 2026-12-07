@@ -197,8 +197,12 @@ export function sanitizeTextForLog(raw: string, maxLen = 160): string {
   clean = clean
     .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED]")
     .replace(
-      /\b(access_token|refresh_token|id_token|token|secret|api[_-]?key|password|passwd|cookie|set-cookie|authorization|x-api-key)\s*([:=])\s*(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)/gi,
-      "$1$2[REDACTED]",
+      /\b(set-cookie|cookie)(["']?)\s*([:=])\s*(?:"[^"]*"|'[^']*'|[^\s,;}\]]+(?:\s*;\s*[^\s,;}\]]+)*)/gi,
+      "$1$2$3[REDACTED]",
+    )
+    .replace(
+      /\b(access_token|refresh_token|id_token|session[_-]?id|token|secret|api[_-]?key|password|passwd|authorization|x-api-key)(["']?)\s*([:=])\s*(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)/gi,
+      "$1$2$3[REDACTED]",
     )
     .replace(/\bANTIFAN_SECRET_[A-Z0-9_]*(?:\s*[:=]\s*\S+)?/g, "[REDACTED_SECRET]")
     .replace(
@@ -425,6 +429,54 @@ function bashTouchesAntiFanGoogle(command: string): GoogleConnectorTarget | null
   return null;
 }
 
+const LEADER_REGISTRY_FILE = "leader-terminals.json";
+const LEADER_SHEET_WRITER_TEXT_RE =
+  /(?<![a-z0-9])(?:anti[._]sheet[._]write[._]cell|anti[._]sheet[._]write[._]range)(?![a-z0-9])/i;
+
+/**
+ * Synchronous check against `<configDir>/leader-terminals.json` matching `leader-guard.ts`.
+ * Fails open (`false`) when terminal id, config dir, or registry is absent/unreadable.
+ */
+export function isLeaderTerminalSync(env: Env = process.env): boolean {
+  const terminalId = env.ANTIFAN_TERMINAL_SESSION_ID?.trim();
+  if (!terminalId) return false;
+  const dataRoot = env.ANTIFAN_DATA_ROOT?.trim();
+  const configDir = env.ANTIFAN_CONFIG_DIR?.trim() || (dataRoot ? path.join(dataRoot, "config") : "");
+  if (!configDir) return false;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(configDir, LEADER_REGISTRY_FILE), "utf8")) as {
+      leaders?: unknown;
+    } | null;
+    return Array.isArray(parsed?.leaders) && parsed.leaders.includes(terminalId);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True when a detected Google target is a sheet write (`write_cell` / `write_range`)
+ * so `leader-guard` keeps precedence with `REFUSED_LEADER_SHEET_WRITE`.
+ */
+export function isLeaderSheetWriteCall(
+  target: GoogleConnectorTarget,
+  toolName: string,
+  input?: Record<string, unknown>,
+): boolean {
+  if (target.tool === "anti.sheet.write_cell" || target.tool === "anti.sheet.write_range") {
+    return true;
+  }
+  const canonical = canonicalGoogleTool(toolName);
+  if (canonical === "eval") {
+    const code = typeof input?.code === "string" ? input.code : "";
+    return LEADER_SHEET_WRITER_TEXT_RE.test(code);
+  }
+  if (canonical === "bash") {
+    const command = typeof input?.command === "string" ? input.command : "";
+    return LEADER_SHEET_WRITER_TEXT_RE.test(command);
+  }
+  return false;
+}
+
 /**
  * Determine whether a tool call operates on Google via AntiFan.
  * Returns null for all non-Google targets (Feedback, Trello, YouTube Studio, GTM, Haravan/Sapo, etc.).
@@ -529,17 +581,25 @@ export function extractOrcaGoogleConnectorCommand(
   return extractOrcaCommandRecursive(command, 0);
 }
 
-const CONNECTOR_ERROR_PATTERNS: readonly RegExp[] = [
+const STRUCTURED_CLI_ERROR_PATTERNS: readonly RegExp[] = [
   /command exited with code\s+[1-9]\d*/i,
   /\bexit(?:ed)?\s*(?:with\s+)?code\s*[:=]?\s*[1-9]\d*\b/i,
   /No\s+(?:spreadsheet|document|file|folder|presentation)\b[^\n]{0,140}\bcan see\b/i,
-  /\b(?:not found|does not exist|no such file|http\s*40[134]|status\s*[:=]?\s*40[134]|\b403\b|\b404\b|\b401\b|forbidden|unauthorized)\b/i,
+  /"(?:ok|success)"\s*:\s*false\b/i,
+  /"error"\s*:\s*"[^"]+"/i,
+  /^(?:error|err|fatal|orca(?:\s+(?:sheets|docs|drive))?)\s*(?:\[\w+\]|\(?\d{3}\)?)?\s*:\s*[^\n]*(?:permission|forbidden|unauthorized|not found|access denied|quota|rate limit|too large|exceeds|cannot see|unavailable|not connected|failed|unable to|does not exist|no such file|\b40[134]\b)/im,
+  /^(?:error|http|status)\s*[:=]?\s*40[134]\b[^\n]*/im,
+  /^google\s+connector\b[^\n]{0,80}\b(?:unavailable|not connected|error|failed|not configured)\b/im,
+];
+
+const UNBOUNDED_EXIT_CONNECTOR_ERROR_PATTERNS: readonly RegExp[] = [
+  /\b(?:http|status|error|code)\s*[:=]?\s*40[134]\b/i,
   /\b(?:permission\s*(?:denied|error|required)|does not have permission|insufficient permissions?|access\s+denied)\b/i,
   /\b(?:unable to|failed to|cannot|can't|couldn't)\s+(?:find|open|read|write|access|fetch|download|upload)\b/i,
   /\b(?:quota exceeded|rate limit|file too large|exceeds\s+(?:size|limit|max)|too large for connector)\b/i,
   /google\s+connector[^\n]{0,60}\b(?:unavailable|not connected|error|failed)\b/i,
-  /"(?:ok|success)"\s*:\s*false\b/i,
-  /"error"\s*:\s*"[^"]+"/i,
+  /^(?:error|err|fatal|forbidden|unauthorized)\s*[:\-]/im,
+  /\b(?:(?:spreadsheet|sheet|document|doc|file|folder|drive|resource)\s+not\s+found|does not exist|no such file)\b/i,
 ];
 
 /**
@@ -552,11 +612,13 @@ export function detectOrcaConnectorFailure(params: {
   exitCode?: unknown;
   error?: unknown;
   outputText?: string;
+  stderrText?: string;
 }): string | null {
   const cmd = extractOrcaGoogleConnectorCommand(params.command);
   if (!cmd) return null;
 
   const output = typeof params.outputText === "string" ? params.outputText : "";
+  const stderrRaw = typeof params.stderrText === "string" ? params.stderrText : "";
   const errStr =
     typeof params.error === "string"
       ? params.error
@@ -565,31 +627,63 @@ export function detectOrcaConnectorFailure(params: {
         : "";
 
   const cleanOutput = output.replace(/\u001b\[[0-9;]*m/g, "");
+  const cleanStderr = stderrRaw.replace(/\u001b\[[0-9;]*m/g, "");
   const numericExit =
     typeof params.exitCode === "number" && Number.isFinite(params.exitCode)
       ? params.exitCode
       : undefined;
 
   if (params.isError === true || params.error === true || errStr.trim().length > 0) {
-    const detail = sanitizeTextForLog(errStr || cleanOutput || "command failed", 110);
+    const detail = sanitizeTextForLog(errStr || cleanStderr || cleanOutput || "command failed", 110);
     return sanitizeTextForLog(`${cmd.summary}: ${detail}`, 150);
   }
   if (numericExit !== undefined && numericExit !== 0) {
-    const detail = sanitizeTextForLog(cleanOutput || `exit code ${numericExit}`, 110);
+    const detail = sanitizeTextForLog(cleanStderr || cleanOutput || `exit code ${numericExit}`, 110);
     return sanitizeTextForLog(`${cmd.summary} (exit ${numericExit}): ${detail}`, 150);
   }
 
-  for (const pattern of CONNECTOR_ERROR_PATTERNS) {
-    const matched = pattern.exec(cleanOutput);
-    if (matched?.[0]) {
-      const snippet = sanitizeTextForLog(matched[0], 110);
-      return sanitizeTextForLog(`${cmd.summary}: ${snippet}`, 150);
+  for (const text of [cleanStderr, cleanOutput]) {
+    if (!text) continue;
+    for (const pattern of STRUCTURED_CLI_ERROR_PATTERNS) {
+      const matched = pattern.exec(text);
+      if (matched?.[0]) {
+        const snippet = sanitizeTextForLog(matched[0], 110);
+        return sanitizeTextForLog(`${cmd.summary}: ${snippet}`, 150);
+      }
     }
   }
+
+  if (cleanStderr.trim().length > 0) {
+    for (const pattern of UNBOUNDED_EXIT_CONNECTOR_ERROR_PATTERNS) {
+      const matched = pattern.exec(cleanStderr);
+      if (matched?.[0]) {
+        const snippet = sanitizeTextForLog(matched[0], 110);
+        return sanitizeTextForLog(`${cmd.summary}: ${snippet}`, 150);
+      }
+    }
+  }
+
+  if (numericExit === undefined) {
+    for (const pattern of UNBOUNDED_EXIT_CONNECTOR_ERROR_PATTERNS) {
+      const matched = pattern.exec(cleanOutput);
+      if (matched?.[0]) {
+        const snippet = sanitizeTextForLog(matched[0], 110);
+        return sanitizeTextForLog(`${cmd.summary}: ${snippet}`, 150);
+      }
+    }
+  }
+
   return null;
 }
 
-const FALLBACK_REASON_PATTERNS: ReadonlyArray<{ label: string; re: RegExp }> = [
+const SHEET_CONTEXT_RE =
+  /(?:(?<![\p{L}\d_])(?:google\s*sheets?|spreadsheets?|sheets?|cells?|data\s*validation|conditional\s+format(?:ting)?|connector|fallback|antifan|orca\s+sheets|b[aả]ng\s*t[ií]nh|(?:trong|tr[eê]n|cho|c[uủ]a|m[aà]u|g[oộ]p|[dđ][iị]nh\s*d[aạ]ng)\s+[oô]|[oô]\s+[A-Za-z]{1,3}\d+)(?![\p{L}\d_]))/iu;
+
+const FALLBACK_REASON_PATTERNS: ReadonlyArray<{
+  label: string;
+  re: RegExp;
+  requireSheetContext?: boolean;
+}> = [
   {
     label: "explicit",
     re: /(?:l[yý]\s*do\s*fallback|fallback\s*(?:reason|qua\s*antifan|antifan)|d[uù]ng\s*antifan\s*v[iì]|use\s+antifan\s+because)\s*[:\-–]?\s*([^\r\n]{4,160})/i,
@@ -607,12 +701,17 @@ const FALLBACK_REASON_PATTERNS: ReadonlyArray<{ label: string; re: RegExp }> = [
     re: /(?:(?:[aả]nh|h[iì]nh(?:\s*[aả]nh)?|image)\s+(?:trong\s+[oô]|in[-\s]*cell|embedded\s+in\s+cell)|in[-\s]*cell\s+image)/i,
   },
   {
-    label: "sheet_formatting_ui",
-    re: /(?:[dđ][iị]nh\s*d[aạ]ng\s+(?:[oô]|m[aà]u|cell|b[aả]ng|ui|sheet)|t[oô]\s*m[aà]u|m[aà]u\s*n[eề]n|background\s*color|cell\s*(?:color|format(?:ting)?)|conditional\s+format(?:ting)?|g[oộ]p\s*[oô]|merge\s*cells?|dropdown|data\s*validation|x[aá]c\s*th[uự]c\s*d[uữ]\s*li[eệ]u|(?:ch[eè]n|xo[aá]|x[oó]a|th[eê]m|insert|delete)\s+(?:d[oò]ng|h[aà]ng|c[oộ]t|rows?|columns?))/i,
+    label: "sheet_formatting_strict",
+    re: /(?:[dđ][iị]nh\s*d[aạ]ng\s+(?:[oô]|cell|b[aả]ng\s*t[ií]nh|sheet)(?![\p{L}\d_])|\bcell\s*(?:color|format(?:ting)?|background|merge)\b|\bconditional\s+format(?:ting)?\b|\bdata\s*validation\b|(?<![\p{L}\d_])g[oộ]p\s*[oô](?![\p{L}\d_])|\bmerge\s*cells?\b)/iu,
+  },
+  {
+    label: "sheet_formatting_contextual",
+    requireSheetContext: true,
+    re: /(?:t[oô]\s*m[aà]u|m[aà]u\s*n[eề]n|background\s*color|\bdropdown\b|x[aá]c\s*th[uự]c\s*d[uữ]\s*li[eệ]u|[dđ][iị]nh\s*d[aạ]ng\s+(?:m[aà]u|b[aả]ng|ui)|(?:ch[eè]n|xo[aá]|x[oó]a|th[eê]m|insert|delete)\s+(?:d[oò]ng|h[aà]ng|c[oộ]t|rows?|columns?))/iu,
   },
   {
     label: "slides_or_forms",
-    re: /(?:(?:c[aầ]n|ph[aả]i|d[uù]ng|m[oở]|s[uử]a|ghi|[dđ][oọ]c|x[uử]\s*l[yý]|fallback|connector\s+kh[oô]ng\s+h[oỗ]\s*tr[oợ])[^\r\n]{0,40}\b(?:google\s+)?(?:slides?|forms?)\b|\b(?:google\s+)?(?:slides?|forms?)\b[^\r\n]{0,40}(?:kh[oô]ng\s+h[oỗ]\s*tr[oợ]|qua\s+antifan|fallback|connector))/i,
+    re: /(?:\bgoogle\s+(?:slides?|forms?|presentations?)\b|\b(?:slides?|forms?)\b[^\r\n]{0,50}\b(?:google\s*connector|connector|fallback|antifan|presentations?)\b|\b(?:google\s*connector|connector|fallback|antifan|presentations?)\b[^\r\n]{0,50}\b(?:slides?|forms?)\b)/i,
   },
   {
     label: "large_file",
@@ -637,7 +736,12 @@ export function detectExplicitFallbackReason(text: string): string | null {
   const cleaned = stripNudgeEchoLines(text);
   if (!cleaned.trim()) return null;
 
-  for (const { label, re } of FALLBACK_REASON_PATTERNS) {
+  let hasSheetContext: boolean | null = null;
+  for (const { label, re, requireSheetContext } of FALLBACK_REASON_PATTERNS) {
+    if (requireSheetContext) {
+      hasSheetContext ??= SHEET_CONTEXT_RE.test(cleaned);
+      if (!hasSheetContext) continue;
+    }
     const m = re.exec(cleaned);
     if (!m) continue;
     const rawSnippet = label === "explicit" && m[1] ? m[1] : m[0];
@@ -657,18 +761,73 @@ const EXPLICIT_REASON_KEYS = [
   "justification",
 ] as const;
 
-function commentLinesOnly(text: string): string {
-  const lines: string[] = [];
-  for (const line of text.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith("//") || trimmed.startsWith("#") || trimmed.startsWith("/*")) {
-      lines.push(trimmed);
-    } else {
-      const idx = trimmed.indexOf("//");
-      if (idx >= 0) lines.push(trimmed.slice(idx));
+function isCommentBoundary(prev: string): boolean {
+  return prev === "" || prev === "\n" || prev === "\r" || prev === " " || prev === "\t";
+}
+
+function commentLinesOnly(text: string, mode: "eval" | "bash"): string {
+  const comments: string[] = [];
+  let quote: '"' | "'" | "`" | null = null;
+  const len = text.length;
+
+  for (let i = 0; i < len; i += 1) {
+    const ch = text.charAt(i);
+    if (quote !== null) {
+      if (ch === "\\" && quote !== "'") {
+        i += 1;
+        continue;
+      }
+      if (mode === "bash" && quote === '"' && ch === "`") {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+      } else if ((ch === "\n" || ch === "\r") && quote !== "`") {
+        quote = null;
+      }
+      continue;
+    }
+
+    if (mode === "bash" && ch === "\\") {
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"' || ch === "'" || (mode === "eval" && ch === "`")) {
+      quote = ch as '"' | "'" | "`";
+      continue;
+    }
+
+    const prev = i > 0 ? text.charAt(i - 1) : "";
+    if (mode === "eval") {
+      if (ch === "/" && text.charAt(i + 1) === "/") {
+        if (prev !== ":" && isCommentBoundary(prev)) {
+          let end = i + 2;
+          while (end < len && text.charAt(end) !== "\n" && text.charAt(end) !== "\r") end += 1;
+          comments.push(text.slice(i, end).trim());
+          i = end - 1;
+          continue;
+        }
+        i += 1;
+        continue;
+      }
+      if (ch === "/" && text.charAt(i + 1) === "*") {
+        const closeAt = text.indexOf("*/", i + 2);
+        const end = closeAt >= 0 ? closeAt + 2 : len;
+        comments.push(text.slice(i, end).trim());
+        i = end - 1;
+        continue;
+      }
+    } else if (ch === "#" && isCommentBoundary(prev)) {
+      let end = i + 1;
+      while (end < len && text.charAt(end) !== "\n" && text.charAt(end) !== "\r") end += 1;
+      comments.push(text.slice(i, end).trim());
+      i = end - 1;
     }
   }
-  return lines.join("\n");
+
+  return comments.join("\n");
 }
 
 /**
@@ -705,11 +864,11 @@ export function extractExplicitReasonFromCall(params: {
 
   const tool = canonicalGoogleTool(params.toolName ?? "");
   if (tool === "eval" && typeof input.code === "string") {
-    const hit = detectExplicitFallbackReason(commentLinesOnly(input.code));
+    const hit = detectExplicitFallbackReason(commentLinesOnly(input.code, "eval"));
     if (hit) return hit;
   }
   if (tool === "bash" && typeof input.command === "string") {
-    const hit = detectExplicitFallbackReason(commentLinesOnly(input.command));
+    const hit = detectExplicitFallbackReason(commentLinesOnly(input.command, "bash"));
     if (hit) return hit;
   }
 
@@ -838,7 +997,10 @@ export function appendGoogleConnectorLog(
     try {
       const st = fs.statSync(logPath);
       if (st.size > LOG_ROTATE_BYTES) {
-        fs.renameSync(logPath, logPath.replace(/\.jsonl$/, ".1.jsonl"));
+        const rotatedPath = /\.jsonl$/i.test(logPath)
+          ? logPath.replace(/\.jsonl$/i, ".1.jsonl")
+          : `${logPath}.1`;
+        fs.renameSync(logPath, rotatedPath);
       }
     } catch {
       // file does not exist or cannot rotate: keep appending

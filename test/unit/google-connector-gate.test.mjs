@@ -39,6 +39,8 @@ const ENV_KEYS = [
   "ANTIFAN_GOOGLE_CONNECTOR_STATE_DIR",
   "ANTIFAN_TERMINAL_SESSION_ID",
   "ANTIFAN_OMP_SESSION_ID",
+  "LEADER_RUNS_DIR",
+  "PI_CODING_AGENT_DIR",
 ];
 const SAVED_ENV = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
 
@@ -231,7 +233,7 @@ describe("Group 2: failed orca sheets/docs/drive call unlocks session and writes
   const failureCases = [
     ["No spreadsheet can see", "orca sheets read 1abc --range A1:B5", "Error: No spreadsheet '1abc' that connector can see", false, 0],
     ["403 permission", "orca docs read doc-id-1", "Error 403: insufficient permission to read doc", false, 0],
-    ["404 not found", "orca drive read file-id-9", "404 Not Found: file-id-9", false, 0],
+    ["HTTP 404 without exitCode", "orca drive read file-id-9", "HTTP 404 Not Found: file-id-9", false, undefined],
     ["non-zero exit code", "orca sheets write 1abc --cell B2 --value ok", "unexpected error", false, 1],
     ["isError true", "orca sheets read 1abc", "connector error", true, undefined],
   ];
@@ -280,7 +282,7 @@ describe("Group 2: failed orca sheets/docs/drive call unlocks session and writes
     assert.equal(logs[0].allowKind, "connector_failed");
   });
 
-  test("successful orca sheets read does NOT unlock connector_failed", () => {
+  test("successful orca sheets read does NOT unlock connector_failed even if sheet rows contain 404/403/not found text (OMP & AGY)", () => {
     const hook = makeOmpHook();
     hook.result(
       "bash",
@@ -292,6 +294,53 @@ describe("Group 2: failed orca sheets/docs/drive call unlocks session and writes
     const res = hook.call("anti.sheet.extract", { row: 1 }, "s-ok");
     assert.equal(res?.block, true);
     assertNudgeText(res.reason);
+
+    // M2: Sheet cell text containing 404 / 403 / 401 / not found / permission with exitCode: 0 must NOT unlock
+    const feedbackRowsOutput = "Row 2 | Sửa trang 404 bị lệch mobile | 403 | 401 | not found | permission | Feedback";
+    hook.result(
+      "bash",
+      { command: "orca sheets read feedback-sheet-id --range A1:E50" },
+      feedbackRowsOutput,
+      { isError: false, exitCode: 0 },
+      "s-feedback-ok",
+    );
+    const afterReadOmp = hook.call("anti.sheet.write_cell", { cell: "D2", value: "OK" }, "s-feedback-ok");
+    assert.equal(afterReadOmp?.block, true);
+    assertNudgeText(afterReadOmp.reason);
+
+    // Undefined exitCode with bare 404/403 tokens in sheet row text must NOT trigger connectorFailed
+    hook.result(
+      "bash",
+      { command: "orca sheets read feedback-sheet-id --range A1:E50" },
+      "Row 2 | Sửa trang 404 bị lệch mobile | 403",
+      { isError: false, exitCode: undefined },
+      "s-feedback-undef",
+    );
+    const afterUndefOmp = hook.call("anti.sheet.write_cell", { cell: "D2", value: "OK" }, "s-feedback-undef");
+    assert.equal(afterUndefOmp?.block, true);
+    assertNudgeText(afterUndefOmp.reason);
+
+    // AGY PostToolUse with exitCode: 0 and 404/403/not found row text must NOT unlock
+    const agyOkConv = "agy-m2-feedback-ok";
+    const post = runAgyHook({
+      hookEventName: "PostToolUse",
+      conversationId: agyOkConv,
+      exitCode: 0,
+      isError: false,
+      toolCall: { name: "run_command", args: { CommandLine: "orca sheets read feedback-sheet-id --range A1:E50" } },
+      output: feedbackRowsOutput,
+    });
+    assert.deepEqual(post, {});
+    const pre = runAgyHook({
+      hookEventName: "PreToolUse",
+      conversationId: agyOkConv,
+      toolCall: {
+        name: "call_mcp_tool",
+        args: { ServerName: "antifan", ToolName: "anti_sheet_write_cell", Arguments: { cell: "D2", value: "OK" } },
+      },
+    });
+    assert.equal(pre.decision, "deny");
+    assertNudgeText(pre.reason);
   });
 
   test("AGY PostToolUse failure (including input.error) unlocks PreToolUse and logs JSONL", () => {
@@ -332,7 +381,7 @@ describe("Group 3: explicit fallback reason, post_nudge, and redaction", () => {
   const reasonSamples = [
     ["in-cell image", "Cần đọc ảnh trong ô trên Sheet riêng tư"],
     ["formatting/color", "Cần định dạng ô và tô màu nền theo trạng thái"],
-    ["dropdown / row insert", "Thao tác dropdown và chèn dòng mới trong bảng"],
+    ["dropdown / row insert", "Thao tác dropdown và chèn dòng mới trong Google Sheet"],
     ["Slides", "Cần sửa nội dung trên Google Slides mà Connector không hỗ trợ"],
     ["file size >570KB", "Upload file lớn >570KB lên Drive nên fallback qua AntiFan"],
     ["file size >2.9MB", "Download tài liệu >2.9MB vượt giới hạn Connector"],
@@ -480,6 +529,323 @@ describe("Group 3: explicit fallback reason, post_nudge, and redaction", () => {
       assert.equal(rawLog.includes(leaked), false, `log must redact ${leaked}`);
     }
   });
+
+  test("S1: commentLinesOnly ignores // inside https:// URLs and parses bash inline # outside quotes", () => {
+    const urlOnly = "https://docs.google.com/spreadsheets/d/my-dropdown-sheet/edit";
+
+    // eval without comment -> nudged (must not treat https:// as // comment)
+    const hEval = makeOmpHook();
+    const rEval = hEval.call(
+      "eval",
+      { code: `await tool.anti_browser_navigate({ url: "${urlOnly}" })` },
+      "s-s1-eval",
+    );
+    assert.equal(rEval?.block, true);
+    assertNudgeText(rEval.reason);
+
+    // bash without comment -> nudged
+    const hBash = makeOmpHook();
+    const rBash = hBash.call(
+      "bash",
+      { command: `node scripts/antifan-agent.cjs invoke anti_browser_navigate --url ${urlOnly}` },
+      "s-s1-bash",
+    );
+    assert.equal(rBash?.block, true);
+    assertNudgeText(rBash.reason);
+
+    // AGY run_command without comment -> denied with GOOGLE_CONNECTOR_FIRST
+    const agyUrl = runAgyHook({
+      hookEventName: "PreToolUse",
+      conversationId: "agy-s1-url",
+      toolCall: {
+        name: "run_command",
+        args: { CommandLine: `node scripts/antifan-agent.cjs invoke anti_browser_navigate --url ${urlOnly}` },
+      },
+    });
+    assert.equal(agyUrl.decision, "deny");
+    assertNudgeText(agyUrl.reason);
+
+    // bash with # inside quotes -> still nudged
+    const hQuotedHash = makeOmpHook();
+    const rQuotedHash = hQuotedHash.call(
+      "bash",
+      { command: `node scripts/antifan-agent.cjs invoke anti_sheet_extract --args '{"note":"# ly do fallback: can anh trong o"}'` },
+      "s-s1-quoted",
+    );
+    assert.equal(rQuotedHash?.block, true);
+    assertNudgeText(rQuotedHash.reason);
+
+    // bash with real inline # comment outside quotes -> allowed with explicit_reason (OMP + AGY)
+    const hInline = makeOmpHook();
+    assert.equal(
+      hInline.call(
+        "bash",
+        { command: "node scripts/antifan-agent.cjs invoke anti_sheet_extract --args '{}' # ly do fallback: can anh trong o" },
+        "s-s1-inline",
+      ),
+      undefined,
+    );
+    const agyInline = runAgyHook({
+      hookEventName: "PreToolUse",
+      conversationId: "agy-s1-inline",
+      toolCall: {
+        name: "run_command",
+        args: { CommandLine: "node scripts/antifan-agent.cjs invoke anti_sheet_extract --args '{}' # ly do fallback: can anh trong o" },
+      },
+    });
+    assert.deepEqual(agyInline, { decision: "allow" });
+
+    const logs = readJsonlLog();
+    assert.equal(logs.length, 2);
+    assert.equal(logs[0].allowKind, "explicit_reason");
+    assert.equal(logs[1].allowKind, "explicit_reason");
+  });
+
+  test("S2: 7 theme prompts never false-unlock, sheet-context positive unlocks, and Turn 2 resets Turn 1 explicitReason", () => {
+    const negativeThemePrompts = [
+      "Sua dropdown",
+      "Sua form",
+      "Sua slide",
+      "mau nen",
+      "Them dong",
+      "background color",
+      "Xoa cot",
+    ];
+    for (const [idx, prompt] of negativeThemePrompts.entries()) {
+      const hook = makeOmpHook();
+      hook.beforeAgentStart(prompt, `s2-neg-${idx}`);
+      const res = hook.call("anti.sheet.extract", { row: 1 }, `s2-neg-${idx}`);
+      assert.equal(res?.block, true, `OMP must still nudge for theme prompt: ${prompt}`);
+      assertNudgeText(res.reason);
+
+      runAgyHook({ hookEventName: "PreInvocation", conversationId: `agy-s2-neg-${idx}`, prompt });
+      const agyOut = runAgyHook({
+        hookEventName: "PreToolUse",
+        conversationId: `agy-s2-neg-${idx}`,
+        toolCall: { name: "call_mcp_tool", args: { ServerName: "antifan", ToolName: "anti_sheet_extract", Arguments: { row: 1 } } },
+      });
+      assert.equal(agyOut.decision, "deny", `AGY must still deny for theme prompt: ${prompt}`);
+      assertNudgeText(agyOut.reason);
+    }
+
+    // Positive sheet-contextual prompt -> allows explicit_reason on both OMP and AGY
+    const posHook = makeOmpHook();
+    posHook.beforeAgentStart("Cần chỉnh dropdown data validation trong ô của Google Sheet", "s2-pos");
+    assert.equal(posHook.call("anti.sheet.extract", { row: 1 }, "s2-pos"), undefined);
+
+    runAgyHook({
+      hookEventName: "PreInvocation",
+      conversationId: "agy-s2-pos",
+      prompt: "Cần chỉnh dropdown data validation trong ô của Google Sheet",
+    });
+    const agyPos = runAgyHook({
+      hookEventName: "PreToolUse",
+      conversationId: "agy-s2-pos",
+      toolCall: { name: "call_mcp_tool", args: { ServerName: "antifan", ToolName: "anti_sheet_extract", Arguments: { row: 1 } } },
+    });
+    assert.deepEqual(agyPos, { decision: "allow" });
+
+    // OMP Turn 1 with reason -> Turn 2 plain prompt must reset explicitReason and NOT leak Turn 1 branch
+    const turnHook = makeOmpHook();
+    turnHook.beforeAgentStart("Cần đọc ảnh trong ô trên Google Sheet", "s2-turns");
+    turnHook.setBranch("s2-turns", [
+      { role: "user", content: "Cần đọc ảnh trong ô trên Google Sheet" },
+      { role: "assistant", content: "Đã xong" },
+    ]);
+    assert.equal(turnHook.call("anti.sheet.extract", { row: 1 }, "s2-turns"), undefined);
+
+    turnHook.beforeAgentStart("Đọc Google Sheet doanh thu dòng 12", "s2-turns");
+    turnHook.setBranch("s2-turns", [
+      { role: "user", content: "Cần đọc ảnh trong ô trên Google Sheet" },
+      { role: "assistant", content: "Đã xong" },
+      { role: "user", content: "Đọc Google Sheet doanh thu dòng 12" },
+    ]);
+    const ompTurn2 = turnHook.call("anti.sheet.extract", { row: 12 }, "s2-turns");
+    assert.equal(ompTurn2?.block, true);
+    assertNudgeText(ompTurn2.reason);
+
+    // AGY Turn 1 (PreInvocation) -> Turn 2 (UserPromptSubmit & PreInvocation) must reset explicitReason & stop at Turn 2 user transcript line
+    const agyTurnConv = "agy-s2-turns";
+    const transcriptPath = path.join(activeWorld.root, "turns-transcript.jsonl");
+    runAgyHook({
+      hookEventName: "PreInvocation",
+      conversationId: agyTurnConv,
+      prompt: "Sửa nội dung trên Google Slides giúp anh",
+    });
+    assert.deepEqual(
+      runAgyHook({
+        hookEventName: "PreToolUse",
+        conversationId: agyTurnConv,
+        toolCall: { name: "call_mcp_tool", args: { ServerName: "antifan", ToolName: "anti_sheet_extract", Arguments: { row: 1 } } },
+      }),
+      { decision: "allow" },
+    );
+
+    fs.writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({ user_message: "Sửa nội dung trên Google Slides giúp anh" }),
+        JSON.stringify({ assistant_message: "Đã xong" }),
+        JSON.stringify({ user_message: "Đọc Google Sheet doanh thu dòng 12" }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const submitRes = runAgyHook({
+      hookEventName: "UserPromptSubmit",
+      conversationId: agyTurnConv,
+      prompt: "Đọc Google Sheet doanh thu dòng 12",
+    });
+    assert.deepEqual(submitRes, {});
+    const agyTurn2 = runAgyHook({
+      hookEventName: "PreToolUse",
+      conversationId: agyTurnConv,
+      transcriptPath,
+      toolCall: { name: "call_mcp_tool", args: { ServerName: "antifan", ToolName: "anti_sheet_extract", Arguments: { row: 12 } } },
+    });
+    assert.equal(agyTurn2.decision, "deny");
+    assertNudgeText(agyTurn2.reason);
+
+    const logs = readJsonlLog();
+    assert.equal(logs.length, 4);
+    assert.ok(logs.every((e) => e.allowKind === "explicit_reason"));
+  });
+
+  test("S3: after first nudge, agent stating fallback reason records allowKind explicit_reason (not post_nudge)", () => {
+    // OMP: call 1 nudged -> agent explains in branch -> call 2 logs explicit_reason
+    const hook = makeOmpHook();
+    const sid = "omp-s3-after-nudge";
+    const first = hook.call("anti.sheet.extract", { row: 1 }, sid);
+    assert.equal(first?.block, true);
+    assertNudgeText(first.reason);
+
+    hook.setBranch(sid, [
+      { role: "assistant", content: first.reason },
+      { role: "assistant", content: "Cần đọc ảnh trong ô của Sheet riêng tư" },
+    ]);
+    assert.equal(hook.call("anti.sheet.extract", { row: 1 }, sid), undefined);
+
+    // AGY: call 1 denied -> agent explains in transcript -> call 2 logs explicit_reason
+    const convId = "agy-s3-after-nudge";
+    const denyOut = runAgyHook({
+      hookEventName: "PreToolUse",
+      conversationId: convId,
+      toolCall: { name: "call_mcp_tool", args: { ServerName: "antifan", ToolName: "anti_sheet_extract", Arguments: { row: 1 } } },
+    });
+    assert.equal(denyOut.decision, "deny");
+
+    const transcriptPath = path.join(activeWorld.root, "s3-transcript.jsonl");
+    fs.writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({ assistant_message: denyOut.reason }),
+        JSON.stringify({ assistant_message: "Cần đọc ảnh trong ô của Sheet riêng tư" }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const allowOut = runAgyHook({
+      hookEventName: "PreToolUse",
+      conversationId: convId,
+      transcriptPath,
+      toolCall: { name: "call_mcp_tool", args: { ServerName: "antifan", ToolName: "anti_sheet_extract", Arguments: { row: 1 } } },
+    });
+    assert.deepEqual(allowOut, { decision: "allow" });
+
+    const logs = readJsonlLog();
+    assert.equal(logs.length, 2);
+    assert.equal(logs[0].runtime, "omp");
+    assert.equal(logs[0].allowKind, "explicit_reason");
+    assert.equal(logs[1].runtime, "agy");
+    assert.equal(logs[1].allowKind, "explicit_reason");
+  });
+
+  test("N1: multi-pair Cookie / Set-Cookie headers and session_id are completely redacted in OMP & AGY", () => {
+    const cookieHeader = "Lý do fallback: cookie: a=1; session_id=SECRET_COOKIE_VAL; theme=dark";
+    const setCookieHeader = "Lý do fallback: set-cookie: sid=SECRET_SET_COOKIE; Path=/; HttpOnly";
+    const standaloneSid = "Lý do fallback: session_id=SECRET_SID_999";
+
+    for (const [label, fn] of [
+      ["OMP sanitizeTextForLog", ompPolicy.sanitizeTextForLog],
+      ["AGY sanitizeTextForLog", agyHook.sanitizeTextForLog],
+    ]) {
+      const redactedCookie = fn(cookieHeader, 200);
+      assert.equal(redactedCookie.includes("SECRET_COOKIE_VAL"), false, `${label} cookie`);
+      assert.equal(redactedCookie.includes("theme=dark"), false, `${label} trailing cookie pair`);
+
+      const redactedSetCookie = fn(setCookieHeader, 200);
+      assert.equal(redactedSetCookie.includes("SECRET_SET_COOKIE"), false, `${label} set-cookie`);
+
+      const redactedSid = fn(standaloneSid, 200);
+      assert.equal(redactedSid.includes("SECRET_SID_999"), false, `${label} session_id`);
+    }
+
+    // End-to-end log verification on both OMP and AGY
+    const hook = makeOmpHook();
+    hook.beforeAgentStart(cookieHeader, "s-n1-cookie");
+    assert.equal(hook.call("anti.sheet.extract", { row: 1 }, "s-n1-cookie"), undefined);
+
+    runAgyHook({
+      hookEventName: "PreInvocation",
+      conversationId: "agy-n1-cookie",
+      prompt: cookieHeader,
+    });
+    assert.deepEqual(
+      runAgyHook({
+        hookEventName: "PreToolUse",
+        conversationId: "agy-n1-cookie",
+        toolCall: { name: "call_mcp_tool", args: { ServerName: "antifan", ToolName: "anti_sheet_extract", Arguments: { row: 1 } } },
+      }),
+      { decision: "allow" },
+    );
+
+    const rawLog = fs.readFileSync(activeWorld.logPath, "utf8");
+    assert.equal(rawLog.includes("SECRET_COOKIE_VAL"), false);
+    assert.equal(rawLog.includes("theme=dark"), false);
+  });
+
+  test("N2: log rotation fallback uses <logPath>.1 when custom log path has no .jsonl extension (OMP & AGY)", () => {
+    const bigPayload = "x".repeat(5 * 1024 * 1024 + 128) + "\n";
+
+    // OMP direct appendGoogleConnectorLog
+    const customOmpLog = path.join(activeWorld.root, "custom-omp-fallback.log");
+    fs.writeFileSync(customOmpLog, bigPayload, "utf8");
+    const ok = ompPolicy.appendGoogleConnectorLog(
+      {
+        timestamp: "2026-12-07T00:00:00.000Z",
+        sessionId: "s-n2-omp",
+        runtime: "omp",
+        tool: "anti.sheet.extract",
+        url: null,
+        allowKind: "explicit_reason",
+        reason: "Cần đọc ảnh trong ô",
+      },
+      { ...process.env, ANTIFAN_GOOGLE_CONNECTOR_LOG_PATH: customOmpLog },
+    );
+    assert.equal(ok, true);
+    assert.ok(fs.existsSync(`${customOmpLog}.1`), "OMP must rotate custom non-.jsonl path to <logPath>.1");
+    assert.ok(fs.statSync(`${customOmpLog}.1`).size > 5 * 1024 * 1024);
+    const ompCurrentLines = fs.readFileSync(customOmpLog, "utf8").trim().split(/\r?\n/);
+    assert.equal(ompCurrentLines.length, 1);
+    assert.equal(JSON.parse(ompCurrentLines[0]).sessionId, "s-n2-omp");
+
+    // AGY hook subprocess rotation
+    const customAgyLog = path.join(activeWorld.root, "custom-agy-fallback.txt");
+    fs.writeFileSync(customAgyLog, bigPayload, "utf8");
+    const agyRes = runAgyHook(
+      {
+        hookEventName: "PreToolUse",
+        conversationId: "agy-n2-rot",
+        fallbackReason: "Cần đọc ảnh trong ô",
+        toolCall: { name: "call_mcp_tool", args: { ServerName: "antifan", ToolName: "anti_sheet_extract", Arguments: { row: 1 } } },
+      },
+      { ANTIFAN_GOOGLE_CONNECTOR_LOG_PATH: customAgyLog },
+    );
+    assert.deepEqual(agyRes, { decision: "allow" });
+    assert.ok(fs.existsSync(`${customAgyLog}.1`), "AGY must rotate custom non-.jsonl path to <logPath>.1");
+    assert.ok(fs.statSync(`${customAgyLog}.1`).size > 5 * 1024 * 1024);
+    const agyCurrentLines = fs.readFileSync(customAgyLog, "utf8").trim().split(/\r?\n/);
+    assert.equal(agyCurrentLines.length, 1);
+    assert.equal(JSON.parse(agyCurrentLines[0]).sessionId, "agy-n2-rot");
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -599,6 +965,105 @@ describe("Group 4: out-of-scope targets, fail-open, leader precedence, parity, a
     );
     assert.equal(out.decision, "deny");
     assert.match(out.reason, /REFUSED_LEADER_SHEET_WRITE/);
+  });
+
+  test("M1 (unit): Leader terminal skips google-connector-gate on sheet writers but still nudges on sheet extract", () => {
+    fs.writeFileSync(
+      path.join(activeWorld.configDir, "leader-terminals.json"),
+      JSON.stringify({ schema: 1, leaders: ["terminal-lead"], workers: {} }),
+      "utf8",
+    );
+    process.env.ANTIFAN_TERMINAL_SESSION_ID = "terminal-lead";
+    const hook = makeOmpHook();
+    assert.equal(hook.call("anti.sheet.write_cell", { cell: "B2", value: "X" }, "s-lead-unit"), undefined);
+    assert.equal(hook.call("anti.sheet.write_range", { cell: "A1", values: [["1"]] }, "s-lead-unit"), undefined);
+    assert.equal(
+      hook.call("eval", { code: "await tool.anti_sheet_write_cell({ cell: 'B2', value: 'X' })" }, "s-lead-unit"),
+      undefined,
+    );
+    // Read-only extract still gets nudged even on Leader terminal
+    const extractRes = hook.call("anti.sheet.extract", { row: 1 }, "s-lead-unit");
+    assert.equal(extractRes?.block, true);
+    assertNudgeText(extractRes.reason);
+    assert.equal(readJsonlLog().length, 0);
+  });
+
+  test("M1 (OMP integration): alphabetical hooks/pre/*.js chain keeps REFUSED_LEADER_SHEET_WRITE on calls 1 & 2 with 0 junk logs", async () => {
+    const agentDir = fs.mkdtempSync(path.join(TEMP, "omp-chain-"));
+    const installScript = path.join(REPO, "scripts", "install-omp-hooks.mjs");
+    const installed = spawnSync(process.execPath, [installScript, "--install"], {
+      encoding: "utf8",
+      env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
+    });
+    assert.equal(installed.status, 0, installed.stderr);
+
+    const preDir = path.join(agentDir, "hooks", "pre");
+    const preFiles = fs.readdirSync(preDir).filter((name) => name.endsWith(".js")).sort();
+    assert.ok(
+      preFiles.indexOf("antifan-leader-guard.js") < preFiles.indexOf("antifan-z-google-connector-gate.js"),
+      `Expected leader-guard before google-connector-gate in ${preFiles.join(", ")}`,
+    );
+
+    const runsDir = path.join(activeWorld.dataRoot, "runtime", "runs");
+    fs.mkdirSync(runsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(activeWorld.configDir, "leader-terminals.json"),
+      JSON.stringify({ schema: 1, leaders: ["terminal-lead"], workers: {} }),
+      "utf8",
+    );
+    process.env.ANTIFAN_TERMINAL_SESSION_ID = "terminal-lead";
+    process.env.LEADER_RUNS_DIR = runsDir;
+
+    const handlersByEvent = new Map();
+    const fakePi = {
+      on(eventName, handler) {
+        if (!handlersByEvent.has(eventName)) handlersByEvent.set(eventName, []);
+        handlersByEvent.get(eventName).push(handler);
+      },
+      logger: { info() {}, warn() {} },
+    };
+
+    for (const file of preFiles) {
+      const mod = await import(`${pathToFileURL(path.join(preDir, file)).href}?t=${Date.now()}`);
+      const factory = typeof mod === "function" ? mod : mod.default;
+      assert.equal(typeof factory, "function", `${file} must export factory`);
+      factory(fakePi);
+    }
+
+    const ctx = {
+      cwd: REPO,
+      hasUI: true,
+      sessionManager: {
+        getSessionId: () => "omp-chain-leader-1",
+        getBranch: () => [],
+      },
+    };
+
+    const runToolCallChain = async (toolName, input) => {
+      for (const handler of handlersByEvent.get("tool_call") ?? []) {
+        const out = await handler({ toolName, input }, ctx);
+        if (out?.block === true) return out;
+      }
+      return undefined;
+    };
+
+    try {
+      const first = await runToolCallChain("anti.sheet.write_cell", { cell: "B2", value: "X" });
+      assert.equal(first?.block, true);
+      assert.match(first.reason, /REFUSED_LEADER_SHEET_WRITE/);
+      assert.equal(first.reason.includes("GOOGLE_CONNECTOR_FIRST"), false);
+
+      const second = await runToolCallChain("anti.sheet.write_cell", { cell: "B2", value: "X" });
+      assert.equal(second?.block, true);
+      assert.match(second.reason, /REFUSED_LEADER_SHEET_WRITE/);
+      assert.equal(second.reason.includes("GOOGLE_CONNECTOR_FIRST"), false);
+
+      assert.equal(readJsonlLog().length, 0, "Leader sheet write must never write post_nudge junk log");
+    } finally {
+      for (const handler of handlersByEvent.get("session_shutdown") ?? []) {
+        await handler({}, ctx);
+      }
+    }
   });
 
   test("OMP and AGY target/command/reason classifiers agree across shared corpus", () => {
