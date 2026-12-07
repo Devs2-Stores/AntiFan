@@ -2162,6 +2162,7 @@ export class TabDevToolsHost {
   public isTrackerIsolationActive(tabId?: string, paneId?: SplitPaneId): boolean {
     const targetId = tabId || this.ctx.getActiveTabId();
     const target = this.ctx.getTabRecord(targetId);
+    if (target?.state.hibernated === true) return false;
     const wc = this.ctx.getTabWebContents(targetId, paneId || target?.focusedPane);
     if (!wc || wc.isDestroyed()) return false;
     return this.trackerIsolation.has(wc.id);
@@ -2396,7 +2397,9 @@ export class TabDevToolsHost {
     };
     const paneView = effectivePane === 'mobile' ? (target.mobileView || target.view) : target.view;
     const isActiveTarget = targetId === this.ctx.getActiveTabId();
-    if (!isActiveTarget && paneView && this.ctx.runWithAttachedTabView) {
+    const paneDetached = Boolean(paneView && this.ctx.isTabViewAttached && !this.ctx.isTabViewAttached(paneView));
+    const windowOccluded = this.ctx.isWindowRenderable ? !this.ctx.isWindowRenderable() : false;
+    if ((!isActiveTarget || paneDetached || windowOccluded) && paneView && this.ctx.runWithAttachedTabView) {
       const isMobilePane = effectivePane === 'mobile' && Boolean(target.mobileView);
       return await this.ctx.runWithAttachedTabView(paneView, measure, isMobilePane, { lingerMs: READ_COMMAND_ATTACH_LINGER_MS });
     }
@@ -4573,7 +4576,9 @@ export class TabDevToolsHost {
       // answering - an agent bound to a background tab could not read it at all.
       const paneView = effectivePane === 'mobile' ? (target.mobileView || target.view) : target.view;
       const isActiveTarget = targetId === this.ctx.getActiveTabId();
-      if (!isActiveTarget && paneView && this.ctx.runWithAttachedTabView) {
+      const paneDetached = Boolean(paneView && this.ctx.isTabViewAttached && !this.ctx.isTabViewAttached(paneView));
+      const windowOccluded = this.ctx.isWindowRenderable ? !this.ctx.isWindowRenderable() : false;
+      if ((!isActiveTarget || paneDetached || windowOccluded) && paneView && this.ctx.runWithAttachedTabView) {
         const isMobilePane = effectivePane === 'mobile' && Boolean(target.mobileView);
         return await this.ctx.runWithAttachedTabView(paneView, execute, isMobilePane, { lingerMs: READ_COMMAND_ATTACH_LINGER_MS });
       }

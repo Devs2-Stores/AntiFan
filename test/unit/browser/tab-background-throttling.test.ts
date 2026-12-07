@@ -1,8 +1,10 @@
+import { EventEmitter } from 'node:events';
 import { after, afterEach, describe, it, mock } from 'node:test';
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { installChromeIpcOnce } from '../../../src/main/browser/ipc-router';
 import { NativeTabHost, type NativeTabRecord } from '../../../src/main/browser/native-tab-host';
 import { FrameUnthrottleTracker, shouldThrottleTabView } from '../../../src/main/browser/tab-background-throttling';
 import { lifecycleLogDrained } from '../../../src/main/diagnostics/main-lifecycle-log';
@@ -638,6 +640,312 @@ describe('NativeTabHost hidden agent tab throttling & scoped frame unthrottling'
     host.noteWindowFocused();
     assert.strictEqual(children.includes(active.desktop.view), true, 'active pane re-attaches cleanly when window regains focus');
     assert.strictEqual(active.desktop.isThrottled(), false);
+  });
+
+  it('readRenderSurface, getDom, and navigateAndWait attach hidden active pane cleanly and re-throttle after finishing', async () => {
+    mock.timers.enable({ apis: ['setTimeout'] });
+    const { host, handles, children } = createHarness(
+      [{ id: 'tab-active', aiState: 'idle', initialThrottled: false }],
+      'tab-active',
+    );
+    const active = handles.get('tab-active')!;
+    active.tab.state.url = 'https://shop.example.com/';
+    active.tab.state.isLoading = false;
+
+    const wcEmitter = new EventEmitter();
+    let currentUrl = 'https://shop.example.com/';
+    const surfaceObservations: Array<{ attached: boolean; throttled: boolean }> = [];
+    const domObservations: Array<{ attached: boolean; throttled: boolean }> = [];
+    const navObservations: Array<{ kind: 'navigate' | 'reload'; attached: boolean; throttled: boolean; url: string }> = [];
+
+    const hostInternals = host as unknown as {
+      lastNavigationFailures: Map<string, unknown>;
+      admittedLocalFileUrls: Map<string, string>;
+      programmaticNavigations: Set<string>;
+      documentGenerations: Map<string, number>;
+      reassertEmulationOnCommit: () => Promise<void>;
+      isPersonalOwnerHost: () => boolean;
+      applyTabDeviceEmulationForTab: () => Promise<void>;
+      devToolsHost?: { dispose(): void };
+      networkTracker: {
+        resetInflight: () => void;
+        getNetworkLog: () => { setTabBackground: () => void };
+        ensureAttached: () => Promise<void>;
+        awaitQuiescence: () => Promise<{ settled: boolean; durationMs: number; timedOut: boolean }>;
+      };
+    };
+    hostInternals.lastNavigationFailures = new Map();
+    hostInternals.admittedLocalFileUrls = new Map();
+    hostInternals.programmaticNavigations = new Set();
+    hostInternals.documentGenerations = new Map();
+    hostInternals.reassertEmulationOnCommit = async () => {};
+    hostInternals.isPersonalOwnerHost = () => false;
+    hostInternals.applyTabDeviceEmulationForTab = async () => {};
+    Object.assign((host as unknown as { automationHost: Record<string, unknown> }).automationHost, {
+      withTabAgentWorking: async <T>(_id: string, fn: () => Promise<T>) => fn(),
+    });
+    hostInternals.networkTracker = {
+      resetInflight: () => {},
+      getNetworkLog: () => ({ setTabBackground: () => {} }),
+      ensureAttached: async () => {},
+      awaitQuiescence: async () => ({ settled: true, durationMs: 0, timedOut: false }),
+    };
+
+    const debuggerMessageListeners: Array<(...args: unknown[]) => void> = [];
+    let debuggerAttached = false;
+    const wc = active.desktop.view.webContents as unknown as Record<string, unknown>;
+    if (typeof wc.id !== 'number') wc.id = 991;
+    wc.on = wcEmitter.on.bind(wcEmitter);
+    wc.once = wcEmitter.once.bind(wcEmitter);
+    wc.removeListener = wcEmitter.removeListener.bind(wcEmitter);
+    wc.emit = wcEmitter.emit.bind(wcEmitter);
+    wc.getURL = () => currentUrl;
+    wc.isCrashed = () => false;
+    wc.debugger = {
+      isAttached: () => debuggerAttached,
+      attach: () => { debuggerAttached = true; },
+      detach: () => { debuggerAttached = false; },
+      once: () => {},
+      on: (ev: string, fn: (...args: unknown[]) => void) => {
+        if (ev === 'message') debuggerMessageListeners.push(fn);
+      },
+      removeListener: (ev: string, fn: (...args: unknown[]) => void) => {
+        if (ev === 'message') {
+          const idx = debuggerMessageListeners.indexOf(fn);
+          if (idx >= 0) debuggerMessageListeners.splice(idx, 1);
+        }
+      },
+      sendCommand: async (method: string) => {
+        if (method === 'Runtime.evaluate') {
+          surfaceObservations.push({
+            attached: children.includes(active.desktop.view),
+            throttled: active.desktop.isThrottled(),
+          });
+          return {
+            result: {
+              value: { vw: 1280, vh: 720, dpr: 1, scrollX: 0, scrollY: 0, docH: 1000, readyState: 'complete', hidden: false },
+            },
+          };
+        }
+        return {};
+      },
+    };
+    wc.executeJavaScript = async () => {
+      domObservations.push({
+        attached: children.includes(active.desktop.view),
+        throttled: active.desktop.isThrottled(),
+      });
+      return '<html><body>hidden-window-dom</body></html>';
+    };
+    wc.loadURL = async (nextUrl: string) => {
+      navObservations.push({
+        kind: 'navigate',
+        attached: children.includes(active.desktop.view),
+        throttled: active.desktop.isThrottled(),
+        url: nextUrl,
+      });
+      currentUrl = nextUrl;
+      queueMicrotask(() => {
+        wcEmitter.emit('did-start-navigation', {}, nextUrl, false, true);
+        wcEmitter.emit('did-finish-load');
+      });
+    };
+    wc.reload = () => {
+      navObservations.push({
+        kind: 'reload',
+        attached: children.includes(active.desktop.view),
+        throttled: active.desktop.isThrottled(),
+        url: currentUrl,
+      });
+      queueMicrotask(() => {
+        wcEmitter.emit('did-finish-load');
+      });
+    };
+
+    try {
+      host.noteWindowHidden();
+      assert.strictEqual(children.includes(active.desktop.view), false);
+      assert.strictEqual(active.desktop.isThrottled(), true);
+
+      const surface = await host.readRenderSurface('tab-active', 'desktop');
+      assert.strictEqual(surface.vw, 1280);
+      assert.deepStrictEqual(surfaceObservations, [{ attached: true, throttled: false }]);
+      assert.strictEqual(active.desktop.isThrottled(), true, 'readRenderSurface must re-throttle active pane while lingering');
+      mock.timers.tick(5000);
+      assert.strictEqual(children.includes(active.desktop.view), false, 'readRenderSurface linger must detach hidden active pane');
+      assert.strictEqual(active.desktop.isThrottled(), true);
+
+      const html = await host.getDom(undefined, 'tab-active', 'desktop');
+      assert.strictEqual(html, '<html><body>hidden-window-dom</body></html>');
+      assert.deepStrictEqual(domObservations, [{ attached: true, throttled: false }]);
+      assert.strictEqual(active.desktop.isThrottled(), true, 'getDom must re-throttle active pane while lingering');
+      mock.timers.tick(5000);
+      assert.strictEqual(children.includes(active.desktop.view), false, 'getDom linger must detach hidden active pane');
+      assert.strictEqual(active.desktop.isThrottled(), true);
+
+      const navOk = await host.navigateAndWait('tab-active', 'https://shop.example.com/collections', 5000, 'load');
+      assert.strictEqual(navOk, true);
+      assert.strictEqual(children.includes(active.desktop.view), false, 'navigateAndWait must detach hidden active pane after navigation');
+      assert.strictEqual(active.desktop.isThrottled(), true);
+
+      const reloadOk = await host.navigateAndWait('tab-active', 'https://shop.example.com/collections', 5000, 'load');
+      assert.strictEqual(reloadOk, true);
+      assert.strictEqual(children.includes(active.desktop.view), false, 'navigateAndWait must detach hidden active pane after same-URL reload');
+      assert.strictEqual(active.desktop.isThrottled(), true);
+
+      assert.deepStrictEqual(navObservations, [
+        { kind: 'navigate', attached: true, throttled: false, url: 'https://shop.example.com/collections' },
+        { kind: 'reload', attached: true, throttled: false, url: 'https://shop.example.com/collections' },
+      ]);
+    } finally {
+      hostInternals.devToolsHost?.dispose();
+    }
+  });
+});
+
+describe('NativeTabHost constructor visibility initialization and sidebar session cleanup', () => {
+  it('initializes hostWindowExplicitlyHidden from isHostSurfaceVisible and drops terminalDisplayedSessions on sidebar destruction', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-host-vis-sidebar-'));
+    const prevDataRoot = process.env.ANTIFAN_DATA_ROOT;
+    process.env.ANTIFAN_DATA_ROOT = tmpRoot;
+
+    const buildRealHostShell = (isHostSurfaceVisible?: () => boolean) => {
+      const showListeners: Array<() => void> = [];
+      const chromeCreatedListeners: Array<(role: 'toolbar' | 'frameBackdrop' | 'sidebar', view: unknown) => void> = [];
+      const baseShell = createShellDouble();
+      if (baseShell.toolbarView?.webContents) {
+        Object.assign(baseShell.toolbarView.webContents as unknown as Record<string, unknown>, {
+          on: () => {},
+          once: () => {},
+          removeListener: () => {},
+        });
+      }
+      const win = baseShell.window as ShellDoubleWindow & {
+        isVisible?: () => boolean;
+        isMinimized?: () => boolean;
+        isMaximized?: () => boolean;
+        isFocused?: () => boolean;
+      };
+      win.isVisible = () => true;
+      win.isMinimized = () => false;
+      win.isMaximized = () => false;
+      win.isFocused = () => false;
+      const shell = Object.assign(baseShell as unknown as Record<string, unknown>, {
+        owner: { kind: 'project', projectId: 'proj-visibility-test' },
+        onShow: (fn: () => void) => {
+          showListeners.push(fn);
+        },
+        onHide: () => {},
+        onMinimize: () => {},
+        onChromeViewCreated: (fn: (role: 'toolbar' | 'frameBackdrop' | 'sidebar', view: unknown) => void) => {
+          chromeCreatedListeners.push(fn);
+          return () => {};
+        },
+        ...(isHostSurfaceVisible ? { isHostSurfaceVisible } : {}),
+      });
+      return {
+        shell: shell as unknown as ConstructorParameters<typeof NativeTabHost>[0],
+        emitShow: () => {
+          for (const fn of showListeners) fn();
+        },
+        emitChromeViewCreated: (role: 'toolbar' | 'frameBackdrop' | 'sidebar', view: unknown) => {
+          for (const fn of chromeCreatedListeners) fn(role, view);
+        },
+      };
+    };
+
+    const createFakeSidebarView = (id: number) => {
+      const emitter = new EventEmitter();
+      let destroyed = false;
+      const webContents = {
+        id,
+        isDestroyed: () => destroyed,
+        send: () => {},
+        on: emitter.on.bind(emitter),
+        once: emitter.once.bind(emitter),
+        removeListener: emitter.removeListener.bind(emitter),
+      };
+      return {
+        view: {
+          webContents,
+          setBounds: () => {},
+          setBackgroundColor: () => {},
+        },
+        finishLoad: () => {
+          emitter.emit('did-finish-load');
+        },
+        destroy: () => {
+          destroyed = true;
+          emitter.emit('destroyed');
+        },
+      };
+    };
+
+    installChromeIpcOnce(NativeTabHost.CHROME_ROUTES, { on: () => {}, handle: () => {} });
+    const hostProto = NativeTabHost.prototype as unknown as { setupVaultIpc: () => void };
+    const origSetupVaultIpc = hostProto.setupVaultIpc;
+    hostProto.setupVaultIpc = () => {};
+    const hostsToDispose: NativeTabHost[] = [];
+    try {
+      // 1. Shell without isHostSurfaceVisible must default to visible (false hidden flag) on construct and on show
+      const shellNoMethod = buildRealHostShell(undefined);
+      const hostNoMethod = new NativeTabHost(shellNoMethod.shell);
+      hostsToDispose.push(hostNoMethod);
+      const stateNoMethod = hostNoMethod as unknown as { hostWindowExplicitlyHidden: boolean };
+      assert.strictEqual(stateNoMethod.hostWindowExplicitlyHidden, false);
+      shellNoMethod.emitShow();
+      assert.strictEqual(stateNoMethod.hostWindowExplicitlyHidden, false);
+
+      // 2. Shell returning false for isHostSurfaceVisible starts hidden and clears once visible + show fires
+      let surfaceVisible = false;
+      const shellHidden = buildRealHostShell(() => surfaceVisible);
+      const hostHidden = new NativeTabHost(shellHidden.shell);
+      hostsToDispose.push(hostHidden);
+      const stateHidden = hostHidden as unknown as {
+        hostWindowExplicitlyHidden: boolean;
+        terminalDisplayedSessions: Map<string, Set<string>>;
+      };
+      assert.strictEqual(stateHidden.hostWindowExplicitlyHidden, true);
+      shellHidden.emitShow();
+      assert.strictEqual(stateHidden.hostWindowExplicitlyHidden, true, 'still hidden while isHostSurfaceVisible() is false');
+
+      surfaceVisible = true;
+      shellHidden.emitShow();
+      assert.strictEqual(stateHidden.hostWindowExplicitlyHidden, false);
+
+      // 3. Repeated sidebar recreations delete prior terminalDisplayedSessions entries on WebContents destroyed
+      const s1 = createFakeSidebarView(501);
+      (shellHidden.shell as unknown as { sidebarView: unknown }).sidebarView = s1.view;
+      shellHidden.emitChromeViewCreated('sidebar', s1.view);
+      s1.finishLoad();
+      assert.strictEqual(stateHidden.terminalDisplayedSessions.has('c501'), true);
+      s1.destroy();
+      assert.strictEqual(stateHidden.terminalDisplayedSessions.has('c501'), false);
+
+      const s2 = createFakeSidebarView(502);
+      (shellHidden.shell as unknown as { sidebarView: unknown }).sidebarView = s2.view;
+      shellHidden.emitChromeViewCreated('sidebar', s2.view);
+      s2.finishLoad();
+      assert.strictEqual(stateHidden.terminalDisplayedSessions.has('c502'), true);
+      assert.strictEqual(stateHidden.terminalDisplayedSessions.size, 1);
+      s2.destroy();
+      assert.strictEqual(stateHidden.terminalDisplayedSessions.size, 0);
+    } finally {
+      hostProto.setupVaultIpc = origSetupVaultIpc;
+      for (const host of hostsToDispose) {
+        try {
+          host.dispose();
+        } catch {}
+      }
+      if (prevDataRoot === undefined) {
+        delete process.env.ANTIFAN_DATA_ROOT;
+      } else {
+        process.env.ANTIFAN_DATA_ROOT = prevDataRoot;
+      }
+      try {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+      } catch {}
+    }
   });
 });
 

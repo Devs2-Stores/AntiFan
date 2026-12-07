@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import * as assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { FirstPartyNetworkTracker } from '../../src/main/browser/first-party-network-tracker';
+import { NativeTabHost } from '../../src/main/browser/native-tab-host';
 import { createBrowserSettlePredicates } from '../../src/main/verification/capture-settle';
 
 describe('FirstPartyNetworkTracker & Settle Gate Invariants', () => {
@@ -374,5 +375,162 @@ describe('FirstPartyNetworkTracker & Settle Gate Invariants', () => {
     assert.equal(idleOk, true);
     assert.equal(reattachCount, 1);
     assert.equal(tracker.isAttached('t-idle', 'desktop'), true);
+  });
+
+  it('skips detaching idle network trackers for tabs under active trackerIsolation while detaching other idle tabs', async () => {
+    const tracker = new FirstPartyNetworkTracker();
+    const createDebuggerWc = () => {
+      const emitter = new EventEmitter();
+      let attached = false;
+      const wc = {
+        isDestroyed: () => false,
+        on: emitter.on.bind(emitter),
+        once: emitter.once.bind(emitter),
+        removeListener: emitter.removeListener.bind(emitter),
+        emit: emitter.emit.bind(emitter),
+        debugger: {
+          isAttached: () => attached,
+          attach: () => { attached = true; },
+          sendCommand: async () => ({}),
+          on: () => {},
+          removeListener: () => {},
+        },
+      };
+      return wc;
+    };
+
+    const isoWc = createDebuggerWc();
+    const idleWc = createDebuggerWc();
+    await tracker.ensureAttached('tab-isolated', 'desktop', isoWc as any, () => contextUrl);
+    await tracker.ensureAttached('tab-idle', 'desktop', idleWc as any, () => contextUrl);
+
+    const staleAt = Date.now() - 120_000;
+    const host = Object.create(NativeTabHost.prototype) as unknown as {
+      isDisposed: boolean;
+      networkTracker: FirstPartyNetworkTracker;
+      activeTabId: string;
+      tabs: Map<string, unknown>;
+      isPersonalOwnerHost: () => boolean;
+      isPersonalOwnerTabRecord: () => boolean;
+      hasFrameUnthrottleHold: () => boolean;
+      devToolsHost: { isTrackerIsolationActive: (tabId: string, paneId: 'desktop' | 'mobile') => boolean };
+      detachIdleNetworkTrackers: (now?: number) => void;
+    };
+    host.isDisposed = false;
+    host.networkTracker = tracker;
+    host.activeTabId = 'tab-active';
+    host.isPersonalOwnerHost = () => false;
+    host.isPersonalOwnerTabRecord = () => false;
+    host.hasFrameUnthrottleHold = () => false;
+    host.devToolsHost = {
+      isTrackerIsolationActive: (tabId: string, paneId: 'desktop' | 'mobile') =>
+        tabId === 'tab-isolated' && paneId === 'desktop',
+    };
+    host.tabs = new Map([
+      [
+        'tab-isolated',
+        {
+          state: { id: 'tab-isolated', url: contextUrl, isLoading: false, hibernated: false, ephemeral: false, aiState: 'idle' },
+          lastActiveAt: staleAt,
+          view: { webContents: isoWc },
+        },
+      ],
+      [
+        'tab-idle',
+        {
+          state: { id: 'tab-idle', url: contextUrl, isLoading: false, hibernated: false, ephemeral: false, aiState: 'idle' },
+          lastActiveAt: staleAt,
+          view: { webContents: idleWc },
+        },
+      ],
+    ]);
+
+    host.detachIdleNetworkTrackers(Date.now() + 120_000);
+
+    assert.equal(tracker.isAttached('tab-isolated', 'desktop'), true, 'trackerIsolation must keep target attached');
+    assert.equal(tracker.isAttached('tab-idle', 'desktop'), false, 'ordinary idle background tab must detach');
+    tracker.dispose();
+  });
+
+  it('serializes ensureAttached after detachTarget so Network.disable finishes before listeners and Network.enable re-attach', async () => {
+    const tracker = new FirstPartyNetworkTracker();
+    const events: string[] = [];
+    const wcEmitter = new EventEmitter();
+    const msgListeners: Array<(_event: unknown, method: string, params: any) => void> = [];
+    let attached = false;
+    const disableGate: { resolve?: () => void } = {};
+
+    const mockWc = {
+      isDestroyed: () => false,
+      on: wcEmitter.on.bind(wcEmitter),
+      once: wcEmitter.once.bind(wcEmitter),
+      removeListener: wcEmitter.removeListener.bind(wcEmitter),
+      debugger: {
+        isAttached: () => attached,
+        attach: () => {
+          attached = true;
+        },
+        sendCommand: async (method: string) => {
+          if (method === 'Network.enable') {
+            events.push('enable');
+            return {};
+          }
+          if (method === 'Network.disable') {
+            events.push('disable:start');
+            return await new Promise<void>((resolve) => {
+              disableGate.resolve = () => {
+                events.push('disable:done');
+                resolve();
+              };
+            });
+          }
+          return {};
+        },
+        on: (ev: string, listener: (_event: unknown, method: string, params: any) => void) => {
+          if (ev === 'message') msgListeners.push(listener);
+        },
+        removeListener: (ev: string, listener: (_event: unknown, method: string, params: any) => void) => {
+          if (ev === 'message') {
+            const idx = msgListeners.indexOf(listener);
+            if (idx >= 0) msgListeners.splice(idx, 1);
+          }
+        },
+      },
+    };
+
+    await tracker.ensureAttached('tab-race', 'desktop', mockWc as any, () => contextUrl);
+    assert.deepEqual(events, ['enable']);
+    assert.equal(msgListeners.length, 1);
+
+    tracker.detachTarget('tab-race', 'desktop');
+    assert.deepEqual(events, ['enable', 'disable:start']);
+    assert.equal(msgListeners.length, 0);
+
+    const p1 = tracker.ensureAttached('tab-race', 'desktop', mockWc as any, () => contextUrl);
+    const p2 = tracker.ensureAttached('tab-race', 'desktop', mockWc as any, () => contextUrl);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    assert.deepEqual(events, ['enable', 'disable:start'], 'Network.enable must wait for in-flight Network.disable');
+    assert.equal(msgListeners.length, 0, 'debugger message listeners must wait for pending disable');
+
+    assert.ok(disableGate.resolve, 'expected pending Network.disable callback');
+    disableGate.resolve();
+    await Promise.all([p1, p2]);
+
+    assert.deepEqual(events, ['enable', 'disable:start', 'disable:done', 'enable']);
+    assert.equal(tracker.isAttached('tab-race', 'desktop'), true);
+    assert.equal(msgListeners.length, 1);
+    assert.equal((tracker as unknown as { pendingDisables: Map<string, Promise<void>> }).pendingDisables.size, 0);
+
+    msgListeners[0]!({}, 'Network.requestWillBeSent', {
+      requestId: 'after-race-1',
+      request: { url: 'https://mystore.haravan.com/assets/app.js' },
+      type: 'Script',
+    });
+    assert.equal(tracker.getInflightCount('tab-race', 'desktop'), 1);
+    msgListeners[0]!({}, 'Network.loadingFinished', { requestId: 'after-race-1' });
+    assert.equal(tracker.getInflightCount('tab-race', 'desktop'), 0);
+    tracker.dispose();
   });
 });

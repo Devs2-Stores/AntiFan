@@ -2422,6 +2422,7 @@ export class NativeTabHost extends EventEmitter {
   constructor(shell: ProjectWindowShell, capsuleManager?: WorkspaceCapsuleManager) {
     super();
     this.shell = shell;
+    this.hostWindowExplicitlyHidden = this.shell.isHostSurfaceVisible?.() === false;
     tabShareGrants.setJournal((event, fields) => recordLifecycleEvent(event, fields));
     const stateDir = app ? app.getPath('userData') : StorageLocations.getConfigDir();
     this.terminalWindowStateManager = new WindowStateManager(stateDir, 900, 600, 'terminal-popout-window-state.json');
@@ -2493,7 +2494,9 @@ export class NativeTabHost extends EventEmitter {
     // the page keeps running but paints white. `updateLayout` only invalidates an attached
     // view, which does not restart its frames, so these re-present it instead.
     this.shell.onShow(() => {
-      this.hostWindowExplicitlyHidden = this.shell?.lentForCapture === true ? this.hostWindowExplicitlyHidden : !this.shell.isHostSurfaceVisible?.();
+      if (this.shell?.lentForCapture !== true) {
+        this.hostWindowExplicitlyHidden = this.shell.isHostSurfaceVisible?.() === false;
+      }
       if (this.shell?.lentForCapture !== true) {
         this.resumeAllFrozenMedia();
         this.wakePresentedTabIfAsleep({ fromFocus: false });
@@ -2545,12 +2548,16 @@ export class NativeTabHost extends EventEmitter {
     this.wiredChromeViews?.add(view);
     const contents = view.webContents;
     if (!contents || contents.isDestroyed()) return;
+    const surfaceKey = `c${contents.id}`;
+    contents.once?.('destroyed', () => {
+      this.terminalDisplayedSessions?.delete(surfaceKey);
+    });
     contents.on('did-finish-load', () => {
       // The first paint is scoped exactly like every later push: a window with no capsule
       // of its own shows the sessions no project claimed, never the process-wide list.
       if (contents.isDestroyed()) return;
       const projection = this.projectionForSurface(TerminalManager.getInstance().getSessionState(), contents.id);
-      this.terminalDisplayedSessions.set(`c${contents.id}`, this.displayedSessionIdsOf(projection));
+      this.terminalDisplayedSessions.set(surfaceKey, this.displayedSessionIdsOf(projection));
       safeSendWebContents(contents, 'antifan:terminal:session', projection);
     });
     this.trackUserActivityOnView(contents);
@@ -6790,6 +6797,7 @@ export class NativeTabHost extends EventEmitter {
     return shouldThrottleTabView({
       isActiveTab: this.isActiveTabView(view),
       hasFrameHold: this.hasFrameUnthrottleHold(view),
+      isHostHidden: this.hostWindowExplicitlyHidden,
     });
   }
 
@@ -12434,6 +12442,9 @@ export class NativeTabHost extends EventEmitter {
       if (tab.state.aiState === 'agent_working') continue;
       const paneView = target.paneId === 'mobile' ? tab.mobileView : tab.view;
       if (this.hasFrameUnthrottleHold(paneView)) continue;
+      if (tab.state.hibernated !== true && this.devToolsHost?.isTrackerIsolationActive?.(target.tabId, target.paneId)) {
+        continue;
+      }
       const lastInspectedAt = netLog?.getLastInspectedAt?.(target.tabId) ?? 0;
       if (lastInspectedAt > 0 && now - lastInspectedAt < NETWORK_TRACKER_INSPECT_GRACE_MS) {
         continue;
@@ -13170,7 +13181,8 @@ export class NativeTabHost extends EventEmitter {
         ? (tab.focusedPane || tab.state.splitFocusedPane || 'desktop')
         : 'desktop';
       const reloadView = reloadPane === 'mobile' && tab.mobileView ? tab.mobileView : tab.view;
-      if (isBg && reloadView && !reloadView.webContents.isDestroyed() && typeof this.runWithAttachedTabView === 'function') {
+      const reloadPaneDetached = Boolean(reloadView && typeof this.isTabViewAttached === 'function' && !this.isTabViewAttached(reloadView));
+      if ((isBg || this.hostWindowExplicitlyHidden || reloadPaneDetached) && reloadView && !reloadView.webContents.isDestroyed() && typeof this.runWithAttachedTabView === 'function') {
         return await this.runWithAttachedTabView(reloadView, () => this.reloadAndWait(tabId, timeoutMs), reloadPane === 'mobile');
       }
       return this.reloadAndWait(tabId, timeoutMs);
@@ -13212,7 +13224,8 @@ export class NativeTabHost extends EventEmitter {
     };
 
     const isBackgroundTab = tabId !== this.activeTabId;
-    if (isBackgroundTab && typeof this.runWithAttachedTabView === 'function') {
+    const authorityPaneDetached = Boolean(typeof this.isTabViewAttached === 'function' && !this.isTabViewAttached(authorityView));
+    if ((isBackgroundTab || this.hostWindowExplicitlyHidden || authorityPaneDetached) && typeof this.runWithAttachedTabView === 'function') {
       return await this.runWithAttachedTabView(authorityView, runNavigation, authorityPane === 'mobile');
     }
     return await runNavigation();

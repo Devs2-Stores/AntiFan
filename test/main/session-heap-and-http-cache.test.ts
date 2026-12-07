@@ -62,7 +62,7 @@ describe('Session heap eviction and non-personal HTTP cache trimming', () => {
         makeControlPlaneId('attempt'),
         projectId,
         workspaceId,
-        { backendId: 'mcp', lease, leaseToken: lease.token, boundPid: process.pid, ttlMs: 5 },
+        { backendId: 'mcp', lease, leaseToken: lease.token, boundPid: process.pid, ttlMs: 150 },
       );
       registry.validateAttachment({
         attachmentId: expiring.record.id,
@@ -70,7 +70,7 @@ describe('Session heap eviction and non-personal HTTP cache trimming', () => {
         ownerPid: process.pid,
         invocationId: 'inv-2',
       });
-      await new Promise((r) => setTimeout(r, 25));
+      await new Promise((r) => setTimeout(r, 200));
       const gone = await registry.revokeGoneOwnerAttachments();
       assert.deepEqual(gone.expired, [expiring.record.id]);
       assert.equal(nonceMap.has(expiring.record.id), false);

@@ -55,6 +55,7 @@ export class FirstPartyNetworkTracker {
   private inflightByTarget = new Map<string, Map<number | string, { type: string; url: string; startedAt: number }>>();
   private listenersByTarget = new Map<string, Set<() => void>>();
   private attachedTargets = new Map<string, AttachedTargetState>();
+  private pendingDisables = new Map<string, Promise<void>>();
   private lastActivityAtByTarget = new Map<string, number>();
   private readonly networkLog: NetworkLogManager;
 
@@ -226,6 +227,7 @@ export class FirstPartyNetworkTracker {
       try { attached.detach(); } catch {}
     }
     this.attachedTargets.clear();
+    this.pendingDisables.clear();
     this.listenersByTarget.clear();
     this.inflightByTarget.clear();
     this.lastActivityAtByTarget.clear();
@@ -286,9 +288,21 @@ export class FirstPartyNetworkTracker {
       try {
         attached.detach();
       } catch {}
-      try {
-        void attached.disableNetwork?.();
-      } catch {}
+      if (attached.disableNetwork) {
+        const prevDisable = this.pendingDisables.get(key);
+        const disableFn = attached.disableNetwork;
+        const runDisable = prevDisable
+          ? prevDisable.catch(() => {}).then(() => disableFn())
+          : Promise.resolve(disableFn());
+        const tracked = runDisable
+          .catch(() => {})
+          .finally(() => {
+            if (this.pendingDisables.get(key) === tracked) {
+              this.pendingDisables.delete(key);
+            }
+          });
+        this.pendingDisables.set(key, tracked);
+      }
     }
   }
 
@@ -443,36 +457,10 @@ export class FirstPartyNetworkTracker {
       throw new CapabilityError('CAPABILITY_NOT_FOUND', 'Debugger interface is not available on WebContents');
     }
 
-    const readyPromise = (async () => {
-      if (!wc.debugger.isAttached()) {
-        try {
-          wc.debugger.attach('1.3');
-        } catch (err) {
-          throw new CapabilityError(
-            'TARGET_STALE',
-            `Failed to attach debugger for first-party network tracking: ${err instanceof Error ? err.message : String(err)}`
-          );
-        }
-      }
-
-      try {
-        await wc.debugger.sendCommand('Network.enable', {
-          maxTotalBufferSize: 0,
-          maxResourceBufferSize: 0,
-          maxPostDataSize: 0,
-        });
-        this.networkLog.ensureTab(tabId, paneId);
-        this.networkLog.markAttached(tabId, paneId);
-        if (!this.lastActivityAtByTarget.has(key)) {
-          this.lastActivityAtByTarget.set(key, Date.now());
-        }
-      } catch (err) {
-        throw new CapabilityError(
-          'TARGET_STALE',
-          `Failed to enable CDP Network domain on target WebContents: ${err instanceof Error ? err.message : String(err)}`
-        );
-      }
-    })();
+    const priorDisable = this.pendingDisables.get(key);
+    let detached = false;
+    let listenersBound = false;
+    let networkEnableAttempted = false;
 
     const onMessage = (_event: unknown, method: string, params: any) => {
       if (typeof method === 'string' && method.startsWith('Network.')) {
@@ -492,12 +480,11 @@ export class FirstPartyNetworkTracker {
       }
     };
 
-    wc.debugger.on('message', onMessage);
-
-    let detached = false;
     const detach = () => {
       if (detached) return;
       detached = true;
+      if (!listenersBound) return;
+      listenersBound = false;
       try {
         wc.debugger.removeListener('message', onMessage);
       } catch {}
@@ -524,11 +511,66 @@ export class FirstPartyNetworkTracker {
       this.detachTarget(tabId, paneId);
     };
 
-    wc.once('destroyed', onWebContentsDestroyed);
-    wc.debugger.on('detach', onDebuggerDetach);
+    const bindListeners = () => {
+      if (listenersBound || detached) return;
+      listenersBound = true;
+      wc.debugger.on('message', onMessage);
+      wc.once('destroyed', onWebContentsDestroyed);
+      wc.debugger.on('detach', onDebuggerDetach);
+    };
+
+    let readyPromise!: Promise<void>;
+    readyPromise = (async () => {
+      if (priorDisable) {
+        await priorDisable.catch(() => {});
+        if (detached || this.attachedTargets.get(key)?.ready !== readyPromise) {
+          return;
+        }
+      } else if (detached) {
+        return;
+      }
+      if (typeof wc.isDestroyed === 'function' && wc.isDestroyed()) {
+        throw new CapabilityError('TARGET_STALE', 'WebContents is destroyed or unavailable');
+      }
+      if (!wc.debugger.isAttached()) {
+        try {
+          wc.debugger.attach('1.3');
+        } catch (err) {
+          throw new CapabilityError(
+            'TARGET_STALE',
+            `Failed to attach debugger for first-party network tracking: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      }
+
+      bindListeners();
+
+      try {
+        networkEnableAttempted = true;
+        await wc.debugger.sendCommand('Network.enable', {
+          maxTotalBufferSize: 0,
+          maxResourceBufferSize: 0,
+          maxPostDataSize: 0,
+        });
+        if (detached || this.attachedTargets.get(key)?.ready !== readyPromise) {
+          return;
+        }
+        this.networkLog.ensureTab(tabId, paneId);
+        this.networkLog.markAttached(tabId, paneId);
+        if (!this.lastActivityAtByTarget.has(key)) {
+          this.lastActivityAtByTarget.set(key, Date.now());
+        }
+      } catch (err) {
+        throw new CapabilityError(
+          'TARGET_STALE',
+          `Failed to enable CDP Network domain on target WebContents: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    })();
 
     const disableNetwork = async (): Promise<void> => {
       try {
+        if (!networkEnableAttempted) return;
         if (!wc || (typeof wc.isDestroyed === 'function' && wc.isDestroyed())) return;
         if (wc.debugger && (typeof wc.debugger.isAttached !== 'function' || wc.debugger.isAttached())) {
           await wc.debugger.sendCommand('Network.disable');
@@ -547,7 +589,9 @@ export class FirstPartyNetworkTracker {
       await readyPromise;
     } catch (err) {
       detach();
-      this.attachedTargets.delete(key);
+      if (this.attachedTargets.get(key)?.ready === readyPromise) {
+        this.attachedTargets.delete(key);
+      }
       throw err;
     }
   }
