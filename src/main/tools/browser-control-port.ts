@@ -18,7 +18,18 @@ import {
   AuthenticatedCapabilityContext,
   type TargetStaleCause,
   CONTROL_PLANE_DEFAULT_PROJECT_ID,
+  PERSONAL_OWNER_PROJECT_ID,
+  isPersonalOwnerCapsuleId,
+  isPersonalOwnerProjectId,
 } from '../../shared/control-plane-contracts';
+import {
+  assertPathNotPersonalOwner,
+  createForMeLockedError,
+  isPersonalOwnerPartitionName,
+  isPersonalOwnerPath,
+  PERSONAL_OWNER_PROJECT_SCOPE_KEY,
+  PersonalOwnerLockService,
+} from '../security/personal-owner-lock';
 import { computeSparseInteractionDelta } from '../verification/interaction-delta.js';
 import { attributeMutations } from '../verification/mutation-attribution.js';
 import { ActionBoundary, RawBehaviorScope, ObservationIntegrity } from '../verification/interaction-contract.js';
@@ -2974,6 +2985,7 @@ export class BrowserControlPort {
     mobile: new StateMatrixResultCache(),
   };
   public readonly baselineAuthority: BaselineAuthority;
+  private personalOwnerLock?: PersonalOwnerLockService;
   private readonly host: BrowserHostPort;
   constructor(host: BrowserHostPort | (BrowserHostPort & Record<string, unknown>), public readonly artifacts?: BrowserArtifactSink) {
     this.host = host as BrowserHostPort;
@@ -3012,6 +3024,36 @@ export class BrowserControlPort {
     this.passivePool.setCloseAdmission(admission);
     this.waitRegistry.setCloseAdmission(admission);
     this.viewportGate.setCloseAdmission(admission);
+  }
+
+  /** Attaches the in-RAM "For Me" owner lock service for defense-in-depth checks inside the port. */
+  setPersonalOwnerLock(lock?: PersonalOwnerLockService): void {
+    this.personalOwnerLock = lock;
+  }
+
+  private isPersonalOwnerTabEntry(tab: Partial<AntiFanTab> | { id?: string; projectId?: string; partition?: string; capsuleId?: string } | undefined): boolean {
+    if (!tab) return false;
+    if (isPersonalOwnerProjectId(tab.projectId) || isPersonalOwnerPartitionName(tab.partition) || isPersonalOwnerCapsuleId(tab.capsuleId)) {
+      return true;
+    }
+    const id = typeof tab.id === 'string' ? tab.id : '';
+    if (!id) return false;
+    try {
+      const aff = this.host.resolveTabAffiliation?.(id);
+      if (aff && (isPersonalOwnerProjectId(aff.projectId) || isPersonalOwnerCapsuleId(aff.capsuleId))) {
+        return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  private hasPersonalOwnerOpenTabGrant(attachmentId?: string): boolean {
+    if (!this.personalOwnerLock || !attachmentId) return false;
+    return this.personalOwnerLock.hasValidGrant({
+      attachmentId,
+      capability: 'browser.open-tab',
+      tabId: PERSONAL_OWNER_PROJECT_SCOPE_KEY,
+    });
   }
   /**
    * Stages through the sink's async path when it has one: capture buffers reach
@@ -3099,13 +3141,13 @@ export class BrowserControlPort {
       return aff?.projectId === scopeProjectId && aff?.workspaceId === scopeWorkspaceId;
     };
     const storefrontOrigin = this.host.getProjectStorefrontOrigin?.({ projectId: scopeProjectId, workspaceId: scopeWorkspaceId, boundTabId });
+    const strip = (this.host.getTabList() || []).filter(isTabRecord).filter((tab) => !this.isPersonalOwnerTabEntry(tab));
     if (context.scope !== 'session') {
-      const strip = (this.host.getTabList() || []).filter(isTabRecord);
       let rows = strip;
       if (context.affiliatedOnly === true) rows = rows.filter(affiliatedOf);
       if (sessionRecords && sessionRecords.length > 0) {
         const listed = new Set(rows.map((tab) => tab.id));
-        rows = rows.concat(sessionRecords.filter(isTabRecord).filter((tab) => !listed.has(tab.id)));
+        rows = rows.concat(sessionRecords.filter(isTabRecord).filter((tab) => !listed.has(tab.id) && !this.isPersonalOwnerTabEntry(tab)));
       }
       return rows.map((tab) => ({
         ...withoutInlineFavicon(tab),
@@ -3115,7 +3157,8 @@ export class BrowserControlPort {
         isPrimaryTab: tab.id === boundTabId,
       }));
     }
-    const records: unknown[] = sessionRecords ?? (this.host.getTabList() || []).filter((tab) => isTabRecord(tab) && ownedIds.has(tab.id));
+    const records: unknown[] = (sessionRecords ?? (this.host.getTabList() || []).filter((tab) => isTabRecord(tab) && ownedIds.has(tab.id)))
+      .filter((tab) => isTabRecord(tab) && !this.isPersonalOwnerTabEntry(tab));
     // A session that owns nothing lists nothing: leaking the user's strip here would
     // invite operations this session is not allowed to perform. Callers that want
     // the whole window ask for it explicitly (all: true).
@@ -3174,14 +3217,26 @@ export class BrowserControlPort {
     context?: { projectId?: string; authenticatedProjectId?: string; authenticatedWorkspaceId?: string; originTerminalSessionId?: string }
   ): Record<string, unknown> {
     if (target) assertTarget(target);
+    if (isPersonalOwnerProjectId(context?.projectId) || isPersonalOwnerProjectId(context?.authenticatedProjectId) || isPersonalOwnerProjectId(target?.projectId)) {
+      throw createForMeLockedError();
+    }
     this.assertProjectSelectorWithinScope(context?.projectId, target, context?.authenticatedProjectId);
     const cleanId = typeof requestedTabId === 'string' ? requestedTabId.trim() : '';
+    if (cleanId) {
+      const stripHit = (this.host.getTabList?.() || []).filter(isTabRecord).find((row) => row.id === cleanId);
+      if (this.isPersonalOwnerTabEntry(stripHit ?? { id: cleanId })) {
+        throw createForMeLockedError();
+      }
+    }
     // An omitted id resolves the session's own bound tab through the same seam
     // every read uses, so an empty selector never escapes scope checks.
     const tabId = this.resolveTargetTab(target, cleanId.length > 0 ? cleanId : undefined, 'read');
 
     const boundTabId = target?.tabId;
     const tab = this.tabRecord(tabId, boundTabId);
+    if (this.isPersonalOwnerTabEntry(tab ?? { id: tabId })) {
+      throw createForMeLockedError();
+    }
     if (!tab) {
       throw new CapabilityError('TARGET_STALE', `Tab '${tabId}' exists but no tab record is available for it`, staleDetails('tab-gone', { tabId }));
     }
@@ -3338,7 +3393,17 @@ export class BrowserControlPort {
     requestedProjectId?: string;
     workspacePath?: unknown;
     url?: string;
+    attachmentId?: string;
   }): Promise<string | undefined> {
+    if (
+      (isPersonalOwnerProjectId(context?.requestedProjectId) ||
+        isPersonalOwnerProjectId(context?.authenticatedProjectId) ||
+        isPersonalOwnerProjectId(context?.target?.projectId) ||
+        isPersonalOwnerPath(context?.workspacePath)) &&
+      !this.hasPersonalOwnerOpenTabGrant(context?.attachmentId)
+    ) {
+      throw createForMeLockedError();
+    }
     const visible = isWebUrl(context?.url);
     const boundTabId = context?.target?.tabId;
     if (boundTabId) {
@@ -3545,6 +3610,7 @@ export class BrowserControlPort {
       throw err;
     }
     const resolved = path.resolve(target);
+    assertPathNotPersonalOwner(resolved);
     return { path: resolved, fileUrl: pathToFileURL(resolved).href };
   }
 
@@ -5738,8 +5804,22 @@ export class BrowserControlPort {
     }
   }
 
-  openTab(options: OpenTabOptions = {}, context?: { target?: BrowserTarget; authenticatedProjectId?: string; originTerminalSessionId?: string }): { tabId: string } {
+  openTab(options: OpenTabOptions = {}, context?: { target?: BrowserTarget; authenticatedProjectId?: string; originTerminalSessionId?: string; attachmentId?: string }): { tabId: string } {
     if (!this.host.createTab) throw new CapabilityError('CAPABILITY_NOT_FOUND', 'createTab is not supported by host');
+    if (
+      (isPersonalOwnerProjectId(options.projectId) ||
+        isPersonalOwnerProjectId(context?.authenticatedProjectId) ||
+        isPersonalOwnerProjectId(context?.target?.projectId)) &&
+      !this.hasPersonalOwnerOpenTabGrant(context?.attachmentId)
+    ) {
+      throw createForMeLockedError();
+    }
+    if (
+      isPersonalOwnerPartitionName(options.cookieJar) ||
+      (typeof options.cookieJar === 'string' && /^(?:for-me-owner|for-me)$/i.test(options.cookieJar.trim()))
+    ) {
+      throw createForMeLockedError('Partition "persist:for-me-owner" is reserved exclusively for personal project "For Me".');
+    }
     const boundTabId = context?.target?.tabId;
     const liveBoundTabId = boundTabId && this.isTabLive(boundTabId) ? boundTabId : undefined;
     this.assertProjectSelectorWithinScope(options.projectId, context?.target, context?.authenticatedProjectId);

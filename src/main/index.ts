@@ -121,9 +121,32 @@ import { CapabilityTransportAdapter } from './tools/capability-transport';
 import { listUsableTabsForSession } from './tools/usable-tabs';
 import { DeviceManager } from './device/device-manager';
 import { IosDeviceAdapter } from './device/ios-device-adapter';
-import { validateControlPlaneId, makeControlPlaneId, CapabilityError, CONTROL_PLANE_DEFAULT_PROJECT_ID, CONTROL_PLANE_DEFAULT_WORKSPACE_ID, type ProjectRecord, type WorkspaceRecord } from '../shared/control-plane-contracts';
+import { isPersonalOwnerPartition, isPersonalOwnerSession } from './browser/browser-session-partition';
+import { PersonalOwnerLockService, isPersonalOwnerPath } from './security/personal-owner-lock';
+import type { DiagnosticsMemoryMask } from './tools/diagnostics-capabilities';
+import {
+  validateControlPlaneId,
+  makeControlPlaneId,
+  CapabilityError,
+  CONTROL_PLANE_DEFAULT_PROJECT_ID,
+  CONTROL_PLANE_DEFAULT_WORKSPACE_ID,
+  PERSONAL_OWNER_CAPSULE_ID,
+  PERSONAL_OWNER_LOCK_CODE,
+  PERSONAL_OWNER_PARTITION,
+  PERSONAL_OWNER_PROJECT_ID,
+  PERSONAL_OWNER_PROJECT_NAME,
+  PERSONAL_OWNER_WORKSPACE_ID,
+  isPersonalOwnerCapsuleId,
+  isPersonalOwnerProjectId,
+  isPersonalOwnerWorkspaceId,
+  type ProjectRecord,
+  type WorkspaceRecord,
+} from '../shared/control-plane-contracts';
 import {
   PROJECT_WINDOW_CHANNELS,
+  PERSONAL_OWNER_CHANNELS,
+  PERSONAL_OWNER_DEFAULT_TTL_MINUTES,
+  type PersonalOwnerTtlMinutes,
   type ProjectOpenListCandidate,
   type ProjectOpenListResult,
   type ProjectStoredStatus,
@@ -460,29 +483,44 @@ function registerValidatedCapsule(
   }
 
   let registeredProject = 0;
+  const capsuleIsPersonal = Boolean(capsule.personalOwnerOnly || isPersonalOwnerProjectId(projectId) || isPersonalOwnerCapsuleId(capsule.id));
   if (!existingProject) {
     registry.registerProject({
       id: projectId,
-      name: capsule.name || `Project-${projectId}`,
+      name: capsuleIsPersonal ? PERSONAL_OWNER_PROJECT_NAME : (capsule.name || `Project-${projectId}`),
       dataRoot: resolvedDataRoot,
       state: 'open',
+      ...(capsuleIsPersonal ? { personalOwnerOnly: true } : {}),
       createdAt: capsule.createdAt || capsuleTimestamp,
       updatedAt: capsuleTimestamp,
     });
     registeredProject = 1;
   } else if (existingProject.state !== 'open') {
-    // Closing is an owner decision (remove, or a registry purge). A capsule
-    // re-registration is background bookkeeping and must never resurrect the
-    // row — nor re-attach its workspace — or the closed project returns on the
-    // next sync. Reopening a real project goes through createProject, which
-    // matches the path on an explicit open.
-    return { registeredProject, registeredWorkspace: 0 };
+    if (capsuleIsPersonal) {
+      registry.registerProject({
+        ...existingProject,
+        name: PERSONAL_OWNER_PROJECT_NAME,
+        state: 'open',
+        personalOwnerOnly: true,
+        updatedAt: Math.max(existingProject.updatedAt, capsuleTimestamp),
+      });
+    } else {
+      // Closing is an owner decision (remove, or a registry purge). A capsule
+      // re-registration is background bookkeeping and must never resurrect the
+      // row — nor re-attach its workspace — or the closed project returns on the
+      // next sync. Reopening a real project goes through createProject, which
+      // matches the path on an explicit open.
+      return { registeredProject, registeredWorkspace: 0 };
+    }
   } else {
-    const shouldUpdateProject = capsuleTimestamp > existingProject.updatedAt && Boolean(capsule.name) && capsule.name !== existingProject.name;
+    const shouldUpdateProject =
+      (capsuleTimestamp > existingProject.updatedAt && Boolean(capsule.name) && capsule.name !== existingProject.name) ||
+      (capsuleIsPersonal && !existingProject.personalOwnerOnly);
     if (shouldUpdateProject) {
       registry.registerProject({
         ...existingProject,
-        name: capsule.name || existingProject.name,
+        name: capsuleIsPersonal ? PERSONAL_OWNER_PROJECT_NAME : (capsule.name || existingProject.name),
+        ...(capsuleIsPersonal ? { personalOwnerOnly: true } : {}),
         updatedAt: Math.max(existingProject.updatedAt, capsuleTimestamp),
       });
     }
@@ -918,8 +956,10 @@ export function resolveWindowRecord(owner: WindowOwner): {
   capsuleId?: string;
   projectId?: string;
   workspaceId?: string;
+  personalOwnerOnly?: boolean;
 } {
   if (owner.kind !== 'project') return { title: ownerLabel(owner) };
+  const isPersonal = isPersonalOwnerProjectIdOrRecord(owner.projectId);
 
   // Look for unambiguous matching capsule in capsule store
   // A lone validated record speaks for the project; two records claiming one project is
@@ -969,6 +1009,7 @@ export function resolveWindowRecord(owner: WindowOwner): {
     capsuleId: capsule?.id,
     projectId: owner.projectId,
     workspaceId,
+    ...(isPersonal ? { personalOwnerOnly: true } : {}),
   };
 }
 
@@ -1019,6 +1060,7 @@ const projectContextPorts: ProjectContextPorts = {
 
 /** Resolve transfer ownership from project identity; ambiguous capsule claims never become a capsule-less destination. */
 function resolveProjectAssignment(projectId: string): { capsuleId?: string } | undefined {
+  if (isPersonalOwnerProjectIdOrRecord(projectId)) return undefined;
   if (!isKnownProjectId(projectId)) return undefined;
   const context = resolveProjectContext(projectContextPorts, { kind: 'projectId', projectId });
   if (context.kind !== 'project') return undefined;
@@ -1132,6 +1174,102 @@ let profileLease: ProfileLease | null = null;
 let bootSafeStart = false;
 let localIpcServer: LocalIpcServer | null = null;
 let liveMirrorServer: LiveMirrorServer | null = null;
+let personalOwnerLock: PersonalOwnerLockService | null = null;
+
+function isPersonalOwnerProjectIdOrRecord(projectId?: string | null): boolean {
+  if (!projectId) return false;
+  if (isPersonalOwnerProjectId(projectId)) return true;
+  try {
+    return projectRegistry.isPersonalOwnerProject(projectId);
+  } catch {
+    return false;
+  }
+}
+
+function broadcastPersonalOwnerLockState(): void {
+  if (!personalOwnerLock) return;
+  const state = personalOwnerLock.getUiState();
+  for (const shell of liveProjectShells()) {
+    for (const view of [shell.toolbarView, shell.sidebarView]) {
+      const contents = view?.webContents;
+      if (contents && !contents.isDestroyed()) {
+        safeSendWebContents(contents, PERSONAL_OWNER_CHANNELS.STATE_CHANGED, state);
+      }
+    }
+  }
+}
+
+function ensurePersonalOwnerLock(): PersonalOwnerLockService {
+  if (!personalOwnerLock) {
+    personalOwnerLock = new PersonalOwnerLockService();
+    personalOwnerLock.subscribe(() => {
+      broadcastPersonalOwnerLockState();
+    });
+  }
+  return personalOwnerLock;
+}
+
+function ensurePersonalOwnerSeeded(): void {
+  const forMeDir = StorageLocations.ensurePersonalOwnerWorkspaceDir();
+  if (capsuleManager) {
+    capsuleManager.ensurePersonalOwnerCapsule(forMeDir);
+  }
+  projectRegistry.ensurePersonalOwnerProject(forMeDir, StorageLocations.getControlPlaneDir());
+}
+
+function collectPersonalOwnerMemoryMask(): DiagnosticsMemoryMask {
+  const forMeTabPids = new Set<number>();
+  const nonForMeTabPids = new Set<number>();
+  const forMeChromePids = new Set<number>();
+  const nonForMeChromePids = new Set<number>();
+
+  const recordWcPid = (wc: Electron.WebContents | null | undefined, target: Set<number>): void => {
+    if (!wc || wc.isDestroyed()) return;
+    try {
+      const pid = wc.getOSProcessId();
+      if (pid > 0) target.add(pid);
+    } catch {}
+  };
+
+  for (const shell of liveProjectShells()) {
+    const shellIsPersonal = shell.owner.kind === 'project' && isPersonalOwnerProjectIdOrRecord(shell.owner.projectId);
+    const chromeTarget = shellIsPersonal ? forMeChromePids : nonForMeChromePids;
+    for (const view of [shell.toolbarView, shell.sidebarView, shell.frameBackdropView]) {
+      recordWcPid(view?.webContents, chromeTarget);
+    }
+  }
+
+  for (const host of tabAuthorities.hosts()) {
+    const hostIsPersonal = host.isPersonalOwnerHost();
+    for (const tab of host.getTabList()) {
+      const tabIsPersonal = hostIsPersonal || host.isPersonalOwnerTab(tab.id);
+      const target = tabIsPersonal ? forMeTabPids : nonForMeTabPids;
+      for (const pane of ['desktop', 'mobile'] as const) {
+        recordWcPid(host.getTabWebContents(tab.id, pane), target);
+      }
+    }
+  }
+
+  const maskedPids = new Set<number>();
+  for (const pid of forMeTabPids) {
+    maskedPids.add(pid);
+  }
+  for (const pid of forMeChromePids) {
+    if (!nonForMeTabPids.has(pid) && !nonForMeChromePids.has(pid)) {
+      maskedPids.add(pid);
+    }
+  }
+
+  const protectedPaths: string[] = [];
+  try {
+    protectedPaths.push(StorageLocations.getPersonalOwnerWorkspaceDir());
+  } catch {}
+  try {
+    protectedPaths.push(path.join(app.getPath('userData'), 'Partitions', 'for-me-owner'));
+  } catch {}
+
+  return { pids: maskedPids, protectedPaths };
+}
 // Identity journal: written BEFORE the lock is requested so a process that loses it still
 // leaves a record of the profile it chose. Never allowed to fail the boot.
 let bootIdentityJournalPath: string | null = null;
@@ -2310,6 +2448,13 @@ async function ensureProjectWindow(
   const key = ownerKey(owner);
 
   if (owner.kind === 'project') {
+    if ((intent === 'agent' || intent === 'agent-visible') && isPersonalOwnerProjectIdOrRecord(owner.projectId)) {
+      throw new CapabilityError(
+        'POLICY_DENIED',
+        `Project "${PERSONAL_OWNER_PROJECT_NAME}" is locked for owner use only and cannot be opened by agents.`,
+        { code: PERSONAL_OWNER_LOCK_CODE, projectId: owner.projectId },
+      );
+    }
     // New work: a committed quit has already counted every window it intends to end.
     // A join below is not new work, so only the creation path is gated.
     if (!liveShellFor(key)) assertApplicationAdmitsWork(closeReservations, `project window '${key}'`);
@@ -2805,6 +2950,13 @@ export function createEnsureProjectTabHost(
   deps: EnsureProjectTabHostDeps,
 ): (projectId: string, options?: { visible?: boolean }) => Promise<void> {
   return async (projectId, options) => {
+    if (isPersonalOwnerProjectIdOrRecord(projectId)) {
+      throw new CapabilityError(
+        'POLICY_DENIED',
+        `Project "${PERSONAL_OWNER_PROJECT_NAME}" is locked for owner use only and cannot host agent tabs.`,
+        { code: PERSONAL_OWNER_LOCK_CODE, projectId },
+      );
+    }
     if (!deps.isKnownProjectId(projectId)) {
       throw new CapabilityError(
         'TARGET_REQUIRED',
@@ -3200,6 +3352,7 @@ export function projectStoredStatuses(): ProjectStoredStatus[] {
     workspacePath: byId.get(entry.id)?.workspacePath ?? '',
     status: entry.status,
     statusReason: entry.reason,
+    ...(isPersonalOwnerProjectIdOrRecord(entry.id) ? { personalOwnerOnly: true } : {}),
     ...projectAppearanceOf(entry.id),
   }));
 }
@@ -3213,6 +3366,9 @@ export function projectStoredStatuses(): ProjectStoredStatus[] {
 let projectIntakeServer: ProjectIntakeServer | null = null;
 
 async function openWorkspaceWebTab(project: ProjectRecord, workspace: WorkspaceRecord): Promise<boolean> {
+  if (project.personalOwnerOnly || isPersonalOwnerProjectIdOrRecord(project.id)) {
+    return false;
+  }
   try {
     const owner = { kind: 'project', projectId: project.id } as const;
     const runtime = await ensureProjectWindow(owner, 'agent');
@@ -3300,6 +3456,7 @@ export function projectOpenListFor(sender: Electron.WebContents | undefined): Pr
         name: record.title || candidate.title,
         workspacePath: record.workspacePath || record.pathLabel || '',
         canAssignTerminal: resolveProjectAssignment(candidate.projectId) !== undefined,
+        ...(isPersonalOwnerProjectIdOrRecord(candidate.projectId) ? { personalOwnerOnly: true } : {}),
         ...(record.capsuleId ? { capsuleId: record.capsuleId } : {}),
         ...projectAppearanceOf(candidate.projectId),
         ...(candidate.projectId === currentProjectId ? { isCurrent: true } : {}),
@@ -3337,7 +3494,9 @@ export function renameProjectEntry(payload: unknown): ProjectRenameResult {
   if (!isKnownProjectId(validatedId)) {
     return { status: 'UNKNOWN_PROJECT', projectId: validatedId };
   }
-
+  if (isPersonalOwnerProjectIdOrRecord(validatedId)) {
+    return { status: 'FAILED', projectId: validatedId, reason: PERSONAL_OWNER_LOCK_CODE };
+  }
   const record = resolveWindowRecord({ kind: 'project', projectId: validatedId });
   let renamed = false;
   if (record.capsuleId && capsuleManager) {
@@ -3488,6 +3647,9 @@ export async function removeProjectEntry(payload: unknown): Promise<ProjectRemov
   }
   if (!isKnownProjectId(validatedId)) {
     return { status: 'UNKNOWN_PROJECT', projectId: validatedId };
+  }
+  if (isPersonalOwnerProjectIdOrRecord(validatedId)) {
+    return { status: 'FAILED', projectId: validatedId, reason: PERSONAL_OWNER_LOCK_CODE };
   }
 
   // The project's own window goes first, before any purge: it is closed through the
@@ -4389,6 +4551,46 @@ export const PROJECT_WINDOW_ROUTES: readonly IpcRoute[] = [
     kind: 'handle',
     run: (_target, event, args) => handleProjectWeb(event, args[0]),
   },
+  {
+    channel: PERSONAL_OWNER_CHANNELS.GET_STATE,
+    surface: PROJECT_WINDOW_ROUTE_SURFACES,
+    kind: 'handle',
+    run: () => ensurePersonalOwnerLock().getUiState(),
+  },
+  {
+    channel: PERSONAL_OWNER_CHANNELS.APPROVE,
+    surface: PROJECT_WINDOW_ROUTE_SURFACES,
+    kind: 'handle',
+    run: (_target, _event, args) => {
+      const payload = (args[0] && typeof args[0] === 'object' ? args[0] : {}) as { requestId?: unknown; ttlMinutes?: unknown };
+      const rawTtl = typeof payload.ttlMinutes === 'number' ? payload.ttlMinutes : PERSONAL_OWNER_DEFAULT_TTL_MINUTES;
+      const ttl = (rawTtl === 15 || rawTtl === 20 || rawTtl === 30 ? rawTtl : PERSONAL_OWNER_DEFAULT_TTL_MINUTES) as PersonalOwnerTtlMinutes;
+      return ensurePersonalOwnerLock().approveRequest(typeof payload.requestId === 'string' ? payload.requestId : '', ttl);
+    },
+  },
+  {
+    channel: PERSONAL_OWNER_CHANNELS.DENY,
+    surface: PROJECT_WINDOW_ROUTE_SURFACES,
+    kind: 'handle',
+    run: (_target, _event, args) => {
+      const payload = (args[0] && typeof args[0] === 'object' ? args[0] : {}) as { requestId?: unknown };
+      return ensurePersonalOwnerLock().denyRequest(typeof payload.requestId === 'string' ? payload.requestId : '');
+    },
+  },
+  {
+    channel: PERSONAL_OWNER_CHANNELS.LOCK_NOW,
+    surface: PROJECT_WINDOW_ROUTE_SURFACES,
+    kind: 'handle',
+    run: (_target, _event, args) => {
+      const payload = (args[0] && typeof args[0] === 'object' ? args[0] : {}) as { grantId?: unknown };
+      const grantId = typeof payload.grantId === 'string' ? payload.grantId.trim() : '';
+      if (grantId) {
+        const res = ensurePersonalOwnerLock().revokeGrant(grantId);
+        return { ok: res.ok, revokedCount: res.ok ? 1 : 0 };
+      }
+      return ensurePersonalOwnerLock().revokeAllGrants();
+    },
+  },
 ];
 
 /**
@@ -4516,12 +4718,40 @@ async function createWindow(): Promise<void> {
   const measuredTabAffiliation = (tabId: string): { projectId?: string; workspaceId?: string; capsuleId?: string } | undefined =>
     tabAmbient.measuredTabAffiliation(tabId);
 
+  const ownerLock = ensurePersonalOwnerLock();
   controlPlane = new ControlPlaneRuntime({
     projectId,
     workspaceId,
     dataRoot: StorageLocations.getControlPlaneDir(),
     allowEval: ALLOW_EVAL,
     projects: projectRegistry,
+    personalOwnerLock: ownerLock,
+    getPersonalOwnerMemoryMask: () => collectPersonalOwnerMemoryMask(),
+    resolveTabOwnership: (tabId) => {
+      const host = tabAuthorities.hostForTab(tabId);
+      if (!host) return undefined;
+      const row = host.getTabList().find((t) => t?.id === tabId);
+      const isPersonal = host.isPersonalOwnerHost() || host.isPersonalOwnerTab(tabId);
+      let sessPersonal = false;
+      try {
+        sessPersonal = isPersonalOwnerSession(host.getTabSession(tabId));
+      } catch {}
+      const aff = tabAmbient.measuredTabAffiliation(tabId);
+      const personal = isPersonal || sessPersonal || isPersonalOwnerProjectIdOrRecord(aff?.projectId);
+      return {
+        canonicalTabId: tabId,
+        projectId: aff?.projectId ?? row?.projectId ?? (personal ? PERSONAL_OWNER_PROJECT_ID : undefined),
+        workspaceId: aff?.workspaceId ?? (personal ? PERSONAL_OWNER_WORKSPACE_ID : undefined),
+        capsuleId: aff?.capsuleId ?? row?.capsuleId ?? (personal ? PERSONAL_OWNER_CAPSULE_ID : undefined),
+        partition: (personal || sessPersonal) ? PERSONAL_OWNER_PARTITION : undefined,
+        personalOwnerOnly: personal,
+      };
+    },
+    getTabDisplayHint: (tabId) => {
+      const host = tabAuthorities.hostForTab(tabId);
+      const row = host?.getTabList().find((t) => t?.id === tabId);
+      return row ? { tabTitle: row.title, tabUrl: row.url } : undefined;
+    },
     // Terminal scope for attachment-bound calls: an agent reaches only the split panes of the
     // terminal it runs in. The tab's own terminal (the host's per-tab record) names that terminal
     // and the control plane joins it with the attachment's origin terminal. Without this the control
@@ -4542,8 +4772,9 @@ async function createWindow(): Promise<void> {
     artifactStoreOptions: resolveArtifactStoreOptionsFromEnv(),
     getAutomationTabId: () => {
       for (const h of tabAuthorities.hosts()) {
+        if (h.isPersonalOwnerHost()) continue;
         const id = h.getAutomationTabId();
-        if (id) return id;
+        if (id && !h.isPersonalOwnerTab(id)) return id;
       }
       return null;
     },
@@ -4555,18 +4786,19 @@ async function createWindow(): Promise<void> {
     listUsableTabs: (boundTabId) => listUsableTabsForSession(boundTabId, {
       sourceForTab: (id) => {
         const host = hostForTabOrDegrade(id, 'controlPlane.listUsableTabs');
-        if (!host) return undefined;
+        if (!host || host.isPersonalOwnerHost() || host.isPersonalOwnerTab(id)) return undefined;
         return {
           managedTabIds: (bound) => host.getManagedTabIdsForBoundTab(bound),
-          isLive: (tabId) => host.hasTab(tabId),
-          isAllowed: (bound, tabId) => host.isTabAllowedForPrimary(bound, tabId),
-          urlOf: (tabId) => host.getTabUrl(tabId),
+          isLive: (tabId) => host.hasTab(tabId) && !host.isPersonalOwnerTab(tabId),
+          isAllowed: (bound, tabId) => !host.isPersonalOwnerTab(tabId) && host.isTabAllowedForPrimary(bound, tabId),
+          urlOf: (tabId) => (host.isPersonalOwnerTab(tabId) ? undefined : host.getTabUrl(tabId)),
         };
       },
       failoverOf: (staleTabId) => {
         for (const host of tabAuthorities.hosts()) {
+          if (host.isPersonalOwnerHost()) continue;
           const survivor = host.getFailoverTargetTab(staleTabId);
-          if (survivor) return survivor;
+          if (survivor && !host.isPersonalOwnerTab(survivor)) return survivor;
         }
         return undefined;
       },
@@ -4583,8 +4815,9 @@ async function createWindow(): Promise<void> {
     resolveFailoverTabId: (staleTabId) => {
       if (!staleTabId) return undefined;
       for (const host of tabAuthorities.hosts()) {
+        if (host.isPersonalOwnerHost()) continue;
         const target = host.getFailoverTargetTab(staleTabId);
-        if (target) return target;
+        if (target && !host.isPersonalOwnerTab(target)) return target;
       }
       return undefined;
     },
@@ -4749,13 +4982,16 @@ async function createWindow(): Promise<void> {
       hostForTabOrDegrade(primaryOrBoundTabId, 'port.isTabAllowed')?.isTabAllowedForPrimary(primaryOrBoundTabId, requestedTabId) ?? false,
     describeTabOwnership: (boundTabId, targetTabId) => hostForTabOrDegrade(boundTabId, 'port.describeTabOwnership')?.describeTabOwnership(boundTabId, targetTabId),
     isTabSplit: (tabId) => hostForTabOrDegrade(tabId, 'port.isTabSplit')?.isTabSplit(tabId),
-    getTabList: () => tabAuthorities.hosts().flatMap((h) => h.getTabList()),
+    getTabList: () => tabAuthorities.hosts()
+      .filter((h) => !h.isPersonalOwnerHost())
+      .flatMap((h) => h.getTabList().filter((tab) => !h.isPersonalOwnerTab(tab.id))),
     getSessionTabList: (boundTabId) => hostForTabOrDegrade(boundTabId, 'port.getSessionTabList')?.getSessionTabRecords(boundTabId) ?? [],
     getFailoverTargetTab: (tabId) => {
       if (!tabId) return undefined;
       for (const host of tabAuthorities.hosts()) {
+        if (host.isPersonalOwnerHost()) continue;
         const target = host.getFailoverTargetTab(tabId);
-        if (target) return target;
+        if (target && !host.isPersonalOwnerTab(target)) return target;
       }
       return undefined;
     },
@@ -4766,21 +5002,39 @@ async function createWindow(): Promise<void> {
     // ('') — never whichever window was created first. The automation-target owner is
     // unambiguous and answers for real.
     getActiveTabId: () => {
-      const hosts = tabAuthorities.hosts();
-      const automationHost = hosts.find((h) => h.getAutomationTabId() != null);
-      if (automationHost) return automationHost.getActiveTabId();
-      return hosts.length === 1 ? hosts[0]!.getActiveTabId() : '';
+      const hosts = tabAuthorities.hosts().filter((h) => !h.isPersonalOwnerHost());
+      const automationHost = hosts.find((h) => {
+        const id = h.getAutomationTabId();
+        return id != null && !h.isPersonalOwnerTab(id);
+      });
+      if (automationHost) {
+        const active = automationHost.getActiveTabId();
+        return active && !automationHost.isPersonalOwnerTab(active) ? active : '';
+      }
+      if (hosts.length === 1) {
+        const active = hosts[0]!.getActiveTabId();
+        return active && !hosts[0]!.isPersonalOwnerTab(active) ? active : '';
+      }
+      return '';
     },
     getAutomationTabId: () => {
       for (const h of tabAuthorities.hosts()) {
+        if (h.isPersonalOwnerHost()) continue;
         const id = h.getAutomationTabId();
-        if (id) return id;
+        if (id && !h.isPersonalOwnerTab(id)) return id;
       }
       return null;
     },
     setAutomationTabId: (tabId) => {
       for (const h of tabAuthorities.hosts()) {
         if (tabId && h.hasTab(tabId)) {
+          if (h.isPersonalOwnerHost() || h.isPersonalOwnerTab(tabId)) {
+            throw new CapabilityError(
+              'POLICY_DENIED',
+              `Project "${PERSONAL_OWNER_PROJECT_NAME}" tabs cannot be bound as agent automation targets.`,
+              { code: PERSONAL_OWNER_LOCK_CODE, tabId },
+            );
+          }
           h.setAutomationTabId(tabId);
         } else {
           h.setAutomationTabId(undefined);
@@ -4816,7 +5070,7 @@ async function createWindow(): Promise<void> {
         query,
       ),
     resolveProjectForWorkspace: async (workspacePath) => {
-      if (!capsuleManager) return null;
+      if (!capsuleManager || isPersonalOwnerPath(workspacePath)) return null;
       return ensureProjectForWorkspace(
         {
           registry: projectRegistry,
@@ -5147,9 +5401,9 @@ async function createWindow(): Promise<void> {
         // while exactly one project window is live; with several the call has to name its window
         // (startSession / rebind), and with none there is nothing to pin.
         const projectHosts = liveProjectShells()
-          .filter((candidate) => candidate.owner.kind === 'project')
+          .filter((candidate) => candidate.owner.kind === 'project' && !isPersonalOwnerProjectIdOrRecord(candidate.owner.projectId))
           .map((candidate) => tabAuthorities.hostForShell(candidate))
-          .filter((candidateHost): candidateHost is NativeTabHost => candidateHost !== undefined);
+          .filter((candidateHost): candidateHost is NativeTabHost => candidateHost !== undefined && !candidateHost.isPersonalOwnerHost());
         const soleHost = projectHosts.length === 1 ? projectHosts[0] : undefined;
         const automationTarget = soleHost?.getAutomationTarget() as
           | { tabId: string; url?: string; documentGeneration?: number }
@@ -5185,6 +5439,8 @@ async function createWindow(): Promise<void> {
       plane
     );
     bridgeServer.setControlPlane(plane);
+    bridgeServer.setPersonalOwnerLock(ownerLock);
+    browserPortLocal.setPersonalOwnerLock(ownerLock);
     bridgeServer.setCloseAdmission(closeReservations);
     // Mint routing: a terminal's agent anchor must be created on the window that owns
     // the terminal and stamped with the terminal's own capsule — never the bootstrap
@@ -5201,6 +5457,7 @@ async function createWindow(): Promise<void> {
       projectCapsuleId: (projectId) => resolveProjectAssignment(projectId)?.capsuleId,
       capsuleProjectId: (capsuleId) => capsuleManager?.list().find((c) => c.id === capsuleId)?.projectId || undefined,
       ensureProjectHost: async (projectId) => {
+        if (isPersonalOwnerProjectIdOrRecord(projectId)) return null;
         if (!isKnownProjectId(projectId)) return null;
         const { host, created } = await ensureProjectWindow({ kind: 'project', projectId }, 'agent');
         if (created) recordLifecycleEvent('project-window.reopened-off-screen', { projectId, reason: 'agent-mint' });
@@ -5225,7 +5482,7 @@ async function createWindow(): Promise<void> {
     if (!isShuttingDown && process.env.ANTIFAN_LIVE_MIRROR !== '0') {
       const mirror = new LiveMirrorServer({
         port: Number(process.env.ANTIFAN_LIVE_MIRROR_PORT) || (IS_PROD ? 20134 : 20135),
-        hosts: () => tabAuthorities.hosts().map(toMirrorHost),
+        hosts: () => tabAuthorities.hosts().filter((h) => !h.isPersonalOwnerHost()).map(toMirrorHost),
         discoveryPath: path.join(process.env.ANTIFAN_CONFIG_DIR || StorageLocations.getConfigDir(), IS_DEV ? 'live-mirror-dev.json' : 'live-mirror.json'),
         writeDiscovery: (filePath, content) => atomicWriteWithDacl(filePath, content),
         log: (message) => console.warn(message),
@@ -5247,11 +5504,16 @@ async function createWindow(): Promise<void> {
         localIpcServer = new LocalIpcServer();
         await localIpcServer.start(bridgePort, () => {
           const activeCapsule = capsuleManager?.getActive();
+          const activeCapsuleId =
+            activeCapsule && !activeCapsule.personalOwnerOnly && !isPersonalOwnerCapsuleId(activeCapsule.id)
+              ? activeCapsule.id
+              : undefined;
           const activePartition = sharedServiceHostOrThrow().getSharedProfilePartition('clean');
           const allowedDomains = new Set<string>(DEFAULT_EXTENSION_ALLOWED_DOMAINS);
           for (const host of tabAuthorities.hosts()) {
+            if (host.isPersonalOwnerHost()) continue;
             for (const tab of host.getTabList()) {
-              if (!tab?.url) continue;
+              if (!tab?.url || host.isPersonalOwnerTab(tab.id)) continue;
               try {
                 const parsed = new URL(tab.url);
                 if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
@@ -5270,7 +5532,7 @@ async function createWindow(): Promise<void> {
           return {
             token: grant.grantToken,
             port: bridgePort,
-            activeCapsuleId: activeCapsule?.id,
+            activeCapsuleId,
             activePartition,
           };
         }, StorageLocations.getRuntimeDir());
@@ -5344,6 +5606,7 @@ app.whenReady().then(async () => {
     const defaultDir = fs.existsSync('E:/Work') ? 'E:/Work' : (fs.existsSync('E:\\Work') ? 'E:\\Work' : process.cwd());
     capsuleManager.create('Default Workspace', defaultDir);
   }
+  ensurePersonalOwnerSeeded();
   synchronizeCapsulesWithRegistry(capsuleManager, projectRegistry, StorageLocations.getControlPlaneDir());
   registerPreviewProtocolHandler(capsuleManager);
   startProjectIntake();
@@ -5588,6 +5851,10 @@ function shutdown(): Promise<void> {
       for (const h of tabAuthorities.hosts()) h.dispose();
     });
     await step('bridgeServer.dispose', () => bridgeServer?.dispose());
+    await step('personalOwnerLock.dispose', () => {
+      personalOwnerLock?.dispose();
+      personalOwnerLock = null;
+    });
     await step('localIpcServer.close', () => localIpcServer?.close());
     await step('desktopNotifications.dispose', () => stopDesktopNotifications());
     stopDiskPressureWatch?.();

@@ -439,14 +439,21 @@ const DEFAULT_LEADER_JOBS_ROOT = 'E:/Work/scratch/leader';
  * `ANTIFAN_EXTRA_FILE_ROOTS`. Relative entries are dropped: a relative root would depend on the process
  * working directory. Read per call so an override takes effect without a restart.
  */
+const BLOCKED_PERSONAL_PATH_RE = /(?:^|[\\/])(?:antifan[\\/]for-me|partitions[\\/]for-me-owner)(?:[\\/]|$)/i;
+
 export function extraFileRoots(env: NodeJS.ProcessEnv = process.env): string[] {
   const jobs = env.LEADER_JOBS_ROOT?.trim();
   const roots = [resolve(jobs && jobs.length > 0 ? jobs : DEFAULT_LEADER_JOBS_ROOT)];
+  const forMeEnv = env.ANTIFAN_FOR_ME_DIR?.trim();
+  const forMeKey = forMeEnv ? (process.platform === 'win32' ? resolve(forMeEnv).toLowerCase() : resolve(forMeEnv)) : '';
   for (const entry of String(env.ANTIFAN_EXTRA_FILE_ROOTS ?? '').split(';')) {
     const trimmed = entry.trim();
     if (!trimmed || !isAbsolute(trimmed)) continue;
     const resolved = resolve(trimmed);
     const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    if (BLOCKED_PERSONAL_PATH_RE.test(key) || (forMeKey && (key === forMeKey || key.startsWith(`${forMeKey}${process.platform === 'win32' ? '\\' : '/'}`)))) {
+      continue;
+    }
     if (!roots.some((known) => (process.platform === 'win32' ? known.toLowerCase() : known) === key)) roots.push(resolved);
   }
   return roots;
@@ -455,7 +462,7 @@ export function extraFileRoots(env: NodeJS.ProcessEnv = process.env): string[] {
 /** Extensions a tool may write (or overwrite) under an extra root: evidence artifacts, never source or scripts. */
 export const EXTRA_ROOT_WRITE_EXTENSIONS: readonly string[] = ['.png', '.jpg', '.jpeg', '.webp', '.html', '.htm', '.json', '.txt', '.md', '.csv'];
 
-const EXTRA_ROOT_FORBIDDEN_SEGMENTS: readonly string[] = ['.git', '.omp', '.ssh', 'node_modules'];
+const EXTRA_ROOT_FORBIDDEN_SEGMENTS: readonly string[] = ['.git', '.omp', '.ssh', 'node_modules', 'for-me-owner'];
 const EXTRA_ROOT_FORBIDDEN_SUFFIXES: readonly string[] = ['.pem', '.key', '.pfx'];
 /** File-name endings of the notes a Leader job keeps next to its ledger. */
 const EXTRA_ROOT_LEDGER_SUFFIXES: readonly string[] = ['.report.md', '.prompt.md', '.followup.md'];

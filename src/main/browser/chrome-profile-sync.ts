@@ -702,6 +702,16 @@ export class ChromeProfileSyncManager {
     let cookiesCount = 0;
     let cdpNote = '';
     if (targetSession && targetSession.cookies) {
+      const { isPersonalOwnerSession } = require('./browser-session-partition') as typeof import('./browser-session-partition');
+      if (isPersonalOwnerSession(targetSession)) {
+        return {
+          success: false,
+          cookiesCount: 0,
+          bookmarksCount: bookmarks.length,
+          hasLiveCookies: false,
+          message: 'FOR_ME_LOCKED: Chrome profile sync cannot write into owner personal partition persist:for-me-owner.',
+        };
+      }
       try {
         const cdp = await this.hydrateCookiesViaOwnedChrome(profileId, profilePath, targetSession);
         if (cdp.count > 0) {

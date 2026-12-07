@@ -8,6 +8,7 @@ import { BrowserControlPort, BrowserWaitCondition, BrowserWaitParams, buildRefLo
 import { LIST_TAB_FIELDS, isLocalFileNavigationUrl, isLocalDocumentTarget, type BrowserWaitResult, type CheckedEvalResult } from './browser-control-port';
 import { CapabilityCatalogue } from './capability-catalogue';
 import { resolveCallerWorkspaceRoot } from './file-capabilities';
+import { assertPathNotPersonalOwner } from '../security/personal-owner-lock';
 import { PlatformDetector } from '../qa/scanners/platform-detector';
 import { loadOrBootstrapBaseline, evaluateSettingsRatchet, type SettingsFinding } from '../qa/settings-ratchet';
 import { LiquidErrorScanner } from '../qa/scanners/liquid-error-scanner';
@@ -1685,6 +1686,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     const resolvedTarget = path.isAbsolute(params.expressionFile)
       ? params.expressionFile
       : path.resolve(rootPath, params.expressionFile);
+    assertPathNotPersonalOwner(resolvedTarget);
     let safePath = confineWorkspaceRoot(resolvedTarget, rootPath);
     // `confineWorkspaceRoot` falls back to the root itself when the candidate
     // escapes it, and a directory is not an expression source either way.
@@ -1742,6 +1744,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     const resolvedProjectId = await browser.ensureHostForNewTab({
       target: context?.browserTarget,
       authenticatedProjectId: context?.projectId,
+      attachmentId: (context as { attachmentId?: string } | undefined)?.attachmentId,
       ...(requestedProjectId ? { requestedProjectId } : {}),
       ...(params.workspacePath !== undefined ? { workspacePath: params.workspacePath } : {}),
       url: params.url,
@@ -1754,6 +1757,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     const openContext = {
       target: context?.browserTarget,
       authenticatedProjectId: context?.projectId,
+      attachmentId: (context as { attachmentId?: string } | undefined)?.attachmentId,
       ...(bind === false ? { bind } : {}),
     };
     const requestedUrl = params.url;
@@ -1811,6 +1815,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     const resolvedTarget = path.isAbsolute(requested)
       ? requested
       : path.resolve(rootPath, requested);
+    assertPathNotPersonalOwner(resolvedTarget);
     const safePath = confineWorkspaceRoot(resolvedTarget, rootPath);
     // `confineWorkspaceRoot` falls back to the root itself when the candidate
     // escapes it. Writing there is never the caller's intent and a directory

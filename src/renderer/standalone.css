@@ -1047,3 +1047,218 @@ body.is-web-shown #terminal {
     height: 24px;
   }
 }
+
+/* "For Me" Owner-Locked Personal Project */
+.project-personal-lock-badge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.36);
+}
+
+.project-personal-lock-badge[hidden] {
+  display: none;
+}
+
+.terminal-tab-category-header.is-personal-owner {
+  border-left: 2px solid rgba(245, 158, 11, 0.65);
+}
+
+.project-open-row-personal {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.36);
+}
+
+.for-me-unlock-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  background: rgba(180, 83, 9, 0.24);
+  border-bottom: 1px solid rgba(245, 158, 11, 0.42);
+  color: #fef3c7;
+  font-size: 12px;
+}
+
+.for-me-unlock-banner[hidden] {
+  display: none;
+}
+
+.for-me-unlock-banner-text {
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.for-me-lock-now-btn {
+  flex: 0 0 auto;
+  padding: 3px 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(248, 113, 113, 0.55);
+  background: rgba(185, 28, 28, 0.45);
+  color: #fee2e2;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.for-me-lock-now-btn:hover {
+  background: rgba(220, 38, 38, 0.6);
+}
+
+.for-me-approval-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(8, 12, 20, 0.72);
+}
+
+.for-me-approval-modal {
+  width: min(440px, 100%);
+  padding: 16px;
+  border-radius: 12px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: #151c28;
+  color: #e2e8f0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.for-me-approval-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.for-me-approval-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: #fde68a;
+}
+
+.for-me-approval-pending-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(245, 158, 11, 0.18);
+  color: #fde68a;
+}
+
+.for-me-approval-pending-badge[hidden] {
+  display: none;
+}
+
+.for-me-approval-desc {
+  margin: 0;
+  font-size: 12px;
+  color: #cbd5e1;
+  line-height: 1.45;
+}
+
+.for-me-approval-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  font-size: 12px;
+}
+
+.for-me-approval-row {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+
+.for-me-approval-row[hidden] {
+  display: none;
+}
+
+.for-me-approval-key {
+  flex: 0 0 64px;
+  color: #94a3b8;
+  font-weight: 600;
+}
+
+.for-me-approval-val {
+  flex: 1 1 auto;
+  color: #f8fafc;
+  word-break: break-word;
+}
+
+.for-me-approval-url {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: #93c5fd;
+}
+
+.for-me-ttl-group {
+  display: flex;
+  gap: 8px;
+}
+
+.for-me-ttl-btn {
+  flex: 1 1 0;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(30, 41, 59, 0.72);
+  color: #cbd5e1;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.for-me-ttl-btn.is-selected {
+  border-color: #f59e0b;
+  background: rgba(245, 158, 11, 0.22);
+  color: #fde68a;
+}
+
+.for-me-approval-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.for-me-approve-btn {
+  padding: 7px 14px;
+  border-radius: 8px;
+  border: 1px solid rgba(245, 158, 11, 0.65);
+  background: #d97706;
+  color: #0b1120;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.for-me-approve-btn:hover {
+  background: #f59e0b;
+}

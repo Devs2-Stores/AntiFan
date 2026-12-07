@@ -10,8 +10,10 @@ import {
   AuthenticatedCapabilityContext,
   TerminalWaitInput,
   TerminalWaitResult,
+  isPersonalOwnerCapsuleId,
   type TargetStaleCause,
 } from '../../shared/control-plane-contracts';
+import { createForMeLockedError, isPersonalOwnerPath } from '../security/personal-owner-lock';
 import type { TerminalRunSnapshot } from '../../shared/contracts';
 import { SHARE_TAB_GUIDANCE } from '../../shared/tab-sharing';
 import { LeaderRegistry, type LeaderMintedRecord } from '../leader/leader-registry';
@@ -1159,6 +1161,9 @@ async function executeLeaderWorkerPlacement(
   name: string,
   pacing: LeaderMintPacing
 ): Promise<{ sessionId: string; cwd: string; workerOf: string; ownerKey?: string; capsuleId?: string; minted?: { capsuleId: string }; warning?: string }> {
+  if (isPersonalOwnerPath(cwd)) {
+    throw createForMeLockedError('Cannot place a Leader worker terminal inside personal project "For Me".');
+  }
   const port = getLeaderPlacementPort();
   if (!port) {
     throw new CapabilityError(
@@ -2198,6 +2203,9 @@ export function registerTerminalCapabilities(
       params: { cwd?: string; name?: string; capsuleId?: string; parentId?: string; initialCols?: number; initialRows?: number; reuse?: boolean; workerKind?: SpawnWorkerKind; queue?: boolean },
       context?: CapabilityRequestContext | AuthenticatedCapabilityContext
     ) => serializeCreatePerTab(context, async () => {
+      if (isPersonalOwnerPath(params.cwd) || isPersonalOwnerCapsuleId(params.capsuleId)) {
+        throw createForMeLockedError('Agent terminals cannot be created inside personal project "For Me".');
+      }
       if (params.queue !== undefined && typeof params.queue !== 'boolean') {
         throw new CapabilityError('INVALID_ARGUMENT', 'queue must be a boolean');
       }

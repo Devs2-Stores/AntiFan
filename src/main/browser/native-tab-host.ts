@@ -116,7 +116,21 @@ import {
 import type { SemanticElementDescriptor } from './semantic-ref-types';
 import { planWorkerTabClose, type WorkerTabCloseCandidate, type WorkerTabKeepReason } from './worker-tab-reaper';
 import { generateCollectionNonce, validateCollectionEnvelope } from './semantic-ref-types';
-import { CapabilityError, CONTROL_PLANE_DEFAULT_PROJECT_ID, type CapabilityErrorCode } from '../../shared/control-plane-contracts';
+import {
+  CapabilityError,
+  CONTROL_PLANE_DEFAULT_PROJECT_ID,
+  PERSONAL_OWNER_LOCK_CODE,
+  PERSONAL_OWNER_PARTITION,
+  PERSONAL_OWNER_PROJECT_ID,
+  isPersonalOwnerProjectId,
+  type CapabilityErrorCode,
+} from '../../shared/control-plane-contracts';
+import {
+  createForMeLockedError,
+  isPersonalOwnerPartitionName,
+  isPersonalOwnerPath,
+  resolveEffectiveTabPartition,
+} from '../security/personal-owner-lock';
 import { PROJECT_WINDOWS_SAVED_TABS_VERSION } from './saved-tabs-migration';
 import { isBenchmarkEnabled, recordBenchmark } from '../benchmark/telemetry';
 import { AsyncThemeQaQueue } from '../qa/async-qa-job-queue';
@@ -2508,9 +2522,22 @@ export class NativeTabHost extends EventEmitter {
     });
   }
 
+  public isPersonalOwnerHost(): boolean {
+    const owner = this.shell?.owner;
+    return Boolean(owner && owner.kind === 'project' && isPersonalOwnerProjectId(owner.projectId));
+  }
+
+  public isPersonalOwnerTab(tabId: string): boolean {
+    if (this.isPersonalOwnerHost()) return true;
+    const tab = this.tabs?.get(tabId);
+    if (!tab) return false;
+    return isPersonalOwnerProjectId(tab.projectId) || isPersonalOwnerPartitionName(tab.state.partition);
+  }
+
   private setupVaultIpc(): void {
     LocalSessionVault.getInstance().registerIpcHandlers(
       (_event?: unknown, payload?: unknown) => {
+        if (this.isPersonalOwnerHost()) return null;
         const options = (payload && typeof payload === 'object') ? (payload as Record<string, unknown>) : undefined;
         // Explicit tabId requested: ensure authority and return that tab's session.
         // An in-memory ephemeral tab is refused outright — writing credentials there
@@ -2521,6 +2548,7 @@ export class NativeTabHost extends EventEmitter {
           const tabId = options.tabId;
           const tab = this.tabs.get(tabId);
           if (!tab) return null;
+          if (this.isPersonalOwnerTab(tabId)) return null;
           const sender = this.getEventSenderWebContents(_event);
           const senderInfo = this.findTabByWebContents(sender);
           const isAgent = senderInfo && (senderInfo.tab.state.ephemeral === true || senderInfo.tabId === this.automationTabId);
@@ -2536,6 +2564,7 @@ export class NativeTabHost extends EventEmitter {
           return this.resolveTargetProfileSession(options.profileId);
         }
         if (typeof options?.partition === 'string' && options.partition.length > 0) {
+          if (isPersonalOwnerPartitionName(options.partition)) return null;
           if (this.isValidCapsulePartition(options.partition)) {
             return session.fromPartition(options.partition);
           }
@@ -3386,6 +3415,9 @@ export class NativeTabHost extends EventEmitter {
     surface: ['sidebar', 'terminalPopout'],
     run: ({ host }, event, args) => {
       const cwd = typeof args[0] === 'string' ? args[0] : undefined;
+      if (host.isPersonalOwnerHost() || isPersonalOwnerPath(cwd)) {
+        return false;
+      }
       const senderInfo = host.findTabByWebContents(event?.sender);
       const isAgent = senderInfo && (senderInfo.tab.state.ephemeral === true || senderInfo.tabId === host.automationTabId);
       // An omitted cwd means "this window's workspace", never the process-wide last
@@ -3700,6 +3732,9 @@ export class NativeTabHost extends EventEmitter {
     run: async ({ host }, event, args) => {
       host.assertApplicationAdmitsHostWork('antifan:terminal:new-session');
       const cwd = typeof args[0] === 'string' ? args[0] : undefined;
+      if (host.isPersonalOwnerHost() || isPersonalOwnerPath(cwd)) {
+        return { ok: false, reason: PERSONAL_OWNER_LOCK_CODE, error: 'Project "For Me" không cho phép mở terminal' };
+      }
       const senderInfo = host.findTabByWebContents(event?.sender);
       const isAgent = senderInfo && (senderInfo.tab.state.ephemeral === true || senderInfo.tabId === host.automationTabId);
       // An explicit cwd is honoured, but provenance is not the caller's to choose: the new
@@ -4737,6 +4772,9 @@ export class NativeTabHost extends EventEmitter {
       if (!realPath) {
         return { ok: false, reason: 'FOLDER_INVALID', message: `'${chosen}' is not a readable directory` };
       }
+      if (host.isPersonalOwnerHost() || isPersonalOwnerPath(realPath)) {
+        return { ok: false, reason: 'FOLDER_NOT_OWNED', message: 'Project "For Me" không cho phép mở terminal agent' };
+      }
       // A folder a window may mint into is its own workspace's: a project window naming a
       // foreign folder would land an owned terminal behind a path that window was never
       // shown, so it is refused rather than secretly re-owned. The shared manager owns no
@@ -4878,6 +4916,9 @@ export class NativeTabHost extends EventEmitter {
         realPath = '';
       }
       if (!realPath) return { ok: false, reason: 'FOLDER_INVALID', message: `'${folder}' is not a readable directory` };
+      if (host.isPersonalOwnerHost() || isPersonalOwnerPath(realPath)) {
+        return { ok: false, reason: 'FOLDER_NOT_OWNED', message: 'Project "For Me" không cho phép mở Space hoặc terminal' };
+      }
       if (!host.isSharedTerminalManagerSender(senderId)) {
         const ownRoot = host.resolveWindowWorkspaceRoot();
         if (!ownRoot || canonicalFolderKey(ownRoot) !== canonicalFolderKey(realPath)) {
@@ -4997,6 +5038,9 @@ export class NativeTabHost extends EventEmitter {
         realPath = '';
       }
       if (!realPath) return { ok: false, reason: 'FOLDER_INVALID', message: `'${folder}' is not a readable directory` };
+      if (host.isPersonalOwnerHost() || isPersonalOwnerPath(realPath)) {
+        return { ok: false, reason: 'FOLDER_NOT_OWNED', message: 'Project "For Me" không cho phép mở Space hoặc terminal' };
+      }
       const isManager = host.isSharedTerminalManagerSender(senderId);
       if (!isManager) {
         const ownRoot = host.resolveWindowWorkspaceRoot();
@@ -5116,6 +5160,9 @@ export class NativeTabHost extends EventEmitter {
       // project id Main's own directory cannot resolve are answered, not attempted.
       if (!sessionId || !projectId) {
         return refused('INVALID_PAYLOAD', 'assign-project needs both a sessionId and a projectId');
+      }
+      if (isPersonalOwnerProjectId(projectId)) {
+        return refused('PROJECT_UNAVAILABLE', 'Project "For Me" là không gian cá nhân, không thể gán terminal');
       }
       const assignment = host.projectAssignmentFor(projectId);
       if (!assignment) {
@@ -8096,6 +8143,7 @@ export class NativeTabHost extends EventEmitter {
       title: this.shell?.title ?? '',
       ...(this.shell?.pathLabel ? { pathLabel: this.shell.pathLabel } : {}),
       ...(workspacePath ? { workspacePath } : {}),
+      ...(this.isPersonalOwnerHost() ? { personalOwnerOnly: true } : {}),
     };
   }
 
@@ -8263,9 +8311,8 @@ export class NativeTabHost extends EventEmitter {
   public isValidCapsulePartition(partition: string): boolean {
     if (!partition || typeof partition !== 'string') return false;
     const clean = partition.trim();
-    // A named cookie jar belongs to the one account an agent opened it for; no
-    // partition-addressed credential route (cookie import, extension grant) may reach it.
-    if (isCookieJarPartition(clean)) return false;
+    // "For Me" personal owner partition and named cookie jars cannot be addressed via partition routes.
+    if (isCookieJarPartition(clean) || isPersonalOwnerPartitionName(clean)) return false;
     if (clean.startsWith('persist:profile-') || clean.startsWith('ephemeral-profile-')) {
       return true;
     }
@@ -8325,6 +8372,9 @@ export class NativeTabHost extends EventEmitter {
     const tabId = typeof input.tabId === 'string' && input.tabId ? input.tabId : this.activeTabId;
     const tab = this.tabs.get(tabId);
     if (!tab) return { ok: false, error: 'TAB_NOT_FOUND' };
+    if (this.isPersonalOwnerTab(tabId)) {
+      return { ok: false, error: `${PERSONAL_OWNER_LOCK_CODE}: Xuất cookie bị cấm trên project cá nhân "For Me".` };
+    }
     const partition = tab.state.partition || 'persist:default';
     const rawDomain = typeof input.domain === 'string' ? input.domain.trim().toLowerCase() : 'facebook.com';
     const domain = /^[a-z0-9][a-z0-9.-]{0,252}$/.test(rawDomain) ? rawDomain : 'facebook.com';
@@ -8355,6 +8405,9 @@ export class NativeTabHost extends EventEmitter {
   public async getLighthouseTabContext(tabId: string): Promise<{ url: string; cookies: Electron.Cookie[] }> {
     const tab = this.tabs.get(tabId);
     if (!tab) throw new Error(`TAB_NOT_FOUND: ${tabId}`);
+    if (this.isPersonalOwnerTab(tabId)) {
+      throw createForMeLockedError('Lighthouse cannot inspect tabs or cookies in personal project "For Me".');
+    }
     const partition = tab.state.partition || 'persist:default';
     const cookies = await this.getPartitionSession(partition).cookies.get({});
     return { url: this.getTabUrl(tabId), cookies };
@@ -9233,18 +9286,27 @@ export class NativeTabHost extends EventEmitter {
         throw new CapabilityError('INVALID_ARGUMENT', 'cookieJar cannot be combined with an ephemeral tab', { cookieJar, ephemeral: true });
       }
     }
-    let partition: string;
+    const isPersonalHost = this.isPersonalOwnerHost();
+    let defaultPartition: string;
     if (cookieJar !== undefined) {
       // Wins over `isolateSession` and the internal `partition` option: a named jar is an
       // explicit request for exactly this jar, and its prefix can never be a profile or capsule one.
-      partition = deriveCookieJarPartition(cookieJar, userAgentMode);
+      defaultPartition = deriveCookieJarPartition(cookieJar, userAgentMode);
     } else if (options?.partition && typeof options.partition === 'string') {
-      partition = options.partition.trim();
+      defaultPartition = options.partition.trim();
     } else if (options?.isolateSession) {
-      partition = deriveCapsulePartition(capsuleIdForTab, userAgentMode, isEphemeral);
+      defaultPartition = deriveCapsulePartition(capsuleIdForTab, userAgentMode, isEphemeral);
     } else {
-      partition = this.getSharedProfilePartition(userAgentMode, isEphemeral);
+      defaultPartition = this.getSharedProfilePartition(userAgentMode, isEphemeral);
     }
+    const partitionResolution = resolveEffectiveTabPartition({
+      isPersonalOwnerHost: isPersonalHost,
+      requestedPartition: options?.partition,
+      cookieJar,
+      capsulePartition: options?.isolateSession ? defaultPartition : undefined,
+      defaultPartition,
+    });
+    const partition = partitionResolution.partition;
     // A popup lives in its opener's already configured session, never a partition of its own.
     if (!popup) configureBrowserSessionPartition(partition, userAgentMode);
     const view = popup?.view ?? new WebContentsView({
@@ -9263,7 +9325,7 @@ export class NativeTabHost extends EventEmitter {
     const rawPresetId = options?.devicePresetId || (options?.mobile ? 'iphone-15' : undefined);
     const initialPreset = findDevicePreset(rawPresetId);
     const initialDevicePresetId = initialPreset?.id || (options?.mobile ? 'iphone-15' : 'responsive');
-    const tabCookieJar = cookieJarNameOfPartition(partition, userAgentMode);
+    const tabCookieJar = partitionResolution.forcedPersonalOwner ? undefined : cookieJarNameOfPartition(partition, userAgentMode);
     const state: AntiFanTab = {
       id,
       url,
@@ -9299,6 +9361,7 @@ export class NativeTabHost extends EventEmitter {
       state,
       focusedPane: 'desktop',
       lastActiveAt: Date.now(),
+      ...(isPersonalHost ? { projectId: PERSONAL_OWNER_PROJECT_ID } : {}),
       ...(options?.plane !== undefined ? { mintedByAutomation: true } : {}),
       ...(createdByTerminalId ? { createdByTerminalId } : {}),
     };
@@ -17372,11 +17435,13 @@ export class NativeTabHost extends EventEmitter {
     const id = this.createTab(isUnloadedStub ? 'about:blank' : safeUrl, false, {
       capsuleId: migrated.capsuleId,
       userAgentMode: migrated.userAgentMode,
-      // The jar the tab was saved in, so a restored tab keeps its logins.
-      ...(migrated.cookieJar ? { cookieJar: migrated.cookieJar } : {}),
+      // Personal owner host always pins persist:for-me-owner and never restores bot cookie jars.
+      ...(!this.isPersonalOwnerHost() && migrated.cookieJar ? { cookieJar: migrated.cookieJar } : {}),
     });
     for (const sourceId of sourceIds) opts.oldIdToNewId.set(sourceId, id);
-    const persistedProjectId = typeof rawTab.projectId === 'string' && rawTab.projectId ? rawTab.projectId : undefined;
+    const persistedProjectId = this.isPersonalOwnerHost()
+      ? PERSONAL_OWNER_PROJECT_ID
+      : (typeof rawTab.projectId === 'string' && rawTab.projectId ? rawTab.projectId : undefined);
     const tab = this.tabs.get(id);
     if (tab) {
       // The persisted stamp decides, not the mint-time default: a row restored without
