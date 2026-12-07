@@ -55,6 +55,7 @@ import {
   DEVICE_PATH_RE,
   extractTargetPaths,
   planEvalSelfSpawn,
+  planPersonalOwnerPathAccess,
   planSecretExposure,
   planToolCall,
   READ_TOOLS,
@@ -516,6 +517,18 @@ function gateSecretExposure(
   return plan.reason;
 }
 
+function gatePersonalOwnerPathAccess(
+  session: GuardSession,
+  tool: string,
+  input: Record<string, unknown>,
+  targets: string[],
+): string | null {
+  const plan = planPersonalOwnerPathAccess(tool, input, targets);
+  if (plan.decision !== "block") return null;
+  appendRows(session, [rowFor(session, tool, targets[0] ?? "", "block", plan.code)]);
+  return plan.reason;
+}
+
 function gateAppRestart(
   session: GuardSession,
   tool: string,
@@ -712,6 +725,12 @@ export default function editGuardHook(pi: GuardPi): void {
       if (exposure !== null) {
         warnSafely(pi, exposure);
         return { block: true, reason: exposure };
+      }
+
+      const personalOwnerRefusal = gatePersonalOwnerPathAccess(session, normalizedTool, input, targets);
+      if (personalOwnerRefusal !== null) {
+        warnSafely(pi, personalOwnerRefusal);
+        return { block: true, reason: personalOwnerRefusal };
       }
 
       const appRestart = gateAppRestart(session, normalizedTool, input);

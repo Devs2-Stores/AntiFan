@@ -481,6 +481,8 @@ export interface ProjectWindowIdentity {
   pathLabel?: string;
   /** Workspace root this shell's terminals and workspace-scoped tools belong to. */
   workspacePath?: string;
+  /** True when the shell belongs to the owner-only personal project ("For Me"). */
+  personalOwnerOnly?: boolean;
 }
 
 /** Request body of `antifan:tabs:search`. A literal query; `''` lists the full inventory. */
@@ -566,6 +568,8 @@ export interface ProjectOpenListCandidate {
   /** False only when Main currently refuses terminal assignment (unknown or ambiguous capsule claim). */
   canAssignTerminal?: boolean;
   isCurrent?: boolean;
+  /** True when this project is reserved strictly for owner personal browsing ("For Me"). */
+  personalOwnerOnly?: boolean;
   /** Project-level appearance, from the durable per-project store; absent when never set. */
   color?: string;
   starred?: boolean;
@@ -579,6 +583,8 @@ export interface ProjectStoredStatus {
   /** LIVE (window/session bound, even if the path is gone), STALE (closed and folder gone), DEAD (closed, resumable). */
   status: 'LIVE' | 'DEAD' | 'STALE';
   statusReason: string;
+  /** True when this project is reserved strictly for owner personal browsing ("For Me"). */
+  personalOwnerOnly?: boolean;
   /** Saved accent colour, if the user set one. */
   color?: string;
   starred?: boolean;
@@ -1306,6 +1312,55 @@ export interface NotificationFocusTargetPayload {
   automationId?: string;
   jobName?: string;
 }
+
+export const PERSONAL_OWNER_TTL_OPTIONS_MINUTES = [15, 20, 30] as const;
+export type PersonalOwnerTtlMinutes = (typeof PERSONAL_OWNER_TTL_OPTIONS_MINUTES)[number];
+export const PERSONAL_OWNER_DEFAULT_TTL_MINUTES: PersonalOwnerTtlMinutes = 20;
+
+export interface PersonalOwnerPendingRequest {
+  id: string;
+  attachmentId: string;
+  agentLabel: string;
+  agentPid?: number;
+  capability: string;
+  actionSummary: string;
+  tabId: string;
+  tabTitle?: string;
+  tabUrl?: string;
+  createdAt: number;
+  lastSeenAt: number;
+  expiresAt: number;
+  retryCount: number;
+}
+
+export interface PersonalOwnerActiveGrant {
+  id: string;
+  attachmentId: string;
+  agentLabel: string;
+  agentPid?: number;
+  capability: string;
+  actionSummary: string;
+  tabId: string;
+  tabTitle?: string;
+  tabUrl?: string;
+  durationMinutes: PersonalOwnerTtlMinutes;
+  grantedAt: number;
+  expiresAt: number;
+}
+
+export interface PersonalOwnerLockUiState {
+  pendingRequests: PersonalOwnerPendingRequest[];
+  activeGrants: PersonalOwnerActiveGrant[];
+  now: number;
+}
+
+export const PERSONAL_OWNER_CHANNELS = {
+  GET_STATE: 'antifan:personal-owner:get-state',
+  APPROVE: 'antifan:personal-owner:approve',
+  DENY: 'antifan:personal-owner:deny',
+  LOCK_NOW: 'antifan:personal-owner:lock-now',
+  STATE_CHANGED: 'antifan:personal-owner:state-changed',
+} as const;
 
 export type {
   ClientInvocationIntent,

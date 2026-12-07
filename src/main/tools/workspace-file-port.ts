@@ -3,6 +3,7 @@ import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { ArtifactRef, CapabilityError, assertNoReparseTraversal, assertWorkspaceContained, validateControlPlaneId } from '../../shared/control-plane-contracts';
+import { assertPathNotPersonalOwner } from '../security/personal-owner-lock';
 const DEFAULT_MAX_BYTES = 2 * 1024 * 1024;
 
 export class WorkspaceFilePort {
@@ -215,7 +216,9 @@ export class WorkspaceFilePort {
         { path: relativePath }
       );
     }
+    assertPathNotPersonalOwner(root);
     const target = path.resolve(root, relativePath);
+    assertPathNotPersonalOwner(target);
     assertNoReparseTraversal(root, target);
     return assertWorkspaceContained(root, target);
   }

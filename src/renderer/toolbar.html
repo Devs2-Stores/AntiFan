@@ -68,6 +68,10 @@
             <span class="agent-badge-icon"><svg viewBox="0 0 16 16" fill="currentColor"><path d="M8 1.6l1.5 3.8 3.8 1.5-3.8 1.5L8 12.2 6.5 8.4 2.7 6.9l3.8-1.5L8 1.6z"/><path d="M12.8 11l.6 1.5 1.5.6-1.5.6-.6 1.5-.6-1.5-1.5-.6 1.5-.6.6-1.5z"/></svg></span>
             <span class="agent-badge-text">AI AGENT</span>
           </span>
+          <span id="forMeLockPill" class="for-me-lock-pill" style="display:none;" title="Dự án cá nhân For Me — Agent bị khoá mặc định">
+            <span id="forMeLockPillText" class="for-me-lock-pill-text">🔒 For Me · Đã khoá Agent</span>
+            <button type="button" id="btnForMeLockNow" class="for-me-lock-now-btn" style="display:none;">Khoá ngay</button>
+          </span>
           <input type="text" id="urlInput" class="omnibox-input" value="" placeholder="Search with Google or enter URL" aria-label="Address and search bar" spellcheck="false" autocomplete="off" />
           <button type="button" id="btnStarBookmark" class="btn-star-bookmark" title="Bookmark this tab (Ctrl+D)">
             <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path d="M2.866 14.85c-.078.444.36.791.746.593l4.39-2.256 4.389 2.256c.386.198.824-.149.746-.592l-.83-4.73 3.522-3.356c.33-.314.16-.888-.282-.95l-4.898-.696L8.465.792a.513.513 0 0 0-.927 0L5.354 5.12l-4.898.696c-.441.062-.612.636-.283.95l3.523 3.356-.83 4.73zm4.905-2.767-3.686 1.894.694-3.957a.565.565 0 0 0-.163-.505L1.71 6.745l4.052-.576a.525.525 0 0 0 .393-.288L8 2.223l1.847 3.658a.525.525 0 0 0 .393.288l4.052.575-2.906 2.77a.565.565 0 0 0-.163.506l.694 3.957-3.686-1.895a.5.5 0 0 0-.461 0z"/></svg>
@@ -805,6 +809,30 @@
       <div class="close-refusal-summary" id="closeRefusalSummary"></div>
       <div class="close-refusal-reasons" id="closeRefusalReasons"></div>
       <button type="button" class="close-refusal-dismiss" id="closeRefusalForce" style="display:none;">Bắt buộc đóng</button>
+    </div>
+
+    <div class="for-me-toolbar-notice" id="forMeApprovalNotice" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="forMeToolbarTitle">
+      <div class="for-me-toolbar-head">
+        <span class="for-me-toolbar-title" id="forMeToolbarTitle">🔒 Yêu cầu truy cập “For Me”</span>
+        <span class="for-me-toolbar-pending" id="forMeToolbarPendingBadge" style="display:none;"></span>
+      </div>
+      <div class="for-me-toolbar-meta">
+        <div class="for-me-toolbar-row"><span class="for-me-toolbar-key">Agent:</span><span id="forMeToolbarAgent" class="for-me-toolbar-val"></span></div>
+        <div class="for-me-toolbar-row"><span class="for-me-toolbar-key">Làm gì:</span><span id="forMeToolbarAction" class="for-me-toolbar-val"></span></div>
+        <div class="for-me-toolbar-row"><span class="for-me-toolbar-key">Tab:</span><span id="forMeToolbarTab" class="for-me-toolbar-val"></span></div>
+        <div class="for-me-toolbar-row" id="forMeToolbarUrlRow" style="display:none;"><span class="for-me-toolbar-key">URL:</span><span id="forMeToolbarUrl" class="for-me-toolbar-val for-me-toolbar-url"></span></div>
+      </div>
+      <div class="for-me-toolbar-footer">
+        <div class="for-me-toolbar-ttl-group" role="group" aria-label="Thời hạn cho phép">
+          <button type="button" class="for-me-toolbar-ttl-btn" data-for-me-toolbar-ttl="15" aria-pressed="false">15p</button>
+          <button type="button" class="for-me-toolbar-ttl-btn is-selected" data-for-me-toolbar-ttl="20" aria-pressed="true">20p</button>
+          <button type="button" class="for-me-toolbar-ttl-btn" data-for-me-toolbar-ttl="30" aria-pressed="false">30p</button>
+        </div>
+        <div class="for-me-toolbar-actions">
+          <button type="button" class="close-refusal-dismiss" id="btnForMeToolbarDeny">Từ chối</button>
+          <button type="button" class="for-me-toolbar-approve-btn" id="btnForMeToolbarApprove">Cho phép</button>
+        </div>
+      </div>
     </div>
 
     <div class="tab-context-menu" id="tabContextMenu" style="display:none;">

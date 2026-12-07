@@ -52,6 +52,13 @@ export interface StandaloneApi {
   restartAntiFan?: () => Promise<{ ok: boolean; cancelled?: boolean; restarting?: boolean }>;
   toggleFullScreen?: () => Promise<unknown>;
   getInitialState?: () => Promise<unknown>;
+  personalOwnerLock?: {
+    getState: () => Promise<unknown>;
+    approve: (requestId: string, ttlMinutes?: 15 | 20 | 30) => Promise<unknown>;
+    deny: (requestId: string) => Promise<unknown>;
+    lockNow: (grantId?: string) => Promise<unknown>;
+    onStateChanged: (listener: (state: unknown) => void) => () => void;
+  };
   [key: string]: unknown;
 }
 
@@ -421,6 +428,7 @@ export interface StandaloneHarness {
   emitProjectPicker(payload: unknown): void;
   emitProjectInventoryChanged(): void;
   emitProjectWebEvent(event: unknown): void;
+  emitPersonalOwnerLockState(state: unknown): void;
   projectWebEventListeners: Array<(event: unknown) => void>;
   renderTabs: () => void;
   localStorage: {
@@ -511,6 +519,26 @@ export function loadStandalone(options: {
   standaloneElement.appendChild(tabSidebarResizerElement);
   const tabStripElement = elementById('terminalTabStrip');
   standaloneElement.appendChild(tabStripElement);
+  const forMeUnlockBannerElement = elementById('forMeUnlockBanner');
+  forMeUnlockBannerElement.hidden = true;
+  forMeUnlockBannerElement.appendChild(elementById('forMeUnlockBannerText'));
+  forMeUnlockBannerElement.appendChild(elementById('forMeBannerLockNow'));
+  standaloneElement.appendChild(forMeUnlockBannerElement);
+  const forMeApprovalOverlayElement = elementById('forMeApprovalOverlay');
+  forMeApprovalOverlayElement.style.display = 'none';
+  forMeApprovalOverlayElement.setAttribute('role', 'dialog');
+  forMeApprovalOverlayElement.setAttribute('aria-modal', 'true');
+  forMeApprovalOverlayElement.append(
+    elementById('forMeApprovalPendingCount'),
+    elementById('forMeApprovalAgent'),
+    elementById('forMeApprovalAction'),
+    elementById('forMeApprovalTab'),
+    elementById('forMeApprovalUrlRow'),
+    elementById('forMeApprovalUrl'),
+    elementById('forMeApprovalDeny'),
+    elementById('forMeApprovalApprove'),
+  );
+  standaloneElement.appendChild(forMeApprovalOverlayElement);
   standaloneElement.appendChild(elementById('terminal'));
 
   const projectOpenOverlayElement = elementById('projectOpenOverlay');
@@ -652,11 +680,26 @@ export function loadStandalone(options: {
   const projectPickerListeners: Array<(payload: unknown) => void> = [];
   const projectInventoryListeners: Array<() => void> = [];
   const projectWebEventListeners: Array<(event: unknown) => void> = [];
+  const personalOwnerLockListeners: Array<(state: unknown) => void> = [];
+  let personalOwnerLockState: unknown = { pendingRequests: [], activeGrants: [] };
   const bridgeTarget: Record<string, unknown> = {
     getInitialState: async () => options.initialState,
     onProjectOpenPicker: (listener: (payload: unknown) => void) => { projectPickerListeners.push(listener); },
     onProjectInventoryChanged: (listener: () => void) => { projectInventoryListeners.push(listener); },
     onProjectWebEvent: (listener: (event: unknown) => void) => { projectWebEventListeners.push(listener); },
+    personalOwnerLock: {
+      getState: async () => personalOwnerLockState,
+      approve: async () => ({ ok: true }),
+      deny: async () => ({ ok: true }),
+      lockNow: async () => ({ ok: true, revokedCount: 0 }),
+      onStateChanged: (listener: (state: unknown) => void) => {
+        personalOwnerLockListeners.push(listener);
+        return () => {
+          const idx = personalOwnerLockListeners.indexOf(listener);
+          if (idx >= 0) personalOwnerLockListeners.splice(idx, 1);
+        };
+      },
+    },
     listProjects: async () => ({ candidates: [] as unknown[], stored: [] as unknown[] }),
     answerProjectOpenPicker: async () => ({ status: 'ACCEPTED' }),
     projectWeb: async (payload?: { op?: string; projectId?: string }) => {
@@ -766,6 +809,10 @@ export function loadStandalone(options: {
     },
     emitProjectWebEvent: (event: unknown) => {
       for (const listener of [...projectWebEventListeners]) listener(event);
+    },
+    emitPersonalOwnerLockState: (state: unknown) => {
+      personalOwnerLockState = state;
+      for (const listener of [...personalOwnerLockListeners]) listener(state);
     },
     projectWebEventListeners,
     renderTabs: read<StandaloneHarness['renderTabs']>('renderTabs'),

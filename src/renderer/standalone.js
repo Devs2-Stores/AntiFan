@@ -95,6 +95,7 @@ function applyShellScope(source) {
       if (changed && typeof renderTabs === 'function') renderTabs();
     });
   }
+  if (typeof renderForMeLockUi === 'function') renderForMeLockUi();
 }
 
 function shellScopeActionPlan(scope) {
@@ -690,6 +691,16 @@ function isRootWorkspaceRole(role) {
   return folded === 'root' || folded === 'main' || folded === 'primary';
 }
 
+const PERSONAL_OWNER_PROJECT_ID = 'project-00000000-0000-4000-8000-000000000002';
+
+function isPersonalOwnerProject(projectId) {
+  if (!projectId) return false;
+  if (projectId === PERSONAL_OWNER_PROJECT_ID) return true;
+  if (typeof projectAppearance !== 'undefined' && projectAppearance.get(projectId)?.personalOwnerOnly === true) return true;
+  if (typeof projectStoredInfo !== 'undefined' && projectStoredInfo.get(projectId)?.personalOwnerOnly === true) return true;
+  return false;
+}
+
 function ensureProjectAppearance() {
   if (projectAppearancePending) return projectAppearancePending;
   const read = (async () => {
@@ -712,6 +723,7 @@ function ensureProjectAppearance() {
             projectId: pid,
             color: '',
             starred: false,
+            personalOwnerOnly: pid === PERSONAL_OWNER_PROJECT_ID,
             name: '',
             workspacePath: '',
             status: '',
@@ -725,6 +737,7 @@ function ensureProjectAppearance() {
         }
         if (typeof row.color === 'string' && row.color) rec.color = row.color;
         if (row.starred === true) rec.starred = true;
+        if (row.personalOwnerOnly === true) rec.personalOwnerOnly = true;
         const rowName = typeof row.name === 'string' && row.name.trim()
           ? row.name.trim()
           : (typeof row.title === 'string' ? row.title.trim() : '');
@@ -888,6 +901,7 @@ function ensureProjectAppearance() {
         next.set(pid, {
           color: rec.color,
           starred: rec.starred,
+          personalOwnerOnly: rec.personalOwnerOnly === true,
           name: rec.name,
         });
         if (rec.status) nextStatus.set(pid, rec.status);
@@ -895,6 +909,7 @@ function ensureProjectAppearance() {
           name: rec.name,
           workspacePath: rec.workspacePath,
           statusReason: rec.statusReason,
+          personalOwnerOnly: rec.personalOwnerOnly === true,
         });
         if (rec.workspacePath) nextPaths.set(pid, rec.workspacePath);
       }
@@ -937,6 +952,7 @@ async function writeProjectAppearance(projectId, patch) {
       projectAppearance.set(projectId, {
         color: typeof result.color === 'string' ? result.color : (patch.color === null ? '' : current.color || ''),
         starred: result.starred === true,
+        personalOwnerOnly: current.personalOwnerOnly === true || projectId === PERSONAL_OWNER_PROJECT_ID,
         name: current.name || '',
       });
       if (typeof renderTabs === 'function') renderTabs();
@@ -1445,6 +1461,13 @@ function ensureCategoryHeader(group) {
     const label = document.createElement('span');
     label.className = 'terminal-tab-category-label';
 
+    const personalBadge = document.createElement('span');
+    personalBadge.className = 'project-personal-lock-badge';
+    personalBadge.setAttribute('data-role', 'personal-lock-badge');
+    personalBadge.textContent = '🔒 Cá nhân';
+    personalBadge.title = 'Dự án cá nhân của Owner — mọi Agent đều bị khoá fail-closed';
+    personalBadge.hidden = true;
+
     const tabCountBadge = document.createElement('span');
     tabCountBadge.className = 'project-web-tab-count';
     tabCountBadge.setAttribute('data-role', 'web-tab-count');
@@ -1475,7 +1498,7 @@ function ensureCategoryHeader(group) {
       if (projectId) void writeProjectAppearance(projectId, { color: projectColor.value });
     });
 
-    header.append(liveDot, label, tabCountBadge, newWebBtn, projectColor);
+    header.append(liveDot, label, personalBadge, tabCountBadge, newWebBtn, projectColor);
     header.addEventListener('contextmenu', (e) => showProjectHeaderMenu(e, header));
     header.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -1543,10 +1566,15 @@ function ensureCategoryHeader(group) {
   header.setAttribute('data-folder-path', typeof group.folderPath === 'string' ? group.folderPath : '');
 
   const groupStatus = groupProjectId ? (projectStatus.get(groupProjectId) || '') : '';
+  const isPersonal = isPersonalOwnerProject(groupProjectId);
   if (groupStatus) header.setAttribute('data-project-status', groupStatus);
   else header.removeAttribute('data-project-status');
   header.classList.toggle('is-project-stale', groupStatus === 'STALE');
+  header.classList.toggle('is-personal-owner', isPersonal);
   header.classList.toggle('is-project-draggable', Boolean(groupProjectId) && isSharedManagerShell());
+
+  const personalBadge = header.querySelector('[data-role="personal-lock-badge"]');
+  if (personalBadge) personalBadge.hidden = !isPersonal;
 
   const liveDot = header.querySelector('[data-role="web-live-dot"]');
   if (liveDot) liveDot.classList.toggle('is-live', live);
@@ -1575,6 +1603,7 @@ function ensureCategoryHeader(group) {
     if (projectColorInput.value !== shown) projectColorInput.value = shown;
   }
 
+  const personalNote = isPersonal ? 'cá nhân (khoá Agent fail-closed)' : '';
   const staleNote = groupStatus === 'STALE' ? 'thư mục dự án không còn tồn tại' : '';
   const sleepNote = groupProjectId && isProjectLive(groupProjectId) && !live ? 'đang ngủ: mọi tab Web đã hibernate, nhấp để đánh thức' : '';
   const reorderHint = header.classList.contains('is-project-draggable')
@@ -1582,7 +1611,7 @@ function ensureCategoryHeader(group) {
       ? 'đang hoạt động: tạm đưa lên đầu · kéo để sắp xếp (Alt+↑/↓)'
       : 'kéo để sắp xếp (Alt+↑/↓)')
     : '';
-  const titleHint = [group.hint, staleNote, sleepNote, reorderHint].filter(Boolean).join(' · ');
+  const titleHint = [personalNote, group.hint, staleNote, sleepNote, reorderHint].filter(Boolean).join(' · ');
   header.title = titleHint ? `${shownLabel} — ${titleHint}` : shownLabel;
   return header;
 }
@@ -1661,7 +1690,7 @@ function showProjectHeaderMenu(e, header, explicitProjectId) {
   if (isSharedManagerShell() && typeof api?.openProject === 'function') {
     items.push({ label: 'Mở dự án này', run: () => openProjectWindow(projectId) });
   }
-  if (typeof api?.removeProject === 'function') {
+  if (typeof api?.removeProject === 'function' && !isPersonalOwnerProject(projectId)) {
     const stored = (projectStoredInfo.get(projectId) || {}).name || (projectAppearance.get(projectId) || {}).name || projectId;
     items.push({ divider: true });
     items.push({ label: 'Xóa dự án khỏi danh sách', danger: true, run: () => removeProjectFromMenu(projectId, stored) });
@@ -2121,6 +2150,7 @@ function selectWebForWorkspace(parentProjectId, ws, options) {
   document.body.classList.add('is-web-shown');
   renderTabs();
   webDockedProjectId = targetProjectId;
+  if (typeof renderForMeLockUi === 'function') renderForMeLockUi();
   const payload = { op: 'dock', projectId: targetProjectId, rect: webSlotRect() };
   if (ws.workspaceId) payload.workspaceId = ws.workspaceId;
   if (ws.rootPath) payload.workspaceRoot = ws.rootPath;
@@ -2155,6 +2185,7 @@ function selectWebForProject(projectId, options) {
   document.body.classList.add('is-web-shown');
   renderTabs();
   webDockedProjectId = projectId;
+  if (typeof renderForMeLockUi === 'function') renderForMeLockUi();
   void api.projectWeb({ op: 'dock', projectId, rect: webSlotRect() }).then(applyWebState).catch(() => {});
   if (projectSelectOpen) closeProjectSelect({ clearSearch: Boolean(options && options.clearSearch) });
 }
@@ -2169,6 +2200,7 @@ function clearWebSelection(skipHide, skipRender) {
   webOverlayActive = false;
   try { document.documentElement?.classList?.remove('is-web-overlay'); } catch {}
   document.body.classList.remove('is-web-shown');
+  if (typeof renderForMeLockUi === 'function') renderForMeLockUi();
   if (docked && !skipHide && api && api.projectWeb) {
     void api.projectWeb({ op: 'hide', projectId: docked }).then(applyWebState).catch(() => {});
   }
@@ -2434,6 +2466,13 @@ function paintProjectOpenRows() {
       nameEl.className = 'project-open-row-name';
       nameEl.textContent = candidate.name || candidate.projectId;
       mainEl.appendChild(nameEl);
+      if (candidate.personalOwnerOnly === true || isPersonalOwnerProject(candidate.projectId)) {
+        const personalEl = document.createElement('span');
+        personalEl.className = 'project-open-row-personal';
+        personalEl.textContent = '🔒 Cá nhân';
+        nameEl.appendChild(document.createTextNode(' '));
+        nameEl.appendChild(personalEl);
+      }
       if (candidate.isCurrent) {
         const currentEl = document.createElement('span');
         currentEl.className = 'project-open-row-current';
@@ -2454,7 +2493,8 @@ function paintProjectOpenRows() {
     pathEl.textContent = candidate.workspacePath || '';
     mainEl.appendChild(pathEl);
 
-    if (!isRemoving && !isRenaming) {
+    const rowIsPersonal = candidate.personalOwnerOnly === true || isPersonalOwnerProject(candidate.projectId);
+    if (!isRemoving && !isRenaming && !rowIsPersonal) {
       const actions = document.createElement('div');
       actions.className = 'project-open-row-actions';
       const renameBtn = document.createElement('button');
@@ -2801,6 +2841,177 @@ window.addEventListener('scroll', () => {
   }
 }, { passive: true });
 
+// ---------------------------------------------------------------------------
+// "For Me" Owner Approval Modal & Unlock Banner
+// ---------------------------------------------------------------------------
+const forMeUnlockBannerEl = document.getElementById('forMeUnlockBanner');
+const forMeUnlockBannerTextEl = document.getElementById('forMeUnlockBannerText');
+const forMeBannerLockNowBtn = document.getElementById('forMeBannerLockNow');
+const forMeApprovalOverlayEl = document.getElementById('forMeApprovalOverlay');
+const forMeApprovalPendingBadgeEl = document.getElementById('forMeApprovalPendingCount');
+const forMeApprovalAgentEl = document.getElementById('forMeApprovalAgent');
+const forMeApprovalActionEl = document.getElementById('forMeApprovalAction');
+const forMeApprovalTabEl = document.getElementById('forMeApprovalTab');
+const forMeApprovalUrlRowEl = document.getElementById('forMeApprovalUrlRow');
+const forMeApprovalUrlEl = document.getElementById('forMeApprovalUrl');
+const forMeApprovalDenyBtn = document.getElementById('forMeApprovalDeny');
+const forMeApprovalApproveBtn = document.getElementById('forMeApprovalApprove');
+const forMeTtlBtns = Array.from(document.querySelectorAll('.for-me-ttl-btn'));
+
+let forMeUiState = { pendingRequests: [], activeGrants: [] };
+let forMeSelectedTtl = 20;
+let forMeCountdownTimer = null;
+
+function formatForMeCountdown(remainingMs) {
+  const totalSec = Math.max(0, Math.ceil(remainingMs / 1000));
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  return `${String(min).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+}
+
+function formatForMeActionLabel(req) {
+  const cap = typeof req?.capability === 'string' ? req.capability.trim() : '';
+  const summary = typeof req?.actionSummary === 'string' ? req.actionSummary.trim() : '';
+  if (summary && cap && summary !== cap) {
+    return `${summary} (${cap})`;
+  }
+  return summary || cap;
+}
+
+function updateForMeTtlButtons() {
+  for (const btn of forMeTtlBtns) {
+    const val = Number(btn.getAttribute('data-for-me-ttl'));
+    const selected = val === forMeSelectedTtl;
+    btn.classList.toggle('is-selected', selected);
+    btn.setAttribute('aria-pressed', selected ? 'true' : 'false');
+  }
+}
+
+function isViewingForMeProject() {
+  return isPersonalOwnerProject(webSelectedProjectId) || isPersonalOwnerProject(shellScope.projectId);
+}
+
+function renderForMeLockUi() {
+  const bannerWasVisible = Boolean(forMeUnlockBannerEl && !forMeUnlockBannerEl.hidden);
+  if (!isViewingForMeProject()) {
+    if (forMeUnlockBannerTextEl) forMeUnlockBannerTextEl.textContent = '';
+    if (forMeUnlockBannerEl) forMeUnlockBannerEl.hidden = true;
+    if (forMeApprovalOverlayEl) forMeApprovalOverlayEl.style.display = 'none';
+    syncWebOverlay();
+    if (bannerWasVisible) scheduleWebRect();
+    if (forMeCountdownTimer) {
+      clearInterval(forMeCountdownTimer);
+      forMeCountdownTimer = null;
+    }
+    return;
+  }
+
+  const now = Date.now();
+  const grants = Array.isArray(forMeUiState.activeGrants)
+    ? forMeUiState.activeGrants.filter((g) => g && typeof g.expiresAt === 'number' && g.expiresAt > now)
+    : [];
+  const pending = Array.isArray(forMeUiState.pendingRequests) ? forMeUiState.pendingRequests : [];
+
+  if (forMeUnlockBannerEl && forMeUnlockBannerTextEl) {
+    if (grants.length > 0) {
+      const nextExpiry = Math.max(...grants.map((g) => g.expiresAt));
+      const label = grants.length === 1
+        ? `🔓 Đang mở khoá “For Me” cho ${grants[0].agentLabel || 'Agent'} (${grants[0].capability || ''}) · còn ${formatForMeCountdown(nextExpiry - now)}`
+        : `🔓 Đang mở ${grants.length} quyền tạm thời cho “For Me” · tối đa ${formatForMeCountdown(nextExpiry - now)}`;
+      forMeUnlockBannerTextEl.textContent = label;
+      forMeUnlockBannerEl.hidden = false;
+    } else {
+      forMeUnlockBannerTextEl.textContent = '';
+      forMeUnlockBannerEl.hidden = true;
+    }
+    if (Boolean(forMeUnlockBannerEl.hidden) === bannerWasVisible) {
+      scheduleWebRect();
+    }
+  }
+
+  if (forMeApprovalOverlayEl) {
+    const head = pending[0];
+    if (head) {
+      const agentText = head.agentPid ? `${head.agentLabel || 'Agent'} (PID ${head.agentPid})` : (head.agentLabel || 'Agent không rõ');
+      if (forMeApprovalAgentEl) forMeApprovalAgentEl.textContent = agentText;
+      if (forMeApprovalActionEl) forMeApprovalActionEl.textContent = formatForMeActionLabel(head);
+      if (forMeApprovalTabEl) forMeApprovalTabEl.textContent = head.tabTitle || head.tabId || 'Dự án For Me';
+      if (forMeApprovalUrlRowEl && forMeApprovalUrlEl) {
+        if (head.tabUrl) {
+          forMeApprovalUrlEl.textContent = head.tabUrl;
+          forMeApprovalUrlRowEl.hidden = false;
+        } else {
+          forMeApprovalUrlEl.textContent = '';
+          forMeApprovalUrlRowEl.hidden = true;
+        }
+      }
+      if (forMeApprovalPendingBadgeEl) {
+        if (pending.length > 1) {
+          forMeApprovalPendingBadgeEl.textContent = `+${pending.length - 1} đang chờ`;
+          forMeApprovalPendingBadgeEl.hidden = false;
+        } else {
+          forMeApprovalPendingBadgeEl.textContent = '';
+          forMeApprovalPendingBadgeEl.hidden = true;
+        }
+      }
+      forMeApprovalOverlayEl.style.display = 'flex';
+      updateForMeTtlButtons();
+    } else {
+      forMeApprovalOverlayEl.style.display = 'none';
+    }
+    syncWebOverlay();
+  }
+
+  if (grants.length > 0 && !forMeCountdownTimer) {
+    forMeCountdownTimer = setInterval(() => {
+      renderForMeLockUi();
+    }, 1000);
+  } else if (grants.length === 0 && forMeCountdownTimer) {
+    clearInterval(forMeCountdownTimer);
+    forMeCountdownTimer = null;
+  }
+}
+
+for (const btn of forMeTtlBtns) {
+  btn.addEventListener('click', () => {
+    const val = Number(btn.getAttribute('data-for-me-ttl'));
+    if (val === 15 || val === 20 || val === 30) {
+      forMeSelectedTtl = val;
+      updateForMeTtlButtons();
+    }
+  });
+}
+
+forMeApprovalApproveBtn?.addEventListener('click', async () => {
+  const head = Array.isArray(forMeUiState.pendingRequests) ? forMeUiState.pendingRequests[0] : null;
+  if (!head || !api?.personalOwnerLock?.approve) return;
+  try {
+    await api.personalOwnerLock.approve(head.id, forMeSelectedTtl);
+  } catch {}
+});
+
+forMeApprovalDenyBtn?.addEventListener('click', async () => {
+  const head = Array.isArray(forMeUiState.pendingRequests) ? forMeUiState.pendingRequests[0] : null;
+  if (!head || !api?.personalOwnerLock?.deny) return;
+  try {
+    await api.personalOwnerLock.deny(head.id);
+  } catch {}
+});
+
+forMeBannerLockNowBtn?.addEventListener('click', async () => {
+  if (!api?.personalOwnerLock?.lockNow) return;
+  try {
+    await api.personalOwnerLock.lockNow();
+  } catch {}
+});
+
+api?.personalOwnerLock?.onStateChanged?.((nextState) => {
+  if (nextState && typeof nextState === 'object') {
+    forMeUiState = nextState;
+    renderForMeLockUi();
+  }
+});
+
 async function bootstrapWebHubState() {
   try {
     const s = await api?.getInitialState?.();
@@ -2810,6 +3021,13 @@ async function bootstrapWebHubState() {
     applyProjectOrder(s?.terminalTabPrefs?.projectOrder);
     applySidebarWidth(s?.terminalTabPrefs?.sidebarWidth);
     wireWebDock();
+  } catch {}
+  try {
+    const lockState = await api?.personalOwnerLock?.getState?.();
+    if (lockState && typeof lockState === 'object') {
+      forMeUiState = lockState;
+      renderForMeLockUi();
+    }
   } catch {}
   await ensureProjectAppearance();
   renderTabs();

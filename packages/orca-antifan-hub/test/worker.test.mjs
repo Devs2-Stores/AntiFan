@@ -21,12 +21,16 @@ import activate, {
   normalizePathKey,
   probeIntakeHealth,
   DEFAULT_REGISTRY_PORT,
+  PERSONAL_OWNER_DIR_ENV,
+  PERSONAL_OWNER_PROJECT_ID,
+  PERSONAL_OWNER_WORKSPACE_ID,
   REGISTRY_PORT_ENV,
   createRegistryClient,
   deactivate,
   deriveWorkspaceName,
   extractOrcaWorktreeFolder,
   isLocalWorkspace,
+  isPersonalOwnerRecord,
   openProjectTab,
   registerProject,
   resolveRegistryPort,
@@ -1744,4 +1748,118 @@ test('health probe fail->pass transition triggers immediate full sync+reconcile 
   assert.deepEqual(postSteadyRes, { ok: true, recovered: false });
   assert.equal(posts.length, postsAfterRecovery);
   assert.equal(listCalls, listCallsAfterRecovery);
+});
+
+test('dual guard prevents syncing "For Me" to Orca and never deletes "For Me" during reconcile', async (t) => {
+  const prevForMeEnv = process.env[PERSONAL_OWNER_DIR_ENV];
+  const forMeDir = path.join(os.tmpdir(), `antifan-hub-forme-${process.pid}`);
+  process.env[PERSONAL_OWNER_DIR_ENV] = forMeDir;
+  t.after(() => {
+    if (prevForMeEnv === undefined) delete process.env[PERSONAL_OWNER_DIR_ENV];
+    else process.env[PERSONAL_OWNER_DIR_ENV] = prevForMeEnv;
+  });
+
+  // Helper recognizes all For Me markers
+  assert.equal(isPersonalOwnerRecord({ projectId: PERSONAL_OWNER_PROJECT_ID }), true);
+  assert.equal(isPersonalOwnerRecord({ workspaceId: PERSONAL_OWNER_WORKSPACE_ID }), true);
+  assert.equal(isPersonalOwnerRecord({ personalOwnerOnly: true, name: 'Custom' }), true);
+  assert.equal(isPersonalOwnerRecord({ path: forMeDir }), true);
+  assert.equal(isPersonalOwnerRecord({ path: 'C:\\Users\\Admin\\AppData\\Roaming\\AntiFan\\for-me' }), true);
+  assert.equal(isPersonalOwnerRecord({ name: 'AntiFan', path: 'E:/Work/apps/AntiFan' }), false);
+
+  const posts = [];
+  const deletes = [];
+  const openTabs = [];
+  const rows = [
+    // Already present in AntiFan, unknown to Orca — reconcile must NEVER delete it.
+    {
+      project: { id: PERSONAL_OWNER_PROJECT_ID, name: 'For Me', personalOwnerOnly: true },
+      workspaces: [{ id: PERSONAL_OWNER_WORKSPACE_ID, rootPath: forMeDir }],
+    },
+    // Foreign stale row that WAS owned by plugin earlier (wait: let us register and remove one too)
+  ];
+
+  const server = await startMockRegistryServer((req, res) => {
+    const json = (status, body) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+    if (req.method === 'GET' && req.url === '/health') return json(200, { ok: true });
+    if (req.method === 'GET' && req.url === '/projects') return json(200, { projects: rows });
+    if (req.method === 'POST' && req.url === '/projects') {
+      posts.push(req.jsonBody);
+      const id = `proj-normal-${posts.length}`;
+      rows.push({
+        project: { id, name: req.jsonBody?.name },
+        workspaces: [{ id: `${id}-ws`, rootPath: req.jsonBody?.path }],
+      });
+      return json(201, { projectId: id, workspaceId: `${id}-ws` });
+    }
+    if (req.method === 'POST' && req.url.endsWith('/open')) {
+      openTabs.push(req.url);
+      return json(200, { ok: true });
+    }
+    if (req.method === 'DELETE') {
+      deletes.push(req.url);
+      return json(200, { ok: true });
+    }
+    return json(404, { error: 'unexpected' });
+  });
+  t.after(() => server.close());
+  await withRegistryPort(t, server.port);
+
+  // Even if Orca has a workspace pointing at For Me (by ID or path) alongside a normal workspace,
+  // only the normal workspace is synced and opened.
+  const host = createMockOrca({
+    workspaces: [
+      {
+        id: PERSONAL_OWNER_WORKSPACE_ID,
+        kind: 'folder',
+        name: 'For Me',
+        project: 'For Me',
+        projectId: PERSONAL_OWNER_PROJECT_ID,
+        path: forMeDir,
+        personalOwnerOnly: true,
+        hostId: 'local',
+      },
+      {
+        id: 'ws-normal-for-test',
+        kind: 'folder',
+        name: 'NormalApp',
+        project: 'NormalApp',
+        projectId: 'p-normal',
+        path: 'E:/Work/fake-orca/normal-app',
+        hostId: 'local',
+      },
+    ],
+    projects: [
+      { id: PERSONAL_OWNER_PROJECT_ID, name: 'For Me', kind: 'folder', path: forMeDir, personalOwnerOnly: true },
+      { id: 'p-normal', name: 'NormalApp', kind: 'folder', path: 'E:/Work/fake-orca/normal-app' },
+    ],
+    supportsProjectList: true,
+  });
+
+  await activate(host.orca);
+  await whenActivationSettled();
+
+  // Only NormalApp should have been POSTed
+  assert.deepEqual(posts.map((p) => p.name), ['NormalApp']);
+
+  // Trigger openFocusedWorkspaceTab on the For Me workspace via antifan-hub.openTab — must stay silent
+  host.setFocusedContext({
+    workspaceId: PERSONAL_OWNER_WORKSPACE_ID,
+    displayName: 'For Me',
+    branch: 'main',
+  });
+  await host.runCommand('antifan-hub.openTab');
+  assert.equal(openTabs.some((u) => u.includes(PERSONAL_OWNER_PROJECT_ID)), false);
+
+  // Now remove NormalApp in Orca while For Me remains only on AntiFan side -> reconcile deletes only NormalApp
+  host.setWorkspaces([]);
+  host.setProjects([]);
+  host.emit('workspace.removed', { id: 'ws-normal-for-test', path: 'E:/Work/fake-orca/normal-app' });
+  await new Promise((r) => setTimeout(r, 120));
+
+  assert.equal(deletes.some((u) => u.includes(PERSONAL_OWNER_PROJECT_ID)), false, 'reconcile must NEVER delete For Me');
+  assert.equal(deletes.some((u) => u.includes('proj-normal-1')), true, 'reconcile deletes removed normal project');
 });
