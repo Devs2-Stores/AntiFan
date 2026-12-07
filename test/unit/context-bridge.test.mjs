@@ -317,6 +317,10 @@ test('core available: the pack leads with the caller project claims', async () =
 	const db = path.join(dir, 'core.db');
 	const log = path.join(dir, 'events.jsonl');
 	const reports = path.join(dir, 'reports');
+	// The caller project unit is the last two components of this checkout (apps\AntiFan in the main
+	// tree, <workspace>\<worktree> in an Orca worktree), so the store resolves the caller's cwd to it
+	// wherever the checkout lives.
+	const callerRel = path.join(path.basename(path.dirname(REPO)), path.basename(REPO));
 	const ledger = (entryId, relPath) => ({
 		entryId,
 		relPath,
@@ -339,13 +343,13 @@ test('core available: the pack leads with the caller project claims', async () =
 		JSON.stringify({
 			runId: 'bridge-scope',
 			units: [
-				{ unitId: 'u-anti', rootId: 'work-root', relPath: 'apps\\AntiFan', kind: 'package', disposition: 'ELIGIBLE', parentId: null, markers: ['manifest:package.json'] },
+				{ unitId: 'u-anti', rootId: 'work-root', relPath: callerRel, kind: 'package', disposition: 'ELIGIBLE', parentId: null, markers: ['manifest:package.json'] },
 				{ unitId: 'u-har', rootId: 'work-root', relPath: 'themes\\har', kind: 'package', disposition: 'ELIGIBLE', parentId: null, markers: ['theme-project'] },
 			],
 		}),
 	);
 	fs.writeFileSync(path.join(reports, 'skills-register.json'), JSON.stringify({ skills: [] }));
-	writeUnit('u-anti', ledger('e-anti', 'apps\\AntiFan\\src\\main\\browser\\native-tab-host.ts'), [
+	writeUnit('u-anti', ledger('e-anti', `${callerRel}\\src\\main\\browser\\native-tab-host.ts`), [
 		{
 			claimId: 'c-anti',
 			unitId: 'u-anti',
@@ -353,7 +357,7 @@ test('core available: the pack leads with the caller project claims', async () =
 			kind: 'CODE',
 			status: 'OBSERVED',
 			extractorVersion: 't',
-			evidenceRefs: [{ entryId: 'e-anti', revision: 'e-anti', path: 'apps\\AntiFan\\src\\main\\browser\\native-tab-host.ts', anchor: 'fill' }],
+			evidenceRefs: [{ entryId: 'e-anti', revision: 'e-anti', path: `${callerRel}\\src\\main\\browser\\native-tab-host.ts`, anchor: 'fill' }],
 		},
 	]);
 	// Same terms as the in-scope claim, stronger evidence and state, other project.

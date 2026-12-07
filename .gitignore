@@ -29,6 +29,7 @@ trees_all.txt
 !assets/icon.png
 !extension/icons/*.png
 !themes/*/assets/*.png
+!test/fixtures/**/*.png
 **/AntiFan-Browser-Desktop-*/
 plans/**/reports/smoke/*.log
 plans/**/reports/baseline/*.log
