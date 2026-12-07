@@ -2280,6 +2280,7 @@ function handleShellClosed(shell: ProjectWindowShell): void {
   if (bootstrapShell === shell) bootstrapShell = null;
   repointBridgeAnchor(shell);
   projectWindows?.notifyShellGone(shell.owner);
+  syncManagerWindowTitle();
   schedulePushProjectWebState();
   // Only a close the user made while the application is running ends the window's place in
   // the next boot. A quit closes every shell with the phase already past 'open' (or the
@@ -2336,7 +2337,7 @@ function attachShellLifecycle(shell: ProjectWindowShell): void {
   // Windows only: the OS is ending the session (logoff, restart, shutdown). The windows it
   // destroys next were open at exit, so their ledger keys must survive.
   shell.window.on('session-end', () => { osSessionEnding = true; });
-  if (shell.owner.kind === 'project') shell.onFocus(() => { lastFocusedProjectShell = shell; });
+  if (shell.owner.kind === 'project' && !isPersonalOwnerShell(shell)) shell.onFocus(() => { lastFocusedProjectShell = shell; });
   shell.onCloseRequest(() => {
     // A benchmark run owns its windows (see `refusesWindowClose`): an incidental close
     // would end the measurement and destroy the tabs it was measuring, so the request is
@@ -2406,20 +2407,36 @@ let lastFocusedProjectShell: ProjectWindowShell | null = null;
 
 /**
  * The project window an external URL opens in: the focused one, else the one focused most
- * recently, else the oldest live one. The Terminal Manager is never a candidate.
+ * recently, else the oldest live one. The Terminal Manager and personal "For Me" shell are excluded.
  */
 function projectShellForExternalUrl(): ProjectWindowShell | undefined {
-  const projectShells = liveProjectShells().filter((shell) => shell.owner.kind === 'project' && !shell.window.isDestroyed());
+  const projectShells = liveProjectShells().filter(
+    (shell) => shell.owner.kind === 'project' && !isPersonalOwnerShell(shell) && !shell.window.isDestroyed(),
+  );
   const focused = shellForBrowserWindow(BrowserWindow.getFocusedWindow());
   if (focused && projectShells.includes(focused)) return focused;
   if (lastFocusedProjectShell && projectShells.includes(lastFocusedProjectShell)) return lastFocusedProjectShell;
   return projectShells[0];
 }
 
+function isPersonalOwnerShell(shell: ProjectWindowShell | null | undefined): boolean {
+  return Boolean(shell && shell.owner.kind === 'project' && isPersonalOwnerProjectIdOrRecord(shell.owner.projectId));
+}
+
+function syncManagerWindowTitle(manager: ProjectWindowShell | undefined = managerShell()): void {
+  if (!manager || manager.window.isDestroyed()) return;
+  const dockedGuest = liveProjectShells().find(
+    (candidate) => candidate.owner.kind === 'project' && candidate.docked && !candidate.window.isDestroyed(),
+  );
+  manager.window.setTitle?.(dockedGuest ? dockedGuest.title : manager.title);
+}
+
 function repointBridgeAnchor(closed: ProjectWindowShell): void {
   if (bridgeAnchorShell !== closed) return;
   bridgeAnchorShell = null;
-  const candidates = liveProjectShells().filter((shell) => shell !== closed && !shell.window.isDestroyed() && tabAuthorities.hostForShell(shell));
+  const candidates = liveProjectShells().filter(
+    (shell) => shell !== closed && !shell.window.isDestroyed() && !isPersonalOwnerShell(shell) && tabAuthorities.hostForShell(shell),
+  );
   const next = candidates.find((shell) => shell.owner.kind === 'project') ?? candidates[0];
   const nextHost = next ? tabAuthorities.hostForShell(next) : undefined;
   if (next && nextHost) {
@@ -2482,7 +2499,9 @@ async function ensureProjectWindow(
     if (intent === 'agent-visible' && !shellIsOnScreen(shell)) presentShellUnfocused(shell);
     // A person opening a window that is already up (or a restore reaching it) is also "opened":
     // the watcher start is once per window, so a repeat is a no-op.
-    if (intent === 'user' || intent === 'restore') existingHost.armThemeSyncAutostart();
+    if (owner.kind === 'project' && (intent === 'user' || intent === 'restore') && !isPersonalOwnerProjectIdOrRecord(owner.projectId)) {
+      existingHost.armThemeSyncAutostart();
+    }
     return { shell, host: existingHost, created: false };
   }
 
@@ -2535,7 +2554,9 @@ async function ensureProjectWindow(
   if (owner.kind === 'project') applyProjectWorkspace(host, owner);
   // Theme watchers belong to windows a person opened or the boot restored; an `agent` or
   // `agent-visible` creation is work nobody asked to push to a remote.
-  if (owner.kind === 'project' && (intent === 'user' || intent === 'restore')) host.armThemeSyncAutostart();
+  if (owner.kind === 'project' && (intent === 'user' || intent === 'restore') && !isPersonalOwnerProjectIdOrRecord(owner.projectId)) {
+    host.armThemeSyncAutostart();
+  }
 
   windowStateManager?.manage(shell.window, key);
   attachShellLifecycle(shell);
@@ -2558,7 +2579,7 @@ async function ensureProjectWindow(
   // Terminal Manager while one exists: a project window opened after a manager-only boot takes
   // the anchor over.
   const anchorGone = !bridgeAnchorShell || bridgeAnchorShell.window.isDestroyed();
-  if (anchorGone || (owner.kind === 'project' && bridgeAnchorShell!.owner.kind !== 'project')) {
+  if (!isPersonalOwnerShell(shell) && (anchorGone || (owner.kind === 'project' && bridgeAnchorShell!.owner.kind !== 'project'))) {
     bridgeAnchorShell = shell;
     bridgeServer?.setTabHost(host);
   }
@@ -3533,6 +3554,7 @@ export function renameProjectEntry(payload: unknown): ProjectRenameResult {
   const shell = liveShellFor(`project:${validatedId}`);
   if (shell) {
     shell.retitle(name);
+    if (shell.docked) syncManagerWindowTitle();
     tabAuthorities.hostForShell(shell)?.broadcastState();
   }
   recordLifecycleEvent('project-renamed', { projectId: validatedId });
@@ -4333,12 +4355,13 @@ async function handleProjectWeb(event: unknown, request: unknown): Promise<Proje
       assertApplicationAdmitsWork(closeReservations, 'Dock project web hub');
       // Recorded before the window is created: any agent action racing the creation must already see this project as docked, not surface its own window.
       if (dockStore().set(projectId, true)) recordLifecycleEvent('project-web.docked', { projectId });
-      await dockWithIntent(dockIntent, projectId, () => ensureProjectWindow(owner, 'agent'), ({ shell }) => {
+      await dockWithIntent(dockIntent, projectId, () => ensureProjectWindow(owner, 'user-dock'), ({ shell }) => {
         if (manager.window.isDestroyed()) return;
         // One Web Hub is shown at a time: the previous one goes back to its own (hidden) window.
         for (const other of liveProjectShells()) if (other !== shell && other.docked) other.undock();
         if (!shell.docked && shell.window.isVisible()) shell.window.hide();
         if (!shell.dockInto(manager, rect)) return;
+        syncManagerWindowTitle(manager);
         manager.setManagerOverlayActive(false);
         if (pendingWebSelect === projectId) pendingWebSelect = undefined;
         updateOpenWindowLedger('open', (filePath) => markWindowOpen(filePath, ownerKey(owner)));
@@ -4352,6 +4375,7 @@ async function handleProjectWeb(event: unknown, request: unknown): Promise<Proje
       const shell = liveShellFor(ownerKey({ kind: 'project', projectId }));
       const wasDocked = Boolean(shell?.docked);
       shell?.undock();
+      syncManagerWindowTitle(manager);
       // The page owned native focus: hand it back so typing reaches the terminal again.
       if (wasDocked && manager.window.isFocused() && !manager.sidebarView.webContents.isDestroyed()) manager.sidebarView.webContents.focus();
       if (op === 'detach') {
@@ -6138,3 +6162,26 @@ export const projectWindowAuthority = {
     return synchronizeCapsulesWithRegistry(capsuleManager, projectRegistry, StorageLocations.getControlPlaneDir());
   },
 };
+
+export function handleProjectWebForTesting(event: unknown, request: unknown): Promise<ProjectWebState> {
+  return handleProjectWeb(event, request);
+}
+
+export function getBridgeAnchorOwnerKeyForTesting(): string | null {
+  return bridgeAnchorShell && !bridgeAnchorShell.window.isDestroyed() ? ownerKey(bridgeAnchorShell.owner) : null;
+}
+
+export function resetProjectWebForTesting(): void {
+  bridgeAnchorShell = null;
+  lastFocusedProjectShell = null;
+  pendingWebSelect = undefined;
+  dockStorePruned = false;
+  projectDockStore = null;
+  if (projectWebPushTimer) {
+    clearTimeout(projectWebPushTimer);
+    projectWebPushTimer = null;
+  }
+  for (const shell of liveProjectShells()) {
+    dockIntent.clear(shell.owner.kind === 'project' ? shell.owner.projectId : '');
+  }
+}

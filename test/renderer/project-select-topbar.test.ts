@@ -260,6 +260,56 @@ describe('Project Select top bar & dropdown overlay', () => {
     assert.strictEqual(searchInput.value, '');
   });
 
+  it('shows For Me lock badge, live dot, independent tab count, and docks For Me on click', async () => {
+    const FOR_ME_ID = 'project-00000000-0000-4000-8000-000000000002';
+    const FOR_ME_PATH = 'C:\\Users\\Admin\\AppData\\Roaming\\AntiFan\\for-me';
+    const projectWebRequests: Array<Record<string, unknown>> = [];
+    const harness = loadStandalone({ initialState: MANAGER_STATE });
+    harness.api.listProjects = async () => ({
+      candidates: [],
+      stored: [
+        ...PROJECTS,
+        { projectId: FOR_ME_ID, name: 'For Me', workspacePath: FOR_ME_PATH, color: '#eab308', status: 'LIVE', personalOwnerOnly: true },
+      ],
+    });
+    harness.api.projectWeb = async (payload?: Record<string, unknown>) => {
+      if (payload) projectWebRequests.push(payload);
+      if (payload?.op === 'state') {
+        return {
+          projects: {
+            antifan: { docked: true, tabCount: 2, live: true, awakeCount: 2 },
+          },
+          select: 'antifan',
+        };
+      }
+      return {
+        projects: {
+          antifan: { docked: payload?.projectId === 'antifan', tabCount: 2, live: true, awakeCount: 2 },
+          [FOR_ME_ID]: { docked: payload?.projectId === FOR_ME_ID, tabCount: 1, live: true, awakeCount: 1 },
+        },
+      };
+    };
+    await flush();
+    await harness.read<() => Promise<boolean>>('ensureProjectAppearance')();
+    harness.renderTabs();
+
+    const forMeHeader = harness.tabsRoot.querySelector(`.terminal-tab-category-header[data-project-id="${FOR_ME_ID}"]`)!;
+    assert.ok(forMeHeader, 'For Me header must render in dropdown');
+    assert.strictEqual(forMeHeader.querySelector('[data-role="personal-lock-badge"]')?.hidden, false);
+
+    projectWebRequests.length = 0;
+    forMeHeader.dispatch('click');
+    await flush();
+
+    assert.strictEqual(projectWebRequests.some((r) => r.op === 'dock' && r.projectId === FOR_ME_ID), true);
+    assert.strictEqual(harness.elements.get('projectSelectLabel')!.textContent, 'For Me');
+    assert.strictEqual(harness.elements.get('projectSelectDot')!.classList.contains('is-live'), true);
+    assert.strictEqual(harness.elements.get('projectSelectCount')!.textContent, '1');
+    assert.strictEqual(harness.elements.get('projectSelectCount')!.hidden, false);
+    assert.strictEqual(harness.elements.get('projectSelectPathHint')!.textContent, FOR_ME_PATH);
+    assert.strictEqual(forMeHeader.querySelector('[data-role="web-tab-count"]')?.textContent, '1');
+  });
+
   it('keeps standalone.css free of non-none CSS outline declarations and preserves global outline reset', () => {
     const cssPath = path.resolve(__dirname, '../../../src/renderer/standalone.css');
     const raw = fs.readFileSync(cssPath, 'utf8');

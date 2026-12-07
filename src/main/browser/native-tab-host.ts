@@ -17303,7 +17303,8 @@ export class NativeTabHost extends EventEmitter {
           }
 
           if (this.tabOrder.length === 0) {
-            if (!options?.emptyWindowOk) this.createTab(fallbackUrl || 'https://www.google.com');
+            const defaultFallbackUrl = this.isPersonalOwnerHost() ? 'about:blank' : 'https://www.google.com';
+            if (!options?.emptyWindowOk) this.createTab(fallbackUrl || defaultFallbackUrl);
           } else if (restoredActiveId && this.tabs.has(restoredActiveId)) {
             const activeCandidate = this.tabs.get(restoredActiveId);
             if (activeCandidate && activeCandidate.state.ephemeral !== true) {
@@ -17331,7 +17332,8 @@ export class NativeTabHost extends EventEmitter {
     if (this.isTerminalOnlyWindow() || options?.emptyWindowOk) {
       this.updateLayout();
     } else {
-      this.createTab(fallbackUrl || 'https://www.google.com');
+      const defaultFallbackUrl = this.isPersonalOwnerHost() ? 'about:blank' : 'https://www.google.com';
+      this.createTab(fallbackUrl || defaultFallbackUrl);
     }
   }
 
