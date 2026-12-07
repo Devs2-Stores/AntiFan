@@ -78,7 +78,7 @@ function argumentForms(forms) {
 }
 
 const definitions = [
-  ['anti.browser.tabs.list', 'List tabs', { all: { type: 'boolean', default: false }, affiliatedOnly: { type: 'boolean' }, projectId: { type: 'string' }, fields: { type: 'array', items: { type: 'string' } }, limit: { type: 'number' }, urlContains: { type: 'string' } }],
+  ['anti.browser.tabs.list', 'List tabs w/ osPid', { all: { type: 'boolean', default: false }, affiliatedOnly: { type: 'boolean' }, projectId: { type: 'string' }, fields: { type: 'array', items: { type: 'string' } }, limit: { type: 'number' }, urlContains: { type: 'string' } }],
   ['anti.browser.tabs.get', 'Get tab row', { tabId: { type: 'string' }, projectId: { type: 'string' } }, [], [], 'tabId'],
   ['anti.browser.tabs.create', 'Open tab', { url: { type: 'string' }, activate: { type: 'boolean' }, anchorTabId: { type: 'string' }, ephemeral: { type: 'boolean' }, devicePresetId: { type: 'string' }, mobile: { type: 'boolean' }, projectId: { type: 'string' }, workspacePath: { type: 'string' }, bind: { type: 'boolean' }, cookieJar: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{1,39}$' } }],
   ['anti.browser.tabs.activate', 'Activate tab', { tabId: { type: 'string' }, restoreWindow: { type: 'boolean' } }, ['tabId']],
@@ -156,7 +156,7 @@ const definitions = [
   ['anti.qa.pick_product', 'Crawl /collections/all to pick a product row.', { ...PROBE_TAB_PROPERTIES, strategy: { type: 'string', enum: ['max-variants', 'long-title', 'sold-out', 'no-image'], description: 'max-variants|long-title|sold-out|no-image' }, sampleLimit: { type: 'number' } }, ['strategy'], [], 'tabId'],
   ['anti.perf.lighthouse', 'Run Lighthouse in headless Chrome w/ cookies.', { tabId: { type: 'string' }, url: { type: 'string' }, formFactor: { type: 'string', enum: ['mobile', 'desktop'] }, categories: { type: 'array', items: { type: 'string', enum: ['performance', 'accessibility', 'best-practices', 'seo'] } }, outputPath: { type: 'string' }, expectRequestContains: { type: 'string' }, timeoutMs: { type: 'number' }, waitMs: { type: 'number' } }, [], [], 'tabId'],
   ['anti.perf.lighthouse_result', 'Fetch state and result of a Lighthouse jobId.', { jobId: { type: 'string' }, waitMs: { type: 'number' } }, ['jobId']],
-  ['anti.diagnostics.memory', 'Read AntiFan RAM/CPU, Electron & top N procs.', { topN: { type: 'number' } }],
+  ['anti.diagnostics.memory', 'Read AntiFan RAM/CPU, tab PIDs, browser stats & top N procs.', { topN: { type: 'number' } }],
   ['anti.automation.list', 'List local automations, schedules, and status.', { enabled: { type: 'boolean' } }],
   ['anti.automation.runs', 'Read local automation run history and run logs.', { automationId: { type: 'string' }, status: { type: 'string', enum: ['ok', 'failed', 'skipped_precheck', 'timeout', 'missed', 'queued'] }, limit: { type: 'number' } }],
   ['theme.package_check', 'Offline dry-run check of theme folder or zip.', { workspaceRoot: { type: 'string' }, zipPath: { type: 'string' }, expectedBrand: { type: 'string' }, forbiddenWords: { type: 'array', items: { type: 'string' } }, formBefore: { type: 'object' }, formAfter: { type: 'object' }, allowNonTheme: { type: 'boolean' } }],

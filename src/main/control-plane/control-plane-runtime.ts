@@ -20,7 +20,7 @@ import type { DeviceControlPort, DeviceRegistryPort } from '../device/device-con
 import { WorkspaceFilePort } from '../tools/workspace-file-port';
 import { registerFileCapabilities } from '../tools/file-capabilities';
 import { registerArtifactCapabilities } from '../tools/artifact-capabilities';
-import { registerDiagnosticsCapabilities } from '../tools/diagnostics-capabilities';
+import { registerDiagnosticsCapabilities, type BrowserDiagnosticsAggregate } from '../tools/diagnostics-capabilities';
 import { registerAutomationCapabilities } from '../tools/automation-capabilities';
 import { registerTerminalCapabilities, resolveHomeBaseTerminal, isLiveSplitOf, isLiveTerminal, type TerminalHostAuthority, type TerminalOwnershipPort } from '../tools/terminal-capabilities';
 import { registerCoreCapabilities, createLazyCorePort } from '../tools/core-capabilities';
@@ -31,7 +31,7 @@ import type { JsDialogDescription } from '../browser/js-dialog-tracker';
 import type { ClosedTabInfo } from '../browser/closed-tab-record';
 import type { UsableTab } from '../tools/usable-tabs';
 import { WorkflowEngine } from '../workflow/workflow-engine';
-import { assertExactBrowserTarget, BrowserTarget, buildProjectIdentityRequiredMessage, CapabilityError, CapabilityRequestContext, canonicalizeWorkspaceRoot, CONTROL_PLANE_DEFAULT_PROJECT_ID, issueRuntimeLease, McpAuditEvent, RuntimeFeatureSwitch, RuntimeLease, ShopEnvironment, WorkspaceRecord } from '../../shared/control-plane-contracts';
+import { assertExactBrowserTarget, BrowserTarget, buildProjectIdentityRequiredMessage, CapabilityError, CapabilityRequestContext, canonicalizeWorkspaceRoot, CONTROL_PLANE_DEFAULT_PROJECT_ID, type ExecutionAttachmentRecord, issueRuntimeLease, McpAuditEvent, RuntimeFeatureSwitch, RuntimeLease, ShopEnvironment, WorkspaceRecord } from '../../shared/control-plane-contracts';
 import { WorkflowDefinition, WorkflowExecutionResult, WorkflowEventListener } from '../workflow/workflow-schema';
 import { ThemeQaWorkflow, ThemeQaReport } from '../qa/theme-qa-workflow';
 import { ThemeTransactionRegistry } from '../qa/theme-transaction-registry';
@@ -66,6 +66,10 @@ export interface ControlPlaneRuntimeOptions {
   releaseSessionTab?: (sessionId: string, tabId: string) => boolean;
   releaseSessionTabPool?: (sessionId: string) => boolean;
   reapIdleBlankTabIfOrphan?: (tabId: string) => boolean;
+  onOwnerGoneRevoked?: (record: ExecutionAttachmentRecord) => void;
+  wasWokenFromHibernation?: (tabId: string) => boolean;
+  clearHibernationWakeFlag?: (tabId: string) => void;
+  getBrowserDiagnostics?: () => BrowserDiagnosticsAggregate | null;
   browserControlPort?: BrowserControlPort;
   /**
    * Canonical single TerminalManager owned by the composition root (src/main/index.ts).
@@ -155,6 +159,8 @@ export class ControlPlaneRuntime {
   // per (workspaceId, explicitRoot) pair. Invalidation is explicit below.
   private cachedWorkspaceRoot: string | null = null;
   private cachedWorkspaceKey: string = '';
+  private ownerLivenessTimer: ReturnType<typeof setInterval> | null = null;
+  private ownerLivenessSweepInFlight = false;
   constructor(options: ControlPlaneRuntimeOptions | (ControlPlaneRuntimeOptions & Record<string, unknown>)) {
     this.projects = options.projects || new ProjectRegistry();
     this.workspaces = options.workspaces || new WorkspaceRegistry(this.projects);
@@ -213,6 +219,9 @@ export class ControlPlaneRuntime {
       options.releaseSessionTabPool,
       options.reapIdleBlankTabIfOrphan
     );
+    if (options.onOwnerGoneRevoked) {
+      this.runs.attachments.setOnOwnerGoneRevoked(options.onOwnerGoneRevoked);
+    }
     this.files = new WorkspaceFilePort();
     this.capabilities = new CapabilityCatalogue({
       runtime: this.switchState,
@@ -232,6 +241,8 @@ export class ControlPlaneRuntime {
       describeClosedTab: options.describeClosedTab,
       getDocumentGeneration: options.getDocumentGeneration,
       getOpenJsDialog: options.getOpenJsDialog,
+      wasWokenFromHibernation: options.wasWokenFromHibernation,
+      clearHibernationWakeFlag: options.clearHibernationWakeFlag,
       // Read lazily at dispatch time: the device adapter registers after this runtime is constructed,
       // so the binding must be resolved per request rather than captured here.
       getDeviceBinding: () => this.deviceManager?.getLiveBinding(),
@@ -261,7 +272,11 @@ export class ControlPlaneRuntime {
       terminalOwnership
     );
     registerArtifactCapabilities(this.capabilities, this.artifacts);
-    registerDiagnosticsCapabilities(this.capabilities, this.terminal);
+    registerDiagnosticsCapabilities(
+      this.capabilities,
+      this.terminal,
+      options.getBrowserDiagnostics ? { getBrowserDiagnostics: options.getBrowserDiagnostics } : undefined
+    );
     registerAutomationCapabilities(this.capabilities);
     this.spawnQueue = getSharedSpawnQueue();
     registerTerminalCapabilities(this.capabilities, this.terminal, terminalOwnership, { spawnQueue: this.spawnQueue });
@@ -377,8 +392,30 @@ export class ControlPlaneRuntime {
     this.cachedWorkspaceKey = '';
   }
 
-  beginDrain(): void { this.switchState = { ...this.switchState, lifecycle: 'draining' }; this.spawnQueue.stop(); this.capabilities.beginDrain(); }
-  completeDrain(): void { this.switchState = { ...this.switchState, lifecycle: 'drained' }; this.spawnQueue.stop(); this.capabilities.completeDrain(); }
+  beginDrain(): void { this.stopOwnerLivenessSweep(); this.switchState = { ...this.switchState, lifecycle: 'draining' }; this.spawnQueue.stop(); this.capabilities.beginDrain(); }
+  completeDrain(): void { this.stopOwnerLivenessSweep(); this.switchState = { ...this.switchState, lifecycle: 'drained' }; this.spawnQueue.stop(); this.capabilities.completeDrain(); }
+
+  public startOwnerLivenessSweep(intervalMs = 60_000): void {
+    this.stopOwnerLivenessSweep();
+    const boundedMs = Math.max(1_000, Math.floor(intervalMs));
+    this.ownerLivenessTimer = setInterval(() => {
+      if (this.ownerLivenessSweepInFlight) return;
+      this.ownerLivenessSweepInFlight = true;
+      void this.runs.attachments.revokeGoneOwnerAttachments()
+        .catch(() => {})
+        .finally(() => {
+          this.ownerLivenessSweepInFlight = false;
+        });
+    }, boundedMs);
+    this.ownerLivenessTimer.unref?.();
+  }
+
+  public stopOwnerLivenessSweep(): void {
+    if (this.ownerLivenessTimer) {
+      clearInterval(this.ownerLivenessTimer);
+      this.ownerLivenessTimer = null;
+    }
+  }
   rollbackLegacy(): void { this.switchState = { mode: 'legacy', lifecycle: 'legacy' }; this.capabilities.switchToLegacy(); }
   registerBrowser(browser: BrowserControlPort, cockpit?: CockpitPort): void {
     this.themeTransactions.bindBrowserPort(browser);

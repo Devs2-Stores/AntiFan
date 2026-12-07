@@ -50,7 +50,7 @@ import { describeClosedTab, recordClosedTab, type ClosedTabInfo, type ClosedTabR
 import type { CaptureViewportTransaction, RenderSurfaceSnapshot, VerificationCaptureEnvelope } from '../verification/visual-capture';
 import { buildKeyboardInputEvents } from './keyboard-normalizer';
 import { FirstPartyNetworkTracker, type NetworkTrackerStats } from './first-party-network-tracker';
-import type { NetworkLogFilters, NetworkLogResult } from './network-log-manager';
+import { NETWORK_LOG_CAPACITY, type NetworkLogFilters, type NetworkLogResult } from './network-log-manager';
 import { WorkspaceCapsuleManager, canonicalFolderKey, findCapsuleByRoot, findReusableCapsule, workspaceDialogDefaultPath, type WorkspaceCapsule, type CapsuleAffiliation } from '../project/workspace-capsule';
 import { findSyncDuplicate, syncIdentity, platformSyncIdentity, themeSyncPlatformOfSpecId } from '../project/sync-identity';
 import { planThemeSyncAutostart, specsWithoutRunningWatcher, windowHasLeaderWorker } from '../project/theme-sync-autostart';
@@ -206,6 +206,7 @@ import {
   evaluateIdleTabDiscard,
   selectIdleTabsToDiscard,
   resolveIdleTabDiscardConfig,
+  resolveLiveAgentIdleDiscardMs,
   parseIdleTabDiscardMinutes,
   didExitPasswordGate,
   sameUrlOrigin,
@@ -213,6 +214,7 @@ import {
   DISCARD_SNAPSHOT_SCRIPT,
   DEFAULT_IDLE_DISCARD_MINUTES,
   IDLE_DISCARD_ENV_KEY,
+  LIVE_AGENT_IDLE_DISCARD_ENV_KEY,
   type IdleTabDiscardCandidate,
   type IdleTabDiscardConfig,
 } from './idle-tab-discard';
@@ -1080,6 +1082,64 @@ export interface NativeTabRecord {
    * even when the MCP session ended earlier.
    */
   createdByTerminalId?: string;
+  deadOwnerAt?: number;
+  lastUploadActivityAt?: number;
+  hibernatedFromGeneration?: number;
+  wokenFromHibernation?: boolean;
+}
+
+/** True for blank or bare default Google landing tabs opened as window placeholders. */
+export function isDefaultPlaceholderUrl(url: string | undefined): boolean {
+  if (!url || typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed || trimmed === 'about:blank') return true;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'google.com' && host !== 'www.google.com') return false;
+    return (parsed.pathname === '/' || parsed.pathname === '') && !parsed.search && !parsed.hash;
+  } catch {
+    return false;
+  }
+}
+
+export interface HostTabProcessMapping {
+  tabId: string;
+  pane: 'desktop' | 'mobile';
+  osPid: number;
+  url: string;
+  title: string;
+  projectId?: string;
+  windowOwnerKey: string;
+  attached: boolean;
+  active: boolean;
+  splitMode: boolean;
+  ephemeral: boolean;
+}
+
+export interface HostBrowserDiagnosticsSnapshot {
+  windowOwnerKey: string;
+  tabs: {
+    total: number;
+    awake: number;
+    hibernated: number;
+    attached: number;
+    hidden: number;
+    ephemeral: number;
+    splitMode: number;
+    liveMobilePanes: number;
+    placeholderDefault: number;
+  };
+  networkBuffer: {
+    tabCount: number;
+    entryCount: number;
+    maxEntriesPerTab: number;
+    attachedTargetCount: number;
+    inflightRequestCount: number;
+  };
+  tabProcesses: HostTabProcessMapping[];
+  partitions: string[];
 }
 
 /**
@@ -1554,6 +1614,8 @@ export class NativeTabHost extends EventEmitter {
   private hibernationIdleMs: number = HIBERNATE_IDLE_MS;
   /** Persisted idle-discard setting in minutes (`0` disables discard; `undefined` uses env/default 15m). */
   private idleTabDiscardMinutes: number | undefined = undefined;
+  /** Optional override for live-agent idle threshold in unfocused windows (test seam). */
+  private liveAgentIdleMs: number | undefined = undefined;
   /** Panes currently emitting media playback (`<tabId>:<paneId>`), including muted playback. */
   private playingMediaPanes = new Set<string>();
   /** Blank-tab close threshold the sweep uses; 0 keeps `BLANK_TAB_CLOSE_IDLE_MS`. Narrowed only by the test seam. */
@@ -1914,6 +1976,7 @@ export class NativeTabHost extends EventEmitter {
         resolveTabStrictWorkspace: (targetSessionId, tabUrl) => this.resolveTabStrictWorkspace(targetSessionId, tabUrl),
         windowActiveSessionId: () => this.windowActiveSessionId(),
         getDiagnostics: (tabId, level) => (this.diagnosticsManager && typeof this.diagnosticsManager.getDiagnostics === 'function') ? this.diagnosticsManager.getDiagnostics(tabId, level as any) : null,
+        ensureTabReady: (tabId, timeoutMs) => this.ensureTabReady(tabId, timeoutMs),
         createTab: (url, activate) => this.createTab(url, activate),
         withTabAgentWorking: (tabId, action) => this.withTabAgentWorking(tabId, action),
         runWithAttachedTabView: (view, action, isMobile, options) => this.runWithAttachedTabView(view, action, isMobile, options),
@@ -1967,6 +2030,7 @@ export class NativeTabHost extends EventEmitter {
       this.automationHost = new TabAutomationHost({
         getTabWebContents: (tabId, paneId) => this.getTabWebContents(tabId, paneId),
         getTabRecord: (tabId) => this.tabs?.get(tabId),
+        ensureTabReady: (tabId, timeoutMs) => this.ensureTabReady(tabId, timeoutMs),
         getAutomationTabId: () => this.automationTabId,
         getActiveTabId: () => this.activeTabId,
         getBrowserEpoch: () => this.browserEpoch,
@@ -6334,6 +6398,14 @@ export class NativeTabHost extends EventEmitter {
     this.windowBlurredAtMs = null;
     this.setChromeQuietMode(false);
     if (this.shell?.lentForCapture !== true) this.resumeAllFrozenMedia();
+    const activeTab = this.activeTabId ? this.tabs?.get(this.activeTabId) : undefined;
+    if (activeTab) {
+      activeTab.deadOwnerAt = undefined;
+      if (activeTab.state.hibernated === true || !activeTab.view || activeTab.view.webContents?.isDestroyed?.() === true) {
+        this.wakePresentedTabIfAsleep();
+        this.updateLayout();
+      }
+    }
     if (typeof blurredAt !== 'number') return;
     const blurredMs = Date.now() - blurredAt;
     if (blurredMs >= PRESENTED_VIEW_RESURFACE_AFTER_BLUR_MS) this.resurfacePresentedView('focus', blurredMs);
@@ -7250,24 +7322,50 @@ export class NativeTabHost extends EventEmitter {
     return count;
   }
 
+  private readWebContentsOsPid(wc: Electron.WebContents | null | undefined): number | null {
+    if (!wc) return null;
+    try {
+      if (typeof wc.isDestroyed === 'function' && wc.isDestroyed()) return null;
+      if (typeof wc.getOSProcessId !== 'function') return null;
+      const pid = wc.getOSProcessId();
+      return typeof pid === 'number' && Number.isInteger(pid) && pid > 0 ? pid : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private projectTabWireRecord(id: string, tab: NativeTabRecord, includeEphemeralControl: boolean): AntiFanTab {
+    const isAttached = Boolean(this.shell && tab.view && this.isTabViewAttached(tab.view));
+    const hibernated = tab.state.hibernated === true;
+    const osPid = hibernated ? null : this.readWebContentsOsPid(tab.view?.webContents);
+    const hasMobilePane = tab.state.splitMode === true || Boolean(tab.mobileView);
+    const mobileOsPid = hasMobilePane
+      ? (hibernated ? null : this.readWebContentsOsPid(tab.mobileView?.webContents))
+      : undefined;
+    return {
+      ...tab.state,
+      tabId: tab.state.id,
+      // The stamp lives on the record, not the state, so the spread never
+      // carries it: the strip's project filter and the search inventory read
+      // the wire field and must see it on every row.
+      projectId: tab.projectId,
+      customViewport: tab.customViewport,
+      attached: isAttached,
+      isAgentControlled: includeEphemeralControl
+        ? (tab.state.ephemeral === true || id === this.automationTabId)
+        : (id === this.automationTabId),
+      osPid,
+      ...(hasMobilePane ? { mobileOsPid } : {}),
+    } as AntiFanTab & { tabId?: string; customViewport?: { width: number; height: number; mobile?: boolean }; attached?: boolean };
+  }
+
   public getTabList(): AntiFanTab[] {
+    if (!this.tabs || !Array.isArray(this.tabOrder)) return [];
     return this.tabOrder
       .map((id) => {
         const tab = this.tabs.get(id);
-        if (!tab) return undefined;
-        if (tab.state.ephemeral === true) return undefined;
-        const isAttached = Boolean(tab.view && this.isTabViewAttached(tab.view));
-        return {
-          ...tab.state,
-          tabId: tab.state.id,
-          // The stamp lives on the record, not the state, so the spread never
-          // carries it: the strip's project filter and the search inventory read
-          // the wire field and must see it on every row.
-          projectId: tab.projectId,
-          customViewport: tab.customViewport,
-          attached: isAttached,
-          isAgentControlled: id === this.automationTabId,
-        } as AntiFanTab & { tabId?: string; customViewport?: { width: number; height: number; mobile?: boolean }; attached?: boolean };
+        if (!tab || tab.state.ephemeral === true) return undefined;
+        return this.projectTabWireRecord(id, tab, false);
       })
       .filter(Boolean) as AntiFanTab[];
   }
@@ -7280,24 +7378,103 @@ export class NativeTabHost extends EventEmitter {
    * window never showed.
    */
   public getSessionTabRecords(boundTabId: string): AntiFanTab[] {
-    if (!boundTabId) return [];
+    if (!boundTabId || !this.tabs) return [];
     const owned = this.getManagedTabIdsForBoundTab(boundTabId);
     owned.add(boundTabId);
     const records: AntiFanTab[] = [];
     for (const id of owned) {
       const tab = this.tabs.get(id);
       if (!tab) continue;
-      const isAttached = Boolean(tab.view && this.isTabViewAttached(tab.view));
-      records.push({
-        ...tab.state,
-        tabId: tab.state.id,
-        projectId: tab.projectId,
-        customViewport: tab.customViewport,
-        attached: isAttached,
-        isAgentControlled: tab.state.ephemeral === true || id === this.automationTabId,
-      } as AntiFanTab & { tabId?: string; customViewport?: { width: number; height: number; mobile?: boolean }; attached?: boolean });
+      records.push(this.projectTabWireRecord(id, tab, true));
     }
     return records;
+  }
+
+  /** Lightweight read-only host snapshot for `anti.diagnostics.memory`. */
+  public getDiagnosticsMemorySnapshot(): HostBrowserDiagnosticsSnapshot {
+    const owner = typeof this.windowOwnerKey === 'function' ? this.windowOwnerKey() : UNASSIGNED_OWNER_KEY;
+    const tabs = {
+      total: 0,
+      awake: 0,
+      hibernated: 0,
+      attached: 0,
+      hidden: 0,
+      ephemeral: 0,
+      splitMode: 0,
+      liveMobilePanes: 0,
+      placeholderDefault: 0,
+    };
+    const tabProcesses: HostTabProcessMapping[] = [];
+    const partitions = new Set<string>();
+    if (this.tabs) {
+      for (const [id, tab] of this.tabs) {
+        tabs.total += 1;
+        if (tab.state.ephemeral === true) tabs.ephemeral += 1;
+        if (tab.state.splitMode === true) tabs.splitMode += 1;
+        if (tab.state.partition) partitions.add(tab.state.partition);
+        const hibernated = tab.state.hibernated === true;
+        if (hibernated) {
+          tabs.hibernated += 1;
+          continue;
+        }
+        tabs.awake += 1;
+        const desktopAttached = Boolean(this.shell && tab.view && this.isTabViewAttached(tab.view));
+        if (desktopAttached) tabs.attached += 1;
+        else tabs.hidden += 1;
+        if (isDefaultPlaceholderUrl(tab.state.url)) tabs.placeholderDefault += 1;
+        const active = id === this.activeTabId;
+        const osPid = this.readWebContentsOsPid(tab.view?.webContents);
+        if (osPid !== null) {
+          tabProcesses.push({
+            tabId: id,
+            pane: 'desktop',
+            osPid,
+            url: tab.state.url || '',
+            title: tab.state.title || '',
+            ...(tab.projectId ? { projectId: tab.projectId } : {}),
+            windowOwnerKey: owner,
+            attached: desktopAttached,
+            active,
+            splitMode: tab.state.splitMode === true,
+            ephemeral: tab.state.ephemeral === true,
+          });
+        }
+        if (tab.mobileView?.webContents && !tab.mobileView.webContents.isDestroyed?.()) {
+          tabs.liveMobilePanes += 1;
+          const mobileOsPid = this.readWebContentsOsPid(tab.mobileView.webContents);
+          if (mobileOsPid !== null) {
+            tabProcesses.push({
+              tabId: id,
+              pane: 'mobile',
+              osPid: mobileOsPid,
+              url: tab.state.url || '',
+              title: tab.state.title || '',
+              ...(tab.projectId ? { projectId: tab.projectId } : {}),
+              windowOwnerKey: owner,
+              attached: Boolean(this.shell && this.isTabViewAttached(tab.mobileView)),
+              active,
+              splitMode: tab.state.splitMode === true,
+              ephemeral: tab.state.ephemeral === true,
+            });
+          }
+        }
+      }
+    }
+    const netLogStats = this.networkTracker?.getNetworkLog?.()?.getStats?.() ?? { tabCount: 0, entryCount: 0 };
+    const trackerStats = this.networkTracker?.getStats?.() ?? { attachedTargetCount: 0, listenerCount: 0, inflightRequestCount: 0 };
+    return {
+      windowOwnerKey: owner,
+      tabs,
+      networkBuffer: {
+        tabCount: netLogStats.tabCount,
+        entryCount: netLogStats.entryCount,
+        maxEntriesPerTab: NETWORK_LOG_CAPACITY,
+        attachedTargetCount: trackerStats.attachedTargetCount,
+        inflightRequestCount: trackerStats.inflightRequestCount,
+      },
+      tabProcesses,
+      partitions: Array.from(partitions),
+    };
   }
 
   /**
@@ -9160,6 +9337,8 @@ export class NativeTabHost extends EventEmitter {
        * opener's session. Chromium owns the first navigation and the caller presents the tab.
        */
       popup?: { view: WebContentsView; openerTabId: string };
+      /** Create a placeholder tab already in hibernated state without spawning a WebContentsView. */
+      hibernated?: boolean;
     }
   ): string {
     if (this.isDisposed) return '';
@@ -9245,11 +9424,13 @@ export class NativeTabHost extends EventEmitter {
     } else {
       partition = this.getSharedProfilePartition(userAgentMode, isEphemeral);
     }
-    // A popup lives in its opener's already configured session, never a partition of its own.
-    if (!popup) configureBrowserSessionPartition(partition, userAgentMode);
-    const view = popup?.view ?? new WebContentsView({
-      webPreferences: getSecureWebPreferences(partition),
-    });
+    const createHibernated = options?.hibernated === true && !popup;
+    if (!popup && !createHibernated) configureBrowserSessionPartition(partition, userAgentMode);
+    const view = createHibernated
+      ? undefined
+      : (popup?.view ?? new WebContentsView({
+          webPreferences: getSecureWebPreferences(partition),
+        }));
     // The view's own background is the canvas for whatever the page leaves unpainted, so
     // it is the only thing that keeps captures opaque: measured with Electron 43, a
     // transparent-canvas page captured through `capturePage()` and CDP
@@ -9258,7 +9439,7 @@ export class NativeTabHost extends EventEmitter {
     // `Emulation.setDefaultBackgroundColorOverride` did NOT change either capture's
     // pixels (measured across reload, `Page.enable`, `invalidate`, and
     // `captureBeyondViewport` on/off), so opacity must not be delegated to it.
-    try { view.setBackgroundColor('#ffffff'); } catch {}
+    try { view?.setBackgroundColor('#ffffff'); } catch {}
     const isBlankUrl = !url || url === 'about:blank';
     const rawPresetId = options?.devicePresetId || (options?.mobile ? 'iphone-15' : undefined);
     const initialPreset = findDevicePreset(rawPresetId);
@@ -9268,12 +9449,13 @@ export class NativeTabHost extends EventEmitter {
       id,
       url,
       title: 'New Tab',
-      isLoading: !isBlankUrl,
+      isLoading: createHibernated ? false : !isBlankUrl,
       canGoBack: false,
       canGoForward: false,
       zoomFactor: 1.0,
       devicePresetId: initialDevicePresetId,
       crashed: false,
+      ...(createHibernated ? { hibernated: true } : {}),
       capsuleId: capsuleIdForTab,
       userAgentMode,
       partition,
@@ -9282,7 +9464,9 @@ export class NativeTabHost extends EventEmitter {
       ephemeral: isEphemeral,
       ...(popup ? { popupOf: popup.openerTabId } : {}),
     };
-    this.setupTabWebContentsEvents(id, view, state, 'desktop');
+    if (view) {
+      this.setupTabWebContentsEvents(id, view, state, 'desktop');
+    }
 
     const effectivePreset = initialPreset || (options?.mobile ? findDevicePreset('iphone-15') : undefined);
     const createdByTerminalId =
@@ -9352,6 +9536,14 @@ export class NativeTabHost extends EventEmitter {
         });
         this.tabPreviewUnsubscribers.set(id, unsub);
       }
+    }
+    if (createHibernated || !view) {
+      if (activate && !isAgentTab) {
+        this.activeTabId = id;
+      }
+      this.broadcastState();
+      this.schedulePersist();
+      return id;
     }
     const wc = view.webContents;
     if (popup) {
@@ -9559,6 +9751,7 @@ export class NativeTabHost extends EventEmitter {
       // in setupTabWebContentsEvents does the other half), so the sweep measures
       // from the last time this tab was genuinely seen or touched.
       target.lastActiveAt = Date.now();
+      if (plane === 'user') target.deadOwnerAt = undefined;
       // A tab the idle sweep froze gets its animations and paused media back the moment it is shown.
       this.resumeIdleMedia(targetId);
 
@@ -9990,7 +10183,18 @@ export class NativeTabHost extends EventEmitter {
         this.activeTabId = '';
         this.broadcastState();
       } else if (!this.isTerminalOnlyWindow()) {
-        this.createTab('https://www.google.com');
+        const win = this.shell?.presentingWindow ?? this.shell?.window;
+        const hasFocusCheck = typeof win?.isFocused === 'function';
+        if (hasFocusCheck && !this.isHostWindowFocused()) {
+          if (isBackgroundReapSource || source === 'mcp' || source === 'bridge') {
+            this.activeTabId = '';
+            this.broadcastState();
+          } else {
+            this.createTab('https://www.google.com', true, { hibernated: true });
+          }
+        } else {
+          this.createTab('https://www.google.com');
+        }
       } else {
         this.activeTabId = '';
         this.broadcastState();
@@ -10459,6 +10663,18 @@ export class NativeTabHost extends EventEmitter {
     tab.passwordGateEnteredAt = at;
   }
 
+  /** Optional threshold override for live-agent idle discard in tests. */
+  public setLiveAgentIdleMsForTesting(ms: number | undefined): void {
+    this.liveAgentIdleMs = typeof ms === 'number' && Number.isFinite(ms) && ms >= 0 ? ms : undefined;
+  }
+
+  private resolveLiveAgentIdleDiscardMs(): number {
+    if (typeof this.liveAgentIdleMs === 'number' && Number.isFinite(this.liveAgentIdleMs) && this.liveAgentIdleMs >= 0) {
+      return this.liveAgentIdleMs;
+    }
+    return resolveLiveAgentIdleDiscardMs(process.env[LIVE_AGENT_IDLE_DISCARD_ENV_KEY]);
+  }
+
   private resolveEffectiveIdleDiscardConfig(): IdleTabDiscardConfig {
     if (typeof this.hibernationIdleMs === 'number' && this.hibernationIdleMs > 0 && this.hibernationIdleMs !== HIBERNATE_IDLE_MS) {
       return {
@@ -10472,6 +10688,49 @@ export class NativeTabHost extends EventEmitter {
       settingMinutes: this.idleTabDiscardMinutes,
       defaultMinutes: DEFAULT_IDLE_DISCARD_MINUTES,
     });
+  }
+
+  private isHostWindowFocused(): boolean {
+    const win = this.shell?.presentingWindow ?? this.shell?.window;
+    if (!win) return this.sampleHostShown();
+    try {
+      if (typeof win.isDestroyed === 'function' && win.isDestroyed()) return false;
+      if (this.shell?.lentForCapture === true) return false;
+      if (typeof win.isMinimized === 'function' && win.isMinimized()) return false;
+      if (typeof win.isVisible === 'function' && !win.isVisible()) return false;
+      if (typeof win.isFocused === 'function') return Boolean(win.isFocused());
+      return this.sampleHostShown();
+    } catch {
+      return true;
+    }
+  }
+
+  private hasActiveNetworkOrUpload(tabId: string, tab: NativeTabRecord, now = Date.now()): boolean {
+    try {
+      if ((this.networkTracker?.getInflightCount?.(tabId, 'desktop') ?? 0) > 0) return true;
+      if ((this.networkTracker?.getInflightCount?.(tabId, 'mobile') ?? 0) > 0) return true;
+      if ((this.networkTracker?.getNetworkLog?.()?.getInflightCount?.(tabId) ?? 0) > 0) return true;
+    } catch {}
+    if (typeof tab.lastUploadActivityAt === 'number' && now - tab.lastUploadActivityAt < 30 * 60_000) {
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Mark a tab as orphaned by a dead owner process (when no live attachment still holds it),
+   * and release any stale `automationTabId` latch pointing at it.
+   */
+  public noteTabAttachmentOwnerDead(tabId: string): void {
+    if (!tabId || !this.tabs) return;
+    const tab = this.tabs.get(tabId);
+    if (!tab) return;
+    if (this.hibernationBoundTabIds().has(tabId)) return;
+    tab.deadOwnerAt = Date.now();
+    if (this.automationTabId === tabId) {
+      this.automationTabId = null;
+      this.broadcastState?.();
+    }
   }
 
   private isProtectedFrozenAudio(tabId: string, now = Date.now()): boolean {
@@ -10522,22 +10781,42 @@ export class NativeTabHost extends EventEmitter {
     return false;
   }
 
+  private isTabActivelyBusyByAgent(
+    tabId: string,
+    tab: NativeTabRecord,
+    cdpBoundTabIds: ReadonlySet<string>,
+  ): boolean {
+    if (cdpBoundTabIds.has(tabId)) return true;
+    if (tab.state.aiState === 'agent_working') return true;
+    if ((this.automationHost?.agentWorkingRefs?.get(tabId) || 0) > 0) return true;
+    if (this.automationHost?.agentWorkingTimers?.has(tabId) === true) return true;
+    if (typeof this.hasActiveTargetOperation === 'function' && this.hasActiveTargetOperation(tabId)) return true;
+    if (this.tabThemeQaStates?.get(tabId)?.status === 'running') return true;
+    if (typeof this.isPageReservedForClose === 'function' && this.isPageReservedForClose(tabId)) return true;
+    if (
+      typeof this.isTemporarilyAttachedView === 'function'
+      && (this.isTemporarilyAttachedView(tab.view) || this.isTemporarilyAttachedView(tab.mobileView))
+    ) {
+      return true;
+    }
+    const attachments = this.controlPlane?.runs?.attachments as { hasInFlightRpcForTab?: (id: string) => boolean } | undefined;
+    if (typeof attachments?.hasInFlightRpcForTab === 'function' && attachments.hasInFlightRpcForTab(tabId)) {
+      return true;
+    }
+    return false;
+  }
+
   private isTabAgentLocked(
     tabId: string,
     tab: NativeTabRecord,
     boundTabIds: ReadonlySet<string>,
     cdpBoundTabIds: ReadonlySet<string>,
   ): boolean {
-    if (tab.state.ephemeral === true) return true;
+    if (this.isTabActivelyBusyByAgent(tabId, tab, cdpBoundTabIds)) return true;
+    const isOwnerDead = Boolean(tab.deadOwnerAt) && !boundTabIds.has(tabId);
+    if (tab.state.ephemeral === true && !isOwnerDead) return true;
     if (this.automationTabId && this.automationTabId === tabId) return true;
     if (boundTabIds.has(tabId)) return true;
-    if (cdpBoundTabIds.has(tabId)) return true;
-    if (tab.state.aiState === 'agent_working') return true;
-    if ((this.automationHost?.agentWorkingRefs?.get(tabId) || 0) > 0) return true;
-    if (this.automationHost?.agentWorkingTimers?.has(tabId) === true) return true;
-    if (this.hasActiveTargetOperation(tabId)) return true;
-    if (this.tabThemeQaStates?.get(tabId)?.status === 'running') return true;
-    if (this.isPageReservedForClose(tabId)) return true;
     return false;
   }
 
@@ -10571,17 +10850,35 @@ export class NativeTabHost extends EventEmitter {
     cdpBoundTabIds: ReadonlySet<string>,
     options?: { ignoreFrozenMedia?: boolean; now?: number },
   ): IdleTabDiscardCandidate {
+    const now = options?.now ?? Date.now();
     const isActive = tabId === this.activeTabId;
-    // Each window keeps its own active tab, so "active" alone would keep one page per hidden
-    // project alive forever: only a window a person can see presents its active tab.
-    const shown = this.sampleHostShown();
-    const isTempAttached =
-      this.isTemporarilyAttachedView(tab.view)
-      || this.isTemporarilyAttachedView(tab.mobileView);
-    const isVisible = isActive && shown;
-    // The active tab of a hidden window stopped being looked at when the window went out of sight.
-    const lastActiveAt = isActive && !shown
-      ? Math.max(tab.lastActiveAt || 0, this.hostHiddenSince ?? Date.now())
+    const shown = this.sampleHostShown(now);
+    const win = this.shell?.presentingWindow ?? this.shell?.window;
+    const hasExplicitFocusCheck = typeof win?.isFocused === 'function';
+    const focused = this.isHostWindowFocused();
+    const isOwnerDead = Boolean(tab.deadOwnerAt) && !boundTabIds.has(tabId);
+    const activelyBusy = this.isTabActivelyBusyByAgent(tabId, tab, cdpBoundTabIds);
+    const liveAgentIdleMs = this.resolveLiveAgentIdleDiscardMs();
+    const isLiveBoundOnly = !isOwnerDead && (boundTabIds.has(tabId) || this.automationTabId === tabId) && !activelyBusy;
+    const isUnfocusedDefaultPlaceholder = !isOwnerDead && hasExplicitFocusCheck && !focused && isDefaultPlaceholderUrl(tab.state.url);
+
+    let isVisible = false;
+    if (isActive) {
+      if (hasExplicitFocusCheck && focused) {
+        isVisible = true;
+      } else if (isOwnerDead || isUnfocusedDefaultPlaceholder || (isLiveBoundOnly && liveAgentIdleMs > 0)) {
+        isVisible = false;
+      } else {
+        isVisible = shown;
+      }
+    }
+
+    // The active tab of a hidden/unfocused eligible window stopped being looked at when it went idle.
+    const blurredSince = typeof this.windowBlurredAtMs === 'number' && Number.isFinite(this.windowBlurredAtMs)
+      ? this.windowBlurredAtMs
+      : 0;
+    const lastActiveAt = isActive && !isVisible
+      ? Math.max(tab.lastActiveAt || 0, this.hostHiddenSince ?? 0, blurredSince)
       : tab.lastActiveAt;
     return {
       id: tabId,
@@ -10592,8 +10889,11 @@ export class NativeTabHost extends EventEmitter {
       isLoading: tab.state.isLoading === true,
       isPopup: typeof tab.state.popupOf === 'string' && tab.state.popupOf.length > 0,
       isPlayingMedia: this.isTabPlayingMedia(tabId, tab, options),
+      hasActiveRequest: this.hasActiveNetworkOrUpload(tabId, tab, now),
       hasDirtyForm: this.unloadVetoedTabIds?.has(tabId) === true,
-      isAgentLocked: this.isTabAgentLocked(tabId, tab, boundTabIds, cdpBoundTabIds) || isTempAttached,
+      isAgentLocked: activelyBusy || (tab.state.ephemeral === true && !isOwnerDead) || boundTabIds.has(tabId) || this.automationTabId === tabId,
+      isOwnerDead,
+      isLiveAgentOwned: isLiveBoundOnly && !focused,
       lastActiveAt,
       lastAgentActivityAt: tab.agentActivityAt,
       passwordGateEnteredAt: tab.passwordGateEnteredAt,
@@ -10718,6 +11018,8 @@ export class NativeTabHost extends EventEmitter {
         // only live active/suspended leases hold a tab against idle discard.
         if (typeof rec.state === 'string' && rec.state !== 'active' && rec.state !== 'suspended') continue;
         if (typeof rec.expiresAt === 'number' && Number.isFinite(rec.expiresAt) && rec.expiresAt <= now) continue;
+        const regCheck = registry as { isRecordOwnerDead?: (record: unknown) => boolean };
+        if (typeof regCheck.isRecordOwnerDead === 'function' && regCheck.isRecordOwnerDead(rec) === true) continue;
         const tabId = rec?.tabId || rec?.browserTarget?.tabId;
         if (typeof tabId === 'string' && tabId) bound.add(tabId);
       }
@@ -10759,6 +11061,7 @@ export class NativeTabHost extends EventEmitter {
     if (!tabId) return;
     const tab = this.tabs.get(tabId);
     if (!tab) return;
+    tab.deadOwnerAt = undefined;
     tab.agentActivityAt = Date.now();
     this.shell?.holdForAgent?.(AGENT_PRESENCE_LINGER_MS);
   }
@@ -11228,6 +11531,10 @@ export class NativeTabHost extends EventEmitter {
    */
   private async runHibernationSweep(): Promise<void> {
     if (this.isDisposed || !this.tabs || this.tabs.size === 0) return;
+    const attachments = this.controlPlane?.runs?.attachments as { revokeGoneOwnerAttachments?: () => Promise<unknown> } | undefined;
+    if (typeof attachments?.revokeGoneOwnerAttachments === 'function') {
+      try { await attachments.revokeGoneOwnerAttachments(); } catch {}
+    }
     await this.sweepIdleMedia();
     this.reapOrphanBlankTabs();
     const bound = this.hibernationBoundTabIds();
@@ -11242,6 +11549,7 @@ export class NativeTabHost extends EventEmitter {
       ...(this.blankTabCloseIdleMs ? { blankCloseIdleMs: this.blankTabCloseIdleMs } : {}),
     };
     const discardConfig = this.resolveEffectiveIdleDiscardConfig();
+    const liveAgentIdleMs = this.resolveLiveAgentIdleDiscardMs();
     const now = Date.now();
     const candidates: IdleTabDiscardCandidate[] = [];
     for (const [id, tab] of [...this.tabs.entries()]) {
@@ -11257,6 +11565,7 @@ export class NativeTabHost extends EventEmitter {
     const toDiscard = selectIdleTabsToDiscard(candidates, {
       now,
       idleMs: discardConfig.idleMs,
+      liveAgentIdleMs,
       enabled: true,
     });
     const actuallyDiscarded: string[] = [];
@@ -11275,7 +11584,7 @@ export class NativeTabHost extends EventEmitter {
           const liveTab = this.tabs.get(c.id);
           return liveTab ? this.buildIdleDiscardCandidate(c.id, liveTab, bound, cdpBound, { now: postNow }) : c;
         });
-    this.journalIdleDiscardRefusals(postCandidates, actuallyDiscarded, { now: postNow, idleMs: discardConfig.idleMs });
+    this.journalIdleDiscardRefusals(postCandidates, actuallyDiscarded, { now: postNow, idleMs: discardConfig.idleMs, liveAgentIdleMs });
   }
 
   /**
@@ -11290,7 +11599,7 @@ export class NativeTabHost extends EventEmitter {
   private journalIdleDiscardRefusals(
     candidates: readonly IdleTabDiscardCandidate[],
     discarded: readonly string[],
-    ctx: { now: number; idleMs: number }
+    ctx: { now: number; idleMs: number; liveAgentIdleMs?: number }
   ): void {
     const discardedSet = new Set(discarded);
     const seen = new Set<string>();
@@ -11302,7 +11611,7 @@ export class NativeTabHost extends EventEmitter {
         reasons.delete(candidate.id);
         continue;
       }
-      const decision = evaluateIdleTabDiscard(candidate, { now: ctx.now, idleMs: ctx.idleMs, enabled: true });
+      const decision = evaluateIdleTabDiscard(candidate, { now: ctx.now, idleMs: ctx.idleMs, liveAgentIdleMs: ctx.liveAgentIdleMs, enabled: true });
       if (decision.discard || decision.reason === 'already-discarded') {
         reasons.delete(candidate.id);
         continue;
@@ -11389,6 +11698,7 @@ export class NativeTabHost extends EventEmitter {
         {
           now,
           idleMs: options?.idleMs || discardConfig.idleMs || 1,
+          liveAgentIdleMs: this.resolveLiveAgentIdleDiscardMs(),
           enabled: options?.skipIdleCheck ? true : discardConfig.enabled,
         },
       );
@@ -11418,16 +11728,16 @@ export class NativeTabHost extends EventEmitter {
     // asynchronous snapshot. Eligibility at sweep entry is not close authority.
     if (!canStillHibernate()) return false;
 
-    // 2. Close-aware destroy of the pane(s). Mark the tab BEFORE arming the
-    //    close so its `destroyed`/`close` listeners skip `closeTab` and keep the
-    //    record. A veto on either pane aborts the sleep and records the refusal.
+    // 2. Close-aware destroy of the pane(s). Destroy mobile pane BEFORE desktop so `tab.view` remains
+    //    intact for the second re-evaluation check; mark hibernating BEFORE closing so listeners skip `closeTab`.
+    tab.hibernatedFromGeneration = typeof this.getDocumentGeneration === 'function' ? this.getDocumentGeneration(tabId) : undefined;
     this.hibernatingTabIds.add(tabId);
     try {
       const panes: Array<{ pane: WebContentsView; kind: 'desktop' | 'mobile' }> = [];
-      panes.push({ pane: view, kind: 'desktop' });
-      if (tab.state.splitMode && tab.mobileView && tab.mobileView.webContents && !tab.mobileView.webContents.isDestroyed()) {
+      if (tab.mobileView && tab.mobileView.webContents && !tab.mobileView.webContents.isDestroyed()) {
         panes.push({ pane: tab.mobileView, kind: 'mobile' });
       }
+      panes.push({ pane: view, kind: 'desktop' });
       for (const { pane, kind } of panes) {
         // Each page-close can await beforeunload; the desktop pane may already be
         // gone, or the tab may have become active/audible. Re-check before the
@@ -11472,6 +11782,10 @@ export class NativeTabHost extends EventEmitter {
       this.lastNavigationFailures?.delete(tabId);
       this.visualActivityAt?.delete(tabId);
       this.idleRefusalReasons?.delete(tabId);
+      if (tab.deadOwnerAt) {
+        tab.state.splitMode = false;
+        try { this.splitCoordinator?.cleanupTab?.(tabId); } catch {}
+      }
       tab.state.hibernated = true;
       tab.state.isLoading = false;
       tab.state.isAudible = false;
@@ -11554,11 +11868,13 @@ export class NativeTabHost extends EventEmitter {
   public ensureTabAwake(tabId: string): boolean {
     const tab = this.tabs.get(tabId);
     if (!tab) return false;
+    const wasHibernated = tab.state.hibernated === true;
     const viewMissing = !tab.view || tab.view.webContents?.isDestroyed?.() === true;
-    if (tab.state.hibernated !== true && !viewMissing) return true; // already awake
+    if (!wasHibernated && !viewMissing) return true; // already awake
     const view = this.recreateDesktopView(tabId, tab);
     if (!view) return false;
     tab.state.hibernated = false;
+    if (wasHibernated) tab.wokenFromHibernation = true;
     tab.lastActiveAt = Date.now();
     tab.state.isLoading = Boolean(tab.state.url && tab.state.url !== 'about:blank');
     if (tab.state.splitMode === true) {
@@ -11611,13 +11927,27 @@ export class NativeTabHost extends EventEmitter {
   public ensureTabReady(tabId: string, timeoutMs = 15000): Promise<boolean> {
     const tab = this.tabs.get(tabId);
     if (!tab) return Promise.resolve(false);
-    const existing = this.tabReadyWaits.get(tabId);
+    const waits = (this.tabReadyWaits ??= new Map());
+    const existing = waits.get(tabId);
     if (existing) return existing;
     const wait = this.doEnsureTabReady(tabId, timeoutMs).finally(() => {
-      if (this.tabReadyWaits.get(tabId) === wait) this.tabReadyWaits.delete(tabId);
+      if (waits.get(tabId) === wait) waits.delete(tabId);
     });
-    this.tabReadyWaits.set(tabId, wait);
+    waits.set(tabId, wait);
     return wait;
+  }
+
+  public isTabWokenFromHibernation(tabId?: string | null): boolean {
+    if (!tabId || !this.tabs) return false;
+    const resolved = (typeof this.resolveTargetTabId === 'function' ? this.resolveTargetTabId(tabId) : undefined) || tabId;
+    return this.tabs.get(resolved)?.wokenFromHibernation === true;
+  }
+
+  public clearTabHibernationWakeFlag(tabId?: string | null): void {
+    if (!tabId || !this.tabs) return;
+    const resolved = (typeof this.resolveTargetTabId === 'function' ? this.resolveTargetTabId(tabId) : undefined) || tabId;
+    const tab = this.tabs.get(resolved);
+    if (tab) tab.wokenFromHibernation = false;
   }
 
   private async doEnsureTabReady(tabId: string, timeoutMs: number): Promise<boolean> {
@@ -11816,6 +12146,8 @@ export class NativeTabHost extends EventEmitter {
       this.recreateDesktopView(tabId, tab);
       if (tab.state.splitMode === true) this.recreateMobileView(tabId, tab);
       tab.state.hibernated = false;
+      tab.wokenFromHibernation = true;
+      tab.lastActiveAt = Date.now();
     }
     tab.state.url = cleanUrl;
     this.networkTracker.resetInflight(tabId, 'desktop');
@@ -11912,6 +12244,8 @@ export class NativeTabHost extends EventEmitter {
       this.recreateDesktopView(tabId, tab);
       if (tab.state.splitMode === true) this.recreateMobileView(tabId, tab);
       tab.state.hibernated = false;
+      tab.wokenFromHibernation = true;
+      tab.lastActiveAt = Date.now();
     }
     const authorityPane = tab.state.splitMode && tab.mobileView && !tab.mobileView.webContents.isDestroyed()
       ? (tab.focusedPane || tab.state.splitFocusedPane || 'desktop')
@@ -16234,8 +16568,14 @@ export class NativeTabHost extends EventEmitter {
 
   public async uploadFileInput(params: { refOrSelector: string; filePaths: string[]; workspaceRoot?: string; workspaceRootAuthoritative?: boolean; tabId?: string; paneId?: SplitPaneId; viaFileChooser?: boolean }): Promise<{ success: boolean; uploadedCount: number; reason?: string }> {
     const release = this.admitAgentAction('uploadFileInput', params.tabId);
+    const targetId = params.tabId || this.automationTabId || this.activeTabId;
+    const markUpload = () => {
+      const targetTab = targetId ? this.tabs?.get(targetId) : undefined;
+      if (targetTab) targetTab.lastUploadActivityAt = Date.now();
+    };
+    markUpload();
     try {
-      return await this.getAutomationHost().uploadFileInput({
+      const result = await this.getAutomationHost().uploadFileInput({
         refOrSelector: params.refOrSelector,
         filePaths: params.filePaths,
         tabId: params.tabId,
@@ -16244,6 +16584,8 @@ export class NativeTabHost extends EventEmitter {
         workspaceRootAuthoritative: params.workspaceRootAuthoritative,
         viaFileChooser: params.viaFileChooser,
       });
+      if (result.success) markUpload();
+      return result;
     } finally {
       release();
     }
@@ -16251,8 +16593,16 @@ export class NativeTabHost extends EventEmitter {
 
   public async dropFiles(params: { refOrSelector: string; filePaths: string[]; tabId?: string; paneId?: SplitPaneId }): Promise<{ success: boolean; droppedCount: number; reason?: string }> {
     const release = this.admitAgentAction('dropFiles', params.tabId);
+    const targetId = params.tabId || this.automationTabId || this.activeTabId;
+    const markDrop = () => {
+      const targetTab = targetId ? this.tabs?.get(targetId) : undefined;
+      if (targetTab) targetTab.lastUploadActivityAt = Date.now();
+    };
+    markDrop();
     try {
-      return await this.getAutomationHost().dropFiles(params.refOrSelector, params.filePaths, params.tabId, params.paneId);
+      const result = await this.getAutomationHost().dropFiles(params.refOrSelector, params.filePaths, params.tabId, params.paneId);
+      if (result.success) markDrop();
+      return result;
     } finally {
       release();
     }
@@ -17174,7 +17524,10 @@ export class NativeTabHost extends EventEmitter {
   }
 
 
-  public restoreTabs(fallbackUrl?: string, options?: { safeStart?: boolean; emptyWindowOk?: boolean }): void {
+  public restoreTabs(
+    fallbackUrl?: string,
+    options?: { safeStart?: boolean; emptyWindowOk?: boolean; hibernateDefaultPlaceholder?: boolean },
+  ): void {
     try {
       // Migrates a legacy flat file on first read; shared preferences apply to every
       // window, while tabs/popouts/affinities belong to this window's owner record.
@@ -17214,6 +17567,7 @@ export class NativeTabHost extends EventEmitter {
               oldIdToNewId,
               stubUnlessActiveId: options?.safeStart === true ? targetActiveOldId : undefined,
               dropBlank,
+              hibernateDefaultPlaceholder: options?.hibernateDefaultPlaceholder === true,
             });
             if (!ingested) continue;
             if (record.activeTabId !== undefined && ingested.sourceIds.includes(record.activeTabId)) {
@@ -17240,16 +17594,39 @@ export class NativeTabHost extends EventEmitter {
           }
 
           if (this.tabOrder.length === 0) {
-            if (!options?.emptyWindowOk) this.createTab(fallbackUrl || 'https://www.google.com');
+            if (!options?.emptyWindowOk) {
+              if (options?.hibernateDefaultPlaceholder === true && !fallbackUrl) {
+                this.createTab('https://www.google.com', true, { hibernated: true });
+              } else {
+                this.createTab(fallbackUrl || 'https://www.google.com');
+              }
+            }
           } else if (restoredActiveId && this.tabs.has(restoredActiveId)) {
             const activeCandidate = this.tabs.get(restoredActiveId);
             if (activeCandidate && activeCandidate.state.ephemeral !== true) {
-              this.switchTab(restoredActiveId, { plane: 'user' });
+              if (options?.hibernateDefaultPlaceholder === true && activeCandidate.state.hibernated === true) {
+                this.activeTabId = restoredActiveId;
+                this.broadcastState?.();
+              } else {
+                this.switchTab(restoredActiveId, { plane: 'user' });
+              }
             } else if (this.tabOrder.length > 0) {
-              this.switchTab(this.tabOrder[0]!, { plane: 'user' });
+              const firstTab = this.tabs.get(this.tabOrder[0]!);
+              if (options?.hibernateDefaultPlaceholder === true && firstTab?.state.hibernated === true) {
+                this.activeTabId = this.tabOrder[0]!;
+                this.broadcastState?.();
+              } else {
+                this.switchTab(this.tabOrder[0]!, { plane: 'user' });
+              }
             }
           } else if (this.tabOrder.length > 0) {
-            this.switchTab(this.tabOrder[0]!, { plane: 'user' });
+            const firstTab = this.tabs.get(this.tabOrder[0]!);
+            if (options?.hibernateDefaultPlaceholder === true && firstTab?.state.hibernated === true) {
+              this.activeTabId = this.tabOrder[0]!;
+              this.broadcastState?.();
+            } else {
+              this.switchTab(this.tabOrder[0]!, { plane: 'user' });
+            }
           }
           this.reconcileWorkerTabsAfterRestore();
           this.updateLayout();
@@ -17266,6 +17643,9 @@ export class NativeTabHost extends EventEmitter {
     // window opened only to give an agent a tab (`emptyWindowOk`) gets that tab next, not a page
     // nobody asked for.
     if (this.isTerminalOnlyWindow() || options?.emptyWindowOk) {
+      this.updateLayout();
+    } else if (options?.hibernateDefaultPlaceholder === true && !fallbackUrl) {
+      this.createTab('https://www.google.com', true, { hibernated: true });
       this.updateLayout();
     } else {
       this.createTab(fallbackUrl || 'https://www.google.com');
@@ -17355,7 +17735,7 @@ export class NativeTabHost extends EventEmitter {
    */
   private ingestTabRow(
     rawTab: Record<string, unknown>,
-    opts: { oldIdToNewId: Map<string, string>; stubUnlessActiveId?: string; dropBlank?: boolean },
+    opts: { oldIdToNewId: Map<string, string>; stubUnlessActiveId?: string; dropBlank?: boolean; hibernateDefaultPlaceholder?: boolean },
   ): { id: string; sourceIds: string[] } | null {
     // Persisted entries were written from AntiFanTab states, and migratePersistedTab
     // re-validates every field it reads, so the shape assertion ends at this call.
@@ -17369,11 +17749,13 @@ export class NativeTabHost extends EventEmitter {
     if (migrated.id && migrated.id !== rawId) sourceIds.push(migrated.id);
     const safeUrl = cleanRestoredUrl(migrated.url || 'about:blank');
     const isUnloadedStub = opts.stubUnlessActiveId !== undefined && !sourceIds.includes(opts.stubUnlessActiveId);
+    const hibernatePlaceholder = opts.hibernateDefaultPlaceholder === true && isDefaultPlaceholderUrl(safeUrl);
     const id = this.createTab(isUnloadedStub ? 'about:blank' : safeUrl, false, {
       capsuleId: migrated.capsuleId,
       userAgentMode: migrated.userAgentMode,
       // The jar the tab was saved in, so a restored tab keeps its logins.
       ...(migrated.cookieJar ? { cookieJar: migrated.cookieJar } : {}),
+      ...(hibernatePlaceholder ? { hibernated: true } : {}),
     });
     for (const sourceId of sourceIds) opts.oldIdToNewId.set(sourceId, id);
     const persistedProjectId = typeof rawTab.projectId === 'string' && rawTab.projectId ? rawTab.projectId : undefined;
@@ -17386,7 +17768,7 @@ export class NativeTabHost extends EventEmitter {
         tab.createdByTerminalId = rawTab.createdByTerminalId;
       }
       tab.state.url = safeUrl;
-      if (isUnloadedStub) {
+      if (isUnloadedStub || hibernatePlaceholder) {
         tab.state.isLoading = false;
       }
       if (migrated.title) tab.state.title = migrated.title;
@@ -18419,10 +18801,11 @@ export class NativeTabHost extends EventEmitter {
 
   public getDocumentGeneration(tabId?: string): number {
     const id = tabId || this.activeTabId;
-    return this.documentGenerations.get(id) || 1;
+    return this.documentGenerations?.get(id) || 1;
   }
 
   public bumpDocumentGeneration(tabId?: string): number {
+    if (!this.documentGenerations) this.documentGenerations = new Map<string, number>();
     const id = tabId || this.activeTabId;
     const next = (this.documentGenerations.get(id) || 1) + 1;
     this.documentGenerations.set(id, next);

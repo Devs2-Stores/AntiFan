@@ -1314,8 +1314,9 @@ export class CapabilityTransportAdapter {
         typeof requestedTabRaw === 'string' && requestedTabRaw.trim().length > 0
           ? (this.catalogue.resolveTabId?.(requestedTabRaw.trim()) ?? requestedTabRaw.trim())
           : undefined;
+      const wokenBeforeDispatch = Boolean(boundTabIdForResync && this.catalogue.wasWokenFromHibernation(boundTabIdForResync));
       if (
-        AUTO_RESYNC_GENERATION_CAPABILITIES.has(intent.name) &&
+        (AUTO_RESYNC_GENERATION_CAPABILITIES.has(intent.name) || wokenBeforeDispatch) &&
         boundTabIdForResync &&
         (!requestedTabResolved || requestedTabResolved === boundTabIdForResync) &&
         !intentCarriesSnapshotRef(intent.params) &&
@@ -1366,6 +1367,7 @@ export class CapabilityTransportAdapter {
             };
             effectiveBoundGen = syncedGen;
             if (liveUrl) effectiveBoundUrl = liveUrl;
+            if (wokenBeforeDispatch) this.catalogue.clearHibernationWakeFlag(boundTabIdForResync);
           }
         }
       }
@@ -1720,9 +1722,10 @@ export class CapabilityTransportAdapter {
           }
         }
       }
+      const wokenDuringDispatch = Boolean(boundTabIdForResync && this.catalogue.wasWokenFromHibernation(boundTabIdForResync));
       if (
         !qaAutoReboundTabId &&
-        AUTO_RESYNC_GENERATION_CAPABILITIES.has(intent.name) &&
+        (AUTO_RESYNC_GENERATION_CAPABILITIES.has(intent.name) || wokenDuringDispatch) &&
         boundTabIdForResync &&
         !intentCarriesSnapshotRef(intent.params) &&
         this.catalogue.tabExists(boundTabIdForResync) !== false
@@ -1763,6 +1766,9 @@ export class CapabilityTransportAdapter {
             replacementAuthorityRevision = postResync;
           }
         }
+        if (wokenDuringDispatch) this.catalogue.clearHibernationWakeFlag(boundTabIdForResync);
+      } else if (wokenDuringDispatch && boundTabIdForResync) {
+        this.catalogue.clearHibernationWakeFlag(boundTabIdForResync);
       }
       // A completion that lands after the execution deadline carries the capability's final
       // result: every phase finished, so the effect state is exactly what the data says, not an

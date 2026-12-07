@@ -307,4 +307,113 @@ describe('buildDiagnosticsMemorySnapshot', () => {
     assert.ok(selfRow, 'current process appears in AntiFan tree topProcesses');
     assert.ok(typeof selfRow.rssMb === 'number' && selfRow.rssMb > 0, 'current process has positive RSS MB');
   });
+
+  it('attaches tab OS PIDs onto Electron renderer processes and reports read-only browser counters', async () => {
+    const res = await buildDiagnosticsMemorySnapshot({ topN: 5 }, undefined, {
+      cpuSampleMs: 0,
+      readCpuTimes: () => [makeCpu(100, 100, 800)],
+      totalMemBytes: () => 8 * 1024 * 1024 * 1024,
+      freeMemBytes: () => 4 * 1024 * 1024 * 1024,
+      loadAvg: () => [0, 0, 0],
+      getSystemMemoryInfo: () => null,
+      readDaemonLiveRecord: () => null,
+      getDaemonVersionStatus: () => ({ outdated: false }),
+      snapshotOsProcesses: async () => null,
+      sampleProcessStats: () => new Map(),
+      getAppMetrics: () => [
+        { pid: 1000, type: 'Browser', cpu: { percentCPUUsage: 1 }, memory: { workingSetSize: 102400 } },
+        { pid: 3001, type: 'Tab', cpu: { percentCPUUsage: 2 }, memory: { workingSetSize: 204800 } },
+        { pid: 3002, type: 'Tab', cpu: { percentCPUUsage: 1 }, memory: { workingSetSize: 153600 } },
+      ],
+      getAllWebContentsSummary: () => ({ total: 5, byType: { window: 3, webContentsView: 2 } }),
+      getBrowserDiagnostics: () => ({
+        windowCount: 2,
+        tabs: {
+          total: 4,
+          awake: 2,
+          hibernated: 2,
+          attached: 1,
+          hidden: 1,
+          ephemeral: 1,
+          splitMode: 1,
+          liveMobilePanes: 1,
+          placeholderDefault: 0,
+        },
+        networkBuffer: {
+          tabCount: 2,
+          entryCount: 45,
+          maxEntriesPerTab: 500,
+          attachedTargetCount: 2,
+          inflightRequestCount: 1,
+        },
+        partitions: {
+          activeTabCount: 2,
+          activeTabNames: ['persist:profile-clean', 'persist:jar-demo'],
+          configuredCount: 3,
+        },
+        tabProcesses: [
+          {
+            tabId: 'tab-a',
+            pane: 'desktop',
+            osPid: 3001,
+            url: 'https://shop.example/',
+            title: 'Shop',
+            windowOwnerKey: 'project:p1',
+            attached: true,
+            active: true,
+            splitMode: true,
+            ephemeral: false,
+          },
+          {
+            tabId: 'tab-a',
+            pane: 'mobile',
+            osPid: 3002,
+            url: 'https://shop.example/',
+            title: 'Shop',
+            windowOwnerKey: 'project:p1',
+            attached: true,
+            active: true,
+            splitMode: true,
+            ephemeral: false,
+          },
+        ],
+      }),
+    });
+
+    const procDesktop = res.electron.processes.find((p) => p.pid === 3001);
+    const procMobile = res.electron.processes.find((p) => p.pid === 3002);
+    const procMain = res.electron.processes.find((p) => p.pid === 1000);
+    assert.deepEqual(procDesktop?.tabIds, ['tab-a']);
+    assert.equal(procDesktop?.tabs?.[0]?.pane, 'desktop');
+    assert.deepEqual(procMobile?.tabIds, ['tab-a']);
+    assert.equal(procMobile?.tabs?.[0]?.pane, 'mobile');
+    assert.equal(procMain?.tabIds, undefined);
+    assert.deepEqual(res.browser, {
+      windowCount: 2,
+      tabs: {
+        total: 4,
+        awake: 2,
+        hibernated: 2,
+        attached: 1,
+        hidden: 1,
+        ephemeral: 1,
+        splitMode: 1,
+        liveMobilePanes: 1,
+        placeholderDefault: 0,
+      },
+      webContents: { total: 5, byType: { window: 3, webContentsView: 2 } },
+      networkBuffer: {
+        tabCount: 2,
+        entryCount: 45,
+        maxEntriesPerTab: 500,
+        attachedTargetCount: 2,
+        inflightRequestCount: 1,
+      },
+      partitions: {
+        activeTabCount: 2,
+        activeTabNames: ['persist:profile-clean', 'persist:jar-demo'],
+        configuredCount: 3,
+      },
+    });
+  });
 });

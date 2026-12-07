@@ -70,4 +70,20 @@ describe('tabs.list filters', () => {
       );
     }
   });
+
+  it('accepts osPid and mobileOsPid in fields projection', () => {
+    assert.ok(LIST_TAB_FIELDS.includes('osPid'));
+    assert.ok(LIST_TAB_FIELDS.includes('mobileOsPid'));
+    const host = {
+      getTabList: () => [
+        { id: 'tab-1', url: 'https://shop.example/', title: 'Home', osPid: 1234, mobileOsPid: 5678 },
+        { id: 'tab-2', url: 'https://shop.example/a', title: 'Asleep', hibernated: true, osPid: null },
+      ],
+      hasTab: (id: string) => id === 'tab-1' || id === 'tab-2',
+    } as unknown as BrowserHostPort;
+    const port = new BrowserControlPort(host);
+    const projected = port.listTabs({ target, scope: 'global', fields: ['url', 'osPid', 'mobileOsPid'] }) as Array<Record<string, unknown>>;
+    assert.deepEqual(projected[0], { id: 'tab-1', url: 'https://shop.example/', osPid: 1234, mobileOsPid: 5678 });
+    assert.deepEqual(projected[1], { id: 'tab-2', url: 'https://shop.example/a', osPid: null });
+  });
 });

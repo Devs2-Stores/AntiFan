@@ -249,6 +249,7 @@ export interface ActionSequenceResult {
 export interface TabAutomationContext {
   getTabWebContents: (tabId?: string, paneId?: SplitPaneId) => Electron.WebContents | null;
   getTabRecord: (tabId: string) => NativeTabRecord | undefined;
+  ensureTabReady?: (tabId: string, timeoutMs?: number) => Promise<boolean>;
   getAutomationTabId: () => string | null;
   getActiveTabId: () => string;
   getBrowserEpoch: () => number;
@@ -1290,6 +1291,12 @@ export class TabAutomationHost {
     const run = () => (this.ctx.withAgentInput ? this.ctx.withAgentInput(dispatch) : dispatch());
     return await this.withPointerSurface(wc, run);
   }
+
+  private async ensureTargetTabReady(targetId: string, target: NativeTabRecord): Promise<void> {
+    if (target.state?.hibernated === true || !target.view || target.view.webContents?.isDestroyed?.()) {
+      await this.ctx.ensureTabReady?.(targetId);
+    }
+  }
   public async dispatchAgentAction(
     action: 'click' | 'type' | 'move' | 'hover' | 'scroll' | 'highlight' | 'clear' | 'trajectory',
     params: {
@@ -1328,6 +1335,7 @@ export class TabAutomationHost {
     this.ctx.noteVisualActivity?.(targetId);
 
     try {
+      await this.ensureTargetTabReady(targetId, target);
       const splitHasLiveMobile = Boolean(target.state.splitMode && target.mobileView && !target.mobileView.webContents.isDestroyed());
     const effectivePane: SplitPaneId = params.paneId || (splitHasLiveMobile ? (target.focusedPane || target.state.splitFocusedPane || 'desktop') : 'desktop');
     const navExpect = navigationExpectation(params);
@@ -2493,6 +2501,7 @@ export class TabAutomationHost {
     const targetId = this.resolveAutomationTargetId(tabId, 'agentSnapshot');
     const target = this.ctx.getTabRecord(targetId);
     if (!target) return '';
+    await this.ensureTargetTabReady(targetId, target);
     const splitHasLiveMobile = Boolean(target.state.splitMode && target.mobileView && !target.mobileView.webContents.isDestroyed());
     const effectivePane: SplitPaneId = paneId || (splitHasLiveMobile ? (target.focusedPane || target.state.splitFocusedPane || 'desktop') : 'desktop');
     const wc = this.ctx.getTabWebContents(targetId, effectivePane);
@@ -2663,6 +2672,7 @@ export class TabAutomationHost {
       throw new CapabilityError('WORKSPACE_UNBOUND', 'No authoritative workspace bound to target tab session');
     }
     const resolvedPaths = filePaths.map((p) => resolveUploadFilePath(p, targetWorkspace));
+    await this.ensureTargetTabReady(targetId, target);
     const splitHasLiveMobile = Boolean(target.state.splitMode && target.mobileView && !target.mobileView.webContents.isDestroyed());
     const effectivePane: SplitPaneId = paneId || (splitHasLiveMobile ? (target.focusedPane || target.state.splitFocusedPane || 'desktop') : 'desktop');
     const wc = this.ctx.getTabWebContents(targetId, effectivePane);
@@ -2881,6 +2891,7 @@ export class TabAutomationHost {
     }
 
     const resolvedPaths = filePaths.map((p) => resolveUploadFilePath(p, targetWorkspace));
+    await this.ensureTargetTabReady(targetId, target);
     const splitHasLiveMobile = Boolean(target.state.splitMode && target.mobileView && !target.mobileView.webContents.isDestroyed());
     const effectivePane: SplitPaneId = paneId || (splitHasLiveMobile ? (target.focusedPane || target.state.splitFocusedPane || 'desktop') : 'desktop');
     const wc = this.ctx.getTabWebContents(targetId, effectivePane);

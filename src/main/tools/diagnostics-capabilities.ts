@@ -84,6 +84,53 @@ export interface DaemonLiveRecordInfo {
   version?: string;
 }
 
+export interface DiagnosticsTabProcessEntry {
+  tabId: string;
+  pane: 'desktop' | 'mobile';
+  osPid: number;
+  url?: string;
+  title?: string;
+  projectId?: string;
+  windowOwnerKey?: string;
+  attached?: boolean;
+  active?: boolean;
+  splitMode?: boolean;
+  ephemeral?: boolean;
+}
+
+export interface BrowserDiagnosticsAggregate {
+  windowCount: number;
+  tabs: {
+    total: number;
+    awake: number;
+    hibernated: number;
+    attached: number;
+    hidden: number;
+    ephemeral: number;
+    splitMode: number;
+    liveMobilePanes: number;
+    placeholderDefault: number;
+  };
+  networkBuffer: {
+    tabCount: number;
+    entryCount: number;
+    maxEntriesPerTab: number;
+    attachedTargetCount: number;
+    inflightRequestCount: number;
+  };
+  partitions: {
+    activeTabCount: number;
+    activeTabNames: string[];
+    configuredCount: number;
+  };
+  tabProcesses: DiagnosticsTabProcessEntry[];
+}
+
+export interface WebContentsSummary {
+  total: number;
+  byType: Record<string, number>;
+}
+
 export interface DiagnosticsMemoryProviders {
   getAppMetrics: () => readonly ElectronAppMetricLike[] | null;
   getSystemMemoryInfo: () => SystemMemoryInfoLike | null;
@@ -101,6 +148,8 @@ export interface DiagnosticsMemoryProviders {
   cpuSampleMs: number;
   now: () => number;
   sleep: (ms: number) => Promise<void>;
+  getBrowserDiagnostics?: () => BrowserDiagnosticsAggregate | null;
+  getAllWebContentsSummary?: () => WebContentsSummary | null;
 }
 
 export interface ElectronProcessSnapshot {
@@ -116,6 +165,8 @@ export interface ElectronProcessSnapshot {
     privateMb?: number;
     peakWorkingSetKb?: number;
   };
+  tabIds?: string[];
+  tabs?: Array<Omit<DiagnosticsTabProcessEntry, 'osPid'>>;
 }
 
 export interface TreeChildProcessSnapshot {
@@ -204,6 +255,13 @@ export interface DiagnosticsMemoryResult {
     totalTreeRssMb: number;
     totalTreePrivateMb: number | null;
     items: TopProcessSnapshot[];
+  };
+  browser?: {
+    windowCount: number;
+    tabs: BrowserDiagnosticsAggregate['tabs'];
+    webContents?: WebContentsSummary;
+    networkBuffer: BrowserDiagnosticsAggregate['networkBuffer'];
+    partitions: BrowserDiagnosticsAggregate['partitions'];
   };
 }
 
@@ -582,6 +640,32 @@ function defaultGetAppMetrics(): readonly ElectronAppMetricLike[] | null {
   return null;
 }
 
+function defaultGetAllWebContentsSummary(): WebContentsSummary | null {
+  try {
+    const electron = lazyRequire('electron') as {
+      webContents?: { getAllWebContents?: () => Array<{ isDestroyed?: () => boolean; getType?: () => string }> };
+    };
+    if (electron?.webContents && typeof electron.webContents.getAllWebContents === 'function') {
+      const list = electron.webContents.getAllWebContents();
+      const byType: Record<string, number> = {};
+      let total = 0;
+      for (const wc of list) {
+        if (!wc || wc.isDestroyed?.()) continue;
+        total += 1;
+        let kind = 'unknown';
+        try {
+          if (typeof wc.getType === 'function') kind = wc.getType() || 'unknown';
+        } catch {}
+        byType[kind] = (byType[kind] ?? 0) + 1;
+      }
+      return { total, byType };
+    }
+  } catch {
+    // Plain Node environment (tests / standalone scripts).
+  }
+  return null;
+}
+
 function defaultGetSystemMemoryInfo(): SystemMemoryInfoLike | null {
   const proc = process as unknown as { getSystemMemoryInfo?: () => SystemMemoryInfoLike };
   if (typeof proc.getSystemMemoryInfo !== 'function') return null;
@@ -637,6 +721,7 @@ function defaultProviders(): DiagnosticsMemoryProviders {
     cpuSampleMs: DEFAULT_CPU_SAMPLE_MS,
     now: Date.now,
     sleep: (ms: number) => new Promise((resolve) => setTimeout(resolve, ms)),
+    getAllWebContentsSummary: defaultGetAllWebContentsSummary,
   };
 }
 
@@ -893,6 +978,36 @@ export async function buildDiagnosticsMemorySnapshot(
   let electronTotalPrivateMb = 0;
   let hasElectronPrivate = false;
   let electronTotalCpu = 0;
+
+  let browserDiagnostics: BrowserDiagnosticsAggregate | null = null;
+  if (typeof providers.getBrowserDiagnostics === 'function') {
+    try {
+      browserDiagnostics = providers.getBrowserDiagnostics() ?? null;
+    } catch {
+      browserDiagnostics = null;
+    }
+  }
+  let webContentsSummary: WebContentsSummary | null = null;
+  if (typeof providers.getAllWebContentsSummary === 'function') {
+    try {
+      webContentsSummary = providers.getAllWebContentsSummary() ?? null;
+    } catch {
+      webContentsSummary = null;
+    }
+  }
+  const tabsByOsPid = new Map<number, DiagnosticsTabProcessEntry[]>();
+  if (browserDiagnostics?.tabProcesses) {
+    for (const entry of browserDiagnostics.tabProcesses) {
+      if (!Number.isInteger(entry.osPid) || entry.osPid <= 0) continue;
+      let bucket = tabsByOsPid.get(entry.osPid);
+      if (!bucket) {
+        bucket = [];
+        tabsByOsPid.set(entry.osPid, bucket);
+      }
+      bucket.push(entry);
+    }
+  }
+
   const electronProcesses: ElectronProcessSnapshot[] = appMetrics.map((m) => {
     const wsKb = typeof m.memory?.workingSetSize === 'number' && Number.isFinite(m.memory.workingSetSize)
       ? Math.max(0, Math.round(m.memory.workingSetSize))
@@ -912,6 +1027,13 @@ export async function buildDiagnosticsMemorySnapshot(
       hasElectronPrivate = true;
     }
     electronTotalCpu += cpuPct;
+    const mappedEntries = tabsByOsPid.get(m.pid);
+    const mappedTabIds = mappedEntries && mappedEntries.length > 0
+      ? [...new Set(mappedEntries.map((item) => item.tabId))]
+      : undefined;
+    const mappedTabs = mappedEntries && mappedEntries.length > 0
+      ? mappedEntries.map(({ osPid: _ignoredPid, ...rest }) => rest)
+      : undefined;
     return {
       pid: m.pid,
       type: m.type || 'Unknown',
@@ -924,6 +1046,8 @@ export async function buildDiagnosticsMemorySnapshot(
         ...(privKb !== undefined ? { privateBytesKb: privKb, privateMb } : {}),
         ...(peakKb !== undefined ? { peakWorkingSetKb: peakKb } : {}),
       },
+      ...(mappedTabIds ? { tabIds: mappedTabIds } : {}),
+      ...(mappedTabs ? { tabs: mappedTabs } : {}),
     };
   });
   electronProcesses.sort((a, b) => b.memory.rssMb - a.memory.rssMb || b.cpuPercent - a.cpuPercent || a.pid - b.pid);
@@ -1166,6 +1290,35 @@ export async function buildDiagnosticsMemorySnapshot(
       totalTreePrivateMb: totalTreeHasPrivate ? round1(totalTreePrivateMb) : null,
       items: allTreeItems.slice(0, input.topN),
     },
+    ...(browserDiagnostics || webContentsSummary ? {
+      browser: {
+        windowCount: browserDiagnostics?.windowCount ?? 0,
+        tabs: browserDiagnostics?.tabs ?? {
+          total: 0,
+          awake: 0,
+          hibernated: 0,
+          attached: 0,
+          hidden: 0,
+          ephemeral: 0,
+          splitMode: 0,
+          liveMobilePanes: 0,
+          placeholderDefault: 0,
+        },
+        ...(webContentsSummary ? { webContents: webContentsSummary } : {}),
+        networkBuffer: browserDiagnostics?.networkBuffer ?? {
+          tabCount: 0,
+          entryCount: 0,
+          maxEntriesPerTab: 0,
+          attachedTargetCount: 0,
+          inflightRequestCount: 0,
+        },
+        partitions: browserDiagnostics?.partitions ?? {
+          activeTabCount: 0,
+          activeTabNames: [],
+          configuredCount: 0,
+        },
+      },
+    } : {}),
   };
 }
 
@@ -1177,7 +1330,7 @@ export function registerDiagnosticsCapabilities(
   catalogue.register<DiagnosticsMemoryInput, DiagnosticsMemoryResult>({
     name: 'anti.diagnostics.memory',
     description:
-      'Read-only AntiFan resource snapshot: Electron app metrics, terminal daemon + PTY tree, system RAM/CPU, top N processes.',
+      'Read-only AntiFan resource snapshot: Electron processes (with tab OS PIDs), browser webContents/network/partition counters, terminal daemon, RAM/CPU, top N.',
     risk: 'read',
     requiresBrowserTarget: false,
     policy: {

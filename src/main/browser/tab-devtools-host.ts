@@ -326,6 +326,7 @@ function isUniformNativeRaster(image: Electron.NativeImage): boolean | undefined
 export interface TabDevToolsContext {
   getTabWebContents: (tabId?: string, paneId?: SplitPaneId) => Electron.WebContents | null;
   getTabRecord: (tabId: string) => NativeTabRecord | undefined;
+  ensureTabReady?: (tabId: string, timeoutMs?: number) => Promise<boolean>;
   getActiveTabId: () => string;
   getAllTabs: () => IterableIterator<[string, NativeTabRecord]>;
   broadcastState: () => void;
@@ -2758,6 +2759,12 @@ export class TabDevToolsHost {
     }
   }
 
+  private async ensureTargetTabReady(targetId: string, target: NativeTabRecord): Promise<void> {
+    if (target.state?.hibernated === true || !target.view || target.view.webContents?.isDestroyed?.()) {
+      await this.ctx.ensureTabReady?.(targetId);
+    }
+  }
+
   private async captureScreenshotHeld(rect?: Rectangle, tabId?: string, paneId?: SplitPaneId, options?: { format?: 'png' | 'jpeg'; quality?: number; fullPage?: boolean; maskSelectors?: string[] }): Promise<string> {
     if (options?.fullPage) {
       const envelope = await this.captureVerificationScreenshot(rect, tabId, paneId, {
@@ -2770,10 +2777,11 @@ export class TabDevToolsHost {
     const targetId = tabId || this.ctx.getActiveTabId();
     const target = this.ctx.getTabRecord(targetId);
     if (!target) return '';
+    await this.ensureTargetTabReady(targetId, target);
     const effectivePane = paneId || target.focusedPane;
     const isMobile = effectivePane === 'mobile';
-    const targetPaneView = isMobile ? (target.mobileView || target.view) : target.view;
     const wc = this.ctx.getTabWebContents(targetId, effectivePane);
+    const targetPaneView = isMobile ? (target.mobileView || target.view) : target.view;
     if (!wc || wc.isDestroyed()) return '';
     if (target.customViewport && target.customViewport.width > 0 && target.customViewport.height > 0) {
       if (targetPaneView && typeof targetPaneView.setBounds === 'function') {
@@ -3336,10 +3344,11 @@ export class TabDevToolsHost {
     if (!target) {
       throw new Error(`Target tab '${targetId}' not found for verification capture`);
     }
+    await this.ensureTargetTabReady(targetId, target);
     const effectivePane = paneId || target.focusedPane;
     const isMobile = effectivePane === 'mobile';
-    const targetPaneView = isMobile ? (target.mobileView || target.view) : target.view;
     const wc = this.ctx.getTabWebContents(targetId, effectivePane);
+    const targetPaneView = isMobile ? (target.mobileView || target.view) : target.view;
     if (!wc || wc.isDestroyed()) {
       throw new Error(`WebContents not available for tab '${targetId}'`);
     }
@@ -4527,6 +4536,7 @@ export class TabDevToolsHost {
     const targetId = tabId || this.ctx.getActiveTabId();
     const target = this.ctx.getTabRecord(targetId);
     if (!target) throw new CapabilityError('TARGET_STALE', `No such tab: ${targetId}`, { cause: 'tab-gone', tabId: targetId });
+    await this.ensureTargetTabReady(targetId, target);
     const effectivePane = paneId || target.focusedPane;
     const wc = this.ctx.getTabWebContents(targetId, effectivePane);
     if (!wc || wc.isDestroyed()) {
@@ -4575,6 +4585,7 @@ export class TabDevToolsHost {
     const targetId = tabId || this.ctx.getActiveTabId();
     const target = this.ctx.getTabRecord(targetId);
     if (!target) throw new CapabilityError('TARGET_STALE', `No such tab: ${targetId}`, { cause: 'tab-gone', tabId: targetId });
+    await this.ensureTargetTabReady(targetId, target);
     const effectivePane = paneId || target.focusedPane;
     const wc = this.ctx.getTabWebContents(targetId, effectivePane);
     if (!wc || wc.isDestroyed()) {
@@ -4750,6 +4761,7 @@ export class TabDevToolsHost {
     const targetId = tabId || this.ctx.getActiveTabId();
     const target = this.ctx.getTabRecord(targetId);
     if (!target) throw new CapabilityError('TARGET_STALE', `No such tab: ${targetId}`, { cause: 'tab-gone', tabId: targetId });
+    await this.ensureTargetTabReady(targetId, target);
     const effectivePane = paneId || target.focusedPane;
     const wc = this.ctx.getTabWebContents(targetId, effectivePane);
     if (!wc || wc.isDestroyed()) {

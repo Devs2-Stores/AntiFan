@@ -243,6 +243,8 @@ export interface CapabilityCatalogueOptions {
    * can pick a right one; it never feeds an authorization decision.
    */
   listUsableTabs?: (boundTabId: string) => UsableTab[] | undefined;
+  wasWokenFromHibernation?: (tabId: string) => boolean;
+  clearHibernationWakeFlag?: (tabId: string) => void;
 }
 
 export class CapabilityCatalogue {
@@ -267,6 +269,22 @@ export class CapabilityCatalogue {
       } catch {}
     }
     return undefined;
+  }
+
+  wasWokenFromHibernation(tabId?: string): boolean {
+    if (!tabId || !this.options.wasWokenFromHibernation) return false;
+    try {
+      return this.options.wasWokenFromHibernation(tabId) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  clearHibernationWakeFlag(tabId?: string): void {
+    if (!tabId || !this.options.clearHibernationWakeFlag) return;
+    try {
+      this.options.clearHibernationWakeFlag(tabId);
+    } catch {}
   }
 
   resolveTabId(tabIdOrIdentifier: string): string | undefined {

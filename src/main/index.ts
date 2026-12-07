@@ -49,7 +49,8 @@ import {
   type ProjectOpenChoice,
   type ProjectOpenDialogSpec,
 } from './project/project-open-picker';
-import { NativeTabHost, collectTabSearchInventory, type SavedTabsDocument, activateTabSearchResult, isUnhostedTerminalWindow, purgeSavedTabsFileForProject, readSavedTabsDocument, writeSavedTabsDocument, savedTabsFilePath, type TabSearchInventoryRow, type TabSearchActivationFailure } from './browser/native-tab-host';
+import { NativeTabHost, collectTabSearchInventory, type HostTabProcessMapping, type SavedTabsDocument, activateTabSearchResult, isUnhostedTerminalWindow, purgeSavedTabsFileForProject, readSavedTabsDocument, writeSavedTabsDocument, savedTabsFilePath, type TabSearchInventoryRow, type TabSearchActivationFailure } from './browser/native-tab-host';
+import { getConfiguredPartitionNames } from './browser/browser-session-partition';
 import { PROJECT_WINDOWS_SAVED_TABS_VERSION, backupSavedTabsBeforeMigration, migrateSavedTabsToProjectWindows } from './browser/saved-tabs-migration';
 import { isQuitRequestArgv, quitIdleMinutes, quitRequestMode, singleInstanceLockExitCode } from './browser/single-instance-lock';
 import { idleThresholdMs } from './run/idle-attachment-release';
@@ -2395,9 +2396,12 @@ async function ensureProjectWindow(
   // person opening a window still never sees it empty, and a launch URL is always opened.
   const launchUrl = owner.kind === 'project' ? consumeLaunchUrlArgument() : undefined;
   const useSafeStart = bootSafeStart && (intent === 'user' || intent === 'restore');
+  const isAgentOpen = intent === 'agent' || intent === 'agent-visible';
+  const isBackgroundOpen = isAgentOpen || intent === 'restore';
   host.restoreTabs(launchUrl, {
-    emptyWindowOk: !launchUrl && (intent === 'agent' || intent === 'agent-visible'),
+    emptyWindowOk: !launchUrl && isAgentOpen,
     safeStart: useSafeStart,
+    hibernateDefaultPlaceholder: !launchUrl && isBackgroundOpen,
   });
   recordBenchmark({ surface: 'startup', name: 'tabsRestored' });
   attachSharedServices(host);
@@ -4604,6 +4608,70 @@ async function createWindow(): Promise<void> {
       return anyReleased;
     },
     reapIdleBlankTabIfOrphan: (tabId) => (tabAuthorities.hostForTab(tabId)?.reapIdleBlankTabIfOrphan(tabId) ?? false),
+    onOwnerGoneRevoked: (record) => {
+      const targetTabId = record.tabId || record.browserTarget?.tabId;
+      if (!targetTabId) return;
+      tabAuthorities.hostForTab(targetTabId)?.noteTabAttachmentOwnerDead(targetTabId);
+    },
+    wasWokenFromHibernation: (tabId) => tabAuthorities.hostForTab(tabId)?.isTabWokenFromHibernation(tabId) ?? false,
+    clearHibernationWakeFlag: (tabId) => {
+      tabAuthorities.hostForTab(tabId)?.clearTabHibernationWakeFlag(tabId);
+    },
+    getBrowserDiagnostics: () => {
+      const hosts = tabAuthorities.hosts();
+      const tabs = {
+        total: 0,
+        awake: 0,
+        hibernated: 0,
+        attached: 0,
+        hidden: 0,
+        ephemeral: 0,
+        splitMode: 0,
+        liveMobilePanes: 0,
+        placeholderDefault: 0,
+      };
+      const networkBuffer = {
+        tabCount: 0,
+        entryCount: 0,
+        maxEntriesPerTab: 0,
+        attachedTargetCount: 0,
+        inflightRequestCount: 0,
+      };
+      const tabProcesses: HostTabProcessMapping[] = [];
+      const activePartitions = new Set<string>();
+      for (const h of hosts) {
+        if (typeof h.getDiagnosticsMemorySnapshot !== 'function') continue;
+        const snap = h.getDiagnosticsMemorySnapshot();
+        tabs.total += snap.tabs.total;
+        tabs.awake += snap.tabs.awake;
+        tabs.hibernated += snap.tabs.hibernated;
+        tabs.attached += snap.tabs.attached;
+        tabs.hidden += snap.tabs.hidden;
+        tabs.ephemeral += snap.tabs.ephemeral;
+        tabs.splitMode += snap.tabs.splitMode;
+        tabs.liveMobilePanes += snap.tabs.liveMobilePanes;
+        tabs.placeholderDefault += snap.tabs.placeholderDefault;
+        networkBuffer.tabCount += snap.networkBuffer.tabCount;
+        networkBuffer.entryCount += snap.networkBuffer.entryCount;
+        networkBuffer.maxEntriesPerTab = Math.max(networkBuffer.maxEntriesPerTab, snap.networkBuffer.maxEntriesPerTab);
+        networkBuffer.attachedTargetCount += snap.networkBuffer.attachedTargetCount;
+        networkBuffer.inflightRequestCount += snap.networkBuffer.inflightRequestCount;
+        for (const tp of snap.tabProcesses) tabProcesses.push(tp);
+        for (const p of snap.partitions) activePartitions.add(p);
+      }
+      const configuredPartitions = getConfiguredPartitionNames();
+      return {
+        windowCount: hosts.length,
+        tabs,
+        networkBuffer,
+        partitions: {
+          activeTabCount: activePartitions.size,
+          activeTabNames: Array.from(activePartitions),
+          configuredCount: configuredPartitions.length,
+        },
+        tabProcesses,
+      };
+    },
     // A bound tab that provably belongs to another project than the attachment is refused with
     // POLICY_DENIED, so the runtime gates on the same measured affiliation the browser port uses.
     resolveTabAffiliation: measuredTabAffiliation,
@@ -4670,6 +4738,8 @@ async function createWindow(): Promise<void> {
     setTimeout(startControlPlaneInit, 1500);
   }
   await initDone.promise;
+  void controlPlane.runs.attachments.revokeGoneOwnerAttachments().catch(() => {});
+  controlPlane.startOwnerLivenessSweep(60_000);
   startLifecycleHeartbeat();
   startHotProcessReporting();
   startCommitPressureAlarm();
@@ -5576,6 +5646,7 @@ function shutdown(): Promise<void> {
         clearTimeout(deferredHousekeepingTimer);
         deferredHousekeepingTimer = null;
       }
+      controlPlane?.stopOwnerLivenessSweep();
       controlPlane?.artifacts.dispose();
       cleanupStaleChromeHistoryTempDirs();
     });
@@ -5655,6 +5726,7 @@ app.on('before-quit', (event) => {
 app.on('will-quit', () => {
   stopProjectIntake();
   willQuitDelivered = true;
+  controlPlane?.stopOwnerLivenessSweep();
   recordLifecycleEvent('will-quit', { committed: closeCoordinator.hasCommittedShutdown() });
   // Synchronous and idempotent, deliberately: the committed teardown already flushed and
   // disposed everything, so there is no asynchronous work left for a guarded re-entry to
