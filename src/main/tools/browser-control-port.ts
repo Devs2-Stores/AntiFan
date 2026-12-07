@@ -62,6 +62,7 @@ import {
   type CaptureFreezeMeasurement,
 } from '../verification/visual-capture.js';
 import type { HostWindowPresentation, SwitchTabOptions, SwitchTabResult } from '../browser/native-tab-host';
+import type { ProjectListQuery, ProjectListResult } from '../project/project-routing';
 import type { NetworkLogFilters, NetworkLogResult } from '../browser/network-log-manager';
 import { parseControlStateInput, parseElementLocator } from '../browser/semantic-ref-executor';
 import { findEvalTruncation, type EvalTruncationReason } from '../browser/eval-result-truncation';
@@ -406,6 +407,9 @@ export interface BrowserHostPort {
    * session that never started a window can still create its first tab. A no-op when a host exists.
    */
   ensureProjectTabHost?(projectId: string, options?: { visible?: boolean }): Promise<void>;
+  listProjects?(query?: ProjectListQuery): Promise<ProjectListResult> | ProjectListResult;
+  resolveProjectForWorkspace?(workspacePath: string): Promise<{ projectId: string; workspaceId?: string } | null> | { projectId: string; workspaceId?: string } | null;
+  resolveProjectForUrl?(url: string): Promise<string | undefined> | string | undefined;
   /** Shows (unfocused) the window holding a tab when it is off-screen; a window on screen is untouched. */
   surfaceTabWindow?(tabId: string): void;
   getFailoverTargetTab?(staleTabId: string): string | undefined;
@@ -3297,6 +3301,13 @@ export class BrowserControlPort {
     return fenced.documentGenerationRebased ? { ...result, documentGenerationRebased: fenced.documentGenerationRebased } : result;
   }
 
+  async listProjects(query?: ProjectListQuery): Promise<ProjectListResult> {
+    if (typeof this.host.listProjects !== 'function') {
+      throw new CapabilityError('CAPABILITY_NOT_FOUND', 'listProjects is not supported by host');
+    }
+    return await this.host.listProjects(query);
+  }
+
   /**
    * Makes sure a session that has not bound a tab yet still has a window to create its first tab
    * in. A request for a real http(s) page is web work: the project's window is opened (or the
@@ -3321,16 +3332,58 @@ export class BrowserControlPort {
     return requested || undefined;
   }
 
-  async ensureHostForNewTab(context?: { target?: BrowserTarget; authenticatedProjectId?: string; requestedProjectId?: string; url?: string }): Promise<void> {
+  async ensureHostForNewTab(context?: {
+    target?: BrowserTarget;
+    authenticatedProjectId?: string;
+    requestedProjectId?: string;
+    workspacePath?: unknown;
+    url?: string;
+  }): Promise<string | undefined> {
     const visible = isWebUrl(context?.url);
     const boundTabId = context?.target?.tabId;
     if (boundTabId) {
       if (visible) this.host.surfaceTabWindow?.(boundTabId);
-      return;
+      return undefined;
     }
-    const projectId = this.resolveEffectiveProjectId(context?.authenticatedProjectId, context?.target?.projectId, context?.requestedProjectId);
-    if (!projectId || typeof this.host.ensureProjectTabHost !== 'function') return;
-    await this.host.ensureProjectTabHost(projectId, { visible });
+
+    let projectId = this.resolveEffectiveProjectId(context?.authenticatedProjectId, context?.target?.projectId, undefined);
+    if (!projectId) {
+      const requested = typeof context?.requestedProjectId === 'string' ? context.requestedProjectId.trim() : '';
+      if (requested) {
+        projectId = requested;
+      } else if (context?.workspacePath !== undefined) {
+        const rawPath = typeof context.workspacePath === 'string' ? context.workspacePath.trim() : '';
+        if (!rawPath) {
+          throw new CapabilityError(
+            'INVALID_ARGUMENT',
+            'anti.browser.tabs.create: workspacePath must be a non-empty existing directory path',
+            { workspacePath: context.workspacePath },
+          );
+        }
+        const resolved = typeof this.host.resolveProjectForWorkspace === 'function'
+          ? await this.host.resolveProjectForWorkspace(rawPath)
+          : null;
+        if (!resolved || !resolved.projectId) {
+          throw new CapabilityError(
+            'INVALID_ARGUMENT',
+            `anti.browser.tabs.create: workspacePath '${rawPath}' does not exist or is not a directory`,
+            { workspacePath: rawPath },
+          );
+        }
+        projectId = resolved.projectId;
+      } else if (visible && typeof this.host.resolveProjectForUrl === 'function') {
+        const matched = await this.host.resolveProjectForUrl(context!.url!.trim());
+        if (typeof matched === 'string' && matched.trim() && matched !== CONTROL_PLANE_DEFAULT_PROJECT_ID && matched !== 'default-project') {
+          projectId = matched.trim();
+        }
+      }
+    }
+
+    if (!projectId) return undefined;
+    if (typeof this.host.ensureProjectTabHost === 'function') {
+      await this.host.ensureProjectTabHost(projectId, { visible });
+    }
+    return projectId;
   }
 
   async navigate(target: BrowserTarget, url: string, explicitTabId?: string, options?: { timeoutMs?: number; waitUntil?: NavigationWaitUntil; softTimeout?: boolean; localFileRoot?: string }): Promise<{ navigated: boolean; target: BrowserTarget; loadState?: NavigationLoadState; committedUrl?: string; redirectChain?: string[]; dialog?: JsDialogDescription; timedOut?: boolean; readyState?: string }> {

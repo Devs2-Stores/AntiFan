@@ -80,7 +80,7 @@ function argumentForms(forms) {
 const definitions = [
   ['anti.browser.tabs.list', 'List tabs', { all: { type: 'boolean', default: false }, affiliatedOnly: { type: 'boolean' }, projectId: { type: 'string' }, fields: { type: 'array', items: { type: 'string' } }, limit: { type: 'number' }, urlContains: { type: 'string' } }],
   ['anti.browser.tabs.get', 'Get tab row', { tabId: { type: 'string' }, projectId: { type: 'string' } }, [], [], 'tabId'],
-  ['anti.browser.tabs.create', 'Open tab', { url: { type: 'string' }, activate: { type: 'boolean' }, anchorTabId: { type: 'string' }, ephemeral: { type: 'boolean' }, devicePresetId: { type: 'string' }, mobile: { type: 'boolean' }, projectId: { type: 'string' }, bind: { type: 'boolean' }, cookieJar: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{1,39}$' } }],
+  ['anti.browser.tabs.create', 'Open tab', { url: { type: 'string' }, activate: { type: 'boolean' }, anchorTabId: { type: 'string' }, ephemeral: { type: 'boolean' }, devicePresetId: { type: 'string' }, mobile: { type: 'boolean' }, projectId: { type: 'string' }, workspacePath: { type: 'string' }, bind: { type: 'boolean' }, cookieJar: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{1,39}$' } }],
   ['anti.browser.tabs.activate', 'Activate tab', { tabId: { type: 'string' }, restoreWindow: { type: 'boolean' } }, ['tabId']],
   ['anti.browser.tabs.close', 'Close tab', { tabId: { type: 'string' } }, ['tabId']],
   ['anti.browser.rebind_target', 'Rebind tab', { tabId: { type: 'string' } }, ['tabId']],
@@ -276,6 +276,7 @@ const definitions = [
   ['theme.transaction.rollback', 'Rollback tx', { workspaceRoot: { type: 'string' }, reason: { type: 'string' } }],
   ['theme.transaction.resolve_hold', 'Rollback HELD tx', { workspaceRoot: { type: 'string' }, action: { type: 'string', enum: ['rollback'] }, reason: { type: 'string' } }, ['action']],
   ['anti.hrv.clean_login', 'Sign in Haravan via Chrome + Zoho OTP (no CAPTCHA).', { job: { type: 'string', pattern: '^[A-Za-z0-9._-]{1,80}$' }, account: { type: 'string', enum: ['services', 'support'] }, org: { type: 'string', pattern: '^\\d{1,20}$' }, cwd: { type: 'string' }, timeoutSec: { type: 'integer', minimum: 1, maximum: 180 }, turnstileWaitSec: { type: 'integer', minimum: 1, maximum: 60 }, waitHuman: { type: 'boolean' }, dryRun: { type: 'boolean' } }, ['job']],
+  ['anti.project.list', 'List AntiFan projects and match by workspacePath or shopHost.', { query: { type: 'string', description: 'Filter projects by name or path substring' }, workspacePath: { type: 'string', description: 'Workspace path to match owning project' }, shopHost: { type: 'string', description: 'Shop domain/host to match unique shop binding' }, includeUnregistered: { type: 'boolean', description: 'Include capsules without a projectId' } }],
 ];
 
 // Deprecated duplicate aliases hidden from tools/list to trim session prompt size while preserving
@@ -2149,6 +2150,7 @@ function buildPendingCleanupResult(payload, entry) {
 const READ_SAFE_CAPABILITIES = Object.freeze({
   'anti.browser.tabs.list': true,
   'anti.browser.tabs.get': true,
+  'anti.project.list': true,
   'anti.inspect.dom': true,
   'anti.inspect.console': true,
   'anti.screenshot.viewport': true,

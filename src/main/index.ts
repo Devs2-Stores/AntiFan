@@ -26,7 +26,9 @@ import { registerPreviewProtocolHandler } from './server/preview-protocol-handle
 import { StorageLocations, DISK_CACHE_BYTES, MEDIA_CACHE_BYTES, rendererProcessLimit } from './config/storage-locations';
 import { appendBootIdentity, BOOT_IDENTITY_JOURNAL_FILE } from './config/boot-identity-journal';
 import { WorkspaceCapsuleManager, canonicalFolderKey, findReusableCapsule, type WorkspaceCapsule } from './project/workspace-capsule';
-import { ProjectRegistry } from './project/project-registry';
+import { PROJECT_SHOP_BINDINGS_FILE, ProjectRegistry, ProjectShopBindingStore } from './project/project-registry';
+import { ensureProjectForWorkspace } from './project/auto-project';
+import { listProjectsFromDeps, resolveProjectForUrlFromDeps } from './project/project-routing';
 import { ProjectIntakeServer } from './project/intake-server';
 import { ProjectPreferences, PROJECT_PREFERENCES_FILE } from './project/project-preferences';
 import { reconcileProjectRecords } from './project/project-reconcile';
@@ -4723,6 +4725,10 @@ async function createWindow(): Promise<void> {
     return typeof url === 'string' && url.trim().length > 0 ? url.trim() : undefined;
   });
   controlPlane.transport.setCloseAdmission(closeReservations);
+  const readFreshShopBindings = () =>
+    projectRegistry.hasShopBindingStore()
+      ? projectRegistry.listAllShopBindings()
+      : ProjectShopBindingStore.forFile(path.join(StorageLocations.getConfigDir(), PROJECT_SHOP_BINDINGS_FILE)).listAll();
   const browserPortLocal = new BrowserControlPort({
     hasTab: (tabId) => Boolean(tabId && tabAuthorities.hostForTab(tabId) !== undefined),
     resolveTargetTabId: (tabId) => {
@@ -4788,7 +4794,7 @@ async function createWindow(): Promise<void> {
       // rather than whichever project it is presenting.
       const { anchorTabId, projectId, ...hostOptions } = options ?? {};
       const host = tabAmbient.hostForNewTab(anchorTabId, projectId);
-      return host.createTab(url, activate, anchorTabId && projectId ? { ...hostOptions, projectId } : hostOptions);
+      return host.createTab(url, activate, projectId ? { ...hostOptions, projectId } : hostOptions);
     },
     ensureProjectTabHost: createEnsureProjectTabHost({
       isKnownProjectId,
@@ -4797,6 +4803,34 @@ async function createWindow(): Promise<void> {
         (await ensureProjectWindow({ kind: 'project', projectId }, visible ? 'agent-visible' : 'agent')).created,
       journal: recordLifecycleEvent,
     }),
+    listProjects: (query) =>
+      listProjectsFromDeps(
+        {
+          registry: projectRegistry,
+          capsules: () => capsuleManager?.list() ?? [],
+          hosts: () => tabAuthorities.hosts(),
+          hostForProject: (pid) => tabAuthorities.hostForProject(pid),
+          listAllShopBindings: readFreshShopBindings,
+          isKnownProjectId,
+        },
+        query,
+      ),
+    resolveProjectForWorkspace: async (workspacePath) => {
+      if (!capsuleManager) return null;
+      return ensureProjectForWorkspace(
+        {
+          registry: projectRegistry,
+          capsules: capsuleManager,
+          dataRoot: StorageLocations.getControlPlaneDir(),
+        },
+        workspacePath,
+      );
+    },
+    resolveProjectForUrl: (url) =>
+      resolveProjectForUrlFromDeps(url, {
+        listAllShopBindings: readFreshShopBindings,
+        isKnownProjectId,
+      }),
     // Real web work (a tab on a real URL, a navigation) shows the window that holds the tab
     // without taking focus; a window already on screen is left exactly as it is.
     surfaceTabWindow: (tabId) => {
