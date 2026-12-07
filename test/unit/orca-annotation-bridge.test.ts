@@ -162,7 +162,7 @@ describe('orca-annotation-bridge', () => {
   });
 
   it('fail-soft trả rỗng khi Orca CLI không tồn tại', async () => {
-    const res = await listOrcaAnnotationTargets({ fileExists: () => false });
+    const res = await listOrcaAnnotationTargets({ env: {}, fileExists: () => false });
     assert.deepEqual(res, { targets: [], preferredTargetId: '', orcaAvailable: false });
   });
   it('script re-inject tự chứa hoàn toàn: không throw trong page scope, gộp row mới và loại row Orca cũ', () => {

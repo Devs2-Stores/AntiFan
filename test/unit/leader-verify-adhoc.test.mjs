@@ -8,12 +8,16 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { after, describe, test } from "node:test";
 import { checkVerifyCommand, runVerifyEntry } from "../../scripts/leader/leader-job.mjs";
-import { cleanup, cli, REPO, world } from "./leader-job-cli-helpers.mjs";
+import { cleanup, cli, world } from "./leader-job-cli-helpers.mjs";
 
 after(cleanup);
 
 const fwd = (p) => p.replace(/\\/g, "/");
-const SELF = fwd(path.join(REPO, "scripts", "leader", "report.mjs")); // exists, under E:/Work/, contains "leader-report/1"
+// verify-adhoc only reads under the real E:/Work, so fixtures live there even when this checkout is a worktree elsewhere.
+const WORK_REPO = "E:/Work/apps/AntiFan";
+const WORK_TMP = "E:/Work/scratch";
+fs.mkdirSync(WORK_TMP, { recursive: true });
+const SELF = fwd(path.join(WORK_REPO, "scripts", "leader", "report.mjs")); // exists, under E:/Work/, contains "leader-report/1"
 const MARK = "leader-report/1";
 
 /** A spawn stub that records calls; a refused command must leave `calls` empty. */
@@ -114,7 +118,7 @@ describe("running", () => {
 
   test("node --check PASS on a real .mjs file, FAIL on a syntax error", () => {
     assert.equal(runVerifyEntry({ cmd: `node --check ${SELF}`, expect: "" }).verdict, "PASS");
-    const bad = path.join(fs.mkdtempSync(path.join(REPO, "verify-adhoc-")), "bad.mjs");
+    const bad = path.join(fs.mkdtempSync(path.join(WORK_TMP, "verify-adhoc-")), "bad.mjs");
     try {
       fs.writeFileSync(bad, "const = ;\n");
       assert.equal(runVerifyEntry({ cmd: `node --check ${fwd(bad)}`, expect: "" }).verdict, "FAIL");
@@ -144,7 +148,7 @@ describe("config and NODE_OPTIONS are neutralised", () => {
   });
 
   test("a RIPGREP_CONFIG_PATH holding --pre=node is ignored: the pre command never runs", () => {
-    const dir = fs.mkdtempSync(path.join(REPO, "verify-adhoc-pre-"));
+    const dir = fs.mkdtempSync(path.join(WORK_TMP, "verify-adhoc-pre-"));
     const marker = path.join(dir, "marker.txt");
     const target = path.join(dir, "target.js");
     const cfg = path.join(dir, "rgrc");

@@ -183,7 +183,12 @@ describe('antifan-restart idle MCP session report', () => {
     const { status, out } = run(['-ReportIdleOnly', '-DataRoot', root]);
     assert.equal(status, 0, out);
     assert.match(out, /: 1; kept: 0/);
-    assert.match(out, /RELEASE attachmentId=attachment-old .*idleMin=57600 idleSec=34560\d\d/);
+    // The report is measured after the script boots, so allow the PowerShell start-up time on top of exactly 40 days.
+    const m = /RELEASE attachmentId=attachment-old .*idleMin=([\d.]+) idleSec=(\d+)/.exec(out);
+    assert.ok(m, out);
+    const idleSec = Number(m[2]);
+    assert.ok(idleSec >= 40 * 24 * 3600 && idleSec < 40 * 24 * 3600 + 120, `idleSec=${idleSec}`);
+    assert.ok(Math.abs(Number(m[1]) - idleSec / 60) < 1, `idleMin=${m[1]}`);
   });
 });
 
