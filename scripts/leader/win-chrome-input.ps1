@@ -21,11 +21,20 @@ using System.Windows.Automation;
 public static class WinChromeInput {
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
+    [DllImport("kernel32.dll")]
+    public static extern uint GetCurrentThreadId();
+
     [DllImport("user32.dll")]
     public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
 
     [DllImport("user32.dll")]
     public static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+
+    [DllImport("user32.dll")]
+    public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
@@ -37,6 +46,9 @@ public static class WinChromeInput {
     public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
     [DllImport("user32.dll")]
+    public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+    [DllImport("user32.dll")]
     public static extern IntPtr GetForegroundWindow();
 
     [DllImport("user32.dll")]
@@ -46,10 +58,27 @@ public static class WinChromeInput {
     public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
     [DllImport("user32.dll")]
+    public static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern bool BringWindowToTop(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+    [DllImport("user32.dll")]
     public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct MOUSEINPUT {
@@ -98,7 +127,14 @@ public static class WinChromeInput {
     const ushort VK_BACK = 0x08;
     const ushort VK_A = 0x41;
     const ushort VK_V = 0x56;
+    const int SW_SHOW = 5;
     const int SW_RESTORE = 9;
+    const uint GW_OWNER = 4;
+    static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+    static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
+    const uint SWP_NOSIZE = 0x0001;
+    const uint SWP_NOMOVE = 0x0002;
+    const uint SWP_SHOWWINDOW = 0x0040;
     const uint WM_CLOSE = 0x0010;
 
     public sealed class WindowHit {
@@ -137,13 +173,19 @@ public static class WinChromeInput {
         WindowHit hit = null;
         EnumWindows((hWnd, lParam) => {
             if (!IsWindowVisible(hWnd)) return true;
+            if (GetWindow(hWnd, GW_OWNER) != IntPtr.Zero) return true;
             uint pid;
             GetWindowThreadProcessId(hWnd, out pid);
             if (!pidSet.Contains((int)pid)) return true;
             string cls = ReadClass(hWnd);
             if (!string.Equals(cls, "Chrome_WidgetWin_1", StringComparison.OrdinalIgnoreCase)) return true;
             string title = ReadTitle(hWnd);
-            if (string.IsNullOrEmpty(title)) return true;
+            if (string.IsNullOrWhiteSpace(title)) return true;
+            RECT rect;
+            if (!GetWindowRect(hWnd, out rect)) return true;
+            int width = rect.Right - rect.Left;
+            int height = rect.Bottom - rect.Top;
+            if (width < 200 || height < 200) return true;
             string url = ReadAddressBarUrl(hWnd);
             hit = new WindowHit { hwnd = hWnd.ToInt64(), pid = (int)pid, title = title, url = url };
             return false;
@@ -266,12 +308,44 @@ public static class WinChromeInput {
 
     public static void ActivateWindow(long hwnd) {
         var h = new IntPtr(hwnd);
-        ShowWindow(h, SW_RESTORE);
-        SetForegroundWindow(h);
+        if (h == IntPtr.Zero) return;
+        var fg = GetForegroundWindow();
+        uint dummyPid;
+        uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out dummyPid) : 0;
+        uint curTid = GetCurrentThreadId();
+        uint targetTid = GetWindowThreadProcessId(h, out dummyPid);
+        bool attachedFg = false;
+        bool attachedTarget = false;
+        bool needFallbackFocus = false;
         try {
-            var ae = AutomationElement.FromHandle(h);
-            if (ae != null) ae.SetFocus();
-        } catch {}
+            if (fgTid != 0 && fgTid != curTid) {
+                attachedFg = AttachThreadInput(curTid, fgTid, true);
+            }
+            if (targetTid != 0 && targetTid != curTid && targetTid != fgTid) {
+                attachedTarget = AttachThreadInput(curTid, targetTid, true);
+            }
+            if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
+            else ShowWindow(h, SW_SHOW);
+            BringWindowToTop(h);
+            SetForegroundWindow(h);
+            if (GetForegroundWindow() != h) {
+                needFallbackFocus = true;
+                uint flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+                SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, flags);
+                SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+                BringWindowToTop(h);
+                SetForegroundWindow(h);
+            }
+        } finally {
+            if (attachedTarget) AttachThreadInput(curTid, targetTid, false);
+            if (attachedFg) AttachThreadInput(curTid, fgTid, false);
+        }
+        if (needFallbackFocus) {
+            try {
+                var ae = AutomationElement.FromHandle(h);
+                if (ae != null) ae.SetFocus();
+            } catch {}
+        }
     }
 
     public static void CloseWindowGracefully(long hwnd) {
@@ -448,10 +522,18 @@ while ($true) {
       }
     }
     elseif ($cmd -eq 'activateWindow') {
-      [WinChromeInput]::ActivateWindow([int64]$req.hwnd)
+      $targetHwnd = [int64]$req.hwnd
+      [WinChromeInput]::ActivateWindow($targetHwnd)
       Start-Sleep -Milliseconds 180
-      $ins = [WinChromeInput]::Inspect([int64]$req.hwnd, $false)
-      Write-Json @{ ok = $true; foregroundHwnd = [string]$ins.foregroundHwnd; foregroundPid = [int]$ins.foregroundPid; title = [string]$ins.title; url = [string]$ins.url }
+      $ins = [WinChromeInput]::Inspect($targetHwnd, $false)
+      Write-Json @{
+        ok = $true
+        activated = ($targetHwnd -ne 0 -and [int64]$ins.foregroundHwnd -eq $targetHwnd)
+        foregroundHwnd = [string]$ins.foregroundHwnd
+        foregroundPid = [int]$ins.foregroundPid
+        title = [string]$ins.title
+        url = [string]$ins.url
+      }
     }
     elseif ($cmd -eq 'inspect') {
       $pids = Get-ChromePidsForRun ([int]$req.launchedPid) ([string]$req.userDataDir)

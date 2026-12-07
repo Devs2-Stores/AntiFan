@@ -47,6 +47,8 @@ const DEFAULT_LOGIN_URL = "http://localhost:9999/login";
 const HRV_READY_WAIT_MS = 15_000;
 const WINDOW_FIND_WAIT_MS = 20_000;
 const LOGIN_RENDER_WAIT_MS = 15_000;
+const INITIAL_ACTIVATE_MAX_ATTEMPTS = 3;
+const INITIAL_ACTIVATE_RETRY_MS = 300;
 /** Chrome switches that would turn the browser into the thing Turnstile looks for. */
 const FORBIDDEN_CHROME_SWITCH = /^--(?:remote-debugging|enable-automation|headless|auto-open-devtools|disable-blink-features)/i;
 
@@ -721,7 +723,39 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
       return 1;
     }
 
-    await driver.activateWindow(targetHwnd);
+    for (let attempt = 1; attempt <= INITIAL_ACTIVATE_MAX_ATTEMPTS; attempt++) {
+      if (attempt > 1) {
+        const hit = await driver.findWindow();
+        if (hit?.found && hit.hwnd && String(hit.hwnd) !== "0") {
+          targetHwnd = String(hit.hwnd);
+          if (Array.isArray(hit.allowedPids) && hit.allowedPids.length) allowedPids = hit.allowedPids;
+          else if (hit.pid) allowedPids = [Number(hit.pid)];
+        }
+      }
+      const act = await driver.activateWindow(targetHwnd);
+      const hasFgInfo =
+        act &&
+        typeof act === "object" &&
+        ((act.foregroundHwnd !== undefined && act.foregroundHwnd !== null) || typeof act.activated === "boolean");
+      if (!hasFgInfo) break;
+      const fgMatches =
+        act.foregroundHwnd !== undefined && act.foregroundHwnd !== null
+          ? String(act.foregroundHwnd) === String(targetHwnd) && act.activated !== false
+          : act.activated === true;
+      if (fgMatches) break;
+      if (attempt < INITIAL_ACTIVATE_MAX_ATTEMPTS) {
+        if (Date.now() >= deadline) break;
+        const race = await Promise.race([
+          hrv.done.then((r) => ({ kind: "hrv", ...r })),
+          sleep(INITIAL_ACTIVATE_RETRY_MS).then(() => null),
+        ]);
+        if (race?.kind === "hrv") {
+          if (race.code === 0) return await completeLogin(false);
+          emit({ status: "HRV_LOGIN_FAILED", code: race.code });
+          return 1;
+        }
+      }
+    }
 
     // Wait for redirect from localhost:9999/login -> accounts.haravan.com and login form readiness.
     const renderDeadline = Math.min(deadline, Date.now() + LOGIN_RENDER_WAIT_MS);

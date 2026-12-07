@@ -98,27 +98,65 @@ export async function createDriver(ctx) {
   trace.created = { account: ctx.account, email: ctx.email, userDataDir: ctx.userDataDir };
   let step = scenario.initialStep || "login";
   let turnstilePolls = 0;
+  let findCalls = 0;
+  let activateCalls = 0;
+  let activeHwnd = "1001";
+  let isActivated = true;
   flush();
   return {
     async findWindow() {
+      findCalls += 1;
+      if (Array.isArray(scenario.findWindowHwnds) && scenario.findWindowHwnds.length > 0) {
+        activeHwnd = String(scenario.findWindowHwnds[Math.min(findCalls - 1, scenario.findWindowHwnds.length - 1)]);
+      }
       trace.calls.push("findWindow");
       trace.step = step;
       flush();
-      return { found: true, hwnd: "1001", pid: 4242, allowedPids: [4242], title: "Đăng nhập - Haravan", url: "https://accounts.haravan.com/Account/Login" };
+      return { found: true, hwnd: activeHwnd, pid: 4242, allowedPids: [4242], title: "Đăng nhập - Haravan", url: "https://accounts.haravan.com/Account/Login" };
     },
     async activateWindow(hwnd) {
+      activateCalls += 1;
       trace.calls.push("activateWindow:" + hwnd);
       trace.step = step;
+      if (typeof scenario.activateSucceedsOnAttempt === "number") {
+        const ok = activateCalls >= scenario.activateSucceedsOnAttempt;
+        isActivated = ok;
+        flush();
+        return {
+          ok: true,
+          activated: ok,
+          foregroundHwnd: ok ? String(hwnd) : "9999",
+          foregroundPid: ok ? 4242 : 8888,
+          title: ok ? "Đăng nhập - Haravan" : "",
+          url: ok ? "https://accounts.haravan.com/Account/Login" : "",
+        };
+      }
+      if (scenario.activateNeverSucceeds) {
+        isActivated = false;
+        flush();
+        return {
+          ok: true,
+          activated: false,
+          foregroundHwnd: "9999",
+          foregroundPid: 8888,
+          title: "",
+          url: "",
+        };
+      }
       flush();
       return { ok: true };
     },
     async inspect(hwnd, { includeDocProbe = false } = {}) {
       trace.calls.push("inspect:" + step + ":" + includeDocProbe);
-      let fgHwnd = "1001";
+      let fgHwnd = activeHwnd;
       let fgPid = 4242;
       let url = step === "otp" ? "https://accounts.haravan.com/account/verify-otp" : "https://accounts.haravan.com/Account/Login";
       let title = "Đăng nhập - Haravan";
       let turnstileChallenge = false;
+      if (!isActivated && step === "login") {
+        fgHwnd = "9999";
+        fgPid = 8888;
+      }
       if (scenario.wrongBeforeEmail === "hwnd" && step === "login") fgHwnd = "9999";
       if (scenario.wrongBeforeEmail === "pid" && step === "login") fgPid = 7777;
       if (scenario.wrongBeforeEmail === "url" && step === "login") {
@@ -422,6 +460,7 @@ describe("hrv-clean-login auto-input & multi-account scenarios", () => {
     const trace = JSON.parse(fs.readFileSync(traceFile, "utf8"));
     assert.equal(trace.typedEmail, "services@f1genz.com");
     assert.equal(trace.pasted, false, "must NOT paste OTP when foreground window changed");
+    assert.equal(trace.calls.filter((c) => c.startsWith("activateWindow:")).length, 1, "must NOT re-steal focus before pasting OTP");
     assert.equal(trace.closed, true);
     assert.equal(r.clip, "", "clipboard must still be cleared immediately");
     assert.equal(fs.existsSync(r.lockFile), false);
@@ -876,5 +915,75 @@ if (args[0] === "login") {
       assert.equal(trace.clipAtPaste, OTP);
       assert.ok(!r.stdout.includes(OTP) && !r.stdout.includes(READ_KEY));
     }
+  });
+
+  test("activateWindow retries on initial activation, updates targetHwnd from findWindow, and succeeds on attempt 2", async () => {
+    const OTP = "515253";
+    const w = await multiAccountWorker({ services: [{ otp: OTP, receivedAt: Date.now() + 5000 }] });
+    const id = ++seq;
+    const clipFile = path.join(TEMP, `clip-act-retry-${id}.txt`);
+    const traceFile = path.join(TEMP, `trace-act-retry-${id}.json`);
+    const driverPath = writeMockDriver(
+      { activateSucceedsOnAttempt: 2, findWindowHwnds: ["1001", "2002"] },
+      traceFile,
+      clipFile,
+    );
+    const { bin } = makeFakeHrv({ finishOnPaste: true, clipFile });
+
+    const r = await runCleanLogin(
+      ["--job", "act-retry-ok", "--chrome-path", process.execPath, "--timeout-sec", "15", "--turnstile-wait-sec", "5"],
+      {
+        ANTIFAN_SECRET_OTP_INBOX_URL: w.url,
+        ANTIFAN_SECRET_OTP_INBOX_KEY: READ_KEY,
+        HRV_BIN: bin,
+        HRV_CLEAN_LOGIN_OS_DRIVER: driverPath,
+        OTP_FETCH_CLIPBOARD_FILE: clipFile,
+      },
+    );
+    w.close();
+
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    const trace = JSON.parse(fs.readFileSync(traceFile, "utf8"));
+    const actCalls = trace.calls.filter((c) => c.startsWith("activateWindow:"));
+    assert.deepEqual(actCalls, ["activateWindow:1001", "activateWindow:2002"]);
+    assert.equal(trace.typedEmail, "services@f1genz.com");
+    assert.equal(trace.pasted, true);
+    assert.equal(trace.clipAtPaste, OTP);
+    assert.equal(trace.closed, true);
+    assert.equal(r.clip, "");
+    assert.equal(fs.existsSync(r.lockFile), false);
+    assert.equal(r.events[r.events.length - 1].status, "LOGIN_OK");
+    assert.ok(!r.stdout.includes(OTP) && !r.stdout.includes(READ_KEY));
+  });
+
+  test("activateWindow failing all 3 initial attempts stops with WRONG_FOREGROUND_WINDOW (exit 6) and sends zero keys", async () => {
+    const id = ++seq;
+    const clipFile = path.join(TEMP, `clip-act-fail-${id}.txt`);
+    const traceFile = path.join(TEMP, `trace-act-fail-${id}.json`);
+    const driverPath = writeMockDriver({ activateNeverSucceeds: true }, traceFile, clipFile);
+    const { bin } = makeFakeHrv();
+
+    const r = await runCleanLogin(
+      ["--job", "act-retry-fail", "--chrome-path", process.execPath, "--timeout-sec", "15", "--turnstile-wait-sec", "2"],
+      {
+        ANTIFAN_SECRET_OTP_INBOX_URL: "http://127.0.0.1:9",
+        ANTIFAN_SECRET_OTP_INBOX_KEY: READ_KEY,
+        HRV_BIN: bin,
+        HRV_CLEAN_LOGIN_OS_DRIVER: driverPath,
+        OTP_FETCH_CLIPBOARD_FILE: clipFile,
+      },
+    );
+
+    assert.equal(r.code, 6, r.stdout + r.stderr);
+    const trace = JSON.parse(fs.readFileSync(traceFile, "utf8"));
+    const actCalls = trace.calls.filter((c) => c.startsWith("activateWindow:"));
+    assert.deepEqual(actCalls, ["activateWindow:1001", "activateWindow:1001", "activateWindow:1001"]);
+    assert.equal(trace.typedEmail, null, "must send zero keystrokes when initial activation fails");
+    assert.equal(trace.pasted, false);
+    assert.equal(trace.closed, true);
+    assert.equal(fs.existsSync(r.lockFile), false);
+    const last = r.events[r.events.length - 1];
+    assert.equal(last.status, WRONG_FOREGROUND_WINDOW);
+    assert.equal(last.step, "pre-email");
   });
 });
