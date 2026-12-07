@@ -3,7 +3,18 @@ import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { ProjectRegistry, ProjectShopBindingStore, PROJECT_SHOP_BINDINGS_FILE } from './project-registry';
 import type { CapsuleBrief, CapsuleBriefReason, CapsuleBriefResult } from '../../shared/contracts.js';
-import { sanitizeProjectShopBinding, type ProjectShopBinding } from '../../shared/control-plane-contracts';
+import {
+  PERSONAL_OWNER_CAPSULE_ID,
+  PERSONAL_OWNER_LOCK_CODE,
+  PERSONAL_OWNER_PARTITION,
+  PERSONAL_OWNER_PROJECT_ID,
+  PERSONAL_OWNER_PROJECT_NAME,
+  PERSONAL_OWNER_WORKSPACE_ID,
+  isPersonalOwnerCapsuleId,
+  isPersonalOwnerProjectId,
+  sanitizeProjectShopBinding,
+  type ProjectShopBinding,
+} from '../../shared/control-plane-contracts';
 
 export interface CapsuleBrowserTab {
   id: string;
@@ -50,6 +61,8 @@ export interface WorkspaceCapsule {
   projectId?: string;
   workspaceId?: string;
   migrationMarker?: CapsuleAffiliationMarker;
+  personalOwnerOnly?: boolean;
+  sessionPartition?: string;
   brief?: CapsuleBrief;
   shopBindings?: ProjectShopBinding[];
 }
@@ -267,7 +280,11 @@ export function compactWorkspaceCapsules(
   let removedDeadCount = 0;
   const alive: WorkspaceCapsule[] = [];
   for (const capsule of capsules) {
-    const protectedById = protectedIds.has(capsule.id);
+    const protectedByPersonalOwner =
+      capsule.personalOwnerOnly === true ||
+      isPersonalOwnerCapsuleId(capsule.id) ||
+      isPersonalOwnerProjectId(capsule.projectId);
+    const protectedById = protectedIds.has(capsule.id) || protectedByPersonalOwner;
     const protectedByProject = Boolean(capsule.projectId && protectedProjects.has(capsule.projectId));
     const driveRoot = resolveDriveRoot(capsule.workspacePath);
     const driveMounted = driveRoot.length > 0 && rootExists(driveRoot);
@@ -693,9 +710,91 @@ export class WorkspaceCapsuleManager {
     return this.updateState(this.activeCapsuleId, state);
   }
 
+  private isProtectedPersonalCapsule(capsule: WorkspaceCapsule): boolean {
+    return (
+      capsule.personalOwnerOnly === true ||
+      isPersonalOwnerCapsuleId(capsule.id) ||
+      isPersonalOwnerProjectId(capsule.projectId)
+    );
+  }
+
+  /**
+   * Ensures the owner-only personal capsule ("For Me") exists with fixed identity and
+   * isolated partition, surviving restarts without auto-activating over existing workspaces.
+   */
+  ensurePersonalOwnerCapsule(workspacePath: string): WorkspaceCapsule {
+    const normalizedPath = this.normalizeWorkspacePath(workspacePath);
+    const now = this.now();
+    let existing = this.capsules.get(PERSONAL_OWNER_CAPSULE_ID);
+    if (!existing) {
+      for (const candidate of this.capsules.values()) {
+        if (this.isProtectedPersonalCapsule(candidate)) {
+          existing = candidate;
+          break;
+        }
+      }
+    }
+    if (!existing) {
+      const created: WorkspaceCapsule = {
+        id: PERSONAL_OWNER_CAPSULE_ID,
+        name: PERSONAL_OWNER_PROJECT_NAME,
+        workspacePath: normalizedPath,
+        state: this.mergeState(DEFAULT_STATE),
+        createdAt: now,
+        updatedAt: now,
+        projectId: PERSONAL_OWNER_PROJECT_ID,
+        workspaceId: PERSONAL_OWNER_WORKSPACE_ID,
+        migrationMarker: 'explicit',
+        personalOwnerOnly: true,
+        sessionPartition: PERSONAL_OWNER_PARTITION,
+      };
+      this.capsules.set(created.id, created);
+      this.persist();
+      return this.clone(created);
+    }
+
+    let changed = false;
+    if (existing.name !== PERSONAL_OWNER_PROJECT_NAME) {
+      existing.name = PERSONAL_OWNER_PROJECT_NAME;
+      changed = true;
+    }
+    if (existing.workspacePath !== normalizedPath) {
+      existing.workspacePath = normalizedPath;
+      changed = true;
+    }
+    if (existing.projectId !== PERSONAL_OWNER_PROJECT_ID) {
+      existing.projectId = PERSONAL_OWNER_PROJECT_ID;
+      changed = true;
+    }
+    if (existing.workspaceId !== PERSONAL_OWNER_WORKSPACE_ID) {
+      existing.workspaceId = PERSONAL_OWNER_WORKSPACE_ID;
+      changed = true;
+    }
+    if (existing.migrationMarker !== 'explicit') {
+      existing.migrationMarker = 'explicit';
+      changed = true;
+    }
+    if (existing.personalOwnerOnly !== true) {
+      existing.personalOwnerOnly = true;
+      changed = true;
+    }
+    if (existing.sessionPartition !== PERSONAL_OWNER_PARTITION) {
+      existing.sessionPartition = PERSONAL_OWNER_PARTITION;
+      changed = true;
+    }
+    if (changed) {
+      existing.updatedAt = now;
+      this.persist();
+    }
+    return this.clone(existing);
+  }
+
   rename(capsuleId: string, name: string): WorkspaceCapsule {
     const capsule = this.capsules.get(capsuleId);
     if (!capsule) throw new Error(`Capsule not found: ${capsuleId}`);
+    if (this.isProtectedPersonalCapsule(capsule)) {
+      throw new Error(`${PERSONAL_OWNER_LOCK_CODE}: Personal owner project "${PERSONAL_OWNER_PROJECT_NAME}" cannot be renamed`);
+    }
     if (!name.trim()) throw new Error('Capsule name is required');
     capsule.name = name.trim();
     capsule.updatedAt = this.now();
@@ -740,6 +839,9 @@ export class WorkspaceCapsuleManager {
   clearAffiliation(capsuleId: string): WorkspaceCapsule {
     const capsule = this.capsules.get(capsuleId);
     if (!capsule) throw new Error(`Capsule not found: ${capsuleId}`);
+    if (this.isProtectedPersonalCapsule(capsule)) {
+      throw new Error(`${PERSONAL_OWNER_LOCK_CODE}: Personal owner project "${PERSONAL_OWNER_PROJECT_NAME}" affiliation cannot be cleared`);
+    }
     if (!capsule.projectId && !capsule.workspaceId) return this.clone(capsule);
     delete capsule.projectId;
     delete capsule.workspaceId;
@@ -772,6 +874,9 @@ export class WorkspaceCapsuleManager {
   remove(capsuleId: string): void {
     const capsule = this.capsules.get(capsuleId);
     if (!capsule) throw new Error(`Capsule not found: ${capsuleId}`);
+    if (this.isProtectedPersonalCapsule(capsule)) {
+      throw new Error(`${PERSONAL_OWNER_LOCK_CODE}: Personal owner project "${PERSONAL_OWNER_PROJECT_NAME}" cannot be removed`);
+    }
     if (this.activeCapsuleId === capsuleId) throw new Error('The active capsule cannot be removed');
     this.capsules.delete(capsuleId);
     try {
@@ -935,6 +1040,16 @@ export class WorkspaceCapsuleManager {
           capsule.migrationMarker = 'explicit';
         } else {
           capsule.migrationMarker = 'legacy';
+        }
+        if (
+          item.personalOwnerOnly === true ||
+          isPersonalOwnerCapsuleId(capsule.id) ||
+          isPersonalOwnerProjectId(capsule.projectId)
+        ) {
+          capsule.personalOwnerOnly = true;
+          capsule.sessionPartition = PERSONAL_OWNER_PARTITION;
+        } else if (typeof item.sessionPartition === 'string' && item.sessionPartition.trim()) {
+          capsule.sessionPartition = item.sessionPartition.trim();
         }
         const brief = loadTolerantBrief(item.brief);
         if (brief) {

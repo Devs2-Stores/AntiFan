@@ -8,6 +8,9 @@ import { armStorefrontPasswordCookieGuard } from './storefront-password-cookie-g
 import { armGoogleAuthCookieGuard, armCookieJarPressureGuard } from './google-auth-cookie-guard';
 import { recordLifecycleEvent } from '../diagnostics/main-lifecycle-log';
 import { installWebPermissionPolicy } from './web-permission-policy';
+import { PERSONAL_OWNER_PARTITION } from '../../shared/control-plane-contracts';
+import { isPersonalOwnerPartitionName } from '../security/personal-owner-lock';
+export { PERSONAL_OWNER_PARTITION };
 export type BrowserSessionUserAgentMode = 'clean' | 'native';
 
 const configuredPartitions = new Set<string>();
@@ -59,6 +62,33 @@ export function isCapsuleSession(sess: Session): boolean {
  */
 export function isCookieJarSession(sess: Session): boolean {
   return isCookieJarPartition(getBrowserSessionPartition(sess));
+}
+
+export function isPersonalOwnerPartition(partition: string | null | undefined): boolean {
+  return isPersonalOwnerPartitionName(partition);
+}
+
+/**
+ * True when the session backs "For Me" (`persist:for-me-owner`). Excluded from all cookie export,
+ * eviction telemetry, Google Auth identity checks, vault capture, and Chrome profile hydration.
+ */
+export function isPersonalOwnerSession(sess: Session | null | undefined): boolean {
+  if (!sess) return false;
+  if (isPersonalOwnerPartitionName(getBrowserSessionPartition(sess))) return true;
+  try {
+    const rawStoragePath = typeof (sess as { getStoragePath?: () => string | null }).getStoragePath === 'function'
+      ? (sess as { getStoragePath: () => string | null }).getStoragePath()
+      : (sess as { storagePath?: unknown }).storagePath;
+    if (typeof rawStoragePath === 'string' && /(?:^|[\\/])partitions[\\/]for-me-owner(?:-[a-z0-9_-]+)?(?:[\\/]|$)/i.test(rawStoragePath)) {
+      return true;
+    }
+  } catch {}
+  try {
+    if (typeof session?.fromPartition === 'function' && session.fromPartition(PERSONAL_OWNER_PARTITION) === sess) {
+      return true;
+    }
+  } catch {}
+  return false;
 }
 
 /**
@@ -155,14 +185,20 @@ export function configureBrowserSessionPartition(
     // disposable by definition and the default session is Electron-managed.
     if (partition.startsWith('persist:')) {
       armCookieDurability(sess);
-      armCookieEvictionLog(sess, partition, (batch) => recordLifecycleEvent('cookies.evicted', { ...batch }));
-      armGoogleAuthCookieLog(sess, partition, (record) => recordLifecycleEvent('cookies.googleAuth', { ...record }));
-      armStorefrontPasswordCookieGuard(sess, partition, (record) => recordLifecycleEvent('cookies.storefrontGuard', { ...record }));
-      armGoogleAuthCookieGuard(sess, partition, (record) => recordLifecycleEvent('cookies.googleAuthGuard', { ...record }));
-      // A named jar holds one account's handful of cookies; only the shared profile and capsule
-      // jars grow toward Chromium's per-store cap.
-      if (!isCookieJarPartition(partition)) {
-        armCookieJarPressureGuard(sess, partition, (record) => recordLifecycleEvent('cookie-jar.pressure', { ...record }));
+      // Owner personal partition ("For Me") keeps crash-durable cookies AND quiet Google/pressure
+      // eviction protection (no-op sinks so zero private domain/cookie telemetry reaches main.log).
+      if (!isPersonalOwnerPartition(partition)) {
+        armCookieEvictionLog(sess, partition, (batch) => recordLifecycleEvent('cookies.evicted', { ...batch }));
+        armGoogleAuthCookieLog(sess, partition, (record) => recordLifecycleEvent('cookies.googleAuth', { ...record }));
+        armStorefrontPasswordCookieGuard(sess, partition, (record) => recordLifecycleEvent('cookies.storefrontGuard', { ...record }));
+        armGoogleAuthCookieGuard(sess, partition, (record) => recordLifecycleEvent('cookies.googleAuthGuard', { ...record }));
+        if (!isCookieJarPartition(partition)) {
+          armCookieJarPressureGuard(sess, partition, (record) => recordLifecycleEvent('cookie-jar.pressure', { ...record }));
+        }
+      } else {
+        const silentSink = (): void => {};
+        armGoogleAuthCookieGuard(sess, partition, silentSink);
+        armCookieJarPressureGuard(sess, partition, silentSink);
       }
     }
   }

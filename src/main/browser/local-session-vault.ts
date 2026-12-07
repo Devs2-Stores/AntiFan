@@ -71,6 +71,8 @@ export interface CookieImportOptions {
     isBound?: boolean;
   } | null;
   requireAttachmentBinding?: boolean;
+  /** Internal trusted override for one-way Chrome profile import into persist:for-me-owner*. */
+  allowPersonalOwnerTarget?: boolean;
 }
 
 /**
@@ -284,9 +286,15 @@ export class LocalSessionVault {
    * jar name is returned on every path so callers can report where cookies
    * actually landed.
    */
-  private resolveCredentialJar(targetSession: Electron.Session): { jar: string; error?: string } {
-    const { getBrowserSessionPartition, isEphemeralSession, isCapsuleSession, isCookieJarSession } = partitionNaming();
+  private resolveCredentialJar(
+    targetSession: Electron.Session,
+    options?: { allowPersonalOwnerTarget?: boolean },
+  ): { jar: string; error?: string } {
+    const { getBrowserSessionPartition, isEphemeralSession, isCapsuleSession, isCookieJarSession, isPersonalOwnerSession } = partitionNaming();
     const jar = getBrowserSessionPartition(targetSession) || 'unknown';
+    if (isPersonalOwnerSession(targetSession) && options?.allowPersonalOwnerTarget !== true) {
+      return { jar, error: `FOR_ME_LOCKED: refusing credential operation against owner personal partition '${jar}'` };
+    }
     if (isEphemeralSession(targetSession)) {
       return { jar, error: `EPHEMERAL_TARGET_REJECTED: refusing credential operation against non-durable jar '${jar}'` };
     }
@@ -392,7 +400,7 @@ export class LocalSessionVault {
     input: string | VaultCookie[],
     options?: CookieImportOptions
   ): Promise<{ success: boolean; importedCount: number; googleAuthCount?: number; failedCount: number; targetJar: string; error?: string }> {
-    const target = this.resolveCredentialJar(targetSession);
+    const target = this.resolveCredentialJar(targetSession, { allowPersonalOwnerTarget: options?.allowPersonalOwnerTarget });
     if (target.error) {
       return { success: false, importedCount: 0, failedCount: 0, targetJar: target.jar, error: target.error };
     }
@@ -490,10 +498,11 @@ export class LocalSessionVault {
   public async importFromLiveChromeCDP(
     targetSession: Electron.Session,
     cdpPort: number,
-    ownerUserDataDir?: string
+    ownerUserDataDir?: string,
+    options?: { allowPersonalOwnerTarget?: boolean },
   ): Promise<{ success: boolean; count: number; message: string }> {
     const { promise, resolve } = Promise.withResolvers<{ success: boolean; count: number; message: string }>();
-    const target = this.resolveCredentialJar(targetSession);
+    const target = this.resolveCredentialJar(targetSession, { allowPersonalOwnerTarget: options?.allowPersonalOwnerTarget });
     if (target.error) {
       return { success: false, count: 0, message: target.error };
     }
@@ -654,7 +663,9 @@ export class LocalSessionVault {
             }
             if (response.result && Array.isArray(response.result.cookies)) {
               const chromeCookies = response.result.cookies;
-              const res = await this.importVaultFromJson(targetSession, chromeCookies);
+              const res = await this.importVaultFromJson(targetSession, chromeCookies, {
+                allowPersonalOwnerTarget: options?.allowPersonalOwnerTarget,
+              });
               // NO plaintext backup here: session-vault.json must only ever be
               // written by explicit user action (export menu item). CDP cookies
               // (incl. HttpOnly auth cookies) stay in the in-memory Electron

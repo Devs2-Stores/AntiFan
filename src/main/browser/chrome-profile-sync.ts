@@ -220,6 +220,17 @@ export class ChromeProfileSyncManager {
     return profiles.find((p) => p.id === this.activeProfileId) || profiles[0];
   }
 
+  public getProfileById(profileId?: string): ChromeProfileInfo | undefined {
+    const targetId = typeof profileId === 'string' ? profileId.trim() : '';
+    const profiles = this.getAvailableProfiles();
+    if (!targetId) return this.getActiveProfile();
+    const matched = profiles.find((p) => p.id === targetId);
+    if (matched) {
+      return { ...matched, active: true };
+    }
+    return this.getActiveProfile();
+  }
+
   private withActiveFlag(profiles: ChromeProfileInfo[]): ChromeProfileInfo[] {
     return profiles.map((p) => ({
       ...p,
@@ -583,7 +594,8 @@ export class ChromeProfileSyncManager {
   private async hydrateCookiesViaOwnedChrome(
     profileId: string,
     profilePath: string,
-    targetSession: Electron.Session
+    targetSession: Electron.Session,
+    options?: { allowPersonalOwnerTarget?: boolean },
   ): Promise<{ count: number; message: string }> {
     if (await this.isChromeRunning()) {
       return { count: 0, message: 'Chrome đang chạy — app không đụng profile đang mở. Hãy đóng hẳn Chrome rồi đồng bộ lại.' };
@@ -631,7 +643,9 @@ export class ChromeProfileSyncManager {
       if (!reachable) {
         return { count: 0, message: 'Chrome headless CDP không phản hồi (hết thời gian chờ).' };
       }
-      const res = await LocalSessionVault.getInstance().importFromLiveChromeCDP(targetSession, port, tempDir);
+      const res = await LocalSessionVault.getInstance().importFromLiveChromeCDP(targetSession, port, tempDir, {
+        allowPersonalOwnerTarget: options?.allowPersonalOwnerTarget,
+      });
       if (!res.success) {
         // A zero-cookie answer is the signature of a profile that cannot be read
         // from outside the browser, not of a failed transfer: a real Chrome
@@ -679,7 +693,11 @@ export class ChromeProfileSyncManager {
    * cookies once via an app-owned headless Chrome clone — fully extension-free,
    * local-first & independent of any Chrome the user keeps open.
    */
-  public async syncProfile(profileId = 'Default', targetSession?: Electron.Session): Promise<{
+  public async syncProfile(
+    profileId = 'Default',
+    targetSession?: Electron.Session,
+    options?: { allowPersonalOwnerTarget?: boolean; preserveGlobalActiveProfile?: boolean },
+  ): Promise<{
     success: boolean;
     cookiesCount: number;
     bookmarksCount: number;
@@ -693,17 +711,36 @@ export class ChromeProfileSyncManager {
     if (!this.hasProfile(profileId)) {
       return { success: false, cookiesCount: 0, bookmarksCount: 0, hasLiveCookies: false, message: `Profile '${profileId}' not found.` };
     }
-    this.activeProfileId = profileId;
 
     // 1. Bookmarks — read-only import from Chrome's Bookmarks JSON
     const bookmarks = this.getChromeBookmarks(profileId);
 
-    // 2. One-shot cookie hydration via owned headless Chrome (profile-bound)
+    // 2. Enforce personal-owner partition guard BEFORE mutating global activeProfileId
+    if (targetSession && targetSession.cookies) {
+      const { isPersonalOwnerSession } = require('./browser-session-partition') as typeof import('./browser-session-partition');
+      if (isPersonalOwnerSession(targetSession) && options?.allowPersonalOwnerTarget !== true) {
+        return {
+          success: false,
+          cookiesCount: 0,
+          bookmarksCount: bookmarks.length,
+          hasLiveCookies: false,
+          message: 'FOR_ME_LOCKED: Chrome profile sync cannot write into owner personal partition persist:for-me-owner.',
+        };
+      }
+    }
+
+    if (options?.preserveGlobalActiveProfile !== true) {
+      this.activeProfileId = profileId;
+    }
+
+    // 3. One-shot cookie hydration via owned headless Chrome (profile-bound)
     let cookiesCount = 0;
     let cdpNote = '';
     if (targetSession && targetSession.cookies) {
       try {
-        const cdp = await this.hydrateCookiesViaOwnedChrome(profileId, profilePath, targetSession);
+        const cdp = await this.hydrateCookiesViaOwnedChrome(profileId, profilePath, targetSession, {
+          allowPersonalOwnerTarget: options?.allowPersonalOwnerTarget,
+        });
         if (cdp.count > 0) {
           try {
             const liveCookies = await targetSession.cookies.get({});

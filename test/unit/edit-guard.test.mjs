@@ -3752,3 +3752,52 @@ test("Solo Dev hook keeps the secret, approval-store and app-restart rails for e
     }
   });
 });
+
+test("For Me OMP edit-guard blocks bash/eval targets with empty env and no ANTIFAN_FOR_ME_DIR", async () => {
+  await withoutAntifanEnv(async () => {
+    const prevForMeEnv = process.env.ANTIFAN_FOR_ME_DIR;
+    const prevAppData = process.env.APPDATA;
+    delete process.env.ANTIFAN_FOR_ME_DIR;
+    delete process.env.APPDATA;
+    const root = makeThemeWorkspace();
+    try {
+      const blockedCommands = [
+        'ls "C:\\Users\\Admin\\AppData\\Roaming\\AntiFan\\for-me"',
+        "ls 'C:\\Users\\Admin\\AppData\\Roaming\\AntiFan\\for-me'",
+        'Get-ChildItem C:\\Users\\Admin\\AppData\\Roaming\\AntiFan\\for-me -Force',
+        'cd %APPDATA%\\AntiFan\\for-me; dir',
+        'ls "C:\\Users\\Admin\\AppData\\Roaming\\AntiFan\\Partitions\\for-me-owner"',
+        'ls "C:\\Users\\Admin\\AppData\\Roaming\\AntiFan\\Partitions\\for-me-owner-profile-2"',
+        'cd %APPDATA%\\AntiFan\\Partitions\\for-me-owner; dir',
+        'cd %APPDATA%\\AntiFan\\Partitions\\for-me-owner-profile-2; dir',
+      ];
+      for (let i = 0; i < blockedCommands.length; i++) {
+        const res = await runTool(root, `sess-forme-m1-${i}`, "bash", { command: blockedCommands[i] });
+        assert.equal(res?.block, true, `Expected block for: ${blockedCommands[i]}`);
+        assert.ok(String(res?.reason || "").startsWith("REFUSED_FOR_ME_LOCKED:"), `${blockedCommands[i]}: ${res?.reason}`);
+      }
+      const evalRes = await runTool(root, "sess-forme-m1-eval", "eval", {
+        language: "js",
+        code: 'require("node:fs").readdirSync("C:\\\\Users\\\\Admin\\\\AppData\\\\Roaming\\\\AntiFan\\\\for-me")',
+      });
+      assert.equal(evalRes?.block, true);
+      assert.ok(String(evalRes?.reason || "").startsWith("REFUSED_FOR_ME_LOCKED:"));
+
+      const evalPartRes = await runTool(root, "sess-forme-m1-eval-p2", "eval", {
+        language: "js",
+        code: 'require("node:fs").readFileSync("C:\\\\Users\\\\Admin\\\\AppData\\\\Roaming\\\\AntiFan\\\\Partitions\\\\for-me-owner-profile-2\\\\Cookies")',
+      });
+      assert.equal(evalPartRes?.block, true);
+      assert.ok(String(evalPartRes?.reason || "").startsWith("REFUSED_FOR_ME_LOCKED:"));
+
+      assert.equal(
+        await runBash(root, "sess-forme-worktree-ok", 'ls "C:\\Users\\Admin\\orca\\workspaces\\AntiFan\\antifan-for-me-owner-lock"'),
+        null,
+      );
+    } finally {
+      if (prevForMeEnv !== undefined) process.env.ANTIFAN_FOR_ME_DIR = prevForMeEnv;
+      if (prevAppData !== undefined) process.env.APPDATA = prevAppData;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

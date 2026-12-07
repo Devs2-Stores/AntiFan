@@ -9,6 +9,14 @@ import { CapabilityError } from '../../shared/control-plane-contracts';
 import { StorageLocations } from '../config/storage-locations';
 import { isProcessAlive } from '../process/process-registry';
 import { daemonVersionStatus, type DaemonVersionStatus } from '../terminal-daemon/daemon-spawner';
+import { isPersonalOwnerPath } from '../security/personal-owner-lock';
+
+export const FOR_ME_MEMORY_MASK_LABEL = '[locked: For Me]';
+
+export interface DiagnosticsMemoryMask {
+  pids?: ReadonlySet<number>;
+  protectedPaths?: readonly string[];
+}
 
 const lazyRequire = createRequire(__filename);
 
@@ -101,6 +109,7 @@ export interface DiagnosticsMemoryProviders {
   cpuSampleMs: number;
   now: () => number;
   sleep: (ms: number) => Promise<void>;
+  getPersonalOwnerMemoryMask?: () => DiagnosticsMemoryMask;
 }
 
 export interface ElectronProcessSnapshot {
@@ -893,6 +902,23 @@ export async function buildDiagnosticsMemorySnapshot(
   let electronTotalPrivateMb = 0;
   let hasElectronPrivate = false;
   let electronTotalCpu = 0;
+  const memoryMask = providers.getPersonalOwnerMemoryMask?.();
+  const isPersonalMasked = (pid: number, text?: string): boolean => {
+    if (memoryMask?.pids?.has(pid)) return true;
+    if (typeof text === 'string' && text.trim()) {
+      const lower = text.toLowerCase();
+      if (lower.includes('for-me-owner') || lower.includes('antifan/for-me') || lower.includes('antifan\\for-me')) {
+        return true;
+      }
+      if (isPersonalOwnerPath(text)) return true;
+      if (memoryMask?.protectedPaths) {
+        for (const protectedPath of memoryMask.protectedPaths) {
+          if (protectedPath && lower.includes(protectedPath.toLowerCase())) return true;
+        }
+      }
+    }
+    return false;
+  };
   const electronProcesses: ElectronProcessSnapshot[] = appMetrics.map((m) => {
     const wsKb = typeof m.memory?.workingSetSize === 'number' && Number.isFinite(m.memory.workingSetSize)
       ? Math.max(0, Math.round(m.memory.workingSetSize))
@@ -912,11 +938,13 @@ export async function buildDiagnosticsMemorySnapshot(
       hasElectronPrivate = true;
     }
     electronTotalCpu += cpuPct;
+    const masked = isPersonalMasked(m.pid, m.name);
+    const safeName = masked ? FOR_ME_MEMORY_MASK_LABEL : m.name;
     return {
       pid: m.pid,
       type: m.type || 'Unknown',
-      ...(m.name ? { name: m.name } : {}),
-      ...(m.serviceName ? { serviceName: m.serviceName } : {}),
+      ...(safeName ? { name: safeName } : {}),
+      ...(!masked && m.serviceName ? { serviceName: m.serviceName } : {}),
       cpuPercent: cpuPct,
       memory: {
         workingSetKb: wsKb,
@@ -1095,10 +1123,12 @@ export async function buildDiagnosticsMemorySnapshot(
       totalTreeHasPrivate = true;
     }
 
+    const rawCmdText = osRow?.cmd ?? (eMetric ? (eMetric.name || eMetric.type) : 'unknown');
+    const cmdMasked = isPersonalMasked(pid, rawCmdText) || isPersonalMasked(pid, eMetric?.name);
     allTreeItems.push({
       pid,
       ppid: osRow ? osRow.ppid : null,
-      cmd: osRow?.cmd ?? (eMetric ? shortCmd(eMetric.name || eMetric.type) : 'unknown'),
+      cmd: cmdMasked ? FOR_ME_MEMORY_MASK_LABEL : (osRow?.cmd ?? (eMetric ? shortCmd(eMetric.name || eMetric.type) : 'unknown')),
       source,
       ...(type ? { type } : {}),
       ...(sessionId ? { sessionId } : {}),

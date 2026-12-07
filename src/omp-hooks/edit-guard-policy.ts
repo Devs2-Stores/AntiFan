@@ -42,6 +42,8 @@ export const REFUSAL_CODES = {
   EVAL_SELF_SPAWN: "REFUSED_EVAL_SELF_SPAWN",
   /** A Leader's worker names the otp-inbox key file, reads an `ANTIFAN_SECRET_*` variable or dumps the environment. See `planSecretExposure`. */
   SECRET_EXPOSURE: "REFUSED_SECRET_EXPOSURE",
+  /** An agent attempts to read, write, list, or inspect the owner-only "For Me" profile directory or session partition. */
+  PERSONAL_OWNER_LOCKED: "REFUSED_FOR_ME_LOCKED",
 } as const;
 
 /** Calls that start a process: node's `child_process` family, `Bun.spawn*`, `Bun.$`, a tagged `$` or `sh` template. */
@@ -166,6 +168,83 @@ export function planSecretExposure(tool: unknown, input: Record<string, unknown>
     if (segments.some((segment) => ENV_DUMP_SEGMENT_RE.test(segment))) return block;
     if (!/[\r\n]/.test(text.trim()) && segments.some((segment) => SET_DUMP_RE.test(segment))) return block;
   }
+  return allow;
+}
+
+const FOR_ME_PARTITION_PATH_RE = /(?:^|[\\/\s"'`(=,:])partitions[\\/]+for-me-owner(?:-[a-z0-9_-]+)?(?:[\\/\s"'`;|&)>},]|$)/i;
+const FOR_ME_WORKSPACE_PATH_RE = /(?:^|[\\/\s"'`(=,:])antifan[\\/]+for-me(?:[\\/\s"'`;|&)>},]|$)/i;
+const FOR_ME_PARTITION_TOKEN_RE = /(?:^|[:\\/\s"'`(=,])for-me-owner(?:-[a-z0-9_-]+)?(?:[\\/\s"'`;|&)>},]|$)/i;
+const FOR_ME_LOCKED_REASON =
+  `${REFUSAL_CODES.PERSONAL_OWNER_LOCKED}: project "For Me" workspace directory and session partition (Partitions/for-me-owner, AntiFan/for-me) are strictly locked for owner use only.`;
+
+function matchesForMeEnvDir(candidate: string, envDir: string): boolean {
+  const trimmed = candidate.trim();
+  if (!trimmed || !envDir) return false;
+  const normEnv = path.resolve(envDir);
+  const envCmp = process.platform === "win32" ? normEnv.toLowerCase() : normEnv;
+  const candidateNorm = path.isAbsolute(trimmed) ? path.resolve(trimmed) : "";
+  if (candidateNorm) {
+    const candCmp = process.platform === "win32" ? candidateNorm.toLowerCase() : candidateNorm;
+    if (candCmp === envCmp || candCmp.startsWith(envCmp + path.sep)) return true;
+  }
+  const slashEnv = envDir.replace(/\\/g, "/").replace(/\/+$/, "");
+  const slashCand = trimmed.replace(/\\/g, "/");
+  return process.platform === "win32"
+    ? slashCand.toLowerCase().includes(slashEnv.toLowerCase())
+    : slashCand.includes(slashEnv);
+}
+
+/**
+ * Refuses tool targets, shell commands, or eval code that read/write/inspect
+ * the protected personal "For Me" directory or session partition.
+ */
+export function planPersonalOwnerPathAccess(
+  tool: unknown,
+  input: Record<string, unknown> | undefined,
+  targets: readonly string[] = [],
+  env: NodeJS.ProcessEnv = process.env,
+): SecretExposurePlan {
+  const allow: SecretExposurePlan = { decision: "allow", code: "", reason: "" };
+  const block: SecretExposurePlan = {
+    decision: "block",
+    code: REFUSAL_CODES.PERSONAL_OWNER_LOCKED,
+    reason: FOR_ME_LOCKED_REASON,
+  };
+  const customForMeDir = typeof env.ANTIFAN_FOR_ME_DIR === "string" ? env.ANTIFAN_FOR_ME_DIR.trim() : "";
+  const matchesTarget = (rawTarget: string): boolean => {
+    const clean = rawTarget.replace(/\\/g, "/");
+    if (
+      FOR_ME_PARTITION_PATH_RE.test(clean) ||
+      FOR_ME_WORKSPACE_PATH_RE.test(clean) ||
+      FOR_ME_PARTITION_TOKEN_RE.test(clean)
+    ) {
+      return true;
+    }
+    return customForMeDir ? matchesForMeEnvDir(rawTarget, customForMeDir) : false;
+  };
+  if (targets.some((target) => matchesTarget(target))) return block;
+
+  const name = typeof tool === "string" ? tool.trim().toLowerCase() : "";
+  const extraStringInputs: string[] = [];
+  if (input && typeof input === "object") {
+    for (const [k, v] of Object.entries(input)) {
+      if (typeof v === "string" && k !== "command" && k !== "code") extraStringInputs.push(v);
+    }
+  }
+  if (extraStringInputs.some((val) => matchesTarget(val))) return block;
+
+  const raw = name === "bash" ? input?.command : name === "eval" ? input?.code : undefined;
+  if (typeof raw !== "string" || raw.length === 0) return allow;
+  const text = name === "bash" ? withoutCommitMessages(raw) : raw;
+  const slashText = text.replace(/\\/g, "/");
+  if (
+    FOR_ME_PARTITION_PATH_RE.test(slashText) ||
+    FOR_ME_WORKSPACE_PATH_RE.test(slashText) ||
+    FOR_ME_PARTITION_TOKEN_RE.test(slashText)
+  ) {
+    return block;
+  }
+  if (customForMeDir && matchesForMeEnvDir(text, customForMeDir)) return block;
   return allow;
 }
 
