@@ -171,9 +171,9 @@ export function planSecretExposure(tool: unknown, input: Record<string, unknown>
   return allow;
 }
 
-const FOR_ME_PARTITION_PATH_RE = /(?:^|[\\/\s"'`(=,:])partitions[\\/]+for-me-owner(?:[\\/\s"'`;|&)>},]|$)/i;
+const FOR_ME_PARTITION_PATH_RE = /(?:^|[\\/\s"'`(=,:])partitions[\\/]+for-me-owner(?:-[a-z0-9_-]+)?(?:[\\/\s"'`;|&)>},]|$)/i;
 const FOR_ME_WORKSPACE_PATH_RE = /(?:^|[\\/\s"'`(=,:])antifan[\\/]+for-me(?:[\\/\s"'`;|&)>},]|$)/i;
-const FOR_ME_PARTITION_TOKEN_RE = /(?:^|[:\\/\s"'`(=,])for-me-owner(?:[\\/\s"'`;|&)>},]|$)/i;
+const FOR_ME_PARTITION_TOKEN_RE = /(?:^|[:\\/\s"'`(=,])for-me-owner(?:-[a-z0-9_-]+)?(?:[\\/\s"'`;|&)>},]|$)/i;
 const FOR_ME_LOCKED_REASON =
   `${REFUSAL_CODES.PERSONAL_OWNER_LOCKED}: project "For Me" workspace directory and session partition (Partitions/for-me-owner, AntiFan/for-me) are strictly locked for owner use only.`;
 

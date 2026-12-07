@@ -439,7 +439,7 @@ const DEFAULT_LEADER_JOBS_ROOT = 'E:/Work/scratch/leader';
  * `ANTIFAN_EXTRA_FILE_ROOTS`. Relative entries are dropped: a relative root would depend on the process
  * working directory. Read per call so an override takes effect without a restart.
  */
-const BLOCKED_PERSONAL_PATH_RE = /(?:^|[\\/])(?:antifan[\\/]for-me|partitions[\\/]for-me-owner)(?:[\\/]|$)/i;
+const BLOCKED_PERSONAL_PATH_RE = /(?:^|[\\/])(?:antifan[\\/]for-me|partitions[\\/]for-me-owner(?:-[a-z0-9_-]+)?)(?:[\\/]|$)/i;
 
 export function extraFileRoots(env: NodeJS.ProcessEnv = process.env): string[] {
   const jobs = env.LEADER_JOBS_ROOT?.trim();
@@ -485,7 +485,7 @@ export function extraRootNameRefusal(segments: readonly string[], mode: 'read' |
   if (segments.length < 2) return 'the file must sit in a folder below the root (<root>/<folder>/...), not directly in it';
   for (const raw of segments) {
     const name = raw.replace(/[. ]+$/, '').toLowerCase();
-    if (EXTRA_ROOT_FORBIDDEN_SEGMENTS.includes(name) || name.startsWith('.env')) return `'${raw}' is a protected name`;
+    if (EXTRA_ROOT_FORBIDDEN_SEGMENTS.includes(name) || /^for-me-owner(?:-[a-z0-9_-]+)?$/i.test(name) || name.startsWith('.env')) return `'${raw}' is a protected name`;
   }
   const last = segments[segments.length - 1] ?? '';
   const base = last.replace(/[. ]+$/, '').toLowerCase();

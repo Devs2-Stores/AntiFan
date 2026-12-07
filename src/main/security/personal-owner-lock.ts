@@ -7,15 +7,18 @@ import {
   PERSONAL_OWNER_CAPSULE_ID,
   PERSONAL_OWNER_LOCK_CODE,
   PERSONAL_OWNER_PARTITION,
+  PERSONAL_OWNER_PARTITION_RE,
   PERSONAL_OWNER_PROJECT_ID,
   PERSONAL_OWNER_PROJECT_NAME,
   PERSONAL_OWNER_WORKSPACE_ID,
+  derivePersonalOwnerProfilePartition,
   isPersonalOwnerCapsuleId,
   isPersonalOwnerProjectId,
   isPersonalOwnerWorkspaceId,
   type AuthenticatedCapabilityContext,
   type CapabilityRequestContext,
 } from '../../shared/control-plane-contracts';
+export { PERSONAL_OWNER_PARTITION_RE, derivePersonalOwnerProfilePartition };
 import {
   PERSONAL_OWNER_DEFAULT_TTL_MINUTES,
   PERSONAL_OWNER_TTL_OPTIONS_MINUTES,
@@ -30,7 +33,8 @@ export const PERSONAL_OWNER_PROJECT_SCOPE_KEY = 'project:for-me';
 export const PERSONAL_OWNER_PENDING_TTL_MS = 120_000;
 export const PERSONAL_OWNER_DENY_COOLDOWN_MS = 30_000;
 
-const PARTITION_SEGMENT_RE = /(?:^|[\\/])partitions[\\/]for-me-owner(?:[\\/]|$)/i;
+const PARTITION_SEGMENT_RE = /(?:^|[\\/])partitions[\\/]for-me-owner(?:-[a-z0-9_-]+)?(?:[\\/]|$)/i;
+const PERSONAL_OWNER_DIR_SEGMENT_RE = /^for-me-owner(?:-[a-z0-9_-]+)?$/i;
 const DEFAULT_FOR_ME_SUFFIX_RE = /(?:^|[\\/])antifan[\\/]for-me(?:[\\/]|$)/i;
 
 const PATH_PARAM_KEYS = new Set([
@@ -217,9 +221,14 @@ export function normalizePersonalCapabilityKey(name: string): string {
 
 export function isPersonalOwnerPartitionName(partition: unknown): boolean {
   if (typeof partition !== 'string') return false;
-  const trimmed = partition.trim().toLowerCase();
+  const trimmed = partition.trim();
   if (!trimmed) return false;
-  return trimmed === PERSONAL_OWNER_PARTITION || trimmed === 'for-me-owner';
+  return PERSONAL_OWNER_PARTITION_RE.test(trimmed);
+}
+
+function normalizePersonalOwnerPartitionName(raw: string): string {
+  const cleaned = raw.trim().toLowerCase().replace(/^persist:/i, '');
+  return `persist:${cleaned}`;
 }
 
 export interface EffectiveTabPartitionInput {
@@ -231,23 +240,29 @@ export interface EffectiveTabPartitionInput {
 }
 
 /**
- * Enforces hard partition isolation between "For Me" (`persist:for-me-owner`) and every other
- * project/session/cookieJar: "For Me" tabs always use `persist:for-me-owner`, while no other
- * project may borrow `persist:for-me-owner` directly or via cookieJar/capsule partition.
+ * Enforces hard partition isolation between "For Me" (`persist:for-me-owner*`) and every other
+ * project/session/cookieJar: "For Me" tabs always use an isolated `persist:for-me-owner*`
+ * partition, while no other project may borrow it directly or via cookieJar/capsule partition.
  */
 export function resolveEffectiveTabPartition(input: EffectiveTabPartitionInput): {
   partition: string;
   forcedPersonalOwner: boolean;
 } {
   if (input.isPersonalOwnerHost) {
+    if (isPersonalOwnerPartitionName(input.requestedPartition)) {
+      return { partition: normalizePersonalOwnerPartitionName(input.requestedPartition!), forcedPersonalOwner: true };
+    }
+    if (isPersonalOwnerPartitionName(input.defaultPartition)) {
+      return { partition: normalizePersonalOwnerPartitionName(input.defaultPartition), forcedPersonalOwner: true };
+    }
     return { partition: PERSONAL_OWNER_PARTITION, forcedPersonalOwner: true };
   }
   const cookieJarClean = typeof input.cookieJar === 'string' ? input.cookieJar.trim().toLowerCase() : '';
   if (
     isPersonalOwnerPartitionName(input.requestedPartition) ||
     isPersonalOwnerPartitionName(input.capsulePartition) ||
-    cookieJarClean === 'for-me-owner' ||
-    cookieJarClean === 'for-me'
+    isPersonalOwnerPartitionName(input.defaultPartition) ||
+    /^for-me(?:-owner(?:-[a-z0-9_-]+)?)?$/i.test(cookieJarClean)
   ) {
     throw createForMeLockedError(
       'Partition "persist:for-me-owner" is reserved exclusively for personal project "For Me".',
@@ -336,14 +351,17 @@ export function isPersonalOwnerPath(candidatePath: unknown, options: PersonalOwn
   }
 
   if (options.partitionsDir) {
-    const ownerPartitionDir = path.join(options.partitionsDir, 'for-me-owner');
-    const partitionVariants = [
-      normalizePathSlashes(path.resolve(ownerPartitionDir)),
-      normalizePathSlashes(realPathNearestAncestor(ownerPartitionDir)),
+    const partitionsRootResolved = path.resolve(options.partitionsDir);
+    const partitionsRoots = [
+      normalizePathSlashes(partitionsRootResolved),
+      normalizePathSlashes(realPathNearestAncestor(partitionsRootResolved)),
     ];
-    for (const cand of candidateVariants) {
-      for (const root of partitionVariants) {
-        if (isWithinDirectory(cand, root)) return true;
+    for (const rootNorm of partitionsRoots) {
+      for (const cand of candidateVariants) {
+        if (!cand || !isWithinDirectory(cand, rootNorm)) continue;
+        const rel = cand === rootNorm ? '' : cand.slice(rootNorm.length + 1);
+        const firstSeg = rel.split('/')[0] || '';
+        if (PERSONAL_OWNER_DIR_SEGMENT_RE.test(firstSeg)) return true;
       }
     }
   }

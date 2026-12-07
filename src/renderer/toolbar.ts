@@ -1691,8 +1691,8 @@ function renderForMeToolbarUi(): void {
       if (btnForMeLockNow) btnForMeLockNow.style.display = 'inline-flex';
     } else {
       forMeLockPill.classList.remove('is-unlocked');
-      forMeLockPillText.textContent = '🔒 For Me · Đã khoá Agent';
-      forMeLockPill.style.display = 'inline-flex';
+      forMeLockPillText.textContent = '';
+      forMeLockPill.style.display = 'none';
       if (btnForMeLockNow) btnForMeLockNow.style.display = 'none';
     }
   }
@@ -4301,8 +4301,8 @@ let lastChromeProfilesSignature = '';
  * reparsed and replaced while the dropdown was closed — thousands of throwaway
  * nodes and closures per hour for a menu nobody had opened.
  */
-function computeChromeProfilesSignature(profiles: any[], activeId: string): string {
-  let sig = `${activeId}:${profiles.length}`;
+function computeChromeProfilesSignature(profiles: any[], activeId: string, personalOnly = false): string {
+  let sig = `${activeId}:${profiles.length}:${personalOnly ? '1' : '0'}`;
   for (let i = 0; i < profiles.length; i++) {
     const p = profiles[i];
     if (p) sig += `;${p.id || ''},${p.name || ''}`;
@@ -4319,7 +4319,8 @@ function renderChromeProfiles() {
     profileAvatar.textContent = '👤';
   }
   if (!profileDropdownList) return;
-  const signature = computeChromeProfilesSignature(availableChromeProfiles || [], activeProfileInfo?.id || '');
+  const personalOnly = isPersonalOwnerWindow();
+  const signature = computeChromeProfilesSignature(availableChromeProfiles || [], activeProfileInfo?.id || '', personalOnly);
   if (signature === lastChromeProfilesSignature) return;
   lastChromeProfilesSignature = signature;
   profileDropdownList.innerHTML = '';
@@ -4353,46 +4354,48 @@ function renderChromeProfiles() {
     };
     profileDropdownList.appendChild(item);
   });
-  // Append Session Vault actions to the dropdown
-  const divider = document.createElement('div');
-  divider.style.height = '1px';
-  divider.style.background = 'rgba(255, 255, 255, 0.1)';
-  divider.style.margin = '4px 0';
-  profileDropdownList.appendChild(divider);
+  if (!personalOnly) {
+    // Append Session Vault actions to the dropdown (hidden on For Me to preserve one-way isolation)
+    const divider = document.createElement('div');
+    divider.style.height = '1px';
+    divider.style.background = 'rgba(255, 255, 255, 0.1)';
+    divider.style.margin = '4px 0';
+    profileDropdownList.appendChild(divider);
 
-  // Backup Vault Item
-  const backupItem = document.createElement('div');
-  backupItem.className = 'profile-dropdown-item';
-  backupItem.innerHTML = '<span>💾 Sao lưu Session Vault</span><span style="font-size:10px;color:#38bdf8;">Export</span>';
-  backupItem.onclick = async () => {
-    profileDropdownMenu.style.display = 'none';
-    releaseOverlay('profile-dropdown');
-    showToolbarToast('🔄 Đang sao lưu session cookies...');
-    const res = await getApi()?.exportSessionVault?.();
-    if (res?.success) {
-      showToolbarToast(`✅ Đã sao lưu ${res.count} cookies vào session-vault.json`, 4000);
-    } else {
-      showToolbarToast(`⚠️ Lỗi sao lưu: ${res?.error || 'Thất bại'}`, 4000);
-    }
-  };
-  profileDropdownList.appendChild(backupItem);
+    // Backup Vault Item
+    const backupItem = document.createElement('div');
+    backupItem.className = 'profile-dropdown-item';
+    backupItem.innerHTML = '<span>💾 Sao lưu Session Vault</span><span style="font-size:10px;color:#38bdf8;">Export</span>';
+    backupItem.onclick = async () => {
+      profileDropdownMenu.style.display = 'none';
+      releaseOverlay('profile-dropdown');
+      showToolbarToast('🔄 Đang sao lưu session cookies...');
+      const res = await getApi()?.exportSessionVault?.();
+      if (res?.success) {
+        showToolbarToast(`✅ Đã sao lưu ${res.count} cookies vào session-vault.json`, 4000);
+      } else {
+        showToolbarToast(`⚠️ Lỗi sao lưu: ${res?.error || 'Thất bại'}`, 4000);
+      }
+    };
+    profileDropdownList.appendChild(backupItem);
 
-  // Restore Vault Item
-  const restoreItem = document.createElement('div');
-  restoreItem.className = 'profile-dropdown-item';
-  restoreItem.innerHTML = '<span>📥 Khôi phục Session Vault</span><span style="font-size:10px;color:#4ade80;">Import</span>';
-  restoreItem.onclick = async () => {
-    profileDropdownMenu.style.display = 'none';
-    releaseOverlay('profile-dropdown');
-    showToolbarToast('🔄 Đang nạp cookies từ session-vault.json...');
-    const res = await getApi()?.importSessionVault?.();
-    if (res?.success) {
-      showToolbarToast(`✅ Đã khôi phục ${res.importedCount} cookies thành công!`, 4000);
-    } else {
-      showToolbarToast(`⚠️ Lỗi nạp: ${res?.error || 'Chưa có file session-vault.json'}`, 4000);
-    }
-  };
-  profileDropdownList.appendChild(restoreItem);
+    // Restore Vault Item
+    const restoreItem = document.createElement('div');
+    restoreItem.className = 'profile-dropdown-item';
+    restoreItem.innerHTML = '<span>📥 Khôi phục Session Vault</span><span style="font-size:10px;color:#4ade80;">Import</span>';
+    restoreItem.onclick = async () => {
+      profileDropdownMenu.style.display = 'none';
+      releaseOverlay('profile-dropdown');
+      showToolbarToast('🔄 Đang nạp cookies từ session-vault.json...');
+      const res = await getApi()?.importSessionVault?.();
+      if (res?.success) {
+        showToolbarToast(`✅ Đã khôi phục ${res.importedCount} cookies thành công!`, 4000);
+      } else {
+        showToolbarToast(`⚠️ Lỗi nạp: ${res?.error || 'Chưa có file session-vault.json'}`, 4000);
+      }
+    };
+    profileDropdownList.appendChild(restoreItem);
+  }
 
 }
 

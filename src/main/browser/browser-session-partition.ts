@@ -79,7 +79,7 @@ export function isPersonalOwnerSession(sess: Session | null | undefined): boolea
     const rawStoragePath = typeof (sess as { getStoragePath?: () => string | null }).getStoragePath === 'function'
       ? (sess as { getStoragePath: () => string | null }).getStoragePath()
       : (sess as { storagePath?: unknown }).storagePath;
-    if (typeof rawStoragePath === 'string' && /(?:^|[\\/])partitions[\\/]for-me-owner(?:[\\/]|$)/i.test(rawStoragePath)) {
+    if (typeof rawStoragePath === 'string' && /(?:^|[\\/])partitions[\\/]for-me-owner(?:-[a-z0-9_-]+)?(?:[\\/]|$)/i.test(rawStoragePath)) {
       return true;
     }
   } catch {}

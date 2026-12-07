@@ -73,7 +73,7 @@ function findCookieDbs(profileDir) {
   const partitionsDir = path.join(profileDir, 'Partitions');
   if (fs.existsSync(partitionsDir)) {
     for (const entry of fs.readdirSync(partitionsDir)) {
-      if (entry.toLowerCase() === 'for-me-owner') continue;
+      if (/^for-me-owner(?:-[a-z0-9_-]+)?$/i.test(entry)) continue;
       const p = path.join(partitionsDir, entry, 'Network', 'Cookies');
       push(p, `partition:${entry}`);
     }

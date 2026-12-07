@@ -1298,7 +1298,22 @@ function collectPersonalOwnerMemoryMask(): DiagnosticsMemoryMask {
     protectedPaths.push(StorageLocations.getPersonalOwnerWorkspaceDir());
   } catch {}
   try {
-    protectedPaths.push(path.join(app.getPath('userData'), 'Partitions', 'for-me-owner'));
+    const partitionsDir = path.join(app.getPath('userData'), 'Partitions');
+    const seen = new Set<string>();
+    const addProtected = (p: string) => {
+      const key = process.platform === 'win32' ? p.toLowerCase() : p;
+      if (seen.has(key)) return;
+      seen.add(key);
+      protectedPaths.push(p);
+    };
+    addProtected(path.join(partitionsDir, 'for-me-owner'));
+    try {
+      for (const entry of fs.readdirSync(partitionsDir)) {
+        if (/^for-me-owner(?:-[a-z0-9_-]+)?$/i.test(entry)) {
+          addProtected(path.join(partitionsDir, entry));
+        }
+      }
+    } catch {}
   } catch {}
 
   return { pids: maskedPids, protectedPaths };

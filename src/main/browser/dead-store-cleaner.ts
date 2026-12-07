@@ -181,7 +181,7 @@ export function pruneDeadStores(options: DeadStoreCleanupOptions): CleanupReport
     partitionEntries = [];
   }
   for (const entry of partitionEntries) {
-    if (entry.toLowerCase() === 'for-me-owner') {
+    if (/^for-me-owner(?:-[a-z0-9_-]+)?$/i.test(entry)) {
       planned.skippedPartitions.push(entry);
       continue;
     }
@@ -351,7 +351,7 @@ export async function pruneDeadStoresAsync(options: DeadStoreCleanupOptions): Pr
 
   const partitionEntries = await readDirOrEmptyAsync(partitionsDir);
   for (const entry of partitionEntries) {
-    if (entry.toLowerCase() === 'for-me-owner') {
+    if (/^for-me-owner(?:-[a-z0-9_-]+)?$/i.test(entry)) {
       planned.skippedPartitions.push(entry);
       continue;
     }

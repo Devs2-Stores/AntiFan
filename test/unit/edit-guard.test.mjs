@@ -3767,7 +3767,9 @@ test("For Me OMP edit-guard blocks bash/eval targets with empty env and no ANTIF
         'Get-ChildItem C:\\Users\\Admin\\AppData\\Roaming\\AntiFan\\for-me -Force',
         'cd %APPDATA%\\AntiFan\\for-me; dir',
         'ls "C:\\Users\\Admin\\AppData\\Roaming\\AntiFan\\Partitions\\for-me-owner"',
+        'ls "C:\\Users\\Admin\\AppData\\Roaming\\AntiFan\\Partitions\\for-me-owner-profile-2"',
         'cd %APPDATA%\\AntiFan\\Partitions\\for-me-owner; dir',
+        'cd %APPDATA%\\AntiFan\\Partitions\\for-me-owner-profile-2; dir',
       ];
       for (let i = 0; i < blockedCommands.length; i++) {
         const res = await runTool(root, `sess-forme-m1-${i}`, "bash", { command: blockedCommands[i] });
@@ -3780,6 +3782,13 @@ test("For Me OMP edit-guard blocks bash/eval targets with empty env and no ANTIF
       });
       assert.equal(evalRes?.block, true);
       assert.ok(String(evalRes?.reason || "").startsWith("REFUSED_FOR_ME_LOCKED:"));
+
+      const evalPartRes = await runTool(root, "sess-forme-m1-eval-p2", "eval", {
+        language: "js",
+        code: 'require("node:fs").readFileSync("C:\\\\Users\\\\Admin\\\\AppData\\\\Roaming\\\\AntiFan\\\\Partitions\\\\for-me-owner-profile-2\\\\Cookies")',
+      });
+      assert.equal(evalPartRes?.block, true);
+      assert.ok(String(evalPartRes?.reason || "").startsWith("REFUSED_FOR_ME_LOCKED:"));
 
       assert.equal(
         await runBash(root, "sess-forme-worktree-ok", 'ls "C:\\Users\\Admin\\orca\\workspaces\\AntiFan\\antifan-for-me-owner-lock"'),

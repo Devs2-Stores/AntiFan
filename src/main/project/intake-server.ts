@@ -147,9 +147,7 @@ export class ProjectIntakeServer {
       normalizedCandidate === 'antifan/for-me' ||
       normalizedCandidate.endsWith('/antifan/for-me') ||
       normalizedCandidate.includes('/antifan/for-me/') ||
-      normalizedCandidate === 'partitions/for-me-owner' ||
-      normalizedCandidate.endsWith('/partitions/for-me-owner') ||
-      normalizedCandidate.includes('/partitions/for-me-owner/')
+      /(?:^|\/)partitions\/for-me-owner(?:-[a-z0-9_-]+)?(?:\/|$)/i.test(normalizedCandidate)
     );
   }
 

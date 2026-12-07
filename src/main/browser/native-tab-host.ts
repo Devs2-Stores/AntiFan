@@ -61,7 +61,7 @@ import type { ControlPlaneResourceStats, ControlPlaneRuntime } from '../control-
 import type { BrowserTarget } from '../../shared/control-plane-contracts';
 import type { WorkflowDefinition } from '../workflow/workflow-schema';
 import type { CliSessionResult } from '../run/run-service';
-import { ChromeProfileSyncManager } from './chrome-profile-sync';
+import { ChromeProfileSyncManager, extensionCookieImportSetDetails, type ChromeProfileInfo } from './chrome-profile-sync';
 import { buildCookieSetDetails, runCapsuleToProfileMigration, type CapsuleMigrationCookie, type CapsuleMigrationDeps } from './capsule-partition-migration';
 import { LocalSessionVault, isTrustedSessionVaultSender } from './local-session-vault';
 import { LocalCredentialVault, resolveSenderFrameOrigin } from './local-credential-vault';
@@ -127,6 +127,7 @@ import {
 } from '../../shared/control-plane-contracts';
 import {
   createForMeLockedError,
+  derivePersonalOwnerProfilePartition,
   isPersonalOwnerPartitionName,
   isPersonalOwnerPath,
   resolveEffectiveTabPartition,
@@ -386,6 +387,8 @@ export interface SavedTabsOwnerRecord {
   terminalTabLayout?: TerminalTabLayout;
   /** This window's terminal sidebar column width (px). */
   terminalSidebarWidth?: number;
+  /** Profile active riêng cho cửa sổ cá nhân "For Me" (không ghi đè activeChromeProfileId toàn cục). */
+  personalActiveProfileId?: string;
 }
 
 /** Terminal prefs every window shares: the saved-tabs top-level keys they persist under. */
@@ -622,6 +625,9 @@ export function normalizeSavedTabsDocument(data: Record<string, unknown>): { doc
       if ('activeProjectId' in value && typeof value.activeProjectId === 'string') record.activeProjectId = value.activeProjectId;
       if ('terminalTabLayout' in value && (value.terminalTabLayout === 'horizontal' || value.terminalTabLayout === 'sidebar')) record.terminalTabLayout = value.terminalTabLayout;
       if ('terminalSidebarWidth' in value && typeof value.terminalSidebarWidth === 'number' && Number.isFinite(value.terminalSidebarWidth)) record.terminalSidebarWidth = value.terminalSidebarWidth;
+      if ('personalActiveProfileId' in value && typeof value.personalActiveProfileId === 'string' && value.personalActiveProfileId.trim()) {
+        record.personalActiveProfileId = value.personalActiveProfileId.trim();
+      }
       existingOwners[key] = record;
     }
   }
@@ -1647,6 +1653,14 @@ export class NativeTabHost extends EventEmitter {
    * what a page itself may reach.
    */
   private admittedLocalFileUrls = new Map<string, string>();
+  private personalActiveProfileId?: string;
+  private personalCookieSeededPartitions = new Set<string>();
+  private personalCookieSeedInFlight = new Map<string, Promise<{
+    seededCount: number;
+    alreadyHadCookies: boolean;
+    sourcePartition: string;
+    targetPartition: string;
+  }>>();
 
   public registerOwnedReload(tabId: string, token?: string): string {
     const effectiveToken = token || `owned-reload-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
@@ -2527,6 +2541,311 @@ export class NativeTabHost extends EventEmitter {
     return Boolean(owner && owner.kind === 'project' && isPersonalOwnerProjectId(owner.projectId));
   }
 
+  private getPersonalSeededSet(): Set<string> {
+    if (!this.personalCookieSeededPartitions) {
+      this.personalCookieSeededPartitions = new Set();
+    }
+    return this.personalCookieSeededPartitions;
+  }
+
+  private getPersonalSeedInFlightMap(): Map<string, Promise<{
+    seededCount: number;
+    alreadyHadCookies: boolean;
+    sourcePartition: string;
+    targetPartition: string;
+  }>> {
+    if (!this.personalCookieSeedInFlight) {
+      this.personalCookieSeedInFlight = new Map();
+    }
+    return this.personalCookieSeedInFlight;
+  }
+
+  public getPersonalActiveProfileId(): string {
+    return this.personalActiveProfileId || ChromeProfileSyncManager.getInstance().activeProfileId || 'Default';
+  }
+
+  public setPersonalActiveProfileId(profileId: string): void {
+    const cleaned = typeof profileId === 'string' ? profileId.trim() : '';
+    this.personalActiveProfileId = cleaned || 'Default';
+  }
+
+  public getPersonalOwnerPartition(profileId?: string): string {
+    return derivePersonalOwnerProfilePartition(profileId ?? this.getPersonalActiveProfileId());
+  }
+
+  public getEffectiveActiveChromeProfile(): ChromeProfileInfo | undefined {
+    const manager = ChromeProfileSyncManager.getInstance();
+    if (this.isPersonalOwnerHost()) {
+      return manager.getProfileById(this.getPersonalActiveProfileId());
+    }
+    return manager.getActiveProfile();
+  }
+
+  public getEffectiveChromeProfiles(): ChromeProfileInfo[] {
+    const manager = ChromeProfileSyncManager.getInstance();
+    const profiles = manager.getAvailableProfiles();
+    if (!this.isPersonalOwnerHost()) return profiles;
+    const personalId = this.getPersonalActiveProfileId();
+    return profiles.map((p) => ({
+      ...p,
+      active: p.id === personalId || (personalId === 'Default' && profiles.length === 1 && p.id === 'Default' && p.active),
+    }));
+  }
+
+  /**
+   * One-way cookie seeding from an existing shared profile (`persist:profile-*`) into the
+   * isolated personal-owner partition (`persist:for-me-owner*`). Never copies cookies out of
+   * For Me and never modifies the global ChromeProfileSyncManager activeProfileId.
+   */
+  public async seedPersonalOwnerCookiesFromProfile(
+    profileId?: string,
+    options?: {
+      force?: boolean;
+      sourceSessionOverride?: Electron.Session;
+      targetSessionOverride?: Electron.Session;
+    },
+  ): Promise<{ seededCount: number; alreadyHadCookies: boolean; sourcePartition: string; targetPartition: string }> {
+    if (!this.isPersonalOwnerHost()) {
+      return { seededCount: 0, alreadyHadCookies: false, sourcePartition: '', targetPartition: '' };
+    }
+    const resolvedProfileId = (profileId || this.getPersonalActiveProfileId()).trim() || 'Default';
+    const sourcePartition = this.getSharedProfilePartition('clean', false, resolvedProfileId);
+    const targetPartition = this.getPersonalOwnerPartition(resolvedProfileId);
+    if (isPersonalOwnerPartitionName(sourcePartition) || !isPersonalOwnerPartitionName(targetPartition)) {
+      return { seededCount: 0, alreadyHadCookies: false, sourcePartition, targetPartition };
+    }
+    const seededSet = this.getPersonalSeededSet();
+    const inFlightMap = this.getPersonalSeedInFlightMap();
+    if (!options?.force) {
+      if (seededSet.has(targetPartition)) {
+        return { seededCount: 0, alreadyHadCookies: true, sourcePartition, targetPartition };
+      }
+      const inFlight = inFlightMap.get(targetPartition);
+      if (inFlight) return inFlight;
+    }
+
+    const run = (async () => {
+      try { configureBrowserSessionPartition(targetPartition, 'clean'); } catch {}
+      const targetSession = options?.targetSessionOverride ?? (typeof session?.fromPartition === 'function' ? session.fromPartition(targetPartition) : undefined);
+      if (!targetSession?.cookies?.get || !targetSession?.cookies?.set) {
+        seededSet.add(targetPartition);
+        return { seededCount: 0, alreadyHadCookies: false, sourcePartition, targetPartition };
+      }
+      if (!options?.force) {
+        const existingCookies = await targetSession.cookies.get({}).catch(() => [] as Electron.Cookie[]);
+        if (existingCookies.length > 0) {
+          seededSet.add(targetPartition);
+          if (Array.isArray(this.bookmarks) && this.bookmarks.length === 0) {
+            const bm = ChromeProfileSyncManager.getInstance().getChromeBookmarks(resolvedProfileId);
+            if (bm.length > 0) {
+              this.bookmarks = bm.map((b) => ({ id: b.url, title: b.title, url: b.url, createdAt: Date.now() }));
+            }
+          }
+          return { seededCount: 0, alreadyHadCookies: true, sourcePartition, targetPartition };
+        }
+      }
+      let sourceSession = options?.sourceSessionOverride;
+      if (!sourceSession) {
+        const userDataDir = typeof app?.getPath === 'function' ? app.getPath('userData') : '';
+        const sourceDir = userDataDir
+          ? path.join(userDataDir, 'Partitions', sourcePartition.replace(/^persist:/i, ''))
+          : '';
+        if (!sourceDir || !fs.existsSync(sourceDir)) {
+          seededSet.add(targetPartition);
+          return { seededCount: 0, alreadyHadCookies: false, sourcePartition, targetPartition };
+        }
+        sourceSession = typeof session?.fromPartition === 'function' ? session.fromPartition(sourcePartition) : undefined;
+      }
+      if (!sourceSession?.cookies?.get) {
+        seededSet.add(targetPartition);
+        return { seededCount: 0, alreadyHadCookies: false, sourcePartition, targetPartition };
+      }
+      const sourceCookies = await sourceSession.cookies.get({}).catch(() => [] as Electron.Cookie[]);
+      let seededCount = 0;
+      for (const cookie of sourceCookies) {
+        const details = extensionCookieImportSetDetails(
+          {
+            name: cookie.name,
+            value: cookie.value,
+            domain: cookie.domain,
+            path: cookie.path,
+            secure: cookie.secure,
+            httpOnly: cookie.httpOnly,
+            sameSite: cookie.sameSite,
+            expirationDate: cookie.expirationDate,
+          },
+          { persistSessionCookies: false },
+        );
+        if (!details) continue;
+        try {
+          await targetSession.cookies.set(details);
+          seededCount += 1;
+        } catch {}
+      }
+      if (seededCount > 0) {
+        await targetSession.cookies.flushStore?.().catch(() => {});
+      }
+      if (Array.isArray(this.bookmarks) && this.bookmarks.length === 0) {
+        const bm = ChromeProfileSyncManager.getInstance().getChromeBookmarks(resolvedProfileId);
+        if (bm.length > 0) {
+          this.bookmarks = bm.map((b) => ({ id: b.url, title: b.title, url: b.url, createdAt: Date.now() }));
+        }
+      }
+      seededSet.add(targetPartition);
+      return { seededCount, alreadyHadCookies: false, sourcePartition, targetPartition };
+    })();
+
+    if (!options?.force) {
+      inFlightMap.set(targetPartition, run);
+      void run.finally(() => {
+        if (inFlightMap.get(targetPartition) === run) {
+          inFlightMap.delete(targetPartition);
+        }
+      });
+    }
+    return run;
+  }
+
+  /**
+   * Switches the active Chrome profile inside "For Me" only: keeps global activeProfileId
+   * untouched, imports bookmarks read-only, seeds cookies one-way into `persist:for-me-owner*`,
+   * and re-homes open For Me tabs onto the target personal partition without touching other projects.
+   */
+  public async switchPersonalOwnerProfile(
+    profileId: string,
+    options?: {
+      syncFromChrome?: boolean;
+      sourceSessionOverride?: Electron.Session;
+      targetSessionOverride?: Electron.Session;
+    },
+  ): Promise<{
+    success: boolean;
+    cookiesCount: number;
+    bookmarksCount: number;
+    hasLiveCookies: boolean;
+    message: string;
+  }> {
+    if (!this.isPersonalOwnerHost()) {
+      return { success: false, cookiesCount: 0, bookmarksCount: 0, hasLiveCookies: false, message: 'NOT_PERSONAL_OWNER_HOST' };
+    }
+    const resolvedProfileId = (typeof profileId === 'string' ? profileId.trim() : '') || 'Default';
+    this.setPersonalActiveProfileId(resolvedProfileId);
+    const targetPartition = this.getPersonalOwnerPartition(resolvedProfileId);
+    try { configureBrowserSessionPartition(targetPartition, 'clean'); } catch {}
+    const targetSession = options?.targetSessionOverride ?? (typeof session?.fromPartition === 'function' ? session.fromPartition(targetPartition) : undefined);
+
+    const seeded = await this.seedPersonalOwnerCookiesFromProfile(resolvedProfileId, {
+      force: true,
+      sourceSessionOverride: options?.sourceSessionOverride,
+      targetSessionOverride: targetSession,
+    });
+
+    const manager = ChromeProfileSyncManager.getInstance();
+    let syncRes: { success: boolean; cookiesCount: number; bookmarksCount: number; hasLiveCookies?: boolean; message?: string } | null = null;
+    if (options?.syncFromChrome !== false) {
+      syncRes = await manager.syncProfile(resolvedProfileId, targetSession, {
+        allowPersonalOwnerTarget: true,
+        preserveGlobalActiveProfile: true,
+      });
+    }
+
+    const bm = manager.getChromeBookmarks(resolvedProfileId);
+    if (bm && bm.length > 0) {
+      this.bookmarks = bm.map((b) => ({ id: b.url, title: b.title, url: b.url, createdAt: Date.now() }));
+    }
+
+    // Re-home open For Me tabs onto the new profile partition while keeping URL, order, and active tab.
+    if (Array.isArray(this.tabOrder) && this.tabs) {
+      const snapshots: Array<{
+        oldId: string;
+        url: string;
+        title: string;
+        pinned?: boolean;
+        userAgentMode?: BrowserSessionUserAgentMode;
+        devicePresetId?: string;
+        zoomFactor?: number;
+        isActive: boolean;
+      }> = [];
+      let needsRecreate = false;
+      for (const tabId of [...this.tabOrder]) {
+        const rec = this.tabs.get(tabId);
+        if (!rec || rec.state.ephemeral === true || rec.state.popupOf) continue;
+        if (rec.state.partition !== targetPartition) needsRecreate = true;
+        snapshots.push({
+          oldId: tabId,
+          url: rec.state.url || 'about:blank',
+          title: rec.state.title || 'New Tab',
+          pinned: rec.state.pinned,
+          userAgentMode: rec.state.userAgentMode,
+          devicePresetId: rec.state.devicePresetId,
+          zoomFactor: rec.state.zoomFactor,
+          isActive: this.activeTabId === tabId,
+        });
+      }
+
+      if (needsRecreate && snapshots.length > 0 && typeof this.createTab === 'function') {
+        let nextActiveId = '';
+        for (const snap of snapshots) {
+          const newId = this.createTab(snap.url || 'about:blank', false, {
+            partition: targetPartition,
+            userAgentMode: snap.userAgentMode,
+            devicePresetId: snap.devicePresetId,
+          });
+          if (!newId) continue;
+          const nextRec = this.tabs.get(newId);
+          if (nextRec) {
+            if (snap.pinned) nextRec.state.pinned = true;
+            if (typeof snap.zoomFactor === 'number') nextRec.state.zoomFactor = snap.zoomFactor;
+            if (snap.title && isBlankTabUrl(snap.url || 'about:blank')) nextRec.state.title = snap.title;
+          }
+          if (snap.isActive) nextActiveId = newId;
+        }
+        if (nextActiveId && typeof this.switchTab === 'function') {
+          this.switchTab(nextActiveId, { plane: 'user' });
+        }
+        if (typeof this.closeTab === 'function') {
+          for (const snap of snapshots) {
+            this.closeTab(snap.oldId, 'personal-profile-switch');
+          }
+        }
+      } else if (seeded.seededCount > 0 || (syncRes?.cookiesCount ?? 0) > 0) {
+        const activeRec = this.activeTabId ? this.tabs.get(this.activeTabId) : undefined;
+        if (activeRec && !isBlankTabUrl(activeRec.state.url) && !activeRec.view?.webContents?.isDestroyed?.()) {
+          try { activeRec.view?.webContents?.reload?.(); } catch {}
+        }
+      }
+    }
+
+    let totalTargetCookies = 0;
+    try {
+      const liveCookies = targetSession?.cookies?.get ? await targetSession.cookies.get({}) : [];
+      totalTargetCookies = liveCookies.length;
+    } catch {}
+    const cookiesCount = Math.max(syncRes?.cookiesCount || 0, seeded.seededCount, totalTargetCookies);
+    const hasLiveCookies = cookiesCount > 0;
+    const bookmarksCount = bm.length || syncRes?.bookmarksCount || 0;
+
+    try { this.updateLayout?.(); } catch {}
+    try { this.broadcastState?.(true); } catch {}
+    try { this.schedulePersist?.(); } catch {}
+
+    const parts: string[] = [`Đã nạp Profile '${resolvedProfileId}' riêng cho For Me (1 chiều, vẫn khoá Agent).`];
+    if (seeded.seededCount > 0) {
+      parts.push(`Đã chép ${seeded.seededCount} cookies từ AntiFan Profile.`);
+    }
+    if (syncRes?.message && !hasLiveCookies) {
+      parts.push(syncRes.message);
+    }
+
+    return {
+      success: syncRes ? syncRes.success !== false : true,
+      cookiesCount,
+      bookmarksCount,
+      hasLiveCookies,
+      message: parts.join(' '),
+    };
+  }
+
   public isPersonalOwnerTab(tabId: string): boolean {
     if (this.isPersonalOwnerHost()) return true;
     const tab = this.tabs?.get(tabId);
@@ -2714,8 +3033,8 @@ export class NativeTabHost extends EventEmitter {
         bookmarks: host.bookmarks,
         isBookmarkBarVisible: host.isBookmarkBarVisible,
         devicePresets: DEVICE_PRESETS,
-        activeChromeProfile: ChromeProfileSyncManager.getInstance().getActiveProfile(),
-        chromeProfiles: ChromeProfileSyncManager.getInstance().getAvailableProfiles(),
+        activeChromeProfile: host.getEffectiveActiveChromeProfile(),
+        chromeProfiles: host.getEffectiveChromeProfiles(),
         themeQa: host.getThemeQaState(host.activeTabId),
         phoneStatus: host.cachedPhoneStatus,
         projectWindow: host.projectWindowIdentity(),
@@ -3160,7 +3479,7 @@ export class NativeTabHost extends EventEmitter {
   {
     channel: TOOLBAR_CHANNELS.GET_CHROME_PROFILES,
     surface: 'toolbar',
-    run: ({ host }) => ChromeProfileSyncManager.getInstance().getAvailableProfiles(),
+    run: ({ host }) => host.getEffectiveChromeProfiles(),
   },
   {
     channel: TOOLBAR_CHANNELS.SYNC_CHROME_PROFILE,
@@ -3170,19 +3489,18 @@ export class NativeTabHost extends EventEmitter {
       if (!isTrustedSessionVaultSender(event)) {
         return { success: false, cookiesCount: 0, bookmarksCount: 0, hasLiveCookies: false, message: 'FORBIDDEN_SENDER' };
       }
-      // Partition unification: cookies always hydrate the shared profile
-      // partition (persist:profile-*), never a workspace capsule session, so
-      // regular tabs and imports stay on one stable cookie store per profile.
-      // Select the profile FIRST: the partition is derived from the explicit
-      // profileId, so syncing 'Profile 1' must target
-      // persist:profile-profile-1, never the previously active profile and
-      // never the tab the user happens to have focused.
       const manager = ChromeProfileSyncManager.getInstance();
-      // Validate BEFORE mutating global state or deriving a partition: a
+      // Validate BEFORE mutating state or deriving a partition: a
       // missing profile must leave activeProfileId and partitions untouched.
       if (!manager.hasProfile(profileId)) {
         return { success: false, cookiesCount: 0, bookmarksCount: 0, hasLiveCookies: false, message: `Profile '${profileId}' not found.` };
       }
+      if (host.isPersonalOwnerHost()) {
+        return await host.switchPersonalOwnerProfile(profileId, { syncFromChrome: true });
+      }
+      // Partition unification: cookies always hydrate the shared profile
+      // partition (persist:profile-*), never a workspace capsule session, so
+      // regular tabs and imports stay on one stable cookie store per profile.
       manager.activeProfileId = profileId;
       const targetSession = host.resolveTargetProfileSession(profileId);
       const res = await manager.syncProfile(profileId, targetSession);
@@ -9288,7 +9606,9 @@ export class NativeTabHost extends EventEmitter {
     }
     const isPersonalHost = this.isPersonalOwnerHost();
     let defaultPartition: string;
-    if (cookieJar !== undefined) {
+    if (isPersonalHost) {
+      defaultPartition = options?.partition?.trim() || this.getPersonalOwnerPartition();
+    } else if (cookieJar !== undefined) {
       // Wins over `isolateSession` and the internal `partition` option: a named jar is an
       // explicit request for exactly this jar, and its prefix can never be a profile or capsule one.
       defaultPartition = deriveCookieJarPartition(cookieJar, userAgentMode);
@@ -9309,6 +9629,9 @@ export class NativeTabHost extends EventEmitter {
     const partition = partitionResolution.partition;
     // A popup lives in its opener's already configured session, never a partition of its own.
     if (!popup) configureBrowserSessionPartition(partition, userAgentMode);
+    const personalSeedPromise = isPersonalHost && !popup
+      ? this.seedPersonalOwnerCookiesFromProfile(this.getPersonalActiveProfileId()).catch(() => undefined)
+      : null;
     const view = popup?.view ?? new WebContentsView({
       webPreferences: getSecureWebPreferences(partition),
     });
@@ -9435,22 +9758,30 @@ export class NativeTabHost extends EventEmitter {
         this.applyCdpTouchEmulation(wc, Boolean(effectivePreset.mobile));
         this.applyCdpDeviceEmulationState(wc, effectivePreset);
       }
-      wc.loadURL(url, initialUa ? { userAgent: initialUa } : undefined)
-        .then(() => this.clearInitialNavigationHistory(wc, state))
-        .catch((err: unknown) => {
-          if (err && typeof err === 'object' && ('code' in err || 'errno' in err)) {
-            const code = 'code' in err ? String(err.code) : '';
-            const errno = 'errno' in err ? Number(err.errno) : 0;
-            if (code === 'ERR_ABORTED' || errno === -3 || code === 'ERR_FAILED' || errno === -2) {
-              state.isLoading = false;
-              this.broadcastState();
-              return;
+      const startInitialLoad = (): void => {
+        if (this.isDisposed || wc.isDestroyed()) return;
+        wc.loadURL(url, initialUa ? { userAgent: initialUa } : undefined)
+          .then(() => this.clearInitialNavigationHistory(wc, state))
+          .catch((err: unknown) => {
+            if (err && typeof err === 'object' && ('code' in err || 'errno' in err)) {
+              const code = 'code' in err ? String(err.code) : '';
+              const errno = 'errno' in err ? Number(err.errno) : 0;
+              if (code === 'ERR_ABORTED' || errno === -3 || code === 'ERR_FAILED' || errno === -2) {
+                state.isLoading = false;
+                this.broadcastState();
+                return;
+              }
             }
-          }
-          console.warn(`[native-tab-host] Failed to load initial url ${url} on tab ${id}:`, err);
-          state.isLoading = false;
-          this.broadcastState();
-        });
+            console.warn(`[native-tab-host] Failed to load initial url ${url} on tab ${id}:`, err);
+            state.isLoading = false;
+            this.broadcastState();
+          });
+      };
+      if (personalSeedPromise) {
+        void personalSeedPromise.finally(startInitialLoad);
+      } else {
+        startInitialLoad();
+      }
     } else if (options?.plane !== undefined) {
       // An automation caller drives its blank tab over CDP at once, and a WebContents that
       // never navigated has no renderer: Runtime.evaluate on it waits out its whole bound
@@ -16409,6 +16740,9 @@ export class NativeTabHost extends EventEmitter {
     if (typeof data.popoutSessionId === 'string') record.popoutSessionId = data.popoutSessionId;
     if (data.terminalTabLayout === 'horizontal' || data.terminalTabLayout === 'sidebar') record.terminalTabLayout = data.terminalTabLayout;
     if (typeof data.terminalSidebarWidth === 'number') record.terminalSidebarWidth = data.terminalSidebarWidth;
+    if (typeof data.personalActiveProfileId === 'string' && data.personalActiveProfileId.trim()) {
+      record.personalActiveProfileId = data.personalActiveProfileId.trim();
+    }
     return record;
   }
 
@@ -16422,6 +16756,7 @@ export class NativeTabHost extends EventEmitter {
     delete shared.isTerminalPopoutOpen;
     delete shared.wasSidebarOpenBeforePopout;
     delete shared.popoutSessionId;
+    delete shared.personalActiveProfileId;
     // Layout and width are this window's own: they live in its owner record. The legacy
     // top-level copies are dropped so the last window to save can no longer impose them.
     delete shared.terminalTabLayout;
@@ -16446,6 +16781,11 @@ export class NativeTabHost extends EventEmitter {
     // existing document. A window's boot-time copy therefore never clobbers a sibling's
     // newer value, and no window needs to be the "owner" of a preference it can edit.
     const changed = this.changedSharedDocumentPrefs(data);
+    if (this.isPersonalOwnerHost()) {
+      // For Me keeps its own personalActiveProfileId and never overwrites shared global profile/bookmarks.
+      changed.delete('activeChromeProfileId');
+      changed.delete('bookmarks');
+    }
     const shared = this.sharedPrefsFromPersistData(data);
     if (this.shell?.owner?.kind === 'project') {
       // A project window also owns no terminal pref: those are the Terminal Manager's, and
@@ -17050,6 +17390,7 @@ export class NativeTabHost extends EventEmitter {
       activeTabId: persistedActiveTabId,
       tabs: tabList,
       ...this.sharedDocumentPrefValues(),
+      ...(this.isPersonalOwnerHost() ? { personalActiveProfileId: this.getPersonalActiveProfileId() } : {}),
       terminalTabLayout: this.terminalTabLayout,
       terminalSidebarWidth: this.terminalSidebarWidth,
       terminalCollapsedCategories: this.terminalCollapsedCategories,
@@ -17253,6 +17594,9 @@ export class NativeTabHost extends EventEmitter {
           projectOrder: document.terminalProjectOrder,
         });
         const record = document.owners[this.windowOwnerKey()];
+        if (this.isPersonalOwnerHost() && typeof record?.personalActiveProfileId === 'string' && record.personalActiveProfileId.trim()) {
+          this.personalActiveProfileId = record.personalActiveProfileId.trim();
+        }
         // The Terminal Manager has no page area: tabs persisted under it from before it
         // became terminals-only are not resurrected into a window that cannot show them.
         if (record && Array.isArray(record.tabs) && record.tabs.length > 0 && !this.isTerminalOnlyWindow()) {
@@ -17572,8 +17916,8 @@ export class NativeTabHost extends EventEmitter {
       bookmarks: this.bookmarks,
       isBookmarkBarVisible: this.isBookmarkBarVisible,
       devicePresets: DEVICE_PRESETS,
-      activeChromeProfile: ChromeProfileSyncManager.getInstance().getActiveProfile(),
-      chromeProfiles: ChromeProfileSyncManager.getInstance().getAvailableProfiles(),
+      activeChromeProfile: this.getEffectiveActiveChromeProfile(),
+      chromeProfiles: this.getEffectiveChromeProfiles(),
       themeQa: this.getThemeQaState(this.activeTabId),
       phoneStatus: this.cachedPhoneStatus,
       projectWindow: this.projectWindowIdentity(),

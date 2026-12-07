@@ -5816,7 +5816,7 @@ export class BrowserControlPort {
     }
     if (
       isPersonalOwnerPartitionName(options.cookieJar) ||
-      (typeof options.cookieJar === 'string' && /^(?:for-me-owner|for-me)$/i.test(options.cookieJar.trim()))
+      (typeof options.cookieJar === 'string' && /^(?:for-me-owner(?:-[a-z0-9_-]+)?|for-me)$/i.test(options.cookieJar.trim()))
     ) {
       throw createForMeLockedError('Partition "persist:for-me-owner" is reserved exclusively for personal project "For Me".');
     }

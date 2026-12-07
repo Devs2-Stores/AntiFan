@@ -28,8 +28,17 @@ export const PERSONAL_OWNER_WORKSPACE_ID = 'workspace-00000000-0000-4000-8000-00
 export const PERSONAL_OWNER_CAPSULE_ID = 'capsule-00000000-0000-4000-8000-000000000002';
 export const PERSONAL_OWNER_PROJECT_NAME = 'For Me';
 export const PERSONAL_OWNER_PARTITION = 'persist:for-me-owner';
+export const PERSONAL_OWNER_PARTITION_RE = /^(?:persist:)?for-me-owner(?:-[a-z0-9_-]+)?$/i;
 export const PERSONAL_OWNER_LOCK_CODE = 'FOR_ME_LOCKED';
 export const PERSONAL_OWNER_DIR_ENV = 'ANTIFAN_FOR_ME_DIR';
+
+export function derivePersonalOwnerProfilePartition(profileId?: string | null): string {
+  const raw = typeof profileId === 'string' ? profileId.trim() : '';
+  if (!raw || raw.toLowerCase() === 'default') return PERSONAL_OWNER_PARTITION;
+  const safeKey = raw.toLowerCase().replace(/[^a-z0-9_-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
+  if (!safeKey || safeKey === 'default') return PERSONAL_OWNER_PARTITION;
+  return `${PERSONAL_OWNER_PARTITION}-${safeKey}`;
+}
 
 export function isPersonalOwnerProjectId(projectId?: string | null): boolean {
   return typeof projectId === 'string' && projectId.trim() === PERSONAL_OWNER_PROJECT_ID;

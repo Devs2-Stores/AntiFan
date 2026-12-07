@@ -22,6 +22,7 @@ fs.mkdirSync(process.env.ANTIFAN_USER_DATA, { recursive: true });
 fs.mkdirSync(process.env.ANTIFAN_CONFIG_DIR, { recursive: true });
 
 import { NativeTabHost } from '../../src/main/browser/native-tab-host';
+import { ChromeProfileSyncManager } from '../../src/main/browser/chrome-profile-sync';
 import { ProjectWindowManager } from '../../src/main/browser/project-window-manager';
 import { ownerKey, type ProjectWindowShell, type ShellDockRect, type WindowOwner } from '../../src/main/browser/project-window-shell';
 import { ControlPlaneRuntime } from '../../src/main/control-plane/control-plane-runtime';
@@ -741,5 +742,247 @@ describe('For Me isolated Chromium shell, titlebar sync, and non-interference wi
 
     lock.revokeAllGrants();
     lock.dispose();
+  });
+
+  it('5. seeds cookies one-way into persist:for-me-owner* and isolates For Me profile switches from global profile & saved tabs', async () => {
+    const syncManager = ChromeProfileSyncManager.getInstance();
+    const prevChromePath = (syncManager as unknown as { chromeUserDataPath: string }).chromeUserDataPath;
+    const prevActiveProfileId = syncManager.activeProfileId;
+    const prevHydrate = (syncManager as unknown as { hydrateCookiesViaOwnedChrome: unknown }).hydrateCookiesViaOwnedChrome;
+    const fakeChromeRoot = fs.mkdtempSync(path.join(pinnedRoot, 'chrome-oneway-'));
+    fs.mkdirSync(path.join(fakeChromeRoot, 'Default'), { recursive: true });
+    fs.mkdirSync(path.join(fakeChromeRoot, 'Profile 2'), { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeChromeRoot, 'Local State'),
+      JSON.stringify({
+        profile: {
+          info_cache: {
+            Default: { name: 'Personal' },
+            'Profile 2': { name: 'Work F1GENZ' },
+          },
+        },
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(fakeChromeRoot, 'Profile 2', 'Bookmarks'),
+      JSON.stringify({
+        roots: {
+          bookmark_bar: {
+            children: [{ type: 'url', name: 'Owner Portal', url: 'https://owner.portal.example/' }],
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    const makeMemoryCookieSession = (storageSubDir: string, initialCookies: Electron.Cookie[]) => {
+      const store = new Map<string, Electron.Cookie>();
+      for (const c of initialCookies) store.set(`${c.domain}|${c.name}|${c.path}`, { ...c });
+      return {
+        getStoragePath: () => path.join(pinnedRoot, 'Profile', 'Partitions', storageSubDir),
+        cookies: {
+          get: async (_filter?: Electron.CookiesGetFilter) => Array.from(store.values()),
+          set: async (details: Electron.CookiesSetDetails) => {
+            const parsedUrl = new URL(details.url);
+            const domain = details.domain || parsedUrl.hostname;
+            store.set(`${domain}|${details.name}|${details.path || '/'}`, {
+              name: details.name || '',
+              value: details.value || '',
+              domain,
+              hostOnly: !details.domain,
+              path: details.path || '/',
+              secure: Boolean(details.secure),
+              httpOnly: Boolean(details.httpOnly),
+              sameSite: (details.sameSite as Electron.Cookie['sameSite']) || 'unspecified',
+              session: typeof details.expirationDate !== 'number',
+              expirationDate: details.expirationDate,
+            });
+          },
+          flushStore: async () => {},
+        },
+        _store: store,
+      };
+    };
+
+    const sourceProfile2Session = makeMemoryCookieSession('profile-profile-2', [
+      {
+        name: 'SID',
+        value: 'shared-auth-cookie',
+        domain: '.example.com',
+        hostOnly: false,
+        path: '/',
+        secure: true,
+        httpOnly: true,
+        sameSite: 'lax',
+        session: false,
+        expirationDate: Math.floor(Date.now() / 1000) + 3600,
+      },
+    ]);
+    const targetForMeProfile2Session = makeMemoryCookieSession('for-me-owner-profile-2', []);
+
+    try {
+      (syncManager as unknown as { chromeUserDataPath: string }).chromeUserDataPath = fakeChromeRoot;
+      syncManager.activeProfileId = 'Default';
+      syncManager.invalidateCache();
+      (syncManager as unknown as { hydrateCookiesViaOwnedChrome: () => Promise<{ count: number; message: string }> }).hydrateCookiesViaOwnedChrome =
+        async () => ({ count: 0, message: '' });
+
+      const host = Object.create(NativeTabHost.prototype) as NativeTabHost & Record<string, unknown>;
+      const liveTabs = new Map<string, {
+        view: { webContents: { isDestroyed: () => boolean; reload: () => void } };
+        state: AntiFanTab;
+        focusedPane: 'desktop';
+        lastActiveAt: number;
+        projectId?: string;
+      }>();
+      const tabOrder: string[] = [];
+      let nextTabSeq = 1;
+      let activeTabId = 'tab-fm-init-1';
+      liveTabs.set(activeTabId, {
+        view: { webContents: { isDestroyed: () => false, reload: () => {} } },
+        state: {
+          id: activeTabId,
+          url: 'https://mail.owner.example/inbox',
+          title: 'Owner Mail',
+          isLoading: false,
+          canGoBack: false,
+          canGoForward: false,
+          zoomFactor: 1,
+          devicePresetId: 'responsive',
+          crashed: false,
+          pinned: true,
+          partition: PERSONAL_OWNER_PARTITION,
+        } as AntiFanTab,
+        focusedPane: 'desktop',
+        lastActiveAt: Date.now(),
+        projectId: PERSONAL_OWNER_PROJECT_ID,
+      });
+      tabOrder.push(activeTabId);
+
+      Object.assign(host, {
+        shell: { owner: { kind: 'project', projectId: PERSONAL_OWNER_PROJECT_ID } },
+        tabs: liveTabs,
+        tabOrder,
+        get activeTabId() { return activeTabId; },
+        set activeTabId(val: string) { activeTabId = val; },
+        bookmarks: [{ id: 'https://alpha.existing.example/', title: 'Alpha Global', url: 'https://alpha.existing.example/', createdAt: 1 }],
+        mutedSites: new Set<string>(),
+        idleTabDiscardMinutes: 30,
+        isDisposed: false,
+        terminalTabLayout: 'horizontal',
+        terminalSidebarWidth: 240,
+        terminalCollapsedCategories: [],
+        terminalCategories: [],
+        terminalCategoryColors: {},
+        terminalStarredCategories: [],
+        terminalProjectOrder: [],
+        touchedSharedTerminalPrefs: new Set<string>(),
+        updateLayout: () => {},
+        broadcastState: () => {},
+        schedulePersist: () => {},
+        switchTab: (tid: string) => {
+          activeTabId = tid;
+          return true;
+        },
+        closeTab: (tid: string) => {
+          liveTabs.delete(tid);
+          const idx = tabOrder.indexOf(tid);
+          if (idx >= 0) tabOrder.splice(idx, 1);
+          return true;
+        },
+        createTab: (url: string, _activate?: boolean, opts?: { partition?: string; userAgentMode?: string; devicePresetId?: string }) => {
+          const newId = `tab-fm-recreated-${nextTabSeq++}`;
+          const partRes = resolveEffectiveTabPartition({
+            isPersonalOwnerHost: true,
+            requestedPartition: opts?.partition,
+            defaultPartition: host.getPersonalOwnerPartition(),
+          });
+          liveTabs.set(newId, {
+            view: { webContents: { isDestroyed: () => false, reload: () => {} } },
+            state: {
+              id: newId,
+              url,
+              title: 'New Tab',
+              isLoading: false,
+              canGoBack: false,
+              canGoForward: false,
+              zoomFactor: 1,
+              devicePresetId: opts?.devicePresetId || 'responsive',
+              crashed: false,
+              partition: partRes.partition,
+            } as AntiFanTab,
+            focusedPane: 'desktop',
+            lastActiveAt: Date.now(),
+            projectId: PERSONAL_OWNER_PROJECT_ID,
+          });
+          tabOrder.push(newId);
+          return newId;
+        },
+      });
+
+      const switchRes = await host.switchPersonalOwnerProfile('Profile 2', {
+        syncFromChrome: true,
+        sourceSessionOverride: sourceProfile2Session as unknown as Electron.Session,
+        targetSessionOverride: targetForMeProfile2Session as unknown as Electron.Session,
+      });
+
+      assert.equal(switchRes.success, true);
+      assert.equal(switchRes.cookiesCount, 1);
+      assert.equal(switchRes.bookmarksCount, 1);
+      assert.equal(switchRes.hasLiveCookies, true);
+      assert.equal(syncManager.activeProfileId, 'Default', 'Global activeProfileId must stay Default for other projects');
+      assert.equal(host.getPersonalActiveProfileId(), 'Profile 2');
+      assert.equal(host.getPersonalOwnerPartition(), 'persist:for-me-owner-profile-2');
+      assert.equal(host.getEffectiveActiveChromeProfile()?.id, 'Profile 2');
+      assert.equal(host.getEffectiveChromeProfiles().find((p) => p.id === 'Profile 2')?.active, true);
+      assert.equal(host.getEffectiveChromeProfiles().find((p) => p.id === 'Default')?.active, false);
+
+      assert.equal(tabOrder.length, 1);
+      const recreated = liveTabs.get(activeTabId)!;
+      assert.equal(recreated.state.url, 'https://mail.owner.example/inbox');
+      assert.equal(recreated.state.partition, 'persist:for-me-owner-profile-2');
+      assert.equal(recreated.state.pinned, true);
+
+      // Add a personal cookie directly in For Me: it must NEVER leak back to sourceProfile2Session.
+      await targetForMeProfile2Session.cookies.set({
+        url: 'https://private.bank.example/',
+        name: 'FOR_ME_ONLY',
+        value: 'owner-secret',
+        secure: true,
+        httpOnly: true,
+        sameSite: 'strict',
+      });
+      const sourceCookiesAfter = await sourceProfile2Session.cookies.get({});
+      assert.equal(sourceCookiesAfter.some((c) => c.name === 'FOR_ME_ONLY'), false);
+      assert.equal((await targetForMeProfile2Session.cookies.get({})).some((c) => c.name === 'SID'), true);
+
+      // SavedTabs document must store personalActiveProfileId only under For Me's owner record, leaving shared prefs untouched.
+      const existingDoc = {
+        version: 2,
+        activeChromeProfileId: 'Default',
+        bookmarks: [{ id: 'https://alpha.existing.example/', title: 'Alpha Global', url: 'https://alpha.existing.example/', createdAt: 1 }],
+        owners: {},
+      };
+      const buildDoc = (host as unknown as {
+        buildPersistData: () => Record<string, unknown>;
+        buildSavedTabsDocument: (existing: unknown, data: Record<string, unknown>) => Record<string, unknown>;
+      });
+      const persistData = buildDoc.buildPersistData();
+      const mergedDoc = buildDoc.buildSavedTabsDocument(existingDoc, persistData) as {
+        activeChromeProfileId?: string;
+        bookmarks?: Array<{ url: string }>;
+        owners: Record<string, { personalActiveProfileId?: string }>;
+      };
+      assert.equal(mergedDoc.activeChromeProfileId, 'Default');
+      assert.deepEqual(mergedDoc.bookmarks?.map((b) => b.url), ['https://alpha.existing.example/']);
+      assert.equal(mergedDoc.owners[`project:${PERSONAL_OWNER_PROJECT_ID}`]?.personalActiveProfileId, 'Profile 2');
+    } finally {
+      (syncManager as unknown as { hydrateCookiesViaOwnedChrome: unknown }).hydrateCookiesViaOwnedChrome = prevHydrate;
+      (syncManager as unknown as { chromeUserDataPath: string }).chromeUserDataPath = prevChromePath;
+      syncManager.activeProfileId = prevActiveProfileId;
+      syncManager.invalidateCache();
+      fs.rmSync(fakeChromeRoot, { recursive: true, force: true });
+    }
   });
 });

@@ -33,6 +33,7 @@ import {
   PERSONAL_OWNER_PENDING_TTL_MS,
   PersonalOwnerLockService,
   describeClosedTabAcrossHosts,
+  derivePersonalOwnerProfilePartition,
   enforceAgentCapabilityAccess,
   formatPersonalOwnerApprovalAction,
   isPersonalOwnerPath,
@@ -230,8 +231,15 @@ describe('AntiFan "For Me" personal owner lock (Pha 1)', () => {
     }
   });
 
-  it('2. isolates persist:for-me-owner partition and excludes it from all cookie vault/sync/cleaner flows', async () => {
+  it('2. isolates persist:for-me-owner* partitions and excludes them from vault/external sync/cleaner flows', async () => {
+    assert.equal(derivePersonalOwnerProfilePartition(undefined), PERSONAL_OWNER_PARTITION);
+    assert.equal(derivePersonalOwnerProfilePartition('Default'), PERSONAL_OWNER_PARTITION);
+    assert.equal(derivePersonalOwnerProfilePartition('Profile 2'), 'persist:for-me-owner-profile-2');
+    assert.equal(derivePersonalOwnerProfilePartition('../Weird Name'), 'persist:for-me-owner-weird-name');
+
     assert.equal(isPersonalOwnerPartition(PERSONAL_OWNER_PARTITION), true);
+    assert.equal(isPersonalOwnerPartition('persist:for-me-owner-profile-2'), true);
+    assert.equal(isPersonalOwnerPartition('for-me-owner-profile-2'), true);
     assert.equal(isPersonalOwnerPartition('persist:profile-profile-2'), false);
 
     assert.deepEqual(
@@ -243,6 +251,17 @@ describe('AntiFan "For Me" personal owner lock (Pha 1)', () => {
       }),
       {
         partition: PERSONAL_OWNER_PARTITION,
+        forcedPersonalOwner: true,
+      },
+    );
+    assert.deepEqual(
+      resolveEffectiveTabPartition({
+        isPersonalOwnerHost: true,
+        requestedPartition: 'persist:profile-profile-2',
+        defaultPartition: 'persist:for-me-owner-profile-2',
+      }),
+      {
+        partition: 'persist:for-me-owner-profile-2',
         forcedPersonalOwner: true,
       },
     );
@@ -259,7 +278,16 @@ describe('AntiFan "For Me" personal owner lock (Pha 1)', () => {
       () =>
         resolveEffectiveTabPartition({
           isPersonalOwnerHost: false,
-          cookieJar: 'for-me-owner',
+          requestedPartition: 'persist:for-me-owner-profile-2',
+          defaultPartition: 'persist:profile-profile-2',
+        }),
+      (err: unknown) => err instanceof CapabilityError && err.details?.code === PERSONAL_OWNER_LOCK_CODE,
+    );
+    assert.throws(
+      () =>
+        resolveEffectiveTabPartition({
+          isPersonalOwnerHost: false,
+          cookieJar: 'for-me-owner-profile-2',
           defaultPartition: 'persist:profile-profile-2',
         }),
       (err: unknown) => err instanceof CapabilityError && err.details?.code === PERSONAL_OWNER_LOCK_CODE,
@@ -269,31 +297,74 @@ describe('AntiFan "For Me" personal owner lock (Pha 1)', () => {
       getStoragePath: () => path.join(tempRoot, 'Electron', 'Partitions', 'for-me-owner'),
       cookies: { get: async () => [{ name: 'SID', value: 'personal-secret' }], set: async () => {} },
     } as unknown as Electron.Session;
+    const fakePersonalProfile2Session = {
+      getStoragePath: () => path.join(tempRoot, 'Electron', 'Partitions', 'for-me-owner-profile-2'),
+      cookies: { get: async () => [], set: async () => {} },
+    } as unknown as Electron.Session;
     assert.equal(isPersonalOwnerSession(fakePersonalSession), true);
+    assert.equal(isPersonalOwnerSession(fakePersonalProfile2Session), true);
 
     const vaultExport = await LocalSessionVault.getInstance().exportVaultToFile(
-      fakePersonalSession,
+      fakePersonalProfile2Session,
       path.join(tempRoot, 'vault.enc'),
     );
     assert.equal(vaultExport.success, false);
     assert.match(vaultExport.error ?? '', /FOR_ME_LOCKED|for-me-owner|For Me/i);
 
-    const syncRes = await ChromeProfileSyncManager.getInstance().syncProfile('Default', fakePersonalSession);
-    assert.equal(syncRes.success, false);
-    assert.match(syncRes.message, /FOR_ME_LOCKED|for-me-owner|For Me/i);
+    const syncManager = ChromeProfileSyncManager.getInstance();
+    const prevActiveProfileId = syncManager.activeProfileId;
+    const prevChromePath = (syncManager as unknown as { chromeUserDataPath: string }).chromeUserDataPath;
+    const fakeChromeRoot = path.join(tempRoot, 'fake-chrome-for-me');
+    fs.mkdirSync(path.join(fakeChromeRoot, 'Default'), { recursive: true });
+    fs.mkdirSync(path.join(fakeChromeRoot, 'Profile 2'), { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeChromeRoot, 'Profile 2', 'Bookmarks'),
+      JSON.stringify({ roots: { bookmark_bar: { children: [{ type: 'url', name: 'Private', url: 'https://private.example/' }] } } }),
+      'utf8',
+    );
+    (syncManager as unknown as { chromeUserDataPath: string }).chromeUserDataPath = fakeChromeRoot;
+    syncManager.activeProfileId = 'Default';
+    try {
+      const blockedSyncRes = await syncManager.syncProfile('Profile 2', fakePersonalProfile2Session);
+      assert.equal(blockedSyncRes.success, false);
+      assert.match(blockedSyncRes.message, /FOR_ME_LOCKED|for-me-owner|For Me/i);
+      assert.equal(syncManager.activeProfileId, 'Default', 'Failed FOR_ME_LOCKED sync must never change global activeProfileId');
+
+      const origHydrate = (syncManager as unknown as { hydrateCookiesViaOwnedChrome: unknown }).hydrateCookiesViaOwnedChrome;
+      (syncManager as unknown as { hydrateCookiesViaOwnedChrome: () => Promise<{ count: number; message: string }> }).hydrateCookiesViaOwnedChrome =
+        async () => ({ count: 0, message: '' });
+      try {
+        const oneWaySyncRes = await syncManager.syncProfile('Profile 2', fakePersonalProfile2Session, {
+          allowPersonalOwnerTarget: true,
+          preserveGlobalActiveProfile: true,
+        });
+        assert.equal(oneWaySyncRes.success, true);
+        assert.equal(oneWaySyncRes.bookmarksCount, 1);
+        assert.equal(syncManager.activeProfileId, 'Default', 'For Me profile sync must preserve global activeProfileId');
+      } finally {
+        (syncManager as unknown as { hydrateCookiesViaOwnedChrome: unknown }).hydrateCookiesViaOwnedChrome = origHydrate;
+      }
+    } finally {
+      syncManager.activeProfileId = prevActiveProfileId;
+      (syncManager as unknown as { chromeUserDataPath: string }).chromeUserDataPath = prevChromePath;
+    }
 
     const userData = path.join(tempRoot, 'electron-user-data');
     const cleanCfgDir = path.join(tempRoot, 'electron-config');
     const forMePartDir = path.join(userData, 'Partitions', 'for-me-owner');
+    const forMeProfile2Dir = path.join(userData, 'Partitions', 'for-me-owner-profile-2');
     const junkPartName = 'capsule-capsule-99999999-9999-4999-8999-999999999999';
     const junkPartDir = path.join(userData, 'Partitions', junkPartName);
     fs.mkdirSync(forMePartDir, { recursive: true });
+    fs.mkdirSync(forMeProfile2Dir, { recursive: true });
     fs.mkdirSync(junkPartDir, { recursive: true });
     fs.mkdirSync(cleanCfgDir, { recursive: true });
     fs.writeFileSync(path.join(forMePartDir, 'Cookies'), 'keep', 'utf8');
+    fs.writeFileSync(path.join(forMeProfile2Dir, 'Cookies'), 'keep-p2', 'utf8');
     fs.writeFileSync(path.join(junkPartDir, 'Cookies'), 'prune', 'utf8');
     const oldSec = Date.now() / 1000 - 40 * 86_400;
     fs.utimesSync(forMePartDir, oldSec, oldSec);
+    fs.utimesSync(forMeProfile2Dir, oldSec, oldSec);
     fs.utimesSync(junkPartDir, oldSec, oldSec);
 
     const cleanup = pruneDeadStores({
@@ -302,8 +373,10 @@ describe('AntiFan "For Me" personal owner lock (Pha 1)', () => {
       livePartitions: ['persist:profile-profile-2'],
     });
     assert.ok(fs.existsSync(forMePartDir), 'Partitions/for-me-owner must never be pruned');
+    assert.ok(fs.existsSync(forMeProfile2Dir), 'Partitions/for-me-owner-profile-2 must never be pruned');
     assert.ok(!fs.existsSync(junkPartDir), 'stale non-personal partition should be pruned');
     assert.equal(cleanup.deletedPartitions.includes('for-me-owner'), false);
+    assert.equal(cleanup.deletedPartitions.includes('for-me-owner-profile-2'), false);
     assert.equal(cleanup.deletedPartitions.includes(junkPartName), true);
   });
 
@@ -591,6 +664,11 @@ describe('AntiFan "For Me" personal owner lock (Pha 1)', () => {
 
     assert.equal(isPersonalOwnerPath(secretFile), true);
     assert.equal(isPersonalOwnerPath('C:\\Users\\Admin\\AppData\\Roaming\\AntiFan\\Partitions\\for-me-owner\\Cookies'), true);
+    assert.equal(isPersonalOwnerPath('C:\\Users\\Admin\\AppData\\Roaming\\AntiFan\\Partitions\\for-me-owner-profile-2\\Cookies'), true);
+    assert.equal(
+      isPersonalOwnerPath('D:\\CustomRoot\\Partitions\\for-me-owner-profile-2\\Cookies', { partitionsDir: 'D:\\CustomRoot\\Partitions' }),
+      true,
+    );
     assert.equal(isPersonalOwnerPath(pathToFileURL(secretFile).href), true);
     assert.equal(isPersonalOwnerPath(path.join(alphaDir, 'theme.liquid')), false);
 
