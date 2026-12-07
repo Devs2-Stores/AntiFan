@@ -5676,7 +5676,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
   // ─── Native Google Sheet Extraction Capability ───
   catalogue.register({
     name: 'anti.sheet.extract',
-    description: 'Directly extract row, range, or structured data from Google Sheets in <100ms via authenticated in-tab GViz protocol',
+    description: 'Fallback-only (ưu tiên dùng orca sheets/docs/drive trước). Directly extract row, range, or structured data from Google Sheets in <100ms via authenticated in-tab GViz protocol',
     risk: 'read',
     requiresBrowserTarget: true,
     policy: makeBrowserPolicy({ effect: 'read', risk: 'read', requiresBrowserTarget: true, lane: 'viewport-gate' }),
@@ -5783,7 +5783,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
   });
   catalogue.register({
     name: 'antifan_sheet_extract',
-    description: 'Alias for anti.sheet.extract',
+    description: 'Alias for anti.sheet.extract (fallback-only — ưu tiên dùng orca sheets/docs/drive trước)',
     risk: 'read',
     requiresBrowserTarget: true,
     policy: makeBrowserPolicy({ effect: 'read', risk: 'read', requiresBrowserTarget: true, lane: 'viewport-gate' }),
