@@ -130,6 +130,61 @@ describe('antifan-restart idle MCP session report', () => {
     assert.doesNotMatch(out, /quit request sent|QUIT_REQUESTED/i);
     assert.equal(fs.readFileSync(journal, 'utf8'), before);
   });
+
+  it('does not list a released attachment whose journal frames use another key order', () => {
+    const t = Date.now() - 3 * HOUR;
+    const first = `{"revisions":[{"issuedAt":${t}}],"record":{"state":"active","backendId":"mcp","id":"attachment-flip","issuedAt":${t},"expiresAt":${Date.now() + HOUR}},"formatVersion":1}`;
+    const second = `{"formatVersion":1,"record":{"id":"attachment-flip","issuedAt":${t},"backendId":"mcp","state":"revoked","expiresAt":${Date.now() + HOUR}},"revisions":[]}`;
+    const root = dataRoot('flip', [first, second]);
+    const { status, out } = run(['-ReportIdleOnly', '-DataRoot', root]);
+    assert.equal(status, 0, out);
+    assert.match(out, /: 0; kept: 0/);
+    assert.doesNotMatch(out, /RELEASE attachmentId=/);
+  });
+
+  it('answers unknown, not 0, when an attachment journal line is truncated or malformed', () => {
+    const good = attachmentFrame('attachment-ok', { issuedAt: Date.now() - 3 * HOUR, tabId: 't', boundPid: 1 });
+    for (const [name, bad] of [
+      ['trunc', good.slice(0, 40)],
+      ['noversion', '{"record":{"id":"a","state":"active"}}'],
+      ['norecord', '{"formatVersion":1}'],
+      ['nostate', '{"formatVersion":1,"record":{"id":"a"}}'],
+      ['noid', '{"formatVersion":1,"record":{"state":"active"}}'],
+    ]) {
+      const { status, out } = run(['-ReportIdleOnly', '-DataRoot', dataRoot(`bad-${name}`, [good, bad])]);
+      assert.equal(status, 0, `${name}: ${out}`);
+      assert.match(out, /idle MCP sessions: unknown \(unreadable attachment frame at line 2/, name);
+      assert.doesNotMatch(out, /RELEASE attachmentId=|: 0; kept: 0/, name);
+    }
+  });
+
+  it('keeps a session whose invocation journal has a corrupt line (activity-unreadable)', () => {
+    const t = Date.now() - 3 * HOUR;
+    const root = dataRoot('inv-corrupt', [attachmentFrame('attachment-x', { issuedAt: t, tabId: 'tab-x', boundPid: 9 })]);
+    fs.writeFileSync(path.join(root, 'control-plane-v2', 'invocations', 'attachment-x.jsonl'), '{"idempotencyKey":"a","state":"succ\n');
+    const { status, out } = run(['-ReportIdleOnly', '-DataRoot', root]);
+    assert.equal(status, 0, out);
+    assert.match(out, /: 0; kept: 1/);
+    assert.match(out, /KEEP\s+attachmentId=attachment-x .*reason=activity-unreadable/);
+  });
+
+  it('keeps a session whose attachment record has no usable issuedAt', () => {
+    const record = (issuedAt) => JSON.stringify({ formatVersion: 1, record: { id: 'attachment-n', state: 'active', backendId: 'mcp', issuedAt, expiresAt: Date.now() + HOUR }, revisions: [] });
+    for (const issuedAt of [null, 0, 'soon']) {
+      const { out } = run(['-ReportIdleOnly', '-DataRoot', dataRoot(`noissued-${issuedAt}`, [record(issuedAt)])]);
+      assert.match(out, /: 0; kept: 1/, String(issuedAt));
+      assert.match(out, /reason=activity-unreadable/, String(issuedAt));
+    }
+  });
+
+  it('does not overflow Int32 for a session idle longer than 25 days', () => {
+    const t = Date.now() - 40 * 24 * HOUR;
+    const root = dataRoot('ancient', [attachmentFrame('attachment-old', { issuedAt: t, tabId: 'tab-old', boundPid: 7 })]);
+    const { status, out } = run(['-ReportIdleOnly', '-DataRoot', root]);
+    assert.equal(status, 0, out);
+    assert.match(out, /: 1; kept: 0/);
+    assert.match(out, /RELEASE attachmentId=attachment-old .*idleMin=57600 idleSec=34560\d\d/);
+  });
 });
 
 describe('antifan-restart guard structure is unchanged', () => {
@@ -139,19 +194,22 @@ describe('antifan-restart guard structure is unchanged', () => {
     for (const code of ['BUILD_STALE', 'ENGAGE_SESSION_ACTIVE', 'MAIN_IS_ANCESTOR']) assert.ok(text.includes(code), code);
   });
 
-  it('stops processes only on the -Force path', () => {
-    const lines = text.split(/\r?\n/);
-    const stops = lines.map((l, i) => [l, i]).filter(([l]) => /\bStop-Process\b/.test(l) && !/^\s*#/.test(l));
-    assert.ok(stops.length > 0);
-    for (const [, i] of stops) {
-      const context = lines.slice(Math.max(0, i - 40), i + 1).join('\n');
-      assert.match(context, /\$Force|\$forceExit|Force/, `Stop-Process at line ${i + 1} is not under -Force`);
-    }
+  it('reaches Stop-Process only after the graceful quit failed and the -Force gate passed', () => {
+    const stops = [...text.matchAll(/^\s*Stop-Process\b.*$/gm)].filter((m) => !m[0].trim().startsWith('#'));
+    assert.equal(stops.length, 1, 'exactly one Stop-Process');
+    const stopAt = stops[0].index;
+    const gate = text.indexOf('if (-not $Force) {');
+    const sendAt = text.indexOf('$quitCmd =');
+    assert.ok(sendAt > 0 && gate > sendAt && stopAt > gate, 'quit request, then the -Force gate, then Stop-Process');
+    const gateBlock = text.slice(gate, text.indexOf('Write-Output "QUIT_TIMEOUT', gate));
+    assert.match(gateBlock, /QUIT_NOT_COMPLETED/);
+    assert.match(gateBlock, /exit 1/);
   });
 
-  it('passes the idle window only on the graceful quit request', () => {
-    assert.match(text, /\$idleQuitArg/);
-    const forceLine = text.split(/\r?\n/).find((l) => /antifan-force-quit-request/.test(l) && /\$/.test(l)) ?? '';
-    assert.doesNotMatch(forceLine, /idleQuitArg/);
+  it('sends only the graceful quit flag, with the idle window on it', () => {
+    assert.match(text, /\$quitFlag = '--antifan-quit-request'/);
+    assert.match(text, /\$quitCmd = .*\$quitFlag\$idleQuitArg"/);
+    assert.doesNotMatch(text, /--antifan-force-quit-request/);
+    assert.match(text, /\$idleQuitArg = if \(\$IdleAttachmentMinutes -gt 0\)/);
   });
 });

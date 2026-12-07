@@ -796,6 +796,9 @@ export class InvocationLedger {
    * newest one started or settled. Reads the hot partition and the live claims only.
    */
   public getAttachmentActivity(attachmentId: string): { inFlight: number; lastActivityAt: number | null } {
+    if (this.quarantinedPartitions.has(attachmentId) || this.poisonedPartitions.has(attachmentId)) {
+      throw new CapabilityError('DURABILITY_FAILED', `Invocation partition for attachment ${attachmentId} is quarantined or poisoned; its activity cannot be read.`);
+    }
     const live = new Set<string>();
     for (const [invocationId, claim] of this.inFlight) {
       if (claim.record.attachmentId === attachmentId) live.add(invocationId);

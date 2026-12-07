@@ -346,6 +346,7 @@ export class AttachmentRegistry {
             this.inFlightRpcCounts.delete(attachmentId);
             this.lastTtlWindowMs.delete(attachmentId);
             current.state = 'expired';
+            this.lastRpcActivityMs.delete(current.id);
             this.notifyDispose(current);
             return;
           }
@@ -645,6 +646,7 @@ export class AttachmentRegistry {
     this.clearSuspendedTimer(id);
     this.inFlightRpcCounts.delete(id);
     this.lastTtlWindowMs.delete(id);
+    this.lastRpcActivityMs.delete(id);
     this.lastPersistedAtMs.delete(id);
     this.invocationNonces.delete(id);
     this.connectionIndex.delete(id);
@@ -704,6 +706,7 @@ export class AttachmentRegistry {
     this.suspendedAtMs.clear();
     this.inFlightRpcCounts.clear();
     this.lastTtlWindowMs.clear();
+    this.lastRpcActivityMs.clear();
     this.records.clear();
     this.revisions.clear();
     this.activeRevisionByAttachment.clear();
@@ -1109,6 +1112,7 @@ export class AttachmentRegistry {
       this.inFlightRpcCounts.delete(attachmentId);
       this.lastTtlWindowMs.delete(attachmentId);
       record.state = 'expired';
+      this.lastRpcActivityMs.delete(record.id);
       if (!options?.allowExpired) {
         throw new CapabilityError('AUTHENTICATION_DENIED', `Attachment ${record.id} has expired`);
       }
@@ -1242,6 +1246,7 @@ export class AttachmentRegistry {
       this.clearSuspendedTimer(record.id);
       this.lastTtlWindowMs.delete(record.id);
       record.state = 'expired';
+      this.lastRpcActivityMs.delete(record.id);
       this.notifyDispose(record);
       throw new CapabilityError('ATTACHMENT_STALE', `Attachment ${record.id} has expired`);
     }
@@ -1398,6 +1403,7 @@ export class AttachmentRegistry {
       this.clearSuspendedTimer(record.id);
       this.lastTtlWindowMs.delete(record.id);
       record.state = 'expired';
+      this.lastRpcActivityMs.delete(record.id);
       throw new CapabilityError('ATTACHMENT_STALE', `Attachment ${record.id} has expired`);
     }
 
@@ -1760,6 +1766,7 @@ export class AttachmentRegistry {
         this.inFlightRpcCounts.delete(attachmentId);
         this.lastTtlWindowMs.delete(attachmentId);
         record.state = 'expired';
+        this.lastRpcActivityMs.delete(attachmentId);
         throw new CapabilityError('ATTACHMENT_STALE', `Attachment ${record.id} has expired`);
       }
       if (record.state === 'suspended') {
@@ -1996,6 +2003,7 @@ export class AttachmentRegistry {
     this.suspendedAtMs.clear();
     this.inFlightRpcCounts.clear();
     this.lastTtlWindowMs.clear();
+    this.lastRpcActivityMs.clear();
   }
 
   /**
@@ -2297,6 +2305,10 @@ export class AttachmentRegistry {
           continue;
         }
         const lastActivityAt = this.latestAttachmentActivityMs(record, activity.lastActivityAt);
+        if (!Number.isFinite(lastActivityAt)) {
+          retained.push({ ...identity, reason: 'activity-unreadable', idleForMs: 0 });
+          continue;
+        }
         const idleForMs = Math.max(0, now - lastActivityAt);
         if (activity.inFlight > 0 || (this.inFlightRpcCounts.get(record.id) ?? 0) > 0) {
           retained.push({ ...identity, reason: 'in-flight', idleForMs });
@@ -2315,16 +2327,16 @@ export class AttachmentRegistry {
 
   /** Newest of issue time, authority revision time, ledger activity and dispatch stamp. */
   private latestAttachmentActivityMs(record: ExecutionAttachmentRecord, ledgerLastAt: number | null): number {
-    let latest = record.issuedAt;
+    let latest = Number.isFinite(record.issuedAt) ? record.issuedAt : Number.NEGATIVE_INFINITY;
     const handles = [record.authorityRevision, this.activeRevisionByAttachment.get(record.id)];
     for (const handle of handles) {
       const issuedAt = handle ? this.revisions.get(handle)?.issuedAt : undefined;
-      if (typeof issuedAt === 'number' && issuedAt > latest) latest = issuedAt;
+      if (typeof issuedAt === 'number' && Number.isFinite(issuedAt) && issuedAt > latest) latest = issuedAt;
     }
     const dispatchAt = this.lastRpcActivityMs.get(record.id);
-    if (typeof dispatchAt === 'number' && dispatchAt > latest) latest = dispatchAt;
-    if (typeof ledgerLastAt === 'number' && ledgerLastAt > latest) latest = ledgerLastAt;
-    return latest;
+    if (typeof dispatchAt === 'number' && Number.isFinite(dispatchAt) && dispatchAt > latest) latest = dispatchAt;
+    if (typeof ledgerLastAt === 'number' && Number.isFinite(ledgerLastAt) && ledgerLastAt > latest) latest = ledgerLastAt;
+    return Number.isFinite(latest) ? latest : Number.NaN;
   }
 
   getRecord(attachmentId: string): ExecutionAttachmentRecord | undefined {

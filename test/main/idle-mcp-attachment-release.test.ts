@@ -261,6 +261,47 @@ describe('idle MCP attachment release on a clean quit', () => {
     assert.equal(registry.getRecord(launch.attachmentId)!.state, 'active');
   });
 
+  it('refuses to release a session whose invocation partition is quarantined by a corrupt journal', async () => {
+    const launch = await mint();
+    fs.writeFileSync(path.join(tmpDir, 'invocations', `${launch.attachmentId}.jsonl`), '{"truncated":\n');
+    const replayed = new InvocationLedger({ dataRoot: tmpDir });
+    await replayed.initialize();
+    assert.equal(replayed.isQuarantined(launch.attachmentId), true);
+    assert.throws(() => replayed.getAttachmentActivity(launch.attachmentId), /quarantined or poisoned/);
+
+    const result = await registry.revokeIdleMcpAttachments({ idleMs: THRESHOLD_MS, activityOf: (id) => replayed.getAttachmentActivity(id) });
+    assert.deepEqual(result.released, []);
+    assert.equal(result.retained.length, 1);
+    assert.equal(result.retained[0]!.reason, 'activity-unreadable');
+    assert.equal(registry.getRecord(launch.attachmentId)!.state, 'active');
+  });
+
+  it('refuses to release a session whose invocation partition is poisoned by an ambiguous append', async () => {
+    const launch = await mint();
+    // poisonPartition is private and only reachable through a failed append; the append failure is not reproducible here.
+    const poison = Reflect.get(ledger, 'poisonPartition') as (id: string, reason: string) => void;
+    poison.call(ledger, launch.attachmentId, 'test ambiguity');
+    assert.equal(ledger.isPoisoned(launch.attachmentId), true);
+
+    const result = await sweep();
+    assert.deepEqual(result.released, []);
+    assert.equal(result.retained[0]!.reason, 'activity-unreadable');
+    assert.equal(registry.getRecord(launch.attachmentId)!.state, 'active');
+  });
+
+  it('refuses to release a session with no readable activity timestamp at all', async () => {
+    const launch = await mint('mcp', Number.NaN);
+    assert.equal(Number.isNaN(registry.getRecord(launch.attachmentId)!.issuedAt), true);
+
+    const result = await registry.revokeIdleMcpAttachments({
+      idleMs: THRESHOLD_MS,
+      activityOf: () => ({ inFlight: 0, lastActivityAt: null }),
+    });
+    assert.deepEqual(result.released, []);
+    assert.equal(result.retained[0]!.reason, 'activity-unreadable');
+    assert.equal(registry.getRecord(launch.attachmentId)!.state, 'active');
+  });
+
   it('never touches an attachment that is not an MCP transport', async () => {
     const hub = await mint('hub-mcp-invoke');
     const other = await mint('test-backend');

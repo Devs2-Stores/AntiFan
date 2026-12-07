@@ -122,33 +122,58 @@ function Write-InFlightMcpLine($Report) {
 # time, its authority revisions and its invocation frames (start and settle): the issue time alone
 # is never the answer, a session that issued its attachment hours ago and runs a command every
 # minute is busy. Read-only: attachments-v1.jsonl and the invocation journal are only read.
-function Get-IdleAttachmentReport([string]$Root, [double]$Minutes) {
+# A millisecond stamp that is a finite number above zero, or $null: a missing, zero or non-numeric
+# stamp must never stand in for "very old" (a $null cast to [double] is 0).
+function ConvertTo-FiniteMs($Value) {
+  if (($null -eq $Value) -or ($Value -is [bool]) -or ($Value -is [string])) { return $null }
+  try { $d = [double]$Value } catch { return $null }
+  if ([double]::IsNaN($d) -or [double]::IsInfinity($d) -or ($d -le 0)) { return $null }
+  return $d
+}
+
+function Get-IdleAttachmentReport([string]$Root, [double]$Minutes, [object]$MainPid = $null) {
   if ($Minutes -le 0) { return [pscustomobject]@{ Enabled = $false; Minutes = $Minutes; Reason = $null; Rows = @() } }
   $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-  $thresholdMs = [long][math]::Round($Minutes * 60000)
+  $thresholdMs = [double][math]::Round($Minutes * 60000)
   $attFile = Join-Path $Root 'control-plane-v2\attachments-v1.jsonl'
   if (-not (Test-Path $attFile)) { return [pscustomobject]@{ Enabled = $true; Minutes = $Minutes; Reason = "no attachment journal at $attFile"; Rows = @() } }
-  # Last frame per attachment id wins (the registry appends a frame per state change).
-  $lastLine = @{}
+  # Last frame per attachment id wins (the registry appends a frame per state change). Every
+  # non-empty line must parse and carry formatVersion, record.id and record.state: one that does
+  # not makes the whole answer unknown instead of a count nobody could stand behind.
+  $lastFrame = @{}
   try { $attLines = [System.IO.File]::ReadAllLines($attFile) } catch { return [pscustomobject]@{ Enabled = $true; Minutes = $Minutes; Reason = 'cannot read attachments-v1.jsonl'; Rows = @() } }
+  $lineNo = 0
   foreach ($line in $attLines) {
+    $lineNo++
     if ([string]::IsNullOrWhiteSpace($line)) { continue }
-    $m = [regex]::Match($line, '"record":\{"id":"([^"]+)"')
-    if ($m.Success) { $lastLine[$m.Groups[1].Value] = $line }
+    $entry = $null
+    try { $entry = $line | ConvertFrom-Json -ErrorAction Stop } catch { $entry = $null }
+    $fields = if ($entry) { $entry.PSObject.Properties.Name } else { @() }
+    if ((-not $entry) -or ($entry.formatVersion -ne 1) -or (-not ($fields -contains 'record')) -or (-not $entry.record) `
+        -or ($entry.record.id -isnot [string]) -or ([string]::IsNullOrEmpty($entry.record.id)) -or ($entry.record.state -isnot [string])) {
+      return [pscustomobject]@{ Enabled = $true; Minutes = $Minutes; Reason = "unreadable attachment frame at line $lineNo of attachments-v1.jsonl"; Rows = @() }
+    }
+    $lastFrame[[string]$entry.record.id] = $entry
   }
   $candidates = @()
-  foreach ($id in $lastLine.Keys) {
-    if ($lastLine[$id].IndexOf('"state":"active"') -lt 0) { continue }
-    $frame = $null
-    try { $frame = $lastLine[$id] | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+  foreach ($id in $lastFrame.Keys) {
+    $frame = $lastFrame[$id]
     $rec = $frame.record
-    if (-not $rec -or $rec.state -ne 'active') { continue }
+    if ($rec.state -ne 'active') { continue }
     if (($rec.backendId -ne 'mcp') -and ($rec.backendId -ne 'omp')) { continue }
-    if (($null -ne $rec.expiresAt) -and ([double]$rec.expiresAt -le $nowMs)) { continue }
-    $last = [double]$rec.issuedAt
-    foreach ($rev in @($frame.revisions)) { if ($rev -and ($null -ne $rev.issuedAt) -and ([double]$rev.issuedAt -gt $last)) { $last = [double]$rev.issuedAt } }
+    if (($null -ne $rec.expiresAt) -and ($rec.expiresAt -isnot [string]) -and ([double]$rec.expiresAt -le $nowMs)) { continue }
+    # A record the previous runtime left behind (its process is not the current main) is gone from
+    # the live registry; the journal keeps it until compaction.
+    if (($null -ne $MainPid) -and $rec.lease -and ($null -ne $rec.lease.ownerPid) -and ([int]$rec.lease.ownerPid -ne [int]$MainPid)) { continue }
+    $last = ConvertTo-FiniteMs $rec.issuedAt
+    $unreadable = $false
+    foreach ($rev in @($frame.revisions)) {
+      $revAt = if ($rev) { ConvertTo-FiniteMs $rev.issuedAt } else { $null }
+      if (($null -ne $revAt) -and (($null -eq $last) -or ($revAt -gt $last))) { $last = $revAt }
+    }
+    if ($null -eq $last) { $unreadable = $true; $last = 0 }
     $tab = if ($rec.browserTarget -and $rec.browserTarget.tabId) { [string]$rec.browserTarget.tabId } elseif ($rec.tabId) { [string]$rec.tabId } else { '' }
-    $candidates += [pscustomobject]@{ Id = [string]$id; BackendId = [string]$rec.backendId; TabId = $tab; OwnerPid = $rec.boundPid; LastMs = $last; InFlight = 0; Unreadable = $false }
+    $candidates += [pscustomobject]@{ Id = [string]$id; BackendId = [string]$rec.backendId; TabId = $tab; OwnerPid = $rec.boundPid; LastMs = [double]$last; InFlight = 0; Unreadable = $unreadable }
   }
   # Invocation journal: per attachment, in-flight calls and the newest start/settle stamp.
   $invDir = Join-Path $Root 'control-plane-v2\invocations'
@@ -163,13 +188,16 @@ function Get-IdleAttachmentReport([string]$Root, [double]$Minutes) {
       try { $f = $line | ConvertFrom-Json -ErrorAction Stop } catch { $c.Unreadable = $true; break }
       if (-not $f -or ($f.state -isnot [string]) -or ($f.idempotencyKey -isnot [string])) { $c.Unreadable = $true; break }
       $states[[string]$f.idempotencyKey] = [string]$f.state
-      foreach ($stamp in @($f.createdAt, $f.settledAt)) { if (($null -ne $stamp) -and ([double]$stamp -gt $c.LastMs)) { $c.LastMs = [double]$stamp } }
+      foreach ($stamp in @($f.createdAt, $f.settledAt)) {
+        $v = ConvertTo-FiniteMs $stamp
+        if (($null -ne $v) -and ($v -gt $c.LastMs)) { $c.LastMs = $v }
+      }
     }
     foreach ($s in $states.Values) { if ($s -eq 'claiming' -or $s -eq 'in_progress') { $c.InFlight++ } }
   }
   $rows = @()
   foreach ($c in ($candidates | Sort-Object Id)) {
-    $idleMs = [math]::Max(0, $nowMs - $c.LastMs)
+    $idleMs = [math]::Max(0.0, [double]($nowMs - $c.LastMs))
     $verdict = 'RELEASE'; $why = ''
     if ($c.Unreadable) { $verdict = 'KEEP'; $why = 'activity-unreadable' }
     elseif ($c.InFlight -gt 0) { $verdict = 'KEEP'; $why = 'in-flight' }
@@ -197,7 +225,10 @@ if ($ReportInFlightOnly) { Write-InFlightMcpLine (Get-InFlightMcpReport $DataRoo
 # engaged Facebook session), so the operator always sees what a restart would cut.
 $inFlight = Get-InFlightMcpReport $DataRoot
 Write-InFlightMcpLine $inFlight
-Write-IdleAttachmentReport (Get-IdleAttachmentReport $DataRoot $IdleAttachmentMinutes)
+# The listener owner is the live main; with it known, journal records of a previous runtime are not listed.
+$earlyListen = @(Get-NetTCPConnection -LocalPort $BridgePort -State Listen -ErrorAction SilentlyContinue)
+$earlyOwner = if ($earlyListen.Count -gt 0) { $earlyListen[0].OwningProcess } else { $null }
+Write-IdleAttachmentReport (Get-IdleAttachmentReport $DataRoot $IdleAttachmentMinutes $earlyOwner)
 
 # 0. The build the app will load must not be older than the source it was built from.
 $idx = Join-Path $repo '.compiled\src\main\index.js'
