@@ -15,6 +15,11 @@ export type BrowserSessionUserAgentMode = 'clean' | 'native';
 
 const configuredPartitions = new Set<string>();
 const userAgentModeBySession = new WeakMap<Session, BrowserSessionUserAgentMode>();
+
+/** Read-only copy of partition names configured in this process. */
+export function getConfiguredPartitionNames(): string[] {
+  return Array.from(configuredPartitions);
+}
 /** Partition name each configured session was created from — Electron exposes no reverse lookup. */
 const partitionBySession = new WeakMap<Session, string>();
 const permissionPolicyArmed = new WeakSet<Session>();

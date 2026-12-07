@@ -18,6 +18,8 @@ export const DEFAULT_PASSWORD_GATE_GRACE_MS = 15 * 60 * 1000;
 
 export const IDLE_DISCARD_ENV_KEY = 'ANTIFAN_IDLE_TAB_DISCARD_MINUTES';
 export const IDLE_DISCARD_SETTING_KEY = 'idleTabDiscardMinutes';
+export const LIVE_AGENT_IDLE_DISCARD_ENV_KEY = 'ANTIFAN_IDLE_DISCARD_LIVE_AGENT_MINUTES';
+export const DEFAULT_LIVE_AGENT_IDLE_DISCARD_MINUTES = 0;
 
 export interface IdleTabDiscardConfig {
   enabled: boolean;
@@ -34,8 +36,11 @@ export interface IdleTabDiscardCandidate {
   isLoading?: boolean;
   isPopup?: boolean;
   isPlayingMedia?: boolean;
+  hasActiveRequest?: boolean;
   hasDirtyForm?: boolean;
   isAgentLocked?: boolean;
+  isOwnerDead?: boolean;
+  isLiveAgentOwned?: boolean;
   lastActiveAt?: number;
   lastAgentActivityAt?: number;
   passwordGateEnteredAt?: number;
@@ -44,6 +49,7 @@ export interface IdleTabDiscardCandidate {
 export interface IdleTabDiscardContext {
   now?: number;
   idleMs?: number;
+  liveAgentIdleMs?: number;
   enabled?: boolean;
   passwordGateGraceMs?: number;
 }
@@ -56,6 +62,7 @@ export type IdleTabDiscardRefusal =
   | 'loading'
   | 'oauth-popup'
   | 'playing-media'
+  | 'active-request'
   | 'agent-locked'
   | 'dirty-form'
   | 'recent-password-gate'
@@ -123,6 +130,16 @@ export function resolveIdleTabDiscardConfig(options?: {
   };
 }
 
+/**
+ * Resolve optional idle threshold for tabs owned by live agents in unfocused windows.
+ * Disabled (`0`) by default unless explicitly opted in.
+ */
+export function resolveLiveAgentIdleDiscardMs(envValue?: unknown): number {
+  const parsed = parseIdleTabDiscardMinutes(envValue);
+  if (parsed === undefined || parsed === 0) return 0;
+  return Math.round(parsed * 60 * 1000);
+}
+
 function parseHttpUrl(raw: string | undefined): URL | null {
   if (typeof raw !== 'string' || raw.length === 0) return null;
   try {
@@ -185,7 +202,16 @@ export function evaluateIdleTabDiscard(
   if (tab.isPlayingMedia === true) {
     return { discard: false, reason: 'playing-media' };
   }
-  if (tab.isAgentLocked === true) {
+  if (tab.hasActiveRequest === true) {
+    return { discard: false, reason: 'active-request' };
+  }
+  const liveAgentIdleMs =
+    typeof ctx.liveAgentIdleMs === 'number' && Number.isFinite(ctx.liveAgentIdleMs) && ctx.liveAgentIdleMs > 0
+      ? ctx.liveAgentIdleMs
+      : 0;
+  const deferAgentLockForIdleCheck =
+    tab.isAgentLocked === true && tab.isLiveAgentOwned === true && tab.isOwnerDead !== true && liveAgentIdleMs > 0;
+  if (tab.isAgentLocked === true && !deferAgentLockForIdleCheck) {
     return { discard: false, reason: 'agent-locked' };
   }
   if (tab.hasDirtyForm === true) {
@@ -207,8 +233,12 @@ export function evaluateIdleTabDiscard(
   const effectiveIdleMs = hibernationIdleMsForUrl(tab.url, baseIdleMs);
   const lastUsedAt = Math.max(positiveFinite(tab.lastActiveAt), positiveFinite(tab.lastAgentActivityAt));
   const idleForMs = Math.max(0, now - lastUsedAt);
-  if (idleForMs < effectiveIdleMs) {
-    return { discard: false, reason: 'not-idle', idleForMs, effectiveIdleMs };
+  if (tab.isOwnerDead === true) {
+    return { discard: true, idleForMs };
+  }
+  const requiredIdleMs = deferAgentLockForIdleCheck ? Math.max(effectiveIdleMs, liveAgentIdleMs) : effectiveIdleMs;
+  if (idleForMs < requiredIdleMs) {
+    return { discard: false, reason: 'not-idle', idleForMs, effectiveIdleMs: requiredIdleMs };
   }
 
   return { discard: true, idleForMs };
@@ -287,6 +317,36 @@ const DIRTY_FORM_CHECK_BODY = `(() => {
           } else if (type === 'file') {
             if (el.files && el.files.length > 0) return true;
           } else if (String(el.value || '') !== String(el.defaultValue || '')) {
+            return true;
+          }
+        }
+      }
+      const media = doc.querySelectorAll('video, audio');
+      const mediaLimit = Math.min(media.length, 64);
+      for (let i = 0; i < mediaLimit; i++) {
+        const el = media[i];
+        if (!el) continue;
+        if (el.paused === false && el.ended !== true && (el.readyState || 0) >= 2) return true;
+      }
+      const progresses = doc.querySelectorAll('progress, [role="progressbar"]');
+      const progressLimit = Math.min(progresses.length, 64);
+      for (let i = 0; i < progressLimit; i++) {
+        const el = progresses[i];
+        if (!el || el.offsetParent === null) continue;
+        const tag = String(el.tagName || '').toLowerCase();
+        if (tag === 'progress') {
+          const val = Number(el.value);
+          const max = Number(el.max);
+          if (!el.hasAttribute('value') || !Number.isFinite(val) || (Number.isFinite(max) && max > 0 && val > 0 && val < max)) {
+            return true;
+          }
+        } else {
+          const rawNow = el.getAttribute('aria-valuenow');
+          if (rawNow === null) return true;
+          const nowVal = Number(rawNow);
+          const minVal = Number(el.getAttribute('aria-valuemin') || 0);
+          const maxVal = Number(el.getAttribute('aria-valuemax') || 100);
+          if (Number.isFinite(nowVal) && (!Number.isFinite(maxVal) || (nowVal > (Number.isFinite(minVal) ? minVal : 0) && nowVal < maxVal))) {
             return true;
           }
         }

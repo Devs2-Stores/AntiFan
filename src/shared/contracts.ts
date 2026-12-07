@@ -59,6 +59,8 @@ export interface AntiFanTab {
   splitMobilePresetId?: string;
   splitFocusedPane?: 'desktop' | 'mobile';
   splitError?: string | null;
+  osPid?: number | null;
+  mobileOsPid?: number | null;
 }
 
 export type SplitPaneId = 'desktop' | 'mobile';

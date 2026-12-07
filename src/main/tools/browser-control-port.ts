@@ -147,7 +147,7 @@ export const LIST_TAB_FIELDS: readonly string[] = Object.freeze([
   'id', 'url', 'title', 'favicon', 'isLoading', 'canGoBack', 'canGoForward', 'zoomFactor', 'devicePresetId', 'crashed',
   'isAudible', 'isMuted', 'scrollX', 'scrollY', 'aiState', 'isAgentControlled', 'themeError', 'terminalSessionId', 'capsuleId',
   'userAgentMode', 'partition', 'cookieJar', 'projectId', 'popupOf', 'ephemeral', 'hibernated', 'lastActiveAt', 'splitMode',
-  'splitDesktopPresetId', 'splitMobilePresetId', 'splitFocusedPane', 'splitError',
+  'splitDesktopPresetId', 'splitMobilePresetId', 'splitFocusedPane', 'splitError', 'osPid', 'mobileOsPid',
   'affiliated', 'storefrontMatch', 'isBoundTab', 'isPrimaryTab',
 ]);
 

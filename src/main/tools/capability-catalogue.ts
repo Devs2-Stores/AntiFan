@@ -244,6 +244,8 @@ export interface CapabilityCatalogueOptions {
    * can pick a right one; it never feeds an authorization decision.
    */
   listUsableTabs?: (boundTabId: string) => UsableTab[] | undefined;
+  wasWokenFromHibernation?: (tabId: string) => boolean;
+  clearHibernationWakeFlag?: (tabId: string) => void;
   /**
    * Central fail-closed guard for owner-only personal browsing project ("For Me").
    * Runs for every capability invocation before target/schema/handler side effects.
@@ -277,6 +279,22 @@ export class CapabilityCatalogue {
       } catch {}
     }
     return undefined;
+  }
+
+  wasWokenFromHibernation(tabId?: string): boolean {
+    if (!tabId || !this.options.wasWokenFromHibernation) return false;
+    try {
+      return this.options.wasWokenFromHibernation(tabId) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  clearHibernationWakeFlag(tabId?: string): void {
+    if (!tabId || !this.options.clearHibernationWakeFlag) return;
+    try {
+      this.options.clearHibernationWakeFlag(tabId);
+    } catch {}
   }
 
   resolveTabId(tabIdOrIdentifier: string): string | undefined {

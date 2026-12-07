@@ -116,6 +116,24 @@ export interface AttachmentValidatorDelegate {
   releaseSessionTab?: (sessionId: string, tabId: string) => boolean;
   releaseSessionTabPool?: (sessionId: string) => boolean;
   reapIdleBlankTabIfOrphan?: (tabId: string) => boolean;
+  onOwnerGoneRevoked?: (record: ExecutionAttachmentRecord) => void;
+}
+
+/**
+ * Resolves the owning OS process ID recorded on an attachment, checking explicit
+ * `boundPid` first and falling back to pairing-time `actor.ownerPid`.
+ */
+export function resolveAttachmentOwnerPid(
+  record: Pick<ExecutionAttachmentRecord, 'boundPid' | 'actor'>
+): number | undefined {
+  if (typeof record.boundPid === 'number' && Number.isInteger(record.boundPid) && record.boundPid > 0) {
+    return record.boundPid;
+  }
+  const actorPid = record.actor?.ownerPid;
+  if (typeof actorPid === 'number' && Number.isInteger(actorPid) && actorPid > 0) {
+    return actorPid;
+  }
+  return undefined;
 }
 
 /**
@@ -287,6 +305,7 @@ export class AttachmentRegistry {
   /** Retired secret verifier -> when it was first retired (see `RETIRED_SECRET_LEDGER_FILE`). */
   private readonly retiredSecretVerifiers = new Map<string, number>();
   private tabUrlResolver?: (tabId: string) => string | undefined;
+  private ownerGoneRevokedListener?: (record: ExecutionAttachmentRecord) => void;
   constructor(
     private readonly delegate?: AttachmentValidatorDelegate,
     private readonly dataRoot?: string,
@@ -459,6 +478,34 @@ export class AttachmentRegistry {
         this.inFlightRpcCounts.set(attachmentId, nextCount);
       }
     };
+  }
+
+  public setOnOwnerGoneRevoked(listener?: (record: ExecutionAttachmentRecord) => void): void {
+    this.ownerGoneRevokedListener = listener;
+  }
+
+  public hasInFlightRpcForTab(tabId: string): boolean {
+    if (!tabId) return false;
+    for (const record of this.records.values()) {
+      if (record.state !== 'active' && record.state !== 'suspended') continue;
+      if ((this.inFlightRpcCounts.get(record.id) ?? 0) <= 0) continue;
+      if ((record.tabId || record.browserTarget?.tabId) === tabId) return true;
+    }
+    return false;
+  }
+
+  public isRecordOwnerDead(record: ExecutionAttachmentRecord): boolean {
+    if (!record || (record.state !== 'active' && record.state !== 'suspended')) return false;
+    if ((this.inFlightRpcCounts.get(record.id) ?? 0) > 0) return false;
+    const ownerPid = resolveAttachmentOwnerPid(record);
+    const isAlive = this.delegate?.isOwnerProcessAlive;
+    if (ownerPid === undefined || !isAlive) return false;
+    try {
+      // Fail closed on unreadable liveness so a transient read error never treats a live owner as dead.
+      return isAlive(ownerPid) === false;
+    } catch {
+      return false;
+    }
   }
 
   private runWithMutationLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -2206,16 +2253,21 @@ export class AttachmentRegistry {
           await this.maybeAutoCompactUnlocked();
           continue;
         }
-        const boundPid = record.boundPid;
+        const inFlightCount = this.inFlightRpcCounts.get(record.id) ?? 0;
+        if (inFlightCount > 0) {
+          retained++;
+          continue;
+        }
+        const ownerPid = resolveAttachmentOwnerPid(record);
         const isAlive = this.delegate?.isOwnerProcessAlive;
-        if (typeof boundPid !== 'number' || !Number.isInteger(boundPid) || boundPid <= 0 || !isAlive) {
+        if (ownerPid === undefined || !isAlive) {
           retained++;
           continue;
         }
         let alive: boolean;
         try {
           // A liveness read that fails is not evidence of death: keep the binding.
-          alive = isAlive(boundPid) !== false;
+          alive = isAlive(ownerPid) !== false;
         } catch {
           alive = true;
         }
@@ -2225,6 +2277,11 @@ export class AttachmentRegistry {
         }
         await this.revokeAttachmentUnlocked(record.id);
         revoked.push(record.id);
+        const revokedRecord = this.records.get(record.id) ?? record;
+        const onOwnerGone = this.ownerGoneRevokedListener ?? this.delegate?.onOwnerGoneRevoked;
+        try {
+          onOwnerGone?.(revokedRecord);
+        } catch {}
       }
       return { revoked, expired, retained };
     });

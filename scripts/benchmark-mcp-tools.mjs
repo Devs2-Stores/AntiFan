@@ -312,6 +312,7 @@ function plan(ctx) {
     { name: 'anti.diagnostics.memory', args: () => ({ topN: 5 }), samples: 2 },
     { name: 'anti.automation.list', args: () => ({}) },
     { name: 'anti.automation.runs', args: () => ({ limit: 5 }) },
+    { name: 'anti.project.list', args: () => ({}) },
     // The isolated runtime is wired without host tab authority and without a device
     // adapter, so these refuse by construction there; only live mode times them.
     { name: 'terminal.list', args: () => ({}), liveOnly: true },
@@ -393,7 +394,7 @@ const SKIPPED = {
 };
 const CORE_WRITE = /^core\.(record_|ingest_outcome|adjudicate|receipt|invalidate|revoke|snapshot|rollback|resolve_conflict|replay_regression|mark_injected|reinforce|update_unknown|upsert_session_summary)/;
 // Tools that never address a browser tab: they run even when no benchmark tab exists.
-const TAB_FREE = /^(core\.|file\.|terminal\.|device\.|anti\.verification\.list$|anti\.browser\.tabs\.list$|anti\.diagnostics\.memory$|anti\.automation\.(?:list|runs)$|theme\.package_check$|browser\.list-device-presets$)/;
+const TAB_FREE = /^(core\.|file\.|terminal\.|device\.|anti\.verification\.list$|anti\.browser\.tabs\.list$|anti\.diagnostics\.memory$|anti\.automation\.(?:list|runs)$|anti\.project\.list$|theme\.package_check$|browser\.list-device-presets$)/;
 // Measured separately by the tab-lifecycle probe.
 const LIFECYCLE = new Set(['anti.browser.tabs.create', 'anti.browser.tabs.close']);
 

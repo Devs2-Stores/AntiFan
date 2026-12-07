@@ -5,6 +5,7 @@ import { CapabilityCatalogue } from '../../src/main/tools/capability-catalogue';
 import { annotationsFromPolicy, needsExecuteTier } from '../../src/main/tools/capability-annotations';
 import { checkRequiredArgs } from '../../src/main/tools/required-args';
 import {
+  FOR_ME_MEMORY_MASK_LABEL,
   buildDiagnosticsMemorySnapshot,
   collectDescendants,
   computeProcessCpuPercent,
@@ -19,7 +20,13 @@ import {
   type DiagnosticsTerminalPort,
   type ProcessStatSample,
 } from '../../src/main/tools/diagnostics-capabilities';
-import { CapabilityError, type CapabilityRequestContext, type RuntimeLease } from '../../src/shared/control-plane-contracts';
+import {
+  CapabilityError,
+  PERSONAL_OWNER_PARTITION,
+  PERSONAL_OWNER_PROJECT_ID,
+  type CapabilityRequestContext,
+  type RuntimeLease,
+} from '../../src/shared/control-plane-contracts';
 
 function makeContext(): CapabilityRequestContext {
   const lease: RuntimeLease = {
@@ -306,5 +313,222 @@ describe('buildDiagnosticsMemorySnapshot', () => {
     const selfRow = result.topProcesses.items.find((p) => p.pid === process.pid);
     assert.ok(selfRow, 'current process appears in AntiFan tree topProcesses');
     assert.ok(typeof selfRow.rssMb === 'number' && selfRow.rssMb > 0, 'current process has positive RSS MB');
+  });
+
+  it('attaches tab OS PIDs onto Electron renderer processes and reports read-only browser counters', async () => {
+    const res = await buildDiagnosticsMemorySnapshot({ topN: 5 }, undefined, {
+      cpuSampleMs: 0,
+      readCpuTimes: () => [makeCpu(100, 100, 800)],
+      totalMemBytes: () => 8 * 1024 * 1024 * 1024,
+      freeMemBytes: () => 4 * 1024 * 1024 * 1024,
+      loadAvg: () => [0, 0, 0],
+      getSystemMemoryInfo: () => null,
+      readDaemonLiveRecord: () => null,
+      getDaemonVersionStatus: () => ({ outdated: false }),
+      snapshotOsProcesses: async () => null,
+      sampleProcessStats: () => new Map(),
+      getAppMetrics: () => [
+        { pid: 1000, type: 'Browser', cpu: { percentCPUUsage: 1 }, memory: { workingSetSize: 102400 } },
+        { pid: 3001, type: 'Tab', cpu: { percentCPUUsage: 2 }, memory: { workingSetSize: 204800 } },
+        { pid: 3002, type: 'Tab', cpu: { percentCPUUsage: 1 }, memory: { workingSetSize: 153600 } },
+      ],
+      getAllWebContentsSummary: () => ({ total: 5, byType: { window: 3, webContentsView: 2 } }),
+      getBrowserDiagnostics: () => ({
+        windowCount: 2,
+        tabs: {
+          total: 4,
+          awake: 2,
+          hibernated: 2,
+          attached: 1,
+          hidden: 1,
+          ephemeral: 1,
+          splitMode: 1,
+          liveMobilePanes: 1,
+          placeholderDefault: 0,
+        },
+        networkBuffer: {
+          tabCount: 2,
+          entryCount: 45,
+          maxEntriesPerTab: 500,
+          attachedTargetCount: 2,
+          inflightRequestCount: 1,
+        },
+        partitions: {
+          activeTabCount: 2,
+          activeTabNames: ['persist:profile-clean', 'persist:jar-demo'],
+          configuredCount: 3,
+        },
+        tabProcesses: [
+          {
+            tabId: 'tab-a',
+            pane: 'desktop',
+            osPid: 3001,
+            url: 'https://shop.example/',
+            title: 'Shop',
+            windowOwnerKey: 'project:p1',
+            attached: true,
+            active: true,
+            splitMode: true,
+            ephemeral: false,
+          },
+          {
+            tabId: 'tab-a',
+            pane: 'mobile',
+            osPid: 3002,
+            url: 'https://shop.example/',
+            title: 'Shop',
+            windowOwnerKey: 'project:p1',
+            attached: true,
+            active: true,
+            splitMode: true,
+            ephemeral: false,
+          },
+        ],
+      }),
+    });
+
+    const procDesktop = res.electron.processes.find((p) => p.pid === 3001);
+    const procMobile = res.electron.processes.find((p) => p.pid === 3002);
+    const procMain = res.electron.processes.find((p) => p.pid === 1000);
+    assert.deepEqual(procDesktop?.tabIds, ['tab-a']);
+    assert.equal(procDesktop?.tabs?.[0]?.pane, 'desktop');
+    assert.deepEqual(procMobile?.tabIds, ['tab-a']);
+    assert.equal(procMobile?.tabs?.[0]?.pane, 'mobile');
+    assert.equal(procMain?.tabIds, undefined);
+    assert.deepEqual(res.browser, {
+      windowCount: 2,
+      tabs: {
+        total: 4,
+        awake: 2,
+        hibernated: 2,
+        attached: 1,
+        hidden: 1,
+        ephemeral: 1,
+        splitMode: 1,
+        liveMobilePanes: 1,
+        placeholderDefault: 0,
+      },
+      webContents: { total: 5, byType: { window: 3, webContentsView: 2 } },
+      networkBuffer: {
+        tabCount: 2,
+        entryCount: 45,
+        maxEntriesPerTab: 500,
+        attachedTargetCount: 2,
+        inflightRequestCount: 1,
+      },
+      partitions: {
+        activeTabCount: 2,
+        activeTabNames: ['persist:profile-clean', 'persist:jar-demo'],
+        configuredCount: 3,
+      },
+    });
+  });
+
+  it('masks personal-owner tabs, renderer PIDs, and partition names in diagnostics memory snapshots', async () => {
+    const res = await buildDiagnosticsMemorySnapshot({ topN: 5 }, undefined, {
+      cpuSampleMs: 0,
+      readCpuTimes: () => [makeCpu(100, 100, 800)],
+      totalMemBytes: () => 8 * 1024 * 1024 * 1024,
+      freeMemBytes: () => 4 * 1024 * 1024 * 1024,
+      loadAvg: () => [0, 0, 0],
+      getSystemMemoryInfo: () => null,
+      readDaemonLiveRecord: () => null,
+      getDaemonVersionStatus: () => ({ outdated: false }),
+      snapshotOsProcesses: async () => null,
+      sampleProcessStats: () => new Map(),
+      getPersonalOwnerMemoryMask: () => ({ pids: new Set([4001]), protectedPaths: [] }),
+      getAppMetrics: () => [
+        { pid: 1000, type: 'Browser', cpu: { percentCPUUsage: 1 }, memory: { workingSetSize: 102400 } },
+        { pid: 3001, type: 'Tab', name: 'persist:profile-clean', cpu: { percentCPUUsage: 2 }, memory: { workingSetSize: 204800 } },
+        { pid: 4001, type: 'Tab', name: PERSONAL_OWNER_PARTITION, cpu: { percentCPUUsage: 3 }, memory: { workingSetSize: 256000 } },
+        { pid: 4002, type: 'Tab', name: 'GenericRenderer', cpu: { percentCPUUsage: 1 }, memory: { workingSetSize: 180000 } },
+      ],
+      getAllWebContentsSummary: () => ({ total: 3, byType: { window: 1, webContentsView: 2 } }),
+      getBrowserDiagnostics: () => ({
+        windowCount: 1,
+        tabs: {
+          total: 2,
+          awake: 2,
+          hibernated: 0,
+          attached: 0,
+          hidden: 0,
+          ephemeral: 0,
+          splitMode: 0,
+          liveMobilePanes: 0,
+          placeholderDefault: 0,
+        },
+        networkBuffer: {
+          tabCount: 1,
+          entryCount: 10,
+          maxEntriesPerTab: 500,
+          attachedTargetCount: 1,
+          inflightRequestCount: 0,
+        },
+        partitions: {
+          activeTabCount: 3,
+          activeTabNames: ['persist:profile-clean', PERSONAL_OWNER_PARTITION, `${PERSONAL_OWNER_PARTITION}-work`],
+          configuredCount: 3,
+        },
+        tabProcesses: [
+          {
+            tabId: 'tab-public',
+            pane: 'desktop',
+            osPid: 3001,
+            url: 'https://shop.example/',
+            title: 'Public Shop',
+            projectId: 'proj-public',
+            windowOwnerKey: 'project:proj-public',
+          },
+          {
+            tabId: 'tab-private-1',
+            pane: 'desktop',
+            osPid: 4001,
+            url: 'https://secret-bank.example/vault',
+            title: 'Private Vault Title',
+            projectId: PERSONAL_OWNER_PROJECT_ID,
+            windowOwnerKey: 'project:for-me',
+          },
+          {
+            tabId: 'tab-private-2',
+            pane: 'desktop',
+            osPid: 4002,
+            url: 'https://secret-mail.example/inbox',
+            title: 'Private Inbox Title',
+            projectId: PERSONAL_OWNER_PROJECT_ID,
+            windowOwnerKey: 'project:for-me',
+          },
+        ],
+      }),
+    });
+
+    const procPublic = res.electron.processes.find((p) => p.pid === 3001);
+    const procMaskPid = res.electron.processes.find((p) => p.pid === 4001);
+    const procProjectMasked = res.electron.processes.find((p) => p.pid === 4002);
+
+    assert.deepEqual(procPublic?.tabIds, ['tab-public']);
+    assert.equal(procPublic?.tabs?.[0]?.title, 'Public Shop');
+
+    assert.equal(procMaskPid?.name, FOR_ME_MEMORY_MASK_LABEL);
+    assert.equal(procMaskPid?.tabIds, undefined);
+    assert.equal(procMaskPid?.tabs, undefined);
+
+    assert.equal(procProjectMasked?.name, FOR_ME_MEMORY_MASK_LABEL);
+    assert.equal(procProjectMasked?.tabIds, undefined);
+    assert.equal(procProjectMasked?.tabs, undefined);
+
+    assert.deepEqual(res.browser?.partitions, {
+      activeTabCount: 1,
+      activeTabNames: ['persist:profile-clean'],
+      configuredCount: 3,
+    });
+
+    const serialized = JSON.stringify(res);
+    assert.equal(serialized.includes('secret-bank.example'), false);
+    assert.equal(serialized.includes('secret-mail.example'), false);
+    assert.equal(serialized.includes('Private Vault Title'), false);
+    assert.equal(serialized.includes('Private Inbox Title'), false);
+    assert.equal(serialized.includes('tab-private-1'), false);
+    assert.equal(serialized.includes('tab-private-2'), false);
+    assert.equal(serialized.includes('for-me-owner'), false);
   });
 });
