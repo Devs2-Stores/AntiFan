@@ -11910,6 +11910,10 @@ export class NativeTabHost extends EventEmitter {
   }
 
   private async sweepIdleMedia(): Promise<void> {
+    if (this.isPersonalOwnerHost()) {
+      if (this.mediaFocusWindow) this.detachMediaFocusListeners();
+      return;
+    }
     const win = this.shell?.presentingWindow ?? this.shell?.window;
     if (this.mediaFocusWindow && this.mediaFocusWindow !== win) {
       this.detachMediaFocusListeners();
@@ -11953,19 +11957,21 @@ export class NativeTabHost extends EventEmitter {
         }),
         agentPlane,
         unloadVetoed: this.unloadVetoedTabIds.has(id),
+        personalOwner: this.isPersonalOwnerTabRecord(tab),
       });
       if (decision.pause) {
         await this.pauseIdleMedia(id);
-      } else if (this.mediaFrozenTabs?.has(id) && (focused || decision.reason === 'window-in-use' || decision.reason === 'agent-plane' || decision.reason === 'not-idle')) {
+      } else if (this.mediaFrozenTabs?.has(id) && (focused || decision.reason === 'personal-owner' || decision.reason === 'window-in-use' || decision.reason === 'agent-plane' || decision.reason === 'not-idle')) {
         this.resumeIdleMedia(id);
       }
     }
   }
 
   private async pauseIdleMedia(tabId: string): Promise<void> {
+    if (this.isPersonalOwnerHost()) return;
     if (this.mediaFrozenTabs?.has(tabId)) return;
     const tab = this.tabs.get(tabId);
-    if (!tab) return;
+    if (!tab || this.isPersonalOwnerTabRecord(tab)) return;
     const activeAtBeforeProbe = tab.lastActiveAt || 0;
     const activeTabIdBeforeProbe = this.activeTabId;
     const keys = new Map<number, string>();
@@ -12384,7 +12390,7 @@ export class NativeTabHost extends EventEmitter {
   private isPersonalOwnerTabRecord(tab: NativeTabRecord | undefined): boolean {
     if (this.isPersonalOwnerHost()) return true;
     if (!tab) return false;
-    return isPersonalOwnerProjectId(tab.projectId) || isPersonalOwnerPartitionName(tab.state.partition);
+    return isPersonalOwnerProjectId(tab.projectId) || isPersonalOwnerPartitionName(tab.state?.partition);
   }
 
   private async ensureNetworkTrackerAttached(
