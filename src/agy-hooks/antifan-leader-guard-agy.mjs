@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import {
   closeSync,
   existsSync,
@@ -2085,6 +2086,865 @@ export function evaluateGoogleConnectorGateAgy({
   }
 }
 
+/*
+ * Busy-target guard for `orca orchestration send` (AGY self-contained twin).
+ *
+ * Mirrors src/omp-hooks/orca-send-busy-policy.ts so OMP and AGY apply identical rules
+ * without cross-runtime imports. Strictly fail-open on CLI errors, timeouts, or corrupt JSON.
+ */
+export const ORCA_SEND_BUSY_CODE = "REFUSED_SEND_BUSY";
+const OSB_DEFAULT_WINDOW_MS = 10 * 60 * 1000;
+const OSB_DEFAULT_TIMEOUT_MS = 5_000;
+const OSB_LOG_FILE = "orca-send-busy-gate.jsonl";
+const OSB_LOG_ROTATE_BYTES = 5 * 1024 * 1024;
+const OSB_MAX_NESTED_DEPTH = 3;
+const OSB_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const OSB_SKIP_WORDS = new Set(["call", "command", "exec", "nohup", "time", "env", "sudo", "&"]);
+const OSB_SHELL_WORDS = new Set(["bash", "sh", "zsh", "dash", "ksh", "cmd", "powershell", "pwsh"]);
+const OSB_SHELL_FLAG_RE = /^(?:-[a-z]*c|\/[ck]|-command)$/i;
+const OSB_REDIRECT_RE = /^(?:\d*|&)(?:>>?|<)(.*)$/;
+const OSB_POSIX_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/;
+const OSB_PS_ASSIGN_INLINE_RE = /^\$env:([A-Za-z_][A-Za-z0-9_]*)=(.*)$/i;
+const OSB_PS_ENV_VAR_RE = /^\$env:([A-Za-z_][A-Za-z0-9_]*)$/i;
+const OSB_SECRET_REDACT_RE =
+  /(?:Bearer\s+[A-Za-z0-9._~+/=-]+|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*|(?:token|cookie|password|secret|api[_-]?key|authorization)\s*[:=]\s*[^\s,;]+)/gi;
+const OSB_SEND_BOOL_FLAGS = new Set(["--help", "-h", "--json", "--full", "--interrupt"]);
+const OSB_GLOBAL_VALUE_FLAGS = new Set(["--pairing-code", "--environment"]);
+const OSB_GLOBAL_BOOL_FLAGS = new Set(["--help", "-h", "--json"]);
+const OSB_STOPPED_STATES = new Set([
+  "finished",
+  "completed",
+  "done",
+  "idle",
+  "exited",
+  "stopped",
+  "closed",
+  "failed",
+  "dead",
+  "lost",
+  "abandoned",
+  "cancelled",
+  "canceled",
+  "settled",
+  "succeeded",
+  "terminated",
+  "waiting_for_input",
+]);
+const OSB_DEAD_LIVENESS = new Set([
+  "dead",
+  "exited",
+  "stopped",
+  "closed",
+  "lost",
+  "offline",
+  "gone",
+  "terminated",
+  "exited_cleanly",
+]);
+const OSB_STOPPED_TERMINAL = new Set(["exited", "closed", "stopped", "dead", "released", "gone"]);
+const OSB_ACTIVE_ACTIVITIES = new Set([
+  "working",
+  "running",
+  "busy",
+  "active",
+  "thinking",
+  "in_progress",
+  "starting",
+  "streaming",
+]);
+const OSB_ACTIVE_FALLBACK_STATES = new Set([
+  "running",
+  "working",
+  "busy",
+  "active",
+  "in_progress",
+  "dispatched",
+  "ready",
+  "starting",
+]);
+
+function osbStripHeredocs(text) {
+  return text
+    .replace(/<<-?[ \t]*(["']?)([A-Za-z_][\w.-]*)\1([^\n]*)\n[\s\S]*?\n[ \t]*\2(?=\r?\n|$)/g, (_all, _q, _tag, tail) => `${tail}\n`)
+    .replace(/@(["'])[ \t]*\r?\n[\s\S]*?\r?\n\1@/g, '""');
+}
+
+function osbSplitSegments(text) {
+  const segments = [];
+  let words = [];
+  let word = "";
+  let hasWord = false;
+  let quote = null;
+  const endWord = () => {
+    if (hasWord) words.push(word);
+    word = "";
+    hasWord = false;
+  };
+  const endSegment = () => {
+    endWord();
+    if (words.length > 0) segments.push(words);
+    words = [];
+  };
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text.charAt(i);
+    if (quote !== null) {
+      if (ch === quote) quote = null;
+      else if (ch === "\\" && quote === '"' && (text.charAt(i + 1) === '"' || text.charAt(i + 1) === "\\")) {
+        word += text.charAt(i + 1);
+        i += 1;
+      } else word += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      hasWord = true;
+    } else if (/\s/.test(ch) && ch !== "\n" && ch !== "\r") {
+      endWord();
+    } else if (ch === ";" || ch === "\n" || ch === "\r" || ch === "|") {
+      endSegment();
+    } else if (ch === "&") {
+      if (text.charAt(i - 1) === ">" || text.charAt(i + 1) === ">") {
+        word += ch;
+        hasWord = true;
+      } else if (
+        !hasWord &&
+        words.length === 0 &&
+        text.charAt(i - 1) !== "&" &&
+        text.charAt(i + 1) !== "&" &&
+        /\s/.test(text.charAt(i + 1) || " ")
+      ) {
+        words.push("&");
+      } else {
+        endSegment();
+      }
+    } else {
+      word += ch;
+      hasWord = true;
+    }
+  }
+  endSegment();
+  return segments;
+}
+
+function osbStripRedirects(words) {
+  const out = [];
+  for (let i = 0; i < words.length; i += 1) {
+    const m = OSB_REDIRECT_RE.exec(words[i]);
+    if (m === null) {
+      out.push(words[i]);
+      continue;
+    }
+    if (m[1] === "") i += 1;
+  }
+  return out;
+}
+
+function osbBaseName(token) {
+  const clean = String(token || "").replace(/^[({]+|[)}]+$/g, "");
+  const parts = clean.split(/[\\/]/);
+  return (parts[parts.length - 1] || "").toLowerCase().replace(/\.(?:cmd|exe|ps1|bat)$/, "");
+}
+
+function osbIsOrcaBinary(token) {
+  const clean = String(token || "").replace(/^[({]+|[)}]+$/g, "");
+  if (!clean) return false;
+  const parts = clean.split(/[\\/]/);
+  return /^orca(?:\.(?:exe|cmd|bat|ps1))?$/i.test(parts[parts.length - 1] || "");
+}
+
+function osbParseStandaloneAssignment(words) {
+  if (words.length === 0) return null;
+  if (words.length === 3 && words[1] === "=") {
+    const m = OSB_PS_ENV_VAR_RE.exec(words[0]);
+    if (m?.[1]) return { [m[1]]: words[2] };
+  }
+  if (words.length === 1) {
+    const ps = OSB_PS_ASSIGN_INLINE_RE.exec(words[0]);
+    if (ps?.[1]) return { [ps[1]]: ps[2] };
+  }
+  const start = words[0].toLowerCase() === "export" ? 1 : 0;
+  if (start >= words.length) return null;
+  const parsed = {};
+  for (let i = start; i < words.length; i += 1) {
+    const m = OSB_POSIX_ASSIGN_RE.exec(words[i]);
+    if (!m?.[1]) return null;
+    parsed[m[1]] = m[2];
+  }
+  return Object.keys(parsed).length > 0 ? parsed : null;
+}
+
+function osbParseSendArgs(args, inlineEnv) {
+  let idx = 0;
+  let isRemote = false;
+  while (idx < args.length) {
+    const token = args[idx] || "";
+    const lower = token.toLowerCase();
+    if (OSB_GLOBAL_BOOL_FLAGS.has(lower)) {
+      if (lower === "--help" || lower === "-h") return null;
+      idx += 1;
+      continue;
+    }
+    const eq = lower.indexOf("=");
+    const flagName = eq >= 0 ? lower.slice(0, eq) : lower;
+    if (OSB_GLOBAL_VALUE_FLAGS.has(flagName)) {
+      const val = eq >= 0 ? token.slice(eq + 1) : (args[idx + 1] || "");
+      if (flagName === "--pairing-code" || (flagName === "--environment" && val.trim().toLowerCase() !== "local")) {
+        isRemote = true;
+      }
+      idx += eq >= 0 ? 1 : 2;
+      continue;
+    }
+    break;
+  }
+
+  if ((args[idx] || "").toLowerCase() !== "orchestration" || (args[idx + 1] || "").toLowerCase() !== "send") {
+    return null;
+  }
+
+  const rest = args.slice(idx + 2);
+  let rawTo = null;
+  let chat = null;
+  let type = null;
+  for (let i = 0; i < rest.length; i += 1) {
+    const token = rest[i] || "";
+    const lower = token.toLowerCase();
+    if (lower === "--help" || lower === "-h") return null;
+    if (!token.startsWith("-") || token === "-") continue;
+    if (OSB_SEND_BOOL_FLAGS.has(lower)) continue;
+    const eq = token.indexOf("=");
+    const flag = (eq >= 0 ? token.slice(0, eq) : token).toLowerCase();
+    let value;
+    if (eq >= 0) {
+      value = token.slice(eq + 1);
+    } else {
+      if (i + 1 >= rest.length) break;
+      value = rest[i + 1] || "";
+      i += 1;
+    }
+    if (flag === "--to") rawTo = value.trim();
+    else if (flag === "--chat") chat = value.trim();
+    else if (flag === "--type") type = value.trim().toLowerCase();
+    else if (flag === "--on" || flag === "--on-client" || flag === "--pairing-code") isRemote = true;
+    else if (flag === "--environment" && value.trim().toLowerCase() !== "local") isRemote = true;
+  }
+
+  if (!rawTo) return null;
+  if (chat !== null && chat.toLowerCase() === "new") return null;
+
+  const dispatchMatch = /^dispatch:(.+)$/i.exec(rawTo);
+  if (dispatchMatch?.[1]?.trim()) {
+    return { targetKind: "dispatch", targetId: dispatchMatch[1].trim(), rawTo, chat, type, isRemote, inlineEnv };
+  }
+  const botMatch = /^bot:(.+)$/i.exec(rawTo);
+  if (botMatch?.[1]?.trim()) {
+    return { targetKind: "bot", targetId: botMatch[1].trim(), rawTo, chat, type, isRemote, inlineEnv };
+  }
+  return null;
+}
+
+function osbCollect(source, inheritedEnv, depth, out) {
+  const lineEnv = { ...inheritedEnv };
+  for (const raw of osbSplitSegments(osbStripHeredocs(source))) {
+    const words = osbStripRedirects(raw);
+    if (words.length === 0) continue;
+    const standalone = osbParseStandaloneAssignment(words);
+    if (standalone !== null) {
+      Object.assign(lineEnv, standalone);
+      continue;
+    }
+    const segEnv = { ...lineEnv };
+    let i = 0;
+    while (i < words.length) {
+      const token = (words[i] || "").replace(/^[({]+/, "");
+      if (!token) {
+        i += 1;
+        continue;
+      }
+      const posix = OSB_POSIX_ASSIGN_RE.exec(token);
+      if (posix?.[1]) {
+        segEnv[posix[1]] = posix[2];
+        i += 1;
+        continue;
+      }
+      const psInline = OSB_PS_ASSIGN_INLINE_RE.exec(token);
+      if (psInline?.[1]) {
+        segEnv[psInline[1]] = psInline[2];
+        i += 1;
+        continue;
+      }
+      const lower = token.toLowerCase();
+      if (OSB_SKIP_WORDS.has(lower)) {
+        i += 1;
+        if (lower === "env") {
+          while (i < words.length && (words[i] || "").startsWith("-")) i += 1;
+        }
+        continue;
+      }
+      break;
+    }
+    const head = (words[i] || "").replace(/^[({]+/, "");
+    if (!head) continue;
+    if (osbIsOrcaBinary(head)) {
+      const parsed = osbParseSendArgs(words.slice(i + 1), segEnv);
+      if (parsed !== null) out.push(parsed);
+      continue;
+    }
+    const base = osbBaseName(head);
+    if (OSB_SHELL_WORDS.has(base) && depth < OSB_MAX_NESTED_DEPTH) {
+      const rest = words.slice(i + 1);
+      const flagIdx = rest.findIndex((word) => OSB_SHELL_FLAG_RE.test(word));
+      if (flagIdx >= 0) {
+        const nested = rest.slice(flagIdx + 1).join(" ");
+        if (nested.trim().length > 0) osbCollect(nested, segEnv, depth + 1, out);
+      }
+    }
+  }
+}
+
+export function extractOrcaSendCommandsAgy(command) {
+  if (typeof command !== "string" || !/orca/i.test(command) || !/orchestration/i.test(command) || !/send/i.test(command)) {
+    return [];
+  }
+  const out = [];
+  osbCollect(command, {}, 0, out);
+  return out;
+}
+
+export function resolveOrcaSendBusyLogPathAgy(env = process.env) {
+  const override = env.ANTIFAN_SEND_BUSY_LOG_PATH?.trim();
+  if (override) return resolve(override);
+  return join(gcResolveDataRoot(env), "runtime", OSB_LOG_FILE);
+}
+
+function osbResolveWindowMs(env, explicitMs) {
+  if (typeof explicitMs === "number" && Number.isFinite(explicitMs) && explicitMs > 0) return explicitMs;
+  const raw = env.ANTIFAN_SEND_BUSY_WINDOW_MS?.trim();
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return OSB_DEFAULT_WINDOW_MS;
+}
+
+function osbResolveTimeoutMs(env, explicitMs) {
+  if (typeof explicitMs === "number" && Number.isFinite(explicitMs) && explicitMs > 0) {
+    return Math.min(15_000, Math.max(500, Math.floor(explicitMs)));
+  }
+  const raw = env.ANTIFAN_SEND_BUSY_TIMEOUT_MS?.trim();
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) return Math.min(15_000, Math.max(500, Math.floor(parsed)));
+  }
+  return OSB_DEFAULT_TIMEOUT_MS;
+}
+
+function osbResolveOrcaBin(env) {
+  const override = env.ANTIFAN_ORCA_BIN?.trim();
+  if (override) return override;
+  if (process.platform === "win32") {
+    const localAppData = env.LOCALAPPDATA?.trim();
+    if (localAppData) {
+      const candidate = join(localAppData, "Programs", "orca", "resources", "bin", "orca.exe");
+      if (existsSync(candidate)) return candidate;
+    }
+    return "orca.exe";
+  }
+  return "orca";
+}
+
+function osbDefaultRunOrca(args, { timeoutMs, env }) {
+  const bin = osbResolveOrcaBin(env);
+  const isNodeScript = /\.(?:mjs|cjs|js)$/i.test(bin);
+  const execPath = isNodeScript ? process.execPath : bin;
+  const execArgs = isNodeScript ? [bin, ...args] : args;
+  try {
+    const stdout = execFileSync(execPath, execArgs, {
+      encoding: "utf8",
+      timeout: timeoutMs,
+      windowsHide: true,
+      maxBuffer: 4 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return { ok: true, stdout: typeof stdout === "string" ? stdout : "", stderr: "", exitCode: 0 };
+  } catch (err) {
+    const stdout = typeof err?.stdout === "string" ? err.stdout : Buffer.isBuffer(err?.stdout) ? err.stdout.toString("utf8") : "";
+    const stderr = typeof err?.stderr === "string" ? err.stderr : Buffer.isBuffer(err?.stderr) ? err.stderr.toString("utf8") : "";
+    return {
+      ok: false,
+      stdout,
+      stderr,
+      exitCode: typeof err?.status === "number" ? err.status : null,
+      error: err?.code || err?.message || "orca CLI failed",
+    };
+  }
+}
+
+function osbSanitize(raw, maxLen = 200) {
+  const collapsed = String(raw ?? "")
+    .replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ")
+    .replace(OSB_SECRET_REDACT_RE, "[REDACTED]")
+    .replace(/\s+/g, " ")
+    .trim();
+  return collapsed.length > maxLen ? `${collapsed.slice(0, maxLen - 1)}…` : collapsed;
+}
+
+function osbAppendLog(entry, env = process.env) {
+  try {
+    const logPath = resolveOrcaSendBusyLogPathAgy(env);
+    mkdirSync(dirname(logPath), { recursive: true });
+    try {
+      const fd = openSync(logPath, "r");
+      try {
+        if (fstatSync(fd).size > OSB_LOG_ROTATE_BYTES) {
+          closeSync(fd);
+          const rotated = /\.jsonl$/i.test(logPath) ? logPath.replace(/\.jsonl$/i, ".1.jsonl") : `${logPath}.1`;
+          renameSync(logPath, rotated);
+        } else {
+          closeSync(fd);
+        }
+      } catch {
+        try {
+          closeSync(fd);
+        } catch {}
+      }
+    } catch {
+      // file does not exist yet
+    }
+    const cleanEntry = {
+      ts: entry.ts,
+      runtime: entry.runtime,
+      action: entry.action,
+      target: osbSanitize(entry.target, 160),
+      targetKind: entry.targetKind,
+      chatId: entry.chatId ? osbSanitize(entry.chatId, 96) : null,
+      lastActivityMinutes:
+        typeof entry.lastActivityMinutes === "number" && Number.isFinite(entry.lastActivityMinutes) && entry.lastActivityMinutes >= 0
+          ? Math.floor(entry.lastActivityMinutes)
+          : null,
+      workerState: entry.workerState ? osbSanitize(entry.workerState, 64) : null,
+      reason: osbSanitize(entry.reason, 80),
+      forceReason: entry.forceReason ? osbSanitize(entry.forceReason, 200) : null,
+    };
+    writeFileSync(logPath, `${JSON.stringify(cleanEntry)}\n`, { encoding: "utf8", flag: "a" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function osbParseJson(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) return null;
+  try {
+    const direct = JSON.parse(trimmed);
+    if (direct && typeof direct === "object" && !Array.isArray(direct)) return direct;
+  } catch {}
+  const start = trimmed.indexOf("{");
+  const end = trimmed.lastIndexOf("}");
+  if (start < 0 || end <= start) return null;
+  try {
+    const sliced = JSON.parse(trimmed.slice(start, end + 1));
+    if (sliced && typeof sliced === "object" && !Array.isArray(sliced)) return sliced;
+  } catch {}
+  return null;
+}
+
+function osbParseTsMs(value) {
+  if (typeof value === "number") return Number.isFinite(value) && value > 0 ? value : null;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (/^\d+$/.test(trimmed)) {
+      const n = Number(trimmed);
+      return Number.isFinite(n) && n > 0 ? n : null;
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
+function osbParseRelMinutes(value) {
+  if (typeof value !== "string") return null;
+  const text = value.trim().toLowerCase();
+  if (!text) return null;
+  if (text === "just now" || text === "now" || text === "<1m ago" || text === "< 1m ago") return 0;
+  if (/^\d+\s*(?:s|sec|secs|second|seconds)\b/.test(text)) return 0;
+  const min = /^(\d+)\s*(?:m|min|mins|minute|minutes)\b/.exec(text);
+  if (min?.[1]) {
+    const n = Number(min[1]);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+  }
+  const hr = /^(\d+)\s*(?:h|hr|hrs|hour|hours)\b/.exec(text);
+  if (hr?.[1]) {
+    const n = Number(hr[1]);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) * 60 : null;
+  }
+  const day = /^(\d+)\s*(?:d|day|days)\b/.exec(text);
+  if (day?.[1]) {
+    const n = Number(day[1]);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) * 1440 : null;
+  }
+  return null;
+}
+
+function osbStrLower(value) {
+  return typeof value === "string" ? value.trim().toLowerCase() : "";
+}
+
+function osbInterpretWorkerShow(payload, now) {
+  if (!payload || payload.ok === false) return null;
+  const result = record(payload.result ?? payload);
+  if (Object.keys(result).length === 0) return null;
+  const dispatchObj = record(result.dispatch);
+  const workerObj = record(result.worker);
+  const projectionObj = record(result.projection);
+  const stageObj = record(projectionObj.stage);
+  const livenessObj = record(projectionObj.liveness);
+  const evidenceObj = record(projectionObj.evidence);
+  const resourceObj = record(projectionObj.resource);
+  const observationObj = record(result.observation);
+
+  const completedAt = result.completedAt ?? dispatchObj.completedAt;
+  const activity = osbStrLower(result.activity ?? stageObj.activity);
+  const state = osbStrLower(result.state ?? workerObj.state ?? stageObj.worker);
+  const dispatchStatus = osbStrLower(dispatchObj.status ?? stageObj.dispatch);
+  const outcome = osbStrLower(result.outcome ?? projectionObj.outcome);
+  const liveness = osbStrLower(
+    typeof result.liveness === "string"
+      ? result.liveness
+      : (record(result.liveness).verdict ?? livenessObj.verdict ?? observationObj.status),
+  );
+  const terminalState = osbStrLower(result.terminalState ?? resourceObj.terminalState);
+
+  const labelParts = [liveness, activity || state || dispatchStatus].filter(Boolean);
+  const workerState = labelParts.length > 0 ? labelParts.join("/") : null;
+
+  let lastActivityMinutes = null;
+  for (const cand of [
+    result.lastActivityAt,
+    evidenceObj.lastObservedAt,
+    livenessObj.observedAt,
+    workerObj.updatedAt,
+    result.updatedAt,
+    dispatchObj.lastHeartbeatAt,
+    dispatchObj.dispatchedAt,
+  ]) {
+    const ts = osbParseTsMs(cand);
+    if (ts !== null) {
+      const ageMs = Math.max(0, now - ts);
+      if (Number.isFinite(ageMs)) {
+        lastActivityMinutes = Math.floor(ageMs / 60_000);
+        break;
+      }
+    }
+  }
+  if (lastActivityMinutes === null) {
+    lastActivityMinutes = osbParseRelMinutes(result.lastActivity);
+  }
+
+  if (completedAt !== null && completedAt !== undefined && String(completedAt).trim() !== "") {
+    return { busy: false, workerState: workerState ?? "completed", lastActivityMinutes };
+  }
+  if (
+    (activity && OSB_STOPPED_STATES.has(activity)) ||
+    (state && OSB_STOPPED_STATES.has(state)) ||
+    (dispatchStatus && OSB_STOPPED_STATES.has(dispatchStatus)) ||
+    (outcome && OSB_STOPPED_STATES.has(outcome))
+  ) {
+    return { busy: false, workerState, lastActivityMinutes };
+  }
+  if (liveness && OSB_DEAD_LIVENESS.has(liveness)) {
+    return { busy: false, workerState, lastActivityMinutes };
+  }
+  if (terminalState && OSB_STOPPED_TERMINAL.has(terminalState)) {
+    return { busy: false, workerState, lastActivityMinutes };
+  }
+
+  const busy =
+    (activity !== "" && OSB_ACTIVE_ACTIVITIES.has(activity)) ||
+    (activity === "" && liveness === "live" && (state === "" || OSB_ACTIVE_FALLBACK_STATES.has(state)));
+  return { busy, workerState, lastActivityMinutes };
+}
+
+function osbInterpretBotChats(payload, requestedBot, requestedChatId, now, windowMs) {
+  if (!payload || payload.ok === false) return null;
+  const result = record(payload.result ?? payload);
+  if (!Array.isArray(result.chats)) return null;
+  const botName = typeof result.bot === "string" && result.bot.trim().length > 0 ? result.bot.trim() : requestedBot;
+  const chats = result.chats.map((item) => record(item));
+
+  let targetChat;
+  if (requestedChatId) {
+    targetChat = chats.find((c) => typeof c.id === "string" && c.id.trim() === requestedChatId);
+  } else {
+    targetChat =
+      chats.find((c) => c.home === true && c.closed !== true) ??
+      chats.find((c) => c.home === true);
+  }
+  if (!targetChat) return { busy: false, botName, chatId: requestedChatId, lastActivityMinutes: null };
+
+  const chatId = typeof targetChat.id === "string" && targetChat.id.trim() ? targetChat.id.trim() : requestedChatId;
+  if (targetChat.closed === true) return { busy: false, botName, chatId, lastActivityMinutes: null };
+
+  const lastActivityMs = osbParseTsMs(targetChat.lastActivityAt);
+  if (lastActivityMs === null) return { busy: false, botName, chatId, lastActivityMinutes: null };
+  const ageMs = now - lastActivityMs;
+  if (!Number.isFinite(ageMs)) return { busy: false, botName, chatId, lastActivityMinutes: null };
+  const clampedAgeMs = Math.max(0, ageMs);
+  const lastActivityMinutes = Math.floor(clampedAgeMs / 60_000);
+  if (!Number.isFinite(lastActivityMinutes)) return { busy: false, botName, chatId, lastActivityMinutes: null };
+
+  return { busy: clampedAgeMs < windowMs, botName, chatId, lastActivityMinutes };
+}
+
+function osbQuoteShellArg(value) {
+  return /\s/.test(value) ? `"${value.replace(/"/g, '\\"')}"` : value;
+}
+
+function osbBuildRefusal(targetLabel, minutes, inspectCommand, missingForceReason) {
+  const safeMinutes = typeof minutes === "number" && Number.isFinite(minutes) && minutes >= 0 ? Math.floor(minutes) : 0;
+  if (missingForceReason) {
+    return (
+      `${ORCA_SEND_BUSY_CODE}: ${targetLabel} đang chạy (hoạt động ${safeMinutes} phút trước), ` +
+      `và ORCA_SEND_FORCE=1 thiếu lý do. Bắt buộc truyền kèm ORCA_SEND_FORCE_REASON='<lý do cụ thể>'; ` +
+      `đọc trạng thái bằng ${inspectCommand}; chỉ gửi khi đã dừng hoặc chết.`
+    );
+  }
+  return (
+    `${ORCA_SEND_BUSY_CODE}: ${targetLabel} đang chạy (hoạt động ${safeMinutes} phút trước). ` +
+    `Đọc trạng thái bằng ${inspectCommand}; chỉ gửi khi đã dừng hoặc chết; khẩn thì ORCA_SEND_FORCE=1 kèm lý do.`
+  );
+}
+
+function osbResolveBotNameFromList(botId, runOrca, timeoutMs, env) {
+  const listRes = runOrca(["bot", "list", "--json"], { timeoutMs, env });
+  if (!listRes.ok) return null;
+  const parsed = osbParseJson(listRes.stdout);
+  if (!parsed || parsed.ok === false) return null;
+  const result = record(parsed.result ?? parsed);
+  if (!Array.isArray(result.bots)) return null;
+  const lower = botId.toLowerCase();
+  for (const item of result.bots) {
+    const bot = record(item);
+    const id = typeof bot.id === "string" ? bot.id.trim().toLowerCase() : "";
+    const name = typeof bot.name === "string" ? bot.name.trim() : "";
+    if (id === lower && name) return name;
+  }
+  return null;
+}
+
+function osbWarn(onWarn, message) {
+  try {
+    if (typeof onWarn === "function") onWarn(message);
+    else process.stderr.write(`[orca-send-busy-gate] warn: ${osbSanitize(message, 200)}\n`);
+  } catch {}
+}
+
+export function evaluateOrcaSendBusyGateAgy(
+  mapped,
+  { env = process.env, now = Date.now(), windowMs, timeoutMs, runOrca = osbDefaultRunOrca, writeLog = true, onWarn } = {},
+) {
+  try {
+    if (!mapped || typeof mapped !== "object") return null;
+    const tool = canonicalGuardTool(mapped.toolName);
+    if (tool !== "bash") return null;
+    const command = record(mapped.input).command;
+    if (typeof command !== "string" || command.length === 0) return null;
+
+    const commands = extractOrcaSendCommandsAgy(command);
+    if (commands.length === 0) return null;
+
+    const effectiveNow = typeof now === "number" && Number.isFinite(now) ? now : Date.now();
+    const effectiveWindow = osbResolveWindowMs(env, windowMs);
+    const effectiveTimeout = osbResolveTimeoutMs(env, timeoutMs);
+
+    for (const cmd of commands) {
+      if (cmd.isRemote) continue;
+      const forceEnabled = (cmd.inlineEnv.ORCA_SEND_FORCE ?? env.ORCA_SEND_FORCE ?? "").trim() === "1";
+      const forceReason = (cmd.inlineEnv.ORCA_SEND_FORCE_REASON ?? env.ORCA_SEND_FORCE_REASON ?? "").trim();
+
+      if (cmd.targetKind === "dispatch") {
+        const targetLabel = `dispatch:${cmd.targetId}`;
+        const inspectCmd = `orca orchestration worker-show --dispatch ${osbQuoteShellArg(cmd.targetId)}`;
+        const res = runOrca(["orchestration", "worker-show", "--dispatch", cmd.targetId, "--json"], {
+          timeoutMs: effectiveTimeout,
+          env,
+        });
+        if (!res.ok) {
+          if (forceEnabled && forceReason.length > 0) {
+            if (writeLog) {
+              osbAppendLog(
+                {
+                  ts: new Date(effectiveNow).toISOString(),
+                  runtime: "agy",
+                  action: "forced",
+                  target: targetLabel,
+                  targetKind: "dispatch",
+                  chatId: null,
+                  lastActivityMinutes: null,
+                  workerState: null,
+                  reason: "forced_inspect_unavailable",
+                  forceReason,
+                },
+                env,
+              );
+            }
+          } else {
+            osbWarn(onWarn, `worker-show failed for ${targetLabel}: ${res.error ?? res.stderr ?? "unknown error"}`);
+          }
+          continue;
+        }
+        const parsed = osbParseJson(res.stdout);
+        const inspected = parsed ? osbInterpretWorkerShow(parsed, effectiveNow) : null;
+        if (!inspected) {
+          osbWarn(onWarn, `worker-show returned unparsable JSON for ${targetLabel}`);
+          continue;
+        }
+        if (!inspected.busy) continue;
+
+        if (forceEnabled && forceReason.length > 0) {
+          if (writeLog) {
+            osbAppendLog(
+              {
+                ts: new Date(effectiveNow).toISOString(),
+                runtime: "agy",
+                action: "forced",
+                target: targetLabel,
+                targetKind: "dispatch",
+                chatId: null,
+                lastActivityMinutes: inspected.lastActivityMinutes,
+                workerState: inspected.workerState,
+                reason: "forced_by_env",
+                forceReason,
+              },
+              env,
+            );
+          }
+          continue;
+        }
+
+        if (writeLog) {
+          osbAppendLog(
+            {
+              ts: new Date(effectiveNow).toISOString(),
+              runtime: "agy",
+              action: "blocked",
+              target: targetLabel,
+              targetKind: "dispatch",
+              chatId: null,
+              lastActivityMinutes: inspected.lastActivityMinutes,
+              workerState: inspected.workerState,
+              reason: forceEnabled ? "force_missing_reason" : "dispatch_working",
+              forceReason: null,
+            },
+            env,
+          );
+        }
+        return osbBuildRefusal(targetLabel, inspected.lastActivityMinutes, inspectCmd, forceEnabled);
+      }
+
+      // Bot target
+      let botQuery = cmd.targetId;
+      let chatsRes = runOrca(["bot", "chats", "--bot", botQuery, "--json"], {
+        timeoutMs: effectiveTimeout,
+        env,
+      });
+      if (!chatsRes.ok && OSB_UUID_RE.test(botQuery)) {
+        const resolvedName = osbResolveBotNameFromList(botQuery, runOrca, effectiveTimeout, env);
+        if (resolvedName) {
+          botQuery = resolvedName;
+          chatsRes = runOrca(["bot", "chats", "--bot", botQuery, "--json"], {
+            timeoutMs: effectiveTimeout,
+            env,
+          });
+        }
+      }
+      if (!chatsRes.ok) {
+        if (forceEnabled && forceReason.length > 0) {
+          if (writeLog) {
+            osbAppendLog(
+              {
+                ts: new Date(effectiveNow).toISOString(),
+                runtime: "agy",
+                action: "forced",
+                target: cmd.chat ? `bot:${botQuery} (chat ${cmd.chat})` : `bot:${botQuery}`,
+                targetKind: "bot",
+                chatId: cmd.chat,
+                lastActivityMinutes: null,
+                workerState: null,
+                reason: "forced_inspect_unavailable",
+                forceReason,
+              },
+              env,
+            );
+          }
+        } else {
+          osbWarn(onWarn, `bot chats failed for bot:${botQuery}: ${chatsRes.error ?? chatsRes.stderr ?? "unknown error"}`);
+        }
+        continue;
+      }
+
+      const parsed = osbParseJson(chatsRes.stdout);
+      const inspected = parsed
+        ? osbInterpretBotChats(parsed, botQuery, cmd.chat, effectiveNow, effectiveWindow)
+        : null;
+      if (!inspected) {
+        osbWarn(onWarn, `bot chats returned unparsable JSON for bot:${botQuery}`);
+        continue;
+      }
+      if (!inspected.busy) continue;
+
+      const targetLabel = inspected.chatId ? `bot:${inspected.botName} (chat ${inspected.chatId})` : `bot:${inspected.botName}`;
+      const inspectCmd = `orca bot chats --bot ${osbQuoteShellArg(inspected.botName)} --json`;
+
+      if (forceEnabled && forceReason.length > 0) {
+        if (writeLog) {
+          osbAppendLog(
+            {
+              ts: new Date(effectiveNow).toISOString(),
+              runtime: "agy",
+              action: "forced",
+              target: targetLabel,
+              targetKind: "bot",
+              chatId: inspected.chatId,
+              lastActivityMinutes: inspected.lastActivityMinutes,
+              workerState: null,
+              reason: "forced_by_env",
+              forceReason,
+            },
+            env,
+          );
+        }
+        continue;
+      }
+
+      if (writeLog) {
+        osbAppendLog(
+          {
+            ts: new Date(effectiveNow).toISOString(),
+            runtime: "agy",
+            action: "blocked",
+            target: targetLabel,
+            targetKind: "bot",
+            chatId: inspected.chatId,
+            lastActivityMinutes: inspected.lastActivityMinutes,
+            workerState: null,
+            reason: forceEnabled ? "force_missing_reason" : "bot_chat_recent_activity",
+            forceReason: null,
+          },
+          env,
+        );
+      }
+      return osbBuildRefusal(targetLabel, inspected.lastActivityMinutes, inspectCmd, forceEnabled);
+    }
+
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 const WORKER_DISPATCH_TOOLS = new Set(["terminal.create", "terminal.write"]);
 
 async function main() {
@@ -2124,6 +2984,7 @@ async function main() {
       denial =
         soloDevCliSafetyDenial(mapped, input.cwd) ??
         (await appRestartDenial(mapped)) ??
+        evaluateOrcaSendBusyGateAgy(mapped) ??
         evaluateGoogleConnectorGateAgy({ mapped, hookInput: input, sessionId: googleSessionId });
     }
     if (denial) emitAndExit(JSON.stringify({ decision: "deny", reason: denial }));
@@ -2153,7 +3014,10 @@ async function main() {
       else emitAndExit("{\"decision\":\"allow\"}");
       return;
     }
-    const denial = soloDevCliSafetyDenial(preMapped, input.cwd) ?? (await appRestartDenial(preMapped));
+    const denial =
+      soloDevCliSafetyDenial(preMapped, input.cwd) ??
+      (await appRestartDenial(preMapped)) ??
+      evaluateOrcaSendBusyGateAgy(preMapped);
     if (denial) {
       emitAndExit(JSON.stringify({ decision: "deny", reason: denial }));
       return;

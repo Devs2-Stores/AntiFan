@@ -80,7 +80,7 @@ test("install bundles each hook, supersedes the legacy .ts, and records a manife
   assert.equal(manifest.schema, 1);
   assert.deepEqual(
     manifest.hooks.map((entry) => entry.id).sort(),
-    ["edit-guard", "google-connector-gate", "leader-guard", "playwright-gate", "run-state", "spawn-ram-gate", "theme-qa-gate"],
+    ["edit-guard", "google-connector-gate", "leader-guard", "orca-send-busy-gate", "playwright-gate", "run-state", "spawn-ram-gate", "theme-qa-gate"],
   );
   const googleGate = hookPath(agentDir, "pre", "antifan-z-google-connector-gate.js");
   assert.ok(fs.existsSync(googleGate), "antifan-z-google-connector-gate.js installed");
@@ -97,6 +97,17 @@ test("install bundles each hook, supersedes the legacy .ts, and records a manife
     preFiles.indexOf("antifan-leader-guard.js") < preFiles.indexOf("antifan-z-google-connector-gate.js"),
     `antifan-leader-guard.js must sort before antifan-z-google-connector-gate.js (${preFiles.join(", ")})`,
   );
+  assert.ok(
+    preFiles.indexOf("antifan-orca-send-busy-gate.js") < preFiles.indexOf("antifan-z-google-connector-gate.js"),
+    `antifan-orca-send-busy-gate.js must sort before antifan-z-google-connector-gate.js (${preFiles.join(", ")})`,
+  );
+  const orcaSendGate = hookPath(agentDir, "pre", "antifan-orca-send-busy-gate.js");
+  assert.ok(fs.existsSync(orcaSendGate), "antifan-orca-send-busy-gate.js installed");
+  const orcaSendGateSource = fs.readFileSync(orcaSendGate, "utf8");
+  assert.ok(orcaSendGateSource.startsWith("/* AntiFan hook"), "orca-send-busy-gate banner present");
+  assert.ok(/export\s*\{[^}]*as default/.test(orcaSendGateSource), "orca-send-busy-gate factory is an ESM default export");
+  assert.ok(!orcaSendGateSource.includes("module.exports"), "no CJS export shape in orca-send-busy-gate");
+  assert.ok(!/^\s*(?:const|var)\s+\w+\s*=\s*require\(/m.test(orcaSendGateSource), "no top-level require() in orca-send-busy-gate");
   const googleGateSource = fs.readFileSync(googleGate, "utf8");
   assert.ok(googleGateSource.startsWith("/* AntiFan hook"), "google-connector-gate banner present");
   assert.ok(/export\s*\{[^}]*as default/.test(googleGateSource), "google-connector-gate factory is an ESM default export");

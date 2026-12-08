@@ -1771,6 +1771,8 @@ const ORCA_PATH_QUOTED = String.raw`(?:[A-Za-z]:[\\/](?:[A-Za-z0-9._-](?:[A-Za-z
 const ORCA_HEAD_RE = new RegExp(`^(?:${ORCA_PATH_UNQUOTED}|"${ORCA_PATH_QUOTED}"|'${ORCA_PATH_QUOTED}')$`, "i");
 /** Environment words that may lead a data-only segment: none of them loads a config, a pager or a program. */
 const DATA_ENV_WORD_RE = /^(?:NO_COLOR|FORCE_COLOR|LC_ALL|LANG|TZ|CI)=/;
+/** Emergency override variables permitted solely as inline prefixes before `orca orchestration send`. */
+const ORCA_SEND_FORCE_ENV_RE = /^(?:ORCA_SEND_FORCE|ORCA_SEND_FORCE_REASON)=/;
 /** The only redirections a data-only segment may carry. */
 const DATA_REDIRECTS: Record<string, true> = { "2>/dev/null": true, "2>&1": true, ">/dev/null": true };
 /**
@@ -1960,11 +1962,24 @@ function dataOnlySegmentInfo(segment: string): { from: number; commandName: stri
   }
   let first = 0;
   while (first < tokens.length && DATA_ENV_WORD_RE.test(tokens[first]?.text ?? "")) first += 1;
+  const forceEnvStart = first;
+  while (first < tokens.length && ORCA_SEND_FORCE_ENV_RE.test(tokens[first]?.text ?? "")) first += 1;
+  const hasOrcaForceEnv = first > forceEnvStart;
   const head = tokens[first];
   if (head === undefined) return null;
   const named = /^([A-Za-z]+)(?:\.exe)?$/i.exec(head.text);
   const name = named?.[1]?.toLowerCase() ?? "";
   const args = tokens.slice(first + 1).filter((token) => DATA_REDIRECTS[token.text] !== true);
+  if (hasOrcaForceEnv) {
+    const forceToken = tokens[forceEnvStart];
+    const isOrcaSend =
+      forceToken !== undefined &&
+      (name === "orca" || ORCA_HEAD_RE.test(head.text)) &&
+      (args[0]?.text ?? "") === "orchestration" &&
+      (args[1]?.text ?? "") === "send" &&
+      orcaArgsOk(args);
+    return isOrcaSend ? { from: forceToken.start, commandName: "orca" } : null;
+  }
   const from = head.start + head.text.length;
   if (name === "gh") return ghArgsOk(args) ? { from, commandName: "gh" } : null;
   if (name === "orca" || ORCA_HEAD_RE.test(head.text)) return orcaArgsOk(args) ? { from, commandName: "orca" } : null;
