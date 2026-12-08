@@ -2969,6 +2969,27 @@ test('the prelude shell engine and nested bash tool calls are process sinks judg
   for (const cell of allowed) assert.equal(themePolicy.planEvalThemeCode(cell).decision, 'allow', cell);
 });
 
+test('Orca bot display names (Dev Shopify, Theme Devs2, Theme F1GENZ) in eval cells do not trip REFUSED_THEME_VIA_EVAL', () => {
+  const allowed = [
+    'import subprocess\nBOTS = ["Leader","Tiểu Tài F1GENZ","Dev App","Dev Shopify","Theme Devs2","Theme F1GENZ"]\nsubprocess.run(["orca","bot","item","list"])',
+    'dest=Path(sh("printenv ORCA_CHAT_SCRATCH_DIR").strip())/"a.html"; await tool.write({"path":str(dest),"content":"<img alt=\\"Dev Shopify: thỏ, Theme Devs2: tắc kè, Theme F1GENZ: rùa\\">"})',
+    'import asyncio\nnames=["Leader","Dev Shopify","Theme Devs2","Theme F1GENZ"]\nawait tool.bash({"command":"orca bot item list"})',
+  ];
+  for (const cell of allowed) assert.equal(themePolicy.planEvalThemeCode(cell).decision, 'allow', cell);
+
+  const blocked = [
+    'import subprocess\nsubprocess.run(["shopify", "theme", "push"])',
+    'import subprocess\nsubprocess.run(["Shopify", "theme", "push"])',
+    'import subprocess\nsubprocess.run("Dev shopify theme push", shell=True)',
+    'import subprocess\nsubprocess.run("echo \'Dev Shopify\' && shopify theme push", shell=True)',
+    'import subprocess\nsubprocess.run(["hrv", "theme", "push"])',
+    'import subprocess\nsubprocess.run("shopify theme Devs2", shell=True)',
+    'import subprocess\nsubprocess.run("Shopify Theme push", shell=True)',
+    'import subprocess\nsubprocess.run("echo \'Theme Devs2\' && hrv theme push", shell=True)',
+  ];
+  for (const cell of blocked) assert.equal(themePolicy.planEvalThemeCode(cell).decision, 'block', cell);
+});
+
 // ---------------------------------------------------------------------------
 // otp-inbox read key: a Leader worker may not read, print or list it (review finding 9)
 // ---------------------------------------------------------------------------

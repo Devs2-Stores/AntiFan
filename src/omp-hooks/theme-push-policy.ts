@@ -1080,19 +1080,30 @@ function snippetOf(text: string, from: number, to: number): string {
  * and `C:/Users/x/AppData/Roaming/npm/HRV theme push` run the CLI, while a folder named after it
  * (`cd ".../S2 Corporate/Haravan" && rg ...`) is a statement of its own.
  */
+const ORCA_BOT_THEME_SUFFIX_RE = /^\s+(?:Devs2|F1GENZ)(?![A-Za-z0-9_])/;
+const ORCA_BOT_DEV_PREFIX_RE = /(?:^|[^A-Za-z0-9_])Dev\s+$/;
+
 function themeMentionSnippet(text: string): string | null {
   const themeAt: number[] = [];
-  for (const match of text.matchAll(THEME_WORD_RE)) themeAt.push((match.index ?? 0) + match[0].length - "theme".length);
+  for (const match of text.matchAll(THEME_WORD_RE)) {
+    const at = (match.index ?? 0) + match[0].length - "theme".length;
+    // Orca bot display names (`Theme Devs2`, `Theme F1GENZ`) are proper nouns, not the `theme` subcommand.
+    if (text.slice(at, at + 5) === "Theme" && ORCA_BOT_THEME_SUFFIX_RE.test(text.slice(at + 5))) continue;
+    themeAt.push(at);
+  }
   if (themeAt.length === 0) return null;
   for (const match of text.matchAll(CLI_OCCURRENCE_RE)) {
     const word = match[1] ?? "";
     const end = (match.index ?? 0) + match[0].length;
+    const start = end - word.length;
+    // Orca bot display name `Dev Shopify` is a proper noun, not the `shopify` CLI.
+    if (word === "Shopify" && ORCA_BOT_DEV_PREFIX_RE.test(text.slice(0, start))) continue;
     const before = match[0].length > word.length ? match[0].charAt(0) : "";
     const next = themeAt.find((at) => at >= end);
     if (next === undefined) continue;
     const pathQualified = before === "/" || before === "\\";
     if (pathQualified && /[;&|\r\n]/.test(text.slice(end, next))) continue;
-    return snippetOf(text, end - word.length, next + "theme".length);
+    return snippetOf(text, start, next + "theme".length);
   }
   return null;
 }
