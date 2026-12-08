@@ -9,7 +9,9 @@ import * as fs from 'node:fs';
 import path from 'node:path';
 import { app, net, clipboard, Rectangle, BrowserWindow } from 'electron';
 import { AntiFanTab, SplitPaneId, AntiFanPickedElement } from '../../shared/contracts';
-import { CapabilityError } from '../../shared/control-plane-contracts';
+import { CapabilityError, isPersonalOwnerProjectId } from '../../shared/control-plane-contracts';
+import { createForMeLockedError, isPersonalOwnerPartitionName } from '../security/personal-owner-lock';
+import { isPersonalOwnerSession } from './browser-session-partition';
 import { JsDialogTracker, describeJsDialog, dialogOpenError, type JsDialogAnswer, type JsDialogAnswered, type JsDialogDescription, type OpenJsDialog } from './js-dialog-tracker';
 import { hwndOf, listOwnedMessageBoxes, postClose } from './native-dialog-boxes';
 import { FONT_FINDER_SCRIPT, FONT_FINDER_CLEANUP_SCRIPT } from './font-finder';
@@ -414,6 +416,8 @@ export interface TabDevToolsContext {
   cdpDrainSelfCleanMs?: number;
   /** Test override for painting-host sticky TTL on occluded foreground windows (defaults to 30_000 ms). */
   paintingHostStickyTtlMs?: number;
+  /** True when `wc` belongs to the personal-owner ("For Me") workspace and must remain CDP-free. */
+  isPersonalOwnerWebContents?: (wc: Electron.WebContents) => boolean;
 }
 export interface TabDevToolsStats {
   attachedWebContentsCount: number;
@@ -724,6 +728,20 @@ export class TabDevToolsHost {
   constructor(ctx: TabDevToolsContext) {
     this.ctx = ctx;
     liveJsDialogTrackers.add(this.jsDialogs);
+  }
+  private isPersonalOwnerWebContents(wc: Electron.WebContents | null | undefined): boolean {
+    if (!wc) return false;
+    if (this.ctx.isPersonalOwnerWebContents?.(wc)) return true;
+    const sess = (wc as unknown as { session?: Electron.Session }).session;
+    if (sess && isPersonalOwnerSession(sess)) return true;
+    try {
+      for (const [, tab] of this.ctx.getAllTabs()) {
+        if (tab.view?.webContents === wc || tab.mobileView?.webContents === wc) {
+          return isPersonalOwnerProjectId(tab.projectId) || isPersonalOwnerPartitionName(tab.state?.partition);
+        }
+      }
+    } catch {}
+    return false;
   }
   public getIsFontFinderActive(): boolean { return this.isFontFinderActive; }
   public setIsFontFinderActive(val: boolean): void { this.isFontFinderActive = val; }
@@ -1434,6 +1452,9 @@ export class TabDevToolsHost {
     if (!wc || wc.isDestroyed()) {
       throw new Error(`WebContents is destroyed or unavailable for CDP method ${method}`);
     }
+    if (this.isPersonalOwnerWebContents(wc)) {
+      throw createForMeLockedError(`CDP command ${method} is disabled for personal project "For Me".`);
+    }
     const wcId = wc.id;
 
     // A page parked in a JavaScript dialog answers nothing until the dialog is answered, so new
@@ -1716,6 +1737,7 @@ export class TabDevToolsHost {
    */
   public armJsDialogs(wc: Electron.WebContents): void {
     if (this.jsDialogsDisposed || !wc || wc.isDestroyed()) return;
+    if (this.isPersonalOwnerWebContents(wc)) return;
     const dbg = wc.debugger;
     if (!dbg || typeof dbg.on !== 'function' || typeof dbg.sendCommand !== 'function' || typeof dbg.isAttached !== 'function' || typeof dbg.attach !== 'function') return;
     const wcId = wc.id;
@@ -1731,7 +1753,9 @@ export class TabDevToolsHost {
       // dialog capability reported none. The record is kept and the answer path asks the page itself.
       // A committed navigation and a gone renderer clear it below.
       dbg.on('detach', () => {
-        setImmediate(() => this.armJsDialogs(wc));
+        setImmediate(() => {
+          if (!this.isPersonalOwnerWebContents(wc)) this.armJsDialogs(wc);
+        });
       });
       if (typeof wc.on === 'function') {
         // A committed main-frame document is one the dialog no longer belongs to: a page parked in a

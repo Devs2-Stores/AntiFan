@@ -244,6 +244,7 @@ describe('NativeTabHost pauseIdleMedia / resumeIdleMedia', () => {
 
     const baseNow = Date.now();
     const urgentNow = baseNow + URGENT_HIDDEN_MS + 1000;
+    assert.equal(fullHost.urgentDiscardCandidate(baseNow), null);
     const candidate = fullHost.urgentDiscardCandidate(urgentNow);
     assert.equal(candidate?.tabId, 'tab-1');
     assert.equal(fullHost.isTabPlayingMedia('tab-1', tab, { ignoreFrozenMedia: true, now: urgentNow }), false);

@@ -22,12 +22,14 @@ export interface ChildProcessGoneDetails {
 export interface LiveTabSummary {
   id: string;
   url?: string;
+  personalOwner?: boolean;
 }
 
 export interface AffectedTabRecord {
   tabId: string;
   host: string;
   path: string;
+  personalOwner?: boolean;
 }
 
 export type ChildProcessGoneScope = 'all-tabs' | 'unknown';
@@ -73,6 +75,10 @@ export function describeChildProcessGone(
     ...(details.serviceName ? { serviceName: details.serviceName } : {}),
     affectedScope: servesEveryPage ? 'all-tabs' : 'unknown',
     affectedTabCount: affected.length,
-    affectedTabs: affected.slice(0, MAX_AFFECTED_TABS).map((tab) => ({ tabId: tab.id, ...hostAndPath(tab.url) })),
+    affectedTabs: affected.slice(0, MAX_AFFECTED_TABS).map((tab) => (
+      tab.personalOwner === true
+        ? { tabId: tab.id, host: '', path: '', personalOwner: true }
+        : { tabId: tab.id, ...hostAndPath(tab.url) }
+    )),
   };
 }

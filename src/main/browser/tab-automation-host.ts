@@ -8,6 +8,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { SplitPaneId } from '../../shared/contracts';
 import { CapabilityError } from '../../shared/control-plane-contracts';
+import { isPersonalOwnerPartitionName } from '../security/personal-owner-lock';
 import { dialogOfError, isDialogOpenError } from './js-dialog-tracker';
 import { AGENT_BROWSER_SCRIPT, sanitizeHighlightColor } from './agent-browser';
 import { SemanticRefRegistry, makeTargetKey, SnapshotFindResult } from './semantic-ref-registry';
@@ -291,6 +292,8 @@ export interface TabAutomationContext {
   getLastNavigationFailure?: (tabId: string) => { cause: string; message: string; timedOut: boolean } | undefined;
   /** Note user/agent interaction on a tab so adaptive screenshot settle stays protective immediately afterwards. */
   noteVisualActivity?: (tabId: string, at?: number) => void;
+  /** True when `wc` belongs to the personal-owner ("For Me") workspace and must remain CDP-free. */
+  isPersonalOwnerWebContents?: (wc: Electron.WebContents) => boolean;
 }
 
 const UPLOAD_CONTROL_CHAR_RE = /[\x00-\x1f]/;
@@ -386,6 +389,30 @@ export class TabAutomationHost {
 
   constructor(ctx: TabAutomationContext) {
     this.ctx = ctx;
+  }
+
+  private isPersonalOwnerWebContents(wc: Electron.WebContents | null | undefined): boolean {
+    if (!wc) return false;
+    if (this.ctx.isPersonalOwnerWebContents?.(wc)) return true;
+    const sess = (wc as unknown as { session?: Record<string, unknown> }).session;
+    if (!sess) return false;
+    try {
+      const { isPersonalOwnerSession } = require('./browser-session-partition') as typeof import('./browser-session-partition');
+      if (isPersonalOwnerSession(sess as unknown as Electron.Session)) return true;
+    } catch {}
+    try {
+      const rawStoragePath = typeof (sess as { getStoragePath?: () => unknown }).getStoragePath === 'function'
+        ? (sess as { getStoragePath: () => unknown }).getStoragePath()
+        : (sess as { storagePath?: unknown }).storagePath;
+      if (typeof rawStoragePath === 'string') {
+        if (/(?:^|[\\/])partitions[\\/]for-me-owner(?:-[a-z0-9_-]+)?(?:[\\/]|$)/i.test(rawStoragePath)) {
+          return true;
+        }
+        const tail = rawStoragePath.split(/[\\/]/).filter(Boolean).pop();
+        if (tail && isPersonalOwnerPartitionName(`persist:${tail}`)) return true;
+      }
+    } catch {}
+    return false;
   }
 
   private resolveAutomationTargetId(tabId?: string, actionName = 'Agent action'): string {
@@ -696,6 +723,9 @@ export class TabAutomationHost {
     secret?: boolean,
     driftGuard?: DocumentDrift
   ): Promise<{ success: boolean; data?: unknown; reason?: string; executionTier?: 'cdp_trusted' | 'isolated_synthetic' }> {
+    if (this.isPersonalOwnerWebContents(wc)) {
+      return { success: false, reason: 'Debugger is disabled for personal project "For Me".' };
+    }
     // 1. Focus element and select in isolated world
     const rawRes = await this.executeInIsolatedWorld(wc, focusScript);
     const res = validateActionResponse(rawRes);
@@ -884,6 +914,9 @@ export class TabAutomationHost {
     presetId?: string,
     driftGuard?: DocumentDrift
   ): Promise<{ success: boolean; data?: unknown; reason?: string; fallbackNeeded?: boolean; executionTier?: 'cdp_trusted' | 'isolated_synthetic' }> {
+    if (this.isPersonalOwnerWebContents(wc)) {
+      return { success: false, fallbackNeeded: false, reason: 'Debugger is disabled for personal project "For Me".' };
+    }
     let clickX = x;
     let clickY = y;
     let rect: { x: number; y: number; width: number; height: number; centerX?: number; centerY?: number } | undefined = undefined;
@@ -1125,6 +1158,9 @@ export class TabAutomationHost {
     targetSelector?: string,
     driftGuard?: DocumentDrift
   ): Promise<{ success: boolean; data?: unknown; reason?: string; fallbackNeeded?: boolean; executionTier?: 'cdp_trusted' | 'isolated_synthetic' }> {
+    if (this.isPersonalOwnerWebContents(wc)) {
+      return { success: false, fallbackNeeded: false, reason: 'Debugger is disabled for personal project "For Me".' };
+    }
     let hoverX = x;
     let hoverY = y;
     let rect: { x: number; y: number; width: number; height: number; centerX?: number; centerY?: number } | undefined = undefined;

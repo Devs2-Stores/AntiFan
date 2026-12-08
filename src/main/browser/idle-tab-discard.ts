@@ -32,6 +32,7 @@ export interface IdleTabDiscardCandidate {
   url?: string;
   alreadyDiscarded?: boolean;
   isVisible?: boolean;
+  isPersonalOwnerActive?: boolean;
   isPinned?: boolean;
   isLoading?: boolean;
   isPopup?: boolean;
@@ -58,6 +59,7 @@ export type IdleTabDiscardRefusal =
   | 'disabled'
   | 'already-discarded'
   | 'visible'
+  | 'personal-owner-active'
   | 'pinned'
   | 'loading'
   | 'oauth-popup'
@@ -189,6 +191,9 @@ export function evaluateIdleTabDiscard(
   }
   if (tab.isVisible === true) {
     return { discard: false, reason: 'visible' };
+  }
+  if (tab.isPersonalOwnerActive === true) {
+    return { discard: false, reason: 'personal-owner-active' };
   }
   if (tab.isPinned === true) {
     return { discard: false, reason: 'pinned' };

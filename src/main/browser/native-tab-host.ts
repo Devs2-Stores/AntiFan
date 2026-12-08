@@ -43,7 +43,7 @@ import {
   MAC_DESKTOP_USER_AGENT,
 } from './device-presets';
 import { chromeSessionUserAgent, chromeUserAgentMetadata, DEFAULT_ACCEPT_LANGUAGE } from './google-auth-identity';
-import { configureBrowserSessionPartition, deriveCapsulePartition, unconfigureBrowserSessionPartition, type BrowserSessionUserAgentMode } from './browser-session-partition';
+import { configureBrowserSessionPartition, deriveCapsulePartition, isPersonalOwnerSession, unconfigureBrowserSessionPartition, type BrowserSessionUserAgentMode } from './browser-session-partition';
 import { cookieJarNameOfPartition, deriveCookieJarPartition, isCookieJarPartition, isValidCookieJarName } from './cookie-jar';
 import { TabDiagnosticsManager, computeOrigin, normalizeConsoleLevel } from './tab-diagnostics';
 import { describeClosedTab, recordClosedTab, type ClosedTabInfo, type ClosedTabRecord } from './closed-tab-record';
@@ -2155,6 +2155,7 @@ export class NativeTabHost extends EventEmitter {
             focused: alive && typeof win.isFocused === 'function' ? win.isFocused() : false,
           };
         },
+        isPersonalOwnerWebContents: (wc) => this.isPersonalOwnerWebContents(wc),
       });
     }
     return this.devToolsHost;
@@ -2193,6 +2194,7 @@ export class NativeTabHost extends EventEmitter {
         navigateAndWait: (tabId, inputUrl, wait) => this.navigateAndWait(tabId, inputUrl, wait),
         getLastNavigationFailure: (tabId) => this.getLastNavigationFailure(tabId),
         noteVisualActivity: (tabId, at) => this.noteVisualActivity(tabId, at),
+        isPersonalOwnerWebContents: (wc) => this.isPersonalOwnerWebContents(wc),
       });
     }
     return this.automationHost;
@@ -2770,6 +2772,32 @@ export class NativeTabHost extends EventEmitter {
   public isPersonalOwnerHost(): boolean {
     const owner = this.shell?.owner;
     return Boolean(owner && owner.kind === 'project' && isPersonalOwnerProjectId(owner.projectId));
+  }
+
+  public ownsWebContents(wc: Electron.WebContents | null | undefined): boolean {
+    if (!wc) return false;
+    if (this.tabByWebContents?.has(wc)) return true;
+    for (const tab of this.tabs?.values() ?? []) {
+      if (tab.view?.webContents === wc || tab.mobileView?.webContents === wc) return true;
+    }
+    return false;
+  }
+
+  public isPersonalOwnerWebContents(wc: Electron.WebContents | null | undefined): boolean {
+    if (this.isPersonalOwnerHost()) return true;
+    if (!wc) return false;
+    try {
+      const sess = (wc as unknown as { session?: Electron.Session }).session;
+      if (sess && isPersonalOwnerSession(sess)) return true;
+    } catch {}
+    const indexed = this.tabByWebContents?.get(wc);
+    if (indexed && this.isPersonalOwnerTabRecord(indexed.tab)) return true;
+    for (const tab of this.tabs?.values() ?? []) {
+      if (tab.view?.webContents === wc || tab.mobileView?.webContents === wc) {
+        return this.isPersonalOwnerTabRecord(tab);
+      }
+    }
+    return false;
   }
 
   private getPersonalSeededSet(): Set<string> {
@@ -6879,7 +6907,10 @@ export class NativeTabHost extends EventEmitter {
       // The view never had a surface while it was outside the window, so the window has
       // to lay it out before its renderer can commit a frame.
       this.layOutDetachedView(activeTab.view);
-      recordLifecycleEvent('tabhost.presentedViewReattached', { tabId: this.activeTabId });
+      recordLifecycleEvent('tabhost.presentedViewReattached', {
+        tabId: this.activeTabId,
+        ...(this.isPersonalOwnerHost() ? { personalOwner: true } : {}),
+      });
     } else if (recyclePresentedLayer) {
       // Recycle even when an attach-for-capture count is held. A leaked or hung
       // capture used to skip this and leave the user on a white DirectComposition
@@ -6925,7 +6956,12 @@ export class NativeTabHost extends EventEmitter {
     // trigger is still journaled so an incident timeline shows every event that arrived.
     const now = Date.now();
     if (now - this.lastResurfaceAtMs < PRESENTED_VIEW_RESURFACE_DEDUPE_MS) {
-      recordLifecycleEvent('tabhost.presentedViewResurfaced', { trigger, tabId: this.activeTabId, skipped: 'deduped' });
+      recordLifecycleEvent('tabhost.presentedViewResurfaced', {
+        trigger,
+        tabId: this.activeTabId,
+        skipped: 'deduped',
+        ...(this.isPersonalOwnerHost() ? { personalOwner: true } : {}),
+      });
       return false;
     }
     const activeTab = this.activeTabId && this.tabs ? this.tabs.get(this.activeTabId) : null;
@@ -6942,6 +6978,7 @@ export class NativeTabHost extends EventEmitter {
       attached: this.isTabViewAttached(view),
       crashed: typeof wc.isCrashed === 'function' ? wc.isCrashed() : null,
       bounds: typeof view.getBounds === 'function' ? view.getBounds() : null,
+      ...(this.isPersonalOwnerHost() ? { personalOwner: true } : {}),
     });
     this.reassertPresentedView();
     // Dropping and re-adding the view can take keyboard focus from the page the user was in.
@@ -9399,12 +9436,12 @@ export class NativeTabHost extends EventEmitter {
       }
     };
 
-    // Page has to be enabled before a dialog appears for it to be answerable over CDP at all.
-    this.getDevToolsHost().armJsDialogs(wc);
     const ownerTab = this.tabs.get(id);
     const isPersonal = this.isPersonalOwnerHost()
       || Boolean(ownerTab && (isPersonalOwnerProjectId(ownerTab.projectId) || isPersonalOwnerPartitionName(ownerTab.state.partition)));
     if (!isPersonal) {
+      // Page has to be enabled before a dialog appears for it to be answerable over CDP at all.
+      this.getDevToolsHost().armJsDialogs(wc);
       const isBgTab = id !== this.activeTabId;
       this.networkTracker.getNetworkLog?.().setTabBackground?.(id, isBgTab);
       if (!isBgTab) {
@@ -9929,7 +9966,19 @@ export class NativeTabHost extends EventEmitter {
             }
           },
           createOAuthPopup: (windowOptions, url) => this.openOAuthPopupTab(id, windowOptions, url),
-          onDecision: (decision) => recordLifecycleEvent('oauth.windowOpen', { ...decision, openerTabId: id }),
+          onDecision: (decision) => {
+            if (isPersonal || this.isPersonalOwnerTabRecord(this.tabs.get(id))) {
+              recordLifecycleEvent('oauth.windowOpen', {
+                decision: decision.decision,
+                disposition: decision.disposition,
+                hasFeatures: decision.hasFeatures,
+                openerTabId: id,
+                personalOwner: true,
+              });
+              return;
+            }
+            recordLifecycleEvent('oauth.windowOpen', { ...decision, openerTabId: id });
+          },
         }
       );
     });
@@ -9998,7 +10047,12 @@ export class NativeTabHost extends EventEmitter {
       this.switchTab(tabId, { plane: 'user' });
     });
     this.popupOpenedAt?.set(tabId, Date.now());
-    recordLifecycleEvent('oauth.popup.opened', { tabId, openerTabId });
+    const isPersonalPopup = this.isPersonalOwnerTabRecord(this.tabs.get(tabId));
+    recordLifecycleEvent('oauth.popup.opened', {
+      tabId,
+      openerTabId,
+      ...(isPersonalPopup ? { personalOwner: true } : {}),
+    });
     return popupContents;
   }
 
@@ -10086,7 +10140,11 @@ export class NativeTabHost extends EventEmitter {
         capsuleIdForTab = cap.id;
         url = initialUrl;
       } catch (err) {
-        console.warn(`[native-tab-host] Failed to parse preview url: ${initialUrl}`, err);
+        if (this.isPersonalOwnerHost()) {
+          console.warn('[native-tab-host] Failed to parse preview url on For Me host');
+        } else {
+          console.warn(`[native-tab-host] Failed to parse preview url: ${initialUrl}`, err);
+        }
         return '';
       }
     } else {
@@ -10299,7 +10357,11 @@ export class NativeTabHost extends EventEmitter {
                 return;
               }
             }
-            console.warn(`[native-tab-host] Failed to load initial url ${url} on tab ${id}:`, err);
+            if (isPersonalHost || isPersonalOwnerProjectId(mintStamp) || isPersonalOwnerPartitionName(partition)) {
+              console.warn(`[native-tab-host] Failed to load initial url on For Me tab ${id}`);
+            } else {
+              console.warn(`[native-tab-host] Failed to load initial url ${url} on tab ${id}:`, err);
+            }
             state.isLoading = false;
             this.broadcastState();
           });
@@ -10350,7 +10412,14 @@ export class NativeTabHost extends EventEmitter {
       this.broadcastState();
     }
     this.schedulePersist();
-    recordBenchmark({ surface: 'tabs', name: 'created', extra: { activate, url: url.slice(0, 80) } });
+    const isPersonalCreatedTab = isPersonalHost || isPersonalOwnerProjectId(mintStamp) || isPersonalOwnerPartitionName(partition);
+    recordBenchmark({
+      surface: 'tabs',
+      name: 'created',
+      extra: isPersonalCreatedTab
+        ? { activate, personalOwner: true }
+        : { activate, url: url.slice(0, 80) },
+    });
     return id;
   }
 
@@ -10969,19 +11038,22 @@ export class NativeTabHost extends EventEmitter {
    */
   private recordTabClosedTelemetry(tabId: string, target: NativeTabRecord, source: string): void {
     tabShareGrants.revokeForClosedTab(tabId);
-    const url = typeof target.state.url === 'string' ? target.state.url : '';
+    const isPersonal = this.isPersonalOwnerTabRecord(target);
+    const url = isPersonal ? '' : (typeof target.state.url === 'string' ? target.state.url : '');
     let urlOrigin: string | undefined;
-    try {
-      const parsed = new URL(url);
-      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') urlOrigin = parsed.origin;
-    } catch {}
+    if (!isPersonal) {
+      try {
+        const parsed = new URL(url);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') urlOrigin = parsed.origin;
+      } catch {}
+    }
     recordLifecycleEvent('tabhost.tabClosed', {
       tabId,
       source,
       ephemeral: target.state.ephemeral === true,
       capsuleId: target.state.capsuleId,
       projectId: target.projectId,
-      urlOrigin,
+      ...(isPersonal ? { personalOwner: true } : { urlOrigin }),
       lastActiveAt: target.lastActiveAt,
       agentActivityAt: target.agentActivityAt,
     });
@@ -10990,20 +11062,21 @@ export class NativeTabHost extends EventEmitter {
       this.popupOpenedAt?.delete(tabId);
       let lastHost = '';
       let lastPath = '';
-      try {
-        const parsed = new URL(target.state.url || '');
-        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-          lastHost = parsed.hostname.toLowerCase();
-          lastPath = parsed.pathname.slice(0, 200);
-        }
-      } catch {}
+      if (!isPersonal) {
+        try {
+          const parsed = new URL(target.state.url || '');
+          if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+            lastHost = parsed.hostname.toLowerCase();
+            lastPath = parsed.pathname.slice(0, 200);
+          }
+        } catch {}
+      }
       recordLifecycleEvent('oauth.popup.closed', {
         tabId,
         openerTabId: target.state.popupOf,
         source,
         lifetimeMs: openedAt !== undefined ? Date.now() - openedAt : undefined,
-        lastHost,
-        lastPath,
+        ...(isPersonal ? { personalOwner: true } : { lastHost, lastPath }),
       });
     }
   }
@@ -11664,11 +11737,13 @@ export class NativeTabHost extends EventEmitter {
     const lastActiveAt = isActive && !isVisible
       ? Math.max(tab.lastActiveAt || 0, this.hostHiddenSince ?? 0, blurredSince)
       : tab.lastActiveAt;
+    const isPersonalOwnerActive = isActive && this.isPersonalOwnerTabRecord(tab);
     return {
       id: tabId,
       url: tab.state.url,
       alreadyDiscarded: tab.state.hibernated === true,
       isVisible,
+      isPersonalOwnerActive,
       isPinned: tab.state.pinned === true,
       isLoading: tab.state.isLoading === true,
       isPopup: typeof tab.state.popupOf === 'string' && tab.state.popupOf.length > 0,
@@ -11700,6 +11775,7 @@ export class NativeTabHost extends EventEmitter {
     let best: UrgentDiscardCandidate | null = null;
     for (const [id, tab] of this.tabs) {
       if (this.hibernatingTabIds?.has(id)) continue;
+      if (id === this.activeTabId && this.isPersonalOwnerTabRecord(tab)) continue;
       const decision = evaluateIdleTabDiscard(
         this.buildIdleDiscardCandidate(id, tab, bound, cdpBound, { ignoreFrozenMedia: true, now }),
         { now, idleMs: URGENT_HIDDEN_MS, liveAgentIdleMs, enabled: true },
@@ -12514,11 +12590,14 @@ export class NativeTabHost extends EventEmitter {
         : lastUsedAt > 0
           ? Math.max(0, Math.round(ctx.now - lastUsedAt))
           : null;
+      const isPersonal = candidate.isPersonalOwnerActive === true || this.isPersonalOwnerTabRecord(this.tabs?.get(candidate.id));
       recordLifecycleEvent('tabhost.idleDiscardRefused', {
         tabId: candidate.id,
         reason: decision.reason,
         idleForMs,
-        ...(decision.reason === 'not-idle' ? { effectiveIdleMs: Math.round(decision.effectiveIdleMs) } : {}),
+        ...(isPersonal
+          ? { personalOwner: true }
+          : (decision.reason === 'not-idle' ? { effectiveIdleMs: Math.round(decision.effectiveIdleMs) } : {})),
       });
     }
     for (const id of [...reasons.keys()]) if (!seen.has(id)) reasons.delete(id);
@@ -12558,6 +12637,7 @@ export class NativeTabHost extends EventEmitter {
     const tab = this.tabs.get(tabId);
     if (!tab || tab.state.hibernated === true) return false;
     if (this.hibernatingTabIds.has(tabId)) return false;
+    if (tabId === this.activeTabId && this.isPersonalOwnerTabRecord(tab)) return false;
     // Freezing media clears `isCurrentlyAudible`, which is what otherwise keeps a playing tab alive.
     // Without this refusal a tab the idle sweep just paused could be unloaded in the very same
     // sweep, losing the playback position the freeze promised to keep.
@@ -12567,6 +12647,7 @@ export class NativeTabHost extends EventEmitter {
     if (!view || !wc || wc.isDestroyed()) return false;
     const canStillHibernate = (): boolean => {
       if (this.isDisposed || this.tabs.get(tabId) !== tab || tab.view !== view || wc.isDestroyed()) return false;
+      if (tabId === this.activeTabId && this.isPersonalOwnerTabRecord(tab)) return false;
       const discardConfig = this.resolveEffectiveIdleDiscardConfig();
       const now = Date.now();
       const decision = evaluateIdleTabDiscard(
@@ -12680,7 +12761,10 @@ export class NativeTabHost extends EventEmitter {
       tab.state.isLoading = false;
       tab.state.isAudible = false;
       tab.state.crashed = false;
-      recordLifecycleEvent('tabhost.tabDiscarded', { tabId, url: tab.state.url });
+      recordLifecycleEvent(
+        'tabhost.tabDiscarded',
+        this.isPersonalOwnerTabRecord(tab) ? { tabId, personalOwner: true } : { tabId, url: tab.state.url },
+      );
       this.schedulePersist();
       this.broadcastState();
       return true;
@@ -13278,17 +13362,20 @@ export class NativeTabHost extends EventEmitter {
       return this.ensureTabReady(tabId, Math.max(effectiveTimeoutMs, 20000));
     }
     const isSplit = Boolean(tab.state.splitMode && tab.mobileView && !tab.mobileView.webContents.isDestroyed());
+    const isPersonal = this.isPersonalOwnerTabRecord(tab);
 
-    // Reset inflight records for reload and ensure active debugger attachment
+    // Reset inflight records for reload and ensure active debugger attachment (skipped for For Me).
     const reloadWc = tab.view?.webContents;
     if (!reloadWc || reloadWc.isDestroyed()) return false;
-    this.networkTracker.resetInflight(tabId, 'desktop');
-    await this.networkTracker.ensureAttached(
-      tabId,
-      'desktop',
-      reloadWc,
-      () => this.tabs.get(tabId)?.state.url || ''
-    );
+    if (!isPersonal) {
+      this.networkTracker.resetInflight(tabId, 'desktop');
+      await this.networkTracker.ensureAttached(
+        tabId,
+        'desktop',
+        reloadWc,
+        () => this.tabs.get(tabId)?.state.url || ''
+      );
+    }
     // A timed-out load waiter used to settle unclassified, so callers read the
     // same no-record path as a genuinely stale tab and wrapped a reload timeout
     // in TARGET_STALE. Record the timeout cause so the wire code classifies it.
@@ -13303,13 +13390,15 @@ export class NativeTabHost extends EventEmitter {
 
     let mobileWaiter: { promise: Promise<boolean>; cancel: () => void } | null = null;
     if (isSplit && tab.mobileView) {
-      this.networkTracker.resetInflight(tabId, 'mobile');
-      await this.networkTracker.ensureAttached(
-        tabId,
-        'mobile',
-        tab.mobileView.webContents,
-        () => this.tabs.get(tabId)?.state.url || ''
-      );
+      if (!isPersonal) {
+        this.networkTracker.resetInflight(tabId, 'mobile');
+        await this.networkTracker.ensureAttached(
+          tabId,
+          'mobile',
+          tab.mobileView.webContents,
+          () => this.tabs.get(tabId)?.state.url || ''
+        );
+      }
       mobileWaiter = this.createLoadCompletionWaiter(tab.mobileView.webContents, effectiveTimeoutMs, recordReloadTimeout);
     }
 
@@ -13327,15 +13416,17 @@ export class NativeTabHost extends EventEmitter {
 
     if (!desktopOk || !mobileOk) return false;
 
-    // The load waiter already saw did-finish-load, so this only catches the
-    // first-party requests a page fires right after load. 150 ms of silence is
-    // enough for that; the old 500 ms window was dead time on every reload.
-    // An explicit `browser.wait` network condition keeps its own 500 ms default.
-    const quiet = { idleWindowMs: RELOAD_SETTLE_IDLE_MS, maxCeilingMs: Math.min(2000, effectiveTimeoutMs) };
-    await Promise.all([
-      this.networkTracker.awaitQuiescence(tabId, 'desktop', quiet),
-      isSplit ? this.networkTracker.awaitQuiescence(tabId, 'mobile', quiet) : Promise.resolve(),
-    ]);
+    if (!isPersonal) {
+      // The load waiter already saw did-finish-load, so this only catches the
+      // first-party requests a page fires right after load. 150 ms of silence is
+      // enough for that; the old 500 ms window was dead time on every reload.
+      // An explicit `browser.wait` network condition keeps its own 500 ms default.
+      const quiet = { idleWindowMs: RELOAD_SETTLE_IDLE_MS, maxCeilingMs: Math.min(2000, effectiveTimeoutMs) };
+      await Promise.all([
+        this.networkTracker.awaitQuiescence(tabId, 'desktop', quiet),
+        isSplit ? this.networkTracker.awaitQuiescence(tabId, 'mobile', quiet) : Promise.resolve(),
+      ]);
+    }
 
     await this.reassertEmulationOnCommit(tabId);
     return true;
@@ -13352,6 +13443,10 @@ export class NativeTabHost extends EventEmitter {
     const pane: 'desktop' | 'mobile' = filters?.paneId ?? 'desktop';
     const targetId = this.resolveTargetTabId(tabId) || tabId;
     const wc = this.getTabWebContents(targetId, pane);
+    const tab = this.tabs?.get(targetId);
+    if (this.isPersonalOwnerTabRecord(tab) || this.isPersonalOwnerWebContents(wc)) {
+      throw createForMeLockedError('Network log inspection is disabled for personal project "For Me".');
+    }
     if (!wc || wc.isDestroyed()) {
       throw new CapabilityError('TARGET_STALE', `Tab '${tabId}' pane '${pane}' has no live page to read a network log from`, { tabId, paneId: pane });
     }
@@ -14299,6 +14394,7 @@ export class NativeTabHost extends EventEmitter {
       );
     };
     if (!wc || wc.isDestroyed() || !wc.debugger) return refuse('the tab has no live debugger target');
+    if (this.isPersonalOwnerWebContents(wc)) return refuse('the debugger is disabled for personal project "For Me"');
     let hasDocument = false;
     try { hasDocument = typeof wc.getURL === 'function' && wc.getURL().length > 0; } catch {}
     if (!hasDocument) return refuse('the tab has no committed document yet');
@@ -14336,7 +14432,7 @@ export class NativeTabHost extends EventEmitter {
 
   private async applyCdpTouchEmulationState(wc: Electron.WebContents, enableTouch: boolean): Promise<void> {
     try {
-      if (!wc.debugger) return;
+      if (!wc.debugger || this.isPersonalOwnerWebContents(wc)) return;
       // Same renderer gate as applyCdpDeviceEmulationState: a touch override sent to
       // a WebContents with no committed document never resolves on this Electron
       // build (the DevTools agent has no target to answer), which would park the
@@ -14448,6 +14544,7 @@ export class NativeTabHost extends EventEmitter {
    * no frames gets the event dispatched by hand after a bounded wait.
    */
   private async settleAfterViewportChange(wc: Electron.WebContents, expectedWidth?: number): Promise<void> {
+    if (!wc || this.isPersonalOwnerWebContents(wc)) return;
     const fastFallbackMs = 60;
     const slowFallbackMs = 120;
     const targetW = typeof expectedWidth === 'number' && Number.isFinite(expectedWidth) && expectedWidth > 0 ? Math.round(expectedWidth) : 0;
@@ -14552,6 +14649,7 @@ export class NativeTabHost extends EventEmitter {
   ): Promise<boolean> {
     if (!wc || (typeof wc.isDestroyed === 'function' && wc.isDestroyed()) || !wc.debugger) return false;
     if (typeof wc.isCrashed === 'function' && wc.isCrashed()) return false;
+    if (this.isPersonalOwnerWebContents(wc)) return !preset;
     // A desktop reset (no preset) on a sign-in or anti-bot origin has nothing to clear that this host
     // installed: it only installs overrides once a debugger session exists, and none exists here.
     // Opening one just to send "clear" is the only thing a bot-detector on that origin could see,

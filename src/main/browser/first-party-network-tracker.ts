@@ -1,6 +1,31 @@
 import { computeOrigin, THEME_ASSET_HOSTS } from '../qa/diagnostics-filter';
 import { CapabilityError } from '../../shared/control-plane-contracts';
+import { isPersonalOwnerPartitionName } from '../security/personal-owner-lock';
 import { NetworkLogManager } from './network-log-manager';
+
+function isPersonalOwnerWebContents(wc: Electron.WebContents | null | undefined): boolean {
+  if (!wc) return false;
+  const sess = (wc as unknown as { session?: Record<string, unknown> }).session;
+  if (!sess) return false;
+  try {
+    // Lazy load so importing this module in pure Node never loads `electron` at top level.
+    const { isPersonalOwnerSession } = require('./browser-session-partition') as typeof import('./browser-session-partition');
+    if (isPersonalOwnerSession(sess as unknown as Electron.Session)) return true;
+  } catch {}
+  try {
+    const rawStoragePath = typeof (sess as { getStoragePath?: () => unknown }).getStoragePath === 'function'
+      ? (sess as { getStoragePath: () => unknown }).getStoragePath()
+      : (sess as { storagePath?: unknown }).storagePath;
+    if (typeof rawStoragePath === 'string') {
+      if (/(?:^|[\\/])partitions[\\/]for-me-owner(?:-[a-z0-9_-]+)?(?:[\\/]|$)/i.test(rawStoragePath)) {
+        return true;
+      }
+      const tail = rawStoragePath.split(/[\\/]/).filter(Boolean).pop();
+      if (tail && isPersonalOwnerPartitionName(`persist:${tail}`)) return true;
+    }
+  } catch {}
+  return false;
+}
 
 export interface NetworkTrackerOptions {
   idleWindowMs?: number; // default 500ms
@@ -453,6 +478,7 @@ export class FirstPartyNetworkTracker {
     if (!wc || (typeof wc.isDestroyed === 'function' && wc.isDestroyed())) {
       throw new CapabilityError('TARGET_STALE', 'WebContents is destroyed or unavailable');
     }
+    if (isPersonalOwnerWebContents(wc)) return;
     if (!wc.debugger) {
       throw new CapabilityError('CAPABILITY_NOT_FOUND', 'Debugger interface is not available on WebContents');
     }

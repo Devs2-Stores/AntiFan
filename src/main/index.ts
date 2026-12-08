@@ -231,13 +231,87 @@ process.on('unhandledRejection', (reason) => {
   recordLifecycleEvent('unhandledRejection', { detail: redactCredentials(String(reason)) });
 });
 
-app.on('render-process-gone', (_event, webContents, details) => {
-  console.warn('[antifan render-process-gone]', details.reason, 'exitCode:', details.exitCode, 'url:', webContents?.getURL?.() || 'unknown');
-  recordLifecycleEvent('render-process-gone', {
+export function isPersonalOwnerWebContentsInApp(
+  wc: Electron.WebContents | null | undefined,
+  hosts?: Iterable<NativeTabHost>,
+): boolean {
+  if (!wc) return false;
+  try {
+    const sess = (wc as unknown as { session?: Electron.Session }).session;
+    if (sess && isPersonalOwnerSession(sess)) return true;
+  } catch {}
+  if (hosts) {
+    for (const host of hosts) {
+      try {
+        if (typeof host.ownsWebContents === 'function' && !host.ownsWebContents(wc)) continue;
+        if (typeof host.isPersonalOwnerHost === 'function' && host.isPersonalOwnerHost()) return true;
+        if (typeof host.isPersonalOwnerWebContents === 'function' && host.isPersonalOwnerWebContents(wc)) return true;
+      } catch {}
+    }
+  }
+  return false;
+}
+
+export function buildRenderProcessGoneLogRecord(
+  wc: Electron.WebContents | null | undefined,
+  details: { reason: string; exitCode: number },
+  isPersonalOwner: boolean,
+): { reason: string; exitCode: number; url?: string; personalOwner?: boolean } {
+  if (isPersonalOwner) {
+    return {
+      reason: details.reason,
+      exitCode: details.exitCode,
+      personalOwner: true,
+    };
+  }
+  let url = 'unknown';
+  try {
+    url = wc?.getURL?.() || 'unknown';
+  } catch {}
+  return {
     reason: details.reason,
     exitCode: details.exitCode,
-    url: webContents?.getURL?.() || 'unknown',
-  });
+    url,
+  };
+}
+
+export function collectLiveTabsForChildProcessGone(hosts: Iterable<NativeTabHost>): LiveTabSummary[] {
+  const out: LiveTabSummary[] = [];
+  for (const host of hosts) {
+    const hostPersonal = typeof host.isPersonalOwnerHost === 'function' && host.isPersonalOwnerHost();
+    let tabsList: ReturnType<NativeTabHost['getTabList']> = [];
+    try {
+      tabsList = host.getTabList();
+    } catch {
+      continue;
+    }
+    for (const tab of tabsList) {
+      const tabPersonal = hostPersonal || (typeof host.isPersonalOwnerTab === 'function' && host.isPersonalOwnerTab(tab.id));
+      if (tabPersonal) {
+        out.push({ id: tab.id, personalOwner: true });
+      } else {
+        out.push({ id: tab.id, url: tab.url });
+      }
+    }
+  }
+  return out;
+}
+
+app.on('render-process-gone', (_event, webContents, details) => {
+  let hosts: Iterable<NativeTabHost> | undefined;
+  try {
+    hosts = tabAuthorities.hosts();
+  } catch {
+    hosts = undefined;
+  }
+  const isPersonal = isPersonalOwnerWebContentsInApp(webContents, hosts);
+  const record = buildRenderProcessGoneLogRecord(webContents, details, isPersonal);
+  if (isPersonal) {
+    console.warn('[antifan render-process-gone]', details.reason, 'exitCode:', details.exitCode, 'personalOwner: true');
+  } else {
+    console.warn('[antifan render-process-gone]', details.reason, 'exitCode:', details.exitCode, 'url:', record.url || 'unknown');
+  }
+  recordLifecycleEvent('render-process-gone', record);
 });
 
 app.on('child-process-gone', (_event, details) => {
@@ -246,7 +320,7 @@ app.on('child-process-gone', (_event, details) => {
   // tabs to name, and the journal line must be written either way.
   let liveTabs: LiveTabSummary[] = [];
   try {
-    liveTabs = tabAuthorities.hosts().flatMap((host) => host.getTabList());
+    liveTabs = collectLiveTabsForChildProcessGone(tabAuthorities.hosts());
   } catch {
     liveTabs = [];
   }
@@ -1488,19 +1562,41 @@ function collectWebContentsSummaryByRole(): WebContentsSummary {
   return { total, byType, byRole };
 }
 
-function describeLiveWebContentsRoles(): Map<number, { role: string; url: string }> {
-  const collected = new Map<number, { roles: string[]; url: string }>();
+export interface LiveWebContentsRoleEntry {
+  role: string;
+  url: string;
+  personalOwner?: boolean;
+}
+
+export function collectLiveWebContentsRoles(
+  hosts: Iterable<NativeTabHost>,
+  shells: Iterable<{
+    toolbarView?: { webContents?: Electron.WebContents } | null;
+    sidebarView?: { webContents?: Electron.WebContents } | null;
+    frameBackdropView?: { webContents?: Electron.WebContents } | null;
+  }>,
+  allWebContents: readonly Electron.WebContents[] = (() => {
+    try {
+      return webContents.getAllWebContents();
+    } catch {
+      return [];
+    }
+  })(),
+): Map<number, LiveWebContentsRoleEntry> {
+  const collected = new Map<number, { roles: string[]; url: string; personalOwner: boolean }>();
   // Every project shell's chrome is a 'window' role. With several windows live the
   // per-process row has to name all of them, not one global window that may already
   // be gone: a closed project must not hide its sibling's renderer from the series.
   const chromeWcIds = new Set<number>();
-  for (const shell of liveProjectShells()) {
+  for (const shell of shells) {
     for (const view of [shell.toolbarView, shell.sidebarView, shell.frameBackdropView]) {
       const chromeWc = view?.webContents;
       if (chromeWc && !chromeWc.isDestroyed()) chromeWcIds.add(chromeWc.id);
     }
   }
-  const push = (wc: Electron.WebContents, label: string) => {
+  const personalOwnerWcIds = new Set<number>();
+  const personalOwnerPids = new Set<number>();
+  const push = (wc: Electron.WebContents, label: string, personalOwner = false) => {
     let pid = 0;
     try {
       pid = wc.getOSProcessId();
@@ -1508,29 +1604,48 @@ function describeLiveWebContentsRoles(): Map<number, { role: string; url: string
       return;
     }
     if (!pid) return;
-    const entry = collected.get(pid) ?? { roles: [], url: '' };
-    if (!entry.roles.includes(label) && entry.roles.length < 4) entry.roles.push(label);
-    if (!entry.url) {
-      try {
-        entry.url = wc.getURL().slice(0, 160);
-      } catch {}
+    const entry = collected.get(pid) ?? { roles: [], url: '', personalOwner: false };
+    if (personalOwner) {
+      entry.personalOwner = true;
+      entry.url = '';
+      personalOwnerPids.add(pid);
+      if (!entry.roles.includes('personal-owner')) entry.roles.unshift('personal-owner');
+    } else {
+      if (!entry.roles.includes(label) && entry.roles.length < 4) entry.roles.push(label);
+      if (!entry.url && !entry.personalOwner && !personalOwnerPids.has(pid)) {
+        try {
+          entry.url = wc.getURL().slice(0, 160);
+        } catch {}
+      }
     }
     collected.set(pid, entry);
   };
-  for (const host of tabAuthorities.hosts()) {
+  for (const host of hosts) {
+    const hostPersonal = typeof host.isPersonalOwnerHost === 'function' && host.isPersonalOwnerHost();
     for (const tab of host.getTabList()) {
       if (tab.hibernated === true) continue;
+      const tabPersonal = hostPersonal || (typeof host.isPersonalOwnerTab === 'function' && host.isPersonalOwnerTab(tab.id));
       for (const pane of ['desktop', 'mobile'] as const) {
         const wc = host.peekTabWebContents(tab.id, pane);
         if (!wc || wc.isDestroyed()) continue;
-        push(wc, `tab:${tab.id.slice(0, 8)}${pane === 'mobile' ? ':mobile' : ''}`);
+        if (tabPersonal) {
+          personalOwnerWcIds.add(wc.id);
+          push(wc, 'personal-owner', true);
+        } else {
+          push(wc, `tab:${tab.id.slice(0, 8)}${pane === 'mobile' ? ':mobile' : ''}`, false);
+        }
       }
     }
   }
-  for (const wc of webContents.getAllWebContents()) {
+  for (const wc of allWebContents) {
     if (wc.isDestroyed()) continue;
     if (chromeWcIds.has(wc.id)) {
-      push(wc, 'window');
+      push(wc, 'window', false);
+      continue;
+    }
+    const wcSess = (wc as unknown as { session?: Electron.Session }).session;
+    if (personalOwnerWcIds.has(wc.id) || (wcSess && isPersonalOwnerSession(wcSess))) {
+      push(wc, 'personal-owner', true);
       continue;
     }
     let already = false;
@@ -1542,6 +1657,7 @@ function describeLiveWebContentsRoles(): Map<number, { role: string; url: string
       continue;
     }
     if (!pid) continue;
+    if (personalOwnerPids.has(pid) || collected.get(pid)?.personalOwner) continue;
     // A renderer process can host several WebContents (`process-per-site` plus the
     // renderer process limit). A pid already named as a tab page or as the window
     // keeps that name — it is the more specific one. A pid that only carries app
@@ -1551,21 +1667,58 @@ function describeLiveWebContentsRoles(): Map<number, { role: string; url: string
     // whichever view happened to be enumerated first.
     if (already) {
       const existingRoles = collected.get(pid)?.roles ?? [];
-      const namedAsTabOrWindow = existingRoles.some((role) => role.startsWith('tab:') || role === 'window');
+      const namedAsTabOrWindow = existingRoles.some((role) => role.startsWith('tab:') || role === 'window' || role === 'personal-owner');
       if (namedAsTabOrWindow) continue;
     }
     let label = `other:${wc.getType()}`;
     try {
-      const file = path.basename(new URL(wc.getURL()).pathname).replace(/\.html?$/i, '');
-      if (file && file !== 'blank' && !wc.getURL().startsWith('data:')) label = `chrome:${file}`;
+      const rawUrl = wc.getURL();
+      const file = path.basename(new URL(rawUrl).pathname).replace(/\.html?$/i, '');
+      if (file && file !== 'blank' && !rawUrl.startsWith('data:')) label = `chrome:${file}`;
     } catch {}
-    push(wc, label);
+    push(wc, label, false);
   }
-  const roles = new Map<number, { role: string; url: string }>();
+  const roles = new Map<number, LiveWebContentsRoleEntry>();
   for (const [pid, entry] of collected) {
-    roles.set(pid, { role: entry.roles.join('+') || 'unresolved', url: entry.url });
+    roles.set(pid, {
+      role: entry.personalOwner ? 'personal-owner' : (entry.roles.join('+') || 'unresolved'),
+      url: entry.personalOwner ? '' : entry.url,
+      ...(entry.personalOwner ? { personalOwner: true } : {}),
+    });
   }
   return roles;
+}
+
+function describeLiveWebContentsRoles(): Map<number, LiveWebContentsRoleEntry> {
+  return collectLiveWebContentsRoles(tabAuthorities.hosts(), liveProjectShells());
+}
+
+export function buildHotProcessLogRecord(
+  metric: { pid: number; type: string },
+  roles: ReadonlyMap<number, LiveWebContentsRoleEntry>,
+  cpuPct: number,
+  privateMB: number,
+): Record<string, unknown> {
+  const roleInfo = roles.get(metric.pid);
+  const role = roleInfo?.role ?? '';
+  if (roleInfo?.personalOwner) {
+    return {
+      targetPid: metric.pid,
+      type: metric.type,
+      cpuPct,
+      privateMB,
+      role,
+      personalOwner: true,
+    };
+  }
+  return {
+    targetPid: metric.pid,
+    type: metric.type,
+    cpuPct,
+    privateMB,
+    role,
+    url: roleInfo?.url ?? '',
+  };
 }
 
 /** Samples Electron app metrics per process type; benchmark mode only. */
@@ -1596,7 +1749,7 @@ function recordProcessMetrics(label: string, withPerProcess = false): void {
               workingSetKB: metric.memory?.workingSetSize ?? 0,
               privateBytesKB: metric.memory?.privateBytes ?? 0,
               role: roles.get(metric.pid)?.role ?? '',
-              url: roles.get(metric.pid)?.url ?? '',
+              url: roles.get(metric.pid)?.personalOwner ? '' : (roles.get(metric.pid)?.url ?? ''),
             }))
           : undefined,
         mainRssKB: process.memoryUsage().rss / 1024,
@@ -1709,15 +1862,7 @@ function startHotProcessReporting(): void {
         const cpuPct = Math.round(perCore(metric) * 10) / 10;
         const privateMB = Math.round((metric.memory?.privateBytes ?? 0) / 1024);
         const role = roles.get(metric.pid)?.role ?? '';
-        const url = roles.get(metric.pid)?.url ?? '';
-        recordLifecycleEvent('perf.hotProcess', {
-          targetPid: metric.pid,
-          type: metric.type,
-          cpuPct,
-          privateMB,
-          role,
-          url,
-        });
+        recordLifecycleEvent('perf.hotProcess', buildHotProcessLogRecord(metric, roles, cpuPct, privateMB));
         summaries.push({ pid: metric.pid, type: metric.type, cpuPct, privateMB, role });
       }
       summaries.sort((a, b) => b.cpuPct - a.cpuPct);
@@ -5327,6 +5472,7 @@ async function createWindow(): Promise<void> {
         const host = hostForTabOrBootstrap(tabId);
         const wc = host.getTabWebContents(tabId, paneId as 'desktop' | 'mobile' | undefined);
         if (!wc || wc.isDestroyed()) return;
+        if (host.isPersonalOwnerHost() || host.isPersonalOwnerTab(tabId) || isPersonalOwnerSession(wc.session)) return;
         await host.getNetworkTracker().ensureAttached(tabId, (paneId as 'desktop' | 'mobile' | undefined) ?? 'desktop', wc, () => wc.getURL());
       },
       awaitQuiescence: (tabId, paneId, options, signal) => hostForTabOrBootstrap(tabId).getNetworkTracker().awaitQuiescence(tabId, paneId, options, signal),

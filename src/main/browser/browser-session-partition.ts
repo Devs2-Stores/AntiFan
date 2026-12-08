@@ -174,7 +174,17 @@ function armWebPermissionPolicy(sess: Session, partition: string): void {
   if (permissionPolicyArmed.has(sess)) return;
   if (typeof sess.setPermissionRequestHandler !== 'function' || typeof sess.setPermissionCheckHandler !== 'function') return;
   permissionPolicyArmed.add(sess);
-  installWebPermissionPolicy(sess, partition, (record) => recordLifecycleEvent('permission.denied', { ...record }));
+  installWebPermissionPolicy(sess, partition, (record) => {
+    if (isPersonalOwnerPartition(partition) || isPersonalOwnerSession(sess)) {
+      recordLifecycleEvent('permission.denied', {
+        handler: record.handler,
+        permission: record.permission,
+        personalOwner: true,
+      });
+      return;
+    }
+    recordLifecycleEvent('permission.denied', { ...record });
+  });
 }
 
 export function configureBrowserSessionPartition(
