@@ -1,3 +1,3 @@
 # AntiFan
 @AGENTS.md
-Downstream rules: `.cursor/rules/development-rules.md`, `testing-rules.md`, `theme-rules.md`.
+Architecture & security docs: `docs/README.md`. Context hygiene gate: `npm run check:context-hygiene`.

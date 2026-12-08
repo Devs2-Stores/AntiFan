@@ -4,7 +4,7 @@
  * Owns the reading rules, evaluation precedence, and composite health reporting
  * for the MCP bridge socket.
  *
- * Implements Component 2 of docs/superpowers/specs/2026-09-28-manager-bridge-health-design.md
+ * Implements Component 2 of the manager bridge health design (spec archived in git history).
  */
 
 import * as fs from 'node:fs';

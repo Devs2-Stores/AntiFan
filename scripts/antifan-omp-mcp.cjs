@@ -399,6 +399,9 @@ function rawBootstrapFromChannel() {
     }
     return bootstrapChannelCache;
   }
+  if (require.main !== module && process.env.ANTIFAN_MCP_FORCE_STDIN_BOOTSTRAP !== '1') {
+    return null;
+  }
   if (process.stdin.isTTY) return null;
   const bytes = [];
   const one = Buffer.alloc(1);
