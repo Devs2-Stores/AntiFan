@@ -8,8 +8,8 @@
   Channels, none of which steal keyboard focus:
     1. system sound (or a custom .wav) - the only channel that reaches the user
        away from the screen, and it survives Focus Assist
-    2. taskbar flash of the Orca window, repeating until Orca reaches the
-       foreground, so the signal stops exactly when the user looks at Orca
+    2. taskbar flash of the app window, repeating until it reaches the
+       foreground, so the signal stops exactly when the user looks at it
     3. an always-on-top status panel carrying the pending question. It is shown
        with WS_EX_NOACTIVATE so it appears over fullscreen apps (where toasts and
        the taskbar are suppressed) without taking the keyboard away from what the
@@ -127,21 +127,21 @@ public static class AntiFanWin32
 '@
 }
 
-function Get-OrcaWindowHandle {
-  # The agent terminal lives inside Orca, so Orca's taskbar button is the target:
-  # flashing it marks the exact window the user has to look at.
+function Get-AgentWindowHandle {
+  # The agent terminal lives inside the AntiFan app, so its taskbar button is the
+  # target: flashing it marks the exact window the user has to look at.
   try {
-    $orca = Get-Process -Name 'orca', 'antifan', 'electron' -ErrorAction SilentlyContinue |
+    $owner = Get-Process -Name 'antifan', 'electron' -ErrorAction SilentlyContinue |
       Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } |
       Select-Object -First 1
-    if ($orca) { return $orca.MainWindowHandle }
+    if ($owner) { return $owner.MainWindowHandle }
   } catch { }
   return [IntPtr]::Zero
 }
 
 function Invoke-TaskbarFlash {
   if ($NoFlash) { return }
-  $handle = Get-OrcaWindowHandle
+  $handle = Get-AgentWindowHandle
   if ($handle -eq [IntPtr]::Zero) { return }
   try {
     Add-Win32Interop
@@ -288,7 +288,7 @@ function Show-AlertPanel {
 
     $onClick = {
       try {
-        $targetHwnd = Get-OrcaWindowHandle
+        $targetHwnd = Get-AgentWindowHandle
         if ($targetHwnd -ne [IntPtr]::Zero) {
           [void][AntiFanWin32]::SetForegroundWindow($targetHwnd)
         }

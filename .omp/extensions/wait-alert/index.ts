@@ -2,11 +2,11 @@
  * AntiFan wait-alert - makes "OMP is blocked on you" unmissable on Windows.
  *
  * The harness already signals a wait through subtle channels (terminal title run
- * state, BEL when `ask.notify` is on, the Orca tab badge), and Orca suppresses its
- * own notifications while its window is focused, so a pending ask prompt is easy
- * to misread as a running turn.
+ * state, BEL when `ask.notify` is on, the app tab badge), and the app suppresses
+ * its own notifications while its window is focused, so a pending ask prompt is
+ * easy to misread as a running turn.
  *
- * This extension fires a sound, flashes the Orca taskbar button until Orca is
+ * This extension fires a sound, flashes the app taskbar button until the window is
  * focused, and shows an always-on-top panel carrying the pending question -
  * repeating the sound+flash on a bounded timer until the wait resolves. The panel
  * is killed the moment the user answers.
