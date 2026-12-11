@@ -425,7 +425,7 @@ export class BridgeServer {
   // through the app's shell/capsule directory (wired in index.ts). Never set means every
   // mint lands on the construction host — the single-window bootstrap semantics.
   private mintHostResolver?: BridgeMintHostResolver;
-  // Resolve-or-mint the project a pairing client's cwd belongs to (Orca worktrees first use).
+  // Resolve-or-mint the project a pairing client's cwd belongs to (a worktree's first use).
   // Unset for standalone instances; the app wires it so a first-ever session in a folder binds
   // to a real project instead of the default workspace.
   private workspaceBootstrap?: (cwd: string) => Promise<{ projectId: string; workspaceId: string } | null>;

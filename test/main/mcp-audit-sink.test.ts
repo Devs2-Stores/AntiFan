@@ -94,7 +94,7 @@ describe('MCP Durable Audit Sink (P0.2)', () => {
         actorId: 'orca_session_id:worker-1',
         taskId: 'task_1',
         dispatchId: 'ctx_1',
-        role: 'orca-worker',
+        role: 'worker',
         ownerPid: 4242,
         originTerminalSessionId: null,
       },
@@ -408,7 +408,7 @@ describe('MCP Durable Audit Sink (P0.2)', () => {
       actorId: 'orca_session_id:worker-w6',
       taskId: 'task_1fa2309c1b79',
       dispatchId: 'ctx_11cba396fe65',
-      role: 'orca-worker',
+      role: 'worker',
       ownerPid: process.pid,
       originTerminalSessionId: null,
     };

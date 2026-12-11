@@ -2,8 +2,8 @@
  * Perf notices: turn machine counters into at most a handful of actionable warnings, with a
  * cooldown so a slow machine does not produce a notice every minute.
  *
- * Ported idea from Orca's `perf-notices` (signals + cooldown), reduced to the counters
- * AntiFan already collects: RAM, commit, disk, the agent process tree and renderer count.
+ * Signals plus a cooldown, so a slow machine does not produce a notice every minute, over the
+ * counters AntiFan already collects: RAM, commit, disk, the agent process tree and renderer count.
  */
 
 export type PerfNoticeKind =

@@ -1,5 +1,5 @@
 /**
- * Which hidden terminal panes give up their xterm, after Orca's hidden-view parking
+ * Which hidden terminal panes give up their xterm, hidden-view parking
  * (terminal-hidden-view-parking.ts). A parked pane keeps its PTY and its session; only the
  * renderer-side xterm, its scrollback copy and its WebGL context go, and the pane is rebuilt from
  * the daemon's buffer the next time it is shown, exactly like a tab that was never opened.

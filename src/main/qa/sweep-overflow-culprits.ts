@@ -49,7 +49,12 @@ export function buildSweepOverflowCulpritScript(): string {
         if (pcs.overflowX === 'visible' && pcs.display !== 'contents') {
           const pr = parent.getBoundingClientRect();
           const room = pr.left + parent.clientWidth - r.left;
-          if (cs.position !== 'absolute' && r.width > room + 1) { needed = Math.max(r.width, el.scrollWidth); available = Math.max(0, room); }
+          const docWidth = document.documentElement ? document.documentElement.clientWidth : window.innerWidth;
+          const absSpillsViewport = cs.position === 'absolute' && r.right > docWidth + 1;
+          if ((cs.position !== 'absolute' || absSpillsViewport) && r.width > room + 1) {
+            needed = Math.max(r.width, el.scrollWidth);
+            available = Math.max(0, room);
+          }
         }
       }
       if (!needed && cs.overflowX === 'visible' && el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 0) {

@@ -137,6 +137,8 @@ export interface ThemeQaDetailedFindings {
   imageFrame?: ImageFrameScanResult;
   /** Build-strict failures that count toward criticalCount but belong to no other family above: visual-quality, edge-spacing and overlay-state findings. */
   strictFailures?: ThemeQaStrictFailure[];
+  /** Overlay state-matrix probe result when executed in this run. */
+  stateMatrix?: StateMatrixResult;
 }
 export type ThemeQaSeverity = 'critical' | 'warning';
 
@@ -165,12 +167,16 @@ export interface ThemeQaAttribution {
   introducedSelectors: string[];
 }
 
-/** `width` is the sweep width for `sweep` and `absolute`; for `caller` it is the nominal width of the named viewport. */
+/** `width` is the sweep width for `sweep` and `absolute`; for `caller` it is the nominal width of the named viewport; `active` is the single viewport measured by `mode: 'quick'`. */
 export interface ThemeQaViewportTested {
   name: string;
   width: number;
-  source: 'caller' | 'sweep' | 'absolute';
+  source: 'caller' | 'sweep' | 'absolute' | 'active';
 }
+
+export type ThemeQaMode = 'quick' | 'certified';
+export const DEFAULT_QA_MODE: ThemeQaMode = 'certified';
+export type ThemeQaCertificationTier = 'CERTIFIED' | 'CERTIFIED_SCOPED' | 'STRUCTURAL' | 'STRUCTURAL_QUICK';
 
 export interface ThemeQaStorefrontTheme {
   id?: string | number;
@@ -189,12 +195,16 @@ export interface ThemeQaSummary {
   viewport?: { width: number; height: number; requestedWidth?: number | null; observedWidth?: number };
   pageCriticalCount?: number;
   scopedCriticalCount?: number | null;
+  /** Execution lane used for this run ('certified' default, or 'quick' single-viewport smoke). */
+  qaMode?: ThemeQaMode;
   /**
    * What `verdict` certifies. STRUCTURAL: the measured structural checks passed while the
    * 8-dimension matrix still has unmeasured dimensions or viewports, so PASS is not a visual,
    * interaction or performance certification. CERTIFIED: the matrix itself passed.
    */
   certification?: 'STRUCTURAL' | 'CERTIFIED' | 'CERTIFIED_SCOPED';
+  /** Explicit certification tier label; 'STRUCTURAL_QUICK' when run in mode='quick' (never CERTIFIED). */
+  certificationTier?: ThemeQaCertificationTier;
   /** The QA matrix verdict mirrored next to the structural verdict so neither is read alone. */
   matrixVerdict?: 'PASS' | 'FAIL' | 'INCONCLUSIVE';
   /** Why `certification` is STRUCTURAL: the unmeasured viewports/dimensions and evidence gaps. Empty when CERTIFIED. */
@@ -333,6 +343,8 @@ export interface QaSettleOverrides {
   imagesTimeoutMs?: number;
   domTimeoutMs?: number;
   totalTimeoutMs?: number;
+  /** Skip rAF/setInterval quiet loops and run bounded settle predicates concurrently (`mode: 'quick'`). */
+  quick?: boolean;
 }
 
 export interface ThemeQaReport {
@@ -358,6 +370,8 @@ export interface ThemeQaReport {
   evidenceCoverage: number;
   /** Effective profile this run was graded under. */
   profile: QaProfile;
+  /** Execution lane used for this run ('certified' default, or 'quick' single-viewport smoke). */
+  qaMode?: ThemeQaMode;
   /** Where the registry thresholds came from. */
   thresholdsSource: QaThresholdsSource;
   /** Widths this run measured and what measured them. */
@@ -381,7 +395,12 @@ export interface ThemeQaReport {
 export interface ThemeQaWorkflowPorts {
   browser: BrowserControlPort;
   artifacts: ArtifactStore;
-  reload: (target: BrowserTarget, options?: { ownedReloadToken?: string }) => Promise<{ reloaded: boolean; target: BrowserTarget }> | { reloaded: boolean; target: BrowserTarget };
+  reload: (
+    target: BrowserTarget,
+    options?: { ownedReloadToken?: string; timeoutMs?: number; softTimeout?: boolean }
+  ) =>
+    | Promise<{ reloaded: boolean; target: BrowserTarget; timedOut?: boolean; readyState?: string }>
+    | { reloaded: boolean; target: BrowserTarget; timedOut?: boolean; readyState?: string };
   transactionRegistry?: ThemeTransactionRegistry;
   /**
    * Ephemeral third-party tracker isolation. Called with `true` before the
@@ -419,6 +438,23 @@ export interface ThemeQaWorkflowPorts {
 }
 
 export const DEFAULT_FS_QUIESCENCE_MS = 150;
+
+/** Tighter settle barrier bounds for `mode: 'quick'` (caller `input.settle` overrides still win per field). */
+const QUICK_SETTLE_DEFAULTS: QaSettleOverrides = {
+  networkTimeoutMs: 500,
+  fontsTimeoutMs: 300,
+  imagesTimeoutMs: 500,
+  domTimeoutMs: 150,
+  totalTimeoutMs: 1200,
+  quick: true,
+};
+
+/** Bounded reload timeout for `mode: 'quick'` so background/unpresented tabs never stall 25s in `reloadAndWait`. */
+const QUICK_RELOAD_TIMEOUT_MS = 1000;
+/** Hard wall-clock ceiling on `ports.reload` in `mode: 'quick'` even if the host ignores `timeoutMs`. */
+const QUICK_RELOAD_HARD_CAP_MS = 1200;
+/** Hard wall-clock grace added above `settle.totalTimeoutMs` in `mode: 'quick'` against hung host settle calls. */
+const QUICK_SETTLE_HOST_GRACE_MS = 200;
 
 /**
  * Sanitize sensitive PII strings (RT-02 mitigation)
@@ -688,6 +724,20 @@ export function collectReceiptFindings(
           rect: null,
           message: truncateReceiptMessage(d.message),
         });
+      }
+    }
+    if (findings.domSemantics?.measured === true && Array.isArray(findings.domSemantics.findings)) {
+      for (const ds of findings.domSemantics.findings) {
+        if (!ds || ds.severity === 'info') continue;
+        const entry: QaReceiptFinding = {
+          rule: `dom_semantics:${ds.type}`,
+          severity: ds.severity === 'critical' ? 'critical' : 'warning',
+          selector: ds.selector || null,
+          rect: null,
+          message: truncateReceiptMessage(ds.message),
+        };
+        if (ds.severity === 'critical') criticals.push(entry);
+        else warnings.push(entry);
       }
     }
   }
@@ -1413,6 +1463,30 @@ const STRICT_SPACING_RULES: Record<string, true> = {
 const NON_VERDICT_RULES: Record<string, true> = {
   'fixed-chrome-ratio': true,
   'wrap-quality': true,
+  'squeezed-text': true,
+  'vi-line-height-tight': true,
+  'focus-outline-forbidden': true,
+  'vi-font-fallback': true,
+  'heading-scale-weak': true,
+  'text-heavy-image-starved': true,
+  'motion-lifeless-page': true,
+  'transition-all-unsafe': true,
+  'autoplay-no-pause': true,
+  'mini-webgl-box': true,
+  'currency-format-conflict': true,
+  'mono-vi-label': true,
+  'eyebrow-chip-repeat': true,
+  'gradient-clipped-text': true,
+  'grayscale-photo': true,
+  'over-boxified': true,
+  'sticky-anchor-occlusion': true,
+  'blank-band': true,
+  'input-ios-zoom': true,
+  'mobile-card-float-icon': true,
+  'placeholder-demo-data': true,
+  'input-row-misaligned': true,
+  'image-lcp-lazy': true,
+  'image-unsized': true,
 };
 
 /** Every rule id a waiver can switch off: the ones that carry a build-strict verdict and are graded per rule. */
@@ -1468,9 +1542,11 @@ export function classifyQaWaivers(supplied: readonly QaWaiver[]): { accepted: Qa
  */
 function mergeMobileVisualQuality(base: VisualQualityScanResult | undefined, sweep: VisualQualityScanResult, width: number): VisualQualityScanResult {
   if (!base || base.measured !== true) return { ...sweep, mobileSweepWidth: width };
-  const known = new Set(base.findings.map((f) => `${f.ruleId}|${f.selector}`));
+  const sigOf = (f: VisualQualityFinding): string =>
+    `${f.ruleId}|${f.selector}|${String(f.measured?.ratio ?? f.measured?.heightPx ?? f.measured?.lines ?? f.measured?.coveredSelector ?? '')}`;
+  const known = new Set(base.findings.map(sigOf));
   const added = sweep.findings
-    .filter((f) => !known.has(`${f.ruleId}|${f.selector}`))
+    .filter((f) => !known.has(sigOf(f)))
     .map((f): VisualQualityFinding => ({ ...f, details: `${f.details} (at ${width}px)`, measured: { ...f.measured, viewportWidth: width } }));
   const measuredRules = [...new Set([...base.stats.measuredRules, ...sweep.stats.measuredRules])];
   return {
@@ -1884,6 +1960,16 @@ export interface ThemeQaValidateInput {
   annotationTargetSelector?: string;
   annotationDomAncestry?: string;
   /**
+   * Execution lane:
+   * - `'certified'` (default): full 7-width responsive sweep, dense header sweep, visual-quality,
+   *   image-frame, and state-matrix; 100% identical to historical behavior.
+   * - `'quick'`: fast single-viewport smoke on the active viewport (Liquid errors, console/network
+   *   diagnostics, broken assets, overflow, basic layout integrity, server crash, double-escape,
+   *   HS rules, DOM semantics). Skips 7-width sweep, dense header sweep, screenshot, visual-quality,
+   *   image-frame, and state-matrix. NEVER returns CERTIFIED (`certificationTier: 'STRUCTURAL_QUICK'`).
+   */
+  mode?: ThemeQaMode;
+  /**
    * build-strict (the default for every entry point): contrast below AA, sub-24px tap targets,
    * invisible click blockers, floating widgets over controls and the registry rules fail the run,
    * and an unmeasured scan is an evidence gap.
@@ -2072,6 +2158,8 @@ export class ThemeQaWorkflow {
     this.assertOwnership(input.target);
     const phaseClock = new QaPhaseClock();
     const scannerMs: Record<string, number> = {};
+    const effectiveMode: ThemeQaMode = input.mode ?? DEFAULT_QA_MODE;
+    const isQuickMode = effectiveMode === 'quick';
     // Greenfield is a declared exception to the baseline requirement, so it is refused unless it
     // names why no baseline exists and the catalogue found none; it also forces the responsive
     // sweep on, because the absolute gates it grades by are measured there.
@@ -2090,7 +2178,9 @@ export class ThemeQaWorkflow {
         });
       }
       greenfieldReason = reason;
-      input = { ...input, multiBreakpoint: true };
+      if (!isQuickMode) {
+        input = { ...input, multiBreakpoint: true };
+      }
     }
     const effectiveBaselineFindings = input.baselineFindings;
     // Profile and thresholds are resolved here, not by the caller, so a tool call, a cockpit scan and
@@ -2100,8 +2190,8 @@ export class ThemeQaWorkflow {
     const resolvedThresholds = resolveQaThresholds({ explicit: input.thresholds, workspaceRoot: input.workspaceRoot });
     const effectiveThresholds = resolvedThresholds.thresholds;
     // A sweep that cannot run is an evidence gap whenever the caller asked for it or the profile
-    // certifies mobile widths; only an explicit multiBreakpoint:false opts out.
-    const sweepGaps = input.multiBreakpoint === true || (strictProfile && input.multiBreakpoint !== false);
+    // certifies mobile widths; only an explicit multiBreakpoint:false (or mode:'quick') opts out.
+    const sweepGaps = !isQuickMode && (input.multiBreakpoint === true || (strictProfile && input.multiBreakpoint !== false));
     // Mutation QA lifecycle attestation:
     // Bind cursor/generation baseline captured before mutation and acknowledgment belonging to that mutation.
     // Caller omission of a baseline cannot reclassify a known mutation session as read-only.
@@ -2241,8 +2331,12 @@ export class ThemeQaWorkflow {
     if (input.signal?.aborted) {
       throw new CapabilityError('TARGET_STALE', 'Theme QA validation aborted by caller signal (timeout, cancel, or preemption)', { cause: 'aborted' satisfies TargetStaleCause });
     }
+    const effectiveFsQuiescenceMs =
+      this.ports.fsQuiescenceMs !== undefined
+        ? this.ports.fsQuiescenceMs
+        : (isQuickMode && !isMutationSession ? 0 : DEFAULT_FS_QUIESCENCE_MS);
     const quiescence = Promise.withResolvers<void>();
-    setTimeout(quiescence.resolve, this.ports.fsQuiescenceMs ?? DEFAULT_FS_QUIESCENCE_MS);
+    setTimeout(quiescence.resolve, effectiveFsQuiescenceMs);
     await quiescence.promise;
     if (input.signal?.aborted) {
       throw new CapabilityError('TARGET_STALE', 'Theme QA validation aborted by caller signal (timeout, cancel, or preemption)', { cause: 'aborted' satisfies TargetStaleCause });
@@ -2269,8 +2363,45 @@ export class ThemeQaWorkflow {
     const ownedReloadToken = `owned-qa-reload-${activeTarget.tabId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
     phaseClock.lap('prepare');
-    const loadPhase = await this.withTrackerIsolation(preReloadTarget, async (rebindTarget) => {
-      const reload = await this.ports.reload(preReloadTarget, { ownedReloadToken });
+    const runLoadAndSettle = async (rebindTarget: (newTarget: BrowserTarget) => void) => {
+      let reload: { reloaded: boolean; target: BrowserTarget; timedOut?: boolean; readyState?: string } | undefined;
+      if (isQuickMode) {
+        // Quick mode bounds reload tightly with softTimeout + a wall-clock Promise.race cap so a
+        // background/unpresented tab never stalls 20-33s waiting on Chromium's throttled load/CDP path.
+        const reloadPromise = Promise.resolve(
+          this.ports.reload(preReloadTarget, {
+            ownedReloadToken,
+            timeoutMs: QUICK_RELOAD_TIMEOUT_MS,
+            softTimeout: true,
+          })
+        );
+        let reloadTimer: NodeJS.Timeout | undefined;
+        const raced = await Promise.race([
+          reloadPromise.then((value) => ({ timedOut: false as const, value })),
+          new Promise<{ timedOut: true }>((resolve) => {
+            reloadTimer = setTimeout(() => resolve({ timedOut: true }), QUICK_RELOAD_HARD_CAP_MS);
+          }),
+        ]).finally(() => {
+          if (reloadTimer) clearTimeout(reloadTimer);
+        });
+        if (raced.timedOut) {
+          // Swallow any late rejection from the background reload so it cannot surface unhandled.
+          void reloadPromise.catch(() => undefined);
+          const liveGen = this.ports.browser.getDocumentGeneration?.(preReloadTarget.tabId);
+          reload = {
+            reloaded: true,
+            timedOut: true,
+            target: {
+              ...preReloadTarget,
+              ...(typeof liveGen === 'number' ? { documentGeneration: liveGen } : {}),
+            },
+          };
+        } else {
+          reload = raced.value;
+        }
+      } else {
+        reload = await this.ports.reload(preReloadTarget, { ownedReloadToken });
+      }
       phaseClock.lap('reload');
       if (input.signal?.aborted) {
         throw new CapabilityError('TARGET_STALE', 'Theme QA validation aborted by caller signal (timeout, cancel, or preemption)', { cause: 'aborted' satisfies TargetStaleCause });
@@ -2293,54 +2424,96 @@ export class ThemeQaWorkflow {
       let receipt: VisualSettleReceiptExtended | undefined;
       let missingCapability = false;
       try {
-        if (typeof this.ports.browser.freezeMedia === 'function') {
-          try {
-            await this.ports.browser.freezeMedia(activeTarget, { freeze: true, normalizeSliders: true });
-          } catch {
-            // Best effort freeze before settle barrier
-          }
-        }
-        const pauseSlidersScript = `(() => {
-          try {
-            window.__antifanPausedSliders = window.__antifanPausedSliders || [];
-            document.querySelectorAll('.swiper, .swiper-container, [class*="swiper"]').forEach((el) => {
-              const sw = el.swiper;
-              if (sw && sw.autoplay && typeof sw.autoplay.stop === 'function') {
-                if (sw.autoplay.running) {
-                  try {
-                    sw.autoplay.stop();
-                    window.__antifanPausedSliders.push({ type: 'swiper', swiper: sw });
-                  } catch {}
-                }
-              }
-            });
-            if (typeof window.jQuery === 'function') {
-              window.jQuery('.slick-slider, [class*="slick"]').each(function() {
-                try {
-                  const $el = window.jQuery(this);
-                  if (typeof $el.slick === 'function') {
-                    $el.slick('slickPause');
-                    window.__antifanPausedSliders.push({ type: 'slick', el: this });
-                  }
-                } catch {}
-              });
+        // Quick mode takes no screenshot and runs no visual-diff/state-matrix, so skipping
+        // freezeMedia + pauseSliders avoids extra CDP round-trips and render-surface probes
+        // on background/unpresented tabs.
+        if (!isQuickMode) {
+          if (typeof this.ports.browser.freezeMedia === 'function') {
+            try {
+              await this.ports.browser.freezeMedia(activeTarget, { freeze: true, normalizeSliders: true });
+            } catch {
+              // Best effort freeze before settle barrier
             }
-          } catch {}
-        })()`;
-        if (typeof this.ports.browser.eval === 'function') {
-          try {
-            await this.ports.browser.eval(activeTarget, pauseSlidersScript);
-          } catch {
-            // Best effort pause autoplay sliders
+          }
+          const pauseSlidersScript = `(() => {
+            try {
+              window.__antifanPausedSliders = window.__antifanPausedSliders || [];
+              document.querySelectorAll('.swiper, .swiper-container, [class*="swiper"]').forEach((el) => {
+                const sw = el.swiper;
+                if (sw && sw.autoplay && typeof sw.autoplay.stop === 'function') {
+                  if (sw.autoplay.running) {
+                    try {
+                      sw.autoplay.stop();
+                      window.__antifanPausedSliders.push({ type: 'swiper', swiper: sw });
+                    } catch {}
+                  }
+                }
+              });
+              if (typeof window.jQuery === 'function') {
+                window.jQuery('.slick-slider, [class*="slick"]').each(function() {
+                  try {
+                    const $el = window.jQuery(this);
+                    if (typeof $el.slick === 'function') {
+                      $el.slick('slickPause');
+                      window.__antifanPausedSliders.push({ type: 'slick', el: this });
+                    }
+                  } catch {}
+                });
+              }
+            } catch {}
+          })()`;
+          if (typeof this.ports.browser.eval === 'function') {
+            try {
+              await this.ports.browser.eval(activeTarget, pauseSlidersScript);
+            } catch {
+              // Best effort pause autoplay sliders
+            }
           }
         }
         if (typeof this.ports.browser.settleCapture === 'function') {
-          const settleOverrides = input.settle ?? {};
+          const settleOverrides: QaSettleOverrides = isQuickMode
+            ? { ...QUICK_SETTLE_DEFAULTS, ...(input.settle ?? {}), quick: true }
+            : (input.settle ?? {});
           let settleAttempt = 0;
           for (;;) {
-            receipt = await this.ports.browser.settleCapture(activeTarget, 'desktop', undefined, { ...settleOverrides, signal: input.signal });
+            if (isQuickMode) {
+              const settleStartMs = Date.now();
+              const settleCapMs = Math.max(
+                50,
+                (settleOverrides.totalTimeoutMs ?? QUICK_SETTLE_DEFAULTS.totalTimeoutMs!) + QUICK_SETTLE_HOST_GRACE_MS
+              );
+              const settlePromise = this.ports.browser.settleCapture(activeTarget, 'desktop', undefined, {
+                ...settleOverrides,
+                signal: input.signal,
+              });
+              let settleTimer: NodeJS.Timeout | undefined;
+              const settledRace = await Promise.race([
+                settlePromise.then((value) => ({ timedOut: false as const, value })),
+                new Promise<{ timedOut: true }>((resolve) => {
+                  settleTimer = setTimeout(() => resolve({ timedOut: true }), settleCapMs);
+                }),
+              ]).finally(() => {
+                if (settleTimer) clearTimeout(settleTimer);
+              });
+              if (settledRace.timedOut) {
+                void settlePromise.catch(() => undefined);
+                const elapsedMs = Date.now() - settleStartMs;
+                receipt = {
+                  settleComplete: false,
+                  failingPredicate: 'dom',
+                  gates: { network: true, fonts: true, images: true, dom: false },
+                  timingsMs: { network: 0, fonts: 0, images: 0, dom: elapsedMs, total: elapsedMs },
+                  brokenImages: [],
+                  measurements: { quickSettleHardCapped: true },
+                };
+              } else {
+                receipt = settledRace.value;
+              }
+            } else {
+              receipt = await this.ports.browser.settleCapture(activeTarget, 'desktop', undefined, { ...settleOverrides, signal: input.signal });
+            }
             // Font loading is intermittent on a cold document; one bounded re-settle separates a slow face from a broken one.
-            if (settleAttempt === 0 && receipt && !receipt.settleComplete && receipt.gates?.fonts === false && !input.signal?.aborted) {
+            if (!isQuickMode && settleAttempt === 0 && receipt && !receipt.settleComplete && receipt.gates?.fonts === false && !input.signal?.aborted) {
               settleAttempt = 1;
               continue;
             }
@@ -2401,7 +2574,10 @@ export class ThemeQaWorkflow {
         return { receipt, missingCapability, failure };
       }
       return { receipt, missingCapability, failure: undefined };
-    });
+    };
+    const loadPhase = isQuickMode
+      ? { result: await runLoadAndSettle(() => {}), isolation: undefined as TrackerIsolationOutcome | undefined }
+      : await this.withTrackerIsolation(preReloadTarget, runLoadAndSettle);
     phaseClock.lap('settle');
     const settleReceipt: VisualSettleReceiptExtended | undefined = loadPhase.result.receipt;
     const settleMissingCapability = loadPhase.result.missingCapability;
@@ -2482,15 +2658,17 @@ export class ThemeQaWorkflow {
     this.assertOwnership(activeTarget);
     const dom = await this.ports.browser.dom(activeTarget, input.runId, input.attemptId);
     let screenshot: EvidenceCaptureEnvelope | undefined;
-    try {
-      screenshot = settleReceipt?.settleComplete === true
-        ? await this.ports.browser.screenshot(activeTarget, input.runId, input.attemptId, undefined, undefined, { skipQuiescence: true })
-        : await this.ports.browser.screenshot(activeTarget, input.runId, input.attemptId);
-    } catch (error) {
-      rethrowTargetLifecycleError(error);
-      const failure = captureEvidenceFailure(error);
-      if (!failure) throw error;
-      evidenceFailure ??= failure;
+    if (!isQuickMode) {
+      try {
+        screenshot = settleReceipt?.settleComplete === true
+          ? await this.ports.browser.screenshot(activeTarget, input.runId, input.attemptId, undefined, undefined, { skipQuiescence: true })
+          : await this.ports.browser.screenshot(activeTarget, input.runId, input.attemptId);
+      } catch (error) {
+        rethrowTargetLifecycleError(error);
+        const failure = captureEvidenceFailure(error);
+        if (!failure) throw error;
+        evidenceFailure ??= failure;
+      }
     }
     phaseClock.lap('evidence');
     const evidence = { dom, screenshot };
@@ -2544,6 +2722,10 @@ export class ThemeQaWorkflow {
     const overflowScript = LayoutOverflowEngine.getBrowserScanScript('active');
     const integrityScript = LayoutIntegrityEngine.getBrowserScanScript('active');
     const doubleEscapeScript = DoubleEscapeScanner.getBrowserScanScript();
+    const assetsScript = BrokenAssetScanner.getBrowserScanScript();
+    const hsScript = HsGateRules.getBrowserEvaluationScript(detectedPlatform);
+    const serverCrashScript = ServerCrashScanner.getBrowserScanScript();
+    const domSemanticsScript = DomSemanticsScanner.getBrowserScanScript();
 
     let measuredViewport: { width: number; height: number; requestedWidth?: number | null; observedWidth?: number } | undefined;
     try {
@@ -2565,14 +2747,29 @@ export class ThemeQaWorkflow {
     if (typeof this.ports.browser.eval === 'function') {
       try {
         checkAborted();
+        // In quick mode there is no multi-breakpoint sweep between Batch 1 and Batch 2, so combine
+        // all 9 read-only active-viewport scanners into a single CDP eval round-trip.
+        const batch1Entries: QaEvalBatchEntry[] = isQuickMode
+          ? [
+              { key: 'liquid', script: liquidScript },
+              { key: 'overflow', script: overflowScript },
+              { key: 'integrity', script: integrityScript },
+              { key: 'doubleEscape', script: doubleEscapeScript },
+              { key: 'assets', script: assetsScript },
+              { key: 'hs', script: hsScript },
+              { key: 'serverCrash', script: serverCrashScript },
+              { key: 'domSemantics', script: domSemanticsScript },
+              { key: 'storefrontTheme', script: STOREFRONT_THEME_SCRIPT },
+            ]
+          : [
+              { key: 'liquid', script: liquidScript },
+              { key: 'overflow', script: overflowScript },
+              { key: 'integrity', script: integrityScript },
+              { key: 'doubleEscape', script: doubleEscapeScript },
+            ];
         const batch1Raw = await this.ports.browser.eval(
           activeTarget,
-          buildQaEvalBatchScript([
-            { key: 'liquid', script: liquidScript },
-            { key: 'overflow', script: overflowScript },
-            { key: 'integrity', script: integrityScript },
-            { key: 'doubleEscape', script: doubleEscapeScript },
-          ])
+          buildQaEvalBatchScript(batch1Entries)
         );
         checkAborted();
         batch1Results = extractQaEvalBatchResults(batch1Raw, scannerMs);
@@ -2732,8 +2929,9 @@ export class ThemeQaWorkflow {
       evidenceGaps.push(`Layout integrity scanner evaluation failed: ${error instanceof Error ? error.message : String(error)}`);
     }
     // Captured for the per-width responsive map; stays undefined when the
-    // multi-breakpoint sweep did not run or returned no breakpoint payload.
-    const runMultiBreakpoint = input.multiBreakpoint !== false;
+    // multi-breakpoint sweep did not run (including mode:'quick') or returned no breakpoint payload.
+    phaseClock.lap('layoutScans');
+    const runMultiBreakpoint = !isQuickMode && input.multiBreakpoint !== false;
     let responsiveBreakpoints: Record<string, unknown> | undefined;
     if (runMultiBreakpoint) {
       if (typeof this.ports.browser.responsiveCheck === 'function') {
@@ -2745,9 +2943,8 @@ export class ThemeQaWorkflow {
           // so tap targets are graded from the sweep without duplicating work at 320px and the
           // verdict never depends on the tab happening to be mobile-sized.
           const sweepScript = strictProfile
-            ? `(async () => { const reading = ${sweepIntegrityScript}; try { if (window.innerWidth >= 360 && window.innerWidth <= 767) reading.visualQuality = await (${VisualQualityScanner.getBrowserScanScript({ thresholds: effectiveThresholds, skipFloating: true })}); } catch (e) { reading.visualQualityError = String((e && e.message) || e); } return reading; })()`
+            ? `(async () => { const reading = ${sweepIntegrityScript}; try { if (window.innerWidth >= 360 && window.innerWidth <= 767) reading.visualQuality = await (${VisualQualityScanner.getBrowserScanScript({ thresholds: effectiveThresholds, skipFloating: false, timedWidgetWaitMs: 0 })}); } catch (e) { reading.visualQualityError = String((e && e.message) || e); } return reading; })()`
             : sweepIntegrityScript;
-          phaseClock.lap('layoutScans');
           const responsive = await this.ports.browser.responsiveCheck({
             tabId: activeTarget.tabId,
             perWidthScript: sweepScript,
@@ -2826,12 +3023,14 @@ export class ThemeQaWorkflow {
     // search and cart controls first collide. Build-strict probes that band (900 & 1200px) when
     // clean and runs all five HEADER_DENSE_BREAKPOINTS when standard widths show header risk or
     // denseHeaderSweep is explicitly requested.
-    const hasHeaderRisk = detectHeaderRiskForDenseSweep(overflowResult, integrityResult, responsiveBreakpoints);
-    const denseBreakpointsToMeasure = selectHeaderDenseBreakpoints({
-      denseRequested: input.denseHeaderSweep,
-      strict: strictProfile && runMultiBreakpoint,
-      hasHeaderRisk,
-    });
+    const hasHeaderRisk = isQuickMode ? false : detectHeaderRiskForDenseSweep(overflowResult, integrityResult, responsiveBreakpoints);
+    const denseBreakpointsToMeasure = isQuickMode
+      ? []
+      : selectHeaderDenseBreakpoints({
+          denseRequested: input.denseHeaderSweep,
+          strict: strictProfile && runMultiBreakpoint,
+          hasHeaderRisk,
+        });
     const denseHeaderCriticals = new Map<number, LayoutIntegrityFinding[]>();
     const denseHeaderUnmeasured: number[] = [];
     phaseClock.lap('responsive');
@@ -2979,7 +3178,7 @@ export class ThemeQaWorkflow {
     }
     // A declared greenfield run certifies only widths this run measured: each representative
     // width needs both the document-overflow reading and the layout-integrity reading.
-    if (greenfieldReason !== undefined) {
+    if (greenfieldReason !== undefined && !isQuickMode) {
       for (const name of GREENFIELD_VIEWPORT_NAMES) {
         const width = GREENFIELD_VIEWPORT_WIDTHS[name];
         if (!greenfieldWidthMeasured(responsiveMap[String(width)])) {
@@ -2990,33 +3189,32 @@ export class ThemeQaWorkflow {
 
     // 7–9.7 Post-sweep DOM audits (Batch 2 with per-scanner fallback)
     phaseClock.lap('responsiveTail');
-    const assetsScript = BrokenAssetScanner.getBrowserScanScript();
-    const hsScript = HsGateRules.getBrowserEvaluationScript(detectedPlatform);
-    const serverCrashScript = ServerCrashScanner.getBrowserScanScript();
-    const domSemanticsScript = DomSemanticsScanner.getBrowserScanScript();
     const vqOptions = { thresholds: effectiveThresholds };
-    const vqScript = VisualQualityScanner.getBrowserScanScript(vqOptions);
-    const imageFrameScript = ImageFrameScanner.getBrowserScanScript();
+    const vqScript = isQuickMode ? '' : VisualQualityScanner.getBrowserScanScript(vqOptions);
+    const imageFrameScript = isQuickMode ? '' : ImageFrameScanner.getBrowserScanScript({ warmLazy: true, awaitImagesMs: 3500 });
 
-    let batch2Results: Record<string, QaEvalBatchItemResult> | null = null;
-    if (typeof this.ports.browser.eval === 'function') {
+    let batch2Results: Record<string, QaEvalBatchItemResult> | null = isQuickMode && batch1Results ? batch1Results : null;
+    if (!batch2Results && typeof this.ports.browser.eval === 'function') {
       try {
         checkAborted();
-        const batch2Raw = await this.ports.browser.eval(
-          activeTarget,
-          buildQaEvalBatchScript([
-            { key: 'assets', script: assetsScript },
-            { key: 'hs', script: hsScript },
-            { key: 'serverCrash', script: serverCrashScript },
-            { key: 'domSemantics', script: domSemanticsScript },
-            { key: 'imageFrame', script: imageFrameScript },
-            { key: 'storefrontTheme', script: STOREFRONT_THEME_SCRIPT },
-            { key: 'visualQuality', script: vqScript, isAsync: true },
-          ]),
-          undefined,
-          undefined,
-          { timeoutMs: visualQualityEvalTimeoutMs(vqOptions) }
-        );
+        const batch2Entries: QaEvalBatchEntry[] = [
+          ...(isQuickMode ? [] : [{ key: 'imageFrame', script: imageFrameScript, isAsync: true }]),
+          { key: 'assets', script: assetsScript },
+          { key: 'hs', script: hsScript },
+          { key: 'serverCrash', script: serverCrashScript },
+          { key: 'domSemantics', script: domSemanticsScript },
+          { key: 'storefrontTheme', script: STOREFRONT_THEME_SCRIPT },
+          ...(isQuickMode ? [] : [{ key: 'visualQuality', script: vqScript, isAsync: true }]),
+        ];
+        const batch2Raw = isQuickMode
+          ? await this.ports.browser.eval(activeTarget, buildQaEvalBatchScript(batch2Entries))
+          : await this.ports.browser.eval(
+              activeTarget,
+              buildQaEvalBatchScript(batch2Entries),
+              undefined,
+              undefined,
+              { timeoutMs: visualQualityEvalTimeoutMs(vqOptions) }
+            );
         checkAborted();
         batch2Results = extractQaEvalBatchResults(batch2Raw, scannerMs);
       } catch (error) {
@@ -3216,7 +3414,7 @@ export class ThemeQaWorkflow {
       integrityAmbiguities.push(`[waiver] ignored: ${ignoredWaiver.why}`);
     }
     let visualQualityResult: VisualQualityScanResult | undefined;
-    if (typeof this.ports.browser.eval === 'function') {
+    if (!isQuickMode && typeof this.ports.browser.eval === 'function') {
       try {
         let evalRes: unknown;
         if (batch2Results && batch2Results.visualQuality) {
@@ -3236,16 +3434,16 @@ export class ThemeQaWorkflow {
     }
     const mobileSweepWidth = sweepVisualQuality.get(375)?.measured === true ? 375 : sweepVisualQuality.get(320)?.measured === true ? 320 : undefined;
     const mobileSweepReading = mobileSweepWidth !== undefined ? sweepVisualQuality.get(mobileSweepWidth) : undefined;
-    if (mobileSweepReading && mobileSweepWidth !== undefined && visualQualityResult?.mobile !== true) {
+    if (!isQuickMode && mobileSweepReading && mobileSweepWidth !== undefined && visualQualityResult?.mobile !== true) {
       visualQualityResult = mergeMobileVisualQuality(visualQualityResult, mobileSweepReading, mobileSweepWidth);
     }
     if (resolvedThresholds.note) {
       integrityAmbiguities.push(`[thresholds] contract ignored, built-in thresholds used: ${resolvedThresholds.note}`);
     }
-    if (strictProfile && visualQualityResult?.measured !== true) {
+    if (!isQuickMode && strictProfile && visualQualityResult?.measured !== true) {
       evidenceGaps.push(`Visual quality not measured under build-strict: ${visualQualityResult?.error || 'scanner unavailable'}`);
     }
-    if (strictProfile && visualQualityResult?.measured === true && visualQualityResult.mobile !== true) {
+    if (!isQuickMode && strictProfile && visualQualityResult?.measured === true && visualQualityResult.mobile !== true) {
       // Tap targets are graded at mobile widths only; a desktop-width run cannot vouch for them.
       evidenceGaps.push(`Tap targets not graded under build-strict: this run measured ${visualQualityResult.viewport.width}px and the mobile sweep reading is missing; validate a mobile viewport (<= 767px) to certify them`);
     }
@@ -3256,7 +3454,7 @@ export class ThemeQaWorkflow {
       integrityAmbiguities.push(`[timed-widget] ${timedWidgets.selectors.join(', ')} stayed hidden for ${timedWidgets.waitedMs}ms; its overlap when shown was not graded`);
     }
     let imageFrameResult: ImageFrameScanResult | undefined;
-    if (typeof this.ports.browser.eval === 'function') {
+    if (!isQuickMode && typeof this.ports.browser.eval === 'function') {
       try {
         let evalRes: unknown;
         if (batch2Results && batch2Results.imageFrame) {
@@ -3273,11 +3471,21 @@ export class ThemeQaWorkflow {
         imageFrameResult = ImageFrameScanner.normalize({ error: `IMAGE_FRAME_EVAL_FAILED: ${error instanceof Error ? error.message : String(error)}` });
       }
     }
-    if (strictProfile && imageFrameResult?.measured !== true) {
+    if (!isQuickMode && strictProfile && imageFrameResult?.measured !== true) {
       evidenceGaps.push(`Image frame not measured under build-strict: ${imageFrameResult?.error || 'scanner unavailable'}`);
+    } else if (
+      !isQuickMode &&
+      strictProfile &&
+      imageFrameResult?.measured === true &&
+      (imageFrameResult.stats.unloadedLazyImagesCount ?? 0) > 0 &&
+      (imageFrameResult.stats.pendingRatio ?? 0) > 0.25
+    ) {
+      evidenceGaps.push(
+        `Image frame coverage incomplete: ${imageFrameResult.stats.unloadedLazyImagesCount} lazy image(s) remained unloaded after warm-up (${Math.round((imageFrameResult.stats.pendingRatio ?? 0) * 100)}% pending)`
+      );
     }
     const waivedRules = new Set(waivers.map((w) => w.rule));
-    const strictVisualFailures: Array<VisualQualityFinding | ImageFrameFinding> = strictProfile
+    const strictVisualFailures: Array<VisualQualityFinding | ImageFrameFinding> = !isQuickMode && strictProfile
       ? [
           ...(visualQualityResult?.measured === true ? visualQualityResult.findings : []),
           ...(imageFrameResult?.measured === true ? imageFrameResult.findings : []),
@@ -3293,7 +3501,7 @@ export class ThemeQaWorkflow {
       : [];
     const isStrictSpacing = (f: LayoutIntegrityFinding): boolean =>
       f.kind === 'spacing' && typeof f.ruleId === 'string' && STRICT_SPACING_RULES[f.ruleId] === true && !waivedRules.has(f.ruleId);
-    const strictSpacingFailures: Array<{ width: number | null; finding: LayoutIntegrityFinding }> = strictProfile
+    const strictSpacingFailures: Array<{ width: number | null; finding: LayoutIntegrityFinding }> = !isQuickMode && strictProfile
       ? [
           ...integrityFindings.filter(isStrictSpacing).map((finding) => ({ width: integrityWidth ?? null, finding })),
           ...sweepSpacingFindings.filter(({ finding }) => isStrictSpacing(finding)),
@@ -3306,7 +3514,7 @@ export class ThemeQaWorkflow {
     let stateMatrixResult: StateMatrixResult | undefined;
     let stateMatrixMeasured = false;
     const stateMatrixFailures: Array<{ trigger: string; code: string; message: string }> = [];
-    if (strictProfile) {
+    if (strictProfile && !isQuickMode) {
       if (typeof this.ports.browser.stateMatrix === 'function') {
         // The state matrix is the longest phase; a navigation mid-run used to surface only after
         // every remaining overlay had been driven on the new document. Watch the document
@@ -3348,32 +3556,34 @@ export class ThemeQaWorkflow {
       }
     }
 
-    // Restore paused sliders and unfreeze media after in-page scanning has finished
-    if (typeof this.ports.browser.eval === 'function') {
-      try {
-        const resumeSlidersScript = `(() => {
-          try {
-            if (Array.isArray(window.__antifanPausedSliders)) {
-              window.__antifanPausedSliders.forEach((item) => {
-                try {
-                  if (item.type === 'swiper' && item.swiper?.autoplay && typeof item.swiper.autoplay.start === 'function') {
-                    item.swiper.autoplay.start();
-                  } else if (item.type === 'slick' && typeof window.jQuery === 'function' && item.el) {
-                    window.jQuery(item.el).slick('slickPlay');
-                  }
-                } catch {}
-              });
-              delete window.__antifanPausedSliders;
-            }
-          } catch {}
-        })()`;
-        await this.ports.browser.eval(activeTarget, resumeSlidersScript);
-      } catch {}
-    }
-    if (typeof this.ports.browser.freezeMedia === 'function') {
-      try {
-        await this.ports.browser.freezeMedia(activeTarget, { freeze: false, normalizeSliders: false });
-      } catch {}
+    // Restore paused sliders and unfreeze media after in-page scanning has finished (skipped in quick mode where media was never frozen)
+    if (!isQuickMode) {
+      if (typeof this.ports.browser.eval === 'function') {
+        try {
+          const resumeSlidersScript = `(() => {
+            try {
+              if (Array.isArray(window.__antifanPausedSliders)) {
+                window.__antifanPausedSliders.forEach((item) => {
+                  try {
+                    if (item.type === 'swiper' && item.swiper?.autoplay && typeof item.swiper.autoplay.start === 'function') {
+                      item.swiper.autoplay.start();
+                    } else if (item.type === 'slick' && typeof window.jQuery === 'function' && item.el) {
+                      window.jQuery(item.el).slick('slickPlay');
+                    }
+                  } catch {}
+                });
+                delete window.__antifanPausedSliders;
+              }
+            } catch {}
+          })()`;
+          await this.ports.browser.eval(activeTarget, resumeSlidersScript);
+        } catch {}
+      }
+      if (typeof this.ports.browser.freezeMedia === 'function') {
+        try {
+          await this.ports.browser.freezeMedia(activeTarget, { freeze: false, normalizeSliders: false });
+        } catch {}
+      }
     }
     phaseClock.lap('stateMatrix');
     // Release any viewport lock once all in-tab audits, stateMatrix, and media unfreeze finish.
@@ -3759,11 +3969,13 @@ export class ThemeQaWorkflow {
     // Observed defects verdict only for checks the caller kept enabled; `enabledChecks` remains a
     // verdict filter, while engine checklist authority is preserved separately in `checklist`.
     const checkParticipates = (key: keyof ThemeQaChecklist): boolean => !enabled || enabled[key] !== false;
-    if (input.multiBreakpoint === true && checkParticipates('responsive') && responsiveChecklistStatus === 'UNMEASURED') {
+    if (!isQuickMode && input.multiBreakpoint === true && checkParticipates('responsive') && responsiveChecklistStatus === 'UNMEASURED') {
       evidenceGaps.push('Responsive viewports unmeasured: multiBreakpoint sweep was not run or returned no viewports; cannot certify responsive pass');
     }
     // Coverage: the scan families this run was expected to measure versus the ones that produced
-    // evidence. An explicit multiBreakpoint:false opt-out narrows the declared scope, never the floor.
+    // evidence. An explicit multiBreakpoint:false opt-out or mode:'quick' narrows the declared scope, never the floor.
+    const includeResponsiveDimension = !isQuickMode && input.multiBreakpoint !== false;
+    const includeStateMatrixDimension = !isQuickMode && strictProfile;
     const measuredDimensions: Array<[string, boolean]> = [
       ['liquid', liquidScanRan],
       ['layout-overflow', overflowResult.measured === true],
@@ -3771,9 +3983,9 @@ export class ThemeQaWorkflow {
       ['hs-gate', hsScanRan],
       ['diagnostics', true], // diagnostics classification always runs on whatever payload exists
       ['layout-integrity', integrityRan && integrityResult?.measured === true],
-      ...(input.multiBreakpoint === false ? [] : [['responsive', measuredResponsiveCount > 0] as [string, boolean]]),
+      ...(includeResponsiveDimension ? [['responsive', measuredResponsiveCount > 0] as [string, boolean]] : []),
       ['dom-semantics', domSemanticsRan && domSemanticsResult?.measured === true],
-      ...(strictProfile ? [['state-matrix', stateMatrixMeasured] as [string, boolean]] : []),
+      ...(includeStateMatrixDimension ? [['state-matrix', stateMatrixMeasured] as [string, boolean]] : []),
     ];
     const measuredDimensionNames = measuredDimensions.filter(([, ok]) => ok).map(([name]) => name);
     const coverage = { measured: measuredDimensionNames.length, expected: measuredDimensions.length };
@@ -3941,6 +4153,7 @@ export class ThemeQaWorkflow {
         : undefined;
     const phaseMs = phaseClock.finish('finalize');
     const summary: ThemeQaSummary = {
+      qaMode: effectiveMode,
       phaseMs,
       scannerMs,
       passed: summaryVerdict === 'PASS',
@@ -3969,9 +4182,9 @@ export class ThemeQaWorkflow {
       hsScanRan,
       true, // diagnostics classification always runs on whatever payload exists
       integrityRan && integrityResult?.measured === true,
-      measuredResponsiveCount > 0,
+      ...(!isQuickMode ? [measuredResponsiveCount > 0] : []),
       domSemanticsRan && domSemanticsResult?.measured === true,
-      ...(strictProfile ? [stateMatrixMeasured] : []),
+      ...(!isQuickMode && strictProfile ? [stateMatrixMeasured] : []),
     ];
     const evidenceCoverage = measuredDims.filter(Boolean).length / measuredDims.length;
 
@@ -3988,7 +4201,9 @@ export class ThemeQaWorkflow {
       ...(screenshotArtifactId ? { artifactId: screenshotArtifactId } : {}),
       artifactRef: evidence.screenshot?.artifactRef,
       certifying: false,
-      reason: 'Diagnostic viewport capture only; cannot certify visual parity without multi-viewport baseline comparison (anti.visual.compare)',
+      reason: isQuickMode
+        ? 'Quick QA lane skipped screenshot capture; run mode="certified" with anti.visual.compare for visual certification'
+        : 'Diagnostic viewport capture only; cannot certify visual parity without multi-viewport baseline comparison (anti.visual.compare)',
     };
 
     // A caller-declared scope is read on the live page, and only when no annotation binding already
@@ -4041,6 +4256,7 @@ export class ThemeQaWorkflow {
       ...(timedWidgets ? { timedWidgets: { seen: timedWidgets.appeared > 0, waitedMs: timedWidgets.waitedMs } } : {}),
       responsive: responsiveMap,
       diagnosticScreenshot,
+      ...(stateMatrixResult ? { stateMatrix: stateMatrixResult } : {}),
     };
 
     const artifacts: ArtifactRef[] = [];
@@ -4055,7 +4271,7 @@ export class ThemeQaWorkflow {
     // A declared greenfield run grades each representative width by the absolute gates measured at
     // that width; a width nothing measured stays null and can never certify.
     let greenfieldMatrixInput: { absoluteViewports: Record<GreenfieldViewportName, boolean | null> } | undefined;
-    if (greenfieldReason !== undefined) {
+    if (greenfieldReason !== undefined && !isQuickMode) {
       const pageGatesClean = !assetResult.hasBrokenAssets && !serverCrashResult.hasCrash && !escapeResult.hasGarbledText && diagnosticIssues.length === 0;
       const absoluteViewports: Record<GreenfieldViewportName, boolean | null> = { desktop: null, tablet: null, mobile: null };
       for (const name of GREENFIELD_VIEWPORT_NAMES) {
@@ -4065,14 +4281,28 @@ export class ThemeQaWorkflow {
       greenfieldMatrixInput = { absoluteViewports };
     }
     const qaMatrix = ThemeQaWorkflow.computeQaMatrix(summary, checklist, findings, input.viewports, settleReceipt, greenfieldMatrixInput);
+    if (isQuickMode && qaMatrix.verdict === 'PASS') {
+      qaMatrix.verdict = 'INCONCLUSIVE';
+      qaMatrix.passed = false;
+    }
     // Additive labels only: the structural verdict keeps its contract, but a PASS that the matrix
     // could not certify (unmeasured visual/interaction/CWV dimensions) now says so in place. Set
     // before the report is serialized so the staged report carries the same labels.
     summary.matrixVerdict = qaMatrix.verdict;
-    summary.certification = qaMatrix.verdict === 'PASS' ? 'CERTIFIED' : 'STRUCTURAL';
+    summary.certification = isQuickMode ? 'STRUCTURAL' : (qaMatrix.verdict === 'PASS' ? 'CERTIFIED' : 'STRUCTURAL');
     summary.certificationReasons = [];
     const certificationRemedies: ThemeQaCertificationRemedy[] = [];
-    const isGreenfield = greenfieldReason !== undefined;
+    const isGreenfield = !isQuickMode && greenfieldReason !== undefined;
+    if (isQuickMode) {
+      summary.certificationReasons.push(
+        'quick QA lane (mode="quick"): single-viewport smoke only; 7-width responsive sweep, visual-quality, image-frame, and state-matrix were skipped — run mode="certified" for full certification'
+      );
+      certificationRemedies.push({
+        reason: 'quick QA lane only checks the active viewport; run certified mode for 7-width certification',
+        tool: 'theme.qa_validate',
+        args: { mode: 'certified' },
+      });
+    }
     if (isGreenfield) {
       summary.certificationReasons.push(`greenfield declared: ${greenfieldReason}; no visual baseline compared`);
     }
@@ -4156,6 +4386,7 @@ export class ThemeQaWorkflow {
       );
     }
     if (
+      !isQuickMode &&
       summary.certification === 'STRUCTURAL' &&
       declaredScope &&
       declaredScope.unresolved.length === 0 &&
@@ -4172,6 +4403,7 @@ export class ThemeQaWorkflow {
         `scoped to ${declaredScopeSelectors.join(', ')}: clean inside the scope; ${pageCriticalCount} critical finding(s) elsewhere keep the page verdict ${summaryVerdict}`
       );
     }
+    summary.certificationTier = isQuickMode ? 'STRUCTURAL_QUICK' : summary.certification;
     summary.certificationScope = summary.certification === 'CERTIFIED_SCOPED' ? 'scoped' : 'page';
     summary.certificationRemedies = certificationRemedies;
     summary.attribution = attribution;
@@ -4187,7 +4419,16 @@ export class ThemeQaWorkflow {
       summary.certificationReasons.push(`${summary.unlistedCriticalCount} of ${pageCriticalCount} critical finding(s) are counted but not listed by any rule (byRule)`);
     }
     const visualWarningCount = findings.visualAmbiguities?.length ?? 0;
-    if (summaryVerdict === 'INCONCLUSIVE') {
+    if (isQuickMode) {
+      if (summaryVerdict === 'INCONCLUSIVE') {
+        const cause = environment ? `the capture environment degraded (${environment.code})` : settleReceipt?.domUnstable === true ? 'the page was still changing while it was measured' : 'required evidence is missing';
+        summary.readAs = `Inconclusive (STRUCTURAL_QUICK, mode="quick"): not a pass and not a fail; ${cause}, ${evidenceGaps.length} evidence gap(s) in findings.evidenceGaps and ${summary.certificationReasons.length} reason(s) in certificationReasons. The certification field does not make this run an approval; fix the cause and run again before reporting the page.`;
+      } else if (summaryVerdict === 'FAIL') {
+        summary.readAs = `Failed (STRUCTURAL_QUICK, mode="quick"): ${pageCriticalCount} critical finding(s); read summary.byRule, summary.criticalCodes and the listed findings for what failed, and do not report the page as passing.`;
+      } else {
+        summary.readAs = `STRUCTURAL_QUICK (mode="quick"): NOT a 7-width CERTIFIED approval; single-viewport smoke checks passed only (multi-width responsive sweep, visual-quality, image-frame, and state-matrix were skipped). ${summary.certificationReasons.length} reason(s) in certificationReasons, ${visualWarningCount} warning(s) in findings.visualAmbiguities.`;
+      }
+    } else if (summaryVerdict === 'INCONCLUSIVE') {
       const cause = environment ? `the capture environment degraded (${environment.code})` : settleReceipt?.domUnstable === true ? 'the page was still changing while it was measured' : 'required evidence is missing';
       summary.readAs = `Inconclusive: not a pass and not a fail; ${cause}, ${evidenceGaps.length} evidence gap(s) in findings.evidenceGaps and ${summary.certificationReasons.length} reason(s) in certificationReasons. The certification field does not make this run an approval; fix the cause and run again before reporting the page.`;
     } else if (summary.certification === 'CERTIFIED_SCOPED') {
@@ -4199,7 +4440,11 @@ export class ThemeQaWorkflow {
     } else {
       summary.readAs = `Certified for the whole page (certificationScope: ${summary.certificationScope}) against ${summary.certificationBasis === 'greenfield' ? 'the declared greenfield run' : 'the compared visual baselines'}.`;
     }
-    const viewportsTested = buildViewportsTested(responsiveMap, qaMatrix, greenfieldReason !== undefined);
+    const quickViewportWidth = measuredViewport?.width ?? overflowResult.viewport?.width ?? 1440;
+    const quickViewportName = quickViewportWidth < 768 ? 'mobile' : quickViewportWidth <= 1024 ? 'tablet' : 'desktop';
+    const viewportsTested: ThemeQaViewportTested[] = isQuickMode
+      ? [{ name: quickViewportName, width: quickViewportWidth, source: 'active' }]
+      : buildViewportsTested(responsiveMap, qaMatrix, greenfieldReason !== undefined);
     // 11. Generate PII-sanitized report JSON (RT-02 mitigation)
     const reportDataRaw = JSON.stringify(
       {
@@ -4208,6 +4453,7 @@ export class ThemeQaWorkflow {
         workspaceId: activeTarget.workspaceId,
         target: activeTarget,
         ...(measuredViewport ? { viewport: measuredViewport } : {}),
+        qaMode: effectiveMode,
         summary,
         checklist,
         findings,
@@ -4278,6 +4524,7 @@ export class ThemeQaWorkflow {
       recovery: input.recovery ?? { attempted: 0, succeeded: 0 },
       evidenceCoverage,
       profile: effectiveProfile,
+      qaMode: effectiveMode,
       thresholdsSource: resolvedThresholds.source,
       viewportsTested,
       ...(storefrontTheme ? { storefrontTheme } : {}),
@@ -4377,14 +4624,20 @@ export class ThemeQaWorkflow {
     const cssModularityScore: number | null = null;
     const cssModularityDetails = 'CSS modularity unmeasured (this workflow runs no stylesheet-modularity scanner)';
 
-    const interactiveScore = typeof checklist.interactions === 'boolean'
+    let interactiveScore = typeof checklist.interactions === 'boolean'
       ? (checklist.interactions ? 100 : 50)
       : null;
-    const interactiveDetails = typeof checklist.interactions === 'boolean'
+    let interactiveDetails = typeof checklist.interactions === 'boolean'
       ? (checklist.interactions
         ? 'Interaction probe result supplied by the caller (this workflow runs no interaction probe)'
         : 'Interaction probe failures supplied by the caller (this workflow runs no interaction probe)')
       : 'Interactive operability unmeasured (no interaction probe executed in this run)';
+    const sm = findings?.stateMatrix;
+    if (sm && sm.measured === true && sm.summary && sm.summary.total > 0) {
+      const tested = Math.max(1, sm.summary.total - sm.summary.notRun);
+      interactiveScore = Math.round(((sm.summary.passed + sm.summary.warned * 0.7) / tested) * 100);
+      interactiveDetails = `State matrix measured ${tested}/${sm.summary.total} overlay(s): ${sm.summary.passed} passed, ${sm.summary.warned} warned, ${sm.summary.failed} failed`;
+    }
 
     // Compliance details describe actual scan scope/results. liquidClean absent is UNKNOWN, not clean.
     // Even true only certifies that scanner's checks, not all Haravan compliance or runtime execution.

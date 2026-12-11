@@ -14,14 +14,13 @@ import { leaderRunsDir } from './leader-runtime';
  * A Leader finds out a worker needs it only when something writes its inbox and then types into its
  * idle pane. Until this host existed that something was an OMP service the Leader had to start by
  * hand (`fleet-watch --serve` + `leader-wake --watch`): one forgotten command and a worker sat at
- * NEEDS_INPUT for 25 minutes (owner report, 29/11/2026). Same failure class Orca solves by waking the
- * coordinator from the app. So main keeps the watcher alive instead:
+ * NEEDS_INPUT for 25 minutes (owner report, 29/11/2026). So main keeps the watcher alive instead:
  *
  * - `leader-wake.mjs --watch --leader <id>` per Leader that has an open job. It scans the fleet itself
  *   when no `--serve` owns the ledger, so one child covers both halves, and it exits 0 once no open
  *   job remains; the next tick starts it again when a job appears.
- * - Auto-release of done workers: Orca closes a worker terminal about two minutes after
- *   `worker_done`; the owner asked for the same ("Worker nào hết việc thì đóng Terminal luôn"). The
+ * - Auto-release of done workers: a worker terminal is closed about two minutes after
+ *   `worker_done` (owner: "Worker nào hết việc thì đóng Terminal luôn"). The
  *   reopen risk is a Leader dispatching a follow-up round right after a worker finished, so this host
  *   closes a pane only after `reap --list` named it a candidate for {@link RELEASE_GRACE_MS}.
  *
@@ -499,7 +498,7 @@ export function createLeaderFleetHost(options: LeaderFleetHostOptions = {}): Lea
 
   const releaseOnce = async (leader: string, jobs: readonly FleetHostJob[]): Promise<void> => {
     if (keepWorkers()) return;
-    // Orca closes a worker when its task is done, never mid-job. Two lanes, both decided by `reap`:
+    // A worker is closed when its task is done, never mid-job. Two lanes, both decided by `reap`:
     // a candidate whose OMP is provably gone is always released (there is no work left inside that pane
     // to interrupt), and an idle candidate is released only once every job of this Leader reached a done
     // state — a job knows better than a run file. Gating both lanes on the Leader's jobs left every dead

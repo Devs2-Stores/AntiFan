@@ -295,8 +295,6 @@ const SOLO_ALLOWED = [
   'powershell -Command "hrv theme push --only a.liquid --nodelete"',
   "& 'C:\\Users\\x\\AppData\\Roaming\\npm\\hrv.cmd' theme push --only a.liquid --nodelete",
   "cmd /c hrv whoiam",
-  'orca orchestration send --body "hrv theme push without nodelete, hrv logout, shopify theme delete --force"',
-  "orca orchestration check --json | jq .messages",
   "echo hrv theme push --force",
   "gh pr create --body 'run sapo logout and hrv theme delete'",
   `python -c "print('hrv logout')"`,
@@ -353,7 +351,7 @@ const SOLO_BLOCKED = [
 const bash = (command) => ({ toolName: "bash", input: { command } });
 
 describe("antifan-leader-guard-agy solo dev safety belts", () => {
-  test("every valid hrv / sapo / shopify / orca / echo shape is allowed, fast and without a subprocess", () => {
+  test("every valid hrv / sapo / shopify / echo shape is allowed, fast and without a subprocess", () => {
     const started = process.hrtime.bigint();
     for (const line of SOLO_ALLOWED) {
       assert.equal(soloDevCliSafetyDenial(bash(line), "E:/Work/x"), null, line);
@@ -385,7 +383,7 @@ describe("antifan-leader-guard-agy solo dev safety belts", () => {
       assert.match(soloDevCliSafetyDenial(bash(command)) ?? "", /^REFUSED_SECRET_EXPOSURE:/, command);
     }
     assert.match(soloDevCliSafetyDenial({ toolName: "read", input: { path: "C:/Users/Admin/.antifan/otp-inbox.env" } }) ?? "", /^REFUSED_SECRET_EXPOSURE:/);
-    for (const command of ["taskkill /F /IM electron.exe", "Stop-Process -Name orca -Force", "taskkill /F /IM daemon-host.exe", "pkill electron"]) {
+    for (const command of ["taskkill /F /IM electron.exe", "Stop-Process -Name electron -Force", "taskkill /F /IM daemon-host.exe", "pkill electron"]) {
       assert.match(soloDevCliSafetyDenial(bash(command)) ?? "", /^REFUSED_APP_RESTART:/, command);
     }
     for (const command of ["printenv PATH", "git commit -m \"mention otp-inbox.env\"", "Get-ChildItem env:PATH", "taskkill /F /IM notepad.exe", "pwsh scripts/antifan-restart.ps1 -DryRun", "echo taskkill electron"]) {
@@ -423,14 +421,14 @@ describe("antifan-leader-guard-agy solo dev safety belts", () => {
     }
   });
 
-  test("a PreToolUse call in a normal Orca Agy session (no terminal id) is allowed or denied by the belts", async () => {
+  test("a PreToolUse call in a normal Agy session (no terminal id) is allowed or denied by the belts", async () => {
     const env = { ...process.env, ANTIFAN_TERMINAL_SESSION_ID: "", ANTIFAN_DATA_ROOT: path.join(TEMP, "solo-data"), USERPROFILE: path.join(TEMP, "solo-home"), HOME: path.join(TEMP, "solo-home") };
     const call = (CommandLine) =>
       spawnHookAsync(["--event", "PreToolUse"], env, {
         writeStdin: JSON.stringify({ hookEventName: "PreToolUse", cwd: TEMP, toolCall: { name: "run_command", args: { CommandLine } } }),
         timeoutMs: 15000,
       });
-    for (const line of ["hrv login --no-open", "hrv whoiam", "hrv select 200001", "hrv theme fetch 1001507144", "cd E:/Work/x; hrv theme push --only sections/a.liquid --nodelete", "orca orchestration check | jq ."]) {
+    for (const line of ["hrv login --no-open", "hrv whoiam", "hrv select 200001", "hrv theme fetch 1001507144", "cd E:/Work/x; hrv theme push --only sections/a.liquid --nodelete"]) {
       const res = await call(line);
       assert.equal(res.code, 0, res.stderr);
       assert.deepEqual(JSON.parse(res.stdout.trim()), { decision: "allow" }, line);

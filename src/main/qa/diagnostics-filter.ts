@@ -55,6 +55,13 @@ function hostnameOf(value: string): string {
  * scripts are page-owned. Never throws (Red Team Finding 7).
  */
 export function computeOrigin(sourceUrl: string, baseUrl: string): OriginInfo {
+  const rawSource = String(sourceUrl || '').trim();
+  // Electron/Chromium internal runtime URLs (e.g. `node:electron/js2c/sandbox_bundle` emitting
+  // `%cElectron Security Warning`) have an empty hostname and must never be attributed to the storefront.
+  if (/^(?:node|electron|devtools|chrome|chrome-extension):/i.test(rawSource)) {
+    return { origin: 'antifan-runtime', isFirstParty: false };
+  }
+
   let baseHost = '';
   try {
     baseHost = hostnameOf(baseUrl);
@@ -232,10 +239,11 @@ export function classifyDiagnostics(
     // The blocked URL decides, not the policy text: a directive that allows google.com still
     // names it when it blocks the theme's own script.
     const isReportOnlyOrThirdPartyCsp = /\[Report Only\]|report-only Content Security Policy/i.test(message) || isThirdPartyCspBlock(message);
+    const isThirdPartySdkNoise = /(?:^|\b)(?:Electron Security Warning|grecaptcha|recaptcha|gtag|fbq|zalo[_-]?chat|connect\.facebook\.net)(?:\b|$)/i.test(message);
     const issue: DiagnosticIssue = { kind: 'console', origin, message };
     if (DEV_SERVER_NOISE.some((pattern) => pattern.test(message))) {
       warnings.push({ ...issue, noise: 'dev-server' });
-    } else if (!isReportOnlyOrThirdPartyCsp && (originInfo.isFirstParty || isThemeAssetHost(origin, assetHosts))) {
+    } else if (!isReportOnlyOrThirdPartyCsp && !isThirdPartySdkNoise && (originInfo.isFirstParty || isThemeAssetHost(origin, assetHosts))) {
       criticalIssues.push(issue);
     } else {
       warnings.push(issue);

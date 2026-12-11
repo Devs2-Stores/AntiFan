@@ -56,6 +56,27 @@ export const VISUAL_QUALITY_RULE_IDS = [
   'overlay-fit',
   'title-scale',
   'input-height-band',
+  'vi-line-height-tight',
+  'focus-outline-forbidden',
+  'vi-font-fallback',
+  'heading-scale-weak',
+  'text-heavy-image-starved',
+  'motion-lifeless-page',
+  'transition-all-unsafe',
+  'autoplay-no-pause',
+  'mini-webgl-box',
+  'currency-format-conflict',
+  'mono-vi-label',
+  'eyebrow-chip-repeat',
+  'gradient-clipped-text',
+  'grayscale-photo',
+  'over-boxified',
+  'sticky-anchor-occlusion',
+  'blank-band',
+  'input-ios-zoom',
+  'mobile-card-float-icon',
+  'placeholder-demo-data',
+  'input-row-misaligned',
 ] as const;
 
 export type VisualQualityRuleId = (typeof VISUAL_QUALITY_RULE_IDS)[number];
@@ -95,6 +116,17 @@ export interface VisualQualityStats {
   unmeasuredRules: string[];
   /** Timer-driven popups (toasts, pop-sale cards) that were hidden when the scan started. */
   timedWidgets?: { latent: number; appeared: number; waitedMs: number; selectors: string[] };
+  /** Page-level content/visual/motion vitality telemetry (Owner #63 anti-text-wall metrics). */
+  layoutVitality?: {
+    sectionCount: number;
+    textOnlySectionCount: number;
+    maxTextOnlyRun: number;
+    visualMediaCount: number;
+    mediaAreaRatio: number;
+    wordCount: number;
+    transitionAllCount: number;
+    revealOrKeyframeCount: number;
+  };
 }
 
 export interface VisualQualityScanResult {
@@ -263,26 +295,32 @@ export class VisualQualityScanner {
     findings.push(f);
     if (mergeKey) merged.set(mergeKey, f);
   }
+  const styleCache = new Map();
+  function csOf(el) {
+    let c = styleCache.get(el);
+    if (!c) { c = getComputedStyle(el); styleCache.set(el, c); }
+    return c;
+  }
   function rendered(el, r) {
     if (!r || r.width <= 0 || r.height <= 0) return false;
     if (typeof el.checkVisibility === 'function') {
       return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
     }
-    const cs = getComputedStyle(el);
+    const cs = csOf(el);
     return cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity || '1') > 0;
   }
   function ancestorOpacity(el) {
     let op = 1;
     for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
-      const v = parseFloat(getComputedStyle(cur).opacity);
+      const v = parseFloat(csOf(cur).opacity);
       if (!isNaN(v)) op *= v;
     }
     return op;
   }
   function fading(el) {
     for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
-      if (!(parseFloat(getComputedStyle(cur).opacity) < 1) || typeof cur.getAnimations !== 'function') continue;
-      if (cur.getAnimations().some((a) => a.playState === 'running' && touchesOpacity(a))) return true;
+      if (!(parseFloat(csOf(cur).opacity) < 1) || typeof cur.getAnimations !== 'function') continue;
+      if (cur.getAnimations().some((a) => a.playState === 'running' && (!a.timeline || typeof document.timeline === 'undefined' || a.timeline === document.timeline) && touchesOpacity(a))) return true;
     }
     return false;
   }
@@ -337,17 +375,80 @@ export class VisualQualityScanner {
   }
 
   // ---- colour maths (sRGB, WCAG 2.x) ----
+  const parsedColorCache = new Map();
+  let colorCanvasCtx = null;
+  function parseViaCanvas(s) {
+    try {
+      if (!colorCanvasCtx) {
+        const c = document.createElement('canvas');
+        c.width = 1; c.height = 1;
+        colorCanvasCtx = c.getContext('2d', { willReadFrequently: true });
+      }
+      if (!colorCanvasCtx) return null;
+      colorCanvasCtx.clearRect(0, 0, 1, 1);
+      colorCanvasCtx.fillStyle = '#000';
+      colorCanvasCtx.fillStyle = s;
+      const normalized = colorCanvasCtx.fillStyle;
+      if (normalized === '#000000' && !/^#0+|^rgb\\(\\s*0[,\\s]+0[,\\s]+0|^black$|^color\\(\\s*srgb\\s+0\\s+0\\s+0/i.test(s)) {
+        // Test once against white to distinguish invalid color strings from real black.
+        colorCanvasCtx.fillStyle = '#fff';
+        colorCanvasCtx.fillStyle = s;
+        if (colorCanvasCtx.fillStyle === '#ffffff') return null;
+      }
+      colorCanvasCtx.fillRect(0, 0, 1, 1);
+      const d = colorCanvasCtx.getImageData(0, 0, 1, 1).data;
+      return { r: d[0], g: d[1], b: d[2], a: d[3] / 255 };
+    } catch (e) { return null; }
+  }
   function parseColor(str) {
     if (!str || typeof str !== 'string') return null;
     const s = str.trim();
-    if (s === 'transparent') return { r: 0, g: 0, b: 0, a: 0 };
-    let m = s.match(/^color\\(\\s*srgb\\s+([0-9.]+)\\s+([0-9.]+)\\s+([0-9.]+)(?:\\s*\\/\\s*([0-9.]+%?))?\\s*\\)$/i);
-    if (m) return { r: parseFloat(m[1]) * 255, g: parseFloat(m[2]) * 255, b: parseFloat(m[3]) * 255, a: m[4] === undefined ? 1 : alphaOf(m[4]) };
-    m = s.match(/^rgba?\\(\\s*([0-9.]+)[,\\s]+([0-9.]+)[,\\s]+([0-9.]+)(?:[,\\/\\s]+([0-9.]+%?))?\\s*\\)$/i);
-    if (m) return { r: parseFloat(m[1]), g: parseFloat(m[2]), b: parseFloat(m[3]), a: m[4] === undefined ? 1 : alphaOf(m[4]) };
-    return null;
+    if (parsedColorCache.has(s)) return parsedColorCache.get(s);
+    let out = null;
+    if (s === 'transparent') {
+      out = { r: 0, g: 0, b: 0, a: 0 };
+    } else {
+      let m = s.match(/^color\\(\\s*srgb\\s+([+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:e[+-]?\\d+)?)\\s+([+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:e[+-]?\\d+)?)\\s+([+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:e[+-]?\\d+)?)(?:\\s*\\/\\s*([+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:e[+-]?\\d+)?%?))?\\s*\\)$/i);
+      if (m) {
+        out = {
+          r: Math.max(0, Math.min(255, parseFloat(m[1]) * 255)),
+          g: Math.max(0, Math.min(255, parseFloat(m[2]) * 255)),
+          b: Math.max(0, Math.min(255, parseFloat(m[3]) * 255)),
+          a: m[4] === undefined ? 1 : alphaOf(m[4]),
+        };
+      } else {
+        m = s.match(/^rgba?\\(\\s*([0-9.]+)[,\\s]+([0-9.]+)[,\\s]+([0-9.]+)(?:[,\\/\\s]+([0-9.]+%?))?\\s*\\)$/i);
+        if (m) {
+          out = { r: parseFloat(m[1]), g: parseFloat(m[2]), b: parseFloat(m[3]), a: m[4] === undefined ? 1 : alphaOf(m[4]) };
+        } else if (/^(?:oklch|oklab|lab|lch|hsla?|hwb|color)\\(/i.test(s)) {
+          out = parseViaCanvas(s);
+        }
+      }
+    }
+    if (parsedColorCache.size < 4000) parsedColorCache.set(s, out);
+    return out;
   }
   function alphaOf(v) { return v.endsWith('%') ? parseFloat(v) / 100 : parseFloat(v); }
+  function isUnderlineGradient(cs) {
+    const bi = cs.backgroundImage;
+    if (!bi || bi === 'none' || bi.indexOf('url(') !== -1) return false;
+    if (bi.indexOf('gradient(') === -1) return false;
+    const rep = cs.backgroundRepeat || '';
+    if (rep.indexOf('no-repeat') === -1) return false;
+    const sz = (cs.backgroundSize || '').trim();
+    if (!sz || sz === 'auto' || sz === 'cover' || sz === 'contain') return false;
+    // Check each layer in background-size: underline gradients have height <= 4px or width 0.
+    const layers = sz.split(',');
+    for (const layer of layers) {
+      const parts = layer.trim().split(/\\s+/);
+      const wStr = parts[0] || '';
+      const hStr = parts[1] || '';
+      const wZero = /^0(?:px|%|em|rem)?$/.test(wStr);
+      const hPx = /^([0-9.]+)px$/.exec(hStr);
+      if (!wZero && !(hPx && parseFloat(hPx[1]) <= 4)) return false;
+    }
+    return true;
+  }
   function blend(fg, bg) {
     const a = fg.a + bg.a * (1 - fg.a);
     if (a <= 0) return { r: 255, g: 255, b: 255, a: 1 };
@@ -365,22 +466,51 @@ export class VisualQualityScanner {
     const h = (v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0');
     return '#' + h(c.r) + h(c.g) + h(c.b);
   }
-  // Effective backdrop from the ancestor chain. Returns null when a background image,
-  // gradient or media element makes the backdrop something other than one colour.
-  function backdropOf(el) {
+  // Effective backdrop from the ancestor chain. Tracks opaqueStop (for cards over hero media)
+  // and translucent scrim layers (excluding document.body/html, so a transparent headline sitting
+  // over a sibling <img> is never graded against body's solid white background).
+  function backdropInfo(el) {
     const layers = [];
+    const scrimLayers = [];
+    let opaqueStop = null;
+    let overBgImage = false;
     for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
-      const cs = getComputedStyle(cur);
-      if (cs.backgroundImage && cs.backgroundImage !== 'none') return null;
+      const cs = csOf(cur);
+      if (cs.backgroundImage && cs.backgroundImage !== 'none' && !isUnderlineGradient(cs)) {
+        overBgImage = true;
+        break;
+      }
       const bg = parseColor(cs.backgroundColor);
       if (bg && bg.a > 0) {
         layers.push(bg);
-        if (bg.a >= 0.999) break;
+        if (bg.a < 0.999 && cur !== document.body && cur !== document.documentElement) {
+          scrimLayers.push(bg);
+        }
+        if (bg.a >= 0.999) { opaqueStop = cur; break; }
       }
+    }
+    let scrimAlpha = 0;
+    for (const l of scrimLayers) scrimAlpha = l.a + scrimAlpha * (1 - l.a);
+    if (overBgImage) {
+      return { color: null, opaqueStop: null, layers: scrimLayers, scrimAlpha: scrimAlpha, overBgImage: true };
     }
     let acc = { r: 255, g: 255, b: 255, a: 1 };
     for (let i = layers.length - 1; i >= 0; i--) acc = blend(layers[i], acc);
-    return acc;
+    return { color: acc, opaqueStop: opaqueStop, layers: scrimLayers, scrimAlpha: scrimAlpha, overBgImage: false };
+  }
+  function worstCaseScrimRatio(fg, op, layers) {
+    const bases = [{ r: 0, g: 0, b: 0, a: 1 }, { r: 255, g: 255, b: 255, a: 1 }];
+    let worst = Infinity;
+    let worstBg = bases[0];
+    let worstFg = fg;
+    for (const base of bases) {
+      let bg = base;
+      for (let i = layers.length - 1; i >= 0; i--) bg = blend(layers[i], bg);
+      const ef = blend({ r: fg.r, g: fg.g, b: fg.b, a: fg.a * op }, bg);
+      const rVal = ratio(ef, bg);
+      if (rVal < worst) { worst = rVal; worstBg = bg; worstFg = ef; }
+    }
+    return { ratio: worst, fg: worstFg, bg: worstBg };
   }
   // Media and image-backed boxes that a text box can sit on without being their descendant
   // (absolutely positioned hero copy over an <img>, a caption over a <video>).
@@ -394,20 +524,49 @@ export class VisualQualityScanner {
     const all = document.body ? document.body.getElementsByTagName('*') : [];
     for (let i = 0; i < all.length && i < 6000; i++) {
       const el = all[i];
-      const bi = getComputedStyle(el).backgroundImage;
-      if (bi && bi !== 'none') {
+      const ecs = csOf(el);
+      const bi = ecs.backgroundImage;
+      if (bi && bi !== 'none' && !isUnderlineGradient(ecs)) {
         const r = el.getBoundingClientRect();
         if (r.width * r.height >= 400) mediaRects.push({ el: el, left: r.left + window.scrollX, top: r.top + window.scrollY, right: r.right + window.scrollX, bottom: r.bottom + window.scrollY });
       }
     }
   } catch (e) {}
-  function overMedia(el, r) {
+  function opaqueCardAboveMedia(el, r, opaqueStop, mediaEl) {
+    if (!opaqueStop || opaqueStop === document.body || opaqueStop === document.documentElement) return false;
+    if (opaqueStop === mediaEl || opaqueStop.contains(mediaEl)) return false;
+    // Card is nested inside the hero/background-image wrapper: its own solid backdrop paints over it.
+    if (mediaEl.contains(opaqueStop)) return true;
+    // Check paint stacking order at element center when inside viewport.
+    const vx = r.left + r.width / 2;
+    const vy = r.top + r.height / 2;
+    if (vx >= 0 && vx <= vw && vy >= 0 && vy <= vh && typeof document.elementsFromPoint === 'function') {
+      try {
+        const stack = document.elementsFromPoint(vx, vy);
+        const stopIdx = stack.indexOf(opaqueStop);
+        const mediaIdx = stack.indexOf(mediaEl);
+        if (stopIdx !== -1 && (mediaIdx === -1 || stopIdx < mediaIdx)) return true;
+      } catch (e) {}
+    }
+    // Fallback outside viewport: opaque positioned/higher-z-index card after media in DOM order.
+    const ocs = csOf(opaqueStop);
+    const mcs = csOf(mediaEl);
+    const oz = parseInt(ocs.zIndex, 10) || 0;
+    const mz = parseInt(mcs.zIndex, 10) || 0;
+    if (oz > mz) return true;
+    if (oz === mz && ocs.position !== 'static' && (mediaEl.compareDocumentPosition(opaqueStop) & Node.DOCUMENT_POSITION_FOLLOWING)) return true;
+    return false;
+  }
+  function overMedia(el, r, opaqueStop) {
     const cx = r.left + r.width / 2 + window.scrollX;
     const cy = r.top + r.height / 2 + window.scrollY;
     for (const m of mediaRects) {
       if (m.el === el || el.contains(m.el)) continue;
       // Covers both positioned copy over a sibling <img> and text inside an image-backed box.
-      if (cx >= m.left && cx <= m.right && cy >= m.top && cy <= m.bottom) return true;
+      if (cx >= m.left && cx <= m.right && cy >= m.top && cy <= m.bottom) {
+        if (opaqueStop && opaqueCardAboveMedia(el, r, opaqueStop, m.el)) continue;
+        return true;
+      }
     }
     return false;
   }
@@ -440,7 +599,7 @@ export class VisualQualityScanner {
     const op = ancestorOpacity(el);
     if (op < 0.05) continue;
     stats.textElementsChecked++;
-    const cs = getComputedStyle(el);
+    const cs = csOf(el);
     if (TH) {
       const fontPx = parseFloat(cs.fontSize);
       if (fontPx < TH.minTextPx) {
@@ -460,16 +619,31 @@ export class VisualQualityScanner {
     // currentcolor when unset).
     const fg = parseColor(cs.webkitTextFillColor || cs.color);
     if (!fg) continue;
-    const backdrop = backdropOf(el);
-    // A transparent fill is gradient/image text (background-clip: text): the glyphs show the
-    // background, which a flat-colour ratio cannot grade.
-    if (!backdrop || overMedia(el, r) || fg.a < 0.05 || (op < 1 && fading(el))) { stats.contrastIndeterminate++; continue; }
-    const effFg = blend({ r: fg.r, g: fg.g, b: fg.b, a: fg.a * op }, backdrop);
-    const cr = ratio(effFg, backdrop);
+    const binfo = backdropInfo(el);
+    const onMedia = !binfo.color || overMedia(el, r, binfo.opaqueStop);
     const fs = parseFloat(cs.fontSize) || 16;
     const fw = parseInt(cs.fontWeight, 10) || 400;
     const large = fs >= 24 || (fs >= 18.66 && fw >= 700);
     const need = large ? L.minContrastLarge : L.minContrastNormal;
+    // A transparent fill is gradient/image text (background-clip: text): the glyphs show the
+    // background, which a flat-colour ratio cannot grade.
+    if (fg.a < 0.05 || (op < 1 && fading(el))) { stats.contrastIndeterminate++; continue; }
+    let effFg;
+    let backdrop;
+    let cr;
+    if (onMedia) {
+      if (binfo.scrimAlpha >= 0.45 && binfo.layers.length > 0) {
+        const wc = worstCaseScrimRatio(fg, op, binfo.layers);
+        cr = wc.ratio; effFg = wc.fg; backdrop = wc.bg;
+      } else {
+        stats.contrastIndeterminate++;
+        continue;
+      }
+    } else {
+      backdrop = binfo.color;
+      effFg = blend({ r: fg.r, g: fg.g, b: fg.b, a: fg.a * op }, backdrop);
+      cr = ratio(effFg, backdrop);
+    }
     if (cr + 1e-9 < need) {
       const sel = selectorOf(el);
       const rounded = Math.round(cr * 100) / 100;
@@ -493,18 +667,99 @@ export class VisualQualityScanner {
   // sheet; one that cannot be fetched stays unread and the rule is then silent for it. A gradient or image
   // background and a media backdrop are indeterminate, never a violation.
   markMeasured('contrast-low-hover');
+  markMeasured('focus-outline-forbidden');
+  markMeasured('transition-all-unsafe');
+  let stylesheetTransitionAllCount = 0;
+  let stylesheetKeyframeCount = 0;
+  let finalizeVitality = () => {};
+  const splitSelectors = (selectorText) => {
+    const out = [];
+    let buf = '';
+    let paren = 0;
+    let bracket = 0;
+    let quote = '';
+    for (let i = 0; i < selectorText.length; i++) {
+      const ch = selectorText[i];
+      if (quote) {
+        buf += ch;
+        if (ch === quote && selectorText[i - 1] !== '\\\\') quote = '';
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; buf += ch; continue; }
+      if (ch === '(') paren++;
+      else if (ch === ')' && paren > 0) paren--;
+      else if (ch === '[') bracket++;
+      else if (ch === ']' && bracket > 0) bracket--;
+      if (ch === ',' && paren === 0 && bracket === 0) {
+        if (buf.trim()) out.push(buf.trim());
+        buf = '';
+      } else {
+        buf += ch;
+      }
+    }
+    if (buf.trim()) out.push(buf.trim());
+    return out;
+  };
+  const splitTopLevelSpaces = (val) => {
+    const out = [];
+    let buf = '';
+    let paren = 0;
+    for (let i = 0; i < val.length; i++) {
+      const ch = val[i];
+      if (ch === '(') paren++;
+      else if (ch === ')' && paren > 0) paren--;
+      if (/\\s/.test(ch) && paren === 0) {
+        if (buf) { out.push(buf); buf = ''; }
+      } else {
+        buf += ch;
+      }
+    }
+    if (buf) out.push(buf);
+    return out;
+  };
+  const stripHover = (sel) => {
+    // Handle :is(:hover, :focus-visible) / :where(...) without leaving dangling commas or empty parens.
+    let s = sel.replace(/:(is|where|matches)\\(([^)]*)\\)/gi, (_, fn, inner) => {
+      const parts = inner.split(',').map((p) => p.trim()).filter((p) => p && p.indexOf(':hover') !== -1);
+      if (!parts.length) return ':' + fn + '(' + inner + ')';
+      const cleaned = parts.map((p) => p.replace(/:hover\\b/g, '').trim()).filter(Boolean);
+      return cleaned.length ? ':' + fn + '(' + cleaned.join(', ') + ')' : '';
+    });
+    s = s.replace(/:hover\\b/g, '').replace(/\\s{2,}/g, ' ').trim();
+    return s || '*';
+  };
+  const stripFocusPseudo = (sel) => {
+    let s = sel.replace(/:(is|where|matches)\\(([^)]*)\\)/gi, (_, fn, inner) => {
+      const parts = inner.split(',').map((p) => p.trim()).filter(Boolean).map((p) => p.replace(/:focus(?:-visible|-within)?\\b/g, '').trim()).filter(Boolean);
+      return parts.length ? ':' + fn + '(' + parts.join(', ') + ')' : '';
+    });
+    s = s.replace(/:focus(?:-visible|-within)?\\b/g, '').replace(/:hover\\b/g, '').replace(/\\s{2,}/g, ' ').trim();
+    return s;
+  };
   const hoverPass = () => {
   try {
     const hoverRules = [];
     const plainRules = [];
+    const allAuthorStyleRules = [];
     const orderOf = new Map();
     const walkRules = (rules, depth) => {
       for (const rule of rules) {
+        if (rule.type === 7) { stylesheetKeyframeCount++; continue; }
         if (hoverRules.length >= 3000) return;
         if (rule.type === 1 && rule.selectorText) {
           orderOf.set(rule, orderOf.size);
+          if (allAuthorStyleRules.length < 10000) allAuthorStyleRules.push(rule);
           if (rule.selectorText.indexOf(':hover') !== -1) hoverRules.push(rule);
-          else if (plainRules.length < 8000 && /(^|[^-])(color|background)/.test(rule.style.cssText)) plainRules.push(rule);
+          else if (plainRules.length < 8000 && /(^|[^-])(color|background)/.test(rule.style.cssText)) {
+            const txt = rule.style.cssText;
+            plainRules.push({
+              rule: rule,
+              order: orderOf.get(rule),
+              setsColor: /(^|[;\\s])color\\s*:/.test(txt),
+              setsBg: /background(-color)?\\s*:/.test(txt),
+              selectors: splitSelectors(rule.selectorText).map((ps) => ({ sel: ps, spec: spec(ps) })),
+            });
+          }
         } else if (rule.cssRules && depth < 4) {
           if (rule.type === 4 && rule.media && !window.matchMedia(rule.media.mediaText).matches) continue;
           walkRules(rule.cssRules, depth + 1);
@@ -519,29 +774,30 @@ export class VisualQualityScanner {
       const typ = (s.replace(/\\[[^\\]]*\\]|[#.:][\\w-]+(\\([^)]*\\))?/g, ' ').match(/(^|[\\s>+~])[a-z][\\w-]*/gi) || []).length;
       return ids * 10000 + cls * 100 + typ;
     };
+    const rankHigher = (a, b) => !b || a[0] !== b[0] ? (!b || a[0] > b[0]) : (a[1] !== b[1] ? a[1] > b[1] : a[2] >= b[2]);
     // A non-hover rule that matches the element, sets the property and wins the cascade (higher
     // specificity, or equal and later) keeps its value while hovered: .chip.is-active over .chip:hover.
     let matchBudget = 60000;
-    const beaten = (h, sel, hoverOrder) => {
+    const beaten = (h, sel, hoverOrder, hoverImportant) => {
       const out = { color: false, bg: false };
       const hs = spec(sel);
       for (const pr of plainRules) {
         if (matchBudget <= 0) break;
-        const txt = pr.style.cssText;
-        const setsColor = /(^|[;\\s])color\\s*:/.test(txt);
-        const setsBg = /background(-color)?\\s*:/.test(txt);
-        if ((out.color || !setsColor) && (out.bg || !setsBg)) continue;
-        for (const ps of pr.selectorText.split(',')) {
+        if ((out.color || !pr.setsColor) && (out.bg || !pr.setsBg)) continue;
+        for (const ps of pr.selectors) {
           matchBudget--;
           let hit = false;
-          try { hit = h.matches(ps.trim()); } catch (e) { hit = false; }
+          try { hit = h.matches(ps.sel); } catch (e) { hit = false; }
           if (!hit) continue;
-          const s2 = spec(ps);
-          if (s2 > hs || (s2 === hs && orderOf.get(pr) > hoverOrder)) {
-            if (setsColor) out.color = true;
-            if (setsBg) out.bg = true;
-            break;
+          if (pr.setsColor && !out.color) {
+            const pImp = pr.rule.style.getPropertyPriority('color') === 'important' ? 1 : 0;
+            if (pImp > hoverImportant.color || (pImp === hoverImportant.color && (ps.spec > hs || (ps.spec === hs && pr.order > hoverOrder)))) out.color = true;
           }
+          if (pr.setsBg && !out.bg) {
+            const pImp = (pr.rule.style.getPropertyPriority('background-color') === 'important' || pr.rule.style.getPropertyPriority('background') === 'important') ? 1 : 0;
+            if (pImp > hoverImportant.bg || (pImp === hoverImportant.bg && (ps.spec > hs || (ps.spec === hs && pr.order > hoverOrder)))) out.bg = true;
+          }
+          break;
         }
       }
       return out;
@@ -562,48 +818,82 @@ export class VisualQualityScanner {
         if (built) sheets.push(built);
       }
       for (const sheet of sheets) walkRules(sheet.cssRules, 0);
-      // element -> { color: rgb string | null, bg: rgb string | null, bgUnknown: boolean }
+      // element -> { color, colorRank, bg, bgRank, bgUnknown, bgUnknownRank }
       const hoverOv = new Map();
       const colorCache = new Map();
+      const VOID_TAGS = new Set(['INPUT', 'IMG', 'BR', 'HR', 'AREA', 'BASE', 'COL', 'EMBED', 'LINK', 'META', 'PARAM', 'SOURCE', 'TRACK', 'WBR']);
       let colorProbe = null;
       const resolveColor = (host, value) => {
         if (!value) return null;
-        if (colorCache.has(value)) return colorCache.get(value);
+        const dynamic = /var\\(|currentcolor/i.test(value);
+        if (!dynamic && colorCache.has(value)) return colorCache.get(value);
         if (!colorProbe) {
           colorProbe = document.createElement('span');
           colorProbe.style.position = 'absolute';
           colorProbe.style.visibility = 'hidden';
-          (document.body || document.documentElement).appendChild(colorProbe);
+          colorProbe.style.pointerEvents = 'none';
+          colorProbe.style.width = '0';
+          colorProbe.style.height = '0';
+        }
+        const mount = dynamic && host && host.nodeType === 1
+          ? (VOID_TAGS.has(host.tagName) ? (host.parentElement || document.body || document.documentElement) : host)
+          : (document.body || document.documentElement);
+        if (colorProbe.parentNode !== mount) {
+          try { mount.appendChild(colorProbe); } catch (e) { (document.body || document.documentElement).appendChild(colorProbe); }
         }
         colorProbe.style.color = '';
         colorProbe.style.color = value;
         const out = colorProbe.style.color ? getComputedStyle(colorProbe).color : null;
-        colorCache.set(value, out);
+        if (!dynamic) colorCache.set(value, out);
         return out;
       };
       try {
         for (const rule of hoverRules) {
           const st = rule.style;
           const colorDecl = st.getPropertyValue('color');
-          const bgDecl = st.getPropertyValue('background-color') || st.getPropertyValue('background');
+          const bgColorDecl = st.getPropertyValue('background-color');
+          const bgShortDecl = st.getPropertyValue('background');
+          const bgDecl = bgColorDecl || bgShortDecl;
           if (!colorDecl && !bgDecl) continue;
-          for (const sel of rule.selectorText.split(',')) {
+          const colorImp = st.getPropertyPriority('color') === 'important' ? 1 : 0;
+          const bgImp = (st.getPropertyPriority('background-color') === 'important' || st.getPropertyPriority('background') === 'important') ? 1 : 0;
+          const ruleOrder = orderOf.get(rule);
+          for (const sel of splitSelectors(rule.selectorText)) {
             if (sel.indexOf(':hover') === -1 || sel.indexOf('::') !== -1 || sel.indexOf(':before') !== -1 || sel.indexOf(':after') !== -1) continue;
             let matched;
-            try { matched = scope.querySelectorAll(sel.split(':hover').join('').trim() || '*'); } catch (e) { continue; }
+            const querySel = stripHover(sel);
+            try { matched = scope.querySelectorAll(querySel); } catch (e) { continue; }
+            const selSpec = spec(sel);
             for (let mi = 0; mi < matched.length && mi < 400; mi++) {
               const h = matched[mi];
-              const ov = hoverOv.get(h) || { color: null, bg: null, bgUnknown: false };
-              const lost = beaten(h, sel, orderOf.get(rule));
-              if (colorDecl && !lost.color && !h.style.getPropertyValue('color')) ov.color = resolveColor(h, colorDecl.trim()) || ov.color;
+              const ov = hoverOv.get(h) || { color: null, colorRank: null, bg: null, bgRank: null, bgUnknown: false, bgUnknownRank: null };
+              const lost = beaten(h, sel, ruleOrder, { color: colorImp, bg: bgImp });
+              if (colorDecl && !lost.color && !h.style.getPropertyValue('color')) {
+                const cRank = [colorImp, selSpec, ruleOrder];
+                if (rankHigher(cRank, ov.colorRank)) {
+                  const resCol = resolveColor(h, colorDecl.trim());
+                  if (resCol) { ov.color = resCol; ov.colorRank = cRank; }
+                }
+              }
               if (bgDecl && !lost.bg && !h.style.getPropertyValue('background-color') && !h.style.getPropertyValue('background')) {
-                const bgv = bgDecl.trim();
-                if (bgv.indexOf('gradient') !== -1 || bgv.indexOf('url(') !== -1) { ov.bgUnknown = true; }
-                else {
-                  // "background" shorthand carries the colour as its last token or as the whole value.
-                  const tokens = bgv.split(' ');
-                  const resolved = resolveColor(h, bgv) || resolveColor(h, tokens[tokens.length - 1]) || resolveColor(h, tokens[0]);
-                  if (resolved) { ov.bg = resolved; ov.bgUnknown = false; }
+                const bRank = [bgImp, selSpec, ruleOrder];
+                if (rankHigher(bRank, ov.bgRank) && rankHigher(bRank, ov.bgUnknownRank)) {
+                  const bgv = bgDecl.trim();
+                  if (bgv.indexOf('gradient') !== -1 || bgv.indexOf('url(') !== -1) {
+                    const bgSize = st.getPropertyValue('background-size') || '';
+                    const isThinUnderline = bgv.indexOf('url(') === -1 && /no-repeat/i.test(st.getPropertyValue('background-repeat') || bgv) && /\\b0(?:px|%)?\\b|\\b[1-4]px\\b/.test(bgSize);
+                    if (!isThinUnderline) { ov.bgUnknown = true; ov.bgUnknownRank = bRank; }
+                  } else {
+                    const tokens = splitTopLevelSpaces(bgv);
+                    let resolved = resolveColor(h, bgv);
+                    if (!resolved) {
+                      for (let ti = tokens.length - 1; ti >= 0; ti--) {
+                        const candidate = resolveColor(h, tokens[ti]);
+                        if (candidate) { resolved = candidate; break; }
+                      }
+                    }
+                    if (resolved) { ov.bg = resolved; ov.bgRank = bRank; ov.bgUnknown = false; }
+                  }
                 }
               }
               hoverOv.set(h, ov);
@@ -613,23 +903,104 @@ export class VisualQualityScanner {
       } finally {
         if (colorProbe) colorProbe.remove();
       }
+      // ---- focus-outline-forbidden & transition-all-unsafe (author stylesheets) ----
+      const UNSAFE_TRANSITION_PROPS = /^(all|width|height|top|left|right|bottom|padding|padding-left|padding-right|padding-top|padding-bottom|margin|margin-left|margin-right|margin-top|margin-bottom)$/i;
+      for (const rule of allAuthorStyleRules) {
+        const st = rule.style;
+        const selText = rule.selectorText || '';
+        // 1) focus-outline-forbidden: forbid author CSS outline != none/0 and :focus* ring box-shadow.
+        const outStyle = (st.getPropertyValue('outline-style') || '').trim().toLowerCase();
+        const outWidth = parseFloat(st.getPropertyValue('outline-width') || '0');
+        const outShort = (st.getPropertyValue('outline') || '').trim().toLowerCase();
+        const hasVisibleOutline = (outStyle && outStyle !== 'none' && outStyle !== 'initial' && outStyle !== 'unset' && !(outWidth === 0 && st.getPropertyValue('outline-width')))
+          || (outShort && outShort !== 'none' && outShort !== '0' && outShort !== '0px' && outShort.indexOf('none') === -1 && !/^0(?:px)?\\b/.test(outShort));
+        const hasFocusSel = /:focus(?:-visible|-within)?\\b/i.test(selText);
+        const focusShadow = hasFocusSel ? (st.getPropertyValue('box-shadow') || '').trim().toLowerCase() : '';
+        const hasFocusShadowRing = Boolean(focusShadow && focusShadow !== 'none' && focusShadow !== 'initial' && focusShadow !== 'unset');
+        if (hasVisibleOutline || hasFocusShadowRing) {
+          for (const rawSel of splitSelectors(selText)) {
+            if (!hasVisibleOutline && !/:focus(?:-visible|-within)?\\b/i.test(rawSel)) continue;
+            const probeSel = stripFocusPseudo(rawSel);
+            if (!probeSel || probeSel === '*' || probeSel.indexOf('::') !== -1) continue;
+            let hitEl = null;
+            try {
+              const found = scope.querySelectorAll(probeSel);
+              for (let fi = 0; fi < found.length && fi < 30; fi++) {
+                if (!isPreviewChrome(found[fi]) && rendered(found[fi], found[fi].getBoundingClientRect())) { hitEl = found[fi]; break; }
+              }
+            } catch (e) { continue; }
+            if (!hitEl) continue;
+            const hr = hitEl.getBoundingClientRect();
+            const hsel = selectorOf(hitEl);
+            const reason = hasVisibleOutline ? ('outline: ' + (outShort || (outWidth + 'px ' + outStyle))) : ('focus box-shadow: ' + focusShadow.slice(0, 60));
+            push({
+              ruleId: 'focus-outline-forbidden',
+              severity: 'warning',
+              selector: hsel,
+              details: 'Author CSS rule "' + rawSel.slice(0, 60) + '" declares forbidden ' + reason + ' (use border-color/background-color instead)',
+              rect: rectOf(hr),
+              measured: { ruleSelector: rawSel.slice(0, 80), declaration: reason },
+            }, 'focus-outline|' + rawSel.slice(0, 80));
+            break;
+          }
+        }
+        // 2) transition-all-unsafe: detect author transition: all or layout-thrashing transition properties.
+        const trProp = (st.getPropertyValue('transition-property') || '').trim();
+        const trDur = (st.getPropertyValue('transition-duration') || '').trim();
+        const trShort = (st.getPropertyValue('transition') || '').trim();
+        if (trProp || (trShort && trShort !== 'none')) {
+          const props = (trProp || trShort.split(',').map((seg) => seg.trim().split(/\\s+/)[0]).join(',')).split(',').map((p) => p.trim()).filter(Boolean);
+          const durs = (trDur || '').split(',').map((d) => parseFloat(d) || 0);
+          const hasPositiveDur = durs.some((d) => d > 0) || /[1-9]\\d*(?:\\.\\d+)?m?s\\b/i.test(trShort);
+          const badProps = hasPositiveDur ? props.filter((p) => UNSAFE_TRANSITION_PROPS.test(p)) : [];
+          if (badProps.length) {
+            for (const rawSel of splitSelectors(selText)) {
+              const probeSel = stripFocusPseudo(rawSel);
+              if (!probeSel || probeSel === '*' || probeSel.indexOf('::') !== -1) continue;
+              let hitEl = null;
+              try {
+                const found = scope.querySelectorAll(probeSel);
+                for (let fi = 0; fi < found.length && fi < 20; fi++) {
+                  if (!isPreviewChrome(found[fi]) && rendered(found[fi], found[fi].getBoundingClientRect())) { hitEl = found[fi]; break; }
+                }
+              } catch (e) { continue; }
+              if (!hitEl) continue;
+              stylesheetTransitionAllCount++;
+              const hr = hitEl.getBoundingClientRect();
+              const hsel = selectorOf(hitEl);
+              push({
+                ruleId: 'transition-all-unsafe',
+                severity: 'warning',
+                selector: hsel,
+                details: 'Author CSS rule "' + rawSel.slice(0, 60) + '" transitions ' + badProps.join(', ') + ' (prefer GPU-only transform/opacity/color/border-color)',
+                rect: rectOf(hr),
+                measured: { ruleSelector: rawSel.slice(0, 80), properties: badProps },
+              }, 'tr-unsafe|' + rawSel.slice(0, 80) + '|' + badProps.join(','));
+              break;
+            }
+          }
+        }
+      }
       if (hoverOv.size) {
-        const backdropHover = (el) => {
+        const backdropHoverInfo = (el) => {
           const layers = [];
+          let opaqueStop = null;
+          let overBgImage = false;
           for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
             const ov = hoverOv.get(cur);
-            const ccs = getComputedStyle(cur);
-            if (ov && ov.bgUnknown) return null;
-            if (!(ov && ov.bg) && ccs.backgroundImage && ccs.backgroundImage !== 'none') return null;
+            const ccs = csOf(cur);
+            if (ov && ov.bgUnknown) { overBgImage = true; break; }
+            if (!(ov && ov.bg) && ccs.backgroundImage && ccs.backgroundImage !== 'none' && !isUnderlineGradient(ccs)) { overBgImage = true; break; }
             const bg = parseColor(ov && ov.bg ? ov.bg : ccs.backgroundColor);
             if (bg && bg.a > 0) {
               layers.push(bg);
-              if (bg.a >= 0.999) break;
+              if (bg.a >= 0.999) { opaqueStop = cur; break; }
             }
           }
+          if (overBgImage) return { color: null, opaqueStop: null };
           let acc = { r: 255, g: 255, b: 255, a: 1 };
           for (let i = layers.length - 1; i >= 0; i--) acc = blend(layers[i], acc);
-          return acc;
+          return { color: acc, opaqueStop: opaqueStop };
         };
         for (const el of seenText) {
           if (isPreviewChrome(el) || hiddenFromAt(el)) continue;
@@ -641,16 +1012,17 @@ export class VisualQualityScanner {
           if (!rendered(el, r) || visuallyHidden(el, r) || offCanvas(r)) continue;
           const op = ancestorOpacity(el);
           if (op < 0.05) continue;
-          const cs = getComputedStyle(el);
+          const cs = csOf(el);
           let fgStr = cs.webkitTextFillColor || cs.color;
           for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
             const ov = hoverOv.get(cur);
-            if (ov && ov.color && (cur === el || getComputedStyle(cur).color === cs.color)) { fgStr = ov.color; break; }
-            if (cur !== el && getComputedStyle(cur).color !== cs.color) break;
+            if (ov && ov.color && (cur === el || csOf(cur).color === cs.color)) { fgStr = ov.color; break; }
+            if (cur !== el && csOf(cur).color !== cs.color) break;
           }
           const fg = parseColor(fgStr);
-          const backdrop = backdropHover(el);
-          if (!fg || !backdrop || overMedia(el, r) || fg.a < 0.05 || (op < 1 && fading(el))) { stats.contrastIndeterminate++; continue; }
+          const binfo = backdropHoverInfo(el);
+          const backdrop = binfo.color;
+          if (!fg || !backdrop || overMedia(el, r, binfo.opaqueStop) || fg.a < 0.05 || (op < 1 && fading(el))) { stats.contrastIndeterminate++; continue; }
           const effFg = blend({ r: fg.r, g: fg.g, b: fg.b, a: fg.a * op }, backdrop);
           const cr = ratio(effFg, backdrop);
           const fs = parseFloat(cs.fontSize) || 16;
@@ -795,7 +1167,9 @@ export class VisualQualityScanner {
       const buttonLike = tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || role === 'button' || role === 'tab' || (tag === 'A' && getComputedStyle(it.el).display !== 'inline');
       const first = (typeof it.el.className === 'string' ? it.el.className : '').split(/\\s+/).filter(Boolean)[0];
       if (!buttonLike || !first || !it.el.parentElement) continue;
-      const key = it.el.parentElement;
+      const key = it.el.parentElement.tagName === 'LI' && it.el.parentElement.parentElement && (it.el.parentElement.parentElement.tagName === 'UL' || it.el.parentElement.parentElement.tagName === 'OL')
+        ? it.el.parentElement.parentElement
+        : it.el.parentElement;
       const perParent = groups.get(key) || new Map();
       const gkey = tag + '.' + first;
       const list = perParent.get(gkey) || [];
@@ -824,12 +1198,15 @@ export class VisualQualityScanner {
     }));
 
     // ---- wrapped-label ----
-    const LABEL = 'button, [role="button"], [role="tab"], a[class*="btn"], a[class*="button"], a[class*="tab"]';
+    const LABEL = mobile
+      ? 'button, [role="button"], [role="tab"], a[class*="btn"], a[class*="button"], a[class*="tab"]'
+      : 'button, [role="button"], [role="tab"], a[class*="btn"], a[class*="button"], a[class*="tab"], header nav a';
     const labels = scope.querySelectorAll(LABEL);
     const labelRange = document.createRange();
     for (let i = 0; i < labels.length && i < L.maxControls; i++) {
       const el = labels[i];
       if (isPreviewChrome(el) || hiddenFromAt(el)) continue;
+      if (el.tagName === 'A' && !el.matches('a[class*="btn"], a[class*="button"], a[class*="tab"]') && el.closest('[class*="mega"], [class*="dropdown"], [class*="submenu"], [role="menu"]')) continue;
       const r = el.getBoundingClientRect();
       if (!rendered(el, r) || visuallyHidden(el, r) || offCanvas(r)) continue;
       const ws = getComputedStyle(el).whiteSpace;
@@ -1099,10 +1476,663 @@ export class VisualQualityScanner {
     }
   }
 
+  // ---- Kaizen v2 advisory rules (threshold-independent, warning-only) ----
+  markMeasured('vi-line-height-tight');
+  markMeasured('vi-font-fallback');
+  markMeasured('autoplay-no-pause');
+  markMeasured('mini-webgl-box');
+  markMeasured('currency-format-conflict');
+  markMeasured('mono-vi-label');
+  markMeasured('eyebrow-chip-repeat');
+  markMeasured('gradient-clipped-text');
+  markMeasured('grayscale-photo');
+  markMeasured('over-boxified');
+  markMeasured('placeholder-demo-data');
+  markMeasured('input-row-misaligned');
+  if (!OPTS.scopeSelector) {
+    markMeasured('text-heavy-image-starved');
+    markMeasured('motion-lifeless-page');
+    markMeasured('sticky-anchor-occlusion');
+    markMeasured('blank-band');
+  }
+  if (!mobile && vw >= 1024 && !OPTS.scopeSelector) markMeasured('heading-scale-weak');
+  if (mobile) {
+    markMeasured('input-ios-zoom');
+    markMeasured('mobile-card-float-icon');
+  }
+
+  const VI_DIACRITIC_RE = /[ăâđêôơưĂÂĐÊÔƠƯáàảãạấầẩẫậắằẳẵặéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ]/;
+  const SYSTEM_FONT_RE = /^(system-ui|-apple-system|blinkmacsystemfont|segoe ui|arial|helvetica|helvetica neue|tahoma|verdana|georgia|times new roman|times|courier new|courier|sans-serif|serif|monospace|ui-sans-serif|ui-serif|ui-monospace|roboto)$/i;
+  const PLACEHOLDER_RE = /(?:\\b[\\w.+-]+@example\\.(?:com|vn|org)\\b|\\b1900[\\s.-]?0000\\b|\\b0000[\\s.-]?000[\\s.-]?000\\b|\\blorem\\s+ipsum\\b)/i;
+  let hasViTextOnPage = false;
+  const currencyFormats = new Set();
+  const monoViFound = [];
+  const lineRange = document.createRange();
+
+  for (const el of seenText) {
+    const rawTxt = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+    if (!rawTxt) continue;
+    const cs = csOf(el);
+    const r = el.getBoundingClientRect();
+    const isVi = VI_DIACRITIC_RE.test(rawTxt);
+    if (isVi) hasViTextOnPage = true;
+
+    // 1) vi-line-height-tight: explicit line-height too tight for Vietnamese stacked diacritics.
+    if (isVi && cs.lineHeight && cs.lineHeight !== 'normal') {
+      const fs = parseFloat(cs.fontSize) || 16;
+      const lhPx = parseFloat(cs.lineHeight);
+      if (lhPx > 0 && fs > 0) {
+        const lhRatio = lhPx / fs;
+        const isHeading = /^H[1-6]$/.test(el.tagName) || fs >= 20;
+        const needLh = isHeading ? 1.15 : 1.38;
+        if (lhRatio + 0.005 < needLh) {
+          // Count visual lines to avoid flagging single-line display metrics unless clipped.
+          let lines = 1;
+          try {
+            const tw = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+            let tn;
+            while ((tn = tw.nextNode())) {
+              if (!/\\S/.test(tn.nodeValue)) continue;
+              lineRange.selectNodeContents(tn);
+              const tops = [];
+              for (const q of lineRange.getClientRects()) {
+                if (q.height <= 0 || q.width <= 0) continue;
+                if (!tops.some((t) => Math.abs(t - q.top) < q.height / 2)) tops.push(q.top);
+              }
+              lines = Math.max(lines, tops.length);
+            }
+          } catch (e) {}
+          const clippedSingle = lines === 1 && (cs.overflowY === 'hidden' || cs.overflowY === 'clip') && r.height < fs * 1.25;
+          if (lines >= 2 || clippedSingle) {
+            const sel = selectorOf(el);
+            const rounded = Math.round(lhRatio * 100) / 100;
+            push({
+              ruleId: 'vi-line-height-tight',
+              severity: 'warning',
+              selector: sel,
+              details: 'Vietnamese text "' + rawTxt.slice(0, 42) + '" in ' + sel + ' has line-height ' + rounded + ' (< ' + needLh + ') across ' + lines + ' line(s), risking diacritic clipping',
+              rect: rectOf(r),
+              measured: { lineHeightRatio: rounded, requiredMin: needLh, lines: lines, fontSizePx: Math.round(fs * 10) / 10 },
+            }, 'vi-lh|' + sel + '|' + rounded);
+          }
+        }
+      }
+    }
+
+    // 2) gradient-clipped-text
+    const bgClip = (cs.webkitBackgroundClip || cs.backgroundClip || '').toLowerCase();
+    const fillCol = parseColor(cs.webkitTextFillColor || cs.color);
+    if (bgClip.indexOf('text') !== -1 && fillCol && fillCol.a < 0.05 && cs.backgroundImage && cs.backgroundImage.indexOf('gradient') !== -1) {
+      const sel = selectorOf(el);
+      push({
+        ruleId: 'gradient-clipped-text',
+        severity: 'warning',
+        selector: sel,
+        details: 'Gradient-clipped text "' + rawTxt.slice(0, 40) + '" in ' + sel + ' hurts legibility and reads as AI-slop styling',
+        rect: rectOf(r),
+        measured: { backgroundClip: bgClip },
+      }, 'grad-text|' + sel);
+    }
+
+    // 3) mono-vi-label: monospace used for >= 3-word Vietnamese prose/labels outside code blocks.
+    if (isVi && !el.closest('code, pre, kbd, samp') && /\\bmono(?:space)?\\b|jetbrains\\s*mono|fira\\s*code|ibm\\s*plex\\s*mono|space\\s*mono|source\\s*code\\s*pro|roboto\\s*mono/i.test(cs.fontFamily || '')) {
+      const words = rawTxt.split(/\\s+/).filter((w) => /[a-zA-ZÀ-ỹ]/.test(w));
+      if (words.length >= 3 && rawTxt.length >= 12) {
+        monoViFound.push({ el: el, r: r, text: rawTxt, family: cs.fontFamily });
+      }
+    }
+
+    // 4) currency-format-conflict
+    if (/(?:\\d[\\d.,]*\\s*(?:₫|đ|VNĐ|VND)\\b|\\$\\s*\\d)/i.test(rawTxt)) {
+      if (/\\d\\s*₫/.test(rawTxt)) currencyFormats.add('₫');
+      if (/\\d\\s*đ(?:\\b|$)/i.test(rawTxt) && !/VNĐ/i.test(rawTxt)) currencyFormats.add('đ');
+      if (/\\d\\s*VN[ĐD]\\b/i.test(rawTxt)) currencyFormats.add('VNĐ');
+      if (/\\$\\s*\\d/.test(rawTxt)) currencyFormats.add('$');
+    }
+
+    // 5) placeholder-demo-data (AF-LIVE-08)
+    const phMatch = PLACEHOLDER_RE.exec(rawTxt);
+    if (phMatch && !el.closest('code, pre')) {
+      const sel = selectorOf(el);
+      push({
+        ruleId: 'placeholder-demo-data',
+        severity: 'warning',
+        selector: sel,
+        details: 'Live placeholder demo contact/copy "' + phMatch[0] + '" found in ' + sel,
+        rect: rectOf(r),
+        measured: { matched: phMatch[0] },
+      }, 'placeholder|' + sel + '|' + phMatch[0].toLowerCase());
+    }
+  }
+
+  for (let mi = 0; mi < monoViFound.length && mi < 10; mi++) {
+    const it = monoViFound[mi];
+    const sel = selectorOf(it.el);
+    push({
+      ruleId: 'mono-vi-label',
+      severity: 'warning',
+      selector: sel,
+      details: 'Monospace font used on Vietnamese label "' + it.text.slice(0, 42) + '" in ' + sel,
+      rect: rectOf(it.r),
+      measured: { fontFamily: it.family.slice(0, 80) },
+    }, 'mono-vi|' + sel);
+  }
+  if (currencyFormats.size >= 2) {
+    const fmts = Array.from(currencyFormats);
+    push({
+      ruleId: 'currency-format-conflict',
+      severity: 'warning',
+      selector: 'body',
+      details: 'Mixed currency formats on the same page: ' + fmts.join(' vs '),
+      measured: { formats: fmts },
+    }, 'currency|' + fmts.sort().join(','));
+  }
+
+  // ---- vi-font-fallback: check loaded author webfonts cover Vietnamese diacritics ----
+  if (hasViTextOnPage && document.fonts && typeof document.fonts.forEach === 'function') {
+    try {
+      const usedFamilies = new Set();
+      const sampleEls = [document.body, ...Array.from(scope.querySelectorAll('h1, h2, p')).slice(0, 12)];
+      for (const se of sampleEls) {
+        if (!se) continue;
+        const primary = (csOf(se).fontFamily || '').split(',')[0].replace(/^["']|["']$/g, '').trim();
+        if (primary && !SYSTEM_FONT_RE.test(primary)) usedFamilies.add(primary.toLowerCase());
+      }
+      if (usedFamilies.size) {
+        const rangeCoversVi = (ur) => {
+          if (!ur || ur === 'U+0-10FFFF') return true;
+          const segs = ur.split(',');
+          for (const seg of segs) {
+            const m = /U\\+([0-9A-Fa-f]+)(?:-([0-9A-Fa-f]+))?/.exec(seg.trim());
+            if (!m) continue;
+            const lo = parseInt(m[1], 16);
+            const hi = m[2] ? parseInt(m[2], 16) : lo;
+            if ((0x1ec7 >= lo && 0x1ec7 <= hi) || (0x01b0 >= lo && 0x01b0 <= hi)) return true;
+          }
+          return false;
+        };
+        const faceStats = new Map();
+        document.fonts.forEach((f) => {
+          const fam = String(f.family || '').replace(/^["']|["']$/g, '').trim().toLowerCase();
+          if (!usedFamilies.has(fam)) return;
+          const entry = faceStats.get(fam) || { loaded: 0, loadedVi: 0, errored: 0 };
+          if (f.status === 'loaded') {
+            entry.loaded++;
+            if (rangeCoversVi(f.unicodeRange)) entry.loadedVi++;
+          } else if (f.status === 'error') {
+            entry.errored++;
+          }
+          faceStats.set(fam, entry);
+        });
+        faceStats.forEach((st, fam) => {
+          if ((st.loaded > 0 && st.loadedVi === 0) || (st.loaded === 0 && st.errored > 0)) {
+            push({
+              ruleId: 'vi-font-fallback',
+              severity: 'warning',
+              selector: 'body',
+              details: 'Webfont "' + fam + '" lacks loaded Vietnamese glyph coverage (loaded=' + st.loaded + ', viFaces=' + st.loadedVi + ', errors=' + st.errored + ')',
+              measured: { fontFamily: fam, loadedFaces: st.loaded, vietnameseFaces: st.loadedVi, errorFaces: st.errored },
+            }, 'vi-font|' + fam);
+          }
+        });
+      }
+    } catch (e) {}
+  }
+
+  // ---- heading-scale-weak (desktop >= 1024px) ----
+  if (!mobile && vw >= 1024 && !OPTS.scopeSelector) {
+    const mainRoot = document.querySelector('main, [role="main"]') || document.body;
+    const bodyFs = parseFloat(csOf(document.body || document.documentElement).fontSize) || 16;
+    let maxH1 = 0; let h1El = null; let h1Rect = null;
+    let maxH2 = 0;
+    for (const h of mainRoot.querySelectorAll('h1, h2')) {
+      if (isPreviewChrome(h) || hiddenFromAt(h)) continue;
+      const hr = h.getBoundingClientRect();
+      if (!rendered(h, hr) || visuallyHidden(h, hr) || offCanvas(hr) || !(h.textContent || '').trim()) continue;
+      const fs = parseFloat(csOf(h).fontSize) || 0;
+      if (h.tagName === 'H1' && fs > maxH1) { maxH1 = fs; h1El = h; h1Rect = hr; }
+      if (h.tagName === 'H2' && fs > maxH2) maxH2 = fs;
+    }
+    if (h1El && maxH1 > 0) {
+      const ratioToBody = maxH1 / bodyFs;
+      if (ratioToBody < 1.5 || (maxH2 > 0 && maxH1 <= maxH2)) {
+        const hsel = selectorOf(h1El);
+        push({
+          ruleId: 'heading-scale-weak',
+          severity: 'warning',
+          selector: hsel,
+          details: 'Desktop H1 ' + hsel + ' (' + Math.round(maxH1) + 'px) has weak hierarchy vs body (' + Math.round(bodyFs) + 'px, ratio ' + (Math.round(ratioToBody * 100) / 100) + 'x)' + (maxH2 > 0 ? ' and H2 (' + Math.round(maxH2) + 'px)' : ''),
+          rect: rectOf(h1Rect),
+          measured: { h1Px: Math.round(maxH1 * 10) / 10, h2MaxPx: Math.round(maxH2 * 10) / 10, bodyPx: Math.round(bodyFs * 10) / 10, h1BodyRatio: Math.round(ratioToBody * 100) / 100 },
+        }, 'h1-scale|' + hsel);
+      }
+    }
+  }
+
+  // ---- autoplay-no-pause & mini-webgl-box & grayscale-photo ----
+  try {
+    const heroEl = scope.querySelector('section[class*="hero"], [class*="hero-section"], main section:first-of-type, main > div > section:first-of-type');
+    const heroRect = heroEl ? heroEl.getBoundingClientRect() : null;
+    const heroArea = heroRect && heroRect.width > 0 && heroRect.height > 0 ? heroRect.width * heroRect.height : 0;
+    const hasHeroPause = Boolean(document.querySelector('[data-hero-pause], [aria-label*="Tạm dừng"], [aria-label*="Pause" i]'));
+    if (heroEl && heroArea >= 10000) {
+      const autoplayMedia = heroEl.querySelector('video[autoplay], canvas, .swiper[data-autoplay], [data-autoplay="true"]');
+      if (autoplayMedia && !hasHeroPause) {
+        const mr = autoplayMedia.getBoundingClientRect();
+        if (rendered(autoplayMedia, mr) && mr.width * mr.height >= 10000) {
+          const msel = selectorOf(autoplayMedia);
+          push({
+            ruleId: 'autoplay-no-pause',
+            severity: 'warning',
+            selector: msel,
+            details: 'Autoplaying hero media ' + msel + ' (' + Math.round(mr.width) + 'x' + Math.round(mr.height) + 'px) lacks a [data-hero-pause] control',
+            rect: rectOf(mr),
+            measured: { width: Math.round(mr.width), height: Math.round(mr.height) },
+          }, 'autoplay-pause|' + msel);
+        }
+      }
+      const heroCanvases = heroEl.querySelectorAll('canvas');
+      for (const cv of heroCanvases) {
+        const cvMeta = (cv.id + ' ' + (typeof cv.className === 'string' ? cv.className : '') + ' ' + (cv.getAttribute('aria-label') || '')).toLowerCase();
+        if (/chart|graph|plot|sparkline|rechart|echart/.test(cvMeta) || cv.closest('[data-chart], [class*="chart"]')) continue;
+        const cr = cv.getBoundingClientRect();
+        if (!rendered(cv, cr) || cr.width * cr.height < 4000) continue;
+        const share = (cr.width * cr.height) / heroArea;
+        if (share < 0.4) {
+          const csel = selectorOf(cv);
+          push({
+            ruleId: 'mini-webgl-box',
+            severity: 'warning',
+            selector: csel,
+            details: 'Hero canvas ' + csel + ' occupies only ' + Math.round(share * 100) + '% (< 40%) of its hero section (mini WebGL box anti-pattern)',
+            rect: rectOf(cr),
+            measured: { canvasAreaPct: Math.round(share * 1000) / 10, heroAreaPx: Math.round(heroArea) },
+          }, 'mini-webgl|' + csel);
+        }
+      }
+    }
+    const imgs = scope.querySelectorAll('img');
+    for (let ii = 0; ii < imgs.length && ii < 300; ii++) {
+      const img = imgs[ii];
+      if (isPreviewChrome(img) || hiddenFromAt(img)) continue;
+      if (img.closest('[class*="brand"], [class*="partner"], [class*="client"], [class*="logo"], footer')) continue;
+      const ir = img.getBoundingClientRect();
+      if (!rendered(img, ir) || ir.width < 120 || ir.height < 120) continue;
+      const flt = csOf(img).filter || '';
+      const gm = /grayscale\\(([0-9.]+)(%?)\\)/i.exec(flt);
+      if (gm) {
+        const val = gm[2] === '%' ? parseFloat(gm[1]) / 100 : parseFloat(gm[1]);
+        if (val >= 0.7) {
+          const isel = selectorOf(img);
+          push({
+            ruleId: 'grayscale-photo',
+            severity: 'warning',
+            selector: isel,
+            details: 'Content photo ' + isel + ' (' + Math.round(ir.width) + 'x' + Math.round(ir.height) + 'px) applies ' + flt + ' (muted grayscale photo anti-pattern)',
+            rect: rectOf(ir),
+            measured: { filter: flt, grayscale: val },
+          }, 'gray-photo|' + isel);
+        }
+      }
+    }
+  } catch (e) {}
+
+  // ---- Page-level layout vitality, eyebrow-chip-repeat, over-boxified, blank-band, sticky-anchor-occlusion ----
+  if (!OPTS.scopeSelector) {
+    try {
+      const mainRoot = document.querySelector('main, [role="main"]') || document.body;
+      const pathname = (window.location && window.location.pathname || '').toLowerCase();
+      const isArticleLike = Boolean(mainRoot.querySelector('article.article, .article-content, [itemtype*="Article"]'))
+        || /\\/(blogs|articles)\\/|\\/pages\\/(chinh-sach|dieu-khoan|bao-mat|policy|terms)/.test(pathname);
+      let sections = Array.from(mainRoot.querySelectorAll('section')).filter((s) => {
+        if (isPreviewChrome(s) || hiddenFromAt(s)) return false;
+        const sr = s.getBoundingClientRect();
+        return rendered(s, sr) && sr.height >= 80 && !s.parentElement.closest('section');
+      });
+      if (sections.length < 2) {
+        sections = Array.from(mainRoot.children).filter((s) => {
+          if (isPreviewChrome(s) || hiddenFromAt(s)) return false;
+          const sr = s.getBoundingClientRect();
+          return rendered(s, sr) && sr.height >= 80;
+        });
+      }
+      let textOnlySectionCount = 0;
+      let curTextOnlyRun = 0;
+      let maxTextOnlyRun = 0;
+      let totalSectionArea = 0;
+      let totalMediaArea = 0;
+      let visualMediaCount = 0;
+      let eyebrowStreak = 0;
+      let maxEyebrowStreak = 0;
+      let longTextCards = 0;
+      let totalWords = 0;
+      for (const sec of sections) {
+        const sr = sec.getBoundingClientRect();
+        const secArea = sr.width * sr.height;
+        totalSectionArea += secArea;
+        const secText = (sec.textContent || '').replace(/\\s+/g, ' ').trim();
+        const secWords = secText ? secText.split(/\\s+/).length : 0;
+        totalWords += secWords;
+
+        let secMediaArea = 0;
+        let secHasVisual = false;
+        const secMedia = sec.querySelectorAll('img, picture, video, canvas, iframe');
+        for (const m of secMedia) {
+          const mr = m.getBoundingClientRect();
+          if (rendered(m, mr) && mr.width >= 60 && mr.height >= 45) {
+            secHasVisual = true;
+            visualMediaCount++;
+            secMediaArea += Math.min(secArea, mr.width * mr.height);
+          }
+        }
+        const secSvgs = sec.querySelectorAll('svg');
+        for (const sv of secSvgs) {
+          const svr = sv.getBoundingClientRect();
+          if (rendered(sv, svr) && svr.width >= 120 && svr.height >= 90) {
+            secHasVisual = true;
+            visualMediaCount++;
+            secMediaArea += Math.min(secArea, svr.width * svr.height);
+          }
+        }
+        // Check background-image url() on section or prominent media boxes inside section.
+        if (!secHasVisual) {
+          const secBg = csOf(sec).backgroundImage || '';
+          if (secBg.indexOf('url(') !== -1) { secHasVisual = true; visualMediaCount++; secMediaArea += secArea * 0.5; }
+        }
+        totalMediaArea += Math.min(secArea, secMediaArea);
+
+        // blank-band: tall visible section with neither text nor visual/form controls.
+        if (sr.height >= 280 && secText.length < 8 && !secHasVisual && !sec.querySelector('svg, input, form, button, a[href]')) {
+          const ssel = selectorOf(sec);
+          push({
+            ruleId: 'blank-band',
+            severity: 'warning',
+            selector: ssel,
+            details: 'Visible section ' + ssel + ' is ' + Math.round(sr.height) + 'px tall but contains no text, media, or controls',
+            rect: rectOf(sr),
+            measured: { heightPx: Math.round(sr.height) },
+          }, 'blank-band|' + ssel);
+        }
+
+        if (!secHasVisual && secWords >= 25) {
+          textOnlySectionCount++;
+          curTextOnlyRun++;
+          if (curTextOnlyRun > maxTextOnlyRun) maxTextOnlyRun = curTextOnlyRun;
+        } else {
+          curTextOnlyRun = 0;
+        }
+
+        // eyebrow-chip-repeat: pill/chip eyebrow above H2 repeated across sections.
+        const h2 = sec.querySelector('h2');
+        let hasEyebrowChip = false;
+        if (h2 && h2.previousElementSibling) {
+          const prev = h2.previousElementSibling;
+          const pcs = csOf(prev);
+          const pr = prev.getBoundingClientRect();
+          const rad = parseFloat(pcs.borderTopLeftRadius) || 0;
+          const hasBgOrBorder = (parseColor(pcs.backgroundColor) && parseColor(pcs.backgroundColor).a > 0.05) || parseFloat(pcs.borderTopWidth) > 0;
+          if (rendered(prev, pr) && pr.height <= 36 && pr.width <= 260 && rad >= 8 && hasBgOrBorder && (prev.textContent || '').trim().length <= 40) {
+            hasEyebrowChip = true;
+          }
+        }
+        if (hasEyebrowChip) { eyebrowStreak++; if (eyebrowStreak > maxEyebrowStreak) maxEyebrowStreak = eyebrowStreak; }
+        else { eyebrowStreak = 0; }
+
+        // Count text-only heavy cards and over-boxified grids inside this section.
+        const cards = sec.querySelectorAll('article, [class*="card"], li');
+        let boxedTextCards = 0;
+        for (let ci = 0; ci < cards.length && ci < 40; ci++) {
+          const card = cards[ci];
+          const cr = card.getBoundingClientRect();
+          if (!rendered(card, cr) || cr.width < 120 || cr.height < 80) continue;
+          const hasImg = Boolean(card.querySelector('img, picture, video, canvas'));
+          const cWords = ((card.textContent || '').trim().split(/\\s+/).filter(Boolean)).length;
+          if (!hasImg && cWords >= 45) longTextCards++;
+          const ccs = csOf(card);
+          const hasBorder = parseFloat(ccs.borderTopWidth) > 0;
+          const hasShadow = Boolean(ccs.boxShadow && ccs.boxShadow !== 'none');
+          const rad = parseFloat(ccs.borderTopLeftRadius) || 0;
+          if (!hasImg && hasBorder && hasShadow && rad >= 8) boxedTextCards++;
+        }
+        if (boxedTextCards >= 6) {
+          const ssel = selectorOf(sec);
+          push({
+            ruleId: 'over-boxified',
+            severity: 'warning',
+            selector: ssel,
+            details: 'Section ' + ssel + ' stacks ' + boxedTextCards + ' bordered+shadowed text-only cards (over-boxified AI template pattern)',
+            rect: rectOf(sr),
+            measured: { boxedCardCount: boxedTextCards },
+          }, 'over-box|' + ssel);
+        }
+      }
+
+      if (maxEyebrowStreak >= 4) {
+        push({
+          ruleId: 'eyebrow-chip-repeat',
+          severity: 'warning',
+          selector: 'main',
+          details: maxEyebrowStreak + ' consecutive sections repeat the same pill/chip eyebrow pattern above H2',
+          measured: { streak: maxEyebrowStreak },
+        }, 'eyebrow-repeat|' + maxEyebrowStreak);
+      }
+
+      const mediaAreaRatio = totalSectionArea > 0 ? Math.round((totalMediaArea / totalSectionArea) * 1000) / 1000 : 0;
+      let domRevealCount = 0;
+      try {
+        domRevealCount = document.querySelectorAll('[data-reveal], [data-aos], [data-animate], [class*="reveal"], [class*="animate-"]').length;
+      } catch (e) {}
+
+      // Defer final vitality & motion-lifeless-page grading until after hoverPass() has walked stylesheets.
+      const vitalityState = {
+        isArticleLike: isArticleLike,
+        sectionCount: sections.length,
+        textOnlySectionCount: textOnlySectionCount,
+        maxTextOnlyRun: maxTextOnlyRun,
+        visualMediaCount: visualMediaCount,
+        mediaAreaRatio: mediaAreaRatio,
+        wordCount: totalWords,
+        longTextCards: longTextCards,
+        domRevealCount: domRevealCount,
+        mainRoot: mainRoot,
+        finalized: false,
+      };
+      finalizeVitality = () => {
+        if (vitalityState.finalized) return;
+        vitalityState.finalized = true;
+        const revealOrKeyframeCount = vitalityState.domRevealCount + stylesheetKeyframeCount;
+        stats.layoutVitality = {
+          sectionCount: vitalityState.sectionCount,
+          textOnlySectionCount: vitalityState.textOnlySectionCount,
+          maxTextOnlyRun: vitalityState.maxTextOnlyRun,
+          visualMediaCount: vitalityState.visualMediaCount,
+          mediaAreaRatio: vitalityState.mediaAreaRatio,
+          wordCount: vitalityState.wordCount,
+          transitionAllCount: stylesheetTransitionAllCount,
+          revealOrKeyframeCount: revealOrKeyframeCount,
+        };
+        if (!vitalityState.isArticleLike && vitalityState.sectionCount >= 4 && vitalityState.wordCount >= 220) {
+          if (vitalityState.maxTextOnlyRun >= 3 || vitalityState.mediaAreaRatio < 0.08 || vitalityState.longTextCards >= 3) {
+            const reasons = [];
+            if (vitalityState.maxTextOnlyRun >= 3) reasons.push(vitalityState.maxTextOnlyRun + ' consecutive text-only sections');
+            if (vitalityState.mediaAreaRatio < 0.08) reasons.push('media area only ' + Math.round(vitalityState.mediaAreaRatio * 1000) / 10 + '% (< 8%)');
+            if (vitalityState.longTextCards >= 3) reasons.push(vitalityState.longTextCards + ' text-only cards >= 45 words');
+            push({
+              ruleId: 'text-heavy-image-starved',
+              severity: 'warning',
+              selector: 'main',
+              details: 'Landing page is text-heavy and image-starved: ' + reasons.join('; '),
+              measured: { sectionCount: vitalityState.sectionCount, maxTextOnlyRun: vitalityState.maxTextOnlyRun, mediaAreaRatio: vitalityState.mediaAreaRatio, visualMediaCount: vitalityState.visualMediaCount, longTextCards: vitalityState.longTextCards, wordCount: vitalityState.wordCount },
+            }, 'text-heavy|' + vitalityState.maxTextOnlyRun + '|' + Math.round(vitalityState.mediaAreaRatio * 100));
+          }
+
+          const interactiveSample = Array.from(vitalityState.mainRoot.querySelectorAll('a[href], button, [role="tab"], [class*="card"]')).slice(0, 60);
+          let animatedCount = 0;
+          let visibleInteractive = 0;
+          for (const el of interactiveSample) {
+            const er = el.getBoundingClientRect();
+            if (!rendered(el, er)) continue;
+            visibleInteractive++;
+            const ecs = csOf(el);
+            const td = parseFloat(ecs.transitionDuration) || 0;
+            const ad = parseFloat(ecs.animationDuration) || 0;
+            if (td > 0 || ad > 0) animatedCount++;
+          }
+          const animRatio = visibleInteractive > 0 ? animatedCount / visibleInteractive : 1;
+          if (visibleInteractive >= 6 && animRatio < 0.15 && revealOrKeyframeCount === 0) {
+            push({
+              ruleId: 'motion-lifeless-page',
+              severity: 'warning',
+              selector: 'main',
+              details: 'Landing page appears visually lifeless: only ' + Math.round(animRatio * 100) + '% of interactive/card elements declare transitions and 0 scroll-reveal/keyframe animations exist',
+              measured: { animatedInteractiveRatio: Math.round(animRatio * 1000) / 1000, visibleInteractive: visibleInteractive, revealOrKeyframeCount: revealOrKeyframeCount },
+            }, 'lifeless|' + Math.round(animRatio * 100));
+          }
+        }
+      };
+
+      // sticky-anchor-occlusion: sticky/fixed header >= 48px + in-page anchor targets without scroll-padding-top / scroll-margin-top.
+      const header = document.querySelector('header, [role="banner"]');
+      if (header) {
+        const hcs = csOf(header);
+        const hr = header.getBoundingClientRect();
+        if ((hcs.position === 'sticky' || hcs.position === 'fixed') && rendered(header, hr) && hr.height >= 48 && hr.top <= 4) {
+          const htmlPad = parseFloat(csOf(document.documentElement).scrollPaddingTop) || 0;
+          if (htmlPad < hr.height - 4) {
+            const anchors = document.querySelectorAll('a[href^="#"]');
+            for (let ai = 0; ai < anchors.length && ai < 40; ai++) {
+              const href = anchors[ai].getAttribute('href') || '';
+              if (href.length < 2) continue;
+              const target = document.getElementById(href.slice(1));
+              if (!target || !rendered(target, target.getBoundingClientRect())) continue;
+              const marginTop = parseFloat(csOf(target).scrollMarginTop) || 0;
+              if (marginTop < hr.height - 4) {
+                const tsel = selectorOf(target);
+                push({
+                  ruleId: 'sticky-anchor-occlusion',
+                  severity: 'warning',
+                  selector: tsel,
+                  details: 'Anchor target ' + tsel + ' lacks scroll-padding-top / scroll-margin-top >= ' + Math.round(hr.height) + 'px for sticky header',
+                  rect: rectOf(target.getBoundingClientRect()),
+                  measured: { headerHeightPx: Math.round(hr.height), htmlScrollPaddingTopPx: Math.round(htmlPad), targetScrollMarginTopPx: Math.round(marginTop) },
+                }, 'sticky-anchor|' + tsel);
+                break;
+              }
+            }
+          }
+        }
+      }
+    } catch (e) {}
+  }
+
+  // ---- input-row-misaligned: side-by-side form fields on the same horizontal row whose tops drift > 6px ----
+  try {
+    const ROW_FIELD = 'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="image"]):not([type="file"]):not([type="range"]):not([type="color"]), select';
+    for (const form of scope.querySelectorAll('form')) {
+      if (isPreviewChrome(form)) continue;
+      const fields = [];
+      for (const f of form.querySelectorAll(ROW_FIELD)) {
+        if (hiddenFromAt(f) || f.disabled) continue;
+        const fr = f.getBoundingClientRect();
+        if (!rendered(f, fr) || visuallyHidden(f, fr) || offCanvas(fr)) continue;
+        fields.push({ el: f, rect: fr });
+      }
+      if (fields.length < 2) continue;
+      for (let a = 0; a < fields.length; a++) {
+        for (let b = a + 1; b < fields.length; b++) {
+          const ra = fields[a].rect;
+          const rb = fields[b].rect;
+          // Side-by-side horizontally (no X overlap, vertical intervals still overlap so they belong to the same visual row).
+          if (ra.right > rb.left + 2 && rb.right > ra.left + 2) continue;
+          const yOverlap = Math.min(ra.bottom, rb.bottom) - Math.max(ra.top, rb.top);
+          if (yOverlap < Math.min(ra.height, rb.height) * 0.25) continue;
+          const dy = Math.abs(ra.top - rb.top);
+          if (dy > 6) {
+            const lower = ra.top > rb.top ? fields[a] : fields[b];
+            const fsel = selectorOf(lower.el);
+            push({
+              ruleId: 'input-row-misaligned',
+              severity: 'warning',
+              selector: fsel,
+              details: 'Side-by-side form field ' + fsel + ' sits ' + Math.round(dy) + 'px out of vertical alignment with its row peer (likely wrapped label)',
+              rect: rectOf(lower.rect),
+              measured: { topDeltaPx: Math.round(dy), heightPx: Math.round(lower.rect.height) },
+            }, 'input-row|' + fsel + '|' + Math.round(dy));
+          }
+        }
+      }
+    }
+  } catch (e) {}
+
+  // ---- Mobile-only Kaizen checks: input-ios-zoom & mobile-card-float-icon ----
+  if (mobile) {
+    try {
+      const inputs = scope.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="range"]), select, textarea');
+      for (let ii = 0; ii < inputs.length && ii < 200; ii++) {
+        const inp = inputs[ii];
+        if (isPreviewChrome(inp) || hiddenFromAt(inp) || inp.disabled) continue;
+        const ir = inp.getBoundingClientRect();
+        if (!rendered(inp, ir) || visuallyHidden(inp, ir) || offCanvas(ir)) continue;
+        const fs = parseFloat(csOf(inp).fontSize) || 16;
+        // Skip Chromium's unstyled default 13.3333px on bare fixture <input> elements without author typography.
+        if (fs < 16 && Math.abs(fs - 13.3333) > 0.1) {
+          const isel = selectorOf(inp);
+          push({
+            ruleId: 'input-ios-zoom',
+            severity: 'warning',
+            selector: isel,
+            details: 'Mobile form input ' + isel + ' uses ' + (Math.round(fs * 10) / 10) + 'px font-size (< 16px triggers iOS Safari auto-zoom)',
+            rect: rectOf(ir),
+            measured: { fontSizePx: Math.round(fs * 10) / 10, minimumPx: 16 },
+          }, 'ios-zoom|' + isel + '|' + Math.round(fs));
+        }
+      }
+      // mobile-card-float-icon (BUG-CHUNG-026): floating action icon buttons pinned over card media on <= 767px.
+      const cardMediaBtns = scope.querySelectorAll('[class*="card"] button, [class*="card"] a[class*="quick"], [class*="card"] a[class*="wish"], article button');
+      for (let bi = 0; bi < cardMediaBtns.length && bi < 120; bi++) {
+        const btn = cardMediaBtns[bi];
+        if (isPreviewChrome(btn) || hiddenFromAt(btn)) continue;
+        const bcs = csOf(btn);
+        if (bcs.position !== 'absolute') continue;
+        const br = btn.getBoundingClientRect();
+        if (!rendered(btn, br) || br.width > 56 || br.height > 56 || br.width < 16) continue;
+        const card = btn.closest('[class*="card"], article');
+        const img = card ? card.querySelector('img') : null;
+        if (!img) continue;
+        const ir = img.getBoundingClientRect();
+        if (!rendered(img, ir) || ir.width < 80 || ir.height < 80) continue;
+        const ix = Math.min(br.right, ir.right) - Math.max(br.left, ir.left);
+        const iy = Math.min(br.bottom, ir.bottom) - Math.max(br.top, ir.top);
+        if (ix >= br.width * 0.5 && iy >= br.height * 0.5) {
+          const bsel = selectorOf(btn);
+          push({
+            ruleId: 'mobile-card-float-icon',
+            severity: 'warning',
+            selector: bsel,
+            details: 'Floating icon control ' + bsel + ' sits over card image on mobile (' + vw + 'px), obstructing media/tap target',
+            rect: rectOf(br),
+            measured: { width: Math.round(br.width), height: Math.round(br.height), viewportWidth: vw },
+          }, 'card-float|' + bsel);
+        }
+      }
+    } catch (e) {}
+  }
+
   // ---- floating widgets over content ----
   function floatingWidgets() {
     const out = [];
+    const seen = new Set();
     const all = document.body ? document.body.getElementsByTagName('*') : [];
+    const addIfEligible = (el) => {
+      if (!el || seen.has(el)) return;
+      const r = el.getBoundingClientRect();
+      if (!rendered(el, r) || ancestorOpacity(el) < 0.05) return;
+      if (r.right <= 0 || r.bottom <= 0 || r.left >= vw || r.top >= vh) return;
+      const share = (r.width * r.height) / (vw * vh);
+      if (share > L.floatingMaxViewportShare || r.width > vw * L.floatingMaxWidthShare) return;
+      seen.add(el);
+      out.push(el);
+    };
     for (let i = 0; i < all.length && i < 8000; i++) {
       const el = all[i];
       const cs = getComputedStyle(el);
@@ -1115,18 +2145,25 @@ export class VisualQualityScanner {
         if (getComputedStyle(p).position === 'fixed') { nested = true; break; }
       }
       if (nested) continue;
-      const r = el.getBoundingClientRect();
-      if (!rendered(el, r) || ancestorOpacity(el) < 0.05 || cs.pointerEvents === 'none') continue;
-      if (r.right <= 0 || r.bottom <= 0 || r.left >= vw || r.top >= vh) continue;
-      const share = (r.width * r.height) / (vw * vh);
-      if (share > L.floatingMaxViewportShare || r.width > vw * L.floatingMaxWidthShare) continue;
-      out.push(el);
+      if (cs.pointerEvents === 'none') {
+        // Wrapper containers like '.float-stack { position:fixed; pointer-events:none }' hold
+        // interactive children with 'pointer-events:auto'; grade those visible children directly.
+        const kids = el.querySelectorAll('a[href], button, [role="button"], [class*="float"], [class*="chat"], [class*="zalo"], [class*="back-to-top"], [class*="btt"]');
+        for (let ki = 0; ki < kids.length && ki < 20; ki++) {
+          const kid = kids[ki];
+          if (getComputedStyle(kid).pointerEvents === 'none') continue;
+          if (Array.from(seen).some((w) => w.contains(kid))) continue;
+          addIfEligible(kid);
+        }
+        continue;
+      }
+      addIfEligible(el);
     }
     return out;
   }
   function contentUnder(widget, wr) {
     const hits = [];
-    const CANDIDATES = 'a[href], button, [role="button"], input, select, textarea, h1, h2, h3, h4, h5, h6, p, li, span, label, strong, em, b';
+    const CANDIDATES = 'a[href], button, [role="button"], input, select, textarea, h1, h2, h3, h4, h5, h6, p, li, span, label, strong, em, b, img';
     let nodes = [];
     try { nodes = document.querySelectorAll(CANDIDATES); } catch (e) {}
     for (let i = 0; i < nodes.length && i < 6000; i++) {
@@ -1138,17 +2175,28 @@ export class VisualQualityScanner {
       const iy = Math.min(r.bottom, wr.bottom) - Math.max(r.top, wr.top);
       if (ix < L.overlapMinPx || iy < L.overlapMinPx) continue;
       if (!rendered(el, r)) continue;
-      const text = (el.innerText || el.getAttribute('aria-label') || '').trim();
+      const isImg = el.tagName === 'IMG';
+      if (isImg && (r.width < 60 || r.height < 60)) continue;
+      const text = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('alt') || '').trim();
       const isControl = el.matches('a[href], button, [role="button"], input, select, textarea');
-      if (!isControl && !text) continue;
+      if (!isControl && !isImg && !text) continue;
       // Only keep the deepest covered element so a covered word is not also reported for its ancestors.
       if (hits.some((h) => el.contains(h.el))) continue;
       for (let k = hits.length - 1; k >= 0; k--) if (hits[k].el.contains(el)) hits.splice(k, 1);
-      const cx = Math.max(wr.left, r.left) + ix / 2;
-      const cy = Math.max(wr.top, r.top) + iy / 2;
-      const top = document.elementFromPoint(cx, cy);
-      if (!top || !widget.contains(top)) continue;
-      hits.push({ el: el, rect: r, text: text, isControl: isControl, ix: ix, iy: iy, paints: paintsAt(top, widget) });
+      const il = Math.max(wr.left, r.left);
+      const it = Math.max(wr.top, r.top);
+      const pts = [
+        [il + ix / 2, it + iy / 2],
+        [il + Math.min(4, ix * 0.25), it + Math.min(4, iy * 0.25)],
+        [il + ix - Math.min(4, ix * 0.25), it + iy - Math.min(4, iy * 0.25)],
+      ];
+      let hitTop = null;
+      for (const pt of pts) {
+        const candidate = document.elementFromPoint(pt[0], pt[1]);
+        if (candidate && widget.contains(candidate)) { hitTop = candidate; break; }
+      }
+      if (!hitTop) continue;
+      hits.push({ el: el, rect: r, text: text, isControl: isControl, ix: ix, iy: iy, paints: paintsAt(hitTop, widget) });
     }
     return hits;
   }
@@ -1157,26 +2205,34 @@ export class VisualQualityScanner {
   const html = document.documentElement;
   const priorBehavior = html.style.scrollBehavior;
   const maxY = Math.max(0, (document.scrollingElement || html).scrollHeight - vh);
-  const positions = OPTS.skipFloating ? [] : OPTS.skipPageEnd ? [startY] : maxY < 8 ? [0] : [0, maxY];
+  const positions = OPTS.skipFloating
+    ? []
+    : OPTS.skipPageEnd
+      ? [startY]
+      : maxY < 8
+        ? [0]
+        : maxY > vh * 1.5
+          ? [0, Math.round(maxY * 0.5), maxY]
+          : [0, maxY];
   if (positions.length) { markMeasured('floating-widget-overlap'); markMeasured('invisible-click-blocker'); }
-  // A toast or notification card that is fixed but not painted yet is waiting for its timer (or
-  // for a scroll that arms it); grading the page now would read it as absent. Modals, newsletter
-  // popups and cookie sheets are dismissable overlays with their own probes and are not waited for.
-  const TIMED_NAME = /pop-?sale|pop-?noti|toast|snackbar|notif/i;
+  // A marketing popup (pop-sale, fake-order, social-proof, [data-auto-show]) that is fixed but
+  // not painted yet is waiting for its timer. Interactive feedback toasts (role="status"/.toast)
+  // only appear on user clicks and must NOT trigger a 9s idle wait on every route.
+  const TIMED_NAME = /pop-?sale|pop-?noti|fake-?order|social-?proof/i;
   const latentTimedWidgets = () => {
     const out = [];
     const all = document.body ? document.body.getElementsByTagName('*') : [];
     for (let i = 0; i < all.length && i < 8000; i++) {
       const el = all[i];
-      const cs = getComputedStyle(el);
+      const cs = csOf(el);
       if (cs.position !== 'fixed' || isPreviewChrome(el)) continue;
       if (el.matches('dialog, [role="dialog"], [aria-modal="true"]')) continue;
-      const role = el.getAttribute('role') || '';
       const name = el.tagName + ' ' + (el.getAttribute('id') || '') + ' ' + (typeof el.className === 'string' ? el.className : '');
-      if (!TIMED_NAME.test(name) && !/^(status|alert|log)$/.test(role)) continue;
+      const isAutoShow = el.hasAttribute('data-auto-show');
+      if (!isAutoShow && !TIMED_NAME.test(name)) continue;
       let nested = false;
       for (let p = el.parentElement; p && p !== document.body; p = p.parentElement) {
-        if (getComputedStyle(p).position === 'fixed') { nested = true; break; }
+        if (csOf(p).position === 'fixed') { nested = true; break; }
       }
       if (nested || !(el.textContent || '').trim() && !el.querySelector('img, a, button')) continue;
       const box = el.getBoundingClientRect();
@@ -1186,6 +2242,7 @@ export class VisualQualityScanner {
     return out;
   };
   const paintedNow = (el) => {
+    styleCache.clear();
     const r = el.getBoundingClientRect();
     return rendered(el, r) && ancestorOpacity(el) >= 0.05 && r.right > 0 && r.bottom > 0 && r.left < vw && r.top < vh;
   };
@@ -1194,6 +2251,7 @@ export class VisualQualityScanner {
   const whereOf = (y) => (y === 0 ? 'page top' : y >= maxY ? 'page end' : 'scroll position ' + Math.round(y));
   const positionOf = (y) => (y === 0 ? 'top' : y >= maxY ? 'end' : 'current');
   const scanFloatingAt = (y) => {
+    styleCache.clear();
     stats.scrollPositions++;
     const widgets = floatingWidgets();
     stats.floatingWidgets = Math.max(stats.floatingWidgets, widgets.length);
@@ -1222,13 +2280,16 @@ export class VisualQualityScanner {
     if (window.scrollX !== startX || window.scrollY !== startY) window.scrollTo(startX, startY);
     html.style.scrollBehavior = priorBehavior;
   };
-  const result = () => ({
-    measured: true,
-    viewport: { width: vw, height: vh },
-    mobile: mobile,
-    findings: findings,
-    stats: Object.assign(stats, { durationMs: Date.now() - started, truncated: truncatedReasons.length > 0, truncatedReasons: truncatedReasons }, rulesReport()),
-  });
+  const result = () => {
+    try { finalizeVitality(); } catch (e) {}
+    return {
+      measured: true,
+      viewport: { width: vw, height: vh },
+      mobile: mobile,
+      findings: findings,
+      stats: Object.assign(stats, { durationMs: Date.now() - started, truncated: truncatedReasons.length > 0, truncatedReasons: truncatedReasons }, rulesReport()),
+    };
+  };
   if (!latent.length && !positions.some((y) => y !== window.scrollY)) {
     for (const y of positions) scanFloatingAt(y);
     const pendingHover = hoverPass();
@@ -1259,6 +2320,8 @@ export class VisualQualityScanner {
     if (typeof document.getAnimations !== 'function') return [];
     return document.getAnimations().filter((a) => {
       if (a.playState !== 'running' || !a.effect || !a.effect.target) return false;
+      // Ignore CSS Scroll-Driven Animations (ScrollTimeline / ViewTimeline) so progress bars do not stall settle.
+      if (a.timeline && typeof document.timeline !== 'undefined' && a.timeline !== document.timeline) return false;
       const end = a.effect.getComputedTiming().endTime;
       return Number.isFinite(end) && inFixedLayer(a.effect.target);
     });

@@ -77,7 +77,7 @@ describe('Project stored statuses', () => {
     projectRegistry.setProjectAppearance(P_GONE_OPEN, { color: null, starred: false });
   });
 
-  it('drops a live window whose registry row closed: Orca removed the project', () => {
+  it('drops a live window whose registry row closed: the project was removed', () => {
     projectRegistry.closeProject(P_GONE_LIVE);
     const ids = projectStoredStatuses().map((row) => row.projectId);
     assert.ok(!ids.includes(P_GONE_LIVE), 'a closed row resurrected through its still-live window');

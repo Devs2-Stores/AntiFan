@@ -2,9 +2,8 @@
  * Main-process hang watchdog: detects stalls of the AntiFan main event loop and records what
  * the process looked like at the moment it was observed.
  *
- * Ported idea from Orca's `main-thread-hang-watchdog`, deliberately smaller: Orca captures
- * native stacks; this records the stall length plus cheap process counters, which is enough
- * to tell "main was blocked" apart from "the machine was paging".
+ * Deliberately small: it records the stall length plus cheap process counters rather than
+ * native stacks, which is enough to tell "main was blocked" apart from "the machine was paging".
  */
 
 import * as fs from 'node:fs';

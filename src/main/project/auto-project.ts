@@ -194,7 +194,7 @@ function mintAffiliation(
 /**
  * Resolve (and, when allowed, create) the AntiFan project that owns `rawCwd`.
  *
- * A pairing client that runs in a folder nobody has opened yet — an Orca worktree on its first
+ * A pairing client that runs in a folder nobody has opened yet — a worktree on its first
  * session — has no project to bind to. This mints the capsule, project and workspace for that
  * exact folder, or reopens the project a capsule at that path already claims, so the cwd fallback
  * in the Control Plane resolves a real project on the very first pairing instead of the default.

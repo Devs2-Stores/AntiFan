@@ -3,7 +3,7 @@
  * machine the renderer drives. The renderer keeps the composer local, so a keystroke never
  * waits on this module; a prompt is a separate, cancellable operation.
  *
- * Deliberately narrower than Orca's native-chat subsystem: text only, one session per chat,
+ * Deliberately narrow: text only, one session per chat,
  * no attachments, no history reload, no subagent tree.
  */
 

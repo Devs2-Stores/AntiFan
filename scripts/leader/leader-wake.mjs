@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// leader-wake.mjs - push-wake an idle Leader pane from fleet events (Orca mail style) and read the FIFO inbox.
+// leader-wake.mjs - push-wake an idle Leader pane from fleet events and read the FIFO inbox.
 //
 // Usage:
 //   node scripts/leader/leader-wake.mjs --leader <terminalId> [--once] [--watch] [--dry-run] [--peek]

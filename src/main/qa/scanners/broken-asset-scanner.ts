@@ -3,6 +3,7 @@ export interface BrokenAssetFinding {
   url: string;
   elementSelector?: string;
   reason: string;
+  sourceHint?: 'rte-content' | 'theme-asset' | 'product-media';
 }
 
 export interface BrokenAssetScanResult {
@@ -129,11 +130,16 @@ export class BrokenAssetScanner {
 
         // Check if image failed to load in DOM
         if (img.complete && (img.naturalWidth === 0 || img.naturalHeight === 0)) {
+          const inRte = Boolean(img.closest && img.closest('.rte, .article-content, .article__body, .page-content, [class*="rte"], [class*="editor-content"], .product-description'));
+          const u = String(rawSrc || src || '');
+          const isThemeAsset = /\\/t\\/\\d+\\/assets\\/|\\/assets\\//i.test(u);
+          const sourceHint = inRte ? 'rte-content' : isThemeAsset ? 'theme-asset' : 'product-media';
           findings.push({
             type: 'image',
             url: rawSrc || src,
             elementSelector: getSelector(img),
-            reason: 'Image completed loading with 0 natural width/height (load failure)'
+            reason: 'Image completed loading with 0 natural width/height (load failure)',
+            sourceHint: sourceHint,
           });
         }
       }
@@ -176,28 +182,47 @@ export class BrokenAssetScanner {
     domResult: BrokenAssetScanResult,
     networkFailures: Array<{ url: string; status?: number; errorText?: string }>
   ): BrokenAssetScanResult {
+    const normalizeUrlKey = (raw: string): string => {
+      const s = String(raw || '').trim();
+      if (!s) return '';
+      const withProto = s.startsWith('//') ? `https:${s}` : s;
+      try {
+        const u = new URL(withProto);
+        return `${u.hostname.toLowerCase()}${u.pathname}`;
+      } catch {
+        return withProto.replace(/^https?:/i, '').split(/[?#]/)[0]!.toLowerCase();
+      }
+    };
     const findings = [...domResult.brokenAssets];
+    const seenKeys = new Set(findings.map((f) => normalizeUrlKey(f.url)).filter(Boolean));
 
     for (const fail of networkFailures) {
-      const lower = fail.url.toLowerCase();
+      const cleanPath = String(fail.url || '').split(/[?#]/)[0]!.toLowerCase();
       let type: BrokenAssetFinding['type'] = 'network_404';
-      if (lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.jpeg') || lower.endsWith('.webp') || lower.endsWith('.svg') || lower.endsWith('.gif')) {
+      if (/\.(?:png|jpe?g|webp|avif|svg|gif|ico)$/.test(cleanPath)) {
         type = 'image';
-      } else if (lower.endsWith('.css')) {
+      } else if (cleanPath.endsWith('.css')) {
         type = 'stylesheet';
-      } else if (lower.endsWith('.js')) {
+      } else if (cleanPath.endsWith('.js') || cleanPath.endsWith('.mjs')) {
         type = 'script';
-      } else if (lower.endsWith('.woff') || lower.endsWith('.woff2') || lower.endsWith('.ttf')) {
+      } else if (/\.(?:woff2?|ttf|otf|eot)$/.test(cleanPath)) {
         type = 'font';
       }
 
-      // Avoid duplicates if already flagged by DOM scanner
-      const exists = findings.some((f) => f.url === fail.url);
+      const key = normalizeUrlKey(fail.url);
+      const exists = (key && seenKeys.has(key)) || findings.some((f) => f.url === fail.url);
       if (!exists) {
+        if (key) seenKeys.add(key);
+        const sourceHint: BrokenAssetFinding['sourceHint'] = /\/t\/\d+\/assets\/|\/assets\//i.test(cleanPath)
+          ? 'theme-asset'
+          : /\/product|\/files\/|\/articles\//i.test(cleanPath)
+            ? 'product-media'
+            : undefined;
         findings.push({
           type,
           url: fail.url,
           reason: `Network request failed with status ${fail.status || 'unknown'}: ${fail.errorText || 'HTTP Error'}`,
+          ...(sourceHint ? { sourceHint } : {}),
         });
       }
     }

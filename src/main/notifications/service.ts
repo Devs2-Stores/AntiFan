@@ -26,7 +26,7 @@ export function setDesktopNotifierForTests(notifier: DesktopNotifier | null): vo
 }
 
 /**
- * Shared hook for RAM-gate spawn queue notifications (`orca-gap/spawn-ram-gate-queue`).
+ * Shared hook for RAM-gate spawn queue notifications.
  * Safe to call even when notifications are disabled or Electron is absent.
  */
 export function notifyRamGateQueued(params: {

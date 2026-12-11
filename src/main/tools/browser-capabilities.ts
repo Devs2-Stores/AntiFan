@@ -28,6 +28,7 @@ import {
   type QaWaiver,
   type QaSettleOverrides,
   type QaProfile,
+  type ThemeQaMode,
 } from '../qa/theme-qa-workflow';
 import { STOREFRONT_PASSWORD_RECOVERY, isStorefrontPasswordUrl } from '../qa/theme-qa-workflow';
 import { dispositionFor, isRebindableStale, type RefusalDisposition } from '../qa/qa-state';
@@ -334,6 +335,8 @@ const QA_MAX_SELECTOR_CHARS = 200;
 const QA_THRESHOLD_KEYS = ['minTextPx', 'minTapHitPx'] as const;
 
 export interface QaValidateOptions {
+  /** quick runs the no-sweep structural pass that can never certify; certified is the full cycle. */
+  mode?: ThemeQaMode;
   thresholds?: QaThresholds;
   waivers: QaWaiver[];
   settle?: QaSettleOverrides;
@@ -463,6 +466,11 @@ export function parseQaValidateOptions(params: Record<string, unknown>): QaValid
       capability: 'theme.qa_validate',
       renamedField: { from: 'viewports', to: 'baselineViewports' },
     });
+  }
+
+  if (params.mode !== undefined) {
+    if (params.mode !== 'quick' && params.mode !== 'certified') throw invalidQaArgument("mode must be 'quick' or 'certified'");
+    out.mode = params.mode;
   }
 
   if (params.profile !== undefined) {
@@ -3179,6 +3187,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
       annotationId: { type: 'string', description: 'Annotation ID this QA run verifies (from the annotation markdown). Recorded on the workspace receipt so consuming-runtime gates can match evidence to the task' },
       expectedUrl: { type: 'string', description: 'Expected route URL of the bound tab (annotation Page URL). Fail-closed: mismatch throws the route-gate code (URL_HOST_MISMATCH/URL_THEME_MISMATCH/URL_PATH_MISMATCH) instead of silently QA-ing the wrong page or theme' },
       multiBreakpoint: { type: 'boolean', description: `Enable multi-breakpoint responsive testing (${SWEEP_WIDTHS_LABEL}). Defaults to true inside workflow; pass false to opt out.` },
+      mode: { type: 'string', enum: ['quick', 'certified'], description: 'quick runs a no-sweep structural pass that never certifies (summary.certification STRUCTURAL, certificationTier STRUCTURAL_QUICK); certified (default) is the full evidence cycle' },
       profile: { type: 'string', enum: ['audit', 'build-strict'], description: 'build-strict (default) fails on contrast below WCAG AA, sub-24px tap targets, invisible click blockers, floating widgets over controls and the contract-threshold registry rules, and treats unmeasured scans as evidence gaps; audit reports visual-quality findings without affecting the verdict' },
       thresholds: { type: 'object', description: 'Contract thresholds the registry rules grade against (kit registry/thresholds.json shape). Optional: when omitted the workspace contract typeScale, else the built-in defaults (12/24) apply automatically and the receipt records thresholdsSource', properties: { minTextPx: { type: 'number' }, minTapHitPx: { type: 'number' }, titleScale: { type: 'object', description: 'Allowed [min,max] px per heading level at <=768px', properties: { h1: { type: 'array', items: { type: 'number' } }, h2: { type: 'array', items: { type: 'number' } }, h3: { type: 'array', items: { type: 'number' } }, h4: { type: 'array', items: { type: 'number' } } } }, inputHeightBandPx: { type: 'number', description: 'Maximum height spread between inputs of one form (default 4)' } } },
       coverageFloor: { type: 'number', description: 'Minimum measured/expected scan-family share (0..1). Below it a green run is QA_INCONCLUSIVE. Defaults to 1 under build-strict, 0 under audit' },
@@ -3208,6 +3217,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
         expectedUrl?: string;
         workspaceRoot?: string;
         multiBreakpoint?: boolean;
+        mode?: ThemeQaMode;
         profile?: QaProfile;
         thresholds?: QaThresholds;
         coverageFloor?: number;
@@ -3466,6 +3476,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
         ...(qaOptions.denseHeaderSweep !== undefined ? { denseHeaderSweep: qaOptions.denseHeaderSweep } : {}),
         target: t,
         annotationId: params.annotationId,
+        ...(qaOptions.mode ? { mode: qaOptions.mode } : {}),
         profile: qaOptions.profile ?? DEFAULT_QA_VALIDATE_PROFILE,
         ...(qaOptions.thresholds ? { thresholds: qaOptions.thresholds } : {}),
         ...(qaOptions.coverageFloor !== undefined ? { coverageFloor: qaOptions.coverageFloor } : {}),
@@ -3885,10 +3896,12 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
               workspaceRootRedirected: strictRoot.redirected,
               profile: finalReport?.profile ?? null,
               certification,
+              qaMode: finalReport?.qaMode ?? qaOptions.mode ?? 'certified',
+              certificationTier: finalReport?.summary?.certificationTier ?? certification,
               certificationReasons,
               ...(typeof summaryExtras.readAs === 'string' && summaryExtras.readAs ? { readAs: summaryExtras.readAs } : {}),
               thresholdsSource,
-              scope: params.annotationId ? 'annotation' : certification === 'CERTIFIED' ? 'certified' : 'structural',
+              scope: qaOptions.mode === 'quick' ? 'quick' : params.annotationId ? 'annotation' : certification === 'CERTIFIED' ? 'certified' : 'structural',
               // What backed a CERTIFIED verdict and where each baseline number came from: the QA gate only
               // accepts a baseline-backed certification whose three sizes are all compare-receipt backed.
               ...(finalReport?.summary?.certificationBasis ? { certificationBasis: finalReport.summary.certificationBasis } : {}),
@@ -5686,7 +5699,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
   // ─── Native Google Sheet Extraction Capability ───
   catalogue.register({
     name: 'anti.sheet.extract',
-    description: 'Fallback-only (ưu tiên dùng orca sheets/docs/drive trước). Directly extract row, range, or structured data from Google Sheets in <100ms via authenticated in-tab GViz protocol',
+    description: 'Directly extract row, range, or structured data from Google Sheets in <100ms via authenticated in-tab GViz protocol',
     risk: 'read',
     requiresBrowserTarget: true,
     policy: makeBrowserPolicy({ effect: 'read', risk: 'read', requiresBrowserTarget: true, lane: 'viewport-gate' }),
@@ -5793,7 +5806,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
   });
   catalogue.register({
     name: 'antifan_sheet_extract',
-    description: 'Alias for anti.sheet.extract (fallback-only — ưu tiên dùng orca sheets/docs/drive trước)',
+    description: 'Alias for anti.sheet.extract',
     risk: 'read',
     requiresBrowserTarget: true,
     policy: makeBrowserPolicy({ effect: 'read', risk: 'read', requiresBrowserTarget: true, lane: 'viewport-gate' }),

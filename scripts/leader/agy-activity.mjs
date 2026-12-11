@@ -79,7 +79,7 @@ export function readAgyActivity(terminalId, opts = {}) {
  * Classify a parsed agy activity record into one of:
  *   `working` | `waiting_tool` | `idle_prompt` | `stopped` | `unknown`
  *
- * Orca invariant: silence never proves exit. A long-running tool (`PreToolUse` with no
+ * Invariant: silence never proves exit. A long-running tool (`PreToolUse` with no
  * `PostToolUse`, `state === "tool"`) remains `waiting_tool` regardless of how long `now`
  * has advanced past `toolStartedAt` or `lastEventAt`.
  */

@@ -721,13 +721,6 @@
       "note": "relative isolated test e2e entry via run-electron.cjs"
     },
     {
-      "id": "pass-run-electron-orca-worktree-abs",
-      "tool": "bash",
-      "input": { "command": "node \"C:\\Users\\Admin\\orca\\workspaces\\AntiFan\\antifan-orca-opt\\scripts\\run-electron.cjs\" \"C:\\Users\\Admin\\orca\\workspaces\\AntiFan\\antifan-orca-opt\\scripts\\benchmark-mcp-electron.cjs\" --samples 3" },
-      "expect": "pass",
-      "note": "Orca AntiFan worktree absolute paths for run-electron.cjs and allowlisted benchmark script"
-    },
-    {
       "id": "block-launch-run-electron-decoy-single-quoted",
       "tool": "bash",
       "input": { "command": "node \"scripts/run-ele\"\"ctron.cjs\" . --note=\"run-electron.cjs 'scripts/bench.cjs'\"" },

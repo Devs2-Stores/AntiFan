@@ -77,8 +77,9 @@
   display: none;
 }
 
-/* Orca owns project registration now: the sidebar keeps the search field but not the
-   "Mở dự án…" action, which promised a picker that no longer exists. */
+/* The sidebar keeps the search field but not the "Mở dự án…" action: project
+   registration happens through pairing, and that action promised a picker that
+   no longer exists. */
 .terminal-tab-open-project {
   display: none !important;
 }

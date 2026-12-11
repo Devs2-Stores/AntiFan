@@ -339,7 +339,7 @@ export class DesktopNotifier {
   }
 
   /**
-   * Public hook for the RAM-gate spawn queue (`orca-gap/spawn-ram-gate-queue` or future callers).
+   * Public hook for the RAM-gate spawn queue and future callers.
    */
   public notifyRamGateQueued(params: {
     sourceId: string;

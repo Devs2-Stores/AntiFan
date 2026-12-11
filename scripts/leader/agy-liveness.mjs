@@ -852,7 +852,7 @@ function parseIsoMs(value) {
 }
 
 /**
- * Three-valued liveness + state + next action classifier for Agy workers (Orca `worker-list` contract).
+ * Three-valued liveness + state + next action classifier for Agy workers.
  * Hook activity (`<runs>/<terminal>.agy.json`) is the priority source; heuristics from agy-liveness are fallback.
  * Invariant: silence or timeout NEVER proves exit (`liveness: "exited"` requires positive proof).
  */

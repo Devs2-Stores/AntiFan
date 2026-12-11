@@ -754,7 +754,7 @@ describe('AntiFan "For Me" personal owner lock (Pha 1)', () => {
       assert.equal(
         policy.planPersonalOwnerPathAccess(
           'bash',
-          { command: 'ls "C:\\Users\\Admin\\orca\\workspaces\\AntiFan\\antifan-for-me-owner-lock"' },
+          { command: 'ls "C:\\Users\\Admin\\work\\AntiFan\\antifan-for-me-owner-lock"' },
           [],
           emptyEnv,
         ).decision,

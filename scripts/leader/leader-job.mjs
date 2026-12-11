@@ -3367,7 +3367,7 @@ async function cmdWait(flags, opts = {}) {
         const hookStopAt = hookRec?.stopAt ? Date.parse(hookRec.stopAt) : NaN;
         const hookFresh = Boolean(hookRec && hookState !== "unknown" && (!(r.dispatchedAt > 0) || !Number.isFinite(hookEventAt) || hookEventAt >= r.dispatchedAt));
 
-        // Escalation (Orca P0): agy emitted Stop or PostInvocation and stayed idle > --escalation-min (default 3)
+        // Escalation (P0): agy emitted Stop or PostInvocation and stayed idle > --escalation-min (default 3)
         // without a valid report -> emit escalation immediately without waiting for --stall-min.
         if (hookFresh && escalationMs > 0 && (hookRec.lastEvent === "Stop" || hookRec.lastEvent === "PostInvocation" || hookState === "stopped" || hookState === "idle_prompt")) {
           const stoppedAt = hookRec.lastEvent === "Stop" && Number.isFinite(hookStopAt) ? hookStopAt : hookEventAt;

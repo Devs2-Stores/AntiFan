@@ -69,7 +69,12 @@ const MENU_RUNTIME = String.raw`function (op, mobile) {
     return Array.prototype.filter.call(list.children, function (c) { return c.matches(ITEM); });
   }
   function childLists(item) {
-    return Array.prototype.filter.call(item.querySelectorAll(LIST), function (l) { return itemOf(l.parentElement) === item; });
+    return Array.prototype.filter.call(item.querySelectorAll(LIST), function (l) {
+      if (itemOf(l.parentElement) !== item) return false;
+      // Ignore decorative trust/bullet <ul> inside megamenu <aside> that holds no navigation links.
+      if (l.closest && l.closest('aside') && !l.querySelector('a[href]')) return false;
+      return true;
+    });
   }
   function labelEl(item) {
     var found = Array.prototype.find.call(item.children, function (c) { return !c.matches(LIST) && !c.querySelector(LIST); });
@@ -115,15 +120,21 @@ const MENU_RUNTIME = String.raw`function (op, mobile) {
         } catch (e) {}
       });
     }
-    var byDepth = []; var maxD = 0;
+    var byDepth = []; var maxD = 0; var offscreenSubmenus = 0;
+    var vwNow = window.innerWidth || document.documentElement.clientWidth || 1440;
     Array.prototype.forEach.call(document.querySelectorAll('[data-af-menu]'), function (item) {
-      if (!isVisible(labelEl(item))) return;
+      var lab = labelEl(item);
+      if (!isVisible(lab)) return;
       var d = item.getAttribute('data-af-menu').split('.').length;
+      if (d >= 2) {
+        var lr = lab.getBoundingClientRect();
+        if (lr.right > vwNow + 4 || lr.left < -4) offscreenSubmenus += 1;
+      }
       byDepth[d - 1] = (byDepth[d - 1] || 0) + 1;
       if (d > maxD) maxD = d;
     });
     for (var k = 0; k < byDepth.length; k += 1) byDepth[k] = byDepth[k] || 0;
-    return { visibleByDepth: byDepth, maxVisibleDepth: maxD };
+    return { visibleByDepth: byDepth, maxVisibleDepth: maxD, offscreenSubmenus: offscreenSubmenus };
   }
 
   if (op === 'find-opener') {
@@ -234,6 +245,7 @@ export async function runMenuDepth(
     for (const item of items) perLevelCounts[item.depth - 1] = (perLevelCounts[item.depth - 1] ?? 0) + 1;
 
     let maxVisibleDepth = 1;
+    let maxOffscreenSubmenus = 0;
     let failedInteractions = 0;
     let firstError: string | undefined;
     const open = async (item: MenuItemRecord): Promise<void> => {
@@ -246,8 +258,11 @@ export async function runMenuDepth(
         return;
       }
       await deps.wait(mobile ? 150 : 120);
-      const seen = (await deps.evalJs(buildMenuScript('visible', { mobile }))) as VisibleResult | undefined;
+      const seen = (await deps.evalJs(buildMenuScript('visible', { mobile }))) as (VisibleResult & { offscreenSubmenus?: number }) | undefined;
       if (seen && seen.maxVisibleDepth > maxVisibleDepth) maxVisibleDepth = seen.maxVisibleDepth;
+      if (seen && typeof seen.offscreenSubmenus === 'number' && seen.offscreenSubmenus > maxOffscreenSubmenus) {
+        maxOffscreenSubmenus = seen.offscreenSubmenus;
+      }
     };
 
     const tops = items.filter((i) => i.depth === 1 && i.hasSub).slice(0, MAX_TOP_INTERACTIONS);
@@ -274,6 +289,14 @@ export async function runMenuDepth(
         severity: 'critical',
         message: `The ${where} renders ${maxDepth} level${maxDepth === 1 ? '' : 's'} but the navigation tree has ${expected}; levels beyond ${maxDepth} are missing from the markup.`,
         measured: { rendered: maxDepth, expected, perLevelCounts },
+      });
+    }
+    if (maxOffscreenSubmenus > 0) {
+      findings.push({
+        ruleId: 'menu-submenu-offscreen',
+        severity: 'warning',
+        message: `${maxOffscreenSubmenus} visible submenu item(s) in the ${where} extend outside the viewport edge.`,
+        measured: { offscreenSubmenus: maxOffscreenSubmenus },
       });
     }
     if (maxDepth >= 3 && maxVisibleDepth < 3) {

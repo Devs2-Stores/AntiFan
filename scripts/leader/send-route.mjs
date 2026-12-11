@@ -1,6 +1,6 @@
 // send-route.mjs - which way `leader-job send` delivers a Leader's text to a job's worker.
 //
-// One command for every worker state (owner Tài, research 02/12/2026: Orca has a single `send`; AntiFan had answer, reply,
+// One command for every worker state (owner Tài, research 02/12/2026: AntiFan had answer, reply,
 // broadcast and dispatch --kind followup, and the Leader had to pick). planSendRoute only decides; leader-job.mjs runs it.
 //
 // Routes, in priority order:

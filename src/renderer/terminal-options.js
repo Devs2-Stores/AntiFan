@@ -18,7 +18,7 @@ exports.resolveWindowsPtyOption = resolveWindowsPtyOption;
 exports.resolveTerminalScrollback = resolveTerminalScrollback;
 exports.buildTerminalOptions = buildTerminalOptions;
 exports.shouldTerminalCursorBlink = shouldTerminalCursorBlink;
-/** Default scrollback rows per terminal pane, matching Orca's 5k memory budget. */
+/** Default scrollback rows per terminal pane: a 5k memory budget. */
 exports.DEFAULT_TERMINAL_SCROLLBACK = 5000;
 /** Lower bound for caller-supplied scrollback overrides. */
 exports.MIN_TERMINAL_SCROLLBACK = 0;

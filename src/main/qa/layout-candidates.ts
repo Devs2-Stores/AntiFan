@@ -13,6 +13,7 @@
  * per-width contact sheets; this module never claims taste.
  */
 import { VisualQualityScanner, type VisualQualityScanResult } from './scanners/visual-quality-scanner';
+import { DEFAULT_QA_THRESHOLDS } from './qa-thresholds';
 
 export interface LayoutCandidate {
   id: string;
@@ -401,7 +402,7 @@ export async function runLayoutCandidates(deps: LayoutCandidatesDeps, options: L
           }
           scopeMissingEverywhere = false;
           out.metrics = metrics;
-          const vqRaw: VisualQualityScanResult = VisualQualityScanner.normalize(await deps.evalJs(VisualQualityScanner.getBrowserScanScript({ scopeSelector, skipFloating: true, skipPageEnd: true })));
+          const vqRaw: VisualQualityScanResult = VisualQualityScanner.normalize(await deps.evalJs(VisualQualityScanner.getBrowserScanScript({ scopeSelector, skipFloating: true, skipPageEnd: true, thresholds: DEFAULT_QA_THRESHOLDS })));
           const vq = {
             contrastLow: vqRaw.findings.filter((f) => f.ruleId === 'contrast-low').reduce((n, f) => n + (f.occurrences || 1), 0),
             tapTiny: vqRaw.findings.filter((f) => f.ruleId === 'tap-target-tiny').reduce((n, f) => n + (f.occurrences || 1), 0),

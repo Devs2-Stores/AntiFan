@@ -5,6 +5,7 @@ export interface PdpContractData {
   missing: string[];
   present: string[];
   hasSizeOption: boolean;
+  commerceMode?: 'retail' | 'b2b-quote' | 'hybrid';
 }
 
 interface PdpContractPageResult {
@@ -15,15 +16,19 @@ interface PdpContractPageResult {
   missing: string[];
   hasSizeOption: boolean;
   variantSelectorMissingFor: string[];
+  commerceMode?: 'retail' | 'b2b-quote' | 'hybrid';
+  ctaGridOrphan?: { selector: string; buttonWidthPx: number; containerWidthPx: number } | null;
 }
 
 const MISSING_SEVERITY: Record<string, ProbeFinding['severity']> = {
   'size-guide': 'critical',
   'variant-selector': 'critical',
   'add-to-cart': 'critical',
+  'quote-cta': 'critical',
   price: 'critical',
   quantity: 'warning',
   'buy-now': 'warning',
+  'quote-surface': 'warning',
   'compare-at': 'warning',
   availability: 'warning',
   breadcrumb: 'warning',
@@ -37,6 +42,8 @@ const MISSING_LABEL: Record<string, string> = {
   quantity: 'quantity input',
   'add-to-cart': 'add-to-cart button',
   'buy-now': 'buy-now button',
+  'quote-cta': 'B2B quote / consultation CTA button',
+  'quote-surface': 'B2B quote modal or consultation form',
   price: 'price',
   'compare-at': 'compare-at price (the product is on sale)',
   sku: 'SKU',
@@ -82,46 +89,89 @@ if (!options) {
 }
 var hasSizeOption = optionNames.some(isSizeOptionName);
 
-mark('add-to-cart',
-  !!(form && form.querySelector('[name="add"],[data-add-to-cart],.add-to-cart,#add-to-cart,[data-role="add-to-cart"]')) ||
-    anyMatch(INTERACTIVE, function (el) { return /(them vao gio|add to cart|add-to-cart)/.test(interactiveText(el)); }),
-  true);
-mark('buy-now',
-  !!scope.querySelector('[data-buy-now],.buy-now,.btn-buy-now,#buy-now,[data-role="buy-now"],.shopify-payment-button') ||
-    anyMatch(INTERACTIVE, function (el) { return /(mua ngay|buy it now|buy now|mua lien)/.test(interactiveText(el)); }),
-  true);
-mark('quantity', !!scope.querySelector('input[name="quantity"],[data-quantity-input],.quantity input,input[type=number][name*="qty"],[data-role="quantity"]'), true);
-mark('price', anyMatch('[data-price],[data-product-price],.price,.product-price,.product__price,[itemprop="price"],.price-current,#ProductPrice,[data-role="price"]', digitText), true);
-
 var formId = readFormVariantId();
 var selectedVariant = null;
 if (product) {
   selectedVariant = product.variants.filter(function (v) { return String(v.id) === String(formId); })[0] || product.variants[0] || null;
 }
+
+var addToCartFound = !!(form && form.querySelector('[name="add"],[data-add-to-cart],.add-to-cart,#add-to-cart,[data-role="add-to-cart"]')) ||
+  anyMatch(INTERACTIVE, function (el) { return /(them vao gio|add to cart|add-to-cart)/.test(interactiveText(el)); });
+var buyNowFound = !!scope.querySelector('[data-buy-now],.buy-now,.btn-buy-now,#buy-now,[data-role="buy-now"],.shopify-payment-button') ||
+  anyMatch(INTERACTIVE, function (el) { return /(mua ngay|buy it now|buy now|mua lien)/.test(interactiveText(el)); });
+var quoteCtaFound = !!scope.querySelector('[data-action*="quote"],[data-quote-trigger],[data-open-quote],[aria-controls*="quote"],[href*="#quote"],[href*="/pages/lien-he"]') ||
+  anyMatch(INTERACTIVE, function (el) { return /(bao gia|yeu cau tu van|dang ky tu van|dat lich|tu van ngay|nhan bao gia|request quote|get quote|contact sales|lien he)/.test(interactiveText(el)); });
+var quoteSurfaceFound = !!document.querySelector('[id*="quote"],[class*="quote-modal"],[data-modal*="quote"],form[action*="/contact"],form[data-quote-form]');
+var priceDigitFound = anyMatch('[data-price],[data-product-price],.price,.product-price,.product__price,[itemprop="price"],.price-current,#ProductPrice,[data-role="price"]', digitText);
+var priceQuoteTextFound = anyMatch('[data-price],[data-product-price],.price,.product-price,.product__price,[itemprop="price"],.price-current,#ProductPrice,[data-role="price"]', function (el) {
+  return /(lien he|bao gia|thoa thuan|theo hop dong|contact|quote|free|mien phi)/.test(norm(el.textContent || ''));
+});
+var allZeroPrice = !!(product && product.variants.length > 0 && product.variants.every(function (v) { return !(v.price > 0); }));
+var commerceMode = (!addToCartFound && quoteCtaFound && (!form || allZeroPrice || priceQuoteTextFound || !buyNowFound))
+  ? 'b2b-quote'
+  : (addToCartFound && quoteCtaFound ? 'hybrid' : 'retail');
+
+if (commerceMode === 'b2b-quote') {
+  mark('quote-cta', quoteCtaFound, true);
+  mark('quote-surface', quoteSurfaceFound, false);
+  mark('price', priceDigitFound || priceQuoteTextFound, true);
+} else {
+  mark('add-to-cart', addToCartFound, true);
+  mark('buy-now', buyNowFound, true);
+  mark('quantity', !!scope.querySelector('input[name="quantity"],[data-quantity-input],.quantity input,quantity-selector input,.quantity-selector input,input[name^="updates["],input[id^="quantity-"],input[type=number][name*="qty"],[data-role="quantity"]'), true);
+  mark('price', priceDigitFound, true);
+  if (quoteCtaFound) mark('quote-cta', true, false);
+}
+
 var onSale = !!(selectedVariant && selectedVariant.compareAt > selectedVariant.price);
 var compareFound = anyMatch('.compare-at-price,.price-compare,.product-price-compare,[data-compare-price],[data-compare-at-price],.price--compare,.was-price,[data-role="compare-at"],.price del,.price s,del.price', digitText);
 mark('compare-at', compareFound, onSale);
 
 var skuExpected = !!(product && product.variants.some(function (v) { return v.sku; }));
-var skuFound = anyMatch('[data-sku],.sku,.product-sku,#sku,[itemprop="sku"],[data-role="sku"]', function (el) { return norm(el.textContent || el.getAttribute('content') || '').length > 0; }) ||
-  /(^|\\s)(sku|ma san pham|ma sp|ma hang)\\s*:/.test(scopeText());
+var skuFound = anyMatch('[data-sku],[data-product-sku],.sku,.product-sku,#sku,[itemprop="sku"],[data-role="sku"]', function (el) { return norm(el.textContent || el.getAttribute('content') || '').length > 0; }) ||
+  /(^|\\s)(sku|ma san pham|ma sp|ma hang|ma goi|ma dich vu)\\s*:/.test(scopeText());
 mark('sku', skuFound, skuExpected);
 
 mark('availability',
-  !!scope.querySelector('[data-availability],.availability,.product-availability,.stock-status,.inventory,[itemprop="availability"],[data-role="availability"]') ||
-    /(tinh trang|con hang|het hang|in stock|out of stock|sold out)/.test(scopeText()),
+  !!scope.querySelector('[data-availability],[data-product-available],.availability,.product-availability,.stock-status,.inventory,[itemprop="availability"],[data-role="availability"]') ||
+    /(tinh trang|con hang|het hang|in stock|out of stock|sold out|san sang|nhan tu van|dang mo|hoat dong)/.test(scopeText()),
   true);
 mark('breadcrumb', !!document.querySelector('nav[aria-label*="readcrumb" i],.breadcrumb,.breadcrumbs,[class*="breadcrumb"],[itemtype*="BreadcrumbList"],[data-breadcrumb]'), true);
 
 var relatedFound = anyMatch('[class*="related"],[data-related],[id*="related"],[class*="recommend"],[data-section-type*="related"]', function (el) { return !!el.querySelector('a[href*="/products/"]'); });
 if (!relatedFound) {
   relatedFound = Array.prototype.some.call(document.querySelectorAll('h2,h3,h4,.section-title'), function (h) {
-    if (!/(san pham (lien quan|tuong tu|cung loai|khac)|related products|you may also like|co the ban (cung )?thich)/.test(norm(h.textContent || ''))) return false;
+    if (!/((san pham|he thong|giai phap|dich vu|du an|khoa hoc|goi dich vu|tuyen van chuyen) (lien quan|tuong tu|cung loai|khac|de xuat)|related products|you may also like|co the ban (cung )?thich)/.test(norm(h.textContent || ''))) return false;
     var block = h.closest('section') || h.parentElement;
     return !!(block && block.querySelector('a[href*="/products/"]'));
   });
 }
 mark('related', relatedFound, true);
+
+var ctaGridOrphan = null;
+try {
+  var ctaWraps = scope.querySelectorAll('[class*="cta"], [class*="actions"], [class*="buttons"]');
+  for (var ci = 0; ci < ctaWraps.length; ci++) {
+    var wrap = ctaWraps[ci];
+    var wcs = getComputedStyle(wrap);
+    if (wcs.display !== 'grid') continue;
+    var cols = (wcs.gridTemplateColumns || '').trim().split(/\\s+/).filter(Boolean);
+    if (cols.length < 2) continue;
+    var wr = wrap.getBoundingClientRect();
+    if (wr.width < 240) continue;
+    var visKids = Array.prototype.filter.call(wrap.children, function (c) {
+      var cr = c.getBoundingClientRect();
+      return cr.width > 0 && cr.height > 0 && getComputedStyle(c).display !== 'none';
+    });
+    if (visKids.length === 1 && visKids[0].matches('button, a, input[type=submit]')) {
+      var br = visKids[0].getBoundingClientRect();
+      if (br.width < wr.width * 0.65) {
+        ctaGridOrphan = { selector: wrap.tagName.toLowerCase() + (wrap.className ? '.' + String(wrap.className).trim().split(/\\s+/)[0] : ''), buttonWidthPx: Math.round(br.width), containerWidthPx: Math.round(wr.width) };
+        break;
+      }
+    }
+  }
+} catch (e) {}
 
 var SIZE_GUIDE_RE = /(size[ -]?(guide|chart)|sizeguide|bang (size|kich (thuoc|co))|huong dan (chon )?(size|kich|co)|bang quy doi)/;
 var sizeGuideFound = anyMatch(INTERACTIVE + ',summary,[data-size-guide],[data-role*="size-guide"],[aria-controls]', function (el) {
@@ -141,7 +191,7 @@ if (options) {
 } else {
   mark('variant-selector', !!scope.querySelector('select:not([name="id"]):not([name="quantity"]),select[name="id"],input[type=radio],[data-option-name],[data-option-position]'), false);
 }
-return { ok: true, isPdp: true, productKnown: !!product, present: present, missing: missing, hasSizeOption: hasSizeOption, variantSelectorMissingFor: variantSelectorMissingFor };
+return { ok: true, isPdp: true, productKnown: !!product, present: present, missing: missing, hasSizeOption: hasSizeOption, variantSelectorMissingFor: variantSelectorMissingFor, commerceMode: commerceMode, ctaGridOrphan: ctaGridOrphan };
 })()`;
 }
 
@@ -168,10 +218,19 @@ export async function runPdpContract(deps: ProbeDeps): Promise<ProbeResult<PdpCo
     message: `Product page is missing the ${MISSING_LABEL[key] ?? key}`,
     measured: key === 'variant-selector' ? { options: page.variantSelectorMissingFor } : undefined,
   }));
+  if (page.ctaGridOrphan) {
+    findings.push({
+      ruleId: 'pdp-cta-grid-orphan',
+      severity: 'warning',
+      selector: page.ctaGridOrphan.selector,
+      message: `PDP CTA grid ${page.ctaGridOrphan.selector} renders a single half-width button (${page.ctaGridOrphan.buttonWidthPx}px / ${page.ctaGridOrphan.containerWidthPx}px) in a multi-column grid`,
+      measured: page.ctaGridOrphan,
+    });
+  }
   return {
     measured: true,
     passed: !findings.some((f) => f.severity === 'critical'),
     findings,
-    data: { missing: page.missing, present: page.present, hasSizeOption: page.hasSizeOption },
+    data: { missing: page.missing, present: page.present, hasSizeOption: page.hasSizeOption, ...(page.commerceMode ? { commerceMode: page.commerceMode } : {}) },
   };
 }

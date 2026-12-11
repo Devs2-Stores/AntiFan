@@ -1,10 +1,10 @@
 # Orchestration lane
 
-> **Lưu ý (đã gỡ):** Các tool MCP `terminal.*` đã bị gỡ ở commit `69bdfe95`; thay bằng `orca orchestration worker-start|send|worker-stop` và `orca terminal close`.
+> **Terminal & worker:** app AntiFan sở hữu terminal: tạo pane worker bằng `terminal.create`, ghi prompt/followup bằng `LJ dispatch --job <dir> --worker <terminalId>` (hoặc `LJ send`), đọc trạng thái bằng `worker-status.mjs`, đóng đúng pane của Leader bằng `node scripts/leader/close-worker.mjs <terminalId>`.
 
 REQUIRED before dispatching more than one worker at a time, before deciding a
 worker is stalled, and before writing a multi-job plan. This file ports the
-durable parts of Orca's `orchestration` guide and AK's `orchestrate` skill onto
+durable parts of AK's `orchestrate` skill onto
 the `LJ` tooling that actually exists in this repo. Read `dispatch.md`,
 `ledger-and-rounds.md` and `leader-discipline.md` first; this file does not
 repeat them.
@@ -16,7 +16,7 @@ list is not available here.
 
 ## 1. Dispatch lane: start, then stop watching
 
-Orca's rule is "start the whole stage from one command, then end your turn".
+The rule is: "start the whole stage from one command, then end your turn".
 AntiFan equivalent:
 
 1. Plan the stage offline: one job per worker, disjoint `--files`, `--after`
@@ -31,7 +31,7 @@ AntiFan equivalent:
 4. A second waiter replaces the first. Two live waiters double-count wakes and
    race `answer`; kill the old one in the same breath.
 
-Do not translate Orca's "up to ~4 in parallel" into a fixed number: the cap is
+Do not turn "up to ~4 in parallel" into a fixed number: the cap is
 `LEADER_MAX_LIVE_WORKERS` (default 4, `--allow-busy-host` overrides) plus the
 real gates `dispatch` already applies (RAM, disk, IDE-suffix route, credential
 block, OVERLAP, deps). Those gates are the admission evidence; a worker that
@@ -39,7 +39,7 @@ would only wait is not a worker.
 
 ## 2. Evidence levels: liveness, activity, progress, acceptance
 
-Orca `worker-show observation.agentWait` and AK `observation.md` both refuse to
+`worker-status.mjs` and AK `observation.md` both refuse to
 infer state from silence. Same three levels here, in this order:
 
 | Level | Question | Evidence in AntiFan | Never conclude |
@@ -68,7 +68,7 @@ Rules that follow:
   retry belongs to the abandoned round; reconcile by `round` number before
   accepting it.
 
-## 3. Worker task shaping (Orca task spec, AntiFan clothes)
+## 3. Worker task shaping
 
 Every work prompt, via `fill-task` + the template, must name exactly:
 
@@ -153,7 +153,7 @@ Exit codes are the ladder's vocabulary: 3 wait timeout, 5 needs input, 6 worker
 dead, 7 undelivered, 8 OVERLAP, 9 stalled, 10 mid-round question, 11
 ESCALATION, 12 CAPACITY. Never `--force` a refusal; the reason names the fix.
 
-## 8. What not to copy from Orca or AK
+## 8. What not to copy from AK
 
 - **No server, daemon, broker or dashboard.** `LJ` files under the job dir are
   the state. Adding a coordination service is out of scope for this skill.

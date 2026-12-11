@@ -46,10 +46,14 @@ const BLOCKED_FILE_PATTERNS = [
   /^\.env(\..+)?$/i,
   /^\.git(\/|\\|$)/i,
   /^\.antifan(\/|\\|$)/i,
-  /\.(key|pem|pfx|p12|pkcs12|secret|sqlite|db)$/i,
+  /\.(key|pem|pfx|p12|pkcs12|secret|sqlite|db|log|bak)$/i,
   /^(id_rsa|id_ed25519|id_dsa).*$/i,
   /^\.npmrc$/i,
   /^\.dockercfg$/i,
+  /^\.haravan-cli_local\.json$/i,
+  /^\.sapo-cli_local\.json$/i,
+  /^config\.ya?ml$/i,
+  /^(session|password)-vault\.json$/i,
 ];
 
 /**

@@ -603,13 +603,18 @@ try {
   var variantId = null;
   var pickFromProducts = function (products) {
     if (!Array.isArray(products)) return null;
+    var fallback = null;
     for (var p = 0; p < products.length; p++) {
       var variants = products[p] && Array.isArray(products[p].variants) ? products[p].variants : [];
       for (var v = 0; v < variants.length; v++) {
-        if (variants[v] && variants[v].id != null && variants[v].available !== false) return variants[v].id;
+        var vr = variants[v];
+        if (!vr || vr.id == null || vr.available === false) continue;
+        // Prefer priced retail variants (> 0) over 0-price B2B quote-only products.
+        if (Number(vr.price) > 0) return vr.id;
+        if (fallback == null) fallback = vr.id;
       }
     }
-    return null;
+    return fallback;
   };
   try {
     var res = await f('/products.json?limit=20', { credentials: 'same-origin', headers: { Accept: 'application/json' }, cache: 'no-store' });

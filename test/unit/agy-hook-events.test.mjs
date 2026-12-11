@@ -474,7 +474,7 @@ describe("agy-activity reader & classifier", () => {
       "working",
     );
 
-    // PreToolUse without PostToolUse -> waiting_tool, even after a very long silence (Orca rule)
+    // PreToolUse without PostToolUse -> waiting_tool, even after a very long silence
     const longToolObj = {
       schema: AGY_ACTIVITY_SCHEMA,
       state: "tool",
@@ -529,8 +529,8 @@ describe("install-agy-hooks installer (isolated fake config dir)", () => {
         PostToolUse: [{ matcher: "call_mcp_tool", hooks: [{ type: "command", command: "bun old.mjs", timeout: 5 }] }],
         Stop: [{ type: "command", command: "bun old.mjs", timeout: 10 }],
       },
-      "orca-status": {
-        PreInvocation: [{ type: "command", command: "C:/fake/orca-pre.cmd", timeout: 10 }],
+      "team-status": {
+        PreInvocation: [{ type: "command", command: "C:/fake/team-pre.cmd", timeout: 10 }],
       },
     };
     const hooksJsonPath = path.join(fakeConfigDir, "hooks.json");
@@ -555,7 +555,7 @@ describe("install-agy-hooks installer (isolated fake config dir)", () => {
     const updatedJson = JSON.parse(fs.readFileSync(hooksJsonPath, "utf8"));
     // Sibling blocks preserved verbatim
     assert.deepEqual(updatedJson["superpowers-bootstrap"], existingHooksJson["superpowers-bootstrap"]);
-    assert.deepEqual(updatedJson["orca-status"], existingHooksJson["orca-status"]);
+    assert.deepEqual(updatedJson["team-status"], existingHooksJson["team-status"]);
 
     // antifan-leader-guard block matches expected 5 events with wildcard PostToolUse
     const block = updatedJson[AGY_HOOKS_BLOCK_KEY];

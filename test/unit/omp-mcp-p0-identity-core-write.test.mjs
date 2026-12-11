@@ -19,7 +19,7 @@ const { openCore } = require(path.join(ROOT, 'packages', 'super-core', 'dist', '
 function loadProxyInIsolatedChild(scriptBody, envOverrides) {
   const env = {};
   for (const [k, v] of Object.entries(process.env)) {
-    if (k.startsWith('ANTIFAN_') || k.startsWith('ORCA_') || k === 'SUPER_CORE_DB') continue;
+    if (k.startsWith('ANTIFAN_') || k.startsWith('AGENT_') || k === 'SUPER_CORE_DB') continue;
     env[k] = v;
   }
   Object.assign(env, envOverrides);
@@ -95,25 +95,25 @@ test('resolveSessionGrant defaults to read in enforce mode, eval in warn mode, a
   assert.equal(proxy.resolveSessionGrant({ ANTIFAN_P0_IDENTITY_MODE: 'enforce' }, ['node', 'mcp', '--grant=write']), 'write');
 });
 
-test('readDeclaredIdentityFromEnv reads project/shop/orca actor without ANTIFAN_ATTACHMENT_SECRET and sends them in pairing & startSession', async () => {
+test('readDeclaredIdentityFromEnv reads project/shop/agent actor without ANTIFAN_ATTACHMENT_SECRET and sends them in pairing & startSession', async () => {
   const proxy = require(PROXY);
   const declared = proxy.readDeclaredIdentityFromEnv({
     ANTIFAN_PROJECT_ID: 'project-11111111-1111-4111-8111-111111111111',
     ANTIFAN_WORKSPACE_ID: 'workspace-11111111-1111-4111-8111-111111111111',
     ANTIFAN_SHOP_ID: 'sapo:lux-shoes.mysapo.net',
     ANTIFAN_ENVIRONMENT: 'staging',
-    ORCA_AGENT_SESSION_ID: 'orca_session_id:abc',
-    ORCA_TASK_ID: 'task_xyz',
-    ORCA_DISPATCH_ID: 'ctx_999',
+    ANTIFAN_ACTOR_ID: 'agent_session_id:abc',
+    ANTIFAN_TASK_ID: 'task_xyz',
+    ANTIFAN_DISPATCH_ID: 'ctx_999',
   });
   assert.equal(declared.declaredProjectId, 'project-11111111-1111-4111-8111-111111111111');
   assert.equal(declared.declaredWorkspaceId, 'workspace-11111111-1111-4111-8111-111111111111');
   assert.equal(declared.declaredShopId, 'sapo:lux-shoes.mysapo.net');
   assert.equal(declared.declaredEnvironment, 'staging');
-  assert.equal(declared.actor.actorId, 'orca_session_id:abc');
+  assert.equal(declared.actor.actorId, 'agent_session_id:abc');
   assert.equal(declared.actor.taskId, 'task_xyz');
   assert.equal(declared.actor.dispatchId, 'ctx_999');
-  assert.equal(declared.actor.role, 'orca-agent');
+  assert.equal(declared.actor.role, 'external-mcp');
   assert.equal(declared.actor.originTerminalSessionId, null);
 
   // Wire verification against a stub bridge (pairing + startSession without ANTIFAN_ATTACHMENT_SECRET)
@@ -215,8 +215,8 @@ test('readDeclaredIdentityFromEnv reads project/shop/orca actor without ANTIFAN_
         ANTIFAN_WORKSPACE_ID: 'workspace-11111111-1111-4111-8111-111111111111',
         ANTIFAN_SHOP_ID: 'sapo:lux-shoes.mysapo.net',
         ANTIFAN_ENVIRONMENT: 'staging',
-        ORCA_AGENT_SESSION_ID: 'orca_session_id:wire',
-        ORCA_TASK_ID: 'task_wire',
+        ANTIFAN_ACTOR_ID: 'agent_session_id:wire',
+        ANTIFAN_TASK_ID: 'task_wire',
       },
     );
     assert.equal(res.code, 0, res.stderr + res.stdout);
@@ -225,7 +225,7 @@ test('readDeclaredIdentityFromEnv reads project/shop/orca actor without ANTIFAN_
     assert.equal(exchangeReq.payload.requestedGrant, 'read');
     assert.equal(exchangeReq.payload.declaredProjectId, 'project-11111111-1111-4111-8111-111111111111');
     assert.equal(exchangeReq.payload.declaredShopId, 'sapo:lux-shoes.mysapo.net');
-    assert.equal(exchangeReq.payload.actor?.actorId, 'orca_session_id:wire');
+    assert.equal(exchangeReq.payload.actor?.actorId, 'agent_session_id:wire');
     assert.equal(exchangeReq.payload.actor?.taskId, 'task_wire');
 
     const startReq = captured.find((c) => c.wsMethod === 'antifan.cli.startSession');
@@ -233,7 +233,7 @@ test('readDeclaredIdentityFromEnv reads project/shop/orca actor without ANTIFAN_
     assert.equal(startReq.params.grant, 'read');
     assert.equal(startReq.params.declaredProjectId, 'project-11111111-1111-4111-8111-111111111111');
     assert.equal(startReq.params.declaredShopId, 'sapo:lux-shoes.mysapo.net');
-    assert.equal(startReq.params.actor?.actorId, 'orca_session_id:wire');
+    assert.equal(startReq.params.actor?.actorId, 'agent_session_id:wire');
   } finally {
     try { wss.close(); } catch {}
     try { srv.close(); } catch {}
@@ -266,7 +266,7 @@ test('core.* write runs in-process when AntiFan is offline, enforces grant >= wr
         ANTIFAN_P0_IDENTITY_MODE: 'enforce',
         ANTIFAN_PROJECT_ID: 'project-11111111-1111-4111-8111-111111111111',
         ANTIFAN_SHOP_ID: 'non-shop:antifan',
-        ORCA_AGENT_SESSION_ID: 'orca_session_id:core-deny',
+        ANTIFAN_ACTOR_ID: 'agent_session_id:core-deny',
       },
     );
     assert.equal(enforceDenied.code, 0, enforceDenied.stderr);
@@ -303,7 +303,7 @@ test('core.* write runs in-process when AntiFan is offline, enforces grant >= wr
         ANTIFAN_CORE_INLINE: '1',
         ANTIFAN_P0_IDENTITY_MODE: 'warn',
         ANTIFAN_PROJECT_ID: 'project-11111111-1111-4111-8111-111111111111',
-        ORCA_AGENT_SESSION_ID: 'orca_session_id:core-warn',
+        ANTIFAN_ACTOR_ID: 'agent_session_id:core-warn',
       },
     );
     assert.equal(warnPass.code, 0, warnPass.stderr);
@@ -325,8 +325,8 @@ test('core.* write runs in-process when AntiFan is offline, enforces grant >= wr
         ANTIFAN_PROJECT_ID: 'project-11111111-1111-4111-8111-111111111111',
         ANTIFAN_SHOP_ID: 'non-shop:antifan',
         ANTIFAN_ENVIRONMENT: 'dev',
-        ORCA_AGENT_SESSION_ID: 'orca_session_id:core-write',
-        ORCA_TASK_ID: 'task_core',
+        ANTIFAN_ACTOR_ID: 'agent_session_id:core-write',
+        ANTIFAN_TASK_ID: 'task_core',
       },
     );
     assert.equal(enforceWrite.code, 0, enforceWrite.stderr);
@@ -336,7 +336,7 @@ test('core.* write runs in-process when AntiFan is offline, enforces grant >= wr
     assert.equal(events.length, 3);
     assert.equal(events[0].outcome, 'denied');
     assert.equal(events[0].errorCode, 'POLICY_DENIED');
-    assert.equal(events[0].actor.actorId, 'orca_session_id:core-deny');
+    assert.equal(events[0].actor.actorId, 'agent_session_id:core-deny');
 
     assert.equal(events[1].outcome, 'would-deny');
     assert.equal(events[1].wouldDeny, true);
@@ -368,12 +368,12 @@ test('core.* write runs in-process when AntiFan is offline, enforces grant >= wr
         ANTIFAN_P0_IDENTITY_MODE: 'enforce',
         ANTIFAN_SESSION_GRANT: 'write',
         ANTIFAN_PROJECT_ID: 'project-11111111-1111-4111-8111-111111111111',
-        ORCA_AGENT_SESSION_ID: 'orca_session_id:core-batch',
+        ANTIFAN_ACTOR_ID: 'agent_session_id:core-batch',
       },
     );
     assert.equal(concurrentWrites.code, 0, concurrentWrites.stderr);
     assert.match(concurrentWrites.stdout, /BATCH_OK/);
-    const afterBatch = readCoreAuditLines(dataRoot).filter((e) => e.actor?.actorId === 'orca_session_id:core-batch');
+    const afterBatch = readCoreAuditLines(dataRoot).filter((e) => e.actor?.actorId === 'agent_session_id:core-batch');
     assert.equal(afterBatch.length, 3);
     assert.ok(afterBatch.every((e) => e.outcome === 'completed'));
   } finally {

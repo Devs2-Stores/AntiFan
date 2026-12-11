@@ -274,7 +274,7 @@ const sec = (ms, now) => (typeof ms === "number" ? Math.max(0, Math.round((now -
 
 /**
  * Where each verdict comes from, one row per source actually read. A state without a row here was not observed:
- * `unknown`/`unverifiable` never become `running` by silence alone (Orca worker-show observation.agentWait, AK
+ * `unknown`/`unverifiable` never become `running` by silence alone (worker-show observation.agentWait, AK
  * observation.md), so the caller can see the difference between "quiet" and "nothing was read".
  */
 export function ompEvidence(runsDir, terminal, run, { file, effective, live } = {}, now = Date.now()) {

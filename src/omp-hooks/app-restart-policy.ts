@@ -889,18 +889,6 @@ function extractAntifanRelativePath(normPath: string): { isAbsolute: boolean; re
     if (!rest) return null;
     const segments = rest.split("/");
     if (segments.length === 0 || segments.some((s) => s === "" || s === "." || s === "..")) return null;
-    for (let k = 2; k < segments.length; k += 1) {
-      if (
-        segments[k - 2]!.toLowerCase() === "orca" &&
-        segments[k - 1]!.toLowerCase() === "workspaces" &&
-        ANTIFAN_DIR_SEGMENT_RE.test(segments[k]!) &&
-        k + 1 < segments.length &&
-        SAFE_PATH_SEGMENT_RE.test(segments[k + 1]!)
-      ) {
-        if (segments.slice(0, k - 2).some((s) => TEMP_DIR_SEGMENT_RE.test(s))) return null;
-        return { isAbsolute: true, relSegments: segments.slice(k + 2) };
-      }
-    }
     for (let k = 0; k < segments.length; k += 1) {
       if (ANTIFAN_DIR_SEGMENT_RE.test(segments[k]!)) {
         if (segments.slice(0, k).some((s) => TEMP_DIR_SEGMENT_RE.test(s))) return null;

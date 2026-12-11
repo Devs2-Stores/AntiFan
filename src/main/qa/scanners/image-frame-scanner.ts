@@ -22,7 +22,7 @@
  */
 import { PLATFORM_PREVIEW_CHROME } from '../platform-preview-chrome';
 
-export const IMAGE_FRAME_RULE_IDS = ['image-crop', 'image-low-res', 'image-distorted'] as const;
+export const IMAGE_FRAME_RULE_IDS = ['image-crop', 'image-low-res', 'image-distorted', 'image-lcp-lazy', 'image-unsized'] as const;
 
 export type ImageFrameRuleId = (typeof IMAGE_FRAME_RULE_IDS)[number];
 
@@ -39,6 +39,9 @@ export interface ImageFrameFinding {
 export interface ImageFrameStats {
   imagesChecked: number;
   imagesPending: number;
+  unloadedLazyImagesCount?: number;
+  pendingBelowFoldCount?: number;
+  pendingRatio?: number;
   durationMs: number;
   truncated: boolean;
   truncatedReasons: string[];
@@ -62,6 +65,12 @@ export interface ImageFrameScanOptions {
    * that just opened starts its lazy images only now). 0 or absent: measure at once, synchronously.
    */
   awaitImagesMs?: number;
+  /**
+   * When true, flip native `loading="lazy"` images (and data-src lazy stubs) to eager and wait
+   * up to `awaitImagesMs` (default 3500ms) for them to decode before grading, preventing false
+   * passes on unloaded below-the-fold imagery.
+   */
+  warmLazy?: boolean;
 }
 
 export const IMAGE_FRAME_LIMITS = Object.freeze({
@@ -88,14 +97,32 @@ export class ImageFrameScanner {
     const opts = JSON.stringify({ scopeSelector });
     const limits = JSON.stringify(IMAGE_FRAME_LIMITS);
     const allRules = JSON.stringify(IMAGE_FRAME_RULE_IDS);
-    const awaitMs = typeof options.awaitImagesMs === 'number' && Number.isFinite(options.awaitImagesMs) ? Math.max(0, Math.min(5000, Math.round(options.awaitImagesMs))) : 0;
+    const warmLazy = options.warmLazy === true;
+    const awaitMs = typeof options.awaitImagesMs === 'number' && Number.isFinite(options.awaitImagesMs)
+      ? Math.max(0, Math.min(5000, Math.round(options.awaitImagesMs)))
+      : (warmLazy ? 3500 : 0);
     const scan = ImageFrameScanner.scanExpression(opts, limits, allRules);
-    if (awaitMs === 0) return scan;
+    if (awaitMs === 0 && !warmLazy) return scan;
     return `(async () => {
   let root = document.body;
   try { if (${JSON.stringify(scopeSelector)}) root = document.querySelector(${JSON.stringify(scopeSelector)}); } catch (e) { root = null; }
-  const loading = root ? Array.prototype.filter.call(root.querySelectorAll('img'), (img) => !img.complete) : [];
-  if (loading.length) await Promise.race([Promise.all(loading.map((img) => img.decode().catch(() => undefined))), new Promise((resolve) => setTimeout(resolve, ${awaitMs}))]);
+  const imgs = root ? Array.from(root.querySelectorAll('img')) : [];
+  if (${JSON.stringify(warmLazy)}) {
+    for (const img of imgs) {
+      try {
+        if (img.loading === 'lazy' || img.getAttribute('loading') === 'lazy') {
+          img.loading = 'eager';
+          img.setAttribute('loading', 'eager');
+        }
+        if ((!img.currentSrc || img.naturalWidth === 0 || img.src.startsWith('data:')) && img.getAttribute('data-src')) {
+          const ds = img.getAttribute('data-src');
+          if (ds && !ds.startsWith('data:')) img.setAttribute('src', ds);
+        }
+      } catch (e) {}
+    }
+  }
+  const loading = imgs.filter((img) => !img.complete || img.naturalWidth === 0);
+  if (loading.length && ${awaitMs} > 0) await Promise.race([Promise.all(loading.map((img) => (typeof img.decode === 'function' ? img.decode() : Promise.resolve()).catch(() => undefined))), new Promise((resolve) => setTimeout(resolve, ${awaitMs}))]);
   return ${scan};
 })()`;
   }
@@ -112,7 +139,7 @@ export class ImageFrameScanner {
   const findings = [];
   const counts = {};
   const truncatedReasons = [];
-  const stats = { imagesChecked: 0, imagesPending: 0 };
+  const stats = { imagesChecked: 0, imagesPending: 0, unloadedLazyImagesCount: 0, pendingBelowFoldCount: 0, pendingRatio: 0 };
   const merged = new Map();
   function selectorOf(el) {
     if (!el || el.nodeType !== 1) return '';
@@ -208,20 +235,53 @@ export class ImageFrameScanner {
       if (r.width < L.minBoxPx || r.height < L.minBoxPx) continue;
       const nw = img.naturalWidth;
       const nh = img.naturalHeight;
-      if (!img.complete || !(nw > 0) || !(nh > 0)) { stats.imagesPending++; continue; }
+      const isLazyAttr = img.loading === 'lazy' || img.getAttribute('loading') === 'lazy' || Boolean(img.getAttribute('data-src') || img.getAttribute('data-lazy-src'));
+      if (!img.complete || !(nw > 0) || !(nh > 0)) {
+        stats.imagesPending++;
+        if (isLazyAttr) stats.unloadedLazyImagesCount++;
+        if (r.top >= vh) stats.pendingBelowFoldCount++;
+        continue;
+      }
       const src = String(img.currentSrc || img.src || '');
       if (/\\.svg(?:[?#]|$)/i.test(src) || src.startsWith('data:image/svg')) continue;
-      if (lazyPlaceholder(img, src, nw, nh)) { stats.imagesPending++; continue; }
+      if (lazyPlaceholder(img, src, nw, nh)) {
+        stats.imagesPending++;
+        stats.unloadedLazyImagesCount++;
+        if (r.top >= vh) stats.pendingBelowFoldCount++;
+        continue;
+      }
       stats.imagesChecked++;
       const cs = getComputedStyle(img);
       const sel = selectorOf(img);
+      // image-lcp-lazy: large above-the-fold hero/LCP image marked loading="lazy" hurts LCP.
+      if ((img.loading === 'lazy' || img.getAttribute('loading') === 'lazy') && r.top >= 0 && r.top < vh * 0.85 && r.width * r.height >= 40000) {
+        push({
+          ruleId: 'image-lcp-lazy',
+          severity: 'warning',
+          selector: sel,
+          details: 'Above-the-fold image ' + sel + ' (' + Math.round(r.width) + 'x' + Math.round(r.height) + 'px) uses loading="lazy", delaying LCP',
+          rect: rectOf(r),
+          measured: { width: Math.round(r.width), height: Math.round(r.height), topPx: Math.round(r.top) },
+        }, 'lcp-lazy|' + sel);
+      }
+      // image-unsized: large content image on live HTTP pages missing explicit width/height and aspect-ratio (CLS risk).
+      if (/^https?:/i.test(location.protocol || '') && !img.hasAttribute('width') && !img.hasAttribute('height') && (!cs.aspectRatio || cs.aspectRatio === 'auto') && r.width >= 240 && r.height >= 160 && cs.position !== 'absolute' && cs.position !== 'fixed') {
+        push({
+          ruleId: 'image-unsized',
+          severity: 'warning',
+          selector: sel,
+          details: 'Image ' + sel + ' (' + Math.round(r.width) + 'x' + Math.round(r.height) + 'px) omits HTML width/height attributes and CSS aspect-ratio (CLS risk)',
+          rect: rectOf(r),
+          measured: { width: Math.round(r.width), height: Math.round(r.height), naturalWidth: nw, naturalHeight: nh },
+        }, 'unsized|' + sel);
+      }
       const cw = r.width - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0) - (parseFloat(cs.borderLeftWidth) || 0) - (parseFloat(cs.borderRightWidth) || 0);
       const ch = r.height - (parseFloat(cs.paddingTop) || 0) - (parseFloat(cs.paddingBottom) || 0) - (parseFloat(cs.borderTopWidth) || 0) - (parseFloat(cs.borderBottomWidth) || 0);
       if (cs.objectFit === 'fill') {
         if (cw >= L.minBoxPx && ch >= L.minBoxPx) {
           const natRatio = nw / nh;
           const boxRatio = cw / ch;
-          const skew = Math.abs(boxRatio / natRatio - 1);
+          const skew = Math.max(boxRatio / natRatio, natRatio / boxRatio) - 1;
           if (skew > L.maxAspectDistortion) {
             const pct = Math.round(skew * 1000) / 10;
             push({
@@ -282,6 +342,8 @@ export class ImageFrameScanner {
       }
     } catch (e) {}
   }
+  const totalConsidered = stats.imagesChecked + stats.imagesPending;
+  stats.pendingRatio = totalConsidered > 0 ? Math.round((stats.imagesPending / totalConsidered) * 1000) / 1000 : 0;
   if (unsizedResponsive > 0) truncatedReasons.push('image-low-res: ' + unsizedResponsive + ' responsive image(s) not graded because the file size of currentSrc could not be read');
   return {
     measured: true,

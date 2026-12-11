@@ -8,7 +8,8 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 
 import { PERSONAL_OWNER_DIR_ENV } from '../../shared/control-plane-contracts';
-import { enforceProtectedDirectoryDacl, resolveCurrentUserSid } from '../security/windows-acl';
+
+export type DirectoryAclHardener = (dataRoot: string) => void | Promise<void>;
 
 /**
  * The Chromium default-session cache budgets the main process launches with
@@ -50,6 +51,11 @@ export function validateDataRootPath(inputPath: string): string {
 
 export class StorageLocations {
   private static cachedDefaultDataRoot: string | null = null;
+  private static directoryAclHardener: DirectoryAclHardener | null = null;
+
+  public static setDirectoryAclHardener(hardener: DirectoryAclHardener | null): void {
+    this.directoryAclHardener = hardener;
+  }
 
   /**
    * Resolves the canonical live default data root without consulting
@@ -174,9 +180,10 @@ export class StorageLocations {
   }
 
   /**
-   * Initializes all required storage directories and applies Windows NTFS DACL security.
+   * Initializes all required storage directories and invokes any registered
+   * directory ACL hardener asynchronously so directory setup never stalls.
    */
-  public static ensureDirectories(customRoot?: string): void {
+  public static ensureDirectories(customRoot?: string, options?: { hardenDir?: DirectoryAclHardener }): void {
     const dirs = [
       this.getDataRoot(customRoot),
       this.getProfileDir(customRoot),
@@ -198,18 +205,11 @@ export class StorageLocations {
       }
     }
 
-    // On Windows, harden the root data directory with user-only DACL. The
-    // icacls/powershell spawns run asynchronously so directory setup never
-    // stalls the main thread; enforcement failures stay non-fatal.
-    if (process.platform === 'win32') {
-      void (async () => {
-        try {
-          const sid = await resolveCurrentUserSid();
-          await enforceProtectedDirectoryDacl(this.getDataRoot(customRoot), sid);
-        } catch {
-          // Fallback for non-elevated or mocked test environments
-        }
-      })();
+    const hardener = options?.hardenDir ?? this.directoryAclHardener;
+    if (hardener) {
+      void Promise.resolve(hardener(this.getDataRoot(customRoot))).catch(() => {
+        // Fallback for non-elevated or mocked test environments
+      });
     }
   }
 }

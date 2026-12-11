@@ -1080,15 +1080,15 @@ function snippetOf(text: string, from: number, to: number): string {
  * and `C:/Users/x/AppData/Roaming/npm/HRV theme push` run the CLI, while a folder named after it
  * (`cd ".../S2 Corporate/Haravan" && rg ...`) is a statement of its own.
  */
-const ORCA_BOT_THEME_SUFFIX_RE = /^\s+(?:Devs2|F1GENZ)(?![A-Za-z0-9_])/;
-const ORCA_BOT_DEV_PREFIX_RE = /(?:^|[^A-Za-z0-9_])Dev\s+$/;
+const AGENT_NAME_THEME_SUFFIX_RE = /^\s+(?:Devs2|F1GENZ)(?![A-Za-z0-9_])/;
+const AGENT_NAME_DEV_PREFIX_RE = /(?:^|[^A-Za-z0-9_])Dev\s+$/;
 
 function themeMentionSnippet(text: string): string | null {
   const themeAt: number[] = [];
   for (const match of text.matchAll(THEME_WORD_RE)) {
     const at = (match.index ?? 0) + match[0].length - "theme".length;
-    // Orca bot display names (`Theme Devs2`, `Theme F1GENZ`) are proper nouns, not the `theme` subcommand.
-    if (text.slice(at, at + 5) === "Theme" && ORCA_BOT_THEME_SUFFIX_RE.test(text.slice(at + 5))) continue;
+    // Agent display names (`Theme Devs2`, `Theme F1GENZ`) are proper nouns, not the `theme` subcommand.
+    if (text.slice(at, at + 5) === "Theme" && AGENT_NAME_THEME_SUFFIX_RE.test(text.slice(at + 5))) continue;
     themeAt.push(at);
   }
   if (themeAt.length === 0) return null;
@@ -1096,8 +1096,8 @@ function themeMentionSnippet(text: string): string | null {
     const word = match[1] ?? "";
     const end = (match.index ?? 0) + match[0].length;
     const start = end - word.length;
-    // Orca bot display name `Dev Shopify` is a proper noun, not the `shopify` CLI.
-    if (word === "Shopify" && ORCA_BOT_DEV_PREFIX_RE.test(text.slice(0, start))) continue;
+    // Agent display name `Dev Shopify` is a proper noun, not the `shopify` CLI.
+    if (word === "Shopify" && AGENT_NAME_DEV_PREFIX_RE.test(text.slice(0, start))) continue;
     const before = match[0].length > word.length ? match[0].charAt(0) : "";
     const next = themeAt.find((at) => at >= end);
     if (next === undefined) continue;
@@ -1749,41 +1749,8 @@ const GH_SUBCOMMANDS: Record<string, readonly string[]> = {
   pr: ["create", "comment", "edit", "view", "list"],
 };
 const GH_FLAGS: readonly string[] = ["repo", "title", "body", "body-file", "label", "assignee", "milestone", "json", "limit", "state", "search"];
-/** `orca` subcommands that only store/send prose or dispatch metadata (never shell-exec like `terminal write` or `automations create --precheck`). */
-const ORCA_BOT_ITEM_ACTIONS: readonly string[] = ["add", "comment", "set", "done", "cancel", "link", "list", "show"];
-const ORCA_ORCH_ACTIONS: readonly string[] = ["send", "reply", "worker-start"];
-const ORCA_FLAGS: readonly string[] = [
-  "help", "json", "pairing-code", "environment", "id", "expected-version",
-  "title", "description", "description-file", "done-means", "done-means-file",
-  "status", "note", "note-file", "reason", "reason-file", "comment", "comment-file",
-  "ask", "option", "recommended", "multi", "file", "text", "text-file", "link",
-  "for", "chat", "all", "cursor", "bot", "choice", "card-file", "react", "leave-thread",
-  "to", "item", "on", "on-client", "run", "from", "subject", "body", "body-file",
-  "type", "priority", "thread-id", "payload", "task-id", "dispatch-id",
-  "dispatch-capability", "retry-request", "outcome", "files-modified", "report-path",
-  "phase", "interrupt", "full", "task", "spec", "spec-file", "keep-open", "task-title",
-  "deps", "parent", "worktree", "name", "repo", "base-branch", "display-name",
-  "setup", "agent", "model", "effort", "terminal", "retry-of", "timeout-ms",
-];
-/** Boolean flags in `ORCA_FLAGS` (take no following value token); every other flag in `ORCA_FLAGS` takes one value. */
-const ORCA_BOOL_FLAGS: Record<string, true> = {
-  help: true,
-  json: true,
-  all: true,
-  multi: true,
-  "leave-thread": true,
-  interrupt: true,
-  full: true,
-  "keep-open": true,
-};
-/** Bare `orca` / `orca.exe` or a literal Windows absolute path ending in `orca.exe` with matched quotes (or unquoted) and safe path characters only (no globs, `%VAR%`, `$`, backticks, or metacharacters). */
-const ORCA_PATH_UNQUOTED = String.raw`(?:[A-Za-z]:[\\/](?:[A-Za-z0-9._-]+[\\/])*)?orca(?:\.exe)?`;
-const ORCA_PATH_QUOTED = String.raw`(?:[A-Za-z]:[\\/](?:[A-Za-z0-9._-](?:[A-Za-z0-9._ -]*[A-Za-z0-9._-])?[\\/])*)?orca(?:\.exe)?`;
-const ORCA_HEAD_RE = new RegExp(`^(?:${ORCA_PATH_UNQUOTED}|"${ORCA_PATH_QUOTED}"|'${ORCA_PATH_QUOTED}')$`, "i");
 /** Environment words that may lead a data-only segment: none of them loads a config, a pager or a program. */
 const DATA_ENV_WORD_RE = /^(?:NO_COLOR|FORCE_COLOR|LC_ALL|LANG|TZ|CI)=/;
-/** Emergency override variables permitted solely as inline prefixes before `orca orchestration send`. */
-const ORCA_SEND_FORCE_ENV_RE = /^(?:ORCA_SEND_FORCE|ORCA_SEND_FORCE_REASON)=/;
 /** The only redirections a data-only segment may carry. */
 const DATA_REDIRECTS: Record<string, true> = { "2>/dev/null": true, "2>&1": true, ">/dev/null": true };
 /**
@@ -1921,40 +1888,6 @@ function ghArgsOk(args: QuotedToken[]): boolean {
   return true;
 }
 
-/** `orca bot item <action>`, `orca bot reply`, and `orca orchestration send|reply|worker-start` with allow-listed long flags only. */
-function orcaArgsOk(args: QuotedToken[]): boolean {
-  const a0 = args[0]?.text ?? "";
-  const a1 = args[1]?.text ?? "";
-  let start = -1;
-  if (a0 === "bot" && a1 === "item" && ORCA_BOT_ITEM_ACTIONS.includes(args[2]?.text ?? "")) {
-    start = 3;
-  } else if (a0 === "bot" && a1 === "reply") {
-    start = 2;
-  } else if (a0 === "orchestration" && ORCA_ORCH_ACTIONS.includes(a1)) {
-    start = 2;
-  }
-  if (start < 0) return false;
-  const rest = args.slice(start);
-  for (let i = 0; i < rest.length; i += 1) {
-    const raw = rest[i]?.text ?? "";
-    const word = foldAll(raw);
-    if (!word.startsWith("-")) continue;
-    if (!word.startsWith("--")) return false;
-    const eq = word.indexOf("=");
-    const flag = eq >= 0 ? word.slice(2, eq) : word.slice(2);
-    if (!ORCA_FLAGS.includes(flag)) return false;
-    if (ORCA_BOOL_FLAGS[flag] === true) {
-      if (eq >= 0) return false;
-      continue;
-    }
-    if (eq < 0) {
-      if (i + 1 >= rest.length) return false;
-      i += 1;
-    }
-  }
-  return true;
-}
-
 /**
  * Where the arguments of a data-only segment start (just after its command word) and the canonical
  * command name, or null when the segment is not data-only: the command word (after leading
@@ -1973,27 +1906,13 @@ function dataOnlySegmentInfo(segment: string): { from: number; commandName: stri
   }
   let first = 0;
   while (first < tokens.length && DATA_ENV_WORD_RE.test(tokens[first]?.text ?? "")) first += 1;
-  const forceEnvStart = first;
-  while (first < tokens.length && ORCA_SEND_FORCE_ENV_RE.test(tokens[first]?.text ?? "")) first += 1;
-  const hasOrcaForceEnv = first > forceEnvStart;
   const head = tokens[first];
   if (head === undefined) return null;
   const named = /^([A-Za-z]+)(?:\.exe)?$/i.exec(head.text);
   const name = named?.[1]?.toLowerCase() ?? "";
   const args = tokens.slice(first + 1).filter((token) => DATA_REDIRECTS[token.text] !== true);
-  if (hasOrcaForceEnv) {
-    const forceToken = tokens[forceEnvStart];
-    const isOrcaSend =
-      forceToken !== undefined &&
-      (name === "orca" || ORCA_HEAD_RE.test(head.text)) &&
-      (args[0]?.text ?? "") === "orchestration" &&
-      (args[1]?.text ?? "") === "send" &&
-      orcaArgsOk(args);
-    return isOrcaSend ? { from: forceToken.start, commandName: "orca" } : null;
-  }
   const from = head.start + head.text.length;
   if (name === "gh") return ghArgsOk(args) ? { from, commandName: "gh" } : null;
-  if (name === "orca" || ORCA_HEAD_RE.test(head.text)) return orcaArgsOk(args) ? { from, commandName: "orca" } : null;
   if (!hasProgram(DATA_PROGRAMS, name)) return null;
   return dataProgramArgsOk(DATA_PROGRAMS[name] as DataProgram, args) ? { from, commandName: name } : null;
 }
@@ -2826,11 +2745,11 @@ export function sapoBoundVerdict(
 // ---------------------------------------------------------------------------------------------
 // Solo Dev Local + 3 live-data safety belts (owner policy 2026-12-05)
 //
-// Every OMP/Orca/AGY session may run `hrv|haravan|sapo|shopify` freely - sign-in, fetch, pull, info,
+// Every OMP/AGY session may run `hrv|haravan|sapo|shopify` freely - sign-in, fetch, pull, info,
 // list, push, dev, chained or piped, after a `cd` - with no terminal registry, no probe and no
 // per-command question. Only an actual theme-CLI command segment is read (the first word of a shell
 // segment, or the payload of `bash -c` / `cmd /c` / `powershell -Command`); a CLI name inside the
-// arguments, a string or a here-document of `orca`, `echo`, `gh`, `python`, `node` is text, not a command.
+// arguments, a string or a here-document of `echo`, `gh`, `python`, `node` is text, not a command.
 // Three belts remain, and they are the only thing this section refuses:
 //   1. `hrv|haravan theme push` carries `--nodelete`.
 //   2. A push that is not narrowed away from `config/settings_data.json` (no `--only`, or an `--only`

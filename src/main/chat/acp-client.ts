@@ -2,7 +2,7 @@
  * Minimal ACP (Agent Client Protocol) client for AntiFan.
  *
  * Wire format: JSON-RPC 2.0 over the agent's stdio, one JSON object per line — the framing
- * Orca's `acp-json-rpc-peer` uses. `initialize` negotiates protocol version 1 and declares
+ * an ACP JSON-RPC peer uses. `initialize` negotiates protocol version 1 and declares
  * that this client offers no filesystem or terminal capabilities, so an agent never routes a
  * tool through a surface AntiFan does not implement.
  *

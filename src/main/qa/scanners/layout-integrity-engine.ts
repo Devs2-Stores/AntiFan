@@ -232,6 +232,7 @@ const LAYOUT_INTEGRITY_SCAN = String.raw`(() => {
     const anims = typeof document.getAnimations === 'function' ? document.getAnimations() : [];
     for (let i = 0; i < anims.length; i++) {
       const a = anims[i];
+      if (a.timeline && typeof document.timeline !== 'undefined' && a.timeline !== document.timeline) continue;
       if (a.playState === 'running' && a.effect && a.effect.target && animatesGeometry(a)) {
         animTargets.add(a.effect.target);
         let finite = typeof CSSTransition !== 'undefined' && a instanceof CSSTransition;
@@ -831,10 +832,16 @@ const LAYOUT_INTEGRITY_SCAN = String.raw`(() => {
           axis = 'vertical';
         }
         if (gap === null || gap < 0.5 || gap >= T_MIN_GAP) continue;
+        // Exempt intentional 1-2px hairline bento/CSS-grid borders formed by grid background + tiny gap.
+        if (gap <= 2.5 && (ps.display === 'grid' || ps.display === 'inline-grid') && alphaOfColor(ps.backgroundColor) >= 0.05) continue;
         if (mediaPair) {
           const textBox = elA.matches(MEDIA_BOX) ? elB : elA;
-          if (alphaOfColor(cs(textBox).backgroundColor) >= 0.1 || !firstTextRect(textBox, false)) continue;
-          if ((parseFloat(cs(textBox).paddingTop) || 0) + (parseFloat(cs(textBox).paddingLeft) || 0) >= T_MIN_GAP) continue;
+          const tcs = cs(textBox);
+          if (alphaOfColor(tcs.backgroundColor) >= 0.1 || !firstTextRect(textBox, false)) continue;
+          const axisPad = axis === 'horizontal'
+            ? (elA.matches(MEDIA_BOX) ? (parseFloat(tcs.paddingLeft) || 0) : (parseFloat(tcs.paddingRight) || 0))
+            : (elA.matches(MEDIA_BOX) ? (parseFloat(tcs.paddingTop) || 0) : (parseFloat(tcs.paddingBottom) || 0));
+          if (axisPad >= T_MIN_GAP) continue;
         }
         measured++;
         const selA = getSelector(elA);
@@ -1012,6 +1019,17 @@ const LAYOUT_INTEGRITY_SCAN = String.raw`(() => {
         if (rr.right <= 0 || rr.left >= vw || ref.left - rr.left <= T_DRIFT) continue;
         const p = runs[i].p;
         if (p.closest(SHELL) && !p.closest(PLATFORM_PREVIEW_CHROME) && !fixedLayerOf(p)) ref = null;
+      }
+      // Also check header/banner logo (<img>/<svg>/<a>) so an image-only logo at the left edge
+      // still marks the shell as wider than an inner content wrapper.
+      if (ref) {
+        const shellLogos = document.querySelectorAll('header img, header svg, [role="banner"] img, [role="banner"] svg');
+        for (let i = 0; i < shellLogos.length && ref; i++) {
+          const logo = shellLogos[i];
+          if (logo.closest(PLATFORM_PREVIEW_CHROME) || fixedLayerOf(logo) || !painted(logo)) continue;
+          const lr = logo.getBoundingClientRect();
+          if (lr.width >= 20 && lr.height >= 16 && lr.right > 0 && lr.left < vw && ref.left - lr.left > T_DRIFT) ref = null;
+        }
       }
     }
     if (ref && ref.left >= DRIFT_MIN_INSET) {
@@ -1806,7 +1824,8 @@ const LAYOUT_INTEGRITY_SCAN = String.raw`(() => {
           if (overlaysInside(A.el, B.el, A.rect, B.rect) || overlaysInside(B.el, A.el, B.rect, A.rect) || isCollapsedCurtain(A.el, B.el) || isCollapsedCurtain(B.el, A.el)) continue;
           if (Boolean(A.el.closest(CAROUSEL_SLIDE)) !== Boolean(B.el.closest(CAROUSEL_SLIDE))) continue;
           const hit = stackedShare(A, B);
-          if (!hit || hit.best < 0.25 || imagePending(A.el, B.el)) continue;
+          const minStackedShare = A.layer && A.layer.matches('header, [role="banner"]') ? 0.10 : 0.25;
+          if (!hit || hit.best < minStackedShare || imagePending(A.el, B.el)) continue;
           stackedReported.add(B.el);
           push({ kind: 'overlap', ruleId: 'same-layer-controls-stacked', severity: 'critical', selector: getSelector(B.el), relatedSelector: getSelector(A.el), details: 'Controls stacked in ' + getSelector(A.layer) + ': ' + getSelector(B.el) + ' covers ' + Math.round(hit.best * 100) + '% of ' + getSelector(A.el), rect: toRect(hit.rect) });
         }
@@ -1994,7 +2013,7 @@ const LAYOUT_INTEGRITY_SCAN = String.raw`(() => {
       let v = bottomInfo.get(layer);
       if (v === undefined) {
         const r = layer.getBoundingClientRect();
-        v = r.bottom > vh * 0.75 && r.top < vh && (r.bottom - r.top) <= vh * 0.4 && (r.right - r.left) >= vw * 0.5 && !transitionsBetween(layer, null, SHOW_HIDE);
+        v = r.bottom > vh * 0.75 && r.top < vh && (r.bottom - r.top) <= vh * 0.4 && (r.right - r.left) >= vw * 0.5 && !inTransit(layer) && alphaOf(layer) >= 0.9;
         bottomInfo.set(layer, v);
       }
       return v;

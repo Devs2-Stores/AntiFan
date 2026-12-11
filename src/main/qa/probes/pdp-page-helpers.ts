@@ -98,6 +98,7 @@ async function loadProduct(hint) {
       try { var parsed = JSON.parse(el.textContent); raw = Array.isArray(parsed) ? parsed[0] : parsed; } catch (e) {}
     }
   }
+  if (!raw && window.themeConfig && window.themeConfig.product && window.themeConfig.product.data) raw = window.themeConfig.product.data;
   if (!raw && window.meta && window.meta.product) raw = window.meta.product;
   if (!raw && window.product) raw = window.product;
   return normalizeProduct(raw);
@@ -238,7 +239,7 @@ function galleryCandidate(img, laidOut) {
   return r.width >= 150 && r.height >= 150;
 }
 function productGalleryRoot() {
-  var anchor = document.querySelector('form[action*="/cart/add"]') || document.querySelector('select[name="id"], input[name="id"], [name="variantId"]');
+  var anchor = document.querySelector('form[action*="/cart/add"]') || document.querySelector('select[name="id"], input[name="id"], [name="variantId"], product-template, [data-product-template], [data-product-gallery]');
   var el = anchor ? anchor.parentElement : null;
   // Share icons and badges sit next to the variant picker; the gallery is the first
   // gallery-sized image met on the way up. Without layout (jsdom) any image counts.
@@ -300,10 +301,10 @@ function readUrlVariant() {
   try { return new URLSearchParams(location.search).get('variant'); } catch (e) { return null; }
 }
 function readFormVariantId() {
-  var el = document.querySelector('form[action*="/cart/add"] [name="id"], [name="id"]');
+  var el = document.querySelector('form[action*="/cart/add"] [name="id"], [name="id"], [data-variant-id]');
   if (!el) return null;
   if (el.tagName === 'SELECT') return el.value || null;
   if (el.type === 'radio') { var c = document.querySelector('input[name="id"]:checked'); return c ? c.value : null; }
-  return el.value || null;
+  return el.value || el.getAttribute('data-variant-id') || null;
 }
 `;

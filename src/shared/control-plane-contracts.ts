@@ -173,7 +173,7 @@ export interface ProjectRecord {
   state: 'open' | 'closed';
   createdAt: number;
   updatedAt: number;
-  /** True only for the owner-only personal project ("For Me"); excluded from Orca sync and agent control. */
+  /** True only for the owner-only personal project ("For Me"); excluded from agent control. */
   personalOwnerOnly?: boolean;
   /** Project-level appearance shared by the picker and the Terminal Manager; absent when never set. */
   color?: string;
@@ -691,7 +691,7 @@ export interface ExecutionAttachmentRecord {
   shopId?: string;
   /** Environment of `shopId`; absent means the shop is unclassified and treated as `production`. */
   environment?: ShopEnvironment;
-  /** Who drives the session (Orca session/task/dispatch, OMP, Leader worker). Audit only. */
+  /** Who drives the session (OMP, Leader worker). Audit only. */
   actor?: McpAuditEvent['actor'];
 }
 

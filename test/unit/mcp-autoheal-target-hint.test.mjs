@@ -137,9 +137,9 @@ function startBridge(record, { exchange, exchangeDelayMs = 0, pairedProjectId = 
 function proxyEnv(port, extra) {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
-    // ORCA_* would make the child look like an Orca-launched session, which pairs eagerly at
+    // ANTIFAN_ACTOR_* would make the child look like an agent-launched session, which pairs eagerly at
     // startup with no caller hint and so never exercises invoke()'s own hinted heal.
-    if (key.startsWith('ANTIFAN_') || key.startsWith('ORCA_')) delete env[key];
+    if (key.startsWith('ANTIFAN_') || key.startsWith('AGENT_')) delete env[key];
   }
   env.ANTIFAN_DATA_ROOT = ISOLATED_DATA_ROOT;
   env.ANTIFAN_CONFIG_DIR = path.join(ISOLATED_DATA_ROOT, 'config');

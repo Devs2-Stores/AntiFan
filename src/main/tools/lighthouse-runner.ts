@@ -155,6 +155,14 @@ export interface LighthouseSummary {
   requestCount: number;
   totalByteWeight: number | null;
   matchingRequests?: { pattern: string; count: number; sample: string[] };
+  lcpElement?: { selector?: string; snippet?: string } | null;
+  clsCulprits?: Array<{ selector?: string; score?: number }>;
+  diagnostics?: {
+    unusedJsBytes?: number;
+    unusedCssBytes?: number;
+    renderBlockingMs?: number;
+  };
+  failedA11yAudits?: Array<{ id: string; title?: string; itemCount?: number }>;
   runWarnings: string[];
 }
 
@@ -167,7 +175,20 @@ const METRIC_AUDITS: Record<string, string> = {
   ttiMs: 'interactive',
 };
 
-interface LighthouseAudit { numericValue?: number; details?: { items?: Array<{ url?: string }> } }
+interface LighthouseAudit {
+  score?: number | null;
+  title?: string;
+  numericValue?: number;
+  details?: {
+    overallSavingsBytes?: number;
+    overallSavingsMs?: number;
+    items?: Array<{
+      url?: string;
+      score?: number;
+      node?: { selector?: string; snippet?: string };
+    }>;
+  };
+}
 interface LighthouseReport {
   lighthouseVersion?: string;
   requestedUrl?: string;
@@ -175,7 +196,7 @@ interface LighthouseReport {
   finalDisplayedUrl?: string;
   fetchTime?: string;
   configSettings?: { formFactor?: string };
-  categories?: Record<string, { score?: number | null } | undefined>;
+  categories?: Record<string, { score?: number | null; auditRefs?: Array<{ id?: string; weight?: number }> } | undefined>;
   audits?: Record<string, LighthouseAudit | undefined>;
   environment?: { benchmarkIndex?: number; hostUserAgent?: string; networkUserAgent?: string };
   runWarnings?: unknown[];
@@ -197,6 +218,33 @@ export function summarizeLighthouseReport(raw: unknown, expectRequestContains?: 
   }
   const items: Array<{ url?: string }> = lhr.audits['network-requests']?.details?.items ?? [];
   const bytes = lhr.audits['total-byte-weight']?.numericValue;
+  const lcpNode = lhr.audits['largest-contentful-paint-element']?.details?.items?.[0]?.node;
+  const lcpElement = lcpNode ? { selector: lcpNode.selector, snippet: lcpNode.snippet?.slice(0, 160) } : null;
+  const clsItems = lhr.audits['layout-shift-elements']?.details?.items ?? [];
+  const clsCulprits = clsItems
+    .slice(0, 5)
+    .map((item) => ({
+      selector: item.node?.selector,
+      score: typeof item.score === 'number' ? Math.round(item.score * 10000) / 10000 : undefined,
+    }))
+    .filter((c) => Boolean(c.selector));
+  const unusedJsBytes = lhr.audits['unused-javascript']?.details?.overallSavingsBytes;
+  const unusedCssBytes = lhr.audits['unused-css-rules']?.details?.overallSavingsBytes;
+  const renderBlockingMs = lhr.audits['render-blocking-resources']?.details?.overallSavingsMs;
+  const a11yRefs = lhr.categories.accessibility?.auditRefs ?? [];
+  const failedA11yAudits: Array<{ id: string; title?: string; itemCount?: number }> = [];
+  for (const ref of a11yRefs) {
+    if (!ref?.id) continue;
+    const audit = lhr.audits[ref.id];
+    if (audit && typeof audit.score === 'number' && audit.score < 1) {
+      failedA11yAudits.push({
+        id: ref.id,
+        title: audit.title,
+        itemCount: Array.isArray(audit.details?.items) ? audit.details!.items!.length : undefined,
+      });
+      if (failedA11yAudits.length >= 12) break;
+    }
+  }
   const summary: LighthouseSummary = {
     lighthouseVersion: String(lhr.lighthouseVersion ?? ''),
     requestedUrl: redactUrl(String(lhr.requestedUrl ?? '')),
@@ -212,6 +260,18 @@ export function summarizeLighthouseReport(raw: unknown, expectRequestContains?: 
     },
     requestCount: items.length,
     totalByteWeight: typeof bytes === 'number' ? Math.round(bytes) : null,
+    ...(lcpElement ? { lcpElement } : {}),
+    ...(clsCulprits.length > 0 ? { clsCulprits } : {}),
+    ...(unusedJsBytes !== undefined || unusedCssBytes !== undefined || renderBlockingMs !== undefined
+      ? {
+          diagnostics: {
+            ...(typeof unusedJsBytes === 'number' ? { unusedJsBytes: Math.round(unusedJsBytes) } : {}),
+            ...(typeof unusedCssBytes === 'number' ? { unusedCssBytes: Math.round(unusedCssBytes) } : {}),
+            ...(typeof renderBlockingMs === 'number' ? { renderBlockingMs: Math.round(renderBlockingMs) } : {}),
+          },
+        }
+      : {}),
+    ...(failedA11yAudits.length > 0 ? { failedA11yAudits } : {}),
     runWarnings: Array.isArray(lhr.runWarnings) ? lhr.runWarnings.slice(0, 10).map((w: unknown) => String(w).slice(0, 300)) : [],
   };
   if (expectRequestContains) {

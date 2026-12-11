@@ -58,10 +58,10 @@ export interface CaptureSettlePredicates {
   imagesDecoded?: (timeoutMs: number) => Promise<{ settled: boolean; brokenImages: string[] }>;
 
   /**
-   * Waits for visual layout / DOM quiet (e.g. double-rAF).
+   * Waits for visual layout / DOM quiet (e.g. double-rAF, or readyState + micro-tick when `quick: true`).
    * Returns true if DOM settled, false if timed out.
    */
-  domQuiet?: (timeoutMs: number) => Promise<boolean>;
+  domQuiet?: (timeoutMs: number, options?: { quick?: boolean }) => Promise<boolean>;
 }
 
 export interface CaptureSettleOptions {
@@ -74,6 +74,13 @@ export interface CaptureSettleOptions {
   ignoreSelectors?: string[];
   enableMediaFreeze?: boolean;
   enableStructuralRenderProbe?: boolean;
+  /**
+   * Fast-path settle for `mode: 'quick'` and background/unpresented tabs:
+   * skips rAF/setInterval quiet loops (throttled/paused by Chromium on hidden tabs),
+   * waits only for `document.readyState !== 'loading'` + one micro-tick, and runs
+   * bounded gates in parallel under `totalTimeoutMs`.
+   */
+  quick?: boolean;
 }
 
 export const DEFAULT_SETTLE_TIMEOUTS = {
@@ -134,53 +141,101 @@ export class CaptureSettleGate {
 
     const remainingTotal = () => Math.max(0, totalTimeout - (Date.now() - startTotal));
 
-    // 1. Network Idle Gate
-    if (typeof predicates.networkIdle === 'function') {
-      const budget = Math.min(networkTimeout, remainingTotal());
-      const t0 = Date.now();
-      gates.network = await withHardTimeout(
-        () => predicates.networkIdle!(budget),
-        budget,
-        false
-      );
-      timings.network = Date.now() - t0;
-    }
+    if (options.quick === true) {
+      // Quick-mode fast path: run all bounded gates concurrently under totalTimeout so a
+      // background/throttled tab can never stack sequential timeouts or stall past totalTimeout.
+      const quickTotalCap = Math.max(1, totalTimeout);
+      await withHardTimeout(async () => {
+        const tasks: Array<Promise<void>> = [];
+        if (typeof predicates.networkIdle === 'function') {
+          const budget = Math.min(networkTimeout, quickTotalCap);
+          tasks.push((async () => {
+            const t0 = Date.now();
+            gates.network = await withHardTimeout(() => predicates.networkIdle!(budget), budget, false);
+            timings.network = Date.now() - t0;
+          })());
+        }
+        if (typeof predicates.fontsReady === 'function') {
+          const budget = Math.min(fontsTimeout, quickTotalCap);
+          tasks.push((async () => {
+            const t0 = Date.now();
+            gates.fonts = await withHardTimeout(() => predicates.fontsReady!(budget), budget, false);
+            timings.fonts = Date.now() - t0;
+          })());
+        }
+        if (typeof predicates.imagesDecoded === 'function') {
+          const budget = Math.min(imagesTimeout, quickTotalCap);
+          tasks.push((async () => {
+            const t0 = Date.now();
+            const imgResult = await withHardTimeout(
+              () => predicates.imagesDecoded!(budget),
+              budget,
+              { settled: false, brokenImages: [] }
+            );
+            gates.images = Boolean(imgResult.settled);
+            brokenImages = Array.isArray(imgResult.brokenImages) ? [...imgResult.brokenImages] : [];
+            timings.images = Date.now() - t0;
+          })());
+        }
+        if (typeof predicates.domQuiet === 'function') {
+          const budget = Math.min(domTimeout, quickTotalCap);
+          tasks.push((async () => {
+            const t0 = Date.now();
+            gates.dom = await withHardTimeout(() => predicates.domQuiet!(budget, { quick: true }), budget, false);
+            timings.dom = Date.now() - t0;
+          })());
+        }
+        await Promise.all(tasks);
+      }, quickTotalCap, undefined);
+    } else {
+      // 1. Network Idle Gate
+      if (typeof predicates.networkIdle === 'function') {
+        const budget = Math.min(networkTimeout, remainingTotal());
+        const t0 = Date.now();
+        gates.network = await withHardTimeout(
+          () => predicates.networkIdle!(budget),
+          budget,
+          false
+        );
+        timings.network = Date.now() - t0;
+      }
 
-    // 2. Fonts Ready Gate
-    if (typeof predicates.fontsReady === 'function') {
-      const budget = Math.min(fontsTimeout, remainingTotal());
-      const t0 = Date.now();
-      gates.fonts = await withHardTimeout(
-        () => predicates.fontsReady!(budget),
-        budget,
-        false
-      );
-      timings.fonts = Date.now() - t0;
-    }
+      // 2. Fonts Ready Gate
+      if (typeof predicates.fontsReady === 'function') {
+        const budget = Math.min(fontsTimeout, remainingTotal());
+        const t0 = Date.now();
+        gates.fonts = await withHardTimeout(
+          () => predicates.fontsReady!(budget),
+          budget,
+          false
+        );
+        timings.fonts = Date.now() - t0;
+      }
 
-    // 3. Images Decoded & Broken Image Detection Gate
-    if (typeof predicates.imagesDecoded === 'function') {
-      const budget = Math.min(imagesTimeout, remainingTotal());
-      const t0 = Date.now();
-      const imgResult = await withHardTimeout(
-        () => predicates.imagesDecoded!(budget),
-        budget,
-        { settled: false, brokenImages: [] }
-      );
-      gates.images = Boolean(imgResult.settled);
-      brokenImages = Array.isArray(imgResult.brokenImages) ? [...imgResult.brokenImages] : [];
-      timings.images = Date.now() - t0;
-    }
-    // 4. DOM Quiet Gate
-    if (typeof predicates.domQuiet === 'function') {
-      const budget = Math.min(domTimeout, remainingTotal());
-      const t0 = Date.now();
-      gates.dom = await withHardTimeout(
-        () => predicates.domQuiet!(budget),
-        budget,
-        false
-      );
-      timings.dom = Date.now() - t0;
+      // 3. Images Decoded & Broken Image Detection Gate
+      if (typeof predicates.imagesDecoded === 'function') {
+        const budget = Math.min(imagesTimeout, remainingTotal());
+        const t0 = Date.now();
+        const imgResult = await withHardTimeout(
+          () => predicates.imagesDecoded!(budget),
+          budget,
+          { settled: false, brokenImages: [] }
+        );
+        gates.images = Boolean(imgResult.settled);
+        brokenImages = Array.isArray(imgResult.brokenImages) ? [...imgResult.brokenImages] : [];
+        timings.images = Date.now() - t0;
+      }
+      // 4. DOM Quiet Gate
+      if (typeof predicates.domQuiet === 'function') {
+        const budget = Math.min(domTimeout, remainingTotal());
+        const t0 = Date.now();
+        gates.dom = await withHardTimeout(
+          () => predicates.domQuiet!(budget),
+          budget,
+          false
+        );
+        timings.dom = Date.now() - t0;
+      }
     }
 
     timings.total = Date.now() - startTotal;
@@ -249,6 +304,8 @@ export function buildImageDecodeScript(
 export interface DomQuietOptions {
   scopeSelector?: string;
   ignoreSelectors?: string[];
+  /** Skip rAF/setInterval quiet loops (used by `mode: 'quick'` to avoid background-tab rAF throttling). */
+  quick?: boolean;
 }
 
 /**
@@ -261,6 +318,8 @@ export interface DomQuietOptions {
 export const DEFAULT_DOM_QUIET_IGNORE: readonly string[] = Object.freeze([
   '[role="timer"]', '[data-countdown]', '[data-timer]', '.timer', '.countdown',
   '[data-live-visitor]', '.live-views', '.marquee',
+  '.grecaptcha-badge', 'iframe[src*="recaptcha"]', 'iframe[src*="google.com/recaptcha"]',
+  '[data-counter]', '[data-qa-volatile]',
 ]);
 
 /** Defaults plus the caller's per-call selectors, de-duplicated, in the order the page script applies them. */
@@ -272,7 +331,53 @@ export function effectiveDomQuietIgnore(extra?: readonly string[]): string[] {
   return out;
 }
 
+/**
+ * Quick-mode DOM settle script that never calls `requestAnimationFrame` or `setInterval`
+ * (both of which Chromium suspends or throttles to >=1000ms on background/unpresented tabs).
+ * Resolves after one micro-tick once `document.readyState !== 'loading'`, bounded by `timeoutMs`.
+ */
+export function buildQuickDomQuietScript(timeoutMs: number): string {
+  const maxTimeout = Math.max(1, Math.min(timeoutMs, 1500));
+  return `(() => {
+    if (typeof document === 'undefined' || document.readyState !== 'loading') {
+      return Promise.resolve().then(() => true);
+    }
+    return new Promise((resolve) => {
+      let finished = false;
+      let timer = null;
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        try { document.removeEventListener('DOMContentLoaded', onReady); } catch {}
+        try { document.removeEventListener('readystatechange', onState); } catch {}
+      };
+      const finish = (ok) => {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        resolve(Boolean(ok));
+      };
+      const onReady = () => finish(true);
+      const onState = () => {
+        if (document.readyState !== 'loading') finish(true);
+      };
+      timer = setTimeout(() => finish(document.readyState !== 'loading'), ${maxTimeout});
+      try {
+        document.addEventListener('DOMContentLoaded', onReady, { once: true });
+        document.addEventListener('readystatechange', onState);
+      } catch {
+        finish(document.readyState !== 'loading');
+      }
+    });
+  })()`;
+}
+
 export function buildDomQuietScript(timeoutMs: number, options: DomQuietOptions = {}): string {
+  if (options.quick === true) {
+    return buildQuickDomQuietScript(timeoutMs);
+  }
   const maxTimeout = Math.max(1, timeoutMs);
   const quietWindowMs = Math.min(50, Math.max(10, Math.floor(maxTimeout / 3)));
   const combinedIgnore = effectiveDomQuietIgnore(options.ignoreSelectors);
@@ -321,6 +426,18 @@ export function buildDomQuietScript(timeoutMs: number, options: DomQuietOptions 
         : (typeof document !== 'undefined' ? document.documentElement : null);
 
       const ignoreList = ${ignoreListJson};
+      const ignoreCombined = ignoreList.join(', ');
+      let lastWitness = null;
+      const describeNode = (rawNode) => {
+        const el = rawNode && rawNode.nodeType === 1 ? rawNode : (rawNode && rawNode.parentElement ? rawNode.parentElement : null);
+        if (!el || !el.tagName) return 'unknown';
+        const tag = String(el.tagName).toLowerCase();
+        const id = el.id ? '#' + String(el.id).slice(0, 40) : '';
+        const cls = typeof el.className === 'string' && el.className.trim()
+          ? '.' + el.className.trim().split(/\\s+/).slice(0, 3).join('.').slice(0, 60)
+          : '';
+        return (tag + id + cls).slice(0, 120);
+      };
       const shouldIgnoreNode = (rawNode) => {
         const node = rawNode && rawNode.nodeType === 3 ? rawNode.parentElement : rawNode;
         if (!node || node.nodeType !== 1) return false;
@@ -331,6 +448,25 @@ export function buildDomQuietScript(timeoutMs: number, options: DomQuietOptions 
         }
         return false;
       };
+      const isIgnoredSubtree = (rawNode) => {
+        if (!rawNode) return true;
+        if (rawNode.nodeType === 3) return !(rawNode.nodeValue || '').trim() || shouldIgnoreNode(rawNode);
+        if (rawNode.nodeType === 8) return true;
+        if (rawNode.nodeType !== 1) return false;
+        if (shouldIgnoreNode(rawNode)) return true;
+        try {
+          // Platform widgets like Haravan/Google reCAPTCHA inject an anonymous <div>
+          // wrapper directly under document.body whose subtree is solely the ignored widget.
+          const hasIdentity = Boolean(rawNode.id || (typeof rawNode.className === 'string' && rawNode.className.trim()));
+          if (!hasIdentity && ignoreCombined && typeof rawNode.querySelector === 'function' && rawNode.querySelector(ignoreCombined)) {
+            const children = rawNode.children ? Array.from(rawNode.children) : [];
+            if (children.length > 0 && children.every((c) => isIgnoredSubtree(c))) {
+              return true;
+            }
+          }
+        } catch {}
+        return false;
+      };
 
       // Install MutationObserver first so there is zero blind window
       if (typeof MutationObserver === 'function' && targetScope) {
@@ -339,13 +475,28 @@ export function buildDomQuietScript(timeoutMs: number, options: DomQuietOptions 
             let hasRelevantMutation = false;
             for (let i = 0; i < mutations.length; i++) {
               const m = mutations[i];
-              if (!shouldIgnoreNode(m.target)) {
-                hasRelevantMutation = true;
-                break;
+              if (shouldIgnoreNode(m.target)) continue;
+              if (m.type === 'childList') {
+                const changed = [];
+                if (m.addedNodes) for (let j = 0; j < m.addedNodes.length; j++) changed.push(m.addedNodes[j]);
+                if (m.removedNodes) for (let j = 0; j < m.removedNodes.length; j++) changed.push(m.removedNodes[j]);
+                if (changed.length > 0 && changed.every((n) => isIgnoredSubtree(n))) {
+                  continue;
+                }
               }
+              hasRelevantMutation = true;
+              lastWitness = {
+                type: m.type,
+                target: describeNode(m.target),
+                attributeName: m.attributeName || null,
+                added: m.addedNodes && m.addedNodes.length > 0 ? describeNode(m.addedNodes[0]) : null,
+                ts: Date.now(),
+              };
+              break;
             }
             if (hasRelevantMutation) {
               lastMutation = Date.now();
+              try { window.__antifanLastDomQuietWitness = lastWitness; } catch {}
             }
           });
           observer.observe(targetScope, {
@@ -409,6 +560,7 @@ export interface BrowserSettlePredicatesOptions {
   scopeSelector?: string;
   ignoreSelectors?: string[];
   enableMediaFreeze?: boolean;
+  quick?: boolean;
 }
 
 export function createBrowserSettlePredicates(
@@ -475,11 +627,12 @@ export function createBrowserSettlePredicates(
         return { settled: false, brokenImages: [] };
       }
     },
-    domQuiet: async (timeoutMs: number): Promise<boolean> => {
+    domQuiet: async (timeoutMs: number, callOptions?: { quick?: boolean }): Promise<boolean> => {
       try {
         const script = buildDomQuietScript(timeoutMs, {
           scopeSelector: options.scopeSelector,
           ignoreSelectors: options.ignoreSelectors,
+          quick: callOptions?.quick ?? options.quick,
         });
         const res = await evalHost.evalJs(script, tabId, paneId);
         return res === true;
@@ -766,6 +919,9 @@ export function buildPreCaptureSampleExpr(options: { fullPage?: boolean } = {}):
       for (let i = 0; i < anims.length; i++) {
         const anim = anims[i];
         if (!anim || anim.playState !== 'running') continue;
+        // Scroll-driven animations (ScrollTimeline / ViewTimeline) stay in playState 'running'
+        // while parked at a static scroll position — they are not active time-based motion.
+        if (anim.timeline && typeof document.timeline !== 'undefined' && anim.timeline !== document.timeline) continue;
         const timing = anim.effect && typeof anim.effect.getComputedTiming === 'function' ? anim.effect.getComputedTiming() : null;
         const iterations = timing && typeof timing.iterations === 'number' ? timing.iterations : Infinity;
         if (Number.isFinite(iterations) && iterations > 0 && iterations <= 10) {

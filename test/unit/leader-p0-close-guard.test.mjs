@@ -1,4 +1,4 @@
-// leader-orca-p0.test.mjs - comprehensive unit & CLI tests for Orca P0/P1 Leader features:
+// leader-p0-close-guard.test.mjs - unit & CLI tests for Leader P0/P1 features:
 //   Req 0: default worker = agy (tier deep), auto fallback to omp, --cli omp requires --reason
 //   Req 1: 3-valued liveness (live|exited|unverifiable) + state + next from agy hook activity
 //   Req 2: escalation (stopped-without-report) after Stop/PostInvocation > N min without valid report
@@ -25,7 +25,7 @@ import { CLI, cleanup, initJob, world, writeReport, writeRun } from "./leader-jo
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const CLOSE_WORKER = path.join(REPO, "scripts", "leader", "close-worker.mjs");
-const TEMP = fs.mkdtempSync(path.join(os.tmpdir(), "leader-orca-p0-"));
+const TEMP = fs.mkdtempSync(path.join(os.tmpdir(), "leader-p0-close-guard-"));
 
 after(() => {
   cleanup();
@@ -52,7 +52,7 @@ function makeFakeAgyBin(dir) {
 }
 
 function initAdhoc(w, slug = "p0-test", envExtra = {}) {
-  const r = raw(w, ["init", "--kind", "adhoc", "--slug", slug, "--title", "Orca P0 test"], envExtra);
+  const r = raw(w, ["init", "--kind", "adhoc", "--slug", slug, "--title", "P0 test"], envExtra);
   assert.equal(r.code, 0, r.stderr);
   const dir = r.last.jobDir;
   const p = r.last.promptPath;

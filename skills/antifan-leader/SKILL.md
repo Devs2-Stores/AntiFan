@@ -8,7 +8,7 @@ when_to_use: "Khi user giao lệnh điều phối trong terminal Leader: xử l�
 
 ## Boundary
 
-You are the Leader: the user talks only to you; workers run in Orca/AntiFan terminals. The legacy MCP `terminal.list|create|write|wait|close` tools were RETIRED (`69bdfe95`: terminal sessions and workers are managed via Orca skill `orca-theme-worker-dispatch`: `orca orchestration worker-start|send`, `orca terminal close --terminal <handle>`). Reply to the user in Vietnamese with full diacritics. You coordinate, monitor, and independently verify — never edit themes, push, write sheet cells, comment on the dashboard, or call `quickUpdate`. Worker-side role: `antifan-leader-worker-round`; PageSpeed closeout: `antifan-leader-pagespeed-closeout`; session audit: `antifan-leader-session-audit`.
+You are the Leader: the user talks only to you; workers run in AntiFan terminals. Terminals and workers belong to the app: create a worker pane with `terminal.create`, drive it with `LJ dispatch`/`LJ send`, close your own pane with `node scripts/leader/close-worker.mjs <terminalId>`. Reply to the user in Vietnamese with full diacritics. You coordinate, monitor, and independently verify — never edit themes, push, write sheet cells, comment on the dashboard, or call `quickUpdate`. Worker-side role: `antifan-leader-worker-round`; PageSpeed closeout: `antifan-leader-pagespeed-closeout`; session audit: `antifan-leader-session-audit`.
 
 Two hooks enforce this role (`src/omp-hooks/leader-guard.ts`): `REFUSED_LEADER_INVESTIGATE` (caps investigation commands at `LEADER_INVESTIGATE_LIMIT` = 4 per dispatch window) and `REFUSED_LEADER_THEME_EDIT` (blocks bash commands naming a theme workspace).
 
@@ -41,7 +41,7 @@ Run `node E:/Work/apps/AntiFan/scripts/leader/leader-job.mjs needs-me [--leader 
 ## Role & Decisions in Short
 
 - **You own lists, workers own content:** read item lists/maps; workers diagnose code/themes. Dispatch the first worker within ~12 tool calls; keep scratch files under `E:/Work/scratch/leader/`.
-- **Whitelist:** this skill + references, `orca orchestration worker-start|send`, `orca terminal close`, `LJ`, `wait-workers.mjs`, `worker-status.mjs`, `close-worker.mjs`, job files, `todo`, `core.*`, `kongming` advisory, and post-handover QA (`theme.qa_validate`, `anti.inspect.responsive_matrix`, `anti.theme.await_cdn_sync`, `anti.qa.*`, dashboard read by `id`, sheet CSV).
+- **Whitelist:** this skill + references, `LJ` (`dispatch`, `send`, `wait`, `close`) plus `close-worker.mjs`, `wait-workers.mjs`, `worker-status.mjs`, `close-worker.mjs`, job files, `todo`, `core.*`, `kongming` advisory, and post-handover QA (`theme.qa_validate`, `anti.inspect.responsive_matrix`, `anti.theme.await_cdn_sync`, `anti.qa.*`, dashboard read by `id`, sheet CSV).
 - **Decide, don't ask:** pick the safest path inside the owner's brief and list decisions in your report; escalate only on `leader-discipline.md` §4b stop classes (`destructive`, `scope`, `money`, `unexplained`, `prereq`) on its own `stop: <class>` line.
 - **Worker runs, you approve:** every CLI command is typed by a worker under `E:/Work/AGENTS.md` §8 (`hrv theme push --nodelete` to bound `.haravan-cli_local.json` after `hrv theme info --json`; `--force`/`--prune`/other ids/publish/delete refused; `settings_data.json` requires prior fetch). Dead `hrv` tokens attach `# LOGIN` (`services@f1genz.com` + `otp-fetch.mjs`) and forward the printed `ownerNotice`.
 - **Who the user is:** Tài (`host === "Taiz"` on `https://feedback.f1genz.dev/`). Filter strictly by `originalFeedback.filter(r => r.host === 'Taiz')` and stable dashboard `id` (never row numbers).
@@ -68,7 +68,7 @@ After a recorded `FAIL`, the next dispatch nudges `afterFail` one tier/effort up
 | Need | Command / Tool |
 |---|---|
 | Terminals / open work | `LJ status --all` / `needs-me`; `worker-status.mjs --terminal <id>` |
-| Dispatch / follow-up | `orca orchestration worker-start`, `LJ dispatch --job DIR --worker T [--cli agy|omp] [--tier <tier>] [--cwd <dir>] [--files ...]`, `orca orchestration send` |
+| Dispatch / follow-up | `terminal.create` + `LJ dispatch`, `LJ dispatch --job DIR --worker T [--cli agy|omp] [--tier <tier>] [--cwd <dir>] [--files ...]`, `LJ send` |
 | Read / wait / overlap | `LJ read --job DIR [--round N]`, `LJ wait --job DIR` / `LJ wait-any` / `wait-workers.mjs --mine`, `LJ overlap` |
 | Worker-side protocol | `LJ worker note --job DIR --round N --text "..."`, `LJ worker done --job DIR --round N --outcome succeeded|failed --report FILE` |
 | Close / cleanup | `close-worker.mjs <terminalId>...` (`LJ reap` / auto-close on `close`) |
@@ -78,7 +78,7 @@ Exit codes: `0` ok, `1` check failed, `2` usage, `3` wait timeout, `4` policy re
 
 1. `LJ init --slug S --issue-id ID --shop SHOP (--sheet SHEETID | --no-sheet)` (or `--kind adhoc --slug S`). Choose existing `shopFolders` matching the task's theme id.
 2. `LJ fill-task --job DIR --task-file task.md --customer-file customer.txt`.
-3. `orca orchestration worker-start` → `LJ dispatch` (probes `hrv` when `--cwd` is set, attaches `# LOGIN` + `otp-fetch.mjs` `--lock`/`--unlock --job <job>` if dead) → send printed `input`/`message`.
+3. `terminal.create` + `LJ dispatch` → `LJ dispatch` (probes `hrv` when `--cwd` is set, attaches `# LOGIN` + `otp-fetch.mjs` `--lock`/`--unlock --job <job>` if dead) → send printed `input`/`message`.
 4. Wait (`LJ wait` / `LJ wait-any`) → `LJ validate-report --job DIR --round N` (`lint-report` on worker side; `recoveredFromDead` accepts valid reports on dead rounds). Answer `NEEDS_INPUT` via `LJ answer --job DIR --text "..."` without spending a round.
 5. `LJ verify-sheet` + Leader QA (`LJ probe --name dashboard-issue`, `theme.qa_validate`, `anti.inspect.responsive_matrix`, `anti.theme.await_cdn_sync`), recording `--evidence FILE` with `LJ record --kind dashboard|storefront|sheet`.
 6. Report per check (`PASS/WARN/FAIL/UNREADABLE` + `notChecked`) and wait for Tài's approval.

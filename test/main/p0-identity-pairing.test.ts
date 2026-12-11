@@ -313,7 +313,7 @@ describe('P0.1 ProjectShopBinding, pairing identity & external tab scope', () =>
         clientClass: 'mcp',
         requestedGrant: 'write',
         cwd: fx.rootA,
-        actor: { clientClass: 'mcp', actorId: 'orca_session_id:warn-worker', role: 'orca-agent' },
+        actor: { clientClass: 'mcp', actorId: 'agent_session_id:warn-worker', role: 'agent' },
       });
       assert.equal(warnRes.status, 200);
       assert.equal(warnRes.body.grant, 'write');
@@ -329,7 +329,7 @@ describe('P0.1 ProjectShopBinding, pairing identity & external tab scope', () =>
         clientClass: 'mcp',
         requestedGrant: 'write',
         cwd: fx.rootA,
-        actor: { clientClass: 'mcp', actorId: 'orca_session_id:enf-worker', role: 'orca-agent' },
+        actor: { clientClass: 'mcp', actorId: 'agent_session_id:enf-worker', role: 'agent' },
       });
       assert.equal(enfWriteRes.status, 403);
       assert.equal(enfWriteRes.body.error, 'PROJECT_IDENTITY_REQUIRED');
@@ -407,7 +407,7 @@ describe('P0.1 ProjectShopBinding, pairing identity & external tab scope', () =>
         actorId: 'orca_session_id:w5-actor',
         taskId: 'task_123',
         dispatchId: 'ctx_456',
-        role: 'orca-agent',
+        role: 'agent',
         ownerPid: process.pid,
         originTerminalSessionId: null,
       };
@@ -618,10 +618,10 @@ describe('P0.1 ProjectShopBinding, pairing identity & external tab scope', () =>
     }
   });
 
-  it('mints the project for an opted-in Orca worktree cwd and re-resolves the pairing onto it', async () => {
+  it('mints the project for an opted-in worktree cwd and re-resolves the pairing onto it', async () => {
     const fx = await createPairingHarness();
     try {
-      const worktree = path.join(tmpDir, 'orca-worktree');
+      const worktree = path.join(tmpDir, 'linked-worktree');
       fs.mkdirSync(worktree, { recursive: true });
       const capsules = new WorkspaceCapsuleManager({
         filePath: path.join(configDir, 'workspace-capsules.json'),

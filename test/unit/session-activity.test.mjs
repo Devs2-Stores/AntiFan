@@ -147,7 +147,7 @@ describe('SessionActivityTracker', () => {
 
     tracker.ingest('sh-1', 'Windows PowerShell\r\nCopyright (C) Microsoft Corporation. All rights reserved.');
     t.mock.timers.tick(100);
-    tracker.ingest('sh-1', 'PS C:\\Users\\Admin\\orca\\workspaces\\AntiFan> ');
+    tracker.ingest('sh-1', 'PS C:\\Users\\Admin\\work\\AntiFan> ');
     t.mock.timers.tick(100);
     tracker.ingest('sh-1', 'C:\\Work\\app> ');
     t.mock.timers.tick(100);

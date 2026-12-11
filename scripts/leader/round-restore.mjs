@@ -1,6 +1,6 @@
 // round-restore.mjs - restore files from a round's pre-round snapshot manifest (<job>/snapshots/r<N>/manifest.json).
 //
-// Contract (orca-kaizen CONTEXT.md):
+// Contract (kaizen CONTEXT.md):
 //   <job>/snapshots/r<N>/manifest.json = { round: N, takenAt, cwd, files: [{ path, existed, sha256|null, copy|null }] }
 //   - existed=true  -> verify snapshot copy sha256 against manifest, then copy back to path
 //   - existed=false -> delete the file the worker created

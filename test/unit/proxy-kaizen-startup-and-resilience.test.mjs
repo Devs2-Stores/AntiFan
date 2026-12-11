@@ -411,7 +411,7 @@ test('cold stdio JSON-RPC (newline-delimited): initialize, ping, lists, tools/li
     const listRes = await waitForId(6);
     assert.ok(Array.isArray(listRes.result.tools));
     const listBytes = Buffer.byteLength(JSON.stringify(listRes.result), 'utf8');
-    assert.ok(listBytes <= 90_000, `Expected Orca tools/list <= 90000B, got ${listBytes}`);
+    assert.ok(listBytes <= 90_000, `Expected tools/list <= 90000B, got ${listBytes}`);
 
     sendLine({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'anti.agent.file_upload', arguments: { refOrSelector: '#up' } } });
     const uploadMissing = await waitForId(7);

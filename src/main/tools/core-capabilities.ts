@@ -9,6 +9,7 @@
 // dist/ may not exist in every install. execute() fails closed with
 // CORE_UNAVAILABLE rather than fabricating an empty store.
 
+import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { CapabilityCatalogue } from './capability-catalogue';
@@ -81,10 +82,84 @@ export interface CoreStorePort {
   lastSummary(opts?: { projectRoot?: string }): unknown;
 }
 
+const SUPER_CORE_ENTRY_PARTS = ['packages', 'super-core', 'dist', 'index.js'] as const;
+
+export interface ResolveCoreRepoRootOptions {
+  startDir?: string;
+  cwd?: string;
+  compiledRoot?: string;
+  existsSync?: (p: string) => boolean;
+}
+
+/**
+ * Resolve the AntiFan repo root that holds packages/super-core/dist/index.js.
+ * Checks 4 levels up first (.compiled/src/main/tools -> repo root), falls back
+ * to 3 levels up (flat compiled or source layout), then walks up from startDir,
+ * ANTIFAN_COMPILED_ROOT, and cwd so out-of-tree compiled test runs still find
+ * packages/super-core.
+ */
+export function resolveSuperCoreRepoRoot(options: ResolveCoreRepoRootOptions = {}): string {
+  const startDir = path.resolve(options.startDir ?? __dirname);
+  const exists = options.existsSync ?? fs.existsSync;
+  const hasSuperCoreEntry = (root: string): boolean =>
+    exists(path.join(root, ...SUPER_CORE_ENTRY_PARTS));
+
+  const fourUp = path.resolve(startDir, '..', '..', '..', '..');
+  if (hasSuperCoreEntry(fourUp)) return fourUp;
+
+  const threeUp = path.resolve(startDir, '..', '..', '..');
+  if (hasSuperCoreEntry(threeUp)) return threeUp;
+
+  let dir = startDir;
+  for (let i = 0; i < 8; i++) {
+    if (hasSuperCoreEntry(dir)) return dir;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+
+  const compiledRoot = options.compiledRoot !== undefined ? options.compiledRoot : process.env.ANTIFAN_COMPILED_ROOT;
+  if (compiledRoot) {
+    let probe = path.resolve(compiledRoot);
+    for (let i = 0; i < 6; i++) {
+      if (hasSuperCoreEntry(probe)) return probe;
+      const parent = path.dirname(probe);
+      if (parent === probe) break;
+      probe = parent;
+    }
+  }
+
+  const cwd = options.cwd !== undefined ? options.cwd : process.cwd();
+  if (cwd) {
+    let probe = path.resolve(cwd);
+    for (let i = 0; i < 6; i++) {
+      if (hasSuperCoreEntry(probe)) return probe;
+      const parent = path.dirname(probe);
+      if (parent === probe) break;
+      probe = parent;
+    }
+  }
+
+  return fourUp;
+}
+
+export function resolveSuperCorePaths(options: ResolveCoreRepoRootOptions & { superCoreDb?: string } = {}): {
+  repoRoot: string;
+  entryPath: string;
+  dbPath: string;
+} {
+  const repoRoot = resolveSuperCoreRepoRoot(options);
+  const entryPath = path.join(repoRoot, ...SUPER_CORE_ENTRY_PARTS);
+  const envDb = options.superCoreDb !== undefined ? options.superCoreDb : process.env.SUPER_CORE_DB;
+  const dbPath = envDb || path.join(repoRoot, '.super-core', 'core.db');
+  return { repoRoot, entryPath, dbPath };
+}
+
 // Lazy adapter: resolves packages/super-core/dist relative to this compiled
-// module (.compiled/main/tools -> repo root is ../../..). SUPER_CORE_DB
-// overrides the database location for tests and non-standard layouts.
-export function createLazyCorePort(): CoreStorePort {
+// module (.compiled/src/main/tools -> repo root is ../../../..), with safe
+// fallbacks for flat layouts and ANTIFAN_COMPILED_ROOT. SUPER_CORE_DB overrides
+// the database location for tests and non-standard layouts.
+export function createLazyCorePort(options?: ResolveCoreRepoRootOptions & { superCoreDb?: string }): CoreStorePort {
   let instance: CoreStorePort | null | undefined;
   const load = (): CoreStorePort => {
     if (instance !== undefined) {
@@ -93,8 +168,8 @@ export function createLazyCorePort(): CoreStorePort {
     }
     try {
       const req = createRequire(__filename);
-      const mod = req(path.join(__dirname, '..', '..', '..', 'packages', 'super-core', 'dist', 'index.js')) as { openCore: (p: string) => CoreStorePort };
-      const dbPath = process.env.SUPER_CORE_DB || path.join(__dirname, '..', '..', '..', '.super-core', 'core.db');
+      const { entryPath, dbPath } = resolveSuperCorePaths(options);
+      const mod = req(entryPath) as { openCore: (p: string) => CoreStorePort };
       instance = mod.openCore(dbPath);
       return instance;
     } catch {

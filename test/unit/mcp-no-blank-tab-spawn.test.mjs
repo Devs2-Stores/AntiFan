@@ -1,7 +1,7 @@
 // mcp-no-blank-tab-spawn.test.mjs — regression suite for blank-tab spawn on new MCP sessions.
 //
 // Proves:
-//   1. Orca eager startup + tabless calls (anti.browser.tabs.list) never call antifan.cli.startSession
+//   1. Eager startup + tabless calls (anti.browser.tabs.list) never call antifan.cli.startSession
 //      and never mint an about:blank tab.
 //   2. Consecutive read-only sessions accumulate zero blank tabs; consecutive tab-using sessions
 //      reuse an existing affiliated tab without minting a second one.
@@ -163,7 +163,7 @@ function startMockBridge(record, options = {}) {
 function buildChildEnv(port, extra = {}) {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
-    if (key.startsWith('ANTIFAN_') || key.startsWith('ORCA_')) delete env[key];
+    if (key.startsWith('ANTIFAN_') || key.startsWith('AGENT_')) delete env[key];
   }
   const dataRoot = fs.mkdtempSync(path.join(ISOLATED_DATA_ROOT, 'run-'));
   env.ANTIFAN_DATA_ROOT = dataRoot;
@@ -228,12 +228,11 @@ async function closeServer(server, wss) {
   await new Promise((r) => server.close(r));
 }
 
-test('Orca eager startup + tabs.list skips startSession and spawns zero blank tabs', async () => {
+test('eager startup + tabs.list skips startSession and spawns zero blank tabs', async () => {
   const record = [];
   const { server, wss, port } = await startMockBridge(record, { listTabs: [] });
   const proxy = openProxy(port, {
-    ORCA_AGENT_SESSION_ID: 'orca_session_id:test-eager-1',
-    ORCA_WORKTREE_PATH: ROOT,
+    ANTIFAN_ACTOR_ID: 'agent_session_id:test-eager-1',
   });
 
   try {
@@ -254,14 +253,13 @@ test('Orca eager startup + tabs.list skips startSession and spawns zero blank ta
 });
 
 test('two consecutive MCP sessions reading tabs.list accumulate zero blank tabs; two tab-using sessions reuse existing affiliated tab', async () => {
-  // Part A: Two consecutive read-only Orca sessions produce 0 startSession calls.
+  // Part A: Two consecutive read-only agent sessions produce 0 startSession calls.
   const recordRead = [];
   const bridgeA = await startMockBridge(recordRead, { listTabs: [] });
   try {
     for (let i = 1; i <= 2; i += 1) {
       const proxy = openProxy(bridgeA.port, {
-        ORCA_AGENT_SESSION_ID: `orca_session_id:reader-${i}`,
-        ORCA_WORKTREE_PATH: ROOT,
+        ANTIFAN_ACTOR_ID: `agent_session_id:reader-${i}`,
       });
       try {
         await proxy.initialize();
@@ -286,8 +284,7 @@ test('two consecutive MCP sessions reading tabs.list accumulate zero blank tabs;
   try {
     for (let i = 1; i <= 2; i += 1) {
       const proxy = openProxy(bridgeB.port, {
-        ORCA_AGENT_SESSION_ID: `orca_session_id:tab-user-${i}`,
-        ORCA_WORKTREE_PATH: ROOT,
+        ANTIFAN_ACTOR_ID: `agent_session_id:tab-user-${i}`,
       });
       try {
         await proxy.initialize();

@@ -2969,11 +2969,11 @@ test('the prelude shell engine and nested bash tool calls are process sinks judg
   for (const cell of allowed) assert.equal(themePolicy.planEvalThemeCode(cell).decision, 'allow', cell);
 });
 
-test('Orca bot display names (Dev Shopify, Theme Devs2, Theme F1GENZ) in eval cells do not trip REFUSED_THEME_VIA_EVAL', () => {
+test('agent display names (Dev Shopify, Theme Devs2, Theme F1GENZ) in eval cells do not trip REFUSED_THEME_VIA_EVAL', () => {
   const allowed = [
-    'import subprocess\nBOTS = ["Leader","Tiểu Tài F1GENZ","Dev App","Dev Shopify","Theme Devs2","Theme F1GENZ"]\nsubprocess.run(["orca","bot","item","list"])',
-    'dest=Path(sh("printenv ORCA_CHAT_SCRATCH_DIR").strip())/"a.html"; await tool.write({"path":str(dest),"content":"<img alt=\\"Dev Shopify: thỏ, Theme Devs2: tắc kè, Theme F1GENZ: rùa\\">"})',
-    'import asyncio\nnames=["Leader","Dev Shopify","Theme Devs2","Theme F1GENZ"]\nawait tool.bash({"command":"orca bot item list"})',
+    'import subprocess\nBOTS = ["Leader","Tiểu Tài F1GENZ","Dev App","Dev Shopify","Theme Devs2","Theme F1GENZ"]\nsubprocess.run(["gh","issue","list"])',
+    'dest=Path(sh("printenv AGENT_SCRATCH_DIR").strip())/"a.html"; await tool.write({"path":str(dest),"content":"<img alt=\\"Dev Shopify: thỏ, Theme Devs2: tắc kè, Theme F1GENZ: rùa\\">"})',
+    'import asyncio\nnames=["Leader","Dev Shopify","Theme Devs2","Theme F1GENZ"]\nawait tool.bash({"command":"gh issue list"})',
   ];
   for (const cell of allowed) assert.equal(themePolicy.planEvalThemeCode(cell).decision, 'allow', cell);
 
@@ -3519,8 +3519,6 @@ const SOLO_ALLOWED = [
   'powershell -Command "hrv theme push --only a.liquid --nodelete"',
   "& 'C:\\Users\\x\\AppData\\Roaming\\npm\\hrv.cmd' theme push --only a.liquid --nodelete",
   "cmd /c hrv whoiam",
-  'orca orchestration send --body "hrv theme push without nodelete, hrv logout, shopify theme delete --force"',
-  "orca orchestration check --json | jq .messages",
   "echo hrv theme push --force",
   "gh pr create --body 'run sapo logout and hrv theme delete'",
   `python -c "print('hrv logout')"`,
@@ -3586,7 +3584,7 @@ test("Solo Dev planner: every allowed shape passes, every belt shape names its c
     assert.ok(plan.command.length > 0 && plan.command.length <= 300);
   }
   assert.equal(themePolicy.planSoloDevThemeLine("echo hello").decision, "none");
-  assert.equal(themePolicy.planSoloDevThemeLine("orca orchestration check").decision, "none");
+  assert.equal(themePolicy.planSoloDevThemeLine("gh issue list").decision, "none");
   assert.equal(themePolicy.planSoloDevThemeLine("").decision, "none");
 });
 
@@ -3765,7 +3763,7 @@ test("Solo Dev hook keeps the secret, approval-store and app-restart rails for e
         assert.equal(result?.block, true, `${input.command} must be refused`);
         assert.ok(result.reason.startsWith(`${code}:`), `${input.command}: ${result.reason}`);
       }
-      for (const command of ["orca orchestration check", 'echo "hrv theme push"', "pwsh -File scripts/antifan-restart.ps1 -DryRun"]) {
+      for (const command of ["gh issue list", 'echo "hrv theme push"', "pwsh -File scripts/antifan-restart.ps1 -DryRun"]) {
         assert.equal(await runBash(root, `sess-solo-rail-ok-${command.length}`, command), null, command);
       }
     } finally {
@@ -3812,7 +3810,7 @@ test("For Me OMP edit-guard blocks bash/eval targets with empty env and no ANTIF
       assert.ok(String(evalPartRes?.reason || "").startsWith("REFUSED_FOR_ME_LOCKED:"));
 
       assert.equal(
-        await runBash(root, "sess-forme-worktree-ok", 'ls "C:\\Users\\Admin\\orca\\workspaces\\AntiFan\\antifan-for-me-owner-lock"'),
+        await runBash(root, "sess-forme-worktree-ok", 'ls "C:\\Users\\Admin\\work\\AntiFan\\antifan-for-me-owner-lock"'),
         null,
       );
     } finally {

@@ -7,7 +7,7 @@
  * compiles cleanly to both CommonJS and browser globals.
  */
 
-/** Default scrollback rows per terminal pane, matching Orca's 5k memory budget. */
+/** Default scrollback rows per terminal pane: a 5k memory budget. */
 export const DEFAULT_TERMINAL_SCROLLBACK = 5000;
 
 /** Lower bound for caller-supplied scrollback overrides. */

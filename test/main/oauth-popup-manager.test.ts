@@ -29,7 +29,7 @@ describe('OAuthPopupManager Invariants', () => {
 
     for (const url of [
       'https://www.google.com/search?q=test',
-      'https://github.com/stablyai/orca',
+      'https://github.com/stablyai/example',
       'https://vnexpress.net/thoi-su',
       'https://attacker.example/?next=https://accounts.google.com/o/oauth2/v2/auth',
       'https://attacker.example/accounts.google.com/signin',

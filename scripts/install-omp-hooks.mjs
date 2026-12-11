@@ -9,7 +9,7 @@
  *
  *   node scripts/install-omp-hooks.mjs --check      # hash comparison, no writes
  *   node scripts/install-omp-hooks.mjs --install    # atomic replace + manifest
- *   --hook <id>                                     # with --check/--install: only that hook (edit-guard, google-connector-gate, orca-send-busy-gate, run-state, leader-guard, playwright-gate, spawn-ram-gate, theme-qa-gate)
+ *   --hook <id>                                     # with --check/--install: only that hook (edit-guard, run-state, leader-guard, playwright-gate, spawn-ram-gate, theme-qa-gate)
  *   node scripts/install-omp-hooks.mjs --rollback   # restore the previous files
  *
  * Discovery rule (omp://hooks.md): `<agentDir>/hooks/{pre,post}/*.{ts,js}`, where
@@ -84,25 +84,11 @@ const HOOKS = [
     legacyNames: [],
   },
   {
-    id: "orca-send-busy-gate",
-    installName: "antifan-orca-send-busy-gate",
-    phase: "pre",
-    source: "src/omp-hooks/orca-send-busy-gate.ts",
-    legacyNames: [],
-  },
-  {
     id: "playwright-gate",
     installName: "antifan-playwright-gate",
     phase: "pre",
     source: "src/omp-hooks/playwright-gate.ts",
     legacyNames: [],
-  },
-  {
-    id: "google-connector-gate",
-    installName: "antifan-z-google-connector-gate",
-    phase: "pre",
-    source: "src/omp-hooks/google-connector-gate.ts",
-    legacyNames: ["antifan-google-connector-gate.js"],
   },
   {
     id: "spawn-ram-gate",

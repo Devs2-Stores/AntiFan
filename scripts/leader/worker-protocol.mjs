@@ -1,4 +1,4 @@
-// worker-protocol.mjs - Orca-aligned worker protocol helpers:
+// worker-protocol.mjs - worker protocol helpers:
 //   - `worker note`: append bounded (<= 500 char) status note to progress log without waking Leader
 //   - `worker done`: lint report and append `worker_done` wake event into `<leaderDir>/inbox.jsonl`
 //   - `read`: read worker output (Agy transcript tail first, fallback to ANSI-stripped pane buffer; no tool dumps/secrets)

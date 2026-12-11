@@ -6,6 +6,8 @@
  * and touch target sizes.
  */
 
+import { PLATFORM_PREVIEW_CHROME } from '../platform-preview-chrome';
+
 export interface DomSemanticsFinding {
   type:
     | 'missing_h1'
@@ -23,7 +25,12 @@ export interface DomSemanticsFinding {
     | 'missing_og_title'
     | 'missing_og_image'
     | 'invalid_json_ld'
-    | 'touch_target_too_small';
+    | 'touch_target_too_small'
+    | 'missing_main_landmark'
+    | 'positive_tabindex'
+    | 'undefined_custom_element'
+    | 'broken_aria_controls'
+    | 'dead_anchor_href';
   severity: 'critical' | 'warning' | 'info';
   message: string;
   selector?: string;
@@ -66,6 +73,10 @@ export class DomSemanticsScanner {
     return `(() => {
       const findings = [];
       const MAX_TOP_OFFENDERS = 8;
+      const PREVIEW_CHROME = ${JSON.stringify(`${PLATFORM_PREVIEW_CHROME}, [data-antifan-override]`)};
+      const isPreviewChrome = (el) => {
+        try { return Boolean(el && el.closest && el.closest(PREVIEW_CHROME)); } catch { return false; }
+      };
 
       const getSelector = (el) => {
         if (!el || !el.tagName) return '';
@@ -101,8 +112,8 @@ export class DomSemanticsScanner {
         }
       };
 
-      // 1. Heading hierarchy (h1 count + level skips)
-      const h1s = Array.from(document.querySelectorAll('h1'));
+      // 1. Heading hierarchy (h1 count + level skips) — exclude hidden & platform preview chrome
+      const h1s = Array.from(document.querySelectorAll('h1')).filter((h) => !isAriaHidden(h) && !isNotRendered(h) && !isPreviewChrome(h));
       const h1Count = h1s.length;
       if (h1Count === 0) {
         findings.push({
@@ -124,7 +135,7 @@ export class DomSemanticsScanner {
       let prevLevel = 0;
       let headingSkips = 0;
       for (const h of allHeadings) {
-        if (isAriaHidden(h)) continue;
+        if (isAriaHidden(h) || isNotRendered(h) || isPreviewChrome(h)) continue;
         const level = parseInt(h.tagName.substring(1), 10);
         if (prevLevel > 0 && level > prevLevel + 1) {
           headingSkips++;
@@ -145,7 +156,7 @@ export class DomSemanticsScanner {
       const images = Array.from(document.querySelectorAll('img'));
       let missingAltCount = 0;
       for (const img of images) {
-        if (isAriaHidden(img)) continue;
+        if (isAriaHidden(img) || isNotRendered(img) || isPreviewChrome(img)) continue;
         const role = img.getAttribute('role');
         if (role === 'presentation' || role === 'none') continue;
         if (!img.hasAttribute('alt')) {
@@ -166,12 +177,16 @@ export class DomSemanticsScanner {
       const interactiveEls = Array.from(document.querySelectorAll('button, a[href], [role="button"], [role="link"], input[type="button"], input[type="submit"]'));
       let missingNameCount = 0;
       for (const el of interactiveEls) {
-        if (isAriaHidden(el) || isNotRendered(el)) continue;
+        if (isAriaHidden(el) || isNotRendered(el) || isPreviewChrome(el)) continue;
         let accessibleName = (el.getAttribute('aria-label') || '').trim();
         if (!accessibleName && el.getAttribute('aria-labelledby')) {
-          const labelledId = el.getAttribute('aria-labelledby');
-          const ref = document.getElementById(labelledId);
-          if (ref) accessibleName = (ref.textContent || '').trim();
+          const labelledIds = el.getAttribute('aria-labelledby').trim().split(/\\s+/).filter(Boolean);
+          const parts = [];
+          for (const lid of labelledIds) {
+            const ref = document.getElementById(lid);
+            if (ref && (ref.textContent || '').trim()) parts.push((ref.textContent || '').trim());
+          }
+          accessibleName = parts.join(' ').trim();
         }
         if (!accessibleName && el.getAttribute('title')) {
           accessibleName = (el.getAttribute('title') || '').trim();
@@ -369,7 +384,7 @@ export class DomSemanticsScanner {
       let touchTargetsSub24Count = 0;
       if (isMobileWidth) {
         for (const el of interactiveEls) {
-          if (isAriaHidden(el) || isNotRendered(el)) continue;
+          if (isAriaHidden(el) || isNotRendered(el) || isPreviewChrome(el)) continue;
           const rect = el.getBoundingClientRect();
           if (rect.width > 0 && rect.height > 0 && (rect.width < 24 || rect.height < 24)) {
             touchTargetsSub24Count++;
@@ -382,6 +397,84 @@ export class DomSemanticsScanner {
                 details: { width: Math.round(rect.width), height: Math.round(rect.height) },
               });
             }
+          }
+        }
+      }
+
+      // 12. Landmark, positive tabindex, undefined custom elements, broken aria-controls, dead anchors
+      const hasMainLandmark = Boolean(document.querySelector('main, [role="main"]'));
+      if (!hasMainLandmark) {
+        findings.push({
+          type: 'missing_main_landmark',
+          severity: 'warning',
+          message: 'Page is missing a <main> or role="main" landmark',
+        });
+      }
+      let posTabCount = 0;
+      for (const el of document.querySelectorAll('[tabindex]')) {
+        if (isPreviewChrome(el) || isNotRendered(el)) continue;
+        const ti = parseInt(el.getAttribute('tabindex') || '0', 10);
+        if (ti > 0) {
+          posTabCount++;
+          if (posTabCount <= MAX_TOP_OFFENDERS) {
+            findings.push({
+              type: 'positive_tabindex',
+              severity: 'warning',
+              message: 'Element uses positive tabindex=' + ti + ', disrupting natural keyboard order',
+              selector: getSelector(el),
+              details: { tabindex: ti },
+            });
+          }
+        }
+      }
+      if (typeof customElements !== 'undefined' && typeof customElements.get === 'function') {
+        const seenUndef = new Set();
+        for (const el of document.querySelectorAll(':not(:defined)')) {
+          const tag = (el.tagName || '').toLowerCase();
+          if (!tag.includes('-') || seenUndef.has(tag) || isPreviewChrome(el)) continue;
+          seenUndef.add(tag);
+          if (seenUndef.size <= MAX_TOP_OFFENDERS) {
+            findings.push({
+              type: 'undefined_custom_element',
+              severity: 'warning',
+              message: 'Custom element <' + tag + '> is not registered via customElements.define()',
+              selector: getSelector(el),
+              details: { tagName: tag },
+            });
+          }
+        }
+      }
+      let brokenCtrlCount = 0;
+      for (const el of document.querySelectorAll('[aria-controls]')) {
+        if (isPreviewChrome(el) || isNotRendered(el)) continue;
+        const ids = (el.getAttribute('aria-controls') || '').trim().split(/\\s+/).filter(Boolean);
+        const missing = ids.filter((id) => !document.getElementById(id));
+        if (missing.length > 0) {
+          brokenCtrlCount++;
+          if (brokenCtrlCount <= MAX_TOP_OFFENDERS) {
+            findings.push({
+              type: 'broken_aria_controls',
+              severity: 'warning',
+              message: 'Element references missing aria-controls target(s): ' + missing.join(', '),
+              selector: getSelector(el),
+              details: { missingIds: missing },
+            });
+          }
+        }
+      }
+      let deadHrefCount = 0;
+      for (const a of document.querySelectorAll('a[href]')) {
+        if (isPreviewChrome(a) || isNotRendered(a) || isAriaHidden(a)) continue;
+        const href = (a.getAttribute('href') || '').trim();
+        if (href === '#' && !a.hasAttribute('data-action') && !a.hasAttribute('aria-controls') && !a.getAttribute('role')) {
+          deadHrefCount++;
+          if (deadHrefCount <= MAX_TOP_OFFENDERS) {
+            findings.push({
+              type: 'dead_anchor_href',
+              severity: 'info',
+              message: 'Anchor link has dead href="#" without interactive role or data-action',
+              selector: getSelector(a),
+            });
           }
         }
       }

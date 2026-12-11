@@ -47,118 +47,6 @@ export function nodeBinary(execPath = process.execPath) {
 /** Codes of a refusal a retry cannot change (a retry is for EXECUTION_UNCERTAIN, timeouts and a terminal that stays listed). */
 export const NON_RETRYABLE = /^(TERMINAL_FORBIDDEN|INVALID_ARGUMENT|POLICY_DENIED|CAPABILITY_RETIRED|REFUSED_\w+)$/;
 
-function parseJsonSafe(text) {
-  const raw = String(text ?? "").trim();
-  if (!raw) return null;
-  try {
-    return JSON.parse(raw);
-  } catch {
-    for (const line of raw.split(/\r?\n/).reverse()) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) continue;
-      try {
-        return JSON.parse(trimmed);
-      } catch {
-        // continue searching
-      }
-    }
-    return null;
-  }
-}
-
-export function extractOrcaErrorCode(parsed, combinedText, fallbackCode) {
-  const explicit = parsed?.error?.code ?? parsed?.code;
-  if (explicit) return String(explicit);
-  if (/\bCAPABILITY_RETIRED\b/.test(combinedText)) return "CAPABILITY_RETIRED";
-  const match = /\b[A-Z][A-Z0-9_]{5,}\b/.exec(combinedText);
-  return match ? match[0] : fallbackCode;
-}
-
-export function defaultRunOrca(args, { bin = process.env.ORCA_CLI_BIN || "orca", timeoutMs = ORCA_TIMEOUT_MS, env = process.env } = {}) {
-  const isCmdBatch = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
-  const cmd = isCmdBatch ? (env.ComSpec || "cmd.exe") : bin;
-  const cmdArgs = isCmdBatch ? ["/d", "/c", bin, ...args] : args;
-  const res = spawnSync(cmd, cmdArgs, {
-    encoding: "utf8",
-    timeout: timeoutMs,
-    windowsHide: true,
-    env,
-  });
-  return {
-    code: res.status ?? (res.error ? 1 : 0),
-    stdout: String(res.stdout ?? ""),
-    stderr: String(res.stderr ?? ""),
-    error: res.error ?? null,
-  };
-}
-
-export function parseOrcaTerminalIds(parsed) {
-  const rows = Array.isArray(parsed?.result?.terminals)
-    ? parsed.result.terminals
-    : Array.isArray(parsed?.terminals)
-      ? parsed.terminals
-      : Array.isArray(parsed)
-        ? parsed
-        : [];
-  const ids = new Set();
-  for (const row of rows) {
-    if (!row || typeof row !== "object") continue;
-    const id = row.terminal ?? row.handle ?? row.id ?? row.terminalId;
-    if (typeof id === "string" && id.trim()) ids.add(id.trim());
-  }
-  return ids;
-}
-
-export function createOrcaCloseTransport({
-  runOrca = defaultRunOrca,
-  orcaBin = process.env.ORCA_CLI_BIN || "orca",
-  timeoutMs = ORCA_TIMEOUT_MS,
-  env = process.env,
-} = {}) {
-  const exec = (args) => runOrca(args, { bin: orcaBin, timeoutMs, env });
-  return {
-    async closeCall(id) {
-      const isDispatch = /^(?:dispatch:|ctx_)/i.test(id);
-      const args = isDispatch
-        ? ["orchestration", "worker-stop", "--dispatch", id.replace(/^dispatch:/i, ""), "--json"]
-        : ["terminal", "close", "--terminal", id, "--json"];
-      const res = await exec(args);
-      const parsed = parseJsonSafe(res.stdout);
-      const combined = `${res.stderr ?? ""}\n${res.stdout ?? ""}\n${res.error?.message ?? ""}`.trim();
-      if (res.error?.code === "ENOENT") {
-        throw Object.assign(new Error(`orca CLI not found (${orcaBin}): ${res.error.message}`), {
-          code: "REFUSED_ORCA_UNAVAILABLE",
-        });
-      }
-      if (res.code === 0 && parsed?.ok !== false) {
-        return { closed: true, via: "orca", raw: parsed };
-      }
-      if (/NOT_FOUND|no such|does not exist|already closed|already stopped/i.test(combined)) {
-        return { closed: true, alreadyGone: true, via: "orca" };
-      }
-      const code = extractOrcaErrorCode(parsed, combined, "ORCA_CLOSE_FAILED");
-      const msg = parsed?.error?.message ?? parsed?.message ?? (combined || `orca close exited ${res.code}`);
-      throw Object.assign(new Error(String(msg).slice(0, 300)), { code });
-    },
-    async listOpenIds() {
-      const res = await exec(["terminal", "list", "--json"]);
-      const parsed = parseJsonSafe(res.stdout);
-      const combined = `${res.stderr ?? ""}\n${res.stdout ?? ""}\n${res.error?.message ?? ""}`.trim();
-      if (res.error?.code === "ENOENT") {
-        throw Object.assign(new Error(`orca CLI not found (${orcaBin}): ${res.error.message}`), {
-          code: "REFUSED_ORCA_UNAVAILABLE",
-        });
-      }
-      if (res.code !== 0 || parsed?.ok === false) {
-        const code = extractOrcaErrorCode(parsed, combined, "ORCA_LIST_FAILED");
-        const msg = parsed?.error?.message ?? parsed?.message ?? (combined || `orca terminal list exited ${res.code}`);
-        throw Object.assign(new Error(String(msg).slice(0, 300)), { code });
-      }
-      return parseOrcaTerminalIds(parsed);
-    },
-  };
-}
-
 /**
  * Close `ids`. deps: { registry() -> object|null, closeCall(id, { removeMintedProject }) -> Promise<result>,
  * isOpen(id) -> Promise<boolean> (true = still listed), runFileExists?(id) -> boolean (the run file is still there; omitted =
@@ -174,10 +62,7 @@ export async function closeWorkers(ids, deps, opts) {
   const results = [];
   const registry = deps.registry();
   for (const id of ids) {
-    const cleanId = isDispatchId(id) ? cleanDispatchId(id) : id;
-    const record =
-      registry?.workers?.[id] ??
-      (isDispatchId(id) ? (registry?.workers?.[cleanId] ?? registry?.workers?.[`dispatch:${cleanId}`]) : undefined);
+    const record = registry?.workers?.[id];
     if (!registry) {
       results.push({ type: "close", terminal: id, result: "refused", attempts: 0, note: "cannot read the Leader registry (leader-terminals.json): cannot confirm this is your worker" });
       continue;
@@ -495,9 +380,6 @@ export async function main(argv, env = process.env) {
       // Two witnesses, both must say gone: terminal.list (an empty or out-of-scope list proves nothing) and the registry
       // (the Manager forgets a closed terminal's worker record as soon as it is closed).
       isOpen: async (id) => {
-        if (isDispatchId(id)) {
-          return orca.isDispatchOpen(id);
-        }
         try {
           const answer = await mcp.call("terminal.list", { includeBuffer: false });
           listed = Array.isArray(answer?.sessions) && answer.sessions.some((r) => r && r.id === id);
@@ -505,7 +387,7 @@ export async function main(argv, env = process.env) {
           return Boolean(registry()?.workers?.[id]);
         }
       },
-      runFileExists: (id) => fs.existsSync(path.join(opts.runsDir, `${cleanDispatchId(id)}.json`)),
+      runFileExists: (id) => fs.existsSync(path.join(opts.runsDir, `${id}.json`)),
       checkGuard: (id) => checkWorkerCloseGuard({ terminal: id, runsDir: opts.runsDir, jobsRoot: opts.jobsRoot, env }),
       recordGone: (id, incarnation, meta = null) => {
         try {

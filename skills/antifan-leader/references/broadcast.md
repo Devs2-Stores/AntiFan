@@ -1,6 +1,6 @@
 # Broadcast (`LJ broadcast`)
 
-> **Lưu ý (đã gỡ):** Các tool MCP `terminal.*` đã bị gỡ ở commit `69bdfe95`; thay bằng `orca orchestration worker-start|send|worker-stop` và `orca terminal close`.
+> **Terminal & worker:** app AntiFan sở hữu terminal: tạo pane worker bằng `terminal.create`, ghi prompt/followup bằng `LJ dispatch --job <dir> --worker <terminalId>` (hoặc `LJ send`), đọc trạng thái bằng `worker-status.mjs`, đóng đúng pane của Leader bằng `node scripts/leader/close-worker.mjs <terminalId>`.
 
 Gửi một thông điệp ngắn cùng lúc tới các worker còn sống thuộc những job đang mở của Leader (`scripts/leader/broadcast.mjs`, gọi qua `scripts/leader/leader-job.mjs`).
 

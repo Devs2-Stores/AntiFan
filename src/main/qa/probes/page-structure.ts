@@ -70,7 +70,29 @@ const PAGE_STRUCTURE_RUNTIME = String.raw`function () {
     if (!(r.height > 0)) return;
     var h = el.querySelector('h1, h2, h3');
     var cls = clsOf(el);
-    sections.push({
+    var secArea = Math.max(1, r.width * r.height);
+    var imgNodes = el.querySelectorAll('img, picture, video, canvas');
+    var laidOutMedia = 0;
+    var visualMediaCount = 0;
+    var mediaArea = 0;
+    Array.prototype.forEach.call(imgNodes, function (m) {
+      var mr = m.getBoundingClientRect();
+      if (mr.width > 0 && mr.height > 0) laidOutMedia += 1;
+      if (mr.width >= 60 && mr.height >= 45) {
+        visualMediaCount += 1;
+        mediaArea += Math.min(secArea, mr.width * mr.height);
+      }
+    });
+    if (visualMediaCount === 0 && typeof getComputedStyle === 'function') {
+      var bgImg = getComputedStyle(el).backgroundImage || '';
+      if (bgImg.indexOf('url(') !== -1) { visualMediaCount += 1; laidOutMedia += 1; mediaArea += secArea * 0.5; }
+    }
+    var mediaLayoutMeasured = imgNodes.length > 0
+      ? laidOutMedia > 0
+      : (document.documentElement && document.documentElement.clientWidth > 0 && document.body ? document.body.getBoundingClientRect().height > 0 : false);
+    var textChars = (el.textContent || '').replace(/\s+/g, ' ').trim().length;
+    var interactiveWidgetCount = el.querySelectorAll('[role="tab"], [role="tablist"], details, summary, input[type="range"], form, .swiper, [data-carousel], [data-filter], [data-calc], [data-tab]').length;
+    var entry = {
       tag: el.tagName.toLowerCase(),
       id: el.getAttribute('id') || '',
       cls: cls.slice(0, 200),
@@ -84,7 +106,14 @@ const PAGE_STRUCTURE_RUNTIME = String.raw`function () {
       top: r.top + sy,
       height: r.height,
       selector: el.getAttribute('id') ? '#' + el.getAttribute('id') : el.tagName.toLowerCase() + (cls ? '.' + cls.split(/\s+/)[0] : '')
-    });
+    };
+    if (mediaLayoutMeasured) {
+      entry.textChars = textChars;
+      entry.visualMediaCount = visualMediaCount;
+      entry.mediaAreaRatio = Number(Math.min(1, mediaArea / secArea).toFixed(4));
+      entry.interactiveWidgetCount = interactiveWidgetCount;
+    }
+    sections.push(entry);
   });
   var doc = document.documentElement;
   return {

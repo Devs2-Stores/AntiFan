@@ -25,6 +25,7 @@
  * (remaining triggers are reported NOT_RUN) instead of forcing classes back.
  */
 import { VisualQualityScanner, type VisualQualityFinding } from './scanners/visual-quality-scanner';
+import { DEFAULT_QA_THRESHOLDS } from './qa-thresholds';
 import { ImageFrameScanner, type ImageFrameFinding } from './scanners/image-frame-scanner';
 import { PLATFORM_PREVIEW_CHROME } from './platform-preview-chrome';
 
@@ -405,6 +406,19 @@ export function buildDiscoverScript(specs: StateMatrixTriggerSpec[], maxTriggers
         if (found) return found;
       }
     }
+    const dataAction = (trigger.getAttribute('data-action') || '').trim();
+    const actMatch = /(?:^|\\s)(?:open|toggle)-([a-z0-9_-]+)/i.exec(dataAction);
+    if (actMatch && actMatch[1]) {
+      const slug = actMatch[1];
+      let found = null;
+      try {
+        found = document.getElementById(slug)
+          || document.getElementById(slug + '-modal')
+          || document.getElementById(slug + '-drawer')
+          || document.querySelector('[data-modal="' + slug + '"], [data-drawer="' + slug + '"], [data-panel="' + slug + '"], [role="dialog"][id*="' + slug + '"]');
+      } catch (e) {}
+      if (found) return found;
+    }
     const item = trigger.closest('li, [class*="nav-item"], [class*="menu-item"], [data-megamenu]');
     if (item) {
       // The trigger's own parts (".megamenu__label" inside ".megamenu__link") match the same class
@@ -515,6 +529,15 @@ export function buildDiscoverScript(specs: StateMatrixTriggerSpec[], maxTriggers
   const out = [];
   const seenPanels = new Set();
   const seenActions = new Set();
+  // Prioritize modals and drawers ahead of header dropdowns/megamenus so maxTriggers never drops
+  // critical quote/search/cart/mobile-menu overlays behind a long top navigation bar.
+  if (!SPECS.length && candidates.length > 1) {
+    const prio = (c) => {
+      const k = classify(c.el, c.panel);
+      return (k === 'modal' || k === 'drawer') ? 0 : 1;
+    };
+    candidates.sort((a, b) => prio(a) - prio(b));
+  }
   for (const c of candidates) {
     if (out.length >= MAX) { skipped.push({ selector: selectorOf(c.el), reason: 'MAX_TRIGGERS' }); continue; }
     const sel = selectorOf(c.el);
@@ -678,15 +701,22 @@ export function buildAdaptiveSettleScript(
   const finishing = (a) => {
     try {
       if (a.playState !== 'running' || !a.effect || typeof a.effect.getComputedTiming !== 'function') return false;
+      if (a.timeline && typeof document.timeline !== 'undefined' && a.timeline !== document.timeline) return false;
       const target = a.effect.target;
       if (target && typeof target.closest === 'function' && target.closest('[id^="__antifan_"]')) return false;
       const t = a.effect.getComputedTiming();
       if (!Number.isFinite(t.endTime)) return false;
+      const dur = Number(t.activeDuration) || Number(t.endTime) || 0;
       const remaining = (t.endTime - (Number(a.currentTime) || 0)) / Math.abs(a.playbackRate || 1);
-      return remaining <= animUntil - Date.now();
+      return remaining <= Math.max(3000, animUntil - Date.now()) && dur <= 3000;
     } catch (e) { return false; }
   };
   const runningNow = () => (typeof document.getAnimations === 'function' ? document.getAnimations() : []).filter(finishing);
+  const finishRunning = () => {
+    for (const a of runningNow()) {
+      try { a.finish(); } catch (e) {}
+    }
+  };
   const BACKDROP = /backdrop|overlay|overplay|scrim|mask|shade|dimmer/i;
   const resolveOpenPanel = () => {
     let panel = document.querySelector('${smPanelSelector(expect.index)}');
@@ -746,7 +776,11 @@ export function buildAdaptiveSettleScript(
     const running = runningNow();
     if (running.length) {
       waited += running.length;
-      await Promise.race([Promise.allSettled(running.map((a) => a.finished)), sleep(Math.max(0, animUntil - Date.now()))]);
+      if (document.visibilityState === 'hidden') {
+        finishRunning();
+      } else {
+        await Promise.race([Promise.allSettled(running.map((a) => a.finished)), sleep(Math.max(0, animUntil - Date.now()))]);
+      }
       const afterAnim = readState();
       lastReadySig = afterAnim.ready ? afterAnim.sig : null;
       await turn(25);
@@ -763,10 +797,14 @@ export function buildAdaptiveSettleScript(
     }
     lastReadySig = null;
     if (Date.now() >= settleUntil) {
-      return { settled: true, earlyExit: false, waited, elapsedMs: Date.now() - started };
+      finishRunning();
+      const postFinish = readState();
+      if (postFinish.ready) return { settled: true, earlyExit: false, waited, elapsedMs: Date.now() - started };
+      return { settled: false, earlyExit: false, waited, running: runningNow().length, elapsedMs: Date.now() - started };
     }
     await sleep(Math.min(35, Math.max(1, settleUntil - Date.now())));
   }
+  finishRunning();
   return { settled: false, earlyExit: false, waited, running: runningNow().length, elapsedMs: Date.now() - started };
 })()`;
 }
@@ -1202,7 +1240,7 @@ export async function runStateMatrix(deps: StateMatrixDeps, options: StateMatrix
     if (expect) {
       try {
         const settled = (await deps.evalJs(buildAdaptiveSettleScript(settleMs, STATE_MATRIX_LIMITS.maxAnimationSettleMs, expect))) as { settled?: boolean } | null;
-        if (settled && typeof settled.settled === 'boolean') return;
+        if (settled && settled.settled === true) return;
       } catch {
         // Fall back to the plain wait + animation settle below.
       }
@@ -1431,7 +1469,7 @@ export async function runStateMatrix(deps: StateMatrixDeps, options: StateMatrix
 
       if (gradeVisual) {
         try {
-          const vq = VisualQualityScanner.normalize(await deps.evalJs(VisualQualityScanner.getBrowserScanScript({ scopeSelector: smPanelSelector(t.index), skipFloating: true })));
+          const vq = VisualQualityScanner.normalize(await deps.evalJs(VisualQualityScanner.getBrowserScanScript({ scopeSelector: smPanelSelector(t.index), skipFloating: true, thresholds: DEFAULT_QA_THRESHOLDS })));
           if (vq.measured) result.visualQuality = vq.findings.filter((f) => f.ruleId !== 'floating-widget-overlap' && f.ruleId !== 'invisible-click-blocker');
         } catch {
           // Visual grading is advisory; a failed scan never masks lifecycle evidence.

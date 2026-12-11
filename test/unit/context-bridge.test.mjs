@@ -318,7 +318,7 @@ test('core available: the pack leads with the caller project claims', async () =
 	const log = path.join(dir, 'events.jsonl');
 	const reports = path.join(dir, 'reports');
 	// The caller project unit is the last two components of this checkout (apps\AntiFan in the main
-	// tree, <workspace>\<worktree> in an Orca worktree), so the store resolves the caller's cwd to it
+	// tree, <workspace>\<worktree> in a linked worktree), so the store resolves the caller's cwd to it
 	// wherever the checkout lives.
 	const callerRel = path.join(path.basename(path.dirname(REPO)), path.basename(REPO));
 	const ledger = (entryId, relPath) => ({

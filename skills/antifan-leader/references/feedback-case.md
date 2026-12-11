@@ -1,6 +1,6 @@
 # Case: process F1GENZ feedback of Tài ("xử lý feedback", "xử lý feedback Taiz")
 
-> **Lưu ý (đã gỡ):** Các tool MCP `terminal.*` đã bị gỡ ở commit `69bdfe95`; thay bằng `orca orchestration worker-start|send|worker-stop` và `orca terminal close`.
+> **Terminal & worker:** app AntiFan sở hữu terminal: tạo pane worker bằng `terminal.create`, ghi prompt/followup bằng `LJ dispatch --job <dir> --worker <terminalId>` (hoặc `LJ send`), đọc trạng thái bằng `worker-status.mjs`, đóng đúng pane của Leader bằng `node scripts/leader/close-worker.mjs <terminalId>`.
 
 Read this file in full before touching a feedback job. Job bookkeeping (init, dispatch, wait, validate, verify, approve, close) is in `ledger-and-rounds.md`; discipline is in `leader-discipline.md`; the report contract is `report-contract.md`.
 
