@@ -80,6 +80,34 @@ const delay = (ms: number): Promise<void> => {
   return promise;
 };
 
+function isWebContentsDestroyed(wc: Electron.WebContents | null | undefined): boolean {
+  if (!wc) return true;
+  try {
+    return typeof wc.isDestroyed === 'function' ? wc.isDestroyed() : false;
+  } catch {
+    return true;
+  }
+}
+
+function safeWebContentsId(wc: Electron.WebContents | null | undefined): number | undefined {
+  if (isWebContentsDestroyed(wc)) return undefined;
+  try {
+    const id = wc!.id;
+    return typeof id === 'number' ? id : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function safeWebContentsUrl(wc: Electron.WebContents | null | undefined): string {
+  if (isWebContentsDestroyed(wc)) return '';
+  try {
+    return typeof wc!.getURL === 'function' ? wc!.getURL() : '';
+  } catch {
+    return '';
+  }
+}
+
 /**
  * Execution budget for the full-page pre-warm walk. The walk itself is bounded
  * to ~12 steps x 40ms plus a bounded image decode, so this ceiling only has to
@@ -731,9 +759,21 @@ export class TabDevToolsHost {
   }
   private isPersonalOwnerWebContents(wc: Electron.WebContents | null | undefined): boolean {
     if (!wc) return false;
-    if (this.ctx.isPersonalOwnerWebContents?.(wc)) return true;
-    const sess = (wc as unknown as { session?: Electron.Session }).session;
-    if (sess && isPersonalOwnerSession(sess)) return true;
+    // Fail-closed when the WebContents is already destroyed or throws `Object has been destroyed`
+    // while reading `session`: a closing/closed tab must never raise an uncaught exception or
+    // pass through to attach CDP/DevTools.
+    if (isWebContentsDestroyed(wc)) return true;
+    try {
+      if (this.ctx.isPersonalOwnerWebContents?.(wc)) return true;
+    } catch {
+      return true;
+    }
+    try {
+      const sess = (wc as unknown as { session?: Electron.Session }).session;
+      if (sess && isPersonalOwnerSession(sess)) return true;
+    } catch {
+      return true;
+    }
     try {
       for (const [, tab] of this.ctx.getAllTabs()) {
         if (tab.view?.webContents === wc || tab.mobileView?.webContents === wc) {
@@ -1449,13 +1489,16 @@ export class TabDevToolsHost {
     params: Record<string, unknown> = {},
     timeoutMs = 10_000
   ): Promise<T> {
-    if (!wc || wc.isDestroyed()) {
+    if (isWebContentsDestroyed(wc)) {
       throw new Error(`WebContents is destroyed or unavailable for CDP method ${method}`);
     }
     if (this.isPersonalOwnerWebContents(wc)) {
       throw createForMeLockedError(`CDP command ${method} is disabled for personal project "For Me".`);
     }
-    const wcId = wc.id;
+    const wcId = safeWebContentsId(wc);
+    if (wcId === undefined) {
+      throw new Error(`WebContents is destroyed or unavailable for CDP method ${method}`);
+    }
 
     // A page parked in a JavaScript dialog answers nothing until the dialog is answered, so new
     // work is refused with the dialog itself rather than queued behind it to time out.
@@ -1469,7 +1512,7 @@ export class TabDevToolsHost {
       const expired = drainIsExpired(draining, admittedAt) || (draining.startedAt !== undefined && admittedAt - draining.startedAt >= drainTtl);
       if (expired) {
         this.cleanupCdpTarget(wcId);
-        try { if (wc.debugger.isAttached()) wc.debugger.detach(); } catch {}
+        try { if (!isWebContentsDestroyed(wc) && wc.debugger.isAttached()) wc.debugger.detach(); } catch {}
       } else {
         const details = buildDrainRefusalDetails(draining, admittedAt, { wcId, refusedMethod: method });
         throw new CaptureError(
@@ -1503,7 +1546,7 @@ export class TabDevToolsHost {
         // Liveness gate only: CDP events carry their own target, so `wc` is not a
         // precondition here (a frame-less or pre-commit WebContents still needs its
         // per-tab provenance cleared on navigation).
-        if (!wc || wc.isDestroyed()) return;
+        if (isWebContentsDestroyed(wc)) return;
         this.isolatedContextIds.delete(wcId);
         this.stylesheetUrls.delete(wcId);
         this.nativeRasterPoisoned.delete(wcId);
@@ -1511,7 +1554,7 @@ export class TabDevToolsHost {
       };
 
       const onMessage = (_event: Electron.Event, method: string, params: Record<string, unknown>) => {
-        if (!wc || wc.isDestroyed()) return;
+        if (isWebContentsDestroyed(wc)) return;
         if (method !== 'CSS.styleSheetAdded') return;
         const header = params?.header;
         if (!header || typeof header !== 'object') return;
@@ -1562,7 +1605,7 @@ export class TabDevToolsHost {
       void this.jsDialogs.waitClosed(wcId, FROZEN_COMMAND_DIALOG_WAIT_MS).then((closed) => {
         if (!closed) return;
         setTimeout(() => {
-          if (!isCommandSettled && !wc.isDestroyed() && !this.cdpDrainingTargets.has(wcId)) {
+          if (!isCommandSettled && !isWebContentsDestroyed(wc) && !this.cdpDrainingTargets.has(wcId)) {
             this.markCdpDraining(wc, wcId, method, commandToken);
           }
         }, FROZEN_COMMAND_SETTLE_GRACE_MS).unref?.();
@@ -1580,9 +1623,9 @@ export class TabDevToolsHost {
     this.cdpQueues.set(wcId, queueDrainPromise);
 
     const nextPromise = currentQueue.catch(() => {}).then(async () => {
-      if (isCallerTimedOut || isCallerInterrupted || wc.isDestroyed()) {
+      if (isCallerTimedOut || isCallerInterrupted || isWebContentsDestroyed(wc)) {
         resolveQueueDrain();
-        if (wc.isDestroyed()) {
+        if (isWebContentsDestroyed(wc)) {
           throw new Error(`WebContents destroyed before executing CDP method ${method}`);
         }
         return;
@@ -1642,7 +1685,7 @@ export class TabDevToolsHost {
       if (this.cdpDrainingTargets.get(wcId)?.token !== token) return;
       this.cleanupCdpTarget(wcId);
       try {
-        if (wc && !wc.isDestroyed() && wc.debugger.isAttached()) {
+        if (!isWebContentsDestroyed(wc) && wc.debugger.isAttached()) {
           wc.debugger.detach();
         }
       } catch {}
@@ -1670,16 +1713,19 @@ export class TabDevToolsHost {
     // make a later isolation look active while nothing is applied.
     this.trackerIsolation.delete(wcId);
     const listeners = this.cdpListeners.get(wcId);
-    if (listeners && wc && !wc.isDestroyed()) {
+    if (listeners && wc && !isWebContentsDestroyed(wc)) {
       if (listeners.onNavigate && typeof wc.removeListener === 'function') {
         try { wc.removeListener('did-navigate', listeners.onNavigate); } catch {}
       }
-      if (listeners.onDetach && wc.debugger && typeof wc.debugger.removeListener === 'function') {
-        try { wc.debugger.removeListener('detach', listeners.onDetach); } catch {}
-      }
-      if (listeners.onMessage && wc.debugger && typeof wc.debugger.removeListener === 'function') {
-        try { wc.debugger.removeListener('message', listeners.onMessage); } catch {}
-      }
+      try {
+        const dbg = wc.debugger;
+        if (listeners.onDetach && dbg && typeof dbg.removeListener === 'function') {
+          dbg.removeListener('detach', listeners.onDetach);
+        }
+        if (listeners.onMessage && dbg && typeof dbg.removeListener === 'function') {
+          dbg.removeListener('message', listeners.onMessage);
+        }
+      } catch {}
     }
     this.cdpListeners.delete(wcId);
   }
@@ -1695,11 +1741,11 @@ export class TabDevToolsHost {
    * recovery attempt can re-attach cleanly without sitting behind a 5s draining quarantine.
    */
   private resetHungCdpTransport(wc: Electron.WebContents): void {
-    if (!wc || (typeof wc.isDestroyed === 'function' && wc.isDestroyed())) return;
-    const wcId = wc.id;
+    const wcId = safeWebContentsId(wc);
+    if (wcId === undefined) return;
     this.cleanupCdpTarget(wcId);
     try {
-      if (wc.debugger && typeof wc.debugger.isAttached === 'function' && wc.debugger.isAttached() && typeof wc.debugger.detach === 'function') {
+      if (!isWebContentsDestroyed(wc) && wc.debugger && typeof wc.debugger.isAttached === 'function' && wc.debugger.isAttached() && typeof wc.debugger.detach === 'function') {
         wc.debugger.detach();
       }
     } catch {}
@@ -1710,19 +1756,27 @@ export class TabDevToolsHost {
    * resets clear `cdpPageEnabledWebContents` so re-attaching re-enables cleanly.
    */
   private async ensureCdpPageEnabled(wc: Electron.WebContents, timeoutMs?: number): Promise<void> {
-    if (!wc || wc.isDestroyed()) return;
-    const wcId = wc.id;
-    if (
-      this.cdpAttachedWebContents.has(wcId) &&
-      wc.debugger &&
-      typeof wc.debugger.isAttached === 'function' &&
-      !wc.debugger.isAttached()
-    ) {
-      this.cleanupCdpTarget(wcId);
+    if (isWebContentsDestroyed(wc)) return;
+    const wcId = safeWebContentsId(wc);
+    if (wcId !== undefined) {
+      let debuggerDetached = false;
+      try {
+        debuggerDetached = Boolean(
+          this.cdpAttachedWebContents.has(wcId) &&
+          wc.debugger &&
+          typeof wc.debugger.isAttached === 'function' &&
+          !wc.debugger.isAttached()
+        );
+      } catch {
+        debuggerDetached = true;
+      }
+      if (debuggerDetached) {
+        this.cleanupCdpTarget(wcId);
+      }
+      if (this.cdpPageEnabledWebContents.has(wcId)) return;
     }
-    if (this.cdpPageEnabledWebContents.has(wcId)) return;
     await this.sendCdpCommand(wc, 'Page.enable', {}, timeoutMs);
-    if (!wc.isDestroyed() && !this.cdpDrainingTargets.has(wcId)) {
+    if (wcId !== undefined && !isWebContentsDestroyed(wc) && !this.cdpDrainingTargets.has(wcId)) {
       this.cdpPageEnabledWebContents.add(wcId);
     }
   }
@@ -1736,16 +1790,34 @@ export class TabDevToolsHost {
    * an input command frozen by a dialog may be holding.
    */
   public armJsDialogs(wc: Electron.WebContents): void {
-    if (this.jsDialogsDisposed || !wc || wc.isDestroyed()) return;
+    if (this.jsDialogsDisposed || isWebContentsDestroyed(wc)) return;
     if (this.isPersonalOwnerWebContents(wc)) return;
-    const dbg = wc.debugger;
-    if (!dbg || typeof dbg.on !== 'function' || typeof dbg.sendCommand !== 'function' || typeof dbg.isAttached !== 'function' || typeof dbg.attach !== 'function') return;
-    const wcId = wc.id;
-    if (!this.jsDialogArmed.has(wcId)) {
-      this.jsDialogArmed.add(wcId);
+    let dbg: Electron.Debugger | undefined;
+    let wcId: number | undefined;
+    try {
+      dbg = wc.debugger;
+      wcId = safeWebContentsId(wc);
+    } catch {
+      return;
+    }
+    if (
+      wcId === undefined ||
+      !dbg ||
+      typeof dbg.on !== 'function' ||
+      typeof dbg.sendCommand !== 'function' ||
+      typeof dbg.isAttached !== 'function' ||
+      typeof dbg.attach !== 'function'
+    ) {
+      return;
+    }
+    const armedWcId = wcId;
+    if (!this.jsDialogArmed.has(armedWcId)) {
+      this.jsDialogArmed.add(armedWcId);
       dbg.on('message', (_event: Electron.Event, method: string, params: Record<string, unknown>) => {
-        this.jsDialogs.handleCdpMessage(wcId, method, params);
-        if (method === 'Page.javascriptDialogOpening') this.recordJsDialogBoxContext(wc);
+        this.jsDialogs.handleCdpMessage(armedWcId, method, params);
+        if (method === 'Page.javascriptDialogOpening' && !this.jsDialogsDisposed && !isWebContentsDestroyed(wc)) {
+          this.recordJsDialogBoxContext(wc);
+        }
       });
       // A detach ends the debugger session, never the page's dialog: the page stays parked in it, and
       // re-enabling Page under a dialog cannot report it, so forgetting the record here left a parked
@@ -1754,34 +1826,53 @@ export class TabDevToolsHost {
       // A committed navigation and a gone renderer clear it below.
       dbg.on('detach', () => {
         setImmediate(() => {
-          if (!this.isPersonalOwnerWebContents(wc)) this.armJsDialogs(wc);
+          if (this.jsDialogsDisposed) return;
+          if (isWebContentsDestroyed(wc)) {
+            this.jsDialogArmed.delete(armedWcId);
+            this.jsDialogs.forget(armedWcId);
+            return;
+          }
+          try {
+            if (!this.isPersonalOwnerWebContents(wc)) this.armJsDialogs(wc);
+          } catch {}
         });
       });
       if (typeof wc.on === 'function') {
         // A committed main-frame document is one the dialog no longer belongs to: a page parked in a
         // dialog cannot navigate, so this is proof the dialog was answered.
-        wc.on('did-navigate', () => this.jsDialogs.markClosed(wcId));
-        wc.on('render-process-gone', () => this.jsDialogs.markClosed(wcId));
+        wc.on('did-navigate', () => this.jsDialogs.markClosed(armedWcId));
+        wc.on('render-process-gone', () => this.jsDialogs.markClosed(armedWcId));
         wc.once('destroyed', () => {
-          this.jsDialogArmed.delete(wcId);
-          this.jsDialogs.forget(wcId);
+          this.jsDialogArmed.delete(armedWcId);
+          this.jsDialogs.forget(armedWcId);
         });
       }
     }
-    if (!dbg.isAttached()) {
+    let attached = false;
+    try {
+      if (isWebContentsDestroyed(wc)) return;
+      attached = dbg.isAttached();
+    } catch {
+      return;
+    }
+    if (!attached) {
       try {
         dbg.attach('1.3');
-        this.cdpAttachedByHost.add(wcId);
-        this.cdpWebContentsRefs.set(wcId, wc);
+        this.cdpAttachedByHost.add(armedWcId);
+        this.cdpWebContentsRefs.set(armedWcId, wc);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (!msg.includes('Already attached')) {
-          console.warn(`[TabDevToolsHost] dialog tracking could not attach to WebContents ${wcId}: ${msg}`);
+          console.warn(`[TabDevToolsHost] dialog tracking could not attach to WebContents ${armedWcId}: ${msg}`);
           return;
         }
       }
     }
-    dbg.sendCommand('Page.enable').catch(() => {});
+    try {
+      if (!isWebContentsDestroyed(wc)) {
+        Promise.resolve(dbg.sendCommand('Page.enable')).catch(() => {});
+      }
+    } catch {}
   }
 
   /**
@@ -1815,7 +1906,9 @@ export class TabDevToolsHost {
    */
   public findOpenJsDialog(tabId: string, paneId?: SplitPaneId): { wc: Electron.WebContents; paneId: SplitPaneId; dialog: OpenJsDialog } | undefined {
     for (const target of this.jsDialogTargets(tabId, paneId)) {
-      const dialog = this.jsDialogs.get(target.wc.id);
+      const targetWcId = safeWebContentsId(target.wc);
+      if (targetWcId === undefined) continue;
+      const dialog = this.jsDialogs.get(targetWcId);
       if (dialog) return { wc: target.wc, paneId: target.paneId, dialog };
     }
     return undefined;
@@ -1829,7 +1922,9 @@ export class TabDevToolsHost {
    */
   private recordJsDialogBoxContext(wc: Electron.WebContents): void {
     if (process.platform !== 'win32' || !process.versions.electron) return;
-    const dialog = this.jsDialogs.get(wc.id);
+    const wcId = safeWebContentsId(wc);
+    if (wcId === undefined) return;
+    const dialog = this.jsDialogs.get(wcId);
     if (!dialog) return;
     const title = jsDialogBoxTitle();
     const owner = jsDialogBoxOwner(wc);
@@ -1876,7 +1971,8 @@ export class TabDevToolsHost {
         if (id === tabId) continue;
         const panes: Array<[SplitPaneId, Electron.WebContents | undefined]> = [['desktop', record.view?.webContents], ['mobile', record.mobileView?.webContents]];
         for (const [pane, wc] of panes) {
-          const dialog = wc && !wc.isDestroyed() ? this.jsDialogs.get(wc.id) : undefined;
+          const parkedWcId = safeWebContentsId(wc);
+          const dialog = parkedWcId !== undefined ? this.jsDialogs.get(parkedWcId) : undefined;
           if (!dialog) continue;
           parked.push({ tabId: id, paneId: pane, dialog: describeJsDialog(dialog) });
           break;
@@ -1889,6 +1985,10 @@ export class TabDevToolsHost {
       );
     }
     const { wc, dialog } = open;
+    const wcId = safeWebContentsId(wc);
+    if (wcId === undefined) {
+      throw new CapabilityError('NO_DIALOG_OPEN', `Tab ${tabId} no longer shows the dialog; its WebContents was destroyed.`, { tabId, dialog: describeJsDialog(dialog) });
+    }
     const boxContext = this.jsDialogBoxContexts.get(dialog);
     const boxTitle = jsDialogBoxTitle();
     const freshOwned = (): bigint[] => (boxContext?.owner === undefined
@@ -1901,19 +2001,19 @@ export class TabDevToolsHost {
     let unownedBefore = freshUnowned();
     if (boxContext) {
       const showDeadline = dialog.openedAt + NATIVE_BOX_SHOW_WAIT_MS;
-      while (ownedBefore.length === 0 && unownedBefore.length === 0 && Date.now() < showDeadline && this.jsDialogs.get(wc.id) === dialog) {
+      while (ownedBefore.length === 0 && unownedBefore.length === 0 && Date.now() < showDeadline && !isWebContentsDestroyed(wc) && this.jsDialogs.get(wcId) === dialog) {
         await new Promise((resolve) => setTimeout(resolve, 25));
         ownedBefore = freshOwned();
         unownedBefore = freshUnowned();
       }
     }
-    if (this.jsDialogs.get(wc.id) !== dialog) {
+    if (isWebContentsDestroyed(wc) || this.jsDialogs.get(wcId) !== dialog) {
       throw new CapabilityError('NO_DIALOG_OPEN', `Tab ${tabId} no longer shows the dialog; it was answered elsewhere.`, { tabId, dialog: describeJsDialog(dialog) });
     }
     // The other open dialogs that could own one of the fresh boxes.
     const windowRivals = boxContext?.owner === undefined
       ? 0
-      : this.jsDialogs.entries().filter(([id, other]) => id !== wc.id && this.jsDialogBoxContexts.get(other)?.owner === boxContext.owner).length;
+      : this.jsDialogs.entries().filter(([id, other]) => id !== wcId && this.jsDialogBoxContexts.get(other)?.owner === boxContext.owner).length;
     let appRivals = -1;
     for (const tracker of liveJsDialogTrackers) appRivals += tracker.entries().length;
     const params: Record<string, unknown> = { accept };
@@ -1927,7 +2027,7 @@ export class TabDevToolsHost {
       if (/No dialog is showing/i.test(msg)) {
         // The page holds no dialog: the record outlived it (answered natively, or by the page going
         // away) and is the only thing keeping the tab refused. Clearing it is what frees the tab.
-        if (!this.jsDialogs.markClosedIf(wc.id, dialog)) {
+        if (!this.jsDialogs.markClosedIf(wcId, dialog)) {
           throw new CapabilityError('NO_DIALOG_OPEN', `Tab ${tabId} no longer shows the dialog; it was answered elsewhere.`, { tabId, dialog: describeJsDialog(dialog) });
         }
         return { tabId, open: false, paneId: open.paneId, dialog: describeJsDialog(dialog), stale: true };
@@ -1937,9 +2037,9 @@ export class TabDevToolsHost {
       clearTimeout(deadlineTimer);
     }
 
-    const closedEventSeen = await this.jsDialogs.waitClosed(wc.id, 1_000);
+    const closedEventSeen = await this.jsDialogs.waitClosed(wcId, 1_000);
     // The CDP answer succeeded, so the page holds its answer whether or not the event arrived.
-    if (!closedEventSeen) this.jsDialogs.markClosed(wc.id);
+    if (!closedEventSeen) this.jsDialogs.markClosed(wcId);
 
     let nativeBox: JsDialogAnswered['nativeBox'];
     if (!boxContext) {
@@ -1975,9 +2075,20 @@ export class TabDevToolsHost {
    */
   private async answerUnreportedJsDialog(tabId: string, paneId: SplitPaneId | undefined, accept: boolean): Promise<JsDialogAnswered | undefined> {
     for (const target of this.jsDialogTargets(tabId, paneId)) {
-      const dbg = target.wc.debugger;
-      if (this.jsDialogs.get(target.wc.id) || !dbg || typeof dbg.sendCommand !== 'function') continue;
-      if (typeof dbg.isAttached === 'function' && !dbg.isAttached()) continue;
+      const targetWcId = safeWebContentsId(target.wc);
+      if (targetWcId === undefined) continue;
+      let dbg: Electron.Debugger | undefined;
+      try {
+        dbg = target.wc.debugger;
+      } catch {
+        continue;
+      }
+      if (this.jsDialogs.get(targetWcId) || !dbg || typeof dbg.sendCommand !== 'function') continue;
+      try {
+        if (typeof dbg.isAttached === 'function' && !dbg.isAttached()) continue;
+      } catch {
+        continue;
+      }
       const { promise: deadline, reject: expire } = Promise.withResolvers<never>();
       const deadlineTimer = setTimeout(() => expire(new CapabilityError('EXECUTION_ERROR', 'Page.handleJavaScriptDialog did not answer within 5000ms', { tabId })), 5_000);
       try {
@@ -2156,7 +2267,12 @@ export class TabDevToolsHost {
       return { released: false, reason: `WebContents unavailable for tab '${targetId}'` };
     }
 
-    const state = this.trackerIsolation.get(wc.id);
+    const wcId = safeWebContentsId(wc);
+    if (wcId === undefined) {
+      return { released: false, reason: `WebContents unavailable for tab '${targetId}'` };
+    }
+
+    const state = this.trackerIsolation.get(wcId);
     if (!state) {
       return { released: false, reason: `Tracker isolation was not active for tab '${targetId}'` };
     }
@@ -2178,7 +2294,7 @@ export class TabDevToolsHost {
       state.releasePending = true;
       return { released: false, reason: outcome.reason };
     }
-    this.trackerIsolation.delete(wc.id);
+    this.trackerIsolation.delete(wcId);
     return { released: true };
   }
 
@@ -2186,7 +2302,7 @@ export class TabDevToolsHost {
   public isTrackerIsolationActive(tabId?: string, paneId?: SplitPaneId): boolean {
     const targetId = tabId || this.ctx.getActiveTabId();
     const target = this.ctx.getTabRecord(targetId);
-    if (target?.state.hibernated === true) return false;
+    if (target?.state?.hibernated === true) return false;
     const wc = this.ctx.getTabWebContents(targetId, paneId || target?.focusedPane);
     if (!wc || wc.isDestroyed()) return false;
     return this.trackerIsolation.has(wc.id);
@@ -2224,8 +2340,9 @@ export class TabDevToolsHost {
   }
 
   private isWebContentsDraining(wc: Electron.WebContents | null | undefined): boolean {
-    if (!wc || wc.isDestroyed()) return false;
-    return this.cdpDrainingTargets.has(wc.id);
+    const wcId = safeWebContentsId(wc);
+    if (wcId === undefined) return false;
+    return this.cdpDrainingTargets.has(wcId);
   }
 
   /** True while the target holds a timed-out in-flight CDP command. */
@@ -2282,7 +2399,7 @@ export class TabDevToolsHost {
 
     let resetPerformed = false;
     try {
-      if (wc.debugger.isAttached()) {
+      if (!isWebContentsDestroyed(wc) && wc.debugger.isAttached()) {
         wc.debugger.detach();
         resetPerformed = true;
       }
@@ -2317,9 +2434,15 @@ export class TabDevToolsHost {
         send: (method, params) => this.sendCdpCommand(wc, method, params ?? {}),
         onEvent: (handler) => {
           const listener = (_event: Electron.Event, method: string, params: Record<string, unknown>): void => handler(method, params ?? {});
-          wc.debugger.on('message', listener);
+          if (!isWebContentsDestroyed(wc)) {
+            wc.debugger.on('message', listener);
+          }
           return () => {
-            try { wc.debugger.removeListener('message', listener); } catch {}
+            try {
+              if (!isWebContentsDestroyed(wc)) {
+                wc.debugger.removeListener('message', listener);
+              }
+            } catch {}
           };
         },
       },
@@ -2578,7 +2701,8 @@ export class TabDevToolsHost {
     wc: Electron.WebContents,
     options: { nodeId?: number; selector?: string; objectId?: string; descriptor?: SemanticElementDescriptor } = {}
   ): Promise<Record<string, unknown> | null> {
-    if (!wc || wc.isDestroyed()) return null;
+    if (isWebContentsDestroyed(wc)) return null;
+    const wcId = safeWebContentsId(wc);
     try {
       await this.sendCdpCommand(wc, 'DOM.enable');
       await this.sendCdpCommand(wc, 'CSS.enable');
@@ -2693,7 +2817,7 @@ export class TabDevToolsHost {
       });
       if (!res) return null;
 
-      const urls = this.stylesheetUrls.get(wc.id);
+      const urls = wcId !== undefined ? this.stylesheetUrls.get(wcId) : undefined;
       if (!urls || urls.size === 0 || !Array.isArray(res.matchedCSSRules)) return res;
       return {
         ...res,
@@ -3273,9 +3397,9 @@ export class TabDevToolsHost {
     quality?: number,
     boundMs: number = NATIVE_VIEWPORT_RASTER_BOUND_MS
   ): Promise<{ bytes: Buffer | null; timedOut: boolean; uniform?: boolean; format?: 'png' | 'jpeg' }> {
-    if (!wc || (typeof wc.isDestroyed === 'function' && wc.isDestroyed())) return { bytes: null, timedOut: false };
+    if (isWebContentsDestroyed(wc)) return { bytes: null, timedOut: false };
     if (typeof wc.capturePage !== 'function') return { bytes: null, timedOut: false };
-    const wcId = typeof wc.id === 'number' ? wc.id : undefined;
+    const wcId = safeWebContentsId(wc);
     const poisonTtlMs = this.ctx.nativeRasterPoisonTtlMs ?? 15_000;
     if (wcId !== undefined) {
       const poisonedAt = this.nativeRasterPoisoned.get(wcId);
@@ -3383,17 +3507,18 @@ export class TabDevToolsHost {
     const isMobile = effectivePane === 'mobile';
     const wc = this.ctx.getTabWebContents(targetId, effectivePane);
     const targetPaneView = isMobile ? (target.mobileView || target.view) : target.view;
-    if (!wc || wc.isDestroyed()) {
+    if (!wc || isWebContentsDestroyed(wc)) {
       throw new Error(`WebContents not available for tab '${targetId}'`);
     }
+    const wcId = safeWebContentsId(wc);
     const mode = resolveCaptureMode(rect, options?.fullPage);
     const imageFormat: 'png' | 'jpeg' = options?.format === 'jpeg' ? 'jpeg' : 'png';
-    const drainingEntry = wc ? this.cdpDrainingTargets.get(wc.id) : undefined;
-    if (drainingEntry) {
+    const drainingEntry = wcId !== undefined ? this.cdpDrainingTargets.get(wcId) : undefined;
+    if (drainingEntry && wcId !== undefined) {
       throw new CaptureError(
         'TARGET_BUSY_DRAINING',
         `Target '${targetId}' is draining a timed-out CDP command; drain the target before capturing`,
-        { tabId: targetId, ...buildDrainRefusalDetails(drainingEntry, Date.now(), { wcId: wc.id }) }
+        { tabId: targetId, ...buildDrainRefusalDetails(drainingEntry, Date.now(), { wcId }) }
       );
     }
     const boundMs = Math.min(60_000, Math.max(1, options?.timeoutMs ?? 60_000));
@@ -3586,7 +3711,7 @@ export class TabDevToolsHost {
 
           if (!options?.skipQuiescence) {
             const settleStartedAt = Date.now();
-            const rawTabUrl = this.ctx.getTabUrl?.(targetId) ?? target.state.url ?? (typeof wc.getURL === 'function' ? wc.getURL() : '');
+            const rawTabUrl = this.ctx.getTabUrl?.(targetId) ?? target.state.url ?? safeWebContentsUrl(wc);
             let mutationObserverActive = true;
             if (rawTabUrl) {
               try {
@@ -3929,10 +4054,10 @@ export class TabDevToolsHost {
           let attemptPlan: RasterAttemptPlan | undefined;
           const nowMs = Date.now();
           const winState = this.ctx.getWindowPresentationState?.();
-          if (winState?.focused === true) {
-            this.paintingHostStickyUntil.delete(wc.id);
+          if (winState?.focused === true && wcId !== undefined) {
+            this.paintingHostStickyUntil.delete(wcId);
           }
-          const stickyUntil = this.paintingHostStickyUntil.get(wc.id) ?? 0;
+          const stickyUntil = wcId !== undefined ? (this.paintingHostStickyUntil.get(wcId) ?? 0) : 0;
           let stickyHandled = false;
           if (
             isForeground &&
@@ -3957,16 +4082,20 @@ export class TabDevToolsHost {
                 captureRes = painted.res;
                 fullPageSlices = painted.slices ?? null;
                 stickyHandled = true;
-                this.paintingHostStickyUntil.set(
-                  wc.id,
-                  Date.now() + (this.ctx.paintingHostStickyTtlMs ?? TabDevToolsHost.PAINTING_HOST_STICKY_TTL_MS)
-                );
-              } else {
-                this.paintingHostStickyUntil.delete(wc.id);
+                if (wcId !== undefined) {
+                  this.paintingHostStickyUntil.set(
+                    wcId,
+                    Date.now() + (this.ctx.paintingHostStickyTtlMs ?? TabDevToolsHost.PAINTING_HOST_STICKY_TTL_MS)
+                  );
+                }
+              } else if (wcId !== undefined) {
+                this.paintingHostStickyUntil.delete(wcId);
               }
             } catch (stickyErr: unknown) {
               phase.activationMs = Date.now() - activationStartedAt;
-              this.paintingHostStickyUntil.delete(wc.id);
+              if (wcId !== undefined) {
+                this.paintingHostStickyUntil.delete(wcId);
+              }
               if (
                 (stickyErr instanceof CaptureError && stickyErr.code === 'TARGET_BUSY_DRAINING') ||
                 (stickyErr instanceof Error && 'code' in stickyErr && (stickyErr as { code?: unknown }).code === 'TARGET_STALE')
@@ -4004,8 +4133,8 @@ export class TabDevToolsHost {
               const rasterOut = await dispatchVerificationRaster({ boundMs: attemptPlan.firstAttemptBoundMs });
               captureRes = rasterOut.res;
               fullPageSlices = rasterOut.slices ?? null;
-              if (isForeground) {
-                this.paintingHostStickyUntil.delete(wc.id);
+              if (isForeground && wcId !== undefined) {
+                this.paintingHostStickyUntil.delete(wcId);
               }
             } catch (err) {
             // Frame refusal occurs before dispatch: do not classify it as a
@@ -4032,9 +4161,9 @@ export class TabDevToolsHost {
                     captureRes = painted.res;
                     fullPageSlices = painted.slices ?? null;
                     recoveredViaPaintingHost = true;
-                    if (isForeground) {
+                    if (isForeground && wcId !== undefined) {
                       this.paintingHostStickyUntil.set(
-                        wc.id,
+                        wcId,
                         Date.now() + (this.ctx.paintingHostStickyTtlMs ?? TabDevToolsHost.PAINTING_HOST_STICKY_TTL_MS)
                       );
                     }
@@ -4120,9 +4249,9 @@ export class TabDevToolsHost {
                 if (hasRecoveryData && recoveryOut) {
                   captureRes = recoveryOut.res;
                   fullPageSlices = recoveryOut.slices ?? null;
-                  if (isForeground && attemptPlan.recoveryStrategy === 'painting-host') {
+                  if (isForeground && attemptPlan.recoveryStrategy === 'painting-host' && wcId !== undefined) {
                     this.paintingHostStickyUntil.set(
-                      wc.id,
+                      wcId,
                       Date.now() + (this.ctx.paintingHostStickyTtlMs ?? TabDevToolsHost.PAINTING_HOST_STICKY_TTL_MS)
                     );
                   }
@@ -4278,7 +4407,7 @@ export class TabDevToolsHost {
       // Guaranteed white background override clear with drain bypass
       try {
         const sendDirectBgClear = async () => {
-          if (!wc.isDestroyed() && wc.debugger && wc.debugger.isAttached()) {
+          if (!isWebContentsDestroyed(wc) && wc.debugger && wc.debugger.isAttached()) {
             await wc.debugger.sendCommand('Emulation.setDefaultBackgroundColorOverride', {}).catch(() => {});
           }
         };
@@ -4625,10 +4754,11 @@ export class TabDevToolsHost {
     await this.ensureTargetTabReady(targetId, target);
     const effectivePane = paneId || target.focusedPane;
     const wc = this.ctx.getTabWebContents(targetId, effectivePane);
-    if (!wc || wc.isDestroyed()) {
+    if (!wc || isWebContentsDestroyed(wc)) {
       throw new CapabilityError('TARGET_STALE', `Tab ${targetId} has no live web contents in pane ${effectivePane}`, { cause: 'tab-gone', tabId: targetId });
     }
-    const openDialog = this.jsDialogs.get(wc.id);
+    const wcId = safeWebContentsId(wc);
+    const openDialog = wcId !== undefined ? this.jsDialogs.get(wcId) : undefined;
     if (openDialog) throw dialogOpenError(openDialog, targetId);
     return this.ctx.withTabAgentWorking(targetId, async () => {
       const execute = async (): Promise<unknown> => {
@@ -4719,7 +4849,7 @@ export class TabDevToolsHost {
       const onDidStartNav = (_event: unknown, url?: string, isInPlace?: boolean, isMainFrame?: boolean): void => {
         // Sub-frame loads and same-document moves (pushState, hash) keep the script's context.
         if (isMainFrame === false || isInPlace === true) return;
-        const nextUrl = typeof url === 'string' && url ? url : (typeof wc.getURL === 'function' ? wc.getURL() : '');
+        const nextUrl = typeof url === 'string' && url ? url : safeWebContentsUrl(wc);
         sawMainFrameNavUrl = nextUrl;
         if (navGraceTimer === undefined) {
           navGraceTimer = setTimeout(() => navReject(navigatedError(nextUrl)), EVAL_NAVIGATION_GRACE_MS);
@@ -4737,7 +4867,7 @@ export class TabDevToolsHost {
       const { promise: hardWatchdogPromise, reject: hardReject } = Promise.withResolvers<never>();
       const hardTimer = setTimeout(async () => {
         try {
-          if (wc && !wc.isDestroyed()) {
+          if (!isWebContentsDestroyed(wc)) {
             await this.sendCdpCommand(wc, 'Runtime.terminateExecution', {}).catch(() => {});
           }
         } catch {}
@@ -4746,7 +4876,9 @@ export class TabDevToolsHost {
       // `executeJavaScript` stays pending while the page shows a dialog (the script itself may have
       // opened it); the caller gets the dialog instead of waiting out the hard ceiling.
       const { promise: dialogPromise, reject: dialogReject } = Promise.withResolvers<never>();
-      const stopDialogWatch = this.jsDialogs.onOpened(wc.id, (dialog) => dialogReject(dialogOpenError(dialog, targetId)));
+      const stopDialogWatch = wcId !== undefined
+        ? this.jsDialogs.onOpened(wcId, (dialog) => dialogReject(dialogOpenError(dialog, targetId)))
+        : () => {};
       try {
         const runner = async (): Promise<unknown> => {
           const paneView = effectivePane === 'mobile' ? (target.mobileView || target.view) : target.view;
@@ -4762,8 +4894,8 @@ export class TabDevToolsHost {
         return await Promise.race([runner(), navPromise, hardWatchdogPromise, dialogPromise]);
       } finally {
         stopDialogWatch();
-        if (typeof wc.removeListener === 'function') {
-          wc.removeListener('did-start-navigation', onDidStartNav);
+        if (!isWebContentsDestroyed(wc) && typeof wc.removeListener === 'function') {
+          try { wc.removeListener('did-start-navigation', onDidStartNav); } catch {}
         }
         if (navGraceTimer !== undefined) clearTimeout(navGraceTimer);
         clearTimeout(softTimer);
@@ -4801,10 +4933,11 @@ export class TabDevToolsHost {
     await this.ensureTargetTabReady(targetId, target);
     const effectivePane = paneId || target.focusedPane;
     const wc = this.ctx.getTabWebContents(targetId, effectivePane);
-    if (!wc || wc.isDestroyed()) {
+    if (!wc || isWebContentsDestroyed(wc)) {
       throw new CapabilityError('TARGET_STALE', `Tab ${targetId} has no live web contents in pane ${effectivePane}`, { cause: 'tab-gone', tabId: targetId });
     }
-    const openDialog = this.jsDialogs.get(wc.id);
+    const wcId = safeWebContentsId(wc);
+    const openDialog = wcId !== undefined ? this.jsDialogs.get(wcId) : undefined;
     if (openDialog) throw dialogOpenError(openDialog, targetId);
     const frame = await resolveChildFrame(wc, frameRef, targetId);
 
@@ -4844,7 +4977,9 @@ ${expression}
       // A dialog the framed script opens parks the page the same way a page script's does; the caller
       // gets the dialog instead of waiting out the hard ceiling for it.
       const { promise: dialogPromise, reject: dialogReject } = Promise.withResolvers<never>();
-      const stopDialogWatch = this.jsDialogs.onOpened(wc.id, (dialog) => dialogReject(dialogOpenError(dialog, targetId)));
+      const stopDialogWatch = wcId !== undefined
+        ? this.jsDialogs.onOpened(wcId, (dialog) => dialogReject(dialogOpenError(dialog, targetId)))
+        : () => {};
       try {
         const runner = async (): Promise<unknown> => {
           const paneView = effectivePane === 'mobile' ? (target.mobileView || target.view) : target.view;
@@ -5805,7 +5940,7 @@ ${expression}
     const listenersSnapshot = Array.from(this.cdpListeners.entries());
     for (const [wcId, listeners] of listenersSnapshot) {
       const wc = this.cdpWebContentsRefs.get(wcId);
-      if (wc && !wc.isDestroyed()) {
+      if (wc && !isWebContentsDestroyed(wc)) {
         try {
           if (listeners.onNavigate && typeof wc.removeListener === 'function') {
             wc.removeListener('did-navigate', listeners.onNavigate);
@@ -5824,9 +5959,11 @@ ${expression}
     const attachedByHostSnapshot = Array.from(this.cdpAttachedByHost);
     for (const wcId of attachedByHostSnapshot) {
       const wc = this.cdpWebContentsRefs.get(wcId);
-      if (wc && !wc.isDestroyed() && wc.debugger && wc.debugger.isAttached()) {
+      if (wc && !isWebContentsDestroyed(wc)) {
         try {
-          wc.debugger.detach();
+          if (wc.debugger && wc.debugger.isAttached()) {
+            wc.debugger.detach();
+          }
         } catch {}
       }
     }
