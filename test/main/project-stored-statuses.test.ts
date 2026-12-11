@@ -12,9 +12,9 @@ import { installElectronStub } from '../support/electron-stub';
 
 installElectronStub();
 
-import { installShellForTesting, projectRegistry, projectStoredStatuses } from '../../src/main/index';
+import { projectRegistry, projectStoredStatuses } from '../../src/main/index';
+import { TerminalManager } from '../../src/main/browser/terminal-manager';
 import { ProjectPreferences } from '../../src/main/project/project-preferences';
-import type { ProjectWindowShell } from '../../src/main/browser/project-window-shell';
 
 const P_OK = 'project-00000000-0000-4000-8000-0000000000f1';
 const W_OK = 'workspace-00000000-0000-4000-8000-0000000000f1';
@@ -26,7 +26,6 @@ const P_GONE_LIVE = 'project-00000000-0000-4000-8000-0000000000f3';
 const W_GONE_LIVE = 'workspace-00000000-0000-4000-8000-0000000000f3';
 
 let tmpDir = '';
-let releaseLiveShell: (() => void) | undefined;
 
 describe('Project stored statuses', () => {
   before(() => {
@@ -43,16 +42,17 @@ describe('Project stored statuses', () => {
     projectRegistry.closeProject(P_GONE_CLOSED);
     fs.rmSync(make(P_GONE_OPEN, W_GONE_OPEN, 'gone-open'), { recursive: true, force: true });
     fs.rmSync(make(P_GONE_LIVE, W_GONE_LIVE, 'gone-live'), { recursive: true, force: true });
-    const fakeShell = {
-      owner: { kind: 'project', projectId: P_GONE_LIVE },
-      window: { isDestroyed: () => false },
-    } as unknown as ProjectWindowShell;
-    releaseLiveShell = installShellForTesting(fakeShell);
+    const holder = TerminalManager as unknown as { instance?: unknown };
+    holder.instance = {
+      listSessions: () => [{ id: 's-live', state: 'running' }],
+      sessionOwnerKey: (id: string) => (id === 's-live' ? `project:${P_GONE_LIVE}` : undefined),
+      sessionCapsuleId: () => undefined,
+      closeSession: async () => true,
+    };
   });
 
   after(() => {
-    releaseLiveShell?.();
-    releaseLiveShell = undefined;
+    (TerminalManager as unknown as { instance?: unknown }).instance = undefined;
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
   });
 
