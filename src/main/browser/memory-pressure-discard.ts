@@ -1,5 +1,5 @@
 /**
- * Urgent page discard under memory pressure, after Chromium's urgent discarding (as Orca ports it):
+ * Urgent page discard under memory pressure, after Chromium's own urgent discarding:
  * while the machine is critically short of memory, every sample frees the one page that has been out
  * of sight the longest, provided it has been hidden at least `URGENT_HIDDEN_MS`. Healthy memory frees
  * nothing; the idle sweep stays the only discarder then.

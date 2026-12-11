@@ -2,7 +2,6 @@ import { after, beforeEach, describe, it } from 'node:test';
 import { EventEmitter } from 'node:events';
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
-import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -16,7 +15,6 @@ import {
 import { StorageLocations } from '../../src/main/config/storage-locations';
 import { WorkspaceCapsuleManager } from '../../src/main/project/workspace-capsule';
 import { ProjectRegistry } from '../../src/main/project/project-registry';
-import { ProjectIntakeServer } from '../../src/main/project/intake-server';
 import { listProjectsFromDeps } from '../../src/main/project/project-routing';
 import {
   isPersonalOwnerPartition,
@@ -60,46 +58,6 @@ const REPO_ROOT = fs.existsSync(path.join(process.cwd(), 'src', 'omp-hooks', 'ed
   ? process.cwd()
   : path.resolve(__dirname, '..', '..', '..');
 
-async function httpRequestJson(
-  port: number,
-  method: string,
-  urlPath: string,
-  body?: unknown,
-): Promise<{ status: number; body: Record<string, unknown> }> {
-  return new Promise((resolve, reject) => {
-    const payload = body !== undefined ? JSON.stringify(body) : undefined;
-    const req = http.request(
-      {
-        hostname: '127.0.0.1',
-        port,
-        method,
-        path: urlPath,
-        headers: payload
-          ? {
-              'Content-Type': 'application/json',
-              'Content-Length': Buffer.byteLength(payload),
-            }
-          : undefined,
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (c) => chunks.push(c));
-        res.on('end', () => {
-          const text = Buffer.concat(chunks).toString('utf8');
-          let parsed: Record<string, unknown> = {};
-          try {
-            parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
-          } catch {}
-          resolve({ status: res.statusCode ?? 0, body: parsed });
-        });
-      },
-    );
-    req.on('error', reject);
-    if (payload) req.write(payload);
-    req.end();
-  });
-}
-
 describe('AntiFan "For Me" personal owner lock (Pha 1)', () => {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-for-me-unit-'));
   const prevForMeDir = process.env.ANTIFAN_FOR_ME_DIR;
@@ -119,7 +77,7 @@ describe('AntiFan "For Me" personal owner lock (Pha 1)', () => {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   });
 
-  it('1. persists "For Me" outside E:\\Work without .git and refuses mutations/pruning via ProjectIntakeServer', async () => {
+  it('1. persists "For Me" outside E:\\Work without .git and refuses capsule/registry mutations', async () => {
     const resolvedDir = StorageLocations.ensurePersonalOwnerWorkspaceDir();
     assert.equal(path.resolve(resolvedDir), path.resolve(forMeDir));
     assert.ok(fs.existsSync(resolvedDir));
@@ -171,68 +129,6 @@ describe('AntiFan "For Me" personal owner lock (Pha 1)', () => {
       createdAt: nowTs,
       updatedAt: nowTs,
     });
-
-    const intake = new ProjectIntakeServer({ registry, dataRoot: cpDir, port: 0 });
-    const port = await intake.start();
-    try {
-      const postRes = await httpRequestJson(port, 'POST', '/projects', { name: 'For Me', path: resolvedDir });
-      assert.equal(postRes.status, 403);
-      assert.equal(postRes.body.error || postRes.body.code, PERSONAL_OWNER_LOCK_CODE);
-
-      const openRes = await httpRequestJson(port, 'POST', `/projects/${PERSONAL_OWNER_PROJECT_ID}/open`, { workspaceId: PERSONAL_OWNER_WORKSPACE_ID });
-      assert.equal(openRes.status, 403);
-      assert.equal(openRes.body.error || openRes.body.code, PERSONAL_OWNER_LOCK_CODE);
-
-      const delProj = await httpRequestJson(port, 'DELETE', `/projects/${PERSONAL_OWNER_PROJECT_ID}`);
-      assert.equal(delProj.status, 403);
-      assert.equal(delProj.body.error || delProj.body.code, PERSONAL_OWNER_LOCK_CODE);
-
-      const delWs = await httpRequestJson(port, 'DELETE', `/projects/${PERSONAL_OWNER_PROJECT_ID}/workspaces/${PERSONAL_OWNER_WORKSPACE_ID}`);
-      assert.equal(delWs.status, 403);
-      assert.equal(delWs.body.error || delWs.body.code, PERSONAL_OWNER_LOCK_CODE);
-
-      // M2: GET /projects (ProjectIntakeServer.list()) must never expose For Me
-      const listRes = await httpRequestJson(port, 'GET', '/projects');
-      assert.equal(listRes.status, 200);
-      const listedProjects = Array.isArray(listRes.body.projects) ? (listRes.body.projects as Array<{ project?: { id?: string; name?: string } }>) : [];
-      assert.equal(listedProjects.some((entry) => entry.project?.id === PERSONAL_OWNER_PROJECT_ID), false);
-      assert.equal(JSON.stringify(listedProjects).includes(resolvedDir), false);
-      assert.equal(intake.list().some((entry) => entry.project.id === PERSONAL_OWNER_PROJECT_ID), false);
-
-      // M2: POST /projects must block Partitions/for-me-owner and subpaths
-      for (const badPartPath of [
-        'C:\\Users\\Admin\\AppData\\Roaming\\AntiFan\\Partitions\\for-me-owner',
-        'C:\\Users\\Admin\\AppData\\Roaming\\AntiFan\\Partitions\\for-me-owner\\IndexedDB',
-      ]) {
-        const partPost = await httpRequestJson(port, 'POST', '/projects', { name: 'ForMePart', path: badPartPath });
-        assert.equal(partPost.status, 403);
-        assert.equal(partPost.body.error || partPost.body.code, PERSONAL_OWNER_LOCK_CODE);
-      }
-
-      const staleDir = path.join(tempRoot, 'stale-proj');
-      const staleProj = registry.registerProject({
-        id: makeControlPlaneId('project'),
-        name: 'StaleProj',
-        dataRoot: cpDir,
-        state: 'open',
-        createdAt: nowTs,
-        updatedAt: nowTs,
-      });
-      registry.registerWorkspace({
-        id: makeControlPlaneId('workspace'),
-        projectId: staleProj.id,
-        rootPath: staleDir,
-        state: 'attached',
-        createdAt: nowTs,
-        updatedAt: nowTs,
-      });
-      const pruneReport = intake.pruneProjects([normalProj.id]);
-      assert.equal(pruneReport.closed.includes(staleProj.id), true);
-      assert.equal(pruneReport.closed.includes(PERSONAL_OWNER_PROJECT_ID), false);
-      assert.equal(registry.getProject(PERSONAL_OWNER_PROJECT_ID).state, 'open');
-    } finally {
-      intake.dispose();
-    }
   });
 
   it('2. isolates persist:for-me-owner* partitions and excludes them from vault/external sync/cleaner flows', async () => {

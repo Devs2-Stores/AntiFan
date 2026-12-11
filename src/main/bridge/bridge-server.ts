@@ -730,7 +730,7 @@ export class BridgeServer {
   /**
    * Installs the first-pairing project seam. Called with a pairing client's cwd when that cwd
    * matched no open project; the app creates (or reopens) the capsule/project/workspace for it
-   * and surfaces the project window. Gated by the caller: only clients that opt in (the Orca
+   * and surfaces the project window. Gated by the caller: only clients that opt in (an agent
    * MCP launcher) trigger it, so an arbitrary cwd never mints a project.
    */
   public setWorkspaceBootstrap(
@@ -1830,7 +1830,7 @@ export class BridgeServer {
                   originTerminalSessionId: terminalSessionId,
                 });
               }
-              // A first-ever session in a folder (an Orca worktree on its first launch) has no
+              // A first-ever session in a folder (an agent worktree on its first launch) has no
               // project yet, so the cwd fallback lands on the default workspace. The client that
               // opts in asks the app to resolve-or-mint the project for that exact cwd and
               // surface its window; the same fallback then resolves the real project. Gated by
