@@ -128,13 +128,20 @@ public static class AntiFanWin32
 }
 
 function Get-AgentWindowHandle {
-  # The agent terminal lives inside the AntiFan app, so its taskbar button is the
-  # target: flashing it marks the exact window the user has to look at.
+  # The caller spawns this alert, so its ancestor chain names the window that must
+  # be raised. Walking parents keeps the flash on whichever host runs the agent -
+  # no process-name allowlist to drift out of date.
   try {
-    $owner = Get-Process -Name 'antifan', 'electron' -ErrorAction SilentlyContinue |
-      Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } |
-      Select-Object -First 1
-    if ($owner) { return $owner.MainWindowHandle }
+    $cursor = $PID
+    for ($depth = 0; $depth -lt 8; $depth++) {
+      $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $cursor" -ErrorAction SilentlyContinue
+      if (-not $proc) { break }
+      $parentId = [int]$proc.ParentProcessId
+      if ($parentId -le 0) { break }
+      $parent = Get-Process -Id $parentId -ErrorAction SilentlyContinue
+      if ($parent -and $parent.MainWindowHandle -ne [IntPtr]::Zero) { return $parent.MainWindowHandle }
+      $cursor = $parentId
+    }
   } catch { }
   return [IntPtr]::Zero
 }
