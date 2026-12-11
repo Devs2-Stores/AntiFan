@@ -77,32 +77,7 @@ async function loadManagerWithProjects(): Promise<StandaloneHarness> {
   return harness;
 }
 
-<<<<<<< HEAD
-describe('hub project appearance', () => {
-  it('wears the project id and colour on the project header', async () => {
-    const harness = await loadManagerWithProjects();
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-describe('hub project appearance', () => {
-  it('wears the project id, star state and colour on the project header', async () => {
-    const harness = await loadManagerWithProjects();
-=======
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
 
-<<<<<<< HEAD
-    const header = harness.tabsRoot.querySelector('.terminal-tab-category-header[data-project-id="p1"]');
-    assert.ok(header);
-    assert.strictEqual(header.getAttribute('data-project-id'), 'p1');
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-    const header = harness.tabsRoot.querySelector('.terminal-tab-category-header[data-project-id="p1"]');
-    assert.ok(header);
-    assert.strictEqual(header.getAttribute('data-project-id'), 'p1');
-    assert.strictEqual(header.classList.contains('is-project-starred'), true);
-
-    const star = header.querySelector('[data-role="project-star"]');
-    assert.ok(star);
-    assert.strictEqual(star.getAttribute('aria-pressed'), 'true');
-    assert.strictEqual(star.textContent, '★');
-=======
 describe('hub project appearance', () => {
   it('wears the project id, star state and colour on the folder header that owns it', async () => {
     const harness = await loadManagerWithProjects();
@@ -120,7 +95,6 @@ describe('hub project appearance', () => {
     assert.ok(star, 'a project-named section carries the star control');
     assert.strictEqual(star.getAttribute('aria-pressed'), 'true');
     assert.strictEqual(star.textContent, '★');
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
 
     const color = header.querySelector('[data-role="project-color"]');
     assert.ok(color, 'a project-named section carries the colour control');
@@ -134,25 +108,6 @@ describe('hub project appearance', () => {
     );
   });
 
-<<<<<<< HEAD
-  it('selects the project Web Hub on click and offers Web actions without terminal counts in right-click menu', async () => {
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-  it('writes the star flip through Main when the header menu toggles it', async () => {
-    const harness = await loadManagerWithProjects();
-    const header = harness.tabsRoot.querySelector('.terminal-tab-category-header[data-project-id="p1"]');
-    assert.ok(header);
-    pickHeaderMenuItem(harness, header, 'Bỏ đánh dấu sao');
-    await flush();
-
-    assert.deepStrictEqual(
-      JSON.parse(JSON.stringify(lastArgs(harness, 'setProjectAppearance'))),
-      [{ projectId: 'p1', starred: false }],
-    );
-    assert.strictEqual(header.classList.contains('is-project-starred'), false);
-  });
-
-  it('selects the project Web Hub on click and offers Web actions without terminal counts in right-click menu', async () => {
-=======
   it('writes the star flip through Main when the header menu toggles it', async () => {
     const harness = await loadManagerWithProjects();
     seed(harness, [
@@ -173,7 +128,6 @@ describe('hub project appearance', () => {
   });
 
   it('selects the project in the strip on a header click; the right-click menu opens the project without changing the selection and reads out its counts', async () => {
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
     const harness = await loadManagerWithProjects();
     seed(harness, [
       { id: 't-1', name: 'Terminal 1', state: 'running', ownerKey: 'project:p1', folderKey: 'e:\\work\\x', folderLabel: 'x', folderPath: 'E:\\Work\\x' },

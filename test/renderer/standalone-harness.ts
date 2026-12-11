@@ -68,38 +68,6 @@ export interface StandaloneApi {
   listProjects: () => Promise<{ candidates: unknown[] }>;
   answerProjectOpenPicker: (payload: unknown) => Promise<unknown>;
   onProjectOpenPicker: (listener: (payload: unknown) => void) => unknown;
-<<<<<<< HEAD
-  onProjectInventoryChanged?: (listener: () => void) => unknown;
-  projectWeb?: (payload?: { op?: string; projectId?: string; rect?: unknown; workspaceId?: string; workspaceRoot?: string }) => Promise<unknown>;
-  onProjectWebEvent?: (listener: (event: unknown) => void) => unknown;
-  setProjectAppearance?: (payload: unknown) => Promise<unknown>;
-  renameProject?: (payload: unknown) => Promise<unknown>;
-  removeProject?: (payload: unknown) => Promise<unknown>;
-  answerProjectRemove?: (payload: unknown) => Promise<unknown>;
-  setTerminalTabPrefs?: (prefs: unknown) => Promise<unknown>;
-  restartAntiFan?: () => Promise<{ ok: boolean; cancelled?: boolean; restarting?: boolean }>;
-  toggleFullScreen?: () => Promise<unknown>;
-  getInitialState?: () => Promise<unknown>;
-  personalOwnerLock?: {
-    getState: () => Promise<unknown>;
-    approve: (requestId: string, ttlMinutes?: 15 | 20 | 30) => Promise<unknown>;
-    deny: (requestId: string) => Promise<unknown>;
-    lockNow: (grantId?: string) => Promise<unknown>;
-    onStateChanged: (listener: (state: unknown) => void) => () => void;
-  };
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-  onProjectInventoryChanged?: (listener: () => void) => unknown;
-  projectWeb?: (payload?: { op?: string; projectId?: string; rect?: unknown; workspaceId?: string; workspaceRoot?: string }) => Promise<unknown>;
-  onProjectWebEvent?: (listener: (event: unknown) => void) => unknown;
-  setProjectAppearance?: (payload: unknown) => Promise<unknown>;
-  renameProject?: (payload: unknown) => Promise<unknown>;
-  removeProject?: (payload: unknown) => Promise<unknown>;
-  answerProjectRemove?: (payload: unknown) => Promise<unknown>;
-  setTerminalTabPrefs?: (prefs: unknown) => Promise<unknown>;
-  restartAntiFan?: () => Promise<{ ok: boolean; cancelled?: boolean; restarting?: boolean }>;
-  toggleFullScreen?: () => Promise<unknown>;
-  getInitialState?: () => Promise<unknown>;
-=======
   getBridgeStatus?: () => Promise<unknown>;
   onBridgeStatus?: (listener: (report: unknown) => void) => () => void;
   runControl?: (terminalSessionId: string, op: string, text?: string) => Promise<unknown>;
@@ -108,7 +76,6 @@ export interface StandaloneApi {
   capsuleSetBrief?: (capsuleId: string, brief: unknown) => Promise<unknown>;
   openInVSCode?: (path?: string) => Promise<unknown>;
   hostOs?: { platform: string; release: string };
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
   [key: string]: unknown;
 }
 
@@ -195,7 +162,6 @@ export class FakeElement {
   public title = '';
   public value = '';
   public draggable = false;
-  public hidden = false;
   public style = new FakeStyle();
   public tabIndex = -1;
   // data-* attributes live on `dataset` in the DOM; the renderer's modal state rows
@@ -397,11 +363,7 @@ export class FakeElement {
    * added `header .heading` — takes the same path with nothing to walk.
    */
   public matches(selector: string): boolean {
-    const alternatives = selector.split(',').map(part => part.trim()).filter(Boolean);
-    if (alternatives.length > 1) {
-      return alternatives.some(alternative => this.matches(alternative));
-    }
-    const chain = (alternatives[0] ?? '').replace(/:last-child/g, '').trim().split(/\s+/).filter(Boolean);
+    const chain = selector.replace(/:last-child/g, '').trim().split(/\s+/).filter(Boolean);
     if (chain.length === 0) return false;
     if (!this.matchesCompound(chain[chain.length - 1]!)) return false;
     let ancestor = this.parent;
@@ -516,20 +478,6 @@ export class FakeElement {
     return { width: 185, height: 175, top: 40, left: 60, right: 245, bottom: 215 };
   }
 
-<<<<<<< HEAD
-  public getClientRects(): unknown[] {
-    if (this.style.display === 'none' || this.hidden) return [];
-    if (this.classes.has('project-select-popover') && !this.classes.has('is-open')) return [];
-    return [{}];
-  }
-
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-  public getClientRects(): unknown[] {
-    return this.style.display === 'none' ? [] : [{}];
-  }
-
-=======
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
   private descendants(): FakeElement[] {
     const found: FakeElement[] = [];
     for (const child of this.children) {
@@ -732,14 +680,6 @@ export interface StandaloneHarness {
   emitProjectPicker(payload: unknown): void;
   /** Deliver Main's "project list moved" notice through `onProjectInventoryChanged`. */
   emitProjectInventoryChanged(): void;
-<<<<<<< HEAD
-  emitProjectWebEvent(event: unknown): void;
-  emitPersonalOwnerLockState(state: unknown): void;
-  projectWebEventListeners: Array<(event: unknown) => void>;
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-  emitProjectWebEvent(event: unknown): void;
-  projectWebEventListeners: Array<(event: unknown) => void>;
-=======
   /** Push a terminal data payload through the renderer's `onTerminalData` listener. */
   emitData(payload: unknown): void;
   /** Push a lightweight activity envelope through the renderer's `onTerminalActivity` listener. */
@@ -749,7 +689,6 @@ export interface StandaloneHarness {
   getSessions(): Array<Record<string, unknown>>;
   setActiveId(id: string): void;
   getActiveId(): string;
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
   renderTabs: () => void;
   syncTerminalPool: (allSessions: unknown[], currentActiveId: string, snapshot?: string, snapshotThroughSeq?: number) => void;
   /** The read-only transcript preview mounted for a sleeping active session. */
@@ -806,66 +745,20 @@ export function loadStandalone(options: {
   //                   > #tabsSidebarResizer
   //                   > #terminal
   const standaloneElement = new FakeElement('main');
-<<<<<<< HEAD
-  standaloneElement.className = 'standalone tabs-sidebar project-topbar-layout';
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-  standaloneElement.className = 'standalone tabs-sidebar';
-=======
   standaloneElement.className = 'standalone';
   // The header the sidebar's project chip lives in (`standalone.html`:
   // `main.standalone > header > div.heading`). It exists before the script runs because the
   // chip is appended to whatever heading is present at first paint.
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
   const headerElement = new FakeElement('header');
-  headerElement.className = 'project-topbar';
   const headingElement = new FakeElement('div');
   headingElement.className = 'heading';
   headerElement.appendChild(headingElement);
-  const projectSelectWrapElement = elementById('projectSelectWrap');
-  projectSelectWrapElement.className = 'project-select-wrap';
-  const projectSelectTriggerElement = new FakeElement('button', 'projectSelectTrigger');
-  projectSelectTriggerElement.registry = elements;
-  elements.set('projectSelectTrigger', projectSelectTriggerElement);
-  projectSelectTriggerElement.className = 'project-select-trigger';
-  projectSelectTriggerElement.setAttribute('aria-expanded', 'false');
-  const projectSelectDotElement = new FakeElement('span', 'projectSelectDot');
-  projectSelectDotElement.registry = elements;
-  elements.set('projectSelectDot', projectSelectDotElement);
-  projectSelectDotElement.className = 'project-select-dot';
-  const projectSelectLabelElement = new FakeElement('span', 'projectSelectLabel');
-  projectSelectLabelElement.registry = elements;
-  elements.set('projectSelectLabel', projectSelectLabelElement);
-  projectSelectLabelElement.className = 'project-select-label';
-  const projectSelectCountElement = new FakeElement('span', 'projectSelectCount');
-  projectSelectCountElement.registry = elements;
-  elements.set('projectSelectCount', projectSelectCountElement);
-  projectSelectCountElement.className = 'project-select-count';
-  projectSelectCountElement.hidden = true;
-  projectSelectTriggerElement.append(projectSelectDotElement, projectSelectLabelElement, projectSelectCountElement);
-  const projectTriggerColorElement = new FakeElement('input', 'projectTriggerColorInput');
-  projectTriggerColorElement.registry = elements;
-  elements.set('projectTriggerColorInput', projectTriggerColorElement);
-  projectTriggerColorElement.className = 'terminal-tab-project-color';
-  projectSelectWrapElement.append(projectSelectTriggerElement, projectTriggerColorElement);
-  headerElement.appendChild(projectSelectWrapElement);
-  const projectSelectPathHintElement = new FakeElement('span', 'projectSelectPathHint');
-  projectSelectPathHintElement.registry = elements;
-  elements.set('projectSelectPathHint', projectSelectPathHintElement);
-  projectSelectPathHintElement.className = 'project-select-path-hint';
-  projectSelectPathHintElement.hidden = true;
-  headerElement.appendChild(projectSelectPathHintElement);
   const headerActionsElement = new FakeElement('div');
   headerActionsElement.className = 'header-actions';
   headerElement.appendChild(headerActionsElement);
   standaloneElement.appendChild(headerElement);
-  const projectSelectBackdropElement = elementById('projectSelectBackdrop');
-  projectSelectBackdropElement.className = 'project-select-backdrop';
-  projectSelectBackdropElement.hidden = true;
-  standaloneElement.appendChild(projectSelectBackdropElement);
-  const controlsElement = new FakeElement('section', 'projectSelectPopover');
-  controlsElement.registry = elements;
-  elements.set('projectSelectPopover', controlsElement);
-  controlsElement.className = 'controls project-select-popover';
+  const controlsElement = new FakeElement('section');
+  controlsElement.className = 'controls';
   standaloneElement.appendChild(controlsElement);
   const tabsRootElement = elementById('terminalTabs');
   controlsElement.appendChild(tabsRootElement);
@@ -873,26 +766,6 @@ export function loadStandalone(options: {
   standaloneElement.appendChild(tabSidebarResizerElement);
   const tabStripElement = elementById('terminalTabStrip');
   standaloneElement.appendChild(tabStripElement);
-  const forMeUnlockBannerElement = elementById('forMeUnlockBanner');
-  forMeUnlockBannerElement.hidden = true;
-  forMeUnlockBannerElement.appendChild(elementById('forMeUnlockBannerText'));
-  forMeUnlockBannerElement.appendChild(elementById('forMeBannerLockNow'));
-  standaloneElement.appendChild(forMeUnlockBannerElement);
-  const forMeApprovalOverlayElement = elementById('forMeApprovalOverlay');
-  forMeApprovalOverlayElement.style.display = 'none';
-  forMeApprovalOverlayElement.setAttribute('role', 'dialog');
-  forMeApprovalOverlayElement.setAttribute('aria-modal', 'true');
-  forMeApprovalOverlayElement.append(
-    elementById('forMeApprovalPendingCount'),
-    elementById('forMeApprovalAgent'),
-    elementById('forMeApprovalAction'),
-    elementById('forMeApprovalTab'),
-    elementById('forMeApprovalUrlRow'),
-    elementById('forMeApprovalUrl'),
-    elementById('forMeApprovalDeny'),
-    elementById('forMeApprovalApprove'),
-  );
-  standaloneElement.appendChild(forMeApprovalOverlayElement);
   standaloneElement.appendChild(elementById('terminal'));
   standaloneElement.appendChild(elementById('terminal-main'));
 
@@ -963,7 +836,6 @@ export function loadStandalone(options: {
   const tabLayoutButtonElement = elementById('btnTerminalTabLayout');
 
   const documentKeydownListeners: Array<(event: KeyEventLike) => boolean | void> = [];
-  const documentClickListeners: Array<(event: KeyEventLike) => boolean | void> = [];
   const documentVisibilityListeners: Array<() => void> = [];
   // What `document.elementFromPoint` resolves to, set per test by `setElementFromPoint`.
   // Every stub element reports the same `getBoundingClientRect`, so coordinates cannot
@@ -994,16 +866,12 @@ export function loadStandalone(options: {
     elementFromPoint: () => elementFromPointHit,
     addEventListener: (type: string, listener: (event: KeyEventLike) => boolean | void) => {
       if (type === 'keydown') documentKeydownListeners.push(listener);
-      else if (type === 'click') documentClickListeners.push(listener);
       else if (type === 'visibilitychange') documentVisibilityListeners.push(listener as unknown as () => void);
     },
     removeEventListener: (type: string, listener: (event: KeyEventLike) => boolean | void) => {
       if (type === 'keydown') {
         const index = documentKeydownListeners.indexOf(listener);
         if (index >= 0) documentKeydownListeners.splice(index, 1);
-      } else if (type === 'click') {
-        const index = documentClickListeners.indexOf(listener);
-        if (index >= 0) documentClickListeners.splice(index, 1);
       } else if (type === 'visibilitychange') {
         const index = documentVisibilityListeners.indexOf(listener as unknown as () => void);
         if (index >= 0) documentVisibilityListeners.splice(index, 1);
@@ -1020,12 +888,9 @@ export function loadStandalone(options: {
       if (selector === '.standalone' || selector === 'main.standalone' || selector === 'main' || standaloneElement.matches(selector)) {
         return standaloneElement;
       }
-      return standaloneElement.querySelector(selector) ?? documentBodyElement.querySelector(selector);
+      return standaloneElement.querySelector(selector);
     },
-    querySelectorAll: (selector: string) => [
-      ...standaloneElement.querySelectorAll(selector),
-      ...documentBodyElement.querySelectorAll(selector),
-    ],
+    querySelectorAll: (selector: string) => standaloneElement.querySelectorAll(selector),
     readyState: 'complete',
     hidden: false,
   };
@@ -1097,16 +962,8 @@ export function loadStandalone(options: {
   const terminalActivityListeners: Array<(payload: unknown) => void> = [];
   const projectPickerListeners: Array<(payload: unknown) => void> = [];
   const projectInventoryListeners: Array<() => void> = [];
-<<<<<<< HEAD
-  const projectWebEventListeners: Array<(event: unknown) => void> = [];
-  const personalOwnerLockListeners: Array<(state: unknown) => void> = [];
-  let personalOwnerLockState: unknown = { pendingRequests: [], activeGrants: [] };
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-  const projectWebEventListeners: Array<(event: unknown) => void> = [];
-=======
   const bridgeStatusListeners: Array<(report: unknown) => void> = [];
   const runCardListeners: Array<(payload: unknown) => void> = [];
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
   const bridgeTarget: Record<string, unknown> = {
     getTerminalDelta: async () => null,
     splitTerminal: async () => '',
@@ -1128,28 +985,7 @@ export function loadStandalone(options: {
     // requestId exactly as Main's send would.
     onProjectOpenPicker: (listener: (payload: unknown) => void) => { projectPickerListeners.push(listener); },
     onProjectInventoryChanged: (listener: () => void) => { projectInventoryListeners.push(listener); },
-<<<<<<< HEAD
-    onProjectWebEvent: (listener: (event: unknown) => void) => { projectWebEventListeners.push(listener); },
-    personalOwnerLock: {
-      getState: async () => personalOwnerLockState,
-      approve: async () => ({ ok: true }),
-      deny: async () => ({ ok: true }),
-      lockNow: async () => ({ ok: true, revokedCount: 0 }),
-      onStateChanged: (listener: (state: unknown) => void) => {
-        personalOwnerLockListeners.push(listener);
-        return () => {
-          const idx = personalOwnerLockListeners.indexOf(listener);
-          if (idx >= 0) personalOwnerLockListeners.splice(idx, 1);
-        };
-      },
-    },
-    listProjects: async () => ({ candidates: [] as unknown[], stored: [] as unknown[] }),
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-    onProjectWebEvent: (listener: (event: unknown) => void) => { projectWebEventListeners.push(listener); },
-    listProjects: async () => ({ candidates: [] as unknown[], stored: [] as unknown[] }),
-=======
     listProjects: async () => ({ candidates: [] as unknown[] }),
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
     answerProjectOpenPicker: async () => ({ status: 'ACCEPTED' }),
     getBridgeStatus: async () => options.initialBridgeReport ?? {
       active: true,
@@ -1417,21 +1253,11 @@ export function loadStandalone(options: {
     setSessions: (list: unknown[]) => {
       vm.runInContext(`sessions = ${JSON.stringify(list)};`, context);
     },
-<<<<<<< HEAD
-    emitPersonalOwnerLockState: (state: unknown) => {
-      personalOwnerLockState = state;
-      for (const listener of [...personalOwnerLockListeners]) listener(state);
-    },
-    projectWebEventListeners,
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-    projectWebEventListeners,
-=======
     getSessions: () => read<Array<Record<string, unknown>>>('sessions'),
     setActiveId: (id: string) => {
       vm.runInContext(`activeId = ${JSON.stringify(id)};`, context);
     },
     getActiveId: () => read<string>('activeId'),
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
     renderTabs: read<StandaloneHarness['renderTabs']>('renderTabs'),
     syncTerminalPool: read<StandaloneHarness['syncTerminalPool']>('syncTerminalPool'),
     sleepPreview: () => read<FakeElement | null>('sleepPreviewEl'),

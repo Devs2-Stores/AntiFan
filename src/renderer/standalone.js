@@ -5,43 +5,9 @@ const tabsEl = document.getElementById('terminalTabs');
 // Sidebar layout: the sidebar lists projects only and this strip, above the terminal, holds
 // the selected project's terminals as tabs. A tab search falls back to rows in the sidebar.
 const tabStripEl = document.getElementById('terminalTabStrip');
-<<<<<<< HEAD
-const standaloneRoot = document.querySelector('.standalone');
-const tabsSidebarResizer = document.getElementById('tabsSidebarResizer');
-const toggleAnimationsBtn = document.getElementById('btnToggleAnimations');
-const projectSelectTrigger = document.getElementById('projectSelectTrigger');
-const projectSelectDot = document.getElementById('projectSelectDot');
-const projectSelectLabel = document.getElementById('projectSelectLabel');
-const projectSelectCount = document.getElementById('projectSelectCount');
-const projectSelectPathHint = document.getElementById('projectSelectPathHint');
-const projectTriggerColorInput = document.getElementById('projectTriggerColorInput');
-const projectSelectPopover = document.getElementById('projectSelectPopover') || document.querySelector('.controls');
-const projectSelectBackdrop = document.getElementById('projectSelectBackdrop');
-let projectSelectOpen = false;
-let colorPickerPending = false;
-let colorPickerPendingTimer = null;
-
-function markColorPickerPending() {
-  colorPickerPending = true;
-  clearTimeout(colorPickerPendingTimer);
-  colorPickerPendingTimer = setTimeout(() => {
-    colorPickerPending = false;
-    colorPickerPendingTimer = null;
-  }, 2500);
-}
-
-/** Project whose Web tab is selected and docked. */
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-const standaloneRoot = document.querySelector('.standalone');
-const tabsSidebarResizer = document.getElementById('tabsSidebarResizer');
-const toggleAnimationsBtn = document.getElementById('btnToggleAnimations');
-
-/** Project whose Web tab is selected and docked. */
-=======
 /** True while renderTabs places tab wraps in the strip instead of the sidebar. */
 let tabStripActive = false;
 /** A project picked in the sidebar that has no terminal to activate; dropped once the active tab moves. */
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
 let stripSelectedGroupKey = '';
 let stripSelectedAtActiveId = '';
 /** Strip group key -> the tab last active in it, so returning to a project reopens that tab. */
@@ -159,7 +125,6 @@ function applyShellScope(source) {
       if (changed && typeof renderTabs === 'function') renderTabs();
     });
   }
-  if (typeof renderForMeLockUi === 'function') renderForMeLockUi();
 }
 
 /**
@@ -667,16 +632,10 @@ function persistTerminalTabPrefs() {
     const result = api?.setTerminalTabPrefs?.({
       layout: terminalTabLayout,
       sidebarWidth: terminalSidebarWidth,
-<<<<<<< HEAD
-      collapsedCategories: Array.from(collapsedCategories).filter((key) => !isParentGroupKey(key)),
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-      collapsedCategories: Array.from(collapsedCategories),
-=======
       collapsedCategories: Array.from(collapsedCategories),
       categories: terminalCategories.slice(),
       categoryColors: Object.assign({}, categoryColors),
       starredCategories: Array.from(starredCategories),
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
       projectOrder: projectOrder.slice(),
     });
     if (result && typeof result.then === 'function') {
@@ -909,323 +868,11 @@ let promotedProjectKeys = new Set();
 let displayedProjectKeys = [];
 let promotionPending = false;
 let sidebarPointerInside = false;
-<<<<<<< HEAD
-let pointerProjectDrag = null;
-let swallowHeaderClick = false;
-let tabSearchQuery = '';
-let tabSearchActive = false;
-let tabSearchEmptyEl = null;
-
-function isProjectGroupKey(key) {
-  return typeof key === 'string' && key.startsWith(PROJECT_GROUP_PREFIX) && key.length > PROJECT_GROUP_PREFIX.length;
-}
-
-function isParentGroupKey(key) {
-  return typeof key === 'string' && key.startsWith(PARENT_GROUP_PREFIX) && key.length > PARENT_GROUP_PREFIX.length;
-}
-
-function isDerivedGroupKey(key) {
-  return isProjectGroupKey(key) || isParentGroupKey(key);
-}
-
-function derivedCategoryColorOf(key) {
-  let hash = 0;
-  for (let i = 0; i < key.length; i += 1) {
-    hash = ((hash * 31) + key.charCodeAt(i)) | 0;
-  }
-  return CATEGORY_CHIP_COLORS[Math.abs(hash) % CATEGORY_CHIP_COLORS.length];
-}
-
-function applyCollapsedCategories(list) {
-  collapsedCategories.clear();
-  if (!Array.isArray(list)) return;
-  for (const entry of list) {
-    // Folder-level collapse is window-local: saved keys from older builds must never hide a
-    // whole folder again after a restart.
-    if (typeof entry === 'string' && entry && !isParentGroupKey(entry)) collapsedCategories.add(entry);
-  }
-}
-
-function applyProjectOrder(list) {
-  projectOrder = Array.isArray(list) ? list.filter((entry) => typeof entry === 'string' && entry) : [];
-}
-
-function applyStoredProjectOrder() {
-  if (!projectOrder.length) return;
-  const slots = [];
-  const keys = [];
-  categoryOrder.forEach((key, index) => {
-    if (isProjectGroupKey(key)) { slots.push(index); keys.push(key); }
-  });
-  const rank = (key) => {
-    const i = projectOrder.indexOf(key.slice(PROJECT_GROUP_PREFIX.length));
-    return i === -1 ? Number.MAX_SAFE_INTEGER : i;
-  };
-  const sorted = keys
-    .map((key, i) => ({ key, i }))
-    .sort((a, b) => (rank(a.key) - rank(b.key)) || (a.i - b.i))
-    .map((entry) => entry.key);
-  slots.forEach((slot, i) => { categoryOrder[slot] = sorted[i]; });
-}
-
-function currentProjectKeys() {
-  return categoryOrder.filter((key) => isProjectGroupKey(key));
-}
-
-function commitProjectOrder(keys) {
-  const ids = keys.map((key) => key.slice(PROJECT_GROUP_PREFIX.length));
-  for (const id of projectOrder) if (!ids.includes(id)) ids.push(id);
-  projectOrder = ids;
-  renderTabs();
-  persistTerminalTabPrefs();
-}
-
-function moveProjectGroup(sourceKey, targetKey, after) {
-  if (!sourceKey || !targetKey || sourceKey === targetKey) return;
-  if (projectParentByKey.get(sourceKey) !== projectParentByKey.get(targetKey)) return;
-  const keys = currentProjectKeys();
-  if (!keys.includes(sourceKey) || !keys.includes(targetKey)) return;
-  keys.splice(keys.indexOf(sourceKey), 1);
-  keys.splice(keys.indexOf(targetKey) + (after ? 1 : 0), 0, sourceKey);
-  commitProjectOrder(keys);
-}
-
-function stepProjectGroup(key, delta) {
-  const parentKey = projectParentByKey.get(key);
-  const all = displayedProjectKeys.length ? displayedProjectKeys : currentProjectKeys();
-  const shown = all.filter((k) => projectParentByKey.get(k) === parentKey);
-  const from = shown.indexOf(key);
-  const to = from + delta;
-  if (from < 0 || to < 0 || to >= shown.length) return;
-  if (promotedProjectKeys.has(key) !== promotedProjectKeys.has(shown[to])) return;
-  moveProjectGroup(key, shown[to], delta > 0);
-}
-
-function parentFolderInfo(folderPath) {
-  const raw = typeof folderPath === 'string' ? folderPath.trim() : '';
-  if (!raw) return null;
-  const parts = raw.split(/[\\/]+/).filter(Boolean);
-  const windowsStyle = raw.includes('\\') || /^[a-zA-Z]:/.test(raw);
-  let path;
-  if (windowsStyle) {
-    const parentParts = parts.slice(0, -1);
-    if (parentParts.length === 0) return null;
-    const unc = raw.startsWith('\\\\') ? '\\\\' : '';
-    path = unc + parentParts.join('\\');
-    if (parentParts.length === 1 && !unc) path += '\\';
-  } else {
-    path = '/' + parts.slice(0, -1).join('/');
-  }
-  return { key: PARENT_GROUP_PREFIX + path.toLowerCase(), path, label: parentGroupLabel(path) };
-}
-
-function parentGroupLabel(path) {
-  const root = PARENT_LABEL_ROOT.toLowerCase();
-  const folded = path.toLowerCase();
-  if (folded === root) return PARENT_LABEL_ROOT.split('\\').pop().toUpperCase();
-  if (folded.startsWith(`${root}\\`)) {
-    return path.slice(root.length + 1).split('\\').filter(Boolean)
-      .map((segment) => segment.toUpperCase()).join(PARENT_LABEL_SEPARATOR);
-  }
-  return path;
-}
-
-function assignParentFolders(groups) {
-  projectParentByKey.clear();
-  for (const g of groups) {
-    if (!isProjectGroupKey(g.key)) continue;
-    const info = parentFolderInfo(projectWorkspacePaths.get(g.projectId) || g.folderPath);
-    g.parentKey = info ? info.key : OTHER_PARENT_KEY;
-    g.parentPath = info ? info.path : '';
-    g.parentLabel = info ? info.label : OTHER_PARENT_LABEL;
-    projectParentByKey.set(g.key, g.parentKey);
-  }
-}
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-let pointerProjectDrag = null;
-let swallowHeaderClick = false;
-let tabSearchQuery = '';
-let tabSearchActive = false;
-let tabSearchEmptyEl = null;
-
-function isProjectGroupKey(key) {
-  return typeof key === 'string' && key.startsWith(PROJECT_GROUP_PREFIX) && key.length > PROJECT_GROUP_PREFIX.length;
-}
-
-function isDerivedGroupKey(key) {
-  return isProjectGroupKey(key)
-    || (typeof key === 'string' && key.startsWith(PARENT_GROUP_PREFIX) && key.length > PARENT_GROUP_PREFIX.length);
-}
-
-function derivedCategoryColorOf(key) {
-  let hash = 0;
-  for (let i = 0; i < key.length; i += 1) {
-    hash = ((hash * 31) + key.charCodeAt(i)) | 0;
-  }
-  return CATEGORY_CHIP_COLORS[Math.abs(hash) % CATEGORY_CHIP_COLORS.length];
-}
-
-function applyCollapsedCategories(list) {
-  collapsedCategories.clear();
-  if (!Array.isArray(list)) return;
-  for (const entry of list) {
-    if (typeof entry === 'string' && entry) collapsedCategories.add(entry);
-  }
-}
-
-function applyProjectOrder(list) {
-  projectOrder = Array.isArray(list) ? list.filter((entry) => typeof entry === 'string' && entry) : [];
-}
-
-function applyStoredProjectOrder() {
-  if (!projectOrder.length) return;
-  const slots = [];
-  const keys = [];
-  categoryOrder.forEach((key, index) => {
-    if (isProjectGroupKey(key)) { slots.push(index); keys.push(key); }
-  });
-  const rank = (key) => {
-    const i = projectOrder.indexOf(key.slice(PROJECT_GROUP_PREFIX.length));
-    return i === -1 ? Number.MAX_SAFE_INTEGER : i;
-  };
-  const sorted = keys
-    .map((key, i) => ({ key, i }))
-    .sort((a, b) => (rank(a.key) - rank(b.key)) || (a.i - b.i))
-    .map((entry) => entry.key);
-  slots.forEach((slot, i) => { categoryOrder[slot] = sorted[i]; });
-}
-
-function currentProjectKeys() {
-  return categoryOrder.filter((key) => isProjectGroupKey(key));
-}
-
-function commitProjectOrder(keys) {
-  const ids = keys.map((key) => key.slice(PROJECT_GROUP_PREFIX.length));
-  for (const id of projectOrder) if (!ids.includes(id)) ids.push(id);
-  projectOrder = ids;
-  renderTabs();
-  persistTerminalTabPrefs();
-}
-
-function moveProjectGroup(sourceKey, targetKey, after) {
-  if (!sourceKey || !targetKey || sourceKey === targetKey) return;
-  if (projectParentByKey.get(sourceKey) !== projectParentByKey.get(targetKey)) return;
-  const keys = currentProjectKeys();
-  if (!keys.includes(sourceKey) || !keys.includes(targetKey)) return;
-  keys.splice(keys.indexOf(sourceKey), 1);
-  keys.splice(keys.indexOf(targetKey) + (after ? 1 : 0), 0, sourceKey);
-  commitProjectOrder(keys);
-}
-
-function stepProjectGroup(key, delta) {
-  const parentKey = projectParentByKey.get(key);
-  const all = displayedProjectKeys.length ? displayedProjectKeys : currentProjectKeys();
-  const shown = all.filter((k) => projectParentByKey.get(k) === parentKey);
-  const from = shown.indexOf(key);
-  const to = from + delta;
-  if (from < 0 || to < 0 || to >= shown.length) return;
-  if (promotedProjectKeys.has(key) !== promotedProjectKeys.has(shown[to])) return;
-  moveProjectGroup(key, shown[to], delta > 0);
-}
-
-function parentFolderInfo(folderPath) {
-  const raw = typeof folderPath === 'string' ? folderPath.trim() : '';
-  if (!raw) return null;
-  const parts = raw.split(/[\\/]+/).filter(Boolean);
-  const windowsStyle = raw.includes('\\') || /^[a-zA-Z]:/.test(raw);
-  let path;
-  if (windowsStyle) {
-    const parentParts = parts.slice(0, -1);
-    if (parentParts.length === 0) return null;
-    const unc = raw.startsWith('\\\\') ? '\\\\' : '';
-    path = unc + parentParts.join('\\');
-    if (parentParts.length === 1 && !unc) path += '\\';
-  } else {
-    path = '/' + parts.slice(0, -1).join('/');
-  }
-  return { key: PARENT_GROUP_PREFIX + path.toLowerCase(), path, label: parentGroupLabel(path) };
-}
-
-function parentGroupLabel(path) {
-  const root = PARENT_LABEL_ROOT.toLowerCase();
-  const folded = path.toLowerCase();
-  if (folded === root) return PARENT_LABEL_ROOT.split('\\').pop().toUpperCase();
-  if (folded.startsWith(`${root}\\`)) {
-    return path.slice(root.length + 1).split('\\').filter(Boolean)
-      .map((segment) => segment.toUpperCase()).join(PARENT_LABEL_SEPARATOR);
-  }
-  return path;
-}
-
-function assignParentFolders(groups) {
-  projectParentByKey.clear();
-  for (const g of groups) {
-    if (!isProjectGroupKey(g.key)) continue;
-    const info = parentFolderInfo(projectWorkspacePaths.get(g.projectId) || g.folderPath);
-    g.parentKey = info ? info.key : OTHER_PARENT_KEY;
-    g.parentPath = info ? info.path : '';
-    g.parentLabel = info ? info.label : OTHER_PARENT_LABEL;
-    projectParentByKey.set(g.key, g.parentKey);
-  }
-}
-=======
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
 
 function isSidebarReorderFrozen() {
   return sidebarPointerInside || Boolean(pointerProjectDrag) || Boolean(pointerTabDrag) || Boolean(dragSourceSessionId);
 }
 
-<<<<<<< HEAD
-function isProjectLive(projectId) {
-  if (!projectId) return false;
-  if (projectStatus.get(projectId) === 'LIVE') return true;
-  const web = webStateByProject[projectId];
-  return Boolean(web && (web.live === true || (typeof web.tabCount === 'number' && web.tabCount > 0)));
-}
-
-// Orca greys a project whose terminals are idle; the honest AntiFan equivalent is a hub
-// whose Web tabs are all hibernated. The window still lives (row stays clickable), but the
-// dot must not promise activity nothing is doing.
-function isProjectAwake(projectId) {
-  if (!projectId) return false;
-  const web = webStateByProject[projectId];
-  if (web && typeof web.awakeCount === 'number') return web.awakeCount > 0;
-  return isProjectLive(projectId);
-}
-
-function workspaceWebTabCount(ws) {
-  if (!ws || typeof ws !== 'object') return 0;
-  const byProject = ws.projectId ? webTabCountOf(ws.projectId) : 0;
-  if (byProject > 0) return byProject;
-  return typeof ws.tabCount === 'number' && ws.tabCount > 0 ? ws.tabCount : 0;
-}
-
-function isWorkspaceLive(ws) {
-  if (!ws || typeof ws !== 'object') return false;
-  if (ws.projectId) return isProjectAwake(ws.projectId);
-  if (ws.live === true || ws.status === 'LIVE') return true;
-  return workspaceWebTabCount(ws) > 0;
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-function isProjectLive(projectId) {
-  if (!projectId) return false;
-  if (projectStatus.get(projectId) === 'LIVE') return true;
-  const web = webStateByProject[projectId];
-  return Boolean(web && (web.live === true || (typeof web.tabCount === 'number' && web.tabCount > 0)));
-}
-
-function workspaceWebTabCount(ws) {
-  if (!ws || typeof ws !== 'object') return 0;
-  const byProject = ws.projectId ? webTabCountOf(ws.projectId) : 0;
-  if (byProject > 0) return byProject;
-  return typeof ws.tabCount === 'number' && ws.tabCount > 0 ? ws.tabCount : 0;
-}
-
-function isWorkspaceLive(ws) {
-  if (!ws || typeof ws !== 'object') return false;
-  if (ws.live === true || ws.status === 'LIVE') return true;
-  if (ws.projectId && isProjectLive(ws.projectId)) return true;
-  return workspaceWebTabCount(ws) > 0;
-=======
 /**
  * A section is held awake only by a running terminal tab. A split pane is part of the tab it
  * splits, so a pane on its own (its base already closed, the pane not yet reaped) is no
@@ -1233,18 +880,8 @@ function isWorkspaceLive(ws) {
  */
 function isAwakeTabRow(s) {
   return Boolean(s && s.state === 'running' && !s.splitOf);
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
 }
 
-<<<<<<< HEAD
-function isGroupEntryLive(group) {
-  if (!group || group.kind !== 'project') return false;
-  if (isProjectAwake(group.projectId)) return true;
-  return Array.isArray(group.workspaces) && group.workspaces.some(isWorkspaceLive);
-}
-
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-=======
 /**
  * Every manager section a row can land in: a project, or the folder/capsule fallback of a
  * row Main cannot attribute to a project. All of them move with the awake partition.
@@ -1253,21 +890,12 @@ function isGroupEntryLive(group) {
  * reachable now, so it must not vanish into a collapsed folder block just because its last
  * terminal closed. A section with any row (running or sleeping) keeps the row's rule.
  */
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
 function awakeProjectKeys(groups) {
   const keys = new Set();
   for (const g of groups) {
-<<<<<<< HEAD
-    if (isGroupEntryLive(g)) keys.add(g.key);
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-    if (!g || g.kind !== 'project') continue;
-    const anyWorkspaceLive = Array.isArray(g.workspaces) && g.workspaces.some(isWorkspaceLive);
-    if (isProjectLive(g.projectId) || anyWorkspaceLive) keys.add(g.key);
-=======
     if (!isDerivedGroupKey(g.key)) continue;
     if (g.items.some(isAwakeTabRow)) { keys.add(g.key); continue; }
     if (g.kind === 'project' && g.items.length === 0 && g.projectId && projectStatus.get(g.projectId) === 'LIVE') keys.add(g.key);
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
   }
   return keys;
 }
@@ -1296,42 +924,18 @@ function promoteAwakeProjects(groups) {
   }
   const headerless = [];
   const promoted = [];
-  const promotedProjectIds = new Set();
-  const promotedPaths = new Set();
-  const rest = [];
+  const blocks = new Map();
   for (const g of groups) {
     if (!isDerivedGroupKey(g.key)) {
       headerless.push(g);
     } else if (promotedProjectKeys.has(g.key)) {
       g.promoted = true;
       promoted.push(g);
-      if (g.projectId) promotedProjectIds.add(g.projectId);
-      const normPath = normalizePathForCompare(g.folderPath);
-      if (normPath) promotedPaths.add(normPath);
     } else {
-<<<<<<< HEAD
-      g.promoted = false;
-      rest.push(g);
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-      g.promoted = false;
       const block = blocks.get(g.parentKey);
       if (block) block.push(g);
       else blocks.set(g.parentKey, [g]);
-=======
-      const block = blocks.get(g.parentKey);
-      if (block) block.push(g);
-      else blocks.set(g.parentKey, [g]);
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
     }
-  }
-  const blocks = new Map();
-  for (const g of rest) {
-    if (g.projectId && promotedProjectIds.has(g.projectId)) continue;
-    const normPath = normalizePathForCompare(g.folderPath);
-    if (normPath && promotedPaths.has(normPath)) continue;
-    const block = blocks.get(g.parentKey);
-    if (block) block.push(g);
-    else blocks.set(g.parentKey, [g]);
   }
   const parentKeys = Array.from(blocks.keys()).filter((key) => key !== OTHER_PARENT_KEY).sort();
   if (blocks.has(OTHER_PARENT_KEY)) parentKeys.push(OTHER_PARENT_KEY);
@@ -1359,11 +963,10 @@ function buildParentInfo(groups) {
     if (!parentKey) continue;
     let entry = info.get(parentKey);
     if (!entry) {
-      entry = { key: parentKey, label: g.parentLabel, path: g.parentPath, names: [], hasLive: false };
+      entry = { key: parentKey, label: g.parentLabel, path: g.parentPath, names: [] };
       info.set(parentKey, entry);
     }
     entry.names.push(g.displayLabel || g.label);
-    if (isGroupEntryLive(g)) entry.hasLive = true;
   }
   return info;
 }
@@ -1392,28 +995,16 @@ if (tabsEl) {
     flushPendingPromotion();
   });
 }
-<<<<<<< HEAD
-window.addEventListener('focus', () => {
-  colorPickerPending = false;
-});
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-=======
 // Alt+Tab away with the pointer still over the sidebar fires no pointerleave.
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
 window.addEventListener('blur', () => {
   sidebarPointerInside = false;
   flushPendingPromotion();
-  if (!colorPickerPending) {
-    hideProjectHeaderMenu();
-    if (projectSelectOpen) closeProjectSelect();
-  }
 });
 // A drag can end outside the sidebar, after which no pointerleave will fire for it.
 window.addEventListener('pointerup', () => { setTimeout(flushPendingPromotion, 0); });
 window.addEventListener('dragend', () => { setTimeout(flushPendingPromotion, 0); });
 
 function isGroupCollapsed(key) {
-  // A search forces every group open so results cannot hide inside a collapsed folder.
   if (tabSearchActive) return false;
   return collapsedCategories.has(key) || (idleGroupKeys.has(key) && !expandedIdleGroups.has(key));
 }
@@ -1443,29 +1034,6 @@ function commitCategoryDrop(sourceId, header) {
   }
 }
 
-<<<<<<< HEAD
-function toggleCategoryCollapsed(key) {
-  if (!key) return;
-  if (isParentGroupKey(key)) {
-    if (isGroupCollapsed(key)) {
-      collapsedCategories.delete(key);
-    } else {
-      collapsedCategories.add(key);
-    }
-    persistTerminalTabPrefs();
-    renderTabs();
-    return;
-  }
-  if (collapsedCategories.has(key)) collapsedCategories.delete(key);
-  else collapsedCategories.add(key);
-  persistTerminalTabPrefs();
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-function toggleCategoryCollapsed(key) {
-  if (!key) return;
-  if (collapsedCategories.has(key)) collapsedCategories.delete(key);
-  else collapsedCategories.add(key);
-  persistTerminalTabPrefs();
-=======
 function commitTabReorder(sourceId, targetId) {
   if (!sourceId || !targetId || sourceId === targetId) return;
   const fromIdx = sessions.findIndex((x) => x.id === sourceId);
@@ -1484,7 +1052,6 @@ function commitTabReorder(sourceId, targetId) {
   const nextTo = sessions.findIndex((x) => x.id === targetId);
   if (nextTo === -1) return;
   sessions.splice(nextTo, 0, moved);
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
   renderTabs();
   if (api?.reorderTerminals) void api.reorderTerminals(sessions.map((x) => x.id));
 }
@@ -2050,16 +1617,6 @@ let projectStoredInfo = new Map();
 /** projectId -> workspace folder, from the open candidates and the stored inventory (stored wins). */
 let projectWorkspacePaths = new Map();
 
-const PERSONAL_OWNER_PROJECT_ID = 'project-00000000-0000-4000-8000-000000000002';
-
-function isPersonalOwnerProject(projectId) {
-  if (!projectId) return false;
-  if (projectId === PERSONAL_OWNER_PROJECT_ID) return true;
-  if (typeof projectAppearance !== 'undefined' && projectAppearance.get(projectId)?.personalOwnerOnly === true) return true;
-  if (typeof projectStoredInfo !== 'undefined' && projectStoredInfo.get(projectId)?.personalOwnerOnly === true) return true;
-  return false;
-}
-
 function ensureProjectAppearance() {
   if (projectAppearancePending) return projectAppearancePending;
   const read = (async () => {
@@ -2083,99 +1640,11 @@ function ensureProjectAppearance() {
             : (typeof candidate.title === 'string' ? candidate.title.trim() : ''),
         });
       }
-<<<<<<< HEAD
-      const candidates = Array.isArray(reply.candidates) ? reply.candidates : [];
-      const stored = Array.isArray(reply.stored) ? reply.stored : [];
-
-      const byId = new Map();
-      const orderedIds = [];
-      for (const row of [...candidates, ...stored]) {
-        if (!row || typeof row !== 'object' || typeof row.projectId !== 'string' || !row.projectId) continue;
-        const pid = row.projectId;
-        let rec = byId.get(pid);
-        if (!rec) {
-          rec = {
-            projectId: pid,
-            color: '',
-            starred: false,
-            personalOwnerOnly: pid === PERSONAL_OWNER_PROJECT_ID,
-            name: '',
-            workspacePath: '',
-            status: '',
-            statusReason: '',
-            parentProjectId: '',
-            role: '',
-            workspaces: [],
-          };
-          byId.set(pid, rec);
-          orderedIds.push(pid);
-        }
-        if (typeof row.color === 'string' && row.color) rec.color = row.color;
-        if (row.starred === true) rec.starred = true;
-        if (row.personalOwnerOnly === true) rec.personalOwnerOnly = true;
-        const rowName = typeof row.name === 'string' && row.name.trim()
-          ? row.name.trim()
-          : (typeof row.title === 'string' ? row.title.trim() : '');
-        if (rowName) rec.name = rowName;
-        const rowPath = typeof row.workspacePath === 'string' && row.workspacePath.trim()
-          ? row.workspacePath.trim()
-          : (typeof row.rootPath === 'string' && row.rootPath.trim() ? row.rootPath.trim() : '');
-        if (rowPath) rec.workspacePath = rowPath;
-        if (typeof row.status === 'string' && row.status) rec.status = row.status;
-        if (typeof row.statusReason === 'string' && row.statusReason) rec.statusReason = row.statusReason;
-        if (typeof row.parentProjectId === 'string' && row.parentProjectId.trim()) rec.parentProjectId = row.parentProjectId.trim();
-        if (typeof row.role === 'string' && row.role.trim()) rec.role = row.role.trim();
-        if (Array.isArray(row.workspaces) && row.workspaces.length > 0) {
-          rec.workspaces.push(...row.workspaces);
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-      const candidates = Array.isArray(reply.candidates) ? reply.candidates : [];
-      const stored = Array.isArray(reply.stored) ? reply.stored : [];
-
-      const byId = new Map();
-      const orderedIds = [];
-      for (const row of [...candidates, ...stored]) {
-        if (!row || typeof row !== 'object' || typeof row.projectId !== 'string' || !row.projectId) continue;
-        const pid = row.projectId;
-        let rec = byId.get(pid);
-        if (!rec) {
-          rec = {
-            projectId: pid,
-            color: '',
-            starred: false,
-            name: '',
-            workspacePath: '',
-            status: '',
-            statusReason: '',
-            parentProjectId: '',
-            role: '',
-            workspaces: [],
-          };
-          byId.set(pid, rec);
-          orderedIds.push(pid);
-        }
-        if (typeof row.color === 'string' && row.color) rec.color = row.color;
-        if (row.starred === true) rec.starred = true;
-        const rowName = typeof row.name === 'string' && row.name.trim()
-          ? row.name.trim()
-          : (typeof row.title === 'string' ? row.title.trim() : '');
-        if (rowName) rec.name = rowName;
-        const rowPath = typeof row.workspacePath === 'string' && row.workspacePath.trim()
-          ? row.workspacePath.trim()
-          : (typeof row.rootPath === 'string' && row.rootPath.trim() ? row.rootPath.trim() : '');
-        if (rowPath) rec.workspacePath = rowPath;
-        if (typeof row.status === 'string' && row.status) rec.status = row.status;
-        if (typeof row.statusReason === 'string' && row.statusReason) rec.statusReason = row.statusReason;
-        if (typeof row.parentProjectId === 'string' && row.parentProjectId.trim()) rec.parentProjectId = row.parentProjectId.trim();
-        if (typeof row.role === 'string' && row.role.trim()) rec.role = row.role.trim();
-        if (Array.isArray(row.workspaces) && row.workspaces.length > 0) {
-          rec.workspaces.push(...row.workspaces);
-=======
       projectAppearance = next;
       const nextStatus = new Map();
       if (Array.isArray(reply.stored)) {
         for (const row of reply.stored) {
           if (row && typeof row.projectId === 'string' && typeof row.status === 'string') nextStatus.set(row.projectId, row.status);
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
         }
       }
       projectStatus = nextStatus;
@@ -2190,70 +1659,6 @@ function ensureProjectAppearance() {
           }
         }
       }
-<<<<<<< HEAD
-
-      const next = new Map();
-      const nextStatus = new Map();
-      const nextInfo = new Map();
-      const nextPaths = new Map();
-      for (const pid of orderedIds) {
-        const rec = byId.get(pid);
-        next.set(pid, {
-          color: rec.color,
-          starred: rec.starred,
-          personalOwnerOnly: rec.personalOwnerOnly === true,
-          name: rec.name,
-        });
-        if (rec.status) nextStatus.set(pid, rec.status);
-        nextInfo.set(pid, {
-          name: rec.name,
-          workspacePath: rec.workspacePath,
-          statusReason: rec.statusReason,
-          personalOwnerOnly: rec.personalOwnerOnly === true,
-        });
-        if (rec.workspacePath) nextPaths.set(pid, rec.workspacePath);
-      }
-
-      const nextWorkersByParent = new Map();
-      for (const [parentId, map] of nestedMapByParent.entries()) {
-        nextWorkersByParent.set(parentId, Array.from(map.values()));
-      }
-
-      projectIds = orderedIds.filter((id) => !nextNestedParent.has(id));
-      projectAppearance = next;
-      projectStatus = nextStatus;
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-
-      const next = new Map();
-      const nextStatus = new Map();
-      const nextInfo = new Map();
-      const nextPaths = new Map();
-      for (const pid of orderedIds) {
-        const rec = byId.get(pid);
-        next.set(pid, {
-          color: rec.color,
-          starred: rec.starred,
-          name: rec.name,
-        });
-        if (rec.status) nextStatus.set(pid, rec.status);
-        nextInfo.set(pid, {
-          name: rec.name,
-          workspacePath: rec.workspacePath,
-          statusReason: rec.statusReason,
-        });
-        if (rec.workspacePath) nextPaths.set(pid, rec.workspacePath);
-      }
-
-      const nextWorkersByParent = new Map();
-      for (const [parentId, map] of nestedMapByParent.entries()) {
-        nextWorkersByParent.set(parentId, Array.from(map.values()));
-      }
-
-      projectIds = orderedIds.filter((id) => !nextNestedParent.has(id));
-      projectAppearance = next;
-      projectStatus = nextStatus;
-=======
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
       projectStoredInfo = nextInfo;
       const nextPaths = new Map();
       for (const row of rows) {
@@ -2303,7 +1708,6 @@ async function writeProjectAppearance(projectId, patch) {
       projectAppearance.set(projectId, {
         color: typeof result.color === 'string' ? result.color : (patch.color === null ? '' : current.color || ''),
         starred: result.starred === true,
-        personalOwnerOnly: current.personalOwnerOnly === true || projectId === PERSONAL_OWNER_PROJECT_ID,
         name: current.name || '',
       });
       if (typeof renderTabs === 'function') renderTabs();
@@ -6178,31 +5582,9 @@ tabSearchInput.addEventListener('input', () => {
 tabSearchInput.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     e.preventDefault();
-<<<<<<< HEAD
-    e.stopPropagation();
-    if (tabSearchQuery) {
-      setTabSearchQuery('');
-    } else if (projectSelectOpen) {
-      closeProjectSelect({ restoreFocus: true });
-    } else {
-      tabSearchInput.blur();
-    }
-  } else if (e.key === 'ArrowDown' && projectSelectOpen && tabsEl) {
-    const firstItem = tabsEl.querySelector('.terminal-tab-category-header, .project-workspace-row');
-    if (firstItem && typeof firstItem.focus === 'function') {
-      e.preventDefault();
-      firstItem.focus();
-    }
-  } else if (e.key === 'Enter' && tabSearchActive && tabsEl) {
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-    setTabSearchQuery('');
-    tabSearchInput.blur();
-  } else if (e.key === 'Enter' && tabSearchActive && tabsEl) {
-=======
     setTabSearchQuery('');
     tabSearchInput.blur();
   } else if (e.key === 'Enter' && tabSearchActive) {
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
     e.preventDefault();
     // A search is also a switcher: Enter opens the first tab that survived the filter.
     const first = tabsEl.querySelector('.terminal-tab-wrap');
@@ -6214,845 +5596,6 @@ tabSearchInput.addEventListener('keydown', (e) => {
   }
 });
 
-<<<<<<< HEAD
-if (tabsEl) {
-  tabsEl.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      if (projectHeaderMenuEl && projectHeaderMenuEl.style.display !== 'none') {
-        e.preventDefault();
-        e.stopPropagation();
-        hideProjectHeaderMenu();
-        return;
-      }
-      if (projectSelectOpen) {
-        e.preventDefault();
-        e.stopPropagation();
-        closeProjectSelect({ restoreFocus: true });
-      }
-      return;
-    }
-    if (e.altKey || (e.key !== 'ArrowDown' && e.key !== 'ArrowUp')) return;
-    if (e.target === tabSearchInput) return;
-    const items = Array.from(tabsEl.querySelectorAll('.terminal-tab-category-header, .project-workspace-row'));
-    const idx = items.indexOf(e.target);
-    if (idx === -1) return;
-    e.preventDefault();
-    if (e.key === 'ArrowDown') {
-      const next = items[idx + 1];
-      if (next && typeof next.focus === 'function') next.focus();
-    } else if (idx === 0) {
-      try { tabSearchInput.focus(); } catch {}
-    } else {
-      const prev = items[idx - 1];
-      if (prev && typeof prev.focus === 'function') prev.focus();
-    }
-  });
-}
-
-function positionProjectSelectPopover() {
-  if (!projectSelectPopover || !projectSelectTrigger || typeof projectSelectTrigger.getBoundingClientRect !== 'function') return;
-  const rect = projectSelectTrigger.getBoundingClientRect();
-  if (!rect || !Number.isFinite(rect.left) || !Number.isFinite(rect.bottom) || rect.width <= 0) return;
-  const winW = typeof window.innerWidth === 'number' && window.innerWidth > 0 ? window.innerWidth : 1280;
-  const popoverW = Math.min(348, Math.max(220, winW - 16));
-  const left = Math.max(8, Math.min(Math.round(rect.left), winW - popoverW - 8));
-  const top = Math.max(40, Math.round(rect.bottom + 5));
-  projectSelectPopover.style.left = `${left}px`;
-  projectSelectPopover.style.top = `${top}px`;
-}
-
-function openProjectSelect(options) {
-  if (projectSelectOpen) return;
-  projectSelectOpen = true;
-  if (projectSelectPopover) {
-    projectSelectPopover.classList.add('is-open');
-    positionProjectSelectPopover();
-  }
-  if (projectSelectBackdrop) projectSelectBackdrop.hidden = false;
-  if (projectSelectTrigger) projectSelectTrigger.setAttribute('aria-expanded', 'true');
-  syncWebOverlay();
-  if (!options || options.focusSearch !== false) {
-    try { tabSearchInput?.focus?.(); } catch {}
-  }
-}
-
-function closeProjectSelect(options) {
-  const clearSearch = Boolean(options && options.clearSearch);
-  const restoreFocus = Boolean(options && options.restoreFocus);
-  const wasOpen = projectSelectOpen;
-  projectSelectOpen = false;
-  if (projectSelectPopover) projectSelectPopover.classList.remove('is-open');
-  if (projectSelectBackdrop) projectSelectBackdrop.hidden = true;
-  if (projectSelectTrigger) projectSelectTrigger.setAttribute('aria-expanded', 'false');
-  hideProjectHeaderMenu();
-  if (clearSearch && tabSearchQuery) setTabSearchQuery('');
-  if (wasOpen) syncWebOverlay();
-  if (restoreFocus) {
-    try { projectSelectTrigger?.focus?.(); } catch {}
-  }
-}
-
-function toggleProjectSelect() {
-  if (projectSelectOpen) closeProjectSelect({ restoreFocus: true });
-  else openProjectSelect({ focusSearch: true });
-}
-
-projectSelectTrigger?.addEventListener('click', (e) => {
-  e.stopPropagation();
-  hideProjectHeaderMenu();
-  toggleProjectSelect();
-});
-
-projectSelectTrigger?.addEventListener('keydown', (e) => {
-  if (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ') {
-    e.preventDefault();
-    if (!projectSelectOpen) openProjectSelect({ focusSearch: true });
-    else if (e.key === 'ArrowDown' && tabsEl) {
-      const firstItem = tabsEl.querySelector('.terminal-tab-category-header, .project-workspace-row');
-      if (firstItem && typeof firstItem.focus === 'function') firstItem.focus();
-      else try { tabSearchInput.focus(); } catch {}
-    } else {
-      closeProjectSelect({ restoreFocus: true });
-    }
-  } else if (e.key === 'Escape' && projectSelectOpen) {
-    e.preventDefault();
-    closeProjectSelect({ restoreFocus: true });
-  }
-});
-
-projectSelectTrigger?.addEventListener('contextmenu', (e) => {
-  const pid = projectSelectTrigger.getAttribute('data-project-id') || '';
-  if (!pid) return;
-  showProjectHeaderMenu(e, projectSelectTrigger, pid);
-});
-
-projectTriggerColorInput?.addEventListener('change', () => {
-  colorPickerPending = false;
-  const pid = projectTriggerColorInput.getAttribute('data-project-id') || '';
-  if (pid) void writeProjectAppearance(pid, { color: projectTriggerColorInput.value });
-});
-
-projectSelectBackdrop?.addEventListener('click', (e) => {
-  e.stopPropagation();
-  hideProjectHeaderMenu();
-  closeProjectSelect({ restoreFocus: true });
-});
-
-document.addEventListener('click', (e) => {
-  if (!projectSelectOpen || colorPickerPending) return;
-  const t = e && e.target;
-  if (t && projectSelectPopover && typeof projectSelectPopover.contains === 'function' && projectSelectPopover.contains(t)) return;
-  if (t && projectSelectTrigger && typeof projectSelectTrigger.contains === 'function' && projectSelectTrigger.contains(t)) return;
-  if (t && projectHeaderMenuEl && typeof projectHeaderMenuEl.contains === 'function' && projectHeaderMenuEl.contains(t)) return;
-  if (t && projectOpenOverlay && typeof projectOpenOverlay.contains === 'function' && projectOpenOverlay.contains(t)) return;
-  closeProjectSelect();
-});
-
-// ---------------------------------------------------------------------------
-// Project header, parent header, context menu & Web Hub strip
-// ---------------------------------------------------------------------------
-function bridgeErrorText(err) {
-  const raw = err instanceof Error ? err.message : String(err || '');
-  return raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '').trim() || 'không rõ nguyên nhân';
-}
-
-function webTabCountOf(projectId) {
-  const entry = projectId ? webStateByProject[projectId] : null;
-  return entry && typeof entry.tabCount === 'number' && entry.tabCount > 0 ? entry.tabCount : 0;
-}
-
-function openWebTabForProject(projectId) {
-  if (!projectId) return;
-  if (api && typeof api.projectWeb === 'function') {
-    selectWebForProject(projectId, { clearSearch: true });
-    if (projectSelectOpen) closeProjectSelect({ clearSearch: true });
-    return;
-  }
-  if (api && typeof api.openProject === 'function') {
-    void openProjectWindow(projectId);
-    if (projectSelectOpen) closeProjectSelect({ clearSearch: true });
-  }
-}
-
-function openWebTabForWorkspace(parentProjectId, ws) {
-  if (!ws || typeof ws !== 'object') {
-    if (parentProjectId) openWebTabForProject(parentProjectId);
-    return;
-  }
-  const targetProjectId = ws.projectId || parentProjectId;
-  if (api && typeof api.projectWeb === 'function' && targetProjectId) {
-    selectWebForWorkspace(parentProjectId, ws, { clearSearch: true });
-    if (projectSelectOpen) closeProjectSelect({ clearSearch: true });
-    return;
-  }
-  if (ws.rootPath && api && typeof api.openProjectFromFolder === 'function') {
-    void Promise.resolve(api.openProjectFromFolder(ws.rootPath)).catch(() => {});
-    if (projectSelectOpen) closeProjectSelect({ clearSearch: true });
-    return;
-  }
-  if (targetProjectId && api && typeof api.openProject === 'function') {
-    void openProjectWindow(targetProjectId);
-    if (projectSelectOpen) closeProjectSelect({ clearSearch: true });
-  }
-}
-
-function isWorkspaceSelected(ws) {
-  if (!ws || !webSelectedWorkspace) return false;
-  if (webSelectedWorkspace.key && ws.key) return webSelectedWorkspace.key === ws.key;
-  if (webSelectedWorkspace.rootPath && ws.rootPath) {
-    return normalizePathForCompare(webSelectedWorkspace.rootPath) === normalizePathForCompare(ws.rootPath);
-  }
-  return Boolean(webSelectedWorkspace.workspaceId && ws.workspaceId && webSelectedWorkspace.workspaceId === ws.workspaceId);
-}
-
-function createWorkspaceRowElement(parentProjectId, ws) {
-  const row = document.createElement('div');
-  row.className = 'project-workspace-row';
-  row.setAttribute('role', 'button');
-  row.tabIndex = 0;
-  row.setAttribute('data-parent-project-id', parentProjectId);
-  row.setAttribute('data-workspace-root', ws.rootPath || '');
-  row.setAttribute('data-workspace-label', ws.label || '');
-  if (ws.workspaceId) row.setAttribute('data-workspace-id', ws.workspaceId);
-  if (ws.projectId) row.setAttribute('data-workspace-project-id', ws.projectId);
-  if (ws.role) row.setAttribute('data-workspace-role', ws.role);
-
-  const selected = isWorkspaceSelected(ws);
-  row.classList.toggle('is-selected', selected);
-  if (selected) row.setAttribute('aria-current', 'true');
-
-  const liveDot = document.createElement('span');
-  liveDot.className = 'project-workspace-live-dot';
-  liveDot.setAttribute('data-role', 'workspace-live-dot');
-  liveDot.classList.toggle('is-live', isWorkspaceLive(ws));
-
-  const label = document.createElement('span');
-  label.className = 'project-workspace-label';
-  label.setAttribute('data-role', 'workspace-label');
-  label.textContent = ws.label || '';
-
-  const tabCount = workspaceWebTabCount(ws);
-  const countBadge = document.createElement('span');
-  countBadge.className = 'project-workspace-tab-count';
-  countBadge.setAttribute('data-role', 'workspace-web-tab-count');
-  if (tabCount > 0) {
-    countBadge.textContent = String(tabCount);
-  } else {
-    countBadge.style.display = 'none';
-  }
-
-  const openBtn = document.createElement('button');
-  openBtn.type = 'button';
-  openBtn.className = 'project-workspace-open-web';
-  openBtn.setAttribute('data-role', 'open-workspace-web-tab');
-  openBtn.textContent = '+ Web tab';
-  openBtn.title = `Mở Web tab cho workspace ${ws.label || ''}`;
-  openBtn.setAttribute('aria-label', `Mở Web tab cho workspace ${ws.label || ''}`);
-  openBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    openWebTabForWorkspace(parentProjectId, ws);
-  });
-
-  row.append(liveDot, label, countBadge, openBtn);
-  row.title = ws.rootPath ? `${ws.label} — ${ws.rootPath}` : (ws.label || '');
-  row.addEventListener('click', (e) => {
-    e.stopPropagation();
-    openWebTabForWorkspace(parentProjectId, ws);
-  });
-  row.addEventListener('keydown', (e) => {
-    if (e.target !== row) return;
-    if (e.key !== 'Enter' && e.key !== ' ') return;
-    e.preventDefault();
-    openWebTabForWorkspace(parentProjectId, ws);
-  });
-  return row;
-}
-
-function ensureWorkspaceList(group) {
-  const workspaces = Array.isArray(group?.workspaces) ? group.workspaces : [];
-  if (!group || !group.projectId || workspaces.length === 0) return null;
-  let list = workspaceContainers.get(group.projectId);
-  if (!list) {
-    list = document.createElement('div');
-    list.className = 'project-workspaces';
-    list.setAttribute('role', 'group');
-    list.setAttribute('data-parent-project-id', group.projectId);
-    workspaceContainers.set(group.projectId, list);
-  }
-  if (group.parentKey) list.setAttribute('data-parent-key', group.parentKey);
-  else list.removeAttribute('data-parent-key');
-  list.setAttribute('aria-label', `Workspaces của ${group.displayLabel || group.label || group.projectId}`);
-  while (list.firstChild) list.removeChild(list.firstChild);
-  let rowCount = 0;
-  for (const ws of workspaces) {
-    // A row with no readable name is unusable noise: recover the basename from its path and
-    // drop rows that still have nothing to show.
-    const label = String(ws.label || '').trim() || pathBasename(ws.rootPath);
-    if (!label) continue;
-    list.appendChild(createWorkspaceRowElement(group.projectId, Object.assign({}, ws, { label })));
-    rowCount += 1;
-  }
-  if (rowCount === 0) {
-    workspaceContainers.delete(group.projectId);
-    if (list.parentNode) list.parentNode.removeChild(list);
-    return null;
-  }
-  return list;
-}
-
-function ensureCategoryHeader(group) {
-  if (!group || group.kind !== 'project') return null;
-  let header = categoryHeaders.get(group.key);
-  if (!header) {
-    header = document.createElement('div');
-    header.className = 'terminal-tab-category-header';
-    header.setAttribute('data-category', group.key);
-    header.setAttribute('role', 'button');
-    header.draggable = false;
-    header.tabIndex = 0;
-
-    const liveDot = document.createElement('span');
-    liveDot.className = 'project-web-live-dot';
-    liveDot.setAttribute('data-role', 'web-live-dot');
-
-    const label = document.createElement('span');
-    label.className = 'terminal-tab-category-label';
-
-    const personalBadge = document.createElement('span');
-    personalBadge.className = 'project-personal-lock-badge';
-    personalBadge.setAttribute('data-role', 'personal-lock-badge');
-    personalBadge.textContent = '🔒 Cá nhân';
-    personalBadge.title = 'Dự án cá nhân của Owner — mọi Agent đều bị khoá fail-closed';
-    personalBadge.hidden = true;
-
-    const tabCountBadge = document.createElement('span');
-    tabCountBadge.className = 'project-web-tab-count';
-    tabCountBadge.setAttribute('data-role', 'web-tab-count');
-
-    const newWebBtn = document.createElement('button');
-    newWebBtn.type = 'button';
-    newWebBtn.className = 'project-header-new-web-tab';
-    newWebBtn.setAttribute('data-role', 'new-web-tab');
-    newWebBtn.textContent = '+ Web tab';
-    newWebBtn.title = 'Mở Web tab cho dự án này';
-    newWebBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const pid = header.getAttribute('data-project-id') || '';
-      if (pid) openWebTabForProject(pid);
-    });
-
-    const projectColor = document.createElement('input');
-    projectColor.type = 'color';
-    projectColor.className = 'terminal-tab-project-color';
-    projectColor.setAttribute('data-role', 'project-color');
-    projectColor.tabIndex = -1;
-    projectColor.title = 'Màu dự án';
-    projectColor.setAttribute('aria-label', 'Màu dự án');
-    projectColor.addEventListener('click', (e) => e.stopPropagation());
-    projectColor.addEventListener('change', () => {
-      colorPickerPending = false;
-      const projectId = header.getAttribute('data-project-id') || '';
-      if (projectId) void writeProjectAppearance(projectId, { color: projectColor.value });
-    });
-
-    header.append(liveDot, label, personalBadge, tabCountBadge, newWebBtn, projectColor);
-    header.addEventListener('contextmenu', (e) => showProjectHeaderMenu(e, header));
-    header.addEventListener('click', (e) => {
-      e.stopPropagation();
-      if (swallowHeaderClick) return;
-      const pid = header.getAttribute('data-project-id') || '';
-      if (pid) openWebTabForProject(pid);
-    });
-    header.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0 || tabSearchActive) return;
-      if (!header.classList.contains('is-project-draggable')) return;
-      const t = e.target;
-      if (t && t !== header && t.closest && t.closest('button, input')) return;
-      pointerProjectDrag = {
-        pointerId: e.pointerId,
-        startX: e.clientX,
-        startY: e.clientY,
-        header,
-        key: header.getAttribute('data-category') || '',
-        active: false,
-      };
-    });
-    header.addEventListener('keydown', (e) => {
-      if (e.target !== header) return;
-      if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown') && header.classList.contains('is-project-draggable')) {
-        e.preventDefault();
-        stepProjectGroup(header.getAttribute('data-category') || '', e.key === 'ArrowUp' ? -1 : 1);
-        header.focus?.();
-        return;
-      }
-      if (e.key !== 'Enter' && e.key !== ' ') return;
-      e.preventDefault();
-      const pid = header.getAttribute('data-project-id') || '';
-      if (pid) openWebTabForProject(pid);
-    });
-    header.addEventListener('dragstart', (e) => e.preventDefault());
-
-    categoryHeaders.set(group.key, header);
-  }
-
-  const label = header.querySelector('.terminal-tab-category-label');
-  const shownLabel = typeof group.displayLabel === 'string' && group.displayLabel ? group.displayLabel : group.label;
-  if (label && label.textContent !== shownLabel) label.textContent = shownLabel;
-  if (label) {
-    const labelColor = group.color || '';
-    if (label.style.color !== labelColor) label.style.color = labelColor;
-  }
-
-  const groupProjectId = typeof group.projectId === 'string' ? group.projectId : '';
-  const groupAppearance = groupProjectId ? (projectAppearance.get(groupProjectId) || {}) : {};
-  if (groupProjectId) header.setAttribute('data-project-id', groupProjectId);
-  else header.removeAttribute('data-project-id');
-
-  const webTabCount = webTabCountOf(groupProjectId);
-  const live = isProjectAwake(groupProjectId);
-  const headerSelected = group.key === stripShownGroupKey
-    && !(webSelectedWorkspace && webSelectedWorkspace.parentProjectId === groupProjectId);
-  header.setAttribute('data-web-tab-count', String(webTabCount));
-  header.setAttribute('data-group-kind', 'project');
-  header.classList.toggle('is-project-group', true);
-  header.classList.toggle('is-awake-promoted', group.promoted === true);
-  header.classList.toggle('is-strip-selected', headerSelected);
-  if (headerSelected) header.setAttribute('aria-current', 'true');
-  else header.removeAttribute('aria-current');
-
-  if (group.parentKey) header.setAttribute('data-parent-key', group.parentKey);
-  else header.removeAttribute('data-parent-key');
-  header.setAttribute('data-folder-path', typeof group.folderPath === 'string' ? group.folderPath : '');
-
-  const groupStatus = groupProjectId ? (projectStatus.get(groupProjectId) || '') : '';
-  const isPersonal = isPersonalOwnerProject(groupProjectId);
-  if (groupStatus) header.setAttribute('data-project-status', groupStatus);
-  else header.removeAttribute('data-project-status');
-  header.classList.toggle('is-project-stale', groupStatus === 'STALE');
-  header.classList.toggle('is-personal-owner', isPersonal);
-  header.classList.toggle('is-project-draggable', Boolean(groupProjectId) && isSharedManagerShell());
-
-  const personalBadge = header.querySelector('[data-role="personal-lock-badge"]');
-  if (personalBadge) personalBadge.hidden = !isPersonal;
-
-  const liveDot = header.querySelector('[data-role="web-live-dot"]');
-  if (liveDot) liveDot.classList.toggle('is-live', live);
-
-  const countBadge = header.querySelector('[data-role="web-tab-count"]');
-  if (countBadge) {
-    if (webTabCount > 0) {
-      countBadge.textContent = String(webTabCount);
-      countBadge.style.display = '';
-    } else {
-      countBadge.textContent = '';
-      countBadge.style.display = 'none';
-    }
-  }
-
-  const newWebBtn = header.querySelector('[data-role="new-web-tab"]');
-  if (newWebBtn) {
-    newWebBtn.style.display = webTabCount === 0 ? '' : 'none';
-    newWebBtn.setAttribute('aria-label', `Mở Web tab mới cho ${shownLabel}`);
-  }
-
-  const projectColorInput = header.querySelector('[data-role="project-color"]');
-  if (projectColorInput) {
-    projectColorInput.style.display = groupProjectId ? '' : 'none';
-    const shown = groupAppearance.color || '#64748b';
-    if (projectColorInput.value !== shown) projectColorInput.value = shown;
-  }
-
-  const personalNote = isPersonal ? 'cá nhân (khoá Agent fail-closed)' : '';
-  const staleNote = groupStatus === 'STALE' ? 'thư mục dự án không còn tồn tại' : '';
-  const sleepNote = groupProjectId && isProjectLive(groupProjectId) && !live ? 'đang ngủ: mọi tab Web đã hibernate, nhấp để đánh thức' : '';
-  const reorderHint = header.classList.contains('is-project-draggable')
-    ? (group.promoted === true
-      ? 'đang hoạt động: tạm đưa lên đầu · kéo để sắp xếp (Alt+↑/↓)'
-      : 'kéo để sắp xếp (Alt+↑/↓)')
-    : '';
-  const titleHint = [personalNote, group.hint, staleNote, sleepNote, reorderHint].filter(Boolean).join(' · ');
-  header.title = titleHint ? `${shownLabel} — ${titleHint}` : shownLabel;
-  return header;
-}
-
-function ensureParentHeader(info) {
-  let header = parentHeaders.get(info.key);
-  if (!header) {
-    header = document.createElement('div');
-    header.className = 'terminal-tab-parent-header';
-    header.setAttribute('data-parent-key', info.key);
-    header.setAttribute('role', 'button');
-    header.draggable = false;
-    header.tabIndex = 0;
-    const toggle = document.createElement('span');
-    toggle.className = 'terminal-tab-parent-toggle';
-    toggle.textContent = '▾';
-    const label = document.createElement('span');
-    label.className = 'terminal-tab-parent-label';
-    const names = document.createElement('span');
-    names.className = 'terminal-tab-parent-names';
-    const count = document.createElement('span');
-    count.className = 'terminal-tab-parent-count';
-    header.append(toggle, label, names, count);
-    header.addEventListener('click', (e) => {
-      e.stopPropagation();
-      toggleCategoryCollapsed(header.getAttribute('data-parent-key') || '');
-    });
-    header.addEventListener('keydown', (e) => {
-      if (e.target !== header || (e.key !== 'Enter' && e.key !== ' ')) return;
-      e.preventDefault();
-      toggleCategoryCollapsed(header.getAttribute('data-parent-key') || '');
-    });
-    parentHeaders.set(info.key, header);
-  }
-  const setText = (selector, text) => {
-    const el = header.querySelector(selector);
-    if (el && el.textContent !== text) el.textContent = text;
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-// ---------------------------------------------------------------------------
-// Project header, parent header, context menu & Web Hub strip
-// ---------------------------------------------------------------------------
-function bridgeErrorText(err) {
-  const raw = err instanceof Error ? err.message : String(err || '');
-  return raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '').trim() || 'không rõ nguyên nhân';
-}
-
-function webTabCountOf(projectId) {
-  const entry = projectId ? webStateByProject[projectId] : null;
-  return entry && typeof entry.tabCount === 'number' && entry.tabCount > 0 ? entry.tabCount : 0;
-}
-
-function openWebTabForProject(projectId) {
-  if (!projectId) return;
-  if (api && typeof api.projectWeb === 'function') {
-    selectWebForProject(projectId);
-    return;
-  }
-  if (api && typeof api.openProject === 'function') {
-    void openProjectWindow(projectId);
-  }
-}
-
-function openWebTabForWorkspace(parentProjectId, ws) {
-  if (!ws || typeof ws !== 'object') {
-    if (parentProjectId) openWebTabForProject(parentProjectId);
-    return;
-  }
-  const targetProjectId = ws.projectId || parentProjectId;
-  if (api && typeof api.projectWeb === 'function' && targetProjectId) {
-    selectWebForWorkspace(parentProjectId, ws);
-    return;
-  }
-  if (ws.rootPath && api && typeof api.openProjectFromFolder === 'function') {
-    void Promise.resolve(api.openProjectFromFolder(ws.rootPath)).catch(() => {});
-    return;
-  }
-  if (targetProjectId && api && typeof api.openProject === 'function') {
-    void openProjectWindow(targetProjectId);
-  }
-}
-
-function isWorkspaceSelected(ws) {
-  if (!ws || !webSelectedWorkspace) return false;
-  if (webSelectedWorkspace.key && ws.key) return webSelectedWorkspace.key === ws.key;
-  if (webSelectedWorkspace.rootPath && ws.rootPath) {
-    return normalizePathForCompare(webSelectedWorkspace.rootPath) === normalizePathForCompare(ws.rootPath);
-  }
-  return Boolean(webSelectedWorkspace.workspaceId && ws.workspaceId && webSelectedWorkspace.workspaceId === ws.workspaceId);
-}
-
-function createWorkspaceRowElement(parentProjectId, ws) {
-  const row = document.createElement('div');
-  row.className = 'project-workspace-row';
-  row.setAttribute('role', 'button');
-  row.tabIndex = 0;
-  row.setAttribute('data-parent-project-id', parentProjectId);
-  row.setAttribute('data-workspace-root', ws.rootPath || '');
-  row.setAttribute('data-workspace-label', ws.label || '');
-  if (ws.workspaceId) row.setAttribute('data-workspace-id', ws.workspaceId);
-  if (ws.projectId) row.setAttribute('data-workspace-project-id', ws.projectId);
-  if (ws.role) row.setAttribute('data-workspace-role', ws.role);
-
-  const selected = isWorkspaceSelected(ws);
-  row.classList.toggle('is-selected', selected);
-  if (selected) row.setAttribute('aria-current', 'true');
-
-  const liveDot = document.createElement('span');
-  liveDot.className = 'project-workspace-live-dot';
-  liveDot.setAttribute('data-role', 'workspace-live-dot');
-  liveDot.classList.toggle('is-live', isWorkspaceLive(ws));
-
-  const label = document.createElement('span');
-  label.className = 'project-workspace-label';
-  label.setAttribute('data-role', 'workspace-label');
-  label.textContent = ws.label || '';
-
-  const tabCount = workspaceWebTabCount(ws);
-  const countBadge = document.createElement('span');
-  countBadge.className = 'project-workspace-tab-count';
-  countBadge.setAttribute('data-role', 'workspace-web-tab-count');
-  if (tabCount > 0) {
-    countBadge.textContent = String(tabCount);
-  } else {
-    countBadge.style.display = 'none';
-  }
-
-  const openBtn = document.createElement('button');
-  openBtn.type = 'button';
-  openBtn.className = 'project-workspace-open-web';
-  openBtn.setAttribute('data-role', 'open-workspace-web-tab');
-  openBtn.textContent = '+ Web tab';
-  openBtn.title = `Mở Web tab cho workspace ${ws.label || ''}`;
-  openBtn.setAttribute('aria-label', `Mở Web tab cho workspace ${ws.label || ''}`);
-  openBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    openWebTabForWorkspace(parentProjectId, ws);
-  });
-
-  row.append(liveDot, label, countBadge, openBtn);
-  row.title = ws.rootPath ? `${ws.label} — ${ws.rootPath}` : (ws.label || '');
-  row.addEventListener('click', (e) => {
-    e.stopPropagation();
-    openWebTabForWorkspace(parentProjectId, ws);
-  });
-  row.addEventListener('keydown', (e) => {
-    if (e.target !== row) return;
-    if (e.key !== 'Enter' && e.key !== ' ') return;
-    e.preventDefault();
-    openWebTabForWorkspace(parentProjectId, ws);
-  });
-  return row;
-}
-
-function ensureWorkspaceList(group) {
-  const workspaces = Array.isArray(group?.workspaces) ? group.workspaces : [];
-  if (!group || !group.projectId || workspaces.length === 0) return null;
-  let list = workspaceContainers.get(group.projectId);
-  if (!list) {
-    list = document.createElement('div');
-    list.className = 'project-workspaces';
-    list.setAttribute('role', 'group');
-    list.setAttribute('data-parent-project-id', group.projectId);
-    workspaceContainers.set(group.projectId, list);
-  }
-  if (group.parentKey) list.setAttribute('data-parent-key', group.parentKey);
-  else list.removeAttribute('data-parent-key');
-  list.setAttribute('aria-label', `Workspaces của ${group.displayLabel || group.label || group.projectId}`);
-  while (list.firstChild) list.removeChild(list.firstChild);
-  for (const ws of workspaces) {
-    list.appendChild(createWorkspaceRowElement(group.projectId, ws));
-  }
-  return list;
-}
-
-function ensureCategoryHeader(group) {
-  if (!group || group.kind !== 'project') return null;
-  let header = categoryHeaders.get(group.key);
-  if (!header) {
-    header = document.createElement('div');
-    header.className = 'terminal-tab-category-header';
-    header.setAttribute('data-category', group.key);
-    header.setAttribute('role', 'button');
-    header.draggable = false;
-    header.tabIndex = 0;
-
-    const liveDot = document.createElement('span');
-    liveDot.className = 'project-web-live-dot';
-    liveDot.setAttribute('data-role', 'web-live-dot');
-
-    const star = document.createElement('span');
-    star.className = 'terminal-tab-project-star';
-    star.setAttribute('data-role', 'project-star');
-
-    const label = document.createElement('span');
-    label.className = 'terminal-tab-category-label';
-
-    const tabCountBadge = document.createElement('span');
-    tabCountBadge.className = 'project-web-tab-count';
-    tabCountBadge.setAttribute('data-role', 'web-tab-count');
-
-    const newWebBtn = document.createElement('button');
-    newWebBtn.type = 'button';
-    newWebBtn.className = 'project-header-new-web-tab';
-    newWebBtn.setAttribute('data-role', 'new-web-tab');
-    newWebBtn.textContent = '+ Web tab';
-    newWebBtn.title = 'Mở Web tab cho dự án này';
-    newWebBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const pid = header.getAttribute('data-project-id') || '';
-      if (pid) openWebTabForProject(pid);
-    });
-
-    const projectColor = document.createElement('input');
-    projectColor.type = 'color';
-    projectColor.className = 'terminal-tab-project-color';
-    projectColor.setAttribute('data-role', 'project-color');
-    projectColor.tabIndex = -1;
-    projectColor.title = 'Màu dự án';
-    projectColor.setAttribute('aria-label', 'Màu dự án');
-    projectColor.addEventListener('click', (e) => e.stopPropagation());
-    projectColor.addEventListener('change', () => {
-      const projectId = header.getAttribute('data-project-id') || '';
-      if (projectId) void writeProjectAppearance(projectId, { color: projectColor.value });
-    });
-
-    header.append(liveDot, label, tabCountBadge, newWebBtn, projectColor, star);
-    header.addEventListener('contextmenu', (e) => showProjectHeaderMenu(e, header));
-    header.addEventListener('click', (e) => {
-      e.stopPropagation();
-      if (swallowHeaderClick) return;
-      const pid = header.getAttribute('data-project-id') || '';
-      if (pid) openWebTabForProject(pid);
-    });
-    header.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0 || tabSearchActive) return;
-      if (!header.classList.contains('is-project-draggable')) return;
-      const t = e.target;
-      if (t && t !== header && t.closest && t.closest('button, input')) return;
-      pointerProjectDrag = {
-        pointerId: e.pointerId,
-        startX: e.clientX,
-        startY: e.clientY,
-        header,
-        key: header.getAttribute('data-category') || '',
-        active: false,
-      };
-    });
-    header.addEventListener('keydown', (e) => {
-      if (e.target !== header) return;
-      if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown') && header.classList.contains('is-project-draggable')) {
-        e.preventDefault();
-        stepProjectGroup(header.getAttribute('data-category') || '', e.key === 'ArrowUp' ? -1 : 1);
-        header.focus?.();
-        return;
-      }
-      if (e.key !== 'Enter' && e.key !== ' ') return;
-      e.preventDefault();
-      const pid = header.getAttribute('data-project-id') || '';
-      if (pid) openWebTabForProject(pid);
-    });
-    header.addEventListener('dragstart', (e) => e.preventDefault());
-
-    categoryHeaders.set(group.key, header);
-  }
-
-  const label = header.querySelector('.terminal-tab-category-label');
-  const shownLabel = typeof group.displayLabel === 'string' && group.displayLabel ? group.displayLabel : group.label;
-  if (label && label.textContent !== shownLabel) label.textContent = shownLabel;
-  if (label) {
-    const labelColor = group.color || '';
-    if (label.style.color !== labelColor) label.style.color = labelColor;
-  }
-
-  const groupProjectId = typeof group.projectId === 'string' ? group.projectId : '';
-  const groupAppearance = groupProjectId ? (projectAppearance.get(groupProjectId) || {}) : {};
-  if (groupProjectId) header.setAttribute('data-project-id', groupProjectId);
-  else header.removeAttribute('data-project-id');
-
-  const webTabCount = webTabCountOf(groupProjectId);
-  const live = isProjectLive(groupProjectId);
-  const headerSelected = group.key === stripShownGroupKey
-    && !(webSelectedWorkspace && webSelectedWorkspace.parentProjectId === groupProjectId);
-  header.setAttribute('data-web-tab-count', String(webTabCount));
-  header.setAttribute('data-group-kind', 'project');
-  header.classList.toggle('is-project-group', true);
-  header.classList.toggle('is-project-starred', Boolean(groupAppearance.starred));
-  header.classList.toggle('is-awake-promoted', group.promoted === true);
-  header.classList.toggle('is-strip-selected', headerSelected);
-  if (headerSelected) header.setAttribute('aria-current', 'true');
-  else header.removeAttribute('aria-current');
-
-  if (group.parentKey) header.setAttribute('data-parent-key', group.parentKey);
-  else header.removeAttribute('data-parent-key');
-  header.setAttribute('data-folder-path', typeof group.folderPath === 'string' ? group.folderPath : '');
-
-  const groupStatus = groupProjectId ? (projectStatus.get(groupProjectId) || '') : '';
-  if (groupStatus) header.setAttribute('data-project-status', groupStatus);
-  else header.removeAttribute('data-project-status');
-  header.classList.toggle('is-project-stale', groupStatus === 'STALE');
-  header.classList.toggle('is-project-draggable', Boolean(groupProjectId) && isSharedManagerShell());
-
-  const liveDot = header.querySelector('[data-role="web-live-dot"]');
-  if (liveDot) liveDot.classList.toggle('is-live', live);
-
-  const countBadge = header.querySelector('[data-role="web-tab-count"]');
-  if (countBadge) {
-    if (webTabCount > 0) {
-      countBadge.textContent = String(webTabCount);
-      countBadge.style.display = '';
-    } else {
-      countBadge.textContent = '';
-      countBadge.style.display = 'none';
-    }
-  }
-
-  const newWebBtn = header.querySelector('[data-role="new-web-tab"]');
-  if (newWebBtn) {
-    newWebBtn.style.display = webTabCount === 0 ? '' : 'none';
-    newWebBtn.setAttribute('aria-label', `Mở Web tab mới cho ${shownLabel}`);
-  }
-
-  const projectStarBtn = header.querySelector('[data-role="project-star"]');
-  if (projectStarBtn) {
-    projectStarBtn.style.display = groupProjectId ? '' : 'none';
-    const starred = Boolean(groupAppearance.starred);
-    projectStarBtn.textContent = starred ? '★' : '☆';
-    projectStarBtn.setAttribute('aria-pressed', starred ? 'true' : 'false');
-    projectStarBtn.title = starred ? 'Bỏ đánh dấu sao dự án' : 'Đánh dấu sao dự án';
-  }
-
-  const projectColorInput = header.querySelector('[data-role="project-color"]');
-  if (projectColorInput) {
-    projectColorInput.style.display = groupProjectId ? '' : 'none';
-    const shown = groupAppearance.color || '#64748b';
-    if (projectColorInput.value !== shown) projectColorInput.value = shown;
-  }
-
-  const staleNote = groupStatus === 'STALE' ? 'thư mục dự án không còn tồn tại' : '';
-  const reorderHint = header.classList.contains('is-project-draggable')
-    ? (group.promoted === true
-      ? 'đang hoạt động: tạm đưa lên đầu · kéo để sắp xếp (Alt+↑/↓)'
-      : 'kéo để sắp xếp (Alt+↑/↓)')
-    : '';
-  const titleHint = [group.hint, staleNote, reorderHint].filter(Boolean).join(' · ');
-  header.title = titleHint ? `${shownLabel} — ${titleHint}` : shownLabel;
-  return header;
-}
-
-function ensureParentHeader(info) {
-  let header = parentHeaders.get(info.key);
-  if (!header) {
-    header = document.createElement('div');
-    header.className = 'terminal-tab-parent-header';
-    header.setAttribute('data-parent-key', info.key);
-    header.setAttribute('role', 'button');
-    header.draggable = false;
-    header.tabIndex = 0;
-    const toggle = document.createElement('span');
-    toggle.className = 'terminal-tab-parent-toggle';
-    toggle.textContent = '▾';
-    const label = document.createElement('span');
-    label.className = 'terminal-tab-parent-label';
-    const names = document.createElement('span');
-    names.className = 'terminal-tab-parent-names';
-    const count = document.createElement('span');
-    count.className = 'terminal-tab-parent-count';
-    header.append(toggle, label, names, count);
-    header.addEventListener('click', (e) => {
-      e.stopPropagation();
-      toggleCategoryCollapsed(header.getAttribute('data-parent-key') || '');
-    });
-    header.addEventListener('keydown', (e) => {
-      if (e.target !== header || (e.key !== 'Enter' && e.key !== ' ')) return;
-      e.preventDefault();
-      toggleCategoryCollapsed(header.getAttribute('data-parent-key') || '');
-    });
-    parentHeaders.set(info.key, header);
-  }
-  const setText = (selector, text) => {
-    const el = header.querySelector(selector);
-    if (el && el.textContent !== text) el.textContent = text;
-=======
 function getSplitGeometry() {
   const divider = document.getElementById('terminal-divider');
   const dividerHeight = divider?.offsetHeight || 7;
@@ -7076,32 +5619,7 @@ function getSplitGeometry() {
     dividerMarginTop,
     dividerMarginBottom,
     contentTopOffset,
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
   };
-<<<<<<< HEAD
-  setText('.terminal-tab-parent-label', info.label);
-  setText('.terminal-tab-parent-names', info.names.length <= 3 ? info.names.join(' · ') : '');
-  const isOther = info.key === OTHER_PARENT_KEY;
-  setText('.terminal-tab-parent-count', `${info.names.length} ${isOther ? 'mục' : 'dự án'}`);
-  header.setAttribute('data-parent-path', info.path);
-  header.setAttribute('data-project-count', String(info.names.length));
-  header.title = isOther ? OTHER_PARENT_TITLE : info.path;
-  const collapsed = isGroupCollapsed(info.key);
-  header.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
-  header.classList.toggle('is-collapsed', collapsed);
-  return header;
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-  setText('.terminal-tab-parent-label', info.label);
-  setText('.terminal-tab-parent-names', info.names.length <= 3 ? info.names.join(' · ') : '');
-  const isOther = info.key === OTHER_PARENT_KEY;
-  setText('.terminal-tab-parent-count', `${info.names.length} ${isOther ? 'mục' : 'dự án'}`);
-  header.setAttribute('data-parent-path', info.path);
-  header.setAttribute('data-project-count', String(info.names.length));
-  header.title = isOther ? OTHER_PARENT_TITLE : info.path;
-  header.setAttribute('aria-expanded', isGroupCollapsed(info.key) ? 'false' : 'true');
-  return header;
-=======
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
 }
 
 function applySplitRatio(ratio, resizePty = true) {
@@ -7173,59 +5691,6 @@ function fitSplitPanes({ resizePty = true, alwaysRefresh = false } = {}) {
   }
 }
 
-<<<<<<< HEAD
-function openProjectWindow(projectId) {
-  return Promise.resolve(api.openProject(projectId)).then((result) => {
-    if (result && result.status === 'FAILED') {
-      showTerminalNotice(`Không mở được dự án: ${projectOpenFailureText(result.reason)}`, 'error');
-    }
-  }, (err) => showTerminalNotice(`Không mở được dự án: ${bridgeErrorText(err)}`, 'error'));
-}
-
-let projectHeaderMenuEl = null;
-
-function hideProjectHeaderMenu() {
-  if (projectHeaderMenuEl) projectHeaderMenuEl.style.display = 'none';
-  syncWebOverlay();
-}
-
-function showProjectHeaderMenu(e, header, explicitProjectId) {
-  e.preventDefault();
-  e.stopPropagation();
-  const projectId = explicitProjectId || (header && header.getAttribute ? header.getAttribute('data-project-id') : '') || '';
-  if (!projectId) return;
-
-  const webCount = webTabCountOf(projectId);
-  const items = [];
-  if (webCount > 0) {
-    items.push({ info: true, label: `${webCount} tab Web` }, { divider: true });
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-function openProjectWindow(projectId) {
-  return Promise.resolve(api.openProject(projectId)).then((result) => {
-    if (result && result.status === 'FAILED') {
-      showTerminalNotice(`Không mở được dự án: ${projectOpenFailureText(result.reason)}`, 'error');
-    }
-  }, (err) => showTerminalNotice(`Không mở được dự án: ${bridgeErrorText(err)}`, 'error'));
-}
-
-let projectHeaderMenuEl = null;
-
-function hideProjectHeaderMenu() {
-  if (projectHeaderMenuEl) projectHeaderMenuEl.style.display = 'none';
-}
-
-function showProjectHeaderMenu(e, header) {
-  e.preventDefault();
-  e.stopPropagation();
-  const projectId = header.getAttribute('data-project-id') || '';
-  if (!projectId) return;
-
-  const starred = Boolean((projectAppearance.get(projectId) || {}).starred);
-  const webCount = webTabCountOf(projectId);
-  const items = [];
-  if (webCount > 0) {
-    items.push({ info: true, label: `${webCount} tab Web` }, { divider: true });
-=======
 /**
  * The width fraction of each pane of the base, left to right. A pane with no stored width takes
  * the average of the others (equal widths when none is stored) and the fractions of the panes on
@@ -7238,40 +5703,7 @@ function splitPaneWeights() {
   if (!stored) {
     stored = new Map();
     sessionSplitPaneWidths.set(splitBaseId, stored);
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
   }
-<<<<<<< HEAD
-  items.push({ label: 'Mở Web tab', run: () => openWebTabForProject(projectId) });
-  const headerColorInput = header && header !== projectSelectTrigger && typeof header.querySelector === 'function'
-    ? header.querySelector('[data-role="project-color"]')
-    : null;
-  const colorTarget = (headerColorInput && (projectSelectOpen || !projectTriggerColorInput))
-    ? headerColorInput
-    : projectTriggerColorInput;
-  if (colorTarget) {
-    items.push({
-      label: 'Đổi màu dự án…',
-      run: () => {
-        markColorPickerPending();
-        if (colorTarget === projectTriggerColorInput) {
-          const currentColor = (projectAppearance.get(projectId) || {}).color || '#64748b';
-          projectTriggerColorInput.setAttribute('data-project-id', projectId);
-          projectTriggerColorInput.value = currentColor;
-        }
-        colorTarget.click();
-      },
-    });
-  }
-  if (isSharedManagerShell() && typeof api?.openProject === 'function') {
-    items.push({ label: 'Mở dự án này', run: () => openProjectWindow(projectId) });
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-  items.push({ label: 'Mở Web tab', run: () => openWebTabForProject(projectId) });
-  items.push({ label: starred ? 'Bỏ đánh dấu sao' : 'Đánh dấu sao', run: () => writeProjectAppearance(projectId, { starred: !starred }) });
-  const colorInput = header.querySelector('[data-role="project-color"]');
-  if (colorInput) items.push({ label: 'Đổi màu dự án…', run: () => colorInput.click() });
-  if (isSharedManagerShell() && typeof api?.openProject === 'function') {
-    items.push({ label: 'Mở dự án này', run: () => openProjectWindow(projectId) });
-=======
   const known = splitPaneOrder.filter((id) => stored.has(id)).map((id) => stored.get(id));
   const fallback = known.length > 0 ? known.reduce((sum, w) => sum + w, 0) / known.length : 1;
   const raw = splitPaneOrder.map((id) => stored.get(id) ?? fallback);
@@ -7280,19 +5712,7 @@ function splitPaneWeights() {
   if (Array.from(stored.keys()).every((id) => shown.has(id))) {
     stored.clear();
     shown.forEach((w, id) => stored.set(id, w));
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
   }
-<<<<<<< HEAD
-  if (typeof api?.removeProject === 'function' && !isPersonalOwnerProject(projectId)) {
-    const stored = (projectStoredInfo.get(projectId) || {}).name || (projectAppearance.get(projectId) || {}).name || projectId;
-    items.push({ divider: true });
-    items.push({ label: 'Xóa dự án khỏi danh sách', danger: true, run: () => removeProjectFromMenu(projectId, stored) });
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-  if (typeof api?.removeProject === 'function') {
-    const stored = (projectStoredInfo.get(projectId) || {}).name || (projectAppearance.get(projectId) || {}).name || projectId;
-    items.push({ divider: true });
-    items.push({ label: 'Xóa dự án khỏi danh sách', danger: true, run: () => removeProjectFromMenu(projectId, stored) });
-=======
   return shown;
 }
 
@@ -7302,116 +5722,20 @@ function applySplitPaneWidths() {
   for (const id of splitPaneOrder) {
     const w = weights.get(id);
     splitPanes.get(id).paneEl.style.flex = `${w} 1 0px`;
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
   }
 }
 
-<<<<<<< HEAD
-  if (!projectHeaderMenuEl) {
-    projectHeaderMenuEl = document.createElement('div');
-    projectHeaderMenuEl.className = 'tab-context-menu';
-    projectHeaderMenuEl.setAttribute('role', 'menu');
-    document.body.appendChild(projectHeaderMenuEl);
-    document.addEventListener('click', (ev) => {
-      if (projectHeaderMenuEl && !projectHeaderMenuEl.contains(ev.target)) hideProjectHeaderMenu();
-    });
-    document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') hideProjectHeaderMenu(); });
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-  if (!projectHeaderMenuEl) {
-    projectHeaderMenuEl = document.createElement('div');
-    projectHeaderMenuEl.className = 'tab-context-menu';
-    projectHeaderMenuEl.setAttribute('role', 'menu');
-    document.body.appendChild(projectHeaderMenuEl);
-    document.addEventListener('click', (ev) => {
-      if (projectHeaderMenuEl && !projectHeaderMenuEl.contains(ev.target)) hideProjectHeaderMenu();
-    });
-    document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') hideProjectHeaderMenu(); });
-    window.addEventListener('blur', hideProjectHeaderMenu);
-=======
 /** The draggable vertical divider between two adjacent panes, reused while the pair is unchanged. */
 function splitDividerBetween(leftId, rightId) {
   for (const child of splitRowEl.children) {
     if (child.getAttribute('data-left-id') === leftId && child.getAttribute('data-right-id') === rightId) return child;
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
   }
-<<<<<<< HEAD
-  const menu = projectHeaderMenuEl;
-  while (menu.firstChild) menu.removeChild(menu.firstChild);
-  for (const item of items) {
-    if (item.divider) {
-      const divider = document.createElement('div');
-      divider.className = 'context-divider';
-      menu.appendChild(divider);
-      continue;
-    }
-    const row = document.createElement('div');
-    row.className = `context-item${item.danger ? ' danger' : ''}${item.info ? ' is-disabled context-info' : ''}`;
-    row.setAttribute('role', 'menuitem');
-    row.textContent = item.label;
-    if (item.info) {
-      row.setAttribute('aria-disabled', 'true');
-      menu.appendChild(row);
-      continue;
-    }
-    row.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      hideProjectHeaderMenu();
-      void item.run();
-    });
-    menu.appendChild(row);
-  }
-  menu.style.display = 'flex';
-  const winW = typeof window.innerWidth === 'number' && window.innerWidth > 0 ? window.innerWidth : 1280;
-  const winH = typeof window.innerHeight === 'number' && window.innerHeight > 0 ? window.innerHeight : 800;
-  const triggerRect = typeof e.clientX === 'number' && typeof e.clientY === 'number'
-    ? null
-    : (header && typeof header.getBoundingClientRect === 'function' ? header.getBoundingClientRect() : null);
-  const clientX = typeof e.clientX === 'number' ? e.clientX : (triggerRect ? triggerRect.left : 20);
-  const clientY = typeof e.clientY === 'number' ? e.clientY : (triggerRect ? triggerRect.bottom + 4 : 42);
-  const x = Math.min(clientX, winW - (menu.offsetWidth || 200) - 10);
-  const y = Math.min(clientY, winH - (menu.offsetHeight || 160) - 10);
-  menu.style.left = `${Math.max(10, x)}px`;
-  menu.style.top = `${Math.max(10, y)}px`;
-  syncWebOverlay();
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-  const menu = projectHeaderMenuEl;
-  while (menu.firstChild) menu.removeChild(menu.firstChild);
-  for (const item of items) {
-    if (item.divider) {
-      const divider = document.createElement('div');
-      divider.className = 'context-divider';
-      menu.appendChild(divider);
-      continue;
-    }
-    const row = document.createElement('div');
-    row.className = `context-item${item.danger ? ' danger' : ''}${item.info ? ' is-disabled context-info' : ''}`;
-    row.setAttribute('role', 'menuitem');
-    row.textContent = item.label;
-    if (item.info) {
-      row.setAttribute('aria-disabled', 'true');
-      menu.appendChild(row);
-      continue;
-    }
-    row.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      hideProjectHeaderMenu();
-      void item.run();
-    });
-    menu.appendChild(row);
-  }
-  menu.style.display = 'flex';
-  const x = Math.min(e.clientX, window.innerWidth - menu.offsetWidth - 10);
-  const y = Math.min(e.clientY, window.innerHeight - menu.offsetHeight - 10);
-  menu.style.left = `${Math.max(10, x)}px`;
-  menu.style.top = `${Math.max(10, y)}px`;
-=======
   const divider = document.createElement('div');
   divider.className = 'terminal-split-vdivider';
   divider.setAttribute('data-left-id', leftId);
   divider.setAttribute('data-right-id', rightId);
   divider.addEventListener('pointerdown', (e) => beginSplitPaneDrag(divider, e));
   return divider;
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
 }
 
 /** Make the row's children exactly pane, divider, pane, … in `splitPaneOrder`, moving only what is out of place. */
@@ -7464,21 +5788,6 @@ function moveSplitPaneDrag(e) {
     endSplitPaneDrag();
     return;
   }
-<<<<<<< HEAD
-  if (!emptyEl) {
-    emptyEl = document.createElement('div');
-    emptyEl.id = 'webHubEmptyState';
-    emptyEl.className = 'web-hub-empty-state';
-    emptyEl.textContent = 'Chọn một dự án ở ô chọn phía trên để mở Web Hub.';
-    container.appendChild(emptyEl);
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-  if (!emptyEl) {
-    emptyEl = document.createElement('div');
-    emptyEl.id = 'webHubEmptyState';
-    emptyEl.className = 'web-hub-empty-state';
-    emptyEl.textContent = 'Chọn một dự án ở thanh bên để mở Web Hub.';
-    container.appendChild(emptyEl);
-=======
   const leftRect = left.paneEl.getBoundingClientRect();
   const rightRect = right.paneEl.getBoundingClientRect();
   const dividerWidth = drag.divider.offsetWidth || 0;
@@ -7499,163 +5808,9 @@ function moveSplitPaneDrag(e) {
       splitPaneDragRafId = null;
       fitSplitPanes({ resizePty: false });
     });
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
   }
 }
 
-<<<<<<< HEAD
-function updateProjectSelectTrigger(groups, activeGroup) {
-  if (!projectSelectTrigger) return;
-  const projectId = activeGroup && typeof activeGroup.projectId === 'string' ? activeGroup.projectId : '';
-  const activeWs = projectId && webSelectedWorkspace && webSelectedWorkspace.parentProjectId === projectId
-    ? webSelectedWorkspace
-    : null;
-  const activeProjectId = (activeWs && activeWs.projectId) || projectId;
-
-  if (!activeGroup || !projectId) {
-    const emptyLabel = Array.isArray(groups) && groups.length > 0 ? 'Chọn dự án…' : 'Chưa có dự án';
-    if (projectSelectLabel) {
-      projectSelectLabel.textContent = emptyLabel;
-      projectSelectLabel.style.color = '';
-    }
-    if (projectSelectDot) {
-      projectSelectDot.classList.remove('is-live', 'is-stale');
-    }
-    if (projectSelectCount) {
-      projectSelectCount.textContent = '';
-      projectSelectCount.hidden = true;
-    }
-    if (projectSelectPathHint) {
-      projectSelectPathHint.textContent = '';
-      projectSelectPathHint.hidden = true;
-      projectSelectPathHint.removeAttribute('title');
-    }
-    projectSelectTrigger.removeAttribute('data-project-id');
-    projectSelectTrigger.title = 'Chọn dự án hoặc tìm nhanh (chuột phải để tuỳ chọn)';
-    return;
-  }
-
-  const baseName = typeof activeGroup.displayLabel === 'string' && activeGroup.displayLabel
-    ? activeGroup.displayLabel
-    : (activeGroup.label || projectId);
-  const displayName = activeWs && activeWs.label ? `${baseName} / ${activeWs.label}` : baseName;
-  const tabCount = activeWs ? workspaceWebTabCount(activeWs) : webTabCountOf(projectId);
-  const live = activeWs ? isWorkspaceLive(activeWs) : isGroupEntryLive(activeGroup);
-  const status = projectStatus.get(projectId) || '';
-  const pathText = (activeWs && activeWs.rootPath) || activeGroup.folderPath || activeGroup.hint || '';
-
-  if (projectSelectLabel) {
-    projectSelectLabel.textContent = displayName;
-    projectSelectLabel.style.color = activeGroup.color || '';
-  }
-  if (projectSelectDot) {
-    projectSelectDot.classList.toggle('is-live', live);
-    projectSelectDot.classList.toggle('is-stale', !live && status === 'STALE');
-  }
-  if (projectSelectCount) {
-    if (tabCount > 0) {
-      projectSelectCount.textContent = String(tabCount);
-      projectSelectCount.hidden = false;
-    } else {
-      projectSelectCount.textContent = '';
-      projectSelectCount.hidden = true;
-    }
-  }
-  if (projectSelectPathHint) {
-    if (pathText) {
-      projectSelectPathHint.textContent = pathText;
-      projectSelectPathHint.title = pathText;
-      projectSelectPathHint.hidden = false;
-    } else {
-      projectSelectPathHint.textContent = '';
-      projectSelectPathHint.hidden = true;
-      projectSelectPathHint.removeAttribute('title');
-    }
-  }
-  projectSelectTrigger.setAttribute('data-project-id', projectId);
-  projectSelectTrigger.title = pathText
-    ? `${displayName} — ${pathText} (nhấp để đổi dự án, chuột phải để tuỳ chọn)`
-    : `${displayName} (nhấp để đổi dự án, chuột phải để tuỳ chọn)`;
-}
-
-function renderTabs() {
-  const searchTokens = parseSearchTokens(tabSearchQuery);
-  tabSearchActive = searchTokens.length > 0;
-  if (tabsEl) tabsEl.classList.toggle('is-strip-mode', true);
-
-  const groups = buildProjectGroups();
-  promoteAwakeProjects(groups);
-
-  const visibleGroups = tabSearchActive
-    ? groups.map((g) => narrowGroupForSearch(g, searchTokens)).filter((g) => g !== null)
-    : groups;
-  const parentInfo = buildParentInfo(visibleGroups);
-  markPromotionBoundaries(visibleGroups);
-
-  const effectiveSelectedParentId = (webSelectedWorkspace && webSelectedWorkspace.parentProjectId)
-    || (webSelectedProjectId && nestedProjectParentById.get(webSelectedProjectId))
-    || webSelectedProjectId;
-  const triggerGroup = (stripSelectedGroupKey && groups.find((g) => g.key === stripSelectedGroupKey))
-    || (effectiveSelectedParentId && groups.find((g) => g.projectId === effectiveSelectedParentId))
-    || (stripShownGroupKey && groups.find((g) => g.key === stripShownGroupKey))
-    || null;
-  const stripGroup = (stripSelectedGroupKey && visibleGroups.find((g) => g.key === stripSelectedGroupKey))
-    || (effectiveSelectedParentId && visibleGroups.find((g) => g.projectId === effectiveSelectedParentId))
-    || (stripShownGroupKey && visibleGroups.find((g) => g.key === stripShownGroupKey))
-    || null;
-
-  stripShownGroupKey = triggerGroup ? triggerGroup.key : (stripGroup ? stripGroup.key : '');
-  stripGroupsByKey = new Map(visibleGroups.map((g) => [g.key, g]));
-
-  const liveKeys = new Set(visibleGroups.map((g) => g.key));
-  const liveWorkspaceParents = new Set(
-    visibleGroups
-      .filter((g) => Array.isArray(g.workspaces) && g.workspaces.length > 0)
-      .map((g) => g.projectId),
-  );
-  for (const [key, header] of Array.from(categoryHeaders.entries())) {
-    if (!liveKeys.has(key)) {
-      header.remove();
-      categoryHeaders.delete(key);
-    }
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-function renderTabs() {
-  const searchTokens = parseSearchTokens(tabSearchQuery);
-  tabSearchActive = searchTokens.length > 0;
-  if (tabsEl) tabsEl.classList.toggle('is-strip-mode', true);
-
-  const groups = buildProjectGroups();
-  promoteAwakeProjects(groups);
-  const parentInfo = buildParentInfo(groups);
-
-  const visibleGroups = tabSearchActive
-    ? groups.map((g) => narrowGroupForSearch(g, searchTokens)).filter((g) => g !== null)
-    : groups;
-  markPromotionBoundaries(visibleGroups);
-
-  const effectiveSelectedParentId = (webSelectedWorkspace && webSelectedWorkspace.parentProjectId)
-    || (webSelectedProjectId && nestedProjectParentById.get(webSelectedProjectId))
-    || webSelectedProjectId;
-  const stripGroup = (stripSelectedGroupKey && visibleGroups.find((g) => g.key === stripSelectedGroupKey))
-    || (effectiveSelectedParentId && visibleGroups.find((g) => g.projectId === effectiveSelectedParentId))
-    || (stripShownGroupKey && visibleGroups.find((g) => g.key === stripShownGroupKey))
-    || null;
-
-  stripShownGroupKey = stripGroup ? stripGroup.key : '';
-  stripGroupsByKey = new Map(visibleGroups.map((g) => [g.key, g]));
-
-  const liveKeys = new Set(visibleGroups.map((g) => g.key));
-  const liveWorkspaceParents = new Set(
-    visibleGroups
-      .filter((g) => Array.isArray(g.workspaces) && g.workspaces.length > 0)
-      .map((g) => g.projectId),
-  );
-  for (const [key, header] of Array.from(categoryHeaders.entries())) {
-    if (!liveKeys.has(key)) {
-      header.remove();
-      categoryHeaders.delete(key);
-    }
-=======
 function endSplitPaneDrag() {
   const drag = splitPaneDrag;
   if (!drag) return;
@@ -7667,111 +5822,8 @@ function endSplitPaneDrag() {
   if (splitPaneDragRafId) {
     cancelAnimationFrame(splitPaneDragRafId);
     splitPaneDragRafId = null;
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
   }
-<<<<<<< HEAD
-  for (const [pid, containerEl] of Array.from(workspaceContainers.entries())) {
-    if (!liveWorkspaceParents.has(pid)) {
-      containerEl.remove();
-      workspaceContainers.delete(pid);
-    }
-  }
-  const liveParentKeys = new Set(
-    Array.from(parentInfo.entries())
-      .filter(([, info]) => Array.isArray(info.names) && info.names.length > 0)
-      .map(([key]) => key),
-  );
-  for (const [key, header] of Array.from(parentHeaders.entries())) {
-    if (!liveParentKeys.has(key)) {
-      header.remove();
-      parentHeaders.delete(key);
-    }
-  }
-
-  const ordered = [];
-  let lastParentKey = '';
-  for (const group of visibleGroups) {
-    const parentKey = drawnParentKeyOf(group);
-    const parentEntry = parentKey ? parentInfo.get(parentKey) : null;
-    if (parentKey && parentKey !== lastParentKey && parentEntry && parentEntry.names.length > 0) {
-      const parentHeader = ensureParentHeader(parentEntry);
-      parentHeader.classList.toggle('is-promotion-boundary', group.parentBoundary === true);
-      ordered.push(parentHeader);
-    }
-    lastParentKey = parentKey;
-    const parentCollapsed = parentKey ? isGroupCollapsed(parentKey) : false;
-    const header = ensureCategoryHeader(group);
-    if (header) {
-      header.classList.toggle('is-parent-collapsed', parentCollapsed);
-      ordered.push(header);
-    }
-    const workspaceList = ensureWorkspaceList(group);
-    if (workspaceList) {
-      workspaceList.classList.toggle('is-parent-collapsed', parentCollapsed);
-      ordered.push(workspaceList);
-    }
-  }
-
-  if (tabSearchActive && visibleGroups.length === 0) {
-    ordered.push(ensureSearchEmptyState());
-  } else if (tabSearchEmptyEl && tabSearchEmptyEl.parentNode === tabsEl) {
-    tabSearchEmptyEl.remove();
-  }
-
-  reorderTabChildren(ordered);
-  updateProjectSelectTrigger(groups, triggerGroup);
-  renderTabStrip(stripGroup || triggerGroup);
-  updateEmptyStateDisplay(Boolean(webSelectedProjectId));
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-  for (const [pid, containerEl] of Array.from(workspaceContainers.entries())) {
-    if (!liveWorkspaceParents.has(pid)) {
-      containerEl.remove();
-      workspaceContainers.delete(pid);
-    }
-  }
-  const liveParentKeys = new Set(visibleGroups.map(drawnParentKeyOf).filter(Boolean));
-  for (const [key, header] of Array.from(parentHeaders.entries())) {
-    if (!liveParentKeys.has(key)) {
-      header.remove();
-      parentHeaders.delete(key);
-    }
-  }
-
-  const ordered = [];
-  let lastParentKey = '';
-  for (const group of visibleGroups) {
-    const parentKey = drawnParentKeyOf(group);
-    if (parentKey && parentKey !== lastParentKey && parentInfo.has(parentKey)) {
-      const parentHeader = ensureParentHeader(parentInfo.get(parentKey));
-      parentHeader.classList.toggle('is-promotion-boundary', group.parentBoundary === true);
-      ordered.push(parentHeader);
-    }
-    lastParentKey = parentKey;
-    const parentCollapsed = parentKey ? isGroupCollapsed(parentKey) : false;
-    const header = ensureCategoryHeader(group);
-    if (header) {
-      header.classList.toggle('is-parent-collapsed', parentCollapsed);
-      ordered.push(header);
-    }
-    const workspaceList = ensureWorkspaceList(group);
-    if (workspaceList) {
-      workspaceList.classList.toggle('is-parent-collapsed', parentCollapsed);
-      ordered.push(workspaceList);
-    }
-  }
-
-  if (tabSearchActive && visibleGroups.length === 0) {
-    ordered.push(ensureSearchEmptyState());
-  } else if (tabSearchEmptyEl && tabSearchEmptyEl.parentNode === tabsEl) {
-    tabSearchEmptyEl.remove();
-  }
-
-  reorderTabChildren(ordered);
-  renderTabStrip(stripGroup);
-  updateEmptyStateDisplay(Boolean(webSelectedProjectId));
-=======
   fitSplitPanes({ resizePty: true, alwaysRefresh: true });
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
 }
 
 /** Repaint a pane header from the session row: label and role badge follow renames and role changes. */
@@ -7795,52 +5847,6 @@ function refreshSplitPaneHeader(pane) {
     : 'Đóng Terminal chia đôi (Unsplit / Close)';
 }
 
-<<<<<<< HEAD
-const webSeenLive = new Set();
-
-function applyWebState(state) {
-  if (!state || typeof state !== 'object') return;
-  if (state.projects && typeof state.projects === 'object') {
-    webStateByProject = state.projects;
-    for (const [id, info] of Object.entries(state.projects)) {
-      if (info && info.live) webSeenLive.add(id);
-      else if (info && webSeenLive.delete(id) && id === webSelectedProjectId) clearWebSelection(true);
-    }
-  }
-  if (typeof state.select === 'string' && state.select) {
-    selectWebForProject(state.select);
-    return;
-  }
-
-  if (!webSelectedProjectId && state.projects) {
-    // The one-shot `select` is consumed on first delivery, so after a shell reload (Ctrl+Alt+R)
-    // the state answer no longer carries it: without this the docked browser stays visible while
-    // is-web-shown is never re-applied and the slot rect is never re-pushed.
-    const docked = Object.entries(state.projects).find(([, info]) => info && info.docked && info.live);
-    if (docked) {
-      selectWebForProject(docked[0]);
-      return;
-    }
-  }
-  renderTabs();
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-const webSeenLive = new Set();
-
-function applyWebState(state) {
-  if (!state || typeof state !== 'object') return;
-  if (state.projects && typeof state.projects === 'object') {
-    webStateByProject = state.projects;
-    for (const [id, info] of Object.entries(state.projects)) {
-      if (info && info.live) webSeenLive.add(id);
-      else if (info && webSeenLive.delete(id) && id === webSelectedProjectId) clearWebSelection(true);
-    }
-  }
-  if (typeof state.select === 'string' && state.select) {
-    selectWebForProject(state.select);
-    return;
-  }
-  renderTabs();
-=======
 /**
  * The manual (role-less) split of a base: the one the toggle button creates and closes. The session
  * rows are authoritative; a pane mounted before its row arrives is manual until the row says otherwise.
@@ -7851,7 +5857,6 @@ function manualSplitIdOf(baseId) {
   if (manualRows.length > 0) return manualRows[manualRows.length - 1].id;
   if (splitBaseId !== baseId) return '';
   return splitPaneOrder.find((id) => !findSession(id)) || '';
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
 }
 
 function updateSplitButton() {
@@ -7863,37 +5868,6 @@ function updateSplitButton() {
   splitButton.setAttribute('aria-label', splitButton.title);
 }
 
-<<<<<<< HEAD
-function selectWebForWorkspace(parentProjectId, ws, options) {
-  if (!api || !api.projectWeb || !parentProjectId || !ws) return;
-  const parentKey = PROJECT_GROUP_PREFIX + parentProjectId;
-  if (!stripGroupsByKey.has(parentKey)) return;
-  const targetProjectId = ws.projectId || parentProjectId;
-  stripSelectedGroupKey = parentKey;
-  webSelectedProjectId = targetProjectId;
-  webSelectedWorkspace = {
-    parentProjectId,
-    key: ws.key || '',
-    projectId: targetProjectId,
-    workspaceId: ws.workspaceId || '',
-    rootPath: ws.rootPath || '',
-    label: ws.label || '',
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-function selectWebForWorkspace(parentProjectId, ws) {
-  if (!api || !api.projectWeb || !parentProjectId || !ws) return;
-  const parentKey = PROJECT_GROUP_PREFIX + parentProjectId;
-  if (!stripGroupsByKey.has(parentKey)) return;
-  const targetProjectId = ws.projectId || parentProjectId;
-  stripSelectedGroupKey = parentKey;
-  webSelectedProjectId = targetProjectId;
-  webSelectedWorkspace = {
-    parentProjectId,
-    key: ws.key || '',
-    projectId: targetProjectId,
-    workspaceId: ws.workspaceId || '',
-    rootPath: ws.rootPath || '',
-    label: ws.label || '',
-=======
 /**
  * The splits of a base session in the order the lower row shows them: the panes its Space declares
  * first, in the order space.json lists them, then every other pane (the free one the split toggle
@@ -7918,67 +5892,13 @@ function splitRowsOf(baseId) {
     if (!row.spaceTerminalId) return declared.length + 1;
     const index = declared.indexOf(row.spaceTerminalId);
     return index === -1 ? declared.length : index;
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
   };
-<<<<<<< HEAD
-  document.body.classList.add('is-web-shown');
-  renderTabs();
-  webDockedProjectId = targetProjectId;
-  if (typeof renderForMeLockUi === 'function') renderForMeLockUi();
-  const payload = { op: 'dock', projectId: targetProjectId, rect: webSlotRect() };
-  if (ws.workspaceId) payload.workspaceId = ws.workspaceId;
-  if (ws.rootPath) payload.workspaceRoot = ws.rootPath;
-  void api.projectWeb(payload).then(applyWebState).catch(() => {});
-  if (projectSelectOpen) closeProjectSelect({ clearSearch: Boolean(options && options.clearSearch) });
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-  document.body.classList.add('is-web-shown');
-  renderTabs();
-  webDockedProjectId = targetProjectId;
-  const payload = { op: 'dock', projectId: targetProjectId, rect: webSlotRect() };
-  if (ws.workspaceId) payload.workspaceId = ws.workspaceId;
-  if (ws.rootPath) payload.workspaceRoot = ws.rootPath;
-  void api.projectWeb(payload).then(applyWebState).catch(() => {});
-=======
   return rows
     .map((row, index) => ({ row, index, rank: rank(row) }))
     .sort((a, b) => a.rank - b.rank || a.index - b.index)
     .map((entry) => entry.row);
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
 }
 
-<<<<<<< HEAD
-function selectWebForProject(projectId, options) {
-  if (!api || !api.projectWeb || !projectId) return;
-  const shown = stripGroupsByKey.get(stripShownGroupKey);
-  const key = shown && shown.projectId === projectId
-    ? [stripShownGroupKey, shown]
-    : [...stripGroupsByKey.entries()].find(([, g]) => g.projectId === projectId);
-  if (!key) {
-    for (const group of stripGroupsByKey.values()) {
-      const ws = Array.isArray(group.workspaces)
-        ? group.workspaces.find((item) => item.projectId === projectId)
-        : null;
-      if (ws) {
-        selectWebForWorkspace(group.projectId, ws, options);
-        return;
-      }
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-function selectWebForProject(projectId) {
-  if (!api || !api.projectWeb || !projectId) return;
-  const shown = stripGroupsByKey.get(stripShownGroupKey);
-  const key = shown && shown.projectId === projectId
-    ? [stripShownGroupKey, shown]
-    : [...stripGroupsByKey.entries()].find(([, g]) => g.projectId === projectId);
-  if (!key) {
-    for (const group of stripGroupsByKey.values()) {
-      const ws = Array.isArray(group.workspaces)
-        ? group.workspaces.find((item) => item.projectId === projectId)
-        : null;
-      if (ws) {
-        selectWebForWorkspace(group.projectId, ws);
-        return;
-      }
-=======
 /** Dispose everything a pane owns. Bumping the epoch retires a hydration still in flight. */
 function removeSplitPane(pane) {
   pane.released = true;
@@ -8016,17 +5936,7 @@ function tearDownSplitRegion() {
     if (splitRafId) {
       cancelAnimationFrame(splitRafId);
       splitRafId = null;
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
     }
-<<<<<<< HEAD
-    // No Web state yet (zero tabs, never docked): Main creates the shell on dock, so the row
-    // switches to its OWN hub instead of leaving the previous project's Web tab shown.
-    stripSelectedGroupKey = PROJECT_GROUP_PREFIX + projectId;
-  } else {
-    stripSelectedGroupKey = key[0];
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-    return;
-=======
   }
   endSplitPaneDrag();
   splitRowEl?.remove();
@@ -8092,78 +6002,16 @@ function mountSplit(sessionId, snapshot = undefined, snapshotSeq = undefined, fo
     }
     if (focus) requestAnimationFrame(() => focusSplitPane(sessionId));
     return;
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
   }
-<<<<<<< HEAD
-  webSelectedWorkspace = null;
-  webSelectedProjectId = projectId;
-  document.body.classList.add('is-web-shown');
-  renderTabs();
-  webDockedProjectId = projectId;
-  if (typeof renderForMeLockUi === 'function') renderForMeLockUi();
-  void api.projectWeb({ op: 'dock', projectId, rect: webSlotRect() }).then(applyWebState).catch(() => {});
-  if (projectSelectOpen) closeProjectSelect({ clearSearch: Boolean(options && options.clearSearch) });
-}
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-  webSelectedWorkspace = null;
-  stripSelectedGroupKey = key[0];
-  webSelectedProjectId = projectId;
-  document.body.classList.add('is-web-shown');
-  renderTabs();
-  webDockedProjectId = projectId;
-  void api.projectWeb({ op: 'dock', projectId, rect: webSlotRect() }).then(applyWebState).catch(() => {});
-}
-=======
   const baseId = findSession(sessionId)?.splitOf || activeId;
   if (splitBaseId && splitBaseId !== baseId) unmountAllSplits();
   splitBaseId = baseId;
   ensureSplitRegion();
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
 
-<<<<<<< HEAD
-function clearWebSelection(skipHide, skipRender) {
-  if (!webSelectedProjectId && !webDockedProjectId && !webSelectedWorkspace) return;
-  if (projectSelectOpen) closeProjectSelect({ clearSearch: false });
-  const docked = webDockedProjectId;
-  webSelectedProjectId = '';
-  webDockedProjectId = '';
-  webSelectedWorkspace = null;
-  webOverlayActive = false;
-  try { document.documentElement?.classList?.remove('is-web-overlay'); } catch {}
-  document.body.classList.remove('is-web-shown');
-  if (typeof renderForMeLockUi === 'function') renderForMeLockUi();
-  if (docked && !skipHide && api && api.projectWeb) {
-    void api.projectWeb({ op: 'hide', projectId: docked }).then(applyWebState).catch(() => {});
-  }
-  if (!skipRender) renderTabs();
-}
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-function clearWebSelection(skipHide, skipRender) {
-  if (!webSelectedProjectId && !webDockedProjectId && !webSelectedWorkspace) return;
-  const docked = webDockedProjectId;
-  webSelectedProjectId = '';
-  webDockedProjectId = '';
-  webSelectedWorkspace = null;
-  webOverlayHidden = false;
-  document.body.classList.remove('is-web-shown');
-  if (docked && !skipHide && api && api.projectWeb) {
-    void api.projectWeb({ op: 'hide', projectId: docked }).then(applyWebState).catch(() => {});
-  }
-  if (!skipRender) renderTabs();
-}
-=======
   const paneEl = document.createElement('div');
   paneEl.className = 'terminal-split-pane';
   paneEl.setAttribute('data-session-id', sessionId);
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
 
-<<<<<<< HEAD
-let webOverlayActive = false;
-const WEB_OVERLAY_SELECTOR = '[role="dialog"], [aria-modal="true"], [role="menu"], .tab-context-menu, .project-select-popover.is-open';
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-let webOverlayHidden = false;
-const WEB_OVERLAY_SELECTOR = '[role="dialog"], [aria-modal="true"], [role="menu"], .tab-context-menu';
-=======
   const headerEl = document.createElement('div');
   headerEl.className = 'split-pane-header';
   const titleEl = document.createElement('div');
@@ -8184,7 +6032,6 @@ const WEB_OVERLAY_SELECTOR = '[role="dialog"], [aria-modal="true"], [role="menu"
   const hostEl = document.createElement('div');
   hostEl.className = 'terminal-split-pane-host';
   paneEl.append(headerEl, hostEl);
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
 
   // The main pane may itself be a sleeping session (its split sibling outlives
   // the parent's sleep). Never materialize a pane for it here.
@@ -8235,31 +6082,6 @@ const WEB_OVERLAY_SELECTOR = '[role="dialog"], [aria-modal="true"], [role="menu"
   pane.fileLinksProvider = attachFileLinksProvider(term, () => sessionId);
   setupTerminalClipboard(term);
 
-<<<<<<< HEAD
-function syncWebOverlay() {
-  const hasOverlay = projectSelectOpen || managerOverlayOpen();
-  const shouldOverlayWeb = hasOverlay && Boolean(webDockedProjectId);
-  try {
-    document.documentElement?.classList?.toggle('is-web-overlay', shouldOverlayWeb);
-  } catch {}
-  if (!webDockedProjectId || !api || !api.projectWeb) {
-    webOverlayActive = false;
-    return;
-  }
-  if (shouldOverlayWeb === webOverlayActive) return;
-  webOverlayActive = shouldOverlayWeb;
-  void api.projectWeb({ op: 'overlay', active: shouldOverlayWeb }).catch(() => {});
-}
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-function syncWebOverlay() {
-  if (!webDockedProjectId || !api || !api.projectWeb) return;
-  const open = managerOverlayOpen();
-  if (open === webOverlayHidden) return;
-  webOverlayHidden = open;
-  if (open) void api.projectWeb({ op: 'hide', projectId: webDockedProjectId }).catch(() => {});
-  else void api.projectWeb({ op: 'dock', projectId: webDockedProjectId, rect: webSlotRect() }).catch(() => {});
-}
-=======
   term.onData((data) => {
     const act = sessionActivity.get(sessionId);
     if (act && act.isWaiting) {
@@ -8275,81 +6097,19 @@ function syncWebOverlay() {
     }
     api?.sendTerminalInputTo(sessionId, data);
   });
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
 
-<<<<<<< HEAD
-function scheduleWebRect() {
-  if (!webDockedProjectId || webRectFrame) return;
-  webRectFrame = requestAnimationFrame(() => {
-    webRectFrame = 0;
-    if (webDockedProjectId) {
-      void api?.projectWeb?.({ op: 'rect', projectId: webDockedProjectId, rect: webSlotRect() });
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-function scheduleWebRect() {
-  if (!webDockedProjectId || webOverlayHidden || webRectFrame) return;
-  webRectFrame = requestAnimationFrame(() => {
-    webRectFrame = 0;
-    if (webDockedProjectId && !webOverlayHidden) {
-      void api?.projectWeb?.({ op: 'rect', projectId: webDockedProjectId, rect: webSlotRect() });
-=======
   term.onScroll(() => {
     if (pane.released || pane.isProgrammaticScroll) return;
     if (term.buffer?.active) {
       pane.isUserScrolledUp = !viewportAtBottom(term);
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
     }
   });
 
-<<<<<<< HEAD
-let webDockWired = false;
-function wireWebDock() {
-  if (webDockWired || !isSharedManagerShell() || !api || !api.projectWeb) return;
-  webDockWired = true;
-  if (typeof ResizeObserver === 'function' && container) {
-    new ResizeObserver(scheduleWebRect).observe(container);
-  }
-  window.addEventListener('resize', () => {
-    scheduleWebRect();
-    if (projectSelectOpen) positionProjectSelectPopover();
-  });
-  let overlayFrame = 0;
-  if (typeof MutationObserver === 'function' && document.body) {
-    new MutationObserver(() => {
-      if (!webDockedProjectId || overlayFrame) return;
-      overlayFrame = requestAnimationFrame(() => { overlayFrame = 0; syncWebOverlay(); });
-    }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class', 'hidden'] });
-  }
-  api.onProjectWebEvent?.((event) => {
-    if (!event) return;
-    if (event.kind === 'select' && typeof event.projectId === 'string') selectWebForProject(event.projectId);
-    else if (event.kind === 'state') applyWebState(event);
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-let webDockWired = false;
-function wireWebDock() {
-  if (webDockWired || !isSharedManagerShell() || !api || !api.projectWeb) return;
-  webDockWired = true;
-  if (typeof ResizeObserver === 'function' && container) {
-    new ResizeObserver(scheduleWebRect).observe(container);
-  }
-  window.addEventListener('resize', scheduleWebRect);
-  let overlayFrame = 0;
-  if (typeof MutationObserver === 'function' && document.body) {
-    new MutationObserver(() => {
-      if (!webDockedProjectId || overlayFrame) return;
-      overlayFrame = requestAnimationFrame(() => { overlayFrame = 0; syncWebOverlay(); });
-    }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class', 'hidden'] });
-  }
-  api.onProjectWebEvent?.((event) => {
-    if (!event) return;
-    if (event.kind === 'select' && typeof event.projectId === 'string') selectWebForProject(event.projectId);
-    else if (event.kind === 'state') applyWebState(event);
-=======
   paneEl.addEventListener('focusin', () => focusSplitPane(sessionId));
   hostEl.addEventListener('click', () => focusSplitPane(sessionId));
   closeBtn.addEventListener('click', (e) => {
     e.stopPropagation();
     void closeSplitPane(pane);
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
   });
 
   refreshSplitPaneHeader(pane);
@@ -9158,7 +6918,6 @@ function answerProjectOpen(choice) {
 
 function hideProjectOpenPicker() {
   if (projectOpenOverlay) projectOpenOverlay.style.display = 'none';
-  syncWebOverlay();
   projectOpenRequestId = '';
   projectOpenCandidates = [];
   projectOpenRowElements = [];
@@ -9332,13 +7091,6 @@ function paintProjectOpenRows() {
       nameEl.className = 'project-open-row-name';
       nameEl.textContent = candidate.name || candidate.projectId;
       mainEl.appendChild(nameEl);
-      if (candidate.personalOwnerOnly === true || isPersonalOwnerProject(candidate.projectId)) {
-        const personalEl = document.createElement('span');
-        personalEl.className = 'project-open-row-personal';
-        personalEl.textContent = '🔒 Cá nhân';
-        nameEl.appendChild(document.createTextNode(' '));
-        nameEl.appendChild(personalEl);
-      }
       if (candidate.isCurrent) {
         const currentEl = document.createElement('span');
         currentEl.className = 'project-open-row-current';
@@ -9359,17 +7111,10 @@ function paintProjectOpenRows() {
     pathEl.textContent = candidate.workspacePath || '';
     mainEl.appendChild(pathEl);
 
-<<<<<<< HEAD
-    const rowIsPersonal = candidate.personalOwnerOnly === true || isPersonalOwnerProject(candidate.projectId);
-    if (!isRemoving && !isRenaming && !rowIsPersonal) {
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-    if (!isRemoving && !isRenaming) {
-=======
     // Row actions ride the same row: rename edits inline, remove asks in place.
     // They are buttons so the actions are reachable by Tab and by focus-visible,
     // and their clicks stop before the row's own pick handler.
     if (!isRemoving && !isRenaming) {
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
       const actions = document.createElement('div');
       actions.className = 'project-open-row-actions';
       const renameBtn = document.createElement('button');
@@ -9581,10 +7326,8 @@ async function openProjectOpenPicker(payload) {
   projectOpenRemovingId = '';
   projectOpenRemoveLive = 0;
   projectOpenRowError = null;
-  if (projectSelectOpen) closeProjectSelect({ clearSearch: false });
   projectOpenReturnFocus = document.activeElement || null;
   projectOpenOverlay.style.display = 'flex';
-  syncWebOverlay();
   if (projectOpenInput) {
     projectOpenInput.value = '';
     projectOpenInput.removeAttribute('aria-activedescendant');
@@ -13788,214 +11531,8 @@ window.addEventListener('focus', () => {
   fitCurrentTerminal();
 });
 
-<<<<<<< HEAD
-// ---------------------------------------------------------------------------
-// "For Me" Owner Approval Modal & Unlock Banner
-// ---------------------------------------------------------------------------
-const forMeUnlockBannerEl = document.getElementById('forMeUnlockBanner');
-const forMeUnlockBannerTextEl = document.getElementById('forMeUnlockBannerText');
-const forMeBannerLockNowBtn = document.getElementById('forMeBannerLockNow');
-const forMeApprovalOverlayEl = document.getElementById('forMeApprovalOverlay');
-const forMeApprovalPendingBadgeEl = document.getElementById('forMeApprovalPendingCount');
-const forMeApprovalAgentEl = document.getElementById('forMeApprovalAgent');
-const forMeApprovalActionEl = document.getElementById('forMeApprovalAction');
-const forMeApprovalTabEl = document.getElementById('forMeApprovalTab');
-const forMeApprovalUrlRowEl = document.getElementById('forMeApprovalUrlRow');
-const forMeApprovalUrlEl = document.getElementById('forMeApprovalUrl');
-const forMeApprovalDenyBtn = document.getElementById('forMeApprovalDeny');
-const forMeApprovalApproveBtn = document.getElementById('forMeApprovalApprove');
-const forMeTtlBtns = Array.from(document.querySelectorAll('.for-me-ttl-btn'));
-
-let forMeUiState = { pendingRequests: [], activeGrants: [] };
-let forMeSelectedTtl = 20;
-let forMeCountdownTimer = null;
-
-function formatForMeCountdown(remainingMs) {
-  const totalSec = Math.max(0, Math.ceil(remainingMs / 1000));
-  const min = Math.floor(totalSec / 60);
-  const sec = totalSec % 60;
-  return `${String(min).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
-}
-
-function formatForMeActionLabel(req) {
-  const cap = typeof req?.capability === 'string' ? req.capability.trim() : '';
-  const summary = typeof req?.actionSummary === 'string' ? req.actionSummary.trim() : '';
-  if (summary && cap && summary !== cap) {
-    return `${summary} (${cap})`;
-  }
-  return summary || cap;
-}
-
-function updateForMeTtlButtons() {
-  for (const btn of forMeTtlBtns) {
-    const val = Number(btn.getAttribute('data-for-me-ttl'));
-    const selected = val === forMeSelectedTtl;
-    btn.classList.toggle('is-selected', selected);
-    btn.setAttribute('aria-pressed', selected ? 'true' : 'false');
-  }
-}
-
-function isViewingForMeProject() {
-  return isPersonalOwnerProject(webSelectedProjectId) || isPersonalOwnerProject(shellScope.projectId);
-}
-
-function renderForMeLockUi() {
-  const bannerWasVisible = Boolean(forMeUnlockBannerEl && !forMeUnlockBannerEl.hidden);
-  if (!isViewingForMeProject()) {
-    if (forMeUnlockBannerTextEl) forMeUnlockBannerTextEl.textContent = '';
-    if (forMeUnlockBannerEl) forMeUnlockBannerEl.hidden = true;
-    if (forMeApprovalOverlayEl) forMeApprovalOverlayEl.style.display = 'none';
-    syncWebOverlay();
-    if (bannerWasVisible) scheduleWebRect();
-    if (forMeCountdownTimer) {
-      clearInterval(forMeCountdownTimer);
-      forMeCountdownTimer = null;
-    }
-    return;
-  }
-
-  const now = Date.now();
-  const grants = Array.isArray(forMeUiState.activeGrants)
-    ? forMeUiState.activeGrants.filter((g) => g && typeof g.expiresAt === 'number' && g.expiresAt > now)
-    : [];
-  const pending = Array.isArray(forMeUiState.pendingRequests) ? forMeUiState.pendingRequests : [];
-
-  if (forMeUnlockBannerEl && forMeUnlockBannerTextEl) {
-    if (grants.length > 0) {
-      const nextExpiry = Math.max(...grants.map((g) => g.expiresAt));
-      const label = grants.length === 1
-        ? `🔓 Đang mở khoá “For Me” cho ${grants[0].agentLabel || 'Agent'} (${grants[0].capability || ''}) · còn ${formatForMeCountdown(nextExpiry - now)}`
-        : `🔓 Đang mở ${grants.length} quyền tạm thời cho “For Me” · tối đa ${formatForMeCountdown(nextExpiry - now)}`;
-      forMeUnlockBannerTextEl.textContent = label;
-      forMeUnlockBannerEl.hidden = false;
-    } else {
-      forMeUnlockBannerTextEl.textContent = '';
-      forMeUnlockBannerEl.hidden = true;
-    }
-    if (Boolean(forMeUnlockBannerEl.hidden) === bannerWasVisible) {
-      scheduleWebRect();
-    }
-  }
-
-  if (forMeApprovalOverlayEl) {
-    const head = pending[0];
-    if (head) {
-      const agentText = head.agentPid ? `${head.agentLabel || 'Agent'} (PID ${head.agentPid})` : (head.agentLabel || 'Agent không rõ');
-      if (forMeApprovalAgentEl) forMeApprovalAgentEl.textContent = agentText;
-      if (forMeApprovalActionEl) forMeApprovalActionEl.textContent = formatForMeActionLabel(head);
-      if (forMeApprovalTabEl) forMeApprovalTabEl.textContent = head.tabTitle || head.tabId || 'Dự án For Me';
-      if (forMeApprovalUrlRowEl && forMeApprovalUrlEl) {
-        if (head.tabUrl) {
-          forMeApprovalUrlEl.textContent = head.tabUrl;
-          forMeApprovalUrlRowEl.hidden = false;
-        } else {
-          forMeApprovalUrlEl.textContent = '';
-          forMeApprovalUrlRowEl.hidden = true;
-        }
-      }
-      if (forMeApprovalPendingBadgeEl) {
-        if (pending.length > 1) {
-          forMeApprovalPendingBadgeEl.textContent = `+${pending.length - 1} đang chờ`;
-          forMeApprovalPendingBadgeEl.hidden = false;
-        } else {
-          forMeApprovalPendingBadgeEl.textContent = '';
-          forMeApprovalPendingBadgeEl.hidden = true;
-        }
-      }
-      forMeApprovalOverlayEl.style.display = 'flex';
-      updateForMeTtlButtons();
-    } else {
-      forMeApprovalOverlayEl.style.display = 'none';
-    }
-    syncWebOverlay();
-  }
-
-  if (grants.length > 0 && !forMeCountdownTimer) {
-    forMeCountdownTimer = setInterval(() => {
-      renderForMeLockUi();
-    }, 1000);
-  } else if (grants.length === 0 && forMeCountdownTimer) {
-    clearInterval(forMeCountdownTimer);
-    forMeCountdownTimer = null;
-  }
-}
-
-for (const btn of forMeTtlBtns) {
-  btn.addEventListener('click', () => {
-    const val = Number(btn.getAttribute('data-for-me-ttl'));
-    if (val === 15 || val === 20 || val === 30) {
-      forMeSelectedTtl = val;
-      updateForMeTtlButtons();
-    }
-  });
-}
-
-forMeApprovalApproveBtn?.addEventListener('click', async () => {
-  const head = Array.isArray(forMeUiState.pendingRequests) ? forMeUiState.pendingRequests[0] : null;
-  if (!head || !api?.personalOwnerLock?.approve) return;
-  try {
-    await api.personalOwnerLock.approve(head.id, forMeSelectedTtl);
-  } catch {}
-});
-
-forMeApprovalDenyBtn?.addEventListener('click', async () => {
-  const head = Array.isArray(forMeUiState.pendingRequests) ? forMeUiState.pendingRequests[0] : null;
-  if (!head || !api?.personalOwnerLock?.deny) return;
-  try {
-    await api.personalOwnerLock.deny(head.id);
-  } catch {}
-});
-
-forMeBannerLockNowBtn?.addEventListener('click', async () => {
-  if (!api?.personalOwnerLock?.lockNow) return;
-  try {
-    await api.personalOwnerLock.lockNow();
-  } catch {}
-});
-
-api?.personalOwnerLock?.onStateChanged?.((nextState) => {
-  if (nextState && typeof nextState === 'object') {
-    forMeUiState = nextState;
-    renderForMeLockUi();
-  }
-});
-
-async function bootstrapWebHubState() {
-  try {
-    const s = await api?.getInitialState?.();
-    applyShellScope(s);
-    applyBuildInfo(s?.buildInfo);
-    applyCollapsedCategories(s?.terminalTabPrefs?.collapsedCategories);
-    applyProjectOrder(s?.terminalTabPrefs?.projectOrder);
-    applySidebarWidth(s?.terminalTabPrefs?.sidebarWidth);
-    wireWebDock();
-  } catch {}
-  try {
-    const lockState = await api?.personalOwnerLock?.getState?.();
-    if (lockState && typeof lockState === 'object') {
-      forMeUiState = lockState;
-      renderForMeLockUi();
-    }
-  } catch {}
-  await ensureProjectAppearance();
-  renderTabs();
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-async function bootstrapWebHubState() {
-  try {
-    const s = await api?.getInitialState?.();
-    applyShellScope(s);
-    applyBuildInfo(s?.buildInfo);
-    applyCollapsedCategories(s?.terminalTabPrefs?.collapsedCategories);
-    applyProjectOrder(s?.terminalTabPrefs?.projectOrder);
-    applySidebarWidth(s?.terminalTabPrefs?.sidebarWidth);
-    wireWebDock();
-  } catch {}
-  await ensureProjectAppearance();
-  renderTabs();
-=======
 if (activeId) {
   focusMainPane();
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
 }
 
 // Smooth 60fps Right Sidebar Resizing with Pointer Capture

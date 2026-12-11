@@ -58,9 +58,8 @@ async function loadManager(
   // A stored project with no live terminal is a closed record unless a test says its window
   // is what keeps it online: only `LIVE` is promoted above the folder blocks.
   statuses: Record<string, string> = {},
-  localStorage: Record<string, string> = {},
 ): Promise<StandaloneHarness> {
-  const harness = loadStandalone({ initialState: { ...MANAGER_STATE, ...initialState }, localStorage });
+  const harness = loadStandalone({ initialState: { ...MANAGER_STATE, ...initialState } });
   harness.api.listProjects = async () => ({
     candidates: [],
     stored: Object.entries(workspaces).map(([projectId, workspacePath]) => ({
@@ -215,142 +214,46 @@ describe('hub parent-folder blocks', () => {
     const apps = parentHeaders(harness).find((h) => h.getAttribute('data-parent-key') === APPS)!;
     assert.strictEqual(apps.classList.contains('is-promotion-boundary'), true, 'the rule sits on the first block after the awake sections');
 
-    assert.strictEqual(other.getAttribute('aria-expanded'), 'true');
-    assert.strictEqual(projectHeader(harness, 'hub').classList.contains('is-parent-collapsed'), false);
-
     other.dispatch('click');
     await flush();
-<<<<<<< HEAD
-    assert.strictEqual(other.getAttribute('aria-expanded'), 'false');
-    assert.strictEqual(projectHeader(harness, 'hub').classList.contains('is-parent-collapsed'), true);
-
-    other.dispatch('click');
-    await flush();
-    assert.strictEqual(projectHeader(harness, 'hub').classList.contains('is-parent-collapsed'), false);
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-    assert.strictEqual(projectHeader(harness, 'hub').classList.contains('is-parent-collapsed'), true);
-=======
     assert.strictEqual(projectHeader(harness, 'hub').classList.contains('is-parent-collapsed'), true, 'KHÁC folds like any block');
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
   });
 
   describe('collapse', () => {
-    it('renders every parent block expanded by default and collapses one for this window only', async () => {
+    it('folds the block with its projects and persists the fold through collapsedCategories', async () => {
       const harness = await loadManager();
       seed(harness, [row('a', 'p1'), row('b', 'p2'), row('c', 'p3')], 'c');
       const apps = parentHeaders(harness).find((h) => h.getAttribute('data-parent-key') === APPS)!;
-      const themes = parentHeaders(harness).find((h) => h.getAttribute('data-parent-key') === THEMES)!;
       assert.strictEqual(apps.getAttribute('aria-expanded'), 'true');
-      assert.strictEqual(apps.classList.contains('is-collapsed'), false);
-      assert.strictEqual(themes.getAttribute('aria-expanded'), 'true');
-      assert.strictEqual(projectHeader(harness, 'p1').classList.contains('is-parent-collapsed'), false);
-      assert.strictEqual(projectHeader(harness, 'p2').classList.contains('is-parent-collapsed'), false);
-      assert.strictEqual(projectHeader(harness, 'p3').classList.contains('is-parent-collapsed'), false);
 
       apps.dispatch('click');
       await flush();
       assert.strictEqual(apps.getAttribute('aria-expanded'), 'false');
-      assert.strictEqual(apps.classList.contains('is-collapsed'), true);
       assert.strictEqual(projectHeader(harness, 'p1').classList.contains('is-parent-collapsed'), true);
       assert.strictEqual(projectHeader(harness, 'p2').classList.contains('is-parent-collapsed'), true);
-<<<<<<< HEAD
-      assert.strictEqual(projectHeader(harness, 'p3').classList.contains('is-parent-collapsed'), false);
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-      assert.strictEqual(projectHeader(harness, 'p3').classList.contains('is-parent-collapsed'), false);
-      const prefs = lastArgs(harness, 'setTerminalTabPrefs')?.[0] as { collapsedCategories?: string[] } | undefined;
-      assert.deepStrictEqual(plain(prefs?.collapsedCategories), [APPS]);
-=======
       assert.strictEqual(wrapOf(harness, 'a'), null, 'the strip shows the active project, not the folded block\'s tabs');
       assert.strictEqual(projectHeader(harness, 'p3').classList.contains('is-parent-collapsed'), false, 'another block is untouched');
       assert.strictEqual(wrapOf(harness, 'c')?.classList.contains('is-category-collapsed'), false);
       const prefs = lastArgs(harness, 'setTerminalTabPrefs')?.[0] as { collapsedCategories?: string[] } | undefined;
       assert.deepStrictEqual(plain(prefs?.collapsedCategories), [APPS], 'the block key is what is stored');
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
 
-<<<<<<< HEAD
-      // Folder collapse is window-local: the click never reaches the saved prefs, so a reload
-      // or restart reopens with every project visible again.
-      const collapsedPrefs = lastArgs(harness, 'setTerminalTabPrefs')?.[0] as { collapsedCategories?: string[] } | undefined;
-      assert.deepStrictEqual(plain(collapsedPrefs?.collapsedCategories), []);
-      const reloaded = await loadManager(DEFAULT_WORKSPACES);
-      const reloadedApps = parentHeaders(reloaded).find((h) => h.getAttribute('data-parent-key') === APPS)!;
-      assert.strictEqual(reloadedApps.getAttribute('aria-expanded'), 'true');
-      assert.strictEqual(projectHeader(reloaded, 'p1').classList.contains('is-parent-collapsed'), false);
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-      apps.dispatch('click');
-      await flush();
-      assert.strictEqual(apps.getAttribute('aria-expanded'), 'true');
-      const restored = lastArgs(harness, 'setTerminalTabPrefs')?.[0] as { collapsedCategories?: string[] } | undefined;
-      assert.deepStrictEqual(plain(restored?.collapsedCategories), []);
-=======
       apps.dispatch('click');
       await flush();
       assert.strictEqual(apps.getAttribute('aria-expanded'), 'true');
       assert.strictEqual(wrapOf(harness, 'a'), null, 'unfolding the block does not move the strip');
       const restored = lastArgs(harness, 'setTerminalTabPrefs')?.[0] as { collapsedCategories?: string[] } | undefined;
       assert.deepStrictEqual(plain(restored?.collapsedCategories), []);
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
     });
 
-    it('keeps a parent block expanded when a project turns LIVE', async () => {
-      const harness = await loadManager();
-      const apps = parentHeaders(harness).find((h) => h.getAttribute('data-parent-key') === APPS)!;
-      assert.strictEqual(apps.getAttribute('aria-expanded'), 'true');
-
-      // Freeze promotion while pointer is inside sidebar so the newly LIVE project stays inside its parent group.
-      harness.tabsRoot.dispatch('pointerenter');
-      harness.emitProjectWebEvent({
-        kind: 'state',
-        projects: { p2: { docked: true, tabCount: 1, live: true } },
+    it('opens collapsed when the persisted prefs carry the block key', async () => {
+      const harness = await loadManager(DEFAULT_WORKSPACES, {
+        terminalTabPrefs: { layout: 'sidebar', sidebarWidth: 240, collapsedCategories: [THEMES] },
       });
-<<<<<<< HEAD
-      await flush();
-
-      assert.strictEqual(apps.getAttribute('aria-expanded'), 'true');
-      assert.strictEqual(apps.classList.contains('is-collapsed'), false);
-      assert.strictEqual(projectHeader(harness, 'p2').classList.contains('is-parent-collapsed'), false);
-      assert.strictEqual(
-        parentHeaders(harness).find((h) => h.getAttribute('data-parent-key') === THEMES)?.getAttribute('aria-expanded'),
-        'true',
-      );
-    });
-
-    it('hides parent blocks that have zero visible projects and drops path-group duplicates of promoted projects', async () => {
-      const harness = await loadManager(
-        {
-          liveTop: 'E:\\Work\\apps\\AntiFan',
-          mirrorDup: 'E:\\Work\\apps\\AntiFan',
-          idleTheme: 'E:\\Work\\themes\\f1genz\\Garden',
-        },
-        {},
-        { liveTop: 'LIVE', mirrorDup: 'DEAD', idleTheme: 'DEAD' },
-      );
-
-      assert.deepStrictEqual(drawnHeaders(harness), [
-        'project:liveTop',
-        THEMES, 'project:idleTheme',
-      ]);
-      assert.strictEqual(
-        parentHeaders(harness).find((h) => h.getAttribute('data-parent-key') === APPS),
-        undefined,
-        'empty parent block is not rendered once its only idle entry was deduped by the promoted top entry',
-      );
-      assert.strictEqual(
-        harness.tabsRoot.querySelector('.terminal-tab-category-header[data-project-id="mirrorDup"]'),
-        null,
-        'duplicate idle entry inside path group is dropped in favour of the top promoted entry',
-      );
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-      const themes = parentHeaders(harness).find((h) => h.getAttribute('data-parent-key') === THEMES)!;
-      assert.strictEqual(themes.getAttribute('aria-expanded'), 'false');
-      assert.strictEqual(projectHeader(harness, 'p3').classList.contains('is-parent-collapsed'), true);
-=======
       seed(harness, [row('a', 'p1'), row('c', 'p3')], 'a');
       const themes = parentHeaders(harness).find((h) => h.getAttribute('data-parent-key') === THEMES)!;
       assert.strictEqual(themes.getAttribute('aria-expanded'), 'false');
       assert.strictEqual(wrapOf(harness, 'c'), null, 'the folded block\'s project has no tab in the strip of the active one');
       assert.strictEqual(wrapOf(harness, 'a')?.classList.contains('is-category-collapsed'), false);
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
     });
 
     it('keeps the key out of the user group list', async () => {
@@ -439,9 +342,6 @@ describe('hub parent-folder blocks', () => {
       assert.strictEqual(projectHeader(harness, 'p1').classList.contains('is-promotion-boundary'), false, 'no second rule under the block header');
       assert.strictEqual(header(THEMES).getAttribute('data-project-count'), '1', 'the block counts the projects drawn under it');
 
-      assert.strictEqual(projectHeader(harness, 'p3').classList.contains('is-parent-collapsed'), false);
-      assert.strictEqual(projectHeader(harness, 'p4').classList.contains('is-parent-collapsed'), false);
-
       header(THEMES).dispatch('click');
       await flush();
       assert.strictEqual(projectHeader(harness, 'p3').classList.contains('is-parent-collapsed'), true);
@@ -449,24 +349,6 @@ describe('hub parent-folder blocks', () => {
       assert.strictEqual(wrapOf(harness, 'd')?.classList.contains('is-category-collapsed'), false);
     });
 
-<<<<<<< HEAD
-      header(THEMES).dispatch('click');
-      await flush();
-      assert.strictEqual(projectHeader(harness, 'p3').classList.contains('is-parent-collapsed'), false);
-      assert.strictEqual(projectHeader(harness, 'p4').classList.contains('is-parent-collapsed'), false);
-
-      harness.emitProjectWebEvent({
-        kind: 'state',
-        projects: { p2: { docked: true, tabCount: 2, live: true } },
-      });
-      await flush();
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-      harness.emitProjectWebEvent({
-        kind: 'state',
-        projects: { p2: { docked: true, tabCount: 2, live: true } },
-      });
-      await flush();
-=======
     it('draws no header for a block whose projects are all awake, and puts a project back when it sleeps', async () => {
       const harness = await loadManager();
       seed(harness, [
@@ -491,7 +373,6 @@ describe('hub parent-folder blocks', () => {
         ['project:p2', APPS, 'project:p1', THEMES, 'project:p3', 'project:p4'],
         'the online project is drawn above every block instead of inside the APPS fold',
       );
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
       assert.strictEqual(projectHeader(harness, 'p2').classList.contains('is-awake-promoted'), true);
       const apps = parentHeaders(harness).find((h) => h.getAttribute('data-parent-key') === APPS);
       assert.strictEqual(apps?.getAttribute('data-project-count'), '1', 'the promoted project is not counted in its block');

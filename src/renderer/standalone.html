@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="vi" style="background-color:#11161f;color-scheme:dark;">
+<html lang="vi" style="background-color:#080c13;color-scheme:dark;">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -7,62 +7,24 @@
   <title>AntiFan Terminal</title>
   <style>
     html, body {
-      background-color: #11161f !important;
+      background-color: #080c13 !important;
       color: #dbe7f5;
       color-scheme: dark;
-    }
-    html.is-web-overlay,
-    html.is-web-overlay body {
-      background: transparent !important;
-      background-color: transparent !important;
     }
   </style>
   <link rel="stylesheet" href="standalone.css">
   <link rel="stylesheet" href="standalone-overrides.css">
   <link id="xtermCssLink" rel="stylesheet" href="../../../node_modules/@xterm/xterm/css/xterm.css" onerror="this.onerror=null;this.href='../../node_modules/@xterm/xterm/css/xterm.css';">
 </head>
-<<<<<<< HEAD
-<body style="background-color:#11161f;">
-  <main class="standalone tabs-sidebar project-topbar-layout">
-    <header class="project-topbar">
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-<body style="background-color:#080c13;">
-  <main class="standalone tabs-sidebar">
-    <header>
-=======
 <body style="background-color:#080c13;">
   <main class="standalone">
     <div id="resizeHandle" class="resize-handle" title="Kéo để chỉnh độ rộng Terminal"></div>
     <header>
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
       <div class="heading">
         <span class="brand-wordmark" data-text="ANTIFAN">ANTIFAN</span>
         <span class="brand-subtext">TERMINAL</span>
         <span class="brand-version" id="brandVersion" hidden title="Bản đang chạy (version · thời điểm build · commit)"></span>
       </div>
-      <span class="topbar-divider" aria-hidden="true"></span>
-      <div id="projectSelectWrap" class="project-select-wrap">
-        <button
-          id="projectSelectTrigger"
-          class="project-select-trigger"
-          type="button"
-          role="combobox"
-          aria-haspopup="listbox"
-          aria-expanded="false"
-          aria-controls="projectSelectPopover"
-          aria-label="Chọn dự án"
-          title="Chọn dự án hoặc tìm nhanh (chuột phải để tuỳ chọn)"
-        >
-          <span id="projectSelectDot" class="project-select-dot" aria-hidden="true"></span>
-          <span id="projectSelectLabel" class="project-select-label">Chọn dự án…</span>
-          <span id="projectSelectCount" class="project-select-count" hidden></span>
-          <svg class="project-select-chevron" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M4 6l4 4 4-4"/>
-          </svg>
-        </button>
-        <input id="projectTriggerColorInput" class="terminal-tab-project-color" type="color" tabindex="-1" aria-label="Màu dự án đang chọn" title="Màu dự án" />
-      </div>
-      <span id="projectSelectPathHint" class="project-select-path-hint" hidden></span>
       <div class="header-actions">
         <!-- Automations tab: local scheduled automations table, run history drawer, add/edit form -->
         <button id="btnAutomationsTab" class="automations-tab-btn" type="button" role="tab" aria-selected="false" aria-controls="automationsPanel" aria-label="Tab Automations: quản lý tác vụ tự động" title="Tác vụ tự động (Automations)">
@@ -149,22 +111,6 @@
         </button>
       </div>
     </header>
-<<<<<<< HEAD
-    <div id="forMeUnlockBanner" class="for-me-unlock-banner" hidden role="status" aria-live="polite">
-      <span id="forMeUnlockBannerText" class="for-me-unlock-banner-text"></span>
-      <button type="button" id="forMeBannerLockNow" class="for-me-lock-now-btn">Khoá ngay</button>
-    </div>
-    <div id="projectSelectBackdrop" class="project-select-backdrop" hidden></div>
-    <section id="projectSelectPopover" class="controls project-select-popover" aria-label="Danh sách dự án">
-      <div id="terminalTabs" class="terminal-tabs"></div>
-      <div class="project-select-footer">
-        <span>Kéo thả / Alt+↑↓ sắp xếp</span>
-        <span>Chuột phải để tuỳ chọn</span>
-      </div>
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-    <section class="controls">
-      <div id="terminalTabs" class="terminal-tabs"></div>
-=======
     <section class="controls">
       <div id="terminalTabs" class="terminal-tabs">
         <button id="btnNewTerminal" class="new-terminal icon-action-btn" type="button" aria-label="Tạo terminal mới" title="Tạo terminal mới">
@@ -174,7 +120,6 @@
           </svg>
         </button>
       </div>
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
     </section>
     <div id="tabsSidebarResizer" class="tabs-sidebar-resizer" role="separator" aria-orientation="vertical" tabindex="0" aria-hidden="true"></div>
     <!-- Sidebar layout only: the terminals of the selected project, one tab each (Orca-style). -->
@@ -408,47 +353,6 @@
         </div>
       </div>
     </div>
-<<<<<<< HEAD
-
-    <!-- OWNER APPROVAL MODAL FOR "FOR ME" -->
-    <div id="forMeApprovalOverlay" class="for-me-approval-overlay" style="display:none;">
-      <div class="for-me-approval-modal" role="dialog" aria-modal="true" aria-labelledby="forMeApprovalTitle">
-        <div class="for-me-approval-header">
-          <span id="forMeApprovalTitle" class="for-me-approval-title">🔒 Yêu cầu truy cập “For Me”</span>
-          <span id="forMeApprovalPendingCount" class="for-me-approval-pending-badge" hidden></span>
-        </div>
-        <p class="for-me-approval-desc">Dự án cá nhân đang ở chế độ khoá. Chọn thời hạn mở tạm thời hoặc từ chối:</p>
-        <div class="for-me-approval-meta">
-          <div class="for-me-approval-row">
-            <span class="for-me-approval-key">Agent:</span>
-            <span id="forMeApprovalAgent" class="for-me-approval-val"></span>
-          </div>
-          <div class="for-me-approval-row">
-            <span class="for-me-approval-key">Làm gì:</span>
-            <span id="forMeApprovalAction" class="for-me-approval-val"></span>
-          </div>
-          <div class="for-me-approval-row">
-            <span class="for-me-approval-key">Tab:</span>
-            <span id="forMeApprovalTab" class="for-me-approval-val"></span>
-          </div>
-          <div id="forMeApprovalUrlRow" class="for-me-approval-row" hidden>
-            <span class="for-me-approval-key">URL:</span>
-            <span id="forMeApprovalUrl" class="for-me-approval-val for-me-approval-url"></span>
-          </div>
-        </div>
-        <div class="for-me-ttl-group" role="group" aria-label="Thời hạn cho phép">
-          <button type="button" class="for-me-ttl-btn" data-for-me-ttl="15" aria-pressed="false">15 phút</button>
-          <button type="button" class="for-me-ttl-btn is-selected" data-for-me-ttl="20" aria-pressed="true">20 phút</button>
-          <button type="button" class="for-me-ttl-btn" data-for-me-ttl="30" aria-pressed="false">30 phút</button>
-        </div>
-        <div class="for-me-approval-actions">
-          <button type="button" id="forMeApprovalDeny" class="project-open-btn">Từ chối</button>
-          <button type="button" id="forMeApprovalApprove" class="for-me-approve-btn">Cho phép</button>
-        </div>
-      </div>
-    </div>
-||||||| 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
-=======
     <!-- CAPSULE PINNED BRIEF — the storefront context every agent run on this project's terminals carries -->
     <div id="capsuleBriefDialog" class="capsule-brief-overlay" style="display:none;">
       <div class="capsule-brief-modal" role="dialog" aria-modal="true" aria-labelledby="capsuleBriefTitle">
@@ -493,7 +397,6 @@
         <div id="leaderBoardBody" class="leader-board-body"></div>
       </div>
     </div>
->>>>>>> parent of 1530bdff (refactor(renderer): strip UI to Web-Hub-only and nest worker workspaces)
   </main>
   <script src="canvas-font-shim.js"></script>
   <script>
