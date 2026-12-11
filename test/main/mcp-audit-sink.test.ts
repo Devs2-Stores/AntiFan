@@ -91,7 +91,7 @@ describe('MCP Durable Audit Sink (P0.2)', () => {
       attachmentId: 'attachment-1',
       actor: {
         clientClass: 'mcp',
-        actorId: 'orca_session_id:worker-1',
+        actorId: 'antifan_session_id:worker-1',
         taskId: 'task_1',
         dispatchId: 'ctx_1',
         role: 'worker',
@@ -124,7 +124,7 @@ describe('MCP Durable Audit Sink (P0.2)', () => {
       kind: 'invocation',
       invocationId: 'invocation-2',
       attachmentId: 'attachment-1',
-      actor: { clientClass: 'mcp', actorId: 'orca_session_id:worker-1' },
+      actor: { clientClass: 'mcp', actorId: 'antifan_session_id:worker-1' },
       identity: { projectId: 'project-1' },
       action: { capability: 'anti.browser.evaluate', risk: 'eval', grant: 'write' },
       approvalId: null,
@@ -187,7 +187,7 @@ describe('MCP Durable Audit Sink (P0.2)', () => {
       kind: 'invocation',
       invocationId: 'invocation-redact',
       attachmentId: 'attachment-1',
-      actor: { clientClass: 'mcp', actorId: 'orca_session_id:worker-1' },
+      actor: { clientClass: 'mcp', actorId: 'antifan_session_id:worker-1' },
       identity: { projectId: 'project-1' },
       action: {
         capability: 'anti.agent.cursor.type',
@@ -405,7 +405,7 @@ describe('MCP Durable Audit Sink (P0.2)', () => {
     storedRecord.environment = 'staging';
     storedRecord.actor = {
       clientClass: 'mcp',
-      actorId: 'orca_session_id:worker-w6',
+      actorId: 'antifan_session_id:worker-w6',
       taskId: 'task_1fa2309c1b79',
       dispatchId: 'ctx_11cba396fe65',
       role: 'worker',
@@ -525,7 +525,7 @@ describe('MCP Durable Audit Sink (P0.2)', () => {
     assert.strictEqual(writeEvt!.identity.workspaceId, workspaceId);
     assert.strictEqual(writeEvt!.identity.shopId, 'haravan:demo.myharavan.com');
     assert.strictEqual(writeEvt!.identity.environment, 'staging');
-    assert.strictEqual(writeEvt!.actor.actorId, 'orca_session_id:worker-w6');
+    assert.strictEqual(writeEvt!.actor.actorId, 'antifan_session_id:worker-w6');
     assert.strictEqual(writeEvt!.actor.taskId, 'task_1fa2309c1b79');
     assert.strictEqual(writeEvt!.actor.dispatchId, 'ctx_11cba396fe65');
     assert.strictEqual(writeEvt!.action.capability, 'anti.agent.cursor.type');

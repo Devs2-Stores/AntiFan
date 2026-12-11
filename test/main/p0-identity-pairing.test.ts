@@ -404,7 +404,7 @@ describe('P0.1 ProjectShopBinding, pairing identity & external tab scope', () =>
       const okCode = fx.server.issuePairingCode({ clientClass: 'mcp' }).code;
       const actor = {
         clientClass: 'mcp',
-        actorId: 'orca_session_id:w5-actor',
+        actorId: 'antifan_session_id:w5-actor',
         taskId: 'task_123',
         dispatchId: 'ctx_456',
         role: 'agent',
@@ -431,7 +431,7 @@ describe('P0.1 ProjectShopBinding, pairing identity & external tab scope', () =>
       assert.ok(record);
       assert.equal(record.shopId, 'sapo:shop-a.mysapo.net');
       assert.equal(record.environment, 'staging');
-      assert.equal(record.actor?.actorId, 'orca_session_id:w5-actor');
+      assert.equal(record.actor?.actorId, 'antifan_session_id:w5-actor');
       assert.equal(record.actor?.taskId, 'task_123');
       assert.notEqual(record.tabId, 'tab-b', 'foreign automation tab must not be bound');
 
@@ -451,7 +451,7 @@ describe('P0.1 ProjectShopBinding, pairing identity & external tab scope', () =>
 
       const audits = (await readAuditEvents(dataRoot)).filter((e) => e.kind === 'pairing');
       assert.ok(audits.some((e) => e.outcome === 'denied' && e.errorCode === 'SHOP_IDENTITY_MISMATCH'));
-      assert.ok(audits.some((e) => e.outcome === 'completed' && e.identity.shopId === 'sapo:shop-a.mysapo.net' && e.actor.actorId === 'orca_session_id:w5-actor'));
+      assert.ok(audits.some((e) => e.outcome === 'completed' && e.identity.shopId === 'sapo:shop-a.mysapo.net' && e.actor.actorId === 'antifan_session_id:w5-actor'));
     } finally {
       fx.dispose();
     }
@@ -520,7 +520,7 @@ describe('P0.1 ProjectShopBinding, pairing identity & external tab scope', () =>
         tabId: 'tab-foreign',
         shopId: 'sapo:shop-a.mysapo.net',
         environment: 'staging',
-        actor: { clientClass: 'mcp', actorId: 'orca_session_id:ext-1', originTerminalSessionId: null },
+        actor: { clientClass: 'mcp', actorId: 'antifan_session_id:ext-1', originTerminalSessionId: null },
       },
     );
     assert.equal(record.originTerminalSessionId, undefined);

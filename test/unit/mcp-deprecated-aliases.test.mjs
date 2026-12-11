@@ -183,7 +183,7 @@ async function startMockBridge() {
 function childEnv(port, extra = {}) {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
-    if (key.startsWith('ANTIFAN_') || key.startsWith('ORCA_')) delete env[key];
+    if (key.startsWith('ANTIFAN_')) delete env[key];
   }
   env.SUPER_CORE_DB = ':memory:';
   env.ANTIFAN_DATA_ROOT = ISOLATED_ROOT;

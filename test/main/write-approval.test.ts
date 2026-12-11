@@ -49,7 +49,7 @@ describe('Main Security WriteApproval', () => {
       shopId: 'haravan:main.myharavan.com',
       capability: 'anti.agent.cursor.click',
       targetUrl: 'https://main.myharavan.com/admin/products',
-      actorId: 'orca_session_id:any',
+      actorId: 'antifan_session_id:any',
     };
 
     const match = findMatchingApproval(req, now + 1000, { dataRoot });

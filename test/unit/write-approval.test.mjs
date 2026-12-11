@@ -92,7 +92,7 @@ describe('write-approval-core', () => {
         projectId: 'proj_sartor',
         shopId: 'haravan:sartor.myharavan.com',
         environment: 'production',
-        actorId: 'orca_session_id:worker-1',
+        actorId: 'antifan_session_id:worker-1',
         capability: 'anti.agent.cursor.click',
         targetHost: 'https://Sartor.MyHaravan.com/admin/themes',
         targetPathPrefix: '/admin',
@@ -119,7 +119,7 @@ describe('write-approval-core', () => {
       projectId: 'proj_sartor',
       shopId: 'haravan:sartor.myharavan.com',
       environment: 'production',
-      actorId: 'orca_session_id:worker-1',
+      actorId: 'antifan_session_id:worker-1',
       capability: 'anti.agent.cursor.click',
       targetUrl: 'https://sartor.myharavan.com/admin/themes/100123456',
       themeId: '100123456',
@@ -251,7 +251,7 @@ describe('write-approval-core', () => {
 
     assert.equal(
       findMatchingApproval(
-        { projectId: 'proj_1', shopId: 'haravan:s1.myharavan.com', capability: 'anti.agent.cursor.click', actorId: 'orca_session_id:a' },
+        { projectId: 'proj_1', shopId: 'haravan:s1.myharavan.com', capability: 'anti.agent.cursor.click', actorId: 'antifan_session_id:a' },
         now + 100,
         { dataRoot },
       ).matched,
@@ -259,7 +259,7 @@ describe('write-approval-core', () => {
     );
     assert.equal(
       findMatchingApproval(
-        { projectId: 'proj_1', shopId: 'haravan:s1.myharavan.com', capability: 'anti.agent.cursor.type', actorId: 'orca_session_id:b' },
+        { projectId: 'proj_1', shopId: 'haravan:s1.myharavan.com', capability: 'anti.agent.cursor.type', actorId: 'antifan_session_id:b' },
         now + 100,
         { dataRoot },
       ).matched,
@@ -280,13 +280,13 @@ describe('write-approval-core', () => {
       {
         projectId: 'proj_1',
         shopId: 'haravan:s1.myharavan.com',
-        actorId: 'orca_session_id:only-me',
+        actorId: 'antifan_session_id:only-me',
       },
       { dataRoot: strictRoot, now },
     );
 
     const wrongActor = findMatchingApproval(
-      { projectId: 'proj_1', shopId: 'haravan:s1.myharavan.com', actorId: 'orca_session_id:intruder' },
+      { projectId: 'proj_1', shopId: 'haravan:s1.myharavan.com', actorId: 'antifan_session_id:intruder' },
       now + 100,
       { dataRoot: strictRoot },
     );
@@ -302,7 +302,7 @@ describe('write-approval-core', () => {
     assert.equal(missingActor.miss, 'other-actor');
 
     const rightActor = findMatchingApproval(
-      { projectId: 'proj_1', shopId: 'haravan:s1.myharavan.com', actorId: 'orca_session_id:only-me' },
+      { projectId: 'proj_1', shopId: 'haravan:s1.myharavan.com', actorId: 'antifan_session_id:only-me' },
       now + 100,
       { dataRoot: strictRoot },
     );
@@ -499,7 +499,7 @@ describe('write-approval-core', () => {
       projectId: 'proj_sartor',
       shopId: 'haravan:sartor.myharavan.com',
       environment: 'production',
-      actorId: 'orca_session_id:w7',
+      actorId: 'antifan_session_id:w7',
       capability: 'anti.agent.cursor.click',
       targetUrl: 'https://Sartor.MyHaravan.com/admin/themes/100123456',
       themeId: '100123456',

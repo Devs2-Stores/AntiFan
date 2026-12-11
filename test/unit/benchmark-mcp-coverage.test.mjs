@@ -15,7 +15,7 @@ test('every advertised MCP tool is covered by benchmark plan, SKIPPED, CORE_WRIT
   const isolatedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'antifan-bench-cov-'));
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
-    if (key.startsWith('ANTIFAN_') || key.startsWith('ORCA_')) delete env[key];
+    if (key.startsWith('ANTIFAN_')) delete env[key];
   }
   env.ANTIFAN_DATA_ROOT = isolatedRoot;
   env.ANTIFAN_CONFIG_DIR = path.join(isolatedRoot, 'config');
