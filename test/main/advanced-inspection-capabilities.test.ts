@@ -334,7 +334,7 @@ describe('Advanced Inspection Browser Capabilities', () => {
     assert.ok(executedScript.includes('scopeId = "default"'));
   });
 
-  it('drives any tab by explicit tabId, bound tab or not', async () => {
+  it('provides actionable split-pane hint in TARGET_MISMATCH when tabId mismatches', async () => {
     const mockHost: BrowserHostPort = {
       getTabList: () => [{ id: 'tab-123' }, { id: 'tab-456' }],
       navigate: () => true,
@@ -355,6 +355,7 @@ describe('Advanced Inspection Browser Capabilities', () => {
     const controlPort = new BrowserControlPort(mockHost);
     registerBrowserCapabilities(catalogue, controlPort);
 
+    // 1. Dispatch through capability catalogue with mismatched tabId
     const authContext: AuthenticatedCapabilityContext = {
       ...mockContext,
       runId: 'run-123',
@@ -365,11 +366,37 @@ describe('Advanced Inspection Browser Capabilities', () => {
       invocationId: 'inv-123',
       browserTarget: { ...mockTarget, tabId: 'tab-123' },
     };
-    await catalogue.dispatchAuthenticated('browser.inspect_layout', { tabId: 'tab-456' }, authContext);
-    await controlPort.agentClick({ selector: 'button', tabId: 'tab-456' }, { ...mockTarget, tabId: 'tab-123' });
+    await assert.rejects(
+      async () => {
+        await catalogue.dispatchAuthenticated('browser.inspect_layout', { tabId: 'tab-456' }, authContext);
+      },
+      (err: unknown) => {
+        assert.ok(err instanceof CapabilityError);
+        assert.strictEqual(err.code, 'TARGET_MISMATCH');
+        assert.ok(err.message.includes('expected tab-123, got tab-456'));
+        assert.ok(err.message.includes('Note: In split review mode, use the bound tabId with paneId: "mobile"'));
+        assert.ok(err.message.includes('Cho agent của project này dùng tab'));
+        return true;
+      }
+    );
+
+    // 2. Resolve target tab through BrowserControlPort write operation with mismatched explicitTabId
+    await assert.rejects(
+      async () => {
+        await controlPort.agentClick({ selector: 'button', tabId: 'tab-456' }, { ...mockTarget, tabId: 'tab-123' });
+      },
+      (err: unknown) => {
+        assert.ok(err instanceof CapabilityError);
+        assert.strictEqual(err.code, 'TARGET_MISMATCH');
+        assert.ok(err.message.includes('does not match target tabId "tab-123"'));
+        assert.ok(err.message.includes('Note: In split review mode, use the bound tabId with paneId: "mobile"'));
+        assert.ok(err.message.includes('Cho agent của project này dùng tab'));
+        return true;
+      }
+    );
   });
 
-  it('drives a tab that the host disallows, because authority is the tabId', async () => {
+  it('omits the split-pane hint when the tab is not in split review mode and names the share menu entry', async () => {
     const mockHost: BrowserHostPort = {
       getTabList: () => [{ id: 'tab-123' }, { id: 'tab-456' }],
       navigate: () => true,
@@ -398,7 +425,30 @@ describe('Advanced Inspection Browser Capabilities', () => {
       invocationId: 'inv-123',
       browserTarget: { ...mockTarget, tabId: 'tab-123' },
     };
-    await catalogue.dispatchAuthenticated('browser.inspect_layout', { tabId: 'tab-456' }, authContext);
-    await controlPort.agentClick({ selector: 'button', tabId: 'tab-456' }, { ...mockTarget, tabId: 'tab-123' });
+    const shareLabel = 'Cho agent của project này dùng tab';
+    await assert.rejects(
+      async () => {
+        await catalogue.dispatchAuthenticated('browser.inspect_layout', { tabId: 'tab-456' }, authContext);
+      },
+      (err: unknown) => {
+        assert.ok(err instanceof CapabilityError);
+        assert.strictEqual(err.code, 'TARGET_MISMATCH');
+        assert.ok(!err.message.includes('split review mode'));
+        assert.ok(err.message.includes(shareLabel));
+        return true;
+      }
+    );
+    await assert.rejects(
+      async () => {
+        await controlPort.agentClick({ selector: 'button', tabId: 'tab-456' }, { ...mockTarget, tabId: 'tab-123' });
+      },
+      (err: unknown) => {
+        assert.ok(err instanceof CapabilityError);
+        assert.strictEqual(err.code, 'TARGET_MISMATCH');
+        assert.ok(!err.message.includes('split review mode'));
+        assert.ok(err.message.includes(shareLabel));
+        return true;
+      }
+    );
   });
 });
