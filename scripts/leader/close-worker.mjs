@@ -382,7 +382,7 @@ export async function main(argv, env = process.env) {
       isOpen: async (id) => {
         try {
           const answer = await mcp.call("terminal.list", { includeBuffer: false });
-          listed = Array.isArray(answer?.sessions) && answer.sessions.some((r) => r && r.id === id);
+          return Array.isArray(answer?.sessions) && answer.sessions.some((r) => r && r.id === id);
         } catch {
           return Boolean(registry()?.workers?.[id]);
         }
