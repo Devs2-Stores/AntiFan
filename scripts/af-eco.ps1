@@ -265,7 +265,7 @@ foreach ($daemonJsonPath in @('E:\Work\.antifan-data\daemon-host\daemon.json', '
           $dName = [string]$dProc.Name
           $dCmd = [string]$dProc.CommandLine
           $dExe = [string]$dProc.ExecutablePath
-          $isValidDaemonName = ($dName -ieq 'node.exe' -or $dName -ieq 'electron.exe' -or $dName -ieq 'Orca.exe')
+          $isValidDaemonName = ($dName -ieq 'node.exe' -or $dName -ieq 'electron.exe')
           $hasDaemonMarker = ($dCmd -match 'daemon-entry\.js' -or $dCmd -match 'daemon-host' -or $dExe -match 'daemon-host')
           $isRendererOrCrashpad = ($dCmd -match '--type=renderer' -or $dCmd -match '--type=crashpad-handler')
           if ($isValidDaemonName -and $hasDaemonMarker -and -not $isRendererOrCrashpad) {
@@ -344,8 +344,6 @@ foreach ($p in $allProcs) {
         $lowerMap[$subId] = if ($subId -eq $id) { 'agent' } else { 'agent-subtree' }
       }
     }
-  } elseif ($name -ieq 'Orca.exe') {
-    if (-not $lowerMap.ContainsKey($id)) { $lowerMap[$id] = 'orca' }
   } elseif ($name -ieq 'Telegram.exe') {
     if (-not $lowerMap.ContainsKey($id)) { $lowerMap[$id] = 'telegram' }
   } elseif ($name -ieq 'python.exe' -or $name -ieq 'pythonw.exe') {

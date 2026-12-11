@@ -278,7 +278,7 @@ const definitions = [
   ['browser.list-device-presets', 'List presets', {}],
   ['theme.transaction.begin', 'Begin theme tx', { context: { type: 'object', properties: { storeId: { type: 'string' }, storeDomain: { type: 'string' }, themeId: { type: 'string' }, workspaceRoot: { type: 'string' }, targetTabId: { type: 'string' }, platform: { type: 'string', enum: ['haravan', 'sapo', 'shopify'] } }, required: ['storeId', 'storeDomain', 'themeId', 'workspaceRoot', 'targetTabId', 'platform'] }, policy: { type: 'string', enum: ['HARD_FAIL_ROLLBACK', 'EXPLORATORY_HOLD', 'PERMISSIVE'] }, initialBrowserEpoch: { type: 'number' }, initialDocGen: { type: 'number' } }, ['context']],
   ['theme.transaction.write_cas', 'CAS write file', { workspaceRoot: { type: 'string' }, relativePath: { type: 'string' }, content: { type: 'string' }, expectedSha256: { type: 'string' }, targetTabId: { type: 'string' } }, ['relativePath', 'content']],
-  ['theme.transaction.await_sync_and_reload', 'Await sync & reload (orca terminal cursor)', { workspaceRoot: { type: 'string' }, cursor: { type: 'object', properties: { sessionId: { type: 'string' }, sessionGeneration: { type: 'number' }, baselineSeq: { type: 'number' } }, required: ['sessionId', 'sessionGeneration', 'baselineSeq'] }, pattern: { type: 'string' }, timeoutMs: { type: 'number' }, tabId: { type: 'string' } }, ['cursor'], [], 'tabId'],
+  ['theme.transaction.await_sync_and_reload', 'Await sync & reload (terminal cursor)', { workspaceRoot: { type: 'string' }, cursor: { type: 'object', properties: { sessionId: { type: 'string' }, sessionGeneration: { type: 'number' }, baselineSeq: { type: 'number' } }, required: ['sessionId', 'sessionGeneration', 'baselineSeq'] }, pattern: { type: 'string' }, timeoutMs: { type: 'number' }, tabId: { type: 'string' } }, ['cursor'], [], 'tabId'],
   ['theme.transaction.settle', 'Settle theme tx', { workspaceRoot: { type: 'string' }, verdict: { type: 'string', enum: ['VERIFIED', 'REJECTED', 'HELD'] }, details: { type: 'object' } }, ['verdict']],
   ['theme.transaction.rollback', 'Rollback tx', { workspaceRoot: { type: 'string' }, reason: { type: 'string' } }],
   ['theme.transaction.resolve_hold', 'Rollback HELD tx', { workspaceRoot: { type: 'string' }, action: { type: 'string', enum: ['rollback'] }, reason: { type: 'string' } }, ['action']],
@@ -2001,12 +2001,11 @@ function readDeclaredIdentityFromEnv(env = process.env) {
   const declaredShopId = nonEmptyString(env?.ANTIFAN_SHOP_ID);
   const declaredEnvironment = nonEmptyString(env?.ANTIFAN_ENVIRONMENT);
   const terminalSessionId = resolveTerminalSessionId(env);
-  const orcaSessionId = nonEmptyString(env?.ORCA_SESSION_ID) || nonEmptyString(env?.ORCA_AGENT_SESSION_ID);
-  const actorId = nonEmptyString(env?.ANTIFAN_ACTOR_ID) || orcaSessionId;
-  const taskId = nonEmptyString(env?.ANTIFAN_TASK_ID) || nonEmptyString(env?.ORCA_TASK_ID);
-  const dispatchId = nonEmptyString(env?.ANTIFAN_DISPATCH_ID) || nonEmptyString(env?.ORCA_DISPATCH_ID);
+  const actorId = nonEmptyString(env?.ANTIFAN_ACTOR_ID);
+  const taskId = nonEmptyString(env?.ANTIFAN_TASK_ID);
+  const dispatchId = nonEmptyString(env?.ANTIFAN_DISPATCH_ID);
   const explicitRole = nonEmptyString(env?.ANTIFAN_ACTOR_ROLE);
-  const role = explicitRole || (orcaSessionId ? 'orca-agent' : (terminalSessionId ? 'antifan-terminal' : 'external-mcp'));
+  const role = explicitRole || (terminalSessionId ? 'antifan-terminal' : 'external-mcp');
   const rawEnvPid = nonEmptyString(env?.ANTIFAN_OWNER_PID);
   const parsedEnvPid = rawEnvPid ? parseInt(rawEnvPid, 10) : undefined;
   const ownerPid = (Number.isInteger(parsedEnvPid) && parsedEnvPid > 0 ? parsedEnvPid : undefined)
@@ -2608,9 +2607,6 @@ async function performPairingExchange(host, port, options = {}) {
         declaredEnvironment: declared.declaredEnvironment,
         actor: declared.actor,
         cwd: process.cwd(),
-        // Opt-in to first-pairing project bootstrap. The bridge is a different process, so the
-        // app-side env gate cannot see this variable: the flag travels with the pairing request.
-        autoProject: process.env.ANTIFAN_ORCA_AUTO_PROJECT === '1',
       });
       if (exchange?.proxyStale === true) {
         process.stderr.write(
@@ -6092,24 +6088,6 @@ if (require.main === module) {
     }
     process.exit(0);
   }
-  // Orca launches this server per agent workspace. Adopt that workspace as the pairing cwd so
-  // the Control Plane binds the session to the agent's worktree rather than Orca's install
-  // directory, and opt into first-pairing project bootstrap: a worktree nobody opened yet
-  // becomes its own AntiFan project instead of pairing to the default workspace.
-  // Orca exports the worktree as ORCA_WORKTREE_PATH (ORCA_WORKSPACE_ROOT is CLI-only), and the
-  // main repo as ORCA_ROOT_PATH, which is not the session folder.
-  const orcaWorkspaceRoot = [process.env.ORCA_WORKTREE_PATH, process.env.ORCA_WORKSPACE_ROOT]
-    .find((value) => typeof value === 'string' && value.trim() !== '')
-    ?.trim() ?? '';
-  if (orcaWorkspaceRoot) {
-    try {
-      const resolvedRoot = fs.realpathSync.native(orcaWorkspaceRoot);
-      if (fs.statSync(resolvedRoot).isDirectory()) process.chdir(resolvedRoot);
-    } catch {}
-  }
-  if (orcaWorkspaceRoot || process.env.ORCA_AGENT_SESSION_ID || process.env.ORCA_WORKTREE_ID) {
-    process.env.ANTIFAN_ORCA_AUTO_PROJECT = '1';
-  }
   // Read the bootstrap channel BEFORE the MCP transport attaches to stdin: the transport would
   // otherwise consume a piped first line as a JSON-RPC frame.
   const bootstrap = rawBootstrapFromChannel();
@@ -6125,17 +6103,9 @@ if (require.main === module) {
   server.oninitialized = () => {
     schedulePrewarmCoreWorker();
   };
-  // Orca runs one server per agent session and expects that session's project window before the
-  // agent asks for anything. Registration is normally deferred until the first tool call, so an
-  // Orca session that never touches a tab would stay invisible; pair here instead. Other clients
-  // keep the lazy path because their process may outlive many projects.
-  if (!bootstrap && process.env.ANTIFAN_ORCA_AUTO_PROJECT === '1') {
-    setImmediate(() => {
-      autohealSession({ requireTab: false }).catch((error) => {
-        process.stderr.write(`[antifan-mcp] eager pairing failed: ${error instanceof Error ? error.message : String(error)}\n`);
-      });
-    });
-  }
+  // Registration stays deferred until the first tool call: an MCP client process may outlive
+  // many projects, so pairing eagerly at start would attach the session to whichever project
+  // happens to be active.
   server.connect(new LiteStdioTransport())
     .then(() => {
       backgroundFallbackTimer = setTimeout(() => {

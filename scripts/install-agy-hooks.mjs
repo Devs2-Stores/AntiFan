@@ -10,7 +10,7 @@
  *
  * Registers the `antifan-leader-guard` block in `<configDir>/hooks.json` covering
  * PreInvocation, PostInvocation, PreToolUse (*), PostToolUse (*), and Stop, while
- * preserving every sibling block (such as `orca-status`, `superpowers-bootstrap`,
+ * preserving every sibling block (such as `superpowers-bootstrap`,
  * and `append-theme-safety-note`).
  */
 

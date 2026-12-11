@@ -4,7 +4,7 @@ Authoritative visual hierarchy, layout, scope, state, and cutover contracts for 
 
 ## Product Thesis
 
-Chromium (`WebContentsView`) is the primary surface of every Project window. AntiFan serves as the WebHub and Control Plane cockpit for merchant storefronts and MCP browser/QA execution, while Orca orchestrates AntiFan development itself. No sidebar, run card, terminal, or QA surface silently retargets or steals focus from Chromium; visible UI selection never mutates a run's bound target.
+Chromium (`WebContentsView`) is the primary surface of every Project window. AntiFan serves as the WebHub and Control Plane cockpit for merchant storefronts and MCP browser/QA execution. No sidebar, run card, terminal, or QA surface silently retargets or steals focus from Chromium; visible UI selection never mutates a run's bound target.
 
 ## Visual Direction
 

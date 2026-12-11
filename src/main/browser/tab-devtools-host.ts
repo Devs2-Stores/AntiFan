@@ -19,7 +19,6 @@ import { GPU_LENS_SCRIPT, GPU_LENS_CLEANUP_SCRIPT } from './gpu-lens';
 import { RULER_SCRIPT } from './ruler';
 import { ELEMENT_PICKER_SCRIPT } from './element-picker';
 import { dispatchAnnotationToTerminal, stripDeliveryMode } from './annotation-dispatch';
-import { applyOrcaListing, buildOrcaRowsRefreshScript, dispatchAnnotationToOrca, isOrcaAnnotationTargetId, listOrcaAnnotationTargets, mergeAnnotationRows } from './orca-annotation-bridge';
 import { recordLifecycleEvent } from '../diagnostics/main-lifecycle-log';
 import { AnnotationManager } from '../bridge/annotation-manager';
 import { TerminalManager, selectAnnotationTargets, selectAnnotationPickerRows, type SessionSummary } from './terminal-manager';
@@ -375,7 +374,7 @@ export interface TabDevToolsContext {
   windowActiveSessionId?: () => string;
   resolveTargetWorkspace: (targetSessionId?: string, tabUrl?: string) => string;
   resolveAnnotationWorkspace: (targetSessionId?: string, tabUrl?: string) => string;
-  /** Fail-closed resolver (session + tab URL only, never ambient capsule/active terminal) used to scope Orca annotation rows: an unclassifiable page must not inherit whichever workspace the user touched last. */
+  /** Fail-closed resolver (session + tab URL only, never ambient capsule/active terminal) used to scope annotation rows: an unclassifiable page must not inherit whichever workspace the user touched last. */
   resolveTabStrictWorkspace?: (targetSessionId?: string, tabUrl?: string) => string;
   getDiagnostics?: (tabId: string, level?: string) => { console?: Array<{ message: string; source?: string; line?: number; level?: number }>; failures?: Array<{ validatedURL?: string; errorDescription?: string; errorCode?: number }> } | null;
   createTab: (url?: string, activate?: boolean) => string;
@@ -695,10 +694,6 @@ export class TabDevToolsHost {
   private isRulerActive: boolean = false;
   private isInspecting: boolean = false;
   private isProcessingInspectPick: boolean = false;
-  /** Orca terminals/chats offered in the "Gửi tới" menu, refreshed on every inspect start. */
-  private orcaAnnotationRows: SessionSummary[] = [];
-  private orcaRowsRetryTimer: NodeJS.Timeout | null = null;
-  private orcaRowsRetries = 0;
   public inspectGeneration: number = 0;
   public lensGeneration: number = 0;
   public inspectedTabId: string | null = null;
@@ -986,11 +981,8 @@ export class TabDevToolsHost {
     const tabSessionId = this.ctx.getTabTerminalSession(activeTabId);
     const termContextData: Record<string, unknown> = {
       tabId: activeTabId,
-      sessions: mergeAnnotationRows(selectAnnotationPickerRows(this.ctx.visibleTerminalSessions()), this.orcaAnnotationRows),
+      sessions: selectAnnotationPickerRows(this.ctx.visibleTerminalSessions()),
       selectedSessionId: activeSessionId,
-      // Nothing cached yet: the CLI round-trip is in flight, so the picker must
-      // say so instead of claiming no terminal exists.
-      orcaPending: this.orcaAnnotationRows.length === 0,
     };
     if (tabSessionId !== undefined) {
       termContextData.annotationSessionId = tabSessionId;
@@ -1013,98 +1005,7 @@ export class TabDevToolsHost {
       wc.executeJavaScript(`${termContextScript}\n${ELEMENT_PICKER_SCRIPT}`).catch(() => {});
       this.attachInspectPickListener(activeTabId, wc, paneId, currentGeneration);
     }
-    // Rank rows against the fail-closed workspace (session binding, then URL
-    // classification). The loose annotation resolver falls through to the
-    // ambient capsule/active terminal — whichever window the user touched
-    // last — and ranking Orca rows by that accident used to hide every
-    // terminal but one behind the workspace filter.
-    this.orcaRowsRetries = 0;
-    void this.refreshOrcaAnnotationRows(activeTabId, this.orcaRankWorkspaceFor(activeTabId));
     this.ctx.broadcastState();
-  }
-
-  private orcaRankWorkspaceFor(tabId: string): string | undefined {
-    const tabSessionId = this.ctx.getTabTerminalSession(tabId);
-    return (this.ctx.resolveTabStrictWorkspace ?? this.ctx.resolveAnnotationWorkspace)(tabSessionId, this.ctx.getTabUrl?.(tabId)) || undefined;
-  }
-
-  /** Rows already known to the "Gửi tới" menu; also what a page load re-injects. */
-  public getAnnotationOrcaRows(): readonly SessionSummary[] {
-    return this.orcaAnnotationRows;
-  }
-
-  /** Warm the cache outside an inspect start (a page load replaces the page's context). */
-  public prefetchOrcaAnnotationRows(tabId: string): void {
-    if (this.orcaAnnotationRows.length > 0) return;
-    void this.refreshOrcaAnnotationRows(tabId, this.orcaRankWorkspaceFor(tabId));
-  }
-
-  /**
-   * Orca terminals and chats join the "Gửi tới" menu beside this window's own
-   * sessions, so an annotation can land on an Orca worker instead of an
-   * AntiFan pane. The CLI answers after the picker script is already in the
-   * page (measured 4-20 s cold), so the rows are cached and re-injected, and a
-   * failed round-trip is retried instead of emptying the picker.
-   */
-  private async refreshOrcaAnnotationRows(tabId: string, workspacePath?: string): Promise<void> {
-    const listed = await listOrcaAnnotationTargets({ workspacePath }).catch(() => null);
-    const outcome = applyOrcaListing(this.orcaAnnotationRows, listed);
-    if (outcome.failed) {
-      recordLifecycleEvent('annotation.orcaRowsFailed', { tabId, attempt: this.orcaRowsRetries + 1 });
-      if (this.orcaRowsRetries < 3 && this.isInspecting && this.inspectedTabId === tabId) {
-        this.orcaRowsRetries++;
-        this.scheduleOrcaRowsRetry(tabId, workspacePath);
-        return;
-      }
-      // Out of retries: unlock the pending state so the picker names the real
-      // state instead of waiting forever.
-      this.orcaRowsRetries = 0;
-      this.injectOrcaRows(tabId, false);
-      return;
-    }
-    this.orcaRowsRetries = 0;
-    this.orcaAnnotationRows = [...outcome.rows];
-    this.injectOrcaRows(tabId, false);
-  }
-
-  private scheduleOrcaRowsRetry(tabId: string, workspacePath?: string): void {
-    if (this.orcaRowsRetryTimer) return;
-    this.orcaRowsRetryTimer = setTimeout(() => {
-      this.orcaRowsRetryTimer = null;
-      if (!this.isInspecting || this.inspectedTabId !== tabId) return;
-      void this.refreshOrcaAnnotationRows(tabId, workspacePath);
-    }, 1500);
-  }
-
-  private clearOrcaRowsRetry(): void {
-    if (this.orcaRowsRetryTimer) {
-      clearTimeout(this.orcaRowsRetryTimer);
-      this.orcaRowsRetryTimer = null;
-    }
-    this.orcaRowsRetries = 0;
-  }
-
-  private injectOrcaRows(tabId: string, pending: boolean): void {
-    if (!this.isInspecting || this.inspectedTabId !== tabId) return;
-    const target = this.ctx.getTabRecord(tabId);
-    if (!target) return;
-    const rows = this.orcaAnnotationRows.map((row) => ({
-      id: row.id,
-      name: row.name,
-      displayLabel: row.displayLabel,
-      folderKey: row.folderKey,
-      folderLabel: row.folderLabel,
-      folderPath: row.folderPath,
-      cwd: row.cwd,
-      state: row.state,
-      role: row.role,
-    }));
-    const script = buildOrcaRowsRefreshScript(rows, pending);
-    const panes = [target.view?.webContents, target.state.splitMode ? target.mobileView?.webContents : null];
-    for (const wc of panes) {
-      if (!wc || wc.isDestroyed()) continue;
-      wc.executeJavaScript(script).catch(() => {});
-    }
   }
 
   private async attachInspectPickListener(
@@ -1194,11 +1095,7 @@ export class TabDevToolsHost {
       // it. An explicit foreign-window id is refused here and again at
       // dispatch below.
       const pickedTargetId = typeof rawResult.targetSessionId === 'string' ? rawResult.targetSessionId : '';
-      // An Orca row is offered by this window's picker but lives outside the
-      // AntiFan session list, so it is never in `scope` and must not be
-      // refused as a foreign target.
-      const pickedIsOrca = isOrcaAnnotationTargetId(pickedTargetId);
-      const pickedRefused = pickedTargetId !== '' && pickedTargetId !== 'auto' && !pickedIsOrca && !scope.some((s) => s.id === pickedTargetId);
+      const pickedRefused = pickedTargetId !== '' && pickedTargetId !== 'auto' && !scope.some((s) => s.id === pickedTargetId);
       if (pickedTargetId === 'auto' || (pickedTargetId !== '' && !pickedRefused)) {
         targetTab.state.terminalSessionId = rawResult.targetSessionId;
       }
@@ -1301,7 +1198,7 @@ export class TabDevToolsHost {
         });
         if (!wc.isDestroyed()) {
           wc.executeJavaScript(`(() => {
-            window.__antifanTerminalContext = Object.assign(window.__antifanTerminalContext || {}, ${JSON.stringify({ sessions: mergeAnnotationRows(selectAnnotationPickerRows(this.ctx.visibleTerminalSessions()), this.orcaAnnotationRows), selectedSessionId: '' })});
+            window.__antifanTerminalContext = Object.assign(window.__antifanTerminalContext || {}, ${JSON.stringify({ sessions: selectAnnotationPickerRows(this.ctx.visibleTerminalSessions()), selectedSessionId: '' })});
           })();`).catch(() => {});
         }
       }
@@ -1328,14 +1225,6 @@ export class TabDevToolsHost {
       } else {
         targetWorkspace = this.ctx.resolveTargetWorkspace(targetSessionId, tabUrl);
         annotationWorkspace = this.ctx.resolveAnnotationWorkspace(targetSessionId, tabUrl);
-        // An Orca target names a worktree, not an AntiFan session: the artifacts
-        // land beside the worker that receives the prompt, never in this
-        // window's capsule.
-        const orcaRow = pickedIsOrca ? this.orcaAnnotationRows.find((row) => row.id === targetSessionId) : undefined;
-        if (orcaRow && typeof orcaRow.cwd === 'string' && orcaRow.cwd) {
-          targetWorkspace = orcaRow.cwd;
-          annotationWorkspace = orcaRow.cwd;
-        }
       }
       const tabDiag = (this.ctx.getDiagnostics && typeof this.ctx.getDiagnostics === 'function')
         ? this.ctx.getDiagnostics(targetTabId, 'error')
@@ -1408,21 +1297,7 @@ export class TabDevToolsHost {
       // Copy Prompt publishes the same artifacts but leaves the terminal untouched:
       // the prompt lands on the clipboard for a manual paste instead.
       if (!rawResult.copyOnly) {
-        if (targetSessionId && isOrcaAnnotationTargetId(targetSessionId)) {
-          const delivered = await dispatchAnnotationToOrca({ targetId: targetSessionId, fullPrompt });
-          if (!delivered.ok) {
-            // The prompt is already on the clipboard, so a refused Orca send
-            // degrades to the same manual paste the Copy action offers.
-            console.warn(`[tab-devtools-host] Orca annotation dispatch failed (${delivered.code ?? 'unknown'}): ${delivered.error ?? ''}`);
-            recordLifecycleEvent('annotation.orcaDispatchFailed', {
-              tabId: targetTabId,
-              targetId: targetSessionId,
-              code: delivered.code ?? 'unknown',
-            });
-          }
-        } else {
-          dispatchAnnotationToTerminal(tm, targetSessionId, fullPrompt);
-        }
+        dispatchAnnotationToTerminal(tm, targetSessionId, fullPrompt);
       }
 
       try {
@@ -1436,7 +1311,6 @@ export class TabDevToolsHost {
   public stopInspect(targetTabId?: string, preserveProcessingLock: boolean = false): void {
     this.inspectGeneration++;
     this.isInspecting = false;
-    this.clearOrcaRowsRetry();
     if (!preserveProcessingLock) {
       this.isProcessingInspectPick = false;
     }

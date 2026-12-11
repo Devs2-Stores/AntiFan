@@ -1055,8 +1055,8 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
       opt.textContent = item.label;
       host.appendChild(opt);
     };
-    // Orca rows land asynchronously (CLI round-trip); rebuild the open select
-    // whenever the host re-injects the context so a pick never sees a stale menu.
+    // The host re-injects the terminal context on a page load; rebuild the open
+    // select whenever that happens so a pick never sees a stale menu.
     const renderTermOptions = () => {
       const ctxNow = window.__antifanTerminalContext || { sessions: [], selectedSessionId: '' };
       const remembered = typeof ctxNow.annotationSessionId === 'string' && ctxNow.annotationSessionId
@@ -1079,14 +1079,10 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
       } else {
         // Zero base sessions in this window's scope: name the real state instead
         // of promising an "Active" terminal that does not exist — a send from
-        // here resolves nothing and would silently drop the pick. While the
-        // Orca CLI round-trip is still in flight the menu says so, because the
-        // cold first answer takes seconds and "no terminal" reads as broken.
+        // here resolves nothing and would silently drop the pick.
         const opt = document.createElement('option');
         opt.value = '';
-        opt.textContent = ctxNow.orcaPending === true
-          ? 'Đang tải terminal Orca…'
-          : 'Không có terminal — mở một terminal trước';
+        opt.textContent = 'Không có terminal — mở một terminal trước';
         termSelect.appendChild(opt);
       }
       return hasSendTarget;
@@ -1679,9 +1675,7 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
         const ctxNow = window.__antifanTerminalContext;
         statusMsg.textContent = ok
           ? ''
-          : ctxNow && ctxNow.orcaPending === true
-            ? 'Đang tải danh sách terminal Orca… chờ vài giây rồi thử Gửi, hoặc dùng Copy Prompt.'
-            : 'Không có terminal đang chạy. Đánh thức terminal 💤 (nhấp vào tab) hoặc mở terminal mới — hoặc dùng Copy Prompt.';
+          : 'Không có terminal đang chạy. Đánh thức terminal 💤 (nhấp vào tab) hoặc mở terminal mới — hoặc dùng Copy Prompt.';
         statusMsg.style.display = ok ? 'none' : 'block';
       };
       refreshSendAffordance();

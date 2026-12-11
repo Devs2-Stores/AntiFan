@@ -29,7 +29,6 @@ import { WorkspaceCapsuleManager, canonicalFolderKey, findReusableCapsule, type 
 import { PROJECT_SHOP_BINDINGS_FILE, ProjectRegistry, ProjectShopBindingStore } from './project/project-registry';
 import { ensureProjectForWorkspace } from './project/auto-project';
 import { listProjectsFromDeps, resolveProjectForUrlFromDeps } from './project/project-routing';
-import { ProjectIntakeServer } from './project/intake-server';
 import { ProjectPreferences, PROJECT_PREFERENCES_FILE } from './project/project-preferences';
 import { reconcileProjectRecords } from './project/project-reconcile';
 import { isUnderLeaderScratchRoot, registerLeaderProjectRemovalPort, registerLeaderPlacementAdoptPort, type LeaderMintedCapsuleRemoval, type LeaderMintedProjectRemoval, type LeaderMintOwner } from './leader/leader-runtime';
@@ -102,8 +101,6 @@ import {
   type RoutedSurface,
 } from './browser/ipc-router';
 import { BridgeServer, DEFAULT_EXTENSION_ALLOWED_DOMAINS, type BridgeMintHostResolver } from './bridge/bridge-server';
-import { LiveMirrorServer } from './live-mirror/live-mirror-server';
-import { toMirrorHost } from './live-mirror/native-mirror-host';
 import { atomicWriteWithDacl } from './security/windows-acl';
 import { redactCredentials } from './diagnostics/redact-credentials';
 import { TerminalManager, DEFAULT_TERMINAL_CAPSULE_ID, type SessionSummary } from './browser/terminal-manager';
@@ -1283,7 +1280,6 @@ export function registerExecutionBackend(backend: ExecutionBackend): void {
   executionBackends.set(backend.id, backend);
 }
 let localIpcServer: LocalIpcServer | null = null;
-let liveMirrorServer: LiveMirrorServer | null = null;
 let personalOwnerLock: PersonalOwnerLockService | null = null;
 
 function isPersonalOwnerProjectIdOrRecord(projectId?: string | null): boolean {
@@ -3712,10 +3708,9 @@ function activationFailureCode(reason: TabSearchActivationFailure, tabId: string
  * refused by the open below and a button that cannot work is worse than no button.
  */
 /**
- * Live project windows whose registry row is still open. A window whose row closed (Orca
- * removed the project, intake pruned it) is a ghost: its tabs were slept on close and its
- * sidebar row must disappear with the row, so a live shell alone no longer resurrects it.
- * An id the registry never held keeps its window (boot identity).
+ * Live project windows whose registry row is still open. A window whose row closed is a ghost:
+ * its tabs were slept on close and its sidebar row must disappear with the row, so a live shell
+ * alone no longer resurrects it. An id the registry never held keeps its window (boot identity).
  */
 function liveProjectIdsWithOpenRows(): string[] {
   const stateById = new Map(listRegisteredProjects().map((project) => [project.id, project.state]));
@@ -3886,13 +3881,6 @@ export function projectStoredStatuses(): ProjectStoredStatus[] {
 }
 
 /** Every live window re-reads the project list: one moved (opened, renamed, recoloured, removed). */
-/**
- * Loopback intake the Orca plugin registers workspaces with. Started after the registry is
- * live, so a registration lands on the same records the renderer reads. Best-effort: a port
- * already held by a stale instance is logged and the app still boots (tabs stay drivable).
- */
-let projectIntakeServer: ProjectIntakeServer | null = null;
-
 async function openWorkspaceWebTab(project: ProjectRecord, workspace: WorkspaceRecord): Promise<boolean> {
   if (project.personalOwnerOnly || isPersonalOwnerProjectIdOrRecord(project.id)) {
     return false;
@@ -3909,45 +3897,12 @@ async function openWorkspaceWebTab(project: ProjectRecord, workspace: WorkspaceR
   }
 }
 
-function startProjectIntake(): void {
-  if (projectIntakeServer) return;
-  const port = Number(process.env.ANTIFAN_REGISTRY_PORT ?? 20150);
-  const server = new ProjectIntakeServer({
-    registry: projectRegistry,
-    dataRoot: StorageLocations.getDataRoot(),
-    port,
-    onChange: (change) => {
-      recordLifecycleEvent('project-intake.change', { kind: change.kind });
-      scheduleProjectInventoryBroadcast();
-    },
-    onOpenTab: (project, workspace) => openWorkspaceWebTab(project, workspace),
-    onProjectPruned: (projectId, workspacePaths) => clearCapsuleAffiliationForProject(projectId, workspacePaths),
-    onProjectSleep: (projectId) => {
-      void hostForOwnerKey(ownerKey({ kind: 'project', projectId }))?.sleepProjectTabs(projectId);
-    },
-    log: (message) => console.warn(`[project-intake] ${message}`),
-  });
-  projectIntakeServer = server;
-  server.start()
-    .then((boundPort) => recordLifecycleEvent('project-intake.started', { port: boundPort }))
-    .catch((error: unknown) => {
-      recordLifecycleEvent('project-intake.failed', { port, detail: String(error) });
-      console.warn(`[project-intake] port ${port} unavailable:`, error);
-      if (projectIntakeServer === server) projectIntakeServer = null;
-    });
-}
-
-function stopProjectIntake(): void {
-  projectIntakeServer?.dispose();
-  projectIntakeServer = null;
-}
-
 let projectInventoryBroadcastTimer: NodeJS.Timeout | null = null;
 
 /**
- * A single Orca sync registers 80+ workspaces back to back. Broadcasting per registration
- * rebuilt the whole inventory in every renderer and stalled the main thread long enough for
- * the intake requests themselves to time out, so coalesce bursts into one trailing push.
+ * Registrations arrive in bursts (a project opened, a capsule re-synced, several windows
+ * renamed). Broadcasting per change rebuilt the whole inventory in every renderer, so coalesce
+ * bursts into one trailing push.
  */
 function scheduleProjectInventoryBroadcast(): void {
   if (projectInventoryBroadcastTimer) return;
@@ -6571,9 +6526,8 @@ async function createWindow(): Promise<void> {
     // getActiveTabId defaults). This is the same authority index the mint resolver
     // consults.
     bridgeServer.setTabHostResolver((tabId) => tabAuthorities.hostForTab(tabId));
-    // A pairing client that runs in a folder no project owns yet (an Orca worktree on its first
-    // session) asks for its project here: mint/reopen the capsule, then surface that project's
-    // window. Opt-in is the client's env gate read by BridgeServer; this callback only acts on
+    // A pairing client that runs in a folder no project owns yet asks for its project here:
+    // mint/reopen the capsule, then surface that project's window. This callback only acts on
     // the folder it is handed and never on the app's active window.
     bridgeServer.setWorkspaceBootstrap(async (cwd) => {
       if (isShuttingDown) return null;
@@ -6605,26 +6559,6 @@ async function createWindow(): Promise<void> {
     recordBenchmark({ surface: 'startup', name: 'bridgeStarted' });
     // Terminals spawned by this instance carry this instance's own endpoint identity.
     TerminalManager.getInstance().setBridgeEndpoint({ port: bridgePort, host: '127.0.0.1', pid: process.pid });
-
-    // Live tab mirror for Orca's browser tab (loopback viewer + screencast). Optional: a
-    // failure here (port taken) is logged and never blocks the bridge or the IPC pipe.
-    if (!isShuttingDown && process.env.ANTIFAN_LIVE_MIRROR !== '0') {
-      const mirror = new LiveMirrorServer({
-        port: Number(process.env.ANTIFAN_LIVE_MIRROR_PORT) || (IS_PROD ? 20134 : 20135),
-        hosts: () => tabAuthorities.hosts().filter((h) => !h.isPersonalOwnerHost()).map(toMirrorHost),
-        discoveryPath: path.join(process.env.ANTIFAN_CONFIG_DIR || StorageLocations.getConfigDir(), IS_DEV ? 'live-mirror-dev.json' : 'live-mirror.json'),
-        writeDiscovery: (filePath, content) => atomicWriteWithDacl(filePath, content),
-        log: (message) => console.warn(message),
-      });
-      try {
-        await mirror.start();
-        liveMirrorServer = mirror;
-        if (isShuttingDown) mirror.dispose();
-      } catch (err) {
-        mirror.dispose();
-        console.warn('[live-mirror] not started:', err instanceof Error ? err.message : String(err));
-      }
-    }
 
     // Windows Native Messaging Local IPC Server — re-check shutdown: the
     // bridge start above awaited, and a quit may have landed meanwhile.
@@ -6739,7 +6673,6 @@ app.whenReady().then(async () => {
   ensurePersonalOwnerSeeded();
   synchronizeCapsulesWithRegistry(capsuleManager, projectRegistry, StorageLocations.getControlPlaneDir());
   registerPreviewProtocolHandler(capsuleManager);
-  startProjectIntake();
   await createWindow();
   recordBenchmark({ surface: 'startup', name: 'windowCreated' });
 
@@ -7020,7 +6953,6 @@ function shutdown(): Promise<void> {
       await Promise.all(tabAuthorities.hosts().map((h) => h.flushAllSessions()));
     });
     await step('cookies.flushStore', () => session.defaultSession.cookies.flushStore());
-    await step('liveMirror.dispose', () => liveMirrorServer?.dispose());
     await step('tabHost.dispose', () => {
       for (const h of tabAuthorities.hosts()) h.dispose();
     });
@@ -7099,7 +7031,6 @@ app.on('before-quit', (event) => {
   requestApplicationQuit('before-quit');
 });
 app.on('will-quit', () => {
-  stopProjectIntake();
   willQuitDelivered = true;
   controlPlane?.stopOwnerLivenessSweep();
   recordLifecycleEvent('will-quit', { committed: closeCoordinator.hasCommittedShutdown() });

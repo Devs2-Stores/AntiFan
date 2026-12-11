@@ -106,7 +106,6 @@ import { SemanticRefRegistry, makeTargetKey } from './semantic-ref-registry';
 import { settleWithinBound } from './target-operation-chain';
 import { TabAutomationHost } from './tab-automation-host';
 import { TabDevToolsHost, deviceMetricsOverrideParams, type TabDevToolsStats } from './tab-devtools-host';
-import { mergeAnnotationRows } from './orca-annotation-bridge';
 import { describeJsDialog, type JsDialogAnswer, type JsDialogDescription } from './js-dialog-tracker';
 import { TerminalOutputRouter } from './terminal-output-router';
 import {
@@ -10090,15 +10089,10 @@ export class NativeTabHost extends EventEmitter {
       if (this.isInspecting && id === this.activeTabId) {
         const tm = TerminalManager.getInstance();
         const tabSessionId = this.getTabTerminalSession(id);
-        const orcaRows = this.getDevToolsHost().getAnnotationOrcaRows();
         const termContextData: Record<string, unknown> = {
           tabId: id,
-          // A page load replaces the page's whole annotation context, so the
-          // cached Orca rows must come along or one navigation empties the
-          // "Gửi tới" menu until the rows happen to change.
-          sessions: mergeAnnotationRows(selectAnnotationPickerRows(this.visibleTerminalSessions()), [...orcaRows]),
+          sessions: selectAnnotationPickerRows(this.visibleTerminalSessions()),
           selectedSessionId: tm.getActiveSessionId(),
-          orcaPending: orcaRows.length === 0,
         };
         if (tabSessionId !== undefined) {
           termContextData.annotationSessionId = tabSessionId;
@@ -10108,7 +10102,6 @@ export class NativeTabHost extends EventEmitter {
           ${tabSessionId === undefined ? 'delete window.__antifanTerminalContext.annotationSessionId;' : `window.__antifanTerminalContext.annotationSessionId = ${JSON.stringify(tabSessionId)};`}
         })();`;
         wc.executeJavaScript(`${termContextScript}\n${ELEMENT_PICKER_SCRIPT}`).catch(() => {});
-        this.getDevToolsHost().prefetchOrcaAnnotationRows(id);
       }
     });
 
@@ -13016,7 +13009,7 @@ export class NativeTabHost extends EventEmitter {
   }
 
   /**
-   * Sleep every discardable tab stamped for a project that is going away (Orca closed it,
+   * Sleep every discardable tab stamped for a project that is going away (its row closed,
    * intake pruned it). Idleness is not a condition here — the project's owner is gone — but
    * every hibernation guard still applies: agent-locked, pinned, playing, dirty-form and
    * password-gate tabs stay awake, and each keeps its placeholder row so a later reopen
