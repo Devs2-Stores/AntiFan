@@ -724,9 +724,9 @@ describe('ControlPlaneRuntime resolveWorkspaceForSession git worktree mapping', 
       registerOpenProject(runtime, projectA, wsA, repoA, dataRoot);
       registerOpenProject(runtime, projectB, wsB, repoB, dataRoot);
 
-      const resolvedByCwd = runtime.resolveBrowserSessionWorkspace({ originTerminalSessionId: 'term-b', cwd: wtA });
-      assert.strictEqual(resolvedByCwd.projectId, projectA);
-      assert.strictEqual(resolvedByCwd.id, wsA);
+      const terminalScoped = runtime.resolveBrowserSessionWorkspace({ originTerminalSessionId: 'term-b', cwd: wtA });
+      assert.strictEqual(terminalScoped.projectId, projectB);
+      assert.strictEqual(terminalScoped.id, wsB);
 
       runtime.projects.closeProject(projectA);
       const closedResolved = runtime.resolveWorkspaceForSession({ cwd: wtA });

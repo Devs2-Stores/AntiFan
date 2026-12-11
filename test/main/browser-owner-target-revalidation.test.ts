@@ -30,19 +30,20 @@ describe('Phase 03: Browser Owner Target Revalidation & Two-Tier Input Invariant
     ...overrides,
   });
 
-  it('allows explicit live tabId different from bound tab without TARGET_MISMATCH', async () => {
-    const clickedTabs: string[] = [];
-    const host = createMockHost({
-      agentClick: async (params) => {
-        if (params.tabId) clickedTabs.push(params.tabId);
-        return true;
-      },
-    });
+  it('rejects explicit tabId mismatch with TARGET_MISMATCH without retargeting', async () => {
+    const host = createMockHost();
     const port = new BrowserControlPort(host);
 
-    const res = await port.agentClick({ tabId: 'tab-2', ref: '@e1' }, baseTarget);
-    assert.strictEqual(res.clicked, true);
-    assert.deepStrictEqual(clickedTabs, ['tab-2']);
+    await assert.rejects(
+      async () => {
+        await port.agentClick({ tabId: 'tab-2', ref: '@e1' }, baseTarget);
+      },
+      (err: unknown) => {
+        assert.ok(err instanceof CapabilityError);
+        assert.strictEqual(err.code, 'TARGET_MISMATCH');
+        return true;
+      }
+    );
   });
 
   it('revalidates document generation inside lock and fails with TARGET_STALE if document generation advanced while queued', async () => {

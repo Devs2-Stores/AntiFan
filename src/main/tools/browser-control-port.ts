@@ -110,6 +110,7 @@ import { ImageFrameScanner, type ImageFrameScanResult } from '../qa/scanners/ima
 import { runStateMatrix, StateMatrixResultCache, type StateMatrixOptions, type StateMatrixResult } from '../qa/state-matrix.js';
 import { normalizeCandidateOptions, runLayoutCandidates, type LayoutCandidatesOptions, type LayoutCandidatesResult } from '../qa/layout-candidates.js';
 import { requestedViewportWidth, viewportWidthMismatch } from '../browser/viewport-request.js';
+import { tabShareGrants, isAllProjectsGrant, sameShareMeasurement } from '../browser/tab-share-grants.js';
 import { DEFAULT_SWEEP_BREAKPOINTS, resolveSweepBreakpoints, viewportsToBreakpoints } from '../browser/sweep-viewports.js';
 import { pickAutoBindCandidate, storefrontHostMatches } from './tab-binding.js';
 import { FULL_PAGE_ARTIFACT_MAX_BYTES } from './artifact-store.js';
@@ -121,7 +122,7 @@ import { AntiBotLatch, DEFAULT_ANTI_BOT_PARTITION, antiBotChallengeError, classi
 import { PLATFORM_PREVIEW_CHROME, PLATFORM_PREVIEW_CHROME_SELECTORS } from '../qa/platform-preview-chrome.js';
 import { buildTabRefusalGuide, splitReviewNote } from './capability-catalogue';
 import { describeUsableTabs, listUsableTabs, type UsableTab } from './usable-tabs';
-import { SESSION_TAB_LIMIT } from '../../shared/tab-sharing';
+import { SESSION_TAB_LIMIT, SHARE_TAB_GUIDANCE } from '../../shared/tab-sharing';
 /**
  * A sequence that addresses an element by `@eN` ref was refused because its document generation
  * drifted: say so, and point at the recovery (re-inspect, then repeat with fresh refs) instead of
@@ -440,7 +441,9 @@ export interface BrowserHostPort {
   createTab?(url?: string, activate?: boolean, options?: { capsuleId?: string; userAgentMode?: BrowserSessionUserAgentMode; ephemeral?: boolean; cookieJar?: string; devicePresetId?: string; mobile?: boolean; anchorTabId?: string; plane?: 'user' | 'agent'; projectId?: string; createdByTerminalId?: string }): string;
   /** The capsule and project/workspace a tab was created in, or undefined when no capsule owns it. */
   resolveTabAffiliation?(tabId: string): { projectId?: string; workspaceId?: string; capsuleId?: string } | undefined;
-  /** The live, user-issued share grant of a tab, if any. */
+  /** A Leader terminal's web authority over its workers' projects: true when `terminalSessionId` is a Leader that owns `tabId` that way. */
+  leaderDrivesTab?(terminalSessionId: string, tabId: string): boolean;
+  /** The live, user-issued share grant of a tab, if any; consulted only by explicit rebind. */
   getTabShareGrant?(tabId: string): { projectId: string; expiresAt: number; measured?: { projectId?: string; workspaceId?: string } } | undefined;
   resolveTabWorkspace?(tabId?: string, tabUrl?: string): string;
   closeTab?(tabId: string, source?: string): boolean;
@@ -3073,8 +3076,27 @@ export class BrowserControlPort {
    * against, so it is refused rather than silently ignored; a selector that
    * names another project is refused before any enumeration or allocation runs.
    */
-  private assertProjectSelectorWithinScope(_projectId: string | undefined, _target: BrowserTarget | undefined, _authenticatedProjectId?: string): void {
-    // Tab authority is by tabId alone; projectId selectors are accepted without caller-identity refusal.
+  private assertProjectSelectorWithinScope(projectId: string | undefined, target: BrowserTarget | undefined, authenticatedProjectId?: string): void {
+    const selector = typeof projectId === 'string' && projectId.trim() ? projectId.trim() : undefined;
+    if (selector === undefined) return;
+    // The authenticated scope is the attachment's own project/workspace — carried
+    // by the dispatch context even when no tab is bound, so a stale or absent
+    // browserTarget can never strip the caller's scope into an 'unbound' verdict.
+    const authenticated = authenticatedProjectId || target?.projectId;
+    if (!authenticated) {
+      throw new CapabilityError(
+        'POLICY_DENIED',
+        `projectId selector '${selector}' cannot be honored: this call carries no authenticated project scope, so there is no scope to confirm it against. A selector can only restate the session's own project, never acquire one.`,
+        { selectorProjectId: selector, recovery: 'Omit the projectId selector, or run from a terminal assigned to a project so the call carries an authenticated project scope.' }
+      );
+    }
+    if (selector !== authenticated) {
+      throw new CapabilityError(
+        'PROJECT_MISMATCH',
+        `projectId selector '${selector}' does not match this session's authenticated project '${authenticated}'. A scope selector can only equal the authenticated project; it can never widen authority into a foreign project.`,
+        { selectorProjectId: selector, authenticatedProjectId: authenticated }
+      );
+    }
   }
   /**
    * The tab rows this session may see, optionally narrowed: `urlContains` keeps rows whose URL
@@ -3135,17 +3157,38 @@ export class BrowserControlPort {
     // affiliation), everything else by measured project+workspace. A host without
     // resolveTabAffiliation cannot measure, so unowned rows report false rather
     // than an affiliation nobody verified.
+    const leaderDrives = (tabId: string): boolean => {
+      const origin = context.originTerminalSessionId;
+      if (!origin || !this.host.leaderDrivesTab) return false;
+      try { return this.host.leaderDrivesTab(origin, tabId) === true; } catch { return false; }
+    };
     const affiliatedOf = (tab: { id: string }): boolean => {
-      if (ownedIds.has(tab.id)) return true;
+      if (ownedIds.has(tab.id) || leaderDrives(tab.id)) return true;
       if (!this.host.resolveTabAffiliation || !scopeProjectId || !scopeWorkspaceId) return false;
       const aff = this.host.resolveTabAffiliation(tab.id);
       return aff?.projectId === scopeProjectId && aff?.workspaceId === scopeWorkspaceId;
     };
+    // Rows are marked, not filtered: the caller still sees every tab and learns which ones are the storefront.
     const storefrontOrigin = this.host.getProjectStorefrontOrigin?.({ projectId: scopeProjectId, workspaceId: scopeWorkspaceId, boundTabId });
     const strip = (this.host.getTabList() || []).filter(isTabRecord).filter((tab) => !this.isPersonalOwnerTabEntry(tab));
     if (context.scope !== 'session') {
-      let rows = strip;
+      const inScope = (tab: { id: string }) => {
+        if (ownedIds.has(tab.id) || leaderDrives(tab.id)) return true;
+        if (!this.host.resolveTabAffiliation) return false;
+        if (scopeProjectId && scopeWorkspaceId) {
+          const aff = this.host.resolveTabAffiliation(tab.id);
+          return aff?.projectId === scopeProjectId && aff?.workspaceId === scopeWorkspaceId;
+        }
+        // No measured scope to compare against: an unbound, unauthenticated
+        // caller has no authority — list nothing rather than the user's strip.
+        return false;
+      };
+      let rows = context.scope === 'global' ? strip : strip.filter(inScope);
       if (context.affiliatedOnly === true) rows = rows.filter(affiliatedOf);
+      // Session-owned rows the projected strip drops (ephemeral agent
+      // tabs) are topped up wholesale, not only the bound row: a tab this
+      // session just created is already inside its authority, and the listing
+      // that proves it must not wait for a rebind.
       if (sessionRecords && sessionRecords.length > 0) {
         const listed = new Set(rows.map((tab) => tab.id));
         rows = rows.concat(sessionRecords.filter(isTabRecord).filter((tab) => !listed.has(tab.id) && !this.isPersonalOwnerTabEntry(tab)));
@@ -3234,6 +3277,31 @@ export class BrowserControlPort {
     const tabId = this.resolveTargetTab(target, cleanId.length > 0 ? cleanId : undefined, 'read');
 
     const boundTabId = target?.tabId;
+    const scopeProjectId = context?.authenticatedProjectId || target?.projectId;
+    const scopeWorkspaceId = context?.authenticatedWorkspaceId || target?.workspaceId;
+    const ownedIds = new Set<string>(boundTabId && this.host.getManagedTabIds ? this.host.getManagedTabIds(boundTabId) : []);
+    if (boundTabId) ownedIds.add(boundTabId);
+    // Same measure listTabs applies to strip rows: session ownership always
+    // qualifies, capsule rows need the authenticated project+workspace.
+    const leaderDrivesRequested = Boolean(context?.originTerminalSessionId) && Boolean(this.host.leaderDrivesTab) && (() => {
+      try { return this.host.leaderDrivesTab!(context!.originTerminalSessionId as string, tabId) === true; } catch { return false; }
+    })();
+    const inScope = ownedIds.has(tabId) || leaderDrivesRequested || (
+      Boolean(this.host.resolveTabAffiliation) &&
+      Boolean(scopeProjectId) &&
+      Boolean(scopeWorkspaceId) &&
+      (() => {
+        const aff = this.host.resolveTabAffiliation!(tabId);
+        return aff?.projectId === scopeProjectId && aff?.workspaceId === scopeWorkspaceId;
+      })()
+    );
+    if (!inScope) {
+      throw new CapabilityError(
+        'POLICY_DENIED',
+        `Tab '${tabId}' is outside this session's project/workspace scope; use anti.browser.tabs.list for the tabs this session may address. ${SHARE_TAB_GUIDANCE}`,
+        { tabId, recovery: 'anti.browser.tabs.list', shareRecovery: SHARE_TAB_GUIDANCE, ...this.tabRefusalGuide(boundTabId) }
+      );
+    }
     const tab = this.tabRecord(tabId, boundTabId);
     if (this.isPersonalOwnerTabEntry(tab ?? { id: tabId })) {
       throw createForMeLockedError();
@@ -3249,6 +3317,37 @@ export class BrowserControlPort {
     };
   }
 
+  /**
+   * Why the session may not drive a tab: the unowned/foreign cause plus, when the host can say,
+   * the owner relation and a bounded sample of the tabs the session does manage.
+   */
+  private tabMismatchDetails(boundTabId: string, requestedTabId: string, base: Record<string, unknown>): Record<string, unknown> {
+    let ownership: Record<string, unknown> | undefined;
+    try {
+      ownership = this.host.describeTabOwnership?.(boundTabId, requestedTabId);
+    } catch {
+      ownership = undefined;
+    }
+    let managed: Set<string> | undefined;
+    try {
+      managed = this.host.getManagedTabIds?.(boundTabId);
+    } catch {
+      managed = undefined;
+    }
+    return {
+      ...base,
+      cause: 'not-in-session-pool',
+      ...(managed ? { managedTabIds: [...managed].slice(0, 5), managedTotal: managed.size } : {}),
+      ...(ownership ? { ownership } : {}),
+      usableTabs: this.usableTabs(boundTabId),
+      shareRecovery: SHARE_TAB_GUIDANCE,
+    };
+  }
+
+  /**
+   * The tabs this session may address, bound tab first, bounded: what a refusal about the wrong
+   * tab has to show so the caller can pick a right one instead of guessing.
+   */
   private usableTabs(boundTabId: string): UsableTab[] {
     return listUsableTabs(boundTabId, {
       managedTabIds: (bound) => this.host.getManagedTabIds?.(bound) ?? [],
@@ -3256,6 +3355,11 @@ export class BrowserControlPort {
       isAllowed: (bound, id) => (this.host.isTabAllowed ? this.host.isTabAllowed(bound, id) : true),
       urlOf: (id) => this.safeTabUrl(id),
     }, SESSION_TAB_QUOTA_SAMPLE_MAX);
+  }
+
+  /** Sentence naming the usable tabs and the call that opens one of the session's own. */
+  private usableTabsNote(boundTabId: string): string {
+    return describeUsableTabs(this.usableTabs(boundTabId));
   }
 
   private safeTabUrl(tabId: string): string | undefined {
@@ -5797,17 +5901,95 @@ export class BrowserControlPort {
    * routed creation that could not be adopted is classified against the affiliation the
    * anchor holds NOW rather than the one it held when the child was allocated.
    */
-  private verifyRoutedAnchorCapsule(boundTabId: string | undefined, _target: BrowserTarget | undefined): { capsuleId?: string; projectId?: string } {
-    if (!boundTabId || !this.host.resolveTabAffiliation || !this.isTabLive(boundTabId)) return {};
-    try {
-      const affiliation = this.host.resolveTabAffiliation(boundTabId);
-      return {
-        ...(affiliation?.capsuleId ? { capsuleId: affiliation.capsuleId } : {}),
-        ...(affiliation?.projectId ? { projectId: affiliation.projectId } : {}),
-      };
-    } catch {
-      return {};
+  private verifyRoutedAnchorCapsule(boundTabId: string | undefined, target: BrowserTarget | undefined): { capsuleId?: string; projectId?: string } {
+    if (!(target && target.projectId && target.workspaceId)) return {};
+    if (!boundTabId) {
+      // A routed request without a bound anchor cannot verify where the child
+      // belongs. Returning undefined would let host.createTab fall back to the
+      // window's active capsule — minting the tab in whatever project the user
+      // last opened. Fail closed instead.
+      throw new CapabilityError(
+        'TARGET_REQUIRED',
+        `Cannot open a routed tab for project '${target.projectId}': this session is not bound to an anchor tab. Rebind the session to a live tab in the target capsule (anti.browser.rebind_target), then retry.`,
+        { targetProjectId: target.projectId, targetWorkspaceId: target.workspaceId, recovery: 'anti.browser.rebind_target' }
+      );
     }
+    if (!this.host.resolveTabAffiliation) {
+      throw new CapabilityError(
+        'CAPABILITY_NOT_FOUND',
+        `Cannot verify affiliation for anchor tab '${boundTabId}': host does not implement resolveTabAffiliation. A routed tab (project: '${target.projectId}', workspace: '${target.workspaceId}') cannot be created without verified affiliation. Implement resolveTabAffiliation on the host or rebind to an unrouted session.`,
+        {
+          boundTabId,
+          targetProjectId: target.projectId,
+          targetWorkspaceId: target.workspaceId,
+          recovery: 'implement resolveTabAffiliation on host or use unrouted target',
+        }
+      );
+    }
+    const affiliation = this.host.resolveTabAffiliation(boundTabId);
+    if (!affiliation) {
+      throw new CapabilityError(
+        'TARGET_STALE',
+        `Cannot open a routed tab for session '${boundTabId}': the anchor tab is not owned by any capsule (measured affiliation: undefined). A routed tab requires a verified capsule affiliation matching project '${target.projectId}' and workspace '${target.workspaceId}'. Rebind the session to a live tab owned by an active capsule (anti.browser.rebind_target), then retry.`,
+        {
+          cause: 'unowned',
+          boundTabId,
+          targetProjectId: target.projectId,
+          targetWorkspaceId: target.workspaceId,
+          recovery: 'anti.browser.rebind_target',
+        }
+      );
+    }
+    if (!affiliation.projectId || !affiliation.workspaceId) {
+      // An unassigned anchor capsule is the absence of an affiliation, not a conflicting one,
+      // and the child is still pinned to the anchor's own capsule below - so nothing here
+      // inherits the globally active capsule. Refusing instead stranded every session whose
+      // anchor tab lives in a capsule no project claims (measured: `anti.browser.tabs.create`
+      // refused with POLICY_DENIED for an automation tab in an unassigned capsule while the
+      // authority still carried the boot project/workspace).
+      //
+      // The pin is what makes proceeding safe, so a capsule that cannot be named still
+      // refuses: an unnamed capsule would let `createTab` fall back to the window's or the
+      // active capsule, which is exactly the inheritance this gate exists to prevent.
+      if (!affiliation.capsuleId) {
+        throw new CapabilityError(
+          'POLICY_DENIED',
+          `Cannot open a routed tab for session '${boundTabId}': the anchor tab's capsule is Unassigned (measured project: 'none', workspace: 'none') and names no capsule to pin the new tab to, so the creation could only inherit the active capsule. Rebind the session to a tab in an assigned capsule (anti.browser.rebind_target), then retry.`,
+          {
+            boundTabId,
+            measuredProjectId: affiliation.projectId,
+            measuredWorkspaceId: affiliation.workspaceId,
+            targetProjectId: target.projectId,
+            targetWorkspaceId: target.workspaceId,
+            state: 'Unassigned',
+            recovery: 'anti.browser.rebind_target',
+          }
+        );
+      }
+      console.warn(
+        `[browser-control-port] Opening a tab for session '${boundTabId}' in unassigned capsule ` +
+        `'${affiliation.capsuleId}': the anchor tab's capsule claims no project/workspace, while the request names ` +
+        `project '${target.projectId}', workspace '${target.workspaceId}'. The tab is pinned to the anchor's own ` +
+        'capsule and does not inherit the active capsule; open the project/workspace explicitly to route it there.'
+      );
+      return { capsuleId: affiliation.capsuleId };
+    }
+    if (affiliation.projectId !== target.projectId || affiliation.workspaceId !== target.workspaceId) {
+      throw new CapabilityError(
+        'POLICY_DENIED',
+        `Cannot open a routed tab for session '${boundTabId}': anchor tab affiliation (project: '${affiliation.projectId}', workspace: '${affiliation.workspaceId}') conflicts with requested target (project: '${target.projectId}', workspace: '${target.workspaceId}'). A tab creation cannot bridge across different project/workspace affiliations. Rebind to a session matching the target project and workspace, then retry.`,
+        {
+          boundTabId,
+          capsuleId: affiliation.capsuleId,
+          measuredProjectId: affiliation.projectId,
+          measuredWorkspaceId: affiliation.workspaceId,
+          targetProjectId: target.projectId,
+          targetWorkspaceId: target.workspaceId,
+          recovery: 'rebind to a session matching target project and workspace',
+        }
+      );
+    }
+    return { capsuleId: affiliation.capsuleId, projectId: affiliation.projectId };
   }
 
   openTab(options: OpenTabOptions = {}, context?: { target?: BrowserTarget; authenticatedProjectId?: string; originTerminalSessionId?: string; attachmentId?: string }): { tabId: string } {
@@ -5827,13 +6009,23 @@ export class BrowserControlPort {
       throw createForMeLockedError('Partition "persist:for-me-owner" is reserved exclusively for personal project "For Me".');
     }
     const boundTabId = context?.target?.tabId;
-    const liveBoundTabId = boundTabId && this.isTabLive(boundTabId) ? boundTabId : undefined;
+    // The projectId selector is validated before any allocation: it may only
+    // restate the session's authenticated project — a foreign or unbound
+    // selector is refused here, before an anchor is probed or a tab exists.
+    // It selects nothing beyond the authority the target already carries.
     this.assertProjectSelectorWithinScope(options.projectId, context?.target, context?.authenticatedProjectId);
-    if (options.ephemeral !== true && !options.cookieJar) this.assertAntiBotNotLatched(liveBoundTabId, options.url, liveBoundTabId);
-    if (liveBoundTabId && this.host.getManagedTabIds) {
-      const currentTabs = this.host.getManagedTabIds(liveBoundTabId);
+    // A verification page the target host already served this session's partition: do not open
+    // another tab to feed the detector. An ephemeral tab and a named-jar tab get a partition of
+    // their own, so the bound tab's latch does not describe them (a later navigate in the new
+    // tab is latched against its own partition).
+    if (options.ephemeral !== true && !options.cookieJar) this.assertAntiBotNotLatched(boundTabId, options.url, boundTabId);
+    this.assertAnchorTabLive(boundTabId);
+    if (boundTabId && this.host.getManagedTabIds) {
+      // The same pruning source the adopt path counts: a closed tab can never be
+      // counted here and ignored there.
+      const currentTabs = this.host.getManagedTabIds(boundTabId);
       if (currentTabs && currentTabs.size >= SESSION_TAB_LIMIT) {
-        const closableTabIds = this.closableTabIds(liveBoundTabId, currentTabs);
+        const closableTabIds = this.closableTabIds(boundTabId, currentTabs);
         const ownedByThisAgent = [...currentTabs].slice(0, SESSION_TAB_LIMIT).map((id) => {
           const url = this.safeTabUrl(id);
           return { id, ...(url ? { url } : {}), closable: closableTabIds.includes(id) };
@@ -5841,7 +6033,7 @@ export class BrowserControlPort {
         const ownedList = ownedByThisAgent.map((tab) => (tab.url ? `${tab.id} (${tab.url})` : tab.id)).join(', ');
         throw new CapabilityError('POLICY_DENIED', `Browser tab limit reached (${currentTabs.size}/${SESSION_TAB_LIMIT} tabs in this session). Close a tab this session owns${closableTabIds.length > 0 ? ` (closable: ${closableTabIds.join(', ')})` : ''}, then retry. Tabs counted: ${ownedList}.`, {
           ownedByThisAgent,
-          tabId: liveBoundTabId,
+          tabId: boundTabId,
           used: currentTabs.size,
           limit: SESSION_TAB_LIMIT,
           countedTabIds: [...currentTabs].slice(0, SESSION_TAB_QUOTA_SAMPLE_MAX),
@@ -5851,7 +6043,12 @@ export class BrowserControlPort {
       }
     }
     const target = context?.target;
-    const verified = this.verifyRoutedAnchorCapsule(liveBoundTabId, target);
+    const routed = Boolean(target && target.projectId && target.workspaceId);
+    // Phase 2: routed tab creation must be authorized by the anchor tab's own
+    // verified affiliation and must never inherit the globally active capsule.
+    const verified = this.verifyRoutedAnchorCapsule(boundTabId, target);
+    // A named jar is durable, an ephemeral tab is not: refused here as well because the port is
+    // also reached by in-process callers that never pass through the capability boundary.
     if (options.cookieJar !== undefined && options.ephemeral === true) {
       throw new CapabilityError(
         'INVALID_ARGUMENT',
@@ -5859,6 +6056,7 @@ export class BrowserControlPort {
         { cookieJar: options.cookieJar, ephemeral: options.ephemeral }
       );
     }
+    // When userFacing is true, tab opens directly on the visible user plane (non-ephemeral, plane: 'user').
     if (options.userFacing === true && options.ephemeral === true) {
       throw new CapabilityError(
         'INVALID_ARGUMENT',
@@ -5883,35 +6081,56 @@ export class BrowserControlPort {
       ...(liveBoundTabId ? { anchorTabId: liveBoundTabId } : {}),
       plane,
     };
+      ...(context?.originTerminalSessionId ? { createdByTerminalId: context.originTerminalSessionId } : {}),
     const tabId = this.host.createTab(options.url || 'about:blank', options.activate ?? false, createOptions);
-    if (liveBoundTabId && this.host.adoptChildTab) {
+    if (boundTabId && this.host.adoptChildTab) {
+      // A tab this session cannot own is a tab it can never list, address or
+      // close: close it and fail instead of handing back a leak.
+      // If the anchor died between assertAnchorTabLive and here, the adopt call
+      // throws TARGET_STALE before it can answer false — close the fresh child
+      // first so the race cannot leak an ownerless agent tab.
       let adopted: boolean;
       try {
-        adopted = this.host.adoptChildTab(liveBoundTabId, tabId);
+        adopted = this.host.adoptChildTab(boundTabId, tabId);
       } catch (adoptErr) {
         try { this.host.closeTab?.(tabId, 'agent-adopt-failed'); } catch {}
         throw adoptErr;
       }
       if (adopted === false) {
         this.host.closeTab?.(tabId, 'agent-adopt-failed');
-        this.assertAnchorTabLive(liveBoundTabId);
-        const counted = this.host.getManagedTabIds ? this.host.getManagedTabIds(liveBoundTabId) : undefined;
+        // `adopted === false` does not say why: a closed anchor, an anchor that lost the
+        // requested affiliation and a pool that refused the tab all produce the same value,
+        // and the gate that read the anchor as live ran before the child was allocated.
+        // Re-read the anchor through that gate's own seams and classify on the fresh reading,
+        // so the caller gets the recovery that actually applies - rebind a dead or
+        // unauthorized anchor, close a tab only when the anchor can genuinely still adopt.
+        // Both reads are synchronous, so this adds no await in which the anchor could change
+        // again, and the classification cannot drift from the gate's vocabulary.
+        this.assertAnchorTabLive(boundTabId);
+        this.verifyRoutedAnchorCapsule(boundTabId, target);
+        // Re-read the same pruned source the gate and the adopt path count, so
+        // the refusal reports the set the host actually refused on.
+        // Report the state that was measured, never the limit by default. The gate above
+        // already refuses a counted set that reaches the limit, so this branch is the
+        // safety net for a host that says no for any other reason: naming a quota that was
+        // not reached there hides the real recovery.
+        const counted = this.host.getManagedTabIds ? this.host.getManagedTabIds(boundTabId) : undefined;
         const used = counted ? counted.size : undefined;
         const countedTabIds = counted ? [...counted].slice(0, SESSION_TAB_QUOTA_SAMPLE_MAX) : [];
         if (used !== undefined && used >= SESSION_TAB_LIMIT) {
-          throw new CapabilityError('POLICY_DENIED', `Browser tab '${tabId}' could not be adopted into session '${liveBoundTabId}' (browser tab quota reached, ${used}/${SESSION_TAB_LIMIT}); the tab was closed instead of leaking outside the session`, {
+          throw new CapabilityError('POLICY_DENIED', `Browser tab '${tabId}' could not be adopted into session '${boundTabId}' (browser tab quota reached, ${used}/${SESSION_TAB_LIMIT}); the tab was closed instead of leaking outside the session`, {
             tabId,
-            boundTabId: liveBoundTabId,
+            boundTabId,
             used,
             limit: SESSION_TAB_LIMIT,
             countedTabIds,
-            closableTabIds: this.closableTabIds(liveBoundTabId, counted),
+            closableTabIds: this.closableTabIds(boundTabId, counted),
             recovery: 'anti.browser.tabs.close {tabId} on a tab this session owns, then retry anti.browser.tabs.create',
           });
         }
-        throw new CapabilityError('SESSION_STALE', `Browser tab '${tabId}' could not be adopted into session '${liveBoundTabId}' although its anchor is live (${used ?? 'unknown'} of ${SESSION_TAB_LIMIT} counted tabs); the tab was closed instead of leaking outside the session`, {
+        throw new CapabilityError('SESSION_STALE', `Browser tab '${tabId}' could not be adopted into session '${boundTabId}' although its anchor is live (${used ?? 'unknown'} of ${SESSION_TAB_LIMIT} counted tabs); the tab was closed instead of leaking outside the session`, {
           tabId,
-          boundTabId: liveBoundTabId,
+          boundTabId,
           used,
           limit: SESSION_TAB_LIMIT,
           countedTabIds,
@@ -5966,15 +6185,43 @@ export class BrowserControlPort {
     return { tabId: opened.tabId, navigated: isLocalFileNavigationUrl(settledUrl), ...(settledUrl ? { url: settledUrl } : {}) };
   }
 
-  setAutomationTarget(tabId: string, _context?: { creatorTabId?: string }): { success: boolean; tabId: string } {
+  setAutomationTarget(tabId: string, context?: { creatorTabId?: string }): { success: boolean; tabId: string } {
     const cleanId = tabId && typeof tabId === 'string' ? tabId.trim() : '';
     if (!cleanId) throw new CapabilityError('INVALID_ARGUMENT', 'tabId is required');
     if (!this.host.setAutomationTabId || !this.host.getTabList) {
       throw new CapabilityError('CAPABILITY_NOT_FOUND', 'setAutomationTabId is not supported by host');
     }
     if (!this.isTabLive(cleanId)) {
-      throw new CapabilityError('TARGET_STALE', `TAB_NOT_FOUND: Tab with id '${cleanId}' not found`, staleDetails('tab-gone', { tabId: cleanId }));
+      throw new CapabilityError('INVALID_ARGUMENT', `Tab with id '${cleanId}' not found`);
     }
+    const boundId = this.host.getAutomationTabId ? this.host.getAutomationTabId() : null;
+    if (boundId && boundId.trim() && boundId.trim() !== cleanId) {
+      const liveBoundId = this.host.resolveTargetTabId ? this.host.resolveTargetTabId(boundId) : boundId;
+      if (!liveBoundId) {
+        // Binding is stale: claiming a listed tab would be the hijack this gate
+        // exists to stop, so recovery must go through the explicit rebind path.
+        throw new CapabilityError('TARGET_STALE', `Bound tab '${boundId.trim()}' no longer exists. Rebind via anti.browser.rebind_target.`, staleDetails('tab-gone', { boundTabId: boundId.trim(), canRebind: true, recovery: 'anti.browser.rebind_target' }));
+      }
+      const authorizedByCreator = typeof context?.creatorTabId === 'string' && context.creatorTabId.trim() === cleanId;
+      const allowed = authorizedByCreator || (this.host.isTabAllowed ? this.host.isTabAllowed(liveBoundId.trim(), cleanId) : false);
+      if (!allowed) {
+        throw new CapabilityError(
+          'TARGET_MISMATCH',
+          `Cannot retarget to tab "${cleanId}". This session is isolated to tab "${liveBoundId.trim()}" and its managed tabs. ${this.usableTabsNote(liveBoundId.trim())} ${SHARE_TAB_GUIDANCE}`,
+          {
+            ...this.tabMismatchDetails(liveBoundId.trim(), cleanId, {}),
+            tabId: cleanId,
+            boundTabId: liveBoundId.trim(),
+            recovery: 'anti.browser.tabs.list shows the tabs this session may retarget to',
+          }
+        );
+      }
+    }
+    // Boundary lock (F6): TARGET_MISMATCH is terminal for cross-project
+    // surfaces. file_read / file_write / eval against tabs outside this
+    // session's authority stay refused — a subagent session cannot read,
+    // mutate, or evaluate background tabs belonging to another project
+    // capsule, and no fallback path below may soften that.
     this.host.setAutomationTabId(cleanId);
     return { success: true, tabId: cleanId };
   }
@@ -6130,25 +6377,80 @@ export class BrowserControlPort {
     if (typeof candidate !== 'string' || candidate.trim().length === 0) return undefined;
     return this.isTabLive(candidate.trim()) ? candidate.trim() : undefined;
   }
-  rebindTarget(options: { tabId?: string } = {}, target?: BrowserTarget, _context?: { creatorTabId?: string }): { success: boolean; tabId: string; documentGeneration: number; browserEpoch: number; url?: string; title?: string } {
+  rebindTarget(options: { tabId?: string } = {}, target?: BrowserTarget, context?: { creatorTabId?: string }): { success: boolean; tabId: string; documentGeneration: number; browserEpoch: number; url?: string; title?: string } {
     let effectiveTabId = options.tabId && typeof options.tabId === 'string' ? options.tabId.trim() : (target?.tabId ? target.tabId.trim() : '');
     if (effectiveTabId === 'auto') {
       const candidate = this.resolveAutoBindCandidate({ target });
       if (!candidate) {
-        throw new CapabilityError('TARGET_REQUIRED', 'Cannot auto-bind: the bound tab is still live, or no single tab on this storefront host exists. List tabs with anti.browser.tabs.list and pass the tabId to rebind to.');
+        throw new CapabilityError('TARGET_REQUIRED', `Cannot auto-bind: the bound tab is still live, or no single tab on this project's storefront host exists. List tabs with anti.browser.tabs.list and pass the tabId to rebind to. ${SHARE_TAB_GUIDANCE}`);
       }
       effectiveTabId = candidate;
     }
     if (typeof this.host.getTabList === 'function') {
       if (!effectiveTabId) {
+        // Never default to tabs[0]: an implicit pick can name a user tab.
         throw new CapabilityError('TARGET_REQUIRED', 'Browser target tabId is required to rebind');
       }
       if (!this.isTabLive(effectiveTabId)) {
-        throw new CapabilityError('TARGET_STALE', `TAB_NOT_FOUND: Target tab '${effectiveTabId}' no longer exists`, {
+        throw new CapabilityError('TARGET_STALE', `Target tab '${effectiveTabId}' no longer exists`, {
           cause: 'tab-gone',
           tabId: effectiveTabId,
           canRebind: false,
         });
+      }
+      // Rebind is the recovery path, but it may only move within tabs this
+      // session owns — same isolation rule as every other mutation.
+      const priorBoundId = this.host.getAutomationTabId ? this.host.getAutomationTabId() : null;
+      if (priorBoundId && priorBoundId.trim() && priorBoundId.trim() !== effectiveTabId) {
+        const managed = this.host.getManagedTabIds ? this.host.getManagedTabIds(priorBoundId.trim()) : null;
+        const ownedBySession = managed ? managed.has(effectiveTabId) : false;
+        const livePrior = this.host.resolveTargetTabId ? this.host.resolveTargetTabId(priorBoundId) : null;
+        // A tab this attachment created stays within its authority after the binding left the pool
+        // that owns it; the surface layer names it by canonical id (see closeTab).
+        const authorizedByCreator = typeof context?.creatorTabId === 'string' && context.creatorTabId.trim() === effectiveTabId;
+        const allowed = authorizedByCreator || ownedBySession ||
+          (livePrior && this.host.isTabAllowed ? this.host.isTabAllowed(livePrior.trim(), effectiveTabId) : false);
+        // Explicit-rebind adoption: a tab that measures into the attachment's own
+        // project/workspace stays inside its authority even when another session
+        // manages it. Measured against target (authoritative scope), not the
+        // prior tab, so a bound tab without capsule affiliation cannot grant.
+        const measuredRequested = this.host.resolveTabAffiliation
+          ? this.host.resolveTabAffiliation(effectiveTabId)
+          : undefined;
+        const sameProjectScope = Boolean(
+          !allowed &&
+          target?.projectId && target?.workspaceId &&
+          measuredRequested?.projectId === target.projectId &&
+          measuredRequested?.workspaceId === target.workspaceId
+        );
+        // A tab the user shared with this project's agents: the grant must be live, name
+        // this session's project, and agree with whatever the tab measures. Reaches only
+        // this explicit rebind, never session ownership. A host that does not answer the
+        // seam is read through the process-wide registry, as the catalogue's retarget check is.
+        const shareGrant = !allowed && !sameProjectScope
+          ? (this.host.getTabShareGrant ? this.host.getTabShareGrant(effectiveTabId) : tabShareGrants.get(effectiveTabId))
+          : undefined;
+        const sharedByUser = Boolean(
+          shareGrant &&
+          shareGrant.expiresAt > Date.now() &&
+          target?.projectId &&
+          (isAllProjectsGrant(shareGrant)
+            ? sameShareMeasurement(shareGrant.measured, measuredRequested)
+            : shareGrant.projectId === target.projectId &&
+              (measuredRequested?.projectId === undefined || measuredRequested.projectId === target.projectId) &&
+              (measuredRequested?.workspaceId === undefined || measuredRequested.workspaceId === target.workspaceId))
+        );
+        if (!allowed && !sameProjectScope && !sharedByUser) {
+          throw new CapabilityError(
+            'TARGET_MISMATCH',
+            `Cannot rebind to tab "${effectiveTabId}". This session is isolated to tab "${priorBoundId.trim()}" and its managed tabs. ${this.usableTabsNote(priorBoundId.trim())} ${SHARE_TAB_GUIDANCE}`,
+            {
+              ...this.tabMismatchDetails(priorBoundId.trim(), effectiveTabId, {}),
+              boundTabId: priorBoundId.trim(),
+              recovery: 'anti.browser.tabs.list shows the tabs this session may rebind to',
+            }
+          );
+        }
       }
       const rawLiveDocGen = this.host.getDocumentGeneration ? this.host.getDocumentGeneration(effectiveTabId) : target?.documentGeneration;
       const liveDocGen = typeof rawLiveDocGen === 'number' && Number.isFinite(rawLiveDocGen) && rawLiveDocGen > 0
@@ -6221,6 +6523,27 @@ export class BrowserControlPort {
       }
     }
     const rawBoundId = context?.target?.tabId;
+    let boundId = rawBoundId;
+    if (rawBoundId && this.host.hasTab && !this.host.hasTab(rawBoundId) && this.host.getFailoverTargetTab) {
+      const failover = this.host.getFailoverTargetTab(rawBoundId);
+      if (failover && typeof failover === 'string' && failover.trim().length > 0) {
+        boundId = failover.trim();
+      }
+    }
+
+    const creatorTabId = typeof context?.creatorTabId === 'string' ? context.creatorTabId.trim() : '';
+    const authorizedByCreator = creatorTabId.length > 0 && targetId.trim() === creatorTabId;
+    if (boundId && targetId.trim() !== boundId.trim() && !authorizedByCreator) {
+      const isAllowed = this.host.isTabAllowed ? this.host.isTabAllowed(boundId.trim(), targetId.trim()) : false;
+      if (!isAllowed) {
+        throw new CapabilityError('TARGET_MISMATCH', `Cannot close tab "${targetId}". This session is isolated to tab "${boundId}" and its managed tabs. ${this.usableTabsNote(boundId.trim())} ${SHARE_TAB_GUIDANCE}`, {
+          ...this.tabMismatchDetails(boundId.trim(), targetId.trim(), {}),
+          tabId: targetId,
+          boundTabId: boundId,
+          recovery: 'anti.browser.tabs.list shows the tabs this session may close',
+        });
+      }
+    }
     const closed = Boolean(this.host.closeTab(targetId, 'mcp-tool'));
     if (closed) {
       this.verifiedTabGeometry.delete(targetId);
@@ -6248,8 +6571,8 @@ export class BrowserControlPort {
 
   switchTab(
     tabId: string,
-    context?: {
-      target?: BrowserTarget;
+    context: {
+      target: BrowserTarget;
       attachmentId?: string;
       runId?: string;
       attemptId?: string;
@@ -6259,16 +6582,29 @@ export class BrowserControlPort {
     }
   ): SwitchTabOutcome {
     if (!this.host.switchTab && !this.host.trySwitchTab) throw new CapabilityError('CAPABILITY_NOT_FOUND', 'switchTab is not supported by host');
-    if (context?.target) {
-      assertTarget(context.target, true);
+    if (!context || !context.target) {
+      throw new CapabilityError('TARGET_REQUIRED', `Browser target is required to switch tab. ${SHARE_TAB_GUIDANCE}`);
     }
+    assertTarget(context.target);
 
+    const targetRecord = typeof context.target === 'object' && context.target !== null ? (context.target as unknown as Record<string, unknown>) : undefined;
+    const isAgentPlane = Boolean(
+      context.attachmentId ||
+      context.isAgent ||
+      context.plane === 'agent' ||
+      context['experimentId'] ||
+      context['experiment'] ||
+      (targetRecord && (
+        targetRecord['isAgent'] ||
+        targetRecord['plane'] === 'agent'
+      ))
+    );
     if (!tabId || typeof tabId !== 'string') {
-      throw new CapabilityError('INVALID_ARGUMENT', 'Cannot switch tab: tabId must be a non-empty string');
+      throw new CapabilityError('TARGET_MISMATCH', 'Cannot switch tab: tabId must be a non-empty string');
     }
     const rawId = tabId.trim();
     if (rawId.length === 0) {
-      throw new CapabilityError('INVALID_ARGUMENT', 'Cannot switch tab: tabId must be a non-empty string');
+      throw new CapabilityError('TARGET_MISMATCH', 'Cannot switch tab: tabId must be a non-empty string');
     }
     let targetId: string | undefined;
     if (this.host.resolveTargetTabId) {
@@ -6294,17 +6630,48 @@ export class BrowserControlPort {
     }
 
     if (!targetId) {
+      // A `#N` index names a position, not a tab: an out-of-range index never existed, so it is a
+      // mismatch with the current list rather than a tab that went away.
       if (/^#\d+$/.test(rawId)) {
-        throw new CapabilityError('TARGET_STALE', `TAB_NOT_FOUND: Cannot switch tab: '${rawId}' does not match any tab in this window`, {
+        throw new CapabilityError('TARGET_MISMATCH', `Cannot switch tab: '${rawId}' does not match any tab in this window`, {
           tabId: rawId,
-          cause: 'tab-gone',
           recovery: 'anti.browser.tabs.list, then pass a listed tabId or a #N index within the list',
         });
       }
-      throw this.tabGoneError(tabId, 'anti.browser.tabs.list', context?.target?.tabId);
+      throw this.tabGoneError(tabId, 'anti.browser.tabs.list', context.target.tabId);
     }
 
-    return this.withWindowPresentation(this.requireActivatedTab(targetId, context?.target?.tabId), context?.restoreWindow === true, true);
+    if (isAgentPlane) {
+      // Owner decision (local single-user app): the agent plane may activate any
+      // live, canonical tab this window has. No approval gate; the target already
+      // resolved to a real tab id above and the transport rebinds the attachment
+      // to it after the switch. Restoring the host window is a stronger act than
+      // activating a tab: it only applies to a tab this session is bound to or
+      // may retarget, so a foreign project's window is never presented.
+      const boundForRestore = context.target.tabId.trim();
+      const mayRestore = targetId.trim() === boundForRestore ||
+        (this.host.isTabAllowed ? this.host.isTabAllowed(boundForRestore, targetId.trim()) === true : false);
+      return this.withWindowPresentation(this.requireActivatedTab(targetId, context.target.tabId), context.restoreWindow === true, mayRestore);
+    }
+
+    const boundId = context.target.tabId;
+    if (targetId.trim() !== boundId.trim()) {
+      const isAllowed = this.host.isTabAllowed ? this.host.isTabAllowed(boundId, targetId) : false;
+      if (!isAllowed) {
+        throw new CapabilityError(
+          'TARGET_MISMATCH',
+          `Cannot switch to tab '${tabId}'. This session is isolated to tab '${boundId}'. ${this.usableTabsNote(boundId)} ${SHARE_TAB_GUIDANCE}`,
+          {
+            ...this.tabMismatchDetails(boundId, targetId, {}),
+            tabId,
+            boundTabId: boundId,
+            recovery: 'anti.browser.tabs.list shows the tabs this session may switch to',
+          }
+        );
+      }
+    }
+
+    return this.withWindowPresentation(this.requireActivatedTab(targetId, context.target.tabId), context.restoreWindow === true, true);
   }
 
   /**
@@ -10961,6 +11328,11 @@ export class BrowserControlPort {
           return true;
         }
       }
+      if (this.host.isTabAllowed) {
+        if (this.host.isTabAllowed(bound, candidateId.trim()) && (normCand.includes('mobile') || normCand.endsWith(':mobile'))) {
+          return true;
+        }
+      }
       return false;
     };
 
@@ -10997,6 +11369,25 @@ export class BrowserControlPort {
           }
         } else {
           throw this.tabGoneError(explicitTabId, 'anti.browser.tabs.list', boundId);
+        }
+      }
+      if ((operationType === 'write' || operationType === 'lifecycle') && target?.tabId && target.tabId.trim().length > 0 && candidate !== target.tabId.trim()) {
+        const isAllowed = this.host.isTabAllowed ? this.host.isTabAllowed(target.tabId.trim(), candidate) : false;
+        if (!isAllowed) {
+          if (isMobileSibling(candidate, target.tabId.trim()) || isMobileSibling(explicitTabId, target.tabId.trim())) {
+            candidate = target.tabId.trim();
+            if (params && typeof params === 'object') {
+              params.tabId = candidate;
+              if (!params.paneId) params.paneId = 'mobile';
+            }
+          } else {
+            throw new CapabilityError('TARGET_MISMATCH', `Explicit tabId "${explicitTabId}" does not match target tabId "${target.tabId}".${splitReviewNote(this.host.isTabSplit?.(target.tabId))} ${this.usableTabsNote(target.tabId.trim())} ${SHARE_TAB_GUIDANCE}`, {
+              ...this.tabMismatchDetails(target.tabId.trim(), candidate, {}),
+              tabId: explicitTabId,
+              boundTabId: target.tabId,
+              recovery: 'anti.browser.rebind_target {tabId} to move the session, or anti.browser.tabs.create {url} to open the page in an agent tab of this project',
+            });
+          }
         }
       }
       resolved = candidate;
@@ -11039,7 +11430,7 @@ export class BrowserControlPort {
         // tab (which the branch above auto-provisions) or an explicit target; otherwise
         // refuse so the user's browsing surface is never touched by agent operations.
         throw new CapabilityError('TARGET_REQUIRED', 'No dedicated automation tab is available and no explicit target tabId was provided. Refusing to target the user\'s active tab. Auto-provision an agent tab or pass an explicit tabId.', {
-          recovery: 'anti.browser.tabs.list, then pass a tabId (or anti.browser.tabs.create {url} to open an agent tab).',
+          recovery: `anti.browser.tabs.list, then pass a tabId (or anti.browser.tabs.create {url} to open an agent tab). ${SHARE_TAB_GUIDANCE}`,
         });
       }
     }
@@ -11050,8 +11441,7 @@ export class BrowserControlPort {
     if (target) {
       const liveDocGen = this.host.getDocumentGeneration ? this.host.getDocumentGeneration(resolved) : target.documentGeneration;
       const isEffectful = operationType === 'write' || operationType === 'lifecycle';
-      const sameAsBoundTarget = !target.tabId || target.tabId.trim() === resolved;
-      if (isEffectful && sameAsBoundTarget && typeof target.documentGeneration === 'number' && typeof liveDocGen === 'number' && target.documentGeneration !== liveDocGen) {
+      if (isEffectful && typeof target.documentGeneration === 'number' && typeof liveDocGen === 'number' && target.documentGeneration !== liveDocGen) {
         const liveChallenge = this.refuseAntiBot(this.safeTabUrl(resolved), resolved);
         if (liveChallenge) throw liveChallenge;
         throw new CapabilityError(
@@ -11070,7 +11460,18 @@ export class BrowserControlPort {
       const currentTarget: BrowserTarget = {
         ...target,
         tabId: resolved,
-        documentGeneration: !sameAsBoundTarget || operationType === 'read'
+        // Phase 2 (step 8) fencing semantics:
+        // - EFFECTFUL write/lifecycle: the generation fence above (target.documentGeneration
+        //   vs liveDocGen) already rejects stale before any side effect, and assertCurrent
+        //   receives the EXPECTED generation so isCurrentTarget can still detect a
+        //   genuinely repurposed/dead target.
+        // - PASSIVE read: auto-syncs freshness — DOM reads/screenshots are safe to run on
+        //   the live document and must NOT be rejected for generation drift (dual-plane
+        //   background reads never hijack the user's surface). The caller's target contract
+        //   is not rewritten; freshness is returned with the artifact.
+        // assertCurrent runs for both so a host that reports the bound target as no longer
+        // current (hard isCurrentTarget=false) rejects reads too.
+        documentGeneration: operationType === 'read'
           ? (liveDocGen ?? target.documentGeneration)
           : target.documentGeneration,
       };

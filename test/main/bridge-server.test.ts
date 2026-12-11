@@ -1257,12 +1257,13 @@ describe('Bridge discovery & pairing queue isolation from the live data root', (
     }
   };
 
-  it('recovers a dead anchor during pairing without requiring terminal scope', async () => {
+  it('recovers a dead anchor only with measured unchanged terminal scope', async () => {
     await withIsolatedRoots(async ({ dataRoot }) => {
       const projectId = makeControlPlaneId('project');
       const workspaceId = makeControlPlaneId('workspace');
       const runtime = new ControlPlaneRuntime({
         projectId, workspaceId, dataRoot,
+        resolveTerminalProjectScope: id => id === 'terminal-live' ? { projectId, workspaceId } : undefined,
       });
       await runtime.initialize();
       const server = new BridgeServer(new MockTabHost() as unknown as NativeTabHost, 0, true,
@@ -1273,7 +1274,7 @@ describe('Bridge discovery & pairing queue isolation from the live data root', (
         const response = await fetch(`http://127.0.0.1:${port}/api/pairing/exchange`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ code: challenge?.code, clientClass: 'mcp', tabId: 'tab-before-restart',
-            projectId, workspaceId, requestedGrant: 'read' }),
+            terminalSessionId: 'terminal-live', projectId, workspaceId, requestedGrant: 'read' }),
         });
         const body = await response.json() as { success?: boolean; recoveredStaleAnchor?: boolean; attachmentId: string; projectId: string; workspaceId: string };
         assert.strictEqual(response.status, 200);
@@ -1286,12 +1287,13 @@ describe('Bridge discovery & pairing queue isolation from the live data root', (
       }
     });
   });
-  it('never stamps originTerminalSessionId on pairing-minted attachments', async () => {
+  it('stamps the pairing terminal as the attachment origin only when that terminal measures in the minted project', async () => {
     await withIsolatedRoots(async ({ dataRoot }) => {
       const projectId = makeControlPlaneId('project');
       const workspaceId = makeControlPlaneId('workspace');
       const runtime = new ControlPlaneRuntime({
         projectId, workspaceId, dataRoot,
+        resolveTerminalProjectScope: id => id === 'terminal-live' ? { projectId, workspaceId } : undefined,
       });
       await runtime.initialize();
       const server = new BridgeServer(new MockTabHost() as unknown as NativeTabHost, 0, true,
@@ -1309,7 +1311,8 @@ describe('Bridge discovery & pairing queue isolation from the live data root', (
       let port = 0;
       try {
         port = await server.start();
-        assert.strictEqual((await pair('terminal-live'))?.originTerminalSessionId, undefined);
+        assert.strictEqual((await pair('terminal-live'))?.originTerminalSessionId, 'terminal-live');
+        // A terminal no project claims names nothing a later scope check could re-measure.
         assert.strictEqual((await pair('terminal-unknown'))?.originTerminalSessionId, undefined);
       } finally {
         server.dispose();
