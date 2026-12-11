@@ -4227,6 +4227,7 @@ export class BridgeServer {
                     workspaceId: res.launch.workspaceId,
                     originTerminalSessionId: terminalSessionId,
                   });
+                }
               }
             }
             respond(true, {

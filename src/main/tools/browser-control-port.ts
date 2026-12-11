@@ -6078,10 +6078,10 @@ export class BrowserControlPort {
       mobile: options.mobile,
       ...(verified.capsuleId ? { capsuleId: verified.capsuleId } : {}),
       ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}),
-      ...(liveBoundTabId ? { anchorTabId: liveBoundTabId } : {}),
+      ...(boundTabId ? { anchorTabId: boundTabId } : {}),
+      ...(context?.originTerminalSessionId ? { createdByTerminalId: context.originTerminalSessionId } : {}),
       plane,
     };
-      ...(context?.originTerminalSessionId ? { createdByTerminalId: context.originTerminalSessionId } : {}),
     const tabId = this.host.createTab(options.url || 'about:blank', options.activate ?? false, createOptions);
     if (boundTabId && this.host.adoptChildTab) {
       // A tab this session cannot own is a tab it can never list, address or
