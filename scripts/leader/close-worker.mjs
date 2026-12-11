@@ -45,7 +45,119 @@ export function nodeBinary(execPath = process.execPath) {
   return /^node(\.exe)?$/i.test(path.basename(execPath)) ? execPath : "node";
 }
 /** Codes of a refusal a retry cannot change (a retry is for EXECUTION_UNCERTAIN, timeouts and a terminal that stays listed). */
-const NON_RETRYABLE = /^(TERMINAL_FORBIDDEN|INVALID_ARGUMENT|POLICY_DENIED|REFUSED_\w+)$/;
+export const NON_RETRYABLE = /^(TERMINAL_FORBIDDEN|INVALID_ARGUMENT|POLICY_DENIED|CAPABILITY_RETIRED|REFUSED_\w+)$/;
+
+function parseJsonSafe(text) {
+  const raw = String(text ?? "").trim();
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    for (const line of raw.split(/\r?\n/).reverse()) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) continue;
+      try {
+        return JSON.parse(trimmed);
+      } catch {
+        // continue searching
+      }
+    }
+    return null;
+  }
+}
+
+export function extractOrcaErrorCode(parsed, combinedText, fallbackCode) {
+  const explicit = parsed?.error?.code ?? parsed?.code;
+  if (explicit) return String(explicit);
+  if (/\bCAPABILITY_RETIRED\b/.test(combinedText)) return "CAPABILITY_RETIRED";
+  const match = /\b[A-Z][A-Z0-9_]{5,}\b/.exec(combinedText);
+  return match ? match[0] : fallbackCode;
+}
+
+export function defaultRunOrca(args, { bin = process.env.ORCA_CLI_BIN || "orca", timeoutMs = ORCA_TIMEOUT_MS, env = process.env } = {}) {
+  const isCmdBatch = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
+  const cmd = isCmdBatch ? (env.ComSpec || "cmd.exe") : bin;
+  const cmdArgs = isCmdBatch ? ["/d", "/c", bin, ...args] : args;
+  const res = spawnSync(cmd, cmdArgs, {
+    encoding: "utf8",
+    timeout: timeoutMs,
+    windowsHide: true,
+    env,
+  });
+  return {
+    code: res.status ?? (res.error ? 1 : 0),
+    stdout: String(res.stdout ?? ""),
+    stderr: String(res.stderr ?? ""),
+    error: res.error ?? null,
+  };
+}
+
+export function parseOrcaTerminalIds(parsed) {
+  const rows = Array.isArray(parsed?.result?.terminals)
+    ? parsed.result.terminals
+    : Array.isArray(parsed?.terminals)
+      ? parsed.terminals
+      : Array.isArray(parsed)
+        ? parsed
+        : [];
+  const ids = new Set();
+  for (const row of rows) {
+    if (!row || typeof row !== "object") continue;
+    const id = row.terminal ?? row.handle ?? row.id ?? row.terminalId;
+    if (typeof id === "string" && id.trim()) ids.add(id.trim());
+  }
+  return ids;
+}
+
+export function createOrcaCloseTransport({
+  runOrca = defaultRunOrca,
+  orcaBin = process.env.ORCA_CLI_BIN || "orca",
+  timeoutMs = ORCA_TIMEOUT_MS,
+  env = process.env,
+} = {}) {
+  const exec = (args) => runOrca(args, { bin: orcaBin, timeoutMs, env });
+  return {
+    async closeCall(id) {
+      const isDispatch = /^(?:dispatch:|ctx_)/i.test(id);
+      const args = isDispatch
+        ? ["orchestration", "worker-stop", "--dispatch", id.replace(/^dispatch:/i, ""), "--json"]
+        : ["terminal", "close", "--terminal", id, "--json"];
+      const res = await exec(args);
+      const parsed = parseJsonSafe(res.stdout);
+      const combined = `${res.stderr ?? ""}\n${res.stdout ?? ""}\n${res.error?.message ?? ""}`.trim();
+      if (res.error?.code === "ENOENT") {
+        throw Object.assign(new Error(`orca CLI not found (${orcaBin}): ${res.error.message}`), {
+          code: "REFUSED_ORCA_UNAVAILABLE",
+        });
+      }
+      if (res.code === 0 && parsed?.ok !== false) {
+        return { closed: true, via: "orca", raw: parsed };
+      }
+      if (/NOT_FOUND|no such|does not exist|already closed|already stopped/i.test(combined)) {
+        return { closed: true, alreadyGone: true, via: "orca" };
+      }
+      const code = extractOrcaErrorCode(parsed, combined, "ORCA_CLOSE_FAILED");
+      const msg = parsed?.error?.message ?? parsed?.message ?? (combined || `orca close exited ${res.code}`);
+      throw Object.assign(new Error(String(msg).slice(0, 300)), { code });
+    },
+    async listOpenIds() {
+      const res = await exec(["terminal", "list", "--json"]);
+      const parsed = parseJsonSafe(res.stdout);
+      const combined = `${res.stderr ?? ""}\n${res.stdout ?? ""}\n${res.error?.message ?? ""}`.trim();
+      if (res.error?.code === "ENOENT") {
+        throw Object.assign(new Error(`orca CLI not found (${orcaBin}): ${res.error.message}`), {
+          code: "REFUSED_ORCA_UNAVAILABLE",
+        });
+      }
+      if (res.code !== 0 || parsed?.ok === false) {
+        const code = extractOrcaErrorCode(parsed, combined, "ORCA_LIST_FAILED");
+        const msg = parsed?.error?.message ?? parsed?.message ?? (combined || `orca terminal list exited ${res.code}`);
+        throw Object.assign(new Error(String(msg).slice(0, 300)), { code });
+      }
+      return parseOrcaTerminalIds(parsed);
+    },
+  };
+}
 
 /**
  * Close `ids`. deps: { registry() -> object|null, closeCall(id, { removeMintedProject }) -> Promise<result>,
