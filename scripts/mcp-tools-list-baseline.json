@@ -1,18 +1,18 @@
 {
   "full": {
-    "bytes": 88922,
-    "tools": 185
+    "bytes": 71529,
+    "tools": 183
   },
   "qa": {
-    "bytes": 61306,
-    "tools": 104
+    "bytes": 45543,
+    "tools": 100
   },
   "leader": {
-    "bytes": 9112,
-    "tools": 18
+    "bytes": 8955,
+    "tools": 20
   },
   "core-admin": {
-    "bytes": 18193,
+    "bytes": 18325,
     "tools": 63
   },
   "device": {
