@@ -6,21 +6,27 @@
 //
 // Why it exists (04/11/2026): `terminal.close` on terminal-181 answered EXECUTION_UNCERTAIN, the Leader never read
 // `terminal.list` back and told the user it was closed; the terminal stayed open (idle) for 5 more minutes.
-// After terminal tools were retired from AntiFan MCP (CAPABILITY_RETIRED), this program closes workers via the Orca
-// CLI (`orca terminal close --terminal <id> --json` or `orca orchestration worker-stop --dispatch <id> --json`), then
-// polls `orca terminal list --json` until the id is gone (the close call's own answer is never trusted), retries up to
-// --retries times (default 3) on retryable failures, and prints `closed` or `still-open` per id.
+// This program calls `terminal.close { sessionId, removeMintedProject: true }`, then reads `terminal.list` until the
+// id is gone (the call's own answer is never trusted), retries up to --retries times (default 3) when the call
+// failed or the terminal is still listed, and prints `closed` or `still-open` per id.
 // Only workers the Manager registry names under --leader (default: env ANTIFAN_TERMINAL_SESSION_ID) are closed:
 // another Leader's worker, a split nobody registered and the Leader's own terminal are `refused` and no call is made.
-// "Gone" needs `orca terminal list`, the registry AND the run file <runs dir>/<terminal>.json to agree.
+// It talks to AntiFan through the same stdio MCP proxy OMP uses (scripts/antifan-agent.cjs mcp), as the Leader's
+// terminal, so it MUST run from the Leader's own bash tool: it exits 2 unless env ANTIFAN_TERMINAL_SESSION_ID is a
+// marked Leader and equals --leader (the proxy acts as the env terminal whatever --leader says; from a worker's scope
+// terminal.list is empty and would read as "closed"). "Gone" needs terminal.list, the registry AND the run file
+// <runs dir>/<terminal>.json (the Manager removes it a moment after the close answers) to agree.
 //
 // stdout: one JSON line per id `{type:"close", terminal, result: closed|run-file-lingering|still-open|refused|already-gone,
 // attempts, projectRemoval?, error?, note?}` and a final `{type:"summary", exit, closed, lingering, stillOpen, refused}`.
-// `run-file-lingering`: `orca terminal list` and the registry no longer show the terminal but its run file is still there
-// after --settle-sec; `leader-job.mjs status` counts that worker as open until the Manager removes the file.
+// `run-file-lingering`: terminal.list and the registry no longer show the terminal but its run file is still there after
+// --settle-sec; `leader-job.mjs status` counts that worker as open until the Manager removes the file.
+// `projectRemoval.status` is the host's own word, printed unchanged: REMOVED (the project the worker's placement minted),
+// REMOVED_CAPSULE (a capsule the placement minted that no project ever claimed; the folder is untouched), NO_PROJECT,
+// REFUSED (`reason` is a code; the record stays, so closing the last worker in that folder asks again), FAILED, SKIPPED.
 // Exit: 0 every id closed (or already gone), 1 at least one still open or lingering, 4 at least one refused, 2 usage.
 
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -32,7 +38,6 @@ const TERMINAL_ID = /^(?:dispatch:)?[A-Za-z0-9_-]+$/;
 const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AGENT_SCRIPT = path.resolve(SCRIPTS_DIR, "..", "antifan-agent.cjs");
 const CALL_TIMEOUT_MS = 90_000;
-const ORCA_TIMEOUT_MS = 30_000;
 
 const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /** `node`, even when this module runs inside OMP's own runtime, whose execPath is omp(.exe) and would start a full OMP. */
@@ -40,183 +45,7 @@ export function nodeBinary(execPath = process.execPath) {
   return /^node(\.exe)?$/i.test(path.basename(execPath)) ? execPath : "node";
 }
 /** Codes of a refusal a retry cannot change (a retry is for EXECUTION_UNCERTAIN, timeouts and a terminal that stays listed). */
-export const NON_RETRYABLE = /^(TERMINAL_FORBIDDEN|INVALID_ARGUMENT|POLICY_DENIED|CAPABILITY_RETIRED|REFUSED_\w+)$/;
-
-export function parseJsonSafe(text) {
-  const raw = String(text ?? "").trim();
-  if (!raw) return null;
-  try {
-    return JSON.parse(raw);
-  } catch {
-    for (const line of raw.split(/\r?\n/).reverse()) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) continue;
-      try {
-        return JSON.parse(trimmed);
-      } catch {
-        // continue searching
-      }
-    }
-    return null;
-  }
-}
-
-export function extractOrcaErrorCode(parsed, combinedText, fallbackCode) {
-  const explicit = parsed?.error?.code ?? parsed?.code;
-  if (explicit) return String(explicit);
-  if (/\bCAPABILITY_RETIRED\b/.test(combinedText)) return "CAPABILITY_RETIRED";
-  const match = /\b[A-Z][A-Z0-9_]{5,}\b/.exec(combinedText);
-  return match ? match[0] : fallbackCode;
-}
-
-export function defaultRunOrca(args, { bin = process.env.ORCA_CLI_BIN || "orca", timeoutMs = ORCA_TIMEOUT_MS, env = process.env } = {}) {
-  const isCmdBatch = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
-  const cmd = isCmdBatch ? (env.ComSpec || "cmd.exe") : bin;
-  const cmdArgs = isCmdBatch ? ["/d", "/c", bin, ...args] : args;
-  const res = spawnSync(cmd, cmdArgs, {
-    encoding: "utf8",
-    timeout: timeoutMs,
-    windowsHide: true,
-    env,
-  });
-  return {
-    code: res.status ?? (res.error ? 1 : 0),
-    stdout: String(res.stdout ?? ""),
-    stderr: String(res.stderr ?? ""),
-    error: res.error ?? null,
-  };
-}
-
-const DISPATCH_ID_RE = /^(?:dispatch:|ctx_)/i;
-const CLOSED_LIVENESS_RE = /^(?:exited|dead|stopped|ended|closed|gone|released)$/i;
-const CLOSED_TERMINAL_STATE_RE = /^(?:released|closed|exited|stopped|ended|gone)$/i;
-const CLOSED_STATE_RE = /^(?:stopped|exited|ended|closed|cancelled|canceled|abandoned)$/i;
-const DISPATCH_NOT_FOUND_RE = /(?:dispatch_not_found|NOT_FOUND|was not found|no such|does not exist)/i;
-
-export function isDispatchId(id) {
-  return DISPATCH_ID_RE.test(String(id ?? "").trim());
-}
-
-export function cleanDispatchId(id) {
-  return String(id ?? "").trim().replace(/^dispatch:/i, "");
-}
-
-/**
- * Parse `orca orchestration worker-show --dispatch <id> --json` output into liveness boolean (true = still open).
- * Fail-closed: returns true unless Orca explicitly confirms exited/released/stopped/ended/closed with no live signal.
- */
-export function parseOrcaDispatchOpen(parsed) {
-  const rec =
-    parsed && typeof parsed === "object" && parsed.result && typeof parsed.result === "object"
-      ? parsed.result
-      : parsed;
-  if (!rec || typeof rec !== "object") return true;
-  const liveness = typeof rec.liveness === "string" ? rec.liveness.trim().toLowerCase() : "";
-  const terminalState = typeof rec.terminalState === "string" ? rec.terminalState.trim().toLowerCase() : "";
-  const state = typeof rec.state === "string" ? rec.state.trim().toLowerCase() : "";
-  if (liveness === "live") return true;
-  if (terminalState && !CLOSED_TERMINAL_STATE_RE.test(terminalState)) return true;
-  if (liveness && !CLOSED_LIVENESS_RE.test(liveness)) return true;
-  if (
-    (liveness && CLOSED_LIVENESS_RE.test(liveness)) ||
-    (terminalState && CLOSED_TERMINAL_STATE_RE.test(terminalState)) ||
-    (state && CLOSED_STATE_RE.test(state))
-  ) {
-    return false;
-  }
-  return true;
-}
-
-export function parseOrcaTerminalIds(parsed) {
-  const rows = Array.isArray(parsed?.result?.terminals)
-    ? parsed.result.terminals
-    : Array.isArray(parsed?.terminals)
-      ? parsed.terminals
-      : Array.isArray(parsed)
-        ? parsed
-        : [];
-  const ids = new Set();
-  for (const row of rows) {
-    if (!row || typeof row !== "object") continue;
-    const id = row.terminal ?? row.handle ?? row.id ?? row.terminalId;
-    if (typeof id === "string" && id.trim()) ids.add(id.trim());
-  }
-  return ids;
-}
-
-export function createOrcaCloseTransport({
-  runOrca = defaultRunOrca,
-  orcaBin = process.env.ORCA_CLI_BIN || "orca",
-  timeoutMs = ORCA_TIMEOUT_MS,
-  env = process.env,
-} = {}) {
-  const exec = (args) => runOrca(args, { bin: orcaBin, timeoutMs, env });
-  return {
-    async closeCall(id) {
-      const dispatch = isDispatchId(id);
-      const args = dispatch
-        ? ["orchestration", "worker-stop", "--dispatch", cleanDispatchId(id), "--json"]
-        : ["terminal", "close", "--terminal", id, "--json"];
-      const res = await exec(args);
-      const parsed = parseJsonSafe(res.stdout);
-      const combined = `${res.stderr ?? ""}\n${res.stdout ?? ""}\n${res.error?.message ?? ""}`.trim();
-      if (res.error?.code === "ENOENT") {
-        throw Object.assign(new Error(`orca CLI not found (${orcaBin}): ${res.error.message}`), {
-          code: "REFUSED_ORCA_UNAVAILABLE",
-        });
-      }
-      if (res.code === 0 && parsed?.ok !== false) {
-        return { closed: true, via: "orca", raw: parsed };
-      }
-      if (/dispatch_not_found|NOT_FOUND|no such|does not exist|already closed|already stopped/i.test(combined)) {
-        return { closed: true, alreadyGone: true, via: "orca" };
-      }
-      const code = extractOrcaErrorCode(parsed, combined, "ORCA_CLOSE_FAILED");
-      const msg = parsed?.error?.message ?? parsed?.message ?? (combined || `orca close exited ${res.code}`);
-      throw Object.assign(new Error(String(msg).slice(0, 300)), { code });
-    },
-    async isDispatchOpen(id) {
-      const cleanId = cleanDispatchId(id);
-      const res = await exec(["orchestration", "worker-show", "--dispatch", cleanId, "--json"]);
-      if (res.error?.code === "ENOENT") {
-        return true;
-      }
-      const parsed = parseJsonSafe(res.stdout);
-      const combined = `${res.stderr ?? ""}\n${res.stdout ?? ""}\n${res.error?.message ?? ""}`.trim();
-      if (res.code !== 0 || parsed?.ok === false) {
-        const errCode = String(parsed?.error?.code ?? parsed?.code ?? "");
-        if (DISPATCH_NOT_FOUND_RE.test(errCode) || DISPATCH_NOT_FOUND_RE.test(combined)) {
-          return false;
-        }
-        return true;
-      }
-      return parseOrcaDispatchOpen(parsed);
-    },
-    async listOpenIds() {
-      const res = await exec(["terminal", "list", "--json"]);
-      const parsed = parseJsonSafe(res.stdout);
-      const combined = `${res.stderr ?? ""}\n${res.stdout ?? ""}\n${res.error?.message ?? ""}`.trim();
-      if (res.error?.code === "ENOENT") {
-        throw Object.assign(new Error(`orca CLI not found (${orcaBin}): ${res.error.message}`), {
-          code: "REFUSED_ORCA_UNAVAILABLE",
-        });
-      }
-      if (res.code !== 0 || parsed?.ok === false) {
-        const code = extractOrcaErrorCode(parsed, combined, "ORCA_LIST_FAILED");
-        const msg = parsed?.error?.message ?? parsed?.message ?? (combined || `orca terminal list exited ${res.code}`);
-        throw Object.assign(new Error(String(msg).slice(0, 300)), { code });
-      }
-      return parseOrcaTerminalIds(parsed);
-    },
-    async isOpen(id) {
-      if (isDispatchId(id)) {
-        return this.isDispatchOpen(id);
-      }
-      const openIds = await this.listOpenIds();
-      return openIds.has(id);
-    },
-  };
-}
+const NON_RETRYABLE = /^(TERMINAL_FORBIDDEN|INVALID_ARGUMENT|POLICY_DENIED|REFUSED_\w+)$/;
 
 /**
  * Close `ids`. deps: { registry() -> object|null, closeCall(id, { removeMintedProject }) -> Promise<result>,
@@ -507,7 +336,7 @@ export function scopeProblem(opts, env, registry) {
   return null;
 }
 
-export async function main(argv, env = process.env, runtimeDeps = {}) {
+export async function main(argv, env = process.env) {
   let opts;
   try {
     opts = parseArgs(argv, env);
@@ -532,32 +361,34 @@ export async function main(argv, env = process.env, runtimeDeps = {}) {
   }
   let terminalOutcome = { results: [], code: 0 };
   if (opts.ids.length) {
-    const registry = runtimeDeps.registry ?? (() => readRegistry(opts.configDir));
-    const problem = scopeProblem(opts, env, registry());
+    const problem = scopeProblem(opts, env, readRegistry(opts.configDir));
     if (problem) {
       process.stderr.write(`${problem}\n`);
       return 2;
     }
-    const orca = createOrcaCloseTransport({
-      runOrca: runtimeDeps.runOrca ?? defaultRunOrca,
-      orcaBin: runtimeDeps.orcaBin ?? env.ORCA_CLI_BIN ?? "orca",
-      timeoutMs: runtimeDeps.timeoutMs ?? ORCA_TIMEOUT_MS,
-      env,
-    });
+    const mcp = new McpStdio();
+    try {
+      await mcp.start();
+    } catch (e) {
+      mcp.stop();
+      process.stderr.write(`cannot start the AntiFan MCP proxy: ${e.message}\n`);
+      return 2;
+    }
+    const registry = () => readRegistry(opts.configDir);
     const deps = {
       registry,
-      now: runtimeDeps.now ?? Date.now,
-      sleep: runtimeDeps.sleep ?? sleepMs,
-      closeCall: (id, extra) => orca.closeCall(id, extra),
-      // Orca CLI does not delete entries from leader-terminals.json: check dispatches via `orca orchestration worker-show`
-      // and terminal handles via `orca terminal list`, falling back to the registry only if `terminal list` fails.
+      now: Date.now,
+      sleep: sleepMs,
+      closeCall: (id, extra) => mcp.call("terminal.close", { sessionId: id, ...extra }),
+      // Two witnesses, both must say gone: terminal.list (an empty or out-of-scope list proves nothing) and the registry
+      // (the Manager forgets a closed terminal's worker record as soon as it is closed).
       isOpen: async (id) => {
         if (isDispatchId(id)) {
           return orca.isDispatchOpen(id);
         }
         try {
-          const openIds = await orca.listOpenIds();
-          return openIds.has(id);
+          const answer = await mcp.call("terminal.list", { includeBuffer: false });
+          listed = Array.isArray(answer?.sessions) && answer.sessions.some((r) => r && r.id === id);
         } catch {
           return Boolean(registry()?.workers?.[id]);
         }
@@ -585,7 +416,11 @@ export async function main(argv, env = process.env, runtimeDeps = {}) {
         }
       },
     };
-    terminalOutcome = await closeWorkers(opts.ids, deps, opts);
+    try {
+      terminalOutcome = await closeWorkers(opts.ids, deps, opts);
+    } finally {
+      mcp.stop();
+    }
   }
   const allResults = [...headlessResults, ...terminalOutcome.results];
   const closedResults = new Set(["closed", "already-gone", "stopped", "already-stopped", "process-exited"]);
