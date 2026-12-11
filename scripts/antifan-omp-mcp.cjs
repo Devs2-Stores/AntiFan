@@ -258,15 +258,22 @@ const definitions = [
   ['core.record_skill_version', 'Add skill ver', { skillId: { type: 'string' }, version: { type: 'string' }, failure: { type: 'string' }, fix: { type: 'string' }, production: { type: 'string' } }, ['skillId']],
   ['core.skill_genealogy', 'Skill history', { skillId: { type: 'string' } }, ['skillId']],
   // v4: Enriched Context Pack & Receipt
-  ['core.context_pack_v2', 'Context Pack v2', { task: { type: 'string' }, platform: { type: 'string' }, unitIds: { type: 'array', items: { type: 'string' } }, limit: { type: 'number' }, sessionId: { type: 'string' }, includeGlobal: { type: 'boolean' }, scope: { type: 'string' } }, ['task']],
-  ['core.receipt_v2', 'Receipt v2', { task: { type: 'string' }, packId: { type: 'string' }, recommendation: { type: 'string' }, abstained: { type: 'boolean' }, platform: { type: 'string' } }, ['task', 'recommendation']],
-  // Terminal PTY tools (terminal.*) are retired from AntiFan MCP; Orca owns terminals and workers.
-  ['anti.sheet.extract', 'Extract Sheet (fallback-only — ưu tiên dùng orca sheets/docs/drive trước)', { tabId: { type: 'string' }, row: { type: 'number' }, gid: { type: 'string' } }, [], [], 'tabId'],
-  ['anti.sheet.write_cell', 'Write cell (fallback-only — ưu tiên dùng orca sheets/docs/drive trước)', { tabId: { type: 'string' }, cell: { type: 'string' }, value: { type: ['string', 'number', 'boolean'] }, expectedPrevious: { type: ['string', 'number', 'boolean'] }, gid: { type: 'string' }, allowHeader: { type: 'boolean' }, confirmTimeoutMs: { type: 'number', minimum: 0, maximum: 90000 }, mode: { type: 'string', enum: ['replace', 'append'] } }, ['cell', 'value'], [], 'tabId'],
-  ['anti.sheet.write_range', 'Write range (fallback-only — ưu tiên dùng orca sheets/docs/drive trước)', { tabId: { type: 'string' }, cell: { type: 'string' }, values: { type: 'array', minItems: 1, maxItems: 100, items: { type: 'array', minItems: 1, items: { type: ['string', 'number', 'boolean'] } } }, expectedPrevious: { type: 'array', items: { type: 'array', items: { type: ['string', 'number', 'boolean'] } } }, gid: { type: 'string' }, allowHeader: { type: 'boolean' }, confirmTimeoutMs: { type: 'number', minimum: 0, maximum: 90000 }, mode: { type: 'string', enum: ['replace', 'append'] } }, ['cell', 'values'], [], 'tabId'],
-  ['anti.sheet.find_rows', 'Find rows (fallback-only — ưu tiên dùng orca sheets/docs/drive trước)', { tabId: { type: 'string' }, query: { type: 'string' }, column: { type: 'string' }, gid: { type: 'string' }, exact: { type: 'boolean' }, caseSensitive: { type: 'boolean' }, limit: { type: 'number', minimum: 1, maximum: 200 } }, ['query'], [], 'tabId'],
-  ['anti.inspect.layout', 'Inspect layout', { selector: { type: 'string' }, selectors: { type: 'array', items: { type: 'string' } }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
-  ['anti.inspect.font', 'Inspect fonts', { selector: { type: 'string' }, ref: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
+  ['core.context_pack_v2', 'Build enriched Context Pack (claims, rules, cases, pitfalls, workarounds, confidence).', { task: { type: 'string' }, platform: { type: 'string' }, unitIds: { type: 'array', items: { type: 'string' } }, limit: { type: 'number' }, sessionId: { type: 'string' }, includeGlobal: { type: 'boolean' }, scope: { type: 'string', description: 'Preferred project root' } }, ['task']],
+  ['core.receipt_v2', 'Issue enriched Decision Receipt.', { task: { type: 'string' }, packId: { type: 'string' }, recommendation: { type: 'string' }, abstained: { type: 'boolean' }, platform: { type: 'string' } }, ['task', 'recommendation']],
+  // Terminal PTY sessions: registered under their own names, so dispatch is
+  // unchanged and no routing row is needed.
+  ['terminal.write', 'Write child pane (or idle leader-wake [fleet]). Refused theme CLI: POLICY_DENIED REFUSED_THEME_*. Leader: key/keys/message/force/shell/deliveryWaitMs/waitIdleMs/purpose.', { sessionId: { type: 'string' }, input: { type: 'string', description: 'Text (\\n submits)' }, key: { type: 'string', enum: ['enter', 'esc', 'ctrl-c', 'tab', 'up', 'down', 'right', 'left'], description: 'Leader' }, keys: { type: 'array', items: { type: 'string', enum: ['enter', 'esc', 'ctrl-c', 'tab', 'up', 'down', 'right', 'left'] }, maxItems: 16, description: 'Leader; esc last' }, message: { type: 'string', description: 'Leader chat' }, force: { type: 'boolean', description: 'Leader' }, shell: { type: 'boolean', description: 'Leader' }, deliveryWaitMs: { type: 'number', description: '0..7000' }, waitIdleMs: { type: 'number', description: '0..30000' }, purpose: { type: 'string', enum: ['leader-wake'], description: 'Self-wake' } }, ['sessionId'], [{ required: ['input'] }, { required: ['key'] }, { required: ['keys'] }, { required: ['message'] }]],
+  ['terminal.resize', 'Resize a child terminal split pane.', { sessionId: { type: 'string' }, cols: { type: 'number' }, rows: { type: 'number' } }, ['sessionId', 'cols', 'rows']],
+  ['terminal.wait', 'Wait output-match/exit/silence/run-idle. Returns SESSION_SLEEPING, timedOut/lastSeq, or clamped:true at maxTimeoutMs.', { sessionId: { type: 'string' }, sessionIds: { type: 'array', items: { type: 'string' }, description: 'run-idle (<=16)' }, condition: { type: 'string', enum: ['output-match', 'exit', 'silence', 'run-idle'], description: 'Inferred if omitted' }, pattern: { type: 'string' }, sessionGeneration: { type: 'number' }, afterSeq: { type: 'number' }, silenceMs: { type: 'number' }, minRunSeq: { type: 'number' }, afterEventAt: { type: 'number', description: 'writtenAt' }, timeoutMs: { type: 'number', description: '<= maxTimeoutMs' } }, []],
+  ['terminal.list', 'List terminal panes (Leader: all + run state/hooksStale/daemonOutdated). includeBuffer:false omits tails.', { paged: { type: 'boolean' }, includeBuffer: { type: 'boolean', description: 'Default true' } }],
+  ['terminal.create', 'Create child pane (reuse:true reuses idle; queues when RAM<2GB).', { cwd: { type: 'string' }, name: { type: 'string', description: 'Leader' }, capsuleId: { type: 'string' }, parentId: { type: 'string' }, initialCols: { type: 'number' }, initialRows: { type: 'number' }, reuse: { type: 'boolean' }, workerKind: { type: 'string', enum: ['agy', 'omp', 'subagent', 'automation', 'shell'] }, queue: { type: 'boolean' } }],
+  ['terminal.close', 'Close child pane or cancel sq-* ticket (removeMintedProject removes scratch).', { sessionId: { type: 'string' }, isSplit: { type: 'boolean' }, removeMintedProject: { type: 'boolean', description: 'Leader' } }, ['sessionId']],
+  ['anti.sheet.extract', 'Extract Google Sheet row or header summary via authenticated GViz CSV.', { tabId: { type: 'string' }, row: { type: 'number' }, gid: { type: 'string' } }, [], [], 'tabId'],
+  ['anti.sheet.write_cell', 'Write one Google Sheet cell with Name Box selection and GViz read-back verification (status SAVED_UNCONFIRMED / FORMULA_EDITOR_CONFIRMED / SHEET_PROTECTED_RANGE).', { tabId: { type: 'string' }, cell: { type: 'string', description: 'A1 cell (e.g. "F12")' }, value: { type: ['string', 'number', 'boolean'] }, expectedPrevious: { type: ['string', 'number', 'boolean'] }, gid: { type: 'string' }, allowHeader: { type: 'boolean' }, confirmTimeoutMs: { type: 'number', minimum: 0, maximum: 90000, description: 'Default 45000, max 90000' }, mode: { type: 'string', enum: ['replace', 'append'] } }, ['cell', 'value'], [], 'tabId'],
+  ['anti.sheet.write_range', 'Write up to 100 Google Sheet cells row-by-row via write_cell pipeline (stops on first unconfirmed cell).', { tabId: { type: 'string' }, cell: { type: 'string', description: 'Top-left A1 cell' }, values: { type: 'array', minItems: 1, maxItems: 100, items: { type: 'array', minItems: 1, items: { type: ['string', 'number', 'boolean'] } } }, expectedPrevious: { type: 'array', items: { type: 'array', items: { type: ['string', 'number', 'boolean'] } } }, gid: { type: 'string' }, allowHeader: { type: 'boolean' }, confirmTimeoutMs: { type: 'number', minimum: 0, maximum: 90000 }, mode: { type: 'string', enum: ['replace', 'append'] } }, ['cell', 'values'], [], 'tabId'],
+  ['anti.sheet.find_rows', 'Find Google Sheet rows matching query via authenticated GViz CSV.', { tabId: { type: 'string' }, query: { type: 'string' }, column: { type: 'string', description: 'Column letter or row-1 header' }, gid: { type: 'string' }, exact: { type: 'boolean' }, caseSensitive: { type: 'boolean' }, limit: { type: 'number', minimum: 1, maximum: 200, description: 'Default 50, max 200' } }, ['query'], [], 'tabId'],
+  ['anti.inspect.layout', 'Inspect bounding boxes, flex/grid layout, and visibility for selectors.', { selector: { type: 'string' }, selectors: { type: 'array', items: { type: 'string' } }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
+  ['anti.inspect.font', 'Inspect rendered fonts, fallback chains, and Vietnamese glyph coverage via CDP.', { selector: { type: 'string' }, ref: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
   ['browser.set-device-preset', 'Emulate a named responsive device preset (viewport, DPR, mobile UA, and touch) on a tab instead of manual set_viewport calls.', { presetId: { type: 'string' }, tabId: { type: 'string' }, reload: { type: 'boolean' } }, ['presetId'], [], 'tabId'],
   ['browser.list-device-presets', 'List presets', {}],
   ['theme.transaction.begin', 'Begin theme tx', { context: { type: 'object', properties: { storeId: { type: 'string' }, storeDomain: { type: 'string' }, themeId: { type: 'string' }, workspaceRoot: { type: 'string' }, targetTabId: { type: 'string' }, platform: { type: 'string', enum: ['haravan', 'sapo', 'shopify'] } }, required: ['storeId', 'storeDomain', 'themeId', 'workspaceRoot', 'targetTabId', 'platform'] }, policy: { type: 'string', enum: ['HARD_FAIL_ROLLBACK', 'EXPLORATORY_HOLD', 'PERMISSIVE'] }, initialBrowserEpoch: { type: 'number' }, initialDocGen: { type: 'number' } }, ['context']],
@@ -1988,29 +1995,6 @@ function isTerminalToolName(name) {
   );
 }
 
-const RETIRED_TERMINAL_TOOL_MESSAGE =
-  'AntiFan MCP terminal.* tools have been retired because terminal sessions and workers are now managed by Orca. Use `orca terminal` or `orca orchestration` instead.';
-
-function createRetiredTerminalToolError(name) {
-  const raw = typeof name === 'string' ? name : String(name);
-  const capability = raw.startsWith('terminal_')
-    ? `terminal.${raw.slice('terminal_'.length)}`
-    : raw;
-  const details = {
-    capability,
-    retired: true,
-    replacement: ['orca terminal', 'orca orchestration'],
-  };
-  const err = new Error(JSON.stringify({
-    code: 'CAPABILITY_RETIRED',
-    message: `${capability}: ${RETIRED_TERMINAL_TOOL_MESSAGE}`,
-    details,
-  }));
-  err.code = 'CAPABILITY_RETIRED';
-  err.details = details;
-  return err;
-}
-
 function readDeclaredIdentityFromEnv(env = process.env) {
   const declaredProjectId = nonEmptyString(env?.ANTIFAN_PROJECT_ID);
   const declaredWorkspaceId = nonEmptyString(env?.ANTIFAN_WORKSPACE_ID);
@@ -2228,6 +2212,8 @@ const READ_SAFE_CAPABILITIES = Object.freeze({
   'core.practice_parity': true,
   'core.skill_genealogy': true,
   'core.context_pack_v2': true,
+  'terminal.wait': true,
+  'terminal.list': true,
   'anti.sheet.extract': true,
   'anti.sheet.find_rows': true,
   'anti.inspect.network': true,
@@ -4036,13 +4022,21 @@ async function probeCatalogueOnce() {
 // Parameter aliases: field names agents routinely guess for these tools (audited
 // INVALID_ARGUMENT refusals) map onto the advertised field, in order. Each row is
 // [from, to, kind, alsoAbsent]: the alias applies only when `to` and every field in
-// `alsoAbsent` carry no usable value, and `from` is of the declared kind ('string',
-// 'string[]', 'string|string[]', or 'boolean|string'). Anything else is left for the
+// `alsoAbsent` carry no usable value, and `from` is of the declared kind ('string'
+// or 'string[]'). `alsoAbsent` covers an exclusive argument group: terminal.write
+// takes exactly one of input | key | keys, so `{text, keys}` must not become a call
+// that types text AND sends keystrokes into the PTY. Anything else is left for the
 // capability to refuse, so an alias never turns a malformed call into an acting
 // one. Every applied alias is reported back as `aliasApplied`.
+const SESSION_ID_ALIASES = [['id', 'sessionId', 'string', []], ['terminal', 'sessionId', 'string', []], ['terminalId', 'sessionId', 'string', []], ['session', 'sessionId', 'string', []]];
 const FILE_TARGET_ALIASES = [['files', 'filePaths', 'string[]', []], ['paths', 'filePaths', 'string[]', []], ['ref', 'refOrSelector', 'string', []], ['selector', 'refOrSelector', 'string', []]];
 const FILE_UPLOAD_ALIASES = [['files', 'filePaths', 'string|string[]', []], ['paths', 'filePaths', 'string|string[]', []], ['ref', 'refOrSelector', 'string', []], ['selector', 'refOrSelector', 'string', []]];
+// submit is deliberately not aliased onto anything: it would change what is typed into the PTY.
 const PARAMETER_ALIASES = Object.freeze({
+  'terminal.write': [...SESSION_ID_ALIASES, ['text', 'input', 'string', ['key', 'keys', 'message']]],
+  'terminal.close': SESSION_ID_ALIASES,
+  'terminal.resize': SESSION_ID_ALIASES,
+  'terminal.wait': SESSION_ID_ALIASES.map(([from, to, kind]) => [from, to, kind, ['sessionIds']]),
   'anti.agent.file_upload': FILE_UPLOAD_ALIASES,
   'anti.agent.drop': FILE_TARGET_ALIASES,
   'anti.agent.set_control': ['checked', 'desired', 'expected', 'value', 'on'].map((from) => [from, 'state', 'boolean|string', []]),
@@ -4070,6 +4064,82 @@ function aliasSourceOfKind(value, kind) {
 // argument map onto the legal value. Anything else is passed through untouched, so an unknown
 // value still reaches the capability, which refuses it. Each applied change is reported in
 // aliasApplied as { from: 'field=value', to: 'field=value' }.
+const TERMINAL_KEY_SPELLINGS = Object.freeze({
+  enter: 'enter', return: 'enter', cr: 'enter',
+  esc: 'esc', escape: 'esc', tab: 'tab',
+  up: 'up', arrowup: 'up', 'arrow-up': 'up', arrow_up: 'up',
+  down: 'down', arrowdown: 'down', 'arrow-down': 'down', arrow_down: 'down',
+  left: 'left', arrowleft: 'left', 'arrow-left': 'left', arrow_left: 'left',
+  right: 'right', arrowright: 'right', 'arrow-right': 'right', arrow_right: 'right',
+  'ctrl-c': 'ctrl-c', 'ctrl+c': 'ctrl-c', ctrl_c: 'ctrl-c', '^c': 'ctrl-c',
+});
+const TERMINAL_EXTRA_SESSION_ALIASES = ['session_id', 'terminal_id', 'paneId', 'pane_id', 'pane'];
+const TERMINAL_EXTRA_INPUT_ALIASES = ['command', 'cmd', 'data'];
+function canonicalTerminalKey(value) {
+  return typeof value === 'string' ? TERMINAL_KEY_SPELLINGS[value.trim().toLowerCase()] : undefined;
+}
+function normalizeTerminalKeys(next, applied) {
+  if (!usableAliasValue(next.sessionId)) {
+    for (const from of TERMINAL_EXTRA_SESSION_ALIASES) {
+      if (typeof next[from] === 'string' && next[from].trim() !== '') {
+        next.sessionId = next[from].trim();
+        delete next[from];
+        applied.push({ from, to: 'sessionId' });
+        break;
+      }
+    }
+  } else if (typeof next.sessionId === 'string' && next.sessionId !== next.sessionId.trim()) {
+    const trimmed = next.sessionId.trim();
+    applied.push({ from: 'sessionId=' + next.sessionId, to: 'sessionId=' + trimmed });
+    next.sessionId = trimmed;
+  }
+  const hasAnyWriteForm =
+    usableAliasValue(next.input) ||
+    usableAliasValue(next.message) ||
+    usableAliasValue(next.key) ||
+    usableAliasValue(next.keys);
+  if (!hasAnyWriteForm) {
+    const presentExtra = TERMINAL_EXTRA_INPUT_ALIASES.filter((from) => typeof next[from] === 'string' && next[from].trim() !== '');
+    if (presentExtra.length === 1) {
+      const from = presentExtra[0];
+      next.input = next[from];
+      delete next[from];
+      applied.push({ from, to: 'input' });
+    }
+  }
+  if (typeof next.message === 'string' && /(?:\r\n|\r|\n)+$/.test(next.message)) {
+    const stripped = next.message.replace(/(?:\r\n|\r|\n)+$/, '');
+    if (stripped.trim() !== '') {
+      next.message = stripped;
+      applied.push({ from: 'message(trailing newline)', to: 'message' });
+    }
+  }
+  const exclusiveOfKey =
+    !usableAliasValue(next.input) &&
+    !usableAliasValue(next.message) &&
+    !usableAliasValue(next.text) &&
+    !TERMINAL_EXTRA_INPUT_ALIASES.some((from) => usableAliasValue(next[from]));
+  if (exclusiveOfKey && Array.isArray(next.key) && next.key.length > 0 && next.keys === undefined) {
+    next.keys = next.key;
+    delete next.key;
+    applied.push({ from: 'key', to: 'keys' });
+  } else if (exclusiveOfKey && typeof next.keys === 'string' && next.keys.trim() !== '' && next.key === undefined) {
+    next.keys = [next.keys];
+    applied.push({ from: 'keys(string)', to: 'keys(array)' });
+  }
+  const single = canonicalTerminalKey(next.key);
+  if (single && single !== next.key) {
+    applied.push({ from: 'key=' + next.key, to: 'key=' + single });
+    next.key = single;
+  }
+  if (Array.isArray(next.keys) && next.keys.length > 0 && next.keys.every((item) => canonicalTerminalKey(item))) {
+    const changed = next.keys.map((item, index) => [index, item, canonicalTerminalKey(item)]).filter(([, item, canon]) => item !== canon);
+    if (changed.length > 0) {
+      next.keys = next.keys.map((item) => canonicalTerminalKey(item));
+      for (const [index, item, canon] of changed) applied.push({ from: 'keys[' + index + ']=' + item, to: 'keys[' + index + ']=' + canon });
+    }
+  }
+}
 function valueSpellingNormalizer(field, spellings) {
   return (next, applied) => {
     const value = next[field];
@@ -4250,6 +4320,7 @@ function normalizeFallbackResultValue(next, applied) {
 }
 const VALUE_NORMALIZERS = (() => {
   const table = {
+    'terminal.write': [normalizeTerminalKeys],
     'anti.agent.file_upload': [normalizeFileUploadArgs],
     'anti.browser.navigate': [valueSpellingNormalizer('waitUntil', WAIT_UNTIL_SPELLINGS)],
     'browser.wait': [valueSpellingNormalizer('condition', WAIT_CONDITION_SPELLINGS), valueSpellingNormalizer('type', WAIT_CONDITION_SPELLINGS), normalizeWaitDuration],
@@ -4363,13 +4434,24 @@ function coreAcceptedFieldsNote(method, row, params) {
 }
 const CAPABILITY_ERROR_HINTS = Object.freeze({
   'anti.agent.file_upload': 'Hint: pass filePaths: string[] or a single path string (aliases: files, paths, filePath, path, file) and refOrSelector (aliases: ref, selector). Use forward slashes (E:/...) or doubled backslashes (E:\\\\...) on Windows.',
+  'terminal.write':
+    'Hint: pass sessionId (aliases: id, terminal, terminalId, session, session_id, terminal_id, paneId) and one of: ' +
+    'message for an OMP pane ({"sessionId":"<id>","message":"your instruction"}), ' +
+    'input ending in "\\r" for a shell ({"sessionId":"<id>","input":"echo ok\\r"}), ' +
+    'or keys for an ask dialog ({"sessionId":"<id>","keys":["down","enter"]}).',
   'anti.theme.await_cdn_sync': 'Hint: pass assetPath (e.g. "assets/theme.css", "theme.css", or a CDN asset URL); optional workspaceRoot/themeRoot/cwd inside the bound workspace; .liquid assets require expectContains or expectNotContains.',
 });
 async function invoke(rawMethod, params = {}, callerRequestId, meta) {
   const deprecated = resolveDeprecatedToolAlias(rawMethod);
   const method = resolveCanonicalToolName(rawMethod);
-  if (isTerminalToolName(method)) {
-    throw createRetiredTerminalToolError(method);
+  // terminal.write has no submit flag. Dropping it silently would type the text and send no
+  // Enter, so the call is refused before any alias or dispatch, naming the forms that do submit.
+  if (method === 'terminal.write' && params && typeof params === 'object' && Object.prototype.hasOwnProperty.call(params, 'submit')) {
+    throw new Error(JSON.stringify({
+      code: 'INVALID_ARGUMENT',
+      message: "terminal.write has no 'submit' argument, so nothing was written. To submit a line end input with \"\\r\"; a Leader may instead send message, or keys:[\"enter\"] as its own call.",
+      details: { capability: method, unsupported: ['submit'] },
+    }));
   }
   if (deprecated) {
     emitDeprecatedToolAliasWarning(rawMethod, deprecated);
@@ -4538,10 +4620,19 @@ async function invokeResolved(method, params = {}, callerRequestId, meta, rawDep
         .map((group) => (group && Array.isArray(group.required) ? group.required.join(' + ') : ''))
         .filter((form) => form.length > 0);
       const example = exampleCallFor(advertisedDef);
+      const blankFieldNote =
+        method === 'terminal.write'
+          ? (typeof params.input === 'string' && params.input.trim() === ''
+              ? 'Field "input" was empty or whitespace-only (to press bare Enter as a Leader, pass key: "enter"). '
+              : typeof params.message === 'string' && params.message.trim() === ''
+                ? 'Field "message" was empty or whitespace-only. '
+                : '')
+          : '';
       const hint = CAPABILITY_ERROR_HINTS[method] ? ` ${CAPABILITY_ERROR_HINTS[method]}` : '';
       throw new Error(JSON.stringify({
         code: 'INVALID_ARGUMENT',
         message: `Capability '${method}' requires one of: ${forms.join(' | ')}. ` +
+          blankFieldNote +
           'None of the advertised argument forms was fully supplied, so the call is refused rather than dispatched with an ambiguous payload.' +
           hint +
           (example ? ` Example: ${example}` : ''),
@@ -5043,6 +5134,7 @@ function isHeavyRpcName(name) {
     name.includes('cockpit_scan') ||
     name.includes('batch_matrix') ||
     name.includes('perf.lighthouse') ||
+    name === 'terminal.wait' ||
     name.includes('browser.navigate') ||
     name.includes('browser.reload') ||
     name.includes('browser.evaluate') ||
@@ -5576,6 +5668,10 @@ const PUBLISH_RELAXATIONS = (() => {
     },
   };
   const table = {
+    'terminal.write': {
+      key: openEnum('ctrl+c->ctrl-c, escape->esc, return->enter'),
+      keys: (spec) => ({ ...spec, items: { type: 'string' }, description: joinDescription(spec.description, 'Legal: ' + spec.items.enum.join(', ')) }),
+    },
     'anti.telemetry.record_fallback': {
       fallbackResult: openEnum(', '),
     },
@@ -5678,8 +5774,9 @@ function publishedTool([name, description, properties, required, forms], useSafe
 async function listTools(_request, _extra, targetServer) {
   const allowedCaps = resolveAllowedCapabilities();
   const forbiddenCaps = resolveForbiddenCapabilities();
+  const includeTerminalTools = hasAntiFanTerminalContext();
   const filteredDefs = definitions.filter(([name]) => {
-    if (isTerminalToolName(name)) return false;
+    if (!includeTerminalTools && isTerminalToolName(name)) return false;
     if (allowedCaps || forbiddenCaps) {
       return isCapabilityPermitted(name, allowedCaps, forbiddenCaps);
     }
@@ -5785,16 +5882,12 @@ async function callTool(request, extra) {
 
 async function runCallTool(request, extra, meta) {
   try {
-    const rawName = request.params.name;
-    const canonicalName = resolveCanonicalToolName(rawName);
-    if (isTerminalToolName(canonicalName)) {
-      throw createRetiredTerminalToolError(canonicalName);
-    }
     let bootstrap = getBootstrap();
     const callerRequestId = extra && (typeof extra.requestId === 'string' || typeof extra.requestId === 'number')
       ? String(extra.requestId)
       : undefined;
-    const data = await invoke(rawName, request.params.arguments || {}, callerRequestId, meta);
+    const canonicalName = resolveCanonicalToolName(request.params.name);
+    const data = await invoke(canonicalName, request.params.arguments || {}, callerRequestId, meta);
     if (!bootstrap || !bootstrap.secret) {
       bootstrap = getBootstrap();
     }
