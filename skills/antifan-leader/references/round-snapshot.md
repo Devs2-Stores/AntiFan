@@ -34,7 +34,7 @@ Backs up declared files before a `work` or `followup` dispatch so projects witho
 - `node_modules` and `.git` segments are always ignored (in glob walks, directory walks, and explicit literal paths); directory symlinks/junctions are not traversed.
 - Exceeding `--snapshot-max-mb` refuses with exit `4` (`next:` prints narrowing/override options), leaves no `snapshots/r<N>` directory, and appends no round to `job.json`.
 
-## Module API (`scripts/leader/round-snapshot.mjs`)
+## Module API (`E:/Work/apps/AntiFan/scripts/leader/round-snapshot.mjs`)
 
 - `DEFAULT_SNAPSHOT_MAX_MB` (`200`)
 - `IGNORED_DIRS` (`Set(["node_modules", ".git"])`)

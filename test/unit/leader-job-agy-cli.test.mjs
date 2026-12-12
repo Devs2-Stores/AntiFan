@@ -11,12 +11,16 @@ import { CLI, cleanup, cli, initJob, world, writeReport } from "./leader-job-cli
 
 after(cleanup);
 
-// The ids `agy models` lists and `agy -p` resolves without falling back to "Orchestrator (Neon)" (01/12/2026).
+// The ids `agy models` lists and `agy --model` resolves without falling back to "Orchestrator (Neon)" (13/12/2026).
 const GEMINI_MODELS = [
+  "gemini-4-hydrogen-low",
   "gemini-4-hydrogen-medium",
   "gemini-4-hydrogen-high",
+  "gemini-4-hydrogen-xhigh",
+  "gemini-4-carbon-low",
   "gemini-4-carbon-medium",
   "gemini-4-carbon-high",
+  "gemini-4-neon-low",
   "gemini-4-neon-medium",
   "gemini-4-neon-high",
   "gemini-4-neon-xhigh",
@@ -58,7 +62,7 @@ describe("leader-job --cli agy integration", () => {
     ]);
   });
 
-  test("dispatch --cli agy supports all four Gemini models and emits exact agy CLI invocation", () => {
+  test("dispatch --cli agy supports every Gemini model and emits exact agy CLI invocation", () => {
     for (const model of GEMINI_MODELS) {
       const w = world();
       const j = initJob(w);
@@ -86,7 +90,7 @@ describe("leader-job --cli agy integration", () => {
   test("dispatch --cli agy --tier maps to Gemini tiers without forcing Anthropic", () => {
     const expectedByTier = {
       mechanical: "gemini-4-hydrogen-medium",
-      standard: "gemini-4-carbon-high",
+      standard: "gemini-4-hydrogen-high",
       deep: "gemini-4-neon-high",
     };
     for (const [tier, expectedModel] of Object.entries(expectedByTier)) {

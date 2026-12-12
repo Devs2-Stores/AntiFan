@@ -47,7 +47,7 @@ describe("followup prefill", () => {
     assert.ok(text.includes("x".repeat(1400)));
   });
 
-  test("nothing to carry over: the prompt is exactly what it was before", () => {
+  test("nothing to carry over: no prefill block, the task text stays as written", () => {
     const w = world();
     const j = initJob(w);
     firstRound(w, j);
@@ -59,7 +59,8 @@ describe("followup prefill", () => {
     assert.equal(dispatch(w, j, "terminal-7", "followup").code, 0);
     const r = j.job().rounds[1];
     const text = fs.readFileSync(r.promptPath, "utf8");
-    assert.equal(text, `Việc của vòng 2. issue 1 host Taiz shop s.example.\n\nGhi report vào ${r.reportPath}\n`);
+    assert.ok(!text.includes("Điền sẵn"), "no prefill block");
+    assert.ok(text.includes(`Việc của vòng 2. issue 1 host Taiz shop s.example.\n\nGhi report vào ${r.reportPath}\n`), "the task text is kept as written");
   });
 
   test("a work round after a reported round gets no block", () => {

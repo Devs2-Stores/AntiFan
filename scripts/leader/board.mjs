@@ -9,8 +9,8 @@ import { inferSlug, readAgyProgressLog } from "./agy-liveness.mjs";
 import { headlessJobProgress, isHeadlessRound, judgeHeadlessRound } from "./headless-dispatch.mjs";
 import { reportHeadOf } from "./report-head.mjs";
 import { formatGateSummary, pendingGatesOf } from "./job-gates.mjs";
+import { scanLeaderJobs } from "./job-ready.mjs";
 
-const JOB_SCHEMA = "leader-job/1";
 const HOUR_MS = 3600 * 1000;
 const MAX_LINES = 40;
 
@@ -124,16 +124,9 @@ function rankOf(row) {
  * carries `leader`, its Leader terminal id (null when the job has none). Rows are sorted as for one Leader: needs-user first.
  * @returns {{at:number, rows:object[], needsMe:string[], text:string}}
  */
-export function buildBoard({ jobsRoot, runsDir, leader, now = Date.now(), staleHours = 24, includeClosed = false } = {}) {
-  let names = [];
-  try {
-    names = fs.readdirSync(jobsRoot).sort();
-  } catch {}
+export function buildBoard({ jobsRoot, runsDir, leader, now = Date.now(), staleHours = 24, includeClosed = false, entries = scanLeaderJobs({ jobsRoot, leader }) } = {}) {
   const rows = [];
-  for (const name of names) {
-    const job = readJson(path.join(jobsRoot, name, "job.json"));
-    if (!job || job.schema !== JOB_SCHEMA || !Array.isArray(job.rounds)) continue;
-    if (leader && job.leader?.terminal !== leader) continue;
+  for (const { dir, job } of entries) {
     const state = typeof job.state === "string" ? job.state : "open";
     if (state === "closed" && !includeClosed) continue;
     const last = job.rounds.at(-1);
@@ -163,7 +156,7 @@ export function buildBoard({ jobsRoot, runsDir, leader, now = Date.now(), staleH
     }
     const deadRound = [...job.rounds].reverse().find((r) => r.deadAt || r.deadWhy);
     const deadWhy = headlessDeadWhy ?? deadRound?.deadWhy ?? null;
-    const progress = jobProgress(job, runsDir, now, path.join(jobsRoot, name));
+    const progress = jobProgress(job, runsDir, now, dir);
     const pendingGates = state === "closed" ? [] : pendingGatesOf(job);
     const baseBlocking =
       (finishedUnseen && lastHeadless
@@ -178,7 +171,7 @@ export function buildBoard({ jobsRoot, runsDir, leader, now = Date.now(), staleH
     const blocking = pendingGates.length ? `${formatGateSummary(pendingGates)} | ${baseBlocking}` : baseBlocking;
     const needsMe = ["needs_input", "worker_dead", "verified", "user-approved"].includes(state) || finishedUnseen || Boolean(headlessDeadWhy) || stale || (state !== "closed" && progress.reportStatus === "NEEDS_INPUT") || pendingGates.length > 0;
     rows.push({
-      job: job.job ?? name,
+      job: job.job ?? path.basename(dir),
       ...(leader ? {} : { leader: typeof job.leader?.terminal === "string" ? job.leader.terminal : null }),
       state,
       ageHours,

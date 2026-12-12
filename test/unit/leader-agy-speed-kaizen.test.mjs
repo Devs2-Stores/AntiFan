@@ -123,9 +123,9 @@ describe("ensureAgyTrustedWorkspace & dispatch --cli agy", () => {
 });
 
 describe("Agy tier mapping and catalog", () => {
-  test("maps mechanical/standard/deep to fast/balanced/deep included models and preserves explicit orchestrator model", () => {
+  test("maps mechanical/standard/deep to the fast hydrogen and deep neon families and preserves explicit orchestrator model", () => {
     assert.equal(AGY_DEFAULT_CATALOG.tiers.mechanical.model, "gemini-4-hydrogen-medium");
-    assert.equal(AGY_DEFAULT_CATALOG.tiers.standard.model, "gemini-4-carbon-high");
+    assert.equal(AGY_DEFAULT_CATALOG.tiers.standard.model, "gemini-4-hydrogen-high");
     assert.equal(AGY_DEFAULT_CATALOG.tiers.deep.model, "gemini-4-neon-high");
     assert.equal(resolveAgyChoice({ kind: "work", model: "gemini-pro-orchestrator-neon" }).choice.cost, "included");
   });

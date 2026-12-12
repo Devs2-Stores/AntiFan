@@ -4,8 +4,8 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { scanLeaderJobs } from "./job-ready.mjs";
 
-const JOB_SCHEMA = "leader-job/1";
 const QUESTIONS_DIR = "questions";
 const QUESTION_FILE_RE = /^q-(\d+)\.json$/;
 const MAX_BOARD_LINES = 40;
@@ -224,7 +224,7 @@ export function formatQuestionEvent(job, jobDir, pendingQs, cliDir) {
 }
 
 /** Wait for a run-file/job change or a new `<job>/questions/q-<n>.json` file, whichever comes first. */
-export function nextWaitWake(jobDir, runsDir, { fallbackMs = 2_000, names = null, agyOnly = false } = {}) {
+export function nextWaitWake(jobDir, runsDir, { fallbackMs = 2_000, names = null, agyOnly = false, reports = null, signal } = {}) {
   return new Promise((resolve) => {
     const watchers = [];
     let coalesce = null;
@@ -236,6 +236,7 @@ export function nextWaitWake(jobDir, runsDir, { fallbackMs = 2_000, names = null
       done = true;
       clearTimeout(tick);
       clearTimeout(coalesce);
+      signal?.removeEventListener("abort", finish);
       for (const w of watchers) {
         try {
           w.close();
@@ -245,8 +246,8 @@ export function nextWaitWake(jobDir, runsDir, { fallbackMs = 2_000, names = null
     };
 
     const schedule = () => {
-      if (done) return;
-      clearTimeout(coalesce);
+      // A busy output stream must not keep postponing an already pending wake.
+      if (done || coalesce) return;
       coalesce = setTimeout(finish, COALESCE_MS);
     };
 
@@ -261,6 +262,8 @@ export function nextWaitWake(jobDir, runsDir, { fallbackMs = 2_000, names = null
       } catch {}
     };
 
+    if (signal?.aborted) return finish();
+    signal?.addEventListener("abort", finish, { once: true });
     tick = setTimeout(finish, fallbackMs);
 
     if (agyOnly) {
@@ -270,33 +273,14 @@ export function nextWaitWake(jobDir, runsDir, { fallbackMs = 2_000, names = null
       }
     } else {
       watchDir(runsDir, names ? (f) => names.has(f) : null);
+      watchDir(jobDir, (f) => f === QUESTIONS_DIR || reports?.has(f));
     }
 
     const qDir = questionsDirOf(jobDir);
     if (fs.existsSync(qDir)) {
       watchDir(qDir, (f) => QUESTION_FILE_RE.test(f));
-    } else if (!agyOnly) {
-      watchDir(jobDir, (f) => f === QUESTIONS_DIR);
     }
   });
-}
-
-function readJobsMap(jobsRoot, { leader = null, includeClosed = false } = {}) {
-  const jobs = [];
-  let names = [];
-  try {
-    names = fs.readdirSync(jobsRoot).sort();
-  } catch {}
-  for (const name of names) {
-    const dir = path.join(jobsRoot, name);
-    const job = readJsonSafe(path.join(dir, "job.json"));
-    if (!job || job.schema !== JOB_SCHEMA || !Array.isArray(job.rounds)) continue;
-    if (leader && job.leader?.terminal !== leader) continue;
-    const state = typeof job.state === "string" ? job.state : "open";
-    if (state === "closed" && !includeClosed) continue;
-    jobs.push({ dir, job });
-  }
-  return jobs;
 }
 
 function formatBoardRowLine(r) {
@@ -314,15 +298,15 @@ function formatBoardRowLine(r) {
  * Enrich `buildBoard()` output with unanswered mid-round questions (read-only), placing waiting questions
  * at the top of both `rows` and `text` while keeping `text` <= 40 lines.
  */
-export function applyQuestionsToBoard(board, { jobsRoot, leader = null, includeClosed = false } = {}) {
-  const jobs = readJobsMap(jobsRoot, { leader, includeClosed });
-  const pendingByJob = new Map();
-  for (const { dir, job } of jobs) {
-    const qs = listPendingQuestions(dir, { job: job.job ?? path.basename(dir), jobDir: dir });
-    if (qs.length) pendingByJob.set(job.job ?? path.basename(dir), qs);
-  }
-  const allQuestions = collectPendingQuestions(jobs);
+export function applyQuestionsToBoard(board, { jobsRoot, leader = null, includeClosed = false, entries = scanLeaderJobs({ jobsRoot, leader }) } = {}) {
+  const allQuestions = collectPendingQuestions(includeClosed ? entries : entries.filter(({ job }) => job.state !== "closed"));
   if (!allQuestions.length) return { ...board, questions: [] };
+  const pendingByJob = new Map();
+  for (const q of allQuestions) {
+    const pending = pendingByJob.get(q.job);
+    if (pending) pending.push(q);
+    else pendingByJob.set(q.job, [q]);
+  }
 
   const enrichedRows = board.rows.map((row) => {
     const qs = pendingByJob.get(row.job);

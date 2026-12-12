@@ -3,7 +3,7 @@
 Loaded before a repo is deleted or moved, before a worker deploys, and when a deploy is rolled back. Every destructive step below needs the owner approval first.
 
 ## Git worktree deletion safety
-- NEVER delete a repo containing `.git/worktrees/` admin dirs before detaching/copying production worktree sources to permanent locations. Worktree `.git` files point INTO the parent repo's `.git/worktrees/<name>`.
+- Keep the parent repository until every production worktree is detached or copied to permanent storage and deletion has explicit approval. Each linked worktree's `.git` file points to the parent repo's `.git/worktrees/<name>`; deleting it breaks the checkout.
 - Order: (1) verify production source on disk + wrangler works, (2) copy the working tree to a permanent dir, (3) `git init` + commit as a standalone repo, (4) `wrangler deployments status` to verify, (5) `git bundle create --all` to 2 locations + `git bundle verify`, (6) junction scan `dir /AL /S` before `rm -rf`, (7) only then delete.
 - `git bundle` only preserves committed refs; `git bundle verify` can pass on a truncated bundle, also `git clone` test if critical. Bundles are stored in 2 places (scratch + project-local `.archive-*`).
 - Junction guard: `rm -rf` on a junction deletes the shared `node_modules` (04/11 lesson); remove junctions with `cmd /c rmdir` (no `/s`) or use `robocopy /MIR`.

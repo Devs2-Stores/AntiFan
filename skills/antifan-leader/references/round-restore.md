@@ -5,7 +5,7 @@
 ## Command
 
 ```text
-node scripts/leader/leader-job.mjs restore --job DIR --round N [--dry-run] [--file PATH]...
+node E:/Work/apps/AntiFan/scripts/leader/leader-job.mjs restore --job DIR --round N [--dry-run] [--file PATH]...
 ```
 
 - `--job DIR`: job directory (or slug under `LEADER_JOBS_ROOT`) containing `job.json`.

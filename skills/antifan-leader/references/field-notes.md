@@ -1,6 +1,6 @@
 # Field notes (dated, not loaded by default)
 
-> **Terminal & worker:** app AntiFan sở hữu terminal: tạo pane worker bằng `terminal.create`, ghi prompt/followup bằng `LJ dispatch --job <dir> --worker <terminalId>` (hoặc `LJ send`), đọc trạng thái bằng `worker-status.mjs`, đóng đúng pane của Leader bằng `node scripts/leader/close-worker.mjs <terminalId>`.
+> **Terminal & worker:** app AntiFan sở hữu terminal: tạo pane worker bằng `terminal.create`, ghi prompt/followup bằng `LJ dispatch --job <dir> --worker <terminalId>` (hoặc `LJ send`), đọc trạng thái bằng `worker-status.mjs`, đóng đúng pane của Leader bằng `node E:/Work/apps/AntiFan/scripts/leader/close-worker.mjs <terminalId>`.
 
 Incident logs behind the rules. Nothing here is required reading.
 

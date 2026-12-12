@@ -242,8 +242,9 @@ describe("LJ ready", () => {
     assert.equal(row.hasDeps, true);
     assert.equal(row.deps.length, 4);
     assert.ok(row.deps.every((d) => d.done === true));
-    assert.match(row.dispatch, /dispatch --job .* --worker <TERMINAL> --tier mechanical\|standard\|deep/);
-    assert.ok(row.dispatch.includes(`--cwd ${themeCwd.replace(/\\/g, "/")}`), "includes --cwd when job.cwd is set");
+    assert.match(row.dispatch, /leader-job\.mjs assess --job \S+/);
+    assert.ok(row.dispatch.includes(`--job ${row.jobDir} `), "names this job");
+    assert.doesNotMatch(row.dispatch, /--model|--cwd/, "assess picks the model per job; dispatch reuses the stored cwd");
 
     const foreignRun = cli(w, ["ready", "--leader", "terminal-2"]);
     assert.equal(foreignRun.code, 0, foreignRun.stderr);
@@ -319,7 +320,7 @@ describe("needs-me ready and blocked-by-deps groups", () => {
     const readyRow = r.last.rows.find((x) => x.job === readyName);
     assert.equal(readyRow.depGroup, "ready");
     assert.equal(readyRow.needsMe, true);
-    assert.match(readyRow.dispatch, /dispatch --job /);
+    assert.match(readyRow.dispatch, /assess --job /);
     assert.ok(r.last.needsMe.includes(readyName));
 
     const blockedRow = r.last.rows.find((x) => x.job === blockedName);
@@ -387,7 +388,7 @@ describe("LJ wait-any unblocked event", () => {
     assert.equal(res.last.cmd, "wait-any");
     assert.equal(res.last.event, "unblocked");
     assert.equal(res.last.job, path.basename(child.dir));
-    assert.match(res.last.dispatch, /dispatch --job /);
+    assert.match(res.last.dispatch, /assess --job /);
     assert.equal(res.last.jobs.length, 1);
   });
 

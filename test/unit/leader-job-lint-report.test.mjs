@@ -5,7 +5,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { after, describe, test } from "node:test";
 
-import { cleanup, cli, dispatch, initJob, reportText, world } from "./leader-job-cli-helpers.mjs";
+import { cleanup, cli, dispatch, initJob, reportText, world, writeReport, writeRun } from "./leader-job-cli-helpers.mjs";
 
 after(cleanup);
 
@@ -122,5 +122,78 @@ describe("lint-report", () => {
     assert.equal(cli(w, ["lint-report", "--file", review, "--kind", "review"]).code, 0);
     assert.equal(cli(w, ["lint-report", "--file", path.join(w.root, "missing.md")]).code, 2);
     assert.equal(cli(w, ["lint-report", "--file", plain, "--kind", "nope"]).code, 2);
+  });
+});
+
+describe("wait with report validation", () => {
+  function finished(w, slug, terminal, patch = {}) {
+    const j = initJob(w, slug);
+    writeRun(w, terminal, { state: "idle" });
+    const result = dispatch(w, j, terminal);
+    assert.equal(result.code, 0, result.stderr);
+    writeReport(j, 1, patch);
+    writeRun(w, terminal, { ompSessionId: slug, state: "idle", runSeq: 1, lastEventAt: Date.now() + 5000 });
+    return j;
+  }
+
+  test("validates a settled round, never verifies it, and cannot reopen a verified job", () => {
+    const w = world();
+    const j = finished(w, "ready", "terminal-7");
+    const args = ["wait", "--job", j.dir, "--validate", "--timeout-min", "0.02"];
+    const r = cli(w, args);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.last.cmd, "validate-report");
+    assert.equal(r.last.valid, true);
+    assert.equal(j.job().state, "reported");
+    assert.equal(cli(w, ["record", "--job", j.dir, "--round", "1", "--kind", "dashboard", "--status", "PASS"]).code, 0);
+    assert.equal(cli(w, args).code, 0);
+    assert.equal(j.job().state, "verified");
+  });
+
+  test("wait --validate returns the worker's question, not a reported success", () => {
+    const w = world();
+    const j = finished(w, "question", "terminal-7", {
+      status: "NEEDS_INPUT", needsInput: { question: "Which branch?", options: ["main", "staging"] },
+    });
+    const r = cli(w, ["wait", "--job", j.dir, "--validate", "--timeout-min", "0.02"]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.last.status, "NEEDS_INPUT");
+    assert.equal(j.job().state, "needs_input");
+  });
+
+  test("wait-any validates only its winner and surfaces a second simultaneous finish", () => {
+    const w = world();
+    const jobs = [finished(w, "first", "terminal-7"), finished(w, "other", "terminal-8")];
+    const r = cli(w, ["wait-any", "--validate", "--timeout-min", "0.02"]);
+    assert.equal(r.code, 0, r.stderr);
+    const winner = jobs.find((j) => j.job().job === r.last.job);
+    const other = jobs.find((j) => j !== winner);
+    assert.equal(winner.job().state, "reported");
+    assert.deepEqual(r.last.alsoReady, [other.job().job]);
+    assert.equal(other.job().rounds[0].report, null);
+    assert.equal(cli(w, ["wait", "--job", other.dir, "--validate"]).code, 0);
+    assert.equal(other.job().state, "reported");
+  });
+
+  test("a malformed handoff fails in the same wait-any and does not advance the job", () => {
+    const w = world();
+    const j = finished(w, "bad", "terminal-7", { pushed: [false] });
+    const r = cli(w, ["wait-any", "--validate", "--timeout-min", "0.02"]);
+    assert.equal(r.code, 1, r.stderr);
+    assert.equal(r.last.exit, 1);
+    assert.match(j.job().rounds[0].report.errors.join(" "), /pushed/);
+    assert.equal(j.job().state, "settled");
+  });
+
+  test("an unanswered question is delivered without validating a report in progress", () => {
+    const w = world();
+    const j = finished(w, "asking", "terminal-7");
+    writeRun(w, "terminal-7", { runSeq: 1, pid: process.pid, state: "running", lastEventAt: Date.now() });
+    fs.mkdirSync(path.join(j.dir, "questions"), { recursive: true });
+    fs.writeFileSync(path.join(j.dir, "questions", "q-1.json"), JSON.stringify({ id: "q-1", text: "Which branch?" }));
+    const r = cli(w, ["wait-any", "--validate", "--timeout-min", "0.02"]);
+    assert.equal(r.code, 10, r.stderr);
+    assert.equal(r.last.firstEvent, "question");
+    assert.equal(j.job().rounds[0].report, null);
   });
 });

@@ -1,5 +1,5 @@
 // leader-p0-close-guard.test.mjs - unit & CLI tests for Leader P0/P1 features:
-//   Req 0: default worker = agy (tier deep), auto fallback to omp, --cli omp requires --reason
+//   Req 0: default worker = agy (model picked per round: --tier/--model or refused), auto fallback to omp, --cli omp requires --reason
 //   Req 1: 3-valued liveness (live|exited|unverifiable) + state + next from agy hook activity
 //   Req 2: escalation (stopped-without-report) after Stop/PostInvocation > N min without valid report
 //   Req 3: close-worker and leader-job close guard (active working/waiting_tool or worktree edited <= 5 min)
@@ -22,6 +22,7 @@ import { readInboxBatch } from "../../scripts/leader/leader-wake.mjs";
 import { checkWorkerCloseGuard } from "../../scripts/leader/worker-protocol.mjs";
 import { status } from "../../scripts/leader/worker-status.mjs";
 import { CLI, cleanup, initJob, world, writeReport, writeRun } from "./leader-job-cli-helpers.mjs";
+import { tierArgs } from "./leader-tier-args.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const CLOSE_WORKER = path.join(REPO, "scripts", "leader", "close-worker.mjs");
@@ -32,8 +33,9 @@ after(() => {
   fs.rmSync(TEMP, { recursive: true, force: true });
 });
 
-function raw(w, args, envExtra = {}) {
-  const r = spawnSync(process.execPath, [CLI, ...args], {
+/** The CLI; a work/followup dispatch naming no --tier/--model gets --tier standard unless `exact` (see leader-tier-args.mjs). */
+function raw(w, args, envExtra = {}, { exact = false } = {}) {
+  const r = spawnSync(process.execPath, [CLI, ...(exact ? args : tierArgs(args))], {
     encoding: "utf8",
     env: { ...w.env, ...envExtra },
   });
@@ -94,16 +96,21 @@ function writeRegistry(configDir, workers, leaders = ["terminal-1"]) {
   );
 }
 
-describe("Req 0: default worker = agy (tier deep), OMP fallback and --cli omp --reason", () => {
-  test("dispatch without --cli defaults to agy + tier deep (gemini-4-neon-high) and injects worker note/done instructions", () => {
+describe("Req 0: default worker = agy (model picked per round), OMP fallback and --cli omp --reason", () => {
+  test("dispatch without --cli runs agy, refuses a work round that names no model choice, and injects worker note/done instructions", () => {
     const w = world();
     const fakeBin = makeFakeAgyBin(path.join(w.root, "bin"));
     const j = initAdhoc(w, "def-agy");
-    const d = raw(w, ["dispatch", "--job", j.dir, "--worker", "terminal-a1"], { LEADER_AGY_BIN: fakeBin });
+    const bare = raw(w, ["dispatch", "--job", j.dir, "--worker", "terminal-a1"], { LEADER_AGY_BIN: fakeBin }, { exact: true });
+    assert.equal(bare.code, EXIT.USAGE, bare.stderr);
+    assert.match(bare.stderr, /pick the Agy worker's model for this round/);
+    assert.match(bare.stderr, /leader-job\.mjs assess --job /, "the refusal names the assess command");
+    assert.equal(j.job().rounds.length, 0);
+    const d = raw(w, ["dispatch", "--job", j.dir, "--worker", "terminal-a1", "--tier", "deep"], { LEADER_AGY_BIN: fakeBin }, { exact: true });
     assert.equal(d.code, 0, d.stderr);
     assert.equal(d.last.cli, "agy");
     assert.equal(d.last.tier, "deep");
-    assert.equal(d.last.tierSource, "agy-default");
+    assert.equal(d.last.tierSource, "flag");
     assert.equal(d.last.model, "gemini-4-neon-high");
     assert.equal(d.last.cliFallback, undefined);
     const promptText = fs.readFileSync(d.last.promptPath, "utf8");
@@ -405,7 +412,18 @@ describe("Req 4: worker note & worker done protocol", () => {
         notChecked: [],
       }, null, 2)}\n\`\`\`\n`,
     );
-    const okDone = raw(w, ["worker", "done", "--job", j.dir, "--round", "1", "--outcome", "succeeded", "--report", goodReport, "--inbox-file", inboxFile]);
+    const notify = (file, outcome = "succeeded") => raw(w, [
+      "worker", "done", "--job", j.dir, "--round", "1", "--outcome", outcome, "--report", file, "--inbox-file", inboxFile,
+    ]);
+    fs.copyFileSync(goodReport, badReport);
+    assert.equal(notify(badReport).code, EXIT.CHECK_FAILED, "a valid draft outside reportPath must not wake the Leader");
+    assert.equal(notify(goodReport, "failed").code, EXIT.CHECK_FAILED, "DONE is not a failed round");
+    const old = new Date(j.job().rounds[0].dispatchedAt - 10_000);
+    fs.utimesSync(goodReport, old, old);
+    assert.equal(notify(goodReport).code, EXIT.CHECK_FAILED, "a stale report is not a new handoff");
+    assert.equal(fs.existsSync(inboxFile), false);
+    fs.utimesSync(goodReport, new Date(), new Date());
+    const okDone = notify(goodReport);
     assert.equal(okDone.code, 0, okDone.stderr);
     assert.equal(okDone.last.outcome, "succeeded");
     assert.equal(okDone.last.wake, true);

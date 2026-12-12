@@ -1,6 +1,6 @@
 # Job Dependencies — Read & Wake (`ready`, `needs-me`, `wait-any`)
 
-Read-only dependency tracking in `scripts/leader/job-ready.mjs` and `leader-job.mjs`.
+Read-only dependency tracking in `E:/Work/apps/AntiFan/scripts/leader/job-ready.mjs` and `leader-job.mjs`.
 
 ## Data Contract
 
@@ -16,8 +16,8 @@ Read-only dependency tracking in `scripts/leader/job-ready.mjs` and `leader-job.
 Lists `open` jobs of the Leader whose `deps` are all done (or that have no `deps`), sorted with newly unblocked (`unblocked: true`) jobs first, and emits a suggested `dispatch` command for each (preserving `--cwd` when `job.cwd` is set). Also reports `blocked` jobs and their `pendingDeps`.
 
 ```sh
-node scripts/leader/leader-job.mjs ready
-node scripts/leader/leader-job.mjs ready --leader terminal-1
+node E:/Work/apps/AntiFan/scripts/leader/leader-job.mjs ready
+node E:/Work/apps/AntiFan/scripts/leader/leader-job.mjs ready --leader terminal-1
 ```
 
 ## `LJ needs-me` Groups

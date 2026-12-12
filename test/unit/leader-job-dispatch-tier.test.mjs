@@ -275,7 +275,8 @@ describe("the model catalog", () => {
   test("--help documents the choice flags and the models command", () => {
     const r = raw(world(), ["--help"]);
     assert.equal(r.code, 0);
-    assert.match(r.stdout, /\[--tier mechanical\|standard\|deep\] \[--model ID\] \[--effort LEVEL\] \[--reason "<why>"\]/);
-    assert.match(r.stdout, /^ {2}models {3}The worker model catalog in force/m);
+    assert.match(r.stdout, /\[--tier mechanical\|standard\|deep\] \[--model ID\] \[--effort LEVEL\] \[--brief fast\|standard\|deep\|none\] \[--reason "<why>"\]/);
+    assert.match(r.stdout, /^ {2}models \[--cli omp\|agy\] {3}The worker model catalog in force/m);
+    assert.match(r.stdout, /^ {2}assess --job DIR /m);
   });
 });

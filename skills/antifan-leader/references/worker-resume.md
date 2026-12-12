@@ -4,12 +4,14 @@ Use `--resume` on `LJ dispatch --kind followup` when the previous worker pane is
 
 ## Command syntax
 
-OMP worker (default `--cli omp`):
+`LJ assess --job <DIR> --kind followup --worker <OLD_TERMINAL> --prompt <FOLLOWUP_PROMPT>` prints this command, `--resume` included, when the old pane is closed or the round needs another model or effort; run what it prints with the new terminal id. The shapes:
+
+Explicit OMP route (previous session must be OMP):
 
 ```text
 node E:/Work/apps/AntiFan/scripts/leader/leader-job.mjs dispatch \
   --job <DIR> --worker <NEW_TERMINAL> --prompt <FOLLOWUP_PROMPT> \
-  --kind followup --resume --tier standard
+  --kind followup --resume --cli omp --tier <TIER> --reason "<why omp>"
 ```
 
 Agy worker (`--cli agy`):
@@ -17,7 +19,7 @@ Agy worker (`--cli agy`):
 ```text
 node E:/Work/apps/AntiFan/scripts/leader/leader-job.mjs dispatch \
   --job <DIR> --worker <NEW_TERMINAL> --prompt <FOLLOWUP_PROMPT> \
-  --kind followup --cli agy --resume --tier standard
+  --kind followup --cli agy --resume --tier <TIER> --model <MODEL> --brief <BRIEF>
 ```
 
 ## What dispatch produces
@@ -27,7 +29,7 @@ node E:/Work/apps/AntiFan/scripts/leader/leader-job.mjs dispatch \
   `omp --resume "<transcriptPath>" --model <id> --thinking <effort> "@<promptPath>"\r`
   The transcript path is quoted so directories with spaces work in PowerShell 5.1.
 - For Agy: resolves the saved conversation ID in `AGY_DATA_DIR` (default `~/.gemini/antigravity-cli`, matching `brain/<id>/.system_generated/logs/transcript.jsonl` + `conversations/<id>.db`, or `resumedFrom.session` on a chained resume) and writes `launch-r<N>.ps1` with:
-  `& agy --resume '<id>' --model '<id>' --dangerously-skip-permissions -i '<agyPrompt>'`
+  `& agy --resume '<id>' --model '<MODEL>' --dangerously-skip-permissions -i '<agyPrompt>'` (the model the dispatch named)
 - Records `round.resumedFrom: { round, session }` in `job.json` and emits `resumedFrom` and `resumeTranscript` in the dispatch JSON output.
 - Still appends `followupPrefill` (`notChecked` / WARN notes from the prior round) and skips the fresh-round guard-value check (the resumed session already holds round 1's guard block).
 

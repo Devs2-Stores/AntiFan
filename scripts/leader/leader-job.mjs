@@ -80,8 +80,8 @@ function loadProbeOptions() {
   return {};
 }
 import { crossCheckRound } from "./evidence-xcheck.mjs";
-import { blockWarning, defaultAuthDb, defaultConfigFile, isIdeSuffixRoute, providerBlock, resolveWorkerModel } from "./worker-model.mjs";
-import { AGY_DEFAULT_CATALOG, catalogEntry, catalogFile, DEFAULT_AGY_TIER, DEFAULT_WORKER_CLI, EFFORT_LEVELS, escalateTier, failSuggestion, loadCatalog, paneChoice, resolveAgyChoice, resolveChoice, TIER_ORDER, WORKER_CLIS } from "./worker-catalog.mjs";
+import { blockWarning, defaultAuthDb, defaultConfigFile, isIdeSuffixRoute, providerBlock, resolveWorkerModel, stripThinkingLevel } from "./worker-model.mjs";
+import { AGY_DEFAULT_CATALOG, agyEffortsOf, agyFailSuggestion, agyFamilyOf, agyPaneChoice, catalogEntry, catalogFile, DEFAULT_WORKER_CLI, EFFORT_LEVELS, escalateTier, failSuggestion, loadCatalog, paneChoice, resolveAgyChoice, resolveChoice, tierForAgyModel, TIER_ORDER, WORKER_CLIS } from "./worker-catalog.mjs";
 import { evidenceRecord, evidenceRefusals, loadEvidence, ownerQuoteProblem, scanCliApprovals } from "./qa-gates.mjs";
 import { createGate, formatGateSummary, gateBlockCheck, gateResolveHint, gatesOf, listGatesForJobs, pendingGatesOf, resolveGate } from "./job-gates.mjs";
 import { index as shopFolderIndex } from "./shop-folder-index.mjs";
@@ -91,7 +91,7 @@ import { applyDepsUpdate, blockingSummary, depChain, depState, formatDepsNextHin
 import { parseSnapshotMaxMb, splitFilePatterns, takeSnapshot } from "./round-snapshot.mjs";
 import { BroadcastError, checkSendScope, inspectWorkerForBroadcast, runBroadcast, runBroadcastFlush, runBroadcastPending } from "./broadcast.mjs";
 import { checkIdempotentRequest, recordRequest, showRequest } from "./request-ledger.mjs";
-import { buildUnblockedEvent, enrichNeedsMeBoard, findReadyJobs, watchDepUnblock } from "./job-ready.mjs";
+import { buildUnblockedEvent, enrichNeedsMeBoard, findReadyJobs, scanLeaderJobs, waitForJobChange } from "./job-ready.mjs";
 import { applyQuestionsToBoard, collectPendingQuestions, EXIT_QUESTION, formatQuestionEvent, listPendingQuestions, nextWaitWake, readQuestionFile, validateQuestionId, validateReplyChoice, writeAnswerAtomic } from "./worker-questions.mjs";
 import { buildAgyResumeLine, buildOmpResumeInput, defaultAgyDataDir, resolveResumeTarget } from "./worker-resume.mjs";
 import { buildOmpLaunchCommand, prepareWorkerMcpOverlay } from "./worker-mcp-diet.mjs";
@@ -99,6 +99,7 @@ import { classifyAgyActivity, readAgyActivity } from "./agy-activity.mjs";
 import { classifyAgyThreeValuedLiveness, DEFAULT_AGY_ESCALATION_MIN, inspectAgyLiveness, probeAgyPane, progressLogPathFor, readAgyProgressLog, scanAgyJobDirMtime } from "./agy-liveness.mjs";
 import { McpStdio } from "./close-worker.mjs";
 import { appendWorkerNote, checkWorkerCloseGuard, DEFAULT_READ_LIMIT, emitWorkerDone, MAX_READ_LIMIT, readWorkerOutput } from "./worker-protocol.mjs";
+import { assessRound, paneOf, readAgyQuota } from "./round-assess.mjs";
 
 let agyAvailabilityImpl = null;
 /** Test seam: replace Agy binary availability check (`() => ({ ok, bin?, reason? })`). */
@@ -209,7 +210,7 @@ const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
 const DEFAULT_DATA_ROOT = "E:/Work/.antifan-data";
 const JOB_SCHEMA = "leader-job/1";
 const HOST = "Taiz";
-const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-busy-host", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "force-load", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "allow-same-worker", "reset", "dry-run", "ignore-deps", "no-snapshot", "idle", "busy", "send", "pending", "flush", "approve", "reject", "resume", "headless", "queue", "no-queue", "strict"]);
+const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-busy-host", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "force-load", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "allow-same-worker", "reset", "dry-run", "ignore-deps", "no-snapshot", "idle", "busy", "send", "pending", "flush", "approve", "reject", "resume", "headless", "queue", "no-queue", "strict", "validate", "no-quota"]);
 const VERIFY_KINDS = ["sheet", "dashboard", "storefront", "adhoc"];
 const VERIFY_STATUSES = ["PASS", "WARN", "FAIL", "UNREADABLE"];
 const PROBES = { themeId: "themeId.js", overflow: "overflow.js", "element-rect": "element-rect.js", "dashboard-issue": "dashboard-issue.js", "trello-card": "trello-card.js", "telegram-otp": "telegram-otp.js" };
@@ -304,7 +305,7 @@ Commands
        or the marker is gone). --customer-file holds customer-written text (dashboard message, devNote, comments): it
        is fenced by untrusted.mjs and placed before the task text, so the Leader never assembles a prompt by hand.
   dispatch --job DIR --worker TERMINAL [--prompt FILE] [--kind work|followup|close|review] [--cli agy|omp]
-       [--tier mechanical|standard|deep] [--model ID] [--effort LEVEL] [--reason "<why>"]
+       [--tier mechanical|standard|deep] [--model ID] [--effort LEVEL] [--brief fast|standard|deep|none] [--reason "<why>"]
        [--mode auto|fresh|followup] [--resume] [--cwd DIR] [--skip-token-probe --reason "<why>"] [--owner-quote "<owner's words>"]
        [--allow-busy] [--allow-busy-host --reason "<why>"] [--allow-low-memory] [--allow-low-disk] [--allow-no-owner] [--allow-extra-round --reason "<text>"]
        [--ignore-deps --reason "<why>"] [--allow-ide-suffix-model] [--force-load --reason "<why>"] [--cap name=NUMBER]... [--forbid "<action>"]...
@@ -312,12 +313,20 @@ Commands
        [--worktree auto [--worktree-base REF (default origin/main)] [--worktree-branch NAME (default leader/<slug>)]]
        --worktree auto (git repos only) creates E:/Work/scratch/wt/<slug> on a new branch, stores {path,branch,base} in job.json as "worktree",
        and makes it the worker's cwd (node_modules is never linked; run npm ci --ignore-scripts there if needed). Later rounds reuse it.
-       Default worker CLI is agy (owner Tài, 02/12/2026: "Mặc định khi gọi Worker thì là Agy, fallback mới qua OMP"); when --tier and --model
-       are omitted on a work/followup agy round it defaults to tier deep (gemini-4-neon-high). Automatic fallback to omp (recorded as
+       Default worker CLI is agy (owner Tài, 02/12/2026: "Mặc định khi gọi Worker thì là Agy, fallback mới qua OMP"). The Leader picks
+       the model, effort and brief of every work/followup round from the work itself (owner Tài, 13/12/2026): nothing falls back to a
+       default model; assess --job DIR [--worker T] recommends cli, tier, model, effort, brief and fresh pane vs followup from the task
+       text, the job's rounds and the Gemini quota, and prints the dispatch command. Automatic fallback to omp (recorded as
        round.worker.cliFallback {from:"agy", reason} with a stderr warning) happens only when agy is unavailable (missing agy binary,
-       launch error, or an active OMP pane / OMP resume target). Explicit --cli omp requires --reason "<why>".
+       launch error, or an active OMP pane / OMP resume target); the round then keeps the tier the Leader picked (an agy --model maps to
+       the tier it serves). Explicit --cli omp requires --reason "<why>".
+       --brief puts a "how to work this round" block before the task in a work/followup prompt (default from the round's tier:
+       mechanical fast, standard standard, deep deep; none drops it; close/review rounds take none): fast = do exactly the listed
+       steps and stop with NEEDS_INPUT on anything needing wide reasoning, standard = smallest fix and narrowest check, deep = prove
+       the root cause first. A work/followup prompt without the leader-report/1 contract (a hand-written followup) gets it appended,
+       and a followup on a fresh pane without --resume gets the round-1 prompt and the earlier reports listed, so it starts informed.
        Capacity cap: dispatching a fresh pane is refused with exit 12 (CAPACITY) when live workers for this Leader >= LEADER_MAX_LIVE_WORKERS
-       (default 4), unless --allow-busy-host --reason "<why>" is passed.
+       (default 8), unless --allow-busy-host --reason "<why>" is passed.
        A work round is refused (exit 4, next: names blocking deps) while any dep is not verified/user-approved/closed,
        unless --ignore-deps --reason "<why>" is passed (stored on the round).
        headless workers were removed; dispatch without --headless (every worker runs in a visible terminal tab). Legacy rounds
@@ -336,9 +345,11 @@ Commands
        worker terminals of earlier rounds that are still open (a replaced worker): terminal.close each right away.
        The Leader picks the worker's model AND effort for every round (owner Tài, 30/11/2026); the models command lists
        the catalog (cost included = in the plan, the default; paid = pay per use) and the tiers, which are guidance only:
-         mechanical  Haiku, effort low: push --only, screenshots, run existing gates/e2e scripts, demo data, close rounds
-         standard    Sonnet, effort medium: fix with a known cause, small CSS, settings/locale following a pattern
-         deep        Opus, effort high: redesign or design QA, root-cause-unknown bugs, AntiFan/Core/hook code
+         mechanical  agy gemini-4-hydrogen-medium | omp Haiku low: push --only, screenshots, run existing gates/e2e scripts, demo data, close rounds
+         standard    agy gemini-4-hydrogen-high | omp Sonnet medium: fix with a known cause, small CSS, settings/locale following a pattern
+         deep        agy gemini-4-neon-high | omp Opus high: redesign or design QA, root-cause-unknown bugs, AntiFan/Core/hook code
+       Agy takes the effort in the model id (gemini-4-<hydrogen|carbon|neon>-<effort>): --effort picks the variant of the tier's
+       family (--tier deep --effort xhigh runs gemini-4-neon-xhigh); a live Agy pane keeps the model it was launched with.
        A work/followup round names --tier (its model and suggested effort) or --model ID (plus --effort LEVEL, a :LEVEL
        suffix, or --tier for the suggestion); without either it is refused (exit 2): nothing falls back to the session
        default. --effort LEVEL (off|minimal|low|medium|high|xhigh|max|auto, what omp --thinking takes) overrides any
@@ -411,11 +422,25 @@ Commands
        Pre-round snapshot: on work/followup dispatches with --files (paths/globs resolved against --cwd), matching files
        are copied into <job>/snapshots/r<N>/files/ and manifest.json (missing files get existed:false; node_modules/.git
        skipped). Exceeding --snapshot-max-mb (default 200) refuses exit 4 unless --no-snapshot --reason; prints snapshot {files, bytes}.
-  models   The worker model catalog in force: every model (id, provider, cost included|paid, thinking levels, strengths),
-       the tiers (recommended model, suggested effort, examples) and the catalog file. Built in: Anthropic Haiku, Sonnet
-       and Opus (included in the plan) and aibox/qwen3.8-flash (paid per use); the machine file
+  models [--cli omp|agy]   The worker model catalog in force: every model (id, provider, cost included|paid, thinking
+       levels, strengths), the tiers (recommended model, suggested effort, examples) and the catalog file. Built in: Anthropic
+       Haiku, Sonnet and Opus (included in the plan) and aibox/qwen3.8-flash (paid per use); the machine file
        <ANTIFAN_CONFIG_DIR or ANTIFAN_DATA_ROOT/config>/leader-worker-models.json adds models (merged by id) or moves
-       tiers (merged by name). A catalog file that cannot be used makes models and dispatch exit 2.
+       tiers (merged by name). A catalog file that cannot be used makes models and dispatch exit 2. --cli agy lists the
+       Gemini ids agy runs (the effort is part of the id), the agy tiers and their turn latency.
+  assess --job DIR [--worker TERMINAL] [--kind work|followup|close|review] [--prompt FILE] [--cwd DIR] [--no-quota]
+       Read-only: what the next round should run on, judged from the work. Reads the round's task text (after "# Việc";
+       deep signals such as root cause/kaizen/kiến trúc/điều tra/race pick tier deep, plain steps such as push --only/
+       chụp/chạy lại pick mechanical, the rest standard; the task length counts), the job's FAILs (one tier and effort up),
+       the pane a followup would land in (a live pane on a tier that serves the round takes the followup; a pane with
+       3+ rounds or below the tier, or one that FAILed, gets a new pane, --resume keeping the conversation when it helps)
+       and the Gemini quota (agy usage: 0% left moves the round to omp, under 10% warns). Shopify work (a *.myshopify.com
+       shop, "shopify" in the title, the --cwd or job folder, an earlier round's reason or the task) runs on omp
+       anthropic/claude-opus-5-5 effort high, xhigh after a FAIL (owner rule 06/12/2026, E:/Work/AGENTS.md §19); the task's
+       tier still sets the brief. Prints recommend {cli, cliReason, tier, model, effort, brief, mode, resume}, reasons,
+       warnings, signals and the dispatch command that applies it, --prompt and --cwd included as given. A close round
+       runs mechanical, a review round standard (judging another worker's diff needs more than following a template).
+       --worker defaults to the latest round's terminal for a followup.
   load [--runs-dir DIR] [--kind agy|omp|subagent|automation|shell]
        Measure host free RAM (hard 2048 MB reserve floor), commit headroom, 2-sample CPU load, event-loop lag, and
        active spawn-queue backlog (<300 ms).
@@ -424,11 +449,13 @@ Commands
   health [--leader TERMINAL] [--worker-kind agy|omp] [--text] [--strict]
        Read-only snapshot of host load/RAM gate, bridge discovery liveness, spawn queue, and active jobs.
        With --text prints a human-readable summary; with --strict exits non-zero when status is degraded.
-  wait-any [--leader TERMINAL] [--timeout-min N] [--stale-min 90] [--undelivered-sec 90] [--stall-min 15] [--escalation-min 3]
+  wait-any [--validate] [--leader TERMINAL] [--timeout-min N] [--stale-min 90] [--undelivered-sec 90] [--stall-min 15] [--escalation-min 3]
        Watch ALL dispatched jobs AND queued spawn tickets of the Leader at once; returns when the FIRST job settles,
        dies, escalates (exit 11: agy stopped/PostInvocation past --escalation-min without a valid report), asks a
        mid-round question, needs the user, or a queued spawn ticket drains (event "spawned"|"spawn-expired"|"spawn-failed").
-  wait --job DIR [--timeout-min N] [--poll-ms 2000] [--stale-min 90] [--undelivered-sec 90] [--stall-min 15] [--escalation-min 3] [--dialog-check-sec 60] [--sessions-dir DIR]
+  wait --job DIR [--validate] [--timeout-min N] [--poll-ms 2000] [--stale-min 90] [--undelivered-sec 90] [--stall-min 15] [--escalation-min 3] [--dialog-check-sec 60] [--sessions-dir DIR]
+       --validate on wait / wait-any runs validate-report for the settled, not-yet-valid latest round (winner only).
+       Look for cmd:validate-report and its status. Never verifies or approves. Questions, early needs-input and queue events do not validate.
        An Agy round quiet for --dialog-check-sec seconds (default 60, 0 = off) has its pane read BEFORE the hook/stall/escalation checks:
        a trust/permission dialog exits 5 (waiting_user; a trust dialog for the round cwd is pre-trusted and answered once), a pane
        restored after an app restart is worker-dead (6), an API error line gets up to 2 nudges (agy-nudged) then worker-error (9).
@@ -528,7 +555,8 @@ Commands
        followed by who waits for the user, dead workers, stale jobs, plus 'ready' (open jobs whose deps are all done)
        and 'blocked-by-deps' groups. --text prints one screen.
   ready [--leader TERMINAL]
-       List open jobs whose job.json.deps are all done (verified, user-approved or closed), with suggested dispatch commands.
+       List open jobs whose job.json.deps are all done (verified, user-approved or closed), each with the assess command
+       that prints its dispatch (cli, tier, model, effort and brief judged from the job's task).
   broadcast --text "<one line>" [--all|--idle|--busy] [--job DIR...] [--leader T] [--send]
   broadcast --pending [--job DIR...] [--leader T]
   broadcast --flush [--job DIR...] [--leader T] [--send]
@@ -786,21 +814,7 @@ function readRun(runsDir, terminal) {
 
 /** Every job of one Leader as it is on disk. A job file that cannot be read is skipped. */
 function readLeaderJobs(leader) {
-  const jobs = [];
-  if (!leader) return jobs;
-  const root = jobsRoot();
-  let names = [];
-  try {
-    names = fs.readdirSync(root);
-  } catch {}
-  for (const name of names) {
-    const dir = path.join(root, name);
-    try {
-      const job = JSON.parse(fs.readFileSync(path.join(dir, "job.json"), "utf8"));
-      if (job.schema === JOB_SCHEMA && job.leader?.terminal === leader) jobs.push({ dir, job });
-    } catch {}
-  }
-  return jobs;
+  return leader ? scanLeaderJobs({ jobsRoot: jobsRoot(), leader }) : [];
 }
 
 /** Every job on disk, whatever Leader wrote it: the input of cross-Leader admission, never of a command. */
@@ -1585,7 +1599,8 @@ function cmdModels(flags) {
       cli: "agy",
       tiers: TIER_ORDER.map((name) => ({ name, ...AGY_DEFAULT_CATALOG.tiers[name], cost: "included" })),
       models: AGY_DEFAULT_CATALOG.models,
-      note: "Agy CLI encodes effort in the Gemini model id; dispatch with --cli agy --model <id> (or --tier NAME)",
+      families: Object.fromEntries(["hydrogen", "carbon", "neon"].map((f) => [f, agyEffortsOf(f)])),
+      note: "Agy takes the effort in the Gemini model id (gemini-4-<family>-<effort>): dispatch --cli agy --tier NAME (--effort LEVEL picks that tier family's variant) or --model <id>. Nothing defaults: assess --job DIR recommends tier, effort and brief for each round. Turn latency p50: hydrogen 4-5 s, neon 11-13 s, carbon 13-17 s (carbon is no faster than neon).",
     });
     return EXIT.OK;
   }
@@ -1604,6 +1619,97 @@ function cmdModels(flags) {
     tiers: TIER_ORDER.map((name) => ({ name, ...catalog.tiers[name], cost: catalogEntry(catalog, catalog.tiers[name].model)?.cost ?? null })),
     models: catalog.models,
     note: "the tiers are guidance: pick per round --tier NAME (its model and suggested effort) or --model ID with --effort LEVEL; included models are in the plan and the default, a paid model is pay per use and needs --reason",
+  });
+  return EXIT.OK;
+}
+
+/**
+ * What the next round of a job should run on (round-assess.mjs): reads the round prompt, the job's rounds and verdicts,
+ * the worker pane and the Gemini quota (`agy usage`; --no-quota skips it), and prints the recommended cli, tier, model,
+ * effort, brief and pane mode with every reason, plus the dispatch command that applies them. Read-only: the Leader
+ * decides, and changes any part of the command it knows better.
+ */
+function cmdAssess(flags) {
+  const { dir, job } = loadJob(flags);
+  const n = job.rounds.length + 1;
+  const kind = one(flags, "kind") || (n === 1 ? "work" : "followup");
+  if (!["work", "followup", "close", "review"].includes(kind)) throw new CliError(EXIT.USAGE, "--kind must be work, followup, close or review");
+  const work = kind === "work" || kind === "followup";
+  const workerFlag = one(flags, "worker");
+  const worker = workerFlag !== undefined ? validTerminalId(workerFlag, "worker") : kind === "followup" ? currentWorkerOf(job) : null;
+  const promptPath = one(flags, "prompt") ? fwd(path.resolve(one(flags, "prompt"))) : promptPathFor(dir, job, n);
+  const cwdFlag = one(flags, "cwd");
+  if (cwdFlag === true) throw new CliError(EXIT.USAGE, "--cwd needs the worker's folder");
+  const cwd = cwdFlag !== undefined ? fwd(path.resolve(String(cwdFlag))) : null;
+  let prompt = "";
+  if (work) {
+    try {
+      prompt = fs.readFileSync(promptPath, "utf8");
+    } catch {
+      // no prompt yet: assessRound warns that the task could not be read
+    }
+  }
+  const pane = worker ? paneOf(job, worker) : null;
+  let paneAlive = "unknown";
+  if (pane?.cli === "agy") paneAlive = agyTerminalRegistryState(worker);
+  else if (pane) {
+    const run = readRun(runsDirOf(flags), worker);
+    paneAlive = run?.unreadable ? "unknown" : run?.ompSessionId && run.state !== "ended" ? "alive" : "gone";
+  }
+  const avail = checkAgyAvailability(process.env);
+  const warnings = [];
+  if (prompt.includes("{{TASK}}")) {
+    warnings.push(`${path.basename(promptPath)} still holds the {{TASK}} marker: run fill-task first, then assess again`);
+    prompt = "";
+  }
+  let quota = null;
+  if (avail.ok && one(flags, "no-quota") !== true) {
+    const q = readAgyQuota({ bin: avail.bin ?? "agy" });
+    if (q.ok) quota = q.quota;
+    else warnings.push(`agy usage could not be read (${q.error}): the Gemini quota is not checked`);
+  }
+  const a = assessRound({ job, kind, worker, prompt, paneAlive, quota, cwd, agyMissing: avail.ok ? null : (avail.reason ?? "agy not found") });
+  const r = a.recommend;
+  // A followup typed into the pane keeps its terminal; anything else on a worker that holds a conversation needs a new
+  // terminal (a live pane runs its CLI, so a launch line typed into it would land in the agent's input).
+  const target = r.mode === "followup" ? worker : pane ? "<NEW TERMINAL>" : (worker ?? "<TERMINAL>");
+  const parts = [`node ${fwd(path.join(HERE, "leader-job.mjs"))} dispatch --job ${fwd(dir)} --worker ${target} --kind ${kind} --cli ${r.cli}`];
+  if (r.cli === "omp") parts.push(`--reason ${JSON.stringify(r.cliReason ?? "<why omp>")}`);
+  const arg = (p) => (/\s/.test(p) ? JSON.stringify(p) : p);
+  // The prompt assess judged is the one the round must send: an explicit --prompt goes into the command too, and so does
+  // the folder it was told about.
+  if (work && one(flags, "prompt")) parts.push(`--prompt ${arg(promptPath)}`);
+  if (cwd) parts.push(`--cwd ${arg(cwd)}`);
+  if (r.mode !== "followup") {
+    if (r.resume) parts.push("--resume");
+    else if (kind === "followup") parts.push("--mode fresh");
+  }
+  // A model assess names on omp (Shopify work) goes in with its effort and no tier. Otherwise an omp round on a new pane
+  // after a FAIL takes dispatch's own suggestion: the omp catalog's tier above, effort raised.
+  const ompModel = r.cli === "omp" && r.mode !== "followup" && Boolean(r.model);
+  const ompFailDefault = r.cli === "omp" && r.afterFail && r.mode !== "followup" && !ompModel;
+  if (!ompFailDefault && !ompModel) parts.push(`--tier ${r.tier}`);
+  if (r.mode !== "followup" && r.model) parts.push(`--model ${r.model}`);
+  if (r.mode !== "followup" && r.cli === "omp" && r.effort && !ompFailDefault) parts.push(`--effort ${r.effort}`);
+  if (work) parts.push(`--brief ${r.brief}`);
+  const notes = [];
+  if (ompFailDefault) notes.push("no --tier: on omp, dispatch applies its FAIL suggestion (the omp catalog's tier above the failed round, effort raised)");
+  if (target === "<NEW TERMINAL>" && paneAlive !== "gone") notes.push(`${worker} stays open: close it once the new pane runs (dispatch lists it in closeNow)`);
+  if (target.startsWith("<")) notes.push(`create the pane first (terminal.create), then put its id in place of ${target}`);
+  emit({
+    cmd: "assess",
+    ok: true,
+    job: job.job,
+    round: n,
+    kind,
+    worker,
+    promptPath,
+    recommend: r,
+    reasons: a.reasons,
+    warnings: [...warnings, ...a.warnings],
+    signals: a.signals,
+    command: parts.join(" "),
+    ...(notes.length ? { note: notes.join("; ") } : {}),
   });
   return EXIT.OK;
 }
@@ -1669,6 +1775,7 @@ function buildFlagsFromQueuedPayload(payload, baseFlags) {
   if (payload.tier) put("tier", payload.tier);
   if (payload.model) put("model", payload.model);
   if (payload.effort) put("effort", payload.effort);
+  if (payload.brief) put("brief", payload.brief);
   if (payload.reason) put("reason", payload.reason);
   if (payload.resume) put("resume", true);
   if (payload.allowBusy) put("allow-busy", true);
@@ -2005,6 +2112,104 @@ async function cmdQueue(flags) {
   throw new CliError(EXIT.USAGE, `queue subcommand must be list, cancel, or drain (got ${JSON.stringify(action)})`);
 }
 
+/**
+ * What the Leader's agy choice means on the OMP round an automatic fallback runs instead: a Gemini --model becomes the
+ * tier it serves (OMP cannot launch a Gemini id), a pane that already runs OMP keeps its own effort, and a followup typed
+ * into such a pane without --tier keeps the tier of the worker's latest live round (tierFromPane). Every change is noted
+ * on stderr, so the swap is never silent.
+ */
+function ompFallbackAsked(asked, { mode, job, worker }) {
+  const out = { ...asked };
+  const notes = [];
+  const id = out.model === undefined ? null : stripThinkingLevel(String(out.model));
+  if (id && /^gemini-/i.test(id)) {
+    if (out.tier === undefined) out.tier = tierForAgyModel(id) ?? "deep";
+    notes.push(`--model ${id} runs only on agy: the omp round takes tier ${out.tier}`);
+    out.model = undefined;
+  }
+  if (mode !== "fresh") {
+    if (out.effort !== undefined) {
+      notes.push(`--effort ${String(out.effort)} dropped: ${worker} already runs OMP and keeps its effort`);
+      out.effort = undefined;
+    }
+    if (out.tier === undefined) {
+      const prev = [...job.rounds].reverse().find((r) => r.worker?.terminal === worker && !r.deadAt && TIER_ORDER.includes(r.worker?.tier));
+      if (prev) {
+        out.tier = prev.worker.tier;
+        out.tierFromPane = true;
+        notes.push(`no --tier: the round keeps tier ${out.tier} of round ${prev.n} on ${worker}`);
+      }
+    }
+  }
+  for (const note of notes) process.stderr.write(`note: ${note}\n`);
+  return out;
+}
+
+const BRIEF_LEVELS = ["fast", "standard", "deep", "none"];
+const BRIEF_FOR_TIER = { mechanical: "fast", standard: "standard", deep: "deep" };
+const BRIEF_START = "<!-- leader-brief:start -->";
+const BRIEF_END = "<!-- leader-brief:end -->";
+
+/**
+ * How a round is told to work: --brief when given, else from the round's tier (mechanical fast, standard standard, deep
+ * deep; a round with no tier standard). Close and review rounds run their own template and take none.
+ */
+function resolveBrief(flag, kind, tier) {
+  const work = kind === "work" || kind === "followup";
+  if (flag !== undefined) {
+    const brief = String(flag).toLowerCase();
+    if (!BRIEF_LEVELS.includes(brief)) throw new CliError(EXIT.USAGE, `--brief must be ${BRIEF_LEVELS.join(", ")}`);
+    if (!work && brief !== "none") throw new CliError(EXIT.USAGE, `--brief applies to work/followup rounds: a ${kind} round runs its own template`);
+    return brief;
+  }
+  return work ? (BRIEF_FOR_TIER[tier] ?? "standard") : "none";
+}
+
+/** Keep the `<!-- if:NAME -->` blocks whose NAME is in `active`, drop the others. */
+function keepBlocks(tpl, active) {
+  return tpl.replace(/<!-- if:(\w+) -->\r?\n([\s\S]*?)<!-- endif -->\r?\n/g, (_, p, body) => (active.has(p) ? body : ""));
+}
+
+/**
+ * `text` with the brief block of `brief` placed before its task heading (the last "# Việc" line; the top when there is
+ * none), replacing the block an earlier dispatch of the same prompt file left; "none" only removes it.
+ */
+export function applyBrief(text, brief) {
+  let base = text;
+  const start = base.indexOf(BRIEF_START);
+  const end = start >= 0 ? base.indexOf(BRIEF_END, start) : -1;
+  if (end >= 0) base = `${base.slice(0, start).trimEnd()}\n\n${base.slice(end + BRIEF_END.length).replace(/^\s+/, "")}`.replace(/^\s+/, "");
+  if (brief === "none") return base;
+  const block = render(keepBlocks(readTemplate("round-brief.md"), new Set([brief])), { BRIEF: brief }).trim();
+  const at = [...base.matchAll(/\n# Việc\r?\n/g)].at(-1)?.index ?? -1;
+  return at >= 0 ? `${base.slice(0, at).trimEnd()}\n\n${block}\n${base.slice(at)}` : `${block}\n\n${base}`;
+}
+
+/**
+ * The leader-report/1 contract for a work/followup prompt that lacks one (a hand-written followup), "" when the prompt
+ * already carries it: without it the worker guesses the report shape and lint-report sends it back.
+ */
+function reportContractBlock(rendered, job, n, reportPath, kind, dir) {
+  if (rendered.includes("leader-report/1")) return "";
+  const tpl = keepBlocks(readTemplate("report-contract.md"), new Set(job.subject.kind === "adhoc" ? [] : ["feedback"]));
+  return render(tpl, { ...jobVars(job, n, reportPath, kind, dir), FIRST_PROMPT: promptPathFor(dir, job, 1) }).trim();
+}
+
+/**
+ * Where a followup on a fresh pane (no --resume) finds what came before: the round-1 prompt and the latest reports, so
+ * the new conversation opens the files it needs instead of rediscovering the job. "" when there is nothing to list.
+ */
+function freshFollowupContext(job, n, dir) {
+  const first = promptPathFor(dir, job, 1);
+  const reports = job.rounds
+    .filter((r) => r.n < n && (r.kind === "work" || r.kind === "followup") && r.reportPath && fs.existsSync(r.reportPath))
+    .slice(-3)
+    .map((r) => `- Report vòng ${r.n}: \`${fwd(r.reportPath)}\``);
+  const lines = [...(fs.existsSync(first) ? [`- Đề vòng 1 (quy tắc, guard, mẫu report đầy đủ): \`${first}\``] : []), ...reports];
+  if (!lines.length) return "";
+  return `# Bối cảnh vòng trước (pane mới, chưa có hội thoại cũ)\nChỉ mở file cần cho việc của vòng này:\n${lines.join("\n")}`;
+}
+
 async function cmdDispatch(flags, internalOpts = {}) {
   const { dir, job } = loadJob(flags);
   const reqCtx = beginRequest("dispatch", job, dir, flags);
@@ -2214,14 +2419,11 @@ async function cmdDispatch(flags, internalOpts = {}) {
       throw new CliError(EXIT.USAGE, e.message, { catalog: fwd(catalogFile()) });
     }
   }
-  const afterFail = !isAgy && work ? failSuggestion(catalog, job) : null;
+  const afterFail = work ? (isAgy ? agyFailSuggestion(job) : failSuggestion(catalog, job)) : null;
   const asked = { tier: one(flags, "tier"), model: one(flags, "model"), effort: one(flags, "effort"), reason: one(flags, "reason"), retryOf: one(flags, "retry-of") };
-  const effectiveAsked =
-    cliFallback && !isAgy && work && asked.tier === undefined && asked.model === undefined
-      ? { ...asked, tier: afterFail?.tier ?? DEFAULT_AGY_TIER }
-      : asked;
+  const effectiveAsked = cliFallback && !isAgy && work ? ompFallbackAsked(asked, { mode, job, worker }) : asked;
   const choiceForm = isAgy
-    ? `node ${fwd(path.join(HERE, "leader-job.mjs"))} dispatch --job ${fwd(dir)} --worker ${worker} --kind ${kind} --cli agy --model gemini-4-neon-high   (or --tier ${TIER_ORDER.join("|")}; models --cli agy lists Gemini models)`
+    ? `node ${fwd(path.join(HERE, "leader-job.mjs"))} assess --job ${fwd(dir)} --worker ${worker} --kind ${kind}   (recommends tier, effort and brief for this round and prints the dispatch; or pass --tier ${TIER_ORDER.join("|")} [--effort LEVEL] or --model <gemini id> yourself; models --cli agy lists them)`
     : `node ${fwd(path.join(HERE, "leader-job.mjs"))} dispatch --job ${fwd(dir)} --worker ${worker} --kind ${kind} --cli omp --reason "<why>" --tier ${TIER_ORDER.join("|")} [--effort LEVEL]   (or --model ID --effort LEVEL on a fresh pane; the models command lists the catalog)`;
   if (!isAgy && mode !== "fresh" && (effectiveAsked.model !== undefined || effectiveAsked.effort !== undefined)) {
     const named = [effectiveAsked.model !== undefined ? `--model ${String(effectiveAsked.model)}` : null, effectiveAsked.effort !== undefined ? `--effort ${String(effectiveAsked.effort)}` : null].filter(Boolean);
@@ -2232,32 +2434,17 @@ async function cmdDispatch(flags, internalOpts = {}) {
     );
   }
   let picked;
-  if (isAgy && mode === "followup" && effectiveAsked.model === undefined && effectiveAsked.tier === undefined && prevAgyOnWorker?.worker?.model) {
-    const level = effectiveAsked.effort === undefined ? undefined : String(effectiveAsked.effort).toLowerCase();
-    if (level !== undefined && !EFFORT_LEVELS.includes(level)) {
-      throw new CliError(EXIT.USAGE, `--effort ${String(effectiveAsked.effort)} is not a known effort level (${EFFORT_LEVELS.join(", ")})`, { next: choiceForm });
-    }
-    const prev = prevAgyOnWorker.worker;
-    picked = {
-      ok: true,
-      choice: {
-        tier: prev.tier ?? null,
-        tierSource: prev.tierSource ?? null,
-        model: prev.model,
-        modelSource: "pane",
-        effort: level ?? prev.effort ?? null,
-        effortSource: level !== undefined ? "flag" : prev.effortSource ?? null,
-        cost: prev.cost ?? "included",
-        ...(effectiveAsked.reason ? { reason: String(effectiveAsked.reason).replace(/\s+/g, " ").trim() } : prev.reason ? { reason: prev.reason } : {}),
-      },
-    };
+  if (isAgy && mode === "followup" && prevAgyOnWorker?.worker?.model) {
+    // A followup typed into a live Agy pane runs on the model that pane was launched with.
+    picked = agyPaneChoice({ kind, tier: effectiveAsked.tier, model: effectiveAsked.model, effort: effectiveAsked.effort, reason: effectiveAsked.reason, suggestion: afterFail, pane: prevAgyOnWorker.worker, worker });
   } else {
     picked = isAgy
-      ? resolveAgyChoice({ kind, ...effectiveAsked })
+      ? resolveAgyChoice({ kind, ...effectiveAsked, suggestion: afterFail })
       : mode === "fresh"
         ? resolveChoice({ catalog, kind, ...effectiveAsked, suggestion: afterFail })
         : paneChoice({ catalog, kind, tier: effectiveAsked.tier, reason: effectiveAsked.reason, suggestion: afterFail, pane: workerModel, worker });
   }
+  if (picked.ok && effectiveAsked.tierFromPane && picked.choice.tierSource === "flag") picked.choice.tierSource = "pane";
   if (!picked.ok) throw new CliError(EXIT.USAGE, picked.message, { ...picked.extra, ...(afterFail ? { afterFail } : {}), next: choiceForm });
   const authDb = isAgy ? null : defaultAuthDb(configFile);
   const ideRefused = (model) => !isAgy && work && one(flags, "allow-ide-suffix-model") !== true && isIdeSuffixRoute(model);
@@ -2272,6 +2459,7 @@ async function cmdDispatch(flags, internalOpts = {}) {
         })
       : picked.choice;
   const roundModel = choice.model;
+  const brief = resolveBrief(one(flags, "brief"), kind, choice.tier);
   if (ideRefused(roundModel)) {
     const from =
       choice.modelSource === "flag"
@@ -2463,7 +2651,7 @@ async function cmdDispatch(flags, internalOpts = {}) {
       { volume: diskShort.path, freeBytes: diskShort.freeBytes, floorBytes: diskShort.floorBytes, alarmed: latched, next: "free space (delete scratch, empty the Recycle Bin), then dispatch again; --allow-low-disk only on the user's say-so" },
     );
   }
-  // Capacity gate: refuse dispatching a new pane when live workers for this Leader >= LEADER_MAX_LIVE_WORKERS (default 4).
+  // Capacity gate: refuse dispatching a new pane when live workers for this Leader >= LEADER_MAX_LIVE_WORKERS (default 8).
   const allowBusyHost = one(flags, "allow-busy-host") === true;
   const allowBusyHostReason = String(one(flags, "reason") ?? "").replace(/\s+/g, " ").trim();
   if (allowBusyHost && !allowBusyHostReason) {
@@ -2498,6 +2686,7 @@ async function cmdDispatch(flags, internalOpts = {}) {
         tier: one(flags, "tier") ?? null,
         model: one(flags, "model") ?? null,
         effort: one(flags, "effort") ?? null,
+        brief: one(flags, "brief") ?? null,
         reason: one(flags, "reason") ?? null,
         resume,
         allowBusy: one(flags, "allow-busy") === true,
@@ -2670,6 +2859,13 @@ async function cmdDispatch(flags, internalOpts = {}) {
     }
   }
   rendered = stripCapsBlock(rendered);
+  if (work) {
+    rendered = applyBrief(rendered, brief);
+    const contract = reportContractBlock(rendered, job, n, reportPath, kind, dir);
+    if (contract) rendered = `${rendered.replace(/\s*$/, "")}\n\n${contract}\n`;
+    const context = kind === "followup" && mode === "fresh" && !resumeTarget && !rendered.includes("# Bối cảnh vòng trước") ? freshFollowupContext(job, n, dir) : "";
+    if (context) rendered = `${rendered.replace(/\s*$/, "")}\n\n${context}\n`;
+  }
   if (isAgy) rendered = ensureAgyProgressBlock(rendered, progressLogPathFor(dir, job.slug), { JOB_DIR: fwd(dir), ROUND: String(n), REPORT_PATH: reportPath });
   if (caps) rendered = `${rendered.replace(/\s*$/, "")}\n${capsPromptBlock(caps, fwd(path.join(dir, `${job.slug}.r${n}.caps.json`)))}`;
   if (rendered !== text) fs.writeFileSync(promptPath, rendered);
@@ -2712,7 +2908,7 @@ async function cmdDispatch(flags, internalOpts = {}) {
         cliFallback = { from: "agy", reason: `agy launch failed: ${agyErr?.message ?? agyErr}` };
         process.stderr.write(`warning: falling back from agy to omp (${cliFallback.reason})\n`);
         const fbCatalog = loadCatalog();
-        const fbTier = asked.tier ?? (work ? DEFAULT_AGY_TIER : "mechanical");
+        const fbTier = asked.tier ?? choice.tier ?? (work ? "deep" : "mechanical");
         const fbPicked = resolveChoice({ catalog: fbCatalog, kind, tier: fbTier, effort: asked.effort, reason: asked.reason });
         if (!fbPicked.ok) throw new CliError(EXIT.USAGE, fbPicked.message);
         workerChoice.cli = "omp";
@@ -2751,6 +2947,7 @@ async function cmdDispatch(flags, internalOpts = {}) {
     n,
     kind,
     mode,
+    brief,
     worker: { terminal: worker, ompSessionId: preOmp, ...workerChoice },
     preOmpSessionId: preOmp,
     promptPath,
@@ -2844,6 +3041,7 @@ async function cmdDispatch(flags, internalOpts = {}) {
     round: n,
     kind,
     mode,
+    brief,
     worker,
     ownerCheck,
     ...workerChoice,
@@ -3101,9 +3299,18 @@ async function cmdWait(flags, opts = {}) {
   const started = Date.now();
   const waiterLeader = !opts.skipWaiter ? (one(flags, "leader") || process.env.ANTIFAN_TERMINAL_SESSION_ID?.trim() || initialJob.leader?.terminal || null) : null;
   const cleanupWaiter = waiterLeader ? registerLeaderWaiter(waiterLeader, "wait") : () => {};
+  function settled(job) {
+    emit({ cmd: "wait", event: "all-settled", job: job.job, state: job.state });
+    const last = job.rounds.at(-1);
+    if (!last?.settledAt || last.deadAt || last.report?.valid || job.state === "closed") return EXIT.OK;
+    // A wait-any child may finish alongside another child. Only the winner may consume a report.
+    if (opts.onSettled) opts.onSettled(last);
+    else if (one(flags, "validate")) return validateAfterWait(flags, dir, last);
+    return EXIT.OK;
+  }
   try {
-    for (;;) {
-    const { dir: jobDir, job } = loadJob(flags);
+    for (let job = initialJob; !opts.signal?.aborted; job = loadJob(flags).job) {
+    const jobDir = dir;
     const parked = new Set(job.rounds.filter((r) => r.deadAt && r.undelivered).map((r) => r.n));
     if (parked.size) reviveUndelivered(jobDir, job, runsDir);
     for (const r of job.rounds) {
@@ -3117,8 +3324,7 @@ async function cmdWait(flags, opts = {}) {
         emit({ cmd: "wait", event, job: job.job, round: last.n, worker: last.worker.terminal, why: last.deadWhy ?? null, state: job.state });
         return last.undelivered ? EXIT.UNDELIVERED : EXIT.WORKER_DEAD;
       }
-      emit({ cmd: "wait", event: "all-settled", job: job.job, state: job.state });
-      return EXIT.OK;
+      return settled(job);
     }
     const pendingQs = listPendingQuestions(jobDir);
     let changed = false;
@@ -3598,10 +3804,7 @@ async function cmdWait(flags, opts = {}) {
       const allSettled = job.rounds.every((r) => r.settledAt || r.deadAt);
       if (allSettled) job.state = settledState(job);
       saveJob(dir, job);
-      if (allSettled) {
-        emit({ cmd: "wait", event: "all-settled", job: job.job, state: job.state });
-        return EXIT.OK;
-      }
+      if (allSettled) return settled(job);
     }
     if (pendingQs.length) {
       emit(formatQuestionEvent(job, jobDir, pendingQs, HERE));
@@ -3612,12 +3815,15 @@ async function cmdWait(flags, opts = {}) {
       return EXIT.TIMEOUT;
     }
     const paneWake = nextWaitWake(jobDir, runsDir, {
-      fallbackMs: Math.min(pollMs, nextWakeCapMs),
+      signal: opts.signal,
+      fallbackMs: Math.max(1, Math.min(pollMs, nextWakeCapMs, timeoutMs - (Date.now() - started))),
+      reports: new Set(open.filter((r) => r.reportPath).map((r) => path.basename(r.reportPath))),
       agyOnly: open.every((r) => r.worker?.cli === "agy" || isHeadlessRound(r)),
       names: new Set(open.flatMap((r) => (r.worker?.cli === "agy" ? [`${r.worker.terminal}.agy.json`] : [`${r.worker.terminal}.json`]))),
     });
     const headlessDirs = open.filter(isHeadlessRound).map((r) => r.headless.runDir);
     await (headlessDirs.length ? Promise.race([paneWake, waitPathsChange(headlessDirs, pollMs)]) : paneWake);
+    if (opts.signal?.aborted) return;
     }
   } finally {
     cleanupWaiter();
@@ -3634,8 +3840,8 @@ async function cmdWaitAny(flags) {
   const timeoutMs = one(flags, "timeout-min") !== undefined ? Number(one(flags, "timeout-min")) * 60000 : Infinity;
   if (Number.isNaN(timeoutMs)) throw new CliError(EXIT.USAGE, "--timeout-min must be a number");
   const cliScript = path.join(HERE, "leader-job.mjs");
-  const dispatchedDirs = () =>
-    readLeaderJobs(leader)
+  const dispatchedDirs = (entries) =>
+    entries
       .filter(({ dir, job }) => {
         // A job parked in worker_dead by an undelivered verdict comes back as soon as its worker's run started late.
         if (job.state === "worker_dead") reviveUndelivered(dir, job, runsDirOf(flags));
@@ -3649,9 +3855,10 @@ async function cmdWaitAny(flags) {
     const evs = readSpawnQueueEvents({ queueDir, leaderId: leader, sinceAt: waitStartedAt });
     return evs.find((e) => e && (e.event === "spawned" || e.event === "expired" || e.event === "failed")) ?? null;
   };
-  const initialDispatched = dispatchedDirs();
+  const initialJobs = scanLeaderJobs({ jobsRoot: jobsRoot(), leader });
+  const initialDispatched = dispatchedDirs(initialJobs);
   const initialQueued = pendingQueueTickets();
-  const depScan = findReadyJobs({ jobsRoot: jobsRoot(), leader, cliScript });
+  const depScan = findReadyJobs({ jobsRoot: jobsRoot(), leader, cliScript, entries: initialJobs });
   if (depScan.unblocked.length > 0) {
     emit(buildUnblockedEvent(depScan.unblocked, { stillWatching: initialDispatched.length }));
     return EXIT.OK;
@@ -3662,39 +3869,27 @@ async function cmdWaitAny(flags) {
   }
   const cleanupWaiter = registerLeaderWaiter(leader, "wait-any");
   const ac = new AbortController();
-  let queueWatcher = null;
-  let wakeQueue = null;
-  try {
-    if (fs.existsSync(queueDir)) {
-      queueWatcher = fs.watch(queueDir, { persistent: false }, () => {
-        if (wakeQueue) {
-          const fn = wakeQueue;
-          wakeQueue = null;
-          fn();
-        }
-      });
-      queueWatcher.on("error", () => {});
-    }
-  } catch {}
   try {
     const passthrough = ["timeout-min", "poll-ms", "stale-min", "undelivered-sec", "stall-min", "escalation-min", "dialog-check-sec", "sessions-dir", "runs-dir", "agy-data-dir"];
     const watched = new Map();
-    const watchNew = () => {
-      for (const dir of dispatchedDirs()) {
+    const settledRounds = new Map();
+    const watchNew = (dirs) => {
+      for (const dir of dirs) {
         if (watched.has(dir)) continue;
         const sub = new Map([["job", [dir]]]);
         for (const name of passthrough) if (flags.has(name)) sub.set(name, flags.get(name));
-        watched.set(dir, cmdWait(sub, { skipWaiter: true }).then((code) => ({ dir, code })));
+        const onSettled = (round) => settledRounds.set(dir, round);
+        watched.set(dir, cmdWait(sub, { skipWaiter: true, onSettled, signal: ac.signal }).then((code) => ({ dir, code })));
       }
     };
     const pollMs = Math.max(10, Number(one(flags, "poll-ms") || FALLBACK_TICK_MS));
-    const rescanMs = Math.max(200, Math.min(5000, Number(one(flags, "poll-ms")) || 5000));
+    const rescanMs = Math.max(200, Math.min(5000, pollMs));
     const started = Date.now();
-    const depPromise = watchDepUnblock({ jobsRoot: jobsRoot(), leader, cliScript, pollMs, signal: ac.signal });
     let first = null;
+    let queuedNow = initialQueued;
+    let cur = depScan;
+    watchNew(initialDispatched);
     while (!first) {
-      watchNew();
-      const queuedNow = pendingQueueTickets();
       if (queuedNow.some((t) => t.source === "leader-dispatch")) {
         try {
           await drainLeaderDispatchQueue(flags, { silent: true });
@@ -3707,9 +3902,8 @@ async function cmdWaitAny(flags) {
         first = { kind: "queue-event", queueEvent: qEv };
         break;
       }
-      const queuedAfterDrain = pendingQueueTickets();
       if (watched.size === 0) {
-        const cur = findReadyJobs({ jobsRoot: jobsRoot(), leader, cliScript });
+        const queuedAfterDrain = queuedNow.some((t) => t.source === "leader-dispatch") ? pendingQueueTickets() : queuedNow;
         if (cur.unblocked.length > 0) {
           first = { kind: "unblocked", unblocked: cur.unblocked };
           break;
@@ -3734,22 +3928,17 @@ async function cmdWaitAny(flags) {
         watched.size === 0 && Number.isFinite(timeoutMs)
           ? Math.max(10, Math.min(rescanMs, Math.max(0, timeoutMs - (Date.now() - started))))
           : rescanMs;
-      let tickTimer;
-      const tickPromise = new Promise((resolve) => {
-        wakeQueue = () => resolve(null);
-        tickTimer = setTimeout(() => {
-          wakeQueue = null;
-          resolve(null);
-        }, tickMs);
-      });
-      let raceResult;
-      try {
-        raceResult = await Promise.race([...watched.values(), depPromise, tickPromise]);
-      } finally {
-        clearTimeout(tickTimer);
-        wakeQueue = null;
+      const wake = waitForJobChange({ jobsRoot: jobsRoot(), blocked: cur.blocked, queueDir, pollMs: tickMs, signal: ac.signal });
+      const result = await Promise.race([...watched.values(), wake]);
+      if (typeof result !== "string") {
+        first = result;
+        break;
       }
-      if (raceResult && raceResult.kind !== "aborted") first = raceResult;
+      const entries = scanLeaderJobs({ jobsRoot: jobsRoot(), leader });
+      watchNew(dispatchedDirs(entries));
+      cur = findReadyJobs({ jobsRoot: jobsRoot(), leader, cliScript, entries });
+      if (cur.unblocked.length) first = { kind: "unblocked", unblocked: cur.unblocked };
+      queuedNow = pendingQueueTickets();
     }
     if (first.kind === "queue-event") {
       const ev = first.queueEvent;
@@ -3777,9 +3966,16 @@ async function cmdWaitAny(flags) {
     }
     const dirs = [...watched.keys()];
     const runsDir = runsDirOf(flags);
+    const winner = settledRounds.get(first.dir);
+    if (one(flags, "validate") && first.code === EXIT.OK && winner) first.code = validateAfterWait(flags, first.dir, winner);
     const alsoReady = readLeaderJobs(leader)
       .filter(({ dir }) => dir !== first.dir && path.resolve(dir) !== path.resolve(first.dir))
-      .filter(({ job }) => finishedUnsettled(job, runsDir) !== null)
+      .filter(({ dir, job }) => {
+        const ready = settledRounds.get(dir);
+        const latest = job.rounds.at(-1);
+        return (ready && latest?.n === ready.n && latest.settledAt === ready.settledAt && !latest.report?.valid) ||
+          finishedUnsettled(job, runsDir) !== null;
+      })
       .map(({ job }) => job.job);
     const firstQuestion = first.code === EXIT.QUESTION ? listPendingQuestions(first.dir)[0] ?? null : null;
     emit({
@@ -3792,13 +3988,10 @@ async function cmdWaitAny(flags) {
       ...(first.code === EXIT.ESCALATION ? { firstEvent: "escalation", reason: "stopped-without-report" } : {}),
       stillWatching: dirs.length - 1,
       alsoReady,
-      note: "handle this job now, then run wait-any again; alsoReady lists jobs whose worker already finished: run wait --job DIR for each",
+      note: `handle this job now, then each alsoReady job with wait --job DIR${one(flags, "validate") ? " --validate" : ""} before rearming wait-any`,
     });
     return first.code;
   } finally {
-    try {
-      queueWatcher?.close();
-    } catch {}
     ac.abort();
     cleanupWaiter();
   }
@@ -4006,8 +4199,22 @@ function cmdLintReport(flags) {
   return valid ? EXIT.OK : EXIT.CHECK_FAILED;
 }
 
-function cmdValidateReport(flags) {
+function validateAfterWait(flags, dir, round) {
+  const target = new Map(flags);
+  target.set("job", [dir]);
+  target.set("round", [String(round.n)]);
+  return cmdValidateReport(target, round);
+}
+
+function cmdValidateReport(flags, expected = null) {
   const { dir, job } = loadJob(flags);
+  if (expected) {
+    const latest = job.rounds.at(-1);
+    if (latest?.n !== expected.n || latest.dispatchedAt !== expected.dispatchedAt || latest.settledAt !== expected.settledAt ||
+        latest.deadAt || latest.report?.valid || job.state === "closed") {
+      throw new CliError(EXIT.REFUSED, "round changed after wait: inspect the current ledger before validating");
+    }
+  }
   const runsDir = runsDirOf(flags);
   reconcileSettled(dir, job, runsDir);
   const round = pickRound(job, flags);
@@ -4034,8 +4241,10 @@ function cmdValidateReport(flags) {
   }
   const errors = [];
   let text = null;
+  let reportMtimeMs;
   try {
     const st = fs.statSync(round.reportPath);
+    reportMtimeMs = st.mtimeMs;
     text = fs.readFileSync(round.reportPath, "utf8");
     if (st.mtimeMs < round.dispatchedAt) {
       errors.push(`report mtime ${new Date(st.mtimeMs).toISOString()} is older than dispatchedAt ${new Date(round.dispatchedAt).toISOString()} (stale report from an earlier round?)`);
@@ -5264,11 +5473,11 @@ function cmdNeedsMe(flags) {
   const staleHours = staleRaw === undefined ? 24 : Number(staleRaw);
   if (!(staleHours > 0)) throw new CliError(EXIT.USAGE, "--stale-hours must be a number above 0");
   const includeClosed = one(flags, "all") === true;
-  const board = enrichNeedsMeBoard(
-    buildBoard({ jobsRoot: jobsRoot(), runsDir: runsDirOf(flags), leader, now: Date.now(), staleHours, includeClosed }),
-    { jobsRoot: jobsRoot(), leader, cliScript: path.join(HERE, "leader-job.mjs") },
-  );
-  const enriched = applyQuestionsToBoard(board, { jobsRoot: jobsRoot(), leader, includeClosed });
+  // Scope once per command. Rows, dependency hints and questions must refer to the same jobs.
+  const root = jobsRoot();
+  const snapshot = { jobsRoot: root, leader, includeClosed, entries: scanLeaderJobs({ jobsRoot: root, leader }) };
+  const board = buildBoard({ ...snapshot, runsDir: runsDirOf(flags), staleHours });
+  const enriched = applyQuestionsToBoard(enrichNeedsMeBoard(board, snapshot), snapshot);
   const queueSummary = readLeaderQueueSummary(flags, includeClosed ? null : leader);
   const queueLines = formatSpawnQueueLines(queueSummary);
   const fullText = queueLines.length ? `${enriched.text}\n${queueLines.join("\n")}` : enriched.text;
@@ -5681,6 +5890,9 @@ function cmdWorker(flags) {
     emit({ cmd: "worker note", ...res });
     return EXIT.OK;
   }
+  if (job.state === "closed" || round.n !== job.rounds.at(-1)?.n) {
+    throw new CliError(EXIT.REFUSED, `cannot announce round ${round.n}: job is closed or a newer round exists`);
+  }
   const outcome = req(flags, "outcome");
   const reportArg = req(flags, "report");
   const inboxFile = one(flags, "inbox-file") || null;
@@ -5696,6 +5908,10 @@ function cmdWorker(flags) {
     lintReportFn: (filePath, { kind, job: j, jobDir: jDir }) => {
       const text = fs.readFileSync(filePath, "utf8");
       const v = validateReportText(text, j, round.n, roundReportCtx(j, round, kind, jDir));
+      if (path.relative(round.reportPath, filePath) !== "") v.errors.push("use the reportPath recorded for this round");
+      if (fs.statSync(filePath).mtimeMs < round.dispatchedAt) v.errors.push("report predates this dispatch");
+      const required = v.status === "DONE" ? "succeeded" : v.status === "FAILED" ? "failed" : null;
+      if (required && outcome.trim().toLowerCase() !== required) v.errors.push(`STATUS: ${v.status} requires --outcome ${required}`);
       return { ok: v.errors.length === 0, status: v.status, errors: v.errors, warnings: v.warnings };
     },
   });
@@ -5924,6 +6140,7 @@ const COMMANDS = {
   deps: cmdDeps,
   "fill-task": cmdFillTask,
   models: cmdModels,
+  assess: cmdAssess,
   load: cmdLoad,
   queue: cmdQueue,
   health: cmdHealth,
@@ -5970,7 +6187,7 @@ const COMMAND_FORMS = {
   close: "close --job DIR [--without-done] [--keep-workers] [--force --reason \"<why dirty worktree / active worker is fine>\"]",
   queue: "queue [list|cancel <ticketId>|drain] [--leader TERMINAL] [--ticket ID] [--reason \"<why>\"] [--all]",
   health: "health [--leader TERMINAL] [--worker-kind agy|omp] [--text] [--strict]",
-  dispatch: "dispatch --job DIR --worker TERMINAL [--cli agy|omp] [--reason \"<why>\"] [--kind work|followup|close|review] [--prompt FILE] [--resume] [--cwd DIR] [--worktree auto [--worktree-base REF] [--worktree-branch NAME]] [--queue|--no-queue] [--allow-busy-host --reason \"<why>\"] [--files \"p1,p2\"] [--snapshot-max-mb N] [--no-snapshot --reason \"<why>\"] [--skip-token-probe] [--ignore-deps --reason TEXT] [--allow-ide-suffix-model]",
+  dispatch: "dispatch --job DIR --worker TERMINAL [--cli agy|omp] [--tier mechanical|standard|deep] [--model ID] [--effort LEVEL] [--brief fast|standard|deep|none] [--reason \"<why>\"] [--kind work|followup|close|review] [--prompt FILE] [--resume] [--cwd DIR] [--worktree auto [--worktree-base REF] [--worktree-branch NAME]] [--queue|--no-queue] [--allow-busy-host --reason \"<why>\"] [--files \"p1,p2\"] [--snapshot-max-mb N] [--no-snapshot --reason \"<why>\"] [--skip-token-probe] [--ignore-deps --reason TEXT] [--allow-ide-suffix-model]   # assess --job DIR prints the recommended choice",
   worker: 'worker note --job DIR --round N --text "<note <=500 chars>" | worker done --job DIR --round N --outcome succeeded|failed --report FILE',
   read: "read --job DIR [--round N] [--limit 40]",
   "validate-report": "validate-report --job DIR [--round N]",

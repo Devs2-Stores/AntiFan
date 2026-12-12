@@ -46,7 +46,7 @@ Bạn là WORKER do Leader giao (job {{JOB}}, vòng {{ROUND}}), chạy không ng
 - **Issue không có sheet:** không đọc/ghi sheet, report không có khối `sheet`.
 <!-- endif -->
 - **Ghi report vào `{{REPORT_PATH}}` và tự kiểm:**
-  - Chạy `node E:/Work/apps/AntiFan/scripts/leader/leader-job.mjs lint-report --file {{REPORT_PATH}} --job {{JOB_DIR}} --kind {{KIND}}` (exit 0 mới hợp lệ; KHÔNG chạy `validate-report`).
+  - Chạy đúng một lệnh tự kiểm: nếu có mục `worker done` thì dùng lệnh đó; nếu không, chạy `node E:/Work/apps/AntiFan/scripts/leader/leader-job.mjs lint-report --file "{{REPORT_PATH}}" --job "{{JOB_DIR}}" --round {{ROUND}} --kind {{KIND}}` (exit 0 mới hợp lệ; KHÔNG chạy `validate-report`).
   - Dòng 1: `STATUS: DONE` | `STATUS: PENDING` | `STATUS: NEEDS_INPUT` | `STATUS: FAILED`, tóm tắt ngắn (≤600 ký tự), rồi ĐÚNG MỘT khối ````json` `leader-report/1`.
   - `notChecked` bắt buộc khi DONE. Khai `"col"` đúng tiêu đề CSV; chỉ cột trống tiêu đề mới dùng `"col": "", "colLetter": "A"`.
 <!-- if:haravan -->

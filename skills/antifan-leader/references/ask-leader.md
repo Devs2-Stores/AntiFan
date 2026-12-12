@@ -5,14 +5,14 @@ Worker-side CLI for asking the Leader a question mid-round without ending the tu
 ## CLI Usage
 
 ```sh
-node scripts/leader/ask-leader.mjs --job DIR --text "..." [--option A --option B] [--timeout-min N] [--round N] [--worker TERMINAL] [--poll-ms N]
+node E:/Work/apps/AntiFan/scripts/leader/ask-leader.mjs --job DIR --text "..." [--option A --option B] [--timeout-min N] [--round N] [--worker TERMINAL] [--poll-ms N]
 ```
 
 - `--job DIR`: job directory path (absolute or relative) or folder name under `LEADER_JOBS_ROOT` containing `job.json`. Never modifies `job.json`.
 - `--text TEXT`: required non-empty question string.
 - `--option VALUE`: optional, repeatable; collected into `options` on the question file.
 - `--timeout-min N`: optional finite number `> 0`. When omitted, waits without a clock deadline until answered.
-- `--poll-ms N`: fallback check interval in ms (defaults to `FALLBACK_TICK_MS` from `scripts/leader/event-wait.mjs`, 2000 ms) alongside `fs.watch`.
+- `--poll-ms N`: fallback check interval in ms (defaults to `FALLBACK_TICK_MS` from `E:/Work/apps/AntiFan/scripts/leader/event-wait.mjs`, 2000 ms) alongside `fs.watch`.
 - `--round N` / `--worker TERMINAL`: optional overrides for `round` / `worker` metadata.
 - `-h, --help`: print usage and exit `0`.
 
@@ -34,4 +34,4 @@ node scripts/leader/ask-leader.mjs --job DIR --text "..." [--option A --option B
 
 ## Worker Header Snippet
 
-Worker prompt guidance lives in `scripts/leader/templates/ask-leader.md` (using `{{JOB_DIR}}` and `{{REPORT_PATH}}`) for the coordinator to embed into worker headers during integration.
+Worker prompt guidance lives in `E:/Work/apps/AntiFan/scripts/leader/templates/ask-leader.md` (using `{{JOB_DIR}}` and `{{REPORT_PATH}}`) for the coordinator to embed into worker headers during integration.

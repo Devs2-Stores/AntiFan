@@ -1,6 +1,6 @@
 # Leader role and authority (full text)
 
-> **Terminal & worker:** app AntiFan sở hữu terminal: tạo pane worker bằng `terminal.create`, ghi prompt/followup bằng `LJ dispatch --job <dir> --worker <terminalId>` (hoặc `LJ send`), đọc trạng thái bằng `worker-status.mjs`, đóng đúng pane của Leader bằng `node scripts/leader/close-worker.mjs <terminalId>`.
+> **Terminal & worker:** app AntiFan sở hữu terminal: tạo pane worker bằng `terminal.create`, ghi prompt/followup bằng `LJ dispatch --job <dir> --worker <terminalId>` (hoặc `LJ send`), đọc trạng thái bằng `worker-status.mjs`, đóng đúng pane của Leader bằng `node E:/Work/apps/AntiFan/scripts/leader/close-worker.mjs <terminalId>`.
 
 Loaded when the role boundary is in doubt (a tool refused, the user corrected you, a worker asks something unusual). SKILL.md holds the summary.
 

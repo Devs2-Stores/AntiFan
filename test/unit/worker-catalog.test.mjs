@@ -7,7 +7,21 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { after, describe, test } from "node:test";
 
-import { AGY_DEFAULT_CATALOG, escalateTier, failSuggestion, loadCatalog, paneChoice, resolveAgyChoice, resolveChoice } from "../../scripts/leader/worker-catalog.mjs";
+import {
+  AGY_DEFAULT_CATALOG,
+  agyEffortsOf,
+  agyFailSuggestion,
+  agyFamilyOf,
+  agyPaneChoice,
+  agyVariant,
+  escalateTier,
+  failSuggestion,
+  loadCatalog,
+  paneChoice,
+  resolveAgyChoice,
+  resolveChoice,
+  tierForAgyModel,
+} from "../../scripts/leader/worker-catalog.mjs";
 
 const TEMP = fs.mkdtempSync(path.join(os.tmpdir(), "worker-catalog-"));
 after(() => fs.rmSync(TEMP, { recursive: true, force: true }));
@@ -31,6 +45,9 @@ const work = (flags = {}, suggestion = null) => resolveChoice({ catalog: DEFAULT
 
 /** A job whose rounds ran with the given workers and verification results. */
 const jobOf = (...rounds) => ({ rounds: rounds.map((r, i) => ({ n: i + 1, kind: "work", ...r })) });
+
+/** A job whose one work round ran on `worker` and FAILed its storefront check (the sheet check passed). */
+const failedOn = (worker, extra = {}) => jobOf({ worker, verification: { storefront: { status: "FAIL" }, sheet: { status: "PASS" } }, ...extra });
 
 describe("loadCatalog", () => {
   test("without a machine file the built-in catalog is in force: Anthropic included, the AIBox model paid", () => {
@@ -155,8 +172,6 @@ describe("resolveChoice", () => {
 });
 
 describe("after a FAILed round", () => {
-  const failedOn = (worker, extra = {}) => jobOf({ worker, verification: { storefront: { status: "FAIL" }, sheet: { status: "PASS" } }, ...extra });
-
   test("the next work round is suggested one tier up and one effort level up, and applies without flags", () => {
     const s = failSuggestion(DEFAULTS, failedOn({ tier: "mechanical", model: HAIKU, effort: "low" }));
     assert.deepEqual([s.fromRound, s.failed, s.tier, s.model, s.effort], [1, ["storefront"], "standard", SONNET, "medium"]);
@@ -271,34 +286,121 @@ describe("paneChoice: a round typed into a pane that already runs OMP", () => {
 });
 
 describe("AGY_DEFAULT_CATALOG and resolveAgyChoice", () => {
-  test("lists only ids agy resolves, orchestrators and neon-xhigh included, all included Google models", () => {
+  test("lists exactly the ids agy resolves, every one an included Google model, the tier models among them", () => {
     const ids = AGY_DEFAULT_CATALOG.models.map((m) => m.id);
-    for (const expected of [
+    assert.deepEqual(ids, [
+      "gemini-4-hydrogen-low",
       "gemini-4-hydrogen-medium",
       "gemini-4-hydrogen-high",
+      "gemini-4-hydrogen-xhigh",
+      "gemini-4-carbon-low",
       "gemini-4-carbon-medium",
       "gemini-4-carbon-high",
+      "gemini-4-neon-low",
       "gemini-4-neon-medium",
       "gemini-4-neon-high",
       "gemini-4-neon-xhigh",
       "gemini-pro-orchestrator-neon",
       "gemini-pro-orchestrator",
       "gemini-pro-orchestrator-argon",
-    ]) {
-      const entry = AGY_DEFAULT_CATALOG.models.find((m) => m.id === expected);
-      assert.ok(entry, `missing ${expected} in AGY_DEFAULT_CATALOG`);
-      assert.equal(entry.provider, "google");
-      assert.equal(entry.cost, "included");
+    ]);
+    for (const m of AGY_DEFAULT_CATALOG.models) {
+      assert.equal(m.provider, "google", m.id);
+      assert.equal(m.cost, "included", m.id);
     }
-    assert.equal(ids.length, 10);
     // gemini-3.8-flash-* is unknown to agy: `agy -i` silently ran it as "Orchestrator (Neon)".
     for (const t of Object.values(AGY_DEFAULT_CATALOG.tiers)) assert.ok(ids.includes(t.model), `tier model ${t.model} not in the list`);
-    assert.ok(!ids.some((id) => id.startsWith("gemini-3.8-flash")));
   });
 
-  test("resolves effort from entry.effort for orchestrator models and xhigh for gemini-4-neon-xhigh", () => {
+  test("the effort is part of the id: family, published efforts and variants", () => {
+    assert.deepEqual(agyFamilyOf("gemini-4-neon-xhigh"), { family: "neon", effort: "xhigh" });
+    assert.deepEqual(agyFamilyOf("gemini-4-carbon"), { family: "carbon", effort: null });
+    assert.equal(agyFamilyOf("gemini-pro-orchestrator"), null);
+    assert.deepEqual(agyEffortsOf("hydrogen"), ["low", "medium", "high", "xhigh"]);
+    assert.deepEqual(agyEffortsOf("carbon"), ["low", "medium", "high"]);
+    assert.equal(agyVariant("neon", "xhigh"), "gemini-4-neon-xhigh");
+    assert.equal(agyVariant("carbon", "xhigh"), null);
+  });
+
+  test("tierForAgyModel: the tier recommending the id, else by family and effort; null for orchestrators and bare families", () => {
+    const expected = {
+      "gemini-4-hydrogen-low": "mechanical",
+      "gemini-4-hydrogen-medium": "mechanical",
+      "gemini-4-hydrogen-high": "standard",
+      "gemini-4-hydrogen-xhigh": "standard",
+      "gemini-4-carbon-low": "standard",
+      "gemini-4-neon-low": "deep",
+      "gemini-4-neon-xhigh": "deep",
+      "gemini-pro-orchestrator-neon": null,
+      "gemini-4-neon": null,
+      "gemini-experimental-custom": null,
+    };
+    for (const [id, tier] of Object.entries(expected)) assert.equal(tierForAgyModel(id), tier, id);
+  });
+
+  test("a work or followup round names its model: nothing falls back to a default, the refusal points at assess", () => {
+    for (const kind of ["work", "followup"]) {
+      const r = resolveAgyChoice({ kind });
+      assert.equal(r.ok, false, kind);
+      assert.equal(r.code, "USAGE");
+      assert.match(r.message, /nothing falls back to a default model/);
+      assert.match(r.message, /The assess command recommends tier, effort and brief/);
+      assert.equal(r.extra.cli, "agy");
+    }
+  });
+
+  test("close and review rounds default to tier mechanical", () => {
+    for (const kind of ["close", "review"]) {
+      const r = resolveAgyChoice({ kind });
+      assert.equal(r.ok, true, kind);
+      assert.deepEqual(r.choice, {
+        tier: "mechanical",
+        tierSource: "kind-default",
+        model: "gemini-4-hydrogen-medium",
+        modelSource: "tier",
+        effort: "medium",
+        effortSource: "tier",
+        cost: "included",
+      });
+    }
+  });
+
+  test("--tier takes the tier's model; --effort picks that tier family's variant", () => {
+    const deep = resolveAgyChoice({ kind: "work", tier: "deep" }).choice;
+    assert.deepEqual([deep.model, deep.effort, deep.effortSource], ["gemini-4-neon-high", "high", "tier"]);
+    const xhigh = resolveAgyChoice({ kind: "work", tier: "deep", effort: "xhigh" }).choice;
+    assert.deepEqual(xhigh, { tier: "deep", tierSource: "flag", model: "gemini-4-neon-xhigh", modelSource: "tier", effort: "xhigh", effortSource: "flag", cost: "included" });
+    assert.equal(resolveAgyChoice({ kind: "followup", tier: "standard", effort: "low" }).choice.model, "gemini-4-hydrogen-low");
+    const max = resolveAgyChoice({ kind: "work", tier: "mechanical", effort: "max" });
+    assert.equal(max.ok, false);
+    assert.match(max.message, /tier mechanical runs the hydrogen family, which agy publishes at low, medium, high, xhigh, not max/);
+  });
+
+  test("--model with a family takes --effort or a :level suffix; a full id keeps the effort it names", () => {
+    assert.deepEqual(resolveAgyChoice({ kind: "work", model: "gemini-4-carbon", effort: "high" }).choice, {
+      tier: "standard",
+      tierSource: "model",
+      model: "gemini-4-carbon-high",
+      modelSource: "flag",
+      effort: "high",
+      effortSource: "flag",
+      cost: "included",
+    });
+    const suffix = resolveAgyChoice({ kind: "work", model: "gemini-4-neon:xhigh" }).choice;
+    assert.deepEqual([suffix.model, suffix.effortSource, suffix.tier], ["gemini-4-neon-xhigh", "model-suffix", "deep"]);
+    assert.match(resolveAgyChoice({ kind: "work", model: "gemini-4-neon" }).message, /names a family, not a model: add --effort low\|medium\|high\|xhigh/);
+    assert.match(resolveAgyChoice({ kind: "work", model: "gemini-4-carbon", effort: "xhigh" }).message, /agy publishes carbon at low, medium, high, not xhigh/);
+
+    const full = resolveAgyChoice({ kind: "work", model: "gemini-4-neon-xhigh" }).choice;
+    assert.deepEqual([full.effort, full.effortSource, full.tier, full.tierSource], ["xhigh", "model-name", "deep", "model"]);
+    assert.equal(resolveAgyChoice({ kind: "work", model: "gemini-4-neon-high", effort: "high" }).ok, true);
+    const other = resolveAgyChoice({ kind: "work", model: "gemini-4-neon-high", effort: "xhigh" });
+    assert.equal(other.ok, false);
+    assert.match(other.message, /already runs at effort high .*pass --model gemini-4-neon-xhigh/);
+  });
+
+  test("orchestrators run at their fixed effort and refuse another; an id outside the list needs --reason", () => {
     const orch = resolveAgyChoice({ kind: "work", model: "gemini-pro-orchestrator-neon" });
-    assert.equal(orch.ok, true);
     assert.deepEqual(orch.choice, {
       tier: null,
       tierSource: null,
@@ -308,22 +410,102 @@ describe("AGY_DEFAULT_CATALOG and resolveAgyChoice", () => {
       effortSource: "catalog",
       cost: "included",
     });
-
-    const xhigh = resolveAgyChoice({ kind: "work", model: "gemini-4-neon-xhigh" });
-    assert.equal(xhigh.ok, true);
-    assert.equal(xhigh.choice.effort, "xhigh");
-    assert.equal(xhigh.choice.effortSource, "model-name");
-    assert.equal(xhigh.choice.cost, "included");
-
-    const customFlag = resolveAgyChoice({ kind: "work", model: "gemini-pro-orchestrator-argon", effort: "xhigh" });
-    assert.equal(customFlag.ok, true);
-    assert.equal(customFlag.choice.effort, "xhigh");
-    assert.equal(customFlag.choice.effortSource, "flag");
+    const orchXhigh = resolveAgyChoice({ kind: "work", model: "gemini-pro-orchestrator-argon", effort: "xhigh" });
+    assert.equal(orchXhigh.ok, false);
+    assert.match(orchXhigh.message, /has no effort variants in agy \(it runs at high\)/);
 
     const unknownNoReason = resolveAgyChoice({ kind: "work", model: "gemini-experimental-custom" });
     assert.equal(unknownNoReason.ok, false);
+    assert.match(unknownNoReason.message, /its cost is unknown/);
     const unknownReasoned = resolveAgyChoice({ kind: "work", model: "gemini-experimental-custom", reason: "test" });
     assert.equal(unknownReasoned.ok, true);
     assert.equal(unknownReasoned.choice.cost, "unknown");
+    assert.equal(unknownReasoned.choice.reason, "test");
+  });
+});
+
+describe("after a FAILed Agy round", () => {
+  const pick = (s) => s && [s.tier, s.model, s.effort];
+
+  test("agyFailSuggestion climbs one tier and one effort, as the nearest variant of that tier's family", () => {
+    const cases = [
+      [{ tier: "standard", model: "gemini-4-hydrogen-high", effort: "high" }, ["deep", "gemini-4-neon-xhigh", "xhigh"]],
+      [{ tier: "mechanical", model: "gemini-4-hydrogen-medium", effort: "medium" }, ["standard", "gemini-4-hydrogen-high", "high"]],
+      [{ tier: "deep", model: "gemini-4-neon-high", effort: "high" }, ["deep", "gemini-4-neon-xhigh", "xhigh"]],
+      [{ tier: "deep", model: "gemini-4-neon-xhigh", effort: "xhigh" }, ["deep", "gemini-4-neon-xhigh", "xhigh"]],
+      // A model named by --model records no tier: the climb starts from the tier its family serves.
+      [{ tier: null, model: "gemini-4-carbon-high", effort: "high" }, ["deep", "gemini-4-neon-xhigh", "xhigh"]],
+    ];
+    for (const [worker, expected] of cases) assert.deepEqual(pick(agyFailSuggestion(failedOn(worker))), expected, JSON.stringify(worker));
+    const s = agyFailSuggestion(failedOn({ tier: "standard", model: "gemini-4-hydrogen-high", effort: "high" }));
+    assert.equal(s.fromRound, 1);
+    assert.deepEqual(s.failed, ["storefront"]);
+  });
+
+  test("no suggestion without a FAIL on the latest round that ran; an orchestrator round gives no tier to climb to", () => {
+    const std = { tier: "standard", model: "gemini-4-hydrogen-high", effort: "high" };
+    assert.equal(agyFailSuggestion({ rounds: [] }), null);
+    assert.equal(agyFailSuggestion(jobOf({ worker: std, verification: { dashboard: { status: "PASS" } } })), null);
+    assert.equal(agyFailSuggestion(failedOn(std, { deadAt: 1 })), null, "a dead round never ran");
+    const orch = agyFailSuggestion(failedOn({ tier: null, model: "gemini-pro-orchestrator", effort: "high" }));
+    assert.deepEqual(pick(orch), [null, null, null]);
+  });
+
+  test("resolveAgyChoice applies the suggestion when no flag names the model, and refuses when there is nothing to climb", () => {
+    const s = agyFailSuggestion(failedOn({ tier: "standard", model: "gemini-4-hydrogen-high", effort: "high" }));
+    assert.deepEqual(resolveAgyChoice({ kind: "followup", suggestion: s }).choice, {
+      tier: "deep",
+      tierSource: "after-fail",
+      model: "gemini-4-neon-xhigh",
+      modelSource: "tier",
+      effort: "xhigh",
+      effortSource: "after-fail",
+      cost: "included",
+    });
+    const flagged = resolveAgyChoice({ kind: "followup", tier: "standard", suggestion: s }).choice;
+    assert.deepEqual([flagged.tier, flagged.tierSource, flagged.model], ["standard", "flag", "gemini-4-hydrogen-high"]);
+    const orch = agyFailSuggestion(failedOn({ tier: null, model: "gemini-pro-orchestrator", effort: "high" }));
+    const r = resolveAgyChoice({ kind: "followup", suggestion: orch });
+    assert.equal(r.ok, false);
+    assert.match(r.message, /FAILed on gemini-pro-orchestrator, which no tier serves, so there is no tier to climb to/);
+  });
+});
+
+describe("agyPaneChoice: a round typed into a live Agy pane", () => {
+  const pane = { model: "gemini-4-hydrogen-high", tier: "standard", effort: "high", cost: "included" };
+  const worker = "terminal-1";
+
+  test("the pane keeps its model; the round keeps the pane's tier unless --tier names another, which is warned about", () => {
+    const keep = agyPaneChoice({ kind: "followup", pane, worker });
+    assert.equal(keep.ok, true);
+    assert.deepEqual(keep.choice, { tier: "standard", tierSource: "pane", model: "gemini-4-hydrogen-high", modelSource: "pane", effort: "high", effortSource: "pane", cost: "included" });
+    const deep = agyPaneChoice({ kind: "followup", tier: "deep", pane, worker }).choice;
+    assert.deepEqual([deep.tier, deep.tierSource, deep.model], ["deep", "flag", "gemini-4-hydrogen-high"]);
+    assert.match(deep.warnings[0], /^TIER_MODEL_MISMATCH: terminal-1 runs gemini-4-hydrogen-high \(tier standard\) while tier deep recommends gemini-4-neon-high/);
+    const close = agyPaneChoice({ kind: "close", pane, worker }).choice;
+    assert.deepEqual([close.tier, close.tierSource, close.warnings], ["mechanical", "kind-default", undefined]);
+  });
+
+  test("--model/--effort that resolve to the pane's model pass; another model is refused with the new-pane command", () => {
+    assert.equal(agyPaneChoice({ kind: "followup", effort: "high", pane, worker }).ok, true);
+    const other = agyPaneChoice({ kind: "followup", effort: "xhigh", pane, worker });
+    assert.equal(other.ok, false);
+    assert.match(other.message, /terminal-1 runs gemini-4-hydrogen-high .*gemini-4-hydrogen-xhigh would not apply here/);
+    assert.match(other.message, /dispatch --kind followup --resume --worker <NEW TERMINAL> --cli agy --model gemini-4-hydrogen-xhigh/);
+    assert.equal(agyPaneChoice({ kind: "followup", model: "gemini-4-neon-high", pane, worker }).ok, false);
+  });
+
+  test("after a FAIL the pane serves the round only when it already reaches the suggestion", () => {
+    const s = agyFailSuggestion(failedOn(pane));
+    const refused = agyPaneChoice({ kind: "followup", suggestion: s, pane, worker });
+    assert.equal(refused.ok, false);
+    assert.match(refused.message, /round 1 FAILed \(storefront\), so the next round is suggested on gemini-4-neon-xhigh \(tier deep\)/);
+    assert.match(refused.message, /pass --tier standard to stay on this pane/);
+    assert.equal(agyPaneChoice({ kind: "followup", tier: "standard", suggestion: s, pane, worker }).choice.tierSource, "flag");
+
+    const top = { model: "gemini-4-neon-xhigh", tier: "deep", effort: "xhigh", cost: "included" };
+    const reached = agyPaneChoice({ kind: "followup", suggestion: agyFailSuggestion(failedOn(top)), pane: top, worker });
+    assert.equal(reached.ok, true);
+    assert.deepEqual([reached.choice.tier, reached.choice.tierSource, reached.choice.warnings], ["deep", "after-fail", undefined]);
   });
 });

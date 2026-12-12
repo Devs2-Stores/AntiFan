@@ -1,13 +1,13 @@
 # Broadcast (`LJ broadcast`)
 
-> **Terminal & worker:** app AntiFan sở hữu terminal: tạo pane worker bằng `terminal.create`, ghi prompt/followup bằng `LJ dispatch --job <dir> --worker <terminalId>` (hoặc `LJ send`), đọc trạng thái bằng `worker-status.mjs`, đóng đúng pane của Leader bằng `node scripts/leader/close-worker.mjs <terminalId>`.
+> **Terminal & worker:** app AntiFan sở hữu terminal: tạo pane worker bằng `terminal.create`, ghi prompt/followup bằng `LJ dispatch --job <dir> --worker <terminalId>` (hoặc `LJ send`), đọc trạng thái bằng `worker-status.mjs`, đóng đúng pane của Leader bằng `node E:/Work/apps/AntiFan/scripts/leader/close-worker.mjs <terminalId>`.
 
-Gửi một thông điệp ngắn cùng lúc tới các worker còn sống thuộc những job đang mở của Leader (`scripts/leader/broadcast.mjs`, gọi qua `scripts/leader/leader-job.mjs`).
+Gửi một thông điệp ngắn cùng lúc tới các worker còn sống thuộc những job đang mở của Leader (`E:/Work/apps/AntiFan/scripts/leader/broadcast.mjs`, gọi qua `E:/Work/apps/AntiFan/scripts/leader/leader-job.mjs`).
 
 ## Cú pháp
 
 ```text
-node scripts/leader/leader-job.mjs broadcast --text "<one line>" [--all|--idle|--busy] [--job DIR...] [--leader T] [--send]
+node E:/Work/apps/AntiFan/scripts/leader/leader-job.mjs broadcast --text "<one line>" [--all|--idle|--busy] [--job DIR...] [--leader T] [--send]
 ```
 
 ## Chọn worker và phân loại trạng thái
@@ -29,7 +29,7 @@ Khớp quy tắc `terminal.write { message }` trong `src/main/tools/worker-termi
 
 ## Chế độ chạy
 - **Mặc định (plan)**: không gọi `terminal.write`; in từng dòng JSON `type: "target"` kèm `tool: "terminal.write"` và `payload: { sessionId, message }` cùng dòng tổng hợp cuối.
-- **`--send`**: gửi trực tiếp các target `ready` qua `McpStdio` (`scripts/antifan-agent.cjs mcp`, cùng kiểm tra Leader scope với `close-worker.mjs`). Target `deferred` không bị gửi và không bị ép. Nếu `terminal.write` trả `TERMINAL_BUSY` do worker vừa chạy lại, target tự chuyển sang `deferred` (không fail, không ép). Target không thuộc Leader hoặc gặp lỗi khác (`OMP_NOT_RUNNING`, `written: false`, ...) ghi `status: "failed"` và trả exit `1`.
+- **`--send`**: gửi trực tiếp các target `ready` qua `McpStdio` (`E:/Work/apps/AntiFan/scripts/antifan-agent.cjs mcp`, cùng kiểm tra Leader scope với `close-worker.mjs`). Target `deferred` không bị gửi và không bị ép. Nếu `terminal.write` trả `TERMINAL_BUSY` do worker vừa chạy lại, target tự chuyển sang `deferred` (không fail, không ép). Target không thuộc Leader hoặc gặp lỗi khác (`OMP_NOT_RUNNING`, `written: false`, ...) ghi `status: "failed"` và trả exit `1`.
 
 ## Nhật ký `broadcasts.jsonl`
 Mỗi job có worker khớp bộ lọc được append một dòng JSON (`schema: "leader-broadcast/1"`) vào `<jobDir>/broadcasts.jsonl`, gồm: `id`, `at`, `leader`, `job`, `round`, `worker`, `cli`, `filter`, `workerState`, `mode`, `status`, `deferred`, `deferredReason`, `text`, `tool`, `payload`, `sent`, cùng `written`/`writtenAt`/`delivery`/`error` nếu có. Không làm thay đổi `job.json`.

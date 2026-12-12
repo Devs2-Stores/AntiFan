@@ -1,6 +1,6 @@
 # `LJ send`, job worktrees and auto-closing workers
 
-> **Terminal & worker:** app AntiFan sở hữu terminal: tạo pane worker bằng `terminal.create`, ghi prompt/followup bằng `LJ dispatch --job <dir> --worker <terminalId>` (hoặc `LJ send`), đọc trạng thái bằng `worker-status.mjs`, đóng đúng pane của Leader bằng `node scripts/leader/close-worker.mjs <terminalId>`.
+> **Terminal & worker:** app AntiFan sở hữu terminal: tạo pane worker bằng `terminal.create`, ghi prompt/followup bằng `LJ dispatch --job <dir> --worker <terminalId>` (hoặc `LJ send`), đọc trạng thái bằng `worker-status.mjs`, đóng đúng pane của Leader bằng `node E:/Work/apps/AntiFan/scripts/leader/close-worker.mjs <terminalId>`.
 
 ## `LJ send --job DIR --text "<text>"`
 
@@ -13,10 +13,10 @@ One command for every worker state. It reads the job and picks the way itself (`
 | open Agy round | `input` | `terminal.write {input}` then `{key:"enter"}` |
 | open OMP round, worker idle | `message` | `terminal.write {message}` through the broadcast path |
 | open OMP round, worker running/starting/waiting_user | `queue` | `broadcast-queue.jsonl`, flushed when idle, never forced |
-| no open round, or the pane is gone | `followup` | a `followup` round is dispatched with the text as its prompt; `--worker TERMINAL` for a fresh pane, plus `--tier/--model/--cli/--resume/--reason` |
+| no open round, or the pane is gone | `followup` | can create a round; prefer the explicit `LJ dispatch --kind followup ...` command that `LJ assess --job DIR --kind followup --prompt FILE` prints, with a new request id, after proving the previous outcome |
 | closed job | refused | exit 4 |
 
-Only this Leader's own panes are reached (`checkSendScope` + registry owner check). Every send is logged in `<job>/sends.jsonl`. Exit 0 sent, 1 the pane did not take it (the output names the `terminal.write` to repeat), 4 refused. `answer`, `reply`, `broadcast` and `dispatch --kind followup` keep working; use them when you need their exact flags.
+Only this Leader's own panes are reached (`checkSendScope` + registry owner check). Verify the pane model first. Check `<job>/sends.jsonl` for actual deliveries. Exit 0 means the selected route succeeded, not necessarily that a run began; 1 is unconfirmed and 4 refused. After a timeout, inspect the job, queue, actual pane activity and report before another write. `--dry-run` is not a receipt. Never replay a non-idempotent send because of silence.
 
 ## `dispatch --worktree auto`
 

@@ -114,19 +114,22 @@ export function evaluateJobDeps(_dir, job, { jobsRoot = null } = {}) {
   };
 }
 
-/** Suggested dispatch command for an open ready job. */
-export function suggestedDispatchCommand(dir, job, cliScript = DEFAULT_CLI_SCRIPT) {
-  const cli = `node ${fwd(cliScript || DEFAULT_CLI_SCRIPT)}`;
-  const d = fwd(dir);
-  const cwdPart = typeof job?.cwd === "string" && job.cwd.trim() ? ` --cwd ${fwd(job.cwd.trim())}` : "";
-  return `${cli} dispatch --job ${d} --worker <TERMINAL> --tier mechanical|standard|deep${cwdPart}`;
+/**
+ * What to run for an open ready job: assess, which reads the job's task, its rounds and the Gemini quota and prints the
+ * dispatch command with the cli, tier, model, effort and brief that fit (the Leader picks them per job, owner Tài
+ * 13/12/2026). The job's stored cwd needs no flag: dispatch reuses it.
+ */
+export function suggestedDispatchCommand(dir, cliScript = DEFAULT_CLI_SCRIPT) {
+  return `node ${fwd(cliScript || DEFAULT_CLI_SCRIPT)} assess --job ${fwd(dir)}   (prints the dispatch command: cli, tier, model, effort and brief judged from the job's task)`;
 }
 
 /** Scan valid job.json files under `jobsRoot`, optionally filtered to one `leader` terminal. */
 export function scanLeaderJobs({ jobsRoot, leader = null } = {}) {
   let names = [];
   try {
-    names = fs.readdirSync(jobsRoot).sort();
+    names = fs.readdirSync(jobsRoot, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
+      .map((entry) => entry.name).sort();
   } catch {
     return [];
   }
@@ -147,8 +150,7 @@ const byCreatedAndName = (a, b) =>
   (a.createdAt ?? 0) - (b.createdAt ?? 0) || (a.job < b.job ? -1 : a.job > b.job ? 1 : 0);
 
 /** Partition open jobs into `ready` (all deps done or no deps) and `blocked` (pending deps). */
-export function findReadyJobs({ jobsRoot, leader = null, cliScript = DEFAULT_CLI_SCRIPT } = {}) {
-  const entries = scanLeaderJobs({ jobsRoot, leader });
+export function findReadyJobs({ jobsRoot, leader = null, cliScript = DEFAULT_CLI_SCRIPT, entries = scanLeaderJobs({ jobsRoot, leader }) } = {}) {
   const ready = [];
   const blocked = [];
   for (const { dir, job } of entries) {
@@ -171,7 +173,7 @@ export function findReadyJobs({ jobsRoot, leader = null, cliScript = DEFAULT_CLI
         ...base,
         hasDeps: ev.hasDeps,
         unblocked: ev.unblocked,
-        dispatch: suggestedDispatchCommand(dir, job, cliScript),
+        dispatch: suggestedDispatchCommand(dir, cliScript),
       });
     } else {
       blocked.push({
@@ -214,8 +216,7 @@ function formatBoardRow(r) {
  * Enrich `buildBoard` output with `'ready'` (open jobs whose deps are all done) and
  * `'blocked-by-deps'` groups. Preserves `rows`, `needsMe`, and `text` verbatim when no job has deps.
  */
-export function enrichNeedsMeBoard(board, { jobsRoot, leader = null, cliScript = DEFAULT_CLI_SCRIPT } = {}) {
-  const entries = scanLeaderJobs({ jobsRoot, leader });
+export function enrichNeedsMeBoard(board, { jobsRoot, leader = null, cliScript = DEFAULT_CLI_SCRIPT, entries = scanLeaderJobs({ jobsRoot, leader }) } = {}) {
   const byName = new Map();
   for (const { dir, job } of entries) {
     byName.set(job.job ?? path.basename(dir), { dir, job });
@@ -235,7 +236,7 @@ export function enrichNeedsMeBoard(board, { jobsRoot, leader = null, cliScript =
         depGroup: "ready",
         deps: ev.deps,
         ...(dc.chains.length ? { depChain: dc.chains } : {}),
-        dispatch: suggestedDispatchCommand(hit.dir, hit.job, cliScript),
+        dispatch: suggestedDispatchCommand(hit.dir, cliScript),
         needsMe: true,
         blocking: `ready: all ${ev.deps.length} dep${ev.deps.length === 1 ? "" : "s"} done (${ev.deps.map((d) => d.job).join(", ")}): dispatch`,
       };
@@ -330,7 +331,7 @@ export function buildUnblockedEvent(unblocked, { stillWatching = 0 } = {}) {
   };
 }
 
-function collectWatchDirs(jobsRoot, blockedJobs) {
+function collectWatchDirs(jobsRoot, blockedJobs, queueDir) {
   const dirs = [];
   const seen = new Set();
   const add = (candidate) => {
@@ -348,6 +349,7 @@ function collectWatchDirs(jobsRoot, blockedJobs) {
     dirs.push(norm);
   };
   add(jobsRoot);
+  add(queueDir);
   for (const job of blockedJobs) {
     for (const dep of job.pendingDeps ?? []) {
       const prevLen = dirs.length;
@@ -390,8 +392,7 @@ function waitWatchCycle(watchDirs, pollMs, signal) {
     tick = setTimeout(() => finish("tick"), ms);
 
     const onFsEvent = () => {
-      clearTimeout(coalesce);
-      coalesce = setTimeout(() => finish("fs"), coalesceMs);
+      if (!coalesce) coalesce = setTimeout(() => finish("fs"), coalesceMs);
     };
     for (const d of watchDirs) {
       try {
@@ -403,16 +404,7 @@ function waitWatchCycle(watchDirs, pollMs, signal) {
   });
 }
 
-/** Watch blocked jobs and their dependency directories until at least one job unblocks or `signal` aborts. */
-export async function watchDepUnblock({ jobsRoot, leader = null, cliScript = DEFAULT_CLI_SCRIPT, pollMs = 2000, signal = null } = {}) {
-  while (!signal?.aborted) {
-    const state = findReadyJobs({ jobsRoot, leader, cliScript });
-    if (state.unblocked.length > 0) {
-      return { kind: "unblocked", unblocked: state.unblocked };
-    }
-    const watchDirs = collectWatchDirs(jobsRoot, state.blocked);
-    const reason = await waitWatchCycle(watchDirs, pollMs, signal);
-    if (reason === "aborted") break;
-  }
-  return { kind: "aborted" };
+/** Wake the shared wait-any scan. The caller checks dispatch, dependencies and queue together. */
+export function waitForJobChange({ jobsRoot, blocked, queueDir, pollMs, signal }) {
+  return waitWatchCycle(collectWatchDirs(jobsRoot, blocked, queueDir), pollMs, signal);
 }

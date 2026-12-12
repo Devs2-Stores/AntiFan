@@ -22,94 +22,42 @@ export const TIER_ORDER = ["mechanical", "standard", "deep"];
 export const COST_CLASSES = ["included", "paid"];
 export const WORKER_CLIS = ["omp", "agy"];
 export const DEFAULT_WORKER_CLI = "agy";
-export const DEFAULT_AGY_TIER = "deep";
 const MODEL_ID = /^[A-Za-z0-9._/:~-]+$/;
 const DEFAULT_DATA_ROOT = "E:/Work/.antifan-data";
 
 const ANTHROPIC_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 
 /**
- * Models `agy --model <id>` resolves directly (`agy models`, probed with `agy -p` on 01/12/2026): the effort is part of
- * the id, so no --effort/--thinking flag goes with it. An id agy does not know makes `agy -i` fall back to
- * "Orchestrator (Neon)" (a two-phase Neon XHigh planner + executor), which cost ~9 min per small round.
- * Hydrogen is the fast family, Carbon the middle one, Neon the deepest.
+ * Models `agy --model <id>` resolves directly (`agy models`, 13/12/2026: 14 Gemini ids). The effort is part of the id
+ * (gemini-4-<family>-<effort>), so no --effort/--thinking flag reaches agy: dispatch --effort picks the variant of the
+ * family instead. An id agy does not know makes `agy -i` fall back to "Orchestrator (Neon)" (a two-phase Neon XHigh
+ * planner + executor), which cost ~9 min per small round. Hydrogen is the fast family, Carbon the middle one, Neon the
+ * deepest. Turn latency p50/p90 over 9 Leader rounds (13/12/2026): hydrogen-high 4/8 s, hydrogen-medium 5/17 s,
+ * neon-high 11/34 s, neon-medium 13/30 s, neon-xhigh 13/39 s, carbon-medium 13/38 s, carbon-high 17/57 s,
+ * orchestrator-neon 13/45 s: carbon is no faster than neon, so the standard tier runs hydrogen. Every family slows as
+ * the conversation grows (hydrogen 7 s at 40-80K tokens, 19 s past 320K).
  */
+const agyModel = (id, effort, strengths) => ({ id, provider: "google", cost: "included", effort, strengths });
 export const AGY_DEFAULT_CATALOG = Object.freeze({
   models: [
-    {
-      id: "gemini-4-hydrogen-medium",
-      provider: "google",
-      cost: "included",
-      effort: "medium",
-      strengths: "fast Agy worker: mechanical edits, gates, reports, close/review rounds",
-    },
-    {
-      id: "gemini-4-hydrogen-high",
-      provider: "google",
-      cost: "included",
-      effort: "high",
-      strengths: "fast Agy worker that thinks more: scripted checks, sheet/dashboard rounds",
-    },
-    {
-      id: "gemini-4-carbon-medium",
-      provider: "google",
-      cost: "included",
-      effort: "medium",
-      strengths: "balanced Agy worker: small known-cause fixes",
-    },
-    {
-      id: "gemini-4-carbon-high",
-      provider: "google",
-      cost: "included",
-      effort: "high",
-      strengths: "standard Agy worker: targeted fixes, CSS/settings/script changes",
-    },
-    {
-      id: "gemini-4-neon-medium",
-      provider: "google",
-      cost: "included",
-      effort: "medium",
-      strengths: "balanced deep Agy worker: multi-file implementation and diagnosis",
-    },
-    {
-      id: "gemini-4-neon-high",
-      provider: "google",
-      cost: "included",
-      effort: "high",
-      strengths: "deep Agy worker: root-cause-unknown bugs, architecture, Kaizen work",
-    },
-    {
-      id: "gemini-4-neon-xhigh",
-      provider: "google",
-      cost: "included",
-      effort: "xhigh",
-      strengths: "deepest Agy worker: hardest root-cause bugs and architecture",
-    },
-    {
-      id: "gemini-pro-orchestrator-neon",
-      provider: "google",
-      cost: "included",
-      effort: "high",
-      strengths: "Orchestrator Neon: two-phase plan+execute, slowest per round; only for long multi-step work",
-    },
-    {
-      id: "gemini-pro-orchestrator",
-      provider: "google",
-      cost: "included",
-      effort: "high",
-      strengths: "Orchestrator Carbon: multi-step plan+execute work",
-    },
-    {
-      id: "gemini-pro-orchestrator-argon",
-      provider: "google",
-      cost: "included",
-      effort: "high",
-      strengths: "Orchestrator Argon: multi-step plan+execute work",
-    },
+    agyModel("gemini-4-hydrogen-low", "low", "fastest, least thinking: reruns, file moves, one-line edits the task spells out"),
+    agyModel("gemini-4-hydrogen-medium", "medium", "fast: mechanical edits, gates, screenshots, close/review rounds (turn p50 5 s)"),
+    agyModel("gemini-4-hydrogen-high", "high", "fast and careful: known-cause fixes, scripted checks, CSS/settings/script changes (turn p50 4 s)"),
+    agyModel("gemini-4-hydrogen-xhigh", "xhigh", "fast family at its most careful: standard work that FAILed once"),
+    agyModel("gemini-4-carbon-low", "low", "middle family, light thinking (no faster per turn than neon)"),
+    agyModel("gemini-4-carbon-medium", "medium", "middle family: small known-cause fixes (turn p50 13 s)"),
+    agyModel("gemini-4-carbon-high", "high", "middle family: targeted fixes (turn p50 17 s, slower than neon-high)"),
+    agyModel("gemini-4-neon-low", "low", "deep family, light thinking: wide reading with simple edits"),
+    agyModel("gemini-4-neon-medium", "medium", "deep family: multi-file implementation (turn p50 13 s)"),
+    agyModel("gemini-4-neon-high", "high", "deep: root-cause-unknown bugs, architecture, Kaizen work (turn p50 11 s)"),
+    agyModel("gemini-4-neon-xhigh", "xhigh", "deepest: hardest root-cause bugs and architecture, deep work that FAILed (turn p50 13 s)"),
+    agyModel("gemini-pro-orchestrator-neon", "high", "Orchestrator Neon: two-phase plan+execute, slowest per round; only for long multi-step work"),
+    agyModel("gemini-pro-orchestrator", "high", "Orchestrator Carbon: multi-step plan+execute work"),
+    agyModel("gemini-pro-orchestrator-argon", "high", "Orchestrator Argon: multi-step plan+execute work"),
   ],
   tiers: {
     mechanical: { model: "gemini-4-hydrogen-medium", effort: "medium", examples: "fast edits, gates, screenshots, close/review rounds" },
-    standard: { model: "gemini-4-carbon-high", effort: "high", examples: "known-cause fixes, targeted script/CSS/settings changes" },
+    standard: { model: "gemini-4-hydrogen-high", effort: "high", examples: "known-cause fixes, targeted script/CSS/settings changes" },
     deep: { model: "gemini-4-neon-high", effort: "high", examples: "deep diagnosis, multi-module Kaizen, root-cause-unknown bugs" },
   },
 });
@@ -364,14 +312,78 @@ export function resolveChoice({ catalog, kind, tier, model, effort, reason, sugg
   return { ok: true, choice };
 }
 
+const AGY_VARIANT_ID = /^gemini-4-(hydrogen|carbon|neon)(?:-(low|medium|high|xhigh))?$/;
+const AGY_NAME_EFFORT = /(?:^|-)(minimal|low|medium|high|xhigh|max)$/;
+const agyEntry = (id) => AGY_DEFAULT_CATALOG.models.find((m) => m.id === id) ?? null;
+
+/** `{ family, effort }` of a gemini-4 Agy id (effort null for a bare family such as gemini-4-neon); null for any other id. */
+export function agyFamilyOf(id) {
+  const m = AGY_VARIANT_ID.exec(String(id ?? ""));
+  return m ? { family: m[1], effort: m[2] ?? null } : null;
+}
+
+/** The efforts agy publishes `family` at, lowest first. */
+export function agyEffortsOf(family) {
+  return AGY_DEFAULT_CATALOG.models
+    .map((m) => agyFamilyOf(m.id))
+    .filter((f) => f?.family === family && f.effort)
+    .map((f) => f.effort)
+    .sort((a, b) => effortRank(a) - effortRank(b));
+}
+
+/** The Agy id of `family` at `effort`, or null when agy does not publish that variant. */
+export function agyVariant(family, effort) {
+  const id = `gemini-4-${family}-${effort}`;
+  return agyEntry(id) ? id : null;
+}
+
+/** The variant of `family` nearest `effort`: the highest one not above it, else its lowest one. */
+function nearestAgyVariant(family, effort) {
+  const levels = agyEffortsOf(family);
+  if (!levels.length) return null;
+  return agyVariant(family, [...levels].reverse().find((e) => effortRank(e) <= effortRank(effort)) ?? levels[0]);
+}
+
 /**
- * Resolve model choice for `--cli agy` without forcing Anthropic models or OMP `--thinking` levels.
- * Agy encodes reasoning effort in the model id (`*-medium`, `*-high`); `--tier` maps to AGY_DEFAULT_CATALOG.tiers,
- * and `--model <id>` accepts any Gemini model in AGY_DEFAULT_CATALOG as included (no --reason required).
+ * The tier an Agy model serves: the tier that recommends it, else by family (neon deep, carbon standard, hydrogen
+ * standard from effort high up and mechanical below). Null for orchestrators and ids outside the gemini-4 families.
  */
-export function resolveAgyChoice({ kind, tier, model, effort, reason }) {
-  const work = kind === "work" || kind === "followup";
-  const listing = {
+export function tierForAgyModel(id) {
+  const exact = [...TIER_ORDER].reverse().find((t) => AGY_DEFAULT_CATALOG.tiers[t].model === id);
+  if (exact) return exact;
+  const f = agyFamilyOf(id);
+  if (!f?.effort) return null;
+  if (f.family === "neon") return "deep";
+  if (f.family === "carbon") return "standard";
+  return effortRank(f.effort) >= effortRank("high") ? "standard" : "mechanical";
+}
+
+/**
+ * failSuggestion for Agy: after a FAIL on the latest work/followup round, the tier above the one it ran on (its recorded
+ * tier, or tierForAgyModel when higher) and an effort above the one it ran with, as the nearest variant of that tier's
+ * family (a FAIL on deep gemini-4-neon-high suggests gemini-4-neon-xhigh). Null when that round did not fail; tier null
+ * when it ran a model no tier serves.
+ */
+export function agyFailSuggestion(job) {
+  const last = [...(job.rounds ?? [])].reverse().find((r) => (r.kind === "work" || r.kind === "followup") && !r.deadAt);
+  if (!last) return null;
+  const failed = Object.entries(last.verification ?? {}).filter(([, v]) => v?.status === "FAIL").map(([k]) => k);
+  if (!failed.length) return null;
+  const ran = { tier: last.worker?.tier ?? null, model: last.worker?.model ?? null, effort: last.worker?.effort ?? null };
+  const base = { fromRound: last.n, failed, ran };
+  const from = [TIER_ORDER.includes(ran.tier) ? ran.tier : null, tierForAgyModel(ran.model)].filter(Boolean).sort((a, b) => tierRank(b) - tierRank(a))[0] ?? null;
+  if (!from) return { ...base, tier: null, model: null, effort: null };
+  const tier = nextTier(from);
+  const t = AGY_DEFAULT_CATALOG.tiers[tier];
+  const raised = raiseEffort(ran.effort);
+  const family = agyFamilyOf(t.model)?.family;
+  const model = (family && nearestAgyVariant(family, raised ? higherEffort(t.effort, raised) : t.effort)) || t.model;
+  return { ...base, tier, model, effort: agyFamilyOf(model)?.effort ?? t.effort };
+}
+
+/** What an Agy refusal lists so the Leader can choose without opening the catalog. */
+function agyListing() {
+  return {
     cli: "agy",
     tiers: TIER_ORDER.map((t) => {
       const x = AGY_DEFAULT_CATALOG.tiers[t];
@@ -379,45 +391,146 @@ export function resolveAgyChoice({ kind, tier, model, effort, reason }) {
     }),
     models: AGY_DEFAULT_CATALOG.models.map((m) => `${m.id} (${m.cost})`),
   };
-  if (tier !== undefined && !TIER_ORDER.includes(String(tier))) {
-    return fail("USAGE", `--tier must be ${TIER_ORDER.join(", ")}`, listing);
-  }
+}
+
+const agyVariantList = (family) => agyEffortsOf(family).map((e) => `gemini-4-${family}-${e}`).join(", ");
+
+/**
+ * The model and effort of an Agy round and where each came from. Agy takes the effort as part of the id, so --effort
+ * (or a :LEVEL suffix) picks a variant: with --tier the variant of the tier's family (--tier deep --effort xhigh runs
+ * gemini-4-neon-xhigh), with a bare family (--model gemini-4-hydrogen --effort low) that family's. A full id already
+ * names its effort, so a different --effort is refused rather than recorded unapplied; orchestrators and ids outside
+ * the list have no variants. A work/followup round names --tier or --model, or takes the FAIL suggestion
+ * (agyFailSuggestion): nothing falls back to a default model, the assess command recommends one per round. Close and
+ * review rounds default to tier mechanical. A named model records the tier it serves (tierForAgyModel, tierSource
+ * "model"). An id outside the list has an unknown cost and needs --reason.
+ * Returns { ok: true, choice } or { ok: false, code: "USAGE", message, extra }.
+ */
+export function resolveAgyChoice({ kind, tier, model, effort, reason, suggestion = null }) {
+  const work = kind === "work" || kind === "followup";
+  const listing = agyListing();
+  if (tier !== undefined && !TIER_ORDER.includes(String(tier))) return fail("USAGE", `--tier must be ${TIER_ORDER.join(", ")}`, listing);
   const level = effort === undefined ? undefined : String(effort).toLowerCase();
-  if (level !== undefined && !EFFORT_LEVELS.includes(level)) {
-    return fail("USAGE", `--effort ${String(effort)} is not a known effort level (${EFFORT_LEVELS.join(", ")})`, listing);
-  }
+  if (level !== undefined && !EFFORT_LEVELS.includes(level)) return fail("USAGE", `--effort ${String(effort)} is not a known effort level (${EFFORT_LEVELS.join(", ")})`, listing);
   const raw = model === undefined ? null : String(model);
   const modelId = raw === null ? null : stripThinkingLevel(raw);
   if (raw !== null && (!modelId || modelId.startsWith("-") || !MODEL_ID.test(modelId))) {
     return fail("USAGE", `--model "${raw}" is not a plain model id: pass one like gemini-4-neon-high (no spaces, quotes or flags around it)`, listing);
   }
   const suffixLevel = raw === null ? null : thinkingLevelOf(raw);
-  const suffixEffort = EFFORT_LEVELS.includes(suffixLevel) ? suffixLevel : null;
+  const wanted = level ?? (EFFORT_LEVELS.includes(suffixLevel) ? suffixLevel : undefined);
+  const wantedSource = level !== undefined ? "flag" : "model-suffix";
   let picked = null;
   if (tier !== undefined) picked = { tier: String(tier), tierSource: "flag" };
   else if (!work) picked = { tier: "mechanical", tierSource: "kind-default" };
-  else if (model === undefined) picked = { tier: DEFAULT_AGY_TIER, tierSource: "agy-default" };
-  const choice = { tier: picked?.tier ?? null, tierSource: picked?.tierSource ?? null };
-  if (model !== undefined) Object.assign(choice, { model: modelId, modelSource: "flag" });
-  else Object.assign(choice, { model: AGY_DEFAULT_CATALOG.tiers[choice.tier].model, modelSource: "tier" });
-  const entry = AGY_DEFAULT_CATALOG.models.find((m) => m.id === choice.model) ?? null;
-  const nameEffort = /(?:^|-)(minimal|low|medium|high|xhigh|max)$/.exec(choice.model)?.[1] ?? null;
-  if (level !== undefined) Object.assign(choice, { effort: level, effortSource: "flag" });
-  else if (suffixEffort) Object.assign(choice, { effort: suffixEffort, effortSource: "model-suffix" });
-  else if (entry?.effort) Object.assign(choice, { effort: entry.effort, effortSource: nameEffort === entry.effort ? "model-name" : "catalog" });
-  else if (nameEffort) Object.assign(choice, { effort: nameEffort, effortSource: "model-name" });
-  else Object.assign(choice, { effort: null, effortSource: null });
-  choice.cost = entry?.cost ?? "unknown";
-  const why = oneLine(reason);
-  if (choice.cost !== "included" && !why) {
+  else if (model === undefined && suggestion?.tier) picked = { tier: suggestion.tier, tierSource: "after-fail" };
+  if (!picked && model === undefined) {
+    const failed = suggestion ? ` Round ${suggestion.fromRound} FAILed on ${suggestion.ran.model ?? "an unknown model"}, which no tier serves, so there is no tier to climb to.` : "";
     return fail(
       "USAGE",
-      `${choice.model} is not in the built-in agy model list (${AGY_DEFAULT_CATALOG.models.map((m) => m.id).join(", ")}), so its cost is unknown: pass --reason "<why this model>" (stored on the round)`,
+      `pick the Agy worker's model for this round: --tier ${TIER_ORDER.join("|")} [--effort ${agyEffortsOf("hydrogen").join("|")}] or --model <id>; nothing falls back to a default model.${failed} The assess command recommends tier, effort and brief from the task, the job's rounds and the Gemini quota. Tiers: ${listing.tiers.join("; ")}`,
       listing,
     );
   }
-  if (why) choice.reason = why;
-  return { ok: true, choice };
+  const choice = {};
+  if (model !== undefined) {
+    const f = agyFamilyOf(modelId);
+    if (f && !f.effort) {
+      if (wanted === undefined) return fail("USAGE", `--model ${modelId} names a family, not a model: add --effort ${agyEffortsOf(f.family).join("|")} (agy runs ${agyVariantList(f.family)})`, listing);
+      const id = agyVariant(f.family, wanted);
+      if (!id) return fail("USAGE", `agy publishes ${f.family} at ${agyEffortsOf(f.family).join(", ")}, not ${wanted}: pass one of ${agyVariantList(f.family)}`, listing);
+      Object.assign(choice, { model: id, modelSource: "flag", effort: wanted, effortSource: wantedSource });
+    } else if (f) {
+      if (wanted !== undefined && wanted !== f.effort) {
+        const id = agyVariant(f.family, wanted);
+        return fail("USAGE", `--model ${modelId} already runs at effort ${f.effort} (agy takes the effort in the id), so ${wanted} would not apply: pass ${id ? `--model ${id}` : `one of ${agyVariantList(f.family)}`}`, listing);
+      }
+      Object.assign(choice, { model: modelId, modelSource: "flag", effort: f.effort, effortSource: wanted !== undefined ? wantedSource : "model-name" });
+    } else {
+      const entry = agyEntry(modelId);
+      const fixed = entry?.effort ?? AGY_NAME_EFFORT.exec(modelId)?.[1] ?? null;
+      if (wanted !== undefined && wanted !== fixed) {
+        return fail("USAGE", `${modelId} has no effort variants in agy (${fixed ? `it runs at ${fixed}` : "its effort is unknown"}), so --effort ${wanted} would not apply: drop --effort, or pick a gemini-4 model whose id names the effort (${agyVariantList("neon")})`, listing);
+      }
+      Object.assign(choice, { model: modelId, modelSource: "flag", effort: fixed, effortSource: fixed ? (entry?.effort ? "catalog" : "model-name") : null });
+    }
+  } else if (picked.tierSource === "after-fail" && wanted === undefined) {
+    Object.assign(choice, { model: suggestion.model, modelSource: "tier", effort: suggestion.effort, effortSource: "after-fail" });
+  } else {
+    const t = AGY_DEFAULT_CATALOG.tiers[picked.tier];
+    const family = agyFamilyOf(t.model)?.family ?? null;
+    if (wanted === undefined) {
+      Object.assign(choice, { model: t.model, modelSource: "tier", effort: t.effort, effortSource: "tier" });
+    } else {
+      const id = family ? agyVariant(family, wanted) : null;
+      if (!id) return fail("USAGE", `tier ${picked.tier} runs ${family ? `the ${family} family, which agy publishes at ${agyEffortsOf(family).join(", ")}` : `${t.model}, which has no effort variants`}, not ${wanted}: pick one of those, another tier, or --model`, listing);
+      Object.assign(choice, { model: id, modelSource: "tier", effort: wanted, effortSource: wantedSource });
+    }
+  }
+  const byModel = picked ? null : tierForAgyModel(choice.model);
+  const out = { tier: picked?.tier ?? byModel, tierSource: picked?.tierSource ?? (byModel ? "model" : null), ...choice, cost: agyEntry(choice.model)?.cost ?? "unknown" };
+  const why = oneLine(reason);
+  if (out.cost !== "included" && !why) {
+    return fail(
+      "USAGE",
+      `${out.model} is not in the built-in agy model list (${AGY_DEFAULT_CATALOG.models.map((m) => m.id).join(", ")}), so its cost is unknown: pass --reason "<why this model>" (stored on the round)`,
+      listing,
+    );
+  }
+  if (why) out.reason = why;
+  return { ok: true, choice: out };
+}
+
+/**
+ * The choice of a round typed into a live Agy pane, which keeps the model it was launched with (the effort is part of
+ * that id). --model/--effort that resolve to the pane's model are accepted; another model is refused with the way to it:
+ * a new pane, where --resume keeps the conversation. --tier labels the round and warns when the pane sits below it
+ * (TIER_MODEL_MISMATCH). After a FAIL whose suggestion the pane does not reach, a work/followup round without --tier is
+ * refused; otherwise the round keeps the pane's tier. `pane` is the worker record of the pane's latest live round.
+ * Returns { ok: true, choice } (choice.warnings when any) or { ok: false, code: "USAGE", message, extra }.
+ */
+export function agyPaneChoice({ kind, tier, model, effort, reason, suggestion = null, pane, worker = "the worker" }) {
+  const work = kind === "work" || kind === "followup";
+  const listing = agyListing();
+  if (tier !== undefined && !TIER_ORDER.includes(String(tier))) return fail("USAGE", `--tier must be ${TIER_ORDER.join(", ")}`, listing);
+  const newPane = (extra) => `dispatch --kind followup --resume --worker <NEW TERMINAL> --cli agy${extra ? ` ${extra}` : ""}`;
+  if (model !== undefined || effort !== undefined) {
+    const family = agyFamilyOf(pane.model)?.family;
+    const want = resolveAgyChoice({ kind, model: model ?? (family ? `gemini-4-${family}` : pane.model), effort, reason });
+    if (!want.ok) return want;
+    if (want.choice.model !== pane.model) {
+      return fail(
+        "USAGE",
+        `${worker} runs ${pane.model} and a live Agy pane keeps the model it was launched with (the effort is part of the id), so ${want.choice.model} would not apply here. Drop --model/--effort to keep this pane, or move the conversation to a new pane on ${want.choice.model}: ${newPane(`--model ${want.choice.model}`)} (--mode fresh instead of --resume starts it clean)`,
+        listing,
+      );
+    }
+  }
+  const paneTier = tierForAgyModel(pane.model) ?? (TIER_ORDER.includes(pane.tier) ? pane.tier : null);
+  const paneEffort = pane.effort ?? agyFamilyOf(pane.model)?.effort ?? null;
+  let picked;
+  if (tier !== undefined) picked = { tier: String(tier), tierSource: "flag" };
+  else if (!work) picked = { tier: "mechanical", tierSource: "kind-default" };
+  else if (suggestion?.tier && !(paneTier && tierRank(paneTier) >= tierRank(suggestion.tier) && effortRank(paneEffort) >= effortRank(suggestion.effort))) {
+    return fail(
+      "USAGE",
+      `round ${suggestion.fromRound} FAILed (${suggestion.failed.join(", ")}), so the next round is suggested on ${suggestion.model} (tier ${suggestion.tier}), but ${worker} runs ${pane.model} and a live Agy pane keeps its model: a new pane takes the suggestion and keeps the conversation (${newPane("")}); pass --tier ${paneTier ?? TIER_ORDER.join("|")} to stay on this pane`,
+      listing,
+    );
+  } else if (suggestion?.tier) picked = { tier: suggestion.tier, tierSource: "after-fail" };
+  else {
+    const label = TIER_ORDER.includes(pane.tier) ? pane.tier : paneTier;
+    picked = { tier: label, tierSource: label ? "pane" : null };
+  }
+  const out = { tier: picked.tier ?? null, tierSource: picked.tierSource ?? null, model: pane.model, modelSource: "pane", effort: paneEffort, effortSource: paneEffort ? "pane" : null, cost: pane.cost ?? agyEntry(pane.model)?.cost ?? "unknown" };
+  const why = oneLine(reason) || oneLine(pane.reason);
+  if (why) out.reason = why;
+  if (work && out.tier && (!paneTier || tierRank(paneTier) < tierRank(out.tier))) {
+    out.warnings = [
+      `TIER_MODEL_MISMATCH: ${worker} runs ${pane.model}${paneTier ? ` (tier ${paneTier})` : ", which no tier serves"} while tier ${out.tier} recommends ${AGY_DEFAULT_CATALOG.tiers[out.tier].model}: a new pane runs it (${newPane(`--tier ${out.tier}`)})`,
+    ];
+  }
+  return { ok: true, choice: out };
 }
 
 /**

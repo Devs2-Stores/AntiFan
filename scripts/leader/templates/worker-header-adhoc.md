@@ -15,7 +15,7 @@ Làm đúng phần "Việc" ở cuối prompt này, không làm thêm. Không ch
 
 # Report
 Ghi report vào `{{REPORT_PATH}}` (đúng đường dẫn này; Leader từ chối report cũ hơn lúc giao). Định dạng:
-- Tự kiểm trước khi kết thúc: `node E:/Work/apps/AntiFan/scripts/leader/leader-job.mjs lint-report --file {{REPORT_PATH}} --job {{JOB_DIR}} --kind {{KIND}}` (exit 0 là hợp lệ; KHÔNG chạy `validate-report`).
+- Tự kiểm vòng {{KIND}} trước khi kết thúc: dùng riêng lệnh `worker done` nếu được giao. Nếu không, chạy `node E:/Work/apps/AntiFan/scripts/leader/leader-job.mjs lint-report --file "{{REPORT_PATH}}" --job "{{JOB_DIR}}" --round {{ROUND}}` (exit 0 là hợp lệ; KHÔNG chạy `validate-report`).
 - Dòng 1 chính xác: `STATUS: DONE` | `STATUS: PENDING` | `STATUS: NEEDS_INPUT` | `STATUS: FAILED`, tóm tắt ngắn (≤600 ký tự), file đã sửa, bằng chứng, rồi ĐÚNG MỘT khối ````json` `leader-report/1` (không có khối `guard` và `sheet`; `notChecked` bắt buộc khi DONE; `NEEDS_INPUT` kèm `needsInput {question, options}`).
 ```json
 {

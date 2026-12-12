@@ -1,6 +1,6 @@
 # Orchestration lane
 
-> **Terminal & worker:** app AntiFan sở hữu terminal: tạo pane worker bằng `terminal.create`, ghi prompt/followup bằng `LJ dispatch --job <dir> --worker <terminalId>` (hoặc `LJ send`), đọc trạng thái bằng `worker-status.mjs`, đóng đúng pane của Leader bằng `node scripts/leader/close-worker.mjs <terminalId>`.
+> **Terminal & worker:** app AntiFan sở hữu terminal: tạo pane worker bằng `terminal.create`, ghi prompt/followup bằng `LJ dispatch --job <dir> --worker <terminalId>` (hoặc `LJ send`), đọc trạng thái bằng `worker-status.mjs`, đóng đúng pane của Leader bằng `node E:/Work/apps/AntiFan/scripts/leader/close-worker.mjs <terminalId>`.
 
 REQUIRED before dispatching more than one worker at a time, before deciding a
 worker is stalled, and before writing a multi-job plan. This file ports the
@@ -16,23 +16,21 @@ list is not available here.
 
 ## 1. Dispatch lane: start, then stop watching
 
-The rule is: "start the whole stage from one command, then end your turn".
-AntiFan equivalent:
+Dispatch the ready stage, then wait on events rather than polling:
 
 1. Plan the stage offline: one job per worker, disjoint `--files`, `--after`
    for real dependencies, `--worktree auto` for any two writers that could
    touch the same tree.
 2. `LJ init` + `fill-task` every job **before** the first `terminal.create`.
    A job created after the stage started is a re-plan, not a dispatch.
-3. Create panes and `dispatch` them in one batch (capacity permitting), then
-   arm **one** `wait-any --mine` (bash `async:true`, `timeout:0`) and end your
-   turn. Never a per-job waiter, never a polling loop, never `while true`
-   around `status`.
-4. A second waiter replaces the first. Two live waiters double-count wakes and
-   race `answer`; kill the old one in the same breath.
+3. Create panes, dispatch and verify delivery in one batch (capacity permitting).
+   Run **one** `LJ wait-any --validate` (bash `timeout:0`); if backgrounded,
+   use `wait` for that process. Handle the winner and `alsoReady` per
+   `ledger-and-rounds.md` before rearming. Never poll `status`.
+4. Keep only one waiter for your scope. Reuse your existing waiter or retire it cleanly before replacing it; never stop another Leader's process.
 
-Do not turn "up to ~4 in parallel" into a fixed number: the cap is
-`LEADER_MAX_LIVE_WORKERS` (default 4, `--allow-busy-host` overrides) plus the
+Do not fan out to the configured cap. Admission is bounded by
+`LEADER_MAX_LIVE_WORKERS` (default 8 per Leader) plus the
 real gates `dispatch` already applies (RAM, disk, IDE-suffix route, credential
 block, OVERLAP, deps). Those gates are the admission evidence; a worker that
 would only wait is not a worker.
@@ -90,13 +88,8 @@ rerunnable command has not, even when it is green.
 
 ## 4. Route and scope discipline (AK scope gate)
 
-- Current worker set is `agy` by default, `omp` on fallback (owner, 02/12/2026).
-  A fallback is a **route change**: it is already recorded as
-  `round.worker.cliFallback` and warns on stderr — repeat it to the owner; never
-  let a fallback silently raise or lower the tier.
-- `--tier`/`--model`/`--effort` are floors, not menu items: `deep` work does not
-  drop to `mechanical` because a pane is busy, and a paid model needs `--reason`.
-  After a FAIL the ledger already suggests one tier up (`afterFail`); take it.
+- Every AGY round, including retry, review and close, names the model `LJ assess` printed for it (mechanical `gemini-4-hydrogen-medium`, standard `gemini-4-hydrogen-high`, deep `gemini-4-neon-high`). Reject `cliFallback`, an unknown or a different model before delivery; a live pane keeps its model, so a followup goes there only when assess said so. Never silently change providers.
+- An OMP route requires `--cli omp --reason "<why>"` and suitable effort: assess picks it when the Gemini quota is spent, agy is missing or the work is Shopify. Any other OMP use needs explicit authorization; a paid route also requires budget approval.
 - Widening is visible: more jobs, a new repo, `--allow-busy-host`,
   `--allow-overlap`, `--ignore-deps`, `--allow-extra-round` are all
   scope-widening flags. Each needs the reason the owner would accept, and each
@@ -119,16 +112,16 @@ rerunnable command has not, even when it is green.
 - The Leader never edits code: it holds the tree, reviews diffs, and merges.
 - Builds in a fresh `wt/<slug>` have no incremental gain and cost 1-1.3 GB each;
   two at once already paged this 16 GB box (02/12/2026, 22,948 hard faults/s).
-  Run every worker build through `node scripts/leader/tsc-slot.mjs --slots 2 --
+  Run every worker build through `node E:/Work/apps/AntiFan/scripts/leader/tsc-slot.mjs --slots 2 --
   <build command>` (wait-for-slot, stale locks reclaimed) instead of plain
   `tsc`/`npm run check`, and put that command in the round prompt.
 
 ## 6. Gates instead of improvised questions
 
-A step that needs the owner (restart the app, push, login, spend, delete) is a
-gate: `LJ gate-create`, shown by `board`/`status`, resolved by `LJ gate-resolve`
-with the owner's words. Do not encode it as a `NEEDS_INPUT` round the worker
-invented, and do not decide it yourself because the worker asked.
+For a step that requires owner authorization under §4b, create `LJ gate-create`,
+track it with `LJ status` and use `LJ gate-resolve` with the owner's exact words.
+A worker can signal `NEEDS_INPUT`, but the question is not consent. Keep the
+round parked instead of spending another one to ask it again.
 
 Questions a worker asks that `leader-discipline.md` §4b already allows the
 Leader to answer (restart a dev server it started, pick its model, close it,
@@ -139,13 +132,9 @@ never become gates.
 
 1. **Inspect**: `LJ read`, `LJ status`, artifact mtime, `LJ overlap`. Classify:
    real failure, stall, drift, or your own monitoring bug.
-2. **Nudge once per distinct symptom**: `LJ send --kind message` (agy: the dialog
-   nudge path). Two nudges maximum (`AGY_MAX_NUDGES`), then escalate.
-3. **Retry as a new round** with the previous round abandoned and the cause
-   written into the prompt. Never re-dispatch identical text against an
-   unchanged cause.
-4. **Re-scope**: split the job, narrow `--files`, raise the tier, change the
-   worker CLI.
+2. **Resolve delivery first**: inspect `request-show` for a mutation, then pane activity and the report. `LJ send --job DIR --text "..." --dry-run` previews a route only. Never nudge a busy pane or repeat an ambiguous write.
+3. **Retry as a new round** only with the prior execution resolved. Use `--retry-of N`, new request id and the same required model. Name the cause and remaining work.
+4. **Re-scope**: split the job or narrow file ownership. Do not swap providers to escape a gate.
 5. **Block**: `worker_dead`/`needs_input` is reported to the owner with the
    probe evidence, not papered over.
 

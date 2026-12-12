@@ -1,6 +1,6 @@
 # Idempotent mutating commands (`--request-id` and `request-show`)
 
-Reference for `leader-job.mjs` (`LJ`) and `scripts/leader/request-ledger.mjs`. Keeps retries after a timeout, disconnect, or double invocation from creating duplicate rounds, answers, approvals, or verification records.
+Reference for `leader-job.mjs` (`LJ`) and `E:/Work/apps/AntiFan/scripts/leader/request-ledger.mjs`. Keeps retries after a timeout, disconnect, or double invocation from creating duplicate rounds, answers, approvals, or verification records.
 
 ## Supported commands
 
