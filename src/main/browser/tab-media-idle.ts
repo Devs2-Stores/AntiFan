@@ -10,6 +10,10 @@
  * This policy freezes that work instead of destroying the page: CSS animations pause, transitions are
  * cut, and playing media is paused and remembered, so returning to the tab resumes it. Nothing is
  * unloaded, so no form state, scroll position or session is lost — the reversible half of hibernation.
+ *
+ * Audible playback is never frozen: switching to another window must not stop what the person is
+ * listening to. Only a silent page is worth freezing, and that is also where a pinned animation loop
+ * spends the core. An audible tab stays alive, so hibernation's own audible refusal keeps applying.
  */
 
 /** How long a tab must be out of sight before its media is paused. */
@@ -23,7 +27,7 @@ export interface MediaIdleFacts {
   windowVisibleAndFocused: boolean;
   /** Ms since the tab was last presented or received input. */
   idleMs: number;
-  /** Page is emitting sound, or the window is idle long enough that an animation is the reason. */
+  /** A pane of the tab is emitting sound right now. Playback outlives focus, so it refuses the pause. */
   playing: boolean;
   /** An agent/MCP/CDP session owns this tab right now. */
   agentPlane: boolean;
@@ -42,6 +46,7 @@ export type MediaIdleRefusal =
   | 'window-in-use'
   | 'agent-plane'
   | 'unload-veto'
+  | 'audible-media'
   | 'not-idle'
   | 'not-playing';
 
@@ -57,8 +62,9 @@ export function shouldPauseIdleMedia(facts: MediaIdleFacts): MediaIdleDecision {
   if (facts.agentPlane) return { pause: false, reason: 'agent-plane' };
   if (facts.unloadVetoed) return { pause: false, reason: 'unload-veto' };
   if (facts.windowVisibleAndFocused) return { pause: false, reason: 'window-in-use' };
+  if (facts.playing) return { pause: false, reason: 'audible-media' };
   if (facts.idleMs < MEDIA_IDLE_MS) return { pause: false, reason: 'not-idle' };
-  if (!facts.playing && !facts.presented) return { pause: false, reason: 'not-playing' };
+  if (!facts.presented) return { pause: false, reason: 'not-playing' };
   return { pause: true };
 }
 

@@ -1,9 +1,10 @@
 /**
- * Idle-media policy: pausing has to be reversible and must never touch the tab the user is on, a
- * tab an agent is driving, or a page that vetoed unloading. The sweep acts on `pause: true`, so the
- * refusals matter as much as the decision.
+ * Idle-media policy: pausing has to be reversible and must never touch the tab the user is on, a tab
+ * an agent is driving, audible playback, or a page that vetoed unloading. The sweep acts on
+ * `pause: true`, so the refusals matter as much as the decision.
  */
 import { after, before, describe, it } from 'node:test';
+import { EventEmitter } from 'node:events';
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -56,8 +57,14 @@ const idle: MediaIdleFacts = {
 };
 
 describe('shouldPauseIdleMedia', () => {
-  it('pauses media in a window nobody is looking at once it is idle', () => {
-    assert.deepEqual(shouldPauseIdleMedia(idle), { pause: true });
+  it('pauses a silent tab nobody is looking at once it is idle', () => {
+    assert.deepEqual(shouldPauseIdleMedia({ ...idle, playing: false, presented: true }), { pause: true });
+  });
+
+  it('never pauses audible playback, however long the window stays inactive', () => {
+    assert.deepEqual(shouldPauseIdleMedia(idle), { pause: false, reason: 'audible-media' });
+    assert.deepEqual(shouldPauseIdleMedia({ ...idle, idleMs: MEDIA_IDLE_MS * 10 }), { pause: false, reason: 'audible-media' });
+    assert.deepEqual(shouldPauseIdleMedia({ ...idle, presented: true }), { pause: false, reason: 'audible-media' });
   });
 
   it('never touches a tab while its window is focused and visible', () => {
@@ -66,8 +73,9 @@ describe('shouldPauseIdleMedia', () => {
   });
 
   it('waits out the idle floor exactly', () => {
-    assert.deepEqual(shouldPauseIdleMedia({ ...idle, idleMs: MEDIA_IDLE_MS - 1 }), { pause: false, reason: 'not-idle' });
-    assert.deepEqual(shouldPauseIdleMedia({ ...idle, idleMs: MEDIA_IDLE_MS }), { pause: true });
+    const silent: MediaIdleFacts = { ...idle, playing: false, presented: true };
+    assert.deepEqual(shouldPauseIdleMedia({ ...silent, idleMs: MEDIA_IDLE_MS - 1 }), { pause: false, reason: 'not-idle' });
+    assert.deepEqual(shouldPauseIdleMedia({ ...silent, idleMs: MEDIA_IDLE_MS }), { pause: true });
   });
 
   it('leaves an agent-driven tab alone', () => {
@@ -84,13 +92,14 @@ describe('shouldPauseIdleMedia', () => {
   });
 
   // Approved scope: an unfocused window counts as out of sight even when its page is presented and
-  // still on screen, because that page can sit beside the focused window and keep a core busy. The
-  // host exempts agent/MCP/CDP-bound tabs, so a theme QA capture never runs against a frozen page,
-  // and activating the tab thaws it immediately.
+  // still on screen, because that page can sit beside the focused window and keep a core busy. Only
+  // silent pages are frozen — audible playback is refused above — and the host exempts
+  // agent/MCP/CDP-bound tabs, so a theme QA capture never runs against a frozen page; activating the
+  // tab thaws it immediately.
   it('freezes the presented page of an unfocused window, but never of a focused one', () => {
-    assert.deepEqual(shouldPauseIdleMedia({ ...idle, presented: true }), { pause: true });
-    assert.deepEqual(shouldPauseIdleMedia({ ...idle, presented: true, windowVisibleAndFocused: true }), { pause: false, reason: 'window-in-use' });
-    assert.deepEqual(shouldPauseIdleMedia({ ...idle, presented: true, agentPlane: true }), { pause: false, reason: 'agent-plane' });
+    assert.deepEqual(shouldPauseIdleMedia({ ...idle, playing: false, presented: true }), { pause: true });
+    assert.deepEqual(shouldPauseIdleMedia({ ...idle, playing: false, presented: true, windowVisibleAndFocused: true }), { pause: false, reason: 'window-in-use' });
+    assert.deepEqual(shouldPauseIdleMedia({ ...idle, playing: false, presented: true, agentPlane: true }), { pause: false, reason: 'agent-plane' });
   });
 });
 
@@ -477,5 +486,102 @@ describe('NativeTabHost pauseIdleMedia / resumeIdleMedia', () => {
     await new Promise((r) => setTimeout(r, 15));
     assert.deepEqual(removed, ['css-key-focus']);
     assert.equal((host.mediaFrozenTabs as Map<string, string[]>).has('tab-1'), false);
+  });
+
+  it('reseats the idle clock when the window loses attention instead of counting from the last switch', () => {
+    const host = Object.create(NativeTabHost.prototype) as unknown as Record<string, unknown>;
+    const presented = {
+      lastActiveAt: 1000,
+      state: { hibernated: false, isLoading: false },
+      view: { webContents: { id: 71, isDestroyed: () => false } },
+    };
+    const background = {
+      lastActiveAt: 1000,
+      state: { hibernated: false, isLoading: false },
+      view: { webContents: { id: 72, isDestroyed: () => false } },
+    };
+    host.shell = { lentForCapture: true };
+    host.tabs = new Map([['tab-1', presented], ['tab-2', background]]);
+    host.activeTabId = 'tab-1';
+    host.windowBlurredAtMs = null;
+    const before = Date.now();
+    (host as unknown as { noteWindowBlurred: () => void }).noteWindowBlurred();
+    assert.ok(presented.lastActiveAt >= before, 'blur must reseat the presented tab clock');
+    assert.equal(background.lastActiveAt, 1000, 'a background tab keeps its own clock');
+    presented.lastActiveAt = 1000;
+    (host as unknown as { noteWindowMinimized: () => void }).noteWindowMinimized();
+    assert.ok(presented.lastActiveAt >= before, 'minimize must reseat it too');
+    presented.lastActiveAt = 1000;
+    (host as unknown as { noteWindowHidden: () => void }).noteWindowHidden();
+    assert.ok(presented.lastActiveAt >= before, 'hide must reseat it too');
+  });
+
+  it('freezes only silent pages: an audible tab of an unfocused window keeps playing', async () => {
+    const makeWindow = (focused: boolean) => Object.assign(new EventEmitter(), {
+      isDestroyed: () => false,
+      isVisible: () => true,
+      isMinimized: () => false,
+      isFocused: () => focused,
+    });
+    const hostWin = makeWindow(false);
+    const shellWin = makeWindow(false);
+    const inserted: string[] = [];
+    let audible = true;
+    const tab = {
+      lastActiveAt: Date.now() - 60 * 60 * 1000,
+      state: { hibernated: false, isLoading: false },
+      view: {
+        webContents: {
+          id: 73,
+          isDestroyed: () => false,
+          insertCSS: async (css: string) => { inserted.push(css); return 'css-audible'; },
+          removeInsertedCSS: () => {},
+          executeJavaScript: async () => 1,
+          isCurrentlyAudible: () => audible,
+          isDevToolsOpened: () => false,
+        },
+      },
+      mobileView: null,
+    };
+    const host = Object.create(NativeTabHost.prototype) as unknown as Record<string, unknown>;
+    host.shell = { window: shellWin, presentingWindow: hostWin, lentForCapture: true };
+    host.tabs = new Map([['tab-1', tab]]);
+    host.activeTabId = 'tab-1';
+    host.tabOrder = ['tab-1'];
+    host.automationTabId = null;
+    host.mediaFrozenTabs = new Map();
+    host.mediaFrozenMeta = new Map();
+    host.playingMediaPanes = new Set();
+    host.unloadVetoedTabIds = new Set();
+    host.hibernatingTabIds = new Set();
+    host.hibernationBoundTabIds = () => new Set();
+    host.hibernationCdpBoundTabIds = () => new Set();
+    host.isTabPlayingMedia = () => false;
+    host.broadcastState = () => {};
+    host.schedulePersist = () => {};
+    host.persistSync = () => {};
+    host.disposeChildViewContents = () => {};
+    host.releaseTerminalSubscriptions = () => {};
+    host.clearCaptureHostIdleReap = () => {};
+    host.cleanupWebContents = () => {};
+    host.networkTracker = { dispose: () => {} };
+    host.previewWatcherPool = new Map();
+    host.terminalWindows = new Map();
+    host.terminalWindowMeta = new Map();
+    host.terminalDisplayedSessions = new Map();
+    host.tabPreviewUnsubscribers = new Map();
+    host.claimTerminalWindowsLeftBehind = () => {};
+    host.windowOwnerKey = () => 'test';
+    host.isDisposed = false;
+
+    const sweep = () => (host as unknown as { sweepIdleMedia: () => Promise<void> }).sweepIdleMedia();
+    await sweep();
+    assert.deepEqual(inserted, [], 'audible playback must never be frozen');
+    assert.equal((host.mediaFrozenTabs as Map<string, string[]>).size, 0);
+
+    audible = false;
+    await sweep();
+    assert.deepEqual(inserted, [MEDIA_FREEZE_CSS], 'a silent page is still frozen once it is out of sight');
+    assert.equal((host.mediaFrozenTabs as Map<string, string[]>).has('tab-1'), true);
   });
 });

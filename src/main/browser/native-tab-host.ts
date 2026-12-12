@@ -7365,14 +7365,26 @@ export class NativeTabHost extends EventEmitter {
 
   public noteWindowHidden(): void {
     this.hostWindowExplicitlyHidden = true;
+    this.stampPresentedTabAttention();
     this.setChromeQuietMode(true);
     this.detachTabViewsForHiddenHost();
   }
 
   public noteWindowMinimized(): void {
     this.hostWindowExplicitlyHidden = true;
+    this.stampPresentedTabAttention();
     this.setChromeQuietMode(true);
     this.detachTabViewsForHiddenHost();
+  }
+
+  /**
+   * The idle-media floor counts from when the user stopped watching the presented tab, not from the
+   * last tab switch: without this, a tab opened an hour ago is frozen a minute after the window loses
+   * focus, long before the page has been out of sight for five minutes.
+   */
+  private stampPresentedTabAttention(): void {
+    const tab = this.activeTabId ? this.tabs?.get(this.activeTabId) : undefined;
+    if (tab) tab.lastActiveAt = Date.now();
   }
 
   private detachTabViewsForHiddenHost(): void {
@@ -7392,6 +7404,7 @@ export class NativeTabHost extends EventEmitter {
 
   public noteWindowBlurred(): void {
     this.windowBlurredAtMs = Date.now();
+    this.stampPresentedTabAttention();
     // Quiet mode: this window's chrome surfaces pause every perpetual animation
     // (see `af-quiet` in toolbar.css / standalone.css). A window nobody is watching
     // should cost zero repaint frames — under a saturated GPU process those pulses
@@ -12448,6 +12461,7 @@ export class NativeTabHost extends EventEmitter {
       if (decision.pause) {
         await this.pauseIdleMedia(id);
       } else if (this.mediaFrozenTabs?.has(id) && (focused || decision.reason === 'personal-owner' || decision.reason === 'window-in-use' || decision.reason === 'agent-plane' || decision.reason === 'not-idle')) {
+      } else if (this.mediaFrozenTabs?.has(id) && (focused || decision.reason === 'window-in-use' || decision.reason === 'agent-plane' || decision.reason === 'audible-media' || decision.reason === 'not-idle')) {
         this.resumeIdleMedia(id);
       }
     }
@@ -12480,8 +12494,9 @@ export class NativeTabHost extends EventEmitter {
     // The user can come back while the page is answering: a focus in that window, a switch to this
     // tab or input in it already ran (or skipped) the thaw while there was nothing recorded yet. Undo
     // the freeze we just applied instead of leaving the tab frozen in front of the user until the
-    // next sweep.
-    const win = this.shell?.window;
+    // next sweep. Same window the sweep probed — in WebHub mode that is the shared window, not the
+    // project's hidden shell.
+    const win = this.shell?.presentingWindow ?? this.shell?.window;
     const windowVisibleAndFocused = Boolean(
       win && !win.isDestroyed()
         && (typeof win.isVisible !== 'function' || win.isVisible())

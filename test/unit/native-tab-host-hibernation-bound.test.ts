@@ -103,11 +103,19 @@ describe('hibernation bound-tab lookup', () => {
     assert.deepEqual(pauseCalls, []);
   });
 
-  it('a healthy registry lets an idle unbound tab with audible media be frozen', async () => {
+  it('a healthy registry lets an idle unbound silent tab be frozen', async () => {
     const { host, pauseCalls } = createHost(false);
-    host.tabs.get('idle-tab').view.webContents.isCurrentlyAudible = () => true;
+    host.activeTabId = 'idle-tab';
     await host.sweepIdleMedia();
     assert.deepEqual(pauseCalls, ['idle-tab']);
+  });
+
+  it('leaves an audible idle tab playing even when no agent owns it', async () => {
+    const { host, pauseCalls } = createHost(false);
+    host.activeTabId = 'idle-tab';
+    host.tabs.get('idle-tab').view.webContents.isCurrentlyAudible = () => true;
+    await host.sweepIdleMedia();
+    assert.deepEqual(pauseCalls, []);
   });
 
   it('a CDP probe that throws keeps that tab awake', async () => {
