@@ -78,14 +78,14 @@ function argumentForms(forms) {
 }
 
 const definitions = [
-  ['anti.browser.tabs.list', 'List tabs w/ osPid', { all: { type: 'boolean', default: false }, affiliatedOnly: { type: 'boolean' }, projectId: { type: 'string' }, fields: { type: 'array', items: { type: 'string' } }, limit: { type: 'number' }, urlContains: { type: 'string' } }],
+  ['anti.browser.tabs.list', 'List tabs', { all: { type: 'boolean', default: false }, affiliatedOnly: { type: 'boolean' }, projectId: { type: 'string' }, fields: { type: 'array', items: { type: 'string' } }, limit: { type: 'number' }, urlContains: { type: 'string' } }],
   ['anti.browser.tabs.get', 'Get tab row', { tabId: { type: 'string' }, projectId: { type: 'string' } }, [], [], 'tabId'],
-  ['anti.browser.tabs.create', 'Open tab', { url: { type: 'string' }, activate: { type: 'boolean' }, anchorTabId: { type: 'string' }, ephemeral: { type: 'boolean' }, devicePresetId: { type: 'string' }, mobile: { type: 'boolean' }, projectId: { type: 'string' }, workspacePath: { type: 'string' }, bind: { type: 'boolean' }, cookieJar: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{1,39}$' } }],
+  ['anti.browser.tabs.create', 'Open tab', { url: { type: 'string' }, waitUntil: { type: 'string', enum: ['commit', 'domcontentloaded', 'load', 'dom-stable'] }, waitForSelector: { type: 'string' }, timeoutMs: { type: 'number' }, activate: { type: 'boolean' }, anchorTabId: { type: 'string' }, ephemeral: { type: 'boolean' }, devicePresetId: { type: 'string' }, mobile: { type: 'boolean' }, projectId: { type: 'string' }, workspacePath: { type: 'string' }, bind: { type: 'boolean' }, cookieJar: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{1,39}$' } }],
   ['anti.browser.tabs.activate', 'Activate tab', { tabId: { type: 'string' }, restoreWindow: { type: 'boolean' } }, ['tabId']],
   ['anti.browser.tabs.close', 'Close tab', { tabId: { type: 'string' } }, ['tabId']],
   ['anti.browser.rebind_target', 'Rebind tab', { tabId: { type: 'string' } }, ['tabId']],
   ['anti.browser.set_automation_target', 'Set target tab', { tabId: { type: 'string' } }, ['tabId']],
-  ['anti.browser.navigate', 'Navigate tab', { ...INCLUDE_EFFECTS_PROPERTY, url: { type: 'string' }, tabId: { type: 'string' }, timeoutMs: { type: 'number', description: 'ms (def 20s, max 60000)' }, waitUntil: { type: 'string', enum: ['commit', 'domcontentloaded', 'load'] } }, ['url'], [], 'tabId'],
+  ['anti.browser.navigate', 'Navigate tab', { ...INCLUDE_EFFECTS_PROPERTY, url: { type: 'string' }, tabId: { type: 'string' }, timeoutMs: { type: 'number', description: '20s, max 60000ms' }, waitUntil: { type: 'string', enum: ['commit', 'domcontentloaded', 'load', 'dom-stable'] }, waitForSelector: { type: 'string' } }, ['url'], [], 'tabId'],
   ['anti.browser.reload', 'Reload tab', { ...INCLUDE_EFFECTS_PROPERTY, tabId: { type: 'string' } }, [], [], 'tabId'],
   ['anti.inspect.dom', 'Read DOM', { selector: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
   ['anti.inspect.console', 'Read console logs', { tabId: { type: 'string' }, level: { type: 'number' } }, [], [], 'tabId'],
@@ -142,7 +142,7 @@ const definitions = [
   ['anti.inspect.styles', 'Computed CSS', { selector: { type: 'string' }, ref: { type: 'string' }, properties: { type: 'array', items: { type: 'string' } }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
   ['anti.inspect.region', 'Region bounds', { x: { type: 'number' }, y: { type: 'number' }, width: { type: 'number' }, height: { type: 'number' }, selector: { type: 'string' }, ref: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
   ['anti.trace.interaction', 'Trace action', { action: { type: 'string', enum: ['click', 'hover', 'focus', 'type', 'scroll'] }, selector: { type: 'string' }, ref: { type: 'string' }, text: { type: 'string' }, deltaY: { type: 'number' }, settleMs: { type: 'number' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, ['action'], [], 'tabId'],
-  ['anti.visual.compare', 'Visual compare', { baselineScreenshotRef: { type: 'string' }, baselineRef: { type: 'string' }, comparisonTabId: { type: 'string' }, tolerance: { type: 'number' }, selector: { type: 'string' }, clipRect: { type: 'object', properties: { x: { type: 'number' }, y: { type: 'number' }, width: { type: 'number' }, height: { type: 'number' } } }, maskSelectors: { type: 'array', items: { type: 'string' } }, maskOptionalSelectors: { type: 'array', items: { type: 'string' } }, normalizeScroll: { type: 'boolean' }, fullPage: { type: 'boolean' }, useDefaultWidgetMasks: { type: 'boolean' }, leaseToken: { type: 'string' }, trackedSelectors: { type: 'array', items: { type: 'string' } }, heightTolerance: { type: 'number' }, allowHeightDrift: { type: 'boolean' }, maxGeometryDeltaPx: { type: 'number' }, expectedUrl: { type: 'string' }, expectedTargetUrl: { type: 'string' }, expectedBaselineUrl: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
+  ['anti.visual.compare', 'Visual compare', { baselineScreenshotRef: { type: 'string' }, baselineRef: { type: 'string' }, comparisonTabId: { type: 'string' }, tolerance: { type: 'number' }, selector: { type: 'string' }, clipRect: { type: 'object', properties: { x: { type: 'number' }, y: { type: 'number' }, width: { type: 'number' }, height: { type: 'number' } } }, maskSelectors: { type: 'array', items: { type: 'string' } }, maskOptionalSelectors: { type: 'array', items: { type: 'string' } }, ignoreSelectors: { type: 'array', items: { type: 'string' } }, freezeMedia: { type: 'boolean' }, isolateTrackers: { type: 'boolean' }, normalizeScroll: { type: 'boolean' }, fullPage: { type: 'boolean' }, useDefaultWidgetMasks: { type: 'boolean' }, leaseToken: { type: 'string' }, trackedSelectors: { type: 'array', items: { type: 'string' } }, heightTolerance: { type: 'number' }, allowHeightDrift: { type: 'boolean' }, maxGeometryDeltaPx: { type: 'number' }, expectedUrl: { type: 'string' }, expectedTargetUrl: { type: 'string' }, expectedBaselineUrl: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
   ['anti.visual.promote_baseline', 'Promote baseline', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, fullPage: { type: 'boolean' }, clipRect: { type: 'object', properties: { x: { type: 'number' }, y: { type: 'number' }, width: { type: 'number' }, height: { type: 'number' } } }, materializeDataSrc: { type: 'boolean' } }, [], [], 'tabId'],
   ['anti.media.freeze', 'Freeze media', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, freeze: { type: 'boolean' } }, [], [], 'tabId'],
   ['anti.layout.compare_candidates', 'Compare CSS', { tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, scopeSelector: { type: 'string' }, candidates: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, label: { type: 'string' }, css: { type: 'string' } }, required: ['id', 'css'] } }, breakpoints: { type: 'array', items: { type: 'number' } }, settleMs: { type: 'number' }, includeBaseline: { type: 'boolean' } }, ['scopeSelector', 'candidates'], [], 'tabId'],
@@ -166,7 +166,7 @@ const definitions = [
   ['anti.agent.sequence', 'Run actions.', { ...EXPECT_URL_PROPERTY, ...INCLUDE_EFFECTS_PROPERTY, actions: SEQUENCE_STEPS_PROPERTY, steps: { ...SEQUENCE_STEPS_PROPERTY }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] }, stopOnError: { type: 'boolean' } }, [], [{ required: ['actions'] }, { required: ['steps'] }], 'tabId'],
   ['anti.artifact.read', 'Read artifact', { artifactId: { type: 'string' }, offset: { type: 'number' }, limit: { type: 'number' } }, ['artifactId']],
   ['anti.artifact.stat', 'Artifact stat', { artifactId: { type: 'string' } }, ['artifactId']],
-  ['browser.wait', 'Wait condition/timeout (clamped: true).', { condition: { type: 'string', enum: ['selector', 'url', 'navigation', 'dom-stable', 'network', 'actionability', 'generation', 'ref', 'document_loaded', 'url_match', 'network_idle', 'dom_stable', 'images-settled', 'timeout'] }, type: { type: 'string', enum: ['selector', 'url', 'navigation', 'dom-stable', 'network', 'actionability', 'generation', 'ref', 'document_loaded', 'url_match', 'network_idle', 'dom_stable', 'images-settled', 'timeout'] }, selector: { type: 'string' }, ref: { type: 'string' }, urlPattern: { type: 'string' }, url: { type: 'string' }, minGeneration: { type: 'number' }, state: { type: 'string', enum: ['attached', 'visible', 'actionable', 'detached', 'hidden'] }, timeoutMs: { type: 'number', description: 'ms (def 5s, max 30s)' }, timeout: { type: 'number' }, ms: { type: 'number' }, idleWindowMs: { type: 'number' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], { anyOf: [{ required: ['condition'] }, { required: ['type'] }, { required: ['selector'] }, { required: ['ref'] }, { required: ['urlPattern'] }, { required: ['url'] }, { required: ['minGeneration'] }, { required: ['timeout'] }, { required: ['ms'] }, { required: ['timeoutMs'] }] }, 'tabId'],
+  ['browser.wait', 'Wait (5s, max 30s; clamped: true).', { condition: { type: 'string', enum: ['selector', 'url', 'navigation', 'dom-stable', 'network', 'actionability', 'generation', 'ref', 'document_loaded', 'url_match', 'network_idle', 'dom_stable', 'images-settled', 'timeout'] }, type: { type: 'string', enum: ['selector', 'url', 'navigation', 'dom-stable', 'network', 'actionability', 'generation', 'ref', 'document_loaded', 'url_match', 'network_idle', 'dom_stable', 'images-settled', 'timeout'] }, selector: { type: 'string' }, ref: { type: 'string' }, urlPattern: { type: 'string' }, url: { type: 'string' }, minGeneration: { type: 'number' }, state: { type: 'string', enum: ['attached', 'visible', 'actionable', 'detached', 'hidden'] }, timeoutMs: { type: 'number' }, timeout: { type: 'number' }, ms: { type: 'number' }, idleWindowMs: { type: 'number' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], { anyOf: [{ required: ['condition'] }, { required: ['type'] }, { required: ['selector'] }, { required: ['ref'] }, { required: ['urlPattern'] }, { required: ['url'] }, { required: ['minGeneration'] }, { required: ['timeout'] }, { required: ['ms'] }, { required: ['timeoutMs'] }] }, 'tabId'],
   ['file.read', 'Read file', { path: { type: 'string' }, maxBytes: { type: 'number' } }, ['path']],
   ['file.write', 'Write file', { path: { type: 'string' }, content: { type: 'string' } }, ['path', 'content']],
   ['anti.theme.resolve_element', 'Map DOM to theme', { selector: { type: 'string' }, ref: { type: 'string' }, workspaceRoot: { type: 'string' }, tabId: { type: 'string' }, paneId: { type: 'string', enum: ['desktop', 'mobile'] } }, [], [], 'tabId'],
@@ -2076,6 +2076,10 @@ function transportError(code, message, details) {
 function isRetryableTransportError(err) {
   const code = err && typeof err.code === 'string' ? err.code : '';
   if (OPERATION_TIMEOUT_CODES.has(code)) return false;
+  // Revocation and a suspended connection past grace also report ATTACHMENT_STALE.
+  if (code === 'ATTACHMENT_STALE') {
+    return err.details?.cause === 'ttl-expired' || /\bAttachment [\w-]+ has expired\b/.test(err.message || '');
+  }
   if (RETRYABLE_TRANSPORT_CODES.has(code)) return true;
   const text = String((err && err.message) || err || '');
   if (OPERATION_TIMEOUT_CODES.has(text)) return false;
@@ -2136,6 +2140,7 @@ const READ_SAFE_CAPABILITIES = Object.freeze({
   'anti.browser.tabs.list': true,
   'anti.browser.tabs.get': true,
   'anti.project.list': true,
+  'connector.list': true,
   'anti.inspect.dom': true,
   'anti.inspect.console': true,
   'anti.screenshot.viewport': true,
@@ -2607,6 +2612,7 @@ async function performPairingExchange(host, port, options = {}) {
         declaredEnvironment: declared.declaredEnvironment,
         actor: declared.actor,
         cwd: process.cwd(),
+        autoProject: !terminalSessionId && !effectiveDeclaredProjectId && !hintTabId && !process.env.ANTIFAN_BOUND_TAB_ID,
       });
       if (exchange?.proxyStale === true) {
         process.stderr.write(
@@ -4680,15 +4686,9 @@ async function invokeResolved(method, params = {}, callerRequestId, meta, rawDep
     return coreAttemptPromise;
   }
   const ambientTargetField = ambientTargetFieldFor(method);
-  const rawParamTarget = ambientTargetField ? nonEmptyString(params?.[ambientTargetField]) : undefined;
-  const callerSuppliedConcreteTarget = Boolean(
-    ambientTargetField &&
-    rawParamTarget &&
-    !(ambientTargetField === 'tabId' && rawParamTarget.toLowerCase() === 'auto')
-  );
-  const callRequiresTab = Boolean(
-    ambientTargetField && (!callerSuppliedConcreteTarget || Boolean(resolveTerminalSessionId()))
-  );
+  // A deferred attachment has no authority even when the request supplies a tab.
+  // Provision through the signed rebind/startSession path, never the foreground tab.
+  const callRequiresTab = Boolean(ambientTargetField);
   const rawParamTabId = nonEmptyString(params?.tabId);
   const callAutohealHint = {
     tabId: rawParamTabId && rawParamTabId.toLowerCase() !== 'auto' ? rawParamTabId : undefined,
@@ -5036,7 +5036,9 @@ async function invokeResolved(method, params = {}, callerRequestId, meta, rawDep
         if (dispatchWs === failedSocket) dispatchWs = null;
         try { failedSocket.close(); } catch {}
       }
-      const healed = await autohealSession(callAutohealHint);
+      const healed = await autohealSession(err.code === 'ATTACHMENT_STALE'
+        ? { ...callAutohealHint, skipReuse: true, tabId: callAutohealHint.tabId || injectedAmbientTabId }
+        : callAutohealHint);
       if (!healed || !healed.secret) {
         if (refusalOfThisCall()) throw definitiveRefusalError(previousFailure);
         continue;

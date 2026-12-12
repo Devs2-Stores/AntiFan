@@ -101,6 +101,7 @@ export interface ControlPlaneRuntimeOptions {
   reapIdleBlankTabIfOrphan?: (tabId: string) => boolean;
   onOwnerGoneRevoked?: (record: ExecutionAttachmentRecord) => void;
   wasWokenFromHibernation?: (tabId: string) => boolean;
+  wakeHibernatedTab?: (tabId: string) => Promise<boolean> | undefined;
   clearHibernationWakeFlag?: (tabId: string) => void;
   getBrowserDiagnostics?: () => BrowserDiagnosticsAggregate | null;
   getAllWebContentsSummary?: () => WebContentsSummary | null;
@@ -336,6 +337,7 @@ export class ControlPlaneRuntime {
       getDocumentGeneration: options.getDocumentGeneration,
       getOpenJsDialog: options.getOpenJsDialog,
       wasWokenFromHibernation: options.wasWokenFromHibernation,
+      wakeHibernatedTab: options.wakeHibernatedTab,
       clearHibernationWakeFlag: options.clearHibernationWakeFlag,
       // Read lazily at dispatch time: the device adapter registers after this runtime is constructed,
       // so the binding must be resolved per request rather than captured here.

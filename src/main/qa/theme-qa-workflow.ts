@@ -3443,8 +3443,8 @@ export class ThemeQaWorkflow {
     if (!isQuickMode && strictProfile && visualQualityResult?.measured !== true) {
       evidenceGaps.push(`Visual quality not measured under build-strict: ${visualQualityResult?.error || 'scanner unavailable'}`);
     }
-    if (!isQuickMode && strictProfile && visualQualityResult?.measured === true && visualQualityResult.mobile !== true) {
-      // Tap targets are graded at mobile widths only; a desktop-width run cannot vouch for them.
+    if (runMultiBreakpoint && strictProfile && visualQualityResult?.measured === true && visualQualityResult.mobile !== true) {
+      // Only a run covering responsive widths owes a separate touch-width reading.
       evidenceGaps.push(`Tap targets not graded under build-strict: this run measured ${visualQualityResult.viewport.width}px and the mobile sweep reading is missing; validate a mobile viewport (<= 767px) to certify them`);
     }
     const timedWidgets = visualQualityResult?.measured === true ? visualQualityResult.stats.timedWidgets : undefined;
@@ -3974,7 +3974,6 @@ export class ThemeQaWorkflow {
     }
     // Coverage: the scan families this run was expected to measure versus the ones that produced
     // evidence. An explicit multiBreakpoint:false opt-out or mode:'quick' narrows the declared scope, never the floor.
-    const includeResponsiveDimension = !isQuickMode && input.multiBreakpoint !== false;
     const includeStateMatrixDimension = !isQuickMode && strictProfile;
     const measuredDimensions: Array<[string, boolean]> = [
       ['liquid', liquidScanRan],
@@ -3983,7 +3982,7 @@ export class ThemeQaWorkflow {
       ['hs-gate', hsScanRan],
       ['diagnostics', true], // diagnostics classification always runs on whatever payload exists
       ['layout-integrity', integrityRan && integrityResult?.measured === true],
-      ...(includeResponsiveDimension ? [['responsive', measuredResponsiveCount > 0] as [string, boolean]] : []),
+      ...(runMultiBreakpoint ? [['responsive', measuredResponsiveCount > 0] as [string, boolean]] : []),
       ['dom-semantics', domSemanticsRan && domSemanticsResult?.measured === true],
       ...(includeStateMatrixDimension ? [['state-matrix', stateMatrixMeasured] as [string, boolean]] : []),
     ];

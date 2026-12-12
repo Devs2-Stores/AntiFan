@@ -247,13 +247,26 @@ if ($newest.LastWriteTimeUtc -gt $builtAt) {
   Write-Output 'BUILD_STALE (continuing: -AllowStale)'
 }
 
-# 1. Locate the main process: the candidate that owns the bridge listener. The repo path must end at a
-# path boundary: E:\Work\apps\AntiFan is a string prefix of the sibling checkout E:\Work\apps\AntiFan-WebHub.
-$repoPathRe = [regex]::Escape($repo) + '(?=["\\\s]|$)'
+# Win32_Process exposes the command line, not the child's ELECTRON_RUN_AS_NODE environment.
+# Inspect the entrypoint, not arbitrary trailing arguments: a real second app can open a JS file.
+function Test-AntiFanMainCandidate([string]$CommandLine, [string]$RepoPath) {
+  if (-not $CommandLine) { return $false }
+  $line = $CommandLine.Replace('\', '/')
+  # Require a path boundary so that AntiFan-WebHub is not counted as AntiFan.
+  $repoPathRe = [regex]::Escape($RepoPath.Replace('\', '/')) + '(?=["/\s]|$)'
+  if ($line -notmatch $repoPathRe -or $line -match '--type=|daemon-entry|native-messaging') { return $false }
+
+  if ($line -match '(?:^|[/"\s])electron\.exe"?\s+(?:--[\w-]+(?:=\S+)?\s+)*(?:"(?<entry>[^"]+)"|(?<entry>\S+))') {
+    $entry = $Matches.entry
+    if ($entry -match '(?:^|/)scripts/leader/') { return $false }
+    if ($entry -match '\.[cm]?[jt]s$' -and $entry -notmatch '(?:^|/)(?:main\.cjs|src/main/index\.js)$') { return $false }
+  }
+  return $true
+}
+
+# 1. Only the candidate that owns the bridge listener can be the running main.
 $all = Get-CimInstance Win32_Process -Filter "Name='electron.exe'"
-# Helper children the app itself spawns (leader-fleet watchers, close-worker probes) reuse electron.exe with the repo
-# path on their command line, so they are not app instances either: only the bridge-listener owner is.
-$cands = @($all | Where-Object { $_.CommandLine -match $repoPathRe -and $_.CommandLine -notmatch '--type=' -and $_.CommandLine -notmatch 'daemon-entry' -and $_.CommandLine -notmatch 'native-messaging' -and $_.CommandLine -notmatch 'scripts\\leader\\' })
+$cands = @($all | Where-Object { Test-AntiFanMainCandidate -CommandLine $_.CommandLine -RepoPath $repo })
 $listen = @(Get-NetTCPConnection -LocalPort $BridgePort -State Listen -ErrorAction SilentlyContinue)
 $owner = if ($listen.Count -gt 0) { $listen[0].OwningProcess } else { $null }
 $main = @($cands | Where-Object { $_.ProcessId -eq $owner })

@@ -259,6 +259,7 @@ export interface CapabilityCatalogueOptions {
    */
   listUsableTabs?: (boundTabId: string) => UsableTab[] | undefined;
   wasWokenFromHibernation?: (tabId: string) => boolean;
+  wakeHibernatedTab?: (tabId: string) => Promise<boolean> | undefined;
   clearHibernationWakeFlag?: (tabId: string) => void;
   /**
    * Central fail-closed guard for owner-only personal browsing project ("For Me").
@@ -717,8 +718,31 @@ export class CapabilityCatalogue {
     }
 
     if (definition.requiresBrowserTarget) {
+      // A project-only attachment has no ambient authority. Resolve an explicit
+      // target for this invocation only, after validating the lease and grant.
+      if (!context.browserTarget && context.attachmentId && typeof params.tabId === 'string' && params.tabId.trim()) {
+        const tabId = this.options.resolveTabId?.(params.tabId.trim());
+        if (!tabId) throw new CapabilityError('TARGET_STALE', 'The requested tab is no longer available');
+        const scope = this.options.resolveTabAffiliation?.(tabId);
+        if (!this.tabLedger.owns(context.attachmentId, tabId) &&
+            (scope?.projectId !== authoritativeWs.projectId || scope.workspaceId !== authoritativeWs.id)) {
+          throw new CapabilityError('TARGET_MISMATCH', 'The requested tab is outside this attachment’s workspace');
+        }
+        const generation = this.options.getDocumentGeneration?.(tabId);
+        if (!generation || generation < 1) throw new CapabilityError('TARGET_STALE', 'The requested document is unavailable');
+        context.browserTarget = {
+          projectId: authoritativeWs.projectId, workspaceId: authoritativeWs.id,
+          runtimeId: context.lease.runtimeId, browserEpoch: context.hostEpoch,
+          tabId, documentGeneration: generation,
+        };
+      }
       this.authorizeAndResolveEffectiveTarget(params, context, authoritativeWs, definition.name, definition.policy);
       this.assertNoOpenJsDialog(definition.name, context);
+      const tabId = context.browserTarget?.tabId;
+      if (tabId && params.tabId && !name.endsWith('close-tab') && name !== 'anti.browser.tabs.close') {
+        const wake = this.options.wakeHibernatedTab?.(tabId);
+        if (wake && !await wake) throw new CapabilityError('TARGET_STALE', 'Could not restore the requested tab', { tabId });
+      }
     }
     if (definition.requiresDeviceTarget || context.deviceTarget) {
       // Strict on purpose, and it is the contract the tests pin rather than a loose guard:

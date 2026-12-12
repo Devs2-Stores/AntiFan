@@ -311,6 +311,73 @@ module.exports = [
   { id: 'registry-rules-unmeasured-without-thresholds', html: kit('min-font-size-bad'), expect: { absent: ['font-below-min', 'title-scale', 'input-height-band'], measuredRules: ['contrast-low'], unmeasuredRules: ['font-below-min', 'control-height-band', 'wrapped-label', 'icon-stroke-mismatch', 'overlay-fit', 'title-scale', 'input-height-band'] } },
   { id: 'registry-rules-measured-with-thresholds', thresholds: true, html: kit('page-good'), expect: { control: true, measuredRules: ['contrast-low', 'font-below-min', 'control-height-band', 'wrapped-label', 'icon-stroke-mismatch', 'overlay-fit', 'title-scale', 'input-height-band'] } },
   {
+    id: 'untranslated-form-error-vi-bad',
+    html: page(`<form><ul class="errors"><li><strong>Email</strong> can't be blank.</li></ul></form>`),
+    expect: { rules: ['untranslated-form-error'], measuredRules: ['untranslated-form-error'] },
+  },
+  {
+    id: 'untranslated-form-error-locale-fallback-bad',
+    html: page('<p>Đăng ký tài khoản</p><div role="alert">Password can’t be blank.</div>').replace(' lang="vi"', ''),
+    expect: { rules: ['untranslated-form-error'] },
+  },
+  {
+    id: 'untranslated-form-error-non-vi-good',
+    html: page(`<form><p class="errors">Name can't be blank.</p></form>`).replace('lang="vi"', 'lang="en"'),
+    expect: { absent: ['untranslated-form-error'] },
+  },
+  {
+    id: 'untranslated-form-error-prose-and-hidden-good',
+    html: page(`<article>The text can't be blank.</article>
+      <form><p>Không được bỏ trống email.</p><p lang="en">Password is invalid.</p>
+        <code>Email can't be blank.</code><span hidden>Address can't be blank.</span>
+        <span style="color:transparent">Name can't be blank.</span>
+        <span aria-hidden="true">Name can't be blank.</span></form>
+      <div class="preview-bar" role="alert">Email has already been taken.</div>`),
+    expect: { absent: ['untranslated-form-error'] },
+  },
+  {
+    id: 'broken-interpolated-copy-measurement-bad',
+    html: page('<p>Cỡ nhẫn (đo  )</p>'),
+    expect: { rules: ['broken-interpolated-copy'], measuredRules: ['broken-interpolated-copy'] },
+  },
+  {
+    id: 'broken-interpolated-copy-range-bad',
+    html: page('<section id="drawer"><p>Giao hàng 4–  (ngày làm việc)</p></section>'),
+    scanOptions: { scopeSelector: '#drawer' },
+    expect: { rules: ['broken-interpolated-copy'] },
+  },
+  {
+    id: 'broken-interpolated-copy-complete-and-code-good',
+    html: page(`<p>Cỡ 4–6 (đo  14 mm)</p><p>4–<strong>6</strong> (ngày)</p>
+      <p>4 - (2 + 1)</p><p>Giao hàng  miễn phí</p><code>(đo  )</code>
+      <p hidden>4–  (</p><p class="preview-bar">(đo  )</p>`),
+    expect: { absent: ['broken-interpolated-copy'] },
+  },
+  {
+    id: 'select-arrow-collision-native-bad',
+    html: page('<select><option>XS</option><option selected label="Kích thước rất lớn">XL</option></select>',
+      'select{width:92px;height:40px;padding:0 2px;font:16px Arial}'),
+    expect: { rules: ['select-arrow-collision'], measuredRules: ['select-arrow-collision'] },
+  },
+  {
+    id: 'select-arrow-collision-background-bad',
+    html: page('<select><option>Giao hàng nhanh</option></select>',
+      `select{appearance:none;width:135px;height:40px;padding:0 4px;font:16px Arial;background:url(${IMG}) right 8px center/16px 12px no-repeat}`),
+    expect: { rules: ['select-arrow-collision'] },
+  },
+  {
+    id: 'select-arrow-collision-good',
+    html: page(`<select><option>XS</option><option>Tùy chọn dài hơn không được chọn</option></select>
+      <select style="width:260px"><option>Giao hàng nhanh</option></select>
+      <select multiple><option selected>Không có mũi tên</option></select>
+      <select size="3"><option selected>Không có mũi tên</option></select>
+      <select style="appearance:none"><option>Không có mũi tên</option></select>
+      <select style="padding-right:32px;text-overflow:ellipsis"><option>Đã chừa khoảng trống</option></select>
+      <select hidden><option>Tùy chọn dài đã ẩn</option></select>`,
+    'select{display:block;width:72px;height:40px;padding:0 2px;font:16px Arial}select[hidden]{display:none}'),
+    expect: { absent: ['select-arrow-collision'] },
+  },
+  {
     // The cart-drawer subtotal row reported on 01/12/2026: the label cell is squeezed narrower
     // than the two words it holds while the price cell stays wide.
     id: 'squeezed-text-cart-subtotal-bad',

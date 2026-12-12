@@ -638,6 +638,12 @@ export class WorkspaceCapsuleManager {
     return [...this.capsules.values()].map((capsule) => this.clone(capsule));
   }
 
+  /** Resolve the current scope without cloning every capsule (including briefs) for each tab. */
+  lookupAffiliation(capsuleId: string): { capsuleId: string; projectId?: string; workspaceId?: string } | undefined {
+    const row = this.capsules.get(capsuleId);
+    return row && { capsuleId: row.id, projectId: row.projectId, workspaceId: row.workspaceId };
+  }
+
   get(capsuleId: string): WorkspaceCapsule {
     const capsule = this.capsules.get(capsuleId);
     if (!capsule) throw new Error(`Capsule not found: ${capsuleId}`);

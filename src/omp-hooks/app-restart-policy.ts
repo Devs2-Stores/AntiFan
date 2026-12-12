@@ -401,7 +401,7 @@ interface ShellToken {
  * Splits a shell string into sequential statements (`;`, `&&`, `||`, newline, and
  * non-call-operator `&`), preserving PowerShell `& <cmd>` and redirect `>&` / `&>`.
  */
-function splitSequentialStatements(text: string): string[] {
+function splitSequentialStatements(text: string, expansions: string[]): string[] {
   const statements: string[] = [];
   let current = "";
   let quote: '"' | "'" | "`" | null = null;
@@ -439,6 +439,33 @@ function splitSequentialStatements(text: string): string[] {
       current += ch + text.charAt(i + 1);
       i += 1;
       continue;
+    }
+    // A PowerShell here-string is ONE argument. An interior quote, semicolon or pipe
+    // must not end it, and its closing marker must not hide the next real statement.
+    if (ch === "@" && /["']/.test(text.charAt(i + 1)) && !/(?:^|\s)#/.test(current)) {
+      const here = /@(["'])[ \t]*\r?\n([\s\S]*?)^\1@/my;
+      here.lastIndex = i;
+      const match = here.exec(text);
+      if (match) {
+        const body = (match[2] ?? "").replace(/\r?\n$/, "");
+        // Expandable here-strings execute $() even when written to a file. Read
+        // those expressions before escaping quotes nested inside the expression.
+        if (match[1] === '"') {
+          for (let j = 0; j < body.length; j += 1) {
+            if (body[j] === "`") j += 1;
+            else if (body.startsWith("$(", j)) {
+              const expression = extractBalancedCallArgs(body, j + 1);
+              expansions.push(expression);
+              j += expression.length + 2;
+            }
+          }
+        }
+        // Preserve the value for explicit targets and interpreter arguments, but
+        // suppress shell syntax (including literal $() in a single-quoted body).
+        current += `"${body.replace(/["\\`$]/g, "\\$&")}"`;
+        i = here.lastIndex - 1;
+        continue;
+      }
     }
     if (ch === '"' || ch === "'" || ch === "`") {
       quote = ch;
@@ -806,14 +833,22 @@ function isSafeGitStage(args: ShellToken[]): boolean {
   return false;
 }
 
-const EVAL_OR_METHOD_CALL_IN_DATA_RE = /\.\s*(?:kill|terminate)\s*\(/i;
+const KILL_METHOD_RE = /\.\s*(?:kill|terminate)\s*\(/i;
+
+function hasKillMethod(stage: string): boolean {
+  // Only the call operator has to be outside literal data. Keep quoted target
+  // names for findDirectKillTarget, e.g. (Get-Process 'electron').Kill().
+  if (!KILL_METHOD_RE.test(stage)) return false;
+  const executable = stage.replace(/"(?:[\\`][\s\S]|[^"\\`])*"|'[^']*'/g, '""');
+  return KILL_METHOD_RE.test(executable);
+}
 
 function isDataOnlyStage(stage: string, tokens: ShellToken[]): boolean {
   const effective = skipPrefixTokens(tokens);
   const head = effective[0];
   if (!head) return false;
   // A stage invoking a method like `(Get-Process electron).Kill()` executes code, never data-only.
-  if (head.value.startsWith("(") || EVAL_OR_METHOD_CALL_IN_DATA_RE.test(stage)) return false;
+  if (head.value.startsWith("(") || hasKillMethod(stage)) return false;
   const verb = commandVerbOf(head.value);
   const args = effective.slice(1);
 
@@ -1031,10 +1066,14 @@ function detectLiveAppLaunch(stage: string, tokens: ShellToken[] = tokenizeStage
   return null;
 }
 
-const PIPELINE_SHELL_SINK_VERBS = new Set(["iex", "invoke-expression", "powershell", "pwsh", "bash", "sh", "zsh", "dash", "cmd"]);
+const PIPELINE_TARGET: Record<string, "shell" | "eval" | "write"> = {
+  iex: "shell", "invoke-expression": "shell", powershell: "shell", pwsh: "shell",
+  bash: "shell", sh: "shell", zsh: "shell", dash: "shell", cmd: "shell",
+  node: "eval", bun: "eval", python: "eval", python3: "eval", py: "eval",
+  "set-content": "write", sc: "write", "out-file": "write", "add-content": "write", ac: "write",
+};
 
 const KILL_VERBS = new Set(["stop-process", "spps", "taskkill", "tskill", "pkill", "killall", "kill"]);
-const KILL_METHOD_RE = /\.\s*(?:kill|terminate)\s*\(/i;
 const LOOP_VERBS = new Set(["foreach-object", "%", "foreach"]);
 
 /** POSIX `kill -0 <pid>` / `kill -s 0 <pid>` / `kill -SIGNULL <pid>` is a liveness probe, never a kill. */
@@ -1066,7 +1105,7 @@ function isPosixKillProbe(args: ShellToken[]): boolean {
 }
 
 function isKillStage(stage: string, tokens: ShellToken[]): boolean {
-  if (KILL_METHOD_RE.test(stage)) return true;
+  if (hasKillMethod(stage)) return true;
   const effective = skipPrefixTokens(tokens);
   const head = effective[0];
   if (!head) return false;
@@ -1085,7 +1124,7 @@ function isKillStage(stage: string, tokens: ShellToken[]): boolean {
     return args.some((t) => t.value.toLowerCase() === "terminate");
   }
   if (LOOP_VERBS.has(verb)) {
-    return /\b(?:stop-process|spps|taskkill|tskill|kill|pkill|killall)\b/i.test(stage) || KILL_METHOD_RE.test(stage);
+    return /\b(?:stop-process|spps|taskkill|tskill|kill|pkill|killall)\b/i.test(stage);
   }
   return false;
 }
@@ -1303,7 +1342,14 @@ function extractNestedShellCommands(tokens: ShellToken[]): { bash: string[]; eva
   let consumed = false;
   let outerTokens: ShellToken[] = [];
 
-  if (verb === "powershell" || verb === "pwsh") {
+  if (verb === "iex" || verb === "invoke-expression") {
+    const payload = args.filter((arg) => !/^-command$/i.test(arg.value)).map((arg) => arg.value).join(" ");
+    if (payload) {
+      bash.push(payload);
+      outerTokens = [head];
+      consumed = true;
+    }
+  } else if (verb === "powershell" || verb === "pwsh") {
     for (let i = 0; i < args.length; i += 1) {
       const val = args[i]?.value.toLowerCase() ?? "";
       if (val === "-command" || val === "-c") {
@@ -1438,22 +1484,47 @@ export function planAppRestartBash(
   if (typeof command !== "string" || command.trim().length === 0) return ALLOW_PLAN;
   const pidSet = protectedPidSetOf(protectedPids);
   const masked = withoutCommitMessages(command);
-  const statements = splitSequentialStatements(masked);
+  const expansions: string[] = [];
+  const statements = splitSequentialStatements(masked, expansions);
+  for (const expression of expansions) {
+    const plan = planAppRestartBash(expression, protectedPids, depth + 1, approval);
+    if (plan.decision !== "allow" || plan.code) return plan;
+  }
+  // Track literal values only within this command. Do not execute or read files
+  // to decide whether a string is data or an interpreter's source code.
+  let literals: Map<string, string> | undefined;
+  let scripts: Map<string, string> | undefined;
 
   const priorStatementRefs: Array<string | null> = [];
 
   for (let sIdx = 0; sIdx < statements.length; sIdx += 1) {
     const stmt = statements[sIdx] ?? "";
     const stages = splitPipelineStages(stmt);
-    const hasShellSinkTail = stages.some((st, idx) => {
-      if (idx === 0) return false;
-      const head = skipPrefixTokens(tokenizeStage(st))[0];
-      return head !== undefined && PIPELINE_SHELL_SINK_VERBS.has(commandVerbOf(head.value));
-    });
+    let pipedText: string | undefined;
 
     for (let k = 0; k < stages.length; k += 1) {
       const stage = stages[k] ?? "";
       const tokens = tokenizeStage(stage);
+      if (literals) {
+        for (const token of tokens) {
+          if (!token.raw.startsWith("$")) continue;
+          const value = literals.get(token.raw.toLowerCase());
+          if (value !== undefined) {
+            token.value = value;
+            token.quoted = true;
+          }
+        }
+      }
+      const assignment = /^(\$\w+)\s*=\s*([\s\S]+)$/.exec(stage);
+      if (assignment?.[1] && assignment[2]) {
+        const key = assignment[1].toLowerCase();
+        const rhs = tokenizeStage(assignment[2]);
+        if (rhs.length === 1 && rhs[0]?.quoted && !rhs[0].unclosedQuote) {
+          (literals ??= new Map<string, string>()).set(key, rhs[0].value);
+        } else {
+          literals?.delete(key);
+        }
+      }
       const effective = skipPrefixTokens(tokens);
       const verb = commandVerbOf(effective[0]?.value ?? "");
       const dataOnly = isDataOnlyStage(stage, tokens);
@@ -1466,15 +1537,42 @@ export function planAppRestartBash(
         }
       }
 
-      // 2. If pipeline pipes string literals into `iex`/`powershell`/`bash`/`sh`/`cmd`, inspect their unquoted strings.
-      if (depth < 2 && hasShellSinkTail && dataOnly && (verb === "echo" || verb === "write-output" || verb === "printf")) {
-        const payload = effective
-          .slice(1)
-          .map((t) => t.value)
-          .join(" ");
-        if (payload.trim().length > 0) {
-          const pipedPlan = planAppRestartBash(payload, protectedPids, depth + 1, approval);
-          if (pipedPlan.decision !== "allow" || pipedPlan.code) return pipedPlan;
+      // 2. Literal data can become code at a downstream interpreter, including
+      // `@'...'@ | node -`, `$code | iex` and writing then running a script.
+      if (depth < 2) {
+        const target = PIPELINE_TARGET[verb];
+        let source = pipedText;
+        let directScript = false;
+        if (scripts && (target === "shell" || target === "eval" || effective[0]?.value.match(/\.(?:ps1|sh|cmd|bat)$/i))) {
+          for (const token of effective) {
+            const saved = scripts.get(path.win32.normalize(token.value).toLowerCase());
+            if (saved !== undefined) {
+              source = saved;
+              directScript = token === effective[0];
+              break;
+            }
+          }
+        }
+        if (source && (target === "shell" || target === "eval" || directScript)) {
+          const plan = target === "eval"
+            ? planAppRestartEval(source, protectedPids, depth + 1, approval)
+            : planAppRestartBash(source, protectedPids, depth + 1, approval);
+          if (plan.decision !== "allow" || plan.code) return plan;
+        }
+        if (target === "write") {
+          const file = effective.find((token) => /\.(?:[cm]?js|py|ps1|sh|cmd|bat)$/i.test(token.value));
+          const body = pipedText ?? effective.find((token) => token.quoted && token !== file)?.value;
+          if (file && body) {
+            const key = path.win32.normalize(file.value).toLowerCase();
+            (scripts ??= new Map<string, string>()).set(key, body);
+          }
+        }
+        if (k + 1 < stages.length) {
+          if (effective.length === 1 && effective[0]?.quoted) {
+            pipedText = effective[0].value;
+          } else if (dataOnly && (verb === "echo" || verb === "write-output" || verb === "printf")) {
+            pipedText = effective.slice(1).map((t) => t.value).join(" ");
+          }
         }
       }
 

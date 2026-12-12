@@ -313,6 +313,7 @@ function plan(ctx) {
     { name: 'anti.automation.list', args: () => ({}) },
     { name: 'anti.automation.runs', args: () => ({ limit: 5 }) },
     { name: 'anti.project.list', args: () => ({}) },
+    { name: 'connector.list', args: () => ({}) },
     // The isolated runtime is wired without host tab authority and without a device
     // adapter, so these refuse by construction there; only live mode times them.
     { name: 'terminal.list', args: () => ({}), liveOnly: true },
@@ -356,6 +357,7 @@ function plan(ctx) {
 
 // Never exercised: they act on state outside any benchmark scope in both modes.
 const SKIPPED = {
+  'connector.call': 'requires an owner-approved project grant and can mutate external data; covered by the isolated connector tests',
   'anti.telemetry.record_fallback': 'appends fallback telemetry rows to the shared telemetry store',
   'theme.unlock_storefront': 'submits a storefront /password form with per-host rate-limit cooldown; the synthetic storefront has no password wall',
   'theme.cockpit_mark': 'mutates a theme checklist scope on disk',

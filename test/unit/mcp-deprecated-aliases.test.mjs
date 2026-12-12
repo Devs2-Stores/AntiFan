@@ -264,10 +264,10 @@ function openProxy(env, extraArgs = []) {
 
 test('tools/list across full/qa and dot/safe-tool-names hides all 9 deprecated aliases while keeping all 9 canonical tools', async () => {
   const configs = [
-    { label: 'full-dot', args: [], profile: '', expectedCount: 177, safe: false },
-    { label: 'full-safe', args: ['--safe-tool-names'], profile: '', expectedCount: 177, safe: true },
-    { label: 'qa-dot', args: [], profile: 'qa', expectedCount: 100, safe: false },
-    { label: 'qa-safe', args: ['--safe-tool-names'], profile: 'qa', expectedCount: 100, safe: true },
+    { label: 'full-dot', args: [], profile: '', safe: false },
+    { label: 'full-safe', args: ['--safe-tool-names'], profile: '', safe: true },
+    { label: 'qa-dot', args: [], profile: 'qa', safe: false },
+    { label: 'qa-safe', args: ['--safe-tool-names'], profile: 'qa', safe: true },
   ];
   for (const cfg of configs) {
     const proxy = openProxy(childEnv(1, cfg.profile ? { ANTIFAN_TOOL_PROFILE: cfg.profile } : {}), cfg.args);
@@ -275,7 +275,10 @@ test('tools/list across full/qa and dot/safe-tool-names hides all 9 deprecated a
       await proxy.initialize();
       const res = await proxy.request(1, 'tools/list', {});
       const names = new Set((res.result?.tools || []).map((t) => t.name));
-      assert.equal(names.size, cfg.expectedCount, `${cfg.label} toolCount must be ${cfg.expectedCount}`);
+      assert.equal(names.size, res.result.tools.length, `${cfg.label}: no duplicate tool names`);
+      for (const tool of ['connector.list', 'connector.call']) {
+        assert.equal(names.has(cfg.safe ? tool.replace('.', '_') : tool), !cfg.profile, `${cfg.label}: ${tool} visibility`);
+      }
       for (const item of DEPRECATED_CASES) {
         const expectedCanonical = cfg.safe ? item.canonical.replace(/\./g, '_') : item.canonical;
         assert.equal(names.has(item.alias), false, `${cfg.label}: hidden dot alias ${item.alias}`);

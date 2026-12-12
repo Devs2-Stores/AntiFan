@@ -110,6 +110,33 @@ test('every published tool carries a clear non-empty description and unique name
   });
 });
 
+// Assert the additive contract explicitly, then check the original fingerprints
+// so a new option cannot mask a change to an existing field or tool ordering.
+function checkExtensions(name, props, raw = false) {
+  if (raw && name === 'anti.agent.sequence') {
+    assert.deepEqual(props.steps, props.actions);
+    props.steps = { type: 'array', items: { type: 'object' } };
+  }
+  const selector = { type: 'string' };
+  const flag = { type: 'boolean' };
+  const milestones = ['commit', 'domcontentloaded', 'load'];
+  const additions = {
+    'anti.browser.tabs.create': { waitForSelector: selector, timeoutMs: { type: 'number' }, waitUntil: { type: 'string', enum: [...milestones, 'dom-stable'] } },
+    'anti.browser.navigate': { waitForSelector: selector },
+    'anti.screenshot.viewport': { skipQuiescence: flag },
+    'anti.visual.compare': { ignoreSelectors: { type: 'array', items: selector }, freezeMedia: flag, isolateTrackers: flag },
+  }[name];
+  if (!additions) return;
+  for (const [key, spec] of Object.entries(additions)) {
+    assert.deepEqual(props[key], spec, name + '.' + key);
+    delete props[key];
+  }
+  if (raw && name === 'anti.browser.navigate') {
+    assert.deepEqual(props.waitUntil.enum, [...milestones, 'dom-stable']);
+    props.waitUntil.enum = milestones;
+  }
+}
+
 test('structural inputSchema, tool ordering, and annotations remain identical across all profiles', async () => {
   await withCleanProxyEnv(async (proxy) => {
     for (const profile of ['full', 'qa', 'leader', 'core-admin', 'device']) {
@@ -119,6 +146,15 @@ test('structural inputSchema, tool ordering, and annotations remain identical ac
         inputSchema: stripDescriptions(tool.inputSchema),
         annotations: tool.annotations ?? null,
       }));
+      for (const tool of structural) checkExtensions(tool.name, tool.inputSchema.properties);
+      if (profile === 'full') {
+        assert.deepEqual(structural.splice(-2), [
+          { name: 'connector.list', inputSchema: { type: 'object', properties: {} }, annotations: { readOnlyHint: true } },
+          { name: 'connector.call', inputSchema: { type: 'object', properties: {
+            provider: { type: 'string' }, tool: { type: 'string' }, args: { type: 'object' },
+          }, required: ['provider', 'tool'] }, annotations: null },
+        ]);
+      }
       assert.equal(
         sha256Json(structural),
         STRUCTURAL_DIGESTS[profile],
@@ -131,6 +167,11 @@ test('structural inputSchema, tool ordering, and annotations remain identical ac
       req ?? null,
       forms ?? null,
       ambient ?? null,
+    ]);
+    for (const [name, props] of rawStructural) checkExtensions(name, props, true);
+    assert.deepEqual(rawStructural.splice(-2), [
+      ['connector.list', {}, null, null, null],
+      ['connector.call', { provider: { type: 'string' }, tool: { type: 'string' }, args: { type: 'object' } }, ['provider', 'tool'], null, null],
     ]);
     assert.equal(sha256Json(rawStructural), STRUCTURAL_DIGESTS.rawDefs, 'definitions structural schema diverged');
   });

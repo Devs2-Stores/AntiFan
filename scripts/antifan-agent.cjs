@@ -29,6 +29,7 @@ AntiFan Agent Launcher (v1.0.0)
 Usage:
   antifan [--tab=<tabId> | --project=<id|name>] <command> [args...]
   antifan-agent [--tab=<tabId> | --project=<id|name>] <command> [args...]
+  antifan-agent [--tab=<tabId> | --project=<id|name>] call <tool> '<json>'
 
 Options:
   --tab=<tabId>, -t <tabId>   Explicitly bind to a Chromium tab ID
@@ -40,6 +41,7 @@ Options:
 
 Examples:
   antifan mcp
+  antifan call anti.browser.tabs.list '{"all":true}'
   antifan omp
   antifan claude
   antifan codex
@@ -47,6 +49,8 @@ Examples:
 Description:
   Wraps any AI coding agent or CLI, granting it zero-trust, temporary access
   to control the live AntiFan Desktop Chromium instance.
+  "call" takes a JSON object and writes one JSON result to stdout. Tool failures
+  go to stderr and return a nonzero exit code.
 `);
 }
 
@@ -63,16 +67,11 @@ function resolveBridgeCandidates() {
     const token = process.env.ANTIFAN_BRIDGE_TOKEN || '';
     const rawPinnedPid = parseInt(process.env.ANTIFAN_BRIDGE_PID || '', 10);
     const pinnedPid = Number.isInteger(rawPinnedPid) && rawPinnedPid > 0 ? rawPinnedPid : null;
-    if (!Number.isNaN(port) && port > 0) {
+    const pidAlive = pinnedPid !== null ? isPidAlive(pinnedPid) : (process.env.ANTIFAN_BRIDGE_PID ? null : true);
+    if (!Number.isNaN(port) && port > 0 && pidAlive !== false) {
       const targetKey = `${host}:${port}:${token}`;
-      // A pin without a pid is the owning instance speaking for itself; an
-      // out-of-range pid proves nothing, so it stays "unknown" rather than live.
-      const pidAlive = pinnedPid !== null ? isPidAlive(pinnedPid) : (process.env.ANTIFAN_BRIDGE_PID ? null : true);
-      // A pin whose process is provably dead must not claim its endpoint: a restarted
-      // app (the terminal daemon keeps the shell, and its stale env, alive) often binds
-      // the same port again, and its discovery file would otherwise be deduped away
-      // behind a candidate every consumer drops for its dead pid.
-      if (pidAlive !== false) seenTargets.add(targetKey);
+      // A dead pin must not claim the endpoint: the restarted instance often reuses its port.
+      seenTargets.add(targetKey);
       candidates.push({
         source: 'env',
         file: null,
@@ -131,6 +130,8 @@ function resolveBridgeCandidates() {
             const token = parsed.token || '';
             const targetKey = `${host}:${port}:${token}`;
             if (seenTargets.has(targetKey)) continue;
+            const pidAlive = isPidAlive(parsed.pid);
+            if (pidAlive === false) continue;
             seenTargets.add(targetKey);
 
             candidates.push({
@@ -140,7 +141,7 @@ function resolveBridgeCandidates() {
               host,
               token,
               pid: parsed.pid,
-              pidAlive: isPidAlive(parsed.pid),
+              pidAlive,
               pinned: false,
               provenance: isHomeMirrorDir(dir) ? 'legacy-mirror' : 'instance-file',
               startedAt: parsed.startedAt || stat.mtimeMs || 0,
@@ -248,7 +249,10 @@ function pairingBackoffMs(attempt) {
 // before we could spend it — is a transient availability fact and is retried with a FRESH challenge.
 // A retry never re-presents the previous code, so the single-use guarantee is untouched: the bridge
 // still refuses the old code with 409, and this process never sends it twice.
-const TERMINAL_PAIRING_ERRORS = new Set([
+const PAIRING_REFUSALS = new Set([
+  'POLICY_DENIED',
+  'PROJECT_MISMATCH',
+  'TERMINAL_SCOPE_UNRESOLVED',
   'PAIRING_GRANT_UNKNOWN',
   'PAIRING_GRANT_CEILING_EXCEEDED',
   'PAIRING_CLIENT_CLASS_MISMATCH',
@@ -260,7 +264,6 @@ const TERMINAL_PAIRING_ERRORS = new Set([
   'SECRETS_IN_URL_FORBIDDEN',
   'PAYLOAD_TOO_LARGE',
   'TERMINAL_TAB_CLOSED',
-  'BRIDGE_UNREACHABLE',
 ]);
 
 function pairingFailureParts(err) {
@@ -271,14 +274,13 @@ function pairingFailureParts(err) {
   };
 }
 
-function isTerminalPairingFailure(err) {
+function pairingRefusalCode(err) {
   const { msg, errorCode } = pairingFailureParts(err);
-  if (errorCode && TERMINAL_PAIRING_ERRORS.has(errorCode)) return true;
-  for (const code of TERMINAL_PAIRING_ERRORS) {
-    if (msg.includes(code)) return true;
+  if (PAIRING_REFUSALS.has(errorCode)) return errorCode;
+  for (const code of PAIRING_REFUSALS) {
+    if (msg.includes(code)) return code;
   }
-  if (/ECONNREFUSED/i.test(msg) || /ECONNREFUSED/i.test(errorCode || '')) return true;
-  return false;
+  return null;
 }
 
 // 'ECONNREFUSED' means nothing is listening (bridge not running). A timeout or a depleted queue
@@ -321,7 +323,7 @@ function httpJsonPost(host, port, requestPath, payload, timeoutMs = PAIRING_ATTE
       res.on('end', () => {
         try {
           const parsed = JSON.parse(data || '{}');
-          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300 && parsed?.success !== false) {
             resolve(parsed);
           } else {
             const msg = parsed.message || parsed.error || `HTTP ${res.statusCode}`;
@@ -329,7 +331,7 @@ function httpJsonPost(host, port, requestPath, payload, timeoutMs = PAIRING_ATTE
             // Carry the typed reason, not just the prose: the classifier and the CONNECTION_FAILED
             // cause both key off these, and re-deriving them from a message string is guesswork.
             err.status = typeof res.statusCode === 'number' ? res.statusCode : null;
-            err.errorCode = typeof parsed.error === 'string' ? parsed.error : null;
+            err.errorCode = typeof parsed.error === 'string' ? parsed.error : parsed.error?.code || parsed.code;
             reject(err);
           }
         } catch {
@@ -394,7 +396,8 @@ async function performPairingExchange(host, port, options = {}) {
       return exchange;
     } catch (err) {
       lastError = err;
-      if (isTerminalPairingFailure(err)) throw err;
+      // Connection refused is final for this endpoint, not an admission decision by a bridge.
+      if (pairingRefusalCode(err) || /ECONNREFUSED|BRIDGE_UNREACHABLE/i.test(err.code || err.errorCode || err.message)) throw err;
       if (Date.now() >= deadline) break;
     }
   }
@@ -489,16 +492,14 @@ function resolveForbiddenCapabilities() {
 
 async function acquireBridgeSession(candidates, boundPid, explicitTabId, projectId) {
   const errors = [];
-  // Refusals a bridge answered with. A bridge that answered is up: reporting its refusal as
-  // "offline" sends the caller to restart a desktop app that is running fine.
-  const refusals = [];
   // Candidates that accepted the socket but never answered startSession. Distinct from a refusal
   // (the bridge spoke) and from an unreachable endpoint (nothing listened).
   const timeouts = [];
   const rawPinnedPid = parseInt(process.env.ANTIFAN_BRIDGE_PID || '', 10);
-  const pinnedPid = Number.isInteger(rawPinnedPid) && rawPinnedPid > 0 ? rawPinnedPid : null;
+  const pinnedPid = Number.isInteger(rawPinnedPid) && rawPinnedPid > 0 && isPidAlive(rawPinnedPid) !== false ? rawPinnedPid : null;
   let foreignFallback = null;
   for (const candidate of candidates) {
+    if (candidate.pidAlive === false) continue;
     const wsUrl = `ws://${candidate.host}:${candidate.port}`;
     let ws;
     let authSecret = candidate.token || '';
@@ -517,6 +518,7 @@ async function acquireBridgeSession(candidates, boundPid, explicitTabId, project
             'x-antifan-attachment-secret': authSecret,
           });
         } catch (heldErr) {
+          if (pairingRefusalCode(heldErr)) throw heldErr;
           errors.push(`${wsUrl} (held authority rejected): ${heldErr.message}`);
         }
       }
@@ -622,20 +624,23 @@ async function acquireBridgeSession(candidates, boundPid, explicitTabId, project
       return { ws, bridgeInfo: candidate, session };
     } catch (err) {
       errors.push(`${wsUrl} (${candidate.file || candidate.source || 'endpoint'}): ${err.message}`);
-      if (err.bridgeAnswered === true) refusals.push(err);
-      if (err.code === 'BRIDGE_SESSION_TIMEOUT') timeouts.push(err);
       try { ws?.close(); } catch {}
+      // Admission is authoritative. A different endpoint (even an earlier foreign fallback)
+      // must never turn a policy refusal into an attachment to the wrong instance.
+      const refusalCode = err.bridgeAnswered ? err.code : pairingRefusalCode(err);
+      if (refusalCode) {
+        foreignFallback?.ws.close();
+        const refused = new Error(`AntiFan Bridge answered and refused this session:\n  - ${errors.join('\n  - ')}`);
+        refused.code = 'BRIDGE_SESSION_REFUSED';
+        refused.refusalCodes = [refusalCode];
+        throw refused;
+      }
+      if (err.code === 'BRIDGE_SESSION_TIMEOUT') timeouts.push(err);
     }
   }
   if (foreignFallback) {
     console.warn('[antifan] FOREIGN_INSTANCE_ATTACH: falling back to a live local instance because the pinned instance never answered.');
     return foreignFallback;
-  }
-  if (refusals.length > 0) {
-    const err = new Error(`AntiFan Bridge answered and refused this session:\n  - ${errors.join('\n  - ')}`);
-    err.code = 'BRIDGE_SESSION_REFUSED';
-    err.refusalCodes = refusals.map((refusal) => refusal.code);
-    throw err;
   }
   if (timeouts.length > 0) {
     const err = new Error(`${timeouts[0].message}\n  - ${errors.join('\n  - ')}`);
@@ -706,10 +711,11 @@ function rpcCall(ws, method, params = {}, timeoutMs = 10000) {
             // The bridge answered: this is its refusal, not an unreachable endpoint. Its
             // messages lead with their code (`TERMINAL_SCOPE_UNRESOLVED: ...`), kept here so
             // a caller can act on it without parsing prose.
-            const message = typeof msg.error === 'string' && msg.error ? msg.error : `RPC ${method} failed`;
+            const message = (typeof msg.error === 'string' && msg.error) || msg.error?.message || msg.data?.message || `RPC ${method} failed`;
             const err = new Error(message);
             const leading = /^([A-Z][A-Z0-9_]{2,}):/.exec(message);
-            err.code = leading ? leading[1] : 'BRIDGE_REFUSED';
+            const typedCode = msg.data?.code || msg.error?.code;
+            err.code = typeof typedCode === 'string' && typedCode ? typedCode : (leading ? leading[1] : 'BRIDGE_REFUSED');
             err.bridgeAnswered = true;
             reject(err);
           }
@@ -900,10 +906,28 @@ async function main() {
 
   const explicitTabId = parsed.tabId;
   const args = parsed.commandArgs;
-  if (args.length === 0) {
+  if (args.length === 0 || args[0] === '--help' || args[0] === '-h') {
     printUsage();
     process.exit(0);
   }
+  let target;
+  try {
+    target = resolveAgentCommand(args);
+    // Use the spawn implementation's own PATH/PATHEXT and shebang lookup, not a shell
+    // probe. Reject typos before discovery can spend a challenge or mint a browser tab.
+    if (target.isMcpAlias) {
+      if (!fs.statSync(target.commandArgs[0], { throwIfNoEntry: false })?.isFile()) {
+        throw new Error(`COMMAND_NOT_FOUND: MCP proxy missing at ${target.commandArgs[0]}`);
+      }
+    } else if (!require('cross-spawn/lib/util/resolveCommand')({ command: target.command, options: {} })) {
+      throw new Error(`COMMAND_NOT_FOUND: '${target.command}' is not executable or not on PATH. Use 'call <tool> <json>' for an MCP tool.`);
+    }
+  } catch (err) {
+    console.error(`[antifan-agent] ${err.message}`);
+    process.exit(1);
+  }
+  const { command, commandArgs, toolCall } = target;
+
   const candidates = resolveBridgeCandidates();
   if (candidates.length === 0) {
     console.error('MCP_BRIDGE_OFFLINE: AntiFan Browser Desktop is not running.');
@@ -944,6 +968,7 @@ async function main() {
 
   let cleanedUp = false;
   let heartbeatInterval = null;
+  let mcpClient = null;
 
   async function cleanup(outcome = 'completed', error = undefined) {
     if (cleanedUp) return;
@@ -963,6 +988,12 @@ async function main() {
       }
     } catch {}
     try { ws.close(); } catch {}
+    if (mcpClient) {
+      try { await mcpClient.close(); } catch (err) {
+        console.error(`[antifan-agent] Failed to close MCP client: ${err.message}`);
+        process.exitCode = 1;
+      }
+    }
     // Terminate the wrapped child last: the session is already revoked and the socket closed, so
     // nothing this child could still do is wanted. A child that exits on its own makes this a no-op.
     if (activeChild) {
@@ -1042,12 +1073,8 @@ async function main() {
     if (typeof session.proxyTelemetryDir === 'string' && session.proxyTelemetryDir.trim()) {
       childEnv.ANTIFAN_PROXY_TELEMETRY_DIR = session.proxyTelemetryDir;
     }
-    const { command, commandArgs } = resolveAgentCommand(args, __dirname);
 
     console.error(`\x1b[36m[antifan-agent] Attached session ${session.attachmentId.slice(0, 16)}... to ${args[0]}\x1b[0m`);
-
-    const child = spawnAgentChild(command, commandArgs, childEnv);
-    activeChild = child;
 
     heartbeatInterval = setInterval(async () => {
       if (cleanedUp) return;
@@ -1064,6 +1091,43 @@ async function main() {
     }, 30_000);
     heartbeatInterval.unref?.();
 
+    if (toolCall) {
+      // The SDK installs response handlers before sending initialize, awaits its reply and
+      // sends notifications/initialized. Never dispatch on spawn or a fixed startup delay.
+      const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
+      const { StdioClientTransport } = require('@modelcontextprotocol/sdk/client/stdio.js');
+      mcpClient = new Client({ name: 'antifan-agent', version: '1.0.0' });
+      try {
+        await mcpClient.connect(new StdioClientTransport({ command, args: commandArgs, env: childEnv }), { timeout: 15_000 });
+        const result = await mcpClient.callTool(toolCall, undefined, {
+          resetTimeoutOnProgress: true,
+          maxTotalTimeout: 30 * 60_000,
+          onprogress: ({ progress, total, message }) => {
+            console.error(`[antifan-agent] ${message || `${progress}/${total ?? '?'}`}`);
+          },
+        });
+        const text = result.content.length === 1 && result.content[0].type === 'text' ? result.content[0].text : null;
+        if (result.isError) throw new Error(text ?? JSON.stringify(result.content));
+        let output = result;
+        if (text !== null && result.structuredContent === undefined) {
+          // A single text block is normally JSON encoded by the proxy. Preserve other
+          // results (notably image blocks and structured content) without throwing data away.
+          try { output = JSON.parse(text); } catch { output = text; }
+        }
+        console.log(JSON.stringify(output));
+      } catch (err) {
+        if (cleanedUp) return; // Signal handler owns cancellation and its exit status.
+        process.exitCode = 1;
+        console.error(`[antifan-agent] ${toolCall.name}: ${err.message}`);
+        await cleanup('failed', `MCP call ${toolCall.name} failed`);
+        return;
+      }
+      await cleanup();
+      return;
+    }
+
+    const child = spawnAgentChild(command, commandArgs, childEnv);
+    activeChild = child;
     child.on('error', async (err) => {
       console.error(`\x1b[31m[antifan-agent] Failed to spawn ${command}: ${err.message}\x1b[0m`);
       await cleanup('failed', err.message);
@@ -1090,6 +1154,23 @@ function resolveAgentCommand(args, scriptsDir = __dirname) {
   }
   const rawCommand = args[0];
   const restArgs = args.slice(1);
+
+  if (rawCommand === 'call') {
+    const [name, json] = restArgs;
+    if (restArgs.length !== 2 || !/^[\w][\w.-]*$/.test(name)) {
+      throw new Error("Usage: antifan-agent call <tool> '<json>'");
+    }
+    let params;
+    try {
+      params = JSON.parse(json);
+    } catch {
+      throw new Error('Invalid JSON: call arguments must be a JSON object.');
+    }
+    if (!params || typeof params !== 'object' || Array.isArray(params)) {
+      throw new Error('Call arguments must be a JSON object.');
+    }
+    return { ...resolveAgentCommand(['mcp'], scriptsDir), toolCall: { name, arguments: params } };
+  }
 
   if (rawCommand === 'mcp' || rawCommand === 'mcp-server' || rawCommand === 'stdio' || rawCommand === 'omp-mcp') {
     return {

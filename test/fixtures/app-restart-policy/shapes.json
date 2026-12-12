@@ -265,6 +265,104 @@
       "note": "PowerShell .Kill() method call"
     },
     {
+      "id": "pass-mcp-client-here-string",
+      "tool": "bash",
+      "input": { "command": "@'\nconst child = spawn('node', ['E:/Work/apps/AntiFan/scripts/antifan-agent.cjs', 'mcp']); child.kill();\n'@ | Set-Content client.js" },
+      "expect": "pass",
+      "note": "a JS child handle in a literal script is not the Electron process"
+    },
+    {
+      "id": "pass-mcp-client-here-string-node",
+      "tool": "bash",
+      "input": { "command": "@\"\r\nconst child = spawn(\"node\", [\"E:/Work/apps/AntiFan/scripts/antifan-agent.cjs\", \"mcp\"]); child.kill();\r\n\"@ | node -" },
+      "expect": "pass",
+      "note": "a piped JS client may terminate its own child even when the launcher path contains AntiFan"
+    },
+    {
+      "id": "pass-plain-quoted-mcp-client",
+      "tool": "bash",
+      "input": { "command": "Set-Content client.js 'const p = spawn(\"node\", [\"E:/Work/apps/AntiFan/scripts/antifan-agent.cjs\"]); p.kill()'" },
+      "expect": "pass",
+      "note": "a quoted script body is data"
+    },
+    {
+      "id": "pass-here-string-non-interpolating",
+      "tool": "bash",
+      "input": { "command": "$sample = @'\n$(Stop-Process -Name electron); (Get-Process antifan).Kill()\n'@\nWrite-Output $sample" },
+      "expect": "pass",
+      "note": "literal here-strings do not evaluate substitutions"
+    },
+    {
+      "id": "block-kill-after-here-string",
+      "tool": "bash",
+      "input": { "command": "$js = @'\nconst quote = \"'\"; child.kill();\n'@; (Get-Process 'electron').Kill()" },
+      "expect": "block",
+      "note": "embedded quotes cannot swallow a following real method call"
+    },
+    {
+      "id": "block-kill-target-here-string",
+      "tool": "bash",
+      "input": { "command": "Stop-Process -Name @'\nelectron\n'@" },
+      "expect": "block",
+      "note": "a here-string used as the actual target value is still a target"
+    },
+    {
+      "id": "block-kill-expandable-here-string",
+      "tool": "bash",
+      "input": { "command": "@\"\nresult: $(Stop-Process -Name \"electron\")\n\"@ | Set-Content result.txt" },
+      "expect": "block",
+      "note": "PowerShell evaluates subexpressions in expandable here-strings even when only writing a file"
+    },
+    {
+      "id": "block-kill-here-string-invoke-expression",
+      "tool": "bash",
+      "input": { "command": "@'\n(Get-Process antifan).Kill()\n'@ | Invoke-Expression" },
+      "expect": "block",
+      "note": "a literal piped into an interpreter is executable"
+    },
+    {
+      "id": "block-kill-here-string-via-iex-variable",
+      "tool": "bash",
+      "input": { "command": "$code = @'\nStop-Process -Id 14644\n'@\niex $code" },
+      "expect": "block",
+      "note": "indirection through an assigned script does not turn evaluation into inert data"
+    },
+    {
+      "id": "block-kill-here-string-node-pipe",
+      "tool": "bash",
+      "input": { "command": "@'\nprocess.kill(15936)\n'@ | node -" },
+      "expect": "block",
+      "note": "a piped Node script must be checked as code"
+    },
+    {
+      "id": "block-kill-here-string-node-e",
+      "tool": "bash",
+      "input": { "command": "node -e @'\nrequire('child_process').execSync('taskkill /F /IM electron.exe')\n'@" },
+      "expect": "block",
+      "note": "an inline script with its own quotes still runs a real subprocess"
+    },
+    {
+      "id": "block-kill-here-string-pwsh-command",
+      "tool": "bash",
+      "input": { "command": "pwsh -Command @'\nGet-Process 'electron' | Stop-Process -Force\n'@" },
+      "expect": "block",
+      "note": "the shell command body remains executable"
+    },
+    {
+      "id": "block-kill-here-string-written-then-executed",
+      "tool": "bash",
+      "input": { "command": "@'\nprocess.kill(14644)\n'@ | Set-Content .\\client.js; node client.js" },
+      "expect": "block",
+      "note": "a script written and executed in the same command is not inert data"
+    },
+    {
+      "id": "block-kill-quoted-iex",
+      "tool": "bash",
+      "input": { "command": "Invoke-Expression '(Get-Process \"electron\").Kill()'" },
+      "expect": "block",
+      "note": "masking quoted prose does not mask code passed to Invoke-Expression"
+    },
+    {
       "id": "block-stop-process-positional-main-pid",
       "tool": "bash",
       "input": { "command": "Stop-Process 15936" },

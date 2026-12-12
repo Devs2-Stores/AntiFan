@@ -8365,6 +8365,7 @@ export class NativeTabHost extends EventEmitter {
       : undefined;
     return {
       ...tab.state,
+      readyState: hibernated || tab.state.crashed ? null : tab.state.readyState ?? null,
       tabId: tab.state.id,
       // The stamp lives on the record, not the state, so the spread never
       // carries it: the strip's project filter and the search inventory read
@@ -9859,6 +9860,7 @@ export class NativeTabHost extends EventEmitter {
         this.networkTracker.ensureAttached(id, paneId, wc, () => wc.getURL()).catch(() => {});
       }
     }
+    if (paneId === 'desktop') state.readyState = state.isLoading ? 'loading' : null;
     wc.on('did-start-loading', () => {
       state.isLoading = true;
       this.networkTracker.resetInflight(id, paneId);
@@ -9934,6 +9936,7 @@ export class NativeTabHost extends EventEmitter {
     wc.on('did-start-navigation', (_event, navUrl, isInPlace, isMainFrame) => {
       if (isMainFrame) this.noteVisualActivity(id);
       if (isMainFrame && !isInPlace) {
+        if (paneId === 'desktop') state.readyState = 'loading';
         this.playingMediaPanes?.delete(`${id}:${paneId}`);
       }
       // Silence a muted destination before it can autoplay, but do not unmute
@@ -10029,6 +10032,7 @@ export class NativeTabHost extends EventEmitter {
     });
 
     wc.on('did-finish-load', () => {
+      if (paneId === 'desktop') state.readyState = 'complete';
       this.noteVisualActivity(id);
       const currentTab = this.tabs.get(id);
       const liveUrl = wc.getURL();
@@ -10116,6 +10120,7 @@ export class NativeTabHost extends EventEmitter {
     });
 
     wc.on('dom-ready', () => {
+      if (paneId === 'desktop') state.readyState = 'interactive';
       const isMobilePane = paneId === 'mobile' || Boolean(DEVICE_PRESETS.find((p) => p.id === state.devicePresetId)?.mobile);
       if (isMobilePane) {
         wc.insertCSS(MOBILE_OVERLAY_SCROLLBAR_CSS).catch(() => {});
@@ -13385,17 +13390,33 @@ export class NativeTabHost extends EventEmitter {
     }
     const wc = this.tabs.get(tabId)?.view?.webContents;
     if (!wc || wc.isDestroyed()) return false;
-    if (!tab.state.isLoading) return true;
+    if (!tab.state.isLoading || wc.isLoading?.() === false) return true;
     // The woken page is still loading: wait for it to commit so the action sees
     // the restored document. Bounded — a wedged load must not stall the call.
-    return await new Promise<boolean>((resolve) => {
-      let done = false;
-      const finish = (ok: boolean) => { if (!done) { done = true; resolve(ok); } };
-      const timer = setTimeout(() => finish(!wc.isDestroyed()), Math.min(timeoutMs, 15000));
-      timer.unref?.();
-      wc.once('did-stop-loading', () => { clearTimeout(timer); finish(true); });
-      wc.once('destroyed', () => { clearTimeout(timer); finish(false); });
-    });
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    const ready = () => finish(true);
+    const destroyed = () => finish(false);
+    const finish = (ok: boolean) => {
+      clearTimeout(timer);
+      wc.removeListener?.('dom-ready', ready);
+      wc.removeListener?.('did-stop-loading', ready);
+      wc.removeListener?.('destroyed', destroyed);
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(!wc.isDestroyed()), Math.min(timeoutMs, 15000));
+    timer.unref?.();
+    wc.once('dom-ready', ready);
+    wc.once('did-stop-loading', ready);
+    wc.once('destroyed', destroyed);
+    // A subresource can outlive DOM readiness. Don't mistake the previous
+    // document for the destination while a main-frame navigation is pending.
+    if (!wc.isLoadingMainFrame?.() && typeof wc.executeJavaScript === 'function') {
+      const url = wc.getURL();
+      void wc.executeJavaScript('document.readyState').then(state => {
+        if (state === 'complete' && !wc.isDestroyed() && wc.getURL() === url && !wc.isLoadingMainFrame?.()) ready();
+      }, () => { /* navigation replaced the execution context; wait for dom-ready */ });
+    }
+    return promise;
   }
 
   /** Whether a tab is currently hibernated (strip + capability surface read this). */

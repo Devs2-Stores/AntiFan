@@ -110,6 +110,14 @@ export class AttachmentTabLedger {
     return this.ownerEntry(key)?.tabs.has(tabId) === true;
   }
 
+  heldByAnother(attachmentId: string, tabId: string): boolean {
+    if (this.owns(attachmentId, tabId)) return false;
+    for (const tabs of this.tabsByAttachment.values()) {
+      if (tabs.has(tabId)) return true;
+    }
+    return false;
+  }
+
   /** Forget the tabs `isLive` reports gone, and any attachment or owner left with none. */
   prune(isLive: (tabId: string) => boolean): void {
     for (const [attachmentId, tabs] of this.tabsByAttachment) {

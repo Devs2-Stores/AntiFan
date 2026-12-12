@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { homedir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { BrowserTarget, CapabilityRequestContext, AuthenticatedCapabilityContext, CapabilityError, CapabilityEffectPolicyInput, CapabilityRisk, ReceiptBinding, digestText, assertNoReparseTraversal, assertWorkspaceContained } from '../../shared/control-plane-contracts';
@@ -44,6 +45,7 @@ import { DEFAULT_QA_PROFILE } from '../qa/qa-thresholds';
 import { assertThemeWorkspaceRoot, assessWorkspaceRoot, describeNonThemeRoot, WORKSPACE_NOT_THEME_CODE } from '../qa/workspace-markers';
 import { registerQaProbeCapabilities } from './qa-probe-capabilities';
 import { registerSheetCapabilities } from './sheet-capabilities';
+import { registerConnectorCapabilities } from './connector-capabilities';
 import { registerPerfCapabilities } from './perf-capabilities';
 import { registerExtractCapabilities } from './extract-capabilities';
 import { registerProjectCapabilities } from './project-capabilities';
@@ -1285,8 +1287,18 @@ async function executeBrowserWait(
   };
 }
 
-const NAVIGATE_WAIT_UNTIL_VALUES = ['commit', 'domcontentloaded', 'load'] as const;
+const NAVIGATE_WAIT_UNTIL_VALUES = ['commit', 'domcontentloaded', 'load', 'dom-stable'] as const;
 type NavigateWaitUntil = (typeof NAVIGATE_WAIT_UNTIL_VALUES)[number];
+interface NavigationParams {
+  timeoutMs?: number;
+  waitUntil?: unknown;
+  waitForSelector?: string;
+}
+const NAVIGATION_WAIT_PROPERTIES = {
+  timeoutMs: { type: 'number', description: 'Navigation and readiness budget in milliseconds (default 20000, capped at 60000)' },
+  waitUntil: { type: 'string', enum: [...NAVIGATE_WAIT_UNTIL_VALUES], description: 'Document milestone; dom-stable waits for DOMContentLoaded then 500 ms without a DOM mutation.' },
+  waitForSelector: { type: 'string', description: 'Wait for this CSS selector in the new document before checking DOM stability.' },
+};
 
 /** Input schema of every navigate registration. */
 function navigateInputSchema(): Record<string, unknown> {
@@ -1295,16 +1307,21 @@ function navigateInputSchema(): Record<string, unknown> {
     properties: {
       url: { type: 'string', description: 'http(s) URL, about:blank to reset the tab to an empty document, or a file: URL naming an existing file inside the workspace root (a file outside the root must be served over http://127.0.0.1); every other about: page, data: and javascript: is refused' },
       tabId: { type: 'string' },
-      timeoutMs: { type: 'number', description: 'Navigation budget in milliseconds (default 20000, capped at 60000)' },
-      waitUntil: { type: 'string', enum: [...NAVIGATE_WAIT_UNTIL_VALUES], description: 'When navigate returns: commit (the response committed), domcontentloaded, or load (default). Use commit or domcontentloaded for a page whose load event never fires; the result carries loadState and committedUrl, plus redirectChain (requested URL, each server redirect, committed URL) when the server redirected' },
+      ...NAVIGATION_WAIT_PROPERTIES,
     },
     required: ['url'],
   };
 }
 
 /** The navigate budget and load condition a caller supplied, or undefined when it supplied neither. */
-function navigateOptionsOf(capability: string, params: { timeoutMs?: number; waitUntil?: unknown }): { timeoutMs?: number; waitUntil?: NavigateWaitUntil } | undefined {
-  const options: { timeoutMs?: number; waitUntil?: NavigateWaitUntil } = {};
+function navigateOptionsOf(capability: string, params: NavigationParams) {
+  const options: { timeoutMs?: number; waitUntil?: NavigateWaitUntil; waitForSelector?: string } = {};
+  if (params.waitForSelector !== undefined) {
+    if (typeof params.waitForSelector !== 'string' || !params.waitForSelector.trim()) {
+      throw new CapabilityError('INVALID_ARGUMENT', capability + ': waitForSelector must be a non-empty CSS selector');
+    }
+    options.waitForSelector = params.waitForSelector.trim();
+  }
   if (params.timeoutMs !== undefined) options.timeoutMs = params.timeoutMs;
   if (params.waitUntil !== undefined) {
     if (typeof params.waitUntil !== 'string' || !(NAVIGATE_WAIT_UNTIL_VALUES as readonly string[]).includes(params.waitUntil)) {
@@ -1326,11 +1343,12 @@ function navigateOptionsFor(
   context: CapabilityRequestContext,
   getWorkspaceRoot: (() => string) | undefined,
   capability: string,
-  params: { url?: string; timeoutMs?: number; waitUntil?: unknown }
-): { timeoutMs?: number; waitUntil?: NavigateWaitUntil; softTimeout: true; localFileRoot?: string } {
-  const options: { timeoutMs?: number; waitUntil?: NavigateWaitUntil; softTimeout: true; localFileRoot?: string } = {
+  params: NavigationParams & { url?: string }
+) {
+  const options: NonNullable<Parameters<BrowserControlPort['navigate']>[3]> = {
     ...(navigateOptionsOf(capability, params) ?? {}),
     softTimeout: true,
+    ...(context.signal ? { signal: context.signal } : {}),
   };
   if (isLocalFileNavigationUrl(params.url)) {
     options.localFileRoot = resolveCallerWorkspaceRoot(catalogue, context, getWorkspaceRoot);
@@ -1342,7 +1360,7 @@ function navigateOptionsFor(
 const HIDE_SCROLLBAR_PROPERTY = { type: 'boolean', description: 'Hide the page scrollbars while the viewport override is applied, so the measured clientWidth equals the requested width (the result reports clientWidth)' } as const;
 
 /** Property of every screenshot registration that also writes the capture into the workspace. */
-const SAVE_TO_PROPERTY = { type: 'string', description: 'Also write the capture to this file path inside the workspace root (parent folders are created); a path outside the root is refused. The result adds savedTo' } as const;
+const SAVE_TO_PROPERTY = { type: 'string', description: 'Write a copy inside the workspace or an existing approved scratch folder (images only). Returns savedTo.' } as const;
 
 interface TabListParams {
   all?: boolean;
@@ -1353,7 +1371,7 @@ interface TabListParams {
   urlContains?: unknown;
 }
 
-interface OpenTabParams {
+interface OpenTabParams extends NavigationParams {
   url?: string;
   activate?: boolean;
   anchorTabId?: string;
@@ -1418,6 +1436,9 @@ interface VisualCompareCallParams {
   clipRect?: { x: number; y: number; width: number; height: number };
   maskSelectors?: string[];
   maskOptionalSelectors?: string[];
+  ignoreSelectors?: string[];
+  freezeMedia?: boolean;
+  isolateTrackers?: boolean;
   normalizeScroll?: boolean;
   tabId?: string;
   paneId?: 'desktop' | 'mobile';
@@ -1448,6 +1469,10 @@ async function compareAndMintReceipt(
   context: CapabilityRequestContext | AuthenticatedCapabilityContext
 ): Promise<Record<string, unknown>> {
   const target = context.browserTarget as BrowserTarget;
+  if (params.ignoreSelectors !== undefined) params.ignoreSelectors = readSelectorList(params.ignoreSelectors, 'ignoreSelectors');
+  for (const key of ['freezeMedia', 'isolateTrackers'] as const) {
+    if (params[key] !== undefined && typeof params[key] !== 'boolean') throw new CapabilityError('INVALID_ARGUMENT', key + ' must be boolean');
+  }
   const result = await browser.visualCompare(target, context.runId || 'run-default', context.attemptId || 'att-default', params, params?.tabId, params?.paneId, context.signal);
   const evidence = result.receipt as { settleComplete?: unknown; mismatchPercentage?: unknown } | undefined;
   const mismatch = result.mismatchPercentage;
@@ -1598,16 +1623,25 @@ function realPathOfNearestAncestor(target: string): string {
  *    .json/.md/.txt/.csv file (images and html may be overwritten), and never create a folder.
  * Returns the real path to use, or the reason the closest matching root refused it.
  */
-function confineToExtraRoots(target: string, mode: 'read' | 'write'): { path?: string; reason?: string } {
+function confineToExtraRoots(target: string, mode: 'read' | 'write', screenshot = false): { path?: string; reason?: string } {
   const win = process.platform === 'win32';
   const key = (value: string): string => (win ? value.toLowerCase() : value);
   const resolvedTarget = path.resolve(target);
   let reason: string | undefined;
-  for (const root of extraFileRoots()) {
+  const roots = extraFileRoots();
+  // Include the parent in the reparse check, so a junction named scratch cannot escape.
+  if (screenshot && mode === 'write' && /\.(?:png|jpe?g|webp)$/i.test(resolvedTarget)) {
+    const work = path.resolve('E:/Work');
+    const brain = path.join(homedir(), '.gemini', 'antigravity', 'brain');
+    if (win && /^scratch[\\/]/i.test(path.relative(work, resolvedTarget))) roots.push(work);
+    if (/^[a-f0-9-]{36}[\\/]scratch[\\/]/i.test(path.relative(brain, resolvedTarget))) roots.push(brain);
+  }
+  for (const root of roots) {
     const lexical = path.relative(key(root), key(resolvedTarget));
     if (lexical === '' || lexical === '..' || lexical.startsWith(`..${path.sep}`) || path.isAbsolute(lexical)) continue;
     // Name rules use the spelling the caller gave, below the root.
     const spelled = path.relative(root, resolvedTarget).split(/[\\/]+/).filter(Boolean);
+    if (screenshot && spelled.some(part => part.includes(':'))) return { reason: 'alternate data streams are not allowed' };
     const nameRefusal = extraRootNameRefusal(spelled, mode);
     if (nameRefusal) { reason ??= nameRefusal; continue; }
     let real: string;
@@ -1633,6 +1667,7 @@ function confineToExtraRoots(target: string, mode: 'read' | 'write'): { path?: s
       if (stat.size > EXTRA_ROOT_READ_MAX_BYTES) { reason ??= `it is larger than ${EXTRA_ROOT_READ_MAX_BYTES} bytes`; continue; }
     } else {
       if (stat && !stat.isFile()) { reason ??= 'it exists and is not a regular file'; continue; }
+      if (screenshot && stat && stat.nlink > 1) return { reason: 'linked output file' };
       // Creating a text file is fine; replacing an existing one (notes, ledgers, csv) is not. Only an
       // existing image or html evidence file may be overwritten.
       if (stat && EXTRA_ROOT_NO_OVERWRITE_EXTENSIONS.includes(path.extname(real.replace(/[. ]+$/, '')).toLowerCase())) { reason ??= 'an existing .json, .md, .txt or .csv file is never overwritten there'; continue; }
@@ -1745,7 +1780,26 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
 
   // `bind: false` opens the tab without making it this session's bound target: the transport reads the
   // same flag from the call and skips the rotation onto the new tab.
+  const withProfileAdvisory = <T extends object>(result: T, tabId: string, context: CapabilityRequestContext) => {
+    const attachment = (context as Partial<AuthenticatedCapabilityContext>).attachmentId;
+    if (!attachment) return result;
+    const domain = browser.sharedProfileDomain?.(tabId, id => catalogue.tabLedger.heldByAnother(attachment, id));
+    if (!domain) return result;
+    return { ...result, advisory: {
+      code: 'SHARED_PROFILE_DOMAIN_BUSY', domain,
+      message: 'Another worker is using this site in the same cookie profile. Avoid switching accounts or channels; coordinate or use a separate cookieJar.',
+    } };
+  };
+  const navigateFromParams = async (name: string, params: NavigationParams & { url: string; tabId?: string }, context: CapabilityRequestContext) => {
+    const result = await browser.navigate(context.browserTarget as BrowserTarget, params.url, params.tabId,
+      navigateOptionsFor(catalogue, context, getWorkspaceRoot, name, params));
+    return result.target?.tabId ? withProfileAdvisory(result, result.target.tabId, context) : result;
+  };
+
   const openTabFromParams = async (params: OpenTabParams, context: CapabilityRequestContext) => {
+    const shouldWait = params.waitUntil !== undefined || params.waitForSelector !== undefined;
+    const navigation = shouldWait || isLocalDocumentTarget(params.url)
+      ? navigateOptionsFor(catalogue, context, getWorkspaceRoot, 'anti.browser.tabs.create', params) : undefined;
     const bind = parseBindFlag(params.bind);
     // Validated before any host or window is allocated, so a bad name never costs a tab.
     const cookieJar = parseCookieJarParam(params.cookieJar, params.ephemeral);
@@ -1774,23 +1828,11 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
       ...(originTerminalSessionId ? { originTerminalSessionId } : {}),
       ...(bind === false ? { bind } : {}),
     };
-    const requestedUrl = params.url;
-    if (isLocalDocumentTarget(requestedUrl)) {
-      // A local document is never named to the host's creation path: that path is the capsule
-      // preview the app's own UI uses, and it answers no workspace gate. The tab is created blank
-      // and the document is loaded through the same admission a navigation uses, so a file outside
-      // the root is refused with the loopback serve hint and the blank tab it created is closed.
-      const localFileRoot = resolveCallerWorkspaceRoot(catalogue, context, getWorkspaceRoot);
-      return browser.openTabWithLocalFile(
-        { ...effectiveOpenParams, url: requestedUrl, ...(cookieJar ? { cookieJar } : {}) },
-        openContext,
-        localFileRoot
-      );
-    }
-    return browser.openTab(
-      { ...effectiveOpenParams, ...(cookieJar ? { cookieJar } : {}) },
-      openContext,
-    );
+    const create = { ...effectiveOpenParams, ...(cookieJar ? { cookieJar } : {}) };
+    const opened = navigation
+      ? await browser.openTabAndWait({ ...create, url: params.url ?? 'about:blank' }, openContext, navigation)
+      : browser.openTab(create, openContext);
+    return withProfileAdvisory(opened, opened.tabId, context);
   };
 
   // A tab this very attachment opened stays closable and retargetable by it even after a rebind
@@ -1840,7 +1882,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
       if (path.resolve(resolvedTarget) === path.resolve(rootPath)) {
         throw new CapabilityError('INVALID_ARGUMENT', `${field} '${requested}' resolves to the workspace root directory '${rootPath}'; pass a file path inside the root`);
       }
-      const extra = confineToExtraRoots(resolvedTarget, 'write');
+      const extra = confineToExtraRoots(resolvedTarget, 'write', field === 'saveTo');
       if (extra.path) return extra.path;
       throw new CapabilityError('INVALID_ARGUMENT', `${field} '${requested}' resolves outside workspace root '${rootPath}'; pass a path inside an accepted root: ${[rootPath, ...extraFileRoots()].join(', ')}${extra.reason ? ` (${extra.reason})` : ''}`);
     }
@@ -1928,6 +1970,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
         workspacePath: { type: 'string', description: 'Workspace directory used to resolve project window when projectId is omitted' },
         bind: { type: 'boolean', default: true, description: 'Pass false to open the tab without making it this session\'s bound target; every later call keeps its current tab until you rebind or pass this tab\'s tabId' },
         cookieJar: COOKIE_JAR_SCHEMA_PROPERTY,
+        ...NAVIGATION_WAIT_PROPERTIES,
       },
     },
     execute: (params: OpenTabParams, context) => openTabFromParams(params, context),
@@ -1958,8 +2001,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     requiresBrowserTarget: true,
     policy: makeBrowserPolicy({ effect: 'idempotent-write', risk: 'write', requiresBrowserTarget: true, lane: 'viewport-gate' }),
     inputSchema: navigateInputSchema(),
-    execute: (params: { url: string; tabId?: string; timeoutMs?: number; waitUntil?: string }, context) =>
-      browser.navigate(context.browserTarget as BrowserTarget, params.url, params.tabId, navigateOptionsFor(catalogue, context, getWorkspaceRoot, 'browser.navigate', params)),
+    execute: (params: NavigationParams & { url: string; tabId?: string }, context) => navigateFromParams('browser.navigate', params, context),
   });
 
   catalogue.register({
@@ -2835,7 +2877,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     description: 'Alias for browser.open-tab',
     risk: 'write',
     policy: makeBrowserPolicy({ effect: 'idempotent-write', risk: 'write', requiresBrowserTarget: false, lane: 'unbounded' }),
-    inputSchema: { type: 'object', properties: { url: { type: 'string', description: 'http(s) URL to load in the new tab, or a file: URL naming an existing file inside the workspace root (a file outside the root is refused with the http://127.0.0.1 serve hint and the new tab is closed); default about:blank' }, activate: { type: 'boolean' }, anchorTabId: { type: 'string', description: 'Live same-project tab selecting the window for creation' }, ephemeral: { type: 'boolean' }, userFacing: { type: 'boolean', description: 'Open tab directly on the visible user plane (non-ephemeral) for interactive inspection/debugging' }, projectId: { type: 'string', description: 'Scope selector: must equal this session\'s authenticated projectId. A foreign or unbound selector is refused before allocation; it never widens authority.' }, workspacePath: { type: 'string', description: 'Workspace directory used to resolve project window when projectId is omitted' }, bind: { type: 'boolean', default: true, description: 'Pass false to open the tab without making it this session\'s bound target; every later call keeps its current tab until you rebind or pass this tab\'s tabId' }, cookieJar: COOKIE_JAR_SCHEMA_PROPERTY } },
+    inputSchema: { type: 'object', properties: { url: { type: 'string', description: 'http(s) URL to load in the new tab, or a file: URL naming an existing file inside the workspace root (a file outside the root is refused with the http://127.0.0.1 serve hint and the new tab is closed); default about:blank' }, activate: { type: 'boolean' }, anchorTabId: { type: 'string', description: 'Live same-project tab selecting the window for creation' }, ephemeral: { type: 'boolean' }, userFacing: { type: 'boolean', description: 'Open tab directly on the visible user plane (non-ephemeral) for interactive inspection/debugging' }, projectId: { type: 'string', description: 'Scope selector: must equal this session\'s authenticated projectId. A foreign or unbound selector is refused before allocation; it never widens authority.' }, workspacePath: { type: 'string', description: 'Workspace directory used to resolve project window when projectId is omitted' }, bind: { type: 'boolean', default: true, description: 'Pass false to open the tab without making it this session\'s bound target; every later call keeps its current tab until you rebind or pass this tab\'s tabId' }, cookieJar: COOKIE_JAR_SCHEMA_PROPERTY, ...NAVIGATION_WAIT_PROPERTIES } },
     execute: (params: OpenTabParams, context) => openTabFromParams(params, context),
   });
 
@@ -2865,8 +2907,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     requiresBrowserTarget: true,
     policy: makeBrowserPolicy({ effect: 'idempotent-write', risk: 'write', requiresBrowserTarget: true, lane: 'viewport-gate' }),
     inputSchema: navigateInputSchema(),
-    execute: (params: { url: string; tabId?: string; timeoutMs?: number; waitUntil?: string }, context) =>
-      browser.navigate(context.browserTarget as BrowserTarget, params.url, params.tabId, navigateOptionsFor(catalogue, context, getWorkspaceRoot, 'antifan_navigate', params)),
+    execute: (params: NavigationParams & { url: string; tabId?: string }, context) => navigateFromParams('antifan_navigate', params, context),
   });
 
   catalogue.register({
@@ -4094,6 +4135,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
   if (cockpit) registerCockpitCapabilities(catalogue, cockpit, browser);
   registerQaProbeCapabilities(catalogue, browser, getWorkspaceRoot);
   registerSheetCapabilities(catalogue, browser);
+  registerConnectorCapabilities(catalogue, browser.connectors);
   registerPerfCapabilities(catalogue, browser, getWorkspaceRoot);
   registerExtractCapabilities(catalogue, browser);
   registerProjectCapabilities(catalogue, browser, getWorkspaceRoot);
@@ -4416,6 +4458,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
         workspacePath: { type: 'string', description: 'Workspace directory used to resolve project window when projectId is omitted' },
         bind: { type: 'boolean', default: true, description: 'Pass false to open the tab without making it this session\'s bound target; every later call keeps its current tab until you rebind or pass this tab\'s tabId' },
         cookieJar: COOKIE_JAR_SCHEMA_PROPERTY,
+        ...NAVIGATION_WAIT_PROPERTIES,
       },
     },
     execute: (params: OpenTabParams, context) => openTabFromParams(params, context),
@@ -4445,8 +4488,7 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
     requiresBrowserTarget: true,
     policy: makeBrowserPolicy({ effect: 'idempotent-write', risk: 'write', requiresBrowserTarget: true, lane: 'viewport-gate' }),
     inputSchema: navigateInputSchema(),
-    execute: (params: { url: string; tabId?: string; timeoutMs?: number; waitUntil?: string }, context) =>
-      browser.navigate(context.browserTarget as BrowserTarget, params.url, params.tabId, navigateOptionsFor(catalogue, context, getWorkspaceRoot, 'anti.browser.navigate', params)),
+    execute: (params: NavigationParams & { url: string; tabId?: string }, context) => navigateFromParams('anti.browser.navigate', params, context),
   });
 
   catalogue.register({
@@ -5269,6 +5311,9 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
           items: { type: 'string' },
           description: 'Additive: selectors that MAY match zero elements without failing the compare',
         },
+        ignoreSelectors: { type: 'array', items: { type: 'string' } },
+        freezeMedia: { type: 'boolean' },
+        isolateTrackers: { type: 'boolean' },
         normalizeScroll: { type: 'boolean' },
         tabId: { type: 'string' },
         paneId: { type: 'string', enum: ['desktop', 'mobile'] },
@@ -5330,6 +5375,9 @@ export function registerBrowserCapabilities(catalogue: CapabilityCatalogue, brow
           items: { type: 'string' },
           description: 'Additive: selectors that MAY match zero elements without failing the compare',
         },
+        ignoreSelectors: { type: 'array', items: { type: 'string' } },
+        freezeMedia: { type: 'boolean' },
+        isolateTrackers: { type: 'boolean' },
         normalizeScroll: { type: 'boolean' },
         tabId: { type: 'string' },
         paneId: { type: 'string', enum: ['desktop', 'mobile'] },

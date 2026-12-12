@@ -207,6 +207,20 @@ describe('catalogue gate and the creator ledger', () => {
     };
   }
 
+  test('an unbound dispatch wakes only a measured tab in its own workspace', async () => {
+    const woken: string[] = [];
+    const { catalogue, executedTabs } = makeCatalogue({
+      resolveTabAffiliation: id => ({ projectId: PROJECT_ID, workspaceId: id === CREATED_TAB ? WORKSPACE_ID : 'foreign' }),
+      wakeHibernatedTab: async id => { woken.push(id); return true; },
+    });
+    const context = { ...contextFor(CREATOR), browserTarget: undefined };
+    await assert.rejects(catalogue.dispatchAuthenticated('test.write', { tabId: FOREIGN_TAB }, context), { code: 'TARGET_MISMATCH' });
+    await assert.rejects(catalogue.dispatchAuthenticated('test.write', {}, context), { code: 'TARGET_REQUIRED' });
+    await catalogue.dispatchAuthenticated('test.write', { tabId: CREATED_TAB }, context);
+    assert.deepEqual(woken, [CREATED_TAB]);
+    assert.deepEqual(executedTabs, [CREATED_TAB]);
+  });
+
   test('the creating attachment reaches a tab outside the pool after a rebind', async () => {
     const { catalogue, executedTabs } = makeCatalogue();
     catalogue.tabLedger.record(CREATOR, CREATED_TAB);

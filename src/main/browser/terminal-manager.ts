@@ -572,6 +572,7 @@ export const DEFAULT_USE_CONPTY = false;
 const MIN_TERMINAL_ROWS = 8;
 type SessionIdPrefix = 'terminal' | 'split';
 const MIN_SPLIT_TERMINAL_ROWS = 4;
+const MIN_SPLIT_TERMINAL_COLS = 20;
 const SPLIT_TERMINAL_FRACTION = 0.2;
 // Rolling input line cap: enough to hold any real command, small enough that a
 // paste or runaway key repeat cannot grow it.
@@ -2263,7 +2264,7 @@ export class TerminalManager extends EventEmitter {
     const effectiveOwnerKey = spawnMeta?.ownerKey ?? this.effectiveCreationOwnerKey;
     const shellArgs = buildTerminalShellArgs({ shell, ownerKey: effectiveOwnerKey, role: spawnMeta?.role });
     let child: pty.IPty;
-    const cols = Math.max(40, initialCols || this.lastCols || 120);
+    const cols = Math.max(parentSessionId ? MIN_SPLIT_TERMINAL_COLS : 40, initialCols || this.lastCols || 120);
     const rows = Math.max(minimumRows, initialRows || this.lastRows || 30);
     const scriptsDir = resolveScriptsDir();
     const pathDelimiter = process.platform === 'win32' ? ';' : ':';
@@ -2735,7 +2736,7 @@ export class TerminalManager extends EventEmitter {
     // the user asking for the tab back.
     const target = this.materializeOnTouch(id);
     const minRows = target?.splitOf ? MIN_SPLIT_TERMINAL_ROWS : MIN_TERMINAL_ROWS;
-    const validCols = Math.max(40, cols);
+    const validCols = Math.max(target?.splitOf ? MIN_SPLIT_TERMINAL_COLS : 40, cols);
     const validRows = Math.max(minRows, rows);
     if (target && !target.splitOf && validCols >= 60 && validRows >= 15) {
       this.lastCols = validCols;
@@ -3203,7 +3204,7 @@ export class TerminalManager extends EventEmitter {
       return existing.id;
     }
     const id = this.mintSessionId('split');
-    const targetCols = Math.max(40, initialCols || this.lastCols || 120);
+    const targetCols = Math.max(MIN_SPLIT_TERMINAL_COLS, initialCols || this.lastCols || 120);
     const targetRows = Math.max(MIN_SPLIT_TERMINAL_ROWS, initialRows || this.getInitialSplitRows(parent.pty?.rows));
     const splitOwnerKey = agentOwnerKey ?? (parent.ownerKey || this.effectiveCreationOwnerKey);
     const splitSession = this.spawn(

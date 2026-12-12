@@ -271,6 +271,74 @@ describe('Historical Authority & Invocation Replay (Phase 02)', () => {
     assert.deepStrictEqual(respReplay.data, { state: 'completed', redacted: true });
   });
 
+  it('3b. A redacted receipt replay returns the settled state instead of denying the request', async () => {
+    const projectId = makeControlPlaneId('project');
+    const workspaceId = makeControlPlaneId('workspace');
+    const runId = makeControlPlaneId('run');
+    const attemptId = makeControlPlaneId('attempt');
+    const lease = issueRuntimeLease(projectId, workspaceId, 30_000, 1);
+
+    const catalogue = new CapabilityCatalogue({
+      projectId,
+      workspaceId,
+      runtimeId: lease.runtimeId,
+      hostEpoch: 1,
+      allowEval: true,
+      runtime: { mode: 'standalone', lifecycle: 'active' },
+    });
+
+    catalogue.register({
+      name: 'connector.redacted',
+      description: 'Connector call whose receipt never stores its payload',
+      risk: 'write',
+      inputSchema: { type: 'object' },
+      policy: {
+        effect: 'idempotent-write',
+        risk: 'write',
+        requiresBrowserTarget: false,
+        timeoutMs: 5000,
+        policyVersion: 1,
+        schedulerLane: 'event-wait',
+        duplicateMode: 'in-process-join',
+        recordedVisibility: 'redacted',
+        receiptReadPermission: 'write',
+        retentionPolicy: 'run-durable',
+        ownerCancellationBehavior: 'abort-immediate',
+        subscriberDisconnectBehavior: 'abort-when-unobserved',
+        cancellationAckTimeoutMs: 1000,
+      },
+      execute: async () => ({ secretKey: 'provider-payload-777' }),
+    });
+
+    const transport = new CapabilityTransportAdapter(catalogue, registry, ledger);
+    const { launch } = await registry.issueAttachment(runId, attemptId, projectId, workspaceId, {
+      backendId: 'test-backend',
+      lease,
+      leaseToken: lease.token,
+      grant: 'write',
+    });
+
+    const intent: ClientInvocationIntent = {
+      requestId: 'req-redacted-1',
+      idempotencyKey: 'idem-redacted-1',
+      attachmentId: launch.attachmentId,
+      attachmentSecret: launch.secret,
+      authorityRevision: launch.authorityRevision!,
+      name: 'connector.redacted',
+      params: {},
+    };
+
+    const resp1 = await transport.dispatchIntent(intent);
+    assert.strictEqual(resp1.ok, true);
+    assert.deepStrictEqual(resp1.data, { secretKey: 'provider-payload-777' });
+
+    // The payload is never served twice, but the retry must learn the request already ran.
+    // A denial here reads like a permission error and invites a fresh idempotency key.
+    const respReplay = await transport.dispatchIntent(intent);
+    assert.strictEqual(respReplay.ok, true);
+    assert.deepStrictEqual(respReplay.data, { state: 'completed', redacted: true });
+  });
+
   it('4. Security revoked attachment denies all historical and new executions', async () => {
     const projectId = makeControlPlaneId('project');
     const workspaceId = makeControlPlaneId('workspace');

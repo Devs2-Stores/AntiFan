@@ -43,6 +43,7 @@ const filesToCopy = [
   'exports-shim.js', 'canvas-font-shim.js',
   'toolbar.html', 'toolbar.css',
   'standalone.html', 'standalone.css', 'standalone-overrides.css', 'standalone.js',
+  'connectors.js', 'connectors.css',
   // Plain renderer scripts with no compiled counterpart: the typing-latency probe and the
   // ACP chat pane. Both are loaded as classic scripts by standalone.html.
   'typing-latency.js', 'chat-pane.js',

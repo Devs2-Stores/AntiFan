@@ -632,23 +632,23 @@ export class TabAutomationHost {
     };
     const softBudgetMs = this.agentScriptSoftBudgetMs();
     const mainFrameIsolated = rawWc.mainFrame?.executeJavaScriptInIsolatedWorld?.bind(rawWc.mainFrame);
-    if (mainFrameIsolated) {
-      return await this.runAgentScript('isolated agent script', wc, softBudgetMs, () =>
-        mainFrameIsolated(ISOLATED_AGENT_WORLD_ID, [{ code: script }])
+    const isolated = mainFrameIsolated ?? rawWc.executeJavaScriptInIsolatedWorld?.bind(rawWc);
+    if (isolated) {
+      return this.runAgentScript('isolated agent script', wc, softBudgetMs, () =>
+        isolated(ISOLATED_AGENT_WORLD_ID, [{ code: script }])
       );
     }
-    const directIsolated = rawWc.executeJavaScriptInIsolatedWorld?.bind(rawWc);
-    if (directIsolated) {
-      return await this.runAgentScript('isolated agent script', wc, softBudgetMs, () =>
-        directIsolated(ISOLATED_AGENT_WORLD_ID, [{ code: script }])
-      );
-    }
+    return this.evaluateIsolatedCdp(wc, script, softBudgetMs);
+  }
+
+  private async evaluateIsolatedCdp(wc: Electron.WebContents, script: string, softBudgetMs: number): Promise<unknown> {
     const devToolsHost = this.ctx.tabDevToolsHost;
     if (devToolsHost) {
       try {
         const isolatedCtxId = await this.runAgentScript('isolated world context', wc, softBudgetMs, async () =>
           devToolsHost.getOrCreateIsolatedWorldContext?.(wc)
         );
+        if (!isolatedCtxId) throw new CapabilityError('CAPABILITY_NOT_FOUND', 'Isolated world execution is not supported: CDP context unavailable');
         const evalRes = await this.runAgentScript('isolated agent script (cdp)', wc, softBudgetMs, () =>
           devToolsHost.sendCdpCommand<{ result?: { value?: unknown }; exceptionDetails?: unknown }>(
             wc,
@@ -665,9 +665,8 @@ export class TabAutomationHost {
           return evalRes.result.value;
         }
       } catch (err) {
-        // A ceiling refusal must not be re-labelled as "this environment cannot run scripts": the
-        // environment may support it perfectly well while the renderer is simply gone.
-        if (err instanceof CapabilityError && err.code === 'EVAL_HARD_TIMEOUT') throw err;
+        if (err instanceof CapabilityError) throw err;
+        throw new CapabilityError('REF_NOT_FOUND', 'Isolated CDP collection failed', { cause: String(err) });
       }
     }
     throw new CapabilityError('CAPABILITY_NOT_FOUND', 'Isolated world execution (world 1004) is not supported in this WebContents environment');
@@ -1128,26 +1127,16 @@ export class TabAutomationHost {
         }
       }
     };
-    const run = () => (this.ctx.withAgentInput ? this.ctx.withAgentInput(dispatch) : dispatch());
-    return await this.withPointerSurface(wc, run);
+    return this.ctx.withAgentInput ? this.ctx.withAgentInput(dispatch) : dispatch();
   }
 
   /**
-   * Runs a trusted pointer dispatch with the pane of `wc` producing frames when it is not the
-   * presented tab (see `TabAutomationContext.withPaintingSurface`). The presented tab already
-   * paints and runs `action` untouched.
+   * Include focus and actionability checks in the frame hold, not just the CDP input.
+   * Hidden renderers otherwise batch even the 50 ms motion fallback on a one-second clock.
    */
-  private withPointerSurface<T>(wc: Electron.WebContents | null, action: () => Promise<T>): Promise<T> {
-    const surface = this.ctx.withPaintingSurface;
-    if (!surface || !wc) return action();
-    const activeTabId = this.ctx.getActiveTabId();
-    for (const [tabId, tab] of this.ctx.getAllTabs()) {
-      const paneId: SplitPaneId | null = tab.view?.webContents === wc ? 'desktop' : tab.mobileView?.webContents === wc ? 'mobile' : null;
-      if (!paneId) continue;
-      if (tabId === activeTabId) return action();
-      return surface(tabId, paneId, action);
-    }
-    return action();
+  private withInputSurface<T>(tabId: string, pane: SplitPaneId, action: () => Promise<T>): Promise<T> {
+    if (!this.ctx.withPaintingSurface || this.ctx.getActiveTabId() === tabId) return action();
+    return this.ctx.withPaintingSurface(tabId, pane, action);
   }
 
   private async executeTrustedHover(
@@ -1324,17 +1313,17 @@ export class TabAutomationHost {
         }
       }
     };
-    const run = () => (this.ctx.withAgentInput ? this.ctx.withAgentInput(dispatch) : dispatch());
-    return await this.withPointerSurface(wc, run);
+    return this.ctx.withAgentInput ? this.ctx.withAgentInput(dispatch) : dispatch();
   }
 
-  private async ensureTargetTabReady(targetId: string, target: NativeTabRecord): Promise<void> {
+  private ensureTargetTabReady(targetId: string, target: NativeTabRecord): Promise<boolean> | undefined {
     const mobileMissing =
       target.state?.splitMode === true &&
       (!target.mobileView || target.mobileView.webContents?.isDestroyed?.() === true);
     if (target.state?.hibernated === true || !target.view || target.view.webContents?.isDestroyed?.() || mobileMissing) {
-      await this.ctx.ensureTabReady?.(targetId);
+      return this.ctx.ensureTabReady?.(targetId);
     }
+    return undefined;
   }
   public async dispatchAgentAction(
     action: 'click' | 'type' | 'move' | 'hover' | 'scroll' | 'highlight' | 'clear' | 'trajectory',
@@ -1374,9 +1363,13 @@ export class TabAutomationHost {
     this.ctx.noteVisualActivity?.(targetId);
 
     try {
-      await this.ensureTargetTabReady(targetId, target);
-      const splitHasLiveMobile = Boolean(target.state.splitMode && target.mobileView && !target.mobileView.webContents.isDestroyed());
-    const effectivePane: SplitPaneId = params.paneId || (splitHasLiveMobile ? (target.focusedPane || target.state.splitFocusedPane || 'desktop') : 'desktop');
+      // Capture focus before yielding. A foreground switch must never retarget a queued action.
+      const effectivePane: SplitPaneId = params.paneId || (target.state.splitMode ? target.focusedPane || target.state.splitFocusedPane || 'desktop' : 'desktop');
+      if (!target.state.hibernated && target.view?.webContents?.isDestroyed?.()) {
+        return { success: false, reason: 'WebContents destroyed' };
+      }
+      const waking = this.ensureTargetTabReady(targetId, target);
+      if (waking && !await waking) return { success: false, reason: 'Target tab not ready' };
     const navExpect = navigationExpectation(params);
 
     // A locator stands in for a ref or selector: resolve it against the live page first, then run
@@ -1398,7 +1391,7 @@ export class TabAutomationHost {
           data: { ok: false, code: located.code, error: located.error, matchCount: located.matchCount, candidates: located.candidates, ...(located.truncated ? { truncated: true } : {}) },
         };
       }
-      const acted = await this.dispatchAgentAction(action, { ...params, locator: undefined, selector: located.selector });
+      const acted = await this.dispatchAgentAction(action, { ...params, tabId: targetId, paneId: effectivePane, locator: undefined, selector: located.selector });
       const prior = acted.data && typeof acted.data === 'object' ? (acted.data as Record<string, unknown>) : {};
       return {
         ...acted,
@@ -1465,7 +1458,7 @@ export class TabAutomationHost {
                 documentUrl: curUrl,
                 nonce: descriptor.nonce,
               });
-              const trustedRes = await this.executeTrustedClick(wc, focusScript, params.x, params.y, params.presetId, drift);
+              const trustedRes = await this.withInputSurface(targetId, effectivePane, () => this.executeTrustedClick(wc, focusScript, params.x, params.y, params.presetId, drift));
               if (trustedRes.success) {
                 return await this.reconcileNavigation(wc, targetId, effectivePane, baseline, trustedRes, navExpect);
               }
@@ -1488,7 +1481,7 @@ export class TabAutomationHost {
                 noAutoDismiss: params.noAutoDismiss || this.isNoAutoDismiss(targetId),
                 presetId: params.presetId,
               });
-              const trustedRes = await this.executeTrustedHover(wc, focusScript, params.x, params.y, params.selector, drift);
+              const trustedRes = await this.withInputSurface(targetId, effectivePane, () => this.executeTrustedHover(wc, focusScript, params.x, params.y, params.selector, drift));
               if (trustedRes.success) {
                 return await this.reconcileNavigation(wc, targetId, effectivePane, baseline, trustedRes, navExpect);
               }
@@ -1508,7 +1501,7 @@ export class TabAutomationHost {
                 documentUrl: curUrl,
                 nonce: descriptor.nonce,
               });
-              const trustedRes = await this.executeTrustedType(wc, focusScript, params.text, params.clear, params.secret === true, drift);
+              const trustedRes = await this.withInputSurface(targetId, effectivePane, () => this.executeTrustedType(wc, focusScript, params.text!, params.clear, params.secret === true, drift));
               return await this.reconcileNavigation(wc, targetId, effectivePane, baseline, trustedRes, navExpect);
             }
 
@@ -1532,7 +1525,9 @@ export class TabAutomationHost {
 
             const drifted = drift();
             if (drifted) return { success: false, reason: drifted };
-            const rawRes = await this.executeInIsolatedWorld(wc, script);
+            const rawRes = action === 'type'
+              ? await this.withInputSurface(targetId, effectivePane, () => this.executeInIsolatedWorld(wc, script))
+              : await this.executeInIsolatedWorld(wc, script);
             const res = validateActionResponse(rawRes);
 
             if (wc.isDestroyed()) {
@@ -1636,7 +1631,7 @@ export class TabAutomationHost {
             }) : undefined;
             const baseline = this.documentBaseline(wc, targetId, effectivePane);
             const drift = this.documentDriftGuard(wc, targetId, effectivePane, baseline.generation);
-            const trustedRes = await this.executeTrustedClick(wc, focusScript, params.x, params.y, params.presetId, drift);
+            const trustedRes = await this.withInputSurface(targetId, effectivePane, () => this.executeTrustedClick(wc, focusScript, params.x, params.y, params.presetId, drift));
             if (trustedRes.success) {
               return await this.reconcileNavigation(wc, targetId, effectivePane, baseline, trustedRes, navExpect);
             }
@@ -1661,7 +1656,7 @@ export class TabAutomationHost {
             }) : undefined;
             const baseline = this.documentBaseline(wc, targetId, effectivePane);
             const drift = this.documentDriftGuard(wc, targetId, effectivePane, baseline.generation);
-            const trustedRes = await this.executeTrustedHover(wc, focusScript, params.x, params.y, params.selector, drift);
+            const trustedRes = await this.withInputSurface(targetId, effectivePane, () => this.executeTrustedHover(wc, focusScript, params.x, params.y, params.selector, drift));
             if (trustedRes.success) {
               return await this.reconcileNavigation(wc, targetId, effectivePane, baseline, trustedRes, navExpect);
             }
@@ -1686,7 +1681,7 @@ export class TabAutomationHost {
             });
             const baseline = this.documentBaseline(wc, targetId, effectivePane);
             const drift = this.documentDriftGuard(wc, targetId, effectivePane, baseline.generation);
-            const trustedRes = await this.executeTrustedType(wc, focusScript, params.text, params.clear, params.secret === true, drift);
+            const trustedRes = await this.withInputSurface(targetId, effectivePane, () => this.executeTrustedType(wc, focusScript, params.text!, params.clear, params.secret === true, drift));
             return await this.reconcileNavigation(wc, targetId, effectivePane, baseline, trustedRes, navExpect);
           }
 
@@ -1709,7 +1704,9 @@ export class TabAutomationHost {
             nonce: generateCollectionNonce(),
           });
           const baseline = this.documentBaseline(wc, targetId, effectivePane);
-          const rawRes = await this.executeInIsolatedWorld(wc, script);
+          const rawRes = action === 'type'
+            ? await this.withInputSurface(targetId, effectivePane, () => this.executeInIsolatedWorld(wc, script))
+            : await this.executeInIsolatedWorld(wc, script);
           const res = validateActionResponse(rawRes);
           if (res.ok && res.executed && (action === 'click' || action === 'type')) {
             return await this.reconcileNavigation(wc, targetId, effectivePane, baseline, { success: true, data: { ...res, executionTier: 'isolated_synthetic' } }, navExpect);
@@ -2481,40 +2478,40 @@ export class TabAutomationHost {
   }
 
   private async internalCollectSnapshot(targetId: string, effectivePane: SplitPaneId, selector?: string, viewportOnly?: boolean): Promise<string> {
-    const curTab = this.ctx.getTabRecord(targetId);
-    if (!curTab) return '';
+    if (!this.ctx.getTabRecord(targetId)) throw new CapabilityError('TARGET_STALE', 'Snapshot tab was closed', { tabId: targetId });
     const curWc = this.ctx.getTabWebContents(targetId, effectivePane);
-    if (!curWc || curWc.isDestroyed()) return '';
+    if (!curWc || curWc.isDestroyed()) throw new CapabilityError('TARGET_STALE', 'Snapshot surface is unavailable', { tabId: targetId });
 
     const curEpoch = this.ctx.getBrowserEpoch();
     const curGen = this.ctx.getSemanticDocumentGeneration(targetId, effectivePane);
     const curUrl = curWc.getURL();
 
-    let collectionSession;
-    try {
-      if (!this.ctx.semanticRefRegistry) {
-        return '';
-      }
-      collectionSession = this.ctx.semanticRefRegistry.beginCollection({
-        tabId: targetId,
-        paneId: effectivePane,
-        browserEpoch: curEpoch,
-        documentGeneration: curGen,
-        documentUrl: curUrl,
-      });
-    } catch (err: unknown) {
-      console.error('[tab-automation-host] beginCollection error:', err);
-      return '';
-    }
+    if (!this.ctx.semanticRefRegistry) throw new CapabilityError('CAPABILITY_NOT_FOUND', 'Snapshot registry unavailable');
+    const collectionSession = this.ctx.semanticRefRegistry.beginCollection({
+      tabId: targetId,
+      paneId: effectivePane,
+      browserEpoch: curEpoch,
+      documentGeneration: curGen,
+      documentUrl: curUrl,
+    });
 
     try {
       const collectorScript = buildIsolatedCollectorScript(collectionSession.nonce, curUrl, selector, viewportOnly);
-      const rawRes = await this.executeInIsolatedWorld(curWc, collectorScript);
+      let rawRes: unknown;
+      try {
+        rawRes = await this.executeInIsolatedWorld(curWc, collectorScript);
+      } catch (err) {
+        // Only collection is read-only. Never replay an action after a renderer timeout.
+        if (!(err instanceof CapabilityError) || err.code !== 'EVAL_HARD_TIMEOUT' ||
+            !this.ctx.tabDevToolsHost?.getOrCreateIsolatedWorldContext ||
+            !(curWc.executeJavaScriptInIsolatedWorld ||
+              (curWc.mainFrame && 'executeJavaScriptInIsolatedWorld' in curWc.mainFrame))) throw err;
+        rawRes = await this.evaluateIsolatedCdp(curWc, collectorScript, 3000);
+      }
       const rawDescriptors = validateCollectionEnvelope(rawRes, collectionSession.nonce, curUrl);
 
       if (this.ctx.getSemanticDocumentGeneration(targetId, effectivePane) !== curGen || curWc.isDestroyed() || curWc.getURL() !== curUrl) {
-        this.ctx.semanticRefRegistry.invalidateTarget(targetId, effectivePane);
-        return '';
+        throw new CapabilityError('REF_STALE', 'Document changed during snapshot collection', { tabId: targetId });
       }
 
       const published = this.ctx.semanticRefRegistry.publishSnapshot({
@@ -2528,18 +2525,23 @@ export class TabAutomationHost {
         rawDescriptors,
       });
 
-      return published.formattedText;
+      const frames = rawRes && typeof rawRes === 'object' && 'opaqueFrames' in rawRes ? rawRes.opaqueFrames : undefined;
+      if (!Array.isArray(frames) || !frames.length) return published.formattedText;
+      const notes = frames.slice(0, 32).map(src => {
+        const origin = typeof src === 'string' && /^https?:\/\/[\w.:[\]-]+$/.test(src) ? src.slice(0, 256) : 'opaque';
+        return `[iframe cross-origin src=${origin} — use anti.browser.evaluate_frame]`;
+      });
+      return published.formattedText.replace(']]></storefront_untrusted_dom>', `\n${notes.join('\n')}]]></storefront_untrusted_dom>`);
     } catch (err: unknown) {
       this.ctx.semanticRefRegistry.invalidateTarget(targetId, effectivePane);
-      const msg = err instanceof Error ? err.message : String(err || 'isolated collection failed');
-      return `[Semantic Snapshot Error: ${msg}]`;
+      throw err;
     }
   }
 
   public async agentSnapshot(tabId?: string, paneId?: SplitPaneId, selector?: string, viewportOnly?: boolean): Promise<string> {
     const targetId = this.resolveAutomationTargetId(tabId, 'agentSnapshot');
     const target = this.ctx.getTabRecord(targetId);
-    if (!target) return '';
+    if (!target) throw new CapabilityError('TARGET_STALE', 'Snapshot tab was closed', { tabId: targetId });
     await this.ensureTargetTabReady(targetId, target);
     const splitHasLiveMobile = Boolean(target.state.splitMode && target.mobileView && !target.mobileView.webContents.isDestroyed());
     const effectivePane: SplitPaneId = paneId || (splitHasLiveMobile ? (target.focusedPane || target.state.splitFocusedPane || 'desktop') : 'desktop');
@@ -2874,20 +2876,8 @@ export class TabAutomationHost {
         files: resolvedPaths,
         backendNodeId: resolvedNodeId,
       });
-
-      // Dispatch input & change events directly on the resolved RemoteObject handle without global querySelector
-      try {
-        await this.ctx.tabDevToolsHost.sendCdpCommand(wc, 'Runtime.callFunctionOn', {
-          objectId: resolvedObjectId,
-          functionDeclaration: `function() {
-            this.dispatchEvent(new Event('input', { bubbles: true }));
-            this.dispatchEvent(new Event('change', { bubbles: true }));
-          }`,
-        });
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        throw new CapabilityError('NODE_DETACHED', `Failed to dispatch input/change events on file input: ${msg}`);
-      }
+      // Chromium fires input/change in setFileInputFiles. A SPA can synchronously
+      // unmount the input there; dispatching again would also submit twice.
 
       return { success: true, uploadedCount: resolvedPaths.length };
     });
@@ -3176,7 +3166,7 @@ export class TabAutomationHost {
     try {
       return await this.withTabAgentWorking(targetId, async () => {
       // Every step of the gesture is a `mouseMoved`, each one stalled on a pane that paints nothing.
-      return await this.ctx.runTargetOperation(targetId, effectivePane, () => this.withPointerSurface(this.ctx.getTabWebContents(targetId, effectivePane), async () => {
+      return await this.ctx.runTargetOperation(targetId, effectivePane, () => this.withInputSurface(targetId, effectivePane, async () => {
         const wc = this.ctx.getTabWebContents(targetId, effectivePane);
         if (!wc || wc.isDestroyed()) return { success: false, reason: 'WebContents destroyed' };
 

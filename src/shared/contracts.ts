@@ -9,6 +9,8 @@ export interface AntiFanTab {
   title: string;
   favicon?: string;
   isLoading: boolean;
+  readyState?: 'loading' | 'interactive' | 'complete' | null;
+  projectName?: string;
   canGoBack: boolean;
   canGoForward: boolean;
   zoomFactor: number;
@@ -437,6 +439,7 @@ export const PROJECT_WINDOW_CHANNELS = {
   PROJECT_WEB: 'antifan:project:web',
   /** Main -> Terminal Manager: the dock state changed, or a project's Web tab should be selected. */
   PROJECT_WEB_EVENT: 'antifan:project:web-event',
+  CONNECTORS: 'antifan:project:connectors',
 } as const;
 
 /** Request of `PROJECT_WEB`; `rect` is in the manager's content coordinates (DIP). */
@@ -1139,6 +1142,8 @@ export interface TerminalDataPayload {
   fromSeq?: number;
   /** Last sequence number contained in a coalesced batch (equals `seq`). */
   throughSeq?: number;
+  /** Activity only: an incomplete tail is for the status badge, never the xterm parser. */
+  headDropped?: boolean;
 }
 
 /** Tab strip orientation for the terminal surface. Horizontal is the default. */

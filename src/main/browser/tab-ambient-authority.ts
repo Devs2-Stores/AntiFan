@@ -29,7 +29,6 @@ import { SHARE_TAB_GUIDANCE } from '../../shared/tab-sharing';
 import { parseOwnerKey } from '../project/project-context';
 import type { NativeTabHost } from './native-tab-host';
 import type { TabAuthorityDirectory } from './tab-authority-directory';
-import type { WorkspaceCapsule } from '../project/workspace-capsule';
 
 /** The affiliation a tab measures into, when one could be measured. */
 export type MeasuredTabAffiliation = { projectId?: string; workspaceId?: string; capsuleId?: string } | undefined;
@@ -37,8 +36,8 @@ export type MeasuredTabAffiliation = { projectId?: string; workspaceId?: string;
 export interface TabAmbientAuthorityDeps {
   /** The live window→host directory — the same instance index.ts registers shells into. */
   directory: Pick<TabAuthorityDirectory, 'hosts' | 'hostForTab' | 'hostForProject'>;
-  /** The capsule ledger the affiliation read consults; undefined when no store exists. */
-  capsules?: () => ReadonlyArray<Pick<WorkspaceCapsule, 'id' | 'projectId' | 'workspaceId'>>;
+  /** Resolve a single live ledger entry; deleted capsules measure nothing. */
+  lookupAffiliation?: (capsuleId: string) => MeasuredTabAffiliation;
   /** Lifecycle journal sink; degrades are recorded under `tabhost.boundTabDegraded`. */
   journal?: (event: string, fields?: Record<string, unknown>) => void;
 }
@@ -226,9 +225,7 @@ export class TabAmbientAuthority {
     }
     const resolvedTabId = host.resolveTargetTabId ? host.resolveTargetTabId(tabId) : tabId;
     const capsuleId = host.getTabCapsuleId(resolvedTabId ?? tabId);
-    const capsule = capsuleId ? this.deps.capsules?.().find((c) => c.id === capsuleId) : undefined;
-    if (!capsule) return undefined;
-    return { projectId: capsule.projectId, workspaceId: capsule.workspaceId, capsuleId: capsule.id };
+    return capsuleId ? this.deps.lookupAffiliation?.(capsuleId) : undefined;
   }
 
   /** Journal the first degrade per id so a bound-but-dead route stays diagnosable. */

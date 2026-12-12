@@ -1427,13 +1427,13 @@ export class AttachmentRegistry {
   }
 
   validateLiveExecution(record: ExecutionAttachmentRecord, revision: string, invocationId?: string): MainResolvedAuthority {
-    if (record.state === 'expired' || Date.now() > record.expiresAt) {
+    if (record.state !== 'revoked' && (record.state === 'expired' || Date.now() > record.expiresAt)) {
       this.clearSuspendedTimer(record.id);
       this.lastTtlWindowMs.delete(record.id);
       record.state = 'expired';
       this.lastRpcActivityMs.delete(record.id);
       this.notifyDispose(record);
-      throw new CapabilityError('ATTACHMENT_STALE', `Attachment ${record.id} has expired`);
+      throw new CapabilityError('ATTACHMENT_STALE', `Attachment ${record.id} has expired`, { cause: 'ttl-expired' });
     }
 
     if (record.state === 'revoked') {
@@ -1591,7 +1591,7 @@ export class AttachmentRegistry {
       this.invocationNonces.delete(record.id);
       record.state = 'expired';
       this.lastRpcActivityMs.delete(record.id);
-      throw new CapabilityError('ATTACHMENT_STALE', `Attachment ${record.id} has expired`);
+      throw new CapabilityError('ATTACHMENT_STALE', `Attachment ${record.id} has expired`, { cause: 'ttl-expired' });
     }
 
     if (record.state === 'suspended') {

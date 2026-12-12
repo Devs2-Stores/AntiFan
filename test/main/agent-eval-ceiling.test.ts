@@ -3,6 +3,7 @@ import * as assert from 'node:assert/strict';
 import { TabAutomationHost, type TabAutomationContext } from '../../src/main/browser/tab-automation-host';
 import { withEvalCeiling } from '../../src/main/browser/eval-ceiling';
 import { CapabilityError } from '../../src/shared/control-plane-contracts';
+import { SemanticRefRegistry } from '../../src/main/browser/semantic-ref-registry';
 
 /**
  * Every synthetic action and every inspection script in the agent pipeline round-trips through the
@@ -32,7 +33,7 @@ interface Harness {
   scripts: string[];
 }
 
-function makeHarness(evalImpl: (script: string) => Promise<unknown>): Harness {
+function makeHarness(evalImpl: (script: string) => Promise<unknown>, overrides: Partial<TabAutomationContext> = {}): Harness {
   const scripts: string[] = [];
   const wc = {
     isDestroyed: () => false,
@@ -59,6 +60,7 @@ function makeHarness(evalImpl: (script: string) => Promise<unknown>): Harness {
     broadcastState: () => {},
     syncFrameBackdrop: () => {},
     agentEvalSoftBudgetMs: TEST_SOFT_BUDGET_MS,
+    ...overrides,
   } as unknown as TabAutomationContext;
 
   return { host: new TabAutomationHost(ctx), wc, scripts };
@@ -71,6 +73,42 @@ function never(): Promise<unknown> {
 }
 
 describe('TabAutomationHost — an agent script the renderer never answers', () => {
+  it('uses a painting surface for background snapshots and retries only the collector in a CDP isolated world', async () => {
+    let painting = false;
+    const methods: string[] = [];
+    const { host } = makeHarness(async () => {
+      assert.equal(painting, true);
+      throw new CapabilityError('EVAL_HARD_TIMEOUT', 'silent renderer');
+    }, {
+      getActiveTabId: () => 'foreground',
+      semanticRefRegistry: new SemanticRefRegistry(),
+      withPaintingSurface: async (_tab, _pane, action) => {
+        painting = true;
+        try { return await action(); } finally { painting = false; }
+      },
+      tabDevToolsHost: {
+        getOrCreateIsolatedWorldContext: async () => 17,
+        sendCdpCommand: async (_wc: unknown, method: string, params: { contextId: number; expression: string }) => {
+          methods.push(method);
+          assert.equal(params.contextId, 17);
+          return { result: { value: { ok: true, nonce: /const expectedNonce = "([^"]+)"/.exec(params.expression)?.[1],
+            documentUrl: 'https://store.example.com/', descriptors: [], opaqueFrames: ['https://embed.example.org'] } } };
+        },
+      } as unknown as TabAutomationContext['tabDevToolsHost'],
+    });
+    const snapshot = await host.agentSnapshot('tab-1');
+    assert.match(snapshot, /iframe cross-origin src=https:\/\/embed.example.org.*evaluate_frame/);
+    assert.equal(painting, false);
+    assert.deepEqual(methods, ['Runtime.evaluate']);
+  });
+
+  it('rejects a failed snapshot instead of returning a successful error string', async () => {
+    const { host } = makeHarness(async () => ({ ok: false, error: 'missing scope' }), {
+      semanticRefRegistry: new SemanticRefRegistry(),
+    });
+    await assert.rejects(host.agentSnapshot('tab-1'), { code: 'REF_NOT_FOUND' });
+  });
+
   it('refuses isolated-world execution with EVAL_HARD_TIMEOUT instead of waiting forever', async () => {
     // The ceiling timers are deliberately unref'd in production, so the test pumps
     // virtual time instead of letting the event loop drain to a dead answer. Date

@@ -318,7 +318,7 @@ export interface DomQuietOptions {
 export const DEFAULT_DOM_QUIET_IGNORE: readonly string[] = Object.freeze([
   '[role="timer"]', '[data-countdown]', '[data-timer]', '.timer', '.countdown',
   '[data-live-visitor]', '.live-views', '.marquee',
-  '.grecaptcha-badge', 'iframe[src*="recaptcha"]', 'iframe[src*="google.com/recaptcha"]',
+  '.grecaptcha-badge', 'iframe[src*="recaptcha"]',
   '[data-counter]', '[data-qa-volatile]',
 ]);
 
@@ -459,7 +459,7 @@ export function buildDomQuietScript(timeoutMs: number, options: DomQuietOptions 
           // wrapper directly under document.body whose subtree is solely the ignored widget.
           const hasIdentity = Boolean(rawNode.id || (typeof rawNode.className === 'string' && rawNode.className.trim()));
           if (!hasIdentity && ignoreCombined && typeof rawNode.querySelector === 'function' && rawNode.querySelector(ignoreCombined)) {
-            const children = rawNode.children ? Array.from(rawNode.children) : [];
+              const children = Array.from(rawNode.childNodes || rawNode.children || []);
             if (children.length > 0 && children.every((c) => isIgnoredSubtree(c))) {
               return true;
             }
@@ -476,6 +476,7 @@ export function buildDomQuietScript(timeoutMs: number, options: DomQuietOptions 
             for (let i = 0; i < mutations.length; i++) {
               const m = mutations[i];
               if (shouldIgnoreNode(m.target)) continue;
+          if (m.type === 'attributes' && m.target !== document.body && m.target !== document.documentElement && isIgnoredSubtree(m.target)) continue;
               if (m.type === 'childList') {
                 const changed = [];
                 if (m.addedNodes) for (let j = 0; j < m.addedNodes.length; j++) changed.push(m.addedNodes[j]);

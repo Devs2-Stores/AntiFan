@@ -562,5 +562,8 @@
  },
  "anti.project.list": {
   "readOnlyHint": true
+ },
+ "connector.list": {
+  "readOnlyHint": true
  }
 }

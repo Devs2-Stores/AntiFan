@@ -124,6 +124,8 @@ import { ControlPlaneRuntime, resolveArtifactStoreOptionsFromEnv } from './contr
 import { RunStateService } from './run/run-state-service';
 import type { ExecutionBackend } from './agent/execution-backend';
 import { BrowserControlPort, assertApplicationAdmitsWork } from './tools/browser-control-port';
+import { ProjectConnectors } from './connectors/project-connectors';
+import { electronConnectors } from './connectors/electron-backend';
 import { CockpitPort } from './tools/cockpit-port';
 import { CapabilityTransportAdapter } from './tools/capability-transport';
 import { listUsableTabsForSession } from './tools/usable-tabs';
@@ -912,7 +914,7 @@ function agentHoldsTerminal(terminalId: string): boolean {
  */
 const tabAmbient = new TabAmbientAuthority({
   directory: tabAuthorities,
-  capsules: () => capsuleManager?.list() ?? [],
+  lookupAffiliation: id => capsuleManager?.lookupAffiliation(id),
   journal: recordLifecycleEvent,
 });
 
@@ -5380,6 +5382,30 @@ export const PROJECT_WINDOW_ROUTES: readonly IpcRoute[] = [
  * legal. A table that did not land would leave the entrypoints answering nothing, so
  * the ledger is checked here rather than assumed.
  */
+let projectConnectors: ProjectConnectors | undefined;
+function connectorManager(): ProjectConnectors {
+  return projectConnectors ??= new ProjectConnectors(
+    path.join(StorageLocations.getConfigDir(), 'project-connectors.json'),
+    () => listRegisteredProjects().filter(p => (p.state || 'open') === 'open').map(p => ({ projectId: p.id, name: p.name || p.id })),
+    electronConnectors(() => {
+      const host = sharedServiceHost();
+      if (!host) throw new Error('GOOGLE_PROFILE_UNAVAILABLE');
+      return host.getSharedProfileSession();
+    }),
+  );
+}
+
+/**
+ * The Web Hub channel is not a chrome route: its window is not a project shell, so the chrome
+ * sender resolver would refuse it. It is admitted here by webContents identity — the hub page
+ * itself, or a sidebar of a live shell — and nowhere else.
+ */
+  ipcMain.handle(PROJECT_WINDOW_CHANNELS.CONNECTORS, (event, request: unknown) => {
+    if (event.senderFrame !== event.sender.mainFrame || tabAuthorities.resolveSender(event.sender.id)?.surface !== 'sidebar') {
+      throw new Error('Connector settings require the Terminal Manager');
+    }
+    return connectorManager().admin(request);
+  });
 function installProjectWindowChromeRoutes(): void {
   installChromeIpcOnce([...NativeTabHost.CHROME_ROUTES, ...PROJECT_WINDOW_ROUTES]);
   const registered = listRegisteredChromeChannels();
@@ -5682,6 +5708,10 @@ async function createWindow(): Promise<void> {
       host.noteTabAttachmentOwnerDead(targetTabId);
     },
     wasWokenFromHibernation: (tabId) => tabAuthorities.hostForTab(tabId)?.isTabWokenFromHibernation(tabId) ?? false,
+    wakeHibernatedTab: (tabId) => {
+      const host = tabAuthorities.hostForTab(tabId);
+      return host?.isTabHibernated(tabId) ? host.ensureTabReady(tabId) : undefined;
+    },
     clearHibernationWakeFlag: (tabId) => {
       tabAuthorities.hostForTab(tabId)?.clearTabHibernationWakeFlag(tabId);
     },
@@ -6031,6 +6061,8 @@ async function createWindow(): Promise<void> {
     getTabList: () => tabAuthorities.hosts()
       .filter((h) => !h.isPersonalOwnerHost())
       .flatMap((h) => h.getTabList().filter((tab) => !h.isPersonalOwnerTab(tab.id))),
+    getTabUrl: (tabId) => tabAuthorities.hostForTab(tabId)?.getTabUrl(tabId) ?? '',
+    getProjectName: (projectId) => projectRegistry.getProject(projectId)?.name,
     getSessionTabList: (boundTabId) => hostForTabOrDegrade(boundTabId, 'port.getSessionTabList')?.getSessionTabRecords(boundTabId) ?? [],
     getFailoverTargetTab: (tabId) => {
       if (!tabId) return undefined;
@@ -6224,6 +6256,7 @@ async function createWindow(): Promise<void> {
       const host = hostForTabOrBootstrap(params.tabId);
       return host.agentDrag(params);
     },
+    isTrackerIsolationActive: (tabId, paneId) => hostForTabOrBootstrap(tabId).isTrackerIsolationActive(tabId, paneId),
     setTrackerIsolation: (tabId, paneId, active) => (active
       ? hostForTabOrBootstrap(tabId).beginTrackerIsolation(tabId, paneId).then((receipt) => ({ active: receipt.active, reason: receipt.degradedReason }))
       // `active` means "isolation is still applied to this target", matching
@@ -6315,7 +6348,7 @@ async function createWindow(): Promise<void> {
       }
       return undefined;
     },
-  }, controlPlane.artifacts);
+  }, controlPlane.artifacts, connectorManager());
   // Published for windows opened later: `attachSharedServices` hands this same port's
   // viewport gate to every host it builds, so a new window is never left ungated.
   browserPort = browserPortLocal;

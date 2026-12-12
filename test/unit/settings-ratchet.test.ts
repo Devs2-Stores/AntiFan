@@ -24,6 +24,18 @@ function reviewedV1Baseline(): { root: string; baselinePath: string } {
 }
 
 describe('settings ratchet across rule-set versions', () => {
+  it('keeps old regressions blocking while absorbing newly detected editor defects exactly once', () => {
+    const baseline = { reviewed: true, rulesetVersion: 2, counts: {}, totalFindings: 0, bootstrappedAt: '2026-01-01T00:00:00Z' };
+    const editor = { rule: 'editor-attribute', file: 'snippets/banner.liquid', id: 'banner' };
+    const leak = { rule: 'css-leak', file: 'assets/theme.css', id: 'body.shop input' };
+    const first = evaluateSettingsRatchet(baseline, [editor, leak, deadSetting('unused')]);
+    assert.deepStrictEqual(first.newFailures.map((f) => f.id), ['unused']);
+    assert.deepStrictEqual(first.legacyDebt.map((f) => f.id), ['banner', 'body.shop input']);
+    const next = evaluateSettingsRatchet(baseline, [editor, leak, { ...leak, id: 'body.shop label' }]);
+    assert.strictEqual(next.ok, false);
+    assert.deepStrictEqual(next.newFailures.map((f) => f.id), ['body.shop label']);
+  });
+
   it('absorbs findings of rules added since the baseline instead of failing the theme', () => {
     const { root, baselinePath } = reviewedV1Baseline();
     try {

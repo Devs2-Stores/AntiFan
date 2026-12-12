@@ -23,6 +23,7 @@ export interface CapabilityEffectFlags {
  * are unaudited: they get no flags, so they are classified by `effect` alone.
  */
 export const EFFECT_FLAGS: Readonly<Record<string, Partial<CapabilityEffectFlags>>> = Object.freeze({
+  'connector.call': { launchesProcess: true, accessesNetwork: true, mayDiscardData: true },
   'terminal.write': { launchesProcess: true, executesForeignCode: true },
   'terminal.create': { launchesProcess: true },
   'terminal.close': { mayDiscardData: true },

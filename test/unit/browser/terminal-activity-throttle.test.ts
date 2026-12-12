@@ -139,6 +139,9 @@ describe('terminal activity throttle (750 ms / 512 chars / immediate state trans
       assert.equal(built.data.length, 512);
       assert.equal(built.fromSeq, 15);
       assert.equal(built.throughSeq, 15);
+      assert.equal(built.headDropped, true);
+      const carried = mergeTerminalActivityEnvelopes({ ...built, data: 'tail' }, chunk(16, 'end'));
+      assert.equal(carried.headDropped, true, 'merging a short suffix cannot recover missing bytes');
 
       const mergedSmall = mergeTerminalActivityEnvelopes(chunk(1, 'hello '), chunk(2, 'world'));
       assert.equal(mergedSmall.data, 'hello world');

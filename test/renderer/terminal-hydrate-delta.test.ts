@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import * as assert from 'node:assert/strict';
 import { loadStandalone, type FakeTerminal, type StandaloneHarness } from './standalone-harness';
+import { TerminalWriteDispatcher } from '../../src/shared/terminal-write-dispatcher';
 
 const flush = async (times = 6): Promise<void> => {
   for (let i = 0; i < times; i++) {
@@ -55,6 +56,25 @@ function setupTwoLivePanes(harness: StandaloneHarness, initialBuffer = 'initial-
 }
 
 describe('Hidden pane delta hydration & [terminal-switch] telemetry', () => {
+  it('keeps the final output unacknowledged until the last xterm slice is consumed', async () => {
+    const h = loadStandalone();
+    await flush();
+    setupTwoLivePanes(h);
+    await flush();
+    const dispatcher = new TerminalWriteDispatcher({ maxSliceChars: 16, requestFrame: () => 1, cancelFrame: () => {},
+      scheduleImmediate: () => 2, cancelImmediate: () => {} });
+    h.read<{ globalTerminalWriteDispatcher: TerminalWriteDispatcher }>('window').globalTerminalWriteDispatcher = dispatcher;
+    const pane = h.read<{ writeTarget: ReturnType<TerminalWriteDispatcher['createTarget']>; lastAckedSeq: number }>("rawTerminalPool.get('s-2')");
+    const term = h.terminals.at(-1)!;
+    const start = term.writes.length;
+    const text = '123456789012345\r\nDòng cuối: ế\x1b[0m';
+    h.emitData({ sessionId: 's-2', data: text, seq: 11, generation: 1 });
+    assert.ok(pane.lastAckedSeq < 11);
+    for (let i = 0; i < 4 && pane.writeTarget.writeQueue.length; i++) dispatcher.flushWrite(pane.writeTarget);
+    assert.equal(term.writes.slice(start).join(''), text);
+    assert.equal(pane.lastAckedSeq, 11);
+  });
+
   it('replays contiguous hidden chunks without getFullBuffer or term.reset while preserving hidden acks', async () => {
     const harness = loadStandalone();
     await flush();
@@ -193,7 +213,7 @@ describe('Hidden pane delta hydration & [terminal-switch] telemetry', () => {
     await flush();
     const baselineFullCalls = fullBufferCalls.filter((id) => id === 's-2').length;
 
-    harness.emitActivity({ sessionId: 's-2', data: 'a'.repeat(4095), seq: 11, generation: 1 });
+    harness.emitActivity({ sessionId: 's-2', data: 'a'.repeat(507), headDropped: true, seq: 11, generation: 1 });
     setNextBufferResponse('authoritative-after-truncated-activity\n', 11);
 
     harness.emitSession({ sessions, activeSessionId: 's-2' });
@@ -202,6 +222,19 @@ describe('Hidden pane delta hydration & [terminal-switch] telemetry', () => {
     assert.strictEqual(fullBufferCalls.filter((id) => id === 's-2').length, baselineFullCalls + 1);
     assert.strictEqual(resetSpy.getCount(), 1);
     assert.ok(s2Term.writes.join('').includes('authoritative-after-truncated-activity\n'));
+  });
+
+  it('recovers the exact suffix of a batch that overlaps an already rendered frame', async () => {
+    const harness = loadStandalone();
+    await flush();
+    setupTwoLivePanes(harness, 'first\n', 10);
+    await flush();
+    const term = harness.terminals.at(-1)!;
+    const before = term.writes.length;
+    harness.api.getTerminalDelta = async () => ({ status: 'OK', chunks: [{ seq: 11, data: 'second\n' }] });
+    harness.emitData({ sessionId: 's-2', data: 'first\nsecond\n', seq: 11, fromSeq: 10, throughSeq: 11, generation: 1 });
+    await flush();
+    assert.equal(term.writes.slice(before).join(''), 'second\n');
   });
 
   it('falls back to atomicHydratePane when PTY generation changes while hidden', async () => {

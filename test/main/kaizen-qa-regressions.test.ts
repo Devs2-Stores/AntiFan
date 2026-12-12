@@ -30,6 +30,7 @@ describe('AntiFan QA Kaizen regressions (Batch A-D)', () => {
       badge.className = 'grecaptcha-badge';
       wrap.appendChild(badge);
       dom.window.document.body.appendChild(wrap);
+      wrap.style.opacity = '0.5';
     }, 10);
     try {
       const quiet = await promise;

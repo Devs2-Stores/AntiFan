@@ -458,26 +458,25 @@ window.addEventListener(
     }
     return text.length > MUTATION_SAMPLE_MAX_CHARS ? text.slice(0, MUTATION_SAMPLE_MAX_CHARS) : text;
   };
+  const flushMutation = () => {
+    mutationDebounceTimer = null;
+    const sample = pendingSample;
+    pendingSample = null;
+    if (document.visibilityState === 'hidden') {
+      dirtyWhileHidden = true;
+      return;
+    }
+    try {
+      ipcRenderer.send('antifan:dom-mutation', { sample });
+    } catch {}
+  };
   const notifyMutation = (sample: string) => {
     if (document.visibilityState === 'hidden') {
       dirtyWhileHidden = true;
       return;
     }
     if (pendingSample === null) pendingSample = sample;
-    if (mutationDebounceTimer) return;
-    mutationDebounceTimer = setTimeout(() => {
-      mutationDebounceTimer = null;
-      if (document.visibilityState === 'hidden') {
-        dirtyWhileHidden = true;
-        pendingSample = null;
-        return;
-      }
-      const reported = pendingSample;
-      pendingSample = null;
-      try {
-        ipcRenderer.send('antifan:dom-mutation', { sample: reported });
-      } catch {}
-    }, 150);
+    if (!mutationDebounceTimer) mutationDebounceTimer = setTimeout(flushMutation, 150);
   };
 
   // Carousels and progress bars rewrite these every frame; counting them kept the
@@ -529,6 +528,7 @@ window.addEventListener(
   const VOLATILE_REGION = [
     '[role="timer"]', '[data-countdown]', '[data-timer]', '.timer', '.countdown',
     '[data-live-visitor]', '.live-views', '.marquee',
+    '.grecaptcha-badge', 'iframe[src*="recaptcha"]', '[data-counter]', '[data-qa-volatile]',
     '#haravan-notification', '[id*="haravan-notification"]', '#fake-order-popup', '[id*="fake-order"]',
     '#notice-cart', '[id*="notice-cart"]',
     '.zalo-chat-widget', '[class*="zalo-chat"]', '.chat-widget', '[class*="chat-widget"]', '[id*="chat-widget"]',
@@ -542,13 +542,24 @@ window.addEventListener(
       return false;
     }
   };
+  const isVolatileWrapper = (node: Node): boolean => {
+    if (node.nodeType !== 1 || node === document.body || node === document.documentElement) return false;
+    const el = node as Element;
+    if (el.id || el.classList.length || !el.childElementCount) return false;
+    for (let child = el.firstChild; child; child = child.nextSibling) {
+      if (child.nodeType === 8 || (child.nodeType === 3 && !child.nodeValue?.trim())) continue;
+      if (!isInsideVolatileRegion(child) && !isVolatileWrapper(child)) return false;
+    }
+    return true;
+  };
   const isMeaningfulMutation = (m: MutationRecord): boolean => {
     if (isAntifanOwned(m.target) || isInsideVolatileRegion(m.target)) return false;
     if (m.type === 'childList') {
       const nodes = [...Array.from(m.addedNodes), ...Array.from(m.removedNodes)];
-      return nodes.length === 0 || !nodes.every((n) => isAntifanOwned(n));
+      return nodes.length === 0 || !nodes.every(n => isAntifanOwned(n) || isInsideVolatileRegion(n) || isVolatileWrapper(n));
     }
     if (m.type !== 'attributes') return true;
+    if (isVolatileWrapper(m.target)) return false;
     if (m.attributeName === 'style') return !isVolatileStyleChange(m);
     return !isNoOpAttributeWrite(m);
   };
@@ -556,7 +567,8 @@ window.addEventListener(
   try {
     const observer = new MutationObserver((mutations) => {
       if (document.visibilityState === 'hidden') {
-        dirtyWhileHidden = true;
+        // A hidden tab often only sees our own screenshot guard being added and removed.
+        if (!dirtyWhileHidden) dirtyWhileHidden = mutations.some(isMeaningfulMutation);
         return;
       }
       const first = mutations.find(isMeaningfulMutation);
@@ -567,7 +579,10 @@ window.addEventListener(
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible' && dirtyWhileHidden) {
         dirtyWhileHidden = false;
-        notifyMutation('#document');
+        // A newly attached pane can be sampled before the normal 150 ms debounce expires.
+        if (mutationDebounceTimer) clearTimeout(mutationDebounceTimer);
+        pendingSample ??= '#document';
+        flushMutation();
       }
     });
     // `document` is the only valid target at document start: this preload runs before the parser

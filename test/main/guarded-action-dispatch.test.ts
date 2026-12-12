@@ -352,6 +352,27 @@ describe('Phase 3: Unified Guarded Agent Action Routing (World 1004 Isolated Exe
     assert.match(res.reason || '', /preflight|navigated|stale|mismatch/i);
   });
 
+  for (const action of ['click', 'hover', 'type'] as const) {
+    it(`runs the ${action} focus check on a painting background pane and releases it on refusal`, async () => {
+      const { host, desktopWc } = createGuardedTestHost();
+      host.activeTabId = 'foreground';
+      const observations: string[] = [];
+      let painting = '';
+      host.withPaintingSurface = async (id: string, pane: string, run: () => Promise<unknown>) => {
+        painting = `${id}:${pane}`;
+        try { return await run(); } finally { painting = ''; }
+      };
+      desktopWc.mainFrame.executeJavaScriptInIsolatedWorld = async () => {
+        observations.push(painting);
+        return { ok: false, code: 'TARGET_OBSCURED', error: 'covered' };
+      };
+      const result = await host.dispatchAgentAction(action, { selector: '#field', text: 'x', tabId: 'tab-1' });
+      assert.equal(result.success, false);
+      assert.deepEqual(observations, ['tab-1:desktop']);
+      assert.equal(painting, '');
+    });
+  }
+
   it('8. Detached / destroyed WebContents returns safe failure instead of throwing unhandled error', async () => {
     const { host, desktopWc } = createGuardedTestHost();
     desktopWc.isDestroyed = () => true;

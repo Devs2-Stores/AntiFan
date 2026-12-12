@@ -3,6 +3,8 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import * as crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { getDomain } from 'tldts';
+import type { ProjectConnectors } from '../connectors/project-connectors';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { buildTreeWalkerSanitizerScript } from './adapters/tree-walker-sanitizer';
 import {
@@ -149,6 +151,7 @@ export const LIST_TAB_FIELDS: readonly string[] = Object.freeze([
   'isAudible', 'isMuted', 'scrollX', 'scrollY', 'aiState', 'isAgentControlled', 'themeError', 'terminalSessionId', 'capsuleId',
   'userAgentMode', 'partition', 'cookieJar', 'projectId', 'popupOf', 'ephemeral', 'hibernated', 'lastActiveAt', 'splitMode',
   'splitDesktopPresetId', 'splitMobilePresetId', 'splitFocusedPane', 'splitError', 'osPid', 'mobileOsPid',
+  'projectName', 'readyState',
   'affiliated', 'storefrontMatch', 'isBoundTab', 'isPrimaryTab',
 ]);
 
@@ -186,6 +189,14 @@ export function isLocalDocumentTarget(url: unknown): url is string {
 
 /** When `navigate` returns: at the first committed navigation, at DOMContentLoaded, or at the load event (default). */
 export type NavigationWaitUntil = 'commit' | 'domcontentloaded' | 'load';
+interface NavigationOptions {
+  timeoutMs?: number;
+  waitUntil?: NavigationWaitUntil | 'dom-stable';
+  waitForSelector?: string;
+  signal?: AbortSignal;
+  softTimeout?: boolean;
+  localFileRoot?: string;
+}
 /** How far the loaded document had progressed when `navigate` answered. */
 export type NavigationLoadState = 'committed' | 'domcontentloaded' | 'loaded' | 'timeout';
 const NAVIGATION_WAIT_UNTIL_LOAD_STATE: Readonly<Record<NavigationWaitUntil, NavigationLoadState>> = Object.freeze({
@@ -426,6 +437,7 @@ export interface BrowserHostPort {
   surfaceTabWindow?(tabId: string): void;
   getFailoverTargetTab?(staleTabId: string): string | undefined;
   getTabList(): unknown[];
+  getProjectName?(projectId: string): string | undefined;
   getBrowserEpoch?(): number;
   getActiveTabId?(): string;
   getAutomationTabId?(): string | null;
@@ -538,6 +550,7 @@ export interface BrowserHostPort {
     paneId?: 'desktop' | 'mobile';
   }): Promise<{ success: boolean; reason?: string; data?: unknown }>;
   /** Apply or release ephemeral third-party tracker isolation on a target. */
+  isTrackerIsolationActive?(tabId: string, paneId: 'desktop' | 'mobile'): boolean;
   setTrackerIsolation?(tabId: string, paneId: 'desktop' | 'mobile' | undefined, active: boolean): Promise<{ active: boolean; reason?: string }>;
   executeActionSequence?(params: { actions: unknown[]; tabId?: string; paneId?: 'desktop' | 'mobile'; stopOnError?: boolean }): Promise<unknown>;
   /** Puts a checkbox / radio / switch into a state: read, click only if different, read back. */
@@ -2167,6 +2180,9 @@ interface VisualCompareParams {
   maskSelectors?: string[];
   /** Additive: selectors that MAY match zero elements without failing the compare */
   maskOptionalSelectors?: string[];
+  ignoreSelectors?: string[];
+  freezeMedia?: boolean;
+  isolateTrackers?: boolean;
   normalizeScroll?: boolean;
   tabId?: string;
   paneId?: 'desktop' | 'mobile';
@@ -2991,7 +3007,11 @@ export class BrowserControlPort {
   public readonly baselineAuthority: BaselineAuthority;
   private personalOwnerLock?: PersonalOwnerLockService;
   private readonly host: BrowserHostPort;
-  constructor(host: BrowserHostPort | (BrowserHostPort & Record<string, unknown>), public readonly artifacts?: BrowserArtifactSink) {
+  constructor(
+    host: BrowserHostPort | (BrowserHostPort & Record<string, unknown>),
+    public readonly artifacts?: BrowserArtifactSink,
+    public readonly connectors?: ProjectConnectors,
+  ) {
     this.host = host as BrowserHostPort;
     this.baselineAuthority = new BaselineAuthority({ artifactStore: this.artifacts as any });
     this.viewportGate.setCancellationHandler(async (tabId) => {
@@ -3120,10 +3140,17 @@ export class BrowserControlPort {
     if (urlContains !== undefined && typeof urlContains !== 'string') {
       throw new CapabilityError('INVALID_ARGUMENT', 'urlContains must be a string');
     }
-    let rows = this.listTabRows(context);
+    let rows = this.listTabRows(context, !fields?.length || fields.some(f => f.trim() === 'storefrontMatch'));
     const needle = typeof urlContains === 'string' ? urlContains.trim().toLowerCase() : '';
     if (needle) rows = rows.filter((row) => isTabRecord(row) && typeof row.url === 'string' && row.url.toLowerCase().includes(needle));
     if (limit !== undefined) rows = rows.slice(0, limit);
+    if (this.host.getProjectName && (!fields?.length || fields.includes('projectName'))) {
+      for (const row of rows) {
+        if (!isTabRecord(row) || !row.projectId) continue;
+        const name = this.host.getProjectName(row.projectId);
+        if (name) row.projectName = name;
+      }
+    }
     if (fields !== undefined && fields.length > 0) {
       const keep = new Set<string>(['id', ...fields.map((f) => f.trim())]);
       rows = rows.map((row) => (row && typeof row === 'object'
@@ -3133,7 +3160,21 @@ export class BrowserControlPort {
     return rows;
   }
 
-  private listTabRows(context: { target?: BrowserTarget; scope?: 'project' | 'session' | 'global'; affiliatedOnly?: boolean; projectId?: string; authenticatedProjectId?: string; authenticatedWorkspaceId?: string; originTerminalSessionId?: string }): unknown[] {
+  // Report only the caller's site, never another worker's tab, project or URL.
+  sharedProfileDomain(tabId: string, heldByAnother: (id: string) => boolean): string | undefined {
+    const rows = this.host.getTabList().filter(isTabRecord);
+    const current = rows.find(row => row.id === tabId);
+    if (!current?.partition || current.ephemeral || !/^https?:\/\//i.test(current.url)) return;
+    const domain = getDomain(current.url, { allowPrivateDomains: true });
+    if (!domain) return;
+    for (const row of rows) {
+      if (row.id === tabId || row.ephemeral || row.hibernated || row.crashed || row.partition !== current.partition) continue;
+      if (/^https?:\/\//i.test(row.url) && getDomain(row.url, { allowPrivateDomains: true }) === domain && heldByAnother(row.id)) return domain;
+    }
+    return undefined;
+  }
+
+  private listTabRows(context: { target?: BrowserTarget; scope?: 'project' | 'session' | 'global'; affiliatedOnly?: boolean; projectId?: string; authenticatedProjectId?: string; authenticatedWorkspaceId?: string; originTerminalSessionId?: string }, includeStorefront = true): unknown[] {
     if (context.target) assertTarget(context.target);
     const boundTabId = context.target?.tabId;
     // The authenticated scope is forwarded on the dispatch context, so a session
@@ -3172,19 +3213,9 @@ export class BrowserControlPort {
     const storefrontOrigin = this.host.getProjectStorefrontOrigin?.({ projectId: scopeProjectId, workspaceId: scopeWorkspaceId, boundTabId });
     const strip = (this.host.getTabList() || []).filter(isTabRecord).filter((tab) => !this.isPersonalOwnerTabEntry(tab));
     if (context.scope !== 'session') {
-      const inScope = (tab: { id: string }) => {
-        if (ownedIds.has(tab.id) || leaderDrives(tab.id)) return true;
-        if (!this.host.resolveTabAffiliation) return false;
-        if (scopeProjectId && scopeWorkspaceId) {
-          const aff = this.host.resolveTabAffiliation(tab.id);
-          return aff?.projectId === scopeProjectId && aff?.workspaceId === scopeWorkspaceId;
-        }
-        // No measured scope to compare against: an unbound, unauthenticated
-        // caller has no authority — list nothing rather than the user's strip.
-        return false;
-      };
-      let rows = context.scope === 'global' ? strip : strip.filter(inScope);
-      if (context.affiliatedOnly === true) rows = rows.filter(affiliatedOf);
+      const strip = this.host.getTabList().filter(isTabRecord);
+      const scoped = context.scope !== 'global' || context.affiliatedOnly === true;
+      let rows = scoped ? strip.filter(affiliatedOf) : strip;
       // Session-owned rows the projected strip drops (ephemeral agent
       // tabs) are topped up wholesale, not only the bound row: a tab this
       // session just created is already inside its authority, and the listing
@@ -3195,7 +3226,7 @@ export class BrowserControlPort {
       }
       return rows.map((tab) => ({
         ...withoutInlineFavicon(tab),
-        affiliated: affiliatedOf(tab),
+        affiliated: scoped || affiliatedOf(tab),
         ...(storefrontHostMatches(tab.url, storefrontOrigin) ? { storefrontMatch: true } : {}),
         isBoundTab: tab.id === boundTabId,
         isPrimaryTab: tab.id === boundTabId,
@@ -3556,7 +3587,7 @@ export class BrowserControlPort {
     return projectId;
   }
 
-  async navigate(target: BrowserTarget, url: string, explicitTabId?: string, options?: { timeoutMs?: number; waitUntil?: NavigationWaitUntil; softTimeout?: boolean; localFileRoot?: string }): Promise<{ navigated: boolean; target: BrowserTarget; loadState?: NavigationLoadState; committedUrl?: string; redirectChain?: string[]; dialog?: JsDialogDescription; timedOut?: boolean; readyState?: string }> {
+  async navigate(target: BrowserTarget, url: string, explicitTabId?: string, options?: NavigationOptions): Promise<{ navigated: boolean; target: BrowserTarget; loadState?: NavigationLoadState; committedUrl?: string; redirectChain?: string[]; dialog?: JsDialogDescription; timedOut?: boolean; readyState?: string }> {
     const tabId = this.resolveTargetTab(target, explicitTabId, 'read');
     const outcome = await this.navigateTab(tabId, url, options);
     // A `beforeunload` prompt holds the navigation until it is answered; the caller gets the prompt.
@@ -3588,7 +3619,7 @@ export class BrowserControlPort {
    * created a tab holds only its id (an agent replacing a closed bound tab); `navigate` stamps the
    * caller's target around this outcome, and a create path reports the tab and its settled URL.
    */
-  private async navigateTab(tabId: string, url: string, options?: { timeoutMs?: number; waitUntil?: NavigationWaitUntil; softTimeout?: boolean; localFileRoot?: string }): Promise<NavigationTabOutcome> {
+  private async navigateTab(tabId: string, url: string, options?: NavigationOptions): Promise<NavigationTabOutcome> {
     const navigationUrl = typeof url === 'string' ? url.trim() : '';
     // about:blank is the clean-slate reset with no origin. A `file:` document is admitted only
     // when it is an existing regular file inside the session's workspace; javascript:, data:
@@ -3612,7 +3643,10 @@ export class BrowserControlPort {
     const navigationTimeoutMs = typeof requestedTimeoutMs === 'number' && Number.isFinite(requestedTimeoutMs) && requestedTimeoutMs > 0
       ? Math.min(Math.floor(requestedTimeoutMs), NAVIGATE_TIMEOUT_CEILING_MS)
       : undefined;
-    const waitUntil = options?.waitUntil;
+    const waitForQuiet = options?.waitUntil === 'dom-stable';
+    const waitUntil = options?.waitUntil === 'dom-stable' || (!options?.waitUntil && options?.waitForSelector)
+      ? 'domcontentloaded' : options?.waitUntil;
+    const deadline = Date.now() + (navigationTimeoutMs ?? 20_000);
     if (waitUntil !== undefined && !NAVIGATION_WAIT_UNTIL_LOAD_STATE[waitUntil]) {
       throw new CapabilityError('INVALID_ARGUMENT', `waitUntil must be one of ${Object.keys(NAVIGATION_WAIT_UNTIL_LOAD_STATE).join(', ')}, got ${JSON.stringify(waitUntil)}`, { validWaitUntil: Object.keys(NAVIGATION_WAIT_UNTIL_LOAD_STATE) });
     }
@@ -3669,6 +3703,18 @@ export class BrowserControlPort {
     // The site served a verification page instead of the requested document: say so, once.
     const challenge = this.refuseAntiBot(settledUrl, tabId, resolvedNavigationUrl);
     if (challenge) throw challenge;
+    if (options?.waitForSelector || waitForQuiet) {
+      const waitFor = async (params: BrowserWaitParams) => {
+        const remaining = deadline - Date.now();
+        if (remaining > 0) {
+          const result = await this.waitOnTab(tabId, { documentGeneration: docGen }, { ...params, timeoutMs: remaining }, 'desktop', options?.signal);
+          if (result.satisfied && Date.now() <= deadline) return;
+        }
+        throw new CapabilityError('LEASE_EXPIRED', 'Navigation did not reach ' + params.condition, { deadline: 'wait', tabId, ...params });
+      };
+      if (options?.waitForSelector) await waitFor({ condition: 'selector', selector: options.waitForSelector });
+      if (waitForQuiet) await waitFor({ condition: 'dom-stable' });
+    }
     const redirectChain = this.getTabRedirectChain(tabId);
     return {
       navigated: true,
@@ -3869,10 +3915,8 @@ export class BrowserControlPort {
   }
 
   public async getLiveTabUrl(tabId: string): Promise<string> {
-    if (typeof this.host.getTabUrl === 'function') {
-      const url = this.host.getTabUrl(tabId);
-      if (url) return url;
-    }
+    const liveUrl = this.safeTabUrl(tabId);
+    if (liveUrl) return liveUrl;
     const matchUrl = (tabs: unknown): string | undefined => {
       if (!Array.isArray(tabs)) return undefined;
       // Bind the found row to an explicit `Record<string, unknown> | undefined` instead of letting
@@ -3920,16 +3964,7 @@ export class BrowserControlPort {
     // Read before the reload so a timeout record left by an earlier navigation is never read as
     // this reload's own failure.
     const failureBefore = this.host.getLastNavigationFailure?.(tabId);
-    let urlBefore: string | undefined;
-    try {
-      const tabs = typeof this.host.getTabList === 'function' ? this.host.getTabList() : [];
-      const match = Array.isArray(tabs) ? tabs.find((t: unknown) => Boolean(t && typeof t === 'object' && (t as Record<string, unknown>).id === tabId)) as Record<string, unknown> | undefined : undefined;
-      if (match && typeof match.url === 'string') {
-        urlBefore = match.url;
-      } else if (typeof this.host.evalJs === 'function') {
-        urlBefore = String(await this.host.evalJs('window.location.href', tabId) || '') || undefined;
-      }
-    } catch {}
+    const urlBefore = await this.getLiveTabUrl(tabId) || undefined;
 
     const reloaded = typeof this.host.reloadAndWait === 'function'
       ? await this.host.reloadAndWait(tabId, options?.timeoutMs, options)
@@ -3955,16 +3990,7 @@ export class BrowserControlPort {
       );
     }
 
-    let urlAfter: string | undefined;
-    try {
-      const tabs = typeof this.host.getTabList === 'function' ? this.host.getTabList() : [];
-      const match = Array.isArray(tabs) ? tabs.find((t: unknown) => Boolean(t && typeof t === 'object' && (t as Record<string, unknown>).id === tabId)) as Record<string, unknown> | undefined : undefined;
-      if (match && typeof match.url === 'string') {
-        urlAfter = match.url;
-      } else if (typeof this.host.evalJs === 'function') {
-        urlAfter = String(await this.host.evalJs('window.location.href', tabId) || '') || undefined;
-      }
-    } catch {}
+    const urlAfter = await this.getLiveTabUrl(tabId) || undefined;
     const reloadChallenge = this.refuseAntiBot(urlAfter, tabId, urlBefore);
     if (reloadChallenge) throw reloadChallenge;
 
@@ -4468,7 +4494,7 @@ export class BrowserControlPort {
         throw new CapabilityError(
           'ACTIVATION_DEFERRED_USER_INPUT',
           `Tab '${targetId}' not activated: user is typing; activation is presentation, not compositor repair — capture or anti.browser.reload the target instead, or retry after ${retryAfterMs}ms.`,
-          { tabId: targetId, retryAfterMs }
+          { tabId: targetId, retryAfterMs, retryable: true }
         );
       }
       if (result.reason === 'TARGET_MISSING') {
@@ -5475,6 +5501,11 @@ export class BrowserControlPort {
     }
     const tabId = this.resolveTargetTab(target, explicitTabId || params.tabId);
     const effectivePane = paneId || params.paneId || 'desktop';
+    return this.waitOnTab(tabId, target, params, effectivePane, signal);
+  }
+
+  private waitOnTab(tabId: string, target: Pick<BrowserTarget, 'documentGeneration'>, params: BrowserWaitParams,
+    effectivePane: 'desktop' | 'mobile', signal?: AbortSignal): Promise<BrowserWaitResult> {
 
     const waitStartedAt = Date.now();
     return this.waitRegistry.execute(tabId, async (waitSignal) => {
@@ -6141,8 +6172,8 @@ export class BrowserControlPort {
   }
 
   /**
-   * Opens a tab for an agent caller whose URL names a local document. The tab is created blank
-   * and the document is then reached through the navigation path, so the workspace admission
+   * Open blank before navigation so a wait cannot accidentally match the initial document.
+   * For local documents the same navigation path ensures workspace admission
    * (`admitLocalFileNavigation`: an existing regular file, no reparse traversal, inside the
    * caller's root) guards tab creation exactly as it guards a navigation, with the same refusal
    * text and loopback serve hint. The host's capsule-preview shortcut stays what it is — the
@@ -6151,21 +6182,24 @@ export class BrowserControlPort {
    * A refusal closes the tab this call just created: the caller asked for a document the session
    * may not reach, so leaving an empty agent tab behind would be a leak, not a partial success.
    */
-  async openTabWithLocalFile(
+  async openTabAndWait(
     options: OpenTabOptions & { url: string },
-    context?: { target?: BrowserTarget; authenticatedProjectId?: string; originTerminalSessionId?: string },
-    localFileRoot?: string
+    context: Parameters<BrowserControlPort['openTab']>[1],
+    navigation: NavigationOptions
   ): Promise<{ tabId: string; url?: string; navigated: boolean; dialog?: JsDialogDescription }> {
     const opened = this.openTab({ ...options, url: 'about:blank' }, context);
     let outcome: NavigationTabOutcome;
     try {
-      outcome = await this.navigateTab(opened.tabId, options.url, { localFileRoot, softTimeout: true });
+      outcome = await this.navigateTab(opened.tabId, options.url, navigation);
     } catch (error) {
       try { this.host.closeTab?.(opened.tabId, 'agent-open-refused'); } catch {}
       throw error;
     }
     if (outcome.dialog) return { tabId: opened.tabId, navigated: false, dialog: outcome.dialog };
     if (!outcome.navigated) return { tabId: opened.tabId, navigated: false, ...(outcome.committedUrl ? { url: outcome.committedUrl } : {}) };
+    if (!isLocalDocumentTarget(options.url)) {
+      return { tabId: opened.tabId, navigated: !outcome.timedOut, ...(outcome.committedUrl ? { url: outcome.committedUrl } : {}) };
+    }
     // A tab created a moment ago is still finishing its own blank document, and the host's load
     // waiter can answer for that one (measured on the live app: `navigated:true, url:about:blank`
     // while the file committed milliseconds later). The row names the file only once the page
@@ -8936,10 +8970,28 @@ export class BrowserControlPort {
           // its recovery receipt lands; never dispatch new work into a draining target.
           this.assertTargetsUsable(txn);
           const admission = await this.acquirePairLock(txn);
+        const releases: Array<() => Promise<void>> = [];
           try {
             // Re-check under the pair lock: a sibling transaction may have
             // quarantined a target while this one was queued.
             this.assertTargetsUsable(txn);
+          for (const id of lockKeys) {
+            if (params.isolateTrackers && !this.host.isTrackerIsolationActive?.(id, effectivePane)) {
+              const toggle = this.host.setTrackerIsolation?.bind(this.host);
+              if (!toggle) throw new CapabilityError('CAPABILITY_NOT_FOUND', 'Tracker isolation is not supported');
+              const state = await toggle(id, effectivePane, true);
+              if (!state.active) throw new CapabilityError('EXECUTION_ERROR', state.reason || 'Tracker isolation failed');
+              releases.push(async () => {
+                const restored = await toggle(id, effectivePane, false);
+                if (restored.active) throw new CapabilityError('INTEGRITY_COMPROMISED', restored.reason || 'Tracker isolation did not restore');
+              });
+            }
+            if (params.freezeMedia) {
+              const held = await this.acquireMediaFreeze(target, id, effectivePane);
+              if (held) releases.push(held.release);
+              if (!held?.freeze) throw new CapabilityError('EXECUTION_ERROR', 'Media freeze was not confirmed');
+            }
+          }
             const rawRequired = Array.isArray(params.maskSelectors) ? params.maskSelectors : [];
             const userOptional = Array.isArray(params.maskOptionalSelectors) ? params.maskOptionalSelectors : [];
             // Auto-promote known dynamic third-party selectors to optional to prevent brittle test aborts
@@ -8980,7 +9032,12 @@ export class BrowserControlPort {
             // The transaction is torn down exactly once; any later continuation
             // (stale admission or abandoned attempt) must not dispatch work.
             txn.continuationValid = false;
-            await admission.release();
+          let restoreError: unknown;
+          for (const release of releases.reverse()) {
+            try { await release(); } catch (error) { restoreError ??= error; }
+          }
+          await admission.release();
+          if (restoreError) throw restoreError;
           }
         }),
       VISUAL_COMPARE_EXECUTION_BUDGET_MS
@@ -9415,7 +9472,7 @@ export class BrowserControlPort {
     }
     const settle = await budget.run(
       `settle (${tabId})`,
-      () => this.settleCapture(tabId, txn.paneId, params.clipRect, { signal: budget.signal }),
+      () => this.settleCapture(tabId, txn.paneId, params.clipRect, { signal: budget.signal, ignoreSelectors: params.ignoreSelectors }),
       SETTLE_BOUND_MS
     );
     if (!settle.settleComplete) {

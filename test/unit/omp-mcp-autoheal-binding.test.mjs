@@ -149,6 +149,13 @@ function startMockBridge(record, options = {}) {
       const fail = (error) => ws.send(JSON.stringify({ id: msg.id, success: false, error }));
       if (oldAuthority && msg.method === 'antifan.capability.dispatch') {
         staleDispatchCount += 1;
+        if (options.staleAttachment) {
+          const message = options.staleAttachment === 'expired'
+            ? 'Attachment att-before-restart has expired'
+            : 'Attachment att-before-restart has been revoked';
+          return ws.send(JSON.stringify({ id: msg.id, success: false, error: `ATTACHMENT_STALE: ${message}`,
+            data: { code: 'ATTACHMENT_STALE', message } }));
+        }
         if (options.alwaysCloseDispatch) {
           staleBootstrapAccepted = true;
           ws.close(4001, 'Unauthorized: missing or invalid token');
@@ -499,6 +506,25 @@ test('first ambient read after upgrade refusal uses the recovered bound tab', as
       assert.equal(dispatch.params.attachmentId, BOUND_ATTACHMENT);
     }
   });
+});
+
+test('expiry repairs a read with a new attachment but revocation does not re-pair', async () => {
+  for (const staleAttachment of ['expired', 'revoked']) {
+    await withRecoveryProxy({ closeAfterFirstDispatch: true, staleAttachment }, async ({ record, call }) => {
+      const response = await call(2, 'anti.inspect.dom');
+      const pairs = record.filter(value => value.method === 'pairing.exchange');
+      if (staleAttachment === 'expired') {
+        assert.notEqual(response.result?.isError, true, JSON.stringify(response));
+        assert.equal(pairs.length, 1);
+        const reads = record.filter(value => value.params?.name === 'browser.dom');
+        assert.equal(reads.length, 2);
+        assert.notEqual(reads[1].params.attachmentId, reads[0].params.attachmentId);
+      } else {
+        assert.match(JSON.stringify(response), /ATTACHMENT_STALE/);
+        assert.equal(pairs.length, 0);
+      }
+    });
+  }
 });
 
 test('transmitted ambient read retargets after recovery with a fresh identity', async () => {

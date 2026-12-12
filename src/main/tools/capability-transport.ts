@@ -72,7 +72,10 @@ export interface RelayedFailure {
 }
 
 /** Codes whose refusal is transient: the same call can succeed later without a change of arguments. */
-const TRANSIENT_FAILURE_CODES: Record<string, true> = { TARGET_BUSY_DRAINING: true, WAIT_ABORTED: true, CAPTURE_TIMEOUT: true, CAPTURE_FRAME_STARVATION: true };
+const TRANSIENT_FAILURE_CODES: Record<string, true> = {
+  TARGET_BUSY_DRAINING: true, ACTIVATION_DEFERRED_USER_INPUT: true,
+  WAIT_ABORTED: true, CAPTURE_TIMEOUT: true, CAPTURE_FRAME_STARVATION: true,
+};
 
 /**
  * Retry advice for a failure code. A raising site that states `details.retryable` /
@@ -799,9 +802,9 @@ export class CapabilityTransportAdapter {
           const canRead = this.attachmentRegistry.canReadReceipt(authority.grant, policy?.receiptReadPermission, rec?.recordedVisibility);
           if (existing.kind === 'replay' && rec) {
             if (!canRead) {
-              if (rec.recordedVisibility === 'redacted') {
-                throw new CapabilityError('POLICY_DENIED', 'Receipt visibility is redacted');
-              }
+              // A redacted receipt still settles the request: the caller learns the recorded
+              // state (never the payload), so an idempotent retry cannot re-send an effect
+              // that already ran. Denying here hid that the call had happened at all.
               return {
                 ok: rec.state === 'completed',
                 requestId: intent.requestId,

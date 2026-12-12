@@ -708,13 +708,13 @@ if (toggleAnimationsBtn) {
 }
 
 if (tabsSidebarResizer) {
-  let isResizingSidebar = false;
+  let sidebarDrag = null;
   let sidebarRafId = null;
   let pendingSidebarWidth = terminalSidebarWidth;
 
   const stopSidebarResize = (e) => {
-    if (!isResizingSidebar) return;
-    isResizingSidebar = false;
+    if (!sidebarDrag || e.pointerId !== sidebarDrag.id) return;
+    sidebarDrag = null;
     tabsSidebarResizer.classList.remove('is-dragging');
     try {
       if (e && e.pointerId !== undefined) {
@@ -734,8 +734,11 @@ if (tabsSidebarResizer) {
   };
 
   tabsSidebarResizer.addEventListener('pointerdown', (e) => {
-    if (terminalTabLayout !== 'sidebar') return;
-    isResizingSidebar = true;
+    if (terminalTabLayout !== 'sidebar' || sidebarDrag || e.button > 0) return;
+    sidebarDrag = {
+      id: e.pointerId,
+      offset: Number.isFinite(e.clientX) ? e.clientX - tabsSidebarResizer.getBoundingClientRect().left : 0,
+    };
     pendingSidebarWidth = terminalSidebarWidth;
     tabsSidebarResizer.classList.add('is-dragging');
     try {
@@ -747,8 +750,8 @@ if (tabsSidebarResizer) {
   });
 
   tabsSidebarResizer.addEventListener('pointermove', (e) => {
-    if (!isResizingSidebar) return;
-    pendingSidebarWidth = sidebarWidthFromPointer(e.clientX);
+    if (!sidebarDrag || e.pointerId !== sidebarDrag.id) return;
+    pendingSidebarWidth = sidebarWidthFromPointer(e.clientX - sidebarDrag.offset);
     if (sidebarRafId) return;
     sidebarRafId = requestAnimationFrame(() => {
       sidebarRafId = null;
@@ -759,6 +762,7 @@ if (tabsSidebarResizer) {
 
   tabsSidebarResizer.addEventListener('pointerup', stopSidebarResize);
   tabsSidebarResizer.addEventListener('pointercancel', stopSidebarResize);
+  tabsSidebarResizer.addEventListener('lostpointercapture', stopSidebarResize);
 
   // role="separator" with tabindex=0 must be keyboard-operable.
   tabsSidebarResizer.addEventListener('keydown', (e) => {
@@ -2702,11 +2706,35 @@ function restoreUserFocus() {
   if (el.offsetParent === null && el.getClientRects().length === 0) return;
   try { el.focus({ preventScroll: true }); } catch {}
 }
+
+// Only reclaim an abandoned xterm helper. A click outside, a new input or a different
+// pane owns the keyboard until the user returns; never redirect a pending composition.
+let releasedTerminalInput = null;
+function restoreTerminalInput() {
+  const el = releasedTerminalInput;
+  if (!el || document.hidden || (document.hasFocus && !document.hasFocus())) return;
+  releasedTerminalInput = null;
+  if (document.activeElement !== document.body || !el.isConnected || !el.getClientRects().length) return;
+  if (rawTerminalPool.get(activeId)?.paneEl.contains(el) || splitPanes.get(splitFocusedId)?.paneEl.contains(el)) {
+    el.focus({ preventScroll: true });
+  }
+}
+document.addEventListener('focusout', (e) => {
+  if (e.relatedTarget || !e.target?.classList?.contains('xterm-helper-textarea') || lastUserFocusEl !== e.target) return;
+  releasedTerminalInput = e.target;
+  requestAnimationFrame(restoreTerminalInput);
+}, true);
 document.addEventListener('focusin', (e) => {
+  releasedTerminalInput = null;
   if (e.target && e.target !== document.body) lastUserFocusEl = e.target;
 }, true);
 document.addEventListener('pointerdown', (e) => {
-  if (e.isTrusted) lastUserGestureAt = Date.now();
+  if (!e.isTrusted) return;
+  lastUserGestureAt = Date.now();
+  if (!container.contains(e.target)) {
+    releasedTerminalInput = null;
+    lastUserFocusEl = null;
+  }
 }, true);
 document.addEventListener('keydown', (e) => {
   if (e.isTrusted && (e.ctrlKey || e.metaKey || e.altKey)) lastUserGestureAt = Date.now();
@@ -2817,7 +2845,7 @@ function noteTerminalUserInput(sessionId) {
     st.count = 0;
   }
   const owner = splitPanes.get(sessionId) || rawTerminalPool.get(sessionId);
-  if (owner && owner.writeCoalesceMs === FOCUSED_STREAM_COALESCE_MS) {
+  if (owner && owner.writeCoalesceMs > 0) {
     applyPaneWriteCoalesce(owner, 0, Boolean(document.hidden));
   }
 }
@@ -2877,7 +2905,7 @@ function syncTerminalCursorBlink() {
     if (!item || item.released || !item.term) continue;
     const paneVisible = Boolean(item.paneEl && item.paneEl.classList.contains('active'));
     const paneFocused = Boolean(mainHasFocus && id === activeId);
-    const coalesceMs = paneVisible
+    const coalesceMs = paneVisible && !isSessionInteractiveTyping(id)
       ? (isWindowUnfocused || splitHasFocus
         ? UNFOCUSED_PANE_PAINT_WINDOW_MS
         : (isSessionFocusedStreaming(id) ? FOCUSED_STREAM_COALESCE_MS : 0))
@@ -2895,7 +2923,7 @@ function syncTerminalCursorBlink() {
   for (const pane of splitPanes.values()) {
     if (!pane || pane.released || !pane.term) continue;
     const paneFocused = Boolean(splitHasFocus && pane.id === splitFocusedId);
-    const coalesceMs = isWindowUnfocused || !paneFocused
+    const coalesceMs = isSessionInteractiveTyping(pane.id) ? 0 : isWindowUnfocused || !paneFocused
       ? UNFOCUSED_PANE_PAINT_WINDOW_MS
       : (isSessionFocusedStreaming(pane.id) ? FOCUSED_STREAM_COALESCE_MS : 0);
     applyPaneWriteCoalesce(pane, coalesceMs, documentHidden);
@@ -2960,6 +2988,7 @@ window.addEventListener('blur', () => {
 });
 window.addEventListener('focus', () => {
   terminalWindowFocused = true;
+  if (releasedTerminalInput) requestAnimationFrame(restoreTerminalInput);
   document.body?.classList?.toggle('af-unfocused', false);
   syncTerminalCursorBlink();
   if (!document.hidden && Date.now() - lastBridgeRefreshAt >= 10_000) {
@@ -3166,6 +3195,7 @@ async function processIncomingChunk(viewState, chunk, isSplit) {
     }
   }
 
+  if (chunkSeq > 0 && chunkSeq <= viewState.lastRenderedSeq && viewState.activeHydratingEpoch === null) return;
   if (viewState.activeHydratingEpoch !== null) {
     viewState.liveQueue.push({
       seq: chunkSeq,
@@ -3173,6 +3203,7 @@ async function processIncomingChunk(viewState, chunk, isSplit) {
       throughSeq: batchThrough || chunkSeq,
       generation: chunkGen,
       data: chunkData,
+      headDropped: chunk.headDropped,
       epoch: viewState.hydrationEpoch,
     });
     return;
@@ -3182,13 +3213,10 @@ async function processIncomingChunk(viewState, chunk, isSplit) {
     return;
   }
 
-  if (chunkSeq > 0 && chunkSeq <= viewState.lastRenderedSeq) {
-    return; // Dedup (covers batchThrough <= lastRenderedSeq since seq === throughSeq)
-  }
-
   if (batchFrom > 0 && batchThrough >= batchFrom) {
-    if (batchFrom <= viewState.lastRenderedSeq + 1 && viewState.lastRenderedSeq + 1 <= batchThrough) {
-      // Contiguous (or overlapping) continuation: advance straight to throughSeq.
+    // There is no byte offset for a sequence inside a merged frame. Recover
+    // the missing suffix from the PTY journal rather than repeating cursor moves.
+    if (!chunk.headDropped && batchFrom === viewState.lastRenderedSeq + 1) {
       const prevRenderedSeq = viewState.lastRenderedSeq;
       const prevPendingAckSeq = viewState.pendingWriteAckSeq;
       viewState.lastRenderedSeq = batchThrough;
@@ -3201,8 +3229,7 @@ async function processIncomingChunk(viewState, chunk, isSplit) {
       }
       return;
     }
-    // batchFrom > lastRenderedSeq + 1: genuine gap -> recovery below.
-  } else if (chunkSeq === viewState.lastRenderedSeq + 1 || (viewState.lastRenderedSeq === 0 && chunkSeq === 1)) {
+  } else if (!chunk.headDropped && chunkSeq === viewState.lastRenderedSeq + 1) {
     const prevRenderedSeq = viewState.lastRenderedSeq;
     const prevPendingAckSeq = viewState.pendingWriteAckSeq;
     viewState.lastRenderedSeq = chunkSeq;
@@ -3308,6 +3335,12 @@ async function handleSequenceGap(viewState, chunk, isSplit) {
         const item = viewState.liveQueue.shift();
         if (item) {
           const end = chunkEndSeq(item);
+          if (end <= viewState.lastRenderedSeq) continue;
+          if (item.headDropped || chunkStartSeq(item) <= viewState.lastRenderedSeq) {
+            viewState.liveQueue = [];
+            degradePane(viewState, targetSessionId);
+            return;
+          }
           viewState.lastRenderedSeq = end;
           viewState.pendingWriteAckSeq = end;
           writeChunk(viewState, item.data, isSplit);
@@ -3353,7 +3386,7 @@ async function handleSequenceGap(viewState, chunk, isSplit) {
         const nextEnd = chunkEndSeq(next);
         if (nextEnd <= viewState.lastRenderedSeq) {
           viewState.liveQueue.shift();
-        } else if (nextStart <= viewState.lastRenderedSeq + 1) {
+        } else if (!next.headDropped && nextStart === viewState.lastRenderedSeq + 1) {
           viewState.liveQueue.shift();
           viewState.lastRenderedSeq = nextEnd;
           viewState.pendingWriteAckSeq = nextEnd;
@@ -3374,7 +3407,7 @@ async function handleSequenceGap(viewState, chunk, isSplit) {
     viewState.isFetchingDelta = false;
     if (viewState.liveQueue.length > 0 && viewState.syncState !== 'DEGRADED') {
       const nextHead = viewState.liveQueue[0];
-      if (nextHead && chunkStartSeq(nextHead) > viewState.lastRenderedSeq + 1) {
+      if (nextHead && chunkEndSeq(nextHead) > viewState.lastRenderedSeq) {
         viewState.gapRetries = (viewState.gapRetries || 0) + 1;
         if (viewState.gapRetries > MAX_GAP_RECOVERY_TRIES) {
           // Bounded failure, not a silent stall: mark the pane degraded with
@@ -3496,6 +3529,33 @@ function logTerminalSwitchTiming(sessionId, path, startMs, detail) {
   console.debug(`[terminal-switch] session=${sessionId} path=${path} ms=${ms}${suffix}`);
 }
 
+async function replayHydrationQueue(pane, epoch, isSplit) {
+  while (pane.liveQueue.length) {
+    const pending = pane.liveQueue.splice(0)
+      .filter(entry => entry.epoch === epoch && chunkEndSeq(entry) > pane.lastRenderedSeq)
+      .sort((a, b) => chunkStartSeq(a) - chunkStartSeq(b));
+    let text = '';
+    let through = pane.lastRenderedSeq;
+    for (const entry of pending) {
+      if (chunkEndSeq(entry) <= through) continue;
+      if (entry.headDropped || chunkStartSeq(entry) !== through + 1) {
+        // No bytes in this batch have reached xterm yet; recover the whole gap.
+        pane.liveQueue = pending;
+        pane.activeHydratingEpoch = null;
+        await handleSequenceGap(pane, null, isSplit);
+        return false;
+      }
+      text += entry.data;
+      through = chunkEndSeq(entry);
+    }
+    if (text) await writeTermAsync(pane.term, text);
+    if (pane.released || pane.hydrationEpoch !== epoch) return false;
+    pane.lastRenderedSeq = through;
+  }
+  pane.activeHydratingEpoch = null;
+  return true;
+}
+
 async function atomicHydratePane(item, sessionId, providedSnapshot, providedSeq) {
   if (!item || !item.term || item.released) return;
   item.hydrationEpoch += 1;
@@ -3539,36 +3599,10 @@ async function atomicHydratePane(item, sessionId, providedSnapshot, providedSeq)
     if (snapshot && snapshot.length > 0) {
       await writeTermAsync(item.term, snapshot);
     }
+    if (item.released || item.hydrationEpoch !== currentEpoch) return;
     item.lastRenderedSeq = snapshotSeq || 0;
 
-    while (item.liveQueue.length > 0) {
-      if (item.released || item.hydrationEpoch !== currentEpoch) return;
-      const batch = item.liveQueue.splice(0, item.liveQueue.length);
-      const pending = batch
-        .filter((entry) => entry.epoch === currentEpoch && chunkEndSeq(entry) > item.lastRenderedSeq)
-        .sort((a, b) => chunkStartSeq(a) - chunkStartSeq(b));
-
-      // Replay contiguous runs as one write each: the coalescer already orders
-      // entries, so per-entry writes only multiply xterm parser ticks.
-      let runData = '';
-      let runEnd = 0;
-      const flushRun = async () => {
-        if (!runData) return;
-        await writeTermAsync(item.term, runData);
-        item.lastRenderedSeq = runEnd;
-        runData = '';
-      };
-      for (const entry of pending) {
-        const start = chunkStartSeq(entry);
-        const end = chunkEndSeq(entry);
-        if (runData && start > runEnd + 1) {
-          await flushRun();
-        }
-        runData += entry.data;
-        runEnd = end;
-      }
-      await flushRun();
-    }
+    if (item.liveQueue.length && !await replayHydrationQueue(item, currentEpoch, false)) return;
 
     // The snapshot plus the drained queue is authoritative state. Leaving a prior DEGRADED
     // in place would make processIncomingChunk drop every later chunk with no banner.
@@ -3632,35 +3666,10 @@ async function atomicHydrateSplitPane(pane, providedSnapshot, providedSeq) {
     if (snapshot && snapshot.length > 0) {
       await writeTermAsync(pane.term, snapshot);
     }
+    if (pane.released || pane.hydrationEpoch !== currentEpoch) return;
     pane.lastRenderedSeq = snapshotSeq || 0;
 
-    while (pane.liveQueue.length > 0) {
-      if (pane.released || pane.hydrationEpoch !== currentEpoch) return;
-      const batch = pane.liveQueue.splice(0, pane.liveQueue.length);
-      const pending = batch
-        .filter((entry) => entry.epoch === currentEpoch && chunkEndSeq(entry) > pane.lastRenderedSeq)
-        .sort((a, b) => chunkStartSeq(a) - chunkStartSeq(b));
-
-      // Same contiguous-run collapse as the main pane replay.
-      let runData = '';
-      let runEnd = 0;
-      const flushRun = async () => {
-        if (!runData) return;
-        await writeTermAsync(pane.term, runData);
-        pane.lastRenderedSeq = runEnd;
-        runData = '';
-      };
-      for (const entry of pending) {
-        const start = chunkStartSeq(entry);
-        const end = chunkEndSeq(entry);
-        if (runData && start > runEnd + 1) {
-          await flushRun();
-        }
-        runData += entry.data;
-        runEnd = end;
-      }
-      await flushRun();
-    }
+    if (pane.liveQueue.length && !await replayHydrationQueue(pane, currentEpoch, true)) return;
 
     // Same as the main pane: a completed authoritative hydrate ends any degraded episode.
     pane.syncState = 'READY';
@@ -4921,6 +4930,8 @@ function getWriteTargetFor(item) {
   if (!dispatcher) return null;
   item.writeTarget = dispatcher.createTarget(item.term, () => {
     benchRecordPaint(item.id);
+    // pendingWriteAckSeq describes the whole queue, not the slice just painted.
+    if (item.writeTarget.writeQueue.length) return;
     if (!item.isUserScrolledUp && item.paneEl && item.paneEl.classList.contains('active') && viewportAtBottom(item.term)) {
       item.term.scrollToBottom();
     }
@@ -4938,6 +4949,7 @@ function writeToSplitPane(pane, chunk) {
   if (!pane || pane.released || !pane.term || !chunk) return;
   const afterPaint = () => {
     benchRecordPaint(pane.id);
+    if (pane.writeTarget?.writeQueue.length) return;
     if (!pane.isUserScrolledUp && viewportAtBottom(pane.term)) {
       pane.term.scrollToBottom();
     }
@@ -5647,6 +5659,9 @@ function applySplitRatio(ratio, resizePty = true) {
     mainPane.style.maxHeight = '';
     mainPane.style.height = '';
   }
+  // A drag preview only moves the divider. Never advance xterm to a grid
+  // the PTY hasn't seen: the final fit would otherwise skip the resize.
+  if (!resizePty) return;
   requestAnimationFrame(() => {
     const item = isSessionSleeping(activeId) ? null : terminalPool.get(activeId);
     if (item) {
@@ -5655,9 +5670,7 @@ function applySplitRatio(ratio, resizePty = true) {
         if (propose && propose.cols >= MIN_TERMINAL_COLS && propose.rows >= MIN_TERMINAL_ROWS) {
           if (item.term.cols !== propose.cols || item.term.rows !== propose.rows) {
             item.term.resize(propose.cols, propose.rows);
-            if (resizePty) {
-              api?.resizeTerminalTo(activeId, propose.cols, propose.rows);
-            }
+            api?.resizeTerminalTo(activeId, propose.cols, propose.rows);
           }
         }
         item.term.refresh(0, item.term.rows - 1);
@@ -5762,7 +5775,6 @@ function layoutSplitRegion() {
 }
 
 let splitPaneDrag = null;
-let splitPaneDragRafId = null;
 
 function beginSplitPaneDrag(divider, e) {
   const leftId = divider.getAttribute('data-left-id');
@@ -5803,12 +5815,6 @@ function moveSplitPaneDrag(e) {
   weights.set(drag.leftId, leftWeight);
   weights.set(drag.rightId, pair - leftWeight);
   applySplitPaneWidths();
-  if (!splitPaneDragRafId) {
-    splitPaneDragRafId = requestAnimationFrame(() => {
-      splitPaneDragRafId = null;
-      fitSplitPanes({ resizePty: false });
-    });
-  }
 }
 
 function endSplitPaneDrag() {
@@ -5819,10 +5825,6 @@ function endSplitPaneDrag() {
   document.body.style.cursor = '';
   document.body.style.userSelect = '';
   for (const pane of splitPanes.values()) pane.paneEl.style.pointerEvents = '';
-  if (splitPaneDragRafId) {
-    cancelAnimationFrame(splitPaneDragRafId);
-    splitPaneDragRafId = null;
-  }
   fitSplitPanes({ resizePty: true, alwaysRefresh: true });
 }
 
@@ -6082,21 +6084,7 @@ function mountSplit(sessionId, snapshot = undefined, snapshotSeq = undefined, fo
   pane.fileLinksProvider = attachFileLinksProvider(term, () => sessionId);
   setupTerminalClipboard(term);
 
-  term.onData((data) => {
-    const act = sessionActivity.get(sessionId);
-    if (act && act.isWaiting) {
-      act.isWaiting = false;
-      updateTabActivityUi(sessionId);
-    }
-    // A session can fall asleep while still mounted in a split pane; a keystroke
-    // is then a wake request rather than input to a released PTY. The awake path
-    // keeps its direct forward.
-    if (isSessionSleeping(sessionId)) {
-      wakeSleepingSession(sessionId, data);
-      return;
-    }
-    api?.sendTerminalInputTo(sessionId, data);
-  });
+  term.onData((data) => sendTerminalInputFor(sessionId, data));
 
   term.onScroll(() => {
     if (pane.released || pane.isProgrammaticScroll) return;
@@ -11034,6 +11022,10 @@ function webSlotRect() {
   return { x: r.left, y: r.top, width: r.width, height: r.height };
 }
 
+document.getElementById('btnConnectors')?.addEventListener('click', () => {
+  const projectId = webProjectIdForStrip(stripGroupsByKey.get(stripShownGroupKey));
+  window.openProjectConnectors(projectId);
+});
 function selectWebForProject(projectId) {
   if (!api || !api.projectWeb || !tabStripActive) return;
   // The strip shows one project; bring it to the one whose terminal opens pages in `projectId`,
@@ -11146,11 +11138,12 @@ api?.onTerminalSession((state) => {
 // time it is activated. An active pane on an activity chunk still applies it:
 // main suppresses by surface visibility, which can lag a local activation by a
 // projection push, and the live write is always the cheaper recovery.
-function handleIncomingTerminalChunk({ sessionId, data, seq, generation, fromSeq, throughSeq }, isActivity = false) {
+function handleIncomingTerminalChunk({ sessionId, data, seq, generation, fromSeq, throughSeq, headDropped }, isActivity = false) {
   __terminalBench?.record('T1', { sessionId, seq, len: data ? data.length : 0 });
   const chunkSeq = typeof seq === 'number' ? seq : 0;
   const chunkGen = typeof generation === 'number' ? generation : 0;
-  const chunk = { seq: chunkSeq, generation: chunkGen, data, fromSeq, throughSeq };
+  const truncated = isActivity && (headDropped === true || data?.length >= ACTIVITY_TRUNCATION_CHARS);
+  const chunk = { seq: chunkSeq, generation: chunkGen, data, fromSeq, throughSeq, headDropped: truncated };
 
   // Tab activity is tab-strip state, independent of which pane is mounted;
   // a background tab running an AI turn is exactly the tab the user cannot see;
@@ -11219,7 +11212,6 @@ function handleIncomingTerminalChunk({ sessionId, data, seq, generation, fromSeq
         item.pendingQueue.invalidate('invalidated');
       } else {
         const chunkData = typeof data === 'string' ? data : '';
-        const truncated = Boolean(isActivity && chunkData.length >= ACTIVITY_TRUNCATION_CHARS);
         item.pendingQueue.enqueue({
           seq: chunkSeq,
           fromSeq,
@@ -11369,6 +11361,7 @@ bootstrapTerminalState();
 let fitScheduledThisFrame = false;
 
 function fitCurrentTerminal() {
+  if (splitting || splitPaneDrag) return;
   if (fitScheduledThisFrame) return;
   fitScheduledThisFrame = true;
   requestAnimationFrame(() => {

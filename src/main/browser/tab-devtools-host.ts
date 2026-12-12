@@ -1357,6 +1357,24 @@ export class TabDevToolsHost {
   }
 
   // ─── CDP Low-Level Command Queue & Transport ───
+  private async waitForShortDrain(wc: Electron.WebContents, wcId: number, budgetMs: number): Promise<number> {
+    const entry = this.cdpDrainingTargets.get(wcId);
+    if (!entry) return 0;
+    const now = Date.now();
+    const { retryAfterMs } = buildDrainRefusalDetails(entry, now, { wcId });
+    if (retryAfterMs > 3000 || retryAfterMs >= budgetMs) return 0;
+    const tail = this.cdpQueues.get(wcId);
+    if (tail && retryAfterMs > 0) await this.raceWithDeadline(tail, now + retryAfterMs);
+    if (isWebContentsDestroyed(wc)) throw new CapabilityError('TARGET_STALE', 'Target closed while draining CDP');
+    const dialog = this.jsDialogs.get(wcId);
+    if (dialog) throw dialogOpenError(dialog);
+    if (this.cdpDrainingTargets.get(wcId)?.token === entry.token && drainIsExpired(entry, Date.now())) {
+      this.cleanupCdpTarget(wcId);
+      if (wc.debugger.isAttached()) wc.debugger.detach();
+    }
+    return Date.now() - now;
+  }
+
   public async sendCdpCommand<T = unknown>(
     wc: Electron.WebContents,
     method: string,
@@ -1379,6 +1397,10 @@ export class TabDevToolsHost {
     const openDialog = this.jsDialogs.get(wcId);
     if (openDialog) throw dialogOpenError(openDialog);
 
+    if (this.cdpDrainingTargets.has(wcId)) {
+      timeoutMs -= await this.waitForShortDrain(wc, wcId, timeoutMs);
+      if (timeoutMs <= 0) throw new CaptureError('CAPTURE_TIMEOUT', `Timed out waiting for CDP admission: ${method}`);
+    }
     const draining = this.cdpDrainingTargets.get(wcId);
     if (draining) {
       const admittedAt = Date.now();
@@ -3387,6 +3409,8 @@ export class TabDevToolsHost {
     const wcId = safeWebContentsId(wc);
     const mode = resolveCaptureMode(rect, options?.fullPage);
     const imageFormat: 'png' | 'jpeg' = options?.format === 'jpeg' ? 'jpeg' : 'png';
+    const drainMs = wcId !== undefined && this.cdpDrainingTargets.has(wcId)
+      ? await this.waitForShortDrain(wc, wcId, options?.timeoutMs ?? 60_000) : 0;
     const drainingEntry = wcId !== undefined ? this.cdpDrainingTargets.get(wcId) : undefined;
     if (drainingEntry && wcId !== undefined) {
       throw new CaptureError(
@@ -3395,7 +3419,8 @@ export class TabDevToolsHost {
         { tabId: targetId, ...buildDrainRefusalDetails(drainingEntry, Date.now(), { wcId }) }
       );
     }
-    const boundMs = Math.min(60_000, Math.max(1, options?.timeoutMs ?? 60_000));
+    const boundMs = Math.min(60_000, Math.max(1, options?.timeoutMs ?? 60_000)) - drainMs;
+    if (boundMs <= 0) throw new CaptureError('CAPTURE_TIMEOUT', 'Timed out waiting for capture admission');
     // Baseline for the geometry transaction below: a capture that rasterizes beyond
     // the viewport moves the tab's layout viewport, and the caller is entitled to find
     // the tab where it left it. It is the capture's own pre-raster reading, taken
@@ -4243,7 +4268,9 @@ export class TabDevToolsHost {
               }
               try {
                 await this.evalJs('new Promise(r => { const t = setTimeout(r, 60); if (typeof requestAnimationFrame === "function") { requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(t); r(); })); } })', targetId, effectivePane);
-                await delay(120);
+                // Hidden mutations now flush on visibilitychange. The double-frame barrier,
+                // quiescence samples and raster frame gate cover the attach without a blind sleep.
+                if (options?.skipQuiescence) await delay(120);
               } catch {}
               try {
                 return await captureAction();

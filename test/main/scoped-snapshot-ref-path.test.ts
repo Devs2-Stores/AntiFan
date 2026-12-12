@@ -24,6 +24,17 @@ function page() {
 }
 
 describe('scoped snapshot ref paths', () => {
+  it('reports an opaque frame without exposing its credentials, query or fragment', () => {
+    const dom = page();
+    const frame = dom.window.document.createElement('iframe');
+    frame.src = 'https://embed.example.org/widget?private=1#anchor';
+    Object.defineProperty(frame, 'contentDocument', { get: () => null });
+    dom.window.document.body.append(frame);
+    const result = dom.window.eval(buildIsolatedCollectorScript('n1', URL_));
+    assert.deepEqual(Array.from(result.opaqueFrames), ['https://embed.example.org']);
+    dom.window.close();
+  });
+
   it('records paths from the document so a scoped ref resolves to the element it named', () => {
     const dom = page();
     const res = dom.window.eval(buildIsolatedCollectorScript('n1', URL_, 'header.site-header')) as {

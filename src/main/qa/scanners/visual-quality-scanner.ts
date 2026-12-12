@@ -77,6 +77,9 @@ export const VISUAL_QUALITY_RULE_IDS = [
   'mobile-card-float-icon',
   'placeholder-demo-data',
   'input-row-misaligned',
+  'untranslated-form-error',
+  'broken-interpolated-copy',
+  'select-arrow-collision',
 ] as const;
 
 export type VisualQualityRuleId = (typeof VISUAL_QUALITY_RULE_IDS)[number];
@@ -195,6 +198,8 @@ export const VISUAL_QUALITY_LIMITS = Object.freeze({
   squeezedMaxNaturalPx: 240,
   squeezedMaxChars: 60,
   maxSqueezedCandidates: 1500,
+  nativeSelectArrowPx: 16,
+  selectArrowTolerancePx: 2,
 });
 const THRESHOLD_KEYS = ['minTextPx', 'minTapHitPx'] as const;
 
@@ -579,6 +584,43 @@ export class VisualQualityScanner {
     return { measured: false, viewport: { width: vw, height: vh }, mobile: mobile, findings: [], stats: Object.assign(stats, { durationMs: Date.now() - started, truncated: false, truncatedReasons: [] }, rulesReport()), error: 'SCOPE_NOT_FOUND' };
   }
 
+  // Read direct text only, after the contrast walk's visibility checks. A container's
+  // textContent also includes hidden error templates, scripts and other languages.
+  markMeasured('untranslated-form-error');
+  markMeasured('broken-interpolated-copy');
+  const FORM_ERROR_COPY = /\\b(?:can(?:not|['’]t)\\s+be\\s+blank|has\\s+already\\s+been\\s+taken|is\\s+invalid|is\\s+too\\s+(?:short|long)\\s*\\((?:minimum|maximum)\\s+is\\b|doesn['’]t\\s+match\\s+confirmation)\\b/i;
+  const COPY_GAP = /\\(\\s*đo(?:\\s*:\\s*|\\s+)\\)|\\b\\d+\\s*[–—]\\s*\\(/i;
+  let inferredVietnamese;
+  function checkVisibleCopy(el, first, r) {
+    for (let n = first; n; n = n.nextSibling) {
+      if (n.nodeType !== 3) continue;
+      const gap = COPY_GAP.exec(n.nodeValue);
+      const error = FORM_ERROR_COPY.exec(n.nodeValue);
+      if (!gap && !error) continue;
+      if (el.closest('code, pre, samp, kbd, svg, textarea, select, [contenteditable="true"]')) return;
+      const sel = selectorOf(el);
+      if (gap) {
+        push({
+          ruleId: 'broken-interpolated-copy', severity: 'warning', selector: sel,
+          details: 'Missing measurement or range endpoint in "' + gap[0] + '" in ' + sel,
+          rect: rectOf(r), measured: { matched: gap[0] },
+        }, 'copy-gap|' + sel + '|' + gap[0]);
+      }
+      if (!error || !el.closest('form, [role="alert"], [aria-live="assertive"], [class*="error" i], [id*="error" i], .invalid-feedback, .alert-danger')) continue;
+      const language = el.closest('[lang]');
+      const lang = language && language.getAttribute('lang').trim();
+      // Explicit language wins (including English islands on a Vietnamese storefront).
+      // Only sample rendered copy on an otherwise plausible error with no language tag.
+      if (!lang && inferredVietnamese === undefined) inferredVietnamese = /[ăđơưạ-ỹ]/i.test((document.body || scope).innerText || '');
+      if (lang ? !/^vi(?:[-_]|$)/i.test(lang) : !inferredVietnamese) continue;
+      push({
+        ruleId: 'untranslated-form-error', severity: 'warning', selector: sel,
+        details: 'English validation message "' + error[0] + '" in Vietnamese form ' + sel,
+        rect: rectOf(r), measured: { matched: error[0], language: lang || 'vi' },
+      }, 'form-error|' + sel + '|' + error[0]);
+    }
+  }
+
   // ---- contrast ----
   const seenText = new Set();
   const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT, {
@@ -628,6 +670,7 @@ export class VisualQualityScanner {
     // A transparent fill is gradient/image text (background-clip: text): the glyphs show the
     // background, which a flat-colour ratio cannot grade.
     if (fg.a < 0.05 || (op < 1 && fading(el))) { stats.contrastIndeterminate++; continue; }
+    checkVisibleCopy(el, textNode, r);
     let effFg;
     let backdrop;
     let cr;
@@ -1416,6 +1459,14 @@ export class VisualQualityScanner {
   markMeasured('squeezed-text');
   const squeezeCanvas = document.createElement('canvas');
   const squeezeCtx = (squeezeCanvas.getContext && squeezeCanvas.getContext('2d')) || null;
+  function labelWidth(text, cs) {
+    const font = [cs.fontStyle, cs.fontVariant, cs.fontWeight, cs.fontSize + '/' + cs.lineHeight, cs.fontFamily].join(' ');
+    try {
+      squeezeCtx.font = font;
+      const spacing = Math.max(0, parseFloat(cs.letterSpacing) || 0);
+      return squeezeCtx.measureText(text).width + spacing * text.length;
+    } catch (e) { return 0; }
+  }
   if (squeezeCtx) {
     const SQ_SKIP_SELECTOR = 'script, style, noscript, template, svg, pre, code, kbd, samp, textarea, input, select, option, button, [role="button"], [role="tab"], a[class*="btn"], a[class*="button"], a[class*="tab"]';
     const sqRange = document.createRange();
@@ -1453,14 +1504,7 @@ export class VisualQualityScanner {
       }
       if (lines < 2) continue;
       // Natural width: the advance width of the same text on one line, in the element's own font.
-      const font = [cs.fontStyle, cs.fontVariant, cs.fontWeight, cs.fontSize + '/' + cs.lineHeight, cs.fontFamily].join(' ');
-      let natural = 0;
-      try {
-        squeezeCtx.font = font;
-        natural = squeezeCtx.measureText(text).width;
-      } catch (e) { continue; }
-      const spacing = parseFloat(cs.letterSpacing);
-      if (spacing > 0) natural += spacing * text.length;
+      const natural = labelWidth(text, cs);
       if (!(natural > 0) || natural > L.squeezedMaxNaturalPx) continue;
       const contentWidth = r.width - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0) - (parseFloat(cs.borderLeftWidth) || 0) - (parseFloat(cs.borderRightWidth) || 0);
       if (contentWidth >= natural - 2) continue;
@@ -1473,6 +1517,50 @@ export class VisualQualityScanner {
         rect: rectOf(r),
         measured: { lines: lines, widthPx: Math.round(contentWidth), naturalWidthPx: Math.round(natural) },
       }, 'squeeze|' + sel + '|' + Math.round(contentWidth));
+    }
+  }
+
+  // Only the selected label is painted. A listbox or a select with its native
+  // appearance removed has no arrow unless a small, end-aligned icon replaces it.
+  markMeasured('select-arrow-collision');
+  function selectArrowInset(cs, rtl) {
+    if ((cs.appearance || cs.webkitAppearance) !== 'none') return L.nativeSelectArrowPx;
+    if (!cs.backgroundImage.startsWith('url(') || cs.backgroundRepeat !== 'no-repeat') return 0;
+    const size = /^([\\d.]+)px(?:\\s|$)/.exec(cs.backgroundSize);
+    if (!size || !(Number(size[1]) > 0 && Number(size[1]) <= L.iconMaxPx)) return 0;
+    const end = rtl ? /^([\\d.]+)px$|^0%$/ : /^calc\\(100% - ([\\d.]+)px\\)$|^100%$/;
+    const pos = end.exec(cs.backgroundPositionX);
+    return pos ? Number(size[1]) + Number(pos[1] || 0) : 0;
+  }
+  if (squeezeCtx) {
+    const selects = scope.tagName === 'SELECT' ? [scope] : scope.querySelectorAll('select');
+    for (let i = 0; i < selects.length; i++) {
+      if (i >= L.maxControls) { truncatedReasons.push('select-arrow-collision scan capped at ' + L.maxControls + ' controls'); break; }
+      const el = selects[i];
+      if (el.multiple || el.size > 1 || el.selectedIndex < 0 || el.matches(':disabled, [aria-disabled="true"]')) continue;
+      if (isPreviewChrome(el) || hiddenFromAt(el)) continue;
+      const r = el.getBoundingClientRect();
+      if (!rendered(el, r) || visuallyHidden(el, r) || offCanvas(r) || ancestorOpacity(el) < 0.05) continue;
+      const cs = csOf(el);
+      if (cs.textOverflow === 'ellipsis' || cs.writingMode !== 'horizontal-tb' || parseFloat(cs.textIndent) < 0) continue;
+      const rtl = cs.direction === 'rtl';
+      const arrow = selectArrowInset(cs, rtl);
+      const endPadding = parseFloat(rtl ? cs.paddingLeft : cs.paddingRight) || 0;
+      if (endPadding >= arrow) continue;
+      const startPadding = parseFloat(rtl ? cs.paddingRight : cs.paddingLeft) || 0;
+      const available = el.clientWidth - startPadding - (parseFloat(cs.textIndent) || 0) - arrow;
+      let label = el.options[el.selectedIndex].label.trim();
+      if (cs.textTransform === 'uppercase') label = label.toUpperCase();
+      if (cs.textTransform === 'lowercase') label = label.toLowerCase();
+      const natural = labelWidth(label, cs);
+      if (!(natural > 0) || natural <= available + L.selectArrowTolerancePx) continue;
+      const sel = selectorOf(el);
+      push({
+        ruleId: 'select-arrow-collision', severity: 'warning', selector: sel,
+        details: 'Selected label in ' + sel + ' needs ' + Math.round(natural) + 'px but only ' + Math.round(available) + 'px remain before the arrow',
+        rect: rectOf(r),
+        measured: { textWidthPx: Math.round(natural), availablePx: Math.round(available), arrowInsetPx: arrow, paddingEndPx: endPadding },
+      }, 'select-arrow|' + sel + '|' + Math.round(natural) + '|' + Math.round(available));
     }
   }
 

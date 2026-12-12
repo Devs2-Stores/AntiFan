@@ -1976,7 +1976,10 @@ export function buildIsolatedExecutorScript(request: IsolatedExecutorRequest): s
               elAtPoint.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: req.x, clientY: req.y, view: window }));
             }
           }
+          if (!elAtPoint) return { ok: false, error: 'No target at click coordinates', code: 'MISSING_TARGET' };
           return { ok: true, executed: true, executionTier: 'isolated_synthetic' };
+        } else {
+          return { ok: false, error: 'Click requires an element or coordinates', code: 'MISSING_TARGET' };
         }
       } else if (req.action === 'type') {
         if (!targetElement) {
@@ -2513,6 +2516,9 @@ export function buildIsolatedCollectorScript(nonce: string, expectedUrl: string,
       const expectedDocUrl = ${expectedUrlJson};
       const targetRootSelector = ${rootSelectorJson};
       const isViewportOnly = ${isVpOnly ? 'true' : 'false'};
+      if (window.innerWidth === 0 || window.innerHeight === 0) {
+        return { ok: false, error: 'Snapshot requires a non-zero layout viewport' };
+      }
       const vpHeight = window.innerHeight || 900;
 
       if (window.location.href !== expectedDocUrl) {
@@ -2773,10 +2779,12 @@ export function buildIsolatedCollectorScript(nonce: string, expectedUrl: string,
         finalDescriptors = finalDescriptors.slice(0, Math.floor(finalDescriptors.length * 0.8));
         payloadJson = JSON.stringify(finalDescriptors);
       }
+          opaqueFrames,
       return {
         ok: true,
         nonce: expectedNonce,
         documentUrl: window.location.href,
+        opaqueFrames,
         descriptors: finalDescriptors
       };
     } catch (err) {

@@ -108,6 +108,27 @@ describe('tab preload DOM mutation report', () => {
     assert.strictEqual(mutationReports(), 0);
   });
 
+  it('does not invalidate a hidden capture for its guard, but flushes real changes before the first visible sample', async () => {
+    const doc = dom.window.document;
+    let visibility = 'hidden';
+    Object.defineProperty(doc, 'visibilityState', { configurable: true, get: () => visibility });
+    const guard = doc.createElement('style');
+    guard.id = '__antifan_screenshot_guard__';
+    for (const changed of [false, true]) {
+      visibility = 'hidden';
+      doc.head.appendChild(guard);
+      if (changed) doc.body.appendChild(doc.createElement('section'));
+      guard.remove();
+      await drain();
+      assert.equal(mutationReports(), 0);
+      visibility = 'visible';
+      doc.dispatchEvent(new dom.window.Event('visibilitychange'));
+      assert.equal(mutationReports(), changed ? 1 : 0);
+    }
+    await drain();
+    assert.equal(mutationReports(), 1);
+  });
+
   it('does not report class changes on the AntiFan agent overlay', async () => {
     const doc = dom.window.document;
     const overlay = doc.createElement('div');

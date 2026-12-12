@@ -1082,8 +1082,14 @@ describe('Phase 5: Playwright Parity Kernel & Gap Telemetry Verification', () =>
     });
   });
 
-  it('15. Cold-registry agentFind triggers snapshot capture without deadlocking on targetOperation queue', async () => {
-    const { host, target, registry } = createParityHarness();
+  it('15. Cold-registry agentFind triggers snapshot capture without deadlocking on targetOperation queue', async (t) => {
+    const { host, target, registry, mockWc } = createParityHarness();
+    const { JSDOM } = require('jsdom');
+    const dom = new JSDOM('<button>fake</button>', { url: mockWc.getURL(), runScripts: 'outside-only', pretendToBeVisual: true });
+    t.after(() => dom.window.close());
+    dom.window.Element.prototype.getBoundingClientRect = () => new dom.window.DOMRect(10, 10, 100, 30);
+    mockWc.mainFrame.executeJavaScriptInIsolatedWorld = async (_world: number, scripts: Array<{ code: string }>) =>
+      dom.window.eval(scripts[0]!.code);
 
     // Ensure registry has NO existing snapshot for target
     assert.strictEqual(registry.getStats().totalDescriptors, 0, 'Registry must start cold with 0 descriptors');
@@ -1103,7 +1109,7 @@ describe('Phase 5: Playwright Parity Kernel & Gap Telemetry Verification', () =>
     ])) as any;
 
     assert.ok(findRes, 'Cold agentFind must resolve without deadlocking or timing out');
-    assert.strictEqual(typeof findRes.count, 'number');
+    assert.strictEqual(findRes.count, 1, 'the collected button is searchable');
   });
 
   it('16. keyboard-normalizer parses compound key combinations ("Control+a", "Shift+Tab", "Escape", "+")', () => {

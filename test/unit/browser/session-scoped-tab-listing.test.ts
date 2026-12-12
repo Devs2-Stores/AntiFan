@@ -37,6 +37,42 @@ function makeHost(options: {
 }
 
 describe('Tab listing for an attached agent session', () => {
+  it('projects the live document state and project label without widening scope', () => {
+    const tab = { ...AGENT_TAB, projectId: 'project-id', readyState: 'interactive' };
+    const host = makeHost({ strip: [tab, ...USER_STRIP], owned: [tab.id] });
+    host.getProjectName = id => id === tab.projectId ? 'Shop' : undefined;
+    const port = new BrowserControlPort(host);
+    const target: BrowserTarget = { tabId: tab.id, projectId: tab.projectId, workspaceId: 'ws', runtimeId: 'rt', browserEpoch: 1, documentGeneration: 1 };
+    assert.deepEqual(port.listTabs({ target, fields: ['readyState', 'projectName'] }),
+      [{ id: tab.id, readyState: 'interactive', projectName: 'Shop' }]);
+  });
+
+  it('answers session-only rows from owned records even if the window strip is unavailable', () => {
+    const host = makeHost({ strip: [], owned: [AGENT_TAB.id], sessionRecords: [AGENT_TAB] });
+    host.getTabList = () => { throw new Error('no window'); };
+    host.getProjectStorefrontOrigin = () => { throw new Error('no capsule'); };
+    const target = { ...AGENT_TAB, tabId: AGENT_TAB.id, projectId: 'p', workspaceId: 'w', runtimeId: 'r', browserEpoch: 1, documentGeneration: 1 };
+    assert.deepEqual(new BrowserControlPort(host).listTabs({ target, scope: 'session', fields: ['url'] }),
+      [{ id: AGENT_TAB.id, url: AGENT_TAB.url }]);
+  });
+
+  it('warns only on a shared, live cookie partition held by a different worker on the same site', () => {
+    const current = { ...AGENT_TAB, url: 'https://studio.youtube.com/', partition: 'persist:shared' };
+    const peer = { ...USER_STRIP[0], url: 'https://www.youtube.com/', partition: current.partition, hibernated: false };
+    const port = new BrowserControlPort(makeHost({ strip: [current, peer], owned: [current.id] }));
+    const otherWorker = (id: string) => id === peer.id;
+    assert.equal(port.sharedProfileDomain(current.id, otherWorker), 'youtube.com');
+    assert.equal(port.sharedProfileDomain(current.id, () => false), undefined);
+    peer.hibernated = true;
+    assert.equal(port.sharedProfileDomain(current.id, otherWorker), undefined);
+    peer.hibernated = false;
+    peer.partition = 'persist:other';
+    assert.equal(port.sharedProfileDomain(current.id, otherWorker), undefined);
+    peer.partition = current.partition;
+    peer.url = 'https://youtube.com.example.org/';
+    assert.equal(port.sharedProfileDomain(current.id, otherWorker), undefined);
+  });
+
   it('lists the agent tab the session owns instead of an unexplained empty list', () => {
     const port = new BrowserControlPort(makeHost({
       strip: [USER_STRIP[0]],

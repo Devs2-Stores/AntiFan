@@ -53,7 +53,8 @@ function world(windowOwner: 'unassigned' | 'project:project-sky') {
   window.tabs.set('tab-anchor', 'capsule-united');
   const authority = new TabAmbientAuthority({
     directory,
-    capsules: () => [{ id: 'capsule-united', projectId: 'project-united', workspaceId: 'workspace-united' }],
+    lookupAffiliation: capsuleId => capsuleId === 'capsule-united'
+      ? { capsuleId, projectId: 'project-united', workspaceId: 'workspace-united' } : undefined,
   });
   const host = {
     hasTab: (tabId?: string | null) => Boolean(tabId && directory.hostForTab(tabId)),

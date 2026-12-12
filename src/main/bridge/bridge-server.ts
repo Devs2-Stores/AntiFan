@@ -2040,6 +2040,7 @@ export class BridgeServer {
                 errorCode: wouldDeny ? wouldDenyCode : null,
               });
 
+              this.recordBridgeRecovery();
               res.writeHead(200, responseHeaders);
               res.end(JSON.stringify({
                 success: true,
@@ -3103,6 +3104,13 @@ export class BridgeServer {
     emitBridgeHealthChanged();
   }
 
+  private recordBridgeRecovery(): void {
+    if (!this.lastFailure || this.isDisposed) return;
+    this.lastFailure = null;
+    void this.persistBridgeInfo();
+    emitBridgeHealthChanged();
+  }
+
   /** Fixed phrases per availability code — never the client's own text. */
   private recordPairingRefusal(reasonCode: string): void {
     this.recordBridgeFailure('PAIRING_REFUSED', pairingRefusalMessage(reasonCode));
@@ -3541,6 +3549,7 @@ export class BridgeServer {
             };
             const dispatchResult = await this.capabilityTransport.dispatchIntent(intent);
             if (dispatchResult.ok) {
+              this.recordBridgeRecovery();
               respond(true, {
                 data: dispatchResult.data,
                 requestId: dispatchResult.requestId,

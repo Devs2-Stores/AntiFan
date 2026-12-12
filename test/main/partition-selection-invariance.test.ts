@@ -204,16 +204,17 @@ function makeAuthorityPort(args: {
   activeCapsuleId: () => string;
 }): { port: PortModule.BrowserControlPort; allocations: string[]; authority: TabAmbientAuthority } {
   const allocations: string[] = [];
-  // Capsule rows the affiliation measurement consults — the capsule ledger's role
-  // in production (index.ts's `capsules` accessor into the WorkspaceCapsuleManager).
-  const capsules = () => {
-    const rows = new Map<string, Affiliation>();
-    for (const window of args.windows) {
-      for (const aff of window.affiliations.values()) rows.set(aff.capsuleId, aff);
-    }
-    return [...rows.values()].map((aff) => ({ id: aff.capsuleId, projectId: aff.projectId, workspaceId: aff.workspaceId }));
-  };
-  const authority = new TabAmbientAuthority({ directory: args.directory, capsules });
+  const authority = new TabAmbientAuthority({
+    directory: args.directory,
+    lookupAffiliation: id => {
+      for (const window of args.windows) {
+        for (const affiliation of window.affiliations.values()) {
+          if (affiliation.capsuleId === id) return affiliation;
+        }
+      }
+      return undefined;
+    },
+  });
   const host = {
     hasTab: (tabId?: string | null) => Boolean(tabId && args.directory.hostForTab(tabId) !== undefined),
     getTabList: () => args.windows.flatMap((window) => window.host.getTabList()),

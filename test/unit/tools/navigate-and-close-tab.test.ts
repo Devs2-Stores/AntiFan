@@ -13,6 +13,42 @@ const target: BrowserTarget = {
 };
 
 describe('BrowserControlPort.navigate url and timeout contract', () => {
+  it('waits on the newly committed document for the SPA root, then for DOM quiet', async () => {
+    const events: string[] = [];
+    const port = new BrowserControlPort({
+      hasTab: () => true,
+      createTab: () => 'child',
+      getTabList: () => [{ id: 'child', url: 'https://example.org/' }],
+      navigateAndWait: async (tab: string, _url: string, opts: { waitUntil: string }) => {
+        events.push(tab + ':' + opts.waitUntil);
+        return true;
+      },
+      wait: async (params: { tabId: string; condition: string; selector?: string }) => {
+        events.push(params.tabId + ':' + (params.selector ?? params.condition));
+        return { satisfied: true, condition: params.condition, durationMs: 1 };
+      },
+    } as unknown as BrowserHostPort);
+    const opts = { waitUntil: 'dom-stable' as const, waitForSelector: '#app' };
+    const opened = await port.openTabAndWait({ url: 'https://example.org/' }, undefined, opts);
+    assert.equal(opened.navigated, true);
+    assert.deepEqual(events, ['child:domcontentloaded', 'child:#app', 'child:dom-stable']);
+    const result = await port.navigate(target, 'https://example.org/', undefined, opts);
+    assert.equal(result.navigated, true);
+    assert.deepEqual(events.slice(3), ['tab-1:domcontentloaded', 'tab-1:#app', 'tab-1:dom-stable']);
+  });
+
+  it('does not leave an unowned tab behind when a selector wait fails', async () => {
+    const closed: string[] = [];
+    const port = new BrowserControlPort({
+      createTab: () => 'child', getTabList: () => [], hasTab: () => true,
+      closeTab: (id: string) => closed.push(id), navigateAndWait: async () => true,
+      wait: async () => ({ satisfied: false, condition: 'selector', durationMs: 20 }),
+    } as unknown as BrowserHostPort);
+    await assert.rejects(port.openTabAndWait({ url: 'https://example.org/' }, undefined, { waitForSelector: '#missing' }),
+      (err: unknown) => err instanceof CapabilityError && err.code === 'LEASE_EXPIRED');
+    assert.deepEqual(closed, ['child']);
+  });
+
   function makePort(): { port: BrowserControlPort; calls: Array<{ tabId: string; url: string; timeoutMs: number | undefined }> } {
     const calls: Array<{ tabId: string; url: string; timeoutMs: number | undefined }> = [];
     const host = {

@@ -27,7 +27,7 @@ export interface BaselineFile {
  * added since, so what they find is the theme as it already was, not a regression: the first
  * evaluation under the newer set absorbs those findings as legacy debt.
  */
-export const SETTINGS_RULESET_VERSION = 2;
+export const SETTINGS_RULESET_VERSION = 3;
 
 /** Rules each rule-set version added; version 1 is the original set. */
 const RULES_ADDED_IN_VERSION: Record<number, ReadonlySet<string>> = {
@@ -50,6 +50,7 @@ const RULES_ADDED_IN_VERSION: Record<number, ReadonlySet<string>> = {
     'setting-id-unguarded',
     'duplicate-setting-id',
   ]),
+  3: new Set(['placeholder-demo-data', 'editor-attribute', 'unbound-setting', 'css-leak']),
 };
 
 export interface LoadBaselineOptions {

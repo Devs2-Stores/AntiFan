@@ -93,8 +93,8 @@ function matchSettingReadIds(text) {
   for (const match of text.matchAll(SETTINGS_BRACKET_READ_PATTERN)) ids.push(match[2]);
   return ids;
 }
-const SETTING_ID_ATTR_PATTERN = /\bsetting-id\s*=\s*(['"])([A-Za-z0-9_-]+)\1/g;
-const SETTING_ID_DYN_ATTR_PATTERN = /\bsetting-id\s*=\s*(['"])\{\{[-~]?\s*([A-Za-z_][A-Za-z0-9_]*)\s*[-~]?\}\}\1/g;
+const SETTING_ID_ATTR_PATTERN = /\ssetting-id\s*=\s*(['"])([A-Za-z0-9_-]+)\1/gi;
+const SETTING_ID_DYN_ATTR_PATTERN = /\ssetting-id\s*=\s*(['"])\{\{[-~]?\s*([A-Za-z_][A-Za-z0-9_]*)\s*[-~]?\}\}\1/gi;
 
 function resolveDynamicTemplatesInFile(text) {
   const varTemplates = new Map();
@@ -1031,8 +1031,24 @@ export function checkSettingsData(themeDir) {
   if (declared.size === 0) return result;
 
   const current = named;
+  let coveredBySchemaAudit;
   for (const key of Object.keys(current).sort(compareStrings)) {
-    if (declared.has(key)) continue;
+    if (declared.has(key)) {
+      // The F1genz pass already covers every schema default, current value and
+      // preset. Elsewhere warn only on declared values in the active preset.
+      const demo = demoContact(current[key]);
+      if (demo) {
+        coveredBySchemaAudit ??= readWorkspaceBranch(themeDir) === 'f1genz' && settingsSchemaIsLive(themeDir);
+        if (!coveredBySchemaAudit) {
+          const message = `Active setting '${key}' contains demo contact "${demo}"`;
+          result.warnings.push({
+            rule: 'placeholder-demo-data', id: key, file: SETTINGS_DATA_RELATIVE_PATH,
+            line: lineOfIndex(source, source.indexOf(JSON.stringify(key))), message, detail: message,
+          });
+        }
+      }
+      continue;
+    }
     const id = key.startsWith(SETTINGS_DATA_KEY_PREFIX) ? key.slice(SETTINGS_DATA_KEY_PREFIX.length) : '';
     if (!id || !declared.has(id)) {
       result.orphans.push(key);
@@ -1064,9 +1080,59 @@ const F1GENZ_OTHER_HTTPS_RE = /^https:\/\/[a-z0-9.-]+\/.+/i;
 const F1GENZ_THEME_SCOPED_URL_RE = /\/themes\/[^/]+\/[^/]+\//i;
 const F1GENZ_SOCIAL_ID_RE = /(facebook|instagram|tiktok|youtube|zalo|shopee|lazada)/i;
 const F1GENZ_TECHNICAL_LITERAL_RE = /^\s*-?\d+(\.\d+)?(px|rem|em|%|vh|vw|s|ms|deg|fr)?\s*$|^#[0-9a-f]{3,8}$|^(true|false)$/i;
+const DEMO_CONTACT = /(?<![\p{L}\p{N}_])(?:1900[\s.-]?0000(?![\p{L}\p{N}_]|[\s.-]+\d)|đường\s+mẫu(?=\s*(?:$|[,.;:–—<])))/iu;
+const EDITOR_CONTROL = /^(?:(?:html\s+)?body(?:\.[\w-]+)*\s+)?(?:(?:input|textarea|select|label)(?:\[type\s*=[^\]]+\])?(?::(?:focus|focus-visible|hover|active|disabled))?(?:::placeholder)?|::placeholder)$/i;
+
+function demoContact(value) {
+  return typeof value === 'string' ? DEMO_CONTACT.exec(value.normalize('NFC'))?.[0] : undefined;
+}
+
+function escapePointer(segment) {
+  return String(segment).replace(/~/g, '~0').replace(/\//g, '~1');
+}
 
 function maskRangesPreserveNewlines(str, regex) {
   return str.replace(regex, (m) => m.replace(/[^\r\n]/g, ' '));
+}
+
+// Quick Editor injects fields into the storefront. Match complete selectors, not
+// substrings: a component, a form or a class on the field itself isolates it.
+function checkQuickEditorCss(css, file, fail, lineOffset = 0) {
+  const clean = maskRangesPreserveNewlines(css, /\/\*[\s\S]*?\*\/|\{\{[\s\S]*?\}\}|\{%[\s\S]*?%\}/g)
+    .replace(/"[^"]*"|'[^']*'/g, (value) => value.replace(/[{},;]/g, ' '));
+  let boundary = 0;
+  let scopedDepth = 0;
+  for (const token of clean.matchAll(/[{};]/g)) {
+    const start = boundary;
+    boundary = token.index + 1;
+    if (token[0] === ';') continue;
+    if (token[0] === '}') {
+      if (scopedDepth) scopedDepth--;
+      continue;
+    }
+    // Conditionals do not isolate controls, but nested CSS/SCSS under a
+    // component still belongs to that component.
+    if (scopedDepth) { scopedDepth++; continue; }
+    const prelude = clean.slice(start, token.index);
+    if (/^\s*@(media|layer|supports|container)\b/i.test(prelude)) continue;
+    scopedDepth = 1;
+    if (!/(?:input|textarea|select|label|placeholder)/i.test(prelude)) continue;
+    // Do not split a comma inside :is(), :not(), etc. into a false global selector.
+    const selectors = prelude.replace(/\([^()]*\)/g, (group) => group.replace(/,/g, ' '));
+    for (const part of selectors.matchAll(/[^,]+/g)) {
+      const selector = part[0].trim().replace(/\s+/g, ' ');
+      if (!EDITOR_CONTROL.test(selector)) continue;
+      // Generic resets such as "input, textarea { font: inherit }" aren't theme skins.
+      if (!/\bbody\./i.test(selector)) {
+        const declarations = clean.slice(boundary, clean.indexOf('}', boundary));
+        if (!/(?:^|;)\s*(?:color|background(?:-color)?|border-color)\s*:(?!\s*(?:inherit|initial|unset|revert|transparent)\b)/i.test(declarations)) continue;
+      }
+      const line = lineOffset + lineOfIndex(clean, start + part.index + part[0].search(/\S/));
+      fail('css-leak', `${file}:${line} selector '${selector}' also styles Haravan Quick Editor controls; scope it to the storefront form or component`, {
+        file, line, id: selector,
+      });
+    }
+  }
 }
 
 function isBareSocialDomainUrl(rawVal) {
@@ -1198,7 +1264,7 @@ export function checkF1genzSettingsSchema(themeDir, options = {}) {
       : out.file === 'config/settings_data.json' ? pointerIndex.data
         : null;
     if (located) {
-      const pointer = k !== undefined && k !== null ? located.get(String(k)) : undefined;
+      const pointer = meta.pointer ?? (k !== undefined && k !== null ? located.get(String(k)) : undefined);
       if (pointer) out.pointer = pointer;
     } else if (typeof meta.line === 'number' && meta.line > 0) {
       out.line = meta.line;
@@ -1210,7 +1276,16 @@ export function checkF1genzSettingsSchema(themeDir, options = {}) {
     return out;
   };
   const fail = (rule, message, meta) => errors.push(normalizeFinding(rule, message, meta));
-  const warn = (rule, message, meta) => warnings.push(normalizeFinding(rule, message, meta));
+  const warn = (rule, message, meta) => warnings.push({ ...normalizeFinding(rule, message, meta), detail: message });
+  const checkDemoContact = (setting, value, scope, meta) => {
+    if (setting.type !== 'text' && setting.type !== 'textarea') return;
+    const demo = demoContact(value);
+    if (!demo) return;
+    if (pointerIndex.data && scope.startsWith('presets.')) {
+      meta.pointer = `/presets/${escapePointer(scope.slice('presets.'.length))}/${escapePointer(setting.id)}`;
+    }
+    warn('placeholder-demo-data', `${scope} for '${setting.id}' contains demo contact "${demo}"`, meta);
+  };
 
   const schemaPath = path.join(themeDir, 'config', 'settings_schema.json');
   const rawSchemaText = readFileIfPresent(schemaPath);
@@ -1342,6 +1417,7 @@ export function checkF1genzSettingsSchema(themeDir, options = {}) {
       checkResidue(setting.info, 'info', { file: 'config/settings_schema.json', line: settingLine, id: setting.id });
       if (typeof setting.default === 'string') {
         checkResidue(setting.default, 'default', { file: 'config/settings_schema.json', line: settingLine, id: setting.id });
+        checkDemoContact(setting, setting.default, 'Schema default', { file: SETTINGS_SCHEMA_RELATIVE_PATH, line: settingLine, id: setting.id });
       }
       if ((setting.type === 'select' || setting.type === 'radio') && Array.isArray(setting.options)) {
         const validValues = new Set();
@@ -1377,7 +1453,6 @@ export function checkF1genzSettingsSchema(themeDir, options = {}) {
   const settingsData = parsedData.ok && isPlainObject(parsedData.value) ? parsedData.value : null;
   if (settingsData && !/\n/.test(rawDataText.trimEnd())) {
     const dataPointers = new Map();
-    const escapePointer = (segment) => String(segment).replace(/~/g, '~0').replace(/\//g, '~1');
     const scopes = [];
     if (isPlainObject(settingsData.current)) scopes.push(['/current', settingsData.current]);
     if (isPlainObject(settingsData.presets)) {
@@ -1435,6 +1510,7 @@ export function checkF1genzSettingsSchema(themeDir, options = {}) {
         }
         continue;
       }
+      checkDemoContact(setting, val, scopeName, { file: SETTINGS_DATA_RELATIVE_PATH, line: dataLine, id: k });
       if ((setting.type === 'select' || setting.type === 'radio') && Array.isArray(setting.options)) {
         if (val !== undefined && val !== null) {
           const validValues = new Set(
@@ -1554,27 +1630,28 @@ export function checkF1genzSettingsSchema(themeDir, options = {}) {
   }
 
   const liquidFolders = ['layout', 'snippets', 'templates', 'assets', 'sections'];
-  const liquidFiles = liquidFolders
-    .flatMap((folder) => listSourceFiles(path.join(themeDir, folder), new Set(['.liquid'])))
-    .map((file) => ({
-      file,
-      relFile: toPosixRelative(themeDir, file),
-      text: readFileIfPresent(file) ?? '',
-    }));
+  const sources = liquidFolders.flatMap((folder) =>
+    listSourceFiles(path.join(themeDir, folder), new Set(folder === 'assets' ? ['.liquid', '.css', '.scss'] : ['.liquid'])),
+  );
 
   const referencedIds = new Set();
   const dynamicReferencedIds = new Set();
   const annotatedFilesById = new Map();
+  const visibleOutputs = new Map();
 
-  for (const { relFile, text } of liquidFiles) {
+  for (const file of sources) {
+    const relFile = toPosixRelative(themeDir, file);
+    const text = readFileIfPresent(file) ?? '';
     const isStorefrontLiquid = /^(layout|templates|sections|snippets)\//.test(relFile);
     let cleanText = maskRangesPreserveNewlines(text, /\{%[-~]?\s*comment\s*[-~]?%\}[\s\S]*?\{%[-~]?\s*endcomment\s*[-~]?%\}/g);
     cleanText = maskRangesPreserveNewlines(cleanText, /\{%[-~]?\s*raw\s*[-~]?%\}[\s\S]*?\{%[-~]?\s*endraw\s*[-~]?%\}/g);
+    if (/\.s?css(?:\.liquid)?$/i.test(relFile)) {
+      checkQuickEditorCss(cleanText, relFile, fail);
+      if (!/\.liquid$/i.test(relFile)) continue;
+    }
     // Whole tag bodies, not lines: an output or {% liquid %} block may span several lines.
     for (const tag of cleanText.matchAll(/\{\{[\s\S]*?\}\}|\{%[\s\S]*?%\}/g)) {
-      for (const match of tag[0].matchAll(/settings\.([A-Za-z0-9_]+)|settings\[\s*['"]([A-Za-z0-9_-]+)['"]\s*\]/g)) {
-        referencedIds.add(match[1] || match[2]);
-      }
+      for (const id of matchSettingReadIds(tag[0])) referencedIds.add(id);
     }
     const varTemplates = resolveDynamicTemplatesInFile(cleanText);
     for (const m of cleanText.matchAll(/settings\[\s*([A-Za-z0-9_]+)\s*\]/g)) {
@@ -1593,6 +1670,7 @@ export function checkF1genzSettingsSchema(themeDir, options = {}) {
     }
 
     cleanText = maskRangesPreserveNewlines(cleanText, /<!--[\s\S]*?-->/g);
+    if (!isStorefrontLiquid) continue;
     const settingsVars = new Map();
     for (const m of cleanText.matchAll(/\{%[-~]?\s*assign\s+([A-Za-z0-9_]+)\s*=\s*settings(?:\.([A-Za-z0-9_]+)|\[\s*(?:['"]([A-Za-z0-9_-]+)['"]|([A-Za-z0-9_]+))\s*\])\s*(?:\|[\s\S]*?)?[-~]?%\}/g)) {
       settingsVars.set(m[1], m[2] || m[3] || m[4]);
@@ -1601,7 +1679,7 @@ export function checkF1genzSettingsSchema(themeDir, options = {}) {
       settingsVars.set(m[1], m[2] || m[3] || m[4]);
     }
 
-    if (isStorefrontLiquid) {
+    if (/default|linklists|collections|blogs|pages/.test(cleanText)) {
       for (const tagMatch of cleanText.matchAll(/(\{\{[-~]?([\s\S]*?)[-~]?}}|\{%[-~]?([\s\S]*?)[-~]?%\})/g)) {
         const inner = tagMatch[2] !== undefined ? tagMatch[2] : tagMatch[3];
         const tagOffset = tagMatch.index;
@@ -1697,7 +1775,7 @@ export function checkF1genzSettingsSchema(themeDir, options = {}) {
           for (const b of top.branches) {
             if (b.cond) guardRanges.push({ kw: b.type, cond: b.cond, start: b.bodyStart, end: b.bodyEnd });
           }
-          if (isStorefrontLiquid) {
+          if (top.branches.length > 1) {
             const elseBranch = top.branches.find((b) => b.type === 'else');
             if (elseBranch) {
               let matchedSetting = null;
@@ -1751,14 +1829,49 @@ export function checkF1genzSettingsSchema(themeDir, options = {}) {
       }
     }
 
-    for (const tagMatch of cleanText.matchAll(/<[^>]+>/gs)) {
+    // Read merchant output in text position or an image source, never an href,
+    // data/ARIA attribute, condition, capture body or script. An assignment by
+    // itself is not evidence that the merchant can click the value.
+    const recordOutput = (output, index, image) => {
+      const read = /^\{\{[-~]?\s*(?:settings(?:\.([\w-]+?)|\[\s*['"]([\w-]+)['"]\s*\])|(\w+))\s*(?=\||[-~]?\}\})/.exec(output);
+      if (!read) return;
+      const id = read[1] || read[2] || settingsVars.get(read[3]);
+      const type = settingMap.get(id)?.type;
+      if (image ? type !== 'image_picker' : type !== 'text' && type !== 'textarea') return;
+      if (!visibleOutputs.has(id)) visibleOutputs.set(id, { file: relFile, line: lineOfIndex(cleanText, index), id });
+    };
+    let markup = maskRangesPreserveNewlines(cleanText, /<(script|template|noscript|code|pre|textarea)\b[^>]*>[\s\S]*?<\/\1\s*>|\{%[-~]?\s*capture\b[\s\S]*?\{%[-~]?\s*endcapture\s*[-~]?%\}/gi);
+    for (const style of markup.matchAll(/(<style\b[^>]*>)([\s\S]*?)<\/style\s*>/gi)) {
+      checkQuickEditorCss(style[2], relFile, fail, lineOfIndex(markup, style.index + style[1].length) - 1);
+    }
+    markup = maskRangesPreserveNewlines(markup, /<(head|style|title|svg)\b[^>]*>[\s\S]*?<\/\1\s*>|\{%[\s\S]*?%\}/gi);
+    for (const tagMatch of markup.matchAll(/<([a-z][\w:-]*)\b(?:[^<>"']|"[^"]*"|'[^']*')*>|\{\{[\s\S]*?\}\}/gi)) {
       const tag = tagMatch[0];
-      const idMatch = tag.match(/setting-id="([^"]+)"/);
-      const typeMatch = tag.match(/setting-type="([^"]+)"/);
-      if (!idMatch || !typeMatch) continue;
-      const rawId = idMatch[1];
-      const editorType = typeMatch[1];
+      if (!tagMatch[1]) {
+        recordOutput(tag, tagMatch.index, false);
+        continue;
+      }
+      const isImage = /^(img|source)$/i.test(tagMatch[1]);
+      if (!isImage && !/\ssetting-(?:id|type)\s*=/i.test(tag)) continue;
+      let rawId;
+      let editorType;
+      for (const attr of tag.matchAll(/\s+([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g)) {
+        const name = attr[1].toLowerCase();
+        const value = (attr[2] ?? attr[3] ?? attr[4]).trim();
+        if (name === 'setting-id') rawId = value;
+        if (name === 'setting-type') editorType = value;
+        if (isImage && /^(?:data-)?src(?:set)?$/.test(name)) {
+          for (const output of value.matchAll(/\{\{[\s\S]*?\}\}/g)) recordOutput(output[0], tagMatch.index + attr.index, true);
+        }
+      }
+      if (rawId === undefined && editorType === undefined) continue;
       const tagLine = lineOfIndex(cleanText, tagMatch.index);
+      if (!rawId || !editorType) {
+        fail('editor-attribute', `${relFile}:${tagLine} Quick Editor requires both setting-id and setting-type`, {
+          file: relFile, line: tagLine, id: rawId,
+        });
+        continue;
+      }
       let token = rawId;
       const isDynamicAttr = rawId.includes('{{') || rawId.includes('{%');
       if (isDynamicAttr) {
@@ -1770,7 +1883,7 @@ export function checkF1genzSettingsSchema(themeDir, options = {}) {
         }
         annotatedFilesById.get(rawId).files.add(relFile);
       }
-      if (isStorefrontLiquid && ['text', 'textarea', 'image'].includes(editorType)) {
+      if (['text', 'textarea', 'image'].includes(editorType)) {
         const aliasVars = [token];
         for (const [vName, sRef] of settingsVars.entries()) {
           if (sRef === token) aliasVars.push(vName);
@@ -1791,6 +1904,12 @@ export function checkF1genzSettingsSchema(themeDir, options = {}) {
           );
         }
       }
+    }
+  }
+
+  for (const [id, meta] of visibleOutputs) {
+    if (!annotatedFilesById.has(id)) {
+      warn('unbound-setting', `${meta.file}:${meta.line} visible setting '${id}' has no Quick Editor setting-id binding`, meta);
     }
   }
 

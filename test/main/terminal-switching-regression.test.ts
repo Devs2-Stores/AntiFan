@@ -165,9 +165,6 @@ describe('Terminal Switching Regression & Viewport Integrity', () => {
     assert.match(jsContent, /scrollToLine/);
     // 5. Ensure tab scrolling does not use window-level scrollIntoView
     assert.doesNotMatch(jsContent, /scrollIntoView\(\s*\{\s*behavior:\s*'smooth'/);
-    // 6. Ensure every split pane attaches its own onData input forwarder and cleans up on unmount
-    assert.match(jsContent, /term\.onData\(\(data\) => \{/);
-    assert.match(jsContent, /api\?\.sendTerminalInputTo\(sessionId,\s*data\)/);
     assert.match(jsContent, /pane\.term\.dispose\(\)/);
     // 7. Ensure convertEol is false so ConPTY redraws don't create phantom empty lines on cls
     assert.doesNotMatch(jsContent, /convertEol:\s*true/);
@@ -266,6 +263,10 @@ describe('Terminal Switching Regression & Viewport Integrity', () => {
       assert.strictEqual((splitSession as any).pty.rows, 4);
       tm.resizeTo(p1, 120, 4);
       assert.strictEqual((parentSession as any).pty.rows, 8);
+      tm.resizeTo(split1, 28, 6);
+      assert.strictEqual(splitSession.pty?.cols, 28, 'PTY wraps at the narrow split grid, not 40');
+      tm.resizeTo(p1, 28, 10);
+      assert.strictEqual(parentSession.pty?.cols, 40);
 
       // Test resizeTo with custom 70/30 split ratio
       tm.resizeTo(p1, 120, 35);

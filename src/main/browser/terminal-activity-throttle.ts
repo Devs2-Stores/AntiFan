@@ -168,7 +168,7 @@ export function buildTerminalActivityEnvelope(
     return payload;
   }
   const end = typeof payload.throughSeq === 'number' ? payload.throughSeq : payload.seq;
-  return { ...payload, data: sliced.data, fromSeq: end };
+  return { ...payload, data: sliced.data, fromSeq: end, headDropped: true };
 }
 
 /**
@@ -184,7 +184,8 @@ export function mergeTerminalActivityEnvelopes(
   const sliced = sliceTerminalActivityTail(prev.data + next.data, maxChars);
   const end = typeof next.throughSeq === 'number' ? next.throughSeq : next.seq;
   const start = typeof prev.fromSeq === 'number' && prev.fromSeq > 0 ? prev.fromSeq : prev.seq;
-  return { ...next, data: sliced.data, fromSeq: sliced.headDropped ? end : start };
+  const incomplete = sliced.headDropped || prev.headDropped || next.headDropped;
+  return { ...next, data: sliced.data, fromSeq: sliced.headDropped ? end : start, ...(incomplete ? { headDropped: true } : {}) };
 }
 
 /**

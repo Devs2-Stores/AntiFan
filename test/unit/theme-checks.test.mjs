@@ -870,6 +870,116 @@ test('checkF1genzSettingsSchema counts a setting read inside a multi-line tag as
   }
 });
 
+test('F1genz detects demo contact copy in merchant values, not field hints, longer numbers or real street names', () => {
+  const dir = writeBranchTheme('f1genz');
+  try {
+    fs.writeFileSync(path.join(dir, 'config', 'settings_schema.json'), JSON.stringify([{ name: 'Footer', settings: [
+      { type: 'text', id: 'footer_text', default: 'Hotline: 1900 0000' },
+      { type: 'textarea', id: 'footer_note', info: 'Ví dụ: Đường Mẫu', default: '12 Đường Mẫu Sơn' },
+    ] }]));
+    fs.writeFileSync(path.join(dir, 'config', 'settings_data.json'), JSON.stringify({
+      current: { footer_text: '1900 00001', footer_note: '12 Đường Mẫu, Quận 1'.normalize('NFD') },
+      presets: { 'B/2': { footer_text: '1900.0000' } },
+    }));
+    const result = checkF1genzSettingsSchema(dir);
+    assert.deepEqual(result.warnings.filter((w) => w.rule === 'placeholder-demo-data').map((w) => [w.file, w.pointer, w.id]), [
+      ['config/settings_schema.json', '/0/settings/0', 'footer_text'],
+      ['config/settings_data.json', '/current/footer_note', 'footer_note'],
+      ['config/settings_data.json', '/presets/B~12/footer_text', 'footer_text'],
+    ]);
+    assert.deepEqual(checkSettingsData(dir).warnings, [], 'the active F1genz value should not be reported twice');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('checkSettingsData reports demo contacts in the active preset without applying Quick Editor rules to other branches', () => {
+  const dir = writeBranchTheme('devs2');
+  try {
+    fs.writeFileSync(path.join(dir, 'config', 'settings_data.json'), JSON.stringify({
+      current: 'Live', presets: { Live: { footer_text: '1900 0000' }, Theme: { footer_note: 'Đường Mẫu' } },
+    }));
+    const result = checkSettingsData(dir);
+    assert.deepEqual(result.warnings.map((w) => [w.rule, w.id]), [['placeholder-demo-data', 'footer_text']]);
+    assert.deepEqual(checkF1genzSettingsSchema(dir).warnings, []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('F1genz warns for visible copy and images missing setting-id, not link, data, script or correctly bound outputs', () => {
+  const dir = writeBranchTheme('f1genz');
+  try {
+    fs.writeFileSync(path.join(dir, 'config', 'settings_schema.json'), JSON.stringify([{ name: 'Footer', settings: [
+      { type: 'text', id: 'footer_text' }, { type: 'textarea', id: 'footer_note' },
+      { type: 'text', id: 'url' }, { type: 'text', id: 'data' }, { type: 'image_picker', id: 'logo' },
+      { type: 'text', id: 'slide_1' }, { type: 'text', id: 'bound' },
+    ] }]));
+    fs.writeFileSync(path.join(dir, 'snippets', 'footer.liquid'), [
+      `<a href="{{ settings.url }}" data-info="{{ settings.data }}">{{ settings['footer_text'] | escape }}</a>`,
+      `{% assign note = settings.footer_note %}<p>{{ note }}</p>`,
+      `<img src="{{ settings.logo | escape }}" alt="{{ settings.data }}">`,
+      `<script>const x = '{{ settings.data }}'; const markup = '<i setting-type="text">';</script>`,
+      `<style>.note:after {content:"{{ settings.data }}"}</style>`,
+      `{% comment %}<p setting-id="footer_text" setting-type="text"></p>{% endcomment %}`,
+      `<!-- <p setting-id="footer_note" setting-type="textarea"></p> -->`,
+      `{% capture key %}slide_{{ i }}{% endcapture %}<p setting-id="{{ key }}" setting-type="text">{{ settings[key] }}</p>`,
+      `<p setting-type='text' setting-id = 'bound'>{{ settings.bound }}</p>`,
+    ].join('\n'));
+    const result = checkF1genzSettingsSchema(dir);
+    assert.deepEqual(result.warnings.filter((w) => w.rule === 'unbound-setting').map((w) => [w.id, w.file, w.line]), [
+      ['footer_text', 'snippets/footer.liquid', 1],
+      ['footer_note', 'snippets/footer.liquid', 2],
+      ['logo', 'snippets/footer.liquid', 3],
+    ]);
+    assert.deepEqual(result.errors, []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('F1genz rejects incomplete Quick Editor attribute pairs but ignores lookalike data attributes', () => {
+  const dir = writeBranchTheme('f1genz');
+  try {
+    fs.writeFileSync(path.join(dir, 'snippets', 'footer.liquid'), [
+      `<p setting-type="text">{{ settings.footer_text }}</p>`,
+      `<p setting-id='footer_note'>{{ settings.footer_note }}</p>`,
+      `<p data-setting-type="text">Example</p>`,
+    ].join('\n'));
+    const result = checkF1genzSettingsSchema(dir);
+    assert.deepEqual(result.errors.filter((e) => e.rule === 'editor-attribute').map((e) => e.line), [1, 2]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('F1genz flags Quick Editor leaks in grouped, inline and Liquid CSS while excluding scoped forms and comments', () => {
+  const dir = writeBranchTheme('f1genz');
+  try {
+    fs.mkdirSync(path.join(dir, 'assets'));
+    fs.writeFileSync(path.join(dir, 'assets', 'main.css.liquid'), [
+      '/* body.az-theme input { color:red } */',
+      'body.az-theme form input, .checkout textarea, body.az-theme input.field { background:white }',
+      'input, textarea { color: inherit; font: inherit } .checkout { input { color: red; } }',
+      '@media (max-width: 768px) { .cart input,',
+      '  html body.az-theme textarea { color: {{ settings.color }}; } }',
+      'body.az-theme input::placeholder {color:black}',
+    ].join('\n'));
+    fs.writeFileSync(path.join(dir, 'assets', 'forms.css'), 'body.az-theme select{background:white}');
+    fs.writeFileSync(path.join(dir, 'snippets', 'footer.liquid'), [
+      '{% comment %}<style>body.az-theme input { color:red }</style>{% endcomment %}',
+      '<style>body.az-theme label { color: red }</style>',
+    ].join('\n'));
+    const leaks = checkF1genzSettingsSchema(dir).errors.filter((e) => e.rule === 'css-leak');
+    assert.deepEqual(leaks.map((e) => `${e.file}:${e.line}`).sort(), [
+      'assets/forms.css:1', 'assets/main.css.liquid:5', 'assets/main.css.liquid:6', 'snippets/footer.liquid:2',
+    ]);
+    assert.ok(leaks.every((e) => e.message.includes('Quick Editor')));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('checkF1genzSettingsSchema names a minified schema finding by JSON pointer and a formatted one by line', () => {
   const schema = [{ name: 'Footer', settings: [
     { type: 'text', id: 'footer_text', label: 'Footer text', default: 'Hello' },

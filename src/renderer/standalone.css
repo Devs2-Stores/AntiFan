@@ -1943,6 +1943,18 @@ body.is-strip-empty:not(.is-web-shown) #terminal::before {
   transition: background 0.15s ease;
 }
 
+.standalone.tabs-sidebar .tabs-sidebar-resizer::after {
+  content: '';
+  position: absolute;
+  top: calc(50% - 16px);
+  left: 5px;
+  width: 3px;
+  height: 32px;
+  border-radius: 2px;
+  background: #64748b;
+}
+
+.standalone.tabs-sidebar .tabs-sidebar-resizer:is(:hover, :focus-visible, .is-dragging)::after,
 .standalone.tabs-sidebar .tabs-sidebar-resizer:hover::before,
 .standalone.tabs-sidebar .tabs-sidebar-resizer:focus-visible::before,
 .standalone.tabs-sidebar .tabs-sidebar-resizer.is-dragging::before {

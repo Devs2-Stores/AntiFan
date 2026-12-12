@@ -95,6 +95,21 @@ describe('bare theme QA call', () => {
     });
   });
 
+  it('completes a single 768px build-strict check without claiming mobile evidence', async () => {
+    await withThemeRoot(async (root) => {
+      const record = createCleanQaPorts({ activeWidth: 768, requestedWidth: 768, observedWidth: 768 });
+      const report = await new ThemeQaWorkflow(record.ports).validate({
+        runId: 'run-tablet', attemptId: 'att-tablet', workspaceRoot: root, target: makeCleanTarget(),
+        multiBreakpoint: false,
+      });
+      assert.strictEqual(report.execution, 'COMPLETED', report.findings?.evidenceGaps?.join(' | '));
+      assert.strictEqual(report.summary.verdict, 'PASS');
+      assert.strictEqual(report.summary.responsive, 'UNMEASURED');
+      assert.strictEqual(report.summary.certification, 'STRUCTURAL');
+      assert.strictEqual(record.sweepScripts.length, 0);
+    });
+  });
+
   it('still reports the tap-target gap when the sweep carried no touch-width visual-quality reading', async () => {
     await withThemeRoot(async (root) => {
       const { report } = await bareValidate({ activeWidth: 1440, sweepVisualQuality: false }, root);

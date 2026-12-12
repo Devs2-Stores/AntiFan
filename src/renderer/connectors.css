@@ -1,0 +1,76 @@
+#connectorsDialog {
+  --connector-muted: #a8bbd1;
+  --connector-line: rgba(148, 163, 184, 0.2);
+  width: min(560px, calc(100% - 28px));
+  padding: 0;
+  color: inherit;
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  accent-color: #38bdf8;
+}
+
+#connectorsDialog::backdrop { background: rgba(3, 7, 15, 0.72); }
+#connectorsDialog:not([open]),
+#connectorsDialog [hidden],
+#connectorsDialog :is(code, section, bdi):empty { display: none; }
+#connectorsDialog h2 { margin: 0; }
+#connectorsDialog :is(.af-modal-header, .automations-form-actions) { flex-shrink: 0; }
+#connectorsDialog .af-modal-body {
+  min-height: 0;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: #475569 transparent;
+}
+#connectorsDialog .af-modal-body > * { flex-shrink: 0; }
+#connectorsDialog .automations-field { flex-basis: 220px; }
+#connectorsDialog .automations-input { min-width: 0; border-color: #52647a; }
+#connectorsDialog .automations-input:disabled { opacity: 0.65; }
+#connectorsEndpoint::placeholder { color: var(--connector-muted); }
+#connectorsEndpoint[aria-invalid] { border-color: #fca5a5; }
+#connectorsDialog code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  color: #bae6fd;
+}
+#connectorsProjectId { margin-block-start: -5px; }
+#connectorsMcpNote, #connectorsStatus, #connectorsMessage { color: var(--connector-muted); }
+#connectorsStatus { padding-block: 8px; border-block: 1px solid var(--connector-line); }
+#connectorsStatus strong { font-weight: 600; }
+#connectorsDialog .connector-binding {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-block-start: 6px;
+}
+#connectorsDialog details { flex: 1; min-width: 0; }
+#connectorsDialog summary { color: #e2e8f0; cursor: pointer; }
+#connectorsDialog summary:hover { color: #7dd3fc; }
+#connectorsDialog summary bdi { display: block; color: var(--connector-muted); }
+
+#connectorsTools {
+  min-inline-size: 0;
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+#connectorsTools legend { max-width: 100%; padding: 0; font-weight: 600; }
+#connectorsTools p { margin-block: 4px 8px; color: #fcd28a; }
+#connectorsTools label {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin-block-start: 4px;
+  padding: 7px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+#connectorsTools label:hover, #connectorsTools label:focus-within { background: rgba(148, 163, 184, 0.1); }
+#connectorsTools label:has(:checked) { background: rgba(56, 189, 248, 0.12); }
+#connectorsTools input { flex: none; width: 15px; height: 15px; margin: 2px 0 0; cursor: pointer; }
+#connectorsTools span { min-width: 0; }
+#connectorsTools bdi { display: block; color: #cbd5e1; }
+
+#connectorsDialog .automations-form-actions { align-items: center; flex-wrap: wrap; }
+#connectorsMessage { flex: 1 1 150px; min-width: 0; font-variant-numeric: tabular-nums; }
+#connectorsMessage.is-error { color: #fca5a5; }

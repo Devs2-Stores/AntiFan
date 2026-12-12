@@ -72,6 +72,24 @@ describe('screenshot saveTo', () => {
   }
 
   const names = ['browser.screenshot', 'antifan_screenshot', 'anti.screenshot.viewport', 'anti.screenshot.full_page'];
+  it('confines approved scratch captures to image paths without linked directories', { skip: process.platform !== 'win32' || !fs.existsSync('E:/Work/scratch') }, async () => {
+    const shot = surface().get('anti.screenshot.viewport')!;
+    const dir = fs.mkdtempSync('E:/Work/scratch/af-capture-');
+    try {
+      const image = path.resolve(dir, 'check.png');
+      await shot.execute({ saveTo: image, skipQuiescence: true }, contextWith('write'));
+      assert.equal(fs.readFileSync(image, 'utf8'), 'PNGBYTES');
+      fs.symlinkSync(root, path.join(dir, 'redirect'), 'junction');
+      for (const pathName of ['file.cmd', 'redirect/escape.png', 'check.png:stream.png']) {
+        await assert.rejects(async () => shot.execute({ saveTo: path.resolve(dir, pathName) }, contextWith('write')),
+          (err: unknown) => err instanceof CapabilityError && err.code === 'INVALID_ARGUMENT');
+      }
+      assert.equal(fs.existsSync(path.join(root, 'escape.png')), false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
 
   for (const name of names) {
     it(`${name} copies the capture inside the workspace root under a write grant and echoes savedTo`, async () => {

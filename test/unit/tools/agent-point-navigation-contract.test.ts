@@ -203,6 +203,18 @@ describe('navigation soft timeout', () => {
     assert.equal(err.code, 'NAVIGATION_TIMEOUT');
   });
 
+  it('reads redirects from the live target even while the strip still shows the old URL', async () => {
+    let current = 'https://shop.test/checkout';
+    const { port } = makePort({
+      getTabUrl: id => id === target.tabId ? current : '',
+      reloadAndWait: async () => { current = 'https://shop.test/thank-you'; return true; },
+    });
+    const result = await port.reload(target);
+    assert.equal(result.urlBefore, 'https://shop.test/checkout');
+    assert.equal(result.redirected, true);
+    assert.equal(result.target.url, 'https://shop.test/thank-you');
+  });
+
   it('answers a soft reload only for this reload\'s own timeout record', async () => {
     let polls = 0;
     const { port } = makePort({

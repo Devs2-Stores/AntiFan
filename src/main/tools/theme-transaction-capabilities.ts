@@ -741,7 +741,7 @@ export function registerThemeTransactionCapabilities(
       // Haravan reads every schema setting through the theme, so an unread one is dead. Other
       // platforms read some settings themselves (Shopify checkout_*), so there it is a warning.
       const deadSettingFailures = isHaravan ? deadSettingFindings : [];
-      const warnings = [...(isHaravan ? [] : deadSettingFindings), ...(settingsData?.warnings || [])];
+      const warnings = [...(isHaravan ? [] : deadSettingFindings), ...(settingsData?.warnings || []), ...(f1genzSchema?.warnings || [])];
       const failures = [
         ...(haravanContracts?.failures || []),
         ...schemaFailures,

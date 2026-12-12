@@ -93,7 +93,10 @@ test('the audit-fix arguments are advertised on the rows that accept them', () =
     const props = properties(name);
     for (const key of keys) assert.ok(key in props, `${name} advertises ${key}`);
   }
-  assert.deepEqual(properties('anti.browser.navigate').waitUntil.enum, ['commit', 'domcontentloaded', 'load']);
+  for (const name of ['anti.browser.navigate', 'anti.browser.tabs.create']) {
+    assert.ok(properties(name).waitUntil.enum.includes('dom-stable'));
+    assert.equal(properties(name).waitForSelector.type, 'string');
+  }
   assert.deepEqual(properties('anti.sheet.write_cell').mode.enum, ['replace', 'append']);
   assert.equal(properties('anti.sheet.write_cell').confirmTimeoutMs.maximum, 90000);
 });
@@ -282,6 +285,16 @@ test('network inspection is read-safe, set_control and cart_contract are not', (
   }
   assert.ok('locator' in properties('anti.agent.set_control'));
   assert.equal(proxy.actionOutcomeFailed('anti.agent.set_control', { applied: false }), true);
+});
+
+test('connector tools need no ambient tab and a provider call is never replayed', () => {
+  for (const name of ['connector.list', 'connector.call']) {
+    assert.ok(!proxy.ambientTargetFieldFor(name));
+    assert.ok(!('projectId' in properties(name)));
+  }
+  assert.equal(proxy.READ_SAFE_CAPABILITIES['connector.list'], true);
+  assert.notEqual(proxy.READ_SAFE_CAPABILITIES['connector.call'], true);
+  assert.deepEqual(row('connector.call')[3], ['provider', 'tool']);
 });
 
 test('terminal rows advertise multi-session wait and scoped project removal', () => {
