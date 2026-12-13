@@ -127,10 +127,10 @@ test('Sheets binds slot zero, encodes the sheet name and preserves quoted newlin
     id, range: 'C7:D9', sheet, values: [['a,"b"', 'line\ntwo'], ['', ''], ['  c  ', '']],
   });
   const { url, init } = state.requests[0]!;
-  assert.equal(url.origin + url.pathname, `https://docs.google.com/spreadsheets/d/${id}/gviz/tq`);
+  assert.equal(url.origin + url.pathname, `https://docs.google.com/spreadsheets/u/0/d/${id}/gviz/tq`);
   assert.equal(url.searchParams.get('sheet'), sheet);
   assert.equal(url.searchParams.get('range'), 'C7:D9');
-  assert.equal(url.searchParams.get('authuser'), '0');
+  assert.equal(url.searchParams.has('authuser'), false, 'GViz redirects requests containing authuser');
   assert.equal(url.searchParams.get('headers'), '0');
   assert.equal(url.searchParams.get('tqx'), 'out:csv');
   assert.equal(url.searchParams.has('gid'), false);

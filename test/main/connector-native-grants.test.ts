@@ -7,6 +7,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -15,6 +16,7 @@ import {
   callCloudflare,
   discoverCloudflareApiTokenFromFile,
   discoverCloudflareOAuth,
+  parseWhoamiIdentity,
   probeCloudflareRestToolsForDraft,
   type CloudflareProviderOptions,
   type CloudflareSlotSecret,
@@ -240,27 +242,29 @@ test('Gmail desktop OAuth supports 2 isolated accounts + Drive coexistence, refr
       return;
     }
 
-    if (url.pathname.startsWith('/gmail/v1/users/me/threads/') && req.method === 'GET') {
-      const id = url.pathname.split('/').pop();
-      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
-        id,
-        messages: [{
-          id: `msg_${id}`,
-          threadId: id,
-          snippet: 'Snippet text',
-          labelIds: ['INBOX', 'UNREAD'],
-          payload: {
-            mimeType: 'text/plain',
-            headers: [
-              { name: 'Subject', value: `Subject for ${email}` },
-              { name: 'From', value: 'sender@example.test' },
-              { name: 'To', value: email },
-              { name: 'Date', value: 'Sun, 13 Dec 2026 07:00:00 +0000' },
-            ],
-            body: { data: Buffer.from(`Body for ${email}`, 'utf8').toString('base64url') },
-          },
-        }],
-      }));
+    const threadId = `th_${email.split('@')[0]}`;
+    const messageId = `msg_${threadId}`;
+    const isThread = url.pathname === `/gmail/v1/users/me/threads/${threadId}`;
+    if (req.method === 'GET' && (isThread || url.pathname === `/gmail/v1/users/me/messages/${messageId}`)) {
+      const message = {
+        id: messageId,
+        threadId,
+        snippet: 'Snippet text',
+        labelIds: ['INBOX', 'UNREAD'],
+        payload: {
+          mimeType: 'text/plain',
+          headers: [
+            { name: 'Subject', value: `Subject for ${email}` },
+            { name: 'From', value: 'sender@example.test' },
+            { name: 'To', value: email },
+            { name: 'Date', value: 'Sun, 13 Dec 2026 07:00:00 +0000' },
+          ],
+          body: { data: Buffer.from(`Body for ${email}`, 'utf8').toString('base64url') },
+        },
+      };
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(
+        isThread ? { id: threadId, messages: [message] } : message,
+      ));
       return;
     }
     res.writeHead(404).end();
@@ -342,7 +346,7 @@ test('Gmail desktop OAuth supports 2 isolated accounts + Drive coexistence, refr
   activeAuthUser = 'acct1@example.test';
   const g1 = await manager.discover('gmail');
   assert.equal(g1.account, 'acct1@example.test');
-  await manager.save('gmail', g1.ticket, ['gmail.get_profile', 'gmail.list_threads', 'gmail.get_thread'], { slot: 'g1' in g1 ? g1.slot : g1.slot });
+  await manager.save('gmail', g1.ticket, ['gmail.get_profile', 'gmail.list_threads', 'gmail.get_thread', 'gmail.get_message'], { slot: g1.slot });
 
   // Duplicate account binding refused on a second slot
   activeAuthUser = 'acct1@example.test';
@@ -400,6 +404,19 @@ test('Gmail desktop OAuth supports 2 isolated accounts + Drive coexistence, refr
   };
   assert.equal(threads1.threads[0]?.subject, 'Subject for acct1@example.test');
   assert.deepEqual(threads1.threads[0]?.labelIds, ['INBOX', 'UNREAD']);
+  const thread = await restarted.call('proj1', {
+    provider: 'gmail:s1', tool: 'gmail.get_thread', args: { id: 'th_acct1' },
+  }) as { messages: Array<{ id: string; subject: string }> };
+  assert.equal(thread.messages[0]?.subject, 'Subject for acct1@example.test');
+  assert.ok(!('bodyText' in thread.messages[0]!));
+  const message = await restarted.call('proj1', {
+    provider: 'gmail:s1', tool: 'gmail.get_message', args: { id: thread.messages[0]!.id, format: 'full' },
+  }) as { threadId: string; bodyText: string };
+  assert.equal(message.threadId, 'th_acct1');
+  assert.equal(message.bodyText, 'Body for acct1@example.test');
+  await assert.rejects(restarted.call('proj1', {
+    provider: 'gmail:s1', tool: 'gmail.get_message', args: { id: 'msg_th_acct2' },
+  }), /GMAIL_NOT_FOUND/);
   assert.equal(methodsSeen.some(m => !m.startsWith('GET ') && m.includes('/gmail/v1/')), false);
 
   // Disallowed mutation tools fail closed before network
@@ -440,6 +457,23 @@ test('Gmail desktop OAuth supports 2 isolated accounts + Drive coexistence, refr
   );
 });
 
+test('Cloudflare profile IDs and unrelated hex strings are not selectable accounts', () => {
+  const id = 'c'.repeat(32);
+  const profile = { id: `user:${id}`, email: 'owner@cf.test' };
+  const asText = (text: string) => ({ type: 'text', text });
+  const result = parseWhoamiIdentity({
+    structuredContent: profile,
+    content: [asText(JSON.stringify(profile)), asText(`User ID: ${id}\nRequest: ${id}`)],
+  });
+  assert.equal(result.userLabel, profile.email);
+  assert.deepEqual(result.accounts, []);
+  const account = { id: 'a'.repeat(32), name: 'Account Alpha' };
+  assert.deepEqual(parseWhoamiIdentity({
+    content: [asText(JSON.stringify({ ...profile, accounts: [account] }))],
+  }).accounts, [account]);
+  assert.deepEqual(parseWhoamiIdentity({ content: [asText(`Account ID: ${account.id}`)] }).accounts.map(a => a.id), [account.id]);
+});
+
 test('Cloudflare SDK OAuth + scoped REST v4 supports 2 slots, blocks execute/submit_feedback/step-up, and isolates accounts', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'af-cf-grants-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -448,10 +482,12 @@ test('Cloudflare SDK OAuth + scoped REST v4 supports 2 slots, blocks execute/sub
 
   const ACC_A = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
   const ACC_B = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const USER_ID = 'c'.repeat(32);
   let loginAccount: 'A' | 'B' | 'BOTH' = 'A';
   let forceStepUp = false;
   let forceWrongWhoami = false;
   let forceEmptyWhoami = false;
+  let denyAccountList = false;
   let refreshCalls = 0;
   let holdRefresh: PromiseWithResolvers<void> | null = null;
   let onRefreshStarted: (() => void) | null = null;
@@ -602,17 +638,28 @@ test('Cloudflare SDK OAuth + scoped REST v4 supports 2 slots, blocks execute/sub
       const sid = req.headers['mcp-session-id'];
       let transport = typeof sid === 'string' ? sessions.get(sid) : undefined;
       if (!sid && req.method === 'POST') {
+        const direct = url.searchParams.get('codemode') === 'false';
         const server = new Server({ name: 'Cloudflare API MCP Server', version: '1.0' }, { capabilities: { tools: {} } });
         server.setRequestHandler(ListToolsRequestSchema, () => ({
           tools: [
             { name: 'whoami', description: 'Who am I', inputSchema: { type: 'object' } },
             { name: 'docs', description: 'Docs', inputSchema: { type: 'object', properties: { query: { type: 'string' } } } },
-            { name: 'search', description: 'Search OpenAPI', inputSchema: { type: 'object', properties: { query: { type: 'string' } } } },
+            { name: 'search', description: 'Search OpenAPI', inputSchema: { type: 'object', required: ['code'], properties: { code: { type: 'string' } } } },
             { name: 'execute', description: 'Arbitrary Code Mode JS', inputSchema: { type: 'object' } },
             { name: 'submit_feedback', description: 'Submit feedback', inputSchema: { type: 'object' } },
           ],
         }));
-        server.setRequestHandler(CallToolRequestSchema, ({ params }) => {
+        server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
+          if (direct) {
+            if (params.name !== 'accounts_list' || denyAccountList) {
+              return { isError: true, content: [{ type: 'text', text: 'denied' }] };
+            }
+            const result = [
+              { id: ACC_A, name: 'Account Alpha' },
+              { id: ACC_B, name: 'Account Beta' },
+            ].filter(a => owner === 'BOTH' || a.id === (owner === 'A' ? ACC_A : ACC_B));
+            return { content: [{ type: 'text', text: JSON.stringify({ success: true, result }) }] };
+          }
           if (params.name === 'whoami') {
             if (forceEmptyWhoami) {
               return { content: [{ type: 'text', text: JSON.stringify({ accounts: [] }) }] };
@@ -620,15 +667,21 @@ test('Cloudflare SDK OAuth + scoped REST v4 supports 2 slots, blocks execute/sub
             if (forceWrongWhoami) {
               return { content: [{ type: 'text', text: JSON.stringify({ email: 'other@cf.test', accounts: [{ id: ACC_B, name: 'Wrong' }] }) }] };
             }
-            const accounts = owner === 'BOTH'
-              ? [{ id: ACC_A, name: 'Account Alpha' }, { id: ACC_B, name: 'Account Beta' }]
-              : owner === 'A'
-                ? [{ id: ACC_A, name: 'Account Alpha' }]
-                : [{ id: ACC_B, name: 'Account Beta' }];
-            return { content: [{ type: 'text', text: JSON.stringify({ email: `owner-${owner.toLowerCase()}@cf.test`, accounts }) }] };
+            const profile = { id: `user:${USER_ID}`, email: `owner-${owner.toLowerCase()}@cf.test` };
+            return { structuredContent: profile, content: [{ type: 'text', text: JSON.stringify(profile) }] };
           }
           if (params.name === 'docs') {
             return { content: [{ type: 'text', text: `Docs result for ${String(params.arguments?.query)}` }] };
+          }
+          if (params.name === 'search' && typeof params.arguments?.code === 'string') {
+            const spec = { paths: {
+              '/zones': { get: { summary: 'List zones' }, post: { summary: 'Create zone' } },
+              '/accounts': { get: { summary: 'List accounts' } },
+            } };
+            const matches = await runInNewContext(`(${params.arguments.code})()`, { spec }, {
+              timeout: 500, contextCodeGeneration: { strings: false, wasm: false },
+            });
+            return { content: [{ type: 'text', text: JSON.stringify(matches) }] };
           }
           return { isError: true, content: [{ type: 'text', text: 'blocked' }] };
         });
@@ -701,7 +754,7 @@ test('Cloudflare SDK OAuth + scoped REST v4 supports 2 slots, blocks execute/sub
   loginAccount = 'BOTH';
   const multi = await manager.discover('cloudflare');
   assert.equal(multi.needsAccountSelection, true);
-  assert.equal(multi.accounts?.length, 2);
+  assert.deepEqual(multi.accounts?.map(a => a.id), [ACC_A, ACC_B]);
   // execute and submit_feedback MUST NEVER appear in discovered tools
   assert.equal(multi.tools.some(tool => tool.name === 'execute' || tool.name === 'submit_feedback'), false);
   await assert.rejects(
@@ -714,7 +767,24 @@ test('Cloudflare SDK OAuth + scoped REST v4 supports 2 slots, blocks execute/sub
   // After pinning ACC_A, REST probe adds read-only cf.* tools without exposing execute
   assert.equal(pinned.tools.some(tool => tool.name === 'cf.list_zones'), true);
   assert.equal(pinned.tools.some(tool => tool.name === 'execute'), false);
-  await manager.save('cloudflare', multi.ticket, ['whoami', 'docs', 'cf.list_zones'], { slot: multi.slot });
+  await manager.save('cloudflare', multi.ticket, ['whoami', 'docs', 'search', 'cf.list_zones'], { slot: multi.slot });
+  const who = await manager.call('proj', { provider: 'cloudflare:s1', tool: 'whoami' }) as {
+    pinnedAccountId: string; accounts: Array<{ id: string }>;
+  };
+  assert.equal(who.pinnedAccountId, ACC_A);
+  assert.deepEqual(who.accounts.map(a => a.id), [ACC_A]);
+  await assert.rejects(
+    callCloudflare(secretStore, 'cloudflare:s1', { account: 'owner-both@cf.test', accountId: USER_ID }, 'whoami', {}, () => {}, undefined, cfOpts),
+    { message: 'CLOUDFLARE_ACCOUNT_CHANGED' },
+  );
+  denyAccountList = true;
+  await assert.rejects(manager.discover('cloudflare'), { message: 'CLOUDFLARE_ACCOUNT_UNAVAILABLE' });
+  await assert.rejects(manager.call('proj', { provider: 'cloudflare:s1', tool: 'whoami' }), { message: 'CLOUDFLARE_ACCOUNT_UNAVAILABLE' });
+  denyAccountList = false;
+  loginAccount = 'B';
+  const single = await manager.discover('cloudflare');
+  assert.equal(single.accountId, ACC_B);
+  await assert.rejects(manager.discover('cloudflare', '', { accountId: ACC_A }), { message: 'CLOUDFLARE_ACCOUNT_INVALID' });
 
   // Slot 2 via scoped read-only API token for Account Beta
   const s2 = await manager.importCloudflareToken();
@@ -731,6 +801,18 @@ test('Cloudflare SDK OAuth + scoped REST v4 supports 2 slots, blocks execute/sub
     content: Array<{ text: string }>;
   };
   assert.match(docsOut.content[0]!.text, /Docs result for workers/);
+  const search = async (query: string) => {
+    const result = await manager.call('proj', { provider: 'cloudflare:s1', tool: 'search', args: { query } }) as {
+      content: Array<{ text: string }>;
+    };
+    return JSON.parse(result.content[0]!.text);
+  };
+  assert.deepEqual(await search(' GET  Zones '), [{ method: 'GET', path: '/zones', summary: 'List zones' }]);
+  assert.deepEqual(await search('"]; return spec.paths; //'), []);
+  await assert.rejects(
+    manager.call('proj', { provider: 'cloudflare:s1', tool: 'search', args: { code: 'async () => spec.paths' } }),
+    /CLOUDFLARE_INVALID_ARGUMENT/,
+  );
 
   // Slot 2 fixed REST v4 zone list strictly filters to Account Beta (never leaks Account Alpha zone!)
   const zonesOut = await manager.call('proj', { provider: 'cloudflare:s2', tool: 'cf.list_zones', args: {} }) as {

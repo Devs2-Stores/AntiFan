@@ -167,9 +167,10 @@ function parseCsv(text: string, rows: number, columns: number): string[][] {
 
 async function readSheet(session: Electron.Session, request: SheetRequest, signal: AbortSignal) {
   const { id, range, sheet, rows, columns } = request;
-  const url = new URL(`https://docs.google.com/spreadsheets/d/${id}/gviz/tq`);
-  // headers=0 stops GViz inferring and combining header rows. Pin the Drive identity's slot.
-  url.search = new URLSearchParams({ tqx: 'out:csv', headers: '0', authuser: '0', range }).toString();
+  // Pin the same slot as My Drive in the path. GViz redirects authuser=0
+  // away from the explicit selection, and this request must not follow redirects.
+  const url = new URL(`https://docs.google.com/spreadsheets/u/0/d/${id}/gviz/tq`);
+  url.search = new URLSearchParams({ tqx: 'out:csv', headers: '0', range }).toString();
   if (sheet !== undefined) url.searchParams.set('sheet', sheet);
   const response = await session.fetch(url.href, {
     method: 'GET', credentials: 'include', cache: 'no-store', redirect: 'error', signal,

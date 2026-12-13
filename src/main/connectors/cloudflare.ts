@@ -112,6 +112,27 @@ const emptyArgsSchema = z.strictObject({});
 const docsSearchArgsSchema = z.strictObject({
   query: z.string().trim().min(1).max(300).regex(NO_CTRL),
 });
+
+// Cloudflare search takes a function over its local OpenAPI spec, not a docs
+// query. Only the JSON string literals vary; callers never supply program text.
+function openApiSearchCode(query: string): string {
+  const terms = JSON.stringify(query.toLowerCase().split(/\s+/));
+  return `async () => {
+    const terms = ${terms};
+    const matches = [];
+    for (const [path, operations] of Object.entries(spec.paths)) {
+      for (const [verb, op] of Object.entries(operations)) {
+        if (!op?.summary && !op?.operationId) continue;
+        const text = [verb, path, op.summary, op.operationId, op.tags].join(' ').toLowerCase();
+        if (!terms.every(term => text.includes(term))) continue;
+        matches.push({ method: verb.toUpperCase(), path, summary: op.summary, operationId: op.operationId });
+        if (matches.length === 30) return matches;
+      }
+    }
+    return matches;
+  }`;
+}
+
 const listZonesArgsSchema = z.strictObject({
   name: z.string().trim().min(1).max(120).regex(/^[A-Za-z0-9.-]+$/).optional(),
   perPage: z.number().int().min(1).max(50).optional(),
@@ -372,8 +393,10 @@ export function parseWhoamiIdentity(result: { content?: unknown; structuredConte
     if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
       try {
         inspectObject(JSON.parse(trimmed));
+        continue;
       } catch {
-        // Fall through to text patterns below.
+        // Never scrape IDs from broken JSON or an opaque profile identifier.
+        continue;
       }
     }
     if (!userLabel) {
@@ -381,14 +404,64 @@ export function parseWhoamiIdentity(result: { content?: unknown; structuredConte
       if (emailMatch?.[1]) userLabel = emailMatch[1].toLowerCase();
     }
     for (const line of trimmed.split(/\r?\n/)) {
-      const idMatch = /\b([a-f0-9]{32})\b/i.exec(line);
-      if (!idMatch?.[1]) continue;
-      const nameGuess = line.replace(idMatch[1], '').replace(/[-:|()[\]]+/g, ' ').trim();
-      pushAccount(idMatch[1], nameGuess || undefined);
+      const account = /^\s*(?:[-*]\s*)?account(?:\s+id)?\s*[:=]\s*([a-f0-9]{32})\s*$/i.exec(line);
+      if (account) pushAccount(account[1], undefined);
     }
   }
 
   return { userLabel, accounts };
+}
+
+/**
+ * Cloudflare's OAuth whoami identifies the user, not their memberships. Use
+ * only the fixed GET /accounts operation on the direct-tools endpoint. Never
+ * expose it to callers or accept code, paths or arguments from an agent.
+ */
+async function readCloudflareIdentity(
+  client: Client,
+  mcpUrl: URL,
+  auth: OAuthClientProvider,
+  operation: AbortController,
+  testOrigin?: string,
+) {
+  const { signal } = operation;
+  const profile = await client.callTool({ name: 'whoami', arguments: {} }, undefined, { signal });
+  if (profile.isError) throw new CloudflareError('CLOUDFLARE_IDENTITY_UNAVAILABLE');
+  const identity = parseWhoamiIdentity({ content: profile.content, structuredContent: profile.structuredContent });
+  if (identity.accounts.length || !identity.userLabel) return identity;
+
+  // Use the token after any refresh performed by whoami, without starting
+  // another interactive OAuth flow or allowing a scope challenge.
+  const tokens = await auth.tokens();
+  if (!tokens?.access_token) throw new CloudflareError('CLOUDFLARE_AUTH_REQUIRED');
+  const directUrl = new URL(mcpUrl);
+  directUrl.searchParams.set('codemode', 'false');
+  const transport = new StreamableHTTPClientTransport(directUrl, {
+    requestInit: { headers: { Authorization: `Bearer ${tokens.access_token}` } },
+    fetch: createGuardedFetch(operation, testOrigin, true),
+    reconnectionOptions: { maxRetries: 0, initialReconnectionDelay: 0, maxReconnectionDelay: 0, reconnectionDelayGrowFactor: 1 },
+  });
+  const direct = new Client({ name: 'antifan-cloudflare', version: '1.0' }, { enforceStrictCapabilities: true });
+  try {
+    await direct.connect(transport, { signal });
+    const list = await direct.callTool({ name: 'accounts_list', arguments: { query: { per_page: 50 } } }, undefined, { signal });
+    if (list.isError) throw new CloudflareError('CLOUDFLARE_ACCOUNT_UNAVAILABLE');
+    const first = Array.isArray(list.content) ? list.content[0] : undefined;
+    const data = list.structuredContent ?? (first?.type === 'text' ? JSON.parse(first.text) : null);
+    if (data?.success !== true || !Array.isArray(data.result) || data.result_info?.total_count > data.result.length) {
+      throw new CloudflareError('CLOUDFLARE_ACCOUNT_UNAVAILABLE');
+    }
+    const { accounts } = parseWhoamiIdentity({ structuredContent: { accounts: data.result } });
+    if (!accounts.length || accounts.length !== data.result.length) throw new CloudflareError('CLOUDFLARE_ACCOUNT_UNAVAILABLE');
+    return { userLabel: identity.userLabel, accounts };
+  } catch (err) {
+    if (signal.aborted) throw signal.reason;
+    if (err instanceof CloudflareError) throw err;
+    throw new CloudflareError('CLOUDFLARE_ACCOUNT_UNAVAILABLE');
+  } finally {
+    await transport.terminateSession().catch(() => undefined);
+    await direct.close().catch(() => undefined);
+  }
 }
 
 async function readBoundedRestJson(response: Response): Promise<unknown> {
@@ -672,12 +745,7 @@ export async function discoverCloudflareOAuth(
         throw new CloudflareError('CLOUDFLARE_IDENTITY_UNAVAILABLE');
       }
 
-      const whoamiRaw = await second.client.callTool({ name: 'whoami', arguments: {} }, undefined, { signal: operation.signal });
-      if (whoamiRaw.isError) throw new CloudflareError('CLOUDFLARE_IDENTITY_UNAVAILABLE');
-      const identity = parseWhoamiIdentity({
-        content: whoamiRaw.content,
-        structuredContent: whoamiRaw.structuredContent,
-      });
+      const identity = await readCloudflareIdentity(second.client, mcpUrl, authProvider, operation, testOrigin);
 
       let pinnedAccountId: string | undefined;
       let pinnedAccountLabel: string;
@@ -685,6 +753,9 @@ export async function discoverCloudflareOAuth(
 
       if (identity.accounts.length === 1) {
         pinnedAccountId = identity.accounts[0]!.id;
+        if (options.selectedAccountId && options.selectedAccountId.toLowerCase() !== pinnedAccountId) {
+          throw new CloudflareError('CLOUDFLARE_ACCOUNT_INVALID');
+        }
         pinnedAccountLabel = formatCloudflareAccountLabel(identity.accounts[0]!.name, pinnedAccountId);
       } else if (identity.accounts.length > 1) {
         const chosen = options.selectedAccountId
@@ -699,8 +770,6 @@ export async function discoverCloudflareOAuth(
             ? `${identity.userLabel} (chọn tài khoản)`
             : 'Cloudflare (chọn tài khoản)';
         }
-      } else if (identity.userLabel) {
-        pinnedAccountLabel = identity.userLabel;
       } else {
         throw new CloudflareError('CLOUDFLARE_IDENTITY_UNAVAILABLE');
       }
@@ -980,11 +1049,13 @@ export async function callCloudflare(
   }
 
   // Validate MCP tool arguments before touching secrets or network.
-  if (ALLOWED_CF_MCP_TOOLS.has(toolName)) {
-    const parsed = toolName === 'whoami'
-      ? emptyArgsSchema.safeParse(args)
-      : docsSearchArgsSchema.safeParse(args);
+  let mcpArgs: Record<string, unknown> | undefined;
+  if (toolName === 'whoami') {
+    if (!emptyArgsSchema.safeParse(args).success) throw new CloudflareError('CLOUDFLARE_INVALID_ARGUMENT');
+  } else if (ALLOWED_CF_MCP_TOOLS.has(toolName)) {
+    const parsed = docsSearchArgsSchema.safeParse(args);
     if (!parsed.success) throw new CloudflareError('CLOUDFLARE_INVALID_ARGUMENT');
+    mcpArgs = toolName === 'search' ? { code: openApiSearchCode(parsed.data.query) } : parsed.data;
   }
 
   const secret = await secretStore.read<CloudflareSlotSecret>(slotKey);
@@ -1116,12 +1187,7 @@ export async function callCloudflare(
   try {
     await client.connect(transport, { signal: operation.signal });
     // Always verify live whoami matches the slot's pinned identity before releasing data.
-    const whoamiRaw = await client.callTool({ name: 'whoami', arguments: {} }, undefined, { signal: operation.signal });
-    if (whoamiRaw.isError) throw new CloudflareError('CLOUDFLARE_IDENTITY_UNAVAILABLE');
-    const liveIdentity = parseWhoamiIdentity({
-      content: whoamiRaw.content,
-      structuredContent: whoamiRaw.structuredContent,
-    });
+    const liveIdentity = await readCloudflareIdentity(client, mcpUrl, authProvider, operation, testOrigin);
     if (bound.accountId) {
       const hasPinned = liveIdentity.accounts.some(a => a.id.toLowerCase() === bound.accountId!.toLowerCase());
       if (!hasPinned) throw new CloudflareError('CLOUDFLARE_ACCOUNT_CHANGED');
@@ -1146,7 +1212,7 @@ export async function callCloudflare(
       };
     }
 
-    const result = await client.callTool({ name: toolName, arguments: args }, undefined, { signal: operation.signal });
+    const result = await client.callTool({ name: toolName, arguments: mcpArgs }, undefined, { signal: operation.signal });
     if (result.isError) throw new CloudflareError('CLOUDFLARE_TOOL_FAILED');
     try { checkGrant(); } catch { throw new CloudflareError('CONNECTOR_REVOKED'); }
     return boundMcpContent(result.content);
