@@ -12,14 +12,23 @@
  *   - `weekdays` / `@weekdays` (09:00 Mon-Fri) or `weekdays@HH:MM` / `weekdays HH:MM`
  *   - `weekly` / `@weekly` (00:00 Sunday) or `weekly@HH:MM` / `weekly@DAY:HH:MM` / `weekly DAY HH:MM`
  *
- * All calculations use local wall-clock time to match owner schedules and Windows Task Scheduler.
+ * - One-shot bells (`once`):
+ *   - `once@YYYY-MM-DD HH:MM` (or `once@YYYY-MM-DD HH:MM:SS`, local wall-clock time)
+ *   - `once@<ISO-8601>` (e.g. `once@2026-12-12T06:30:00+07:00` or `once@2026-12-12T06:30:00.000Z`)
+ *   - `once:+<N>m` / `once:+<N>h` (relative offset; resolved to fixed `once@<ISO-8601>` on save)
+ *
+ * All cron calculations use local wall-clock time to match owner schedules and Windows Task Scheduler.
  */
 
 export interface ParsedSchedule {
+  /** Schedule category: recurring 5-field cron or one-shot bell. */
+  kind: 'cron' | 'once';
   /** Original input trimmed. */
   raw: string;
-  /** Canonical 5-field cron representation. */
+  /** Canonical 5-field cron representation, or `once@<ISO-8601>` for one-shot schedules. */
   cron: string;
+  /** Exact firing instant when `kind === 'once'`. */
+  onceAt?: Date;
   minutes: Set<number>;
   hours: Set<number>;
   daysOfMonth: Set<number>;
@@ -55,6 +64,164 @@ const DOW_NAMES: Record<string, number> = {
 };
 
 const MAX_SEARCH_YEARS = 8;
+const MAX_RELATIVE_ONCE_MS = 365 * 24 * 60 * 60 * 1000;
+
+function daysInMonth(year: number, month1Based: number): number {
+  return new Date(year, month1Based, 0).getDate();
+}
+
+function assertValidCalendarDate(year: number, month: number, day: number, raw: string): void {
+  if (year < 1970 || year > 2100 || month < 1 || month > 12) {
+    throw new Error(`Invalid date in "${raw}"`);
+  }
+  const maxDay = daysInMonth(year, month);
+  if (day < 1 || day > maxDay) {
+    throw new Error(`Invalid calendar date ${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')} in "${raw}"`);
+  }
+}
+
+/**
+ * Parses a timestamp string into a Date:
+ * - Local wall-clock `YYYY-MM-DD HH:MM` or `YYYY-MM-DD HH:MM:SS` (or with `T` and no timezone suffix)
+ * - ISO-8601 with explicit timezone (`Z` or `±HH:MM` / `±HHMM`)
+ */
+export function parseTimestampInput(raw: string, fieldName = 'timestamp'): Date {
+  if (typeof raw !== 'string') {
+    throw new Error(`${fieldName} must be a non-empty string`);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error(`${fieldName} cannot be empty`);
+  }
+
+  // Local wall-clock: YYYY-MM-DD HH:MM[:SS] or YYYY-MM-DDTHH:MM[:SS] (no TZ offset)
+  const localMatch = /^(\d{4})-(\d{2})-(\d{2})(?:[ T])(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(trimmed);
+  if (localMatch) {
+    const year = Number(localMatch[1]);
+    const month = Number(localMatch[2]);
+    const day = Number(localMatch[3]);
+    const hour = Number(localMatch[4]);
+    const minute = Number(localMatch[5]);
+    const second = localMatch[6] !== undefined ? Number(localMatch[6]) : 0;
+    assertValidCalendarDate(year, month, day, trimmed);
+    if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) {
+      throw new Error(`Invalid time in ${fieldName} "${trimmed}"`);
+    }
+    const dt = new Date(year, month - 1, day, hour, minute, second, 0);
+    if (Number.isNaN(dt.getTime())) {
+      throw new Error(`Invalid ${fieldName} "${trimmed}"`);
+    }
+    return dt;
+  }
+
+  // ISO-8601 with timezone designator (Z or ±HH:MM / ±HHMM)
+  const isoMatch =
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:?\d{2})$/i.exec(trimmed);
+  if (isoMatch) {
+    const year = Number(isoMatch[1]);
+    const month = Number(isoMatch[2]);
+    const day = Number(isoMatch[3]);
+    const hour = Number(isoMatch[4]);
+    const minute = Number(isoMatch[5]);
+    const second = isoMatch[6] !== undefined ? Number(isoMatch[6]) : 0;
+    assertValidCalendarDate(year, month, day, trimmed);
+    if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) {
+      throw new Error(`Invalid time in ${fieldName} "${trimmed}"`);
+    }
+    const dt = new Date(trimmed);
+    if (Number.isNaN(dt.getTime())) {
+      throw new Error(`Invalid ISO-8601 ${fieldName} "${trimmed}"`);
+    }
+    return dt;
+  }
+
+  throw new Error(
+    `Invalid ${fieldName} "${trimmed}": expected ISO-8601 (e.g. 2026-12-12T06:30:00+07:00) or local YYYY-MM-DD HH:MM`,
+  );
+}
+
+const RELATIVE_ONCE_RE = /^@?once[:@]\+(\d+(?:\.\d+)?)([smhd])$/i;
+const ABSOLUTE_ONCE_RE = /^@?once(?:@|\s+)(.+)$/i;
+
+/** Returns true if the expression uses `once@...` or `once:+...` syntax (whether valid or not). */
+export function isOnceSchedule(expression: string): boolean {
+  if (typeof expression !== 'string') return false;
+  const trimmed = expression.trim();
+  return /^@?once(?:[@:\s]|$)/i.test(trimmed);
+}
+
+/**
+ * Parses a one-shot `once` expression (`once@YYYY-MM-DD HH:MM`, `once@<ISO-8601>`, or `once:+<N>m`/`once:+<N>h`).
+ * Returns `null` if the expression is not a `once` schedule; throws if it is a malformed `once` schedule.
+ */
+export function parseOnceExpression(
+  expression: string,
+  referenceNow: Date = new Date(),
+): { fireAt: Date; isRelative: boolean; canonical: string } | null {
+  if (typeof expression !== 'string') {
+    throw new Error('Schedule must be a non-empty string');
+  }
+  const trimmed = expression.trim();
+  if (!isOnceSchedule(trimmed)) {
+    return null;
+  }
+
+  const relMatch = RELATIVE_ONCE_RE.exec(trimmed);
+  if (relMatch) {
+    const amount = Number(relMatch[1]);
+    const unit = (relMatch[2] as string).toLowerCase();
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new Error(`Invalid relative once schedule "${trimmed}": offset must be positive`);
+    }
+    const unitMs =
+      unit === 's' ? 1_000 : unit === 'm' ? 60_000 : unit === 'h' ? 3_600_000 : 86_400_000;
+    const deltaMs = Math.round(amount * unitMs);
+    if (deltaMs <= 0 || deltaMs > MAX_RELATIVE_ONCE_MS) {
+      throw new Error(`Relative once schedule "${trimmed}" out of supported range`);
+    }
+    const fireAt = new Date(referenceNow.getTime() + deltaMs);
+    return {
+      fireAt,
+      isRelative: true,
+      canonical: `once@${fireAt.toISOString()}`,
+    };
+  }
+
+  // Reject `once:` without `+Nm/+Nh` explicitly with a helpful message
+  if (/^@?once:/i.test(trimmed)) {
+    throw new Error(
+      `Invalid relative once schedule "${trimmed}": expected once:+<N>m or once:+<N>h (e.g. once:+30m, once:+2h)`,
+    );
+  }
+
+  const absMatch = ABSOLUTE_ONCE_RE.exec(trimmed);
+  if (!absMatch) {
+    throw new Error(
+      `Invalid once schedule "${trimmed}": expected once@YYYY-MM-DD HH:MM, once@<ISO-8601>, or once:+<N>m/+<N>h`,
+    );
+  }
+  const targetStr = (absMatch[1] as string).trim();
+  const fireAt = parseTimestampInput(targetStr, 'once schedule');
+  return {
+    fireAt,
+    isRelative: false,
+    canonical: `once@${fireAt.toISOString()}`,
+  };
+}
+
+/**
+ * Resolves relative one-shot schedules (`once:+30m`, `once:+2h`) into a fixed ISO timestamp
+ * (`once@<ISO-8601>`) suitable for durable persistence. Validates all schedule forms.
+ */
+export function resolveScheduleForStorage(expression: string, now: Date = new Date()): string {
+  const trimmed = typeof expression === 'string' ? expression.trim() : '';
+  const once = parseOnceExpression(trimmed, now);
+  if (once) {
+    return once.isRelative ? once.canonical : trimmed;
+  }
+  parseSchedule(trimmed, now);
+  return trimmed;
+}
 
 function parseClockTime(hhStr: string, mmStr: string, raw: string): { hour: number; minute: number } {
   if (!/^\d{1,2}$/.test(hhStr) || !/^\d{2}$/.test(mmStr)) {
@@ -249,12 +416,34 @@ function parseCronField(field: string, spec: FieldSpec): { values: Set<number>; 
   return { values, isWildcard };
 }
 
-export function parseSchedule(expression: string): ParsedSchedule {
+export function parseSchedule(expression: string, referenceNow: Date = new Date()): ParsedSchedule {
+  if (typeof expression !== 'string' || !expression.trim()) {
+    throw new Error('Schedule must be a non-empty string');
+  }
+  const trimmed = expression.trim();
+  const once = parseOnceExpression(trimmed, referenceNow);
+  if (once) {
+    const dt = once.fireAt;
+    return {
+      kind: 'once',
+      raw: trimmed,
+      cron: once.canonical,
+      onceAt: dt,
+      minutes: new Set([dt.getMinutes()]),
+      hours: new Set([dt.getHours()]),
+      daysOfMonth: new Set([dt.getDate()]),
+      months: new Set([dt.getMonth() + 1]),
+      daysOfWeek: new Set([dt.getDay()]),
+      domWildcard: false,
+      dowWildcard: false,
+    };
+  }
+
   const cron = normalizeScheduleExpression(expression);
   const fields = cron.split(/\s+/);
   if (fields.length !== 5) {
     throw new Error(
-      `Invalid schedule "${expression}": expected 5 cron fields (minute hour dom month dow) or shorthand (hourly, daily, weekdays, weekly)`,
+      `Invalid schedule "${expression}": expected 5 cron fields (minute hour dom month dow), shorthand (hourly, daily, weekdays, weekly), or once@<datetime> / once:+<N>m`,
     );
   }
 
@@ -277,7 +466,8 @@ export function parseSchedule(expression: string): ParsedSchedule {
   });
 
   return {
-    raw: expression.trim(),
+    kind: 'cron',
+    raw: trimmed,
     cron: fields.join(' '),
     minutes: minuteField.values,
     hours: hourField.values,
@@ -289,16 +479,15 @@ export function parseSchedule(expression: string): ParsedSchedule {
   };
 }
 
-export function validateSchedule(expression: string): { valid: true; parsed: ParsedSchedule } | { valid: false; error: string } {
+export function validateSchedule(
+  expression: string,
+  referenceNow: Date = new Date(),
+): { valid: true; parsed: ParsedSchedule } | { valid: false; error: string } {
   try {
-    return { valid: true, parsed: parseSchedule(expression) };
+    return { valid: true, parsed: parseSchedule(expression, referenceNow) };
   } catch (err) {
     return { valid: false, error: err instanceof Error ? err.message : String(err) };
   }
-}
-
-function daysInMonth(year: number, month1Based: number): number {
-  return new Date(year, month1Based, 0).getDate();
 }
 
 function matchesDay(parsed: ParsedSchedule, year: number, month1Based: number, day: number): boolean {
@@ -318,9 +507,12 @@ function matchesDay(parsed: ParsedSchedule, year: number, month1Based: number, d
  * Returns `null` if no date matches within MAX_SEARCH_YEARS (e.g. Feb 31).
  */
 export function getNextRunTime(schedule: string | ParsedSchedule, after: Date = new Date()): Date | null {
-  const parsed = typeof schedule === 'string' ? parseSchedule(schedule) : schedule;
   if (!(after instanceof Date) || Number.isNaN(after.getTime())) {
     throw new Error('Invalid reference date for getNextRunTime');
+  }
+  const parsed = typeof schedule === 'string' ? parseSchedule(schedule, after) : schedule;
+  if (parsed.kind === 'once' && parsed.onceAt) {
+    return parsed.onceAt.getTime() > after.getTime() ? new Date(parsed.onceAt.getTime()) : null;
   }
 
   // Strictly after `after`: advance to the start of the next whole minute.
@@ -414,7 +606,7 @@ export function getNextRunTime(schedule: string | ParsedSchedule, after: Date = 
  * Computes up to `count` upcoming run times strictly after `after`.
  */
 export function getNextRunTimes(schedule: string | ParsedSchedule, count: number, after: Date = new Date()): Date[] {
-  const parsed = typeof schedule === 'string' ? parseSchedule(schedule) : schedule;
+  const parsed = typeof schedule === 'string' ? parseSchedule(schedule, after) : schedule;
   const results: Date[] = [];
   let ref = after;
   for (let i = 0; i < count; i += 1) {
@@ -427,20 +619,98 @@ export function getNextRunTimes(schedule: string | ParsedSchedule, count: number
 }
 
 /**
- * Pure helper for a future scheduler loop (step 2): returns enabled automations
- * whose next run after `since` is <= `now`.
+ * Computes the effective next run instant for an automation definition, accounting for:
+ * - `enabled === false` -> null
+ * - `notAfter` deadline -> null when past deadline or scheduled run exceeds it
+ * - `nextRetryAt` -> takes precedence if earlier than the next regular schedule
  */
-export function findDueAutomations<T extends { schedule: string; enabled: boolean }>(
+export function getEffectiveNextRunTime(
+  item: {
+    schedule: string;
+    enabled: boolean;
+    notAfter?: string;
+    nextRetryAt?: string;
+    retryPolicy?: { deadlineIso?: string };
+  },
+  after: Date = new Date(),
+): Date | null {
+  if (!item.enabled) return null;
+
+  let notAfterMs: number | null = null;
+  if (item.notAfter) {
+    try {
+      notAfterMs = parseTimestampInput(item.notAfter, 'notAfter').getTime();
+    } catch {
+      notAfterMs = null;
+    }
+  }
+  if (notAfterMs !== null && after.getTime() > notAfterMs) {
+    return null;
+  }
+
+  let scheduledNext: Date | null = null;
+  try {
+    const candidate = getNextRunTime(item.schedule, after);
+    if (candidate && (notAfterMs === null || candidate.getTime() <= notAfterMs)) {
+      scheduledNext = candidate;
+    }
+  } catch {
+    scheduledNext = null;
+  }
+
+  let retryNext: Date | null = null;
+  if (item.nextRetryAt) {
+    try {
+      const candidate = parseTimestampInput(item.nextRetryAt, 'nextRetryAt');
+      let retryCap = notAfterMs;
+      if (item.retryPolicy?.deadlineIso) {
+        try {
+          const dlMs = parseTimestampInput(item.retryPolicy.deadlineIso, 'deadlineIso').getTime();
+          retryCap = retryCap === null ? dlMs : Math.min(retryCap, dlMs);
+        } catch {
+          // Ignore malformed deadline
+        }
+      }
+      if (retryCap === null || candidate.getTime() <= retryCap) {
+        retryNext = candidate;
+      }
+    } catch {
+      retryNext = null;
+    }
+  }
+
+  if (scheduledNext && retryNext) {
+    return retryNext.getTime() <= scheduledNext.getTime() ? retryNext : scheduledNext;
+  }
+  return retryNext ?? scheduledNext;
+}
+
+/**
+ * Pure helper for the scheduler loop: returns enabled automations
+ * whose next run after `since` is <= `now` (and within `notAfter` if set).
+ */
+export function findDueAutomations<
+  T extends { schedule: string; enabled: boolean; notAfter?: string },
+>(
   automations: readonly T[],
   since: Date,
   now: Date,
 ): T[] {
   const due: T[] = [];
+  const nowMs = now.getTime();
   for (const item of automations) {
     if (!item.enabled) continue;
+    if (item.notAfter) {
+      try {
+        const notAfterMs = parseTimestampInput(item.notAfter, 'notAfter').getTime();
+        if (nowMs > notAfterMs) continue;
+      } catch {
+        // Ignore malformed notAfter
+      }
+    }
     try {
       const next = getNextRunTime(item.schedule, since);
-      if (next && next.getTime() <= now.getTime()) {
+      if (next && next.getTime() <= nowMs) {
         due.push(item);
       }
     } catch {

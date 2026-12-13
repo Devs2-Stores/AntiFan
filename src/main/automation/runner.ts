@@ -1,14 +1,22 @@
 /**
- * Local Automation Runner — command executor, precheck gate, timeout & tail capture.
+ * Local Automation Runner — action executor (shell, terminal-prompt, agent-turn),
+ * zero-credit precheck gate, SpawnQueue RAM-gate, timeout & tail capture.
  *
  * Semantics:
- * - Precheck: optional shell command with default 60s timeout. Must exit 0 for the main
- *   command to run. Non-zero exit, error, or timeout records `status: 'skipped_precheck'`
- *   and does not run the main command.
+ * - Precheck: optional shell command with default 60s timeout. Must exit 0 and not emit
+ *   a standalone `SKIP` / `NO_WORK` signal on stdout for the main action to run.
+ *   Non-zero exit, error, timeout, or `SKIP`/`NO_WORK` records `status: 'skipped_precheck'`
+ *   and does not run the main action (for `agent-turn`, precheck runs BEFORE SpawnQueue
+ *   so skipped runs consume zero tokens and zero agent processes).
  * - Run-now (`trigger: 'manual'`): skips precheck by default unless `skipPrecheck: false`.
  * - Scheduled (`trigger: 'scheduled'`): runs precheck by default unless `skipPrecheck: true`.
- * - Output capture: retains only the last `maxTailBytes` (default 16 KB) of stdout and stderr
- *   so noisy jobs cannot exhaust memory or bloat JSONL history.
+ * - Action kinds:
+ *   - `'shell'` (default): executes `automation.command` via shell (SpawnQueue RAM-gated).
+ *   - `'terminal-prompt'`: delivers `automation.prompt` into an existing live terminal
+ *     through `deliverTerminalPrompt` adapter (**0 MB additional RAM**, bypasses SpawnQueue).
+ *   - `'agent-turn'`: executes headless CLI turn (`omp | agy | claude | codex`) through
+ *     SpawnQueue RAM-gate after zero-credit precheck passes.
+ * - Output capture: retains only the last `maxTailBytes` (default 16 KB) of stdout and stderr.
  * - Timeout: terminates the entire child process tree (`taskkill /T /F` on Windows,
  *   process group `SIGKILL` on POSIX) and records `status: 'timeout'`.
  */
@@ -21,15 +29,43 @@ import {
   probeMachinePressure,
   type MachinePressureProbeOptions,
   type MachinePressureVerdict,
+  type SpawnWorkerKind,
 } from '../spawn/machine-pressure-probe';
 import { getSharedSpawnQueue, type ISpawnQueue } from '../spawn/spawn-queue';
 import {
   DEFAULT_OUTPUT_TAIL_BYTES,
   DEFAULT_PRECHECK_TIMEOUT_SEC,
+  type AgentTurnConfig,
+  type AutomationActionKind,
+  type AutomationDefinition,
   type AutomationRunRecord,
   type AutomationRunStatus,
   type AutomationTrigger,
+  type DeliverTerminalPromptFn,
+  type DeliverTerminalPromptResult,
 } from './types';
+
+type CrossSpawnFn = (
+  command: string,
+  args: readonly string[],
+  options?: cp.SpawnOptions,
+) => cp.ChildProcess;
+
+let cachedCrossSpawn: CrossSpawnFn | null | undefined;
+
+function getCrossSpawn(): CrossSpawnFn | null {
+  if (cachedCrossSpawn !== undefined) return cachedCrossSpawn;
+  try {
+    // `cross-spawn` is declared in package.json dependencies and safely handles
+    // Windows .cmd/.bat/.exe argument quoting without invoking an intermediate shell.
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const mod = require('cross-spawn') as CrossSpawnFn | { default?: CrossSpawnFn };
+    cachedCrossSpawn = typeof mod === 'function' ? mod : typeof mod?.default === 'function' ? mod.default : null;
+  } catch {
+    cachedCrossSpawn = null;
+  }
+  return cachedCrossSpawn;
+}
 
 export class BoundedTailBuffer {
   private readonly maxBytes: number;
@@ -115,6 +151,92 @@ export interface CommandExecResult {
   error?: string;
 }
 
+export interface AgentTurnInvocation {
+  command: string;
+  args: string[];
+}
+
+export interface AgentTurnExecutorRequest {
+  automation: AutomationDefinition;
+  config: AgentTurnConfig;
+  prompt: string;
+  cwd?: string;
+  timeoutMs: number;
+  maxTailBytes: number;
+  env?: NodeJS.ProcessEnv;
+}
+
+export type AgentTurnExecutorFn = (req: AgentTurnExecutorRequest) => Promise<CommandExecResult>;
+
+export function buildAgentTurnInvocation(config: AgentTurnConfig, prompt: string): AgentTurnInvocation {
+  const extra = Array.isArray(config.extraArgs)
+    ? config.extraArgs.filter((arg) => typeof arg === 'string' && arg.length > 0)
+    : [];
+  const model = config.model?.trim() || undefined;
+
+  switch (config.cli) {
+    case 'omp':
+      return {
+        command: 'omp',
+        args: [...(model ? ['--model', model] : []), ...extra, '-p', prompt],
+      };
+    case 'agy':
+      return {
+        command: 'agy',
+        args: [...(model ? ['--model', model] : []), ...extra, '-p', prompt],
+      };
+    case 'claude':
+      return {
+        command: 'claude',
+        args: [...(model ? ['--model', model] : []), ...extra, '-p', prompt],
+      };
+    case 'codex':
+      return {
+        command: 'codex',
+        args: ['exec', ...(model ? ['--model', model] : []), ...extra, prompt],
+      };
+  }
+}
+
+/**
+ * Inspects precheck stdout for explicit zero-credit skip markers (`SKIP` or `NO_WORK`).
+ * Matches a non-empty trimmed line starting with `SKIP` or `NO_WORK` as a standalone token
+ * (e.g. `SKIP`, `NO_WORK`, `SKIP: no new items`, `NO_WORK - clean`).
+ */
+export function detectPrecheckSkipSignal(stdout: string): string | null {
+  if (!stdout) return null;
+  const lines = stdout.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const trimmed = (lines[i] ?? '').trim();
+    if (!trimmed) continue;
+    const match = /^(SKIP|NO_WORK)(?:$|\s|:|-)/i.exec(trimmed);
+    if (match) {
+      return trimmed;
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolves the SpawnQueue worker kind for an automation.
+ * Returns `null` for `'terminal-prompt'` because writing to an existing live PTY consumes 0 MB RAM.
+ */
+export function resolveAutomationWorkerKind(
+  automation: Pick<AutomationDefinition, 'actionKind' | 'agentTurn'>,
+): SpawnWorkerKind | null {
+  const kind: AutomationActionKind = automation.actionKind ?? 'shell';
+  if (kind === 'terminal-prompt') {
+    return null;
+  }
+  if (kind === 'agent-turn') {
+    const cli = automation.agentTurn?.cli;
+    if (cli === 'agy') return 'agy';
+    if (cli === 'omp') return 'omp';
+    return 'headless';
+  }
+  return 'automation';
+}
+
 function killProcessTree(child: cp.ChildProcess): void {
   const pid = child.pid;
   if (!pid) {
@@ -152,29 +274,39 @@ function killProcessTree(child: cp.ChildProcess): void {
   }
 }
 
-export function executeShellCommand(command: string, options: CommandExecOptions): Promise<CommandExecResult> {
+function validateWorkingDir(cwd?: string): CommandExecResult | null {
+  if (!cwd) return null;
+  let stat: fs.Stats | null = null;
+  try {
+    stat = fs.statSync(cwd);
+  } catch {
+    stat = null;
+  }
+  if (!stat || !stat.isDirectory()) {
+    return {
+      exitCode: null,
+      signal: null,
+      timedOut: false,
+      stdoutTail: '',
+      stderrTail: '',
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      error: `Working directory does not exist: ${cwd}`,
+    };
+  }
+  return null;
+}
+
+function runChildProcess(
+  spawnFn: () => cp.ChildProcess,
+  options: CommandExecOptions,
+): Promise<CommandExecResult> {
   const maxTailBytes = options.maxTailBytes ?? DEFAULT_OUTPUT_TAIL_BYTES;
   const timeoutMs = Math.max(1, Math.floor(options.timeoutMs));
 
-  if (options.cwd) {
-    let stat: fs.Stats | null = null;
-    try {
-      stat = fs.statSync(options.cwd);
-    } catch {
-      stat = null;
-    }
-    if (!stat || !stat.isDirectory()) {
-      return Promise.resolve({
-        exitCode: null,
-        signal: null,
-        timedOut: false,
-        stdoutTail: '',
-        stderrTail: '',
-        stdoutTruncated: false,
-        stderrTruncated: false,
-        error: `Working directory does not exist: ${options.cwd}`,
-      });
-    }
+  const cwdError = validateWorkingDir(options.cwd);
+  if (cwdError) {
+    return Promise.resolve(cwdError);
   }
 
   return new Promise<CommandExecResult>((resolve) => {
@@ -204,14 +336,7 @@ export function executeShellCommand(command: string, options: CommandExecOptions
 
     let child: cp.ChildProcess;
     try {
-      child = cp.spawn(command, {
-        cwd: options.cwd,
-        env: options.env ?? process.env,
-        shell: true,
-        windowsHide: true,
-        detached: process.platform !== 'win32',
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
+      child = spawnFn();
     } catch (err) {
       spawnError = err instanceof Error ? err.message : String(err);
       resolve({
@@ -254,6 +379,72 @@ export function executeShellCommand(command: string, options: CommandExecOptions
   });
 }
 
+export function executeShellCommand(command: string, options: CommandExecOptions): Promise<CommandExecResult> {
+  return runChildProcess(
+    () =>
+      cp.spawn(command, {
+        cwd: options.cwd,
+        env: options.env ?? process.env,
+        shell: true,
+        windowsHide: true,
+        detached: process.platform !== 'win32',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }),
+    options,
+  );
+}
+
+/**
+ * Executes a direct argv command without shell interpolation (safe for arbitrary prompts).
+ * Uses `cross-spawn` on Windows so `.cmd`/`.bat`/`.exe` shims resolve cleanly without shell injection.
+ */
+export function executeArgvCommand(
+  command: string,
+  args: readonly string[],
+  options: CommandExecOptions,
+): Promise<CommandExecResult> {
+  const spawnOpts: cp.SpawnOptions = {
+    cwd: options.cwd,
+    env: options.env ?? process.env,
+    windowsHide: true,
+    detached: process.platform !== 'win32',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  };
+  return runChildProcess(() => {
+    const crossSpawn = getCrossSpawn();
+    if (crossSpawn) {
+      return crossSpawn(command, args, spawnOpts);
+    }
+    return cp.spawn(command, [...args], { ...spawnOpts, shell: false });
+  }, options);
+}
+
+function withPromiseTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`${label} timed out after ${Math.ceil(timeoutMs / 1000)}s`));
+    }, Math.max(1, Math.floor(timeoutMs)));
+    timer.unref?.();
+    promise.then(
+      (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
 export interface RunAutomationOptions {
   /** 'manual' (default for run-now) skips precheck unless skipPrecheck is explicitly false. */
   trigger?: AutomationTrigger;
@@ -271,6 +462,99 @@ export interface RunAutomationOptions {
   skipSpawnGate?: boolean;
   /** When true (default), enqueue into the FIFO spawn queue under host pressure instead of failing. */
   queueOnPressure?: boolean;
+  /** Adapter injected by Electron main process for `'terminal-prompt'` actions (0 MB RAM). */
+  deliverTerminalPrompt?: DeliverTerminalPromptFn;
+  /** Optional executor override for `'agent-turn'` actions (useful for tests or custom CLI routing). */
+  agentTurnExecutor?: AgentTurnExecutorFn;
+  /** 1-based retry attempt number when invoked via retryPolicy. */
+  retryAttempt?: number;
+}
+
+interface PrecheckOutcome {
+  ran: boolean;
+  skipped: boolean;
+  record?: AutomationRunRecord;
+  exitCode?: number | null;
+  timedOut?: boolean;
+  stderrTail?: string;
+}
+
+async function runPrecheckGate(
+  automation: AutomationDefinition,
+  ctx: {
+    runId: string;
+    startMs: number;
+    startedAt: string;
+    trigger: AutomationTrigger;
+    actionKind: AutomationActionKind;
+    maxTailBytes: number;
+    env?: NodeJS.ProcessEnv;
+    retryAttempt?: number;
+  },
+): Promise<PrecheckOutcome> {
+  if (!automation.precheck) {
+    return { ran: false, skipped: false };
+  }
+  const precheckTimeoutMs = (automation.precheckTimeout ?? DEFAULT_PRECHECK_TIMEOUT_SEC) * 1000;
+  const precheckResult = await executeShellCommand(automation.precheck, {
+    cwd: automation.cwd,
+    timeoutMs: precheckTimeoutMs,
+    maxTailBytes: ctx.maxTailBytes,
+    env: ctx.env,
+  });
+
+  const skipSignal =
+    !precheckResult.timedOut && !precheckResult.error && precheckResult.exitCode === 0
+      ? detectPrecheckSkipSignal(precheckResult.stdoutTail)
+      : null;
+
+  if (precheckResult.timedOut || precheckResult.error || precheckResult.exitCode !== 0 || skipSignal !== null) {
+    const endMs = Date.now();
+    const errorDetail = precheckResult.timedOut
+      ? `Precheck timed out after ${automation.precheckTimeout ?? DEFAULT_PRECHECK_TIMEOUT_SEC}s`
+      : skipSignal !== null
+        ? `Precheck signaled skip (${skipSignal})`
+        : precheckResult.error;
+    const record: AutomationRunRecord = {
+      runId: ctx.runId,
+      automationId: automation.id,
+      automationName: automation.name,
+      trigger: ctx.trigger,
+      ...(automation.actionKind ? { actionKind: ctx.actionKind } : {}),
+      startedAt: ctx.startedAt,
+      endedAt: new Date(endMs).toISOString(),
+      durationMs: Math.max(0, endMs - ctx.startMs),
+      exitCode: precheckResult.exitCode,
+      signal: precheckResult.signal,
+      status: 'skipped_precheck',
+      stdoutTail: precheckResult.stdoutTail,
+      stderrTail: precheckResult.stderrTail,
+      stdoutTruncated: precheckResult.stdoutTruncated,
+      stderrTruncated: precheckResult.stderrTruncated,
+      precheckRan: true,
+      precheckExitCode: precheckResult.exitCode,
+      precheckTimedOut: precheckResult.timedOut,
+      precheckStderrTail: precheckResult.stderrTail,
+      ...(ctx.retryAttempt ? { retryAttempt: ctx.retryAttempt } : {}),
+      ...(errorDetail ? { error: errorDetail } : {}),
+    };
+    return {
+      ran: true,
+      skipped: true,
+      record,
+      exitCode: precheckResult.exitCode,
+      timedOut: precheckResult.timedOut,
+      stderrTail: precheckResult.stderrTail,
+    };
+  }
+
+  return {
+    ran: true,
+    skipped: false,
+    exitCode: precheckResult.exitCode,
+    timedOut: precheckResult.timedOut,
+    stderrTail: precheckResult.stderrTail,
+  };
 }
 
 export async function runAutomation(
@@ -283,6 +567,7 @@ export async function runAutomation(
     throw new Error(`Automation "${id}" not found`);
   }
 
+  const actionKind: AutomationActionKind = automation.actionKind ?? 'shell';
   const trigger: AutomationTrigger = options.trigger ?? 'manual';
   const skipPrecheck = options.skipPrecheck ?? (trigger === 'manual');
   const maxTailBytes = options.maxTailBytes ?? DEFAULT_OUTPUT_TAIL_BYTES;
@@ -291,11 +576,36 @@ export async function runAutomation(
   const startMs = Date.now();
   const startedAt = new Date(startMs).toISOString();
 
-  if (options.skipSpawnGate !== true) {
+  const precheckCtx = {
+    runId,
+    startMs,
+    startedAt,
+    trigger,
+    actionKind,
+    maxTailBytes,
+    env: options.env,
+    retryAttempt: options.retryAttempt,
+  };
+
+  let precheckOutcome: PrecheckOutcome = { ran: false, skipped: false };
+
+  // For agent-turn and terminal-prompt, evaluate zero-credit precheck BEFORE touching SpawnQueue
+  // so SKIP / NO_WORK / non-zero precheck exits without spending tokens or reserving agent RAM.
+  if (!skipPrecheck && automation.precheck && (actionKind === 'agent-turn' || actionKind === 'terminal-prompt')) {
+    precheckOutcome = await runPrecheckGate(automation, precheckCtx);
+    if (precheckOutcome.skipped && precheckOutcome.record) {
+      store.appendRun(precheckOutcome.record);
+      return precheckOutcome.record;
+    }
+  }
+
+  const workerKind = resolveAutomationWorkerKind(automation);
+
+  if (workerKind !== null && options.skipSpawnGate !== true) {
     const queue = options.spawnQueue ?? getSharedSpawnQueue();
     const probeFn = options.probePressure ?? probeMachinePressure;
     const probe = await probeFn({
-      workerKind: 'automation',
+      workerKind,
       inFlightReservedMb: queue.getInFlightReservedMb(),
     });
     if (!probe.ok) {
@@ -303,7 +613,7 @@ export async function runAutomation(
       if (options.queueOnPressure !== false) {
         const enq = queue.enqueue({
           source: 'automation',
-          kind: 'automation',
+          kind: workerKind,
           dedupeKey: `automation:${automation.id}`,
           label: automation.name,
           reasons: probe.reasons,
@@ -311,8 +621,9 @@ export async function runAutomation(
           payload: {
             automationId: automation.id,
             trigger,
-            skipPrecheck,
+            skipPrecheck: precheckOutcome.ran ? true : skipPrecheck,
             maxTailBytes,
+            ...(options.retryAttempt ? { retryAttempt: options.retryAttempt } : {}),
           },
         });
         const queuedRecord: AutomationRunRecord = {
@@ -320,6 +631,7 @@ export async function runAutomation(
           automationId: automation.id,
           automationName: automation.name,
           trigger,
+          ...(automation.actionKind ? { actionKind } : {}),
           startedAt,
           endedAt: new Date(endMs).toISOString(),
           durationMs: Math.max(0, endMs - startMs),
@@ -330,9 +642,17 @@ export async function runAutomation(
           stderrTail: '',
           stdoutTruncated: false,
           stderrTruncated: false,
-          precheckRan: false,
+          precheckRan: precheckOutcome.ran,
+          ...(precheckOutcome.ran
+            ? {
+                precheckExitCode: precheckOutcome.exitCode,
+                precheckTimedOut: precheckOutcome.timedOut,
+                precheckStderrTail: precheckOutcome.stderrTail,
+              }
+            : {}),
           ticketId: enq.ticketId,
           queuePosition: enq.position,
+          ...(options.retryAttempt ? { retryAttempt: options.retryAttempt } : {}),
           error: `Queued (ticket ${enq.ticketId}, position ${enq.position}): ${probe.reasons.join('; ')}`,
         };
         store.appendRun(queuedRecord);
@@ -343,6 +663,7 @@ export async function runAutomation(
         automationId: automation.id,
         automationName: automation.name,
         trigger,
+        ...(automation.actionKind ? { actionKind } : {}),
         startedAt,
         endedAt: new Date(endMs).toISOString(),
         durationMs: Math.max(0, endMs - startMs),
@@ -353,71 +674,165 @@ export async function runAutomation(
         stderrTail: '',
         stdoutTruncated: false,
         stderrTruncated: false,
-        precheckRan: false,
-        error: `Blocked by host pressure (pass queueOnPressure:true to enqueue): ${probe.reasons.join('; ')}`,
+        precheckRan: precheckOutcome.ran,
+        ...(options.retryAttempt ? { retryAttempt: options.retryAttempt } : {}),
+        error: `RAM_GATE: Blocked by host pressure (pass queueOnPressure:true to enqueue): ${probe.reasons.join('; ')}`,
       };
       store.appendRun(blockedRecord);
       return blockedRecord;
     }
-    queue.recordImmediateSpawn('automation', probe.estimatedMb, `auto-${runId}`);
+    queue.recordImmediateSpawn(workerKind, probe.estimatedMb, `auto-${runId}`);
   }
 
-  let precheckRan = false;
-  let precheckExitCode: number | null | undefined;
-  let precheckTimedOut: boolean | undefined;
-  let precheckStderrTail: string | undefined;
-
-  if (!skipPrecheck && automation.precheck) {
-    precheckRan = true;
-    const precheckTimeoutMs = (automation.precheckTimeout ?? DEFAULT_PRECHECK_TIMEOUT_SEC) * 1000;
-    const precheckResult = await executeShellCommand(automation.precheck, {
-      cwd: automation.cwd,
-      timeoutMs: precheckTimeoutMs,
-      maxTailBytes,
-      env: options.env,
-    });
-
-    precheckExitCode = precheckResult.exitCode;
-    precheckTimedOut = precheckResult.timedOut;
-    precheckStderrTail = precheckResult.stderrTail;
-
-    if (precheckResult.timedOut || precheckResult.error || precheckResult.exitCode !== 0) {
-      const endMs = Date.now();
-      const errorDetail = precheckResult.timedOut
-        ? `Precheck timed out after ${automation.precheckTimeout ?? DEFAULT_PRECHECK_TIMEOUT_SEC}s`
-        : precheckResult.error;
-      const record: AutomationRunRecord = {
-        runId,
-        automationId: automation.id,
-        automationName: automation.name,
-        trigger,
-        startedAt,
-        endedAt: new Date(endMs).toISOString(),
-        durationMs: Math.max(0, endMs - startMs),
-        exitCode: precheckResult.exitCode,
-        signal: precheckResult.signal,
-        status: 'skipped_precheck',
-        stdoutTail: precheckResult.stdoutTail,
-        stderrTail: precheckResult.stderrTail,
-        stdoutTruncated: precheckResult.stdoutTruncated,
-        stderrTruncated: precheckResult.stderrTruncated,
-        precheckRan: true,
-        precheckExitCode,
-        precheckTimedOut,
-        precheckStderrTail,
-        ...(errorDetail ? { error: errorDetail } : {}),
-      };
-      store.appendRun(record);
-      return record;
+  // Standard shell precheck runs here to preserve legacy ordering for shell jobs.
+  if (!precheckOutcome.ran && !skipPrecheck && automation.precheck) {
+    precheckOutcome = await runPrecheckGate(automation, precheckCtx);
+    if (precheckOutcome.skipped && precheckOutcome.record) {
+      store.appendRun(precheckOutcome.record);
+      return precheckOutcome.record;
     }
   }
 
-  const mainResult = await executeShellCommand(automation.command, {
-    cwd: automation.cwd,
-    timeoutMs: automation.timeout * 1000,
-    maxTailBytes,
-    env: options.env,
-  });
+  // Execute action according to actionKind
+  if (actionKind === 'terminal-prompt') {
+    const prompt = automation.prompt?.trim() ?? '';
+    const adapter = options.deliverTerminalPrompt;
+    let status: AutomationRunStatus = 'failed';
+    let exitCode: number | null = 1;
+    let stdoutTail = '';
+    let stderrTail = '';
+    let errorDetail: string | undefined;
+    let terminalSessionId: string | undefined;
+
+    if (!prompt) {
+      errorDetail = 'Automation prompt is empty for actionKind "terminal-prompt"';
+    } else if (!adapter) {
+      errorDetail =
+        'Terminal prompt delivery adapter is not configured (requires running AntiFan main process)';
+    } else {
+      try {
+        const delivery: DeliverTerminalPromptResult = await withPromiseTimeout(
+          adapter({
+            sessionId: automation.terminalTarget?.sessionId,
+            projectId: automation.terminalTarget?.projectId,
+            labelMatch: automation.terminalTarget?.labelMatch,
+            prompt,
+          }),
+          automation.timeout * 1000,
+          'Terminal prompt delivery',
+        );
+        terminalSessionId = delivery.sessionId;
+        if (delivery.delivered) {
+          status = 'ok';
+          exitCode = 0;
+          stdoutTail =
+            delivery.detail ??
+            `Delivered prompt to terminal${delivery.sessionId ? ` (${delivery.sessionId})` : ''}`;
+        } else {
+          status = 'failed';
+          exitCode = 1;
+          errorDetail = delivery.detail ?? 'No matching live terminal session found';
+          stderrTail = errorDetail;
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        status = msg.includes('timed out') ? 'timeout' : 'failed';
+        exitCode = null;
+        errorDetail = msg;
+        stderrTail = msg;
+      }
+    }
+
+    const endMs = Date.now();
+    const record: AutomationRunRecord = {
+      runId,
+      automationId: automation.id,
+      automationName: automation.name,
+      trigger,
+      actionKind,
+      startedAt,
+      endedAt: new Date(endMs).toISOString(),
+      durationMs: Math.max(0, endMs - startMs),
+      exitCode,
+      signal: null,
+      status,
+      stdoutTail,
+      stderrTail,
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      precheckRan: precheckOutcome.ran,
+      ...(precheckOutcome.ran
+        ? {
+            precheckExitCode: precheckOutcome.exitCode,
+            precheckTimedOut: precheckOutcome.timedOut,
+            precheckStderrTail: precheckOutcome.stderrTail,
+          }
+        : {}),
+      ...(terminalSessionId ? { terminalSessionId } : {}),
+      ...(options.retryAttempt ? { retryAttempt: options.retryAttempt } : {}),
+      ...(errorDetail ? { error: errorDetail } : {}),
+    };
+    store.appendRun(record);
+    return record;
+  }
+
+  let mainResult: CommandExecResult;
+  if (actionKind === 'agent-turn') {
+    const prompt = automation.prompt?.trim() ?? '';
+    const config = automation.agentTurn;
+    if (!prompt || !config) {
+      mainResult = {
+        exitCode: null,
+        signal: null,
+        timedOut: false,
+        stdoutTail: '',
+        stderrTail: '',
+        stdoutTruncated: false,
+        stderrTruncated: false,
+        error: !prompt
+          ? 'Automation prompt is empty for actionKind "agent-turn"'
+          : 'Automation agentTurn config is missing for actionKind "agent-turn"',
+      };
+    } else if (options.agentTurnExecutor) {
+      try {
+        mainResult = await options.agentTurnExecutor({
+          automation,
+          config,
+          prompt,
+          cwd: automation.cwd,
+          timeoutMs: automation.timeout * 1000,
+          maxTailBytes,
+          env: options.env,
+        });
+      } catch (err) {
+        mainResult = {
+          exitCode: null,
+          signal: null,
+          timedOut: false,
+          stdoutTail: '',
+          stderrTail: '',
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    } else {
+      const invocation = buildAgentTurnInvocation(config, prompt);
+      mainResult = await executeArgvCommand(invocation.command, invocation.args, {
+        cwd: automation.cwd,
+        timeoutMs: automation.timeout * 1000,
+        maxTailBytes,
+        env: options.env,
+      });
+    }
+  } else {
+    mainResult = await executeShellCommand(automation.command, {
+      cwd: automation.cwd,
+      timeoutMs: automation.timeout * 1000,
+      maxTailBytes,
+      env: options.env,
+    });
+  }
 
   const endMs = Date.now();
   let status: AutomationRunStatus;
@@ -430,7 +845,7 @@ export async function runAutomation(
   }
 
   const errorDetail = mainResult.timedOut
-    ? `Command timed out after ${automation.timeout}s`
+    ? `${actionKind === 'agent-turn' ? 'Agent turn' : 'Command'} timed out after ${automation.timeout}s`
     : mainResult.error;
 
   const record: AutomationRunRecord = {
@@ -438,6 +853,7 @@ export async function runAutomation(
     automationId: automation.id,
     automationName: automation.name,
     trigger,
+    ...(automation.actionKind ? { actionKind } : {}),
     startedAt,
     endedAt: new Date(endMs).toISOString(),
     durationMs: Math.max(0, endMs - startMs),
@@ -448,8 +864,15 @@ export async function runAutomation(
     stderrTail: mainResult.stderrTail,
     stdoutTruncated: mainResult.stdoutTruncated,
     stderrTruncated: mainResult.stderrTruncated,
-    precheckRan,
-    ...(precheckRan ? { precheckExitCode, precheckTimedOut, precheckStderrTail } : {}),
+    precheckRan: precheckOutcome.ran,
+    ...(precheckOutcome.ran
+      ? {
+          precheckExitCode: precheckOutcome.exitCode,
+          precheckTimedOut: precheckOutcome.timedOut,
+          precheckStderrTail: precheckOutcome.stderrTail,
+        }
+      : {}),
+    ...(options.retryAttempt ? { retryAttempt: options.retryAttempt } : {}),
     ...(errorDetail ? { error: errorDetail } : {}),
   };
 

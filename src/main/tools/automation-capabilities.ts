@@ -5,7 +5,7 @@
  */
 
 import { CapabilityError } from '../../shared/control-plane-contracts';
-import { getNextRunTime } from '../automation/schedule';
+import { getEffectiveNextRunTime } from '../automation/schedule';
 import { getAutomationScheduler, getAutomationStore } from '../automation/service';
 import type { AutomationStore } from '../automation/store';
 import type { AutomationRunStatus } from '../automation/types';
@@ -91,7 +91,7 @@ export function registerAutomationCapabilities(
           let nextRunAt: string | null = null;
           if (a.enabled) {
             try {
-              const next = getNextRunTime(a.schedule, now);
+              const next = getEffectiveNextRunTime(a, now);
               nextRunAt = next ? next.toISOString() : null;
             } catch {
               nextRunAt = null;

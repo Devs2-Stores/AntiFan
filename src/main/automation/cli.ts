@@ -1,16 +1,20 @@
 /**
  * Local Automation Runner — CLI command parser & handlers.
- * Subcommands: list, show, create, edit, remove, enable, disable, run, runs.
+ * Subcommands: list, show, create, edit, remove, enable, disable, run, runs, import-schtasks.
  */
 
 import { importSchtasks } from './import-schtasks';
 import { runAutomation } from './runner';
-import { getNextRunTime, getNextRunTimes, parseSchedule } from './schedule';
+import { getEffectiveNextRunTime, getNextRunTimes, parseSchedule } from './schedule';
 import { AutomationStore } from './store';
 import {
   DEFAULT_AUTOMATION_TIMEOUT_SEC,
   DEFAULT_PRECHECK_TIMEOUT_SEC,
+  type AgentTurnCli,
+  type AutomationActionKind,
+  type AutomationRetryPolicy,
   type AutomationRunStatus,
+  type TerminalPromptTarget,
 } from './types';
 
 export interface CliIo {
@@ -43,10 +47,15 @@ const BOOL_FLAGS = new Set([
   'clear-cwd',
   'clear-precheck',
   'clear-precheck-timeout',
+  'clear-not-after',
+  'clear-retry',
+  'auto-disable',
+  'no-auto-disable',
   'with-precheck',
   'skip-precheck',
   'scheduled',
   'dry-run',
+  'preserve-enabled',
 ]);
 
 const VALUE_FLAGS = new Set([
@@ -54,11 +63,24 @@ const VALUE_FLAGS = new Set([
   'id',
   'name',
   'schedule',
+  'action-kind',
   'command',
+  'prompt',
+  'terminal-session',
+  'terminal-project',
+  'terminal-label',
+  'agent-cli',
+  'agent-model',
   'cwd',
   'precheck',
   'precheck-timeout',
   'timeout',
+  'not-after',
+  'max-retries',
+  'retry-delay',
+  'retry-backoff',
+  'retry-patterns',
+  'retry-deadline',
   'next',
   'limit',
   'status',
@@ -152,6 +174,72 @@ function getNumberFlag(flags: Map<string, string | boolean>, key: string): numbe
   return num;
 }
 
+function parseNumberCsvFlag(flags: Map<string, string | boolean>, key: string): number[] | undefined {
+  const raw = getStringFlag(flags, key);
+  if (raw === undefined) return undefined;
+  const nums = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((s) => {
+      const n = Number(s);
+      if (!Number.isFinite(n)) {
+        throw new UsageError(`Option --${key} must be a comma-separated list of numbers`);
+      }
+      return n;
+    });
+  return nums.length > 0 ? nums : undefined;
+}
+
+function parseStringCsvFlag(flags: Map<string, string | boolean>, key: string): string[] | undefined {
+  const raw = getStringFlag(flags, key);
+  if (raw === undefined) return undefined;
+  const list = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return list.length > 0 ? list : undefined;
+}
+
+function buildRetryPolicyFromFlags(flags: Map<string, string | boolean>): AutomationRetryPolicy | undefined {
+  const maxRetries = getNumberFlag(flags, 'max-retries');
+  const delayMinutes = getNumberFlag(flags, 'retry-delay');
+  const backoffMinutes = parseNumberCsvFlag(flags, 'retry-backoff');
+  const retryOnPatterns = parseStringCsvFlag(flags, 'retry-patterns');
+  const deadlineIso = getStringFlag(flags, 'retry-deadline');
+  if (
+    maxRetries === undefined &&
+    delayMinutes === undefined &&
+    backoffMinutes === undefined &&
+    retryOnPatterns === undefined &&
+    deadlineIso === undefined
+  ) {
+    return undefined;
+  }
+  if (maxRetries === undefined) {
+    throw new UsageError('--max-retries is required when specifying retry options');
+  }
+  return {
+    maxRetries,
+    ...(delayMinutes !== undefined ? { delayMinutes } : {}),
+    ...(backoffMinutes !== undefined ? { backoffMinutes } : {}),
+    ...(retryOnPatterns !== undefined ? { retryOnPatterns } : {}),
+    ...(deadlineIso !== undefined ? { deadlineIso } : {}),
+  };
+}
+
+function buildTerminalTargetFromFlags(flags: Map<string, string | boolean>): TerminalPromptTarget | undefined {
+  const sessionId = getStringFlag(flags, 'terminal-session');
+  const projectId = getStringFlag(flags, 'terminal-project');
+  const labelMatch = getStringFlag(flags, 'terminal-label');
+  if (!sessionId && !projectId && !labelMatch) return undefined;
+  return {
+    ...(sessionId ? { sessionId } : {}),
+    ...(projectId ? { projectId } : {}),
+    ...(labelMatch ? { labelMatch } : {}),
+  };
+}
+
 function formatLocalDate(date: Date | null): string {
   if (!date) return 'never';
   const pad = (n: number) => String(n).padStart(2, '0');
@@ -168,20 +256,25 @@ export function formatHelpText(): string {
     'Commands:',
     '  list     [--enabled | --disabled] [--json]',
     '  show     <id> [--next <N>] [--json]',
-    '  create   --name <name> --schedule <expr> --command <cmd>',
+    '  create   --name <name> --schedule <expr> (--command <cmd> | --action-kind <kind> --prompt <text>)',
     '           [--id <id>] [--cwd <dir>] [--precheck <cmd>]',
     `           [--precheck-timeout <sec=${DEFAULT_PRECHECK_TIMEOUT_SEC}>] [--timeout <sec=${DEFAULT_AUTOMATION_TIMEOUT_SEC}>]`,
+    '           [--agent-cli <omp|agy|claude|codex>] [--agent-model <model>]',
+    '           [--terminal-session <id>] [--terminal-project <id>] [--terminal-label <match>]',
+    '           [--not-after <iso|YYYY-MM-DD HH:MM>] [--auto-disable | --no-auto-disable]',
+    '           [--max-retries <N> --retry-delay <min> --retry-backoff <m1,m2> --retry-patterns <p1,p2> --retry-deadline <iso>]',
     '           [--disabled] [--json]',
-    '  edit     <id> [--name <name>] [--schedule <expr>] [--command <cmd>]',
+    '  edit     <id> [--name <name>] [--schedule <expr>] [--command <cmd>] [--prompt <text>]',
     '           [--cwd <dir> | --clear-cwd] [--precheck <cmd> | --clear-precheck]',
     '           [--precheck-timeout <sec> | --clear-precheck-timeout]',
+    '           [--not-after <ts> | --clear-not-after] [--clear-retry]',
     '           [--timeout <sec>] [--enable | --disable] [--json]',
     '  remove   <id> [--json]   (aliases: rm, delete)',
     '  enable   <id> [--json]',
     '  disable  <id> [--json]',
     '  run      <id> [--with-precheck | --skip-precheck] [--scheduled] [--json]',
     '           (manual run-now skips precheck by default; pass --with-precheck to enforce it)',
-    '  runs     [id] [--limit <N=20>] [--status <ok|failed|skipped_precheck|timeout|missed>] [--json]',
+    '  runs     [id] [--limit <N=20>] [--status <ok|failed|skipped_precheck|timeout|missed|queued>] [--json]',
     '  import-schtasks [--dry-run] [--filter <substring>] [--json]',
     '           (reads Windows Scheduled Tasks read-only and imports convertible tasks with enabled:false)',
     '',
@@ -193,6 +286,7 @@ export function formatHelpText(): string {
     'Schedule formats:',
     '  5-field cron: "*/5 * * * *", "30 5 * * *", "0 9 * * 1-5"',
     '  Shorthands:   hourly, hourly:15, daily, daily@05:30, weekdays, weekdays@08:30, weekly, weekly@mon:09:00',
+    '  One-shot:     once@2026-12-12 06:30, once@2026-12-12T06:30:00+07:00, once:+30m, once:+2h',
     '',
     'Exit codes:',
     '  0 = ok / skipped_precheck, 1 = error / failed run, 2 = usage error, 3 = command timeout',
@@ -246,7 +340,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
             let nextRun: Date | null = null;
             if (a.enabled) {
               try {
-                nextRun = getNextRunTime(a.schedule, now);
+                nextRun = getEffectiveNextRunTime(a, now);
               } catch {
                 nextRun = null;
               }
@@ -302,12 +396,18 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           `id:               ${def.id}`,
           `name:             ${def.name}`,
           `enabled:          ${def.enabled}`,
+          `actionKind:       ${def.actionKind ?? 'shell'}`,
           `schedule:         ${def.schedule} (cron: ${parsedSchedule.cron})`,
-          `command:          ${def.command}`,
+          `command:          ${def.command || '(none)'}`,
+          ...(def.prompt ? [`prompt:           ${def.prompt}`] : []),
+          ...(def.agentTurn ? [`agentTurn:        ${def.agentTurn.cli}${def.agentTurn.model ? ` (${def.agentTurn.model})` : ''}`] : []),
           `cwd:              ${def.cwd ?? '(default)'}`,
           `precheck:         ${def.precheck ?? '(none)'}`,
           `precheckTimeout:  ${def.precheckTimeout ?? DEFAULT_PRECHECK_TIMEOUT_SEC}s`,
           `timeout:          ${def.timeout}s`,
+          ...(def.notAfter ? [`notAfter:         ${def.notAfter}`] : []),
+          ...(def.retryPolicy ? [`retryPolicy:      maxRetries=${def.retryPolicy.maxRetries}`] : []),
+          ...(def.nextRetryAt ? [`nextRetryAt:      ${def.nextRetryAt} (retryCount=${def.retryCount ?? 0})`] : []),
           `nextRuns:         ${nextRuns.length > 0 ? nextRuns.map(formatLocalDate).join(', ') : def.enabled ? 'none' : 'disabled'}`,
           `recentRuns:       ${recentRuns.length === 0 ? 'none' : recentRuns.map((r) => `${r.startedAt} [${r.status}] (${r.durationMs}ms)`).join(' | ')}`,
         ];
@@ -318,24 +418,57 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       case 'create': {
         const name = getStringFlag(parsed.flags, 'name');
         const schedule = getStringFlag(parsed.flags, 'schedule');
+        const actionKind = getStringFlag(parsed.flags, 'action-kind') as AutomationActionKind | undefined;
         const commandStr = getStringFlag(parsed.flags, 'command');
-        if (!name || !schedule || !commandStr) {
+        const promptStr = getStringFlag(parsed.flags, 'prompt');
+        const effectiveKind = actionKind ?? 'shell';
+
+        if (!name || !schedule) {
+          throw new UsageError('create requires --name and --schedule');
+        }
+        if (effectiveKind === 'shell' && !commandStr) {
           throw new UsageError('create requires --name, --schedule, and --command');
         }
+        if ((effectiveKind === 'terminal-prompt' || effectiveKind === 'agent-turn') && !promptStr) {
+          throw new UsageError(`create with --action-kind ${effectiveKind} requires --prompt`);
+        }
+
+        const autoDisableFlag = getBoolFlag(parsed.flags, 'auto-disable');
+        const noAutoDisableFlag = getBoolFlag(parsed.flags, 'no-auto-disable');
+        if (autoDisableFlag && noAutoDisableFlag) {
+          throw new UsageError('Cannot pass both --auto-disable and --no-auto-disable');
+        }
+
+        const agentCli = getStringFlag(parsed.flags, 'agent-cli') as AgentTurnCli | undefined;
+        const agentModel = getStringFlag(parsed.flags, 'agent-model');
+        const agentTurn =
+          effectiveKind === 'agent-turn'
+            ? {
+                cli: (agentCli ?? 'agy') as AgentTurnCli,
+                ...(agentModel ? { model: agentModel } : {}),
+              }
+            : undefined;
 
         const created = store.create({
           id: getStringFlag(parsed.flags, 'id'),
           name,
           schedule,
-          command: commandStr,
+          ...(actionKind ? { actionKind } : {}),
+          command: commandStr ?? '',
+          prompt: promptStr,
+          terminalTarget: buildTerminalTargetFromFlags(parsed.flags),
+          agentTurn,
           cwd: getStringFlag(parsed.flags, 'cwd'),
           precheck: getStringFlag(parsed.flags, 'precheck'),
           precheckTimeout: getNumberFlag(parsed.flags, 'precheck-timeout'),
           timeout: getNumberFlag(parsed.flags, 'timeout'),
+          notAfter: getStringFlag(parsed.flags, 'not-after'),
+          autoDisableOnSuccess: autoDisableFlag ? true : noAutoDisableFlag ? false : undefined,
+          retryPolicy: buildRetryPolicyFromFlags(parsed.flags),
           enabled: !getBoolFlag(parsed.flags, 'disabled'),
         });
 
-        const nextRun = created.enabled ? getNextRunTime(created.schedule) : null;
+        const nextRun = created.enabled ? getEffectiveNextRunTime(created) : null;
         emit(
           { ...created, nextRunAt: nextRun ? nextRun.toISOString() : null },
           [
@@ -356,18 +489,32 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           throw new UsageError('Cannot pass both --enable and --disable');
         }
 
+        const autoDisableFlag = getBoolFlag(parsed.flags, 'auto-disable');
+        const noAutoDisableFlag = getBoolFlag(parsed.flags, 'no-auto-disable');
+        if (autoDisableFlag && noAutoDisableFlag) {
+          throw new UsageError('Cannot pass both --auto-disable and --no-auto-disable');
+        }
+
         const clearCwd = getBoolFlag(parsed.flags, 'clear-cwd');
         const clearPrecheck = getBoolFlag(parsed.flags, 'clear-precheck');
         const clearPrecheckTimeout = getBoolFlag(parsed.flags, 'clear-precheck-timeout');
+        const clearNotAfter = getBoolFlag(parsed.flags, 'clear-not-after');
+        const clearRetry = getBoolFlag(parsed.flags, 'clear-retry');
 
         const patch = {
           name: getStringFlag(parsed.flags, 'name'),
           schedule: getStringFlag(parsed.flags, 'schedule'),
+          actionKind: getStringFlag(parsed.flags, 'action-kind') as AutomationActionKind | undefined,
           command: getStringFlag(parsed.flags, 'command'),
+          prompt: getStringFlag(parsed.flags, 'prompt'),
+          terminalTarget: buildTerminalTargetFromFlags(parsed.flags),
           cwd: clearCwd ? null : getStringFlag(parsed.flags, 'cwd'),
           precheck: clearPrecheck ? null : getStringFlag(parsed.flags, 'precheck'),
           precheckTimeout: clearPrecheckTimeout ? null : getNumberFlag(parsed.flags, 'precheck-timeout'),
           timeout: getNumberFlag(parsed.flags, 'timeout'),
+          notAfter: clearNotAfter ? null : getStringFlag(parsed.flags, 'not-after'),
+          autoDisableOnSuccess: autoDisableFlag ? true : noAutoDisableFlag ? false : undefined,
+          retryPolicy: clearRetry ? null : buildRetryPolicyFromFlags(parsed.flags),
           enabled: enableFlag ? true : disableFlag ? false : undefined,
         };
         if (Object.values(patch).every((v) => v === undefined)) {
@@ -376,7 +523,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
         const updated = store.update(id, patch);
 
-        const nextRun = updated.enabled ? getNextRunTime(updated.schedule) : null;
+        const nextRun = updated.enabled ? getEffectiveNextRunTime(updated) : null;
         emit(
           { ...updated, nextRunAt: nextRun ? nextRun.toISOString() : null },
           [
@@ -451,7 +598,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         if (statusRaw !== undefined) {
           if (!VALID_STATUSES.has(statusRaw as AutomationRunStatus)) {
             throw new UsageError(
-              `Invalid --status "${statusRaw}": expected ok | failed | skipped_precheck | timeout | missed`,
+              `Invalid --status "${statusRaw}": expected ok | failed | skipped_precheck | timeout | missed | queued`,
             );
           }
           status = statusRaw as AutomationRunStatus;

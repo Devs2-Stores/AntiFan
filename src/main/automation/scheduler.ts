@@ -2,20 +2,43 @@
  * Local Automation Runner — main-process scheduler loop.
  *
  * Guarantees:
- * - Evaluates enabled automations on a fixed cadence (default: every 30 s) using `findDueAutomations`.
- * - Locks `inFlight` per `automationId` so a slow run never overlaps with the next tick or a manual run.
+ * - Smart wake timer: schedules `setTimeout` precisely for the earliest upcoming run, retry,
+ *   or `notAfter` deadline (bounded by an idle cap to catch external CLI edits and clock jumps)
+ *   and avoids redundant disk writes while idle.
+ * - One-shot (`once@`) bells & `notAfter` deadlines: auto-disable after succeeding or expiring.
+ * - Lightweight retry/backoff (`retryPolicy`): matches transient failure patterns (QUOTA, 429,
+ *   RATE_LIMIT, RAM_GATE, PRECONDITION_WAIT, TIMEOUT) and arms a single persisted `nextRetryAt`
+ *   within `deadlineIso`/`notAfter` without polling.
+ * - Locks `inFlight` per `automationId` so a slow run never overlaps with the next tick or manual run.
  * - Missed ticks (machine sleep or app shutdown): never bursts catch-up runs. Records one `missed`
  *   run entry and launches at most 1 execution for the missed window.
- * - Stops cleanly on app exit (clears interval immediately, refuses new launches, optional drain).
+ * - Stops cleanly on app exit (clears timer immediately, refuses new launches, optional drain).
  */
 
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { runAutomation, type RunAutomationOptions } from './runner';
-import { findDueAutomations, getNextRunTime } from './schedule';
+import {
+  resolveAutomationWorkerKind,
+  runAutomation,
+  type AgentTurnExecutorFn,
+  type RunAutomationOptions,
+} from './runner';
+import {
+  findDueAutomations,
+  getEffectiveNextRunTime,
+  getNextRunTime,
+  isOnceSchedule,
+  parseTimestampInput,
+} from './schedule';
 import { AutomationStore } from './store';
-import type { AutomationDefinition, AutomationRunRecord } from './types';
+import {
+  DEFAULT_RETRY_DELAY_MINUTES,
+  DEFAULT_RETRY_ON_PATTERNS,
+  type AutomationDefinition,
+  type AutomationRunRecord,
+  type DeliverTerminalPromptFn,
+} from './types';
 import {
   probeMachinePressure,
   type MachinePressureProbeOptions,
@@ -24,6 +47,10 @@ import {
 import { getSharedSpawnQueue, type ISpawnQueue, type SpawnTicket } from '../spawn/spawn-queue';
 
 export const DEFAULT_SCHEDULER_TICK_MS = 30_000;
+/** Max sleep between idle wake checks (detects out-of-process CLI edits or OS sleep/wake). */
+const DEFAULT_MAX_IDLE_WAKE_MS = 60_000;
+/** Min elapsed time before persisting an idle scheduler-state tick to disk (reduces SSD churn). */
+const IDLE_STATE_PERSIST_MIN_MS = 300_000;
 /**
  * Grace window past a single scheduled slot before a tick is classified as missed
  * (e.g. app was closed or the machine slept across the scheduled minute).
@@ -36,6 +63,11 @@ export type AutomationRunnerFn = (
   options?: RunAutomationOptions,
 ) => Promise<AutomationRunRecord>;
 
+export interface AutomationRuntimeAdapters {
+  deliverTerminalPrompt?: DeliverTerminalPromptFn;
+  agentTurnExecutor?: AgentTurnExecutorFn;
+}
+
 export interface AutomationSchedulerOptions {
   store: AutomationStore;
   tickIntervalMs?: number;
@@ -46,7 +78,7 @@ export interface AutomationSchedulerOptions {
   persistState?: boolean;
   /** Explicit starting cursor (overrides persisted state; useful in unit tests). */
   initialLastTickAt?: Date;
-  /** Optional listener invoked after any run (including missed records) completes. */
+  /** Optional listener invoked after any run (including missed/expired records) completes. */
   onRunRecorded?: (record: AutomationRunRecord) => void;
   /** Optional error logger; defaults to console.warn. */
   onError?: (message: string, err: unknown) => void;
@@ -56,6 +88,10 @@ export interface AutomationSchedulerOptions {
   probePressure?: (opts: MachinePressureProbeOptions) => Promise<MachinePressureVerdict>;
   /** Opt-out flag for hermetic scheduler unit tests that do not test RAM gating. */
   disableSpawnGate?: boolean;
+  /** Adapter injected from Electron main process for `'terminal-prompt'` actions (0 MB RAM). */
+  deliverTerminalPrompt?: DeliverTerminalPromptFn;
+  /** Optional executor override for `'agent-turn'` actions. */
+  agentTurnExecutor?: AgentTurnExecutorFn;
 }
 
 export interface AutomationTickSummary {
@@ -65,6 +101,127 @@ export interface AutomationTickSummary {
   launchedIds: string[];
   skippedInFlightIds: string[];
   missedIds: string[];
+  expiredIds?: string[];
+  retryLaunchedIds?: string[];
+}
+
+export type RetryEvaluationResult =
+  | {
+      shouldRetry: true;
+      nextRetryAt: Date;
+      nextRetryCount: number;
+      delayMinutes: number;
+      matchedPattern: string;
+    }
+  | {
+      shouldRetry: false;
+      reason: string;
+    };
+
+/**
+ * Pure helper evaluating whether a completed automation run should arm a single retry
+ * under `def.retryPolicy`, respecting `maxRetries`, `backoffMinutes`/`delayMinutes`,
+ * `retryOnPatterns`, and upper bounds (`retryPolicy.deadlineIso` & `def.notAfter`).
+ */
+export function evaluateRetryDecision(
+  def: Pick<AutomationDefinition, 'retryPolicy' | 'retryCount' | 'notAfter'>,
+  record: Pick<AutomationRunRecord, 'status' | 'error' | 'stderrTail' | 'stdoutTail' | 'precheckStderrTail'>,
+  now: Date = new Date(),
+): RetryEvaluationResult {
+  if (record.status === 'ok') {
+    return { shouldRetry: false, reason: 'succeeded' };
+  }
+  if (record.status === 'queued' || record.status === 'missed') {
+    return { shouldRetry: false, reason: 'non_retryable_status' };
+  }
+  const policy = def.retryPolicy;
+  if (!policy || policy.maxRetries <= 0) {
+    return { shouldRetry: false, reason: 'no_retry_policy' };
+  }
+
+  const currentRetries = Math.max(0, Math.floor(def.retryCount ?? 0));
+  if (currentRetries >= policy.maxRetries) {
+    return { shouldRetry: false, reason: 'max_retries_exhausted' };
+  }
+
+  const patterns =
+    policy.retryOnPatterns && policy.retryOnPatterns.length > 0
+      ? policy.retryOnPatterns
+      : DEFAULT_RETRY_ON_PATTERNS;
+
+  const haystack = [
+    record.status === 'timeout' ? 'TIMEOUT' : '',
+    record.error ?? '',
+    record.stderrTail ?? '',
+    record.stdoutTail ?? '',
+    record.precheckStderrTail ?? '',
+  ]
+    .join('\n')
+    .toUpperCase();
+
+  let matchedPattern: string | null = null;
+  for (const pat of patterns) {
+    const cleaned = pat.trim();
+    if (!cleaned) continue;
+    if (cleaned === '*' && (record.status === 'failed' || record.status === 'timeout')) {
+      matchedPattern = '*';
+      break;
+    }
+    if (haystack.includes(cleaned.toUpperCase())) {
+      matchedPattern = cleaned;
+      break;
+    }
+  }
+
+  if (!matchedPattern) {
+    return { shouldRetry: false, reason: 'pattern_mismatch' };
+  }
+
+  const backoff = policy.backoffMinutes;
+  const delayMinutes =
+    backoff && backoff.length > 0
+      ? (backoff[Math.min(currentRetries, backoff.length - 1)] as number)
+      : (policy.delayMinutes ?? DEFAULT_RETRY_DELAY_MINUTES);
+
+  const nextRetryAt = new Date(now.getTime() + Math.round(delayMinutes * 60_000));
+
+  let capMs: number | null = null;
+  if (policy.deadlineIso) {
+    try {
+      capMs = parseTimestampInput(policy.deadlineIso, 'deadlineIso').getTime();
+    } catch {
+      capMs = null;
+    }
+  }
+  if (def.notAfter) {
+    try {
+      const notAfterMs = parseTimestampInput(def.notAfter, 'notAfter').getTime();
+      capMs = capMs === null ? notAfterMs : Math.min(capMs, notAfterMs);
+    } catch {
+      // Ignore malformed notAfter
+    }
+  }
+
+  if (capMs !== null && nextRetryAt.getTime() > capMs) {
+    return { shouldRetry: false, reason: 'past_deadline' };
+  }
+
+  return {
+    shouldRetry: true,
+    nextRetryAt,
+    nextRetryCount: currentRetries + 1,
+    delayMinutes,
+    matchedPattern,
+  };
+}
+
+function parseTimestampMsSafe(raw: string | undefined): number | null {
+  if (!raw) return null;
+  try {
+    return parseTimestampInput(raw).getTime();
+  } catch {
+    return null;
+  }
 }
 
 interface PersistedSchedulerState {
@@ -93,10 +250,14 @@ export class AutomationScheduler {
   private readonly spawnQueueOption?: ISpawnQueue;
   private readonly probePressureOption?: (opts: MachinePressureProbeOptions) => Promise<MachinePressureVerdict>;
   private readonly disableSpawnGate: boolean;
+  private deliverTerminalPrompt?: DeliverTerminalPromptFn;
+  private agentTurnExecutor?: AgentTurnExecutorFn;
   private boundSpawnQueue: ISpawnQueue | null = null;
   private unregisterQueueExecutor: (() => void) | null = null;
 
   private timer: NodeJS.Timeout | null = null;
+  private nextWakeAtMs: number | null = null;
+  private lastPersistedStateMs = 0;
   private running = false;
   private stopped = false;
   private lastTickAt: Date | null = null;
@@ -118,6 +279,8 @@ export class AutomationScheduler {
     this.spawnQueueOption = options.spawnQueue;
     this.probePressureOption = options.probePressure;
     this.disableSpawnGate = options.disableSpawnGate === true;
+    this.deliverTerminalPrompt = options.deliverTerminalPrompt;
+    this.agentTurnExecutor = options.agentTurnExecutor;
 
     if (options.initialLastTickAt) {
       this.lastTickAt = new Date(options.initialLastTickAt.getTime());
@@ -126,6 +289,15 @@ export class AutomationScheduler {
     }
     if (this.spawnQueueOption && !this.disableSpawnGate) {
       this.bindSpawnQueue();
+    }
+  }
+
+  public setRuntimeAdapters(adapters: AutomationRuntimeAdapters): void {
+    if (adapters.deliverTerminalPrompt !== undefined) {
+      this.deliverTerminalPrompt = adapters.deliverTerminalPrompt;
+    }
+    if (adapters.agentTurnExecutor !== undefined) {
+      this.agentTurnExecutor = adapters.agentTurnExecutor;
     }
   }
 
@@ -147,10 +319,12 @@ export class AutomationScheduler {
       const trigger = ticket.payload?.trigger === 'manual' ? 'manual' : 'scheduled';
       const skipPrecheck = typeof ticket.payload?.skipPrecheck === 'boolean' ? ticket.payload.skipPrecheck : undefined;
       const maxTailBytes = typeof ticket.payload?.maxTailBytes === 'number' ? ticket.payload.maxTailBytes : undefined;
+      const retryAttempt = typeof ticket.payload?.retryAttempt === 'number' ? ticket.payload.retryAttempt : undefined;
       const record = await this.launchRun(automationId, {
         trigger,
         ...(skipPrecheck !== undefined ? { skipPrecheck } : {}),
         ...(maxTailBytes !== undefined ? { maxTailBytes } : {}),
+        ...(retryAttempt !== undefined ? { retryAttempt } : {}),
         skipSpawnGate: true,
       });
       return { runId: record.runId, automationId: record.automationId, status: record.status, exitCode: record.exitCode };
@@ -174,6 +348,79 @@ export class AutomationScheduler {
     return this.lastTickAt ? new Date(this.lastTickAt.getTime()) : null;
   }
 
+  public getNextWakeAt(): Date | null {
+    return this.nextWakeAtMs !== null ? new Date(this.nextWakeAtMs) : null;
+  }
+
+  /**
+   * Computes the optimal delay before the next wake evaluation based on enabled definitions.
+   */
+  public computeNextWakeDelayMs(now: Date = this.nowFn()): number {
+    const maxIdleCap = Math.max(this.tickIntervalMs, DEFAULT_MAX_IDLE_WAKE_MS);
+    let automations: AutomationDefinition[];
+    try {
+      automations = this.store.list();
+    } catch {
+      return this.tickIntervalMs;
+    }
+
+    const nowMs = now.getTime();
+    let earliestMs: number | null = null;
+
+    for (const item of automations) {
+      if (!item.enabled) continue;
+      const next = getEffectiveNextRunTime(item, now);
+      if (next) {
+        const nextMs = next.getTime();
+        if (earliestMs === null || nextMs < earliestMs) {
+          earliestMs = nextMs;
+        }
+      }
+      const notAfterMs = parseTimestampMsSafe(item.notAfter);
+      if (notAfterMs !== null && notAfterMs >= nowMs) {
+        if (earliestMs === null || notAfterMs < earliestMs) {
+          earliestMs = notAfterMs;
+        }
+      }
+    }
+
+    if (earliestMs === null) {
+      return maxIdleCap;
+    }
+    const delta = Math.max(250, earliestMs - nowMs + 50);
+    return Math.min(delta, maxIdleCap);
+  }
+
+  /**
+   * Call after creating/updating/enabling/removing automations so the smart wake timer
+   * re-arms immediately for newly added near-term bells or retries.
+   */
+  public notifyStoreChanged(): void {
+    if (!this.running || this.stopped) return;
+    this.scheduleNextWake();
+  }
+
+  private scheduleNextWake(): void {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+      this.nextWakeAtMs = null;
+    }
+    if (!this.running || this.stopped) return;
+
+    const now = this.nowFn();
+    const delayMs = this.computeNextWakeDelayMs(now);
+    this.nextWakeAtMs = now.getTime() + delayMs;
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      this.nextWakeAtMs = null;
+      if (!this.running || this.stopped) return;
+      this.tickInternal({ isBackgroundTimer: true });
+      this.scheduleNextWake();
+    }, delayMs);
+    this.timer.unref?.();
+  }
+
   public start(): void {
     if (this.running) return;
     this.stopped = false;
@@ -189,21 +436,19 @@ export class AutomationScheduler {
       this.writePersistedLastTickAt(currentNow);
     } else if (currentNow.getTime() > this.lastTickAt.getTime()) {
       // Catch up cleanly once on startup if ticks were missed while the app was off.
-      void this.tick();
+      this.tickInternal({ isBackgroundTimer: false });
     }
 
-    this.timer = setInterval(() => {
-      void this.tick();
-    }, this.tickIntervalMs);
-    this.timer.unref?.();
+    this.scheduleNextWake();
   }
 
   public stop(): void {
     this.stopped = true;
     this.running = false;
     if (this.timer) {
-      clearInterval(this.timer);
+      clearTimeout(this.timer);
       this.timer = null;
+      this.nextWakeAtMs = null;
     }
     if (this.unregisterQueueExecutor) {
       this.unregisterQueueExecutor();
@@ -213,7 +458,7 @@ export class AutomationScheduler {
   }
 
   /**
-   * Stops the interval timer immediately and waits for any currently executing runs to settle.
+   * Stops the wake timer immediately and waits for any currently executing runs to settle.
    */
   public async dispose(): Promise<void> {
     this.stop();
@@ -225,6 +470,10 @@ export class AutomationScheduler {
    * Executes one scheduler evaluation step. Exposed for deterministic unit tests with a fake clock.
    */
   public tick(): AutomationTickSummary {
+    return this.tickInternal({ isBackgroundTimer: false });
+  }
+
+  private tickInternal(opts: { isBackgroundTimer: boolean }): AutomationTickSummary {
     const now = this.nowFn();
     const since = this.lastTickAt ?? now;
     const summary: AutomationTickSummary = {
@@ -247,18 +496,80 @@ export class AutomationScheduler {
     }
 
     this.lastTickAt = now;
-    this.writePersistedLastTickAt(now);
 
     let automations: AutomationDefinition[];
     try {
       automations = this.store.list();
     } catch (err) {
       this.onError('Failed to read automations during tick', err);
+      if (!opts.isBackgroundTimer) {
+        this.writePersistedLastTickAt(now);
+      }
       return summary;
     }
 
+    const nowMs = now.getTime();
+    const handledIds = new Set<string>();
+    const expiredIds: string[] = [];
+    const retryLaunchedIds: string[] = [];
+
+    // Pass 1: Expire automations past their `notAfter` deadline (--by) and auto-disable them.
+    for (const item of automations) {
+      if (!item.enabled || !item.notAfter) continue;
+      const notAfterMs = parseTimestampMsSafe(item.notAfter);
+      if (notAfterMs !== null && nowMs > notAfterMs) {
+        handledIds.add(item.id);
+        expiredIds.push(item.id);
+        try {
+          this.store.update(item.id, { enabled: false, nextRetryAt: null }, now);
+        } catch (err) {
+          this.onError(`Failed to auto-disable expired automation "${item.id}"`, err);
+        }
+        this.recordExpiredRun(item, now);
+      }
+    }
+
+    // Pass 2: Launch due one-shot retries (`nextRetryAt <= now`) without polling.
+    for (const item of automations) {
+      if (!item.enabled || handledIds.has(item.id) || !item.nextRetryAt) continue;
+      const retryMs = parseTimestampMsSafe(item.nextRetryAt);
+      if (retryMs === null || retryMs > nowMs) continue;
+
+      const deadlineMs = parseTimestampMsSafe(item.retryPolicy?.deadlineIso);
+      if (deadlineMs !== null && nowMs > deadlineMs) {
+        try {
+          this.store.update(item.id, { nextRetryAt: null }, now);
+        } catch (err) {
+          this.onError(`Failed to clear expired nextRetryAt for "${item.id}"`, err);
+        }
+        continue;
+      }
+
+      handledIds.add(item.id);
+      summary.dueIds.push(item.id);
+
+      if (this.inFlight.has(item.id)) {
+        summary.skippedInFlightIds.push(item.id);
+        continue;
+      }
+
+      try {
+        this.store.update(item.id, { nextRetryAt: null }, now);
+      } catch (err) {
+        this.onError(`Failed to consume nextRetryAt for "${item.id}"`, err);
+      }
+      this.launchRun(item.id, {
+        trigger: 'scheduled',
+        retryAttempt: Math.max(1, item.retryCount ?? 1),
+      });
+      summary.launchedIds.push(item.id);
+      retryLaunchedIds.push(item.id);
+    }
+
+    // Pass 3: Regular scheduled & one-shot `once@` evaluations.
     const due = findDueAutomations(automations, since, now);
     for (const item of due) {
+      if (handledIds.has(item.id)) continue;
       summary.dueIds.push(item.id);
 
       if (this.inFlight.has(item.id)) {
@@ -275,6 +586,20 @@ export class AutomationScheduler {
       // Launch at most 1 execution even when multiple ticks were missed (no burst catch-up).
       this.launchRun(item.id, { trigger: 'scheduled' });
       summary.launchedIds.push(item.id);
+    }
+
+    if (expiredIds.length > 0) summary.expiredIds = expiredIds;
+    if (retryLaunchedIds.length > 0) summary.retryLaunchedIds = retryLaunchedIds;
+
+    const hadActivity =
+      summary.launchedIds.length > 0 ||
+      summary.missedIds.length > 0 ||
+      expiredIds.length > 0;
+
+    if (!opts.isBackgroundTimer) {
+      this.writePersistedLastTickAt(now);
+    } else if (hadActivity || nowMs - this.lastPersistedStateMs >= IDLE_STATE_PERSIST_MIN_MS) {
+      void this.writePersistedLastTickAtAsync(now);
     }
 
     return summary;
@@ -334,6 +659,7 @@ export class AutomationScheduler {
       automationId: item.id,
       automationName: item.name,
       trigger: 'scheduled',
+      ...(item.actionKind ? { actionKind: item.actionKind } : {}),
       startedAt: isoNow,
       endedAt: isoNow,
       durationMs: 0,
@@ -356,23 +682,145 @@ export class AutomationScheduler {
     return record;
   }
 
+  private recordExpiredRun(item: AutomationDefinition, now: Date): AutomationRunRecord {
+    const isoNow = now.toISOString();
+    const record: AutomationRunRecord = {
+      runId: crypto.randomUUID(),
+      automationId: item.id,
+      automationName: item.name,
+      trigger: 'scheduled',
+      ...(item.actionKind ? { actionKind: item.actionKind } : {}),
+      startedAt: isoNow,
+      endedAt: isoNow,
+      durationMs: 0,
+      exitCode: null,
+      signal: null,
+      status: 'missed',
+      stdoutTail: '',
+      stderrTail: '',
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      precheckRan: false,
+      error: `Expired past notAfter (${item.notAfter}); auto-disabled.`,
+    };
+    try {
+      this.store.appendRun(record);
+      this.onRunRecorded?.(record);
+    } catch (err) {
+      this.onError(`Failed to append expired run for "${item.id}"`, err);
+    }
+    return record;
+  }
+
+  private applyPostRunLifecycle(id: string, record: AutomationRunRecord): void {
+    let def: AutomationDefinition | null;
+    try {
+      def = this.store.get(id);
+    } catch (err) {
+      this.onError(`Failed to reload automation "${id}" after run`, err);
+      return;
+    }
+    if (!def) return;
+
+    const now = this.nowFn();
+
+    if (record.status === 'ok') {
+      const shouldDisable =
+        def.autoDisableOnSuccess === true ||
+        (def.autoDisableOnSuccess !== false && isOnceSchedule(def.schedule));
+      const needsUpdate =
+        (shouldDisable && def.enabled) ||
+        (def.retryCount !== undefined && def.retryCount > 0) ||
+        def.nextRetryAt !== undefined;
+      if (needsUpdate) {
+        try {
+          this.store.update(
+            id,
+            {
+              ...(shouldDisable ? { enabled: false } : {}),
+              retryCount: null,
+              nextRetryAt: null,
+            },
+            now,
+          );
+        } catch (err) {
+          this.onError(`Failed to update post-success state for "${id}"`, err);
+        }
+      }
+      return;
+    }
+
+    if (record.status === 'failed' || record.status === 'timeout' || record.status === 'skipped_precheck') {
+      const decision = evaluateRetryDecision(def, record, now);
+      if (decision.shouldRetry) {
+        const nextIso = decision.nextRetryAt.toISOString();
+        record.nextRetryAt = nextIso;
+        try {
+          this.store.update(
+            id,
+            {
+              nextRetryAt: nextIso,
+              retryCount: decision.nextRetryCount,
+            },
+            now,
+          );
+        } catch (err) {
+          this.onError(`Failed to persist nextRetryAt for "${id}"`, err);
+        }
+      } else if (def.nextRetryAt !== undefined) {
+        try {
+          this.store.update(id, { nextRetryAt: null }, now);
+        } catch (err) {
+          this.onError(`Failed to clear nextRetryAt for "${id}"`, err);
+        }
+      }
+    }
+  }
+
   private launchRun(id: string, options: RunAutomationOptions): Promise<AutomationRunRecord> {
     const runPromise = Promise.resolve()
       .then(async () => {
+        const automation = this.store.get(id);
+        const actionKind = automation?.actionKind ?? 'shell';
+        const workerKind = automation ? resolveAutomationWorkerKind(automation) : 'automation';
+        const trigger = options.trigger ?? 'scheduled';
+        const skipPrecheck = options.skipPrecheck ?? (trigger === 'manual');
+        const deferGateToRunner =
+          actionKind === 'agent-turn' && !skipPrecheck && Boolean(automation?.precheck);
+
+        const runnerOpts: RunAutomationOptions = {
+          ...options,
+          deliverTerminalPrompt: options.deliverTerminalPrompt ?? this.deliverTerminalPrompt,
+          agentTurnExecutor: options.agentTurnExecutor ?? this.agentTurnExecutor,
+        };
+
+        if (workerKind === null) {
+          // terminal-prompt delivers to an existing PTY (0 MB additional RAM): bypass SpawnQueue.
+          return await this.runnerFn(this.store, id, { ...runnerOpts, skipSpawnGate: true });
+        }
+
+        if (deferGateToRunner && !this.disableSpawnGate && options.skipSpawnGate !== true) {
+          // Zero-credit precheck for agent-turn runs inside runnerFn BEFORE SpawnQueue probing.
+          return await this.runnerFn(this.store, id, {
+            ...runnerOpts,
+            spawnQueue: options.spawnQueue ?? this.bindSpawnQueue(),
+            probePressure: options.probePressure ?? this.probePressureOption,
+            skipSpawnGate: false,
+          });
+        }
+
         if (!this.disableSpawnGate && options.skipSpawnGate !== true) {
           const queue = this.bindSpawnQueue();
           const probeFn = options.probePressure ?? this.probePressureOption ?? probeMachinePressure;
           const probe = await probeFn({
-            workerKind: 'automation',
+            workerKind,
             inFlightReservedMb: queue.getInFlightReservedMb(),
           });
           if (!probe.ok) {
-            const automation = this.store.get(id);
-            const trigger = options.trigger ?? 'scheduled';
             const nowIso = this.nowFn().toISOString();
             const enq = queue.enqueue({
               source: 'automation',
-              kind: 'automation',
+              kind: workerKind,
               dedupeKey: `automation:${id}`,
               label: automation?.name ?? id,
               reasons: probe.reasons,
@@ -382,6 +830,7 @@ export class AutomationScheduler {
                 trigger,
                 ...(options.skipPrecheck !== undefined ? { skipPrecheck: options.skipPrecheck } : {}),
                 ...(options.maxTailBytes !== undefined ? { maxTailBytes: options.maxTailBytes } : {}),
+                ...(options.retryAttempt !== undefined ? { retryAttempt: options.retryAttempt } : {}),
               },
             });
             const queuedRecord: AutomationRunRecord = {
@@ -389,6 +838,7 @@ export class AutomationScheduler {
               automationId: id,
               automationName: automation?.name ?? id,
               trigger,
+              ...(automation?.actionKind ? { actionKind: automation.actionKind } : {}),
               startedAt: nowIso,
               endedAt: nowIso,
               durationMs: 0,
@@ -402,17 +852,22 @@ export class AutomationScheduler {
               precheckRan: false,
               ticketId: enq.ticketId,
               queuePosition: enq.position,
+              ...(options.retryAttempt ? { retryAttempt: options.retryAttempt } : {}),
               error: `Queued (ticket ${enq.ticketId}, position ${enq.position}): ${probe.reasons.join('; ')}`,
             };
             this.store.appendRun(queuedRecord);
             return queuedRecord;
           }
-          queue.recordImmediateSpawn('automation', probe.estimatedMb, `auto-${id}-${Date.now().toString(36)}`);
+          queue.recordImmediateSpawn(workerKind, probe.estimatedMb, `auto-${id}-${Date.now().toString(36)}`);
         }
-        return await this.runnerFn(this.store, id, { ...options, skipSpawnGate: true });
+        return await this.runnerFn(this.store, id, { ...runnerOpts, skipSpawnGate: true });
       })
       .then((record) => {
+        this.applyPostRunLifecycle(id, record);
         this.onRunRecorded?.(record);
+        if (this.running && !this.stopped) {
+          this.scheduleNextWake();
+        }
         return record;
       })
       .catch((err) => {
@@ -440,7 +895,9 @@ export class AutomationScheduler {
       const parsed = JSON.parse(raw) as Partial<PersistedSchedulerState>;
       if (typeof parsed.lastTickAt !== 'string') return null;
       const dt = new Date(parsed.lastTickAt);
-      return Number.isNaN(dt.getTime()) ? null : dt;
+      if (Number.isNaN(dt.getTime())) return null;
+      this.lastPersistedStateMs = dt.getTime();
+      return dt;
     } catch {
       return null;
     }
@@ -457,6 +914,7 @@ export class AutomationScheduler {
       };
       fs.writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
       fs.renameSync(tmp, this.statePath);
+      this.lastPersistedStateMs = date.getTime();
     } catch {
       try {
         fs.unlinkSync(tmp);
@@ -464,6 +922,27 @@ export class AutomationScheduler {
         // Best-effort cleanup
       }
       // Best-effort persistence; never crash the scheduler loop
+    }
+  }
+
+  private async writePersistedLastTickAtAsync(date: Date): Promise<void> {
+    if (!this.persistState) return;
+    const tmp = `${this.statePath}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+    try {
+      await fs.promises.mkdir(path.dirname(this.statePath), { recursive: true });
+      const payload: PersistedSchedulerState = {
+        schemaVersion: 1,
+        lastTickAt: date.toISOString(),
+      };
+      await fs.promises.writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+      await fs.promises.rename(tmp, this.statePath);
+      this.lastPersistedStateMs = date.getTime();
+    } catch {
+      try {
+        await fs.promises.unlink(tmp);
+      } catch {
+        // Best-effort cleanup
+      }
     }
   }
 }

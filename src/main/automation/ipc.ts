@@ -15,11 +15,25 @@
 import { AUTOMATION_CHANNELS, type AutomationIpcErrorCode } from '../../shared/contracts';
 import type { IpcRoute } from '../browser/ipc-router';
 import { AutomationAlreadyRunningError, type AutomationScheduler } from './scheduler';
-import { getNextRunTime, getNextRunTimes, parseSchedule } from './schedule';
+import {
+  getEffectiveNextRunTime,
+  getNextRunTimes,
+  parseSchedule,
+  parseTimestampInput,
+} from './schedule';
 import { getAutomationScheduler, getAutomationStore } from './service';
-import type { AutomationStore } from './store';
+import {
+  AutomationStore,
+  normalizeActionKind,
+  normalizeAgentTurnConfig,
+  normalizeRetryPolicy,
+  normalizeTerminalTarget,
+} from './store';
 import {
   AUTOMATION_ID_RE,
+  VALID_AGENT_TURN_CLIS,
+  type AgentTurnCli,
+  type AutomationActionKind,
   type AutomationDefinition,
   type AutomationRunRecord,
   type AutomationRunStatus,
@@ -38,6 +52,7 @@ const VALID_RUN_STATUSES: ReadonlySet<AutomationRunStatus> = new Set([
 
 const MAX_NAME_LEN = 200;
 const MAX_COMMAND_LEN = 4096;
+const MAX_PROMPT_LEN = 32_768;
 const MAX_CWD_LEN = 1024;
 const MAX_TIMEOUT_SEC = 86_400;
 const MAX_RUNS_LIMIT = 500;
@@ -110,7 +125,7 @@ function toListItem(
   let nextRunAt: string | null = null;
   if (def.enabled) {
     try {
-      const next = getNextRunTime(def.schedule, now);
+      const next = getEffectiveNextRunTime(def, now);
       nextRunAt = next ? next.toISOString() : null;
     } catch {
       nextRunAt = null;
@@ -188,7 +203,10 @@ export function createAutomationIpcHandlers(deps: AutomationIpcDeps): Automation
         let nextRuns: string[] = [];
         if (def.enabled) {
           try {
-            nextRuns = getNextRunTimes(def.schedule, 5, now).map((d) => d.toISOString());
+            const notAfterMs = def.notAfter ? parseTimestampInput(def.notAfter, 'notAfter').getTime() : null;
+            nextRuns = getNextRunTimes(def.schedule, 5, now)
+              .filter((d) => notAfterMs === null || d.getTime() <= notAfterMs)
+              .map((d) => d.toISOString());
           } catch {
             nextRuns = [];
           }
@@ -217,19 +235,64 @@ export function createAutomationIpcHandlers(deps: AutomationIpcDeps): Automation
       const schedRes = parseBoundedText(rawPayload.schedule, 'schedule', 200, false);
       if (!schedRes.ok) return fail('INVALID_PAYLOAD', schedRes.error);
       try {
-        parseSchedule(schedRes.value);
+        parseSchedule(schedRes.value, nowFn());
       } catch (err) {
         return fail('INVALID_PAYLOAD', err instanceof Error ? err.message : String(err));
       }
 
-      const cmdRes = parseBoundedText(rawPayload.command, 'command', MAX_COMMAND_LEN, false);
-      if (!cmdRes.ok) return fail('INVALID_PAYLOAD', cmdRes.error);
+      let actionKind: AutomationActionKind = 'shell';
+      if (rawPayload.actionKind !== undefined && rawPayload.actionKind !== null && rawPayload.actionKind !== '') {
+        try {
+          actionKind = normalizeActionKind(rawPayload.actionKind);
+        } catch (err) {
+          return fail('INVALID_PAYLOAD', err instanceof Error ? err.message : String(err));
+        }
+      }
 
       const input: CreateAutomationInput = {
         name: nameRes.value,
         schedule: schedRes.value,
-        command: cmdRes.value,
+        ...(rawPayload.actionKind !== undefined ? { actionKind } : {}),
       };
+
+      if (actionKind === 'shell') {
+        const cmdRes = parseBoundedText(rawPayload.command, 'command', MAX_COMMAND_LEN, false);
+        if (!cmdRes.ok) return fail('INVALID_PAYLOAD', cmdRes.error);
+        input.command = cmdRes.value;
+      } else {
+        if (rawPayload.command !== undefined && rawPayload.command !== null && rawPayload.command !== '') {
+          const cmdRes = parseBoundedText(rawPayload.command, 'command', MAX_COMMAND_LEN, true);
+          if (!cmdRes.ok) return fail('INVALID_PAYLOAD', cmdRes.error);
+          input.command = cmdRes.value;
+        } else {
+          input.command = '';
+        }
+        const promptRes = parseBoundedText(rawPayload.prompt, 'prompt', MAX_PROMPT_LEN, false);
+        if (!promptRes.ok) return fail('INVALID_PAYLOAD', promptRes.error);
+        input.prompt = promptRes.value;
+      }
+
+      if (actionKind === 'shell' && rawPayload.prompt !== undefined && rawPayload.prompt !== null && rawPayload.prompt !== '') {
+        const promptRes = parseBoundedText(rawPayload.prompt, 'prompt', MAX_PROMPT_LEN, true);
+        if (!promptRes.ok) return fail('INVALID_PAYLOAD', promptRes.error);
+        if (promptRes.value) input.prompt = promptRes.value;
+      }
+
+      if (rawPayload.terminalTarget !== undefined && rawPayload.terminalTarget !== null) {
+        try {
+          input.terminalTarget = normalizeTerminalTarget(rawPayload.terminalTarget);
+        } catch (err) {
+          return fail('INVALID_PAYLOAD', err instanceof Error ? err.message : String(err));
+        }
+      }
+
+      if (actionKind === 'agent-turn' || (rawPayload.agentTurn !== undefined && rawPayload.agentTurn !== null)) {
+        try {
+          input.agentTurn = normalizeAgentTurnConfig(rawPayload.agentTurn);
+        } catch (err) {
+          return fail('INVALID_PAYLOAD', err instanceof Error ? err.message : String(err));
+        }
+      }
 
       if (rawPayload.id !== undefined && rawPayload.id !== '') {
         const idRes = parseId(rawPayload.id);
@@ -261,6 +324,31 @@ export function createAutomationIpcHandlers(deps: AutomationIpcDeps): Automation
         input.timeout = tRes.value;
       }
 
+      if (rawPayload.notAfter !== undefined && rawPayload.notAfter !== null && rawPayload.notAfter !== '') {
+        const naRes = parseBoundedText(rawPayload.notAfter, 'notAfter', 120, false);
+        if (!naRes.ok) return fail('INVALID_PAYLOAD', naRes.error);
+        try {
+          input.notAfter = parseTimestampInput(naRes.value, 'notAfter').toISOString();
+        } catch (err) {
+          return fail('INVALID_PAYLOAD', err instanceof Error ? err.message : String(err));
+        }
+      }
+
+      if (rawPayload.autoDisableOnSuccess !== undefined && rawPayload.autoDisableOnSuccess !== null) {
+        if (typeof rawPayload.autoDisableOnSuccess !== 'boolean') {
+          return fail('INVALID_PAYLOAD', 'autoDisableOnSuccess must be a boolean');
+        }
+        input.autoDisableOnSuccess = rawPayload.autoDisableOnSuccess;
+      }
+
+      if (rawPayload.retryPolicy !== undefined && rawPayload.retryPolicy !== null) {
+        try {
+          input.retryPolicy = normalizeRetryPolicy(rawPayload.retryPolicy);
+        } catch (err) {
+          return fail('INVALID_PAYLOAD', err instanceof Error ? err.message : String(err));
+        }
+      }
+
       if (rawPayload.enabled !== undefined) {
         if (typeof rawPayload.enabled !== 'boolean') {
           return fail('INVALID_PAYLOAD', 'enabled must be a boolean');
@@ -272,6 +360,7 @@ export function createAutomationIpcHandlers(deps: AutomationIpcDeps): Automation
         const store = deps.getStore();
         const now = nowFn();
         const created = store.create(input, now);
+        deps.getScheduler().notifyStoreChanged();
         return { ok: true, automation: toListItem(created, null, false, now) };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -306,7 +395,7 @@ export function createAutomationIpcHandlers(deps: AutomationIpcDeps): Automation
         const res = parseBoundedText(rawPatch.schedule, 'schedule', 200, false);
         if (!res.ok) return fail('INVALID_PAYLOAD', res.error);
         try {
-          parseSchedule(res.value);
+          parseSchedule(res.value, nowFn());
         } catch (err) {
           return fail('INVALID_PAYLOAD', err instanceof Error ? err.message : String(err));
         }
@@ -314,10 +403,57 @@ export function createAutomationIpcHandlers(deps: AutomationIpcDeps): Automation
         fieldCount += 1;
       }
 
+      if (rawPatch.actionKind !== undefined) {
+        try {
+          patch.actionKind = normalizeActionKind(rawPatch.actionKind);
+        } catch (err) {
+          return fail('INVALID_PAYLOAD', err instanceof Error ? err.message : String(err));
+        }
+        fieldCount += 1;
+      }
+
       if (rawPatch.command !== undefined) {
-        const res = parseBoundedText(rawPatch.command, 'command', MAX_COMMAND_LEN, false);
+        const allowEmpty = patch.actionKind !== undefined && patch.actionKind !== 'shell';
+        const res = parseBoundedText(rawPatch.command, 'command', MAX_COMMAND_LEN, allowEmpty);
         if (!res.ok) return fail('INVALID_PAYLOAD', res.error);
         patch.command = res.value;
+        fieldCount += 1;
+      }
+
+      if (rawPatch.prompt !== undefined) {
+        if (rawPatch.prompt === null || rawPatch.prompt === '') {
+          patch.prompt = null;
+        } else {
+          const res = parseBoundedText(rawPatch.prompt, 'prompt', MAX_PROMPT_LEN, true);
+          if (!res.ok) return fail('INVALID_PAYLOAD', res.error);
+          patch.prompt = res.value || null;
+        }
+        fieldCount += 1;
+      }
+
+      if (rawPatch.terminalTarget !== undefined) {
+        if (rawPatch.terminalTarget === null) {
+          patch.terminalTarget = null;
+        } else {
+          try {
+            patch.terminalTarget = normalizeTerminalTarget(rawPatch.terminalTarget) ?? null;
+          } catch (err) {
+            return fail('INVALID_PAYLOAD', err instanceof Error ? err.message : String(err));
+          }
+        }
+        fieldCount += 1;
+      }
+
+      if (rawPatch.agentTurn !== undefined) {
+        if (rawPatch.agentTurn === null) {
+          patch.agentTurn = null;
+        } else {
+          try {
+            patch.agentTurn = normalizeAgentTurnConfig(rawPatch.agentTurn);
+          } catch (err) {
+            return fail('INVALID_PAYLOAD', err instanceof Error ? err.message : String(err));
+          }
+        }
         fieldCount += 1;
       }
 
@@ -361,6 +497,75 @@ export function createAutomationIpcHandlers(deps: AutomationIpcDeps): Automation
         fieldCount += 1;
       }
 
+      if (rawPatch.notAfter !== undefined) {
+        if (rawPatch.notAfter === null || rawPatch.notAfter === '') {
+          patch.notAfter = null;
+        } else {
+          const res = parseBoundedText(rawPatch.notAfter, 'notAfter', 120, false);
+          if (!res.ok) return fail('INVALID_PAYLOAD', res.error);
+          try {
+            patch.notAfter = parseTimestampInput(res.value, 'notAfter').toISOString();
+          } catch (err) {
+            return fail('INVALID_PAYLOAD', err instanceof Error ? err.message : String(err));
+          }
+        }
+        fieldCount += 1;
+      }
+
+      if (rawPatch.autoDisableOnSuccess !== undefined) {
+        if (rawPatch.autoDisableOnSuccess === null) {
+          patch.autoDisableOnSuccess = null;
+        } else if (typeof rawPatch.autoDisableOnSuccess !== 'boolean') {
+          return fail('INVALID_PAYLOAD', 'autoDisableOnSuccess must be a boolean or null');
+        } else {
+          patch.autoDisableOnSuccess = rawPatch.autoDisableOnSuccess;
+        }
+        fieldCount += 1;
+      }
+
+      if (rawPatch.retryPolicy !== undefined) {
+        if (rawPatch.retryPolicy === null) {
+          patch.retryPolicy = null;
+        } else {
+          try {
+            patch.retryPolicy = normalizeRetryPolicy(rawPatch.retryPolicy);
+          } catch (err) {
+            return fail('INVALID_PAYLOAD', err instanceof Error ? err.message : String(err));
+          }
+        }
+        fieldCount += 1;
+      }
+
+      if (rawPatch.nextRetryAt !== undefined) {
+        if (rawPatch.nextRetryAt === null || rawPatch.nextRetryAt === '') {
+          patch.nextRetryAt = null;
+        } else {
+          const res = parseBoundedText(rawPatch.nextRetryAt, 'nextRetryAt', 120, false);
+          if (!res.ok) return fail('INVALID_PAYLOAD', res.error);
+          try {
+            patch.nextRetryAt = parseTimestampInput(res.value, 'nextRetryAt').toISOString();
+          } catch (err) {
+            return fail('INVALID_PAYLOAD', err instanceof Error ? err.message : String(err));
+          }
+        }
+        fieldCount += 1;
+      }
+
+      if (rawPatch.retryCount !== undefined) {
+        if (rawPatch.retryCount === null) {
+          patch.retryCount = null;
+        } else if (
+          typeof rawPatch.retryCount !== 'number' ||
+          !Number.isInteger(rawPatch.retryCount) ||
+          rawPatch.retryCount < 0
+        ) {
+          return fail('INVALID_PAYLOAD', 'retryCount must be a non-negative integer or null');
+        } else {
+          patch.retryCount = rawPatch.retryCount;
+        }
+        fieldCount += 1;
+      }
+
       if (rawPatch.enabled !== undefined) {
         if (typeof rawPatch.enabled !== 'boolean') {
           return fail('INVALID_PAYLOAD', 'enabled must be a boolean');
@@ -378,6 +583,7 @@ export function createAutomationIpcHandlers(deps: AutomationIpcDeps): Automation
         const scheduler = deps.getScheduler();
         const now = nowFn();
         const updated = store.update(idRes.id, patch, now);
+        scheduler.notifyStoreChanged();
         const lastRun = store.listRuns({ automationId: updated.id, limit: 1 })[0] ?? null;
         return {
           ok: true,
@@ -399,6 +605,7 @@ export function createAutomationIpcHandlers(deps: AutomationIpcDeps): Automation
         const store = deps.getStore();
         const removed = store.remove(idRes.id);
         if (!removed) return fail('NOT_FOUND', `Automation "${idRes.id}" not found`);
+        deps.getScheduler().notifyStoreChanged();
         return { ok: true, removed: true, id: idRes.id };
       } catch (err) {
         return fail('INTERNAL_ERROR', err instanceof Error ? err.message : String(err));
@@ -420,6 +627,7 @@ export function createAutomationIpcHandlers(deps: AutomationIpcDeps): Automation
         const scheduler = deps.getScheduler();
         const now = nowFn();
         const updated = store.update(idRes.id, { enabled: rawPayload.enabled }, now);
+        scheduler.notifyStoreChanged();
         const lastRun = store.listRuns({ automationId: updated.id, limit: 1 })[0] ?? null;
         return {
           ok: true,

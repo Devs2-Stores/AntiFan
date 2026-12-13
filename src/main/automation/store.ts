@@ -1,32 +1,46 @@
 /**
- * Local Automation Runner — JSON definitions store & JSONL run history store.
+ * Local Automation Runner — JSON definitions store & bounded JSONL run history store.
  * Persists under `<AntiFan data root>/automations/`:
- *   - `automations.json`: atomic JSON file of automation definitions
- *   - `runs.jsonl`: append-only JSON Lines log of execution records
+ *   - `automations.json`: atomic JSON file of automation definitions (mtime-cached in memory)
+ *   - `runs.jsonl`: bounded ring-buffer JSON Lines log of execution records (atomic compaction)
  */
 
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { StorageLocations } from '../config/storage-locations';
-import { parseSchedule } from './schedule';
+import { isOnceSchedule, parseTimestampInput, resolveScheduleForStorage } from './schedule';
 import {
   AUTOMATION_ID_RE,
   AUTOMATION_STORE_SCHEMA_VERSION,
   DEFAULT_AUTOMATION_TIMEOUT_SEC,
+  DEFAULT_MAX_RUN_HISTORY_BYTES,
+  DEFAULT_MAX_RUN_HISTORY_ENTRIES,
+  VALID_ACTION_KINDS,
+  VALID_AGENT_TURN_CLIS,
+  type AgentTurnConfig,
+  type AutomationActionKind,
   type AutomationDefinition,
+  type AutomationRetryPolicy,
   type AutomationRunRecord,
   type AutomationRunStatus,
   type AutomationStoreFile,
   type CreateAutomationInput,
+  type TerminalPromptTarget,
   type UpdateAutomationInput,
 } from './types';
 
 const RENAME_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
 const RENAME_RETRY_DELAYS_MS = [10, 20, 40, 80, 160, 320];
+const MAX_RETRY_MINUTES = 7 * 24 * 60;
+const MAX_RETRY_ATTEMPTS = 50;
 
 function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function sleepAsync(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function renameWithRetry(tmpPath: string, targetPath: string): void {
@@ -51,10 +65,31 @@ function renameWithRetry(tmpPath: string, targetPath: string): void {
   }
 }
 
-function writeJsonAtomic(filePath: string, value: unknown): void {
+async function renameWithRetryAsync(tmpPath: string, targetPath: string): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await fs.promises.rename(tmpPath, targetPath);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      const delay = RENAME_RETRY_DELAYS_MS[attempt];
+      if (code && RENAME_RETRY_CODES.has(code) && delay !== undefined) {
+        await sleepAsync(delay);
+        continue;
+      }
+      try {
+        await fs.promises.unlink(tmpPath);
+      } catch {
+        // Best-effort cleanup of temp file
+      }
+      throw err;
+    }
+  }
+}
+
+function writeTextAtomic(filePath: string, payload: string): void {
   const target = path.resolve(filePath);
   fs.mkdirSync(path.dirname(target), { recursive: true });
-  const payload = `${JSON.stringify(value, null, 2)}\n`;
   const tmp = path.join(
     path.dirname(target),
     `.${path.basename(target)}.tmp-${process.pid}-${crypto.randomUUID().slice(0, 8)}`,
@@ -67,6 +102,27 @@ function writeJsonAtomic(filePath: string, value: unknown): void {
     fs.closeSync(fd);
   }
   renameWithRetry(tmp, target);
+}
+
+async function writeTextAtomicAsync(filePath: string, payload: string): Promise<void> {
+  const target = path.resolve(filePath);
+  await fs.promises.mkdir(path.dirname(target), { recursive: true });
+  const tmp = path.join(
+    path.dirname(target),
+    `.${path.basename(target)}.tmp-${process.pid}-${crypto.randomUUID().slice(0, 8)}`,
+  );
+  const handle = await fs.promises.open(tmp, 'w');
+  try {
+    await handle.writeFile(payload, 'utf8');
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+  await renameWithRetryAsync(tmp, target);
+}
+
+function writeJsonAtomic(filePath: string, value: unknown): void {
+  writeTextAtomic(filePath, `${JSON.stringify(value, null, 2)}\n`);
 }
 
 export function slugifyAutomationId(name: string): string {
@@ -98,22 +154,198 @@ function validateId(id: string): string {
   return trimmed;
 }
 
+export function normalizeActionKind(raw: unknown): AutomationActionKind {
+  if (raw === undefined || raw === null || raw === '') return 'shell';
+  if (typeof raw !== 'string' || !VALID_ACTION_KINDS.has(raw as AutomationActionKind)) {
+    throw new Error(`Invalid actionKind "${String(raw)}": expected shell | terminal-prompt | agent-turn`);
+  }
+  return raw as AutomationActionKind;
+}
+
+export function normalizeTerminalTarget(raw: unknown): TerminalPromptTarget | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('terminalTarget must be an object');
+  }
+  const obj = raw as Record<string, unknown>;
+  const result: TerminalPromptTarget = {};
+  if (obj.sessionId !== undefined && obj.sessionId !== null && obj.sessionId !== '') {
+    if (typeof obj.sessionId !== 'string') throw new Error('terminalTarget.sessionId must be a string');
+    const trimmed = obj.sessionId.trim();
+    if (trimmed) result.sessionId = trimmed;
+  }
+  if (obj.projectId !== undefined && obj.projectId !== null && obj.projectId !== '') {
+    if (typeof obj.projectId !== 'string') throw new Error('terminalTarget.projectId must be a string');
+    const trimmed = obj.projectId.trim();
+    if (trimmed) result.projectId = trimmed;
+  }
+  if (obj.labelMatch !== undefined && obj.labelMatch !== null && obj.labelMatch !== '') {
+    if (typeof obj.labelMatch !== 'string') throw new Error('terminalTarget.labelMatch must be a string');
+    const trimmed = obj.labelMatch.trim();
+    if (trimmed) result.labelMatch = trimmed;
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+export function normalizeAgentTurnConfig(raw: unknown): AgentTurnConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('agentTurn configuration object is required for actionKind "agent-turn"');
+  }
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.cli !== 'string' || !VALID_AGENT_TURN_CLIS.has(obj.cli as AgentTurnConfig['cli'])) {
+    throw new Error('agentTurn.cli must be one of omp | agy | claude | codex');
+  }
+  const config: AgentTurnConfig = { cli: obj.cli as AgentTurnConfig['cli'] };
+  if (obj.model !== undefined && obj.model !== null && obj.model !== '') {
+    if (typeof obj.model !== 'string') throw new Error('agentTurn.model must be a string');
+    const trimmed = obj.model.trim();
+    if (trimmed) config.model = trimmed;
+  }
+  if (obj.extraArgs !== undefined && obj.extraArgs !== null) {
+    if (!Array.isArray(obj.extraArgs) || obj.extraArgs.some((a) => typeof a !== 'string')) {
+      throw new Error('agentTurn.extraArgs must be an array of strings');
+    }
+    const cleaned = obj.extraArgs.map((a) => a.trim()).filter(Boolean);
+    if (cleaned.length > 0) config.extraArgs = cleaned;
+  }
+  return config;
+}
+
+export function normalizeRetryPolicy(raw: unknown): AutomationRetryPolicy {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('retryPolicy must be an object');
+  }
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.maxRetries !== 'number' ||
+    !Number.isInteger(obj.maxRetries) ||
+    obj.maxRetries < 0 ||
+    obj.maxRetries > MAX_RETRY_ATTEMPTS
+  ) {
+    throw new Error(`retryPolicy.maxRetries must be an integer between 0 and ${MAX_RETRY_ATTEMPTS}`);
+  }
+  const policy: AutomationRetryPolicy = { maxRetries: obj.maxRetries };
+
+  if (obj.delayMinutes !== undefined && obj.delayMinutes !== null) {
+    if (
+      typeof obj.delayMinutes !== 'number' ||
+      !Number.isFinite(obj.delayMinutes) ||
+      obj.delayMinutes <= 0 ||
+      obj.delayMinutes > MAX_RETRY_MINUTES
+    ) {
+      throw new Error(`retryPolicy.delayMinutes must be a positive number <= ${MAX_RETRY_MINUTES}`);
+    }
+    policy.delayMinutes = obj.delayMinutes;
+  }
+
+  if (obj.backoffMinutes !== undefined && obj.backoffMinutes !== null) {
+    if (!Array.isArray(obj.backoffMinutes) || obj.backoffMinutes.length > 20) {
+      throw new Error('retryPolicy.backoffMinutes must be an array of up to 20 positive numbers');
+    }
+    const cleaned: number[] = [];
+    for (const val of obj.backoffMinutes) {
+      if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0 || val > MAX_RETRY_MINUTES) {
+        throw new Error(`retryPolicy.backoffMinutes entries must be positive numbers <= ${MAX_RETRY_MINUTES}`);
+      }
+      cleaned.push(val);
+    }
+    if (cleaned.length > 0) policy.backoffMinutes = cleaned;
+  }
+
+  if (obj.retryOnPatterns !== undefined && obj.retryOnPatterns !== null) {
+    if (!Array.isArray(obj.retryOnPatterns) || obj.retryOnPatterns.length > 30) {
+      throw new Error('retryPolicy.retryOnPatterns must be an array of up to 30 non-empty strings');
+    }
+    const cleaned: string[] = [];
+    for (const pat of obj.retryOnPatterns) {
+      if (typeof pat !== 'string' || !pat.trim()) {
+        throw new Error('retryPolicy.retryOnPatterns entries must be non-empty strings');
+      }
+      cleaned.push(pat.trim());
+    }
+    if (cleaned.length > 0) policy.retryOnPatterns = cleaned;
+  }
+
+  if (obj.deadlineIso !== undefined && obj.deadlineIso !== null && obj.deadlineIso !== '') {
+    if (typeof obj.deadlineIso !== 'string') {
+      throw new Error('retryPolicy.deadlineIso must be a valid timestamp string');
+    }
+    policy.deadlineIso = parseTimestampInput(obj.deadlineIso, 'retryPolicy.deadlineIso').toISOString();
+  }
+
+  return policy;
+}
+
+function cloneDefinition(def: AutomationDefinition): AutomationDefinition {
+  return {
+    ...def,
+    ...(def.terminalTarget ? { terminalTarget: { ...def.terminalTarget } } : {}),
+    ...(def.agentTurn
+      ? {
+          agentTurn: {
+            ...def.agentTurn,
+            ...(def.agentTurn.extraArgs ? { extraArgs: [...def.agentTurn.extraArgs] } : {}),
+          },
+        }
+      : {}),
+    ...(def.retryPolicy
+      ? {
+          retryPolicy: {
+            ...def.retryPolicy,
+            ...(def.retryPolicy.backoffMinutes ? { backoffMinutes: [...def.retryPolicy.backoffMinutes] } : {}),
+            ...(def.retryPolicy.retryOnPatterns ? { retryOnPatterns: [...def.retryPolicy.retryOnPatterns] } : {}),
+          },
+        }
+      : {}),
+  };
+}
+
 export interface ListRunsOptions {
   automationId?: string;
   status?: AutomationRunStatus;
   limit?: number;
 }
 
+export interface AutomationStoreOptions {
+  /** Max records kept in runs.jsonl ring-buffer (default: 500). */
+  maxRunHistoryEntries?: number;
+  /** Max byte budget for runs.jsonl before compaction (default: 2 MB). */
+  maxRunHistoryBytes?: number;
+}
+
+export interface CompactHistoryResult {
+  kept: number;
+  dropped: number;
+}
+
+interface DefinitionsCacheEntry {
+  mtimeMs: number;
+  size: number;
+  automations: AutomationDefinition[];
+}
+
 export class AutomationStore {
   private readonly baseDir: string;
   private readonly definitionsPath: string;
   private readonly historyPath: string;
+  private readonly maxRunHistoryEntries: number;
+  private readonly maxRunHistoryBytes: number;
+  private definitionsCache: DefinitionsCacheEntry | null = null;
+  private appendsSinceCompact = 0;
 
-  constructor(customDataRoot?: string) {
+  constructor(customDataRoot?: string, options: AutomationStoreOptions = {}) {
     const dataRoot = StorageLocations.getDataRoot(customDataRoot);
     this.baseDir = path.join(dataRoot, 'automations');
     this.definitionsPath = path.join(this.baseDir, 'automations.json');
     this.historyPath = path.join(this.baseDir, 'runs.jsonl');
+    this.maxRunHistoryEntries = Math.max(
+      1,
+      Math.floor(options.maxRunHistoryEntries ?? DEFAULT_MAX_RUN_HISTORY_ENTRIES),
+    );
+    this.maxRunHistoryBytes = Math.max(
+      1024,
+      Math.floor(options.maxRunHistoryBytes ?? DEFAULT_MAX_RUN_HISTORY_BYTES),
+    );
   }
 
   public getDir(): string {
@@ -128,10 +360,34 @@ export class AutomationStore {
     return this.historyPath;
   }
 
+  public invalidateCache(): void {
+    this.definitionsCache = null;
+  }
+
   private readStoreFile(): AutomationStoreFile {
-    if (!fs.existsSync(this.definitionsPath)) {
-      return { schemaVersion: AUTOMATION_STORE_SCHEMA_VERSION, automations: [] };
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(this.definitionsPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') {
+        this.definitionsCache = null;
+        return { schemaVersion: AUTOMATION_STORE_SCHEMA_VERSION, automations: [] };
+      }
+      throw err;
     }
+
+    if (
+      this.definitionsCache &&
+      this.definitionsCache.mtimeMs === stat.mtimeMs &&
+      this.definitionsCache.size === stat.size
+    ) {
+      return {
+        schemaVersion: AUTOMATION_STORE_SCHEMA_VERSION,
+        automations: this.definitionsCache.automations.map(cloneDefinition),
+      };
+    }
+
     const raw = fs.readFileSync(this.definitionsPath, 'utf8');
     let parsed: unknown;
     try {
@@ -144,14 +400,30 @@ export class AutomationStore {
     if (!parsed || typeof parsed !== 'object' || !Array.isArray((parsed as AutomationStoreFile).automations)) {
       throw new Error(`Invalid automations store shape at ${this.definitionsPath}`);
     }
+    const automations = (parsed as AutomationStoreFile).automations;
+    this.definitionsCache = {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      automations: automations.map(cloneDefinition),
+    };
     return {
       schemaVersion: AUTOMATION_STORE_SCHEMA_VERSION,
-      automations: (parsed as AutomationStoreFile).automations,
+      automations: automations.map(cloneDefinition),
     };
   }
 
   private writeStoreFile(store: AutomationStoreFile): void {
     writeJsonAtomic(this.definitionsPath, store);
+    try {
+      const stat = fs.statSync(this.definitionsPath);
+      this.definitionsCache = {
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        automations: store.automations.map(cloneDefinition),
+      };
+    } catch {
+      this.definitionsCache = null;
+    }
   }
 
   public list(): AutomationDefinition[] {
@@ -167,11 +439,27 @@ export class AutomationStore {
     const name = (input.name ?? '').trim();
     if (!name) throw new Error('Automation name is required');
 
+    const actionKind = normalizeActionKind(input.actionKind);
     const command = (input.command ?? '').trim();
-    if (!command) throw new Error('Automation command is required');
+    const prompt = input.prompt?.trim() ? input.prompt.trim() : undefined;
 
-    const schedule = (input.schedule ?? '').trim();
-    parseSchedule(schedule); // throws with clear error if invalid
+    if (actionKind === 'shell' && !command) {
+      throw new Error('Automation command is required');
+    }
+    if ((actionKind === 'terminal-prompt' || actionKind === 'agent-turn') && !prompt) {
+      throw new Error(`Automation prompt is required for actionKind "${actionKind}"`);
+    }
+
+    const terminalTarget = normalizeTerminalTarget(input.terminalTarget);
+    const agentTurn =
+      actionKind === 'agent-turn'
+        ? normalizeAgentTurnConfig(input.agentTurn)
+        : input.agentTurn !== undefined
+          ? normalizeAgentTurnConfig(input.agentTurn)
+          : undefined;
+
+    const rawSchedule = (input.schedule ?? '').trim();
+    const schedule = resolveScheduleForStorage(rawSchedule, now);
 
     const timeout =
       input.timeout === undefined
@@ -184,6 +472,16 @@ export class AutomationStore {
         ? undefined
         : assertPositiveSeconds(input.precheckTimeout, 'precheckTimeout');
     const cwd = input.cwd?.trim() ? input.cwd.trim() : undefined;
+    const notAfter = input.notAfter?.trim()
+      ? parseTimestampInput(input.notAfter, 'notAfter').toISOString()
+      : undefined;
+    const autoDisableOnSuccess =
+      input.autoDisableOnSuccess !== undefined
+        ? Boolean(input.autoDisableOnSuccess)
+        : isOnceSchedule(schedule)
+          ? true
+          : undefined;
+    const retryPolicy = input.retryPolicy !== undefined ? normalizeRetryPolicy(input.retryPolicy) : undefined;
     const enabled = input.enabled ?? true;
 
     const store = this.readStoreFile();
@@ -210,11 +508,18 @@ export class AutomationStore {
       id,
       name,
       schedule,
+      ...(input.actionKind !== undefined ? { actionKind } : {}),
       command,
+      ...(prompt ? { prompt } : {}),
+      ...(terminalTarget ? { terminalTarget } : {}),
+      ...(agentTurn ? { agentTurn } : {}),
       ...(cwd ? { cwd } : {}),
       ...(precheck ? { precheck } : {}),
       ...(precheckTimeout !== undefined ? { precheckTimeout } : {}),
       timeout,
+      ...(notAfter ? { notAfter } : {}),
+      ...(autoDisableOnSuccess !== undefined ? { autoDisableOnSuccess } : {}),
+      ...(retryPolicy ? { retryPolicy } : {}),
       enabled,
       createdAt: isoNow,
       updatedAt: isoNow,
@@ -222,7 +527,7 @@ export class AutomationStore {
 
     store.automations.push(record);
     this.writeStoreFile(store);
-    return record;
+    return cloneDefinition(record);
   }
 
   public update(id: string, patch: UpdateAutomationInput, now: Date = new Date()): AutomationDefinition {
@@ -233,7 +538,7 @@ export class AutomationStore {
     }
 
     const current = store.automations[idx] as AutomationDefinition;
-    const next: AutomationDefinition = { ...current };
+    const next: AutomationDefinition = cloneDefinition(current);
 
     if (patch.name !== undefined) {
       const trimmed = patch.name.trim();
@@ -242,15 +547,58 @@ export class AutomationStore {
     }
 
     if (patch.schedule !== undefined) {
-      const trimmed = patch.schedule.trim();
-      parseSchedule(trimmed);
-      next.schedule = trimmed;
+      const resolved = resolveScheduleForStorage(patch.schedule, now);
+      next.schedule = resolved;
+      if (isOnceSchedule(resolved) && next.autoDisableOnSuccess === undefined && patch.autoDisableOnSuccess === undefined) {
+        next.autoDisableOnSuccess = true;
+      }
+    }
+
+    if (patch.actionKind !== undefined) {
+      next.actionKind = normalizeActionKind(patch.actionKind);
     }
 
     if (patch.command !== undefined) {
       const trimmed = patch.command.trim();
-      if (!trimmed) throw new Error('Automation command cannot be empty');
+      const effectiveKind = next.actionKind ?? 'shell';
+      if (effectiveKind === 'shell' && !trimmed) {
+        throw new Error('Automation command cannot be empty');
+      }
       next.command = trimmed;
+    }
+
+    if (patch.prompt === null) {
+      delete next.prompt;
+    } else if (patch.prompt !== undefined) {
+      const trimmed = patch.prompt.trim();
+      if (trimmed) next.prompt = trimmed;
+      else delete next.prompt;
+    }
+
+    if (patch.terminalTarget === null) {
+      delete next.terminalTarget;
+    } else if (patch.terminalTarget !== undefined) {
+      const normalized = normalizeTerminalTarget(patch.terminalTarget);
+      if (normalized) next.terminalTarget = normalized;
+      else delete next.terminalTarget;
+    }
+
+    if (patch.agentTurn === null) {
+      delete next.agentTurn;
+    } else if (patch.agentTurn !== undefined) {
+      next.agentTurn = normalizeAgentTurnConfig(patch.agentTurn);
+    }
+
+    // Cross-field validation after applying actionKind / command / prompt / agentTurn patches
+    const finalKind = next.actionKind ?? 'shell';
+    if (finalKind === 'shell' && !next.command.trim()) {
+      throw new Error('Automation command cannot be empty for actionKind "shell"');
+    }
+    if ((finalKind === 'terminal-prompt' || finalKind === 'agent-turn') && !next.prompt?.trim()) {
+      throw new Error(`Automation prompt is required for actionKind "${finalKind}"`);
+    }
+    if (finalKind === 'agent-turn' && !next.agentTurn) {
+      throw new Error('agentTurn configuration is required for actionKind "agent-turn"');
     }
 
     if (patch.cwd === null) {
@@ -279,6 +627,44 @@ export class AutomationStore {
       next.timeout = assertPositiveSeconds(patch.timeout, 'timeout');
     }
 
+    if (patch.notAfter === null) {
+      delete next.notAfter;
+    } else if (patch.notAfter !== undefined) {
+      const trimmed = patch.notAfter.trim();
+      if (trimmed) next.notAfter = parseTimestampInput(trimmed, 'notAfter').toISOString();
+      else delete next.notAfter;
+    }
+
+    if (patch.autoDisableOnSuccess === null) {
+      delete next.autoDisableOnSuccess;
+    } else if (patch.autoDisableOnSuccess !== undefined) {
+      next.autoDisableOnSuccess = Boolean(patch.autoDisableOnSuccess);
+    }
+
+    if (patch.retryPolicy === null) {
+      delete next.retryPolicy;
+    } else if (patch.retryPolicy !== undefined) {
+      next.retryPolicy = normalizeRetryPolicy(patch.retryPolicy);
+    }
+
+    if (patch.nextRetryAt === null) {
+      delete next.nextRetryAt;
+    } else if (patch.nextRetryAt !== undefined) {
+      const trimmed = patch.nextRetryAt.trim();
+      if (trimmed) next.nextRetryAt = parseTimestampInput(trimmed, 'nextRetryAt').toISOString();
+      else delete next.nextRetryAt;
+    }
+
+    if (patch.retryCount === null) {
+      delete next.retryCount;
+    } else if (patch.retryCount !== undefined) {
+      if (typeof patch.retryCount !== 'number' || !Number.isInteger(patch.retryCount) || patch.retryCount < 0) {
+        throw new Error('retryCount must be a non-negative integer');
+      }
+      if (patch.retryCount === 0) delete next.retryCount;
+      else next.retryCount = patch.retryCount;
+    }
+
     if (patch.enabled !== undefined) {
       next.enabled = Boolean(patch.enabled);
     }
@@ -286,7 +672,7 @@ export class AutomationStore {
     next.updatedAt = now.toISOString();
     store.automations[idx] = next;
     this.writeStoreFile(store);
-    return next;
+    return cloneDefinition(next);
   }
 
   public remove(id: string): boolean {
@@ -300,9 +686,130 @@ export class AutomationStore {
     return true;
   }
 
+  private maybeCompactRunHistory(): void {
+    this.appendsSinceCompact += 1;
+    const compactSlack =
+      this.maxRunHistoryEntries <= 50 ? 1 : Math.max(10, Math.min(100, Math.floor(this.maxRunHistoryEntries * 0.2)));
+    let sizeExceeded = false;
+    try {
+      const stat = fs.statSync(this.historyPath);
+      sizeExceeded = stat.size > this.maxRunHistoryBytes;
+    } catch {
+      return;
+    }
+    if (sizeExceeded || this.appendsSinceCompact >= compactSlack) {
+      this.appendsSinceCompact = 0;
+      this.compactRunHistory();
+    }
+  }
+
   public appendRun(record: AutomationRunRecord): void {
     fs.mkdirSync(this.baseDir, { recursive: true });
     fs.appendFileSync(this.historyPath, `${JSON.stringify(record)}\n`, 'utf8');
+    this.maybeCompactRunHistory();
+  }
+
+  /**
+   * Non-blocking variant of `appendRun` for main-thread callers that prefer async I/O.
+   */
+  public async appendRunAsync(record: AutomationRunRecord): Promise<void> {
+    await fs.promises.mkdir(this.baseDir, { recursive: true });
+    await fs.promises.appendFile(this.historyPath, `${JSON.stringify(record)}\n`, 'utf8');
+    this.appendsSinceCompact += 1;
+    const compactSlack =
+      this.maxRunHistoryEntries <= 50 ? 1 : Math.max(10, Math.min(100, Math.floor(this.maxRunHistoryEntries * 0.2)));
+    let sizeExceeded = false;
+    try {
+      const stat = await fs.promises.stat(this.historyPath);
+      sizeExceeded = stat.size > this.maxRunHistoryBytes;
+    } catch {
+      return;
+    }
+    if (sizeExceeded || this.appendsSinceCompact >= compactSlack) {
+      this.appendsSinceCompact = 0;
+      await this.compactRunHistoryAsync();
+    }
+  }
+
+  private buildCompactedHistoryPayload(content: string): { payload: string; kept: number; dropped: number } | null {
+    const rawLines = content.split(/\r?\n/);
+    const validLines: string[] = [];
+    for (const rawLine of rawLines) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      try {
+        const parsed = JSON.parse(line) as AutomationRunRecord;
+        if (parsed && typeof parsed === 'object' && typeof parsed.automationId === 'string') {
+          validLines.push(line);
+        }
+      } catch {
+        // Drop corrupted trailing/partial lines during compaction
+      }
+    }
+
+    const totalBytes = Buffer.byteLength(content, 'utf8');
+    if (validLines.length <= this.maxRunHistoryEntries && totalBytes <= this.maxRunHistoryBytes) {
+      return null;
+    }
+
+    const keptReversed: string[] = [];
+    let bytes = 0;
+    for (let i = validLines.length - 1; i >= 0 && keptReversed.length < this.maxRunHistoryEntries; i -= 1) {
+      const line = validLines[i] as string;
+      const lineBytes = Buffer.byteLength(line, 'utf8') + 1;
+      if (keptReversed.length > 0 && bytes + lineBytes > this.maxRunHistoryBytes) {
+        break;
+      }
+      keptReversed.push(line);
+      bytes += lineBytes;
+    }
+    keptReversed.reverse();
+    const payload = keptReversed.length > 0 ? `${keptReversed.join('\n')}\n` : '';
+    return {
+      payload,
+      kept: keptReversed.length,
+      dropped: Math.max(0, validLines.length - keptReversed.length),
+    };
+  }
+
+  /**
+   * Trims `runs.jsonl` atomically to stay within the configured ring-buffer limits
+   * (`maxRunHistoryEntries` and `maxRunHistoryBytes`).
+   */
+  public compactRunHistory(): CompactHistoryResult {
+    if (!fs.existsSync(this.historyPath)) {
+      return { kept: 0, dropped: 0 };
+    }
+    const content = fs.readFileSync(this.historyPath, 'utf8');
+    const result = this.buildCompactedHistoryPayload(content);
+    if (!result) {
+      const count = content.split(/\r?\n/).filter((l) => l.trim().length > 0).length;
+      return { kept: count, dropped: 0 };
+    }
+    writeTextAtomic(this.historyPath, result.payload);
+    return { kept: result.kept, dropped: result.dropped };
+  }
+
+  /**
+   * Non-blocking atomic compaction of `runs.jsonl` using `fs.promises`.
+   */
+  public async compactRunHistoryAsync(): Promise<CompactHistoryResult> {
+    let content: string;
+    try {
+      content = await fs.promises.readFile(this.historyPath, 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return { kept: 0, dropped: 0 };
+      }
+      throw err;
+    }
+    const result = this.buildCompactedHistoryPayload(content);
+    if (!result) {
+      const count = content.split(/\r?\n/).filter((l) => l.trim().length > 0).length;
+      return { kept: count, dropped: 0 };
+    }
+    await writeTextAtomicAsync(this.historyPath, result.payload);
+    return { kept: result.kept, dropped: result.dropped };
   }
 
   /**
