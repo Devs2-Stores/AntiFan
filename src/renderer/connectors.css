@@ -1,7 +1,8 @@
 #connectorsDialog {
   --connector-muted: #a8bbd1;
   --connector-line: rgba(148, 163, 184, 0.2);
-  width: min(560px, calc(100% - 28px));
+  --connector-surface: rgba(148, 163, 184, 0.08);
+  width: min(600px, calc(100% - 28px));
   padding: 0;
   color: inherit;
   font-size: 12.5px;
@@ -33,6 +34,26 @@
   font-size: 12px;
   color: #bae6fd;
 }
+
+#connectorsDialog .connector-subpanel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--connector-surface);
+  border: 1px solid var(--connector-line);
+}
+#connectorsDialog .connector-meta-text {
+  color: var(--connector-muted);
+  min-width: 0;
+}
+#connectorsDialog .connector-inline-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 #connectorsStatus .connector-conflict { margin: 6px 0 0; color: #fcd28a; }
 #connectorsMcpNote, #connectorsStatus, #connectorsMessage { color: var(--connector-muted); }
 #connectorsStatus { padding-block: 8px; border-block: 1px solid var(--connector-line); }
@@ -42,6 +63,12 @@
   align-items: baseline;
   gap: 10px;
   margin-block-start: 6px;
+}
+#connectorsDialog .connector-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
 }
 #connectorsDialog details { flex: 1; min-width: 0; }
 #connectorsDialog summary { color: #e2e8f0; cursor: pointer; }
@@ -71,6 +98,6 @@
 #connectorsTools span { min-width: 0; }
 #connectorsTools bdi { display: block; color: #cbd5e1; }
 
-#connectorsDialog .automations-form-actions { align-items: center; flex-wrap: wrap; }
+#connectorsDialog .automations-form-actions { align-items: center; flex-wrap: wrap; gap: 8px; }
 #connectorsMessage { flex: 1 1 150px; min-width: 0; font-variant-numeric: tabular-nums; }
 #connectorsMessage.is-error { color: #fca5a5; }
