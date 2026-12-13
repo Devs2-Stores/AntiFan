@@ -52,7 +52,7 @@ Loaded before the first worker of a task and whenever a pane misbehaves. AntiFan
 
 ## Waiting facts
 - Avoid `9router/cc/*`: workers on that route requested nonexistent `_ide` tool aliases. If the host says a tool is missing, check the published tool name once. A policy denial is not a missing alias. Respect credential blocks; do not override routing restrictions.
-- Worker scratch and Leader scratch both live under `$TEMP` / `E:/Work/scratch/leader/` respectively: Windows has no `/tmp`, and the leader-guard reads `E:/Work/scratch/leader` for free while other scratch paths cost investigate budget.
+- Worker scratch and Leader scratch both live outside this repo: `$TEMP` for workers, the Leader scratch root for the Leader. Windows has no `/tmp`; the leader-guard reads its own root for free while other scratch paths cost investigate budget.
 - `TARGET_MISMATCH: Unknown browser target` names the live target in the message: reuse that id. A tab id from an earlier turn is closed often enough that a hard-coded `T=<tabId>` in a compound command is the usual cause (18 cases on 20-23/11); read the id from `tabs.list` in the same call.
 - `wait-workers.mjs --ignore` does not exist (exit 2, `unknown argument`). To stop a settled worker from waking the waiter again, drop `--mine` and pin the rest: `--w <terminal>,<writtenAt>,<minRunSeq> [--w ...] --all` (`--all` returns only when every pinned worker settled).
 - A waiter wakes on events; its own exit is injected as a follow-up message. Do not loop `wait` and do not poll the waiter service. Read `proc://<waiter-id>` on a wake: `{"type":"event"}` lines plus one `{"type":"worker"}` line per worker; only DONE reports are finished work, idle lines of already-settled workers are noise.

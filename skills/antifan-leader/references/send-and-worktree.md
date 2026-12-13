@@ -20,7 +20,7 @@ Only this Leader's own panes are reached (`checkSendScope` + registry owner chec
 
 ## `dispatch --worktree auto`
 
-For a git repo job: creates `E:/Work/scratch/wt/<slug>` on a new branch `leader/<slug>` from `--worktree-base` (default `origin/main`; `--worktree-branch` renames), stores `{path, branch, base, repo}` in `job.json` as `worktree` and makes it the worker's cwd. Later rounds reuse it. `node_modules` is never linked: the worker runs `npm ci --ignore-scripts` there when it needs it.
+For a git repo job: creates `<leader-scratch>/wt/<slug>` on a new branch `leader/<slug>` from `--worktree-base` (default `origin/main`; `--worktree-branch` renames), stores `{path, branch, base, repo}` in `job.json` as `worktree` and makes it the worker's cwd. Later rounds reuse it. `node_modules` is never linked: the worker runs `npm ci --ignore-scripts` there when it needs it.
 
 - `close` is refused while the worktree has uncommitted changes (the refusal lists them); `close --force --reason "<why they may be lost>"` overrides and records `closeWorktreeOverride`.
 - `worktree-clean --job DIR` (after `close`) unlinks symlinks and junctions without following them, then runs `git worktree remove` without `--force`. The branch stays; the output says how many commits it is ahead of its base.
