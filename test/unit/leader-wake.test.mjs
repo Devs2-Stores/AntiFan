@@ -658,6 +658,36 @@ describe("leader-wake --watch and CLI", () => {
     assert.equal(lines.at(-1).reason, "no-open-jobs");
   });
 
+  test("--watch backs off exponentially on TERMINAL_FORBIDDEN errors instead of spinning at pollMs", async () => {
+    const w = makeWorld();
+    w.writeJob("261202-watch-err", { state: "dispatched", worker: "terminal-10" });
+    w.writeRun(LEADER, { state: "idle", runSeq: 1, updatedAt: w.t0 });
+    w.appendInbox([{ key: "err-ev-1", kind: "settled", job: "261202-watch-err", terminal: "terminal-10" }], w.t0);
+
+    let clock = w.t0;
+    const waits = [];
+    let stop = false;
+
+    const result = await watchLeaderWake(w.opts({ watch: true, json: true, throttleSec: 60, pollMs: 2000 }), {
+      now: () => clock,
+      pidOf: () => true,
+      installSignals: false,
+      out: () => {},
+      shouldStop: () => stop,
+      writeMessage: async () => {
+        throw Object.assign(new Error("Access forbidden"), { code: "TERMINAL_FORBIDDEN" });
+      },
+      waitNext: async (ms) => {
+        waits.push(ms);
+        clock += ms;
+        if (waits.length >= 3) stop = true;
+      },
+    });
+
+    assert.equal(result.code, 0);
+    assert.deepEqual(waits, [60_000, 120_000, 240_000]);
+  });
+
   test("CLI supports --once --dry-run, inbox [--peek] [--json], and usage errors", () => {
     const w = makeWorld();
     w.appendInbox([

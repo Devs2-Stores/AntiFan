@@ -175,6 +175,7 @@ describe('createLeaderFleetHost', () => {
     const wake = wakes[0];
     assert.ok(wake);
     assert.deepEqual(wake.args.slice(0, 3), ['--watch', '--leader', 'terminal-1']);
+    assert.equal(wake.env?.ANTIFAN_TERMINAL_SESSION_ID, 'terminal-1', 'watcher must inherit Leader terminal identity to avoid TERMINAL_FORBIDDEN blank-tab storms');
     assert.equal(wake.via, 'owned', 'a long-lived watcher is registered with the process registry');
 
     host.tick();
@@ -635,5 +636,47 @@ describe('release reaping', () => {
     host.tick();
     assert.equal(children.length, 2, 'the pass released, so the next tick is free to start again');
     assert.equal(children.filter((child) => child.killed).length, 1, 'only the stuck pass was killed');
+  });
+
+  it('backs off empty reap --list scans when jobs are unchanged and wakes immediately on job change', async () => {
+    const dir = scratch();
+    writeJob(dir, 'done-1', 'closed', 'terminal-1');
+    const { calls, spawnFn, spawnWatcher } = fakeSpawner((args) =>
+      args.includes('reap') && args.includes('--list')
+        ? JSON.stringify({ cmd: 'reap', ok: true, candidates: [] })
+        : '',
+    );
+    let clock = 1_000_000;
+    const host = createLeaderFleetHost({
+      leaders: () => ['terminal-1'],
+      jobsRoot: () => dir,
+      runsDir: () => dir,
+      configDir: () => path.join(dir, 'config'),
+      ledgerDir: () => path.join(dir, 'leader'),
+      spawnFn,
+      spawnWatcher,
+      tickMs: 60_000,
+      now: () => clock,
+      log: () => {},
+    });
+
+    // Tick 1: probes once and records empty-reap backoff (2 * tickMs = 120s).
+    host.tick();
+    await flush();
+    assert.equal(calls.filter((c) => c.args.includes('--list')).length, 1);
+
+    // Tick 2 at +60s: still inside cooldown -> 0 spawns!
+    clock += 60_000;
+    host.tick();
+    await flush();
+    assert.equal(calls.filter((c) => c.args.includes('--list')).length, 1, 'idle tick skips redundant empty reap scan');
+
+    // A new job arrives -> jobsSignature changes -> cooldown resets immediately!
+    writeJob(dir, 'done-2', 'verified', 'terminal-1');
+    clock += 1_000;
+    host.tick();
+    await flush();
+    assert.equal(calls.filter((c) => c.args.includes('--list')).length, 2, 'job set change resets empty-reap cooldown immediately');
+    host.stop();
   });
 });

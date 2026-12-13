@@ -694,6 +694,9 @@ export function renderInboxText(res) {
   return `${lines.join("\n")}\n`;
 }
 
+const SELF_STATE_WATCH_RE = /^(?:wake-state\.json|\.wake-state\.tmp-)/;
+const MAX_ERROR_BACKOFF_MS = 600_000;
+
 function nextWakeWatchTick(dirs, fallbackMs) {
   return new Promise((resolve) => {
     const watchers = [];
@@ -712,8 +715,10 @@ function nextWakeWatchTick(dirs, fallbackMs) {
       }
       resolve();
     };
-    const schedule = () => {
+    const schedule = (_eventType, filename) => {
       if (done) return;
+      // Ignore our own wake-state.json atomic writes so observability never self-triggers a tight loop.
+      if (typeof filename === "string" && SELF_STATE_WATCH_RE.test(filename)) return;
       clearTimeout(coalesce);
       coalesce = setTimeout(finish, COALESCE_WATCH_MS);
     };
@@ -741,6 +746,7 @@ export async function watchLeaderWake(opts, deps = {}) {
   const deadline = opts.timeoutMin == null ? Infinity : startAt + opts.timeoutMin * 60_000;
   let ticks = 0;
   let wakes = 0;
+  let errorStreak = 0;
   let stoppedReason = null;
 
   const emit = (obj) => {
@@ -781,11 +787,16 @@ export async function watchLeaderWake(opts, deps = {}) {
       const t = now();
       if (res.action === "woke") {
         wakes += 1;
+        errorStreak = 0;
         emit({ type: "woke", at: t, leader: opts.leader, wokenCount: res.wokenCount, maxSeq: res.maxSeq, message: res.message, cursor: res.cursor });
       } else if (res.action === "dry-run" || res.action === "peek") {
+        errorStreak = 0;
         emit({ type: res.action, at: t, leader: opts.leader, pendingCount: res.pendingCount, message: res.message, cursor: res.cursor });
       } else if (res.action === "error") {
-        emit({ type: "error", at: t, leader: opts.leader, reason: res.reason, error: res.error });
+        errorStreak += 1;
+        emit({ type: "error", at: t, leader: opts.leader, reason: res.reason, error: res.error, errorStreak });
+      } else {
+        errorStreak = 0;
       }
 
       const openJobs = openJobsFn(opts.jobsRoot, opts.leader);
@@ -828,9 +839,19 @@ export async function watchLeaderWake(opts, deps = {}) {
         return { code: 3, reason: "timeout", openJobs: openJobs.length, wakes, ticks };
       }
 
-      const waitMs = Number.isFinite(deadline) ? Math.max(10, Math.min(opts.pollMs, deadline - t)) : opts.pollMs;
+      const baseDelayMs = errorStreak > 0
+        ? Math.min(
+            MAX_ERROR_BACKOFF_MS,
+            Math.max((opts.throttleSec ?? DEFAULT_THROTTLE_SEC) * 1000, 15_000) * Math.pow(2, Math.min(errorStreak - 1, 4)),
+          )
+        : opts.pollMs;
+      const waitMs = Number.isFinite(deadline) ? Math.max(10, Math.min(baseDelayMs, deadline - t)) : baseDelayMs;
       if (typeof deps.waitNext === "function") {
-        await deps.waitNext(waitMs, { ticks, wakes, openJobs, res });
+        await deps.waitNext(waitMs, { ticks, wakes, openJobs, res, errorStreak });
+      } else if (errorStreak > 0) {
+        // Hard error backoff (e.g. TERMINAL_FORBIDDEN / bridge offline): sleep without fs.watch so
+        // unrelated directory writes cannot spin-loop MCP sessions and mint/close blank tabs.
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
       } else {
         await nextWakeWatchTick([opts.runsDir, path.dirname(opts.inboxFile), opts.jobsRoot], waitMs);
       }
