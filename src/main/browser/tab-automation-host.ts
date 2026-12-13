@@ -767,7 +767,12 @@ export class TabAutomationHost {
   private async sendCdpInputCommandBatch(
     wc: Electron.WebContents,
     commands: ReadonlyArray<{ method: string; params: Record<string, unknown> }>,
-    timeoutMs = 10_000
+    timeoutMs = 10_000,
+    options?: {
+      onBatchStart?: () => void;
+      onCommandDispatched?: (index: number, cmd: { method: string; params?: Record<string, unknown> }) => void;
+      onCommandResolved?: (index: number, cmd: { method: string; params?: Record<string, unknown> }) => void;
+    }
   ): Promise<unknown[]> {
     const scaled = commands.map((cmd) => ({
       method: cmd.method,
@@ -777,25 +782,42 @@ export class TabAutomationHost {
       sendCdpCommandBatch?: (
         target: Electron.WebContents,
         cmds: ReadonlyArray<{ method: string; params?: Record<string, unknown> }>,
-        timeout?: number
+        timeout?: number,
+        opts?: {
+          onBatchStart?: () => void;
+          onCommandDispatched?: (index: number, cmd: { method: string; params?: Record<string, unknown> }) => void;
+          onCommandResolved?: (index: number, cmd: { method: string; params?: Record<string, unknown> }) => void;
+        }
       ) => Promise<unknown[]>;
     }) | undefined;
     if (devTools) {
       if (typeof devTools.sendCdpCommandBatch === 'function') {
-        return devTools.sendCdpCommandBatch(wc, scaled, timeoutMs);
+        return devTools.sendCdpCommandBatch(wc, scaled, timeoutMs, options);
       }
+      try { options?.onBatchStart?.(); } catch {}
       const out: unknown[] = [];
-      for (const cmd of scaled) {
-        out.push(await devTools.sendCdpCommand(wc, cmd.method, cmd.params, timeoutMs));
+      for (let i = 0; i < scaled.length; i++) {
+        const cmd = scaled[i]!;
+        try { options?.onCommandDispatched?.(i, cmd); } catch {}
+        const res = await devTools.sendCdpCommand(wc, cmd.method, cmd.params, timeoutMs);
+        try { options?.onCommandResolved?.(i, cmd); } catch {}
+        out.push(res);
       }
       return out;
     }
+    try { options?.onBatchStart?.(); } catch {}
     let timer: NodeJS.Timeout | undefined;
-    const pending = scaled.map((cmd) => {
+    const pending: Array<Promise<unknown>> = [];
+    for (let i = 0; i < scaled.length; i++) {
+      const cmd = scaled[i]!;
+      try { options?.onCommandDispatched?.(i, cmd); } catch {}
       const p = wc.debugger.sendCommand(cmd.method, cmd.params);
-      p.catch(() => {});
-      return p;
-    });
+      p.then(
+        () => { try { options?.onCommandResolved?.(i, cmd); } catch {} },
+        () => {}
+      );
+      pending.push(p);
+    }
     try {
       return await Promise.race([
         Promise.all(pending),
@@ -1114,7 +1136,12 @@ export class TabAutomationHost {
         focusEmulationEnabled = true;
       } catch {}
 
-      let dispatchStage: 'none' | 'moved' | 'pressed' | 'released' = 'none';
+      let dispatchStage: 'none' | 'moved' | 'pressed' | 'releasing' | 'released' = 'none';
+      let batchReportedProgress = false;
+      let batchEntered = false;
+      let moveResolved = false;
+      let pressMayHaveBeenSent = false;
+      let pressConfirmed = false;
       try {
         if (isActiveTab) {
           wc.executeJavaScript(`(() => {
@@ -1136,30 +1163,56 @@ export class TabAutomationHost {
         // flushes the rAF-aligned mouseMoved immediately on hidden tabs instead of waiting for
         // a 1 Hz BeginMainFrame.
         const probeArmed = await this.armClickProbe(wc, Number(clickX), Number(clickY));
-        dispatchStage = 'moved';
-        await this.sendCdpInputCommandBatch(wc, [
-          {
-            method: 'Input.dispatchMouseEvent',
-            params: {
-              type: 'mouseMoved',
-              x: clickX,
-              y: clickY,
+        batchEntered = true;
+        await this.sendCdpInputCommandBatch(
+          wc,
+          [
+            {
+              method: 'Input.dispatchMouseEvent',
+              params: {
+                type: 'mouseMoved',
+                x: clickX,
+                y: clickY,
+              },
             },
-          },
-          {
-            method: 'Input.dispatchMouseEvent',
-            params: {
-              type: 'mousePressed',
-              x: clickX,
-              y: clickY,
-              button: 'left',
-              buttons: 1,
-              clickCount: 1,
+            {
+              method: 'Input.dispatchMouseEvent',
+              params: {
+                type: 'mousePressed',
+                x: clickX,
+                y: clickY,
+                button: 'left',
+                buttons: 1,
+                clickCount: 1,
+              },
             },
-          },
-        ]);
+          ],
+          10_000,
+          {
+            onBatchStart: () => {
+              batchReportedProgress = true;
+            },
+            onCommandDispatched: (index) => {
+              if (index === 0) {
+                dispatchStage = 'moved';
+              } else if (index === 1) {
+                dispatchStage = 'pressed';
+                pressMayHaveBeenSent = true;
+              }
+            },
+            onCommandResolved: (index) => {
+              if (index === 0) {
+                moveResolved = true;
+              }
+            },
+          }
+        );
+        moveResolved = true;
+        pressMayHaveBeenSent = true;
+        pressConfirmed = true;
         dispatchStage = 'pressed';
 
+        dispatchStage = 'releasing';
         await this.sendCdpInputCommand(wc, 'Input.dispatchMouseEvent', {
           type: 'mouseReleased',
           x: clickX,
@@ -1201,10 +1254,20 @@ export class TabAutomationHost {
         };
       } catch (cdpErr) {
         const errMsg = cdpErr instanceof Error ? cdpErr.message : String(cdpErr);
+        // If a custom batch transport rejected without reporting per-command progress,
+        // we cannot prove mousePressed was never enqueued — fail closed against fallback.
+        const pressUncertainAfterBatch = batchEntered && !batchReportedProgress;
+        const pressPossiblySent = pressMayHaveBeenSent || pressUncertainAfterBatch;
         const dialog = dialogOfError(cdpErr);
         if (dialog) {
-          if (dispatchStage === 'none') {
-            return { success: false, fallbackNeeded: false, executionTier: 'cdp_trusted', reason: 'A JavaScript dialog opened on the pointer move, before the press', data: { dialog } };
+          // Only claim press success when the press batch finished (e.g. release-triggered dialog)
+          // or mouseMoved resolved cleanly before mousePressed triggered a mousedown dialog.
+          // Never claim success for a pre-enqueue, move-stage, or ambiguous-move dialog.
+          if (!pressConfirmed && !(pressMayHaveBeenSent && moveResolved)) {
+            const reason = dispatchStage === 'none'
+              ? 'A JavaScript dialog opened before the mouse move/press'
+              : 'A JavaScript dialog opened on the pointer move, before the press';
+            return { success: false, fallbackNeeded: false, executionTier: 'cdp_trusted', reason, data: { dialog } };
           }
           // The press landed and the page answered it with a JavaScript dialog (a `confirm()` in a
           // click handler). The frozen release settles on its own once the dialog is answered.
@@ -1215,27 +1278,37 @@ export class TabAutomationHost {
           };
         }
         console.warn(`[tab-automation-host] Trusted click CDP failure at stage '${dispatchStage}': ${errMsg}`);
-        if (dispatchStage === 'pressed') {
-          try {
-            await Promise.race([
-              this.sendCdpInputCommand(wc, 'Input.dispatchMouseEvent', {
-                type: 'mouseReleased',
-                x: clickX,
-                y: clickY,
-                button: 'left',
-                buttons: 0,
-                clickCount: 1,
-              }),
-              new Promise((_, reject) => setTimeout(() => reject(new Error('Cleanup mouse release timed out')), 1000)),
-            ]);
-          } catch {
-            // Bounded cleanup error ignored
+        if (pressPossiblySent) {
+          if (dispatchStage !== 'released' && (typeof wc.isDestroyed !== 'function' || !wc.isDestroyed())) {
+            let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              await Promise.race([
+                this.sendCdpInputCommand(wc, 'Input.dispatchMouseEvent', {
+                  type: 'mouseReleased',
+                  x: clickX,
+                  y: clickY,
+                  button: 'left',
+                  buttons: 0,
+                  clickCount: 1,
+                }, 1000),
+                new Promise((_, reject) => {
+                  cleanupTimer = setTimeout(() => reject(new Error('Cleanup mouse release timed out')), 1000);
+                  cleanupTimer.unref?.();
+                }),
+              ]);
+            } catch {
+              // Bounded cleanup error ignored
+            } finally {
+              if (cleanupTimer !== undefined) clearTimeout(cleanupTimer);
+            }
           }
           return {
             success: false,
             fallbackNeeded: false,
             executionTier: 'cdp_trusted',
-            reason: `CDP mouse release failed after mousePressed: ${errMsg}`,
+            reason: dispatchStage === 'releasing'
+              ? `CDP mouse release failed after mousePressed: ${errMsg}`
+              : `CDP mouse press failed after mousePressed may have been sent: ${errMsg}`,
           };
         }
 

@@ -791,6 +791,15 @@ async function resolveChildFrame(wc: Electron.WebContents, frameRef: FrameRef, t
   return selectChildFrame(root, frames, ref, tabId, facts);
 }
 
+export interface CdpCommandBatchOptions {
+  /** Invoked before pre-enqueue guards so callers know this transport reports exact per-command dispatch progress. */
+  onBatchStart?: () => void;
+  /** Invoked immediately before `wc.debugger.sendCommand` for `commands[index]`. */
+  onCommandDispatched?: (index: number, cmd: { method: string; params?: Record<string, unknown> }) => void;
+  /** Invoked when `commands[index]`'s CDP promise resolves. */
+  onCommandResolved?: (index: number, cmd: { method: string; params?: Record<string, unknown> }) => void;
+}
+
 export class TabDevToolsHost {
   private readonly ctx: TabDevToolsContext;
   private isFontFinderActive: boolean = false;
@@ -1656,13 +1665,15 @@ export class TabDevToolsHost {
   public async sendCdpCommandBatch(
     wc: Electron.WebContents,
     commands: ReadonlyArray<{ method: string; params?: Record<string, unknown> }>,
-    timeoutMs = 10_000
+    timeoutMs = 10_000,
+    options?: CdpCommandBatchOptions
   ): Promise<unknown[]> {
     if (commands.length === 0) return [];
     if (commands.length === 1) {
       const only = commands[0]!;
       return [await this.sendCdpCommand(wc, only.method, only.params ?? {}, timeoutMs)];
     }
+    try { options?.onBatchStart?.(); } catch {}
     const batchLabel = commands.map((c) => c.method).join('+');
     if (isWebContentsDestroyed(wc) || this.isUninspectableWebContents(wc)) {
       throw new Error(`WebContents is destroyed or unavailable for CDP batch ${batchLabel}`);
@@ -1776,9 +1787,14 @@ export class TabDevToolsHost {
       const pending: Array<Promise<unknown>> = [];
       try {
         isCommandDispatched = true;
-        for (const cmd of commands) {
+        for (let i = 0; i < commands.length; i++) {
+          const cmd = commands[i]!;
+          try { options?.onCommandDispatched?.(i, cmd); } catch {}
           const p = wc.debugger.sendCommand(cmd.method, cmd.params ?? {});
-          p.catch(() => {});
+          p.then(
+            () => { try { options?.onCommandResolved?.(i, cmd); } catch {} },
+            () => {}
+          );
           pending.push(p);
         }
       } catch (err) {

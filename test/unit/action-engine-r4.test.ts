@@ -17,7 +17,9 @@ import {
   MAX_ACTION_TIMEOUT_MS,
 } from '../../src/main/browser/semantic-ref-executor';
 import { SemanticRefRegistry } from '../../src/main/browser/semantic-ref-registry';
+import { EventEmitter } from 'node:events';
 import { TabAutomationHost } from '../../src/main/browser/tab-automation-host';
+import { TabDevToolsHost, type TabDevToolsContext } from '../../src/main/browser/tab-devtools-host';
 import { BrowserControlPort, type BrowserHostPort } from '../../src/main/tools/browser-control-port';
 import { SEQUENCE_STEP_TYPES, sequenceDependsOnPriorDocument } from '../../src/main/tools/sequence-fence';
 import type { BrowserTarget } from '../../src/shared/control-plane-contracts';
@@ -795,5 +797,296 @@ describe('background interaction optimization — hidden fast path, CDP batching
     assert.ok(surfaceCalls.every((c) => typeof c.lingerMs === 'number' && c.lingerMs > 0), 'background input surface holds pass lingerMs');
     // Outer sequence hold + inner click hold + inner type hold (all ref-counted on the same lingering surface)
     assert.equal(surfaceCalls.length, 3);
+  });
+});
+
+describe('Trusted click CDP batch stage safety (no double-input / pre-press dialog guard)', () => {
+  function createClickBatchHarness(
+    sendCommandImpl: (
+      method: string,
+      params: Record<string, unknown>,
+      helpers: { devTools: TabDevToolsHost; wcId: number }
+    ) => Promise<unknown>,
+    options: { wcId?: number; useOpaqueBatchMock?: (cmds: Array<{ method: string; params?: Record<string, unknown> }>) => Promise<unknown[]> } = {}
+  ) {
+    const wcId = options.wcId ?? 410;
+    const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
+    let syntheticClickCalls = 0;
+    const dbgEmitter = new EventEmitter();
+    const wcEmitter = new EventEmitter();
+
+    let devToolsRef!: TabDevToolsHost;
+    const wc = Object.assign(wcEmitter, {
+      id: wcId,
+      isDestroyed: () => false,
+      isLoading: () => false,
+      getURL: () => TEST_URL,
+      executeJavaScript: async () => undefined,
+      debugger: Object.assign(dbgEmitter, {
+        isAttached: () => true,
+        attach: () => {},
+        detach: () => {},
+        sendCommand: (method: string, params: Record<string, unknown> = {}) => {
+          sent.push({ method, params });
+          return sendCommandImpl(method, params, { devTools: devToolsRef, wcId });
+        },
+      }),
+      mainFrame: {
+        executeJavaScriptInIsolatedWorld: async (_world: number, scripts: Array<{ code: string }>) => {
+          const code = scripts[0]?.code ?? '';
+          if (code.includes('__antifanClickProbe')) {
+            return code.includes('addEventListener') ? true : 1;
+          }
+          if (code.includes('"action":"click"')) {
+            syntheticClickCalls += 1;
+            return { ok: true, executed: true, tier: 'isolated_synthetic' };
+          }
+          return {
+            ok: true,
+            executed: true,
+            rect: { x: 20, y: 30, width: 100, height: 32, centerX: 70, centerY: 46 },
+          };
+        },
+      },
+    }) as unknown as Electron.WebContents;
+
+    const tabRecord = { state: { id: 'tab-click-safe', url: TEST_URL } };
+    const devTools = new TabDevToolsHost({
+      getActiveTabId: () => 'tab-click-safe',
+      getTabWebContents: () => wc,
+      getTabRecord: () => tabRecord,
+      getTabs: () => new Map([['tab-click-safe', tabRecord]]),
+      getAllTabs: () => [][Symbol.iterator](),
+      broadcastState: () => {},
+      syncFrameBackdrop: () => {},
+      cdpDrainSelfCleanMs: 5000,
+    } as unknown as TabDevToolsContext);
+    devToolsRef = devTools;
+
+    const tabDevToolsHost = options.useOpaqueBatchMock
+      ? {
+          jsDialogs: devTools.jsDialogs,
+          sendCdpCommand: (target: Electron.WebContents, method: string, params?: Record<string, unknown>, timeoutMs?: number) =>
+            devTools.sendCdpCommand(target, method, params, timeoutMs),
+          sendCdpCommandBatch: (_target: Electron.WebContents, cmds: Array<{ method: string; params?: Record<string, unknown> }>) =>
+            options.useOpaqueBatchMock!(cmds),
+        }
+      : devTools;
+
+    const host = new TabAutomationHost({
+      getTabWebContents: () => wc,
+      getTabRecord: () => tabRecord,
+      getAutomationTabId: () => 'tab-click-safe',
+      getActiveTabId: () => 'tab-click-safe',
+      getBrowserEpoch: () => 1,
+      getSemanticDocumentGeneration: () => 1,
+      semanticRefRegistry: new SemanticRefRegistry(),
+      runTargetOperation: async (_tab: unknown, _pane: unknown, op: () => Promise<unknown>) => op(),
+      broadcastState: () => {},
+      syncFrameBackdrop: () => {},
+      getAllTabs: () => [][Symbol.iterator](),
+      tabDevToolsHost,
+    } as unknown as ConstructorParameters<typeof TabAutomationHost>[0]);
+
+    const mouseTypes = () =>
+      sent.filter((c) => c.method === 'Input.dispatchMouseEvent').map((c) => String(c.params.type ?? ''));
+
+    return {
+      host,
+      devTools,
+      wc,
+      wcId,
+      sent,
+      mouseTypes,
+      syntheticClicks: () => syntheticClickCalls,
+      dispose: () => devTools.dispose(),
+    };
+  }
+
+  it('never falls back to synthetic click or second press when mousePressed rejects asynchronously in a batch, and attempts bounded mouseReleased cleanup', async () => {
+    const h = createClickBatchHarness((method, params) => {
+      if (method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed') {
+        return Promise.reject(new Error('Target closed during mousePressed'));
+      }
+      return Promise.resolve({});
+    });
+    try {
+      const res = await h.host.dispatchAgentAction('click', { selector: '#pay', trusted: true });
+      assert.equal(res.success, false);
+      assert.equal(h.syntheticClicks(), 0, 'must never fall back to synthetic click after mousePressed was enqueued');
+      assert.deepEqual(h.mouseTypes(), ['mouseMoved', 'mousePressed', 'mouseReleased']);
+      assert.match(res.reason ?? '', /mousePressed/);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('never falls back to synthetic click when mousePressed throws synchronously after mouseMoved (partially synchronous rejection)', async () => {
+    const h = createClickBatchHarness((method, params) => {
+      if (method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed') {
+        throw new Error('Sync debugger failure on mousePressed');
+      }
+      return Promise.resolve({});
+    });
+    try {
+      const res = await h.host.dispatchAgentAction('click', { selector: '#pay', trusted: true });
+      assert.equal(res.success, false);
+      assert.equal(h.syntheticClicks(), 0, 'partially synchronous press rejection must never trigger synthetic fallback');
+      assert.deepEqual(h.mouseTypes(), ['mouseMoved', 'mousePressed', 'mouseReleased']);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('never falls back to synthetic click when pipelined [mouseMoved, mousePressed] batch times out after enqueue', async () => {
+    const h = createClickBatchHarness((method, params) => {
+      if (method === 'Input.dispatchMouseEvent' && (params.type === 'mouseMoved' || params.type === 'mousePressed')) {
+        return new Promise(() => {}); // stall until batch timeout
+      }
+      return Promise.resolve({});
+    });
+    const origBatch = h.devTools.sendCdpCommandBatch.bind(h.devTools);
+    h.devTools.sendCdpCommandBatch = (wc, cmds, _timeoutMs, opts) => origBatch(wc, cmds, 30, opts);
+    try {
+      const res = await h.host.dispatchAgentAction('click', { selector: '#pay', trusted: true });
+      assert.equal(res.success, false);
+      assert.equal(h.syntheticClicks(), 0, 'timed-out batch after mousePressed enqueue must never double-click via synthetic fallback');
+      assert.equal(h.mouseTypes().filter((t) => t === 'mousePressed').length, 1, 'exactly one mousePressed was attempted');
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('distinguishes pre-enqueue failures (mouseMoved throws before mousePressed is ever sent): allows clean single synthetic fallback with zero stray mouseReleased', async () => {
+    const h = createClickBatchHarness((method, params) => {
+      if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseMoved') {
+        throw new Error('Debugger error before mousePressed');
+      }
+      return Promise.resolve({});
+    });
+    try {
+      const res = await h.host.dispatchAgentAction('click', { selector: '#pay', trusted: true });
+      assert.equal(res.success, true, 'pre-press failure cleanly falls back to a single synthetic click');
+      assert.equal(h.syntheticClicks(), 1);
+      assert.deepEqual(h.mouseTypes(), ['mouseMoved']);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('does NOT claim successful press for a pre-enqueue JS dialog and sends no mousePressed or synthetic click', async () => {
+    const h = createClickBatchHarness(() => Promise.resolve({}));
+    h.devTools.jsDialogs.handleCdpMessage(h.wcId, 'Page.javascriptDialogOpening', {
+      type: 'alert',
+      message: 'Already open',
+      url: TEST_URL,
+    });
+    try {
+      const res = await h.host.dispatchAgentAction('click', { selector: '#pay', trusted: true });
+      assert.equal(res.success, false, 'pre-press dialog must never report click success');
+      assert.equal(h.syntheticClicks(), 0);
+      assert.deepEqual(h.mouseTypes(), []);
+      assert.ok((res.data as Record<string, unknown> | undefined)?.dialog, 'dialog metadata preserved');
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('does NOT claim successful press when a JS dialog interrupts the batch while mouseMoved has not yet resolved', async () => {
+    const h = createClickBatchHarness((method, params, { devTools, wcId }) => {
+      if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseMoved') {
+        queueMicrotask(() => {
+          devTools.jsDialogs.handleCdpMessage(wcId, 'Page.javascriptDialogOpening', {
+            type: 'alert',
+            message: 'Opened on hover/move',
+            url: TEST_URL,
+          });
+        });
+        return new Promise(() => {}); // frozen by dialog before mouseMoved settles
+      }
+      if (method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed') {
+        return new Promise(() => {});
+      }
+      return Promise.resolve({});
+    });
+    try {
+      const res = await h.host.dispatchAgentAction('click', { selector: '#pay', trusted: true });
+      assert.equal(res.success, false, 'dialog opened before mouseMoved settled must not claim press success');
+      assert.equal(h.syntheticClicks(), 0, 'must not fall back while dialog is open');
+      assert.ok((res.data as Record<string, unknown> | undefined)?.dialog);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('preserves release-triggered JS dialog success (confirm() inside click handler)', async () => {
+    const h = createClickBatchHarness((method, params, { devTools, wcId }) => {
+      if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased') {
+        queueMicrotask(() => {
+          devTools.jsDialogs.handleCdpMessage(wcId, 'Page.javascriptDialogOpening', {
+            type: 'confirm',
+            message: 'Confirm delete?',
+            url: TEST_URL,
+          });
+        });
+        return new Promise(() => {}); // frozen by confirm() on mouseReleased
+      }
+      return Promise.resolve({});
+    });
+    try {
+      const res = await h.host.dispatchAgentAction('click', { selector: '#delete', trusted: true });
+      assert.equal(res.success, true, 'release-triggered dialog must still succeed');
+      assert.equal(h.syntheticClicks(), 0);
+      assert.deepEqual(h.mouseTypes(), ['mouseMoved', 'mousePressed', 'mouseReleased']);
+      assert.equal(((res.data as Record<string, unknown>)?.dialog as Record<string, unknown>)?.type, 'confirm');
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('fails closed (no synthetic double-click + bounded mouseReleased cleanup) if an opaque sendCdpCommandBatch mock rejects without progress callbacks', async () => {
+    const h = createClickBatchHarness(() => Promise.resolve({}), {
+      useOpaqueBatchMock: async () => {
+        throw new Error('Opaque batch transport failure');
+      },
+    });
+    try {
+      const res = await h.host.dispatchAgentAction('click', { selector: '#pay', trusted: true });
+      assert.equal(res.success, false);
+      assert.equal(h.syntheticClicks(), 0, 'opaque batch failure must never fall back to synthetic click');
+      assert.deepEqual(h.mouseTypes(), ['mouseReleased']);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('distinguishes pre-enqueue queue-wait timeout (before mouseMoved/mousePressed are sent): zero mousePressed and zero stray mouseReleased', async () => {
+    let releaseBlocker!: () => void;
+    let blockerPromise: Promise<unknown> | undefined;
+    const h = createClickBatchHarness((method) => {
+      if (method === 'Runtime.evaluate') {
+        return new Promise((resolve) => {
+          releaseBlocker = () => resolve({});
+        });
+      }
+      return Promise.resolve({});
+    });
+    const origBatch = h.devTools.sendCdpCommandBatch.bind(h.devTools);
+    h.devTools.sendCdpCommandBatch = (wc, cmds, _timeoutMs, opts) => {
+      // Hold the FIFO queue with a slow non-mouse command right before the batch enqueues,
+      // so sendCdpCommandBatch times out while waiting in queue (before mouseMoved/mousePressed).
+      blockerPromise = h.devTools.sendCdpCommand(wc, 'Runtime.evaluate', { expression: '1' }, 5000);
+      return origBatch(wc, cmds, 30, opts);
+    };
+    try {
+      const res = await h.host.dispatchAgentAction('click', { selector: '#pay', trusted: true });
+      assert.equal(h.mouseTypes().length, 0, 'pre-enqueue queue timeout must send zero mouse events (no mousePressed, no stray mouseReleased)');
+      assert.equal(res.success, true, 'clean pre-enqueue failure may fall back once to synthetic click without double-input');
+      assert.equal(h.syntheticClicks(), 1);
+    } finally {
+      releaseBlocker?.();
+      await blockerPromise?.catch(() => {});
+      h.dispose();
+    }
   });
 });
