@@ -199,6 +199,8 @@ const scriptsToCopy = [
   'antifan-agent.cjs',
   'antifan-agent.cmd',
   'antifan-omp-mcp.cjs',
+  'mcp-profiles.json',
+  'mcp-annotations.json',
   'dev-watcher-helpers.mjs',
   'lighthouse-run.mjs',
   'leader/otp-fetch.mjs',

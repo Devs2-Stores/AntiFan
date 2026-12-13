@@ -39,10 +39,13 @@ const STRUCTURAL_DIGESTS = Object.freeze({
   rawDefs: 'e1034c74e674187a0a87db0643a9fe1e7cb664c1c4216f25cb03de99c2c70207',
 });
 
+// The two existing connector rows add 389 bytes including separators. Keep
+// the previous budgets for the rest of the QA and leader catalogues.
+const CONNECTOR_PAIR_BYTES = 389;
 const REDUCTION_CEILINGS = Object.freeze({
   full: 68700,
-  qa: 44200,
-  leader: 7500,
+  qa: 44200 + CONNECTOR_PAIR_BYTES,
+  leader: 7500 + CONNECTOR_PAIR_BYTES,
   'browser-core': 14000,
   'worker-lean': 18500,
 });
@@ -172,14 +175,12 @@ test('structural inputSchema, tool ordering, and annotations remain identical ac
         annotations: tool.annotations ?? null,
       }));
       for (const tool of structural) checkExtensions(tool.name, tool.inputSchema.properties);
-      if (profile === 'full') {
-        assert.deepEqual(structural.splice(-2), [
-          { name: 'connector.list', inputSchema: { type: 'object', properties: {} }, annotations: { readOnlyHint: true } },
-          { name: 'connector.call', inputSchema: { type: 'object', properties: {
-            provider: { type: 'string' }, tool: { type: 'string' }, args: { type: 'object' },
-          }, required: ['provider', 'tool'] }, annotations: null },
-        ]);
-      }
+      assert.deepEqual(structural.splice(-2), [
+        { name: 'connector.list', inputSchema: { type: 'object', properties: {} }, annotations: { readOnlyHint: true } },
+        { name: 'connector.call', inputSchema: { type: 'object', properties: {
+          provider: { type: 'string' }, tool: { type: 'string' }, args: { type: 'object' },
+        }, required: ['provider', 'tool'] }, annotations: null },
+      ], `${profile} exposes the app connector pair`);
       assert.equal(
         sha256Json(structural),
         STRUCTURAL_DIGESTS[profile],

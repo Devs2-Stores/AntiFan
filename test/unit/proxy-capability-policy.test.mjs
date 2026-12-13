@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 // Clear any ambient policy so each case below states exactly what it sets.
 const POLICY_KEYS = [
   'ANTIFAN_FIXER_SESSION',
+  'ANTIFAN_TOOL_PROFILE',
   'ANTIFAN_ALLOWED_CAPABILITIES',
   'ANTIFAN_ALLOWED_CAPABILITY_NAMES',
   'ANTIFAN_FORBIDDEN_CAPABILITIES',
@@ -26,6 +27,19 @@ afterEach(() => {
 });
 
 const advertised = async () => (await proxy.listTools()).tools.map((tool) => tool.name);
+
+test('combined worker and leader profiles keep one connector pair and respect explicit restrictions', async () => {
+  process.env.ANTIFAN_TOOL_PROFILE = 'worker-lean,leader';
+  const connectors = async () => (await advertised()).filter(name => name.startsWith('connector.'));
+  assert.deepEqual(await connectors(), ['connector.list', 'connector.call']);
+  process.env.ANTIFAN_FORBIDDEN_CAPABILITIES = 'connector.call';
+  assert.deepEqual(await connectors(), ['connector.list']);
+  await assert.rejects(proxy.invoke('connector.call', {}), /REFUSED_TOOL_SURFACE/);
+  delete process.env.ANTIFAN_FORBIDDEN_CAPABILITIES;
+  process.env.ANTIFAN_ALLOWED_CAPABILITIES = 'anti.browser.tabs.list';
+  assert.deepEqual(await connectors(), []);
+  await assert.rejects(proxy.invoke('connector.list', {}), /REFUSED_TOOL_SURFACE/);
+});
 
 test('an unreadable JSON forbid-list forbids every capability instead of none', async () => {
   const all = await advertised();

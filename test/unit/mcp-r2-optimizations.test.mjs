@@ -222,7 +222,10 @@ test('LiteMcpServer advertises capabilities.tools.listChanged=true and emits not
     assert.equal(switched.profile, 'browser-core');
     assert.equal(switched.changed, true);
     assert.equal(switched.notified, true);
-    assert.equal(switched.toolCount, 28);
+    const browserTools = (await proxy.listTools()).tools.map(t => t.name);
+    assert.equal(switched.toolCount, browserTools.length);
+    assert.ok(browserTools.includes('connector.list') && browserTools.includes('connector.call'));
+    assert.ok(!browserTools.includes('file.write'));
 
     await new Promise((r) => setTimeout(r, 20));
     const listChangedNotifs = emitted.filter((m) => m.method === 'notifications/tools/list_changed');
@@ -237,7 +240,10 @@ test('LiteMcpServer advertises capabilities.tools.listChanged=true and emits not
     const lean = await proxy.setToolProfile('worker-lean', srv);
     assert.equal(lean.profile, 'worker-lean');
     assert.equal(lean.changed, true);
-    assert.equal(lean.toolCount, 35);
+    const workerTools = (await proxy.listTools()).tools.map(t => t.name);
+    assert.equal(lean.toolCount, workerTools.length);
+    assert.ok(workerTools.includes('connector.list') && workerTools.includes('connector.call'));
+    assert.ok(workerTools.includes('file.write'));
 
     // Reject unknown profile names fail-closed.
     await assert.rejects(() => proxy.setToolProfile('nonexistent-profile', srv), /INVALID_TOOL_PROFILE/);

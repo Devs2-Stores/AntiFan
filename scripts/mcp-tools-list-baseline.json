@@ -5,26 +5,26 @@
   },
   "qa": {
     "bytes": 43905,
-    "tools": 100
+    "tools": 102
   },
   "leader": {
-    "bytes": 7274,
-    "tools": 20
+    "bytes": 7663,
+    "tools": 22
   },
   "core-admin": {
-    "bytes": 18211,
-    "tools": 63
+    "bytes": 18600,
+    "tools": 65
   },
   "device": {
-    "bytes": 2017,
-    "tools": 10
+    "bytes": 2406,
+    "tools": 12
   },
   "browser-core": {
-    "bytes": 13379,
-    "tools": 28
+    "bytes": 13768,
+    "tools": 30
   },
   "worker-lean": {
-    "bytes": 17637,
-    "tools": 35
+    "bytes": 18026,
+    "tools": 37
   }
 }

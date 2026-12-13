@@ -55,4 +55,5 @@ npm run smoke:google
 
 ## Giao thức Bridge & MCP Surface
 - Danh mục tool MCP và schema công bố do `scripts/antifan-omp-mcp.cjs` và `src/main/tools/capability-catalogue.ts` sở hữu (sinh bản đồ bằng `node scripts/generate-mcp-capability-map.mjs` -> `reports/antifan-mcp-capability-map.json`).
+- Mọi [profile OMP](scripts/mcp-profiles.json), kể cả `worker-lean` và `leader`, dùng `connector.list` và `connector.call` với các quyền đã cấp chung trong AntiFan. Phiên phải được xác thực và vẫn chịu các giới hạn riêng. Nếu phiên cũ chưa thấy công cụ hoặc còn giữ bộ quyền cũ, chạy `o2ctl mcp reconnect antifan-browser` trong phiên đó.
 - Kiến trúc, mô hình bảo mật, vận hành và quy tắc ép schema xem tại [docs/README.md](docs/README.md).

@@ -79,6 +79,14 @@ test('copy-static skips unchanged files on warm run and re-copies modified targe
   assert.ok(Number(m1[1]) >= 20, `expected >= 20 copied on cold run, got ${m1[1]}`);
   assert.equal(Number(m1[2]), 0);
 
+  // The deployed proxy reads profile filters and tool hints beside its script.
+  for (const asset of ['mcp-profiles.json', 'mcp-annotations.json']) {
+    assert.deepEqual(
+      fs.readFileSync(path.join(tmpCompiled, 'scripts', asset)),
+      fs.readFileSync(path.join(ROOT, 'scripts', asset)),
+    );
+  }
+
   // Verify bundled Nerd Font ships with its adjacent original license & third-party notices
   for (const fontRel of [
     'SymbolsNerdFontMono-Regular.woff2',

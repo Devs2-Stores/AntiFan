@@ -277,7 +277,7 @@ test('tools/list across full/qa and dot/safe-tool-names hides all 9 deprecated a
       const names = new Set((res.result?.tools || []).map((t) => t.name));
       assert.equal(names.size, res.result.tools.length, `${cfg.label}: no duplicate tool names`);
       for (const tool of ['connector.list', 'connector.call']) {
-        assert.equal(names.has(cfg.safe ? tool.replace('.', '_') : tool), !cfg.profile, `${cfg.label}: ${tool} visibility`);
+        assert.ok(names.has(cfg.safe ? tool.replace('.', '_') : tool), `${cfg.label}: ${tool} visibility`);
       }
       for (const item of DEPRECATED_CASES) {
         const expectedCanonical = cfg.safe ? item.canonical.replace(/\./g, '_') : item.canonical;
