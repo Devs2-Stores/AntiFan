@@ -60,6 +60,14 @@ export const HOST_METHOD = {
   hostPing: 'terminalHostPing',
   setBridgeEndpoint: 'terminalSetBridgeEndpoint',
   /**
+   * Opt-in per-client filter naming the terminal sessions currently displayed on any surface of
+   * that client (`string[]`), or `null` to restore legacy broadcast of every session. While active,
+   * the daemon skips JSON serialization and WebSocket send of raw `antifan:terminal:data` frames
+   * for hidden sessions while continuing to record transcripts/journals and broadcast lifecycle
+   * events (`session`, `exit`, `session-closed`, etc.).
+   */
+  setDisplayedSessions: 'terminalSetDisplayedSessions',
+  /**
    * Kills every PTY and exits the host. Callers: the explicit "quit everything" menu action and an
    * owner-approved restart. It must never be wired to GUI shutdown — surviving GUI shutdown is the
    * entire reason the host is a separate process, so a shutdown-path call here would delete the
@@ -193,6 +201,21 @@ export interface HostTransferOwnerParams {
   /** Workspace capsule the session moves to; it travels with the owner so the row cannot be shown under a capsule it is not attributed to. Omitted when the target project has no workspace, which clears the old stamp. */
   capsuleId?: string;
   [key: string]: unknown;
+}
+
+/** Wire parameters for terminalSetDisplayedSessions. */
+export interface HostSetDisplayedSessionsParams {
+  /** Session IDs currently displayed by this client, or `null` to disable filtering and receive all sessions. */
+  sessionIds: string[] | null;
+  [key: string]: unknown;
+}
+
+/** Wire result for terminalSetDisplayedSessions. */
+export interface HostSetDisplayedSessionsResult {
+  /** Number of displayed sessions tracked for this client, or `null` when unfiltered. */
+  displayedCount: number | null;
+  /** Sessions that had dropped frames while hidden and were immediately queued for catch-up delivery. */
+  resyncedSessionIds: string[];
 }
 
 /** Broadcast events the host pushes to every connected client. */

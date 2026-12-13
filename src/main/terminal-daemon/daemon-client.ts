@@ -78,6 +78,9 @@ export interface DaemonClientTransport {
   onClose(handler: () => void): void;
   updateEndpoint(endpoint: DaemonEndpoint): void;
   close(): void;
+  setDisplayedSessions?(sessionIds: Iterable<string> | null): Promise<void>;
+  setWindowDisplayedSessions?(windowKey: string, sessionIds: Iterable<string> | null): Promise<void>;
+  clearWindowDisplayedSessions?(windowKey: string): Promise<void>;
 }
 
 export interface DaemonTerminalProxyOptions {
@@ -94,6 +97,16 @@ interface PendingCall {
   timer: NodeJS.Timeout;
 }
 
+function normalizeDisplayedSessionIds(sessionIds: Iterable<string> | null): { list: string[] | null; key: string } {
+  if (sessionIds === null) return { list: null, key: '__ALL__' };
+  const deduped = new Set<string>();
+  for (const id of sessionIds) {
+    if (typeof id === 'string' && id.length > 0) deduped.add(id);
+  }
+  const list = [...deduped].sort();
+  return { list, key: list.join('\0') };
+}
+
 /**
  * Low-level RPC transport. One socket, one pending-call map, server-push events surfaced through
  * `onEvent`. Reconnect is the caller's decision (`onClose`); this class does not silently retry a
@@ -107,6 +120,11 @@ export class DaemonClient {
   private closeHandlers = new Set<() => void>();
   private openPromise: Promise<void> | null = null;
   private openReject: ((err: Error) => void) | null = null;
+  private desiredDisplayedIds: string[] | null = null;
+  private displayedFilterConfigured = false;
+  private lastSentDisplayedKey: string | null = null;
+  private displayedFilterSupported = true;
+  private readonly windowDisplayedSessions = new Map<string, Set<string>>();
 
   constructor(private endpoint: DaemonEndpoint) {}
 
@@ -175,7 +193,14 @@ export class DaemonClient {
       });
       ws.on('error', () => { /* close follows */ });
 
-      ws.once('open', () => settle(() => resolve()));
+      ws.once('open', () => {
+        this.displayedFilterSupported = true;
+        this.lastSentDisplayedKey = null;
+        settle(() => resolve());
+        if (this.displayedFilterConfigured && this.desiredDisplayedIds !== null) {
+          void this.flushDisplayedSessions();
+        }
+      });
       ws.once('unexpected-response', (_req, res) => settle(() => reject(new Error(`HTTP ${res.statusCode}`))));
       ws.once('error', (err) => settle(() => reject(err)));
     });
@@ -189,6 +214,82 @@ export class DaemonClient {
 
   get connected(): boolean {
     return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
+  }
+
+  /**
+   * Tell the daemon which terminal sessions this client currently displays (`string[]`), or pass
+   * `null` to restore legacy unfiltered broadcasts. Deduplicates identical ID sets (regardless of
+   * iteration order) and automatically re-syncs the active set after any WebSocket reconnect.
+   */
+  setDisplayedSessions(sessionIds: Iterable<string> | null): Promise<void> {
+    this.windowDisplayedSessions.clear();
+    return this.applyDisplayedSessions(sessionIds);
+  }
+
+  /**
+   * Update the displayed session set for one GUI window and push the union across all tracked
+   * windows to the daemon, so opening multiple project windows never suppresses another window's
+   * visible terminals. Pass `null` when a window closes to remove it from the union.
+   */
+  setWindowDisplayedSessions(windowKey: string, sessionIds: Iterable<string> | null): Promise<void> {
+    if (!windowKey) return Promise.resolve();
+    if (sessionIds === null) {
+      this.windowDisplayedSessions.delete(windowKey);
+    } else {
+      const next = new Set<string>();
+      for (const id of sessionIds) {
+        if (typeof id === 'string' && id.length > 0) next.add(id);
+      }
+      this.windowDisplayedSessions.set(windowKey, next);
+    }
+    const union = new Set<string>();
+    for (const shown of this.windowDisplayedSessions.values()) {
+      for (const id of shown) union.add(id);
+    }
+    return this.applyDisplayedSessions(union);
+  }
+
+  /** Remove a closed window from the multi-window displayed-session union and re-sync. */
+  clearWindowDisplayedSessions(windowKey: string): Promise<void> {
+    return this.setWindowDisplayedSessions(windowKey, null);
+  }
+
+  /** Current normalized displayed-session union configured on this client, or `null` when unfiltered. */
+  getDisplayedSessions(): string[] | null {
+    return this.desiredDisplayedIds ? [...this.desiredDisplayedIds] : null;
+  }
+
+  private applyDisplayedSessions(sessionIds: Iterable<string> | null): Promise<void> {
+    const { list, key } = normalizeDisplayedSessionIds(sessionIds);
+    this.desiredDisplayedIds = list;
+    this.displayedFilterConfigured = list !== null;
+    if (!this.connected || !this.displayedFilterSupported) return Promise.resolve();
+    if (this.lastSentDisplayedKey === key) return Promise.resolve();
+    return this.sendDisplayedSessions(list, key);
+  }
+
+  private flushDisplayedSessions(): Promise<void> {
+    if (!this.connected || !this.displayedFilterSupported) return Promise.resolve();
+    const list = this.desiredDisplayedIds;
+    const key = list === null ? '__ALL__' : list.join('\0');
+    if (this.lastSentDisplayedKey === key) return Promise.resolve();
+    return this.sendDisplayedSessions(list, key);
+  }
+
+  private async sendDisplayedSessions(sessionIds: string[] | null, key: string): Promise<void> {
+    this.lastSentDisplayedKey = key;
+    try {
+      await this.call(HOST_METHOD.setDisplayedSessions, { sessionIds });
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('UNKNOWN_METHOD')) {
+        // Older daemon host that predates stream filtering: degrade silently for this connection.
+        this.displayedFilterSupported = false;
+        return;
+      }
+      if (this.lastSentDisplayedKey === key) {
+        this.lastSentDisplayedKey = null;
+      }
+    }
   }
 
   /**
@@ -290,6 +391,7 @@ export class DaemonClient {
     this.pending.clear();
     this.ws = null;
     this.openPromise = null;
+    this.lastSentDisplayedKey = null;
     for (const h of this.closeHandlers) h();
   }
 }
@@ -320,6 +422,9 @@ export class DaemonTerminalProxy extends EventEmitter {
   private circuitBreakerWarned = false;
   private reconnecting = false;
   private closed = false;
+  private readonly fallbackWindowDisplayedSessions = new Map<string, Set<string>>();
+  private fallbackDesiredDisplayedIds: string[] | null = null;
+  private fallbackLastSentDisplayedKey: string | null = null;
 
   private cachedSessions: Array<Record<string, unknown>> = [];
   private cachedSessionsById = new Map<string, Record<string, unknown>>();
@@ -438,6 +543,10 @@ export class DaemonTerminalProxy extends EventEmitter {
   private onReconnected(): void {
     this.consecutiveRefusedFailures = 0;
     this.reconnectDelay = this.reconnectMinMs;
+    if (typeof this.client.setDisplayedSessions !== 'function' && this.fallbackDesiredDisplayedIds !== null) {
+      this.fallbackLastSentDisplayedKey = null;
+      void this.applyFallbackDisplayedSessions(this.fallbackDesiredDisplayedIds);
+    }
     this.emit('reconnected');
     if (this.cachedSessionState) this.emit('session', this.cachedSessionState);
   }
@@ -877,6 +986,56 @@ export class DaemonTerminalProxy extends EventEmitter {
 
   setBridgeEndpoint(endpoint: unknown): void {
     this.client.call(HOST_METHOD.setBridgeEndpoint, { endpoint }).catch(() => undefined);
+  }
+
+  /** Forward opt-in displayed-session filter to the underlying daemon client (deduped + reconnect-safe). */
+  setDisplayedSessions(sessionIds: Iterable<string> | null): Promise<void> {
+    if (typeof this.client.setDisplayedSessions === 'function') {
+      return this.client.setDisplayedSessions(sessionIds);
+    }
+    this.fallbackWindowDisplayedSessions.clear();
+    return this.applyFallbackDisplayedSessions(sessionIds);
+  }
+
+  /** Merge one GUI window's displayed sessions into the process-wide union sent to the daemon. */
+  setWindowDisplayedSessions(windowKey: string, sessionIds: Iterable<string> | null): Promise<void> {
+    if (typeof this.client.setWindowDisplayedSessions === 'function') {
+      return this.client.setWindowDisplayedSessions(windowKey, sessionIds);
+    }
+    if (!windowKey) return Promise.resolve();
+    if (sessionIds === null) {
+      this.fallbackWindowDisplayedSessions.delete(windowKey);
+    } else {
+      const next = new Set<string>();
+      for (const id of sessionIds) {
+        if (typeof id === 'string' && id.length > 0) next.add(id);
+      }
+      this.fallbackWindowDisplayedSessions.set(windowKey, next);
+    }
+    const union = new Set<string>();
+    for (const shown of this.fallbackWindowDisplayedSessions.values()) {
+      for (const id of shown) union.add(id);
+    }
+    return this.applyFallbackDisplayedSessions(union);
+  }
+
+  /** Remove a closed window from the displayed-session union. */
+  clearWindowDisplayedSessions(windowKey: string): Promise<void> {
+    return this.setWindowDisplayedSessions(windowKey, null);
+  }
+
+  private async applyFallbackDisplayedSessions(sessionIds: Iterable<string> | null): Promise<void> {
+    const { list, key } = normalizeDisplayedSessionIds(sessionIds);
+    this.fallbackDesiredDisplayedIds = list;
+    if (this.fallbackLastSentDisplayedKey === key) return;
+    this.fallbackLastSentDisplayedKey = key;
+    try {
+      await this.client.call(HOST_METHOD.setDisplayedSessions, { sessionIds: list });
+    } catch {
+      if (this.fallbackLastSentDisplayedKey === key) {
+        this.fallbackLastSentDisplayedKey = null;
+      }
+    }
   }
 
   async ping(): Promise<{ pong: boolean; pid: number }> {

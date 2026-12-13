@@ -17,6 +17,8 @@ import {
   TERMINAL_FONT_SIZE,
   TERMINAL_THEME,
   buildTerminalOptions,
+  compactHydrationTranscript,
+  isInPlaceSyncSpinnerBlock,
   parseWindowsBuildNumber,
   resolveTerminalScrollback,
   resolveWindowsPtyOption,
@@ -208,5 +210,40 @@ describe('standalone renderer & preload wiring', () => {
     const preload = fs.readFileSync(path.join(ROOT, 'src', 'preload', 'standalone-preload.ts'), 'utf8');
     assert.match(preload, /hostOs\s*:/);
     assert.match(preload, /getSystemVersion/);
+  });
+});
+
+describe('isInPlaceSyncSpinnerBlock & compactHydrationTranscript', () => {
+  it('collapses consecutive in-place synchronized spinner frames to the latest frame without dropping real output', () => {
+    const mkFrame = (glyph: string) =>
+      `\u001b[?2004h\u001b[?2026h\u001b[?7l\u001b[28A\r╭─── ${glyph} running task ───╮\u001b[?7h\u001b[28B\u001b[4G\u001b[?2026l`;
+
+    assert.strictEqual(isInPlaceSyncSpinnerBlock(mkFrame('A')), '28');
+    assert.strictEqual(isInPlaceSyncSpinnerBlock('\u001b[?2026hline1\r\nline2\u001b[?2026l'), null);
+    assert.strictEqual(isInPlaceSyncSpinnerBlock('PS C:\\workspace> '), null);
+
+    const header = 'Real chat output line 1\r\nReal chat output line 2\r\n';
+    const flood = Array.from({ length: 500 }, (_, i) => mkFrame(i === 499 ? 'LAST' : `G${i}`)).join('');
+    const tail = '\r\nPS C:\\workspace> ';
+    const res = compactHydrationTranscript(header + flood + tail);
+
+    assert.strictEqual(res.hadTuiSync, true);
+    assert.strictEqual(res.collapsedFrames, 499);
+    assert.ok(res.text.startsWith(header), 'preserves preceding output verbatim');
+    assert.ok(res.text.includes('╭─── LAST running task ───╮'), 'keeps latest spinner frame');
+    assert.ok(!res.text.includes('╭─── G0 running task ───╮'), 'drops superseded spinner frames');
+    assert.ok(res.text.endsWith(tail), 'preserves trailing shell prompt verbatim');
+  });
+
+  it('closes a dangling synchronized output block (?2026h without ?2026l) and preserves multi-line TUI frames', () => {
+    const multiLineFrame = '\u001b[?2026h\r\u001b[60A\r\nTitle\r\nBody\r\nFooter\u001b[?2026l';
+    const resMulti = compactHydrationTranscript(multiLineFrame + multiLineFrame);
+    assert.strictEqual(resMulti.collapsedFrames, 0);
+    assert.strictEqual(resMulti.text, multiLineFrame + multiLineFrame);
+
+    const dangling = 'prefix\u001b[?2026hpartial-tui-update';
+    const resDangling = compactHydrationTranscript(dangling);
+    assert.strictEqual(resDangling.hadTuiSync, true);
+    assert.strictEqual(resDangling.text, `${dangling}\u001b[?2026l`);
   });
 });

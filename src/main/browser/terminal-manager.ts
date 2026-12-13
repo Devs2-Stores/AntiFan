@@ -2,6 +2,7 @@ import * as pty from 'node-pty';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import * as zlib from 'node:zlib';
 import { execFile, spawn } from 'node:child_process';
 import { EventEmitter } from 'events';
 import { performance } from 'node:perf_hooks';
@@ -22,6 +23,7 @@ import {
   buildSessionFragmentParts,
 } from '../../shared/terminal-persist-serializer';
 import { createConptyDllDa1Filter } from './conpty-dll-da1';
+import { isInPlaceSyncSpinnerBlock } from '../../shared/terminal-options';
 export function resolveScriptsDir(): string | undefined {
   let dir = __dirname;
   for (let i = 0; i < 6; i++) {
@@ -62,6 +64,11 @@ export function idsFromRunFileNames(names: Iterable<string>): string[] {
 export const BACKPRESSURE_HIGH_WATERMARK_BYTES = 256 * 1024; // 256 KiB
 export const BACKPRESSURE_LOW_WATERMARK_BYTES = 64 * 1024;  // 64 KiB
 export const BACKPRESSURE_MAX_PENDING_BYTES = 1024 * 1024;   // 1 MiB ring buffer
+
+export type PtyPauseReason = 'queue' | 'ws' | 'handover';
+export const PTY_PAUSE_FAILSAFE_TIMEOUT_MS = 5_000;
+export const RESTORED_TAIL_COMPRESS_THRESHOLD_BYTES = 32 * 1024; // 32 KiB
+export const COLD_SESSION_COMPRESS_AFTER_MS = 60_000;            // 60 s
 
 export const PTY_SCRUBBED_ENV_VARS = [
   'ANTIFAN_TERMINAL_HOST_TOKEN',
@@ -345,7 +352,12 @@ export class SessionRecord {
   public pendingMinimumRows?: number;
   public pendingParentId?: string;
   public pendingParentGeneration?: number;
-  public restoredTail?: string;
+  private _restoredTail?: string;
+  public compressedRestoredTail: Buffer | null = null;
+  public restoredTailByteLength = 0;
+  public restoredTailVersion = 0;
+  private _restoredTailPreview?: string;
+  public lastActivityAt = Date.now();
   public pendingClearScreen?: boolean;
   public altScreen?: boolean;
   public altScreenScanTail?: string;
@@ -373,7 +385,8 @@ export class SessionRecord {
    * through ensureSessionPty, which clears the flag.
    */
   public restoredPendingPty = false;
-  public pausedForBackpressure = false;
+  public readonly pauseReasons = new Set<PtyPauseReason>();
+  public readonly pauseFailsafeTimers = new Map<PtyPauseReason, NodeJS.Timeout>();
   public pendingEmitQueue: Array<{ data: string; seq: number; generation: number; bytes: number }> = [];
   public pendingEmitBytes = 0;
   public unackedBytes = 0;
@@ -384,6 +397,8 @@ export class SessionRecord {
   public bufferBytes = 0;
   public contentVersion = 0;
   private _materialized: string | null = null;
+  private _materializedAt = 0;
+  private lastSpinnerUpKey: string | null = null;
 
   constructor(fields: {
     id: string;
@@ -424,50 +439,176 @@ export class SessionRecord {
     this.deliveryJournal = new SessionDeliveryJournal();
   }
 
+  public get pausedForBackpressure(): boolean {
+    return this.pauseReasons.size > 0;
+  }
+
+  public set pausedForBackpressure(value: boolean) {
+    if (value) {
+      this.pauseReasons.add('queue');
+    } else {
+      this.pauseReasons.clear();
+    }
+  }
+
+  public get restoredTail(): string | undefined {
+    if (this.compressedRestoredTail !== null) {
+      return zlib.inflateRawSync(this.compressedRestoredTail).toString('utf8');
+    }
+    return this._restoredTail;
+  }
+
+  public set restoredTail(val: string | undefined) {
+    this.compressedRestoredTail = null;
+    this._restoredTailPreview = undefined;
+    if (typeof val === 'string' && val.length > 0) {
+      this._restoredTail = val;
+      this.restoredTailByteLength = Buffer.byteLength(val, 'utf8');
+    } else {
+      this._restoredTail = undefined;
+      this.restoredTailByteLength = 0;
+    }
+    this.restoredTailVersion++;
+  }
+
+  public get hasRestoredTail(): boolean {
+    return this.compressedRestoredTail !== null || Boolean(this._restoredTail);
+  }
+
+  /** Storage footprint of `restoredTail` in bytes (compressed Buffer bytes when compressed). */
+  public get restoredTailStoredBytes(): number {
+    if (this.compressedRestoredTail !== null) return this.compressedRestoredTail.length;
+    return this.restoredTailByteLength;
+  }
+
+  /**
+   * Compresses `restoredTail` in-memory with raw DEFLATE when its UTF-8 byte length exceeds
+   * `thresholdBytes`. Retains a tiny bounded preview tail so `listSessions(paged=true)` never
+   * needs to inflate the full transcript on routine broadcasts.
+   */
+  public compressRestoredTail(thresholdBytes = RESTORED_TAIL_COMPRESS_THRESHOLD_BYTES): boolean {
+    if (this.compressedRestoredTail !== null) return true;
+    if (!this._restoredTail) return false;
+    const rawBytes = this.restoredTailByteLength || Buffer.byteLength(this._restoredTail, 'utf8');
+    if (rawBytes <= thresholdBytes) return false;
+    const rawBuf = Buffer.from(this._restoredTail, 'utf8');
+    const deflated = zlib.deflateRawSync(rawBuf);
+    if (deflated.length >= rawBuf.length) return false;
+    this._restoredTailPreview = safeSliceTail(this._restoredTail, ACTIVE_SNAPSHOT_BUDGET_BYTES + 2048);
+    this.compressedRestoredTail = deflated;
+    this.restoredTailByteLength = rawBuf.length;
+    this._restoredTail = undefined;
+    return true;
+  }
+
+  /**
+   * Returns the last `maxBytes` UTF-8 bytes of `restoredTail`, serving from the bounded preview
+   * when compressed and `maxBytes` fits within the active snapshot budget.
+   */
+  public sliceRestoredTail(maxBytes: number): string {
+    if (maxBytes <= 0 || !this.hasRestoredTail) return '';
+    if (this.compressedRestoredTail !== null) {
+      if (this._restoredTailPreview !== undefined && maxBytes <= ACTIVE_SNAPSHOT_BUDGET_BYTES) {
+        return safeSliceTail(this._restoredTailPreview, maxBytes);
+      }
+      const inflated = this.restoredTail;
+      return inflated ? safeSliceTail(inflated, maxBytes) : '';
+    }
+    return this._restoredTail ? safeSliceTail(this._restoredTail, maxBytes) : '';
+  }
+
   public get buffer(): string {
     if (this._materialized !== null) {
+      this._materializedAt = Date.now();
       return this._materialized;
     }
     if (this.chunks.length === 0) {
-      this._materialized = '';
       return '';
     }
     if (this.chunks.length === 1) {
       this._materialized = this.chunks[0]!.toString('utf8');
+      this._materializedAt = Date.now();
       return this._materialized;
     }
     this._materialized = Buffer.concat(this.chunks, this.bufferBytes).toString('utf8');
+    this._materializedAt = Date.now();
     return this._materialized;
   }
 
   /**
-   * The sealed buffer string while one exists, else null. The persist fragment
-   * cache keys on this so a record whose content changed without advancing
-   * lastSeq/bufferBytes can never serve a stale fragment.
+   * Reads the live buffer without pinning a duplicate UTF-16 copy in `_materialized`.
+   * Used by transient readers (`composeTranscript`, `getFullBuffer`, `parkRecord`).
+   */
+  public readBufferTransient(): string {
+    if (this._materialized !== null) {
+      return this._materialized;
+    }
+    if (this.chunks.length === 0) return '';
+    if (this.chunks.length === 1) return this.chunks[0]!.toString('utf8');
+    return Buffer.concat(this.chunks, this.bufferBytes).toString('utf8');
+  }
+
+  /**
+   * The sealed buffer string while one exists, else null.
    */
   public get materializedBuffer(): string | null {
     return this._materialized;
   }
 
+  public get materializedAt(): number {
+    return this._materializedAt;
+  }
+
+  /** Releases any cached UTF-16 materialized string while keeping `chunks` intact. */
+  public releaseMaterialized(): boolean {
+    if (this._materialized === null) return false;
+    this._materialized = null;
+    this._materializedAt = 0;
+    return true;
+  }
+
   public set buffer(val: string) {
-    this._materialized = typeof val === 'string' ? val : '';
+    const str = typeof val === 'string' ? val : '';
     this.chunks = [];
     this.bufferBytes = 0;
+    this.lastSpinnerUpKey = null;
     this.contentVersion++;
-    if (this._materialized.length > 0) {
-      const b = Buffer.from(this._materialized, 'utf8');
+    if (str.length > 0) {
+      const b = Buffer.from(str, 'utf8');
       this.chunks.push(b);
       this.bufferBytes = b.length;
+      this._materialized = str;
+      this._materializedAt = Date.now();
+    } else {
+      this._materialized = null;
+      this._materializedAt = 0;
     }
   }
 
   public appendData(data: string | Buffer, dataBytes?: number): void {
     if (!data || (typeof data === 'string' && data.length === 0)) return;
     this._materialized = null;
+    this._materializedAt = 0;
+    this.lastActivityAt = Date.now();
     const buf = typeof data === 'string' ? Buffer.from(data, 'utf8') : data;
     if (buf.length > 0) {
+      const nextBytes = (dataBytes !== undefined && typeof data === 'string') ? dataBytes : buf.length;
+      // Coalesce consecutive in-place synchronized spinner frames (\x1b[?2026h...\x1b[NA...\x1b[NB...\x1b[?2026l)
+      // in the retained transcript so long-running agent spinners never evict the real TUI screen.
+      const spinnerUpKey =
+        typeof data === 'string' && data.includes('\u001b[?2026h')
+          ? isInPlaceSyncSpinnerBlock(data)
+          : null;
+      if (spinnerUpKey !== null && this.lastSpinnerUpKey === spinnerUpKey && this.chunks.length > 0) {
+        const prev = this.chunks[this.chunks.length - 1]!;
+        this.chunks[this.chunks.length - 1] = buf;
+        this.bufferBytes = Math.max(0, this.bufferBytes - prev.length) + nextBytes;
+        this.contentVersion++;
+        return;
+      }
+      this.lastSpinnerUpKey = spinnerUpKey;
       this.chunks.push(buf);
-      this.bufferBytes += (dataBytes !== undefined && typeof data === 'string') ? dataBytes : buf.length;
+      this.bufferBytes += nextBytes;
       this.contentVersion++;
     }
   }
@@ -475,6 +616,8 @@ export class SessionRecord {
   public trimTail(maxBytes: number): void {
     if (this.bufferBytes <= maxBytes) return;
     this._materialized = null;
+    this._materializedAt = 0;
+    this.lastSpinnerUpKey = null;
     this.contentVersion++;
     let excess = this.bufferBytes - maxBytes;
     // Count the whole chunks to drop and remove them in one splice: `shift()` per chunk
@@ -542,8 +685,8 @@ type SavedSession = {
 // a transcript tail fast: a 512KB ceiling evicted output within a couple of
 // minutes even at ~3KB/s of redraw chatter, which surfaced to users as output
 // that "started mid-word". 4MB retains hours of TUI traffic per session.
-const MAX_TRANSCRIPT_BYTES = 4 * 1024 * 1024; // 4MB in-memory history buffer
-const MAX_PERSISTED_BYTES = 1024 * 1024; // 1MB per session on disk (restart recovery)
+export const MAX_TRANSCRIPT_BYTES = 4 * 1024 * 1024; // 4MB in-memory history buffer
+export const MAX_PERSISTED_BYTES = 1024 * 1024; // 1MB per session on disk (restart recovery)
 // Re-slicing the transcript copies the whole retained tail, so only trim after a
 // generous overshoot instead of on every 64KB of new output.
 const TRANSCRIPT_TRIM_OVERSHOOT_BYTES = 256 * 1024;
@@ -981,6 +1124,7 @@ interface PersistedFragmentEntry {
   readonly idlePolicy?: TerminalIdlePolicy;
   readonly spaceTerminalId?: string;
   readonly restoredTailSource?: string;
+  readonly restoredTailVersion?: number;
   readonly exitCode?: number;
   readonly exitedAt?: number;
 }
@@ -1082,6 +1226,8 @@ export class TerminalManager extends EventEmitter {
   private lastSessionPersistFailures = new Map<string, string>();
   private persistedFragments = new Map<string, PersistedFragmentEntry>();
   private readonly defaultSerializeSessionFragment: (s: Session) => Buffer;
+  private coldSweepTimer: NodeJS.Timeout | null = null;
+  private pauseFailsafeTimeoutMs = PTY_PAUSE_FAILSAFE_TIMEOUT_MS;
   // True once any session record existed this run. Persisting an empty session
   // list is only meaningful after that point; before it, an empty write would
   // wipe a state file the fresh instance has not restored yet.
@@ -1340,12 +1486,15 @@ export class TerminalManager extends EventEmitter {
     const rows = s.pendingRows || s.pty?.rows || this.lastRows || 30;
     const state = s.state;
     const category = s.category;
-    const restoredTailSource = s.pty ? undefined : s.restoredTail;
+    const isRecord = (s as unknown) instanceof SessionRecord;
+    const restoredTailVersion = isRecord ? (s.pty ? -1 : s.restoredTailVersion) : undefined;
+    const restoredTailSource = isRecord ? undefined : (s.pty ? undefined : s.restoredTail);
     const lastSeq = s.lastSeq || 0;
     const contentVersion = s.contentVersion ?? 0;
-    // The sealed string when the accessor holds one (O(1)); for a record with
-    // no chunk array it is the raw buffer itself, which is already a string.
-    const materialized = s.materializedBuffer ?? (s.chunks && s.chunks.length > 0 ? '' : (s.buffer || ''));
+    // SessionRecord tracks every buffer mutation via contentVersion; never pin a multi-MB
+    // materialized string inside the persist fragment cache. Plain mock objects without
+    // contentVersion tracking still key on their raw buffer string.
+    const materialized = isRecord ? '' : (s.materializedBuffer ?? (s.chunks && s.chunks.length > 0 ? '' : (s.buffer || '')));
     const cached = this.persistedFragments.get(s.id);
     if (
       cached &&
@@ -1366,6 +1515,7 @@ export class TerminalManager extends EventEmitter {
       cached.idlePolicy === s.idlePolicy &&
       cached.spaceTerminalId === s.spaceTerminalId &&
       cached.restoredTailSource === restoredTailSource &&
+      cached.restoredTailVersion === restoredTailVersion &&
       cached.exitCode === s.exitCode &&
       cached.exitedAt === s.exitedAt
     ) {
@@ -1373,7 +1523,8 @@ export class TerminalManager extends EventEmitter {
       return { entry: cached, changed: false };
     }
 
-    const restoredTail = restoredTailSource ? safeSliceTail(restoredTailSource, MAX_PERSISTED_BYTES) : undefined;
+    const rawRestoredTail = s.pty ? undefined : s.restoredTail;
+    const restoredTail = rawRestoredTail ? safeSliceTail(rawRestoredTail, MAX_PERSISTED_BYTES) : undefined;
     const hasChunks = Array.isArray(s.chunks) && s.chunks.length > 0;
     let parts: readonly Buffer[];
     let tailBlocks: readonly EscapedTailBlock[] | undefined;
@@ -1447,10 +1598,17 @@ export class TerminalManager extends EventEmitter {
       idlePolicy: s.idlePolicy,
       spaceTerminalId: s.spaceTerminalId,
       restoredTailSource,
+      restoredTailVersion,
       exitCode: s.exitCode,
       exitedAt: s.exitedAt,
     });
-    this.persistedFragments.set(s.id, entry);
+    // Sleeping sessions with compressed transcripts must not keep a redundant ~1 MiB uncompressed
+    // JSON fragment pinned in RAM after serialization.
+    if (isRecord && s.state === 'sleeping' && s.compressedRestoredTail !== null) {
+      this.persistedFragments.delete(s.id);
+    } else {
+      this.persistedFragments.set(s.id, entry);
+    }
     this.lastSessionPersistFailures.delete(s.id);
     return { entry, changed: true };
   }
@@ -2074,6 +2232,7 @@ export class TerminalManager extends EventEmitter {
     });
     this.sessions.set(id, s);
     this.hadAnySessions = true;
+    this.ensureColdSweepTimer();
     return s;
   }
 
@@ -2107,6 +2266,7 @@ export class TerminalManager extends EventEmitter {
     s.category = item.category;
     this.restoreRoleMeta(s, item);
     s.restoredPendingPty = true;
+    s.compressRestoredTail(RESTORED_TAIL_COMPRESS_THRESHOLD_BYTES);
     return s;
   }
 
@@ -2143,8 +2303,10 @@ export class TerminalManager extends EventEmitter {
     const effectiveCols = initialCols || item.cols;
     const effectiveRows = initialRows || item.rows;
     // A shell-free record keeps its transcript in `restoredTail`; `buffer` is
-    // the fallback for a file written before that field existed.
-    const transcript = item.restoredTail ?? item.buffer ?? '';
+    // the fallback for a file written before that field existed. Bound to
+    // MAX_PERSISTED_BYTES so a restored sleeping/exited tab never bloats heap.
+    const rawTranscript = item.restoredTail ?? item.buffer ?? '';
+    const transcript = rawTranscript ? safeSliceTail(rawTranscript, MAX_PERSISTED_BYTES) : '';
     const s = this.createSessionRecord(
       item.id,
       item.cwd || this.currentCwd,
@@ -2173,6 +2335,7 @@ export class TerminalManager extends EventEmitter {
       // is how a user revives an exited tab.
       s.restoredPendingPty = true;
     }
+    s.compressRestoredTail(RESTORED_TAIL_COMPRESS_THRESHOLD_BYTES);
     return s;
   }
 
@@ -2380,6 +2543,7 @@ export class TerminalManager extends EventEmitter {
     });
     const exitSub = child.onExit(({ exitCode, signal }) => {
       if (s.disposed) return;
+      this.clearAllPauseReasons(s, false);
       recordBenchmark({ surface: 'terminal', name: 'exit', extra: { sessionId: id, exitCode } });
       s.state = 'exited';
       s.exitCode = exitCode;
@@ -2778,8 +2942,9 @@ export class TerminalManager extends EventEmitter {
       s.exitSubscription = undefined;
     }
     const ptyInstance = s.pty;
-    // If the session was paused for backpressure, resume it unconditionally
+    // Clear every pause reason and failsafe timer, then unconditionally resume
     // before teardown so the shell can drain and exit cleanly.
+    this.clearAllPauseReasons(s, false);
     if (ptyInstance && typeof ptyInstance.resume === 'function') {
       try { ptyInstance.resume(); } catch {}
     }
@@ -2989,10 +3154,11 @@ export class TerminalManager extends EventEmitter {
         this.subscribers.delete(key);
       }
     }
-    // A session with no subscribers is unthrottled; no consumer to be backpressured for.
+    // A session with no subscribers is unthrottled on the queue reason; independent
+    // transport/handover pause reasons remain intact.
     const s = this.sessions.get(sessionId);
-    if (s && s.pausedForBackpressure && this.subscribersForSession(sessionId).length === 0) {
-      s.pausedForBackpressure = false;
+    if (s && this.getPauseReasons(s).has('queue') && this.subscribersForSession(sessionId).length === 0) {
+      this.removePauseReason(s, 'queue');
       s.pendingEmitQueue = [];
       s.pendingEmitBytes = 0;
       s.unackedBytes = 0;
@@ -3007,6 +3173,7 @@ export class TerminalManager extends EventEmitter {
         this.sessions.delete(split.id);
         this.sessionGenerations.delete(split.id);
         this.dirtySessionIds.delete(split.id);
+        this.persistedFragments.delete(split.id);
         this.pruneSubscribersForSession(split.id);
         this.emit('session-closed', { id: split.id, generation: split.sessionGeneration });
       }
@@ -3014,6 +3181,7 @@ export class TerminalManager extends EventEmitter {
       this.sessions.delete(s.id);
       this.sessionGenerations.delete(s.id);
       this.dirtySessionIds.delete(s.id);
+      this.persistedFragments.delete(s.id);
       this.pruneSubscribersForSession(s.id);
       if (this.activeSessionId === s.id) {
         this.activeSessionId = this.listSessions()[0]?.id || '';
@@ -3253,6 +3421,7 @@ export class TerminalManager extends EventEmitter {
     this.sessions.delete(split.id);
     this.sessionGenerations.delete(split.id);
     this.dirtySessionIds.delete(split.id);
+    this.persistedFragments.delete(split.id);
     this.pruneSubscribersForSession(split.id);
     this.emit('session-closed', { id: split.id, generation: split.sessionGeneration });
     this.persist();
@@ -3310,9 +3479,18 @@ export class TerminalManager extends EventEmitter {
     // record that has no shell and an empty live buffer. A record that never
     // grew live output (a restored shell never touched) keeps its tail as-is:
     // re-composing it would stack a second history separator onto the first.
-    if (s.bufferBytes > 0) s.restoredTail = this.composeTranscript(s);
+    // Cap to MAX_PERSISTED_BYTES (1 MiB) so a sleeping tab never retains 4 MiB
+    // raw (8 MiB UTF-16) in RAM, then compress in-memory and drop any stale
+    // persistedFragments entry.
+    if (s.bufferBytes > 0) {
+      s.restoredTail = safeSliceTail(this.composeTranscript(s), MAX_PERSISTED_BYTES);
+    } else if (s.restoredTailByteLength > MAX_PERSISTED_BYTES) {
+      const currentTail = s.restoredTail;
+      if (currentTail) s.restoredTail = safeSliceTail(currentTail, MAX_PERSISTED_BYTES);
+    }
     s.buffer = '';
     s.bufferBytes = 0;
+    s.releaseMaterialized();
     s.deliveryJournal.clear();
     // Shell-scoped input state dies with the shell: a stale pendingClearScreen
     // would wipe the folded transcript on the first chunk after the wake.
@@ -3325,6 +3503,8 @@ export class TerminalManager extends EventEmitter {
     s.inputLineBuffer = '';
     s.state = 'sleeping';
     s.sleptAt = Date.now();
+    s.compressRestoredTail(RESTORED_TAIL_COMPRESS_THRESHOLD_BYTES);
+    this.persistedFragments.delete(s.id);
     this.schedulePersist(s.id);
     return true;
   }
@@ -3360,13 +3540,18 @@ export class TerminalManager extends EventEmitter {
     // running session persists: a `restoredTail` is display-only and is dropped
     // from disk for a live session, which would lose the whole transcript if the
     // user quit before the shell printed anything new.
-    if (live.restoredTail) {
-      live.buffer = live.restoredTail + live.buffer;
-      live.bufferBytes = Buffer.byteLength(live.buffer, 'utf8');
+    const foldedTail = live.restoredTail;
+    if (foldedTail) {
+      const existingLive = typeof live.readBufferTransient === 'function' ? live.readBufferTransient() : (live.buffer || '');
+      live.buffer = foldedTail + existingLive;
       live.restoredTail = undefined;
+      if (live.bufferBytes > RESTORED_TAIL_COMPRESS_THRESHOLD_BYTES && typeof live.releaseMaterialized === 'function') {
+        live.releaseMaterialized();
+      }
     }
     live.state = 'running';
     live.sleptAt = undefined;
+    live.lastActivityAt = Date.now();
     // The wake mirrors the sleep cascade (sleepSession → parkRecord parks every
     // pane in one transition): a woken tab must bring back the panes it parked,
     // or the split comes up mounted but shell-less and its first keystroke is
@@ -3447,15 +3632,17 @@ export class TerminalManager extends EventEmitter {
    * listSessions so the two views can never drift apart.
    */
   private composeTranscript(s: Session): string {
-    return (s.restoredTail ? s.restoredTail + RESTORE_SEPARATOR : '') + s.buffer;
+    const tail = s.restoredTail;
+    const live = typeof s.readBufferTransient === 'function' ? s.readBufferTransient() : (s.buffer || '');
+    return (tail ? tail + RESTORE_SEPARATOR : '') + live;
   }
 
   /**
    * The transcript's last `maxBytes` UTF-8 bytes built without materializing
-   * the live chunks: the restored tail is a string already, and the live
-   * portion is sliced straight off the chunk array. Every wire preview needs
-   * exactly this — composeTranscript + a byte slice would Buffer.concat up to
-   * 4MB per session on every session-list answer.
+   * the live chunks: the restored tail is sliced from its bounded preview when
+   * compressed, and the live portion is sliced straight off the chunk array.
+   * Every wire preview needs exactly this — composeTranscript + a byte slice
+   * would Buffer.concat up to 4MB per session on every session-list answer.
    */
   private transcriptTail(s: Session, maxBytes: number): string {
     if (maxBytes <= 0) return '';
@@ -3466,9 +3653,14 @@ export class TerminalManager extends EventEmitter {
       : safeSliceTail(s.buffer || '', maxBytes);
     const liveBytes = Buffer.byteLength(liveTail, 'utf8');
     if (liveBytes >= maxBytes) return liveTail;
-    if (!s.restoredTail) return liveTail;
+    const hasTail = typeof s.hasRestoredTail === 'boolean' ? s.hasRestoredTail : Boolean(s.restoredTail);
+    if (!hasTail) return liveTail;
     const headBudget = maxBytes - RESTORE_SEPARATOR_BYTES - liveBytes;
-    const head = headBudget > 0 ? safeSliceTail(s.restoredTail, headBudget) : '';
+    const head = headBudget > 0
+      ? (typeof s.sliceRestoredTail === 'function'
+        ? s.sliceRestoredTail(headBudget)
+        : safeSliceTail(s.restoredTail || '', headBudget))
+      : '';
     return head + (head ? RESTORE_SEPARATOR : '') + liveTail;
   }
 
@@ -3566,8 +3758,11 @@ export class TerminalManager extends EventEmitter {
     let exitSubscriptionCount = 0;
     for (const session of this.sessions.values()) {
       if (session.pty && session.state === 'running' && !session.disposed) runningPtyCount++;
+      const restoredBytes = (session as unknown) instanceof SessionRecord
+        ? session.restoredTailByteLength
+        : (session.restoredTail ? Buffer.byteLength(session.restoredTail, 'utf8') : 0);
       transcriptBytes += (session.bufferBytes ?? Buffer.byteLength(session.buffer || '', 'utf8'))
-        + (session.restoredTail ? Buffer.byteLength(session.restoredTail, 'utf8') : 0);
+        + restoredBytes;
       if (session.dataSubscription) dataSubscriptionCount++;
       if (session.exitSubscription) exitSubscriptionCount++;
     }
@@ -3654,7 +3849,7 @@ export class TerminalManager extends EventEmitter {
         }
       }
       session.unackedBytes = Math.max(0, session.unackedBytes - decremented);
-      if (session.pausedForBackpressure && session.unackedBytes < BACKPRESSURE_LOW_WATERMARK_BYTES) {
+      if (this.getPauseReasons(session).has('queue') && session.unackedBytes < BACKPRESSURE_LOW_WATERMARK_BYTES) {
         this.drainPendingEmitQueue(session);
       }
     }
@@ -3774,11 +3969,19 @@ export class TerminalManager extends EventEmitter {
     if (this.activeSessionId === targetId) {
       return true;
     }
+    const prevActive = this.activeSessionId ? this.sessions.get(this.activeSessionId) : undefined;
+    if (prevActive instanceof SessionRecord && prevActive.chunks.length > 0) {
+      prevActive.releaseMaterialized();
+    }
     // Selecting a sleeping tab is a free read of its transcript: materializing
     // its shell here would silently undo the nap on a plain tab click.
     const target = s.splitOf ? this.sessions.get(targetId) : s;
     if (!target || target.state !== 'sleeping') {
       this.materializeOnTouch(targetId);
+    }
+    const nextActive = this.sessions.get(targetId);
+    if (nextActive instanceof SessionRecord) {
+      nextActive.lastActivityAt = Date.now();
     }
     this.activeSessionId = targetId;
     this.emitSession();
@@ -3815,6 +4018,7 @@ export class TerminalManager extends EventEmitter {
       this.sessions.delete(split.id);
       this.sessionGenerations.delete(split.id);
       this.dirtySessionIds.delete(split.id);
+      this.persistedFragments.delete(split.id);
       this.pruneSubscribersForSession(split.id);
       this.emit('session-closed', { id: split.id, generation: split.sessionGeneration });
     }
@@ -3822,6 +4026,7 @@ export class TerminalManager extends EventEmitter {
     this.sessions.delete(id);
     this.sessionGenerations.delete(id);
     this.dirtySessionIds.delete(id);
+    this.persistedFragments.delete(id);
     this.pruneSubscribersForSession(id);
     if (this.activeSessionId === id) {
       this.activeSessionId = successor;
@@ -3848,6 +4053,183 @@ export class TerminalManager extends EventEmitter {
   }
 
 
+  private ensureColdSweepTimer(): void {
+    if (this.isDisposed || this.coldSweepTimer) return;
+    this.coldSweepTimer = setInterval(() => {
+      if (this.isDisposed) {
+        if (this.coldSweepTimer) {
+          clearInterval(this.coldSweepTimer);
+          this.coldSweepTimer = null;
+        }
+        return;
+      }
+      this.compressColdSessionTranscripts();
+    }, COLD_SESSION_COMPRESS_AFTER_MS);
+    this.coldSweepTimer.unref?.();
+  }
+
+  /**
+   * Compresses `restoredTail` in-memory for sleeping, exited, or hidden/cold (>60s) sessions
+   * above `RESTORED_TAIL_COMPRESS_THRESHOLD_BYTES` (32 KiB), releases stale `_materialized`
+   * UTF-16 string duplicates, and evicts redundant `persistedFragments` for sleeping records.
+   */
+  public compressColdSessionTranscripts(
+    now = Date.now(),
+    coldAfterMs = COLD_SESSION_COMPRESS_AFTER_MS,
+  ): { compressedSessions: number; releasedMaterialized: number; evictedFragments: number } {
+    let compressedSessions = 0;
+    let releasedMaterialized = 0;
+    let evictedFragments = 0;
+    for (const s of this.sessions.values()) {
+      if (!(s instanceof SessionRecord) || s.disposed) continue;
+      const isHiddenOrInactive = s.id !== this.activeSessionId || s.state === 'sleeping' || s.state === 'exited';
+      const idleMs = now - s.lastActivityAt;
+      const isCold = s.state === 'sleeping' || s.state === 'exited' || (isHiddenOrInactive && idleMs >= coldAfterMs);
+      if (isCold && s.compressedRestoredTail === null && s.restoredTailByteLength > RESTORED_TAIL_COMPRESS_THRESHOLD_BYTES) {
+        if (s.compressRestoredTail(RESTORED_TAIL_COMPRESS_THRESHOLD_BYTES)) {
+          compressedSessions++;
+        }
+      }
+      if (s.materializedBuffer !== null) {
+        const matAgeMs = s.materializedAt > 0 ? now - s.materializedAt : coldAfterMs;
+        if (s.state === 'sleeping' || (s.chunks.length > 0 && (isCold || matAgeMs >= coldAfterMs))) {
+          if (s.releaseMaterialized()) {
+            releasedMaterialized++;
+          }
+        }
+      }
+      if (s.state === 'sleeping' && s.compressedRestoredTail !== null && this.persistedFragments.delete(s.id)) {
+        evictedFragments++;
+      }
+    }
+    return { compressedSessions, releasedMaterialized, evictedFragments };
+  }
+
+  private getPauseReasons(s: Session): Set<PtyPauseReason> {
+    if (s.pauseReasons instanceof Set) return s.pauseReasons;
+    const set = new Set<PtyPauseReason>();
+    if (s.pausedForBackpressure) set.add('queue');
+    (s as unknown as { pauseReasons: Set<PtyPauseReason> }).pauseReasons = set;
+    return set;
+  }
+
+  private getPauseTimers(s: Session): Map<PtyPauseReason, NodeJS.Timeout> {
+    if (s.pauseFailsafeTimers instanceof Map) return s.pauseFailsafeTimers;
+    const map = new Map<PtyPauseReason, NodeJS.Timeout>();
+    (s as unknown as { pauseFailsafeTimers: Map<PtyPauseReason, NodeJS.Timeout> }).pauseFailsafeTimers = map;
+    return map;
+  }
+
+  private addPauseReason(s: Session, reason: PtyPauseReason): void {
+    if (s.disposed || s.state === 'closed' || s.state === 'sleeping') return;
+    const reasons = this.getPauseReasons(s);
+    const wasPaused = reasons.size > 0;
+    const alreadyHasReason = reasons.has(reason);
+    reasons.add(reason);
+    if (!wasPaused && reasons.size > 0) {
+      if (s.pty && typeof s.pty.pause === 'function') {
+        try { s.pty.pause(); } catch {}
+      }
+    }
+    // Arm a failsafe auto-resume timer for 'ws' and 'queue' so a hung/crashed subscriber or
+    // wedged socket can never deadlock the PTY indefinitely. Do not reset an already armed timer
+    // for the same reason, so repeated backpressure ticks cannot starve the failsafe.
+    if ((reason === 'ws' || reason === 'queue') && !alreadyHasReason) {
+      const timers = this.getPauseTimers(s);
+      if (!timers.has(reason)) {
+        const timer = setTimeout(() => {
+          timers.delete(reason);
+          this.onPauseFailsafeTimeout(s, reason);
+        }, this.pauseFailsafeTimeoutMs);
+        timer.unref?.();
+        timers.set(reason, timer);
+      }
+    }
+  }
+
+  private removePauseReason(s: Session, reason: PtyPauseReason): void {
+    const timers = this.getPauseTimers(s);
+    const timer = timers.get(reason);
+    if (timer) {
+      clearTimeout(timer);
+      timers.delete(reason);
+    }
+    const reasons = this.getPauseReasons(s);
+    const hadReason = reasons.delete(reason);
+    if (hadReason && reasons.size === 0) {
+      if (s.pty && typeof s.pty.resume === 'function') {
+        try { s.pty.resume(); } catch {}
+      }
+    }
+  }
+
+  private onPauseFailsafeTimeout(s: Session, reason: PtyPauseReason): void {
+    if (s.disposed || this.sessions.get(s.id) !== s) {
+      this.clearAllPauseReasons(s, false);
+      return;
+    }
+    if (reason === 'queue') {
+      // Subscriber failed to ack before the failsafe deadline: reset stale in-flight accounting
+      // and flush queued chunks so the PTY resumes and does not immediately re-lock.
+      s.unackedBytes = 0;
+      s.inFlightChunkBytes.clear();
+      if (s.pendingEmitQueue.length > 0) {
+        this.drainPendingEmitQueue(s);
+      }
+      this.removePauseReason(s, 'queue');
+      return;
+    }
+    this.removePauseReason(s, reason);
+  }
+
+  private clearAllPauseReasons(s: Session, resumePty = false): void {
+    const timers = s.pauseFailsafeTimers;
+    if (timers instanceof Map) {
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+    }
+    const reasons = s.pauseReasons;
+    const wasPaused = reasons instanceof Set ? reasons.size > 0 : Boolean(s.pausedForBackpressure);
+    if (reasons instanceof Set) {
+      reasons.clear();
+    } else {
+      s.pausedForBackpressure = false;
+    }
+    if (resumePty && wasPaused && s.pty && typeof s.pty.resume === 'function') {
+      try { s.pty.resume(); } catch {}
+    }
+  }
+
+  /**
+   * Stream-transport backpressure control (e.g. WebSocket `ws.bufferedAmount` high/low watermarks
+   * in `daemon-entry.ts`). Operates on the independent `'ws'` pause reason with failsafe auto-resume.
+   */
+  public setStreamBackpressure(sessionId: string, active: boolean): void {
+    const s = this.sessions.get(sessionId);
+    if (!s || s.disposed) return;
+    if (active) {
+      this.addPauseReason(s, 'ws');
+    } else {
+      this.removePauseReason(s, 'ws');
+    }
+  }
+
+  /** Explicit multi-reason pause/resume control (`'queue' | 'ws' | 'handover'`). */
+  public setPauseReason(sessionId: string, reason: PtyPauseReason, active: boolean): void {
+    const s = this.sessions.get(sessionId);
+    if (!s || s.disposed) return;
+    if (active) {
+      this.addPauseReason(s, reason);
+    } else {
+      this.removePauseReason(s, reason);
+    }
+  }
+
+  /** Test seam: override the failsafe auto-resume timeout (default 5000 ms). */
+  public setPauseFailsafeTimeoutForTesting(timeoutMs: number): void {
+    this.pauseFailsafeTimeoutMs = Math.max(1, Math.floor(timeoutMs));
+  }
+
   /**
    * Drain the paused session's pending queue until the low-watermark budget is spent,
    * then re-engage backpressure if unacked is still above the high watermark.
@@ -3866,7 +4248,7 @@ export class TerminalManager extends EventEmitter {
       s.pendingEmitBytes -= chunk.bytes;
     }
     if (s.unackedBytes < BACKPRESSURE_HIGH_WATERMARK_BYTES && s.pendingEmitQueue.length === 0) {
-      s.pausedForBackpressure = false;
+      this.removePauseReason(s, 'queue');
     }
   }
 
@@ -3891,12 +4273,12 @@ export class TerminalManager extends EventEmitter {
       this.emit('data', { sessionId: s.id, data, seq, generation });
       return;
     }
-    if (!s.pausedForBackpressure) {
+    if (!this.getPauseReasons(s).has('queue')) {
       this.emit('data', { sessionId: s.id, data, seq, generation });
       s.unackedBytes += bytes;
       s.inFlightChunkBytes.set(seq, bytes);
       if (s.unackedBytes > BACKPRESSURE_HIGH_WATERMARK_BYTES) {
-        s.pausedForBackpressure = true;
+        this.addPauseReason(s, 'queue');
       }
     } else {
       this.enqueueBackpressureChunk(s, data, seq, generation, bytes);
@@ -3962,6 +4344,13 @@ export class TerminalManager extends EventEmitter {
     if (this.persistTimer) {
       clearTimeout(this.persistTimer);
       this.persistTimer = null;
+    }
+    if (this.coldSweepTimer) {
+      clearInterval(this.coldSweepTimer);
+      this.coldSweepTimer = null;
+    }
+    for (const s of this.sessions.values()) {
+      this.clearAllPauseReasons(s, false);
     }
     if (this.activePersistPromise) {
       try {

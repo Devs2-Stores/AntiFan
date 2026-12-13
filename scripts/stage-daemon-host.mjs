@@ -29,6 +29,7 @@ const ENTRY = path.join(COMPILED, 'src', 'main', 'terminal-daemon', 'daemon-entr
 const argv = process.argv.slice(2);
 const asJson = argv.includes('--json');
 const prune = argv.includes('--prune');
+const force = argv.includes('--force');
 
 function fail(message) {
   console.error(`[stage-daemon-host] ${message}`);
@@ -198,70 +199,124 @@ for (const name of closure.packages) {
  * the hash so that a change in *where* a file lands is a new version even when contents match.
  */
 const hasher = crypto.createHash('sha256');
+let totalBytes = 0;
 for (const [source, dest] of [...payload.entries()].sort((a, b) => (a[1] < b[1] ? -1 : 1))) {
+  const content = fs.readFileSync(source);
+  totalBytes += content.length;
   hasher.update(`${dest}\u0000`);
-  hasher.update(fs.readFileSync(source));
+  hasher.update(content);
 }
 const versionHash = hasher.digest('hex').slice(0, 16);
 
 const hostRoot = path.join(dataRoot, 'daemon-host');
 const stageDir = path.join(hostRoot, versionHash);
+const entryRelative = path.relative(COMPILED, ENTRY).replace(/\\/g, '/');
+const stagedEntry = path.join(stageDir, entryRelative);
+const manifestPath = path.join(stageDir, 'staged-manifest.json');
+const currentPointer = path.join(hostRoot, 'current.json');
+const platformTag = `${process.platform}-${process.arch}`;
 
-fs.mkdirSync(stageDir, { recursive: true });
-
-let written = 0;
-let bytes = 0;
-const sameBytes = (a, b) => {
-  const ha = crypto.createHash('sha256').update(fs.readFileSync(a)).digest('hex');
-  const hb = crypto.createHash('sha256').update(fs.readFileSync(b)).digest('hex');
-  return ha === hb;
-};
-for (const [source, dest] of payload) {
-  const target = path.join(stageDir, dest);
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  // The version directory is content-addressed, so a target with identical bytes is already the
-  // file this run would write. Skipping the rewrite is what makes re-staging a live version
-  // possible on Windows: a running host keeps `pty.node` loaded, and a loaded addon cannot be
-  // replaced — the rename would fail with EPERM against a bundle that is already correct.
-  let current;
+function readJsonSafe(filePath) {
   try {
-    current = fs.statSync(target);
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
   } catch {
-    current = null;
+    return null;
   }
-  if (current && current.size === fs.statSync(source).size && sameBytes(source, target)) {
-    written++;
-    bytes += current.size;
-    continue;
-  }
-  // Copy through a temp name so a concurrently-starting host never loads a half-written addon.
-  const tmp = `${target}.staging-${process.pid}`;
-  fs.copyFileSync(source, tmp);
-  fs.renameSync(tmp, target);
-  written++;
-  bytes += fs.statSync(target).size;
 }
 
-const entryRelative = path.relative(COMPILED, ENTRY).replace(/\\/g, '/');
+let cached = false;
+let written = 0;
+let bytes = 0;
 
-const manifest = {
-  version: versionHash,
-  stagedAt: new Date().toISOString(),
-  entry: entryRelative,
-  files: written,
-  bytes,
-  packages: closure.packages,
-  localModules: closure.local.length,
-  platform: `${process.platform}-${process.arch}`,
-};
-fs.writeFileSync(path.join(stageDir, 'staged-manifest.json'), JSON.stringify(manifest, null, 2));
+if (!force) {
+  const existingPointer = readJsonSafe(currentPointer);
+  const existingManifest = readJsonSafe(manifestPath);
+  const manifestMatches = Boolean(
+    existingManifest &&
+      existingManifest.version === versionHash &&
+      existingManifest.entry === entryRelative &&
+      existingManifest.files === payload.size &&
+      existingManifest.bytes === totalBytes &&
+      existingManifest.platform === platformTag &&
+      fs.existsSync(stagedEntry)
+  );
+  if (manifestMatches) {
+    cached = true;
+    written = existingManifest.files;
+    bytes = existingManifest.bytes;
+    const pointerMatches = Boolean(
+      existingPointer &&
+        existingPointer.version === versionHash &&
+        existingPointer.dir === stageDir &&
+        existingPointer.entry === stagedEntry
+    );
+    if (!pointerMatches) {
+      fs.mkdirSync(hostRoot, { recursive: true });
+      const pointerTmp = `${currentPointer}.${process.pid}.tmp`;
+      fs.writeFileSync(
+        pointerTmp,
+        JSON.stringify({ version: versionHash, dir: stageDir, entry: stagedEntry }, null, 2)
+      );
+      fs.renameSync(pointerTmp, currentPointer);
+    }
+  }
+}
 
-// The `current` pointer is published only after the directory is complete, so a reader either sees
-// the previous complete version or this one — never a partial tree.
-const currentPointer = path.join(hostRoot, 'current.json');
-const pointerTmp = `${currentPointer}.${process.pid}.tmp`;
-fs.writeFileSync(pointerTmp, JSON.stringify({ version: versionHash, dir: stageDir, entry: path.join(stageDir, manifest.entry) }, null, 2));
-fs.renameSync(pointerTmp, currentPointer);
+if (!cached) {
+  fs.mkdirSync(stageDir, { recursive: true });
+
+  const sameBytes = (a, b) => {
+    const ha = crypto.createHash('sha256').update(fs.readFileSync(a)).digest('hex');
+    const hb = crypto.createHash('sha256').update(fs.readFileSync(b)).digest('hex');
+    return ha === hb;
+  };
+  for (const [source, dest] of payload) {
+    const target = path.join(stageDir, dest);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    // The version directory is content-addressed, so a target with identical bytes is already the
+    // file this run would write. Skipping the rewrite is what makes re-staging a live version
+    // possible on Windows: a running host keeps `pty.node` loaded, and a loaded addon cannot be
+    // replaced — the rename would fail with EPERM against a bundle that is already correct.
+    let current;
+    try {
+      current = fs.statSync(target);
+    } catch {
+      current = null;
+    }
+    if (current && current.size === fs.statSync(source).size && sameBytes(source, target)) {
+      written++;
+      bytes += current.size;
+      continue;
+    }
+    // Copy through a temp name so a concurrently-starting host never loads a half-written addon.
+    const tmp = `${target}.staging-${process.pid}`;
+    fs.copyFileSync(source, tmp);
+    fs.renameSync(tmp, target);
+    written++;
+    bytes += fs.statSync(target).size;
+  }
+
+  const manifest = {
+    version: versionHash,
+    stagedAt: new Date().toISOString(),
+    entry: entryRelative,
+    files: written,
+    bytes,
+    packages: closure.packages,
+    localModules: closure.local.length,
+    platform: platformTag,
+  };
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+
+  // The `current` pointer is published only after the directory is complete, so a reader either sees
+  // the previous complete version or this one — never a partial tree.
+  const pointerTmp = `${currentPointer}.${process.pid}.tmp`;
+  fs.writeFileSync(
+    pointerTmp,
+    JSON.stringify({ version: versionHash, dir: stageDir, entry: stagedEntry }, null, 2)
+  );
+  fs.renameSync(pointerTmp, currentPointer);
+}
 
 let pruned = [];
 if (prune) {
@@ -275,18 +330,21 @@ if (prune) {
 const result = {
   version: versionHash,
   stageDir,
-  entry: path.join(stageDir, manifest.entry),
+  entry: stagedEntry,
   files: written,
   bytes,
   packages: closure.packages,
   pruned,
   dataRoot,
+  cached,
 };
 
 if (asJson) {
   console.log(JSON.stringify(result, null, 2));
 } else {
-  console.log(`[stage-daemon-host] version=${versionHash} files=${written} (${(bytes / 1024).toFixed(0)} KB)`);
+  console.log(
+    `[stage-daemon-host] version=${versionHash} files=${written} (${(bytes / 1024).toFixed(0)} KB)${cached ? ' (cached)' : ''}`
+  );
   console.log(`[stage-daemon-host] entry=${result.entry}`);
   console.log(`[stage-daemon-host] packages=${closure.packages.join(', ') || '(none)'}`);
   if (pruned.length) console.log(`[stage-daemon-host] pruned=${pruned.join(', ')}`);

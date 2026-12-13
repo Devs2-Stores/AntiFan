@@ -25,8 +25,9 @@ export const DEFAULT_TERMINAL_ROWS = 30;
 /** First Windows 10 build supporting ConPTY (matches `TerminalManager.supportsConpty`). */
 export const CONPTY_MIN_WINDOWS_BUILD = 18309;
 
-/** Shared monospace font stack for standalone terminal panes. */
-export const TERMINAL_FONT_FAMILY = 'Cascadia Mono, Consolas, monospace';
+/** Shared monospace font stack with symbol/emoji and Nerd Font fallbacks for crisp terminal glyphs. */
+export const TERMINAL_FONT_FAMILY =
+  "'Cascadia Mono', 'Cascadia Code', 'CaskaydiaMono Nerd Font', 'Symbols Nerd Font Mono', 'Segoe UI Symbol', 'Segoe UI Emoji', Consolas, monospace";
 
 /** Shared base font size in px for standalone terminal panes. */
 export const TERMINAL_FONT_SIZE = 12;
@@ -74,6 +75,8 @@ export interface BuiltTerminalOptions {
   rows: number;
   cursorBlink: boolean;
   convertEol: false;
+  customGlyphs: true;
+  rescaleOverlappingGlyphs: true;
   fontFamily: string;
   fontSize: number;
   scrollback: number;
@@ -156,6 +159,8 @@ export function buildTerminalOptions(input: BuildTerminalOptionsInput = {}): Bui
     rows,
     cursorBlink: input.cursorBlink === true,
     convertEol: false,
+    customGlyphs: true,
+    rescaleOverlappingGlyphs: true,
     fontFamily: TERMINAL_FONT_FAMILY,
     fontSize: TERMINAL_FONT_SIZE,
     scrollback: resolveTerminalScrollback(input.scrollback),
@@ -184,4 +189,116 @@ export function shouldTerminalCursorBlink(state: TerminalCursorBlinkState): bool
       state.paneVisible &&
       state.paneFocused,
   );
+}
+
+const SYNC_OUTPUT_OPEN = '\u001b[?2026h';
+const SYNC_OUTPUT_CLOSE = '\u001b[?2026l';
+const TRIVIAL_BETWEEN_SYNC_RE = /^(?:\u001b\[\?2004h|\u001b\]0;[^\u0007\u001b]*(?:\u0007|\u001b\\))*$/;
+const CURSOR_UP_RE = /\u001b\[(\d*)A/;
+const CURSOR_DOWN_RE = /\u001b\[(\d*)B/;
+const TUI_REPAINT_HINT_RE = /\u001b\[\?2026[hl]|\u001b\[\?1049h|\u001b\[\d+A/;
+
+export interface CompactedHydrationTranscript {
+  text: string;
+  collapsedFrames: number;
+  hadTuiSync: boolean;
+}
+
+/**
+ * Returns the cursor-up row count (e.g. `'28'`) if `chunk` is a single in-place synchronized
+ * spinner frame (`\x1b[?2026h ... \x1b[NA ... \x1b[NB ... \x1b[?2026l` with no newlines and
+ * optional bracketed-paste / OSC title wrappers), otherwise `null`.
+ */
+export function isInPlaceSyncSpinnerBlock(chunk: string): string | null {
+  if (!chunk || chunk.includes('\n')) return null;
+  const openIdx = chunk.indexOf(SYNC_OUTPUT_OPEN);
+  if (openIdx === -1) return null;
+  const closeIdx = chunk.indexOf(SYNC_OUTPUT_CLOSE, openIdx + SYNC_OUTPUT_OPEN.length);
+  if (closeIdx === -1) return null;
+  // Must be a single synchronized block (plus optional trivial wrapper before/after).
+  const prefix = chunk.slice(0, openIdx);
+  const suffix = chunk.slice(closeIdx + SYNC_OUTPUT_CLOSE.length);
+  if ((prefix && !TRIVIAL_BETWEEN_SYNC_RE.test(prefix)) || (suffix && !TRIVIAL_BETWEEN_SYNC_RE.test(suffix))) {
+    return null;
+  }
+  const body = chunk.slice(openIdx + SYNC_OUTPUT_OPEN.length, closeIdx);
+  if (!body || body.includes(SYNC_OUTPUT_OPEN)) return null;
+  const up = CURSOR_UP_RE.exec(body);
+  const dn = CURSOR_DOWN_RE.exec(body);
+  if (!up || !dn) return null;
+  const upCount = up[1] || '1';
+  const dnCount = dn[1] || '1';
+  if (upCount !== dnCount) return null;
+  return upCount;
+}
+
+/**
+ * Collapses consecutive in-place synchronized spinner frames (`\x1b[?2026h...\x1b[?2026l`)
+ * into only the latest frame and closes any dangling unclosed `\x1b[?2026h` so xterm
+ * hydration never spends seconds replaying thousands of redundant spinner ticks or stalls
+ * with synchronized-output buffering stuck open.
+ */
+export function compactHydrationTranscript(raw: string): CompactedHydrationTranscript {
+  if (!raw || typeof raw !== 'string') {
+    return { text: '', collapsedFrames: 0, hadTuiSync: false };
+  }
+  const hadTuiSync = TUI_REPAINT_HINT_RE.test(raw);
+  if (!raw.includes(SYNC_OUTPUT_OPEN)) {
+    return { text: raw, collapsedFrames: 0, hadTuiSync };
+  }
+
+  const out: string[] = [];
+  let pos = 0;
+  let lastSpinner: string | null = null;
+  let lastSpinnerUp = '';
+  let collapsedFrames = 0;
+
+  const flushSpinner = () => {
+    if (lastSpinner !== null) {
+      out.push(lastSpinner);
+      lastSpinner = null;
+      lastSpinnerUp = '';
+    }
+  };
+
+  while (pos < raw.length) {
+    const start = raw.indexOf(SYNC_OUTPUT_OPEN, pos);
+    if (start === -1) {
+      flushSpinner();
+      out.push(raw.slice(pos));
+      break;
+    }
+    const between = raw.slice(pos, start);
+    const end = raw.indexOf(SYNC_OUTPUT_CLOSE, start + SYNC_OUTPUT_OPEN.length);
+    if (end === -1) {
+      flushSpinner();
+      if (between) out.push(between);
+      // Close dangling synchronized output block so xterm never stays frozen waiting for ?2026l.
+      out.push(raw.slice(start), SYNC_OUTPUT_CLOSE);
+      break;
+    }
+
+    const fullBlock = raw.slice(start, end + SYNC_OUTPUT_CLOSE.length);
+    const upKey = isInPlaceSyncSpinnerBlock(fullBlock);
+    if (upKey !== null) {
+      const trivialBetween = !between || TRIVIAL_BETWEEN_SYNC_RE.test(between);
+      if (lastSpinner !== null && trivialBetween && upKey === lastSpinnerUp) {
+        lastSpinner = fullBlock;
+        collapsedFrames += 1;
+      } else {
+        flushSpinner();
+        if (between) out.push(between);
+        lastSpinner = fullBlock;
+        lastSpinnerUp = upKey;
+      }
+    } else {
+      flushSpinner();
+      if (between) out.push(between);
+      out.push(fullBlock);
+    }
+    pos = end + SYNC_OUTPUT_CLOSE.length;
+  }
+
+  flushSpinner();
+  return { text: out.join(''), collapsedFrames, hadTuiSync };
 }

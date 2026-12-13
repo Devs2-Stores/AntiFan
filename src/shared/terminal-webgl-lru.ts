@@ -104,6 +104,7 @@ export class TerminalWebglLru<T extends WebglAddonLike = WebglAddonLike> {
   private readonly records = new Map<string, PaneRecord<T>>();
   // Oldest live context is first in Map iteration order; newest is last.
   private readonly liveOrder = new Map<string, PaneRecord<T>>();
+  private lastLiveId: string | null = null;
 
   constructor(options: TerminalWebglLruOptions = {}) {
     this.maxContexts = clampNonNegativeInt(options.maxContexts, DEFAULT_MAX_WEBGL_CONTEXTS, 1);
@@ -210,12 +211,34 @@ export class TerminalWebglLru<T extends WebglAddonLike = WebglAddonLike> {
    * host window is minimized/occluded to free GPU memory on constrained machines.
    */
   public evictHidden(): number {
-    let evicted = 0;
-    for (const record of Array.from(this.liveOrder.values())) {
+    if (this.liveOrder.size === 0) return 0;
+    let victims: PaneRecord<T>[] | null = null;
+    for (const record of this.liveOrder.values()) {
       if (!record.visible && record.addon !== null) {
-        this.evictRecord(record);
-        evicted += 1;
+        if (victims === null) victims = [];
+        victims.push(record);
       }
+    }
+    if (victims === null) return 0;
+    for (let i = 0; i < victims.length; i += 1) {
+      this.evictRecord(victims[i]!);
+    }
+    return victims.length;
+  }
+
+  /**
+   * Shrinks the live WebGL context count down to `maxLive` (evicting hidden panes first,
+   * then oldest visible panes if still above target). Intended for 16 GB RAM pressure relief
+   * without recreating the LRU or losing per-pane retry/DOM-fallback state.
+   */
+  public trimTo(maxLive: number): number {
+    const target = clampNonNegativeInt(maxLive, this.maxContexts, 0);
+    let evicted = 0;
+    while (this.liveOrder.size > target) {
+      const victim = this.pickEvictionCandidate('');
+      if (!victim) break;
+      this.evictRecord(victim);
+      evicted += 1;
     }
     return evicted;
   }
@@ -229,7 +252,7 @@ export class TerminalWebglLru<T extends WebglAddonLike = WebglAddonLike> {
     // Clear live state before disposing so synchronous disposal callbacks cannot
     // re-enter this branch for the same addon.
     record.addon = null;
-    this.liveOrder.delete(id);
+    this.deleteLive(id);
     safeOnAddonChange(record.adapter, null);
     safeDispose(lostAddon);
 
@@ -264,7 +287,7 @@ export class TerminalWebglLru<T extends WebglAddonLike = WebglAddonLike> {
     if (!record) return false;
 
     this.records.delete(id);
-    this.liveOrder.delete(id);
+    this.deleteLive(id);
     this.cancelRetry(record);
 
     const addon = record.addon;
@@ -413,9 +436,20 @@ export class TerminalWebglLru<T extends WebglAddonLike = WebglAddonLike> {
     }
   }
 
+  private deleteLive(id: string): void {
+    this.liveOrder.delete(id);
+    if (this.lastLiveId === id) {
+      this.lastLiveId = null;
+    }
+  }
+
   private touchLive(id: string, record: PaneRecord<T>): void {
+    if (this.lastLiveId === id && this.liveOrder.has(id)) {
+      return;
+    }
     this.liveOrder.delete(id);
     this.liveOrder.set(id, record);
+    this.lastLiveId = id;
   }
 
   private evictToCapacityFor(targetId: string): void {
@@ -445,7 +479,7 @@ export class TerminalWebglLru<T extends WebglAddonLike = WebglAddonLike> {
 
   private evictRecord(victim: PaneRecord<T>): void {
     const addon = victim.addon;
-    this.liveOrder.delete(victim.id);
+    this.deleteLive(victim.id);
     victim.addon = null;
     safeOnAddonChange(victim.adapter, null);
     safeDispose(addon);

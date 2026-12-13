@@ -34,8 +34,8 @@ describe('selectParkedTerminalPanes', () => {
     for (let i = 0; i < 9; i += 1) {
       panes.push({ id: `p${i}`, hiddenSinceMs: NOW - TERMINAL_PANE_PARK_DELAY_MS - i * 1000 });
     }
-    // p0..p5 stay (six including the last-hidden p0); p6..p8 are the oldest.
-    assert.deepEqual(sorted(selectParkedTerminalPanes(panes, { nowMs: NOW })), ['p6', 'p7', 'p8']);
+    // p0..p3 stay (four including the last-hidden p0); p4..p8 are the oldest.
+    assert.deepEqual(sorted(selectParkedTerminalPanes(panes, { nowMs: NOW })), ['p4', 'p5', 'p6', 'p7', 'p8']);
   });
 
   it('breaks a hidden-time tie by activation order, so the pane used last stays', () => {

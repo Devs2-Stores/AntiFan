@@ -10,6 +10,55 @@
  * `{id, success, data, error}` out, `{event, data}` for pushes — so the GUI's terminal proxy is a
  * drop-in for the in-process `TerminalManager` rather than a second protocol to keep in sync.
  */
+
+function shouldEnableDaemonCompileCache(): boolean {
+  if (require.main !== module) return false;
+  if (process.env.NODE_TEST_CONTEXT) return false;
+  if (process.env.ANTIFAN_DISABLE_COMPILE_CACHE === '1') return false;
+  if (process.env.NODE_ENV === 'test') return false;
+  if (process.execArgv.some((arg) => arg === '--test' || arg.startsWith('--test-'))) return false;
+  return true;
+}
+
+/**
+ * Enable Node.js portable V8 compile cache before loading heavy modules (`ws`, `terminal-manager`,
+ * `node-pty`). Skipped automatically under unit tests so test runs never leave stray cache files.
+ */
+export function enableDaemonCompileCache(options?: {
+  force?: boolean;
+  directory?: string;
+  moduleApi?: { enableCompileCache?: (arg: { directory?: string; portable?: boolean } | string) => unknown };
+}): boolean {
+  if (!options?.force && !shouldEnableDaemonCompileCache()) return false;
+  try {
+    const mod = options?.moduleApi ?? (require('node:module') as {
+      enableCompileCache?: (arg: { directory?: string; portable?: boolean } | string) => unknown;
+    });
+    if (typeof mod?.enableCompileCache !== 'function') return false;
+    const nodePath = require('node:path') as typeof import('node:path');
+    const nodeOs = require('node:os') as typeof import('node:os');
+    const handshakeIdx = process.argv.indexOf('--handshake');
+    const handshakeArg = handshakeIdx !== -1 ? process.argv[handshakeIdx + 1] : undefined;
+    const directory = options?.directory
+      || process.env.NODE_COMPILE_CACHE
+      || (process.env.ANTIFAN_DATA_ROOT
+        ? nodePath.join(process.env.ANTIFAN_DATA_ROOT, 'compile-cache', 'daemon')
+        : (handshakeArg
+          ? nodePath.join(nodePath.dirname(handshakeArg), 'compile-cache', 'daemon')
+          : nodePath.join(nodeOs.tmpdir(), 'antifan-daemon-compile-cache')));
+    try {
+      mod.enableCompileCache({ directory, portable: true });
+    } catch {
+      mod.enableCompileCache(directory);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+enableDaemonCompileCache();
+
 import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as crypto from 'node:crypto';
@@ -17,11 +66,365 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocketServer, WebSocket } from 'ws';
 import { TerminalManager, safeSliceTail } from '../browser/terminal-manager';
 import { HOST_METHOD, HOST_EVENT, LIVE_RUNS_CODE, describeLiveRuns } from './protocol';
-import type { HostShutdownRefusal } from './protocol';
+import type { HostSetDisplayedSessionsResult, HostShutdownRefusal } from './protocol';
 import { listLiveRuns } from '../run/live-runs';
 import { OutputBatcher } from './output-batcher';
-import type { BridgeRequestPayload, BridgeResponsePayload, BridgeEventPayload, TerminalDataPayload } from '../../shared/contracts';
+import type { BridgeRequestPayload, BridgeResponsePayload, BridgeEventPayload, TerminalDataPayload, TerminalDeltaResult } from '../../shared/contracts';
 import { CapabilityError } from '../../shared/control-plane-contracts';
+
+export const WS_BACKPRESSURE_HIGH_WATER_BYTES = 2 * 1024 * 1024;
+export const WS_BACKPRESSURE_LOW_WATER_BYTES = 512 * 1024;
+export const WS_BACKPRESSURE_DRAIN_POLL_MS = 25;
+export const CATCHUP_SLICE_MAX_CHARS = 256 * 1024;
+
+export interface DaemonClientSocketLike {
+  readyState: number;
+  bufferedAmount: number;
+  send(data: string): void;
+}
+
+export interface DaemonStreamManagerLike {
+  getTerminalDelta(sessionId: string, generation: number, fromSeq: number): TerminalDeltaResult;
+  setStreamBackpressure?: (sessionId: string, active: boolean) => void;
+}
+
+export interface DaemonStreamHubOptions {
+  highWaterBytes?: number;
+  lowWaterBytes?: number;
+  drainPollMs?: number;
+  log?: (message: string) => void;
+  serialize?: (payload: BridgeEventPayload<unknown>) => string;
+}
+
+interface DroppedSessionRange {
+  generation: number;
+  firstSeq: number;
+  lastSeq: number;
+}
+
+interface ClientStreamState {
+  /** `null` = legacy unfiltered mode (receives every session). `Set` = opt-in displayed filter. */
+  displayedIds: Set<string> | null;
+  droppedWhileHidden: Map<string, DroppedSessionRange>;
+}
+
+/**
+ * Per-client stream filter and WebSocket backpressure bridge for the daemon host.
+ *
+ * - Legacy clients (that never call `setDisplayedSessions`, or pass `null`) keep receiving 100%
+ *   of raw `antifan:terminal:data` broadcasts.
+ * - Opt-in clients receive raw data only for sessions currently displayed across their windows,
+ *   skipping both `JSON.stringify` and `ws.send` for hidden sessions while still receiving all
+ *   lifecycle/metadata events (`session`, `exit`, `session-closed`, etc.).
+ * - When a hidden session with dropped chunks re-enters a client's displayed set, its missed
+ *   delta is pushed immediately over the same socket so the terminal catches up losslessly.
+ * - Monitors `ws.bufferedAmount` with high/low-water hysteresis and bridges backpressure into
+ *   `TerminalManager.setStreamBackpressure(sessionId, active)` with a drain timer so paused
+ *   PTYs resume promptly once the socket drains or the slow client disconnects.
+ */
+export class DaemonStreamHub {
+  private readonly clients = new Map<DaemonClientSocketLike, ClientStreamState>();
+  private readonly backpressuredSessions = new Set<string>();
+  private readonly highWaterBytes: number;
+  private readonly lowWaterBytes: number;
+  private readonly drainPollMs: number;
+  private readonly logFn: (message: string) => void;
+  private readonly serialize: (payload: BridgeEventPayload<unknown>) => string;
+  private drainTimer: NodeJS.Timeout | null = null;
+
+  constructor(
+    private readonly tm: DaemonStreamManagerLike,
+    options: DaemonStreamHubOptions = {},
+  ) {
+    this.highWaterBytes = Math.max(1, options.highWaterBytes ?? WS_BACKPRESSURE_HIGH_WATER_BYTES);
+    this.lowWaterBytes = Math.max(0, Math.min(this.highWaterBytes, options.lowWaterBytes ?? WS_BACKPRESSURE_LOW_WATER_BYTES));
+    this.drainPollMs = Math.max(5, options.drainPollMs ?? WS_BACKPRESSURE_DRAIN_POLL_MS);
+    this.logFn = options.log ?? (() => undefined);
+    this.serialize = options.serialize ?? ((payload) => JSON.stringify(payload));
+  }
+
+  addClient(client: DaemonClientSocketLike): void {
+    if (this.clients.has(client)) return;
+    this.clients.set(client, {
+      displayedIds: null,
+      droppedWhileHidden: new Map(),
+    });
+  }
+
+  removeClient(client: DaemonClientSocketLike): void {
+    this.clients.delete(client);
+    this.recheckBackpressure();
+  }
+
+  isBackpressured(sessionId: string): boolean {
+    return this.backpressuredSessions.has(sessionId);
+  }
+
+  setDisplayedSessions(
+    client: DaemonClientSocketLike,
+    sessionIds: string[] | null,
+    onBeforeUpdate?: () => void,
+  ): HostSetDisplayedSessionsResult {
+    onBeforeUpdate?.();
+    let state = this.clients.get(client);
+    if (!state) {
+      state = { displayedIds: null, droppedWhileHidden: new Map() };
+      this.clients.set(client, state);
+    }
+    state.displayedIds = sessionIds === null
+      ? null
+      : new Set(sessionIds.filter((id) => typeof id === 'string' && id.length > 0));
+
+    const resyncedSessionIds: string[] = [];
+    if (client.readyState === WebSocket.OPEN && state.droppedWhileHidden.size > 0) {
+      for (const [sessionId, dropped] of [...state.droppedWhileHidden.entries()]) {
+        if (state.displayedIds !== null && !state.displayedIds.has(sessionId)) continue;
+        state.droppedWhileHidden.delete(sessionId);
+        if (this.pushCatchupToClient(client, sessionId, dropped)) {
+          resyncedSessionIds.push(sessionId);
+        }
+      }
+    }
+
+    this.recheckBackpressure();
+    return {
+      displayedCount: state.displayedIds ? state.displayedIds.size : null,
+      resyncedSessionIds,
+    };
+  }
+
+  broadcast(event: string, data: unknown): { sent: number; dropped: number; serialized: boolean } {
+    const isDataEvent = event === HOST_EVENT.data;
+    const sessionId = this.extractSessionId(data);
+    let frame: string | null = null;
+    let sent = 0;
+    let dropped = 0;
+    let maxBuffered = 0;
+
+    for (const [client, state] of this.clients.entries()) {
+      if (client.readyState !== WebSocket.OPEN) continue;
+      if (isDataEvent && sessionId && state.displayedIds !== null && !state.displayedIds.has(sessionId)) {
+        this.recordDroppedData(state, sessionId, data as TerminalDataPayload);
+        dropped += 1;
+        continue;
+      }
+      if (frame === null) {
+        frame = this.serialize({ event, data });
+      }
+      try {
+        client.send(frame);
+        sent += 1;
+        if (isDataEvent && sessionId) {
+          const buffered = typeof client.bufferedAmount === 'number' ? client.bufferedAmount : 0;
+          if (buffered > maxBuffered) maxBuffered = buffered;
+        }
+      } catch (err) {
+        this.logFn(`broadcast send failed: ${String(err)}`);
+      }
+    }
+
+    if (isDataEvent && sessionId && sent > 0) {
+      this.evaluateSessionBackpressure(sessionId, maxBuffered);
+    }
+
+    if (event === HOST_EVENT.sessionClosed && sessionId) {
+      for (const state of this.clients.values()) {
+        state.droppedWhileHidden.delete(sessionId);
+      }
+      if (this.backpressuredSessions.delete(sessionId)) {
+        this.applyBackpressure(sessionId, false);
+        this.maybeStopDrainTimer();
+      }
+    }
+
+    return { sent, dropped, serialized: frame !== null };
+  }
+
+  recheckBackpressure(): void {
+    if (this.backpressuredSessions.size === 0) {
+      this.maybeStopDrainTimer();
+      return;
+    }
+    for (const sessionId of [...this.backpressuredSessions]) {
+      let maxBuffered = 0;
+      for (const [client, state] of this.clients.entries()) {
+        if (client.readyState !== WebSocket.OPEN) continue;
+        if (state.displayedIds !== null && !state.displayedIds.has(sessionId)) continue;
+        const buffered = typeof client.bufferedAmount === 'number' ? client.bufferedAmount : 0;
+        if (buffered > maxBuffered) maxBuffered = buffered;
+      }
+      if (maxBuffered <= this.lowWaterBytes) {
+        this.backpressuredSessions.delete(sessionId);
+        this.applyBackpressure(sessionId, false);
+      }
+    }
+    this.maybeStopDrainTimer();
+  }
+
+  dispose(): void {
+    if (this.drainTimer) {
+      clearInterval(this.drainTimer);
+      this.drainTimer = null;
+    }
+    for (const sessionId of [...this.backpressuredSessions]) {
+      this.applyBackpressure(sessionId, false);
+    }
+    this.backpressuredSessions.clear();
+    this.clients.clear();
+  }
+
+  private extractSessionId(payload: unknown): string | null {
+    if (!payload || typeof payload !== 'object') return null;
+    const record = payload as { sessionId?: unknown; id?: unknown };
+    const id = record.sessionId ?? record.id;
+    return typeof id === 'string' && id ? id : null;
+  }
+
+  private recordDroppedData(state: ClientStreamState, sessionId: string, payload: TerminalDataPayload): void {
+    const seq = typeof payload.seq === 'number' ? payload.seq : 0;
+    const fromSeq = typeof payload.fromSeq === 'number' && payload.fromSeq > 0 ? payload.fromSeq : seq;
+    const throughSeq = typeof payload.throughSeq === 'number' && payload.throughSeq > 0 ? payload.throughSeq : seq;
+    const generation = typeof payload.generation === 'number' ? payload.generation : 0;
+    const existing = state.droppedWhileHidden.get(sessionId);
+    if (!existing || (generation > 0 && existing.generation > 0 && existing.generation !== generation)) {
+      state.droppedWhileHidden.set(sessionId, {
+        generation,
+        firstSeq: Math.max(1, fromSeq),
+        lastSeq: Math.max(1, throughSeq),
+      });
+      return;
+    }
+    if (generation > 0 && existing.generation === 0) existing.generation = generation;
+    if (fromSeq > 0 && fromSeq < existing.firstSeq) existing.firstSeq = fromSeq;
+    if (throughSeq > existing.lastSeq) existing.lastSeq = throughSeq;
+  }
+
+  private pushCatchupToClient(client: DaemonClientSocketLike, sessionId: string, dropped: DroppedSessionRange): boolean {
+    let delta: TerminalDeltaResult;
+    try {
+      delta = this.tm.getTerminalDelta(sessionId, dropped.generation, dropped.firstSeq);
+    } catch (err) {
+      this.logFn(`catchup delta failed for ${sessionId}: ${String(err)}`);
+      return false;
+    }
+    if (!delta || delta.status === 'SESSION_CLOSED') return false;
+
+    const sendPayload = (payload: TerminalDataPayload): boolean => {
+      if (client.readyState !== WebSocket.OPEN) return false;
+      try {
+        client.send(this.serialize({ event: HOST_EVENT.data, data: payload }));
+        const buffered = typeof client.bufferedAmount === 'number' ? client.bufferedAmount : 0;
+        this.evaluateSessionBackpressure(sessionId, buffered);
+        return true;
+      } catch (err) {
+        this.logFn(`catchup send failed for ${sessionId}: ${String(err)}`);
+        return false;
+      }
+    };
+
+    if (delta.status === 'OK') {
+      if (!Array.isArray(delta.chunks) || delta.chunks.length === 0) return false;
+      let parts: string[] = [];
+      let chars = 0;
+      let sliceFromSeq = 0;
+      let sliceThroughSeq = 0;
+      let sentAny = false;
+
+      const flushSlice = (): void => {
+        if (parts.length === 0) return;
+        const ok = sendPayload({
+          sessionId,
+          data: parts.join(''),
+          seq: sliceThroughSeq,
+          fromSeq: sliceFromSeq,
+          throughSeq: sliceThroughSeq,
+          generation: delta.generation,
+        });
+        if (ok) sentAny = true;
+        parts = [];
+        chars = 0;
+        sliceFromSeq = 0;
+        sliceThroughSeq = 0;
+      };
+
+      for (const chunk of delta.chunks) {
+        const chunkData = typeof chunk.data === 'string' ? chunk.data : '';
+        if (parts.length > 0 && chars + chunkData.length > CATCHUP_SLICE_MAX_CHARS) {
+          flushSlice();
+        }
+        if (parts.length === 0) sliceFromSeq = chunk.seq;
+        parts.push(chunkData);
+        chars += chunkData.length;
+        sliceThroughSeq = chunk.seq;
+      }
+      flushSlice();
+      return sentAny;
+    }
+
+    if (delta.status === 'DELTA_EXPIRED') {
+      const targetSeq = Math.max(dropped.lastSeq, delta.retainedThroughSeq || 0);
+      if (targetSeq <= 0) return false;
+      return sendPayload({
+        sessionId,
+        data: '',
+        seq: targetSeq,
+        fromSeq: targetSeq,
+        throughSeq: targetSeq,
+        generation: delta.generation,
+      });
+    }
+
+    if (delta.status === 'GENERATION_MISMATCH') {
+      const targetSeq = Math.max(1, dropped.lastSeq);
+      return sendPayload({
+        sessionId,
+        data: '',
+        seq: targetSeq,
+        fromSeq: targetSeq,
+        throughSeq: targetSeq,
+        generation: delta.currentGeneration,
+      });
+    }
+
+    return false;
+  }
+
+  private evaluateSessionBackpressure(sessionId: string, maxBuffered: number): void {
+    if (maxBuffered >= this.highWaterBytes) {
+      if (!this.backpressuredSessions.has(sessionId)) {
+        this.backpressuredSessions.add(sessionId);
+        this.applyBackpressure(sessionId, true);
+        this.ensureDrainTimer();
+      }
+    } else if (maxBuffered <= this.lowWaterBytes) {
+      if (this.backpressuredSessions.delete(sessionId)) {
+        this.applyBackpressure(sessionId, false);
+        this.maybeStopDrainTimer();
+      }
+    }
+  }
+
+  private applyBackpressure(sessionId: string, active: boolean): void {
+    try {
+      this.tm.setStreamBackpressure?.(sessionId, active);
+    } catch (err) {
+      this.logFn(`setStreamBackpressure(${sessionId}, ${active}) failed: ${String(err)}`);
+    }
+  }
+
+  private ensureDrainTimer(): void {
+    if (this.drainTimer) return;
+    this.drainTimer = setInterval(() => this.recheckBackpressure(), this.drainPollMs);
+    this.drainTimer.unref?.();
+  }
+
+  private maybeStopDrainTimer(): void {
+    if (this.backpressuredSessions.size === 0 && this.drainTimer) {
+      clearInterval(this.drainTimer);
+      this.drainTimer = null;
+    }
+  }
+}
 
 const HOST = '127.0.0.1';
 
@@ -84,8 +487,6 @@ function tokenFromStdin(): string {
   return Buffer.from(bytes).toString('utf8').trim();
 }
 
-const token = process.env.ANTIFAN_TERMINAL_HOST_TOKEN || tokenFromStdin();
-
 function log(message: string): void {
   const line = `[${new Date().toISOString()}] ${message}`;
   if (!logPath) return;
@@ -105,6 +506,7 @@ function safeEqual(a: string, b: string): boolean {
 }
 
 function main(): void {
+  const token = process.env.ANTIFAN_TERMINAL_HOST_TOKEN || tokenFromStdin();
   if (!token) {
     log('refusing to start: no host token (ANTIFAN_TERMINAL_HOST_TOKEN unset and stdin carried no token)');
     process.exit(2);
@@ -148,12 +550,10 @@ function main(): void {
   });
   server.on('error', (err) => log(`server error: ${String(err)}`));
 
+  const streamHub = new DaemonStreamHub(tm as unknown as DaemonStreamManagerLike, { log });
+
   function broadcast(event: string, data: unknown): void {
-    const frame = JSON.stringify({ event, data } as BridgeEventPayload<unknown>);
-    for (const client of wss.clients) {
-      if (client.readyState !== WebSocket.OPEN) continue;
-      try { client.send(frame); } catch (err) { log(`broadcast send failed: ${String(err)}`); }
-    }
+    streamHub.broadcast(event, data);
   }
 
   // Output is coalesced per session; every lifecycle event flushes first so a close, restart, or
@@ -220,6 +620,7 @@ function main(): void {
 
   wss.on('connection', (ws) => {
     log('client connected');
+    streamHub.addClient(ws);
     ws.on('error', (err) => log(`client socket error: ${String(err)}`));
 
     ws.on('message', async (raw) => {
@@ -528,6 +929,7 @@ function main(): void {
               log('dispose on shutdown exceeded 5000ms; forcing exit');
               process.exit(0);
             }, 5000).unref?.();
+            streamHub.dispose();
             try { await tm.dispose(); } catch (err) { log(`dispose on shutdown failed: ${String(err)}`); }
             setTimeout(() => process.exit(0), 50).unref?.();
             break;
@@ -551,6 +953,21 @@ function main(): void {
               tm.setBridgeEndpoint(null);
             }
             respond(true, { ok: true });
+            break;
+          }
+
+          case HOST_METHOD.setDisplayedSessions:
+          case 'setDisplayedSessions': {
+            const rawIds = p.sessionIds;
+            if (rawIds !== null && rawIds !== undefined && !Array.isArray(rawIds)) {
+              respond(false, undefined, 'Invalid sessionIds: expected string[] or null');
+              break;
+            }
+            const sessionIds = rawIds === null || rawIds === undefined
+              ? null
+              : rawIds.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0);
+            const result = streamHub.setDisplayedSessions(ws, sessionIds, () => batcher.flushAll());
+            respond(true, result);
             break;
           }
 
@@ -588,7 +1005,10 @@ function main(): void {
       }
     });
 
-    ws.on('close', () => log('client disconnected'));
+    ws.on('close', () => {
+      streamHub.removeClient(ws);
+      log('client disconnected');
+    });
   });
 
   server.listen(requestedPort, HOST, () => {
@@ -653,4 +1073,6 @@ async function waitForShellReady(tm: TerminalManager, sessionId: string, timeout
   return false;
 }
 
-main();
+if (require.main === module) {
+  main();
+}

@@ -12,7 +12,7 @@
 
 export const TERMINAL_PANE_PARK_DELAY_MS = 30_000;
 export const TERMINAL_PANE_HOT_RETAIN_MS = 5 * 60_000;
-export const TERMINAL_PANE_HOT_RETAIN_LIMIT = 6;
+export const TERMINAL_PANE_HOT_RETAIN_LIMIT = 4;
 
 export interface TerminalPaneParkCandidate {
   id: string;

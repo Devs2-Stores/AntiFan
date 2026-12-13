@@ -19,7 +19,7 @@ exports.TERMINAL_PANE_HOT_RETAIN_LIMIT = exports.TERMINAL_PANE_HOT_RETAIN_MS = e
 exports.selectParkedTerminalPanes = selectParkedTerminalPanes;
 exports.TERMINAL_PANE_PARK_DELAY_MS = 30_000;
 exports.TERMINAL_PANE_HOT_RETAIN_MS = 5 * 60_000;
-exports.TERMINAL_PANE_HOT_RETAIN_LIMIT = 6;
+exports.TERMINAL_PANE_HOT_RETAIN_LIMIT = 4;
 // Most recent first; activation order, then id, breaks ties so the choice is stable.
 function compareRecencyDesc(a, b) {
     if (a.hiddenSinceMs !== b.hiddenSinceMs)

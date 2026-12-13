@@ -248,13 +248,49 @@ export function daemonEnv(token: string, version: string, extra: Record<string, 
   } as Record<string, string>;
 }
 
+export const DAEMON_MAX_SEMI_SPACE_SIZE_MB = 8;
+export const DAEMON_SEMI_SPACE_FLAG = `--max-semi-space-size=${DAEMON_MAX_SEMI_SPACE_SIZE_MB}`;
+
+const SEMI_SPACE_FLAG_RE = /(?:^|\s)--max-semi-space-size(?:=|\s|$)/;
+
+/**
+ * Builds the V8/Node execArgv for the spawned terminal daemon process.
+ * Caps V8 young-gen semi-space to 8 MiB on 16 GB machines unless an explicit
+ * `--max-semi-space-size` flag is already present in `baseExecArgv` or `NODE_OPTIONS`.
+ */
+export function buildDaemonExecArgv(
+  baseExecArgv: readonly string[] = [],
+  nodeOptions: string | undefined = process.env.NODE_OPTIONS,
+): string[] {
+  const out = [...baseExecArgv];
+  const hasInArgv = out.some((arg) => arg === '--max-semi-space-size' || arg.startsWith('--max-semi-space-size='));
+  const hasInNodeOptions = typeof nodeOptions === 'string' && SEMI_SPACE_FLAG_RE.test(nodeOptions);
+  if (!hasInArgv && !hasInNodeOptions) {
+    out.push(DAEMON_SEMI_SPACE_FLAG);
+  }
+  return out;
+}
+
+/** Builds the complete argv (excluding execPath) for launching the terminal daemon host. */
+export function buildDaemonSpawnArgs(
+  entry: string,
+  handshake: string,
+  logFile: string,
+  cwd: string,
+  options?: { execArgv?: readonly string[]; nodeOptions?: string },
+): string[] {
+  const execArgv = buildDaemonExecArgv(options?.execArgv, options?.nodeOptions);
+  return [...execArgv, entry, '--handshake', handshake, '--log', logFile, '--cwd', cwd, '--port', '0'];
+}
+
 /** L1: detached spawn. The child still inherits the GUI's job (if any) — only used when free. */
 function spawnDetached(entry: string, handshake: string, logFile: string, cwd: string, env: Record<string, string>): number {
   // The host token is kept out of the child's environment block: any same-user process can read
   // that block, and this path owns the child's stdin, so the token travels over the pipe instead.
   // L2 has no pipe and keeps the env var.
   const { ANTIFAN_TERMINAL_HOST_TOKEN: token, ...childEnv } = env;
-  const child = spawn(process.execPath, [entry, '--handshake', handshake, '--log', logFile, '--cwd', cwd, '--port', '0'], {
+  const args = buildDaemonSpawnArgs(entry, handshake, logFile, cwd, { nodeOptions: childEnv.NODE_OPTIONS });
+  const child = spawn(process.execPath, args, {
     cwd,
     detached: true,
     stdio: ['pipe', 'ignore', 'ignore'],
@@ -287,7 +323,8 @@ export function quoteWindowsArg(arg: string): string {
  * so the host token never appears on any process command line.
  */
 async function spawnViaWmi(entry: string, handshake: string, logFile: string, cwd: string, env: Record<string, string>): Promise<number> {
-  const commandLine = [process.execPath, entry, '--handshake', handshake, '--log', logFile, '--cwd', cwd, '--port', '0']
+  const args = buildDaemonSpawnArgs(entry, handshake, logFile, cwd, { nodeOptions: env.NODE_OPTIONS });
+  const commandLine = [process.execPath, ...args]
     .map(quoteWindowsArg)
     .join(' ');
   const environment = Object.entries(env)

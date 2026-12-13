@@ -20,6 +20,8 @@ module.exports = Object.freeze([
       'resolveTerminalScrollback',
       'buildTerminalOptions',
       'shouldTerminalCursorBlink',
+      'isInPlaceSyncSpinnerBlock',
+      'compactHydrationTranscript',
     ],
     scoped: true,
   }),

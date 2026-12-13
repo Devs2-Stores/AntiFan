@@ -98,10 +98,11 @@ class SessionActivityTracker {
         const act = this.sessions.get(sessionId);
         let slot = this.throttle.get(sessionId);
         const hasEsc = data.indexOf('\x1b') !== -1;
+        const hasOsc = hasEsc && data.indexOf('\x1b]') !== -1;
         const tailHasEsc = act !== undefined && act.tail.length > 0;
         const pendingHasEsc = slot !== undefined && slot.pendingHasEsc;
-        if ((hasEsc || tailHasEsc || pendingHasEsc) &&
-            this.hasControlMarker(act, slot, data, hasEsc, tailHasEsc, pendingHasEsc)) {
+        if ((hasOsc || tailHasEsc || pendingHasEsc) &&
+            this.hasControlMarker(act, slot, data, hasOsc, tailHasEsc, pendingHasEsc)) {
             if (slot && slot.pendingData) {
                 const prefix = slot.pendingData.length > TAIL_BYTES
                     ? slot.pendingData.slice(-TAIL_BYTES)
@@ -112,7 +113,7 @@ class SessionActivityTracker {
                 this.classify(sessionId, prefix + data);
             }
             else {
-                this.classify(sessionId, data);
+                this.classify(sessionId, data, hasEsc, hasOsc);
             }
             return;
         }
@@ -159,7 +160,7 @@ class SessionActivityTracker {
             return;
         }
         slot.lastRun = now;
-        this.classify(sessionId, data);
+        this.classify(sessionId, data, hasEsc, hasOsc);
     }
     storePendingChunk(slot, data, hasEsc, tailHasEsc) {
         // Preserve short split ESC sequences across rapid chunks inside the throttle window.
@@ -169,11 +170,19 @@ class SessionActivityTracker {
             slot.pendingHasEsc = slot.pendingData.indexOf('\x1b') !== -1;
             return;
         }
+        // Control markers already bypassed the throttle in ingest(), so retaining more than
+        // CLASSIFY_TAIL_BYTES + 1 chars (+1 preserves the `isTruncated` banner guard) only wastes RAM/CPU.
+        if (data.length > CLASSIFY_TAIL_BYTES + 1) {
+            const tail = data.slice(-(CLASSIFY_TAIL_BYTES + 1));
+            slot.pendingData = tail;
+            slot.pendingHasEsc = hasEsc && tail.indexOf('\x1b') !== -1;
+            return;
+        }
         slot.pendingData = data;
         slot.pendingHasEsc = hasEsc;
     }
-    hasControlMarker(act, slot, data, hasEsc, tailHasEsc, pendingHasEsc) {
-        if (hasEsc && data.indexOf('\x1b]') !== -1) {
+    hasControlMarker(act, slot, data, hasOsc, tailHasEsc, pendingHasEsc) {
+        if (hasOsc) {
             if (data.indexOf(CONTROL_PREVIEW[0]) !== -1 || data.indexOf(CONTROL_PREVIEW[1]) !== -1) {
                 return true;
             }
@@ -228,7 +237,7 @@ class SessionActivityTracker {
             ...overrides,
         };
     }
-    classify(sessionId, data) {
+    classify(sessionId, data, preHasEsc, preHasOsc) {
         if (!data || typeof data !== 'string')
             return;
         let act = this.sessions.get(sessionId);
@@ -236,16 +245,17 @@ class SessionActivityTracker {
             act = this.createActivity();
             this.sessions.set(sessionId, act);
         }
-        const hasEsc = data.indexOf('\x1b') !== -1;
+        const hasEsc = preHasEsc !== undefined ? preHasEsc : data.indexOf('\x1b') !== -1;
+        const hasOsc = preHasOsc !== undefined ? preHasOsc : (hasEsc && data.indexOf('\x1b]') !== -1);
         const tailHasEsc = act.tail.length > 0;
         // Any real output revokes the presence flag the daemon's liveness set.
         act.isSleeping = false;
-        if (tailHasEsc || (hasEsc && data.indexOf('\x1b]') !== -1)) {
+        if (tailHasEsc || hasOsc) {
             const tailLen = act.tail.length;
             const boundary = tailHasEsc
                 ? act.tail + (data.length > CONTROL_BOUNDARY_HEAD ? data.slice(0, CONTROL_BOUNDARY_HEAD) : data)
                 : '';
-            const scanDataForOsc = hasEsc && data.indexOf('\x1b]') !== -1;
+            const scanDataForOsc = hasOsc;
             let waitOnIdx = -1;
             for (const m of WAIT_ON_MARKERS) {
                 if (boundary) {
@@ -291,9 +301,17 @@ class SessionActivityTracker {
         }
         // Keep only an incomplete OSC tail starting at ESC so ordinary ANSI CSI codes
         // do not prevent future plain-text chunks from taking the fast path.
+        // Bounded reverse scan over the final TAIL_BYTES avoids O(N) scans on large bursts.
         if (hasEsc) {
-            const lastEsc = data.lastIndexOf('\x1b');
-            if (data.length - lastEsc <= TAIL_BYTES) {
+            let lastEsc = -1;
+            const minEscIdx = data.length > TAIL_BYTES ? data.length - TAIL_BYTES : 0;
+            for (let i = data.length - 1; i >= minEscIdx; i--) {
+                if (data.charCodeAt(i) === 0x1b) {
+                    lastEsc = i;
+                    break;
+                }
+            }
+            if (lastEsc !== -1) {
                 const candidate = data.slice(lastEsc);
                 act.tail =
                     candidate.length === 1 || (candidate.charCodeAt(1) === 0x5d && candidate.indexOf('\x07') === -1)
@@ -331,9 +349,11 @@ class SessionActivityTracker {
         if (!clean)
             return; // pure cursor moves, clears, redraws
         const lastChar = clean.charCodeAt(clean.length - 1);
-        if ((lastChar === 0x3e || lastChar === 0x24 || lastChar === 0x23) &&
-            IDLE_PROMPT_RES.some((re) => re.test(clean))) {
-            return;
+        if (lastChar === 0x3e || lastChar === 0x24 || lastChar === 0x23) {
+            for (let i = 0; i < IDLE_PROMPT_RES.length; i++) {
+                if (IDLE_PROMPT_RES[i].test(clean))
+                    return;
+            }
         }
         const firstChar = clean.charCodeAt(0);
         if (!isTruncated &&
@@ -342,9 +362,11 @@ class SessionActivityTracker {
                 firstChar === 0x43 ||
                 firstChar === 0x63 ||
                 firstChar === 0x49 ||
-                firstChar === 0x69) &&
-            SHELL_BANNER_RES.some((re) => re.test(clean))) {
-            return;
+                firstChar === 0x69)) {
+            for (let i = 0; i < SHELL_BANNER_RES.length; i++) {
+                if (SHELL_BANNER_RES[i].test(clean))
+                    return;
+            }
         }
         if (!act.isAi && ACTIVITY_TEXT_MARKER_HINT_RE.test(tailData) && AI_MARKER_RE.test(tailData)) {
             act.isAi = true;
@@ -446,53 +468,74 @@ class SessionActivityTracker {
         this.inTick = true;
         try {
             const now = Date.now();
-            for (const [sessionId, slot] of Array.from(this.throttle.entries())) {
-                if (this.throttle.get(sessionId) !== slot)
-                    continue;
+            let dueThrottleIds = null;
+            for (const [sessionId, slot] of this.throttle) {
                 if (slot.flushAt > 0 && slot.flushAt <= now) {
+                    if (dueThrottleIds === null)
+                        dueThrottleIds = [];
+                    dueThrottleIds.push(sessionId);
+                }
+            }
+            if (dueThrottleIds !== null) {
+                for (let i = 0; i < dueThrottleIds.length; i++) {
+                    const sessionId = dueThrottleIds[i];
+                    const slot = this.throttle.get(sessionId);
+                    if (!slot || slot.flushAt <= 0 || slot.flushAt > now)
+                        continue;
                     const pending = slot.pendingData;
+                    const pendingHasEsc = slot.pendingHasEsc;
                     slot.flushAt = 0;
                     slot.pendingData = '';
                     slot.pendingHasEsc = false;
                     slot.lastRun = now;
-                    this.classify(sessionId, pending);
+                    this.classify(sessionId, pending, pendingHasEsc);
                 }
             }
             const phaseNow = Date.now();
-            for (const [sessionId, act] of Array.from(this.sessions.entries())) {
-                if (this.sessions.get(sessionId) !== act)
-                    continue;
-                if (act.phaseDeadlineAt <= 0 || act.phaseDeadlineAt > phaseNow)
-                    continue;
-                if (act.phaseKind === 'idle') {
-                    act.isStreaming = false;
-                    if (act.isAi) {
-                        // An agent turn that went quiet is thinking, not done: long tool calls
-                        // and reasoning stretches produce silence without producing an exit.
-                        act.isThinking = true;
-                        act.phaseKind = 'think';
-                        act.phaseDeadlineAt = phaseNow + THINK_CAP_MS;
+            let duePhaseIds = null;
+            for (const [sessionId, act] of this.sessions) {
+                if (act.phaseDeadlineAt > 0 && act.phaseDeadlineAt <= phaseNow) {
+                    if (duePhaseIds === null)
+                        duePhaseIds = [];
+                    duePhaseIds.push(sessionId);
+                }
+            }
+            if (duePhaseIds !== null) {
+                for (let i = 0; i < duePhaseIds.length; i++) {
+                    const sessionId = duePhaseIds[i];
+                    const act = this.sessions.get(sessionId);
+                    if (!act || act.phaseDeadlineAt <= 0 || act.phaseDeadlineAt > phaseNow)
+                        continue;
+                    if (act.phaseKind === 'idle') {
+                        act.isStreaming = false;
+                        if (act.isAi) {
+                            // An agent turn that went quiet is thinking, not done: long tool calls
+                            // and reasoning stretches produce silence without producing an exit.
+                            act.isThinking = true;
+                            act.phaseKind = 'think';
+                            act.phaseDeadlineAt = phaseNow + THINK_CAP_MS;
+                        }
+                        else {
+                            act.isCompleted = true;
+                            act.phaseKind = 'done';
+                            act.phaseDeadlineAt = phaseNow + DONE_HOLD_MS;
+                        }
+                        this.changed(sessionId);
                     }
-                    else {
+                    else if (act.phaseKind === 'think') {
+                        act.isThinking = false;
                         act.isCompleted = true;
                         act.phaseKind = 'done';
                         act.phaseDeadlineAt = phaseNow + DONE_HOLD_MS;
+                        this.changed(sessionId);
                     }
-                    this.changed(sessionId);
-                }
-                else if (act.phaseKind === 'think') {
-                    act.isThinking = false;
-                    act.isCompleted = true;
-                    act.phaseKind = 'done';
-                    act.phaseDeadlineAt = phaseNow + DONE_HOLD_MS;
-                    this.changed(sessionId);
-                }
-                else if (act.phaseKind === 'done') {
-                    act.isCompleted = false;
-                    act.isAi = false;
-                    act.phaseKind = null;
-                    act.phaseDeadlineAt = 0;
-                    this.changed(sessionId);
+                    else if (act.phaseKind === 'done') {
+                        act.isCompleted = false;
+                        act.isAi = false;
+                        act.phaseKind = null;
+                        act.phaseDeadlineAt = 0;
+                        this.changed(sessionId);
+                    }
                 }
             }
         }

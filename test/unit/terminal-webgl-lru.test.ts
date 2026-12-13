@@ -514,6 +514,44 @@ describe('TerminalWebglLru', () => {
     assert.strictEqual(warnings.length, 1);
   });
 
+  it('trimTo shrinks live contexts under memory pressure, evicting hidden panes before visible ones', () => {
+    const lru = new TerminalWebglLru<FakeAddon>({ maxContexts: 6 });
+    let seq = 0;
+    const addons = new Map<string, FakeAddon>();
+    const makeAdapter = (paneId: string) => ({
+      attach: (onLoss: (addon: FakeAddon) => void): FakeAddon => {
+        const addon: FakeAddon = {
+          seq: ++seq,
+          paneId,
+          disposed: false,
+          dispose() {
+            this.disposed = true;
+          },
+          triggerLoss: () => onLoss(addon),
+        };
+        addons.set(paneId, addon);
+        return addon;
+      },
+    });
+
+    lru.acquire('v-1', makeAdapter('v-1'));
+    lru.acquire('h-1', makeAdapter('h-1'));
+    lru.markHidden('h-1');
+    lru.acquire('h-2', makeAdapter('h-2'));
+    lru.markHidden('h-2');
+    lru.acquire('v-2', makeAdapter('v-2'));
+
+    assert.strictEqual(lru.size, 4);
+    const evicted = lru.trimTo(2);
+    assert.strictEqual(evicted, 2);
+    assert.strictEqual(lru.size, 2);
+    assert.strictEqual(lru.has('v-1'), true);
+    assert.strictEqual(lru.has('v-2'), true);
+    assert.strictEqual(addons.get('h-1')?.disposed, true);
+    assert.strictEqual(addons.get('h-2')?.disposed, true);
+    lru.disposeAll();
+  });
+
   it('wires terminal-webgl-lru.js into standalone.html and generated-renderer-assets.cjs', () => {
     const repoRoot = resolveRepoRoot();
     const html = fs.readFileSync(path.join(repoRoot, 'src', 'renderer', 'standalone.html'), 'utf8');

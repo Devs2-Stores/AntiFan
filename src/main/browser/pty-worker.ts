@@ -39,6 +39,7 @@ const port = parentPort;
 if (!port) throw new Error('pty-worker must run inside a worker thread');
 
 const ptys = new Map<number, pty.IPty>();
+const pausedTokens = new Set<number>();
 // Output is coalesced per PTY until the current turn ends: a burst of small ConPTY reads becomes
 // one message instead of one structured clone each.
 const pendingData = new Map<number, string>();
@@ -128,6 +129,7 @@ function handleSpawn(req: Extract<PtyWorkerRequest, { op: 'spawn' }>): void {
   });
   child.onExit(({ exitCode, signal }) => {
     ptys.delete(token);
+    pausedTokens.delete(token);
     flushToken(token);
     // Exit is reported once the output socket has closed, so nothing is left to read.
     releaseAgentHandles(child);
@@ -137,6 +139,7 @@ function handleSpawn(req: Extract<PtyWorkerRequest, { op: 'spawn' }>): void {
 
 function kill(token: number): void {
   const child = ptys.get(token);
+  pausedTokens.delete(token);
   if (!child) return;
   const pid = child.pid;
   try { child.resume(); } catch {}
@@ -156,12 +159,22 @@ port.on('message', (req: PtyWorkerRequest) => {
     case 'resize':
       try { ptys.get(req.token)?.resize(req.cols, req.rows); } catch {}
       return;
-    case 'pause':
-      try { ptys.get(req.token)?.pause(); } catch {}
+    case 'pause': {
+      const child = ptys.get(req.token);
+      if (child && !pausedTokens.has(req.token)) {
+        pausedTokens.add(req.token);
+        try { child.pause(); } catch {}
+      }
       return;
-    case 'resume':
-      try { ptys.get(req.token)?.resume(); } catch {}
+    }
+    case 'resume': {
+      const child = ptys.get(req.token);
+      if (pausedTokens.delete(req.token) && child) {
+        try { child.resume(); } catch {}
+      }
+      flushToken(req.token);
       return;
+    }
     case 'kill':
       kill(req.token);
       return;

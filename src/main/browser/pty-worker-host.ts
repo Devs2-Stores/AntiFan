@@ -13,6 +13,12 @@ import type { PtyWorkerEvent, PtyWorkerRequest } from './pty-worker';
 // Static specifier so the daemon host stager copies the worker beside this module.
 const WORKER_SCRIPT = require.resolve('./pty-worker');
 
+/** Cap V8 young-gen semi-space on the PTY worker thread without constraining old-gen for many shells. */
+export const PTY_WORKER_MAX_YOUNG_GEN_MB = 8;
+export const PTY_WORKER_RESOURCE_LIMITS = {
+  maxYoungGenerationSizeMb: PTY_WORKER_MAX_YOUNG_GEN_MB,
+} as const;
+
 /** Three worker deaths inside this window stop the host from respawning it; spawns go inline. */
 const CRASH_WINDOW_MS = 30_000;
 const CRASH_LIMIT = 3;
@@ -202,7 +208,9 @@ export class PtyWorkerHost {
     if (this.worker) return this.worker;
     let worker: Worker;
     try {
-      worker = new Worker(WORKER_SCRIPT);
+      worker = new Worker(WORKER_SCRIPT, {
+        resourceLimits: { ...PTY_WORKER_RESOURCE_LIMITS },
+      });
     } catch (err) {
       this.log(`[pty-worker] failed to start: ${err instanceof Error ? err.message : String(err)}`);
       this.crashTimes.push(Date.now());

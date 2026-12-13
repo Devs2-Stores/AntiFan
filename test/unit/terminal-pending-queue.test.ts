@@ -187,4 +187,21 @@ describe('TerminalPendingQueue', () => {
     assert.strictEqual(genDrain.ok, false);
     assert.strictEqual(genDrain.reason, 'generation');
   });
+
+  it('drainBatches slices large replayed output into frame-sized batches without splitting surrogate pairs', () => {
+    const q = new TerminalPendingQueue();
+    const block = 'a'.repeat(1023) + '😀'; // 1025 UTF-16 code units; surrogate spans index 1023..1024
+    q.enqueue({ seq: 1, data: block });
+    q.enqueue({ seq: 2, data: block });
+
+    const res = q.drainBatches(0, 1024);
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(res.throughSeq, 2);
+    assert.strictEqual(res.chunkCount, 2);
+    assert.strictEqual(res.charCount, block.length * 2);
+    assert.ok(res.batches.length >= 2);
+    assert.strictEqual(res.batches.join(''), block + block);
+    // First batch must stop at 1023 instead of isolating the high surrogate at 1023.
+    assert.strictEqual(res.batches[0]?.length, 1023);
+  });
 });

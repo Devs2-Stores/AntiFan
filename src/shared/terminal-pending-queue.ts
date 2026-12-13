@@ -63,6 +63,26 @@ export type PendingDrainResult =
       charCount: 0;
     };
 
+export type PendingBatchedDrainResult =
+  | {
+      ok: true;
+      reason: 'contiguous';
+      batches: string[];
+      throughSeq: number;
+      chunkCount: number;
+      charCount: number;
+    }
+  | {
+      ok: false;
+      reason: PendingInvalidReason;
+      batches: [];
+      throughSeq: number;
+      chunkCount: 0;
+      charCount: 0;
+    };
+
+export const DEFAULT_DRAIN_BATCH_CHARS = 32 * 1024;
+
 interface QueuedEntry {
   startSeq: number;
   endSeq: number;
@@ -141,11 +161,11 @@ export class TerminalPendingQueue {
     const rawFrom = chunk ? chunk.fromSeq : undefined;
     const rawThrough = chunk ? chunk.throughSeq : undefined;
     const startSeq =
-      typeof rawFrom === 'number' && Number.isFinite(rawFrom) && rawFrom > 0
+      rawFrom !== undefined && typeof rawFrom === 'number' && Number.isFinite(rawFrom) && rawFrom > 0
         ? Math.floor(rawFrom)
         : rawSeq;
     const endSeq =
-      typeof rawThrough === 'number' && Number.isFinite(rawThrough) && rawThrough > 0
+      rawThrough !== undefined && typeof rawThrough === 'number' && Number.isFinite(rawThrough) && rawThrough > 0
         ? Math.floor(rawThrough)
         : rawSeq;
     const data = chunk && typeof chunk.data === 'string' ? chunk.data : '';
@@ -186,18 +206,20 @@ export class TerminalPendingQueue {
       };
     }
 
-    const last = this.chunks[this.chunks.length - 1];
-    if (last && last.startSeq === startSeq && last.endSeq === endSeq) {
+    const len = this.chunks.length;
+    const last = len > 0 ? this.chunks[len - 1] : undefined;
+    if (last !== undefined && last.startSeq === startSeq && last.endSeq === endSeq) {
       return {
         accepted: true,
         overflowed: false,
         invalidReason: null,
         totalChars: this._totalChars,
-        chunkCount: this.chunks.length,
+        chunkCount: len,
       };
     }
 
-    if (this._totalChars + data.length > this.maxChars) {
+    const nextTotal = this._totalChars + data.length;
+    if (nextTotal > this.maxChars) {
       this.invalidate('overflow');
       return {
         accepted: false,
@@ -208,33 +230,33 @@ export class TerminalPendingQueue {
       };
     }
 
-    if (data.length === 0 && last && last.endSeq + 1 === startSeq) {
+    if (data.length === 0 && last !== undefined && last.endSeq + 1 === startSeq) {
       last.endSeq = endSeq;
       return {
         accepted: true,
         overflowed: false,
         invalidReason: null,
         totalChars: this._totalChars,
-        chunkCount: this.chunks.length,
+        chunkCount: len,
       };
     }
 
     if (
-      last &&
+      last !== undefined &&
       (startSeq < last.startSeq || (startSeq === last.startSeq && endSeq < last.endSeq))
     ) {
       this._isSorted = false;
     }
 
     this.chunks.push({ startSeq, endSeq, data });
-    this._totalChars += data.length;
+    this._totalChars = nextTotal;
 
     return {
       accepted: true,
       overflowed: false,
       invalidReason: null,
-      totalChars: this._totalChars,
-      chunkCount: this.chunks.length,
+      totalChars: nextTotal,
+      chunkCount: len + 1,
     };
   }
 
@@ -260,7 +282,8 @@ export class TerminalPendingQueue {
       };
     }
 
-    if (entries.length === 0) {
+    const len = entries.length;
+    if (len === 0) {
       return {
         ok: true,
         reason: 'contiguous',
@@ -280,7 +303,8 @@ export class TerminalPendingQueue {
     let appliedChunks = 0;
     let charCount = 0;
 
-    for (const entry of entries) {
+    for (let i = 0; i < len; i += 1) {
+      const entry = entries[i]!;
       if (entry.endSeq <= cursor) {
         continue;
       }
@@ -306,9 +330,10 @@ export class TerminalPendingQueue {
           charCount: 0,
         };
       }
-      if (entry.data.length > 0) {
-        parts.push(entry.data);
-        charCount += entry.data.length;
+      const entryData = entry.data;
+      if (entryData.length > 0) {
+        parts.push(entryData);
+        charCount += entryData.length;
       }
       cursor = entry.endSeq;
       appliedChunks += 1;
@@ -317,10 +342,78 @@ export class TerminalPendingQueue {
     return {
       ok: true,
       reason: 'contiguous',
-      data: parts.join(''),
+      data: parts.length === 0 ? '' : parts.length === 1 ? parts[0]! : parts.join(''),
       throughSeq: cursor,
       chunkCount: appliedChunks,
       charCount,
+    };
+  }
+
+  /**
+   * Like `drain()`, but slices large replayed output into frame-sized batches (default 32 KiB)
+   * so renderers can feed xterm incrementally across animation frames without dropping frames.
+   */
+  public drainBatches(
+    baseSeq: number,
+    maxBatchChars: number = DEFAULT_DRAIN_BATCH_CHARS,
+  ): PendingBatchedDrainResult {
+    const drained = this.drain(baseSeq);
+    if (!drained.ok) {
+      return {
+        ok: false,
+        reason: drained.reason,
+        batches: [],
+        throughSeq: drained.throughSeq,
+        chunkCount: 0,
+        charCount: 0,
+      };
+    }
+    const text = drained.data;
+    if (text.length === 0) {
+      return {
+        ok: true,
+        reason: 'contiguous',
+        batches: [],
+        throughSeq: drained.throughSeq,
+        chunkCount: drained.chunkCount,
+        charCount: 0,
+      };
+    }
+    const limit =
+      typeof maxBatchChars === 'number' && Number.isFinite(maxBatchChars) && maxBatchChars >= 1024
+        ? Math.floor(maxBatchChars)
+        : DEFAULT_DRAIN_BATCH_CHARS;
+    if (text.length <= limit) {
+      return {
+        ok: true,
+        reason: 'contiguous',
+        batches: [text],
+        throughSeq: drained.throughSeq,
+        chunkCount: drained.chunkCount,
+        charCount: drained.charCount,
+      };
+    }
+    const batches: string[] = [];
+    let offset = 0;
+    while (offset < text.length) {
+      let end = Math.min(text.length, offset + limit);
+      // Avoid splitting a surrogate pair across batch boundaries.
+      if (end < text.length) {
+        const prevCode = text.charCodeAt(end - 1);
+        if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
+          end -= 1;
+        }
+      }
+      batches.push(text.slice(offset, end));
+      offset = end;
+    }
+    return {
+      ok: true,
+      reason: 'contiguous',
+      batches,
+      throughSeq: drained.throughSeq,
+      chunkCount: drained.chunkCount,
+      charCount: drained.charCount,
     };
   }
 }
