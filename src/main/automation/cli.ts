@@ -4,10 +4,12 @@
  */
 
 import { importSchtasks } from './import-schtasks';
-import { runAutomation } from './runner';
+import { resolveEffectiveAgentTurnModel, runAutomation } from './runner';
 import { getEffectiveNextRunTime, getNextRunTimes, parseSchedule } from './schedule';
+import { DEFAULT_MISSED_GRACE_MS } from './scheduler';
 import { AutomationStore } from './store';
 import {
+  DEFAULT_AGY_AUTOMATION_MODEL,
   DEFAULT_AUTOMATION_TIMEOUT_SEC,
   DEFAULT_PRECHECK_TIMEOUT_SEC,
   type AgentTurnCli,
@@ -45,6 +47,7 @@ const BOOL_FLAGS = new Set([
   'enable',
   'disable',
   'clear-cwd',
+  'clear-timezone',
   'clear-precheck',
   'clear-precheck-timeout',
   'clear-not-after',
@@ -63,6 +66,7 @@ const VALUE_FLAGS = new Set([
   'id',
   'name',
   'schedule',
+  'timezone',
   'action-kind',
   'command',
   'prompt',
@@ -383,12 +387,18 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           throw new UsageError('--next must be an integer between 0 and 50');
         }
         const parsedSchedule = parseSchedule(def.schedule);
-        const nextRuns = def.enabled && nextCount > 0 ? getNextRunTimes(parsedSchedule, nextCount, new Date()) : [];
+        const nextRuns =
+          def.enabled && nextCount > 0 ? getNextRunTimes(parsedSchedule, nextCount, new Date(), def.timezone) : [];
         const recentRuns = store.listRuns({ automationId: def.id, limit: 5 });
+        const effectiveAgentModel =
+          (def.actionKind ?? 'shell') === 'agent-turn' && def.agentTurn
+            ? resolveEffectiveAgentTurnModel(def.agentTurn).model
+            : undefined;
 
         const payload = {
           ...def,
           canonicalCron: parsedSchedule.cron,
+          ...(effectiveAgentModel ? { effectiveAgentModel } : {}),
           nextRuns: nextRuns.map((d) => d.toISOString()),
           recentRuns,
         };
@@ -398,9 +408,14 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           `enabled:          ${def.enabled}`,
           `actionKind:       ${def.actionKind ?? 'shell'}`,
           `schedule:         ${def.schedule} (cron: ${parsedSchedule.cron})`,
+          ...(def.timezone ? [`timezone:         ${def.timezone}`] : []),
           `command:          ${def.command || '(none)'}`,
           ...(def.prompt ? [`prompt:           ${def.prompt}`] : []),
-          ...(def.agentTurn ? [`agentTurn:        ${def.agentTurn.cli}${def.agentTurn.model ? ` (${def.agentTurn.model})` : ''}`] : []),
+          ...(def.agentTurn
+            ? [
+                `agentTurn:        ${def.agentTurn.cli}${effectiveAgentModel ? ` (${effectiveAgentModel}${def.agentTurn.model && def.agentTurn.model !== effectiveAgentModel ? `, stored: ${def.agentTurn.model}` : ''})` : ''}`,
+              ]
+            : []),
           `cwd:              ${def.cwd ?? '(default)'}`,
           `precheck:         ${def.precheck ?? '(none)'}`,
           `precheckTimeout:  ${def.precheckTimeout ?? DEFAULT_PRECHECK_TIMEOUT_SEC}s`,
@@ -441,11 +456,16 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
         const agentCli = getStringFlag(parsed.flags, 'agent-cli') as AgentTurnCli | undefined;
         const agentModel = getStringFlag(parsed.flags, 'agent-model');
+        const resolvedCli = (agentCli ?? 'agy') as AgentTurnCli;
         const agentTurn =
           effectiveKind === 'agent-turn'
             ? {
-                cli: (agentCli ?? 'agy') as AgentTurnCli,
-                ...(agentModel ? { model: agentModel } : {}),
+                cli: resolvedCli,
+                ...(agentModel
+                  ? { model: agentModel }
+                  : resolvedCli === 'agy'
+                    ? { model: DEFAULT_AGY_AUTOMATION_MODEL }
+                    : {}),
               }
             : undefined;
 
@@ -453,6 +473,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           id: getStringFlag(parsed.flags, 'id'),
           name,
           schedule,
+          timezone: getStringFlag(parsed.flags, 'timezone'),
           ...(actionKind ? { actionKind } : {}),
           command: commandStr ?? '',
           prompt: promptStr,
@@ -496,18 +517,40 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         }
 
         const clearCwd = getBoolFlag(parsed.flags, 'clear-cwd');
+        const clearTimezone = getBoolFlag(parsed.flags, 'clear-timezone');
         const clearPrecheck = getBoolFlag(parsed.flags, 'clear-precheck');
         const clearPrecheckTimeout = getBoolFlag(parsed.flags, 'clear-precheck-timeout');
         const clearNotAfter = getBoolFlag(parsed.flags, 'clear-not-after');
         const clearRetry = getBoolFlag(parsed.flags, 'clear-retry');
 
+        const agentCli = getStringFlag(parsed.flags, 'agent-cli') as AgentTurnCli | undefined;
+        const agentModel = getStringFlag(parsed.flags, 'agent-model');
+        let agentTurnPatch: { cli: AgentTurnCli; model?: string; extraArgs?: string[] } | undefined;
+        if (agentCli !== undefined || agentModel !== undefined) {
+          const existing = store.get(id);
+          const nextCli = agentCli ?? existing?.agentTurn?.cli ?? 'agy';
+          agentTurnPatch = {
+            cli: nextCli,
+            ...(agentModel !== undefined
+              ? { model: agentModel }
+              : nextCli === 'agy'
+                ? { model: DEFAULT_AGY_AUTOMATION_MODEL }
+                : existing?.agentTurn?.model
+                  ? { model: existing.agentTurn.model }
+                  : {}),
+            ...(existing?.agentTurn?.extraArgs ? { extraArgs: existing.agentTurn.extraArgs } : {}),
+          };
+        }
+
         const patch = {
           name: getStringFlag(parsed.flags, 'name'),
           schedule: getStringFlag(parsed.flags, 'schedule'),
+          timezone: clearTimezone ? null : getStringFlag(parsed.flags, 'timezone'),
           actionKind: getStringFlag(parsed.flags, 'action-kind') as AutomationActionKind | undefined,
           command: getStringFlag(parsed.flags, 'command'),
           prompt: getStringFlag(parsed.flags, 'prompt'),
           terminalTarget: buildTerminalTargetFromFlags(parsed.flags),
+          agentTurn: agentTurnPatch,
           cwd: clearCwd ? null : getStringFlag(parsed.flags, 'cwd'),
           precheck: clearPrecheck ? null : getStringFlag(parsed.flags, 'precheck'),
           precheckTimeout: clearPrecheckTimeout ? null : getNumberFlag(parsed.flags, 'precheck-timeout'),
@@ -523,7 +566,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
         const updated = store.update(id, patch);
 
-        const nextRun = updated.enabled ? getEffectiveNextRunTime(updated) : null;
+        const nextRun = updated.enabled ? getEffectiveNextRunTime(updated, new Date(), DEFAULT_MISSED_GRACE_MS) : null;
         emit(
           { ...updated, nextRunAt: nextRun ? nextRun.toISOString() : null },
           [

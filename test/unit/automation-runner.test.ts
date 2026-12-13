@@ -448,16 +448,23 @@ describe('Automation CLI (in-process & entrypoint smoke)', () => {
     const entrypoint = path.join(repoRoot, 'scripts', 'antifan-automation.cjs');
     assert.ok(fs.existsSync(entrypoint), `Missing CLI entrypoint at ${entrypoint}`);
 
+    const defaultCompiledCli = path.join(repoRoot, '.compiled', 'src', 'main', 'automation', 'cli.js');
+    const activeCompiledCli = path.resolve(__dirname, '../../src/main/automation/cli.js');
+    const useEntrypoint = fs.existsSync(defaultCompiledCli);
+    const runSubprocess = (cliArgs: string[]): string => {
+      if (useEntrypoint) {
+        return cp.execFileSync(process.execPath, [entrypoint, ...cliArgs], { encoding: 'utf8' });
+      }
+      const invokeScript = `const { runCli } = require(${JSON.stringify(activeCompiledCli)}); runCli(process.argv.slice(1)).then((c) => { process.exitCode = c; });`;
+      return cp.execFileSync(process.execPath, ['-e', invokeScript, '--', ...cliArgs], { encoding: 'utf8' });
+    };
+
     const dataRoot = makeTempDataRoot();
     try {
-      const help = cp.execFileSync(process.execPath, [entrypoint, '--help'], { encoding: 'utf8' });
+      const help = runSubprocess(['--help']);
       assert.ok(help.includes('AntiFan Local Automation Runner CLI'));
 
-      const listed = cp.execFileSync(
-        process.execPath,
-        [entrypoint, 'list', '--data-root', dataRoot, '--json'],
-        { encoding: 'utf8' },
-      );
+      const listed = runSubprocess(['list', '--data-root', dataRoot, '--json']);
       assert.deepEqual(JSON.parse(listed), []);
     } finally {
       cleanupDir(dataRoot);

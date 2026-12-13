@@ -5,7 +5,9 @@
  */
 
 import { CapabilityError } from '../../shared/control-plane-contracts';
+import { resolveEffectiveAgentTurnModel } from '../automation/runner';
 import { getEffectiveNextRunTime } from '../automation/schedule';
+import { DEFAULT_MISSED_GRACE_MS } from '../automation/scheduler';
 import { getAutomationScheduler, getAutomationStore } from '../automation/service';
 import type { AutomationStore } from '../automation/store';
 import type { AutomationRunStatus } from '../automation/types';
@@ -91,7 +93,7 @@ export function registerAutomationCapabilities(
           let nextRunAt: string | null = null;
           if (a.enabled) {
             try {
-              const next = getEffectiveNextRunTime(a, now);
+              const next = getEffectiveNextRunTime(a, now, DEFAULT_MISSED_GRACE_MS);
               nextRunAt = next ? next.toISOString() : null;
             } catch {
               nextRunAt = null;
@@ -99,13 +101,19 @@ export function registerAutomationCapabilities(
           }
           const last = latestRuns.get(a.id) ?? null;
           const queuedInfo = queuedByAutoId.get(a.id) ?? null;
+          const effectiveAgentModel =
+            (a.actionKind ?? 'shell') === 'agent-turn' && a.agentTurn
+              ? resolveEffectiveAgentTurnModel(a.agentTurn).model
+              : undefined;
           return {
             ...a,
             nextRunAt,
             lastRunAt: last ? last.startedAt : null,
             lastStatus: last ? last.status : null,
+            lastOutcomeCode: last?.outcomeCode ?? null,
             lastDurationMs: last ? last.durationMs : null,
             running: runningIds.has(a.id),
+            ...(effectiveAgentModel ? { effectiveAgentModel } : {}),
             ...(queuedInfo ? { queued: true, queuedTicket: queuedInfo } : {}),
           };
         });

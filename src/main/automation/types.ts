@@ -6,6 +6,21 @@
 
 export type AutomationRunStatus = 'ok' | 'failed' | 'skipped_precheck' | 'timeout' | 'missed' | 'queued';
 
+export type AutomationOutcomeCode =
+  | 'ok'
+  | 'timeout'
+  | 'spawn_error'
+  | 'signal_terminated'
+  | 'nonzero_exit'
+  | 'structured_json_error'
+  | 'structured_status_error'
+  | 'unhandled_exception'
+  | 'stderr_fatal_error'
+  | 'skipped_precheck'
+  | 'missed'
+  | 'expired'
+  | 'queued';
+
 export type AutomationTrigger = 'manual' | 'scheduled';
 
 export type AutomationActionKind = 'shell' | 'terminal-prompt' | 'agent-turn';
@@ -54,6 +69,8 @@ export interface AutomationDefinition {
   name: string;
   /** Standard 5-field cron, shorthand (hourly, daily, weekdays, weekly), or one-shot bell (once@YYYY-MM-DD HH:MM, once@<ISO>, once:+Nm/+Nh). */
   schedule: string;
+  /** Optional IANA timezone for recurring cron evaluation (e.g. 'Asia/Ho_Chi_Minh', 'UTC'). Defaults to host local time. */
+  timezone?: string;
   /** Action type. Defaults to 'shell' when omitted for 100% backwards compatibility. */
   actionKind?: AutomationActionKind;
   /** Shell command (required for 'shell'; optional/empty for 'terminal-prompt' and 'agent-turn'). */
@@ -82,6 +99,8 @@ export interface AutomationDefinition {
   /** Persisted consecutive retry counter (reset to 0 on ok). */
   retryCount?: number;
   enabled: boolean;
+  /** Optional ISO-8601 timestamp recorded when the automation was last created enabled or re-enabled. */
+  enabledAt?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -103,6 +122,10 @@ export interface AutomationRunRecord {
   exitCode: number | null;
   signal: string | null;
   status: AutomationRunStatus;
+  /** Machine-readable classification explaining why this status was chosen (especially for zero-exit failures). */
+  outcomeCode?: AutomationOutcomeCode;
+  /** Exact scheduled slot timestamp (ISO-8601) that triggered this run, used for deduplication and auditability. */
+  scheduledFor?: string;
   stdoutTail: string;
   stderrTail: string;
   stdoutTruncated: boolean;
@@ -128,6 +151,7 @@ export interface CreateAutomationInput {
   id?: string;
   name: string;
   schedule: string;
+  timezone?: string;
   actionKind?: AutomationActionKind;
   command?: string;
   prompt?: string;
@@ -146,6 +170,7 @@ export interface CreateAutomationInput {
 export interface UpdateAutomationInput {
   name?: string;
   schedule?: string;
+  timezone?: string | null;
   actionKind?: AutomationActionKind;
   command?: string;
   prompt?: string | null;
@@ -189,4 +214,5 @@ export const VALID_AGENT_TURN_CLIS: ReadonlySet<AgentTurnCli> = new Set([
   'claude',
   'codex',
 ]);
+export const DEFAULT_AGY_AUTOMATION_MODEL = 'gemini-4-neon-high' as const;
 export const AUTOMATION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;

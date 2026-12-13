@@ -26,10 +26,11 @@ import {
 } from './runner';
 import {
   findDueAutomations,
+  findDueWindow,
   getEffectiveNextRunTime,
-  getNextRunTime,
   isOnceSchedule,
   parseTimestampInput,
+  resolveEffectiveNotAfterMs,
 } from './schedule';
 import { AutomationStore } from './store';
 import {
@@ -227,7 +228,10 @@ function parseTimestampMsSafe(raw: string | undefined): number | null {
 interface PersistedSchedulerState {
   schemaVersion: 1;
   lastTickAt: string;
+  lastTriggeredSlots?: Record<string, string>;
 }
+
+const MAX_PERSISTED_SLOT_ENTRIES = 200;
 
 export class AutomationAlreadyRunningError extends Error {
   public readonly code = 'ALREADY_RUNNING';
@@ -261,6 +265,7 @@ export class AutomationScheduler {
   private running = false;
   private stopped = false;
   private lastTickAt: Date | null = null;
+  private readonly lastTriggeredSlots = new Map<string, string>();
   private readonly inFlight = new Map<string, Promise<AutomationRunRecord>>();
 
   constructor(options: AutomationSchedulerOptions) {
@@ -282,10 +287,11 @@ export class AutomationScheduler {
     this.deliverTerminalPrompt = options.deliverTerminalPrompt;
     this.agentTurnExecutor = options.agentTurnExecutor;
 
+    if (this.persistState) {
+      this.readPersistedSchedulerState(!options.initialLastTickAt);
+    }
     if (options.initialLastTickAt) {
       this.lastTickAt = new Date(options.initialLastTickAt.getTime());
-    } else if (this.persistState) {
-      this.lastTickAt = this.readPersistedLastTickAt();
     }
     if (this.spawnQueueOption && !this.disableSpawnGate) {
       this.bindSpawnQueue();
@@ -317,14 +323,32 @@ export class AutomationScheduler {
       const existing = this.store.get(automationId);
       if (!existing) throw new Error(`Automation "${automationId}" no longer exists`);
       const trigger = ticket.payload?.trigger === 'manual' ? 'manual' : 'scheduled';
+      if (trigger === 'scheduled') {
+        if (!existing.enabled) {
+          return { automationId, skipped: true, reason: 'disabled' };
+        }
+        const now = this.nowFn();
+        const naInfo = resolveEffectiveNotAfterMs(existing, this.missedGraceMs);
+        if (naInfo.isImpossibleWindow || (naInfo.effectiveNotAfterMs !== null && now.getTime() > naInfo.effectiveNotAfterMs)) {
+          try {
+            this.store.update(existing.id, { enabled: false, nextRetryAt: null }, now);
+          } catch (err) {
+            this.onError(`Failed to auto-disable expired queued automation "${existing.id}"`, err);
+          }
+          this.recordExpiredRun(existing, now, naInfo.isImpossibleWindow);
+          return { automationId, skipped: true, reason: 'expired' };
+        }
+      }
       const skipPrecheck = typeof ticket.payload?.skipPrecheck === 'boolean' ? ticket.payload.skipPrecheck : undefined;
       const maxTailBytes = typeof ticket.payload?.maxTailBytes === 'number' ? ticket.payload.maxTailBytes : undefined;
       const retryAttempt = typeof ticket.payload?.retryAttempt === 'number' ? ticket.payload.retryAttempt : undefined;
+      const scheduledFor = typeof ticket.payload?.scheduledFor === 'string' ? ticket.payload.scheduledFor : undefined;
       const record = await this.launchRun(automationId, {
         trigger,
         ...(skipPrecheck !== undefined ? { skipPrecheck } : {}),
         ...(maxTailBytes !== undefined ? { maxTailBytes } : {}),
         ...(retryAttempt !== undefined ? { retryAttempt } : {}),
+        ...(scheduledFor !== undefined ? { scheduledFor } : {}),
         skipSpawnGate: true,
       });
       return { runId: record.runId, automationId: record.automationId, status: record.status, exitCode: record.exitCode };
@@ -369,17 +393,18 @@ export class AutomationScheduler {
 
     for (const item of automations) {
       if (!item.enabled) continue;
-      const next = getEffectiveNextRunTime(item, now);
+      const next = getEffectiveNextRunTime(item, now, this.missedGraceMs);
       if (next) {
         const nextMs = next.getTime();
         if (earliestMs === null || nextMs < earliestMs) {
           earliestMs = nextMs;
         }
       }
-      const notAfterMs = parseTimestampMsSafe(item.notAfter);
-      if (notAfterMs !== null && notAfterMs >= nowMs) {
-        if (earliestMs === null || notAfterMs < earliestMs) {
-          earliestMs = notAfterMs;
+      const naInfo = resolveEffectiveNotAfterMs(item, this.missedGraceMs);
+      const effectiveNaMs = naInfo.effectiveNotAfterMs;
+      if (effectiveNaMs !== null && effectiveNaMs >= nowMs) {
+        if (earliestMs === null || effectiveNaMs < earliestMs) {
+          earliestMs = effectiveNaMs;
         }
       }
     }
@@ -513,11 +538,14 @@ export class AutomationScheduler {
     const expiredIds: string[] = [];
     const retryLaunchedIds: string[] = [];
 
-    // Pass 1: Expire automations past their `notAfter` deadline (--by) and auto-disable them.
+    // Pass 1: Expire automations past their effective `notAfter` deadline (--by) or with impossible windows, and auto-disable them.
     for (const item of automations) {
       if (!item.enabled || !item.notAfter) continue;
-      const notAfterMs = parseTimestampMsSafe(item.notAfter);
-      if (notAfterMs !== null && nowMs > notAfterMs) {
+      const naInfo = resolveEffectiveNotAfterMs(item, this.missedGraceMs);
+      const expired =
+        naInfo.isImpossibleWindow ||
+        (naInfo.effectiveNotAfterMs !== null && nowMs > naInfo.effectiveNotAfterMs);
+      if (expired) {
         handledIds.add(item.id);
         expiredIds.push(item.id);
         try {
@@ -525,22 +553,31 @@ export class AutomationScheduler {
         } catch (err) {
           this.onError(`Failed to auto-disable expired automation "${item.id}"`, err);
         }
-        this.recordExpiredRun(item, now);
+        this.recordExpiredRun(item, now, naInfo.isImpossibleWindow);
       }
     }
 
-    // Pass 2: Launch due one-shot retries (`nextRetryAt <= now`) without polling.
+    // Pass 2: Launch due one-shot retries (`nextRetryAt <= now`) without polling; drop stale retries past grace/deadline.
     for (const item of automations) {
       if (!item.enabled || handledIds.has(item.id) || !item.nextRetryAt) continue;
       const retryMs = parseTimestampMsSafe(item.nextRetryAt);
       if (retryMs === null || retryMs > nowMs) continue;
 
       const deadlineMs = parseTimestampMsSafe(item.retryPolicy?.deadlineIso);
-      if (deadlineMs !== null && nowMs > deadlineMs) {
+      const retryLagMs = nowMs - retryMs;
+      if ((deadlineMs !== null && nowMs > deadlineMs) || retryLagMs > this.missedGraceMs) {
+        handledIds.add(item.id);
         try {
           this.store.update(item.id, { nextRetryAt: null }, now);
         } catch (err) {
-          this.onError(`Failed to clear expired nextRetryAt for "${item.id}"`, err);
+          this.onError(`Failed to clear stale/expired nextRetryAt for "${item.id}"`, err);
+        }
+        if (retryLagMs > this.missedGraceMs) {
+          summary.missedIds.push(item.id);
+          this.recordMissedRun(item, new Date(retryMs), false, now, {
+            executed: false,
+            scheduledFor: new Date(retryMs).toISOString(),
+          });
         }
         continue;
       }
@@ -561,15 +598,55 @@ export class AutomationScheduler {
       this.launchRun(item.id, {
         trigger: 'scheduled',
         retryAttempt: Math.max(1, item.retryCount ?? 1),
+        scheduledFor: new Date(retryMs).toISOString(),
       });
       summary.launchedIds.push(item.id);
       retryLaunchedIds.push(item.id);
     }
 
     // Pass 3: Regular scheduled & one-shot `once@` evaluations.
-    const due = findDueAutomations(automations, since, now);
+    const due = findDueAutomations(automations, since, now, { legacyOnceEqualGraceMs: this.missedGraceMs });
     for (const item of due) {
       if (handledIds.has(item.id)) continue;
+
+      const itemSince = this.resolveItemSince(item, since, now);
+      let dueWindow;
+      try {
+        dueWindow = findDueWindow(item.schedule, itemSince, now, this.missedGraceMs, item.timezone);
+      } catch {
+        continue;
+      }
+      if (!dueWindow) continue;
+
+      const slotIso = dueWindow.latestDueAt.toISOString();
+      const latestLagMs = nowMs - dueWindow.latestDueAt.getTime();
+
+      // Never silently run missed slots past grace window (for both one-shot and recurring jobs).
+      if (latestLagMs > this.missedGraceMs) {
+        summary.dueIds.push(item.id);
+        if (!this.hasSlotAlreadyTriggered(item.id, slotIso)) {
+          summary.missedIds.push(item.id);
+          this.lastTriggeredSlots.set(item.id, slotIso);
+          this.recordMissedRun(item, dueWindow.firstDueAt, dueWindow.multipleMissed, now, {
+            executed: false,
+            scheduledFor: slotIso,
+          });
+          if (isOnceSchedule(item.schedule)) {
+            try {
+              this.store.update(item.id, { enabled: false, nextRetryAt: null }, now);
+            } catch (err) {
+              this.onError(`Failed to auto-disable missed one-shot automation "${item.id}"`, err);
+            }
+          }
+        }
+        continue;
+      }
+
+      // Deduplicate: never double-run the exact same scheduled slot.
+      if (this.hasSlotAlreadyTriggered(item.id, slotIso)) {
+        continue;
+      }
+
       summary.dueIds.push(item.id);
 
       if (this.inFlight.has(item.id)) {
@@ -577,14 +654,17 @@ export class AutomationScheduler {
         continue;
       }
 
-      const missInfo = this.detectMissedWindow(item, since, now);
-      if (missInfo.missed) {
+      if (dueWindow.multipleMissed) {
         summary.missedIds.push(item.id);
-        this.recordMissedRun(item, missInfo.firstDueAt, missInfo.multipleMissed, now);
+        this.recordMissedRun(item, dueWindow.firstDueAt, true, now, {
+          executed: true,
+          scheduledFor: slotIso,
+        });
       }
 
-      // Launch at most 1 execution even when multiple ticks were missed (no burst catch-up).
-      this.launchRun(item.id, { trigger: 'scheduled' });
+      // Mark slot triggered before launching to prevent duplicate execution across crashes/re-ticks.
+      this.lastTriggeredSlots.set(item.id, slotIso);
+      this.launchRun(item.id, { trigger: 'scheduled', scheduledFor: slotIso });
       summary.launchedIds.push(item.id);
     }
 
@@ -596,9 +676,9 @@ export class AutomationScheduler {
       summary.missedIds.length > 0 ||
       expiredIds.length > 0;
 
-    if (!opts.isBackgroundTimer) {
+    if (!opts.isBackgroundTimer || hadActivity) {
       this.writePersistedLastTickAt(now);
-    } else if (hadActivity || nowMs - this.lastPersistedStateMs >= IDLE_STATE_PERSIST_MIN_MS) {
+    } else if (nowMs - this.lastPersistedStateMs >= IDLE_STATE_PERSIST_MIN_MS) {
       void this.writePersistedLastTickAtAsync(now);
     }
 
@@ -620,28 +700,30 @@ export class AutomationScheduler {
     return this.launchRun(trimmed, { ...options, trigger: 'manual' });
   }
 
-  private detectMissedWindow(
-    item: AutomationDefinition,
-    since: Date,
-    now: Date,
-  ): { missed: boolean; firstDueAt: Date | null; multipleMissed: boolean } {
-    try {
-      const firstDue = getNextRunTime(item.schedule, since);
-      if (!firstDue || firstDue.getTime() > now.getTime()) {
-        return { missed: false, firstDueAt: null, multipleMissed: false };
-      }
-      const secondDue = getNextRunTime(item.schedule, firstDue);
-      const multipleMissed = Boolean(secondDue && secondDue.getTime() <= now.getTime());
-      const lagMs = now.getTime() - firstDue.getTime();
-      const staleSingleMiss = lagMs > this.missedGraceMs;
-      return {
-        missed: multipleMissed || staleSingleMiss,
-        firstDueAt: firstDue,
-        multipleMissed,
-      };
-    } catch {
-      return { missed: false, firstDueAt: null, multipleMissed: false };
+  private resolveItemSince(item: AutomationDefinition, since: Date, now: Date): Date {
+    const activationMs = parseTimestampMsSafe(item.enabledAt ?? item.createdAt);
+    if (activationMs !== null && activationMs > since.getTime() && activationMs <= now.getTime()) {
+      return new Date(activationMs);
     }
+    return since;
+  }
+
+  private hasSlotAlreadyTriggered(automationId: string, slotIso: string): boolean {
+    if (this.lastTriggeredSlots.get(automationId) === slotIso) {
+      return true;
+    }
+    try {
+      const recent = this.store.listRuns({ automationId, limit: 5 });
+      for (const run of recent) {
+        if (run.trigger === 'scheduled' && run.scheduledFor === slotIso && run.status !== 'queued') {
+          this.lastTriggeredSlots.set(automationId, slotIso);
+          return true;
+        }
+      }
+    } catch {
+      // Ignore history read errors during deduplication probe
+    }
+    return false;
   }
 
   private recordMissedRun(
@@ -649,11 +731,14 @@ export class AutomationScheduler {
     firstDueAt: Date | null,
     multipleMissed: boolean,
     now: Date,
+    opts: { executed: boolean; scheduledFor?: string } = { executed: false },
   ): AutomationRunRecord {
     const isoNow = now.toISOString();
-    const detail = multipleMissed
-      ? `Missed multiple scheduled ticks since ${firstDueAt ? firstDueAt.toISOString() : isoNow}; running at most once instead of bursting.`
-      : `Missed scheduled tick at ${firstDueAt ? firstDueAt.toISOString() : isoNow} (detected at ${isoNow}); running once.`;
+    const detail = opts.executed
+      ? `Missed earlier scheduled ticks since ${firstDueAt ? firstDueAt.toISOString() : isoNow}; running only the current on-time slot instead of bursting.`
+      : multipleMissed
+        ? `Missed multiple scheduled ticks since ${firstDueAt ? firstDueAt.toISOString() : isoNow} (past grace window at ${isoNow}); not executed.`
+        : `Missed scheduled tick at ${firstDueAt ? firstDueAt.toISOString() : isoNow} (past grace window at ${isoNow}); not executed.`;
     const record: AutomationRunRecord = {
       runId: crypto.randomUUID(),
       automationId: item.id,
@@ -666,6 +751,8 @@ export class AutomationScheduler {
       exitCode: null,
       signal: null,
       status: 'missed',
+      outcomeCode: 'missed',
+      ...(opts.scheduledFor ? { scheduledFor: opts.scheduledFor } : {}),
       stdoutTail: '',
       stderrTail: '',
       stdoutTruncated: false,
@@ -682,7 +769,11 @@ export class AutomationScheduler {
     return record;
   }
 
-  private recordExpiredRun(item: AutomationDefinition, now: Date): AutomationRunRecord {
+  private recordExpiredRun(
+    item: AutomationDefinition,
+    now: Date,
+    isImpossibleWindow = false,
+  ): AutomationRunRecord {
     const isoNow = now.toISOString();
     const record: AutomationRunRecord = {
       runId: crypto.randomUUID(),
@@ -696,12 +787,15 @@ export class AutomationScheduler {
       exitCode: null,
       signal: null,
       status: 'missed',
+      outcomeCode: 'expired',
       stdoutTail: '',
       stderrTail: '',
       stdoutTruncated: false,
       stderrTruncated: false,
       precheckRan: false,
-      error: `Expired past notAfter (${item.notAfter}); auto-disabled.`,
+      error: isImpossibleWindow
+        ? `Invalid schedule window: notAfter (${item.notAfter}) precedes fire time; auto-disabled.`
+        : `Expired past notAfter (${item.notAfter}); auto-disabled.`,
     };
     try {
       this.store.appendRun(record);
@@ -831,6 +925,7 @@ export class AutomationScheduler {
                 ...(options.skipPrecheck !== undefined ? { skipPrecheck: options.skipPrecheck } : {}),
                 ...(options.maxTailBytes !== undefined ? { maxTailBytes: options.maxTailBytes } : {}),
                 ...(options.retryAttempt !== undefined ? { retryAttempt: options.retryAttempt } : {}),
+                ...(options.scheduledFor !== undefined ? { scheduledFor: options.scheduledFor } : {}),
               },
             });
             const queuedRecord: AutomationRunRecord = {
@@ -845,6 +940,8 @@ export class AutomationScheduler {
               exitCode: null,
               signal: null,
               status: 'queued',
+              outcomeCode: 'queued',
+              ...(options.scheduledFor ? { scheduledFor: options.scheduledFor } : {}),
               stdoutTail: '',
               stderrTail: '',
               stdoutTruncated: false,
@@ -888,18 +985,37 @@ export class AutomationScheduler {
     return runPromise;
   }
 
-  private readPersistedLastTickAt(): Date | null {
+  private buildPersistedState(date: Date): PersistedSchedulerState {
+    const entries = Array.from(this.lastTriggeredSlots.entries());
+    const trimmed = entries.length > MAX_PERSISTED_SLOT_ENTRIES
+      ? entries.slice(entries.length - MAX_PERSISTED_SLOT_ENTRIES)
+      : entries;
+    return {
+      schemaVersion: 1,
+      lastTickAt: date.toISOString(),
+      ...(trimmed.length > 0 ? { lastTriggeredSlots: Object.fromEntries(trimmed) } : {}),
+    };
+  }
+
+  private readPersistedSchedulerState(loadLastTickAt: boolean): void {
     try {
-      if (!fs.existsSync(this.statePath)) return null;
+      if (!fs.existsSync(this.statePath)) return;
       const raw = fs.readFileSync(this.statePath, 'utf8');
       const parsed = JSON.parse(raw) as Partial<PersistedSchedulerState>;
-      if (typeof parsed.lastTickAt !== 'string') return null;
+      if (parsed.lastTriggeredSlots && typeof parsed.lastTriggeredSlots === 'object') {
+        for (const [k, v] of Object.entries(parsed.lastTriggeredSlots)) {
+          if (typeof k === 'string' && typeof v === 'string' && k && v) {
+            this.lastTriggeredSlots.set(k, v);
+          }
+        }
+      }
+      if (!loadLastTickAt || typeof parsed.lastTickAt !== 'string') return;
       const dt = new Date(parsed.lastTickAt);
-      if (Number.isNaN(dt.getTime())) return null;
+      if (Number.isNaN(dt.getTime())) return;
       this.lastPersistedStateMs = dt.getTime();
-      return dt;
+      this.lastTickAt = dt;
     } catch {
-      return null;
+      // Ignore corrupt scheduler-state.json
     }
   }
 
@@ -908,10 +1024,7 @@ export class AutomationScheduler {
     const tmp = `${this.statePath}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
     try {
       fs.mkdirSync(path.dirname(this.statePath), { recursive: true });
-      const payload: PersistedSchedulerState = {
-        schemaVersion: 1,
-        lastTickAt: date.toISOString(),
-      };
+      const payload = this.buildPersistedState(date);
       fs.writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
       fs.renameSync(tmp, this.statePath);
       this.lastPersistedStateMs = date.getTime();
@@ -930,10 +1043,7 @@ export class AutomationScheduler {
     const tmp = `${this.statePath}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
     try {
       await fs.promises.mkdir(path.dirname(this.statePath), { recursive: true });
-      const payload: PersistedSchedulerState = {
-        schemaVersion: 1,
-        lastTickAt: date.toISOString(),
-      };
+      const payload = this.buildPersistedState(date);
       await fs.promises.writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
       await fs.promises.rename(tmp, this.statePath);
       this.lastPersistedStateMs = date.getTime();

@@ -9,10 +9,17 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { StorageLocations } from '../config/storage-locations';
-import { isOnceSchedule, parseTimestampInput, resolveScheduleForStorage } from './schedule';
+import {
+  isOnceSchedule,
+  parseTimestampInput,
+  resolveScheduleForStorage,
+  validateOneShotNotAfter,
+  validateTimezone,
+} from './schedule';
 import {
   AUTOMATION_ID_RE,
   AUTOMATION_STORE_SCHEMA_VERSION,
+  DEFAULT_AGY_AUTOMATION_MODEL,
   DEFAULT_AUTOMATION_TIMEOUT_SEC,
   DEFAULT_MAX_RUN_HISTORY_BYTES,
   DEFAULT_MAX_RUN_HISTORY_ENTRIES,
@@ -187,7 +194,30 @@ export function normalizeTerminalTarget(raw: unknown): TerminalPromptTarget | un
   return Object.keys(result).length > 0 ? result : undefined;
 }
 
-export function normalizeAgentTurnConfig(raw: unknown): AgentTurnConfig {
+export interface NormalizeAgentTurnOptions {
+  /** Existing persisted agentTurn config when performing an update (allows safe normalization of unchanged stale AGY model during non-model edits). */
+  existing?: AgentTurnConfig;
+}
+
+function extraArgsContainsModelOverride(extraArgs: readonly string[]): boolean {
+  for (const raw of extraArgs) {
+    const trimmed = raw.trim();
+    if (
+      trimmed === '--model' ||
+      trimmed === '-m' ||
+      trimmed.startsWith('--model=') ||
+      trimmed.startsWith('-m=')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function normalizeAgentTurnConfig(
+  raw: unknown,
+  options: NormalizeAgentTurnOptions = {},
+): AgentTurnConfig {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('agentTurn configuration object is required for actionKind "agent-turn"');
   }
@@ -196,17 +226,47 @@ export function normalizeAgentTurnConfig(raw: unknown): AgentTurnConfig {
     throw new Error('agentTurn.cli must be one of omp | agy | claude | codex');
   }
   const config: AgentTurnConfig = { cli: obj.cli as AgentTurnConfig['cli'] };
-  if (obj.model !== undefined && obj.model !== null && obj.model !== '') {
-    if (typeof obj.model !== 'string') throw new Error('agentTurn.model must be a string');
-    const trimmed = obj.model.trim();
-    if (trimmed) config.model = trimmed;
-  }
+
   if (obj.extraArgs !== undefined && obj.extraArgs !== null) {
     if (!Array.isArray(obj.extraArgs) || obj.extraArgs.some((a) => typeof a !== 'string')) {
       throw new Error('agentTurn.extraArgs must be an array of strings');
     }
     const cleaned = obj.extraArgs.map((a) => a.trim()).filter(Boolean);
+    if (config.cli === 'agy' && extraArgsContainsModelOverride(cleaned)) {
+      throw new Error(
+        `agentTurn.extraArgs must not specify --model/-m for AGY automations (model is fixed to "${DEFAULT_AGY_AUTOMATION_MODEL}")`,
+      );
+    }
     if (cleaned.length > 0) config.extraArgs = cleaned;
+  }
+
+  if (obj.model !== undefined && obj.model !== null && obj.model !== '') {
+    if (typeof obj.model !== 'string') throw new Error('agentTurn.model must be a string');
+    if (obj.model.includes('\0')) throw new Error('agentTurn.model must not contain null bytes');
+    const trimmed = obj.model.trim();
+    if (trimmed) {
+      if (/\s/.test(trimmed) || trimmed.startsWith('-')) {
+        throw new Error(`Invalid agentTurn.model "${trimmed}": must be a plain model id without whitespace or flags`);
+      }
+      if (config.cli === 'agy') {
+        if (trimmed === DEFAULT_AGY_AUTOMATION_MODEL) {
+          config.model = DEFAULT_AGY_AUTOMATION_MODEL;
+        } else if (options.existing?.cli === 'agy' && options.existing.model === trimmed) {
+          // Editing non-model fields on a legacy AGY record where caller echoed back the unchanged
+          // stale model (e.g. standalone UI edit form): normalize safely to exact gemini-4-neon-high.
+          config.model = DEFAULT_AGY_AUTOMATION_MODEL;
+        } else {
+          throw new Error(
+            `Invalid AGY model "${trimmed}": AGY automations must use exact model "${DEFAULT_AGY_AUTOMATION_MODEL}"`,
+          );
+        }
+      } else {
+        config.model = trimmed;
+      }
+    }
+  }
+  if (config.cli === 'agy' && !config.model) {
+    config.model = DEFAULT_AGY_AUTOMATION_MODEL;
   }
   return config;
 }
@@ -460,6 +520,7 @@ export class AutomationStore {
 
     const rawSchedule = (input.schedule ?? '').trim();
     const schedule = resolveScheduleForStorage(rawSchedule, now);
+    const timezone = input.timezone?.trim() ? validateTimezone(input.timezone) : undefined;
 
     const timeout =
       input.timeout === undefined
@@ -483,6 +544,12 @@ export class AutomationStore {
           : undefined;
     const retryPolicy = input.retryPolicy !== undefined ? normalizeRetryPolicy(input.retryPolicy) : undefined;
     const enabled = input.enabled ?? true;
+
+    validateOneShotNotAfter(schedule, notAfter, now, {
+      enabled,
+      requireFutureIfEnabled: true,
+      allowLegacyEqual: false,
+    });
 
     const store = this.readStoreFile();
     const existingIds = new Set(store.automations.map((a) => a.id));
@@ -508,6 +575,7 @@ export class AutomationStore {
       id,
       name,
       schedule,
+      ...(timezone ? { timezone } : {}),
       ...(input.actionKind !== undefined ? { actionKind } : {}),
       command,
       ...(prompt ? { prompt } : {}),
@@ -521,6 +589,7 @@ export class AutomationStore {
       ...(autoDisableOnSuccess !== undefined ? { autoDisableOnSuccess } : {}),
       ...(retryPolicy ? { retryPolicy } : {}),
       enabled,
+      ...(enabled ? { enabledAt: isoNow } : {}),
       createdAt: isoNow,
       updatedAt: isoNow,
     };
@@ -552,6 +621,14 @@ export class AutomationStore {
       if (isOnceSchedule(resolved) && next.autoDisableOnSuccess === undefined && patch.autoDisableOnSuccess === undefined) {
         next.autoDisableOnSuccess = true;
       }
+    }
+
+    if (patch.timezone === null) {
+      delete next.timezone;
+    } else if (patch.timezone !== undefined) {
+      const trimmed = patch.timezone.trim();
+      if (trimmed) next.timezone = validateTimezone(trimmed);
+      else delete next.timezone;
     }
 
     if (patch.actionKind !== undefined) {
@@ -586,7 +663,7 @@ export class AutomationStore {
     if (patch.agentTurn === null) {
       delete next.agentTurn;
     } else if (patch.agentTurn !== undefined) {
-      next.agentTurn = normalizeAgentTurnConfig(patch.agentTurn);
+      next.agentTurn = normalizeAgentTurnConfig(patch.agentTurn, { existing: current.agentTurn });
     }
 
     // Cross-field validation after applying actionKind / command / prompt / agentTurn patches
@@ -669,7 +746,25 @@ export class AutomationStore {
       next.enabled = Boolean(patch.enabled);
     }
 
-    next.updatedAt = now.toISOString();
+    const scheduleChanged = patch.schedule !== undefined;
+    const notAfterChanged = patch.notAfter !== undefined;
+    const enablingNow = patch.enabled === true && !current.enabled;
+    if (scheduleChanged || notAfterChanged || enablingNow) {
+      validateOneShotNotAfter(next.schedule, next.notAfter, now, {
+        enabled: next.enabled,
+        requireFutureIfEnabled: enablingNow || (next.enabled && (scheduleChanged || notAfterChanged)),
+        allowLegacyEqual: !(scheduleChanged || notAfterChanged),
+      });
+    }
+
+    const isoNow = now.toISOString();
+    if (enablingNow || (next.enabled && (scheduleChanged || patch.timezone !== undefined))) {
+      next.enabledAt = isoNow;
+    } else if (patch.enabled === false) {
+      delete next.enabledAt;
+    }
+
+    next.updatedAt = isoNow;
     store.automations[idx] = next;
     this.writeStoreFile(store);
     return cloneDefinition(next);

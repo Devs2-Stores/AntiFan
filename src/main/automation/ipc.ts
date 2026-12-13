@@ -14,12 +14,15 @@
 
 import { AUTOMATION_CHANNELS, type AutomationIpcErrorCode } from '../../shared/contracts';
 import type { IpcRoute } from '../browser/ipc-router';
-import { AutomationAlreadyRunningError, type AutomationScheduler } from './scheduler';
+import { AutomationAlreadyRunningError, DEFAULT_MISSED_GRACE_MS, type AutomationScheduler } from './scheduler';
+import { resolveEffectiveAgentTurnModel } from './runner';
 import {
   getEffectiveNextRunTime,
   getNextRunTimes,
   parseSchedule,
   parseTimestampInput,
+  resolveEffectiveNotAfterMs,
+  validateTimezone,
 } from './schedule';
 import { getAutomationScheduler, getAutomationStore } from './service';
 import {
@@ -62,6 +65,7 @@ export interface AutomationListItem extends AutomationDefinition {
   nextRunAt: string | null;
   lastRun: AutomationRunRecord | null;
   running: boolean;
+  effectiveAgentModel?: string;
 }
 
 export type AutomationIpcResult<T> =
@@ -125,17 +129,22 @@ function toListItem(
   let nextRunAt: string | null = null;
   if (def.enabled) {
     try {
-      const next = getEffectiveNextRunTime(def, now);
+      const next = getEffectiveNextRunTime(def, now, DEFAULT_MISSED_GRACE_MS);
       nextRunAt = next ? next.toISOString() : null;
     } catch {
       nextRunAt = null;
     }
   }
+  const effectiveAgentModel =
+    (def.actionKind ?? 'shell') === 'agent-turn' && def.agentTurn
+      ? resolveEffectiveAgentTurnModel(def.agentTurn).model
+      : undefined;
   return {
     ...def,
     nextRunAt,
     lastRun,
     running,
+    ...(effectiveAgentModel ? { effectiveAgentModel } : {}),
   };
 }
 
@@ -203,10 +212,13 @@ export function createAutomationIpcHandlers(deps: AutomationIpcDeps): Automation
         let nextRuns: string[] = [];
         if (def.enabled) {
           try {
-            const notAfterMs = def.notAfter ? parseTimestampInput(def.notAfter, 'notAfter').getTime() : null;
-            nextRuns = getNextRunTimes(def.schedule, 5, now)
-              .filter((d) => notAfterMs === null || d.getTime() <= notAfterMs)
-              .map((d) => d.toISOString());
+            const naInfo = resolveEffectiveNotAfterMs(def, DEFAULT_MISSED_GRACE_MS);
+            if (!naInfo.isImpossibleWindow) {
+              const notAfterMs = naInfo.effectiveNotAfterMs;
+              nextRuns = getNextRunTimes(def.schedule, 5, now, def.timezone)
+                .filter((d) => notAfterMs === null || d.getTime() <= notAfterMs)
+                .map((d) => d.toISOString());
+            }
           } catch {
             nextRuns = [];
           }
@@ -254,6 +266,16 @@ export function createAutomationIpcHandlers(deps: AutomationIpcDeps): Automation
         schedule: schedRes.value,
         ...(rawPayload.actionKind !== undefined ? { actionKind } : {}),
       };
+
+      if (rawPayload.timezone !== undefined && rawPayload.timezone !== null && rawPayload.timezone !== '') {
+        const tzRes = parseBoundedText(rawPayload.timezone, 'timezone', 100, false);
+        if (!tzRes.ok) return fail('INVALID_PAYLOAD', tzRes.error);
+        try {
+          input.timezone = validateTimezone(tzRes.value);
+        } catch (err) {
+          return fail('INVALID_PAYLOAD', err instanceof Error ? err.message : String(err));
+        }
+      }
 
       if (actionKind === 'shell') {
         const cmdRes = parseBoundedText(rawPayload.command, 'command', MAX_COMMAND_LEN, false);
@@ -403,6 +425,21 @@ export function createAutomationIpcHandlers(deps: AutomationIpcDeps): Automation
         fieldCount += 1;
       }
 
+      if (rawPatch.timezone !== undefined) {
+        if (rawPatch.timezone === null || rawPatch.timezone === '') {
+          patch.timezone = null;
+        } else {
+          const res = parseBoundedText(rawPatch.timezone, 'timezone', 100, false);
+          if (!res.ok) return fail('INVALID_PAYLOAD', res.error);
+          try {
+            patch.timezone = validateTimezone(res.value);
+          } catch (err) {
+            return fail('INVALID_PAYLOAD', err instanceof Error ? err.message : String(err));
+          }
+        }
+        fieldCount += 1;
+      }
+
       if (rawPatch.actionKind !== undefined) {
         try {
           patch.actionKind = normalizeActionKind(rawPatch.actionKind);
@@ -448,8 +485,14 @@ export function createAutomationIpcHandlers(deps: AutomationIpcDeps): Automation
         if (rawPatch.agentTurn === null) {
           patch.agentTurn = null;
         } else {
+          let existingAgentTurn: AutomationDefinition['agentTurn'];
           try {
-            patch.agentTurn = normalizeAgentTurnConfig(rawPatch.agentTurn);
+            existingAgentTurn = deps.getStore().get(idRes.id)?.agentTurn;
+          } catch {
+            existingAgentTurn = undefined;
+          }
+          try {
+            patch.agentTurn = normalizeAgentTurnConfig(rawPatch.agentTurn, { existing: existingAgentTurn });
           } catch (err) {
             return fail('INVALID_PAYLOAD', err instanceof Error ? err.message : String(err));
           }
@@ -636,6 +679,7 @@ export function createAutomationIpcHandlers(deps: AutomationIpcDeps): Automation
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.includes('not found')) return fail('NOT_FOUND', msg);
+        if (msg.includes('Cannot enable') || msg.includes('Invalid ')) return fail('INVALID_PAYLOAD', msg);
         return fail('INTERNAL_ERROR', msg);
       }
     },

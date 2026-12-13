@@ -24,6 +24,7 @@
 import * as cp from 'node:child_process';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
+import { classifyCommandOutcome } from './outcome';
 import { AutomationStore } from './store';
 import {
   probeMachinePressure,
@@ -33,6 +34,7 @@ import {
 } from '../spawn/machine-pressure-probe';
 import { getSharedSpawnQueue, type ISpawnQueue } from '../spawn/spawn-queue';
 import {
+  DEFAULT_AGY_AUTOMATION_MODEL,
   DEFAULT_OUTPUT_TAIL_BYTES,
   DEFAULT_PRECHECK_TIMEOUT_SEC,
   type AgentTurnConfig,
@@ -168,32 +170,115 @@ export interface AgentTurnExecutorRequest {
 
 export type AgentTurnExecutorFn = (req: AgentTurnExecutorRequest) => Promise<CommandExecResult>;
 
+export interface ResolvedAgentTurnModel {
+  model?: string;
+  normalizedFrom?: string;
+  usedDefault: boolean;
+}
+
+/**
+ * Strips model-override flags (`--model`, `--model=...`, `-m`, `-m=...`) from `extraArgs`
+ * so AGY executions can never override the enforced exact model via `extraArgs`.
+ */
+export function stripAgyModelOverrideArgs(extraArgs?: readonly string[]): string[] {
+  if (!Array.isArray(extraArgs)) return [];
+  const out: string[] = [];
+  for (let i = 0; i < extraArgs.length; i += 1) {
+    const arg = extraArgs[i];
+    if (typeof arg !== 'string' || arg.length === 0) continue;
+    const trimmed = arg.trim();
+    if (!trimmed) continue;
+    if (trimmed === '--model' || trimmed === '-m') {
+      // Skip flag and its value token if present
+      i += 1;
+      continue;
+    }
+    if (trimmed.startsWith('--model=') || trimmed.startsWith('-m=')) {
+      continue;
+    }
+    out.push(arg);
+  }
+  return out;
+}
+
+/**
+ * Returns true if `extraArgs` contains any recognized model-override flag (`--model`, `--model=...`, `-m`, `-m=...`).
+ */
+export function hasAgyModelOverrideArg(extraArgs?: readonly string[]): boolean {
+  if (!Array.isArray(extraArgs)) return false;
+  for (const raw of extraArgs) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (
+      trimmed === '--model' ||
+      trimmed === '-m' ||
+      trimmed.startsWith('--model=') ||
+      trimmed.startsWith('-m=')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Resolves the effective runtime model for an `agent-turn` action.
+ * For `cli === 'agy'`:
+ * - ALWAYS enforces exact `DEFAULT_AGY_AUTOMATION_MODEL` (`gemini-4-neon-high`) regardless
+ *   of blank, stale preset, bare family, or non-default stored model.
+ * For non-AGY CLIs (`omp`, `claude`, `codex`):
+ * - Passes through the configured model untouched.
+ */
+export function resolveEffectiveAgentTurnModel(
+  config: Pick<AgentTurnConfig, 'cli' | 'model'>,
+): ResolvedAgentTurnModel {
+  const raw = config.model?.trim() || undefined;
+  if (config.cli !== 'agy') {
+    return { model: raw, usedDefault: false };
+  }
+  if (!raw) {
+    return { model: DEFAULT_AGY_AUTOMATION_MODEL, usedDefault: true };
+  }
+  if (raw === DEFAULT_AGY_AUTOMATION_MODEL) {
+    return { model: DEFAULT_AGY_AUTOMATION_MODEL, usedDefault: false };
+  }
+  return {
+    model: DEFAULT_AGY_AUTOMATION_MODEL,
+    normalizedFrom: raw,
+    usedDefault: false,
+  };
+}
+
 export function buildAgentTurnInvocation(config: AgentTurnConfig, prompt: string): AgentTurnInvocation {
-  const extra = Array.isArray(config.extraArgs)
+  const rawExtra = Array.isArray(config.extraArgs)
     ? config.extraArgs.filter((arg) => typeof arg === 'string' && arg.length > 0)
     : [];
-  const model = config.model?.trim() || undefined;
+  const resolved = resolveEffectiveAgentTurnModel(config);
+  const model = resolved.model;
 
   switch (config.cli) {
     case 'omp':
       return {
         command: 'omp',
-        args: [...(model ? ['--model', model] : []), ...extra, '-p', prompt],
+        args: [...(model ? ['--model', model] : []), ...rawExtra, '-p', prompt],
       };
-    case 'agy':
+    case 'agy': {
+      // Strictly enforce exact gemini-4-neon-high and strip any --model/-m overrides from extraArgs.
+      const sanitizedExtra = stripAgyModelOverrideArgs(rawExtra);
       return {
         command: 'agy',
-        args: [...(model ? ['--model', model] : []), ...extra, '-p', prompt],
+        args: ['--model', DEFAULT_AGY_AUTOMATION_MODEL, ...sanitizedExtra, '-p', prompt],
       };
+    }
     case 'claude':
       return {
         command: 'claude',
-        args: [...(model ? ['--model', model] : []), ...extra, '-p', prompt],
+        args: [...(model ? ['--model', model] : []), ...rawExtra, '-p', prompt],
       };
     case 'codex':
       return {
         command: 'codex',
-        args: ['exec', ...(model ? ['--model', model] : []), ...extra, prompt],
+        args: ['exec', ...(model ? ['--model', model] : []), ...rawExtra, prompt],
       };
   }
 }
@@ -468,6 +553,8 @@ export interface RunAutomationOptions {
   agentTurnExecutor?: AgentTurnExecutorFn;
   /** 1-based retry attempt number when invoked via retryPolicy. */
   retryAttempt?: number;
+  /** Exact scheduled slot timestamp (ISO-8601) that triggered this run. */
+  scheduledFor?: string;
 }
 
 interface PrecheckOutcome {
@@ -490,6 +577,7 @@ async function runPrecheckGate(
     maxTailBytes: number;
     env?: NodeJS.ProcessEnv;
     retryAttempt?: number;
+    scheduledFor?: string;
   },
 ): Promise<PrecheckOutcome> {
   if (!automation.precheck) {
@@ -527,6 +615,8 @@ async function runPrecheckGate(
       exitCode: precheckResult.exitCode,
       signal: precheckResult.signal,
       status: 'skipped_precheck',
+      outcomeCode: 'skipped_precheck',
+      ...(ctx.scheduledFor ? { scheduledFor: ctx.scheduledFor } : {}),
       stdoutTail: precheckResult.stdoutTail,
       stderrTail: precheckResult.stderrTail,
       stdoutTruncated: precheckResult.stdoutTruncated,
@@ -585,6 +675,7 @@ export async function runAutomation(
     maxTailBytes,
     env: options.env,
     retryAttempt: options.retryAttempt,
+    scheduledFor: options.scheduledFor,
   };
 
   let precheckOutcome: PrecheckOutcome = { ran: false, skipped: false };
@@ -624,6 +715,7 @@ export async function runAutomation(
             skipPrecheck: precheckOutcome.ran ? true : skipPrecheck,
             maxTailBytes,
             ...(options.retryAttempt ? { retryAttempt: options.retryAttempt } : {}),
+            ...(options.scheduledFor ? { scheduledFor: options.scheduledFor } : {}),
           },
         });
         const queuedRecord: AutomationRunRecord = {
@@ -638,6 +730,8 @@ export async function runAutomation(
           exitCode: null,
           signal: null,
           status: 'queued',
+          outcomeCode: 'queued',
+          ...(options.scheduledFor ? { scheduledFor: options.scheduledFor } : {}),
           stdoutTail: '',
           stderrTail: '',
           stdoutTruncated: false,
@@ -756,6 +850,8 @@ export async function runAutomation(
       exitCode,
       signal: null,
       status,
+      outcomeCode: status === 'ok' ? 'ok' : status === 'timeout' ? 'timeout' : 'spawn_error',
+      ...(options.scheduledFor ? { scheduledFor: options.scheduledFor } : {}),
       stdoutTail,
       stderrTail,
       stdoutTruncated: false,
@@ -794,10 +890,18 @@ export async function runAutomation(
           : 'Automation agentTurn config is missing for actionKind "agent-turn"',
       };
     } else if (options.agentTurnExecutor) {
+      const resolvedModel = resolveEffectiveAgentTurnModel(config).model;
+      const sanitizedExtra =
+        config.cli === 'agy' ? stripAgyModelOverrideArgs(config.extraArgs) : config.extraArgs;
+      const effectiveConfig: AgentTurnConfig = {
+        cli: config.cli,
+        ...(resolvedModel ? { model: resolvedModel } : {}),
+        ...(sanitizedExtra && sanitizedExtra.length > 0 ? { extraArgs: [...sanitizedExtra] } : {}),
+      };
       try {
         mainResult = await options.agentTurnExecutor({
           automation,
-          config,
+          config: effectiveConfig,
           prompt,
           cwd: automation.cwd,
           timeoutMs: automation.timeout * 1000,
@@ -835,18 +939,18 @@ export async function runAutomation(
   }
 
   const endMs = Date.now();
-  let status: AutomationRunStatus;
-  if (mainResult.timedOut) {
-    status = 'timeout';
-  } else if (!mainResult.error && mainResult.exitCode === 0) {
-    status = 'ok';
-  } else {
-    status = 'failed';
-  }
-
-  const errorDetail = mainResult.timedOut
-    ? `${actionKind === 'agent-turn' ? 'Agent turn' : 'Command'} timed out after ${automation.timeout}s`
-    : mainResult.error;
+  const outcome = classifyCommandOutcome({
+    exitCode: mainResult.exitCode,
+    signal: mainResult.signal,
+    timedOut: mainResult.timedOut,
+    error: mainResult.error,
+    stdoutTail: mainResult.stdoutTail,
+    stderrTail: mainResult.stderrTail,
+    actionKind,
+    timeoutSec: automation.timeout,
+  });
+  const status: AutomationRunStatus = outcome.status;
+  const errorDetail = outcome.reason;
 
   const record: AutomationRunRecord = {
     runId,
@@ -860,6 +964,8 @@ export async function runAutomation(
     exitCode: mainResult.exitCode,
     signal: mainResult.signal,
     status,
+    outcomeCode: outcome.outcomeCode,
+    ...(options.scheduledFor ? { scheduledFor: options.scheduledFor } : {}),
     stdoutTail: mainResult.stdoutTail,
     stderrTail: mainResult.stderrTail,
     stdoutTruncated: mainResult.stdoutTruncated,

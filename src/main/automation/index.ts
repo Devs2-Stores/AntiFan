@@ -1,4 +1,5 @@
 export * from './types';
+export * from './outcome';
 export * from './schedule';
 export * from './store';
 export * from './runner';

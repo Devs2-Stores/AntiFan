@@ -257,10 +257,11 @@ describe('AutomationScheduler', () => {
         await s2.dispose();
       }
 
-      assert.equal(executions, 1);
+      assert.equal(executions, 0, 'missed daily slot past grace window must not silently run late');
       const runs = store.listRuns({ automationId: daily.id });
       assert.equal(runs.filter((r) => r.status === 'missed').length, 1);
-      assert.equal(runs.filter((r) => r.status === 'ok').length, 1);
+      assert.equal(runs.filter((r) => r.status === 'ok').length, 0);
+      assert.equal(runs[0]?.outcomeCode, 'missed');
     } finally {
       cleanupDir(root);
     }

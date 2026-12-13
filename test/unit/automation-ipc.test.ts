@@ -15,6 +15,8 @@ import { createAutomationIpcHandlers, createAutomationIpcRoutes } from '../../sr
 import { AutomationScheduler } from '../../src/main/automation/scheduler';
 import { AutomationStore } from '../../src/main/automation/store';
 import type { AutomationRunRecord } from '../../src/main/automation/types';
+import { registerAutomationCapabilities } from '../../src/main/tools/automation-capabilities';
+import { CapabilityCatalogue } from '../../src/main/tools/capability-catalogue';
 import { setMachinePressureProbeOverride } from '../../src/main/spawn/machine-pressure-probe';
 
 before(() => {
@@ -239,6 +241,145 @@ describe('Automation IPC handlers & input validation', () => {
       );
     } finally {
       setChromeSenderResolver(undefined);
+      cleanupDir(root);
+    }
+  });
+
+  it('exposes timezone, missed-grace nextRunAt, effectiveAgentModel, and lastOutcomeCode across IPC and MCP while allowing safe legacy edits', async () => {
+    const root = makeTempRoot();
+    try {
+      const store = new AutomationStore(root);
+      const now = new Date('2026-12-20T09:00:30.000Z');
+      const scheduler = new AutomationScheduler({ store, persistState: false, now: () => now });
+      const handlers = createAutomationIpcHandlers({
+        getStore: () => store,
+        getScheduler: () => scheduler,
+        now: () => now,
+      });
+
+      // Seed a legacy AGY record with bare family model and a one-off bell inside grace window
+      const defs = {
+        schemaVersion: 1,
+        automations: [
+          {
+            id: 'legacy-agy-tz',
+            name: 'Legacy AGY Job',
+            schedule: '0 9 * * *',
+            timezone: 'UTC',
+            actionKind: 'agent-turn',
+            command: '',
+            prompt: 'check status',
+            agentTurn: { cli: 'agy', model: 'gemini-4-neon', extraArgs: ['--fast'] },
+            timeout: 120,
+            enabled: true,
+            createdAt: '2026-12-10T00:00:00.000Z',
+            updatedAt: '2026-12-10T00:00:00.000Z',
+          },
+          {
+            id: 'bell-in-grace',
+            name: 'Bell In Grace',
+            schedule: 'once@2026-12-20T09:00:00.000Z',
+            notAfter: '2026-12-20T09:00:00.000Z',
+            nextRetryAt: '2026-12-20T09:01:00.000Z',
+            actionKind: 'shell',
+            command: 'echo hi',
+            timeout: 60,
+            enabled: true,
+            createdAt: '2026-12-10T00:00:00.000Z',
+            updatedAt: '2026-12-10T00:00:00.000Z',
+          },
+        ],
+      };
+      fs.mkdirSync(store.getDir(), { recursive: true });
+      fs.writeFileSync(store.getDefinitionsPath(), JSON.stringify(defs, null, 2), 'utf8');
+      store.invalidateCache();
+      store.appendRun({
+        runId: 'run-fail-1',
+        automationId: 'legacy-agy-tz',
+        automationName: 'Legacy AGY Job',
+        trigger: 'scheduled',
+        startedAt: '2026-12-19T09:00:00.000Z',
+        endedAt: '2026-12-19T09:00:05.000Z',
+        durationMs: 5000,
+        exitCode: 0,
+        signal: null,
+        status: 'failed',
+        outcomeCode: 'structured_json_error',
+        scheduledFor: '2026-12-19T09:00:00.000Z',
+        stdoutTail: '{"ok":false}',
+        stderrTail: '',
+        stdoutTruncated: false,
+        stderrTruncated: false,
+        precheckRan: false,
+        error: 'structured error',
+      });
+
+      const catalogue = new CapabilityCatalogue({
+        runtime: { mode: 'standalone', lifecycle: 'active' },
+        projectId: 'proj_test',
+        workspaceId: 'ws_test',
+        runtimeId: 'rt_test',
+        hostEpoch: 1,
+        isTabAllowed: () => true,
+        resolveTabId: (id: string) => id,
+        getDocumentGeneration: () => 1,
+      });
+      registerAutomationCapabilities(catalogue, {
+        getStore: () => store,
+        getRunningIds: () => new Set<string>(),
+        now: () => now,
+      });
+      const listDef = catalogue.get('anti.automation.list');
+      const mcpRes = (await listDef?.execute(
+        {},
+        { projectId: 'proj_test', workspaceId: 'ws_test', runtimeId: 'rt_test' } as never,
+      )) as {
+        count: number;
+        automations: Array<{
+          id: string;
+          timezone?: string;
+          nextRunAt: string | null;
+          effectiveAgentModel?: string;
+          lastOutcomeCode?: string | null;
+        }>;
+      };
+      const mcpAgy = mcpRes.automations.find((a) => a.id === 'legacy-agy-tz');
+      assert.equal(mcpAgy?.timezone, 'UTC');
+      assert.equal(mcpAgy?.effectiveAgentModel, 'gemini-4-neon-high');
+      assert.equal(mcpAgy?.lastOutcomeCode, 'structured_json_error');
+
+      // Legacy equal-notAfter one-off bell with retry inside DEFAULT_MISSED_GRACE_MS (120s) stays active
+      const mcpBell = mcpRes.automations.find((a) => a.id === 'bell-in-grace');
+      assert.equal(mcpBell?.nextRunAt, '2026-12-20T09:01:00.000Z');
+
+      // Non-schedule edit on legacy one-off bell with equal notAfter succeeds without reschedule
+      const bellEdit = handlers.update({
+        id: 'bell-in-grace',
+        patch: { name: 'Bell Renamed' },
+      });
+      assert.equal(bellEdit.ok, true, bellEdit.ok ? '' : bellEdit.error);
+      if (bellEdit.ok) {
+        assert.equal(bellEdit.automation.name, 'Bell Renamed');
+        assert.equal(bellEdit.automation.schedule, 'once@2026-12-20T09:00:00.000Z');
+      }
+
+      // Updating timezone via IPC works and rejects invalid timezone
+      const tzUpdate = handlers.update({
+        id: 'legacy-agy-tz',
+        patch: { timezone: 'Asia/Ho_Chi_Minh' },
+      });
+      assert.equal(tzUpdate.ok, true, tzUpdate.ok ? '' : tzUpdate.error);
+      if (tzUpdate.ok) {
+        assert.equal(tzUpdate.automation.timezone, 'Asia/Ho_Chi_Minh');
+        assert.equal(tzUpdate.automation.effectiveAgentModel, 'gemini-4-neon-high');
+      }
+      const badTz = handlers.update({
+        id: 'legacy-agy-tz',
+        patch: { timezone: 'Mars/Olympus_Mons' },
+      });
+      assert.equal(badTz.ok, false);
+      if (!badTz.ok) assert.equal(badTz.code, 'INVALID_PAYLOAD');
+    } finally {
       cleanupDir(root);
     }
   });

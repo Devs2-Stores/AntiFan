@@ -302,7 +302,7 @@ describe('P0.2 Action kinds: shell (backwards compat), terminal-prompt (0 MB RAM
     });
     assert.deepEqual(buildAgentTurnInvocation({ cli: 'agy', model: 'neon', extraArgs: ['--fast'] }, 'hi'), {
       command: 'agy',
-      args: ['--model', 'neon', '--fast', '-p', 'hi'],
+      args: ['--model', 'gemini-4-neon-high', '--fast', '-p', 'hi'],
     });
     assert.deepEqual(buildAgentTurnInvocation({ cli: 'claude' }, 'check'), {
       command: 'claude',
@@ -328,7 +328,7 @@ describe('P0.2 Action kinds: shell (backwards compat), terminal-prompt (0 MB RAM
         schedule: 'hourly',
         actionKind: 'agent-turn',
         prompt: 'Audit open items',
-        agentTurn: { cli: 'agy', model: 'gemini-pro' },
+        agentTurn: { cli: 'agy', model: 'gemini-4-neon-high' },
         precheck: nodeEvalCmd('console.log("NO_WORK: queue empty"); process.exit(0);'),
         timeout: 30,
       });
@@ -396,7 +396,7 @@ describe('P0.2 Action kinds: shell (backwards compat), terminal-prompt (0 MB RAM
         agentTurnExecutor: async (req) => {
           agentRan = true;
           assert.equal(req.config.cli, 'agy');
-          assert.equal(req.config.model, 'gemini-pro');
+          assert.equal(req.config.model, 'gemini-4-neon-high');
           assert.equal(req.prompt, 'Audit open items');
           return {
             exitCode: 0,
