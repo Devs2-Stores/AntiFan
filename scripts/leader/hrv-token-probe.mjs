@@ -30,7 +30,7 @@ export async function main(cwd = process.cwd(), env = process.env) {
   }
   const themeId = String(binding?.theme_id ?? "");
   const orgId = String(binding?.org_id ?? "");
-  if (!/^\d+$/.test(themeId)) return emit({ ok: false, orgId, error: "binding has no numeric theme_id" }, 2);
+  if (!/^\d+$/.test(themeId)) return emit({ ok: false, orgId, noThemeId: true, error: "binding has no numeric theme_id" }, 2);
   const helper = env.HRV_CLI_HELPER || path.join(env.APPDATA ?? "", "npm", "node_modules", "@local", "haravan-theme-ops-cli", "dist", "helper", "haravan_api.js");
   let api;
   try {

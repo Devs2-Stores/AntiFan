@@ -4,6 +4,7 @@
 //   - `read`: read worker output (Agy transcript tail first, fallback to ANSI-stripped pane buffer; no tool dumps/secrets)
 //   - `checkWorkerCloseGuard`: refuse closing live working/waiting_tool panes or panes with recent (<= 5 min) worktree edits
 
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { classifyAgyActivity, readAgyActivity } from "./agy-activity.mjs";
@@ -204,6 +205,435 @@ export function emitWorkerDone({
     event: appended[0] ?? null,
     wake: Boolean(targetInbox),
   };
+}
+
+const INLINE_REPORT_UNSUPPORTED_LINK_CODES = new Set(["ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EXDEV", "EINVAL", "EPERM"]);
+
+function hasActiveCaps(caps) {
+  if (!caps || typeof caps !== "object") return false;
+  const limitsCount = caps.limits && typeof caps.limits === "object" ? Object.keys(caps.limits).length : 0;
+  const forbidCount = Array.isArray(caps.forbid) ? caps.forbid.length : 0;
+  return limitsCount > 0 || forbidCount > 0;
+}
+
+/**
+ * True only when `hrv-token-probe.mjs` explicitly classified `.haravan-cli_local.json` as having no numeric `theme_id`
+ * (structured `noThemeId: true`, non-fatal, no `themeId`, no `role`). Never matches timeouts, helper/parse/API errors, or scoped themes.
+ */
+export function isNoThemeIdTokenProbe(tokenProbe) {
+  if (!tokenProbe || typeof tokenProbe !== "object" || Array.isArray(tokenProbe)) return false;
+  if (tokenProbe.noThemeId !== true) return false;
+  if (tokenProbe.ok !== false) return false;
+  if (tokenProbe.fatal !== false) return false;
+  if (tokenProbe.themeId !== null && tokenProbe.themeId !== undefined && String(tokenProbe.themeId).trim() !== "") return false;
+  if (typeof tokenProbe.role === "string" && tokenProbe.role.trim() !== "") return false;
+  return true;
+}
+
+function hasRoundThemeHistory(job) {
+  const rounds = Array.isArray(job?.rounds) ? job.rounds : [];
+  return rounds.some(
+    (r) =>
+      r &&
+      typeof r === "object" &&
+      (typeof r.liveTheme === "boolean" ||
+        (typeof r.themeRole === "string" && r.themeRole.trim() !== "") ||
+        (typeof r.tokenProbe?.role === "string" && r.tokenProbe.role.trim() !== "") ||
+        (r.tokenProbe?.themeId !== null &&
+          r.tokenProbe?.themeId !== undefined &&
+          String(r.tokenProbe.themeId).trim() !== "")),
+  );
+}
+
+/**
+ * True only for simple read-only-eligible AGY adhoc work/followup rounds with no special guards
+ * (not feedback, not OMP, not review/close, no caps/login/live theme/theme context/prior fatal probe).
+ * Allows only absent `tokenProbe` or an explicit `noThemeId: true` probe from `hrv-token-probe.mjs`.
+ */
+export function isAdhocInlineShortcutEligible({
+  isAgy = false,
+  job = null,
+  kind = null,
+  caps = null,
+  login = null,
+  loginBlock = false,
+  liveTheme = false,
+  themeRole = null,
+  tokenProbe = null,
+  skipTokenProbe = null,
+} = {}) {
+  if (!isAgy) return false;
+  if (job?.subject?.kind !== "adhoc") return false;
+  if (job?.leaderQa === 1 || job?.shipGates === 1) return false;
+  if (kind !== "work" && kind !== "followup") return false;
+  if (hasActiveCaps(caps)) return false;
+  if (login || loginBlock === true) return false;
+  if (job?.tokenProbeFatal) return false;
+  if (skipTokenProbe?.afterFatalProbe === true) return false;
+  if (liveTheme === true) return false;
+  if (typeof themeRole === "string" && themeRole.trim() !== "") return false;
+  if (hasRoundThemeHistory(job)) return false;
+  if (tokenProbe !== null && tokenProbe !== undefined && !isNoThemeIdTokenProbe(tokenProbe)) return false;
+  return true;
+}
+
+/**
+ * Enforce all ledger eligibility gates for the one-call inline `worker done` shortcut.
+ * Refuses anything outside an open, active AGY adhoc work/followup round with `--outcome succeeded`.
+ */
+export function checkInlineReportEligibility({ job, round, outcome }) {
+  const normOutcome = typeof outcome === "string" ? outcome.trim().toLowerCase() : "";
+  if (!WORKER_DONE_OUTCOMES.includes(normOutcome)) {
+    return {
+      ok: false,
+      code: "USAGE",
+      message: `--outcome must be ${WORKER_DONE_OUTCOMES.join(" or ")} (got ${JSON.stringify(outcome)})`,
+    };
+  }
+  if (normOutcome !== "succeeded") {
+    return {
+      ok: false,
+      code: "REFUSED",
+      message: "inline worker done shortcut only supports --outcome succeeded (STATUS: DONE); write the report file and run worker done without inline flags",
+    };
+  }
+  if (!job || typeof job.job !== "string" || !job.job.trim()) {
+    return { ok: false, code: "REFUSED", message: "job ledger is missing job id" };
+  }
+  if (job.subject?.kind !== "adhoc") {
+    return {
+      ok: false,
+      code: "REFUSED",
+      message: `inline worker done shortcut is only allowed for adhoc jobs (got ${JSON.stringify(job.subject?.kind ?? "unknown")}); use the standard report file flow`,
+    };
+  }
+  if (job.state !== "dispatched") {
+    return {
+      ok: false,
+      code: "REFUSED",
+      message: `inline worker done shortcut requires job state "dispatched" (got ${JSON.stringify(job.state)}); use the standard report file flow`,
+    };
+  }
+  if (!round || !Number.isInteger(round.n) || round.n !== job.rounds?.at(-1)?.n) {
+    return {
+      ok: false,
+      code: "REFUSED",
+      message: `inline worker done shortcut only applies to the active latest round (round ${round?.n ?? "?"} is not active)`,
+    };
+  }
+  if (round.settledAt || round.deadAt || round.supersededBy || round.report) {
+    return {
+      ok: false,
+      code: "REFUSED",
+      message: `round ${round.n} is already settled, closed, or reported; refusing inline worker done shortcut`,
+    };
+  }
+  if (round.kind !== "work" && round.kind !== "followup") {
+    return {
+      ok: false,
+      code: "REFUSED",
+      message: `inline worker done shortcut only applies to work/followup rounds (got ${JSON.stringify(round.kind)}); use the standard report file flow`,
+    };
+  }
+  if (round.worker?.cli !== "agy") {
+    return {
+      ok: false,
+      code: "REFUSED",
+      message: `inline worker done shortcut only applies to AGY workers (got ${JSON.stringify(round.worker?.cli ?? "unknown")}); use the standard report file flow`,
+    };
+  }
+  if (
+    !isAdhocInlineShortcutEligible({
+      isAgy: round.worker?.cli === "agy",
+      job,
+      kind: round.kind,
+      caps: round.caps,
+      login: round.login,
+      loginBlock: round.loginBlock === true,
+      liveTheme: round.liveTheme === true,
+      themeRole: round.themeRole ?? null,
+      tokenProbe: round.tokenProbe ?? null,
+      skipTokenProbe: round.skipTokenProbe ?? null,
+    })
+  ) {
+    return {
+      ok: false,
+      code: "REFUSED",
+      message: "inline worker done shortcut is disabled for rounds with special guards (caps, login, live/theme context); use the standard report file flow",
+    };
+  }
+  return { ok: true };
+}
+
+/** Validate explicit inline report arguments (never synthesizes missing values). */
+export function validateInlineReportArgs({ noFiles, summary, evidence, notChecked }) {
+  if (noFiles !== true) {
+    return {
+      ok: false,
+      code: "USAGE",
+      message: "inline worker done shortcut requires --no-files (only for read-only work that edited no files)",
+    };
+  }
+  const summaryList = Array.isArray(summary) ? summary : summary === undefined ? [] : [summary];
+  if (summaryList.length === 0) {
+    return { ok: false, code: "USAGE", message: "inline worker done shortcut requires --summary '<one-sentence conclusion>'" };
+  }
+  if (summaryList.length > 1) {
+    return { ok: false, code: "USAGE", message: "--summary may only be passed once" };
+  }
+  const cleanSummary = typeof summaryList[0] === "string" ? summaryList[0].trim() : "";
+  if (!cleanSummary) {
+    return { ok: false, code: "USAGE", message: "--summary must be a non-empty string" };
+  }
+
+  const evidenceList = Array.isArray(evidence) ? evidence : [];
+  if (evidenceList.length === 0) {
+    return { ok: false, code: "USAGE", message: "inline worker done shortcut requires at least one --evidence '<cmd->result + location>'" };
+  }
+  const cleanEvidence = [];
+  for (let i = 0; i < evidenceList.length; i++) {
+    const item = typeof evidenceList[i] === "string" ? evidenceList[i].trim() : "";
+    if (!item) {
+      return { ok: false, code: "USAGE", message: `--evidence[${i}] must be a non-empty string` };
+    }
+    cleanEvidence.push(item);
+  }
+
+  const notCheckedList = Array.isArray(notChecked) ? notChecked : [];
+  if (notCheckedList.length === 0) {
+    return { ok: false, code: "USAGE", message: "inline worker done shortcut requires at least one --not-checked '<limitation or explicit none>'" };
+  }
+  const cleanNotChecked = [];
+  for (let i = 0; i < notCheckedList.length; i++) {
+    const item = typeof notCheckedList[i] === "string" ? notCheckedList[i].trim() : "";
+    if (!item) {
+      return { ok: false, code: "USAGE", message: `--not-checked[${i}] must be a non-empty string` };
+    }
+    cleanNotChecked.push(item);
+  }
+
+  return {
+    ok: true,
+    summary: cleanSummary,
+    evidence: cleanEvidence,
+    notChecked: cleanNotChecked,
+  };
+}
+
+/** Build a compact leader-report/1 markdown envelope for a read-only adhoc DONE round (files: []). */
+export function buildInlineAdhocReport({ job, round, summary, evidence, notChecked }) {
+  const payload = {
+    schema: "leader-report/1",
+    status: "DONE",
+    job: job.job,
+    ...(typeof job.slug === "string" && job.slug ? { key: job.slug } : {}),
+    round: round.n,
+    summary,
+    files: [],
+    evidence,
+    notChecked,
+  };
+  return `STATUS: DONE\n\`\`\`json\n${JSON.stringify(payload, null, 2)}\n\`\`\`\n`;
+}
+
+function lstatExists(targetPath) {
+  try {
+    fs.lstatSync(targetPath);
+    return { exists: true, error: null };
+  } catch (err) {
+    if (err?.code === "ENOENT") return { exists: false, error: null };
+    return { exists: false, error: err };
+  }
+}
+
+/**
+ * Atomically publish a report file without overwriting any existing file or symlink:
+ * write to a unique temp file in the same directory, run optional pre-publish validation,
+ * then publish via `linkFn` (`fs.linkSync`) and always unlink the temp file.
+ */
+export function writeReportNoClobber(targetPath, content, { jobDir = null, linkFn = fs.linkSync, prePublishCheck = null } = {}) {
+  const resolvedTarget = path.resolve(targetPath);
+  const parentDir = path.dirname(resolvedTarget);
+
+  if (jobDir) {
+    let realJobDir;
+    let realParentDir;
+    try {
+      realJobDir = fs.realpathSync(path.resolve(jobDir));
+      realParentDir = fs.realpathSync(parentDir);
+    } catch (err) {
+      return {
+        ok: false,
+        code: "REFUSED",
+        message: `cannot resolve report parent directory inside jobDir: ${err?.message ?? err}`,
+      };
+    }
+    const rel = path.relative(realJobDir, realParentDir);
+    if (rel.startsWith("..") || path.isAbsolute(rel)) {
+      return {
+        ok: false,
+        code: "REFUSED",
+        message: `refusing to write report outside job directory: ${fwd(resolvedTarget)}`,
+      };
+    }
+  }
+
+  const pre = lstatExists(resolvedTarget);
+  if (pre.error) {
+    return {
+      ok: false,
+      code: "REFUSED",
+      message: `cannot inspect report path ${fwd(resolvedTarget)}: ${pre.error.message}`,
+    };
+  }
+  if (pre.exists) {
+    return {
+      ok: false,
+      code: "REFUSED",
+      message: `report path already exists (including symlink); refusing to overwrite: ${fwd(resolvedTarget)}`,
+    };
+  }
+
+  const tmpName = `.${path.basename(resolvedTarget)}.tmp-${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
+  const tmpPath = path.join(parentDir, tmpName);
+  try {
+    fs.writeFileSync(tmpPath, content, { encoding: "utf8", flag: "wx" });
+  } catch (err) {
+    return {
+      ok: false,
+      code: "REFUSED",
+      message: `failed to stage temporary report file: ${err?.message ?? err}`,
+    };
+  }
+
+  try {
+    if (typeof prePublishCheck === "function") {
+      const check = prePublishCheck(tmpPath);
+      if (!check?.ok) {
+        return {
+          ok: false,
+          code: check?.code ?? "CHECK_FAILED",
+          message: check?.message ?? "staged report failed pre-publish validation",
+          ...(check?.errors ? { errors: check.errors } : {}),
+          ...(check?.warnings ? { warnings: check.warnings } : {}),
+        };
+      }
+    }
+    try {
+      linkFn(tmpPath, resolvedTarget);
+    } catch (err) {
+      if (err?.code === "EEXIST" || lstatExists(resolvedTarget).exists) {
+        return {
+          ok: false,
+          code: "REFUSED",
+          message: `report path already exists (including symlink); refusing to overwrite: ${fwd(resolvedTarget)}`,
+        };
+      }
+      if (INLINE_REPORT_UNSUPPORTED_LINK_CODES.has(err?.code)) {
+        return {
+          ok: false,
+          code: "REFUSED",
+          message: `filesystem does not support atomic no-clobber linkSync (${err.code}); write the report file yourself and run worker done without inline flags`,
+        };
+      }
+      return {
+        ok: false,
+        code: "REFUSED",
+        message: `failed to publish report atomically (${err?.code ?? "ERR"}): ${err?.message ?? err}`,
+      };
+    }
+    return { ok: true, report: fwd(resolvedTarget) };
+  } finally {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {}
+  }
+}
+
+/**
+ * One-call inline `worker done` for eligible read-only AGY adhoc rounds:
+ * checks all ledger gates, validates arguments, builds and lints the leader-report/1 payload,
+ * publishes atomically with no-clobber at `round.reportPath`, then delegates to `emitWorkerDone`.
+ */
+export function emitInlineWorkerDone({
+  jobDir,
+  job,
+  round,
+  outcome,
+  reportPath,
+  inline = {},
+  inboxFile = null,
+  leader = null,
+  lintReportFn,
+  linkFn = fs.linkSync,
+  now = Date.now(),
+  env = process.env,
+}) {
+  const gate = checkInlineReportEligibility({ job, round, outcome });
+  if (!gate.ok) return gate;
+
+  if (!round?.reportPath || typeof round.reportPath !== "string") {
+    return { ok: false, code: "REFUSED", message: `round ${round?.n ?? "?"} has no recorded reportPath in ledger` };
+  }
+  if (!reportPath || typeof reportPath !== "string") {
+    return { ok: false, code: "USAGE", message: "--report <path> is required" };
+  }
+  const expectedReport = path.resolve(round.reportPath);
+  const givenReport = path.resolve(reportPath);
+  if (path.relative(expectedReport, givenReport) !== "") {
+    return {
+      ok: false,
+      code: "REFUSED",
+      message: `use the reportPath recorded for this round (${fwd(expectedReport)}), got ${fwd(givenReport)}`,
+    };
+  }
+
+  const parsedArgs = validateInlineReportArgs(inline);
+  if (!parsedArgs.ok) return parsedArgs;
+
+  const reportText = buildInlineAdhocReport({
+    job,
+    round,
+    summary: parsedArgs.summary,
+    evidence: parsedArgs.evidence,
+    notChecked: parsedArgs.notChecked,
+  });
+
+  const pub = writeReportNoClobber(expectedReport, reportText, {
+    jobDir,
+    linkFn,
+    prePublishCheck: (tmpPath) => {
+      const lint = lintReportFn(tmpPath, { kind: round.kind, job, jobDir, isTemp: true });
+      if (!lint.ok) {
+        return {
+          ok: false,
+          code: "CHECK_FAILED",
+          message: `report failed lint-report (${lint.errors.length} error(s)): ${lint.errors.join("; ")}`,
+          errors: lint.errors,
+          warnings: lint.warnings ?? [],
+        };
+      }
+      return { ok: true };
+    },
+  });
+  if (!pub.ok) {
+    return { ...pub, report: fwd(expectedReport) };
+  }
+
+  const done = emitWorkerDone({
+    jobDir,
+    job,
+    round,
+    outcome,
+    reportPath: expectedReport,
+    inboxFile,
+    leader,
+    lintReportFn,
+    now,
+    env,
+  });
+  if (!done.ok) return done;
+  return { ...done, inlineReport: true };
 }
 
 // ----------------------------------------------------------------------------------------- read output

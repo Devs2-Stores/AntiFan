@@ -57,10 +57,12 @@ describe("the Gemini quota", () => {
       claudeGpt: { weekly: null, fiveHour: null, weeklyResetAt: null, fiveHourResetAt: null },
     });
     assert.equal(parseAgyUsage("Not logged in.\n"), null);
+    assert.equal(parseAgyUsage("Gemini\tWeekly Limit Remaining\tgarbled\t\n"), null);
+    assert.equal(parseAgyUsage("Gemini\tWeekly Limit Remaining\t150%\t2026-12-15T00:00:00Z\n"), null);
     assert.equal(parseAgyUsage(undefined), null);
   });
 
-  test("readAgyQuota runs `<bin> usage`, a .cmd shim quoted through the shell on Windows, and never throws", () => {
+  test("readAgyQuota runs `<bin> usage`, a .cmd shim quoted through the shell on Windows, rejects non-zero exit, and never throws", () => {
     const calls = [];
     const run = (cmd, args, opts) => {
       calls.push({ cmd, args, shell: opts.shell, timeout: opts.timeout });
@@ -75,6 +77,8 @@ describe("the Gemini quota", () => {
     assert.deepEqual(calls[1], { cmd: win ? '"C:/npm/agy.cmd"' : "C:/npm/agy.cmd", args: ["usage"], shell: win, timeout: 15000 });
     assert.deepEqual(readAgyQuota({ run: () => ({ error: new Error("spawn agy ENOENT") }) }), { ok: false, error: "spawn agy ENOENT" });
     assert.deepEqual(readAgyQuota({ run: () => ({ status: 1, stdout: "Please sign in\n" }) }), { ok: false, error: "agy usage printed nothing parseable (exit 1)" });
+    assert.deepEqual(readAgyQuota({ run: () => ({ status: 1, stdout: USAGE }) }), { ok: false, error: "agy usage exited with status 1" });
+    assert.deepEqual(readAgyQuota({ run: () => ({ status: null, signal: "SIGTERM", stdout: USAGE }) }), { ok: false, error: "agy usage terminated by signal SIGTERM" });
     assert.deepEqual(
       readAgyQuota({
         run: () => {

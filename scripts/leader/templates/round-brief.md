@@ -16,5 +16,5 @@
 - Kiểm tra: test hẹp của phần sửa trước, rồi test của chỗ gọi khi đổi hợp đồng dùng chung.
 <!-- endif -->
 - Tốc độ (mọi mức): gộp các lệnh đọc/tìm độc lập vào một lượt, không đọc lại file vừa đọc, không in log dài vào hội thoại (lọc bằng `rg`, đọc theo dòng). Hội thoại càng dài thì mỗi lượt càng chậm.
-- Xong việc thì ghi report ngay và kết thúc lượt; không chờ, không hỏi lại.
+- Đủ dữ liệu thì viết report một lần theo mẫu gọn (không điều tra lại để kể lại, không tạo báo cáo thứ hai trong JSON), tự kiểm rồi kết thúc chat 1 dòng; không chờ, không hỏi lại.
 <!-- leader-brief:end -->

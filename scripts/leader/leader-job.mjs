@@ -98,8 +98,9 @@ import { buildOmpLaunchCommand, prepareWorkerMcpOverlay } from "./worker-mcp-die
 import { classifyAgyActivity, readAgyActivity } from "./agy-activity.mjs";
 import { classifyAgyThreeValuedLiveness, DEFAULT_AGY_ESCALATION_MIN, inspectAgyLiveness, probeAgyPane, progressLogPathFor, readAgyProgressLog, scanAgyJobDirMtime } from "./agy-liveness.mjs";
 import { McpStdio } from "./close-worker.mjs";
-import { appendWorkerNote, checkWorkerCloseGuard, DEFAULT_READ_LIMIT, emitWorkerDone, MAX_READ_LIMIT, readWorkerOutput } from "./worker-protocol.mjs";
-import { assessRound, paneOf, readAgyQuota } from "./round-assess.mjs";
+import { appendWorkerNote, checkWorkerCloseGuard, DEFAULT_READ_LIMIT, emitInlineWorkerDone, emitWorkerDone, isAdhocInlineShortcutEligible, MAX_READ_LIMIT, readWorkerOutput } from "./worker-protocol.mjs";
+import { assessRound, paneOf } from "./round-assess.mjs";
+import { getAgyQuota } from "./agy-quota-cache.mjs";
 
 let agyAvailabilityImpl = null;
 /** Test seam: replace Agy binary availability check (`() => ({ ok, bin?, reason? })`). */
@@ -210,7 +211,7 @@ const DEFAULT_JOBS_ROOT = "E:/Work/scratch/leader";
 const DEFAULT_DATA_ROOT = "E:/Work/.antifan-data";
 const JOB_SCHEMA = "leader-job/1";
 const HOST = "Taiz";
-const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-busy-host", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "force-load", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "allow-same-worker", "reset", "dry-run", "ignore-deps", "no-snapshot", "idle", "busy", "send", "pending", "flush", "approve", "reject", "resume", "headless", "queue", "no-queue", "strict", "validate", "no-quota"]);
+const BOOL_FLAGS = new Set(["help", "list", "allow-busy", "allow-busy-host", "allow-low-memory", "allow-low-disk", "allow-no-owner", "force", "force-load", "all", "allow-outstanding", "without-done", "no-sheet", "keep-workers", "allow-extra-round", "skip-token-probe", "allow-ide-suffix-model", "allow-same-worker", "reset", "dry-run", "ignore-deps", "no-snapshot", "idle", "busy", "send", "pending", "flush", "approve", "reject", "resume", "headless", "queue", "no-queue", "strict", "validate", "no-quota", "refresh-quota", "no-files"]);
 const VERIFY_KINDS = ["sheet", "dashboard", "storefront", "adhoc"];
 const VERIFY_STATUSES = ["PASS", "WARN", "FAIL", "UNREADABLE"];
 const PROBES = { themeId: "themeId.js", overflow: "overflow.js", "element-rect": "element-rect.js", "dashboard-issue": "dashboard-issue.js", "trello-card": "trello-card.js", "telegram-otp": "telegram-otp.js" };
@@ -428,13 +429,15 @@ Commands
        <ANTIFAN_CONFIG_DIR or ANTIFAN_DATA_ROOT/config>/leader-worker-models.json adds models (merged by id) or moves
        tiers (merged by name). A catalog file that cannot be used makes models and dispatch exit 2. --cli agy lists the
        Gemini ids agy runs (the effort is part of the id), the agy tiers and their turn latency.
-  assess --job DIR [--worker TERMINAL] [--kind work|followup|close|review] [--prompt FILE] [--cwd DIR] [--no-quota]
+  assess --job DIR [--worker TERMINAL] [--kind work|followup|close|review] [--prompt FILE] [--cwd DIR] [--no-quota] [--refresh-quota]
        Read-only: what the next round should run on, judged from the work. Reads the round's task text (after "# Việc";
        deep signals such as root cause/kaizen/kiến trúc/điều tra/race pick tier deep, plain steps such as push --only/
        chụp/chạy lại pick mechanical, the rest standard; the task length counts), the job's FAILs (one tier and effort up),
        the pane a followup would land in (a live pane on a tier that serves the round takes the followup; a pane with
        3+ rounds or below the tier, or one that FAILed, gets a new pane, --resume keeping the conversation when it helps)
-       and the Gemini quota (agy usage: 0% left moves the round to omp, under 10% warns). Shopify work (a *.myshopify.com
+       and the Gemini quota (agy usage cached under <dataRoot>/runtime/agy-quota-cache/, TTL <=60s or <=15s when <10%,
+       never past any window reset; 0% left moves the round to omp, under 10% warns; --no-quota skips read/write/probe,
+       --refresh-quota forces a live probe and refreshes cache). Shopify work (a *.myshopify.com
        shop, "shopify" in the title, the --cwd or job folder, an earlier round's reason or the task) runs on omp
        anthropic/claude-opus-5-5 effort high, xhigh after a FAIL (owner rule 06/12/2026, E:/Work/AGENTS.md §19); the task's
        tier still sets the brief. Prints recommend {cli, cliReason, tier, model, effort, brief, mode, resume}, reasons,
@@ -466,7 +469,12 @@ Commands
   worker note --job DIR --round N --text "<note <=500 chars>"
        Append a short progress note to <jobDir>/<slug>.progress.log without waking the Leader.
   worker done --job DIR --round N --outcome succeeded|failed --report FILE [--inbox-file FILE]
+       [--no-files --summary "<1 sentence>" --evidence "<cmd->result + loc>"... --not-checked "<limit>"...]
        Validate FILE with lint-report rules and append a worker_done wake event to the Leader's inbox.jsonl.
+       One-call inline shortcut (active AGY adhoc work/followup round without caps/login/live guards; --outcome succeeded only):
+       pass --no-files with one non-empty --summary and repeatable non-empty --evidence and --not-checked to build a
+       leader-report/1 file (files: []) atomically with no-clobber at the round's recorded reportPath, lint it, and wake Leader
+       in one call. Refuses if reportPath already exists (including symlinks) or any eligibility/validation check fails.
   read --job DIR [--round N] [--limit 40] [--agy-data-dir DIR]
        Read bounded safe worker output tail: prefers the agy transcript path found by agy-liveness, else ANSI-stripped pane buffer (secrets redacted).
        Poll worker run files until every round is settled (state=settled), a worker posts an unanswered mid-round
@@ -1584,8 +1592,9 @@ function runTokenProbe(cwd) {
   const orgId = parsed.orgId == null ? null : String(parsed.orgId);
   if (r.status === 0 && parsed.ok === true) return { ok: true, fatal: false, themeId, orgId, ...(typeof parsed.role === "string" ? { role: parsed.role } : {}) };
   const error = typeof parsed.error === "string" ? parsed.error : `probe exit ${r?.status ?? "?"}`;
+  const noThemeId = r.status === 2 && parsed.ok === false && parsed.noThemeId === true && themeId === null && parsed.role == null;
   // exit 1 is the CLI's own read failing; exit 2 is "no binding / no CLI helper", which proves nothing about the token.
-  return { ok: false, fatal: r.status === 1, themeId, orgId, error };
+  return { ok: false, fatal: r.status === 1, themeId, orgId, ...(noThemeId ? { noThemeId: true } : {}), error };
 }
 
 /** The worker model catalog in force (worker-catalog.mjs merged with this machine's file): what the Leader chooses from. */
@@ -1662,11 +1671,26 @@ function cmdAssess(flags) {
     warnings.push(`${path.basename(promptPath)} still holds the {{TASK}} marker: run fill-task first, then assess again`);
     prompt = "";
   }
+  const noQuota = one(flags, "no-quota") === true;
+  const refreshQuota = one(flags, "refresh-quota") === true;
+  if (noQuota && refreshQuota) throw new CliError(EXIT.USAGE, "--no-quota and --refresh-quota cannot be used together");
   let quota = null;
-  if (avail.ok && one(flags, "no-quota") !== true) {
-    const q = readAgyQuota({ bin: avail.bin ?? "agy" });
-    if (q.ok) quota = q.quota;
-    else warnings.push(`agy usage could not be read (${q.error}): the Gemini quota is not checked`);
+  let quotaCache = { source: "unavailable", cacheHit: false, ageMs: null, ttlMs: null, fetchedAt: null };
+  if (avail.ok) {
+    const q = getAgyQuota({
+      bin: avail.bin ?? "agy",
+      env: process.env,
+      runsDir: runsDirOf(flags),
+      noQuota,
+      refresh: refreshQuota,
+    });
+    quotaCache = q.meta;
+    if (!noQuota) {
+      if (q.ok) quota = q.quota;
+      else warnings.push(`agy usage could not be read (${q.error}): the Gemini quota is not checked`);
+    }
+  } else if (noQuota) {
+    quotaCache = { source: "skipped", cacheHit: false, ageMs: null, ttlMs: null, fetchedAt: null };
   }
   const a = assessRound({ job, kind, worker, prompt, paneAlive, quota, cwd, agyMissing: avail.ok ? null : (avail.reason ?? "agy not found") });
   const r = a.recommend;
@@ -1708,6 +1732,7 @@ function cmdAssess(flags) {
     reasons: a.reasons,
     warnings: [...warnings, ...a.warnings],
     signals: a.signals,
+    quotaCache,
     command: parts.join(" "),
     ...(notes.length ? { note: notes.join("; ") } : {}),
   });
@@ -2860,18 +2885,45 @@ async function cmdDispatch(flags, internalOpts = {}) {
   }
   rendered = stripCapsBlock(rendered);
   if (work) {
-    rendered = applyBrief(rendered, brief);
     const contract = reportContractBlock(rendered, job, n, reportPath, kind, dir);
+    rendered = applyBrief(rendered, brief);
     if (contract) rendered = `${rendered.replace(/\s*$/, "")}\n\n${contract}\n`;
     const context = kind === "followup" && mode === "fresh" && !resumeTarget && !rendered.includes("# Bối cảnh vòng trước") ? freshFollowupContext(job, n, dir) : "";
     if (context) rendered = `${rendered.replace(/\s*$/, "")}\n\n${context}\n`;
   }
-  if (isAgy) rendered = ensureAgyProgressBlock(rendered, progressLogPathFor(dir, job.slug), { JOB_DIR: fwd(dir), ROUND: String(n), REPORT_PATH: reportPath });
+  const knownTheme =
+    typeof tokenProbe?.role === "string"
+      ? null
+      : [...job.rounds].reverse().find((r) => typeof r.liveTheme === "boolean") ?? null;
+  const roundThemeRole = typeof tokenProbe?.role === "string" ? tokenProbe.role : (knownTheme?.themeRole ?? null);
+  const roundLiveTheme =
+    typeof tokenProbe?.role === "string"
+      ? tokenProbe.role === "main"
+      : typeof knownTheme?.liveTheme === "boolean"
+        ? knownTheme.liveTheme
+        : null;
+  const roundSkipTokenProbe = skipProbe ? { reason: skipReason, ...(priorFatal ? { afterFatalProbe: true } : {}) } : null;
+  const roundLoginBlock = Boolean(login);
+  const adhocShortcut = isAdhocInlineShortcutEligible({
+    isAgy,
+    job,
+    kind,
+    caps,
+    login,
+    loginBlock: roundLoginBlock,
+    liveTheme: roundLiveTheme === true,
+    themeRole: roundThemeRole,
+    tokenProbe,
+    skipTokenProbe: roundSkipTokenProbe,
+  });
+  if (isAgy) rendered = ensureAgyProgressBlock(rendered, progressLogPathFor(dir, job.slug), { JOB_DIR: fwd(dir), ROUND: String(n), REPORT_PATH: reportPath, adhocShortcut });
   if (caps) rendered = `${rendered.replace(/\s*$/, "")}\n${capsPromptBlock(caps, fwd(path.join(dir, `${job.slug}.r${n}.caps.json`)))}`;
   if (rendered !== text) fs.writeFileSync(promptPath, rendered);
 
   const followupText = `Đọc ${promptPath} rồi làm theo đúng hướng dẫn trong đó (ghi report vào ${reportPath}).`;
-  const agyPrompt = `Đọc và thực hiện toàn bộ yêu cầu trong file ${promptPath}, ghi báo cáo đầy đủ vào ${reportPath} rồi kết thúc.`;
+  const agyPrompt = adhocShortcut
+    ? `Đọc và thực hiện đúng yêu cầu trong file ${promptPath}, hoàn tất report theo mẫu gọn đủ chứng cứ vào ${reportPath} (việc chỉ đọc ưu tiên 1 lệnh worker done trong prompt, không write_file trước) rồi kết thúc.`
+    : `Đọc và thực hiện đúng yêu cầu trong file ${promptPath}, ghi report theo mẫu gọn đủ chứng cứ vào ${reportPath} rồi kết thúc.`;
   const agyTrust = isAgy && themeCwd ? ensureAgyTrustedWorkspace(themeCwd) : null;
   if (agyTrust && !agyTrust.ok && !agyTrust.skipped) {
     process.stderr.write(`warning: ${agyTrust.error}\n`);
@@ -3003,21 +3055,25 @@ async function cmdDispatch(flags, internalOpts = {}) {
   if (ignoreDepsInfo) round.ignoreDeps = ignoreDepsInfo;
   if (caps) round.caps = caps;
   if (tokenProbe) {
-    round.tokenProbe = { ok: tokenProbe.ok, fatal: tokenProbe.fatal, themeId: tokenProbe.themeId, orgId: tokenProbe.orgId, ...(tokenProbe.role ? { role: tokenProbe.role } : {}), ...(tokenProbe.error ? { error: tokenProbe.error } : {}) };
-    if (typeof tokenProbe.role === "string") {
-      round.themeRole = tokenProbe.role;
-      round.liveTheme = tokenProbe.role === "main";
-    }
+    round.tokenProbe = {
+      ok: tokenProbe.ok,
+      fatal: tokenProbe.fatal,
+      themeId: tokenProbe.themeId,
+      orgId: tokenProbe.orgId,
+      ...(tokenProbe.noThemeId === true ? { noThemeId: true } : {}),
+      ...(tokenProbe.role ? { role: tokenProbe.role } : {}),
+      ...(tokenProbe.error ? { error: tokenProbe.error } : {}),
+    };
   }
-  if (typeof round.liveTheme !== "boolean") {
-    // No probe this round (skipped, or no binding): the theme is the one an earlier round measured.
-    const known = [...job.rounds].reverse().find((r) => typeof r.liveTheme === "boolean");
-    if (known) Object.assign(round, { themeRole: known.themeRole, liveTheme: known.liveTheme, roleFromRound: known.n });
+  if (typeof roundLiveTheme === "boolean") {
+    round.themeRole = roundThemeRole;
+    round.liveTheme = roundLiveTheme;
+    if (knownTheme) round.roleFromRound = knownTheme.n;
   }
   if (themeCwd) round.cwd = fwd(themeCwd);
-  round.loginBlock = Boolean(login); // flag only: the block text lives in the prompt file, never in job.json
+  round.loginBlock = roundLoginBlock; // flag only: the block text lives in the prompt file, never in job.json
   if (login) round.login = login;
-  if (skipProbe) round.skipTokenProbe = { reason: skipReason, ...(priorFatal ? { afterFatalProbe: true } : {}) };
+  if (roundSkipTokenProbe) round.skipTokenProbe = roundSkipTokenProbe;
   if (forceLoad) round.forceLoad = { reason: forceLoadReason };
   if (capacityOverride) round.allowBusyHost = capacityOverride;
   const replaced = liveWorkers(job, runsDir, inUseElsewhere(readLeaderJobs(job.leader?.terminal), job)).filter((w) => w.terminal !== worker);
@@ -3168,11 +3224,20 @@ export function inspectAgyReport(job, round, now = Date.now()) {
 export function ensureAgyProgressBlock(promptText, progressLogPath, vars = {}) {
   if (typeof promptText !== "string" || !progressLogPath) return promptText;
   if (promptText.includes(progressLogPath) || /\.progress\.log\b/.test(promptText)) return promptText;
-  const block = render(readTemplate("agy-progress.md"), {
+  const jobDir = vars.JOB_DIR ?? path.dirname(progressLogPath).replace(/\\/g, "/");
+  const reportPath = vars.REPORT_PATH ?? "<report-path>";
+  const escPs = (s) => String(s).replace(/'/g, "''");
+  const tpl = keepBlocks(
+    `${readTemplate("agy-progress.md").trimEnd()}\n`,
+    new Set([vars.adhocShortcut === true ? "adhoc_shortcut" : "standard_done"]),
+  );
+  const block = render(tpl, {
     PROGRESS_LOG_PATH: progressLogPath,
-    JOB_DIR: vars.JOB_DIR ?? path.dirname(progressLogPath).replace(/\\/g, "/"),
+    JOB_DIR: jobDir,
+    JOB_DIR_PS: escPs(jobDir),
     ROUND: vars.ROUND ?? "1",
-    REPORT_PATH: vars.REPORT_PATH ?? "<report-path>",
+    REPORT_PATH: reportPath,
+    REPORT_PATH_PS: escPs(reportPath),
   }).trim();
   const taskIdx = promptText.indexOf("\n# Việc");
   if (taskIdx >= 0) {
@@ -5897,24 +5962,47 @@ function cmdWorker(flags) {
   const reportArg = req(flags, "report");
   const inboxFile = one(flags, "inbox-file") || null;
   const leader = one(flags, "leader") || job.leader?.terminal || null;
-  const res = emitWorkerDone({
-    jobDir: dir,
-    job,
-    round,
-    outcome,
-    reportPath: reportArg,
-    inboxFile,
-    leader,
-    lintReportFn: (filePath, { kind, job: j, jobDir: jDir }) => {
-      const text = fs.readFileSync(filePath, "utf8");
-      const v = validateReportText(text, j, round.n, roundReportCtx(j, round, kind, jDir));
-      if (path.relative(round.reportPath, filePath) !== "") v.errors.push("use the reportPath recorded for this round");
-      if (fs.statSync(filePath).mtimeMs < round.dispatchedAt) v.errors.push("report predates this dispatch");
-      const required = v.status === "DONE" ? "succeeded" : v.status === "FAILED" ? "failed" : null;
-      if (required && outcome.trim().toLowerCase() !== required) v.errors.push(`STATUS: ${v.status} requires --outcome ${required}`);
-      return { ok: v.errors.length === 0, status: v.status, errors: v.errors, warnings: v.warnings };
-    },
-  });
+  const inlineFlagsUsed = ["no-files", "summary", "evidence", "not-checked"].some((k) => flags.has(k));
+  const lintReportFn = (filePath, { kind, job: j, jobDir: jDir, isTemp = false }) => {
+    const text = fs.readFileSync(filePath, "utf8");
+    const v = validateReportText(text, j, round.n, roundReportCtx(j, round, kind, jDir));
+    if (!isTemp && path.relative(round.reportPath, filePath) !== "") v.errors.push("use the reportPath recorded for this round");
+    if (fs.statSync(filePath).mtimeMs < round.dispatchedAt) v.errors.push("report predates this dispatch");
+    const required = v.status === "DONE" ? "succeeded" : v.status === "FAILED" ? "failed" : null;
+    if (required && outcome.trim().toLowerCase() !== required) v.errors.push(`STATUS: ${v.status} requires --outcome ${required}`);
+    return { ok: v.errors.length === 0, status: v.status, errors: v.errors, warnings: v.warnings };
+  };
+  let res;
+  if (inlineFlagsUsed) {
+    req(flags, "round");
+    res = emitInlineWorkerDone({
+      jobDir: dir,
+      job,
+      round,
+      outcome,
+      reportPath: reportArg,
+      inline: {
+        noFiles: one(flags, "no-files") === true,
+        summary: many(flags, "summary"),
+        evidence: many(flags, "evidence"),
+        notChecked: many(flags, "not-checked"),
+      },
+      inboxFile,
+      leader,
+      lintReportFn,
+    });
+  } else {
+    res = emitWorkerDone({
+      jobDir: dir,
+      job,
+      round,
+      outcome,
+      reportPath: reportArg,
+      inboxFile,
+      leader,
+      lintReportFn,
+    });
+  }
   if (!res.ok) {
     throw new CliError(EXIT[res.code] ?? EXIT.CHECK_FAILED, res.message, {
       ...(res.errors ? { errors: res.errors } : {}),
@@ -6115,7 +6203,7 @@ async function cmdSend(flags) {
     }
     worker = prev;
   }
-  fs.writeFileSync(promptPath, `Job {{JOB}}, vòng {{ROUND}} (followup). Yêu cầu tiếp theo từ Leader:\n\n${text}\n\nGhi report (leader-report/1) vào {{REPORT_PATH}}. Thư mục job: {{JOB_DIR}}.\n`);
+  fs.writeFileSync(promptPath, `Job {{JOB}}, vòng {{ROUND}} (followup). Yêu cầu tiếp theo từ Leader:\n\n${text}\n\nGhi report vào {{REPORT_PATH}}. Thư mục job: {{JOB_DIR}}.\n`);
   const f = new Map(flags);
   for (const k of ["text", "id", "choice", "dry-run"]) f.delete(k);
   f.set("kind", ["followup"]);
@@ -6188,7 +6276,7 @@ const COMMAND_FORMS = {
   queue: "queue [list|cancel <ticketId>|drain] [--leader TERMINAL] [--ticket ID] [--reason \"<why>\"] [--all]",
   health: "health [--leader TERMINAL] [--worker-kind agy|omp] [--text] [--strict]",
   dispatch: "dispatch --job DIR --worker TERMINAL [--cli agy|omp] [--tier mechanical|standard|deep] [--model ID] [--effort LEVEL] [--brief fast|standard|deep|none] [--reason \"<why>\"] [--kind work|followup|close|review] [--prompt FILE] [--resume] [--cwd DIR] [--worktree auto [--worktree-base REF] [--worktree-branch NAME]] [--queue|--no-queue] [--allow-busy-host --reason \"<why>\"] [--files \"p1,p2\"] [--snapshot-max-mb N] [--no-snapshot --reason \"<why>\"] [--skip-token-probe] [--ignore-deps --reason TEXT] [--allow-ide-suffix-model]   # assess --job DIR prints the recommended choice",
-  worker: 'worker note --job DIR --round N --text "<note <=500 chars>" | worker done --job DIR --round N --outcome succeeded|failed --report FILE',
+  worker: 'worker note --job DIR --round N --text "<note <=500 chars>" | worker done --job DIR --round N --outcome succeeded|failed --report FILE [--no-files --summary "<text>" --evidence "<text>"... --not-checked "<text>"...]',
   read: "read --job DIR [--round N] [--limit 40]",
   "validate-report": "validate-report --job DIR [--round N]",
   "fill-task": "fill-task --job DIR --task-file FILE [--customer-file FILE] [--label TEXT]",

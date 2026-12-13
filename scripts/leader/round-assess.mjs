@@ -101,8 +101,11 @@ export function parseAgyUsage(text) {
     const window = /weekly/i.test(cols[1]) ? "weekly" : /five hour/i.test(cols[1]) ? "fiveHour" : null;
     if (!family || !window) continue;
     const pct = /^(\d+(?:\.\d+)?)%$/.exec(cols[2]);
+    const disabled = /^disabled$/i.test(cols[2]);
+    const num = pct ? Number(pct[1]) : null;
+    if (!disabled && (num === null || !Number.isFinite(num) || num < 0 || num > 100)) continue;
     out[family] ??= { weekly: null, fiveHour: null, weeklyResetAt: null, fiveHourResetAt: null };
-    out[family][window] = pct ? Number(pct[1]) : null;
+    out[family][window] = disabled ? null : num;
     out[family][`${window}ResetAt`] = cols[3] || null;
   }
   return Object.keys(out).length ? out : null;
@@ -119,6 +122,8 @@ export function readAgyQuota({ run = spawnSync, bin = "agy" } = {}) {
     if (r.error) return { ok: false, error: r.error.message };
     const quota = parseAgyUsage(r.stdout);
     if (!quota) return { ok: false, error: `agy usage printed nothing parseable (exit ${r.status ?? "?"})` };
+    if (r.signal) return { ok: false, error: `agy usage terminated by signal ${r.signal}` };
+    if (r.status !== 0) return { ok: false, error: `agy usage exited with status ${r.status ?? "?"}` };
     return { ok: true, quota };
   } catch (e) {
     return { ok: false, error: e?.message ?? String(e) };

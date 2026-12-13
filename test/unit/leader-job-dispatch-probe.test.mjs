@@ -468,4 +468,28 @@ describe("ad-hoc job with --cwd: the same token probe and LOGIN block as a feedb
     const status = cli(w, ["status", "--job", a.dir]);
     assert.equal(status.lines[0].loginRounds[0].orgId, "9");
   });
+
+  test("org-only binding (no numeric theme_id) runs real probe exit 2 with structured noThemeId:true, preserves warning, and attaches no LOGIN block", () => {
+    const w = world();
+    const a = adhocJob(w, "orgonly");
+    const folder = path.join(w.root, `orgonly-${++n}`);
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, ".haravan-cli_local.json"), JSON.stringify({ org_id: "9" }));
+    const r = dispatchAdhoc(w, a, ["--cwd", folder], { HRV_CLI_HELPER: path.join(w.root, "absent-helper.mjs") });
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stderr, /warning: hrv token probe in .*binding has no numeric theme_id/);
+    assert.deepEqual(r.last.tokenProbe, {
+      ok: false,
+      fatal: false,
+      themeId: null,
+      orgId: "9",
+      noThemeId: true,
+      error: "binding has no numeric theme_id",
+    });
+    assert.equal(r.last.login, undefined);
+    const round = a.job().rounds[0];
+    assert.deepEqual(round.tokenProbe, r.last.tokenProbe);
+    assert.equal(round.loginBlock, false);
+    assert.ok(!fs.readFileSync(round.promptPath, "utf8").includes("# LOGIN"));
+  });
 });

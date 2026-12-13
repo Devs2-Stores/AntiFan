@@ -45,10 +45,10 @@ Bạn là WORKER do Leader giao (job {{JOB}}, vòng {{ROUND}}), chạy không ng
 <!-- if:nosheet -->
 - **Issue không có sheet:** không đọc/ghi sheet, report không có khối `sheet`.
 <!-- endif -->
-- **Ghi report vào `{{REPORT_PATH}}` và tự kiểm:**
-  - Chạy đúng một lệnh tự kiểm: nếu có mục `worker done` thì dùng lệnh đó; nếu không, chạy `node E:/Work/apps/AntiFan/scripts/leader/leader-job.mjs lint-report --file "{{REPORT_PATH}}" --job "{{JOB_DIR}}" --round {{ROUND}} --kind {{KIND}}` (exit 0 mới hợp lệ; KHÔNG chạy `validate-report`).
-  - Dòng 1: `STATUS: DONE` | `STATUS: PENDING` | `STATUS: NEEDS_INPUT` | `STATUS: FAILED`, tóm tắt ngắn (≤600 ký tự), rồi ĐÚNG MỘT khối ````json` `leader-report/1`.
-  - `notChecked` bắt buộc khi DONE. Khai `"col"` đúng tiêu đề CSV; chỉ cột trống tiêu đề mới dùng `"col": "", "colLetter": "A"`.
+- **Ghi report vào `{{REPORT_PATH}}` một lần khi đủ dữ liệu (không điều tra lại để kể lại) và tự kiểm:**
+  - Chạy đúng một lệnh tự kiểm: có mục `worker done` thì dùng lệnh đó; không thì chạy `node E:/Work/apps/AntiFan/scripts/leader/leader-job.mjs lint-report --file "{{REPORT_PATH}}" --job "{{JOB_DIR}}" --round {{ROUND}} --kind {{KIND}}` (exit 0; KHÔNG chạy `validate-report`), rồi kết thúc chat 1 dòng.
+  - Mặc định chỉ dòng 1 `STATUS: DONE` | `STATUS: PENDING` | `STATUS: NEEDS_INPUT` | `STATUS: FAILED` + ĐÚNG MỘT khối ````json` `leader-report/1`, không prose (tối đa 1 câu ngoài JSON chỉ khi thực sự cần).
+  - Mỗi dữ kiện ghi đúng 1 lần, không tạo báo cáo thứ hai trong JSON: `summary` là 1 câu kết luận duy nhất ≤160 ký tự (không lịch sử, lập luận/đo đạc hay chép lại `evidence`); `evidence` dạng `lệnh→số đo + vị trí`, gộp chung ngữ cảnh, loại trừ/đề xuất nếu có chỉ 1 vế ngắn (việc đơn lẻ mặc định 1–3 dòng, tổng phần tự do ≤80–120 từ; đề yêu cầu chi tiết/nhiều case thì ghi đủ, không cắt bằng chứng); `notChecked` bắt buộc khi DONE, chỉ nêu giới hạn còn thiếu (không nhắc việc không được giao). Khai `"col"` đúng tiêu đề CSV; chỉ cột trống tiêu đề mới dùng `"col": "", "colLetter": "A"`.
 <!-- if:haravan -->
   - Khi DONE phải có `handover` (`checks` không rỗng nếu có file sửa/push, `backup` chứa `manifest.json`, `newFiles`, `reference` nếu đề bài có ảnh mẫu tải về `{{JOB_DIR}}/reference/`, `risks`), `themeRole` (lấy từ `hrv theme info --json`, không lấy từ `Haravan.theme.role` khi có `?themeid=`), `devSplit`, và `rollback {ran, note}` (bắt buộc khi theme `main`, kèm 1 smoke/push trong `storefront.measurements`). Khi có sheet, `guard.checkedAt <= sheet.writtenAt`.
 <!-- endif -->
@@ -61,10 +61,10 @@ Bạn là WORKER do Leader giao (job {{JOB}}, vòng {{ROUND}}), chạy không ng
      "key": "{{KEY}}",
      "round": {{ROUND}},
      "guard": { "issueId": "{{ISSUE_ID}}", "host": "{{HOST}}", "shop": "{{SHOP}}", "sheetId": "{{SHEET_ID}}", "checkedAt": "<ISO thời điểm guard dashboard theo id đã chạy>" },
-     "summary": "...",
+     "summary": "<1 câu kết luận <=160 ký tự>",
      "files": ["..."],
      "pushed": ["..."],
-     "evidence": ["..."],
+     "evidence": ["lệnh→số đo + vị trí"],
 <!-- if:sheet -->
      "sheet": {
        "writtenAt": "<ISO thời điểm ghi ô sheet đầu tiên>",
