@@ -69,6 +69,18 @@ describe('checklist autotick', () => {
     assert.strictEqual(rulesMissing['qag-29'], undefined);
   });
 
+  it('does not clear mobile label contact, misattribute a desktop gap, or sign off on a partial scan', () => {
+    const grade = (width: number, truncated = false) => byId(deriveChecklistTicks({
+      qa: { measuredRules: ['font-below-min', 'control-height-band'], findings: { visualQuality: {
+        measured: true, mobile: true, stats: { truncated },
+        findings: [{ ruleId: 'control-label-gap', measured: { viewportWidths: [width] } }],
+      } } },
+    }))['qag-29'];
+    assert.strictEqual(grade(320)?.done, false);
+    assert.strictEqual(grade(768)?.done, true);
+    assert.strictEqual(grade(1440, true), undefined);
+  });
+
   it('maps page_structure roles to the home items and qag-20 to the critical findings', () => {
     const present = byId(deriveChecklistTicks({
       probes: { page_structure: probe({ count: 6, order: ['hero', 'category-rail', 'product-rail', 'banner', 'footer'], heightShare: [], duplicateRoles: [] }) },

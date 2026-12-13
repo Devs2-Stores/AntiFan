@@ -130,6 +130,7 @@ export interface StateMatrixTriggerResult {
   open?: StateMatrixOpenMeasurement;
   closes: StateMatrixCloseAttempt[];
   visualQuality?: VisualQualityFinding[];
+  visualQualityError?: string;
   /** Crop, distortion and low-resolution findings for the images inside the open panel. */
   imageFrame?: ImageFrameFinding[];
   /** Set when this verdict was reused from an identical overlay measured on another run. */
@@ -1471,8 +1472,9 @@ export async function runStateMatrix(deps: StateMatrixDeps, options: StateMatrix
         try {
           const vq = VisualQualityScanner.normalize(await deps.evalJs(VisualQualityScanner.getBrowserScanScript({ scopeSelector: smPanelSelector(t.index), skipFloating: true, thresholds: DEFAULT_QA_THRESHOLDS })));
           if (vq.measured) result.visualQuality = vq.findings.filter((f) => f.ruleId !== 'floating-widget-overlap' && f.ruleId !== 'invisible-click-blocker');
-        } catch {
-          // Visual grading is advisory; a failed scan never masks lifecycle evidence.
+          if (!vq.measured || vq.stats.truncated) result.visualQualityError = vq.error || 'incomplete visual scan';
+        } catch (error) {
+          result.visualQualityError = error instanceof Error ? error.message : String(error);
         }
         try {
           // A panel's product grid (search results, quick view, cart upsell) is hidden from the page
@@ -1594,9 +1596,10 @@ export async function runStateMatrix(deps: StateMatrixDeps, options: StateMatrix
         }
       }
       const failures = result.failures;
-      result.status = failures.some((f) => f.severity === 'critical') ? 'FAIL' : failures.length ? 'WARN' : 'PASS';
+      result.status = failures.some((f) => f.severity === 'critical') ? 'FAIL'
+        : failures.length || result.visualQualityError || result.visualQuality?.length ? 'WARN' : 'PASS';
       finalizeTiming();
-      if (cacheKey && cache && !failures.some((f) => UNCACHEABLE_CODES.has(f.code))) {
+      if (cacheKey && cache && !result.visualQualityError && !failures.some((f) => UNCACHEABLE_CODES.has(f.code))) {
         cache.set(cacheKey, result, path);
         cacheStats.stored += 1;
       }

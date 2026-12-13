@@ -38,6 +38,159 @@ const paintedImage = (img) => page(`<main><h1>Bộ sưu tập</h1>${img}</main>$
 
 module.exports = [
   {
+    id: 'rule-rhythm-stacked-header-and-link',
+    html: page(`<main><header><h2>Cấu hình</h2><a href="#plans">So sánh các gói</a></header>
+      <div aria-hidden="true"></div><section id="plans"><h3><a href="#">Hộ gia đình</a></h3><span>3–10 kWp</span></section></main>`,
+      `header{border-bottom:1px solid #ccc;padding-bottom:24px}header a{display:flex}
+       main>div{height:1px;background:#999;margin:48px 0}a{position:relative;text-decoration:none}
+       a:after{content:"";position:absolute;bottom:0;left:0;width:100%;height:1px;background:currentColor}
+       section{display:flex;justify-content:space-between;border-bottom:2px solid;padding-bottom:10px}h3{margin:0}h3 a{display:inline-flex}`),
+    expect: { rules: ['link-underline-overrun', 'redundant-divider', 'heading-double-rule'] },
+  },
+  {
+    id: 'rule-rhythm-scroll-reveal',
+    html: page(`<header>Dịch vụ</header><div aria-hidden="true"></div>
+      <script>const line=document.querySelector('div');
+        new IntersectionObserver(([v])=>{if(v.isIntersecting) line.style.transform='scaleX(1)'}).observe(line)</script>`,
+      `body{min-height:700vh}header{padding-top:130vh;border-bottom:1px solid}
+       div{height:1px;background:#555;margin-top:48px;transform:scaleX(0);transition:transform .12s}`),
+    expect: { rules: ['redundant-divider'] },
+  },
+  {
+    id: 'rule-rhythm-view-timeline',
+    html: page(`<header>Dịch vụ</header><div aria-hidden="true"></div>`,
+      `body{min-height:400vh}header{padding-top:86vh;border-bottom:1px solid}
+       @keyframes reveal{from{transform:scaleX(0)}to{transform:scaleX(1)}}
+       div{height:1px;background:#555;margin-top:32px;transform-origin:left;animation:reveal linear both;
+           animation-timeline:view();animation-range:entry 0% cover 48%}`),
+    expect: { rules: ['redundant-divider'] },
+  },
+  {
+    id: 'rule-rhythm-never-painted-or-hover-only',
+    html: page(`<header>Liên hệ</header><div aria-hidden="true"></div>`,
+      `body{min-height:450vh}header{padding-top:130vh;border-bottom:1px solid}
+       div{height:1px;background:#555;margin-top:48px;transform:scaleX(0)}header:hover+div{transform:scaleX(1)}`),
+    expect: { absent: ['redundant-divider'] },
+  },
+  {
+    id: 'rule-rhythm-skip-end-does-not-scroll-to-trigger-effects',
+    html: page(`<header>Giá</header><div aria-hidden="true"></div>
+      <script>addEventListener('scroll',()=>document.querySelector('div').style.transform='none')</script>`,
+      `header{margin-top:140vh;border-bottom:1px solid}div{height:1px;background:#555;transform:scaleX(0)}`),
+    scanOptions: { skipPageEnd: true },
+    expect: { absent: ['redundant-divider'] },
+  },
+  {
+    id: 'rule-rhythm-adjacent-bordered-sections',
+    html: page('<section>Tổng quan</section><section>Bảng dịch vụ</section>',
+      'section:first-child{border-bottom:1px solid #666}section+section{margin-top:24px;border-top:1px solid #666}'),
+    expect: { rules: ['redundant-divider'] },
+  },
+  {
+    id: 'rule-rhythm-mobile-only-stretched-anchor',
+    html: page('<a href="#">Chi tiết</a>', 'a{display:inline-block;text-decoration:none;border-bottom:1px solid}@media(max-width:500px){a{display:block}}'),
+    expect: { rules: ['link-underline-overrun'], viewports: ['mobile'], absentBy: { desktop: ['link-underline-overrun'] } },
+  },
+  {
+    id: 'rule-rhythm-legitimate-separators',
+    html: page(`<main><header><a href="#">Chi tiết</a></header>Khoảng giữa<hr>
+      <div class="card">Cơ bản</div><div class="card">Nâng cao</div>
+      <nav><a href="#">Hồ sơ</a></nav><article><h3><a href="#">Giá</a></h3><p>Giá đã gồm thuế</p></article>
+      <table><tr><td>Sản phẩm</td></tr><tr><td>Giá</td></tr></table>
+      <a class="hidden-line" href="#">Hỗ trợ</a><div role="progressbar"></div></main>`,
+      `header,nav a,article,td{border-bottom:1px solid}nav a,.hidden-line{display:block}
+       .card{border:1px solid;margin-block:12px}a{position:relative}header a{display:inline-block}
+       .hidden-line:after{content:"";position:absolute;bottom:0;height:1px;width:100%;background:#111;transform:scaleX(0)}
+       [role=progressbar]{height:2px;background:#555}`),
+    expect: { absent: ['link-underline-overrun', 'redundant-divider', 'heading-double-rule'] },
+  },
+  {
+    id: 'rule-rhythm-hidden-strokes-and-wide-spacing',
+    html: page(`<section>Chọn gói</section><div class="clear"></div>
+      <h2><a href="#">Dịch vụ</a></h2><hr><a href="#">Tất cả</a>`,
+      `section{border-bottom:1px solid}div{height:1px;background:transparent;margin-top:12px}
+       h2{border-bottom:2px solid transparent}hr{margin-block:100px}a{display:block;position:relative;text-decoration:none}
+       a::after{content:"";height:1px;width:100%;background:#333;position:absolute;bottom:0;opacity:0}`),
+    expect: { absent: ['link-underline-overrun', 'redundant-divider', 'heading-double-rule'] },
+  },
+  {
+    id: 'label-geometry-switch-pressed-left',
+    html: page('<div><button aria-pressed="true">Hàng ghép LTL</button><button aria-pressed="false">Nguyên xe FTL</button></div>',
+      'div{display:flex}button{border:0;padding:0;min-height:36px;background:none}button[aria-pressed=true]{background:#0b253a;color:white}'),
+    expect: { rules: ['control-label-inset', 'control-label-gap'], absent: ['tap-target-tiny','control-label-clipped'] },
+  },
+  {
+    id: 'label-geometry-nested-reversed-panel',
+    html: page('<div id="panel" dir="rtl"><button role="tab">Chuyến lẻ</button><button role="tab" aria-selected="true"><span>Nguyên xe</span> FTL</button></div>',
+      'div{display:flex}button{border:0;padding:0;height:38px;background:none}button[aria-selected]{background:#0b253a;color:white}'),
+    scanOptions: { scopeSelector: '#panel', skipFloating: true },
+    expect: { rules: ['control-label-inset', 'control-label-gap'] },
+  },
+  {
+    id: 'label-geometry-filled-chip-no-gap-error',
+    html: page('<nav><button>Tất cả tuyến</button><button>Bắc – Nam</button></nav>',
+      'nav{display:flex;gap:8px}button{padding:0;border:0;background:none;min-height:38px}button:first-child{background:#a32010;color:#fff}'),
+    expect: { rules: ['control-label-inset'], absent: ['control-label-gap'] },
+  },
+  {
+    id: 'label-geometry-responsive-tabs',
+    html: page('<nav><button>Tra cước FTL / LTL</button><button>Tra mã vận đơn</button></nav>',
+      'nav{display:flex}button{height:40px;padding:0;border:0;background:transparent}@media(max-width:767px){button{flex:1}}'),
+    expect: { rules: ['control-label-gap'], viewports: ['desktop'], absentBy: { mobile: ['control-label-gap'] }, absent: ['control-label-inset'] },
+  },
+  {
+    id: 'label-geometry-cut-off-cta',
+    html: page('<button><span>Nhận bảng cước hợp đồng</span></button>',
+      'button{display:flex;align-items:center;width:90px;height:40px}span{overflow:hidden;white-space:nowrap}'),
+    expect: { rules: ['control-label-clipped'] },
+  },
+  {
+    id: 'label-geometry-controls-not-defects',
+    html: page(`<nav><button>Tra cước<span hidden>Không hiển thị</span></button><button>Tra mã</button></nav>
+      <div><button>Tất cả tuyến</button><button>Bắc – Nam</button></div>
+      <button hidden>Không nhìn thấy</button><button aria-label="Mở">+</button>
+      <a href="#x">Chính sách</a> và <a href="#y">điều khoản</a>`,
+    'nav,div{display:flex}button{padding:0;height:40px;min-width:36px;border:0;background:none}nav button{flex:1;background:#123;color:white}div{gap:8px}'),
+    expect: { absent: ['control-label-inset', 'control-label-gap', 'control-label-clipped'] },
+  },
+  {
+    id: 'label-geometry-threshold-hit-area',
+    html: page('<button aria-label="Lọc" style="width:32px;height:32px"></button>'),
+    thresholds: { minTapHitPx: 40 },
+    expect: { rules: ['tap-target-tiny'], viewports: ['mobile'], absentBy: { desktop: ['tap-target-tiny'] } },
+  },
+  {
+    id: 'label-geometry-floating-only-whitespace',
+    html: page('<ul><li><p>Giấy phép</p></li></ul><button aria-label="Gọi"></button>',
+      'ul,li,p{margin:0;padding:0}button{position:fixed;top:0;right:0;width:42px;height:42px;background:#111}'),
+    expect: { absent: ['floating-widget-overlap','invisible-click-blocker'] },
+  },
+  {
+    id: 'label-geometry-floating-real-line',
+    html: page('<p>Giấy phép và triển khai</p><button aria-label="Gọi"></button>',
+      'p{margin:0}button{position:fixed;top:0;left:0;width:42px;height:42px;background:#111}'),
+    expect: { rules: ['floating-widget-overlap'] },
+  },
+  {
+    id: 'label-geometry-hidden-content',
+    html: page('<header hidden>Khuyến mãi 1900 0000</header><a href="#main" style="position:absolute;top:-64px">Đến nội dung</a><p>Thật<span hidden>1900 0000</span></p>',
+      'header,a{font:16px monospace}'),
+    expect: { absent: ['mono-vi-label','placeholder-demo-data'] },
+  },
+  {
+    id: 'label-geometry-stale-next-event',
+    html: page('<article><div><span>Khai giảng kế tiếp</span></div><h3>Thiết kế</h3><p>Khai giảng <strong>15/06/2020</strong></p></article>'),
+    expect: { rules: ['stale-upcoming-date'] },
+  },
+  {
+    id: 'label-geometry-historical-and-ambiguous-dates',
+    html: page(`<article><span hidden>Khai giảng kế tiếp</span>15/06/2020</article>
+      <article>Khai giảng kế tiếp: <b>31/02/2020</b></article>
+      <article>Ngày đăng: 15/06/2020</article><article>Sự kiện sắp tới <span>15/06/2099</span></article>
+      <article>Khai giảng kế tiếp: <s>15/06/2020</s> 30/06/2099</article>`),
+    expect: { absent: ['stale-upcoming-date'] },
+  },
+  {
     id: 'contrast-low-gray-text',
     html: page('<main style="padding:24px"><p style="color:#b5b5b5">Phí vận chuyển và thuế được xác nhận tại bước thanh toán.</p></main>'),
     expect: { rules: ['contrast-low'] },

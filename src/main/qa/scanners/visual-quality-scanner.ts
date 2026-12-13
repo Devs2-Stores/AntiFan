@@ -9,8 +9,13 @@
  *  - contrast-low-hover:      the same grade in the :hover state, from the colour / background the
  *                             stylesheets declare under :hover (no real pointer is moved).
  *  - tap-target-tiny:         on mobile widths (<= 767px), controls whose hit area (pseudo-element
- *                             included) is under 24x24 CSS px (WCAG 2.2 SC 2.5.8). Inline links
- *                             inside running text are exempt, as WCAG exempts them.
+ *                             included) is under the QA minimum (24px by default). Inline
+ *                             links inside running text are exempt.
+ *  - control-label-inset/gap/clipped: rendered label fragments vs painted edges, same-row
+ *                             neighbours and actual clipping ancestors. Not a WCAG padding rule.
+ *  - stale-upcoming-date:     a single unambiguous past date advertised as an upcoming event.
+ *  - redundant-divider, link-underline-overrun, heading-double-rule: competing horizontal
+ *                             cues at a single boundary. Design review, not a conformance test.
  *  - floating-widget-overlap: small fixed-position widgets (chat bubbles, bells, back-to-top)
  *                             that paint over in-flow text or controls at the top of the page or
  *                             at the end of the page, the two rest positions a visitor lands on.
@@ -46,6 +51,13 @@ export const VISUAL_QUALITY_RULE_IDS = [
   'contrast-low',
   'contrast-low-hover',
   'tap-target-tiny',
+  'control-label-inset',
+  'control-label-gap',
+  'control-label-clipped',
+  'stale-upcoming-date',
+  'redundant-divider',
+  'link-underline-overrun',
+  'heading-double-rule',
   'floating-widget-overlap',
   'invisible-click-blocker',
   'font-below-min',
@@ -108,6 +120,9 @@ export interface VisualQualityStats {
   textElementsChecked: number;
   contrastIndeterminate: number;
   controlsChecked: number;
+  labelsChecked?: number;
+  labelPairsChecked?: number;
+  dividerPairsChecked?: number;
   floatingWidgets: number;
   scrollPositions: number;
   durationMs: number;
@@ -136,6 +151,8 @@ export interface VisualQualityScanResult {
   measured: boolean;
   /** Set when the touch-width rules were read from a responsive-sweep width because the tab itself is wider than 767px. */
   mobileSweepWidth?: number;
+  /** Actual widths graded in the responsive pass, not inferred from the requested breakpoints. */
+  sweepWidths?: number[];
   viewport: { width: number; height: number };
   mobile: boolean;
   findings: VisualQualityFinding[];
@@ -185,6 +202,13 @@ export const VISUAL_QUALITY_LIMITS = Object.freeze({
   minContrastNormal: 4.5,
   minContrastLarge: 3,
   tapMinimumPx: 24,
+  labelInsetPx: 4,
+  labelGapPx: 4,
+  labelClipTolerancePx: 1,
+  maxLabelChars: 96,
+  maxDividerGapPx: 64,
+  maxHeadingRuleGapPx: 16,
+  minUnderlineRatio: 2,
   mobileMaxWidth: 767,
   floatingMaxViewportShare: 0.15,
   floatingMaxWidthShare: 0.7,
@@ -259,7 +283,7 @@ export class VisualQualityScanner {
   const findings = [];
   const counts = {};
   const truncatedReasons = [];
-  const stats = { textElementsChecked: 0, contrastIndeterminate: 0, controlsChecked: 0, floatingWidgets: 0, scrollPositions: 0 };
+  const stats = { textElementsChecked: 0, contrastIndeterminate: 0, controlsChecked: 0, labelsChecked: 0, labelPairsChecked: 0, dividerPairsChecked: 0, floatingWidgets: 0, scrollPositions: 0 };
   const TH = OPTS.thresholds;
   const measuredRules = ['contrast-low'];
   function markMeasured(id) { if (!measuredRules.includes(id)) measuredRules.push(id); }
@@ -623,6 +647,7 @@ export class VisualQualityScanner {
 
   // ---- contrast ----
   const seenText = new Set();
+  let textCandidates = 0;
   const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT, {
     acceptNode: (n) => (n.nodeValue && n.nodeValue.trim().length > 0 ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT),
   });
@@ -630,8 +655,7 @@ export class VisualQualityScanner {
   while ((textNode = walker.nextNode())) {
     const el = textNode.parentElement;
     if (!el || seenText.has(el)) continue;
-    seenText.add(el);
-    if (seenText.size > L.maxTextElements) { truncatedReasons.push('contrast scan capped at ' + L.maxTextElements + ' text elements'); break; }
+    if (++textCandidates > L.maxTextElements) { truncatedReasons.push('contrast scan capped at ' + L.maxTextElements + ' text elements'); break; }
     const tag = el.tagName;
     if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE' || tag === 'OPTION') continue;
     if (isPreviewChrome(el) || hiddenFromAt(el)) continue;
@@ -640,6 +664,7 @@ export class VisualQualityScanner {
     if (!rendered(el, r) || visuallyHidden(el, r) || offCanvas(r)) continue;
     const op = ancestorOpacity(el);
     if (op < 0.05) continue;
+    seenText.add(el);
     stats.textElementsChecked++;
     const cs = csOf(el);
     if (TH) {
@@ -1157,19 +1182,222 @@ export class VisualQualityScanner {
     return out;
   }
   const CONTROL = 'a[href], button, input:not([type="hidden"]), select, textarea, summary, [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="switch"], [role="tab"], [role="menuitem"]';
+  // Range fragments measure the laid-out text, not the CSS padding or the span's box.
+  // Trim collapsible whitespace and exclude non-painted descendants, including accessible names.
+  const fragmentRange = document.createRange();
+  function textRects(node) {
+    const value = node.nodeValue;
+    const start = value.search(/\\S/);
+    if (start < 0) return [];
+    fragmentRange.setStart(node, start);
+    fragmentRange.setEnd(node, value.trimEnd().length);
+    return fragmentRange.getClientRects();
+  }
+  function labelGeometry(el, box, cs) {
+    if (!el.matches('button, [role="button"], [role="tab"], [role="radio"], [role="switch"], a[href], label')) return null;
+    if (cs.writingMode !== 'horizontal-tb' || cs.display === 'inline' || box.height > 110) return null;
+    const raw = (el.textContent || '').trim();
+    if (raw.length < 2 || raw.length > L.maxLabelChars || el.querySelector('picture,video,canvas,h1,h2,h3,h4')) return null;
+    const fragments = [];
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let node;
+    let label = '';
+    let clipPx = 0;
+    while ((node = walker.nextNode())) {
+      const owner = node.parentElement;
+      if (!node.nodeValue.trim() || owner.closest('svg,script,style,[inert],[aria-hidden="true"]')) continue;
+      if (owner !== el && (!rendered(owner, owner.getBoundingClientRect()) || visuallyHidden(owner, owner.getBoundingClientRect()))) continue;
+      const ink = parseColor(csOf(owner).webkitTextFillColor || csOf(owner).color);
+      if (ink && ink.a < 0.05) continue;
+      for (const q of textRects(node)) {
+        if (q.width <= 0 || q.height <= 0) continue;
+        fragments.push(q);
+        for (let p = owner; p; p = p.parentElement) {
+          const style = csOf(p);
+          const clipX = style.overflowX === 'hidden' || style.overflowX === 'clip';
+          const clipY = style.overflowY === 'hidden' || style.overflowY === 'clip';
+          if ((clipX || clipY) && style.display !== 'inline') {
+            const b = p === el ? box : p.getBoundingClientRect();
+            if (clipX) clipPx = Math.max(clipPx, b.left - q.left, q.right - b.right);
+            if (clipY) clipPx = Math.max(clipPx, b.top - q.top, q.bottom - b.bottom);
+          }
+          if (p === el) break;
+        }
+      }
+      label += node.nodeValue;
+    }
+    label = label.trim().replace(/\\s+/g, ' ');
+    if (!fragments.length || !/\\p{L}[\\p{L}\\p{N}]|\\p{N}{2}/u.test(label)) return null;
+    stats.labelsChecked++;
+    const sel = selectorOf(el);
+    const extent = unionRect(fragments);
+    const round = (n) => Math.round(n * 100) / 100;
+    if (clipPx > L.labelClipTolerancePx) {
+      push({ ruleId: 'control-label-clipped', severity: 'warning', selector: sel, rect: rectOf(box),
+        details: 'Label "' + label + '" in ' + sel + ' extends ' + round(clipPx) + 'px beyond its clipping box',
+        measured: { clippedPx: round(clipPx), label: label } }, 'clip-label|' + sel + '|' + label);
+      return null;
+    }
+    const left = round(extent.left - box.left);
+    const right = round(box.right - extent.right);
+    if (Math.min(left, right) < L.labelInsetPx) {
+      const bg = parseColor(cs.backgroundColor);
+      const behind = bg && bg.a > 0.05 ? backdropInfo(el.parentElement).color : null;
+      const fill = (bg && bg.a > 0.05 && (!behind || ratio(blend(bg, behind), behind) > 1.04)) || cs.backgroundImage !== 'none';
+      const border = (side) => parseFloat(cs['border' + side + 'Width']) > 0 && (parseColor(cs['border' + side + 'Color'])?.a || 0) > 0.05;
+      const inset = Math.min(fill || border('Left') ? left : Infinity, fill || border('Right') ? right : Infinity);
+      if (inset < L.labelInsetPx) {
+        push({ ruleId: 'control-label-inset', severity: 'warning', selector: sel, rect: rectOf(box),
+          details: 'Label "' + label + '" in ' + sel + ' has ' + left + 'px left / ' + right + 'px right clearance to its painted box',
+          measured: { leftPx: left, rightPx: right, minInsetPx: inset, minimumPx: L.labelInsetPx, label: label } },
+          'inset|' + sel + '|' + label + '|' + left + '|' + right);
+      }
+    }
+    if (extent.height > fragments[0].height * 1.5) return null;
+    return { extent, label, box, sel };
+  }
+  function checkLabelPair(a, b) {
+    const left = a.box.left <= b.box.left ? a : b;
+    const right = left === a ? b : a;
+    const x = left.extent;
+    const y = right.extent;
+    if (right.box.left < left.box.right - 1 || Math.min(x.bottom, y.bottom) - Math.max(x.top, y.top) < Math.min(x.height, y.height) / 2) return;
+    stats.labelPairsChecked++;
+    const gap = Math.round((y.left - x.right) * 100) / 100;
+    if (gap >= L.labelGapPx) return;
+    push({ ruleId: 'control-label-gap', severity: 'warning', selector: left.sel, rect: rectOf(unionRect([x, y])),
+      details: 'Adjacent labels "' + left.label + '" and "' + right.label + '" are ' + gap + 'px apart',
+      measured: { gapPx: gap, minimumPx: L.labelGapPx, peerSelector: right.sel, leftLabel: left.label, rightLabel: right.label } },
+      'gap|' + left.sel + '|' + right.sel + '|' + left.label + '|' + right.label + '|' + gap);
+  }
+  // Distinguish separators from a grid of data, focus/tabs, meters and the edges of cards.
+  // A decorative hairline is often aria-hidden: check paint, not the accessibility tree.
+  const ruleExclusions = 'nav, table, form, details, summary, [role="navigation"], [role="tablist"], [role="menu"], [role="progressbar"], [role="meter"], [role="grid"], [role="slider"]';
+  function ink(color) { return (parseColor(color)?.a || 0) >= 0.05; }
+  function edgeStroke(cs, side) {
+    const size = parseFloat(cs['border' + side + 'Width']);
+    return size > 0 && size <= 3 && cs['border' + side + 'Style'] === 'solid' && ink(cs['border' + side + 'Color']);
+  }
+  const pendingDividers = [];
+  function dividerEdge(el, side, probe = false) {
+    const cs = csOf(el);
+    if (cs.position === 'absolute' || cs.position === 'fixed' || cs.display === 'none') return null;
+    const hairline = parseFloat(cs.height) <= 3 && !el.firstElementChild && !el.textContent.trim() &&
+      (ink(cs.backgroundColor) || (el.tagName === 'HR' && (ink(cs.borderTopColor) || ink(cs.borderBottomColor))));
+    if (!hairline && (!edgeStroke(cs, side) || edgeStroke(cs, 'Left') || edgeStroke(cs, 'Right'))) return null;
+    const r = el.getBoundingClientRect();
+    // A scaled-out rule is a candidate, never evidence. Probe only when a matching
+    // painted edge exists; leave hover-only decoration unreported if it stays hidden.
+    if (probe && hairline && !OPTS.skipPageEnd && !OPTS.skipFloating && r.height > 0 &&
+        cs.transform !== 'none' && r.width + 3 < el.offsetWidth && el.offsetWidth >= 160 && !el.closest(ruleExclusions)) {
+      const a = el.previousElementSibling && dividerEdge(el.previousElementSibling, 'Bottom');
+      if (a && Math.abs(el.offsetWidth - a.width) <= 3 && r.top >= a.bottom && r.top - a.bottom <= L.maxDividerGapPx) {
+        if (pendingDividers.length < 4) pendingDividers.push(el);
+        else if (!truncatedReasons.includes('divider reveal limit')) truncatedReasons.push('divider reveal limit');
+        return null;
+      }
+    }
+    if (r.width < 160 || !rendered(el, r) || offCanvas(r) || isPreviewChrome(el) || ancestorOpacity(el) < 0.05 ||
+        el.closest(ruleExclusions) || el.matches(CONTROL) || (hairline && r.height > 4)) return null;
+    return r;
+  }
+  function reviewDivider(end, probe) {
+    const start = end.previousElementSibling;
+    if (!start) return;
+    const b = dividerEdge(end, 'Top', probe);
+    if (!b) return;
+    const a = dividerEdge(start, 'Bottom');
+    if (!a) return;
+    stats.dividerPairsChecked++;
+    const gap = b.top - a.bottom;
+    if (gap < 0 || gap > L.maxDividerGapPx || Math.abs(a.left - b.left) > 3 || Math.abs(a.right - b.right) > 3) return;
+    for (let n = start.nextSibling; n && n !== end; n = n.nextSibling) {
+      if (n.nodeType === 3 && n.nodeValue.trim()) return;
+    }
+    const sel = selectorOf(start), next = selectorOf(end);
+    push({ ruleId: 'redundant-divider', severity: 'warning', selector: sel,
+      rect: rectOf({ left: a.left, top: a.bottom - 1, width: a.width, height: gap + 2 }),
+      details: 'Aligned rules on ' + sel + ' and ' + next + ' enclose ' + Math.round(gap) + 'px with no intervening content. Keep one separator or use spacing.',
+      measured: { nextSelector: next, gapPx: Math.round(gap), lineWidthPx: Math.round(a.width) } },
+      'divider|' + sel + '|' + next + '|' + Math.round(gap));
+  }
+  {
+    const nodes = scope.querySelectorAll('section, article, header, footer, main, div, hr, [role="separator"]');
+    const limit = 4000;
+    if (nodes.length > limit) truncatedReasons.push('divider scan capped at ' + limit + ' elements');
+    for (let i = 0; i < nodes.length && i < limit; i++) reviewDivider(nodes[i], true);
+    markMeasured('redundant-divider');
+  }
+  // CSS-generated underlines can stretch with a grid track even when the text stays short.
+  // Only measure a visible horizontal line anchored to the link itself, not hover-only art.
+  function linkStroke(el, cs, r) {
+    if (edgeStroke(cs, 'Bottom') && !edgeStroke(cs, 'Left') && !edgeStroke(cs, 'Right')) {
+      return { width: r.width, bottom: r.bottom, source: 'border-bottom' };
+    }
+    if (cs.position !== 'static') {
+      for (const source of ['::after', '::before']) {
+        const p = getComputedStyle(el, source);
+        const h = parseFloat(p.height), bottom = parseFloat(p.bottom);
+        if (p.content !== '""' || p.display === 'none' || p.visibility !== 'visible' || p.position !== 'absolute' ||
+            !(h > 0 && h <= 3 && bottom >= -6 && bottom <= 8) || !ink(p.backgroundColor) || +p.opacity < 0.05) continue;
+        const matrix = p.transform === 'none' ? null : new DOMMatrixReadOnly(p.transform);
+        if (matrix && (!matrix.is2D || matrix.b || matrix.c || !matrix.d || matrix.f)) continue;
+        const width = parseFloat(p.width) * (matrix ? Math.abs(matrix.a) : 1);
+        if (width >= r.width * 0.8) return { width, bottom: r.bottom - bottom, source };
+      }
+    }
+    if (cs.textDecorationLine.includes('underline') && ink(cs.textDecorationColor)) {
+      return { width: 0, bottom: r.bottom, source: 'text-decoration' };
+    }
+    return null;
+  }
+  function reviewLink(el, cs, r, geometry) {
+    const heading = el.closest('h1,h2,h3,h4,h5,h6,[role="heading"]');
+    if ((!geometry && !heading) || el.closest(ruleExclusions) || el.matches('[role="button"],[role="tab"],[aria-expanded]') ||
+        el.querySelector('svg,img,button,input') || r.height > 72 || ink(cs.backgroundColor)) return;
+    const stroke = linkStroke(el, cs, r);
+    if (!stroke) return;
+    const sel = selectorOf(el);
+    if (geometry && stroke.width >= geometry.extent.width * L.minUnderlineRatio && stroke.width - geometry.extent.width >= 96) {
+      const line = Math.round(stroke.width), text = Math.round(geometry.extent.width);
+      push({ ruleId: 'link-underline-overrun', severity: 'warning', selector: sel, rect: rectOf(r),
+        details: 'Underline on "' + geometry.label + '" spans ' + line + 'px for ' + text + 'px of text. Underline only the label; keep the hit area.',
+        measured: { label: geometry.label, lineWidthPx: line, textWidthPx: text, source: stroke.source } }, 'long-line|' + sel + '|' + line + '|' + text);
+    }
+    if (!heading || !scope.contains(heading) || el.getClientRects().length !== 1) return;
+    for (const owner of [heading, heading.parentElement]) {
+      if (!owner || !scope.contains(owner) || !edgeStroke(csOf(owner), 'Bottom')) continue;
+      const outer = owner.getBoundingClientRect();
+      const gap = outer.bottom - parseFloat(csOf(owner).borderBottomWidth) - stroke.bottom;
+      if (gap < 1 || gap > L.maxHeadingRuleGapPx || outer.width < r.width - 1) continue;
+      const parent = selectorOf(owner);
+      push({ ruleId: 'heading-double-rule', severity: 'warning', selector: sel, rect: rectOf(outer),
+        details: 'Heading link "' + el.innerText.trim().slice(0, 64) + '" is underlined ' + Math.round(gap) + 'px above the rule on ' + parent + '. Keep the link cue; simplify the row edge.',
+        measured: { rowSelector: parent, gapPx: Math.round(gap), rowWidthPx: Math.round(outer.width), source: stroke.source } },
+        'double-line|' + parent + '|' + sel + '|' + Math.round(gap));
+      break;
+    }
+  }
+  ['link-underline-overrun', 'heading-double-rule'].forEach(markMeasured);
+  ['control-label-inset', 'control-label-gap', 'control-label-clipped'].forEach(markMeasured);
   const items = [];
-  if (mobile || TH) {
-    const controls = scope.querySelectorAll(CONTROL);
+  {
+    const priorByGroup = new Map();
+    const candidates = CONTROL + ', label';
+    const descendants = scope.querySelectorAll(candidates);
+    const controls = scope.matches(candidates) ? [scope, ...descendants] : descendants;
     for (let i = 0; i < controls.length; i++) {
-      if (i >= L.maxControls) { truncatedReasons.push('tap-target scan capped at ' + L.maxControls + ' controls'); break; }
+      if (i >= L.maxControls) { truncatedReasons.push('control scan capped at ' + L.maxControls + ' controls'); break; }
       const el = controls[i];
+      const isLabel = el.tagName === 'LABEL';
+      if (isLabel && (!el.control || !/^(checkbox|radio)$/.test(el.control.type) || el.control.disabled)) continue;
       if (isPreviewChrome(el) || hiddenFromAt(el)) continue;
       if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
       const r = el.getBoundingClientRect();
       if (!rendered(el, r) || ancestorOpacity(el) < 0.05 || visuallyHidden(el, r) || offCanvas(r)) continue;
       // A radio/checkbox visually replaced by its label is sized by the label.
       if ((el.type === 'checkbox' || el.type === 'radio') && el.labels && el.labels.length) continue;
-      const cs = getComputedStyle(el);
+      const cs = csOf(el);
       // WCAG 2.5.8 inline exception: a link inside a sentence is constrained by line height.
       if (el.tagName === 'A' && cs.display === 'inline') {
         const block = el.parentElement;
@@ -1178,25 +1406,35 @@ export class VisualQualityScanner {
         if (blockText > ownText + 10) continue;
       }
       stats.controlsChecked++;
+      const geometry = labelGeometry(el, r, cs);
+      if (el.tagName === 'A') reviewLink(el, cs, r, geometry);
+      if (geometry) {
+        const group = el.parentElement?.tagName === 'LI' ? el.parentElement.parentElement : el.parentElement;
+        const previous = priorByGroup.get(group);
+        if (previous) checkLabelPair(previous, geometry);
+        priorByGroup.set(group, geometry);
+      }
+      if (!mobile && !TH) continue;
       const extra = pseudoRects(el);
       items.push({ el: el, box: r, hit: extra.length ? unionRect([r].concat(extra)) : r, extended: extra.length > 0 });
     }
   }
   if (mobile) {
     markMeasured('tap-target-tiny');
+    const minimum = Math.max(L.tapMinimumPx, TH ? TH.minTapHitPx : 0);
     for (const it of items) {
       const g = it.hit;
       const w = Math.round(g.width * 10) / 10;
       const h = Math.round(g.height * 10) / 10;
-      if (Math.min(w, h) >= L.tapMinimumPx) continue;
+      if (Math.min(w, h) >= minimum) continue;
       const sel = selectorOf(it.el);
       push({
         ruleId: 'tap-target-tiny',
         severity: 'warning',
         selector: sel,
-        details: 'Tap target below the WCAG 2.2 24px minimum: ' + sel + ' is ' + w + 'x' + h + 'px' + (it.extended ? ' (including its pseudo-element hit area)' : ''),
+        details: 'Tap target below the ' + minimum + 'px QA minimum: ' + sel + ' is ' + w + 'x' + h + 'px' + (it.extended ? ' (including its pseudo-element hit area)' : ''),
         rect: rectOf(g),
-        measured: { width: w, height: h, minimumPx: L.tapMinimumPx, pseudoHitArea: it.extended },
+        measured: { width: w, height: h, minimumPx: minimum, pseudoHitArea: it.extended },
       }, 'tap|' + sel + '|' + Math.round(w) + 'x' + Math.round(h));
     }
   }
@@ -1480,6 +1718,8 @@ export class VisualQualityScanner {
       // Text length first: it is the cheapest rejection and most elements never reach the style read.
       const text = (el.textContent || '').replace(/\\s+/g, ' ').trim();
       if (text.length < 2 || text.length > L.squeezedMaxChars) continue;
+      // Stacked terms, descriptions and list rows are separate labels, not one wrapped string.
+      if (el.children.length && Array.from(el.children).some((child) => !csOf(child).display.startsWith('inline'))) continue;
       const cs = getComputedStyle(el);
       if (cs.display === 'inline' || cs.display === 'none') continue;
       const ws = cs.whiteSpace;
@@ -1597,11 +1837,41 @@ export class VisualQualityScanner {
   const monoViFound = [];
   const lineRange = document.createRange();
 
+  markMeasured('stale-upcoming-date');
+  const eventDate = /\\b(\\d{1,2})[/.\\-](\\d{1,2})[/.\\-](20\\d{2})\\b/;
+  const upcoming = /(?:khai giảng|sự kiện|lịch học|chuyến đi|lịch khởi hành|hội thảo)\\s+(?:kế tiếp|tiếp theo|sắp tới)|(?:upcoming|next)\\s+(?:event|class|departure|cohort)\\b/i;
+  function checkUpcomingDate(el, text, r) {
+    const match = eventDate.exec(text);
+    if (!match || el.closest('s, del, code, pre') || !/^vi\\b/i.test(el.closest('[lang]')?.lang || '')) return;
+    const day = +match[1], month = +match[2], year = +match[3];
+    const date = new Date(year, month - 1, day);
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    if (date.getDate() !== day || date.getMonth() + 1 !== month || date >= today) return;
+    for (let p = el, depth = 0; p && p !== document.body && depth < 5; p = p.parentElement, depth++) {
+      if ((p.textContent || '').length > 1200) break;
+      const copy = (p.innerText || '').replace(/\\s+/g, ' ').trim();
+      if (copy.length > 360 || copy.match(new RegExp(eventDate.source, 'g'))?.length > 1) break;
+      const cue = upcoming.exec(copy);
+      if (cue && cue.index < copy.indexOf(match[0])) {
+        const sel = selectorOf(el);
+        push({ ruleId: 'stale-upcoming-date', severity: 'warning', selector: sel, rect: rectOf(r),
+          details: '"' + cue[0] + '" advertises a past date: ' + match[0],
+          measured: { cue: cue[0], date: match[0], daysPast: Math.round((today - date) / 86400000) } }, 'past|' + sel + '|' + match[0]);
+        break;
+      }
+      if (p === scope || p.matches('article,section,li,tr')) break;
+    }
+  }
+
   for (const el of seenText) {
-    const rawTxt = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+    let direct = '';
+    for (const n of el.childNodes) if (n.nodeType === 3) direct += n.nodeValue;
+    const rawTxt = direct.replace(/\\s+/g, ' ').trim();
     if (!rawTxt) continue;
     const cs = csOf(el);
     const r = el.getBoundingClientRect();
+    checkUpcomingDate(el, rawTxt, r);
     const isVi = VI_DIACRITIC_RE.test(rawTxt);
     if (isVi) hasViTextOnPage = true;
 
@@ -2251,40 +2521,47 @@ export class VisualQualityScanner {
   }
   function contentUnder(widget, wr) {
     const hits = [];
-    const CANDIDATES = 'a[href], button, [role="button"], input, select, textarea, h1, h2, h3, h4, h5, h6, p, li, span, label, strong, em, b, img';
-    let nodes = [];
-    try { nodes = document.querySelectorAll(CANDIDATES); } catch (e) {}
+    const nodes = document.querySelectorAll(CONTROL + ', img, h1,h2,h3,h4,h5,h6,p,li,span,label,strong,em,b,dt,dd,td,th,div');
+    if (nodes.length > 6000 && !truncatedReasons.includes('widget scan capped at 6000 candidates')) truncatedReasons.push('widget scan capped at 6000 candidates');
     for (let i = 0; i < nodes.length && i < 6000; i++) {
       const el = nodes[i];
       if (widget.contains(el) || el.contains(widget) || isPreviewChrome(el) || hiddenFromAt(el)) continue;
       const r = el.getBoundingClientRect();
       if (r.right <= wr.left || r.left >= wr.right || r.bottom <= wr.top || r.top >= wr.bottom) continue;
-      const ix = Math.min(r.right, wr.right) - Math.max(r.left, wr.left);
-      const iy = Math.min(r.bottom, wr.bottom) - Math.max(r.top, wr.top);
-      if (ix < L.overlapMinPx || iy < L.overlapMinPx) continue;
-      if (!rendered(el, r)) continue;
+      if (!rendered(el, r) || visuallyHidden(el, r)) continue;
       const isImg = el.tagName === 'IMG';
       if (isImg && (r.width < 60 || r.height < 60)) continue;
-      const text = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('alt') || '').trim();
-      const isControl = el.matches('a[href], button, [role="button"], input, select, textarea');
-      if (!isControl && !isImg && !text) continue;
-      // Only keep the deepest covered element so a covered word is not also reported for its ancestors.
-      if (hits.some((h) => el.contains(h.el))) continue;
-      for (let k = hits.length - 1; k >= 0; k--) if (hits[k].el.contains(el)) hits.splice(k, 1);
-      const il = Math.max(wr.left, r.left);
-      const it = Math.max(wr.top, r.top);
-      const pts = [
-        [il + ix / 2, it + iy / 2],
-        [il + Math.min(4, ix * 0.25), it + Math.min(4, iy * 0.25)],
-        [il + ix - Math.min(4, ix * 0.25), it + iy - Math.min(4, iy * 0.25)],
-      ];
-      let hitTop = null;
-      for (const pt of pts) {
-        const candidate = document.elementFromPoint(pt[0], pt[1]);
-        if (candidate && widget.contains(candidate)) { hitTop = candidate; break; }
+      // An entire control is clickable, including its blank padding. A paragraph's trailing
+      // whitespace isn't content. Test each actual line, never a union across a ragged edge.
+      const isControl = el.matches(CONTROL);
+      if (!isControl && el.closest(CONTROL)) continue;
+      const fragments = [];
+      let text = '';
+      if (isControl || isImg) {
+        fragments.push(r);
+        text = el.innerText || el.getAttribute('aria-label') || el.getAttribute('alt') || '';
+      } else {
+        for (const n of el.childNodes) {
+          if (n.nodeType !== 3 || !n.nodeValue.trim()) continue;
+          text += n.nodeValue;
+          for (const q of textRects(n)) fragments.push(q);
+        }
       }
-      if (!hitTop) continue;
-      hits.push({ el: el, rect: r, text: text, isControl: isControl, ix: ix, iy: iy, paints: paintsAt(hitTop, widget) });
+      for (const q of fragments) {
+        const il = Math.max(wr.left, q.left, 0);
+        const it = Math.max(wr.top, q.top, 0);
+        const ix = Math.min(q.right, wr.right, vw) - il;
+        const iy = Math.min(q.bottom, wr.bottom, vh) - it;
+        if (ix < L.overlapMinPx || iy < L.overlapMinPx) continue;
+        let hitTop = null;
+        for (const fraction of [0.5, 0.2, 0.8]) {
+          const stack = document.elementsFromPoint(il + ix * fraction, it + iy * fraction);
+          if (stack[0] && widget.contains(stack[0]) && stack.some((item) => el.contains(item))) { hitTop = stack[0]; break; }
+        }
+        if (!hitTop) continue;
+        hits.push({ el, text: text.trim(), isControl, ix, iy, paints: paintsAt(hitTop, widget) });
+        break;
+      }
     }
     return hits;
   }
@@ -2349,7 +2626,7 @@ export class VisualQualityScanner {
       for (const hit of contentUnder(widget, wr)) {
         const csel = selectorOf(hit.el);
         const where = whereOf(y);
-        const covered = (hit.isControl ? 'control ' : 'text ') + csel + (hit.text ? ' "' + hit.text.slice(0, 40) + '"' : '');
+        const covered = (hit.isControl ? 'control ' : hit.el.tagName === 'IMG' ? 'image ' : 'text ') + csel + (hit.text ? ' "' + hit.text.slice(0, 40) + '"' : '');
         const size = ' (' + Math.round(hit.ix) + 'x' + Math.round(hit.iy) + 'px)';
         push({
           ruleId: hit.paints ? 'floating-widget-overlap' : 'invisible-click-blocker',
@@ -2378,7 +2655,7 @@ export class VisualQualityScanner {
       stats: Object.assign(stats, { durationMs: Date.now() - started, truncated: truncatedReasons.length > 0, truncatedReasons: truncatedReasons }, rulesReport()),
     };
   };
-  if (!latent.length && !positions.some((y) => y !== window.scrollY)) {
+  if (!pendingDividers.length && !latent.length && !positions.some((y) => y !== window.scrollY)) {
     for (const y of positions) scanFloatingAt(y);
     const pendingHover = hoverPass();
     return pendingHover && typeof pendingHover.then === 'function' ? pendingHover.then(result) : result();
@@ -2452,6 +2729,35 @@ export class VisualQualityScanner {
     html.style.scrollBehavior = 'auto';
     try {
       await hoverPass();
+      for (const line of pendingDividers) {
+        if (!line.isConnected) continue;
+        const r = line.getBoundingClientRect();
+        // View timelines can be only partly drawn even *inside* the viewport. An
+        // IntersectionObserver can also start a transition after the first paint.
+        window.scrollTo(startX, Math.max(0, window.scrollY + r.top - vh / 3));
+        // A background ViewTimeline can deliver its next frame a second later.
+        // Wait for a real width, not a guessed transform or a fixed number of frames.
+        const scrollDriven = line.getAnimations().some((a) => a.timeline && a.timeline !== document.timeline);
+        const budget = scrollDriven ? 1250 : 350;
+        const deadline = performance.now() + budget;
+        const timeout = delay(budget);
+        const target = line.offsetWidth;
+        while (line.isConnected && line.getBoundingClientRect().width < target - 3) {
+          if (performance.now() >= deadline) break;
+          const motion = line.getAnimations().filter((a) => a.playState === 'running' &&
+            a.timeline === document.timeline && Number.isFinite(a.effect?.getComputedTiming().endTime));
+          if (motion.length) {
+            await Promise.race([Promise.allSettled(motion.map((a) => a.finished)), delay(1000)]);
+            break;
+          }
+          await Promise.race([frame(), timeout]);
+        }
+        if (!line.isConnected) continue;
+        if (scrollDriven && line.getBoundingClientRect().width < target - 3) {
+          truncatedReasons.push('scroll-driven divider did not fully reveal: ' + selectorOf(line));
+        }
+        reviewDivider(line, false);
+      }
       const timedStops = latent.length ? await awaitTimedWidget() : [];
       const stops = [...timedStops, ...positions].filter((y, i, all) => all.indexOf(y) === i);
       for (const y of stops) {

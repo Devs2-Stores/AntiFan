@@ -95,6 +95,75 @@ describe('bare theme QA call', () => {
     });
   });
 
+  it('keeps a 320px-only failure, groups repeated contact across widths and names the affected widths', async () => {
+    await withThemeRoot(async (root) => {
+      const record = createCleanQaPorts({ activeWidth: 375 });
+      const browser = record.ports.browser as unknown as Record<string, unknown>;
+      const sweep = browser.responsiveCheck as (args: unknown) => Promise<{ breakpoints: Record<string, { integrity: { visualQuality: { findings: unknown[] } } }> }>;
+      browser.responsiveCheck = async (args: unknown) => {
+        const result = await sweep(args);
+        for (const w of [320, 768, 1440]) {
+          const vq = result.breakpoints[`w${w}`]?.integrity.visualQuality;
+          if (!vq) continue;
+          vq.findings.push(w === 320
+            ? { ruleId: 'contrast-low', selector: 'label', details: 'contrast 2:1', severity: 'warning' }
+            : { ruleId: 'control-label-gap', selector: '.mode', details: 'touching labels', severity: 'warning', measured: { gapPx: 0 } });
+        }
+        return result;
+      };
+      const report = await new ThemeQaWorkflow(record.ports).validate({ runId: 'run-widths', attemptId: 'a', workspaceRoot: root, target: makeCleanTarget() });
+      assert.strictEqual(report.summary.verdict, 'FAIL');
+      assert.strictEqual(report.summary.criticalCount, 2);
+      assert.deepStrictEqual(report.findings?.visualQuality?.findings.map((f) => [f.ruleId, f.measured?.viewportWidths]), [
+        ['contrast-low', [320]], ['control-label-gap', [768, 1440]],
+      ]);
+    });
+  });
+
+  it('does not let a clean sweep mask a failed active scanner or accept a mis-sized tablet', async () => {
+    await withThemeRoot(async (root) => {
+      const record = createCleanQaPorts({ activeWidth: 1440 });
+      const browser = record.ports.browser as unknown as Record<string, unknown>;
+      const baseEval = browser.eval as (target: BrowserTarget, script: string) => Promise<unknown>;
+      browser.eval = (target: BrowserTarget, script: string) => script.includes('floating-widget-overlap')
+        ? { measured: false, error: 'surface lost' } : baseEval(target, script);
+      const sweep = browser.responsiveCheck as (args: unknown) => Promise<{ breakpoints: Record<string, { integrity: { visualQuality?: { viewport: { width: number } } } }> }>;
+      browser.responsiveCheck = async (args: unknown) => {
+        const result = await sweep(args);
+        const tablet = result.breakpoints.w768?.integrity.visualQuality;
+        if (tablet) tablet.viewport.width = 1440;
+        return result;
+      };
+      const report = await new ThemeQaWorkflow(record.ports).validate({ runId: 'run-lost', attemptId: 'a', workspaceRoot: root, target: makeCleanTarget() });
+      assert.strictEqual(report.summary.verdict, 'INCONCLUSIVE');
+      assert.strictEqual(report.summary.certification, 'STRUCTURAL');
+      assert.match(report.findings?.evidenceGaps?.join(' ') ?? '', /surface lost/);
+      assert.match(report.findings?.evidenceGaps?.join(' ') ?? '', /768/);
+    });
+  });
+
+  it('applies visual verdicts and waivers to open panels, not just the initial page', async () => {
+    await withThemeRoot(async (root) => {
+      const record = createCleanQaPorts();
+      const browser = record.ports.browser as unknown as Record<string, unknown>;
+      const matrix = browser.stateMatrix as () => Promise<object>;
+      const panel = { trigger: '#open', failures: [], status: 'PASS', open: { opened: true } };
+      const validate = (waive = false) => new ThemeQaWorkflow(record.ports).validate({
+        runId: 'run-panel', attemptId: 'a', workspaceRoot: root, target: makeCleanTarget(),
+        waivers: waive ? [{ rule: 'control-label-inset', reason: 'accepted edge treatment' }] : [],
+      });
+      browser.stateMatrix = async () => ({ ...await matrix(), triggers: [{ ...panel, visualQuality: [
+        { ruleId: 'control-label-inset', selector: '.chip', details: 'text touches fill', severity: 'warning', measured: { minInsetPx: 0 } },
+      ] }] });
+      const failed = await validate();
+      assert.strictEqual(failed.summary.verdict, 'FAIL');
+      assert.match(failed.findings?.strictFailures?.[0]?.message ?? '', /#open/);
+      assert.strictEqual((await validate(true)).summary.verdict, 'PASS');
+      browser.stateMatrix = async () => ({ ...await matrix(), triggers: [panel] });
+      assert.strictEqual((await validate()).summary.verdict, 'INCONCLUSIVE');
+    });
+  });
+
   it('completes a single 768px build-strict check without claiming mobile evidence', async () => {
     await withThemeRoot(async (root) => {
       const record = createCleanQaPorts({ activeWidth: 768, requestedWidth: 768, observedWidth: 768 });

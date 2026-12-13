@@ -62,12 +62,16 @@ function deriveFromQa(qa: unknown, ticks: ChecklistTick[]): void {
   if (gradedMobile) {
     const visualFindings = Array.isArray(visual.findings) ? (visual.findings as unknown[]) : [];
     const hits = visualFindings.filter((entry) => {
-      const ruleId = asRec(entry)?.ruleId;
-      return ruleId === 'font-below-min' || ruleId === 'control-height-band' || ruleId === 'tap-target-tiny';
+      const finding = asRec(entry);
+      const widths = asRec(finding?.measured)?.viewportWidths;
+      if (Array.isArray(widths) && !widths.some((w) => typeof w === 'number' && w <= 767)) return false;
+      return ['font-below-min', 'control-height-band', 'tap-target-tiny', 'control-label-inset', 'control-label-gap', 'control-label-clipped'].includes(String(finding?.ruleId));
     }).length;
+    if (!hits && (asRec(visual.stats)?.truncated === true ||
+        (Array.isArray(visual.sweepWidths) && ![320, 375].every((w) => (visual.sweepWidths as number[]).includes(w))))) return;
     ticks.push(hits === 0
       ? { itemId: 'qag-29', done: true, note: note('chữ và control mobile đạt ngưỡng hợp đồng') }
-      : { itemId: 'qag-29', done: false, note: note(`${hits} vi phạm chữ/control mobile (font-below-min, control-height-band, tap-target)`) });
+      : { itemId: 'qag-29', done: false, note: note(`${hits} vi phạm chữ, vùng bấm hoặc khoảng cách nhãn trên mobile`) });
   }
 }
 

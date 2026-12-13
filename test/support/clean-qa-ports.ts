@@ -17,7 +17,7 @@ export interface CleanPortsOptions {
   /** Width of the tab itself (what the active-viewport scans read). */
   activeWidth?: number;
   tabUrl?: string;
-  /** False: the multi-breakpoint sweep carries no visual-quality reading at the touch widths. */
+  /** False: the multi-breakpoint sweep carries no visual-quality readings. */
   sweepVisualQuality?: boolean;
   /** Reported by getViewport; omit both to model a host that does not report them. */
   requestedWidth?: number | null;
@@ -159,7 +159,7 @@ export function createCleanQaPorts(options: CleanPortsOptions = {}): CleanPortsR
           hasHorizontalOverflow: false,
           integrity: {
             ...cleanIntegrity(width, 'sweep'),
-            ...(width <= 767 && options.sweepVisualQuality !== false ? { visualQuality: cleanVisualQuality(width) } : {}),
+            ...(!custom && options.sweepVisualQuality !== false ? { visualQuality: cleanVisualQuality(width) } : {}),
           },
         };
       }

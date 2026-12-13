@@ -1464,6 +1464,10 @@ const NON_VERDICT_RULES: Record<string, true> = {
   'fixed-chrome-ratio': true,
   'wrap-quality': true,
   'squeezed-text': true,
+  'stale-upcoming-date': true,
+  'redundant-divider': true,
+  'link-underline-overrun': true,
+  'heading-double-rule': true,
   'vi-line-height-tight': true,
   'focus-outline-forbidden': true,
   'vi-font-fallback': true,
@@ -1496,6 +1500,9 @@ const WAIVABLE_RULES: Record<string, true> = {
   'contrast-low': true,
   'contrast-low-hover': true,
   'tap-target-tiny': true,
+  'control-label-inset': true,
+  'control-label-gap': true,
+  'control-label-clipped': true,
   'invisible-click-blocker': true,
   'floating-widget-overlap': true,
   'image-low-res': true,
@@ -1535,34 +1542,60 @@ export function classifyQaWaivers(supplied: readonly QaWaiver[]): { accepted: Qa
   return { accepted, ignored };
 }
 
-/**
- * Folds a touch-width reading taken inside the responsive sweep into the active-width reading, so
- * tap targets and registry rules measured at 375px count even when the tab itself is desktop-sized.
- * Findings the active reading already holds are not repeated.
- */
-function mergeMobileVisualQuality(base: VisualQualityScanResult | undefined, sweep: VisualQualityScanResult, width: number): VisualQualityScanResult {
-  if (!base || base.measured !== true) return { ...sweep, mobileSweepWidth: width };
-  const sigOf = (f: VisualQualityFinding): string =>
-    `${f.ruleId}|${f.selector}|${String(f.measured?.ratio ?? f.measured?.heightPx ?? f.measured?.lines ?? f.measured?.coveredSelector ?? '')}`;
-  const known = new Set(base.findings.map(sigOf));
-  const added = sweep.findings
-    .filter((f) => !known.has(sigOf(f)))
-    .map((f): VisualQualityFinding => ({ ...f, details: `${f.details} (at ${width}px)`, measured: { ...f.measured, viewportWidth: width } }));
-  const measuredRules = [...new Set([...base.stats.measuredRules, ...sweep.stats.measuredRules])];
-  return {
-    ...base,
-    mobile: true,
-    mobileSweepWidth: width,
-    findings: [...base.findings, ...added],
-    stats: {
-      ...base.stats,
-      controlsChecked: base.stats.controlsChecked + sweep.stats.controlsChecked,
-      measuredRules,
-      unmeasuredRules: base.stats.unmeasuredRules.filter((id) => !measuredRules.includes(id)),
-      truncated: base.stats.truncated || sweep.stats.truncated,
-      truncatedReasons: [...base.stats.truncatedReasons, ...sweep.stats.truncatedReasons],
-    },
-  };
+/** Preserve the active scan's success/failure separately from responsive evidence. Collapse
+ * repeated measurements across widths, not different controls with the same CSS selector. */
+function mergeVisualQuality(base: VisualQualityScanResult, sweep: Map<number, VisualQualityScanResult>): VisualQualityScanResult {
+  const findings: VisualQualityFinding[] = [];
+  const groups = new Map<string, { finding: VisualQualityFinding; widths: number[] }>();
+  const measured = new Set(base.stats.measuredRules);
+  const stats = { ...base.stats, truncatedReasons: [...(base.stats.truncatedReasons ?? [])] };
+  function collect(scan: VisualQualityScanResult, width: number): void {
+    const counts = new Map<string, number>();
+    for (const f of scan.findings) {
+      const signature = `${f.ruleId}|${f.selector}|${f.details}|${JSON.stringify(f.measured)}`;
+      const index = counts.get(signature) ?? 0;
+      counts.set(signature, index + 1);
+      const key = `${index}|${signature}`;
+      const prior = groups.get(key);
+      if (prior) {
+        if (!prior.widths.includes(width)) prior.widths.push(width);
+      } else {
+        const widths = [width];
+        const finding = { ...f, measured: { ...f.measured, viewportWidth: width, viewportWidths: widths } };
+        groups.set(key, { finding, widths });
+        findings.push(finding);
+      }
+    }
+  }
+  if (base.measured) collect(base, base.viewport.width);
+  for (const [width, scan] of sweep) {
+    collect(scan, width);
+    for (const id of scan.stats.measuredRules) measured.add(id);
+    stats.truncated ||= scan.stats.truncated;
+    for (const reason of scan.stats.truncatedReasons ?? []) stats.truncatedReasons.push(`${width}px: ${reason}`);
+    for (const key of ['controlsChecked', 'labelsChecked', 'labelPairsChecked', 'dividerPairsChecked', 'textElementsChecked', 'contrastIndeterminate', 'scrollPositions', 'durationMs'] as const) {
+      stats[key] = (stats[key] ?? 0) + (scan.stats[key] ?? 0);
+    }
+  }
+  for (const { finding, widths } of groups.values()) {
+    widths.sort((a, b) => a - b);
+    finding.details = `(${widths.join(', ')}px) ${finding.details}`;
+  }
+  stats.measuredRules = [...measured];
+  stats.unmeasuredRules = base.stats.unmeasuredRules.filter((id) => !measured.has(id));
+  const mobileSweepWidth = [375, 320].find((w) => sweep.get(w)?.mobile === true);
+  return { ...base, mobile: base.mobile || mobileSweepWidth !== undefined, mobileSweepWidth, sweepWidths: [...sweep.keys()], findings, stats };
+}
+
+function failsVisualPolicy(f: VisualQualityFinding | ImageFrameFinding): boolean {
+  // A near miss deserves review; only measurable contact or actual clipping blocks a strict build.
+  return STRICT_REGISTRY_RULES[f.ruleId] === true ||
+    f.ruleId === 'contrast-low' || f.ruleId === 'contrast-low-hover' || f.ruleId === 'tap-target-tiny' ||
+    f.ruleId === 'invisible-click-blocker' || f.ruleId === 'control-label-clipped' ||
+    (f.ruleId === 'control-label-inset' && typeof f.measured?.minInsetPx === 'number' && f.measured.minInsetPx <= 0.5) ||
+    (f.ruleId === 'control-label-gap' && typeof f.measured?.gapPx === 'number' && f.measured.gapPx <= 0.5) ||
+    (f.ruleId === 'image-low-res' && f.severity === 'critical') ||
+    (f.ruleId === 'floating-widget-overlap' && f.measured?.coveredIsControl === true);
 }
 
 export type GreenfieldViewportName = 'desktop' | 'tablet' | 'mobile';
@@ -2939,11 +2972,9 @@ export class ThemeQaWorkflow {
           // Each width also gets the integrity scan, read after the emulated width took effect. The
           // layout-shift witness is left out: a resize records shifts of its own.
           const sweepIntegrityScript = LayoutIntegrityEngine.getBrowserScanScript('sweep', { skipLayoutShift: true });
-          // Under build-strict the primary touch width (375px) also runs the visual-quality scan,
-          // so tap targets are graded from the sweep without duplicating work at 320px and the
-          // verdict never depends on the tab happening to be mobile-sized.
+          // Run at the actual emulated width. Waiting for timed popups belongs to the active pass only.
           const sweepScript = strictProfile
-            ? `(async () => { const reading = ${sweepIntegrityScript}; try { if (window.innerWidth >= 360 && window.innerWidth <= 767) reading.visualQuality = await (${VisualQualityScanner.getBrowserScanScript({ thresholds: effectiveThresholds, skipFloating: false, timedWidgetWaitMs: 0 })}); } catch (e) { reading.visualQualityError = String((e && e.message) || e); } return reading; })()`
+            ? `(async () => { const reading = ${sweepIntegrityScript}; try { reading.visualQuality = await (${VisualQualityScanner.getBrowserScanScript({ thresholds: effectiveThresholds, timedWidgetWaitMs: 0 })}); } catch (e) { reading.visualQuality = { measured: false, error: String((e && e.message) || e) }; } return reading; })()`
             : sweepIntegrityScript;
           const responsive = await this.ports.browser.responsiveCheck({
             tabId: activeTarget.tabId,
@@ -3111,13 +3142,19 @@ export class ThemeQaWorkflow {
       // for the width it was taken at when the sweep carried no usable reading.
       let atWidth: LayoutIntegrityFinding[] | null = null;
       const sweepIntegrity = bp ? bp.integrity : undefined;
+      if (strictProfile && runMultiBreakpoint) {
+        const scan = VisualQualityScanner.normalize(sweepIntegrity && typeof sweepIntegrity === 'object' && 'visualQuality' in sweepIntegrity ? sweepIntegrity.visualQuality : null);
+        if (bp?.emulationApplied === false || !scan.measured || scan.viewport?.width !== w || scan.mobile !== (w <= 767)) {
+          evidenceGaps.push(`Visual quality not measured at ${w}px: ${scan.error || `observed ${scan.viewport?.width}px, mobile=${scan.mobile}`}`);
+        } else {
+          sweepVisualQuality.set(w, scan);
+          if (scan.stats.truncated) evidenceGaps.push(`Visual quality incomplete at ${w}px: ${scan.stats.truncatedReasons.join('; ')}`);
+        }
+      }
       if (sweepIntegrity && typeof sweepIntegrity === 'object' && 'measured' in sweepIntegrity) {
         if (sweepIntegrity.measured === true && 'findings' in sweepIntegrity && Array.isArray(sweepIntegrity.findings)) {
           const validFindings = sweepIntegrity.findings.filter((f: unknown): f is LayoutIntegrityFinding => !!f && typeof f === 'object' && 'kind' in f && 'severity' in f);
           atWidth = validFindings;
-          if ('visualQuality' in sweepIntegrity) {
-            sweepVisualQuality.set(w, VisualQualityScanner.normalize(sweepIntegrity.visualQuality));
-          }
           const sStats = 'stats' in sweepIntegrity && sweepIntegrity.stats && typeof sweepIntegrity.stats === 'object'
             ? (sweepIntegrity.stats as LayoutIntegrityResult['stats'])
             : undefined;
@@ -3432,16 +3469,18 @@ export class ThemeQaWorkflow {
         visualQualityResult = VisualQualityScanner.normalize({ error: `VISUAL_QUALITY_EVAL_FAILED: ${error instanceof Error ? error.message : String(error)}` });
       }
     }
-    const mobileSweepWidth = sweepVisualQuality.get(375)?.measured === true ? 375 : sweepVisualQuality.get(320)?.measured === true ? 320 : undefined;
-    const mobileSweepReading = mobileSweepWidth !== undefined ? sweepVisualQuality.get(mobileSweepWidth) : undefined;
-    if (!isQuickMode && mobileSweepReading && mobileSweepWidth !== undefined && visualQualityResult?.mobile !== true) {
-      visualQualityResult = mergeMobileVisualQuality(visualQualityResult, mobileSweepReading, mobileSweepWidth);
-    }
     if (resolvedThresholds.note) {
       integrityAmbiguities.push(`[thresholds] contract ignored, built-in thresholds used: ${resolvedThresholds.note}`);
     }
     if (!isQuickMode && strictProfile && visualQualityResult?.measured !== true) {
       evidenceGaps.push(`Visual quality not measured under build-strict: ${visualQualityResult?.error || 'scanner unavailable'}`);
+    }
+    if (!isQuickMode && strictProfile && visualQualityResult) {
+      const { stats } = visualQualityResult;
+      if (stats.truncated && !stats.truncatedReasons.every((reason) => reason.startsWith('timed widget '))) {
+        evidenceGaps.push(`Visual quality incomplete on active viewport: ${stats.truncatedReasons.join('; ')}`);
+      }
+      if (runMultiBreakpoint) visualQualityResult = mergeVisualQuality(visualQualityResult, sweepVisualQuality);
     }
     if (runMultiBreakpoint && strictProfile && visualQualityResult?.measured === true && visualQualityResult.mobile !== true) {
       // Only a run covering responsive widths owes a separate touch-width reading.
@@ -3487,17 +3526,9 @@ export class ThemeQaWorkflow {
     const waivedRules = new Set(waivers.map((w) => w.rule));
     const strictVisualFailures: Array<VisualQualityFinding | ImageFrameFinding> = !isQuickMode && strictProfile
       ? [
-          ...(visualQualityResult?.measured === true ? visualQualityResult.findings : []),
+          ...(visualQualityResult?.findings ?? []),
           ...(imageFrameResult?.measured === true ? imageFrameResult.findings : []),
-        ].filter((f) =>
-          !waivedRules.has(f.ruleId) &&
-          (STRICT_REGISTRY_RULES[f.ruleId] === true ||
-            f.ruleId === 'contrast-low' ||
-            f.ruleId === 'contrast-low-hover' ||
-            f.ruleId === 'tap-target-tiny' ||
-            f.ruleId === 'invisible-click-blocker' ||
-            (f.ruleId === 'image-low-res' && f.severity === 'critical') ||
-            (f.ruleId === 'floating-widget-overlap' && f.measured?.coveredIsControl === true)))
+        ].filter((f) => !waivedRules.has(f.ruleId) && failsVisualPolicy(f))
       : [];
     const isStrictSpacing = (f: LayoutIntegrityFinding): boolean =>
       f.kind === 'spacing' && typeof f.ruleId === 'string' && STRICT_SPACING_RULES[f.ruleId] === true && !waivedRules.has(f.ruleId);
@@ -3540,6 +3571,14 @@ export class ThemeQaWorkflow {
             evidenceGaps.push(`State matrix not measured under build-strict: ${res.error || `${res.summary?.notRun ?? 0} overlay(s) were not run`}`);
           }
           for (const trig of res.triggers ?? []) {
+            if (trig.open?.opened && (trig.visualQualityError || !trig.visualQuality)) {
+              evidenceGaps.push(`Visual quality not measured in ${trig.trigger}: ${trig.visualQualityError || 'panel scan missing'}`);
+            }
+            for (const f of trig.visualQuality ?? []) {
+              const detail = `[open ${trig.trigger}] ${f.details}`;
+              if (!waivedRules.has(f.ruleId) && failsVisualPolicy(f)) strictVisualFailures.push({ ...f, details: detail });
+              else integrityAmbiguities.push(`[${f.ruleId}] ${detail}`);
+            }
             for (const failure of trig.failures) {
               if (failure.severity === 'critical') stateMatrixFailures.push({ trigger: trig.trigger, code: failure.code, message: failure.message });
             }
@@ -3553,6 +3592,12 @@ export class ThemeQaWorkflow {
         }
       } else {
         evidenceGaps.push('State matrix unsupported under build-strict: stateMatrix capability missing on browser port');
+      }
+    }
+
+    for (const f of visualQualityResult?.findings ?? []) {
+      if (!strictProfile || !failsVisualPolicy(f) || waivedRules.has(f.ruleId)) {
+        integrityAmbiguities.push(`[${f.ruleId}] ${f.selector} — ${f.details}`);
       }
     }
 
@@ -4288,7 +4333,7 @@ export class ThemeQaWorkflow {
     // could not certify (unmeasured visual/interaction/CWV dimensions) now says so in place. Set
     // before the report is serialized so the staged report carries the same labels.
     summary.matrixVerdict = qaMatrix.verdict;
-    summary.certification = isQuickMode ? 'STRUCTURAL' : (qaMatrix.verdict === 'PASS' ? 'CERTIFIED' : 'STRUCTURAL');
+    summary.certification = !isQuickMode && !hasMissingEvidence && qaMatrix.verdict === 'PASS' ? 'CERTIFIED' : 'STRUCTURAL';
     summary.certificationReasons = [];
     const certificationRemedies: ThemeQaCertificationRemedy[] = [];
     const isGreenfield = !isQuickMode && greenfieldReason !== undefined;
