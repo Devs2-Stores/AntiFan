@@ -426,6 +426,7 @@ describe('MCP Durable Audit Sink (P0.2)', () => {
       params: { selector: 'main' },
     });
     assert.strictEqual(readResp.ok, true);
+    await ledger.flushAudit();
     assert.strictEqual(fs.existsSync(todayFile), false, 'read invocation must not emit an audit log');
 
     // 2) Write capability completed -> audited + redacted
@@ -501,6 +502,7 @@ describe('MCP Durable Audit Sink (P0.2)', () => {
     assert.strictEqual(badAuthResp.ok, false);
     assert.strictEqual(badAuthResp.error?.code, 'AUTHENTICATION_DENIED');
 
+    await ledger.flushAudit();
     const rawAuditText = fs.readFileSync(todayFile, 'utf8');
     for (const secretStr of [
       'RawTypedPassword_ABC123',

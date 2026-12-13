@@ -700,6 +700,13 @@ export function enqueueMcpAuditEvent(dataRoot: string, event: McpAuditEvent): Pr
 }
 
 /**
+ * Returns the number of queued async MCP audit events not yet written to disk.
+ */
+export function getPendingMcpAuditCount(): number {
+  return pendingAsyncAuditQueue.length;
+}
+
+/**
  * Waits until all queued async MCP audit events have been written to disk.
  */
 export async function flushMcpAuditEvents(): Promise<void> {

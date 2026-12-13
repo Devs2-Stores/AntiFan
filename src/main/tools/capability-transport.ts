@@ -8,6 +8,7 @@ import {
   CapabilityExecutionControl,
   CapabilityDispatchRuntimeOptions,
   AuthenticatedCapabilityContext,
+  canonicalDigest,
   makeControlPlaneId,
   CapabilityError,
   CapabilityRequestContext,
@@ -684,6 +685,11 @@ export class CapabilityTransportAdapter {
     const recordedVisibility = policy?.recordedVisibility || 'public';
     const capabilityRisk: CapabilityRisk = policy?.risk ?? definition.risk;
     const shouldAudit = Boolean(this.ledger) && capabilityRisk !== 'read';
+    // Pure read capabilities keep pre_dispatch / dispatch_started in memory and persist
+    // a single terminal settlement frame on settle(); all non-read capabilities retain
+    // full 3-frame WAL durability.
+    const isReadFastPath = policy?.effect === 'read' && capabilityRisk === 'read';
+    const intentParamDigest = this.ledger ? canonicalDigest(intent.params || {}) : undefined;
 
     // Step 3: Disclose / Authorize
     let invocationId = makeControlPlaneId('invocation');
@@ -792,7 +798,7 @@ export class CapabilityTransportAdapter {
     }
     if (this.ledger) {
       try {
-        const existing = await this.ledger.observe(intent, authority);
+        const existing = await this.ledger.observe(intent, authority, intentParamDigest);
         if (existing) {
           const rec = existing.record;
           if (rec && policyDigest !== 'unversioned' && rec.policyDigest !== 'unversioned' && rec.policyDigest !== policyDigest) {
@@ -918,7 +924,11 @@ export class CapabilityTransportAdapter {
           liveAuthority,
           policyDigest,
           policyVersion,
-          recordedVisibility
+          recordedVisibility,
+          {
+            precomputedDigest: intentParamDigest,
+            deferPersistenceUntilSettle: isReadFastPath,
+          }
         );
         if (claim.kind === 'replay' && claim.record) {
           ensureRpcReleased();

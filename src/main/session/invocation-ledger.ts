@@ -11,6 +11,8 @@ import {
 } from '../../shared/control-plane-contracts';
 import {
   appendMcpAuditEvent,
+  enqueueMcpAuditEvent,
+  flushMcpAuditEvents,
   pruneMcpAudit,
   resolveMcpAuditRetentionDays,
 } from './audit-sink';
@@ -85,11 +87,27 @@ export interface InvocationLedgerStats {
 }
 
 
+export interface ClaimOwnerOptions {
+  /**
+   * Precomputed canonical digest of `intent.params`, avoiding redundant SHA-256 work
+   * when the caller already computed it for `observe()`.
+   */
+  precomputedDigest?: string;
+  /**
+   * Read-fast-path: keep `pre_dispatch` and `dispatch_started` transitions in memory
+   * (0 intermediate disk appends) and persist a single terminal settlement frame on `settle()`.
+   * MUST only be enabled for pure read capabilities (`effect === 'read' && risk === 'read'`).
+   * Mutating/write/eval capabilities MUST retain full 3-frame WAL durability.
+   */
+  deferPersistenceUntilSettle?: boolean;
+}
+
 interface InFlightClaim {
   record: InvocationRecord;
   resolve: (record: InvocationRecord) => void;
   reject: (err: unknown) => void;
   promise: Promise<InvocationRecord>;
+  deferPersistenceUntilSettle?: boolean;
 }
 
 /** Outcome of terminalizing this run's in-flight invocations at shutdown. */
@@ -335,31 +353,13 @@ export class InvocationLedger {
     }
   }
 
-  public async observe(
+  private observeLoadedPartition(
+    partition: Map<string, InvocationRecord>,
     intent: ClientInvocationIntent,
     authority: MainResolvedAuthority,
-    precomputedDigest?: string
-  ): Promise<InvocationClaimResult | undefined> {
+    paramDigest: string
+  ): InvocationClaimResult | undefined {
     const attachmentId = intent.attachmentId;
-    if (this.quarantinedPartitions.has(attachmentId)) {
-      throw new CapabilityError('DURABILITY_FAILED', `Invocation partition for attachment ${attachmentId} is corrupted and quarantined. All execution on this attachment is halted.`);
-    }
-
-    let partition = this.hotPartitions.get(attachmentId);
-    if (!partition) {
-      partition = new Map<string, InvocationRecord>();
-      this.hotPartitions.set(attachmentId, partition);
-      if (fs.existsSync(this.getPartitionPath(attachmentId))) {
-        await this.replayPartition(attachmentId);
-        if (this.quarantinedPartitions.has(attachmentId)) {
-          throw new CapabilityError('DURABILITY_FAILED', `Invocation partition for attachment ${attachmentId} is corrupted and quarantined. All execution on this attachment is halted.`);
-        }
-        partition = this.hotPartitions.get(attachmentId)!;
-      }
-    }
-    // Reuse a caller-computed digest (the same params object is stable for one
-    // intent), skipping a redundant canonical-serialize + SHA-256 per hop.
-    const paramDigest = precomputedDigest ?? canonicalDigest(intent.params || {});
     const existing = partition.get(intent.idempotencyKey);
 
     if (!existing) return undefined;
@@ -405,12 +405,72 @@ export class InvocationLedger {
     };
   }
 
+  public async observe(
+    intent: ClientInvocationIntent,
+    authority: MainResolvedAuthority,
+    precomputedDigest?: string
+  ): Promise<InvocationClaimResult | undefined> {
+    const attachmentId = intent.attachmentId;
+    if (this.quarantinedPartitions.has(attachmentId)) {
+      throw new CapabilityError('DURABILITY_FAILED', `Invocation partition for attachment ${attachmentId} is corrupted and quarantined. All execution on this attachment is halted.`);
+    }
+
+    let partition = this.hotPartitions.get(attachmentId);
+    if (!partition) {
+      partition = new Map<string, InvocationRecord>();
+      this.hotPartitions.set(attachmentId, partition);
+      if (fs.existsSync(this.getPartitionPath(attachmentId))) {
+        await this.replayPartition(attachmentId);
+        if (this.quarantinedPartitions.has(attachmentId)) {
+          throw new CapabilityError('DURABILITY_FAILED', `Invocation partition for attachment ${attachmentId} is corrupted and quarantined. All execution on this attachment is halted.`);
+        }
+        partition = this.hotPartitions.get(attachmentId)!;
+      }
+    }
+    // Reuse a caller-computed digest (the same params object is stable for one
+    // intent), skipping a redundant canonical-serialize + SHA-256 per hop.
+    const paramDigest = precomputedDigest ?? canonicalDigest(intent.params || {});
+    return this.observeLoadedPartition(partition, intent, authority, paramDigest);
+  }
+
+  private registerInFlightClaim(
+    partition: Map<string, InvocationRecord>,
+    newRecord: InvocationRecord,
+    deferPersistenceUntilSettle: boolean
+  ): InvocationClaimResult {
+    let resolvePromise!: (record: InvocationRecord) => void;
+    let rejectPromise!: (err: unknown) => void;
+    const promise = new Promise<InvocationRecord>((resolve, reject) => {
+      resolvePromise = resolve;
+      rejectPromise = reject;
+    });
+    promise.catch(() => {});
+    const inFlightEntry: InFlightClaim = {
+      record: newRecord,
+      resolve: resolvePromise,
+      reject: rejectPromise,
+      promise,
+      ...(deferPersistenceUntilSettle ? { deferPersistenceUntilSettle: true } : {}),
+    };
+
+    partition.set(newRecord.idempotencyKey, newRecord);
+    this.inFlight.set(newRecord.id, inFlightEntry);
+    this.invocationToAttachment.set(newRecord.id, newRecord.attachmentId);
+
+    return {
+      kind: 'owner',
+      invocationId: newRecord.id,
+      record: { ...newRecord },
+    };
+  }
+
   public async claimOwner(
     intent: ClientInvocationIntent,
     liveAuthority: MainResolvedAuthority,
     policyDigest: string,
     policyVersion: number,
-    recordedVisibility: string
+    recordedVisibility: string,
+    options?: ClaimOwnerOptions
   ): Promise<InvocationClaimResult> {
     const attachmentId = intent.attachmentId;
     if (this.quarantinedPartitions.has(attachmentId)) {
@@ -420,11 +480,42 @@ export class InvocationLedger {
       throw new CapabilityError('DURABILITY_FAILED', `Invocation partition for attachment ${attachmentId} is poisoned due to append ambiguity. All execution on this attachment is halted.`);
     }
 
-    let shouldCompact = false;
+    const deferPersistence = options?.deferPersistenceUntilSettle === true;
     // Compute the canonical param digest once (params are immutable for one
     // intent), reusing it for the nested idempotency observe AND the new record
     // instead of canonical-serializing + SHA-256 three times per claim.
-    const precomputedDigest = canonicalDigest(intent.params || {});
+    const precomputedDigest = options?.precomputedDigest ?? canonicalDigest(intent.params || {});
+
+    // Read-fast-path: when the partition is already loaded and has no pending IO lock,
+    // claim atomically in memory without acquiring an async lock or appending an intermediate WAL frame.
+    if (deferPersistence && !this.ioQueues.has(attachmentId)) {
+      const loadedPartition = this.hotPartitions.get(attachmentId);
+      if (loadedPartition) {
+        const existing = this.observeLoadedPartition(loadedPartition, intent, liveAuthority, precomputedDigest);
+        if (existing) return existing;
+
+        const invocationId = makeControlPlaneId('invocation');
+        const newRecord: InvocationRecord = {
+          formatVersion: 1,
+          id: invocationId,
+          attachmentId,
+          requestId: intent.requestId,
+          idempotencyKey: intent.idempotencyKey,
+          name: intent.name,
+          paramDigest: precomputedDigest,
+          policyDigest,
+          policyVersion,
+          recordedVisibility,
+          state: 'in_progress',
+          dispatchStage: 'pre_dispatch',
+          authoritySnapshot: liveAuthority,
+          createdAt: Date.now(),
+        };
+        return this.registerInFlightClaim(loadedPartition, newRecord, true);
+      }
+    }
+
+    let shouldCompact = false;
     const result = await this.runWithIOLock(attachmentId, async () => {
       // Idempotency check strictly under the serialization lock
       const existing = await this.observe(intent, liveAuthority, precomputedDigest);
@@ -455,6 +546,10 @@ export class InvocationLedger {
         authoritySnapshot: liveAuthority,
         createdAt: now,
       };
+
+      if (deferPersistence) {
+        return this.registerInFlightClaim(partition, newRecord, true);
+      }
 
       // Durably append to disk first while holding IO lock
       try {
@@ -509,35 +604,14 @@ export class InvocationLedger {
         }
       }
 
-      let resolvePromise!: (record: InvocationRecord) => void;
-      let rejectPromise!: (err: unknown) => void;
-      const promise = new Promise<InvocationRecord>((resolve, reject) => {
-        resolvePromise = resolve;
-        rejectPromise = reject;
-      });
-      promise.catch(() => {});
-      const inFlightEntry: InFlightClaim = {
-        record: newRecord,
-        resolve: resolvePromise,
-        reject: rejectPromise,
-        promise,
-      };
-
       // Update in-memory state only after successful disk append
-      partition.set(intent.idempotencyKey, newRecord);
-      this.inFlight.set(invocationId, inFlightEntry);
-      this.invocationToAttachment.set(invocationId, attachmentId);
+      const ownerResult = this.registerInFlightClaim(partition, newRecord, false);
 
       const currentFrames = this.uncompactedFrameCounts.get(attachmentId) || 0;
       if (currentFrames >= this.maxHotRecords) {
         shouldCompact = true;
       }
 
-      const ownerResult: InvocationClaimResult = {
-        kind: 'owner',
-        invocationId,
-        record: { ...newRecord },
-      };
       return ownerResult;
     });
 
@@ -560,6 +634,23 @@ export class InvocationLedger {
     return this.claimOwner(intent, authority, policyDigest, policyVersion, recordedVisibility);
   }
 
+  private findInvocationInPartition(
+    partition: Map<string, InvocationRecord>,
+    invocationId: string
+  ): InvocationRecord | undefined {
+    const inFlightEntry = this.inFlight.get(invocationId);
+    if (inFlightEntry) {
+      const direct = partition.get(inFlightEntry.record.idempotencyKey);
+      if (direct && direct.id === invocationId) return direct;
+    }
+    for (const rec of partition.values()) {
+      if (rec.id === invocationId) {
+        return rec;
+      }
+    }
+    return undefined;
+  }
+
   public async advanceStage(
     invocationId: string,
     stage: InvocationDispatchStage
@@ -567,6 +658,38 @@ export class InvocationLedger {
     const attachmentId = this.invocationToAttachment.get(invocationId);
     if (!attachmentId) {
       throw new CapabilityError('CAPABILITY_NOT_FOUND', `Unknown invocation ID: ${invocationId}`);
+    }
+
+    // Read-fast-path: update dispatchStage in memory without an intermediate disk append.
+    const fastInFlight = this.inFlight.get(invocationId);
+    if (fastInFlight?.deferPersistenceUntilSettle === true) {
+      if (this.quarantinedPartitions.has(attachmentId)) {
+        throw new CapabilityError('DURABILITY_FAILED', `Invocation partition for attachment ${attachmentId} is corrupted and quarantined.`);
+      }
+      if (this.poisonedPartitions.has(attachmentId)) {
+        throw new CapabilityError('DURABILITY_FAILED', `Invocation partition for attachment ${attachmentId} is poisoned due to append ambiguity.`);
+      }
+      const partition = this.hotPartitions.get(attachmentId);
+      if (!partition) {
+        throw new CapabilityError('CAPABILITY_NOT_FOUND', `Invocation partition not found for: ${attachmentId}`);
+      }
+      const existing = this.findInvocationInPartition(partition, invocationId);
+      if (!existing) {
+        throw new CapabilityError('CAPABILITY_NOT_FOUND', `Invocation record not found for: ${invocationId}`);
+      }
+      if (existing.state === 'completed' || existing.state === 'failed' || existing.state === 'interrupted' || existing.state === 'unknown') {
+        return { ...existing };
+      }
+      if (existing.dispatchStage === stage) {
+        return { ...existing };
+      }
+      const updatedRecord: InvocationRecord = {
+        ...existing,
+        dispatchStage: stage,
+      };
+      partition.set(existing.idempotencyKey, updatedRecord);
+      fastInFlight.record = updatedRecord;
+      return { ...updatedRecord };
     }
 
     return this.runWithIOLock(attachmentId, async () => {
@@ -582,13 +705,7 @@ export class InvocationLedger {
         throw new CapabilityError('CAPABILITY_NOT_FOUND', `Invocation partition not found for: ${attachmentId}`);
       }
 
-      let existing: InvocationRecord | undefined;
-      for (const rec of partition.values()) {
-        if (rec.id === invocationId) {
-          existing = rec;
-          break;
-        }
-      }
+      const existing = this.findInvocationInPartition(partition, invocationId);
 
       if (!existing) {
         throw new CapabilityError('CAPABILITY_NOT_FOUND', `Invocation record not found for: ${invocationId}`);
@@ -652,13 +769,7 @@ export class InvocationLedger {
         throw new CapabilityError('CAPABILITY_NOT_FOUND', `Invocation partition not found for: ${attachmentId}`);
       }
 
-      let existing: InvocationRecord | undefined;
-      for (const rec of partition.values()) {
-        if (rec.id === invocationId) {
-          existing = rec;
-          break;
-        }
-      }
+      const existing = this.findInvocationInPartition(partition, invocationId);
 
       if (!existing) {
         throw new CapabilityError('CAPABILITY_NOT_FOUND', `Invocation record not found for: ${invocationId}`);
@@ -770,6 +881,7 @@ export class InvocationLedger {
         settlement.failed += 1;
       }
     }
+    await flushMcpAuditEvents();
     return settlement;
   }
 
@@ -778,7 +890,27 @@ export class InvocationLedger {
   }
 
   public recordAuditEvent(event: McpAuditEvent): void {
-    appendMcpAuditEvent(this.options.dataRoot, event);
+    if (process.env.ANTIFAN_AUDIT_SYNC === '1') {
+      appendMcpAuditEvent(this.options.dataRoot, event);
+      return;
+    }
+    void enqueueMcpAuditEvent(this.options.dataRoot, event);
+  }
+
+  /** Waits until all queued async MCP audit events have been written to disk. */
+  public async flushAudit(): Promise<void> {
+    await flushMcpAuditEvents();
+  }
+
+  /**
+   * Gracefully closes the ledger: terminalizes any in-flight invocations,
+   * drains pending partition IO queues, and flushes all queued async audit events.
+   */
+  public async close(reason = 'ledger close'): Promise<InvocationLedgerShutdownSettlement> {
+    const settlement = await this.settleInFlightForShutdown(reason);
+    await this.drain();
+    await this.flushAudit();
+    return settlement;
   }
 
   public getRecord(invocationId: string): InvocationRecord | undefined {
@@ -786,10 +918,8 @@ export class InvocationLedger {
     if (!attachmentId) return undefined;
     const partition = this.hotPartitions.get(attachmentId);
     if (!partition) return undefined;
-    for (const rec of partition.values()) {
-      if (rec.id === invocationId) return { ...rec };
-    }
-    return undefined;
+    const found = this.findInvocationInPartition(partition, invocationId);
+    return found ? { ...found } : undefined;
   }
   /**
    * What this ledger knows about one attachment's calls: how many are in flight and when the
@@ -901,13 +1031,14 @@ export class InvocationLedger {
     // Hash the shape the reader will reconstruct from the line, never the in-memory record:
     // JSON.stringify normalizes an `undefined` array slot to `null`, so hashing before
     // serialization recorded a checksum this very file could not reproduce.
-    const calculatedChecksum = computePersistedFrameChecksum(rest);
-    const frameWithChecksum: InvocationRecord = {
-      ...rest,
-      checksum: calculatedChecksum,
-    };
-
-    const line = JSON.stringify(frameWithChecksum) + '\n';
+    // Reuse the serialized JSON body once so we avoid stringifying large result payloads twice.
+    const restJson = JSON.stringify(rest);
+    const persistedShape = JSON.parse(restJson) as Omit<InvocationRecord, 'checksum'>;
+    const calculatedChecksum = computeFrameChecksum(persistedShape);
+    const line =
+      restJson.length > 2 && restJson.startsWith('{') && restJson.endsWith('}')
+        ? `${restJson.slice(0, -1)},"checksum":${JSON.stringify(calculatedChecksum)}}\n`
+        : `${JSON.stringify({ ...rest, checksum: calculatedChecksum })}\n`;
     if (Buffer.byteLength(line, 'utf8') > this.maxFrameBytes) {
       throw new CapabilityError('DURABILITY_FAILED', `Invocation frame exceeds ${this.maxFrameBytes} byte persistence limit`);
     }
