@@ -800,13 +800,21 @@ export function buildAdaptiveSettleScript(
     if (Date.now() >= settleUntil) {
       finishRunning();
       const postFinish = readState();
-      if (postFinish.ready) return { settled: true, earlyExit: false, waited, elapsedMs: Date.now() - started };
-      return { settled: false, earlyExit: false, waited, running: runningNow().length, elapsedMs: Date.now() - started };
+      const remainingRunning = runningNow().length;
+      return {
+        settled: remainingRunning === 0,
+        ready: postFinish.ready,
+        earlyExit: false,
+        waited,
+        ...(remainingRunning > 0 ? { running: remainingRunning } : {}),
+        elapsedMs: Date.now() - started,
+      };
     }
     await sleep(Math.min(35, Math.max(1, settleUntil - Date.now())));
   }
   finishRunning();
-  return { settled: false, earlyExit: false, waited, running: runningNow().length, elapsedMs: Date.now() - started };
+  const finalRemaining = runningNow().length;
+  return { settled: finalRemaining === 0, ready: readState().ready, earlyExit: false, waited, running: finalRemaining, elapsedMs: Date.now() - started };
 })()`;
 }
 
